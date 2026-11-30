@@ -3,7 +3,7 @@
 > [!abstract] In one line
 > Designed 2026-10-30. Phase 1 (the durable ledger and `run_batch` / `status` / `cancel` on the session's confirmed compute block) is MERGED (#238, 2026-11-01: [[batch]], [[ledger]]; "Phase 1 as built" below) and was live-checked on Anvil's facility endpoint the same day ("Phase 1, live" below). Phase 2a (the envelope, the meter, Jobs mode, D2) is BUILT on `feat/batch-phase2a` ([[jobs]], [[meter]]; "Phase 2a as built" below), with its live cells still to run. Phase 2b (`export_handoff`, the endpoint handoff) is BUILT on `feat/batch-phase2b` ([[handoff]]; "Phase 2b as built" below), with its live cells still to run. Phases 3 and 4 are designed, not built. **Batch row sizing** (rows sized the sbatch way, pinned, killed at their memory; one slot pool per block) is BUILT on `feat/batch-row-sizing` (2026-11-04: [[sizing]], [[batch]], [[ledger]]; "Batch row sizing" below), with its live cells still to run.
 
-_Design lead's draft, 2026-10-30. Code references are to `fix/perlmutter-report` at 74fd47d. Library behaviour is from the installed `mcp` 1.30.0, `globus-compute-sdk` 4.18.0 and `globus_sdk`, plus the Globus Compute and Parsl docs (via Context7). Inputs: the three research reports (working files of the design, not kept in the repo), the adversarial review ([[Batch design review 2026-10-30]]), the vault, `HANDOFF.md`, `SKILL.md`, and loam's `hpc-deployment` skill (`develop`). No product code. **Revised the same day with the phase-0 spike results** (S1, S2, S4, S5, S7, S8 on a fake cluster and, for S7, read-only on Delta and Anvil): [[Batch spikes 2026-10-30]] holds the evidence._
+_Design lead's draft, 2026-10-30. Code references are to `fix/perlmutter-report` at 74fd47d. Library behaviour is from the installed `mcp` 1.30.0, `globus-compute-sdk` 4.18.0 and `globus_sdk`, plus the Globus Compute and Parsl docs (via Context7). Inputs: the three research reports (working files of the design, not kept in the repo), the adversarial review ([[Batch design review 2026-10-30]]), the vault, `HANDOFF.md`, `SKILL.md`, and loam's `hpc-deployment` skill (`develop`). No product code. **Revised the same day with the phase-0 spike results** (S1, S2, S4, S5, S7, S8 on a fake cluster and, for S7, read-only on Delta and Anvil): [[Batch spikes 2026-10-30]] holds the evidence. **Revised again on 2026-11-30** with S3 and S6, run live on Polaris: [[Batch spikes Polaris 2026-11-30]] holds that evidence; D6 was lifted where proven and D4 deferred._
 
 ## 0. The calls in brief
 
@@ -198,11 +198,11 @@ Today's stop ([[Cost control]]; #24, #204, #208) assumes it can wait for every t
 - **`min_blocks = 0` on a MEP.** Polaris lets users set `min_blocks` and `max_idletime` (ALCF's option table).
 - **`task_walltime_s` is required.** It must be ≤ block walltime − `drain_period` − a margin.
 
-**A facility REST API (D4)** would make **drain, then cancel the idle blocks** possible on a MEP:
-- ALCF IRI has `DELETE /api/v1/compute/cancel/{resource}/{job_id}`, marked "not live-tested".
-- The NERSC SF API is similar.
-
-It cannot end the UEP. A queued window task, or `min_blocks ≥ 1`, relaunches a block, and a block still pending has returned no job id. So `down` on a MEP would also need a job listing by the UEP's output path, plus evidence that nothing is queued (S6).
+**A facility REST API (D4)** could make **drain, then cancel the idle blocks** possible on a MEP. S6 ran it on Polaris on 2026-11-30 ([[Batch spikes Polaris 2026-11-30]]):
+- ALCF IRI's `DELETE /api/v2/compute/cancel/{resource}/{job_id}` answered 204, and the block was gone in under 40 s. The NERSC SF API is similar (not run).
+- **It cannot end the UEP.** With a window task queued, parsl relaunched the block 60 s after the cancel, on the same UEP. A block still pending has returned no job id.
+- **It cannot find a pool's blocks.** IRI's job record carries only the id, the state and exit code, the queue and the account: no job name and no output path. So `down` on a MEP cannot be confirmed through it.
+- **It saves little.** Where the template fixes the UEP's idle exit (Polaris), a block ends about 6 minutes after the last result anyway. So D4 is deferred (§12).
 
 ## 6. Sharing one pool across agents
 
@@ -219,7 +219,7 @@ It cannot end the UEP. A queued window task, or `min_blocks ≥ 1`, relaunches a
 **The rules:**
 - **One submitter per Globus identity.** One `Executor` per pool UEC, owned by `Core`, so the rate budget is shared and concurrent UEP starts avoid `RESOURCE_CONFLICT`. S4 hit it in 3 of 3 two-process first-submits; the loser gets a 409 within a second. A pool's own race never counts toward three-strikes `down` (`server.py:546-556`).
 - **Fair admission.** Each campaign's window is shared round-robin across the agents submitting to it.
-- **One UEC per campaign, fixed when it opens.** A distinct UEC is a new UEP with its own blocks. The pool token makes it distinct. The service keys a UEP on the request's config (Globus docs), so any value that passes the schema works: any key on a permissive schema (Polaris, Delta), `endpoint_setup` or `worker_init` on a strict one (Anvil), our own template on SSH. S3 confirms it with one task.
+- **One UEC per campaign, fixed when it opens.** A distinct UEC is a new UEP with its own blocks. The pool token makes it distinct. The service keys a UEP on the request's config (Globus docs), so any value that passes the schema works: any key on a permissive schema (Polaris, Delta), `endpoint_setup` or `worker_init` on a strict one (Anvil), our own template on SSH. **S3a confirmed it on Polaris** (2026-11-30): two values of an unrendered `hpcb_pool` gave two UEPs, each with its own PBS job, and two Executors sending one config at once got one `409 RESOURCE_CONFLICT`.
 - **Stop is scoped to the campaign** (§5).
 - **Auth.** The Unix socket (0600) admits only the user's own processes. The later HTTP front end takes FastMCP's bearer auth (`token_verifier`, `fastmcp/server.py:164`), bound to 127.0.0.1 unless opted out, with a warning.
 - **Isolation is not security.** Every agent of the service holds the user's full Compute identity, in effect: it runs code as the user's mapped account, can `scancel -u $USER`, can read another campaign's results, and can read the token (§3). `restricted` (`run_code` plus a bounded `read_file`) narrows the surface for the agent's convenience. It is not a boundary. Longer term: a narrower identity for the facility-side manager.
@@ -280,7 +280,10 @@ This avoids multi-node launchers (the resource-requests decision gives interacti
 
 **`export_handoff`** validates **loam's exact UEC**, since any other UEC is a different UEP. That validation is one billed canary, so the terms come first.
 
-**`min_blocks ≥ 1` on a MEP is refused until spike S3 proves the UEP exits when idle.** Parsl replaces a cancelled block to keep its minimum, so `qdel` ends nothing, and loam relies on exactly that ("`min_blocks=1` makes a debug block replace itself"). D6 asks whether to allow it with `worst_case: unbounded` instead. Either way, `release` names the end that works: the proven idle exit, or the user removing `~/.globus_compute/*/daemon.pid` on the facility (ALCF's remedy). Never `qdel` alone.
+**`min_blocks ≥ 1` on a MEP is allowed only where the template fixes the UEP's idle exit** (D6, lifted where proven, 2026-11-30). loam relies on a held block ("`min_blocks=1` makes a debug block replace itself"), and no client can stop a facility's UEP. S3c showed that on Polaris such a block stays while work moves and ends with its UEP, about 6 minutes after the last result: Polaris's template fixes `idle_heartbeats_soft: 10` at the engine's 30 s heartbeat. So:
+- **The terms** count that tail for each held block.
+- **`release`** names the UEP's idle exit as the end. Never `qdel` alone, and never the `daemon.pid` removal.
+- **Elsewhere it is still refused** (`mep_min_blocks`): nothing would end the blocks such a pool keeps.
 
 **What loam changes:**
 - generate `set_env.sh` from the record (`HPC_GLOBUS_ENDPOINT_ID`, `HPC_ENDPOINT_CONFIG_JSON`, `HPC_NNODES`, `HPC_SYSTEM`);
@@ -296,7 +299,7 @@ loam's restricted surface stays. Later, its agents move into a campaign pool (op
 | **globus-labs** (MEP, Slurm) | Not re-proven since the rebuild; a 3.12 client | No | After the re-prove; at most 4 blocks and 20 workers | Yes | The test bed |
 | **Delta** (MEP, Slurm) | Yes, after a re-prove (endpoint now gce 4.19.0) | No | One fixed block, drain-only (S7) | Yes | 48 h hard idle; starts at least 3 min apart; 4 workers per node, fixed |
 | **Anvil** (MEP, Slurm) | Yes | No; yes as bring-your-own SSH | CPU pools, unpinned, ≤12 blocks × ≤2 nodes (S7); strict schema | Unknown | Undocumented, back online 2026-10-30; 128 workers per node, fixed; login nodes for "smallest test" only |
-| **Polaris** (MEP, PBS) | Yes | No; later through IRI (D4) | Yes, documented keys. Debug and `capacity`: 1 block; `preemptable`: up to 20, idempotent tasks only | **The first target**; `min_blocks` 0 until S3 | Client Python 3.13; results on `/lus/…` project space, not home |
+| **Polaris** (MEP, PBS) | Yes | No; IRI deferred (D4, after S6) | Yes: every pool key renders (S3b). Debug and `capacity`: 1 block; `preemptable`: up to 20, idempotent tasks only | **The first target**; `min_blocks ≥ 1` allowed, since the template fixes the UEP's idle exit (S3c) | Endpoint gce 4.9.0; client Python 3.13; results on `/lus/…` project space, not home |
 | **Expanse** (SSH, Slurm) | Yes | Yes (`compute`: 32 running and 64 submitted per group) | Yes | Yes | **Login-node policy**; "ask SDSC before mass submission" |
 | **Perlmutter** (bring-your-own SSH, OTP, Slurm) | Yes (#236) | Yes (5,000 submitted; arrays) | Yes | Yes | `preempt` has a 2 h minimum charge; login caps; workflow QOS by request |
 | **Aurora** (SSH plus bastion and MFA, PBS) | Proven; no allocation | One job at a time = Campaign | One node (`capacity`, 168 h) | Yes | No MEP; `sbank` suballocation as backstop |
@@ -305,7 +308,7 @@ loam's restricted surface stays. Later, its agents move into a campaign pool (op
 
 ## 10. Phasing
 
-**Phase 0: spikes S1, S2, S4, S5, S7 and S8, run 2026-10-30** (§11, [[Batch spikes 2026-10-30]]). S3 (on Polaris) and S6 remain.
+**Phase 0: spikes S1, S2, S4, S5, S7 and S8, run 2026-10-30** (§11, [[Batch spikes 2026-10-30]]). **S3 and S6, run live on Polaris 2026-11-30** ([[Batch spikes Polaris 2026-11-30]]). Phase 0 is complete.
 
 ### Phase 1, the first shippable slice: the ledger and `run_batch` on the session's block
 
@@ -461,7 +464,7 @@ Where §8 left a choice open, or the checkpoint (the coordinator's decisions, 20
 - **Not built:**
   - The universal graders (`_billed_start_idxs`) do not learn `export_handoff`; all three cells are scripted.
   - A handoff from a phase-3 campaign.
-  - S3 (Polaris), which could lift D6.
+- **D6 lifted where proven (2026-11-30, after S3c; `tests/test_handoff_d6_polaris.py` on the real Polaris template):** a MEP handoff with `min_blocks ≥ 1` is exported where the template fixes the UEP's idle exit, its terms counting that tail for each held block ([[handoff]]).
 
 #### Batch row sizing (designed and built 2026-11-04; PR 2 on `feat/batch-row-sizing`)
 
@@ -563,23 +566,23 @@ How it works now: [[sizing]], [[batch]] ("Row sizing", "The row's slot"), [[ledg
 
 ## 11. Spikes
 
-Run 2026-10-30 on a fake cluster unless noted; evidence in [[Batch spikes 2026-10-30]].
+Run 2026-10-30 on a fake cluster unless noted; evidence in [[Batch spikes 2026-10-30]]. S3 and S6 ran live on Polaris on 2026-11-30; evidence in [[Batch spikes Polaris 2026-11-30]].
 
 1. **S1 (run):** does an AMQP ack remove the REST copy, and what do two consumers on one group do? The copy survives (+1 and +60 min, re-reads too); two processes swallowed 7 of each other's 16 results, and REST recovered them.
 2. **S2 (run).** Unfetched results by REST and by AMQP at 35, 60 and 180 min after completion: all readable by both channels at +34 and +57 min. The +180 min read was not run (the stack was pulled down for the night), so survival past an hour stays open; nothing in the design rests on it.
-3. **S3 (Polaris, open).**
-   - Does an unknown key give a distinct UEP? The docs say the service keys a UEP on the request's config, so this is a one-task confirmation.
-   - Which keys render: a free, read-only metadata read, as in S7.
-   - Does a UEP with `min_blocks > 0` exit when idle (D6)?
+3. **S3 (run, Polaris, 2026-11-30).**
+   - **S3a:** an unknown key gives a distinct UEP. Two `hpcb_pool` values gave two UEPs, each with its own PBS job.
+   - **S3b (free):** every pool key renders; `idle_heartbeats_soft: 10` and `idle_heartbeats_hard: 5760` are literals.
+   - **S3c (D6):** a `min_blocks: 1` UEP exits when idle, about 5.8 min after its last result, and its block ends with it; nothing relaunched.
 4. **S4 (run).**
    - **A lost-response POST retried by the SDK ran twice,** and the client knew one.
    - **`RESOURCE_CONFLICT`** in 3 of 3 two-process first-submits.
    - **Rate limit:** no 429 within 30 GETs in 1.9 s or 22 POSTs in 3.1 s, and no rate-limit headers; the scope is unknown.
 5. **S5 (run).** An SSH abort stays ended in either order, and a SIGTERM'd UEP cancels its own blocks. Orphaned tasks stay `pending`. A stray submit with the retired config revives the UEP in 18 s.
-6. **S6 (open).** Through ALCF IRI, on a block the Polaris MEP started:
-   - Can IRI list and cancel it, and list jobs by output path?
-   - Does a block cancelled while a window task is queued relaunch?
-   - Which consent scope does IRI need?
+6. **S6 (run, Polaris, 2026-11-30).** Through ALCF IRI, on a block the Polaris MEP started:
+   - IRI lists and cancels it (204; gone in under 40 s), but its job record has no job name or output path, so it cannot list a UEP's jobs.
+   - A block cancelled while a window task is queued relaunches, 60 s later, on the same UEP.
+   - The consent: IRI's own login (`alcf-tokens`, a Globus scope of ALCF's), with 48-hour tokens.
 7. **S7 (run, read-only).** Delta fixes a single block and 4 workers; Anvil renders block counts but fixes 128 workers; neither renders accelerators, drain or idle (§7's gate).
 8. **S8 (run, Slurm and PBS).**
    - `SLURM_JOB_END_TIME` is exact, and `%L` is within +1 s.
@@ -615,7 +618,7 @@ Run 2026-10-30 on a fake cluster unless noted; evidence in [[Batch spikes 2026-1
 - (a) Spike S6 now; build it opt-in after V1's consent work.
 - (b) Never.
 
-**Taken (a), 2026-10-30.**
+**Taken (a), 2026-10-30.** **Deferred, 2026-11-30, after S6:** an IRI cancel saves at most about 5 minutes per block, since the UEP's idle exit ends it anyway; it cannot end the UEP or find a pool's blocks; and it needs its own consent flow. Revisit only for a "stop now" need.
 
 **D5. Login-node policy, and the substrate for SSH pools.**
 - (a) Annotate the entries, add a "persistent login-node process" line to `connect_facility`'s terms, ask SDSC and NERSC, and use a per-campaign UEP with parsl blocks once the sites answer.
@@ -629,5 +632,7 @@ Run 2026-10-30 on a fake cluster unless noted; evidence in [[Batch spikes 2026-1
 
 **Taken (a), 2026-10-30.** Terms the user cannot bound are not consent to a number. loam uses `min_blocks: 0` until S3 answers.
 
+**Lifted where proven, 2026-11-30, after S3c.** A MEP handoff with `min_blocks ≥ 1` is allowed only where the template fixes the UEP's idle exit. **Proven** means the template's `idle_heartbeats_soft` reads as a whole number above 0, and the heartbeat is known: the template's own `heartbeat_period`, or the engine's 30 s where it sets none. A computed or absent value is not proven. Polaris qualifies (10 × 30 s). The terms say a block stays while work moves and ends about 6 minutes after the last result; they count (soft + 2) heartbeats for each held block. Elsewhere it is still (a), with reason `mep_min_blocks`.
+
 ## See also
-[[Batch spikes 2026-10-30]] · [[Batch design review 2026-10-30]] · [[Cost control]] · [[Resource shapes & the spend floor]] · [[Next priorities 2026-10]]
+[[Batch spikes 2026-10-30]] · [[Batch spikes Polaris 2026-11-30]] · [[Batch design review 2026-10-30]] · [[Cost control]] · [[Resource shapes & the spend floor]] · [[Next priorities 2026-10]]

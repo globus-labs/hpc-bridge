@@ -18,6 +18,10 @@ internal hostile pbs_mep slices nersc`) and **4 network topologies** (`in_networ
 `HPCB_FAKE_TOPOLOGY`: where the client sits; `topology_roundtrip`) that is now the main regression backbone; the lab
 cluster is the real-hardware check.
 
+## Polaris spikes S3 and S6; D6 lifted where proven (2026-11-30, branch `feat/polaris-spikes-d6`)
+
+S3 and S6 ran live on Polaris's facility endpoint (Diaspora, `debug`, 5 blocks, ≈0.26 node-hours; vault `Reference/Batch spikes Polaris 2026-11-30.md`). `export_handoff` now allows `min_blocks ≥ 1` on a facility endpoint only where its template fixes the user endpoint's idle exit (Polaris: 10 × 30 s), its terms counting about 6 min per held block after the last result (`tests/test_handoff_d6_polaris.py`, on the real Polaris template); elsewhere it is still refused (`mep_min_blocks`). D4 (an IRI cancel channel) is deferred.
+
 ## A per-core block's memory share; a reused block's age (2026-11-10, branch `fix/per-core-memory-share`, on f05cc99)
 
 A billed Anvil live test (Slurm 23.11, `shared`: per-core billing, DefMemPerCPU = MaxMemPerCPU = 1896 MB) found two bugs, fixed
