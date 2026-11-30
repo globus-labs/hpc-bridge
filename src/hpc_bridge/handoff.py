@@ -16,11 +16,12 @@ The rules this module keeps:
 - **Consumer-neutral.** The record names no consumer: a consumer maps its fields (the endpoint id, the wire-ready
   config, the nodes, the facility) to its own settings itself.
 - **D6, lifted where proven (2026-11-30).** On a facility multi-user endpoint a pool with `min_blocks >= 1` is allowed
-  only where the endpoint's template fixes its user endpoint's idle exit (a whole `idle_heartbeats_soft` above 0 at a
-  known heartbeat: Polaris's 10 × 30 s). Such a pool's blocks stay while work moves and end with the user endpoint,
-  a few heartbeats after the last result (spike S3c), and the terms count that tail. Elsewhere it is refused: no
-  client can stop a facility's user endpoint, so nothing would end the blocks it keeps. `release` names the end that
-  really works.
+  only where the endpoint's template fixes its user endpoint's idle exit (a whole top-level `idle_heartbeats_soft`
+  above 0 at a known heartbeat: Polaris's 10 × 30 s). Such a pool's blocks stay while work moves and usually end with
+  the user endpoint a few heartbeats after the last result (spike S3c) — at the latest at their own walltime, which
+  the terms count for each held block (the idle count can restart; parsl never starts a block to keep min_blocks
+  without work). Elsewhere it is refused: no client can stop a facility's user endpoint, and that idle exit is how such
+  a pool usually ends. `release` names the end that really works.
 - **Data, never code.** Every value is validated and bounded; the record carries no shell; the one command it names
   (the scheduler's cancel for a block) is built from a validated job id and quoted.
 """
@@ -212,7 +213,8 @@ class HandoffRelease(_Rec):
     """The end that really works, in order: stop submitting with this config; its blocks idle-release (min_blocks 0
     starts none for an idle pool); a block can be cancelled sooner, and nothing replaces it. Never the cancel alone.
     With min_blocks >= 1 (a facility endpoint whose template fixes its user endpoint's idle exit, D6): the held blocks
-    end with the user endpoint, a few heartbeats after its last result, and a cancel is not the end."""
+    usually end with the user endpoint a few heartbeats after its last result, at the latest at their walltime; with
+    nothing queued, nothing replaces a cancelled one (parsl starts blocks only for work)."""
 
     min_blocks: int = 0
     ends_by_itself: bool = True
@@ -396,13 +398,20 @@ def taken(text: str, wire: dict[str, Any], *, closed: bool = False) -> str:
     dropped when it is not taken; every other branch is kept (a reading there still counts). The demo of 2026-11-03:
     hpc-bridge's own template sets `init_blocks: 1` in its LOGIN branch, and the terms took it over the 0 the compute
     config sends. Unbalanced statements: the whole text, as it is."""
-    out: list[str] = []
+    lines = _walk(text, wire, closed)
+    return text if lines is None else "\n".join(line for line, _sure in lines)
+
+
+def _walk(text: str, wire: dict[str, Any], closed: bool) -> list[tuple[str, bool]] | None:
+    """`taken`'s lines, each with whether it surely renders for this config (every enclosing branch known taken), or
+    None when the statements are unbalanced."""
+    out: list[tuple[str, bool]] = []
     stack: list[dict[str, Any]] = []
     for line in _strip(text).splitlines():
         m = _STMT.match(line)
         if m is None:
             if all(f["cur"] is not False for f in stack):
-                out.append(line)
+                out.append((line, all(f["cur"] is True for f in stack)))
             continue
         kw, expr = m.group(1), m.group(2)
         if kw == "if":
@@ -410,7 +419,7 @@ def taken(text: str, wire: dict[str, Any], *, closed: bool = False) -> str:
             stack.append({"cur": c, "done": c is True, "maybe": c is None})
             continue
         if not stack:
-            return text
+            return None
         f = stack[-1]
         if kw == "elif":
             c = _cond(expr, wire, closed)
@@ -420,7 +429,34 @@ def taken(text: str, wire: dict[str, Any], *, closed: bool = False) -> str:
             f["cur"] = False if f["done"] else (None if f["maybe"] else True)
         else:
             stack.pop()
-    return text if stack else "\n".join(out)
+    return None if stack else out
+
+
+def endpoint_value(text: str, key: str, wire: dict[str, Any], absent: Any, *, closed: bool = False) -> Any:
+    """What the template gives one of the USER ENDPOINT's own keys (`idle_heartbeats_soft`, `heartbeat_period`) for
+    this config, read strictly (fix round 1 of D6's lift): only at the top level — indented, the key is another
+    object's (`heartbeat_period` under `engine:` is the executor's; the endpoint keeps its own) — and, where its line
+    sits in a branch hpc-bridge cannot judge, `absent` (the engine's default) counts as a reading too, since that branch
+    may not render. Readings that disagree, or one that cannot be read, give _UNSET; no reading at all gives
+    `absent`."""
+    walked = _walk(text, wire, closed)
+    lines = walked if walked is not None else [(line, False) for line in _strip(text).splitlines()]
+    name = re.escape(key)
+    vals: list[Any] = []
+    for line, sure in lines:
+        if re.match(rf"{name}\s*:", line) is None:
+            if "{%" in line and re.search(rf"(?<![\w.]){name}\s*:", line):
+                vals.append(_UNSET)   # the key on a line of statements: not read
+            continue
+        for kind, a, b in readings(line, key):
+            vals.append(a if kind == "lit" else wire.get(a, b) if kind == "var" else _UNSET)
+        if not sure:
+            vals.append(absent)
+    if not vals:
+        return absent
+    if any(v is _UNSET for v in vals) or len(set(map(repr, vals))) > 1:
+        return _UNSET
+    return vals[0]
 
 
 def effective(text: str, yaml_key: str, wire: dict[str, Any], parsl_default: Any, *, pick: str = "max",
@@ -739,19 +775,25 @@ def build(app: AppCtx, caller: dict[str, Any], md: dict[str, Any], access: str) 
     mb0 = plan.facts["min_blocks"]
     held = isinstance(mb0, int | float) and mb0 >= 1
     # D6, lifted where proven (2026-11-30): a held block is allowed on a facility endpoint only where the template fixes
-    # its user endpoint's idle exit (`uep_exit`), which then ends the pool by itself; a count the template computes is
+    # its user endpoint's idle exit (`uep_exit`), which then usually ends the pool (at the latest, each held block's
+    # walltime does: terms_of); a count the template computes is
     # never allowed (the blocks it keeps could not be counted)
     proven = isinstance(mb0, int) and not isinstance(mb0, bool) and plan.facts["uep_exit"] is not None
     if access == "mep" and (mb0 is _UNSET or (held and not proven)):
-        said = (f"min_blocks {mb0}" if mb0 is not _UNSET else
-                "a min_blocks the template computes, which cannot be read as 0 (it may render 1 or more)")
+        if mb0 is _UNSET:
+            why = ("the template computes min_blocks, which cannot be read as 0 (it may render 1 or more), so the "
+                   "blocks such a pool holds could not be counted")
+        elif plan.facts["uep_exit"] is None:
+            why = (f"min_blocks {mb0}, and the template fixes no idle exit hpc-bridge can read for its user endpoints "
+                   "(a whole idle_heartbeats_soft above 0 at the top level, at a known heartbeat), so how the "
+                   "blocks it holds usually end is not known")
+        else:
+            why = f"min_blocks {mb0}, which is not a whole number of blocks"
         raise HandoffRefusal("mep_min_blocks", (
-            f"Refused, nothing was sent or asked: {said} on a facility's multi-user endpoint whose template fixes "
-            "no idle exit hpc-bridge can read for its user endpoints (a whole idle_heartbeats_soft above 0, at a "
-            "known heartbeat). Parsl keeps that many blocks running while the user endpoint lives, and no client can "
-            "stop a facility's user endpoint, so such a pool cannot be bounded (design D6: a pool that holds blocks is "
-            "allowed only where the template fixes that exit). Send min_blocks: 0 — blocks then start on demand and "
-            "idle-release."))
+            f"Refused, nothing was sent or asked, on a facility's multi-user endpoint: {why}. No client can stop a "
+            "facility's user endpoint, so design D6 allows a pool that holds blocks only where the template fixes "
+            "that user endpoint's idle exit — how such a pool usually ends — and the count is known. Send "
+            "min_blocks: 0 — blocks then start on demand and idle-release."))
     if plan.facts["min_blocks"] is _UNSET:
         raise HandoffRefusal("unbounded", "Refused, nothing was sent: the template's min_blocks cannot be read, so the "
                                           "pool cannot be bounded. Send min_blocks: 0 if the template takes it.")
@@ -788,19 +830,20 @@ def _facts(plan: Plan) -> None:
         else None
     f["max_workers_per_node"] = eff("max_workers_per_node", None, pick="one")
     f["available_accelerators"] = w.get("available_accelerators")
-    hb = eff("idle_heartbeats_soft", None, pick="one")
-    period = eff("heartbeat_period", HEARTBEAT_S, pick="one")
-    f["uep_idle_exit_s"] = (int(hb * period) if isinstance(hb, int) and hb > 0 and isinstance(period, int | float)
-                            else None)
-    # D6, lifted where proven (2026-11-30): the template FIXES its user endpoint's idle exit — a whole
-    # idle_heartbeats_soft above 0, at a known heartbeat (its own value, or the engine's 30 s where it sets none; never
-    # below the engine's floor) — so the user endpoint exits that many idle heartbeats after its last result, and its
-    # blocks end with it (globus-compute-endpoint's interchange `_main_loop`; spike S3c on Polaris). (soft, heartbeat,
-    # bound): the bound adds two heartbeats — the count starts at the first heartbeat after the result, and the exit
-    # then cancels the blocks (S3c saw 324–351 s for 10 × 30 s; the bound is 360 s). None: not proven.
+    # The user endpoint's own idle exit, read strictly (`endpoint_value`: top-level keys only; a branch that may not
+    # render counts the engine's default — soft 0, no exit; heartbeat 30 s — as a reading too). Where the template FIXES
+    # it — a whole idle_heartbeats_soft above 0, at a known heartbeat, never below the engine's floor — an idle user
+    # endpoint exits that many heartbeats after its last result, and its blocks end with it (globus-compute-endpoint's
+    # interchange `_main_loop`; spike S3c on Polaris). `uep_exit` = (soft, heartbeat, usual end in s), the usual end
+    # two heartbeats more — the count starts at the first heartbeat after the result, and the exit then cancels the
+    # blocks (S3c: 324–351 s for 10 × 30 s; 360 s) — or None: not proven. It is the USUAL end, never the bound: see
+    # terms_of. It is what D6's lift is gated on (2026-11-30).
+    hb = endpoint_value(t, "idle_heartbeats_soft", w, 0, closed=own)
+    period = endpoint_value(t, "heartbeat_period", w, HEARTBEAT_S, closed=own)
     known = (isinstance(hb, int) and not isinstance(hb, bool) and hb > 0 and isinstance(period, int | float)
              and not isinstance(period, bool) and math.isfinite(period) and period > 0)
     beat = max(float(period), MIN_HEARTBEAT_S) if known else 0.0
+    f["uep_idle_exit_s"] = int(hb * beat) if known else None
     f["uep_exit"] = (hb, beat, math.ceil((hb + 2) * beat)) if known else None
     for k in ("max_workers_per_node", "available_accelerators"):
         if f[k] is _UNSET:
@@ -904,29 +947,33 @@ def terms_of(app: AppCtx, plan: Plan, hours: float) -> HandoffTerms:
     factor = max(1.0, m / life_h) if m else 1.0
     last = max(wall_h, m or 0.0)
     # D6, lifted where proven (`uep_exit`): min_blocks blocks are held while work moves — within max_blocks at once
-    # over the window — and each stays until the user endpoint's idle exit after the last result: that tail is counted
-    # for each held block (each block it takes charged at least the queue's minimum). Never on SSH (min_blocks 0 there).
+    # over the window — and after the last result each stays until the user endpoint exits. That exit is the USUAL end
+    # (about 6 min on Polaris), never a sure one: globus-compute-endpoint's interchange counts tasks and results in
+    # LOCALS of `_main_loop`, which `start()` re-enters after any quiesce (one failed heartbeat publish sets it), and
+    # after that the soft count never runs — only idle_heartbeats_hard ends the user endpoint (Polaris: 5760 × 30 s =
+    # 48 h). Parsl's strategy never starts a block to keep min_blocks without work (case 1a: "no active tasks and
+    # minimum blocks. Taking no action"); it only refuses to scale in below it. So a held block ends at the latest at
+    # its own walltime and is not replaced without work: each is counted a full block after the last result (`last`:
+    # its walltime, or the queue's minimum charge if that is more). The canary's blocks — max(1, init_blocks,
+    # min_blocks), this very config — are each counted a full block already. Never on SSH (min_blocks 0 there).
     kept = int(f["min_blocks"]) if f["uep_exit"] is not None else 0
-    tail = 0.0
-    if kept >= 1:
-        tail = f["uep_exit"][2] / 3600
-        if m:
-            tail = max(tail, math.ceil(tail / wall_h) * m)
-    worst = max_blocks * rate * (hours * factor + last) + kept * rate * tail
-    canary = max(1, int(f["init_blocks"]), kept) * rate * last + kept * rate * tail
+    worst = max_blocks * rate * (hours * factor + last) + kept * rate * last
+    canary = max(1, int(f["init_blocks"]), kept) * rate * last
     basis = (f"{max_blocks} block{'s' if max_blocks > 1 else ''} at once × {rate:g} {unit}/h ({per}) × "
              f"({hours:g} h until the record expires"
              + (f" × {factor:g}: every block is charged at least {m:g} h and may last only {life_h * 60:g} min "
                 "(its idle release, or its walltime with work queued)" if factor > 1 else "")
              + f" + {last:g} h for a block started just before it expires)")
     if kept >= 1:
-        soft, beat, bound = f["uep_exit"]
-        it = "them" if kept > 1 else "it"
-        basis += (f" + {kept} block{'s' if kept > 1 else ''} × {tail * 60:g} min held after the last result: "
-                  f"min_blocks {kept} keeps {it} while work moves, and {it} end{'' if kept > 1 else 's'} about "
-                  f"{bound / 60:g} min after the last result, when the user endpoint exits (the template's "
-                  f"idle_heartbeats_soft {soft} × {beat:g} s heartbeats, and up to two more)"
-                  + (f", each block charged at least {m:g} h" if m else ""))
+        soft, beat, usual = f["uep_exit"]
+        it, s = ("them", "") if kept > 1 else ("it", "s")
+        whole = f"its walltime ({wall})" if last == wall_h else f"the queue's minimum charge ({m:g} h)"
+        basis += (f" + {kept} held block{'s' if kept > 1 else ''} × {last:g} h after the last result: min_blocks "
+                  f"{kept} keeps {it} while work moves, and after the last result {it} usually end{s} about "
+                  f"{usual / 60:g} min later, when the user endpoint exits (the template's idle_heartbeats_soft {soft} "
+                  f"× {beat:g} s heartbeats, and up to two more) — but at the latest at "
+                  f"{'each' if kept > 1 else 'its'} block's walltime, so {'each' if kept > 1 else 'it'} is counted "
+                  f"for {whole}; parsl starts no block again without work")
     queue = hb.get("partition")
 
     def sent_int(key: str) -> int | None:
@@ -1435,17 +1482,23 @@ def release_of(plan: Plan, job: str | None, user: str | None) -> HandoffRelease:
     steps = ["Stop submitting tasks with this user_endpoint_config: while one is queued its user endpoint starts "
              "blocks for it, and any submit with this config starts the user endpoint again."]
     if kept >= 1:
-        soft, beat, bound = f["uep_exit"]
+        # the user endpoint's idle exit is the usual end, a block's walltime the sure one, and parsl starts no block to
+        # keep min_blocks without work (see terms_of)
+        soft, beat, usual = f["uep_exit"]
         s = "s" if kept > 1 else ""
-        steps.append(f"With nothing queued, its min_blocks {kept} block{s} stay{'' if s else 's'} until the user "
-                     f"endpoint itself exits — {soft} idle heartbeats of {beat:g} s after its last result, so about "
-                     f"{bound / 60:g} min (counting the heartbeat that starts the count and the one in which the exit "
-                     f"ends its blocks) — and end{'' if s else 's'} with it"
-                     + (f"; any block above min_blocks idle-releases after {idle} s, or with the user endpoint at the "
-                        "latest." if idle else "; so does any block above min_blocks."))
-        steps.append(f"A cancel (`{cmd or cancel + ' <job id>'}`; list them with `{listing}`) is not the end here: "
-                     f"while the user endpoint lives, parsl keeps min_blocks {kept} and may start a block again. The "
-                     "end is the user endpoint's idle exit above.")
+        wall = f["walltime"] if isinstance(f["walltime"], str) else "its walltime"
+        steps.append(f"With nothing queued, its min_blocks {kept} block{s} stay{'' if s else 's'} after the last "
+                     f"result: usually until the user endpoint itself exits — {soft} idle heartbeats of {beat:g} s "
+                     f"later, so about {usual / 60:g} min (counting the heartbeat that starts the count and the one in "
+                     f"which the exit ends its blocks) — and end{'' if s else 's'} with it; at the latest when "
+                     f"{'each' if s else 'the'} block's walltime ({wall}) ends, since the user endpoint's idle count "
+                     "can restart and parsl starts no block to keep min_blocks without work"
+                     + (f"; any block above min_blocks idle-releases, usually {idle} s after its last task." if idle
+                        else "."))
+        steps.append(f"To end a block sooner, once nothing is queued or running: `{cmd or cancel + ' <job id>'}` (list "
+                     f"them with `{listing}`) — nothing replaces it then: parsl starts a block only for queued work "
+                     f"(a cancel with a task still queued is replaced, for that task), and min_blocks {kept} only "
+                     "keeps it from scaling in.")
     else:
         steps.append((f"With nothing queued its blocks idle-release after {idle} s" if idle else
                       "With nothing queued its blocks idle-release after the facility's own idle window (the template "
