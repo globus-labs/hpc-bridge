@@ -1,7 +1,7 @@
 # Polaris batch spikes (2026-11-30)
 
 > [!abstract] In one line
-> Spikes S3 and S6 of [[Batch and swarm execution]], run live on ALCF Polaris's facility multi-user endpoint (MEP) on 2026-11-30. A pool token gives a distinct user endpoint (S3a). Polaris's template renders every pool key and fixes the user endpoint's idle exit (S3b). A `min_blocks: 1` pool ends with its user endpoint about 6 minutes after the last result (S3c). ALCF IRI can cancel a block, but it cannot end the pool or list a pool's blocks (S6). The results lifted D6 where proven and deferred D4. § numbers and D1–D6 refer to that design; phase 0's other spikes are in [[Batch spikes 2026-10-30]].
+> Spikes S3 and S6 of [[Batch and swarm execution]], run live on ALCF Polaris's facility multi-user endpoint (MEP) on 2026-11-30. A pool token gives a distinct user endpoint (S3a). Polaris's template renders every pool key and fixes the user endpoint's idle exit (S3b). A `min_blocks: 1` pool ended with its user endpoint about 6 minutes after the last result (S3c); the source shows that is the usual end, and a held block's walltime the sure one. ALCF IRI can cancel a block, but it cannot end the pool or list a pool's blocks (S6). The results lifted D6 where proven and deferred D4. § numbers and D1–D6 refer to that design; phase 0's other spikes are in [[Batch spikes 2026-10-30]].
 
 _Run by a scripted runner against the Polaris MEP `9a947ba5-f537-4681-acf3-cc66485aadec` (globus-compute-endpoint 4.9.0, workers on Python 3.13.11). The client was the raw SDK (globus-compute-sdk 4.18.0). ALCF IRI's REST API (`https://api.alcf.anl.gov/api/v2`) watched every block. hpc-bridge's product code was not in the loop; the runner borrowed only `renders()` (for S3b's verdicts) and the ShellFunction escaping. The raw events, the job ledger and the endpoint metadata were kept outside the repo._
 
@@ -30,7 +30,7 @@ _Run by a scripted runner against the Polaris MEP `9a947ba5-f537-4681-acf3-cc664
 |---|---|---|
 | **S3b** | **Polaris passes §7's gate** (free) | Every pool key renders; `idle_heartbeats_soft: 10` and `idle_heartbeats_hard: 5760` are literals |
 | **S3a** | **CONFIRMED** | Two pool tokens gave two user endpoints, each with its own PBS job. The same config sent twice at once got one `409 RESOURCE_CONFLICT` |
-| **S3c** | **PASS (D6)** | With `min_blocks: 1`, the block stayed after its task and ended with its user endpoint, about 5.8 min after the last result. Nothing relaunched |
+| **S3c** | **PASS (D6), the usual end** | With `min_blocks: 1`, the block stayed after its task and ended with its user endpoint, about 5.8 min after the last result. Nothing relaunched. The source shows the sure end is the block's walltime |
 | **S6** | **Cancel works; the pool's end does not** | IRI cancelled a block (204, gone in under 40 s). With a task queued, parsl relaunched it 60 s later. IRI's job record has no job name and no output path |
 
 ## Spend
@@ -88,7 +88,7 @@ So Polaris passes §7's pool gate, which Delta and Anvil fail (S7). The fixed id
 - Each block's `$PBS_O_WORKDIR` was its user endpoint's directory, `~/.globus_compute/uep.<MEP id>.<UEP id>`. The job name was parsl's `parsl.GlobusComputeEngine-HighThroughputExecutor.block-0.<time>`, and its output path pointed into the home directory's `.globus_compute` (the record cut it short).
 - `hpcb_pool` is not rendered. The schema accepts it (`additionalProperties: true`), and the service keys a user endpoint on the config it is sent, so the token alone made the difference.
 - With `min_blocks: 0`, each block ended 81–101 s after its task (`max_idletime` 60, plus the polls), as `canceled` with exit 143: parsl's scale-in looks like that in PBS.
-- A live user endpoint has `daemon.pid` in its directory; an exited one has none. Both S3a user endpoints had none when S6's task listed them at 13:27, ten minutes after their last result. Read during the session, each exited about 5.3 min after its last result (10 heartbeats × 30 s, plus the count's start).
+- A live user endpoint has `daemon.pid` in its directory; an exited one has none. Both S3a user endpoints had none when S6's task listed them at 13:27, ten minutes after their last result. Read through IRI `ls` during the session (`s3a-uep-exit-iri-ls.md`, kept outside the repo, taking `endpoint.log`'s last write as the exit): `a3fa675b` exited about 5.35 min after its last result and `9029e911` about 5.3 min (10 heartbeats × 30 s, plus the count's start). S6's user endpoint `8f86ae17` exited about 5.4 min after its last result, the same way.
 
 **Outcome.** Confirmed: one pool token, one user endpoint. One submitter per identity (§6) holds on the real MEP too.
 
@@ -104,10 +104,13 @@ So Polaris passes §7's pool gate, which Delta and Anvil fail (S7). The fixed id
 
 **Source check** (globus-compute-endpoint's interchange, `_main_loop`, read at 4.12):
 - The soft idle count runs only in a heartbeat where no task or result moved, and only while the results forwarded are at least the tasks received. The endpoint exits at `idle_heartbeats_soft` such heartbeats. The count starts at the first heartbeat after the last result, so the exit comes 10 to 11 heartbeats after it; stopping then cancels the blocks.
-- Otherwise only `idle_heartbeats_hard` applies: 5760 × 30 s = 48 h. That tail holds for `min_blocks: 0` too, for example if a task never returns a result.
-- Parsl's strategy (read at 2026.1.26 and 2026.10.26) never scales in below `min_blocks`, so the user endpoint's exit is what ends a held block.
+- Otherwise only `idle_heartbeats_hard` applies: 5760 × 30 s = 48 h. That happens if a task never returns a result. It also happens after any restart of the loop: the task and result counts are locals of `_main_loop`, and `start()` re-enters `_main_loop` after a quiesce, which one failed heartbeat publish sets. With the counts back at 0, the soft count never runs again.
+- With `min_blocks: 0` that 48-hour tail bills nothing, since the blocks idle-release while the user endpoint lingers. D6 is what made it matter: a held block does not idle-release.
+- Parsl's strategy (read at 2026.1.26 and 2026.10.26) never scales in below `min_blocks`, and never starts a block to keep `min_blocks` without work (case 1a: "no active tasks and minimum blocks. Taking no action"). It starts blocks only for queued work.
 
-**Outcome.** PASS where the template fixes the idle exit. A held block stays while work moves and ends about 6 minutes after the last result. hpc-bridge bounds it at (10 + 2) × 30 s = 360 s.
+**Outcome.** PASS where the template fixes the idle exit, as the usual end: a held block stays while work moves and usually ends about 6 minutes after the last result, with its user endpoint. The sure end is the block's own walltime: the idle count can restart, and nothing starts a held block again without work. So hpc-bridge counts each held block for a full walltime after the last result, and says the 6 minutes as the usual end.
+
+**The design's D6 premise is refuted by the source.** "Parsl replaces a cancelled block to keep its minimum" is not what parsl does: `min_blocks` only stops it scaling in. S6's relaunch was for a queued task: load, not the minimum.
 
 ## S6: cancelling a MEP block through ALCF IRI
 
@@ -129,8 +132,9 @@ So Polaris passes §7's pool gate, which Delta and Anvil fail (S7). The fixed id
 
 ## What it changes in the design
 
-- **D6 lifted, where proven (the user's decision, 2026-11-30).** On a MEP a handoff pool with `min_blocks ≥ 1` is allowed only where the template fixes the user endpoint's idle exit: a whole `idle_heartbeats_soft` above 0, at a known heartbeat. The terms say a block stays while work moves and ends about 6 minutes after the last result, and they count that tail for each held block. Elsewhere it is still refused (`mep_min_blocks`). Built in [[handoff]].
-- **D4 deferred (the user's decision, 2026-11-30).** An IRI cancel saves at most about 5 minutes per block, since the idle exit ends it anyway. It needs its own consent flow (another login, another scope). Revisit it only for a "stop now" need.
+- **D6 lifted, where proven (the user's decision, 2026-11-30).** On a MEP a handoff pool with `min_blocks ≥ 1` is allowed only where the template fixes the user endpoint's idle exit: a whole top-level `idle_heartbeats_soft` above 0, at a known heartbeat. The terms say a block stays while work moves and usually ends about 6 minutes after the last result, at the latest at its walltime; they count a full walltime for each held block. Elsewhere it is still refused (`mep_min_blocks`). Built in [[handoff]].
+- **D6's premise is refuted by the source:** parsl does not replace a cancelled block to keep `min_blocks`; it starts blocks only for queued work.
+- **D4 deferred (the user's decision, 2026-11-30).** In the usual case an IRI cancel saves at most about 5 minutes per block, since the idle exit ends it anyway; otherwise a held block can bill on to its walltime. It needs its own consent flow (another login, another scope). Revisit it only for a "stop now" need.
 - **§5:** IRI's API is v2 and its cancel is live-tested. A cancel with work queued relaunches the block, and the record cannot name a pool's blocks.
 - **§6:** S3a confirms the pool token on Polaris. On an open schema the token needs no rendering.
 - **§7:** Polaris passes the gate, as S7's reading predicted.
@@ -138,8 +142,8 @@ So Polaris passes §7's pool gate, which Delta and Anvil fail (S7). The fixed id
 
 ## Not run, or not answered
 
-- **A cancel of a held block with nothing queued.** Parsl's strategy starts blocks only for load, and holds `min_blocks` only against scale-in, so it may not start one again. This was not run.
-- **The 48-hour tail** (a task that never returns a result keeps the user endpoint up to `idle_heartbeats_hard`) is from the source only.
+- **A cancel of a held block with nothing queued.** Parsl's strategy starts blocks only for queued work, so by the source nothing replaces it. This was not run live.
+- **The 48-hour tail** (a task that never returns a result, or a restarted loop, keeps the user endpoint up to `idle_heartbeats_hard`) and a held block ending at its walltime under it are from the source only.
 - **The same config twice, in sequence:** seen only through S6, where T2, sent by a second Executor, ran on the first one's user endpoint.
 
 ## See also

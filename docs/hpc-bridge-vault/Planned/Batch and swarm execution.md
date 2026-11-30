@@ -202,7 +202,7 @@ Today's stop ([[Cost control]]; #24, #204, #208) assumes it can wait for every t
 - ALCF IRI's `DELETE /api/v2/compute/cancel/{resource}/{job_id}` answered 204, and the block was gone in under 40 s. The NERSC SF API is similar (not run).
 - **It cannot end the UEP.** With a window task queued, parsl relaunched the block 60 s after the cancel, on the same UEP. A block still pending has returned no job id.
 - **It cannot find a pool's blocks.** IRI's job record carries only the id, the state and exit code, the queue and the account: no job name and no output path. So `down` on a MEP cannot be confirmed through it.
-- **It saves little.** Where the template fixes the UEP's idle exit (Polaris), a block ends about 6 minutes after the last result anyway. So D4 is deferred (§12).
+- **It saves little in the usual case.** Where the template fixes the UEP's idle exit (Polaris), a block usually ends about 6 minutes after the last result anyway; otherwise a held block can bill on to its walltime. So D4 is deferred (§12).
 
 ## 6. Sharing one pool across agents
 
@@ -280,10 +280,14 @@ This avoids multi-node launchers (the resource-requests decision gives interacti
 
 **`export_handoff`** validates **loam's exact UEC**, since any other UEC is a different UEP. That validation is one billed canary, so the terms come first.
 
-**`min_blocks ≥ 1` on a MEP is allowed only where the template fixes the UEP's idle exit** (D6, lifted where proven, 2026-11-30). loam relies on a held block ("`min_blocks=1` makes a debug block replace itself"), and no client can stop a facility's UEP. S3c showed that on Polaris such a block stays while work moves and ends with its UEP, about 6 minutes after the last result: Polaris's template fixes `idle_heartbeats_soft: 10` at the engine's 30 s heartbeat. So:
-- **The terms** count that tail for each held block.
-- **`release`** names the UEP's idle exit as the end. Never `qdel` alone, and never the `daemon.pid` removal.
-- **Elsewhere it is still refused** (`mep_min_blocks`): nothing would end the blocks such a pool keeps.
+**`min_blocks ≥ 1` on a MEP is allowed only where the template fixes the UEP's idle exit** (D6, lifted where proven, 2026-11-30). loam relies on a held block ("`min_blocks=1` makes a debug block replace itself"), and no client can stop a facility's UEP. S3c showed that on Polaris such a block stays while work moves and ends with its UEP, about 6 minutes after the last result: Polaris's template fixes `idle_heartbeats_soft: 10` at the engine's 30 s heartbeat. That is the usual end, not a sure one (fix round 1, from the source):
+- The UEP's soft idle count lives in locals of the interchange's `_main_loop`, which restarts after any quiesce (one failed heartbeat publish). After that only `idle_heartbeats_hard` (48 h on Polaris) ends the UEP.
+- **The premise above is refuted:** parsl never starts a block to keep `min_blocks` without work; `min_blocks` only stops it scaling in. A cancel with a task still queued is replaced (S6), but for that task. So a held block ends at the latest at its own walltime.
+
+So:
+- **The terms** count a full walltime for each held block after the last result, and say the idle exit as the usual end.
+- **`release`** names both ends: usually the UEP's idle exit, at the latest each block's walltime. Never `qdel` alone, and never the `daemon.pid` removal.
+- **Elsewhere it is still refused** (`mep_min_blocks`): the user's decision keeps the gate, which now guards the "usually about 6 minutes" claim.
 
 **What loam changes:**
 - generate `set_env.sh` from the record (`HPC_GLOBUS_ENDPOINT_ID`, `HPC_ENDPOINT_CONFIG_JSON`, `HPC_NNODES`, `HPC_SYSTEM`);
@@ -464,7 +468,7 @@ Where §8 left a choice open, or the checkpoint (the coordinator's decisions, 20
 - **Not built:**
   - The universal graders (`_billed_start_idxs`) do not learn `export_handoff`; all three cells are scripted.
   - A handoff from a phase-3 campaign.
-- **D6 lifted where proven (2026-11-30, after S3c; `tests/test_handoff_d6_polaris.py` on the real Polaris template):** a MEP handoff with `min_blocks ≥ 1` is exported where the template fixes the UEP's idle exit, its terms counting that tail for each held block ([[handoff]]).
+- **D6 lifted where proven (2026-11-30, after S3c; `tests/test_handoff_d6_polaris.py` on the real Polaris template):** a MEP handoff with `min_blocks ≥ 1` is exported where the template fixes the UEP's idle exit, its terms counting a full walltime for each held block after the last result (fix round 1; the idle exit is the usual end) ([[handoff]]).
 
 #### Batch row sizing (designed and built 2026-11-04; PR 2 on `feat/batch-row-sizing`)
 
@@ -618,7 +622,7 @@ Run 2026-10-30 on a fake cluster unless noted; evidence in [[Batch spikes 2026-1
 - (a) Spike S6 now; build it opt-in after V1's consent work.
 - (b) Never.
 
-**Taken (a), 2026-10-30.** **Deferred, 2026-11-30, after S6:** an IRI cancel saves at most about 5 minutes per block, since the UEP's idle exit ends it anyway; it cannot end the UEP or find a pool's blocks; and it needs its own consent flow. Revisit only for a "stop now" need.
+**Taken (a), 2026-10-30.** **Deferred, 2026-11-30, after S6:** in the usual case an IRI cancel saves at most about 5 minutes per block, since the UEP's idle exit ends it anyway (otherwise a held block can bill on to its walltime); it cannot end the UEP or find a pool's blocks; and it needs its own consent flow. Revisit only for a "stop now" need.
 
 **D5. Login-node policy, and the substrate for SSH pools.**
 - (a) Annotate the entries, add a "persistent login-node process" line to `connect_facility`'s terms, ask SDSC and NERSC, and use a per-campaign UEP with parsl blocks once the sites answer.
@@ -632,7 +636,7 @@ Run 2026-10-30 on a fake cluster unless noted; evidence in [[Batch spikes 2026-1
 
 **Taken (a), 2026-10-30.** Terms the user cannot bound are not consent to a number. loam uses `min_blocks: 0` until S3 answers.
 
-**Lifted where proven, 2026-11-30, after S3c.** A MEP handoff with `min_blocks ≥ 1` is allowed only where the template fixes the UEP's idle exit. **Proven** means the template's `idle_heartbeats_soft` reads as a whole number above 0, and the heartbeat is known: the template's own `heartbeat_period`, or the engine's 30 s where it sets none. A computed or absent value is not proven. Polaris qualifies (10 × 30 s). The terms say a block stays while work moves and ends about 6 minutes after the last result; they count (soft + 2) heartbeats for each held block. Elsewhere it is still (a), with reason `mep_min_blocks`.
+**Lifted where proven, 2026-11-30, after S3c.** A MEP handoff with `min_blocks ≥ 1` is allowed only where the template fixes the UEP's idle exit. **Proven** means the template's top-level `idle_heartbeats_soft` reads as a whole number above 0, and the heartbeat is known: the template's own top-level `heartbeat_period`, or the engine's 30 s where it sets none. A computed or absent value, or one in a branch hpc-bridge cannot judge, is not proven. Polaris qualifies (10 × 30 s). The terms say a block stays while work moves and usually ends about 6 minutes after the last result, at the latest at its walltime; they count a full walltime for each held block (fix round 1: the idle count can restart, and parsl never starts a block to keep `min_blocks` without work, which also refutes this decision's premise). Elsewhere it is still (a), with reason `mep_min_blocks`.
 
 ## See also
 [[Batch spikes 2026-10-30]] · [[Batch spikes Polaris 2026-11-30]] · [[Batch design review 2026-10-30]] · [[Cost control]] · [[Resource shapes & the spend floor]] · [[Next priorities 2026-10]]
