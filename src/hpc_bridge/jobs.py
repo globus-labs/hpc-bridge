@@ -1585,23 +1585,44 @@ async def cancel(app: AppCtx, ident: str, mode: str = "drain") -> CancelResult:
                  or (j.get("state") == "reserved" and j["id"] not in app.jobs_admitting)]
         if natives or names:
             said = await _scancel(app, natives, pending_only=mode == "drain" and ident.startswith("job-"), names=names)
+    # batch phase 3a (review round 1): an envelope's campaigns are its too — its drain drains them, its abort aborts
+    # them (each its own pool only), and nothing of it is said to be over while one can still bill
+    camp_left: list[CancelResult] = []
+    if ENV_ID.match(ident):
+        from . import pool
+
+        for cp in led.campaigns(envelope_id=ident, states=("open", "paused", "aborting")):
+            r = await pool.cancel_campaign(app, cp["id"], mode)
+            if r.status != "down":
+                camp_left.append(r)
     await tick(app, envelope_ids=[eid])
     rows = [led.job(j["id"]) or j for j in rows]
     still = [j for j in rows if j.get("state") in JOB_LIVE and j.get("source") not in RESERVATIONS]
     e = led.envelope(eid)
-    if e is not None and e["state"] == "draining" and not still and ident.startswith("env-"):
+    if e is not None and e["state"] == "draining" and not still and not camp_left and ident.startswith("env-") \
+            and not led.campaigns(envelope_id=ident, states=("open", "paused", "aborting")):
         led.update_envelope(eid, state="closed", closed_at=_now())
     what = _cancel_words(said, [j for j in rows if j["id"] in {t["id"] for t in targets} and j.get("native_id")],
                          drain=mode == "drain") if acting and natives else ""
     if not what:
         what = "drained: it admits nothing more" if mode == "drain" else "nothing was cancelled"
-    status_ = "draining" if still else "down"
+    status_ = "draining" if still or camp_left else "down"
     listed = ", ".join(str(j.get("native_id") or f"{j['id']} (not yet submitted)") for j in still)
     again = " (abort ends them)" if mode == "drain" else " until it says down"
-    tail = (f" {len(still)} job(s) can still bill: {listed} — call cancel again{again}."
-            if still else " Nothing of it can bill now.")
-    return CancelResult(id=ident, status=status_, mode=mode, in_flight=len(still),  # type: ignore[arg-type]
-                        blocks_left=_left(still), notice=f"{ident}: {what}.{tail}")
+    tail = (f" {len(still)} job(s) can still bill: {listed} — call cancel again{again}." if still else "")
+    if camp_left:
+        def _one(r: CancelResult) -> str:
+            listed_ = ", ".join(b.job_id or "?" for b in r.blocks_left)
+            return f"{r.id} ({r.in_flight} row(s) out" + (f", job(s) {listed_} listed" if listed_ else "") + ")"
+
+        tail += (" Its campaign(s) can still bill: " + "; ".join(_one(r) for r in camp_left)
+                 + f" — call cancel('{ident}', '{mode}') again until it says down.")
+    if not still and not camp_left:
+        tail = " Nothing of it can bill now."
+    left = _left(still) + [b for r in camp_left for b in r.blocks_left]
+    return CancelResult(id=ident, status=status_, mode=mode,  # type: ignore[arg-type]
+                        in_flight=len(still) + sum(r.in_flight for r in camp_left),
+                        blocks_left=left, notice=f"{ident}: {what}.{tail}")
 
 
 # ---- D2: the gate and the adoption after the fact (round 3, the user's decision: what the design says) ---------------

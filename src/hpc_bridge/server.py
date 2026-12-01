@@ -1421,8 +1421,9 @@ async def _stop_endpoint(app: AppCtx, jobs: str | None = None, handoffs: str | N
     # the scope rides THIS call's context (a concurrent stop has its own): never shared state (review round 1, item 2)
     keep = handoff.scope_of(items) if ssh and items and handoffs == "keep" else None
     if camps and campaigns == "keep":
-        theirs = poolmode.keep_scope(camps)
-        keep = theirs if keep is None else (keep[0] + theirs[0], keep[1] + theirs[1])
+        theirs = await poolmode.keep_scope(app, camps)
+        if theirs[0] or theirs[1]:   # a campaign with no user endpoint yet has no block to spare (review round 1)
+            keep = theirs if keep is None else (keep[0] + theirs[0], keep[1] + theirs[1])
     scope_set = scheduler_ops.RELEASE_KEEP.set(keep)
     try:
         st = await _stop_endpoint_jobs(app, jobs, t0=t0)

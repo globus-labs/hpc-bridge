@@ -433,9 +433,11 @@ async def test_the_first_call_states_the_terms_and_records_and_starts_nothing(wo
 
 async def test_the_yes_opens_the_campaign_with_no_block_and_reserves_its_worst_case(world):
     """`campaign_no_block_before_admission`: init_blocks 0 — the yes opens the envelope and records the campaign; no
-    canary, no task, no block until a row is admitted."""
+    canary, no task, no block until a row is admitted. (Review round 1: the yes follows the ask — a yes with no
+    proposal before it asks, phase 2a's rule.)"""
     from hpc_bridge import server
 
+    assert (await _open(world.app)).phase == "needs_confirmation"
     out = await _open(world.app, confirm_spend=True)
     assert out.phase == "open", out
     c = out.campaign
@@ -454,7 +456,9 @@ async def test_a_queue_minimum_charge_raises_the_pools_idle_release_and_is_count
     out = await _open(w.app, {**POOL, "partition": "preempt", "walltime": "02:00:00"})
     assert out.phase == "needs_confirmation", out
     assert out.terms.max_idletime_s == pytest.approx(7200.0) and out.terms.min_charge_h == pytest.approx(2.0)
-    assert out.terms.worst_case == pytest.approx(2 * 4 * (24 + 2), abs=0.05), out.terms
+    # review round 1: each slot's blocks drain at 6705 s (walltime 7200 − 375 − 120) and restart, each billed the 2 h
+    # minimum: ⌈24 h ÷ 6705 s⌉ + 1 = 14 blocks a slot, not 24 h + one block
+    assert out.terms.worst_case == pytest.approx(2 * 4 * 14 * 2, abs=0.05), out.terms
 
 
 @pytest.mark.parametrize("partition,walltime", [("main", "01:00:00"), ("preempt", "01:00:00"), ("preempt", "03:00:00")])

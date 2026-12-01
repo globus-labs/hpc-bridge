@@ -80,9 +80,10 @@ MIN_IDLE_S = 30.0
 MAX_IDLE_S = 86400.0
 WALLS_KEPT = 64
 TICK_S = 2.0
-# a user endpoint the manager is asked to start comes up within its grace for a cached start request (30 s,
-# scheduler_ops._EVIDENCE_SETTLED_S's reasoning): until then, no user endpoint on the login node is no evidence
-START_GRACE_S = 40.0
+IDLE_TICK_S = 10.0             # the background pass while nothing of the campaign is out (its deadline still acts)
+SEND_GRACE_S = 60.0            # an abort is `down` only this long after the last send and the abort (S5: a stray
+                               # submit revived a user endpoint and a block in ~18 s)
+REST_EVERY_S = 10.0            # how often a restarted server pulls the chunks it holds no future for
 PHASE = {"open": "open", "paused": "needs_confirmation", "aborting": "draining", "closed": "closed"}
 _WALLTIME = re.compile(r"^(\d{1,3}-)?\d{1,3}:\d{2}:\d{2}$")
 _NAME = re.compile(r"^[A-Za-z0-9_.:-]{1,64}$")
@@ -198,14 +199,23 @@ def drain_period_s(walltime_s: float, task_walltime_s: float) -> int:
 
 
 def worst_case(*, max_blocks: int, rate: float, walltime_s: float, idle_s: float, min_charge_h: float | None,
-               horizon_s: float) -> float:
-    """The most a pool can bill to its deadline (the handoff's rule, §3): blocks back to back over the horizon, each
-    charged at least the queue's minimum (an idle release shorter than it pays it again on each new block), plus one
-    block started just before the deadline. `rate`: one block's billing per hour."""
-    wall_h, idle_h, hours = float(walltime_s) / 3600, float(idle_s) / 3600, max(0.0, float(horizon_s)) / 3600
+               horizon_s: float, drain_s: float | None = None, scheduler: str = "slurm") -> float:
+    """The most a pool can bill to its deadline. Each of its `max_blocks` slots holds one block at a time (parsl counts
+    a draining block among them), back to back. `rate`: one block's billing per hour.
+    - With no minimum charge a block bills its run: a slot bills at most the horizon, plus the block that straddles the
+      deadline (a whole walltime) — and on PBS, which has no --deadline, one more started after it for rows already out.
+    - With a minimum charge each block bills max(its run, the minimum) ≤ max(walltime, minimum), and a slot's blocks are
+      counted, not its hours: a block lives at least min(idle release, drain_period) — a busy one drains at its
+      drain_period and parsl starts the next for the work queued (review round 1: `min(idle, walltime)` had missed the
+      drain cycle) — so at most ⌈horizon ÷ that⌉ start before the deadline, plus one (two on PBS) after."""
+    wall_h, hours = float(walltime_s) / 3600, max(0.0, float(horizon_s)) / 3600
+    after = 2 if scheduler == "pbs" else 1
     mc = float(min_charge_h or 0.0)
-    factor = max(1.0, mc / min(idle_h, wall_h)) if mc and min(idle_h, wall_h) > 0 else 1.0
-    return float(max_blocks) * float(rate) * (hours * factor + max(wall_h, mc))
+    if not mc:
+        return float(max_blocks) * float(rate) * (hours + after * wall_h)
+    life = min(float(idle_s), float(drain_s if drain_s else walltime_s), float(walltime_s))
+    n = math.ceil(max(0.0, float(horizon_s)) / max(1.0, life)) + after
+    return float(max_blocks) * float(rate) * n * max(mc, wall_h)
 
 
 # ---- the login-node commands (run over the free login shape, never a fresh SSH) --------------------------------------
@@ -256,22 +266,44 @@ def listing_cmd(scheduler: str, eid: str, token: Any) -> str:
         query = 'squeue -u "$USER" -h -O "JobID:30,StdOut:1024"'
         prog = 'BEGIN{k=split(x,X," ")} index($0,m){h=0; for(i=1;i<=k;i++) if(index($0, X[i] "/")) h=1; if(h) print $1}'
         pick = f"awk -v m={m} -v x=\"$x\" {shlex.quote(prog)}"
+    core = shlex.quote(f"========== Core Endpoint begins: {eid}")
+    js = shlex.quote(f'"endpoint_id": "{eid}"')
     return ('pl=$(ps -ww -U "$(id -u)" -o args= 2>/dev/null); '
             + _scope_sh(eid, ((), (n,)))
             + 'c=0; for u in $x; do k=$(printf "%s\\n" "$pl" | awk -v m="$u" \'index($0,m){c++} END{print c+0}\'); '
               'c=$((c + k)); done; echo "HPCB_POOL_PROCS $c"; '
+              # the manager's own log (the directory outside the user endpoints' that names this endpoint): each user
+              # endpoint's last start and last exit, by line
+            + f'r="{_GC_DIR}"; mg=""; for d in "$r"/*/; do d=${{d%/}}; case "$d" in "$r"/uep.*) continue;; esac; '
+              f'if grep -qF {js} "$d/endpoint.json" 2>/dev/null || grep -qxF {core} "$d/endpoint.log" 2>/dev/null; '
+              'then mg="$d/endpoint.log"; fi; done; '
+              'for u in $x; do if [ -n "$mg" ] && [ -r "$mg" ]; then echo "HPCB_POOL_MGR $u $(awk -v m="$u" '
+            + shlex.quote(_MGR_EXIT_AWK) + ' "$mg")"; else echo "HPCB_POOL_MGR_FAILED $u"; fi; done; '
               'if [ -z "$(printf %s "$x" | tr -d " ")" ]; then echo "HPCB_POOL_NOUEP"; echo "HPCB_POOL_JOBS"; '
             f'elif q=$({query} 2>/dev/null); then echo "HPCB_POOL_JOBS $(printf \'%s\\n\' "$q" | {pick} | '
               "tr '\\n' ' ')\"; else echo HPCB_POOL_JOBS_FAILED; fi")
 
 
+# The manager's log, for one user endpoint's directory `m`: the line of its last start and of its last exit (the
+# manager's own words for a child that ended: scheduler_ops._MGR_AWK's phrases).
+_MGR_EXIT_AWK = ("index($0,m){if(index($0,\"Creating new user endpoint\"))s=NR; "
+                 "if(index($0,\"Command stopped normally\")||index($0,\"Command terminated by signal\")||"
+                 "index($0,\"Command return code\")||index($0,\"Command unknown return code\"))x=NR} "
+                 "END{print (s+0)\" \"(x+0)}")
+
+
 @dataclass
 class Listing:
+    """What a stop channel reads of a pool: `jobs` still listed, `procs` of its user endpoint(s), `no_uep` (none ever
+    started), `exited` (the manager's log shows every one of them exit, with no start after: True; not: False; the log
+    unread: None)."""
+
     ok: bool
     jobs: list[str] = field(default_factory=list)
     procs: int = 0
     no_uep: bool = False
     said: str = ""
+    exited: bool | None = None
 
 
 def parse_listing(text: str) -> Listing:
@@ -280,12 +312,19 @@ def parse_listing(text: str) -> Listing:
     if procs is None or jobs_ is None or "HPCB_POOL_JOBS_FAILED" in (text or ""):
         return Listing(False, said=(text or "").strip()[-200:] or "the login shape did not answer")
     ids = [j for j in (jobs_.group(1) or "").split() if re.fullmatch(r"[0-9]+(?:\[\d*\])?(?:\.[\w.-]+)?", j)]
-    return Listing(True, ids, int(procs.group(1)), "HPCB_POOL_NOUEP" in text)
+    mgr = re.findall(r"^HPCB_POOL_MGR \S+ (\d+) (\d+)\s*$", text or "", re.M)
+    exited: bool | None
+    if "HPCB_POOL_MGR_FAILED" in (text or ""):
+        exited = None
+    else:
+        exited = all(int(x) > 0 and int(x) > int(st) for st, x in mgr) if mgr else None
+    return Listing(True, ids, int(procs.group(1)), "HPCB_POOL_NOUEP" in text, exited=exited)
 
 
 # ---- a chunk's wrapper -----------------------------------------------------------------------------------------------
 
 _DRIVER = r"""umask 077
+echo "HPCB_CHUNK @@CHUNK@@"
 __hc_d=$(mktemp -d "${TMPDIR:-/tmp}/hpcb-chunk-XXXXXX") || { echo "HPCB_CHUNK_FAILED no temporary directory"; exit 75; }
 trap 'rm -rf "$__hc_d"' EXIT
 if ! printf %s @@B64@@ | base64 --decode | gzip -dc > "$__hc_d/rows.sh"; then
@@ -310,13 +349,16 @@ exit 0
 
 def chunk_script(command: str, rows: list[tuple[int, int, Any]], *, results_dir: str, batch_id: str,
                  task_walltime_s: float, span_s: float = CHUNK_SPAN_S, session: session_shell.Session | None = None,
-                 names: set[str] | None = None, env_rec: dict[str, Any] | None = None) -> str:
+                 names: set[str] | None = None, env_rec: dict[str, Any] | None = None, chunk: str = "-") -> str:
     """The script one campaign task runs: its rows (index, attempt, row), each under phase 1's own wrapper
     (`batch.task_script`: its attempt claim, its own task_walltime_s, its output files, its HPCB_RESULT line), in
     order — the next one only while the task is younger than `span_s` and the batch has no CANCELLED marker;
     `HPCB_UNSTARTED <index>` for each row it never started (no attempt was claimed for it). The rows' wrappers travel
     gzipped (they are near-identical) and are unpacked into a private temporary directory. `results_dir` is the
-    batch's base: its own directory is `batch.batch_dir(results_dir, batch_id)`."""
+    batch's base: its own directory is `batch.batch_dir(results_dir, batch_id)`. Its first line names its `chunk` (the
+    ledger's key for its rows): a restarted server finds a task it never recorded by it."""
+    if not re.fullmatch(r"[-a-z0-9]{1,40}", chunk):
+        raise ValueError(f"not a chunk key: {chunk!r}")
     rd = batch.batch_dir(results_dir, batch_id)
     if names is None:
         names = {"index"}
@@ -340,7 +382,7 @@ def chunk_script(command: str, rows: list[tuple[int, int, Any]], *, results_dir:
     idx = " ".join(str(int(i)) for i, _a, _r in rows)
     return (_DRIVER.replace("@@B64@@", shlex.quote(blob)).replace("@@IDX@@", idx)
             .replace("@@SPAN@@", span).replace("@@RD@@", batch.quoted_dir(rd))
-            .replace("@@CANCEL@@", batch.CANCEL_MARKER))
+            .replace("@@CANCEL@@", batch.CANCEL_MARKER).replace("@@CHUNK@@", chunk))
 
 
 @dataclass
@@ -348,6 +390,7 @@ class ChunkResult:
     reports: list[batch.TaskReport] = field(default_factory=list)
     unstarted: list[int] = field(default_factory=list)
     failed: str | None = None
+    chunk: str | None = None
 
 
 def parse_chunk(stdout: str | None) -> ChunkResult:
@@ -362,6 +405,8 @@ def parse_chunk(stdout: str | None) -> ChunkResult:
             out.unstarted.append(int(m.group(1)))
         elif line.startswith("HPCB_CHUNK_FAILED"):
             out.failed = line[len("HPCB_CHUNK_FAILED"):].strip() or "the chunk could not run"
+        elif m2 := re.match(r"^HPCB_CHUNK ([-a-z0-9]{1,40})\s*$", line):
+            out.chunk = m2.group(1)
     return out
 
 
@@ -469,6 +514,10 @@ class _Live:
     names: dict[str, set[str]] = field(default_factory=dict)    # batch id -> its placeholder names
     loop: asyncio.Task[None] | None = None
     passing: asyncio.Lock = field(default_factory=asyncio.Lock)
+    ids_seen: set[str] = field(default_factory=set)              # chunks whose task id is on the record
+    groups: set[str] = field(default_factory=set)                # task groups on the record
+    last_rest: float = 0.0
+    last_abort: float = 0.0
 
 
 def _led(app: AppCtx) -> Any:
@@ -525,10 +574,23 @@ def _chunk_now(led: Any, camp: dict[str, Any]) -> int:
 
 
 def _runner_for(app: AppCtx, camp: dict[str, Any]) -> Any:
+    """The pool's runner: for the campaign's OWN endpoint and its recorded config (never the bound endpoint's: a server
+    bound elsewhere never sends a campaign's rows — `_elsewhere`)."""
     uec = _uec(camp)
     ceiling = chunk_bound_s(float(camp["task_walltime_s"])) + 60.0
-    return app.runner_factory(_eid(app) or camp.get("endpoint_id"), user_endpoint_config=uec, walltime=ceiling,
+    return app.runner_factory(str(camp.get("endpoint_id") or ""), user_endpoint_config=uec, walltime=ceiling,
                               timeout=min(30.0, ceiling))
+
+
+def _elsewhere(app: AppCtx, camp: dict[str, Any]) -> str | None:
+    """Why this server cannot run the campaign's pool here, or None: it is bound to another endpoint or facility than
+    the campaign's (its rows, its user endpoint and its stop are that endpoint's alone)."""
+    eid, fac = camp.get("endpoint_id"), camp.get("facility")
+    if app.state.endpoint_id != eid or (fac and jobs.facility_key(app) != fac):
+        return (f"{camp['id']} runs on endpoint {eid} of {fac or 'its facility'}, and this server is bound to "
+                f"{app.state.endpoint_id or 'no endpoint'}: connect_facility to {fac or 'that facility'} first. "
+                "Nothing was sent")
+    return None
 
 
 def _live(app: AppCtx, camp: dict[str, Any]) -> _Live:
@@ -602,6 +664,9 @@ def _refresh(app: AppCtx, camp: dict[str, Any]) -> dict[str, Any]:
     led = _led(app)
     if camp["state"] in ("open",) and not _mine(app, camp) and not led.holder_alive(_owner_row(camp)):
         camp = _set_state(app, camp, "restart", reason="restart")
+    e = led.envelope(camp.get("envelope_id") or "")
+    if camp["state"] == "open" and e is not None and e["state"] not in ("open", "exhausted"):
+        camp = _set_state(app, camp, "drain", reason="envelope")   # its envelope admits nothing more
     if camp["state"] in ("open", "paused") and _now() >= float(camp["deadline"]) and camp.get("pause_reason") != \
             "deadline":
         camp = _set_state(app, camp, "deadline", reason="deadline")
@@ -688,15 +753,21 @@ def _plan(app: AppCtx, spec: PoolSpec, deadline: float, backstop: str | None) ->
     workers = spec.workers_per_node or spec.gpus or size.gpus or size.cores or None
     uec = _pool_uec(app, spec, workers=workers, idle_s=idle)
     horizon = max(0.0, deadline - _now())
+    sched = jobs.scheduler_of(app)
     worst = worst_case(max_blocks=spec.max_blocks, rate=float(rate), walltime_s=spec.walltime_s, idle_s=idle,
-                       min_charge_h=min_h, horizon_s=horizon)
+                       min_charge_h=min_h, horizon_s=horizon, drain_s=spec.drain_period_s, scheduler=sched)
     worst = jobs._up(worst, 2)
-    mc = f", each charged at least {min_h:g} h" if min_h else ""
-    basis = (f"{spec.max_blocks} block(s) × {_g(float(rate))} {jobs.UNIT}/h, back to back for the "
-             f"{horizon / 3600:.4g} h to the deadline{mc}, plus one more of {spec.walltime} started just before it")
+    after = "two more (PBS has no --deadline)" if sched == "pbs" else "one more"
+    if min_h:
+        life = min(idle, float(spec.drain_period_s), spec.walltime_s)
+        basis = (f"{spec.max_blocks} block slot(s) × {_g(float(rate))} {jobs.UNIT}/h: each slot's blocks live at least "
+                 f"{life:g} s (the idle release or the drain period), so ⌈{horizon / 3600:.4g} h ÷ that⌉ of them start "
+                 f"before the deadline, plus {after}, each charged max({min_h:g} h minimum, {spec.walltime} walltime)")
+    else:
+        basis = (f"{spec.max_blocks} block(s) × {_g(float(rate))} {jobs.UNIT}/h, back to back for the "
+                 f"{horizon / 3600:.4g} h to the deadline, plus {after} of {spec.walltime} past it")
     partition = uec.get("partition")
     account = uec.get("account") or None
-    sched = jobs.scheduler_of(app)
     terms = CampaignTerms(
         facility=jobs.facility_key(app), scheduler=sched, account=account, partition=partition, nodes_per_block=1,
         max_blocks=spec.max_blocks, init_blocks=0, min_blocks=0, cores_per_node=size.cores,
@@ -713,9 +784,16 @@ def _key(app: AppCtx, spec: PoolSpec) -> tuple[Any, ...]:
     return (jobs.facility_key(app), json.dumps(spec.asked(), sort_keys=True, default=str))
 
 
+def _narrowed(theirs: Any, call: Any) -> int | None:
+    """An envelope's limit as a call may state it: the envelope's own (the user's consent) — lowered by the call,
+    never raised. With no envelope yet the call's is the one the yes approves."""
+    vals = [int(v) for v in (theirs, call) if v]
+    return min(vals) if vals else None
+
+
 def _limit_refusal(led: Any, e: dict[str, Any] | None, req: EnvelopeRequest, spec: PoolSpec) -> str | None:
-    mcb = req.max_concurrent_blocks if req.max_concurrent_blocks is not None else (e or {}).get(
-        "max_concurrent_blocks")
+    mcb = _narrowed((e or {}).get("max_concurrent_blocks"), req.max_concurrent_blocks) if e else \
+        req.max_concurrent_blocks
     if mcb:
         held = sum(int(c["max_blocks"]) for c in led.campaigns(envelope_id=e["id"], states=("open", "paused",
                                                                                           "aborting"))) if e else 0
@@ -723,10 +801,12 @@ def _limit_refusal(led: Any, e: dict[str, Any] | None, req: EnvelopeRequest, spe
             return (f"the envelope's max_concurrent_blocks is {int(mcb)}: its campaigns hold {held} block(s) at most "
                     f"already, and this pool asks for {spec.max_blocks} more — ask the user for a larger "
                     "max_concurrent_blocks, or a smaller max_blocks")
-    mnb = req.max_nodes_per_block if req.max_nodes_per_block is not None else (e or {}).get("max_nodes_per_block")
+    mnb = _narrowed((e or {}).get("max_nodes_per_block"), req.max_nodes_per_block) if e else req.max_nodes_per_block
     if mnb and spec.nodes > int(mnb):
         return f"{spec.nodes} nodes is over the envelope's max_nodes_per_block {int(mnb)}"
-    parts = req.partitions or json.loads((e or {}).get("partitions") or "[]")
+    theirs = json.loads((e or {}).get("partitions") or "[]") if e else []
+    parts = ([x for x in theirs if not req.partitions or x in req.partitions] if theirs else
+             list(req.partitions or []))
     if parts and spec.partition and spec.partition not in parts:
         return f"partition {spec.partition!r} is not one the envelope allows ({', '.join(parts)})"
     return None
@@ -799,7 +879,7 @@ async def open_campaign(app: AppCtx, *, pool: Any = None, envelope: Any = None, 
         return CampaignResult(phase="needs_confirmation", reason="envelope_limit", terms=plan.terms,
                               notice=f"{why}. Nothing was opened.")
     if mine is not None:
-        return await _open_in(app, mine, plan, proposal=None)
+        return await _open_in(app, mine, plan, proposal=None, limit_blocks=req.max_concurrent_blocks)
     # no envelope of this session here: propose one (the campaign's terms), or open it on the yes
     accts = req.accounts or ([account] if account else [])
     read, held, unread = await jobs._held_now(app, accts or [account or ""], [], deadline - _now(),
@@ -834,16 +914,23 @@ async def open_campaign(app: AppCtx, *, pool: Any = None, envelope: Any = None, 
                                   f"{held_note} Ask the user to approve at least "
                                   f"{jobs._gu(held_sum + plan.terms.worst_case)}, or a smaller pool — do not split the "
                                   "work to fit. Nothing was opened."))
-    # a yes opens at a figure the user saw: the proposal's, or — with no proposal before it — this campaign's own worst
-    # case when nothing else is held (the yes is to exactly these terms, which the answer returns); otherwise asked
-    again = confirm_spend and req.cap is None and prop is None and held_sum > 0
+    # a yes opens only at a figure an answer of this server showed (phase 2a's rule, review round 1): the proposal's;
+    # with no proposal before it (a restart, the question skipped), or with what is held grown past it, it is proposed
+    again = confirm_spend and req.cap is None and (prop is None or need > float(prop["cap"]) + 1e-9)
     if not confirm_spend or again or not read:
         if req.cap is None:
             app.campaign_proposals[key] = {"cap": cap, "held": held_sum, "at": _now(), "deadline": deadline}
+        why_again = ""
+        if again and prop is not None:
+            why_again = (f"What is held changed since the proposal ({jobs._gu(float(prop['held']))} then, "
+                         f"{jobs._gu(held_sum)} now), so the yes is not taken at a figure the user did not see: this "
+                         "is the proposal again. ")
+        elif again:
+            why_again = ("No proposal of this server came before this yes (a restart, or the question was skipped), "
+                         "so nothing is opened at a figure the user did not see: this is the proposal. ")
         return CampaignResult(phase="needs_confirmation", reason="envelope_needed", terms=plan.terms, envelope=proposed,
                               notice=(
-                                  ("No proposal of this server came before this yes, and other jobs are held: this is "
-                                   "the proposal. " if again else "")
+                                  why_again
                                   + f"This campaign needs the user's yes to a budget envelope first — nothing was "
                                   f"opened or started. The pool: {plan.terms.basis} = at most "
                                   f"{jobs._gu(plan.terms.worst_case)} {jobs.UNIT}; init_blocks 0 (no block starts "
@@ -897,7 +984,7 @@ async def _offer_again(app: AppCtx, e: dict[str, Any], spec: PoolSpec, req: Enve
 
 
 async def _open_in(app: AppCtx, e: dict[str, Any], plan: _Plan, *, proposal: Any,
-                   local: str | None = None) -> CampaignResult:
+                   local: str | None = None, limit_blocks: int | None = None) -> CampaignResult:
     """Reserve the campaign's worst case in envelope `e` (BEGIN IMMEDIATE: it fits, or nothing is recorded), then
     record the campaign with its own block request and build its pool's runner. No task is sent: init_blocks 0."""
     led = _led(app)
@@ -927,7 +1014,7 @@ async def _open_in(app: AppCtx, e: dict[str, Any], plan: _Plan, *, proposal: Any
         led.reserve_job(e["id"], job_id, session=app.session_token, worst_case=plan.terms.worst_case,
                         nodes=1, account=plan.account, partition=plan.partition, source="campaign",
                         walltime_s=plan.spec.walltime_s, rate=plan.rate, min_charge_h=plan.min_h,
-                        deadline=float(e["deadline"]))
+                        deadline=float(e["deadline"]), blocks=plan.spec.max_blocks, limit_blocks=limit_blocks)
     except EnvelopeExhausted as exc:
         info = jobs.envelope_info(app, led.envelope(e["id"]) or e)
         return CampaignResult(phase="needs_confirmation", reason="envelope_exhausted", terms=plan.terms, envelope=info,
@@ -954,6 +1041,7 @@ async def _open_in(app: AppCtx, e: dict[str, Any], plan: _Plan, *, proposal: Any
     camp = led.campaign(cid)
     assert camp is not None
     _live(app, camp)
+    _start_loop(app, cid)   # its deadline acts with no tool call (review round 1)
     batch._journal({"event": "campaign.open", "campaign_id": cid, "max_blocks": plan.spec.max_blocks,
                     "worst_case": terms.worst_case})
     info = jobs.envelope_info(app, led.envelope(e["id"]) or e)
@@ -991,6 +1079,13 @@ async def _resume(app: AppCtx, cid: str, *, confirm_spend: bool) -> CampaignResu
     if _now() >= float(camp["deadline"]):
         return _refused("closed", f"{cid}'s deadline has passed: it cannot be resumed. Open a new campaign.",
                         campaign=info_of(app, camp), terms=terms)
+    if (why := _elsewhere(app, camp)) is not None:
+        return _refused("elsewhere", f"Refused: {why}.", campaign=info_of(app, camp), terms=terms)
+    e0 = led.envelope(camp.get("envelope_id") or "")
+    if e0 is not None and e0.get("approved_by") != app.session_token and jobs._owner_alive(app, e0):
+        return _refused("invalid", f"{cid}'s envelope {e0['id']} is another hpc-bridge session's, whose server still "
+                                   f"runs: only that session admits for it. status('{cid}') reads it from here.",
+                        campaign=info_of(app, camp), terms=terms)
     reason = camp.get("pause_reason") or "restart"
     if not confirm_spend:
         return CampaignResult(phase="needs_confirmation", reason="restart" if reason in ("restart", "new_session")
@@ -1005,10 +1100,13 @@ async def _resume(app: AppCtx, cid: str, *, confirm_spend: bool) -> CampaignResu
     led.update_campaign(cid, session=app.session_token, owner_host=own.host, owner_pid=own.pid,
                         owner_start=own.started, heartbeat=_now())
     camp = _set_state(app, {**camp, "session": app.session_token}, "resume", reason=None)
-    app.campaigns.pop(cid, None)
-    _live(app, camp)
+    old = app.campaigns.pop(cid, None)
+    live = _live(app, camp)
+    if old is not None:   # this process's own chunks still out: kept, never sent again
+        live.futures, live.ids_seen = old.futures, old.ids_seen
+    await _reconcile(app, camp, live)
     async with app.lock:
-        admitted = _admit(app, camp)
+        admitted = _admit(app, led.campaign(cid) or camp)
     _start_loop(app, cid)
     camp = led.campaign(cid) or camp
     return CampaignResult(phase="open", campaign=info_of(app, camp), terms=terms, envelope=_envelope_of(app, camp),
@@ -1035,7 +1133,7 @@ def _admit(app: AppCtx, camp: dict[str, Any]) -> int:
     """Fill the campaign's window: each free task takes the next chunk of the batch with the fewest tasks out (round
     robin), reserved in the ledger (BEGIN IMMEDIATE: open, this session's, not retired, a free slot) and sent to the
     pool's own runner. Callers hold app.lock."""
-    if camp["state"] != "open" or not _mine(app, camp):
+    if camp["state"] != "open" or not _mine(app, camp) or _elsewhere(app, camp) is not None:
         return 0
     led = _led(app)
     live = _live(app, camp)
@@ -1058,7 +1156,8 @@ def _admit(app: AppCtx, camp: dict[str, Any]) -> int:
         chunk = "c" + secrets.token_hex(8)
         try:
             rows = led.reserve_chunk(cid, b["id"], batch.owner_of(app), k, window=win, chunk=chunk,
-                                     uec_hash=live.uec_hash, endpoint_id=_eid(app), session=app.session_token)
+                                     uec_hash=live.uec_hash, endpoint_id=str(camp.get("endpoint_id") or ""),
+                                     session=app.session_token)
         except (CampaignNotOpen, RetiredConfig):
             break
         if not rows:
@@ -1067,7 +1166,7 @@ def _admit(app: AppCtx, camp: dict[str, Any]) -> int:
         script = chunk_script(str(b["command"]), [(t.index, t.attempt, t.row) for t in rows],
                               results_dir=str(b["results_dir"]), batch_id=b["id"],
                               task_walltime_s=float(b["task_walltime_s"]), session=session,
-                              names=_names_of(led, live, b["id"]), env_rec=_env_rec(b))
+                              names=_names_of(led, live, b["id"]), env_rec=_env_rec(b), chunk=chunk)
         try:
             fut = live.runner.submit(script)
         except Exception as exc:  # noqa: BLE001 - never sent: the rows go back as they were
@@ -1077,17 +1176,46 @@ def _admit(app: AppCtx, camp: dict[str, Any]) -> int:
             print(f"hpc-bridge: campaign {cid} chunk was not sent ({type(exc).__name__}: {exc})")
             break
         live.futures[chunk] = fut
+        led.update_campaign(cid, last_send_at=_now())
         tid = getattr(fut, "task_id", None)
         for t in rows:
             if tid:
                 led.set_task_id(b["id"], t.index, t.attempt, str(tid))
+                live.ids_seen.add(chunk)
             batch._journal({"event": "batch.admit", "batch_id": b["id"], "campaign_id": cid, "index": t.index,
                             "attempt": t.attempt, "task_id": tid, "chunk": chunk, "rows": len(rows),
                             "in_flight": led.chunks_out(cid), "capacity": win})
         sent += 1
     if sent:
         led.update_campaign(cid, heartbeat=_now())
+        _note_group(app, camp, live)
     return sent
+
+
+def _note_group(app: AppCtx, camp: dict[str, Any], live: _Live) -> None:
+    """The pool runner's task group, once the service minted it, on the record: a restarted server finds there the
+    chunks whose ids it never recorded."""
+    tg = getattr(live.runner, "task_group_id", None)
+    if tg and str(tg) not in live.groups:
+        _led(app).add_task_group(camp["id"], str(tg))
+        live.groups.add(str(tg))
+
+
+def _note_ids(app: AppCtx, camp: dict[str, Any], live: _Live) -> None:
+    """Task ids the SDK set after the submit returned (its submitter thread sends, and the service answers, later):
+    recorded on the chunk's rows as soon as they exist — the moment of the actual send, which the abort's grace counts
+    from."""
+    led = _led(app)
+    for chunk, fut in list(live.futures.items()):
+        tid = getattr(fut, "task_id", None)
+        if not tid or chunk in live.ids_seen:
+            continue
+        for t in led.chunk_rows(chunk):
+            if t["state"] in HOLDING and not t.get("task_id"):
+                led.set_task_id(t["batch_id"], int(t["idx"]), int(t["attempt"]), str(tid))
+        live.ids_seen.add(chunk)
+        led.update_campaign(camp["id"], last_send_at=_now())
+    _note_group(app, camp, live)
 
 
 _FIELDS = ("rc", "tail", "stderr_tail", "stdout_path", "stdout_bytes", "truncated", "job_id", "host", "workers",
@@ -1115,24 +1243,35 @@ def _collect(app: AppCtx, camp: dict[str, Any]) -> dict[str, Any]:
     live = app.campaigns.get(camp["id"])
     if live is None:
         return camp
-    led = _led(app)
-    walls = _walls(camp)
-    seen = json.loads(camp.get("blocks_seen") or "[]")
-    workers = camp.get("workers_seen")
+    _note_ids(app, camp, live)
     for chunk, fut in list(live.futures.items()):
         if not fut.done():
             continue
         live.futures.pop(chunk, None)
-        rows = [r for r in led.chunk_rows(chunk) if r["state"] in HOLDING]
-        if not rows:
-            continue
-        bid = rows[0]["batch_id"]
-        b = led.batch(bid)
         try:
             res = fut.result()
             err = None
         except Exception as exc:  # noqa: BLE001 - the endpoint's verdict on the whole task
             res, err = None, f"{type(exc).__name__}: {exc}"
+        _settle_chunk(app, camp, chunk, res, err)
+    _finish_batches(app, camp["id"])
+    return _led(app).campaign(camp["id"]) or camp
+
+
+def _settle_chunk(app: AppCtx, camp: dict[str, Any], chunk: str, res: Any, err: str | None) -> None:
+    """One chunk's answer — its future's, or a REST pull's after a restart: its rows settled from their own results,
+    the rows it never started back to the backlog (cancelled once their batch is), a duplicate attempt holding its slot
+    as submit_unknown (its first copy's result is still to come), the block's workers and job learnt, the rows' walls
+    kept for the next chunk's size. A row its chunk said nothing of is lost, on that evidence."""
+    led = _led(app)
+    camp = led.campaign(camp["id"]) or camp
+    walls = _walls(camp)
+    seen = json.loads(camp.get("blocks_seen") or "[]")
+    workers = camp.get("workers_seen")
+    rows = [r for r in led.chunk_rows(chunk) if r["state"] in HOLDING]
+    if rows:
+        bid = rows[0]["batch_id"]
+        b = led.batch(bid)
         got = parse_chunk(batch._shell_fields(res)[1]) if res is not None else ChunkResult()
         if got.failed and not got.reports:
             err = err or f"the chunk could not run: {got.failed}"
@@ -1144,8 +1283,11 @@ def _collect(app: AppCtx, camp: dict[str, Any]) -> dict[str, Any]:
                 continue
             done.add(key)
             if rep.duplicate:
-                state = "lost"
-            elif rep.cancelled:
+                led.settle(bid, rep.index, rep.attempt, "submit_unknown", only_from=HOLDING, unknown_since=_now(),
+                           evidence="a duplicate attempt (a retried send ran it twice): its first copy's result is "
+                                    "still to come")
+                continue
+            if rep.cancelled:
                 state = "cancelled"
             elif rep.rc == 0:
                 state = "done"
@@ -1181,8 +1323,74 @@ def _collect(app: AppCtx, camp: dict[str, Any]) -> dict[str, Any]:
     if workers:
         upd["workers_seen"] = int(workers)
     led.update_campaign(camp["id"], **upd)
+
+
+async def _reconcile(app: AppCtx, camp: dict[str, Any], live: _Live) -> None:
+    """After a restart (§4, as phase 1): the chunks a dead server sent, which this process holds no future for. One
+    whose task id is on the record is pulled by REST and settled from its answer (pending: it may still run, and holds
+    its slot). One whose id was never recorded is looked for in the campaign's task groups: a task the ledger does not
+    know is pulled, and its answer names its chunk (`HPCB_CHUNK`); once every task of the groups is accounted for, a row
+    still without one was never sent — its server is dead, so it never will be — and goes back to the backlog."""
+    led = _led(app)
+    stray = [t for t in led.campaign_holding(camp["id"]) if t.get("chunk") not in live.futures]
+    if not stray or (live.last_rest and _now() - live.last_rest < REST_EVERY_S):
+        return
+    client = getattr(live.runner, "task_client", lambda: None)()
+    if client is None:
+        return
+    live.last_rest = _now()
+    by_tid: dict[str, str] = {}
+    for t in stray:
+        if t.get("task_id") and t.get("chunk"):
+            by_tid[str(t["task_id"])] = str(t["chunk"])
+    if by_tid:
+        try:
+            got = await asyncio.to_thread(batch.collect_rest, client, list(by_tid))
+        except Exception as exc:  # noqa: BLE001 - the service unreachable: the next pass tries again
+            print(f"hpc-bridge: campaign {camp['id']}: REST pull failed ({exc})")
+            got = {}
+        for tid, r in got.items():
+            if r.state == "success":
+                _settle_chunk(app, camp, by_tid[tid], r.result, None)
+            elif r.state == "failed":
+                _settle_chunk(app, camp, by_tid[tid], None, r.error)
+    # rows whose task the record does not name — never recorded, or a duplicate whose first copy's id is unknown —
+    # are looked for in the task groups
+    unsent = [t for t in led.campaign_holding(camp["id"]) if t.get("chunk") not in live.futures
+              and (not t.get("task_id") or t["state"] == "submit_unknown")]
+    groups = led.task_groups(camp["id"])
+    if not unsent or not groups:
+        _finish_batches(app, camp["id"])
+        return
+    ids = await batch._group_tasks(client, camp["id"], groups)
+    if ids is None:
+        return
+    known = {str(t["task_id"]) for b in led.campaign_batches(camp["id"]) for t in led.tasks(b["id"])
+             if t.get("task_id")}
+    strays = [i for i in ids if i not in known]
+    pending = False
+    if strays:
+        got2 = await asyncio.to_thread(batch.collect_rest, client, strays)
+        for tid, r in got2.items():
+            if r.state == "pending":
+                pending = True
+                continue
+            if r.state != "success":
+                continue
+            ch = parse_chunk(batch._shell_fields(r.result)[1]).chunk
+            if not ch:
+                continue
+            for t in led.chunk_rows(ch):
+                if t["state"] in HOLDING and not t.get("task_id"):
+                    led.set_task_id(t["batch_id"], int(t["idx"]), int(t["attempt"]), tid)
+            _settle_chunk(app, camp, ch, r.result, None)
+    if not pending:
+        for t in led.campaign_holding(camp["id"]):
+            if not t.get("task_id") and t.get("chunk") not in live.futures:
+                led.unsend(t["batch_id"], int(t["idx"]), int(t["attempt"]))
+                batch._event(t["batch_id"], "batch.settle", int(t["idx"]), int(t["attempt"]), "never_sent",
+                             campaign_id=camp["id"])
     _finish_batches(app, camp["id"])
-    return led.campaign(camp["id"]) or camp
 
 
 def _finish_batches(app: AppCtx, cid: str) -> None:
@@ -1207,7 +1415,11 @@ async def tick(app: AppCtx, cid: str) -> dict[str, Any] | None:
         async with live.passing:
             camp = _collect(app, camp)
             camp = _refresh(app, camp)
-            if camp["state"] == "open" and _mine(app, camp):
+            if camp["state"] == "aborting" and _mine(app, camp) and _now() - live.last_abort >= REST_EVERY_S:
+                live.last_abort = _now()
+                camp, _lst, _ended = await _abort_step(app, camp)   # an at_deadline abort acts with no tool call
+            if camp["state"] == "open" and _mine(app, camp) and _elsewhere(app, camp) is None:
+                await _reconcile(app, camp, live)
                 async with app.lock:
                     _admit(app, led.campaign(cid) or camp)
     else:
@@ -1226,7 +1438,9 @@ def _start_loop(app: AppCtx, cid: str) -> None:
 
 
 async def _loop(app: AppCtx, cid: str) -> None:
-    """The campaign's background pass: collect and admit with no tool call, until nothing of it is out or waiting."""
+    """The campaign's background pass: collect, admit, and act at its deadline (an at_deadline abort included) with no
+    tool call — every TICK_S while anything of it is out or waiting, every IDLE_TICK_S otherwise — until it is closed
+    or another session's."""
     led = _led(app)
     while True:
         try:
@@ -1234,12 +1448,11 @@ async def _loop(app: AppCtx, cid: str) -> None:
         except Exception as exc:  # noqa: BLE001 - one failed pass is not the campaign's end
             print(f"hpc-bridge: campaign {cid} pass failed ({type(exc).__name__}: {exc})")
             camp = led.campaign(cid)
-        if camp is None or camp["state"] == "closed" or cid not in app.campaigns:
+        if camp is None or camp["state"] == "closed" or cid not in app.campaigns or not _mine(app, camp):
             return
-        busy = bool(app.campaigns[cid].futures) or (camp["state"] == "open" and _backlog(led, cid))
-        if not busy:
-            return
-        await asyncio.sleep(TICK_S)
+        busy = (bool(app.campaigns[cid].futures) or camp["state"] == "aborting"
+                or (camp["state"] == "open" and _backlog(led, cid)))
+        await asyncio.sleep(TICK_S if busy else IDLE_TICK_S)
 
 
 # ---- run_batch into a campaign ---------------------------------------------------------------------------------------
@@ -1268,6 +1481,8 @@ async def run_into(app: AppCtx, cid: str, *, command: Any, rows: Any, task_wallt
                               "much): split the rows' work, or open a campaign with a longer task_walltime_s")
     if results_dir is not None and not batch._RESULTS_DIR.match(results_dir):
         return batch._refused(f"results_dir {results_dir!r} is not a plain absolute path (or one under $HOME / ~)")
+    if (why := _elsewhere(app, camp)) is not None:
+        return batch._refused(why)
     camp = await tick(app, cid) or camp
     if camp["state"] in ("aborting", "closed"):
         return BatchStatus(phase="refused", reason=camp["state"], tasks=len(rows),
@@ -1492,6 +1707,14 @@ def _begin_abort(app: AppCtx, camp: dict[str, Any]) -> int:
     backlog of every batch of the campaign (cancelled), mark the batches cancelled."""
     led = _led(app)
     led.retire(str(camp.get("endpoint_id") or ""), str(camp["uec_hash"]), why=f"{camp['id']} aborted")
+    led.update_campaign(camp["id"], abort_at=_now())
+    live = app.campaigns.get(camp["id"])
+    if live is not None and live.runner is not None:
+        _note_ids(app, camp, live)
+        try:   # a task the SDK has not handed to the service yet is cancelled: it is never sent
+            live.runner.close()
+        except Exception:  # noqa: BLE001 - closing is best-effort: the grace covers a send in flight
+            pass
     dropped = 0
     for b in led.campaign_batches(camp["id"]):
         dropped += led.cancel_backlog(b["id"])
@@ -1512,14 +1735,20 @@ async def _abort_step(app: AppCtx, camp: dict[str, Any]) -> tuple[dict[str, Any]
     if ended.uep_id and not camp.get("uep_id"):
         led.update_campaign(camp["id"], uep_id=ended.uep_id)
     lst = await ch.listing(app, camp)
-    holding = led.campaign_holding(camp["id"])
-    # with no user endpoint of it on the login node yet, a row sent moments ago may still be starting one (the
-    # manager acts on a start request within its grace): nothing is settled on absence until that has passed
-    young = lst.no_uep and any(_now() - float(t.get("admitted_at") or 0) < START_GRACE_S for t in holding)
-    if young:
-        lst.said = (f"no user endpoint of it is on the login node yet, and rows were sent within the last "
-                    f"{START_GRACE_S:g} s: one may still be starting for them")
-    if lst.ok and not lst.jobs and lst.procs == 0 and not young:
+    camp = led.campaign(camp["id"]) or camp
+    # `down` needs the manager's own word that the pool's user endpoint exited with no start after it (or that none
+    # ever started) AND the last send and the abort SEND_GRACE_S old: a send still in flight — the SDK sends later than
+    # the submit returns — revives a user endpoint within ~18 s (S5), its log or not (review round 1)
+    last = max(float(camp.get("abort_at") or 0.0), float(camp.get("last_send_at") or 0.0))
+    young = _now() - last < SEND_GRACE_S
+    exit_ok = lst.no_uep or lst.exited is True
+    if lst.ok and young:
+        lst.said = (f"the last send or the abort was {max(0.0, _now() - last):.0f} s ago; a send still in flight can "
+                    f"start its user endpoint again, so nothing is settled before {SEND_GRACE_S:g} s")
+    elif lst.ok and not exit_ok and not lst.jobs and lst.procs == 0:
+        lst.said = ("its user endpoint's exit is not in the manager's log" if lst.exited is False else
+                    "the manager's log could not be read")
+    if lst.ok and not lst.jobs and lst.procs == 0 and exit_ok and not young:
         why = ("the campaign's abort ended its user endpoint, and the scheduler lists none of its blocks")
         for t in led.campaign_holding(camp["id"]):
             led.settle(t["batch_id"], int(t["idx"]), int(t["attempt"]), "cancelled" if t["state"] == "in_flight"
@@ -1703,8 +1932,20 @@ def stop_question(app: AppCtx, camps: list[dict[str, Any]], *, op: str = "stop")
                                   f"{what} Ask the user, then call {tool}(campaigns=…)."))
 
 
-def keep_scope(camps: list[dict[str, Any]]) -> tuple[tuple[str, ...], tuple[int, ...]]:
-    return (tuple(str(c["uep_id"]) for c in camps if c.get("uep_id")), tuple(int(c["token"]) for c in camps))
+async def keep_scope(app: AppCtx, camps: list[dict[str, Any]]) -> tuple[tuple[str, ...], tuple[int, ...]]:
+    """What a stop that keeps the campaigns must spare: each one's user endpoint (by its block request). A campaign none
+    of whose user endpoints ever started has no block to spare and is left out — a keep scope that finds nothing
+    refuses the whole release, and the session's own block would bill on (review round 1)."""
+    ueps: list[str] = []
+    toks: list[int] = []
+    for c in camps:
+        lst = await _listing(app, c)
+        if lst.ok and lst.no_uep:
+            continue
+        toks.append(int(c["token"]))
+        if c.get("uep_id"):
+            ueps.append(str(c["uep_id"]))
+    return tuple(ueps), tuple(toks)
 
 
 async def stop_cancel(app: AppCtx, camps: list[dict[str, Any]]) -> list[CancelResult]:

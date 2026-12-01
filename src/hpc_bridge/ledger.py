@@ -605,9 +605,13 @@ _ADDED_COLUMNS = {"batch": [("owner_start", "text"), ("want_at", "real"),
                            # its task id
                            ("chunk", "text")],
                   "envelope": [("max_concurrent_blocks", "integer")],
+                  # batch phase 3a, review round 1: when its abort began and its last chunk was actually sent (the
+                  # abort's grace counts from the later), and the most blocks a campaign's reservation holds
+                  "campaign": [("abort_at", "real"), ("last_send_at", "real")],
                   "job": [("cancel_requested", "integer default 0"), ("unheld", "integer default 0"),
                           ("hand", "text"),
-                          ("env", "text")],   # block environments: the env its job.sh activates (as a batch's)
+                          ("env", "text"),   # block environments: the env its job.sh activates (as a batch's)
+                          ("blocks", "integer")],   # batch phase 3a: a campaign's reservation, its pool's max_blocks
                   # the asking server's pid namespace (Linux: /proc/self/ns/pid) — a pid of another namespace sharing
                   # the state dir is never read here as gone (the restart block review's liveness nit) — and its
                   # machine's stable identity (review round 2: never the hostname, which a laptop's network changes)
@@ -1425,11 +1429,14 @@ class Ledger:
     def reserve_job(self, envelope_id: str, job_id: str, *, session: str, worst_case: float, tasks: int = 1,
                     nodes: int = 1, account: str | None = None, partition: str | None = None,
                     source: str = "submit_job", native_id: str | None = None, state: str = "reserved",
-                    ignore_owner: bool = False, now: float | None = None, **fields: Any) -> dict[str, Any]:
+                    ignore_owner: bool = False, now: float | None = None, blocks: int | None = None,
+                    limit_blocks: int | None = None, **fields: Any) -> dict[str, Any]:
         """THE admission point of an envelope: in one BEGIN IMMEDIATE transaction, check that the envelope admits (open,
         this session's, before its deadline), that the job passes its dimensions, and that what it holds plus this
         job's worst case stays within the cap — then insert the job, holding its worst case. `ignore_owner`: an adopted
-        job the user already said yes to in a session that is gone (the held-job repair)."""
+        job the user already said yes to in a session that is gone (the held-job repair). `blocks` (batch phase 3a, a
+        campaign's reservation): its pool's max_blocks, which with the envelope's other live campaign reservations stays
+        within the envelope's max_concurrent_blocks — lowered by the call's `limit_blocks`, never raised."""
         at = time.time() if now is None else now
         with self._tx(immediate=True) as c:
             r = c.execute("select * from envelope where id = ?", (envelope_id,)).fetchone()
@@ -1453,6 +1460,15 @@ class Ledger:
                 raise EnvelopeLimit(f"{nodes} nodes is over the envelope's max_nodes_per_block "
                                     f"{int(e['max_nodes_per_block'])}")
             held, admitted = self.envelope_hold(c, envelope_id)
+            mcb = [int(v) for v in (e.get("max_concurrent_blocks"), limit_blocks) if v]
+            if blocks and mcb and not ignore_owner:
+                live = ",".join(repr(s) for s in JOB_LIVE)
+                r2 = c.execute("select coalesce(sum(blocks), 0) from job where envelope_id = ? and source = 'campaign' "
+                               f"and state in ({live})", (envelope_id,)).fetchone()
+                out = int(r2[0] or 0)
+                if out + int(blocks) > min(mcb):
+                    raise EnvelopeLimit(f"its campaigns hold up to {out} block(s) at once and this pool asks for "
+                                        f"{int(blocks)} more, over the envelope's max_concurrent_blocks {min(mcb)}")
             if e.get("max_jobs") and admitted + tasks > int(e["max_jobs"]) and not ignore_owner:
                 raise EnvelopeLimit(f"{tasks} task(s) would make {admitted + tasks}, over the envelope's max_jobs "
                                     f"{int(e['max_jobs'])}")
@@ -1465,6 +1481,8 @@ class Ledger:
             cols = {"id": job_id, "envelope_id": envelope_id, "created_at": at, "source": source,
                     "native_id": native_id, "approved_by": session, "partition": partition, "account": account,
                     "nodes": nodes, "tasks": tasks, "worst_case": float(worst_case), "state": state, **fields}
+            if blocks:
+                cols["blocks"] = int(blocks)
             names = ", ".join(cols)
             c.execute(f"insert into job ({names}) values ({','.join('?' * len(cols))})", tuple(cols.values()))
             c.execute("insert into event (at, batch_id, kind, data) values (?,?,?,?)",
@@ -1631,9 +1649,13 @@ class Ledger:
         then move up to `n` backlog rows of `batch_id` to in_flight as one chunk, each with its next attempt."""
         at = time.time() if now is None else now
         with self._tx(immediate=True) as c:
-            camp = c.execute("select state, session from campaign where id = ?", (campaign_id,)).fetchone()
+            camp = c.execute("select state, session, envelope_id from campaign where id = ?",
+                             (campaign_id,)).fetchone()
             if camp is None or camp["state"] != "open" or camp["session"] != session:
                 raise CampaignNotOpen(str(camp["state"]) if camp is not None else "unknown")
+            env = c.execute("select state from envelope where id = ?", (camp["envelope_id"],)).fetchone()
+            if env is not None and env["state"] not in ENVELOPE_ADMITTING:   # review round 1: the envelope governs
+                raise CampaignNotOpen(f"its envelope is {env['state']}")
             if c.execute("select 1 from retired where endpoint_id = ? and uec_hash = ?",
                          (endpoint_id or "", uec_hash)).fetchone() is not None:
                 raise RetiredConfig(f"the campaign's config {uec_hash} was retired")
