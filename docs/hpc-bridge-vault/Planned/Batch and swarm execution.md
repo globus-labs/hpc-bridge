@@ -552,7 +552,9 @@ How it works now: [[sizing]], [[batch]] ("Row sizing", "The row's slot"), [[ledg
 
 Phase 3 is split: **3a**, campaign pools on an endpoint hpc-bridge stands up over SSH; **3b**, a facility endpoint's
 drain-only campaigns and Polaris's pinned pools (the two `mep_campaign_…` scenarios, the live proof of per-GPU
-pinning). D1's daemon stays phase 4: 3a runs in the server process, as phases 1 and 2 do.
+pinning). D1's daemon stays phase 4: 3a runs in the server process, as phases 1 and 2 do. A second stop channel for
+3b, a per-job Academy **steward** (status, drain, checkpoint, self-end through an exchange), is being spiked:
+[[Job stewards]].
 
 #### Phase 3a, stage A (2026-12-01, branch `feat/batch-phase3a`): the proposal the checkpoint reviews
 
