@@ -360,9 +360,10 @@ _STMT = re.compile(r"^\s*\{%-?\s*(if|elif|else|endif)\b\s*(.*?)\s*-?%\}\s*$")
 # boolean default, which turns a falsy value into the default — and `default(a) or (…)` up to the line's last `)`)
 _LIT = r"""(?:"[^"\\]*"|'[^'\\]*'|-?\d+(?:\.\d+)?|[Tt]rue|[Ff]alse|[Nn]one|null)"""
 _COND_DEFAULT = re.compile(rf"^([A-Za-z_]\w*)\s*\|\s*default\(\s*({_LIT})\s*\)$")
-# a value line read exactly (`readings`): `{{ x }}` or `{{ x | default(<one literal>) }}`, then `| int` / `| tojson`
+# a value line read exactly (`readings`): `{{ x }}` or `{{ x | default(<one literal>) }}`, then `| int` / `| float` /
+# `| tojson` (hpc-bridge's own template renders `max_idletime | default(…) | float` since batch phase 3a)
 _VALUE = re.compile(rf"\{{\{{-?\s*([A-Za-z_]\w*)\s*(?:\|\s*default\(\s*({_LIT}(?:\s*\|\s*tojson)?)\s*\))?"
-                    rf"\s*(?:\|\s*(?:int|tojson)\s*)*-?\}}\}}")
+                    rf"\s*(?:\|\s*(?:int|float|tojson)\s*)*-?\}}\}}")
 _COND_DEFINED = re.compile(r"^([A-Za-z_]\w*)\s+is\s+defined(?:\s+and\s+([A-Za-z_]\w*)(\s+is\s+not\s+none)?)?$")
 
 

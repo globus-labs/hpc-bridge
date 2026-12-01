@@ -24,8 +24,13 @@ _RENDERED_IDLE = re.compile(r"^([ \t]*max_idletime:[ \t]*)\{\{\s*max_idletime\s*
                             re.M)
 
 
+_DRAIN_BLOCK = re.compile(r"^\{%-?\s*if drain_period[^\n]*%\}\n[^\n]*\n\{%-?\s*endif\s*-?%\}\n", re.M)
+
+
 def pre_pool(template: str) -> str:
-    """The template without what a pool needs rendered (0.1.27's): no drain_period line, max_idletime a literal."""
+    """The template without what a pool needs rendered (0.1.27's): no drain_period (its `{% if %}` block, then any
+    line left naming it), max_idletime a literal."""
+    template = _DRAIN_BLOCK.sub("", template)
     lines = [ln for ln in template.splitlines(keepends=True) if "drain_period" not in ln]
     return _RENDERED_IDLE.sub(lambda m: f"{m.group(1)}{m.group(2).strip()}", "".join(lines))
 

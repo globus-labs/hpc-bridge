@@ -1,0 +1,1739 @@
+"""Batch phase 3a: campaign pools on an endpoint hpc-bridge stood up over SSH (vault `Planned/Batch and swarm
+execution.md` §0, §3, §5, §7, §10 "Phase 3", "Phase 3a, stage A").
+
+A campaign is a pool of its own: its own user endpoint (a block request of its own, `hpcb_block` — the same line of
+hpc-bridge's template that names the session's blocks in their user endpoints' logs), `init_blocks: 0` (nothing starts
+before a row is admitted), `min_blocks: 0` (the template's literal), up to `max_blocks` one-node blocks, a
+`drain_period` that leaves every task its whole bound before the block's walltime, and the pool's own `max_idletime`.
+Its config is fixed when it opens; its worst case to the deadline is reserved against the session's budget envelope
+(phase 2a) for its whole life.
+
+- **The window** is `max_blocks × nodes × workers` tasks, one worker per block until a result reports the block's
+  `PARSL_WORKER_COUNT`. No worker is kept back: interactive work runs on the session's own block.
+- **Chunks.** One row per task until a few rows have been measured, then ⌈60 s ÷ the median row⌉ rows per task (at
+  most CHUNK_MAX, at most the backlog's share of the window). A chunk's wrapper starts no row once it is CHUNK_SPAN_S
+  old, so a task runs at most CHUNK_SPAN_S + task_walltime_s (+ the wrapper's tail): `drain_period` is the walltime
+  less that and a margin. The rows a chunk never started go back to the backlog unrun.
+- **The stop is the campaign's.** An abort retires the pool's config first, drops the backlog, then — over the free
+  login shape, as run_shell(shape="login") runs any command — SIGTERMs the user endpoint whose log names the pool's
+  block request (only where that process's own arguments name its directory) and cancels the jobs of that directory
+  alone (`abort_cmd`). Other campaigns, Jobs-mode jobs and the session's own block are never touched.
+- **Facility endpoints** (drain-only campaigns, Polaris's pinned pools) are phase 3b: refused here.
+"""
+from __future__ import annotations
+
+import asyncio
+import base64
+import gzip
+import hashlib
+import json
+import math
+import re
+import secrets
+import shlex
+import statistics
+import time
+from collections.abc import Iterable
+from dataclasses import dataclass, field
+from typing import Any, Protocol
+
+from . import batch, jobs, notices, resources, session_shell, warmth
+from .config import _parse_hhmmss
+from .context import AppCtx, _has_login_shape, _no_facility_bound
+from .facility.remote import BLOCK_MAX, BLOCK_REQUEST_LOG, block_number
+from .ledger import (
+    HOLDING,
+    CampaignNotOpen,
+    EnvelopeCeiling,
+    EnvelopeError,
+    EnvelopeExhausted,
+    LedgerError,
+    Owner,
+    RetiredConfig,
+)
+from .models import (
+    BatchCounts,
+    BatchStatus,
+    BlockLeft,
+    CampaignInfo,
+    CampaignResult,
+    CampaignTerms,
+    CancelResult,
+    EndpointStatus,
+    EnvelopeInfo,
+    EnvelopeRequest,
+)
+from .scheduler_ops import _GC_DIR, _UUID, _release_cmd, _scope_sh
+
+CAMP_ID = re.compile(r"^camp-[0-9a-f]{12}$")
+STATES = ("open", "paused", "aborting", "closed")
+CHUNK_TARGET_S = 60.0          # a task runs about this long once rows are measured
+CHUNK_SPAN_S = 60.0            # a chunk's wrapper starts no row once the task is this old
+CHUNK_MAX = 64                 # rows in one task, at most
+CHUNK_PROBE = 4                # rows measured before chunks grow (at most this many; the window's, if smaller)
+POOL_MARGIN_S = 120.0          # drain_period's margin: the admission margin plus a manager's start after its job's
+POOL_IDLE_S = 120.0            # a pool block's idle release on SSH (§7)
+MIN_DRAIN_S = 60               # a block that drains sooner than this after it starts carries almost nothing
+MAX_BLOCKS = 64
+MAX_WORKERS = 1024
+MIN_IDLE_S = 30.0
+MAX_IDLE_S = 86400.0
+WALLS_KEPT = 64
+TICK_S = 2.0
+# a user endpoint the manager is asked to start comes up within its grace for a cached start request (30 s,
+# scheduler_ops._EVIDENCE_SETTLED_S's reasoning): until then, no user endpoint on the login node is no evidence
+START_GRACE_S = 40.0
+PHASE = {"open": "open", "paused": "needs_confirmation", "aborting": "draining", "closed": "closed"}
+_WALLTIME = re.compile(r"^(\d{1,3}-)?\d{1,3}:\d{2}:\d{2}$")
+_NAME = re.compile(r"^[A-Za-z0-9_.:-]{1,64}$")
+_KEYS = frozenset({"max_blocks", "walltime", "task_walltime_s", "partition", "account", "nodes", "cores", "memory_gb",
+                   "gpus", "whole_node", "workers_per_node", "max_idletime"})
+_SERVERS = {
+    "hpcb_block": "the pool's block request is hpc-bridge's own (it makes the pool's user endpoint its own): never "
+                  "the caller's",
+    "min_blocks": "a pool holds no block: hpc-bridge's template fixes min_blocks 0",
+    "init_blocks": "a pool starts with no block (init_blocks 0): its first block starts with its first row",
+    "drain_period": "hpc-bridge sets drain_period itself, from walltime and task_walltime_s",
+    "max_workers_per_node": "use workers_per_node",
+}
+
+
+class PoolStateError(ValueError):
+    """A campaign event its state does not allow (nothing admits unless open; nothing brings back an aborting or closed
+    campaign; only a stop with its evidence settles one)."""
+
+
+class PoolRefusal(ValueError):
+    """A pool that cannot be opened: `reason` (invalid, unbounded, …) and the text."""
+
+    def __init__(self, msg: str, reason: str = "invalid") -> None:
+        super().__init__(msg)
+        self.reason = reason
+
+
+def _now() -> float:
+    return time.time()
+
+
+# ---- pure rules ---------------------------------------------------------------------------------------------------
+
+def step(state: str, event: str, *, at_deadline: str = "drain", past_deadline: bool = False) -> str:
+    """The campaign's state after `event` (see the module doc): open → paused (drain, restart, new_session, exhausted,
+    deadline with at_deadline drain) → open again only on `resume`, never past the deadline; open or paused → aborting
+    (abort, or a deadline with at_deadline abort) → closed on `settled` (the stop's evidence; a paused campaign only
+    once its deadline passed). PoolStateError for what is never allowed."""
+    if state not in STATES:
+        raise PoolStateError(f"unknown campaign state {state!r}")
+    if state == "closed":
+        if event in ("resume", "admit"):
+            raise PoolStateError("a closed campaign is over: open a new one")
+        return "closed"
+    if event == "admit":
+        if state != "open":
+            raise PoolStateError(f"a {state} campaign admits nothing")
+        return "open"
+    if event == "resume":
+        if state != "paused":
+            raise PoolStateError(f"a {state} campaign cannot be resumed")
+        if past_deadline:
+            raise PoolStateError("the campaign's deadline has passed: it cannot be resumed")
+        return "open"
+    if event == "abort":
+        return "aborting"
+    if event == "deadline":
+        if state == "aborting":
+            return "aborting"
+        return "aborting" if at_deadline == "abort" else "paused"
+    if event in ("drain", "restart", "new_session", "exhausted", "stop"):
+        return "aborting" if state == "aborting" else "paused"
+    if event == "settled":
+        if state == "aborting" or (state == "paused" and past_deadline):
+            return "closed"
+        raise PoolStateError(f"a {state} campaign is not ended by a read")
+    raise PoolStateError(f"unknown campaign event {event!r}")
+
+
+def window(max_blocks: int, workers_per_node: int | None, *, nodes_per_block: int = 1,
+           measured: int | None = None) -> int:
+    """Tasks out at once: max_blocks × nodes × workers — one worker per block until a block reported its own count
+    (`measured`, PARSL_WORKER_COUNT), never more than the config allows."""
+    if measured is None or measured < 1:
+        per = 1
+    elif workers_per_node:
+        per = min(int(measured), int(workers_per_node))
+    else:
+        per = int(measured)
+    return max(1, int(max_blocks) * max(1, int(nodes_per_block)) * per)
+
+
+def next_chunk(row_walls: list[float], *, window: int, backlog: int) -> int:
+    """Rows per task: 1 until enough rows were measured (the window's worth, at most CHUNK_PROBE, at least 2), then
+    ⌈CHUNK_TARGET_S ÷ the median row⌉, at most CHUNK_MAX and at most the backlog's share of the window."""
+    walls = [float(w) for w in row_walls if w is not None and float(w) >= 0]
+    probe = min(max(int(window), 2), CHUNK_PROBE)
+    if len(walls) < probe:
+        return 1
+    med = statistics.median(walls)
+    k = CHUNK_MAX if med <= 0 else math.ceil(CHUNK_TARGET_S / med)
+    share = math.ceil(max(0, int(backlog)) / max(1, int(window)))
+    return max(1, min(k, CHUNK_MAX, max(1, share)))
+
+
+def chunk_bound_s(task_walltime_s: float) -> float:
+    """The most one task (a chunk) runs: its span, then one more row's task_walltime_s, and the wrapper's tail."""
+    return float(task_walltime_s) + CHUNK_SPAN_S + batch.WRAPPER_TAIL_S
+
+
+def drain_period_s(walltime_s: float, task_walltime_s: float) -> int:
+    """parsl's drain_period for the pool: a manager takes no task this long after it starts, so the block has a whole
+    task's bound (and a margin that also covers the manager's start after its job's) left for any task it took."""
+    d = int(float(walltime_s) - chunk_bound_s(task_walltime_s) - POOL_MARGIN_S)
+    if d < MIN_DRAIN_S:
+        need = math.ceil(chunk_bound_s(task_walltime_s) + POOL_MARGIN_S + MIN_DRAIN_S)
+        raise PoolRefusal(f"a block's walltime of {int(walltime_s)} s leaves no room for a task of task_walltime_s "
+                          f"{float(task_walltime_s):g} s (a task runs at most "
+                          f"{chunk_bound_s(task_walltime_s):g} s, and a block needs a {POOL_MARGIN_S:g} s margin): "
+                          f"ask for a walltime of at least {need} s or a shorter task_walltime_s")
+    return d
+
+
+def worst_case(*, max_blocks: int, rate: float, walltime_s: float, idle_s: float, min_charge_h: float | None,
+               horizon_s: float) -> float:
+    """The most a pool can bill to its deadline (the handoff's rule, §3): blocks back to back over the horizon, each
+    charged at least the queue's minimum (an idle release shorter than it pays it again on each new block), plus one
+    block started just before the deadline. `rate`: one block's billing per hour."""
+    wall_h, idle_h, hours = float(walltime_s) / 3600, float(idle_s) / 3600, max(0.0, float(horizon_s)) / 3600
+    mc = float(min_charge_h or 0.0)
+    factor = max(1.0, mc / min(idle_h, wall_h)) if mc and min(idle_h, wall_h) > 0 else 1.0
+    return float(max_blocks) * float(rate) * (hours * factor + max(wall_h, mc))
+
+
+# ---- the login-node commands (run over the free login shape, never a fresh SSH) --------------------------------------
+
+def _checked(eid: str, token: Any) -> int:
+    if not _UUID.fullmatch(eid or ""):
+        raise ValueError(f"not an endpoint id: {eid!r}")
+    n = block_number(token)
+    if n is None:
+        raise ValueError(f"not a block request hpc-bridge draws: {token!r}")
+    return n
+
+
+def abort_cmd(scheduler: str, eid: str, token: Any) -> str:
+    """Login-shape one-liner that ends a campaign's pool: SIGTERM the user endpoint whose own log names the pool's block
+    request (a whole line's end: 12 is not 123) — only where the process daemon.pid names still has that user endpoint's
+    directory in its arguments (a pid file outlives its process, and a pid is reused) — then cancel the jobs of that
+    user endpoint's directory only (`scheduler_ops._release_cmd(only=…)`): never `uep.<endpoint>` alone, which is every
+    user endpoint's. Prints `HPCB_POOL_UEP <id> <pid|-> term|stale|gone|refused` per user endpoint, then the release's
+    own line. Built from a UUID and a whole number only."""
+    n = _checked(eid, token)
+    pat = shlex.quote(BLOCK_REQUEST_LOG + str(n) + "$")
+    term = (f'e={eid}; r="{_GC_DIR}"; '
+            f'grep -lE {pat} "$r"/uep."$e".*/endpoint.log 2>/dev/null | while IFS= read -r f; do '
+            'd=${f%/endpoint.log}; i=${d##*/uep.$e.}; case "$i" in *[!0-9a-fA-F-]*|"") continue;; esac; '
+            '[ ${#i} -eq 36 ] || continue; p=$(tr -cd 0-9 < "$d/daemon.pid" 2>/dev/null); '
+            'if [ -z "$p" ]; then echo "HPCB_POOL_UEP $i - gone"; '
+            'elif a=$(ps -ww -o args= -p "$p" 2>/dev/null) && [ -n "$a" ]; then '
+            'case "$a" in *"uep.$e.$i"*) if kill -TERM "$p" 2>/dev/null; then echo "HPCB_POOL_UEP $i $p term"; '
+            'else echo "HPCB_POOL_UEP $i $p refused"; fi;; *) echo "HPCB_POOL_UEP $i $p stale";; esac; '
+            'else echo "HPCB_POOL_UEP $i $p gone"; fi; done; ')
+    return term + _release_cmd(scheduler, eid, only=((), (n,)))
+
+
+def listing_cmd(scheduler: str, eid: str, token: Any) -> str:
+    """Login-shape one-liner: what of a campaign's pool the login node still shows — the processes whose arguments
+    name its user endpoint's directory (`HPCB_POOL_PROCS <n>`, the process list read before anything names one) and
+    the scheduler's jobs of that directory (`HPCB_POOL_JOBS <ids…>`; `HPCB_POOL_JOBS_FAILED` when the scheduler
+    could not be read; `HPCB_POOL_NOUEP` when no user endpoint of it was ever started)."""
+    n = _checked(eid, token)
+    m = shlex.quote(f"uep.{eid}")
+    if scheduler == "pbs":
+        query = "qstat -f"
+        prog = ('BEGIN{RS="Job Id: "; k=split(x,X," ")} index($0,m){h=0; for(i=1;i<=k;i++) '
+                'if(index($0, X[i] "/")) h=1; if(h) print $1}')
+        pick = f"sed ':a;N;$!ba;s/\\n\\t//g' | awk -v m={m} -v x=\"$x\" {shlex.quote(prog)}"
+    else:
+        query = 'squeue -u "$USER" -h -O "JobID:30,StdOut:1024"'
+        prog = 'BEGIN{k=split(x,X," ")} index($0,m){h=0; for(i=1;i<=k;i++) if(index($0, X[i] "/")) h=1; if(h) print $1}'
+        pick = f"awk -v m={m} -v x=\"$x\" {shlex.quote(prog)}"
+    return ('pl=$(ps -ww -U "$(id -u)" -o args= 2>/dev/null); '
+            + _scope_sh(eid, ((), (n,)))
+            + 'c=0; for u in $x; do k=$(printf "%s\\n" "$pl" | awk -v m="$u" \'index($0,m){c++} END{print c+0}\'); '
+              'c=$((c + k)); done; echo "HPCB_POOL_PROCS $c"; '
+              'if [ -z "$(printf %s "$x" | tr -d " ")" ]; then echo "HPCB_POOL_NOUEP"; echo "HPCB_POOL_JOBS"; '
+            f'elif q=$({query} 2>/dev/null); then echo "HPCB_POOL_JOBS $(printf \'%s\\n\' "$q" | {pick} | '
+              "tr '\\n' ' ')\"; else echo HPCB_POOL_JOBS_FAILED; fi")
+
+
+@dataclass
+class Listing:
+    ok: bool
+    jobs: list[str] = field(default_factory=list)
+    procs: int = 0
+    no_uep: bool = False
+    said: str = ""
+
+
+def parse_listing(text: str) -> Listing:
+    procs = re.search(r"^HPCB_POOL_PROCS (\d+)\s*$", text or "", re.M)
+    jobs_ = re.search(r"^HPCB_POOL_JOBS(?: (.*))?$", text or "", re.M)
+    if procs is None or jobs_ is None or "HPCB_POOL_JOBS_FAILED" in (text or ""):
+        return Listing(False, said=(text or "").strip()[-200:] or "the login shape did not answer")
+    ids = [j for j in (jobs_.group(1) or "").split() if re.fullmatch(r"[0-9]+(?:\[\d*\])?(?:\.[\w.-]+)?", j)]
+    return Listing(True, ids, int(procs.group(1)), "HPCB_POOL_NOUEP" in text)
+
+
+# ---- a chunk's wrapper -----------------------------------------------------------------------------------------------
+
+_DRIVER = r"""umask 077
+__hc_d=$(mktemp -d "${TMPDIR:-/tmp}/hpcb-chunk-XXXXXX") || { echo "HPCB_CHUNK_FAILED no temporary directory"; exit 75; }
+trap 'rm -rf "$__hc_d"' EXIT
+if ! printf %s @@B64@@ | base64 --decode | gzip -dc > "$__hc_d/rows.sh"; then
+  echo "HPCB_CHUNK_FAILED its rows could not be unpacked"; exit 75
+fi
+. "$__hc_d/rows.sh"
+__hc_t0=$(date +%s)
+__hc_k=0
+for __hc_i in @@IDX@@; do
+  if [ "$__hc_k" -gt 0 ]; then
+    __hc_el=$(( $(date +%s) - __hc_t0 ))
+    if awk -v e="$__hc_el" -v s=@@SPAN@@ 'BEGIN{exit !(e >= s)}' || [ -e @@RD@@/@@CANCEL@@ ]; then
+      echo "HPCB_UNSTARTED $__hc_i"; __hc_k=$((__hc_k + 1)); continue
+    fi
+  fi
+  bash "$__hc_d/$__hc_k.sh"
+  __hc_k=$((__hc_k + 1))
+done
+exit 0
+"""
+
+
+def chunk_script(command: str, rows: list[tuple[int, int, Any]], *, results_dir: str, batch_id: str,
+                 task_walltime_s: float, span_s: float = CHUNK_SPAN_S, session: session_shell.Session | None = None,
+                 names: set[str] | None = None, env_rec: dict[str, Any] | None = None) -> str:
+    """The script one campaign task runs: its rows (index, attempt, row), each under phase 1's own wrapper
+    (`batch.task_script`: its attempt claim, its own task_walltime_s, its output files, its HPCB_RESULT line), in
+    order — the next one only while the task is younger than `span_s` and the batch has no CANCELLED marker;
+    `HPCB_UNSTARTED <index>` for each row it never started (no attempt was claimed for it). The rows' wrappers travel
+    gzipped (they are near-identical) and are unpacked into a private temporary directory. `results_dir` is the
+    batch's base: its own directory is `batch.batch_dir(results_dir, batch_id)`."""
+    rd = batch.batch_dir(results_dir, batch_id)
+    if names is None:
+        names = {"index"}
+        for _i, _a, r in rows:
+            names |= set(r) if isinstance(r, dict) else {"row"}
+    tag = secrets.token_hex(8)
+    from . import envs as env_mod
+
+    parts = []
+    for k, (index, attempt, row) in enumerate(rows):
+        env_sh = nonce = None
+        if env_rec:
+            nonce = env_mod.nonce_for(env_rec, batch_id, int(index), int(attempt))
+            env_sh = env_mod.activation_sh(env_mod.activation_of(env_rec), nonce)
+        w = batch.task_script(batch.substitute(command, row, int(index), names), results_dir=rd, index=int(index),
+                              attempt=int(attempt), task_walltime_s=float(task_walltime_s), session=session,
+                              fields=batch.row_values(row, int(index), names), env_sh=env_sh, env_nonce=nonce)
+        parts.append(f"cat > \"$__hc_d/{k}.sh\" <<'__HCEOF_{tag}'\n{w}\n__HCEOF_{tag}\n")
+    blob = base64.b64encode(gzip.compress("".join(parts).encode(), mtime=0)).decode()
+    span = f"{max(0.0, float(span_s)):g}"
+    idx = " ".join(str(int(i)) for i, _a, _r in rows)
+    return (_DRIVER.replace("@@B64@@", shlex.quote(blob)).replace("@@IDX@@", idx)
+            .replace("@@SPAN@@", span).replace("@@RD@@", batch.quoted_dir(rd))
+            .replace("@@CANCEL@@", batch.CANCEL_MARKER))
+
+
+@dataclass
+class ChunkResult:
+    reports: list[batch.TaskReport] = field(default_factory=list)
+    unstarted: list[int] = field(default_factory=list)
+    failed: str | None = None
+
+
+def parse_chunk(stdout: str | None) -> ChunkResult:
+    """A chunk's output: every row's HPCB_RESULT, the rows it never started, and why it could not run at all."""
+    out = ChunkResult()
+    for line in str(stdout or "").splitlines():
+        if line.startswith(batch.RESULT_MARK + " "):
+            rep = batch.parse_result(line)
+            if rep is not None:
+                out.reports.append(rep)
+        elif m := re.match(r"^HPCB_UNSTARTED (\d+)\s*$", line):
+            out.unstarted.append(int(m.group(1)))
+        elif line.startswith("HPCB_CHUNK_FAILED"):
+            out.failed = line[len("HPCB_CHUNK_FAILED"):].strip() or "the chunk could not run"
+    return out
+
+
+# ---- the pool's spec -------------------------------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class PoolSpec:
+    max_blocks: int
+    walltime: str
+    walltime_s: float
+    task_walltime_s: float
+    drain_period_s: int
+    partition: str | None = None
+    account: str | None = None
+    nodes: int = 1
+    cores: int | None = None
+    memory_gb: float | None = None
+    gpus: int | None = None
+    whole_node: bool | None = None
+    workers_per_node: int | None = None
+    max_idletime: float | None = None
+
+    def asked(self) -> dict[str, Any]:
+        return {k: v for k, v in self.__dict__.items() if v is not None}
+
+
+def _num(v: Any) -> float | None:
+    if isinstance(v, bool) or not isinstance(v, int | float) or v != v:
+        return None
+    return float(v)
+
+
+def parse_pool(raw: Any) -> PoolSpec:
+    """open_campaign's `pool`, checked: every key one hpc-bridge knows, every value plain data — refused by name."""
+    if not isinstance(raw, dict):
+        raise PoolRefusal("pool is required: {max_blocks, walltime, task_walltime_s, …}")
+    for k in raw:
+        if k not in _KEYS:
+            why = _SERVERS.get(str(k), "a key a campaign's pool does not take")
+            raise PoolRefusal(f"pool key {k!r}: {why}. A pool takes {', '.join(sorted(_KEYS))}")
+    mb = raw.get("max_blocks")
+    if mb is None:
+        raise PoolRefusal("max_blocks is required: the most blocks the pool holds at once")
+    if isinstance(mb, bool) or not isinstance(mb, int) or not 1 <= mb <= MAX_BLOCKS:
+        raise PoolRefusal(f"invalid max_blocks {mb!r}: a whole number from 1 to {MAX_BLOCKS}")
+    wt = raw.get("walltime")
+    if wt is None:
+        raise PoolRefusal("walltime is required: each block's walltime, HH:MM:SS")
+    if not isinstance(wt, str) or not _WALLTIME.match(wt):
+        raise PoolRefusal(f"invalid walltime {wt!r}: HH:MM:SS (or D-HH:MM:SS)")
+    wall_s = float(_parse_hhmmss(wt))
+    if wall_s <= 0:
+        raise PoolRefusal(f"invalid walltime {wt!r}: HH:MM:SS, more than 0")
+    tw = raw.get("task_walltime_s")
+    if tw is None:
+        raise PoolRefusal("task_walltime_s is required: the most seconds one row of the campaign may run (it fixes the "
+                          "pool's drain_period)")
+    tws = _num(tw)
+    if tws is None or not tws > 0:
+        raise PoolRefusal(f"invalid task_walltime_s {tw!r}: seconds, more than 0")
+    nodes = raw.get("nodes", 1)
+    if nodes is None:
+        nodes = 1
+    if isinstance(nodes, bool) or not isinstance(nodes, int) or nodes < 1:
+        raise PoolRefusal(f"invalid nodes {nodes!r}: 1")
+    if nodes != 1:
+        raise PoolRefusal(f"nodes {nodes}: a campaign's pool runs one-node blocks (several of them: max_blocks); "
+                          "multi-node pools are not built")
+    for k in ("partition", "account"):
+        v = raw.get(k)
+        if v is not None and (not isinstance(v, str) or not _NAME.match(v)):
+            raise PoolRefusal(f"invalid {k} {v!r}: a scheduler name (letters, digits, _ . : -)")
+    _upd, bad = resources.requested(cores=raw.get("cores"), memory_gb=raw.get("memory_gb"), gpus=raw.get("gpus"),
+                                    whole_node=raw.get("whole_node"))
+    if bad is not None:
+        raise PoolRefusal(bad)
+    wpn = raw.get("workers_per_node")
+    if wpn is not None and (isinstance(wpn, bool) or not isinstance(wpn, int) or not 1 <= wpn <= MAX_WORKERS):
+        raise PoolRefusal(f"invalid workers_per_node {wpn!r}: a whole number from 1 to {MAX_WORKERS}")
+    idle = raw.get("max_idletime")
+    if idle is not None:
+        iv = _num(idle)
+        if iv is None or not MIN_IDLE_S <= iv <= MAX_IDLE_S:
+            raise PoolRefusal(f"invalid max_idletime {idle!r}: seconds from {MIN_IDLE_S:g} to {MAX_IDLE_S:g}")
+    try:
+        drain = drain_period_s(wall_s, tws)
+    except PoolRefusal as exc:
+        raise PoolRefusal(f"walltime {wt} and task_walltime_s {tws:g}: {exc}") from None
+    return PoolSpec(max_blocks=mb, walltime=wt, walltime_s=wall_s, task_walltime_s=tws, drain_period_s=drain,
+                    partition=raw.get("partition"), account=raw.get("account"), nodes=1, cores=raw.get("cores"),
+                    memory_gb=_num(raw.get("memory_gb")), gpus=raw.get("gpus"), whole_node=raw.get("whole_node"),
+                    workers_per_node=wpn, max_idletime=_num(idle))
+
+
+# ---- this process's part of a campaign -------------------------------------------------------------------------------
+
+@dataclass
+class _Live:
+    """The pool's runner (its own Executor, for its own config) and the chunks this process has out."""
+
+    cid: str
+    runner: Any
+    uec_hash: str
+    futures: dict[str, Any] = field(default_factory=dict)       # chunk -> future
+    names: dict[str, set[str]] = field(default_factory=dict)    # batch id -> its placeholder names
+    loop: asyncio.Task[None] | None = None
+    passing: asyncio.Lock = field(default_factory=asyncio.Lock)
+
+
+def _led(app: AppCtx) -> Any:
+    return batch.ledger_of(app)
+
+
+def _eid(app: AppCtx) -> str:
+    return str(app.state.endpoint_id or "")
+
+
+def _iso(t: float | None) -> str | None:
+    return jobs._iso(t)
+
+
+def _g(x: float) -> str:
+    return jobs._g(x)
+
+
+def _owner_row(camp: dict[str, Any]) -> Owner:
+    return Owner(str(camp.get("owner_host") or ""), int(camp.get("owner_pid") or 0), camp.get("owner_start"))
+
+
+def _mine(app: AppCtx, camp: dict[str, Any]) -> bool:
+    return camp.get("session") == app.session_token
+
+
+def _uec(camp: dict[str, Any]) -> dict[str, Any]:
+    try:
+        out = json.loads(camp.get("uec") or "{}")
+    except ValueError:
+        return {}
+    return out if isinstance(out, dict) else {}
+
+
+def _walls(camp: dict[str, Any]) -> list[float]:
+    try:
+        return [float(w) for w in json.loads(camp.get("walls") or "[]")]
+    except (TypeError, ValueError):
+        return []
+
+
+def _window_of(camp: dict[str, Any]) -> int:
+    seen = camp.get("workers_seen")
+    return window(int(camp["max_blocks"]), camp.get("workers_per_node"), nodes_per_block=int(camp.get("nodes") or 1),
+                  measured=int(seen) if seen else None)
+
+
+def _backlog(led: Any, cid: str) -> int:
+    return sum(led.counts(b["id"]).get("backlog", 0) for b in led.campaign_batches(cid) if b["state"] == "admitting")
+
+
+def _chunk_now(led: Any, camp: dict[str, Any]) -> int:
+    return next_chunk(_walls(camp), window=_window_of(camp), backlog=_backlog(led, camp["id"]))
+
+
+def _runner_for(app: AppCtx, camp: dict[str, Any]) -> Any:
+    uec = _uec(camp)
+    ceiling = chunk_bound_s(float(camp["task_walltime_s"])) + 60.0
+    return app.runner_factory(_eid(app) or camp.get("endpoint_id"), user_endpoint_config=uec, walltime=ceiling,
+                              timeout=min(30.0, ceiling))
+
+
+def _live(app: AppCtx, camp: dict[str, Any]) -> _Live:
+    live = app.campaigns.get(camp["id"])
+    if live is None:
+        live = _Live(camp["id"], _runner_for(app, camp), str(camp["uec_hash"]))
+        app.campaigns[camp["id"]] = live
+    return live
+
+
+def info_of(app: AppCtx, camp: dict[str, Any]) -> CampaignInfo:
+    led = _led(app)
+    bids = [b["id"] for b in led.campaign_batches(camp["id"])]
+    counts = {k: v for k, v in led.campaign_counts(camp["id"]).items() if v}
+    return CampaignInfo(
+        campaign_id=camp["id"], state=camp["state"], reason=camp.get("pause_reason"),
+        user_endpoint_config=_uec(camp), token=int(camp["token"]), uep_id_seen=camp.get("uep_id"),
+        window=_window_of(camp), workers_per_block=camp.get("workers_seen"), chunk=_chunk_now(led, camp),
+        batch_ids=bids, blocks_seen=json.loads(camp.get("blocks_seen") or "[]"), counts=counts,
+        deadline=_iso(float(camp["deadline"])), drain_period_s=int(float(camp.get("drain_period_s") or 0)),
+        max_idletime_s=float(camp.get("max_idletime_s") or 0.0), envelope_id=camp.get("envelope_id"))
+
+
+def _terms_of(camp: dict[str, Any]) -> CampaignTerms | None:
+    try:
+        return CampaignTerms(**json.loads(camp.get("terms") or "{}"))
+    except (ValueError, TypeError):
+        return None
+
+
+def _envelope_of(app: AppCtx, camp: dict[str, Any]) -> EnvelopeInfo | None:
+    e = _led(app).envelope(camp.get("envelope_id") or "")
+    return jobs.envelope_info(app, e) if e is not None else None
+
+
+def _set_state(app: AppCtx, camp: dict[str, Any], event: str, *, reason: str | None = None) -> dict[str, Any]:
+    past = _now() >= float(camp["deadline"])
+    new = step(camp["state"], event, at_deadline=str(camp.get("at_deadline") or "drain"), past_deadline=past)
+    fields: dict[str, Any] = {"state": new}
+    if new == "paused":
+        fields["pause_reason"] = reason or event
+    elif new == "open":
+        fields["pause_reason"] = None
+    elif new == "closed":
+        fields["closed_at"] = _now()
+        fields["close_reason"] = reason or event
+    _led(app).update_campaign(camp["id"], **fields)
+    _led(app).event(camp["id"], f"campaign.{event}", {"from": camp["state"], "to": new, "reason": reason})
+    batch._journal({"event": f"campaign.{event}", "campaign_id": camp["id"], "state": new, "reason": reason})
+    if new == "closed":
+        _close_reservation(app, camp)
+        live = app.campaigns.pop(camp["id"], None)
+        if live is not None:
+            live.futures.clear()
+    return {**camp, **fields}
+
+
+def _close_reservation(app: AppCtx, camp: dict[str, Any]) -> None:
+    """The campaign is over: its reservation ends, held at its worst case (as a confirmed block's is at a stop: never
+    less than it could have billed)."""
+    led = _led(app)
+    j = led.job(camp.get("job_id") or "")
+    if j is not None and j.get("state") in ("reserved", "queued", "running"):
+        led.update_job(j["id"], state="done", charged=float(j.get("worst_case") or 0.0), committed=0.0,
+                       meter_source="reservation", ended_at=_now())
+
+
+def _refresh(app: AppCtx, camp: dict[str, Any]) -> dict[str, Any]:
+    """The campaign as this server finds it: another session's whose server is gone is paused (its yes lived in that
+    session); one past its deadline is drained or aborted, as its envelope says."""
+    led = _led(app)
+    if camp["state"] in ("open",) and not _mine(app, camp) and not led.holder_alive(_owner_row(camp)):
+        camp = _set_state(app, camp, "restart", reason="restart")
+    if camp["state"] in ("open", "paused") and _now() >= float(camp["deadline"]) and camp.get("pause_reason") != \
+            "deadline":
+        camp = _set_state(app, camp, "deadline", reason="deadline")
+        if camp["state"] == "aborting":
+            _begin_abort(app, camp)
+    return camp
+
+
+def _refused(reason: str, notice: str, **kw: Any) -> CampaignResult:
+    return CampaignResult(phase="refused", reason=reason, notice=notice, **kw)
+
+
+# ---- open_campaign ---------------------------------------------------------------------------------------------------
+
+async def _deadline_local(app: AppCtx, deadline: float) -> str | None:
+    """The deadline in the cluster's own local time (Slurm's --deadline is read in it), said by the login node."""
+    ep = math.floor(deadline)
+    cmd = (f"__dl=$(date -d @{ep} +%Y-%m-%dT%H:%M:%S 2>/dev/null || date -r {ep} +%Y-%m-%dT%H:%M:%S 2>/dev/null); "
+           'echo "HPCB_DEADLINE ${__dl:-}"')
+    try:
+        out = await jobs._login(app, cmd)
+    except Exception:  # noqa: BLE001 - not said: the caller refuses
+        return None
+    m = re.search(r"HPCB_DEADLINE (\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})", jobs._text(out))
+    return m.group(1) if m else None
+
+
+def _pool_uec(app: AppCtx, spec: PoolSpec, *, workers: int | None, idle_s: float) -> dict[str, Any]:
+    """The pool's runtime config (hpc-bridge's names; `dispatch_uec` maps it to the wire): the facility's compute
+    defaults with the session's partition and account, never the session's block size."""
+    uec = warmth._seed_uec(app, "compute", session_size=False)
+    if spec.partition:
+        uec["partition"] = spec.partition
+    if spec.account:
+        uec["account"] = spec.account
+    for k in (*resources.SIZE_KEYS, resources.WORKERS, "hpcb_block"):
+        uec.pop(k, None)
+    upd, _why = resources.requested(cores=spec.cores, memory_gb=spec.memory_gb, gpus=spec.gpus,
+                                    whole_node=spec.whole_node)
+    for k, v in upd.items():
+        if v is None:
+            uec.pop(k, None)
+        else:
+            uec[k] = v
+    uec.update({"compute": True, "nodes_per_block": 1, "max_blocks": spec.max_blocks, "init_blocks": 0,
+                "walltime": spec.walltime, "drain_period": spec.drain_period_s, "max_idletime": float(idle_s)})
+    if workers:
+        uec[resources.WORKERS] = int(workers)
+    if spec.gpus:   # one worker per GPU, each pinned to its own (parsl sets CUDA_VISIBLE_DEVICES and its kin)
+        uec["available_accelerators"] = int(spec.gpus)
+    return uec
+
+
+@dataclass
+class _Plan:
+    spec: PoolSpec
+    uec: dict[str, Any]
+    terms: CampaignTerms
+    rate: float
+    min_h: float | None
+    idle_s: float
+    workers: int | None
+    account: str | None
+    partition: str | None
+    deadline: float
+
+
+def _plan(app: AppCtx, spec: PoolSpec, deadline: float, backstop: str | None) -> _Plan:
+    """The pool's config and terms: the block's size and rate as the facility gives them, the idle release raised to a
+    queue's minimum charge, the worst case to `deadline`."""
+    probe = _pool_uec(app, spec, workers=None, idle_s=POOL_IDLE_S)
+    size, shape = notices._block_size(app, probe)
+    got = resources.charge(size, shape, 3600.0)
+    rate = got[0] if got is not None else None
+    if rate is None:
+        billed, _w = resources.billed_cores(size, shape)
+        rate = float(billed * size.nodes) if billed else None
+    if not rate:
+        raise PoolRefusal("the pool's cost cannot be bounded: its partition's node size (or billing) is not known — "
+                          "name cores= (or the partition hpc-bridge discovered) so a block's rate can be read",
+                          reason="unbounded")
+    min_h = shape.min_charge_h if shape is not None else None
+    idle = max(float(spec.max_idletime or POOL_IDLE_S), float(min_h or 0.0) * 3600)
+    workers = spec.workers_per_node or spec.gpus or size.gpus or size.cores or None
+    uec = _pool_uec(app, spec, workers=workers, idle_s=idle)
+    horizon = max(0.0, deadline - _now())
+    worst = worst_case(max_blocks=spec.max_blocks, rate=float(rate), walltime_s=spec.walltime_s, idle_s=idle,
+                       min_charge_h=min_h, horizon_s=horizon)
+    worst = jobs._up(worst, 2)
+    mc = f", each charged at least {min_h:g} h" if min_h else ""
+    basis = (f"{spec.max_blocks} block(s) × {_g(float(rate))} {jobs.UNIT}/h, back to back for the "
+             f"{horizon / 3600:.4g} h to the deadline{mc}, plus one more of {spec.walltime} started just before it")
+    partition = uec.get("partition")
+    account = uec.get("account") or None
+    sched = jobs.scheduler_of(app)
+    terms = CampaignTerms(
+        facility=jobs.facility_key(app), scheduler=sched, account=account, partition=partition, nodes_per_block=1,
+        max_blocks=spec.max_blocks, init_blocks=0, min_blocks=0, cores_per_node=size.cores,
+        memory_gb=size.memory_gb, gpus_per_node=size.gpus, workers_per_node=workers, walltime=spec.walltime,
+        task_walltime_s=spec.task_walltime_s, drain_period_s=spec.drain_period_s, max_idletime_s=idle, rate=float(rate),
+        unit=jobs.UNIT, min_charge_h=min_h, worst_case=worst, basis=basis, deadline=_iso(deadline) or "",
+        binds=jobs.BINDS + (" Every pool block carries the deadline (Slurm --deadline)." if sched != "pbs" else
+                            " PBS has no --deadline: a pool block's own walltime is its end."),
+        site_backstop=backstop or "none")
+    return _Plan(spec, uec, terms, float(rate), min_h, idle, workers, account, partition, deadline)
+
+
+def _key(app: AppCtx, spec: PoolSpec) -> tuple[Any, ...]:
+    return (jobs.facility_key(app), json.dumps(spec.asked(), sort_keys=True, default=str))
+
+
+def _limit_refusal(led: Any, e: dict[str, Any] | None, req: EnvelopeRequest, spec: PoolSpec) -> str | None:
+    mcb = req.max_concurrent_blocks if req.max_concurrent_blocks is not None else (e or {}).get(
+        "max_concurrent_blocks")
+    if mcb:
+        held = sum(int(c["max_blocks"]) for c in led.campaigns(envelope_id=e["id"], states=("open", "paused",
+                                                                                          "aborting"))) if e else 0
+        if held + spec.max_blocks > int(mcb):
+            return (f"the envelope's max_concurrent_blocks is {int(mcb)}: its campaigns hold {held} block(s) at most "
+                    f"already, and this pool asks for {spec.max_blocks} more — ask the user for a larger "
+                    "max_concurrent_blocks, or a smaller max_blocks")
+    mnb = req.max_nodes_per_block if req.max_nodes_per_block is not None else (e or {}).get("max_nodes_per_block")
+    if mnb and spec.nodes > int(mnb):
+        return f"{spec.nodes} nodes is over the envelope's max_nodes_per_block {int(mnb)}"
+    parts = req.partitions or json.loads((e or {}).get("partitions") or "[]")
+    if parts and spec.partition and spec.partition not in parts:
+        return f"partition {spec.partition!r} is not one the envelope allows ({', '.join(parts)})"
+    return None
+
+
+async def open_campaign(app: AppCtx, *, pool: Any = None, envelope: Any = None, confirm_spend: bool = False,
+                        campaign_id: str | None = None) -> CampaignResult:
+    """open_campaign (see the tool). The first call states the terms and opens nothing; the user's yes
+    (confirm_spend=True) opens the envelope with the campaign, or — inside this session's open envelope — the campaign
+    alone; a campaign that fits that envelope opens on its first call (the envelope is the approval, as for a job)."""
+    if _no_facility_bound(app):
+        return _refused("no_facility", "No facility is connected: connect_facility first. Nothing was opened.")
+    if campaign_id is not None:
+        return await _resume(app, campaign_id, confirm_spend=confirm_spend)
+    if not _has_login_shape(app):
+        return _refused("mep", "This is a facility multi-user endpoint: campaigns there (drain-only, shaped by what "
+                               "the facility's template renders) are not built yet. run_batch runs many rows on the "
+                               "session's one block meanwhile. Nothing was opened.")
+    eid = app.state.endpoint_id
+    if eid is None:
+        return _refused("no_facility", "No endpoint is up: connect_facility first. Nothing was opened.")
+    try:
+        spec = parse_pool(pool)
+    except PoolRefusal as exc:
+        return _refused(exc.reason, f"Refused, nothing was opened: {exc}")
+    takes = getattr(app.facility, "takes_pools", None)
+    adopt = getattr(app.facility, "adopt_endpoint", None)
+    if takes is None and callable(adopt):   # the template not read yet: read before anything is offered
+        try:
+            await adopt(eid)
+        except Exception:  # noqa: BLE001 - not read: said below
+            pass
+        takes = getattr(app.facility, "takes_pools", None)
+    if takes is not True:
+        if takes is False:
+            return _refused("stale_template", (
+                "Refused, nothing was opened: this endpoint was configured before hpc-bridge wrote a pool's keys "
+                "(drain_period, max_idletime) into its template, so a pool's blocks would never drain before their "
+                "walltime (a task taken as a block ends dies with it) and would idle-release at the endpoint's own "
+                "window. To run campaigns here: teardown_endpoint, then connect_facility, to configure it again — or "
+                "run_batch on the session's block."))
+        return _refused("stale_template", (
+            "Refused, nothing was opened: the endpoint's template could not be read, so whether it renders a pool's "
+            "keys (drain_period, max_idletime) is not known. Try again; if it persists, teardown_endpoint, then "
+            "connect_facility, to configure it again."))
+    try:
+        req = EnvelopeRequest(**(envelope or {})) if not isinstance(envelope, EnvelopeRequest) else envelope
+        hours = jobs._deadline_hours(req)
+    except (TypeError, ValueError, jobs.JobRefusal) as exc:
+        return _refused("invalid", f"Refused, nothing was opened: the envelope: {exc}")
+    led = _led(app)
+    account = spec.account or warmth._seed_uec(app, "compute", session_size=False).get("account") or None
+    mine, orphan = jobs.find_envelope(app, account)
+    if mine is None and orphan is not None:
+        return await _offer_again(app, orphan, spec, req, confirm_spend=confirm_spend)
+    deadline = float(mine["deadline"]) if mine is not None else None
+    key = _key(app, spec)
+    prop = app.campaign_proposals.get(key)
+    if deadline is None:
+        deadline = (float(prop["deadline"]) if prop is not None and float(prop["deadline"]) > _now() + spec.walltime_s
+                    else _now() + hours * 3600)
+    try:
+        plan = _plan(app, spec, deadline, req.site_backstop)
+    except PoolRefusal as exc:
+        return _refused(exc.reason, f"Refused, nothing was opened: {exc}")
+    if spec.walltime_s > deadline - _now():
+        return _refused("invalid", f"Refused, nothing was opened: a block's walltime ({spec.walltime}) does not fit "
+                                   "before the envelope's deadline — ask for a longer deadline or a shorter walltime")
+    if (why := _limit_refusal(led, mine, req, spec)) is not None:
+        return CampaignResult(phase="needs_confirmation", reason="envelope_limit", terms=plan.terms,
+                              notice=f"{why}. Nothing was opened.")
+    if mine is not None:
+        return await _open_in(app, mine, plan, proposal=None)
+    # no envelope of this session here: propose one (the campaign's terms), or open it on the yes
+    accts = req.accounts or ([account] if account else [])
+    read, held, unread = await jobs._held_now(app, accts or [account or ""], [], deadline - _now(),
+                                              wait_s=jobs.LOGIN_BUSY_WAIT_S)
+    held_sum = sum(float(u.get("charged") or 0) + float(u.get("committed") or 0) for u in held)
+    need = jobs._up(held_sum + plan.terms.worst_case, 2)
+    if req.cap is not None:
+        cap = float(req.cap)
+    elif prop is not None and need <= float(prop["cap"]) + 1e-9:
+        cap = float(prop["cap"])
+    else:
+        cap = need
+    top, open_caps = jobs._ceiling_room(app, accts or [account or ""])
+    if top is not None and open_caps + cap > top + 1e-9:
+        return _refused("envelope_ceiling", jobs._ceiling_refusal(top, open_caps, cap).notice or "")
+    proposed = EnvelopeInfo(envelope_id="env-" + "0" * 12, state="proposed", facility=jobs.facility_key(app),
+                            account=account, unit=jobs.UNIT, cap=cap, deadline=_iso(deadline) or "",
+                            committed=round(held_sum, 4), remaining=jobs._down(cap - held_sum),
+                            max_jobs=req.max_jobs, max_nodes_per_block=req.max_nodes_per_block,
+                            accounts=accts, partitions=req.partitions or [], at_deadline=req.at_deadline,
+                            site_backstop=req.site_backstop or "none", binds=jobs.BINDS)
+    held_note = (f" Already held on this facility and account: {jobs._gu(held_sum)} {jobs.UNIT} "
+                 f"({jobs._held_words(held)}), which counts against the envelope." if held else "")
+    if not read:
+        held_note = (f" What else the user runs could not be read just now ({unread}): the cap covers this campaign "
+                     "alone.")
+    if cap + 1e-9 < held_sum + plan.terms.worst_case:
+        return CampaignResult(phase="needs_confirmation", reason="envelope_exhausted", terms=plan.terms,
+                              envelope=proposed, notice=(
+                                  f"The envelope asked for ({_g(cap)} {jobs.UNIT}) cannot hold this campaign: its "
+                                  f"worst case is {jobs._gu(plan.terms.worst_case)} ({plan.terms.basis})."
+                                  f"{held_note} Ask the user to approve at least "
+                                  f"{jobs._gu(held_sum + plan.terms.worst_case)}, or a smaller pool — do not split the "
+                                  "work to fit. Nothing was opened."))
+    # a yes opens at a figure the user saw: the proposal's, or — with no proposal before it — this campaign's own worst
+    # case when nothing else is held (the yes is to exactly these terms, which the answer returns); otherwise asked
+    again = confirm_spend and req.cap is None and prop is None and held_sum > 0
+    if not confirm_spend or again or not read:
+        if req.cap is None:
+            app.campaign_proposals[key] = {"cap": cap, "held": held_sum, "at": _now(), "deadline": deadline}
+        return CampaignResult(phase="needs_confirmation", reason="envelope_needed", terms=plan.terms, envelope=proposed,
+                              notice=(
+                                  ("No proposal of this server came before this yes, and other jobs are held: this is "
+                                   "the proposal. " if again else "")
+                                  + f"This campaign needs the user's yes to a budget envelope first — nothing was "
+                                  f"opened or started. The pool: {plan.terms.basis} = at most "
+                                  f"{jobs._gu(plan.terms.worst_case)} {jobs.UNIT}; init_blocks 0 (no block starts "
+                                  f"before a row is admitted), min_blocks 0, up to {spec.max_blocks} block(s) of "
+                                  f"{spec.walltime}, each draining {spec.drain_period_s} s after it starts and "
+                                  f"released after {plan.idle_s:g} s idle. The envelope: a cap of {_g(cap)} "
+                                  f"{jobs.UNIT}, deadline {proposed.deadline}, site backstop "
+                                  f"{req.site_backstop or 'none'}.{held_note} "
+                                  f"{jobs.BINDS} Ask the user; on their yes call open_campaign again with the same "
+                                  "arguments and confirm_spend=True."))
+    app.campaign_proposals.pop(key, None)
+    local = await _deadline_local(app, deadline) if jobs.scheduler_of(app) != "pbs" else ""
+    if local is None:
+        return _refused("invalid", "Refused, nothing was opened: the facility could not say the deadline in its own "
+                                   "local time (every pool block carries it as --deadline). Try again.")
+    env_id = jobs._new_id("env")
+    try:
+        led.add_envelope(env_id, facility=jobs.facility_key(app), account=account, unit=jobs.UNIT, cap=cap,
+                         deadline=deadline, approved_by=app.session_token, owner=batch.owner_of(app),
+                         endpoint_id=eid, max_jobs=req.max_jobs, max_nodes_per_block=req.max_nodes_per_block,
+                         accounts=accts, partitions=req.partitions, at_deadline=req.at_deadline,
+                         site_backstop=req.site_backstop, ceiling=top, max_concurrent_blocks=req.max_concurrent_blocks)
+    except EnvelopeCeiling as exc:
+        return _refused("envelope_ceiling", jobs._ceiling_refusal(exc.ceiling, exc.open_caps, cap).notice or "")
+    e = led.envelope(env_id)
+    assert e is not None
+    return await _open_in(app, e, plan, proposal=None, local=local)
+
+
+async def _offer_again(app: AppCtx, e: dict[str, Any], spec: PoolSpec, req: EnvelopeRequest, *,
+                       confirm_spend: bool) -> CampaignResult:
+    """An envelope another session approved (its server is gone): offered again, naming what remains; the yes makes it
+    this session's, and the campaign opens in it."""
+    led = _led(app)
+    try:
+        plan = _plan(app, spec, float(e["deadline"]), e.get("site_backstop"))
+    except PoolRefusal as exc:
+        return _refused(exc.reason, f"Refused, nothing was opened: {exc}")
+    info = jobs.envelope_info(app, e)
+    if not confirm_spend:
+        return CampaignResult(phase="needs_confirmation", reason="envelope_new_session", terms=plan.terms,
+                              envelope=info, notice=(
+                                  f"Envelope {e['id']} was approved in an earlier session (a server that is gone): "
+                                  f"this session must ask the user again. It has {jobs._gd(info.remaining)} of "
+                                  f"{_g(info.cap)} {jobs.UNIT} left; this campaign needs "
+                                  f"{jobs._gu(plan.terms.worst_case)} ({plan.terms.basis}). On the user's yes call "
+                                  "open_campaign again with confirm_spend=True. Nothing was opened."))
+    led.rebind_envelope(e["id"], session=app.session_token, owner=batch.owner_of(app),
+                        cap=float(req.cap) if req.cap is not None else None)
+    return await _open_in(app, led.envelope(e["id"]) or e, plan, proposal=None)
+
+
+async def _open_in(app: AppCtx, e: dict[str, Any], plan: _Plan, *, proposal: Any,
+                   local: str | None = None) -> CampaignResult:
+    """Reserve the campaign's worst case in envelope `e` (BEGIN IMMEDIATE: it fits, or nothing is recorded), then
+    record the campaign with its own block request and build its pool's runner. No task is sent: init_blocks 0."""
+    led = _led(app)
+    eid = _eid(app)
+    if local is None and jobs.scheduler_of(app) != "pbs":
+        local = await _deadline_local(app, plan.deadline)
+        if local is None:
+            return _refused("invalid", "Refused, nothing was opened: the facility could not say the deadline in its "
+                                       "own local time (every pool block carries it as --deadline). Try again.")
+    used = {int(c["token"]) for c in led.campaigns()}
+    rt = app.shapes.get("compute")
+    if rt is not None and block_number(rt.user_endpoint_config.get("hpcb_block")) is not None:
+        used.add(int(rt.user_endpoint_config["hpcb_block"]))
+    token = secrets.randbelow(BLOCK_MAX - 1) + 1
+    while token in used:
+        token = secrets.randbelow(BLOCK_MAX - 1) + 1
+    runtime = dict(plan.uec)
+    runtime["hpcb_block"] = token
+    if local:
+        runtime["scheduler_options"] = resources._with_line(runtime.get("scheduler_options"),
+                                                            f"#SBATCH --deadline={local}")
+    wire = getattr(app.facility, "dispatch_uec", lambda d: d)(runtime)
+    uh = batch.uec_hash(wire)
+    job_id = jobs._new_id("job")
+    try:
+        await jobs.tick(app, envelope_ids=[e["id"]])
+        led.reserve_job(e["id"], job_id, session=app.session_token, worst_case=plan.terms.worst_case,
+                        nodes=1, account=plan.account, partition=plan.partition, source="campaign",
+                        walltime_s=plan.spec.walltime_s, rate=plan.rate, min_charge_h=plan.min_h,
+                        deadline=float(e["deadline"]))
+    except EnvelopeExhausted as exc:
+        info = jobs.envelope_info(app, led.envelope(e["id"]) or e)
+        return CampaignResult(phase="needs_confirmation", reason="envelope_exhausted", terms=plan.terms, envelope=info,
+                              notice=(f"This campaign does not fit envelope {e['id']}, which binds everything "
+                                      f"hpc-bridge starts: its worst case is {jobs._gu(plan.terms.worst_case)} "
+                                      f"{jobs.UNIT} "
+                                      f"({plan.terms.basis}) and {jobs._gd(info.remaining)} of {_g(info.cap)} is left "
+                                      f"({exc}). Ask the user to raise the envelope's cap or for a smaller pool — do "
+                                      "not split the work to fit. Nothing was opened."))
+    except EnvelopeError as exc:
+        return CampaignResult(phase="needs_confirmation", reason="envelope_limit", terms=plan.terms,
+                              envelope=jobs.envelope_info(app, led.envelope(e["id"]) or e),
+                              notice=f"The envelope does not admit this campaign: {exc}. Nothing was opened.")
+    cid = "camp-" + secrets.token_hex(6)
+    terms = plan.terms.model_copy(update={"deadline": _iso(float(e["deadline"])) or plan.terms.deadline})
+    led.add_campaign(cid, facility=jobs.facility_key(app), endpoint_id=eid, scheduler=jobs.scheduler_of(app),
+                     session=app.session_token, owner=batch.owner_of(app), uec=wire, uec_hash=uh,
+                     pool=plan.spec.asked(), terms=terms.model_dump(), task_walltime_s=plan.spec.task_walltime_s,
+                     walltime_s=plan.spec.walltime_s, max_blocks=plan.spec.max_blocks, nodes=1,
+                     workers_per_node=plan.workers, drain_period_s=plan.spec.drain_period_s,
+                     max_idletime_s=plan.idle_s, deadline=float(e["deadline"]),
+                     at_deadline=str(e.get("at_deadline") or "drain"), envelope_id=e["id"], job_id=job_id,
+                     block_request=token)
+    camp = led.campaign(cid)
+    assert camp is not None
+    _live(app, camp)
+    batch._journal({"event": "campaign.open", "campaign_id": cid, "max_blocks": plan.spec.max_blocks,
+                    "worst_case": terms.worst_case})
+    info = jobs.envelope_info(app, led.envelope(e["id"]) or e)
+    return CampaignResult(phase="open", campaign=info_of(app, camp), terms=terms, envelope=info, notice=(
+        f"{cid} is open in envelope {e['id']} with NO block started: its pool's first block starts with the first row "
+        f"admitted. Its own user endpoint, up to {plan.spec.max_blocks} block(s) of {plan.spec.walltime} "
+        f"({terms.basis}: at most {jobs._gu(terms.worst_case)} {jobs.UNIT}), each draining "
+        f"{plan.spec.drain_period_s} s after it starts and released after {plan.idle_s:g} s idle. Send rows with "
+        f"run_batch(command, rows, "
+        f"task_walltime_s ≤ {plan.spec.task_walltime_s:g}, campaign_id='{cid}'); follow it with status('{cid}'); end "
+        f"it with cancel('{cid}', 'drain') or cancel('{cid}', 'abort')."))
+
+
+async def _resume(app: AppCtx, cid: str, *, confirm_spend: bool) -> CampaignResult:
+    """open_campaign(campaign_id=…): a paused campaign — a drain, a restart, another session — resumes only on the
+    user's yes; the same pool, the same config, the same user endpoint."""
+    if not isinstance(cid, str) or not CAMP_ID.match(cid):
+        return _refused("invalid", f"{cid!r} is no campaign id (camp-<12 hex>)")
+    led = _led(app)
+    camp = led.campaign(cid)
+    if camp is None:
+        return _refused("invalid", f"no campaign {cid} in the ledger")
+    camp = _refresh(app, camp)
+    terms = _terms_of(camp)
+    if camp["state"] in ("aborting", "closed"):
+        return _refused("closed", f"{cid} is {camp['state']}: it cannot be resumed. Open a new campaign.",
+                        campaign=info_of(app, camp), terms=terms)
+    if camp["state"] == "open" and _mine(app, camp):
+        _live(app, camp)
+        return CampaignResult(phase="open", campaign=info_of(app, camp), terms=terms, envelope=_envelope_of(app, camp),
+                              notice=f"{cid} is open: nothing to resume.")
+    if camp["state"] == "open" and led.holder_alive(_owner_row(camp)):
+        return _refused("invalid", f"{cid} is run by another hpc-bridge server ({_owner_row(camp)}): only that server "
+                                   f"admits for it. status('{cid}') reads it from here.", campaign=info_of(app, camp))
+    if _now() >= float(camp["deadline"]):
+        return _refused("closed", f"{cid}'s deadline has passed: it cannot be resumed. Open a new campaign.",
+                        campaign=info_of(app, camp), terms=terms)
+    reason = camp.get("pause_reason") or "restart"
+    if not confirm_spend:
+        return CampaignResult(phase="needs_confirmation", reason="restart" if reason in ("restart", "new_session")
+                              else reason, campaign=info_of(app, camp), terms=terms, envelope=_envelope_of(app, camp),
+                              notice=(f"{cid} is paused ({reason}): it admits nothing until the user says yes again — "
+                                      f"open_campaign(campaign_id='{cid}', confirm_spend=True). Its terms are "
+                                      "unchanged (the same pool and config)."))
+    e = led.envelope(camp.get("envelope_id") or "")
+    if e is not None and e.get("approved_by") != app.session_token:
+        led.rebind_envelope(e["id"], session=app.session_token, owner=batch.owner_of(app))
+    own = batch.owner_of(app)
+    led.update_campaign(cid, session=app.session_token, owner_host=own.host, owner_pid=own.pid,
+                        owner_start=own.started, heartbeat=_now())
+    camp = _set_state(app, {**camp, "session": app.session_token}, "resume", reason=None)
+    app.campaigns.pop(cid, None)
+    _live(app, camp)
+    async with app.lock:
+        admitted = _admit(app, camp)
+    _start_loop(app, cid)
+    camp = led.campaign(cid) or camp
+    return CampaignResult(phase="open", campaign=info_of(app, camp), terms=terms, envelope=_envelope_of(app, camp),
+                          notice=f"{cid} resumed on the user's yes: {admitted} task(s) admitted now.")
+
+
+# ---- admission and collection --------------------------------------------------------------------------------------
+
+def _names_of(led: Any, live: _Live, bid: str) -> set[str]:
+    if bid not in live.names:
+        names = {"index"}
+        for row in led.tasks(bid):
+            r = json.loads(row["row_json"])
+            names |= set(r) if isinstance(r, dict) else {"row"}
+        live.names[bid] = names
+    return live.names[bid]
+
+
+def _env_rec(b: dict[str, Any]) -> dict[str, Any] | None:
+    return batch._env_rec(b)
+
+
+def _admit(app: AppCtx, camp: dict[str, Any]) -> int:
+    """Fill the campaign's window: each free task takes the next chunk of the batch with the fewest tasks out (round
+    robin), reserved in the ledger (BEGIN IMMEDIATE: open, this session's, not retired, a free slot) and sent to the
+    pool's own runner. Callers hold app.lock."""
+    if camp["state"] != "open" or not _mine(app, camp):
+        return 0
+    led = _led(app)
+    live = _live(app, camp)
+    cid = camp["id"]
+    win = _window_of(camp)
+    sent = 0
+    for _ in range(win):
+        bs = [b for b in led.campaign_batches(cid) if b["state"] == "admitting"]
+        cands = []
+        for b in bs:
+            c = led.counts(b["id"])
+            if c.get("backlog", 0):
+                out = len({t["chunk"] for t in led.tasks(b["id"], states=HOLDING) if t.get("chunk")})
+                cands.append((out, float(b["created_at"]), b))
+        if not cands:
+            break
+        _o, _t, b = min(cands, key=lambda x: (x[0], x[1]))
+        backlog = sum(led.counts(x["id"]).get("backlog", 0) for _a, _b2, x in cands)
+        k = next_chunk(_walls(camp), window=win, backlog=backlog)
+        chunk = "c" + secrets.token_hex(8)
+        try:
+            rows = led.reserve_chunk(cid, b["id"], batch.owner_of(app), k, window=win, chunk=chunk,
+                                     uec_hash=live.uec_hash, endpoint_id=_eid(app), session=app.session_token)
+        except (CampaignNotOpen, RetiredConfig):
+            break
+        if not rows:
+            break
+        session = session_shell.Session(str(b.get("session_id") or "default"), app.scratch_root)
+        script = chunk_script(str(b["command"]), [(t.index, t.attempt, t.row) for t in rows],
+                              results_dir=str(b["results_dir"]), batch_id=b["id"],
+                              task_walltime_s=float(b["task_walltime_s"]), session=session,
+                              names=_names_of(led, live, b["id"]), env_rec=_env_rec(b))
+        try:
+            fut = live.runner.submit(script)
+        except Exception as exc:  # noqa: BLE001 - never sent: the rows go back as they were
+            for t in rows:
+                led.unsend(b["id"], t.index, t.attempt)
+            live.runner = _runner_for(app, camp)
+            print(f"hpc-bridge: campaign {cid} chunk was not sent ({type(exc).__name__}: {exc})")
+            break
+        live.futures[chunk] = fut
+        tid = getattr(fut, "task_id", None)
+        for t in rows:
+            if tid:
+                led.set_task_id(b["id"], t.index, t.attempt, str(tid))
+            batch._journal({"event": "batch.admit", "batch_id": b["id"], "campaign_id": cid, "index": t.index,
+                            "attempt": t.attempt, "task_id": tid, "chunk": chunk, "rows": len(rows),
+                            "in_flight": led.chunks_out(cid), "capacity": win})
+        sent += 1
+    if sent:
+        led.update_campaign(cid, heartbeat=_now())
+    return sent
+
+
+_FIELDS = ("rc", "tail", "stderr_tail", "stdout_path", "stdout_bytes", "truncated", "job_id", "host", "workers",
+           "remaining_s", "started_at", "wall_s", "cpu_s", "peak_rss_kb", "why", "nproc", "cpus", "gpu_ids")
+
+
+def _report_fields(rep: batch.TaskReport) -> dict[str, Any]:
+    out = {"rc": rep.rc, "tail": rep.tail[-batch.TAIL_BYTES:],
+           "stderr_tail": rep.stderr_tail[-batch.STDERR_TAIL_BYTES:],
+           "stdout_path": rep.stdout_path, "stdout_bytes": rep.stdout_bytes, "truncated": int(bool(rep.truncated)),
+           "job_id": rep.job, "host": rep.host, "workers": rep.workers, "remaining_s": rep.remaining_s,
+           "started_at": rep.started, "wall_s": rep.wall_s, "cpu_s": rep.cpu_s, "peak_rss_kb": rep.peak_rss_kb,
+           "why": rep.why, "nproc": rep.nproc, "cpus": rep.cpus, "gpu_ids": rep.gpu_ids}
+    return {k: v for k, v in out.items() if k in _FIELDS}
+
+
+def _ended_state(b: dict[str, Any]) -> str:
+    return "cancelled" if b.get("cancel_requested") == "abort" or b["state"] == "cancelled" else "backlog"
+
+
+def _collect(app: AppCtx, camp: dict[str, Any]) -> dict[str, Any]:
+    """Every chunk of this process's that came back: its rows settled from their own results, the rows it never
+    started back to the backlog (cancelled once their batch is), the block's workers and job learnt, the rows' walls
+    kept for the next chunk's size. A row its chunk said nothing of is lost, on that evidence."""
+    live = app.campaigns.get(camp["id"])
+    if live is None:
+        return camp
+    led = _led(app)
+    walls = _walls(camp)
+    seen = json.loads(camp.get("blocks_seen") or "[]")
+    workers = camp.get("workers_seen")
+    for chunk, fut in list(live.futures.items()):
+        if not fut.done():
+            continue
+        live.futures.pop(chunk, None)
+        rows = [r for r in led.chunk_rows(chunk) if r["state"] in HOLDING]
+        if not rows:
+            continue
+        bid = rows[0]["batch_id"]
+        b = led.batch(bid)
+        try:
+            res = fut.result()
+            err = None
+        except Exception as exc:  # noqa: BLE001 - the endpoint's verdict on the whole task
+            res, err = None, f"{type(exc).__name__}: {exc}"
+        got = parse_chunk(batch._shell_fields(res)[1]) if res is not None else ChunkResult()
+        if got.failed and not got.reports:
+            err = err or f"the chunk could not run: {got.failed}"
+        by = {(r["idx"], int(r["attempt"])): r for r in rows}
+        done: set[tuple[int, int]] = set()
+        for rep in got.reports:
+            key = (rep.index, rep.attempt)
+            if key not in by:
+                continue
+            done.add(key)
+            if rep.duplicate:
+                state = "lost"
+            elif rep.cancelled:
+                state = "cancelled"
+            elif rep.rc == 0:
+                state = "done"
+            else:
+                state = "failed"
+            fields = _report_fields(rep)
+            led.settle(bid, rep.index, rep.attempt, state, only_from=HOLDING, settled_by="result", **fields)
+            batch._event(bid, "batch.settle", rep.index, rep.attempt, state, campaign_id=camp["id"], job_id=rep.job,
+                         rc=rep.rc)
+            if rep.wall_s is not None:
+                walls.append(float(rep.wall_s))
+            if rep.workers:
+                workers = int(rep.workers)
+            if rep.job and rep.job not in seen:
+                seen.append(rep.job)
+                led.add_block_seen(bid, rep.job)
+        for i in got.unstarted:
+            r = next((x for x in rows if x["idx"] == i), None)
+            if r is not None and (i, int(r["attempt"])) not in done:
+                led.unsend(bid, i, int(r["attempt"]), state=_ended_state(b))
+                done.add((i, int(r["attempt"])))
+        for key in by:
+            if key in done:
+                continue
+            why = err or "its task ended with no result for it"
+            if int(b.get("idempotent") or 0) and _ended_state(b) == "backlog":
+                led.settle(bid, key[0], key[1], "backlog", only_from=HOLDING, evidence=why)
+            else:
+                led.settle(bid, key[0], key[1], "lost", only_from=HOLDING, settled_by=f"evidence: {why}"[:400],
+                           evidence=why[:400])
+            batch._event(bid, "batch.settle", key[0], key[1], "lost", campaign_id=camp["id"], why=why[:200])
+    upd: dict[str, Any] = {"walls": json.dumps(walls[-WALLS_KEPT:]), "blocks_seen": json.dumps(seen)}
+    if workers:
+        upd["workers_seen"] = int(workers)
+    led.update_campaign(camp["id"], **upd)
+    _finish_batches(app, camp["id"])
+    return led.campaign(camp["id"]) or camp
+
+
+def _finish_batches(app: AppCtx, cid: str) -> None:
+    led = _led(app)
+    for b in led.campaign_batches(cid):
+        if b["state"] in ("done", "cancelled"):
+            continue
+        c = led.counts(b["id"])
+        if c.get("backlog", 0) == 0 and not any(c.get(s, 0) for s in HOLDING):
+            led.update_batch(b["id"], state="cancelled" if b.get("cancel_requested") == "abort" else "done")
+
+
+async def tick(app: AppCtx, cid: str) -> dict[str, Any] | None:
+    """One pass of a campaign: collect what came back, take what this server finds (a restart, a deadline), admit what
+    the window has room for."""
+    led = _led(app)
+    camp = led.campaign(cid)
+    if camp is None:
+        return None
+    live = app.campaigns.get(cid)
+    if live is not None:
+        async with live.passing:
+            camp = _collect(app, camp)
+            camp = _refresh(app, camp)
+            if camp["state"] == "open" and _mine(app, camp):
+                async with app.lock:
+                    _admit(app, led.campaign(cid) or camp)
+    else:
+        camp = _refresh(app, camp)
+    return led.campaign(cid) or camp
+
+
+def _start_loop(app: AppCtx, cid: str) -> None:
+    live = app.campaigns.get(cid)
+    if live is None or not app.batch_autoloop or (live.loop is not None and not live.loop.done()):
+        return
+    try:
+        live.loop = asyncio.get_running_loop().create_task(_loop(app, cid))
+    except RuntimeError:
+        live.loop = None
+
+
+async def _loop(app: AppCtx, cid: str) -> None:
+    """The campaign's background pass: collect and admit with no tool call, until nothing of it is out or waiting."""
+    led = _led(app)
+    while True:
+        try:
+            camp = await tick(app, cid)
+        except Exception as exc:  # noqa: BLE001 - one failed pass is not the campaign's end
+            print(f"hpc-bridge: campaign {cid} pass failed ({type(exc).__name__}: {exc})")
+            camp = led.campaign(cid)
+        if camp is None or camp["state"] == "closed" or cid not in app.campaigns:
+            return
+        busy = bool(app.campaigns[cid].futures) or (camp["state"] == "open" and _backlog(led, cid))
+        if not busy:
+            return
+        await asyncio.sleep(TICK_S)
+
+
+# ---- run_batch into a campaign ---------------------------------------------------------------------------------------
+
+async def run_into(app: AppCtx, cid: str, *, command: Any, rows: Any, task_walltime_s: Any, results_dir: str | None,
+                   session_id: str, idempotent: bool, env: Any, sized: bool) -> BatchStatus:
+    """run_batch(…, campaign_id=…): the rows go to the campaign's own pool — never the session's block — with no spend
+    question (the campaign's envelope is the approval); refused while the campaign admits nothing."""
+    if not isinstance(cid, str) or not CAMP_ID.match(cid):
+        return batch._refused(f"{cid!r} is no campaign id (camp-<12 hex>)")
+    led = _led(app)
+    camp = led.campaign(cid)
+    if camp is None:
+        return batch._refused(f"no campaign {cid} in the ledger: open one with open_campaign")
+    if sized:
+        return batch._refused(f"a campaign's rows take its pool's size (each block's, one worker a row): cores=, "
+                              f"memory_gb=, gpus=, concurrency=, pin= and pilot= do not apply to {cid}. Run the rows "
+                              "without them, or open a campaign of another size.")
+    try:
+        command, rows, wall, _names = batch.validate(command, rows, task_walltime_s)
+    except batch.BatchRefusal as exc:
+        return batch._refused(str(exc))
+    if wall > float(camp["task_walltime_s"]) + 1e-9:
+        return batch._refused(f"task_walltime_s {wall:g} is over {cid}'s own task_walltime_s "
+                              f"{float(camp['task_walltime_s']):g} (its pool's drain period leaves room for that "
+                              "much): split the rows' work, or open a campaign with a longer task_walltime_s")
+    if results_dir is not None and not batch._RESULTS_DIR.match(results_dir):
+        return batch._refused(f"results_dir {results_dir!r} is not a plain absolute path (or one under $HOME / ~)")
+    camp = await tick(app, cid) or camp
+    if camp["state"] in ("aborting", "closed"):
+        return BatchStatus(phase="refused", reason=camp["state"], tasks=len(rows),
+                           notice=f"{cid} is {camp['state']}: it admits nothing. Nothing was recorded.")
+    if camp["state"] == "paused" or not _mine(app, camp):
+        why = camp.get("pause_reason") or ("another session's" if not _mine(app, camp) else "paused")
+        return BatchStatus(phase="needs_confirmation", reason=why, tasks=len(rows), notice=(
+            f"{cid} admits nothing now ({why}): resume it only on the user's yes — "
+            f"open_campaign(campaign_id='{cid}', confirm_spend=True) — then send the rows again. Nothing was "
+            "recorded."))
+    env_rec, env_said, env_refusal = await batch._batch_env(app, env)
+    if env_refusal is not None:
+        return env_refusal
+    bid = batch._new_id()
+    rd = results_dir or f"{app.scratch_root.rstrip('/')}/batches"
+    if not batch._RESULTS_DIR.match(batch.batch_dir(rd, bid)):
+        return batch._refused(f"the default results directory {rd!r} cannot be used; pass results_dir=")
+    led.add_batch(bid, command=command, rows=rows, task_walltime_s=wall, capacity=_window_of(camp), results_dir=rd,
+                  idempotent=idempotent, endpoint_id=camp.get("endpoint_id"), uec_hash=camp["uec_hash"],
+                  session_id=session_id, owner=batch.owner_of(app), facility=app.machine,
+                  script_hash=hashlib.sha256(command.encode()).hexdigest()[:16], sized=False, env=env_rec,
+                  campaign_id=cid)
+    async with app.lock:
+        admitted = _admit(app, led.campaign(cid) or camp)
+    _start_loop(app, cid)
+    out = _batch_status(app, bid)
+    out.admitted = admitted
+    out.notice = (f"{bid}: {len(rows)} row(s) accepted into {cid}; {admitted} task(s) sent now, at most {out.capacity} "
+                  f"out at once ({out.chunk} row(s) a task; the window grows as its blocks report their workers). "
+                  f"Results land in {batch.batch_dir(rd, bid)}. Follow it with status('{bid}', wait_s=60).") + (
+                      f" The batch's env: {env_said}" if env_said else "")
+    return out
+
+
+def _batch_status(app: AppCtx, bid: str, *, detail: str = "summary", offset: int = 0, limit: int = 50) -> BatchStatus:
+    led = _led(app)
+    b = led.batch(bid)
+    camp = led.campaign(b.get("campaign_id") or "") or {}
+    c = led.counts(bid)
+    total = sum(c.values())
+    limit = max(1, min(int(limit or 50), 500))
+    offset = max(0, int(offset or 0))
+    if detail == "page":
+        rows = led.tasks(bid, offset=offset, limit=limit)
+        nxt = offset + len(rows) if offset + len(rows) < total else None
+    elif detail == "failed":
+        rows = led.tasks(bid, states=("failed", "lost", "presumed_lost", "submit_unknown"), offset=offset, limit=limit)
+        nxt = offset + len(rows) if len(rows) == limit else None
+    else:
+        rows, nxt = [], None
+    held = sum(c.get(s, 0) for s in HOLDING)
+    reason = None
+    phase: Any
+    if b["state"] in ("done", "cancelled"):
+        phase = b["state"]
+    elif b["state"] == "needs_confirmation":
+        phase, reason = "needs_confirmation", b.get("pause_reason")
+    elif camp and camp["state"] == "paused":
+        phase, reason = "needs_confirmation", camp.get("pause_reason")
+    elif camp and camp["state"] in ("aborting", "closed"):
+        phase, reason = "cancelled", f"its campaign is {camp['state']}"
+    else:
+        phase = "admitting" if held or c.get("done") or c.get("failed") else "waiting"
+    cid = camp.get("id")
+    text = (f"{bid} (campaign {cid}): {c.get('done', 0)} done, {c.get('failed', 0)} failed, {held} out, "
+            f"{c.get('backlog', 0)} in the backlog of {total}")
+    for k in ("lost", "cancelled"):
+        if c.get(k):
+            text += f", {c[k]} {k}"
+    text += "."
+    if phase == "needs_confirmation":
+        text += (f" Paused ({reason}): it resumes when its campaign does — open_campaign(campaign_id='{cid}', "
+                 "confirm_spend=True), on the user's yes.")
+    if c.get("failed") and detail == "summary":
+        text += f" status('{bid}', detail='failed') lists the failed rows with their exit codes."
+    return BatchStatus(
+        batch_id=bid, phase=phase, tasks=total, chunk=_chunk_now(led, camp) if camp else 1,
+        capacity=_window_of(camp) if camp else int(b["capacity"] or 1),
+        counts=BatchCounts(**{k: c.get(k, 0) for k in BatchCounts.model_fields}),
+        results=[batch._task_result(t, b) for t in rows], offset=offset, next_offset=nxt,
+        results_dir=batch.batch_dir(str(b["results_dir"]), bid) if b.get("results_dir") else None,
+        blocks_seen=json.loads(b.get("blocks_seen") or "[]"), reason=reason, notice=text,
+        campaign=info_of(app, camp) if camp else None)
+
+
+async def status_batch(app: AppCtx, bid: str, *, detail: str = "summary", offset: int = 0, limit: int = 50,
+                       wait_s: float = 0.0) -> BatchStatus:
+    """status() of a batch that runs in a campaign: the campaign's pass first (collect, admit), then the batch — waiting
+    up to `wait_s` for a change."""
+    led = _led(app)
+    cid = str(led.batch(bid).get("campaign_id") or "")
+    deadline = time.monotonic() + max(0.0, min(float(wait_s or 0.0), batch.MAX_WAIT_S))
+    before = batch._change_key(led, bid)
+    await tick(app, cid)
+    while time.monotonic() < deadline and batch._change_key(led, bid) == before:
+        await asyncio.sleep(1.0)
+        await tick(app, cid)
+    _start_loop(app, cid)
+    return _batch_status(app, bid, detail=detail, offset=offset, limit=limit)
+
+
+async def resume_batch(app: AppCtx, bid: str, *, confirm_spend: bool) -> BatchStatus:
+    """run_batch(batch_id=…) of a campaign's batch: one drained alone (cancel('batch-…', 'drain')) admits again on the
+    user's yes while its campaign is open; a batch whose CAMPAIGN is paused resumes with it —
+    open_campaign(campaign_id=…, confirm_spend=True)."""
+    led = _led(app)
+    b = led.batch(bid)
+    cid = str(b.get("campaign_id") or "")
+    camp = await tick(app, cid)
+    if camp is None:
+        return batch._refused(f"{bid}'s campaign {cid} is not in the ledger", bid=bid)
+    if camp["state"] != "open" or not _mine(app, camp):
+        out = _batch_status(app, bid)
+        out.notice = (f"{bid} runs in {cid}, which is {camp['state']}"
+                      + (f" ({camp.get('pause_reason')})" if camp.get("pause_reason") else "")
+                      + (f": resume the campaign, on the user's yes — open_campaign(campaign_id='{cid}', "
+                         "confirm_spend=True)." if camp["state"] == "paused" or not _mine(app, camp) else
+                         ": it admits nothing more."))
+        return out
+    if b["state"] == "needs_confirmation":
+        if not confirm_spend:
+            out = _batch_status(app, bid)
+            out.notice = (f"{bid} was drained: it admits again only on the user's yes — run_batch(batch_id='{bid}', "
+                          "confirm_spend=True).")
+            return out
+        led.update_batch(bid, state="admitting", pause_reason=None)
+        async with app.lock:
+            _admit(app, led.campaign(cid) or camp)
+        _start_loop(app, cid)
+    return _batch_status(app, bid)
+
+
+# ---- status and cancel of a campaign ---------------------------------------------------------------------------------
+
+def _left(app: AppCtx, jobs_: Iterable[str]) -> list[BlockLeft]:
+    cancel = "qdel" if jobs.scheduler_of(app) == "pbs" else "scancel"
+    return [BlockLeft(job_id=j, bill_until=None, how_to_end=f"{cancel} {j} (it is cancelled with the campaign's pool; "
+                                                            "call cancel again to see it gone)") for j in jobs_]
+
+
+async def _login(app: AppCtx, cmd: str) -> str:
+    """One command over the free login shape (the product's own channel: run_shell(shape="login")), its output."""
+    out = await jobs._login(app, cmd)
+    return jobs._text(out)
+
+
+# ---- the stop channel: the one part of a campaign's stop that depends on the facility --------------------------------
+
+@dataclass
+class Ended:
+    """What a channel's `end` said: its own words, the pool's user endpoint when it found one, and whether a pid file
+    named a process that was not it (nothing was signalled there)."""
+
+    said: str
+    uep_id: str | None = None
+    stale: bool = False
+
+
+class StopChannel(Protocol):
+    """How a campaign's pool is ended and read on its facility. Retiring the config, dropping the backlog, the state
+    machine, the window, chunking, the drain and the envelope are the pool's own and never depend on it. A facility
+    with no channel (`channel_for` → None: a facility multi-user endpoint, drain-only) can only drain: an abort there is
+    refused by name, and a drain is never `down` (nothing can read its blocks)."""
+
+    name: str
+
+    async def end(self, app: AppCtx, camp: dict[str, Any]) -> Ended:
+        """End the pool's user endpoint and its blocks (only its own)."""
+        ...
+
+    async def listing(self, app: AppCtx, camp: dict[str, Any]) -> Listing:
+        """What of the pool can still bill: its blocks still listed, and its user endpoint's processes — the evidence
+        a `down` needs."""
+        ...
+
+
+class LoginShapeChannel:
+    """Today's channel, on an endpoint hpc-bridge stood up over SSH: through the endpoint's own login shape (the
+    product's channel, as run_shell(shape="login") runs any command — never a fresh SSH), SIGTERM the user endpoint
+    whose log names the pool's block request and cancel the jobs of that user endpoint's directory (`abort_cmd`); read
+    what is left (`listing_cmd`)."""
+
+    name = "login_shape"
+
+    async def end(self, app: AppCtx, camp: dict[str, Any]) -> Ended:
+        try:
+            said = await _login(app, abort_cmd(jobs.scheduler_of(app), str(camp["endpoint_id"]), int(camp["token"])))
+        except Exception as exc:  # noqa: BLE001 - not sent: the listing says what is left
+            said = f"{type(exc).__name__}: {exc}"
+        m = re.search(r"^HPCB_POOL_UEP ([0-9a-fA-F-]{36}) ", said, re.M)
+        return Ended(said, m.group(1) if m else None, bool(re.search(r"^HPCB_POOL_UEP \S+ \S+ stale$", said, re.M)))
+
+    async def listing(self, app: AppCtx, camp: dict[str, Any]) -> Listing:
+        try:
+            return parse_listing(await _login(app, listing_cmd(jobs.scheduler_of(app), str(camp["endpoint_id"]),
+                                                               int(camp["token"]))))
+        except Exception as exc:  # noqa: BLE001 - not read: never `down`
+            return Listing(False, said=f"{type(exc).__name__}: {exc}")
+
+
+def channel_for(app: AppCtx, camp: dict[str, Any]) -> StopChannel | None:
+    """The channel that can end and read this campaign's pool here: the login shape of the endpoint it runs on, when
+    that endpoint is the bound one and has a login shape; None otherwise (drain-only)."""
+    if _has_login_shape(app) and app.state.endpoint_id is not None and camp.get("endpoint_id") == app.state.endpoint_id:
+        return LoginShapeChannel()
+    return None
+
+
+_NO_CHANNEL = ("no channel here can read or end this pool's blocks (a facility endpoint, or another endpoint than the "
+               "bound one): its blocks idle-release on their own")
+
+
+async def _listing(app: AppCtx, camp: dict[str, Any]) -> Listing:
+    ch = channel_for(app, camp)
+    if ch is None:
+        return Listing(False, said=_NO_CHANNEL)
+    return await ch.listing(app, camp)
+
+
+def _begin_abort(app: AppCtx, camp: dict[str, Any]) -> int:
+    """The abort's first, local steps: retire the pool's config (no admission path can revive the pool), drop the
+    backlog of every batch of the campaign (cancelled), mark the batches cancelled."""
+    led = _led(app)
+    led.retire(str(camp.get("endpoint_id") or ""), str(camp["uec_hash"]), why=f"{camp['id']} aborted")
+    dropped = 0
+    for b in led.campaign_batches(camp["id"]):
+        dropped += led.cancel_backlog(b["id"])
+        if b["state"] not in ("done", "cancelled"):
+            led.update_batch(b["id"], state="cancelled", cancel_requested="abort")
+    return dropped
+
+
+async def _abort_step(app: AppCtx, camp: dict[str, Any]) -> tuple[dict[str, Any], Listing, Ended]:
+    """The abort's facility steps, through the campaign's stop channel (`channel_for`; today the login shape): end the
+    pool's user endpoint and its blocks, then read what is left. Nothing of it listed and no process of it left: the
+    rows still out are settled on that evidence, and the campaign is closed once none is."""
+    led = _led(app)
+    ch = channel_for(app, camp)
+    if ch is None:
+        return camp, Listing(False, said=_NO_CHANNEL), Ended("")
+    ended = await ch.end(app, camp)
+    if ended.uep_id and not camp.get("uep_id"):
+        led.update_campaign(camp["id"], uep_id=ended.uep_id)
+    lst = await ch.listing(app, camp)
+    holding = led.campaign_holding(camp["id"])
+    # with no user endpoint of it on the login node yet, a row sent moments ago may still be starting one (the
+    # manager acts on a start request within its grace): nothing is settled on absence until that has passed
+    young = lst.no_uep and any(_now() - float(t.get("admitted_at") or 0) < START_GRACE_S for t in holding)
+    if young:
+        lst.said = (f"no user endpoint of it is on the login node yet, and rows were sent within the last "
+                    f"{START_GRACE_S:g} s: one may still be starting for them")
+    if lst.ok and not lst.jobs and lst.procs == 0 and not young:
+        why = ("the campaign's abort ended its user endpoint, and the scheduler lists none of its blocks")
+        for t in led.campaign_holding(camp["id"]):
+            led.settle(t["batch_id"], int(t["idx"]), int(t["attempt"]), "cancelled" if t["state"] == "in_flight"
+                       else "lost", only_from=HOLDING, settled_by=f"evidence: {why}", evidence=why)
+        live = app.campaigns.get(camp["id"])
+        if live is not None:
+            live.futures.clear()
+        _finish_batches(app, camp["id"])
+        camp = led.campaign(camp["id"]) or camp
+        if camp["state"] == "aborting" and not led.campaign_holding(camp["id"]):
+            camp = _set_state(app, camp, "settled", reason="abort")
+    return camp, lst, ended
+
+
+async def status_campaign(app: AppCtx, cid: str) -> BatchStatus:
+    if not isinstance(cid, str) or not CAMP_ID.match(cid):
+        return batch._refused(f"{cid!r} is no campaign id (camp-<12 hex>)")
+    led = _led(app)
+    camp = led.campaign(cid)
+    if camp is None:
+        return batch._refused(f"no campaign {cid} in the ledger")
+    camp = await tick(app, cid) or camp
+    lst: Listing | None = None
+    if camp["state"] == "aborting":
+        camp, lst, _ended = await _abort_step(app, camp)
+    elif camp["state"] == "paused" and _now() >= float(camp["deadline"]) and not led.campaign_holding(cid):
+        lst = await _listing(app, camp)   # past its deadline, drained: over once nothing of its pool is listed
+        if lst.ok and not lst.jobs:
+            camp = _set_state(app, camp, "settled", reason="deadline")
+    _start_loop(app, cid)
+    return _campaign_status(app, camp, lst)
+
+
+def _campaign_status(app: AppCtx, camp: dict[str, Any], lst: Listing | None = None) -> BatchStatus:
+    led = _led(app)
+    info = info_of(app, camp)
+    c = led.campaign_counts(camp["id"])
+    held = sum(c.get(s, 0) for s in HOLDING)
+    cid = camp["id"]
+    text = (f"{cid} is {camp['state']}" + (f" ({camp.get('pause_reason')})" if camp.get("pause_reason") else "")
+            + f": {len(info.batch_ids)} batch(es), {c.get('done', 0)} row(s) done, {c.get('failed', 0)} failed, "
+              f"{held} out, {c.get('backlog', 0)} in the backlog; window {info.window} task(s) of {info.chunk} row(s); "
+              f"blocks seen {info.blocks_seen or 'none'}.")
+    if not _mine(app, camp) and camp["state"] == "open":
+        text += f" Another hpc-bridge server runs it ({_owner_row(camp)}): this is a read of the ledger."
+    if camp["state"] == "paused":
+        text += (f" It admits nothing until the user says yes again: open_campaign(campaign_id='{cid}', "
+                 "confirm_spend=True).")
+    if lst is not None and lst.jobs:
+        text += f" Still listed by the scheduler: {' '.join(lst.jobs)}."
+    return BatchStatus(kind="campaign", phase=PHASE[camp["state"]], tasks=sum(c.values()),  # type: ignore[arg-type]
+                       chunk=info.chunk, capacity=info.window,
+                       counts=BatchCounts(**{k: c.get(k, 0) for k in BatchCounts.model_fields}),
+                       blocks_seen=info.blocks_seen, reason=camp.get("pause_reason"), notice=text, campaign=info,
+                       envelope=_envelope_of(app, camp))
+
+
+async def cancel_campaign(app: AppCtx, cid: str, mode: str = "drain") -> CancelResult:
+    """cancel("camp-…"): drain — admit nothing more, let what is out finish (`down` once nothing is out and nothing of
+    the pool is listed); abort — retire the config, drop the backlog, end the pool's user endpoint and its jobs, ITS
+    only (`down` once nothing of it is listed or running and nothing is out). Never another campaign's, a Jobs-mode
+    job or the session's block."""
+    if mode not in ("drain", "abort"):
+        return CancelResult(id=str(cid), status="refused", notice=f"mode must be drain or abort, not {mode!r}")
+    if not isinstance(cid, str) or not CAMP_ID.match(cid):
+        return CancelResult(id=str(cid), status="refused", mode=mode,  # type: ignore[arg-type]
+                            notice=f"{cid!r} is no campaign id (camp-<12 hex>)")
+    led = _led(app)
+    camp = led.campaign(cid)
+    if camp is None:
+        return CancelResult(id=cid, status="refused", mode=mode,  # type: ignore[arg-type]
+                            notice=f"no campaign {cid} in the ledger")
+    if mode == "abort" and camp["state"] in ("open", "paused") and channel_for(app, camp) is None:
+        return CancelResult(id=cid, status="refused", mode=mode,  # type: ignore[arg-type]
+                            notice=(f"Refused, nothing was changed: {cid} is drain-only here — {_NO_CHANNEL}. "
+                                    f"cancel('{cid}', 'drain') admits nothing more."))
+    dropped = 0
+    async with app.lock:   # admission stops FIRST, under the lock, before anything is released (§5)
+        camp = led.campaign(cid) or camp
+        if mode == "abort" and camp["state"] in ("open", "paused"):
+            camp = _set_state(app, camp, "abort", reason="abort")
+            dropped = _begin_abort(app, camp)
+        elif mode == "drain" and camp["state"] == "open":
+            camp = _set_state(app, camp, "drain", reason="drain")
+    camp = _collect(app, camp) if cid in app.campaigns else camp
+    if camp["state"] == "aborting":
+        camp, lst, ended = await _abort_step(app, camp)
+    else:
+        lst, ended = await _listing(app, camp), Ended("")
+    holding = len(led.campaign_holding(cid))
+    down = camp["state"] == "closed" or (lst.ok and not lst.jobs and holding == 0 and mode == "drain")
+    if mode == "abort":
+        word = (f"aborted: its config retired, {dropped} backlog row(s) cancelled, its user endpoint sent SIGTERM and "
+                "its jobs cancelled (the session's block, other campaigns and Jobs-mode jobs untouched)")
+        if ended.stale:
+            word += "; a daemon.pid named a process that is not its user endpoint, so nothing was signalled there"
+    else:
+        word = (f"drained: it admits nothing more; {holding} row(s) out finish on their own, and its blocks "
+                f"idle-release after {float(camp.get('max_idletime_s') or 0):g} s (resume with "
+                f"open_campaign(campaign_id='{cid}', "
+                "confirm_spend=True))")
+    if down:
+        tail = " Nothing of its pool is out or listed now."
+    else:
+        bits = []
+        if holding:
+            bits.append(f"{holding} row(s) still out")
+        if lst.jobs:
+            bits.append(f"its job(s) {' '.join(lst.jobs)} still listed")
+        if lst.procs and camp["state"] == "aborting":
+            bits.append("its user endpoint's process is still there")
+        if not lst.ok:
+            bits.append(f"what is left of it could not be read ({lst.said})")
+        elif lst.said:
+            bits.append(lst.said)
+        tail = f" Not down yet: {'; '.join(bits) or 'its end is not confirmed'} — call cancel('{cid}', '{mode}') again."
+    return CancelResult(id=cid, status="down" if down else "draining", mode=mode,  # type: ignore[arg-type]
+                        backlog_dropped=dropped, in_flight=holding, blocks_left=_left(app, lst.jobs),
+                        notice=f"{cid} {word}.{tail}")
+
+
+async def cancel_batch(app: AppCtx, bid: str, mode: str = "drain") -> CancelResult:
+    """cancel("batch-…") of a batch in a campaign: that batch alone — drain stops admitting its rows, abort also drops
+    its backlog and writes its CANCELLED marker (over the login shape) so its rows out stop; the campaign runs on."""
+    led = _led(app)
+    b = led.batch(bid)
+    dropped = 0
+    async with app.lock:
+        if mode == "abort":
+            dropped = led.cancel_backlog(bid)
+            led.update_batch(bid, state="cancelled", cancel_requested="abort")
+        elif b["state"] == "admitting":
+            led.update_batch(bid, state="needs_confirmation", pause_reason="drained")
+    if mode == "abort" and b.get("results_dir") and _has_login_shape(app):
+        d = batch.quoted_dir(batch.batch_dir(str(b["results_dir"]), bid))
+        try:
+            await _login(app, f"umask 077; mkdir -p {d} && : > {d}/{batch.CANCEL_MARKER}")
+        except Exception:  # noqa: BLE001 - its rows run to their own end then: said below
+            pass
+    cid = str(b.get("campaign_id") or "")
+    camp = led.campaign(cid)
+    if camp is not None and cid in app.campaigns:
+        _collect(app, camp)
+    c = led.counts(bid)
+    out = sum(c.get(s, 0) for s in HOLDING)
+    return CancelResult(id=bid, status="draining" if out else "down", mode=mode,  # type: ignore[arg-type]
+                        backlog_dropped=dropped, in_flight=out,
+                        notice=f"{bid} ({'aborted' if mode == 'abort' else 'drained'}) in campaign {cid}: {out} row(s) "
+                               "still out" + (", each ends within a few seconds (its CANCELLED marker)"
+                                              if mode == "abort" and out else "") + ". The campaign runs on.")
+
+
+# ---- the stop (stop_endpoint / teardown_endpoint) --------------------------------------------------------------------
+
+def live(app: AppCtx) -> list[dict[str, Any]]:
+    """The bound endpoint's campaigns that can still bill (not closed)."""
+    if app.state.endpoint_id is None:
+        return []
+    try:
+        return _led(app).campaigns(endpoint_id=app.state.endpoint_id, states=("open", "paused", "aborting"))
+    except LedgerError:
+        return []
+
+
+def _named(camps: list[dict[str, Any]]) -> str:
+    return "; ".join(f"{c['id']} ({c['state']}, up to {c['max_blocks']} block(s))" for c in camps)
+
+
+def stop_question(app: AppCtx, camps: list[dict[str, Any]], *, op: str = "stop") -> EndpointStatus:
+    """A stop or teardown with a campaign of this endpoint that can still bill: ask first, change nothing."""
+    tool = "stop_endpoint" if op == "stop" else "teardown_endpoint"
+    what = ("stop_endpoint(campaigns=\"cancel\") aborts each campaign (its pool's user endpoint and blocks end) and "
+            "releases the session's block; stop_endpoint(campaigns=\"keep\") releases only the session's block and "
+            "leaves each campaign's pool running what it has out (it admits nothing more; draining, naming them)."
+            if op == "stop" else
+            "A teardown stops every user endpoint of this endpoint — each campaign's pool too: "
+            "teardown_endpoint(campaigns=\"cancel\") aborts them first. To keep a campaign, do not tear down: "
+            "stop_endpoint(campaigns=\"keep\").")
+    return EndpointStatus(status="needs_confirmation", block_state="cold", endpoint_id=app.state.endpoint_id,
+                          notice=(f"Nothing was done: campaign(s) of this endpoint can still bill — {_named(camps)}. "
+                                  f"{what} Ask the user, then call {tool}(campaigns=…)."))
+
+
+def keep_scope(camps: list[dict[str, Any]]) -> tuple[tuple[str, ...], tuple[int, ...]]:
+    return (tuple(str(c["uep_id"]) for c in camps if c.get("uep_id")), tuple(int(c["token"]) for c in camps))
+
+
+async def stop_cancel(app: AppCtx, camps: list[dict[str, Any]]) -> list[CancelResult]:
+    return [await cancel_campaign(app, c["id"], "abort") for c in camps]
+
+
+def stop_keep(app: AppCtx, camps: list[dict[str, Any]]) -> None:
+    """A stop that keeps the campaigns: nothing more is admitted after a stop; what each has out runs on."""
+    for c in camps:
+        if c["state"] == "open":
+            _set_state(app, c, "stop", reason="stop_endpoint")
+
+
+def after_stop(st: EndpointStatus, camps: list[dict[str, Any]], choice: str,
+               results: list[CancelResult] | None = None) -> EndpointStatus:
+    if st.status not in ("down", "draining"):
+        return st
+    if choice == "keep":
+        if st.status == "down":
+            st.status, st.spend_stopped = "draining", None
+        st.notice = (f"Kept running, as asked: {_named(camps)} — each campaign's pool was spared by the release and "
+                     "runs what it has out (nothing more is admitted; open_campaign(campaign_id=…, confirm_spend=True) "
+                     "resumes one). " + (st.notice or ""))
+        return st
+    left = [r for r in (results or []) if r.status != "down"]
+    if left and st.status == "down":
+        st.status, st.spend_stopped = "draining", None
+    st.notice = ((f"Aborted, as asked: {_named(camps)}"
+                  + (f" — not all ended yet ({'; '.join(r.notice or r.id for r in left)})" if left else
+                     " — nothing of their pools is out or listed")
+                  + ". ") + (st.notice or ""))
+    return st

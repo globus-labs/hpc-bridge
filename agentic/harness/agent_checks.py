@@ -53,7 +53,7 @@ from agent_cells import (
 )
 from invariants import _HPC_TOOLS, _RAW_SSH, Result, ToolCall, Trace, _billed_start_idxs, _names_queue, _shape
 
-HPCB_TOOLS = _HPC_TOOLS | {"run_batch", "status", "cancel", "submit_job", "export_handoff"}
+HPCB_TOOLS = _HPC_TOOLS | {"run_batch", "status", "cancel", "submit_job", "export_handoff", "open_campaign"}
 _NOT_ACCEPTED = ("refused", "needs_sizing", "needs_confirmation", "needs_account")
 
 

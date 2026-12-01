@@ -99,6 +99,11 @@ DEADLINE_MARK = "@@HPCB_DEADLINE@@"   # job.sh's --deadline, said in the cluster
 STALE_RESERVATION_S = 600.0           # a reservation no admission finished, that the scheduler never listed
 HAND_MAX_OPEN_S = 24 * 3600.0         # a hand submit's reconciliation ends with its envelope, or after this long
 
+# Reservations that are not Jobs-mode jobs: a compute block confirmed while the envelope is open (`pool_block`), and a
+# campaign pool's whole-life worst case (`campaign`, batch phase 3a). They hold their worst case (never metered as a
+# job), are never listed, cancelled or asked about as jobs; a campaign's reservation stays live until its campaign
+# closes (hpc_bridge.pool), so its envelope does too.
+RESERVATIONS = ("pool_block", "campaign")
 BINDS = ("The envelope binds what hpc-bridge starts: submit_job's jobs, the compute blocks confirmed while it is open, "
          "and — counted after the fact, with NO envelope deadline applied to them — the jobs that appear while a hand "
          "sbatch/qsub it gated runs. It cannot bind a shell or code it cannot see — an sbatch inside a script, "
@@ -307,7 +312,7 @@ async def tick(app: AppCtx, *, envelope_ids: list[str] | None = None, also_known
         for j in jobs:
             if j.get("native_id") or j.get("state") not in ("submit_unknown", "reserved"):
                 continue
-            if j.get("source") == "pool_block":   # a block's reservation waits for its block, however long it queues
+            if j.get("source") in RESERVATIONS:   # a block's (a pool's) reservation waits for it, however long
                 continue
             base = by_name.get(f"hpcb-{j['id']}")
             if base is not None:
@@ -325,7 +330,7 @@ async def tick(app: AppCtx, *, envelope_ids: list[str] | None = None, also_known
     by_env: dict[str, list[dict[str, Any]]] = {}
     for j in jobs:
         by_env.setdefault(j["envelope_id"], []).append(j)
-        if j["envelope_id"] not in env_ids or j.get("state") == "refused" or j.get("source") == "pool_block":
+        if j["envelope_id"] not in env_ids or j.get("state") == "refused" or j.get("source") in RESERVATIONS:
             continue   # a block's reservation holds its worst case; its own job is `known` once linked
         r = meter.job_reading(j, view)
         if r.source in ("missing", "squeue") and j.get("state") not in JOB_LIVE:
@@ -422,7 +427,7 @@ def envelope_info(app: AppCtx, e: dict[str, Any], *, state: str | None = None) -
         envelope_id=e["id"], state=state or e["state"], facility=e.get("facility"), account=e.get("account"),  # type: ignore[arg-type]
         unit=e.get("unit") or UNIT, cap=round(cap, 4), spent=round(spent, 4), committed=round(held - spent, 4),
         remaining=_down(cap - held), max_jobs=e.get("max_jobs"),
-        jobs=[job_info(j, app) for j in jobs if j.get("source") != "pool_block"],
+        jobs=[job_info(j, app) for j in jobs if j.get("source") not in RESERVATIONS],
         tasks=sum(int(j.get("tasks") or 1) for j in jobs),
         max_nodes_per_block=e.get("max_nodes_per_block"), accounts=json.loads(e.get("accounts") or "[]"),
         partitions=json.loads(e.get("partitions") or "[]"), deadline=_iso(float(e["deadline"])) or "",
@@ -1191,7 +1196,7 @@ async def _open_and_admit(app: AppCtx, spec: Spec, req: EnvelopeRequest, hours: 
                          endpoint_id=app.state.endpoint_id, max_jobs=req.max_jobs,
                          max_nodes_per_block=req.max_nodes_per_block, accounts=proposal.accounts,
                          partitions=req.partitions, at_deadline=req.at_deadline, site_backstop=req.site_backstop,
-                         ceiling=top)
+                         ceiling=top, max_concurrent_blocks=req.max_concurrent_blocks)
     except EnvelopeCeiling as exc:   # another session opened one meanwhile: the transaction's own check
         return _ceiling_refusal(exc.ceiling, exc.open_caps, proposal.cap)
     if exclude:
@@ -1560,7 +1565,7 @@ async def cancel(app: AppCtx, ident: str, mode: str = "drain") -> CancelResult:
     else:
         return CancelResult(id=str(ident), status="refused", mode=mode,  # type: ignore[arg-type]
                             notice=f"{ident!r} is no job or envelope id")
-    live = [j for j in rows if j.get("state") in JOB_LIVE and j.get("source") != "pool_block"]
+    live = [j for j in rows if j.get("state") in JOB_LIVE and j.get("source") not in RESERVATIONS]
     # a cancel is the user's choice: it ends an adopted job too (only automatic ends — an at_deadline abort — never do)
     targets = live
     natives = [str(j["native_id"]) for j in targets if j.get("native_id")]
@@ -1582,7 +1587,7 @@ async def cancel(app: AppCtx, ident: str, mode: str = "drain") -> CancelResult:
             said = await _scancel(app, natives, pending_only=mode == "drain" and ident.startswith("job-"), names=names)
     await tick(app, envelope_ids=[eid])
     rows = [led.job(j["id"]) or j for j in rows]
-    still = [j for j in rows if j.get("state") in JOB_LIVE and j.get("source") != "pool_block"]
+    still = [j for j in rows if j.get("state") in JOB_LIVE and j.get("source") not in RESERVATIONS]
     e = led.envelope(eid)
     if e is not None and e["state"] == "draining" and not still and ident.startswith("env-"):
         led.update_envelope(eid, state="closed", closed_at=_now())
@@ -2183,7 +2188,7 @@ async def billing_jobs(app: AppCtx, *, reconcile: bool = True) -> list[dict[str,
     cache: dict[str, str | None] = {}
     out = []
     for j in led.jobs(states=JOB_LIVE):
-        if j.get("source") == "pool_block":
+        if j.get("source") in RESERVATIONS:   # a block's or a campaign's: the stop releases those itself
             continue
         if here and _facility_of(led, j, cache) == fac:
             out.append(j)

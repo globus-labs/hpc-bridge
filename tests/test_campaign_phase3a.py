@@ -1,8 +1,8 @@
 """Batch phase 3a (vault `Planned/Batch and swarm execution.md` §0, §2, §3, §5, §6, §7, §10 "Phase 3"): campaign pools
 on an endpoint hpc-bridge stood up over SSH — a pool of its own (its own user endpoint, `init_blocks: 0`,
 `min_blocks: 0`, `max_blocks` > 1, `drain_period`, `max_idletime`), a window sized to its capacity, adaptive chunking,
-a stop scoped to the campaign, and the phase-2a envelope binding it. Written failing first: the whole module is a
-strict xfail until the build lands (then the mark comes off; a test that passes before then is an XPASS, which fails).
+a stop scoped to the campaign, and the phase-2a envelope binding it. Written failing first (a strict xfail module at
+stage A, ba62976); green with the build (stage B), the mark off.
 Facility multi-user endpoints (drain-only campaigns, Polaris's pinned pools) are phase 3b: here they are refused.
 
 The surface these tests are written against (the stage-A checkpoint fixes it):
@@ -71,8 +71,7 @@ from tests.test_batch_phase1 import _BatchRunner
 from tests.test_server import _DoneFuture, _FakeRunner, _Res
 
 _BASH = shutil.which("bash")
-pytestmark = [pytest.mark.skipif(_BASH is None, reason="needs bash"),
-              pytest.mark.xfail(strict=True, reason="batch phase 3a: stage A, failing first (the build removes this)")]
+pytestmark = [pytest.mark.skipif(_BASH is None, reason="needs bash")]
 
 HERE = Path(__file__).resolve().parent
 FIX = HERE / "pool_fixtures"
@@ -456,6 +455,26 @@ async def test_a_queue_minimum_charge_raises_the_pools_idle_release_and_is_count
     assert out.phase == "needs_confirmation", out
     assert out.terms.max_idletime_s == pytest.approx(7200.0) and out.terms.min_charge_h == pytest.approx(2.0)
     assert out.terms.worst_case == pytest.approx(2 * 4 * (24 + 2), abs=0.05), out.terms
+
+
+@pytest.mark.parametrize("partition,walltime", [("main", "01:00:00"), ("preempt", "01:00:00"), ("preempt", "03:00:00")])
+async def test_the_terms_never_understate_a_pool(tmp_path, partition, walltime):
+    """Stage B, the checkpoint's own check: a pool's worst case is at least max_blocks × nodes × rate × (the horizon to
+    the deadline + one walltime) — and, on a queue with a minimum charge, at least max_blocks × nodes × rate × (the
+    horizon + the minimum charge). The rate is the partition's own (4 cores × 1 per CPU-hour), not the terms'."""
+    w = _world(tmp_path)
+    out = await _open(w.app, {**POOL, "partition": partition, "walltime": walltime})
+    assert out.phase == "needs_confirmation", out
+    t = out.terms
+    shape = WHOLE if partition == "main" else PREEMPT
+    rate = shape.cores * shape.billing["cpu"]
+    horizon_h = 24.0 - 1 / 60                       # the envelope's 24 h, less a minute of the test's own time
+    wall_h = int(walltime[:2]) + int(walltime[3:5]) / 60
+    nodes = t.nodes_per_block
+    assert t.worst_case >= POOL["max_blocks"] * nodes * rate * (horizon_h + wall_h), t
+    if shape.min_charge_h:
+        assert t.worst_case >= POOL["max_blocks"] * nodes * rate * (horizon_h + shape.min_charge_h), t
+        assert t.max_idletime_s >= shape.min_charge_h * 3600            # never re-paid on each new block
 
 
 async def test_a_second_campaign_inside_this_sessions_envelope_is_admitted_or_asked_by_what_is_left(world):

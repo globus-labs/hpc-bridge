@@ -77,6 +77,10 @@ class UnknownBatch(LedgerError):
     """No batch of that id in the ledger."""
 
 
+class CampaignNotOpen(LedgerError):
+    """The campaign admits nothing now (paused, aborting, closed, or another session's): the state is the text."""
+
+
 class EnvelopeError(LedgerError):
     """An envelope cannot admit this job (the reason is the text)."""
 
@@ -509,6 +513,42 @@ create table if not exists block (
   ended_how text,
   primary key (endpoint_id, request)
 );
+create table if not exists campaign (
+  id text primary key,
+  created_at real not null,
+  facility text,
+  endpoint_id text,
+  scheduler text,
+  session text,
+  envelope_id text,
+  job_id text,
+  token integer not null,
+  uec text not null,
+  uec_hash text not null,
+  pool text,
+  terms text,
+  task_walltime_s real not null,
+  walltime_s real not null,
+  max_blocks integer not null,
+  nodes integer default 1,
+  workers_per_node integer,
+  workers_seen integer,
+  drain_period_s real,
+  max_idletime_s real,
+  deadline real not null,
+  at_deadline text default 'drain',
+  state text not null,
+  pause_reason text,
+  uep_id text,
+  blocks_seen text default '[]',
+  walls text default '[]',
+  owner_host text,
+  owner_pid integer,
+  owner_start text,
+  heartbeat real,
+  closed_at real,
+  close_reason text
+);
 """
 
 # A Jobs-mode job's states (batch phase 2a). Admission holds a reservation from `reserved` on; a job the scheduler can
@@ -525,7 +565,9 @@ _TASK_FIELDS = ("rc", "tail", "stderr_tail", "stdout_path", "stdout_bytes", "tru
                 "peak_rss_kb", "cpu_s", "wall_s", "nproc", "cpus", "gpu_ids", "why", "threads", "oom_kills",
                 "not_before", "pinned",
                 # the Anvil live test: its runnable-thread looks (F1), and whether it ran srun steps (F3)
-                "r_samples", "r_over", "srun")
+                "r_samples", "r_over", "srun",
+                # batch phase 3a: the chunk a campaign's row went out in
+                "chunk")
 # Columns a ledger written by an earlier build may lack: added on open (a new ledger too: its tables are created as
 # the first build wrote them, then these are added).
 _ADDED_COLUMNS = {"batch": [("owner_start", "text"), ("want_at", "real"),
@@ -541,7 +583,10 @@ _ADDED_COLUMNS = {"batch": [("owner_start", "text"), ("want_at", "real"),
                             ("size_owed", "integer default 0"), ("needs_yes", "text"),
                             # block environments: the env every row runs in (JSON: envs.record — kind, how, key,
                             # Python, path, and what activates or rebuilds it after a restart)
-                            ("env", "text")],
+                            ("env", "text"),
+                            # batch phase 3a: the campaign whose pool the batch's rows run in (None: the session's
+                            # block)
+                            ("campaign_id", "text")],
                   "task": [("sent_job", "text"), ("sent_uec", "text"), ("unknown_since", "real"), ("unheld", "text"),
                            ("req_cores", "integer"), ("req_memory_mb", "integer"), ("req_gpus", "integer"),
                            ("peak_rss_kb", "integer"), ("cpu_s", "real"), ("wall_s", "real"), ("nproc", "integer"),
@@ -555,7 +600,11 @@ _ADDED_COLUMNS = {"batch": [("owner_start", "text"), ("want_at", "real"),
                            ("r_samples", "integer"), ("r_over", "integer"), ("srun", "integer"),
                            # the server that sent the attempt (`reserve`): whose liveness a slot it holds follows —
                            # never the batch's later lease holder (the restart block review, item 6)
-                           ("sent_host", "text"), ("sent_pid", "integer"), ("sent_start", "text")],
+                           ("sent_host", "text"), ("sent_pid", "integer"), ("sent_start", "text"),
+                           # batch phase 3a: the chunk (one Globus task) a campaign's row went out in; its rows share
+                           # its task id
+                           ("chunk", "text")],
+                  "envelope": [("max_concurrent_blocks", "integer")],
                   "job": [("cancel_requested", "integer default 0"), ("unheld", "integer default 0"),
                           ("hand", "text"),
                           ("env", "text")],   # block environments: the env its job.sh activates (as a batch's)
@@ -642,10 +691,13 @@ class Ledger:
                   state: str = "admitting", now: float | None = None, cores: int | None = None,
                   memory_mb: int | None = None, gpus: int | None = None, concurrency: int | None = None,
                   pin: bool = True, pilot: int = 0, sized: bool | None = None,
-                  sizing_defaulted: Iterable[str] = (), env: dict[str, Any] | None = None) -> str:
+                  sizing_defaulted: Iterable[str] = (), env: dict[str, Any] | None = None,
+                  campaign_id: str | None = None) -> str:
         """`cores` / `memory_mb` / `gpus` / `concurrency` (batch row sizing): each row's size and the most at once;
         `sized` (default: any of them given) — the batch is admitted against the block's measured pool. `env` (block
-        environments): the env every row runs in, recorded as given (None: none)."""
+        environments): the env every row runs in, recorded as given (None: none). `campaign_id` (batch phase 3a): the
+        campaign whose pool runs its rows (recorded in the same insert: never a batch the session's block would
+        take)."""
         at = time.time() if now is None else now
         if sized is None:
             sized = any(v is not None for v in (cores, memory_mb, gpus, concurrency)) or bool(pilot)
@@ -653,12 +705,13 @@ class Ledger:
             c.execute("insert into batch (id, created_at, facility, endpoint_id, session_id, uec_hash, command, "
                       "script_hash, task_walltime_s, results_dir, idempotent, capacity, state, owner_host, owner_pid, "
                       "owner_start, heartbeat, cores, memory_mb, gpus, concurrency, pin, pilot, sized, "
-                      "sizing_defaulted, env) values (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                      "sizing_defaulted, env, campaign_id) "
+                      "values (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                       (batch_id, at, facility, endpoint_id, session_id, uec_hash, command, script_hash,
                        float(task_walltime_s), results_dir, int(bool(idempotent)), int(capacity), state, owner.host,
                        owner.pid, owner.started, at, cores, memory_mb, gpus, concurrency, int(bool(pin)),
                        int(pilot or 0), int(bool(sized)), json.dumps(list(sizing_defaulted)),
-                       json.dumps(env) if env else None))
+                       json.dumps(env) if env else None, campaign_id))
             c.executemany("insert into task (batch_id, idx, row_json, state) values (?,?,?,'backlog')",
                           [(batch_id, i, json.dumps(r)) for i, r in enumerate(rows)])
             c.execute("insert into event (at, batch_id, kind, data) values (?,?,?,?)",
@@ -1266,7 +1319,8 @@ class Ledger:
                      max_jobs: int | None = None, max_nodes_per_block: int | None = None,
                      accounts: Iterable[str] | None = None, partitions: Iterable[str] | None = None,
                      at_deadline: str = "drain", site_backstop: str | None = None,
-                     ceiling: float | None = None, now: float | None = None) -> str:
+                     ceiling: float | None = None, now: float | None = None,
+                     max_concurrent_blocks: int | None = None) -> str:
         """Open an envelope. With `ceiling` (HPC_BRIDGE_ENVELOPE_MAX) the sum of the open caps is checked in the SAME
         BEGIN IMMEDIATE transaction as the insert, on every account it admits (`EnvelopeCeiling`)."""
         at = time.time() if now is None else now
@@ -1275,11 +1329,12 @@ class Ledger:
                            ceiling=ceiling)
             c.execute("insert into envelope (id, created_at, facility, endpoint_id, account, unit, cap, max_jobs, "
                       "max_nodes_per_block, accounts, partitions, deadline, at_deadline, site_backstop, approved_by, "
-                      "approved_at, owner_host, owner_pid, owner_start, state) "
-                      "values (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'open')",
+                      "approved_at, owner_host, owner_pid, owner_start, state, max_concurrent_blocks) "
+                      "values (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'open',?)",
                       (envelope_id, at, facility, endpoint_id, account, unit, float(cap), max_jobs, max_nodes_per_block,
                        json.dumps(list(accounts or [])), json.dumps(list(partitions or [])), float(deadline),
-                       at_deadline, site_backstop, approved_by, at, owner.host, owner.pid, owner.started))
+                       at_deadline, site_backstop, approved_by, at, owner.host, owner.pid, owner.started,
+                       max_concurrent_blocks))
             c.execute("insert into event (at, batch_id, kind, data) values (?,?,?,?)",
                       (at, envelope_id, "envelope.open", json.dumps({"cap": cap, "by": approved_by})))
         return envelope_id
@@ -1493,6 +1548,133 @@ class Ledger:
                                                  json.dumps(detail, default=str)))
 
     # -- events ----------------------------------------------------------------------------------------------------
+    # -- campaigns (batch phase 3a: hpc_bridge.pool) ----------------------------------------------------------------
+    def add_campaign(self, campaign_id: str, *, facility: str | None, endpoint_id: str | None, scheduler: str,
+                     session: str, owner: Owner, uec: dict[str, Any], uec_hash: str, pool: dict[str, Any],
+                     terms: dict[str, Any], task_walltime_s: float, walltime_s: float, max_blocks: int, nodes: int,
+                     workers_per_node: int | None, drain_period_s: float, max_idletime_s: float, deadline: float,
+                     at_deadline: str, envelope_id: str | None, job_id: str | None, block_request: int,
+                     now: float | None = None) -> str:
+        """Record a campaign as its open fixes it: its pool's wire config and the block request that makes its user
+        endpoint its own, its numbers and terms, its envelope and the reservation there; `open`, this session's."""
+        at = time.time() if now is None else now
+        with self._tx(immediate=True) as c:
+            c.execute("insert into campaign (id, created_at, facility, endpoint_id, scheduler, session, envelope_id, "
+                      "job_id, token, uec, uec_hash, pool, terms, task_walltime_s, walltime_s, max_blocks, nodes, "
+                      "workers_per_node, drain_period_s, max_idletime_s, deadline, at_deadline, state, owner_host, "
+                      "owner_pid, owner_start, heartbeat) values "
+                      "(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'open',?,?,?,?)",
+                      (campaign_id, at, facility, endpoint_id, scheduler, session, envelope_id, job_id,
+                       int(block_request), json.dumps(uec, sort_keys=True, default=str), uec_hash,
+                       json.dumps(pool, default=str), json.dumps(terms, default=str), float(task_walltime_s),
+                       float(walltime_s), int(max_blocks), int(nodes), workers_per_node, float(drain_period_s),
+                       float(max_idletime_s), float(deadline), at_deadline, owner.host, owner.pid, owner.started, at))
+            c.execute("insert into event (at, batch_id, kind, data) values (?,?,?,?)",
+                      (at, campaign_id, "campaign.open", json.dumps({"max_blocks": max_blocks, "uec": uec_hash})))
+        return campaign_id
+
+    def campaign(self, campaign_id: str) -> dict[str, Any] | None:
+        r = self._con.execute("select * from campaign where id = ?", (campaign_id,)).fetchone()
+        return None if r is None else dict(r)
+
+    def campaigns(self, *, endpoint_id: str | None = None, states: Iterable[str] | None = None,
+                  envelope_id: str | None = None) -> list[dict[str, Any]]:
+        q, args = "select * from campaign where 1=1", list[Any]()
+        if endpoint_id is not None:
+            q += " and endpoint_id = ?"
+            args.append(endpoint_id)
+        if envelope_id is not None:
+            q += " and envelope_id = ?"
+            args.append(envelope_id)
+        if states is not None:
+            st = list(states)
+            q += f" and state in ({','.join('?' * len(st))})"
+            args += st
+        return [dict(r) for r in self._con.execute(q + " order by created_at", args)]
+
+    def update_campaign(self, campaign_id: str, **fields: Any) -> None:
+        if not fields:
+            return
+        cols = ", ".join(f"{k} = ?" for k in fields)
+        with self._tx(immediate=True) as c:
+            c.execute(f"update campaign set {cols} where id = ?", (*fields.values(), campaign_id))
+
+    def campaign_batches(self, campaign_id: str) -> list[dict[str, Any]]:
+        return [dict(r) for r in self._con.execute("select * from batch where campaign_id = ? order by created_at",
+                                                    (campaign_id,))]
+
+    def campaign_counts(self, campaign_id: str) -> dict[str, int]:
+        """Every row of the campaign's batches, by state."""
+        out = {s: 0 for s in STATES}
+        for r in self._con.execute("select t.state, count(*) from task t join batch b on b.id = t.batch_id where "
+                                   "b.campaign_id = ? group by t.state", (campaign_id,)):
+            out[str(r[0])] = int(r[1])
+        return out
+
+    @staticmethod
+    def _chunks_out(c: sqlite3.Connection, campaign_id: str) -> int:
+        holding = ",".join(repr(s) for s in HOLDING)
+        r = c.execute("select count(distinct t.chunk) from task t join batch b on b.id = t.batch_id where "
+                      f"b.campaign_id = ? and t.state in ({holding}) and t.chunk is not null",
+                      (campaign_id,)).fetchone()
+        return int(r[0] or 0)
+
+    def chunks_out(self, campaign_id: str) -> int:
+        """The campaign's tasks out now: the distinct chunks whose rows still hold a slot of its window."""
+        return self._chunks_out(self._con, campaign_id)
+
+    def reserve_chunk(self, campaign_id: str, batch_id: str, owner: Owner, n: int, *, window: int, chunk: str,
+                      uec_hash: str, endpoint_id: str | None, session: str,
+                      now: float | None = None) -> list[TaskRow]:
+        """THE admission point of a campaign: in ONE BEGIN IMMEDIATE transaction, check that the campaign is open and
+        this session's, that its config was not retired (a stop, an abort), and that its window has a free task —
+        then move up to `n` backlog rows of `batch_id` to in_flight as one chunk, each with its next attempt."""
+        at = time.time() if now is None else now
+        with self._tx(immediate=True) as c:
+            camp = c.execute("select state, session from campaign where id = ?", (campaign_id,)).fetchone()
+            if camp is None or camp["state"] != "open" or camp["session"] != session:
+                raise CampaignNotOpen(str(camp["state"]) if camp is not None else "unknown")
+            if c.execute("select 1 from retired where endpoint_id = ? and uec_hash = ?",
+                         (endpoint_id or "", uec_hash)).fetchone() is not None:
+                raise RetiredConfig(f"the campaign's config {uec_hash} was retired")
+            if self._chunks_out(c, campaign_id) >= max(1, int(window)):
+                return []
+            rows = c.execute("select idx, row_json, attempt from task where batch_id = ? and state = 'backlog' and "
+                             "(not_before is null or not_before <= ?) order by idx limit ?",
+                             (batch_id, at, max(1, int(n)))).fetchall()
+            got: list[TaskRow] = []
+            for r in rows:
+                att = int(r["attempt"] or 0) + 1
+                c.execute("update task set state = 'in_flight', attempt = ?, admitted_at = ?, task_id = null, "
+                          "started_at = null, sent_uec = ?, chunk = ?, not_before = null, sent_host = ?, sent_pid = ?, "
+                          "sent_start = ? where batch_id = ? and idx = ?",
+                          (att, at, uec_hash, chunk, owner.host, owner.pid, owner.started, batch_id, r["idx"]))
+                got.append(TaskRow(batch_id, int(r["idx"]), json.loads(r["row_json"]), att, "in_flight"))
+            return got
+
+    def unsend(self, batch_id: str, index: int, attempt: int, *, state: str = "backlog") -> bool:
+        """A row of a chunk that never started (its task never ran it, or was never sent): back to `state` (the
+        backlog; `cancelled` once its batch is), its attempt given back — no attempt directory was ever claimed."""
+        with self._tx(immediate=True) as c:
+            if state == "backlog":
+                q = ("update task set state = 'backlog', attempt = attempt - 1, chunk = null, task_id = null, "
+                     "admitted_at = null where batch_id = ? and idx = ? and attempt = ? and state in "
+                     f"({','.join(repr(s) for s in HOLDING)})")
+                return c.execute(q, (batch_id, index, attempt)).rowcount == 1
+            q = ("update task set state = ?, settled_at = ?, settled_by = 'cancel' where batch_id = ? and idx = ? "
+                 f"and attempt = ? and state in ({','.join(repr(s) for s in HOLDING)})")
+            return c.execute(q, (state, time.time(), batch_id, index, attempt)).rowcount == 1
+
+    def chunk_rows(self, chunk: str) -> list[dict[str, Any]]:
+        return [dict(r) for r in self._con.execute("select * from task where chunk = ? order by idx", (chunk,))]
+
+    def campaign_holding(self, campaign_id: str) -> list[dict[str, Any]]:
+        """The campaign's rows that hold a slot now (in flight, of unknown fate, presumed lost)."""
+        holding = ",".join(repr(s) for s in HOLDING)
+        return [dict(r) for r in self._con.execute(
+            "select t.* from task t join batch b on b.id = t.batch_id where b.campaign_id = ? and "
+            f"t.state in ({holding}) order by t.batch_id, t.idx", (campaign_id,))]
+
     def event(self, batch_id: str | None, kind: str, data: dict[str, Any], *, now: float | None = None) -> None:
         with self._tx() as c:
             c.execute("insert into event (at, batch_id, kind, data) values (?,?,?,?)",

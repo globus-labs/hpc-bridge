@@ -1918,7 +1918,7 @@ def _ledger_batch_ids(app: AppCtx) -> list[str]:
     if app.state.endpoint_id is not None:
         try:
             ids += [b["id"] for b in ledger_of(app).batches(endpoint_id=app.state.endpoint_id, states=ACTIVE_STATES)
-                    if b["id"] not in app.batches]
+                    if b["id"] not in app.batches and not b.get("campaign_id")]   # a campaign's: its own stop
         except LedgerError:
             pass
     return ids
@@ -2141,12 +2141,37 @@ def _home_warning(results_dir: str | None) -> str:
     return ""
 
 
+async def _batch_env(app: AppCtx, env: Any) -> tuple[dict[str, Any] | None, str, BatchStatus | None]:
+    """Block environments: the batch's own env (given, else the session's), recorded with it — and its name the batch's
+    own (review U8) — with a secret its rows' refusal nonces are made from (`_env_nonce`: a restarted server still
+    believes only its own rows' refusals); a built one is built on the login node now (free) — admission waits for it
+    — and never changes the block. What its answer says of it is what the session's would (review S14). Returns (the
+    record or None, what to say of it, a refusal or None)."""
+    env_rec: dict[str, Any] | None = None
+    env_said = ""
+    env_mod.refresh(app)   # a pending env built meanwhile is the session's now (review R2-S11)
+    try:
+        espec = env_mod.parse(env) if env is not None else app.env_spec
+        if espec is not None and espec.kind != "none":
+            env_mod.delivery(espec, access=env_mod.access_of(app), client_python=env_mod.default_python())
+            if espec.kind == "requirements":
+                k = await env_mod.ensure_built(app, espec)
+                if k.info.state == "failed":
+                    return None, "", _refused(f"the batch's env {k.key} is not there — "
+                                              f"{env_mod.failed_words(k.info, k.fault)} Nothing was recorded")
+                env_said = env_mod.built_notice(app, env_mod.info_for(k, espec.name)).strip()
+            env_rec = {**env_mod.record(app, espec), "nonce_key": secrets.token_hex(16)}
+    except env_mod.EnvRefusal as exc:
+        return None, "", _refused(str(exc))
+    return env_rec, env_said, None
+
+
 async def run_batch(app: AppCtx, *, ensure_up: EnsureUp, command: str | None = None, rows: list[Any] | None = None,
                     task_walltime_s: float | None = None, results_dir: str | None = None, session_id: str = "default",
                     shape: str = "compute", idempotent: bool = False, confirm_spend: bool = False,
                     batch_id: str | None = None, cores: int | None = None, memory_gb: float | None = None,
                     gpus: int | None = None, concurrency: int | None = None, pin: bool | None = None,
-                    pilot: int = 0, env: Any = None) -> BatchStatus:
+                    pilot: int = 0, env: Any = None, campaign_id: str | None = None) -> BatchStatus:
     if shape != "compute":
         return _refused(f"run_batch runs on the compute block (shape='compute'); shape {shape!r} is not served")
     try:
@@ -2155,6 +2180,16 @@ async def run_batch(app: AppCtx, *, ensure_up: EnsureUp, command: str | None = N
         return _refused(str(exc))
     if (why := _sizing_args(cores, memory_gb, gpus, concurrency, True if pin is None else pin, pilot)) is not None:
         return _refused(why)
+    if campaign_id is not None:   # batch phase 3a: the rows go to the campaign's own pool (hpc_bridge.pool)
+        from . import pool
+
+        if batch_id is not None:
+            return _refused("run_batch takes a new batch's rows with campaign_id=, never batch_id= with it",
+                            bid=batch_id)
+        sized_ = any(v is not None for v in (cores, memory_gb, gpus, concurrency, pin)) or bool(pilot)
+        return await pool.run_into(app, campaign_id, command=command, rows=rows, task_walltime_s=task_walltime_s,
+                                   results_dir=results_dir, session_id=session_id, idempotent=idempotent, env=env,
+                                   sized=sized_)
     if batch_id is not None and env is not None:   # never silently ignored (review U7)
         return _refused(f"a batch's env is fixed when it starts: run_batch(batch_id={batch_id!r}, env=…) cannot change "
                         "it — cancel this batch and run a new one with the env", bid=batch_id)
@@ -2170,26 +2205,9 @@ async def run_batch(app: AppCtx, *, ensure_up: EnsureUp, command: str | None = N
         return _refused(str(exc))
     if results_dir is not None and not _RESULTS_DIR.match(results_dir):
         return _refused(f"results_dir {results_dir!r} is not a plain absolute path (or one under $HOME / ~)")
-    # block environments: the batch's own env (given, else the session's), recorded with it — and its name the batch's
-    # own (review U8) — with a secret its rows' refusal nonces are made from (`_env_nonce`: a restarted server still
-    # believes only its own rows' refusals); a built one is built on the login node now (free) — admission waits for it
-    # — and never changes the block. What its answer says of it is what the session's would (review S14).
-    env_rec: dict[str, Any] | None = None
-    env_said = ""
-    env_mod.refresh(app)   # a pending env built meanwhile is the session's now (review R2-S11)
-    try:
-        espec = env_mod.parse(env) if env is not None else app.env_spec
-        if espec is not None and espec.kind != "none":
-            env_mod.delivery(espec, access=env_mod.access_of(app), client_python=env_mod.default_python())
-            if espec.kind == "requirements":
-                k = await env_mod.ensure_built(app, espec)
-                if k.info.state == "failed":
-                    return _refused(f"the batch's env {k.key} is not there — {env_mod.failed_words(k.info, k.fault)} "
-                                    "Nothing was recorded")
-                env_said = env_mod.built_notice(app, env_mod.info_for(k, espec.name)).strip()
-            env_rec = {**env_mod.record(app, espec), "nonce_key": secrets.token_hex(16)}
-    except env_mod.EnvRefusal as exc:
-        return _refused(str(exc))
+    env_rec, env_said, env_refusal = await _batch_env(app, env)
+    if env_refusal is not None:
+        return env_refusal
     pre = app.shapes.get("compute")
     approved = pre is not None and pre.spend_confirmed and pre.reaped is None
     derived: sz.DerivedBlock | None = None
@@ -2460,6 +2478,10 @@ async def _resume(app: AppCtx, bid: str, *, ensure_up: EnsureUp, confirm_spend: 
     led = ledger_of(app)
     if not led.has_batch(bid):
         return _refused(f"no batch {bid} in the ledger", bid=bid)
+    if led.batch(bid).get("campaign_id"):   # batch phase 3a: a campaign's batch resumes with its campaign
+        from . import pool
+
+        return await pool.resume_batch(app, bid, confirm_spend=confirm_spend)
     owner = owner_of(app)
     if bid not in app.batches:
         # a batch this process does not run: taken over as a restart's is (`_adopt`) — one that was admitting is paused
@@ -2646,7 +2668,7 @@ async def status(app: AppCtx, bid: str, *, detail: str = "summary", offset: int 
     if not isinstance(bid, str) or not _ID.match(bid):
         kind = bid.split("-", 1)[0] if isinstance(bid, str) and "-" in bid else ""
         return _refused(f"{bid!r} is no batch id (batch-<12 hex>)" + (f"; {kind}- ids come with a later phase"
-                                                                       if kind in ("job", "camp") else ""), bid=None)
+                                                                       if kind == "job" else ""), bid=None)
     if detail not in ("summary", "failed", "page"):
         return _refused(f"detail must be summary, failed or page, not {detail!r}", bid=bid)
     try:
@@ -2655,6 +2677,10 @@ async def status(app: AppCtx, bid: str, *, detail: str = "summary", offset: int 
         return _refused(str(exc), bid=bid)
     if not led.has_batch(bid):
         return _refused(f"no batch {bid} in the ledger", bid=bid)
+    if led.batch(bid).get("campaign_id"):   # batch phase 3a: its campaign's pool runs it (hpc_bridge.pool)
+        from . import pool
+
+        return await pool.status_batch(app, bid, detail=detail, offset=offset, limit=limit, wait_s=wait_s)
     run = app.batches.get(bid)
     if run is None:
         run = _adopt(app, bid)
@@ -2755,6 +2781,10 @@ async def cancel(app: AppCtx, bid: str, *, mode: str = "drain") -> CancelResult:
     if not led.has_batch(bid):
         return CancelResult(id=bid, status="refused", mode=mode,  # type: ignore[arg-type]
                             notice=f"no batch {bid} in the ledger")
+    if led.batch(bid).get("campaign_id"):   # batch phase 3a: that batch alone, in its campaign
+        from . import pool
+
+        return await pool.cancel_batch(app, bid, mode)
     run = app.batches.get(bid) or _adopt(app, bid)
     b = led.batch(bid)
     if run is None:   # another live server holds it: ask it (any process may — a cancel only lowers spend)
@@ -4386,7 +4416,18 @@ def listing(app: AppCtx, *, offset: int = 0, limit: int = 50, facility: str | No
             created_at=_iso(float(e["created_at"])) or "", spent=round(float(e.get("spent") or 0.0), 4),
             committed=round(float(e.get("committed") or 0.0), 4), cap=float(e["cap"]), unit=e.get("unit"),
             stale="; ".join(why) or None)))
+    for cp in led.campaigns():
+        cc = led.campaign_counts(cp["id"])
+        held_c = sum(cc.get(k, 0) for k in HOLDING)
+        out.append((float(cp["created_at"]), LedgerEntry(
+            id=cp["id"], kind="campaign", facility=cp.get("facility"), state=str(cp["state"]),
+            active=cp["state"] != "closed", created_at=_iso(float(cp["created_at"])) or "", tasks=sum(cc.values()),
+            counts={"done": cc.get("done", 0), "failed": cc.get("failed", 0), "cancelled": cc.get("cancelled", 0),
+                    "in_flight": held_c},
+            command=_preview(f"up to {cp['max_blocks']} block(s), envelope {cp.get('envelope_id')}"))))
     for j in led.jobs():
+        if j.get("source") == "campaign":   # a campaign's reservation: listed as its campaign
+            continue
         active = j["state"] in JOB_LIVE
         what = [str(j.get("source") or "submit_job")]   # the ledger keeps a job's script, not its command
         if j.get("array_spec"):
