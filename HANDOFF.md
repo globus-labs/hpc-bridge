@@ -27,7 +27,9 @@ campaign_id=…)` admits chunks into a window of `max_blocks × workers`; `cance
 SIGTERMs ITS user endpoint and cancels ITS jobs over the login shape; `stop_endpoint`/`teardown_endpoint(campaigns=)`.
 hpc-bridge's templates now render `drain_period` and `max_idletime` (`takes_pools`): an endpoint configured before is
 refused a campaign (`stale_template`) — teardown and connect again to get it. Tests: `tests/test_campaign_phase3a.py`
-(stage A's 77 strict xfails, now green, + the checkpoint's worst-case check). Facility endpoints' campaigns are 3b.
+(stage A's 77 strict xfails, now green, + the checkpoint's worst-case check) and `tests/test_campaign_phase3a_r1.py`
+(review round 1: envelope cancel, consent, drain-cycle worst case, resume/reconcile, abort grace; design note
+"Phase 3a, fix round 1"). Facility endpoints' campaigns are 3b.
 - **Live cells to run** (scripted, fake `default`, excluded from the sweep until proven; `run_smoke.sh <cell>` with
   `HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=default`): `campaign_pool_scale_out`,
   `campaign_abort_with_backlog`, `campaign_scoped_abort`, `campaign_no_block_before_admission`,

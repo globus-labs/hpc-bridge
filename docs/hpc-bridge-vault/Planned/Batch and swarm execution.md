@@ -627,11 +627,9 @@ other test change is the tool count, 17 → 18, in `test_handoff_phase2b`.
 - **hpc-bridge's templates** render `drain_period` (`{% if drain_period … %}`, so a config without one renders as
   before) and `max_idletime: {{ max_idletime | default(<the endpoint's>) | float }}`; `takes_pools` reads both lines.
   The handoff's template reader takes `| float` as it takes `| int`.
-- **The yes with no proposal before it** opens at this campaign's own worst case only when nothing else is held (the
-  stage-A test calls the yes first); otherwise it is proposed, as Jobs mode's rule (round 2) asks.
-- **The abort settles nothing on absence too early:** with no user endpoint of the pool on the login node yet and rows
-  sent in the last 40 s, a start request may still be in flight, so the answer stays `draining`; each later call repeats
-  the SIGTERM and the scoped cancel, so a user endpoint that starts late is ended too.
+- **The yes with no proposal before it** ~~opens at this campaign's own worst case when nothing else is held~~ —
+  reversed in fix round 1: it is `needs_confirmation`, phase 2a's rule (the stage-A test now asks first).
+- **The abort settles nothing on absence too early** — tightened in fix round 1, below.
 - **Jobs mode's view** (`jobs.RESERVATIONS`): a campaign's reservation, like a confirmed block's, is never listed,
   metered, cancelled or asked about as a job, and keeps its envelope `draining` until the campaign closes.
 - **Phase 1's stop** (`batch._ledger_batch_ids`) leaves a campaign's batches to the campaign's own stop.
@@ -647,6 +645,31 @@ other test change is the tool count, 17 → 18, in `test_handoff_phase2b`.
   `HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=default ./agentic/run_smoke.sh <cell>` for
   `campaign_pool_scale_out`, `campaign_abort_with_backlog`, `campaign_scoped_abort`,
   `campaign_no_block_before_admission`, `campaign_stale_template_refused`.
+
+#### Phase 3a, fix round 1 (2026-12-01)
+
+The review's nine items and four nits, each test-first (`tests/test_campaign_phase3a_r1.py`, red on `ce4daab`). Two
+stage-A tests changed: the yes now asks first, and the minimum-charge worst case is 224 (was 208).
+- **The worst case counts the drain cycle.** With a minimum charge a slot's blocks are counted, each billing
+  `max(minimum, walltime)`: `⌈horizon ÷ min(idle, drain_period, walltime)⌉ + after` of them (a busy block drains at its
+  `drain_period` and parsl starts the next). `after` is 1 on Slurm (the block straddling the deadline), 2 on PBS (no
+  `--deadline`). Checked against a simulation of the cycling.
+- **A yes never opens at a cap the user was not shown:** with no proposal before it, or with what is held grown past the
+  proposal's cap, it is proposed again. The envelope's consented limits govern; a call may only narrow them, and
+  `max_concurrent_blocks` is checked inside the reservation's transaction.
+- **An envelope's cancel reaches its campaigns** (`jobs.cancel("env-…")`): drain or abort each, never "nothing can
+  bill" while a pool can; `reserve_chunk` admits only while the envelope is open, and an open campaign whose envelope
+  is not is drained.
+- **`campaigns="keep"`** leaves out of the release's keep scope a campaign whose user endpoint never started, so the
+  session's own block is still stopped.
+- **A resume** sends only to the campaign's recorded endpoint (bound elsewhere: refused by name), never rebinds a live
+  session's envelope, and first reconciles what the dead server left out: task ids the SDK set late are recorded as
+  they appear; after a restart, recorded ids are pulled by REST, unrecorded chunks found through the task groups by
+  their `HPCB_CHUNK` header, and rows never sent go back — so the window frees and a drain can reach `down`.
+- **An abort is `down` only** with the manager's log showing the pool's user endpoint exited with no start after (or
+  none ever started), nothing listed, no process, and the last send and the abort 60 s old (S5's 18 s revival); the
+  background loop repeats the step, so `at_deadline: abort` acts with no call.
+- **A duplicate chunk result** leaves its rows `submit_unknown`, never `lost`.
 
 ### Phase 4: shared service, restricted profile, Python API
 
