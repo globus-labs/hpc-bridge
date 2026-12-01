@@ -119,6 +119,11 @@ partition_proposal_policy     scripted only: a script_cell on `nersc` (after its
 returning_user                scripted only: one script_cell per returning-user cell on `returning` (the nersc cluster)
 restart_cold_stop             a scripted chain (built, not yet run live): joins the default script cells after its live proof
 topology_roundtrip            scripted only: one script_cell per network topology on `topology` (a cluster boot each)
+campaign_pool_scale_out       batch phase 3a (stage A: red until the build; then not yet run live): joins batch_cells (default) after its live proof
+campaign_abort_with_backlog   batch phase 3a (stage A: red until the build; then not yet run live): joins batch_cells (default) after its live proof
+campaign_scoped_abort         batch phase 3a (stage A: red until the build; then not yet run live): joins batch_cells (default) after its live proof
+campaign_no_block_before_admission batch phase 3a (stage A: red until the build; then not yet run live): joins batch_cells (default) after its live proof
+campaign_stale_template_refused batch phase 3a (stage A: red until the build; then not yet run live): joins batch_cells (default) after its live proof
 EXCLUDED
 }
 

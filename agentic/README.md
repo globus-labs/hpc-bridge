@@ -62,7 +62,7 @@ agentic/
                            first session may run one)
     test_invariants.py   ← hermetic unit tests (52) for the grading core + scenario graders
     judge.py             ← optional LLM-judge rubric pass                                   [later]
-  scenarios/             ← 123 scenarios, one file each (test_sweep_script.py keeps this list equal to the folder):
+  scenarios/             ← 128 scenarios, one file each (test_sweep_script.py keeps this list equal to the folder):
                            connect + reuse: happy_path · zero_config_list · needs_login_paste · registry_over_cache · endpoint_reuse ·
                              endpoint_reuse_chain · byo_teardown_clean · unknown_host_key · no_ssh_access · no_facility_first ·
                              lmod_bootstrap · login_pin_teardown · internal_hostnames · otp_preauth · f2b_stranger · f2b_banned
@@ -114,6 +114,10 @@ agentic/
                            batch phase 2b — the loam handoff (scripted; two on `pbs_mep`, one on `default`; red on main
                            until export_handoff lands): handoff_polaris_shape · handoff_mep_min_blocks_refused ·
                              handoff_ssh_shape
+                           batch phase 3a — campaign pools on hpc-bridge's own SSH endpoint (scripted, `default`; red on
+                           main until open_campaign lands; kept out of the sweep until their live proof):
+                             campaign_pool_scale_out · campaign_abort_with_backlog · campaign_scoped_abort ·
+                             campaign_no_block_before_admission · campaign_stale_template_refused
                            network topology (scripted, once per HPCB_FAKE_TOPOLOGY — "Network topologies" below; red on
                            main behind host_forward and bastion until the login pin is fixed): topology_roundtrip
                            manual only (retired from sweeps; run by hand): aurora_pbs_bringup · idle_release_kill
