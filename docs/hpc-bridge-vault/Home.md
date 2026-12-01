@@ -33,6 +33,7 @@ This vault has two halves:
 - [[Plugin packaging]] — `.mcp.json` · `plugin.json` · the `driving-hpc` skill · `hpc-connect` · the fresh-user script
 - [[Configuration]] — environment variables
 - [[Batch spikes 2026-10-30]] · [[Batch design review 2026-10-30]] — the evidence behind [[Batch and swarm execution]]: the phase-0 spike results (S1, S2, S4, S5, S7, S8; fake cluster, S7 read-only on Delta and Anvil) and the adversarial review the design answered
+- [[Batch spikes Polaris 2026-11-30]] — S3 and S6, run live on ALCF Polaris's facility endpoint (≈0.26 node-hours): a pool token gives its own user endpoint, Polaris renders every pool key and fixes the user endpoint's idle exit (D6 lifted where proven), and IRI can cancel a block but not end a pool (D4 deferred)
 - [[Scenario itinerary 2026-10-13]] — **every agentic scenario at 0.1.23**: what each guards, its last verdict per operator, the behaviours with no scenario, ranked proposals for new ones, and a free-first sweep plan
 - [[Hackathon readiness 2026-10-09]] — **is it ready for the hackathon**: the registry checked against its facilities, the install and simulated jobs under the latest Codex / Pi / Hermes (15/18, failures all the open model's), how the grading stays honest
 - [[Using hpc-bridge with hermes-agent]] — drive hpc-bridge from hermes-agent on ALCF (or any model); the 2026-09 recipe + config gotchas (current recipes: `docs/user/other-hosts.md`)

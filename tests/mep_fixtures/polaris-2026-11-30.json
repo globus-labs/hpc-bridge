@@ -1,0 +1,133 @@
+{
+ "_note": "ALCF Polaris's facility multi-user endpoint: its published get_endpoint_metadata, read 2026-11-30 (batch spike S3b; vault Reference/Batch spikes Polaris 2026-11-30). Public endpoint metadata: only the template, its schema and the endpoint's versions are kept.",
+ "uuid": "9a947ba5-f537-4681-acf3-cc66485aadec",
+ "display_name": "polaris-esn-02-ep",
+ "endpoint_version": "4.9.0",
+ "python_version": "3.13.11",
+ "multi_user": true,
+ "public": true,
+ "user_config_template": "\n{% set launcher_type = launcher_type | default(\"SimpleLauncher\") -%}\nendpoint_setup: {{ endpoint_setup | default() }}\nallowed_functions: {{ allowed_functions | default() }}\nidle_heartbeats_soft: 10\nidle_heartbeats_hard: 5760\nengine:\n  type: GlobusComputeEngine\n  max_retries_on_system_failure: {{ max_retries_on_system_failure | default(0)}}\n  max_workers_per_node: {{ max_workers_per_node | default(100) }}\n  cores_per_worker: {{ cores_per_worker | default(1.0) }}\n  drain_period: {{ drain_period | default() }}\n  job_status_kwargs:\n    max_idletime: {{ max_idletime | default(240) }}\n  address:\n    type: address_by_interface\n    ifname: hsn0\n  available_accelerators: {{ available_accelerators | default() }}\n  cpu_affinity: {{ cpu_affinity | default('alternating') }}\n  container_type: {{ container_type | default() }}\n  container_uri: {{ container_uri | default() }}\n  container_cmd_options: {{ container_cmd_options | default() }}\n  provider:\n\n    type: PBSProProvider\n\n{%  set _default_init = \"export TMPDIR=/tmp; export PATH=\\\"$PATH\\\":/opt/globus-compute-agent/venv-py313/bin/\" -%}\n{% if worker_init is defined %}\n    worker_init: {{ worker_init[1:-1] }}; {{ _default_init }}\n{% else %}\n    worker_init: {{ _default_init }}\n{% endif %}\n    launcher:\n      type: {{ launcher_type }}\n\n{% if launcher_type == '\"MpiExecLauncher\"' %}\n      bind_cmd: {{ bind_cmd | default(\"--cpu-bind\") }}\n      overrides: {{ overrides | default(\"\\\"--depth=64 --ppn 1\\\"\") }}\n{% endif %}\n    queue: {{ queue }}\n    select_options: {{ select_options | default(\"system=polaris\") }}\n    account: {{ account }}\n    scheduler_options: {{ scheduler_options | default(\"\\\"#PBS -l filesystems=home\\\"\") }}\n    init_blocks: {{ init_blocks | default(0) }}\n    max_blocks: {{ max_blocks | default(1) }}\n    min_blocks: {{ min_blocks | default(0) }}\n    nodes_per_block: {{ nodes_per_block | default(1) }}\n    walltime: {{ walltime| default(\"1:00:00\") }}\n",
+ "user_config_schema": {
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": true,
+  "properties": {
+   "IDLE_HARD": {
+    "maximum": 5760,
+    "minimum": 0,
+    "type": "integer"
+   },
+   "IDLE_SOFT": {
+    "maximum": 100,
+    "minimum": 0,
+    "type": "integer"
+   },
+   "account": {
+    "minLength": 1,
+    "type": "string"
+   },
+   "allowed_functions": {
+    "items": {
+     "format": "uuid",
+     "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+     "type": "string"
+    },
+    "type": "array"
+   },
+   "available_accelerators": {
+    "type": "integer"
+   },
+   "bind_cmd": {
+    "type": "string"
+   },
+   "container_cmd_options": {
+    "type": "string"
+   },
+   "container_type": {
+    "enum": [
+     "apptainer",
+     "singularity",
+     "podman",
+     "podman-hpc",
+     "custom"
+    ],
+    "type": "string"
+   },
+   "container_uri": {
+    "type": "string"
+   },
+   "cores_per_worker": {
+    "type": "number"
+   },
+   "cpu_affinity": {
+    "type": "string"
+   },
+   "drain_period": {
+    "type": "integer"
+   },
+   "endpoint_setup": {
+    "type": "string"
+   },
+   "init_blocks": {
+    "minimum": 0,
+    "type": "integer"
+   },
+   "launcher_type": {
+    "default": "SimpleLauncher",
+    "enum": [
+     "SimpleLauncher",
+     "MpiExecLauncher"
+    ],
+    "type": "string"
+   },
+   "max_blocks": {
+    "maximum": 100,
+    "minimum": 0,
+    "type": "integer"
+   },
+   "max_idletime": {
+    "type": "integer"
+   },
+   "max_retries_on_system_failure": {
+    "maximum": 3,
+    "minimum": 0,
+    "type": "integer"
+   },
+   "max_workers_per_node": {
+    "type": "integer"
+   },
+   "min_blocks": {
+    "minimum": 0,
+    "type": "integer"
+   },
+   "nodes_per_block": {
+    "maximum": 496,
+    "minimum": 1,
+    "type": "integer"
+   },
+   "overrides": {
+    "type": "string"
+   },
+   "queue": {
+    "minLength": 1,
+    "type": "string"
+   },
+   "scheduler_options": {
+    "type": "string"
+   },
+   "select_options": {
+    "type": "string"
+   },
+   "walltime": {
+    "type": "string"
+   },
+   "worker_init": {
+    "type": "string"
+   }
+  },
+  "required": [
+   "queue",
+   "account"
+  ],
+  "type": "object"
+ }
+}

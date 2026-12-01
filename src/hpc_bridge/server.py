@@ -3111,9 +3111,13 @@ async def export_handoff(ctx: Context, user_endpoint_config: dict[str, Any], exp
     The terms say `enforced_by: "uec-bounds-only"`: once the consumer holds the record, hpc-bridge does not police that
     endpoint — the config's own bounds (max_blocks × nodes × walltime) are all that limits it.
 
-    On a facility multi-user endpoint a pool with min_blocks >= 1 is refused (it cannot be bounded: parsl replaces a
-    cancelled block, and nothing can stop a facility's user endpoint): send min_blocks 0. The record's `release` says
-    how the pool really ends: stop submitting, then its blocks idle-release; a block can be cancelled sooner. The record
+    On a facility multi-user endpoint a pool with min_blocks >= 1 is allowed only where the facility's template fixes
+    its user endpoint's idle exit (Polaris's does): the held blocks stay while work moves and usually end with the user
+    endpoint a few minutes after the last result, at the latest at their walltime, which the terms count for each.
+    Elsewhere it is refused (nothing can stop a facility's user endpoint, and that exit is how such a pool usually
+    ends): send min_blocks 0. The record's `release` says how the pool really ends: stop submitting, then its blocks
+    idle-release (with min_blocks >= 1, they usually end with the user endpoint's idle exit, at the latest at their
+    walltime); with nothing queued, a block can be cancelled sooner. The record
     names no consumer: the consumer maps its endpoint id, config, nodes and facility to its own settings, quoting each
     value itself in any shell file it writes.
 
