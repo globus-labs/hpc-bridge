@@ -18,14 +18,24 @@ internal hostile pbs_mep slices nersc`) and **4 network topologies** (`in_networ
 `HPCB_FAKE_TOPOLOGY`: where the client sits; `topology_roundtrip`) that is now the main regression backbone; the lab
 cluster is the real-hardware check.
 
-## Batch phase 3a, stage A (2026-12-01, branch `feat/batch-phase3a`, on `feat/polaris-spikes-d6`)
+## Batch phase 3a: campaign pools on SSH endpoints (2026-12-01, branch `feat/batch-phase3a`) — BUILT, live cells to run
 
-Campaign pools on an endpoint hpc-bridge stands up over SSH, written failing first and awaiting the checkpoint's review:
-`tests/test_campaign_phase3a.py` (a strict-xfail module whose docstring is the proposed surface: `open_campaign`, the
-pool's config, `pool.py`'s state machine, window, chunking and scoped abort, the envelope's terms, the refusals),
-`agentic/harness/campaign_checks.py` + `test_campaign_scenarios.py`, and five scripted `default` cells (`campaign_…`,
-excluded from the sweep until their live proof). The proposal and its departures: vault `Planned/Batch and swarm
-execution.md`, "Phase 3a, stage A". No product code yet. Facility endpoints' campaigns are 3b.
+`open_campaign` (tool 18; module `pool`, vault `Modules/pool.md`): a pool of its own (its own user endpoint, a block
+request of its own), `init_blocks: 0`, `min_blocks: 0`, up to `max_blocks` one-node blocks, a `drain_period` from the
+chunk bound, its own `max_idletime`; its whole-life worst case reserved in the session's envelope; `run_batch(…,
+campaign_id=…)` admits chunks into a window of `max_blocks × workers`; `cancel("camp-…", drain|abort)` — the abort
+SIGTERMs ITS user endpoint and cancels ITS jobs over the login shape; `stop_endpoint`/`teardown_endpoint(campaigns=)`.
+hpc-bridge's templates now render `drain_period` and `max_idletime` (`takes_pools`): an endpoint configured before is
+refused a campaign (`stale_template`) — teardown and connect again to get it. Tests: `tests/test_campaign_phase3a.py`
+(stage A's 77 strict xfails, now green, + the checkpoint's worst-case check). Facility endpoints' campaigns are 3b.
+- **Live cells to run** (scripted, fake `default`, excluded from the sweep until proven; `run_smoke.sh <cell>` with
+  `HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=default`): `campaign_pool_scale_out`,
+  `campaign_abort_with_backlog`, `campaign_scoped_abort`, `campaign_no_block_before_admission`,
+  `campaign_stale_template_refused` (its LOCAL_SETUP stands an endpoint up with the pre-pool template:
+  `agentic/harness/pre_pool_endpoint.py`, unproven). An endpoint left by an earlier build and reused by name carries
+  the old template and is refused (`stale_template`): the four other cells need one this build configured.
+- **Open:** CPU pinning inside a pool (`cpu_affinity`); metering a pool's blocks into its reservation; whether a
+  drained, idle campaign should still make a stop ask. Design: vault `Planned/Batch and swarm execution.md`, "Phase 3a".
 
 ## Polaris spikes S3 and S6; D6 lifted where proven (2026-11-30, branch `feat/polaris-spikes-d6`)
 

@@ -139,6 +139,8 @@ with no HostKeyAlias and no HostName override (`ssh_alias=None`), as before a pi
 - **`online_endpoint_named`** reads the status of every registration with the name. An error is returned only when
   none of them is online.
 
+**Campaign pools (batch phase 3a).** Both templates render the engine's `drain_period` (only when a config carries one) and `max_idletime: {{ max_idletime | default(<the endpoint's>) | float }}`; `takes_pools` reads both lines, and `SlurmFacility.takes_pools` is set by `provision` and learnt by `adopt_endpoint` as `takes_resources` is. An endpoint configured before is refused a campaign ([[pool]] `stale_template`).
+
 ## See also
 [[Standing up the endpoint]] · [[Credential seeding]] · [[MEP & templated endpoints]] · [[facility-base]] · [[facility-mep]] · [[state]] · [[credentials]] · [[MFA and interactive SSH auth]]
 

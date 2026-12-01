@@ -82,6 +82,8 @@ key, an endpoint whose template predates resource requests, a local facility, or
 them after the partition and account; `named` carries the size keys for BlockTerms' `size_source`. The login shape
 ignores them (said in the notice).
 
+**Batch phase 3a ([[pool]]).** Tool 18, `open_campaign` (`_open_campaign`); `status` and `cancel` route `camp-…` ids; `run_batch` takes `campaign_id`; `stop_endpoint` and `teardown_endpoint` take `campaigns` (after the handoff question: ask, `cancel` aborts each, `keep` pauses each and joins their block requests to `RELEASE_KEEP`); `_shutdown` closes the pools' runners.
+
 ## See also
 [[Two-channel architecture]] · [[Warmth, the canary & cold-start]] · [[Resource shapes & the spend floor]] · [[The MCP tools]] · [[login]] · [[facility-mep]] · [[runner]] · [[lifecycle]] · [[facility-remote]] · [[Facility catalog]] · [[Configuration]]
 

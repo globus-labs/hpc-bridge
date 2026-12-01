@@ -1,7 +1,7 @@
 # Batch and agent-swarm execution: design
 
 > [!abstract] In one line
-> Designed 2026-10-30. Phase 1 (the durable ledger and `run_batch` / `status` / `cancel` on the session's confirmed compute block) is MERGED (#238, 2026-11-01: [[batch]], [[ledger]]; "Phase 1 as built" below) and was live-checked on Anvil's facility endpoint the same day ("Phase 1, live" below). Phase 2a (the envelope, the meter, Jobs mode, D2) is BUILT on `feat/batch-phase2a` ([[jobs]], [[meter]]; "Phase 2a as built" below), with its live cells still to run. Phase 2b (`export_handoff`, the endpoint handoff) is BUILT on `feat/batch-phase2b` ([[handoff]]; "Phase 2b as built" below), with its live cells still to run. Phases 3 and 4 are designed, not built. **Batch row sizing** (rows sized the sbatch way, pinned, killed at their memory; one slot pool per block) is BUILT on `feat/batch-row-sizing` (2026-11-04: [[sizing]], [[batch]], [[ledger]]; "Batch row sizing" below), with its live cells still to run.
+> Designed 2026-10-30. Phase 1 (the durable ledger and `run_batch` / `status` / `cancel` on the session's confirmed compute block) is MERGED (#238, 2026-11-01: [[batch]], [[ledger]]; "Phase 1 as built" below) and was live-checked on Anvil's facility endpoint the same day ("Phase 1, live" below). Phase 2a (the envelope, the meter, Jobs mode, D2) is BUILT on `feat/batch-phase2a` ([[jobs]], [[meter]]; "Phase 2a as built" below), with its live cells still to run. Phase 2b (`export_handoff`, the endpoint handoff) is BUILT on `feat/batch-phase2b` ([[handoff]]; "Phase 2b as built" below), with its live cells still to run. Phase 3a (campaign pools on SSH endpoints) is BUILT on `feat/batch-phase3a` ([[pool]]; "Phase 3a as built" below), its live cells still to run; phase 3b (facility endpoints) and phase 4 are designed, not built. **Batch row sizing** (rows sized the sbatch way, pinned, killed at their memory; one slot pool per block) is BUILT on `feat/batch-row-sizing` (2026-11-04: [[sizing]], [[batch]], [[ledger]]; "Batch row sizing" below), with its live cells still to run.
 
 _Design lead's draft, 2026-10-30. Code references are to `fix/perlmutter-report` at 74fd47d. Library behaviour is from the installed `mcp` 1.30.0, `globus-compute-sdk` 4.18.0 and `globus_sdk`, plus the Globus Compute and Parsl docs (via Context7). Inputs: the three research reports (working files of the design, not kept in the repo), the adversarial review ([[Batch design review 2026-10-30]]), the vault, `HANDOFF.md`, `SKILL.md`, and loam's `hpc-deployment` skill (`develop`). No product code. **Revised the same day with the phase-0 spike results** (S1, S2, S4, S5, S7, S8 on a fake cluster and, for S7, read-only on Delta and Anvil): [[Batch spikes 2026-10-30]] holds the evidence. **Revised again on 2026-11-30** with S3 and S6, run live on Polaris: [[Batch spikes Polaris 2026-11-30]] holds that evidence; D6 was lifted where proven and D4 deferred._
 
@@ -611,6 +611,42 @@ sweep until their live proof. Where this proposal departs from the sections abov
   share a task id). An earlier ledger gains them on open (`tests/pool_fixtures/ledger-0.1.27.sql`).
 - **`campaign_pool_scale_out` grades no GPU pins** (a departure): the fake `default` cluster has no GPUs, and the pin's
   live proof is 3b's on Polaris.
+
+**The checkpoint's rulings (2026-12-01):** departures 1–5 accepted (the pool token is an `hpcb_block` number;
+`task_walltime_s` per row with `drain_period` from the chunk bound; no per-row sizing in a pool; the GPU-pin proof moved
+to 3b; `takes_pools` = the template renders `drain_period` and `max_idletime`). Choices: a separate `campaigns=` stop
+argument; a campaign that fits an envelope already open in this session opens on its first call; no `cpu_affinity` in
+3a; the whole-life reservation kept.
+
+#### Phase 3a as built (2026-12-01, stage B)
+
+Module [[pool]]; tools in [[The MCP tools]]; the [[ledger]]'s `campaign` table. Every stage-A test passes with the
+strict-xfail mark removed and none edited, plus one the checkpoint asked for (the worst case is at least `max_blocks ×
+nodes × rate × (horizon + one walltime)`, and with a minimum charge at least `… × (horizon + the minimum)`); the only
+other test change is the tool count, 17 → 18, in `test_handoff_phase2b`.
+- **hpc-bridge's templates** render `drain_period` (`{% if drain_period … %}`, so a config without one renders as
+  before) and `max_idletime: {{ max_idletime | default(<the endpoint's>) | float }}`; `takes_pools` reads both lines.
+  The handoff's template reader takes `| float` as it takes `| int`.
+- **The yes with no proposal before it** opens at this campaign's own worst case only when nothing else is held (the
+  stage-A test calls the yes first); otherwise it is proposed, as Jobs mode's rule (round 2) asks.
+- **The abort settles nothing on absence too early:** with no user endpoint of the pool on the login node yet and rows
+  sent in the last 40 s, a start request may still be in flight, so the answer stays `draining`; each later call repeats
+  the SIGTERM and the scoped cancel, so a user endpoint that starts late is ended too.
+- **Jobs mode's view** (`jobs.RESERVATIONS`): a campaign's reservation, like a confirmed block's, is never listed,
+  metered, cancelled or asked about as a job, and keeps its envelope `draining` until the campaign closes.
+- **Phase 1's stop** (`batch._ledger_batch_ids`) leaves a campaign's batches to the campaign's own stop.
+- **The stop sits behind a narrow interface** (the coordinator's constraint, after a discussion with the user: the
+  stop mechanism may change): `pool.StopChannel` has `end` (the pool's user endpoint and its blocks) and `listing` (its
+  live blocks and processes: the evidence for `down`). Retire, the backlog, the state machine, the window, chunking,
+  the drain and the envelope never depend on it. Only today's `LoginShapeChannel` exists; with no channel (a facility
+  endpoint, phase 3b) a campaign is drain-only — its abort refused by name, its drain never `down`.
+- **Open questions:** parsl's `cpu_affinity` for CPU pinning inside a pool (not in 3a); metering a pool's blocks into
+  its reservation (today it holds the worst case to the end, and the envelope's sweep may count the pool's blocks as
+  unledgered too — an overstatement); whether a drained, idle campaign should still make a stop ask.
+- **Live cells** (scripted, fake `default`, kept out of the sweep until their live proof):
+  `HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=default ./agentic/run_smoke.sh <cell>` for
+  `campaign_pool_scale_out`, `campaign_abort_with_backlog`, `campaign_scoped_abort`,
+  `campaign_no_block_before_admission`, `campaign_stale_template_refused`.
 
 ### Phase 4: shared service, restricted profile, Python API
 

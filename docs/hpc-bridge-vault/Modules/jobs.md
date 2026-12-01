@@ -63,5 +63,7 @@
 > [!warning] The envelope binds only what hpc-bridge starts
 > `terms.binds` says it and the envelope repeats it. A submit the lexer cannot see (Python's subprocess, an `sbatch` inside a script) passes the gate; the meter's sweep counts and names it. A gated hand submit's jobs carry no envelope deadline (the command runs as written): they are counted and adopted after the fact, which is the limit the design states. A stolen Compute token is not bound at all. The site backstop is "none" unless the user names one; on the fake cluster's `site` profile, `AccountingStorageEnforce=…,safe` makes Slurm hold a job that could pass its GrpTRESMins.
 
+**`RESERVATIONS` (batch phase 3a).** A campaign's whole-life reservation (source `campaign`, [[pool]]) is treated as a confirmed block's (`pool_block`): never metered, listed, cancelled or asked about as a job; it keeps its envelope draining until the campaign closes. `add_envelope` takes `max_concurrent_blocks`.
+
 ## See also
 [[meter]] · [[ledger]] · [[batch]] · [[server]] · [[scheduler_ops]] · [[Batch and swarm execution]] · [[Resource requests]] · [[envs]]
