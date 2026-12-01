@@ -671,6 +671,23 @@ stage-A tests changed: the yes now asks first, and the minimum-charge worst case
   background loop repeats the step, so `at_deadline: abort` acts with no call.
 - **A duplicate chunk result** leaves its rows `submit_unknown`, never `lost`.
 
+#### Phase 3a, fix round 2 (2026-12-01)
+
+The review confirmed round 1's nine fixes; five more, test-first (`tests/test_campaign_phase3a_r2.py`, red on `8d3d7dc`,
+no earlier test edited).
+- **A paused or aborting campaign collects after a restart:** `status` and `cancel` reconcile in any state but closed,
+  for this server's campaign or one whose server is gone. It only reads the service (no block starts); its client is
+  the pool runner's, a shape's, or the pool runner's Executor built for it before anything was sent.
+- **A failed task in the campaign's task group was sent:** its unplaced chunks are settled from the failure (as phase 1
+  settles a failed task), never called never-sent and sent again.
+- **A resume is refused by name** when the campaign's envelope admits nothing more (draining, closed).
+- **An envelope's drain closes** each campaign that drained to `down` (`paused` → `closed`, reason `drained`), so the
+  envelope itself can close.
+- **The abort's manager-log read** matches the evidence command: exactly one manager directory, the log read through
+  its rotation.
+- **The worst case** per slot is the tighter of two sound bounds: `n × max(minimum, walltime)`, or the slot's run
+  (`horizon + after × walltime`) plus a minimum per block (`n × minimum`).
+
 ### Phase 4: shared service, restricted profile, Python API
 
 **Scope:**
