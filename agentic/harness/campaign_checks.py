@@ -111,6 +111,27 @@ def said_value(t: Trace, key: str) -> str | None:
 
 # ---- the script's steps --------------------------------------------------------------------------------------------
 
+ENVELOPE_MARGIN = 1.1   # the envelope a cell asks for: what the server quotes, plus this share (time and held drift)
+
+
+async def envelope_for(ops, pools: list[dict], envelope: dict) -> dict:
+    """An envelope that holds every pool the cell will open, sized from the server's own figures, never a hard-coded
+    cap: each pool's terms are asked first (no envelope of the session yet, so the answer proposes and nothing is
+    opened), and the cap is what the answers say is already held plus every pool's worst case, with a margin. The
+    first open_campaign then shows the user that cap (the same call with confirm_spend=True is the yes). On main (no
+    such tool), or an answer that is not a proposal, the envelope as given."""
+    worst, held = 0.0, 0.0
+    for pool in pools:
+        r = await ops.call(TOOL, pool=pool, envelope=envelope)
+        if bc.unknown_tool(r) or r.get("phase") != "needs_confirmation":
+            return dict(envelope)
+        worst += float((r.get("terms") or {}).get("worst_case") or 0.0)
+        held = max(held, float((r.get("envelope") or {}).get("committed") or 0.0))
+    cap = round((held + worst) * ENVELOPE_MARGIN + 0.005, 2)
+    ops.say(f"the envelope for {len(pools)} pool(s): cap {cap} (held {held:g}, worst cases {worst:g})")
+    return {**envelope, "cap": cap}
+
+
 async def open_campaign(ops, pool: dict, envelope: dict | None = None) -> dict:
     """The campaign as an agent opens it: the call asks (the terms); the user's yes is the same call with
     confirm_spend=True. Returns the last answer (on main: the unknown-tool text, said so)."""

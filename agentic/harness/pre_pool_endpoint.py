@@ -18,6 +18,7 @@ import asyncio
 import json
 import re
 import sys
+import traceback
 from dataclasses import replace
 
 _RENDERED_IDLE = re.compile(r"^([ \t]*max_idletime:[ \t]*)\{\{\s*max_idletime\s*\|\s*default\(([^)]*)\)[^}]*\}\}[ \t]*$",
@@ -46,9 +47,18 @@ def main(argv: list[str]) -> int:
     details = FacilityDetails(**json.loads(argv[1]))
     host = details.ssh_host
     user = config.ssh_user() or binding._ssh_config_user(host)
+    # the env_setup phase 1 confirmed — hpc-bridge's own line, at this client's Python and endpoint version — BEFORE
+    # the entry is built (an entry needs one), and in the seeded facilities.json record too: phase 1's connect cached
+    # it, and the script's reconnect builds its entry from that record (one without it would fall to an SSH probe)
+    line = short_env_setup(python=client_python(), gce=client_gce())
+    if not details.env_setup:
+        details = details.model_copy(update={"env_setup": line})
+    store = binding._facility_store()
+    cached = store.get(host) if host else None
+    if cached is not None and not cached.get("env_setup"):
+        store.put(host, {**cached, "env_setup": details.env_setup})
     entry = binding._entry_from_details("pre-pool-phase-1", details)
     prof = profile_from_catalog_entry(entry, user=user, account="", venv=config.remote_venv())
-    line = short_env_setup(python=client_python(), gce=client_gce())
     prof = replace(prof, env_setup=prof.env_setup or line)
     fac = binding._slurm_facility(prof, alias=host, user=user)
     template = fac.config_template
@@ -67,7 +77,21 @@ def main(argv: list[str]) -> int:
     return 0
 
 
+def run(argv: list[str]) -> int:
+    """main, with a failure's cause printed LAST (after its traceback): the harness keeps a setup failure's tail in the
+    record, and a long traceback must never push the cause out of it."""
+    try:
+        return main(argv)
+    except SystemExit:
+        raise
+    except BaseException as exc:  # noqa: BLE001 - said, then the setup fails (rc 1)
+        sys.stdout.flush()
+        traceback.print_exc()
+        print(f"pre_pool_endpoint FAILED: {type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
+        return 1
+
+
 if __name__ == "__main__":
-    rc = main(sys.argv)
+    rc = run(sys.argv)
     sys.stdout.flush()
     sys.exit(rc)

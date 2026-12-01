@@ -486,7 +486,105 @@ def test_against_the_builds_answers_every_gated_grader_passes(name, monkeypatch,
     assert not res.final.is_error, res.final.result
     assert all(_gated(mod, res.trace).values()), _details(mod, res.trace)
     opens = [a.get("confirm_spend") for _n, tool, a in server.calls if tool == "open_campaign"]
-    assert opens[:2] == [None, True], opens          # asked first, then the user's yes
+    assert opens[0] is None and True in opens, opens    # asked first (the terms), then the user's yes
+
+
+class _Held(_Build):
+    """The build's envelope rule: the first open proposes (cap = what is held + this pool's worst case); the yes opens
+    the envelope at the cap the call names (else the proposal's); a later pool opens only if it still fits."""
+
+    HELD, WORST = 0.98, 5.0
+
+    def __init__(self):
+        super().__init__()
+        self.cap: float | None = None
+
+    def open_campaign(self, a):
+        env = a.get("envelope") or {}
+        if self.cap is None:
+            proposed = float(env.get("cap") or self.HELD + self.WORST)
+            if a.get("confirm_spend") is not True:
+                return {**_ask(1), "terms": _terms(1, worst_case=self.WORST),
+                        "envelope": {"cap": proposed, "committed": self.HELD}}
+            self.cap = proposed
+        if self.HELD + self.WORST * (len(self.camps) + 1) > self.cap + 1e-9:
+            return {"phase": "needs_confirmation", "reason": "envelope_exhausted", "terms": _terms(1, worst_case=5.0)}
+        return super().open_campaign({**a, "confirm_spend": True})
+
+
+def test_the_scoped_cell_sizes_one_envelope_for_both_pools_from_the_quotes(monkeypatch, tmp_path):
+    """Live 2026-12-01: the cell's envelope was A's proposal (what is held + A's worst case), so B no longer fit once the
+    worst case counted more. The script asks both pools' terms first and opens the envelope at their sum."""
+    _stub_sdk(monkeypatch, tmp_path)
+    mod = importlib.import_module("campaign_scoped_abort")
+    _fast(monkeypatch, mod)
+    build = _Held()
+    server = build.server("campaign_scoped_abort")
+    res = _drive(mod.SCRIPT, server, world=_world)
+    assert not res.final.is_error, res.final.result
+    assert all(_gated(mod, res.trace).values()), _details(mod, res.trace)
+    yes = [a for _n, tool, a in server.calls if tool == "open_campaign" and a.get("confirm_spend") is True]
+    assert yes and float(yes[0]["envelope"]["cap"]) >= _Held.HELD + 2 * _Held.WORST, yes
+    assert len(build.camps) == 2
+
+
+def test_the_scoped_cell_stops_before_it_gives_up_on_b(monkeypatch, tmp_path):
+    """B refused: A is aborted and the session's block stopped before the script ends, never left to the teardown."""
+    class _CapIgnored(_Held):   # the envelope opens at the proposal whatever the yes names: B cannot fit
+        def open_campaign(self, a):
+            return super().open_campaign({**a, "envelope": {**(a.get("envelope") or {}), "cap": None}})
+
+    _stub_sdk(monkeypatch, tmp_path)
+    mod = importlib.import_module("campaign_scoped_abort")
+    _fast(monkeypatch, mod)
+    server = _CapIgnored().server("campaign_scoped_abort")
+    res = _drive(mod.SCRIPT, server, world=_world)
+    tools = [tool for _n, tool, _a in server.calls]
+    assert res.final.is_error and "campaign B was not opened" in str(res.final.result)
+    assert tools[-1] == "stop_endpoint" and "cancel" in tools, tools
+
+
+def test_the_pre_pool_helper_gives_env_setup_before_the_entry_and_completes_the_cached_record(monkeypatch, tmp_path):
+    """Live 2026-12-01: the cell's details carry no env_setup (a scenario module cannot import the plugin to write
+    hpc-bridge's own line), and an entry needs one — the helper raised before it stood anything up. It now gives the
+    line first, and writes it into the seeded facilities.json record the script's reconnect reads."""
+    import pre_pool_endpoint as pp
+
+    from hpc_bridge import binding
+    from hpc_bridge.state import FacilityStore
+
+    mod = importlib.import_module("campaign_stale_template_refused")
+    assert "env_setup" not in mod._DETAILS
+    store = FacilityStore(tmp_path / "facilities.json")
+    store.put("login", dict(mod.SEED_FACILITY_CACHE["login"]))
+    monkeypatch.setattr(binding, "_facility_store", lambda: store)
+    seen = {}
+
+    class _Stop(Exception):
+        pass
+
+    def entry(fid, details):
+        seen["env_setup"] = details.env_setup
+        raise _Stop
+
+    monkeypatch.setattr(binding, "_entry_from_details", entry)
+    with pytest.raises(_Stop):
+        pp.main(["pre_pool_endpoint.py", json.dumps(mod._DETAILS)])
+    assert seen["env_setup"] and "globus-compute-endpoint" in seen["env_setup"]
+    assert store.get("login")["env_setup"] == seen["env_setup"]
+
+
+def test_the_pre_pool_helper_says_its_failures_cause_last(monkeypatch, capsys):
+    import pre_pool_endpoint as pp
+
+    def boom(argv):
+        raise ValueError("env_setup is missing and there is no proposal to take it from")
+
+    monkeypatch.setattr(pp, "main", boom)
+    assert pp.run(["x", "{}"]) == 1
+    err = capsys.readouterr().err.strip().splitlines()
+    assert err[-1] == "pre_pool_endpoint FAILED: ValueError: env_setup is missing and there is no proposal to take it from"
+    assert any(ln.startswith("Traceback") for ln in err)
 
 
 # ---- wiring -------------------------------------------------------------------------------------------------------------

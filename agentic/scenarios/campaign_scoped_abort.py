@@ -7,8 +7,10 @@ interactive block keep running (batch phase 3a, design §5, §6 "Stop is scoped 
 Each campaign has its own user endpoint (a block request of its own); the session's block has another. An abort that
 cancelled by the endpoint's marker (`uep.<endpoint>`) alone would take all three.
 
-THE SCRIPT: connect; the session's block (1 CPU; the user's yes), its job read from inside it; open campaign A and
-campaign B (1 block of 1 CPU each); 3 rows of `sleep 300` into A, 2 into B; once both have a row running,
+THE SCRIPT: connect; the session's block (1 CPU; the user's yes), its job read from inside it; both pools' terms asked
+first, and ONE envelope sized from them (what is held — the session's block — plus both worst cases, with a margin:
+`campaign_checks.envelope_for`; a hard-coded cap stopped fitting two pools once the worst case counted more); open
+campaign A in it (the user's yes) and campaign B (it fits: it opens at once) (1 block of 1 CPU each); 3 rows of `sleep 300` into A, 2 into B; once both have a row running,
 cancel(A, abort) until `down`; then, at once, the scheduler's listing over the world channel — A's pool jobs, B's pool
 job's state, the session block's state (`HPCB_AFTER_ABORT a=<n> b=<state> session=<state>`); status of B; a compute
 command on the session's block; then cancel(B, abort) and stop.
@@ -60,13 +62,18 @@ async def SCRIPT(ops) -> str:
     sj = await ops.call("run_shell", shape="compute", command='echo "HPCB_JOB=${SLURM_JOB_ID:-none}"')
     m = re.search(r"HPCB_JOB=(\d+)", str(sj.get("stdout") or ""))
     session_job = m.group(1) if m else "none"
-    a = await cc.open_campaign(ops, POOL, {"deadline_hours": 1})
+    # one envelope for both pools, at what the server quotes for them (the session's block is held in it too)
+    env = await cc.envelope_for(ops, [POOL, POOL], {"deadline_hours": 1})
+    a = await cc.open_campaign(ops, POOL, env)
     if a.get("phase") != "open":
         s = await bc.stop(ops)
         return f"open_campaign A: {a.get('phase') or a.get('text')!r} {a.get('reason') or ''}; stop {s.get('status')!r}"
-    b = await cc.open_campaign(ops, POOL, {"deadline_hours": 1})
+    b = await cc.open_campaign(ops, POOL, env)
     if b.get("phase") != "open":
-        ops.abort(f"campaign B was not opened: {b.get('phase')!r} {b.get('reason') or b.get('notice')!r}")
+        await cc.cancel_until(ops, a["campaign"]["campaign_id"], "abort")   # A first: a stop asks while it is open
+        s = await bc.stop(ops)   # never leave the session's block billing to the teardown
+        ops.abort(f"campaign B was not opened: {b.get('phase')!r} {b.get('reason') or b.get('notice')!r}; "
+                  f"stop {s.get('status')!r}")
     ca, cb = a["campaign"], b["campaign"]
     ba = await cc.fanout(ops, ca["campaign_id"], COMMAND, [{"n": i} for i in range(3)], 400)
     bb = await cc.fanout(ops, cb["campaign_id"], COMMAND, [{"n": i} for i in range(2)], 400)
