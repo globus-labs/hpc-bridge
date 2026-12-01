@@ -1,7 +1,7 @@
 # Batch and agent-swarm execution: design
 
 > [!abstract] In one line
-> Designed 2026-10-30. Phase 1 (the durable ledger and `run_batch` / `status` / `cancel` on the session's confirmed compute block) is MERGED (#238, 2026-11-01: [[batch]], [[ledger]]; "Phase 1 as built" below) and was live-checked on Anvil's facility endpoint the same day ("Phase 1, live" below). Phase 2a (the envelope, the meter, Jobs mode, D2) is BUILT on `feat/batch-phase2a` ([[jobs]], [[meter]]; "Phase 2a as built" below), with its live cells still to run. Phase 2b (`export_handoff`, the endpoint handoff) is BUILT on `feat/batch-phase2b` ([[handoff]]; "Phase 2b as built" below), with its live cells still to run. Phase 3a (campaign pools on SSH endpoints) is BUILT on `feat/batch-phase3a` ([[pool]]; "Phase 3a as built" below), its live cells still to run; phase 3b (facility endpoints) and phase 4 are designed, not built. **Batch row sizing** (rows sized the sbatch way, pinned, killed at their memory; one slot pool per block) is BUILT on `feat/batch-row-sizing` (2026-11-04: [[sizing]], [[batch]], [[ledger]]; "Batch row sizing" below), with its live cells still to run.
+> Designed 2026-10-30. Phase 1 (the durable ledger and `run_batch` / `status` / `cancel` on the session's confirmed compute block) is MERGED (#238, 2026-11-01: [[batch]], [[ledger]]; "Phase 1 as built" below) and was live-checked on Anvil's facility endpoint the same day ("Phase 1, live" below). Phase 2a (the envelope, the meter, Jobs mode, D2) is BUILT on `feat/batch-phase2a` ([[jobs]], [[meter]]; "Phase 2a as built" below), with its live cells still to run. Phase 2b (`export_handoff`, the endpoint handoff) is BUILT on `feat/batch-phase2b` ([[handoff]]; "Phase 2b as built" below), with its live cells still to run. Phase 3a (campaign pools on SSH endpoints) is BUILT on `feat/batch-phase3a` ([[pool]]; "Phase 3a as built" below) and its five live cells passed on 2026-12-01 ("Phase 3a, live" below); phase 3b (facility endpoints) and phase 4 are designed, not built. **Batch row sizing** (rows sized the sbatch way, pinned, killed at their memory; one slot pool per block) is BUILT on `feat/batch-row-sizing` (2026-11-04: [[sizing]], [[batch]], [[ledger]]; "Batch row sizing" below), with its live cells still to run.
 
 _Design lead's draft, 2026-10-30. Code references are to `fix/perlmutter-report` at 74fd47d. Library behaviour is from the installed `mcp` 1.30.0, `globus-compute-sdk` 4.18.0 and `globus_sdk`, plus the Globus Compute and Parsl docs (via Context7). Inputs: the three research reports (working files of the design, not kept in the repo), the adversarial review ([[Batch design review 2026-10-30]]), the vault, `HANDOFF.md`, `SKILL.md`, and loam's `hpc-deployment` skill (`develop`). No product code. **Revised the same day with the phase-0 spike results** (S1, S2, S4, S5, S7, S8 on a fake cluster and, for S7, read-only on Delta and Anvil): [[Batch spikes 2026-10-30]] holds the evidence. **Revised again on 2026-11-30** with S3 and S6, run live on Polaris: [[Batch spikes Polaris 2026-11-30]] holds that evidence; D6 was lifted where proven and D4 deferred._
 
@@ -687,6 +687,20 @@ no earlier test edited).
   its rotation.
 - **The worst case** per slot is the tighter of two sound bounds: `n × max(minimum, walltime)`, or the slot's run
   (`horizon + after × walltime`) plus a minimum per block (`n × minimum`).
+
+#### Phase 3a, live (2026-12-01, a side fake cluster)
+
+The five scripted cells ran on a fake `default` cluster of its own (compose project `hpcb-3a`, its own port, brought up from the branch's worktree and wiped after), with the scripted operator and the harness test identity: no model, nothing billed. All five passed their own graders:
+
+| Cell | What its grader saw |
+|---|---|
+| `campaign_no_block_before_admission` | asked first, opened on the yes; the first pool job submitted after the first admission |
+| `campaign_pool_scale_out` | 16 rows on two pool jobs, at most 2 at once; drained to `down`, nothing of the pool listed |
+| `campaign_abort_with_backlog` | 18 rows dropped, `down` at call 7; no pool job submitted after the abort; the user endpoint's exit in its manager log, no process, no `daemon.pid` |
+| `campaign_scoped_abort` | A `down`; B and the session's block still RUNNING |
+| `campaign_stale_template_refused` | refused by name, nothing recorded, no block submitted |
+
+The first run (at 79cf29d) failed two cells on the harness, not the product: the scoped cell's envelope was sized for the worst case before fix round 1 raised it, so B was rightly refused `envelope_exhausted`; the stale cell's setup helper gave no `env_setup`. Fixed in the harness (8371505: the envelope sized from both pools' quotes; the helper's `env_setup`, and its failure's cause printed last); both passed on the rerun. The cells now run in the sweep's `batch_cells` (default).
 
 ### Phase 4: shared service, restricted profile, Python API
 

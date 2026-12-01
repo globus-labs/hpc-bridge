@@ -115,7 +115,7 @@ agentic/
                            until export_handoff lands): handoff_polaris_shape · handoff_mep_min_blocks_refused ·
                              handoff_ssh_shape
                            batch phase 3a — campaign pools on hpc-bridge's own SSH endpoint (scripted, `default`; red on
-                           main until open_campaign lands; kept out of the sweep until their live proof):
+                           main until open_campaign lands; proven live 2026-12-01, in batch_cells):
                              campaign_pool_scale_out · campaign_abort_with_backlog · campaign_scoped_abort ·
                              campaign_no_block_before_admission · campaign_stale_template_refused
                            network topology (scripted, once per HPCB_FAKE_TOPOLOGY — "Network topologies" below; red on
