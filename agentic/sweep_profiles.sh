@@ -217,9 +217,9 @@ cells_for() {  # cells_for <operator> <scenario list> -> the cells that operator
   else echo "$2"; fi
 }
 
-batch_cells() {  # batch_cells <profile>: the batch phases' scripted cells (1, 2a, 2b), once per sweep with no model
+batch_cells() {  # batch_cells <profile>: the batch phases' scripted cells (1, 2a, 2b, 3a), once per sweep with no model
   case "$1" in
-    default) echo "batch_crosses_walltime batch_restart_resume batch_two_servers_one_ledger batch_block_reaped_midrun batch_big_output batch_abort_midrun job_array_terms envelope_new_session_reasks envelope_ceiling_sums envelope_bypass_counted meter_missing_from_sacct_full_walltime envelope_leftover_held envelope_stop_races_submit hand_sbatch_adopted handoff_ssh_shape" ;;
+    default) echo "batch_crosses_walltime batch_restart_resume batch_two_servers_one_ledger batch_block_reaped_midrun batch_big_output batch_abort_midrun job_array_terms envelope_new_session_reasks envelope_ceiling_sums envelope_bypass_counted meter_missing_from_sacct_full_walltime envelope_leftover_held envelope_stop_races_submit hand_sbatch_adopted handoff_ssh_shape campaign_pool_scale_out campaign_abort_with_backlog campaign_scoped_abort campaign_no_block_before_admission campaign_stale_template_refused" ;;
     site)    echo "site_backstop_grptresmins" ;;
     pbs)     echo "hand_submit_gated_adopted" ;;
     mep)     echo "mep_batch_fanout" ;;

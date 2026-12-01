@@ -37,5 +37,7 @@
 > [!warning] Only the lease holder admits or collects
 > Two servers on one task group swallow each other's results (S1), and two admitters double the window. Every admission goes through `reserve`, which re-checks the lease inside its transaction; a server that loses the lease drops the batch from its process and only reads it.
 
+**Campaigns (batch phase 3a, [[pool]]).** Table `campaign` (its envelope and reservation, the block request `token`, the wire config and its hash, the pool's numbers and terms, state and reason, deadline, the owner and session, the user endpoint seen, the blocks seen, the rows' walls); `batch.campaign_id` (in the same insert); `task.chunk` (a chunk's rows share a task id); `envelope.max_concurrent_blocks`. `reserve_chunk` is a campaign's admission point (BEGIN IMMEDIATE: open, its envelope open, this session's, not retired, a free slot of its window — distinct chunks holding); `unsend` gives a never-started row its attempt back. `reserve_job(blocks=, limit_blocks=)` checks, in its own transaction, that the live campaign reservations' `job.blocks` plus this one's stay within `min(envelope.max_concurrent_blocks, limit_blocks)` (`EnvelopeLimit`). `campaign.abort_at` and `campaign.last_send_at` feed the abort's grace (fix round 1). An earlier ledger gains all of it on open (`tests/pool_fixtures/ledger-0.1.27.sql`).
+
 ## See also
 [[envs]] · [[batch]] · [[state]] · [[Batch and swarm execution]] · [[Batch spikes 2026-10-30]]

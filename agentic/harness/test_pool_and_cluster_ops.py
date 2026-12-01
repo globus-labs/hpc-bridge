@@ -676,3 +676,28 @@ def test_a_stop_line_reads_as_stopped_only_where_gce_stop_succeeded():
     assert stop_outcome("HPCB_STOP login02 rc=1 no daemon.pid\n")[0] == "rc=1"
     assert stop_outcome("ssh: connect to host login01 port 22: Connection refused") == (
         "missing", "ssh: connect to host login01 port 22: Connection refused")
+
+
+def test_the_teardown_cancel_takes_every_user_endpoint_of_the_run_and_no_other(tmp_path):
+    """Every block a run's endpoint started lives under a user endpoint directory of it, `uep.<eid>.<id>` — the session's
+    block and each campaign pool's alike (a pool is its own user endpoint) — so the `uep.<eid>` marker takes them all;
+    another endpoint's block stays. (campaign_scoped_abort, live 2026-12-01: job 7 was the session's block, left RUNNING
+    because the script aborted before its stop; the world check reads the queue BEFORE the teardown.)"""
+    import subprocess
+
+    home = "/home/u/.globus_compute"
+    other = "11111111-2222-4333-8444-555555555555"
+    rows = [("7", f"{home}/uep.{EID}.9ee89019-0463-d4f4-1e51-91f2a89a5bcc/submit_scripts/b-0.stdout"),   # session
+            ("8", f"{home}/uep.{EID}.49f5c729-ff27-9f7f-3455-e20e9da2b791/submit_scripts/b-0.stdout"),   # a pool
+            ("9", f"{home}/uep.{other}.0a0b0c0d-0000-4000-8000-000000000001/submit_scripts/b-0.stdout")]  # not ours
+    bin_ = tmp_path / "bin"
+    bin_.mkdir()
+    (bin_ / "squeue").write_text("#!/bin/sh\n" + "".join(f"printf '%-24s%s\\n' {j} {p}\n" for j, p in rows))
+    (bin_ / "scancel").write_text(f"#!/bin/sh\necho \"$@\" >> {tmp_path}/cancelled\n")
+    for f in ("squeue", "scancel"):
+        (bin_ / f).chmod(0o755)
+    env = {"PATH": f"{bin_}:/usr/bin:/bin", "HOME": str(tmp_path)}
+    out = subprocess.run(["bash", "-c", scoped_cancel_cmd("slurm", [EID])], env=env, capture_output=True, text=True,
+                         timeout=30).stdout
+    assert out.strip() == "cancelled: 7 8", out
+    assert (tmp_path / "cancelled").read_text().split() == ["7", "8"]

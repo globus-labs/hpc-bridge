@@ -1,0 +1,52 @@
+{% if compute | default(true) %}
+# hpc-bridge block request {{ hpcb_block | default(0) | int }}
+idle_heartbeats_soft: 20
+endpoint_setup: "true hpcb_block={{ hpcb_block | default(0) | int }}"
+{% endif %}
+engine:
+  type: GlobusComputeEngine
+  run_in_sandbox: true
+  max_workers_per_node: {{ max_workers_per_node | default(2) }}
+  address:
+    type: address_by_interface
+    ifname: {{ interface | default("eth0") }}
+{% if available_accelerators is defined and available_accelerators %}
+{% if available_accelerators is iterable and available_accelerators is not string %}
+  available_accelerators: [{{ available_accelerators | join(', ') }}]
+{% else %}
+  available_accelerators: {{ available_accelerators }}
+{% endif %}
+{% endif %}
+  job_status_kwargs:
+    max_idletime: 600.0
+    strategy_period: 5
+  provider:
+    type: {{ provider_type | default('SlurmProvider') }}
+{% if compute | default(true) %}
+    partition: {{ partition | default("main") }}
+    account: {{ account | default("") }}
+    walltime: {{ walltime | default("00:30:00") }}
+    nodes_per_block: {{ nodes_per_block | default(1) }}
+{% if cores_per_node is defined and cores_per_node %}
+    cores_per_node: {{ cores_per_node }}
+{% endif %}
+{% if mem_per_node is defined and mem_per_node %}
+    mem_per_node: {{ mem_per_node }}
+{% endif %}
+    worker_init: {{ worker_init | default("\"true\"") }}
+    launcher:
+      type: {{ 'SimpleLauncher' if (nodes_per_block | default(1) | int) > 1 else 'SrunLauncher' }}
+    init_blocks: {{ init_blocks | default(0) }}
+    min_blocks: 0
+    max_blocks: {{ max_blocks | default(1) }}
+{% if exclusive is defined and exclusive is not none %}
+    exclusive: {{ 'true' if exclusive else 'false' }}
+{% endif %}
+{% if scheduler_options is defined and scheduler_options %}
+    scheduler_options: {{ scheduler_options }}
+{% endif %}
+{% else %}
+    init_blocks: 1
+    min_blocks: 0
+    max_blocks: {{ max_blocks | default(1) }}
+{% endif %}

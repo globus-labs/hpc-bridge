@@ -300,7 +300,7 @@ class JobInfo(BaseModel):
 
     job_id: str
     native_id: str | None = None
-    source: Literal["submit_job", "adopt", "pool_block"] = "submit_job"
+    source: Literal["submit_job", "adopt", "pool_block", "campaign"] = "submit_job"
     state: str = "RESERVED"
     exit_code: int | None = None
     reason: str | None = None
@@ -404,6 +404,9 @@ class EnvelopeRequest(BaseModel):
     partitions: list[str] | None = None
     at_deadline: Literal["drain", "abort"] = "drain"
     site_backstop: str | None = None
+    # batch phase 3a: the most blocks the campaign pools of this envelope may hold at once (the sum of their
+    # max_blocks)
+    max_concurrent_blocks: int | None = None
 
 
 JobPhase = Literal["needs_confirmation", "needs_account", "refused", "busy", "queued", "running", "done", "failed",
@@ -684,7 +687,7 @@ class LedgerEntry(BaseModel):
     (its server gone, its block's config retired, its last reading old) — status(id) or cancel(id) acts on it."""
 
     id: str
-    kind: Literal["batch", "job", "envelope"]
+    kind: Literal["batch", "job", "envelope", "campaign"]
     facility: str | None = None
     state: str
     active: bool
@@ -714,7 +717,7 @@ class BatchStatus(BaseModel):
     `envelope`; phase open | exhausted | draining | closed). With no id it lists the ledger (`kind` list, phase listed:
     `entries`, `total`, `next_offset`)."""
 
-    kind: Literal["batch", "job", "envelope", "list"] = "batch"
+    kind: Literal["batch", "job", "envelope", "list", "campaign"] = "batch"
     batch_id: str | None = None
     phase: BatchPhase
     tasks: int = 0
@@ -748,6 +751,8 @@ class BatchStatus(BaseModel):
     # a pending env whose build failed since the last answer, on the answer that first reports it (as
     # ensure_endpoint_up's): a batch with no env of its own runs in the session's unchanged one
     env_failed: EnvInfo | None = None
+    # batch phase 3a: a `camp-…` id's campaign (kind "campaign")
+    campaign: CampaignInfo | None = None
 
 
 class BlockLeft(BaseModel):
@@ -769,6 +774,111 @@ class CancelResult(BaseModel):
     in_flight: int = 0
     blocks_left: list[BlockLeft] = Field(default_factory=list)
     notice: str | None = None
+
+
+# ---- batch phase 3a: campaign pools (vault `Planned/Batch and swarm execution.md` §7, §10 "Phase 3") -----------------
+
+class CampaignPool(BaseModel):
+    """open_campaign's `pool`: what each block of the campaign's own pool is, and how many at once. `max_blocks`,
+    `walltime` (HH:MM:SS, per block) and `task_walltime_s` (the most seconds one row of any batch of the campaign may
+    run; it fixes the pool's drain period) are required. The size words are ensure_endpoint_up's (`cores`,
+    `memory_gb`, `gpus` per block; `whole_node`; `nodes` 1 only). `workers_per_node`: default one per GPU, else one
+    per core of the block. `max_idletime`: seconds an idle block is kept (default 120; never below a queue's minimum
+    charge). Any other key is refused by name."""
+
+    model_config = ConfigDict(extra="allow")
+
+    max_blocks: int | None = None
+    walltime: str | None = None
+    task_walltime_s: float | None = None
+    partition: str | None = None
+    account: str | None = None
+    nodes: int | None = None
+    cores: int | None = None
+    memory_gb: float | None = None
+    gpus: int | None = None
+    whole_node: bool | None = None
+    workers_per_node: int | None = None
+    max_idletime: float | None = None
+
+
+class CampaignTerms(BaseModel):
+    """What a campaign's pool may start and bill: the spend question's terms, and the receipt of the yes.
+    `worst_case` = max_blocks × rate × (hours to the deadline × max(1, min_charge ÷ min(idle, walltime)) +
+    max(walltime, min_charge)): blocks back to back until the deadline, each charged at least the queue's minimum,
+    plus one started just before it. `binds`: what the envelope can and cannot bind."""
+
+    facility: str | None = None
+    scheduler: str = "slurm"
+    account: str | None = None
+    partition: str | None = None
+    nodes_per_block: int = 1
+    max_blocks: int
+    init_blocks: int = 0
+    min_blocks: int = 0
+    cores_per_node: int | None = None
+    memory_gb: float | None = None
+    gpus_per_node: int | None = None
+    workers_per_node: int | None = None
+    walltime: str
+    task_walltime_s: float
+    drain_period_s: int
+    max_idletime_s: float
+    rate: float
+    unit: str = "billing units"
+    min_charge_h: float | None = None
+    worst_case: float
+    basis: str
+    deadline: str
+    binds: str
+    site_backstop: str = "none"
+
+
+class CampaignInfo(BaseModel):
+    """A campaign: its own pool on its own user endpoint. `state`: open (admitting) | paused (admitting nothing until
+    open_campaign(campaign_id=…, confirm_spend=True); `reason` says why: a drain, a restart, another session, the
+    deadline, a stop that kept it) | aborting (ending its user endpoint and blocks) | closed. `user_endpoint_config`:
+    the pool's config as sent, fixed at the open. `token`: its block request, which names its user endpoint in that
+    endpoint's own log. `window`: tasks out at once (max_blocks × nodes × workers; one per block until a block reports
+    its workers); `chunk`: rows per task now."""
+
+    campaign_id: str
+    state: Literal["open", "paused", "aborting", "closed"]
+    reason: str | None = None
+    user_endpoint_config: dict[str, Any] = Field(default_factory=dict)
+    token: int
+    uep_id_seen: str | None = None
+    window: int = 1
+    workers_per_block: int | None = None
+    chunk: int = 1
+    batch_ids: list[str] = Field(default_factory=list)
+    blocks_seen: list[str] = Field(default_factory=list)
+    counts: dict[str, int] = Field(default_factory=dict)
+    deadline: str | None = None
+    drain_period_s: int = 0
+    max_idletime_s: float = 0.0
+    envelope_id: str | None = None
+
+
+CampaignPhase = Literal["needs_confirmation", "needs_account", "refused", "open"]
+
+
+class CampaignResult(BaseModel):
+    """open_campaign's answer. phase: needs_confirmation (nothing opened or started: `terms`, and the `envelope` it
+    would open or use; `reason` envelope_needed | envelope_exhausted | envelope_new_session | restart) |
+    needs_account | refused (`reason`: stale_template, mep, no_facility, invalid, unbounded, envelope_limit,
+    envelope_ceiling, closed) | open (`campaign`: opened — or resumed — with NO block started: its pool's first block
+    starts with the first row admitted)."""
+
+    phase: CampaignPhase
+    reason: str | None = None
+    campaign: CampaignInfo | None = None
+    terms: CampaignTerms | None = None
+    envelope: EnvelopeInfo | None = None
+    notice: str | None = None
+
+
+BatchStatus.model_rebuild()   # its `campaign` is defined above it
 
 
 class LoginShellResult(BaseModel):

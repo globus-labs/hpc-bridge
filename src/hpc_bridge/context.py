@@ -627,6 +627,11 @@ class AppCtx:
     # also on disk, so a restart does too); and the published template each endpoint served this session (read once).
     handoffs: dict[str, Any] = field(default_factory=dict)
     handoff_meta: dict[str, dict] = field(default_factory=dict)
+    # Batch phase 3a (hpc_bridge.pool): this process's live part of each campaign it admits for (by id) — its pool's
+    # runner and the chunks it has out; the campaign itself is the ledger's — and the proposals this session made and
+    # the user has not said yes to yet (the pool's key -> the cap shown and its deadline), as `jobs_proposals`.
+    campaigns: dict[str, Any] = field(default_factory=dict)
+    campaign_proposals: dict[tuple, dict] = field(default_factory=dict)
     # Billed blocks EARLIER server processes of this hpc-bridge left (hpc_bridge.earlier): what this process last read
     # of them per endpoint, from the ledger's `block` records checked against the scheduler — to name them (connect, the
     # spend question), reuse one on the same terms, and never add a second block unasked. `earlier_told`: the blocks a

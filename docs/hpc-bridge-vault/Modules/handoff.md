@@ -112,5 +112,7 @@ From a shell, the same values go through `printf 'export %s=%q\n' "$k" "$v"`.
 
 `tests/test_handoff_phase2b.py::test_a_consumers_environment_is_built_from_record_fields_and_written_safely` builds this mapping from a real record, writes the file both ways, sources it and reads the config back.
 
+**Since batch phase 3a:** the template reader (`_VALUE`) takes `| float` as it takes `| int`: hpc-bridge's own template renders `max_idletime | default(…) | float` now.
+
 ## See also
 [[Batch and swarm execution]] · [[The MCP tools]] · [[facility-mep]] · [[scheduler_ops]] · [[runner]] · [[envs]]

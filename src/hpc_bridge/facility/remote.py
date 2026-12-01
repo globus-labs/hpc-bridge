@@ -1319,6 +1319,9 @@ engine:
   type: GlobusComputeEngine
   run_in_sandbox: true
   max_workers_per_node: {{ max_workers_per_node | default(@@MAXW@@) }}
+{% if drain_period is defined and drain_period %}
+  drain_period: {{ drain_period | int }}
+{% endif %}
   address:
     type: address_by_interface
     ifname: {{ interface | default(@@IFACE@@) }}
@@ -1330,7 +1333,7 @@ engine:
 {% endif %}
 {% endif %}
   job_status_kwargs:
-    max_idletime: @@IDLE@@
+    max_idletime: {{ max_idletime | default(@@IDLE@@) | float }}
     strategy_period: 5
   provider:
     type: {{ provider_type | default('SlurmProvider') }}
@@ -1378,6 +1381,9 @@ engine:
   type: GlobusComputeEngine
   run_in_sandbox: true
   max_workers_per_node: {{ max_workers_per_node | default(@@MAXW@@) }}
+{% if drain_period is defined and drain_period %}
+  drain_period: {{ drain_period | int }}
+{% endif %}
   address:
     type: address_by_interface
     ifname: {{ interface | default(@@IFACE@@) }}
@@ -1389,7 +1395,7 @@ engine:
 {% endif %}
 {% endif %}
   job_status_kwargs:
-    max_idletime: @@IDLE@@
+    max_idletime: {{ max_idletime | default(@@IDLE@@) | float }}
     strategy_period: 5
   provider:
     type: {{ provider_type | default('PBSProProvider') }}
@@ -1476,6 +1482,22 @@ def takes_resources(template: object) -> bool:
     configured before it asks for whole nodes (or the registry's `exclusive`) and launches a worker on every node of a
     multi-node block, whatever the config carries — so a request there is refused, never silently dropped."""
     return _RESOURCES_LINE.search(str(template or "")) is not None
+
+
+# Batch phase 3a: the lines a campaign pool needs rendered (both templates, 2026-12-01) — the engine's `drain_period`
+# (parsl's manager stops taking tasks that many seconds after it starts, so every task it takes has the block's room
+# for its whole bound: hpc_bridge.pool.drain_period_s) and the job-status `max_idletime` (the pool's own idle release,
+# 120 s on SSH, raised to a queue's minimum charge). An endpoint configured before renders neither: its blocks would
+# drain never and idle-release at the endpoint's own window, so a campaign there is refused (`stale_template`).
+_DRAIN_LINE = re.compile(r"^\s*drain_period: \{\{ drain_period \| int \}\}\s*$", re.M)
+_IDLE_RENDERED_LINE = re.compile(r"^\s*max_idletime: \{\{ max_idletime \| default\(", re.M)
+
+
+def takes_pools(template: object) -> bool:
+    """Whether an endpoint's published UEP template renders what a campaign pool needs (this plugin's, batch phase
+    3a): its `drain_period` and its own `max_idletime`."""
+    text = str(template or "")
+    return _DRAIN_LINE.search(text) is not None and _IDLE_RENDERED_LINE.search(text) is not None
 
 
 def takes_select_options(template: object) -> bool:
@@ -1581,6 +1603,9 @@ class SlurmFacility:
         # until known. Only True gets the default slice of a per-core partition (hpc_bridge.resources); a request on an
         # endpoint whose template does not take it is refused (teardown and connect again to configure it).
         self.takes_resources: bool | None = None
+        # Whether it renders what a campaign pool needs (`takes_pools`, batch phase 3a: drain_period, max_idletime);
+        # None until known. A campaign on an endpoint whose template does not is refused (`stale_template`).
+        self.takes_pools: bool | None = None
 
     @property
     def scratch_root(self) -> str | None:
@@ -1612,6 +1637,7 @@ class SlurmFacility:
         self.select_note = ""
         self.logs_block_requests, self.compute_init_blocks = False, None
         self.takes_resources = None
+        self.takes_pools = None
         try:
             md = await endpoint_metadata(self._client_factory, endpoint_id)
         except Exception:  # noqa: BLE001 - metadata is a courtesy: the profile's worker_init is the fallback; retried
@@ -1630,6 +1656,7 @@ class SlurmFacility:
         # only a template READ says what it renders (metadata without one: not known, as for select_note)
         if isinstance(tmpl, str) and tmpl.strip():
             self.takes_resources = takes_resources(tmpl)
+            self.takes_pools = takes_pools(tmpl)
         self.compute_init_blocks = compute_init_blocks(md.get("user_config_template"))
         own = configured_worker_init(md.get("user_config_template"), prefer=self.profile.worker_init)
         if own is None:
@@ -2048,6 +2075,7 @@ class SlurmFacility:
         self._adopted, self.endpoint_worker_init, self.worker_init_note, self.fresh_ueps = None, None, "", False
         self.logs_block_requests, self.compute_init_blocks, self.select_note = False, None, ""
         self.takes_resources = None
+        self.takes_pools = None
         eid, host, addr = await self.cli.start(name)
         # WE just wrote this endpoint's template and started it, so its own worker_init is this profile's. Do not read
         # it back: on a restart under the same id `start` returns at once and the daemon re-registers seconds later, so
@@ -2058,6 +2086,7 @@ class SlurmFacility:
         self.logs_block_requests = True  # …and it names each block request in its compute user endpoint's log
         self.compute_init_blocks = compute_init_blocks(uep)  # …and starts this many blocks per new life
         self.takes_resources = takes_resources(uep)  # …and renders a block's size (hpc_bridge.resources)
+        self.takes_pools = takes_pools(uep)  # …and what a campaign pool needs (hpc_bridge.pool)
         # the node's FQDN, else the address this connection reached — each only if the client reaches it on the
         # alias's own path (its port; never an address through a proxy) — else the alias
         target = getattr(self.cli, "target", None)

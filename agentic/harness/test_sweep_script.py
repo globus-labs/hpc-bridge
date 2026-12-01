@@ -13,7 +13,10 @@ BATCH_DEFAULT = ["batch_crosses_walltime", "batch_restart_resume", "batch_two_se
                  # batch phase 2a's scripted cells and 2b's SSH handoff, after their live proofs (2026-11-02)
                  "job_array_terms", "envelope_new_session_reasks", "envelope_ceiling_sums", "envelope_bypass_counted",
                  "meter_missing_from_sacct_full_walltime", "envelope_leftover_held", "envelope_stop_races_submit",
-                 "hand_sbatch_adopted", "handoff_ssh_shape"]
+                 "hand_sbatch_adopted", "handoff_ssh_shape",
+                 # batch phase 3a's campaign cells, after their live proof (2026-12-01)
+                 "campaign_pool_scale_out", "campaign_abort_with_backlog", "campaign_scoped_abort",
+                 "campaign_no_block_before_admission", "campaign_stale_template_refused"]
 BATCH_SITE, BATCH_PBS = ["site_backstop_grptresmins"], ["hand_submit_gated_adopted"]
 BATCH_PBS_MEP = ["handoff_polaris_shape", "handoff_mep_min_blocks_refused"]
 # the `topology` sweep profile: (network topology, the cluster profile it boots), in the sweep's order — one boot and one
