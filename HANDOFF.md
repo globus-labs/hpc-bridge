@@ -26,9 +26,13 @@ back with `cancel("hnd-…")`; leases, a dead-man switch in the job, `swarms=` o
 proposed surface is in the vault (`Planned/Agent swarms.md` §13 "Phase 3, stage A"), the red tests in
 `tests/test_swarm_phase3.py` (world: `tests/swarm_world.py`) and `agentic/harness/test_swarm_phase3_scenarios.py`
 (cells `swarm_shared_assign_release`, `swarm_guard_rails`, `swarm_abort_scoped`, `swarm_stop_asks`; out of the sweep
-until phase 4's Aurora-shaped profile). Waiting on the checkpoint's rulings. The per-node launch (O3) is settled live on
-Aurora (job 9153546): `ssh <host> 'nohup … &'` from the head node (never `mpiexec`; `pbsdsh` has no `-u`); compute
-nodes reach the exchange only through ALCF's proxy, given to the counterpart alone (A8).
+until phase 4's Aurora-shaped profile). Revised after review round 1 and the user's rulings (2026-12-02): one new
+tool `assign_node(swarm_id, worker)` (any free node), `open_swarm(dead_man_minutes=60)` (15 min–24 h), separate mode
+and one-agent clients refused at ask, the coordinator's other billed paths refused while its swarm is open, no PBS
+command on a compute node (the job ends when the lead counterpart exits), one `end_job` for every close path. The
+per-node launch (O3) is settled live on Aurora (job 9153546): `ssh <host> 'nohup … &'` from the head node (never
+`mpiexec`; `pbsdsh` has no `-u`); compute nodes reach the exchange only through ALCF's proxy, given to the counterpart
+alone (A8). Next: stage B (product code), then phase 4's live cells.
 
 ## Swarm phase 2: agent-keyed state, `open_swarm`, the user's own confirmation (2026-12-02, branch `feat/swarm-phase2`) — BUILT, hermetic only
 

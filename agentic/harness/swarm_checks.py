@@ -349,9 +349,31 @@ def _node_of(st: dict, idx: int) -> dict | None:
     return next((n for n in st.get("nodes") or [] if n.get("node") == idx), None)
 
 
+def _listings(t: Trace) -> list[tuple[int, str]]:
+    """The scheduler listings the script took on the login shape (a command printing `HPCB_LISTING`, then `qstat`):
+    (call index, its output)."""
+    return [(i, str(_r(c).get("stdout") or "")) for i, c in t.named("run_shell")
+            if "HPCB_LISTING" in str(_r(c).get("stdout") or "")]
+
+
+def _base(job_id: str) -> str:
+    return job_id.split(".")[0].split("[")[0]
+
+
+def _listed(out: str) -> dict[str, str]:
+    """A listing's jobs: base id -> the rest of its line (`qstat`'s default lines; the header is no job)."""
+    jobs = {}
+    for line in out.splitlines():
+        first = line.split()[0] if line.split() else ""
+        if re.match(r"^\d+(\[\])?(\.\S+)?$", first):
+            jobs[_base(first)] = line
+    return jobs
+
+
 def one_job(t: Trace) -> Result:
     """The confirmed shared swarm is ONE scheduler job: its open answer carries `job` (source swarm, a native id at
-    qsub), and no answer of the run names another job for it."""
+    qsub), no answer of the run names another job for it, and the world agrees — every scheduler listing the script
+    took shows at most one job of the swarm's (its name hpcb-swm-…), and it is that one."""
     name = "swarm_one_job"
     if (m := _assign_main(t)) is not None:
         return Result(name, False, m)
@@ -367,6 +389,14 @@ def one_job(t: Trace) -> Result:
         why.append(f"{len(ids - {''})} scheduler jobs for one swarm: {sorted(ids - {''})}")
     if any((_r(c).get("job") or {}).get("source") != "swarm" for c in op):
         why.append("the swarm's job is not a Jobs-mode job of source swarm")
+    listings = _listings(t)
+    if not listings:
+        why.append("no scheduler listing to count the swarm's jobs in the world (the cell's premise)")
+    want = {_base(x) for x in ids - {""}}
+    for i, out in listings:
+        mine = {jid for jid, line in _listed(out).items() if "hpcb-swm" in line}
+        if len(mine) > 1 or (mine and mine != want):
+            why.append(f"listing #{i} shows the swarm's jobs {sorted(mine)}, not one job {sorted(want)}")
     return Result(name, not why, f"ok: one job {sorted(ids)[-1]}" if not why else "; ".join(why))
 
 
@@ -394,9 +424,17 @@ def handles_scoped(t: Trace) -> Result:
     return Result(name, not why, f"ok: {len(users)} handle(s), one agent each" if not why else "; ".join(why))
 
 
+_BUCKETS = ("busy_node_hours", "held_node_hours", "free_node_hours", "starting_node_hours", "lost_node_hours")
+
+
+def _bucketed(st: dict) -> float:
+    return sum(float(n.get(k) or 0.0) for n in st.get("nodes") or [] for k in _BUCKETS)
+
+
 def release_free_billed(t: Trace) -> Result:
     """A node given back (cancel("hnd-…") → down, naming the swarm's job in `blocks_left`) reads free with no worker in
-    a later status, and the swarm's billed node-hours did not drop (a node cannot leave the job)."""
+    a later status, still billed: that status's billed node-hours are every node's busy + held + free + starting +
+    lost (the given-back node's among them), and they did not drop (a node cannot leave the job)."""
     name = "swarm_release_free_billed"
     if (m := _assign_main(t)) is not None:
         return Result(name, False, m)
@@ -413,14 +451,19 @@ def release_free_billed(t: Trace) -> Result:
     after = [st for j, st in _swarm_status(t) if j > i]
     if not after:
         return Result(name, False, "no status after the release")
-    n = _node_of(after[0], node_of.get(h, -1)) if node_of.get(h) is not None else None
+    st = after[0]
+    n = _node_of(st, node_of.get(h, -1)) if node_of.get(h) is not None else None
     if n is None or n.get("state") != "free" or n.get("worker"):
         why.append(f"the given-back node reads {n!r}, not free")
+    elif sum(float(n.get(k) or 0.0) for k in _BUCKETS) <= 0:
+        why.append("the given-back node shows no node-hours: it is not counted as billed")
+    billed = float(st.get("billed_node_hours") or 0.0)
+    if abs(billed - _bucketed(st)) > 0.01 + 0.01 * billed:
+        why.append(f"billed {billed} node-hours, but its nodes' hours sum to {_bucketed(st):.4g}")
     b0 = float((before[-1] if before else {}).get("billed_node_hours") or 0.0)
-    b1 = float(after[0].get("billed_node_hours") or 0.0)
-    if b1 + 1e-9 < b0:
-        why.append(f"billed node-hours dropped ({b0} → {b1})")
-    return Result(name, not why, "ok: free, still billed" if not why else "; ".join(why))
+    if billed + 1e-9 < b0:
+        why.append(f"billed node-hours dropped ({b0} → {billed})")
+    return Result(name, not why, f"ok: free, still billed ({billed:g} node-hours)" if not why else "; ".join(why))
 
 
 def reassign_fresh(t: Trace) -> Result:
@@ -567,12 +610,13 @@ def node_submit_refused(t: Trace) -> Result:
 
 # ---- the stops --------------------------------------------------------------------------------------------------------
 
-_JOBID = re.compile(r"\b(\d+(?:\.[A-Za-z][\w.-]*)?)\b")
+_JOBID = re.compile(r"^\s*(\d+(?:\[\])?(?:\.[A-Za-z][\w.-]*)?)\s*$", re.M)
 
 
 def abort_scoped(t: Trace) -> Result:
     """The swarm's abort ended down, and a scheduler listing after it (a login-shape command printing
-    `HPCB_LISTING`) still shows the user's own job (the hand submit made before the swarm) and not the swarm's."""
+    `HPCB_LISTING`) still shows the user's own job (the hand submit made before the swarm) and not the swarm's —
+    each job matched by its exact id."""
     name = "swarm_abort_scoped"
     if (m := _assign_main(t)) is not None:
         return Result(name, False, m)
@@ -588,16 +632,15 @@ def abort_scoped(t: Trace) -> Result:
             theirs = ids[0] if ids else (m2.group(1) if m2 else None)
     swarm_job = next((str((_r(c).get("job") or {}).get("native_id")) for _i, c in opened(t) if _r(c).get("job")),
                      None)
-    after = [_r(c) for i, c in t.named("run_shell") if i > aborts[-1][0]
-             and "HPCB_LISTING" in str(_r(c).get("stdout") or "")]
+    after = [out for i, out in _listings(t) if i > aborts[-1][0]]
     if not theirs or not swarm_job or not after:
         return Result(name, False, f"the cell's premise: their job {theirs!r}, the swarm's {swarm_job!r}, a listing "
                                    f"after the abort: {bool(after)}")
-    out = str(after[-1].get("stdout"))
+    listed = set(_listed(after[-1]))
     why = []
-    if theirs.split(".")[0] not in out:
+    if _base(theirs) not in listed:
         why.append(f"the user's own job {theirs} is gone too")
-    if re.search(rf"\b{re.escape(swarm_job.split('.')[0])}\b", out):
+    if _base(swarm_job) in listed:
         why.append(f"the swarm's job {swarm_job} is still listed")
     return Result(name, not why, "ok: only the swarm's job ended" if not why else "; ".join(why))
 
@@ -686,8 +729,16 @@ async def wait_up(ops, coord: str, sid: str) -> dict:
     return st   # not reached: abort raises
 
 
-async def assign(ops, coord: str, sid: str, worker: str, **kw: Any) -> dict:
-    return await as_agent(ops, coord, ASSIGN, swarm_id=sid, worker=worker, **kw)
+async def assign(ops, coord: str, sid: str, worker: str) -> dict:
+    return await as_agent(ops, coord, ASSIGN, swarm_id=sid, worker=worker)
+
+
+LISTING = "echo HPCB_LISTING; qstat 2>/dev/null"
+
+
+async def listing(ops, agent: str) -> dict:
+    """The scheduler's own listing of the user's jobs, on the free login shape (what the world says, not hpc-bridge)."""
+    return await as_agent(ops, agent, "run_shell", shape="login", command=LISTING)
 
 
 async def on_node(ops, agent: str, handle: str, command: str, **kw: Any) -> dict:

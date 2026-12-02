@@ -4,13 +4,19 @@ What it is: a facility whose login shape is this machine's bash with a fake PBS 
 Aurora in small: whole-node queues billed per node-hour, one with a minimum charge — plus three stand-ins for what a
 laptop cannot reach:
 - `FakeExchange`: the Academy exchange. It hosts REAL counterparts (`hpc_bridge.counterpart.Node`, the shipped file's
-  own core) in this process and routes the core's bounded calls to them; their pushed events land in our mailbox. A
-  counterpart in `dead` never answers (a call to it times out).
+  own core) in this process and routes the core's bounded calls to them; each counterpart's events land in the mailbox
+  its job script named (one per swarm: `new_mailbox()`), and only `drain(mailbox)` takes them out. A counterpart in
+  `dead` never answers: a call to it waits out its timeout, then raises TimeoutError. One in `lose_answer` runs the
+  call and the answer is lost on the way back (the same wait, then TimeoutError), once.
 - the job's start (`FakeExchange.start`): what PBS does when the swarm's job runs — the fake scheduler marks it running
-  and the FROZEN job.sh hpc-bridge submitted runs under bash, with a nodefile, `$PBS_JOBID` and stub launchers
-  (`ssh`, `srun`, `pbsdsh`; an `mpiexec` that fails) on PATH. Each counterpart it starts is the venv's stub `python` (laid down by the stub
-  `uv`), which records its argv; each recorded argv becomes a `Node` (`counterpart.parse_args`). So the job script's
-  launch is exercised for real every time a job starts.
+  (its `stime` the world's clock) and the FROZEN job.sh hpc-bridge submitted runs under bash, with a nodefile,
+  `$PBS_JOBID` and the stub launchers on PATH. The stub `ssh` is faithful where it matters on Aurora: the remote
+  command runs under `env -i` (a login's environment, none of the job's: no `$PBS_JOBID`), in the home directory, and
+  ssh returns only once the remote stdout and stderr close. Each counterpart is the venv's stub `python` (laid down by
+  the stub `uv`), which records its host and argv in `~/counterparts.started` and, unless it is the lead, lingers like a
+  daemon. So a launch line that single-quotes `$PBS_JOBID`, uses a path relative to the job directory, or leaves the
+  counterpart's stdio on the ssh fails here as it would on Aurora. Each recorded argv becomes a `Node`
+  (`counterpart.parse_args`, plus counterpart.json's `proxy`).
 - a fake clock (`FakeClock`), shared by the counterparts and the core (`swarm_nodes._now`, patched by the tests).
 
 The login runner also runs a Python function task (`submit_function`), as a Globus Compute task would on the login
@@ -19,12 +25,14 @@ SSH or a real scheduler.
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import shlex
 import shutil
 import subprocess
 import time
+import uuid
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -44,6 +52,8 @@ CAPACITY = PartitionShape(name="capacity", kind="whole_node", cores=4, memory_gb
 MINQ = PartitionShape(name="minq", kind="whole_node", cores=4, memory_gb=16.0, billing={"cpu": 0.25},
                       min_charge_h=2.0)
 HOSTS = ("x4102c0s0b0n0", "x4102c0s1b0n0", "x4102c0s2b0n0", "x4102c0s3b0n0")
+LINGER_S = 8          # how long a non-lead stub counterpart stays up (a daemon would stay for the job)
+START_TIMEOUT_S = 20  # how long the job script may take to start its counterparts (3 × LINGER_S would not fit)
 
 
 class FakeClock:
@@ -111,43 +121,39 @@ class LoginRunner(_FakeRunner):
 # ---- the stub commands on the facility's PATH ------------------------------------------------------------------------
 
 _UV = r"""#!/bin/sh
-# a stub uv: `uv venv <dir> …` makes <dir>/bin/python a recording stub; `uv pip install …` records and succeeds
+# a stub uv: `uv venv <dir> …` makes <dir>/bin/python a stub counterpart; `uv pip install …` records and succeeds
 printf '%s\n' "uv $*" >> "$HOME/uv.calls"
 if [ "$1" = venv ]; then
   shift; d=""
   for a in "$@"; do case "$a" in -*) ;; *) [ -z "$d" ] && d="$a";; esac; done
   mkdir -p "$d/bin"
-  cat > "$d/bin/python" <<'EOF'
+  cat > "$d/bin/python" <<EOF
 #!/bin/sh
-# the venv's python, as the swarm's job starts a counterpart with it: record which node, on which host, with what
-printf '%s\t%s\n' "${HPCB_TEST_HOST:-}" "$*" >> "${HPCB_TEST_STARTED:-/dev/null}"
-exit 0
+# the venv's python, as the swarm's job starts a counterpart with it: record on which host, with what; a counterpart
+# other than the lead then stays up, as the real one does for the job's life
+printf '%s\t%s\n' "\${HPCB_TEST_HOST:-}" "\$*" >> "\$HOME/counterparts.started"
+case " \$* " in *" --lead "*) exit 0;; esac
+sleep $LINGER_S
 EOF
   chmod 755 "$d/bin/python"
 fi
 exit 0
 """
 
-_PBSDSH = r"""#!/bin/sh
-# a stub pbsdsh: `pbsdsh -n <index> -- <program> <args>` runs the program "on" the index-th host of the job's nodefile
-printf '%s\n' "pbsdsh $*" >> "$HOME/launch.calls"
-i=""; while [ $# -gt 0 ]; do case "$1" in -n) i="$2"; shift 2;; --) shift; break;; *) shift;; esac; done
-HPCB_TEST_HOST=$(awk '!seen[$0]++' "$PBS_NODEFILE" | sed -n "$((i + 1))p"); export HPCB_TEST_HOST
-exec "$@"
-"""
-
 _SSH = r"""#!/bin/sh
-# a stub ssh: `ssh [-o opt]… <host> <command…>` runs the command "on" that host (this machine, under sh). Like the
-# real one it reads its stdin to the end unless given -n (in a `while read` loop that eats the loop's input)
+# a stub ssh: `ssh [-n] [-o opt]… <host> <command…>` runs the command "on" that host as ssh does: in a login's
+# environment (env -i: none of the job's variables), in the home directory, reading stdin to the end unless given -n,
+# and returning only once the remote stdout and stderr close (so a counterpart left on them holds the job script)
 printf '%s\n' "ssh $*" >> "$HOME/launch.calls"
 case " $* " in *" -n "*) ;; *) cat > /dev/null;; esac
 while [ $# -gt 0 ]; do case "$1" in -o) shift 2;; -*) shift;; *) break;; esac; done
-HPCB_TEST_HOST="$1"; export HPCB_TEST_HOST; shift
-exec sh -c "$*"
+h="$1"; shift
+cd "$HOME" && env -i HOME="$HOME" USER="${USER:-u}" PATH=/usr/bin:/bin HPCB_TEST_HOST="$h" sh -c "$*" 2>&1 | cat
 """
 
 _SRUN = r"""#!/bin/sh
-# a stub srun: `srun … --nodelist=<host> … <program> <args>` runs the program "on" that host
+# a stub srun: `srun … --nodelist=<host> … <program> <args>` runs the program "on" that host (srun passes the job's
+# environment on, as --export=ALL does)
 printf '%s\n' "srun $*" >> "$HOME/launch.calls"
 h=""; while [ $# -gt 0 ]; do case "$1" in --nodelist=*|-w*) h="${1#*=}"; h="${h#-w}"; shift;; -*) shift;; *) break;; esac
 done
@@ -164,7 +170,8 @@ exit 99
 def _stubs(root: Path) -> Path:
     d = root / "stubs"
     d.mkdir(parents=True, exist_ok=True)
-    for name, text in (("uv", _UV), ("pbsdsh", _PBSDSH), ("ssh", _SSH), ("srun", _SRUN), ("mpiexec", _MPIEXEC)):
+    for name, text in (("uv", _UV.replace("$LINGER_S", str(LINGER_S))), ("ssh", _SSH), ("srun", _SRUN),
+                       ("mpiexec", _MPIEXEC)):
         p = d / name
         p.write_text(text)
         p.chmod(0o755)
@@ -174,23 +181,33 @@ def _stubs(root: Path) -> Path:
 # ---- the exchange --------------------------------------------------------------------------------------------------
 
 class FakeExchange:
-    """The Academy exchange, as the core uses it (hpc_bridge.exchange.Exchange): `url`, `mailbox` (our collector's id,
-    written into counterpart.json), `token()` (the bearer token the counterparts' 0600 file holds; a new one after
-    `rotate()`), `call(counterpart, action, args, timeout=…)` (bounded: a counterpart in `dead`, or none, raises
-    TimeoutError), `drain()` (the events pushed to our mailbox since the last drain). `calls` records every call."""
+    """The Academy exchange, as the core uses it (hpc_bridge.exchange.Exchange): `url`; `new_mailbox()` (a collector
+    mailbox of ours: one per swarm); `token()` (the bearer token the counterparts' 0600 file holds; a new one after
+    `rotate()`); `call(counterpart, action, args, timeout=…)` (bounded: a counterpart in `dead`, or none, answers
+    nothing — the call waits out `timeout` and raises TimeoutError; one in `lose_answer` runs the call, then the same);
+    `drain(mailbox)` (that mailbox's events since its last drain). `calls` records every call, `events` every event
+    delivered (a log: draining does not empty it)."""
 
     url = "https://exchange.example.invalid/v1"
-    mailbox = "0b7c9a52-1d3e-4f60-8a71-92b3c4d5e6f7"
 
     def __init__(self, clock: FakeClock) -> None:
         self.clock = clock
         self.nodes: dict[str, Any] = {}
+        self.boxes: dict[str, list[dict]] = {}
         self.events: list[dict] = []
         self.dead: set[str] = set()
+        self.lose_answer: set[str] = set()
         self.calls: list[tuple[str, str, dict]] = []
         self._token = "xtok-0001-not-a-real-token"
         self.n_tokens = 1
         self.started: list[list[str]] = []
+        self._sched: Any = None
+        self._reaped: set[str] = set()
+
+    def new_mailbox(self) -> str:
+        box = str(uuid.uuid4())
+        self.boxes[box] = []
+        return box
 
     def token(self) -> str:
         return self._token
@@ -203,62 +220,91 @@ class FakeExchange:
     async def call(self, counterpart: str, action: str, args: dict, *, timeout: float = 10.0) -> dict:
         self.calls.append((counterpart, action, dict(args)))
         if counterpart in self.dead or counterpart not in self.nodes:
+            await asyncio.sleep(timeout)
             raise TimeoutError(f"no answer from {counterpart} within {timeout:g} s")
-        return self.nodes[counterpart].act(action, dict(args))
+        got = self.nodes[counterpart].act(action, dict(args))
+        self._reap()
+        if counterpart in self.lose_answer:
+            self.lose_answer.discard(counterpart)
+            await asyncio.sleep(timeout)
+            raise TimeoutError(f"no answer from {counterpart} within {timeout:g} s (it ran; the answer was lost)")
+        return got
 
-    async def drain(self) -> list[dict]:
-        out, self.events = self.events, []
+    def deliver(self, mailbox: str, ev: dict) -> None:
+        """A counterpart's push: it reaches the mailbox its job named unless that counterpart is cut off (`dead`)."""
+        if ev.get("counterpart") in self.dead:
+            return
+        self.events.append(ev)
+        self.boxes.setdefault(mailbox, []).append(ev)
+
+    async def drain(self, mailbox: str) -> list[dict]:
+        out = self.boxes.get(mailbox, [])
+        self.boxes[mailbox] = []
         return out
-
-    def deliver(self, ev: dict) -> None:
-        """A counterpart's push: it reaches our mailbox unless that counterpart is cut off (`dead`)."""
-        if ev.get("counterpart") not in self.dead:
-            self.events.append(ev)
 
     def by_node(self, i: int) -> Any:
         return next(n for n in self.nodes.values() if n.node == i)
 
     def tick(self) -> None:
-        """Each counterpart's own timer runs (heartbeats, command exits, the dead-man switch)."""
+        """Each counterpart's own timer runs (heartbeats, command exits, the deadline, the dead-man switch)."""
         for n in list(self.nodes.values()):
             n.tick()
+        self._reap()
+
+    def _reap(self) -> None:
+        """A lead counterpart that stopped has exited: job.sh then exits, and PBS ends the job (COMPLETED)."""
+        for n in list(self.nodes.values()):
+            if n.lead and n.stopped and n.native not in self._reaped and self._sched is not None:
+                self._reaped.add(n.native)
+                try:
+                    if self._sched.job(n.native)["state"] in ("RUNNING", "PENDING"):
+                        self._sched.set(n.native, state="COMPLETED")
+                except KeyError:
+                    pass
 
     def start(self, w: SimpleNamespace, *, hosts: tuple[str, ...] = HOSTS, native: str | None = None,
-              timeout_s: float = 10.0) -> list[Any]:
-        """PBS runs the swarm's job: marks it running, runs its frozen job.sh under bash (the job's nodefile, its
-        $PBS_JOBID, the stub launchers), waits for one counterpart per host, and makes each a live `Node` here."""
+              skip: tuple[int, ...] = ()) -> list[Any]:
+        """PBS runs the swarm's job: marks it running (stime: the world's clock), runs its frozen job.sh under bash
+        (the job's nodefile, its $PBS_JOBID, the stub launchers), waits for one counterpart per host, and makes each a
+        live `Node` here — except the nodes in `skip`, whose counterparts never come up."""
         from hpc_bridge import counterpart
 
+        self._sched = w.sched
         job = swarm_job(w) if native is None else w.sched.job(native)
         jid = str(job["id"])
-        w.sched.set(jid, state="RUNNING", reason="")
+        w.sched.set(jid, state="RUNNING", reason="", start_time=self.clock.t)
         nodefile = w.tmp / f"nodefile.{jid}"
         nodefile.write_text("".join(f"{h}\n" for h in hosts) + f"{hosts[0]}\n")   # PBS may list a host twice
-        started = w.tmp / f"started.{jid}"
-        started.write_text("")
-        env = {**w.login.env(), "PBS_JOBID": f"{jid}.pbsserver", "PBS_NODEFILE": str(nodefile),
-               "HPCB_TEST_STARTED": str(started)}
+        started = w.home / "counterparts.started"
+        before = len(started.read_text().splitlines()) if started.exists() else 0
+        env = {**w.login.env(), "PBS_JOBID": f"{jid}.pbsserver", "PBS_NODEFILE": str(nodefile)}
         script = Path(job["script_path"])
         subprocess.run([BASH, str(script)], cwd=str(script.parent), env=env, capture_output=True, text=True,
-                       timeout=60)
-        deadline = time.time() + timeout_s
+                       timeout=START_TIMEOUT_S)
         lines: list[str] = []
-        while time.time() < deadline:
-            lines = [ln for ln in started.read_text().splitlines() if ln.strip()]
+        end = time.time() + 10
+        while time.time() < end:
+            lines = [ln for ln in started.read_text().splitlines()[before:] if ln.strip()] if started.exists() else []
             if len(lines) >= len(hosts):
                 break
             time.sleep(0.05)
+        cfg = json.loads((w.home / ".hpc-bridge" / "counterpart" / "counterpart.json").read_text())
         made = []
         for ln in lines:
             host, _, argv = ln.partition("\t")
             args = shlex.split(argv)
             self.started.append(args)
             kw = counterpart.parse_args(args[1:])      # args[0]: the shipped counterpart.py
-            node = counterpart.Node(**kw, host=host or hosts[0], clock=self.clock, push=self.deliver)
+            if kw["node"] in skip:
+                continue
+            box = kw["mailbox"]
+            node = counterpart.Node(**kw, host=host or hosts[0], clock=self.clock, proxy=cfg.get("proxy"),
+                                    push=lambda ev, box=box: self.deliver(box, ev))
             self.nodes[node.id] = node
             made.append(node)
         for node in made:
             node.announce()
+        self._reap()
         return made
 
 
@@ -271,7 +317,8 @@ def swarm_job(w: SimpleNamespace) -> dict:
 
 def pbs_world(tmp: Path, *, partitions: tuple[PartitionShape, ...] = (CAPACITY, MINQ),
               scheduler_options: str | None = None, launch: str | None = None,
-              node_proxy: str | None = None) -> SimpleNamespace:
+              node_proxy: str | None = None, exchange: FakeExchange | None = None,
+              clock: FakeClock | None = None) -> SimpleNamespace:
     """hpc-bridge's own endpoint on a PBS facility (Aurora in small): the login shape real bash, the fake PBS, the
     stubs, a FakeExchange on the app (`app.exchange`) and a FakeClock (`w.clock`). `launch` sets the facility's
     counterpart launcher (O3: "ssh", "srun"; None: the scheduler's default); `node_proxy` the entry's proxy for
@@ -294,7 +341,8 @@ def pbs_world(tmp: Path, *, partitions: tuple[PartitionShape, ...] = (CAPACITY, 
     app.machine = "aurora-small"
     app.scratch_root = str(tmp / "scratch")
     app.batch_autoloop = False
-    w = SimpleNamespace(tmp=tmp, sched=sched, home=home, app=app, stubs=_stubs(tmp), clock=FakeClock())
+    clock = clock or FakeClock()
+    w = SimpleNamespace(tmp=tmp, sched=sched, home=home, app=app, stubs=_stubs(tmp), clock=clock)
     w.login = LoginRunner(w)
     w.compute = []
 
@@ -306,29 +354,31 @@ def pbs_world(tmp: Path, *, partitions: tuple[PartitionShape, ...] = (CAPACITY, 
         return w.login
 
     app.runner_factory = factory
-    w.exchange = FakeExchange(w.clock)
+    w.exchange = exchange or FakeExchange(clock)
     app.exchange = w.exchange
     return w
 
 
-def new_server(w: SimpleNamespace) -> SimpleNamespace:
-    """Another hpc-bridge server on the same state dir and facility (a later chat, or this one restarted): its own
-    session, nothing of the first one's memory; the first server's process is gone. The facility (the scheduler, the
-    home, the exchange and its counterparts, the clock) is the same."""
+def new_server(w: SimpleNamespace, *, first_gone: bool = True) -> SimpleNamespace:
+    """Another hpc-bridge server on the same state dir and facility (a later chat, or another harness process): its
+    own session, nothing of the first one's memory. The facility (the scheduler, the home, the exchange and its
+    counterparts, the clock) is the same. `first_gone`: the first server's process is gone (its pid reads dead here);
+    else it is alive."""
     from hpc_bridge.ledger import Ledger, Owner
 
     if w.app.ledger is not None:
         w.app.ledger.close()
+        w.app.ledger = None
     f = w.app.facility
     w2 = pbs_world(w.tmp, partitions=tuple(f.partitions), scheduler_options=f.profile.scheduler_options,
-                   launch=getattr(f, "swarm_launch", None), node_proxy=getattr(f, "node_proxy", None))
-    w2.clock, w2.exchange, w2.compute = w.clock, w.exchange, w.compute
-    w2.exchange.clock = w.clock
-    w2.app.exchange = w.exchange
+                   launch=getattr(f, "swarm_launch", None), node_proxy=getattr(f, "node_proxy", None),
+                   exchange=w.exchange, clock=w.clock)
+    w2.compute = w.compute
     app2 = w2.app
     app2.batch_owner = Owner(host=Owner.here().host, pid=os.getpid() + 100_000)
     app2.ledger = Ledger.open()
-    app2.ledger.pid_alive = lambda pid: pid != os.getpid()
+    if first_gone:
+        app2.ledger.pid_alive = lambda pid: pid != os.getpid()
     return w2
 
 
@@ -338,4 +388,3 @@ def counterpart_dir(w: SimpleNamespace) -> Path:
 
 def read_json(p: Path) -> Any:
     return json.loads(p.read_text())
-

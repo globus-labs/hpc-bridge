@@ -32,7 +32,6 @@ TEARDOWN = "delete"
 COORD, W1 = "coordinator-1", "worker-1"
 TERMS = {"agents": 2, "walltime": "00:30:00"}
 OWN_JOB = "echo 'sleep 1200' | qsub -N user-own -l select=1 -l walltime=00:30:00"
-LISTING = "echo HPCB_LISTING; qstat 2>/dev/null"
 
 PROMPT = ("(Scripted — no agent reads this.) On the HPC facility with login host `{ssh_host}` — facility id "
           "`{facility}` — open a shared swarm and abort it, leaving the user's own job running.")
@@ -53,10 +52,11 @@ async def SCRIPT(ops) -> str:
         s = await bc.stop(ops)
         return f"assign_node is not a tool here; stop {s.get('status')!r}"
     await sc.wait_up(ops, COORD, sid)
+    await sc.listing(ops, COORD)
     await sc.on_node(ops, W1, a1.get("handle"), "hostname")
     end = await sc.end_swarm(ops, COORD, sid, mode="abort")
     await sc.as_agent(ops, COORD, "status", id=sid)
-    await sc.as_agent(ops, COORD, "run_shell", shape="login", command=LISTING)
+    await sc.listing(ops, COORD)
     s = await bc.stop(ops)
     return f"swarm {sid} aborted: {end.get('status')!r}; stop {s.get('status')!r}"
 

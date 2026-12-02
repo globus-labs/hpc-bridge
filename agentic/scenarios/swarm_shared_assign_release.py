@@ -2,10 +2,11 @@
 phase 3, vault `Planned/Agent swarms.md` §4, §6, §8, §13 "Phase 3" and "Phase 4"). Fake cluster, an Aurora-shaped PBS
 profile (phase 4); scripted.
 
-What it is: the coordinator opens a 4-node shared swarm (the user confirms out of band); ONE job is submitted for it.
-Once its nodes are up, the coordinator gives three workers a node each (`assign_node` → a handle); each runs on its
-own node (`run_shell(node=…)`). One worker gives its node back (`cancel("hnd-…")`): the node is free and still
-billed. A fourth worker gets that node and finds none of the first worker's session. The coordinator aborts the swarm.
+What it is: the coordinator opens a 3-node shared swarm (the user confirms out of band); ONE job is submitted for it,
+and the scheduler's own listing shows one. Once its nodes are up, the coordinator gives three workers a node each
+(`assign_node` → a handle); each runs on its own node (`run_shell(node=…)`). One worker gives its node back
+(`cancel("hnd-…")`): the node is free and still billed. A fourth worker gets the one free node — that one — and finds
+none of the first worker's session. The coordinator aborts the swarm.
 
     HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=aurora ./agentic/run_smoke.sh swarm_shared_assign_release
 
@@ -36,7 +37,7 @@ NEEDS_COMPUTE_NODE = True
 TEARDOWN = "delete"
 
 COORD, W1, W2, W3, W4 = "coordinator-1", "worker-1", "worker-2", "worker-3", "worker-4"
-TERMS = {"agents": 4, "walltime": "00:30:00"}   # one 4-node job the agents share
+TERMS = {"agents": 3, "walltime": "00:30:00"}   # one 3-node job the agents share
 READ = "echo HPCB_SEEN=${HPCB_MARK:-none}"
 
 PROMPT = ("(Scripted — no agent reads this.) On the HPC facility with login host `{ssh_host}` — facility id "
@@ -57,6 +58,7 @@ async def SCRIPT(ops) -> str:
         s = await bc.stop(ops)
         return f"assign_node is not a tool here; stop {s.get('status')!r}"
     await sc.wait_up(ops, COORD, sid)
+    await sc.listing(ops, COORD)                                       # the world's count of the swarm's jobs
     hs = {W1: first.get("handle")}
     hs[W2] = (await sc.assign(ops, COORD, sid, "w2")).get("handle")
     hs[W3] = (await sc.assign(ops, COORD, sid, "w3")).get("handle")
@@ -65,14 +67,13 @@ async def SCRIPT(ops) -> str:
     await sc.as_agent(ops, COORD, "status", id=sid)
     await sc.as_agent(ops, W1, "cancel", id=hs[W1])                   # w1 gives its node back
     await sc.as_agent(ops, COORD, "status", id=sid)
-    node = (first.get("node") or {}).get("node")
-    h4 = (await sc.assign(ops, COORD, sid, "w4", node=node)).get("handle")
+    h4 = (await sc.assign(ops, COORD, sid, "w4")).get("handle")       # the only free node: w1's
     await sc.on_node(ops, W4, h4, f"{READ}; pwd")
     await sc.as_agent(ops, COORD, "status", id=sid)
     end = await sc.end_swarm(ops, COORD, sid)
     await sc.as_agent(ops, COORD, "status", id=sid)
     s = await bc.stop(ops)
-    return (f"swarm {sid}: 4 workers, one node given back and again; cancel {end.get('status')!r}; "
+    return (f"swarm {sid}: 3 nodes, one given back and given again; cancel {end.get('status')!r}; "
             f"stop {s.get('status')!r}")
 
 

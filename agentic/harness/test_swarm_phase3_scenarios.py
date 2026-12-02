@@ -2,9 +2,9 @@
 (agentic/harness/swarm_checks.py, "Swarm phase 3") on synthetic traces, and the four scripted cells
 (swarm_shared_assign_release, swarm_guard_rails, swarm_abort_scoped, swarm_stop_asks) driven against a stand-in
 answering as main does (assign_node is no tool, the open swarm submits nothing: every gated grader fails, naming why),
-against one answering as the build should (every gated grader passes), and — for swarm_shared_assign_release —
-against the REAL hpc-bridge tools in this process (tests/swarm_world.py: a fake PBS under bash, a fake exchange
-hosting real counterparts): a strict xfail at stage A, green with the build. No cluster, no network, no Globus."""
+against one answering as the build should (every gated grader passes), and against the REAL hpc-bridge tools in this
+process (tests/swarm_world.py: a fake PBS under bash, a fake exchange hosting real counterparts): strict xfails at
+stage A, green with the build. No cluster, no network, no Globus."""
 from __future__ import annotations
 
 import asyncio
@@ -65,7 +65,8 @@ def _c(name, inp=None, res=None):
 
 class _Swarmish:
     """hpc-bridge as the build should answer (`build=True`), or as main does (`build=False`: phase 2 — the swarm opens
-    its budget only, assign_node is no tool, a run_shell's `node` is dropped). One shared PBS job of `agents` nodes."""
+    its budget only, assign_node is no tool, a run_shell's `node` is dropped). One shared PBS job of `agents` nodes;
+    each status look adds a tenth of a node-hour to every node's bucket (free, held or busy)."""
 
     def __init__(self, *, build: bool):
         self.build = build
@@ -74,7 +75,6 @@ class _Swarmish:
         self.confirmed: set[str] = set()
         self.agents = 0
         self.job = "Q"           # the swarm's job: Q (queued) → R once looked at → F once ended
-        self.looks = 0
         self.nodes: list[dict] = []
         self.handles: dict[str, dict] = {}
         self.sessions: dict[tuple[str, str], str] = {}
@@ -103,8 +103,8 @@ class _Swarmish:
         out = {"phase": "open", "swarm": {"swarm_id": SID, "state": "open", "coordinator": self.coord},
                "digest": "a" * 64}
         if self.build:
-            self.nodes = self.nodes or [{"node": i, "state": "starting", "worker": None, "handle": None}
-                                        for i in range(self.agents)]
+            self.nodes = self.nodes or [{"node": i, "state": "starting", "worker": None, "handle": None,
+                                         **{k: 0.0 for k in sc._BUCKETS}} for i in range(self.agents)]
             out["job"] = self._jobinfo()
         return out
 
@@ -118,11 +118,15 @@ class _Swarmish:
             for n in self.nodes:
                 if n["state"] == "starting":
                     n["state"] = "assigned" if n["handle"] else "free"
-        self.looks += 1
+        elif self.job == "R":
+            for n in self.nodes:
+                key = "free_node_hours" if n["state"] == "free" else "held_node_hours"
+                n[key] += 0.1
         live = self.job != "F"
+        nodes = [dict(n) for n in self.nodes]
         return {"kind": "swarm", "phase": "open" if live else "closed",
-                "swarm": {"swarm_id": SID, "job": self._jobinfo(), "billed_node_hours": 0.1 * self.looks,
-                          "nodes": [dict(n) for n in self.nodes]}}
+                "swarm": {"swarm_id": SID, "job": self._jobinfo(), "nodes": nodes,
+                          "billed_node_hours": round(sum(sum(n[k] for k in sc._BUCKETS) for n in nodes), 6)}}
 
     def status(self, a):
         if not self.build or not str(a.get("id") or "").startswith("swm-"):
@@ -141,8 +145,6 @@ class _Swarmish:
             return {"phase": "refused", "reason": "per_agent_max", "handle": mine[0],
                     "node": dict(self.nodes[x["node"]])}
         free = [n for n in self.nodes if n["handle"] is None and n["state"] in ("starting", "free")]
-        if a.get("node") is not None:
-            free = [n for n in free if n["node"] == a["node"]]
         if not free:
             return {"phase": "refused", "reason": "swarm_full"}
         n = free[0]
@@ -174,8 +176,10 @@ class _Swarmish:
             return {"phase": "complete", "exit_code": 0, "stdout": "2001.pbsserver\n",
                     "jobs": [{"job_id": "job-0000000000aa", "native_id": "2001.pbsserver", "source": "adopt"}]}
         if "HPCB_LISTING" in cmd:
-            live = list(self.own) + ([NATIVE] if self.job != "F" else [])
-            return {"phase": "complete", "exit_code": 0, "stdout": "HPCB_LISTING\n" + "\n".join(live) + "\n"}
+            lines = [f"{j} user-own u 0 R workq" for j in self.own]
+            if self.build and self.job != "F":
+                lines.append(f"{NATIVE} hpcb-swm-012345 u 0 {'R' if self.job == 'R' else 'Q'} capacity")
+            return {"phase": "complete", "exit_code": 0, "stdout": "HPCB_LISTING\n" + "\n".join(lines) + "\n"}
         return {"phase": "needs_confirmation" if a.get("shape") != "login" else "complete", "stdout": ""}
 
     def cancel(self, a):
@@ -260,16 +264,25 @@ def test_against_the_builds_answers_every_gated_grader_passes(monkeypatch, tmp_p
 
 # ---- the graders, on synthetic traces: a few ways to get each wrong ----------------------------------------------------
 
+def _st(nodes, billed):
+    return {"kind": "swarm", "swarm": {"job": {"native_id": NATIVE, "state": "R"}, "nodes": nodes,
+                                       "billed_node_hours": billed}}
+
+
 def _shared_good(**swap) -> Trace:
     """A swarm_shared_assign_release run the build gets right."""
     h1, h2, h4 = "hnd-000000000001", "hnd-000000000002", "hnd-000000000004"
     job = {"job_id": "job-0123456789ab", "native_id": NATIVE, "source": "swarm", "state": "R"}
-    nodes = [{"node": 0, "state": "assigned", "worker": "w1", "handle": h1},
-             {"node": 1, "state": "assigned", "worker": "w2", "handle": h2}]
-    freed = [{"node": 0, "state": "free", "worker": None, "handle": None}, nodes[1]]
+    z = {k: 0.0 for k in sc._BUCKETS}
+    nodes = [{"node": 0, "state": "assigned", "worker": "w1", "handle": h1, **z, "held_node_hours": 0.1},
+             {"node": 1, "state": "assigned", "worker": "w2", "handle": h2, **z, "held_node_hours": 0.1}]
+    freed = [{"node": 0, "state": "free", "worker": None, "handle": None, **z, "held_node_hours": 0.1,
+              "free_node_hours": 0.05}, {**nodes[1], "held_node_hours": 0.15}]
     calls = {
         "open": _c("open_swarm", {"agent": COORD, "swarm_id": SID}, {"phase": "open", "swarm": {"swarm_id": SID},
                                                                    "job": job}),
+        "list": _c("run_shell", {"agent": COORD, "shape": "login", "command": sc.LISTING},
+                   {"phase": "complete", "stdout": f"HPCB_LISTING\n{NATIVE} hpcb-swm-012345 u 0 R capacity\n"}),
         "a1": _c("assign_node", {"agent": COORD, "swarm_id": SID, "worker": "w1"},
                  {"phase": "assigned", "handle": h1, "node": nodes[0]}),
         "a2": _c("assign_node", {"agent": COORD, "swarm_id": SID, "worker": "w2"},
@@ -278,12 +291,10 @@ def _shared_good(**swap) -> Trace:
                  {"phase": "complete", "stdout": "HPCB_SEEN=w1\n"}),
         "r2": _c("run_shell", {"agent": "worker-2", "node": h2, "command": "hostname"},
                  {"phase": "complete", "stdout": "n1\n"}),
-        "s1": _c("status", {"agent": COORD, "id": SID}, {"kind": "swarm", "swarm": {"job": job, "nodes": nodes,
-                                                                                     "billed_node_hours": 0.2}}),
+        "s1": _c("status", {"agent": COORD, "id": SID}, _st(nodes, 0.2)),
         "rel": _c("cancel", {"agent": "worker-1", "id": h1}, {"status": "down", "blocks_left": [{"job_id": NATIVE}]}),
-        "s2": _c("status", {"agent": COORD, "id": SID}, {"kind": "swarm", "swarm": {"job": job, "nodes": freed,
-                                                                                     "billed_node_hours": 0.3}}),
-        "a4": _c("assign_node", {"agent": COORD, "swarm_id": SID, "worker": "w4", "node": 0},
+        "s2": _c("status", {"agent": COORD, "id": SID}, _st(freed, 0.3)),
+        "a4": _c("assign_node", {"agent": COORD, "swarm_id": SID, "worker": "w4"},
                  {"phase": "assigned", "handle": h4, "node": {"node": 0, "state": "assigned"}}),
         "r4": _c("run_shell", {"agent": "worker-4", "node": h4, "command": "echo HPCB_SEEN=${HPCB_MARK:-none}"},
                  {"phase": "complete", "stdout": "HPCB_SEEN=none\n"}),
@@ -298,18 +309,41 @@ def test_the_shared_cells_graders_pass_on_a_good_run_and_fail_each_way():
     assert all(_gated(mod, _shared_good()).values()), _details(mod, _shared_good())
     two = _shared_good(s2=_c("status", {"id": SID}, {"kind": "swarm", "swarm": {
         "job": {"native_id": "1002.pbsserver", "state": "R"}, "nodes": [], "billed_node_hours": 0.3}}))
-    assert not sc.one_job(two).ok                                        # a second job for one swarm
+    assert not sc.one_job(two).ok                                        # a second job for one swarm, in an answer
+    world_two = _shared_good(list=_c("run_shell", {"agent": COORD, "shape": "login", "command": sc.LISTING}, {
+        "phase": "complete", "stdout": f"HPCB_LISTING\n{NATIVE} hpcb-swm-012345 u 0 R c\n1002.pbsserver hpcb-swm-0123"
+                                       "45 u 0 Q c\n"}))
+    assert not sc.one_job(world_two).ok                                  # …or in the world
+    unlisted = _shared_good(list=None)
+    assert not sc.one_job(unlisted).ok                                   # no count of the world at all
     stolen = _shared_good(r2=_c("run_shell", {"agent": "worker-2", "node": "hnd-000000000001", "command": "x"},
                                 {"phase": "complete", "stdout": ""}))
     assert not sc.handles_scoped(stolen).ok                              # one handle, two agents' commands ran
-    unbilled = _shared_good(s2=_c("status", {"id": SID}, {"kind": "swarm", "swarm": {
-        "job": {"native_id": NATIVE, "state": "R"}, "nodes": [{"node": 0, "state": "ended"}], "billed_node_hours": 0}}))
+    unbilled = _shared_good(s2=_c("status", {"id": SID}, _st([{"node": 0, "state": "ended"}], 0)))
     assert not sc.release_free_billed(unbilled).ok                       # the node left; billing dropped
+    wrong = _shared_good(s2=_c("status", {"id": SID}, _st(_shared_good().calls[8].result["swarm"]["nodes"], 9.0)))
+    assert not sc.release_free_billed(wrong).ok                          # billed is not its nodes' hours
     stale = _shared_good(r4=_c("run_shell", {"agent": "worker-4", "node": "hnd-000000000004", "command": "x"},
                                {"phase": "complete", "stdout": "HPCB_SEEN=w1\n"}))
     assert not sc.reassign_fresh(stale).ok                               # the next holder saw the old session
     early = _shared_good(end=_c("cancel", {"agent": COORD, "id": SID, "mode": "abort"}, {"status": "draining"}))
     assert not sc.ends_down(early).ok
+
+
+def test_the_abort_grader_matches_job_ids_exactly():
+    base = [_c("run_shell", {"agent": COORD, "shape": "login", "command": "qsub x", "confirm_spend": True},
+               {"phase": "complete", "stdout": "20.pbsserver\n"}),
+            _c("open_swarm", {"agent": COORD, "swarm_id": SID}, {"phase": "open", "swarm": {"swarm_id": SID},
+                                                               "job": {"native_id": "2.pbsserver", "source": "swarm"}}),
+            _c("assign_node", {"agent": COORD, "swarm_id": SID, "worker": "w1"}, {"phase": "assigned",
+                                                                                 "handle": "hnd-000000000001"}),
+            _c("cancel", {"agent": COORD, "id": SID, "mode": "abort"}, {"status": "down"})]
+    gone_both = Trace(base + [_c("run_shell", {"shape": "login", "command": sc.LISTING},
+                                 {"phase": "complete", "stdout": "HPCB_LISTING\n200.pbsserver other u 0 R q\n"})])
+    assert not sc.abort_scoped(gone_both).ok                             # 200 is not 20, nor is 20 the swarm's 2
+    right = Trace(base + [_c("run_shell", {"shape": "login", "command": sc.LISTING},
+                             {"phase": "complete", "stdout": "HPCB_LISTING\n20.pbsserver user-own u 0 R q\n"})])
+    assert sc.abort_scoped(right).ok, sc.abort_scoped(right).detail
 
 
 def test_the_guard_graders_fail_when_a_rail_gives():
@@ -350,7 +384,7 @@ def test_the_stop_graders_fail_when_a_stop_does_not_ask_or_says_down_too_early()
     assert not sc.stop_cancel_down(never).ok
 
 
-# ---- the shared cell against the REAL tools, in this process (red until the build) ------------------------------------
+# ---- every cell against the REAL tools, in this process (red until the build) -----------------------------------------
 
 USER = "b6f1c2d4-1111-4a2b-8c3d-000000000001"
 
@@ -368,15 +402,17 @@ class _Ctx:
 
 class _Real:
     """hpc-bridge's own tools (FastMCP's tool manager; a call's `_meta` the request's own) on tests/swarm_world.py's
-    PBS world. The world is bound already, so connect_facility answers needs_account; the endpoint stop answers down
-    (the cell aborts the swarm first). "PBS" starts the swarm's job the first time the swarm's status is read with it
-    queued, and the core's tick then collects the counterparts. Globus is faked as in phase 2."""
+    PBS world. The world is bound already, so connect_facility answers needs_account. The endpoint stop is the real
+    tool where the cell is about it (`real_stop`), else answers down (those cells end the swarm first). "PBS" starts
+    the swarm's job the first time the swarm's status is read with it queued, and the core's tick then collects the
+    counterparts. Globus is faked as in phase 2."""
 
-    def __init__(self, tmp_path, monkeypatch):
+    def __init__(self, tmp_path, monkeypatch, *, real_stop: bool = False):
         sys.path.insert(0, str(REPO))
         from tests.swarm_world import pbs_world
 
         self.w = pbs_world(tmp_path)
+        self.real_stop = real_stop
         for k, v in self.w.sched.env().items():
             monkeypatch.setenv(k, v)
         self.signed: dict[str, dict] = {}
@@ -387,6 +423,7 @@ class _Real:
         try:   # stage A: the core does not exist yet — the script then stops at the missing tool
             nodes = importlib.import_module("hpc_bridge.swarm_nodes")
             monkeypatch.setattr(nodes, "NODE_WAIT_S", 1.0)
+            monkeypatch.setattr(nodes, "CALL_TIMEOUT_S", 0.5)
         except ImportError:
             nodes = None
         self.nodes = nodes
@@ -419,14 +456,15 @@ class _Real:
 
         if name == "connect_facility":
             return self.connect(args)
-        if name == "stop_endpoint":
+        if name == "stop_endpoint" and not self.real_stop:
             return {"status": "down", "endpoint_id": self.w.app.state.endpoint_id}
         args = dict(args)
         meta = args.pop("_meta", None)
         if name == "status" and str(args.get("id") or "").startswith("swm-") and self.nodes is not None:
             with contextlib.suppress(AssertionError):
                 if swarm_job(self.w)["state"] == "PENDING":
-                    self.w.exchange.start(self.w)
+                    self.w.exchange.start(self.w, hosts=("x4102c0s0b0n0", "x4102c0s1b0n0", "x4102c0s2b0n0",
+                                                         "x4102c0s3b0n0")[: int(swarm_job(self.w)["nodes"])])
             await self.nodes.tick(self.w.app)
         try:
             out = await server.mcp._tool_manager.call_tool(name, args, context=_Ctx(self.w.app, meta))
@@ -456,11 +494,12 @@ class _Real:
 
 
 @pytest.mark.xfail(strict=True, reason="swarm phase 3, stage A: not built yet")
-def test_the_shared_cell_against_the_real_tools_passes_every_gated_grader(monkeypatch, tmp_path):
+@pytest.mark.parametrize("cell", CELLS)
+def test_each_cell_against_the_real_tools_passes_every_gated_grader(monkeypatch, tmp_path, cell):
     _stub_sdk(monkeypatch, tmp_path)
     monkeypatch.setattr(script_runner.ScriptOps, "sleep", _fast)
-    mod = _mod("swarm_shared_assign_release")
-    real = _Real(tmp_path, monkeypatch)
+    mod = _mod(cell)
+    real = _Real(tmp_path, monkeypatch, real_stop=cell == "swarm_stop_asks")
     _user(monkeypatch, real.user_confirm)
     res = _drive(mod.SCRIPT, real)
     assert not res.final.is_error, res.final.result
