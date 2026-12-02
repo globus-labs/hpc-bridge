@@ -89,7 +89,7 @@ def _when(t: Any) -> str:
 def _terms_text(sid: str, row: dict[str, Any], terms: dict[str, Any]) -> str:
     return "\n".join([
         f"hpc-bridge: confirm swarm {sid}",
-        f"  asked for by agent {row['coordinator'] or '(the one agent)'} at {_when(row['requested_at'])}",
+        f"  asked for by agent {terms.get('coordinator') or '(the one agent)'} at {_when(row['requested_at'])}",
         f"  job{'s' if terms['jobs'] > 1 else ''}: {terms['jobs']} × `{terms['request']}`",
         f"  agents: {terms['agents']}, {terms['nodes_per_agent']} node(s) each "
         f"({'a job per agent' if terms['job_per_agent'] else 'one job they share'}); "
@@ -108,14 +108,19 @@ SESSION_MESSAGE_MAX = 255
 
 
 def sign_in_message(swarm_id: str, digest: str, terms: dict[str, Any]) -> str:
-    """What the browser's sign-in page says: the swarm, its job line, cap, deadline and the terms' digest."""
-    tail = f"; cap {terms['cap']:g} {terms['unit']}; deadline {terms['deadline_hours']:g} h; terms {digest[:12]}"
+    """What the browser's sign-in page says: the swarm, its job line, cap, deadline and the terms' digest — at most
+    SESSION_MESSAGE_MAX characters in every case: the job line is shortened first, then anything else but the digest."""
+    end = f"; terms {digest[:12]}"
+    tail = f"; cap {terms['cap']:g} {terms['unit']}; deadline {terms['deadline_hours']:g} h"
     head = f"hpc-bridge: confirm swarm {swarm_id}: {terms['jobs']} × "
-    room = SESSION_MESSAGE_MAX - len(head) - len(tail)
     line = str(terms["request"])
+    room = SESSION_MESSAGE_MAX - len(head) - len(tail) - len(end)
     if len(line) > room:
         line = line[: max(room - 1, 0)] + "…"
-    return head + line + tail
+    body = head + line + tail
+    if len(body) + len(end) > SESSION_MESSAGE_MAX:   # a long unit name, say: cut it, keep the digest
+        body = body[: SESSION_MESSAGE_MAX - len(end) - 1] + "…"
+    return body + end
 
 
 def confirm(swarm_id: str, *, sign_in: Callable[..., SignedIn], ask: Callable[[str], str],

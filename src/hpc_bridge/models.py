@@ -2,9 +2,17 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
-from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, field_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    PrivateAttr,
+    SerializerFunctionWrapHandler,
+    field_validator,
+    model_serializer,
+)
 
 NodeHours = float
 
@@ -431,7 +439,20 @@ class JobStatus(BaseModel):
     env_failed: EnvInfo | None = None
 
 
-class ShellOutcome(BaseModel):
+class _OmitsNullReason(BaseModel):
+    """An answer whose `reason` is left out when it is None, so a client that never meets a refusal sees no new field
+    (swarm phase 2). Pydantic's own serializer, so the structured result and its text both leave it out; the JSON schema
+    is unchanged. (Works on every pydantic 2.x: no new floor.)"""
+
+    @model_serializer(mode="wrap")
+    def _omit_null_reason(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        out = handler(self)
+        if isinstance(out, dict) and out.get("reason") is None:
+            out = {k: v for k, v in out.items() if k != "reason"}
+        return cast("dict[str, Any]", out)
+
+
+class ShellOutcome(_OmitsNullReason):
     # needs_confirmation: a scheduler compute shape whose spend hasn't been acknowledged — the
     # command was NOT dispatched and no block was started (run ensure_endpoint_up(confirm_spend=True)).
     # running: the command was dispatched and is STILL executing past the client sync-wait — it was
@@ -443,7 +464,7 @@ class ShellOutcome(BaseModel):
     # confirm_spend is a spend only its coordinator may start).
     phase: Literal["complete", "cold_start", "failed", "needs_confirmation", "needs_account", "running", "env_building",
                    "refused"]
-    reason: str | None = Field(default=None, exclude_if=lambda v: v is None)   # omitted unless refused
+    reason: str | None = None   # omitted when None (_OmitsNullReason)
     exit_code: int | None = None
     stdout: str = ""
     stderr_snippet: str = ""
@@ -547,7 +568,7 @@ class SizingProposal(BaseModel):
     evidence: list[dict[str, Any]] = Field(default_factory=list)
 
 
-class EndpointStatus(BaseModel):
+class EndpointStatus(_OmitsNullReason):
     # needs_confirmation: a scheduler compute block was requested without an explicit spend
     # acknowledgement — nothing was provisioned; re-call with confirm_spend=True to proceed.
     # draining: stop_endpoint did NOT confirm that spend stopped. Two cases, which the notice and
@@ -573,7 +594,7 @@ class EndpointStatus(BaseModel):
     # billed block is a spend only its coordinator may start).
     status: Literal["up", "provisioning", "down", "needs_confirmation", "needs_account", "draining", "tearing_down",
                     "refused"]
-    reason: str | None = Field(default=None, exclude_if=lambda v: v is None)   # omitted unless refused
+    reason: str | None = None   # omitted when None (_OmitsNullReason)
     block_state: Literal["warm", "cold", "provisioning"]
     endpoint_id: str | None = None
     session_spend: NodeHours = 0.0
@@ -1108,6 +1129,7 @@ class SwarmTerms(BaseModel):
 
     facility: str | None = None
     scheduler: str = "slurm"
+    coordinator: str = ""   # the agent that asked (its `_meta` id; "" the implicit agent): signed with the rest
     agents: int
     nodes_per_agent: int = 1
     job_per_agent: bool = False
@@ -1140,14 +1162,14 @@ class SwarmInfo(BaseModel):
     deadline_at: float | None = None
 
 
-class SwarmResult(BaseModel):
+class SwarmResult(_OmitsNullReason):
     """open_swarm's answer. phase: needs_confirmation (nothing is open or started: `terms`, their `digest`, and the
     `confirm_command` the USER runs in their own terminal; `reason` out_of_band — no confirmation yet — or
     confirmation_invalid — one was found that does not prove the user's fresh yes to these terms) | open (`swarm`) |
     refused (`reason`: swarm_worker, invalid, no_facility, no_login, unknown_swarm). `notice` says what to do next."""
 
     phase: Literal["needs_confirmation", "open", "refused"]
-    reason: str | None = Field(default=None, exclude_if=lambda v: v is None)
+    reason: str | None = None   # omitted when None (_OmitsNullReason)
     swarm: SwarmInfo | None = None
     terms: SwarmTerms | None = None
     digest: str | None = None

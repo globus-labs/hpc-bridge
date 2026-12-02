@@ -30,10 +30,13 @@ relayed `confirm_spend` opens nothing. While a swarm is open, only the agent tha
 submitted yet: phase 3 builds the swarm's jobs, nodes and counterparts. Vault: modules `agents`, `swarm`, `confirm`;
 `Planned/Agent swarms.md` §13 "Phase 2, as built".
 - **Consent:** the Globus-signed id_token from the user's sign-in is kept with the confirmation for the swarm's life
-  and deleted when it closes. Its signature, audience and claims are verified every time the swarm is taken to be open,
-  and the terms are hashed again; a state flipped or terms edited in the ledger open nothing. These are guard rails
-  against relayed or forged consent, not a boundary against an agent holding the user's shell (D13).
-- **Ending a swarm:** at its deadline; by its coordinator's `cancel("swm-…")`; by the user's `hpc-bridge close swm-…`.
+  and deleted when it closes. Its signature, audience and issuer (production Auth, pinned) and its claims are verified
+  every time the swarm is taken to be open, and the terms (the coordinator's id among them) are hashed again. A state
+  flipped or terms edited in the ledger open nothing. These are guard rails against relayed or forged consent, not a
+  boundary against an agent holding the user's shell (D13).
+- **Ending a swarm:** at its deadline (the verified sign-in plus `deadline_hours`; no column holds it); by its
+  coordinator's `cancel("swm-…")`; by the user's `hpc-bridge close swm-…`. A confirmation that no longer verifies
+  closes it; Globus being unreachable changes nothing (`globus_unreachable`, try again).
 - **Budget envelopes are per agent too:** another agent's job, campaign or campaign rows need its own yes.
 - Tests: `tests/test_swarm_phase2.py` (stage A's strict xfails, green), `tests/test_swarm_phase2_r1.py` (fix round 1),
   the scripted cell `swarm_open_out_of_band` (excluded from the sweep: running it live needs an operator that sends

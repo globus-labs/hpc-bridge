@@ -361,6 +361,19 @@ What it is: hpc-bridge still connects one agent to compute. When a harness runs 
   - It takes `sub`, nonce, `auth_time` and `iat` from the VERIFIED claims, never the row's columns, and hashes the terms again against the stored digest. Globus's clock may differ from ours by up to 5 minutes (`SKEW_S`), and a token whose `exp` precedes its `iat` is refused.
   - A row whose state says open with no verifiable token is NOT open; a state flip or a terms edit opens nothing.
   - **What this is:** guard rails against a relayed or forged consent. It is not a boundary against an agent that holds the user's own shell, which can drive the user's own browser session (D13).
+- **Fix round 2:**
+  - **The deadline** is the verified sign-in's `auth_time` plus the terms' `deadline_hours` (at most 168 h). No column holds it, so editing the ledger cannot extend a swarm, and re-opening one gives no fresh window.
+  - **Globus unreachable vs. a bad confirmation:**
+    - When Globus's configuration or keys cannot be fetched (a network blip), nothing changes: the swarm and its roles stay as they were, and the answer (`globus_unreachable`) says so.
+    - A failed signature fetches the keys once more (Globus may rotate them).
+    - An open swarm whose confirmation no longer verifies (a bad signature, hpc-bridge's login now another identity) is closed, so the same terms can be asked for again.
+    - Each such answer names `cancel("swm-…")` and `hpc-bridge close`.
+  - **The decoder** is pinned to Globus's production Auth, whatever `GLOBUS_SDK_ENVIRONMENT` or `GLOBUS_SDK_SERVICE_URL_AUTH` say, and checks the issuer.
+  - **Lapsed swarms:** `ask_swarm` closes every swarm whose time is up, deleting its token, whichever server opened it.
+  - **The coordinator's agent id** is part of the signed terms; the row's column is only for lookups.
+  - **The sign-in message** is at most 255 characters in every case.
+  - **A null `reason`** is dropped by a pydantic serializer that works on every 2.x, so there is no new dependency floor.
+  - **No migration:** ledgers made by the unreleased schemas of `8047524`/`e1e8fdb` (`deadline_at`, `cap`, `swarm_agent`) get none. Those schemas never shipped; a development ledger can be deleted.
 - **The sign-in page names the terms:** `session_message` carries the scheduler line, the cap, the deadline and the digest. Neither the SDK nor its installed docs state a limit; it is kept to 255 characters, the job line shortened first.
 - **A swarm ends:** at its deadline (closed on the next look; the same terms can be asked for again), by its coordinator's `cancel("swm-…")`, or by the user's `hpc-bridge close swm-…` (when the coordinator is gone). Every refusal names both. Phase 2 submits nothing, so closing ends only the swarm and its roles.
 - **One agent's envelope is not another's** (fix round 1): `envelope.agents` records the agents whose yes covers a budget envelope, as `ShapeRuntime.confirmed_by` does for a block. Another agent's `submit_job`, `open_campaign` or `run_batch(campaign_id=…)` riding it answers `needs_confirmation` (`envelope_other_agent`); its own `confirm_spend=True` adds it.
