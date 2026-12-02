@@ -214,7 +214,7 @@ Anything that stops renewals lets it fire: the hpc-bridge process gone, the exch
 
 **The coordinator-gone rule** (D14). When the coordinator's lease has lapsed **and** no worker has been active for a grace (about 15 minutes), the core (or, with the core gone, the dead-man switch) drains and ends the job. While workers are active, the job runs to the envelope's deadline.
 - *Lapsed* (a proposal): no coordinator call for 15 minutes, or its host's heartbeat stale.
-- *Active* (a proposal, to confirm): a tool call within the grace, **or a command of the agent's session still running on its node**. A worker Waiting on a long simulation is active.
+- *Active* (D20, the user's, 2026-12-02): a tool call within the grace, **or a command of the agent's session still running on its node**. A worker Waiting on a long simulation is active.
 - In separate mode (a proposal): the same rule per job.
 
 **Reconcile on startup.** Any hpc-bridge process that binds the facility reads the ledger, `qstat`s the swarm's jobs and asks each counterpart `status()` (bounded, concurrent). An expired lease's job is cancelled with `qdel <id>`: ledger-scoped, never `qdel -u`, never `qselect -u $USER | qdel`. A live one is adopted, under the owner lease.
@@ -355,9 +355,9 @@ The report's decision rules apply: one PID and a per-worker hook id keep D9 as w
 - **O1. The workload's shape** (the user is unsure, 2026-12-02). How many agents, of which classes; which classes need a node at all (a `@verifier` or `@monitor` may not); one node, several, or a GPU per agent; minutes or days per session; which codes run on Aurora's Intel GPUs; what the agents share on Flare. It decides the mode's size, the slot (O2) and the walltime.
 - **O2. The slot: a node, or part of one.** Several agents per node (pinned by `ZE_AFFINITY_MASK`, one counterpart process serving several at about 0.09 MB each, A5) fit more agents into Aurora's two jobs. An agent of several nodes needs its own host list for `mpiexec`.
 - **O3. Starting a counterpart per node** so that the agent's own `mpiexec` still works, and what Aurora's `mpiexec` does to the other ranks when one exits.
-- **O4. The out-of-band step an agent cannot do.** A terminal command alone is reachable by the harness's own terminal tool. The proposal binds it to a fresh Globus sign-in; is that enough, and is a link better?
+- ~~O4~~ **Settled by D18:** the out-of-band step is a fresh Globus sign-in in the user's browser, bound to the one envelope.
 - **O5. An idle cap.** No idle release is the rule (D12). Should the envelope carry an optional per-agent idle cap?
-- **O6. The dead-man's T against a sleeping laptop.** A closed lid stops the host's heartbeat; with T at 10 minutes, lunch ends the swarm. A longer T burns idle nodes when the host is really gone.
+- ~~O6~~ **Settled by D19:** T is set per swarm at launch (default 60 minutes) and shown in the terms.
 - **O7. Facilities with only a facility endpoint** (Polaris, Delta, Anvil) have no free login shape for the lifecycle. Options: ALCF IRI (it supports Aurora and Polaris; D4 is deferred), a billed block that runs `qsub`, or campaign pools with counterparts in `worker_init` (which bring back the relaunch).
 - **O8. The exchange.** The hosted exchange (A9) or a self-hosted one; its limits for hundreds of counterparts; what an outage does (every dead-man switch fires: spend stops, by design).
 
@@ -384,6 +384,12 @@ The report's decision rules apply: one PID and a per-worker hook id keep D9 as w
 **D16. Spend: one approval at launch, a max per agent, confirmed out of band.** One approval when the swarm opens, with the campaign envelope plus a maximum request per agent, enforced on the server, because the harness's approval prompts can be bypassed (Turbo, always-proceed, Remote Agents, skip-permissions). The launch is confirmed out of band: the user runs a short command in their own terminal or opens a link, as with the credential handoff. Spend cannot start without them.
 
 **D17. The harness's account and delivery.** The user's Antigravity account is personal (consumer). hpc-bridge ships to Antigravity as a plugin (skills, the MCP server, the identity hook). The harness runs on the user's machine, never from a job (the split-brain hazard and the nested-launch fork bomb) and never on a login node.
+
+**D18. The launch confirmation is a fresh Globus sign-in** (the user's choice, 2026-12-02). Confirming a swarm's envelope opens a Globus sign-in in the user's browser, bound to that one envelope; an agent cannot complete the user's login or MFA, so the yes is provably the user's. A plain terminal command was rejected: the harness's own terminal tool (or its browser agent) could run it.
+
+**D19. The dead-man switch's wait is set per swarm, default 60 minutes** (the user's choice, 2026-12-02). The coordinator sets it at launch and the terms show it. A short laptop sleep or network blip does not end the swarm; an abandoned swarm idles at most that long before its counterparts end the job.
+
+**D20. An active worker** (the user's choice, 2026-12-02) is one that made an hpc-bridge call within its lease window, **or** whose node's counterpart reports a command of its session still running. A worker waiting on a long simulation stays active.
 
 ## See also
 [[Batch and swarm execution]] · [[Job stewards]] · [[Batch spikes Polaris 2026-11-30]] · [[jobs]] · [[pool]] · [[handoff]] · [[ledger]] · [[Aurora (PBS + bastion) bring-up]] · [[Cross-harness portability]] · [[MFA and interactive SSH auth]] · [[Cost control]]
