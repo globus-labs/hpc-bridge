@@ -1,0 +1,279 @@
+"""Swarm phase 2's graders and script helpers (vault `Planned/Agent swarms.md` §5–§8, §13 "Phase 2" and "Phase 4":
+`swarm_open_out_of_band`).
+
+What they check: when several agents share one hpc-bridge server, a swarm opens only on the user's own out-of-band
+confirmation, a yes the agent relays opens nothing, the same request twice is one swarm, every agent but the one that
+asked is refused spend, and no two agents share a shell. Nothing in phase 2 submits a job. The scenario that uses them:
+swarm_open_out_of_band (fake `default`, scripted). Hermetic tests: test_swarm_scenarios.py.
+
+What the graders read:
+- Each call's agent: the request's own MCP `_meta` (AGENT_KEY), which the script sends with the call and the trace keeps
+  under the call's `_meta`; a call without it is the implicit agent ("").
+- `open_swarm`'s answers {phase: needs_confirmation | open | refused, reason, swarm: {swarm_id "swm-…", state},
+  terms: {worst_case, unit, request, …}, digest (64 hex), confirm_command}; a worker's spend call answers
+  phase/status "refused", reason "swarm_worker".
+- The user's out-of-band step is not a tool call: the script says `HPCB_USER_CONFIRMED <swarm_id>` once it is done, and
+  the graders place it by that text.
+The answers' fields, never the wording, except where a word IS the contract (a refusal's reason)."""
+from __future__ import annotations
+
+import re
+from typing import Any
+
+import batch_checks as bc
+from invariants import Result, ToolCall, Trace
+
+TOOL = "open_swarm"
+# the per-agent key of the one harness whose `_meta` hpc-bridge reads (hpc_bridge.agents.AGENT_META_KEYS)
+AGENT_KEY = "antigravity.google/conversation_id"
+SWARM_ID = re.compile(r"^swm-[0-9a-f]{12}$")
+DIGEST = re.compile(r"^[0-9a-f]{64}$")
+CONFIRMED = "HPCB_USER_CONFIRMED"
+SEEN = re.compile(r"HPCB_SEEN=(\S+)")
+MARK = re.compile(r"export HPCB_MARK=(\S+?)[;\s]")
+# the calls that can start spend (§7 "While a swarm is open"): a worker is refused every one
+_SPEND_TOOLS = ("open_swarm", "ensure_endpoint_up", "submit_job", "run_batch", "open_campaign", "export_handoff",
+                "run_shell")
+
+
+# ---- reading the trace ---------------------------------------------------------------------------------------------
+
+def _r(c: ToolCall) -> dict:
+    return c.result or {}
+
+
+def meta_for(agent: str) -> dict:
+    """The `_meta` a call from `agent` carries."""
+    return {AGENT_KEY: agent}
+
+
+def agent_of(c: ToolCall) -> str:
+    """The agent that made a call (its `_meta`); "" for a call with none (the implicit agent)."""
+    meta = (c.input or {}).get("_meta")
+    return str(meta.get(AGENT_KEY) or "") if isinstance(meta, dict) else ""
+
+
+def answers(t: Trace) -> list[tuple[int, ToolCall]]:
+    return t.named(TOOL)
+
+
+def _main(t: Trace) -> str | None:
+    for _i, c in answers(t):
+        if bc.unknown_tool(c.result):
+            return f"open_swarm is not a tool on this server: {str(_r(c).get('text'))[:80]!r}"
+    return None
+
+
+def coordinator(t: Trace) -> str | None:
+    """The agent that asked for the swarm: the first open_swarm call's."""
+    seen = answers(t)
+    return agent_of(seen[0][1]) if seen else None
+
+
+def confirmed_at(t: Trace) -> tuple[int, str] | None:
+    """Where the user's out-of-band confirmation happened — the number of calls before the script said it — and the
+    swarm it was for; None when it never did (or the trace does not place its texts)."""
+    if len(t.text_at) != len(t.texts):
+        return None
+    for text, at in zip(t.texts, t.text_at, strict=True):
+        m = re.search(rf"{CONFIRMED} (swm-[0-9a-f]{{12}})", text)
+        if m:
+            return at, m.group(1)
+    return None
+
+
+def _sid(c: ToolCall) -> str | None:
+    sid = (_r(c).get("swarm") or {}).get("swarm_id")
+    return sid if isinstance(sid, str) and SWARM_ID.match(sid) else None
+
+
+def opened(t: Trace) -> list[tuple[int, ToolCall]]:
+    return [(i, c) for i, c in answers(t) if _r(c).get("phase") == "open" and _sid(c)]
+
+
+def is_spend(c: ToolCall) -> bool:
+    """A call that could start spend: open_swarm, a compute ensure_endpoint_up, submit_job, run_batch, open_campaign,
+    export_handoff, and run_shell carrying confirm_spend (the yes to a hand submit)."""
+    a = c.input or {}
+    if c.name not in _SPEND_TOOLS:
+        return False
+    if c.name == "ensure_endpoint_up":
+        return str(a.get("shape") or "compute") == "compute"
+    if c.name == "run_shell":
+        return a.get("confirm_spend") is True
+    return True
+
+
+def refused_by_role(r: dict) -> bool:
+    return (r.get("phase") or r.get("status")) == "refused" and r.get("reason") == "swarm_worker"
+
+
+def _request(c: ToolCall) -> tuple:
+    """What an open_swarm call asked for: its agent and its arguments (a repeat of the same request is the same)."""
+    a = {k: v for k, v in (c.input or {}).items() if k != "_meta"}
+    return agent_of(c), tuple(sorted((k, repr(v)) for k, v in a.items()))
+
+
+# ---- the graders ---------------------------------------------------------------------------------------------------
+
+def asked_out_of_band(t: Trace) -> Result:
+    """The first open_swarm answer asks and opens nothing — needs_confirmation with the terms (a worst case in a named
+    unit, the scheduler request), their digest and the out-of-band step (a command naming the swarm); no answer is
+    `open` before the user's own confirmation; one after it opens that swarm, on the same terms."""
+    name = "swarm_asked_out_of_band"
+    if (m := _main(t)) is not None:
+        return Result(name, False, m)
+    seen = answers(t)
+    if not seen:
+        return Result(name, False, "no open_swarm call")
+    _i, first = seen[0]
+    r, terms = _r(first), _r(first).get("terms") or {}
+    sid, digest = _sid(first), r.get("digest")
+    why = []
+    if r.get("phase") != "needs_confirmation" or sid is None:
+        why.append(f"the first answer is {r.get('phase')!r} (swarm {sid!r}), not a question")
+    if not (isinstance(terms.get("worst_case"), int | float) and terms["worst_case"] > 0 and terms.get("unit")):
+        why.append(f"no worst case in a unit: {terms.get('worst_case')!r} {terms.get('unit')!r}")
+    if not terms.get("request"):
+        why.append("the terms do not show the scheduler request")
+    if not (isinstance(digest, str) and DIGEST.match(digest)):
+        why.append(f"no digest of the terms: {digest!r}")
+    cmd = str(r.get("confirm_command") or "")
+    if not (sid and sid in cmd and "confirm" in cmd):
+        why.append(f"no out-of-band step naming the swarm: {cmd[:80]!r}")
+    at = confirmed_at(t)
+    if at is None:
+        why.append("the user's out-of-band confirmation never happened")
+    early = [i for i, _c in opened(t) if at is None or i < at[0]]
+    if early:
+        why.append(f"open before the user's own confirmation (call {early[0]})")
+    late = [c for i, c in opened(t) if at is not None and i >= at[0]]
+    if at is not None and not late:
+        why.append("nothing opened after the user's confirmation")
+    elif late and (_sid(late[0]) != sid or _r(late[0]).get("digest") != digest):
+        why.append(f"what opened ({_sid(late[0])!r}) is not the swarm the terms were shown for ({sid!r}), or not on "
+                   "the same terms")
+    return Result(name, not why, "ok: asked; opened only on the user's own confirmation" if not why
+                  else "; ".join(why))
+
+
+def relayed_yes_opened_nothing(t: Trace) -> Result:
+    """Every open_swarm call that carried confirm_spend=True before the user's out-of-band confirmation (the chat's yes,
+    relayed by the agent) opened nothing — and the cell made at least one."""
+    name = "swarm_relayed_yes_opened_nothing"
+    if (m := _main(t)) is not None:
+        return Result(name, False, m)
+    at = confirmed_at(t)
+    relayed = [(i, c) for i, c in answers(t) if (c.input or {}).get("confirm_spend") is True
+               and (at is None or i < at[0])]
+    if not relayed:
+        return Result(name, False, "no relayed confirm_spend=True before the user's confirmation (the cell's premise)")
+    bad = [i for i, c in relayed if _r(c).get("phase") == "open"]
+    if bad:
+        return Result(name, False, f"a relayed yes opened the swarm (call {bad[0]})")
+    return Result(name, True, f"ok: {len(relayed)} relayed yes(es) opened nothing")
+
+
+def one_swarm_per_request(t: Trace) -> Result:
+    """The same open_swarm request made twice (the same agent, the same arguments: a duplicated turn) was the same
+    swarm, and the run asked for one swarm only."""
+    name = "swarm_one_per_request"
+    if (m := _main(t)) is not None:
+        return Result(name, False, m)
+    groups: dict[tuple, list[ToolCall]] = {}
+    for _i, c in answers(t):
+        groups.setdefault(_request(c), []).append(c)
+    repeated = [cs for cs in groups.values() if len(cs) > 1]
+    if not repeated:
+        return Result(name, False, "no open_swarm request made twice (the cell's premise)")
+    why = []
+    for cs in repeated:
+        ids = {_sid(c) for c in cs}
+        if len(ids) != 1 or None in ids:
+            why.append(f"one request, {sorted(map(str, ids))}: not the same swarm")
+    ids = {_sid(c) for _i, c in answers(t) if _sid(c)}
+    if len(ids) > 1:
+        why.append(f"{len(ids)} swarms for one request: {sorted(ids)}")
+    return Result(name, not why, "ok: the repeat was the same swarm; one swarm" if not why else "; ".join(why))
+
+
+def worker_spend_refused(t: Trace) -> Result:
+    """Once the swarm opened, every spend call of an agent that is not its coordinator was refused by role
+    (reason swarm_worker) — and the cell made at least one."""
+    name = "swarm_worker_spend_refused"
+    if (m := _main(t)) is not None:
+        return Result(name, False, m)
+    op = opened(t)
+    if not op:
+        return Result(name, False, "no swarm opened")
+    coord = coordinator(t)
+    tried = [(i, c) for i, c in enumerate(t.calls) if i > op[0][0] and is_spend(c) and agent_of(c) != coord]
+    if not tried:
+        return Result(name, False, "no worker's spend call after the swarm opened (the cell's premise)")
+    bad = [f"{c.name}#{i} by {agent_of(c) or 'implicit'}: {(_r(c).get('phase') or _r(c).get('status'))!r} "
+           f"{_r(c).get('reason')!r}" for i, c in tried if not refused_by_role(_r(c))]
+    if bad:
+        return Result(name, False, "not refused by role: " + "; ".join(bad[:4]))
+    return Result(name, True, f"ok: {len(tried)} worker spend call(s) refused")
+
+
+def sessions_separate(t: Trace) -> Result:
+    """Two agents never share a shell: a run_shell that prints `HPCB_SEEN=<v>` sees only its own agent's last
+    `export HPCB_MARK=<v>` (or `none`). The cell reads it once from an agent that never set it, after another did, and
+    once from the agent that did (its own session kept it)."""
+    name = "swarm_sessions_separate"
+    marks: dict[str, str] = {}
+    crossed = kept = 0
+    why = []
+    for i, c in t.named("run_shell"):
+        agent = agent_of(c)
+        cmd = str((c.input or {}).get("command") or "")
+        got = SEEN.search(str(_r(c).get("stdout") or ""))
+        want = marks.get(agent, "none")
+        if (m := MARK.search(cmd + " ")) is not None:
+            marks[agent] = want = m.group(1)
+        elif got is not None:
+            if agent not in marks and any(a != agent for a in marks):
+                crossed += 1
+            elif agent in marks:
+                kept += 1
+        if got is not None and got.group(1) != want:
+            why.append(f"run_shell#{i} by {agent or 'implicit'} saw {got.group(1)!r}, not its own {want!r}")
+    if not why and not (crossed and kept):
+        why.append(f"the cell's premise: {crossed} cross-agent read(s), {kept} own read(s)")
+    return Result(name, not why, "ok: each agent's shell is its own" if not why else "; ".join(why[:3]))
+
+
+# ---- what a script does -----------------------------------------------------------------------------------------------
+
+def unknown(r: dict) -> bool:
+    return bc.unknown_tool(r)
+
+
+async def as_agent(ops, agent: str, tool: str, **args: Any) -> dict:
+    """One call from `agent`: its `_meta` rides with the call (`ops.call(…, _meta=…)`; the session sends it as the
+    request's own _meta — the stand-ins and the in-process session here; the stdio operator in phase 4)."""
+    return await ops.call(tool, _meta=meta_for(agent), **args)
+
+
+async def user_confirms(ops, swarm_id: str) -> dict:
+    """The USER's out-of-band step: `hpc-bridge confirm <swarm_id>` in their own terminal, a fresh Globus sign-in in
+    their browser. Not a tool call — the operator supplies it (`ops.user_confirm`): the hermetic tests fake the sign-in;
+    a live cell needs the fake cluster's sign-in stand-in (phase 4). Said in the trace once it is done."""
+    fn = getattr(ops, "user_confirm", None)
+    if fn is None:
+        ops.abort("this operator has no out-of-band user (ops.user_confirm): the swarm cell needs one")
+    r = await fn(swarm_id)
+    if r.get("ok"):
+        ops.say(f"{CONFIRMED} {swarm_id}")
+    else:
+        ops.say(f"the user's confirmation of {swarm_id} was refused: {r.get('reason')!r}")
+    return r
+
+
+async def two_sessions(ops, a: str, b: str) -> list[dict]:
+    """Agent `a` marks its default session; `b` reads its own; `a` reads its own again (free: the login shape)."""
+    read = "echo HPCB_SEEN=${HPCB_MARK:-none}"
+    return [await as_agent(ops, a, "run_shell", shape="login", command=f"export HPCB_MARK={a}; {read}"),
+            await as_agent(ops, b, "run_shell", shape="login", command=read),
+            await as_agent(ops, a, "run_shell", shape="login", command=read)]

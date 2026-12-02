@@ -119,6 +119,7 @@ partition_proposal_policy     scripted only: a script_cell on `nersc` (after its
 returning_user                scripted only: one script_cell per returning-user cell on `returning` (the nersc cluster)
 restart_cold_stop             a scripted chain (built, not yet run live): joins the default script cells after its live proof
 topology_roundtrip            scripted only: one script_cell per network topology on `topology` (a cluster boot each)
+swarm_open_out_of_band        swarm phase 2 (stage A, red): needs an out-of-band user (a sign-in stand-in, phase 4) to run live
 EXCLUDED
 }
 
