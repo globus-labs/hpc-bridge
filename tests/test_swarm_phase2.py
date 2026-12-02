@@ -155,8 +155,9 @@ def _sessions(runners) -> list[str]:
 class _Globus:
     """The fake Globus Auth. `signed`: every id_token it issued (token -> claims); `verify` refuses any other. `sign_in`
     makes the confirm command's sign-in: a fresh login of `sub`, its token issued at `iat` (default: now, after any
-    request), echoing the nonce it is asked for unless `nonce` says otherwise. Its claims are the ones Globus Auth's
-    id_tokens carry — no `auth_time` (the live check of 2026-12-02)."""
+    request), echoing the nonce it is asked for unless `nonce` says otherwise; `last_authentication` (Globus's time of
+    the user's last actual sign-in) defaults to the token's `iat`, None leaves it out. Its claims are the ones Globus
+    Auth's id_tokens carry — `last_authentication`, no `auth_time` (the live checks of 2026-12-02)."""
 
     def __init__(self):
         self.signed: dict[str, dict] = {}
@@ -172,7 +173,8 @@ class _Globus:
             raise ValueError("signature verification failed")
         return dict(self.signed[token])
 
-    def sign_in(self, *, sub: str = USER, iat: int | None = None, nonce: str | None = None):
+    def sign_in(self, *, sub: str = USER, iat: int | None = None, nonce: str | None = None,
+                last_authentication: int | str | None = "iat"):
         from hpc_bridge.confirm import SignedIn
 
         echo = nonce   # None: echo the nonce the command asks for
@@ -182,6 +184,8 @@ class _Globus:
             issued = int(time.time()) if iat is None else int(iat)
             claims = {"sub": sub, "nonce": nonce if echo is None else echo, "aud": "hpc-bridge-native-client",
                       "iat": issued, "exp": issued + 172800, "iss": "https://auth.globus.org"}
+            if last_authentication is not None:
+                claims["last_authentication"] = issued if last_authentication == "iat" else int(last_authentication)
             return SignedIn(id_token=self.mint(claims), claims=claims)
 
         return sign

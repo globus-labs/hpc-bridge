@@ -115,7 +115,7 @@ async def test_consent_comes_from_the_verified_token_never_the_columns(tmp_path,
     ask = await _ask(w)
     sid, asked = ask.swarm.swarm_id, ask.swarm.requested_at
     good = {"sub": USER, "nonce": swarm.confirm_nonce(sid, ask.digest), "iat": int(time.time()) + 1,
-            "exp": int(time.time()) + 3600}
+            "last_authentication": int(time.time()) + 1, "exp": int(time.time()) + 3600}
     claims = dict(good)
     if forge == "other_identity":
         claims["sub"] = OTHER

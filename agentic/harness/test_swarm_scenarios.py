@@ -331,7 +331,8 @@ class _Real:
     def sign_in(self, *, nonce, identity=None, message="", **_kw):
         from hpc_bridge.confirm import SignedIn
 
-        claims = {"sub": USER, "nonce": nonce, "aud": "x", "iat": int(time.time())}   # as Globus's: no auth_time
+        claims = {"sub": USER, "nonce": nonce, "aud": "x", "iat": int(time.time()),   # as Globus's: no auth_time,
+                  "last_authentication": int(time.time())}                          # its last sign-in instead
         tok = f"idt-{uuid.uuid4().hex}"
         self.signed[tok] = claims
         return SignedIn(id_token=tok, claims=claims)
