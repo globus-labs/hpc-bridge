@@ -232,7 +232,7 @@ Today's stop ([[Cost control]]; #24, #204, #208) assumes it can wait for every t
 - `max_blocks` = nodes;
 - `init_blocks: 0`.
 
-This avoids multi-node launchers (the resource-requests decision gives interactive multi-node blocks `SimpleLauncher`, `resources.py`; a nested `mpiexec` crashes on Aurora). Where queues allow one job per user (ALCF debug and `capacity`), discovery reports the limit, and the pool proposes one multi-node block: `SrunLauncher` on Slurm, `MpiExecLauncher` on Polaris. Aurora gets one node in phase 3. A worker cannot be addressed directly.
+This avoids multi-node launchers (the resource-requests decision gives interactive multi-node blocks `SimpleLauncher`, `resources.py`; a nested `mpiexec` crashes on Aurora). Where queues allow one or two running jobs per user (ALCF `debug`: 1; Aurora `capacity`: 2, read 2026-12-02), discovery reports the limit, and the pool proposes one multi-node block: `SrunLauncher` on Slurm, `MpiExecLauncher` on Polaris. Aurora gets one node in phase 3. A worker cannot be addressed directly.
 
 **The window** is the configured capacity, from values the template renders or fixes.
 - An unknown worker count counts as 1 until the first result reports the block's `PARSL_WORKER_COUNT` (S8).
@@ -275,7 +275,7 @@ This avoids multi-node launchers (the resource-requests decision gives interacti
 | `user_endpoint_config` | **Wire-ready**: after `key_map` and schema fitting |
 | `template`, `worker`, `client_requirements` | `sha256` and `renders` per key; the versions the canary saw; the client Python required (Polaris workers run 3.13) |
 | `terms` | Account, queue, size, walltime, `min_blocks`/`max_blocks`, `max_idletime`, `worst_case` in the facility's unit, `approved_at`, **`enforced_by: "uec-bounds-only"`** |
-| `validation` | Canary `{ok, job_id, host, device_pin}`; identity mapped; queue checks (Aurora `debug-scaling` needs ≥2 nodes) |
+| `validation` | Canary `{ok, job_id, host, device_pin}`; identity mapped; queue checks (Aurora `debug-scaling`: 1–256 nodes, one running job per user, read 2026-12-02) |
 | `release` | The end that really works |
 
 **`export_handoff`** validates **loam's exact UEC**, since any other UEC is a different UEP. That validation is one billed canary, so the terms come first.
@@ -306,7 +306,7 @@ loam's restricted surface stays. Later, its agents move into a campaign pool (op
 | **Polaris** (MEP, PBS) | Yes | No; IRI deferred (D4, after S6) | Yes: every pool key renders (S3b). Debug and `capacity`: 1 block; `preemptable`: up to 20, idempotent tasks only | **The first target**; `min_blocks ≥ 1` allowed, since the template fixes the UEP's idle exit (S3c) | Endpoint gce 4.9.0; client Python 3.13; results on `/lus/…` project space, not home |
 | **Expanse** (SSH, Slurm) | Yes | Yes (`compute`: 32 running and 64 submitted per group) | Yes | Yes | **Login-node policy**; "ask SDSC before mass submission" |
 | **Perlmutter** (bring-your-own SSH, OTP, Slurm) | Yes (#236) | Yes (5,000 submitted; arrays) | Yes | Yes | `preempt` has a 2 h minimum charge; login caps; workflow QOS by request |
-| **Aurora** (SSH plus bastion and MFA, PBS) | Proven; no allocation | One job at a time = Campaign | One node (`capacity`, 168 h) | Yes | No MEP; `sbank` suballocation as backstop |
+| **Aurora** (SSH plus bastion and MFA, PBS) | Proven (2026-07); Diaspora allocation to 2027-01-17 | Few jobs at a time = Campaign (`debug`/`debug-scaling` 1 running per user, `capacity` 2 running and 5 queued, ≤16 nodes, 168 h; read 2026-12-02) | One node (`capacity`, 168 h); swarms use one N-node job ([[Agent swarms]]) | Yes | No MEP; `sbank` suballocation as backstop |
 
 **Login-node policy is a current-product issue.** Our SSH bootstrap leaves a persistent endpoint manager on the login node, and every UEP's interchange runs there too. Expanse, the registry's only SSH entry, says login nodes are not to be used "as hosts for running workflow management tools". NERSC's sanctioned home for a long-lived coordinator is the workflow QOS (by request); Anvil forbids anything beyond a small test; ALCF wants "explicit user awareness". A campaign makes this worse, because the interchange's load scales with the task rate (D5).
 
@@ -437,7 +437,7 @@ Where §8 left a choice open, or the checkpoint (the coordinator's decisions, 20
   - A minimum charge with an unreadable idle window is refused as `unbounded`.
   - `canary_worst_case` is stated beside it.
 - **`template.sha256`** is the registry's verification digest: the template, a newline, then the schema as canonical JSON.
-- **`validation.queue_checks`** holds only "the scheduler took a block on queue X". There is no `qstat -Qf`, since a MEP has no free channel, and the Aurora `debug-scaling` ≥ 2 nodes rule has no catalog field.
+- **`validation.queue_checks`** holds only "the scheduler took a block on queue X". There is no `qstat -Qf`, since a MEP has no free channel, and Aurora's per-user run limits (`debug-scaling` and `debug` 1, `capacity` 2) have no catalog field.
 - **`uep_id_seen`** is read from the canary's working directory (`uep.<manager>.<uep>/…`). Where that is not seen it is null, with `uep_id_note`; the live polaris cell gates on it.
 - **A stop or teardown on an endpoint hpc-bridge stood up, while a handoff of it is unexpired or still validating, asks first** (the coordinator's addition).
   - `stop_endpoint(handoffs="keep")`: [[scheduler_ops]] `_release_cmd(keep=…)` spares the consumer's user endpoint, and the answer is `draining`, naming it.
