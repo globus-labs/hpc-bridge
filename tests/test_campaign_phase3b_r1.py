@@ -77,7 +77,8 @@ async def test_a_teardown_on_a_facility_endpoint_drains_its_campaigns_and_names_
     assert batch.ledger_of(app).campaign(cid)["state"] == "paused"
     notice = st.notice or ""
     assert cid in notice and JOB in notice and f"qdel {JOB}" in notice and "at the latest" in notice, notice
-    assert "No block of ours is known to be running there" not in notice, notice
+    # the detach's own words are about the session's own block, and say so (fix round 2: composed, not patched)
+    assert notice.index(JOB) < notice.index("The session's own block: "), notice
 
 
 # ---- 2. an envelope's cancel on a facility endpoint -------------------------------------------------------------------

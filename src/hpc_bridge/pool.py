@@ -565,8 +565,8 @@ class _Live:
     groups: set[str] = field(default_factory=set)                # task groups on the record
     last_rest: float = 0.0
     last_abort: float = 0.0
-    hold_until: float = 0.0     # a block too near its end sent a chunk's rows back: admit nothing before this
-    late: tuple[str, float] | None = None   # ...that block's job and the seconds it had left
+    # blocks too near their end that sent a chunk's rows back: job -> (when it has ended or idle-released, s left)
+    late: dict[str, tuple[float, float]] = field(default_factory=dict)
 
 
 def _led(app: AppCtx) -> Any:
@@ -1093,8 +1093,8 @@ def _drain_words(drain_s: int) -> str:
     """The pool's drain_period, by its name (a campaign's own drain — cancel(…, "drain") — is another thing)."""
     if drain_s:
         return f"drain_period {drain_s} s: a block takes no new row that long after it starts"
-    return ("no drain_period (the template renders none), so row_walltime_check: a row starts only while its block has "
-            "the row's task_walltime_s left")
+    return ("no drain_period (the template renders none), so each row checks its block's remaining walltime: it starts "
+            "only while its block has the row's task_walltime_s left")
 
 
 def _pool_life(app: AppCtx, plan: _Plan) -> str:
@@ -1501,7 +1501,7 @@ def _admit(app: AppCtx, camp: dict[str, Any]) -> int:
         return 0
     led = _led(app)
     live = _live(app, camp)
-    if _now() < live.hold_until:
+    if _held_until(app, camp, live) is not None:
         return 0
     cid = camp["id"]
     win = _window_of(camp)
@@ -1690,8 +1690,7 @@ def _settle_chunk(app: AppCtx, camp: dict[str, Any], chunk: str, res: Any, err: 
             # — so it goes, and new work gets a fresh block (fix round 1: a 30 s hold kept it busy, never released)
             left = max(0.0, float(got.late_left or 0))
             idle = float(camp.get("max_idletime_s") or ENGINE_IDLE_S) + LATE_IDLE_MARGIN_S
-            live.hold_until = _now() + min(left, idle)
-            live.late = (got.late_job or "?", left)
+            live.late[got.late_job or "?"] = (_now() + min(left, idle), left)
         for key in by:
             if key in done:
                 continue
@@ -2239,17 +2238,37 @@ async def status_campaign(app: AppCtx, cid: str) -> BatchStatus:
     return _campaign_status(app, camp, lst)
 
 
+def _held_until(app: AppCtx, camp: dict[str, Any], live: _Live) -> float | None:
+    """Until when the pool sends nothing: only while EVERY block it knows of is too near its end for a row (fix round
+    2: a hold for one near-end block starved a healthy one, which idled out) — the blocks its rows ran on still inside
+    their walltime, and the near-end ones that sent rows back. Then until the first of those ends or idle-releases,
+    so new work gets a fresh block; None: send."""
+    now = _now()
+    near = {job: until for job, (until, _left) in live.late.items() if until > now}
+    if not near:
+        return None
+    wall = float(camp.get("walltime_s") or 0.0)
+    led = _led(app)
+    healthy = {str(t["job_id"]) for b in led.campaign_batches(camp["id"]) for t in led.tasks(b["id"])
+               if t.get("job_id") and isinstance(t.get("started_at"), int | float)
+               and float(t["started_at"]) + wall > now} - set(near)
+    return None if healthy else min(near.values())
+
+
 def _row_check_words(app: AppCtx, camp: dict[str, Any]) -> str:
-    """What the in-block walltime check (`row_walltime_check`) did, said plainly: a block too near its end that sent
+    """What each row's check of its block's remaining walltime did, said plainly: a block too near its end that sent
     rows back, and until when nothing is sent; blocks whose end could not be read (their rows started unchecked)."""
     if not getattr(_terms_of(camp), "row_walltime_check", False):
         return ""
     out = ""
     live = app.campaigns.get(camp["id"])
-    if live is not None and live.late is not None and _now() < live.hold_until:
-        job, left = live.late
-        out += (f" Block {job} had {left:.0f} s left — too near its end for a row: its rows went back unrun, and the "
-                f"pool sends nothing before {_iso(live.hold_until)} (by then it has ended or idle-released).")
+    for job, (until, left) in (live.late.items() if live is not None else ()):
+        if until > _now():
+            out += f" Block {job} had {left:.0f} s left — too near its end for a row: its rows went back unrun."
+    held = _held_until(app, camp, live) if live is not None else None
+    if held is not None:
+        out += (f" Every block of the pool is that near its end, so it sends nothing before {_iso(held)} (by then one "
+                "has ended or idle-released, and new work gets a fresh block).")
     led = _led(app)
     unknown = sorted({str(t["job_id"]) for b in led.campaign_batches(camp["id"]) for t in led.tasks(b["id"])
                       if t.get("job_id") and t.get("started_at") and t.get("remaining_s") is None})
@@ -2369,10 +2388,10 @@ async def cancel_campaign(app: AppCtx, cid: str, mode: str = "drain") -> CancelR
 def _facility_ends(app: AppCtx, camp: dict[str, Any]) -> str:
     """How a facility endpoint's drained campaign ends, said plainly (the user's choice, 2026-12-02): `draining`, its
     reservation held until its deadline; its blocks end by themselves."""
-    held = ("its reservation ended at its deadline" if camp["state"] == "closed" else
-            f"Draining — reservation held until {_iso(float(camp['deadline']))}")
-    return (f"{held}: a facility endpoint gives hpc-bridge no channel to its scheduler, so nothing here can read or "
-            "end its blocks, and this stays `draining`. Each block ends by itself, released after "
+    held = ("Its reservation ended at its deadline." if camp["state"] == "closed" else
+            f"Draining — reservation held until {_iso(float(camp['deadline']))}.")
+    return (f"{held} A facility endpoint gives hpc-bridge no channel to its scheduler, so nothing here can read or end "
+            "its blocks, and this answer stays `draining`. Each block ends by itself, released after "
             f"{float(camp.get('max_idletime_s') or 0):g} s idle{notices._skipped_end(app)}. A block still pending in "
             "the queue reported nothing and cannot be named here (the user's own qstat/squeue lists it).")
 
@@ -2490,10 +2509,9 @@ def after_stop_facility(app: AppCtx, st: EndpointStatus, camps: list[dict[str, A
     cannot = ("An abort cannot be done on a facility endpoint (hpc-bridge has no channel to its scheduler): "
               if choice == "cancel" else "")
     blocks = "".join(_blocks_words(_left_facility(app, c)) for c in now)
-    ours = (st.notice or "").replace("No block of ours is known to be running there.",
-                                     "No block of the session's own is known to be running there.")
     st.notice = (f"{cannot}Drained — nothing more is admitted: {_named(now)}. Each holds its reservation until its "
-                 f"deadline, and its blocks end by themselves (drain-only on a facility endpoint).{blocks} " + ours)
+                 f"deadline, and its blocks end by themselves (drain-only on a facility endpoint).{blocks} "
+                 f"The session's own block: {st.notice or 'nothing to say.'}")
     return st
 
 

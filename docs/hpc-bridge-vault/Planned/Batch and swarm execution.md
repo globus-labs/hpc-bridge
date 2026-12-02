@@ -783,6 +783,20 @@ The review's findings, each test-first (`tests/test_campaign_phase3b_r1.py`, 18 
 - **Plain words:** "one-node block(s), billed in node-hours"; `drain_period` by its name (a campaign's drain is
   another thing); one name, "pool token (`hpcb_pool`)"; a facility campaign's `binds` without the SSH-only sentence.
 
+#### Phase 3b, fix round 2 (2026-12-02)
+
+Test-first (`tests/test_campaign_phase3b_r2.py`, 5 cases red on `fd2a5ea`):
+- **The late hold is per block** (the simpler sound option, of two): the pool sends nothing only while EVERY block it
+  knows of — those its rows ran on, still inside their walltime, and the near-end ones that sent rows back — is too
+  near its end, and then until the first of those ends or idle-releases. A hold for one near-end block had starved a
+  healthy block of a multi-block pool, which idled out. Dropping the hold was the other option: simpler code, but a
+  one-block pool would then send a no-op task every pass until its block's walltime (up to `task_walltime_s` + 45 s).
+- `handoff.readings` ignores YAML comments in an inline mapping (`# e.g. {max_blocks: 10}` had read as 10).
+- The facility stop's answer is composed: the campaigns' part, then "The session's own block: " and the stop's own
+  words, unaltered (it had patched them with str.replace).
+- A closed facility campaign's cancel reads in sentences ("Its reservation ended at its deadline. … this answer stays
+  `draining`."); the answers say "each row checks its block's remaining walltime", not the field's name.
+
 ### Phase 4: shared service, restricted profile, Python API
 
 **Scope:**

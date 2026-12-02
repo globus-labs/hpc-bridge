@@ -327,6 +327,14 @@ def _literal(s: str) -> Any:
         return _UNSET
 
 
+def _code(line: str) -> str:
+    """A template line without its YAML comment (`# …`, at the line's start or after a space; fix round 2 of batch
+    phase 3b: `# e.g. {max_blocks: 10}` had been read as a value)."""
+    if line.lstrip().startswith("#"):
+        return ""
+    return re.split(r"\s#", line, maxsplit=1)[0]
+
+
 def readings(text: str, yaml_key: str) -> list[tuple[str, Any, Any]]:
     """Every value the template gives its YAML key `yaml_key`: ("lit", value, None) for a literal, ("var", <config
     key>, <its default or _UNSET>) for `{{ key }}` or `{{ key | default(<one literal>) }}` (then `| int` / `| tojson`
@@ -340,11 +348,12 @@ def readings(text: str, yaml_key: str) -> list[tuple[str, Any, Any]]:
         if m is None:
             if "{%" in line and re.search(rf"(?<![\w.]){key}\s*:", line):
                 out.append(("expr", None, None))
-            elif re.search(rf"[{{,]\s*{key}\s*:", line):
+            elif re.search(rf"[{{,]\s*{key}\s*:", _code(line)):
                 # an entry of an inline mapping — `job_status_kwargs: {max_idletime: 30, strategy_period: 5}` (fix
                 # round 1 of batch phase 3b: it had been read as absent): the value up to the entry's end, read as a
                 # line's would be; anything else in that place is not read
-                im = re.search(rf"[{{,]\s*{key}\s*:\s*(\{{\{{.*?\}}\}}|\"[^\"]*\"|'[^']*'|[^,{{}}\s]+)\s*[,}}]", line)
+                im = re.search(rf"[{{,]\s*{key}\s*:\s*(\{{\{{.*?\}}\}}|\"[^\"]*\"|'[^']*'|[^,{{}}\s]+)\s*[,}}]",
+                               _code(line))
                 if im is None:
                     out.append(("expr", None, None))
                     continue

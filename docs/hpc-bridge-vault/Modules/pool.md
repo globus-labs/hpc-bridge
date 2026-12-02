@@ -43,9 +43,10 @@ Same tool, same pool keys; `gpus` there pins one worker per GPU.
   it renders; where it does not, the terms say `row_walltime_check` and `_admit` asks each chunk
   (`chunk_script(need_left_s=)`) to start no row while its block has less than `task_walltime_s` + the wrapper's tail
   + `batch.MARGIN_S` left — read in the block as every row's wrapper reads it (`session_shell.REMAINING_SH`) — sending
-  the rest back (`HPCB_UNSTARTED <i> walltime <s left> <job>`): that block is recorded (blocks_seen; status names it) and
-  the pool sends nothing until it ends or idle-releases, whichever is first (min(its time left, max_idletime +
-  `LATE_IDLE_MARGIN_S`)), so it goes and new work gets a fresh block. An end that cannot be read starts the row; status
+  the rest back (`HPCB_UNSTARTED <i> walltime <s left> <job>`): that block is recorded (blocks_seen; status names it).
+  Only while EVERY block the pool knows of is that near its end (`_held_until`; fix round 2) does the pool send nothing,
+  until the first of them ends or idle-releases (min(its time left, max_idletime + `LATE_IDLE_MARGIN_S`)), so it goes
+  and new work gets a fresh block; a healthy block keeps getting work. An end that cannot be read starts the row; status
   names such blocks (a row there may be cut at the walltime). Pinning (`gpus`) needs `available_accelerators` and
   `max_workers_per_node` rendered; `workers_per_node` needs `max_workers_per_node`; cores / memory_gb / whole_node only
   where the facility takes them (`takes_size_key`). The schema bounds every value (`schema`); a missing account is
