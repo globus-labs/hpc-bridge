@@ -817,7 +817,7 @@ async def test_status_and_cancel_read_job_and_envelope_ids_and_refuse_others(wor
     unknown = await server._cancel(world.app, "env-000000000000", "abort")
     assert unknown.status == "refused", unknown
     names = {t.name for t in await server.mcp.list_tools()}
-    assert "submit_job" in names and len(names) == 18, sorted(names)   # 18: phase 3a's open_campaign
+    assert "submit_job" in names and len(names) == 19, sorted(names)   # 19: swarm phase 2 adds open_swarm
 
 
 def test_minimum_charges_are_a_catalog_fact():

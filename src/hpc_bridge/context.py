@@ -63,6 +63,11 @@ class ShapeRuntime:
     # the block is reaped (idle-release, walltime, or found gone) or its partition or account is switched, so the NEXT
     # block is asked for again.
     spend_confirmed: bool = False
+    # Swarm phase 2 (hpc_bridge.agents): WHO said that yes — the agents (`Agent.id`; "" the implicit one) whose own
+    # confirm_spend covers this block, reset by the confirmation that follows a cleared `spend_confirmed`. One agent's
+    # yes never covers another agent's call (server._agent_not_covered). Empty with `spend_confirmed` set: the implicit
+    # agent's (a yes set directly, as before agents were told apart).
+    confirmed_by: set[str] = field(default_factory=set)
     # When the current block was first confirmed warm (for its walltime), and why it is presumed or known gone.
     # `reap_told`: the agent has been handed that reason once — the call that detects a reap always answers
     # needs_confirmation, even if it carried confirm_spend=True, so the user is asked AFTER learning of the reap.
@@ -638,6 +643,10 @@ class AppCtx:
     # spend question of this process named, as (endpoint, job or "req:<request>"): a yes after that is given knowing.
     earlier: dict[str, EarlierView] = field(default_factory=dict)
     earlier_told: set[tuple[str, str]] = field(default_factory=set)
+    # Swarm phase 2 (hpc_bridge.swarm): the swarms THIS process opened (collected the user's confirmation for), by id:
+    # {"coordinator": its agent id, "deadline_at": wall clock}. While one is before its deadline, every other agent is
+    # refused spend (swarm.worker_refusal). A restarted process enforces none until the coordinator collects again.
+    swarms: dict[str, dict[str, Any]] = field(default_factory=dict)
 
 
 def _facility_shapes(facility: object) -> tuple[str, ...]:

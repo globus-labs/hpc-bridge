@@ -35,6 +35,7 @@ from typing import Any
 from .state import _state_dir
 
 SCHEMA_VERSION = 1
+SWARM_MAX_HOURS = 168.0   # the longest a swarm may run (Aurora `capacity`'s walltime; hpc_bridge.swarm)
 LEASE_STALE_S = float(os.environ.get("HPC_BRIDGE_LEASE_STALE_S", "") or 30.0)
 BUSY_TIMEOUT_MS = 10_000
 # How long a batch's last refused ask for a slot (`batch.want_at`) makes it a contender for the block's shared window:
@@ -79,6 +80,14 @@ class UnknownBatch(LedgerError):
 
 class CampaignNotOpen(LedgerError):
     """The campaign admits nothing now (paused, aborting, closed, or another session's): the state is the text."""
+
+
+class SwarmNotOpen(LedgerError):
+    """A swarm that cannot be opened: unknown, or closed."""
+
+
+class SwarmTermsChanged(LedgerError):
+    """A confirmation for terms the swarm no longer has, or for a swarm no longer waiting for one."""
 
 
 class EnvelopeError(LedgerError):
@@ -549,6 +558,36 @@ create table if not exists campaign (
   closed_at real,
   close_reason text
 );
+create table if not exists swarm (
+  id text primary key,
+  created_at real not null,
+  facility text,
+  endpoint_id text,
+  root_id text,
+  coordinator text not null,
+  identity text not null,
+  terms text not null,
+  digest text not null,
+  state text not null,
+  requested_at real not null,
+  opened_at real,
+  closed_at real,
+  close_reason text,
+  owner_host text,
+  owner_pid integer,
+  owner_start text
+);
+create table if not exists swarm_confirm (
+  seq integer primary key autoincrement,
+  swarm_id text not null,
+  digest text not null,
+  identity text not null,
+  nonce text,
+  iat real,
+  exp real,
+  id_token text,
+  confirmed_at real not null
+);
 """
 
 # A Jobs-mode job's states (batch phase 2a). Admission holds a reservation from `reserved` on; a job the scheduler can
@@ -604,7 +643,8 @@ _ADDED_COLUMNS = {"batch": [("owner_start", "text"), ("want_at", "real"),
                            # batch phase 3a: the chunk (one Globus task) a campaign's row went out in; its rows share
                            # its task id
                            ("chunk", "text")],
-                  "envelope": [("max_concurrent_blocks", "integer")],
+                  # swarm phase 2: the agents whose yes covers the envelope (JSON; none: the implicit agent's)
+                  "envelope": [("max_concurrent_blocks", "integer"), ("agents", "text")],
                   # batch phase 3a, review round 1: when its abort began and its last chunk was actually sent (the
                   # abort's grace counts from the later), and the most blocks a campaign's reservation holds
                   "campaign": [("abort_at", "real"), ("last_send_at", "real")],
@@ -1701,6 +1741,100 @@ class Ledger:
         with self._tx() as c:
             c.execute("insert into event (at, batch_id, kind, data) values (?,?,?,?)",
                       (time.time() if now is None else now, batch_id, kind, json.dumps(data, default=str)))
+
+    # -- swarms (swarm phase 2; vault `Planned/Agent swarms.md` §5, §7) ----------------------------------------------
+    # A swarm's row holds its terms (JSON, the cap and the coordinator among them) and their digest, and the Globus
+    # identity it was asked under. It is open only on a `swarm_confirm` row whose Globus-signed id_token the server
+    # verifies (hpc_bridge.swarm), and it ends at the verified token's iat plus the terms' deadline_hours: no column
+    # holds the deadline. The token is kept for the swarm's life and deleted when it closes.
+    def _close_swarm(self, c: sqlite3.Connection, swarm_id: str, reason: str, at: float) -> None:
+        c.execute("update swarm set state = 'closed', closed_at = ?, close_reason = ? where id = ? and "
+                  "state != 'closed'", (at, reason, swarm_id))
+        c.execute("update swarm_confirm set id_token = null where swarm_id = ?", (swarm_id,))
+        c.execute("insert into event (at, batch_id, kind, data) values (?,?,?,?)",
+                  (at, swarm_id, "swarm.close", json.dumps({"reason": reason})))
+
+    def _close_lapsed(self, c: sqlite3.Connection, at: float) -> None:
+        """Close every open swarm whose time is up (and delete its token), whichever server opened it: a swarm's time
+        is its newest confirmation's iat plus its terms' deadline_hours (at most SWARM_MAX_HOURS). Read from the
+        columns: closing early is always safe, and opening is the server's, on the verified token."""
+        for r in c.execute("select id, terms from swarm where state = 'open'").fetchall():
+            hours = min(float(json.loads(r["terms"]).get("deadline_hours") or 0.0), SWARM_MAX_HOURS)
+            signed = c.execute("select max(iat) from swarm_confirm where swarm_id = ? and id_token is not null",
+                               (r["id"],)).fetchone()[0]
+            if signed is None or float(signed) + hours * 3600.0 <= at:
+                self._close_swarm(c, r["id"], "its deadline passed", at)
+
+    def ask_swarm(self, swarm_id: str, *, facility: str | None, endpoint_id: str | None, root_id: str | None,
+                  coordinator: str, identity: str, terms: dict[str, Any], digest: str, owner: Owner,
+                  now: float | None = None) -> dict[str, Any]:
+        """The swarm this agent asks for on these terms: the one it already asked for (requested, or open and not yet
+        past its time), else a new one. In ONE BEGIN IMMEDIATE transaction, which first closes the swarms whose time is
+        up: two servers asking at once make one, and an expired swarm's token never outlives it."""
+        at = time.time() if now is None else now
+        with self._tx(immediate=True) as c:
+            self._close_lapsed(c, at)
+            r = c.execute("select * from swarm where coordinator = ? and digest = ? and state in ('requested', 'open') "
+                          "order by created_at limit 1", (coordinator, digest)).fetchone()
+            if r is not None:
+                return dict(r)
+            c.execute("insert into swarm (id, created_at, facility, endpoint_id, root_id, coordinator, identity, "
+                      "terms, digest, state, requested_at, owner_host, owner_pid, owner_start) "
+                      "values (?,?,?,?,?,?,?,?,?,'requested',?,?,?,?)",
+                      (swarm_id, at, facility, endpoint_id, root_id, coordinator, identity,
+                       json.dumps(terms, sort_keys=True), digest, at, owner.host, owner.pid, owner.started))
+            c.execute("insert into event (at, batch_id, kind, data) values (?,?,?,?)",
+                      (at, swarm_id, "swarm.request", json.dumps({"coordinator": coordinator, "digest": digest})))
+            return dict(c.execute("select * from swarm where id = ?", (swarm_id,)).fetchone())
+
+    def swarm(self, swarm_id: str) -> dict[str, Any] | None:
+        r = self._con.execute("select * from swarm where id = ?", (swarm_id,)).fetchone()
+        return None if r is None else dict(r)
+
+    def add_swarm_confirm(self, swarm_id: str, *, digest: str, identity: str, nonce: str | None, id_token: str,
+                          iat: float | None = None, exp: float | None = None, now: float | None = None) -> None:
+        """The user's confirmation (written by `hpc-bridge confirm`), only while the swarm still waits for one on the
+        terms shown (`digest`): checked and written in one BEGIN IMMEDIATE transaction. The id_token is what the server
+        verifies; the other columns are for reading."""
+        at = time.time() if now is None else now
+        with self._tx(immediate=True) as c:
+            r = c.execute("select state, digest from swarm where id = ?", (swarm_id,)).fetchone()
+            if r is None or r["state"] != "requested":
+                raise SwarmTermsChanged(f"swarm {swarm_id} is not waiting for a confirmation")
+            if r["digest"] != digest:
+                raise SwarmTermsChanged(f"swarm {swarm_id}'s terms changed since they were shown")
+            c.execute("insert into swarm_confirm (swarm_id, digest, identity, nonce, iat, exp, id_token, "
+                      "confirmed_at) values (?,?,?,?,?,?,?,?)",
+                      (swarm_id, digest, identity, nonce, iat, exp, id_token, at))
+            c.execute("insert into event (at, batch_id, kind, data) values (?,?,?,?)",
+                      (at, swarm_id, "swarm.confirm", json.dumps({"digest": digest})))
+
+    def swarm_confirms(self, swarm_id: str) -> list[dict[str, Any]]:
+        return [dict(r) for r in self._con.execute("select * from swarm_confirm where swarm_id = ? order by seq",
+                                                   (swarm_id,))]
+
+    def open_swarm(self, swarm_id: str, *, now: float | None = None) -> dict[str, Any]:
+        """requested -> open, in one BEGIN IMMEDIATE transaction (an open swarm is returned as it is)."""
+        at = time.time() if now is None else now
+        with self._tx(immediate=True) as c:
+            r = c.execute("select * from swarm where id = ?", (swarm_id,)).fetchone()
+            if r is None or r["state"] not in ("requested", "open"):
+                raise SwarmNotOpen(f"swarm {swarm_id} is " + ("unknown" if r is None else str(r["state"])))
+            if r["state"] == "requested":
+                c.execute("update swarm set state = 'open', opened_at = ? where id = ?", (at, swarm_id))
+                c.execute("insert into event (at, batch_id, kind, data) values (?,?,?,?)",
+                          (at, swarm_id, "swarm.open", json.dumps({})))
+            return dict(c.execute("select * from swarm where id = ?", (swarm_id,)).fetchone())
+
+    def close_swarm(self, swarm_id: str, *, reason: str, now: float | None = None) -> dict[str, Any] | None:
+        """End a swarm (its coordinator's cancel, the user's `hpc-bridge close`, its deadline, a confirmation that no
+        longer verifies) and delete its confirmations' tokens, in one BEGIN IMMEDIATE transaction. A closed swarm stays
+        closed."""
+        at = time.time() if now is None else now
+        with self._tx(immediate=True) as c:
+            self._close_swarm(c, swarm_id, reason, at)
+            r = c.execute("select * from swarm where id = ?", (swarm_id,)).fetchone()
+        return None if r is None else dict(r)
 
 
 class _Tx:

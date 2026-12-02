@@ -2,9 +2,17 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
-from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, field_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    PrivateAttr,
+    SerializerFunctionWrapHandler,
+    field_validator,
+    model_serializer,
+)
 
 NodeHours = float
 
@@ -431,7 +439,20 @@ class JobStatus(BaseModel):
     env_failed: EnvInfo | None = None
 
 
-class ShellOutcome(BaseModel):
+class _OmitsNullReason(BaseModel):
+    """An answer whose `reason` is left out when it is None, so a client that never meets a refusal sees no new field
+    (swarm phase 2). Pydantic's own serializer, so the structured result and its text both leave it out; the JSON schema
+    is unchanged. (Works on every pydantic 2.x: no new floor.)"""
+
+    @model_serializer(mode="wrap")
+    def _omit_null_reason(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        out = handler(self)
+        if isinstance(out, dict) and out.get("reason") is None:
+            out = {k: v for k, v in out.items() if k != "reason"}
+        return cast("dict[str, Any]", out)
+
+
+class ShellOutcome(_OmitsNullReason):
     # needs_confirmation: a scheduler compute shape whose spend hasn't been acknowledged — the
     # command was NOT dispatched and no block was started (run ensure_endpoint_up(confirm_spend=True)).
     # running: the command was dispatched and is STILL executing past the client sync-wait — it was
@@ -439,7 +460,11 @@ class ShellOutcome(BaseModel):
     # to the block walltime, and the block stays warm because a running task keeps it busy.
     # env_building (block environments): NOTHING ran — the session's env is being built, or rebuilt after a purge, on
     # the login node (free); the same command can be sent again once it is ready.
-    phase: Literal["complete", "cold_start", "failed", "needs_confirmation", "needs_account", "running", "env_building"]
+    # refused (swarm phase 2): nothing ran — `reason` says why (swarm_worker: a swarm is open and this call's
+    # confirm_spend is a spend only its coordinator may start).
+    phase: Literal["complete", "cold_start", "failed", "needs_confirmation", "needs_account", "running", "env_building",
+                   "refused"]
+    reason: str | None = None   # omitted when None (_OmitsNullReason)
     exit_code: int | None = None
     stdout: str = ""
     stderr_snippet: str = ""
@@ -543,7 +568,7 @@ class SizingProposal(BaseModel):
     evidence: list[dict[str, Any]] = Field(default_factory=list)
 
 
-class EndpointStatus(BaseModel):
+class EndpointStatus(_OmitsNullReason):
     # needs_confirmation: a scheduler compute block was requested without an explicit spend
     # acknowledgement — nothing was provisioned; re-call with confirm_spend=True to proceed.
     # draining: stop_endpoint did NOT confirm that spend stopped. Two cases, which the notice and
@@ -565,7 +590,11 @@ class EndpointStatus(BaseModel):
     # (Expanse, live 2026-09-04: stop + delete take ~3 min on its filesystem, past the client's tool window.)
     # needs_account: the facility requires an allocation account for every block and none is set — nothing was
     # provisioned; re-call with account=… (a LOGIN NAME is not an account) and confirm_spend=True to proceed.
-    status: Literal["up", "provisioning", "down", "needs_confirmation", "needs_account", "draining", "tearing_down"]
+    # refused (swarm phase 2): nothing was set or started — `reason` says why (swarm_worker: a swarm is open and a
+    # billed block is a spend only its coordinator may start).
+    status: Literal["up", "provisioning", "down", "needs_confirmation", "needs_account", "draining", "tearing_down",
+                    "refused"]
+    reason: str | None = None   # omitted when None (_OmitsNullReason)
     block_state: Literal["warm", "cold", "provisioning"]
     endpoint_id: str | None = None
     session_spend: NodeHours = 0.0
@@ -1092,3 +1121,63 @@ class PreauthStatus(BaseModel):
     preauth_command: str | None = None  # needs_terminal: the user opens it themselves (a password was asked)
     notice: str | None = None
 
+
+# ---- swarm phase 2 (hpc_bridge.swarm; vault `Planned/Agent swarms.md` §7, §13 "Phase 2") ----------------------------
+
+class SwarmTerms(BaseModel):
+    """What a swarm may start and bill, in the scheduler's own words: the job(s) it would submit (`request`, as a user
+    writes it), how many agents and nodes, the walltime, the queue and account, and the most it can cost. One job of
+    agents × nodes_per_agent nodes the agents share (`job_per_agent` False), or one job of nodes_per_agent nodes per
+    agent (True). `hours_per_agent`: the node-hours one agent may hold (its nodes × the walltime). `worst_case` = jobs ×
+    nodes_per_job × the walltime (at least the queue's minimum charge) × `rate` (per node-hour); `cap` defaults to it.
+    `deadline_hours` counts from the open. `binds`: what the swarm's budget can and cannot bind. The user confirms
+    exactly these terms (their digest)."""
+
+    facility: str | None = None
+    scheduler: str = "slurm"
+    coordinator: str = ""   # the agent that asked (its `_meta` id; "" the implicit agent): signed with the rest
+    agents: int
+    nodes_per_agent: int = 1
+    job_per_agent: bool = False
+    jobs: int
+    nodes_per_job: int
+    walltime: str
+    queue: str | None = None
+    account: str | None = None
+    request: str
+    hours_per_agent: float
+    deadline_hours: float
+    cap: float
+    unit: str = "billing units"
+    rate: float
+    worst_case: float
+    basis: str = ""
+    binds: str = ""
+
+
+class SwarmInfo(BaseModel):
+    """A swarm: `state` requested (waiting for the user's own confirmation) | open (confirmed; phase 2 starts nothing
+    on it yet). `coordinator`: the agent that asked for it — the only one that may start spend while it is open.
+    Times are the wall clock (epoch seconds)."""
+
+    swarm_id: str
+    state: Literal["requested", "open", "closed"]
+    coordinator: str = ""
+    requested_at: float
+    opened_at: float | None = None
+    deadline_at: float | None = None
+
+
+class SwarmResult(_OmitsNullReason):
+    """open_swarm's answer. phase: needs_confirmation (nothing is open or started: `terms`, their `digest`, and the
+    `confirm_command` the USER runs in their own terminal; `reason` out_of_band — no confirmation yet — or
+    confirmation_invalid — one was found that does not prove the user's fresh yes to these terms) | open (`swarm`) |
+    refused (`reason`: swarm_worker, invalid, no_facility, no_login, unknown_swarm). `notice` says what to do next."""
+
+    phase: Literal["needs_confirmation", "open", "refused"]
+    reason: str | None = None   # omitted when None (_OmitsNullReason)
+    swarm: SwarmInfo | None = None
+    terms: SwarmTerms | None = None
+    digest: str | None = None
+    confirm_command: str | None = None
+    notice: str | None = None

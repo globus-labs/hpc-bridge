@@ -1,7 +1,7 @@
 # Agent swarms: design
 
 > [!abstract] In one line
-> Designed 2026-12-02; not built. A harness's swarm (first: Google Antigravity's swarm mode) in which each agent, perhaps by class, gets its own HPC node with a persistent session. The node's work goes through an Academy **counterpart** running inside the job: the [[Job stewards|steward]] generalised. The job's lifecycle goes through Globus Compute's free login shape, as Jobs mode does ([[jobs]]). A **swarm core** inside the hpc-bridge process holds one envelope with one approval (confirmed out of band), one owner of the swarm's job, the table of agent ↔ node ↔ counterpart, the leases, a collector and the accounting. First target: ALCF Aurora. Test application: in-silico modelling of enzyme reactions and their products. Decisions D7–D17 are the user's (2026-12-02). Phase 1, a free probe spike of Antigravity, is being built.
+> Designed 2026-12-02. **Phase 2 is built** (branch `feat/swarm-phase2`: agent-keyed state, `open_swarm`, the out-of-band `hpc-bridge confirm`; §13 "Phase 2, as built"); phases 3–5 are not. A harness's swarm (first: Google Antigravity's swarm mode) in which each agent, perhaps by class, gets its own HPC node with a persistent session. The node's work goes through an Academy **counterpart** running inside the job: the [[Job stewards|steward]] generalised. The job's lifecycle goes through Globus Compute's free login shape, as Jobs mode does ([[jobs]]). A **swarm core** inside the hpc-bridge process holds one envelope with one approval (confirmed out of band), one owner of the swarm's job, the table of agent ↔ node ↔ counterpart, the leases, a collector and the accounting. First target: ALCF Aurora. Test application: in-silico modelling of enzyme reactions and their products. Decisions D7–D17 are the user's (2026-12-02). Phase 1, a free probe spike of Antigravity, ran on the CLI (§2); its App runs wait.
 
 _Design lead's draft, 2026-12-02. Inputs: the user's decisions of 2026-12-02; the batch design ([[Batch and swarm execution]]: the envelope §3, the ledger §4, ending honestly §5, sharing one pool §6 with D1, templates and pools §7, phases 3a, 3b and 4, D1–D6); the steward spikes ([[Job stewards]], Tiers 1 and 2); [[Batch spikes Polaris 2026-11-30]]; the modules [[pool]], [[jobs]] and [[handoff]]. Also a research report on Antigravity's swarm mode (2026-12-02; App 2.37.0, CLI `agy` 1.5.22, Python SDK 0.1.24; a working file, not kept in the repo), whose confidence tags are kept below. And Aurora's queues and login node, read live and read-only over the user's SSH on 2026-12-02 (`qstat -Qf`), with ALCF's user guides. No product code. **The decisions continue the batch design's numbering** (D1–D6 are there), so one D-number names one decision across both notes._
 
@@ -205,7 +205,14 @@ The roles keep honest agents in their lanes and make mistakes loud. They do not 
 
 A relayed `confirm_spend=True` from the coordinator opens nothing. **Spend cannot start without the user.** This is the credential handoff's pattern ([[MFA and interactive SSH auth]]): the human acts in their own terminal, never through the agent.
 
-**A trap in "out of band" (a proposal).** Antigravity's agents have their own terminal tool on the user's machine, and under Turbo it runs with no prompt. An agent could run `hpc-bridge confirm` itself. So the confirmation must need something an agent cannot supply: the proposal is a fresh Globus sign-in in the browser (`prompt=login`, the user's password and MFA, an `auth_time` after the request), started by the command, as the in-terminal login is ([[In-terminal Globus login]]). Open: O4.
+**A trap in "out of band" (a proposal).** Antigravity's agents have their own terminal tool on the user's machine, and under Turbo it runs with no prompt. An agent could run `hpc-bridge confirm` itself. So the confirmation must need something an agent cannot supply: a fresh Globus sign-in in the browser (`prompt=login`, the user's password and MFA), started by the command, as the in-terminal login is ([[In-terminal Globus login]]). Settled by D18.
+
+_Amended after the live checks of 2026-12-02:_ Globus Auth's id_tokens carry **no `auth_time`**. They carry **`last_authentication`**, Globus's time of the user's last actual sign-in. Freshness is three verified claims, each checked by hpc-bridge in `confirm` and on every server-side trust decision:
+- the nonce, which is bound to the swarm's random id and its terms' digest;
+- the token's `iat`, between the request and now (each widened by 5 minutes of clock skew);
+- `last_authentication`, in the same window. It shows the user entered their credentials again for this request; a token without it confirms nothing.
+
+Globus enforcing `prompt=login` was also observed live (the credentials were asked again). The `last_authentication` check makes that verified by hpc-bridge, not only promised by Globus.
 
 **While a swarm is open (a proposal),** every other spend path in that process (`ensure_endpoint_up` with a compute shape, `submit_job`, `run_batch` starting a block, `open_campaign`, `export_handoff`) needs the out-of-band step too, since the relayed yes proves nothing there either. Workers are refused those tools by role, where their identity is known.
 
@@ -346,6 +353,56 @@ The report's decision rules apply: one PID and a per-worker hook id keep D9 as w
 - The `swarm` and `swarm_agent` tables, `open_swarm`'s terms and the out-of-band confirmation (`hpc-bridge confirm`, with the sign-in O4 settles), the per-agent max in the reservation, idempotency keys.
 - Failing first: a relayed `confirm_spend=True` opens nothing; two agents' sessions never share a shell; one agent's yes never covers another; a worker's spend call is refused; a repeated key gets the first answer.
 
+**Phase 2, as built (2026-12-02, branch `feat/swarm-phase2`; modules [[agents]], [[swarm]], [[confirm]]).**
+
+What it is: hpc-bridge still connects one agent to compute. When a harness runs several agents through one server, each is told apart by its request's own `_meta`, with no new argument on any tool. Each agent gets its own shell, its own spend yes on a block, and its own yes on a budget envelope. A swarm's budget is asked for with one new tool, `open_swarm`. It states the terms as the scheduler line a user would write, with their worst case. It opens only after the USER runs `hpc-bridge confirm swm-…` in their own terminal, a fresh Globus sign-in. While it is open, only the agent that asked may start spend. It ends at its deadline, by its coordinator's `cancel("swm-…")`, or by the user's `hpc-bridge close swm-…`. Nothing is submitted yet. Tests: `tests/test_swarm_phase2.py` (stage A `c0a5ea0`: strict xfails; green by mark removal), `tests/test_swarm_phase2_r1.py` (fix round 1), the scripted cell `swarm_open_out_of_band` and its hermetic tests (`agentic/harness/test_swarm_scenarios.py`, the real tools in-process included).
+
+- **Cut at the checkpoint (the user's simplicity direction), against the sketch above and §11:**
+  - `agent_id` on every tool: identity is `_meta` only. **A harness without per-agent `_meta`, such as Claude Code's subagents sharing one server, is ONE implicit agent in phase 2.** An explicit `agent_id` may return if a harness needs it.
+  - `idempotency_key` and a `swarm_request` table: the same request again (same agent, same terms digest) is the same swarm in its current state. Replay keys belong to phase 3's commands, if anywhere.
+  - `mode`, `max_jobs`, `max_nodes_per_job`, `at_deadline`, `dead_man_minutes`, `per_agent_hours` and the plural queues and accounts: derived, or fixed defaults shown in the terms.
+  - `open_swarm` keeps `agents` and `walltime` (required), and `nodes_per_agent`, `job_per_agent` (both modes, D10; default False, the shared N-node job), `queue`, `account`, `cap`, `deadline_hours` and `swarm_id`, all optional.
+- **Consent is a Globus-signed token, verified every time** (fix round 1; the revised ruling supersedes the checkpoint's "no id_token at rest").
+  - `swarm_confirm` keeps the id_token the user's sign-in returned, for the swarm's life, and deletes it when the swarm closes or expires. An id_token grants no API access; its nonce binds it to the swarm id and the terms' digest.
+  - On every trust decision the server verifies Globus's signature and audience (the keys fetched once per process; `exp` not checked). Those decisions are opening a requested swarm, collecting an open one again (after a restart, say), and the same request asked again.
+  - It takes `sub`, nonce, `iat` and `last_authentication` from the VERIFIED claims, never the row's columns, and hashes the terms again against the stored digest. `iat` and `last_authentication` must fall between the request and now, each widened by 5 minutes of clock skew (`SKEW_S`). A token without `last_authentication`, or whose `exp` precedes its `iat`, is refused. (Fix rounds 3 and 4: `auth_time` is not read, since Globus does not send it.)
+  - A row whose state says open with no verifiable token is NOT open; a state flip or a terms edit opens nothing.
+  - **What this is:** guard rails against a relayed or forged consent. It is not a boundary against an agent that holds the user's own shell, which can drive the user's own browser session (D13).
+- **Fix round 2:**
+  - **The deadline** is the verified token's `iat` (the user's sign-in; fix round 3, as Globus sends no `auth_time`) plus the terms' `deadline_hours` (at most 168 h). No column holds it, so editing the ledger cannot extend a swarm, and re-opening one gives no fresh window.
+  - **Globus unreachable vs. a bad confirmation:**
+    - When Globus's configuration or keys cannot be fetched (a network blip), nothing changes: the swarm and its roles stay as they were, and the answer (`globus_unreachable`) says so.
+    - A failed signature fetches the keys once more (Globus may rotate them).
+    - An open swarm whose confirmation no longer verifies (a bad signature, hpc-bridge's login now another identity) is closed, so the same terms can be asked for again.
+    - Each such answer names `cancel("swm-…")` and `hpc-bridge close`.
+  - **The decoder** is pinned to Globus's production Auth, whatever `GLOBUS_SDK_ENVIRONMENT` or `GLOBUS_SDK_SERVICE_URL_AUTH` say, and checks the issuer.
+  - **Lapsed swarms:** `ask_swarm` closes every swarm whose time is up, deleting its token, whichever server opened it.
+  - **The coordinator's agent id** is part of the signed terms; the row's column is only for lookups.
+  - **The sign-in message** is at most 255 characters in every case.
+  - **A null `reason`** is dropped by a pydantic serializer that works on every 2.x, so there is no new dependency floor.
+  - **No migration:** ledgers made by the unreleased schemas of `8047524`/`e1e8fdb` (`deadline_at`, `cap`, `swarm_agent`) get none. Those schemas never shipped; a development ledger can be deleted.
+- **The sign-in page names the terms:** `session_message` carries the scheduler line, the cap, the deadline and the digest. Neither the SDK nor its installed docs state a limit; it is kept to 255 characters, the job line shortened first.
+- **A swarm ends:** at its deadline (closed on the next look; the same terms can be asked for again), by its coordinator's `cancel("swm-…")`, or by the user's `hpc-bridge close swm-…` (when the coordinator is gone). Every refusal names both. Phase 2 submits nothing, so closing ends only the swarm and its roles.
+- **One agent's envelope is not another's** (fix round 1): `envelope.agents` records the agents whose yes covers a budget envelope, as `ShapeRuntime.confirmed_by` does for a block. Another agent's `submit_job`, `open_campaign` or `run_batch(campaign_id=…)` riding it answers `needs_confirmation` (`envelope_other_agent`); its own `confirm_spend=True` adds it.
+- **The implicit agent cannot reach a named agent's shell:** a session id of the form `ag-<tag>-…` from a call with no `_meta` is refused.
+- **The live check (2026-12-02, free; nothing was submitted):**
+  - The user ran the branch's `hpc-bridge confirm` against a test swarm. The terms were shown, `prompt=login` was enforced (the credentials were asked again), and the `session_message` with the terms appeared on Globus's page. `sub` matched, the nonce was echoed and matched, and `iat`/`exp` were present.
+  - Globus's id_tokens carry **no `auth_time`**, so that build failed closed.
+  - **Fix round 3 (the user's decision):** freshness is the swarm-bound nonce, plus `iat` in [the request − 300 s, now + 300 s], plus Globus enforcing `prompt=login`, and `auth_time` is no longer read. The deadline counts from `iat`, and the `auth_time` column is gone (an unreleased schema).
+  - **The second run (78b557c) passed end to end:**
+    - `confirm` wrote the confirmation;
+    - the server verified the signature, audience and issuer against Globus Auth;
+    - the nonce was echoed and `sub` matched;
+    - `iat` was 16 s after the request;
+    - `close` left no tokens.
+  - The verified claims were `acr`, `amr`, `at_hash`, `aud`, `exp`, `iat`, `identity_provider`, `identity_provider_display_name`, `identity_set`, `iss`, **`last_authentication`**, `name`, `nonce`, `organization`, `preferred_username` and `sub`.
+  - **Fix round 4:** `last_authentication`, Globus's time of the user's last actual sign-in, must fall in the same window as `iat`, in `confirm` and on every server-side trust decision; a token without it fails closed, the message naming it. So "the user re-entered their credentials" is verified by hpc-bridge, not only promised by Globus for `prompt=login`. `confirm` prints `last_authentication: <time> (after the request: yes/NO)`.
+- **Removed in fix round 1 (simplicity):** the phase-3 reservation (`swarm_agent`, `reserve_swarm_agent`) had no product caller and ignored the queue's minimum charge; phase 3 writes it against `worst_case`. The terms no longer promise phase 3 (`at_deadline`, `dead_man_minutes`). The cap is stored once, in the terms. A null `reason` is left out of answers.
+- **Phase-3 items recorded here:**
+  - §7 proposed that, while a swarm is open, every spend path of the COORDINATOR also needs the out-of-band step. Phase 2 keeps the coordinator's in-chat floors (`ensure_endpoint_up`, `submit_job` and the rest ask as before) and refuses only workers.
+  - Roles are this process's (`AppCtx.swarms`, until the deadline): a restarted server enforces none until the coordinator collects again.
+  - A stop question for a swarm that can bill (`swarms=`, §9): nothing bills in phase 2.
+
 **Phase 3: the counterpart, the swarm's job, assignment, leases and the dead-man switch.**
 - The steward becomes the counterpart (§10), shipped as a file with its venv laid down over the login shape.
 - Jobs mode writes the swarm's job: separate (one counterpart) and shared (one per node).
@@ -404,6 +461,13 @@ The report's decision rules apply: one PID and a per-worker hook id keep D9 as w
 **D17. The harness's account and delivery.** The user's Antigravity account is personal (consumer). hpc-bridge ships to Antigravity as a plugin (skills, the MCP server, the identity hook). The harness runs on the user's machine, never from a job (the split-brain hazard and the nested-launch fork bomb) and never on a login node.
 
 **D18. The launch confirmation is a fresh Globus sign-in** (the user's choice, 2026-12-02). Confirming a swarm's envelope opens a Globus sign-in in the user's browser, bound to that one envelope; an agent cannot complete the user's login or MFA, so the yes is provably the user's. A plain terminal command was rejected: the harness's own terminal tool (or its browser agent) could run it.
+
+_Amended by the live checks of 2026-12-02 (the user's decisions):_ Globus's id_tokens carry no `auth_time`, and do carry `last_authentication`, its time of the user's last actual sign-in. Freshness rests on three verified claims:
+- the nonce, `confirm_nonce(swarm_id, digest)`: a token carrying it proves a sign-in completed after this request, for exactly these terms;
+- `iat` between the request and now, each widened by 5 minutes;
+- `last_authentication` in the same window: the credentials were entered again for this request. A token without it confirms nothing.
+
+Globus enforcing `prompt=login` was observed too, and the `last_authentication` check makes it something hpc-bridge verifies. The swarm's deadline counts from the verified `iat`.
 
 **D19. The dead-man switch's wait is set per swarm, default 60 minutes** (the user's choice, 2026-12-02). The coordinator sets it at launch and the terms show it. A short laptop sleep or network blip does not end the swarm; an abandoned swarm idles at most that long before its counterparts end the job.
 

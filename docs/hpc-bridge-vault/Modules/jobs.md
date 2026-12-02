@@ -65,5 +65,7 @@
 
 **`RESERVATIONS` (batch phase 3a).** A campaign's whole-life reservation (source `campaign`, [[pool]]) is treated as a confirmed block's (`pool_block`): never metered, listed, cancelled or asked about as a job; it keeps its envelope draining until the campaign closes. `add_envelope` takes `max_concurrent_blocks`. `cancel("env-…", mode)` drains or aborts the envelope's live campaigns (`pool.cancel_campaign`), names what of them can still bill, and closes the envelope only when none is left (fix round 1).
 
+**One agent's yes, one agent's envelope (swarm phase 2, [[agents]]).** `envelope.agents` lists the agents whose yes covers the envelope (`covers`; none recorded: the implicit agent's). The yes that opens or rebinds an envelope records its agent alone (`add_agent(…, only=True)`). This session's envelope admits another agent's job (`submit_job`), campaign (`pool.open_campaign`) or campaign rows (`pool.run_into`) only on that agent's own `confirm_spend=True`, which adds it; without it the answer is `needs_confirmation`, reason `envelope_other_agent`, and nothing is reserved.
+
 ## See also
 [[meter]] · [[ledger]] · [[batch]] · [[server]] · [[scheduler_ops]] · [[Batch and swarm execution]] · [[Resource requests]] · [[envs]]
