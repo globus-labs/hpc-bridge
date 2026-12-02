@@ -57,6 +57,21 @@ Swarm mode is a preview, three weeks old on 2026-12-02. Tags are the research re
 | Antigravity's SSH-host mode fails on shared `$HOME` (`SHARED_HOME_UNSUPPORTED`) and forces `ControlMaster=no` (an MFA per connection) | The harness runs on the laptop; hpc-bridge talks to Aurora | confirmed |
 | Business and enterprise accounts need an admin for `/swarm`, allowlist MCP by command and arguments, and lack Remote Agents and Auto mode | The user's account is personal (consumer) (D17) | confirmed |
 
+**The probe spike's results (2026-12-02, CLI `agy` 1.5.22, headless, a throwaway HOME; runs 1 and 1b of `spikes/antigravity/RUNBOOK.md`).** These supersede the tags above where they differ:
+
+| Finding | Run | What it settles |
+|---|---|---|
+| **Workers added clean have no MCP tools** ("no MCP tools declared"); only the coordinator has `call_mcp_tool`. **Workers forked from the coordinator's conversation do** | 1, 1b | The skill must tell the coordinator to fork every worker that needs hpc-bridge (§6) |
+| **One** `probe` process and **one** `eager` process served the coordinator and both workers | 1b | U1 for the CLI: one shared process (D9). The App is still open |
+| `_meta["antigravity.google/root_conversation_id"]` was the same on every call, lazy and eager | 1b | U2 for the CLI: the swarm's id |
+| **`_meta["antigravity.google/conversation_id"]` is per worker** (coordinator, w1, w2 each their own), and equals the PreToolUse hook's `conversationId` on all 9 calls | 1b | **Agent identity comes from the request itself**, set by the harness, not the model (§5). The research had this as "no per-worker id" |
+| The hook fires inside forked workers, each with its own id | 1b | U3: a cross-check, no longer needed for identity |
+| Nested arguments arrived exactly on both the lazy (`call_mcp_tool`) and eager paths | 1b | The corruption bug does not reproduce on 1.5.22; flat arguments stay a safe default |
+| Permission rules of the form `mcp(<plugin>_<server>/*)` allowed the plugin's tools in a headless run | 1, 1b | The rule name for a plugin server |
+| When `agy` exits, each server gets stdin EOF (no signal) | 1, 1b | Part of U4: the host's exit is a clean, detectable end. Killed and Waiting workers (interactive) are still open |
+
+Still open: the App (U1, U2), killed and Waiting workers (U4), ask rules (U5), custom agent types for workers (U6), timeouts and `background` (U7). The App runs wait for a time that suits the user.
+
 Dynamic Workflows (`type_name` = a custom agent) and an SDK launcher give a class per agent and, for the SDK, a process per agent. The report rates them a better fit than `/swarm` for "N agents, one class each". `/swarm` comes first by the user's choice (D7); the core must not depend on which route made the agents.
 
 **Version floors:** CLI ≥ 1.5.8 (ask rules on eager tools) and ≥ 1.5.22 (`rootConversationId` in hooks, inside subagents too).
@@ -137,9 +152,10 @@ The user's design (b) (D8). The stateful job is a coupling between a swarm agent
 **A daemon** (D1's, phase 4) becomes the core's home only if the spike shows a process per worker at scale (hundreds of hpc-bridge processes, each with its own SSH, Globus and AMQP clients), or for Remote Agents. This narrows D1 for swarms; it does not reverse it.
 
 **Agent identity, in order of trust:**
-1. **The hook's stamp.** A plugin PreToolUse hook writes the worker's `conversationId` into an `agent_id` argument with `overwrite`, which wins over any value the model wrote. Unverified inside workers (U3).
-2. **The swarm's id**, from `_meta`'s `root_conversation_id`. It keys the swarm and its envelope, never a worker (U2).
-3. **A name the model supplies** (`@w1`). Best effort only: a model can get it wrong. Where only this exists, the per-agent max is best effort, and the user is told so in the terms.
+1. **The request's own `_meta["antigravity.google/conversation_id"]`**, per worker, set by the harness (the probe, 2026-12-02, CLI 1.5.22). It keys every agent's state. The App is still to be checked.
+2. **The hook's stamp**, a cross-check: a plugin PreToolUse hook writes the worker's `conversationId` into an `agent_id` argument with `overwrite` (it fires inside forked workers with their own id, the probe). It matters only where `_meta` lacks the id.
+3. **The swarm's id**, from `_meta`'s `root_conversation_id`. It keys the swarm and its envelope, never a worker (the same on every call, the probe).
+4. **A name the model supplies** (`@w1`). Best effort only: a model can get it wrong. Where only this exists, the per-agent max is best effort, and the user is told so in the terms.
 
 A **handle** (§6) binds a worker to its node. Where the hook works, a handle is also bound to the first `agent_id` that uses it, and refused from any other.
 
@@ -150,6 +166,8 @@ A **handle** (§6) binds a worker to its node. Where the hook works, a handle is
 - `swarm_request`: idempotency keys and the first answer each got (§8).
 
 ## 6. Roles: the coordinator and the workers
+
+**Workers that use hpc-bridge are forked from the coordinator** (the probe, 2026-12-02): a worker added clean gets no MCP tools in Antigravity 1.5.22. The skill tells the coordinator so.
 
 | | **Coordinator** | **Worker** |
 |---|---|---|
@@ -311,7 +329,7 @@ This live reading differs from the batch design in two places: §8's handoff not
 
 ## 13. Phasing
 
-**Phase 1: the Antigravity probe spike** (being built). Free: Antigravity quota only, no HPC. A fake MCP server (`probe`) that logs its process, every call's `_meta` and its exit, wrapped as a plugin with a PreToolUse hook that stamps `agent_tag`. Runs: `/swarm` in the CLI and the App; kill, Waiting, quit and restart; an ask rule under Default, Turbo and the skip flag; a Dynamic Workflow with a custom agent; a 200 s call; optionally the SDK and ACP routes. It settles U1–U8:
+**Phase 1: the Antigravity probe spike** (built; CLI runs 1 and 1b done 2026-12-02, results in §2; the App runs wait). Free: Antigravity quota only, no HPC. A fake MCP server (`probe`) that logs its process, every call's `_meta` and its exit, wrapped as a plugin with a PreToolUse hook that stamps `agent_tag`. Runs: `/swarm` in the CLI and the App; kill, Waiting, quit and restart; an ask rule under Default, Turbo and the skip flag; a Dynamic Workflow with a custom agent; a 200 s call; optionally the SDK and ACP routes. It settles U1–U8:
 - **U1:** do workers share one hpc-bridge process, in the CLI and the App?
 - **U2:** is `root_conversation_id` the same for every worker; does the App send it; does `call_mcp_tool` pass `_meta` through?
 - **U3:** does PreToolUse fire inside workers with each one's own `conversationId`, and can `overwrite` stamp it into `call_mcp_tool`'s arguments?
