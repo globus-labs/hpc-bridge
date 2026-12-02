@@ -103,23 +103,24 @@ async def test_terms_edited_after_the_users_confirmation_do_not_open(tmp_path, m
     assert _ledger().swarm(sid)["state"] == "requested"
 
 
-@pytest.mark.parametrize("forge", ["unsigned", "other_identity", "stale", "other_nonce", "issued_before", "exp_first"])
+@pytest.mark.parametrize("forge", ["unsigned", "other_identity", "issued_future", "other_nonce", "issued_before",
+                                   "exp_first"])
 async def test_consent_comes_from_the_verified_token_never_the_columns(tmp_path, monkeypatch, forge):
     """Every column of the row says a fresh yes from the user for these terms; the token says otherwise (or is not
-    Globus's): nothing opens."""
+    Globus's): nothing opens. (Fix round 3: Globus's id_tokens carry no auth_time; freshness is the nonce and iat.)"""
     from hpc_bridge import swarm
 
     g = _fake_globus(monkeypatch)
     w = _world(tmp_path)
     ask = await _ask(w)
     sid, asked = ask.swarm.swarm_id, ask.swarm.requested_at
-    good = {"sub": USER, "auth_time": int(time.time()) + 1, "nonce": swarm.confirm_nonce(sid, ask.digest),
-            "iat": int(time.time()) + 1, "exp": int(time.time()) + 3600}
+    good = {"sub": USER, "nonce": swarm.confirm_nonce(sid, ask.digest), "iat": int(time.time()) + 1,
+            "exp": int(time.time()) + 3600}
     claims = dict(good)
     if forge == "other_identity":
         claims["sub"] = OTHER
-    elif forge == "stale":
-        claims["auth_time"] = int(asked) - 3600
+    elif forge == "issued_future":
+        claims["iat"] = int(time.time()) + 3600
     elif forge == "other_nonce":
         claims["nonce"] = swarm.confirm_nonce(sid, "e" * 64)
     elif forge == "issued_before":
@@ -127,9 +128,9 @@ async def test_consent_comes_from_the_verified_token_never_the_columns(tmp_path,
     elif forge == "exp_first":
         claims["exp"] = claims["iat"] - 1
     token = "idt-not-globus" if forge == "unsigned" else g.mint(claims)
-    _sql("insert into swarm_confirm (swarm_id, digest, identity, auth_time, nonce, iat, exp, id_token, confirmed_at) "
-         "values (?,?,?,?,?,?,?,?,?)", sid, ask.digest, good["sub"], good["auth_time"], good["nonce"], good["iat"],
-         good["exp"], token, time.time())
+    _sql("insert into swarm_confirm (swarm_id, digest, identity, nonce, iat, exp, id_token, confirmed_at) "
+         "values (?,?,?,?,?,?,?,?)", sid, ask.digest, good["sub"], good["nonce"], good["iat"], good["exp"], token,
+         time.time())
     out = await _call(w.app, "open_swarm", agent=COORD, swarm_id=sid)
     assert out.phase == "needs_confirmation" and out.reason == "confirmation_invalid", out
     assert _ledger().swarm(sid)["state"] == "requested"
@@ -307,7 +308,7 @@ async def test_globus_clock_may_differ_by_the_stated_skew(tmp_path, monkeypatch)
     g = _fake_globus(monkeypatch)
     w = _world(tmp_path)
     ask = await _ask(w)
-    near = _user_confirms(g, ask.swarm.swarm_id, auth_time=int(ask.swarm.requested_at) - 120)   # within the skew
+    near = _user_confirms(g, ask.swarm.swarm_id, iat=int(ask.swarm.requested_at) - 120)   # within the skew
     assert near.ok and swarm.SKEW_S >= 120, near
     out = await _call(w.app, "open_swarm", agent=COORD, swarm_id=ask.swarm.swarm_id)
     assert out.phase == "open", out

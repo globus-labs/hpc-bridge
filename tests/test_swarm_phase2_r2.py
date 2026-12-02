@@ -1,7 +1,7 @@
 """Swarm phase 2, fix round 2 (the review of e1e8fdb). Each test of 1–3 and the nits was red on e1e8fdb.
 
-What it covers: a swarm's deadline counts from the user's verified sign-in (`auth_time` + the terms' `deadline_hours`,
-at most 168 h) — no column extends it and re-opening gives no fresh window; a swarm past its deadline is closed, its
+What it covers: a swarm's deadline counts from the user's verified sign-in (its token's `iat` since fix round 3 —
+Globus's id_tokens carry no `auth_time` — + the terms' `deadline_hours`, at most 168 h) — no column extends it and re-opening gives no fresh window; a swarm past its deadline is closed, its
 token deleted, even when no server holds it, when the same terms are asked again; when Globus cannot be reached to
 check a confirmation nothing changes and the answer says so, while a confirmation that no longer verifies closes its
 swarm so it can be asked for again — every such answer naming cancel("swm-…") and `hpc-bridge close`; the decoder is
@@ -58,7 +58,7 @@ async def test_the_deadline_counts_from_the_users_sign_in_never_a_column(tmp_pat
     w = _world(tmp_path)
     sid = (await _opened(w, g)).swarm.swarm_id                  # deadline_hours 2 (the walltime)
     (conf,) = _rows("swarm_confirm", swarm_id=sid)
-    signed_in = g.verify(conf["id_token"])["auth_time"]
+    signed_in = g.verify(conf["id_token"])["iat"]
     _try_sql("update swarm set deadline_at = ? where id = ?", time.time() + 1000 * 3600, sid)
     w.app.swarms.clear()                                         # a restarted server
     out = await _call(w.app, "open_swarm", agent=COORD, swarm_id=sid)
@@ -146,7 +146,7 @@ async def test_a_confirmation_that_does_not_verify_names_how_to_end_the_swarm(tm
     w = _world(tmp_path)
     ask = await _ask(w)
     sid = ask.swarm.swarm_id
-    _sql("insert into swarm_confirm (swarm_id, digest, identity, auth_time, nonce, id_token, confirmed_at) "
+    _sql("insert into swarm_confirm (swarm_id, digest, identity, iat, nonce, id_token, confirmed_at) "
          "values (?,?,?,?,?,?,?)", sid, ask.digest, "x", time.time(), swarm.confirm_nonce(sid, ask.digest),
          "idt-not-globus", time.time())
     out = await _call(w.app, "open_swarm", agent=COORD, swarm_id=sid)
@@ -165,7 +165,7 @@ class _Decoder:
         return dict(self.outcome)
 
 
-GOOD = {"sub": "s", "iss": "https://auth.globus.org", "auth_time": 1, "iat": 1}
+GOOD = {"sub": "s", "iss": "https://auth.globus.org", "iat": 1}
 
 
 def _decoders(monkeypatch, *outcomes):

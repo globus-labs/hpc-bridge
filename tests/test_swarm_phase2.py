@@ -35,7 +35,7 @@ The surface these tests are written against (the stage-A checkpoint fixes it):
 - `hpc_bridge.confirm`: the console command `hpc-bridge confirm <swm-id>` (server.main dispatches it). `confirm(swarm_id,
   *, sign_in=None, ask=None, state_dir=None) -> ConfirmResult(ok, reason, swarm_id, digest, text)`: shows the terms,
   asks, then a fresh Globus sign-in (`sign_in(*, nonce, identity, message) -> SignedIn(id_token, claims)`; prompt=login)
-  whose `sub` is the identity the swarm was asked under, whose `auth_time` is after the request, whose `nonce` is
+  whose `sub` is the identity the swarm was asked under, whose `iat` is after the request, whose `nonce` is
   confirm_nonce(swarm_id, digest); then writes a `swarm_confirm` row while the digest is still the one shown. reason:
   stale_sign_in | other_identity | other_terms | terms_changed | not_requested | declined | unknown_swarm.
 - The ledger: tables `swarm` and `swarm_confirm` (the user's confirmation, its Globus-signed id_token kept for the
@@ -154,8 +154,9 @@ def _sessions(runners) -> list[str]:
 
 class _Globus:
     """The fake Globus Auth. `signed`: every id_token it issued (token -> claims); `verify` refuses any other. `sign_in`
-    makes the confirm command's sign-in: a fresh login of `sub` at `auth_time` (default: now, after any request),
-    echoing the nonce it is asked for unless `nonce` says otherwise."""
+    makes the confirm command's sign-in: a fresh login of `sub`, its token issued at `iat` (default: now, after any
+    request), echoing the nonce it is asked for unless `nonce` says otherwise. Its claims are the ones Globus Auth's
+    id_tokens carry — no `auth_time` (the live check of 2026-12-02)."""
 
     def __init__(self):
         self.signed: dict[str, dict] = {}
@@ -171,16 +172,16 @@ class _Globus:
             raise ValueError("signature verification failed")
         return dict(self.signed[token])
 
-    def sign_in(self, *, sub: str = USER, auth_time: int | None = None, nonce: str | None = None):
+    def sign_in(self, *, sub: str = USER, iat: int | None = None, nonce: str | None = None):
         from hpc_bridge.confirm import SignedIn
 
         echo = nonce   # None: echo the nonce the command asks for
 
         def sign(*, nonce: str, identity: str | None = None, message: str = "", **_kw):
             self.sign_ins.append({"nonce": nonce, "identity": identity, "message": message})
-            claims = {"sub": sub, "auth_time": int(time.time()) + 1 if auth_time is None else int(auth_time),
-                      "nonce": nonce if echo is None else echo, "aud": "hpc-bridge-native-client",
-                      "iat": int(time.time()), "iss": "https://auth.globus.org"}
+            issued = int(time.time()) if iat is None else int(iat)
+            claims = {"sub": sub, "nonce": nonce if echo is None else echo, "aud": "hpc-bridge-native-client",
+                      "iat": issued, "exp": issued + 172800, "iss": "https://auth.globus.org"}
             return SignedIn(id_token=self.mint(claims), claims=claims)
 
         return sign
@@ -547,7 +548,7 @@ async def test_the_users_out_of_band_confirmation_opens_the_swarm_and_starts_not
 
 
 @pytest.mark.parametrize("sign,reason", [
-    ({"auth_time": "stale"}, "stale_sign_in"),
+    ({"iat": "stale"}, "stale_sign_in"),
     ({"sub": OTHER}, "other_identity"),
     ({"nonce": "other-terms"}, "other_terms"),
 ])
@@ -558,8 +559,8 @@ async def test_a_sign_in_that_does_not_prove_the_users_fresh_yes_confirms_nothin
     w = _world(tmp_path)
     ask = await _ask(w)
     sid = ask.swarm.swarm_id
-    if sign.get("auth_time") == "stale":     # a login from BEFORE the swarm was asked for (a reused browser session)
-        sign = {"auth_time": int(ask.swarm.requested_at) - 3600}   # past the stated clock skew (swarm.SKEW_S)
+    if sign.get("iat") == "stale":           # a token issued BEFORE the swarm was asked for
+        sign = {"iat": int(ask.swarm.requested_at) - 3600}   # past the stated clock skew (swarm.SKEW_S)
     if sign.get("nonce") == "other-terms":   # a sign-in bound to some other terms
         sign = {"nonce": swarm.confirm_nonce(sid, "0" * 64)}
     done = _user_confirms(g, sid, **sign)
