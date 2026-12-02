@@ -14,7 +14,8 @@ a Globus Compute task (A3), so it takes no worker and dies with the job. It regi
 It never submits work, launches agents, holds Globus Compute credentials or runs a model. It never outlives the job
 script (PR_SET_PDEATHSIG), and writes `steward.up` beside the script once registered (job.sh waits for its exit report
 only then). A credential for the exchange
-(A7) is read from ~/.hpc-bridge/steward/credential (0600, else refused) and re-read when the file changes.
+(A7) is read from ~/.hpc-bridge/steward/credential, or the path in $HPCB_STEWARD_CRED (0600, else refused), and
+re-read when the file changes. Tier 2 passes the collector's id per block (--collector) and keeps end()'s qdel output.
 
   steward.py --ledger-id job-xyz --dir <job dir> [--count K] [--tag p]   # K > 1: K stewards in one process (A5)
 """
@@ -76,7 +77,7 @@ T_IMPORTED = time.time()
 JSON = SerializationStrategy.JSON
 HOME = os.environ.get("HPCB_STEWARD_HOME") or os.path.expanduser("~/.hpc-bridge/steward")
 CONF = os.path.join(HOME, "steward.json")
-CRED = os.path.join(HOME, "credential")
+CRED = os.environ.get("HPCB_STEWARD_CRED") or os.path.join(HOME, "credential")   # a PATH, never a value (A7)
 CHECKPOINT_SIGNALS = {"USR1", "USR2", "TERM", "INT", "CONT", "STOP"}
 log = logging.getLogger("steward")
 HEADERS: dict[str, str] = {}   # shared with the factory: a rotated credential reaches every NEW session (A7)
@@ -248,7 +249,8 @@ class Steward(Agent):
         self.by_end = True
 
         def fire() -> None:
-            subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            log.info("end(): %s", " ".join(cmd))   # its output goes to the steward's log (Tier 2: qdel from a node)
+            subprocess.Popen(cmd, stdin=subprocess.DEVNULL)
 
         asyncio.get_running_loop().call_later(0.2, fire)
         return {"cancelling": cid, "command": cmd[0], "t": time.time()}
@@ -304,7 +306,8 @@ async def amain(args: argparse.Namespace) -> int:
     runtimes, agents = [], []
     for ident, reg in zip(idents, regs, strict=True):
         timing = {"t0": t0, "t_proc": T_PROC, "t_imported": T_IMPORTED, "t_registered": t_reg}
-        agent = Steward(ident, conf["collector"], float(conf.get("hb_s", 10)), args.dir, timing)
+        agent = Steward(ident, args.collector or conf.get("collector", ""), float(conf.get("hb_s", 10)), args.dir,
+                        timing)
         agents.append(agent)
         runtimes.append(Runtime(agent, exchange_factory=factory, registration=reg, config=cfg))
 
@@ -357,6 +360,7 @@ def main() -> int:
     ap.add_argument("--dir", default=os.getcwd())
     ap.add_argument("--count", type=int, default=1)
     ap.add_argument("--tag", default="")   # A5: which of P processes in one job
+    ap.add_argument("--collector", default="")   # Tier 2: the collector's id per block, else steward.json's
     args = ap.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
     logging.getLogger("academy").setLevel(logging.WARNING)
