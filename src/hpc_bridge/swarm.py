@@ -248,18 +248,24 @@ def _check_token(token: Any, *, nonce: str, identity: str, now_identity: str | N
     if not fresh(iat, asked):
         return "bad", ("The confirmation found has a token not issued between the request and now (its iat; Globus's "
                        f"clock may differ from ours by up to {SKEW_S / 60:g} minutes)."), {}
+    last = _seconds(claims.get("last_authentication"))
+    if last is None:
+        return "bad", ("The confirmation found has a token without last_authentication (Globus's time of the user's "
+                       "last sign-in), so no fresh sign-in is shown."), {}
+    if not fresh(last, asked):
+        return "bad", ("The confirmation found shows the user's last sign-in (last_authentication) before the "
+                       "request, or ahead of our clock: credentials were not entered again for it."), {}
     if claims.get("exp") is not None and (exp is None or iat is None or exp <= iat):
         return "bad", "The confirmation found has a token that expires before it was issued.", {}
     return "ok", "", claims
 
 
-def fresh(iat: float | None, asked: float) -> bool:
-    """Was the token issued between the swarm's request and now (each widened by SKEW_S)? With the nonce — bound to
-    this swarm's random id and its terms' digest — a token issued then proves a sign-in completed after the request,
-    for exactly these terms. Globus's id_tokens carry no `auth_time` (the live check of 2026-12-02): that the identity
-    provider asked for the credentials again is Globus's own guarantee for `prompt=login` (observed live), not
-    something hpc-bridge can check."""
-    return iat is not None and asked - SKEW_S <= iat <= time.time() + SKEW_S
+def fresh(t: float | None, asked: float) -> bool:
+    """Is time `t` between the swarm's request and now (each widened by SKEW_S)? Checked for the token's `iat` and its
+    `last_authentication` (Globus's time of the user's last actual sign-in; Globus's id_tokens carry that, not
+    `auth_time`: the live checks of 2026-12-02). With the nonce — bound to this swarm's random id and its terms' digest
+    — they show a sign-in, with the credentials entered again, completed after the request for exactly these terms."""
+    return t is not None and asked - SKEW_S <= t <= time.time() + SKEW_S
 
 
 def _consent(app: AppCtx, led: Ledger, row: dict[str, Any]) -> tuple[str, str, dict[str, Any]]:

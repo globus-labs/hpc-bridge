@@ -49,8 +49,8 @@ class SignedIn:
 @dataclass
 class ConfirmResult:
     """`ok`: the confirmation was written. `reason` (when not): stale_sign_in | other_identity | other_terms |
-    terms_changed | not_requested | declined | unknown_swarm | unverified | sign_in_failed. `text`: what the command
-    said."""
+    terms_changed | not_requested | declined | unknown_swarm | unverified | sign_in_failed | no_last_authentication.
+    `text`: what the command said."""
 
     ok: bool
     reason: str | None
@@ -179,19 +179,32 @@ def confirm(swarm_id: str, *, sign_in: Callable[..., SignedIn], ask: Callable[[s
             nonce_word = "MISSING"
         else:
             nonce_word = "echoed, matches" if got_nonce == nonce else "echoed, DIFFERENT"
+        asked = float(row["requested_at"])
+        last = swarm._seconds(claims.get("last_authentication"))
+        last_word = ("MISSING" if last is None else
+                     f"{_when(last)} (after the request: {'yes' if swarm.fresh(last, asked) else 'NO'})")
         auth_word = "not sent by Globus (not needed)" if claims.get("auth_time") is None else "sent (not needed)"
         out("Globus sign-in, the claims it sent:\n"
             f"  identity (sub): {'the same as hpc-bridge login' if sub == row['identity'] else 'ANOTHER identity'}\n"
             f"  nonce: {nonce_word}\n"
             f"  iat {_when(iat)}, exp {_when(claims.get('exp'))}\n"
+            f"  last_authentication: {last_word}\n"
             f"  auth_time: {auth_word}")
         if sub != row["identity"]:
             return done(False, "other_identity", digest, "Not confirmed: that sign-in is another Globus identity than "
                         "the one hpc-bridge's login holds. Run the command again and sign in as that identity.")
-        if not swarm.fresh(swarm._seconds(iat), float(row["requested_at"])):
+        if not swarm.fresh(swarm._seconds(iat), asked):
             return done(False, "stale_sign_in", digest, "Not confirmed: Globus's token was not issued between the "
                         f"swarm's request and now (its iat; Globus's clock may differ from this machine's by up to "
                         f"{swarm.SKEW_S / 60:g} minutes). Run the command again.")
+        if last is None:
+            return done(False, "no_last_authentication", digest, "Not confirmed: Globus's token carries no "
+                        "last_authentication (its time of your last sign-in), so a fresh sign-in is not shown. Run the "
+                        "command again.")
+        if not swarm.fresh(last, asked):
+            return done(False, "stale_sign_in", digest, "Not confirmed: your last sign-in (last_authentication) was "
+                        "not made after the swarm was asked for — Globus reused an earlier session. Run the command "
+                        "again and enter your credentials.")
         if got_nonce != nonce:
             return done(False, "other_terms", digest, "Not confirmed: that sign-in was not made for these terms (its "
                         "nonce). Run the command again.")
