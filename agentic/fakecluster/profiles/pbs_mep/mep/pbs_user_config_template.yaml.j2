@@ -10,7 +10,9 @@
       mounted read-only on the moms) — so the worker runs the user endpoint's exact packages;
     - the block idle-releases after 240 s (Polaris's default);
     - `available_accelerators` (a count, as Polaris's template takes it) pins one device per worker
-      (CUDA_VISIBLE_DEVICES); rendered only when the client sends it (batch phase 2b, the loam handoff).
+      (CUDA_VISIBLE_DEVICES); rendered only when the client sends it (batch phase 2b, the loam handoff);
+    - `drain_period` (seconds, as Polaris's template takes it): a campaign's pool drains each manager in time for a
+      whole task before its block's walltime; rendered only when the client sends it (batch phase 3b).
     Client strings arrive already JSON-quoted (the manager json.dumps every string), so a literal string default is
     `| tojson`'d to match, and a client worker_init is spliced in without its quotes (`[1:-1]`: its JSON escapes stay
     valid inside the double-quoted YAML string). -#}
@@ -20,6 +22,9 @@ engine:
   max_workers_per_node: {{ max_workers_per_node | default(2) }}
 {% if available_accelerators is defined %}
   available_accelerators: {{ available_accelerators }}
+{% endif %}
+{% if drain_period is defined %}
+  drain_period: {{ drain_period }}
 {% endif %}
   address:
     type: address_by_interface

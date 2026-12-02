@@ -823,6 +823,9 @@ class CampaignTerms(BaseModel):
     walltime: str
     task_walltime_s: float
     drain_period_s: int
+    # where a facility's template renders no drain_period (0): each row starts only while its block has the row's
+    # task_walltime_s (+ its tail and margin) left, checked in the block itself
+    row_walltime_check: bool = False
     max_idletime_s: float
     rate: float
     unit: str = "billing units"
@@ -864,9 +867,11 @@ CampaignPhase = Literal["needs_confirmation", "needs_account", "refused", "open"
 
 
 class CampaignResult(BaseModel):
-    """open_campaign's answer. phase: needs_confirmation (nothing opened or started: `terms`, and the `envelope` it
-    would open or use; `reason` envelope_needed | envelope_exhausted | envelope_new_session | restart) |
-    needs_account | refused (`reason`: stale_template, mep, no_facility, invalid, unbounded, envelope_limit,
+    """open_campaign's answer. phase: needs_confirmation (nothing opened or started: `terms`, the `envelope` it would
+    open or use, and `user_endpoint_config` — the template keys the pool would send, its own token added on the yes;
+    `reason` envelope_needed | envelope_exhausted | envelope_new_session | restart) | needs_account | refused
+    (`reason`: stale_template, mep — a facility endpoint whose template could not be read —, not_rendered — a key the
+    pool needs that the facility's template fixes otherwise —, schema, no_facility, invalid, unbounded, envelope_limit,
     envelope_ceiling, closed) | open (`campaign`: opened — or resumed — with NO block started: its pool's first block
     starts with the first row admitted)."""
 
@@ -875,6 +880,7 @@ class CampaignResult(BaseModel):
     campaign: CampaignInfo | None = None
     terms: CampaignTerms | None = None
     envelope: EnvelopeInfo | None = None
+    user_endpoint_config: dict[str, Any] | None = None
     notice: str | None = None
 
 

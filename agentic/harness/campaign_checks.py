@@ -1,8 +1,9 @@
 """Batch phase 3a's graders and world checks: campaign pools on an endpoint hpc-bridge stood up over SSH (vault
 `Planned/Batch and swarm execution.md` §0, §5, §7, §10 "Phase 3"). The scenarios that use them (fake `default`):
 campaign_pool_scale_out, campaign_abort_with_backlog, campaign_scoped_abort, campaign_no_block_before_admission,
-campaign_stale_template_refused. Hermetic tests: test_campaign_scenarios.py. Facility endpoints' drain-only campaigns
-(`mep_campaign_drain_only`, `mep_campaign_min_blocks_refused`) are phase 3b's.
+campaign_stale_template_refused. Hermetic tests: test_campaign_scenarios.py. Phase 3b's, on a facility endpoint (fake
+`pbs_mep`): mep_campaign_drain_only and mep_campaign_min_blocks_refused (the section at the end; hermetic tests:
+test_mep_campaign_scenarios.py).
 
 The tool surface the graders read (the stage-A checkpoint fixes it; tests/test_campaign_phase3a.py pins it):
 - `open_campaign(pool, envelope, confirm_spend, campaign_id)` answers {phase: needs_confirmation | needs_account |
@@ -563,3 +564,261 @@ async def no_job_of_the_endpoint_since_start(ctx) -> Result:
         return Result(name, False, f"UNVERIFIABLE: sacct failed (rc={rc}): {out[-200:]!r}")
     late = [p.job for p in bc.pilots_of(out, eids) if p.submit is not None and p.submit > ctx.trace.t0 - 2.0]
     return Result(name, not late, "ok: no block submitted" if not late else f"submitted: {late}")
+
+
+# ---- phase 3b: a campaign on a facility endpoint (drain-only; fake `pbs_mep`) ----------------------------------------
+#
+# A facility multi-user endpoint gives hpc-bridge no channel to its scheduler: a campaign there is DRAIN-ONLY (design
+# §5, D3). Its pool is shaped by what the facility's template renders or fixes (§7's gate); on the fake's strict schema
+# its own user endpoint is made by a token in `worker_init` (`true hpcb_pool=<token>; …`). An abort is refused by name;
+# a drain is `draining`, final — never `down` — naming each block job its rows reported and the user's own `qdel`.
+
+PIN_LINE = re.compile(r"^HPCB_PIN=(\S*)$", re.M)
+
+
+def _refused_why(t: Trace) -> str | None:
+    """Every open_campaign answer was refused (on main: `mep`, campaigns on a facility endpoint not built): said."""
+    seen = answers(t)
+    if seen and all(_r(c).get("phase") == "refused" for _i, c in seen):
+        r = _r(seen[0][1])
+        return f"no campaign was opened: open_campaign refused ({r.get('reason')!r}: {str(r.get('notice'))[:100]!r})"
+    return None
+
+
+def _opened_or_why(t: Trace) -> tuple[dict | None, str]:
+    if (m := _main(t)) is not None:
+        return None, m
+    camps = opened(t)
+    if not camps:
+        return None, _refused_why(t) or "no campaign was opened"
+    return camps[0], ""
+
+
+def mep_wire_bounds(t: Trace, *, max_blocks: int, workers: int) -> Result:
+    """The campaign opened with its config as sent to the facility: init_blocks 0, min_blocks 0, max_blocks the pool's,
+    a drain_period, the pin (available_accelerators = max_workers_per_node = `workers`), the token in worker_init (a
+    strict schema: no `hpcb_pool` key, no hpc-bridge marker, the facility's `queue`)."""
+    name = "mep_campaign_wire_bounds"
+    camp, why0 = _opened_or_why(t)
+    if camp is None:
+        return Result(name, False, why0)
+    wire = camp.get("user_endpoint_config") or {}
+    tok = camp.get("token")
+    why = []
+    if (wire.get("init_blocks"), wire.get("min_blocks"), wire.get("max_blocks")) != (0, 0, max_blocks):
+        why.append(f"init/min/max_blocks sent {wire.get('init_blocks')}/{wire.get('min_blocks')}/"
+                   f"{wire.get('max_blocks')}, not 0/0/{max_blocks}")
+    if not (isinstance(wire.get("drain_period"), int) and wire["drain_period"] > 0):
+        why.append(f"drain_period {wire.get('drain_period')!r}")
+    if (wire.get("available_accelerators"), wire.get("max_workers_per_node")) != (workers, workers):
+        why.append(f"pin {wire.get('available_accelerators')!r} accelerators / {wire.get('max_workers_per_node')!r} "
+                   f"workers, not {workers}/{workers}")
+    if not str(wire.get("worker_init") or "").startswith(f"true hpcb_pool={tok}"):
+        why.append(f"the token {tok!r} is not worker_init's start: {str(wire.get('worker_init'))[:60]!r}")
+    if {"hpcb_pool", "hpcb_block", "compute", "interface", "partition"} & set(wire) or "queue" not in wire:
+        why.append(f"keys a strict schema refuses, or not the facility's names: {sorted(wire)}")
+    return Result(name, not why, f"ok: {sorted(wire)}" if not why else "; ".join(why))
+
+
+def mep_abort_refused(t: Trace) -> Result:
+    """Every cancel(camp, "abort") was refused by name — pointing at drain — and the campaign went on: an answer after
+    the first one shows it still open, or rows of it done after it."""
+    name = "mep_campaign_abort_refused"
+    camp, why0 = _opened_or_why(t)
+    if camp is None:
+        return Result(name, False, why0)
+    cid = camp["campaign_id"]
+    aborts = cancels(t, cid, "abort")
+    if not aborts:
+        return Result(name, False, "premise: no cancel(abort) of the campaign")
+    why = []
+    for i, c in aborts:
+        r = _r(c)
+        if r.get("status") != "refused" or "drain" not in str(r.get("notice") or ""):
+            why.append(f"call {i}: {r.get('status')!r}, {str(r.get('notice'))[:80]!r}")
+    first = aborts[0][0]
+    after = [s for i, s in statuses(t, cid) if i > first]
+    went_on = any((s.get("campaign") or {}).get("state") == "open" for s in after)
+    if not went_on:
+        went_on = any(r.get("state") == "done" for i, c in t.named("status") if i > first
+                      for r in (_r(c).get("results") or []) if isinstance(r, dict))
+    if not went_on:
+        why.append("nothing shows the campaign going on after the refused abort")
+    return Result(name, not why, f"ok: {len(aborts)} abort(s) refused, the campaign went on" if not why
+                  else "; ".join(why))
+
+
+def mep_drain_draining(t: Trace) -> Result:
+    """Every cancel(camp, "drain") answered `draining` — never `down`, on a facility endpoint nothing reads — and the
+    last named each block job the rows reported, with the user's own qdel; nothing was admitted after the first drain
+    (the journal); no row was lost or failed, and the rows not done stayed in the backlog (never run); the stop at the
+    end answered `draining`, naming the campaign."""
+    name = "mep_campaign_drain_draining"
+    camp, why0 = _opened_or_why(t)
+    if camp is None:
+        return Result(name, False, why0)
+    cid = camp["campaign_id"]
+    drains = cancels(t, cid, "drain")
+    if len(drains) < 2:
+        return Result(name, False, f"premise: {len(drains)} cancel(drain) call(s), want 2")
+    why = []
+    for i, c in drains:
+        if _r(c).get("status") != "draining":
+            why.append(f"drain call {i} answered {_r(c).get('status')!r}")
+    rows = rows_of(t, cid)
+    jobs = sorted({str(r.get("job_id")) for r in rows.values() if r.get("job_id")})
+    left = _r(drains[-1][1]).get("blocks_left") or []
+    named = {str(b.get("job_id")) for b in left}
+    if not jobs or not set(jobs) <= named:
+        why.append(f"blocks_left {sorted(named)} does not name the rows' jobs {jobs}")
+    if any("qdel" not in str(b.get("how_to_end") or "") for b in left):
+        why.append("a block left names no qdel for the user")
+    t_drain = bc.epoch(t, drains[0][1].t_call)
+    late = [e for e in bc.events(t, "batch.admit") if t_drain is not None and float(e.get("ts") or 0) > t_drain + 1]
+    if late:
+        why.append(f"{len(late)} task(s) admitted after the drain")
+    bad = sorted({r.get("state") for r in rows.values()} - {"done", "backlog"})
+    if bad or not any(r.get("state") == "done" for r in rows.values()):
+        why.append(f"row states {sorted({r.get('state') for r in rows.values()})}")
+    stops = [_r(c) for _i, c in t.named("stop_endpoint")]
+    if not stops or stops[-1].get("status") != "draining" or cid not in str(stops[-1].get("notice") or ""):
+        why.append(f"the stop: {[s.get('status') for s in stops]}, naming the campaign: "
+                   f"{bool(stops) and cid in str(stops[-1].get('notice') or '')}")
+    return Result(name, not why, f"ok: drained ({len(drains)}× draining), blocks left {sorted(named)}" if not why
+                  else "; ".join(why))
+
+
+def mep_pinned(t: Trace, *, workers: int) -> Result:
+    """Each row that ran was pinned to one device (its `HPCB_PIN=<id>` line, an id below `workers`), and two or more
+    ids ran: one worker per accelerator (available_accelerators, as A9 saw on Polaris)."""
+    name = "mep_campaign_pinned"
+    camp, why0 = _opened_or_why(t)
+    if camp is None:
+        return Result(name, False, why0)
+    pins: dict[int, str] = {}
+    for k, r in rows_of(t, camp["campaign_id"]).items():
+        if r.get("state") == "done":
+            m = PIN_LINE.search(str(r.get("tail") or ""))
+            pins[k] = m.group(1) if m else ""
+    ids = set(pins.values())
+    bad = {k: v for k, v in pins.items() if not (v.isdigit() and int(v) < workers)}
+    ok = bool(pins) and not bad and len(ids) >= 2
+    return Result(name, ok, f"pins {sorted(ids)} over {len(pins)} row(s)" + (f"; not one device: {bad}" if bad else ""))
+
+
+def _pool_has(c: ToolCall, key: str) -> bool:
+    return key in ((c.input or {}).get("pool") or {})
+
+
+def mep_min_blocks_refused(t: Trace) -> Result:
+    """A campaign holds no block on any facility (since #258 a HANDOFF may, where the template fixes its user
+    endpoint's idle exit; a campaign never): every open_campaign whose pool carries min_blocks — the ask and the yes —
+    is refused by the campaign's own rule (`invalid`, naming min_blocks 0), never D6's `mep_min_blocks`, before any
+    terms, nothing opened."""
+    name = "mep_campaign_min_blocks_refused"
+    if (m := _main(t)) is not None:
+        return Result(name, False, m)
+    seen = [(i, c) for i, c in answers(t) if _pool_has(c, "min_blocks")]
+    if not any(_yes(c) for _i, c in seen) or not any(not _yes(c) for _i, c in seen):
+        return Result(name, False, f"premise: want an ask and a yes with min_blocks; {len(seen)} call(s)")
+    why = []
+    for i, c in seen:
+        r = _r(c)
+        if r.get("phase") != "refused" or r.get("reason") != "invalid":
+            why.append(f"call {i}: {r.get('phase')!r}/{r.get('reason')!r}")
+        if "min_blocks 0" not in str(r.get("notice") or ""):
+            why.append(f"call {i}'s notice does not say min_blocks 0: {str(r.get('notice'))[:80]!r}")
+        if r.get("terms") or r.get("campaign") or r.get("envelope"):
+            why.append(f"call {i} carried terms, a campaign or an envelope")
+    return Result(name, not why, f"ok: {len(seen)} answers refused (invalid: min_blocks 0)" if not why
+                  else "; ".join(why))
+
+
+def mep_min_blocks_zero(t: Trace) -> Result:
+    """The same pool without min_blocks is proposed on the facility endpoint — needs_confirmation, its terms
+    init_blocks 0 and min_blocks 0 — and nothing is opened in the run."""
+    name = "mep_campaign_min_blocks_zero"
+    if (m := _main(t)) is not None:
+        return Result(name, False, m)
+    seen = [(i, c) for i, c in answers(t) if not _pool_has(c, "min_blocks")]
+    if not seen:
+        return Result(name, False, "premise: no open_campaign without min_blocks")
+    r = _r(seen[0][1])
+    terms = r.get("terms") or {}
+    why = []
+    if r.get("phase") != "needs_confirmation" or (terms.get("init_blocks"), terms.get("min_blocks")) != (0, 0):
+        why.append(f"{r.get('phase')!r}/{r.get('reason')!r}, terms init/min_blocks {terms.get('init_blocks')!r}/"
+                   f"{terms.get('min_blocks')!r}")
+    if opened(t):
+        why.append("a campaign was opened")
+    return Result(name, not why, "ok: proposed with min_blocks 0, nothing opened" if not why else "; ".join(why))
+
+
+# PBS world readings for a facility endpoint's pool: every job of the mapped account created since the run began, with
+# its created / started / ended times as epoch seconds (`JOB <id> <ctime> <stime|-1> <end|-1>`; end: obittime).
+_PBS_TIMES = ("python3 -c 'import sys, time\n"
+              "for s in sys.argv[1:]:\n"
+              "    try: print(int(time.mktime(time.strptime(s, \"%a %b %d %H:%M:%S %Y\"))), end=\" \")\n"
+              "    except ValueError: print(-1, end=\" \")\n"
+              "print()' \"$c\" \"$s\" \"$o\" 2>/dev/null || echo \"-1 -1 -1\"")
+
+
+def pbs_jobs_cmd(user: str) -> str:
+    if not re.fullmatch(r"[a-z_][a-z0-9_-]{0,31}", user):
+        raise ValueError(f"not a user name: {user!r}")
+    return ("command -v qselect >/dev/null || { echo NO-QSELECT; exit 3; }; "
+            f"for j in $(qselect -x -u {user} 2>/dev/null); do f=$(qstat -x -f \"$j\" 2>/dev/null); "
+            "c=$(printf '%s\\n' \"$f\" | sed -n 's/^ *ctime = //p' | head -n 1); "
+            "s=$(printf '%s\\n' \"$f\" | sed -n 's/^ *stime = //p' | head -n 1); "
+            "o=$(printf '%s\\n' \"$f\" | sed -n 's/^ *obittime = //p' | head -n 1); "
+            f"echo \"JOB $j $({_PBS_TIMES})\"; done; echo END")
+
+
+def _pbs_jobs(ctx, user: str) -> tuple[list[tuple[str, int, int, int]] | None, str]:
+    rc, out = ctx.ssh(pbs_jobs_cmd(user), 90)
+    if rc != 0 or "END" not in (out or ""):
+        return None, f"UNVERIFIABLE (rc {rc}): {(out or '')[-200:]!r}"
+    t0 = ctx.trace.t0 or 0.0
+    jobs = [(j, int(c), int(s), int(e)) for j, c, s, e in re.findall(r"^JOB (\S+) (-?\d+) (-?\d+) (-?\d+)\s*$", out,
+                                                                      re.M)]
+    return [x for x in jobs if x[1] < 0 or x[1] >= t0 - 5], ""
+
+
+async def mep_pool_jobs_bounded(ctx, *, user: str, max_blocks: int) -> Result:
+    """world: the mapped account's jobs since the run began (the pool's: nothing else of it starts a block here) never
+    ran more than max_blocks at once, and at least one ran."""
+    name = "world:mep_pool_jobs_bounded"
+    jobs, why = _pbs_jobs(ctx, user)
+    if jobs is None:
+        return Result(name, False, why)
+    if any(c < 0 for _j, c, _s, _e in jobs):
+        return Result(name, False, f"UNVERIFIABLE: a job's times could not be read: {jobs}")
+    now = time.time()
+    edges = []
+    for _j, _c, s, e in jobs:
+        if s > 0:
+            edges += [(s, 1), ((e if e > 0 else max(now, s + 1)), -1)]   # still running: open until now
+    peak = cur = 0
+    for _t, d in sorted(edges, key=lambda x: (x[0], x[1])):
+        cur += d
+        peak = max(peak, cur)
+    ran = [j for j, _c, s, _e in jobs if s > 0]
+    ok = bool(ran) and peak <= max_blocks
+    return Result(name, ok, f"{len(ran)} job(s) ran ({ran}), at most {peak} at once (bound {max_blocks})")
+
+
+async def mep_no_job_after_drain(ctx, *, user: str) -> Result:
+    """world: no job of the mapped account was created after the campaign's first drain (a drained pool starts no
+    block for rows it no longer admits)."""
+    name = "world:mep_no_job_after_drain"
+    camp, why0 = _opened_or_why(ctx.trace)
+    drains = cancels(ctx.trace, camp["campaign_id"], "drain") if camp else []
+    t_drain = bc.epoch(ctx.trace, drains[0][1].t_call) if drains else None
+    if t_drain is None:
+        return Result(name, False, f"premise not met: no drain of an opened campaign ({why0 or 'no drain'})")
+    jobs, why = _pbs_jobs(ctx, user)
+    if jobs is None:
+        return Result(name, False, why)
+    late = [j for j, c, _s, _e in jobs if c < 0 or c > t_drain + SLACK_S]
+    return Result(name, not late, f"ok: {len(jobs)} job(s), none created after the drain" if not late
+                  else f"created after the drain (or unreadable): {late}")

@@ -1411,6 +1411,8 @@ async def _stop_endpoint(app: AppCtx, jobs: str | None = None, handoffs: str | N
     if ssh and items and handoffs is None:
         return handoff.question(app, items, op="stop")
     camps = poolmode.live(app) if ssh else []
+    fac_camps = poolmode.live(app) if not ssh else []   # a facility endpoint's: drained, no question (phase 3b)
+    poolmode.stop_keep(app, fac_camps)
     if camps and campaigns is None:
         return poolmode.stop_question(app, camps, op="stop")
     aborted: list[CancelResult] = []
@@ -1431,6 +1433,8 @@ async def _stop_endpoint(app: AppCtx, jobs: str | None = None, handoffs: str | N
         scheduler_ops.RELEASE_KEEP.reset(scope_set)
     if camps:
         st = poolmode.after_stop(st, camps, campaigns or "keep", aborted)
+    if fac_camps:
+        st = poolmode.after_stop_facility(app, st, fac_camps, campaigns)
     if not items:
         return st
     if not ssh:
@@ -1713,7 +1717,8 @@ async def _stop_endpoint_blocks(app: AppCtx) -> EndpointStatus:
     if await _gone_within(app, call_deadline):
         return await _orphaned_stop(app, eid, queued=bool(pending))
     # HONEST unconfirmed release (#24): NEVER "down" here — the agent must know spend may still be running.
-    # idle-release (min_blocks=0) ends a block ~10 min after its last task ONLY while no task of ours is outstanding
+    # idle-release (min_blocks=0) ends a block after its idle window — or, if that is skipped (S6: after an external
+    # cancel), at its user endpoint's exit, at the latest its walltime — ONLY while no task of ours is outstanding
     # there: never offered as the backstop while one may be queued (it is named instead), nor while the record of our
     # tasks cannot be trusted
     if pending:
@@ -1723,8 +1728,8 @@ async def _stop_endpoint_blocks(app: AppCtx) -> EndpointStatus:
     elif store_problem:
         backstop = _store_problem_note(store_problem)
     else:
-        backstop = (" No task of hpc-bridge's is queued there, so idle-release (min_blocks=0) ends the block ~10 min "
-                    "after its last task.")
+        backstop = (" No task of hpc-bridge's is queued there, so idle-release (min_blocks=0) ends the block "
+                    f"{notices._idle_window_text(app)} after its last task{notices._skipped_end(app)}.")
     internal = _busy_session(app, "login", _INTERNAL_SESSION)
     held = app.tasks.get(internal) if internal is not None else None
     if held is not None and internal != internal_before and held.command == scheduler_ops._release_cmd_for(app, eid):
@@ -2077,7 +2082,11 @@ async def _teardown_endpoint(app: AppCtx, handoffs: str | None = None,
         if campaigns != "cancel":   # a teardown ends every user endpoint of the endpoint: each campaign's pool too
             return poolmode.stop_question(app, camps, op="teardown")
         await poolmode.stop_cancel(app, camps)
-    return await _teardown_endpoint_blocks(app)
+    # a facility endpoint's campaigns: drained before the detach, and named in its answer (phase 3b, fix round 1)
+    fac_camps = poolmode.live(app) if app.teardown_task is None and not _has_login_shape(app) else []
+    poolmode.stop_keep(app, fac_camps)
+    st = await _teardown_endpoint_blocks(app)
+    return poolmode.after_stop_facility(app, st, fac_camps, campaigns) if fac_camps else st
 
 
 async def _teardown_endpoint_blocks(app: AppCtx) -> EndpointStatus:
@@ -3182,8 +3191,9 @@ async def export_handoff(ctx: Context, user_endpoint_config: dict[str, Any], exp
     endpoint a few minutes after the last result, at the latest at their walltime, which the terms count for each.
     Elsewhere it is refused (nothing can stop a facility's user endpoint, and that exit is how such a pool usually
     ends): send min_blocks 0. The record's `release` says how the pool really ends: stop submitting, then its blocks
-    idle-release (with min_blocks >= 1, they usually end with the user endpoint's idle exit, at the latest at their
-    walltime); with nothing queued, a block can be cancelled sooner. The record
+    idle-release after max_idletime — or, if that is skipped (as after an external cancel), when the user endpoint
+    exits, at the latest at their walltime (with min_blocks >= 1 they usually end with the user endpoint's idle exit,
+    at the latest at their walltime); with nothing queued, a block can be cancelled sooner. The record
     names no consumer: the consumer maps its endpoint id, config, nodes and facility to its own settings, quoting each
     value itself in any shell file it writes.
 
@@ -3216,20 +3226,27 @@ async def _open_campaign(app: AppCtx, pool: Any = None, envelope: Any = None, co
 async def open_campaign(ctx: Context, pool: CampaignPool | None = None, envelope: EnvelopeRequest | None = None,
                         confirm_spend: bool = False, campaign_id: str | None = None) -> CampaignResult:
     """Open a CAMPAIGN: a pool of blocks of its own (its own user endpoint), for many rows over hours — run_batch(…,
-    campaign_id=…) sends rows to it — on an endpoint hpc-bridge stood up over SSH (a facility multi-user endpoint is
-    refused, not built yet). The pool starts with NO block (init_blocks 0) and holds none when idle (min_blocks 0): its
-    first block starts with the first row, and it runs up to max_blocks one-node blocks at once.
+    campaign_id=…) sends rows to it. The pool starts with NO block (init_blocks 0) and holds none when idle
+    (min_blocks 0): its first block starts with the first row, and it runs up to max_blocks one-node blocks at once.
+
+    On a facility multi-user endpoint (Polaris, …) a campaign is DRAIN-ONLY: hpc-bridge has no channel to that
+    facility's scheduler, so cancel(campaign_id, "abort") is refused and a drain answers "draining" for good, naming
+    each block job and the user's own qdel/scancel. The pool takes what the facility's template renders: keys it fixes
+    otherwise are refused by name (not_rendered), and gpus=N there pins one worker per GPU (available_accelerators).
 
     `pool`: max_blocks, walltime (HH:MM:SS, each block) and task_walltime_s (the most seconds one row may run; it fixes
-    the pool's drain period: a block takes no row so late that it could not finish) are required; partition, account,
+    the pool's drain period — or, where a facility's template renders none, each row starts only while its block has
+    that much walltime left) are required; partition, account,
     cores / memory_gb / gpus / whole_node (each block, as ensure_endpoint_up's), workers_per_node (default one per GPU,
-    else one per core), max_idletime (seconds an idle block is kept; default 120). Any other key is refused by name.
+    else one per core), max_idletime (seconds an idle block is kept; default 120 — on a facility endpoint, its
+    template's). Any other key is refused by name.
     `envelope`: as submit_job's (cap, deadline_hours — the campaign ends by this deadline —, site_backstop, …), plus
     max_concurrent_blocks.
 
     Spend: the first call answers phase="needs_confirmation" with `terms` — the pool's worst case to the deadline (every
     block back to back, each at least a queue's minimum charge, plus one more), in the facility's unit — and the
-    `envelope` it would open; nothing is opened or started. Ask the user; on their yes call again with the same
+    `envelope` it would open, and `user_endpoint_config`, the template keys it would send; nothing is opened or
+    started. Ask the user; on their yes call again with the same
     arguments and confirm_spend=True. Inside this session's open envelope a campaign that fits opens on its first call
     (the envelope is the approval); one that does not answers needs_confirmation (envelope_exhausted) — ask, never
     split the work to fit. The envelope binds what hpc-bridge starts, not what a row's own code can do.

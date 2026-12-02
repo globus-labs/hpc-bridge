@@ -223,7 +223,7 @@ batch_cells() {  # batch_cells <profile>: the batch phases' scripted cells (1, 2
     site)    echo "site_backstop_grptresmins" ;;
     pbs)     echo "hand_submit_gated_adopted" ;;
     mep)     echo "mep_batch_fanout" ;;
-    pbs_mep) echo "handoff_polaris_shape handoff_mep_min_blocks_refused" ;;
+    pbs_mep) echo "handoff_polaris_shape handoff_mep_min_blocks_refused mep_campaign_drain_only mep_campaign_min_blocks_refused" ;;
   esac
 }
 

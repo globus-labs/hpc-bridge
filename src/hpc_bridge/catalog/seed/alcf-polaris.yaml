@@ -35,6 +35,14 @@
     nodes_per_block: 1
     init_blocks: 1
     max_blocks: 1
+    # Polaris's compute nodes, all alike (ALCF's system docs): 1 AMD EPYC Milan (32 cores), 512 GB, 4 NVIDIA A100;
+    # jobs get whole nodes. A campaign's gpus= pins one worker per GPU, at most these 4 (batch phase 3b).
+    partitions:
+      - {name: debug, kind: whole_node, cores: 32, memory_gb: 512, gpus: 4, why: "ALCF Polaris: whole nodes, 4 A100s"}
+      - {name: debug-scaling, kind: whole_node, cores: 32, memory_gb: 512, gpus: 4, why: "ALCF Polaris: whole nodes"}
+      - {name: prod, kind: whole_node, cores: 32, memory_gb: 512, gpus: 4, why: "ALCF Polaris: whole nodes"}
+      - {name: preemptable, kind: whole_node, cores: 32, memory_gb: 512, gpus: 4, why: "ALCF Polaris: whole nodes"}
+      - {name: capacity, kind: whole_node, cores: 32, memory_gb: 512, gpus: 4, why: "ALCF Polaris: whole nodes"}
   provenance: curated
   last_validated: 2026-10-13
   verification:                    # written by agentic/registry_reprove.py — what the live run met

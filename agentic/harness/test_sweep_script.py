@@ -18,7 +18,9 @@ BATCH_DEFAULT = ["batch_crosses_walltime", "batch_restart_resume", "batch_two_se
                  "campaign_pool_scale_out", "campaign_abort_with_backlog", "campaign_scoped_abort",
                  "campaign_no_block_before_admission", "campaign_stale_template_refused"]
 BATCH_SITE, BATCH_PBS = ["site_backstop_grptresmins"], ["hand_submit_gated_adopted"]
-BATCH_PBS_MEP = ["handoff_polaris_shape", "handoff_mep_min_blocks_refused"]
+BATCH_PBS_MEP = ["handoff_polaris_shape", "handoff_mep_min_blocks_refused",
+                 # batch phase 3b, after its live proof (2026-12-02)
+                 "mep_campaign_drain_only", "mep_campaign_min_blocks_refused"]
 # the `topology` sweep profile: (network topology, the cluster profile it boots), in the sweep's order — one boot and one
 # topology_roundtrip each; vip fronts `site`'s two login nodes
 TOPOLOGY_CELLS = [("in_network", "default"), ("host_forward", "default"), ("bastion", "default"), ("vip", "site")]

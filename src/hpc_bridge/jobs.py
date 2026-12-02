@@ -169,7 +169,10 @@ def facility_key(app: AppCtx) -> str:
 
 
 def scheduler_of(app: AppCtx) -> str:
-    return str(getattr(getattr(app.facility, "profile", None), "scheduler", "slurm") or "slurm")
+    """The bound facility's batch scheduler: an SSH facility's profile says it, a facility endpoint's entry
+    (MEPFacility.scheduler: Polaris is PBS)."""
+    return str(getattr(getattr(app.facility, "profile", None), "scheduler", None)
+               or getattr(app.facility, "scheduler", None) or "slurm")
 
 
 def _ledger(app: AppCtx) -> Ledger:
@@ -1588,10 +1591,14 @@ async def cancel(app: AppCtx, ident: str, mode: str = "drain") -> CancelResult:
     # batch phase 3a (review round 1): an envelope's campaigns are its too — its drain drains them, its abort aborts
     # them (each its own pool only), and nothing of it is said to be over while one can still bill
     camp_left: list[CancelResult] = []
+    fac_left: list[CancelResult] = []   # a facility endpoint's campaigns: drained, `draining` final there (phase 3b)
     if ENV_ID.match(ident):
         from . import pool
 
         for cp in led.campaigns(envelope_id=ident, states=("open", "paused", "aborting")):
+            if pool._facility_pool(cp) and pool.channel_for(app, cp) is None:
+                fac_left.append(await pool.cancel_campaign(app, cp["id"], "drain"))   # an abort cannot be done there
+                continue
             r = await pool.cancel_campaign(app, cp["id"], mode)
             if r.status != "down":
                 camp_left.append(r)
@@ -1606,7 +1613,7 @@ async def cancel(app: AppCtx, ident: str, mode: str = "drain") -> CancelResult:
                          drain=mode == "drain") if acting and natives else ""
     if not what:
         what = "drained: it admits nothing more" if mode == "drain" else "nothing was cancelled"
-    status_ = "draining" if still or camp_left else "down"
+    status_ = "draining" if still or camp_left or fac_left else "down"
     listed = ", ".join(str(j.get("native_id") or f"{j['id']} (not yet submitted)") for j in still)
     again = " (abort ends them)" if mode == "drain" else " until it says down"
     tail = (f" {len(still)} job(s) can still bill: {listed} — call cancel again{again}." if still else "")
@@ -1617,11 +1624,15 @@ async def cancel(app: AppCtx, ident: str, mode: str = "drain") -> CancelResult:
 
         tail += (" Its campaign(s) can still bill: " + "; ".join(_one(r) for r in camp_left)
                  + f" — call cancel('{ident}', '{mode}') again until it says down.")
-    if not still and not camp_left:
+    if fac_left:   # drain-only there: final, never "call again"
+        cannot = "an abort cannot be done there, so " if mode == "abort" else ""
+        tail += (f" Its campaign(s) on a facility endpoint are drained — {cannot}`draining` is final there (hpc-bridge "
+                 "has no channel to that scheduler): " + " ".join(r.notice or r.id for r in fac_left))
+    if not still and not camp_left and not fac_left:
         tail = " Nothing of it can bill now."
-    left = _left(still) + [b for r in camp_left for b in r.blocks_left]
+    left = _left(still) + [b for r in camp_left + fac_left for b in r.blocks_left]
     return CancelResult(id=ident, status=status_, mode=mode,  # type: ignore[arg-type]
-                        in_flight=len(still) + sum(r.in_flight for r in camp_left),
+                        in_flight=len(still) + sum(r.in_flight for r in camp_left + fac_left),
                         blocks_left=left, notice=f"{ident}: {what}.{tail}")
 
 
