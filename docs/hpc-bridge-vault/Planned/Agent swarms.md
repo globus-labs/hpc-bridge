@@ -205,7 +205,14 @@ The roles keep honest agents in their lanes and make mistakes loud. They do not 
 
 A relayed `confirm_spend=True` from the coordinator opens nothing. **Spend cannot start without the user.** This is the credential handoff's pattern ([[MFA and interactive SSH auth]]): the human acts in their own terminal, never through the agent.
 
-**A trap in "out of band" (a proposal).** Antigravity's agents have their own terminal tool on the user's machine, and under Turbo it runs with no prompt. An agent could run `hpc-bridge confirm` itself. So the confirmation must need something an agent cannot supply: the proposal is a fresh Globus sign-in in the browser (`prompt=login`, the user's password and MFA, an `auth_time` after the request), started by the command, as the in-terminal login is ([[In-terminal Globus login]]). Open: O4.
+**A trap in "out of band" (a proposal).** Antigravity's agents have their own terminal tool on the user's machine, and under Turbo it runs with no prompt. An agent could run `hpc-bridge confirm` itself. So the confirmation must need something an agent cannot supply: a fresh Globus sign-in in the browser (`prompt=login`, the user's password and MFA), started by the command, as the in-terminal login is ([[In-terminal Globus login]]). Settled by D18.
+
+_Amended after the live check of 2026-12-02:_ Globus Auth's id_tokens carry **no `auth_time`**, so the sign-in's freshness cannot be read from one. Freshness is three things:
+- the nonce, which is bound to the swarm's random id and its terms' digest;
+- the token's `iat`, which must be after the request (allowing 5 minutes of clock skew);
+- Globus enforcing `prompt=login`: the user had to enter their credentials again (observed).
+
+What this does NOT prove: that the identity provider really re-authenticated the user. That is Globus's guarantee for `prompt=login`, not something hpc-bridge verifies.
 
 **While a swarm is open (a proposal),** every other spend path in that process (`ensure_endpoint_up` with a compute shape, `submit_job`, `run_batch` starting a block, `open_campaign`, `export_handoff`) needs the out-of-band step too, since the relayed yes proves nothing there either. Workers are refused those tools by role, where their identity is known.
 
@@ -358,11 +365,11 @@ What it is: hpc-bridge still connects one agent to compute. When a harness runs 
 - **Consent is a Globus-signed token, verified every time** (fix round 1; the revised ruling supersedes the checkpoint's "no id_token at rest").
   - `swarm_confirm` keeps the id_token the user's sign-in returned, for the swarm's life, and deletes it when the swarm closes or expires. An id_token grants no API access; its nonce binds it to the swarm id and the terms' digest.
   - On every trust decision the server verifies Globus's signature and audience (the keys fetched once per process; `exp` not checked). Those decisions are opening a requested swarm, collecting an open one again (after a restart, say), and the same request asked again.
-  - It takes `sub`, nonce, `auth_time` and `iat` from the VERIFIED claims, never the row's columns, and hashes the terms again against the stored digest. Globus's clock may differ from ours by up to 5 minutes (`SKEW_S`), and a token whose `exp` precedes its `iat` is refused.
+  - It takes `sub`, nonce and `iat` from the VERIFIED claims, never the row's columns, and hashes the terms again against the stored digest. `iat` must fall between the request and now, each widened by 5 minutes of clock skew (`SKEW_S`); a token whose `exp` precedes its `iat` is refused. (Fix round 3: `auth_time` is not read — Globus does not send it.)
   - A row whose state says open with no verifiable token is NOT open; a state flip or a terms edit opens nothing.
   - **What this is:** guard rails against a relayed or forged consent. It is not a boundary against an agent that holds the user's own shell, which can drive the user's own browser session (D13).
 - **Fix round 2:**
-  - **The deadline** is the verified sign-in's `auth_time` plus the terms' `deadline_hours` (at most 168 h). No column holds it, so editing the ledger cannot extend a swarm, and re-opening one gives no fresh window.
+  - **The deadline** is the verified token's `iat` (the user's sign-in; fix round 3, as Globus sends no `auth_time`) plus the terms' `deadline_hours` (at most 168 h). No column holds it, so editing the ledger cannot extend a swarm, and re-opening one gives no fresh window.
   - **Globus unreachable vs. a bad confirmation:**
     - When Globus's configuration or keys cannot be fetched (a network blip), nothing changes: the swarm and its roles stay as they were, and the answer (`globus_unreachable`) says so.
     - A failed signature fetches the keys once more (Globus may rotate them).
@@ -378,7 +385,12 @@ What it is: hpc-bridge still connects one agent to compute. When a harness runs 
 - **A swarm ends:** at its deadline (closed on the next look; the same terms can be asked for again), by its coordinator's `cancel("swm-…")`, or by the user's `hpc-bridge close swm-…` (when the coordinator is gone). Every refusal names both. Phase 2 submits nothing, so closing ends only the swarm and its roles.
 - **One agent's envelope is not another's** (fix round 1): `envelope.agents` records the agents whose yes covers a budget envelope, as `ShapeRuntime.confirmed_by` does for a block. Another agent's `submit_job`, `open_campaign` or `run_batch(campaign_id=…)` riding it answers `needs_confirmation` (`envelope_other_agent`); its own `confirm_spend=True` adds it.
 - **The implicit agent cannot reach a named agent's shell:** a session id of the form `ag-<tag>-…` from a call with no `_meta` is refused.
-- **To check live (free; nothing is submitted):** whether Globus Auth's id_token carries `auth_time` and echoes the `nonce`. The command fails closed without them and prints which claims arrived (never the token).
+- **The live check (2026-12-02, free; nothing was submitted):**
+  - The user ran the branch's `hpc-bridge confirm` against a test swarm. The terms were shown, `prompt=login` was enforced (the credentials were asked again), and the `session_message` with the terms appeared on Globus's page. `sub` matched, the nonce was echoed and matched, and `iat`/`exp` were present.
+  - Globus's id_tokens carry **no `auth_time`**, so that build failed closed.
+  - **Fix round 3 (the user's decision):** freshness is the swarm-bound nonce, plus `iat` in [the request − 300 s, now + 300 s], plus Globus enforcing `prompt=login`, and `auth_time` is no longer read. The deadline counts from `iat`, and the `auth_time` column is gone (an unreleased schema).
+  - What this does NOT prove: that the identity provider re-authenticated. That is Globus's guarantee, not hpc-bridge's check.
+  - A second run is to see the server's own verification of Globus's signature pass.
 - **Removed in fix round 1 (simplicity):** the phase-3 reservation (`swarm_agent`, `reserve_swarm_agent`) had no product caller and ignored the queue's minimum charge; phase 3 writes it against `worst_case`. The terms no longer promise phase 3 (`at_deadline`, `dead_man_minutes`). The cap is stored once, in the terms. A null `reason` is left out of answers.
 - **Phase-3 items recorded here:**
   - §7 proposed that, while a swarm is open, every spend path of the COORDINATOR also needs the out-of-band step. Phase 2 keeps the coordinator's in-chat floors (`ensure_endpoint_up`, `submit_job` and the rest ask as before) and refuses only workers.
@@ -443,6 +455,13 @@ What it is: hpc-bridge still connects one agent to compute. When a harness runs 
 **D17. The harness's account and delivery.** The user's Antigravity account is personal (consumer). hpc-bridge ships to Antigravity as a plugin (skills, the MCP server, the identity hook). The harness runs on the user's machine, never from a job (the split-brain hazard and the nested-launch fork bomb) and never on a login node.
 
 **D18. The launch confirmation is a fresh Globus sign-in** (the user's choice, 2026-12-02). Confirming a swarm's envelope opens a Globus sign-in in the user's browser, bound to that one envelope; an agent cannot complete the user's login or MFA, so the yes is provably the user's. A plain terminal command was rejected: the harness's own terminal tool (or its browser agent) could run it.
+
+_Amended by the live check of 2026-12-02 (the user's decision):_ Globus's id_tokens carry no `auth_time`. Freshness rests on three things:
+- the nonce, `confirm_nonce(swarm_id, digest)`: a token carrying it proves a sign-in completed after this request, for exactly these terms;
+- `iat` between the request and now, each widened by 5 minutes;
+- Globus enforcing `prompt=login` (observed: the credentials were asked again).
+
+That the identity provider re-authenticated is Globus's guarantee, not something hpc-bridge verifies. The swarm's deadline counts from the verified `iat`.
 
 **D19. The dead-man switch's wait is set per swarm, default 60 minutes** (the user's choice, 2026-12-02). The coordinator sets it at launch and the terms show it. A short laptop sleep or network blip does not end the swarm; an abandoned swarm idles at most that long before its counterparts end the job.
 

@@ -582,7 +582,6 @@ create table if not exists swarm_confirm (
   swarm_id text not null,
   digest text not null,
   identity text not null,
-  auth_time real,
   nonce text,
   iat real,
   exp real,
@@ -1746,7 +1745,7 @@ class Ledger:
     # -- swarms (swarm phase 2; vault `Planned/Agent swarms.md` §5, §7) ----------------------------------------------
     # A swarm's row holds its terms (JSON, the cap and the coordinator among them) and their digest, and the Globus
     # identity it was asked under. It is open only on a `swarm_confirm` row whose Globus-signed id_token the server
-    # verifies (hpc_bridge.swarm), and it ends at the verified sign-in's time plus the terms' deadline_hours: no column
+    # verifies (hpc_bridge.swarm), and it ends at the verified token's iat plus the terms' deadline_hours: no column
     # holds the deadline. The token is kept for the swarm's life and deleted when it closes.
     def _close_swarm(self, c: sqlite3.Connection, swarm_id: str, reason: str, at: float) -> None:
         c.execute("update swarm set state = 'closed', closed_at = ?, close_reason = ? where id = ? and "
@@ -1757,11 +1756,11 @@ class Ledger:
 
     def _close_lapsed(self, c: sqlite3.Connection, at: float) -> None:
         """Close every open swarm whose time is up (and delete its token), whichever server opened it: a swarm's time
-        is its newest confirmation's sign-in plus its terms' deadline_hours (at most SWARM_MAX_HOURS). Read from the
+        is its newest confirmation's iat plus its terms' deadline_hours (at most SWARM_MAX_HOURS). Read from the
         columns: closing early is always safe, and opening is the server's, on the verified token."""
         for r in c.execute("select id, terms from swarm where state = 'open'").fetchall():
             hours = min(float(json.loads(r["terms"]).get("deadline_hours") or 0.0), SWARM_MAX_HOURS)
-            signed = c.execute("select max(auth_time) from swarm_confirm where swarm_id = ? and id_token is not null",
+            signed = c.execute("select max(iat) from swarm_confirm where swarm_id = ? and id_token is not null",
                                (r["id"],)).fetchone()[0]
             if signed is None or float(signed) + hours * 3600.0 <= at:
                 self._close_swarm(c, r["id"], "its deadline passed", at)
@@ -1792,9 +1791,8 @@ class Ledger:
         r = self._con.execute("select * from swarm where id = ?", (swarm_id,)).fetchone()
         return None if r is None else dict(r)
 
-    def add_swarm_confirm(self, swarm_id: str, *, digest: str, identity: str, auth_time: float | None,
-                          nonce: str | None, id_token: str, iat: float | None = None, exp: float | None = None,
-                          now: float | None = None) -> None:
+    def add_swarm_confirm(self, swarm_id: str, *, digest: str, identity: str, nonce: str | None, id_token: str,
+                          iat: float | None = None, exp: float | None = None, now: float | None = None) -> None:
         """The user's confirmation (written by `hpc-bridge confirm`), only while the swarm still waits for one on the
         terms shown (`digest`): checked and written in one BEGIN IMMEDIATE transaction. The id_token is what the server
         verifies; the other columns are for reading."""
@@ -1805,9 +1803,9 @@ class Ledger:
                 raise SwarmTermsChanged(f"swarm {swarm_id} is not waiting for a confirmation")
             if r["digest"] != digest:
                 raise SwarmTermsChanged(f"swarm {swarm_id}'s terms changed since they were shown")
-            c.execute("insert into swarm_confirm (swarm_id, digest, identity, auth_time, nonce, iat, exp, id_token, "
-                      "confirmed_at) values (?,?,?,?,?,?,?,?,?)",
-                      (swarm_id, digest, identity, auth_time, nonce, iat, exp, id_token, at))
+            c.execute("insert into swarm_confirm (swarm_id, digest, identity, nonce, iat, exp, id_token, "
+                      "confirmed_at) values (?,?,?,?,?,?,?,?)",
+                      (swarm_id, digest, identity, nonce, iat, exp, id_token, at))
             c.execute("insert into event (at, batch_id, kind, data) values (?,?,?,?)",
                       (at, swarm_id, "swarm.confirm", json.dumps({"digest": digest})))
 

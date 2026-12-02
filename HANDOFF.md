@@ -41,8 +41,10 @@ submitted yet: phase 3 builds the swarm's jobs, nodes and counterparts. Vault: m
 - Tests: `tests/test_swarm_phase2.py` (stage A's strict xfails, green), `tests/test_swarm_phase2_r1.py` (fix round 1),
   the scripted cell `swarm_open_out_of_band` (excluded from the sweep: running it live needs an operator that sends
   `_meta` and has an out-of-band user — phase 4) and its hermetic tests, the real tools in-process included.
-- **Next, free:** a live check of the confirm flow with the user (a test swarm; nothing is submitted). The command prints
-  which id_token claims arrived — is `auth_time` present, is the nonce echoed — and fails closed without them.
+- **Live check (2026-12-02):** the confirm flow works (prompt=login enforced, the terms on Globus's page, the nonce
+  echoed), but Globus's id_tokens carry no `auth_time`. Fix round 3: freshness is the swarm-bound nonce + `iat` (within
+  5 min of the request..now) + Globus enforcing prompt=login; the deadline counts from `iat`. **Next, free:** rerun the
+  live check once, to see the server's own verification of Globus's signature pass.
 - **Open (phase 3):**
   - The coordinator's own spend paths keep their in-chat floors while a swarm is open (§7 proposed out-of-band for all).
   - Roles last for this process only.

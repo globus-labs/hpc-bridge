@@ -7,14 +7,15 @@ account) and its worst case, and opens only after the USER confirms those exact 
 `hpc-bridge confirm <swarm_id>`, a fresh Globus sign-in in their browser (hpc_bridge.confirm). A yes the agent relays
 (confirm_spend) never opens one: a harness can run tool calls with no prompt, so a tool call proves nothing about the
 user. While a swarm is open in this server, only the agent that asked for it (its coordinator) may start spend; every
-other agent is refused. It ends at its deadline — the user's sign-in plus the terms' deadline_hours —, when its
-coordinator cancels it (`cancel("swm-…")`) or the user closes it (`hpc-bridge close`), or when its confirmation no
-longer verifies. Phase 2 submits nothing: the swarm's jobs, their nodes and the agents' assignments are phase 3.
+other agent is refused. It ends at its deadline — its token's iat (the user's sign-in) plus the terms'
+deadline_hours —, when its coordinator cancels it (`cancel("swm-…")`) or the user closes it (`hpc-bridge close`), or
+when its confirmation no longer verifies. Phase 2 submits nothing: the swarm's jobs, their nodes and the agents'
+assignments are phase 3.
 
 Consent comes only from the Globus-signed id_token the user's sign-in returned, kept with the confirmation for the
 swarm's life and deleted when it ends. Every time a swarm is taken to be open (opening it, collecting it again, asking
 for it again) the token's signature, audience and issuer are verified (Globus's production Auth, pinned) and its own
-claims are checked — identity, nonce, sign-in time; never the row's other columns or its state — and the terms are
+claims are checked — identity, nonce, the token's iat; never the row's other columns or its state — and the terms are
 hashed again against the digest the nonce binds. When Globus cannot be reached for that check nothing changes and the
 answer says so. These are guard rails against a relayed or forged consent, not a boundary against an agent that holds
 the user's own shell (D13).
@@ -44,7 +45,7 @@ from .ledger import SWARM_MAX_HOURS, Ledger
 from .models import CancelResult, SwarmInfo, SwarmResult, SwarmTerms
 
 MAX_DEADLINE_H = SWARM_MAX_HOURS   # 168 h, Aurora `capacity`'s walltime: the longest a swarm may run
-SKEW_S = 300.0                     # how far Globus's clock (a sign-in's auth_time, a token's iat) may differ from ours
+SKEW_S = 300.0                     # how far Globus's clock (a token's iat) may differ from ours
 GLOBUS_AUTH = "https://auth.globus.org"   # the only issuer a confirmation's token may come from (production Auth)
 SWARM_ID = re.compile(r"^swm-[0-9a-f]{12}$")
 _WALLTIME = re.compile(r"^\d{1,3}:\d{2}:\d{2}$")
@@ -93,7 +94,7 @@ def login_identity(app: AppCtx) -> str | None:
 def _new_decoder() -> Any:
     """Globus Auth's id_token decoder, pinned to production Auth whatever GLOBUS_SDK_ENVIRONMENT or
     GLOBUS_SDK_SERVICE_URL_AUTH say; its expiry check off (the token is kept for the swarm's life, hours or days, and
-    its freshness is its `auth_time` and `iat` against the request). It fetches the configuration and keys on its first
+    its freshness is its nonce and its `iat` against the request). It fetches the configuration and keys on its first
     decode and keeps them."""
     from globus_compute_sdk.sdk.auth.globus_app import DEFAULT_CLIENT_ID
     from globus_sdk import NativeAppAuthClient
@@ -243,13 +244,22 @@ def _check_token(token: Any, *, nonce: str, identity: str, now_identity: str | N
         return "bad", "The confirmation found was signed in for other terms (its nonce).", {}
     if claims.get("sub") != identity or claims.get("sub") != now_identity:
         return "bad", "The confirmation found was signed in as another Globus identity than hpc-bridge's login.", {}
-    auth_time, iat, exp = _seconds(claims.get("auth_time")), _seconds(claims.get("iat")), _seconds(claims.get("exp"))
-    if auth_time is None or auth_time < asked - SKEW_S:
-        return "bad", "The confirmation found came from a sign-in older than the request (not a fresh login).", {}
-    if iat is None or iat < asked - SKEW_S or (claims.get("exp") is not None and (exp is None or exp <= iat)):
-        return "bad", ("The confirmation found has a token whose times do not fit (issued before the request, or "
-                       "expiring before it was issued)."), {}
+    iat, exp = _seconds(claims.get("iat")), _seconds(claims.get("exp"))
+    if not fresh(iat, asked):
+        return "bad", ("The confirmation found has a token not issued between the request and now (its iat; Globus's "
+                       f"clock may differ from ours by up to {SKEW_S / 60:g} minutes)."), {}
+    if claims.get("exp") is not None and (exp is None or iat is None or exp <= iat):
+        return "bad", "The confirmation found has a token that expires before it was issued.", {}
     return "ok", "", claims
+
+
+def fresh(iat: float | None, asked: float) -> bool:
+    """Was the token issued between the swarm's request and now (each widened by SKEW_S)? With the nonce — bound to
+    this swarm's random id and its terms' digest — a token issued then proves a sign-in completed after the request,
+    for exactly these terms. Globus's id_tokens carry no `auth_time` (the live check of 2026-12-02): that the identity
+    provider asked for the credentials again is Globus's own guarantee for `prompt=login` (observed live), not
+    something hpc-bridge can check."""
+    return iat is not None and asked - SKEW_S <= iat <= time.time() + SKEW_S
 
 
 def _consent(app: AppCtx, led: Ledger, row: dict[str, Any]) -> tuple[str, str, dict[str, Any]]:
@@ -271,8 +281,9 @@ def _consent(app: AppCtx, led: Ledger, row: dict[str, Any]) -> tuple[str, str, d
 
 
 def _deadline(claims: dict[str, Any], terms: dict[str, Any]) -> float:
-    """When the swarm ends: the user's verified sign-in plus the terms' deadline_hours (at most MAX_DEADLINE_H)."""
-    return float(claims["auth_time"]) + min(float(terms["deadline_hours"]), MAX_DEADLINE_H) * 3600.0
+    """When the swarm ends: its verified token's `iat` (the user's sign-in) plus the terms' deadline_hours (at most
+    MAX_DEADLINE_H)."""
+    return float(claims["iat"]) + min(float(terms["deadline_hours"]), MAX_DEADLINE_H) * 3600.0
 
 
 # ---- roles ----------------------------------------------------------------------------------------------------------

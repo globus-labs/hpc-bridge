@@ -13,13 +13,18 @@
   - **`sign_in`**: a native-app auth-code flow on the Compute SDK's client id (the hpc-bridge login's). Scopes `openid profile`, no refresh token, nothing stored. `prompt=login`, `session_required_identities` = the login's identity, and `nonce` = `swarm.confirm_nonce`.
   - **`sign_in_message`**: the sign-in page's `session_message` names the swarm, its job line, cap and deadline, and the digest. It is kept to 255 characters, since neither the SDK nor its installed docs state a limit; the job line is shortened first. The browser opens; the user pastes the code Globus shows.
   - **A sign-in that fails** (a bad code, Ctrl-C, no input) answers `sign_in_failed` with one line, never a traceback.
-  - It checks the id_token with `swarm.verify_id_token`, then prints **which claims arrived**: the identity (same or other), `auth_time` (present, or MISSING), the nonce (echoed, MISSING or different), `iat` and `exp`. It never prints the token.
-  - The sign-in must be the identity hpc-bridge's login holds (`other_identity`), and for these terms (`other_terms`). It must be made after the request, allowing Globus's clock to differ from ours by up to `swarm.SKEW_S`, 5 minutes (`stale_sign_in`; also when `auth_time` is missing).
-  - It writes `swarm_confirm` (`Ledger.add_swarm_confirm`, BEGIN IMMEDIATE) with the token, and the identity, `auth_time`, nonce, `iat`, `exp` and digest for reading. The write happens only while the swarm still waits on the digest shown (`terms_changed`). The token is deleted when the swarm closes.
+  - It checks the id_token with `swarm.verify_id_token`, then prints **which claims arrived**: the identity (same or other), the nonce (echoed, MISSING or different), `iat` and `exp`, and `auth_time: not sent by Globus (not needed)`. It never prints the token.
+  - The sign-in must be the identity hpc-bridge's login holds (`other_identity`), and for these terms: the nonce (`other_terms`). Its token must be issued between the request and now, each widened by `swarm.SKEW_S`, 5 minutes of clock skew (`swarm.fresh`; `stale_sign_in`).
+  - It writes `swarm_confirm` (`Ledger.add_swarm_confirm`, BEGIN IMMEDIATE) with the token, and the identity, nonce, `iat`, `exp` and digest for reading. The write happens only while the swarm still waits on the digest shown (`terms_changed`). The token is deleted when the swarm closes.
 - **`close(swarm_id)`** closes the swarm (`Ledger.close_swarm`) and deletes its tokens. Every server's roles for it lift at their next look.
 
-> [!warning] Fail closed on the claims
-> That Globus Auth's id_token carries `auth_time` and echoes `nonce` is not visible in the SDK's source. Without them nothing is confirmed. The printed claims make a free live check decisive.
+> [!warning] What the sign-in proves (the live check of 2026-12-02)
+> Globus Auth's id_tokens carry no `auth_time`. Freshness is three things:
+> - the nonce, bound to the swarm's random id and its terms' digest, so a token carrying it proves a sign-in completed after the request for exactly these terms;
+> - `iat` after the request;
+> - Globus enforcing `prompt=login`: the credentials were asked again in the live check.
+>
+> That the identity provider re-authenticated is Globus's guarantee, not something hpc-bridge verifies. Globus did echo the nonce and showed `session_message` on its page.
 
 ## See also
 [[swarm]] · [[agents]] · [[login]] · [[ledger]] · [[Agent swarms]]

@@ -4,11 +4,14 @@ D16, D18).
 What it is: a command the USER runs in their own terminal. It shows the swarm's terms (the job line, the worst case, the
 cap, the deadline), asks, then opens a fresh Globus sign-in in their browser — `prompt=login`, so their password and
 MFA, which no agent can supply — bound to this swarm and these terms by a nonce; the sign-in page names the job line,
-cap and deadline. When Globus says the sign-in is the same identity hpc-bridge's login holds, made after the swarm was
-asked for (Globus's clock may differ from this machine's by up to `swarm.SKEW_S`), for these terms, it writes a
-confirmation to the ledger with the Globus-signed id_token, which the server verifies every time it takes the swarm to
-be open; the token is deleted when the swarm closes. The coordinator's next `open_swarm(swarm_id=…)` opens the swarm.
-The command prints which claims Globus sent (never the token), so a check of the flow can see them.
+cap and deadline. When Globus's signed token says the sign-in is the same identity hpc-bridge's login holds, carries
+this swarm's nonce (bound to its random id and its terms' digest) and was issued after the swarm was asked for (`iat`;
+Globus's clock may differ from this machine's by up to `swarm.SKEW_S`), it writes a confirmation to the ledger with
+the token, which the server verifies every time it takes the swarm to be open; the token is deleted when the swarm
+closes. The coordinator's next `open_swarm(swarm_id=…)` opens the swarm. Globus's id_tokens carry no `auth_time` (the
+live check of 2026-12-02): that the identity provider asked for the credentials again is Globus's guarantee for
+`prompt=login` (observed), not something this command can check. It prints which claims Globus sent (never the
+token), so a check of the flow can see them.
 
 `hpc-bridge close <swarm_id>`: the user ends a swarm (its coordinator gone, or one opened by mistake).
 
@@ -171,30 +174,30 @@ def confirm(swarm_id: str, *, sign_in: Callable[..., SignedIn], ask: Callable[[s
         except Exception as exc:  # noqa: BLE001 - any failure to verify is no confirmation
             return done(False, "unverified", digest, f"Globus's answer could not be verified ({type(exc).__name__}): "
                         "nothing was confirmed.")
-        sub, auth_time, got_nonce = claims.get("sub"), claims.get("auth_time"), claims.get("nonce")
+        sub, got_nonce, iat = claims.get("sub"), claims.get("nonce"), claims.get("iat")
         if got_nonce is None:
             nonce_word = "MISSING"
         else:
             nonce_word = "echoed, matches" if got_nonce == nonce else "echoed, DIFFERENT"
+        auth_word = "not sent by Globus (not needed)" if claims.get("auth_time") is None else "sent (not needed)"
         out("Globus sign-in, the claims it sent:\n"
             f"  identity (sub): {'the same as hpc-bridge login' if sub == row['identity'] else 'ANOTHER identity'}\n"
-            f"  auth_time: {'present, ' + _when(auth_time) if auth_time is not None else 'MISSING'}\n"
             f"  nonce: {nonce_word}\n"
-            f"  iat {_when(claims.get('iat'))}, exp {_when(claims.get('exp'))}")
+            f"  iat {_when(iat)}, exp {_when(claims.get('exp'))}\n"
+            f"  auth_time: {auth_word}")
         if sub != row["identity"]:
             return done(False, "other_identity", digest, "Not confirmed: that sign-in is another Globus identity than "
                         "the one hpc-bridge's login holds. Run the command again and sign in as that identity.")
-        if auth_time is None or float(auth_time) < float(row["requested_at"]) - swarm.SKEW_S:
-            return done(False, "stale_sign_in", digest, "Not confirmed: Globus did not report a sign-in made after the "
-                        f"swarm was asked for (a session reused, or no auth_time; Globus's clock may differ from this "
-                        f"machine's by up to {swarm.SKEW_S / 60:g} minutes). Run the command again.")
-        if claims.get("nonce") != nonce:
+        if not swarm.fresh(swarm._seconds(iat), float(row["requested_at"])):
+            return done(False, "stale_sign_in", digest, "Not confirmed: Globus's token was not issued between the "
+                        f"swarm's request and now (its iat; Globus's clock may differ from this machine's by up to "
+                        f"{swarm.SKEW_S / 60:g} minutes). Run the command again.")
+        if got_nonce != nonce:
             return done(False, "other_terms", digest, "Not confirmed: that sign-in was not made for these terms (its "
                         "nonce). Run the command again.")
         try:
-            led.add_swarm_confirm(swarm_id, digest=digest, identity=str(sub), auth_time=float(auth_time),
-                                  nonce=str(claims["nonce"]), iat=claims.get("iat"), exp=claims.get("exp"),
-                                  id_token=got.id_token)
+            led.add_swarm_confirm(swarm_id, digest=digest, identity=str(sub), nonce=str(got_nonce), iat=iat,
+                                  exp=claims.get("exp"), id_token=got.id_token)
         except SwarmTermsChanged as exc:
             return done(False, "terms_changed", digest, f"Not confirmed: {exc}. Ask the agent to show you the new "
                         "terms.")
