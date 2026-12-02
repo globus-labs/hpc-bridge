@@ -73,8 +73,6 @@ from tests.test_handoff_phase2b import (
     _yes,
 )
 
-pytestmark = [pytest.mark.xfail(strict=True, reason="batch phase 3b, stage A: written failing first")]
-
 POLARIS = json.loads((Path(__file__).resolve().parent / "mep_fixtures" / "polaris-2026-11-30.json").read_text())
 REAL_TEMPLATE: str = POLARIS["user_config_template"]
 REAL_SCHEMA: dict = POLARIS["user_config_schema"]
@@ -315,14 +313,18 @@ async def test_a_bound_the_template_computes_is_unbounded(tmp_path, monkeypatch)
     assert out.phase == "refused" and out.reason == "unbounded" and "max_blocks" in (out.notice or ""), out
 
 
-async def test_an_idle_release_the_template_never_sets_is_refused(tmp_path, monkeypatch):
-    """Red on main (refused `mep`). The idle release must be known (§7's gate): a template that sets none (Delta's and
-    Anvil's leave job_status_kwargs unset) is not read as the engine's default — refused, naming max_idletime."""
+async def test_an_idle_release_the_template_never_sets_is_the_engines_120_s_said_so(tmp_path, monkeypatch):
+    """Red on main (refused `mep`). A template that sets no idle release (Delta's and Anvil's leave job_status_kwargs
+    unset, S7) runs the engine's documented 120 s: the terms say so. (Stage A refused it; the checkpoint's ruling 2,
+    2026-12-02, reversed that — the worst case is walltime-bounded, so the idle release never moves it.)"""
     template = REAL_TEMPLATE.replace("  job_status_kwargs:\n    max_idletime: {{ max_idletime | default(240) }}\n", "")
     assert "max_idletime" not in template
     app = await _polaris(tmp_path, monkeypatch, template=template)
-    out = await _open(app, confirm_spend=True)
-    assert out.phase == "refused" and out.reason == "unbounded" and "max_idletime" in (out.notice or ""), out
+    out = await _open(app)
+    assert out.phase == "needs_confirmation" and out.terms.max_idletime_s == 120, out
+    assert "120 s — the engine's default; the template doesn't set it" in out.terms.basis, out.terms.basis
+    asked = await _open(app, {**PPOOL, "max_idletime": 90}, confirm_spend=True)
+    assert asked.phase == "refused" and asked.reason == "not_rendered" and "max_idletime" in (asked.notice or "")
 
 
 async def test_a_pool_max_idletime_is_sent_only_where_rendered_and_as_whole_seconds(tmp_path, monkeypatch):
@@ -335,15 +337,35 @@ async def test_a_pool_max_idletime_is_sent_only_where_rendered_and_as_whole_seco
     assert out.terms.max_idletime_s == 90 == out.campaign.max_idletime_s
 
 
-async def test_drain_period_must_render(tmp_path, monkeypatch):
-    """Red on main (refused `mep`, not `not_rendered`). A template that does not render drain_period is refused by
-    name (the stage-A departure from §7's gate list: a manager that never drains takes a row as its block ends, and
-    the row dies with it — the rule 3a's `takes_pools` keeps on SSH)."""
+async def test_drain_period_is_optional_and_each_row_then_checks_its_blocks_walltime(tmp_path, monkeypatch):
+    """Red on main (refused `mep`). Where the template renders no drain_period (Delta, Anvil) the pool opens without
+    one, and the admission check moves into the block: no row starts unless its block has task_walltime_s plus the
+    margin left (`SLURM_JOB_END_TIME`, as every row's wrapper reads it) — a row that does not fit goes back to the
+    backlog unrun, and the pool waits before sending again. (Stage A refused such a template; the checkpoint's ruling 1,
+    2026-12-02, made drain_period optional.)"""
+    from hpc_bridge import batch, server
+
     line = "  drain_period: {{ drain_period | default() }}\n"
     assert line in REAL_TEMPLATE
-    app = await _polaris(tmp_path, monkeypatch, template=REAL_TEMPLATE.replace(line, ""))
-    out = await _open(app, confirm_spend=True)
-    assert out.phase == "refused" and out.reason == "not_rendered" and "drain_period" in (out.notice or ""), out
+    app = await _polaris(tmp_path, monkeypatch, template=REAL_TEMPLATE.replace(line, ""), entry=_polaris_entry("slurm"),
+                         job="5150")
+    ask, out = await _opened(app)
+    assert ask.terms.drain_period_s == 0 and "no drain_period" in ask.terms.binds, ask.terms
+    assert "drain_period" not in out.campaign.user_endpoint_config, out.campaign.user_endpoint_config
+    cid = out.campaign.campaign_id
+    b = await _rows(app, cid, n=2)
+    done = await _until_done(app, b.batch_id)
+    assert done.phase == "done" and done.counts.done == 2, done            # 900 s left: each row fits
+    block = app.runners.block
+    full = block.env
+    block.env = lambda: {**full(), "SLURM_JOB_END_TIME": str(int(time.time()) + 30)}   # 30 s left: none fits
+    late = await _rows(app, cid, n=2)
+    st = await server._status(app, late.batch_id)
+    assert st.counts.backlog == 2 and st.counts.done == 0 and not st.counts.lost, st.counts
+    sent = _sent(app)
+    st = await server._status(app, late.batch_id)
+    assert _sent(app) == sent, "the pool waits before sending rows a block too near its end sent back"
+    assert batch.ledger_of(app).campaign(cid)["state"] == "open"
 
 
 async def test_an_unreadable_template_is_refused_mep(tmp_path, monkeypatch):
@@ -551,6 +573,59 @@ async def test_a_stop_on_a_facility_endpoint_drains_its_campaigns_and_names_them
     assert again.status == "draining" and cid in (again.notice or "") and "drain" in (again.notice or ""), again
 
 
+async def test_a_drained_facility_campaign_holds_its_reservation_until_its_deadline(tmp_path, monkeypatch):
+    """The checkpoint's ruling 4 (the user's choice, 2026-12-02): a drained campaign on a facility endpoint holds its
+    reservation until its deadline, said plainly — "draining — reservation held until <deadline>" — and closes then,
+    by the clock (nothing can read its blocks there), its reservation ended at its worst case."""
+    from hpc_bridge import batch, pool, server
+
+    app = await _polaris(tmp_path, monkeypatch)
+    _ask, out = await _opened(app)
+    cid = out.campaign.campaign_id
+    r = await server._cancel(app, cid, "drain")
+    deadline = out.campaign.deadline
+    assert r.status == "draining" and f"reservation held until {deadline}" in (r.notice or ""), r.notice
+    led = batch.ledger_of(app)
+    job = led.job(led.campaign(cid)["job_id"])
+    assert job["state"] == "reserved", job
+    st = await server._status(app, cid)
+    assert st.campaign.state == "paused" and "reservation held until" in (st.notice or ""), st
+    later = led.campaign(cid)["deadline"] + 1
+    monkeypatch.setattr(pool, "_now", lambda: later)
+    st = await server._status(app, cid)
+    assert st.campaign.state == "closed", st
+    job = led.job(led.campaign(cid)["job_id"])
+    assert job["state"] == "done" and job["charged"] == pytest.approx(job["worst_case"]), job
+    again = await server._cancel(app, cid, "drain")
+    assert again.status == "draining", again                                     # never `down` there
+
+
+async def test_the_ask_shows_the_template_keys_it_would_send(tmp_path, monkeypatch):
+    """The checkpoint's ruling 6 (interpretable): before the yes, the ask shows the resolved request as the facility
+    will receive it — the template keys, in its own names — and says the pool's own number comes with the yes."""
+    app = await _polaris(tmp_path, monkeypatch)
+    ask = await _open(app, {**PPOOL, "gpus": 4})
+    shown = ask.user_endpoint_config
+    assert ask.phase == "needs_confirmation" and shown is not None, ask
+    assert shown["queue"] == "debug" and shown["account"] == "hpcb" and shown["max_blocks"] == 2, shown
+    assert shown["available_accelerators"] == 4 and shown["min_blocks"] == 0 and "hpcb_pool" not in shown, shown
+    assert "queue=debug" in (ask.notice or "") and "max_blocks=2" in (ask.notice or ""), ask.notice
+    _a, out = await _opened(app, {**PPOOL, "gpus": 4})
+    sent = out.campaign.user_endpoint_config
+    assert {k: v for k, v in sent.items() if k != "hpcb_pool"} == shown, (sent, shown)
+
+
+async def test_the_ask_shows_the_keys_on_hpc_bridges_own_ssh_endpoint_too(tmp_path):
+    from tests.test_campaign_phase3a import _open as open3a
+    from tests.test_campaign_phase3a import _world
+
+    w = _world(tmp_path)
+    ask = await open3a(w.app)
+    shown = ask.user_endpoint_config or {}
+    assert ask.phase == "needs_confirmation" and shown.get("max_blocks") == 2 and shown.get("init_blocks") == 0, ask
+    assert "drain_period" in shown and "hpcb_block" not in shown, shown
+
+
 # ---- 4. a strict schema: the fake pbs_mep facility (Anvil's contract) ----------------------------------------------------
 
 async def test_a_strict_schema_carries_the_token_in_worker_init_and_sends_only_its_keys(tmp_path, monkeypatch):
@@ -573,17 +648,18 @@ async def test_a_strict_schema_carries_the_token_in_worker_init_and_sends_only_i
     assert c.max_idletime_s == 240 and out.terms.max_idletime_s == 240
 
 
-async def test_a_strict_schema_that_renders_endpoint_setup_carries_the_token_there(tmp_path, monkeypatch):
-    """Red on main (refused `mep`). Where a strict schema lists endpoint_setup and the template renders it, the token is
-    the user endpoint's own start line (once per user endpoint, as hpc-bridge's SSH template writes it), not
-    worker_init."""
+async def test_a_strict_schema_carries_the_token_in_worker_init_even_where_endpoint_setup_renders(tmp_path,
+                                                                                                  monkeypatch):
+    """Red on main (refused `mep`). One place for the token on a strict schema — worker_init — even where the schema
+    also lists a rendered endpoint_setup. (Stage A preferred endpoint_setup there; the checkpoint's ruling 6,
+    2026-12-02, cut that path for simplicity: Polaris → an unrendered `hpcb_pool`, strict schemas → worker_init.)"""
     template = FAKE_TEMPLATE.rstrip("\n") + "\nendpoint_setup: {{ endpoint_setup | default() }}\n"
     schema = json.loads(json.dumps(FAKE_SCHEMA))
     schema["properties"]["endpoint_setup"] = {"type": "string"}
     app = await _fake(tmp_path, monkeypatch, template=template, schema=schema)
     _ask, out = await _opened(app, FPOOL)
     wire, tok = out.campaign.user_endpoint_config, out.campaign.token
-    assert wire["endpoint_setup"] == f"true hpcb_pool={tok}" and "worker_init" not in wire, wire
+    assert wire["worker_init"] == f"true hpcb_pool={tok}" and "endpoint_setup" not in wire, wire
 
 
 async def test_a_strict_schema_with_no_place_for_the_token_is_refused(tmp_path, monkeypatch):

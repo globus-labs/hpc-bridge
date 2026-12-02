@@ -460,6 +460,36 @@ def endpoint_value(text: str, key: str, wire: dict[str, Any], absent: Any, *, cl
     return vals[0]
 
 
+def uep_exit_of(text: str | None, wire: dict[str, Any], *, closed: bool = False) -> tuple[int, float, int] | None:
+    """Where the template FIXES its user endpoint's idle exit — a whole top-level `idle_heartbeats_soft` above 0, at a
+    known heartbeat (its own top-level `heartbeat_period`, else the engine's 30 s; never below the engine's 5 s floor)
+    — (soft, heartbeat s, the usual end in s after the last result: two heartbeats more, as S3c saw); else None. It is
+    the USUAL end of an idle user endpoint and its blocks, never a sure one (the idle count can restart)."""
+    if not isinstance(text, str):
+        return None
+    hb = endpoint_value(text, "idle_heartbeats_soft", wire, 0, closed=closed)
+    period = endpoint_value(text, "heartbeat_period", wire, HEARTBEAT_S, closed=closed)
+    known = (isinstance(hb, int) and not isinstance(hb, bool) and hb > 0 and isinstance(period, int | float)
+             and not isinstance(period, bool) and math.isfinite(period) and period > 0)
+    if not known:
+        return None
+    beat = max(float(period), MIN_HEARTBEAT_S)
+    return hb, beat, math.ceil((hb + 2) * beat)
+
+
+def skipped_end(usual_s: float | None, *, their: bool = False, end: str | None = None) -> str:
+    """What ends a min_blocks-0 block when its idle release is skipped — S6 saw a block relaunched after an external
+    cancel held past max_idletime to its user endpoint's exit: that exit where the template fixes it (`usual_s`, the
+    usual end after the last result), and in any case the block's walltime (`end`: "at its walltime" and any detail).
+    A clause to follow the text that names the idle release."""
+    end = end or f"at {'their' if their else 'its'} walltime"
+    its = "their" if their else "its"
+    if usual_s:
+        return (f" — or, if that is skipped (as after an external cancel), when {its} user endpoint exits, about "
+                f"{max(1, round(usual_s / 60))} min after the last result, and at the latest {end}")
+    return f" — or, if that is skipped (as after an external cancel), at the latest {end}"
+
+
 def effective(text: str, yaml_key: str, wire: dict[str, Any], parsl_default: Any, *, pick: str = "max",
               closed: bool = False) -> Any:
     """What the template gives `yaml_key` for this config: the config's value where it renders it, else its default
@@ -794,7 +824,8 @@ def build(app: AppCtx, caller: dict[str, Any], md: dict[str, Any], access: str) 
             f"Refused, nothing was sent or asked, on a facility's multi-user endpoint: {why}. No client can stop a "
             "facility's user endpoint, so design D6 allows a pool that holds blocks only where the template fixes "
             "that user endpoint's idle exit — how such a pool usually ends — and the count is known. Send "
-            "min_blocks: 0 — blocks then start on demand and idle-release."))
+            "min_blocks: 0 — blocks then start on demand and idle-release after max_idletime"
+            + skipped_end(plan.facts["uep_exit"][2] if plan.facts["uep_exit"] else None, their=True) + "."))
     if plan.facts["min_blocks"] is _UNSET:
         raise HandoffRefusal("unbounded", "Refused, nothing was sent: the template's min_blocks cannot be read, so the "
                                           "pool cannot be bounded. Send min_blocks: 0 if the template takes it.")
@@ -839,13 +870,8 @@ def _facts(plan: Plan) -> None:
     # two heartbeats more — the count starts at the first heartbeat after the result, and the exit then cancels the
     # blocks (S3c: 324–351 s for 10 × 30 s; 360 s) — or None: not proven. It is the USUAL end, never the bound: see
     # terms_of. It is what D6's lift is gated on (2026-11-30).
-    hb = endpoint_value(t, "idle_heartbeats_soft", w, 0, closed=own)
-    period = endpoint_value(t, "heartbeat_period", w, HEARTBEAT_S, closed=own)
-    known = (isinstance(hb, int) and not isinstance(hb, bool) and hb > 0 and isinstance(period, int | float)
-             and not isinstance(period, bool) and math.isfinite(period) and period > 0)
-    beat = max(float(period), MIN_HEARTBEAT_S) if known else 0.0
-    f["uep_idle_exit_s"] = int(hb * beat) if known else None
-    f["uep_exit"] = (hb, beat, math.ceil((hb + 2) * beat)) if known else None
+    f["uep_exit"] = uep_exit_of(t, w, closed=own)
+    f["uep_idle_exit_s"] = int(f["uep_exit"][0] * f["uep_exit"][1]) if f["uep_exit"] else None
     for k in ("max_workers_per_node", "available_accelerators"):
         if f[k] is _UNSET:
             f[k] = None
@@ -1494,17 +1520,20 @@ def release_of(plan: Plan, job: str | None, user: str | None) -> HandoffRelease:
                      f"which the exit ends its blocks) — and end{'' if s else 's'} with it; at the latest when "
                      f"{'each' if s else 'the'} block's walltime ({wall}) ends, since the user endpoint's idle count "
                      "can restart and parsl starts no block to keep min_blocks without work"
-                     + (f"; any block above min_blocks idle-releases, usually {idle} s after its last task." if idle
-                        else "."))
+                     + (f"; any block above min_blocks idle-releases, usually {idle} s after its last task"
+                        + skipped_end(usual, end=f"at its walltime ({wall})") + "." if idle else "."))
         steps.append(f"To end a block sooner, once nothing is queued or running: `{cmd or cancel + ' <job id>'}` (list "
                      f"them with `{listing}`) — nothing replaces it then: parsl starts a block only for queued work "
                      f"(a cancel with a task still queued is replaced, for that task), and min_blocks {kept} only "
                      "keeps it from scaling in.")
     else:
+        walltime = f["walltime"] if isinstance(f["walltime"], str) else None
+        exit_ = f["uep_exit"][2] if f["uep_exit"] else None
         steps.append((f"With nothing queued its blocks idle-release after {idle} s" if idle else
                       "With nothing queued its blocks idle-release after the facility's own idle window (the template "
                       "sets none hpc-bridge can read)")
-                     + (f", and the user endpoint itself exits after {uep} s idle." if uep else
+                     + skipped_end(exit_, their=True, end=f"at their walltime ({walltime})" if walltime else None)
+                     + ("." if uep else
                         "; the template sets no idle exit for the user endpoint itself, which bills nothing once its "
                         "blocks are gone."))
         steps.append(f"To end a block sooner, once nothing is queued or running: `{cmd or cancel + ' <job id>'}` (list "

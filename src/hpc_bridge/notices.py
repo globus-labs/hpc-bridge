@@ -294,7 +294,8 @@ def _billed_bounds_note(app: AppCtx, rt: ShapeRuntime) -> str:
         bound = f"~{int(ceiling)}s (the block walltime)"
     return (f"billed block bounds — a task runs up to {bound}; one that "
             f"outlives the ~{int(SYNC_WAIT_S)}s sync-wait returns a poll handle (poll_task), it is NOT "
-            f"cut. The block idle-releases after {_idle_window_text(app)} once nothing runs or is queued, so run "
+            f"cut. The block idle-releases after {_idle_window_text(app)} once nothing runs or is queued"
+            f"{_skipped_end(app)}, so run "
             "long work as a foreground task — don't detach it (a detached process isn't a Compute task).")
 
 def _block_left_s(rt: ShapeRuntime | None) -> float | None:
@@ -315,6 +316,33 @@ def _idle_window_text(app: AppCtx) -> str:
     if idle is not None:
         return f"~{idle}s"
     return "the facility's own idle window (its template sets none hpc-bridge can read)"
+
+def _uep_exit_s(app: AppCtx) -> int | None:
+    """When an idle compute user endpoint of the bound facility usually exits after its last result, in seconds — the
+    template's fixed idle exit (`handoff.uep_exit_of`): a facility endpoint's published one (Polaris: 10 × 30 s), or,
+    on an endpoint hpc-bridge stood up whose template gives each block request its own user endpoint (`fresh_ueps`),
+    hpc-bridge's own (Profile.uep_idle_heartbeats × the engine's 30 s). None: nothing fixes it (an earlier plugin's
+    endpoint, a template that sets none)."""
+    from . import handoff
+
+    fac = app.facility
+    if not _has_login_shape(app):
+        got = handoff.uep_exit_of(getattr(fac, "template_text", None), {})
+        return got[2] if got else None
+    hb = int(getattr(app.profile, "uep_idle_heartbeats", 0) or 0)
+    if getattr(fac, "fresh_ueps", False) is True and hb > 0:
+        return math.ceil((hb + 2) * handoff.HEARTBEAT_S)
+    return None
+
+
+def _skipped_end(app: AppCtx, *, their: bool = False, end: str | None = None) -> str:
+    """The clause that follows a text naming a min_blocks-0 block's idle release as its end: S6 saw it skipped after an
+    external cancel, the block then held to its user endpoint's exit — at the latest to its walltime
+    (`handoff.skipped_end`)."""
+    from . import handoff
+
+    return handoff.skipped_end(_uep_exit_s(app), their=their, end=end)
+
 
 def _wire_keys(app: AppCtx, uec: dict) -> set[str]:
     """The config keys (hpc-bridge's names) the facility actually receives for `uec`: a facility endpoint renames keys
@@ -724,7 +752,7 @@ def _ssh_left_note(app: AppCtx, old_eid: str, *, same: bool, queued: int, left: 
     if left is not None and left.up:
         job = f" (job {left.job})" if left.job else ""
         parts.append(f"the compute block this session had up{job} idle-releases {_idle_window_text(app)} after its "
-                     "last task (min_blocks=0)")
+                     f"last task (min_blocks=0){_skipped_end(app)}")
     if left is not None and left.pilots is not None:
         parts += _pilots_left_words(left.pilots)
     if not parts and not queued:
@@ -777,12 +805,12 @@ def _earlier_fate(app: AppCtx, b: EarlierBlock) -> str:
     end = b.walltime_end
     wall = f" by {_wall_clock(end)}" if end is not None else ""
     if "R" in states:
-        return (f"still billing: it idle-releases {_idle_window_text(app)} after its last task, or ends at its "
-                f"walltime{wall}")
+        return (f"still billing: it idle-releases {_idle_window_text(app)} after its last task"
+                + _skipped_end(app, end=f"at its walltime{wall}"))
     if states and states <= {"H", "N"}:
         return ("it never starts on its own (held, or not startable as submitted) and stays queued until it is "
                 "cancelled")
-    return "once it starts it bills until it idle-releases after its last task"
+    return "once it starts it bills until it idle-releases after its last task" + _skipped_end(app)
 
 
 def _earlier_note(app: AppCtx, items: list[tuple[EarlierBlock, str | None]], *, unread: str | None = None) -> str:
@@ -1026,7 +1054,7 @@ def _ssh_block_fate(app: AppCtx, up: bool | None, pilots: SeenPilots | None) -> 
     never came up is its pilot (the one the last probe's verdict was about): held at the last look, it never starts and
     never idle-releases; queued, it may still start — it runs the check queued with it, then idle-releases; never seen,
     either may be true. ("held" in lower case: an upper-case HELD is a probe verdict's, about the current pilot.)"""
-    idle = f"idle-releases {_idle_window_text(app)} after its last task (min_blocks=0)"
+    idle = f"idle-releases {_idle_window_text(app)} after its last task (min_blocks=0){_skipped_end(app)}"
     if up is not False:
         return f"it {idle}", False
     state = pilots.subject_state if pilots is not None else None
@@ -1450,7 +1478,7 @@ def _check_pending_notice(app: AppCtx, pending: Collection[SentCheck], *, releas
         then = (f" This endpoint was set up by an earlier hpc-bridge and keeps one compute user endpoint, which starts "
                 f"another block for a queued task after every cancel: stopping does not end {it}, only "
                 f"teardown_endpoint does (the user's call). Short of that, the block it starts runs {it} and then "
-                "idles out (~10 min after its last task).")
+                f"idles out (~10 min after its last task{_skipped_end(app)}).")
     return (f"{head}Spend is NOT confirmed stopped: {reason}{what} {is_ + ' ' if is_ else ''}{where} on the "
             f"endpoint{read}, which can "
             f"start a block to run {it}.{died}{waited}{then} The login endpoint stays online for reuse.")

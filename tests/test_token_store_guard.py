@@ -18,10 +18,6 @@ import os
 import sys
 from pathlib import Path
 
-import pytest
-
-pytestmark = [pytest.mark.xfail(strict=True, reason="batch phase 3b, stage A: the token-store guard, failing first")]
-
 _SEEN: list[tuple[str, str]] = []
 _WATCH: list[bool] = [False]
 _EVENTS = frozenset({"open", "sqlite3.connect", "sqlite3.connect/handle", "os.mkdir", "os.listdir", "os.scandir"})

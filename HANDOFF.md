@@ -18,6 +18,22 @@ internal hostile pbs_mep slices nersc`) and **4 network topologies** (`in_networ
 `HPCB_FAKE_TOPOLOGY`: where the client sits; `topology_roundtrip`) that is now the main regression backbone; the lab
 cluster is the real-hardware check.
 
+## Batch phase 3b: campaigns on facility endpoints, drain-only (2026-12-02, branch `feat/batch-phase3b`) — BUILT, live cells to run
+
+`open_campaign` on a facility multi-user endpoint (Polaris first): same tool, same pool keys; the pool is what the
+facility's template renders or fixes (`pool.fit_facility_pool`: keys it fixes otherwise are refused by name), `gpus`
+there pins one worker per GPU, and the campaign is drain-only — abort refused, drain `draining` for good naming each
+block and the user's own qdel/scancel, its reservation held until its deadline. `drain_period` is optional (without it
+each row starts only while its block has its `task_walltime_s` left); a template with no `max_idletime` runs the
+engine's 120 s, said so. Texts that gave `max_idletime` as a block's end now add S6's "…or, if that is skipped (as
+after an external cancel), when its user endpoint exits, about N min after the last result, and at the latest at its
+walltime". The unit tier never touches the real `~/.globus_compute` (a scratch `GLOBUS_COMPUTE_USER_DIR` per test and a
+session-wide audit hook). Tests: `tests/test_campaign_phase3b.py`, `tests/test_token_store_guard.py`. Vault: design
+note "Phase 3b as built", `Modules/pool.md`.
+- **Live cells to run** (scripted, fake `pbs_mep`, out of the sweep until proven; set the stack up again first — the
+  fake template now renders `drain_period`): `mep_campaign_drain_only`, `mep_campaign_min_blocks_refused`. Then a
+  pinned pool on Polaris itself (billed: the user's yes).
+
 ## Batch phase 3a: campaign pools on SSH endpoints (2026-12-01, branch `feat/batch-phase3a`) — BUILT, five live cells passed (side fake cluster)
 
 `open_campaign` (tool 18; module `pool`, vault `Modules/pool.md`): a pool of its own (its own user endpoint, a block

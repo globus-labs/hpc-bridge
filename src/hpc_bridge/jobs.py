@@ -169,7 +169,10 @@ def facility_key(app: AppCtx) -> str:
 
 
 def scheduler_of(app: AppCtx) -> str:
-    return str(getattr(getattr(app.facility, "profile", None), "scheduler", "slurm") or "slurm")
+    """The bound facility's batch scheduler: an SSH facility's profile says it, a facility endpoint's entry
+    (MEPFacility.scheduler: Polaris is PBS)."""
+    return str(getattr(getattr(app.facility, "profile", None), "scheduler", None)
+               or getattr(app.facility, "scheduler", None) or "slurm")
 
 
 def _ledger(app: AppCtx) -> Ledger:

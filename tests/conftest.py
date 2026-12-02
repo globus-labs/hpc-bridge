@@ -1,5 +1,35 @@
 """Shared test fixtures."""
+import os
+import sys
+from pathlib import Path
+
 import pytest
+
+# The developer's own Globus Compute dir — its storage.db holds their tokens — as it is before any test moves HOME.
+# Nothing in the unit tier may open, list, create or change anything under it: every test points the SDK at a scratch
+# dir of its own (`_isolate_hpc_bridge_state`), and this audit hook records any path under the real one that is touched
+# anyway; the session fails at its end if one was (`_never_the_real_globus_compute_store`).
+_REAL_GC = {str(Path.home() / ".globus_compute"), os.path.realpath(Path.home() / ".globus_compute")}
+_GC_EVENTS = frozenset({"open", "sqlite3.connect", "os.mkdir", "os.listdir", "os.scandir", "os.remove", "os.rename",
+                        "os.chmod", "shutil.rmtree", "shutil.copyfile"})
+_GC_TOUCHED: list[tuple[str, str]] = []
+
+
+def _gc_audit(event: str, args: tuple) -> None:
+    if event not in _GC_EVENTS or not args or not isinstance(args[0], str | bytes | os.PathLike):
+        return
+    p = os.fsdecode(args[0])
+    if any(p == r or p.startswith(r + os.sep) for r in _REAL_GC):
+        _GC_TOUCHED.append((event, p))
+
+
+sys.addaudithook(_gc_audit)
+
+
+@pytest.fixture(autouse=True, scope="session")
+def _never_the_real_globus_compute_store():
+    yield
+    assert not _GC_TOUCHED, f"tests touched the real Globus Compute dir: {sorted(set(_GC_TOUCHED))[:10]}"
 
 
 @pytest.fixture(autouse=True)
@@ -13,6 +43,11 @@ def _isolate_hpc_bridge_state(monkeypatch, tmp_path):
     test lands while the next one runs."""
     monkeypatch.setenv("HPC_BRIDGE_STATE_DIR", str(tmp_path / "hpc-bridge-state"))
     monkeypatch.setenv("HPC_BRIDGE_TEST_GUARD", "1")  # state._state_dir refuses the real one while it is set
+    # ...and the Globus Compute SDK's own dir (its token store, storage.db): globus-compute-sdk 4.18 reads
+    # GLOBUS_COMPUTE_USER_DIR at every call (sdk/compute_dir.py); hpc-bridge's endpoint CLI dir follows it
+    gc = str(tmp_path / "globus-compute")
+    monkeypatch.setenv("GLOBUS_COMPUTE_USER_DIR", gc)
+    monkeypatch.setenv("HPC_BRIDGE_USER_DIR", gc)
     yield
     from hpc_bridge import warmth
 

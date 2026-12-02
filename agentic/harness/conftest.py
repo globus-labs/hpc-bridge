@@ -1,6 +1,7 @@
 """Shared fixtures for the harness' hermetic tests."""
 from __future__ import annotations
 
+import os
 import sys
 import types
 from pathlib import Path
@@ -17,6 +18,34 @@ def _isolate_hpc_bridge_state(monkeypatch, tmp_path):
     teardown scenarios left an empty ~/.hpc-bridge/sent-checks/). As in tests/conftest.py."""
     monkeypatch.setenv("HPC_BRIDGE_STATE_DIR", str(tmp_path / "hpc-bridge-state"))
     monkeypatch.setenv("HPC_BRIDGE_TEST_GUARD", "1")
+    gc = str(tmp_path / "globus-compute")   # the SDK's token store too (as tests/conftest.py)
+    monkeypatch.setenv("GLOBUS_COMPUTE_USER_DIR", gc)
+    monkeypatch.setenv("HPC_BRIDGE_USER_DIR", gc)
+
+
+# The developer's own Globus Compute dir (its storage.db holds their tokens), as it is before any test moves HOME: a
+# path under it opened, listed, created or changed fails the session (as tests/conftest.py).
+_REAL_GC = {str(Path.home() / ".globus_compute"), os.path.realpath(Path.home() / ".globus_compute")}
+_GC_EVENTS = frozenset({"open", "sqlite3.connect", "os.mkdir", "os.listdir", "os.scandir", "os.remove", "os.rename",
+                        "os.chmod", "shutil.rmtree", "shutil.copyfile"})
+_GC_TOUCHED: list[tuple[str, str]] = []
+
+
+def _gc_audit(event: str, args: tuple) -> None:
+    if event not in _GC_EVENTS or not args or not isinstance(args[0], str | bytes | os.PathLike):
+        return
+    p = os.fsdecode(args[0])
+    if any(p == r or p.startswith(r + os.sep) for r in _REAL_GC):
+        _GC_TOUCHED.append((event, p))
+
+
+sys.addaudithook(_gc_audit)
+
+
+@pytest.fixture(autouse=True, scope="session")
+def _never_the_real_globus_compute_store():
+    yield
+    assert not _GC_TOUCHED, f"harness tests touched the real Globus Compute dir: {sorted(set(_GC_TOUCHED))[:10]}"
 
 
 @pytest.fixture(autouse=True, scope="session")
