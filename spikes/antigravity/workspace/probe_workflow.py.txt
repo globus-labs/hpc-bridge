@@ -1,0 +1,37 @@
+# Run 6: a Dynamic Workflow (https://antigravity.google/docs/dynamic-workflows/). newhome.sh copies this file into
+# the workspace as probe_workflow.py; in Antigravity type:
+#   /run-workflow Run probe_workflow.py exactly as written. Do not change it.
+# Kept as .txt in the repo: workflow scripts use top-level await, which is not a valid Python module.
+phase("Probe")
+
+CFG = '{"a": [1, 2], "b": {"c": 1}}'
+
+
+def custom(name):
+    # type_name = the plugin's custom agent, which declares its own mcpServers (server key "agent" in the log)
+    return agent(
+        f"Your name is {name}. Call your agentprobe MCP server's whoami tool with agent_name='{name}', then its "
+        f"nested tool with cfg={CFG}. Reply with one line: your name and the pid field of each result.",
+        schema={"type": "string"},
+        role=f"probe {name}",
+        type_name="probe-worker",
+        model="flash",
+    )
+
+
+def control(name):
+    # type_name="self": the parent's configuration, so the plugin's own probe server (server key "probe")
+    return agent(
+        f"Your name is {name}. Call the agprobe_probe MCP server's whoami tool with agent_name='{name}'. "
+        "Reply with one line: your name and the pid field of the result. Do nothing else.",
+        schema={"type": "string"},
+        role=f"probe {name}",
+        type_name="self",
+        model="flash",
+    )
+
+
+results = await parallel(["wf-1", "wf-2"], custom)
+results.append(await control("wf-self"))
+for r in results:
+    log(r)

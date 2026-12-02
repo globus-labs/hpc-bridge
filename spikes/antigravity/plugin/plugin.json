@@ -1,0 +1,8 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "agprobe",
+  "displayName": "hpc-bridge probe",
+  "version": "0.1.0",
+  "description": "Spike only: a fake MCP server and a logging hook that record how Antigravity runs MCP servers per agent.",
+  "license": "Apache-2.0"
+}

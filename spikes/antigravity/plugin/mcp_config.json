@@ -1,0 +1,24 @@
+{
+  "mcpServers": {
+    "probe": {
+      "command": "/Users/gusellerm/Projects/hpc-bridge/.venv/bin/python",
+      "args": ["${PLUGIN_ROOT}/scripts/probe.py"],
+      "env": {"PROBE_SERVER_KEY": "probe"},
+      "tools": {
+        "sleep_bg": {"background": "always"}
+      }
+    },
+    "eager": {
+      "command": "/Users/gusellerm/Projects/hpc-bridge/.venv/bin/python",
+      "args": ["${PLUGIN_ROOT}/scripts/probe.py"],
+      "env": {"PROBE_SERVER_KEY": "eager"},
+      "disabledTools": ["sleep_bg"],
+      "tools": {
+        "whoami": {"eager": true},
+        "nested": {"eager": true},
+        "sleep": {"eager": true},
+        "open_envelope": {"eager": true}
+      }
+    }
+  }
+}
