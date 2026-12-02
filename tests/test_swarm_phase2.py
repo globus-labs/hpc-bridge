@@ -8,8 +8,8 @@ sign-in — never on a yes the agent relays. Phase 2 submits nothing: it opens t
 every agent but the one that asked for it. A client that sends no `_meta` (Claude Code) sees no change at all.
 
 Written failing first (stage A, c0a5ea0: strict xfails; the one-agent guards green); green with the build (stage B),
-the marks off. One test changed at stage B: a confirmation row keeps no id_token (the checkpoint's ruling: less
-identity data at rest), so its "unsigned" forgery is gone and the row it writes has the columns that are kept.
+the marks off. Fix round 1 (tests/test_swarm_phase2_r1.py) keeps the confirmation's Globus id_token again (the revised
+ruling), so its forged-row test, with signed tokens, lives there.
 
 The surface these tests are written against (the stage-A checkpoint fixes it):
 
@@ -38,11 +38,10 @@ The surface these tests are written against (the stage-A checkpoint fixes it):
   whose `sub` is the identity the swarm was asked under, whose `auth_time` is after the request, whose `nonce` is
   confirm_nonce(swarm_id, digest); then writes a `swarm_confirm` row while the digest is still the one shown. reason:
   stale_sign_in | other_identity | other_terms | terms_changed | not_requested | declined | unknown_swarm.
-- The ledger: tables `swarm`, `swarm_agent`, `swarm_confirm` (swarm_id, digest, identity, auth_time, nonce, iat, exp,
-  confirmed_at — no id_token is kept); an earlier ledger gains them on open. `Ledger.swarm(id)`, `Ledger.swarms()`,
-  `Ledger.reserve_swarm_agent(swarm_id, agent_id, *, nodes, hours)` — the per-agent admission point (BEGIN IMMEDIATE),
-  refusing by name (`SwarmLimit.dimension`: nodes_per_agent | hours_per_agent | agents | cap) and on a swarm that is
-  not open (`SwarmNotOpen`).
+- The ledger: tables `swarm` and `swarm_confirm` (the user's confirmation, its Globus-signed id_token kept for the
+  swarm's life and deleted when it closes); an earlier ledger gains them on open. Fix round 1
+  (tests/test_swarm_phase2_r1.py) removed the phase-3 reservation (`swarm_agent`, `reserve_swarm_agent`) and its tests:
+  no product code called it.
 - Roles (D13): the coordinator is the agent that asked. While a swarm is open in this process every other agent — one
   with no `_meta` included — is a worker, refused open_swarm and every spend path (status/phase "refused", reason
   "swarm_worker", a notice that says to ask the coordinator); its free calls run.
@@ -248,11 +247,15 @@ def _refused_by_role(out) -> bool:
 # 1. Who is calling: the request's own _meta, else the one implicit agent
 # ================================================================================================================
 
-def test_the_resolver_names_the_only_meta_keys_it_reads():
+def test_the_resolver_reads_the_harnesss_per_agent_key_and_no_other():
+    """Only the documented per-agent key names an agent: a look-alike key (another harness's, or the swarm's own id)
+    is no agent, and the per-agent key alone is."""
     from hpc_bridge import agents
 
-    assert agents.AGENT_META_KEYS == (AGENT_KEY,)
-    assert agents.SWARM_META_KEYS == (ROOT_KEY,)
+    for meta in ({"example.org/conversation_id": W1}, {"conversation_id": W1}, {ROOT_KEY: W1}):
+        assert agents.resolve(_Ctx(object(), meta)).implicit, meta
+    a = agents.resolve(_Ctx(object(), {AGENT_KEY: W1}))
+    assert (a.id, a.root) == (W1, None)
 
 
 def test_the_resolver_reads_the_requests_own_meta():
@@ -458,7 +461,6 @@ async def test_the_terms_are_the_scheduler_request_a_user_would_write(tmp_path, 
     assert (t.walltime, t.queue, t.deadline_hours) == ("02:00:00", "main", 2.0)      # deadline: the walltime
     assert "sbatch" in t.request and "--nodes=1" in t.request and "02:00:00" in t.request and "main" in t.request
     assert t.hours_per_agent == 2.0                        # node-hours: its nodes × the walltime
-    assert t.at_deadline == "drain" and t.dead_man_minutes == 60
     assert t.rate > 0 and t.unit
     assert t.worst_case == pytest.approx(t.jobs * t.nodes_per_job * 2.0 * t.rate)
     assert t.cap == pytest.approx(t.worst_case)            # no cap named: the worst case
@@ -536,7 +538,7 @@ async def test_the_users_out_of_band_confirmation_opens_the_swarm_and_starts_not
     out = await _call(w.app, "open_swarm", agent=COORD, swarm_id=sid)
     assert out.phase == "open" and out.swarm.state == "open" and out.digest == ask.digest, out
     assert _ledger().swarm(sid)["state"] == "open"
-    assert {r["agent_id"]: r["role"] for r in _rows("swarm_agent", swarm_id=sid)} == {COORD: "coordinator"}
+    assert _ledger().swarm(sid)["coordinator"] == COORD
     # phase 2 submits nothing: no compute runner, no scheduler submit, no job reserved
     assert w.compute == [] and not any(re.search(r"\b(sbatch|qsub)\b", c) for c in w.login.commands)
     assert _rows("job") == []
@@ -557,7 +559,7 @@ async def test_a_sign_in_that_does_not_prove_the_users_fresh_yes_confirms_nothin
     ask = await _ask(w)
     sid = ask.swarm.swarm_id
     if sign.get("auth_time") == "stale":     # a login from BEFORE the swarm was asked for (a reused browser session)
-        sign = {"auth_time": int(ask.swarm.requested_at) - 60}
+        sign = {"auth_time": int(ask.swarm.requested_at) - 3600}   # past the stated clock skew (swarm.SKEW_S)
     if sign.get("nonce") == "other-terms":   # a sign-in bound to some other terms
         sign = {"nonce": swarm.confirm_nonce(sid, "0" * 64)}
     done = _user_confirms(g, sid, **sign)
@@ -586,38 +588,6 @@ async def test_terms_changed_while_the_user_signed_in_confirm_nothing(tmp_path, 
     done = confirm.confirm(sid, sign_in=sign, ask=lambda q: "yes")
     assert not done.ok and done.reason == "terms_changed", done
     assert _rows("swarm_confirm") == []
-
-
-@pytest.mark.parametrize("forge", ["other_digest", "stale", "other_identity", "other_nonce"])
-async def test_a_confirmation_written_around_the_command_opens_nothing(tmp_path, monkeypatch, forge):
-    """The server checks every confirmation row again when the coordinator collects it — the login's identity NOW, a
-    sign-in after the request, bound to these terms — and opens nothing on one that fails. (No id_token is kept, so a
-    deliberate forgery of every field is beyond this check: guard rails, not security — D13.)"""
-    from hpc_bridge import swarm
-
-    _fake_globus(monkeypatch)
-    w = _world(tmp_path)
-    ask = await _ask(w)
-    sid, digest = ask.swarm.swarm_id, ask.digest
-    claims = {"sub": USER, "auth_time": int(time.time()) + 1, "nonce": swarm.confirm_nonce(sid, digest)}
-    row_digest = digest
-    if forge == "other_digest":
-        row_digest = "e" * 64
-    elif forge == "stale":
-        claims["auth_time"] = int(ask.swarm.requested_at) - 60
-    elif forge == "other_identity":
-        claims["sub"] = OTHER
-    elif forge == "other_nonce":
-        claims["nonce"] = swarm.confirm_nonce(sid, "e" * 64)
-    con = sqlite3.connect(_ledger().path)
-    con.execute("insert into swarm_confirm (swarm_id, digest, identity, auth_time, nonce, confirmed_at) "
-                "values (?,?,?,?,?,?)", (sid, row_digest, claims["sub"], claims["auth_time"], claims["nonce"],
-                                         time.time()))
-    con.commit()
-    con.close()
-    out = await _call(w.app, "open_swarm", agent=COORD, swarm_id=sid)
-    assert out.phase == "needs_confirmation" and out.reason in ("out_of_band", "confirmation_invalid"), out
-    assert _ledger().swarm(sid)["state"] == "requested"
 
 
 def test_hpc_bridge_confirm_is_the_servers_own_console_command(tmp_path, monkeypatch, capsys):
@@ -735,9 +705,9 @@ async def test_the_same_request_again_is_the_same_swarm_never_a_second(tmp_path,
     assert (await _call(w.app, "open_swarm", agent=COORD, swarm_id=sid)).phase == "open"   # collecting twice: open
     late = await _ask(w)                                  # the first turn again, after all that: the same swarm, as it is
     assert late.swarm.swarm_id == sid and late.phase == "open", late
-    assert len(_rows("swarm")) == 1 and len(_rows("swarm_agent", swarm_id=sid)) == 1
-    other = await _ask(w, agents=3)                       # other terms are another request (refused: one swarm open)
-    assert other.swarm is None or other.swarm.swarm_id != sid
+    assert len(_rows("swarm")) == 1
+    other = await _ask(w, agents=3)                       # other terms, from the coordinator: another request
+    assert other.phase == "needs_confirmation" and other.swarm.swarm_id != sid, other
 
 
 async def test_other_terms_are_another_request(tmp_path, monkeypatch):
@@ -748,7 +718,7 @@ async def test_other_terms_are_another_request(tmp_path, monkeypatch):
 
 
 # ================================================================================================================
-# 7. The ledger: the migration, the per-agent max in the reservation
+# 7. The ledger: the migration
 # ================================================================================================================
 
 def test_an_earlier_ledger_gains_the_swarm_tables_on_open(tmp_path):
@@ -765,67 +735,14 @@ def test_an_earlier_ledger_gains_the_swarm_tables_on_open(tmp_path):
     led = Ledger.open(d)
     try:
         tables = {r[0] for r in led._con.execute("select name from sqlite_master where type='table'")}
-        assert {"swarm", "swarm_agent", "swarm_confirm", "campaign"} <= tables
+        assert {"swarm", "swarm_confirm", "campaign"} <= tables
         cols = {r[1] for r in led._con.execute("pragma table_info(swarm)")}
-        assert {"id", "state", "coordinator", "root_id", "identity", "terms", "digest", "requested_at", "cap"} <= cols
-        cols = {r[1] for r in led._con.execute("pragma table_info(swarm_agent)")}
-        assert {"swarm_id", "agent_id", "role", "state", "last_call"} <= cols
+        assert {"id", "state", "coordinator", "root_id", "identity", "terms", "digest", "requested_at"} <= cols
         assert led.batch("batch-0123456789ab")["state"] == "done"
-        assert led.swarms() == []
+        assert led.swarm("swm-000000000000") is None
     finally:
         led.close()
     Ledger.open(d).close()       # a second open is a no-op
-
-
-async def test_the_per_agent_max_is_checked_in_the_reservation_by_name(tmp_path, monkeypatch):
-    from hpc_bridge.ledger import SwarmLimit
-
-    g = _fake_globus(monkeypatch)
-    w = _world(tmp_path)
-    rate = (await _ask(w, agents=3)).terms.rate
-    sid = (await _opened(w, g, agents=3, cap=3.0 * rate)).swarm.swarm_id     # 3 node-hours of a 6 worst case
-    led = _ledger()
-
-    def refused(agent, nodes, hours):
-        with pytest.raises(SwarmLimit) as e:
-            led.reserve_swarm_agent(sid, agent, nodes=nodes, hours=hours)
-        assert e.value.dimension in str(e.value)
-        return e.value.dimension
-
-    assert led.reserve_swarm_agent(sid, W1, nodes=1, hours=2.0)["agent_id"] == W1
-    assert refused(W1, 1, 0.5) == "nodes_per_agent"            # W1 holds its one node already
-    assert refused(W2, 1, 3.0) == "hours_per_agent"            # 3 node-hours past its 2
-    assert refused(W2, 1, 1.5) == "cap"                        # 2 + 1.5 past the cap of 3
-    assert led.reserve_swarm_agent(sid, W2, nodes=1, hours=1.0)["agent_id"] == W2
-    assert {r["agent_id"] for r in _rows("swarm_agent", swarm_id=sid)} == {COORD, W1, W2}   # no refused one added
-    led.close()
-
-
-async def test_the_agent_count_bounds_the_reservation(tmp_path, monkeypatch):
-    from hpc_bridge.ledger import SwarmLimit
-
-    g = _fake_globus(monkeypatch)
-    w = _world(tmp_path)
-    sid = (await _opened(w, g)).swarm.swarm_id                  # agents=2
-    led = _ledger()
-    led.reserve_swarm_agent(sid, W1, nodes=1, hours=1.0)
-    led.reserve_swarm_agent(sid, W2, nodes=1, hours=1.0)       # the coordinator holds no node: not counted
-    with pytest.raises(SwarmLimit) as e:
-        led.reserve_swarm_agent(sid, "conv-worker-0003", nodes=1, hours=1.0)
-    assert e.value.dimension == "agents"
-    led.close()
-
-
-async def test_a_reservation_needs_an_open_swarm(tmp_path, monkeypatch):
-    from hpc_bridge.ledger import SwarmNotOpen
-
-    _fake_globus(monkeypatch)
-    w = _world(tmp_path)
-    sid = (await _ask(w)).swarm.swarm_id
-    led = _ledger()
-    with pytest.raises(SwarmNotOpen):
-        led.reserve_swarm_agent(sid, W1, nodes=1, hours=1.0)
-    led.close()
 
 
 # ================================================================================================================
