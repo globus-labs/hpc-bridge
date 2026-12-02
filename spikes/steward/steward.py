@@ -16,7 +16,7 @@ script (PR_SET_PDEATHSIG), and writes `steward.up` beside the script once regist
 only then). A credential for the exchange
 (A7) is read from ~/.hpc-bridge/steward/credential (0600, else refused) and re-read when the file changes.
 
-  steward.py --ledger-id job-xyz --dir <job dir> [--count K]   # K > 1: K stewards in one process (A5's scale runs)
+  steward.py --ledger-id job-xyz --dir <job dir> [--count K] [--tag p]   # K > 1: K stewards in one process (A5)
 """
 from __future__ import annotations
 
@@ -108,7 +108,7 @@ def pbs_end_time(job: str) -> float | None:
         return None
 
 
-def identity(facility: str, ledger_id: str, index: int | None) -> dict[str, Any]:
+def identity(facility: str, ledger_id: str, index: int | None, tag: str = "") -> dict[str, Any]:
     env = os.environ
     task = env.get("SLURM_ARRAY_TASK_ID") or env.get("PBS_ARRAY_INDEX") or None
     if env.get("SLURM_JOB_ID"):
@@ -121,7 +121,7 @@ def identity(facility: str, ledger_id: str, index: int | None) -> dict[str, Any]
         cancel_id, end = job, pbs_end_time(job)
     else:
         sched, job, cancel_id, end = "none", "", "", None
-    rid = cancel_id + (f".{index}" if index is not None else "")
+    rid = cancel_id + (f".{tag}" if tag else "") + (f".{index}" if index is not None else "")
     return {"facility": facility, "scheduler": sched, "job": job, "task": task, "cancel_id": cancel_id,
             "rid": rid, "ledger_id": ledger_id, "host": socket.gethostname(), "pid": os.getpid(), "end_time": end}
 
@@ -287,7 +287,7 @@ async def amain(args: argparse.Namespace) -> int:
                                   config=ExchangeClientConfig(heartbeat_interval=float(conf.get("exchange_hb_s", 30))))
     t0 = float(os.environ.get("HPCB_T0") or 0) or None
     n = max(1, args.count)
-    idents = [identity(conf["facility"], args.ledger_id, i if n > 1 else None) for i in range(n)]
+    idents = [identity(conf["facility"], args.ledger_id, i if n > 1 else None, args.tag) for i in range(n)]
     uc = await factory.create_user_client(start_listener=False)
     try:
         regs = []
@@ -356,6 +356,7 @@ def main() -> int:
     ap.add_argument("--ledger-id", default="")
     ap.add_argument("--dir", default=os.getcwd())
     ap.add_argument("--count", type=int, default=1)
+    ap.add_argument("--tag", default="")   # A5: which of P processes in one job
     args = ap.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
     logging.getLogger("academy").setLevel(logging.WARNING)

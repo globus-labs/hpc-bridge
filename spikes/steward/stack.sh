@@ -5,18 +5,20 @@
 #   spikes/steward/stack.sh up    [slurm|pbs]   # the cluster (NO --build, NO pull: the local images only)
 #   spikes/steward/stack.sh nodes [slurm|pbs]   # the steward venv + steward.py in the pool user's facility home
 #   spikes/steward/stack.sh ours                # venv volume for the exchange + collector (hpcb-steward_ours)
-#   spikes/steward/stack.sh exchange [publish]  # the exchange (auth OFF), on hpcb-steward_default; publish = 127.0.0.1:$EX_PORT
+#   spikes/steward/stack.sh exchange [publish]  # the exchange (auth OFF), on $EX_NET; publish = 127.0.0.1:$EX_PORT
 #   spikes/steward/stack.sh collector [url]     # the collector agent; its id lands in $OUT/collector.id
 #   spikes/steward/stack.sh conf <slurm|pbs> <facility> <exchange url> [hb_s] [exchange_hb_s]   # steward.json on a stack
 #   spikes/steward/stack.sh down                # remove our containers + volume, then down.sh --wipe on both projects
 #
-# Env: OUT (host dir for the collector's events; default $SCRATCH/out), EX_PORT (18700).
+# Env: OUT (host dir for the collector's events), EX_PORT (18700), EX_NET (hpcb-steward_default; A6: hpcb-steward_ours),
+#      EX_TAP=1 (A7: the exchange with exchange_tap.py's middleware).
 set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO="$(cd "$HERE/../.." && pwd)"
 FC="$REPO/agentic/fakecluster"
 OUT="${OUT:?set OUT to a host directory for the collector output}"
 EX_PORT="${EX_PORT:-18700}"
+EX_NET="${EX_NET:-hpcb-steward_default}"   # A6: hpcb-steward_ours, a network of our own no facility is on
 USER_="hpcbridge-test-00"
 IMG="hpcb-fake:latest"
 OURS_VOL="hpcb-steward_ours"
@@ -64,11 +66,13 @@ case "${1:-}" in
     ;;
   exchange)
     docker rm -f hpcb-steward-ex >/dev/null 2>&1 || true
+    [ "$EX_NET" = hpcb-steward_default ] || docker network inspect "$EX_NET" >/dev/null 2>&1 \
+      || docker network create "$EX_NET" >/dev/null
     pub=(); [ "${2:-}" = publish ] && pub=(-p "127.0.0.1:$EX_PORT:8700")
     tap="${EX_TAP:-}"   # A7: run the tap (exchange_tap.py) instead of the plain exchange
     cmd=(-m academy.exchange.cloud --config /spike/exchange.toml)
     [ -n "$tap" ] && cmd=(/spike/exchange_tap.py --config /spike/exchange.toml --tap /out/tap)
-    docker run -d --name hpcb-steward-ex --network hpcb-steward_default --network-alias exchange ${pub[@]+"${pub[@]}"} \
+    docker run -d --name hpcb-steward-ex --network "$EX_NET" --network-alias exchange ${pub[@]+"${pub[@]}"} \
       -v "$OURS_VOL:/opt/ours:ro" -v "$HERE:/spike:ro" -v "$OUT:/out" \
       --entrypoint /opt/ours/venv/bin/python "$IMG" "${cmd[@]}" >/dev/null
     for _ in $(seq 50); do docker exec hpcb-steward-ex bash -c '</dev/tcp/127.0.0.1/8700' 2>/dev/null && break; sleep 0.2; done
@@ -78,7 +82,7 @@ case "${1:-}" in
     url="${2:-http://exchange:8700}"
     docker rm -f hpcb-steward-col >/dev/null 2>&1 || true
     rm -f "$OUT/collector.id"
-    docker run -d --name hpcb-steward-col --network hpcb-steward_default \
+    docker run -d --name hpcb-steward-col --network "$EX_NET" \
       -v "$OURS_VOL:/opt/ours:ro" -v "$HERE:/spike:ro" -v "$OUT:/out" \
       --entrypoint /opt/ours/venv/bin/python "$IMG" /spike/collector.py --exchange "$url" --out /out >/dev/null
     for _ in $(seq 100); do [ -s "$OUT/collector.id" ] && break; sleep 0.1; done
@@ -93,6 +97,7 @@ case "${1:-}" in
   down)
     docker rm -f hpcb-steward-ex hpcb-steward-col >/dev/null 2>&1 || true
     docker volume rm "$OURS_VOL" >/dev/null 2>&1 || true
+    docker network rm hpcb-steward_ours >/dev/null 2>&1 || true
     for s in slurm pbs; do
       HPCB_FAKE_PROJECT="$(proj "$s")" HPCB_FAKE_SSH_PORT="$(port "$s")" \
         "$FC/bin/down.sh" --profile "$(profile "$s")" --wipe

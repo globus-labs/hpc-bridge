@@ -8,7 +8,8 @@
   ctl.py --exchange URL terminate AID [AID ...]               # close (orphan) mailboxes
   ctl.py --exchange URL discover                              # every live hpcb_steward.Steward, and how long it took
   ctl.py --exchange URL view | stats                          # the collector's (id from --collector-id-file)
-  ctl.py --exchange URL pull --ids FILE [--concurrency 0] [--timeout 10]   # status() to many, concurrently (A5)
+  ctl.py --exchange URL pull --ids-file FILE [--concurrency 0] [--timeout 10]   # status() to many, concurrently (A5)
+  ctl.py --exchange URL hb|terminate --ids-file FILE [--concurrency 0]   # the exchange's heartbeat read / close, many
 """
 from __future__ import annotations
 
@@ -16,6 +17,7 @@ import argparse
 import asyncio
 import json
 import logging
+import resource
 import statistics
 import sys
 import time
@@ -32,6 +34,11 @@ JSON = SerializationStrategy.JSON
 
 def aid(s: str) -> AgentId[Any]:
     return AgentId(uid=uuid.UUID(s))
+
+
+def cpu() -> float:
+    ru = resource.getrusage(resource.RUSAGE_SELF)
+    return ru.ru_utime + ru.ru_stime
 
 
 def pct(xs: list[float], p: float) -> float | None:
@@ -87,6 +94,30 @@ async def amain(a: argparse.Namespace) -> Any:
                     age = repr(exc)[:80]
                 out[s] = {"status": st.value if hasattr(st, "value") else str(st), "hb_age_s": age}
             return out
+        if a.cmd in ("hb", "terminate") and a.ids_file:   # A5: the exchange's own heartbeat read / orphan sweep
+            with open(a.ids_file) as fh:
+                ids = [ln.strip() for ln in fh if ln.strip()]
+            sem = asyncio.Semaphore(a.concurrency or len(ids))
+
+            async def one_hb(s: str) -> Any:
+                async with sem:
+                    try:
+                        if a.cmd == "hb":
+                            return await asyncio.wait_for(uc.heartbeat_status(aid(s)), a.timeout)
+                        await asyncio.wait_for(uc.terminate(aid(s)), a.timeout)
+                        return "ok"
+                    except Exception as exc:  # noqa: BLE001
+                        return repr(exc)[:60]
+
+            r0, t = cpu(), time.perf_counter()
+            res = await asyncio.gather(*(one_hb(s) for s in ids))
+            wall = (time.perf_counter() - t) * 1000
+            ages = [x for x in res if isinstance(x, float)]
+            return {"n": len(ids), "sweep_ms": round(wall, 1), "client_cpu_s": round(cpu() - r0, 3),
+                    "ok": len(ages) if a.cmd == "hb" else res.count("ok"),
+                    "stale_over_90s": sum(1 for x in ages if x > 90),
+                    "max_age_s": round(max(ages), 1) if ages else None,
+                    "errors": sorted({x for x in res if isinstance(x, str) and x != "ok"})[:5]}
         if a.cmd == "terminate":
             out = {}
             for s in a.ids:
@@ -110,11 +141,13 @@ async def amain(a: argparse.Namespace) -> Any:
                 async with sem:
                     return await call(h, "status", a.timeout)
 
-            t = time.perf_counter()
+            r0, t = cpu(), time.perf_counter()
             res = await asyncio.gather(*(one(h) for h in handles))
             wall = (time.perf_counter() - t) * 1000
+            ccpu = cpu() - r0
             ok = [ms for ms, r in res if isinstance(r, dict) and "error" not in r]
             return {"n": len(ids), "ok": len(ok), "failed": len(ids) - len(ok), "sweep_ms": round(wall, 1),
+                    "client_cpu_s": round(ccpu, 3),
                     "p50_ms": pct(ok, 50), "p99_ms": pct(ok, 99), "max_ms": pct(ok, 100),
                     "errors": sorted({r["error"][:80] for _, r in res if isinstance(r, dict) and "error" in r})[:5]}
     raise SystemExit(f"unknown command {a.cmd}")
