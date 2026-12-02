@@ -1,0 +1,11 @@
+# The spikes' self-hosted Academy exchange: auth OFF, the Python (in-memory) backend, on the side stack's network only
+# (A6 publishes it on 127.0.0.1 only). Never a facility's or anyone else's.
+host = "0.0.0.0"
+port = 8700
+listen_timeout_s = 60
+
+[backend]
+kind = "python"
+
+[logger]
+level = "WARNING"

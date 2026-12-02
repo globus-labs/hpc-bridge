@@ -1,0 +1,3 @@
+# Tier 2's raw evidence (job ids, paths, user endpoint ids) stays out of git, as Tier 1's did; findings go to the vault.
+*
+!.gitignore
