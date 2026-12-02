@@ -1,0 +1,7 @@
+{
+  "agentMode": "",
+  "permissions": {
+    "allow": ["mcp(agprobe_probe/*)", "mcp(agprobe_eager/*)"],
+    "ask": ["mcp(agprobe_probe/sleep)"]
+  }
+}

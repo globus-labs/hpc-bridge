@@ -1,0 +1,7 @@
+{
+  "agentMode": "",
+  "permissions": {
+    "allow": ["mcp(probe/*)", "mcp(eager/*)"],
+    "ask": ["mcp(probe/open_envelope)", "mcp(eager/open_envelope)"]
+  }
+}
