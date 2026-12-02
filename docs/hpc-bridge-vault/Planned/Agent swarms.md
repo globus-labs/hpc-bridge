@@ -1,0 +1,389 @@
+# Agent swarms: design
+
+> [!abstract] In one line
+> Designed 2026-12-02; not built. A harness's swarm (first: Google Antigravity's swarm mode) in which each agent, perhaps by class, gets its own HPC node with a persistent session. The node's work goes through an Academy **counterpart** running inside the job: the [[Job stewards|steward]] generalised. The job's lifecycle goes through Globus Compute's free login shape, as Jobs mode does ([[jobs]]). A **swarm core** inside the hpc-bridge process holds one envelope with one approval (confirmed out of band), one owner of the swarm's job, the table of agent ↔ node ↔ counterpart, the leases, a collector and the accounting. First target: ALCF Aurora. Test application: in-silico modelling of enzyme reactions and their products. Decisions D7–D17 are the user's (2026-12-02). Phase 1, a free probe spike of Antigravity, is being built.
+
+_Design lead's draft, 2026-12-02. Inputs: the user's decisions of 2026-12-02; the batch design ([[Batch and swarm execution]]: the envelope §3, the ledger §4, ending honestly §5, sharing one pool §6 with D1, templates and pools §7, phases 3a, 3b and 4, D1–D6); the steward spikes ([[Job stewards]], Tiers 1 and 2); [[Batch spikes Polaris 2026-11-30]]; the modules [[pool]], [[jobs]] and [[handoff]]. Also a research report on Antigravity's swarm mode (2026-12-02; App 2.37.0, CLI `agy` 1.5.22, Python SDK 0.1.24; a working file, not kept in the repo), whose confidence tags are kept below. And Aurora's queues and login node, read live and read-only over the user's SSH on 2026-12-02 (`qstat -Qf`), with ALCF's user guides. No product code. **The decisions continue the batch design's numbering** (D1–D6 are there), so one D-number names one decision across both notes._
+
+## 0. The calls in brief
+
+1. **A counterpart per node, not a Compute task per command** (D8). An agent's work on its node goes to an Academy agent in the job, over the Academy exchange. Globus Compute runs only the lifecycle: `qsub`, `qstat`, `qdel` and files, over the login shape.
+2. **The swarm's job is a Jobs-mode job** (D11), never a pool block. It has a job id at `qsub`, it can be cancelled queued or running, parsl never relaunches it, and nothing idle-releases it.
+3. **The core lives in the hpc-bridge process, keyed on the agent** (D9). One hpc-bridge process most likely serves the coordinator and every worker. All per-agent state needs an explicit agent id; shared state lives in the ledger. A daemon waits for evidence that it is needed.
+4. **Two modes** (D10). N separate jobs, one per agent, is the conceptual primary. One N-node job divided across agents is Aurora's mode and the pilot's.
+5. **The human approves once, out of band, and the server enforces** (D16). The harness's own prompts can be bypassed, so the launch is confirmed in the user's own terminal or browser, and the per-agent max is checked on every call.
+6. **No idle release, so leases, a dead-man switch and walltime end what nobody ends** (D12, D14). Antigravity says nothing when an agent goes away.
+7. **Roles are guard rails, not security** (D13). Every agent acts as the user's one Globus identity.
+
+## 1. Goals and non-goals
+
+**For:**
+- **A harness's swarm** whose agents are distinct entities, each holding a node (or a node per class) for the swarm's life. The first is Antigravity's `/swarm`. The design stays generic across harnesses and facilities.
+- **The test application:** in-silico modelling of enzyme reactions and their products. Its shape is open (§14, O1).
+
+**Goals:**
+- One approval for the whole swarm, confirmed by the human, enforced by the server.
+- A persistent session per agent: its state, and its long processes, stay on its node between calls.
+- An honest account per node and per agent, idle time included.
+- A swarm that ends when nobody is left to end it, and a stop that never says `down` while a node can bill.
+
+**Non-goals:**
+- **Hosting the swarm's agents.** The agents and their models run in the harness, on the user's machine. A counterpart is infrastructure (a steward with a shell), never a model agent. The batch design's non-goal "hosting agents" stands.
+- **Launching the harness from a job or a login node** (§2).
+- **A facility-side coordinator.** It was rejected earlier; the coordinator stays on the user's side (D13).
+- **Phase 4's HTTP front end, restricted profile and Python API** (D9).
+- **Remote Agents.** They cannot use local MCP servers, so they need a hosted HTTP service: one of D9's conditions for a daemon.
+- **Security between agents of one swarm** (§6).
+- **Cross-facility swarms.** One swarm, one facility, as for campaigns.
+
+## 2. The harness: what Antigravity gives us
+
+Swarm mode is a preview, three weeks old on 2026-12-02. Tags are the research report's: *confirmed* (in the linked source), *community* (a GitHub issue or forum post), *unverified* (undocumented or inferred). U1–U8 are its open unknowns (§13, phase 1).
+
+| Fact | What it shapes | Tag |
+|---|---|---|
+| `/swarm` makes the current conversation the coordinator. The coordinator picks the roster (named workers by role, a `@verifier` per 2–4 workers, a `@monitor`); the user can steer it, not fix it. Workers talk only through an append-only @mention board | A roster's classes decide who needs a node. Anything passed on the board is seen by every worker | confirmed |
+| Members are Active, Waiting (asleep, no time limit) or Killed. No end-swarm action | A Waiting worker's node bills while its agent costs nothing | confirmed |
+| Probably one MCP server process per configured name, shared by the coordinator and every worker in one Antigravity process | The core must serve many agents in one process (D9) | strong inference; unverified for the App and for custom agents (U1) |
+| Every `tools/call` carries `_meta["antigravity.google/root_conversation_id"]` (CLI ≥ 1.4.4) | It names the swarm, not the worker | confirmed; the same value for every worker, and the App sending it, unverified (U2) |
+| A PreToolUse hook gets `conversationId` and can return `overwrite`, a shallow merge into the tool's arguments | The likely per-worker identity (§5) | hook API confirmed; firing inside swarm workers with their own id unverified (U3) |
+| Nothing reaches the server when a worker is killed, waits, pauses on quota, or when the swarm ends. The Stop hook fires per turn | Leases owned by hpc-bridge (§8) | confirmed (no hook); "no MCP notification" is inference (U4) |
+| MCP calls run with no prompt under Turbo, CLI always-proceed, Remote Agents (Turbo by default) and the SDK's default policy. Plugin hooks fail open. No MCP elicitation | The spend gate is the server's, confirmed out of band (D16) | confirmed |
+| One plugin bundles skills, `mcp_config.json`, hooks and custom agents; `.mcp.json` is ignored. `agy plugin import claude` converts a Claude Code plugin. Server `instructions` were read 0 times in 424 sessions | Delivery as a plugin; guidance in `SKILL.md` | confirmed; `instructions`: community |
+| Processes sharing `~/.gemini` take over each other's live conversations: duplicated turns, MCP calls to the wrong server. One report: about $344 in 4 minutes. A nested launch made a runaway-spend fork bomb | Idempotency keys (§8); **never launch the harness from `run_shell` or a job** | community, reproduced independently |
+| The App resumes interrupted conversations (App 2.35.1) | A written-off agent can call again: ghosts (§8) | confirmed |
+| Lazily loaded tools go through `call_mcp_tool`, which corrupts nested objects and arrays | The swarm tools take flat arguments (§11) | community |
+| 180 s per call, 300 s to connect (`timeoutSeconds`) | Return, then poll | confirmed |
+| Antigravity's SSH-host mode fails on shared `$HOME` (`SHARED_HOME_UNSUPPORTED`) and forces `ControlMaster=no` (an MFA per connection) | The harness runs on the laptop; hpc-bridge talks to Aurora | confirmed |
+| Business and enterprise accounts need an admin for `/swarm`, allowlist MCP by command and arguments, and lack Remote Agents and Auto mode | The user's account is personal (consumer) (D17) | confirmed |
+
+Dynamic Workflows (`type_name` = a custom agent) and an SDK launcher give a class per agent and, for the SDK, a process per agent. The report rates them a better fit than `/swarm` for "N agents, one class each". `/swarm` comes first by the user's choice (D7); the core must not depend on which route made the agents.
+
+**Version floors:** CLI ≥ 1.5.8 (ask rules on eager tools) and ≥ 1.5.22 (`rootConversationId` in hooks, inside subagents too).
+
+## 3. The shape: a counterpart in the job
+
+The user's design (b) (D8). The stateful job is a coupling between a swarm agent and its counterpart inside the job.
+
+```text
+  the user's machine
+  +---------------------------------------------------------------------+
+  |  user <--> coordinator agent        workers  @w1  @w2  @w3           |
+  |            (privileged)             (each: a handle to one node)    |
+  |                 \                       |    |    |                  |
+  |                  +---- MCP tool calls --+----+----+                  |
+  |                                 |                                    |
+  |   hpc-bridge process (one per harness process)                       |
+  |   +---------------------------------------------------------------+ |
+  |   | swarm core: envelope + approval | owner/submitter of the job   | |
+  |   | assignment table agent<->node<->counterpart | leases            | |
+  |   | collector | accounting          ledger.sqlite3 (0600, WAL)     | |
+  |   +---------------------------------------------------------------+ |
+  +-----------|--------------------------------------|------------------+
+              | login shape                          | Academy exchange (HTTPS)
+              | (Globus Compute, AMQP):              | actions, events,
+              | qsub / qstat / qdel, files,          | lease renewals
+              | the exchange token                   |
+  +-----------v--------------------------------------v------------------+
+  |  the facility: PBS job 123 (N nodes, written by Jobs mode)          |
+  |  +------------------+  +------------------+  +------------------+   |
+  |  | node 0           |  | node 1           |  | node 2           |   |
+  |  | counterpart c0   |  | counterpart c1   |  | counterpart c2   |   |
+  |  |  <-> @w1         |  |  <-> @w2         |  |  free (billed)   |   |
+  |  | session, dead-man|  | session, dead-man|  | dead-man         |   |
+  |  +------------------+  +------------------+  +------------------+   |
+  +---------------------------------------------------------------------+
+```
+
+**Two channels, two jobs.**
+- **The lifecycle** goes over the login shape, the product's own channel, which costs nothing: the job script, the `qsub`, the meter's `qstat -x -f`, the `qdel`, the counterpart's venv and its token file. On Aurora that is hpc-bridge's own endpoint on the login node (Aurora has no facility endpoint).
+- **The work** goes over the exchange: the agent's command reaches its counterpart, which runs it on its node and keeps its state. A9 measured `status()` at 50–125 ms from a laptop to Polaris through the hosted exchange. A Globus Compute round trip is about 2 s.
+
+**Why not a pool block** (D11). A block carries parsl's behaviour: a block cancelled with work queued is relaunched (S6, A4, A9), a block idle-releases, and on a facility endpoint a block has no job id until it runs. A job we write has none of these. A3 also showed why a counterpart is never a Compute task: a never-returning task at walltime made parsl start an unconfirmed replacement.
+
+**What the compute nodes need:** egress to the exchange (through the facility's proxy: A8, Polaris) and the token file. They never talk to the endpoint, so the compute block's network interface (`hsn0` on Aurora, still unvalidated: [[Aurora (PBS + bastion) bring-up]]) is not on the swarm's path.
+
+## 4. Two modes
+
+| | **Separate jobs** | **Shared job** |
+|---|---|---|
+| What | One Jobs-mode job per agent (or per class), one counterpart in it | One N-node job; one counterpart per node; the core divides the nodes across agents |
+| Fits | Facilities that allow many jobs per user (Perlmutter: 5,000 submitted; Expanse: 32 running per group) | Facilities with per-user run limits: **Aurora, and the pilot** |
+| An agent's start | When its own job starts: each waits in the queue alone | When the one job starts: all at once |
+| Release | `end()`: the job ends and the node goes back to the scheduler; billing stops | The node goes back to the **swarm's** pool: reassignable, still billed, shown per node. A node cannot leave a PBS job |
+| Size | Grows by submitting another job, inside the envelope | Fixed at `qsub`; more agents need a second job |
+| Stop | `qdel` per job | `qdel` of one id |
+
+**The user's ruling (D10):** separate jobs is the conceptual primary, because agents are distinct entities. The shared job is Aurora's mode, because Aurora's small-job queues allow one or two running jobs per user (§12), and it is the pilot's mode. Both are supported, behind one assignment table: a node row carries its job id either way.
+
+## 5. The swarm core (the minimal "A")
+
+**What it holds** (D9):
+- **One envelope and one approval** per swarm (§7).
+- **One owner and submitter** of the swarm's jobs: a lease row (host, pid, start time, heartbeat), as a campaign's ([[pool]]). Only the owner submits, cancels and collects. A takeover needs a stale heartbeat and a dead pid.
+- **The assignment table:** agent ↔ node ↔ counterpart, with each node's state.
+- **Leases:** one per agent's node, and the coordinator's (§8).
+- **A collector:** the steward design's (push events, 30 s push heartbeats, bounded concurrent calls, dedup by agent and sequence, the orphan sweep: [[Job stewards]] "What this decides").
+- **Accounting:** billed, busy, held and free node-hours per node and per agent (§8).
+
+**Not in it:** phase 4's HTTP front end, the `restricted` profile and the Python API.
+
+**In-process.** The research says one hpc-bridge process most likely serves the coordinator and every worker of an Antigravity process (U1). So the core lives in the server process, as phase 3a's campaigns do, and **every piece of per-agent state is keyed on an explicit agent id.** Today it is not:
+- `run_shell` and the batch tools default to `session_id="default"` ([[server]]), so N workers would share one shell;
+- `spend_confirmed` lives on the shape's runtime in the process (`ShapeRuntime.spend_confirmed`, `context.py:65`, [[context]]), so one agent's yes would cover all of them.
+
+**Many processes, one swarm.** Under the SDK, `agy acp --process-per-session` or one `agy` per agent, each agent has its own hpc-bridge. The shared state is in the ledger, which is already safe across processes (`BEGIN IMMEDIATE`, a busy timeout: [[ledger]]). Any process may write an assignment or a lease renewal; only the owner submits, cancels and collects. One consumer per collector mailbox, for the reason S1 gave for task groups: two consumers swallow each other's messages.
+
+**A daemon** (D1's, phase 4) becomes the core's home only if the spike shows a process per worker at scale (hundreds of hpc-bridge processes, each with its own SSH, Globus and AMQP clients), or for Remote Agents. This narrows D1 for swarms; it does not reverse it.
+
+**Agent identity, in order of trust:**
+1. **The hook's stamp.** A plugin PreToolUse hook writes the worker's `conversationId` into an `agent_id` argument with `overwrite`, which wins over any value the model wrote. Unverified inside workers (U3).
+2. **The swarm's id**, from `_meta`'s `root_conversation_id`. It keys the swarm and its envelope, never a worker (U2).
+3. **A name the model supplies** (`@w1`). Best effort only: a model can get it wrong. Where only this exists, the per-agent max is best effort, and the user is told so in the terms.
+
+A **handle** (§6) binds a worker to its node. Where the hook works, a handle is also bound to the first `agent_id` that uses it, and refused from any other.
+
+**Ledger entities (a sketch).** Beside the `envelope` and `job` tables ([[jobs]]), with job rows of source `swarm`:
+- `swarm`: its envelope, mode, the root id, the coordinator's agent id, the owner lease, state, deadline, the out-of-band confirmation.
+- `swarm_agent`: agent id, role, class, its per-agent max and what it drew, `last_call`, state.
+- `swarm_node`: job id, index and host, counterpart id, the agent and handle, state (`starting`, `free`, `assigned`, `draining`, `lost`, `ended`), `lease_until`, and its busy, held and free seconds.
+- `swarm_request`: idempotency keys and the first answer each got (§8).
+
+## 6. Roles: the coordinator and the workers
+
+| | **Coordinator** | **Worker** |
+|---|---|---|
+| Who | The agent the user talks to; it opens the swarm. Under `/swarm`, the root conversation | Every other agent of the swarm |
+| May | Open the swarm (which asks for the one approval); assign and reassign nodes; release any node; close (drain or abort); read every node's status | Use its node through its handle: run, poll, signal, release |
+| May not | Spend beyond the envelope without a new out-of-band confirmation | Spend; touch another node; submit or cancel jobs |
+| Where | Always on the user's side (D13) | The harness, on the user's machine |
+
+**Handles.** `assign_node` mints a handle scoped to one node and one assignment. The coordinator passes it to the worker, in Antigravity through its prompt or the board. A released or reassigned node retires its handle, and a call with a retired handle is refused by name, saying the node was released and to ask the coordinator.
+
+**Guard rails, not security** (D13). Every agent holds the user's one Globus identity in effect, as the batch design says for a shared pool (§6 there):
+- a handle passed on the board is readable by every worker;
+- a worker's command runs as the user on the facility, so it can read the exchange token in the home directory, and with it call any counterpart, `end()` included (A7: whoever holds the file holds the user's power over these jobs);
+- where identity rests on a name the model supplies, a worker can pass for the coordinator.
+
+The roles keep honest agents in their lanes and make mistakes loud. They do not stop a hostile one. The envelope still bounds what hpc-bridge starts, whoever calls (§7).
+
+## 7. Spend: one approval, a max per agent
+
+**The swarm envelope** is Jobs mode's envelope ([[jobs]]; batch §3) with a swarm's dimensions:
+- `cap` in the facility's unit (node-hours on ALCF);
+- `deadline`, required, at most 168 h (Aurora `capacity`'s walltime), with `at_deadline` set to `drain` or `abort`;
+- `max_agents`, and `max_jobs` (separate mode; the facility's run limits from `qstat -Qf` are reported beside it);
+- **`per_agent_max`:** the nodes one agent may hold at once, and the node-hours it may draw while assigned;
+- allowed queues and accounts; `max_nodes_per_job`.
+
+**Reserve before you admit**, as everywhere. A shared job is reserved at its whole worst case at `qsub` (N nodes × walltime × rate): every node bills until the job ends. In separate mode each agent's job is reserved when it is assigned. An assignment past the per-agent max, the agent count or the cap is refused by name in one `BEGIN IMMEDIATE` transaction. The meter never understates (batch §3).
+
+**The per-agent max over time (a proposal).** An agent's drawn node-hours grow while it is assigned. Near its max, `status` warns it and the coordinator; at its max the node is released (shared: back to the pool; separate: its job ends). Raising it is a re-ask.
+
+**The approval is out of band** (D16). A tool call does not prove a human said yes: Turbo, always-proceed, Remote Agents and the SDK's default all pass MCP calls with no prompt, and plugin hooks fail open. So:
+1. `open_swarm` answers `needs_confirmation` with the terms (the worst case, the mode, the per-agent max, the deadline, what binds and what does not) and one step for the user: a short command for their own terminal (`hpc-bridge confirm swm-…`) or a link. Nothing is submitted.
+2. The user confirms there. The confirmation is written to the ledger, bound to the digest of the terms shown.
+3. The coordinator's next call (`open_swarm(swarm_id=…)` or `status`) finds it, and the core submits.
+
+A relayed `confirm_spend=True` from the coordinator opens nothing. **Spend cannot start without the user.** This is the credential handoff's pattern ([[MFA and interactive SSH auth]]): the human acts in their own terminal, never through the agent.
+
+**A trap in "out of band" (a proposal).** Antigravity's agents have their own terminal tool on the user's machine, and under Turbo it runs with no prompt. An agent could run `hpc-bridge confirm` itself. So the confirmation must need something an agent cannot supply: the proposal is a fresh Globus sign-in in the browser (`prompt=login`, the user's password and MFA, an `auth_time` after the request), started by the command, as the in-terminal login is ([[In-terminal Globus login]]). Open: O4.
+
+**While a swarm is open (a proposal),** every other spend path in that process (`ensure_endpoint_up` with a compute shape, `submit_job`, `run_batch` starting a block, `open_campaign`, `export_handoff`) needs the out-of-band step too, since the relayed yes proves nothing there either. Workers are refused those tools by role, where their identity is known.
+
+**Re-asks** happen only beyond the envelope (a bigger cap, more agents, a second shared job past `max_jobs`, a later deadline), by the same out-of-band step. Inside it, the coordinator's assignments are admitted on the first call.
+
+**The honest limit**, unchanged from the batch design: the envelope binds what hpc-bridge starts. A worker's command can call `qsub` from its node. The core applies Jobs mode's lexer (D2's gate) to node commands, and the meter's sweep counts what passes it. The site backstop is "none" unless the user names one (an `sbank` suballocation on ALCF).
+
+## 8. Persistent sessions: leases, the dead-man switch, the account
+
+**A persistent session is never idle-released** (D12). It lasts until the job ends or the swarm is cleaned up. A Waiting worker's node bills. So the account must be good, and reaping must not depend on anyone calling.
+
+**The lease per agent's node**, owned by hpc-bridge, in the ledger:
+- `last_call`: the agent's last tool call;
+- `host_beat`: the serving hpc-bridge process's heartbeat. It proves the host lives, never the agent (Antigravity does not expose that);
+- `expires_at`: the hard expiry, the earliest of the envelope's deadline, the job's walltime and the per-agent max.
+
+**Renewals.** The owner sends each counterpart a renewal over the exchange, every 60 s (a proposal), for as long as the host beats and the lease has not expired. The counterpart times the lease on its own clock from the renewal's arrival, so skew between the laptop and the node does not matter.
+
+**The dead-man switch, inside the job.** A counterpart that has heard no renewal for T (proposal: 10 minutes) acts on its own:
+- for its node: a checkpoint signal to its session's commands, a grace (proposal: 2 minutes), then it kills them and marks the node free;
+- in separate mode, and for the lead counterpart of a shared job when the whole swarm's renewals have stopped: `qdel` of its own job, by id.
+
+Anything that stops renewals lets it fire: the hpc-bridge process gone, the exchange down, the token expired. **The switch is a local timer, not an exchange call.** A7's steward died on a revoked token while its job ran on; a counterpart must never die quietly on an exchange error, and its job script ends the job if the lead counterpart exits. Walltime is the last backstop.
+
+**The coordinator-gone rule** (D14). When the coordinator's lease has lapsed **and** no worker has been active for a grace (about 15 minutes), the core (or, with the core gone, the dead-man switch) drains and ends the job. While workers are active, the job runs to the envelope's deadline.
+- *Lapsed* (a proposal): no coordinator call for 15 minutes, or its host's heartbeat stale.
+- *Active* (a proposal, to confirm): a tool call within the grace, **or a command of the agent's session still running on its node**. A worker Waiting on a long simulation is active.
+- In separate mode (a proposal): the same rule per job.
+
+**Reconcile on startup.** Any hpc-bridge process that binds the facility reads the ledger, `qstat`s the swarm's jobs and asks each counterpart `status()` (bounded, concurrent). An expired lease's job is cancelled with `qdel <id>`: ledger-scoped, never `qdel -u`, never `qselect -u $USER | qdel`. A live one is adopted, under the owner lease.
+
+**Idempotency keys.** Every call that spends, assigns or starts a command carries a key (swarm, agent, request). A repeat (the split-brain bug, a resumed conversation) gets the first answer, never a second job or a second run.
+
+**Ghost agents never reattach to another agent's node.** An agent that comes back after its node was released or reaped (the App resumes conversations) holds a retired handle. It is refused, and it may ask the coordinator for a fresh node from the envelope, or be refused if the swarm is closed.
+
+**Freed nodes, in a shared job.** A node cannot leave a PBS job. A released node returns to the swarm's pool, reassignable and still billed, shown as `free` with its free node-hours.
+
+**The account.** Every billed node-hour of a job is one of:
+- **busy:** a command of its session running;
+- **held:** assigned, nothing running (the agent thinking, or Waiting);
+- **free:** unassigned (shared mode only).
+
+`status("swm-…")` reports these per node and per agent, beside the envelope's spent and committed, and the closing answer repeats them. An optional idle cap per agent in the envelope is open (O5).
+
+## 9. Ending a swarm
+
+**In order of preference** (D15):
+1. **Drain:** admit nothing more; send each counterpart `checkpoint()`, wait the grace, then end. `down` once every job of the swarm is gone from `qstat` and nothing is in flight.
+2. **Abort:** `qdel <id>` for each of the swarm's jobs, over the login shape, from the ledger. Never `-u`.
+3. **A counterpart's `end()`:** the job ends itself (A2: gone in 0.23–0.34 s on fake Slurm; A9: 15–21 s on Polaris). The free path when the login shape is busy or gone. In a shared job `end()` ends every agent's node, so only the core's close path and the dead-man switch call it; a worker's release is node-level (`reset`, §10).
+4. **Backstops:** the coordinator-gone rule, the envelope's deadline, the job's walltime.
+
+**What `down` needs:** none of the swarm's jobs listed by `qstat`, the collector's `ending` or `exit` for each (or the scheduler's word), and no request in flight. Silence alone is never `down` (A2: a dead node's job stayed `RUNNING` for 7 minutes).
+
+**`stop_endpoint` and `teardown_endpoint`** ask first, as they do for `jobs`, `handoffs` and `campaigns`: a new `swarms=None|"cancel"|"keep"`. With a swarm that can still bill, a stop names it and changes nothing. `cancel` drains, then aborts what is left within the stop's budget; `keep` leaves it running to its envelope (`draining`, never `down`, naming it). `teardown_endpoint` with `keep` also says that the swarm's lifecycle channel goes with the endpoint, so only the counterparts' `end()` and the backstops remain.
+
+**No relaunch.** Nothing of parsl is in the swarm's job, so a `qdel` with work queued starts nothing (contrast S6, A4, A9).
+
+## 10. The counterpart: the steward, generalised
+
+**What carries over from the steward** ([[Job stewards]]):
+- started by the job script, in the background, before anything else; its own small venv in the facility home (A0); `PR_SET_PDEATHSIG`; `steward.up`, and the job never waits for one that did not register (A2);
+- JSON-only `RuntimeConfig` (A1);
+- events pushed to one collector mailbox: `started`, a heartbeat every 30 s, `exit`, `ending` with its reason; deduplicated by agent and sequence;
+- the credential as a 0600 file in a 0700 directory, never an environment variable, an argument or part of a config (A7), for the exchange's scope only;
+- egress through the facility's proxy, on the counterpart only, never the payload (A8);
+- 77–80 MB per process: noise on a whole node (A5).
+
+**What is new:**
+- **It runs the agent's commands.** The steward never ran work; the counterpart is the node's shell. It keeps each session's state: its working directory, its environment, its running commands with their output on the node's filesystem, and which agent holds it. A long process (a simulation) runs under its supervision while the agent waits. It never runs `qsub` for the agent unless D2's gate lets it, never launches a harness, never holds Compute or Transfer tokens, never runs a model.
+- **The lease and the dead-man switch** (§8).
+- **Two levels of ending:** `reset(session)` clears one node's session for the next agent; `end()` ends the job.
+
+**Actions (a sketch):** `status()`, `run(session, command, timeout)` → a ticket, `poll(ticket, wait_s)` → state, exit code and the output's tail (cut to its end, as `run_shell`'s is), `signal(ticket or session, sig)` (a checkpoint), `reset(session)`, `renew(lease_until)` (from the core only), `end()`. Every call the core makes is bounded, because `Handle.action` has none of its own (A2).
+
+**Events added:** `command_exit`, `node_free`, `lease_stale`.
+
+**Started one per node.** In separate mode, the steward's one line. In a shared job, the job script starts one per host of `$PBS_NODEFILE`. How is open (O3): `mpiexec --ppn 1` nests the agent's own `mpiexec` under ours, and a nested `mpiexec` crashed on Aurora under parsl (batch §7); `pbsdsh`, or `ssh` to each host, may not.
+
+**The token's life.** A 48 h access token does not cover a 168 h job (A7). The owner rewrites the file within every 48 h over the login shape (free on SSH, which Aurora is); the counterpart picks it up at its next 403. With the core gone, no rotation comes, the exchange refuses, renewals stop, and the dead-man switch fires: a backstop, by design.
+
+**Upstream asks** carry over from the steward note (Academy's heartbeat task surviving transient errors, a default timeout on `Handle.action`, and the rest).
+
+## 11. The tool surface (a proposal)
+
+A sketch only, for the phase-3 checkpoint to fix. Names are consumer-neutral: no harness or consumer appears in a tool's name or schema. **Arguments are flat**, because Antigravity's lazy `call_mcp_tool` corrupts nested objects (§2). Ids carry a type prefix as the batch tools' do: `swm-` for a swarm, `hnd-` for a handle.
+
+| Tool | Who | Key arguments | Returns |
+|---|---|---|---|
+| **`open_swarm`** | coordinator | `mode` (`shared`, `separate`); `nodes` or `max_agents`; `queue`, `account`, `walltime`; `cap`, `deadline`, `at_deadline`; `per_agent_nodes`, `per_agent_hours`; `swarm_id` (to collect a confirmation or resume) | `needs_confirmation` with the terms and the out-of-band step; once confirmed, `{swarm_id, jobs, nodes, envelope}` |
+| **`assign_node`** | coordinator | `swarm_id`, `agent` (a name; the hook's `agent_id` binds it), `node` (a free index, optional), `agent_class` | `{handle, node, host, state}`; in separate mode, its job's state |
+| **`release_node`** | coordinator, or the worker holding it | `handle`, `mode` (`drain`, `now`) | `{node, state: free\|ended, node_hours}` |
+| **`node_shell`** | the worker holding the handle | `handle`, `command` or `ticket`, `wait_s` (below the harness's 180 s), `signal` | `{state, rc, tail, ticket}` |
+| `status` (exists) | anyone | `swm-…` (a worker sees only its own node) | per node: state, agent, busy, held and free node-hours; the envelope |
+| `cancel` (exists) | coordinator | `swm-…`, `drain` or `abort` | `{status: down\|draining, jobs_left, …}` |
+| `stop_endpoint`, `teardown_endpoint` (exist) | — | `swarms=None\|"cancel"\|"keep"` | ask first (§9) |
+
+Every tool gains an optional `agent_id`, which the harness's hook fills where it can. Four new tools take the count from 18 to 22; weaker models struggle past 12. The alternative, `run_shell(node=<handle>)` in place of `node_shell`, saves one tool but mixes two transports under one name: the checkpoint decides. The out-of-band step is a console command (`hpc-bridge confirm`), not a tool.
+
+## 12. Aurora, the first target
+
+**Queues that take small jobs** (`qstat -Qf`, read live 2026-12-02):
+
+| Queue | Nodes | Walltime | Per user |
+|---|---|---|---|
+| `debug` | 1–2 | ≤ 1 h | 1 running |
+| `debug-scaling` | 1–256 | ≤ 1 h | 1 running |
+| `capacity` | 1–16 | ≤ 168 h | 2 running, 5 queued |
+
+`tiny` and `backfill-tiny` are disabled, and `prod` takes only jobs of 256 nodes or more. **So separate jobs top out at about 3 concurrent agents per user on Aurora.** A swarm there is one shared `capacity` job of up to 16 nodes (two such jobs: up to 32 agents, up to 168 h), or `debug-scaling` for an hour.
+
+This live reading differs from the batch design in two places: §8's handoff notes say `debug-scaling` needs at least 2 nodes (the live minimum is 1), and §9's matrix says one job at a time (`capacity` runs 2). The pilot reads `qstat -Qf` again.
+
+**What else Aurora sets:**
+- **No facility endpoint.** The login shape is hpc-bridge's own endpoint on a login node, which ALCF allows "with caution" for Aurora. Its bring-up is proven over SSH, the bastion and MFA ([[Aurora (PBS + bastion) bring-up]]). July's leftovers sit in `~/.globus_compute` (`hpc-bridge-aurora` and several `uep.*` directories, no process running).
+- **ALCF's guidance for AI coding agents** prefers agents running locally that use IRI or SSH, and keeps login nodes for light, brief, low-concurrency work. The swarm fits: the agents stay on the laptop, and the login node runs only the endpoint and the lifecycle's commands.
+- **`-l filesystems=home:flare` is mandatory.** Project scratch is on Flare (`/lus/flare/projects/<project>/…`), which is where sessions' outputs belong, never `$HOME` (batch §4).
+- **GPUs are pinned by `ZE_AFFINITY_MASK`** (Intel GPUs), per GPU or per tile, if an agent's slot is smaller than a node (O2).
+- **Compute-node egress** to the exchange: through ALCF's proxy on Polaris (A8); to check on Aurora.
+- **The award:** the pilot runs on the Aurora Diaspora award, which ends 2027-01-17. The project to charge is confirmed at the pilot's gate.
+
+## 13. Phasing
+
+**Phase 1: the Antigravity probe spike** (being built). Free: Antigravity quota only, no HPC. A fake MCP server (`probe`) that logs its process, every call's `_meta` and its exit, wrapped as a plugin with a PreToolUse hook that stamps `agent_tag`. Runs: `/swarm` in the CLI and the App; kill, Waiting, quit and restart; an ask rule under Default, Turbo and the skip flag; a Dynamic Workflow with a custom agent; a 200 s call; optionally the SDK and ACP routes. It settles U1–U8:
+- **U1:** do workers share one hpc-bridge process, in the CLI and the App?
+- **U2:** is `root_conversation_id` the same for every worker; does the App send it; does `call_mcp_tool` pass `_meta` through?
+- **U3:** does PreToolUse fire inside workers with each one's own `conversationId`, and can `overwrite` stamp it into `call_mcp_tool`'s arguments?
+- **U4:** what reaches the server on a kill, a removal, `agy`'s exit, the App's quit?
+- **U5:** does a grant for the conversation cover workers; does an ask rule survive the skip flag?
+- **U6:** can swarm workers be bound to custom agent types?
+- **U7:** how is a `background: "always"` result delivered; does approval time count against the 180 s?
+- **U8:** can the Conversation Management API see killed workers?
+
+The report's decision rules apply: one PID and a per-worker hook id keep D9 as written; no hooks in workers make the per-agent max best effort and point users to Dynamic Workflows or the SDK for strict per-agent resources; a process per worker at scale revisits the daemon.
+
+**Phase 2: agent-keyed state, the swarm envelope, out-of-band confirmation, the per-agent max.** No HPC yet.
+- Every per-agent piece of state keyed on `agent_id`: the session (`session_id` defaults to it, not `"default"`), the spend floor, the busy guard.
+- The `swarm` and `swarm_agent` tables, `open_swarm`'s terms and the out-of-band confirmation (`hpc-bridge confirm`, with the sign-in O4 settles), the per-agent max in the reservation, idempotency keys.
+- Failing first: a relayed `confirm_spend=True` opens nothing; two agents' sessions never share a shell; one agent's yes never covers another; a worker's spend call is refused; a repeated key gets the first answer.
+
+**Phase 3: the counterpart, the swarm's job, assignment, leases and the dead-man switch.**
+- The steward becomes the counterpart (§10), shipped as a file with its venv laid down over the login shape.
+- Jobs mode writes the swarm's job: separate (one counterpart) and shared (one per node).
+- The assignment table and handles, the lease and its renewals, the dead-man switch, the coordinator-gone rule, reconcile on startup, the stop paths and `swarms=`, the account.
+- A checkpoint fixes the tool surface (§11) before product code, as phase 3a's stage A did.
+
+**Phase 4: the fake-cluster swarm scenarios.** A new **Aurora-shaped PBS profile**: multi-node jobs with `$PBS_NODEFILE`, per-queue `max_run` and `max_queued` per user, a mandatory `filesystems=`, fake Intel GPUs pinned by `ZE_AFFINITY_MASK`, and compute-node egress only through a proxy. Scenarios, scripted first, failing first:
+- `swarm_open_out_of_band`: the coordinator's relayed yes starts nothing; the out-of-band confirmation starts one job.
+- `swarm_shared_assign_release`: one 4-node job, three workers; a release returns a node to the pool, still billed and shown as free.
+- `swarm_per_agent_max`: an assignment past the max is refused by name.
+- `swarm_worker_no_spend` and `swarm_worker_other_node`: refused.
+- `swarm_ghost_never_reattaches`: a retired handle is refused; a fresh node comes from the envelope.
+- `swarm_dead_man_host_gone`: the hpc-bridge process is killed; the job ends within T plus the grace, with no call.
+- `swarm_coordinator_gone_drains` and `swarm_workers_active_run_on`: the rule, both ways.
+- `swarm_abort_scoped`: the swarm's job is gone; another job of the user still runs.
+- `swarm_restart_reconciles`: an expired lease's job is cancelled; a live one adopted.
+- `swarm_separate_run_limit`: separate mode on the profile reports `max_run`, and the rest queue.
+- `swarm_stop_asks`, `swarm_duplicate_call`.
+- Then agent cells with a scripted user, and a multi-agent operator in the harness (phase 4 of the batch design's harness work).
+
+**Phase 5: Aurora.** A re-prove of the endpoint (SSH, bastion, MFA, the login shape only; July's leftovers reused or torn down), then a **2–4 node pilot in shared mode before the Diaspora award ends on 2027-01-17**, on the user's approval of its cap. A proposal: one 2-node `debug` job for the mechanics, then one 4-node `capacity` job with a short walltime. It checks egress through the proxy, the per-node start (O3), `ZE_AFFINITY_MASK`, the dead-man switch (the laptop's process killed), the coordinator-gone rule and a scoped abort. A scripted operator first, then a real `/swarm` of two or three workers on a small enzyme task.
+
+## 14. Open questions
+
+- **O1. The workload's shape** (the user is unsure, 2026-12-02). How many agents, of which classes; which classes need a node at all (a `@verifier` or `@monitor` may not); one node, several, or a GPU per agent; minutes or days per session; which codes run on Aurora's Intel GPUs; what the agents share on Flare. It decides the mode's size, the slot (O2) and the walltime.
+- **O2. The slot: a node, or part of one.** Several agents per node (pinned by `ZE_AFFINITY_MASK`, one counterpart process serving several at about 0.09 MB each, A5) fit more agents into Aurora's two jobs. An agent of several nodes needs its own host list for `mpiexec`.
+- **O3. Starting a counterpart per node** so that the agent's own `mpiexec` still works, and what Aurora's `mpiexec` does to the other ranks when one exits.
+- **O4. The out-of-band step an agent cannot do.** A terminal command alone is reachable by the harness's own terminal tool. The proposal binds it to a fresh Globus sign-in; is that enough, and is a link better?
+- **O5. An idle cap.** No idle release is the rule (D12). Should the envelope carry an optional per-agent idle cap?
+- **O6. The dead-man's T against a sleeping laptop.** A closed lid stops the host's heartbeat; with T at 10 minutes, lunch ends the swarm. A longer T burns idle nodes when the host is really gone.
+- **O7. Facilities with only a facility endpoint** (Polaris, Delta, Anvil) have no free login shape for the lifecycle. Options: ALCF IRI (it supports Aurora and Polaris; D4 is deferred), a billed block that runs `qsub`, or campaign pools with counterparts in `worker_init` (which bring back the relaunch).
+- **O8. The exchange.** The hosted exchange (A9) or a self-hosted one; its limits for hundreds of counterparts; what an outage does (every dead-man switch fires: spend stops, by design).
+
+## 15. Decisions (the user's, 2026-12-02)
+
+**D7. The goal.** A harness's swarm in which each agent, perhaps by class, gets its own HPC node with a persistent session. First harness: Google Antigravity's swarm mode. First facility: ALCF Aurora. Test application: in-silico modelling of enzyme reactions and their products. Generic across facilities and harnesses.
+
+**D8. Design (b): the agent and its counterpart.** The stateful job is a coupling between a swarm agent and its Academy counterpart inside the job: the steward generalised, with state, actions and heartbeats. Agent ↔ node work goes through the counterpart over the Academy exchange. Globus Compute's login shape, over AMQP, runs the job's lifecycle (`qsub`, `qstat`, `qdel`, files).
+
+**D9. The minimal "A": a swarm-scoped core, in-process.** One envelope and approval, one owner and submitter of the swarm's job, the assignment table agent ↔ node ↔ counterpart, leases, a collector and the accounting. Not phase 4's HTTP front end, restricted profile or Python API. It lives in the hpc-bridge process, with shared state in the ledger and all per-agent state keyed on an explicit agent id. A separate daemon only if the spike shows a process per worker at scale, or for Remote Agents. This narrows D1 for swarms.
+
+**D10. Both modes.** "N separate jobs" is the conceptual primary and fits facilities that allow many jobs per user. "One N-node job divided across agents" is Aurora's mode and the pilot's (Aurora's small-job queues run 1–2 jobs per user, at most 16 nodes and 168 h a job).
+
+**D11. The swarm's job is submitted through Jobs mode**, our own job script starting one counterpart per node, not as a Globus Compute pool block: a job id at `qsub` (cancellable queued or running), no parsl relaunch (S6, A4), no idle release.
+
+**D12. Persistent sessions: no idle release; accounting; reaping in layers.** A session lasts until its job finishes or is cleaned up. Idle node-hours are reported per node. Reaping, in layers: an hpc-bridge-owned lease per agent's node in the ledger (last tool call, host heartbeat, hard expiry); a dead-man switch inside the job (the counterpart ends the job, or its node's work, when the lease is stale); walltime as the backstop; reconcile on startup; idempotency keys; a ghost agent never reattaches to another agent's node. A node cannot leave a shared PBS job: a freed node returns to the swarm's pool, reassignable, still billed, shown per node.
+
+**D13. Roles.** The user talks only to a coordinator agent. It is privileged: it opens the swarm campaign (the one approval), assigns and reassigns nodes, closes, and re-asks only beyond the envelope. Workers hold a handle scoped to their node: use it, call their counterpart, release it; no spend, no other nodes. Roles are guard rails, not security (one Globus identity). The coordinator stays on the user's side; a facility-side coordinator was rejected earlier.
+
+**D14. The coordinator-gone rule (agreed).** When the coordinator's lease has lapsed and no worker has been active for a grace (about 15 minutes), drain and end the job. With workers active, run to the envelope's deadline.
+
+**D15. The stop paths, in order.** Drain (checkpoint, then end); abort (`qdel <id>` over the login shape, ledger-scoped, never `-u`); a counterpart's `end()`; the backstops (the coordinator-gone rule, the envelope's deadline, walltime). `stop_endpoint` and `teardown_endpoint(swarms=…)` ask first.
+
+**D16. Spend: one approval at launch, a max per agent, confirmed out of band.** One approval when the swarm opens, with the campaign envelope plus a maximum request per agent, enforced on the server, because the harness's approval prompts can be bypassed (Turbo, always-proceed, Remote Agents, skip-permissions). The launch is confirmed out of band: the user runs a short command in their own terminal or opens a link, as with the credential handoff. Spend cannot start without them.
+
+**D17. The harness's account and delivery.** The user's Antigravity account is personal (consumer). hpc-bridge ships to Antigravity as a plugin (skills, the MCP server, the identity hook). The harness runs on the user's machine, never from a job (the split-brain hazard and the nested-launch fork bomb) and never on a login node.
+
+## See also
+[[Batch and swarm execution]] · [[Job stewards]] · [[Batch spikes Polaris 2026-11-30]] · [[jobs]] · [[pool]] · [[handoff]] · [[ledger]] · [[Aurora (PBS + bastion) bring-up]] · [[Cross-harness portability]] · [[MFA and interactive SSH auth]] · [[Cost control]]

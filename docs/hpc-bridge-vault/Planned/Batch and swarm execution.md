@@ -713,6 +713,8 @@ The first run (at 79cf29d) failed two cells on the harness, not the product: the
 - `hpc_bridge.api`;
 - loam option 2.
 
+A harness's swarm with a node and a persistent session per agent is designed apart, in [[Agent swarms]] (2026-12-02): a swarm-scoped core in the server process, not this phase's daemon (D9 there narrows D1).
+
 **Failing-first scenarios:**
 - **`swarm_two_agents_one_pool`**: one UEP; no `RESOURCE_CONFLICT`; fair shares.
 - **`agent_survives_session_timeout`**.

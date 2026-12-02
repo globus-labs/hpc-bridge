@@ -181,6 +181,7 @@ _Run by the lead with `spikes/steward/tier2/a9.py` (user-approved: project Diasp
 
 ## What this decides for phase 3b
 
+- **Beyond 3b:** [[Agent swarms]] generalises the steward into a stateful counterpart per node, which runs a swarm agent's commands and holds a lease and a dead-man switch (2026-12-02).
 - **Push for events; push heartbeats for liveness, every 30 s; pull only on demand.**
   - `started`, `exit` and `ending` are pushed: one to three per job.
   - Liveness comes from a push heartbeat every 30 s. At 5,000 stewards that costs the exchange 16 % and the collector 10 % of a core (A5); at 1,000 it is noise. Each push is a fresh request, so it recovers on its own after a network cut (A6).
