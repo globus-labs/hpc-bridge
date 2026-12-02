@@ -1,5 +1,58 @@
 """Shared test fixtures."""
+import atexit
+import os
+import shutil
+import sys
+import tempfile
+from pathlib import Path
+
 import pytest
+
+# The developer's own Globus Compute dir — its storage.db holds their tokens — as it is before any test moves HOME.
+# Nothing in the unit tier may open, list, create or change anything under it. PREVENTED: from this module's import
+# on — so collection-time module code and session fixtures too — the SDK (GLOBUS_COMPUTE_USER_DIR, which
+# globus-compute-sdk 4.18 reads at every call) and hpc-bridge's endpoint CLI dir (HPC_BRIDGE_USER_DIR) point at a
+# scratch dir, the guard is on, and each test then gets a dir of its own (`_isolate_hpc_bridge_state`). DETECTED: this
+# audit hook records any path under the real dir that is touched anyway — opened, listed, created, removed, renamed,
+# its mode or times changed; a relative path resolved against the working directory — and the session fails at its
+# end if one was (`_never_the_real_globus_compute_store`).
+_REAL_GC = {str(Path.home() / ".globus_compute"), os.path.realpath(Path.home() / ".globus_compute")}
+_GC_EVENTS = frozenset({"open", "sqlite3.connect", "os.mkdir", "os.rmdir", "os.listdir", "os.scandir", "os.remove",
+                        "os.rename", "os.chmod", "os.utime", "os.truncate", "shutil.rmtree", "shutil.copyfile"})
+_GC_TOUCHED: list[tuple[str, str]] = []
+
+os.environ["HPC_BRIDGE_TEST_GUARD"] = "1"
+os.environ.setdefault("HPC_BRIDGE_STATE_DIR", tempfile.mkdtemp(prefix="hpcb-test-state-"))
+_SCRATCH_GC = tempfile.mkdtemp(prefix="hpcb-test-gc-")
+os.environ["GLOBUS_COMPUTE_USER_DIR"] = _SCRATCH_GC
+os.environ["HPC_BRIDGE_USER_DIR"] = _SCRATCH_GC
+atexit.register(shutil.rmtree, _SCRATCH_GC, True)
+
+
+def _gc_hit(event: str, args: tuple) -> str | None:
+    """The path under the real Globus Compute dir that this audit event touches, or None (pure: records nothing)."""
+    if event not in _GC_EVENTS or not args or not isinstance(args[0], str | bytes | os.PathLike):
+        return None
+    try:
+        p = os.fsdecode(args[0])
+        p = p if os.path.isabs(p) else os.path.abspath(p)
+    except (TypeError, ValueError, OSError):
+        return None
+    return p if any(p == r or p.startswith(r + os.sep) for r in _REAL_GC) else None
+
+
+def _gc_audit(event: str, args: tuple) -> None:
+    if event in _GC_EVENTS and (p := _gc_hit(event, args)) is not None:
+        _GC_TOUCHED.append((event, p))
+
+
+sys.addaudithook(_gc_audit)
+
+
+@pytest.fixture(autouse=True, scope="session")
+def _never_the_real_globus_compute_store():
+    yield
+    assert not _GC_TOUCHED, f"tests touched the real Globus Compute dir: {sorted(set(_GC_TOUCHED))[:10]}"
 
 
 @pytest.fixture(autouse=True)
@@ -13,6 +66,11 @@ def _isolate_hpc_bridge_state(monkeypatch, tmp_path):
     test lands while the next one runs."""
     monkeypatch.setenv("HPC_BRIDGE_STATE_DIR", str(tmp_path / "hpc-bridge-state"))
     monkeypatch.setenv("HPC_BRIDGE_TEST_GUARD", "1")  # state._state_dir refuses the real one while it is set
+    # ...and the Globus Compute SDK's own dir (its token store, storage.db): globus-compute-sdk 4.18 reads
+    # GLOBUS_COMPUTE_USER_DIR at every call (sdk/compute_dir.py); hpc-bridge's endpoint CLI dir follows it
+    gc = str(tmp_path / "globus-compute")
+    monkeypatch.setenv("GLOBUS_COMPUTE_USER_DIR", gc)
+    monkeypatch.setenv("HPC_BRIDGE_USER_DIR", gc)
     yield
     from hpc_bridge import warmth
 

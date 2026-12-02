@@ -1,12 +1,12 @@
 # pool.py
 
 > [!abstract] Role
-> Batch phase 3a: campaign pools on an endpoint hpc-bridge stood up over SSH — `open_campaign`, and the `camp-…` ids `status` and `cancel` take, and `run_batch(…, campaign_id=…)`. A campaign is a pool of its own (its own user endpoint), its config fixed at the open, its whole-life worst case reserved against the session's budget envelope ([[jobs]]). Design: [[Batch and swarm execution]] §7, §10 "Phase 3a"; tools in [[The MCP tools]].
+> Batch phase 3a: campaign pools on an endpoint hpc-bridge stood up over SSH — `open_campaign`, and the `camp-…` ids `status` and `cancel` take, and `run_batch(…, campaign_id=…)`. Phase 3b: the same on a facility multi-user endpoint, drain-only (below). A campaign is a pool of its own (its own user endpoint), its config fixed at the open, its whole-life worst case reserved against the session's budget envelope ([[jobs]]). Design: [[Batch and swarm execution]] §7, §10 "Phase 3a"; tools in [[The MCP tools]].
 
 ## What it does
 
 - **`open_campaign(app, pool, envelope, confirm_spend, campaign_id)`**, behind the tool ([[server]] `_open_campaign`):
-  - **Refusals by name, before anything:** no facility (`no_facility`); a facility multi-user endpoint (`mep`: phase 3b); a pool key it does not know or a value that is not data (`invalid`: `parse_pool` — `hpcb_block`, `min_blocks`, `init_blocks`, `drain_period` are the server's, never the caller's; `nodes` 1 only; a walltime that leaves no room for a task of `task_walltime_s`); a template that does not render a pool's keys (`stale_template`: `facility/remote.takes_pools`, read by `adopt_endpoint` first when not yet known); a rate that cannot be read (`unbounded`).
+  - **Refusals by name, before anything:** no facility (`no_facility`); on a facility multi-user endpoint, its gate (below); a pool key it does not know or a value that is not data (`invalid`: `parse_pool` — `hpcb_block`, `min_blocks`, `init_blocks`, `drain_period` are the server's, never the caller's; `nodes` 1 only; a walltime that leaves no room for a task of `task_walltime_s`); a template that does not render a pool's keys (`stale_template`: `facility/remote.takes_pools`, read by `adopt_endpoint` first when not yet known); a rate that cannot be read (`unbounded`).
   - **The plan** (`_plan`): the pool's runtime config is the facility's compute defaults (`warmth._seed_uec`, the session's partition and account, never its block size), the size words (`resources.requested`), `compute: true`, `nodes_per_block: 1`, `max_blocks`, `init_blocks: 0`, `walltime`, `drain_period`, `max_idletime` (120 s, raised to a queue's minimum charge), the workers (`hpcb_workers`, mapped to `max_workers_per_node` by `dispatch_uec`: `workers_per_node`, else one per GPU, else the block's cores) and `available_accelerators` = GPUs. The block's size and rate are the facility's own (`notices._block_size`, `resources.charge`).
   - **The terms** (`CampaignTerms`): `worst_case`, rounded up, per slot (`max_blocks` of them; parsl counts a draining block among them) — with no minimum charge, `rate × (hours to the deadline + after × walltime)`; with one, a slot's blocks are counted — `n = ⌈horizon ÷ min(idle, drain_period, walltime)⌉ + after`, since a busy block drains at its `drain_period` and parsl starts the next (review round 1: `min(idle, walltime)` missed that cycle) — and the slot bills `rate × min(n × max(min_charge, walltime), hours + after × walltime + n × min_charge)`: both bounds hold (its blocks run back to back, and max(run, minimum) ≤ run + minimum), so the tighter one is taken (review round 2; a 2 h minimum, 12 h walltime and 2 h idle over a day: 62 h a slot, not 156). `after` is 1 (the block straddling the deadline) on Slurm, 2 on PBS (no `--deadline`: one more may start after it for rows already out). Tested against a simulation of the cycling (`test_campaign_phase3a_r1`). Also `init_blocks` 0, `min_blocks` 0, the drain period, the idle release, `binds` (the envelope's honest limit).
   - **The envelope**, as Jobs mode's: none of this session's → the first call proposes one (cap: the worst case plus what the user's other jobs already hold, `jobs._held_now`) and records nothing; the yes opens it at the proposal's cap. A yes is `needs_confirmation` again (phase 2a's rule, review round 1) when no proposal of this server came before it, or when what it would open at is above the proposal's cap (what is held grew since): a cap is never opened that the user was not shown. Inside this session's open envelope a campaign that fits opens on its first call; the envelope's limits (`max_concurrent_blocks`, partitions, …) are the consented ones — a call may narrow them, never widen them (`_narrowed`) — and the sum of its live campaigns' `max_blocks` is checked against `max_concurrent_blocks` inside the reservation's own transaction (`Ledger.reserve_job(blocks=, limit_blocks=)`, `envelope_limit`); one that does not fit is `envelope_exhausted`. Another session's envelope (its server gone) is offered again (`envelope_new_session`).
@@ -26,8 +26,53 @@
 - **`stop_endpoint` / `teardown_endpoint`** ([[server]]): `live` lists the bound endpoint's campaigns not closed; `stop_question` asks, changing nothing; `campaigns="cancel"` aborts each (`stop_cancel`); `"keep"` pauses each (`stop_keep`: nothing is admitted after a stop) and the release spares their user endpoints' blocks (`keep_scope` joins `scheduler_ops.RELEASE_KEEP`; a campaign whose user endpoint never started is left out of the scope, so the session's own block is still stopped); `after_stop` says which. An envelope's own `cancel("env-…", mode)` ([[jobs]]) drains or aborts its live campaigns the same way and says what of them can still bill; a drained campaign with nothing out or listed is then `closed` (`drained`), and the envelope closes once none is left. A teardown asks the same way; its `cancel` aborts each first.
 - **A campaign's batch** ([[batch]] routes it here): `status_batch` (the campaign's pass, then the batch: capacity is the window, `chunk` the rows a task now), `cancel_batch` (that batch alone; abort writes its `CANCELLED` marker over the login shape), `resume_batch` (a batch drained alone resumes on a yes; a paused campaign resumes with `open_campaign(campaign_id=…)`).
 
-## Not here (3b and later)
-- Facility endpoints' drain-only campaigns, Polaris's pinned pools, and the live proof of per-GPU pinning.
+## A facility endpoint's pool (phase 3b)
+
+**What it is.** On a facility's multi-user endpoint (Polaris, …) hpc-bridge owns neither the template nor any channel to
+the scheduler, so a campaign there is shaped by what the facility's template renders or fixes, and it is drain-only: an
+abort is refused by name, a drain answers `draining` for good, and the campaign holds its reservation until its deadline.
+Same tool, same pool keys; `gpus` there pins one worker per GPU.
+
+- **The gate** (`fit_facility_pool`): it builds the config the pool would send — the facility's compute defaults
+  (`warmth._seed_uec`, fitted to its schema), the pool's keys, `init_blocks` 0, `min_blocks` 0, `nodes_per_block` 1 —
+  maps it to the wire (`dispatch_uec`), drops every key the template does not render (and hpc-bridge's `compute` and
+  `interface` markers), then reads the result back through the template (`handoff.effective`): `max_blocks`,
+  `min_blocks`, `init_blocks`, `nodes_per_block` and `walltime` must come out as the pool needs (else `not_rendered`,
+  naming the template's value and the fix; computed: `unbounded`); the idle release is the template's, the pool's where
+  it renders `max_idletime`, or the engine's 120 s where it sets none (said in the terms). `drain_period` is sent where
+  it renders; where it does not, the terms say `row_walltime_check` and `_admit` asks each chunk
+  (`chunk_script(need_left_s=)`) to start no row while its block has less than `task_walltime_s` + the wrapper's tail
+  + `batch.MARGIN_S` left — read in the block as every row's wrapper reads it (`session_shell.REMAINING_SH`) — sending
+  the rest back (`HPCB_UNSTARTED <i> walltime <s left> <job>`): that block is recorded (blocks_seen; status names it).
+  Only while EVERY block the pool knows of is that near its end (`_held_until`; fix round 2) does the pool send nothing,
+  until the first of them ends or idle-releases (min(its time left, max_idletime + `LATE_IDLE_MARGIN_S`)), so it goes
+  and new work gets a fresh block; a healthy block keeps getting work. An end that cannot be read starts the row; status
+  names such blocks (a row there may be cut at the walltime). Pinning (`gpus`) needs `available_accelerators` and
+  `max_workers_per_node` rendered; `workers_per_node` needs `max_workers_per_node`; cores / memory_gb / whole_node only
+  where the facility takes them (`takes_size_key`). The schema bounds every value (`schema`); a missing account is
+  `needs_account`.
+- **The pool token (`hpcb_pool`)** (spike S3a): the service keys a user endpoint on the config it is sent, so the pool
+  token rides as an unrendered key on an open schema (Polaris), or at the start of `worker_init` (`true hpcb_pool=<n>;
+  <the facility's own>`) on a strict one; with neither, refused.
+- **The terms** (`_facility_plan`): the partition's billing where known, else node-hours (the envelope in the same
+  unit); `gpus` checked against the node's GPUs where the registry knows them (more, or any on a queue with none:
+  refused by name; fewer on a whole node: the node's real count said); `binds` without the SSH-only sentence; `worst_case(…, after=2)`: no `--deadline` reaches a facility's blocks; the basis says the idle release is the
+  usual end and the walltime the sure one (`handoff.skipped_end`: S6's relaunched block was held past `max_idletime` to
+  its user endpoint's exit). What else the user runs cannot be read there, so the cap covers this campaign alone and the
+  yes opens it. The ask carries `user_endpoint_config`: the template keys it would send.
+- **The stop:** no channel (`channel_for` → None). `cancel(…, "abort")` is refused by name; `cancel(…, "drain")`
+  (`_drained_facility`) pauses admission and answers `draining`, never `down`, with `blocks_left` from the rows' own
+  reports (`_left_facility`: each job's latest end is its first row's start + the walltime; the user's own
+  qdel/scancel — only once nothing is queued or running, in the campaign's own scheduler's words; a block still
+  pending cannot be named) and "draining — reservation held until <deadline>". `_refresh` closes such a campaign at its deadline,
+  by the clock, once nothing of it is out. `stop_endpoint` and `teardown_endpoint` there drain every live campaign
+  with no question (`stop_keep`, `after_stop_facility`, which names them as they are after the pause, with their blocks);
+  an envelope's cancel drains them too (`jobs.cancel`), `draining` final there. `at_deadline: "abort"` is refused at the open.
+
+## Not here (later)
+- The live proof of the facility cells (`mep_campaign_drain_only`, `mep_campaign_min_blocks_refused`) and of per-GPU
+  pinning through hpc-bridge on Polaris (A9 proved `available_accelerators` there with a raw SDK client).
+- A second stop channel for facility endpoints (the per-block steward, [[Job stewards]]).
 - Per-row sizing and CPU pinning inside a pool (parsl's `cpu_affinity` is an open question).
 - Metering a pool's blocks into its reservation: the reservation holds the whole-life worst case until the campaign closes, then is kept at it; the envelope's sweep may also count the pool's blocks as unledgered meanwhile (it overstates, never understates).
 

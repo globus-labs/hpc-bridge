@@ -47,8 +47,11 @@ REMAINING_SH = (
     '__hb_st=$(printf "%s\\n" "$__hb_q" | sed -n "s/^ *stime = //p" | head -n 1); '
     '__hb_w=$(printf "%s\\n" "$__hb_q" | sed -n "s/^ *Resource_List.walltime = //p" | head -n 1 | '
     'awk -F: \'NF==3{print $1*3600+$2*60+$3}\'); '
-    '__hb_t0=$(date -d "$__hb_st" +%s 2>/dev/null); '
-    'case "$__hb_t0$__hb_w" in ""|*[!0-9]*) ;; *) __hb_end=$((__hb_t0 + __hb_w));; esac; fi; '
+    # each part on its own: GNU (and uutils) `date -d ""` is today's midnight, rc 0, and an empty walltime counts 0 in
+    # $(( )) — a qstat that says nothing had given a block that "ended" this morning (CI, Linux, 2026-12-02)
+    '__hb_t0=""; if [ -n "$__hb_st" ]; then __hb_t0=$(date -d "$__hb_st" +%s 2>/dev/null); fi; '
+    'case "$__hb_t0" in ""|*[!0-9]*) ;; *) case "$__hb_w" in ""|*[!0-9]*) ;; '
+    '*) __hb_end=$((__hb_t0 + __hb_w));; esac;; esac; fi; '
     'case "$__hb_end" in ""|*[!0-9]*) ;; *) printf %s "$__hb_end" > "$__hb_c" 2>/dev/null; '
     '__hb_rem=$((__hb_end - __hb_now));; esac; '
     'fi'
