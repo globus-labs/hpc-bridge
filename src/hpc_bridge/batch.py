@@ -2171,7 +2171,8 @@ async def run_batch(app: AppCtx, *, ensure_up: EnsureUp, command: str | None = N
                     shape: str = "compute", idempotent: bool = False, confirm_spend: bool = False,
                     batch_id: str | None = None, cores: int | None = None, memory_gb: float | None = None,
                     gpus: int | None = None, concurrency: int | None = None, pin: bool | None = None,
-                    pilot: int = 0, env: Any = None, campaign_id: str | None = None) -> BatchStatus:
+                    pilot: int = 0, env: Any = None, campaign_id: str | None = None,
+                    agent_id: str = "") -> BatchStatus:
     if shape != "compute":
         return _refused(f"run_batch runs on the compute block (shape='compute'); shape {shape!r} is not served")
     try:
@@ -2189,7 +2190,7 @@ async def run_batch(app: AppCtx, *, ensure_up: EnsureUp, command: str | None = N
         sized_ = any(v is not None for v in (cores, memory_gb, gpus, concurrency, pin)) or bool(pilot)
         return await pool.run_into(app, campaign_id, command=command, rows=rows, task_walltime_s=task_walltime_s,
                                    results_dir=results_dir, session_id=session_id, idempotent=idempotent, env=env,
-                                   sized=sized_)
+                                   sized=sized_, agent_id=agent_id, confirm_spend=confirm_spend)
     if batch_id is not None and env is not None:   # never silently ignored (review U7)
         return _refused(f"a batch's env is fixed when it starts: run_batch(batch_id={batch_id!r}, env=…) cannot change "
                         "it — cancel this batch and run a new one with the env", bid=batch_id)

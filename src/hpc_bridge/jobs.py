@@ -863,6 +863,27 @@ def _owner_alive(app: AppCtx, e: dict[str, Any]) -> bool:
     return led.holder_alive(owner)
 
 
+def covers(e: dict[str, Any], agent_id: str) -> bool:
+    """Swarm phase 2: does this envelope's yes cover the call of agent `agent_id` ("" the implicit one)? It covers the
+    agents whose own yes approved it (`envelope.agents`); one with none recorded, the implicit agent's (an envelope from
+    before agents were told apart). Another agent's use needs its own yes."""
+    agents = json.loads(e.get("agents") or "[]")
+    return agent_id in agents or (not agent_id and not agents)
+
+
+def add_agent(app: AppCtx, e: dict[str, Any], agent_id: str, *, only: bool = False) -> None:
+    """Record an agent's own yes to envelope `e` (`only`: the yes that opened or rebound it — it alone)."""
+    agents = [] if only else json.loads(e.get("agents") or "[]")
+    if agent_id not in agents:
+        _ledger(app).update_envelope(e["id"], agents=json.dumps([*agents, agent_id]))
+
+
+def another_agents_envelope(e: dict[str, Any], what: str) -> str:
+    return (f"This session's budget envelope {e['id']} was approved by another agent's yes, which covers that agent's "
+            f"{what} only. Nothing was started for this call: ask your user, then call again with confirm_spend=True "
+            "(their yes then covers this agent too).")
+
+
 def find_envelope(app: AppCtx, account: str | None) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
     """(this session's admitting envelope for the account, another session's that is ownerless — offered again)."""
     envs = [e for e in _ledger(app).envelopes(facility=facility_key(app), states=ENVELOPE_ADMITTING)
@@ -1016,7 +1037,7 @@ async def submit_job(app: AppCtx, *, command: Any = None, session_id: str = "def
                      partition: Any = None, nodes: Any = None, cores: Any = None, memory_gb: Any = None,
                      gpus: Any = None, whole_node: Any = None, walltime: Any = None, array: Any = None,
                      depends_on: Any = None, adopt: Any = None, envelope: Any = None, confirm_spend: bool = False,
-                     exclude_jobs: Any = None, env: Any = None) -> JobStatus:
+                     exclude_jobs: Any = None, env: Any = None, agent_id: str = "") -> JobStatus:
     if not _has_login_shape(app):
         return _refused("Jobs mode is SSH-only: a facility multi-user endpoint has no free status or cancel channel "
                         "for a scheduler job, so hpc-bridge could neither meter nor cancel it. On ALCF, Jobs mode "
@@ -1070,15 +1091,17 @@ async def submit_job(app: AppCtx, *, command: Any = None, session_id: str = "def
             spec = replace(spec, env_rec={**env_mod.record(app, espec), "nonce_key": secrets.token_hex(16)})
     except env_mod.EnvRefusal as exc:
         return _refused(str(exc))
-    out = await _submit_spec(app, spec, req, hours, confirm_spend=confirm_spend, exclude_jobs=exclude_jobs)
+    out = await _submit_spec(app, spec, req, hours, confirm_spend=confirm_spend, exclude_jobs=exclude_jobs,
+                             agent_id=agent_id)
     if env_said:
         out.notice = f"{out.notice or ''} The job's env: {env_said}".strip()
     return out
 
 
 async def _submit_spec(app: AppCtx, spec: Spec, req: EnvelopeRequest, hours: float, *, confirm_spend: bool,
-                       exclude_jobs: Any) -> JobStatus:
-    """submit_job, its job checked (and its env resolved): the envelope it goes under, and its admission."""
+                       exclude_jobs: Any, agent_id: str = "") -> JobStatus:
+    """submit_job, its job checked (and its env resolved): the envelope it goes under, and its admission. `agent_id`
+    (swarm phase 2): the caller — this session's envelope admits its job only when the agent's own yes covers it."""
     if getattr(app.facility, "account_required", False) and not spec.account:
         return JobStatus(phase="needs_account", reason="account",
                          notice="The facility charges every job to an allocation account and none is set: pass "
@@ -1086,9 +1109,18 @@ async def _submit_spec(app: AppCtx, spec: Spec, req: EnvelopeRequest, hours: flo
     mine, orphan = find_envelope(app, spec.account)
     led = _ledger(app)
     if mine is None and orphan is not None:
-        return await _offer_again(app, orphan, spec, req, confirm_spend=confirm_spend, exclude=exclude_jobs)
+        return await _offer_again(app, orphan, spec, req, confirm_spend=confirm_spend, exclude=exclude_jobs,
+                                  agent_id=agent_id)
     if mine is None:
-        return await _open_and_admit(app, spec, req, hours, confirm_spend=confirm_spend, exclude=exclude_jobs)
+        return await _open_and_admit(app, spec, req, hours, confirm_spend=confirm_spend, exclude=exclude_jobs,
+                                     agent_id=agent_id)
+    if not covers(mine, agent_id):
+        if not confirm_spend:
+            return JobStatus(phase="needs_confirmation", reason="envelope_other_agent",
+                             envelope=envelope_info(app, mine),
+                             terms=terms_of(app, spec, float(mine["deadline"]), mine.get("site_backstop")),
+                             notice=another_agents_envelope(mine, "jobs"))
+        add_agent(app, mine, agent_id)
     # this session's envelope: a job that fits is admitted at once; widening it is the user's yes
     if exclude_jobs and confirm_spend:
         led.exclude_jobs(mine["id"], exclude_jobs)
@@ -1113,7 +1145,7 @@ async def _submit_spec(app: AppCtx, spec: Spec, req: EnvelopeRequest, hours: flo
 
 
 async def _open_and_admit(app: AppCtx, spec: Spec, req: EnvelopeRequest, hours: float, *, confirm_spend: bool,
-                          exclude: list[str] | None) -> JobStatus:
+                          exclude: list[str] | None, agent_id: str = "") -> JobStatus:
     """No envelope of this session here yet: propose one, after reading what the jobs hpc-bridge did not start already
     hold (its cap, by default, covers them plus this job — rounded up), or open it on the user's yes. A yes with no cap
     of its own opens at the cap this session PROPOSED; when what is held outgrew it (or no proposal of this server
@@ -1203,11 +1235,12 @@ async def _open_and_admit(app: AppCtx, spec: Spec, req: EnvelopeRequest, hours: 
         led.exclude_jobs(eid, exclude)
     e = led.envelope(eid)
     assert e is not None
-    return await _admit(app, e, spec, confirm_spend=True)
+    add_agent(app, e, agent_id, only=True)   # the yes that opened it: its agent's
+    return await _admit(app, led.envelope(eid) or e, spec, confirm_spend=True)
 
 
 async def _offer_again(app: AppCtx, e: dict[str, Any], spec: Spec, req: EnvelopeRequest, *, confirm_spend: bool,
-                       exclude: list[str] | None) -> JobStatus:
+                       exclude: list[str] | None, agent_id: str = "") -> JobStatus:
     """Rule 3: an envelope another session approved (its server is gone) is offered again, naming what remains; the
     user's yes makes it this session's."""
     led = _ledger(app)
@@ -1235,6 +1268,7 @@ async def _offer_again(app: AppCtx, e: dict[str, Any], spec: Spec, req: Envelope
         return _ceiling_refusal(exc.ceiling, exc.open_caps, cap or 0.0)
     if exclude:
         led.exclude_jobs(e["id"], exclude)
+    add_agent(app, e, agent_id, only=True)   # the yes that rebound it to this session: its agent's
     return await _admit(app, led.envelope(e["id"]) or e, spec, confirm_spend=True)
 
 

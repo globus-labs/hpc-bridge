@@ -39,7 +39,17 @@
 
 **Campaigns (batch phase 3a, [[pool]]).** Table `campaign` (its envelope and reservation, the block request `token`, the wire config and its hash, the pool's numbers and terms, state and reason, deadline, the owner and session, the user endpoint seen, the blocks seen, the rows' walls); `batch.campaign_id` (in the same insert); `task.chunk` (a chunk's rows share a task id); `envelope.max_concurrent_blocks`. `reserve_chunk` is a campaign's admission point (BEGIN IMMEDIATE: open, its envelope open, this session's, not retired, a free slot of its window — distinct chunks holding); `unsend` gives a never-started row its attempt back. `reserve_job(blocks=, limit_blocks=)` checks, in its own transaction, that the live campaign reservations' `job.blocks` plus this one's stay within `min(envelope.max_concurrent_blocks, limit_blocks)` (`EnvelopeLimit`). `campaign.abort_at` and `campaign.last_send_at` feed the abort's grace (fix round 1). An earlier ledger gains all of it on open (`tests/pool_fixtures/ledger-0.1.27.sql`).
 
-**Swarms (swarm phase 2, [[swarm]]).** Tables `swarm` (its terms as JSON and their digest, the coordinator's agent id, the Globus identity it was asked under, the cap, state `requested`/`open`, when it was asked, opened and ends, the owner), `swarm_agent` (role, the nodes and node-hours each agent holds, what is reserved against the cap) and `swarm_confirm` (the user's confirmation: the digest, identity, `auth_time`, nonce, `iat`, `exp` — no token). `add_swarm_confirm` writes only while the swarm waits on the digest shown (`SwarmTermsChanged`); `open_swarm` moves it to open with the coordinator's row; `reserve_swarm_agent` is the per-agent admission point (BEGIN IMMEDIATE: open, `nodes_per_agent`, `hours_per_agent`, `agents`, and — a job per agent — the cap; refused by name, `SwarmLimit.dimension`; `SwarmNotOpen`). An earlier ledger gains the tables on open (the same fixture).
+**Swarms (swarm phase 2, [[swarm]]).** Two tables, both BEGIN IMMEDIATE where they write:
+- **`swarm`:** its terms as JSON (the cap among them) and their digest, the coordinator's agent id, the Globus identity it was asked under, state `requested`/`open`/`closed` and why it closed, when it was asked, opened and ends, the owner.
+- **`swarm_confirm`:** the user's confirmation. It holds the Globus-signed id_token, which the server verifies, kept for the swarm's life; and the digest, identity, `auth_time`, nonce, `iat` and `exp`, for reading only.
+
+The methods:
+- **`ask_swarm`** finds this agent's swarm on the same digest (requested, or open and before its deadline) or writes a new one, in one transaction, so two servers asking at once make one.
+- **`add_swarm_confirm`** writes only while the swarm waits on the digest shown (`SwarmTermsChanged`).
+- **`open_swarm`** moves it from requested to open.
+- **`close_swarm`** closes it and deletes its confirmations' tokens.
+
+**`envelope.agents`** (an added column) lists the agents whose yes covers the envelope ([[agents]]). An earlier ledger gains the tables and the column on open (the same fixture).
 
 ## See also
 [[envs]] · [[batch]] · [[state]] · [[Batch and swarm execution]] · [[Batch spikes 2026-10-30]]

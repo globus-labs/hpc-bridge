@@ -7,10 +7,20 @@ account) and its worst case, and opens only after the USER confirms those exact 
 `hpc-bridge confirm <swarm_id>`, a fresh Globus sign-in in their browser (hpc_bridge.confirm). A yes the agent relays
 (confirm_spend) never opens one: a harness can run tool calls with no prompt, so a tool call proves nothing about the
 user. While a swarm is open in this server, only the agent that asked for it (its coordinator) may start spend; every
-other agent is refused. Phase 2 submits nothing: the swarm's jobs, their nodes and the agents' assignments are phase 3.
+other agent is refused. It ends at its deadline, or when its coordinator cancels it (`cancel("swm-…")`) or the user
+closes it (`hpc-bridge close`). Phase 2 submits nothing: the swarm's jobs, their nodes and the agents' assignments are
+phase 3.
 
-The identity of a caller is hpc_bridge.agents'. The swarm's rows are the ledger's (`swarm`, `swarm_agent`,
-`swarm_confirm`); the swarms this process opened, and so the roles it enforces, are `AppCtx.swarms`.
+Consent comes only from the Globus-signed id_token the user's sign-in returned, kept with the confirmation for the
+swarm's life and deleted when it ends: every time a swarm is taken to be open (opening it, collecting it again, asking
+for it again), the token's signature and audience are verified, its own claims (identity, nonce, sign-in time) are
+checked — never the row's other columns or its state — and the terms are hashed again against the digest the nonce
+binds. These are guard rails against a relayed or forged consent, not a boundary against an agent that holds the
+user's own shell (D13).
+
+The identity of a caller is hpc_bridge.agents'. The swarm's rows are the ledger's (`swarm`, `swarm_confirm`); the
+swarms this process opened, and so the roles it enforces, are `AppCtx.swarms` (a restarted server enforces none until
+the coordinator collects again: phase 3).
 """
 from __future__ import annotations
 
@@ -30,10 +40,10 @@ from .agents import Agent
 from .config import _parse_hhmmss
 from .context import AppCtx, _no_facility_bound
 from .ledger import Ledger
-from .models import SwarmInfo, SwarmResult, SwarmTerms
+from .models import CancelResult, SwarmInfo, SwarmResult, SwarmTerms
 
 MAX_DEADLINE_H = 168.0     # Aurora `capacity`'s walltime: the longest a swarm may run
-DEAD_MAN_MINUTES = 60      # D19: phase 3's dead-man switch waits this long (shown in the terms)
+SKEW_S = 300.0             # how far Globus's clock (a sign-in's auth_time, a token's iat) may differ from ours
 SWARM_ID = re.compile(r"^swm-[0-9a-f]{12}$")
 _WALLTIME = re.compile(r"^\d{1,3}:\d{2}:\d{2}$")
 BINDS = ("The swarm's budget binds what hpc-bridge starts for it: its jobs, up to the cap, the agents and the deadline "
@@ -74,14 +84,21 @@ def login_identity(app: AppCtx) -> str | None:
     return str(ident) if ident else None
 
 
-def verify_id_token(token: str) -> dict[str, Any]:
-    """An id_token's claims once Globus Auth's signature, audience and expiry check out (its published keys); raises
-    otherwise. The confirm command's check, on the user's machine."""
-    from globus_compute_sdk.sdk.auth.globus_app import DEFAULT_CLIENT_ID
-    from globus_sdk import NativeAppAuthClient
-    from globus_sdk.services.auth import IDTokenDecoder
+_decoder: Any = None   # Globus Auth's OIDC configuration and published keys, fetched once per process
 
-    return dict(IDTokenDecoder(NativeAppAuthClient(client_id=DEFAULT_CLIENT_ID)).decode(token))
+
+def verify_id_token(token: str) -> dict[str, Any]:
+    """An id_token's claims once Globus Auth's signature and audience check out (its published keys); raises
+    otherwise. Its expiry is not checked: the token is kept for the swarm's life (hours or days), and what makes it
+    fresh is its `auth_time` and `iat` against the swarm's request."""
+    global _decoder
+    if _decoder is None:
+        from globus_compute_sdk.sdk.auth.globus_app import DEFAULT_CLIENT_ID
+        from globus_sdk import NativeAppAuthClient
+        from globus_sdk.services.auth import IDTokenDecoder
+
+        _decoder = IDTokenDecoder(NativeAppAuthClient(client_id=DEFAULT_CLIENT_ID), jwt_options={"verify_exp": False})
+    return dict(_decoder.decode(token))
 
 
 # ---- the terms ------------------------------------------------------------------------------------------------------
@@ -159,32 +176,87 @@ def terms_for(app: AppCtx, *, agents: Any, walltime: Any, nodes_per_agent: Any =
                       nodes_per_agent=per_agent, job_per_agent=one_job_each, jobs=n_jobs, nodes_per_job=per_job,
                       walltime=wt, queue=spec.partition, account=spec.account,
                       request=_request_line(jobs.scheduler_of(app), per_job, wt, spec.partition, spec.account),
-                      hours_per_agent=per_agent * wall_h, deadline_hours=deadline, at_deadline="drain",
-                      dead_man_minutes=DEAD_MAN_MINUTES, cap=cap_v, unit=app.charge_unit or jobs.UNIT, rate=rate,
-                      worst_case=worst, basis=basis, binds=BINDS)
+                      hours_per_agent=per_agent * wall_h, deadline_hours=deadline, cap=cap_v,
+                      unit=app.charge_unit or jobs.UNIT, rate=rate, worst_case=worst, basis=basis, binds=BINDS)
+
+
+# ---- consent: the verified token ------------------------------------------------------------------------------------
+
+def _seconds(v: Any) -> float | None:
+    """A claim's epoch seconds, or None when it is not a number."""
+    return float(v) if isinstance(v, int | float) and not isinstance(v, bool) else None
+
+
+def _token_problem(token: Any, *, nonce: str, identity: str, now_identity: str | None, asked: float) -> str | None:
+    """None when this id_token is Globus's and proves the user's fresh yes to these terms; else why not. Everything is
+    read from the VERIFIED claims."""
+    if not token:
+        return "The confirmation found carries no Globus token to verify."
+    try:
+        claims = verify_id_token(str(token))
+    except Exception:  # noqa: BLE001 - any failure to verify is no consent
+        return "The confirmation found does not verify as Globus's (its signature or audience)."
+    if claims.get("nonce") != nonce:
+        return "The confirmation found was signed in for other terms (its nonce)."
+    if claims.get("sub") != identity or claims.get("sub") != now_identity:
+        return "The confirmation found was signed in as another Globus identity than hpc-bridge's login."
+    auth_time, iat, exp = _seconds(claims.get("auth_time")), _seconds(claims.get("iat")), _seconds(claims.get("exp"))
+    if auth_time is None or auth_time < asked - SKEW_S:
+        return "The confirmation found came from a sign-in older than the request (not a fresh login)."
+    if iat is None or iat < asked - SKEW_S or (claims.get("exp") is not None and (exp is None or exp <= iat)):
+        return ("The confirmation found has a token whose times do not fit (issued before the request, or expiring "
+                "before it was issued).")
+    return None
+
+
+def _consent_problem(app: AppCtx, led: Ledger, row: dict[str, Any]) -> str | None:
+    """None when a confirmation of this swarm proves the user's fresh yes to its recorded terms; else why not (the
+    newest confirmation's reason)."""
+    if terms_digest(json.loads(row["terms"])) != row["digest"]:
+        return "The swarm's recorded terms are not the terms the user was shown (their digest)."
+    confirms = led.swarm_confirms(row["id"])
+    if not confirms:
+        return "The user has not confirmed it yet."
+    nonce, asked = confirm_nonce(row["id"], row["digest"]), float(row["requested_at"])
+    now_identity = login_identity(app)
+    problems = [_token_problem(c.get("id_token"), nonce=nonce, identity=row["identity"], now_identity=now_identity,
+                               asked=asked) for c in reversed(confirms)]
+    return None if None in problems else problems[0]
 
 
 # ---- roles ----------------------------------------------------------------------------------------------------------
 
-def _open_here(app: AppCtx) -> dict[str, dict[str, Any]]:
-    """The swarms this process opened and that are still before their deadline."""
-    now = time.time()
-    return {sid: s for sid, s in app.swarms.items() if float(s.get("deadline_at") or 0.0) > now}
+def _held(app: AppCtx) -> dict[str, dict[str, Any]]:
+    """The swarms this process opened that are still open, each read again from the ledger: one closed elsewhere (the
+    user's `hpc-bridge close`) or past its deadline (then closed here) no longer holds roles."""
+    if not app.swarms:
+        return {}
+    led, now, live = batch.ledger_of(app), time.time(), {}
+    for sid in list(app.swarms):
+        row = led.swarm(sid)
+        if row is not None and row["state"] == "open" and float(row.get("deadline_at") or 0.0) <= now:
+            row = led.close_swarm(sid, reason="its deadline passed")
+        if row is None or row["state"] != "open":
+            app.swarms.pop(sid, None)
+        else:
+            live[sid] = row
+    return live
 
 
 def worker_refusal(app: AppCtx, agent: Agent) -> str | None:
     """While a swarm is open in this process, every agent but its coordinator is a worker, refused spend: the notice
     that says so (None: no swarm open, or this agent is a coordinator)."""
-    live = _open_here(app)
-    if not live or any(s["coordinator"] == agent.id for s in live.values()):
+    live = _held(app)
+    if not live or any(r["coordinator"] == agent.id for r in live.values()):
         return None
     sid = next(iter(live))
     return (f"Refused, nothing was started: swarm {sid} is open, and while it is open only its coordinator — the agent "
             "that asked for it — may start spend (a billed block, a job, a batch, a campaign, a handoff, another "
-            "swarm). This call is not the coordinator's: ask the coordinator.")
+            f"swarm). Ask the coordinator. It ends the swarm with cancel(\"{sid}\"); the user can, with "
+            f"`hpc-bridge close {sid}` in their own terminal.")
 
 
-# ---- open_swarm -----------------------------------------------------------------------------------------------------
+# ---- open_swarm, and its close --------------------------------------------------------------------------------------
 
 def confirm_command(swarm_id: str) -> str:
     """The command the USER runs in their own terminal: this server's own console script (the plugin's venv), else
@@ -203,28 +275,34 @@ def _source_tree() -> Path | None:
     return root if (root / "pyproject.toml").is_file() else None
 
 
-def _info(row: dict[str, Any]) -> SwarmInfo:
+def _info(row: dict[str, Any], *, as_requested: bool = False) -> SwarmInfo:
+    """The swarm as an answer shows it; `as_requested`: a swarm whose confirmation does not verify shows as still
+    requested, whatever its row says."""
+    if as_requested:
+        return SwarmInfo(swarm_id=row["id"], state="requested", coordinator=row["coordinator"],
+                         requested_at=float(row["requested_at"]))
     return SwarmInfo(swarm_id=row["id"], state=row["state"], coordinator=row["coordinator"],
                      requested_at=float(row["requested_at"]), opened_at=row.get("opened_at"),
                      deadline_at=row.get("deadline_at"))
 
 
 def _answer(row: dict[str, Any], *, reason: str = "out_of_band", why: str = "") -> SwarmResult:
+    """The open answer for an open (verified) swarm; else the question, the swarm shown as still requested."""
     terms = SwarmTerms.model_validate(json.loads(row["terms"]))
     sid = row["id"]
-    if row["state"] == "open":
+    if row["state"] == "open" and not why:
         return SwarmResult(phase="open", swarm=_info(row), terms=terms, digest=row["digest"], notice=(
             f"Swarm {sid} is open on the terms the user confirmed ({terms.request}; {terms.jobs} job(s); cap "
             f"{terms.cap:g} {terms.unit}; {terms.deadline_hours:g} h). Nothing is submitted yet: this build opens the "
             "swarm's budget only. While it is open only you, its coordinator, may start spend; other agents are "
-            "refused."))
+            f"refused. End it with cancel(\"{sid}\")."))
     cmd = confirm_command(sid)
     tree = _source_tree()
     alt = f" (or, from the plugin's folder: uv run --directory {shlex.quote(str(tree))} hpc-bridge confirm {sid})" \
         if tree is not None else ""
     lead = f"{why} " if why else ""
-    return SwarmResult(phase="needs_confirmation", reason=reason, swarm=_info(row), terms=terms, digest=row["digest"],
-                       confirm_command=cmd, notice=(
+    return SwarmResult(phase="needs_confirmation", reason=reason, swarm=_info(row, as_requested=True), terms=terms,
+                       digest=row["digest"], confirm_command=cmd, notice=(
         f"{lead}Nothing is open or started. Show the user these terms — {terms.request}, {terms.jobs} job(s), worst "
         f"case {terms.worst_case:g} {terms.unit}, cap {terms.cap:g}, deadline {terms.deadline_hours:g} h — and ask "
         f"THEM to run, in their own terminal: {cmd}{alt}. It shows the terms and opens a Globus sign-in in their "
@@ -232,28 +310,31 @@ def _answer(row: dict[str, Any], *, reason: str = "out_of_band", why: str = "") 
         f"\"{sid}\") to collect it."))
 
 
-def _confirmation_problem(app: AppCtx, row: dict[str, Any], confirms: list[dict[str, Any]]) -> str | None:
-    """None when a confirmation row proves the user's fresh yes to these terms — for these terms (digest, and the
-    sign-in's nonce), as hpc-bridge's own login identity (as it was asked and as it is now), signed in after the
-    request; else why the newest one does not. The row may have been written around the command: every field is
-    checked again here."""
-    if not confirms:
-        return "The user has not confirmed it yet."
-    nonce = confirm_nonce(row["id"], row["digest"])
-    now_identity = login_identity(app)
-    problems = []
-    for c in reversed(confirms):
-        if c["digest"] != row["digest"]:
-            problems.append("The confirmation found was for other terms.")
-        elif c.get("nonce") != nonce:
-            problems.append("The confirmation found was signed in for other terms (its nonce).")
-        elif c["identity"] != row["identity"] or c["identity"] != now_identity:
-            problems.append("The confirmation found was signed in as another Globus identity than hpc-bridge's login.")
-        elif c.get("auth_time") is None or float(c["auth_time"]) < int(float(row["requested_at"])):
-            problems.append("The confirmation found came from a sign-in older than the request (not a fresh login).")
-        else:
-            return None
-    return problems[0]
+def _settle(app: AppCtx, led: Ledger, row: dict[str, Any], *, collect: bool) -> SwarmResult:
+    """What a swarm is now, and the answer: past its deadline it is closed; it is open only while a confirmation
+    verifies (checked on every answer that would say open); `collect` (open_swarm(swarm_id=…)) also opens a requested
+    swarm whose confirmation verifies. A plain ask for a requested swarm does not open it."""
+    sid = row["id"]
+    if row["state"] == "open" and float(row.get("deadline_at") or 0.0) <= time.time():
+        row = led.close_swarm(sid, reason="its deadline passed") or row
+    if row["state"] == "closed":
+        app.swarms.pop(sid, None)
+        return SwarmResult(phase="refused", reason="closed", swarm=_info(row), notice=(
+            f"Swarm {sid} is closed ({row.get('close_reason') or 'ended'}): ask for a new one with open_swarm."))
+    if row["state"] == "requested" and not collect:
+        return _answer(row)
+    why = _consent_problem(app, led, row)
+    if why is not None:
+        app.swarms.pop(sid, None)   # a row that says open without a verifiable confirmation is not open
+        no_confirmation = row["state"] == "requested" and not led.swarm_confirms(sid)
+        return _answer(row, reason="out_of_band" if no_confirmation else "confirmation_invalid",
+                       why=why + ("" if no_confirmation else " Ask the user to run the command again (a fresh "
+                                                              "sign-in)."))
+    if row["state"] == "requested":
+        terms = json.loads(row["terms"])
+        row = led.open_swarm(sid, deadline_at=time.time() + float(terms["deadline_hours"]) * 3600.0)
+    app.swarms[sid] = {"coordinator": row["coordinator"], "deadline_at": row.get("deadline_at")}
+    return _answer(row)
 
 
 def open_swarm(app: AppCtx, agent: Agent, *, agents: Any = None, walltime: Any = None, nodes_per_agent: Any = 1,
@@ -265,7 +346,16 @@ def open_swarm(app: AppCtx, agent: Agent, *, agents: Any = None, walltime: Any =
         return SwarmResult(phase="refused", reason="swarm_worker", notice=why)
     led = batch.ledger_of(app)
     if swarm_id is not None:
-        return _collect(app, agent, led, str(swarm_id))
+        sid = str(swarm_id)
+        row = led.swarm(sid) if SWARM_ID.match(sid) else None
+        if row is None:
+            return SwarmResult(phase="refused", reason="unknown_swarm", notice=(
+                f"No swarm {sid!r} in the ledger: ask for one with open_swarm(agents=…, walltime=…)."))
+        if row["coordinator"] != agent.id:
+            return SwarmResult(phase="refused", reason="swarm_worker", notice=(
+                f"Refused: swarm {sid} was asked for by another agent; only its coordinator collects it. Ask the "
+                "coordinator."))
+        return _settle(app, led, row, collect=True)
     if _no_facility_bound(app):
         return SwarmResult(phase="refused", reason="no_facility", notice=(
             "No facility is connected: connect_facility first, then ask for the swarm again. Nothing was recorded."))
@@ -281,45 +371,26 @@ def open_swarm(app: AppCtx, agent: Agent, *, agents: Any = None, walltime: Any =
             "hpc-bridge holds no Globus login to bind the swarm's confirmation to: run authenticate (or "
             "connect_facility, which logs in), then ask for the swarm again. Nothing was recorded."))
     dumped = terms.model_dump(mode="json")
-    digest = terms_digest(dumped)
-    row = led.find_swarm(coordinator=agent.id, digest=digest)
-    if row is None:
-        row = led.add_swarm(f"swm-{secrets.token_hex(6)}", facility=jobs.facility_key(app),
-                            endpoint_id=app.state.endpoint_id, root_id=agent.root, coordinator=agent.id,
-                            identity=identity, terms=dumped, digest=digest, cap=terms.cap, owner=batch.owner_of(app))
-    if row["state"] == "open":
-        _hold(app, row)
-    return _answer(row)
+    row = led.ask_swarm(f"swm-{secrets.token_hex(6)}", facility=jobs.facility_key(app),
+                        endpoint_id=app.state.endpoint_id, root_id=agent.root, coordinator=agent.id,
+                        identity=identity, terms=dumped, digest=terms_digest(dumped), owner=batch.owner_of(app))
+    return _settle(app, led, row, collect=False)
 
 
-def _hold(app: AppCtx, row: dict[str, Any]) -> None:
-    """This process enforces the open swarm's roles until its deadline."""
-    app.swarms[row["id"]] = {"coordinator": row["coordinator"], "deadline_at": row.get("deadline_at")}
-
-
-def _collect(app: AppCtx, agent: Agent, led: Ledger, swarm_id: str) -> SwarmResult:
+def close(app: AppCtx, agent: Agent, swarm_id: str) -> CancelResult:
+    """cancel("swm-…"): the coordinator ends its swarm — its roles lift and its confirmations' tokens are deleted.
+    Phase 2 submitted nothing for it, so nothing else ends. Another agent is refused (the user can close it with
+    `hpc-bridge close`)."""
+    led = batch.ledger_of(app)
     row = led.swarm(swarm_id) if SWARM_ID.match(swarm_id) else None
     if row is None:
-        return SwarmResult(phase="refused", reason="unknown_swarm", notice=(
-            f"No swarm {swarm_id!r} in the ledger: ask for one with open_swarm(agents=…, walltime=…)."))
+        return CancelResult(id=swarm_id, status="refused", notice=f"No swarm {swarm_id!r} in the ledger.")
     if row["coordinator"] != agent.id:
-        return SwarmResult(phase="refused", reason="swarm_worker", notice=(
-            f"Refused: swarm {swarm_id} was asked for by another agent; only its coordinator collects it. Ask the "
-            "coordinator."))
-    if row["state"] == "open":
-        _hold(app, row)
-        return _answer(row)
-    if row["state"] != "requested":
-        return SwarmResult(phase="refused", reason="closed", swarm=_info(row),
-                           notice=f"Swarm {swarm_id} is {row['state']}: ask for a new one with open_swarm.")
-    confirms = led.swarm_confirms(swarm_id)
-    why = _confirmation_problem(app, row, confirms)
-    if why is None:
-        terms = json.loads(row["terms"])
-        row = led.open_swarm(swarm_id, deadline_at=time.time() + float(terms["deadline_hours"]) * 3600.0)
-        _hold(app, row)
-        return _answer(row)
-    if not confirms:
-        return _answer(row, reason="out_of_band", why="The user has not confirmed it yet.")
-    return _answer(row, reason="confirmation_invalid",
-                   why=f"{why} Ask the user to run the command again (a fresh sign-in).")
+        return CancelResult(id=swarm_id, status="refused", notice=(
+            f"Refused: only the coordinator of {swarm_id} (the agent that asked for it) ends it with cancel. The user "
+            f"can, with `hpc-bridge close {swarm_id}` in their own terminal."))
+    led.close_swarm(swarm_id, reason="closed by its coordinator (cancel)")
+    app.swarms.pop(swarm_id, None)
+    return CancelResult(id=swarm_id, status="down", notice=(
+        f"Swarm {swarm_id} is closed: nothing of it was submitted (this build opens a swarm's budget only), and the "
+        "other agents are no longer refused."))

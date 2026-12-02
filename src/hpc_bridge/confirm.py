@@ -3,11 +3,14 @@ D16, D18).
 
 What it is: a command the USER runs in their own terminal. It shows the swarm's terms (the job line, the worst case, the
 cap, the deadline), asks, then opens a fresh Globus sign-in in their browser — `prompt=login`, so their password and
-MFA, which no agent can supply — bound to this swarm and these terms by a nonce. When Globus says the sign-in is the
-same identity hpc-bridge's login holds, made after the swarm was asked for, for these terms, it writes a confirmation to
-the ledger; the coordinator's next `open_swarm(swarm_id=…)` finds it and the swarm opens. No token is kept: the ledger
-gets the identity, the sign-in time, the nonce, the token's own times and the terms' digest. The command prints which of
-the claims Globus sent (never the token), so a check of the flow can see them.
+MFA, which no agent can supply — bound to this swarm and these terms by a nonce; the sign-in page names the job line,
+cap and deadline. When Globus says the sign-in is the same identity hpc-bridge's login holds, made after the swarm was
+asked for (Globus's clock may differ from this machine's by up to `swarm.SKEW_S`), for these terms, it writes a
+confirmation to the ledger with the Globus-signed id_token, which the server verifies every time it takes the swarm to
+be open; the token is deleted when the swarm closes. The coordinator's next `open_swarm(swarm_id=…)` opens the swarm.
+The command prints which claims Globus sent (never the token), so a check of the flow can see them.
+
+`hpc-bridge close <swarm_id>`: the user ends a swarm (its coordinator gone, or one opened by mistake).
 
 From the plugin: the `confirm_command` open_swarm answers (the plugin venv's own `hpc-bridge`), or
 `uv run --directory <plugin folder> hpc-bridge confirm <swarm_id>`.
@@ -43,7 +46,8 @@ class SignedIn:
 @dataclass
 class ConfirmResult:
     """`ok`: the confirmation was written. `reason` (when not): stale_sign_in | other_identity | other_terms |
-    terms_changed | not_requested | declined | unknown_swarm | unverified. `text`: what the command said."""
+    terms_changed | not_requested | declined | unknown_swarm | unverified | sign_in_failed. `text`: what the command
+    said."""
 
     ok: bool
     reason: str | None
@@ -91,10 +95,27 @@ def _terms_text(sid: str, row: dict[str, Any], terms: dict[str, Any]) -> str:
         f"({'a job per agent' if terms['job_per_agent'] else 'one job they share'}); "
         f"{terms['hours_per_agent']:g} node-hours per agent",
         f"  worst case: {terms['worst_case']:g} {terms['unit']} ({terms['basis']}); cap {terms['cap']:g}",
-        f"  deadline: {terms['deadline_hours']:g} h from the open, then {terms['at_deadline']}",
+        f"  deadline: {terms['deadline_hours']:g} h from the open",
         f"  {terms['binds']}",
         f"  terms digest: {row['digest'][:12]}…",
     ])
+
+
+# Globus Auth shows `session_message` on its sign-in page. Neither the SDK nor its docs (as installed) state a length
+# limit; it rides in the authorize URL's query, so it is kept to this many characters — the scheduler line shortened
+# first, the swarm id, cap, deadline and digest always whole.
+SESSION_MESSAGE_MAX = 255
+
+
+def sign_in_message(swarm_id: str, digest: str, terms: dict[str, Any]) -> str:
+    """What the browser's sign-in page says: the swarm, its job line, cap, deadline and the terms' digest."""
+    tail = f"; cap {terms['cap']:g} {terms['unit']}; deadline {terms['deadline_hours']:g} h; terms {digest[:12]}"
+    head = f"hpc-bridge: confirm swarm {swarm_id}: {terms['jobs']} × "
+    room = SESSION_MESSAGE_MAX - len(head) - len(tail)
+    line = str(terms["request"])
+    if len(line) > room:
+        line = line[: max(room - 1, 0)] + "…"
+    return head + line + tail
 
 
 def confirm(swarm_id: str, *, sign_in: Callable[..., SignedIn], ask: Callable[[str], str],
@@ -129,8 +150,17 @@ def confirm(swarm_id: str, *, sign_in: Callable[..., SignedIn], ask: Callable[[s
         if answer.strip().lower() not in ("yes", "y"):
             return done(False, "declined", digest, "Not confirmed: nothing was written.")
         nonce = swarm.confirm_nonce(swarm_id, digest)
-        got = sign_in(nonce=nonce, identity=row["identity"],
-                      message=f"hpc-bridge: confirm swarm {swarm_id} (terms {digest[:12]})")
+        try:
+            got = sign_in(nonce=nonce, identity=row["identity"], message=sign_in_message(swarm_id, digest, terms))
+        except (Exception, KeyboardInterrupt) as exc:  # noqa: BLE001 - a bad code, Ctrl-C, no input: said, no traceback
+            if isinstance(exc, KeyboardInterrupt):
+                why = "cancelled"
+            elif isinstance(exc, EOFError):
+                why = "no input"
+            else:
+                why = f"{type(exc).__name__}: {' '.join(str(exc).split())}"[:160]
+            return done(False, "sign_in_failed", digest, f"The Globus sign-in did not complete ({why}): nothing was "
+                        "confirmed. Run the command again to retry.")
         try:
             claims = swarm.verify_id_token(got.id_token)
         except Exception as exc:  # noqa: BLE001 - any failure to verify is no confirmation
@@ -149,15 +179,17 @@ def confirm(swarm_id: str, *, sign_in: Callable[..., SignedIn], ask: Callable[[s
         if sub != row["identity"]:
             return done(False, "other_identity", digest, "Not confirmed: that sign-in is another Globus identity than "
                         "the one hpc-bridge's login holds. Run the command again and sign in as that identity.")
-        if auth_time is None or float(auth_time) < int(float(row["requested_at"])):
+        if auth_time is None or float(auth_time) < float(row["requested_at"]) - swarm.SKEW_S:
             return done(False, "stale_sign_in", digest, "Not confirmed: Globus did not report a sign-in made after the "
-                        "swarm was asked for (a session reused, or no auth_time). Run the command again.")
+                        f"swarm was asked for (a session reused, or no auth_time; Globus's clock may differ from this "
+                        f"machine's by up to {swarm.SKEW_S / 60:g} minutes). Run the command again.")
         if claims.get("nonce") != nonce:
             return done(False, "other_terms", digest, "Not confirmed: that sign-in was not made for these terms (its "
                         "nonce). Run the command again.")
         try:
             led.add_swarm_confirm(swarm_id, digest=digest, identity=str(sub), auth_time=float(auth_time),
-                                  nonce=str(claims["nonce"]), iat=claims.get("iat"), exp=claims.get("exp"))
+                                  nonce=str(claims["nonce"]), iat=claims.get("iat"), exp=claims.get("exp"),
+                                  id_token=got.id_token)
         except SwarmTermsChanged as exc:
             return done(False, "terms_changed", digest, f"Not confirmed: {exc}. Ask the agent to show you the new "
                         "terms.")
@@ -167,18 +199,54 @@ def confirm(swarm_id: str, *, sign_in: Callable[..., SignedIn], ask: Callable[[s
         led.close()
 
 
-def main(argv: list[str] | None = None) -> int:
-    """`hpc-bridge confirm <swarm_id> [--state-dir DIR]`: 0 once confirmed, 1 when not, 2 on a usage error."""
-    p = argparse.ArgumentParser(prog="hpc-bridge confirm", description="Confirm a swarm hpc-bridge asked for, with a "
-                                "fresh Globus sign-in in your browser.")
+def close(swarm_id: str, *, state_dir: str | Path | None = None, say: Callable[[str], None] = print) -> bool:
+    """`hpc-bridge close <swarm_id>`: the user ends a swarm (its coordinator gone, or a swarm opened by mistake): it is
+    closed, its confirmations' tokens deleted, and every server's roles for it lift. Phase 2 submitted nothing for it.
+    True when it is closed (or already was)."""
+    led = Ledger.open(state_dir)
+    try:
+        row = led.swarm(swarm_id)
+        if row is None:
+            say(f"No swarm {swarm_id!r} in {led.path}: check the id (and --state-dir).")
+            return False
+        if row["state"] == "closed":
+            say(f"Swarm {swarm_id} was already closed ({row.get('close_reason') or 'ended'}).")
+            return True
+        led.close_swarm(swarm_id, reason="closed by the user (hpc-bridge close)")
+        say(f"Closed swarm {swarm_id}: nothing of it was submitted, and its other agents are no longer refused.")
+        return True
+    finally:
+        led.close()
+
+
+def _args(prog: str, what: str, argv: list[str] | None) -> argparse.Namespace | None:
+    p = argparse.ArgumentParser(prog=prog, description=what)
     p.add_argument("swarm_id", help="the swm-… id the agent showed you")
     p.add_argument("--state-dir", default=None, help="hpc-bridge's state directory (its HPC_BRIDGE_STATE_DIR)")
     args = p.parse_args(argv)
     if not swarm.SWARM_ID.match(args.swarm_id):
         print(f"{args.swarm_id!r} is not a swarm id (swm- and 12 hex digits)", file=sys.stderr)
+        return None
+    return args
+
+
+def main(argv: list[str] | None = None) -> int:
+    """`hpc-bridge confirm <swarm_id> [--state-dir DIR]`: 0 once confirmed, 1 when not, 2 on a usage error."""
+    args = _args("hpc-bridge confirm", "Confirm a swarm hpc-bridge asked for, with a fresh Globus sign-in in your "
+                 "browser.", argv)
+    if args is None:
         return 2
     res = confirm(args.swarm_id, sign_in=sign_in, ask=input, state_dir=args.state_dir)
     return 0 if res.ok else 1
+
+
+def close_main(argv: list[str] | None = None) -> int:
+    """`hpc-bridge close <swarm_id> [--state-dir DIR]`: 0 once closed, 1 when not, 2 on a usage error."""
+    args = _args("hpc-bridge close", "End a swarm hpc-bridge opened (nothing of it is submitted in this version).",
+                 argv)
+    if args is None:
+        return 2
+    return 0 if close(args.swarm_id, state_dir=args.state_dir) else 1
 
 
 if __name__ == "__main__":

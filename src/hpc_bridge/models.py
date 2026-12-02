@@ -443,7 +443,7 @@ class ShellOutcome(BaseModel):
     # confirm_spend is a spend only its coordinator may start).
     phase: Literal["complete", "cold_start", "failed", "needs_confirmation", "needs_account", "running", "env_building",
                    "refused"]
-    reason: str | None = None
+    reason: str | None = Field(default=None, exclude_if=lambda v: v is None)   # omitted unless refused
     exit_code: int | None = None
     stdout: str = ""
     stderr_snippet: str = ""
@@ -573,7 +573,7 @@ class EndpointStatus(BaseModel):
     # billed block is a spend only its coordinator may start).
     status: Literal["up", "provisioning", "down", "needs_confirmation", "needs_account", "draining", "tearing_down",
                     "refused"]
-    reason: str | None = None
+    reason: str | None = Field(default=None, exclude_if=lambda v: v is None)   # omitted unless refused
     block_state: Literal["warm", "cold", "provisioning"]
     endpoint_id: str | None = None
     session_spend: NodeHours = 0.0
@@ -1119,8 +1119,6 @@ class SwarmTerms(BaseModel):
     request: str
     hours_per_agent: float
     deadline_hours: float
-    at_deadline: str = "drain"
-    dead_man_minutes: int = 60
     cap: float
     unit: str = "billing units"
     rate: float
@@ -1149,7 +1147,7 @@ class SwarmResult(BaseModel):
     refused (`reason`: swarm_worker, invalid, no_facility, no_login, unknown_swarm). `notice` says what to do next."""
 
     phase: Literal["needs_confirmation", "open", "refused"]
-    reason: str | None = None
+    reason: str | None = Field(default=None, exclude_if=lambda v: v is None)
     swarm: SwarmInfo | None = None
     terms: SwarmTerms | None = None
     digest: str | None = None

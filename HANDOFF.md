@@ -29,17 +29,21 @@ only after the USER runs `hpc-bridge confirm swm-…` in their own terminal, a f
 relayed `confirm_spend` opens nothing. While a swarm is open, only the agent that asked may start spend. Nothing is
 submitted yet: phase 3 builds the swarm's jobs, nodes and counterparts. Vault: modules `agents`, `swarm`, `confirm`;
 `Planned/Agent swarms.md` §13 "Phase 2, as built".
-- Tests: `tests/test_swarm_phase2.py` (stage A's strict xfails, green), the scripted cell `swarm_open_out_of_band`
-  (excluded from the sweep: running it live needs an operator that sends `_meta` and has an out-of-band user — phase 4)
-  and its hermetic tests, the real tools in-process included.
+- **Consent:** the Globus-signed id_token from the user's sign-in is kept with the confirmation for the swarm's life
+  and deleted when it closes. Its signature, audience and claims are verified every time the swarm is taken to be open,
+  and the terms are hashed again; a state flipped or terms edited in the ledger open nothing. These are guard rails
+  against relayed or forged consent, not a boundary against an agent holding the user's shell (D13).
+- **Ending a swarm:** at its deadline; by its coordinator's `cancel("swm-…")`; by the user's `hpc-bridge close swm-…`.
+- **Budget envelopes are per agent too:** another agent's job, campaign or campaign rows need its own yes.
+- Tests: `tests/test_swarm_phase2.py` (stage A's strict xfails, green), `tests/test_swarm_phase2_r1.py` (fix round 1),
+  the scripted cell `swarm_open_out_of_band` (excluded from the sweep: running it live needs an operator that sends
+  `_meta` and has an out-of-band user — phase 4) and its hermetic tests, the real tools in-process included.
 - **Next, free:** a live check of the confirm flow with the user (a test swarm; nothing is submitted). The command prints
   which id_token claims arrived — is `auth_time` present, is the nonce echoed — and fails closed without them.
 - **Open (phase 3):**
   - The coordinator's own spend paths keep their in-chat floors while a swarm is open (§7 proposed out-of-band for all).
   - Roles last for this process only.
-  - There is no close or stop question for a swarm.
-  - No id_token is stored, so a row forged directly into the ledger with every field right passes the server's re-check
-    (D13: guard rails, not security).
+  - The per-agent reservation (against the worst case) and a stop question for a swarm that can bill.
 
 ## Batch phase 3a: campaign pools on SSH endpoints (2026-12-01, branch `feat/batch-phase3a`) — BUILT, five live cells passed (side fake cluster)
 

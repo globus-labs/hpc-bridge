@@ -12,6 +12,7 @@ Code's subagents sharing one server, say) is one implicit agent: an explicit arg
 from __future__ import annotations
 
 import hashlib
+import re
 from dataclasses import dataclass
 from typing import Any
 
@@ -19,6 +20,7 @@ from typing import Any
 AGENT_META_KEYS: tuple[str, ...] = ("antigravity.google/conversation_id",)
 SWARM_META_KEYS: tuple[str, ...] = ("antigravity.google/root_conversation_id",)
 _MAX_SESSION = 64   # session_shell's limit on a session id
+NAMED_SESSION = re.compile(r"^ag-[0-9a-f]{10}-")   # a named agent's own session (Agent.session)
 
 
 @dataclass(frozen=True)
@@ -43,6 +45,11 @@ class Agent:
         if len(own) > _MAX_SESSION:   # a long session id: still its own, still a valid one
             own = f"ag-{tag}-h{hashlib.sha256(session_id.encode()).hexdigest()[:24]}"
         return own
+
+    def foreign(self, session_id: str) -> bool:
+        """Is `session_id` a named agent's own session, which this call must not reach? Only the implicit agent's ids
+        are taken as given; a named agent's ids are always prefixed with its own tag, so they never reach another's."""
+        return self.implicit and bool(NAMED_SESSION.match(session_id))
 
 
 IMPLICIT = Agent()

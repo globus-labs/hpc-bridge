@@ -831,14 +831,15 @@ def _limit_refusal(led: Any, e: dict[str, Any] | None, req: EnvelopeRequest, spe
 
 
 async def open_campaign(app: AppCtx, *, pool: Any = None, envelope: Any = None, confirm_spend: bool = False,
-                        campaign_id: str | None = None) -> CampaignResult:
+                        campaign_id: str | None = None, agent_id: str = "") -> CampaignResult:
     """open_campaign (see the tool). The first call states the terms and opens nothing; the user's yes
     (confirm_spend=True) opens the envelope with the campaign, or — inside this session's open envelope — the campaign
-    alone; a campaign that fits that envelope opens on its first call (the envelope is the approval, as for a job)."""
+    alone; a campaign that fits that envelope opens on its first call (the envelope is the approval, as for a job) —
+    when the envelope's yes covers this agent (`agent_id`, swarm phase 2; another agent's needs its own yes)."""
     if _no_facility_bound(app):
         return _refused("no_facility", "No facility is connected: connect_facility first. Nothing was opened.")
     if campaign_id is not None:
-        return await _resume(app, campaign_id, confirm_spend=confirm_spend)
+        return await _resume(app, campaign_id, confirm_spend=confirm_spend, agent_id=agent_id)
     if not _has_login_shape(app):
         return _refused("mep", "This is a facility multi-user endpoint: campaigns there (drain-only, shaped by what "
                                "the facility's template renders) are not built yet. run_batch runs many rows on the "
@@ -879,7 +880,13 @@ async def open_campaign(app: AppCtx, *, pool: Any = None, envelope: Any = None, 
     account = spec.account or warmth._seed_uec(app, "compute", session_size=False).get("account") or None
     mine, orphan = jobs.find_envelope(app, account)
     if mine is None and orphan is not None:
-        return await _offer_again(app, orphan, spec, req, confirm_spend=confirm_spend)
+        return await _offer_again(app, orphan, spec, req, confirm_spend=confirm_spend, agent_id=agent_id)
+    if mine is not None and not jobs.covers(mine, agent_id):
+        if not confirm_spend:
+            return CampaignResult(phase="needs_confirmation", reason="envelope_other_agent",
+                                  envelope=jobs.envelope_info(app, mine),
+                                  notice=jobs.another_agents_envelope(mine, "campaigns"))
+        jobs.add_agent(app, mine, agent_id)
     deadline = float(mine["deadline"]) if mine is not None else None
     key = _key(app, spec)
     prop = app.campaign_proposals.get(key)
@@ -975,11 +982,12 @@ async def open_campaign(app: AppCtx, *, pool: Any = None, envelope: Any = None, 
         return _refused("envelope_ceiling", jobs._ceiling_refusal(exc.ceiling, exc.open_caps, cap).notice or "")
     e = led.envelope(env_id)
     assert e is not None
-    return await _open_in(app, e, plan, proposal=None, local=local)
+    jobs.add_agent(app, e, agent_id, only=True)   # the yes that opened it: its agent's
+    return await _open_in(app, led.envelope(env_id) or e, plan, proposal=None, local=local)
 
 
 async def _offer_again(app: AppCtx, e: dict[str, Any], spec: PoolSpec, req: EnvelopeRequest, *,
-                       confirm_spend: bool) -> CampaignResult:
+                       confirm_spend: bool, agent_id: str = "") -> CampaignResult:
     """An envelope another session approved (its server is gone): offered again, naming what remains; the yes makes it
     this session's, and the campaign opens in it."""
     led = _led(app)
@@ -998,6 +1006,7 @@ async def _offer_again(app: AppCtx, e: dict[str, Any], spec: PoolSpec, req: Enve
                                   "open_campaign again with confirm_spend=True. Nothing was opened."))
     led.rebind_envelope(e["id"], session=app.session_token, owner=batch.owner_of(app),
                         cap=float(req.cap) if req.cap is not None else None)
+    jobs.add_agent(app, e, agent_id, only=True)   # the yes that rebound it: its agent's
     return await _open_in(app, led.envelope(e["id"]) or e, plan, proposal=None)
 
 
@@ -1073,7 +1082,7 @@ async def _open_in(app: AppCtx, e: dict[str, Any], plan: _Plan, *, proposal: Any
         f"it with cancel('{cid}', 'drain') or cancel('{cid}', 'abort')."))
 
 
-async def _resume(app: AppCtx, cid: str, *, confirm_spend: bool) -> CampaignResult:
+async def _resume(app: AppCtx, cid: str, *, confirm_spend: bool, agent_id: str = "") -> CampaignResult:
     """open_campaign(campaign_id=…): a paused campaign — a drain, a restart, another session — resumes only on the
     user's yes; the same pool, the same config, the same user endpoint."""
     if not isinstance(cid, str) or not CAMP_ID.match(cid):
@@ -1119,6 +1128,9 @@ async def _resume(app: AppCtx, cid: str, *, confirm_spend: bool) -> CampaignResu
     e = led.envelope(camp.get("envelope_id") or "")
     if e is not None and e.get("approved_by") != app.session_token:
         led.rebind_envelope(e["id"], session=app.session_token, owner=batch.owner_of(app))
+        jobs.add_agent(app, e, agent_id, only=True)   # the yes that rebound it: its agent's
+    elif e is not None:
+        jobs.add_agent(app, e, agent_id)              # this agent's own yes to the envelope it resumes under
     own = batch.owner_of(app)
     led.update_campaign(cid, session=app.session_token, owner_host=own.host, owner_pid=own.pid,
                         owner_start=own.started, heartbeat=_now())
@@ -1523,9 +1535,11 @@ async def _loop(app: AppCtx, cid: str) -> None:
 # ---- run_batch into a campaign ---------------------------------------------------------------------------------------
 
 async def run_into(app: AppCtx, cid: str, *, command: Any, rows: Any, task_walltime_s: Any, results_dir: str | None,
-                   session_id: str, idempotent: bool, env: Any, sized: bool) -> BatchStatus:
+                   session_id: str, idempotent: bool, env: Any, sized: bool, agent_id: str = "",
+                   confirm_spend: bool = False) -> BatchStatus:
     """run_batch(…, campaign_id=…): the rows go to the campaign's own pool — never the session's block — with no spend
-    question (the campaign's envelope is the approval); refused while the campaign admits nothing."""
+    question (the campaign's envelope is the approval) when that envelope's yes covers this agent (`agent_id`, swarm
+    phase 2: another agent's rows need its own yes, confirm_spend=True); refused while the campaign admits nothing."""
     if not isinstance(cid, str) or not CAMP_ID.match(cid):
         return batch._refused(f"{cid!r} is no campaign id (camp-<12 hex>)")
     led = _led(app)
@@ -1558,6 +1572,12 @@ async def run_into(app: AppCtx, cid: str, *, command: Any, rows: Any, task_wallt
             f"{cid} admits nothing now ({why}): resume it only on the user's yes — "
             f"open_campaign(campaign_id='{cid}', confirm_spend=True) — then send the rows again. Nothing was "
             "recorded."))
+    e = led.envelope(camp.get("envelope_id") or "")
+    if e is not None and not jobs.covers(e, agent_id):
+        if not confirm_spend:
+            return BatchStatus(phase="needs_confirmation", reason="envelope_other_agent", tasks=len(rows),
+                               notice=jobs.another_agents_envelope(e, "rows"))
+        jobs.add_agent(app, e, agent_id)
     env_rec, env_said, env_refusal = await batch._batch_env(app, env)
     if env_refusal is not None:
         return env_refusal

@@ -1382,6 +1382,15 @@ def _agent_not_covered(app: AppCtx, shape: str, agent: Agent) -> ShapeRuntime | 
     return None if covered else rt
 
 
+_FOREIGN_SESSION = ("That session_id is another agent's own session (ag-…): a call that names no agent cannot reach "
+                    "it. Use another session_id. Nothing was run.")
+
+
+def _foreign_session_outcome(app: AppCtx, shape: str) -> ShellOutcome:
+    return ShellOutcome(phase="failed", block_state=_block_word(app, shape), session_spend=_total_session_spend(app),
+                        notice=_FOREIGN_SESSION)
+
+
 _ANOTHER_AGENTS_YES = ("This block's spend was confirmed by another agent's yes, which covers that agent's calls only. "
                        "Nothing was started or run for this call: ask your user, then call ensure_endpoint_up with "
                        "confirm_spend=True. ")
@@ -2911,6 +2920,8 @@ async def run_shell(
         app, agent = ctx.request_context.lifespan_context, resolve_agent(ctx)
         if confirm_spend and (why := swarm.worker_refusal(app, agent)) is not None:
             return _refused_shell(app, shape, why)   # a hand submit's yes: the open swarm's coordinator's alone
+        if agent.foreign(session_id):
+            return _foreign_session_outcome(app, shape)
         return dispatch.for_agent(await _heartbeat(ctx, _run_shell(
             app, command, _agent_session(agent, session_id), shape, agent_call=True, confirm_spend=confirm_spend,
             agent=agent), "run_shell"))  # cut only here: _run_shell's own callers read it whole
@@ -2945,6 +2956,8 @@ async def reset_session(
     waiting past the sync-wait (queued behind other work on the block) comes back phase="running" with a task_id."""
     try:
         agent = resolve_agent(ctx)
+        if agent.foreign(session_id):
+            return _foreign_session_outcome(ctx.request_context.lifespan_context, shape)
         return dispatch.for_agent(await _heartbeat(ctx, _reset_session(
             ctx.request_context.lifespan_context, _agent_session(agent, session_id), shape, agent_call=True,
             agent=agent), "reset_session"))
@@ -3024,7 +3037,7 @@ async def _run_batch(
                                 task_walltime_s=task_walltime_s, results_dir=results_dir, session_id=session_id,
                                 shape=shape, idempotent=idempotent, confirm_spend=confirm_spend, batch_id=batch_id,
                                 cores=cores, memory_gb=memory_gb, gpus=gpus, concurrency=concurrency, pin=pin,
-                                pilot=pilot, env=env, campaign_id=campaign_id)
+                                pilot=pilot, env=env, campaign_id=campaign_id, agent_id=agent.id)
     _say_env(app, out)
     envs.mark_said(app, out.notice)   # the install warning: said once, by the answer that carries it (R2-S10)
     return out
@@ -3042,7 +3055,10 @@ async def _status(app: AppCtx, id: str | None = None, detail: str = "summary", o
     return await batch.status(app, id, detail=detail, offset=offset, limit=limit, wait_s=wait_s)
 
 
-async def _cancel(app: AppCtx, id: str, mode: str = "drain") -> CancelResult:  # noqa: A002 - the tool's own name
+async def _cancel(app: AppCtx, id: str, mode: str = "drain", *,  # noqa: A002 - the tool's own name
+                  agent: Agent = IMPLICIT) -> CancelResult:
+    if isinstance(id, str) and id.startswith("swm-"):   # swarm phase 2: its coordinator ends it
+        return swarm.close(app, agent, id)
     if isinstance(id, str) and id.startswith(("job-", "env-")):
         return await jobmode.cancel(app, id, mode)
     if isinstance(id, str) and id.startswith("camp-"):   # batch phase 3a: a campaign
@@ -3055,7 +3071,7 @@ async def _submit_job(
     partition: str | None = None, nodes: int | None = None, cores: int | None = None, memory_gb: float | None = None,
     gpus: int | None = None, whole_node: bool | None = None, walltime: str | None = None, array: str | None = None,
     depends_on: list[str] | None = None, adopt: str | None = None, envelope: dict | None = None,
-    confirm_spend: bool = False, exclude_jobs: list[str] | None = None, env: Any = None,
+    confirm_spend: bool = False, exclude_jobs: list[str] | None = None, env: Any = None, *, agent: Agent = IMPLICIT,
 ) -> JobStatus:
     if _no_facility_bound(app):
         return JobStatus(phase="refused", reason="no facility connected", notice=_no_facility_notice(app))
@@ -3069,7 +3085,7 @@ async def _submit_job(
         app, command=command, session_id=session_id, account=account, partition=partition, nodes=nodes, cores=cores,
         memory_gb=memory_gb, gpus=gpus, whole_node=whole_node, walltime=walltime, array=array,
         depends_on=depends_on, adopt=adopt, envelope=envelope, confirm_spend=confirm_spend,
-        exclude_jobs=exclude_jobs, env=env)
+        exclude_jobs=exclude_jobs, env=env, agent_id=agent.id)
     _say_env(app, out)
     envs.mark_said(app, out.notice)   # the install warning: said once, by the answer that carries it (R2-S10)
     return out
@@ -3137,6 +3153,8 @@ async def run_batch(
         app, agent = ctx.request_context.lifespan_context, resolve_agent(ctx)
         if (why := swarm.worker_refusal(app, agent)) is not None:
             return BatchStatus(phase="refused", reason="swarm_worker", notice=why)
+        if agent.foreign(session_id):
+            return BatchStatus(phase="refused", reason="session_of_another_agent", notice=_FOREIGN_SESSION)
         return await _heartbeat(ctx, _run_batch(
             app, command, rows, task_walltime_s, results_dir, _agent_session(agent, session_id), shape,
             idempotent, confirm_spend, batch_id, cores, memory_gb, gpus, concurrency, pin, pilot, env, campaign_id,
@@ -3178,10 +3196,13 @@ async def submit_job(
         app, agent = ctx.request_context.lifespan_context, resolve_agent(ctx)
         if (why := swarm.worker_refusal(app, agent)) is not None:
             return JobStatus(phase="refused", reason="swarm_worker", notice=why)
+        if agent.foreign(session_id):
+            return JobStatus(phase="refused", reason="session_of_another_agent", notice=_FOREIGN_SESSION)
         return await _heartbeat(ctx, _submit_job(
             app, command, _agent_session(agent, session_id), account, partition, nodes, cores, memory_gb,
             gpus, whole_node, walltime, array, depends_on, adopt,
-            envelope.model_dump() if envelope is not None else None, confirm_spend, exclude_jobs, env), "submit_job")
+            envelope.model_dump() if envelope is not None else None, confirm_spend, exclude_jobs, env, agent=agent),
+            "submit_job")
     except Exception as exc:  # noqa: BLE001 - never crash the tool; return a structured refusal
         return JobStatus(phase="refused", reason=f"{type(exc).__name__}: {exc}"[:200],
                          notice=f"submit_job failed: {type(exc).__name__}: {exc}"[:400])
@@ -3223,9 +3244,10 @@ async def cancel_tool(ctx: Context, id: str, mode: str = "drain") -> CancelResul
     `camp-…` id (open_campaign): drain admits nothing more and lets what is out finish ("down" once nothing is out and
     the scheduler lists nothing of its pool); abort retires its config, drops its backlog and ends ITS pool — its user
     endpoint and its blocks only, never another campaign's, a job's or the session's block ("down" once nothing of it
-    is listed or running)."""
+    is listed or running). A `swm-…` id (open_swarm): its coordinator ends the swarm."""
     try:
-        return await _heartbeat(ctx, _cancel(ctx.request_context.lifespan_context, id, mode), "cancel")
+        return await _heartbeat(ctx, _cancel(ctx.request_context.lifespan_context, id, mode,
+                                             agent=resolve_agent(ctx)), "cancel")
     except Exception as exc:  # noqa: BLE001
         return CancelResult(id=str(id), status="refused", notice=f"cancel failed: {type(exc).__name__}: {exc}")
 
@@ -3295,11 +3317,11 @@ async def export_handoff(ctx: Context, user_endpoint_config: dict[str, Any], exp
 # ---- batch phase 3a: open_campaign, campaign pools on an endpoint hpc-bridge stood up (hpc_bridge.pool; §7, §10) ---
 
 async def _open_campaign(app: AppCtx, pool: Any = None, envelope: Any = None, confirm_spend: bool = False,
-                         campaign_id: str | None = None) -> CampaignResult:
+                         campaign_id: str | None = None, *, agent: Agent = IMPLICIT) -> CampaignResult:
     if app.state.endpoint_id is not None and _has_login_shape(app):   # an earlier server's blocks: read before
         await earlier.refresh(app, app.state.endpoint_id, _login_runner(app))
     out = await poolmode.open_campaign(app, pool=pool, envelope=envelope, confirm_spend=confirm_spend,
-                                      campaign_id=campaign_id)
+                                      campaign_id=campaign_id, agent_id=agent.id)
     if out.phase == "needs_confirmation" and (beside := earlier.handoff_note(app)):
         out.notice = beside + (out.notice or "")
     return out
@@ -3333,13 +3355,13 @@ async def open_campaign(ctx: Context, pool: CampaignPool | None = None, envelope
     resumes only on the user's yes: open_campaign(campaign_id=…, confirm_spend=True). An endpoint configured before
     pools is refused (stale_template): teardown_endpoint, then connect_facility, to configure it again."""
     try:
-        app = ctx.request_context.lifespan_context
-        if (why := swarm.worker_refusal(app, resolve_agent(ctx))) is not None:
+        app, agent = ctx.request_context.lifespan_context, resolve_agent(ctx)
+        if (why := swarm.worker_refusal(app, agent)) is not None:
             return CampaignResult(phase="refused", reason="swarm_worker", notice=why)
         return await _heartbeat(ctx, _open_campaign(
             app, pool.model_dump(exclude_none=True) if pool is not None else None,
-            envelope.model_dump(exclude_none=True) if envelope is not None else None, confirm_spend, campaign_id),
-            "open_campaign")
+            envelope.model_dump(exclude_none=True) if envelope is not None else None, confirm_spend, campaign_id,
+            agent=agent), "open_campaign")
     except Exception as exc:  # noqa: BLE001 - never crash the tool; return a structured refusal
         return CampaignResult(phase="refused", reason=f"{type(exc).__name__}"[:80],
                               notice=f"open_campaign failed: {type(exc).__name__}: {exc}"[:400])
@@ -3353,22 +3375,15 @@ async def open_swarm(ctx: Context, agents: int | None = None, walltime: str | No
                      cap: float | None = None, deadline_hours: float | None = None,
                      swarm_id: str | None = None) -> SwarmResult:
     """Ask for a swarm: several agents of this harness, each holding its own nodes, under one budget that the user
-    confirms themselves — in their own terminal, with a fresh Globus sign-in — never through this chat.
+    confirms in their own terminal (a fresh Globus sign-in), never through this chat.
 
-    `agents` (how many agents may hold nodes at once) and `walltime` (each job's, HH:MM:SS) are required.
-    `nodes_per_agent` (default 1). `job_per_agent`: False (default) — ONE job of agents × nodes_per_agent nodes the
-    agents share; True — one job of nodes_per_agent nodes per agent. `queue` and `account` default to the facility's
-    and the session's. `cap` (the facility's unit; default: the worst case) and `deadline_hours` (from the open;
-    default the walltime, at most 168).
+    `agents` and `walltime` (HH:MM:SS) are required. `job_per_agent` False: one job of agents × nodes_per_agent nodes
+    they share; True: a job per agent. `queue`, `account`, `cap` and `deadline_hours` (at most 168) have defaults.
 
-    The answer is phase="needs_confirmation" with `terms` — the job as the scheduler would get it (`request`), the
-    worst case, the cap, the deadline — their `digest`, and `confirm_command`: show the terms, and ask the USER to run
-    that command (`hpc-bridge confirm swm-…`) in their own terminal. A yes in this chat opens nothing (there is no
-    confirm_spend here). Then call open_swarm(swarm_id="swm-…") to collect it: phase="open" once the user confirmed.
-    Asking again with the same terms is the same swarm. Nothing is submitted yet: an open swarm's budget is what later
-    starts its jobs. While a swarm is open, only you (the agent that asked: its coordinator) may start spend — every
-    other agent's ensure_endpoint_up(shape="compute"), submit_job, run_batch, open_campaign, export_handoff and
-    open_swarm are refused (reason swarm_worker); their free calls run."""
+    The answer is phase="needs_confirmation" with `terms` (the scheduler `request`, worst case, cap, deadline) and
+    `confirm_command`: show the terms and ask the USER to run that command (`hpc-bridge confirm swm-…`). Then call
+    open_swarm(swarm_id="swm-…"): phase="open" once they confirmed. Nothing is submitted yet. While it is open only you
+    may start spend; other agents are refused (swarm_worker). End it with cancel("swm-…")."""
     try:
         return swarm.open_swarm(ctx.request_context.lifespan_context, resolve_agent(ctx), agents=agents,
                                 walltime=walltime, nodes_per_agent=nodes_per_agent, job_per_agent=job_per_agent,
@@ -3380,10 +3395,10 @@ async def open_swarm(ctx: Context, agents: int | None = None, walltime: str | No
 
 
 def main() -> None:
-    """The console script `hpc-bridge`: the MCP server; `hpc-bridge confirm <swarm_id>` is the user's own yes to a
-    swarm (hpc_bridge.confirm), run in their terminal."""
-    if sys.argv[1:2] == ["confirm"]:
+    """The console script `hpc-bridge`: the MCP server; `hpc-bridge confirm <swarm_id>` (the user's own yes to a swarm)
+    and `hpc-bridge close <swarm_id>` (the user ends one) run in the user's terminal (hpc_bridge.confirm)."""
+    if sys.argv[1:2] in (["confirm"], ["close"]):
         from . import confirm
 
-        sys.exit(confirm.main(sys.argv[2:]))
+        sys.exit((confirm.main if sys.argv[1] == "confirm" else confirm.close_main)(sys.argv[2:]))
     mcp.run()
