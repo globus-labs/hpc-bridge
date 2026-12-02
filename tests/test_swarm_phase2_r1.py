@@ -54,13 +54,11 @@ def _refused_role(out) -> bool:
 async def test_a_swarm_past_its_deadline_is_closed_and_the_same_terms_can_be_asked_again(tmp_path, monkeypatch):
     g = _fake_globus(monkeypatch)
     w = _world(tmp_path)
-    sid = (await _opened(w, g)).swarm.swarm_id
-    past = time.time() - 10
-    _sql("update swarm set deadline_at = ? where id = ?", past, sid)
-    w.app.swarms[sid]["deadline_at"] = past
+    sid = (await _opened(w, g, walltime="00:00:01")).swarm.swarm_id     # (fix round 2: the deadline is no column)
+    time.sleep(3)                                                       # its one second, from the user's sign-in
     out = await _call(w.app, "ensure_endpoint_up", agent=W1, shape="compute", confirm_spend=True)
     assert not _refused_role(out), out                                  # the roles lapsed with the deadline
-    again = await _ask(w)                                               # the same terms, asked again
+    again = await _ask(w, walltime="00:00:01")                          # the same terms, asked again
     assert again.phase == "needs_confirmation" and again.swarm.swarm_id != sid, again
     old = await _call(w.app, "open_swarm", agent=COORD, swarm_id=sid)
     assert old.phase == "refused" and old.reason == "closed", old
@@ -74,12 +72,12 @@ async def test_a_state_flipped_to_open_without_a_confirmation_is_not_open(tmp_pa
     _fake_globus(monkeypatch)
     w = _world(tmp_path)
     sid = (await _ask(w)).swarm.swarm_id
-    _sql("update swarm set state = 'open', opened_at = ?, deadline_at = ? where id = ?", time.time(),
-         time.time() + 3600, sid)
+    _sql("update swarm set state = 'open', opened_at = ? where id = ?", time.time(), sid)
     out = await _call(w.app, "open_swarm", agent=COORD, swarm_id=sid)
-    assert out.phase == "needs_confirmation" and out.swarm.state == "requested", out
-    asked = await _ask(w)                                               # the same request finds the flipped row
-    assert asked.phase == "needs_confirmation", asked
+    # fix round 2: an open row with no verifiable confirmation is closed (it can be asked for again)
+    assert out.phase == "refused" and out.reason == "closed", out
+    asked = await _ask(w)                                               # the same request: a new swarm
+    assert asked.phase == "needs_confirmation" and asked.swarm.swarm_id != sid, asked
     assert w.app.swarms == {}
     worker = await _call(w.app, "ensure_endpoint_up", agent=W1, shape="compute", confirm_spend=True)
     assert not _refused_role(worker), worker                            # no roles from a swarm that is not open
@@ -151,7 +149,7 @@ async def test_re_collecting_an_open_swarm_verifies_its_token_again(tmp_path, mo
     _sql("update swarm_confirm set id_token = null where swarm_id = ?", sid)
     w3 = campaign_world(tmp_path / "third")
     gone = await _call(w3.app, "open_swarm", agent=COORD, swarm_id=sid)
-    assert gone.phase == "needs_confirmation" and gone.reason == "confirmation_invalid", gone
+    assert gone.phase == "refused" and gone.reason == "closed", gone   # fix round 2: closed, so it can be asked again
     assert sid not in w3.app.swarms
 
 
