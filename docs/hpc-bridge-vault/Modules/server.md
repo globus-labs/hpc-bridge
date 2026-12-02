@@ -82,6 +82,8 @@ key, an endpoint whose template predates resource requests, a local facility, or
 them after the partition and account; `named` carries the size keys for BlockTerms' `size_source`. The login shape
 ignores them (said in the notice).
 
+**Swarm phase 2 ([[agents]], [[swarm]], [[confirm]]).** Tool 19, `open_swarm` (flat arguments; `swarm.open_swarm`). Every agent-facing tool resolves the caller (`resolve_agent(ctx)`): the agent's own session (`_agent_session`), its own spend yes (`_agent_not_covered`, in `_ensure_endpoint_up` and under the lock in `_ready_session`, recorded in `ShapeRuntime.confirmed_by`), and — while a swarm is open in this process — a worker's spend refused at the tool's door (`swarm.worker_refusal`: `ensure_endpoint_up` compute, `run_shell` with `confirm_spend`, `run_batch`, `submit_job`, `open_campaign`, `export_handoff`; status/phase `refused`, reason `swarm_worker`). `main()` dispatches `hpc-bridge confirm …` to [[confirm]].
+
 **Batch phase 3a ([[pool]]).** Tool 18, `open_campaign` (`_open_campaign`); `status` and `cancel` route `camp-…` ids; `run_batch` takes `campaign_id`; `stop_endpoint` and `teardown_endpoint` take `campaigns` (after the handoff question: ask, `cancel` aborts each, `keep` pauses each and joins their block requests to `RELEASE_KEEP`); `_shutdown` closes the pools' runners.
 
 ## See also

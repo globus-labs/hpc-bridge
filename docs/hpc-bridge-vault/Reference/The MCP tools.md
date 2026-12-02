@@ -49,6 +49,16 @@
   - **Why a separate argument from `jobs`:** two consents, about two owners' work.
 - **On a facility endpoint,** the stop names the handoff and its `release`, nothing more.
 
+## Swarms (swarm phase 2: [[swarm]], [[agents]], [[confirm]])
+
+What it is: when a harness runs several agents through one hpc-bridge server, each is told apart by its request's own `_meta` (no argument), with its own shell and its own spend yes; a client that sends none is one agent, as before. A swarm's budget is asked for once and confirmed by the USER in their own terminal, never by a yes the agent relays.
+
+| Tool | Returns | What it does |
+|---|---|---|
+| `open_swarm(agents, walltime, nodes_per_agent=1, job_per_agent=False, queue=None, account=None, cap=None, deadline_hours=None, swarm_id=None)` | `SwarmResult` | Ask for a swarm. `agents` and `walltime` (HH:MM:SS) are required for a new request; `job_per_agent` False is one job of agents × nodes_per_agent nodes they share, True a job per agent; `queue`/`account` default to the session's; `cap` to the worst case; `deadline_hours` to the walltime (at most 168). **First call:** `needs_confirmation` with `terms` (the scheduler line `request`, jobs, nodes, worst case, cap, deadline), their `digest`, and `confirm_command` for the USER's terminal (`hpc-bridge confirm swm-…`: a fresh Globus sign-in). No `confirm_spend`: a relayed yes opens nothing. The same request again is the same swarm. **`swarm_id=`:** the coordinator collects the confirmation → `open` (nothing is submitted in phase 2). **Refusals:** `swarm_worker`, `invalid` (naming the fix), `no_facility`, `no_login`, `unknown_swarm`; `needs_confirmation` reasons `out_of_band`, `confirmation_invalid`. |
+
+While a swarm is open in this server only its coordinator may start spend: every other agent's `ensure_endpoint_up(shape="compute")`, `run_shell(confirm_spend=True)`, `run_batch`, `submit_job`, `open_campaign`, `export_handoff` and `open_swarm` answer `refused` (reason `swarm_worker`); `EndpointStatus` and `ShellOutcome` carry that `refused` status/phase and a `reason`. Free calls run.
+
 ## Campaign pools (phase 3a: [[pool]], [[ledger]])
 
 | Tool | Returns | What it does |

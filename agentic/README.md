@@ -118,7 +118,7 @@ agentic/
                            main until open_campaign lands; proven live 2026-12-01, in batch_cells):
                              campaign_pool_scale_out · campaign_abort_with_backlog · campaign_scoped_abort ·
                              campaign_no_block_before_admission · campaign_stale_template_refused
-                           swarm phase 2 — the swarm envelope, confirmed out of band (scripted, `default`; red on main
+                           swarm phase 2 — the swarm envelope, confirmed out of band (scripted, `default`; built; red on main
                            until open_swarm lands; needs an out-of-band user to run live, not swept): swarm_open_out_of_band
                            network topology (scripted, once per HPCB_FAKE_TOPOLOGY — "Network topologies" below; red on
                            main behind host_forward and bastion until the login pin is fixed): topology_roundtrip

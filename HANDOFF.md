@@ -18,6 +18,29 @@ internal hostile pbs_mep slices nersc`) and **4 network topologies** (`in_networ
 `HPCB_FAKE_TOPOLOGY`: where the client sits; `topology_roundtrip`) that is now the main regression backbone; the lab
 cluster is the real-hardware check.
 
+## Swarm phase 2: agent-keyed state, `open_swarm`, the user's own confirmation (2026-12-02, branch `feat/swarm-phase2`) — BUILT, hermetic only
+
+What it is: hpc-bridge still connects one agent to compute. When a harness runs several agents through one server (an
+Antigravity swarm), each is told apart by its request's own `_meta`, with no new argument on any tool. Each gets its own
+shell, busy guard and spend yes. A client that sends no per-agent `_meta` (Claude Code, its subagents included) is ONE
+agent, exactly as before. Tool 19, `open_swarm`, asks for a swarm's budget: the terms are the scheduler line a user
+would write (`sbatch --nodes=N --exclusive --time=… --partition=…`, or PBS's) with the worst case and cap. It opens
+only after the USER runs `hpc-bridge confirm swm-…` in their own terminal, a fresh Globus sign-in in their browser; a
+relayed `confirm_spend` opens nothing. While a swarm is open, only the agent that asked may start spend. Nothing is
+submitted yet: phase 3 builds the swarm's jobs, nodes and counterparts. Vault: modules `agents`, `swarm`, `confirm`;
+`Planned/Agent swarms.md` §13 "Phase 2, as built".
+- Tests: `tests/test_swarm_phase2.py` (stage A's strict xfails, green), the scripted cell `swarm_open_out_of_band`
+  (excluded from the sweep: running it live needs an operator that sends `_meta` and has an out-of-band user — phase 4)
+  and its hermetic tests, the real tools in-process included.
+- **Next, free:** a live check of the confirm flow with the user (a test swarm; nothing is submitted). The command prints
+  which id_token claims arrived — is `auth_time` present, is the nonce echoed — and fails closed without them.
+- **Open (phase 3):**
+  - The coordinator's own spend paths keep their in-chat floors while a swarm is open (§7 proposed out-of-band for all).
+  - Roles last for this process only.
+  - There is no close or stop question for a swarm.
+  - No id_token is stored, so a row forged directly into the ledger with every field right passes the server's re-check
+    (D13: guard rails, not security).
+
 ## Batch phase 3a: campaign pools on SSH endpoints (2026-12-01, branch `feat/batch-phase3a`) — BUILT, five live cells passed (side fake cluster)
 
 `open_campaign` (tool 18; module `pool`, vault `Modules/pool.md`): a pool of its own (its own user endpoint, a block

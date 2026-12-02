@@ -439,7 +439,11 @@ class ShellOutcome(BaseModel):
     # to the block walltime, and the block stays warm because a running task keeps it busy.
     # env_building (block environments): NOTHING ran — the session's env is being built, or rebuilt after a purge, on
     # the login node (free); the same command can be sent again once it is ready.
-    phase: Literal["complete", "cold_start", "failed", "needs_confirmation", "needs_account", "running", "env_building"]
+    # refused (swarm phase 2): nothing ran — `reason` says why (swarm_worker: a swarm is open and this call's
+    # confirm_spend is a spend only its coordinator may start).
+    phase: Literal["complete", "cold_start", "failed", "needs_confirmation", "needs_account", "running", "env_building",
+                   "refused"]
+    reason: str | None = None
     exit_code: int | None = None
     stdout: str = ""
     stderr_snippet: str = ""
@@ -565,7 +569,11 @@ class EndpointStatus(BaseModel):
     # (Expanse, live 2026-09-04: stop + delete take ~3 min on its filesystem, past the client's tool window.)
     # needs_account: the facility requires an allocation account for every block and none is set — nothing was
     # provisioned; re-call with account=… (a LOGIN NAME is not an account) and confirm_spend=True to proceed.
-    status: Literal["up", "provisioning", "down", "needs_confirmation", "needs_account", "draining", "tearing_down"]
+    # refused (swarm phase 2): nothing was set or started — `reason` says why (swarm_worker: a swarm is open and a
+    # billed block is a spend only its coordinator may start).
+    status: Literal["up", "provisioning", "down", "needs_confirmation", "needs_account", "draining", "tearing_down",
+                    "refused"]
+    reason: str | None = None
     block_state: Literal["warm", "cold", "provisioning"]
     endpoint_id: str | None = None
     session_spend: NodeHours = 0.0
@@ -1086,3 +1094,64 @@ class PreauthStatus(BaseModel):
     preauth_command: str | None = None  # needs_terminal: the user opens it themselves (a password was asked)
     notice: str | None = None
 
+
+# ---- swarm phase 2 (hpc_bridge.swarm; vault `Planned/Agent swarms.md` §7, §13 "Phase 2") ----------------------------
+
+class SwarmTerms(BaseModel):
+    """What a swarm may start and bill, in the scheduler's own words: the job(s) it would submit (`request`, as a user
+    writes it), how many agents and nodes, the walltime, the queue and account, and the most it can cost. One job of
+    agents × nodes_per_agent nodes the agents share (`job_per_agent` False), or one job of nodes_per_agent nodes per
+    agent (True). `hours_per_agent`: the node-hours one agent may hold (its nodes × the walltime). `worst_case` = jobs ×
+    nodes_per_job × the walltime (at least the queue's minimum charge) × `rate` (per node-hour); `cap` defaults to it.
+    `deadline_hours` counts from the open. `binds`: what the swarm's budget can and cannot bind. The user confirms
+    exactly these terms (their digest)."""
+
+    facility: str | None = None
+    scheduler: str = "slurm"
+    agents: int
+    nodes_per_agent: int = 1
+    job_per_agent: bool = False
+    jobs: int
+    nodes_per_job: int
+    walltime: str
+    queue: str | None = None
+    account: str | None = None
+    request: str
+    hours_per_agent: float
+    deadline_hours: float
+    at_deadline: str = "drain"
+    dead_man_minutes: int = 60
+    cap: float
+    unit: str = "billing units"
+    rate: float
+    worst_case: float
+    basis: str = ""
+    binds: str = ""
+
+
+class SwarmInfo(BaseModel):
+    """A swarm: `state` requested (waiting for the user's own confirmation) | open (confirmed; phase 2 starts nothing
+    on it yet). `coordinator`: the agent that asked for it — the only one that may start spend while it is open.
+    Times are the wall clock (epoch seconds)."""
+
+    swarm_id: str
+    state: Literal["requested", "open", "closed"]
+    coordinator: str = ""
+    requested_at: float
+    opened_at: float | None = None
+    deadline_at: float | None = None
+
+
+class SwarmResult(BaseModel):
+    """open_swarm's answer. phase: needs_confirmation (nothing is open or started: `terms`, their `digest`, and the
+    `confirm_command` the USER runs in their own terminal; `reason` out_of_band — no confirmation yet — or
+    confirmation_invalid — one was found that does not prove the user's fresh yes to these terms) | open (`swarm`) |
+    refused (`reason`: swarm_worker, invalid, no_facility, no_login, unknown_swarm). `notice` says what to do next."""
+
+    phase: Literal["needs_confirmation", "open", "refused"]
+    reason: str | None = None
+    swarm: SwarmInfo | None = None
+    terms: SwarmTerms | None = None
+    digest: str | None = None
+    confirm_command: str | None = None
+    notice: str | None = None

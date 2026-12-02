@@ -2,8 +2,8 @@
 (agentic/harness/swarm_checks.py) on synthetic traces, and the scenario's SCRIPT driven against a stand-in server
 answering as main does (no such tool, one shared shell: every gated grader fails, naming why), against one answering
 as the build should (every gated grader passes), and against the REAL hpc-bridge tools in this process (batch phase
-3a's world: its own SSH endpoint, a bash login node; the Globus sign-in faked) — red until the build (a strict xfail at
-stage A). No cluster, no network, no Globus."""
+3a's world: its own SSH endpoint, a bash login node; the Globus sign-in faked) — a strict xfail at stage A, green with
+the build. No cluster, no network, no Globus."""
 from __future__ import annotations
 
 import asyncio
@@ -17,8 +17,6 @@ import types
 import uuid
 from pathlib import Path
 from types import SimpleNamespace
-
-import pytest
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[1]
@@ -384,7 +382,6 @@ class _Real:
         return cm()
 
 
-@pytest.mark.xfail(strict=True, reason="swarm phase 2, stage A: not built yet (open_swarm is no tool; one shell)")
 def test_against_the_real_tools_every_gated_grader_passes(monkeypatch, tmp_path):
     _stub_sdk(monkeypatch, tmp_path)
     mod = _mod()

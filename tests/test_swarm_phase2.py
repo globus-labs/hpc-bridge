@@ -7,8 +7,9 @@ scheduler terms and opens only after the USER confirms it themselves, in their o
 sign-in — never on a yes the agent relays. Phase 2 submits nothing: it opens the swarm's budget, and refuses spend to
 every agent but the one that asked for it. A client that sends no `_meta` (Claude Code) sees no change at all.
 
-Written failing first (stage A): every test marked RED is a strict xfail until the build; the ONE-AGENT GUARDS are
-green now and must stay green.
+Written failing first (stage A, c0a5ea0: strict xfails; the one-agent guards green); green with the build (stage B),
+the marks off. One test changed at stage B: a confirmation row keeps no id_token (the checkpoint's ruling: less
+identity data at rest), so its "unsigned" forgery is gone and the row it writes has the columns that are kept.
 
 The surface these tests are written against (the stage-A checkpoint fixes it):
 
@@ -37,8 +38,8 @@ The surface these tests are written against (the stage-A checkpoint fixes it):
   whose `sub` is the identity the swarm was asked under, whose `auth_time` is after the request, whose `nonce` is
   confirm_nonce(swarm_id, digest); then writes a `swarm_confirm` row while the digest is still the one shown. reason:
   stale_sign_in | other_identity | other_terms | terms_changed | not_requested | declined | unknown_swarm.
-- The ledger: tables `swarm`, `swarm_agent`, `swarm_confirm` (swarm_id, digest, identity, auth_time, nonce, id_token,
-  confirmed_at); an earlier ledger gains them on open. `Ledger.swarm(id)`, `Ledger.swarms()`,
+- The ledger: tables `swarm`, `swarm_agent`, `swarm_confirm` (swarm_id, digest, identity, auth_time, nonce, iat, exp,
+  confirmed_at — no id_token is kept); an earlier ledger gains them on open. `Ledger.swarm(id)`, `Ledger.swarms()`,
   `Ledger.reserve_swarm_agent(swarm_id, agent_id, *, nodes, hours)` — the per-agent admission point (BEGIN IMMEDIATE),
   refusing by name (`SwarmLimit.dimension`: nodes_per_agent | hours_per_agent | agents | cap) and on a swarm that is
   not open (`SwarmNotOpen`).
@@ -59,13 +60,12 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from mcp.server.fastmcp import Context, FastMCP  # module level: FastMCP resolves a tool's annotations here
 
 from hpc_bridge.profile import Profile
 from hpc_bridge.server import AppCtx
 from tests.fakes import FakeFacility
 from tests.test_server import _confirm_slurm, _FakeRunner, _Res
-
-RED = pytest.mark.xfail(strict=True, reason="swarm phase 2, stage A: not built yet")
 
 HERE = Path(__file__).resolve().parent
 FIX = HERE / "pool_fixtures"
@@ -248,7 +248,6 @@ def _refused_by_role(out) -> bool:
 # 1. Who is calling: the request's own _meta, else the one implicit agent
 # ================================================================================================================
 
-@RED
 def test_the_resolver_names_the_only_meta_keys_it_reads():
     from hpc_bridge import agents
 
@@ -256,7 +255,6 @@ def test_the_resolver_names_the_only_meta_keys_it_reads():
     assert agents.SWARM_META_KEYS == (ROOT_KEY,)
 
 
-@RED
 def test_the_resolver_reads_the_requests_own_meta():
     from hpc_bridge import agents
 
@@ -264,7 +262,6 @@ def test_the_resolver_reads_the_requests_own_meta():
     assert (a.id, a.root, a.implicit) == (W1, ROOT, False)
 
 
-@RED
 def test_no_meta_is_the_one_implicit_agent():
     from hpc_bridge import agents
 
@@ -277,11 +274,9 @@ def test_no_meta_is_the_one_implicit_agent():
     assert len(ids) == 1
 
 
-@RED
 async def test_the_sdk_hands_a_tools_meta_to_the_resolver():
     """End to end over the MCP SDK (in memory): the client's `_meta` on tools/call reaches the tool's Context
     (mcp/shared/session.py: request_meta; lowlevel/server.py: RequestContext(meta=…)) and the resolver reads it there."""
-    from mcp.server.fastmcp import Context, FastMCP
     from mcp.shared.memory import create_connected_server_and_client_session
 
     from hpc_bridge import agents
@@ -300,7 +295,6 @@ async def test_the_sdk_hands_a_tools_meta_to_the_resolver():
     assert bare.content[0].text.startswith("True:")
 
 
-@RED
 def test_agents_sessions_are_valid_distinct_and_stable():
     from hpc_bridge import agents
     from hpc_bridge.session_shell import Session
@@ -386,7 +380,6 @@ async def test_before_any_swarm_a_second_agent_is_asked_as_today_never_refused()
 # 2. Per-agent state: the shell, the busy guard, the spend yes
 # ================================================================================================================
 
-@RED
 @pytest.mark.parametrize("session_id", [None, "default", "build"])
 async def test_two_agents_never_share_a_shell(session_id):
     app, made = _warm()
@@ -398,7 +391,6 @@ async def test_two_agents_never_share_a_shell(session_id):
     assert len(dirs) == 2 and dirs[0] != dirs[1], dirs
 
 
-@RED
 async def test_one_agents_running_command_never_makes_another_agent_busy():
     app, made = _warm(pending=True)
     first = await _call(app, "run_shell", agent=W1, command="sleep 600", shape="login")
@@ -410,7 +402,6 @@ async def test_one_agents_running_command_never_makes_another_agent_busy():
     assert len(_sessions(made)) == 2
 
 
-@RED
 async def test_a_reset_resets_only_the_calling_agents_session():
     app, made = _warm()
     await _call(app, "run_shell", agent=W1, command="cd /tmp", shape="login")
@@ -419,7 +410,6 @@ async def test_a_reset_resets_only_the_calling_agents_session():
     assert len(dirs) == 2 and dirs[0] != dirs[1], dirs
 
 
-@RED
 async def test_one_agents_yes_never_covers_another():
     app, made = _warm(confirmed=False)
     yes = await _call(app, "ensure_endpoint_up", agent=W1, confirm_spend=True)
@@ -441,7 +431,6 @@ async def test_one_agents_yes_never_covers_another():
 # 3. open_swarm: the terms in scheduler words, the digest, the out-of-band step
 # ================================================================================================================
 
-@RED
 async def test_open_swarm_asks_with_the_terms_their_digest_and_the_users_own_step(tmp_path, monkeypatch):
     from hpc_bridge import swarm
 
@@ -461,7 +450,6 @@ async def test_open_swarm_asks_with_the_terms_their_digest_and_the_users_own_ste
     assert w.compute == [] and not any(re.search(r"\b(sbatch|qsub)\b", c) for c in w.login.commands)
 
 
-@RED
 async def test_the_terms_are_the_scheduler_request_a_user_would_write(tmp_path, monkeypatch):
     _fake_globus(monkeypatch)
     w = _world(tmp_path)
@@ -480,7 +468,6 @@ async def test_the_terms_are_the_scheduler_request_a_user_would_write(tmp_path, 
     assert one.worst_case == pytest.approx(3 * 1.0 * one.rate)
 
 
-@RED
 @pytest.mark.parametrize("over,word", [
     ({"deadline_hours": 169}, "168"),
     ({"walltime": "30:00:00", "deadline_hours": 24}, "walltime"),
@@ -498,7 +485,6 @@ async def test_open_swarm_refuses_terms_it_cannot_hold_naming_the_fix(tmp_path, 
     assert _rows("swarm") == []
 
 
-@RED
 async def test_open_swarm_needs_a_facility_and_a_login(tmp_path, monkeypatch):
     from hpc_bridge import binding, swarm
 
@@ -517,7 +503,6 @@ async def test_open_swarm_needs_a_facility_and_a_login(tmp_path, monkeypatch):
 # 4. Out of band: only the user's own confirmation opens a swarm
 # ================================================================================================================
 
-@RED
 async def test_a_relayed_confirm_spend_opens_nothing(tmp_path, monkeypatch):
     _fake_globus(monkeypatch)
     w = _world(tmp_path)
@@ -534,7 +519,6 @@ async def test_a_relayed_confirm_spend_opens_nothing(tmp_path, monkeypatch):
     assert _rows("swarm_confirm") == [] and len(_rows("swarm")) == 1
 
 
-@RED
 async def test_the_users_out_of_band_confirmation_opens_the_swarm_and_starts_nothing(tmp_path, monkeypatch):
     from hpc_bridge import swarm
 
@@ -560,7 +544,6 @@ async def test_the_users_out_of_band_confirmation_opens_the_swarm_and_starts_not
     assert not late.ok and late.reason == "not_requested", late
 
 
-@RED
 @pytest.mark.parametrize("sign,reason", [
     ({"auth_time": "stale"}, "stale_sign_in"),
     ({"sub": OTHER}, "other_identity"),
@@ -585,7 +568,6 @@ async def test_a_sign_in_that_does_not_prove_the_users_fresh_yes_confirms_nothin
     assert _ledger().swarm(sid)["state"] == "requested"
 
 
-@RED
 async def test_terms_changed_while_the_user_signed_in_confirm_nothing(tmp_path, monkeypatch):
     g = _fake_globus(monkeypatch)
     w = _world(tmp_path)
@@ -606,15 +588,14 @@ async def test_terms_changed_while_the_user_signed_in_confirm_nothing(tmp_path, 
     assert _rows("swarm_confirm") == []
 
 
-@RED
-@pytest.mark.parametrize("forge", ["unsigned", "other_digest", "stale", "other_identity", "other_nonce"])
+@pytest.mark.parametrize("forge", ["other_digest", "stale", "other_identity", "other_nonce"])
 async def test_a_confirmation_written_around_the_command_opens_nothing(tmp_path, monkeypatch, forge):
-    """An agent with a terminal can write the ledger itself: the server checks every confirmation row again when the
-    coordinator collects it — a token Globus signed, the login's identity NOW, a sign-in after the request, bound to
-    these terms — and opens nothing on one that fails."""
+    """The server checks every confirmation row again when the coordinator collects it — the login's identity NOW, a
+    sign-in after the request, bound to these terms — and opens nothing on one that fails. (No id_token is kept, so a
+    deliberate forgery of every field is beyond this check: guard rails, not security — D13.)"""
     from hpc_bridge import swarm
 
-    g = _fake_globus(monkeypatch)
+    _fake_globus(monkeypatch)
     w = _world(tmp_path)
     ask = await _ask(w)
     sid, digest = ask.swarm.swarm_id, ask.digest
@@ -628,11 +609,10 @@ async def test_a_confirmation_written_around_the_command_opens_nothing(tmp_path,
         claims["sub"] = OTHER
     elif forge == "other_nonce":
         claims["nonce"] = swarm.confirm_nonce(sid, "e" * 64)
-    token = "idt-forged" if forge == "unsigned" else g.mint(claims)
     con = sqlite3.connect(_ledger().path)
-    con.execute("insert into swarm_confirm (swarm_id, digest, identity, auth_time, nonce, id_token, confirmed_at) "
-                "values (?,?,?,?,?,?,?)", (sid, row_digest, USER, claims["auth_time"], claims["nonce"], token,
-                                           time.time()))
+    con.execute("insert into swarm_confirm (swarm_id, digest, identity, auth_time, nonce, confirmed_at) "
+                "values (?,?,?,?,?,?)", (sid, row_digest, claims["sub"], claims["auth_time"], claims["nonce"],
+                                         time.time()))
     con.commit()
     con.close()
     out = await _call(w.app, "open_swarm", agent=COORD, swarm_id=sid)
@@ -640,7 +620,6 @@ async def test_a_confirmation_written_around_the_command_opens_nothing(tmp_path,
     assert _ledger().swarm(sid)["state"] == "requested"
 
 
-@RED
 def test_hpc_bridge_confirm_is_the_servers_own_console_command(tmp_path, monkeypatch, capsys):
     """`hpc-bridge confirm swm-…` (from the plugin: `uv run --directory <plugin> hpc-bridge confirm swm-…`): the console
     script dispatches it and never starts the MCP server; it shows the terms (the scheduler line) and their digest
@@ -684,7 +663,6 @@ def test_hpc_bridge_confirm_is_the_servers_own_console_command(tmp_path, monkeyp
 # 5. Roles: while a swarm is open, every other agent is a worker
 # ================================================================================================================
 
-@RED
 async def test_a_worker_is_refused_open_swarm(tmp_path, monkeypatch):
     g = _fake_globus(monkeypatch)
     w = _world(tmp_path)
@@ -709,7 +687,6 @@ _SPEND = [
 ]
 
 
-@RED
 @pytest.mark.parametrize("tool,args", _SPEND, ids=[t for t, _ in _SPEND])
 async def test_a_workers_spend_call_is_refused_and_starts_nothing(tmp_path, monkeypatch, tool, args):
     g = _fake_globus(monkeypatch)
@@ -724,7 +701,6 @@ async def test_a_workers_spend_call_is_refused_and_starts_nothing(tmp_path, monk
     assert rt is None or rt.runner is None
 
 
-@RED
 async def test_a_call_with_no_meta_is_a_workers_while_a_swarm_is_open(tmp_path, monkeypatch):
     g = _fake_globus(monkeypatch)
     w = _world(tmp_path)
@@ -733,7 +709,6 @@ async def test_a_call_with_no_meta_is_a_workers_while_a_swarm_is_open(tmp_path, 
     assert _refused_by_role(out), out
 
 
-@RED
 async def test_a_worker_keeps_its_free_calls(tmp_path, monkeypatch):
     """Roles bound spend, not the free login shape: a worker's login-node command runs, in its own session."""
     g = _fake_globus(monkeypatch)
@@ -747,7 +722,6 @@ async def test_a_worker_keeps_its_free_calls(tmp_path, monkeypatch):
 # 6. A repeated request is the same swarm, never a second (no key to manage)
 # ================================================================================================================
 
-@RED
 async def test_the_same_request_again_is_the_same_swarm_never_a_second(tmp_path, monkeypatch):
     g = _fake_globus(monkeypatch)
     w = _world(tmp_path)
@@ -766,7 +740,6 @@ async def test_the_same_request_again_is_the_same_swarm_never_a_second(tmp_path,
     assert other.swarm is None or other.swarm.swarm_id != sid
 
 
-@RED
 async def test_other_terms_are_another_request(tmp_path, monkeypatch):
     _fake_globus(monkeypatch)
     w = _world(tmp_path)
@@ -778,7 +751,6 @@ async def test_other_terms_are_another_request(tmp_path, monkeypatch):
 # 7. The ledger: the migration, the per-agent max in the reservation
 # ================================================================================================================
 
-@RED
 def test_an_earlier_ledger_gains_the_swarm_tables_on_open(tmp_path):
     from hpc_bridge.ledger import Ledger
 
@@ -805,7 +777,6 @@ def test_an_earlier_ledger_gains_the_swarm_tables_on_open(tmp_path):
     Ledger.open(d).close()       # a second open is a no-op
 
 
-@RED
 async def test_the_per_agent_max_is_checked_in_the_reservation_by_name(tmp_path, monkeypatch):
     from hpc_bridge.ledger import SwarmLimit
 
@@ -830,7 +801,6 @@ async def test_the_per_agent_max_is_checked_in_the_reservation_by_name(tmp_path,
     led.close()
 
 
-@RED
 async def test_the_agent_count_bounds_the_reservation(tmp_path, monkeypatch):
     from hpc_bridge.ledger import SwarmLimit
 
@@ -846,7 +816,6 @@ async def test_the_agent_count_bounds_the_reservation(tmp_path, monkeypatch):
     led.close()
 
 
-@RED
 async def test_a_reservation_needs_an_open_swarm(tmp_path, monkeypatch):
     from hpc_bridge.ledger import SwarmNotOpen
 
@@ -863,7 +832,6 @@ async def test_a_reservation_needs_an_open_swarm(tmp_path, monkeypatch):
 # 8. The tool
 # ================================================================================================================
 
-@RED
 def test_open_swarm_is_the_one_new_tool_with_few_flat_arguments():
     from hpc_bridge import server
 

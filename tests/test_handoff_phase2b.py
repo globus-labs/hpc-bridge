@@ -826,6 +826,6 @@ async def test_on_a_facility_endpoint_the_stop_names_the_handoff_and_its_release
 
 def test_export_handoff_is_the_seventeenth_tool_and_says_what_it_does_not_enforce():
     tools = {t.name: t for t in asyncio.run(server.mcp.list_tools())}
-    assert "export_handoff" in tools and len(tools) == 18, sorted(tools)   # 18 since open_campaign (batch phase 3a)
+    assert "export_handoff" in tools and len(tools) == 19, sorted(tools)   # 19 since open_swarm (swarm phase 2)
     doc = tools["export_handoff"].description or ""
     assert "confirm_spend" in doc and "uec-bounds-only" in doc and "min_blocks" in doc, doc
