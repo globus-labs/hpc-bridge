@@ -119,7 +119,7 @@ agentic/
                              campaign_pool_scale_out · campaign_abort_with_backlog · campaign_scoped_abort ·
                              campaign_no_block_before_admission · campaign_stale_template_refused
                            batch phase 3b — campaigns on a facility endpoint, drain-only (scripted, `pbs_mep`; red on
-                           main; kept out of the sweep until their live proof): mep_campaign_drain_only ·
+                           main; proven live 2026-12-02, in batch_cells): mep_campaign_drain_only ·
                              mep_campaign_min_blocks_refused
                            network topology (scripted, once per HPCB_FAKE_TOPOLOGY — "Network topologies" below; red on
                            main behind host_forward and bastion until the login pin is fixed): topology_roundtrip

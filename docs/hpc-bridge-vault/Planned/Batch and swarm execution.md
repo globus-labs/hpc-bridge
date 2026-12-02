@@ -797,6 +797,17 @@ Test-first (`tests/test_campaign_phase3b_r2.py`, 5 cases red on `fd2a5ea`):
 - A closed facility campaign's cancel reads in sentences ("Its reservation ended at its deadline. … this answer stays
   `draining`."); the answers say "each row checks its block's remaining walltime", not the field's name.
 
+#### Phase 3b, live (2026-12-02, a side fake cluster)
+
+The two scripted cells ran on a fake `pbs_mep` cluster of its own (compose project `hpcb-3b`, its own port, brought up from the branch's worktree; its fake facility endpoint registered under the harness test identity and was deregistered when the stack was wiped), with the scripted operator: no model, nothing billed. Both passed their own graders:
+
+| Cell | What its grader saw |
+|---|---|
+| `mep_campaign_drain_only` | asked first, opened on the yes; the config sent carried the 12 expected template keys (`available_accelerators`, `drain_period`, the pool token in `worker_init`, …); an abort refused while the campaign went on; the drain answered `draining` twice, naming block `0.pbsserver`; 9 rows over GPU pins `0` and `1`; one pool job at most, none after the drain, idle-released |
+| `mep_campaign_min_blocks_refused` | the ask and the yes refused; the same pool proposed with `min_blocks` 0; nothing opened, no job |
+
+The cells now run in the sweep's `batch_cells` (`pbs_mep`).
+
 ### Phase 4: shared service, restricted profile, Python API
 
 **Scope:**

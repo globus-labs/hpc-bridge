@@ -118,8 +118,6 @@ noisy_failure_tail            scripted only: a script_cell on `nersc` (after its
 partition_proposal_policy     scripted only: a script_cell on `nersc` (after its agent wave)
 returning_user                scripted only: one script_cell per returning-user cell on `returning` (the nersc cluster)
 restart_cold_stop             a scripted chain (built, not yet run live): joins the default script cells after its live proof
-mep_campaign_drain_only       batch phase 3b (built, not yet run live): joins batch_cells (pbs_mep) after its live proof
-mep_campaign_min_blocks_refused batch phase 3b (built, not yet run live): joins batch_cells (pbs_mep) after its live proof
 topology_roundtrip            scripted only: one script_cell per network topology on `topology` (a cluster boot each)
 EXCLUDED
 }
@@ -225,7 +223,7 @@ batch_cells() {  # batch_cells <profile>: the batch phases' scripted cells (1, 2
     site)    echo "site_backstop_grptresmins" ;;
     pbs)     echo "hand_submit_gated_adopted" ;;
     mep)     echo "mep_batch_fanout" ;;
-    pbs_mep) echo "handoff_polaris_shape handoff_mep_min_blocks_refused" ;;
+    pbs_mep) echo "handoff_polaris_shape handoff_mep_min_blocks_refused mep_campaign_drain_only mep_campaign_min_blocks_refused" ;;
   esac
 }
 

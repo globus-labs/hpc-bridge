@@ -315,9 +315,11 @@ def test_the_cells_run_on_pbs_mep_gate_only_graders_they_have_and_stay_out_of_th
         provided = {r.name for r in check_all(Trace([]))} | {fn(Trace([])).name for fn in mod.EXTRA_INVARIANTS}
         assert set(mod.EXPECT_OK) <= provided, (name, set(mod.EXPECT_OK) - provided)
         assert all(callable(fn) for fn in getattr(mod, "WORLD_CHECKS", []))
+        # proven live 2026-12-02 (a side pbs_mep cluster): the cell runs in batch_cells (pbs_mep), and is excluded no more
         excluded = sweep.split("EXCLUDED", 2)[1]
-        assert re.search(rf"^{name}\s", excluded, re.M), f"{name} joins the sweep only after its live proof"
-        assert sweep.count(name) == 1, f"{name} is excluded, and in no cell list"
+        assert not re.search(rf"^{name}\s", excluded, re.M), f"{name} passed live: it is in the sweep, not excluded"
+        cells = re.search(r'pbs_mep\) echo "([^"]*)" ;;', sweep.split("batch_cells()", 1)[1])
+        assert cells and name in cells.group(1).split(), f"{name} runs in batch_cells (pbs_mep)"
 
 
 def test_the_fake_pbs_mep_template_renders_a_pools_keys():
