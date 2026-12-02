@@ -118,6 +118,8 @@ noisy_failure_tail            scripted only: a script_cell on `nersc` (after its
 partition_proposal_policy     scripted only: a script_cell on `nersc` (after its agent wave)
 returning_user                scripted only: one script_cell per returning-user cell on `returning` (the nersc cluster)
 restart_cold_stop             a scripted chain (built, not yet run live): joins the default script cells after its live proof
+mep_campaign_drain_only       batch phase 3b (stage A, red on main): joins batch_cells (pbs_mep) after its live proof
+mep_campaign_min_blocks_refused batch phase 3b (stage A, red on main): joins batch_cells (pbs_mep) after its live proof
 topology_roundtrip            scripted only: one script_cell per network topology on `topology` (a cluster boot each)
 EXCLUDED
 }

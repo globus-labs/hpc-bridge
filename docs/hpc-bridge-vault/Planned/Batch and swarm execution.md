@@ -704,6 +704,30 @@ The five scripted cells ran on a fake `default` cluster of its own (compose proj
 
 The first run (at 79cf29d) failed two cells on the harness, not the product: the scoped cell's envelope was sized for the worst case before fix round 1 raised it, so B was rightly refused `envelope_exhausted`; the stale cell's setup helper gave no `env_setup`. Fixed in the harness (8371505: the envelope sized from both pools' quotes; the helper's `env_setup`, and its failure's cause printed last); both passed on the rerun. The cells now run in the sweep's `batch_cells` (default).
 
+#### Phase 3b, stage A (2026-12-02, branch `feat/batch-phase3b`): the proposal the checkpoint reviews
+
+**What it is.** `open_campaign` on a facility multi-user endpoint (Polaris first): the same tool and the same pool keys
+as on SSH, its config shaped by what the facility's template renders or fixes, and **drain-only** — hpc-bridge has no
+channel to a facility's scheduler, so an abort is refused by name and a drain answers `draining` for good, naming the
+blocks its rows reported and the user's own `qdel`/`scancel`. No new tool and no new argument.
+
+Failing first, no product code: `tests/test_campaign_phase3b.py` (strict xfail; its docstring is the surface, the MEP
+gate rule by rule), `tests/test_token_store_guard.py` (strict xfail), and the scenarios `mep_campaign_drain_only` and
+`mep_campaign_min_blocks_refused` (fake `pbs_mep`, scripted, out of the sweep until proven; graders in
+`agentic/harness/campaign_checks.py`, hermetic tests in `test_mep_campaign_scenarios.py`). The fake `pbs_mep` template
+and schema now take `drain_period` (rendered only when sent), as Polaris's do: set the stack up again before the cells.
+- **The gate.** Known (rendered, or fixed by the template): `max_blocks`, `min_blocks` 0, `init_blocks` 0, `walltime`,
+  `nodes_per_block` 1, `max_idletime`; a fixed value the pool cannot use is `not_rendered` (naming it), a computed one
+  `unbounded`, a schema bound `schema`, an unreadable template `mep`. Rendered: `drain_period` always; `max_blocks` to
+  scale out; `available_accelerators` and `max_workers_per_node` to pin (`gpus` on a facility endpoint = one worker per
+  GPU). The pool's token: an unrendered `hpcb_pool` on an open schema (S3a), else `endpoint_setup`, else
+  `worker_init`, else refused.
+- **The terms:** node-hours where no billing weights are known; 3a's worst case with two walltimes after the horizon (no
+  `--deadline` reaches a facility's blocks). The idle release is the usual end, the walltime the sure one (#258, S6).
+- **Departures:** `drain_period` must render (§7's gate list omits it; 3a's `takes_pools` requires it); a template that
+  never sets `max_idletime` is not read as the engine's 120 s; a stop on a facility endpoint drains its campaigns
+  without asking (nothing there can be ended).
+
 ### Phase 4: shared service, restricted profile, Python API
 
 **Scope:**
