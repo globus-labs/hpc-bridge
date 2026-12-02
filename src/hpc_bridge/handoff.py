@@ -340,6 +340,21 @@ def readings(text: str, yaml_key: str) -> list[tuple[str, Any, Any]]:
         if m is None:
             if "{%" in line and re.search(rf"(?<![\w.]){key}\s*:", line):
                 out.append(("expr", None, None))
+            elif re.search(rf"[{{,]\s*{key}\s*:", line):
+                # an entry of an inline mapping — `job_status_kwargs: {max_idletime: 30, strategy_period: 5}` (fix
+                # round 1 of batch phase 3b: it had been read as absent): the value up to the entry's end, read as a
+                # line's would be; anything else in that place is not read
+                im = re.search(rf"[{{,]\s*{key}\s*:\s*(\{{\{{.*?\}}\}}|\"[^\"]*\"|'[^']*'|[^,{{}}\s]+)\s*[,}}]", line)
+                if im is None:
+                    out.append(("expr", None, None))
+                    continue
+                v = im.group(1)
+                if v.startswith("{{"):
+                    vm = _VALUE.fullmatch(v)
+                    out.append(("expr", None, None) if vm is None else
+                               ("var", vm.group(1), _literal(vm.group(2)) if vm.group(2) else _UNSET))
+                else:
+                    out.append(("lit", _literal(v), None))
             continue
         v = m.group(1)
         if "{{" in v or "{%" in v:

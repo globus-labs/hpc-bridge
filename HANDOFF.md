@@ -30,6 +30,10 @@ after an external cancel), when its user endpoint exits, about N min after the l
 walltime". The unit tier never touches the real `~/.globus_compute` (a scratch `GLOBUS_COMPUTE_USER_DIR` per test and a
 session-wide audit hook). Tests: `tests/test_campaign_phase3b.py`, `tests/test_token_store_guard.py`. Vault: design
 note "Phase 3b as built", `Modules/pool.md`.
+- **Fix round 1** (`tests/test_campaign_phase3b_r1.py`): teardown and an envelope's cancel drain facility campaigns
+  (`draining`, final); the in-block check holds until a near-end block goes and never bounces on an unknown end; inline
+  `max_idletime` read; qdel caveat; GPUs checked against the node. The Polaris seed states its nodes (4 A100s):
+  **re-ingest `alcf-polaris.yaml`** for facility users to get it.
 - **Live cells to run** (scripted, fake `pbs_mep`, out of the sweep until proven; set the stack up again first — the
   fake template now renders `drain_period`): `mep_campaign_drain_only`, `mep_campaign_min_blocks_refused`. Then a
   pinned pool on Polaris itself (billed: the user's yes).

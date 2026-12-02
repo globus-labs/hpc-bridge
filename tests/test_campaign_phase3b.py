@@ -478,10 +478,11 @@ async def test_the_terms_never_understate_a_facility_pool(tmp_path, monkeypatch,
 
 
 async def test_a_queue_minimum_charge_is_counted_per_block_on_a_facility_endpoint(tmp_path, monkeypatch):
-    """Red on main (refused `mep`). With a minimum charge every block is charged at least it: the bound counts blocks,
-    each living at least min(idle release, drain period, walltime)."""
-    from hpc_bridge import pool
-
+    """Red on main (refused `mep`). With a minimum charge every block is charged at least it: the bound must cover a
+    schedule that bills that way. Its floor is computed here, not by pool.worst_case (fix round 1: the test had restated
+    it): each of the 2 slots runs busy blocks back to back, each draining at its drain_period (1305 s) — parsl then
+    starts the next for the work still queued — so ⌈4 h ÷ 1305 s⌉ = 12 blocks a slot before the deadline, each charged
+    the 1 h minimum (its 1305 s run is less)."""
     entry = _polaris_entry(defaults={"partition": "debug", "walltime": "00:15:00", "max_blocks": 1,
                                      "partitions": [{"name": "debug", "kind": "whole_node", "cores": 32,
                                                      "billing": {"node": 1.0}, "min_charge_h": 1.0}]})
@@ -489,9 +490,10 @@ async def test_a_queue_minimum_charge_is_counted_per_block_on_a_facility_endpoin
     ask = await _open(app)
     assert ask.phase == "needs_confirmation", ask
     t = ask.terms
-    floor = pool.worst_case(max_blocks=2, rate=t.rate, walltime_s=1800, idle_s=t.max_idletime_s, min_charge_h=1.0,
-                            horizon_s=4 * 3600, drain_s=t.drain_period_s, scheduler="pbs")
-    assert t.min_charge_h == 1.0 and t.worst_case >= floor - 1e-3, (t, floor)
+    assert t.min_charge_h == 1.0 and t.drain_period_s == 1305 and t.rate == 1.0, t
+    blocks_a_slot = -(-4 * 3600 // 1305)          # 12
+    floor = 2 * blocks_a_slot * 1.0 * t.rate      # 2 slots × 12 blocks × the 1 h minimum
+    assert t.worst_case >= floor - 1e-3, (t.worst_case, floor)
 
 
 # ---- 3. drain-only ------------------------------------------------------------------------------------------------------

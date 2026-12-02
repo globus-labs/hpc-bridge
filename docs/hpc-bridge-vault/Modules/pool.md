@@ -40,27 +40,33 @@ Same tool, same pool keys; `gpus` there pins one worker per GPU.
   `min_blocks`, `init_blocks`, `nodes_per_block` and `walltime` must come out as the pool needs (else `not_rendered`,
   naming the template's value and the fix; computed: `unbounded`); the idle release is the template's, the pool's where
   it renders `max_idletime`, or the engine's 120 s where it sets none (said in the terms). `drain_period` is sent where
-  it renders; where it does not, `_admit` asks each chunk (`chunk_script(need_left_s=)`) to start a row only while its
-  block has `task_walltime_s` + the wrapper's tail + `batch.MARGIN_S` left — read in the block as every row's wrapper
-  reads it (`session_shell.REMAINING_SH`; unknown starts nothing) — sending the rest back (`HPCB_UNSTARTED <i> walltime
-  <s>`), and the pool sends nothing for `LATE_HOLD_S` (30 s). Pinning (`gpus`) needs `available_accelerators` and
+  it renders; where it does not, the terms say `row_walltime_check` and `_admit` asks each chunk
+  (`chunk_script(need_left_s=)`) to start no row while its block has less than `task_walltime_s` + the wrapper's tail
+  + `batch.MARGIN_S` left — read in the block as every row's wrapper reads it (`session_shell.REMAINING_SH`) — sending
+  the rest back (`HPCB_UNSTARTED <i> walltime <s left> <job>`): that block is recorded (blocks_seen; status names it) and
+  the pool sends nothing until it ends or idle-releases, whichever is first (min(its time left, max_idletime +
+  `LATE_IDLE_MARGIN_S`)), so it goes and new work gets a fresh block. An end that cannot be read starts the row; status
+  names such blocks (a row there may be cut at the walltime). Pinning (`gpus`) needs `available_accelerators` and
   `max_workers_per_node` rendered; `workers_per_node` needs `max_workers_per_node`; cores / memory_gb / whole_node only
   where the facility takes them (`takes_size_key`). The schema bounds every value (`schema`); a missing account is
   `needs_account`.
-- **The pool's own user endpoint** (spike S3a): the service keys a user endpoint on the config it is sent, so the pool's
-  number (`token`) rides as `hpcb_pool`, an unrendered key, on an open schema (Polaris), or at the start of `worker_init`
-  (`true hpcb_pool=<n>; <the facility's own>`) on a strict one; with neither, refused.
+- **The pool token (`hpcb_pool`)** (spike S3a): the service keys a user endpoint on the config it is sent, so the pool
+  token rides as an unrendered key on an open schema (Polaris), or at the start of `worker_init` (`true hpcb_pool=<n>;
+  <the facility's own>`) on a strict one; with neither, refused.
 - **The terms** (`_facility_plan`): the partition's billing where known, else node-hours (the envelope in the same
-  unit); `worst_case(…, after=2)`: no `--deadline` reaches a facility's blocks; the basis says the idle release is the
+  unit); `gpus` checked against the node's GPUs where the registry knows them (more, or any on a queue with none:
+  refused by name; fewer on a whole node: the node's real count said); `binds` without the SSH-only sentence; `worst_case(…, after=2)`: no `--deadline` reaches a facility's blocks; the basis says the idle release is the
   usual end and the walltime the sure one (`handoff.skipped_end`: S6's relaunched block was held past `max_idletime` to
   its user endpoint's exit). What else the user runs cannot be read there, so the cap covers this campaign alone and the
   yes opens it. The ask carries `user_endpoint_config`: the template keys it would send.
 - **The stop:** no channel (`channel_for` → None). `cancel(…, "abort")` is refused by name; `cancel(…, "drain")`
   (`_drained_facility`) pauses admission and answers `draining`, never `down`, with `blocks_left` from the rows' own
   reports (`_left_facility`: each job's latest end is its first row's start + the walltime; the user's own
-  qdel/scancel) and "draining — reservation held until <deadline>". `_refresh` closes such a campaign at its deadline,
-  by the clock, once nothing of it is out. `stop_endpoint` there drains every live campaign with no question
-  (`stop_keep`, `after_stop_facility`). `at_deadline: "abort"` is refused at the open.
+  qdel/scancel — only once nothing is queued or running, in the campaign's own scheduler's words; a block still
+  pending cannot be named) and "draining — reservation held until <deadline>". `_refresh` closes such a campaign at its deadline,
+  by the clock, once nothing of it is out. `stop_endpoint` and `teardown_endpoint` there drain every live campaign
+  with no question (`stop_keep`, `after_stop_facility`, which names them as they are after the pause, with their blocks);
+  an envelope's cancel drains them too (`jobs.cancel`), `draining` final there. `at_deadline: "abort"` is refused at the open.
 
 ## Not here (later)
 - The live proof of the facility cells (`mep_campaign_drain_only`, `mep_campaign_min_blocks_refused`) and of per-GPU

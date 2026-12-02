@@ -823,6 +823,9 @@ class CampaignTerms(BaseModel):
     walltime: str
     task_walltime_s: float
     drain_period_s: int
+    # where a facility's template renders no drain_period (0): each row starts only while its block has the row's
+    # task_walltime_s (+ its tail and margin) left, checked in the block itself
+    row_walltime_check: bool = False
     max_idletime_s: float
     rate: float
     unit: str = "billing units"

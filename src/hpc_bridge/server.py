@@ -1434,7 +1434,7 @@ async def _stop_endpoint(app: AppCtx, jobs: str | None = None, handoffs: str | N
     if camps:
         st = poolmode.after_stop(st, camps, campaigns or "keep", aborted)
     if fac_camps:
-        st = poolmode.after_stop_facility(st, fac_camps, campaigns)
+        st = poolmode.after_stop_facility(app, st, fac_camps, campaigns)
     if not items:
         return st
     if not ssh:
@@ -2082,7 +2082,11 @@ async def _teardown_endpoint(app: AppCtx, handoffs: str | None = None,
         if campaigns != "cancel":   # a teardown ends every user endpoint of the endpoint: each campaign's pool too
             return poolmode.stop_question(app, camps, op="teardown")
         await poolmode.stop_cancel(app, camps)
-    return await _teardown_endpoint_blocks(app)
+    # a facility endpoint's campaigns: drained before the detach, and named in its answer (phase 3b, fix round 1)
+    fac_camps = poolmode.live(app) if app.teardown_task is None and not _has_login_shape(app) else []
+    poolmode.stop_keep(app, fac_camps)
+    st = await _teardown_endpoint_blocks(app)
+    return poolmode.after_stop_facility(app, st, fac_camps, campaigns) if fac_camps else st
 
 
 async def _teardown_endpoint_blocks(app: AppCtx) -> EndpointStatus:

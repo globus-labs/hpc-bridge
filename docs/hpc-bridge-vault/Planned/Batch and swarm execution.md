@@ -725,13 +725,13 @@ again before the cells.
   Rendered where used: `max_blocks` to scale out; `available_accelerators` and `max_workers_per_node` to pin (`gpus` on a
   facility endpoint = one worker per GPU, A9); `max_workers_per_node` for `workers_per_node`. A key the template does
   not render is not sent; the ask shows the template keys it would send (`user_endpoint_config`).
-- **The pool's own user endpoint** (S3a): its number as an unrendered `hpcb_pool` on an open schema (Polaris), at the
-  start of `worker_init` on a strict one (`true hpcb_pool=<n>; …`); neither: refused.
+- **The pool token (`hpcb_pool`)** (S3a: the pool's own user endpoint): an unrendered key on an open schema
+  (Polaris), the start of `worker_init` on a strict one (`true hpcb_pool=<n>; …`); neither: refused.
 - **The checkpoint's rulings** (the user's, 2026-12-02):
   1. `drain_period` is optional: used where the template renders it; elsewhere (Delta, Anvil) the admission check moves
-     into the block — a chunk starts no row unless its block has `task_walltime_s` + the wrapper's tail + the margin
-     left (`session_shell.REMAINING_SH`, as every row's wrapper reads it; unknown starts nothing), the row goes back
-     unrun, and the pool sends nothing for 30 s.
+     into the block (`row_walltime_check`) — a chunk starts no row while its block has less than `task_walltime_s` +
+     the wrapper's tail + the margin left (`session_shell.REMAINING_SH`, as every row's wrapper reads it), the row goes
+     back unrun (fix round 1 below: how long the pool then waits, and an unknown end).
   2. A template that never sets `max_idletime` runs the engine's documented 120 s (S7), said in the terms ("idle
      release: 120 s — the engine's default; the template doesn't set it"); the worst case never depends on it.
   3. The wording wherever a text gives a min_blocks-0 block's idle release as its end (S6): "…or, if that is skipped
@@ -754,6 +754,34 @@ again before the cells.
   (`GLOBUS_COMPUTE_USER_DIR`, read by globus-compute-sdk 4.18 at every call; `HPC_BRIDGE_USER_DIR` too), and a
   session-wide audit hook fails the run if anything opens, lists, creates or changes a path under the real
   `~/.globus_compute` (both conftests).
+
+#### Phase 3b, fix round 1 (2026-12-02)
+
+The review's findings, each test-first (`tests/test_campaign_phase3b_r1.py`, 18 cases red on `924ec2a`):
+- **A teardown on a facility endpoint** drains its campaigns first (as the stop does) and answers `draining`, naming
+  each block job the rows reported; it had answered `down`.
+- **An envelope's cancel** drains a facility endpoint's campaigns at once (its abort cannot be done there) and says
+  `draining` is final there — never "call again until it says down".
+- **The in-block check** (`row_walltime_check`, now an explicit flag in the terms): a block too near its end that sends
+  a chunk's rows back gets nothing more until it ends (the time it reported left) or idle-releases (the pool's
+  max_idletime + 30 s), whichever is first — a 30 s hold had kept it busy, never released, its idle time billing; its
+  job is recorded (status and the drain name it). An end that cannot be read (PBS with no readable stime, Slurm with
+  neither SLURM_JOB_END_TIME nor squeue) starts the row, and status says so: never a bounce forever.
+- **The idle release is read in both forms**: an inline `job_status_kwargs: {max_idletime: N}` (`handoff.readings`, so
+  the handoff too); the engine's 120 s only where the key is truly absent. An inline 30 s had been read as 120 s and the
+  bound understated on a minimum-charge queue.
+- **The qdel advice** carries handoff's caveat (only once nothing is queued or running: a cancel while work is queued
+  gets a replacement block), says a block still pending cannot be named, and uses the campaign's own scheduler.
+- **The stop's answer** names the campaigns as they are after the pause, and their blocks with `bill_until` and qdel.
+- **Pinning** is checked against the node's GPUs where the registry knows them: more is refused by name, a queue with
+  none too; fewer on a whole node says the node's real count and how many are pinned; unknown is accepted and said.
+  The Polaris seed now states its queues' nodes (32 cores, 512 GB, 4 A100s; whole nodes): **the published registry
+  needs a re-ingest** for facility users to get it.
+- **The token-store guard prevents** as well as detects: both conftests set the scratch `GLOBUS_COMPUTE_USER_DIR` /
+  `HPC_BRIDGE_USER_DIR` (and the guard) at import, and the audit hook watches rmdir, utime, truncate and relative paths
+  too.
+- **Plain words:** "one-node block(s), billed in node-hours"; `drain_period` by its name (a campaign's drain is
+  another thing); one name, "pool token (`hpcb_pool`)"; a facility campaign's `binds` without the SSH-only sentence.
 
 ### Phase 4: shared service, restricted profile, Python API
 
