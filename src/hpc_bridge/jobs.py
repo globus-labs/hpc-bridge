@@ -6,8 +6,9 @@
   hpc-bridge starts: every job reserves its worst case before it is submitted (`Ledger.reserve_job`, one BEGIN
   IMMEDIATE), and a compute block confirmed while it is open is admitted against it (`block_admission`). It belongs to
   the session that approved it (`AppCtx.session_token`): another session — a restarted server too — asks again, naming
-  what remains. Its deadline is required (24 h by default, at most 168) and every Slurm job carries it (`--deadline`,
-  in the cluster's own local time: no TZ is forced on sbatch, which would reach the job); on PBS it is soft.
+  what remains. Its deadline is required (24 h by default, at most 168) and every Slurm job hpc-bridge submits carries
+  it (`--deadline`, in the cluster's own local time: no TZ is forced on sbatch, which would reach the job); on PBS it is
+  soft. A job the user submitted themselves and adopted carries none (`_adopt_row`).
   `HPC_BRIDGE_ENVELOPE_MAX` bounds the SUM of the open envelopes' caps per facility and account — every account an
   envelope admits — checked in the transaction that opens or widens one.
 - **Jobs mode** (`submit_job`): SSH facilities only — a facility MEP has no free status or cancel channel. The command
@@ -469,7 +470,7 @@ def _bills_note(info: EnvelopeInfo) -> str:
     here (the demo of 2026-11-03 listed a CANCELLED job "+ 0")."""
     live = [j for j in info.jobs if j.committed > 0 or j.state in ("RUNNING", "PENDING", "HELD", "RESERVED")]
     parts = [f"{j.job_id} ({j.native_id or 'not submitted'}, {j.state}"
-             + (", appeared while your approved command ran, no envelope deadline" if j.unheld else "")
+             + (", adopted, no envelope deadline" if j.unheld else "")
              + (f", held by a site limit: {j.reason}" if j.state == "PENDING" and site_limit(j.reason) else "")
              + f", {_g(j.charged)} charged, up to {_gu(j.committed)} more)" for j in live]
     parts += [f"job {u.native_id} ({u.name or '?'}, {u.state}: "
@@ -1128,7 +1129,7 @@ async def _submit_spec(app: AppCtx, spec: Spec, req: EnvelopeRequest, hours: flo
     if exclude_jobs and confirm_spend:
         led.exclude_jobs(mine["id"], exclude_jobs)
         for j in led.jobs(envelope_id=mine["id"]):   # an adopted job the user says was not from their command
-            if j.get("unheld") and _base(j.get("native_id")) in {_base(x) for x in exclude_jobs}:
+            if j.get("hand") and _base(j.get("native_id")) in {_base(x) for x in exclude_jobs}:
                 led.update_job(j["id"], state="refused", reason="the user said it was not from the approved command")
     if (why := _limits_refusal(None, mine, spec)) is not None:
         return JobStatus(phase="needs_confirmation", reason="envelope_limit", envelope=envelope_info(app, mine),
@@ -1783,6 +1784,7 @@ class _Request:
     name: str
     deadline: float | None = None   # Slurm's Deadline, read back (UTC); None: none set (or PBS: soft)
     state: str = "PENDING"
+    elapsed_s: float = 0.0          # how long it has run (Slurm's RunTime, PBS's resources_used.walltime)
 
 
 def _slurm_time(s: str | None) -> float | None:
@@ -1829,7 +1831,8 @@ def _slurm_request(native: str, text: str) -> _Request | None:
     return _Request(native, float(bill), wall, max(tasks, 1), nodes, kv.get("Partition") or None,
                     acct if acct not in (None, "", "(null)") else None,
                     kv.get("JobState") == "PENDING" and "held" in (kv.get("Reason") or "").lower(),
-                    kv.get("JobName") or "", _slurm_time(kv.get("Deadline")), kv.get("JobState") or "PENDING")
+                    kv.get("JobName") or "", _slurm_time(kv.get("Deadline")), kv.get("JobState") or "PENDING",
+                    float(_parse_hhmmss(kv.get("RunTime"))))
 
 
 def _pbs_request(native: str, text: str) -> _Request | None:
@@ -1848,9 +1851,10 @@ def _pbs_request(native: str, text: str) -> _Request | None:
             return None
         tasks = meter.range_count(str(j["array_indices_submitted"])) if j.get("array_indices_submitted") else 1
         st = str(j.get("job_state") or "Q")
+        used = meter._pbs_secs((j.get("resources_used") or {}).get("walltime")) or 0.0
         return _Request(native, float(ncpus), wall, tasks, int(rl.get("nodect") or 1), j.get("queue"),
                         j.get("Account_Name"), st == "H", str(j.get("Job_Name") or ""), None,
-                        meter._PBS_STATE.get(st, "PENDING"))
+                        meter._PBS_STATE.get(st, "PENDING"), float(used))
     return None
 
 
@@ -1896,6 +1900,28 @@ def _worst(app: AppCtx, r: _Request, *, horizon_s: float = 0.0) -> tuple[float, 
     min_h = shape.min_charge_h if shape is not None else None
     wall = r.walltime_s if r.walltime_s > 0 else horizon_s
     return r.tasks * r.rate * max(wall / 3600, min_h or 0.0), min_h
+
+
+def _adopt_horizon(e: dict[str, Any], r: _Request) -> float:
+    """The walltime an adopted job with no time limit of its own is held to: what it has run, and on to the
+    envelope's deadline — as the meter held it before it was adopted."""
+    return r.elapsed_s + max(0.0, float(e["deadline"]) - _now())
+
+
+def _adopt_row(app: AppCtx, e: dict[str, Any], job_id: str, native: str, r: _Request, *, session: str,
+               **fields: Any) -> float:
+    """Ledger a job the user submitted themselves — adopted after a hand submit (D2) or by submit_job(adopt=…) — and
+    return its worst case. Both ways the same: reserved at its full request, never below the queue's minimum, and one
+    with no time limit to the envelope's deadline (it never frees room it holds: review 2026-12, #2); recorded with NO
+    envelope deadline (`unheld`), because it carries none, so the deadline's abort never cancels it (#6)."""
+    horizon = _adopt_horizon(e, r)
+    worst, min_h = _worst(app, r, horizon_s=horizon)
+    _ledger(app).reserve_job(e["id"], job_id, session=session, worst_case=worst, tasks=r.tasks, nodes=r.nodes,
+                             account=r.account, partition=r.partition, source="adopt", native_id=native,
+                             state={"RUNNING": "running"}.get(r.state, "held" if r.held else "queued"),
+                             scheduler=scheduler_of(app), walltime_s=r.walltime_s or horizon, rate=r.rate,
+                             min_charge_h=min_h, deadline=None, unheld=1, **fields)
+    return worst
 
 
 @dataclass
@@ -2000,19 +2026,13 @@ async def _adopt_from(app: AppCtx, h: dict[str, Any], e: dict[str, Any] | None, 
     if take:
         await tick(app, envelope_ids=[e["id"]], also_known={_base(x) for x in take})
         e = led.envelope(e["id"]) or e
-    horizon = max(0.0, float(e["deadline"]) - now)
     words: list[str] = []
     for n in take:
         if _base(n) in {_base(j["native_id"]) for j in led.jobs() if j.get("native_id")}:
             continue   # another reconciliation took it meanwhile
-        r = reqs[_base(n)]
-        worst, min_h = _worst(app, r, horizon_s=horizon)
         job_id = _new_id("job")
-        led.reserve_job(e["id"], job_id, session=str(e["approved_by"]), worst_case=worst, tasks=r.tasks,
-                        nodes=r.nodes, account=r.account, partition=r.partition, source="adopt", native_id=n,
-                        state={"RUNNING": "running"}.get(r.state, "held" if r.held else "queued"), scheduler=sched,
-                        walltime_s=r.walltime_s or horizon, rate=r.rate, min_charge_h=min_h, deadline=None,
-                        hand=token, unheld=1, ignore_owner=True, reason="appeared while your approved command ran")
+        worst = _adopt_row(app, e, job_id, n, reqs[_base(n)], session=str(e["approved_by"]), hand=token,
+                           ignore_owner=True, reason="appeared while your approved command ran")
         words.append(f"{job_id} (scheduler job {n}, at most {_gu(worst)} {UNIT})")
     gave_up = [x for x in fresh if _base(x) in tried and _base(x) not in reqs]
     pending = [x for x in fresh if _base(x) not in tried]
@@ -2119,8 +2139,9 @@ async def reconcile_pending(app: AppCtx, *, budget_s: float = RECONCILE_BUDGET_S
 async def _adopt_existing(app: AppCtx, native: str, *, req: EnvelopeRequest, confirm_spend: bool) -> JobStatus:
     """submit_job(adopt=<id>): a job already submitted by hand (before the envelope, or out of the gate's sight) is
     brought under this session's envelope — ledgered, reserved at its full request (never below the queue's minimum
-    charge), metered, ended by a stop's cancel. It is never cancelled for not fitting: it already runs; the user is
-    asked."""
+    charge; one with no time limit to the envelope's deadline), metered, ended by a stop's cancel. It carries no
+    envelope deadline, so the deadline never cancels it (`_adopt_row`). It is never cancelled for not fitting: it
+    already runs; the user is asked."""
     e, _orphan = find_envelope(app, None)
     if e is None:
         envs = [x for x in _ledger(app).envelopes(facility=facility_key(app), states=ENVELOPE_ADMITTING)
@@ -2133,7 +2154,7 @@ async def _adopt_existing(app: AppCtx, native: str, *, req: EnvelopeRequest, con
     r = reqs.get(native)
     if r is None:
         return _refused(f"job {native}: the scheduler did not describe it (gone, or not the user's)")
-    worst, min_h = _worst(app, r)
+    worst, _min_h = _worst(app, r, horizon_s=_adopt_horizon(e, r))
     if not confirm_spend:
         return JobStatus(phase="needs_confirmation", reason="adopt", envelope=envelope_info(app, e),
                          notice=(f"Job {native} would be counted against envelope {e['id']} at its full request "
@@ -2142,18 +2163,17 @@ async def _adopt_existing(app: AppCtx, native: str, *, req: EnvelopeRequest, con
     await tick(app, envelope_ids=[e["id"]], also_known={_base(native)})
     job_id = _new_id("job")
     try:
-        _ledger(app).reserve_job(e["id"], job_id, session=app.session_token, worst_case=worst, tasks=r.tasks,
-                                 nodes=r.nodes, account=r.account, partition=r.partition, source="adopt",
-                                 native_id=native, state="running" if r.state == "RUNNING" else "queued",
-                                 scheduler=scheduler_of(app), walltime_s=r.walltime_s, rate=r.rate,
-                                 min_charge_h=min_h, deadline=float(e["deadline"]))
+        worst = _adopt_row(app, e, job_id, native, r, session=app.session_token)
     except EnvelopeError as exc:
         return JobStatus(phase="needs_confirmation", reason="envelope_exhausted", envelope=envelope_info(app, e),
                          notice=f"Job {native} does not fit envelope {e['id']}: {exc}. It runs on, uncounted by the "
                                 "envelope's admission; ask the user (raise the cap, or cancel it).")
     row = _ledger(app).job(job_id) or {}
     return JobStatus(phase="queued", job=job_info(row), envelope=envelope_info(app, e),
-                     notice=f"job {native} adopted as {job_id} into envelope {e['id']} (at most {_gu(worst)} {UNIT}).")
+                     notice=(f"job {native} adopted as {job_id} into envelope {e['id']} (at most {_gu(worst)} {UNIT}). "
+                             "No envelope deadline is applied to it (it runs to its own walltime): hpc-bridge never "
+                             f"cancels it on its own — stop_endpoint asks about it by name, and cancel('{job_id}', "
+                             "'abort') ends it."))
 
 
 # ---- the compute block, admitted against the envelope ----------------------------------------------------------------
@@ -2280,7 +2300,8 @@ def _jobs_words(app: AppCtx, rows: list[dict[str, Any]]) -> str:
                    + (f", {info.reason}" if info.reason else "") + f", up to {_gu(info.committed)} {UNIT} more, "
                    f"envelope {j['envelope_id']}"
                    + (f", on {where}: connect_facility to it to cancel it" if where and where != fac else "")
-                   + (", appeared while your approved command ran, no envelope deadline" if j.get("unheld") else "")
+                   + ((", appeared while your approved command ran" if j.get("hand") else ", adopted")
+                      + ", no envelope deadline" if j.get("unheld") else "")
                    + ")")
     return "; ".join(out)
 

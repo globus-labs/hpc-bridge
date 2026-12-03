@@ -500,7 +500,7 @@ def scontrol(argv: list[str], st: dict[str, Any]) -> int:
               if j.get("deadline_epoch") else "N/A")
         print(f"JobId={j['id']} JobName={j['name']}{arr} UserId={j['user']}(1000) Account={j['account'] or '(null)'} "
               f"JobState={j['state']} Reason={j['reason']} Partition={j['partition']} "
-              f"TimeLimit={_hms(j['timelimit_min'])} NumNodes={j['nodes']}-{j['nodes']} NumCPUs={_bill(j)} "
+              f"RunTime={_hms(int(j.get('elapsed') or 0) / 60)} TimeLimit={_hms(j['timelimit_min'])} NumNodes={j['nodes']}-{j['nodes']} NumCPUs={_bill(j)} "
               f"ReqTRES={_tres(j)},mem=4000M AllocTRES={alloc} Comment={j.get('comment') or '(null)'} "
               f"Deadline={dl}")
         return 0

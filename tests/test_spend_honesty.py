@@ -104,3 +104,56 @@ async def test_1_a_warm_billed_block_says_its_spend_is_not_known(monkeypatch):
     res = await _ensure_endpoint_up(app, shape="compute", confirm_spend=True)
     assert res.status == "up" and res.session_spend is None, res
     assert "not known" in (res.notice or "") and "not a free tier" in (res.notice or ""), res.notice
+
+
+# ---- #2 and #6: submit_job(adopt=…) — a job with no time limit, and no envelope deadline ----------------------------
+
+@pytest.fixture
+def world(tmp_path):
+    sched = FakeSched(tmp_path / "sched", user="u")
+    return SimpleNamespace(tmp=tmp_path, sched=sched, app=_app(tmp_path, sched))
+
+
+async def test_2_adopting_a_job_with_no_time_limit_never_frees_envelope_room(world, monkeypatch):
+    from hpc_bridge import jobs, server
+
+    out = await _confirmed(world.app, command="sleep 60", partition="main", envelope={"cap": 400})
+    eid = out.envelope.envelope_id
+    # the user's own job, started outside hpc-bridge, no time limit, running 10 min at 4 billing units an hour
+    nid = world.sched.add_job(name="mine", state="RUNNING", elapsed=600, billing=4, timelimit_raw="UNLIMITED",
+                              partition="main", reason="None")
+    before = await server._status(world.app, eid)
+    real = jobs._req_cmd   # the fake prints TimeLimit as HH:MM:SS: rewritten to Slurm's UNLIMITED on the way back
+    monkeypatch.setattr(jobs, "_req_cmd", lambda s: real(s) + " | sed 's/TimeLimit=[^ ]*/TimeLimit=UNLIMITED/'")
+    ad = await jobs.submit_job(world.app, adopt=nid, confirm_spend=True)
+    assert ad.phase in ("queued", "running"), ad
+    row = next(j for j in world.app.ledger.jobs(envelope_id=eid) if j.get("native_id") == nid)
+    horizon = float(world.app.ledger.envelope(eid)["deadline"]) - time.time()
+    assert row["worst_case"] >= 4 * (horizon - 120) / 3600, row      # held to the envelope's horizon, never 0
+    assert row["walltime_s"] >= horizon - 120, row
+    after = await server._status(world.app, eid)
+    # (0.01: the fake's elapsed stands still while the real clock moves between the two reads; the bug freed 96)
+    assert after.envelope.remaining <= before.envelope.remaining + 0.01, (before.envelope, after.envelope)
+
+
+async def test_6_an_adopted_job_carries_no_envelope_deadline_and_is_never_cancelled_by_it(world, monkeypatch):
+    from hpc_bridge import jobs
+
+    out = await _confirmed(world.app, command="sleep 60", partition="main",
+                           envelope={"cap": 400, "deadline_hours": 2, "at_deadline": "abort"})
+    eid = out.envelope.envelope_id
+    nid = world.sched.add_job(name="mine", state="PENDING", reason="Priority", billing=4, timelimit_min=60,
+                              partition="main")
+    ad = await jobs.submit_job(world.app, adopt=nid, confirm_spend=True)
+    row = next(j for j in world.app.ledger.jobs(envelope_id=eid) if j.get("native_id") == nid)
+    assert row["deadline"] is None and row["unheld"], row            # the truth: it carries no --deadline
+    assert "no envelope deadline" in (ad.notice or "").lower(), ad.notice
+    real_now = jobs._now
+    monkeypatch.setattr(jobs, "_now", lambda: real_now() + 2 * 3600 + 3700)   # past the deadline and its walltime
+    world.app.machine = "otherhpc"                                   # (b) a stop bound to another facility
+    listed = [j["native_id"] for j in await jobs.billing_jobs(world.app)]
+    world.app.machine = "fakehpc"
+    assert nid in listed, listed                                      # it can still bill: it is still listed
+    await jobs.tick(world.app, envelope_ids=[eid])                    # (a) the deadline's abort
+    assert world.sched.job(nid)["state"] == "PENDING", world.sched.calls("scancel")   # the user's job runs on
+    assert [nid] not in [c[1:] for c in world.sched.calls("scancel")]
