@@ -119,11 +119,13 @@ class EnvelopeLimit(EnvelopeError):
 
 class EnvelopeCeiling(EnvelopeError):
     """HPC_BRIDGE_ENVELOPE_MAX: the sum of the open envelopes' caps on a facility and account would pass the ceiling.
-    `open_caps`: what is open already on the account it binds; `ceiling`; `account`."""
+    `open_caps`: what is open already on the account it binds; `ceiling`; `account`; `clash`: why the caps cannot be
+    added at all (`unit_clash`: they count different units), else None."""
 
-    def __init__(self, msg: str, *, open_caps: float, ceiling: float, account: str | None) -> None:
+    def __init__(self, msg: str, *, open_caps: float, ceiling: float, account: str | None,
+                 clash: str | None = None) -> None:
         super().__init__(msg)
-        self.open_caps, self.ceiling, self.account = open_caps, ceiling, account
+        self.open_caps, self.ceiling, self.account, self.clash = open_caps, ceiling, account, clash
 
 
 def envelope_accounts(e: dict[str, Any]) -> list[str]:
@@ -132,14 +134,39 @@ def envelope_accounts(e: dict[str, Any]) -> list[str]:
     return got or [e.get("account") or ""]
 
 
-def _ceiling_check(c: sqlite3.Connection, *, facility: str | None, accounts: Iterable[str], cap: float,
-                   ceiling: float | None, except_id: str | None = None) -> None:
+def unit_clash(envs: Iterable[dict[str, Any]], *, accounts: Iterable[str], unit: str, ceiling_unit: str | None,
+               except_id: str | None = None) -> str | None:
+    """Why a cap in `unit` cannot be added to the ceiling's sum, or None: the ceiling counts another unit, or an
+    envelope still open (of `envs`) on one of `accounts` does. Caps in different units are never added: an Aurora or
+    Polaris envelope counts node-hours (a PBS queue with no charge weights), a ceiling set as a bare number and an
+    envelope opened before that change count billing units."""
+    if ceiling_unit is not None and unit != ceiling_unit:
+        return (f"this envelope counts {unit}, and caps in different units are never added: the operator can state "
+                f"the ceiling in {unit} (HPC_BRIDGE_ENVELOPE_MAX=\"N {unit}\")")
+    accts = list(accounts)
+    for e in envs:
+        other = str(e.get("unit") or unit)
+        if e["id"] != except_id and other != unit and any(a in envelope_accounts(e) for a in accts):
+            return (f"envelope {e['id']}, still open on this facility and account, counts {other} and this one {unit}, "
+                    "and caps in different units are never added: close that envelope first")
+    return None
+
+
+def _ceiling_check(c: sqlite3.Connection, *, facility: str | None, accounts: Iterable[str], cap: float, unit: str,
+                   ceiling: float | None, ceiling_unit: str | None = None, except_id: str | None = None) -> None:
     """Inside the caller's transaction: the new cap plus the caps of every other envelope still open on the facility
-    that admits one of `accounts` stays within the ceiling (review B7: every account an envelope admits counts)."""
+    that admits one of `accounts` stays within the ceiling (review B7: every account an envelope admits counts) — and
+    every one of them counts the same unit (`unit_clash`)."""
     if ceiling is None:
         return
     rows = [dict(r) for r in c.execute("select * from envelope where facility is ? and state in "
                                        "('open','exhausted','draining')", (facility,))]
+    accounts = list(accounts)
+    if (clash := unit_clash(rows, accounts=accounts, unit=unit, ceiling_unit=ceiling_unit,
+                            except_id=except_id)) is not None:
+        named = f" {ceiling_unit}" if ceiling_unit else ""
+        raise EnvelopeCeiling(f"the ceiling of {ceiling:g}{named}: {clash}", open_caps=0.0, ceiling=float(ceiling),
+                              account=None, clash=clash)
     for acct in accounts:
         open_caps = sum(float(e["cap"]) for e in rows if e["id"] != except_id and acct in envelope_accounts(e))
         if open_caps + float(cap) > float(ceiling) + 1e-9:
@@ -705,7 +732,13 @@ _ADDED_COLUMNS = {"batch": [("owner_start", "text"), ("want_at", "real"),
                   "swarm": [("job_id", "text"), ("envelope_id", "text"), ("mailbox", "text"), ("heartbeat", "real"),
                             ("coordinator_call", "real"), ("started_at", "real"), ("stop", "text default 'none'"),
                             ("stop_at", "real"), ("stop_step_at", "real"),
-                            ("submit_task", "text")],   # the qsub's task id while the claim's submit is undecided
+                            ("submit_task", "text"),   # the qsub's task id while the claim's submit is undecided
+                            # (stage B r6) 1 when its close was decided without evidence (its qsub answered with no
+                            # id and no job of its name was listed): the sweeper reads its name until its deadline
+                            ("sweep", "integer default 0"),
+                            # (stage B r6) the scratch root its own login session (its qsub's) is under, until that
+                            # session's cwd and env files are reset on the login node after the swarm ends
+                            ("session_root", "text")],
                   # the asking server's pid namespace (Linux: /proc/self/ns/pid) — a pid of another namespace sharing
                   # the state dir is never read here as gone (the restart block review's liveness nit) — and its
                   # machine's stable identity (review round 2: never the hostname, which a laptop's network changes)
@@ -1418,13 +1451,14 @@ class Ledger:
                      accounts: Iterable[str] | None = None, partitions: Iterable[str] | None = None,
                      at_deadline: str = "drain", site_backstop: str | None = None,
                      ceiling: float | None = None, now: float | None = None,
-                     max_concurrent_blocks: int | None = None) -> str:
-        """Open an envelope. With `ceiling` (HPC_BRIDGE_ENVELOPE_MAX) the sum of the open caps is checked in the SAME
-        BEGIN IMMEDIATE transaction as the insert, on every account it admits (`EnvelopeCeiling`)."""
+                     max_concurrent_blocks: int | None = None, ceiling_unit: str | None = None) -> str:
+        """Open an envelope. With `ceiling` (HPC_BRIDGE_ENVELOPE_MAX, counting `ceiling_unit`) the sum of the open caps
+        is checked in the SAME BEGIN IMMEDIATE transaction as the insert, on every account it admits, and never across
+        units (`EnvelopeCeiling`)."""
         at = time.time() if now is None else now
         with self._tx(immediate=True) as c:
-            _ceiling_check(c, facility=facility, accounts=list(accounts or []) or [account or ""], cap=cap,
-                           ceiling=ceiling)
+            _ceiling_check(c, facility=facility, accounts=list(accounts or []) or [account or ""], cap=cap, unit=unit,
+                           ceiling=ceiling, ceiling_unit=ceiling_unit)
             c.execute("insert into envelope (id, created_at, facility, endpoint_id, account, unit, cap, max_jobs, "
                       "max_nodes_per_block, accounts, partitions, deadline, at_deadline, site_backstop, approved_by, "
                       "approved_at, owner_host, owner_pid, owner_start, state, max_concurrent_blocks) "
@@ -1459,19 +1493,21 @@ class Ledger:
         with self._tx(immediate=True) as c:
             c.execute(f"update envelope set {cols} where id = ?", (*fields.values(), envelope_id))
 
-    def set_cap(self, envelope_id: str, cap: float, *, ceiling: float | None = None) -> None:
+    def set_cap(self, envelope_id: str, cap: float, *, ceiling: float | None = None,
+                ceiling_unit: str | None = None) -> None:
         """The user's yes to a new cap, checked against the ceiling in the same transaction."""
         with self._tx(immediate=True) as c:
             r = c.execute("select * from envelope where id = ?", (envelope_id,)).fetchone()
             if r is None:
                 raise EnvelopeClosed(f"no envelope {envelope_id}")
             e = dict(r)
-            _ceiling_check(c, facility=e["facility"], accounts=envelope_accounts(e), cap=cap, ceiling=ceiling,
-                           except_id=envelope_id)
+            _ceiling_check(c, facility=e["facility"], accounts=envelope_accounts(e), cap=cap, unit=str(e["unit"]),
+                           ceiling=ceiling, ceiling_unit=ceiling_unit, except_id=envelope_id)
             c.execute("update envelope set cap = ? where id = ?", (float(cap), envelope_id))
 
     def rebind_envelope(self, envelope_id: str, *, session: str, owner: Owner, cap: float | None = None,
-                        ceiling: float | None = None, now: float | None = None) -> None:
+                        ceiling: float | None = None, now: float | None = None,
+                        ceiling_unit: str | None = None) -> None:
         """The user's yes in a later session: the envelope is this session's from now on (its cap raised or lowered
         when the yes named one, within the ceiling)."""
         at = time.time() if now is None else now
@@ -1481,7 +1517,8 @@ class Ledger:
                 if r is not None:
                     e = dict(r)
                     _ceiling_check(c, facility=e["facility"], accounts=envelope_accounts(e), cap=cap,
-                                   ceiling=ceiling, except_id=envelope_id)
+                                   unit=str(e["unit"]), ceiling=ceiling, ceiling_unit=ceiling_unit,
+                                   except_id=envelope_id)
             c.execute("update envelope set approved_by = ?, approved_at = ?, owner_host = ?, owner_pid = ?, "
                       "owner_start = ?, cap = coalesce(?, cap) where id = ?",
                       (session, at, owner.host, owner.pid, owner.started, cap, envelope_id))

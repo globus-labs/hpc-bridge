@@ -476,12 +476,18 @@ def info_of(row: dict[str, Any], deadline_at: float | None = None) -> SwarmInfo:
 # ---- the submit ------------------------------------------------------------------------------------------------------
 
 def ceiling_refusal(app: AppCtx, terms: SwarmTerms) -> str | None:
-    """HPC_BRIDGE_ENVELOPE_MAX: the swarm's cap with the open envelopes' on its facility and account must fit."""
-    top, open_caps = jobs._ceiling_room(app, [terms.account or ""])
-    if top is not None and open_caps + float(terms.cap) > top + 1e-9:
-        return (f"the swarm's cap {terms.cap:g} with the {open_caps:g} already open on this facility and account would "
-                f"pass HPC_BRIDGE_ENVELOPE_MAX ({top:g}, the operator's ceiling on open budgets): ask for a smaller "
-                "swarm, or close another budget first")
+    """HPC_BRIDGE_ENVELOPE_MAX: the swarm's cap with the open envelopes' on its facility and account must fit — never
+    added across units (node-hours to billing units)."""
+    top, open_caps, clash = jobs._ceiling_room(app, [terms.account or ""], terms.unit)
+    if top is None:
+        return None
+    if clash is not None:
+        return (f"HPC_BRIDGE_ENVELOPE_MAX, the operator's ceiling on open budgets, is {top:g} {jobs.ceiling_unit()}; "
+                f"the swarm's budget is its envelope: {clash}")
+    if open_caps + float(terms.cap) > top + 1e-9:
+        return (f"the swarm's cap {terms.cap:g} {terms.unit} with the {open_caps:g} already open on this facility and "
+                f"account would pass HPC_BRIDGE_ENVELOPE_MAX ({top:g} {terms.unit}, the operator's ceiling on open "
+                "budgets): ask for a smaller swarm, or close another budget first")
     return None
 
 
@@ -490,12 +496,15 @@ class SubmitResult:
         self.job, self.reason, self.notice = job, reason, notice
 
 
-def _fail_submit(led: Ledger, sid: str, job_id: str | None, env_id: str | None, why: str) -> None:
+def _fail_submit(led: Ledger, sid: str, job_id: str | None, env_id: str | None, why: str, *,
+                 sweep: bool = False) -> None:
+    """The submit failed: its job refused, its envelope closed, the swarm closed. `sweep`: decided without evidence
+    (no job of its name was listed, yet its qsub may have run): the sweeper reads its name until its deadline."""
     if job_id:
         led.update_job(job_id, state="refused", reason=why[:300])
     if env_id:
         led.update_envelope(env_id, state="closed", closed_at=_now(), close_reason="its swarm's submit failed")
-    led.update_swarm(sid, job_id=None)
+    led.update_swarm(sid, job_id=None, **({"sweep": 1} if sweep else {}))
     led.finish_swarm(sid, reason=f"its submit failed: {why}"[:300], now=_now())
 
 
@@ -565,7 +574,7 @@ async def _submit(app: AppCtx, led: Ledger, row: dict[str, Any], deadline_at: fl
     try:
         led.add_envelope(env_id, facility=jobs.facility_key(app), account=t.account, unit=t.unit, cap=float(t.cap),
                          deadline=deadline_at, approved_by=sid, owner=batch.owner_of(app),
-                         endpoint_id=app.state.endpoint_id, ceiling=jobs.ceiling())
+                         endpoint_id=app.state.endpoint_id, ceiling=jobs.ceiling(), ceiling_unit=jobs.ceiling_unit())
     except EnvelopeCeiling as exc:
         _fail_submit(led, sid, None, None, str(exc))
         return SubmitResult(None, "envelope_ceiling", f"Nothing was submitted: {exc}. The swarm is closed.")
@@ -597,6 +606,7 @@ async def _submit(app: AppCtx, led: Ledger, row: dict[str, Any], deadline_at: fl
         return SubmitResult(None, "closed", (f"Swarm {sid} was {now_row['state']} before its job was submitted "
                                              f"({why}): nothing was submitted, nothing bills."))
     ids.sent = True                          # from here the job may reach the scheduler, whatever comes back
+    led.update_swarm(sid, session_root=app.scratch_root)   # its own login session: reset when the swarm ends
     out = await _qsub(app, sid, job_id, path, spec)
     task = getattr(out, "globus_task_id", None) or getattr(out, "task_id", None)
     if getattr(out, "phase", None) == "running" and task:
@@ -641,8 +651,9 @@ async def _decide(app: AppCtx, led: Ledger, row: dict[str, Any], job_id: str, en
             return SubmitResult(None, notice=(f"its {word} answered with no job id, and its job could not be looked up "
                                               f"yet ({got}): nothing is decided; hpc-bridge looks again on its next "
                                               f"tick. Call open_swarm(swarm_id=\"{sid}\") again shortly"))
-        if found == "none":
-            _fail_submit(led, sid, job_id, env_id, f"{word} answered with no job id and no job of its name is listed")
+        if found == "none":   # no evidence either way: its name is swept until its deadline
+            _fail_submit(led, sid, job_id, env_id, f"{word} answered with no job id and no job of its name is listed",
+                         sweep=True)
             return SubmitResult(None, "submit_failed", f"{word} answered with no job id, and no job of the swarm's "
                                 "name is listed: it never reached the scheduler, nothing bills. The swarm is closed; "
                                 "ask for it again.")
@@ -1405,16 +1416,30 @@ async def tick(app: AppCtx) -> None:
                 row = _record_task_id(app, row)
                 if not _submitting_here(app, row["id"]):
                     await settle_claim(app, row)
+                _undecided_at_deadline(led, row["id"], now)
                 continue
             await _tick_one(app, row, now)
         except Exception:  # noqa: BLE001 - one swarm's failed look never skips the others'; its next tick tries again
             pass
     await sweep(app)
     await run_stops(app)
+    await reset_sessions(app)
 
 
 def _submitting_here(app: AppCtx, sid: str) -> bool:
     return sid in SUBMITTING
+
+
+def _undecided_at_deadline(led: Ledger, sid: str, now: float) -> None:
+    """An open swarm whose submit is still undecided (its qsub's task never answered) at its deadline: `closing`, so
+    the sweeper decides it — a job of its name ended by its id, or none ever appeared — with no agent's call."""
+    row = led.swarm(sid)
+    if row is None or row["state"] != "open" or row.get("job_id") != "submitting":
+        return
+    dl = deadline_of(led, row)
+    if dl is not None and now >= dl:
+        led.close_swarm(sid, reason="its deadline passed with its submit still undecided (its qsub's task never "
+                                    "answered)", now=now)
 
 
 async def _tick_one(app: AppCtx, row: dict[str, Any], now: float) -> None:
@@ -1544,6 +1569,7 @@ async def reconcile(app: AppCtx) -> None:
         if row["job_id"] == "submitting":
             if not _submitting_here(app, row["id"]):   # never this process's own submit in flight (live, Aurora)
                 await settle_claim(app, row)
+            _undecided_at_deadline(led, row["id"], now)
             continue
         dl = deadline_of(led, row)
         if dl is not None and now >= dl and row["state"] == "open":
@@ -1553,6 +1579,7 @@ async def reconcile(app: AppCtx) -> None:
         await _renew(app, row, now)
     await sweep(app)
     await run_stops(app)
+    await reset_sessions(app)
 
 
 # ---- the sweeper: the backstop ---------------------------------------------------------------------------------------
@@ -1594,9 +1621,11 @@ def _parse_named(sched: str, out: str) -> dict[str, tuple[str, str]] | None:
 
 
 def _swept(led: Ledger, now: float) -> list[dict[str, Any]]:
-    """THIS ledger's swarms whose job name is swept: closed ones whose submit began (their envelope on the row) until
-    their deadline — past it their counterparts stop at once, so a job of their name ends itself — and closing ones
-    whose claim never answered (`submitting`). A name no row here carries is another ledger's swarm: never touched."""
+    """THIS ledger's swarms whose job name is swept: those whose close was decided WITHOUT evidence — closed ones whose
+    qsub answered with no id while no job of their name was listed (`sweep`), until their deadline (past it their
+    counterparts stop at once, so a job of their name ends itself), and closing ones whose claim never answered
+    (`submitting`). One closed with evidence (its job listed no more, its qsub refused, its qsub never sent) is not.
+    A name no row here carries is another ledger's swarm: never touched."""
     out = []
     for r in led.swarms(states=("closed", "closing")):
         if r["state"] == "closing":
@@ -1604,13 +1633,15 @@ def _swept(led: Ledger, now: float) -> list[dict[str, Any]]:
                 out.append(r)
             continue
         dl = deadline_of(led, r)
-        if r.get("envelope_id") and dl is not None and now < dl:
+        if r.get("sweep") and dl is not None and now < dl:
             out.append(r)
     return out
 
 
 def _sweeping(app: AppCtx) -> bool:
-    return bool(_swept(_led(app), _now()))
+    """The loop goes on for the sweeper, or for a closed swarm's own login session still to reset."""
+    led, now = _led(app), _now()
+    return bool(_swept(led, now) or _resets(led, now))
 
 
 def _claim_job(led: Ledger, r: dict[str, Any]) -> str | None:
@@ -1672,7 +1703,7 @@ async def _end_found(app: AppCtx, led: Ledger, r: dict[str, Any], native: str) -
         led.event(sid, "swarm.orphan", {"job": native, "recorded": False})
         return
     led.update_job(jid, native_id=native, state="queued")
-    led.update_swarm(sid, job_id=jid, submit_task=None)
+    led.update_swarm(sid, job_id=jid, submit_task=None, sweep=0)   # found: ended by its id, with evidence
     led.reopen_to_end(sid)
     line = await end_job(app, sid, "a job of its name found by the sweeper")
     word = "qdel" if _terms(r).scheduler == "pbs" else "scancel"
@@ -1683,10 +1714,38 @@ async def _end_found(app: AppCtx, led: Ledger, r: dict[str, Any], native: str) -
     led.event(sid, "swarm.orphan", {"job": native, "qdel": line or "could not be sent yet"})
 
 
+# ---- a closed swarm's own login session ------------------------------------------------------------------------------
+
+SESSION_RESET_S = 3600.0   # how long after its close a swarm's own login session is still reset (a look a minute)
+
+
+def _resets(led: Ledger, now: float) -> list[dict[str, Any]]:
+    """Closed swarms whose own login session (its qsub's) still holds its cwd and env files on the login node, closed
+    within SESSION_RESET_S (an endpoint gone for good never keeps the loop going)."""
+    return [r for r in led.swarms(states=("closed",))
+            if r.get("session_root") and now - float(r.get("closed_at") or 0.0) < SESSION_RESET_S]
+
+
+async def reset_sessions(app: AppCtx) -> None:
+    """Each closed swarm's own login session reset on its endpoint's login node (`session_shell.reset_command`), its
+    empty directory removed; read back by a marker, so a look with no answer tries again on the next."""
+    led = _led(app)
+    for r in _resets(led, _now()):
+        s = session_shell.Session(_submit_session(r["id"]), str(r["session_root"]))
+        cmd = f"{session_shell.reset_command(s)}; rmdir {s.quoted_state_dir()} 2>/dev/null; echo HPCB_SESSION_RESET"
+        try:
+            out = await _login_run(app, cmd, r)
+        except Exception:  # noqa: BLE001 - not reset this look
+            continue
+        if re.search(r"^HPCB_SESSION_RESET$", out, re.M):
+            led.update_swarm(r["id"], session_root=None)
+
+
 
 def ensure_loop(app: AppCtx) -> None:
     """This process's background loop — started by any swarm call and at bind (`batch_autoloop`): reconcile once,
-    then a tick every LOOP_S while a swarm on any facility can bill."""
+    then a tick every LOOP_S while a swarm on any facility can bill, its name is swept, or its own login session is
+    still to reset (`_sweeping`)."""
     if not app.batch_autoloop or (app.swarm_loop is not None and not app.swarm_loop.done()):
         return
 

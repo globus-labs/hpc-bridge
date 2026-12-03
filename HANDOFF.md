@@ -62,8 +62,16 @@ closed/unknown swarm each tick, claims only from evidence, envelopes close with 
 charge weights is counted in node-hours. **Round 5** (`tests/test_swarm_phase3_r5.py`): the sweeper ends only this ledger's
 closed swarms' jobs (until each swarm's deadline; another ledger's name is never touched) and adopts a stuck claim's job;
 the qsub task's Globus id is recorded as soon as it exists (any process polls it); the swarm core has its own login
-sessions; and a PBS queue with no charge weights is node-hours in Jobs mode too (risk: a PBS facility mixing weighted
-and unweighted queues sums caps of both units in the ceiling).
+sessions; and a PBS queue with no charge weights is node-hours in Jobs mode too. **Round 6**
+(`tests/test_swarm_phase3_r6.py`): the ceiling never adds caps in different units; the sweeper reads only for a close
+decided without evidence; an open swarm whose qsub task never answers closes at its deadline on the tick; a closed
+swarm's own login session (cwd, env) is reset on the login node.
+**Behaviour change, Jobs mode on PBS queues with no charge weights (Aurora, Polaris):** since round 5 their envelopes
+count **node-hours**, not billing units, and the spend question says so. `HPC_BRIDGE_ENVELOPE_MAX` now states its unit:
+a bare number counts billing units (as before), `"N node-hours"` node-hours. A ceiling set as a bare number therefore
+REFUSES every node-hours envelope there (`envelope_ceiling`, naming both units), and an envelope left open in billing
+units on the facility and account refuses a node-hours one beside it until it closes: caps in different units are
+never summed. An operator with a ceiling on those facilities must restate it as `"N node-hours"`.
 
 ## Teardown on a load-balanced login pool (2026-12-02, branch `fix/teardown-lb-pin`) — BUILT, hermetic + fake cluster; the live Perlmutter check is next
 

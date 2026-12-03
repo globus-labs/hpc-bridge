@@ -63,6 +63,7 @@ from .ledger import (
     LedgerError,
     envelope_accounts,
     job_hold,
+    unit_clash,
 )
 from .models import (
     BatchStatus,
@@ -167,14 +168,27 @@ def _base(native: Any) -> str:
     return str(native or "").split(".")[0].split("[")[0].split("_")[0]
 
 
+def _ceiling_env() -> tuple[float | None, str]:
+    """HPC_BRIDGE_ENVELOPE_MAX as (its figure, its unit): `N` counts billing units (as every ceiling did before a PBS
+    queue with no charge weights was counted in node-hours), `N node-hours` node-hours. Anything else sets none."""
+    num, _, rest = os.environ.get("HPC_BRIDGE_ENVELOPE_MAX", "").strip().partition(" ")
+    unit = {"": UNIT, "billingunit": UNIT, "nodehour": NODE_HOURS}.get(
+        re.sub(r"[\s_-]", "", rest.lower()).removesuffix("s"))
+    try:
+        v = float(num)
+    except ValueError:
+        return None, UNIT
+    return (v, unit) if v > 0 and unit is not None else (None, UNIT)
+
+
 def ceiling() -> float | None:
     """HPC_BRIDGE_ENVELOPE_MAX: the operator's bound on the sum of open envelopes per facility and account."""
-    raw = os.environ.get("HPC_BRIDGE_ENVELOPE_MAX", "").strip()
-    try:
-        v = float(raw)
-    except ValueError:
-        return None
-    return v if v > 0 else None
+    return _ceiling_env()[0]
+
+
+def ceiling_unit() -> str:
+    """The unit HPC_BRIDGE_ENVELOPE_MAX counts: a cap in another unit is never added to it (`_ceiling_room`)."""
+    return _ceiling_env()[1]
 
 
 def facility_key(app: AppCtx) -> str:
@@ -925,26 +939,42 @@ def find_envelope(app: AppCtx, account: str | None) -> tuple[dict[str, Any] | No
     return mine, orphan
 
 
-def _ceiling_room(app: AppCtx, accounts: list[str], *, except_id: str | None = None) -> tuple[float | None, float]:
+def _ceiling_room(app: AppCtx, accounts: list[str], unit: str, *, except_id: str | None = None
+                  ) -> tuple[float | None, float, str | None]:
     """(the ceiling, the most that is open on this facility on any of `accounts` — every account an envelope admits
-    counts (review B7) —, without `except_id`). The transaction that opens or widens checks it again (the race)."""
+    counts (review B7) —, without `except_id`; and why a cap in `unit` cannot be added to it at all — the ceiling or an
+    open envelope counts another unit (`unit_clash`) — else None). The transaction that opens or widens checks it
+    again (the race)."""
     top = ceiling()
     if top is None:
-        return None, 0.0
+        return None, 0.0, None
     envs = [e for e in _ledger(app).envelopes(facility=facility_key(app), states=("open", "exhausted", "draining"))
             if e["id"] != except_id]
+    clash = unit_clash(envs, accounts=accounts or [""], unit=unit, ceiling_unit=ceiling_unit())
     return top, max((sum(float(e["cap"]) for e in envs if a in envelope_accounts(e)) for a in accounts or [""]),
-                    default=0.0)
+                    default=0.0), clash
 
 
-def _ceiling_refusal(top: float, open_caps: float, cap: float) -> JobStatus:
+def _over_ceiling(app: AppCtx, accounts: list[str], unit: str, cap: float, *,
+                  except_id: str | None = None) -> JobStatus | None:
+    """The ceiling's refusal of a cap of `cap` `unit` on `accounts`, or None when it fits (or none is set)."""
+    top, open_caps, clash = _ceiling_room(app, accounts, unit, except_id=except_id)
+    if top is None or (clash is None and open_caps + cap <= top + 1e-9):
+        return None
+    return _ceiling_refusal(top, open_caps, cap, unit, clash)
+
+
+def _ceiling_refusal(top: float, open_caps: float, cap: float, unit: str, clash: str | None = None) -> JobStatus:
+    head = (f"Refused: the operator's ceiling HPC_BRIDGE_ENVELOPE_MAX is {_g(top)} {ceiling_unit()} for the SUM of "
+            "open envelopes on this facility and account")
+    if clash is not None:
+        return JobStatus(phase="refused", reason="envelope_ceiling",
+                         notice=f"{head}; {clash}. Nothing was submitted.")
     left = max(0.0, top - open_caps)
     return JobStatus(phase="refused", reason="envelope_ceiling",
-                     notice=(f"Refused: the operator's ceiling HPC_BRIDGE_ENVELOPE_MAX is {_g(top)} {UNIT} for the SUM "
-                             f"of open envelopes on this facility and account; {_g(open_caps)} is open already, so "
-                             f"{_gd(left)} is left under it and an envelope of {_g(cap)} does not fit. Ask the user "
-                             f"for a cap of at most {_gd(left)}, or close another envelope first. Nothing was "
-                             "submitted."))
+                     notice=(f"{head}; {_g(open_caps)} is open already, so {_gd(left)} is left under it and an "
+                             f"envelope of {_g(cap)} {unit} does not fit. Ask the user for a cap of at most "
+                             f"{_gd(left)}, or close another envelope first. Nothing was submitted."))
 
 
 def _deadline_hours(req: EnvelopeRequest) -> float:
@@ -1166,13 +1196,14 @@ async def _submit_spec(app: AppCtx, spec: Spec, req: EnvelopeRequest, hours: flo
                          terms=terms_of(app, spec, float(mine["deadline"]), mine.get("site_backstop")),
                          notice=f"{why}. Nothing was submitted.")
     if req.cap is not None and confirm_spend and float(req.cap) != float(mine["cap"]):
-        top, open_caps = _ceiling_room(app, envelope_accounts(mine), except_id=mine["id"])
-        if top is not None and open_caps + float(req.cap) > top + 1e-9:
-            return _ceiling_refusal(top, open_caps, float(req.cap))
+        unit = str(mine.get("unit") or UNIT)
+        over = _over_ceiling(app, envelope_accounts(mine), unit, float(req.cap), except_id=mine["id"])
+        if over is not None:
+            return over
         try:
-            led.set_cap(mine["id"], float(req.cap), ceiling=top)
+            led.set_cap(mine["id"], float(req.cap), ceiling=ceiling(), ceiling_unit=ceiling_unit())
         except EnvelopeCeiling as exc:
-            return _ceiling_refusal(exc.ceiling, exc.open_caps, float(req.cap))
+            return _ceiling_refusal(exc.ceiling, exc.open_caps, float(req.cap), unit, exc.clash)
     if req.site_backstop and confirm_spend:
         led.update_envelope(mine["id"], site_backstop=req.site_backstop)
     return await _admit(app, led.envelope(mine["id"]) or mine, spec, confirm_spend=confirm_spend)
@@ -1213,7 +1244,7 @@ async def _open_and_admit(app: AppCtx, spec: Spec, req: EnvelopeRequest, hours: 
     if (why := _limits_refusal(req, None, spec)) is not None:
         return JobStatus(phase="refused" if confirm_spend else "needs_confirmation", reason="envelope_limit",
                          terms=terms, envelope=proposal, notice=f"{why}. Nothing was submitted.")
-    held_note = (f" Already held on this facility and account: {_gu(held_sum)} {UNIT}, which counts against any "
+    held_note = (f" Already held on this facility and account: {_gu(held_sum)} {spec.unit}, which counts against any "
                  f"envelope here — {_held_words(held)}." if held else "")
     if any(not u.get("session_block") for u in held):   # never the session's own block: it bills this allocation
         held_note += (" If a job hpc-bridge did not start is not the user's to count here, pass exclude_jobs=[…] "
@@ -1223,14 +1254,13 @@ async def _open_and_admit(app: AppCtx, spec: Spec, req: EnvelopeRequest, hours: 
                      "and the yes is admitted only once a reading works.")
     if cap + 1e-9 < held_sum + spec.worst_case:
         return JobStatus(phase="needs_confirmation", reason="envelope_exhausted", terms=terms, envelope=proposal,
-                         notice=(f"The envelope asked for ({_g(cap)} {UNIT}) cannot hold this job: its worst case is "
-                                 f"{_gu(spec.worst_case)} ({spec.basis}).{held_note} Ask the user to approve at least "
-                                 f"{_gu(held_sum + spec.worst_case)}, or a smaller job — do not split the work to fit. "
-                                 "Nothing was submitted."))
+                         notice=(f"The envelope asked for ({_g(cap)} {spec.unit}) cannot hold this job: its worst case "
+                                 f"is {_gu(spec.worst_case)} ({spec.basis}).{held_note} Ask the user to approve at "
+                                 f"least {_gu(held_sum + spec.worst_case)}, or a smaller job — do not split the work "
+                                 "to fit. Nothing was submitted."))
     accounts = proposal.accounts or [spec.account or ""]
-    top, open_caps = _ceiling_room(app, accounts)
-    if top is not None and open_caps + proposal.cap > top + 1e-9:
-        return _ceiling_refusal(top, open_caps, proposal.cap)
+    if (over := _over_ceiling(app, accounts, spec.unit, proposal.cap)) is not None:
+        return over
     asking_again = confirm_spend and req.cap is None and (prop is None or cap > float(prop["cap"]) + 1e-9)
     if not confirm_spend or asking_again:
         if req.cap is None:
@@ -1246,9 +1276,9 @@ async def _open_and_admit(app: AppCtx, spec: Spec, req: EnvelopeRequest, hours: 
                          "so nothing is opened at a figure the user did not see: this is the proposal. ")
         return JobStatus(phase="needs_confirmation", reason="envelope_needed", terms=terms, envelope=proposal,
                          notice=(f"{why_again}This job needs the user's yes to a budget envelope first — nothing was "
-                                 f"submitted. The job: {spec.basis} = at most {_gu(spec.worst_case)} {UNIT} "
+                                 f"submitted. The job: {spec.basis} = at most {_gu(spec.worst_case)} {spec.unit} "
                                  f"({spec.partition or 'the default partition'}, account {spec.account or 'none'}). "
-                                 f"The envelope: a cap of {_g(proposal.cap)} {UNIT}, deadline {proposal.deadline} "
+                                 f"The envelope: a cap of {_g(proposal.cap)} {spec.unit}, deadline {proposal.deadline} "
                                  f"({_g((deadline - now) / 3600)} h; every job carries it), {backstop}.{held_note} "
                                  f"{BINDS} Ask the user; "
                                  "on their yes call submit_job again with the same arguments and confirm_spend=True. "
@@ -1262,9 +1292,10 @@ async def _open_and_admit(app: AppCtx, spec: Spec, req: EnvelopeRequest, hours: 
                          endpoint_id=app.state.endpoint_id, max_jobs=req.max_jobs,
                          max_nodes_per_block=req.max_nodes_per_block, accounts=proposal.accounts,
                          partitions=req.partitions, at_deadline=req.at_deadline, site_backstop=req.site_backstop,
-                         ceiling=top, max_concurrent_blocks=req.max_concurrent_blocks)
+                         ceiling=ceiling(), ceiling_unit=ceiling_unit(),
+                         max_concurrent_blocks=req.max_concurrent_blocks)
     except EnvelopeCeiling as exc:   # another session opened one meanwhile: the transaction's own check
-        return _ceiling_refusal(exc.ceiling, exc.open_caps, proposal.cap)
+        return _ceiling_refusal(exc.ceiling, exc.open_caps, proposal.cap, spec.unit, exc.clash)
     if exclude:
         led.exclude_jobs(eid, exclude)
     e = led.envelope(eid)
@@ -1286,20 +1317,20 @@ async def _offer_again(app: AppCtx, e: dict[str, Any], spec: Spec, req: Envelope
         return JobStatus(phase="needs_confirmation", reason="envelope_new_session", terms=terms, envelope=info,
                          notice=(f"Envelope {e['id']} was approved in an earlier session (a server that is gone): this "
                                  f"session must ask the user again before it admits anything. It has "
-                                 f"{_gd(info.remaining)} of {_g(info.cap)} {UNIT} left (spent {_g(info.spent)}, "
+                                 f"{_gd(info.remaining)} of {_g(info.cap)} {info.unit} left (spent {_g(info.spent)}, "
                                  f"committed {_g(info.committed)}), deadline {info.deadline}; what still bills: "
                                  f"{_bills_note(info)}. This job needs {_gu(spec.worst_case)} ({spec.basis}). On the "
                                  "user's yes call submit_job again with confirm_spend=True. Nothing was submitted."))
     cap = float(req.cap) if req.cap is not None else None
-    top = None
-    if cap is not None:
-        top, open_caps = _ceiling_room(app, envelope_accounts(e), except_id=e["id"])
-        if top is not None and open_caps + cap > top + 1e-9:
-            return _ceiling_refusal(top, open_caps, cap)
+    unit = str(e.get("unit") or UNIT)
+    over = None if cap is None else _over_ceiling(app, envelope_accounts(e), unit, cap, except_id=e["id"])
+    if over is not None:
+        return over
     try:
-        led.rebind_envelope(e["id"], session=app.session_token, owner=batch.owner_of(app), cap=cap, ceiling=top)
+        led.rebind_envelope(e["id"], session=app.session_token, owner=batch.owner_of(app), cap=cap,
+                            ceiling=ceiling() if cap is not None else None, ceiling_unit=ceiling_unit())
     except EnvelopeCeiling as exc:
-        return _ceiling_refusal(exc.ceiling, exc.open_caps, cap or 0.0)
+        return _ceiling_refusal(exc.ceiling, exc.open_caps, cap or 0.0, unit, exc.clash)
     if exclude:
         led.exclude_jobs(e["id"], exclude)
     add_agent(app, e, agent_id, only=True)   # the yes that rebound it to this session: its agent's
@@ -1345,7 +1376,7 @@ async def _admit(app: AppCtx, e: dict[str, Any], spec: Spec, *, confirm_spend: b
         info = envelope_info(app, led.envelope(e["id"]) or e)
         return JobStatus(phase="needs_confirmation", reason="envelope_exhausted", terms=terms, envelope=info,
                          notice=(f"Envelope {e['id']} is exhausted for this job: {_gu(exc.held)} of {_g(exc.cap)} "
-                                 f"{UNIT} is held and this job needs {_gu(exc.need)} ({spec.basis}); "
+                                 f"{info.unit} is held and this job needs {_gu(exc.need)} ({spec.basis}); "
                                  f"{_gd(info.remaining)} is left, so the cap would have to be at least "
                                  f"{_gu(exc.held + exc.need)}. What still bills: {_bills_note(info)}. Nothing was "
                                  "submitted. Ask the user: raise the cap (submit_job(…, envelope={cap: …}, "
@@ -1424,7 +1455,7 @@ async def _write_and_submit(app: AppCtx, e: dict[str, Any], spec: Spec, job_id: 
     info = envelope_info(app, led.envelope(e["id"]) or e)
     return JobStatus(phase="queued", job=job_info(row, app), terms=terms, envelope=info,
                      notice=(f"{job_id} submitted as scheduler job {native} ({spec.basis}, at most "
-                             f"{_gu(spec.worst_case)} {UNIT}); envelope {e['id']}: {_gd(info.remaining)} of "
+                             f"{_gu(spec.worst_case)} {spec.unit}); envelope {e['id']}: {_gd(info.remaining)} of "
                              f"{_g(info.cap)} left, deadline {info.deadline}. Script: {path}. Follow it with "
                              f"status('{job_id}'); end it with cancel('{job_id}', 'abort').")
                      + _unledgered_note(info))

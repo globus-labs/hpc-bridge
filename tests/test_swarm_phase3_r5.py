@@ -22,7 +22,7 @@ from tests.test_server import _Res
 from tests.test_swarm_phase2 import COORD, _fake_globus, _ledger, _user_confirms
 from tests.test_swarm_phase3 import _as, _ask, _clocked, _dead_claim, _scoped
 from tests.test_swarm_phase3 import pytestmark as _phase3_marks
-from tests.test_swarm_phase3_r1 import _loop, _stop_loop, _ticks
+from tests.test_swarm_phase3_r1 import _loop, _stop_loop, _until
 from tests.test_swarm_phase3_r4 import _LateFuture
 
 pytestmark = _phase3_marks
@@ -163,8 +163,7 @@ async def test_a_closed_swarms_name_is_swept_until_its_deadline_not_for_an_hour(
     _loop(w.app, monkeypatch)
     try:
         await _as(w.app, COORD, "status", id=sid)                              # any swarm call: the loop
-        await _ticks(w.app, 1)
-        assert _qdeled(w) == [str(late)]
+        await _until(lambda: _qdeled(w) == [str(late)])                        # (round 6: its first look may end it)
     finally:
         await _stop_loop(w.app)
 

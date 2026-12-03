@@ -1249,9 +1249,8 @@ async def open_campaign(app: AppCtx, *, pool: Any = None, envelope: Any = None, 
         cap = float(prop["cap"])
     else:
         cap = need
-    top, open_caps = jobs._ceiling_room(app, accts or [account or ""])
-    if top is not None and open_caps + cap > top + 1e-9:
-        return _refused("envelope_ceiling", jobs._ceiling_refusal(top, open_caps, cap).notice or "")
+    if (over := jobs._over_ceiling(app, accts or [account or ""], plan.unit, cap)) is not None:
+        return _refused("envelope_ceiling", over.notice or "")
     proposed = EnvelopeInfo(envelope_id="env-" + "0" * 12, state="proposed", facility=jobs.facility_key(app),
                             account=account, unit=plan.unit, cap=cap, deadline=_iso(deadline) or "",
                             committed=round(held_sum, 4), remaining=jobs._down(cap - held_sum),
@@ -1309,9 +1308,11 @@ async def open_campaign(app: AppCtx, *, pool: Any = None, envelope: Any = None, 
                          deadline=deadline, approved_by=app.session_token, owner=batch.owner_of(app),
                          endpoint_id=eid, max_jobs=req.max_jobs, max_nodes_per_block=req.max_nodes_per_block,
                          accounts=accts, partitions=req.partitions, at_deadline=req.at_deadline,
-                         site_backstop=req.site_backstop, ceiling=top, max_concurrent_blocks=req.max_concurrent_blocks)
+                         site_backstop=req.site_backstop, ceiling=jobs.ceiling(), ceiling_unit=jobs.ceiling_unit(),
+                         max_concurrent_blocks=req.max_concurrent_blocks)
     except EnvelopeCeiling as exc:
-        return _refused("envelope_ceiling", jobs._ceiling_refusal(exc.ceiling, exc.open_caps, cap).notice or "")
+        return _refused("envelope_ceiling",
+                        jobs._ceiling_refusal(exc.ceiling, exc.open_caps, cap, plan.unit, exc.clash).notice or "")
     e = led.envelope(env_id)
     assert e is not None
     jobs.add_agent(app, e, agent_id, only=True)   # the yes that opened it: its agent's
