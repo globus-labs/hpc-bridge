@@ -267,6 +267,11 @@ _PBS_STATE = {"Q": "PENDING", "H": "PENDING", "W": "PENDING", "T": "PENDING", "S
               "R": "RUNNING", "E": "COMPLETING", "B": "RUNNING", "M": "RUNNING"}
 
 
+def pbs_ended_state(exit_status: Any) -> str:
+    """An ended PBS job's state, by its Exit_status: COMPLETED (0), CANCELLED (271, -3: a qdel), else FAILED."""
+    return "COMPLETED" if exit_status == 0 else "CANCELLED" if exit_status in (271, -3) else "FAILED"
+
+
 def parse_pbs(out: str) -> SchedView:
     v = SchedView(source="qstat", calls=1)
     body = _between(out, QSTAT_MARK, "HPCB_QSTAT_RC=") or ""
@@ -296,8 +301,7 @@ def parse_pbs(out: str) -> SchedView:
         st = str(j.get("job_state") or "")
         rl, used = j.get("Resource_List") or {}, j.get("resources_used") or {}
         if st in ("F", "X"):
-            es = j.get("Exit_status")
-            state = "COMPLETED" if es == 0 else "CANCELLED" if es in (271, -3) else "FAILED"
+            state = pbs_ended_state(j.get("Exit_status"))
         else:
             state = _PBS_STATE.get(st, "PENDING")
             v.live[base] = state

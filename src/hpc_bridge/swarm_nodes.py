@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import calendar
 import hashlib
 import inspect
 import json
@@ -31,9 +32,9 @@ import secrets
 import shlex
 import time
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, NamedTuple
 
-from . import batch, jobs, session_shell
+from . import batch, jobs, meter, session_shell
 from .agents import Agent
 from .context import AppCtx
 from .exchange import ExchangeUnavailable, exchange_of
@@ -177,6 +178,16 @@ def _submit_session(sid: str) -> str:
     return f"{SWARM_SESSION}-{sid.removeprefix('swm-')}"
 
 
+# The counterpart's install runs in a login session of its own: one a collect left running past its sync-wait is found
+# by its session (`_install_task`) and read by the next collect, never sent twice; it holds up no other swarm read.
+INSTALL_SESSION = f"{SWARM_SESSION}-install"
+
+
+def _install_task(app: AppCtx) -> str | None:
+    """The install an earlier collect left running, still a task of this process: running, or done and not read."""
+    return next((tid for tid, h in app.tasks.items() if h.session_id == INSTALL_SESSION), None)
+
+
 async def _login_shell(app: AppCtx, cmd: str, session: str) -> Any:
     from . import server
 
@@ -253,13 +264,15 @@ async def _write_token(app: AppCtx, tok: str) -> None:
     await asyncio.to_thread(fut.result, 120)
 
 
-async def lay_down(app: AppCtx, ex: Any, tok: str | None) -> str | None:
-    """The counterpart on the facility home, and the token. None when ready; else why not.
+async def lay_down(app: AppCtx, ex: Any, tok: str | None) -> tuple[str, str] | None:
+    """The counterpart on the facility home, and the token. None when ready; else (what, why): "running" — its install
+    still runs on the login node past the sync-wait (retryable: nothing is decided, the next collect reads that same
+    task); "failed" — why not, in the outcome's own words (`_install_why`).
 
-    The install is idempotent, so a dispatch that did not run gets one more try at once: one that came back `failed`
-    with no marker (never sent, or lost on its way) is sent again; one still `running` past the sync-wait is waited on
-    once more — its own task, never a second copy beside it (two would race on the venv). An HPCB_CP_FAILED is a real
-    failure (the venv build): never retried. A second miss fails, in the outcome's own words (`_install_why`)."""
+    A collect reads the install an earlier one left running (`_install_task`, at once: a collect spends at most one
+    sync-wait), never sending a second copy beside it (two would race on the venv); else it sends one. The install is
+    idempotent, so one that did not run (`failed` with no marker: never sent, or lost on its way) is sent once more at
+    once. An HPCB_CP_FAILED is a real failure (the venv build): never retried."""
     from . import server
 
     cfg: dict[str, Any] = {"exchange": ex.url, "heartbeat_s": 30}
@@ -267,15 +280,16 @@ async def lay_down(app: AppCtx, ex: Any, tok: str | None) -> str | None:
     if (proxy := getattr(getattr(app.facility, "profile", None), "node_proxy", None)):
         cfg["proxy"] = str(proxy)
     cmd = install_cmd(cfg)
-    out = await _login_shell(app, cmd, SWARM_SESSION)
-    if out.phase == "running" and out.task_id:
-        out = await server._poll_task(app, out.task_id, wait=LOGIN_WAIT_S)
-    elif out.phase == "failed" and "HPCB_CP_" not in jobs._text(out):
-        out = await _login_shell(app, cmd, SWARM_SESSION)
+    earlier = _install_task(app)
+    out = await server._poll_task(app, earlier) if earlier else await _login_shell(app, cmd, INSTALL_SESSION)
+    if out.phase == "failed" and "HPCB_CP_" not in jobs._text(out):
+        out = await _login_shell(app, cmd, INSTALL_SESSION)
+    if out.phase == "running":
+        return "running", f"its install, task {out.task_id}, is still running there"
     text = jobs._text(out)
     if "HPCB_CP_READY" not in text:
         m = re.search(r"HPCB_CP_FAILED (.*)", text)
-        return m.group(1) if m else _install_why(out)
+        return "failed", m.group(1) if m else _install_why(out)
     if tok:
         await _write_token(app, tok)
     return None
@@ -284,9 +298,6 @@ async def lay_down(app: AppCtx, ex: Any, tok: str | None) -> str | None:
 def _install_why(out: ShellOutcome) -> str:
     """Why the install answered neither HPCB_CP_READY nor HPCB_CP_FAILED: the outcome's phase and its own words (its
     notice, the error text or output it carried), never a bare "no answer"."""
-    if out.phase == "running":
-        return (f"its install is still running, task {out.task_id}, and was not sent again beside it; ask for the "
-                "swarm again once it is done")
     said = "; ".join(s for s in (out.notice, " ".join(jobs._text(out).split())[-200:]) if s)
     code = f", exit {out.exit_code}" if out.exit_code is not None else ""
     return f"its install came back {out.phase}{code}: {said or 'with nothing said'}"
@@ -367,44 +378,70 @@ def job_script(app: AppCtx, row: dict[str, Any], *, job_id: str, envelope_id: st
 # ---- the scheduler's word --------------------------------------------------------------------------------------------
 
 def _listing_cmd(sched: str, natives: list[str]) -> str:
+    """The jobs' listing, then the login node's UTC offset: the scheduler prints its times in the login node's zone
+    (Aurora's: UTC), never necessarily the laptop's."""
     ids = " ".join(shlex.quote(n) for n in natives)
+    tz = '; echo "HPCB_TZ $(date +%z)"'
     if sched == "pbs":
-        return f'echo HPCB_QSTAT_BEGIN; qstat -x -f -F json {ids} 2>/dev/null; echo "HPCB_QSTAT_END $?"'
+        return f'echo HPCB_QSTAT_BEGIN; qstat -x -f -F json {ids} 2>/dev/null; echo "HPCB_QSTAT_END $?"{tz}'
     return (f'echo HPCB_QSTAT_BEGIN; squeue -h -o "%i|%T|%S" -j {",".join(natives)} 2>/dev/null; '
-            'echo "HPCB_QSTAT_END $?"')
+            f'echo "HPCB_QSTAT_END $?"{tz}')
 
 
-def _parse_listing(sched: str, out: str) -> dict[str, tuple[str, float | None]] | None:
-    """{base id: (state letter or word, start epoch)} of the jobs listed; None when the read failed."""
+class Listed(NamedTuple):
+    """One job as the scheduler lists it: its state and its start (epoch); once it ended, as PBS's `qstat -x` keeps
+    it, its exit status, the walltime it used (s) and its output file. `listed`: the scheduler listed it (a "GONE"
+    no listing shows has nothing read)."""
+
+    state: str
+    start: float | None = None
+    exit: int | None = None
+    used_s: float | None = None
+    output: str | None = None
+    listed: bool = False
+
+
+def _facility_time(text: str, fmt: str, offset_s: int | None) -> float | None:
+    """A time the scheduler printed, as an epoch: read in the login node's zone (`offset_s` east of UTC) when its
+    answer gave it, else the laptop's (an older answer). Live on Aurora (2026-12-03) the laptop's zone put a job's
+    start 6 h after its end, and its bill read 0."""
+    try:
+        t = time.strptime(text, fmt)
+    except ValueError:
+        return None
+    return float(calendar.timegm(t) - offset_s) if offset_s is not None else time.mktime(t)
+
+
+def _parse_listing(sched: str, out: str) -> dict[str, Listed] | None:
+    """{base id: Listed} of the jobs listed; None when the read failed."""
     m = re.search(r"HPCB_QSTAT_BEGIN\n(.*?)HPCB_QSTAT_END (\d+)", out, re.S)
     if m is None:
         return None
     body = m.group(1)
-    got: dict[str, tuple[str, float | None]] = {}
+    z = re.search(r"HPCB_TZ ([+-])(\d\d)(\d\d)", out)
+    offset = (1 if z.group(1) == "+" else -1) * (int(z.group(2)) * 3600 + int(z.group(3)) * 60) if z else None
+    got: dict[str, Listed] = {}
     if sched == "pbs":
         try:
             data = json.loads(body[body.index("{"):]) if "{" in body else {"Jobs": {}}
         except ValueError:
             return None
         for jid, rec in (data.get("Jobs") or {}).items():
-            start = None
-            if rec.get("stime"):
-                try:
-                    start = time.mktime(time.strptime(rec["stime"], "%a %b %d %H:%M:%S %Y"))
-                except ValueError:
-                    start = None
-            got[jid.split(".")[0]] = (str(rec.get("job_state") or "?"), start)
+            start = _facility_time(rec["stime"], "%a %b %d %H:%M:%S %Y", offset) if rec.get("stime") else None
+            es = rec.get("Exit_status")
+            out_path = rec.get("Output_Path")
+            got[jid.split(".")[0]] = Listed(
+                str(rec.get("job_state") or "?"), start, es if isinstance(es, int) else None,
+                meter._pbs_secs((rec.get("resources_used") or {}).get("walltime")),
+                str(out_path).split(":", 1)[-1] if out_path else None, listed=True)
         return got
     for line in body.splitlines():
         parts = line.strip().split("|")
         if len(parts) >= 2 and parts[0]:
             start = None
             if len(parts) > 2 and re.match(r"^\d{4}-\d{2}-\d{2}T", parts[2]):
-                try:
-                    start = time.mktime(time.strptime(parts[2][:19], "%Y-%m-%dT%H:%M:%S"))
-                except ValueError:
-                    start = None
-            got[parts[0].split("_")[0]] = (parts[1], start)
+                start = _facility_time(parts[2][:19], "%Y-%m-%dT%H:%M:%S", offset)
+            got[parts[0].split("_")[0]] = Listed(parts[1], start, listed=True)
     return got
 
 
@@ -413,15 +450,15 @@ _GONE = {"F", "COMPLETED", "CANCELLED", "FAILED", "TIMEOUT", "BOOT_FAIL", "NODE_
 _WORD = {"Q": "QUEUED", "R": "RUNNING", "E": "EXITING", "H": "HELD", "F": "FINISHED", "B": "RUNNING"}
 
 
-async def _read_job(app: AppCtx, sched: str, native: str, row: dict[str, Any] | None = None
-                    ) -> tuple[str, float | None] | None:
-    """(state, start) of the swarm's job: ("GONE", …) once the scheduler lists it no more; None: not read."""
+async def _read_job(app: AppCtx, sched: str, native: str, row: dict[str, Any] | None = None) -> Listed | None:
+    """The swarm's job as the scheduler lists it: state "GONE" once it has ended (with what its last listing read) or
+    is listed no more; None: not read."""
     got = _parse_listing(sched, await _login_run(app, _listing_cmd(sched, [native]), row))
     if got is None:
         return None
     st = got.get(native.split(".")[0])
-    if st is None or st[0] in _GONE:
-        return "GONE", (st[1] if st else None)
+    if st is None or st.state in _GONE:
+        return st._replace(state="GONE") if st else Listed("GONE")
     return st
 
 
@@ -586,7 +623,13 @@ async def _submit(app: AppCtx, led: Ledger, row: dict[str, Any], deadline_at: fl
     if why is not None:
         _fail_submit(led, sid, None, None, why)
         return SubmitResult(None, reason or "submit_failed", f"Nothing was submitted: {why}. The swarm is closed.")
-    if (why := await lay_down(app, ex, tok)) is not None:
+    if (laid := await lay_down(app, ex, tok)) is not None:
+        what, why = laid
+        if what == "running":   # retryable: nothing submitted; the swarm stays open, its submit claimable again
+            led.update_swarm(sid, job_id=None)
+            return SubmitResult(None, notice=(
+                f"Its counterpart is still being set up on the login node ({why}): nothing is submitted yet. Call "
+                f"open_swarm(swarm_id=\"{sid}\") again shortly: it reads that same task, never sends a second copy"))
         _fail_submit(led, sid, None, None, f"the counterpart could not be laid down on the login node: {why}")
         return SubmitResult(None, "submit_failed", f"Nothing was submitted: the counterpart could not be laid down "
                                                    f"on the login node ({why}). The swarm is closed.")
@@ -806,7 +849,7 @@ def after_end(led: Ledger, sid: str, out: str, *, sent: bool) -> bool | None:
     if st is not None and st[0] not in _GONE:
         led.update_job(str(jid), sched_state=_WORD.get(st[0], st[0]))
         return False
-    _finished(led, row, j)
+    _finished(led, row, j, st)
     return True
 
 
@@ -820,16 +863,45 @@ def end_words(word: str, native: str, sent: bool, gone: bool | None) -> str:
     return f"`{word} {native}` sent"
 
 
-def _finished(led: Ledger, row: dict[str, Any], j: dict[str, Any] | None) -> None:
+def _finished(led: Ledger, row: dict[str, Any], j: dict[str, Any] | None, seen: Listed | None = None) -> None:
+    """The swarm's job has ended (or is listed no more): it, its envelope and the swarm closed. `seen`: the job as the
+    scheduler last listed it. PBS keeps an ended job (`qstat -x`), so that reading is what it billed — the walltime it
+    used at its rate, in the terms' unit (none used: it never ran) — and its exit status; it is also when it started,
+    if no look saw it running. A job that ended while its swarm was open ended on its own (`_ended_on_its_own`)."""
     sid = row["id"]
+    read = seen is not None and seen.listed and _terms(row).scheduler == "pbs"
     if j is not None:
-        led.update_job(j["id"], state="cancelled" if row["state"] == "closing" else "done", ended_at=_now(),
-                       sched_state="FINISHED")
+        upd: dict[str, Any] = {"state": "cancelled" if row["state"] == "closing" else "done", "ended_at": _now(),
+                               "sched_state": "FINISHED"}
+        if read and seen is not None:
+            upd.update(charged=round(float(j.get("rate") or 0.0) * (seen.used_s or 0.0) / 3600.0, 6), committed=0.0,
+                       meter_source="qstat", exit_code=seen.exit)
+            if seen.exit is not None:   # its state by its exit status, as jobs mode reads PBS (an exit code shows)
+                upd["sched_state"] = meter.pbs_ended_state(seen.exit)
+        led.update_job(j["id"], **upd)
+    if seen is not None and seen.start is not None and not row.get("started_at"):
+        led.update_swarm(sid, started_at=seen.start)
     if row.get("envelope_id"):
         native = (j or {}).get("native_id")
         led.update_envelope(row["envelope_id"], state="closed", closed_at=_now(),
                             close_reason=f"its swarm's job {native} ended" if native else "its swarm's job ended")
-    led.finish_swarm(sid, reason="its job ended", now=_now())
+    why = _ended_on_its_own(seen) if read and seen is not None and row["state"] == "open" else "its job ended"
+    led.finish_swarm(sid, reason=why, now=_now())
+
+
+def _ended_on_its_own(seen: Listed) -> str:
+    """Why an open swarm's job ended with no stop of hpc-bridge's: its lead counterpart stopped (the job script runs it
+    in the foreground and ends with it) — its exit status, how long the job ran, and where its output is."""
+    said = ", ".join(x for x in (f"exit {seen.exit}" if seen.exit is not None else "",
+                                 f"after {_duration(seen.used_s)}" if seen.used_s is not None else "") if x)
+    where = f"; its output, the lead's error if it had one: {seen.output}" if seen.output else ""
+    return (f"its job ended on its own ({said or 'nothing more read'}): its lead counterpart stopped, and the job "
+            f"ends with it{where}")
+
+
+def _duration(s: float) -> str:
+    n = round(s)
+    return " ".join(f"{v} {u}" for v, u in ((n // 3600, "h"), (n % 3600 // 60, "min"), (n % 60, "s")) if v) or "0 s"
 
 
 async def end_job(app: AppCtx, sid: str, why: str) -> str:
@@ -1026,6 +1098,29 @@ def _outcome(got: dict[str, Any], handle: str) -> ShellOutcome:
                                                                           "given back or its swarm ended).")
 
 
+def _no_answer(led: Ledger, row: dict[str, Any], node: dict[str, Any], bound: float, exc: Exception, *,
+               again: str) -> ShellOutcome:
+    """A node call that got no answer, said with what hpc-bridge knows by now: its swarm ending (its job is ending or
+    ended), or its node lost (no sign of life for SILENT_S) — then no "send it again" — else the bound it waited and
+    what came back (named even when it has no text: asyncio's TimeoutError has none)."""
+    sid, idx = row["id"], int(node["idx"])
+    now_row = led.swarm(sid) or row
+    n = next((x for x in led.swarm_nodes(sid) if x["idx"] == idx), node)
+    if now_row["state"] in ("closing", "closed"):
+        why = (f"its swarm is {now_row['state']} ({now_row.get('close_reason') or 'ending'}): its job has ended or is "
+               "ending, so nothing more runs there")
+    elif n.get("state") == "lost":
+        why = (f"its counterpart has not been heard for over {SILENT_S:g} s (lost): its job may have ended, or the "
+               f"node failed, so the command most likely did not run. status(\"{sid}\") shows the swarm and its job; "
+               "ask the coordinator for another node")
+    else:
+        what = str(exc) or type(exc).__name__
+        return ShellOutcome(phase="failed", block_state="warm", notice=(
+            f"No answer from node {idx}'s counterpart within {bound:g} s ({what}): the command may or may not have "
+            f"run. {again}(\"{sid}\")."))
+    return ShellOutcome(phase="failed", block_state="warm", notice=f"No answer from node {idx}: {why}.")
+
+
 async def node_shell(app: AppCtx, agent: Agent, handle: str, command: str, session_id: str, shape: str,
                      confirm_spend: bool) -> ShellOutcome:
     """run_shell(node=…): the command on the node, through its counterpart (never a Compute task)."""
@@ -1056,21 +1151,20 @@ async def node_shell(app: AppCtx, agent: Agent, handle: str, command: str, sessi
         led.add_request(request, handle=handle, session=session, command=command, now=_now())
     ex = exchange_of(app)
     cp = str(node["counterpart"])
+    bound = CALL_TIMEOUT_S
     try:
         got = await ex.call(cp, "run", {"session": session, "command": command, "request": request},
-                            timeout=CALL_TIMEOUT_S)
+                            timeout=bound)
         if "ticket" not in got:
             return _shell_refusal("swarm_closed" if "stopping" in str(got) else "invalid",
                                   f"The node refused the command: {got.get('refused')}")
         led.update_request(request, ticket=str(got["ticket"]))
         led.update_swarm_node(row["id"], int(node["idx"]), last_seen=_now())
-        polled = await ex.call(cp, "poll", {"ticket": got["ticket"], "wait_s": NODE_WAIT_S},
-                               timeout=NODE_WAIT_S + CALL_TIMEOUT_S)
+        bound = NODE_WAIT_S + CALL_TIMEOUT_S
+        polled = await ex.call(cp, "poll", {"ticket": got["ticket"], "wait_s": NODE_WAIT_S}, timeout=bound)
     except Exception as exc:  # noqa: BLE001 - no answer, whatever the reason
-        return ShellOutcome(phase="failed", block_state="warm", notice=(
-            f"No answer from node {node['idx']}'s counterpart within the bound ({exc}): the command may or may not "
-            f"have run. Send it again — the same command is the same request, run once — or check status("
-            f"\"{row['id']}\")."))
+        return _no_answer(led, row, node, bound, exc, again=(
+            "Send it again — the same command is the same request, run once — or check status"))
     accrue(led, row["id"], _now())
     out = _outcome(polled, handle)
     if pending is not None:
@@ -1099,13 +1193,13 @@ async def poll(app: AppCtx, agent: Agent, task_id: str, wait: float) -> ShellOut
     if not node.get("counterpart"):
         return _cold(row, _led(app))
     led = _led(app)
+    bound = float(wait or 0) + CALL_TIMEOUT_S
     try:
         got = await exchange_of(app).call(str(node["counterpart"]), "poll",
                                           {"ticket": ticket, "wait_s": max(0.0, min(float(wait or 0), 60.0))},
-                                          timeout=float(wait or 0) + CALL_TIMEOUT_S)
+                                          timeout=bound)
     except Exception as exc:  # noqa: BLE001 - no answer, whatever the reason
-        return ShellOutcome(phase="failed", block_state="warm",
-                            notice=f"No answer from the node's counterpart ({exc}).")
+        return _no_answer(led, row, node, bound, exc, again="Poll it again, or check status")
     if "refused" in got:
         return _shell_refusal("unknown_node", f"The node does not know task {task_id}: {got['refused']}")
     accrue(led, row["id"], _now())
@@ -1233,7 +1327,7 @@ async def _read_gone(app: AppCtx, row: dict[str, Any]) -> bool:
     if got is None:
         return False
     if got[0] == "GONE":
-        _finished(led, row, j)
+        _finished(led, row, j, got)
         return True
     led.update_job(j["id"], sched_state=_WORD.get(got[0], got[0]))
     return False
@@ -1325,10 +1419,8 @@ async def status(app: AppCtx, agent: Agent, swarm_id: str) -> BatchStatus:
     if not coord:
         mine = {h["handle"] for h in handles if h.get("agent_id") == agent.id and agent.id}
         nodes = [n for n in nodes if n.get("handle") in mine]
-    started = row.get("started_at")
     job = led.job(row["job_id"]) if row.get("job_id") and row["job_id"] != "submitting" else None
-    end = float(job["ended_at"]) if job and job.get("ended_at") else _now()   # billed until its job ended
-    billed = (len(led.swarm_nodes(swarm_id)) * max(0.0, end - float(started)) / 3600.0) if started else 0.0
+    billed = _billed_node_hours(row, job, len(led.swarm_nodes(swarm_id)))
     workers: dict[str, SwarmWorker] = {}
     for h in handles:
         if not coord and h.get("agent_id") != agent.id:
@@ -1341,15 +1433,49 @@ async def status(app: AppCtx, agent: Agent, swarm_id: str) -> BatchStatus:
     env = led.envelope(row["envelope_id"]) if row.get("envelope_id") else None
     sw = SwarmStatus(swarm_id=swarm_id, state=row["state"], job=_job_info(led, row),
                      nodes=[_node_info(n) for n in nodes], workers=list(workers.values()),
-                     billed_node_hours=round(billed if coord else sum(
+                     billed_node_hours=(round(billed, 6) if billed is not None else None) if coord else round(sum(
                          _node_info(n).busy_node_hours + _node_info(n).held_node_hours for n in nodes), 6),
                      dead_man_minutes=t.dead_man_minutes, deadline_at=deadline_of(led, row))
     phase = {"requested": "waiting", "open": "open", "closing": "draining", "closed": "closed"}[row["state"]]
     return BatchStatus(kind="swarm", phase=phase, swarm=sw,  # type: ignore[arg-type]
                        envelope=jobs.envelope_info(app, env) if env else None, notice=(
-                           f"Swarm {swarm_id}: {row['state']}; {len(nodes)} node(s) shown, {billed:.3g} node-hours "
-                           "billed since its job started." if coord else
+                           f"Swarm {swarm_id}: {row['state']}; {len(nodes)} node(s) shown, "
+                           + (f"{billed:.3g} node-hours billed since its job started." if billed is not None else
+                              "node-hours billed: not known yet (its job ran, but no start time for it was read).")
+                           + (f" Closed: {row.get('close_reason')}." if row["state"] == "closed" else "")
+                           + _unheard_words(row, led.swarm_nodes(swarm_id), t) if coord else
                            f"Swarm {swarm_id}: your node(s) only."))
+
+
+def _billed_node_hours(row: dict[str, Any], job: dict[str, Any] | None, nodes: int) -> float | None:
+    """What the swarm's job has billed, in node-hours: the scheduler's own reading once it ended (`_finished`: its
+    charge at its rate, per node); else its nodes × the time from the scheduler's start to its end (or now); 0 while it
+    has not started. None when it ended with no start read, or with a start after its end: "not known yet", never 0
+    for a job that ran."""
+    if job and job.get("meter_source") == "qstat" and float(job.get("rate") or 0.0) > 0:
+        return nodes * float(job.get("charged") or 0.0) / float(job["rate"])
+    end = float(job["ended_at"]) if job and job.get("ended_at") else _now()   # billed until its job ended
+    started = row.get("started_at")
+    if not started:
+        return None if job and job.get("ended_at") else 0.0
+    return nodes * (end - float(started)) / 3600.0 if end >= float(started) else None
+
+
+def _unheard(row: dict[str, Any], nodes: list[dict[str, Any]], now: float) -> bool:
+    """No counterpart of the swarm has been heard (an event, an answer) for its dead-man time: hpc-bridge cannot hear
+    its job (its own listener dead), or none of its counterparts lives. Renewing then would only keep alive a job it
+    cannot hear — a renewal is a send, and reaches them all the same — so it stops (`_renew`), and they end the job
+    themselves within their dead-man time."""
+    live = [n for n in nodes if n.get("counterpart") and n["state"] != "ended"]
+    dead_man_s = float(_terms(row).dead_man_minutes) * 60.0
+    return bool(live) and all(now - float(n.get("last_seen") or now) > dead_man_s for n in live)
+
+
+def _unheard_words(row: dict[str, Any], nodes: list[dict[str, Any]], t: SwarmTerms) -> str:
+    if row["state"] == "closed" or not _unheard(row, nodes, _now()):
+        return ""
+    return (f" hpc-bridge has heard none of its counterparts for over {t.dead_man_minutes} min (its dead-man time), "
+            "so it no longer renews their leases: they end its job themselves within that time.")
 
 
 # ---- the owner's tick, takeover, reconcile ---------------------------------------------------------------------------
@@ -1387,9 +1513,12 @@ def _events(led: Ledger, row: dict[str, Any], evs: list[dict[str, Any]], now: fl
 
 
 async def _renew(app: AppCtx, row: dict[str, Any], now: float) -> None:
+    """Every counterpart's lease, renewed — unless none has been heard for the swarm's dead-man time (`_unheard`)."""
     led = _led(app)
     ex = exchange_of(app)
     nodes = [n for n in led.swarm_nodes(row["id"]) if n.get("counterpart") and n["state"] != "ended"]
+    if _unheard(row, nodes, now):
+        return
 
     async def one(n: dict[str, Any]) -> tuple[dict[str, Any], Any]:
         try:
@@ -1489,7 +1618,7 @@ async def _tick_one(app: AppCtx, row: dict[str, Any], now: float) -> None:
             return
         if got is not None and got[0] == "GONE":
             accrue(led, sid, now)
-            _finished(led, row, j)
+            _finished(led, row, j, got)
             return
         if got is not None:
             led.update_job(j["id"], sched_state=_WORD.get(got[0], got[0]),

@@ -5,12 +5,13 @@ install's task was sent but never ran on the login node, and came back `failed` 
 lay_down threw the notice away ("no answer from the login node") and the swarm closed as `submit_failed` with nothing
 submitted, wasting the user's fresh `hpc-bridge confirm` sign-in. The same install answered HPCB_CP_READY minutes later.
 
-What it pins (each written failing first, against e6be57f):
+What it pins (each written failing first: (a)-(c) against e6be57f, (d) as revised against ddd6693):
 (a) an install that never ran is sent once more at once (it is idempotent), and the swarm opens;
 (b) two that never ran fail the submit, in the outcome's own words (its notice), never "no answer";
 (c) a real install failure (HPCB_CP_FAILED: the venv build) is not retried, and fails with its reason;
-(d) an install still running past the sync-wait is waited on once more (its own task), never sent again beside it:
-    it answers and the swarm opens; or it still runs, and the submit fails saying so.
+(d) an install still running past the sync-wait leaves the swarm open and its submit claimable (retryable: a collect
+    stays within one sync-wait, under a harness's 180 s per call); the next collect reads that same task, never a
+    second copy — it answered, and the job is submitted; or it still runs, and the answer is the same.
 """
 from __future__ import annotations
 
@@ -53,24 +54,19 @@ def _install_never_runs(monkeypatch, times: int, notice: str = "X") -> list[str]
 
 
 class _Late(_PendingFuture):
-    """A task still running when the sync-wait ends. With `res`, its answer arrives while it is waited on a second
-    time; with None, it never answers."""
+    """A task still running when the sync-wait ends; `answer()` gives it the answer its command produced (`res`)."""
 
     def __init__(self, res) -> None:
         super().__init__()
         self.res = res
-        self.waits = 0
 
-    def result(self, timeout=None):
-        self.waits += 1
-        if self.waits == 2 and self.res is not None and not self.done():
-            self.finish(self.res)
-        return super().result(timeout)
+    def answer(self) -> None:
+        self.finish(self.res)
 
 
-def _install_runs_long(w, monkeypatch, *, answers: bool) -> list[_Late]:
+def _install_runs_long(w, monkeypatch) -> list[_Late]:
     """Each install runs on the login node, but its task is still running when the dispatch's sync-wait ends (a cold
-    login endpoint, a slow first venv build). `answers`: its answer arrives when it is waited on again."""
+    login endpoint, a slow first venv build) until the test calls its `answer()`."""
     real = w.login.submit
     late: list[_Late] = []
 
@@ -78,7 +74,7 @@ def _install_runs_long(w, monkeypatch, *, answers: bool) -> list[_Late]:
         fut = real(command)
         if INSTALL not in w.login.commands[-1]:
             return fut
-        late.append(_Late(fut.result() if answers else None))
+        late.append(_Late(fut.result()))
         return late[-1]
 
     monkeypatch.setattr(w.login, "submit", submit)
@@ -133,26 +129,33 @@ async def test_a_failed_venv_build_is_not_retried_and_fails_with_its_reason(tmp_
 
 # ---- (d): an install still running past the sync-wait -----------------------------------------------------------------
 
-async def test_an_install_still_running_is_waited_on_once_more_never_sent_again(tmp_path, monkeypatch):
+async def test_an_install_still_running_leaves_the_swarm_open_and_the_next_collect_reads_that_task(tmp_path,
+                                                                                               monkeypatch):
     g = _fake_globus(monkeypatch)
     w = pbs_world(tmp_path)
     sid = await _confirmed(w, g)
-    late = _install_runs_long(w, monkeypatch, answers=True)
-    out = await _as(w.app, COORD, "open_swarm", swarm_id=sid)
-    assert out.phase == "open" and out.job is not None, out
-    assert _installs(w) == 1 and len(late) == 1 and late[0].waits >= 2, late    # its own task, waited on again
+    late = _install_runs_long(w, monkeypatch)
+    first = await _as(w.app, COORD, "open_swarm", swarm_id=sid)
+    assert first.phase == "open" and first.job is None, first                  # retryable: nothing closed
+    assert "being set up" in (first.notice or "") and "open_swarm" in (first.notice or ""), first.notice
+    row = _ledger().swarm(sid)
+    assert row["state"] == "open" and row["job_id"] is None, row               # open, its submit claimable again
+    assert w.sched.calls("qsub") == [] and _installs(w) == 1
+    late[0].answer()                                                           # the install finished meanwhile
+    second = await _as(w.app, COORD, "open_swarm", swarm_id=sid)
+    assert second.phase == "open" and second.job is not None, second
+    assert _installs(w) == 1 and len(late) == 1                                # that same task, never a second copy
     assert len(w.sched.calls("qsub")) == 1, w.sched.calls("qsub")
 
 
-async def test_an_install_still_running_after_the_second_wait_fails_the_submit_saying_so(tmp_path, monkeypatch):
+async def test_an_install_still_running_at_the_next_collect_is_never_sent_again(tmp_path, monkeypatch):
     g = _fake_globus(monkeypatch)
     w = pbs_world(tmp_path)
     sid = await _confirmed(w, g)
-    _install_runs_long(w, monkeypatch, answers=False)
-    out = await _as(w.app, COORD, "open_swarm", swarm_id=sid)
-    assert out.phase == "refused" and out.reason == "submit_failed", out
-    notice = out.notice or ""
-    assert "still running" in notice and "task" in notice, notice
-    assert "no answer from the login node" not in notice, notice
+    _install_runs_long(w, monkeypatch)
+    for _ in range(2):
+        out = await _as(w.app, COORD, "open_swarm", swarm_id=sid)
+        assert out.phase == "open" and out.job is None, out
+        assert "being set up" in (out.notice or "") and "task" in (out.notice or ""), out.notice
     assert _installs(w) == 1                                                   # never a second copy beside it
-    assert w.sched.calls("qsub") == [] and _ledger().swarm(sid)["state"] == "closed"
+    assert w.sched.calls("qsub") == [] and _ledger().swarm(sid)["state"] == "open"

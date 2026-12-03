@@ -162,6 +162,7 @@ async def test_a_new_tokens_client_closes_the_old_ones_listener(monkeypatch):
         monkeypatch.setitem(sys.modules, name, types.ModuleType(name))
     client_mod = types.ModuleType("academy.exchange.cloud.client")
     client_mod.HttpExchangeFactory = Factory
+    client_mod.HttpExchangeTransport = type("HttpExchangeTransport", (), {"listen": None})   # what guard_listen wraps
     monkeypatch.setitem(sys.modules, "academy.exchange.cloud.client", client_mod)
     minted = iter([("tok-2", time.time() + 48 * 3600)])
     monkeypatch.setattr(exchange, "_exchange_auth", lambda fresh=False: next(minted), raising=False)

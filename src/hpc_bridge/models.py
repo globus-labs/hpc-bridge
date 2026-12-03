@@ -1250,14 +1250,15 @@ class SwarmWorker(BaseModel):
 
 class SwarmStatus(BaseModel):
     """status("swm-…"): the swarm, its job (as the scheduler reads it), its nodes and workers (a worker sees only its
-    own node), and the node-hours billed since the job started (the scheduler's start time)."""
+    own node), and the node-hours billed since the job started (the scheduler's start time; once it ended, the
+    scheduler's own reading). `billed_node_hours` None: not known yet (it ran, but no start was read) — never 0."""
 
     swarm_id: str
     state: Literal["requested", "open", "closing", "closed"]
     job: JobInfo | None = None
     nodes: list[SwarmNode] = Field(default_factory=list)
     workers: list[SwarmWorker] = Field(default_factory=list)
-    billed_node_hours: float = 0.0
+    billed_node_hours: float | None = 0.0
     dead_man_minutes: int = 60
     deadline_at: float | None = None
 

@@ -7,7 +7,8 @@ laptop cannot reach:
   own core) in this process and routes the core's bounded calls to them; each counterpart's events land in the mailbox
   its job script named (one per swarm: `new_mailbox()`), and only `drain(mailbox)` takes them out. A counterpart in
   `dead` never answers: a call to it waits out its timeout, then raises TimeoutError. One in `lose_answer` runs the
-  call and the answer is lost on the way back (the same wait, then TimeoutError), once.
+  call and the answer is lost on the way back (the same wait, then TimeoutError), once. With `deaf` set, hpc-bridge's
+  own listener is dead: every call still reaches its counterpart and runs; every answer and event is lost.
 - the job's start (`FakeExchange.start`): what PBS does when the swarm's job runs — the fake scheduler marks it running
   (its `stime` the world's clock) and the FROZEN job.sh hpc-bridge submitted runs under bash, with a nodefile,
   `$PBS_JOBID` and the stub launchers on PATH. The stub `ssh` is faithful where it matters on Aurora: the remote
@@ -216,6 +217,7 @@ class FakeExchange:
         self.events: list[dict] = []
         self.dead: set[str] = set()
         self.lose_answer: set[str] = set()
+        self.deaf = False
         self.calls: list[tuple[str, str, dict]] = []
         self._token = "xtok-0001-not-a-real-token"
         self.n_tokens = 1
@@ -249,7 +251,7 @@ class FakeExchange:
             raise TimeoutError(f"no answer from {counterpart} within {timeout:g} s")
         got = self.nodes[counterpart].act(action, dict(args))
         self._reap()
-        if counterpart in self.lose_answer:
+        if counterpart in self.lose_answer or self.deaf:
             self.lose_answer.discard(counterpart)
             await asyncio.sleep(timeout)
             raise TimeoutError(f"no answer from {counterpart} within {timeout:g} s (it ran; the answer was lost)")
@@ -257,7 +259,7 @@ class FakeExchange:
 
     def deliver(self, mailbox: str, ev: dict) -> None:
         """A counterpart's push: it reaches the mailbox its job named unless that counterpart is cut off (`dead`)."""
-        if ev.get("counterpart") in self.dead:
+        if ev.get("counterpart") in self.dead or self.deaf:
             return
         self.events.append(ev)
         self.boxes.setdefault(mailbox, []).append(ev)

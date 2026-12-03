@@ -619,6 +619,8 @@ def _pbs_job(j: dict[str, Any], task: Any = None) -> dict[str, Any]:
     }
     if j.get("start_time"):
         out["stime"] = time.ctime(float(j["start_time"]))   # as PBS prints it: `Wed Dec  2 15:31:25 2026`
+    if j.get("script_path"):   # PBS's default: <Job_Name>.o<seq> where it was submitted, as `host:/path`
+        out["Output_Path"] = f"login:{Path(j['script_path']).parent}/{j['name']}.o{j['id']}"
     if state == "F":
         out["Exit_status"] = 0 if raw == "COMPLETED" else 271 if raw == "CANCELLED" else 1
     if j.get("array") and task is None:
