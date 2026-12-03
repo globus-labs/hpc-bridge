@@ -5,6 +5,17 @@ installed plugin only when that version changes); git tags mark releases.
 
 ## Unreleased
 
+### Added
+- **Swarms, phase 3: one shared job for a swarm of agents** (vault `Planned/Agent swarms.md`,
+  `Modules/swarm_nodes.md`). Once the user confirms a swarm in their own terminal (`hpc-bridge confirm`), its
+  coordinator's `open_swarm(swarm_id=…)` submits ONE scheduler job, and a counterpart on each of its nodes reaches
+  hpc-bridge through Academy's hosted exchange. The coordinator gives nodes out as handles (`assign_node`); a worker
+  runs on its node with `run_shell(node=…)` and `poll_task`, and gives it back with `cancel("hnd-…")`. Each counterpart
+  holds a dead-man lease hpc-bridge renews: if the renewals stop, the counterparts end the job themselves; another
+  hpc-bridge process takes a swarm over when its owner is gone. `status("swm-…")` shows each node's billed node-hours;
+  its `billed_node_hours` is null when it is not known yet (a job that may have run with no start time read), never 0.
+  `academy-py` is now a core dependency, pinned to 1.0.0.
+
 ### Changed
 - **`session_spend` can be null: "not known"** (code review 2026-12, #1). With no `HPC_BRIDGE_CHARGE_FACTOR` configured
   (every registry facility), a session that has run a billed block now reports `session_spend: null` on `run_shell`,
@@ -12,6 +23,10 @@ installed plugin only when that version changes); git tags mark releases.
   a free tier; the field's schema description says null is not free. An explicit `HPC_BRIDGE_CHARGE_FACTOR=0` and a session
   that only used the free login shape still read 0; a local development endpoint reads null too unless the factor is
   set to 0.
+- **A stopgap for academy#421: an exchange listen stream that is cut or stalls reconnects** instead of ending the
+  agent. Academy 1.0.0 lets a stream cut mid-body (`ClientPayloadError`) escape its listener, and with no read bound a
+  half-open stream hung it forever; both ends (each counterpart, and hpc-bridge's own client) now bound a read (60 s)
+  and listen again on either (vault `Modules/counterpart.md`). To drop once Academy ships the fix.
 
 ### Fixed
 - **Spend honesty (code review 2026-12, #2–#6, #8, #9).** `submit_job(adopt=…)` of a job with no time limit reserved 0
@@ -36,6 +51,9 @@ installed plugin only when that version changes); git tags mark releases.
   so an `abort` at it ends it, and the answer says so.
 - **A drain of a job whose submit's fate is unknown** cancels it by name only while it has not started, as a drain
   of any job does.
+- **A swarm's counterpart install names its cause.** A submit whose install on the login node did not answer said only
+  "no answer from the login node" and closed the swarm; it now names what came back, sends an install that never ran
+  once more, and answers one still running as retryable, the swarm left open.
 - **Teardown on a load-balanced login pool acts only on the endpoint's own login node** (NERSC Perlmutter, live
   2026-12-02). Each of `perlmutter.nersc.gov`'s addresses is load-balanced over the login nodes, so the address pin named
   no node: the teardown's ssh landed on another login node, where `stop` failed on the shared pid file after the live

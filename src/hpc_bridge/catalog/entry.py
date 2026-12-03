@@ -11,7 +11,7 @@ from typing import Any, Literal, NamedTuple
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
-from ..models import PartitionShape, validate_host
+from ..models import PartitionShape, validate_host, validate_node_proxy
 
 
 class Allocation(BaseModel):
@@ -655,6 +655,14 @@ class Compute(BaseModel):
     # scheduler directives for the submit script's header (#SBATCH for Slurm, #PBS for PBS): on an SSH entry read as
     # directives (`ssh_scheduler_options`); a facility endpoint's are `defaults.extra`'s, for its own template
     scheduler_options: str | None = None
+    # the compute nodes' proxy for outbound traffic (swarm phase 3, A8; ALCF Aurora/Polaris: http://proxy.alcf.anl.gov:
+    # 3128): a swarm's counterparts and the login node's build of their venv use it — never a job script or a command
+    node_proxy: str | None = None
+
+    @field_validator("node_proxy")
+    @classmethod
+    def _safe_node_proxy(cls, v: str | None) -> str | None:
+        return validate_node_proxy(v)
     # Facility-MEP entries only: renames for the user_endpoint_config keys hpc-bridge itself picks names for
     # (account/partition/walltime/max_workers_per_node/nodes_per_block/init_blocks/max_blocks/interface —
     # see MEPFacility.from_entry's `opts` dict). A facility's OWN template picks these names, case-sensitive,
@@ -1028,6 +1036,7 @@ class CatalogEntry(BaseModel):
             "available_accelerators": self.defaults.available_accelerators,
             "amqp_port": self.compute.amqp_port,
             "scheduler_options": self.compute.scheduler_options,
+            "node_proxy": self.compute.node_proxy,
             "scratch_root": self.compute.scratch_root,
             "scheduler": self.compute.scheduler,
             "cpus_per_node": self.defaults.cpus_per_node,

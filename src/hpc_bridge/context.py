@@ -653,6 +653,14 @@ class AppCtx:
     # {"coordinator": its agent id, "deadline_at": wall clock}. While one is before its deadline, every other agent is
     # refused spend (swarm.worker_refusal). A restarted process enforces none until the coordinator collects again.
     swarms: dict[str, dict[str, Any]] = field(default_factory=dict)
+    # Swarm phase 3: the exchange the swarms' counterparts are reached through (hpc_bridge.exchange; connected on first
+    # use, or set by the tests to their own) — and this process's background loop of the swarms' tick (when
+    # `batch_autoloop`: started by any swarm call and at bind), how many ticks it has run, and the login channels it
+    # opened to the endpoints of swarms on another facility than the bound one (by endpoint id).
+    exchange: Any = None
+    swarm_loop: Any = None
+    swarm_ticks: int = 0
+    swarm_logins: dict[str, Any] = field(default_factory=dict)
 
 
 def _facility_shapes(facility: object) -> tuple[str, ...]:

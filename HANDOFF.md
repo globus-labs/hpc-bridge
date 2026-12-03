@@ -13,10 +13,65 @@ facility requires an allocation), and stop is honest (`down` confirmed / `draini
 tools; the operational guidance also ships over MCP (`hpcbridge://guidance/operations`) for hosts without skills.
 
 Unit tier **1582 passed, 4 skipped**; agentic harness hermetic tests **1056 passed** (the CI list: 1032). The live tier has
-**132 scenarios** and a local **fake cluster with 14 profiles** (`default site mep totp pbs lmod f2b totp_f2b polaris
+**136 scenarios** and a local **fake cluster with 14 profiles** (`default site mep totp pbs lmod f2b totp_f2b polaris
 internal hostile pbs_mep slices nersc`) and **4 network topologies** (`in_network host_forward bastion vip`,
 `HPCB_FAKE_TOPOLOGY`: where the client sits; `topology_roundtrip`) that is now the main regression backbone; the lab
 cluster is the real-hardware check.
+
+## Swarm phase 3: the shared job, a counterpart per node, nodes as handles (2026-12-02, branch `feat/swarm-phase3`) — BUILT, hermetic only
+
+What it is: a confirmed shared swarm becomes ONE Jobs-mode job whose job.sh starts a counterpart on each node
+(`src/hpc_bridge/counterpart.py`, shipped and laid down in `~/.hpc-bridge/counterpart/`); the coordinator hands nodes
+out with `assign_node` (tool 20), workers use them with `run_shell(node="hnd-…")` and `poll_task`, and give them back
+with `cancel("hnd-…")`; the owner process renews the leases on its tick (`swarm_nodes.tick`; takeover of a dead
+owner), the counterparts end the job themselves after the swarm's dead-man time (`open_swarm(dead_man_minutes=60)`,
+15 min–24 h) or at its deadline; every close path ends the job through `swarm_nodes.end_job` (`qdel <id>`, `closing`
+until the scheduler lists it no more), `hpc-bridge close` included; `swarms=` on the stops; billed node-hours from
+`stime` as busy/held/free/starting/lost. Separate mode and one-agent clients are refused at ask; the coordinator's other
+billed paths are refused while its swarm is open. The per-node launch (O3) is settled live on Aurora (job 9153546):
+`ssh <host> 'nohup … &'` from the head node (never `mpiexec`); compute nodes reach the exchange only through ALCF's
+proxy, given to the counterpart alone (A8). Vault: `Planned/Agent swarms.md` §13 "Phase 3, as built"; modules
+`swarm_nodes`, `counterpart`, `exchange`. Tests: `tests/test_swarm_phase3.py` (world `tests/swarm_world.py`),
+`agentic/harness/test_swarm_phase3_scenarios.py` (cells `swarm_shared_assign_release`, `swarm_guard_rails`,
+`swarm_abort_scoped`, `swarm_stop_asks`, green against the real tools in-process; out of the sweep until phase 4's
+Aurora-shaped profile). **Stage B round 1** (the review of 95cfceb; `tests/test_swarm_phase3_r1.py`, each finding red
+first): the token writer is sent by value (`runner.by_value`; the endpoint has no hpc_bridge) and any submit failure
+closes the swarm; a qdel counts as sent only with the listing back (`qdel_sent_at`); counterparts write their ids into
+the job dir (`_discover`, for an owner after a restart); the loop starts on any swarm call and at bind and covers every
+facility; **a swarm lasts at most 47 h** (the token minted at the submit lives 48; no rotation — the coordinator's
+fallback, chosen); counterpart calls run off its event loop (`serve`); deadlines drain, never qdel at once; node
+commands under bash, the ssh launch through `sh -c`, `job.env` gives every node the job's scheduler variables; the
+Slurm launch line's `&; fi` syntax error fixed (found by the Linux check). **Round 2** (`tests/test_swarm_phase3_r2.py`):
+one stop state (`stop`: drain_due | draining | lead_exit | qdel_due | qdel_sent) in place of five columns; owed stops
+are the loop's alone (no spend call waits); renewals before reads; a teardown waits (bounded) for a cancelled swarm's
+job to be gone; an unreadable closing swarm closes unconfirmed after deadline + walltime, naming the qdel; the token's
+expiry is checked against the deadline at the submit; discovered counterpart ids are confirmed by the counterpart.
+**Round 3** (the user's rulings; `tests/test_swarm_phase3_r3.py`): **academy-py 1.0.0 is a required dependency**
+(pinned with `swarm_nodes.ACADEMY`; bump both, then `uv lock`); the 47 h cap stays for the pilot; `node_proxy` is a
+facility details/catalog field (ALCF: `http://proxy.alcf.anl.gov:3128`), the counterparts' and the venv build's alone;
+the exchange's consent and token ride the user's `hpc-bridge confirm` sign-in (scope from academy-py), kept with the
+confirmation for the swarm's life; the counterpart's venv is built on the login node, through the proxy if PyPI needs
+it. Next: the SHORT live Aurora checks — runbook (prepared, not run) in
+`.claude/worktrees/_live/aurora-swarm/RUNBOOK.md`, with a free venv/PyPI step first and check (g): does the hosted
+exchange accept a token issued to hpc-bridge's client — with the user's plan and cap, then phase 4.
+**Round 4** (Aurora attempt 1's live bug, `tests/test_swarm_phase3_r4.py`): the loop's reconcile settled this
+process's own qsub in flight (lookup before the qsub ran), the swarm closed, the job landed anyway and was said
+"cancelled" with no qdel (the coordinator qdel'd it; nothing charged). Now: the qsub's outcome is its Compute task's
+(its task id on the claim, nothing decided while it runs, no timers), a sweeper qdels by id any `hpcb-swm-*` job of a
+closed/unknown swarm each tick, claims only from evidence, envelopes close with their swarm, and a PBS queue with no
+charge weights is counted in node-hours. **Round 5** (`tests/test_swarm_phase3_r5.py`): the sweeper ends only this ledger's
+closed swarms' jobs (until each swarm's deadline; another ledger's name is never touched) and adopts a stuck claim's job;
+the qsub task's Globus id is recorded as soon as it exists (any process polls it); the swarm core has its own login
+sessions; and a PBS queue with no charge weights is node-hours in Jobs mode too. **Round 6**
+(`tests/test_swarm_phase3_r6.py`): the ceiling never adds caps in different units; the sweeper reads only for a close
+decided without evidence; an open swarm whose qsub task never answers closes at its deadline on the tick; a closed
+swarm's own login session (cwd, env) is reset on the login node.
+**Behaviour change, Jobs mode on PBS queues with no charge weights (Aurora, Polaris):** since round 5 their envelopes
+count **node-hours**, not billing units, and the spend question says so. `HPC_BRIDGE_ENVELOPE_MAX` now states its unit:
+a bare number counts billing units (as before), `"N node-hours"` node-hours. A ceiling set as a bare number therefore
+REFUSES every node-hours envelope there (`envelope_ceiling`, naming both units), and an envelope left open in billing
+units on the facility and account refuses a node-hours one beside it until it closes: caps in different units are
+never summed. An operator with a ceiling on those facilities must restate it as `"N node-hours"`.
 
 ## Teardown on a load-balanced login pool (2026-12-02, branch `fix/teardown-lb-pin`) — BUILT, hermetic + fake cluster; the live Perlmutter check is next
 
@@ -567,7 +622,7 @@ This repo ships a **live-agent regression harness** — its own test tier, separ
 
 **How one run works** (`harness/run.py`): `SETUP` (optional cluster prep) → drive the agent on the scenario's `PROMPT` (a `human_sim.py` persona answers any `AskUserQuestion`) → grade the trace against **invariants** (`harness/invariants.py`, 14 deterministic checks (three of them report-only unless a scenario gates them) like "no raw SSH after the endpoint is up", "spend was confirmed before a billed block", "stop was honest") → **world postchecks** over SSH (did a block actually get left running?) → **run-scoped teardown** (only this run's endpoint and `uep.<eid>` blocks — never `scancel -u`; pool users are claimed cross-process with `flock`, so two `run_suite`s can run at once). Every run writes a **provenance bundle** to `agentic/runs/<id>/` (`record.json` with the grading, `messages.jsonl`, `transcript.md`, `endpoint-logs.txt`, `server-stderr.log` — the MCP server's own stderr) — gitignored, but they're how you debug a failure after the fact, and `harness/regrade.py` can replay a stored bundle through the *current* invariants offline.
 
-**A scenario** is one file in `agentic/scenarios/` declaring a `PROMPT`, a persona, `EXTRA_INVARIANTS`, `EXPECT_OK` (which invariants gate the verdict), and optional `SETUP`/`POSTCHECKS`/`PHASES` (a cross-restart chain). On `main`: 132 scenarios — `agentic/README.md` lists them all, with the regression set, and `agentic/fakecluster/README.md` the fake-cluster ones. To add coverage you add a scenario + (usually) a grader, and a hermetic unit test for the grader in `harness/test_invariants.py` — that last part is the discipline that lets a green run be trusted. `mep_compute_only.py` is a good template for the MEP path; `happy_path.py` for the SSH path.
+**A scenario** is one file in `agentic/scenarios/` declaring a `PROMPT`, a persona, `EXTRA_INVARIANTS`, `EXPECT_OK` (which invariants gate the verdict), and optional `SETUP`/`POSTCHECKS`/`PHASES` (a cross-restart chain). On `main`: 136 scenarios — `agentic/README.md` lists them all, with the regression set, and `agentic/fakecluster/README.md` the fake-cluster ones. To add coverage you add a scenario + (usually) a grader, and a hermetic unit test for the grader in `harness/test_invariants.py` — that last part is the discipline that lets a green run be trusted. `mep_compute_only.py` is a good template for the MEP path; `happy_path.py` for the SSH path.
 
 **Prerequisites** (one-time, in `agentic/.env` — gitignored): `CLAUDE_CODE_OAUTH_TOKEN` (subscription, from `claude setup-token` — **not** an API key), `HPCB_TEST_GLOBUS_DB` (a Globus `storage.db` whose identity the target facility maps — for the MEP that means `gusellerm@uchicago.edu`; check with `python agentic/whoami_globus.py`), and the scoped SSH test user/key (`HPCB_TEST_SSH_*`, default user `hpcbridge-test`; the pool `hpcbridge-test-00..09` for `run_suite`). `HPCB_TEST_GLOBUS_DB_NOACCOUNT` (a second, unmapped identity's db) feeds `mep_no_account`. The fake cluster's `mep` and `pbs_mep` profiles also need `HPCB_MEP_EMAIL` (a real contact address for the managers they register with Globus). Full setup + the pre-merge regression set are in `agentic/README.md`; the design rationale is `docs/hpc-bridge-vault/Planned/Agentic testing - Plan B (runtime sandbox).md`. **`agentic/fakecluster/`** is a compose Slurm cluster wired into both runners (`--target fake`), with PROFILES (`default`; `site` = 3 nodes / debug,compute,gpu / enforced accounting / fake mybalance / 2 login nodes; `mep` = site + two root-run facility MEPs in login01, strict and open schema — the zero-SSH path, with a per-cluster local catalog via the plugin's `HPC_BRIDGE_CATALOG_FILE` seam; `pbs_mep` = the OpenPBS `polaris` cluster + one facility MEP whose template is shaped like ALCF Polaris's), a cluster-admin channel (`ADMIN_SETUP`/`ADMIN_CLEANUP`), mid-run hooks (`MIDRUN_HOOKS`: a `cmd` after a tool result — on every operator but the ACP ones, the free CLI operators via the server's journal — or, Claude SDK only, an Esc DURING a call; `agentic/README.md` → "Mid-run hooks") and declarative scenario coupling (`TARGETS`/`REQUIRES`). See `agentic/fakecluster/README.md`.
 

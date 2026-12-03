@@ -556,6 +556,7 @@ def _entry_from_details(facility: str, details: FacilityDetails) -> CatalogEntry
             endpoint_name=ep_name,
             amqp_port=details.amqp_port,
             scheduler_options=details.scheduler_options,
+            node_proxy=details.node_proxy,
         ),
         defaults=Defaults(
             partition=details.partition,

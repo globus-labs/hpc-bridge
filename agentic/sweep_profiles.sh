@@ -121,6 +121,10 @@ restart_cold_stop             a scripted chain (built, not yet run live): joins 
 topology_roundtrip            scripted only: one script_cell per network topology on `topology` (a cluster boot each)
 lb_login_teardown             scripted only: `site` under the vip topology, run by hand (Perlmutter teardown, 2026-12-02); joins topology_cell vip once the user's live Perlmutter check agrees
 swarm_open_out_of_band        swarm phase 2 (built, hermetic): live needs _meta from the script operator and a sign-in stand-in (phase 4)
+swarm_shared_assign_release   swarm phase 3 (stage A, hermetic): live needs phase 4's Aurora-shaped PBS profile, an exchange, _meta and a sign-in stand-in
+swarm_guard_rails             swarm phase 3 (stage A, hermetic): live needs phase 4's Aurora-shaped PBS profile, an exchange, _meta and a sign-in stand-in
+swarm_abort_scoped            swarm phase 3 (stage A, hermetic): live needs phase 4's Aurora-shaped PBS profile, an exchange, _meta and a sign-in stand-in
+swarm_stop_asks               swarm phase 3 (stage A, hermetic): live needs phase 4's Aurora-shaped PBS profile, an exchange, _meta and a sign-in stand-in
 EXCLUDED
 }
 
