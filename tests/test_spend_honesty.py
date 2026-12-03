@@ -157,3 +157,79 @@ async def test_6_an_adopted_job_carries_no_envelope_deadline_and_is_never_cancel
     await jobs.tick(world.app, envelope_ids=[eid])                    # (a) the deadline's abort
     assert world.sched.job(nid)["state"] == "PENDING", world.sched.calls("scancel")   # the user's job runs on
     assert [nid] not in [c[1:] for c in world.sched.calls("scancel")]
+
+
+# ---- #3: the handoff's worst case counts drain_period ----------------------------------------------------------------
+
+_DRAIN_TEMPLATE = """engine:
+  type: GlobusComputeEngine
+  max_workers_per_node: 1
+  job_status_kwargs:
+    max_idletime: {{ max_idletime|default(240) }}
+@@DRAIN@@
+  provider:
+    type: SlurmProvider
+    partition: {{ partition }}
+    account: {{ account }}
+    walltime: {{ walltime|default("01:00:00") }}
+    nodes_per_block: {{ nodes_per_block|default(1) }}
+    init_blocks: {{ init_blocks|default(0) }}
+    min_blocks: {{ min_blocks|default(0) }}
+    max_blocks: {{ max_blocks|default(1) }}
+"""
+_RENDERED_DRAIN = ("{% if drain_period is defined and drain_period %}\n  drain_period: {{ drain_period | int }}\n"
+                   "{% endif %}")
+_MC = PartitionShape(name="mc", kind="whole_node", cores=4, billing={"cpu": 1.0}, min_charge_h=2.0)
+
+
+def _handoff_terms(tmp_path, wire, drain_line=_RENDERED_DRAIN, hours=24.0):
+    from hpc_bridge import handoff
+
+    app = _app(tmp_path, FakeSched(tmp_path / "sched", user="u"), partitions=[_MC])
+    plan = handoff.Plan(wire=wire, hb=wire, template=_DRAIN_TEMPLATE.replace("@@DRAIN@@", drain_line), access="mep",
+                        scheduler="slurm")
+    handoff._facts(plan)
+    return handoff.terms_of(app, plan, hours)
+
+
+_WIRE = {"partition": "mc", "account": "a", "walltime": "12:00:00", "max_blocks": 1, "init_blocks": 0,
+         "min_blocks": 0, "max_idletime": 7200}
+
+
+def test_3_the_handoffs_worst_case_counts_the_drain_cycle(tmp_path):
+    from hpc_bridge import pool
+
+    t = _handoff_terms(tmp_path, {**_WIRE, "drain_period": 60})
+    # each busy block drains 60 s after it starts and parsl starts the next for the queued work: each is charged the
+    # queue's 2 h minimum — the pool's own bound for the same block
+    want = pool.worst_case(max_blocks=1, rate=t.rate, walltime_s=12 * 3600, idle_s=7200, min_charge_h=2.0,
+                           horizon_s=24 * 3600, drain_s=60, scheduler="slurm", after=1)
+    assert t.worst_case >= want - 1e-6, (t.worst_case, want, t.basis)
+    assert "drain" in t.basis, t.basis
+
+
+def test_3_with_no_drain_period_the_figure_is_not_lowered(tmp_path):
+    t = _handoff_terms(tmp_path, dict(_WIRE), drain_line="")    # a template that renders no drain_period
+    # the bound the handoff stated before this fix: max_blocks × rate × (hours × min ÷ min(idle, walltime) + the last)
+    old = 1 * t.rate * (24 * 2.0 / 2.0 + 12.0)
+    assert t.worst_case >= old - 1e-6, (t.worst_case, old, t.basis)
+
+
+def test_3_a_drain_period_the_template_hides_is_unbounded_under_a_minimum_charge(tmp_path):
+    from hpc_bridge import handoff
+
+    with pytest.raises(handoff.HandoffRefusal) as e:
+        _handoff_terms(tmp_path, {**_WIRE, "drain_period": 60},
+                       drain_line="  drain_period: {{ drain_period | default(30, true) }}")
+    assert e.value.reason == "unbounded" and "drain_period" in str(e.value), e.value
+
+
+def test_3_polaris_renders_the_configs_drain_period_or_none():
+    """ALCF's published Polaris template writes `drain_period: {{ drain_period | default() }}`: Jinja's empty default
+    renders nothing (YAML null: no drain) — so the config's value, or none."""
+    from hpc_bridge import handoff
+
+    text = json.loads((Path(__file__).parent / "mep_fixtures" / "polaris-2026-11-30.json").read_text())[
+        "user_config_template"]
+    assert handoff.effective(text, "drain_period", {"drain_period": 60}, None, pick="one") == 60
+    assert handoff.effective(text, "drain_period", {}, None, pick="one") is None

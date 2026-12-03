@@ -29,14 +29,14 @@
      - A config whose memory is above its cores' per-core memory share is refused (`invalid`), naming the cores to
        send: it goes out as written, its canary too, and Slurm would raise the block's CPUs past `--cpus-per-task` —
        parsl's srun then fails at start ([[resources]] `cores_for_memory`, the Anvil live test of 2026-11-10).
-     - `worst_case = max_blocks × rate × (hours × max(1, min_charge ÷ idle) + max(walltime, min_charge))`: blocks back to back, each charged at least the minimum, plus one block started just before the record expires.
+     - `worst_case` is the campaign pool's own bound, [[pool]] `worst_case(…, drain_s=drain_period, after=1)`: each of `max_blocks` slots holds its blocks back to back until the record expires, plus one started just before it. With no minimum charge that is `max_blocks × rate × (hours + walltime)`. With one, a block lives at least `min(idle, drain_period, walltime)` — a busy block drains at its `drain_period`, or ends at its walltime, and parsl starts the next for the queued work — and each is charged at least the minimum: the tighter of `n × max(minimum, walltime)` and `hours + walltime + n × minimum` per slot, `n = ⌈hours ÷ life⌉ + 1`. Review 2026-12 (#3): the handoff's own formula had left `drain_period` out (it stated 144 where the bound is 11,672 with a 60 s drain). The pool's bound is looser than that old formula when there is no drain (248 against 144 in the review's example: still an upper bound, never under). `drain_period` is read from the template (`_facts`; Polaris's `{{ drain_period | default() }}` reads as the config's value or none); a minimum charge with a `drain_period` the reader cannot read is refused as `unbounded`, like the idle window.
      - `canary_worst_case = max(1, init_blocks) × rate × max(walltime, min_charge)`.
      - **With `min_blocks ≥ 1` (D6, proven):** the held blocks are already inside `max_blocks` over the window. After the last result each stays until the user endpoint exits, which is only the usual end, for two source facts (fix round 1):
        - globus-compute-endpoint's interchange keeps its task and result counts in LOCALS of `_main_loop`, and `start()` re-enters `_main_loop` after any quiesce (one failed heartbeat publish sets it). After that the soft count never runs, and only `idle_heartbeats_hard` ends the user endpoint (Polaris: 5760 × 30 s = 48 h).
        - Parsl's strategy never starts a block to keep `min_blocks` when there is no work (case 1a); it only refuses to scale in below it. So a held block ends at the latest at its own walltime, and nothing replaces it without work.
 
        So `worst_case` adds `min_blocks × rate × max(walltime, min_charge)`: each held block a full block after the last result. The canary counts `max(1, init_blocks, min_blocks)` blocks, each a full block already. The basis says both ends: it "usually ends about 6 min later, when the user endpoint exits … but at the latest at its block's walltime".
-     - A minimum charge with an unreadable idle window is refused as `unbounded`.
+     - A minimum charge with an unreadable idle window or `drain_period` is refused as `unbounded`.
   5. **No `confirm_spend`:** the answer is `needs_confirmation` with the terms and the wire config; nothing is sent.
   6. **The yes:** a runner for exactly that config, and one `submit(CANARY_CMD)` (never `runner.canary()`, which resubmits after 300 s). A `Pending` is kept in `app.handoffs` under the config's digest. A later call with the same config collects it and never sends another; `validating` means it is still out.
   7. **The canary's answer (`_exported`):**
@@ -65,7 +65,7 @@
 - **`normalize`** checks the caller's config before anything else. A caller's `scheduler_options` may carry only allow-listed directives (`_directive_problem`); PBS `select_options` may name only `ngpus`, `system` and `mem`, with no `+` chunk.
 - **The key and the pending file:** a handoff is keyed (`_key`) on the caller's own config, the facility and the endpoint. Its pending canary is written to `pending-<key>.json` with its task id. `_collect` reads it from the service by task id after a restart or a client-side failure.
 - **The sent check:** `_note_check` puts the canary among the endpoint's sent checks, so every stop sees it until it resolves.
-- **The terms:** the minimum-charge factor divides by `min(idle, walltime)`, and `init_blocks > max_blocks` is refused.
+- **The terms:** a block's shortest life is `min(idle, walltime)` (and, since review 2026-12, `drain_period` too), and `init_blocks > max_blocks` is refused.
 
 **Block environments (PR 3, [[envs]]):** `export_handoff(…, env=)` takes the handoff's env (else none), and `_env_record` resolves it.
 - **While it builds:** phase `env_building` — nothing sent, nothing refused; call again (review U6). That includes an env left unchecked: no billed canary against an env not known ready (SS6).

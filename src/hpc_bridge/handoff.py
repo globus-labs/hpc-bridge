@@ -10,8 +10,9 @@ The rules this module keeps:
 - **Terms first.** The canary bills, so the first call states the terms and sends nothing; `confirm_spend=True` (the
   user's yes) sends ONE canary, and later calls with the same config collect it — never a second.
 - **The terms never understate.** `worst_case` is what the consumer's pool can bill from the yes until the record
-  expires: max_blocks × each block's rate × (the horizon × the minimum-charge factor + one block started just before it
-  expires), in the facility's unit where its billing weights are known, else node-hours.
+  expires: the campaign pool's own bound (`pool.worst_case`: max_blocks slots of blocks back to back, each charged at
+  least the queue's minimum and living at least min(idle release, drain_period, walltime), plus one started just
+  before the record expires), in the facility's unit where its billing weights are known, else node-hours.
 - **`enforced_by: "uec-bounds-only"`.** Once the consumer holds the record, hpc-bridge does not police the endpoint.
 - **Consumer-neutral.** The record names no consumer: a consumer maps its fields (the endpoint id, the wire-ready
   config, the nodes, the facility) to its own settings itself.
@@ -337,8 +338,9 @@ def _code(line: str) -> str:
 
 def readings(text: str, yaml_key: str) -> list[tuple[str, Any, Any]]:
     """Every value the template gives its YAML key `yaml_key`: ("lit", value, None) for a literal, ("var", <config
-    key>, <its default or _UNSET>) for `{{ key }}` or `{{ key | default(<one literal>) }}` (then `| int` / `| tojson`
-    at most), ("expr", None, None) for anything else — `default(1, true)` (Jinja's boolean default renders a falsy
+    key>, <its default or _UNSET>) for `{{ key }}`, `{{ key | default(<one literal>) }}` or `{{ key | default() }}`
+    (Jinja's empty default renders nothing: YAML null, so None) (then `| int` / `| tojson` at most), ("expr", None,
+    None) for anything else — `default(1, true)` (Jinja's boolean default renders a falsy
     value as the default), `d(…)`, an operator, a call — and for the key on a line of `{% … %}` statements (review
     round 2: those had read the config's value and understated what Jinja renders)."""
     out: list[tuple[str, Any, Any]] = []
@@ -360,8 +362,7 @@ def readings(text: str, yaml_key: str) -> list[tuple[str, Any, Any]]:
                 v = im.group(1)
                 if v.startswith("{{"):
                     vm = _VALUE.fullmatch(v)
-                    out.append(("expr", None, None) if vm is None else
-                               ("var", vm.group(1), _literal(vm.group(2)) if vm.group(2) else _UNSET))
+                    out.append(("expr", None, None) if vm is None else ("var", vm.group(1), _var_default(vm)))
                 else:
                     out.append(("lit", _literal(v), None))
             continue
@@ -371,7 +372,7 @@ def readings(text: str, yaml_key: str) -> list[tuple[str, Any, Any]]:
             if vm is None:
                 out.append(("expr", None, None))
                 continue
-            out.append(("var", vm.group(1), _literal(vm.group(2)) if vm.group(2) else _UNSET))
+            out.append(("var", vm.group(1), _var_default(vm)))
         else:
             if v[:1] not in ('"', "'"):
                 v = v.split(" #", 1)[0]
@@ -384,10 +385,19 @@ _STMT = re.compile(r"^\s*\{%-?\s*(if|elif|else|endif)\b\s*(.*?)\s*-?%\}\s*$")
 # boolean default, which turns a falsy value into the default — and `default(a) or (…)` up to the line's last `)`)
 _LIT = r"""(?:"[^"\\]*"|'[^'\\]*'|-?\d+(?:\.\d+)?|[Tt]rue|[Ff]alse|[Nn]one|null)"""
 _COND_DEFAULT = re.compile(rf"^([A-Za-z_]\w*)\s*\|\s*default\(\s*({_LIT})\s*\)$")
-# a value line read exactly (`readings`): `{{ x }}` or `{{ x | default(<one literal>) }}`, then `| int` / `| float` /
-# `| tojson` (hpc-bridge's own template renders `max_idletime | default(…) | float` since batch phase 3a)
-_VALUE = re.compile(rf"\{{\{{-?\s*([A-Za-z_]\w*)\s*(?:\|\s*default\(\s*({_LIT}(?:\s*\|\s*tojson)?)\s*\))?"
+# a value line read exactly (`readings`): `{{ x }}`, `{{ x | default(<one literal>) }}` or `{{ x | default() }}` (ALCF's
+# Polaris template: `drain_period: {{ drain_period | default() }}`), then `| int` / `| float` / `| tojson` (hpc-bridge's
+# own template renders `max_idletime | default(…) | float` since batch phase 3a)
+_VALUE = re.compile(rf"\{{\{{-?\s*([A-Za-z_]\w*)\s*(\|\s*default\(\s*({_LIT}(?:\s*\|\s*tojson)?)?\s*\))?"
                     rf"\s*(?:\|\s*(?:int|float|tojson)\s*)*-?\}}\}}")
+
+
+def _var_default(vm: re.Match[str]) -> Any:
+    """A `_VALUE` match's default: its literal; None for `default()` (Jinja renders an empty string: YAML null);
+    _UNSET with no default (a key the template requires)."""
+    if vm.group(3):
+        return _literal(vm.group(3))
+    return None if vm.group(2) else _UNSET
 _COND_DEFINED = re.compile(r"^([A-Za-z_]\w*)\s+is\s+defined(?:\s+and\s+([A-Za-z_]\w*)(\s+is\s+not\s+none)?)?$")
 
 
@@ -884,6 +894,11 @@ def _facts(plan: Plan) -> None:
     idle = eff("max_idletime", None, pick="one")
     f["max_idletime_s"] = int(idle) if isinstance(idle, int | float) and not isinstance(idle, bool) and idle > 0 \
         else None
+    # parsl's drain_period (none by default): a busy block drains that long after it starts, and parsl starts the next
+    # for the work queued — so it bounds a block's life as the idle release does. _UNSET: it cannot be read.
+    drain = eff("drain_period", None, pick="one")
+    f["drain_period_s"] = drain if drain is _UNSET else (
+        int(drain) if isinstance(drain, int | float) and not isinstance(drain, bool) and drain > 0 else None)
     f["max_workers_per_node"] = eff("max_workers_per_node", None, pick="one")
     f["available_accelerators"] = w.get("available_accelerators")
     # The user endpoint's own idle exit, read strictly (`endpoint_value`: top-level keys only; a branch that may not
@@ -991,11 +1006,22 @@ def terms_of(app: AppCtx, plan: Plan, hours: float) -> HandoffTerms:
             f"Refused, nothing was sent: this queue charges every block at least {m:g} h, and the template's idle "
             "release cannot be read, so how many blocks a pool can start (each charged the minimum) has no bound. "
             "Send max_idletime= if the template takes it."))
-    # a block lives at least until its idle release — or its walltime, when work is queued and parsl starts the next
-    # one at once (TIMEOUT is no block failure): each slot starts at most hours ÷ that many blocks, each charged at
-    # least the minimum (review round 1, item 5)
-    life_h = min(idle / 3600, wall_h) if idle else wall_h
-    factor = max(1.0, m / life_h) if m else 1.0
+    drain = f["drain_period_s"]
+    if m and drain is _UNSET:
+        raise HandoffRefusal("unbounded", (
+            f"Refused, nothing was sent: this queue charges every block at least {m:g} h, and the template's "
+            "drain_period cannot be read, so how long a block lives — and so how many blocks a pool can start, each "
+            "charged the minimum — has no bound. Send drain_period= if the template takes it."))
+    drain_s = None if drain is _UNSET else drain
+    # Each slot's blocks back to back until the record expires, plus one started just before it: the campaign pool's
+    # own bound (`pool.worst_case`). A block lives at least min(idle release, drain_period, walltime) — a busy one
+    # drains at its drain_period, or ends at its walltime, and parsl starts the next for the work queued (TIMEOUT is
+    # no block failure) — and on a queue with a minimum charge each is charged at least that minimum. (Review 2026-12
+    # #3: the handoff's own formula had left drain_period out, and stated 144 where the bound was 11,672.)
+    from . import pool
+
+    worst_pool = pool.worst_case(max_blocks=max_blocks, rate=rate, walltime_s=wall_s, idle_s=float(idle or wall_s),
+                                 min_charge_h=m, horizon_s=hours * 3600, drain_s=drain_s, after=1)
     last = max(wall_h, m or 0.0)
     # D6, lifted where proven (`uep_exit`): min_blocks blocks are held while work moves — within max_blocks at once
     # over the window — and after the last result each stays until the user endpoint exits. That exit is the USUAL end
@@ -1008,13 +1034,19 @@ def terms_of(app: AppCtx, plan: Plan, hours: float) -> HandoffTerms:
     # its walltime, or the queue's minimum charge if that is more). The canary's blocks — max(1, init_blocks,
     # min_blocks), this very config — are each counted a full block already. Never on SSH (min_blocks 0 there).
     kept = int(f["min_blocks"]) if f["uep_exit"] is not None else 0
-    worst = max_blocks * rate * (hours * factor + last) + kept * rate * last
+    worst = worst_pool + kept * rate * last
     canary = max(1, int(f["init_blocks"]), kept) * rate * last
-    basis = (f"{max_blocks} block{'s' if max_blocks > 1 else ''} at once × {rate:g} {unit}/h ({per}) × "
-             f"({hours:g} h until the record expires"
-             + (f" × {factor:g}: every block is charged at least {m:g} h and may last only {life_h * 60:g} min "
-                "(its idle release, or its walltime with work queued)" if factor > 1 else "")
-             + f" + {last:g} h for a block started just before it expires)")
+    if m:
+        life_s = min(float(idle or wall_s), float(drain_s or wall_s), wall_s)
+        ends = "its idle release" + (", its drain_period" if drain_s else "") + ", or its walltime with work queued"
+        basis = (f"{max_blocks} block slot{'s' if max_blocks > 1 else ''} × {rate:g} {unit}/h ({per}): a block may "
+                 f"last only {life_s / 60:.4g} min ({ends}), so ⌈{hours:g} h ÷ that⌉ of them start in each slot "
+                 f"before the record expires, plus one, each charged max(the queue's {m:g} h minimum, its {wall} "
+                 f"walltime) — or, if less, the slot's {hours:g} h plus one walltime of running and a {m:g} h minimum "
+                 "for each of those blocks")
+    else:
+        basis = (f"{max_blocks} block{'s' if max_blocks > 1 else ''} at once × {rate:g} {unit}/h ({per}) × "
+                 f"({hours:g} h until the record expires + {last:g} h for a block started just before it expires)")
     if kept >= 1:
         soft, beat, usual = f["uep_exit"]
         it, s = ("them", "") if kept > 1 else ("it", "s")
