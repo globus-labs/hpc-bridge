@@ -114,7 +114,17 @@ def world(tmp_path):
     return SimpleNamespace(tmp=tmp_path, sched=sched, app=_app(tmp_path, sched))
 
 
+def _unlimited(monkeypatch):
+    """The fake prints TimeLimit as HH:MM:SS: rewritten to Slurm's UNLIMITED on the way back to jobs' own reader."""
+    from hpc_bridge import jobs
+
+    real = jobs._req_cmd
+    monkeypatch.setattr(jobs, "_req_cmd", lambda s: real(s) + " | sed 's/TimeLimit=[^ ]*/TimeLimit=UNLIMITED/'")
+
+
 async def test_2_adopting_a_job_with_no_time_limit_never_frees_envelope_room(world, monkeypatch):
+    """Round 1 held it to the envelope's deadline; round 2 (item 1) refuses it — either way the room it holds as a job
+    hpc-bridge did not start is never given back."""
     from hpc_bridge import jobs, server
 
     out = await _confirmed(world.app, command="sleep 60", partition="main", envelope={"cap": 400})
@@ -123,14 +133,8 @@ async def test_2_adopting_a_job_with_no_time_limit_never_frees_envelope_room(wor
     nid = world.sched.add_job(name="mine", state="RUNNING", elapsed=600, billing=4, timelimit_raw="UNLIMITED",
                               partition="main", reason="None")
     before = await server._status(world.app, eid)
-    real = jobs._req_cmd   # the fake prints TimeLimit as HH:MM:SS: rewritten to Slurm's UNLIMITED on the way back
-    monkeypatch.setattr(jobs, "_req_cmd", lambda s: real(s) + " | sed 's/TimeLimit=[^ ]*/TimeLimit=UNLIMITED/'")
-    ad = await jobs.submit_job(world.app, adopt=nid, confirm_spend=True)
-    assert ad.phase in ("queued", "running"), ad
-    row = next(j for j in world.app.ledger.jobs(envelope_id=eid) if j.get("native_id") == nid)
-    horizon = float(world.app.ledger.envelope(eid)["deadline"]) - time.time()
-    assert row["worst_case"] >= 4 * (horizon - 120) / 3600, row      # held to the envelope's horizon, never 0
-    assert row["walltime_s"] >= horizon - 120, row
+    _unlimited(monkeypatch)
+    await jobs.submit_job(world.app, adopt=nid, confirm_spend=True)
     after = await server._status(world.app, eid)
     # (0.01: the fake's elapsed stands still while the real clock moves between the two reads; the bug freed 96)
     assert after.envelope.remaining <= before.envelope.remaining + 0.01, (before.envelope, after.envelope)
@@ -397,3 +401,84 @@ def test_9_a_hung_qstat_cannot_hold_the_canary(tmp_path):
     took, out = _canary_with_hung(tmp_path, "qstat")
     assert took < 2 * session_shell.READ_CAP_S + 2.5, took           # the remaining walltime's read, and the memory's
     assert "HPCB_REMAINING \n" in out, out                            # not known: never a guess
+
+
+# ======================================================================================================================
+# Round 2: an independent review of this branch (its probes: scratchpad probes-a/)
+# ======================================================================================================================
+
+# ---- item 1: a job with no time limit is not adopted (the envelope cannot bound it) ----------------------------------
+
+async def test_r2_1_a_job_with_no_time_limit_is_refused_and_the_answer_says_how_to_bound_it(world, monkeypatch):
+    from hpc_bridge import jobs
+
+    out = await _confirmed(world.app, command="sleep 60", partition="main",
+                           envelope={"cap": 400, "deadline_hours": 2, "at_deadline": "abort"})
+    eid = out.envelope.envelope_id
+    nid = world.sched.add_job(name="mine", state="RUNNING", elapsed=600, billing=4, timelimit_raw="UNLIMITED",
+                              partition="main", reason="None")
+    _unlimited(monkeypatch)
+    for yes in (False, True):
+        ad = await jobs.submit_job(world.app, adopt=nid, confirm_spend=yes)
+        notice = ad.notice or ""
+        assert ad.phase == "refused" and ad.reason == "unbounded", ad
+        assert "no time limit" in notice and f"scontrol update JobId={nid} TimeLimit=" in notice, notice
+        assert f"scancel {nid}" in notice and "outside the envelope" in notice, notice
+    assert not [j for j in world.app.ledger.jobs(envelope_id=eid) if j.get("native_id") == nid]
+    assert world.sched.job(nid)["state"] == "RUNNING"
+
+
+async def test_r2_1_on_pbs_the_answer_names_qalter(pbs, monkeypatch):
+    from hpc_bridge import jobs
+
+    await _confirmed(pbs.app, command="sleep 60", partition="workq", envelope={"cap": 50})
+
+    async def _no_walltime(app, natives):
+        return {n: jobs._Request(native=n, rate=4.0, walltime_s=0.0, tasks=1, nodes=1, partition="workq",
+                                 account=None, held=False, name="mine", state="RUNNING", elapsed_s=600.0)
+                for n in natives}
+
+    monkeypatch.setattr(jobs, "_read_requests", _no_walltime)
+    ad = await jobs.submit_job(pbs.app, adopt="4242", confirm_spend=True)
+    assert ad.phase == "refused" and ad.reason == "unbounded", ad
+    assert "qalter -l walltime=" in (ad.notice or "") and "qdel 4242" in (ad.notice or ""), ad.notice
+
+
+# ---- item 7: a drain cancels by name only what has not started --------------------------------------------------------
+
+async def _unknown_fate(app, sched, *, partition: str, running: bool = True):
+    """A job whose submit's answer never came back (`submit_unknown`, no native id), and which in fact went out and
+    runs under its name hpcb-<job id>."""
+    from hpc_bridge import batch
+
+    out = await _confirmed(app, command="sleep 3600", partition=partition, envelope={"cap": 50})
+    nid = out.job.native_id.split(".")[0].split("[")[0]
+    if running:
+        sched.set(nid, state="RUNNING", elapsed=60)
+    batch.ledger_of(app).update_job(out.job.job_id, native_id=None, state="submit_unknown")
+    sched.knob(hide_sacct=[nid])
+    return out.job.job_id, nid
+
+
+async def test_r2_7_a_drain_never_cancels_a_running_job_of_unknown_fate_on_slurm(world):
+    from hpc_bridge import server
+
+    job_id, nid = await _unknown_fate(world.app, world.sched, partition="main")
+    await server._cancel(world.app, job_id, "drain")
+    assert world.sched.job(nid)["state"] == "RUNNING", world.sched.calls("scancel")
+
+
+async def test_r2_7_a_drain_never_cancels_a_running_job_of_unknown_fate_on_pbs(pbs):
+    from hpc_bridge import server
+
+    job_id, nid = await _unknown_fate(pbs.app, pbs.sched, partition="workq")
+    await server._cancel(pbs.app, job_id, "drain")
+    assert pbs.sched.job(nid)["state"] == "RUNNING", pbs.sched.calls("qdel")
+
+
+async def test_r2_7_a_drain_still_cancels_a_queued_job_of_unknown_fate(world):
+    from hpc_bridge import server
+
+    job_id, nid = await _unknown_fate(world.app, world.sched, partition="main", running=False)
+    await server._cancel(world.app, job_id, "drain")
+    assert world.sched.job(nid)["state"] == "CANCELLED", world.sched.calls("scancel")

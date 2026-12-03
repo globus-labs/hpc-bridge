@@ -1523,7 +1523,7 @@ async def _scancel(app: AppCtx, natives: list[str], *, pending_only: bool = Fals
     `pending_only` (a job's drain): only what has not started — Slurm's `scancel --state=PENDING`; PBS's qdel has no
     such form, so the jobs and array subjobs of `natives` still queued, held or waiting are listed first (`qselect -T
     -s QHW`, which lists an array's subjobs and never its parent, whose qdel would end its running subjobs too) and
-    only those are qdel'd: a running job runs on (review 2026-12, #4)."""
+    only those are qdel'd: a running job runs on (review 2026-12, #4). A cancel by name honours it too."""
     ids = [n for n in natives if _NATIVE.match(n)]
     by_name = [n for n in (names or []) if JOB_ID.match(n)]
     if (not ids and not by_name) or not _can_reach(app):
@@ -1538,8 +1538,9 @@ async def _scancel(app: AppCtx, natives: list[str], *, pending_only: bool = Fals
                     'echo "HPCB_CAN_RC=$__rc"; ')
         elif ids:
             cmd += f"__r=$(__hb_bound qdel {' '.join(shlex.quote(i) for i in ids)} 2>&1); echo \"HPCB_CAN_RC=$?\"; "
+        sel = "-T -s QHW " if pending_only else ""   # a drain: only what has not started, its name's too
         for n in by_name:
-            cmd += (f"for __j in $(__hb_bound qselect -u {_USER} -N hpcb-{n} 2>/dev/null); do __hb_bound qdel "
+            cmd += (f"for __j in $(__hb_bound qselect {sel}-u {_USER} -N hpcb-{n} 2>/dev/null); do __hb_bound qdel "
                     "\"$__j\" >/dev/null 2>&1; done; ")
     else:
         verb = "scancel --state=PENDING" if pending_only else "scancel"
@@ -1547,7 +1548,7 @@ async def _scancel(app: AppCtx, natives: list[str], *, pending_only: bool = Fals
             words = " ".join(shlex.quote(i.split(".")[0]) for i in ids)
             cmd += f"__r=$(__hb_bound {verb} {words} 2>&1); echo \"HPCB_CAN_RC=$?\"; "
         for n in by_name:
-            cmd += f"__hb_bound scancel --name=hpcb-{n} --user={_USER} >/dev/null 2>&1; "
+            cmd += f"__hb_bound {verb} --name=hpcb-{n} --user={_USER} >/dev/null 2>&1; "
     cmd += 'printf "HPCB_CAN_SAID %s\\n" "$(printf %s "${__r:-}" | tr "\\n" " " | cut -c1-300)"; echo HPCB_CANCEL_END'
     try:
         out = await _login(app, cmd)
@@ -1932,9 +1933,10 @@ def _adopt_horizon(e: dict[str, Any], r: _Request) -> float:
 def _adopt_row(app: AppCtx, e: dict[str, Any], job_id: str, native: str, r: _Request, *, session: str,
                **fields: Any) -> float:
     """Ledger a job the user submitted themselves — adopted after a hand submit (D2) or by submit_job(adopt=…) — and
-    return its worst case. Both ways the same: reserved at its full request, never below the queue's minimum, and one
-    with no time limit to the envelope's deadline (it never frees room it holds: review 2026-12, #2); recorded with NO
-    envelope deadline (`unheld`), because it carries none, so the deadline's abort never cancels it (#6)."""
+    return its worst case. Both ways the same: reserved at its full request, never below the queue's minimum, and
+    recorded with NO envelope deadline (`unheld`), because it carries none, so the deadline's abort never cancels it
+    (review 2026-12, #6). submit_job(adopt=…) refuses a job with no time limit (`_no_limit`); a hand submit's (D2,
+    adopted after the fact) is held for what it has run and on to the envelope's deadline, as the meter held it."""
     horizon = _adopt_horizon(e, r)
     worst, min_h = _worst(app, r, horizon_s=horizon)
     _ledger(app).reserve_job(e["id"], job_id, session=session, worst_case=worst, tasks=r.tasks, nodes=r.nodes,
@@ -2157,12 +2159,26 @@ async def reconcile_pending(app: AppCtx, *, budget_s: float = RECONCILE_BUDGET_S
     return [n for _h, res in await hand_results(app, budget_s=budget_s) for n in res.notes]
 
 
+def _no_limit(app: AppCtx, native: str) -> JobStatus:
+    """submit_job(adopt=…) of a job with no time limit (Slurm UNLIMITED, a PBS job without a walltime): refused. An
+    adopted job carries no envelope deadline (it has none), so nothing would bound what it bills — the review of this
+    branch: a 2 h envelope's adopt answer said "at most 8.67", and 10 h later the job had charged 40.67."""
+    pbs = scheduler_of(app) == "pbs"
+    give = f"qalter -l walltime=HH:MM:SS {native}" if pbs else f"scontrol update JobId={native} TimeLimit=HH:MM:SS"
+    end = f"qdel {native}" if pbs else f"scancel {native}"
+    return JobStatus(phase="refused", reason="unbounded", notice=(
+        f"Job {native} has no time limit, so what it can bill has no bound and no envelope can hold it: nothing was "
+        f"adopted. Ask the user to give it one (`{give}`, then adopt it again), to cancel it (`{end}`), or to leave it "
+        "outside the envelope — the meter still counts it, to the envelope's deadline, as a job hpc-bridge did not "
+        "start, and hpc-bridge never cancels it."))
+
+
 async def _adopt_existing(app: AppCtx, native: str, *, req: EnvelopeRequest, confirm_spend: bool) -> JobStatus:
     """submit_job(adopt=<id>): a job already submitted by hand (before the envelope, or out of the gate's sight) is
     brought under this session's envelope — ledgered, reserved at its full request (never below the queue's minimum
-    charge; one with no time limit to the envelope's deadline), metered, ended by a stop's cancel. It carries no
-    envelope deadline, so the deadline never cancels it (`_adopt_row`). It is never cancelled for not fitting: it
-    already runs; the user is asked."""
+    charge), metered, ended by a stop's cancel. It carries no envelope deadline, so the deadline never cancels it
+    (`_adopt_row`) — which is why a job with no time limit is refused (`_no_limit`): nothing would bound what it bills.
+    It is never cancelled for not fitting: it already runs; the user is asked."""
     e, _orphan = find_envelope(app, None)
     if e is None:
         envs = [x for x in _ledger(app).envelopes(facility=facility_key(app), states=ENVELOPE_ADMITTING)
@@ -2175,7 +2191,9 @@ async def _adopt_existing(app: AppCtx, native: str, *, req: EnvelopeRequest, con
     r = reqs.get(native)
     if r is None:
         return _refused(f"job {native}: the scheduler did not describe it (gone, or not the user's)")
-    worst, _min_h = _worst(app, r, horizon_s=_adopt_horizon(e, r))
+    if r.walltime_s <= 0:
+        return _no_limit(app, native)
+    worst, _min_h = _worst(app, r)
     if not confirm_spend:
         return JobStatus(phase="needs_confirmation", reason="adopt", envelope=envelope_info(app, e),
                          notice=(f"Job {native} would be counted against envelope {e['id']} at its full request "
