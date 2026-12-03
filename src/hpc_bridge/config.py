@@ -114,8 +114,23 @@ def uep_idle_heartbeats() -> int:
     return int(raw) if math.isfinite(raw) and raw >= 0 else UEP_IDLE_HEARTBEATS
 
 
-def charge_factor() -> float:
-    return _env_float("HPC_BRIDGE_CHARGE_FACTOR", 0.0)
+def charge_factor() -> float | None:
+    """HPC_BRIDGE_CHARGE_FACTOR: what one node-hour of a billed block costs, in the allocation's units — or None when
+    it is not set (or not a number of 0 or more): the rate is then not known, and `session_spend` says so (null) once a
+    billed block has run, never a 0 that reads as free. A local development endpoint's compute shape counts as billed
+    too (nothing marks it free), so it reads null as well unless this is set to 0."""
+    raw = os.environ.get("HPC_BRIDGE_CHARGE_FACTOR", "").strip()
+    if not raw:
+        return None
+    try:
+        value = float(raw)
+    except ValueError:
+        value = math.nan
+    if not (math.isfinite(value) and value >= 0):
+        print(f"hpc-bridge: ignoring invalid HPC_BRIDGE_CHARGE_FACTOR={raw!r}; the charge rate is not known",
+              file=sys.stderr)
+        return None
+    return value
 
 
 def max_task_s() -> float:
@@ -264,8 +279,10 @@ def teardown_wait_s() -> float:
 # the caller gets a poll handle (poll_task) and the task runs on up to its ceiling. _runner_for clamps
 # the effective wait strictly below the ceiling so a task finishing near the boundary still returns.
 SYNC_WAIT_S = _env_float("HPC_BRIDGE_SYNC_WAIT_S", 120.0)
-# A task's ceiling = the block walltime − this margin, so the worker kills it (exit 124) gracefully
-# BEFORE the scheduler tears the block down (preserving the result). See _task_ceiling_s.
+# A task's ceiling = the block walltime − this margin, counted from the task's start: `timeout` on the worker kills it
+# there (exit 124, its output kept: runner._under_ceiling). Only a task that starts within this margin of the block's
+# start is cut before the scheduler ends the block; one started later meets the block's end first (a lost worker, not a
+# 124). See _task_ceiling_s.
 TASK_CEILING_MARGIN_S = 20.0
 
 # A just-submitted pilot takes a beat to appear in squeue/qstat, so "no pilot" during the first ~45s
@@ -302,10 +319,10 @@ def _parse_hhmmss(s: str | None) -> int:
     return days * 86400 + secs
 
 def _task_ceiling_s(uec: dict) -> float:
-    """The per-task kill ceiling (seconds) passed to the runner as the ShellFunction walltime: the block
-    walltime minus a margin (so a task dies with a 124 result just BEFORE the scheduler reclaims the
-    block), optionally capped by HPC_BRIDGE_MAX_TASK_S (unset = the full block walltime — the
-    deterministic default). Falls back to a safe non-zero value when the block walltime is absent."""
+    """The per-task kill ceiling (seconds) given to the runner: the worker kills a task this long after it
+    starts and returns 124 (runner._under_ceiling) — the block walltime minus a margin, so a task started with the block
+    is cut just BEFORE the scheduler reclaims it — optionally capped by HPC_BRIDGE_MAX_TASK_S (unset = the full block
+    walltime — the deterministic default). Falls back to a safe non-zero value when the block walltime is absent."""
     block_s = _parse_hhmmss(uec.get("walltime"))
     ceiling = block_s - TASK_CEILING_MARGIN_S
     if ceiling <= 0:  # missing/tiny walltime (e.g. LocalFacility has none) -> a safe default

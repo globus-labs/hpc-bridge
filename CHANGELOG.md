@@ -17,12 +17,40 @@ installed plugin only when that version changes); git tags mark releases.
   `academy-py` is now a core dependency, pinned to 1.0.0.
 
 ### Changed
+- **`session_spend` can be null: "not known"** (code review 2026-12, #1). With no `HPC_BRIDGE_CHARGE_FACTOR` configured
+  (every registry facility), a session that has run a billed block now reports `session_spend: null` on `run_shell`,
+  `poll_task`, `ensure_endpoint_up`, `stop_endpoint`, `teardown_endpoint` and batch results, instead of a 0 that read as
+  a free tier; the field's schema description says null is not free. An explicit `HPC_BRIDGE_CHARGE_FACTOR=0` and a session
+  that only used the free login shape still read 0; a local development endpoint reads null too unless the factor is
+  set to 0.
 - **A stopgap for academy#421: an exchange listen stream that is cut or stalls reconnects** instead of ending the
   agent. Academy 1.0.0 lets a stream cut mid-body (`ClientPayloadError`) escape its listener, and with no read bound a
   half-open stream hung it forever; both ends (each counterpart, and hpc-bridge's own client) now bound a read (60 s)
   and listen again on either (vault `Modules/counterpart.md`). To drop once Academy ships the fix.
 
 ### Fixed
+- **Spend honesty (code review 2026-12, #2–#6, #8, #9).** `submit_job(adopt=…)` of a job with no time limit reserved 0
+  and freed envelope room while it ran; it is now refused (below). An adopted
+  job carries no envelope deadline, so the deadline's `abort` no longer cancels the user's own earlier job. The
+  handoff's worst case now uses the campaign pool's bound, which counts `drain_period` (144 had been stated where the
+  bound was 11,672). On PBS, `cancel('job-…', 'drain')` no longer runs `qdel` on a running job: it deletes only what is
+  queued, held or waiting. A campaign opened on a dead session's envelope is held to `HPC_BRIDGE_ENVELOPE_MAX`, as a
+  job's yes is. The per-task ceiling now kills the command it cuts (coreutils `timeout` on the worker) instead of only
+  returning 124 (124, or 137 when the command ignored TERM; the worker marks the cut and the result says so) — on
+  billed shapes and env builds only: the free login shape is never killed at its ceiling, and its running notice no
+  longer calls that ceiling the block walltime. A billed command killed at its ceiling records when it must be over, so `poll_task` after the service's
+  30-minute window ends with that cause instead of reading "still pending" forever. The scheduler and GPU reads inside
+  a task (`squeue`, `qstat -f`, `nvidia-smi`) are waited for at most 15 s each, and the canary's together at most 4 s,
+  so a hung one (even one stuck in the driver past its KILL) no longer makes each check of a billing block outlast the
+  client's wait, while a slow but healthy read still fits; a cut or failed read is unknown (never a partial answer,
+  never 0 GPUs), and the canary reads the job's `qstat -f` once.
+- **`submit_job(adopt=…)` refuses a job whose time limit cannot be read** (`unbounded`): an adopted job carries no
+  envelope deadline, so nothing would bound what it bills. The answer names the way out: give it a walltime
+  (`scontrol update JobId=… TimeLimit=…` / `qalter -l walltime=…`), cancel it, or leave it outside the envelope. A
+  hand-submitted job with no time limit (adopted after an approved `sbatch`/`qsub`) carries the envelope's deadline,
+  so an `abort` at it ends it, and the answer says so.
+- **A drain of a job whose submit's fate is unknown** cancels it by name only while it has not started, as a drain
+  of any job does.
 - **A swarm's counterpart install names its cause.** A submit whose install on the login node did not answer said only
   "no answer from the login node" and closed the swarm; it now names what came back, sends an install that never ran
   once more, and answers one still running as retryable, the swarm left open.

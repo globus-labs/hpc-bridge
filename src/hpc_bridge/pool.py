@@ -1337,8 +1337,8 @@ async def _offer_again(app: AppCtx, e: dict[str, Any], spec: PoolSpec, req: Enve
                                   f"{_g(info.cap)} {jobs.UNIT} left; this campaign needs "
                                   f"{jobs._gu(plan.terms.worst_case)} ({plan.terms.basis}). On the user's yes call "
                                   "open_campaign again with confirm_spend=True. Nothing was opened."))
-    led.rebind_envelope(e["id"], session=app.session_token, owner=batch.owner_of(app),
-                        cap=float(req.cap) if req.cap is not None else None)
+    if (refused := jobs.rebind_on_yes(app, e, req.cap)) is not None:   # the operator's ceiling, as for a job
+        return _refused(refused.reason or "envelope_ceiling", refused.notice or "")
     jobs.add_agent(app, e, agent_id, only=True)   # the yes that rebound it: its agent's
     return await _open_in(app, led.envelope(e["id"]) or e, plan, proposal=None)
 

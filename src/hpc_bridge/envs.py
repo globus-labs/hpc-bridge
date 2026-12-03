@@ -51,7 +51,7 @@ import time
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal
 
-from . import session_shell
+from . import session_shell, shapes
 from .models import EnvInfo
 
 if TYPE_CHECKING:
@@ -65,7 +65,8 @@ BUILD_TAG = "HPCB_ENV_BUILD"           # every build script carries it (the test
 MARKER = ".hpcb-env"                   # key=, short=, arch=, python=, dists=, lock=, built=, host=
 # The key that makes the build's own user endpoint on the login node: the login shape's config plus this, so a build has
 # a worker of its own (the login shape's user endpoint has ONE: shapes.shape_config). Our template ignores the key.
-BUILD_UEC_KEY = "hpcb_env_build"
+# (It lives in shapes: the runner kills a build at its walltime by it.)
+BUILD_UEC_KEY = shapes.BUILD_UEC_KEY
 # A build's leftovers beside the env (a build cut off: `.build.*`; an env moved aside by its rebuild: `.broken.*`) are
 # swept by a later build of the same env once older than this (minutes) — longer than any build can run (`_build_s`).
 SWEEP_MIN = 240

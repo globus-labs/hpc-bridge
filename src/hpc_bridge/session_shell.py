@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+import math
 import re
 import secrets
 import shlex
@@ -23,13 +24,61 @@ _VOLATILE_NAME_GLOBS = "SLURM*|HOSTNAME|PBS_*|PMI_*|OMPI_*|FLUX_*"
 # PBS site starts on a SISTER node (mpiexec / pbsdsh) may not inherit PBS_JOBID: there the expression is empty and a
 # command runs unguarded, as on a block with no job — the canary, which can land on any worker, says the same.
 JOB_ID_EXPR = "${SLURM_JOB_ID:-${PBS_JOBID:-}}"
+# A read that can hang — a scheduler RPC with its server down, `nvidia-smi` on a GPU fallen off the bus — runs through
+# `__hb_capped`, which waits for it at most READ_CAP_S (the meter's own bound for one scheduler read) and prints its
+# output only when it finished and succeeded: a slow but healthy read still fits; a cut or failed one prints nothing
+# and returns non-zero, so its answer is unknown — never a partial one (a cut `stime` had read as 2020 and been cached
+# for the block). Uncapped, one hung read in the canary took its whole walltime, past the client's wait, so every
+# fresh check of a billing block read "allocating" (review 2026-12, #9).
+# - The read writes to a temp file and runs in the background, and the shell only polls it: a reader that outlives its
+#   kill — stuck in the driver (D state), or a child of it outside its process group still holding its output — can
+#   hold neither a pipe nor a wait. Where coreutils `timeout` exists it runs the read (TERM at the cap, KILL a second
+#   later); a read still there after that is KILLed with its process group (`timeout` leads one) and left behind.
+# - Where no temp file can be made (a TMPDIR the node lacks) the read still runs, under `timeout` alone.
+# - `__hb_reads_until` (an epoch, when set): no read waits past it. The canary sets it, so all its reads together fit
+#   inside its own walltime (runner.CANARY_READS_S).
+READ_CAP_S = 15
+CAPPED_SH = r"""__hb_capped() {
+  __hb_cap_s=@@CAP@@
+  if [ -n "${__hb_reads_until:-}" ]; then
+    __hb_cap_n=$(( __hb_reads_until - $(date +%s) ))
+    [ "$__hb_cap_n" -lt "$__hb_cap_s" ] && __hb_cap_s=$__hb_cap_n
+  fi
+  [ "$__hb_cap_s" -ge 1 ] || return 124
+  if ! __hb_cap_f=$(mktemp "${TMPDIR:-/tmp}/hpcb-read.XXXXXX" 2>/dev/null); then
+    if command -v timeout >/dev/null 2>&1; then __hb_cap_o=$(timeout -k 1 "$__hb_cap_s" "$@" 2>/dev/null)
+    else __hb_cap_o=$("$@" 2>/dev/null); fi && printf '%s\n' "$__hb_cap_o"
+    return
+  fi
+  if command -v timeout >/dev/null 2>&1; then
+    timeout -k 1 "$__hb_cap_s" "$@" > "$__hb_cap_f" 2>/dev/null &
+  else
+    "$@" > "$__hb_cap_f" 2>/dev/null &
+  fi
+  __hb_cap_p=$!
+  __hb_cap_e=$(( $(date +%s) + __hb_cap_s + 1 ))
+  while kill -0 "$__hb_cap_p" 2>/dev/null && [ "$(date +%s)" -lt "$__hb_cap_e" ]; do
+    sleep 0.1 2>/dev/null || sleep 1
+  done
+  if kill -0 "$__hb_cap_p" 2>/dev/null; then
+    kill -KILL -- "-$__hb_cap_p" 2>/dev/null || kill -KILL "$__hb_cap_p" 2>/dev/null
+    __hb_cap_r=124
+  else
+    wait "$__hb_cap_p"; __hb_cap_r=$?
+  fi
+  [ "$__hb_cap_r" -eq 0 ] && cat "$__hb_cap_f" 2>/dev/null
+  rm -f "$__hb_cap_f"
+  return "$__hb_cap_r"
+}
+""".replace("@@CAP@@", str(READ_CAP_S))
 # The block's remaining walltime, read from inside it (batch phase 1, spike S8): sets `__hb_rem` to whole seconds, or
 # leaves it empty (unknown). Slurm: SLURM_JOB_END_TIME, exact with no RPC; else `squeue -h -j <job> -o %L` (+1 s: it
 # rounds down). PBS: `qstat -f` stime + Resource_List.walltime (never resources_used.walltime, which lags). The block's
 # END time is cached once per block on node-local ${TMPDIR:-/tmp}, so the next task there asks nothing. No job id (the
 # login shape) is unknown — `squeue -j ""` answers rc 0 and nothing. POSIX sh plus bash's $(…); bash 3.2 runs it too.
+# Each scheduler read is capped (`CAPPED_SH`): one that hangs leaves the remaining time unknown, never the task held.
 REMAINING_SH = (
-    '__hb_rem=""; __hb_j="${SLURM_JOB_ID:-${PBS_JOBID:-}}"; '
+    CAPPED_SH + '__hb_rem=""; __hb_j="${SLURM_JOB_ID:-${PBS_JOBID:-}}"; '
     'if [ -n "$__hb_j" ]; then '
     '__hb_now=$(date +%s); '
     '__hb_c="${TMPDIR:-/tmp}/hpcb-end-$(printf %s "$__hb_j" | tr -c "A-Za-z0-9._-" _)"; '
@@ -37,15 +86,15 @@ REMAINING_SH = (
     'case "$__hb_end" in ""|*[!0-9]*) __hb_end=$(cat "$__hb_c" 2>/dev/null);; esac; '
     'case "$__hb_end" in ""|*[!0-9]*) __hb_end="";; esac; '
     'if [ -z "$__hb_end" ] && [ -n "${SLURM_JOB_ID:-}" ]; then '
-    '__hb_s=$(squeue -h -j "$SLURM_JOB_ID" -o %L 2>/dev/null | head -n 1 | awk \'{ s=$1; d=0; '
+    '__hb_s=$(__hb_capped squeue -h -j "$SLURM_JOB_ID" -o %L 2>/dev/null | head -n 1 | awk \'{ s=$1; d=0; '
     'if (index(s,"-")) { d=substr(s,1,index(s,"-")-1); s=substr(s,index(s,"-")+1) } '
     'if (s !~ /^[0-9:]+$/ || d !~ /^[0-9]*$/) exit 1; n=split(s,a,":"); t=0; for (i=1;i<=n;i++) t=t*60+a[i]; '
     'print d*86400+t }\'); '
     'case "$__hb_s" in ""|*[!0-9]*) ;; *) __hb_end=$((__hb_now + __hb_s + 1));; esac; fi; '
     'if [ -z "$__hb_end" ] && [ -n "${PBS_JOBID:-}" ]; then '
-    '__hb_q=$(qstat -f "$PBS_JOBID" 2>/dev/null); '
-    '__hb_st=$(printf "%s\\n" "$__hb_q" | sed -n "s/^ *stime = //p" | head -n 1); '
-    '__hb_w=$(printf "%s\\n" "$__hb_q" | sed -n "s/^ *Resource_List.walltime = //p" | head -n 1 | '
+    '__hb_qstat=$(__hb_capped qstat -f "$PBS_JOBID" 2>/dev/null); '
+    '__hb_st=$(printf "%s\\n" "$__hb_qstat" | sed -n "s/^ *stime = //p" | head -n 1); '
+    '__hb_w=$(printf "%s\\n" "$__hb_qstat" | sed -n "s/^ *Resource_List.walltime = //p" | head -n 1 | '
     'awk -F: \'NF==3{print $1*3600+$2*60+$3}\'); '
     # each part on its own: GNU (and uutils) `date -d ""` is today's midnight, rc 0, and an empty walltime counts 0 in
     # $(( )) — a qstat that says nothing had given a block that "ended" this morning (CI, Linux, 2026-12-02)
@@ -304,10 +353,13 @@ _RESULT_TEE = ' > >(tee >(tail -c 4096 > @@SD@@/results/@@KEY@@/tail 2>/dev/null
 _RESULT_RC = ("__hb_rcf=@@SD@@/results/@@KEY@@/rc\n"
               "trap 'printf \"%s\\n\" \"$?\" > \"$__hb_rcf\" 2>/dev/null' EXIT\n")
 _RESULT_KEY = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+# Past its ceiling, how long a killed command may still take to end: the KILL that follows an ignored TERM
+# (runner.KILL_GRACE_S) and a little more.
+KILL_MARGIN_S = 10
 
 
 def wrap(command: str, session: Session, *, guard: Guard | None = None, result_key: str | None = None,
-         env_sh: str | None = None) -> str:
+         env_sh: str | None = None, kill_after_s: float | None = None) -> str:
     """Wrap a command so cwd and env persist across calls (invisible to the model).
 
     ``guard``: the scheduler job the command must run in (the confirmed block's) and this dispatch's nonce. On any
@@ -339,6 +391,15 @@ def wrap(command: str, session: Session, *, guard: Guard | None = None, result_k
         tee = _RESULT_TEE.replace("@@KEY@@", result_key)
         rc = _RESULT_RC.replace("@@KEY@@", result_key)
     head = f"mkdir -p {sd}/results/{result_key}\n{rc}" if result_key is not None else ""
+    if result_key is not None and kill_after_s is not None:
+        # a billed shape's ceiling kills the command, and its shell with it, before the EXIT trap can write rc: the
+        # epoch past which it cannot be running any more, so a read after the service's window can end (batch). Only
+        # where the kill is in place (runner._under_ceiling runs `timeout` only where the worker has it). Read on the
+        # login node's clock, across a shared filesystem: a clock skew or an NFS delay of a few seconds shifts it a
+        # little; KILL_MARGIN_S covers that.
+        head += (f"command -v timeout >/dev/null 2>&1 && printf '%s\\n' "
+                 f"\"$(( $(date +%s) + {math.ceil(kill_after_s) + KILL_MARGIN_S} ))\" "
+                 f">| {sd}/results/{result_key}/until 2>/dev/null\n")
     env = keep = gone = ""
     if env_sh:
         env = _ENV_PRE + env_sh.rstrip("\n") + "\n" + _ENV_POST

@@ -44,10 +44,11 @@ import sys
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
+from types import SimpleNamespace
 from typing import Any
 
+from . import dispatch, session_shell, warmth
 from . import envs as env_mod  # block environments (`envs` is a local name below: the ledger's envelopes)
-from . import session_shell, warmth
 from . import sizing as sz
 from .config import _parse_hhmmss, _task_ceiling_s
 from .context import AppCtx, ShapeRuntime, _has_login_shape
@@ -3425,7 +3426,7 @@ async def _maybe_switch(app: AppCtx, run: _Run) -> EndpointStatus | None:
         # the block in front runs out its last minutes on its own: banked to its end, and named while it can bill
         warmth._bank_warm_interval(rt, app)
         if rem > 0:
-            rt.spend_accrued += warmth.estimate_spend(rem, warmth._block_nodes(rt, app), app.charge_factor)
+            rt.spend_accrued += warmth.node_hours(rem, warmth._block_nodes(rt, app))
         run.switched_left.append((old_job, _now() + max(0.0, rem)))
         warmth._drop_compute_shape_locked(app)
         run.switching = True
@@ -4507,15 +4508,22 @@ async def poll_uuid(app: AppCtx, task_id: str) -> ShellOutcome | None:
                             notice="the task failed (its result from the service)")
     if got is not None and got.state == "success":
         rc, out, err = _shell_fields(got.result)
-        return ShellOutcome(phase="complete", exit_code=rc, stdout=out, stderr_snippet=err, block_state="warm")
+        return dispatch.complete_outcome(SimpleNamespace(returncode=rc, stdout=out, stderr=err), "warm")
     # the service cannot answer (no client yet, unreachable, or it has no result: past its window, or not yet
     # delivered) — the session dir the command wrote its rc and tail to may (session_shell.wrap(result_key=…))
     kept = await _session_result(app, it)
-    if kept is not None:
-        rc, tail = kept
-        return ShellOutcome(phase="complete", exit_code=rc, stdout=tail, block_state="warm",
+    if kept is not None and kept.ended:
+        return ShellOutcome(phase="complete", exit_code=kept.rc, stdout=kept.tail, block_state="warm",
                             notice="read from the session dir on the facility (the service had no result for it): the "
                                    "exit code and the output's last 4 kB")
+    if kept is not None and kept.over:
+        return ShellOutcome(phase="failed", exit_code=None, stdout=kept.tail, block_state="warm",
+                            notice=("No exit status, and it cannot be running any more: the service has no result for "
+                                    "it (past its window, or never delivered), and the session dir on the facility "
+                                    "holds none — the command was killed at its ceiling (its shell with it, before it "
+                                    "could write one), or its block ended under it. Its output's last 4 kB as it "
+                                    "stood are above. Its cwd and env changes were not saved; before running it "
+                                    "again, check what it already did."))
     if client is None:
         return ShellOutcome(phase="running", block_state="cold", task_id=task_id, globus_task_id=task_id,
                             notice="the ledger knows this task, but no Globus client is up yet to look it up: "
@@ -4524,7 +4532,19 @@ async def poll_uuid(app: AppCtx, task_id: str) -> ShellOutcome | None:
                         notice="the service lists the task as still pending")
 
 
-async def _session_result(app: AppCtx, it: dict[str, Any]) -> tuple[int | None, str] | None:
+@dataclass
+class _Kept:
+    """What an interactive task left in its session dir: `ended` — its shell wrote its exit status (`rc`) —, `over` —
+    it wrote none, and its `until` (a billed shape's: its ceiling plus the kill's margin, session_shell.wrap) has
+    passed on the facility's clock, so it cannot be running any more —, and its output's last 4 kB."""
+
+    rc: int | None
+    tail: str
+    ended: bool
+    over: bool
+
+
+async def _session_result(app: AppCtx, it: dict[str, Any]) -> _Kept | None:
     """An interactive task's rc and output tail from its session dir, read over the free login shape (an SSH
     endpoint's; a facility MEP has no free channel to read it): None when there is none, or no channel."""
     key, root, sid = it.get("result_key"), it.get("state_dir"), it.get("session_id") or "default"
@@ -4534,18 +4554,22 @@ async def _session_result(app: AppCtx, it: dict[str, Any]) -> tuple[int | None, 
         d = f"{session_shell.Session(str(sid), str(root)).quoted_state_dir()}/results/{shlex.quote(str(key))}"
     except ValueError:
         return None
-    cmd = (f'if [ -f {d}/rc ]; then echo "HPCB_RC $(cat {d}/rc)"; '
-           f'echo "HPCB_TAIL $(base64 < {d}/tail 2>/dev/null | tr -d \'\\n\')"; fi')
+    cmd = (f'if [ -f {d}/rc ]; then echo "HPCB_RC $(cat {d}/rc)"; fi; '
+           f'if [ -f {d}/until ]; then echo "HPCB_UNTIL $(cat {d}/until) $(date +%s)"; fi; '
+           f'if [ -f {d}/tail ]; then echo "HPCB_TAIL $(base64 < {d}/tail 2>/dev/null | tr -d \'\\n\')"; fi')
     try:
         res = await login_runner(app)(cmd)
     except Exception:  # noqa: BLE001 - no answer from the files either
         return None
-    m = re.search(r"^HPCB_RC (\S*)", res.stdout or "", re.M)
-    if m is None:
+    text = res.stdout or ""
+    m = re.search(r"^HPCB_RC (\S*)", text, re.M)
+    u = re.search(r"^HPCB_UNTIL (\d+) (\d+)", text, re.M)
+    over = m is None and u is not None and int(u.group(2)) > int(u.group(1))
+    if m is None and not over:
         return None
-    t = re.search(r"^HPCB_TAIL (\S*)", res.stdout or "", re.M)
-    rc = int(m.group(1)) if m.group(1).lstrip("-").isdigit() else None
-    return rc, _b64(t.group(1)) if t else ""
+    t = re.search(r"^HPCB_TAIL (\S*)", text, re.M)
+    rc = int(m.group(1)) if m is not None and m.group(1).lstrip("-").isdigit() else None
+    return _Kept(rc=rc, tail=_b64(t.group(1)) if t else "", ended=m is not None, over=over)
 
 
 def record_interactive(app: AppCtx, task_id: str | None, *, shape: str, session_id: str, result_key: str | None,

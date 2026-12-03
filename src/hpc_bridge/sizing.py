@@ -33,6 +33,7 @@ from typing import Any
 
 from . import resources
 from .models import PartitionShape
+from .session_shell import CAPPED_SH
 
 # Rows at once on one node until a per-node watcher replaces each row's own 1 s loop (the follow-up: 64 rows measured
 # 11 wrapper processes and 2.5% of a CPU each on 906e303).
@@ -114,8 +115,11 @@ class BlockMeasure:
 # ---- measuring the block from inside ---------------------------------------------------------------------------------
 
 # Prints the raw facts as `HPCB_M <key> …` lines; parse_measure decides. Files are read under $HPCB_SYSROOT when it is
-# set (a read-only seam for the tests); every read is bounded and quiet. POSIX sh plus bash's $(…); bash 3.2 runs it.
-MEASURE_SH = r"""__hb_sys="${HPCB_SYSROOT:-}"
+# set (a read-only seam for the tests); every read is quiet, and the two that can hang — `qstat -f` and `nvidia-smi` —
+# are capped (session_shell.CAPPED_SH: a cut or failed one is a fact left out, never a 0). The job's `qstat -f` is read
+# once per canary: REMAINING_SH's read (`__hb_qstat`), when it made one, serves here too. POSIX sh plus bash's $(…);
+# bash 3.2 runs it.
+MEASURE_SH = CAPPED_SH + r"""__hb_sys="${HPCB_SYSROOT:-}"
 __hb_m() { printf 'HPCB_M %s\n' "$*"; }
 __hb_v=$( (env -u OMP_NUM_THREADS -u OMP_THREAD_LIMIT nproc || getconf _NPROCESSORS_ONLN) 2>/dev/null | head -n 1)
 [ -n "$__hb_v" ] && __hb_m nproc "$__hb_v"
@@ -176,12 +180,13 @@ for __hb_e in SLURM_CPUS_ON_NODE SLURM_MEM_PER_NODE SLURM_MEM_PER_CPU SLURM_JOB_
   [ "$__hb_x" = set ] && eval "__hb_m env $__hb_e \"\$$__hb_e\""
 done
 if [ -n "${PBS_JOBID:-}" ]; then
-  qstat -f "$PBS_JOBID" 2>/dev/null | awk '$1 == "Resource_List.mem" {print "HPCB_M pbs Resource_List.mem", $3}'
+  [ "${__hb_qstat+set}" = set ] || __hb_qstat=$(__hb_capped qstat -f "$PBS_JOBID" 2>/dev/null)
+  printf '%s\n' "$__hb_qstat" | awk '$1 == "Resource_List.mem" {print "HPCB_M pbs Resource_List.mem", $3}'
   [ -r "${PBS_NODEFILE:-}" ] && __hb_m nodes "$(sort -u "$PBS_NODEFILE" | wc -l | tr -d ' ')"
 fi
 if [ -z "${CUDA_VISIBLE_DEVICES+x}${ROCR_VISIBLE_DEVICES+x}${ZE_AFFINITY_MASK+x}" ] \
     && command -v nvidia-smi >/dev/null 2>&1; then
-  __hb_m nvsmi "$(nvidia-smi -L 2>/dev/null | grep -c '^GPU ')"
+  __hb_v=$(__hb_capped nvidia-smi -L) && __hb_m nvsmi "$(printf '%s\n' "$__hb_v" | grep -c '^GPU ')"
 fi
 __hb_v=$(ls -d "$__hb_sys"/dev/nvidia[0-9]* 2>/dev/null | wc -l | tr -d ' ')
 [ "${__hb_v:-0}" -gt 0 ] 2>/dev/null && __hb_m dev nvidia "$__hb_v"

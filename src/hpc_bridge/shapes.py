@@ -38,3 +38,19 @@ def shape_config(shape: str, **overrides: Any) -> dict[str, Any]:
         raise ValueError(f"unknown shape {shape!r}: expected one of {SHAPES}")
     base.update({k: v for k, v in overrides.items() if v is not None})
     return base
+
+
+# An env build's config: the login shape's plus this key (hpc_bridge.envs), so a build has a user endpoint of its own.
+BUILD_UEC_KEY = "hpcb_env_build"
+
+
+def billable(uec: dict[str, Any]) -> bool:
+    """Whether a shape's blocks bill an allocation: every one but the login node's LocalProvider."""
+    return uec.get("provider_type") != "LocalProvider"
+
+
+def killed_at_ceiling(uec: dict[str, Any]) -> bool:
+    """Whether a task's ceiling kills it (runner._under_ceiling): a billed shape's, which protects spend, and an env
+    build's, bounded so a sweep never takes a build that still runs (envs.BUILD_S) — never the login shape's own
+    commands (a long pip install there is never killed halfway)."""
+    return billable(uec) or bool(uec.get(BUILD_UEC_KEY))

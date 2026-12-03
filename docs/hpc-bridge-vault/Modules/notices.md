@@ -29,6 +29,11 @@ time, so the block may end up to its worker's start-up sooner (review round of #
 task ceiling — a reused block 5 min into its 15 had
 read "a task runs up to ~880s (the block walltime)".
 
+**At a task's ceiling (review 2026-12 and of its branch):** `_running_outcome(kills=)` says a billed shape's task is
+killed at its ceiling (124, or 137 if it ignored TERM) and the free login shape's is not (the worker stops waiting at
+it, the command runs on). That a result WAS cut is said by [[dispatch]] `complete_outcome`, from the worker's own
+marker — not from a time measured here.
+
 **Review round 1.** `_size_why` (`:348`) says where a size nothing asked for comes from (parsl's default exclusive, the
 facility's options, its template's default); `_size_refusal` also refuses `nodes>1` on a facility endpoint and a `gpus=`
 where the facility's own options already ask for GPUs. Old terms are said by what the block held

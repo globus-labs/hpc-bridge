@@ -2,16 +2,20 @@ from __future__ import annotations
 
 import time
 
+from . import shapes
 from .context import AppCtx, ShapeRuntime
 from .models import ShellOutcome
 
 
-def estimate_spend(elapsed_s: float, nodes: int, charge_factor: float) -> float:
-    """Estimated node-hours for a warm block held `elapsed_s` seconds.
+def node_hours(elapsed_s: float, nodes: int) -> float:
+    """Node-hours a block of `nodes` nodes held for `elapsed_s` seconds: the spend clock's unit."""
+    return (elapsed_s / 3600.0) * nodes
 
-    `charge_factor` is the facility's QOS multiplier (0.0 for local dev = free).
-    """
-    return (elapsed_s / 3600.0) * nodes * charge_factor
+
+def estimate_spend(elapsed_s: float, nodes: int, charge_factor: float) -> float:
+    """The cost of a block held `elapsed_s` seconds: its node-hours × `charge_factor` (HPC_BRIDGE_CHARGE_FACTOR, what
+    one node-hour costs; 0.0 = free)."""
+    return node_hours(elapsed_s, nodes) * charge_factor
 
 
 def _line_count(text: str) -> int:
@@ -90,21 +94,19 @@ def _block_nodes(rt: ShapeRuntime, app: AppCtx) -> int:
         return max(1, int(app.profile.nodes_per_block or 1))
 
 def _bank_warm_interval(rt: ShapeRuntime, app: AppCtx, *, until: float | None = None) -> None:
-    """Fold the elapsed warm interval into accrued spend and stop the clock. `until` (monotonic) ends the
+    """Fold the elapsed warm interval into the node-hours held and stop the clock. `until` (monotonic) ends the
     interval earlier than now — when the block is known to have been released at an estimated time (its idle
     window or walltime ran out while nobody was calling), so the gap after it is not billed."""
     if rt.warm_since is not None:
         end = time.monotonic() if until is None else min(time.monotonic(), until)
-        rt.spend_accrued += estimate_spend(
-            max(0.0, end - rt.warm_since), _block_nodes(rt, app), app.charge_factor
-        )
+        rt.spend_accrued += node_hours(max(0.0, end - rt.warm_since), _block_nodes(rt, app))
         rt.warm_since = None
         if rt.block_since is not None:  # the block keeps its identity: if it answers again, its clock resumes here
             rt.clock_stopped_at = end
 
 def _billable(rt: ShapeRuntime) -> bool:
     """LocalProvider (login-node) shapes consume no allocation, so they don't bill."""
-    return rt.user_endpoint_config.get("provider_type") != "LocalProvider"
+    return shapes.billable(rt.user_endpoint_config)
 
 def _settle_billing(rt: ShapeRuntime, app: AppCtx, block: str) -> None:
     """Drive the session-spend clock from TRUE worker presence (the canary), not manager
@@ -118,18 +120,34 @@ def _settle_billing(rt: ShapeRuntime, app: AppCtx, block: str) -> None:
     else:
         _bank_warm_interval(rt, app)
 
-def _session_spend(rt: ShapeRuntime, app: AppCtx) -> float:
-    spent = rt.spend_accrued
+def _held(rt: ShapeRuntime, app: AppCtx) -> float:
+    """Node-hours this shape's blocks have held: what is banked, plus the warm interval still running."""
+    held = rt.spend_accrued
     if rt.warm_since is not None:
-        spent += estimate_spend(
-            time.monotonic() - rt.warm_since, _block_nodes(rt, app), app.charge_factor
-        )
-    return spent
+        held += node_hours(max(0.0, time.monotonic() - rt.warm_since), _block_nodes(rt, app))
+    return held
 
-def _total_session_spend(app: AppCtx) -> float:
+def _priced(app: AppCtx, held: float, *, billing: bool) -> float | None:
+    """`held` node-hours at the charge factor — or None ("not known") when no factor is configured and anything
+    billed was held (`billing`: a billed block's clock is running): a 0 there would read as a free tier."""
+    if app.charge_factor is None:
+        return None if held > 0 or billing else 0.0
+    return held * app.charge_factor
+
+def _session_spend(rt: ShapeRuntime, app: AppCtx) -> float | None:
+    return _priced(app, _held(rt, app), billing=rt.warm_since is not None)
+
+def _total_session_spend(app: AppCtx) -> float | None:
     """Total spend across every shape, plus the blocks already released on this binding — the cost the agent sees
-    on outcomes/status."""
-    return sum(_session_spend(rt, app) for rt in app.shapes.values()) + getattr(app, "released_spend", 0.0)
+    on outcomes/status. None: not known (see `_priced`)."""
+    held = sum(_held(rt, app) for rt in app.shapes.values()) + app.released_spend
+    return _priced(app, held, billing=any(rt.warm_since is not None for rt in app.shapes.values()))
+
+def spend_words(spent: float | None) -> str:
+    """The session's spend as a sentence says it: "≈ 1.23", or that it is not known."""
+    if spent is None:
+        return "not known: billed blocks ran and no charge factor is configured"
+    return f"≈ {spent:.2f}"
 
 def _with_spend(app: AppCtx, out: ShellOutcome) -> ShellOutcome:
     out.session_spend = _total_session_spend(app)

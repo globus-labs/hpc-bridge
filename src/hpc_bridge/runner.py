@@ -1,11 +1,14 @@
 from __future__ import annotations
 
 import asyncio
+import math
 import re
+import shlex
 import time
 from dataclasses import dataclass
 from typing import Any, NamedTuple
 
+from . import shapes
 from .login import login_expired
 from .session_shell import JOB_ID_EXPR, REMAINING_SH
 from .sizing import MEASURE_SH, BlockMeasure, parse_measure
@@ -88,6 +91,12 @@ _CANARY_JOB = "HPCB_JOB"
 _CANARY_USER = "HPCB_USER"
 _CANARY_REMAINING = "HPCB_REMAINING"
 _CANARY_WORKERS = "HPCB_WORKERS"
+# What the canary's scheduler and GPU reads (the job's squeue or qstat -f — one qstat serves the remaining walltime and
+# the measure — and nvidia-smi) may take together. The canary's own walltime is the client's 8 s wait less one
+# (config.CANARY_TIMEOUT_S), and its answer must still travel back: one slow but healthy read (a loaded PBS server's 3 s
+# qstat) fits; reads that hang are cut at this budget plus their KILL's second (review of this branch: the 2 s
+# per-read cap of round 1 turned a healthy 3 s read into "unknown").
+CANARY_READS_S = 4
 _CANARY_CMD = (
     f"echo {_CANARY_SENTINEL}; "
     'python -c "import platform,dill,socket;'
@@ -105,6 +114,8 @@ _CANARY_CMD = (
     # block's job before every command it wraps (session_shell). ShellFunction runs this through str.format, then
     # /bin/bash.
     f'echo "{_CANARY_JOB} {JOB_ID_EXPR}"; '
+    # Its scheduler and GPU reads share CANARY_READS_S (session_shell.CAPPED_SH), so they end inside its walltime
+    f"__hb_reads_until=$(( $(date +%s) + {CANARY_READS_S} )); "
     # The block's remaining walltime and worker count, from inside it (batch phase 1: the admission gate, the window)
     + REMAINING_SH + "; "
     f'echo "{_CANARY_REMAINING} ${{__hb_rem:-}}"; echo "{_CANARY_WORKERS} ${{PARSL_WORKER_COUNT:-}}"; '
@@ -172,6 +183,27 @@ def _escape_for_shellfunction(command: str) -> str:
     """ShellFunction runs cmd.format(**kwargs); double literal braces so arbitrary
     shell (brace groups, ${VAR}) survives the format pass as single braces."""
     return command.replace("{", "{{").replace("}", "}}")
+
+
+# A task cut at its ceiling gets this long between TERM and KILL.
+KILL_GRACE_S = 5
+# The line a billed task's wrapper adds to stderr when its ceiling cut the command (dispatch says so, and drops it).
+CEILING_CUT_MARKER = "HPCB_CEILING_CUT"
+
+
+def _under_ceiling(command: str, ceiling_s: float) -> str:
+    """`command` under coreutils `timeout` (a billed shape's task): at `ceiling_s` its process group is sent TERM, and
+    KILL `KILL_GRACE_S` later if it is still there; it exits 124, or 137 when it ignored the TERM. The SDK's own
+    walltime only stops WAITING — ShellFunction returns 124 and leaves the command running (review 2026-12, #8). The
+    worker knows when it cut the command (124 or 137, at the ceiling: a command's own 124 comes sooner), so it says so
+    on stderr (`CEILING_CUT_MARKER`). On a worker without `timeout` (macOS) it runs unbounded, as before. The command
+    is passed whole as one argument, so its text is unchanged."""
+    cap = max(1, math.ceil(ceiling_s))
+    return (f"__hb_cmd={shlex.quote(command)}; if command -v timeout >/dev/null 2>&1; then __hb_t0=$(date +%s); "
+            f"timeout -k {KILL_GRACE_S} {cap} /bin/bash -c \"$__hb_cmd\"; __hb_rc=$?; "
+            f"if [ \"$__hb_rc\" -eq 124 ] || [ \"$__hb_rc\" -eq 137 ]; then "
+            f"[ $(( $(date +%s) - __hb_t0 )) -ge {cap - 1} ] && echo \"{CEILING_CUT_MARKER} {cap}\" >&2; fi; "
+            "exit \"$__hb_rc\"; else exec /bin/bash -c \"$__hb_cmd\"; fi")
 
 
 def _error_message(exc: BaseException) -> str:
@@ -344,12 +376,14 @@ class GlobusRunner:
     ) -> None:
         self.endpoint_id = endpoint_id
         self.timeout = timeout
-        # Server-side per-task ceiling: the worker kills the process and returns 124 at `walltime`.
-        # DECOUPLED from the client sync-wait `timeout` — a task that outlives `timeout` is NOT
-        # killed; the caller gets a poll handle and the task runs on until `walltime` (the block
-        # walltime). The default (when unset) keeps the old timeout-linked value for back-compat.
+        # Server-side per-task ceiling, counted from the task's start: on a billed shape `timeout` on the worker kills
+        # the command there (`_under_ceiling`; it protects spend); on the free login shape the worker only stops
+        # waiting, and the command runs on to its end (a long pip install is never killed halfway). DECOUPLED from
+        # the client sync-wait `timeout` — a task that outlives `timeout` is NOT killed; the caller gets a poll handle
+        # and the task runs on until `walltime`. The default (when unset) keeps the old timeout-linked value.
         self.walltime = walltime if walltime is not None else max(timeout - 10.0, 5.0)
         self.user_endpoint_config = user_endpoint_config
+        self.kills_at_ceiling = shapes.killed_at_ceiling(user_endpoint_config or {})
         self._ex = None
         self._factory = executor_factory or self._default_factory
         # The ONE canary task still in flight (and when it resolved). Each canary is a real task; one submitted
@@ -411,7 +445,11 @@ class GlobusRunner:
         retrieve it. This is what lets a long task outlive the client sync-wait as a poll handle."""
         from globus_compute_sdk import ShellFunction
 
-        fn = ShellFunction(_escape_for_shellfunction(command), walltime=self.walltime, snippet_lines=SNIPPET_LINES)
+        if self.kills_at_ceiling:   # the SDK waits a little past the kill: what it returns is the killed command's own
+            command, wait = _under_ceiling(command, self.walltime), self.walltime + KILL_GRACE_S + 2
+        else:
+            wait = self.walltime
+        fn = ShellFunction(_escape_for_shellfunction(command), walltime=wait, snippet_lines=SNIPPET_LINES)
         return self.executor().submit(fn)
 
     def submit_function(self, fn: Any, *args: Any) -> Any:

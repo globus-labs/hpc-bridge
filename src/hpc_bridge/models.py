@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
-from typing import Any, Literal, cast
+from typing import Annotated, Any, Literal, cast
 
 from pydantic import (
     BaseModel,
@@ -14,7 +14,12 @@ from pydantic import (
     model_serializer,
 )
 
-NodeHours = float
+# The session's spend so far, carried by every result: its billed blocks' node-hours × the charge factor
+# (HPC_BRIDGE_CHARGE_FACTOR), an upper bound — or None, not known: a billed block ran and no charge factor is
+# configured. A billed block never reads 0 (the review of 2026-12: a 0 there read as a free tier).
+SessionSpend = Annotated[float | None, Field(description=(
+    "This session's billed blocks so far: node-hours × the facility's charge factor (an upper bound). null = not "
+    "known: a billed block ran and no charge factor is configured — it is NOT free."))]
 
 
 @dataclass(frozen=True)
@@ -328,9 +333,9 @@ class JobInfo(BaseModel):
     script_path: str | None = None
     script_hash: str | None = None
     session_id: str | None = None
-    # a hand submit the hold could not catch (an absolute path to sbatch/qsub, sudo, a shell that reset PATH): counted
-    # at its full request, with no deadline of the envelope's — hpc-bridge never cancels it on its own (only on a
-    # cancel of this job id: the user's say-so)
+    # an adopted job — one that appeared while an approved hand submit ran, or one adopted with submit_job(adopt=…):
+    # counted at its full request, with no deadline of the envelope's (it carries none) — hpc-bridge never cancels it
+    # on its own (only on a cancel of this job id or a stop's jobs="cancel": the user's say-so)
     unheld: bool = False
     # block environments: the env its job.sh activates (frozen in the script, so in its hash)
     env: EnvInfo | None = None
@@ -470,7 +475,7 @@ class ShellOutcome(_OmitsNullReason):
     stdout: str = ""
     stderr_snippet: str = ""
     block_state: Literal["warm", "cold", "provisioning"]
-    session_spend: NodeHours = 0.0
+    session_spend: SessionSpend = 0.0
     est_wait_s: int | None = None
     # phase="running": poll for this task's result with poll_task(task_id). None for every other phase.
     task_id: str | None = None
@@ -598,7 +603,7 @@ class EndpointStatus(_OmitsNullReason):
     reason: str | None = None   # omitted when None (_OmitsNullReason)
     block_state: Literal["warm", "cold", "provisioning"]
     endpoint_id: str | None = None
-    session_spend: NodeHours = 0.0
+    session_spend: SessionSpend = 0.0
     # Scheduler queue/partition this shape will provision onto (from the discovery selection gate,
     # or the facility default). None for the login shape.
     partition: str | None = None
@@ -769,7 +774,7 @@ class BatchStatus(BaseModel):
     # needs_confirmation / needs_account: the block the spend question is about; on the call that newly confirmed
     # spend (a run_batch with confirm_spend=True): the block it confirmed (a receipt), as ensure_endpoint_up's
     block: BlockTerms | None = None
-    session_spend: NodeHours = 0.0
+    session_spend: SessionSpend = 0.0
     notice: str | None = None
     job: JobInfo | None = None
     envelope: EnvelopeInfo | None = None

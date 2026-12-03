@@ -1909,15 +1909,22 @@ def _reserved_session_outcome(session_id: str) -> ShellOutcome:
 
 def _running_outcome(app: AppCtx, task_id: str, ceiling_s: float, *, client_cancelled: bool = False,
                      reset: bool = False, block_state: BlockState = "warm",
-                     block_left_s: float | None = None) -> ShellOutcome:
+                     block_left_s: float | None = None, kills: bool = True) -> ShellOutcome:
     """`block_state`: "cold" once the block it went to was released under it (the shape is gone). `block_left_s`: what
-    is left of the block's walltime (`_block_left_s`), when its start is known — a task never outlives its block."""
+    is left of the block's walltime (`_block_left_s`), when its start is known — a task never outlives its block.
+    `kills`: a billed shape's ceiling kills the task (runner._under_ceiling); the free login shape's only stops the
+    worker waiting for it."""
     state = "the reset is still queued or running" if reset else "still running"
     why = f"({_CLIENT_CANCELLED})" if client_cancelled else f"past the ~{int(SYNC_WAIT_S)}s sync-wait"
-    runs = (f"It runs until the block's walltime ends, about ~{int(block_left_s)}s from now (counted from the "
-            "block's first answer, so it may end a little sooner), then is killed with the block"
-            if block_left_s is not None and block_left_s < ceiling_s else
-            f"It runs up to ~{int(ceiling_s)}s (the block walltime) then is killed (exit 124)")
+    if not kills:
+        runs = (f"On the free login shape it is not killed at a ceiling: past ~{int(ceiling_s)}s the worker stops "
+                "waiting for it and answers exit 124, while the command itself runs on to its end")
+    elif block_left_s is not None and block_left_s < ceiling_s:
+        runs = (f"It runs until the block's walltime ends, about ~{int(block_left_s)}s from now (counted from the "
+                "block's first answer, so it may end a little sooner), then is killed with the block")
+    else:
+        runs = (f"It runs up to ~{int(ceiling_s)}s (about the block walltime) then is killed (exit 124, or 137 if it "
+                "ignored the TERM)")
     tail = ("The session stays busy until it ends." if reset else
             f"{runs}; for anything longer, "
             "checkpoint and resume across blocks, or submit a batch job (billed to the allocation like a block, so "
