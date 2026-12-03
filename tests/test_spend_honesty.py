@@ -353,3 +353,47 @@ def test_8_a_command_inside_its_ceiling_is_untouched(tmp_path, monkeypatch):
         "printf '%s\\n' \"it's {x}\" \"${HOME:+set}\"; echo err >&2; exit 3")
     res = ex.fns[-1]()
     assert res.returncode == 3 and res.stdout == "it's {x}\nset\n" and res.stderr.endswith("err\n"), res
+
+
+# ---- #9: the canary's slow reads are cut, so a hung one cannot hold the check past its wait --------------------------
+
+def _hung(bin_dir: Path, name: str) -> None:
+    p = bin_dir / name
+    p.write_text("#!/bin/sh\nexec sleep 20\n")
+    p.chmod(0o755)
+
+
+def _canary_with_hung(tmp_path: Path, *names: str) -> tuple[float, str]:
+    """The canary as a PBS GPU worker runs it (no GPU variable set: nvidia-smi is asked), with `names` hanging."""
+    from hpc_bridge import runner
+    from hpc_bridge.runner import _escape_for_shellfunction
+
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    for name in names:
+        _hung(bin_dir, name)
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("CUDA_", "ROCR_", "ZE_", "SLURM_"))}
+    env.update(PATH=f"{bin_dir}:{env['PATH']}", PBS_JOBID="4242.pbsserver", TMPDIR=str(tmp_path))
+    started = time.monotonic()
+    p = subprocess.run([_BASH, "-c", _escape_for_shellfunction(runner._CANARY_CMD).format()], capture_output=True,
+                       text=True, env=env, timeout=15)
+    assert "HPCB_JOB 4242.pbsserver" in p.stdout and "HPCB_M nproc" in p.stdout, p.stdout
+    return time.monotonic() - started, p.stdout
+
+
+@pytest.mark.skipif(shutil.which("timeout") is None, reason="needs coreutils timeout (the reads' cap)")
+def test_9_a_hung_nvidia_smi_cannot_hold_the_canary(tmp_path):
+    from hpc_bridge import session_shell
+
+    took, _out = _canary_with_hung(tmp_path, "nvidia-smi")
+    # the canary's walltime is the client's 8 s wait less one, and its answer still has to travel back
+    assert took < session_shell.READ_CAP_S + 2.5, took
+
+
+@pytest.mark.skipif(shutil.which("timeout") is None, reason="needs coreutils timeout (the reads' cap)")
+def test_9_a_hung_qstat_cannot_hold_the_canary(tmp_path):
+    from hpc_bridge import session_shell
+
+    took, out = _canary_with_hung(tmp_path, "qstat")
+    assert took < 2 * session_shell.READ_CAP_S + 2.5, took           # the remaining walltime's read, and the memory's
+    assert "HPCB_REMAINING \n" in out, out                            # not known: never a guess

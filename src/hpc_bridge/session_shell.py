@@ -23,13 +23,21 @@ _VOLATILE_NAME_GLOBS = "SLURM*|HOSTNAME|PBS_*|PMI_*|OMPI_*|FLUX_*"
 # PBS site starts on a SISTER node (mpiexec / pbsdsh) may not inherit PBS_JOBID: there the expression is empty and a
 # command runs unguarded, as on a block with no job — the canary, which can land on any worker, says the same.
 JOB_ID_EXPR = "${SLURM_JOB_ID:-${PBS_JOBID:-}}"
+# A read that can hang — a scheduler RPC with its server down, `nvidia-smi` on a GPU fallen off the bus — is cut after
+# READ_CAP_S where coreutils `timeout` exists (TERM, then KILL a second later), so its answer is just missing (unknown);
+# elsewhere it runs as before. The canary runs such reads: uncapped, one hung read took the canary's whole walltime, past
+# the client's wait, so every fresh check of a billing block read "allocating" (review 2026-12, #9).
+READ_CAP_S = 2
+CAPPED_SH = ('__hb_capped() { if command -v timeout >/dev/null 2>&1; then timeout -k 1 '
+             f'{READ_CAP_S} "$@"; else "$@"; fi; }}; ')
 # The block's remaining walltime, read from inside it (batch phase 1, spike S8): sets `__hb_rem` to whole seconds, or
 # leaves it empty (unknown). Slurm: SLURM_JOB_END_TIME, exact with no RPC; else `squeue -h -j <job> -o %L` (+1 s: it
 # rounds down). PBS: `qstat -f` stime + Resource_List.walltime (never resources_used.walltime, which lags). The block's
 # END time is cached once per block on node-local ${TMPDIR:-/tmp}, so the next task there asks nothing. No job id (the
 # login shape) is unknown — `squeue -j ""` answers rc 0 and nothing. POSIX sh plus bash's $(…); bash 3.2 runs it too.
+# Each scheduler read is capped (`CAPPED_SH`): one that hangs leaves the remaining time unknown, never the task held.
 REMAINING_SH = (
-    '__hb_rem=""; __hb_j="${SLURM_JOB_ID:-${PBS_JOBID:-}}"; '
+    CAPPED_SH + '__hb_rem=""; __hb_j="${SLURM_JOB_ID:-${PBS_JOBID:-}}"; '
     'if [ -n "$__hb_j" ]; then '
     '__hb_now=$(date +%s); '
     '__hb_c="${TMPDIR:-/tmp}/hpcb-end-$(printf %s "$__hb_j" | tr -c "A-Za-z0-9._-" _)"; '
@@ -37,13 +45,13 @@ REMAINING_SH = (
     'case "$__hb_end" in ""|*[!0-9]*) __hb_end=$(cat "$__hb_c" 2>/dev/null);; esac; '
     'case "$__hb_end" in ""|*[!0-9]*) __hb_end="";; esac; '
     'if [ -z "$__hb_end" ] && [ -n "${SLURM_JOB_ID:-}" ]; then '
-    '__hb_s=$(squeue -h -j "$SLURM_JOB_ID" -o %L 2>/dev/null | head -n 1 | awk \'{ s=$1; d=0; '
+    '__hb_s=$(__hb_capped squeue -h -j "$SLURM_JOB_ID" -o %L 2>/dev/null | head -n 1 | awk \'{ s=$1; d=0; '
     'if (index(s,"-")) { d=substr(s,1,index(s,"-")-1); s=substr(s,index(s,"-")+1) } '
     'if (s !~ /^[0-9:]+$/ || d !~ /^[0-9]*$/) exit 1; n=split(s,a,":"); t=0; for (i=1;i<=n;i++) t=t*60+a[i]; '
     'print d*86400+t }\'); '
     'case "$__hb_s" in ""|*[!0-9]*) ;; *) __hb_end=$((__hb_now + __hb_s + 1));; esac; fi; '
     'if [ -z "$__hb_end" ] && [ -n "${PBS_JOBID:-}" ]; then '
-    '__hb_q=$(qstat -f "$PBS_JOBID" 2>/dev/null); '
+    '__hb_q=$(__hb_capped qstat -f "$PBS_JOBID" 2>/dev/null); '
     '__hb_st=$(printf "%s\\n" "$__hb_q" | sed -n "s/^ *stime = //p" | head -n 1); '
     '__hb_w=$(printf "%s\\n" "$__hb_q" | sed -n "s/^ *Resource_List.walltime = //p" | head -n 1 | '
     'awk -F: \'NF==3{print $1*3600+$2*60+$3}\'); '
