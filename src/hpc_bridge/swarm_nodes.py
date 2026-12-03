@@ -254,18 +254,42 @@ async def _write_token(app: AppCtx, tok: str) -> None:
 
 
 async def lay_down(app: AppCtx, ex: Any, tok: str | None) -> str | None:
-    """The counterpart on the facility home, and the token. None when ready; else why not."""
+    """The counterpart on the facility home, and the token. None when ready; else why not.
+
+    The install is idempotent, so a dispatch that did not run gets one more try at once: one that came back `failed`
+    with no marker (never sent, or lost on its way) is sent again; one still `running` past the sync-wait is waited on
+    once more — its own task, never a second copy beside it (two would race on the venv). An HPCB_CP_FAILED is a real
+    failure (the venv build): never retried. A second miss fails, in the outcome's own words (`_install_why`)."""
+    from . import server
+
     cfg: dict[str, Any] = {"exchange": ex.url, "heartbeat_s": 30}
     # the facility's `node_proxy` (its details or catalog entry: the one way in) is the counterpart's alone
     if (proxy := getattr(getattr(app.facility, "profile", None), "node_proxy", None)):
         cfg["proxy"] = str(proxy)
-    out = await _login_run(app, install_cmd(cfg))
-    if "HPCB_CP_READY" not in out:
-        m = re.search(r"HPCB_CP_FAILED (.*)", out)
-        return m.group(1) if m else (out.strip()[-200:] or "no answer from the login node")
+    cmd = install_cmd(cfg)
+    out = await _login_shell(app, cmd, SWARM_SESSION)
+    if out.phase == "running" and out.task_id:
+        out = await server._poll_task(app, out.task_id, wait=LOGIN_WAIT_S)
+    elif out.phase == "failed" and "HPCB_CP_" not in jobs._text(out):
+        out = await _login_shell(app, cmd, SWARM_SESSION)
+    text = jobs._text(out)
+    if "HPCB_CP_READY" not in text:
+        m = re.search(r"HPCB_CP_FAILED (.*)", text)
+        return m.group(1) if m else _install_why(out)
     if tok:
         await _write_token(app, tok)
     return None
+
+
+def _install_why(out: ShellOutcome) -> str:
+    """Why the install answered neither HPCB_CP_READY nor HPCB_CP_FAILED: the outcome's phase and its own words (its
+    notice, the error text or output it carried), never a bare "no answer"."""
+    if out.phase == "running":
+        return (f"its install is still running, task {out.task_id}, and was not sent again beside it; ask for the "
+                "swarm again once it is done")
+    said = "; ".join(s for s in (out.notice, " ".join(jobs._text(out).split())[-200:]) if s)
+    code = f", exit {out.exit_code}" if out.exit_code is not None else ""
+    return f"its install came back {out.phase}{code}: {said or 'with nothing said'}"
 
 
 # ---- the job script --------------------------------------------------------------------------------------------------

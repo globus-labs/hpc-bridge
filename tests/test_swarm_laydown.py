@@ -1,0 +1,158 @@
+"""The counterpart's install at a swarm's submit (`swarm_nodes.lay_down`), when its dispatch does not run.
+
+Found live on Aurora (2026-12-03): the swarm's collect was the server's first Globus Compute call after 8.5 h idle. The
+install's task was sent but never ran on the login node, and came back `failed` (the cause in its notice, no output).
+lay_down threw the notice away ("no answer from the login node") and the swarm closed as `submit_failed` with nothing
+submitted, wasting the user's fresh `hpc-bridge confirm` sign-in. The same install answered HPCB_CP_READY minutes later.
+
+What it pins (each written failing first, against e6be57f):
+(a) an install that never ran is sent once more at once (it is idempotent), and the swarm opens;
+(b) two that never ran fail the submit, in the outcome's own words (its notice), never "no answer";
+(c) a real install failure (HPCB_CP_FAILED: the venv build) is not retried, and fails with its reason;
+(d) an install still running past the sync-wait is waited on once more (its own task), never sent again beside it:
+    it answers and the swarm opens; or it still runs, and the submit fails saying so.
+"""
+from __future__ import annotations
+
+from tests.swarm_world import pbs_world
+from tests.test_server import _PendingFuture
+from tests.test_swarm_phase2 import COORD, _fake_globus, _ledger, _user_confirms
+from tests.test_swarm_phase3 import _as, _ask
+from tests.test_swarm_phase3 import pytestmark as _phase3_marks
+
+pytestmark = _phase3_marks
+
+INSTALL = "HPCB_CP_READY"   # only the counterpart's install command carries its marker
+
+
+def _installs(w) -> int:
+    """How many times the counterpart's install reached the login node (ran there)."""
+    return sum(INSTALL in c for c in w.login.commands)
+
+
+def _install_never_runs(monkeypatch, times: int, notice: str = "X") -> list[str]:
+    """The install's dispatch comes back `failed` with `notice`, having never run, the first `times` times it is sent;
+    after that it reaches the login node. Returns each send's fate, in order ("failed" or "ran")."""
+    from hpc_bridge import swarm_nodes
+    from hpc_bridge.models import ShellOutcome
+
+    real = swarm_nodes._login_shell
+    sends: list[str] = []
+
+    async def flaky(app, cmd, session):
+        if INSTALL not in cmd:
+            return await real(app, cmd, session)
+        if len(sends) < times:
+            sends.append("failed")
+            return ShellOutcome(phase="failed", block_state="warm", notice=notice)
+        sends.append("ran")
+        return await real(app, cmd, session)
+
+    monkeypatch.setattr(swarm_nodes, "_login_shell", flaky)
+    return sends
+
+
+class _Late(_PendingFuture):
+    """A task still running when the sync-wait ends. With `res`, its answer arrives while it is waited on a second
+    time; with None, it never answers."""
+
+    def __init__(self, res) -> None:
+        super().__init__()
+        self.res = res
+        self.waits = 0
+
+    def result(self, timeout=None):
+        self.waits += 1
+        if self.waits == 2 and self.res is not None and not self.done():
+            self.finish(self.res)
+        return super().result(timeout)
+
+
+def _install_runs_long(w, monkeypatch, *, answers: bool) -> list[_Late]:
+    """Each install runs on the login node, but its task is still running when the dispatch's sync-wait ends (a cold
+    login endpoint, a slow first venv build). `answers`: its answer arrives when it is waited on again."""
+    real = w.login.submit
+    late: list[_Late] = []
+
+    def submit(command):
+        fut = real(command)
+        if INSTALL not in w.login.commands[-1]:
+            return fut
+        late.append(_Late(fut.result() if answers else None))
+        return late[-1]
+
+    monkeypatch.setattr(w.login, "submit", submit)
+    return late
+
+
+async def _confirmed(w, g) -> str:
+    sid = (await _ask(w)).swarm.swarm_id
+    assert _user_confirms(g, sid).ok
+    return sid
+
+
+# ---- (a) and (b): a dispatch that never ran ----------------------------------------------------------------------------
+
+async def test_an_install_that_never_ran_is_sent_once_more_and_the_swarm_opens(tmp_path, monkeypatch):
+    g = _fake_globus(monkeypatch)
+    w = pbs_world(tmp_path)
+    sid = await _confirmed(w, g)
+    sends = _install_never_runs(monkeypatch, 1)
+    out = await _as(w.app, COORD, "open_swarm", swarm_id=sid)
+    assert out.phase == "open" and out.job is not None, out
+    assert sends == ["failed", "ran"] and _installs(w) == 1, sends              # sent twice, ran once
+    assert len(w.sched.calls("qsub")) == 1, w.sched.calls("qsub")
+
+
+async def test_two_installs_that_never_ran_fail_the_submit_in_the_outcomes_own_words(tmp_path, monkeypatch):
+    g = _fake_globus(monkeypatch)
+    w = pbs_world(tmp_path)
+    sid = await _confirmed(w, g)
+    sends = _install_never_runs(monkeypatch, 2, notice="Dispatch error: the endpoint went quiet")
+    out = await _as(w.app, COORD, "open_swarm", swarm_id=sid)
+    assert out.phase == "refused" and out.reason == "submit_failed", out
+    assert "Dispatch error: the endpoint went quiet" in (out.notice or ""), out.notice
+    assert "failed" in (out.notice or "") and "no answer from the login node" not in (out.notice or ""), out.notice
+    assert sends == ["failed", "failed"] and _installs(w) == 0, sends          # only one retry
+    assert w.sched.calls("qsub") == [] and _ledger().swarm(sid)["state"] == "closed"
+
+
+# ---- (c): a real install failure ---------------------------------------------------------------------------------------
+
+async def test_a_failed_venv_build_is_not_retried_and_fails_with_its_reason(tmp_path, monkeypatch):
+    g = _fake_globus(monkeypatch)
+    w = pbs_world(tmp_path)                                                    # no node_proxy to fall back on…
+    (w.home / ".pypi_needs_proxy").write_text("")                              # …and no direct route to PyPI
+    sid = await _confirmed(w, g)
+    out = await _as(w.app, COORD, "open_swarm", swarm_id=sid)
+    assert out.phase == "refused" and out.reason == "submit_failed", out
+    assert "the counterpart venv" in (out.notice or ""), out.notice            # HPCB_CP_FAILED's own reason
+    assert _installs(w) == 1                                                   # never sent again
+    assert w.sched.calls("qsub") == [] and _ledger().swarm(sid)["state"] == "closed"
+
+
+# ---- (d): an install still running past the sync-wait -----------------------------------------------------------------
+
+async def test_an_install_still_running_is_waited_on_once_more_never_sent_again(tmp_path, monkeypatch):
+    g = _fake_globus(monkeypatch)
+    w = pbs_world(tmp_path)
+    sid = await _confirmed(w, g)
+    late = _install_runs_long(w, monkeypatch, answers=True)
+    out = await _as(w.app, COORD, "open_swarm", swarm_id=sid)
+    assert out.phase == "open" and out.job is not None, out
+    assert _installs(w) == 1 and len(late) == 1 and late[0].waits >= 2, late    # its own task, waited on again
+    assert len(w.sched.calls("qsub")) == 1, w.sched.calls("qsub")
+
+
+async def test_an_install_still_running_after_the_second_wait_fails_the_submit_saying_so(tmp_path, monkeypatch):
+    g = _fake_globus(monkeypatch)
+    w = pbs_world(tmp_path)
+    sid = await _confirmed(w, g)
+    _install_runs_long(w, monkeypatch, answers=False)
+    out = await _as(w.app, COORD, "open_swarm", swarm_id=sid)
+    assert out.phase == "refused" and out.reason == "submit_failed", out
+    notice = out.notice or ""
+    assert "still running" in notice and "task" in notice, notice
+    assert "no answer from the login node" not in notice, notice
+    assert _installs(w) == 1                                                   # never a second copy beside it
+    assert w.sched.calls("qsub") == [] and _ledger().swarm(sid)["state"] == "closed"
