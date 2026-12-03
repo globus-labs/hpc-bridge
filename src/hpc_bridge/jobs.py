@@ -1243,6 +1243,25 @@ async def _open_and_admit(app: AppCtx, spec: Spec, req: EnvelopeRequest, hours: 
     return await _admit(app, led.envelope(eid) or e, spec, confirm_spend=True)
 
 
+def rebind_on_yes(app: AppCtx, e: dict[str, Any], cap: float | None) -> JobStatus | None:
+    """The user's yes to an envelope another session approved (its server gone): it becomes this session's, at the
+    yes's cap when it names one — held to the operator's ceiling HPC_BRIDGE_ENVELOPE_MAX before and inside the
+    transaction. The refusal, or None once rebound. Jobs and campaigns share it (review 2026-12, #5: the campaign path
+    had rebound past the ceiling)."""
+    cap = float(cap) if cap is not None else None
+    top = None
+    if cap is not None:
+        top, open_caps = _ceiling_room(app, envelope_accounts(e), except_id=e["id"])
+        if top is not None and open_caps + cap > top + 1e-9:
+            return _ceiling_refusal(top, open_caps, cap)
+    try:
+        _ledger(app).rebind_envelope(e["id"], session=app.session_token, owner=batch.owner_of(app), cap=cap,
+                                     ceiling=top)
+    except EnvelopeCeiling as exc:
+        return _ceiling_refusal(exc.ceiling, exc.open_caps, cap or 0.0)
+    return None
+
+
 async def _offer_again(app: AppCtx, e: dict[str, Any], spec: Spec, req: EnvelopeRequest, *, confirm_spend: bool,
                        exclude: list[str] | None, agent_id: str = "") -> JobStatus:
     """Rule 3: an envelope another session approved (its server is gone) is offered again, naming what remains; the
@@ -1260,16 +1279,8 @@ async def _offer_again(app: AppCtx, e: dict[str, Any], spec: Spec, req: Envelope
                                  f"committed {_g(info.committed)}), deadline {info.deadline}; what still bills: "
                                  f"{_bills_note(info)}. This job needs {_gu(spec.worst_case)} ({spec.basis}). On the "
                                  "user's yes call submit_job again with confirm_spend=True. Nothing was submitted."))
-    cap = float(req.cap) if req.cap is not None else None
-    top = None
-    if cap is not None:
-        top, open_caps = _ceiling_room(app, envelope_accounts(e), except_id=e["id"])
-        if top is not None and open_caps + cap > top + 1e-9:
-            return _ceiling_refusal(top, open_caps, cap)
-    try:
-        led.rebind_envelope(e["id"], session=app.session_token, owner=batch.owner_of(app), cap=cap, ceiling=top)
-    except EnvelopeCeiling as exc:
-        return _ceiling_refusal(exc.ceiling, exc.open_caps, cap or 0.0)
+    if (refused := rebind_on_yes(app, e, req.cap)) is not None:
+        return refused
     if exclude:
         led.exclude_jobs(e["id"], exclude)
     add_agent(app, e, agent_id, only=True)   # the yes that rebound it to this session: its agent's

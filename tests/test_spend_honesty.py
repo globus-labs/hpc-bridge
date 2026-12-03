@@ -275,3 +275,32 @@ async def test_4_pbs_drain_of_an_array_cancels_its_queued_subjobs_only(pbs):
     states = pbs.sched.job(nid)["tasks"]["state"]
     assert states["1"] == "RUNNING" and {states[k] for k in ("2", "3", "4")} == {"CANCELLED"}, (
         states, pbs.sched.calls("qdel"))
+
+
+# ---- #5: a campaign's yes on a dead session's envelope is held to the operator's ceiling ----------------------------
+
+async def test_5_a_campaign_rebinding_a_dead_sessions_envelope_respects_the_ceiling(tmp_path, monkeypatch):
+    from tests.test_campaign_phase3a import _new_app, _open, _opened, _world
+
+    w = _world(tmp_path)
+    first = await _opened(w.app, envelope={"deadline_hours": 24, "cap": 1000})
+    eid = first.envelope.envelope_id
+    monkeypatch.setenv("HPC_BRIDGE_ENVELOPE_MAX", "1500")
+    w2 = _new_app(w)
+    out = await _open(w2.app, envelope={"deadline_hours": 24, "cap": 2000}, confirm_spend=True)
+    assert out.phase == "refused" and out.reason == "envelope_ceiling", out
+    assert "HPC_BRIDGE_ENVELOPE_MAX" in (out.notice or ""), out.notice
+    assert w2.app.ledger.envelope(eid)["cap"] == 1000.0
+
+
+async def test_5_the_jobs_path_refuses_the_same_yes(world, monkeypatch):
+    from hpc_bridge import server
+
+    out = await _confirmed(world.app, command="sleep 60", partition="main", envelope={"cap": 5})
+    eid = out.envelope.envelope_id
+    monkeypatch.setenv("HPC_BRIDGE_ENVELOPE_MAX", "10")
+    app2 = _new_session(world)
+    j = await server._submit_job(app2, command="sleep 60", partition="main", walltime="01:00:00",
+                                 envelope={"cap": 1000}, confirm_spend=True)
+    assert j.phase == "refused" and j.reason == "envelope_ceiling", j
+    assert app2.ledger.envelope(eid)["cap"] == 5.0
