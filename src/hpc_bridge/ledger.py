@@ -24,13 +24,13 @@ import os
 import secrets
 import socket
 import sqlite3
-import subprocess
-import sys
 import time
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+
+import psutil
 
 from .state import _state_dir
 
@@ -51,7 +51,8 @@ WANT_FRESH_S = 30.0
 HOLD_MARGIN_S = 75.0
 
 # Network and shared filesystems SQLite's WAL cannot run on (its shared-memory index needs one host's mmap and POSIX
-# locks): Linux's /proc/mounts names and macOS's mount(8) names. Any fuse filesystem counts (sshfs, s3fs, gcsfuse…).
+# locks), as psutil's mount table names them (Linux's /proc/mounts types, macOS's statfs types). Any fuse filesystem
+# counts (sshfs, s3fs, gcsfuse…).
 NETWORK_FS = frozenset({"nfs", "nfs4", "lustre", "gpfs", "cifs", "smb", "smb2", "smb3", "smbfs", "afpfs", "webdav",
                         "ceph", "glusterfs", "beegfs", "panfs", "9p", "osxfuse", "macfuse", "afs", "ocfs2", "gfs2"})
 
@@ -185,21 +186,30 @@ def job_hold(j: dict[str, Any]) -> float:
     return float(j.get("charged") or 0.0) + float(j.get("committed") or 0.0)
 
 
+START_FORM = "start:"
+
+
 def proc_start(pid: int) -> str | None:
-    """When process `pid` started, as the OS says (Linux: /proc/<pid>/stat's starttime; elsewhere `ps -o lstart=`), or
-    None when it cannot be told (no such process). Two processes that share a pid over time differ here."""
+    """When process `pid` started — psutil's create_time, in whole seconds since the epoch, as `start:<seconds>` — or
+    None when it cannot be told (no such process, or not ours to read). Two processes that share a pid over time
+    differ here (`_started_otherwise`)."""
     try:
-        stat = Path(f"/proc/{int(pid)}/stat").read_text()
-        return "linux:" + stat.rsplit(")", 1)[1].split()[19]
-    except (OSError, IndexError, ValueError):
-        pass
-    try:   # the C locale and UTC: every reader renders the same start the same way, whatever its own TZ or LC_*
-        env = {**os.environ, "LC_ALL": "C", "LANG": "C", "TZ": "UTC0"}
-        out = subprocess.run(["ps", "-o", "lstart=", "-p", str(int(pid))], capture_output=True, text=True, timeout=5,
-                             stdin=subprocess.DEVNULL, env=env).stdout.strip()
-    except (OSError, subprocess.SubprocessError, ValueError):
+        return f"{START_FORM}{round(psutil.Process(int(pid)).create_time())}"
+    except (psutil.Error, OSError, ValueError, OverflowError):
         return None
-    return ("psutc:" + " ".join(out.split())) if out else None
+
+
+def _started_otherwise(now: str, recorded: str) -> bool:
+    """Whether a pid's start read now is another process's than the one recorded: only when both are in this form and
+    more than a second apart. Linux's create_time is the boot time plus the process's start, and the boot time moves
+    with the clock's adjustments, so a second's difference is the same process. A start recorded in another form (an
+    earlier build's `linux:` ticks or `psutc:` ps time) is no evidence: a live pid's lease is never taken on it."""
+    if not (now.startswith(START_FORM) and recorded.startswith(START_FORM)):
+        return False
+    try:
+        return abs(float(now[len(START_FORM):]) - float(recorded[len(START_FORM):])) > 1.0
+    except ValueError:
+        return False
 
 
 @dataclass(frozen=True)
@@ -266,49 +276,26 @@ def _fits(need: tuple[int, int, int], free: tuple[int, int | None, int, int]) ->
     return max(0, n)
 
 
-def fs_type_from_mounts(path: str, mounts: str) -> str | None:
-    """The filesystem type of `path` from a /proc/mounts-shaped table (`dev mountpoint type opts …`): the mount point
-    that is the longest prefix of the path."""
+def fs_type_of(path: str, mounts: Iterable[tuple[str, str]]) -> str | None:
+    """The filesystem type of `path` from (mount point, type) pairs: the mount point that is the longest prefix of the
+    path."""
     best, kind = "", None
     p = os.path.normpath(path)
-    for line in mounts.splitlines():
-        parts = line.split()
-        if len(parts) < 3:
-            continue
-        mnt = parts[1].replace("\\040", " ")
-        if (p == mnt or p.startswith(mnt.rstrip("/") + "/") or mnt == "/") and len(mnt) >= len(best):
-            best, kind = mnt, parts[2]
+    for mnt, typ in mounts:
+        m = os.path.normpath(mnt)
+        if (p == m or p.startswith(m.rstrip(os.sep) + os.sep)) and len(m) >= len(best):
+            best, kind = m, typ
     return kind
 
 
-def _darwin_mounts() -> str:
-    """macOS's mount(8) (`dev on /path (type, opts)`) as a /proc/mounts table."""
-    try:
-        out = subprocess.run(["/sbin/mount"], capture_output=True, text=True, timeout=10,
-                             stdin=subprocess.DEVNULL).stdout
-    except (OSError, subprocess.SubprocessError):
-        return ""
-    rows = []
-    for line in out.splitlines():
-        if " on " not in line or " (" not in line:
-            continue
-        dev, rest = line.split(" on ", 1)
-        mnt, _, opts = rest.rpartition(" (")
-        rows.append(f"{dev} {mnt.replace(' ', chr(92) + '040')} {opts.split(',')[0].strip(' )')} rw 0 0")
-    return "\n".join(rows)
-
-
 def fs_type(path: Path | str) -> str | None:
-    """The type of the filesystem `path` lives on (the statfs seam), or None when it cannot be told."""
-    real = os.path.realpath(str(path))
+    """The type of the filesystem `path` lives on, from psutil's table of every mount (no subprocess), or None when it
+    cannot be told. A seam: tests set it."""
     try:
-        if os.path.exists("/proc/self/mounts"):
-            return fs_type_from_mounts(real, Path("/proc/self/mounts").read_text())
-        if sys.platform == "darwin":
-            return fs_type_from_mounts(real, _darwin_mounts())
-    except OSError:
+        mounts = [(m.mountpoint, m.fstype) for m in psutil.disk_partitions(all=True)]
+    except (psutil.Error, OSError):
         return None
-    return None
+    return fs_type_of(os.path.realpath(str(path)), mounts)
 
 
 def _network(kind: str | None) -> bool:
@@ -317,13 +304,8 @@ def _network(kind: str | None) -> bool:
 
 
 def _pid_alive(pid: int) -> bool:
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    return True
+    """Whether a process `pid` exists (psutil: on Windows too, where `os.kill(pid, 0)` sends a console event)."""
+    return psutil.pid_exists(pid)
 
 
 _SCHEMA = """
@@ -900,9 +882,8 @@ class Ledger:
             return False
         if holder.started:
             now = self.proc_start(holder.pid)
-            # compared only in one form (/proc's ticks, or ps in C/UTC): a start recorded another way, or unreadable
-            # now, is no evidence — a live pid's lease is never taken on it
-            if now is not None and now.split(":", 1)[0] == holder.started.split(":", 1)[0] and now != holder.started:
+            # a start unreadable now, or recorded in another form, is no evidence (`_started_otherwise`)
+            if now is not None and _started_otherwise(now, holder.started):
                 return False
         return True
 

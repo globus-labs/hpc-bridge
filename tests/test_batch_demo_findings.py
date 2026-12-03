@@ -405,9 +405,9 @@ def test_r2_a_restarted_server_with_the_same_pid_holds_no_dead_servers_rows(tmp_
     from hpc_bridge.ledger import Owner
 
     led = _ledger(tmp_path)
-    led.proc_start = lambda pid: "linux:200"                 # this process's start, as the OS says now
-    me = Owner("laptop", os.getpid(), "linux:200")
-    dead = Owner("laptop", os.getpid(), "linux:100")         # the server that died: same host, same pid, other start
+    led.proc_start = lambda pid: "start:200"                 # this process's start, as the OS says now
+    me = Owner("laptop", os.getpid(), "start:200")
+    dead = Owner("laptop", os.getpid(), "start:100")         # the server that died: same host, same pid, other start
     a = _add(led, "batch-0000000000a1", n=2, capacity=1, owner=dead)
     assert len(led.reserve(a, dead, 1, uec_hash="uec-1", now=1_000.0, block_job="101")) == 1
     assert not led.holder_alive(led.holder(a).holder)        # the ledger's own word: A's server is gone
