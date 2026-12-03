@@ -117,7 +117,8 @@ def uep_idle_heartbeats() -> int:
 def charge_factor() -> float | None:
     """HPC_BRIDGE_CHARGE_FACTOR: what one node-hour of a billed block costs, in the allocation's units — or None when
     it is not set (or not a number of 0 or more): the rate is then not known, and `session_spend` says so (null) once a
-    billed block has run, never a 0 that reads as free. Local development sets 0 explicitly."""
+    billed block has run, never a 0 that reads as free. A local development endpoint's compute shape counts as billed
+    too (nothing marks it free), so it reads null as well unless this is set to 0."""
     raw = os.environ.get("HPC_BRIDGE_CHARGE_FACTOR", "").strip()
     if not raw:
         return None

@@ -387,19 +387,20 @@ def _canary_with_hung(tmp_path: Path, *names: str) -> tuple[float, str]:
 
 @pytest.mark.skipif(shutil.which("timeout") is None, reason="needs coreutils timeout (the reads' cap)")
 def test_9_a_hung_nvidia_smi_cannot_hold_the_canary(tmp_path):
-    from hpc_bridge import session_shell
+    from hpc_bridge import runner
 
     took, _out = _canary_with_hung(tmp_path, "nvidia-smi")
-    # the canary's walltime is the client's 8 s wait less one, and its answer still has to travel back
-    assert took < session_shell.READ_CAP_S + 2.5, took
+    # the canary's walltime is the client's 8 s wait less one, and its answer still has to travel back: its reads share
+    # CANARY_READS_S (round 2: round 1 capped each read at 2 s)
+    assert took < runner.CANARY_READS_S + 2.5, took
 
 
 @pytest.mark.skipif(shutil.which("timeout") is None, reason="needs coreutils timeout (the reads' cap)")
 def test_9_a_hung_qstat_cannot_hold_the_canary(tmp_path):
-    from hpc_bridge import session_shell
+    from hpc_bridge import runner
 
     took, out = _canary_with_hung(tmp_path, "qstat")
-    assert took < 2 * session_shell.READ_CAP_S + 2.5, took           # the remaining walltime's read, and the memory's
+    assert took < runner.CANARY_READS_S + 2.5, took                   # the remaining walltime's read, and the memory's
     assert "HPCB_REMAINING \n" in out, out                            # not known: never a guess
 
 
@@ -444,6 +445,130 @@ async def test_r2_1_on_pbs_the_answer_names_qalter(pbs, monkeypatch):
     assert "qalter -l walltime=" in (ad.notice or "") and "qdel 4242" in (ad.notice or ""), ad.notice
 
 
+# ---- item 2: a slow but healthy scheduler read still fits; the canary's reads share a budget inside its walltime ----
+
+def _slow_qstat(bin_: Path, delay_s: int) -> None:
+    """A healthy `qstat -f` that takes `delay_s` (a loaded PBS server): a block started 10 min ago, 1 h walltime."""
+    bin_.mkdir(parents=True, exist_ok=True)
+    (bin_ / "qstat").write_text(f"#!/bin/sh\nsleep {delay_s}\necho '    stime = Wed Dec  2 10:00:00 2026'\n"
+                                "echo '    Resource_List.walltime = 01:00:00'\n")
+    (bin_ / "qstat").chmod(0o755)
+
+
+def _path(bin_: Path) -> str:
+    """`bin_` first, then the system's own commands — and coreutils `timeout` where this machine has one."""
+    to = shutil.which("timeout")
+    return ":".join([str(bin_)] + ([os.path.dirname(to)] if to else []) + ["/usr/bin", "/bin"])
+
+
+def test_r2_2_a_slow_but_healthy_qstat_still_gives_the_time_left(tmp_path):
+    from hpc_bridge import session_shell
+    from tests.test_remaining_walltime_portable import _gnu_like_date
+
+    bin_ = tmp_path / "bin"
+    _gnu_like_date(bin_, stime_epoch=int(time.time()) - 600)
+    _slow_qstat(bin_, 3)
+    p = subprocess.run([_BASH, "-c", session_shell.REMAINING_SH + '; echo "REM=[$__hb_rem]"'], capture_output=True,
+                       text=True, timeout=60, env={"PATH": _path(bin_), "PBS_JOBID": "12.fakepbs",
+                                                   "TMPDIR": str(tmp_path), "HOME": str(tmp_path)})
+    left = p.stdout.strip().rsplit("REM=", 1)[-1].strip("[]")
+    assert left and 2985 <= int(left) <= 3001, (left, p.stderr)
+
+
+def test_r2_2_the_canary_reads_a_slow_but_healthy_qstat_inside_its_walltime(tmp_path):
+    from hpc_bridge import runner
+    from hpc_bridge.runner import _escape_for_shellfunction
+    from tests.test_remaining_walltime_portable import _gnu_like_date
+
+    bin_ = tmp_path / "bin"
+    _gnu_like_date(bin_, stime_epoch=int(time.time()) - 600)
+    _slow_qstat(bin_, 3)
+    started = time.monotonic()
+    p = subprocess.run([_BASH, "-c", _escape_for_shellfunction(runner._CANARY_CMD).format()], capture_output=True,
+                       text=True, timeout=60, env={"PATH": _path(bin_), "PBS_JOBID": "12.fakepbs",
+                                                   "TMPDIR": str(tmp_path), "HOME": str(tmp_path)})
+    took = time.monotonic() - started
+    assert took < config.CANARY_TIMEOUT_S - 1, took                     # inside the canary's own walltime
+    line = next(ln for ln in p.stdout.splitlines() if ln.startswith("HPCB_REMAINING"))
+    assert 2985 <= int(line.split()[1]) <= 3001, p.stdout
+
+
+# ---- item 3: a reader that outlives its kill cannot hold the canary ---------------------------------------------------
+
+def _canary_took(tmp_path: Path, bin_: Path) -> tuple[float, str]:
+    from hpc_bridge import runner
+    from hpc_bridge.runner import _escape_for_shellfunction
+
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("CUDA_", "ROCR_", "ZE_", "SLURM_", "PBS_"))}
+    env.update(PATH=f"{bin_}:{env['PATH']}", TMPDIR=str(tmp_path))
+    started = time.monotonic()
+    p = subprocess.run([_BASH, "-c", _escape_for_shellfunction(runner._CANARY_CMD).format()], capture_output=True,
+                       text=True, env=env, timeout=60)
+    assert "HPCB_M nproc" in p.stdout, p.stdout
+    return time.monotonic() - started, p.stdout
+
+
+def test_r2_3_a_reader_whose_helper_keeps_its_output_open_cannot_hold_the_canary(tmp_path):
+    """The review's probe: nvidia-smi's helper leaves the process group and keeps stdout open, so a kill of the group
+    never closes it (as a reader stuck in the driver keeps it)."""
+    import sys
+
+    bin_ = tmp_path / "bin"
+    bin_.mkdir()
+    (bin_ / "nvidia-smi").write_text(
+        f"#!/bin/sh\n{sys.executable} -c 'import os, time; os.setsid(); time.sleep(15)' &\nexec sleep 30\n")
+    (bin_ / "nvidia-smi").chmod(0o755)
+    took, _out = _canary_took(tmp_path, bin_)
+    assert took < 7, took                                                 # was 15.3 s
+
+
+def test_r2_3_a_kill_that_never_returns_cannot_hold_the_canary(tmp_path):
+    """A `timeout` that never returns: what it does while it waits on a reader stuck in the driver (D state), which
+    even KILL cannot end."""
+    bin_ = tmp_path / "bin"
+    bin_.mkdir()
+    for name in ("nvidia-smi", "timeout"):
+        _hung(bin_, name)
+    took, _out = _canary_took(tmp_path, bin_)
+    assert took < 7, took
+
+
+# ---- item 4: the free login shape is never killed at its ceiling ------------------------------------------------------
+
+def test_r2_4_the_login_shapes_ceiling_does_not_kill_its_command(tmp_path, monkeypatch):
+    pytest.importorskip("globus_compute_sdk")
+    from hpc_bridge.runner import GlobusRunner
+    from hpc_bridge.shapes import shape_config
+
+    class _Capture:
+        def __init__(self):
+            self.fns = []
+
+        def submit(self, fn):
+            self.fns.append(fn)
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("GC_TASK_SANDBOX_DIR", str(tmp_path))
+    ex = _Capture()
+    runner = GlobusRunner("eid", executor_factory=lambda: ex, walltime=1.0, user_endpoint_config=shape_config("login"))
+    marker = tmp_path / "finished"
+    runner.submit(f"sleep 3; echo done > {marker}")    # a long pip install on the login node
+    res = ex.fns[-1]()
+    assert res.returncode == 124, res                    # the worker stopped waiting, as before this branch
+    time.sleep(3.5)
+    assert marker.exists(), "the login shape's command was killed at its ceiling"
+
+
+def test_r2_4_the_running_notice_says_what_each_shape_does_at_its_ceiling():
+    from hpc_bridge import notices
+
+    app = AppCtx(facility=FakeFacility(), profile=Profile())
+    login = notices._running_outcome(app, "t1", 280.0, kills=False).notice or ""
+    assert "block walltime" not in login and "not killed" in login, login
+    billed = notices._running_outcome(app, "t2", 3580.0).notice or ""
+    assert "killed" in billed and "block walltime" in billed, billed
+
+
 # ---- item 7: a drain cancels by name only what has not started --------------------------------------------------------
 
 async def _unknown_fate(app, sched, *, partition: str, running: bool = True):
@@ -482,3 +607,64 @@ async def test_r2_7_a_drain_still_cancels_a_queued_job_of_unknown_fate(world):
     job_id, nid = await _unknown_fate(world.app, world.sched, partition="main", running=False)
     await server._cancel(world.app, job_id, "drain")
     assert world.sched.job(nid)["state"] == "CANCELLED", world.sched.calls("scancel")
+
+
+# ---- item 5: a cut command is said to be cut, whatever its exit code; and after the service's window it ends --------
+
+@pytest.mark.parametrize("rc", [124, -9, 137])
+def test_r2_5_a_result_cut_at_its_ceiling_says_so(rc):
+    from hpc_bridge import notices
+
+    out = notices._ceiling_cut(ShellOutcome(phase="complete", exit_code=rc, block_state="warm"), 600.0, 601.0,
+                               kills=True)
+    assert "ceiling" in (out.notice or "") and "killed" in (out.notice or ""), out.notice
+    early = notices._ceiling_cut(ShellOutcome(phase="complete", exit_code=rc, block_state="warm"), 600.0, 30.0,
+                                 kills=True)
+    assert early.notice is None                                       # its own exit code, long before the ceiling
+
+
+def test_r2_5_on_the_login_shape_a_124_at_the_ceiling_says_the_command_runs_on():
+    from hpc_bridge import notices
+
+    out = notices._ceiling_cut(ShellOutcome(phase="complete", exit_code=124, block_state="warm"), 280.0, 281.0,
+                               kills=False)
+    assert "not killed" in (out.notice or "") and "running" in (out.notice or ""), out.notice
+
+
+def test_r2_5_a_billed_command_records_when_it_must_be_over(tmp_path):
+    from hpc_bridge import session_shell
+
+    s = session_shell.Session("default", str(tmp_path / "root"))
+    before = int(time.time())
+    p = subprocess.run([_BASH, "-c", session_shell.wrap("echo hi", s, result_key="k1", kill_after_s=60.0)],
+                       capture_output=True, text=True, timeout=30)
+    assert p.returncode == 0, p.stderr
+    until = int((tmp_path / "root/sessions/default/results/k1/until").read_text())
+    assert before + 60 <= until <= int(time.time()) + 60 + 30, until
+
+
+@pytest.mark.skipif(_BASH is None, reason="needs bash")
+async def test_r2_5_past_its_window_a_cut_command_ends_with_its_cause(tmp_path, monkeypatch):
+    """The command was cut at its ceiling (its shell killed before it could write rc) and the service's window has
+    passed: poll_task by its Globus id ends, saying so, instead of "still pending" forever."""
+    import uuid
+
+    from hpc_bridge import batch, server
+    from tests.test_batch_phase1 import _batch_app, _local_login
+
+    root = tmp_path / "root"
+    d = root / "sessions/default/results/k1"
+    d.mkdir(parents=True)
+    (d / "tail").write_text("step 1\nstep 2\n")
+    (d / "until").write_text(f"{int(time.time()) - 5}\n")             # it can no longer be running
+    monkeypatch.setattr(batch, "login_runner", _local_login(tmp_path))
+    app, _rt, _runner = await _batch_app()
+    tid = str(uuid.uuid4())
+    batch.ledger_of(app).record_itask(tid, endpoint_id="fake-eid", shape="compute", session_id="default",
+                                      result_key="k1", state_dir=str(root), handle=None)
+    got = await server._poll_task(app, tid, 0)
+    assert got.phase == "failed" and got.exit_code is None, got
+    assert "ceiling" in (got.notice or "") and "step 2" in (got.stdout or ""), got
+    (d / "until").write_text(f"{int(time.time()) + 600}\n")           # …while it still may be: still running
+    again = await server._poll_task(app, tid, 0)
+    assert again.phase == "running", again

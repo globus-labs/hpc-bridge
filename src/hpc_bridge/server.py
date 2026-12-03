@@ -130,6 +130,7 @@ from .notices import (  # noqa: F401 - re-exported
     _block_left_s,
     _block_terms,
     _busy_session_outcome,
+    _ceiling_cut,
     _check_pending_notice,
     _check_words,
     _cold_outcome,
@@ -2676,6 +2677,7 @@ async def _dispatch_counted(
 
     try:
         try:
+            sent_at = time.monotonic()
             fut = runner.submit(payload())  # submit; wait a bounded time OFF the lock, else hand back a handle
             # on the record while it runs (#24): a server that restarts mid-command must still see it
             warmth._note_command_sent(app, shape, rt, fut, getattr(runner, "task_client", lambda: None)(),
@@ -2702,7 +2704,8 @@ async def _dispatch_counted(
                     out = _with_submission_notice(
                         _running_outcome(app, task_id, runner.walltime, reset=reset,
                                          block_state="cold" if released else "warm",
-                                         block_left_s=None if released else _block_left_s(rt)), sub, shape)
+                                         block_left_s=None if released else _block_left_s(rt),
+                                         kills=getattr(runner, "kills_at_ceiling", True)), sub, shape)
                     gid = getattr(fut, "task_id", None)
                     if isinstance(gid, str) and batch.is_task_uuid(gid):
                         out.globus_task_id = gid
@@ -2715,7 +2718,8 @@ async def _dispatch_counted(
         except Exception as exc:  # noqa: BLE001 - the submit or the task failed: a structured outcome, never a raise
             out = dispatch.failure_outcome(exc, "warm")
         else:
-            out = dispatch.complete_outcome(res, "warm")
+            out = _ceiling_cut(dispatch.complete_outcome(res, "warm"), runner.walltime, time.monotonic() - sent_at,
+                               kills=getattr(runner, "kills_at_ceiling", True))
         async with app.lock:
             rt.inflight -= 1
             counted = None
@@ -2780,9 +2784,11 @@ async def _run_shell(
     nonce = secrets.token_hex(8)
     env_sh = envs.activation_sh(use.act, nonce) if use.act is not None else None
     shared = batch.shared_worker_note(app, rt) if agent_call and shape == DEFAULT_SHAPE else None
+    # a billed shape's ceiling kills the command (runner._under_ceiling): the session dir says by when it is over
+    kill_after = runner.walltime if getattr(runner, "kills_at_ceiling", False) else None
     out = await _dispatch_counted(app, rt, runner, shape, session_id, command,
                                   lambda: session_shell.wrap(command, session, guard=guard, result_key=key,
-                                                             env_sh=env_sh),
+                                                             env_sh=env_sh, kill_after_s=kill_after),
                                   agent_call=agent_call, submission=sub, guard=guard, result_key=key,
                                   env=(nonce, use.act) if use.act is not None else None)
     if use.act is not None and (ref := envs.refusal(out.exit_code, out.stderr_snippet, nonce)) is not None:
@@ -2826,8 +2832,10 @@ async def _run_held(app: AppCtx, command: str, session_id: str, shape: str, enve
     hand = jobmode.open_hand(app, envelope, session)   # sync: nothing awaits between the count and the submit
     key = secrets.token_hex(8)
     held = jobmode.hand_command(app, hand, command)
+    kill_after = runner.walltime if getattr(runner, "kills_at_ceiling", False) else None
     out = await _dispatch_counted(app, rt, runner, shape, session_id, command,
-                                  lambda: session_shell.wrap(held, session, guard=guard, result_key=key),
+                                  lambda: session_shell.wrap(held, session, guard=guard, result_key=key,
+                                                             kill_after_s=kill_after),
                                   agent_call=True, submission=None, guard=guard, result_key=key)
     out, found = await jobmode.finish_hand(app, hand, out)
     if not found:
@@ -2919,7 +2927,8 @@ async def _poll_task(app: AppCtx, task_id: str, wait: float = 0.0) -> ShellOutco
                                      lost_in=still.ceiling_s + warmth._LOST_TASK_GRACE_S
                                      - (time.monotonic() - still.submitted_at))
     return _running_outcome(app, task_id, ceiling_s, client_cancelled=cancelled, reset=reset, block_state=block,
-                            block_left_s=_block_left_s(current) if block == "warm" else None)
+                            block_left_s=_block_left_s(current) if block == "warm" else None,
+                            kills=handle.shape != "login")
 
 
 @mcp.tool()

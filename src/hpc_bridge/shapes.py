@@ -38,3 +38,8 @@ def shape_config(shape: str, **overrides: Any) -> dict[str, Any]:
         raise ValueError(f"unknown shape {shape!r}: expected one of {SHAPES}")
     base.update({k: v for k, v in overrides.items() if v is not None})
     return base
+
+
+def billable(uec: dict[str, Any]) -> bool:
+    """Whether a shape's blocks bill an allocation: every one but the login node's LocalProvider."""
+    return uec.get("provider_type") != "LocalProvider"

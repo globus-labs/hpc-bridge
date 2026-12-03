@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import time
 
+from . import shapes
 from .context import AppCtx, ShapeRuntime
 from .models import ShellOutcome
 
@@ -13,7 +14,7 @@ def node_hours(elapsed_s: float, nodes: int) -> float:
 
 def estimate_spend(elapsed_s: float, nodes: int, charge_factor: float) -> float:
     """The cost of a block held `elapsed_s` seconds: its node-hours × `charge_factor` (HPC_BRIDGE_CHARGE_FACTOR, what
-    one node-hour costs; 0.0 for local dev = free)."""
+    one node-hour costs; 0.0 = free)."""
     return node_hours(elapsed_s, nodes) * charge_factor
 
 
@@ -105,7 +106,7 @@ def _bank_warm_interval(rt: ShapeRuntime, app: AppCtx, *, until: float | None = 
 
 def _billable(rt: ShapeRuntime) -> bool:
     """LocalProvider (login-node) shapes consume no allocation, so they don't bill."""
-    return rt.user_endpoint_config.get("provider_type") != "LocalProvider"
+    return shapes.billable(rt.user_endpoint_config)
 
 def _settle_billing(rt: ShapeRuntime, app: AppCtx, block: str) -> None:
     """Drive the session-spend clock from TRUE worker presence (the canary), not manager

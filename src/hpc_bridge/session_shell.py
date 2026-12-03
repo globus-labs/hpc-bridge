@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+import math
 import re
 import secrets
 import shlex
@@ -23,13 +24,41 @@ _VOLATILE_NAME_GLOBS = "SLURM*|HOSTNAME|PBS_*|PMI_*|OMPI_*|FLUX_*"
 # PBS site starts on a SISTER node (mpiexec / pbsdsh) may not inherit PBS_JOBID: there the expression is empty and a
 # command runs unguarded, as on a block with no job — the canary, which can land on any worker, says the same.
 JOB_ID_EXPR = "${SLURM_JOB_ID:-${PBS_JOBID:-}}"
-# A read that can hang — a scheduler RPC with its server down, `nvidia-smi` on a GPU fallen off the bus — is cut after
-# READ_CAP_S where coreutils `timeout` exists (TERM, then KILL a second later), so its answer is just missing
-# (unknown); elsewhere it runs as before. The canary runs such reads: uncapped, one hung read took the canary's whole
-# walltime, past the client's wait, so every fresh check of a billing block read "allocating" (review 2026-12, #9).
-READ_CAP_S = 2
-CAPPED_SH = ('__hb_capped() { if command -v timeout >/dev/null 2>&1; then timeout -k 1 '
-             f'{READ_CAP_S} "$@"; else "$@"; fi; }}; ')
+# A read that can hang — a scheduler RPC with its server down, `nvidia-smi` on a GPU fallen off the bus — runs through
+# `__hb_capped`, which prints what it wrote and waits for it at most READ_CAP_S (the meter's own bound for one scheduler
+# read): a slow but healthy read still fits; a hung one is cut and its answer is just missing (unknown). Uncapped, one
+# hung read in the canary took its whole walltime, past the client's wait, so every fresh check of a billing block read
+# "allocating" (review 2026-12, #9).
+# - The read writes to a temp file and runs in the background, and the shell only polls it: a reader that outlives its
+#   kill — stuck in the driver (D state), or a child of it outside its process group still holding its output — can
+#   hold neither a pipe nor a wait. Where coreutils `timeout` exists it runs the read (TERM to its process group at the
+#   cap, KILL a second later); either way the read is KILLed and left behind at the cap plus a second.
+# - `__hb_reads_until` (an epoch, when set): no read waits past it. The canary sets it, so all its reads together fit
+#   inside its own walltime (runner.CANARY_READS_S).
+READ_CAP_S = 15
+CAPPED_SH = r"""__hb_capped() {
+  __hb_cap_s=@@CAP@@
+  if [ -n "${__hb_reads_until:-}" ]; then
+    __hb_cap_n=$(( __hb_reads_until - $(date +%s) ))
+    [ "$__hb_cap_n" -lt "$__hb_cap_s" ] && __hb_cap_s=$__hb_cap_n
+  fi
+  [ "$__hb_cap_s" -ge 1 ] || return 0
+  __hb_cap_f=$(mktemp "${TMPDIR:-/tmp}/hpcb-read.XXXXXX" 2>/dev/null) || return 0
+  if command -v timeout >/dev/null 2>&1; then
+    timeout -k 1 "$__hb_cap_s" "$@" > "$__hb_cap_f" 2>/dev/null &
+  else
+    "$@" > "$__hb_cap_f" 2>/dev/null &
+  fi
+  __hb_cap_p=$!
+  __hb_cap_e=$(( $(date +%s) + __hb_cap_s + 1 ))
+  while kill -0 "$__hb_cap_p" 2>/dev/null && [ "$(date +%s)" -lt "$__hb_cap_e" ]; do
+    sleep 0.1 2>/dev/null || sleep 1
+  done
+  kill -0 "$__hb_cap_p" 2>/dev/null && kill -KILL "$__hb_cap_p" 2>/dev/null
+  cat "$__hb_cap_f" 2>/dev/null
+  rm -f "$__hb_cap_f"
+}
+""".replace("@@CAP@@", str(READ_CAP_S))
 # The block's remaining walltime, read from inside it (batch phase 1, spike S8): sets `__hb_rem` to whole seconds, or
 # leaves it empty (unknown). Slurm: SLURM_JOB_END_TIME, exact with no RPC; else `squeue -h -j <job> -o %L` (+1 s: it
 # rounds down). PBS: `qstat -f` stime + Resource_List.walltime (never resources_used.walltime, which lags). The block's
@@ -312,10 +341,13 @@ _RESULT_TEE = ' > >(tee >(tail -c 4096 > @@SD@@/results/@@KEY@@/tail 2>/dev/null
 _RESULT_RC = ("__hb_rcf=@@SD@@/results/@@KEY@@/rc\n"
               "trap 'printf \"%s\\n\" \"$?\" > \"$__hb_rcf\" 2>/dev/null' EXIT\n")
 _RESULT_KEY = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+# Past its ceiling, how long a killed command may still take to end: the KILL that follows an ignored TERM
+# (runner.KILL_GRACE_S) and a little more.
+KILL_MARGIN_S = 10
 
 
 def wrap(command: str, session: Session, *, guard: Guard | None = None, result_key: str | None = None,
-         env_sh: str | None = None) -> str:
+         env_sh: str | None = None, kill_after_s: float | None = None) -> str:
     """Wrap a command so cwd and env persist across calls (invisible to the model).
 
     ``guard``: the scheduler job the command must run in (the confirmed block's) and this dispatch's nonce. On any
@@ -347,6 +379,11 @@ def wrap(command: str, session: Session, *, guard: Guard | None = None, result_k
         tee = _RESULT_TEE.replace("@@KEY@@", result_key)
         rc = _RESULT_RC.replace("@@KEY@@", result_key)
     head = f"mkdir -p {sd}/results/{result_key}\n{rc}" if result_key is not None else ""
+    if result_key is not None and kill_after_s is not None:
+        # a billed shape's ceiling kills the command, and its shell with it, before the EXIT trap can write rc: the
+        # epoch past which it cannot be running any more, so a read after the service's window can end (batch)
+        head += (f"printf '%s\\n' \"$(( $(date +%s) + {math.ceil(kill_after_s) + KILL_MARGIN_S} ))\" "
+                 f">| {sd}/results/{result_key}/until 2>/dev/null\n")
     env = keep = gone = ""
     if env_sh:
         env = _ENV_PRE + env_sh.rstrip("\n") + "\n" + _ENV_POST

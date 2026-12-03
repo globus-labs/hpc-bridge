@@ -5,8 +5,9 @@
 
 ## What it does
 
-- **`SHAPES = ("login", "compute")`** (`shapes.py:13`). The billed shape was renamed `slurm` → `compute` when PBS support landed ([#28](https://github.com/globus-labs/hpc-bridge/issues/28)) — it is scheduler-neutral now.
-- **`shape_config(shape, **overrides)`** (`:16`) → the base dict: `login` → `{provider_type: LocalProvider, max_workers_per_node: 1, compute: False}`; `compute` → `{compute: True}` — it does **not** pin a `provider_type`; the per-scheduler template supplies `SlurmProvider`/`PBSProProvider`. Caller overrides (non-`None`) merge in; an unknown shape raises `ValueError`.
+- **`SHAPES = ("login", "compute")`**. The billed shape was renamed `slurm` → `compute` when PBS support landed ([#28](https://github.com/globus-labs/hpc-bridge/issues/28)) — it is scheduler-neutral now.
+- **`shape_config(shape, **overrides)`** → the base dict: `login` → `{provider_type: LocalProvider, max_workers_per_node: 1, compute: False}`; `compute` → `{compute: True}` — it does **not** pin a `provider_type`; the per-scheduler template supplies `SlurmProvider`/`PBSProProvider`. Caller overrides (non-`None`) merge in; an unknown shape raises `ValueError`.
+- **`billable(uec)`** — whether a shape's blocks bill an allocation: every one but the login node's `LocalProvider`. The [[cost]] spend clock and [[runner]]'s kill at a task's ceiling key on it.
 
 > [!warning] `compute` is a boolean discriminator, on purpose
 > The endpoint manager runs `user_opts` through `_sanitize_user_json`, which `json.dumps`'s every *string* (so `"PBSProProvider"` → `'"PBSProProvider"'`). A template that compared the *string* `provider_type` would silently fail and drop the provider block ([#5](https://github.com/globus-labs/hpc-bridge/issues/5)). Bools pass through untouched, so the template branches on the `compute` bool. See [[Resource shapes & the spend floor]].
