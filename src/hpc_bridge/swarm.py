@@ -200,7 +200,12 @@ def terms_for(app: AppCtx, *, agents: Any, walltime: Any, nodes_per_agent: Any =
                             array=None, depends_on=None)
     except jobs.JobRefusal as exc:
         raise SwarmRefusal("invalid", str(exc)) from None
-    job_cost = spec.per_task                      # one job: its nodes × max(walltime, the queue's minimum) × rate
+    # one job: its nodes × max(walltime, the queue's minimum) × rate. A PBS queue with no charge weights (ALCF's): its
+    # allocations are node-hours, so the terms count node-hours — never its cores' count as a made-up rate (live,
+    # Aurora: 208 "billing units" a node-hour). Slurm's default billing is the job's CPUs: as spec_of has it.
+    node_hours = jobs.scheduler_of(app) == "pbs" and not spec.weighted
+    unit = "node-hours" if node_hours else (app.charge_unit or jobs.UNIT)
+    job_cost = (per_job * max(wall_h, spec.min_charge_h or 0.0)) if node_hours else spec.per_task
     worst = jobs._up(n_jobs * job_cost)
     if cap is None:
         cap_v = worst
@@ -208,11 +213,11 @@ def terms_for(app: AppCtx, *, agents: Any, walltime: Any, nodes_per_agent: Any =
         try:
             cap_v = float(cap)
         except (TypeError, ValueError):
-            raise SwarmRefusal("invalid", f"cap {cap!r} must be a number in {app.charge_unit or jobs.UNIT}") from None
+            raise SwarmRefusal("invalid", f"cap {cap!r} must be a number in {unit}") from None
         if cap_v < job_cost - 1e-9:
             raise SwarmRefusal("invalid", f"cap {cap_v:g} is below one job's worst case ({job_cost:g}): no job could "
                                "ever start under it — raise the cap, or ask for fewer nodes or a shorter walltime")
-    rate = spec.rate / per_job
+    rate = 1.0 if node_hours else spec.rate / per_job
     hours = f"{wall_h:g} h" + (f" (at least the queue's minimum charge of {spec.min_charge_h:g} h)"
                               if spec.min_charge_h and spec.min_charge_h > wall_h else "")
     basis = f"{n_jobs} job(s) × {per_job} node(s) × {rate:g} per node-hour × {hours}"
@@ -221,7 +226,7 @@ def terms_for(app: AppCtx, *, agents: Any, walltime: Any, nodes_per_agent: Any =
                       nodes_per_job=per_job, walltime=wt, queue=spec.partition, account=spec.account,
                       request=_request_line(jobs.scheduler_of(app), per_job, wt, spec.partition, spec.account),
                       hours_per_agent=per_agent * wall_h, deadline_hours=deadline, cap=cap_v,
-                      unit=app.charge_unit or jobs.UNIT, rate=rate, worst_case=worst, basis=basis, binds=BINDS,
+                      unit=unit, rate=rate, worst_case=worst, basis=basis, binds=BINDS,
                       dead_man_minutes=int(dead_man_minutes))
 
 

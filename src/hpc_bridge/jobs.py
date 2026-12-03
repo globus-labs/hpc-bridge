@@ -536,6 +536,7 @@ class Spec:
     min_charge_h: float | None
     shape: PartitionShape | None
     env_rec: dict[str, Any] | None = None   # block environments: the env job.sh activates (envs.record)
+    weighted: bool = True   # the partition's charge weights are known (False: the rate is its cores, Slurm's default)
 
 
 def _array_count(spec: str) -> tuple[int, int | None]:
@@ -660,7 +661,7 @@ def spec_of(app: AppCtx, *, command: Any, session_id: str, account: Any, partiti
                 whole_node=size.whole_node, cores=size.cores, memory_gb=size.memory_gb, gpus=size.gpus,
                 walltime_s=wall, tasks=tasks, throttle=throttle, array=array, depends=depends, rate=rate,
                 per_task=per_task, worst_case=round(tasks * per_task, 9), basis=basis, min_charge_h=min_h,
-                shape=shape)
+                shape=shape, weighted=got is not None)
 
 
 def terms_of(app: AppCtx, spec: Spec, deadline: float, backstop: str | None,
@@ -829,25 +830,33 @@ def _receipts_in(sched: str, text: str) -> list[str]:
     return out
 
 
-async def _submit_script(app: AppCtx, job_id: str, path: str, spec: Spec) -> tuple[str | None, str]:
-    """sbatch / qsub the frozen script. (native id; "" — the scheduler refused it; None — its fate is unknown: no
-    answer, or a 0 exit with no receipt (review A8): the meter finds it by its name)."""
+def submit_cmd(app: AppCtx, job_id: str, path: str, spec: Spec) -> str:
+    """The login-shape command that sbatch's / qsub's the frozen script, its exit code marked."""
     d = batch.quoted_dir(job_dir(app, job_id))
     q = shlex.quote(path)
     if scheduler_of(app) == "pbs":
-        cmd = f"cd {d} && qsub -o {d}/pbs.out -j oe {q} 2>&1; echo \"HPCB_SUBMIT_RC=$?\""
-    else:
-        pattern = "slurm-%A_%a.out" if spec.array else "slurm-%j.out"
-        cmd = f"cd {d} && sbatch --parsable --output={d}/{pattern} {q} 2>&1; echo \"HPCB_SUBMIT_RC=$?\""
-    out = await _login(app, cmd)
-    raw = _text(out)
+        return f"cd {d} && qsub -o {d}/pbs.out -j oe {q} 2>&1; echo \"HPCB_SUBMIT_RC=$?\""
+    pattern = "slurm-%A_%a.out" if spec.array else "slurm-%j.out"
+    return f"cd {d} && sbatch --parsable --output={d}/{pattern} {q} 2>&1; echo \"HPCB_SUBMIT_RC=$?\""
+
+
+def submit_receipt(app: AppCtx, raw: str) -> str | None:
+    """What a submit's output says: its native id; "" — the scheduler refused it; None — its fate is unknown (no
+    answer, or a 0 exit with no receipt: review A8)."""
     rc = re.search(r"HPCB_SUBMIT_RC=(\d+)", raw)
     if rc is None:
-        return None, raw
+        return None
     if rc.group(1) != "0":
-        return "", raw
+        return ""
     got = _receipts_in(scheduler_of(app), raw.split("HPCB_SUBMIT_RC=")[0])
-    return (got[0] if got else None), raw
+    return got[0] if got else None
+
+
+async def _submit_script(app: AppCtx, job_id: str, path: str, spec: Spec) -> tuple[str | None, str]:
+    """sbatch / qsub the frozen script. (native id; "" — the scheduler refused it; None — its fate is unknown: no
+    answer, or a 0 exit with no receipt (review A8): the meter finds it by its name)."""
+    raw = _text(await _login(app, submit_cmd(app, job_id, path, spec)))
+    return submit_receipt(app, raw), raw
 
 
 # ---- finding and opening the envelope --------------------------------------------------------------------------------

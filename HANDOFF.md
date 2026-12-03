@@ -54,6 +54,12 @@ confirmation for the swarm's life; the counterpart's venv is built on the login 
 it. Next: the SHORT live Aurora checks — runbook (prepared, not run) in
 `.claude/worktrees/_live/aurora-swarm/RUNBOOK.md`, with a free venv/PyPI step first and check (g): does the hosted
 exchange accept a token issued to hpc-bridge's client — with the user's plan and cap, then phase 4.
+**Round 4** (Aurora attempt 1's live bug, `tests/test_swarm_phase3_r4.py`): the loop's reconcile settled this
+process's own qsub in flight (lookup before the qsub ran), the swarm closed, the job landed anyway and was said
+"cancelled" with no qdel (the coordinator qdel'd it; nothing charged). Now: the qsub's outcome is its Compute task's
+(its task id on the claim, nothing decided while it runs, no timers), a sweeper qdels by id any `hpcb-swm-*` job of a
+closed/unknown swarm each tick, claims only from evidence, envelopes close with their swarm, and a PBS queue with no
+charge weights is counted in node-hours.
 
 ## Teardown on a load-balanced login pool (2026-12-02, branch `fix/teardown-lb-pin`) — BUILT, hermetic + fake cluster; the live Perlmutter check is next
 

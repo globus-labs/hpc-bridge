@@ -990,7 +990,11 @@ async def test_a_submit_with_no_receipt_finds_its_job_by_its_full_name(tmp_path,
     assert any(f"hpcb-{sid}" in c and "qselect" in c for c in w.login.commands)   # by the FULL name
 
 
-async def test_a_submit_with_no_receipt_whose_lookup_fails_stays_closing(tmp_path, monkeypatch):
+async def test_a_submit_with_no_receipt_whose_lookup_fails_decides_nothing_until_the_lookup_works(tmp_path,
+                                                                                                    monkeypatch):
+    # stage B round 4 (the coordinator's rule: nothing decided without evidence): the claim stays, the loop decides
+    from hpc_bridge import swarm_nodes
+
     g = _fake_globus(monkeypatch)
     w = pbs_world(tmp_path)
     ask = await _ask(w)
@@ -998,8 +1002,12 @@ async def test_a_submit_with_no_receipt_whose_lookup_fails_stays_closing(tmp_pat
     assert _user_confirms(g, sid).ok
     w.sched.knob(no_receipt=True, qselect_fail=True)
     out = await _as(w.app, COORD, "open_swarm", swarm_id=sid)
-    assert out.phase != "open", out
-    assert _ledger().swarm(sid)["state"] == "closing"                         # unknown is not "not found"
+    assert out.job is None and "looked up" in (out.notice or ""), out
+    assert _ledger().swarm(sid)["job_id"] == "submitting"                     # unknown is not "not found"
+    w.sched.knob(qselect_fail=False)
+    await swarm_nodes.tick(w.app)                                              # the lookup works: it decides
+    row = _ledger().swarm(sid)
+    assert row["state"] == "open" and row["job_id"] not in (None, "submitting"), row
     assert len(_qsubs(w)) == 1                                                # never a second submit
 
 
@@ -1053,7 +1061,7 @@ async def test_a_dead_claimants_submit_is_settled_by_the_jobs_full_name(tmp_path
         assert getattr(after, "reason", None) not in ("swarm_open", "swarm_worker"), after
 
 
-async def test_a_dead_claimants_submit_whose_lookup_fails_stays_closing(tmp_path, monkeypatch):
+async def test_a_dead_claimants_submit_whose_lookup_fails_decides_nothing(tmp_path, monkeypatch):
     from hpc_bridge import swarm_nodes
     from tests.swarm_world import new_server
 
@@ -1062,14 +1070,18 @@ async def test_a_dead_claimants_submit_whose_lookup_fails_stays_closing(tmp_path
     ask = await _ask(w)
     sid = ask.swarm.swarm_id
     assert _user_confirms(g, sid).ok
-    _dead_claim(sid)
+    _dead_claim(sid, reached_qsub=True)                                       # its qsub may have gone
     w.sched.knob(qselect_fail=True)
     w2 = new_server(w)
     _clocked(w2, monkeypatch)
     await swarm_nodes.tick(w2.app)
-    assert _ledger().swarm(sid)["state"] == "closing" and _qsubs(w) == []
+    row = _ledger().swarm(sid)                                                # stage B round 4: no evidence, no
+    assert row["job_id"] == "submitting" and _qsubs(w) == [], row             # decision — the claim stays
+    w.sched.knob(qselect_fail=False)
+    await swarm_nodes.tick(w2.app)                                            # the lookup works: none — it never
+    assert _ledger().swarm(sid)["state"] == "closed"                          # reached the scheduler
     after = await _as(w2.app, COORD, "ensure_endpoint_up", shape="compute", confirm_spend=True)
-    assert getattr(after, "reason", None) not in ("swarm_open", "swarm_worker"), after   # closing locks no one out
+    assert getattr(after, "reason", None) not in ("swarm_open", "swarm_worker"), after   # closed locks no one out
 
 
 async def test_jobs_the_user_ran_before_the_open_are_never_counted_against_the_swarm(tmp_path, monkeypatch):

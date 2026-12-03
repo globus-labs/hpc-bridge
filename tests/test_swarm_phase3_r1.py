@@ -160,25 +160,25 @@ async def test_any_failure_while_submitting_closes_the_swarm_and_frees_the_coord
     assert getattr(again, "reason", None) != "swarm_open", again               # the coordinator is not locked out
 
 
-async def test_a_failure_after_the_qsub_finds_the_job_by_its_name_and_ends_it(tmp_path, monkeypatch):
-    from hpc_bridge import jobs
+async def test_a_failure_after_the_qsub_finds_the_job_by_its_name_and_goes_on(tmp_path, monkeypatch):
+    # stage B round 4: a qsub whose answer was lost is decided by its job's full name — found, the swarm goes on
+    from hpc_bridge import swarm_nodes
 
     g = _fake_globus(monkeypatch)
     w = pbs_world(tmp_path)
     sid = (await _ask(w)).swarm.swarm_id
     assert _user_confirms(g, sid).ok
-    real = jobs._submit_script
+    real = swarm_nodes._qsub
 
     async def lost(*a, **kw):
         await real(*a, **kw)                                                   # the qsub went through…
         raise ConnectionError("the answer was lost")                           # …and its answer never came back
 
-    monkeypatch.setattr(jobs, "_submit_script", lost)
+    monkeypatch.setattr(swarm_nodes, "_qsub", lost)
     out = await _as(w.app, COORD, "open_swarm", swarm_id=sid)
-    assert out.phase == "refused" and out.reason == "submit_failed", out
     native = str(swarm_job(w)["id"])
-    assert [c[1].split(".")[0] for c in w.sched.calls("qdel")] == [native]      # found by its full name, ended by id
-    assert _ledger().swarm(sid)["state"] in ("closing", "closed")
+    assert out.phase == "open" and out.job is not None and out.job.native_id.split(".")[0] == native, out
+    assert w.sched.calls("qdel") == [] and _ledger().swarm(sid)["state"] == "open"   # found by its full name
 
 
 # ---- 2. a qdel is sent once there is evidence it ran ------------------------------------------------------------------

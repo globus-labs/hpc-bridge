@@ -704,7 +704,8 @@ _ADDED_COLUMNS = {"batch": [("owner_start", "text"), ("want_at", "real"),
                   "swarm_confirm": [("exchange_token", "text"), ("exchange_expires", "real")],
                   "swarm": [("job_id", "text"), ("envelope_id", "text"), ("mailbox", "text"), ("heartbeat", "real"),
                             ("coordinator_call", "real"), ("started_at", "real"), ("stop", "text default 'none'"),
-                            ("stop_at", "real"), ("stop_step_at", "real")],
+                            ("stop_at", "real"), ("stop_step_at", "real"),
+                            ("submit_task", "text")],   # the qsub's task id while the claim's submit is undecided
                   # the asking server's pid namespace (Linux: /proc/self/ns/pid) — a pid of another namespace sharing
                   # the state dir is never read here as gone (the restart block review's liveness nit) — and its
                   # machine's stable identity (review round 2: never the hostname, which a laptop's network changes)
@@ -1819,6 +1820,7 @@ class Ledger:
             c.execute("update swarm set state = 'closed', closed_at = ?, close_reason = coalesce(close_reason, ?) "
                       "where id = ?", (at, reason, swarm_id))
             c.execute("update swarm_confirm set exchange_token = null where swarm_id = ?", (swarm_id,))
+            self._close_swarm_envelopes(c, swarm_id, at)
         c.execute("update swarm_confirm set id_token = null where swarm_id = ?", (swarm_id,))
         c.execute("update swarm_handle set released_at = ?, released_why = ? where swarm_id = ? and released_at "
                   "is null", (at, "the swarm closed", swarm_id))
@@ -1993,6 +1995,23 @@ class Ledger:
             c.execute("update swarm_handle set released_at = ?, released_why = ? where swarm_id = ? and "
                       "released_at is null", (at, "the swarm closed", swarm_id))
             c.execute("update swarm_node set state = 'ended' where swarm_id = ?", (swarm_id,))
+            self._close_swarm_envelopes(c, swarm_id, at)
+
+    @staticmethod
+    def _close_swarm_envelopes(c: sqlite3.Connection, swarm_id: str, at: float) -> None:
+        """A closed swarm's budget closes with it: every envelope it opened (`approved_by` the swarm), whether its row
+        names it or not (one opened just as another path closed the swarm: live, Aurora, 2026-12-02)."""
+        c.execute("update envelope set state = 'closed', closed_at = ?, close_reason = coalesce(close_reason, ?) "
+                  "where approved_by = ? and state != 'closed'", (at, "its swarm closed", swarm_id))
+
+    def reopen_to_end(self, swarm_id: str) -> None:
+        """A swarm closed while its job reached the scheduler (another path closed it mid-submit): `closing` again,
+        its qdel owed, its envelope open again — so its job is ended by its id, with evidence, and accounted."""
+        with self._tx(immediate=True) as c:
+            c.execute("update swarm set state = 'closing', stop = 'qdel_due', closed_at = null where id = ? and "
+                      "job_id is not null and job_id != 'submitting' and state = 'closed'", (swarm_id,))
+            c.execute("update envelope set state = 'open', closed_at = null where id = (select envelope_id from swarm "
+                      "where id = ? and state = 'closing')", (swarm_id,))
 
     def add_swarm_nodes(self, swarm_id: str, job_id: str, n: int) -> None:
         with self._tx(immediate=True) as c:
