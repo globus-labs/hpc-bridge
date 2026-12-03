@@ -748,9 +748,9 @@ class Ledger:
         kind = fs_type(base)
         if _network(kind):
             raise NetworkFilesystemError(
-                f"hpc-bridge's batch ledger cannot live on {base} ({kind}, a network filesystem: SQLite's WAL needs "
-                "a local disk). Point HPC_BRIDGE_STATE_DIR at a local directory (e.g. /tmp/<you>/hpc-bridge or a "
-                "node-local disk) and start the server again.")
+                f"hpc-bridge's ledger (its batches, jobs and record of billed blocks) cannot live on {base} ({kind}, a "
+                "network filesystem: SQLite's WAL needs a local disk). Point HPC_BRIDGE_STATE_DIR at a local directory "
+                "(e.g. /tmp/<you>/hpc-bridge or a node-local disk) and start the server again.")
         path = base / "ledger.sqlite3"
         if not path.exists():
             fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
