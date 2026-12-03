@@ -10,7 +10,7 @@
 - **Per-facility data** — `MachineProfile` (`:322`): host, `env_setup` (module + venv), `interface`, partition, account, scratch, plus **`scheduler`** (`slurm`/`pbs`), **`cpus_per_node`** (PBS) and **`account_required`** (the entry's flag; `SlurmFacility.account_required` exposes it to the server's account floor, as `MEPFacility` does — False for a bring-your-own facility or a profile built by hand) — supplied by the [[Facility catalog|catalog]] (`profile_from_catalog_entry`, `:349`, which derives `endpoint_name` = `hpc-bridge-<id>` when a seed omits it and resolves `{user}` / `$USER` / `{venv}`), no longer hardcoded per machine.
 - **hpc-bridge's endpoint venv** — `RemoteEndpointCLI.venv` is the `ManagedVenv` parsed from env_setup (None for a hand-written one). `ensure_venv` (`:480`) runs `endpoint_venv.ensure` once per process, from `bootstrap` after the web reuse check and from `provision`; `use_working_venv` (`:503`) serves `teardown`, which never builds and runs the CLI where the endpoint was STARTED: `teardown` passes the endpoint's own worker_init when `adopt_endpoint` read it or `provision` started it, so a reconnect that emptied or rewrote env_setup (live on globus1, 2026-10-13: `command not found`, the manager left running) does not lose the CLI. A hand-written started line, or none, is used as given with no search; hpc-bridge's line activates the first working candidate (its keyed venv, its unkeyed one, the default `$HOME/hpc-bridge/gce-venv`, then any `-endpoint-*`; `_env_prefix` (`:467`)). A search that can't tell, or finds nothing of hpc-bridge's when nothing says the endpoint is ours, falls back to the started line, else env_setup. None of hpc-bridge's runs for a line of hpc-bridge's ⇒ it cancels the blocks and reports that no CLI is left. The choice lasts one teardown: `end_teardown` runs in the teardown's `finally` and at the start of every `ensure_venv`. `profile_from_catalog_entry` (`:349`) resolves `{venv}` to `HPC_BRIDGE_REMOTE_VENV`, else the default `$HOME/hpc-bridge/gce-venv`, left for the login node to expand (`/home/{user}/…` until 2026-10-29: not NERSC's home, the Perlmutter report, item 4), applies the upgrade-on-read (`migrate_env_setup`) and refuses an unsafe `{venv}` for hpc-bridge's line. See [[facility-endpoint_venv]].
 - **Blocks run their manager's venv** — every task's config carries `worker_init`; `adopt_endpoint` (`:1189`, called by `warmth._provision` before the first runner) reads the endpoint's OWN configured one from its published template (`facility.base.endpoint_metadata`, shared with the MEP; `configured_worker_init` (`:1107`) parses our template line's default, encoded once or twice) and `dispatch_uec` (`:1226`) sends it. Unreadable ⇒ the profile's; only a successful read is cached. After a `start` it did itself, `provision` marks the endpoint adopted with the profile's own line and reads nothing (a same-id restart re-registers seconds later, so the web would still serve the old template). `worker_init_note` says when it differs from the facility's env_setup beyond the upgrade-on-read (which includes the default venv as plugins up to 0.1.25 spelled it, `/home/<login user>/hpc-bridge/gce-venv`: `endpoint_venv.spelled_as_default`), with a WARNING when hpc-bridge's line was replaced by an empty or hand-written one on the running endpoint.
-- **gce driver** — `RemoteEndpointCLI` (`:440`): runs `globus-compute-endpoint` over SSH via `_gce` (`:462`); also `login_exec` (`:561`, backs the `login_shell` tool), `seed_storage_db` (`:638`, [[Credential seeding]]), `configure`/`start`/`stop`, `clean_uep_pidfiles` (`:793`, removes stale per-UEP `daemon.pid` files scoped to the endpoint UUID so a rebuilt worker doesn't hit "Another instance is running" → exit 73 — [#37](https://github.com/globus-labs/hpc-bridge/issues/37); `provision` calls it before a restart), `cancel_blocks` (`:816`, scheduler-aware — `scancel`, or `qdel` via `_cancel_blocks_pbs` (`:852`)), and `close` (`:920`, drops the ControlMaster).
+- **gce driver** — `RemoteEndpointCLI` (`:440`): runs `globus-compute-endpoint` over SSH via `_gce` (`:462`); also `login_exec` (`:561`, backs the `login_shell` tool), `seed_storage_db` (`:638`, [[Credential seeding]]), `configure`/`start`/`stop`, `clean_uep_pidfiles` (`:793`, removes stale per-UEP `daemon.pid` files scoped to the endpoint UUID so a rebuilt worker doesn't hit "Another instance is running" → exit 73 — [#37](https://github.com/globus-labs/hpc-bridge/issues/37); `provision` calls it before a restart), `cancel_blocks` (`:816`, scheduler-aware — `scancel`, or `qdel` via `_cancel_blocks_pbs` (`:852`)), and `close` (`:920`, drops the ControlMaster; a teardown calls it only once it finished). `stop`, `delete`, `remove_uep_dirs` and `wipe_storage_db` run only on the endpoint's login node (see *Teardown on a load-balanced login pool* below).
 - **Orchestration** — `SlurmFacility` (`:1139`): `bootstrap` (`:1297`), `provision` (`:1387`), `config_template` (`:1232`, picks `_SLURM_TEMPLATE` (`:959`) / `_PBS_TEMPLATE` (`:1012`) by `profile.scheduler` — [[MEP & templated endpoints]]), `teardown` (`:1444`), `manager_online` (`:1539`, web), `find_online_endpoint` (`:1546`, web reuse).
 
 ## How a stand-up flows
@@ -69,6 +69,40 @@
 > whole node of unknown cores — parsl caps the pool at the CPUs it counts there, and the idle workers' memory is
 > measured and taken off what rows may use. It was the profile's fixed 2 before, and every SSH batch ran one row at a
 > time.
+
+## Teardown on a load-balanced login pool (NERSC Perlmutter, 2026-12-02)
+`perlmutter.nersc.gov` has 15 addresses, and each address is itself load-balanced over the login nodes. hpc-bridge
+bootstrapped over the user's ControlMaster for the alias `perlmutter`, on login node login36, and pinned the address that
+connection reached (`$SSH_CONNECTION`: 128.55.126.1). Later the user opened a master to that address, and it landed on
+another login node. There the teardown's `globus-compute-endpoint stop` read the shared home's `daemon.pid` and failed
+(`NoSuchProcess`: the pid lives on login36), after `remove_uep_dirs` had removed the live endpoint's `uep.*` dirs. An
+address pin (or any pin) is a ROUTE to a node; it does not say which node a connection reaches.
+
+- **The login node, by hostname.** `start` prints `HPCB_NODE=$(uname -n)` in the same connection that starts the
+  manager; the CLI keeps it as `login_node`, the handle and the endpoint record carry it ([[state]] `login_node`), and
+  `binding._slurm_facility` loads it with the record. An adopted manager (already running) keeps the node recorded for
+  the same endpoint; one an older plugin started has none, and nothing below changes for it.
+- **Each state-changing step checks the node in the same command.** `stop`, `delete`, `remove_uep_dirs` and
+  `wipe_storage_db` start with `[ "$(uname -n)" = "<node>" ] || { echo "HPCB_WRONG_NODE=$(uname -n)" >&2; exit 86; }`
+  (`_node_check`; POSIX sh, no `!` for tcsh). On another node the step does nothing and raises `WrongLoginNode`
+  (reached, node). `cancel_blocks` is not checked: the scheduler is the cluster's, and releasing the blocks from any
+  login node is right. Nor are the bring-up's writes (`clean_uep_pidfiles`, the config, the token store's seed): they
+  come before a start, on the node the start then records.
+- **Riding a master that lands there.** Before the teardown's gate, `ride_master_on_node` asks each ControlMaster that
+  is ALREADY open — the pinned route's, then the alias's — which node it reaches (`node_over_master`: `ssh -O check`, then
+  `uname -n` over it; never a new login) and rides the first on the endpoint's node. Live, the user's alias master was
+  on login36. A pinned route whose master reached another node names no node: its pin is dropped (`_drop_pin`; the
+  record and its `login_node` are kept).
+- **On the wrong node, the teardown does nothing and says so.** `_teardown` returns `wrong_node` with an error naming
+  both nodes and how the user opens hpc-bridge's connection so that it lands on the right one (`preauth_command('uname
+  -n')`: over the master already open, else a new one left open; `ssh -O exit …` to try again). A pinned route is
+  dropped and the alias used from there. The tool answers `up` + TEARDOWN FAILED ([[server]]).
+- **The ssh master is closed only after a teardown that finished** (the tool's `down`: stopped, or a delete with the
+  stop unconfirmed). After a failure the retry rides it; on Perlmutter a closed master needed a fresh MFA login.
+
+Tests: `tests/test_teardown_wrong_login_node.py` (a hermetic two-node pool on one shared home: each ssh runs as a local
+shell on the node its connection lands on). Live tier: the scripted cell `lb_login_teardown` (fake `site` under the
+`vip` topology, whose haproxy balances per connection).
 
 ## A pid file a killed manager left (2026-10-30, the returning-user cells)
 A manager killed hard (an OOM kill, a crash) leaves `~/.globus_compute/<name>/daemon.pid` on the shared home.

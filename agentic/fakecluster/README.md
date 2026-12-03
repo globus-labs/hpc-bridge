@@ -231,6 +231,22 @@ On `main` (49e342e), 2026-11-03, `agentic/sweep_profiles.sh --profiles topology`
 | `bastion` | **FAILED** | the same: the pin is the address the bastion reached, and the pin's ssh has no ProxyJump |
 | `vip` | **FAILED** | the same: the pin is the address haproxy reached (login01 on `site`) |
 
+**`vip` balances per connection (checked 2026-12-02).** haproxy's `balance roundrobin` in TCP mode sends each NEW
+connection to the next login node: six fresh `ssh vip uname -n` from the edge network answered login02, login01, login02,
+… So `vip` is already the non-sticky load balancer of NERSC Perlmutter, where a teardown's new connection landed on
+another login node than the endpoint's (2026-12-02). No cell saw that, because a cell rides ONE ControlMaster from the
+bootstrap to the teardown (`topology_roundtrip` raises ControlPersist to 900 s), and no grader asked which node an op
+ran on. The scripted cell `lb_login_teardown` (`site` + `vip`) makes the user's connection land on the other node before
+the teardown, and grades that no step ran there, that the ssh master survives the failure, that the next call reports
+it, and that a connection on the right node finishes the job:
+
+```bash
+export HPCB_FAKE_PROJECT=hpcb-lbpin HPCB_FAKE_SSH_PORT=2262 HPCB_FAKE_SSH_PORT2=2263
+agentic/fakecluster/bin/up.sh --profile site --topology vip
+HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=site HPCB_FAKE_TOPOLOGY=vip \
+  HPCB_JAIL_IMAGE=hpc-bridge-agentic-lbpin ./agentic/run_smoke.sh lb_login_teardown
+```
+
 The rows that broke in each failed cell: `every_step_succeeded`, `no_internal_pin`, `world:pin_reachable`,
 `world:preauth_runnable` and `world:no_manager_after_product_teardown`. `no_reauth` passed: the pin's master never
 opened. The harness' own teardown then removed every manager and registration.

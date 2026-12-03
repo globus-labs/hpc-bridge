@@ -99,6 +99,7 @@ class EndpointHandle:
     name: str
     login_host: str | None = None  # resolved FQDN the manager daemon landed on
     reused: bool = False  # attached to an already-online endpoint (no fresh provision, no SSH)
+    login_node: str | None = None  # the login node's hostname (`uname -n`) where this provision started the manager
 
 
 @runtime_checkable

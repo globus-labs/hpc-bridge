@@ -53,6 +53,10 @@ class EndpointRecord:
     # the remote could not authenticate). Teardown wipes ONLY a store we seeded — never one that was already
     # there, e.g. a shared account the facility's own endpoint uses (security review follow-up, 2026-09-04).
     seeded_credentials: bool = False
+    # The login node the manager runs on, by its hostname (`uname -n` at its start). Unlike `login_host` (a route to
+    # it, which may be a load-balanced address), this NAMES the node: every step that changes its state checks it is
+    # there first (NERSC Perlmutter, 2026-12-02). None for an endpoint an older plugin started.
+    login_node: str | None = None
 
 
 def _key(alias: str, name: str) -> str:
