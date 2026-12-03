@@ -21,7 +21,7 @@ import tempfile
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 
 if sys.platform == "win32":
@@ -197,6 +197,16 @@ class LoginNodeStore(_JsonStore):
 
     def remove(self, *, alias: str, name: str) -> None:
         self._change(_key(alias, name), None)
+
+    def drop_pin(self, *, alias: str, name: str) -> bool:
+        """Clear the record's login-node pin (`login_host`), keeping the record: it also says who placed the remote
+        token store (`seeded_credentials`, which teardown wipes) and which login node the manager runs on. True when a
+        pin was cleared."""
+        rec = self.get(alias=alias, name=name)
+        if rec is None or rec.login_host is None:
+            return False
+        self.put(replace(rec, login_host=None))
+        return True
 
     def all(self) -> list[EndpointRecord]:
         return [EndpointRecord(**row) for row in self._load().values()]

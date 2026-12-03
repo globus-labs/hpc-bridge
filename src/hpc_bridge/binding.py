@@ -81,8 +81,6 @@ def _ssh_config_user(host: str) -> str:
 def _slurm_facility(profile, *, alias: str, user: str, auth_method: str = "ssh-key") -> Facility:
     """Wire a Slurm `MachineProfile` into a `SlurmFacility` over SSH — shared by the catalog
     and the hardcoded-Anvil paths."""
-    from dataclasses import replace
-
     from .facility.remote import RemoteEndpointCLI, SlurmFacility, SshTarget, _alias_answers, _routable_pin, _ssh_route
     from .state import LoginNodeStore
 
@@ -118,7 +116,7 @@ def _slurm_facility(profile, *, alias: str, user: str, auth_method: str = "ssh-k
         else:
             # Unusable from here while the alias's own host answers (or sits behind a proxy no probe reaches past): the
             # pin is forgotten — the record kept, as it also says who placed the remote token store.
-            store.put(replace(rec, login_host=None))
+            store.drop_pin(alias=alias, name=profile.endpoint_name)
     return SlurmFacility(profile, cli, store=store, alias=alias, auth_method=auth_method)
 
 def _unsupported_entry_reason(entry) -> str | None:

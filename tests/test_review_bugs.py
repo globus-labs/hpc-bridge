@@ -379,7 +379,8 @@ async def test_unreachable_pinned_login_node_drops_the_pin(monkeypatch, tmp_path
     answering.add("anvil.example.edu")   # the facility's host answers: the PIN is dead
     res = await _connect_facility(app, "anvil")
     assert res.phase == "failed" and res.notice.startswith("CANNOT REACH") and "pin was dropped" in res.notice
-    assert store.get(alias="anvil", name="hpc-bridge-anvil") is None
+    rec = store.get(alias="anvil", name="hpc-bridge-anvil")
+    assert rec is not None and rec.login_host is None   # the pin goes; the record (who placed the token store) stays
     # a REFUSED login keeps the pin: the host is fine, the access is not
     store.put(EndpointRecord(endpoint_id="e1", login_host="login03.example.edu", alias="anvil", user="u",
                              key_path="/k", name="hpc-bridge-anvil", provisioned_at="2026-09-03T00:00:00Z"))

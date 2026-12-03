@@ -303,7 +303,7 @@ def _drop_dead_pin(fac) -> bool:
     """A login-node PIN (endpoints.json) that no longer answers is dropped, so the next connect goes
     back to the facility's canonical host — pins used to be permanent (vault audit 2026-09-03). Only
     an UNREACHABLE host qualifies: a refused login keeps the pin (the host is fine; the access isn't).
-    Only the pin goes (`SlurmFacility._drop_pin`): the endpoint record stays, since it also says which token store
+    Only the pin goes (`LoginNodeStore.drop_pin`): the endpoint record stays, since it also says which token store
     hpc-bridge placed (`seeded_credentials`, which teardown wipes) and which login node the manager runs on.
     True when a pin was in use and got dropped.
 
@@ -322,7 +322,10 @@ def _drop_dead_pin(fac) -> bool:
         # not a dead pin. Dropping it would send teardown/login_shell to the round-robin alias later
         # and orphan the endpoint the pin protects (review 2). Keep the pin.
         return False
-    return bool(fac._drop_pin())
+    try:
+        return store.drop_pin(alias=alias, name=name)
+    except Exception:  # noqa: BLE001 - best-effort hygiene; the structured failure is what matters
+        return False
 
 def _discovered_partition(app: AppCtx, facility: str, entry: CatalogEntry) -> bool:
     """A facility you bring yourself whose partition is the one the login-node probe proposed for it this session

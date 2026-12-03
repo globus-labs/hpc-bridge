@@ -2089,19 +2089,15 @@ class SlurmFacility:
         self._drop_pin()
         return dead
 
-    def _drop_pin(self) -> bool:
-        """The dead node's pin cleared from the endpoint record — the record itself kept: it also says who placed the
-        remote token store (`seeded_credentials`), which teardown needs, and the login node (review round 1: the whole
-        record went). True when a pin was cleared."""
+    def _drop_pin(self) -> None:
+        """The dead node's pin cleared from the endpoint record — the record itself kept (`LoginNodeStore.drop_pin`): it
+        also says who placed the remote token store (`seeded_credentials`), which teardown needs (review round 1: the
+        whole record went)."""
         if self.store is not None and self.alias:
             try:
-                rec = self.store.get(alias=self.alias, name=self.profile.endpoint_name)
-                if rec is not None and rec.login_host is not None:
-                    self.store.put(replace(rec, login_host=None))
-                    return True
-            except Exception:  # noqa: BLE001 - best-effort hygiene: the structured failure is what matters
+                self.store.drop_pin(alias=self.alias, name=self.profile.endpoint_name)
+            except Exception:  # noqa: BLE001 - best-effort hygiene, as connect._drop_dead_pin
                 pass
-        return False
 
     async def _restart_past_a_dead_pin(self, hpc: Profile, endpoint_id: str, dead: str, what: str,
                                        wanted: Callable[[], bool] | None = None) -> tuple[str, str]:
