@@ -32,7 +32,13 @@ started over and answered with an unrelated ssh denial (F-P4). Now:
   the alias's: live, the user's alias master was on login36); a pin seen reaching another node is dropped;
 - the ssh master is closed only after a teardown that finished (`down`);
 - a failure no call has seen yet is the next teardown_endpoint's answer, once (a code request still never replays).
-Endpoints started before this have no recorded node: their teardown checks nothing, as before. Tests:
+Round 2 (review of 02799b9): a stop that failed with the manager still running removes nothing after it (the guard
+for endpoints started before this, which have no recorded node — the answer says so); the wrong-node answer still
+cancels the blocks and says a new login may take several tries; delete/rm proceed from any node once the manager's
+`daemon.pid` is gone (gce's own stop removes it); a ridden alias master serves that teardown only (a pin not seen
+elsewhere comes back); the `down` notice names the connection it closed. Follow-ups, not done: hopping between login
+nodes by a site's own per-node names (site-specific); endpoint_venv's build cleanup (`pgrep`/`kill`, then `rm -rf "$b"`)
+can remove a build dir another node of a load-balanced pool is still building. Tests:
 `tests/test_teardown_wrong_login_node.py`; scripted cell `lb_login_teardown` (fake `site` + `vip`: haproxy already
 balances per connection — the cells never saw it because one ControlMaster carried every op). Out of scope, open: F-P2
 (Perlmutter's charge factor) and F-P5 (`gce delete` asked for a Globus authorization code). Vault: `Modules/facility-

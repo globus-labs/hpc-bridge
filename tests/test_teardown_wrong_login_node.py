@@ -45,7 +45,9 @@ NAME = "hpc-bridge-perlmutter"
 EID = "0b0c2f6e-1d2a-4c55-9a77-7e8b1c2d3e4f"
 
 FAKE_UNAME = '#!/bin/sh\n[ "$1" = -n ] && { echo "$FAKE_NODE"; exit 0; }\necho Linux\n'
-# globus-compute-endpoint as it behaved live: the pid file is on the SHARED home, the process on ONE node
+FAKE_RM = '#!/bin/sh\necho "$FAKE_NODE rm $*" >> "$FAKE_LOG"\nexec /bin/rm "$@"\n'   # every rm, and the node it ran on
+# globus-compute-endpoint as it behaved live: the pid file is on the SHARED home, the process on ONE node. Its `stop`
+# with no pid file is gce 4.18's own: "Endpoint not active.", exit 0 (Endpoint.stop_endpoint).
 FAKE_GCE = r'''#!/bin/sh
 echo "$FAKE_NODE $*" >> "$FAKE_LOG"
 cmd="$1"; shift
@@ -54,6 +56,7 @@ running_here() { [ -f "$d/$1/daemon.pid" ] && grep -qx "$(cat "$d/$1/daemon.pid"
 case "$cmd" in
   stop)
     name="$1"; pid="$(cat "$d/$name/daemon.pid" 2>/dev/null)"
+    [ -e "$d/$name/daemon.pid" ] || { echo "Endpoint not active."; exit 0; }
     if running_here "$name"; then
       grep -vx "$pid" "$FAKE_PROCS/$FAKE_NODE" > "$FAKE_PROCS/.t" || true; mv "$FAKE_PROCS/.t" "$FAKE_PROCS/$FAKE_NODE"
       rm -f "$d/$name/daemon.pid"; echo "stopped"; exit 0
@@ -73,7 +76,7 @@ class Pool:
     """Two login nodes behind one load-balanced name, one shared home. `masters`: the ControlMasters open, keyed as
     ssh keys them (%C: the HostName a target connects to — the alias, or a pin's override) -> the node each reached."""
 
-    def __init__(self, tmp_path: Path, *, mfa: bool) -> None:
+    def __init__(self, tmp_path: Path, *, mfa: bool, lands: tuple[str, ...] = (OTHER, NODE)) -> None:
         self.mfa = mfa
         self.home = tmp_path / "home"
         self.bin = tmp_path / "bin"
@@ -81,7 +84,7 @@ class Pool:
         self.log = tmp_path / "gce.log"
         for d in (self.home, self.bin, self.procs):
             d.mkdir()
-        for name, text in (("uname", FAKE_UNAME), ("globus-compute-endpoint", FAKE_GCE)):
+        for name, text in (("uname", FAKE_UNAME), ("globus-compute-endpoint", FAKE_GCE), ("rm", FAKE_RM)):
             p = self.bin / name
             p.write_text(text)
             p.chmod(p.stat().st_mode | stat.S_IXUSR)
@@ -95,7 +98,7 @@ class Pool:
         (gc / f"uep.{EID}.0f00").mkdir()
         (gc / "storage.db").write_text("tokens")
         self.masters: dict[str, str] = {}
-        self.next_node = [OTHER, NODE]   # a NEW connection lands on whichever the balancer picks next
+        self.next_node = list(lands)   # a NEW connection lands on whichever the balancer picks next
         self.sent: list[tuple[str, str]] = []   # (node, remote command) for every ssh that ran
 
     @staticmethod
@@ -127,7 +130,7 @@ class Pool:
                                     env=env, timeout=60, check=False)
         return p.returncode, p.stdout, p.stderr
 
-    # what the world looks like afterwards
+    # what the world looks like afterwards: every globus-compute-endpoint and rm that RAN, by node
     def gce_ran_on(self, node: str) -> list[str]:
         return [ln.split(" ", 1)[1] for ln in self.log.read_text().splitlines() if ln.split(" ", 1)[0] == node]
 
@@ -148,6 +151,7 @@ class _Cli(RemoteEndpointCLI):
         super().__init__(target, "true")
         self.pool = pool
         self.closed: list[str] = []
+        self.cancelled: list[str] = []
 
     async def use_working_venv(self, started=None):
         return True, ""
@@ -157,7 +161,8 @@ class _Cli(RemoteEndpointCLI):
         return "running" if (d / "daemon.pid").exists() else "configured" if d.exists() else None
 
     async def cancel_blocks(self, endpoint_id, scheduler="slurm"):
-        return []
+        self.cancelled.append(endpoint_id)
+        return ["4711"]   # the scheduler is the cluster's: from any login node
 
     async def close(self):
         self.closed.append(self.target.host)
@@ -172,9 +177,12 @@ def _profile() -> MachineProfile:
                           partition="regular", account="m5074", worker_init="true")
 
 
-def _world(tmp_path, monkeypatch, *, mfa: bool = True, masters: dict[str, str]) -> tuple[Pool, SlurmFacility]:
-    """Perlmutter after the bootstrap: the manager on login36, the pin an address, `masters` open."""
-    pool = Pool(tmp_path, mfa=mfa)
+def _world(tmp_path, monkeypatch, *, mfa: bool = True, masters: dict[str, str], node: str | None = NODE,
+           multiplex: bool = True, lands: tuple[str, ...] = (OTHER, NODE)) -> tuple[Pool, SlurmFacility]:
+    """Perlmutter after the bootstrap: the manager on login36, the pin an address, `masters` open. `node`: the login
+    node recorded for the endpoint (None: started before hpc-bridge recorded one). `multiplex` False: no ControlMaster,
+    so every ssh is a new connection, landing in `lands` order."""
+    pool = Pool(tmp_path, mfa=mfa, lands=lands)
     pool.masters.update(masters)
     monkeypatch.setattr(remote, "ssh_exec", pool.ssh_exec)
     monkeypatch.setattr(connect, "_master_alive", lambda t: pool.key(t) in pool.masters)
@@ -183,9 +191,9 @@ def _world(tmp_path, monkeypatch, *, mfa: bool = True, masters: dict[str, str]) 
         return None
 
     monkeypatch.setattr(remote, "_sleep", _no_wait)
-    cli = _Cli(pool, SshTarget(ALIAS, "gusellm", control_dir=str(tmp_path / "cm")))
+    cli = _Cli(pool, SshTarget(ALIAS, "gusellm", control_dir=str(tmp_path / "cm") if multiplex else None))
     cli.rebind(PIN, remote.SshRoute(hostname="perlmutter.nersc.gov"))   # the pin, as provision set it
-    cli.login_node = NODE            # the node the bootstrap's start reported (binding loads it from the record)
+    cli.login_node = node            # the node the bootstrap's start reported (binding loads it from the record)
     store = LoginNodeStore(tmp_path / "endpoints.json")
     store.put(EndpointRecord(endpoint_id=EID, login_host=PIN, alias=ALIAS, user="gusellm", key_path=None, name=NAME,
                              provisioned_at="2026-12-02T00:00:00+00:00", seeded_credentials=True))
@@ -359,3 +367,103 @@ async def test_a_failure_that_finished_with_no_call_waiting_is_the_next_calls_an
     monkeypatch.delenv("HPC_BRIDGE_TEARDOWN_WAIT_S")
     third = await server._teardown_endpoint(app)
     assert runs == [EID, EID] and third.status == "up"
+
+
+# ---- round 2 (the adversarial review of 02799b9) ----------------------------------------------------------------------
+
+async def test_with_no_node_recorded_a_stop_that_failed_removes_nothing_and_says_why(tmp_path, monkeypatch):
+    # an endpoint started before hpc-bridge recorded its node: nothing can check where the ssh landed. The stop failed
+    # there (NoSuchProcess) and `list` still says running: nothing after it may run, or the notice would lie
+    pool, fac = _world(tmp_path, monkeypatch, masters={PIN: OTHER}, node=None)
+    res = await server._teardown_endpoint(_app(fac, monkeypatch))
+    assert pool.manager_runs() and all(pool.left().values()), f"removed from under the live manager: {pool.left()}"
+    assert [c.split()[0] for c in pool.gce_ran_on(OTHER)] == ["stop"], pool.gce_ran_on(OTHER)
+    assert res.status == "up" and res.notice.startswith("TEARDOWN FAILED — nothing was removed"), res.notice
+    assert "no login node is recorded" in res.notice, res.notice
+
+
+async def test_a_teardown_that_reached_another_node_still_cancels_the_blocks_and_says_so(tmp_path, monkeypatch):
+    pool, fac = _world(tmp_path, monkeypatch, masters={PIN: OTHER})
+    res = await server._teardown_endpoint(_app(fac, monkeypatch))
+    assert fac.cli.cancelled == [EID], "the scheduler cancel (cluster-wide) was skipped"
+    assert "4711" in res.notice and pool.manager_runs(), res.notice
+
+
+async def test_the_way_to_the_right_node_says_it_may_take_several_logins(tmp_path, monkeypatch):
+    _pool, fac = _world(tmp_path, monkeypatch, masters={PIN: OTHER})
+    res = await server._teardown_endpoint(_app(fac, monkeypatch))
+    assert "may take several tries" in res.notice, res.notice
+
+
+async def test_a_manager_stopped_by_hand_is_torn_down_from_any_login_node(tmp_path, monkeypatch):
+    # the user stopped it on login36 themselves (gce 4.18's stop removes daemon.pid); the teardown lands on login12
+    pool, fac = _world(tmp_path, monkeypatch, masters={PIN: OTHER})
+    (pool.home / ".globus_compute" / NAME / "daemon.pid").unlink()
+    (pool.procs / NODE).write_text("")
+    res = await server._teardown_endpoint(_app(fac, monkeypatch))
+    assert res.status == "down" and not any(pool.left().values()), (res.notice, pool.left())
+
+
+async def test_riding_the_alias_master_keeps_the_pin_for_the_rest_of_the_session(tmp_path, monkeypatch):
+    # a per-node pin (Midway's kind) with no master open; the alias master reaches the node: it is ridden for THIS
+    # teardown only. The pin was never seen elsewhere, so the next retry or repair goes to the pinned node again
+    pool, fac = _world(tmp_path, monkeypatch, masters={ALIAS: NODE})
+    (pool.procs / NODE).write_text("")   # the stop fails there: the teardown ends `up`, with the session going on
+    await server._teardown_endpoint(_app(fac, monkeypatch))
+    assert fac.cli.target.host == PIN and fac.cli.target.ssh_alias == ALIAS, fac.cli.target
+    assert fac.store.get(alias=ALIAS, name=NAME).login_host == PIN
+
+
+async def test_after_down_the_notice_names_only_the_connection_it_closed(tmp_path, monkeypatch):
+    # the user's master to the pin (on login12) is still open: "nothing of this session stays open" would be false
+    pool, fac = _world(tmp_path, monkeypatch, masters={ALIAS: NODE, PIN: OTHER})
+    res = await server._teardown_endpoint(_app(fac, monkeypatch))
+    assert res.status == "down" and PIN in pool.masters
+    assert "nothing of this session stays open" not in res.notice, res.notice
+    assert f"SSH connection to the login node was closed too ({ALIAS}" in res.notice, res.notice
+
+
+async def test_node_over_master_never_logs_in_without_an_open_master(tmp_path, monkeypatch):
+    # the real method, a fake `ssh` on PATH: with no master (`ssh -O check` 255) nothing else is sent
+    log = tmp_path / "ssh.log"
+    fake = tmp_path / "bin" / "ssh"
+    fake.parent.mkdir()
+    fake.write_text('#!/bin/sh\necho "$*" >> "$SSH_LOG"\ncase " $* " in *" -O check "*) exit "$CHECK_RC" ;; esac\n'
+                    'echo login36\n')
+    fake.chmod(fake.stat().st_mode | stat.S_IXUSR)
+    monkeypatch.setenv("PATH", f"{fake.parent}{os.pathsep}{os.environ.get('PATH', '')}")
+    monkeypatch.setenv("SSH_LOG", str(log))
+    cli = RemoteEndpointCLI(SshTarget(ALIAS, "gusellm", control_dir=str(tmp_path / "cm")), "true")
+    monkeypatch.setenv("CHECK_RC", "255")
+    assert await cli.node_over_master(cli.target) is None
+    assert [ln for ln in log.read_text().splitlines()] == [ln for ln in log.read_text().splitlines() if "-O check" in ln]
+    assert len(log.read_text().splitlines()) == 1
+    monkeypatch.setenv("CHECK_RC", "0")
+    assert await cli.node_over_master(cli.target) == "login36"
+    assert any("uname -n" in ln and "-O check" not in ln for ln in log.read_text().splitlines())
+
+
+async def test_on_a_pool_with_no_master_each_step_checks_in_the_same_command(tmp_path, monkeypatch):
+    # every ssh is a new connection, landing login36 then login12: a check sent as its own ssh would pass on login36
+    # and let the step itself run on login12. Nothing may run on login12.
+    for step in ("stop", "delete", "remove_uep_dirs", "wipe_storage_db"):
+        (tmp_path / step).mkdir()
+        pool, fac = _world(tmp_path / step, monkeypatch, mfa=False, masters={}, multiplex=False, lands=(NODE, OTHER))
+        try:
+            if step == "stop":
+                await fac.cli.stop(NAME)
+            elif step == "delete":
+                await fac.cli.delete(NAME)
+            elif step == "remove_uep_dirs":
+                await fac.cli.remove_uep_dirs(EID)
+            else:
+                await fac.cli.wipe_storage_db()
+        except remote.WrongLoginNode:   # a refusal on login12 is fine; what ran there is checked
+            pass
+        assert pool.gce_ran_on(OTHER) == [], (step, pool.gce_ran_on(OTHER))
+
+
+def test_a_node_name_that_is_not_a_hostname_is_never_put_in_a_command():
+    cli = RemoteEndpointCLI(SshTarget(ALIAS, "gusellm"), "true")
+    cli.login_node = "login36\n"
+    assert cli._node_check() == ""

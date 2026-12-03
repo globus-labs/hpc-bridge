@@ -2338,8 +2338,12 @@ async def _finish_teardown(app: AppCtx, eid: str, *, fac=None) -> EndpointStatus
                            + (f" — {report.get('delete_error')}" if report.get("delete_error") else ""))
                 creds = ("the Globus token copy hpc-bridge placed on the login node removed"
                          if report.get("credentials_wiped") else "no token store of ours was removed")
-                ssh = ("; the shared SSH connection to the login node was closed too — nothing of this session "
-                       "stays open on the user's machine" if report.get("ssh_closed") else "")
+                # the connection it closed, by name: another one (a master to a pin that reached another node, the
+                # user's own) may still be open
+                to = f"{report.get('ssh_closed_to')}, the one the teardown used; any other stays as it was" \
+                    if report.get("ssh_closed_to") else "the one the teardown used"
+                ssh = (f"; the shared SSH connection to the login node was closed too ({to})"
+                       if report.get("ssh_closed") else "")
                 notice = f"endpoint fully torn down ({released}; {deleted}; {creds}{ssh})"
     async with app.lock:  # clear everything so a stray run_shell can't silently revive a stale endpoint
         # — unless a connect meanwhile bound a NEW endpoint: that state is its, not this teardown's to clear

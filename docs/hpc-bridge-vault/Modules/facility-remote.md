@@ -83,20 +83,33 @@ address pin (or any pin) is a ROUTE to a node; it does not say which node a conn
   `binding._slurm_facility` loads it with the record. An adopted manager (already running) keeps the node recorded for
   the same endpoint; one an older plugin started has none, and nothing below changes for it.
 - **Each state-changing step checks the node in the same command.** `stop`, `delete`, `remove_uep_dirs` and
-  `wipe_storage_db` start with `[ "$(uname -n)" = "<node>" ] || { echo "HPCB_WRONG_NODE=$(uname -n)" >&2; exit 86; }`
-  (`_node_check`; POSIX sh, no `!` for tcsh). On another node the step does nothing and raises `WrongLoginNode`
-  (reached, node). `cancel_blocks` is not checked: the scheduler is the cluster's, and releasing the blocks from any
-  login node is right. Nor are the bring-up's writes (`clean_uep_pidfiles`, the config, the token store's seed): they
-  come before a start, on the node the start then records.
+  `wipe_storage_db` start with `[ "$(uname -n)" = "<node>" ] || [ ! -e "<dir>/<name>/daemon.pid" ] || { echo
+  "HPCB_WRONG_NODE=$(uname -n)" >&2; exit 86; }` (`_node_check`; POSIX sh, no `!` for tcsh). So a step runs on the
+  endpoint's node, or on ANY node once its manager is known stopped: its `daemon.pid` gone from the shared home.
+  globus-compute's own stop removes that file (gce 4.18 `Endpoint.stop_endpoint` unlinks it if the daemon did not), and
+  a running manager always has one; a stale one (a crash) still refuses. Never `list` or psutil from another node:
+  there a live manager reads as not running. Elsewhere the step does nothing and raises `WrongLoginNode` (reached,
+  node). `cancel_blocks` is not checked: the scheduler is the cluster's, and the teardown runs it even when the stop was
+  refused on another node. Nor are the bring-up's writes (`clean_uep_pidfiles`, the config, the token store's seed):
+  they come before a start, on the node the start then records.
+- **A stop that failed removes nothing after it.** When `stop` failed and `list` still says running (`stopped` False),
+  `delete`, `remove_uep_dirs` and the token wipe are skipped, whatever node the ssh reached — the guard for an endpoint
+  with no login node recorded (one started before this), whose answer says so. An unconfirmed stop (`stopped` None, a
+  slow filesystem's timeout) goes on as before.
 - **Riding a master that lands there.** Before the teardown's gate, `ride_master_on_node` asks each ControlMaster that
   is ALREADY open — the pinned route's, then the alias's — which node it reaches (`node_over_master`: `ssh -O check`, then
   `uname -n` over it; never a new login) and rides the first on the endpoint's node. Live, the user's alias master was
   on login36. A pinned route whose master reached another node names no node: its pin is dropped (`_drop_pin`; the
-  record and its `login_node` are kept).
-- **On the wrong node, the teardown does nothing and says so.** `_teardown` returns `wrong_node` with an error naming
-  both nodes and how the user opens hpc-bridge's connection so that it lands on the right one (`preauth_command('uname
-  -n')`: over the master already open, else a new one left open; `ssh -O exit …` to try again). A pinned route is
-  dropped and the alias used from there. The tool answers `up` + TEARDOWN FAILED ([[server]]).
+  record and its `login_node` are kept). A pin that was not seen elsewhere is put back when the teardown ends
+  (`_ridden_from`), so a per-node pin (Midway's kind) still serves the session's retries and repairs.
+- **On the wrong node, the teardown does nothing but cancel the blocks, and says so.** `_teardown` cancels the
+  endpoint's scheduler blocks (cluster-wide), then returns `wrong_node` with an error naming both nodes, the blocks
+  cancelled, and how the user opens hpc-bridge's connection so that it lands on the right one (`preauth_command('uname
+  -n')`: over the master already open, else a new one left open; `ssh -O exit …` to try again) — each new login lands
+  on one of the pool's nodes, so it may take several tries. A pinned route is dropped and the alias used from there.
+  The tool answers `up` + TEARDOWN FAILED ([[server]]).
+- **After `down` the notice names the connection it closed** (`ssh_closed_to`): another may still be open (a master to
+  a pin that reached another node, the user's own).
 - **The ssh master is closed only after a teardown that finished** (the tool's `down`: stopped, or a delete with the
   stop unconfirmed). After a failure the retry rides it; on Perlmutter a closed master needed a fresh MFA login.
 

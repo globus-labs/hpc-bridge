@@ -589,7 +589,7 @@ _sleep = asyncio.sleep  # indirection so tests can run the poll loop without wai
 # same command and, on another node, does nothing, prints the node it reached and exits 86 (NERSC Perlmutter,
 # 2026-12-02: each of perlmutter.nersc.gov's addresses is load-balanced over the login nodes, so a connection to the
 # address the bootstrap reached landed on another node, where `stop` failed and the live endpoint's dirs were removed).
-_NODE_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,252}$")
+_NODE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,252}")
 _WRONG_NODE = "HPCB_WRONG_NODE="
 _WRONG_NODE_RC = 86
 
@@ -710,28 +710,34 @@ class RemoteEndpointCLI:
         # endpoint record. None = not known (an endpoint an older plugin started): the steps then check nothing.
         self.login_node: str | None = None
 
-    async def _gce(self, *args: str, timeout: float = 120.0, on_node: bool = False) -> tuple[int, str, str]:
-        """`globus-compute-endpoint <args>` over ssh. `on_node`: a step that changes the login node's state — it runs
-        only on the endpoint's login node (`_node_check`, raised as WrongLoginNode)."""
-        inner = (f"{self._node_check() if on_node else ''}export COLUMNS={_GCE_COLUMNS}; {self._env_prefix()}"
+    async def _gce(self, *args: str, timeout: float = 120.0, on_node: str | None = None) -> tuple[int, str, str]:
+        """`globus-compute-endpoint <args>` over ssh. `on_node`: the endpoint's name, for a step that changes the login
+        node's state — it runs only where `_node_check` lets it (raised as WrongLoginNode elsewhere)."""
+        inner = (f"{self._node_check(on_node) if on_node else ''}export COLUMNS={_GCE_COLUMNS}; {self._env_prefix()}"
                  "globus-compute-endpoint " + " ".join(shlex.quote(a) for a in args))
         rc, out, err = await ssh_exec(self.target, f"bash -lc {shlex.quote(inner)}", timeout=timeout)
         if on_node:
             self._raise_if_wrong_node(rc, err)
         return rc, out, err
 
-    def _node_check(self) -> str:
-        """The check that opens a state-changing step: run on the endpoint's login node only. On another node it does
-        nothing, prints the node it reached and exits 86. POSIX sh, and no `!`: tcsh expands one even inside single
-        quotes. Empty when the node is not known."""
+    def _node_check(self, name: str | None = None) -> str:
+        """The check that opens a state-changing step: run on the endpoint's login node — or on any node once the
+        endpoint `name`'s manager is known stopped, its `daemon.pid` gone from the shared home (globus-compute's own
+        stop removes it, gce 4.18 `Endpoint.stop_endpoint`; a running manager always has one, and a stale one left by a
+        crash still refuses). Never `list` or psutil from another node: there a live manager reads as not running. On
+        another node it does nothing, prints the node it reached and exits 86. POSIX sh, and no `!`: tcsh expands one
+        even inside single quotes. Empty when the node is not known."""
         node = self.login_node
-        if not node or not _NODE_NAME.match(node):
+        if not node or not _NODE_NAME.fullmatch(node):
             return ""
-        return (f'[ "$(uname -n)" = "{node}" ] || {{ echo "{_WRONG_NODE}$(uname -n)" >&2; exit {_WRONG_NODE_RC}; }}; ')
+        stopped = (f' || [ ! -e "{self.remote_dir}/{name}/daemon.pid" ]' if name and _SAFE_NAME.fullmatch(name)
+                   else "")
+        return (f'[ "$(uname -n)" = "{node}" ]{stopped} || '
+                f'{{ echo "{_WRONG_NODE}$(uname -n)" >&2; exit {_WRONG_NODE_RC}; }}; ')
 
-    def _on_node(self, script: str) -> str:
+    def _on_node(self, script: str, name: str | None = None) -> str:
         """`script` (a plain command, run by the user's login shell) behind the node check, in `sh -c`."""
-        check = self._node_check()
+        check = self._node_check(name)
         return f"sh -c {shlex.quote(check + script)}" if check else script
 
     def _raise_if_wrong_node(self, rc: int, err: str) -> None:
@@ -756,7 +762,7 @@ class RemoteEndpointCLI:
         except Exception:  # noqa: BLE001 - no ssh, a slow master: nothing known, and nothing was changed
             return None
         lines = [ln.strip() for ln in (out or "").splitlines() if ln.strip()]
-        return lines[-1] if rc == 0 and lines and _NODE_NAME.match(lines[-1]) else None
+        return lines[-1] if rc == 0 and lines and _NODE_NAME.fullmatch(lines[-1]) else None
 
     def _env_prefix(self) -> str:
         """`<env_setup> && ` — or nothing when the entry has no env_setup (a bare `&& gce …` is a shell
@@ -1030,7 +1036,7 @@ class RemoteEndpointCLI:
                 node = line[len("HPCB_NODE=") :].strip() or None
         # the node it started on, by its hostname: what every later state-changing step checks it is on. None when this
         # start adopted a manager already running (it says nothing of where that one runs).
-        self.login_node = node if node and _NODE_NAME.match(node) else None
+        self.login_node = node if node and _NODE_NAME.fullmatch(node) else None
         return await self._await_endpoint_id(name), host, addr
 
     async def _start_once(self, name: str) -> tuple[int, str, str]:
@@ -1176,7 +1182,7 @@ class RemoteEndpointCLI:
         connection / denied) — the caller must treat that as "nothing happened", not "stopped". A
         non-zero gce rc can still mean the daemon died (a psutil traceback on the way out): the caller
         re-checks `status`. On a login node other than the endpoint's it does nothing: WrongLoginNode."""
-        rc, out, err = await self._gce("stop", name, timeout=_TEARDOWN_SSH_S, on_node=True)
+        rc, out, err = await self._gce("stop", name, timeout=_TEARDOWN_SSH_S, on_node=name)
         return rc, (err or out).strip()
 
     async def delete(self, name: str) -> bool:
@@ -1184,7 +1190,7 @@ class RemoteEndpointCLI:
         registration. True when the CLI reported success. (Teardown used to stop only: the endpoint dir
         and registration stayed behind and the next connect silently re-adopted it — live 2026-09-04.)
         On a login node other than the endpoint's it does nothing: WrongLoginNode."""
-        rc, out, err = await self._gce("delete", "--yes", name, timeout=_TEARDOWN_SSH_S, on_node=True)
+        rc, out, err = await self._gce("delete", "--yes", name, timeout=_TEARDOWN_SSH_S, on_node=name)
         if rc == 0:
             return True
         if "currently running" not in (out + err).lower():
@@ -1196,21 +1202,21 @@ class RemoteEndpointCLI:
             await _sleep(2.5)
             if await self.status(name) != "running":
                 break
-        rc, _out, _err = await self._gce("delete", "--yes", name, timeout=_TEARDOWN_SSH_S, on_node=True)
+        rc, _out, _err = await self._gce("delete", "--yes", name, timeout=_TEARDOWN_SSH_S, on_node=name)
         if rc == 0:
             return True
-        rc, _out, _err = await self._gce("delete", "--yes", "--force", name, timeout=_TEARDOWN_SSH_S, on_node=True)
+        rc, _out, _err = await self._gce("delete", "--yes", "--force", name, timeout=_TEARDOWN_SSH_S, on_node=name)
         return rc == 0
 
-    async def remove_uep_dirs(self, endpoint_id: str) -> None:
+    async def remove_uep_dirs(self, endpoint_id: str, name: str | None = None) -> None:
         """Remove this endpoint's per-worker `uep.<uuid>.*` dirs, which `gce delete` leaves behind.
-        UUID-gated like `clean_uep_pidfiles`; best-effort — but on a login node other than the endpoint's it does
-        nothing and raises WrongLoginNode."""
+        UUID-gated like `clean_uep_pidfiles`; best-effort — but where `_node_check` refuses (another login node, the
+        manager of `name` not known stopped) it does nothing and raises WrongLoginNode."""
         if not _UUID_RE.match(endpoint_id):
             return
         try:
             rm = f'rm -rf "{self.remote_dir}"/uep.{endpoint_id}.*'
-            rc, _out, err = await ssh_exec(self.target, self._on_node(rm), timeout=_TEARDOWN_SSH_S)
+            rc, _out, err = await ssh_exec(self.target, self._on_node(rm, name), timeout=_TEARDOWN_SSH_S)
         except Exception:  # noqa: BLE001 - cleanup must never break teardown
             return
         self._raise_if_wrong_node(rc, err)
@@ -1232,11 +1238,11 @@ class RemoteEndpointCLI:
         except Exception:  # noqa: BLE001 - cleanup must never break teardown
             pass
 
-    async def wipe_storage_db(self) -> bool:
+    async def wipe_storage_db(self, name: str | None = None) -> bool:
         """Remove the seeded credential from the remote host. True only when the remote `rm` succeeded —
-        teardown's "token copy removed" is spoken from this, never assumed. On a login node other than the endpoint's it
-        does nothing: WrongLoginNode."""
-        rc, _out, err = await ssh_exec(self.target, self._on_node(f'rm -f "{self.remote_dir}/storage.db"'),
+        teardown's "token copy removed" is spoken from this, never assumed. Where `_node_check` refuses (another login
+        node, the manager of `name` not known stopped) it does nothing: WrongLoginNode."""
+        rc, _out, err = await ssh_exec(self.target, self._on_node(f'rm -f "{self.remote_dir}/storage.db"', name),
                                        timeout=_TEARDOWN_SSH_S)
         self._raise_if_wrong_node(rc, err)
         return rc == 0
@@ -1666,6 +1672,8 @@ class SlurmFacility:
         self.worker_init_note = ""  # set when the endpoint's own differs from this facility's env_setup
         self._adopted: str | None = None  # the endpoint id whose worker_init is known (READ, or started here)
         self._past_dead_pin: str | None = None  # a repair's pinned node that did not answer (repair_endpoint_env)
+        # the pinned target a teardown left to ride the alias's master (`ride_master_on_node`): restored after it
+        self._ridden_from: SshTarget | None = None
         # endpoint ids a new laptop's reattach found online but whose login worker never answered (connect: the
         # session's AppCtx.ghost_endpoints): `find_online_endpoint` never re-adopts them
         self.ghosts: set[str] = set()
@@ -2222,6 +2230,8 @@ class SlurmFacility:
             end = getattr(self.cli, "end_teardown", None)
             if end is not None:
                 end()  # the environment chosen for this teardown never outlives it
+            if self._ridden_from is not None:   # the alias's master served this teardown only: the pin again after it
+                self.cli.target, self._ridden_from = self._ridden_from, None
 
     async def _teardown(self, endpoint_id: str, name: str, started: str | None, *,
                         wipe_credentials: bool) -> dict[str, Any]:
@@ -2243,8 +2253,10 @@ class SlurmFacility:
             rc, err = await self.cli.stop(name)
         except TimeoutError:  # a slow filesystem: the stop may be finishing there — the status re-check below decides
             rc, err = None, "the stop timed out on the login node"
-        except WrongLoginNode as wrong:   # it did nothing there, and nothing after it runs
-            return self._on_another_node(wrong)
+        except WrongLoginNode as wrong:   # it did nothing there, and nothing after it runs but the scheduler's cancel
+            # the cancel is the cluster's (squeue/scancel by the endpoint's marker), right from any login node: the
+            # backstop when the release over the login channel was not confirmed
+            return self._on_another_node(wrong, await self.cli.cancel_blocks(endpoint_id, self.profile.scheduler))
         if rc == 255:  # ssh itself failed: nothing ran on the login node
             return {"stopped": False, "deleted": False, "credentials_wiped": False, "ssh_closed": False,
                     "ssh_failed": True, "error": said_end(err)}
@@ -2263,20 +2275,25 @@ class SlurmFacility:
         # instead of letting the timeout escape as "nothing was removed, still running" (review 2026-10-05).
         delete_error = ""
         deleted = wiped = False
+        # A stop that FAILED with the manager still running ends here: nothing of the endpoint is removed from under
+        # it, whichever node this ssh reached (an endpoint with no login node recorded checks nothing: Perlmutter,
+        # 2026-12-02, a stop sent to another login node failed and the uep.* dirs and token store went). Unconfirmed
+        # (None, a slow filesystem's timeout) goes on, as before.
         try:
-            try:
-                deleted = await self.cli.delete(name)  # directory + registration — else the next connect re-adopts it
-            except TimeoutError:
-                deleted, delete_error = False, "the delete timed out on the login node (it may still complete there)"
-            try:
-                await self.cli.remove_uep_dirs(endpoint_id)
-            except TimeoutError:
-                pass  # leftover uep.* dirs are inert; the next teardown or a manual rm clears them
-            if wipe_credentials and self._seeded_by_us():
+            if stopped is not False:
                 try:
-                    wiped = await self.cli.wipe_storage_db()
+                    deleted = await self.cli.delete(name)  # directory + registration, else a next connect re-adopts it
                 except TimeoutError:
-                    wiped = False
+                    deleted, delete_error = False, "the delete timed out on the login node (it may still finish there)"
+                try:
+                    await self.cli.remove_uep_dirs(endpoint_id, name=name)
+                except TimeoutError:
+                    pass  # leftover uep.* dirs are inert; the next teardown or a manual rm clears them
+                if wipe_credentials and self._seeded_by_us():
+                    try:
+                        wiped = await self.cli.wipe_storage_db(name=name)
+                    except TimeoutError:
+                        wiped = False
         except WrongLoginNode as wrong:   # a connection opened after the stop (its master gone) landed elsewhere
             delete_error = f"{wrong}: the rest of the teardown was not done there"
         if deleted and self.store is not None and self.alias is not None:
@@ -2293,9 +2310,16 @@ class SlurmFacility:
         # Closed only after a teardown that FINISHED (the tool's `down`): after a failure the retry it asks for rides
         # the same connection — on Perlmutter a closed master needed a fresh MFA login (2026-12-02, twice).
         finished = stopped is True or (stopped is None and deleted)
+        closed_to = getattr(getattr(self.cli, "target", None), "host", "")
         ssh_closed = bool(await self.cli.close()) if finished else False
+        error = "" if stopped else said_end(err or "")
+        if stopped is False and not getattr(self.cli, "login_node", None):
+            error += (" — no login node is recorded for this endpoint (it was started before hpc-bridge recorded "
+                      "one), so hpc-bridge cannot tell whether this ssh reached the node its manager runs on; on a "
+                      "login pool behind a load balancer a stop sent to another node fails this way")
         return {"stopped": stopped, "deleted": deleted, "credentials_wiped": wiped, "ssh_closed": ssh_closed,
-                "ssh_failed": False, "error": "" if stopped else said_end(err or ""), "delete_error": delete_error}
+                "ssh_closed_to": closed_to if ssh_closed else "", "ssh_failed": False, "error": error,
+                "delete_error": delete_error}
 
     def _alias_target(self) -> SshTarget:
         """The CLI's target with no pin: the user's alias itself, as before a pin."""
@@ -2314,19 +2338,23 @@ class SlurmFacility:
         ask = getattr(self.cli, "node_over_master", None)
         if not node or ask is None:
             return
-        target = self.cli.target
+        target, seen_elsewhere = self.cli.target, False
         for t in (target, *([self._alias_target()] if _is_pinned(target) else [])):
             here = await ask(t)
             if here == node:
+                if t is not target and not seen_elsewhere:
+                    self._ridden_from = target   # the pin was not seen elsewhere: it serves the rest of the session
                 self.cli.target = t
                 return
             if here is not None and _is_pinned(t):
                 self._drop_pin()   # this address (or name) served another login node: it is no node's
+                seen_elsewhere = True
 
-    def _on_another_node(self, wrong: WrongLoginNode) -> dict[str, Any]:
+    def _on_another_node(self, wrong: WrongLoginNode, cancelled: list[str]) -> dict[str, Any]:
         """The teardown's report when a step's connection reached a login node other than the endpoint's: nothing was
-        stopped or removed there. A pinned route that did names no node: the pin is dropped and the alias used from
-        here. The error names both nodes and how the user opens a connection that lands on the right one."""
+        stopped or removed there; its scheduler blocks were cancelled (`cancelled`). A pinned route that did names no
+        node: the pin is dropped and the alias used from here. The error names both nodes and how the user opens a
+        connection that lands on the right one — on a load-balanced pool, a lottery."""
         if _is_pinned(self.cli.target):
             self._drop_pin()
             self.cli.target = self._alias_target()
@@ -2336,11 +2364,14 @@ class SlurmFacility:
             how = (f" To finish, open hpc-bridge's ssh connection so that it lands on {wrong.node}: in your own "
                    f"terminal, `{target.preauth_command('uname -n')}` prints the login node it reaches; while that is "
                    f"another node, close it (`{shlex.join(target.control_argv('exit'))}`) and run it again")
+        blocks = (f"its scheduler blocks were cancelled ({', '.join(cancelled)})" if cancelled else
+                  "no scheduler block of it was found to cancel")
         return {"stopped": False, "deleted": False, "credentials_wiped": False, "ssh_closed": False,
                 "ssh_failed": False, "wrong_node": wrong.reached,
                 "error": (f"{wrong}, and each step that changes a login node checks that first: nothing was stopped or "
-                          f"removed. {self.alias or target.host} can land a new connection on any of its login "
-                          f"nodes.{how}")}
+                          f"removed; {blocks}. {self.alias or target.host} spreads new connections over its login "
+                          "nodes: each new login lands on one of them, so reaching this one may take several tries."
+                          f"{how}")}
 
     async def login_exec(self, command: str) -> tuple[int, str, str]:
         """Read-only login-node command for discovery — no block, no allocation (delegates

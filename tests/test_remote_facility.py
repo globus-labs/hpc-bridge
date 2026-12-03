@@ -275,7 +275,7 @@ class _FakeRemoteCLI:
         self.calls.append(("login_exec", command))
         return (0, "OUT", "")
 
-    async def wipe_storage_db(self):
+    async def wipe_storage_db(self, name=None):
         self.calls.append(("wipe", "hpc-bridge"))
         return True
 
@@ -283,7 +283,7 @@ class _FakeRemoteCLI:
         self.calls.append(("delete", name))
         return True
 
-    async def remove_uep_dirs(self, endpoint_id):
+    async def remove_uep_dirs(self, endpoint_id, name=None):
         self.calls.append(("remove_uep_dirs", endpoint_id))
 
     async def cancel_blocks(self, endpoint_id, scheduler="slurm"):
@@ -1341,7 +1341,7 @@ async def test_teardown_keeps_the_record_when_delete_failed(tmp_path):
 
 async def test_teardown_credentials_wiped_is_measured():
     class _WipeFails(_FakeRemoteCLI):
-        async def wipe_storage_db(self):
+        async def wipe_storage_db(self, name=None):
             self.calls.append(("wipe", "hpc-bridge"))
             return False
 
