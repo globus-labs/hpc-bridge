@@ -865,6 +865,12 @@ def end_words(word: str, native: str, sent: bool, gone: bool | None) -> str:
     return f"`{word} {native}` sent"
 
 
+# The exits a stop of hpc-bridge's own explains (a drain, a cancel, the deadline: the swarm's `stop` is set): the lead
+# ended when asked (0), or the job was TERMed or KILLed by it (bash's 128 + n, PBS's 256 + n; -3, PBS's own delete).
+# Such a job reads CANCELLED (live on Aurora, a drained job read FAILED, exit 143); any other exit is the job's own.
+_OUR_STOP_EXITS = {0, 128 + 15, 128 + 9, 256 + 15, 256 + 9, -3}
+
+
 def _finished(led: Ledger, row: dict[str, Any], j: dict[str, Any] | None, seen: Listed | None = None) -> None:
     """The swarm's job has ended (or is listed no more): it, its envelope and the swarm closed. `seen`: the job as the
     scheduler last listed it. PBS keeps an ended job (`qstat -x`), so its bill is read then: the larger of the walltime
@@ -884,8 +890,9 @@ def _finished(led: Ledger, row: dict[str, Any], j: dict[str, Any] | None, seen: 
             billed = meter.billed_s(ran, j.get("min_charge_h")) if ran > 0 or start else 0.0
             upd.update(charged=round(float(j.get("rate") or 0.0) * billed / 3600.0, 6), committed=0.0,
                        meter_source="qstat", exit_code=seen.exit)
-            if seen.exit is not None:   # its state by its exit status, as jobs mode reads PBS (an exit code shows)
-                upd["sched_state"] = meter.pbs_ended_state(seen.exit)
+            if seen.exit is not None:   # its state by its exit status, as jobs mode reads PBS (an exit code shows)…
+                ours = row.get("stop") not in (None, "none") and seen.exit in _OUR_STOP_EXITS
+                upd["sched_state"] = "CANCELLED" if ours else meter.pbs_ended_state(seen.exit)   # …unless we ended it
         led.update_job(j["id"], **upd)
     if start is not None and not row.get("started_at"):
         led.update_swarm(sid, started_at=start)
@@ -1066,8 +1073,8 @@ def _check_handle(app: AppCtx, agent: Agent, handle: str
         return _shell_refusal("swarm_closed", f"Swarm {h['swarm_id']} is {row.get('state')}: its nodes take no more "
                                               "commands.")
     if h.get("released_at") is not None:
-        return _shell_refusal("node_released", f"Node handle {handle} was given back ({h.get('released_why')}): it "
-                                                "is no one's now. Ask the coordinator for a node (assign_node).")
+        return _shell_refusal("node_released", f"Node handle {handle} is retired: {h.get('released_why')}. It is "
+                                                "no one's now. Ask the coordinator for a node (assign_node).")
     if agent.implicit:
         return _shell_refusal("not_your_node", f"Node handle {handle} is a named agent's: this call names none. Ask "
                                                 "the coordinator.")
