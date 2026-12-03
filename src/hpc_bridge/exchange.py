@@ -14,7 +14,8 @@ exchange), and the token it gives is kept with the confirmation for the swarm's 
 counterparts and to this client (`adopt_token`). It lives 48 h, a swarm at most 47 (swarm.MAX_DEADLINE_H): nothing
 rotates. `token()` is the fallback — hpc-bridge's own login, consented to the scope once by hand. Whether the hosted
 exchange accepts a token issued to hpc-bridge's client (the Compute SDK's) is a live check; its server code checks only
-the token's audience. Not exercised by the hermetic tiers: the pilot checks it live.
+the token's audience. The pilot checks it live; tests/test_exchange_cut.py runs it against Academy's own exchange
+server on 127.0.0.1 (a listen stream cut mid-body: `counterpart.guard_listen`, academy#421's stopgap).
 """
 from __future__ import annotations
 
@@ -126,6 +127,9 @@ class AcademyExchange:   # pragma: no cover - the live client: exercised by the 
     async def _user(self) -> Any:
         from academy.exchange.cloud.client import HttpExchangeFactory
 
+        from .counterpart import guard_listen
+
+        guard_listen()   # a cut listen stream must not silence this client, nor its collectors (academy#421)
         if self._client is None or self._client_token != self._token:   # a new token: a client that sends it
             old = self._client
             self._factory = HttpExchangeFactory(self.url, additional_headers=self._headers())

@@ -460,6 +460,49 @@ def parse_args(argv: list[str]) -> dict[str, Any]:
             "lead": a.lead}
 
 
+# ---- the exchange's listen stream, guarded against a cut (both ends use it: here and hpc_bridge.exchange) ------------
+
+def guard_listen() -> None:
+    """A STOPGAP for academy-agents/academy#421: drop it once Academy reconnects a cut stream itself.
+
+    The hosted exchange's listen streams (SSE) get cut mid-body: a reset or an early close, on Aurora direct, on Crux
+    through the ALCF proxy, from a laptop. Academy 1.0.0's `HttpExchangeTransport.listen` lets the cut's
+    `aiohttp.ClientPayloadError` escape (its #449 retries only OPENING the request), so the client's listener dies and
+    a Runtime shuts its agent down: live on Aurora (2026-12-03) the lead counterpart exited after 92 s and its job
+    ended. Guarded, a cut logs one line and Academy's own listen starts again after the stream's reconnect delay
+    (`_retry_time_ms`, the wait its listen already makes when a stream ends cleanly). Only ClientPayloadError: aiohttp
+    raises it for every cut while a body is read; a connection lost before the response (ServerDisconnectedError) is
+    the opening's, which Academy already retries. Anything else still propagates.
+
+    No retry count: an exchange that only ever cuts brings a counterpart no renewals, and its dead-man time ends the
+    job; hpc-bridge stops renewing a swarm it has not heard for that long. Patched once per process."""
+    import contextlib
+    import logging
+
+    import aiohttp
+    from academy.exchange.cloud.client import HttpExchangeTransport
+
+    listen = HttpExchangeTransport.listen
+    if getattr(listen, "hpcb_guarded", False):
+        return
+    log = logging.getLogger("hpc_bridge.exchange")
+
+    async def guarded(self: Any, timeout: float | None = None) -> Any:
+        while True:
+            try:
+                async with contextlib.aclosing(listen(self, timeout)) as stream:
+                    async for message in stream:
+                        yield message
+                return
+            except aiohttp.ClientPayloadError as exc:
+                log.warning("hpc-bridge: the exchange cut the listen stream of %s (%s); listening again "
+                            "(academy#421)", self.mailbox_id, exc)
+                await asyncio.sleep(self._retry_time_ms / 1000)
+
+    guarded.hpcb_guarded = True   # type: ignore[attr-defined]
+    HttpExchangeTransport.listen = guarded   # type: ignore[method-assign]
+
+
 # ---- on the node: the Academy wiring --------------------------------------------------------------------------------
 
 HOME = os.path.join(os.path.expanduser("~"), ".hpc-bridge", "counterpart")
@@ -536,6 +579,7 @@ def main(argv: list[str] | None = None) -> int:   # pragma: no cover - runs on t
         cfg_rt = RuntimeConfig(allowed_deserializers={JSON}, default_serializer=JSON)
         await Runtime(Counterpart(), exchange_factory=factory, registration=reg, config=cfg_rt).run_until_complete()
 
+    guard_listen()
     asyncio.run(run())
     return 0
 
