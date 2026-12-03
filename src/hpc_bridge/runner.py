@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import asyncio
+import math
 import re
+import shlex
 import time
 from dataclasses import dataclass
 from typing import Any, NamedTuple
@@ -174,6 +176,20 @@ def _escape_for_shellfunction(command: str) -> str:
     return command.replace("{", "{{").replace("}", "}}")
 
 
+# A task cut at its ceiling gets this long between TERM and KILL.
+KILL_GRACE_S = 5
+
+
+def _under_ceiling(command: str, ceiling_s: float) -> str:
+    """`command` under coreutils `timeout`: at `ceiling_s` its process group is sent TERM (KILL `KILL_GRACE_S` later)
+    and it exits 124. The SDK's own walltime only stops WAITING — ShellFunction returns 124 and leaves the command
+    running (review 2026-12, #8). On a worker without `timeout` (macOS) it runs unbounded, as before. The command is
+    passed whole as one argument, so its text is unchanged."""
+    return (f"__hb_cmd={shlex.quote(command)}; if command -v timeout >/dev/null 2>&1; then "
+            f"exec timeout -k {KILL_GRACE_S} {max(1, math.ceil(ceiling_s))} /bin/bash -c \"$__hb_cmd\"; "
+            "else exec /bin/bash -c \"$__hb_cmd\"; fi")
+
+
 def _error_message(exc: BaseException) -> str:
     """An exception's own text, whole: a Globus API error's `.message`, else str(exc)."""
     msg = getattr(exc, "message", None)
@@ -344,10 +360,10 @@ class GlobusRunner:
     ) -> None:
         self.endpoint_id = endpoint_id
         self.timeout = timeout
-        # Server-side per-task ceiling: the worker kills the process and returns 124 at `walltime`.
-        # DECOUPLED from the client sync-wait `timeout` — a task that outlives `timeout` is NOT
-        # killed; the caller gets a poll handle and the task runs on until `walltime` (the block
-        # walltime). The default (when unset) keeps the old timeout-linked value for back-compat.
+        # Server-side per-task ceiling, counted from the task's start: `timeout` on the worker kills the command and
+        # it returns 124 at `walltime` (`_under_ceiling`). DECOUPLED from the client sync-wait `timeout` — a task that
+        # outlives `timeout` is NOT killed; the caller gets a poll handle and the task runs on until `walltime`. The
+        # default (when unset) keeps the old timeout-linked value for back-compat.
         self.walltime = walltime if walltime is not None else max(timeout - 10.0, 5.0)
         self.user_endpoint_config = user_endpoint_config
         self._ex = None
@@ -408,7 +424,9 @@ class GlobusRunner:
         retrieve it. This is what lets a long task outlive the client sync-wait as a poll handle."""
         from globus_compute_sdk import ShellFunction
 
-        fn = ShellFunction(_escape_for_shellfunction(command), walltime=self.walltime, snippet_lines=SNIPPET_LINES)
+        # the SDK waits a little past the kill, so the result it returns is the killed command's own 124 and output
+        fn = ShellFunction(_escape_for_shellfunction(_under_ceiling(command, self.walltime)),
+                           walltime=self.walltime + KILL_GRACE_S + 2, snippet_lines=SNIPPET_LINES)
         return self.executor().submit(fn)
 
     async def run(self, command: str):

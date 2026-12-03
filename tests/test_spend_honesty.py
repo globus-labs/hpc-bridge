@@ -304,3 +304,52 @@ async def test_5_the_jobs_path_refuses_the_same_yes(world, monkeypatch):
                                  envelope={"cap": 1000}, confirm_spend=True)
     assert j.phase == "refused" and j.reason == "envelope_ceiling", j
     assert app2.ledger.envelope(eid)["cap"] == 5.0
+
+
+# ---- #8: the per-task ceiling kills the command ----------------------------------------------------------------------
+
+def test_8_the_ceiling_kills_the_command_it_cuts(tmp_path, monkeypatch):
+    pytest.importorskip("globus_compute_sdk")
+    if shutil.which("timeout") is None:
+        pytest.skip("needs coreutils timeout (the worker's kill)")
+    from hpc_bridge.runner import GlobusRunner
+
+    class _Capture:
+        def __init__(self):
+            self.fns = []
+
+        def submit(self, fn):
+            self.fns.append(fn)
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("GC_TASK_SANDBOX_DIR", str(tmp_path))
+    ex = _Capture()
+    runner = GlobusRunner("eid", executor_factory=lambda: ex, walltime=1.0)
+    marker = tmp_path / "survived"
+    runner.submit(f"sleep 3; echo alive > {marker}")
+    started = time.monotonic()
+    res = ex.fns[-1]()
+    assert res.returncode == 124, res
+    assert time.monotonic() - started < 10
+    time.sleep(3.5)
+    assert not marker.exists(), "the command ran on after its 124"
+
+
+def test_8_a_command_inside_its_ceiling_is_untouched(tmp_path, monkeypatch):
+    pytest.importorskip("globus_compute_sdk")
+    from hpc_bridge.runner import GlobusRunner
+
+    class _Capture:
+        def __init__(self):
+            self.fns = []
+
+        def submit(self, fn):
+            self.fns.append(fn)
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("GC_TASK_SANDBOX_DIR", str(tmp_path))
+    ex = _Capture()
+    GlobusRunner("eid", executor_factory=lambda: ex, walltime=30.0).submit(
+        "printf '%s\\n' \"it's {x}\" \"${HOME:+set}\"; echo err >&2; exit 3")
+    res = ex.fns[-1]()
+    assert res.returncode == 3 and res.stdout == "it's {x}\nset\n" and res.stderr.endswith("err\n"), res
