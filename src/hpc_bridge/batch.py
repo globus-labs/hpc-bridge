@@ -3425,7 +3425,7 @@ async def _maybe_switch(app: AppCtx, run: _Run) -> EndpointStatus | None:
         # the block in front runs out its last minutes on its own: banked to its end, and named while it can bill
         warmth._bank_warm_interval(rt, app)
         if rem > 0:
-            rt.spend_accrued += warmth.estimate_spend(rem, warmth._block_nodes(rt, app), app.charge_factor)
+            rt.spend_accrued += warmth.node_hours(rem, warmth._block_nodes(rt, app))
         run.switched_left.append((old_job, _now() + max(0.0, rem)))
         warmth._drop_compute_shape_locked(app)
         run.switching = True

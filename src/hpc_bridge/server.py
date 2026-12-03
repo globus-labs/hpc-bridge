@@ -753,9 +753,9 @@ async def _ensure_up_once(
             if billable:  # #21: name the block's bounds so a caller runs long work as a task
                 bounds = _billed_bounds_note(app, rt)
                 notice = f"{notice}. {bounds}" if notice else bounds
-                if not app.charge_factor:  # walk finding: "session_spend: 0" on a billed block misleads
-                    notice += (" (session_spend stays 0 here because no charge factor is configured for this "
-                               "facility — the block is still a billed allocation, not a free tier)")
+                if spend is None:  # walk finding: "session_spend: 0" on a billed block read as a free tier
+                    notice += (" (session_spend is null — not known — because no charge factor is configured for "
+                               "this facility: the block is still a billed allocation, not a free tier)")
         else:
             status = "provisioning"
             if rt.provisioning_since is None:  # start the grace clock on the first cold poll
@@ -1340,7 +1340,7 @@ def _left_blocks_here(app: AppCtx, eid: str | None, current: LeftBlock | None) -
 
 
 def _left_blocks_status(app: AppCtx, eid: str | None, current: LeftBlock | None, lost: str, *,
-                        op: Literal["stop", "detach"], spent: float) -> EndpointStatus:
+                        op: Literal["stop", "detach"], spent: float | None) -> EndpointStatus:
     """The answer of a facility-endpoint stop (`draining`, final) or detach (`down` — for OUR state only): no cancel was
     issued, and the notice and fields say what is left billing (#178). Callers hold app.lock."""
     now = time.monotonic()

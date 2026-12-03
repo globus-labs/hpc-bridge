@@ -65,7 +65,7 @@ from .cost import (
     _settle_billing,
     _total_session_spend,
     _with_spend,
-    estimate_spend,
+    node_hours,
 )
 from .facility.remote import BLOCK_MAX as _BLOCK_MAX  # the block-request numbers `_fresh_block` draws
 from .facility.remote import block_number as _block_number
@@ -349,7 +349,7 @@ def _retain_inflight(app: AppCtx, rt: ShapeRuntime | None) -> None:
     app.released_inflight = [r for r in app.released_inflight if r.inflight] + (
         [rt] if rt is not None and rt.inflight else [])
 
-def _drop_all_shapes(app: AppCtx, *, bank: bool) -> float:
+def _drop_all_shapes(app: AppCtx, *, bank: bool) -> float | None:
     """Forget every task handle, close every shape's runner, and unbind the endpoint. With `bank`, fold
     each shape's running warm interval into the spend FIRST and return the session total as it stood —
     the four inline copies of this block disagreed, and the connect re-bind's copy silently dropped a
@@ -2010,7 +2010,7 @@ def _leave_block(app: AppCtx, shape: str, rt: ShapeRuntime, *, how: str, remembe
     start = billed if billed is None or mark is None else max(billed, mark)
     counted = billed
     if left.until is not None and start is not None and left.until > start:
-        rt.spend_accrued += estimate_spend(left.until - start, _block_nodes(rt, app), app.charge_factor)
+        rt.spend_accrued += node_hours(left.until - start, _block_nodes(rt, app))
         counted = left.until
     if key is not None and counted is not None:
         app.billed_to[key] = counted if mark is None else max(mark, counted)

@@ -4102,7 +4102,7 @@ async def test_ssh_teardown_reports_the_spend_it_ended(monkeypatch):
     from hpc_bridge import server as srv
     f = FakeFacility()
     f.workers = 1
-    app = AppCtx(facility=f, profile=Profile())
+    app = AppCtx(facility=f, profile=Profile(), charge_factor=1.0)   # priced: with no factor it reads None
     app.runner_factory = lambda eid, user_endpoint_config=None, **_kw: _FakeRunner(eid, _Res(0, "", ""))
     await _ensure_endpoint_up(app, shape="compute", confirm_spend=True)
     _shape_runtime(app, "compute").spend_accrued = 3.5

@@ -49,7 +49,7 @@ On a 30 s endpoint, and on a facility MEP whose template publishes an idle windo
 This decision is exact whenever the job id is known, and heuristic otherwise. One exception: a block requeued under the same job id (a Slurm or PBS requeue) is taken for the old one and keeps the older age until it answers more than 30 s past that age's walltime (`_REQUEUE_GRACE_S`, a scheduler's kill grace). Then it runs a fresh walltime from that answer ([[warmth]]). Until then it errs early, toward an extra question.
 
 A presumed or canary-found block is billed up to last activity + idle + `_RELEASE_BOUND_S`, capped at its walltime's end. `_RELEASE_BOUND_S` is 65 s: two 30 s passes and their work, the slowest release on any endpoint hpc-bridge has configured, and approximate on a facility MEP. This is an upper bound, the honest side of a spend estimate, except that the bill stops when the presumption is made. If that block later answers (same job), the gap is billed then.
-2. **The spend clock.** `session_spend` ([[cost]] `estimate_spend` = elapsed × nodes × `charge_factor`) is driven by **true worker presence** (the canary, [[Warmth, the canary & cold-start]]) and **accrued across warm intervals** — banked on each warm→cold transition so it survives idle-release without over-counting the idle gap. It rides every result. `charge_factor` defaults to `0.0` (free local dev).
+2. **The spend clock.** `session_spend` ([[cost]]: node-hours held × `charge_factor`) is driven by **true worker presence** (the canary, [[Warmth, the canary & cold-start]]) and **accrued across warm intervals** — banked on each warm→cold transition so it survives idle-release without over-counting the idle gap. It rides every result. With no `charge_factor` configured (`HPC_BRIDGE_CHARGE_FACTOR` unset, as on every registry facility) it is **null — not known** — once a billed block has run, never a 0 that reads as free; `0` is for local development, set explicitly.
 3. **The spend floor (front end).** A billed block won't *start* without `confirm_spend=True` — see [[Resource shapes & the spend floor]].
 
 > [!note] Long work is a *task*, not a detached process ([#21](https://github.com/globus-labs/hpc-bridge/issues/21))
@@ -103,8 +103,8 @@ A task still running on the block makes stop *refuse* (`up`, `spend_stopped` fal
 
 **The numbers the agent relays (0.1.18).** The spend clock multiplies by the block's own node count (its `nodes_per_block`), not a profile default. On a facility MEP the idle window is the facility's: read from its published template's `max_idletime` at attach, and when the template does not publish a constant the notices say "the facility's own idle window" rather than quote our 600 s, which is only true of the endpoints hpc-bridge configures itself. An SSH teardown stops the compute clock at the release, like `stop_endpoint`.
 
-> [!note] session_spend ≠ real SU charge (today)
-> Because `charge_factor` defaults to 0 and isn't set on Anvil, `session_spend` reads 0 even while Slurm charges the allocation. The authoritative number is the live `mybalance` delta; wiring a real per-facility rate is [[Discovery today|future discovery]] work, not current behaviour.
+> [!note] session_spend is not the real SU charge (today)
+> No registry facility configures `charge_factor`, so on a billed block `session_spend` is null ("not known"; until the 2026-12 review it read 0 while Slurm charged the allocation). The authoritative number is the live `mybalance` delta, and the spend question's `max_charge` and the envelope are the priced paths; wiring a real per-facility rate is [[Discovery today|future discovery]] work, not current behaviour.
 
 ## See also
 [[Resource shapes & the spend floor]] · [[Warmth, the canary & cold-start]] · [[cost]] · [[server]]

@@ -40,6 +40,8 @@ class ShapeRuntime:
     # When this block first went 'provisioning' (cleared on warm) — the grace clock for the #32
     # pilot-rejection hint, so a not-yet-visible pilot during normal cold-start isn't cried as rejected.
     provisioning_since: float | None = None
+    # Node-hours this shape's blocks were held on the spend clock (banked warm intervals); the charge factor prices
+    # them when the session's spend is read (cost._total_session_spend).
     spend_accrued: float = 0.0
     last_canary: CanaryResult | None = None
     # Set when user_endpoint_config changed under a live runner (e.g. a new partition): the
@@ -412,7 +414,8 @@ class AppCtx:
     machine: str | None = None
     state: EndpointState = field(default_factory=EndpointState)
     scratch_root: str = "~/.hpc-bridge"
-    charge_factor: float = 0.0
+    # What one node-hour costs (HPC_BRIDGE_CHARGE_FACTOR); None: not known, so a billed session's spend reads null.
+    charge_factor: float | None = None
     shapes: dict[str, ShapeRuntime] = field(default_factory=dict)
     # Live long-task handles (phase="running") keyed by task_id. The future lives on the shape's
     # Executor; poll_task resolves it. Drained when the block goes away (swap/stop/connect/teardown).
@@ -522,7 +525,7 @@ class AppCtx:
     # The finished teardown asked for a one-time code (its gate, or a denial that offered a second factor): never
     # replayed to a later call, since the code may have been entered since (server._replayable_teardown).
     teardown_asked_code: bool = False
-    # Spend of blocks already RELEASED on this binding: their shapes are gone from `shapes`, so without this every
+    # Node-hours of blocks already RELEASED on this binding: their shapes are gone from `shapes`, so without this every
     # later result (a teardown resumed after its one-time code, a retry) under-reported the session. Cleared with
     # the binding (`warmth._drop_all_shapes`).
     released_spend: float = 0.0

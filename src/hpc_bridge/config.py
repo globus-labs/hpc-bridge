@@ -114,8 +114,22 @@ def uep_idle_heartbeats() -> int:
     return int(raw) if math.isfinite(raw) and raw >= 0 else UEP_IDLE_HEARTBEATS
 
 
-def charge_factor() -> float:
-    return _env_float("HPC_BRIDGE_CHARGE_FACTOR", 0.0)
+def charge_factor() -> float | None:
+    """HPC_BRIDGE_CHARGE_FACTOR: what one node-hour of a billed block costs, in the allocation's units — or None when
+    it is not set (or not a number of 0 or more): the rate is then not known, and `session_spend` says so (null) once a
+    billed block has run, never a 0 that reads as free. Local development sets 0 explicitly."""
+    raw = os.environ.get("HPC_BRIDGE_CHARGE_FACTOR", "").strip()
+    if not raw:
+        return None
+    try:
+        value = float(raw)
+    except ValueError:
+        value = math.nan
+    if not (math.isfinite(value) and value >= 0):
+        print(f"hpc-bridge: ignoring invalid HPC_BRIDGE_CHARGE_FACTOR={raw!r}; the charge rate is not known",
+              file=sys.stderr)
+        return None
+    return value
 
 
 def max_task_s() -> float:

@@ -35,6 +35,7 @@ from .context import (
     _facility_shapes,
     _has_login_shape,
 )
+from .cost import spend_words
 from .discovery import discover_facility_details
 from .dispatch import for_agent
 from .facility.remote import (
@@ -628,7 +629,7 @@ async def _connect(
             res = await _connect_mep(app, facility, fac, left=bool(checks_note or mep_note) or left is not None)
             if res.phase == "needs_account":  # attached, on another config: the details= that failed is history
                 app.failed_details.pop(facility, None)
-            if prior_spend > 0 or left is not None:  # the number, and a block left billing, must not vanish
+            if prior_spend != 0 or left is not None:  # the number (or its 'not known'), and a block left billing
                 res.notice = _prior_note(prior_spend, left, sched, same=here is not None and here == old_eid, old_mep=old_mep) + (res.notice or "")  # noqa: E501
             res.notice = login_note + presets_note + checks_note + mep_note + (res.notice or "")
             return res
@@ -685,7 +686,7 @@ async def _connect(
     # `reused` in the RESULT means "reattached to an endpoint from before this session" — our own
     # just-started endpoint re-found online is not a reuse the agent should report as one
     reused = app.state.reused and facility not in app.bootstrapped_facilities
-    if prior_spend > 0 or left is not None:  # say what it cost, and name a block left billing, rather than lose them
+    if prior_spend != 0 or left is not None:  # say what it cost, and name a block left billing, rather than lose them
         reuse_note = _prior_note(prior_spend, left, sched, same=False, old_mep=old_mep) + reuse_note
     checks_note = _left_checks_note(app, old_eid, queued_left, ssh_left)
     reuse_note = checks_note + reuse_note
@@ -779,15 +780,16 @@ def _left_checks_note(app: AppCtx, old_eid: str | None, queued: int, left: SshLe
     return _ssh_left_note(app, old_eid, same=app.state.endpoint_id == old_eid, queued=queued, left=left)
 
 
-def _prior_note(spent: float, left: LeftBlock | None, scheduler: str | None, *, same: bool, old_mep: bool) -> str:
+def _prior_note(spent: float | None, left: LeftBlock | None, scheduler: str | None, *, same: bool,
+                old_mep: bool) -> str:
     """What a re-bind did to the previous binding's blocks, with the session spend so far. An SSH facility's shapes are
     closed (nothing is cancelled: `_left_checks_note` says what is left); a facility endpoint's block is NOT — nothing
     here cancels it (#178): it bills until that facility's idle-release, so the note names it (and a stop on the same
     endpoint names it again)."""
     if not old_mep:
-        return f"the previous facility's shapes were closed (session spend so far ≈ {spent:.2f}). "
+        return f"the previous facility's shapes were closed (session spend so far {spend_words(spent)}). "
     where = "this endpoint" if same else "the previous facility's endpoint"
-    note = f"the previous session on {where} was closed (session spend so far ≈ {spent:.2f})"
+    note = f"the previous session on {where} was closed (session spend so far {spend_words(spent)})"
     if left is None:
         return note + ". "
     return f"{note}, but {_left_block_clause(left, scheduler)}" + ("; stop_endpoint names it. " if same else ". ")
