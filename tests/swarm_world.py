@@ -266,8 +266,12 @@ class FakeExchange:
             raise TimeoutError(f"no answer from {counterpart} within {timeout:g} s (it ran; the answer was lost)")
         return got
 
-    def reconnect(self) -> None:
-        """hpc-bridge rebuilt its client (a new listener): counted; it hears again when `heals_on_reconnect`."""
+    def reconnect(self, at: float | None = None) -> None:
+        """hpc-bridge rebuilt its client (a new listener): counted once per look (`at`, as the real one); it hears again
+        when `heals_on_reconnect`."""
+        if at is not None and at == getattr(self, "_rebuilt_at", None):
+            return
+        self._rebuilt_at = at
         self.reconnects += 1
         if self.heals_on_reconnect:
             self.deaf = False
@@ -383,8 +387,8 @@ class _ProcessClient:
     def adopt_token(self, tok: str, expires_at: float | None = None) -> None:
         self.hub.adopt_token(tok, expires_at)
 
-    def reconnect(self) -> None:
-        self.hub.reconnect()
+    def reconnect(self, at: float | None = None) -> None:
+        self.hub.reconnect(at)
 
     async def call(self, counterpart: str, action: str, args: dict, *, timeout: float = 10.0) -> dict:
         return await self.hub.call(counterpart, action, args, timeout=timeout)

@@ -441,10 +441,17 @@ def squeue(argv: list[str], st: dict[str, Any]) -> int:
                               ("%j", j["name"]), ("%M", _hms(el)), ("%l", _hms(j["timelimit_min"])),
                               ("%r", j["reason"]), ("%P", j["partition"]), ("%D", str(j["nodes"])),
                               ("%C", str(j.get("cpus") or _bill(j))),
-                              ("%k", j.get("comment") or "(null)")):
+                              ("%k", j.get("comment") or "(null)"), ("%S", _sq_start(j, state))):
                 line = line.replace(code, val)
             print(line)
     return 0
+
+
+def _sq_start(j: dict[str, Any], state: str) -> str:
+    """squeue's %S, in the reader's zone: its start once it runs; while it is pending, its EXPECTED start (a backfill
+    estimate, `expected_start`) when it has one, else N/A — as Slurm prints it."""
+    t = j.get("expected_start") if state == "PENDING" else j.get("start_time")
+    return time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(float(t))) if t else "N/A"
 
 
 def scancel(argv: list[str], st: dict[str, Any]) -> int:
@@ -634,6 +641,8 @@ def _pbs_job(j: dict[str, Any], task: Any = None) -> dict[str, Any]:
         out["Output_Path"] = f"login:{Path(j['script_path']).parent}/{j['name']}.o{j['id']}"
     if state == "F":
         out["Exit_status"] = 0 if raw == "COMPLETED" else 271 if raw == "CANCELLED" else 1
+        if j.get("end_time"):   # when PBS recorded its end (qstat -x keeps it), in the reader's zone like stime
+            out["obittime"] = time.ctime(float(j["end_time"]))
     if j.get("array") and task is None:
         out["array"] = True
         out["array_indices_submitted"] = j["array"]

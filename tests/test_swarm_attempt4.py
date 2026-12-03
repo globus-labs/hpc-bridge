@@ -25,10 +25,11 @@ async def _ended_after_our_stop(w, g, monkeypatch, exit_status: int) -> str:
 
     sid = (await _running(w, g, monkeypatch)).swarm.swarm_id
     led = _ledger()
-    led.update_swarm(sid, state="closing", stop="qdel_sent", close_reason="drained by its coordinator (cancel)")
+    led.update_swarm(sid, state="closing", stop="qdel_sent", stop_at=w.clock.t,
+                     close_reason="drained by its coordinator (cancel)")
     row = led.swarm(sid)
-    swarm_nodes._finished(led, row, led.job(row["job_id"]),
-                          swarm_nodes.Listed("GONE", None, exit_status, 369.0, None, listed=True))
+    swarm_nodes._finished(led, row, led.job(row["job_id"]),      # it ended after the stop (attempt-4 review)
+                          swarm_nodes.Listed("GONE", None, exit_status, 369.0, None, listed=True, end=w.clock.t + 30))
     return sid
 
 

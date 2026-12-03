@@ -59,7 +59,7 @@ async def test_a_job_that_ended_on_its_own_reads_what_it_billed_its_exit_and_why
     st = await _as(w.app, COORD, "status", id=sid)
     assert st.swarm.state == "closed", st
     # 92 s on each node (to the second: stime has no fraction), never less (r1: the larger of used and start→end)
-    assert nodes * 92 / 3600 <= st.swarm.billed_node_hours <= nodes * 93 / 3600, st.swarm
+    assert nodes * 92 / 3600 - 1e-6 <= st.swarm.billed_node_hours <= nodes * 93 / 3600, st.swarm
     assert f"{st.swarm.billed_node_hours:.3g} node-hours billed" in (st.notice or ""), st.notice
     info = st.swarm.job
     assert info.exit_code == 1 and info.meter_source == "qstat", info

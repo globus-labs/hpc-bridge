@@ -483,12 +483,13 @@ def guard_listen() -> None:
     92 s and its job ended:
     - a CUT mid-body (a reset or an early close: on Aurora direct, on Crux through the ALCF proxy, from a laptop):
       `aiohttp.ClientPayloadError`, which aiohttp raises for every cut while a body is read;
-    - a STALL (a half-open stream: open, silent, no error): `aiohttp.ServerTimeoutError` once a read waits past
+    - a STALL (a half-open stream: open, silent, no error): `aiohttp.SocketTimeoutError` once a read waits past
       `client_timeout()`'s SOCK_READ_S (with no read bound, Academy's own default, it waited forever).
     Guarded, either logs one line and Academy's own listen starts again after the stream's reconnect delay
     (`_retry_time_ms`, the wait its listen already makes when a stream ends cleanly). Only those two aiohttp types (not
-    TimeoutError at large): a connection lost before the response (ServerDisconnectedError) is the opening's, which
-    Academy already retries. Anything else still propagates.
+    TimeoutError at large, nor ServerTimeoutError, which a connect timeout is too): what goes wrong while OPENING the
+    stream (a connection lost before the response, a connect timeout) is Academy's own to retry. Anything else still
+    propagates.
 
     It keeps the listener alive; it cannot bring back what the cut took. When a proxy cuts the stream, the exchange's
     end of the old one can go on taking messages until its listen timeout (60 s), and those are lost: a call then
@@ -514,8 +515,8 @@ def guard_listen() -> None:
                     async for message in stream:
                         yield message
                 return
-            except (aiohttp.ClientPayloadError, aiohttp.ServerTimeoutError) as exc:
-                how = "stalled" if isinstance(exc, aiohttp.ServerTimeoutError) else "was cut"
+            except (aiohttp.ClientPayloadError, aiohttp.SocketTimeoutError) as exc:
+                how = "stalled" if isinstance(exc, aiohttp.SocketTimeoutError) else "was cut"
                 log.warning("hpc-bridge: the exchange's listen stream of %s %s (%s); listening again (academy#421)",
                             self.mailbox_id, how, exc)
                 await asyncio.sleep(self._retry_time_ms / 1000)

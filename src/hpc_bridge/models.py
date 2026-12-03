@@ -304,7 +304,8 @@ class JobInfo(BaseModel):
     `charged`: what it has billed (billing TRES × elapsed, never below the queue's minimum), `committed`: the most it
     can still bill (a running job's remaining walltime, a queued one's full walltime), both in `unit`. `meter_source`:
     sacct | qstat (read), squeue (sacct did not list it: held at its full walltime), missing (neither did: the same),
-    none (not read yet)."""
+    times (a swarm's job that ended with no listing to read: billed from its start to when it was seen gone, never past
+    its walltime), none (not read yet)."""
 
     job_id: str
     native_id: str | None = None

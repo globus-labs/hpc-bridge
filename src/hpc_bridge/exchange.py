@@ -96,6 +96,8 @@ class AcademyExchange:   # pragma: no cover - the live client: exercised by the 
         self._client_token: str | None = None
         self._expires_at: float | None = None
         self._runtimes: list[Any] = []
+        self._building = asyncio.Lock()   # one client at a time: concurrent calls share the one being built
+        self._rebuilt_at: float | None = None
 
     @classmethod
     def connect(cls) -> AcademyExchange:
@@ -130,25 +132,29 @@ class AcademyExchange:   # pragma: no cover - the live client: exercised by the 
         from .counterpart import client_timeout, guard_listen
 
         guard_listen()   # a cut or stalled listen stream must not silence this client, nor its collectors (#421)
-        if self._client is None or self._client_token != self._token:   # a new token: a client that sends it
-            old = self._client
-            self._factory = HttpExchangeFactory(self.url, additional_headers=self._headers(),
-                                                client_timeout=client_timeout())
-            self._client = await self._factory.create_user_client(start_listener=True)
-            self._client_token = self._token
-            if old is not None:     # the old client's listener closed, never left running on the old token
-                try:
-                    await old.close()
-                except Exception:  # noqa: BLE001 - closing what is being replaced: nothing more to do
-                    pass
-        return self._client
+        async with self._building:   # a renew round's gathered calls share ONE new client, never one each
+            if self._client is None or self._client_token != self._token:   # a new token: a client that sends it
+                old = self._client
+                self._factory = HttpExchangeFactory(self.url, additional_headers=self._headers(),
+                                                    client_timeout=client_timeout())
+                self._client = await self._factory.create_user_client(start_listener=True)
+                self._client_token = self._token
+                if old is not None:     # the old client's listener closed, never left running on the old token
+                    await _close_client(old)
+            return self._client
 
-    async def reconnect(self) -> None:
+    async def reconnect(self, at: float | None = None) -> None:
         """A new client (and listener) on the next call: one whose listener died of a refused reopen, or hangs on a
-        half-open stream after a sleep, is otherwise rebuilt only for a new token (swarm_nodes._renew asks once)."""
-        old, self._client = self._client, None
+        half-open stream after a sleep, is otherwise rebuilt only for a new token (swarm_nodes._renew asks once per
+        unheard swarm). `at`: the swarm loop's time of this look — a second ask in the same look is the same rebuild,
+        so k unheard swarms rebuild once. The old client is closed with a bound (`_close_client`)."""
+        if at is not None and at == self._rebuilt_at:
+            return
+        self._rebuilt_at = at
+        async with self._building:
+            old, self._client = self._client, None
         if old is not None:
-            await asyncio.gather(old.close(), return_exceptions=True)
+            await _close_client(old)
 
     async def new_mailbox(self) -> str:
         from academy.agent import Agent, action
@@ -189,6 +195,22 @@ class AcademyExchange:   # pragma: no cover - the live client: exercised by the 
         out = self._boxes.get(mailbox, [])
         self._boxes[mailbox] = []
         return out
+
+
+async def _close_client(client: Any) -> None:
+    """A replaced client, closed without holding up the caller (the swarm loop's look): bounded like every call to a
+    counterpart (swarm_nodes.CALL_TIMEOUT_S) — the exchange is likely unreachable when its client is replaced — and its
+    aiohttp session closed even when Academy's close raises or runs out of time (it terminates the client's mailbox
+    first; one left on the exchange is harmless)."""
+    from .swarm_nodes import CALL_TIMEOUT_S
+
+    try:
+        await asyncio.wait_for(client.close(), CALL_TIMEOUT_S)
+    except Exception:  # noqa: BLE001 - closing what is being replaced: its session is closed below all the same
+        pass
+    session = getattr(getattr(client, "_transport", None), "_session", None)
+    if session is not None and not session.closed:
+        await session.close()
 
 
 def _exchange_auth(fresh: bool = False) -> tuple[str | None, float | None]:   # pragma: no cover - a Globus sign-in

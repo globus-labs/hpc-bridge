@@ -150,6 +150,10 @@ def _first_install_never_answers(w, monkeypatch) -> list:
 
 
 async def test_an_install_with_no_result_past_its_ceiling_fails_the_submit_naming_it(tmp_path, monkeypatch):
+    # (attempt-4 review: past its ceiling alone it may be queued, still being set up; past the grace for a lost task,
+    # `warmth._overdue`, it has failed)
+    from hpc_bridge import warmth
+
     g = _fake_globus(monkeypatch)
     w = pbs_world(tmp_path)
     sid = (await _ask(w)).swarm.swarm_id
@@ -158,7 +162,7 @@ async def test_an_install_with_no_result_past_its_ceiling_fails_the_submit_namin
     first = await _as(w.app, COORD, "open_swarm", swarm_id=sid)
     assert first.phase == "open" and first.job is None, first                  # still being set up
     for h in w.app.tasks.values():                                             # its ceiling passes, no result
-        h.submitted_at -= h.ceiling_s + 1
+        h.submitted_at -= h.ceiling_s + warmth._LOST_TASK_GRACE_S + 1
     out = await _as(w.app, COORD, "open_swarm", swarm_id=sid)
     assert out.phase == "refused" and out.reason == "submit_failed", out
     assert "ceiling" in (out.notice or ""), out.notice
@@ -188,7 +192,8 @@ async def test_the_install_takes_the_facility_homes_install_lock(tmp_path, monke
     g = _fake_globus(monkeypatch)
     w = pbs_world(tmp_path)
     await _open(w, g)
-    assert (w.home / "flock.calls").read_text().split("\n")[0] == "flock 9"    # held for the whole install
+    assert (w.home / "flock.calls").read_text().split("\n")[0].endswith(" 9")   # held for the whole install
+    # (attempt-4 review: bounded, `flock -w`: tests/test_swarm_attempt4_r1.py)
     assert (w.home / ".hpc-bridge" / "counterpart" / "install.lock").exists()
 
 
