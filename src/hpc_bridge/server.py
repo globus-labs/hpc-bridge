@@ -1417,11 +1417,9 @@ def _refused_endpoint(app: AppCtx, why: str, reason: str = "swarm_worker") -> En
 
 
 async def _swarm_refusal(app: AppCtx, agent: Agent) -> tuple[str, str] | None:
-    """Whether a spend path is refused while a swarm is open (swarm_worker | swarm_open), after ending any swarm job
-    a close path owes (a swarm whose deadline the roles' read just passed, say)."""
-    got = swarm.spend_refusal(app, agent)
-    await swarm_nodes.end_due(app)
-    return got
+    """Whether a spend path is refused while a swarm is open (swarm_worker | swarm_open). A swarm's owed end is the
+    loop's (swarm_nodes.run_stops), never this call's to wait on."""
+    return swarm.spend_refusal(app, agent)
 
 
 def _another_agents_yes_status(app: AppCtx, rt: ShapeRuntime) -> EndpointStatus:
@@ -1486,9 +1484,11 @@ async def _swarms_for_stop(app: AppCtx, swarms: str | None, op: str
         return _swarm_question(app, rows, op), [], []
     if swarms == "keep":
         return None, rows, []
-    for r in rows:
-        batch.ledger_of(app).update_swarm(r["id"], end_due=1)
-        await swarm_nodes.end_job(app, r["id"], f"{op}_endpoint(swarms=\"cancel\")")
+    for r in rows:   # a teardown reads until each job is gone (bounded): once deleted, its endpoint reads nothing
+        if op == "teardown":
+            await swarm_nodes.until_gone(app, r["id"], f"{op}_endpoint(swarms=\"cancel\")")
+        else:
+            await swarm_nodes.end_job(app, r["id"], f"{op}_endpoint(swarms=\"cancel\")")
     return None, [], rows
 
 

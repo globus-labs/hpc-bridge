@@ -206,7 +206,7 @@ async def test_a_qdel_with_no_listing_back_is_owed_again_and_never_said_to_have_
     first = await _as(w.app, COORD, "cancel", id=sid, mode="abort")
     assert not _RAN.search(first.notice or "") and "could not be sent yet" in (first.notice or ""), first
     row = _ledger().swarm(sid)
-    assert row["end_due"] == 1 and row.get("qdel_sent_at") is None, row       # owed again
+    assert row["stop"] == "qdel_due", row                                      # owed again
     second = await _as(w.app, COORD, "cancel", id=sid, mode="abort")
     assert w.sched.calls("qdel") == [["qdel", native]], w.sched.calls("qdel")
     assert "sent" in (second.notice or "") and not _RAN.search(second.notice or ""), second
@@ -224,8 +224,8 @@ async def test_close_with_no_listing_back_says_the_qdel_could_not_be_sent_yet(tm
     text = "\n".join(said)
     assert ok is False and "could not be sent yet" in text and f"qdel {native}" in text, text
     assert not _RAN.search(text) and "dead-man" in text, text
-    assert _ledger().swarm(sid)["end_due"] == 1 and w.sched.calls("qdel") == []
-    await swarm_nodes.end_due(w.app)                                           # the server's next look sends it
+    assert _ledger().swarm(sid)["stop"] == "qdel_due" and w.sched.calls("qdel") == []
+    await swarm_nodes.tick(w.app)                                              # the server's loop sends it
     assert w.sched.calls("qdel") == [["qdel", native]]
 
 
@@ -370,24 +370,28 @@ async def test_at_its_deadline_a_running_swarm_drains_and_never_qdels_at_once(tm
     sid = out.swarm.swarm_id
     h = (await _assign(w, sid, "w1")).handle
     m = tmp_path / "ckpt"
-    await _on(w, W1, h, f"trap 'echo TERM >> {m}; exit 0' TERM; while :; do sleep 0.1; done")
-    if path == "in_process":
-        w.app.swarms[sid]["deadline_at"] = time.time() - 1                    # its verified time is up
-        await _as(w.app, W1, "ensure_endpoint_up", shape="compute", confirm_spend=True)
-    else:
-        con = sqlite3.connect(_ledger().path)
-        con.execute("update swarm_confirm set iat = iat - 2 * 3600 - 1 where swarm_id = ?", (sid,))
-        con.commit()
-        con.close()
-        await _ask(w, agents=2)                                                # any ask sweeps the lapsed ones
-    assert w.sched.calls("qdel") == []                                         # D15: never a qdel at once
-    assert _settle(lambda: m.exists() and "TERM" in m.read_text())            # the checkpoint reached the command
-    row = _ledger().swarm(sid)
-    assert row["state"] == "closing" and row["stop_mode"] == "drain", row
-    w.clock.advance(counterpart.GRACE_S + 1)
-    await swarm_nodes.tick(w.app)
-    w.exchange.tick()
-    assert _settle(lambda: _job_ended(w)) and w.sched.calls("qdel") == []      # the lead exited after the grace
+    try:
+        await _on(w, W1, h, f"trap 'echo TERM >> {m}; exit 0' TERM; while :; do sleep 0.1; done")
+        if path == "in_process":
+            w.app.swarms[sid]["deadline_at"] = time.time() - 1                    # its verified time is up
+            await _as(w.app, W1, "ensure_endpoint_up", shape="compute", confirm_spend=True)
+        else:
+            con = sqlite3.connect(_ledger().path)
+            con.execute("update swarm_confirm set iat = iat - 2 * 3600 - 1 where swarm_id = ?", (sid,))
+            con.commit()
+            con.close()
+            await _ask(w, agents=2)                                                # any ask sweeps the lapsed ones
+        await swarm_nodes.tick(w.app)                                              # (stage B r2) the loop's first step
+        assert w.sched.calls("qdel") == []                                         # D15: never a qdel at once
+        assert _settle(lambda: m.exists() and "TERM" in m.read_text())            # the checkpoint reached the command
+        row = _ledger().swarm(sid)
+        assert row["state"] == "closing" and row["stop"] == "draining", row
+        w.clock.advance(counterpart.GRACE_S + 1)
+        await swarm_nodes.tick(w.app)
+        w.exchange.tick()
+        assert _settle(lambda: _job_ended(w)) and w.sched.calls("qdel") == []      # the lead exited after the grace
+    finally:                                                                   # never a loop left running
+        _reset_all(w)
 
 
 # ---- 8. the shell on the node ------------------------------------------------------------------------------------------

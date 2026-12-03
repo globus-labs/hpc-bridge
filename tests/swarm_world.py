@@ -214,6 +214,7 @@ class FakeExchange:
         self.calls: list[tuple[str, str, dict]] = []
         self._token = "xtok-0001-not-a-real-token"
         self.n_tokens = 1
+        self.expires_in = 48 * 3600.0    # a token's life from when it is minted (a test may shorten it)
         self.started: list[list[str]] = []
         self._sched: Any = None
         self._reaped: set[str] = set()
@@ -225,6 +226,10 @@ class FakeExchange:
 
     def token(self) -> str:
         return self._token
+
+    def token_expiry(self) -> float:
+        """When the token `token()` last gave expires (the world's clock)."""
+        return self.clock.t + self.expires_in
 
     def rotate(self) -> str:
         self.n_tokens += 1
@@ -344,6 +349,9 @@ class _ProcessClient:
 
     def token(self) -> str:
         return self.hub.token()
+
+    def token_expiry(self) -> float:
+        return self.hub.token_expiry()
 
     async def call(self, counterpart: str, action: str, args: dict, *, timeout: float = 10.0) -> dict:
         return await self.hub.call(counterpart, action, args, timeout=timeout)

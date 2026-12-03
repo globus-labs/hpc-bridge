@@ -1683,6 +1683,8 @@ async def test_a_confirmation_that_no_longer_verifies_ends_the_job(tmp_path, mon
     g.signed.clear()                                                           # Globus no longer vouches for it
     got = await _as(w.app, COORD, "open_swarm", swarm_id=out.swarm.swarm_id)
     assert got.phase == "refused", got
+    from hpc_bridge import swarm_nodes
+    await swarm_nodes.tick(w.app)                                      # (stage B r2) the loop ends what is owed
     _ended_by_id(w, out.job.native_id, out.swarm.swarm_id)
 
 
@@ -1692,6 +1694,8 @@ async def test_the_in_process_deadline_ends_the_job(tmp_path, monkeypatch):
     out = await _running(w, g, monkeypatch)
     w.app.swarms[out.swarm.swarm_id]["deadline_at"] = time.time() - 1          # its verified time is up
     await _as(w.app, W1, "ensure_endpoint_up", shape="compute", confirm_spend=True)   # roles are read (_held)
+    from hpc_bridge import swarm_nodes
+    await swarm_nodes.tick(w.app)                                      # (stage B r2) the loop ends what is owed
     _ended_by_id(w, out.job.native_id, out.swarm.swarm_id)
 
 
@@ -1704,6 +1708,8 @@ async def test_the_ledgers_sweep_of_lapsed_swarms_ends_their_jobs(tmp_path, monk
     con.commit()
     con.close()
     await _ask(w, agents=2)                                                    # any ask sweeps the lapsed ones
+    from hpc_bridge import swarm_nodes
+    await swarm_nodes.tick(w.app)                                      # (stage B r2) the loop ends what is owed
     _ended_by_id(w, out.job.native_id, out.swarm.swarm_id)
 
 

@@ -479,8 +479,7 @@ async def _settle(app: AppCtx, led: Ledger, row: dict[str, Any], *, collect: boo
     if verdict != "ok":
         app.swarms.pop(sid, None)
         if row["state"] == "open":   # an open swarm whose confirmation no longer verifies is closed — its job ended
-            led.close_swarm(sid, reason="its confirmation no longer verifies")
-            await swarm_nodes.end_due(app)
+            led.close_swarm(sid, reason="its confirmation no longer verifies")    # by the loop (run_stops)
             return _closed(led.swarm(sid) or row, f"its confirmation no longer verifies: {why}")
         return _question(row, reason="out_of_band" if verdict == "none" else "confirmation_invalid",
                          why=why + ("" if verdict == "none" else " Ask the user to run the command again (a fresh "
@@ -489,7 +488,6 @@ async def _settle(app: AppCtx, led: Ledger, row: dict[str, Any], *, collect: boo
     if deadline <= time.time():
         app.swarms.pop(sid, None)
         led.close_swarm(sid, reason="its deadline passed", drain_at=deadline)   # D15: a drain, never a qdel at once
-        await swarm_nodes.end_due(app)
         return _closed(led.swarm(sid) or row, "its deadline passed")
     terms = SwarmTerms.model_validate(json.loads(row["terms"]))
     if row["state"] == "requested":
@@ -574,5 +572,4 @@ async def open_swarm(app: AppCtx, agent: Agent, *, agents: Any = None, walltime:
     row = led.ask_swarm(f"swm-{secrets.token_hex(6)}", facility=jobs.facility_key(app),
                         endpoint_id=app.state.endpoint_id, root_id=agent.root, coordinator=agent.id,
                         identity=identity, terms=dumped, digest=terms_digest(dumped), owner=batch.owner_of(app))
-    await swarm_nodes.end_due(app)   # the ask swept the lapsed swarms: their jobs are ended now
-    return await _settle(app, led, row, collect=False)
+    return await _settle(app, led, row, collect=False)   # the swarms the ask swept: the loop ends their jobs

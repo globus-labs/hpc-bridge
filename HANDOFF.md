@@ -41,9 +41,15 @@ the job dir (`_discover`, for an owner after a restart); the loop starts on any 
 facility; **a swarm lasts at most 47 h** (the token minted at the submit lives 48; no rotation — the coordinator's
 fallback, chosen); counterpart calls run off its event loop (`serve`); deadlines drain, never qdel at once; node
 commands under bash, the ssh launch through `sh -c`, `job.env` gives every node the job's scheduler variables; the
-Slurm launch line's `&; fi` syntax error fixed (found by the Linux check). Next: the live checks (the Academy client and
-its fresh token, ssh-started counterparts at job end, `mpiexec` from a non-lead node) with the user's plan and cap, then
-phase 4. academy-py is not a dependency: a swarm is refused at ask without it (the user's decision to add it).
+Slurm launch line's `&; fi` syntax error fixed (found by the Linux check). **Round 2** (`tests/test_swarm_phase3_r2.py`):
+one stop state (`stop`: drain_due | draining | lead_exit | qdel_due | qdel_sent) in place of five columns; owed stops
+are the loop's alone (no spend call waits); renewals before reads; a teardown waits (bounded) for a cancelled swarm's
+job to be gone; an unreadable closing swarm closes unconfirmed after deadline + walltime, naming the qdel; the token's
+expiry is checked against the deadline at the submit; discovered counterpart ids are confirmed by the counterpart.
+Next: the SHORT live Aurora checks — runbook (prepared, not run) in
+`.claude/worktrees/_live/aurora-swarm/RUNBOOK.md`; blocking first: nothing sets a real facility's `node_proxy` (A8)
+yet — with the user's plan and cap, then phase 4. academy-py is not a
+dependency: a swarm is refused at ask without it (the user's decision to add it).
 
 ## Swarm phase 2: agent-keyed state, `open_swarm`, the user's own confirmation (2026-12-02, branch `feat/swarm-phase2`) — BUILT, hermetic only
 

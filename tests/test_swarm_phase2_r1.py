@@ -68,6 +68,8 @@ async def test_a_swarm_past_its_deadline_is_closed_and_the_same_terms_can_be_ask
     assert again.phase == "needs_confirmation" and again.swarm.swarm_id != sid, again
     old = await _call(w.app, "open_swarm", agent=COORD, swarm_id=sid)
     assert old.phase == "refused" and old.reason == "closed", old
+    from hpc_bridge import swarm_nodes
+    await swarm_nodes.tick(w.app)                                      # (stage B r2) the loop ends what is owed
     assert _ledger().swarm(sid)["state"] == "closed"
     assert all(r["id_token"] is None for r in _rows("swarm_confirm", swarm_id=sid))   # deleted with the swarm
 

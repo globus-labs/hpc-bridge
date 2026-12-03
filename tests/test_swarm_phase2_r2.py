@@ -92,6 +92,8 @@ async def test_an_expired_swarm_is_closed_and_its_token_deleted_when_the_same_te
     w.app.swarms.clear()                                         # no server holds it
     again = await _ask(w, walltime="00:01:00")
     assert again.phase == "needs_confirmation" and again.swarm.swarm_id != sid, again
+    from hpc_bridge import swarm_nodes
+    await swarm_nodes.tick(w.app)                                      # (stage B r2) the loop ends what is owed
     assert _ledger().swarm(sid)["state"] == "closed"
     assert all(r["id_token"] is None for r in _rows("swarm_confirm", swarm_id=sid))
 
@@ -134,6 +136,8 @@ async def test_an_open_swarm_whose_confirmation_no_longer_verifies_is_closed_and
         monkeypatch.setattr(swarm, "login_identity", lambda app: OTHER)   # hpc-bridge now logged in as another
     out = await _call(w.app, "open_swarm", agent=COORD, swarm_id=sid)
     assert out.phase == "refused" and out.reason == "closed" and "open_swarm" in (out.notice or ""), out
+    from hpc_bridge import swarm_nodes
+    await swarm_nodes.tick(w.app)                                      # (stage B r2) the loop ends what is owed
     assert _ledger().swarm(sid)["state"] == "closed" and sid not in w.app.swarms
     assert all(r["id_token"] is None for r in _rows("swarm_confirm", swarm_id=sid))
     if why == "signature":

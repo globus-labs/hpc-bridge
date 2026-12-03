@@ -696,14 +696,12 @@ _ADDED_COLUMNS = {"batch": [("owner_start", "text"), ("want_at", "real"),
                           ("env", "text"),   # block environments: the env its job.sh activates (as a batch's)
                           ("blocks", "integer")],   # batch phase 3a: a campaign's reservation, its pool's max_blocks
                   # swarm phase 3: its job ('submitting' while a process holds the submit), envelope, own collector
-                  # mailbox, the owner's heartbeat, the coordinator's last call, an end the next look owes it, a stop
-                  # asked for (drain|abort, and when), when the token file was last written, the job's start (stime)
-                  # (stage B r1) when the qdel was sent with evidence it ran (the listing came back after it), and when
-                  # a drain's TERM went out
+                  # mailbox, the owner's heartbeat, the coordinator's last call, the job's start (stime), and where a
+                  # closing swarm's stop is (`stop`, one of swarm_nodes.STOPS; `stop_at` when a drain counts from,
+                  # `stop_step_at` when its last step — the TERM, the qdel — went out)
                   "swarm": [("job_id", "text"), ("envelope_id", "text"), ("mailbox", "text"), ("heartbeat", "real"),
-                            ("coordinator_call", "real"), ("end_due", "integer default 0"), ("stop_mode", "text"),
-                            ("stop_at", "real"), ("token_at", "real"), ("started_at", "real"),
-                            ("qdel_sent_at", "real"), ("term_sent_at", "real")],
+                            ("coordinator_call", "real"), ("started_at", "real"), ("stop", "text default 'none'"),
+                            ("stop_at", "real"), ("stop_step_at", "real")],
                   # the asking server's pid namespace (Linux: /proc/self/ns/pid) — a pid of another namespace sharing
                   # the state dir is never read here as gone (the restart block review's liveness nit) — and its
                   # machine's stable identity (review round 2: never the hostname, which a laptop's network changes)
@@ -1802,19 +1800,18 @@ class Ledger:
     def _close_swarm(self, c: sqlite3.Connection, swarm_id: str, reason: str, at: float,
                      drain_at: float | None = None) -> None:
         """Close a swarm — or, while a job of it may still bill (its job id, or a submit in flight), mark it `closing`
-        with its end owed (`end_due`): swarm_nodes.end_job ends the job and closes it once the scheduler lists the job
-        no more. `drain_at` (its deadline, D15): a drain from then is owed instead — TERM, the grace, then the job
-        ends (swarm_nodes.end_due). Either way its tokens are deleted and its handles retired."""
+        with its stop owed: `qdel_due` (swarm_nodes.end_job ends the job and closes the swarm once the scheduler lists
+        the job no more), or with `drain_at` (its deadline, D15) `drain_due` from then — TERM, the grace, then the job
+        ends (swarm_nodes.run_stops). Either way its tokens are deleted and its handles retired."""
         r = c.execute("select job_id, state from swarm where id = ?", (swarm_id,)).fetchone()
         if r is None or r["state"] == "closed":
             return
         if r["job_id"] and r["state"] != "closing" and drain_at is not None and r["job_id"] != "submitting":
-            c.execute("update swarm set state = 'closing', close_reason = coalesce(close_reason, ?), end_due = 0, "
-                      "stop_mode = 'drain', stop_at = ?, term_sent_at = null where id = ?",
-                      (reason, drain_at, swarm_id))
+            c.execute("update swarm set state = 'closing', close_reason = coalesce(close_reason, ?), "
+                      "stop = 'drain_due', stop_at = ?, stop_step_at = null where id = ?", (reason, drain_at, swarm_id))
         elif r["job_id"] and r["state"] != "closing":
-            c.execute("update swarm set state = 'closing', close_reason = coalesce(close_reason, ?), end_due = 1 "
-                      "where id = ?", (reason, swarm_id))
+            c.execute("update swarm set state = 'closing', close_reason = coalesce(close_reason, ?), "
+                      "stop = 'qdel_due' where id = ?", (reason, swarm_id))
         elif not r["job_id"]:
             c.execute("update swarm set state = 'closed', closed_at = ?, close_reason = coalesce(close_reason, ?) "
                       "where id = ?", (at, reason, swarm_id))
@@ -1967,7 +1964,7 @@ class Ledger:
         """A closing swarm whose job the scheduler lists no more (or that never had one): closed."""
         at = time.time() if now is None else now
         with self._tx(immediate=True) as c:
-            c.execute("update swarm set state = 'closed', closed_at = ?, end_due = 0, "
+            c.execute("update swarm set state = 'closed', closed_at = ?, "
                       "close_reason = coalesce(close_reason, ?) where id = ? and state != 'closed'",
                       (at, reason, swarm_id))
             c.execute("update swarm_confirm set id_token = null where swarm_id = ?", (swarm_id,))

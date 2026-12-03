@@ -66,6 +66,7 @@ class AcademyExchange:   # pragma: no cover - the live client: exercised by the 
         self._factory: Any = None
         self._client: Any = None
         self._client_token: str | None = None
+        self._expires_at: float | None = None
         self._runtimes: list[Any] = []
 
     @classmethod
@@ -80,8 +81,13 @@ class AcademyExchange:   # pragma: no cover - the live client: exercised by the 
     def token(self) -> str | None:
         """A token minted now (48 h from here): the one a swarm's counterparts are given at its submit; this client's
         own calls switch to it too (`_user`)."""
-        self._token = _exchange_token(fresh=True)
+        self._token, self._expires_at = _exchange_auth(fresh=True)
         return self._token
+
+    def token_expiry(self) -> float | None:
+        """When the token `token()` last minted expires (epoch seconds; None: not known). The submit refuses a swarm
+        whose deadline it would not reach."""
+        return self._expires_at
 
     def _headers(self) -> dict[str, str]:
         return {"Authorization": f"Bearer {self._token}"} if self._token else {}
@@ -90,9 +96,15 @@ class AcademyExchange:   # pragma: no cover - the live client: exercised by the 
         from academy.exchange.cloud.client import HttpExchangeFactory
 
         if self._client is None or self._client_token != self._token:   # a new token: a client that sends it
+            old = self._client
             self._factory = HttpExchangeFactory(self.url, additional_headers=self._headers())
             self._client = await self._factory.create_user_client(start_listener=True)
             self._client_token = self._token
+            if old is not None:     # the old client's listener closed, never left running on the old token
+                try:
+                    await old.close()
+                except Exception:  # noqa: BLE001 - closing what is being replaced: nothing more to do
+                    pass
         return self._client
 
     async def new_mailbox(self) -> str:
@@ -136,13 +148,18 @@ class AcademyExchange:   # pragma: no cover - the live client: exercised by the 
         return out
 
 
-def _exchange_token(fresh: bool = False) -> str | None:   # pragma: no cover - needs the user's Globus sign-in
-    """A token for the exchange's scope from hpc-bridge's own Globus login; `fresh`: minted now (a refresh), so it
-    lives its full 48 h. None only for an exchange of the user's own (HPC_BRIDGE_EXCHANGE_URL) with no scope set."""
+def _exchange_token() -> str | None:   # pragma: no cover - needs the user's Globus sign-in
+    return _exchange_auth()[0]
+
+
+def _exchange_auth(fresh: bool = False) -> tuple[str | None, float | None]:   # pragma: no cover - a Globus sign-in
+    """(a token for the exchange's scope from hpc-bridge's own Globus login, when it expires); `fresh`: minted now (a
+    refresh), so it lives its full 48 h. (None, None) only for an exchange of the user's own (HPC_BRIDGE_EXCHANGE_URL)
+    with no scope set."""
     scope = os.environ.get("HPC_BRIDGE_EXCHANGE_SCOPE", "").strip()
     if not scope:
         if os.environ.get("HPC_BRIDGE_EXCHANGE_URL", "").strip():
-            return None
+            return None, None
         raise ExchangeUnavailable("no scope is set for the exchange (HPC_BRIDGE_EXCHANGE_SCOPE): hpc-bridge cannot "
                                   "sign in to it")
     try:
@@ -155,6 +172,8 @@ def _exchange_token(fresh: bool = False) -> str | None:   # pragma: no cover - n
         authorizer = app.get_authorizer(rs)
         if fresh and hasattr(authorizer, "handle_missing_authorization"):
             authorizer.handle_missing_authorization()   # a refresh: a new access token, its 48 h from now
-        return str(authorizer.get_authorization_header()).removeprefix("Bearer ").strip() or None
+        tok = str(authorizer.get_authorization_header()).removeprefix("Bearer ").strip() or None
+        exp = getattr(authorizer, "expires_at", None)   # a renewing authorizer's, in epoch seconds
+        return tok, (float(exp) if exp is not None else None)
     except Exception as exc:
         raise ExchangeUnavailable(f"no token for the exchange: {type(exc).__name__}: {exc}"[:300]) from exc
