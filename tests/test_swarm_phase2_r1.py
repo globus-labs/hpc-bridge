@@ -54,11 +54,17 @@ def _refused_role(out) -> bool:
 async def test_a_swarm_past_its_deadline_is_closed_and_the_same_terms_can_be_asked_again(tmp_path, monkeypatch):
     g = _fake_globus(monkeypatch)
     w = _world(tmp_path)
-    sid = (await _opened(w, g, walltime="00:00:01")).swarm.swarm_id     # (fix round 2: the deadline is no column)
-    time.sleep(3)                                                       # its one second, from the user's sign-in
+    # (flipped by swarm phase 3: a swarm's open submits its job, which a one-second deadline would outrun — so the
+    # swarm gets a minute and its time is then made up: the sign-in an hour back, as the verified deadline counts)
+    sid = (await _opened(w, g, walltime="00:01:00")).swarm.swarm_id     # (fix round 2: the deadline is no column)
+    w.app.swarms[sid]["deadline_at"] = time.time() - 1
+    con = sqlite3.connect(_ledger().path)
+    con.execute("update swarm_confirm set iat = iat - 3600 where swarm_id = ?", (sid,))
+    con.commit()
+    con.close()
     out = await _call(w.app, "ensure_endpoint_up", agent=W1, shape="compute", confirm_spend=True)
     assert not _refused_role(out), out                                  # the roles lapsed with the deadline
-    again = await _ask(w, walltime="00:00:01")                          # the same terms, asked again
+    again = await _ask(w, walltime="00:01:00")                          # the same terms, asked again
     assert again.phase == "needs_confirmation" and again.swarm.swarm_id != sid, again
     old = await _call(w.app, "open_swarm", agent=COORD, swarm_id=sid)
     assert old.phase == "refused" and old.reason == "closed", old
@@ -256,6 +262,9 @@ async def test_the_user_closes_a_swarm_from_the_terminal(tmp_path, monkeypatch, 
     sid = (await _opened(w, g)).swarm.swarm_id
     monkeypatch.setattr(server.mcp, "run", lambda *a, **k: pytest.fail("the MCP server started"))
     monkeypatch.setattr(sys, "argv", ["hpc-bridge", "close", sid])
+    from hpc_bridge import confirm  # phase 3: close ends the swarm's job over its endpoint's login shape (the world's)
+
+    monkeypatch.setattr(confirm, "_login_runner_for", lambda row: lambda cmd: w.login.submit(cmd).result().stdout)
     try:
         rc = server.main()
     except SystemExit as exc:
@@ -349,10 +358,12 @@ async def test_two_servers_asking_the_same_at_once_make_one_swarm(tmp_path, monk
     assert len(set(got)) == 1 and len(_rows("swarm", coordinator="conv-x")) == 1
 
 
-def test_the_tool_description_is_short_and_the_terms_promise_no_phase_three():
+def test_the_tool_description_is_short_and_the_terms_show_the_dead_man_time():
+    """Flipped by swarm phase 3: the dead-man switch is built, so the terms the user confirms show its time (D19); the
+    deadline's behaviour (drain) is fixed, never a term."""
     from hpc_bridge import server
     from hpc_bridge.models import SwarmTerms
 
     tools = {t.name: t for t in asyncio.run(server.mcp.list_tools())}
     assert len((tools["open_swarm"].description or "").split()) <= 150
-    assert not {"at_deadline", "dead_man_minutes"} & set(SwarmTerms.model_fields)
+    assert "dead_man_minutes" in SwarmTerms.model_fields and "at_deadline" not in SwarmTerms.model_fields

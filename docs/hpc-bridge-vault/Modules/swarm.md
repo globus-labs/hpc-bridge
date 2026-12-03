@@ -1,7 +1,9 @@
 # swarm.py
 
 > [!abstract] Role
-> Swarms, phase 2: the swarm's budget, opened only on the user's own confirmation. `open_swarm` states what a swarm may start, as the scheduler line a user would write, with its worst case. It opens only after the USER confirms those exact terms in their own terminal (`hpc-bridge confirm`, [[confirm]]). While a swarm is open in this server, only the agent that asked for it (its coordinator) may start spend. It ends at its deadline, by `cancel("swm-…")` from its coordinator, or by `hpc-bridge close` from the user. Nothing is submitted in phase 2. Design: [[Agent swarms]] §5–§7, §13 "Phase 2, as built".
+> Swarms: the swarm's budget, opened only on the user's own confirmation. `open_swarm` states what a swarm may start, as the scheduler line a user would write, with its worst case and its dead-man time. It opens only after the USER confirms those exact terms in their own terminal (`hpc-bridge confirm`, [[confirm]]); collecting that confirmation submits the swarm's ONE job ([[swarm_nodes]], phase 3). While a swarm is open, its workers may not start spend and its coordinator's other billed paths are refused (`swarm_open`). It ends at its deadline, by `cancel("swm-…")` from its coordinator, or by `hpc-bridge close` from the user, each ending its job. Design: [[Agent swarms]] §5–§7, §13 "Phase 2, as built" and "Phase 3, as built".
+>
+> **Phase 3 changes:** refused at ask — a separate-mode swarm (`separate_mode`), a client with no per-agent `_meta` (`one_agent`), a cap over `HPC_BRIDGE_ENVELOPE_MAX` (`envelope_ceiling`), a `dead_man_minutes` outside 15–1440 (`invalid`); the PBS line asks `-l place=scatter:excl`; `_settle` and `open_swarm` are async (the submit, and `swarm_nodes.end_due` after a close path); roles are `spend_refusal` (below the old `worker_refusal`), read from the ledger in any process.
 
 ## What it does
 

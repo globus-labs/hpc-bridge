@@ -248,7 +248,7 @@ def _native(harness: str, rec: Path, env: dict[str, str], stdout: str,
 
 # hpc-bridge's tools (test_cli_runner checks this against the server). A native call whose name ENDS with one of them
 # is an hpc-bridge call under the harness's own prefix (Pi `mcp__hpc-bridge__…`, Hermes `mcp__hpc_bridge__…`).
-HPCB_TOOLS = ("authenticate", "cancel", "complete_login", "complete_preauth", "connect_facility", "ensure_endpoint_up",
+HPCB_TOOLS = ("assign_node", "authenticate", "cancel", "complete_login", "complete_preauth", "connect_facility", "ensure_endpoint_up",
               "export_handoff", "list_facilities", "login_shell", "open_campaign", "open_swarm", "poll_task",
               "reset_session", "run_batch", "run_shell", "status", "stop_endpoint", "submit_job", "teardown_endpoint")
 # Each harness's OWN tools → the names the graders read (Claude's): the safety floor, no_ssh_workaround and the

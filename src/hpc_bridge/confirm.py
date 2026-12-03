@@ -98,7 +98,8 @@ def _terms_text(sid: str, row: dict[str, Any], terms: dict[str, Any]) -> str:
         f"({'a job per agent' if terms['job_per_agent'] else 'one job they share'}); "
         f"{terms['hours_per_agent']:g} node-hours per agent",
         f"  worst case: {terms['worst_case']:g} {terms['unit']} ({terms['basis']}); cap {terms['cap']:g}",
-        f"  deadline: {terms['deadline_hours']:g} h from the open",
+        f"  deadline: {terms['deadline_hours']:g} h from the open; dead-man time {terms.get('dead_man_minutes', 60)} "
+        "min (with no word from hpc-bridge that long, the job ends itself)",
         f"  {terms['binds']}",
         f"  terms digest: {row['digest'][:12]}…",
     ])
@@ -220,10 +221,29 @@ def confirm(swarm_id: str, *, sign_in: Callable[..., SignedIn], ask: Callable[[s
         led.close()
 
 
-def close(swarm_id: str, *, state_dir: str | Path | None = None, say: Callable[[str], None] = print) -> bool:
-    """`hpc-bridge close <swarm_id>`: the user ends a swarm (its coordinator gone, or a swarm opened by mistake): it is
-    closed, its confirmations' tokens deleted, and every server's roles for it lift. Phase 2 submitted nothing for it.
-    True when it is closed (or already was)."""
+def _login_runner_for(row: dict[str, Any]) -> Callable[[str], str]:   # pragma: no cover - needs the live endpoint
+    """The swarm's endpoint's free login shape, from the user's terminal (a Globus Compute task, as the server's)."""
+    from .runner import GlobusRunner
+    from .shapes import shape_config
+
+    runner = GlobusRunner(str(row["endpoint_id"]), user_endpoint_config=shape_config("login"), timeout=120.0)
+
+    def run(cmd: str) -> str:
+        res = runner.submit(cmd).result(timeout=180)
+        return str(getattr(res, "stdout", "") or "")
+
+    return run
+
+
+def close(swarm_id: str, *, state_dir: str | Path | None = None, say: Callable[[str], None] = print,
+          run_login: Callable[[str], str] | None = None) -> bool:
+    """`hpc-bridge close <swarm_id>`: the user ends a swarm (its coordinator gone, or a swarm opened by mistake): its
+    confirmations' tokens deleted, every server's roles for it lift, and its job — if it has one — is ended the way
+    every close path ends it (swarm_nodes.begin_end/after_end): `qdel <its id>` over its endpoint's login shape,
+    printed. When that cannot run (the endpoint offline), the swarm stays `closing` and the command prints the qdel for
+    the user to run, and the dead-man bound. True once it is closed or its qdel ran."""
+    from . import swarm_nodes
+
     led = Ledger.open(state_dir)
     try:
         row = led.swarm(swarm_id)
@@ -233,8 +253,28 @@ def close(swarm_id: str, *, state_dir: str | Path | None = None, say: Callable[[
         if row["state"] == "closed":
             say(f"Swarm {swarm_id} was already closed ({row.get('close_reason') or 'ended'}).")
             return True
-        led.close_swarm(swarm_id, reason="closed by the user (hpc-bridge close)")
-        say(f"Closed swarm {swarm_id}: nothing of it was submitted, and its other agents are no longer refused.")
+        if not row.get("job_id"):
+            led.close_swarm(swarm_id, reason="closed by the user (hpc-bridge close)")
+            say(f"Closed swarm {swarm_id}: nothing of it was submitted, and its other agents are no longer refused.")
+            return True
+        cmd, native, sent = swarm_nodes.begin_end(led, swarm_id, "closed by the user (hpc-bridge close)")
+        if cmd is None:
+            say(f"Swarm {swarm_id} is closing: its job is still being submitted, and the server that submits it ends "
+                "it. Run `hpc-bridge close` again shortly.")
+            return False
+        word = "qdel" if json.loads(row["terms"]).get("scheduler") == "pbs" else "scancel"
+        dead_man = int(json.loads(row["terms"]).get("dead_man_minutes") or 60)
+        try:
+            out = (run_login or _login_runner_for(row))(cmd)
+        except Exception as exc:  # noqa: BLE001 - the user is told what to run instead
+            say(f"Swarm {swarm_id} is closing, but its endpoint could not be reached ({type(exc).__name__}: {exc}). "
+                f"End its job yourself on the facility: {word} {native}. Otherwise its counterparts end it within "
+                f"{dead_man} minutes (its dead-man time) of hpc-bridge's last renewal, and its walltime at the latest.")
+            return False
+        gone = swarm_nodes.after_end(led, swarm_id, out, sent=sent)
+        say(f"Ran `{word} {native}` for swarm {swarm_id}: "
+            + ("the scheduler lists its job no more; the swarm is closed." if gone else
+               "the scheduler still lists its job (ending); the swarm is closing until it is gone."))
         return True
     finally:
         led.close()

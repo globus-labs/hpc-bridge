@@ -18,21 +18,24 @@ internal hostile pbs_mep slices nersc`) and **4 network topologies** (`in_networ
 `HPCB_FAKE_TOPOLOGY`: where the client sits; `topology_roundtrip`) that is now the main regression backbone; the lab
 cluster is the real-hardware check.
 
-## Swarm phase 3: the shared job, a counterpart per node, nodes as handles (2026-12-02, branch `feat/swarm-phase3`) — STAGE A (failing tests only)
+## Swarm phase 3: the shared job, a counterpart per node, nodes as handles (2026-12-02, branch `feat/swarm-phase3`) — BUILT, hermetic only
 
-What it is: a confirmed shared swarm becomes ONE Jobs-mode job whose job.sh starts a counterpart on each node; the
-coordinator hands nodes out with `assign_node` (tool 20), workers use them with `run_shell(node="hnd-…")` and give them
-back with `cancel("hnd-…")`; leases, a dead-man switch in the job, `swarms=` on the stops. No product code yet: the
-proposed surface is in the vault (`Planned/Agent swarms.md` §13 "Phase 3, stage A"), the red tests in
-`tests/test_swarm_phase3.py` (world: `tests/swarm_world.py`) and `agentic/harness/test_swarm_phase3_scenarios.py`
-(cells `swarm_shared_assign_release`, `swarm_guard_rails`, `swarm_abort_scoped`, `swarm_stop_asks`; out of the sweep
-until phase 4's Aurora-shaped profile). Revised after review round 1 and the user's rulings (2026-12-02): one new
-tool `assign_node(swarm_id, worker)` (any free node), `open_swarm(dead_man_minutes=60)` (15 min–24 h), separate mode
-and one-agent clients refused at ask, the coordinator's other billed paths refused while its swarm is open, no PBS
-command on a compute node (the job ends when the lead counterpart exits), one `end_job` for every close path. The
-per-node launch (O3) is settled live on Aurora (job 9153546): `ssh <host> 'nohup … &'` from the head node (never
-`mpiexec`; `pbsdsh` has no `-u`); compute nodes reach the exchange only through ALCF's proxy, given to the counterpart
-alone (A8). Next: stage B (product code), then phase 4's live cells.
+What it is: a confirmed shared swarm becomes ONE Jobs-mode job whose job.sh starts a counterpart on each node
+(`src/hpc_bridge/counterpart.py`, shipped and laid down in `~/.hpc-bridge/counterpart/`); the coordinator hands nodes
+out with `assign_node` (tool 20), workers use them with `run_shell(node="hnd-…")` and `poll_task`, and give them back
+with `cancel("hnd-…")`; the owner process renews the leases on its tick (`swarm_nodes.tick`; takeover of a dead
+owner), the counterparts end the job themselves after the swarm's dead-man time (`open_swarm(dead_man_minutes=60)`,
+15 min–24 h) or at its deadline; every close path ends the job through `swarm_nodes.end_job` (`qdel <id>`, `closing`
+until the scheduler lists it no more), `hpc-bridge close` included; `swarms=` on the stops; billed node-hours from
+`stime` as busy/held/free/starting/lost. Separate mode and one-agent clients are refused at ask; the coordinator's other
+billed paths are refused while its swarm is open. The per-node launch (O3) is settled live on Aurora (job 9153546):
+`ssh <host> 'nohup … &'` from the head node (never `mpiexec`); compute nodes reach the exchange only through ALCF's
+proxy, given to the counterpart alone (A8). Vault: `Planned/Agent swarms.md` §13 "Phase 3, as built"; modules
+`swarm_nodes`, `counterpart`, `exchange`. Tests: `tests/test_swarm_phase3.py` (world `tests/swarm_world.py`),
+`agentic/harness/test_swarm_phase3_scenarios.py` (cells `swarm_shared_assign_release`, `swarm_guard_rails`,
+`swarm_abort_scoped`, `swarm_stop_asks`, green against the real tools in-process; out of the sweep until phase 4's
+Aurora-shaped profile). Next: the live checks (the Academy client, the exchange token's scope, `write_secret` as a
+Compute function, ssh-started counterparts at job end) with the user's plan and cap, then phase 4.
 
 ## Swarm phase 2: agent-keyed state, `open_swarm`, the user's own confirmation (2026-12-02, branch `feat/swarm-phase2`) — BUILT, hermetic only
 

@@ -1,0 +1,474 @@
+"""The counterpart: one small program per node of a swarm's job (swarm phase 3; vault `Planned/Agent swarms.md` §10).
+
+What it is: the swarm's job script starts one counterpart on each of its nodes (the first one, the lead, in the
+script's foreground). It is the node's shell for the agent that holds the node: it runs the agent's commands in
+sessions that keep their working directory and environment, reports how they end, and keeps nothing else. It hears a
+lease renewal from hpc-bridge every minute or so; when none has come for the swarm's dead-man time (or the swarm's
+deadline passes), it sends its commands TERM, waits a grace, kills them and stops. The lead stopping ends the job
+(the job script exits), so no command of the scheduler's runs on a compute node.
+
+This file is shipped as it is to the facility and run with its own venv's Python: the standard library only at
+import, Academy (the exchange client) only in `main()`. `Node` is the whole of its behaviour and is what the tests
+drive; `main()` only wires it to the exchange (JSON only: a pickled call is refused before it is read).
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import signal
+import stat
+import subprocess
+import time
+import uuid
+from collections.abc import Callable
+from typing import Any
+
+HEARTBEAT_S = 30.0        # a pushed heartbeat this often
+GRACE_S = 120.0           # between the TERM of a wind-down and the kill
+TAIL_CHARS = 8000         # a command's output is returned cut to its last this many characters
+WORK_MARKER = "HPCB_SWARM_WORK"   # every command runs with it: "<counterpart id>/<session>"
+_OWN_VARS = ("HPCB_COUNTERPART_",)   # the counterpart's own settings: never a command's
+_SIGNALS = {"TERM": signal.SIGTERM, "INT": signal.SIGINT, "USR1": signal.SIGUSR1, "USR2": signal.SIGUSR2,
+            "HUP": signal.SIGHUP, "CONT": signal.SIGCONT, "KILL": signal.SIGKILL}
+_SKIP_ENV = ("PWD", "OLDPWD", "SHLVL", "_")
+
+
+class _Command:
+    def __init__(self, ticket: str, session: str, request: str | None, proc: subprocess.Popen[bytes], out: str):
+        self.ticket, self.session, self.request, self.proc, self.out = ticket, session, request, proc, out
+        self.killed = False
+        self.reported = False
+
+
+class Node:
+    """One node's counterpart. `act(action, args)` is every call the exchange delivers (JSON in, JSON out);
+    `tick()` is its own timer (heartbeats, command exits, the deadline, the dead-man switch); events go to `push`."""
+
+    def __init__(self, *, swarm_id: str, job_id: str, node: int, dir: str, dead_man_s: float,  # noqa: A002
+                 deadline: float, mailbox: str, native: str, scheduler: str = "pbs", lead: bool = False,
+                 host: str = "", proxy: str | None = None, clock: Callable[[], float] = time.time,
+                 push: Callable[[dict[str, Any]], Any] | None = None, grace_s: float = GRACE_S,
+                 heartbeat_s: float = HEARTBEAT_S) -> None:
+        self.id = str(uuid.uuid4())
+        self.swarm_id, self.job_id, self.node, self.dir = swarm_id, job_id, int(node), dir
+        self.dead_man_s, self.deadline, self.mailbox = float(dead_man_s), float(deadline), mailbox
+        self.native, self.scheduler, self.lead, self.host = native, scheduler, bool(lead), host
+        self.proxy = proxy   # for the counterpart's own traffic to the exchange only
+        self.own_env_keys: set[str] = set()   # variables main() set for its own client: never a command's
+        self.clock, self._push = clock, push
+        self.grace_s, self.heartbeat_s = float(grace_s), float(heartbeat_s)
+        now = clock()
+        self.last_heard = now
+        self.last_beat = now
+        self.seq = 0
+        self.stopped = False
+        self.winding: tuple[str, float] | None = None   # (why, when the TERM went out)
+        self.started_late = now >= self.deadline
+        self.commands: dict[str, _Command] = {}
+        self.requests: dict[str, str] = {}
+        self.n = 0
+
+    # ---- events -----------------------------------------------------------------------------------------------
+    def _event(self, kind: str, **kw: Any) -> None:
+        self.seq += 1
+        ev = {"kind": kind, "swarm": self.swarm_id, "job": self.job_id, "node": self.node, "host": self.host,
+              "counterpart": self.id, "seq": self.seq, "t": self.clock(), **kw}
+        if self._push is not None:
+            try:
+                self._push(ev)
+            except Exception:  # noqa: BLE001 - a lost event is the collector's silence, never the node's failure
+                pass
+
+    def announce(self) -> None:
+        self._event("started", lead=self.lead, native=self.native, mailbox=self.mailbox)
+        if self.started_late:
+            self._stop("deadline")
+
+    # ---- the session shell --------------------------------------------------------------------------------------
+    def _session_dir(self, session: str) -> str:
+        d = os.path.join(self.dir, f"node{self.node}", session)
+        os.makedirs(d, exist_ok=True)
+        return d
+
+    def _env(self, session: str) -> dict[str, str]:
+        env = {k: v for k, v in os.environ.items()
+               if not k.startswith(_OWN_VARS) and k not in self.own_env_keys}
+        env[WORK_MARKER] = f"{self.id}/{session}"
+        return env
+
+    def _run(self, session: str, command: str, request: str | None) -> dict[str, Any]:
+        if request and request in self.requests:
+            return {"ticket": self.requests[request]}
+        sd = self._session_dir(session)
+        self.n += 1
+        ticket = str(self.n)
+        cmd_file = os.path.join(sd, f"{ticket}.sh")
+        with open(cmd_file, "w") as fh:
+            fh.write(command + "\n")
+        out = os.path.join(sd, f"{ticket}.out")
+        skip = "|".join(_SKIP_ENV)
+        wrapper = (
+            f'cd "$(cat {_q(sd)}/cwd 2>/dev/null || echo {_q(self.dir)})" 2>/dev/null || cd {_q(self.dir)}; '
+            f'[ -f {_q(sd)}/env ] && . {_q(sd)}/env; '
+            f'. {_q(cmd_file)}; __hpcb_rc=$?; '
+            f'pwd > {_q(sd)}/cwd.new && mv {_q(sd)}/cwd.new {_q(sd)}/cwd; '
+            f"export -p | grep -v -E '^(export|declare -x) ({skip})=' > {_q(sd)}/env.new && "
+            f'mv {_q(sd)}/env.new {_q(sd)}/env; '
+            'exit $__hpcb_rc')
+        with open(out, "wb") as fh:
+            proc = subprocess.Popen(["/bin/sh", "-c", wrapper], stdin=subprocess.DEVNULL, stdout=fh,
+                                    stderr=subprocess.STDOUT, env=self._env(session), start_new_session=True)
+        self.commands[ticket] = _Command(ticket, session, request, proc, out)
+        if request:
+            self.requests[request] = ticket
+        return {"ticket": ticket}
+
+    def _tail(self, c: _Command) -> tuple[str, bool]:
+        try:
+            size = os.path.getsize(c.out)
+            with open(c.out, "rb") as fh:
+                if size > TAIL_CHARS:
+                    fh.seek(size - TAIL_CHARS)
+                data = fh.read()
+        except OSError:
+            return "", False
+        return data.decode("utf-8", "replace"), size > TAIL_CHARS
+
+    def _poll(self, ticket: str, wait_s: float) -> dict[str, Any]:
+        c = self.commands.get(str(ticket))
+        if c is None:
+            return {"refused": f"no command {ticket!r} on this node"}
+        try:
+            c.proc.wait(timeout=max(0.0, min(float(wait_s or 0), 60.0)))
+        except subprocess.TimeoutExpired:
+            pass
+        rc = c.proc.poll()
+        tail, cut = self._tail(c)
+        state = "running" if rc is None else ("killed" if c.killed else "exited")
+        return {"ticket": c.ticket, "session": c.session, "request": c.request, "state": state, "rc": rc,
+                "tail": tail, "truncated": cut}
+
+    # ---- the node's work: its commands' process groups, and what they detached (Linux: by the marker) ------------
+    def _groups(self, session: str | None = None) -> list[_Command]:
+        """The commands (of `session`, or every one) whose process group still has a process."""
+        live = []
+        for c in self.commands.values():
+            if session is not None and c.session != session:
+                continue
+            c.proc.poll()
+            try:
+                os.killpg(c.proc.pid, 0)
+            except (ProcessLookupError, PermissionError):
+                continue
+            live.append(c)
+        return live
+
+    def _marked(self, session: str | None = None) -> list[int]:
+        """The processes carrying this counterpart's marker (of `session`) outside its commands' live groups: what a
+        command detached with setsid. Read through /proc (Linux); none elsewhere. Never anything by uid alone."""
+        prefix = f"{WORK_MARKER}={self.id}/".encode()
+        exact = f"{WORK_MARKER}={self.id}/{session}".encode() if session is not None else None
+        groups = {c.proc.pid for c in self._groups()}
+        try:
+            pids = [int(p) for p in os.listdir("/proc") if p.isdigit()]
+        except OSError:
+            return []
+        found = []
+        for pid in pids:
+            if pid == os.getpid():
+                continue
+            try:
+                with open(f"/proc/{pid}/environ", "rb") as fh:
+                    env = fh.read().split(b"\0")
+                pgid = os.getpgid(pid)
+            except OSError:
+                continue
+            if any((e == exact) if exact is not None else e.startswith(prefix) for e in env) and pgid not in groups:
+                found.append(pid)
+        return found
+
+    @staticmethod
+    def _group_alive(pgid: int) -> bool:
+        try:
+            os.killpg(pgid, 0)
+        except (ProcessLookupError, PermissionError):
+            return False
+        return True
+
+    def _signal(self, sig: int, session: str | None = None) -> int:
+        n = 0
+        for c in self._groups(session):
+            try:
+                os.killpg(c.proc.pid, sig)
+                n += 1
+            except OSError:
+                pass
+            if sig == signal.SIGKILL:
+                c.killed = c.killed or c.proc.poll() is None
+        for pid in self._marked(session):
+            try:
+                os.kill(pid, sig)
+                n += 1
+            except OSError:
+                pass
+        return n
+
+    def _reset(self, session: str | None) -> dict[str, Any]:
+        live = [c for c in self.commands.values() if (session is None or c.session == session)
+                and c.proc.poll() is None]
+        killed = self._signal(signal.SIGKILL, session)
+        for c in live:
+            c.killed = True
+            try:
+                c.proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass
+        sessions = {c.session for c in self.commands.values()} if session is None else {session}
+        for s in sessions:
+            for name in ("cwd", "env"):
+                try:
+                    os.remove(os.path.join(self.dir, f"node{self.node}", s, name))
+                except OSError:
+                    pass
+        if session is None:
+            self._event("node_free")
+        return {"reset": sorted(sessions), "killed": killed}
+
+    def running(self) -> int:
+        return len(self._groups()) + len(self._marked())
+
+    # ---- the lease, the deadline, the dead-man switch -------------------------------------------------------------
+    def _wind_down(self, why: str, now: float) -> None:
+        if self.winding is None:
+            self.winding = (why, now)
+            if why == "dead_man":
+                self._event("lease_stale", heard_s=round(now - self.last_heard, 1))
+            self._signal(signal.SIGTERM)
+        elif now - self.winding[1] >= self.grace_s:
+            self._stop(why)
+
+    def _stop(self, why: str) -> None:
+        if self.stopped:
+            return
+        self._reset(None)
+        self.stopped = True
+        if self.lead:
+            self._event("ending", reason=why)
+
+    def tick(self, now: float | None = None) -> None:
+        if self.stopped:
+            return
+        t = self.clock() if now is None else now
+        if self.started_late:
+            self._stop("deadline")
+            return
+        for c in self.commands.values():
+            if not c.reported and c.proc.poll() is not None:
+                c.reported = True
+                self._event("command_exit", session=c.session, ticket=c.ticket, request=c.request,
+                            rc=c.proc.returncode)
+        if self.winding is not None:
+            self._wind_down(self.winding[0], t)
+        elif t >= self.deadline:
+            self._wind_down("deadline", t)
+        elif t - self.last_heard >= self.dead_man_s:
+            self._wind_down("dead_man", t)
+        if not self.stopped and t - self.last_beat >= self.heartbeat_s:
+            self.last_beat = t
+            self._event("heartbeat", running=self.running())
+
+    # ---- the actions --------------------------------------------------------------------------------------------
+    def status(self) -> dict[str, Any]:
+        now = self.clock()
+        sessions: dict[str, dict[str, list[str]]] = {}
+        for c in self.commands.values():
+            s = sessions.setdefault(c.session, {"running": []})
+            if c.proc.poll() is None:
+                s["running"].append(c.ticket)
+        return {"node": self.node, "host": self.host, "lead": self.lead, "swarm": self.swarm_id,
+                "lease_left_s": round(self.last_heard + self.dead_man_s - now, 3), "running": self.running(),
+                "sessions": sessions, "stopped": self.stopped, "winding": self.winding[0] if self.winding else None}
+
+    def act(self, action: Any, args: Any) -> dict[str, Any]:
+        """Every call the exchange delivers: JSON in, JSON out. An unknown action, or arguments that are not an
+        object, are refused."""
+        if not isinstance(args, dict):
+            return {"refused": "arguments must be a JSON object"}
+        try:
+            return self._act(str(action), args)
+        except (TypeError, ValueError, KeyError) as exc:
+            return {"refused": f"{type(exc).__name__}: {exc}"[:300]}
+
+    def _act(self, action: str, a: dict[str, Any]) -> dict[str, Any]:
+        if action == "status":
+            return self.status()
+        if action == "renew":
+            if self.stopped or self.winding is not None:
+                return {"refused": "this counterpart is stopping", "stopped": self.stopped}
+            self.last_heard = self.clock()          # its own clock: never the caller's times
+            return {"lease_until": self.last_heard + self.dead_man_s, "running": self.running()}
+        if action == "run":
+            if self.stopped or self.winding is not None:
+                return {"refused": "this counterpart is stopping: no new command"}
+            session, command = a.get("session"), a.get("command")
+            if not isinstance(session, str) or not session or not isinstance(command, str) or not command.strip():
+                return {"refused": "run needs a session and a command"}
+            request = a.get("request")
+            return self._run(session, command, str(request) if request else None)
+        if action == "poll":
+            return self._poll(str(a.get("ticket")), float(a.get("wait_s") or 0))
+        if action == "signal":
+            sig = _SIGNALS.get(str(a.get("sig") or "TERM").upper().removeprefix("SIG"))
+            if sig is None:
+                return {"refused": f"signal {a.get('sig')!r} is not one of {sorted(_SIGNALS)}"}
+            session = a.get("session")
+            return {"signalled": self._signal(sig, str(session) if session else None)}
+        if action == "reset":
+            session = a.get("session")
+            return self._reset(str(session) if session else None)
+        if action == "end":
+            if not self.lead:
+                return {"refused": "only the lead counterpart (node 0) ends the job"}
+            self._stop("end()")
+            return {"ending": True, "job": self.native}
+        return {"refused": f"no action {action!r}"}
+
+
+def _q(s: str) -> str:
+    return "'" + s.replace("'", "'\\''") + "'"
+
+
+# ---- the credential (A7): a private file, never an environment variable or an argument -----------------------------
+
+def read_credential(path: str) -> str | None:
+    """The exchange token in a 0600 file of the user's own; None when it is missing, or anyone else could read it."""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    if st.st_mode & (stat.S_IRWXG | stat.S_IRWXO) or st.st_uid != os.getuid():
+        return None
+    with open(path) as fh:
+        return fh.read().strip() or None
+
+
+def write_secret(rel: str, text: str) -> dict[str, Any]:
+    """Write `text` to ~/`rel`: its directory 0700, the file 0600 (sent to the login node as a function task, so the
+    text is in no shell's command line). Returns where, never the text."""
+    path = os.path.join(os.path.expanduser("~"), rel)
+    d = os.path.dirname(path)
+    os.makedirs(d, mode=0o700, exist_ok=True)
+    os.chmod(d, 0o700)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+        os.write(fd, (text.strip() + "\n").encode())
+    finally:
+        os.close(fd)
+    return {"path": path, "mode": "0600"}
+
+
+# ---- what the job script passes -------------------------------------------------------------------------------------
+
+def parse_args(argv: list[str]) -> dict[str, Any]:
+    p = argparse.ArgumentParser(prog="counterpart.py")
+    p.add_argument("--swarm", required=True)
+    p.add_argument("--job", required=True)
+    p.add_argument("--node", type=int, required=True)
+    p.add_argument("--dir", required=True)
+    p.add_argument("--dead-man-s", type=float, required=True)
+    p.add_argument("--deadline", type=float, required=True)
+    p.add_argument("--mailbox", required=True)
+    p.add_argument("--native", required=True)
+    p.add_argument("--scheduler", default="pbs")
+    p.add_argument("--lead", action="store_true")
+    a = p.parse_args(argv)
+    return {"swarm_id": a.swarm, "job_id": a.job, "node": a.node, "dir": a.dir, "dead_man_s": a.dead_man_s,
+            "deadline": a.deadline, "mailbox": a.mailbox, "native": a.native, "scheduler": a.scheduler,
+            "lead": a.lead}
+
+
+# ---- on the node: the Academy wiring --------------------------------------------------------------------------------
+
+HOME = os.path.join(os.path.expanduser("~"), ".hpc-bridge", "counterpart")
+
+
+def main(argv: list[str] | None = None) -> int:   # pragma: no cover - runs on the facility, with academy installed
+    import asyncio
+    import socket
+
+    from academy.agent import Agent, action, loop
+    from academy.exchange.cloud.client import HttpExchangeFactory
+    from academy.handle import Handle
+    from academy.identifier import AgentId
+    from academy.runtime import Runtime, RuntimeConfig
+    from academy.serialize import SerializationStrategy
+
+    kw = parse_args(list(argv) if argv is not None else __import__("sys").argv[1:])
+    with open(os.path.join(HOME, "counterpart.json")) as fh:
+        cfg = json.load(fh)
+    headers: dict[str, str] = {}
+    cred = os.environ.get("HPCB_COUNTERPART_CRED") or os.path.join(HOME, "credential")
+    if (tok := read_credential(cred)) is not None:
+        headers["Authorization"] = f"Bearer {tok}"
+    added = set()
+    for k in ("HTTPS_PROXY", "https_proxy"):   # the counterpart's own traffic (A8); commands never get it
+        if cfg.get("proxy") and k not in os.environ:
+            os.environ[k] = cfg["proxy"]
+            added.add(k)
+    JSON = SerializationStrategy.JSON
+    factory = HttpExchangeFactory(cfg["exchange"], additional_headers=headers)
+    outbox: list[dict[str, Any]] = []
+    node = Node(**kw, host=socket.gethostname(), proxy=cfg.get("proxy"), push=outbox.append,
+                heartbeat_s=float(cfg.get("heartbeat_s") or HEARTBEAT_S))
+    node.own_env_keys = added
+
+    class Counterpart(Agent):
+        def __init__(self) -> None:
+            super().__init__()
+            self._box: Any = None
+
+        def _collector(self) -> Any:
+            if self._box is None:
+                self._box = Handle(AgentId(uid=uuid.UUID(node.mailbox)), exchange=self.agent_exchange_client,
+                                   request_serializer=JSON)
+            return self._box
+
+        @action
+        async def call(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
+            return node.act(name, args)
+
+        @loop
+        async def clock(self, shutdown: asyncio.Event) -> None:
+            node.id = str(self.agent_id.uid)
+            node.announce()
+            while not shutdown.is_set() and not node.stopped:
+                node.tick()
+                while outbox:
+                    ev = outbox.pop(0)
+                    try:
+                        await asyncio.wait_for(self._collector().action("event", ev), 10)
+                    except Exception:  # noqa: BLE001 - a lost event is silence; the ledger stays the record
+                        pass
+                try:
+                    await asyncio.wait_for(shutdown.wait(), 1.0)
+                except asyncio.TimeoutError:  # noqa: UP041 - the node's Python may be 3.10
+                    pass
+            self.agent_shutdown()
+
+    async def run() -> None:
+        uc = await factory.create_user_client(start_listener=False)
+        try:
+            reg = await uc.register_agent(Counterpart, name=f"hpcb-{kw['swarm_id']}-{kw['node']}")
+        finally:
+            await uc.close()
+        cfg_rt = RuntimeConfig(allowed_deserializers={JSON}, default_serializer=JSON)
+        await Runtime(Counterpart(), exchange_factory=factory, registration=reg, config=cfg_rt).run_until_complete()
+
+    asyncio.run(run())
+    return 0
+
+
+if __name__ == "__main__":   # pragma: no cover
+    raise SystemExit(main())

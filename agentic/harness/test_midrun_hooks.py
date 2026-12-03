@@ -82,7 +82,8 @@ def test_a_dict_when_input_reads_the_calls_effective_arguments():
     assert not m("compute", {"command": "hostname"}, "run_shell")   # a regex reads what was SENT, never a default
     assert hooks.effective_input("run_shell", {"command": "c"}) == {"command": "c", "session_id": "default",
                                                                      "confirm_spend": False,
-                                                                     "shape": "compute"}
+                                                                     "shape": "compute",
+                                                                     "node": None}       # swarm phase 3
 
 
 def test_the_tool_defaults_are_the_servers_mcp_schema():

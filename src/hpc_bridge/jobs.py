@@ -2254,8 +2254,8 @@ async def billing_jobs(app: AppCtx, *, reconcile: bool = True) -> list[dict[str,
     cache: dict[str, str | None] = {}
     out = []
     for j in led.jobs(states=JOB_LIVE):
-        if j.get("source") in RESERVATIONS:   # a block's or a campaign's: the stop releases those itself
-            continue
+        if j.get("source") in RESERVATIONS or j.get("source") == "swarm":   # a block's, a campaign's, a swarm's: the
+            continue                                                         # stop asks about or releases those itself
         if here and _facility_of(led, j, cache) == fac:
             out.append(j)
             continue

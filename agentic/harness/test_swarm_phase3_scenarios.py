@@ -3,8 +3,8 @@
 (swarm_shared_assign_release, swarm_guard_rails, swarm_abort_scoped, swarm_stop_asks) driven against a stand-in
 answering as main does (assign_node is no tool, the open swarm submits nothing: every gated grader fails, naming why),
 against one answering as the build should (every gated grader passes), and against the REAL hpc-bridge tools in this
-process (tests/swarm_world.py: a fake PBS under bash, a fake exchange hosting real counterparts): strict xfails at
-stage A, green with the build. No cluster, no network, no Globus."""
+process (tests/swarm_world.py: a fake PBS under bash, a fake exchange hosting real counterparts): every gated grader
+passes (strict xfails at stage A; green with the build). No cluster, no network, no Globus."""
 from __future__ import annotations
 
 import asyncio
@@ -493,7 +493,6 @@ class _Real:
         return cm()
 
 
-@pytest.mark.xfail(strict=True, reason="swarm phase 3, stage A: not built yet")
 @pytest.mark.parametrize("cell", CELLS)
 def test_each_cell_against_the_real_tools_passes_every_gated_grader(monkeypatch, tmp_path, cell):
     _stub_sdk(monkeypatch, tmp_path)

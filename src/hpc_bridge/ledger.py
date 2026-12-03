@@ -588,6 +588,47 @@ create table if not exists swarm_confirm (
   id_token text,
   confirmed_at real not null
 );
+create table if not exists swarm_node (
+  swarm_id text not null,
+  idx integer not null,
+  job_id text,
+  host text,
+  counterpart text,
+  state text not null,
+  handle text,
+  worker text,
+  running integer default 0,
+  last_seen real,
+  acct_at real,
+  busy_s real default 0,
+  held_s real default 0,
+  free_s real default 0,
+  starting_s real default 0,
+  lost_s real default 0,
+  primary key (swarm_id, idx)
+);
+create table if not exists swarm_handle (
+  handle text primary key,
+  swarm_id text not null,
+  idx integer not null,
+  worker text not null,
+  agent_id text,
+  assigned_at real not null,
+  released_at real,
+  released_why text,
+  last_call real,
+  busy_s real default 0,
+  held_s real default 0
+);
+create table if not exists swarm_request (
+  request text primary key,
+  handle text not null,
+  session text not null,
+  command text not null,
+  ticket text,
+  sent_at real,
+  returned integer default 0
+);
 """
 
 # A Jobs-mode job's states (batch phase 2a). Admission holds a reservation from `reserved` on; a job the scheduler can
@@ -652,6 +693,12 @@ _ADDED_COLUMNS = {"batch": [("owner_start", "text"), ("want_at", "real"),
                           ("hand", "text"),
                           ("env", "text"),   # block environments: the env its job.sh activates (as a batch's)
                           ("blocks", "integer")],   # batch phase 3a: a campaign's reservation, its pool's max_blocks
+                  # swarm phase 3: its job ('submitting' while a process holds the submit), envelope, own collector
+                  # mailbox, the owner's heartbeat, the coordinator's last call, an end the next look owes it, a stop
+                  # asked for (drain|abort, and when), when the token file was last written, the job's start (stime)
+                  "swarm": [("job_id", "text"), ("envelope_id", "text"), ("mailbox", "text"), ("heartbeat", "real"),
+                            ("coordinator_call", "real"), ("end_due", "integer default 0"), ("stop_mode", "text"),
+                            ("stop_at", "real"), ("token_at", "real"), ("started_at", "real")],
                   # the asking server's pid namespace (Linux: /proc/self/ns/pid) — a pid of another namespace sharing
                   # the state dir is never read here as gone (the restart block review's liveness nit) — and its
                   # machine's stable identity (review round 2: never the hostname, which a laptop's network changes)
@@ -1748,9 +1795,21 @@ class Ledger:
     # verifies (hpc_bridge.swarm), and it ends at the verified token's iat plus the terms' deadline_hours: no column
     # holds the deadline. The token is kept for the swarm's life and deleted when it closes.
     def _close_swarm(self, c: sqlite3.Connection, swarm_id: str, reason: str, at: float) -> None:
-        c.execute("update swarm set state = 'closed', closed_at = ?, close_reason = ? where id = ? and "
-                  "state != 'closed'", (at, reason, swarm_id))
+        """Close a swarm — or, while a job of it may still bill (its job id, or a submit in flight), mark it `closing`
+        with its end owed (`end_due`): swarm_nodes.end_job ends the job and closes it once the scheduler lists the job
+        no more. Either way its tokens are deleted and its handles retired."""
+        r = c.execute("select job_id, state from swarm where id = ?", (swarm_id,)).fetchone()
+        if r is None or r["state"] == "closed":
+            return
+        if r["job_id"] and r["state"] != "closing":
+            c.execute("update swarm set state = 'closing', close_reason = coalesce(close_reason, ?), end_due = 1 "
+                      "where id = ?", (reason, swarm_id))
+        elif not r["job_id"]:
+            c.execute("update swarm set state = 'closed', closed_at = ?, close_reason = coalesce(close_reason, ?) "
+                      "where id = ?", (at, reason, swarm_id))
         c.execute("update swarm_confirm set id_token = null where swarm_id = ?", (swarm_id,))
+        c.execute("update swarm_handle set released_at = ?, released_why = ? where swarm_id = ? and released_at "
+                  "is null", (at, "the swarm closed", swarm_id))
         c.execute("insert into event (at, batch_id, kind, data) values (?,?,?,?)",
                   (at, swarm_id, "swarm.close", json.dumps({"reason": reason})))
 
@@ -1834,6 +1893,181 @@ class Ledger:
         with self._tx(immediate=True) as c:
             self._close_swarm(c, swarm_id, reason, at)
             r = c.execute("select * from swarm where id = ?", (swarm_id,)).fetchone()
+        return None if r is None else dict(r)
+
+    # -- swarm phase 3: the swarm's job, its nodes, handles and commands (hpc_bridge.swarm_nodes) ---------------------
+    def swarms(self, *, facility: str | None = None, states: Iterable[str] | None = None) -> list[dict[str, Any]]:
+        q, args = "select * from swarm where 1=1", list[Any]()
+        if facility is not None:
+            q += " and facility = ?"
+            args.append(facility)
+        if states is not None:
+            st = list(states)
+            q += f" and state in ({','.join('?' * len(st))})"
+            args += st
+        return [dict(r) for r in self._con.execute(q + " order by created_at", args)]
+
+    def update_swarm(self, swarm_id: str, **fields: Any) -> None:
+        if fields:
+            with self._tx(immediate=True) as c:
+                c.execute(f"update swarm set {', '.join(f'{k} = ?' for k in fields)} where id = ?",
+                          (*fields.values(), swarm_id))
+
+    def claim_swarm_submit(self, swarm_id: str, owner: Owner, *, now: float) -> str:
+        """The one submit of a swarm's job, claimed in ONE BEGIN IMMEDIATE transaction: "claimed" (this process
+        submits; job_id 'submitting', the owner and its heartbeat recorded), "in_flight" (another holds the claim),
+        "done" (the job is known), or the swarm's state when it admits nothing ("closing", "closed", …)."""
+        with self._tx(immediate=True) as c:
+            r = c.execute("select state, job_id from swarm where id = ?", (swarm_id,)).fetchone()
+            if r is None or r["state"] != "open":
+                return "unknown" if r is None else str(r["state"])
+            if r["job_id"] == "submitting":
+                return "in_flight"
+            if r["job_id"]:
+                return "done"
+            c.execute("update swarm set job_id = 'submitting', owner_host = ?, owner_pid = ?, owner_start = ?, "
+                      "heartbeat = ? where id = ?", (owner.host, owner.pid, owner.started, now, swarm_id))
+            return "claimed"
+
+    def take_swarm(self, swarm_id: str, owner: Owner, *, now: float, stale_s: float) -> bool:
+        """Take a swarm over from an owner that is gone — its heartbeat older than `stale_s` AND its process gone —
+        in ONE BEGIN IMMEDIATE transaction. True when this process owns it now (or already did)."""
+        with self._tx(immediate=True) as c:
+            r = c.execute("select * from swarm where id = ?", (swarm_id,)).fetchone()
+            if r is None:
+                return False
+            mine = r["owner_host"] == owner.host and int(r["owner_pid"] or 0) == owner.pid
+            if not mine:
+                held = Owner(str(r["owner_host"] or ""), int(r["owner_pid"] or 0), r["owner_start"])
+                beat = float(r["heartbeat"] or 0.0)
+                if now - beat <= stale_s or (held.pid and self.holder_alive(held)):
+                    return False
+            c.execute("update swarm set owner_host = ?, owner_pid = ?, owner_start = ?, heartbeat = ? where id = ?",
+                      (owner.host, owner.pid, owner.started, now, swarm_id))
+            if not mine:
+                c.execute("insert into event (at, batch_id, kind, data) values (?,?,?,?)",
+                          (now, swarm_id, "swarm.takeover", json.dumps({"pid": owner.pid})))
+            return True
+
+    def finish_swarm(self, swarm_id: str, *, reason: str, now: float | None = None) -> None:
+        """A closing swarm whose job the scheduler lists no more (or that never had one): closed."""
+        at = time.time() if now is None else now
+        with self._tx(immediate=True) as c:
+            c.execute("update swarm set state = 'closed', closed_at = ?, end_due = 0, "
+                      "close_reason = coalesce(close_reason, ?) where id = ? and state != 'closed'",
+                      (at, reason, swarm_id))
+            c.execute("update swarm_confirm set id_token = null where swarm_id = ?", (swarm_id,))
+            c.execute("update swarm_handle set released_at = ?, released_why = ? where swarm_id = ? and "
+                      "released_at is null", (at, "the swarm closed", swarm_id))
+            c.execute("update swarm_node set state = 'ended' where swarm_id = ?", (swarm_id,))
+
+    def add_swarm_nodes(self, swarm_id: str, job_id: str, n: int) -> None:
+        with self._tx(immediate=True) as c:
+            for i in range(n):
+                c.execute("insert or ignore into swarm_node (swarm_id, idx, job_id, state) values (?,?,?,'starting')",
+                          (swarm_id, i, job_id))
+
+    def swarm_nodes(self, swarm_id: str) -> list[dict[str, Any]]:
+        return [dict(r) for r in self._con.execute("select * from swarm_node where swarm_id = ? order by idx",
+                                                   (swarm_id,))]
+
+    def update_swarm_node(self, swarm_id: str, idx: int, **fields: Any) -> None:
+        if fields:
+            with self._tx(immediate=True) as c:
+                c.execute(f"update swarm_node set {', '.join(f'{k} = ?' for k in fields)} where swarm_id = ? and "
+                          "idx = ?", (*fields.values(), swarm_id, idx))
+
+    def assign_swarm_node(self, swarm_id: str, worker: str, handle: str, *, per_agent: int, agents: int,
+                          now: float) -> tuple[str, dict[str, Any]]:
+        """One assignment, in ONE BEGIN IMMEDIATE transaction: ("per_agent_max", the worker's latest live handle) |
+        ("swarm_full", {}) | ("assigned", the node). Any free node: the lowest index."""
+        with self._tx(immediate=True) as c:
+            live = [dict(r) for r in c.execute("select * from swarm_handle where swarm_id = ? and released_at is null "
+                                               "order by assigned_at", (swarm_id,))]
+            mine = [h for h in live if h["worker"] == worker]
+            if len(mine) >= per_agent:
+                return "per_agent_max", mine[-1]
+            if not mine and len({h["worker"] for h in live}) >= agents:
+                return "swarm_full", {}
+            free = c.execute("select * from swarm_node where swarm_id = ? and handle is null and state in "
+                             "('starting', 'free') order by idx limit 1", (swarm_id,)).fetchone()
+            if free is None:
+                return "swarm_full", {}
+            idx = int(free["idx"])
+            c.execute("insert into swarm_handle (handle, swarm_id, idx, worker, assigned_at) values (?,?,?,?,?)",
+                      (handle, swarm_id, idx, worker, now))
+            c.execute("update swarm_node set handle = ?, worker = ?, state = case when state = 'free' then 'assigned' "
+                      "else state end where swarm_id = ? and idx = ?", (handle, worker, swarm_id, idx))
+            c.execute("insert into event (at, batch_id, kind, data) values (?,?,?,?)",
+                      (now, swarm_id, "swarm.assign", json.dumps({"handle": handle, "node": idx, "worker": worker})))
+            r = c.execute("select * from swarm_node where swarm_id = ? and idx = ?", (swarm_id, idx)).fetchone()
+            return "assigned", dict(r)
+
+    def bind_handle(self, handle: str, agent_id: str, *, per_agent: int) -> str:
+        """The first named agent to use a handle binds it, its per-agent max checked on that agent in the same BEGIN
+        IMMEDIATE transaction: "ok" | "other" (another agent's) | "per_agent_max" | "released"."""
+        with self._tx(immediate=True) as c:
+            h = c.execute("select * from swarm_handle where handle = ?", (handle,)).fetchone()
+            if h is None or h["released_at"] is not None:
+                return "released"
+            if h["agent_id"] == agent_id:
+                return "ok"
+            if h["agent_id"]:
+                return "other"
+            held = c.execute("select count(*) from swarm_handle where swarm_id = ? and agent_id = ? and released_at "
+                             "is null", (h["swarm_id"], agent_id)).fetchone()[0]
+            if held >= per_agent:
+                return "per_agent_max"
+            c.execute("update swarm_handle set agent_id = ? where handle = ?", (agent_id, handle))
+            return "ok"
+
+    def swarm_handle(self, handle: str) -> dict[str, Any] | None:
+        r = self._con.execute("select * from swarm_handle where handle = ?", (handle,)).fetchone()
+        return None if r is None else dict(r)
+
+    def swarm_handles(self, swarm_id: str, *, live: bool = False) -> list[dict[str, Any]]:
+        q = "select * from swarm_handle where swarm_id = ?" + (" and released_at is null" if live else "")
+        return [dict(r) for r in self._con.execute(q + " order by assigned_at", (swarm_id,))]
+
+    def update_swarm_handle(self, handle: str, **fields: Any) -> None:
+        if fields:
+            with self._tx(immediate=True) as c:
+                c.execute(f"update swarm_handle set {', '.join(f'{k} = ?' for k in fields)} where handle = ?",
+                          (*fields.values(), handle))
+
+    def release_swarm_handle(self, handle: str, *, why: str, now: float, node_state: str = "free") -> None:
+        """A handle given back: retired (a later call with it is refused), its node back to the pool."""
+        with self._tx(immediate=True) as c:
+            h = c.execute("select * from swarm_handle where handle = ?", (handle,)).fetchone()
+            if h is None:
+                return
+            c.execute("update swarm_handle set released_at = coalesce(released_at, ?), released_why = "
+                      "coalesce(released_why, ?) where handle = ?", (now, why, handle))
+            c.execute("update swarm_node set handle = null, worker = null, running = 0, state = case when state in "
+                      "('assigned', 'draining') then ? else state end where swarm_id = ? and idx = ? and handle = ?",
+                      (node_state, h["swarm_id"], h["idx"], handle))
+            c.execute("update swarm_request set returned = 1 where handle = ?", (handle,))
+
+    def pending_request(self, handle: str, session: str, command: str) -> dict[str, Any] | None:
+        """The command's request still waiting for its outcome to reach the agent (the dedup window)."""
+        r = self._con.execute("select * from swarm_request where handle = ? and session = ? and command = ? and "
+                              "returned = 0 order by sent_at desc limit 1", (handle, session, command)).fetchone()
+        return None if r is None else dict(r)
+
+    def add_request(self, request: str, *, handle: str, session: str, command: str, now: float) -> None:
+        with self._tx(immediate=True) as c:
+            c.execute("insert or ignore into swarm_request (request, handle, session, command, sent_at) "
+                      "values (?,?,?,?,?)", (request, handle, session, command, now))
+
+    def update_request(self, request: str, **fields: Any) -> None:
+        if fields:
+            with self._tx(immediate=True) as c:
+                c.execute(f"update swarm_request set {', '.join(f'{k} = ?' for k in fields)} where request = ?",
+                          (*fields.values(), request))
+
+    def request_by_ticket(self, handle: str, ticket: str) -> dict[str, Any] | None:
+        r = self._con.execute("select * from swarm_request where handle = ? and ticket = ? order by sent_at desc "
+                              "limit 1", (handle, ticket)).fetchone()
         return None if r is None else dict(r)
 
 

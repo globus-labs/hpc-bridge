@@ -411,6 +411,11 @@ class GlobusRunner:
         fn = ShellFunction(_escape_for_shellfunction(command), walltime=self.walltime, snippet_lines=SNIPPET_LINES)
         return self.executor().submit(fn)
 
+    def submit_function(self, fn: Any, *args: Any) -> Any:
+        """Submit a Python function as a task (its arguments go in the task's payload, never in a shell's command
+        line — how a secret reaches the facility: swarm_nodes._write_token). Returns its future."""
+        return self.executor().submit(fn, *args)
+
     async def run(self, command: str):
         fut = self.submit(command)
         # .result() blocks on the AMQP round-trip; run it off the event loop.
