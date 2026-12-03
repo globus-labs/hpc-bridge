@@ -31,8 +31,10 @@ from aiohttp import web
 class CuttingExchange:
     """Academy's own exchange server, in this process, whose open listen streams `cut()` closes mid-body (the
     response is chunked SSE: closing its connection leaves the chunked body unfinished, as the live cut did). A cut
-    stream's handler is cancelled with it, so a message sent after a cut waits in its mailbox for the next stream,
-    never taken by the dead one."""
+    stream's handler is cancelled with it, so a message sent after a cut waits in its mailbox for the next stream.
+    That is a cut the server sees. One a proxy makes leaves the server's end of the old stream taking messages until
+    its listen timeout, and those are lost: what these tests pin is that the listener lives on, not that every message
+    sent during a cut arrives (a call times out and is sent again; a renewal repeats)."""
 
     def __init__(self) -> None:
         self.open: dict[object, tuple[str, asyncio.Task]] = {}   # a listen stream's transport -> (its mailbox, its handler)

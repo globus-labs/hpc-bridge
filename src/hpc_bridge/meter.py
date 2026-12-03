@@ -267,6 +267,12 @@ _PBS_STATE = {"Q": "PENDING", "H": "PENDING", "W": "PENDING", "T": "PENDING", "S
               "R": "RUNNING", "E": "COMPLETING", "B": "RUNNING", "M": "RUNNING"}
 
 
+def billed_s(elapsed_s: float, min_charge_h: Any) -> float:
+    """What a job that started bills, in seconds: its elapsed time, never below its queue's minimum charge (a
+    catalog fact: PartitionShape.min_charge_h). Jobs mode's meter and a swarm's ended job bill by this one rule."""
+    return max(float(elapsed_s), float(min_charge_h or 0.0) * 3600)
+
+
 def pbs_ended_state(exit_status: Any) -> str:
     """An ended PBS job's state, by its Exit_status: COMPLETED (0), CANCELLED (271, -3: a qdel), else FAILED."""
     return "COMPLETED" if exit_status == 0 else "CANCELLED" if exit_status in (271, -3) else "FAILED"
@@ -389,7 +395,7 @@ def job_reading(job: dict[str, Any], view: SchedView) -> Reading:
             counts[state] = counts.get(state, 0) + 1
         states.append(state)
         started = r.elapsed_s > 0 or state != "PENDING"
-        billed = max(r.elapsed_s, min_s) if started and state != "PENDING" else 0.0
+        billed = billed_s(r.elapsed_s, job.get("min_charge_h")) if started and state != "PENDING" else 0.0
         charged += r_rate * billed / 3600
         if state in _ENDED:
             pass

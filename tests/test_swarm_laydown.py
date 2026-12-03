@@ -10,8 +10,9 @@ What it pins (each written failing first: (a)-(c) against e6be57f, (d) as revise
 (b) two that never ran fail the submit, in the outcome's own words (its notice), never "no answer";
 (c) a real install failure (HPCB_CP_FAILED: the venv build) is not retried, and fails with its reason;
 (d) an install still running past the sync-wait leaves the swarm open and its submit claimable (retryable: a collect
-    stays within one sync-wait, under a harness's 180 s per call); the next collect reads that same task, never a
-    second copy — it answered, and the job is submitted; or it still runs, and the answer is the same.
+    stays within one sync-wait, under a harness's 180 s per call); the next collect of this server reads that same
+    task, never a second copy beside it — it answered, and the job is submitted; or it still runs, and the answer is
+    the same. (Within one process: a restart loses the task; the install's flock keeps two from racing.)
 """
 from __future__ import annotations
 

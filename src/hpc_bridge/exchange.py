@@ -142,6 +142,13 @@ class AcademyExchange:   # pragma: no cover - the live client: exercised by the 
                     pass
         return self._client
 
+    async def reconnect(self) -> None:
+        """A new client (and listener) on the next call: one whose listener died of a refused reopen, or hangs on a
+        half-open stream after a sleep, is otherwise rebuilt only for a new token (swarm_nodes._renew asks once)."""
+        old, self._client = self._client, None
+        if old is not None:
+            await asyncio.gather(old.close(), return_exceptions=True)
+
     async def new_mailbox(self) -> str:
         from academy.agent import Agent, action
         from academy.runtime import Runtime, RuntimeConfig

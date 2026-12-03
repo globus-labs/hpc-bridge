@@ -474,6 +474,10 @@ def guard_listen() -> None:
     raises it for every cut while a body is read; a connection lost before the response (ServerDisconnectedError) is
     the opening's, which Academy already retries. Anything else still propagates.
 
+    It keeps the listener alive; it cannot bring back what the cut took. When a proxy cuts the stream, the exchange's
+    end of the old one can go on taking messages until its listen timeout (60 s), and those are lost: a call then
+    times out (and is sent again), a renewal repeats on the next tick.
+
     No retry count: an exchange that only ever cuts brings a counterpart no renewals, and its dead-man time ends the
     job; hpc-bridge stops renewing a swarm it has not heard for that long. Patched once per process."""
     import contextlib

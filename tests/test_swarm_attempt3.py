@@ -54,17 +54,18 @@ async def test_a_job_that_ended_on_its_own_reads_what_it_billed_its_exit_and_why
     job = swarm_job(w)
     w.clock.advance(92)
     w.exchange.dead.update(w.exchange.nodes)                                   # the lead died; job.sh ended with it
-    w.sched.set(str(job["id"]), state="FAILED", elapsed=92)                    # F, Exit_status 1, walltime 00:01:32
+    w.sched.set(str(job["id"]), state="FAILED", end_time=w.clock.t)            # F, Exit_status 1, walltime 00:01:32
     await swarm_nodes.tick(w.app)
     st = await _as(w.app, COORD, "status", id=sid)
     assert st.swarm.state == "closed", st
-    assert st.swarm.billed_node_hours == pytest.approx(nodes * 92 / 3600, abs=1e-4), st.swarm
-    assert f"{nodes * 92 / 3600:.3g} node-hours billed" in (st.notice or ""), st.notice
+    # 92 s on each node (to the second: stime has no fraction), never less (r1: the larger of used and start→end)
+    assert nodes * 92 / 3600 <= st.swarm.billed_node_hours <= nodes * 93 / 3600, st.swarm
+    assert f"{st.swarm.billed_node_hours:.3g} node-hours billed" in (st.notice or ""), st.notice
     info = st.swarm.job
     assert info.exit_code == 1 and info.meter_source == "qstat", info
-    assert info.charged == pytest.approx(nodes * 92 / 3600, abs=1e-4), info   # in the terms' unit (1 per node-hour)
+    assert info.charged == pytest.approx(st.swarm.billed_node_hours, abs=1e-4), info   # the terms' unit: 1/node-hour
     why = _ledger().swarm(sid)["close_reason"]
-    assert "exit 1" in why and "1 min 32 s" in why and "lead counterpart" in why, why
+    assert "exit 1" in why and "1 min 32 s" in why, why
     assert f"{job['name']}.o{job['id']}" in why, why                           # where its output (the cause) is
 
 

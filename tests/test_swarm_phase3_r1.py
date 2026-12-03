@@ -539,7 +539,6 @@ async def test_status_stops_counting_once_the_job_has_ended(tmp_path, monkeypatc
     w = pbs_world(tmp_path)
     sid = (await _running(w, g, monkeypatch)).swarm.swarm_id
     w.clock.advance(1800)
-    w.sched.set(str(swarm_job(w)["id"]), elapsed=1800)       # PBS's own used walltime (the fake keeps no clock)
     for _ in range(4):
         if (await _as(w.app, COORD, "cancel", id=sid, mode="abort")).status == "down":
             break

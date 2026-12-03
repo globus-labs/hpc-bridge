@@ -24,7 +24,9 @@ list), `cancel_lag` (a scancel'd job stays listed COMPLETING for that many squeu
 sbatch/qsub is refused), `no_receipt` (the next sbatch or qsub exits 0 printing no job id; the job exists),
 `lost_submit` (the next qsub exits 0 printing nothing and makes no job), `qsub_hang` (every qsub waits that many seconds
 before it reads the state: a submit in flight), `qselect_fail` (qselect cannot reach the server, rc 1, while set). PBS: `cancel_lag` keeps a qdel'd running job listed as exiting (`E`)
-for that many qstat reads; a job with `start_time` (epoch) shows it as `stime`, as qstat -f does.
+for that many qstat reads; a job with `start_time` (epoch) shows it as `stime`, as qstat -f does, and its used walltime
+runs from it to its `end_time` (set when it is cancelled here, or by the test that ends it), else to now — the world's
+clock when the command's environment carries it (`HPCB_TEST_NOW`), else this machine's.
 """
 from __future__ import annotations
 
@@ -486,8 +488,15 @@ def scancel(argv: list[str], st: dict[str, Any]) -> int:
             continue
         if j["state"] in _LIVE and (only is None or j["state"] == only):
             j["cancel_reads"] = lag if j["state"] == "RUNNING" else 0
+            if j["state"] == "RUNNING" and j.get("start_time"):
+                j["end_time"] = _now()
             j["state"] = "CANCELLED"
     return rc
+
+
+def _now() -> float:
+    """Now: the world's clock when the command's environment carries it (a test's FakeClock), else this machine's."""
+    return float(os.environ.get("HPCB_TEST_NOW") or time.time())
 
 
 def scontrol(argv: list[str], st: dict[str, Any]) -> int:
@@ -608,6 +617,8 @@ def _pbs_job(j: dict[str, Any], task: Any = None) -> dict[str, Any]:
         if raw == "CANCELLED" and j.get("cancel_reads", 0) > 0:   # qdel'd, still exiting
             state = "E"
     used = _elapsed(j, task) if task is not None else j["elapsed"]
+    if task is None and j.get("start_time"):   # PBS counts its walltime from the job's start to its end (or now)
+        used = max(0.0, float(j.get("end_time") or _now()) - float(j["start_time"]))
     out: dict[str, Any] = {
         "Job_Name": j["name"], "Job_Owner": f"{j['user']}@login", "job_state": state, "queue": j["queue"],
         "Account_Name": j["account"] or None,

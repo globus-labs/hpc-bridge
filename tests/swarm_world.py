@@ -9,6 +9,7 @@ laptop cannot reach:
   `dead` never answers: a call to it waits out its timeout, then raises TimeoutError. One in `lose_answer` runs the
   call and the answer is lost on the way back (the same wait, then TimeoutError), once. With `deaf` set, hpc-bridge's
   own listener is dead: every call still reaches its counterpart and runs; every answer and event is lost.
+  `reconnect()` (hpc-bridge rebuilding its client) is counted in `reconnects`; with `heals_on_reconnect` it ends `deaf`.
 - the job's start (`FakeExchange.start`): what PBS does when the swarm's job runs — the fake scheduler marks it running
   (its `stime` the world's clock) and the FROZEN job.sh hpc-bridge submitted runs under bash, with a nodefile,
   `$PBS_JOBID` and the stub launchers on PATH. The stub `ssh` is faithful where it matters on Aurora: the remote
@@ -89,7 +90,7 @@ class LoginRunner(_FakeRunner):
         w = self.world
         env = w.sched.env()
         env["PATH"] = f"{w.stubs}:{env['PATH']}"
-        env.update({"HOME": str(w.home), "TMPDIR": str(w.home)})
+        env.update({"HOME": str(w.home), "TMPDIR": str(w.home), "HPCB_TEST_NOW": str(w.clock.t)})
         return env
 
     def submit(self, command):
@@ -177,6 +178,12 @@ HPCB_TEST_HOST="$h"; export HPCB_TEST_HOST
 exec "$@"
 """
 
+_FLOCK = r"""#!/bin/sh
+# a stub flock (util-linux's, on a Linux login node): records that it was asked for the lock, and holds it at once
+printf '%s\n' "flock $*" >> "$HOME/flock.calls"
+exit 0
+"""
+
 _MPIEXEC = r"""#!/bin/sh
 printf '%s\n' "mpiexec $*" >> "$HOME/launch.calls"
 exit 99
@@ -187,7 +194,7 @@ def _stubs(root: Path) -> Path:
     d = root / "stubs"
     d.mkdir(parents=True, exist_ok=True)
     for name, text in (("uv", _UV.replace("$LINGER_S", str(LINGER_S))), ("ssh", _SSH), ("srun", _SRUN),
-                       ("mpiexec", _MPIEXEC)):
+                       ("mpiexec", _MPIEXEC), ("flock", _FLOCK)):
         p = d / name
         p.write_text(text)
         p.chmod(0o755)
@@ -218,6 +225,8 @@ class FakeExchange:
         self.dead: set[str] = set()
         self.lose_answer: set[str] = set()
         self.deaf = False
+        self.heals_on_reconnect = False
+        self.reconnects = 0
         self.calls: list[tuple[str, str, dict]] = []
         self._token = "xtok-0001-not-a-real-token"
         self.n_tokens = 1
@@ -257,6 +266,12 @@ class FakeExchange:
             raise TimeoutError(f"no answer from {counterpart} within {timeout:g} s (it ran; the answer was lost)")
         return got
 
+    def reconnect(self) -> None:
+        """hpc-bridge rebuilt its client (a new listener): counted; it hears again when `heals_on_reconnect`."""
+        self.reconnects += 1
+        if self.heals_on_reconnect:
+            self.deaf = False
+
     def deliver(self, mailbox: str, ev: dict) -> None:
         """A counterpart's push: it reaches the mailbox its job named unless that counterpart is cut off (`dead`)."""
         if ev.get("counterpart") in self.dead or self.deaf:
@@ -293,7 +308,7 @@ class FakeExchange:
                 self._reaped.add(n.native)
                 try:
                     if self._sched.job(n.native)["state"] in ("RUNNING", "PENDING"):
-                        self._sched.set(n.native, state="COMPLETED")
+                        self._sched.set(n.native, state="COMPLETED", end_time=self.clock.t)
                 except KeyError:
                     pass
 
@@ -367,6 +382,9 @@ class _ProcessClient:
 
     def adopt_token(self, tok: str, expires_at: float | None = None) -> None:
         self.hub.adopt_token(tok, expires_at)
+
+    def reconnect(self) -> None:
+        self.hub.reconnect()
 
     async def call(self, counterpart: str, action: str, args: dict, *, timeout: float = 10.0) -> dict:
         return await self.hub.call(counterpart, action, args, timeout=timeout)
