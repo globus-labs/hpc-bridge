@@ -32,11 +32,14 @@ The surface these tests are written against (the stage-A checkpoint and the user
   the job (from the scheduler's start time, `stime`) is in exactly one bucket.
 - `run_shell(…, node=None)`: node="hnd-…" runs the command on that node through its counterpart, in `session_id`'s
   shell there (cwd and env persist), never as a Globus Compute task; with node, shape="login" or confirm_spend=True
-  is refused (invalid). phase complete | running (task_id "<handle>.<n>", polled with poll_task) | cold_start (the job
-  is not running yet: nothing sent) | failed (the counterpart did not answer within `swarm_nodes.CALL_TIMEOUT_S`) |
-  refused (reason node_released, not_your_node, per_agent_max, swarm_closed, node_submit — a qsub/sbatch in a node
-  command —, unknown_node, invalid). A command is sent with a request id kept in the ledger: the same command again
-  (a retry after a lost answer, a duplicated turn) is the same request — the counterpart runs it once.
+  is refused (invalid), as is any shape but the default. phase complete | running (task_id "<handle>.<n>", polled
+  with poll_task) | cold_start (the job is not running yet: nothing sent) | failed (the counterpart did not answer
+  within `swarm_nodes.CALL_TIMEOUT_S`) | refused (reason node_released, not_your_node, per_agent_max, swarm_closed,
+  node_submit — a qsub/sbatch in a node command —, unknown_node, invalid). A command is sent with a request id (a
+  random id, never made from the command's text) kept in the ledger, and it is PENDING until its outcome has been
+  returned to the agent once: the same command on the same handle and session while it is pending (a retry after a
+  lost answer, a duplicated turn) is the same request — the counterpart runs it once; once its outcome was returned,
+  the same command again is a new request and runs again.
 - `cancel("hnd-…", mode)`: release (coordinator or the holder; exactly a handle — a task id "hnd-….n" is refused):
   drain = TERM the node's commands (and what they detached), `counterpart.GRACE_S`, then kill; abort = kill now.
   status down once nothing of the worker runs there; `blocks_left` names the swarm's job (free, still billed). The
@@ -46,8 +49,10 @@ The surface these tests are written against (the stage-A checkpoint and the user
   is `closing` until the scheduler lists its job no more, then `closed`; every handle retires.
 - ONE function ends a swarm's job, `swarm_nodes.end_job(app, swarm_id, why)`, and every close path goes through it:
   cancel("swm-…"), the user's `hpc-bridge close` (`confirm.close(swarm_id, say=…, run_login=…)`: it prints the
-  `qdel <id>` it ran over the swarm's endpoint's login shape), a confirmation that no longer verifies, the in-process
-  deadline (`swarm._held`), and the ledger's sweep of lapsed swarms (`ask_swarm`), its tick, a stop.
+  `qdel <id>` it ran over the swarm's endpoint's login shape; when that cannot run — the endpoint offline — the swarm
+  stays `closing` and it prints the `qdel <id>` for the user to run and the dead-man bound), a confirmation that no
+  longer verifies, the in-process deadline (`swarm._held`), and the ledger's sweep of lapsed swarms (`ask_swarm`),
+  its tick, a stop.
 - `status("swm-…")` → BatchStatus kind "swarm", `swarm: SwarmStatus` {swarm_id, state, job: JobInfo, nodes:
   [SwarmNode], workers: [SwarmWorker {worker, nodes, busy_node_hours, held_node_hours}], billed_node_hours,
   dead_man_minutes}, `envelope`. A worker sees only its own node.
@@ -66,8 +71,11 @@ The surface these tests are written against (the stage-A checkpoint and the user
   the job's whole worst case (a `job` row, source "swarm": nodes × max(walltime, the queue's minimum) × rate), writes
   the frozen job.sh (its directives are the confirmed `request`'s, plus the facility's scheduler_options; the
   counterparts' argv carries the swarm, the job, the mailbox, the dead-man time and the swarm's deadline) and qsubs it
-  ONCE: answer phase open with `job`. A refused qsub, or one whose job cannot be found by its name, closes the swarm
-  (reason submit_failed). The PBS request is `qsub -l select=N -l place=scatter:excl -l walltime=… -q … -A …`.
+  ONCE: answer phase open with `job`. A refused qsub closes the swarm (reason submit_failed). A qsub with no receipt,
+  or a claim whose holder died (its pid gone, its heartbeat stale), is settled by looking the job up by its FULL name
+  (`qselect -N hpcb-swm-…`, never a listing's truncated name): found, it is recorded; not found, the swarm closes
+  (submit_failed); a lookup that fails (rc ≠ 0) finds nothing either way: the swarm stays `closing`. A coordinator may
+  open a second swarm while one is open: it is another out-of-band confirmation, a re-ask beyond the first budget. The PBS request is `qsub -l select=N -l place=scatter:excl -l walltime=… -q … -A …`.
 - `hpc_bridge.counterpart` (a standalone file shipped to the facility; the stdlib only at import, academy only in
   main()): `Node(*, swarm_id, job_id, node, dir, dead_man_s, deadline, mailbox, native, scheduler="pbs", lead=False,
   host="", proxy=None, clock=time.time, push=None, grace_s=GRACE_S, heartbeat_s=HEARTBEAT_S)` with `.id`, `.node`,
@@ -81,11 +89,14 @@ The surface these tests are written against (the stage-A checkpoint and the user
   caller's times never read) → {lease_until} | end{} (the lead: it exits, so job.sh does and the job ends — no PBS
   command on a compute node; another counterpart: refused) → {ending}; `.tick(now=None)`, `.announce()`; events
   pushed to its mailbox {kind, swarm, job, node, host, counterpart, seq, t}: started, heartbeat (every HEARTBEAT_S),
-  command_exit, lease_stale, node_free, ending {reason dead_man | deadline | end()}. A counterpart started past the
-  swarm's deadline stops at once (the lead too: the job ends). The proxy is for its own traffic: it never ADDS it to a
+  command_exit {request, rc}, lease_stale, node_free, ending {reason dead_man | deadline | end()}. Every command runs
+  with the environment marker HPCB_SWARM_WORK (its counterpart and session); what reset kills is the command's
+  process group and the processes carrying its marker (found through /proc, on Linux) — never a kill by uid. At the
+  swarm's deadline a running counterpart does as its dead-man switch does (D15): TERM, the grace, kill, then stops;
+  one started past the deadline stops at once (the lead too: the job ends). The proxy is for its own traffic: it never ADDS it to a
   command's environment (a user's own proxy, already in the login environment, is left alone). `parse_args(argv)`,
   `read_credential(path)`, `write_secret(rel, text)` (0700 dir, 0600 file, never returns the text), HEARTBEAT_S = 30,
-  GRACE_S = 120, TAIL_CHARS.
+  GRACE_S = 120, TAIL_CHARS, WORK_MARKER = "HPCB_SWARM_WORK".
 - `hpc_bridge.swarm_nodes` (the core): `LAUNCHERS` (O3, settled live on Aurora 2026-12-02, job 9153546: "ssh" — the
   job's head node starts each other host's counterpart with `ssh -n -o BatchMode=yes -o
   StrictHostKeyChecking=accept-new <host> 'nohup … >/dev/null 2>&1 &'`, after which the agent's own `mpiexec` worked;
@@ -97,8 +108,8 @@ The surface these tests are written against (the stage-A checkpoint and the user
   `async reconcile(app)`, `_now()`, RENEW_S, CALL_TIMEOUT_S, COORDINATOR_LAPSE_S, ACTIVE_GRACE_S, ROTATE_S,
   NODE_WAIT_S. `app.exchange`: the exchange (hpc_bridge.exchange.Exchange: url, new_mailbox(), token(), call(…,
   timeout=), drain(mailbox)).
-- The ledger: `swarm` gains job_id ('submitting' while claimed), envelope_id, mailbox, heartbeat (the owner's, by
-  `swarm_nodes._now()`), coordinator_call; state requested | open | closing | closed; tables `swarm_node` and
+- The ledger: `swarm` gains job_id ('submitting' while claimed: the claim is the owner's, with its pid and
+  heartbeat), envelope_id, mailbox, heartbeat (the owner's, by `swarm_nodes._now()`), coordinator_call; state requested | open | closing | closed; tables `swarm_node` and
   `swarm_handle` (with the request ids of the commands in flight).
 - While a swarm is open its coordinator's OTHER billed paths are refused (reason swarm_open): the swarm's budget is
   the one the user confirmed, and a relayed yes proves nothing (the user's ruling). Free login-shape commands run.
@@ -456,7 +467,7 @@ def test_every_action_is_json_in_and_json_out(tmp_path):
 
 @XF
 def test_the_same_request_runs_once(tmp_path):
-    n, _ = _node(tmp_path)
+    n, events = _node(tmp_path)
     m = tmp_path / "ran"
     t1 = _run(n, "a", f"echo once >> {m}", request="req-1")
     t2 = _run(n, "a", f"echo once >> {m}", request="req-1")                  # a retry after a lost answer
@@ -465,6 +476,9 @@ def test_the_same_request_runs_once(tmp_path):
     assert m.read_text().count("once") == 1
     t3 = _run(n, "a", f"echo once >> {m}", request="req-2")                  # a new request: runs again
     assert t3 != t1 and _wait_exit(n, t3)["rc"] == 0 and m.read_text().count("once") == 2
+    n.tick()
+    exits = [e for e in events if e["kind"] == "command_exit"]
+    assert {e.get("request") for e in exits} == {"req-1", "req-2"}, exits      # the core settles a request by it
 
 
 @XF
@@ -501,24 +515,51 @@ def _pid_of(path: Path, s: float = 5.0) -> int:
     return int(path.read_text().strip())
 
 
+def _decoy() -> subprocess.Popen:
+    """A process of the same user that no command of the node started (no marker): a release must never kill it."""
+    return subprocess.Popen(["sleep", "300"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL, start_new_session=True)
+
+
 @XF
-def test_a_reset_kills_the_sessions_commands_and_what_they_detached(tmp_path):
+def test_a_reset_kills_the_sessions_commands_and_their_background_work_never_by_uid(tmp_path):
     n, events = _node(tmp_path)
-    t = _run(n, "a", f"echo $$ > {tmp_path}/fg; exec sleep 300")
-    detach = (f"nohup sleep 300 >/dev/null 2>&1 & echo $! > {tmp_path}/p1; "
-              f"{sys.executable} -c 'import os, time; os.setsid(); time.sleep(300)' >/dev/null 2>&1 & "
-              f"echo $! > {tmp_path}/p2")
-    d = _run(n, "b", detach)
-    pids = [_pid_of(tmp_path / f) for f in ("fg", "p1", "p2")]
-    assert _wait_exit(n, d)["state"] == "exited"                              # its command is done…
-    st = n.act("status", {})
-    assert st["running"] >= 2, st                                             # …its detached work still counts (D20)
-    got = n.act("reset", {})
-    assert got.get("killed", 0) >= 3, got
-    assert _settle(lambda: not any(_alive(p) for p in pids)), [p for p in pids if _alive(p)]
-    assert n.act("poll", {"ticket": t, "wait_s": 1})["state"] in ("killed", "exited")
-    assert n.act("status", {})["running"] == 0
-    assert any(e["kind"] == "node_free" for e in events)
+    decoy = _decoy()
+    try:
+        t = _run(n, "a", f"echo $$ > {tmp_path}/fg; exec sleep 300")
+        d = _run(n, "b", f"nohup sleep 300 >/dev/null 2>&1 & echo $! > {tmp_path}/p1; "
+                         f"env | grep -c '^HPCB_SWARM_WORK=' > {tmp_path}/marked")
+        pids = [_pid_of(tmp_path / f) for f in ("fg", "p1")]
+        assert _wait_exit(n, d)["state"] == "exited"                          # its command is done…
+        assert (tmp_path / "marked").read_text().strip() == "1"                # every command carries the marker
+        st = n.act("status", {})
+        assert st["running"] >= 2, st                                         # …its background work still counts (D20)
+        got = n.act("reset", {})
+        assert got.get("killed", 0) >= 2, got
+        assert _settle(lambda: not any(_alive(p) for p in pids)), [p for p in pids if _alive(p)]
+        assert decoy.poll() is None                                           # never a kill by uid
+        assert n.act("poll", {"ticket": t, "wait_s": 1})["state"] in ("killed", "exited")
+        assert n.act("status", {})["running"] == 0
+        assert any(e["kind"] == "node_free" for e in events)
+    finally:
+        decoy.kill()
+
+
+@XF
+@pytest.mark.skipif(not Path("/proc/self/environ").exists(), reason="the marker is read through /proc: Linux")
+def test_a_reset_kills_what_a_command_detached_with_setsid_by_its_marker(tmp_path):
+    n, _ = _node(tmp_path)
+    decoy = _decoy()                                                          # setsid'd too, but unmarked
+    try:
+        d = _run(n, "b", f"{sys.executable} -c 'import os, time; os.setsid(); time.sleep(300)' >/dev/null 2>&1 & "
+                         f"echo $! > {tmp_path}/p2")
+        pid = _pid_of(tmp_path / "p2")
+        assert _wait_exit(n, d)["state"] == "exited"
+        assert n.act("status", {})["running"] >= 1                            # out of its process group, still its work
+        n.act("reset", {"session": "b"})
+        assert _settle(lambda: not _alive(pid)) and decoy.poll() is None
+    finally:
+        decoy.kill()
 
 
 _STUBBORN = ("trap 'echo TERM >> {m}' TERM; echo $$ > {m}.pid; while :; do sleep 0.1; done")
@@ -606,6 +647,24 @@ def test_end_is_the_lead_exiting_and_only_the_lead_ends_the_job(tmp_path, monkey
 
 
 @XF
+def test_at_the_swarms_deadline_a_running_counterpart_terms_waits_the_grace_then_kills(tmp_path):
+    from hpc_bridge import counterpart
+    from tests.swarm_world import FakeClock
+
+    clock = FakeClock()
+    n, events = _node(tmp_path, clock=clock, lead=True, node=0, deadline=clock.t + 100, dead_man_s=86400)
+    t, m = _stubborn(n, tmp_path)
+    clock.advance(101)
+    n.tick()
+    assert _settle(lambda: m.exists() and "TERM" in m.read_text())          # D15: the checkpoint first, never instant
+    assert not n.stopped and n.act("poll", {"ticket": t, "wait_s": 0})["state"] == "running"
+    clock.advance(counterpart.GRACE_S + 1)
+    n.tick()
+    assert _settle(lambda: n.act("poll", {"ticket": t, "wait_s": 0})["state"] in ("killed", "exited"))
+    assert n.stopped and any(e["kind"] == "ending" and e.get("reason") == "deadline" for e in events)
+
+
+@XF
 def test_a_counterpart_started_past_the_swarms_deadline_stops_at_once(tmp_path):
     from tests.swarm_world import FakeClock
 
@@ -629,7 +688,7 @@ def test_the_counterpart_never_adds_its_proxy_to_a_command_and_leaves_the_users_
     env = _wait_exit(n, _run(n, "a", "env | sort"))["tail"]
     assert "node-proxy.example.invalid" not in env, env                       # never added
     assert "https_proxy=http://user-own.example.invalid:8080" in env, env     # an Aurora worker's pip needs its own
-    assert "HPCB_COUNTERPART" not in env and "HOME=" in env
+    assert "HPCB_COUNTERPART_CRED" not in env and "HOME=" in env
 
 
 @XF
@@ -948,16 +1007,97 @@ async def test_a_submit_that_fails_closes_the_swarm_and_leaves_the_coordinator_f
     assert getattr(after, "reason", None) not in ("swarm_open", "swarm_worker"), after
 
 
+def _lookalike(w, sid: str) -> str:
+    """A job whose name the default listing truncates to the same 15 characters as the swarm's (hpcb-swm-<6 hex>…)."""
+    real = f"hpcb-{sid}"
+    twin = real[:15] + ("0" if real[15] != "0" else "1") + real[16:]
+    return w.sched.add_job(name=twin, state="PENDING", nodes=4)
+
+
 @XF
-async def test_a_submit_with_no_receipt_finds_its_job_by_name(tmp_path, monkeypatch):
+async def test_a_submit_with_no_receipt_finds_its_job_by_its_full_name(tmp_path, monkeypatch):
     g = _fake_globus(monkeypatch)
     w = pbs_world(tmp_path)
     ask = await _ask(w)
-    assert _user_confirms(g, ask.swarm.swarm_id).ok
+    sid = ask.swarm.swarm_id
+    assert _user_confirms(g, sid).ok
+    twin = _lookalike(w, sid)
     w.sched.knob(no_receipt=True)                                             # qsub took it and said nothing
-    out = await _as(w.app, COORD, "open_swarm", swarm_id=ask.swarm.swarm_id)
+    out = await _as(w.app, COORD, "open_swarm", swarm_id=sid)
     assert out.phase == "open" and out.job.native_id == f"{swarm_job(w)['id']}.pbsserver", out
-    assert len(_qsubs(w)) == 1
+    assert out.job.native_id.split(".")[0] != twin and len(_qsubs(w)) == 1
+    assert any(f"hpcb-{sid}" in c and "qselect" in c for c in w.login.commands)   # by the FULL name
+
+
+@XF
+async def test_a_submit_with_no_receipt_whose_lookup_fails_stays_closing(tmp_path, monkeypatch):
+    g = _fake_globus(monkeypatch)
+    w = pbs_world(tmp_path)
+    ask = await _ask(w)
+    sid = ask.swarm.swarm_id
+    assert _user_confirms(g, sid).ok
+    w.sched.knob(no_receipt=True, qselect_fail=True)
+    out = await _as(w.app, COORD, "open_swarm", swarm_id=sid)
+    assert out.phase != "open", out
+    assert _ledger().swarm(sid)["state"] == "closing"                         # unknown is not "not found"
+    assert len(_qsubs(w)) == 1                                                # never a second submit
+
+
+def _dead_claim(sid: str) -> None:
+    """The process that claimed the swarm's submit died mid-submit: its claim, pid and heartbeat stay behind."""
+    con = sqlite3.connect(_ledger().path)
+    con.execute("update swarm set state = 'open', opened_at = ?, job_id = 'submitting', owner_pid = ?, "
+                "heartbeat = ? where id = ?", (time.time(), os.getpid(), time.time() - 3600, sid))
+    con.commit()
+    con.close()
+
+
+@XF
+@pytest.mark.parametrize("submitted", [True, False])
+async def test_a_dead_claimants_submit_is_settled_by_the_jobs_full_name(tmp_path, monkeypatch, submitted):
+    from hpc_bridge import swarm_nodes
+    from tests.swarm_world import new_server
+
+    g = _fake_globus(monkeypatch)
+    w = pbs_world(tmp_path)
+    ask = await _ask(w)
+    sid = ask.swarm.swarm_id
+    assert _user_confirms(g, sid).ok
+    _dead_claim(sid)
+    _lookalike(w, sid)
+    real = w.sched.add_job(name=f"hpcb-{sid}", state="PENDING", nodes=4) if submitted else None
+    w2 = new_server(w)                                                        # the claimant's pid is gone here
+    _clocked(w2, monkeypatch)
+    await swarm_nodes.tick(w2.app)
+    s = _ledger().swarm(sid)
+    if submitted:                                                             # its qsub went through: recorded
+        assert s["state"] == "open" and _ledger().job(s["job_id"])["native_id"] == f"{real}.pbsserver", s
+    else:                                                                     # it never reached PBS: closed honestly
+        assert s["state"] == "closed" and "submit" in (s["close_reason"] or ""), s
+    assert _qsubs(w) == []                                                    # the takeover never submits again
+    after = await _as(w2.app, COORD, "ensure_endpoint_up", shape="compute", confirm_spend=True)
+    if not submitted:
+        assert getattr(after, "reason", None) not in ("swarm_open", "swarm_worker"), after
+
+
+@XF
+async def test_a_dead_claimants_submit_whose_lookup_fails_stays_closing(tmp_path, monkeypatch):
+    from hpc_bridge import swarm_nodes
+    from tests.swarm_world import new_server
+
+    g = _fake_globus(monkeypatch)
+    w = pbs_world(tmp_path)
+    ask = await _ask(w)
+    sid = ask.swarm.swarm_id
+    assert _user_confirms(g, sid).ok
+    _dead_claim(sid)
+    w.sched.knob(qselect_fail=True)
+    w2 = new_server(w)
+    _clocked(w2, monkeypatch)
+    await swarm_nodes.tick(w2.app)
+    assert _ledger().swarm(sid)["state"] == "closing" and _qsubs(w) == []
+    after = await _as(w2.app, COORD, "ensure_endpoint_up", shape="compute", confirm_spend=True)
+    assert getattr(after, "reason", None) not in ("swarm_open", "swarm_worker"), after   # closing locks no one out
 
 
 @XF
@@ -1155,7 +1295,7 @@ async def test_a_node_command_goes_to_its_counterpart_never_through_compute(tmp_
 
 
 @XF
-@pytest.mark.parametrize("extra", [{"shape": "login"}, {"confirm_spend": True}])
+@pytest.mark.parametrize("extra", [{"shape": "login"}, {"shape": "gpu"}, {"confirm_spend": True}])
 async def test_a_node_command_takes_no_shape_and_no_spend_yes(tmp_path, monkeypatch, extra):
     g = _fake_globus(monkeypatch)
     w = pbs_world(tmp_path)
@@ -1214,6 +1354,22 @@ async def test_a_command_whose_answer_was_lost_runs_once_when_retried(tmp_path, 
     retry = await _on(w, W1, got.handle, f"echo once >> {m}")
     assert retry.phase in ("complete", "running"), retry
     assert _settle(lambda: m.exists()) and m.read_text().count("once") == 1   # the ledger's request id, deduped
+
+
+@XF
+async def test_a_command_whose_outcome_was_returned_runs_again_when_sent_again(tmp_path, monkeypatch):
+    g = _fake_globus(monkeypatch)
+    w = pbs_world(tmp_path)
+    sid = (await _running(w, g, monkeypatch)).swarm.swarm_id
+    h = (await _assign(w, sid, "w1")).handle
+    m = tmp_path / "ran"
+    first = await _on(w, W1, h, f"echo again >> {m}")
+    assert first.phase == "complete", first                                    # its outcome reached the agent
+    second = await _on(w, W1, h, f"echo again >> {m}")                        # the agent means it: run it again
+    assert second.phase == "complete", second
+    assert m.read_text().count("again") == 2
+    ids = [c[2].get("request") for c in w.exchange.calls if c[1] == "run"]
+    assert len(ids) == 2 and len(set(ids)) == 2 and all(ids), ids             # two requests, ids not from the text
 
 
 @XF
@@ -1538,6 +1694,27 @@ async def test_the_users_close_command_ends_the_job_and_prints_the_qdel_it_ran(t
     assert any(f"qdel {out.job.native_id}" in s for s in said), said
     assert not any("nothing of it was submitted" in s for s in said), said
     _ended_by_id(w, out.job.native_id, out.swarm.swarm_id)
+
+
+@XF
+async def test_when_close_cannot_reach_the_endpoint_the_swarm_stays_closing_and_says_what_to_run(tmp_path,
+                                                                                                 monkeypatch):
+    from hpc_bridge import confirm
+
+    g = _fake_globus(monkeypatch)
+    w = pbs_world(tmp_path)
+    out = await _running(w, g, monkeypatch)
+
+    def offline(cmd):
+        raise RuntimeError("the endpoint is offline")
+
+    said: list[str] = []
+    ok = confirm.close(out.swarm.swarm_id, say=said.append, run_login=offline)
+    assert ok is False, said
+    text = "\n".join(said)
+    assert f"qdel {out.job.native_id}" in text and "dead-man" in text and "60" in text, text
+    assert _ledger().swarm(out.swarm.swarm_id)["state"] == "closing"
+    assert swarm_job(w)["state"] == "RUNNING" and w.sched.calls("qdel") == []
 
 
 @XF

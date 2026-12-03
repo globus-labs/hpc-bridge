@@ -23,7 +23,7 @@ down), `sacct_hang` (sacct blocks that many seconds first), `hide_sacct` / `hide
 list), `cancel_lag` (a scancel'd job stays listed COMPLETING for that many squeue reads), `refuse` (the next
 sbatch/qsub is refused), `no_receipt` (the next sbatch or qsub exits 0 printing no job id; the job exists),
 `lost_submit` (the next qsub exits 0 printing nothing and makes no job), `qsub_hang` (every qsub waits that many seconds
-before it reads the state: a submit in flight). PBS: `cancel_lag` keeps a qdel'd running job listed as exiting (`E`)
+before it reads the state: a submit in flight), `qselect_fail` (qselect cannot reach the server, rc 1, while set). PBS: `cancel_lag` keeps a qdel'd running job listed as exiting (`E`)
 for that many qstat reads; a job with `start_time` (epoch) shows it as `stime`, as qstat -f does.
 """
 from __future__ import annotations
@@ -618,7 +618,7 @@ def _pbs_job(j: dict[str, Any], task: Any = None) -> dict[str, Any]:
         "comment": j.get("reason") or "",
     }
     if j.get("start_time"):
-        out["stime"] = time.strftime("%a %b %d %H:%M:%S %Y", time.localtime(float(j["start_time"])))
+        out["stime"] = time.ctime(float(j["start_time"]))   # as PBS prints it: `Wed Dec  2 15:31:25 2026`
     if state == "F":
         out["Exit_status"] = 0 if raw == "COMPLETED" else 271 if raw == "CANCELLED" else 1
     if j.get("array") and task is None:
@@ -661,6 +661,9 @@ def qstat(argv: list[str], st: dict[str, Any]) -> int:
 
 
 def qselect(argv: list[str], st: dict[str, Any]) -> int:
+    if st["knobs"].get("qselect_fail"):
+        print("qselect: cannot connect to server pbsserver (errno=15010)", file=sys.stderr)
+        return 1
     name = argv[argv.index("-N") + 1] if "-N" in argv else None
     for jid, j in sorted(st["jobs"].items(), key=lambda kv: int(kv[0])):
         if name is not None and j["name"] != name:
