@@ -79,11 +79,11 @@ from .models import (
     SizingProposal,
 )
 
-MARGIN_S = float(os.environ.get("HPC_BRIDGE_BATCH_MARGIN_S", "") or 30.0)
+MARGIN_S = 30.0                        # a row is admitted only with task_walltime_s + this left on its block
 OUTPUT_CAP_BYTES = 1_000_000          # per stream, at the source
 TAIL_BYTES = 4096                      # stdout's tail in the result
 STDERR_TAIL_BYTES = 1024
-MIN_FREE_MB = int(os.environ.get("HPC_BRIDGE_BATCH_MIN_FREE_MB", "") or 256)
+MIN_FREE_MB = 256                      # a row whose results dir has less free space than this is not run (no_space)
 PRESUME_GRACE_S = 600.0                # a MEP task presumed lost: block evidence + task_walltime_s + this
 MAX_ROWS = 10_000
 MAX_COMMAND = 64 * 1024

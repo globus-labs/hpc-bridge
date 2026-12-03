@@ -38,7 +38,8 @@ SCHEMA_VERSION = 1
 # the longest a swarm may run (hpc_bridge.swarm): inside the 48 h life of the exchange token minted at its submit (A7;
 # no rotation — stage B round 1). Aurora `capacity` takes 168 h; a swarm takes 47 at most, for now.
 SWARM_MAX_HOURS = 47.0
-LEASE_STALE_S = float(os.environ.get("HPC_BRIDGE_LEASE_STALE_S", "") or 30.0)
+# A lease whose heartbeat is this old is stale (a takeover also needs its holder gone); tests set Ledger.lease_stale_s.
+LEASE_STALE_S = 30.0
 BUSY_TIMEOUT_MS = 10_000
 # How long a batch's last refused ask for a slot (`batch.want_at`) makes it a contender for the block's shared window:
 # past the 10 s of an idle batch loop's pass, so a waiting batch stays one; a batch that stopped asking (paused, its
