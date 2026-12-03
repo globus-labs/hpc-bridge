@@ -1933,17 +1933,20 @@ def _adopt_horizon(e: dict[str, Any], r: _Request) -> float:
 def _adopt_row(app: AppCtx, e: dict[str, Any], job_id: str, native: str, r: _Request, *, session: str,
                **fields: Any) -> float:
     """Ledger a job the user submitted themselves — adopted after a hand submit (D2) or by submit_job(adopt=…) — and
-    return its worst case. Both ways the same: reserved at its full request, never below the queue's minimum, and
+    return its worst case: reserved at its full request, never below the queue's minimum. A job with a time limit is
     recorded with NO envelope deadline (`unheld`), because it carries none, so the deadline's abort never cancels it
-    (review 2026-12, #6). submit_job(adopt=…) refuses a job with no time limit (`_no_limit`); a hand submit's (D2,
-    adopted after the fact) is held for what it has run and on to the envelope's deadline, as the meter held it."""
+    (review 2026-12, #6). One with no time limit has nothing else to bound it: submit_job(adopt=…) refuses it
+    (`_no_limit`); a hand submit's — already submitted, so it cannot be refused — is held for what it has run and on to
+    the envelope's deadline, and carries that deadline, so an abort at it ends it (as before #6)."""
     horizon = _adopt_horizon(e, r)
     worst, min_h = _worst(app, r, horizon_s=horizon)
+    limited = r.walltime_s > 0
     _ledger(app).reserve_job(e["id"], job_id, session=session, worst_case=worst, tasks=r.tasks, nodes=r.nodes,
                              account=r.account, partition=r.partition, source="adopt", native_id=native,
                              state={"RUNNING": "running"}.get(r.state, "held" if r.held else "queued"),
                              scheduler=scheduler_of(app), walltime_s=r.walltime_s or horizon, rate=r.rate,
-                             min_charge_h=min_h, deadline=None, unheld=1, **fields)
+                             min_charge_h=min_h, deadline=None if limited else float(e["deadline"]),
+                             unheld=1 if limited else 0, **fields)
     return worst
 
 
@@ -2050,6 +2053,7 @@ async def _adopt_from(app: AppCtx, h: dict[str, Any], e: dict[str, Any] | None, 
         await tick(app, envelope_ids=[e["id"]], also_known={_base(x) for x in take})
         e = led.envelope(e["id"]) or e
     words: list[str] = []
+    unlimited: list[str] = []
     for n in take:
         if _base(n) in {_base(j["native_id"]) for j in led.jobs() if j.get("native_id")}:
             continue   # another reconciliation took it meanwhile
@@ -2057,6 +2061,8 @@ async def _adopt_from(app: AppCtx, h: dict[str, Any], e: dict[str, Any] | None, 
         worst = _adopt_row(app, e, job_id, n, reqs[_base(n)], session=str(e["approved_by"]), hand=token,
                            ignore_owner=True, reason="appeared while your approved command ran")
         words.append(f"{job_id} (scheduler job {n}, at most {_gu(worst)} {UNIT})")
+        if reqs[_base(n)].walltime_s <= 0:
+            unlimited.append(f"{job_id} ({n})")
     gave_up = [x for x in fresh if _base(x) in tried and _base(x) not in reqs]
     pending = [x for x in fresh if _base(x) not in tried]
     if words:
@@ -2070,6 +2076,7 @@ async def _adopt_from(app: AppCtx, h: dict[str, Any], e: dict[str, Any] | None, 
             "not from that command, pass exclude_jobs=[its scheduler id] with the user's yes and it is not counted. "
             "hpc-bridge never cancels them on its own: stop_endpoint asks about them by name, and cancel('job-…', "
             "'abort') ends one."
+            + (_unlimited_words(e, unlimited) if unlimited else "")
             + (f" The approved submit put envelope {e['id']} over its cap by {_gu(-info.remaining)} {UNIT}: it admits "
                "nothing more until the user raises the cap or jobs end." if over else ""))
     if gave_up:
@@ -2083,6 +2090,14 @@ async def _adopt_from(app: AppCtx, h: dict[str, Any], e: dict[str, Any] | None, 
         res.closed = True
     res.jobs = [job_info(j) for j in led.jobs(envelope_id=e["id"]) if j.get("hand") == token]
     return res
+
+
+def _unlimited_words(e: dict[str, Any], ids: list[str]) -> str:
+    """What bounds a hand-submitted job with no time limit: only the envelope's deadline, which it carries."""
+    end = ("at that deadline hpc-bridge cancels it (at_deadline abort)" if e.get("at_deadline") == "abort" else
+           "nothing ends it at that deadline (at_deadline drain): give it a walltime, or cancel it")
+    return (f" Except {', '.join(ids)}: no time limit, so its count above runs only to the envelope's deadline "
+            f"({_iso(float(e['deadline']))}), which it carries — {end}.")
 
 
 async def _late_after(app: AppCtx, h: dict[str, Any]) -> None:
@@ -2160,15 +2175,17 @@ async def reconcile_pending(app: AppCtx, *, budget_s: float = RECONCILE_BUDGET_S
 
 
 def _no_limit(app: AppCtx, native: str) -> JobStatus:
-    """submit_job(adopt=…) of a job with no time limit (Slurm UNLIMITED, a PBS job without a walltime): refused. An
-    adopted job carries no envelope deadline (it has none), so nothing would bound what it bills — the review of this
-    branch: a 2 h envelope's adopt answer said "at most 8.67", and 10 h later the job had charged 40.67."""
+    """submit_job(adopt=…) of a job whose time limit cannot be read as a bound (Slurm UNLIMITED or Partition_Limit, a
+    PBS job without a walltime of its own — as a shrink-to-fit job before it starts): refused. An adopted job carries
+    no envelope deadline (it has none), so nothing would bound what it bills — the review of this branch: a 2 h
+    envelope's adopt answer said "at most 8.67", and 10 h later the job had charged 40.67. Conservative on purpose."""
     pbs = scheduler_of(app) == "pbs"
     give = f"qalter -l walltime=HH:MM:SS {native}" if pbs else f"scontrol update JobId={native} TimeLimit=HH:MM:SS"
     end = f"qdel {native}" if pbs else f"scancel {native}"
     return JobStatus(phase="refused", reason="unbounded", notice=(
-        f"Job {native} has no time limit, so what it can bill has no bound and no envelope can hold it: nothing was "
-        f"adopted. Ask the user to give it one (`{give}`, then adopt it again), to cancel it (`{end}`), or to leave it "
+        f"Job {native}'s time limit could not be read (unlimited, the partition's limit, or no walltime of its own "
+        "yet), so what it can bill has no bound here and no envelope can hold it: nothing was adopted. Ask the user to "
+        f"give it one (`{give}`, then adopt it again), to cancel it (`{end}`), or to leave it "
         "outside the envelope — the meter still counts it, to the envelope's deadline, as a job hpc-bridge did not "
         "start, and hpc-bridge never cancels it."))
 

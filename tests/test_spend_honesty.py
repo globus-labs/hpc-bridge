@@ -423,7 +423,7 @@ async def test_r2_1_a_job_with_no_time_limit_is_refused_and_the_answer_says_how_
         ad = await jobs.submit_job(world.app, adopt=nid, confirm_spend=yes)
         notice = ad.notice or ""
         assert ad.phase == "refused" and ad.reason == "unbounded", ad
-        assert "no time limit" in notice and f"scontrol update JobId={nid} TimeLimit=" in notice, notice
+        assert "could not be read" in notice and f"scontrol update JobId={nid} TimeLimit=" in notice, notice
         assert f"scancel {nid}" in notice and "outside the envelope" in notice, notice
     assert not [j for j in world.app.ledger.jobs(envelope_id=eid) if j.get("native_id") == nid]
     assert world.sched.job(nid)["state"] == "RUNNING"
@@ -668,3 +668,30 @@ async def test_r2_5_past_its_window_a_cut_command_ends_with_its_cause(tmp_path, 
     (d / "until").write_text(f"{int(time.time()) + 600}\n")           # …while it still may be: still running
     again = await server._poll_task(app, tid, 0)
     assert again.phase == "running", again
+
+
+# ======================================================================================================================
+# Round 3: a short review of round 2 (its probes: scratchpad probes-a2/)
+# ======================================================================================================================
+
+# ---- item 7: a hand-submitted job with no time limit keeps the envelope's deadline ----------------------------------
+
+async def test_r3_7_a_hand_submitted_job_with_no_time_limit_is_bounded_by_the_envelopes_deadline(world, monkeypatch):
+    from hpc_bridge import jobs, server
+    from tests.test_batch_phase2a import _hand_script
+
+    first = await _confirmed(world.app, command="sleep 60", partition="main",
+                             envelope={"cap": 400, "deadline_hours": 2, "at_deadline": "abort"})
+    eid = first.envelope.envelope_id
+    _unlimited(monkeypatch)
+    out = await server._run_shell(world.app, f"sbatch {_hand_script(world)}", shape="login", agent_call=True,
+                                  confirm_spend=True)
+    row = next(j for j in world.app.ledger.jobs(envelope_id=eid) if j.get("source") == "adopt")
+    deadline = float(world.app.ledger.envelope(eid)["deadline"])
+    assert row["deadline"] == deadline and not row["unheld"], row        # it carries the envelope's deadline
+    assert row["walltime_s"] >= deadline - time.time() - 120 and row["worst_case"] > 0, row
+    assert "no time limit" in (out.notice or "") and "deadline" in (out.notice or ""), out.notice
+    real_now = jobs._now
+    monkeypatch.setattr(jobs, "_now", lambda: real_now() + 2 * 3600 + 60)
+    await jobs.tick(world.app, envelope_ids=[eid])
+    assert world.sched.job(row["native_id"])["state"] == "CANCELLED", world.sched.calls("scancel")
