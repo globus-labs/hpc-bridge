@@ -7,6 +7,7 @@
 
 - **`submit_job`** (`submit_job` → `spec_of` → `find_envelope` → `_open_and_admit` / `_offer_again` / `_admit`): SSH facilities only. On a facility MEP it refuses with the reason (no free status or cancel channel; on ALCF Jobs mode collapses into Campaign). `spec_of` checks every argument before anything is written, because none may become shell code (rule 7): partition and account names, `walltime`, `array` (`0-19%4`: tasks, throttle), `depends_on` (job- ids in the ledger), `session_id` (Session's own check), and the size (`resources.requested`). It then reads the size and the rate:
   - `resources.charge` with the partition's billing weights;
+  - otherwise, on a PBS queue that states no charge weights, its nodes in **node-hours** (`node_hours`, the one unit rule, swarm stage B round 5: ALCF's allocations are node-hours — its 208 cores a node would be a made-up rate); the spec, the terms, the envelope and every JobInfo carry that unit (`Spec.unit`; a job's unit is its envelope's);
   - otherwise the job's billed cores (Slurm's default billing), never a whole node for a slice;
   - a cost it cannot bound is refused.
   The worst case is tasks × rate × max(walltime, the queue's `min_charge_h`).

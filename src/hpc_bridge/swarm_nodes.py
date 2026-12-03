@@ -58,7 +58,6 @@ CALL_TIMEOUT_S = 10.0             # every call to a counterpart is bounded: a de
 COORDINATOR_LAPSE_S = 900.0       # D14: the coordinator is gone after this long with no call…
 ACTIVE_GRACE_S = 900.0            # …and a worker is active (D20) with a call this recent, or a command running
 LOGIN_WAIT_S = 120.0              # a login-shape command on another facility's endpoint (the loop's reads there)
-SWEEP_S = 3600.0                  # after a swarm closes, the loop sweeps for orphans of its name this long
 GONE_WAIT_S = 60.0                # a teardown that cancels a swarm reads its job this long for it to be gone…
 GONE_POLL_S = 2.0                 # …this often
 NODE_WAIT_S = 20.0                # a node command's sync-wait, well below a harness's 180 s per call
@@ -168,12 +167,28 @@ def install_cmd(cfg: dict[str, Any]) -> str:
             'echo HPCB_CP_READY')
 
 
+# The swarm core's own login sessions, apart from Jobs mode's internal one: its reads in one, each swarm's qsub in a
+# session of its own — a qsub task held up (Compute's rate limit, or an answer that never comes) then blocks neither
+# the sweeper's reads nor another swarm's submit nor Jobs mode's meter.
+SWARM_SESSION = "_hpc-bridge-swarm"
+
+
+def _submit_session(sid: str) -> str:
+    return f"{SWARM_SESSION}-{sid.removeprefix('swm-')}"
+
+
+async def _login_shell(app: AppCtx, cmd: str, session: str) -> Any:
+    from . import server
+
+    return await server._run_shell(app, cmd, session_id=session, shape="login")
+
+
 async def _login_run(app: AppCtx, cmd: str, row: dict[str, Any] | None = None) -> str:
-    """`cmd` on the login shape of the swarm's OWN endpoint (`row`'s): the bound one's channel when it is that one,
-    else a login runner for it (a swarm is looked after whatever facility this process is bound to now)."""
+    """`cmd` on the login shape of the swarm's OWN endpoint (`row`'s): the bound one's channel when it is that one (the
+    swarm core's own session), else a login runner for it (a swarm is looked after whatever is bound now)."""
     eid = str((row or {}).get("endpoint_id") or "")
     if not eid or eid == app.state.endpoint_id:
-        return jobs._text(await jobs._login(app, cmd))
+        return jobs._text(await _login_shell(app, cmd, SWARM_SESSION))
     return await asyncio.to_thread(_elsewhere(app, eid), cmd)
 
 
@@ -582,7 +597,7 @@ async def _submit(app: AppCtx, led: Ledger, row: dict[str, Any], deadline_at: fl
         return SubmitResult(None, "closed", (f"Swarm {sid} was {now_row['state']} before its job was submitted "
                                              f"({why}): nothing was submitted, nothing bills."))
     ids.sent = True                          # from here the job may reach the scheduler, whatever comes back
-    out = await _qsub(app, job_id, path, spec)
+    out = await _qsub(app, sid, job_id, path, spec)
     task = getattr(out, "globus_task_id", None) or getattr(out, "task_id", None)
     if getattr(out, "phase", None) == "running" and task:
         # its task still runs (Globus Compute's rate limit can hold it, live on Aurora): the claim keeps its task id,
@@ -595,10 +610,10 @@ async def _submit(app: AppCtx, led: Ledger, row: dict[str, Any], deadline_at: fl
     return await _decide(app, led, row, job_id, env_id, jobs._text(out))
 
 
-async def _qsub(app: AppCtx, job_id: str, path: str, spec: Any) -> Any:
-    """The swarm's qsub/sbatch over the login shape: its ShellOutcome (`running`, with its task id, while the task
-    still runs past the sync wait)."""
-    return await jobs._login(app, jobs.submit_cmd(app, job_id, path, spec))
+async def _qsub(app: AppCtx, sid: str, job_id: str, path: str, spec: Any) -> Any:
+    """The swarm's qsub/sbatch over the login shape, in the swarm's own submit session: its ShellOutcome (`running`,
+    with its task id, while the task still runs past the sync wait)."""
+    return await _login_shell(app, jobs.submit_cmd(app, job_id, path, spec), _submit_session(sid))
 
 
 async def _decide(app: AppCtx, led: Ledger, row: dict[str, Any], job_id: str, env_id: str | None,
@@ -657,6 +672,25 @@ async def _submit_failed(app: AppCtx, led: Ledger, row: dict[str, Any], ids: _Id
                                                "once the cause is fixed.")
 
 
+def _record_task_id(app: AppCtx, row: dict[str, Any]) -> dict[str, Any]:
+    """The claim's qsub task: its Globus id recorded on the claim as soon as the SDK has it (a task held client-side
+    by Compute's rate limit has none yet: this process's handle stands in) — durable, so any process can poll it by
+    the REST path (`poll_task`'s interactive-task record, written here too). The row as it is now."""
+    t = row.get("submit_task")
+    if not t or batch.is_task_uuid(str(t)):
+        return row
+    h = app.tasks.get(str(t))
+    gid = getattr(getattr(h, "future", None), "task_id", None) if h is not None else None
+    if not (isinstance(gid, str) and batch.is_task_uuid(gid)):
+        return row
+    from . import server
+
+    batch.record_interactive(app, gid, shape="login", session_id=server._INTERNAL_SESSION, result_key=None,
+                             handle=str(t))
+    _led(app).update_swarm(row["id"], submit_task=gid)
+    return _led(app).swarm(row["id"]) or row
+
+
 async def settle_claim(app: AppCtx, row: dict[str, Any]) -> None:
     """A submit no call is deciding: its claim's task polled by its id (any process may: Globus Compute keeps a
     task's result) — still running, nothing is decided; done, its output decides (`_decide`). A claim with no task id
@@ -672,6 +706,7 @@ async def settle_claim(app: AppCtx, row: dict[str, Any]) -> None:
         _fail_submit(led, sid, None, row.get("envelope_id"), "its job never reached the scheduler")
         return
     raw = ""
+    row = _record_task_id(app, row)
     if row.get("submit_task"):
         out = await server._poll_task(app, str(row["submit_task"]), wait=0.0)
         if getattr(out, "phase", None) == "running":
@@ -756,8 +791,9 @@ def _finished(led: Ledger, row: dict[str, Any], j: dict[str, Any] | None) -> Non
         led.update_job(j["id"], state="cancelled" if row["state"] == "closing" else "done", ended_at=_now(),
                        sched_state="FINISHED")
     if row.get("envelope_id"):
+        native = (j or {}).get("native_id")
         led.update_envelope(row["envelope_id"], state="closed", closed_at=_now(),
-                            close_reason="its swarm's job ended")
+                            close_reason=f"its swarm's job {native} ended" if native else "its swarm's job ended")
     led.finish_swarm(sid, reason="its job ended", now=_now())
 
 
@@ -1366,6 +1402,7 @@ async def tick(app: AppCtx) -> None:
         row = led.swarm(row["id"]) or row
         try:
             if row["job_id"] == "submitting":
+                row = _record_task_id(app, row)
                 if not _submitting_here(app, row["id"]):
                     await settle_claim(app, row)
                 continue
@@ -1556,50 +1593,95 @@ def _parse_named(sched: str, out: str) -> dict[str, tuple[str, str]] | None:
     return got
 
 
+def _swept(led: Ledger, now: float) -> list[dict[str, Any]]:
+    """THIS ledger's swarms whose job name is swept: closed ones whose submit began (their envelope on the row) until
+    their deadline — past it their counterparts stop at once, so a job of their name ends itself — and closing ones
+    whose claim never answered (`submitting`). A name no row here carries is another ledger's swarm: never touched."""
+    out = []
+    for r in led.swarms(states=("closed", "closing")):
+        if r["state"] == "closing":
+            if r.get("job_id") == "submitting":
+                out.append(r)
+            continue
+        dl = deadline_of(led, r)
+        if r.get("envelope_id") and dl is not None and now < dl:
+            out.append(r)
+    return out
+
+
 def _sweeping(app: AppCtx) -> bool:
-    """A swarm closed lately after its submit began (its envelope on its row): the loop goes on sweeping a while."""
-    now = _now()
-    return any(r.get("envelope_id") and r.get("closed_at") and now - float(r["closed_at"]) < SWEEP_S
-               for r in _led(app).swarms(states=("closed",)))
+    return bool(_swept(_led(app), _now()))
+
+
+def _claim_job(led: Ledger, r: dict[str, Any]) -> str | None:
+    """The job row the swarm's claim reserved (in its envelope), if any."""
+    if r.get("job_id") not in (None, "submitting"):
+        return str(r["job_id"])
+    return next((j["id"] for j in led.jobs(envelope_id=r["envelope_id"]) if j.get("source") == "swarm"), None) \
+        if r.get("envelope_id") else None
+
+
+def _said(r: dict[str, Any], note: str) -> str:
+    return f"{r.get('close_reason') or 'closed'}; {note}"[:600]
 
 
 async def sweep(app: AppCtx) -> None:
-    """The backstop, on each of the loop's looks: any live job of the user's named `hpcb-swm-<id>` whose swarm is
-    closed, or unknown to the ledger, is qdel'd by its id and read back from the listing — never a qdel by user,
-    never `qselect | qdel`. Even if a decision about a submit was wrong, such a job never outlives one tick. Looked
-    for on the bound endpoint and on the endpoint of every swarm not long closed."""
+    """The backstop, on each of the loop's looks: a live job named for one of this ledger's swarms that is closed (or
+    whose claim never answered) is ended by its id and read back from the listing — never a qdel by user, never
+    `qselect | qdel`, never a name no row here carries. Its job row records it, so the envelope says what billed. A
+    claim that never answered and has no job by its deadline closes, saying none appeared."""
     led = _led(app)
     now = _now()
-    where: dict[str, tuple[dict[str, Any] | None, str]] = {}
-    if app.state.endpoint_id:
-        where[str(app.state.endpoint_id)] = (None, jobs.scheduler_of(app))
-    for r in led.swarms():
-        if r.get("endpoint_id") and (r.get("closed_at") is None or now - float(r["closed_at"]) < SWEEP_S):
-            where.setdefault(str(r["endpoint_id"]), (r, _terms(r).scheduler))
-    for _eid, (row, sched) in where.items():
+    groups: dict[str, list[dict[str, Any]]] = {}
+    for r in _swept(led, now):
+        groups.setdefault(str(r.get("endpoint_id") or ""), []).append(r)
+    for group in groups.values():
+        sched = _terms(group[0]).scheduler
         try:
-            listed = _parse_named(sched, await _login_run(app, _named_cmd(sched), row))
+            listed = _parse_named(sched, await _login_run(app, _named_cmd(sched), group[0]))
         except Exception:  # noqa: BLE001 - not read this look
             continue
-        for native, (name, state) in (listed or {}).items():
-            m = ORPHAN.match(name)
-            s = led.swarm(m.group(1)) if m else None
-            if m is None or state not in _LIVE_STATES or (s is not None and s["state"] != "closed"):
-                continue     # not a swarm's job, not live, or its own swarm's stop ends it
-            try:
-                out = await _login_run(app, _end_cmd(sched, native, qdel=True), row)
-            except Exception:  # noqa: BLE001 - the next look sends it again
+        if listed is None:
+            continue
+        mine = {f"hpcb-{r['id']}": r for r in group}
+        found: set[str] = set()
+        for native, (name, state) in listed.items():
+            hit = mine.get(name)
+            if hit is None or state not in _LIVE_STATES:
                 continue
-            listing = _parse_listing(sched, out)
-            st = (listing or {}).get(native.split(".")[0])
-            word = "qdel" if sched == "pbs" else "scancel"
-            seen = ("not read back (no listing came back): sent again on the next look" if listing is None else
-                    "the scheduler lists it no more" if st is None or st[0] in _GONE else f"listed {st[0]} (ending)")
-            led.event(m.group(1), "swarm.orphan", {"job": native, "swarm_known": s is not None, "after": seen})
-            if s is not None and listing is not None:
-                led.update_swarm(s["id"], close_reason=(f"{s.get('close_reason') or 'closed'}; a job of its name, "
-                                                        f"{native}, was found after it closed: `{word} {native}` sent, "
-                                                        f"{seen}")[:600])
+            found.add(hit["id"])
+            try:
+                await _end_found(app, led, hit, native)
+            except Exception:  # noqa: BLE001 - the next look tries again
+                pass
+        for r in group:   # a claim that never answered, and no job of its name by its deadline: none ever appeared
+            dl = deadline_of(led, r)
+            if r["state"] == "closing" and r["id"] not in found and dl is not None and now >= dl:
+                led.update_swarm(r["id"], close_reason=_said(r, "submit outcome unknown; no job of its name ever "
+                                                                "appeared by its deadline"))
+                _fail_submit(led, r["id"], _claim_job(led, r), r.get("envelope_id"), "no job ever appeared")
+
+
+async def _end_found(app: AppCtx, led: Ledger, r: dict[str, Any], native: str) -> None:
+    """A job of the swarm's name found by the sweeper: recorded on the swarm's job row and ended by its id the way
+    every close path ends a job (`end_job`: the qdel, then the listing), the swarm `closing` until it is gone."""
+    sid = r["id"]
+    jid = _claim_job(led, r)
+    if jid is None:   # (never: a submit writes its job row before its qsub) — ended by its id all the same
+        await _login_run(app, _end_cmd(_terms(r).scheduler, native, qdel=True), r)
+        led.event(sid, "swarm.orphan", {"job": native, "recorded": False})
+        return
+    led.update_job(jid, native_id=native, state="queued")
+    led.update_swarm(sid, job_id=jid, submit_task=None)
+    led.reopen_to_end(sid)
+    line = await end_job(app, sid, "a job of its name found by the sweeper")
+    word = "qdel" if _terms(r).scheduler == "pbs" else "scancel"
+    what = (("submit outcome unknown; its job " if r["state"] == "closing" else
+             "a job of its name landed after it closed: ") + f"{native}, found by its name — "
+            + (line or f"`{word} {native}` could not be sent yet (the next look sends it)"))
+    led.update_swarm(sid, close_reason=_said(r, what))   # what the qdel's evidence says, never more
+    led.event(sid, "swarm.orphan", {"job": native, "qdel": line or "could not be sent yet"})
+
 
 
 def ensure_loop(app: AppCtx) -> None:

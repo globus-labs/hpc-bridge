@@ -1584,13 +1584,16 @@ class Ledger:
                                                                    "held_before": held})))
             return cols
 
+    # a job's unit is its envelope's (billing units; node-hours on a PBS queue with no charge weights: jobs.node_hours)
+    _JOB = "select job.*, (select unit from envelope where envelope.id = job.envelope_id) as unit from job"
+
     def job(self, job_id: str) -> dict[str, Any] | None:
-        r = self._con.execute("select * from job where id = ?", (job_id,)).fetchone()
+        r = self._con.execute(f"{self._JOB} where id = ?", (job_id,)).fetchone()
         return None if r is None else dict(r)
 
     def jobs(self, *, envelope_id: str | None = None, envelope_ids: Iterable[str] | None = None,
              states: Iterable[str] | None = None) -> list[dict[str, Any]]:
-        q, args = "select * from job where 1=1", list[Any]()
+        q, args = f"{self._JOB} where 1=1", list[Any]()
         if envelope_id is not None:
             q += " and envelope_id = ?"
             args.append(envelope_id)

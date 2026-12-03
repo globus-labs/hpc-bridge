@@ -1079,9 +1079,16 @@ async def test_a_dead_claimants_submit_whose_lookup_fails_decides_nothing(tmp_pa
     assert row["job_id"] == "submitting" and _qsubs(w) == [], row             # decision — the claim stays
     w.sched.knob(qselect_fail=False)
     await swarm_nodes.tick(w2.app)                                            # the lookup works: none — it never
-    assert _ledger().swarm(sid)["state"] == "closed"                          # reached the scheduler
+    assert _ledger().swarm(sid)["state"] == "closed"                          # reached the scheduler (yet)
     after = await _as(w2.app, COORD, "ensure_endpoint_up", shape="compute", confirm_spend=True)
     assert getattr(after, "reason", None) not in ("swarm_open", "swarm_worker"), after   # closed locks no one out
+    # stage B round 5: the close may be premature (its claimant died mid-send) — a job of its name that lands before
+    # its deadline is ended by its id, and recorded on its job row and envelope
+    late = w.sched.add_job(name=f"hpcb-{sid}", state="PENDING", nodes=4)
+    await swarm_nodes.tick(w2.app)
+    assert [c[1].split(".")[0] for c in w.sched.calls("qdel")] == [str(late)]
+    env = _ledger().envelope(_ledger().swarm(sid)["envelope_id"])
+    assert env["state"] == "closed" and str(late) in (env["close_reason"] or ""), env
 
 
 async def test_jobs_the_user_ran_before_the_open_are_never_counted_against_the_swarm(tmp_path, monkeypatch):

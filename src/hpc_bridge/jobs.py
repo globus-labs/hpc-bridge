@@ -86,6 +86,19 @@ DEFAULT_DEADLINE_H = 24.0
 MAX_DEADLINE_H = 168.0
 MAX_TASKS = 10_000
 UNIT = "billing units"
+NODE_HOURS = "node-hours"
+
+
+def _per_node(app: AppCtx) -> Any:
+    """`node_hours` for a queue named by a scheduler row (the meter's estimate of a job hpc-bridge did not start)."""
+    return lambda part: node_hours(app, resources.shape_of(getattr(app.facility, "partitions", None), part))
+
+
+def node_hours(app: AppCtx, shape: PartitionShape | None) -> bool:
+    """THE unit rule: a PBS queue that states no charge weights is counted in node-hours — ALCF's allocations are
+    node-hours, and its cores would be a made-up rate (208 a node-hour on Aurora). Slurm's default billing is the
+    job's CPUs (spec_of), and any queue with weights is costed by them (resources.charge)."""
+    return scheduler_of(app) == "pbs" and not (shape is not None and shape.billing)
 _VALID_NAME = re.compile(r"^[A-Za-z0-9_.:-]{1,64}$")
 _WALLTIME = re.compile(r"^(\d{1,3}-)?\d{1,3}:\d{2}:\d{2}$")
 _ARRAY = re.compile(r"^\d{1,6}(-\d{1,6})?(,\d{1,6}(-\d{1,6})?){0,63}(%\d{1,5})?$")
@@ -353,6 +366,7 @@ async def tick(app: AppCtx, *, envelope_ids: list[str] | None = None, also_known
         if view.ok:
             accts = {a for a in envelope_accounts(e) if a}
             un = _mark_session_blocks(app, meter.unledgered(view, known, excluded, accounts=accts or None,
+                                                            per_node=_per_node(app),
                                                             horizon_s=max(0.0, float(e["deadline"]) - now)))
         else:   # not read: the jobs it did not start keep their last count, never nothing (review B3)
             un = [u for u in json.loads(e.get("unledgered") or "[]")
@@ -411,7 +425,8 @@ def job_info(j: dict[str, Any], app: AppCtx | None = None) -> JobInfo:
     return JobInfo(job_id=j["id"], native_id=j.get("native_id"), source=j.get("source") or "submit_job",
                    state=state, exit_code=code, reason=j.get("reason"), charged=round(charged, 4),
                    committed=round(max(0.0, held - charged), 4), worst_case=_up(float(j.get("worst_case") or 0)),
-                   unit=UNIT, meter_source=j.get("meter_source") or "none", tasks=int(j.get("tasks") or 1),
+                   unit=j.get("unit") or UNIT, meter_source=j.get("meter_source") or "none",
+                   tasks=int(j.get("tasks") or 1),
                    throttle=j.get("throttle"), array_counts=json.loads(j.get("array_counts") or "{}"),
                    partition=j.get("partition"), account=j.get("account"), walltime=_hms(j.get("walltime_s")),
                    deadline=_iso(j.get("deadline")), script_path=j.get("script_path"),
@@ -536,7 +551,7 @@ class Spec:
     min_charge_h: float | None
     shape: PartitionShape | None
     env_rec: dict[str, Any] | None = None   # block environments: the env job.sh activates (envs.record)
-    weighted: bool = True   # the partition's charge weights are known (False: the rate is its cores, Slurm's default)
+    unit: str = UNIT   # what `rate` counts: billing units, or node-hours on a PBS queue with no weights (node_hours)
 
 
 def _array_count(spec: str) -> tuple[int, int | None]:
@@ -635,8 +650,13 @@ def spec_of(app: AppCtx, *, command: Any, session_id: str, account: Any, partiti
     else:
         size = resources._whole(n, shape, int(gpus) if gpus else None)
     got = resources.charge(size, shape, 3600.0)
+    unit = UNIT
     if got is not None:
         rate, per_hour = got
+    elif node_hours(app, shape):   # a PBS queue that states no charge weights: its allocation is node-hours (ALCF)
+        rate, unit = float(size.nodes), NODE_HOURS
+        per_hour = (f"{size.nodes} node{'s' if size.nodes > 1 else ''}, in node-hours (the queue states no charge "
+                    "weights)")
     else:   # no weights known: Slurm bills a job's CPUs by default — never fewer than the job holds
         billed, _why = resources.billed_cores(size, shape)
         if not billed:
@@ -661,7 +681,7 @@ def spec_of(app: AppCtx, *, command: Any, session_id: str, account: Any, partiti
                 whole_node=size.whole_node, cores=size.cores, memory_gb=size.memory_gb, gpus=size.gpus,
                 walltime_s=wall, tasks=tasks, throttle=throttle, array=array, depends=depends, rate=rate,
                 per_task=per_task, worst_case=round(tasks * per_task, 9), basis=basis, min_charge_h=min_h,
-                shape=shape, weighted=got is not None)
+                shape=shape, unit=unit)
 
 
 def terms_of(app: AppCtx, spec: Spec, deadline: float, backstop: str | None,
@@ -669,7 +689,7 @@ def terms_of(app: AppCtx, spec: Spec, deadline: float, backstop: str | None,
     return JobTerms(facility=facility_key(app), scheduler=scheduler_of(app), account=spec.account,
                     partition=spec.partition, nodes=spec.nodes, whole_node=spec.whole_node, cores_per_node=spec.cores,
                     memory_gb=spec.memory_gb, gpus_per_node=spec.gpus, walltime=_hms(spec.walltime_s) or "",
-                    tasks=spec.tasks, throttle=spec.throttle, rate=spec.rate, unit=UNIT,
+                    tasks=spec.tasks, throttle=spec.throttle, rate=spec.rate, unit=spec.unit,
                     worst_case=_up(spec.worst_case), basis=spec.basis, min_charge_h=spec.min_charge_h,
                     deadline=_iso(deadline) or "", script_path=script_path, binds=BINDS,
                     site_backstop=backstop or "none", env=env_mod.info_from_record(spec.env_rec))
@@ -941,7 +961,8 @@ def _proposed(app: AppCtx, req: EnvelopeRequest, spec: Spec, deadline: float, *,
     spent = sum(float(u.get("charged") or 0) for u in held)
     committed = sum(float(u.get("committed") or 0) for u in held)
     return EnvelopeInfo(envelope_id="env-" + "0" * 12, state="proposed", facility=facility_key(app),
-                        account=spec.account, unit=UNIT, cap=cap, spent=round(spent, 4), committed=round(committed, 4),
+                        account=spec.account, unit=spec.unit, cap=cap, spent=round(spent, 4),
+                        committed=round(committed, 4),
                         remaining=_down(cap - spent - committed),
                         max_jobs=req.max_jobs, max_nodes_per_block=req.max_nodes_per_block,
                         accounts=req.accounts or ([spec.account] if spec.account else []),
@@ -1009,6 +1030,7 @@ async def _held_now(app: AppCtx, accounts: list[str], exclude: list[str], horizo
     await _fill_squeue_only(app, view, known | set(exclude))
     accts = {a for a in accounts if a}
     return True, _mark_session_blocks(app, meter.unledgered(view, known, set(exclude), accounts=accts or None,
+                                                            per_node=_per_node(app),
                                                             horizon_s=horizon_s)), ""
 
 
@@ -1235,7 +1257,7 @@ async def _open_and_admit(app: AppCtx, spec: Spec, req: EnvelopeRequest, hours: 
     led = _ledger(app)
     eid = _new_id("env")
     try:
-        led.add_envelope(eid, facility=facility_key(app), account=spec.account, unit=UNIT, cap=proposal.cap,
+        led.add_envelope(eid, facility=facility_key(app), account=spec.account, unit=spec.unit, cap=proposal.cap,
                          deadline=deadline, approved_by=app.session_token, owner=batch.owner_of(app),
                          endpoint_id=app.state.endpoint_id, max_jobs=req.max_jobs,
                          max_nodes_per_block=req.max_nodes_per_block, accounts=proposal.accounts,

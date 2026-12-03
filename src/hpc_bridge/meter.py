@@ -26,6 +26,7 @@ from __future__ import annotations
 import json
 import os
 import re
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -113,6 +114,7 @@ class Row:
     reason: str | None = None
     pending_tasks: int = 0
     cpus: float | None = None
+    nodes: float | None = None   # PBS: Resource_List.nodect
 
 
 @dataclass
@@ -311,7 +313,8 @@ def parse_pbs(out: str) -> SchedView:
             partition=j.get("queue"), account=j.get("Account_Name"),
             exit_code=j.get("Exit_status") if isinstance(j.get("Exit_status"), int) else None,
             reason=("held" if st == "H" else (str(j.get("comment") or "") or None)),
-            cpus=float(ncpus) if isinstance(ncpus, int | float) else None))
+            cpus=float(ncpus) if isinstance(ncpus, int | float) else None,
+            nodes=float(rl["nodect"]) if isinstance(rl.get("nodect"), int | float) else None))
     return v
 
 
@@ -414,7 +417,7 @@ def job_reading(job: dict[str, Any], view: SchedView) -> Reading:
 
 
 def unledgered(view: SchedView, known: set[str], excluded: set[str], *, accounts: set[str] | None = None,
-               horizon_s: float = 0.0) -> list[dict]:
+               horizon_s: float = 0.0, per_node: Callable[[str | None], bool] = lambda part: False) -> list[dict]:
     """Every job in the tick that is not a ledger job's and not one the user excluded (on one of the envelope's
     accounts when the row says one): what it charged and can still charge, at its own billing (else its cpus) per hour.
     A job with no time limit (UNLIMITED) holds the whole time left to `horizon_s` (the envelope's deadline), never
@@ -429,7 +432,10 @@ def unledgered(view: SchedView, known: set[str], excluded: set[str], *, accounts
         ch = co = 0.0
         states = []
         for r in rows:
-            rate = r.billing if r.billing is not None else (r.cpus or 1.0)
+            # its billing; else, where jobs.node_hours counts the queue in node-hours (`per_node`), its nodes; else
+            # its CPUs (Slurm's default billing)
+            rate = r.billing if r.billing is not None else (
+                (r.nodes or 1.0) if per_node(r.partition) else (r.cpus or 1.0))
             n = r.pending_tasks or 1
             states.append(r.state)
             # no limit (UNLIMITED, a PBS job with none) — or running past it — holds all the time to `horizon_s`:
@@ -444,7 +450,8 @@ def unledgered(view: SchedView, known: set[str], excluded: set[str], *, accounts
             if r.state not in _ENDED:
                 co += rate * max(0.0, limit - r.elapsed_s) / 3600
         first = rows[0]
-        rate0 = first.billing if first.billing is not None else (first.cpus or 1.0)
+        rate0 = first.billing if first.billing is not None else (
+            (first.nodes or 1.0) if per_node(first.partition) else (first.cpus or 1.0))
         pend = view.pending.get(base, 0) if not any(r.pending_tasks for r in rows) else 0
         if pend:   # sacct has no row for an array's pending tasks (probe 3b): squeue's count
             limit = first.limit_s if first.limit_s is not None else (view.queued.get(base, (None, None))[0]

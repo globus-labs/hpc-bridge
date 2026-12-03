@@ -200,12 +200,10 @@ def terms_for(app: AppCtx, *, agents: Any, walltime: Any, nodes_per_agent: Any =
                             array=None, depends_on=None)
     except jobs.JobRefusal as exc:
         raise SwarmRefusal("invalid", str(exc)) from None
-    # one job: its nodes × max(walltime, the queue's minimum) × rate. A PBS queue with no charge weights (ALCF's): its
-    # allocations are node-hours, so the terms count node-hours — never its cores' count as a made-up rate (live,
-    # Aurora: 208 "billing units" a node-hour). Slurm's default billing is the job's CPUs: as spec_of has it.
-    node_hours = jobs.scheduler_of(app) == "pbs" and not spec.weighted
-    unit = "node-hours" if node_hours else (app.charge_unit or jobs.UNIT)
-    job_cost = (per_job * max(wall_h, spec.min_charge_h or 0.0)) if node_hours else spec.per_task
+    # one job: its nodes × max(walltime, the queue's minimum) × rate, in spec_of's unit (jobs.node_hours: node-hours
+    # on a PBS queue with no charge weights — ALCF's — as for Jobs mode)
+    unit = spec.unit if spec.unit == jobs.NODE_HOURS else (app.charge_unit or jobs.UNIT)
+    job_cost = spec.per_task
     worst = jobs._up(n_jobs * job_cost)
     if cap is None:
         cap_v = worst
@@ -217,7 +215,7 @@ def terms_for(app: AppCtx, *, agents: Any, walltime: Any, nodes_per_agent: Any =
         if cap_v < job_cost - 1e-9:
             raise SwarmRefusal("invalid", f"cap {cap_v:g} is below one job's worst case ({job_cost:g}): no job could "
                                "ever start under it — raise the cap, or ask for fewer nodes or a shorter walltime")
-    rate = 1.0 if node_hours else spec.rate / per_job
+    rate = spec.rate / per_job
     hours = f"{wall_h:g} h" + (f" (at least the queue's minimum charge of {spec.min_charge_h:g} h)"
                               if spec.min_charge_h and spec.min_charge_h > wall_h else "")
     basis = f"{n_jobs} job(s) × {per_job} node(s) × {rate:g} per node-hour × {hours}"

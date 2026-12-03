@@ -133,7 +133,9 @@ async def test_a_qsub_task_that_completes_after_a_lookup_found_nothing_is_decide
     assert _ledger().swarm(sid)["state"] == "open"
 
 
-async def test_the_sweeper_ends_a_job_named_for_a_closed_or_unknown_swarm_by_its_id(tmp_path, monkeypatch):
+async def test_the_sweeper_ends_a_job_named_for_a_closed_swarm_by_its_id_and_leaves_an_unknown_one(tmp_path,
+                                                                                                     monkeypatch):
+    # stage B round 5: a name no row of this ledger carries is another ledger's swarm — never touched
     from hpc_bridge import swarm_nodes
     from tests.test_swarm_phase3 import _scoped
 
@@ -145,12 +147,12 @@ async def test_the_sweeper_ends_a_job_named_for_a_closed_or_unknown_swarm_by_its
     out = await _as(w.app, COORD, "open_swarm", swarm_id=sid)
     assert out.reason == "submit_failed" and _ledger().swarm(sid)["state"] == "closed", out
     late = w.sched.add_job(name=f"hpcb-{sid}", state="PENDING", nodes=4)       # a job of its name after all
-    stray = w.sched.add_job(name="hpcb-swm-0123456789ab", state="RUNNING", nodes=1)   # a swarm no ledger knows
+    stray = w.sched.add_job(name="hpcb-swm-0123456789ab", state="RUNNING", nodes=1)   # another ledger's swarm
     mine = w.sched.add_job(name="hpcb-swm-mine-not-a-swarm", state="RUNNING")   # the user's own: untouched
     await swarm_nodes.tick(w.app)                                              # one look
     qdeled = sorted(c[1].split(".")[0] for c in w.sched.calls("qdel"))
-    assert qdeled == sorted([str(late), str(stray)]), qdeled                  # each by its id
-    assert w.sched.job(mine)["state"] == "RUNNING"
+    assert qdeled == [str(late)], qdeled                                       # by its id; never another ledger's
+    assert w.sched.job(stray)["state"] == "RUNNING" and w.sched.job(mine)["state"] == "RUNNING"
     assert "qdel" in (_ledger().swarm(sid)["close_reason"] or "")              # said, with what the listing showed
     _scoped(w.login.commands)                                                  # never by user, never qselect | qdel
 

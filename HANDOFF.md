@@ -59,7 +59,11 @@ process's own qsub in flight (lookup before the qsub ran), the swarm closed, the
 "cancelled" with no qdel (the coordinator qdel'd it; nothing charged). Now: the qsub's outcome is its Compute task's
 (its task id on the claim, nothing decided while it runs, no timers), a sweeper qdels by id any `hpcb-swm-*` job of a
 closed/unknown swarm each tick, claims only from evidence, envelopes close with their swarm, and a PBS queue with no
-charge weights is counted in node-hours.
+charge weights is counted in node-hours. **Round 5** (`tests/test_swarm_phase3_r5.py`): the sweeper ends only this ledger's
+closed swarms' jobs (until each swarm's deadline; another ledger's name is never touched) and adopts a stuck claim's job;
+the qsub task's Globus id is recorded as soon as it exists (any process polls it); the swarm core has its own login
+sessions; and a PBS queue with no charge weights is node-hours in Jobs mode too (risk: a PBS facility mixing weighted
+and unweighted queues sums caps of both units in the ceiling).
 
 ## Teardown on a load-balanced login pool (2026-12-02, branch `fix/teardown-lb-pin`) — BUILT, hermetic + fake cluster; the live Perlmutter check is next
 
