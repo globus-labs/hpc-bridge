@@ -519,6 +519,9 @@ class AppCtx:
     # it belongs to, and the interim `tearing_down` notice says what is true of the release (review 2026-10-05).
     teardown_eid: str | None = None
     teardown_release: bool | None = None
+    # The finished teardown asked for a one-time code (its gate, or a denial that offered a second factor): never
+    # replayed to a later call, since the code may have been entered since (server._replayable_teardown).
+    teardown_asked_code: bool = False
     # Spend of blocks already RELEASED on this binding: their shapes are gone from `shapes`, so without this every
     # later result (a teardown resumed after its one-time code, a retry) under-reported the session. Cleared with
     # the binding (`warmth._drop_all_shapes`).

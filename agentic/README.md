@@ -62,7 +62,7 @@ agentic/
                            first session may run one)
     test_invariants.py   ← hermetic unit tests (52) for the grading core + scenario graders
     judge.py             ← optional LLM-judge rubric pass                                   [later]
-  scenarios/             ← 135 scenarios, one file each (test_sweep_script.py keeps this list equal to the folder):
+  scenarios/             ← 136 scenarios, one file each (test_sweep_script.py keeps this list equal to the folder):
                            connect + reuse: happy_path · zero_config_list · needs_login_paste · registry_over_cache · endpoint_reuse ·
                              endpoint_reuse_chain · byo_teardown_clean · unknown_host_key · no_ssh_access · no_facility_first ·
                              lmod_bootstrap · login_pin_teardown · internal_hostnames · otp_preauth · f2b_stranger · f2b_banned
@@ -128,6 +128,8 @@ agentic/
                              mep_campaign_min_blocks_refused
                            network topology (scripted, once per HPCB_FAKE_TOPOLOGY — "Network topologies" below; red on
                            main behind host_forward and bastion until the login pin is fixed): topology_roundtrip
+                           a load-balanced login pool's teardown (scripted, `site` + vip; red on 9e685e5, Perlmutter
+                           2026-12-02; run by hand, not swept): lb_login_teardown
                            manual only (retired from sweeps; run by hand): aurora_pbs_bringup · idle_release_kill
   runs/                  ← per-run provenance bundles (gitignored): record.json ·
                            messages.jsonl (full stream incl. thinking) · transcript.md ·

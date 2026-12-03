@@ -2303,7 +2303,7 @@ async def _teardown_endpoint_blocks(app: AppCtx) -> EndpointStatus:
             return _left_blocks_status(app, eid, current, lost, op="detach", spent=spent)
         if task is None:
             assert eid is not None  # the no-endpoint case returned above
-            app.teardown_eid, app.teardown_release = eid, None
+            app.teardown_eid, app.teardown_release, app.teardown_asked_code = eid, None, False
             # a repair a cancelled call left running is cancelled here (no await: the claim stays one step) and the
             # teardown task waits for it to unwind before the login-node ops (review round 2, 2026-10-31)
             warmth._abandon_env_repairs(app)
@@ -2315,7 +2315,14 @@ def _replayable_teardown(app: AppCtx, task: asyncio.Task) -> bool:
     """A FINISHED teardown's result is worth replaying only if it is the 'down' of the endpoint still in question.
     A one-time-code gate or a failure is a request to act and call again — answering the next call with it again
     would loop (the code may have been completed since); a 'down' for an endpoint a later run_shell replaced
-    would leave the new one untouched (review 2026-10-05)."""
+    would leave the new one untouched (review 2026-10-05).
+
+    A task still in the slot has answered NO call: `_await_teardown` empties the slot when it hands a result over. So a
+    failure here was never seen, and it is the next call's answer, once (`_await_teardown` then empties the slot, and
+    the call after it is the retry the failure asks for) — never "again". Live on Perlmutter (2026-12-02) a stop that
+    failed on the wrong login node finished after the call's wait, and the next call started over and answered with an
+    unrelated ssh denial: the real failure was never seen. A code request is still never replayed (the code may have
+    been entered since), nor a failure for an endpoint other than the one bound now."""
     if task.cancelled():  # CancelledError is a BaseException: check before result()
         return False
     try:
@@ -2324,7 +2331,10 @@ def _replayable_teardown(app: AppCtx, task: asyncio.Task) -> bool:
         return False
     # A real `down` always cleared the state; a bound endpoint (even with the same id — `gce start` re-adopts its
     # endpoint.json after a failed delete) means there is something to tear down now, not a result to replay.
-    return res.status == "down" and app.state.endpoint_id is None
+    if res.status == "down":
+        return app.state.endpoint_id is None
+    return not app.teardown_asked_code and app.state.endpoint_id is not None \
+        and app.state.endpoint_id == app.teardown_eid
 
 
 async def _run_teardown(app: AppCtx, fac, machine: str | None, eid: str) -> EndpointStatus:
@@ -2400,6 +2410,8 @@ async def _finish_teardown(app: AppCtx, eid: str, *, fac=None) -> EndpointStatus
             if isinstance(report, dict):  # say what actually happened, not what was intended (live 2026-09-04)
                 if report.get("ssh_failed"):
                     return _teardown_failed(app, eid, report.get("error") or "ssh failed", ssh_denial=True, fac=fac)
+                if report.get("wrong_node"):   # its connection reached another login node: nothing was done there
+                    return _teardown_failed(app, eid, report.get("error") or "ssh reached another login node", fac=fac)
                 unconfirmed = "stopped" in report and report["stopped"] is None  # measured (absent = not reported)
                 if unconfirmed and not report.get("deleted"):
                     done = [w for k, w in (("credentials_wiped", "the Globus token copy hpc-bridge placed there was "
@@ -2421,8 +2433,12 @@ async def _finish_teardown(app: AppCtx, eid: str, *, fac=None) -> EndpointStatus
                            + (f" — {report.get('delete_error')}" if report.get("delete_error") else ""))
                 creds = ("the Globus token copy hpc-bridge placed on the login node removed"
                          if report.get("credentials_wiped") else "no token store of ours was removed")
-                ssh = ("; the shared SSH connection to the login node was closed too — nothing of this session "
-                       "stays open on the user's machine" if report.get("ssh_closed") else "")
+                # the connection it closed, by name: another one (a master to a pin that reached another node, the
+                # user's own) may still be open
+                to = f"{report.get('ssh_closed_to')}, the one the teardown used; any other stays as it was" \
+                    if report.get("ssh_closed_to") else "the one the teardown used"
+                ssh = (f"; the shared SSH connection to the login node was closed too ({to})"
+                       if report.get("ssh_closed") else "")
                 notice = f"endpoint fully torn down ({released}; {deleted}; {creds}{ssh})"
     async with app.lock:  # clear everything so a stray run_shell can't silently revive a stale endpoint
         # — unless a connect meanwhile bound a NEW endpoint: that state is its, not this teardown's to clear
@@ -2459,6 +2475,7 @@ def _teardown_failed(app: AppCtx, eid: str, why: str, *, ssh_denial: bool = Fals
     if ssh_denial and target is not None and key_accepted_second_factor_pending(why):
         app.pending_preauth = (facility, target)
         app.preauth_resume = "teardown_endpoint()"
+        app.teardown_asked_code = True
         handoff = _needs_preauth_result(facility, target, otp_ok=True)
         detail = f"The SSH connection to the login node needs its one-time code again. {handoff.notice} "
     elif ssh_denial:
@@ -2495,6 +2512,10 @@ async def _teardown_preauth_gate(app: AppCtx, eid: str, *, fac=None, machine: st
     from .connect import _master_alive
 
     fac = fac if fac is not None else app.facility
+    ride = getattr(fac, "ride_master_on_node", None)
+    if ride is not None:
+        # a master already open that reaches the endpoint's login node, if there is one — never a new login
+        await ride()
     target = getattr(getattr(fac, "cli", None), "target", None)
     if target is None or not getattr(target, "control_dir", None):
         return None  # no SSH control plane (a MEP), or multiplexing off: nothing to gate on
@@ -2514,6 +2535,7 @@ async def _teardown_preauth_gate(app: AppCtx, eid: str, *, fac=None, machine: st
     facility = machine or app.machine or "the facility"
     app.pending_preauth = (facility, target)
     app.preauth_resume = "teardown_endpoint()"
+    app.teardown_asked_code = True
     handoff = _needs_preauth_result(facility, target, otp_ok=True)
     return EndpointStatus(
         status="up",  # the login-node manager is still running — nothing has been torn down yet

@@ -6,6 +6,16 @@ installed plugin only when that version changes); git tags mark releases.
 ## Unreleased
 
 ### Fixed
+- **Teardown on a load-balanced login pool acts only on the endpoint's own login node** (NERSC Perlmutter, live
+  2026-12-02). Each of `perlmutter.nersc.gov`'s addresses is load-balanced over the login nodes, so the address pin named
+  no node: the teardown's ssh landed on another login node, where `stop` failed on the shared pid file after the live
+  endpoint's `uep.*` dirs (and the token store) had been removed. Now the start records the login node's hostname
+  (`uname -n`), and `stop`, `delete` and the `rm` of the `uep.*` dirs and of the token store check it in the same command:
+  on another node they do nothing, and the answer names both nodes and how to open a connection that lands on the right
+  one. A ControlMaster already open on the endpoint's node is ridden (never a new login), and a pin seen reaching another
+  node is dropped. The ssh master is closed only after a teardown that finished, so a retry needs no fresh MFA login. A
+  failed teardown that finished after its call's wait is the next call's answer, instead of a fresh attempt's unrelated
+  ssh denial (vault `Modules/facility-remote.md`; scripted cell `lb_login_teardown`).
 - **A batch row's memory kill now kills a child that left the row's process group, off Linux too.** `__hb_kill` listed
   the row's processes after it had signalled the group. That signal ended the row's shell, which woke the wrapper. The
   wrapper then TERMed the watcher while it was still listing, so the child that had left the group was never signalled.

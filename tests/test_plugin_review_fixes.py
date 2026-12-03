@@ -703,7 +703,7 @@ async def test_a_wipe_without_a_delete_clears_the_seeded_flag(tmp_path):
         async def delete(self, name):
             return False
 
-        async def wipe_storage_db(self):
+        async def wipe_storage_db(self, name=None):
             return True
 
     store = LoginNodeStore(tmp_path / "e.json")

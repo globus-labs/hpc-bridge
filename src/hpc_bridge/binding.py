@@ -98,6 +98,9 @@ def _slurm_facility(profile, *, alias: str, user: str, auth_method: str = "ssh-k
     cli = RemoteEndpointCLI(target, profile.env_setup)
     store = LoginNodeStore()
     rec = store.get(alias=alias, name=profile.endpoint_name)
+    if rec is not None:
+        # the login node its manager runs on, by hostname: every step that changes its state checks it is there first
+        cli.login_node = rec.login_node
     if rec is not None and rec.login_host:
         # A recorded pin is checked again, from HERE, on the alias's own path (`_routable_pin`): it may predate the
         # check (a NAT address pinned before 2026-11-03), or the node may have gone. A usable one pins the node the

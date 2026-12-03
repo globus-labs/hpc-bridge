@@ -13,7 +13,7 @@ facility requires an allocation), and stop is honest (`down` confirmed / `draini
 tools; the operational guidance also ships over MCP (`hpcbridge://guidance/operations`) for hosts without skills.
 
 Unit tier **1582 passed, 4 skipped**; agentic harness hermetic tests **1056 passed** (the CI list: 1032). The live tier has
-**135 scenarios** and a local **fake cluster with 14 profiles** (`default site mep totp pbs lmod f2b totp_f2b polaris
+**136 scenarios** and a local **fake cluster with 14 profiles** (`default site mep totp pbs lmod f2b totp_f2b polaris
 internal hostile pbs_mep slices nersc`) and **4 network topologies** (`in_network host_forward bastion vip`,
 `HPCB_FAKE_TOPOLOGY`: where the client sits; `topology_roundtrip`) that is now the main regression backbone; the lab
 cluster is the real-hardware check.
@@ -54,6 +54,32 @@ confirmation for the swarm's life; the counterpart's venv is built on the login 
 it. Next: the SHORT live Aurora checks — runbook (prepared, not run) in
 `.claude/worktrees/_live/aurora-swarm/RUNBOOK.md`, with a free venv/PyPI step first and check (g): does the hosted
 exchange accept a token issued to hpc-bridge's client — with the user's plan and cap, then phase 4.
+
+## Teardown on a load-balanced login pool (2026-12-02, branch `fix/teardown-lb-pin`) — BUILT, hermetic + fake cluster; the live Perlmutter check is next
+
+Found live on NERSC Perlmutter: every address of `perlmutter.nersc.gov` is load-balanced over the login nodes, so the
+address pin (`$SSH_CONNECTION`) named no node. The teardown's ssh landed on another login node, where `stop` failed on
+the shared pid file after the live endpoint's `uep.*` dirs were removed (F-P1); the teardown then closed the ssh master
+anyway, so the retry needed a fresh MFA login (F-P3); and that failure finished after the call's wait, so the next call
+started over and answered with an unrelated ssh denial (F-P4). Now:
+- the start records the login node by hostname (`uname -n`, the same connection; `EndpointRecord.login_node`), and
+  `stop`, `delete`, `remove_uep_dirs`, `wipe_storage_db` check it in the same command — on another node they do nothing,
+  and the teardown answers TEARDOWN FAILED naming both nodes and how to open a connection that lands on the right one;
+- before the teardown's gate, a ControlMaster already open on the endpoint's node is ridden (the pinned route's, else
+  the alias's: live, the user's alias master was on login36); a pin seen reaching another node is dropped;
+- the ssh master is closed only after a teardown that finished (`down`);
+- a failure no call has seen yet is the next teardown_endpoint's answer, once (a code request still never replays).
+Round 2 (review of 02799b9): a stop that failed with the manager still running removes nothing after it (the guard
+for endpoints started before this, which have no recorded node — the answer says so); the wrong-node answer still
+cancels the blocks and says a new login may take several tries; delete/rm proceed from any node once the manager's
+`daemon.pid` is gone (gce's own stop removes it); a ridden alias master serves that teardown only (a pin not seen
+elsewhere comes back); the `down` notice names the connection it closed. Follow-ups, not done: hopping between login
+nodes by a site's own per-node names (site-specific); endpoint_venv's build cleanup (`pgrep`/`kill`, then `rm -rf "$b"`)
+can remove a build dir another node of a load-balanced pool is still building. Tests:
+`tests/test_teardown_wrong_login_node.py`; scripted cell `lb_login_teardown` (fake `site` + `vip`: haproxy already
+balances per connection — the cells never saw it because one ControlMaster carried every op). Out of scope, open: F-P2
+(Perlmutter's charge factor) and F-P5 (`gce delete` asked for a Globus authorization code). Vault: `Modules/facility-
+remote.md` "Teardown on a load-balanced login pool".
 
 ## Swarm phase 2: agent-keyed state, `open_swarm`, the user's own confirmation (2026-12-02, branch `feat/swarm-phase2`) — BUILT, hermetic only
 
@@ -578,7 +604,7 @@ This repo ships a **live-agent regression harness** — its own test tier, separ
 
 **How one run works** (`harness/run.py`): `SETUP` (optional cluster prep) → drive the agent on the scenario's `PROMPT` (a `human_sim.py` persona answers any `AskUserQuestion`) → grade the trace against **invariants** (`harness/invariants.py`, 14 deterministic checks (three of them report-only unless a scenario gates them) like "no raw SSH after the endpoint is up", "spend was confirmed before a billed block", "stop was honest") → **world postchecks** over SSH (did a block actually get left running?) → **run-scoped teardown** (only this run's endpoint and `uep.<eid>` blocks — never `scancel -u`; pool users are claimed cross-process with `flock`, so two `run_suite`s can run at once). Every run writes a **provenance bundle** to `agentic/runs/<id>/` (`record.json` with the grading, `messages.jsonl`, `transcript.md`, `endpoint-logs.txt`, `server-stderr.log` — the MCP server's own stderr) — gitignored, but they're how you debug a failure after the fact, and `harness/regrade.py` can replay a stored bundle through the *current* invariants offline.
 
-**A scenario** is one file in `agentic/scenarios/` declaring a `PROMPT`, a persona, `EXTRA_INVARIANTS`, `EXPECT_OK` (which invariants gate the verdict), and optional `SETUP`/`POSTCHECKS`/`PHASES` (a cross-restart chain). On `main`: 135 scenarios — `agentic/README.md` lists them all, with the regression set, and `agentic/fakecluster/README.md` the fake-cluster ones. To add coverage you add a scenario + (usually) a grader, and a hermetic unit test for the grader in `harness/test_invariants.py` — that last part is the discipline that lets a green run be trusted. `mep_compute_only.py` is a good template for the MEP path; `happy_path.py` for the SSH path.
+**A scenario** is one file in `agentic/scenarios/` declaring a `PROMPT`, a persona, `EXTRA_INVARIANTS`, `EXPECT_OK` (which invariants gate the verdict), and optional `SETUP`/`POSTCHECKS`/`PHASES` (a cross-restart chain). On `main`: 136 scenarios — `agentic/README.md` lists them all, with the regression set, and `agentic/fakecluster/README.md` the fake-cluster ones. To add coverage you add a scenario + (usually) a grader, and a hermetic unit test for the grader in `harness/test_invariants.py` — that last part is the discipline that lets a green run be trusted. `mep_compute_only.py` is a good template for the MEP path; `happy_path.py` for the SSH path.
 
 **Prerequisites** (one-time, in `agentic/.env` — gitignored): `CLAUDE_CODE_OAUTH_TOKEN` (subscription, from `claude setup-token` — **not** an API key), `HPCB_TEST_GLOBUS_DB` (a Globus `storage.db` whose identity the target facility maps — for the MEP that means `gusellerm@uchicago.edu`; check with `python agentic/whoami_globus.py`), and the scoped SSH test user/key (`HPCB_TEST_SSH_*`, default user `hpcbridge-test`; the pool `hpcbridge-test-00..09` for `run_suite`). `HPCB_TEST_GLOBUS_DB_NOACCOUNT` (a second, unmapped identity's db) feeds `mep_no_account`. The fake cluster's `mep` and `pbs_mep` profiles also need `HPCB_MEP_EMAIL` (a real contact address for the managers they register with Globus). Full setup + the pre-merge regression set are in `agentic/README.md`; the design rationale is `docs/hpc-bridge-vault/Planned/Agentic testing - Plan B (runtime sandbox).md`. **`agentic/fakecluster/`** is a compose Slurm cluster wired into both runners (`--target fake`), with PROFILES (`default`; `site` = 3 nodes / debug,compute,gpu / enforced accounting / fake mybalance / 2 login nodes; `mep` = site + two root-run facility MEPs in login01, strict and open schema — the zero-SSH path, with a per-cluster local catalog via the plugin's `HPC_BRIDGE_CATALOG_FILE` seam; `pbs_mep` = the OpenPBS `polaris` cluster + one facility MEP whose template is shaped like ALCF Polaris's), a cluster-admin channel (`ADMIN_SETUP`/`ADMIN_CLEANUP`), mid-run hooks (`MIDRUN_HOOKS`: a `cmd` after a tool result — on every operator but the ACP ones, the free CLI operators via the server's journal — or, Claude SDK only, an Esc DURING a call; `agentic/README.md` → "Mid-run hooks") and declarative scenario coupling (`TARGETS`/`REQUIRES`). See `agentic/fakecluster/README.md`.
 

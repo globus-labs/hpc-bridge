@@ -269,7 +269,7 @@ def _bootstrap_parts(tmp_path, monkeypatch, *, remote_db_present):
     cli = _BootstrapCLI(status=None, remote_db_present=remote_db_present)
     wiped = []
 
-    async def _wipe():
+    async def _wipe(name=None):
         wiped.append(True)
         return True
 
@@ -314,7 +314,7 @@ async def test_teardown_in_a_later_session_reads_the_record(tmp_path, monkeypatc
     cli2 = _BootstrapCLI(status="running", remote_db_present=True)
     wiped = []
 
-    async def _wipe():
+    async def _wipe(name=None):
         wiped.append(True)
         return True
 
@@ -450,7 +450,7 @@ async def test_teardown_deletes_the_endpoint_and_its_worker_dirs_and_reports(tmp
     assert kinds.index("stop") < kinds.index("delete") and ("delete", "hpc-bridge") in cli.calls
     assert ("remove_uep_dirs", "eid-1") in cli.calls and ("wipe", "hpc-bridge") in cli.calls
     assert report == {"stopped": True, "deleted": True, "credentials_wiped": True, "ssh_closed": True,
-                      "ssh_failed": False, "error": "", "delete_error": ""}  # every word measured (fake: stop rc 0, wipe ok, close ok)
+                      "ssh_closed_to": "", "ssh_failed": False, "error": "", "delete_error": ""}  # every word measured (fake: stop rc 0, wipe ok, close ok)
     assert store.get(alias="a", name="hpc-bridge") is None  # the record goes with the endpoint
 
 
