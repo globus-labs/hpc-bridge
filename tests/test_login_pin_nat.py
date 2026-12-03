@@ -266,7 +266,7 @@ def test_the_dead_pin_check_probes_the_aliass_own_port(monkeypatch, tmp_path):
     client.probes.clear()
     assert connect._drop_dead_pin(fac) is True
     rec = store.get(alias="hpcb-fake", name=NAME)
-    assert rec is None or rec.login_host is None
+    assert rec is not None and rec.login_host is None and rec.seeded_credentials   # the pin goes, the record stays
     assert client.probes and all(port == 2222 for _host, port in client.probes), client.probes
 
 
@@ -283,7 +283,7 @@ def test_the_dead_pin_check_never_strands_a_pin_behind_a_proxy(monkeypatch, tmp_
     fac, store = _pinned_facility(tmp_path, "cluster", "login3.site.edu")
     assert connect._drop_dead_pin(fac) is True and client.probes == []
     rec = store.get(alias="cluster", name=NAME)
-    assert rec is None or rec.login_host is None
+    assert rec is not None and rec.login_host is None and rec.seeded_credentials
 
 
 def test_an_old_bad_pin_clears_itself_on_the_next_connect(monkeypatch, tmp_path):

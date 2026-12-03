@@ -150,7 +150,7 @@ async def test_1_dead_pin_is_dropped_when_the_alias_is_an_ssh_config_host(monkey
     assert not res.notice.startswith(f"CANNOT REACH {PINNED}"), res.notice
     # the canonical host answers (CANONICAL is reachable), so the pin is dead and must be dropped
     rec = LoginNodeStore().get(alias=ALIAS, name=ENDPOINT)
-    assert rec is None or rec.login_host is None
+    assert rec is not None and rec.login_host is None   # the pin goes, the record stays
 
 
 async def test_1_control_the_same_dead_pin_is_dropped_when_the_alias_is_a_dns_name(monkeypatch, tmp_path):
@@ -162,7 +162,7 @@ async def test_1_control_the_same_dead_pin_is_dropped_when_the_alias_is_a_dns_na
     res = await server._connect_facility(_app(), "perlmutter")
     assert w.ssh_log() == [(ALIAS, "bringup")], (w.ssh_log(), res.notice)   # caught before any SSH (2026-11-03)
     rec = LoginNodeStore().get(alias=ALIAS, name=ENDPOINT)
-    assert rec is None or rec.login_host is None
+    assert rec is not None and rec.login_host is None   # the pin goes, the record stays
 
 
 async def test_1_explicit_ssh_host_is_not_silently_ignored_after_the_kept_config_failed(monkeypatch, tmp_path):
