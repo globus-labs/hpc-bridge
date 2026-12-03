@@ -310,7 +310,7 @@ class _Real:
 
     def __init__(self, tmp_path, monkeypatch):
         sys.path.insert(0, str(REPO))
-        from tests.test_campaign_phase3a import _world
+        from tests.test_swarm_phase2 import _world  # batch 3a's world, with what a swarm's open needs (phase 3)
 
         self.w = _world(tmp_path)
         self.signed: dict[str, dict] = {}
@@ -391,9 +391,9 @@ def test_against_the_real_tools_every_gated_grader_passes(monkeypatch, tmp_path)
     res = _drive(mod.SCRIPT, real)
     assert not res.final.is_error, res.final.result
     assert all(_gated(mod, res.trace).values()), _details(mod, res.trace)
-    # phase 2 submits nothing: no compute runner was made, no scheduler submit went to the login node
+    # flipped by swarm phase 3: the open submits the swarm's ONE job (Jobs mode, over the login shape) — never a block
     assert real.w.compute == []
-    assert not any(w in c for c in real.w.login.commands for w in ("sbatch", "qsub"))
+    assert len(real.w.sched.calls("sbatch")) == 1 and not real.w.sched.calls("qsub")
 
 
 # ---- wiring -----------------------------------------------------------------------------------------------------------

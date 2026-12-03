@@ -35,7 +35,9 @@ from typing import Any
 from .state import _state_dir
 
 SCHEMA_VERSION = 1
-SWARM_MAX_HOURS = 168.0   # the longest a swarm may run (Aurora `capacity`'s walltime; hpc_bridge.swarm)
+# the longest a swarm may run (hpc_bridge.swarm): inside the 48 h life of the exchange token minted at its submit (A7;
+# no rotation — stage B round 1). Aurora `capacity` takes 168 h; a swarm takes 47 at most, for now.
+SWARM_MAX_HOURS = 47.0
 LEASE_STALE_S = float(os.environ.get("HPC_BRIDGE_LEASE_STALE_S", "") or 30.0)
 BUSY_TIMEOUT_MS = 10_000
 # How long a batch's last refused ask for a slot (`batch.want_at`) makes it a contender for the block's shared window:
@@ -117,11 +119,13 @@ class EnvelopeLimit(EnvelopeError):
 
 class EnvelopeCeiling(EnvelopeError):
     """HPC_BRIDGE_ENVELOPE_MAX: the sum of the open envelopes' caps on a facility and account would pass the ceiling.
-    `open_caps`: what is open already on the account it binds; `ceiling`; `account`."""
+    `open_caps`: what is open already on the account it binds; `ceiling`; `account`; `clash`: why the caps cannot be
+    added at all (`unit_clash`: they count different units), else None."""
 
-    def __init__(self, msg: str, *, open_caps: float, ceiling: float, account: str | None) -> None:
+    def __init__(self, msg: str, *, open_caps: float, ceiling: float, account: str | None,
+                 clash: str | None = None) -> None:
         super().__init__(msg)
-        self.open_caps, self.ceiling, self.account = open_caps, ceiling, account
+        self.open_caps, self.ceiling, self.account, self.clash = open_caps, ceiling, account, clash
 
 
 def envelope_accounts(e: dict[str, Any]) -> list[str]:
@@ -130,14 +134,39 @@ def envelope_accounts(e: dict[str, Any]) -> list[str]:
     return got or [e.get("account") or ""]
 
 
-def _ceiling_check(c: sqlite3.Connection, *, facility: str | None, accounts: Iterable[str], cap: float,
-                   ceiling: float | None, except_id: str | None = None) -> None:
+def unit_clash(envs: Iterable[dict[str, Any]], *, accounts: Iterable[str], unit: str, ceiling_unit: str | None,
+               except_id: str | None = None) -> str | None:
+    """Why a cap in `unit` cannot be added to the ceiling's sum, or None: the ceiling counts another unit, or an
+    envelope still open (of `envs`) on one of `accounts` does. Caps in different units are never added: an Aurora or
+    Polaris envelope counts node-hours (a PBS queue with no charge weights), a ceiling set as a bare number and an
+    envelope opened before that change count billing units."""
+    if ceiling_unit is not None and unit != ceiling_unit:
+        return (f"this envelope counts {unit}, and caps in different units are never added: the operator can state "
+                f"the ceiling in {unit} (HPC_BRIDGE_ENVELOPE_MAX=\"N {unit}\")")
+    accts = list(accounts)
+    for e in envs:
+        other = str(e.get("unit") or unit)
+        if e["id"] != except_id and other != unit and any(a in envelope_accounts(e) for a in accts):
+            return (f"envelope {e['id']}, still open on this facility and account, counts {other} and this one {unit}, "
+                    "and caps in different units are never added: close that envelope first")
+    return None
+
+
+def _ceiling_check(c: sqlite3.Connection, *, facility: str | None, accounts: Iterable[str], cap: float, unit: str,
+                   ceiling: float | None, ceiling_unit: str | None = None, except_id: str | None = None) -> None:
     """Inside the caller's transaction: the new cap plus the caps of every other envelope still open on the facility
-    that admits one of `accounts` stays within the ceiling (review B7: every account an envelope admits counts)."""
+    that admits one of `accounts` stays within the ceiling (review B7: every account an envelope admits counts) — and
+    every one of them counts the same unit (`unit_clash`)."""
     if ceiling is None:
         return
     rows = [dict(r) for r in c.execute("select * from envelope where facility is ? and state in "
                                        "('open','exhausted','draining')", (facility,))]
+    accounts = list(accounts)
+    if (clash := unit_clash(rows, accounts=accounts, unit=unit, ceiling_unit=ceiling_unit,
+                            except_id=except_id)) is not None:
+        named = f" {ceiling_unit}" if ceiling_unit else ""
+        raise EnvelopeCeiling(f"the ceiling of {ceiling:g}{named}: {clash}", open_caps=0.0, ceiling=float(ceiling),
+                              account=None, clash=clash)
     for acct in accounts:
         open_caps = sum(float(e["cap"]) for e in rows if e["id"] != except_id and acct in envelope_accounts(e))
         if open_caps + float(cap) > float(ceiling) + 1e-9:
@@ -588,6 +617,47 @@ create table if not exists swarm_confirm (
   id_token text,
   confirmed_at real not null
 );
+create table if not exists swarm_node (
+  swarm_id text not null,
+  idx integer not null,
+  job_id text,
+  host text,
+  counterpart text,
+  state text not null,
+  handle text,
+  worker text,
+  running integer default 0,
+  last_seen real,
+  acct_at real,
+  busy_s real default 0,
+  held_s real default 0,
+  free_s real default 0,
+  starting_s real default 0,
+  lost_s real default 0,
+  primary key (swarm_id, idx)
+);
+create table if not exists swarm_handle (
+  handle text primary key,
+  swarm_id text not null,
+  idx integer not null,
+  worker text not null,
+  agent_id text,
+  assigned_at real not null,
+  released_at real,
+  released_why text,
+  last_call real,
+  busy_s real default 0,
+  held_s real default 0
+);
+create table if not exists swarm_request (
+  request text primary key,
+  handle text not null,
+  session text not null,
+  command text not null,
+  ticket text,
+  sent_at real,
+  returned integer default 0
+);
 """
 
 # A Jobs-mode job's states (batch phase 2a). Admission holds a reservation from `reserved` on; a job the scheduler can
@@ -652,6 +722,24 @@ _ADDED_COLUMNS = {"batch": [("owner_start", "text"), ("want_at", "real"),
                           ("hand", "text"),
                           ("env", "text"),   # block environments: the env its job.sh activates (as a batch's)
                           ("blocks", "integer")],   # batch phase 3a: a campaign's reservation, its pool's max_blocks
+                  # swarm phase 3: its job ('submitting' while a process holds the submit), envelope, own collector
+                  # mailbox, the owner's heartbeat, the coordinator's last call, the job's start (stime), and where a
+                  # closing swarm's stop is (`stop`, one of swarm_nodes.STOPS; `stop_at` when it was made: a drain
+                  # counts from it, and a job that ended after it reads by it,
+                  # `stop_step_at` when its last step — the TERM, the qdel — went out)
+                  # (stage B r3) the exchange's token the user's confirmation sign-in gave, and when it expires: kept
+                  # (this 0600 file) for the swarm's life, cleared when the swarm is closed
+                  "swarm_confirm": [("exchange_token", "text"), ("exchange_expires", "real")],
+                  "swarm": [("job_id", "text"), ("envelope_id", "text"), ("mailbox", "text"), ("heartbeat", "real"),
+                            ("coordinator_call", "real"), ("started_at", "real"), ("stop", "text default 'none'"),
+                            ("stop_at", "real"), ("stop_step_at", "real"),
+                            ("submit_task", "text"),   # the qsub's task id while the claim's submit is undecided
+                            # (stage B r6) 1 when its close was decided without evidence (its qsub answered with no
+                            # id and no job of its name was listed): the sweeper reads its name until its deadline
+                            ("sweep", "integer default 0"),
+                            # (stage B r6) the scratch root its own login session (its qsub's) is under, until that
+                            # session's cwd and env files are reset on the login node after the swarm ends
+                            ("session_root", "text")],
                   # the asking server's pid namespace (Linux: /proc/self/ns/pid) — a pid of another namespace sharing
                   # the state dir is never read here as gone (the restart block review's liveness nit) — and its
                   # machine's stable identity (review round 2: never the hostname, which a laptop's network changes)
@@ -1364,13 +1452,14 @@ class Ledger:
                      accounts: Iterable[str] | None = None, partitions: Iterable[str] | None = None,
                      at_deadline: str = "drain", site_backstop: str | None = None,
                      ceiling: float | None = None, now: float | None = None,
-                     max_concurrent_blocks: int | None = None) -> str:
-        """Open an envelope. With `ceiling` (HPC_BRIDGE_ENVELOPE_MAX) the sum of the open caps is checked in the SAME
-        BEGIN IMMEDIATE transaction as the insert, on every account it admits (`EnvelopeCeiling`)."""
+                     max_concurrent_blocks: int | None = None, ceiling_unit: str | None = None) -> str:
+        """Open an envelope. With `ceiling` (HPC_BRIDGE_ENVELOPE_MAX, counting `ceiling_unit`) the sum of the open caps
+        is checked in the SAME BEGIN IMMEDIATE transaction as the insert, on every account it admits, and never across
+        units (`EnvelopeCeiling`)."""
         at = time.time() if now is None else now
         with self._tx(immediate=True) as c:
-            _ceiling_check(c, facility=facility, accounts=list(accounts or []) or [account or ""], cap=cap,
-                           ceiling=ceiling)
+            _ceiling_check(c, facility=facility, accounts=list(accounts or []) or [account or ""], cap=cap, unit=unit,
+                           ceiling=ceiling, ceiling_unit=ceiling_unit)
             c.execute("insert into envelope (id, created_at, facility, endpoint_id, account, unit, cap, max_jobs, "
                       "max_nodes_per_block, accounts, partitions, deadline, at_deadline, site_backstop, approved_by, "
                       "approved_at, owner_host, owner_pid, owner_start, state, max_concurrent_blocks) "
@@ -1405,19 +1494,21 @@ class Ledger:
         with self._tx(immediate=True) as c:
             c.execute(f"update envelope set {cols} where id = ?", (*fields.values(), envelope_id))
 
-    def set_cap(self, envelope_id: str, cap: float, *, ceiling: float | None = None) -> None:
+    def set_cap(self, envelope_id: str, cap: float, *, ceiling: float | None = None,
+                ceiling_unit: str | None = None) -> None:
         """The user's yes to a new cap, checked against the ceiling in the same transaction."""
         with self._tx(immediate=True) as c:
             r = c.execute("select * from envelope where id = ?", (envelope_id,)).fetchone()
             if r is None:
                 raise EnvelopeClosed(f"no envelope {envelope_id}")
             e = dict(r)
-            _ceiling_check(c, facility=e["facility"], accounts=envelope_accounts(e), cap=cap, ceiling=ceiling,
-                           except_id=envelope_id)
+            _ceiling_check(c, facility=e["facility"], accounts=envelope_accounts(e), cap=cap, unit=str(e["unit"]),
+                           ceiling=ceiling, ceiling_unit=ceiling_unit, except_id=envelope_id)
             c.execute("update envelope set cap = ? where id = ?", (float(cap), envelope_id))
 
     def rebind_envelope(self, envelope_id: str, *, session: str, owner: Owner, cap: float | None = None,
-                        ceiling: float | None = None, now: float | None = None) -> None:
+                        ceiling: float | None = None, now: float | None = None,
+                        ceiling_unit: str | None = None) -> None:
         """The user's yes in a later session: the envelope is this session's from now on (its cap raised or lowered
         when the yes named one, within the ceiling)."""
         at = time.time() if now is None else now
@@ -1427,7 +1518,8 @@ class Ledger:
                 if r is not None:
                     e = dict(r)
                     _ceiling_check(c, facility=e["facility"], accounts=envelope_accounts(e), cap=cap,
-                                   ceiling=ceiling, except_id=envelope_id)
+                                   unit=str(e["unit"]), ceiling=ceiling, ceiling_unit=ceiling_unit,
+                                   except_id=envelope_id)
             c.execute("update envelope set approved_by = ?, approved_at = ?, owner_host = ?, owner_pid = ?, "
                       "owner_start = ?, cap = coalesce(?, cap) where id = ?",
                       (session, at, owner.host, owner.pid, owner.started, cap, envelope_id))
@@ -1530,13 +1622,16 @@ class Ledger:
                                                                    "held_before": held})))
             return cols
 
+    # a job's unit is its envelope's (billing units; node-hours on a PBS queue with no charge weights: jobs.node_hours)
+    _JOB = "select job.*, (select unit from envelope where envelope.id = job.envelope_id) as unit from job"
+
     def job(self, job_id: str) -> dict[str, Any] | None:
-        r = self._con.execute("select * from job where id = ?", (job_id,)).fetchone()
+        r = self._con.execute(f"{self._JOB} where id = ?", (job_id,)).fetchone()
         return None if r is None else dict(r)
 
     def jobs(self, *, envelope_id: str | None = None, envelope_ids: Iterable[str] | None = None,
              states: Iterable[str] | None = None) -> list[dict[str, Any]]:
-        q, args = "select * from job where 1=1", list[Any]()
+        q, args = f"{self._JOB} where 1=1", list[Any]()
         if envelope_id is not None:
             q += " and envelope_id = ?"
             args.append(envelope_id)
@@ -1747,10 +1842,29 @@ class Ledger:
     # identity it was asked under. It is open only on a `swarm_confirm` row whose Globus-signed id_token the server
     # verifies (hpc_bridge.swarm), and it ends at the verified token's iat plus the terms' deadline_hours: no column
     # holds the deadline. The token is kept for the swarm's life and deleted when it closes.
-    def _close_swarm(self, c: sqlite3.Connection, swarm_id: str, reason: str, at: float) -> None:
-        c.execute("update swarm set state = 'closed', closed_at = ?, close_reason = ? where id = ? and "
-                  "state != 'closed'", (at, reason, swarm_id))
+    def _close_swarm(self, c: sqlite3.Connection, swarm_id: str, reason: str, at: float,
+                     drain_at: float | None = None) -> None:
+        """Close a swarm — or, while a job of it may still bill (its job id, or a submit in flight), mark it `closing`
+        with its stop owed: `qdel_due` (swarm_nodes.end_job ends the job and closes the swarm once the scheduler lists
+        the job no more), or with `drain_at` (its deadline, D15) `drain_due` from then — TERM, the grace, then the job
+        ends (swarm_nodes.run_stops). Either way its tokens are deleted and its handles retired."""
+        r = c.execute("select job_id, state from swarm where id = ?", (swarm_id,)).fetchone()
+        if r is None or r["state"] == "closed":
+            return
+        if r["job_id"] and r["state"] != "closing" and drain_at is not None and r["job_id"] != "submitting":
+            c.execute("update swarm set state = 'closing', close_reason = coalesce(close_reason, ?), "
+                      "stop = 'drain_due', stop_at = ?, stop_step_at = null where id = ?", (reason, drain_at, swarm_id))
+        elif r["job_id"] and r["state"] != "closing":   # its stop's time too, as a drain's (an abort's job reads by it)
+            c.execute("update swarm set state = 'closing', close_reason = coalesce(close_reason, ?), "
+                      "stop = 'qdel_due', stop_at = ? where id = ?", (reason, at, swarm_id))
+        elif not r["job_id"]:
+            c.execute("update swarm set state = 'closed', closed_at = ?, close_reason = coalesce(close_reason, ?) "
+                      "where id = ?", (at, reason, swarm_id))
+            c.execute("update swarm_confirm set exchange_token = null where swarm_id = ?", (swarm_id,))
+            self._close_swarm_envelopes(c, swarm_id, at)
         c.execute("update swarm_confirm set id_token = null where swarm_id = ?", (swarm_id,))
+        c.execute("update swarm_handle set released_at = ?, released_why = ? where swarm_id = ? and released_at "
+                  "is null", (at, "the swarm closed", swarm_id))
         c.execute("insert into event (at, batch_id, kind, data) values (?,?,?,?)",
                   (at, swarm_id, "swarm.close", json.dumps({"reason": reason})))
 
@@ -1762,8 +1876,10 @@ class Ledger:
             hours = min(float(json.loads(r["terms"]).get("deadline_hours") or 0.0), SWARM_MAX_HOURS)
             signed = c.execute("select max(iat) from swarm_confirm where swarm_id = ? and id_token is not null",
                                (r["id"],)).fetchone()[0]
-            if signed is None or float(signed) + hours * 3600.0 <= at:
+            if signed is None:
                 self._close_swarm(c, r["id"], "its deadline passed", at)
+            elif float(signed) + hours * 3600.0 <= at:      # D15: a drain from its deadline, never a qdel at once
+                self._close_swarm(c, r["id"], "its deadline passed", at, drain_at=float(signed) + hours * 3600.0)
 
     def ask_swarm(self, swarm_id: str, *, facility: str | None, endpoint_id: str | None, root_id: str | None,
                   coordinator: str, identity: str, terms: dict[str, Any], digest: str, owner: Owner,
@@ -1792,10 +1908,12 @@ class Ledger:
         return None if r is None else dict(r)
 
     def add_swarm_confirm(self, swarm_id: str, *, digest: str, identity: str, nonce: str | None, id_token: str,
-                          iat: float | None = None, exp: float | None = None, now: float | None = None) -> None:
+                          iat: float | None = None, exp: float | None = None, now: float | None = None,
+                          exchange_token: str | None = None, exchange_expires: float | None = None) -> None:
         """The user's confirmation (written by `hpc-bridge confirm`), only while the swarm still waits for one on the
         terms shown (`digest`): checked and written in one BEGIN IMMEDIATE transaction. The id_token is what the server
-        verifies; the other columns are for reading."""
+        verifies; the other columns are for reading — but the exchange's token (the same sign-in's), kept for the
+        swarm's life."""
         at = time.time() if now is None else now
         with self._tx(immediate=True) as c:
             r = c.execute("select state, digest from swarm where id = ?", (swarm_id,)).fetchone()
@@ -1804,10 +1922,25 @@ class Ledger:
             if r["digest"] != digest:
                 raise SwarmTermsChanged(f"swarm {swarm_id}'s terms changed since they were shown")
             c.execute("insert into swarm_confirm (swarm_id, digest, identity, nonce, iat, exp, id_token, "
-                      "confirmed_at) values (?,?,?,?,?,?,?,?)",
-                      (swarm_id, digest, identity, nonce, iat, exp, id_token, at))
+                      "confirmed_at, exchange_token, exchange_expires) values (?,?,?,?,?,?,?,?,?,?)",
+                      (swarm_id, digest, identity, nonce, iat, exp, id_token, at, exchange_token, exchange_expires))
             c.execute("insert into event (at, batch_id, kind, data) values (?,?,?,?)",
                       (at, swarm_id, "swarm.confirm", json.dumps({"digest": digest})))
+
+    def swarm_exchange_token(self, swarm_id: str) -> tuple[str, float | None] | None:
+        """The exchange's token the swarm's newest confirmation gave (and when it expires), or None."""
+        r = self._con.execute("select exchange_token, exchange_expires from swarm_confirm where swarm_id = ? and "
+                              "exchange_token is not null order by seq desc limit 1", (swarm_id,)).fetchone()
+        return None if r is None else (str(r[0]), None if r[1] is None else float(r[1]))
+
+    def newest_exchange_token(self, now: float | None = None) -> tuple[str, float | None] | None:
+        """The newest unexpired exchange token of a swarm that can still bill (open or closing), or None."""
+        at = time.time() if now is None else now
+        r = self._con.execute("select c.exchange_token, c.exchange_expires from swarm_confirm c join swarm s on "
+                              "s.id = c.swarm_id where s.state in ('open', 'closing') and c.exchange_token is not "
+                              "null and (c.exchange_expires is null or c.exchange_expires > ?) order by c.seq desc "
+                              "limit 1", (at,)).fetchone()
+        return None if r is None else (str(r[0]), None if r[1] is None else float(r[1]))
 
     def swarm_confirms(self, swarm_id: str) -> list[dict[str, Any]]:
         return [dict(r) for r in self._con.execute("select * from swarm_confirm where swarm_id = ? order by seq",
@@ -1826,14 +1959,208 @@ class Ledger:
                           (at, swarm_id, "swarm.open", json.dumps({})))
             return dict(c.execute("select * from swarm where id = ?", (swarm_id,)).fetchone())
 
-    def close_swarm(self, swarm_id: str, *, reason: str, now: float | None = None) -> dict[str, Any] | None:
+    def close_swarm(self, swarm_id: str, *, reason: str, now: float | None = None,
+                    drain_at: float | None = None) -> dict[str, Any] | None:
         """End a swarm (its coordinator's cancel, the user's `hpc-bridge close`, its deadline, a confirmation that no
         longer verifies) and delete its confirmations' tokens, in one BEGIN IMMEDIATE transaction. A closed swarm stays
-        closed."""
+        closed. `drain_at`: drain it from then (its deadline) rather than end its job at once."""
         at = time.time() if now is None else now
         with self._tx(immediate=True) as c:
-            self._close_swarm(c, swarm_id, reason, at)
+            self._close_swarm(c, swarm_id, reason, at, drain_at=drain_at)
             r = c.execute("select * from swarm where id = ?", (swarm_id,)).fetchone()
+        return None if r is None else dict(r)
+
+    # -- swarm phase 3: the swarm's job, its nodes, handles and commands (hpc_bridge.swarm_nodes) ---------------------
+    def swarms(self, *, facility: str | None = None, states: Iterable[str] | None = None) -> list[dict[str, Any]]:
+        q, args = "select * from swarm where 1=1", list[Any]()
+        if facility is not None:
+            q += " and facility = ?"
+            args.append(facility)
+        if states is not None:
+            st = list(states)
+            q += f" and state in ({','.join('?' * len(st))})"
+            args += st
+        return [dict(r) for r in self._con.execute(q + " order by created_at", args)]
+
+    def update_swarm(self, swarm_id: str, **fields: Any) -> None:
+        if fields:
+            with self._tx(immediate=True) as c:
+                c.execute(f"update swarm set {', '.join(f'{k} = ?' for k in fields)} where id = ?",
+                          (*fields.values(), swarm_id))
+
+    def claim_swarm_submit(self, swarm_id: str, owner: Owner, *, now: float) -> str:
+        """The one submit of a swarm's job, claimed in ONE BEGIN IMMEDIATE transaction: "claimed" (this process
+        submits; job_id 'submitting', the owner and its heartbeat recorded), "in_flight" (another holds the claim),
+        "done" (the job is known), or the swarm's state when it admits nothing ("closing", "closed", …)."""
+        with self._tx(immediate=True) as c:
+            r = c.execute("select state, job_id from swarm where id = ?", (swarm_id,)).fetchone()
+            if r is None or r["state"] != "open":
+                return "unknown" if r is None else str(r["state"])
+            if r["job_id"] == "submitting":
+                return "in_flight"
+            if r["job_id"]:
+                return "done"
+            c.execute("update swarm set job_id = 'submitting', owner_host = ?, owner_pid = ?, owner_start = ?, "
+                      "heartbeat = ? where id = ?", (owner.host, owner.pid, owner.started, now, swarm_id))
+            return "claimed"
+
+    def take_swarm(self, swarm_id: str, owner: Owner, *, now: float, stale_s: float) -> bool:
+        """Take a swarm over from an owner that is gone — its heartbeat older than `stale_s` AND its process gone —
+        in ONE BEGIN IMMEDIATE transaction. True when this process owns it now (or already did)."""
+        with self._tx(immediate=True) as c:
+            r = c.execute("select * from swarm where id = ?", (swarm_id,)).fetchone()
+            if r is None:
+                return False
+            mine = r["owner_host"] == owner.host and int(r["owner_pid"] or 0) == owner.pid
+            if not mine:
+                held = Owner(str(r["owner_host"] or ""), int(r["owner_pid"] or 0), r["owner_start"])
+                beat = float(r["heartbeat"] or 0.0)
+                if now - beat <= stale_s or (held.pid and self.holder_alive(held)):
+                    return False
+            c.execute("update swarm set owner_host = ?, owner_pid = ?, owner_start = ?, heartbeat = ? where id = ?",
+                      (owner.host, owner.pid, owner.started, now, swarm_id))
+            if not mine:
+                c.execute("insert into event (at, batch_id, kind, data) values (?,?,?,?)",
+                          (now, swarm_id, "swarm.takeover", json.dumps({"pid": owner.pid})))
+            return True
+
+    def finish_swarm(self, swarm_id: str, *, reason: str, now: float | None = None) -> None:
+        """A closing swarm whose job the scheduler lists no more (or that never had one): closed."""
+        at = time.time() if now is None else now
+        with self._tx(immediate=True) as c:
+            c.execute("update swarm set state = 'closed', closed_at = ?, "
+                      "close_reason = coalesce(close_reason, ?) where id = ? and state != 'closed'",
+                      (at, reason, swarm_id))
+            c.execute("update swarm_confirm set id_token = null, exchange_token = null where swarm_id = ?",
+                      (swarm_id,))
+            c.execute("update swarm_handle set released_at = ?, released_why = ? where swarm_id = ? and "
+                      "released_at is null", (at, "the swarm closed", swarm_id))
+            c.execute("update swarm_node set state = 'ended' where swarm_id = ?", (swarm_id,))
+            self._close_swarm_envelopes(c, swarm_id, at)
+
+    @staticmethod
+    def _close_swarm_envelopes(c: sqlite3.Connection, swarm_id: str, at: float) -> None:
+        """A closed swarm's budget closes with it: every envelope it opened (`approved_by` the swarm), whether its row
+        names it or not (one opened just as another path closed the swarm: live, Aurora, 2026-12-02)."""
+        c.execute("update envelope set state = 'closed', closed_at = ?, close_reason = coalesce(close_reason, ?) "
+                  "where approved_by = ? and state != 'closed'", (at, "its swarm closed", swarm_id))
+
+    def reopen_to_end(self, swarm_id: str) -> None:
+        """A swarm closed while its job reached the scheduler (another path closed it mid-submit): `closing` again,
+        its qdel owed, its envelope open again — so its job is ended by its id, with evidence, and accounted."""
+        with self._tx(immediate=True) as c:
+            c.execute("update swarm set state = 'closing', stop = 'qdel_due', closed_at = null where id = ? and "
+                      "job_id is not null and job_id != 'submitting' and state = 'closed'", (swarm_id,))
+            c.execute("update envelope set state = 'open', closed_at = null where id = (select envelope_id from swarm "
+                      "where id = ? and state = 'closing')", (swarm_id,))
+
+    def add_swarm_nodes(self, swarm_id: str, job_id: str, n: int) -> None:
+        with self._tx(immediate=True) as c:
+            for i in range(n):
+                c.execute("insert or ignore into swarm_node (swarm_id, idx, job_id, state) values (?,?,?,'starting')",
+                          (swarm_id, i, job_id))
+
+    def swarm_nodes(self, swarm_id: str) -> list[dict[str, Any]]:
+        return [dict(r) for r in self._con.execute("select * from swarm_node where swarm_id = ? order by idx",
+                                                   (swarm_id,))]
+
+    def update_swarm_node(self, swarm_id: str, idx: int, **fields: Any) -> None:
+        if fields:
+            with self._tx(immediate=True) as c:
+                c.execute(f"update swarm_node set {', '.join(f'{k} = ?' for k in fields)} where swarm_id = ? and "
+                          "idx = ?", (*fields.values(), swarm_id, idx))
+
+    def assign_swarm_node(self, swarm_id: str, worker: str, handle: str, *, per_agent: int, agents: int,
+                          now: float) -> tuple[str, dict[str, Any]]:
+        """One assignment, in ONE BEGIN IMMEDIATE transaction: ("per_agent_max", the worker's latest live handle) |
+        ("swarm_full", {}) | ("assigned", the node). Any free node: the lowest index."""
+        with self._tx(immediate=True) as c:
+            live = [dict(r) for r in c.execute("select * from swarm_handle where swarm_id = ? and released_at is null "
+                                               "order by assigned_at", (swarm_id,))]
+            mine = [h for h in live if h["worker"] == worker]
+            if len(mine) >= per_agent:
+                return "per_agent_max", mine[-1]
+            if not mine and len({h["worker"] for h in live}) >= agents:
+                return "swarm_full", {}
+            free = c.execute("select * from swarm_node where swarm_id = ? and handle is null and state in "
+                             "('starting', 'free') order by idx limit 1", (swarm_id,)).fetchone()
+            if free is None:
+                return "swarm_full", {}
+            idx = int(free["idx"])
+            c.execute("insert into swarm_handle (handle, swarm_id, idx, worker, assigned_at) values (?,?,?,?,?)",
+                      (handle, swarm_id, idx, worker, now))
+            c.execute("update swarm_node set handle = ?, worker = ?, state = case when state = 'free' then 'assigned' "
+                      "else state end where swarm_id = ? and idx = ?", (handle, worker, swarm_id, idx))
+            c.execute("insert into event (at, batch_id, kind, data) values (?,?,?,?)",
+                      (now, swarm_id, "swarm.assign", json.dumps({"handle": handle, "node": idx, "worker": worker})))
+            r = c.execute("select * from swarm_node where swarm_id = ? and idx = ?", (swarm_id, idx)).fetchone()
+            return "assigned", dict(r)
+
+    def bind_handle(self, handle: str, agent_id: str, *, per_agent: int) -> str:
+        """The first named agent to use a handle binds it, its per-agent max checked on that agent in the same BEGIN
+        IMMEDIATE transaction: "ok" | "other" (another agent's) | "per_agent_max" | "released"."""
+        with self._tx(immediate=True) as c:
+            h = c.execute("select * from swarm_handle where handle = ?", (handle,)).fetchone()
+            if h is None or h["released_at"] is not None:
+                return "released"
+            if h["agent_id"] == agent_id:
+                return "ok"
+            if h["agent_id"]:
+                return "other"
+            held = c.execute("select count(*) from swarm_handle where swarm_id = ? and agent_id = ? and released_at "
+                             "is null", (h["swarm_id"], agent_id)).fetchone()[0]
+            if held >= per_agent:
+                return "per_agent_max"
+            c.execute("update swarm_handle set agent_id = ? where handle = ?", (agent_id, handle))
+            return "ok"
+
+    def swarm_handle(self, handle: str) -> dict[str, Any] | None:
+        r = self._con.execute("select * from swarm_handle where handle = ?", (handle,)).fetchone()
+        return None if r is None else dict(r)
+
+    def swarm_handles(self, swarm_id: str, *, live: bool = False) -> list[dict[str, Any]]:
+        q = "select * from swarm_handle where swarm_id = ?" + (" and released_at is null" if live else "")
+        return [dict(r) for r in self._con.execute(q + " order by assigned_at", (swarm_id,))]
+
+    def update_swarm_handle(self, handle: str, **fields: Any) -> None:
+        if fields:
+            with self._tx(immediate=True) as c:
+                c.execute(f"update swarm_handle set {', '.join(f'{k} = ?' for k in fields)} where handle = ?",
+                          (*fields.values(), handle))
+
+    def release_swarm_handle(self, handle: str, *, why: str, now: float, node_state: str = "free") -> None:
+        """A handle given back: retired (a later call with it is refused), its node back to the pool."""
+        with self._tx(immediate=True) as c:
+            h = c.execute("select * from swarm_handle where handle = ?", (handle,)).fetchone()
+            if h is None:
+                return
+            c.execute("update swarm_handle set released_at = coalesce(released_at, ?), released_why = "
+                      "coalesce(released_why, ?) where handle = ?", (now, why, handle))
+            c.execute("update swarm_node set handle = null, worker = null, running = 0, state = case when state in "
+                      "('assigned', 'draining') then ? else state end where swarm_id = ? and idx = ? and handle = ?",
+                      (node_state, h["swarm_id"], h["idx"], handle))
+            c.execute("update swarm_request set returned = 1 where handle = ?", (handle,))
+
+    def pending_request(self, handle: str, session: str, command: str) -> dict[str, Any] | None:
+        """The command's request still waiting for its outcome to reach the agent (the dedup window)."""
+        r = self._con.execute("select * from swarm_request where handle = ? and session = ? and command = ? and "
+                              "returned = 0 order by sent_at desc limit 1", (handle, session, command)).fetchone()
+        return None if r is None else dict(r)
+
+    def add_request(self, request: str, *, handle: str, session: str, command: str, now: float) -> None:
+        with self._tx(immediate=True) as c:
+            c.execute("insert or ignore into swarm_request (request, handle, session, command, sent_at) "
+                      "values (?,?,?,?,?)", (request, handle, session, command, now))
+
+    def update_request(self, request: str, **fields: Any) -> None:
+        if fields:
+            with self._tx(immediate=True) as c:
+                c.execute(f"update swarm_request set {', '.join(f'{k} = ?' for k in fields)} where request = ?",
+                          (*fields.values(), request))
+
+    def request_by_ticket(self, handle: str, ticket: str) -> dict[str, Any] | None:
+        r = self._con.execute("select * from swarm_request where handle = ? and ticket = ? order by sent_at desc "
+                              "limit 1", (handle, ticket)).fetchone()
         return None if r is None else dict(r)
 
 

@@ -375,6 +375,9 @@ class GlobusRunner:
         self._client: Any = None
         # Called right after a canary is submitted, before its wait (warmth._confirm_worker records it on disk).
         self.on_sent: Any = None
+        # The function id each function task's source was registered as (`submit_function`): the SDK's Executor
+        # refuses the same source twice, and the id is the service's, good on any Executor of this runner's.
+        self._source_ids: dict[str, str] = {}
 
     def _default_factory(self):
         from globus_compute_sdk import Executor
@@ -410,6 +413,24 @@ class GlobusRunner:
 
         fn = ShellFunction(_escape_for_shellfunction(command), walltime=self.walltime, snippet_lines=SNIPPET_LINES)
         return self.executor().submit(fn)
+
+    def submit_function(self, fn: Any, *args: Any) -> Any:
+        """Submit a Python function as a task (its arguments go in the task's payload, never in a shell's command
+        line — how a secret reaches the facility: swarm_nodes._write_token). Returns its future.
+
+        The function goes as its SOURCE — the SDK's `register_source_code` (Globus Compute's PureSourceTextInspect: the
+        endpoint reads the strategy from the payload's header and execs the source) — never as pickled code: dill
+        cannot pickle a function's code on Python 3.14 (PR #266's CI), a module's function would go by reference (the
+        endpoint has no hpc_bridge), and source survives a laptop and an endpoint on different Python versions. So `fn`
+        must be self-contained: its imports in its body, no module globals. Its arguments go as data, as any task's."""
+        import inspect
+        import textwrap
+
+        source = textwrap.dedent(inspect.getsource(fn))
+        ex = self.executor()
+        if (fid := self._source_ids.get(source)) is None:
+            fid = self._source_ids[source] = ex.register_source_code(source, fn.__name__)
+        return ex.submit_to_registered_function(fid, args=args)
 
     async def run(self, command: str):
         fut = self.submit(command)

@@ -21,7 +21,12 @@ probe_pbs.out, 2026-11-01):
 Every invocation is logged (`calls`: argv, the TZ it ran under). Knobs: `sacct_down` (sacct fails, as with slurmdbd
 down), `sacct_hang` (sacct blocks that many seconds first), `hide_sacct` / `hide_squeue` (ids those commands do not
 list), `cancel_lag` (a scancel'd job stays listed COMPLETING for that many squeue reads), `refuse` (the next
-sbatch/qsub is refused), `no_receipt` (the next sbatch exits 0 printing no job id).
+sbatch/qsub is refused), `no_receipt` (the next sbatch or qsub exits 0 printing no job id; the job exists),
+`lost_submit` (the next qsub exits 0 printing nothing and makes no job), `qsub_hang` (every qsub waits that many seconds
+before it reads the state: a submit in flight), `qselect_fail` (qselect cannot reach the server, rc 1, while set). PBS: `cancel_lag` keeps a qdel'd running job listed as exiting (`E`)
+for that many qstat reads; a job with `start_time` (epoch) shows it as `stime`, as qstat -f does, and its used walltime
+runs from it to its `end_time` (set when it is cancelled here, or by the test that ends it), else to now — the world's
+clock when the command's environment carries it (`HPCB_TEST_NOW`), else this machine's.
 """
 from __future__ import annotations
 
@@ -436,10 +441,17 @@ def squeue(argv: list[str], st: dict[str, Any]) -> int:
                               ("%j", j["name"]), ("%M", _hms(el)), ("%l", _hms(j["timelimit_min"])),
                               ("%r", j["reason"]), ("%P", j["partition"]), ("%D", str(j["nodes"])),
                               ("%C", str(j.get("cpus") or _bill(j))),
-                              ("%k", j.get("comment") or "(null)")):
+                              ("%k", j.get("comment") or "(null)"), ("%S", _sq_start(j, state))):
                 line = line.replace(code, val)
             print(line)
     return 0
+
+
+def _sq_start(j: dict[str, Any], state: str) -> str:
+    """squeue's %S, in the reader's zone: its start once it runs; while it is pending, its EXPECTED start (a backfill
+    estimate, `expected_start`) when it has one, else N/A — as Slurm prints it."""
+    t = j.get("expected_start") if state == "PENDING" else j.get("start_time")
+    return time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(float(t))) if t else "N/A"
 
 
 def scancel(argv: list[str], st: dict[str, Any]) -> int:
@@ -483,8 +495,15 @@ def scancel(argv: list[str], st: dict[str, Any]) -> int:
             continue
         if j["state"] in _LIVE and (only is None or j["state"] == only):
             j["cancel_reads"] = lag if j["state"] == "RUNNING" else 0
+            if j["state"] == "RUNNING" and j.get("start_time"):
+                j["end_time"] = _now()
             j["state"] = "CANCELLED"
     return rc
+
+
+def _now() -> float:
+    """Now: the world's clock when the command's environment carries it (a test's FakeClock), else this machine's."""
+    return float(os.environ.get("HPCB_TEST_NOW") or time.time())
 
 
 def scontrol(argv: list[str], st: dict[str, Any]) -> int:
@@ -553,6 +572,9 @@ def qsub(argv: list[str], st: dict[str, Any]) -> int:
         st["knobs"]["refuse"] = False
         print("qsub: Unknown queue", file=sys.stderr)
         return 1
+    if st["knobs"].get("lost_submit"):
+        st["knobs"]["lost_submit"] = False
+        return 0
     cli = _pbs_opts(argv)
     rest = cli.pop("_rest", [])
     script_path = rest[0] if rest and not rest[0].startswith("/bin") else None
@@ -581,6 +603,9 @@ def qsub(argv: list[str], st: dict[str, Any]) -> int:
                                reason="held" if held else "", array=opts.get("J"), tasks=tasks, script=script,
                                script_path=script_path, via="qsub", tz=os.environ.get("TZ"), argv=argv,
                                billing=ncpus * nodes, submit_env=_submit_env())
+    if st["knobs"].get("no_receipt"):
+        st["knobs"]["no_receipt"] = False
+        return 0
     print(f"{jid}{'[]' if tasks else ''}.pbsserver")
     return 0
 
@@ -596,7 +621,11 @@ def _pbs_job(j: dict[str, Any], task: Any = None) -> dict[str, Any]:
             "F" if not any(s in _LIVE for s in states) else ("H" if j.get("held") else "Q"))
     else:
         state = "H" if j.get("held") and raw == "PENDING" else _PBS_STATE.get(raw, "F")
+        if raw == "CANCELLED" and j.get("cancel_reads", 0) > 0:   # qdel'd, still exiting
+            state = "E"
     used = _elapsed(j, task) if task is not None else j["elapsed"]
+    if task is None and j.get("start_time"):   # PBS counts its walltime from the job's start to its end (or now)
+        used = max(0.0, float(j.get("end_time") or _now()) - float(j["start_time"]))
     out: dict[str, Any] = {
         "Job_Name": j["name"], "Job_Owner": f"{j['user']}@login", "job_state": state, "queue": j["queue"],
         "Account_Name": j["account"] or None,
@@ -606,8 +635,14 @@ def _pbs_job(j: dict[str, Any], task: Any = None) -> dict[str, Any]:
         "resources_used": {"walltime": _hms(used / 60)} if raw != "PENDING" else {},
         "comment": j.get("reason") or "",
     }
+    if j.get("start_time"):
+        out["stime"] = time.ctime(float(j["start_time"]))   # as PBS prints it: `Wed Dec  2 15:31:25 2026`
+    if j.get("script_path"):   # PBS's default: <Job_Name>.o<seq> where it was submitted, as `host:/path`
+        out["Output_Path"] = f"login:{Path(j['script_path']).parent}/{j['name']}.o{j['id']}"
     if state == "F":
         out["Exit_status"] = 0 if raw == "COMPLETED" else 271 if raw == "CANCELLED" else 1
+        if j.get("end_time"):   # when PBS recorded its end (qstat -x keeps it), in the reader's zone like stime
+            out["obittime"] = time.ctime(float(j["end_time"]))
     if j.get("array") and task is None:
         out["array"] = True
         out["array_indices_submitted"] = j["array"]
@@ -623,7 +658,8 @@ def qstat(argv: list[str], st: dict[str, Any]) -> int:
         for jid, j in st["jobs"].items():
             if jid in hidden or (ids and jid not in want):
                 continue
-            if "-x" not in argv and j["state"] not in _LIVE:
+            exiting = j["state"] == "CANCELLED" and j.get("cancel_reads", 0) > 0
+            if "-x" not in argv and j["state"] not in _LIVE and not exiting:
                 continue
             if j.get("tasks"):
                 jobs[f"{jid}[].pbsserver"] = _pbs_job(j)
@@ -632,16 +668,24 @@ def qstat(argv: list[str], st: dict[str, Any]) -> int:
                         jobs[f"{jid}[{i}].pbsserver"] = _pbs_job(j, i)
             else:
                 jobs[f"{jid}.pbsserver"] = _pbs_job(j)
+            if exiting:
+                j["cancel_reads"] -= 1
         print(json.dumps({"timestamp": int(time.time()), "pbs_version": "23.06.06", "pbs_server": "pbsserver",
                           "Jobs": jobs}))
         return 0
     for jid, j in st["jobs"].items():
-        if j["state"] in _LIVE:
+        exiting = j["state"] == "CANCELLED" and j.get("cancel_reads", 0) > 0
+        if j["state"] in _LIVE or exiting:
             print(f"{jid}.pbsserver {j['name'][:15]} {j['user']} 0 {_pbs_job(j)['job_state']} {j['queue']}")
+        if exiting:
+            j["cancel_reads"] -= 1
     return 0
 
 
 def qselect(argv: list[str], st: dict[str, Any]) -> int:
+    if st["knobs"].get("qselect_fail"):
+        print("qselect: cannot connect to server pbsserver (errno=15010)", file=sys.stderr)
+        return 1
     name = argv[argv.index("-N") + 1] if "-N" in argv else None
     for jid, j in sorted(st["jobs"].items(), key=lambda kv: int(kv[0])):
         if name is not None and j["name"] != name:
@@ -668,6 +712,8 @@ def qrls(argv: list[str], st: dict[str, Any]) -> int:
 
 def main(argv: list[str]) -> int:
     name, args = argv[0], argv[1:]
+    if name == "qsub" and (hang := float(_state()[0]["knobs"].get("qsub_hang") or 0)):
+        time.sleep(hang)   # a submit in flight: the state is read after it
     st, p = _state()
     st["calls"].append({"argv": [name, *args], "tz": os.environ.get("TZ")})
     _save(st, p)

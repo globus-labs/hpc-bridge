@@ -75,7 +75,8 @@ COORD, W1, W2 = "conv-coordinator-0001", "conv-worker-0001", "conv-worker-0002"
 USER = "b6f1c2d4-1111-4a2b-8c3d-000000000001"     # the hpc-bridge login's Globus identity
 OTHER = "b6f1c2d4-1111-4a2b-8c3d-000000000002"    # someone else's
 SWM = re.compile(r"^swm-[0-9a-f]{12}$")
-TERMS = {"agents": 2, "walltime": "02:00:00", "job_per_agent": True}   # a job of one node per agent, 2 h each
+# ONE 2-node job the two agents share, 2 h (swarm phase 3: a separate-mode swarm, a job per agent, is refused at ask)
+TERMS = {"agents": 2, "walltime": "02:00:00"}
 
 # the 18 tools of 0.1.27 and the arguments each REQUIRES: phase 2 adds none to any of them
 MAIN_REQUIRED = {"authenticate": [], "complete_login": ["code"], "complete_preauth": ["code"], "list_facilities": [],
@@ -162,6 +163,7 @@ class _Globus:
     def __init__(self):
         self.signed: dict[str, dict] = {}
         self.sign_ins: list[dict] = []
+        self.exchange_tokens = False   # True: the sign-in also gives a token for the exchange's scope (stage B r3)
 
     def mint(self, claims: dict) -> str:
         tok = f"idt-{uuid.uuid4().hex}"
@@ -186,6 +188,9 @@ class _Globus:
                       "iat": issued, "exp": issued + 172800, "iss": "https://auth.globus.org"}
             if last_authentication is not None:
                 claims["last_authentication"] = issued if last_authentication == "iat" else int(last_authentication)
+            if self.exchange_tokens:
+                return SignedIn(id_token=self.mint(claims), claims=claims, exchange_token=f"xch-{uuid.uuid4().hex}",
+                                exchange_expires_at=issued + 172800)
             return SignedIn(id_token=self.mint(claims), claims=claims)
 
         return sign
@@ -201,9 +206,27 @@ def _fake_globus(monkeypatch) -> _Globus:
 
 
 def _world(tmp_path):
+    """Batch phase 3a's world (hpc-bridge's own SSH endpoint, a bash login node with a fake Slurm), with what a swarm's
+    open needs since phase 3 submits its job: the exchange (tests/swarm_world.py's fake), `uv` for the counterpart's
+    venv on the login node, and the login shape's function task (the exchange token's file)."""
+    import types
+
+    from tests.swarm_world import _UV, LINGER_S, FakeClock, FakeExchange, LoginRunner
     from tests.test_campaign_phase3a import _world as campaign_world
 
-    return campaign_world(tmp_path)
+    w = campaign_world(tmp_path)
+    uv = w.sched.bin / "uv"
+    uv.write_text(_UV.replace("$LINGER_S", str(LINGER_S)))
+    uv.chmod(0o755)
+    w.login.functions, w.login.sent = [], []
+    w.login.submit_function = types.MethodType(LoginRunner.submit_function, w.login)
+    w.app.exchange = FakeExchange(FakeClock())
+    return w
+
+
+def _not_the_swarms(rows: list[dict]) -> list[dict]:
+    """Ledger rows other than a swarm's own job and envelope (phase 3 submits one for an open swarm)."""
+    return [r for r in rows if r.get("source") != "swarm" and not str(r.get("approved_by") or "").startswith("swm-")]
 
 
 async def _ask(w, agent: str = COORD, **over):
@@ -461,10 +484,10 @@ async def test_open_swarm_asks_with_the_terms_their_digest_and_the_users_own_ste
 async def test_the_terms_are_the_scheduler_request_a_user_would_write(tmp_path, monkeypatch):
     _fake_globus(monkeypatch)
     w = _world(tmp_path)
-    t = (await _ask(w)).terms                              # a job of one node per agent, 2 h, the default queue
-    assert (t.agents, t.nodes_per_agent, t.job_per_agent, t.jobs, t.nodes_per_job) == (2, 1, True, 2, 1)
+    t = (await _ask(w)).terms                              # ONE 2-node job they share, 2 h, the default queue
+    assert (t.agents, t.nodes_per_agent, t.job_per_agent, t.jobs, t.nodes_per_job) == (2, 1, False, 1, 2)
     assert (t.walltime, t.queue, t.deadline_hours) == ("02:00:00", "main", 2.0)      # deadline: the walltime
-    assert "sbatch" in t.request and "--nodes=1" in t.request and "02:00:00" in t.request and "main" in t.request
+    assert "sbatch" in t.request and "--nodes=2" in t.request and "02:00:00" in t.request and "main" in t.request
     assert t.hours_per_agent == 2.0                        # node-hours: its nodes × the walltime
     assert t.rate > 0 and t.unit
     assert t.worst_case == pytest.approx(t.jobs * t.nodes_per_job * 2.0 * t.rate)
@@ -476,7 +499,7 @@ async def test_the_terms_are_the_scheduler_request_a_user_would_write(tmp_path, 
 
 
 @pytest.mark.parametrize("over,word", [
-    ({"deadline_hours": 169}, "168"),
+    ({"deadline_hours": 48}, "47"),             # stage B r1: at most 47 h (the exchange token minted at the submit)
     ({"walltime": "30:00:00", "deadline_hours": 24}, "walltime"),
     ({"walltime": "2h"}, "HH:MM:SS"),
     ({"walltime": None}, "walltime"),
@@ -526,7 +549,7 @@ async def test_a_relayed_confirm_spend_opens_nothing(tmp_path, monkeypatch):
     assert _rows("swarm_confirm") == [] and len(_rows("swarm")) == 1
 
 
-async def test_the_users_out_of_band_confirmation_opens_the_swarm_and_starts_nothing(tmp_path, monkeypatch):
+async def test_the_users_out_of_band_confirmation_opens_the_swarm_and_submits_its_one_job(tmp_path, monkeypatch):
     from hpc_bridge import swarm
 
     g = _fake_globus(monkeypatch)
@@ -544,9 +567,9 @@ async def test_the_users_out_of_band_confirmation_opens_the_swarm_and_starts_not
     assert out.phase == "open" and out.swarm.state == "open" and out.digest == ask.digest, out
     assert _ledger().swarm(sid)["state"] == "open"
     assert _ledger().swarm(sid)["coordinator"] == COORD
-    # phase 2 submits nothing: no compute runner, no scheduler submit, no job reserved
-    assert w.compute == [] and not any(re.search(r"\b(sbatch|qsub)\b", c) for c in w.login.commands)
-    assert _rows("job") == []
+    # phase 3 (flipped from phase 2's "submits nothing"): ONE job of the swarm's, through Jobs mode — never a block
+    assert w.compute == [] and len(w.sched.calls("sbatch")) == 1
+    assert [j["source"] for j in _rows("job")] == ["swarm"] and out.job is not None
     late = _user_confirms(g, sid)                                  # confirming an open swarm again: refused
     assert not late.ok and late.reason == "not_requested", late
 
@@ -671,7 +694,7 @@ async def test_a_workers_spend_call_is_refused_and_starts_nothing(tmp_path, monk
     out = await _call(w.app, tool, agent=W1, **args)
     assert _refused_by_role(out), out
     assert w.compute == [] and len(w.login.commands) == sent
-    assert _rows("job") == [] and _rows("campaign") == [] and _rows("envelope") == []
+    assert _not_the_swarms(_rows("job")) == [] and _rows("campaign") == [] and _not_the_swarms(_rows("envelope")) == []
     rt = w.app.shapes.get("compute")
     assert rt is None or rt.runner is None
 
@@ -758,11 +781,11 @@ def test_open_swarm_is_the_one_new_tool_with_few_flat_arguments():
     from hpc_bridge import server
 
     tools = {t.name: t for t in asyncio.run(server.mcp.list_tools())}
-    assert "open_swarm" in tools and len(tools) == 19, sorted(tools)
+    assert "open_swarm" in tools and len(tools) == 20, sorted(tools)          # phase 3 adds assign_node
     schema = tools["open_swarm"].inputSchema
     props = schema["properties"]
     assert set(props) == {"agents", "walltime", "nodes_per_agent", "job_per_agent", "queue", "account", "cap",
-                          "deadline_hours", "swarm_id"}, sorted(props)
+                          "deadline_hours", "dead_man_minutes", "swarm_id"}, sorted(props)   # phase 3: D19's
     assert sorted(schema.get("required", [])) == []      # swarm_id alone collects; the rest is checked in the tool
     flat = {"string", "integer", "number", "boolean", "null"}
     for name, p in props.items():

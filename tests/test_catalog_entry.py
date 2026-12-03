@@ -140,6 +140,7 @@ def test_profile_kwargs_maps_every_machineprofile_field():
         "partition", "walltime", "max_workers_per_node", "nodes_per_block",
         "max_blocks", "available_accelerators", "amqp_port", "scheduler_options",
         "scratch_root", "scheduler", "cpus_per_node", "exclusive", "account_required", "select_options", "partitions",
+        "node_proxy",   # swarm phase 3 (stage B r3): the compute nodes' proxy, a swarm's counterparts' alone
     }
     assert set(kw) == expected
     assert "account" not in kw

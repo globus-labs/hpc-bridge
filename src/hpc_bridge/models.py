@@ -304,11 +304,12 @@ class JobInfo(BaseModel):
     `charged`: what it has billed (billing TRES × elapsed, never below the queue's minimum), `committed`: the most it
     can still bill (a running job's remaining walltime, a queued one's full walltime), both in `unit`. `meter_source`:
     sacct | qstat (read), squeue (sacct did not list it: held at its full walltime), missing (neither did: the same),
-    none (not read yet)."""
+    times (a swarm's job that ended with no listing to read: billed from its start to when it was seen gone, never past
+    its walltime), none (not read yet)."""
 
     job_id: str
     native_id: str | None = None
-    source: Literal["submit_job", "adopt", "pool_block", "campaign"] = "submit_job"
+    source: Literal["submit_job", "adopt", "pool_block", "campaign", "swarm"] = "submit_job"
     state: str = "RESERVED"
     exit_code: int | None = None
     reason: str | None = None
@@ -632,6 +633,9 @@ class EndpointStatus(_OmitsNullReason):
     # unexpired, or its canary is still out: each one. On an endpoint hpc-bridge stood up, needs_confirmation asks
     # handoffs="cancel"|"keep"; a stop that kept one names it (draining). On a facility endpoint it is only named.
     handoffs: list[HandoffRef] = Field(default_factory=list)
+    # stop_endpoint / teardown_endpoint while a swarm's job can still bill (swarm phase 3): each swarm.
+    # needs_confirmation asks swarms="cancel"|"keep"; a stop that kept one names it (draining, never down).
+    swarms: list[SwarmInfo] = Field(default_factory=list)
     # up: the compute block as its check measured it from inside (batch row sizing) — CPUs, memory, GPUs, workers.
     measured: BlockFacts | None = None
     # block environments: the session's env (the one its commands run in), or — on the call that asked for one whose
@@ -746,7 +750,7 @@ class BatchStatus(BaseModel):
     `envelope`; phase open | exhausted | draining | closed). With no id it lists the ledger (`kind` list, phase listed:
     `entries`, `total`, `next_offset`)."""
 
-    kind: Literal["batch", "job", "envelope", "list", "campaign"] = "batch"
+    kind: Literal["batch", "job", "envelope", "list", "campaign", "swarm"] = "batch"
     batch_id: str | None = None
     phase: BatchPhase
     tasks: int = 0
@@ -782,6 +786,8 @@ class BatchStatus(BaseModel):
     env_failed: EnvInfo | None = None
     # batch phase 3a: a `camp-…` id's campaign (kind "campaign")
     campaign: CampaignInfo | None = None
+    # swarm phase 3: a `swm-…` id's swarm (kind "swarm"): its job and its nodes
+    swarm: SwarmStatus | None = None
 
 
 class BlockLeft(BaseModel):
@@ -913,7 +919,7 @@ class CampaignResult(BaseModel):
     notice: str | None = None
 
 
-BatchStatus.model_rebuild()   # its `campaign` is defined above it
+BatchStatus.model_rebuild(raise_errors=False)   # its `campaign` is defined above it (its `swarm`: at the end)
 
 
 class LoginShellResult(BaseModel):
@@ -946,6 +952,19 @@ def validate_host(v: str) -> str:
     v = (v or "").strip()
     if not SAFE_HOST.match(v):
         raise ValueError(f"invalid login host {v!r}: a hostname or ssh alias only (letters, digits, '.', '-', '_')")
+    return v
+
+
+# a facility's proxy for its compute nodes' outbound traffic (swarm phase 3, A8): http(s)://host[:port], nothing else
+SAFE_PROXY = re.compile(r"^https?://[A-Za-z0-9][A-Za-z0-9.-]{0,252}(:[0-9]{1,5})?/?$")
+
+
+def validate_node_proxy(v: str | None) -> str | None:
+    if v is None or not str(v).strip():
+        return None
+    v = str(v).strip()
+    if not SAFE_PROXY.match(v):
+        raise ValueError(f"invalid node_proxy {v!r}: http://host:port or https://host:port only")
     return v
 
 
@@ -1040,6 +1059,19 @@ class FacilityDetails(BaseModel):
         examples=["#PBS -l filesystems=home:eagle", "#SBATCH --constraint=gpu"],
     )
     amqp_port: int = Field(default=443, description="AMQPS port (443 is near-universally allowed).")
+    node_proxy: str | None = Field(
+        default=None,
+        description="The proxy a facility's compute nodes must use to reach the internet (http://host:port), when "
+        "they have no direct route — e.g. ALCF's Aurora and Polaris: http://proxy.alcf.anl.gov:3128. Only a swarm's "
+        "node agent (its counterpart) and the login node's build of its environment use it; never a job script or "
+        "an agent's command. Omit if the nodes reach the internet directly.",
+        examples=["http://proxy.alcf.anl.gov:3128"],
+    )
+
+    @field_validator("node_proxy")
+    @classmethod
+    def _safe_proxy(cls, v: str | None) -> str | None:
+        return validate_node_proxy(v)
     partitions: list[PartitionShape] | None = Field(
         default=None,
         description="What the login-node probe saw of each partition/queue: per_core (a block may take a slice of a "
@@ -1130,8 +1162,9 @@ class SwarmTerms(BaseModel):
     agents × nodes_per_agent nodes the agents share (`job_per_agent` False), or one job of nodes_per_agent nodes per
     agent (True). `hours_per_agent`: the node-hours one agent may hold (its nodes × the walltime). `worst_case` = jobs ×
     nodes_per_job × the walltime (at least the queue's minimum charge) × `rate` (per node-hour); `cap` defaults to it.
-    `deadline_hours` counts from the open. `binds`: what the swarm's budget can and cannot bind. The user confirms
-    exactly these terms (their digest)."""
+    `deadline_hours` counts from the open. `dead_man_minutes` (swarm phase 3, D19): how long the job runs on with no
+    word from hpc-bridge before its counterparts end it. `binds`: what the swarm's budget can and cannot bind. The user
+    confirms exactly these terms (their digest)."""
 
     facility: str | None = None
     scheduler: str = "slurm"
@@ -1153,15 +1186,16 @@ class SwarmTerms(BaseModel):
     worst_case: float
     basis: str = ""
     binds: str = ""
+    dead_man_minutes: int = 60
 
 
 class SwarmInfo(BaseModel):
-    """A swarm: `state` requested (waiting for the user's own confirmation) | open (confirmed; phase 2 starts nothing
-    on it yet). `coordinator`: the agent that asked for it — the only one that may start spend while it is open.
-    Times are the wall clock (epoch seconds)."""
+    """A swarm: `state` requested (waiting for the user's own confirmation) | open (confirmed: its job submitted) |
+    closing (ending: its job still listed by the scheduler) | closed. `coordinator`: the agent that asked for it — the
+    only one that may start spend while it is open. Times are the wall clock (epoch seconds)."""
 
     swarm_id: str
-    state: Literal["requested", "open", "closed"]
+    state: Literal["requested", "open", "closing", "closed"]
     coordinator: str = ""
     requested_at: float
     opened_at: float | None = None
@@ -1171,8 +1205,10 @@ class SwarmInfo(BaseModel):
 class SwarmResult(_OmitsNullReason):
     """open_swarm's answer. phase: needs_confirmation (nothing is open or started: `terms`, their `digest`, and the
     `confirm_command` the USER runs in their own terminal; `reason` out_of_band — no confirmation yet — or
-    confirmation_invalid — one was found that does not prove the user's fresh yes to these terms) | open (`swarm`) |
-    refused (`reason`: swarm_worker, invalid, no_facility, no_login, unknown_swarm). `notice` says what to do next."""
+    confirmation_invalid — one was found that does not prove the user's fresh yes to these terms) | open (`swarm`,
+    and its `job`: the one scheduler job the swarm's nodes are) | refused (`reason`: swarm_worker, invalid,
+    no_facility, no_login, unknown_swarm, one_agent, separate_mode, envelope_ceiling, submit_failed, closed).
+    `notice` says what to do next."""
 
     phase: Literal["needs_confirmation", "open", "refused"]
     reason: str | None = None   # omitted when None (_OmitsNullReason)
@@ -1180,4 +1216,65 @@ class SwarmResult(_OmitsNullReason):
     terms: SwarmTerms | None = None
     digest: str | None = None
     confirm_command: str | None = None
+    job: JobInfo | None = None
     notice: str | None = None
+
+
+# ---- swarm phase 3 (hpc_bridge.swarm_nodes; vault `Planned/Agent swarms.md` §4–§9, §13 "Phase 3") -------------------
+
+class SwarmNode(BaseModel):
+    """One node of a swarm's job: its index, host and `state` (starting — its counterpart not up yet | free | assigned
+    | draining — given back, its commands ending | lost — its counterpart silent while the job runs | ended), the
+    worker it is assigned to and its handle, and its billed node-hours by what they were: busy (a command running),
+    held (assigned, nothing running), free, starting, lost. Every billed node-hour is in exactly one."""
+
+    node: int
+    host: str | None = None
+    state: Literal["starting", "free", "assigned", "draining", "lost", "ended"]
+    worker: str | None = None
+    handle: str | None = None
+    busy_node_hours: float = 0.0
+    held_node_hours: float = 0.0
+    free_node_hours: float = 0.0
+    starting_node_hours: float = 0.0
+    lost_node_hours: float = 0.0
+
+
+class SwarmWorker(BaseModel):
+    """A worker's account: the nodes it holds, and the node-hours it drew (busy and held)."""
+
+    worker: str
+    nodes: list[int] = Field(default_factory=list)
+    busy_node_hours: float = 0.0
+    held_node_hours: float = 0.0
+
+
+class SwarmStatus(BaseModel):
+    """status("swm-…"): the swarm, its job (as the scheduler reads it), its nodes and workers (a worker sees only its
+    own node), and the node-hours billed since the job started (the scheduler's start time; once it ended, the
+    scheduler's own reading). `billed_node_hours` None: not known yet (it ran, but no start was read) — never 0."""
+
+    swarm_id: str
+    state: Literal["requested", "open", "closing", "closed"]
+    job: JobInfo | None = None
+    nodes: list[SwarmNode] = Field(default_factory=list)
+    workers: list[SwarmWorker] = Field(default_factory=list)
+    billed_node_hours: float | None = 0.0
+    dead_man_minutes: int = 60
+    deadline_at: float | None = None
+
+
+class NodeResult(_OmitsNullReason):
+    """assign_node's answer. phase assigned (`handle`, the `node` given) | refused (`reason`: swarm_worker,
+    unknown_swarm, closed, per_agent_max — with the worker's current `handle` —, swarm_full, separate_mode)."""
+
+    phase: Literal["assigned", "refused"]
+    reason: str | None = None   # omitted when None (_OmitsNullReason)
+    swarm_id: str | None = None
+    handle: str | None = None
+    node: SwarmNode | None = None
+    notice: str | None = None
+
+
+EndpointStatus.model_rebuild()   # its `swarms` are defined above
+BatchStatus.model_rebuild()      # its `swarm` is defined above
