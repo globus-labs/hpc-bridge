@@ -5,6 +5,7 @@ import asyncio
 import json
 from pathlib import Path
 
+from ..state import write_private
 from .entry import CatalogEntry, CatalogSummary
 
 # The public registry of HPC facilities (Globus Search index `hpc-bridge-test`, entries `visible_to: public`,
@@ -84,9 +85,7 @@ class SearchCatalog:
         # the same names the live registry resolves (found in review: id hits were cached under the
         # subject only, so a later offline get("anvil") missed)
         for k in {*keys, entry.subject, entry.id}:
-            f = self._cache_file(k)
-            f.write_text(entry.model_dump_json())
-            f.chmod(0o600)
+            write_private(self._cache_file(k), entry.model_dump_json())
 
     async def _by_id(self, machine_id: str) -> CatalogEntry | None:
         # connect_facility("anvil") should work, not only the full subject "purdue:anvil" — match

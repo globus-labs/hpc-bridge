@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import sys
 import time
 from dataclasses import dataclass
 
@@ -91,7 +92,10 @@ def _commit_proven_facility(app: AppCtx, facility: str) -> None:
         # entry as it is. An endpoint THIS session bootstrapped and then re-found online is ours: the
         # canary did run on these details (live 2026-09-04: a fresh BYO bring-up was never cached).
         return
-    binding._facility_store().put(*pending)
+    try:
+        binding._facility_store().put(*pending)
+    except OSError as exc:   # a cache: the next session probes again, and the file is left for the user
+        print(f"hpc-bridge: the proven config for {pending[0]} was not cached ({exc})", file=sys.stderr)
 
 
 def _reuse_runs(app: AppCtx, pending: tuple[str, dict]) -> bool:
