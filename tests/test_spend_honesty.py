@@ -233,3 +233,45 @@ def test_3_polaris_renders_the_configs_drain_period_or_none():
         "user_config_template"]
     assert handoff.effective(text, "drain_period", {"drain_period": 60}, None, pick="one") == 60
     assert handoff.effective(text, "drain_period", {}, None, pick="one") is None
+
+
+# ---- #4: on PBS, drain cancels only what has not started ------------------------------------------------------------
+
+@pytest.fixture
+def pbs(tmp_path):
+    sched = FakeSched(tmp_path / "sched", scheduler="pbs", user="u")
+    return SimpleNamespace(tmp=tmp_path, sched=sched, app=_app(tmp_path, sched, scheduler="pbs", partitions=[WORKQ]))
+
+
+async def test_4_pbs_drain_leaves_a_running_job_running(pbs):
+    from hpc_bridge import server
+
+    out = await _confirmed(pbs.app, command="sleep 3600", partition="workq", envelope={"cap": 50})
+    nid = out.job.native_id.split(".")[0]
+    pbs.sched.set(nid, state="RUNNING", elapsed=60)
+    res = await server._cancel(pbs.app, out.job.job_id, "drain")
+    assert pbs.sched.job(nid)["state"] == "RUNNING", (pbs.sched.calls("qdel"), res.notice)
+    assert res.status == "draining" and "abort" in (res.notice or ""), res
+
+
+async def test_4_pbs_drain_cancels_a_queued_job(pbs):
+    from hpc_bridge import server
+
+    out = await _confirmed(pbs.app, command="sleep 3600", partition="workq", envelope={"cap": 50})
+    nid = out.job.native_id.split(".")[0]
+    res = await server._cancel(pbs.app, out.job.job_id, "drain")
+    assert pbs.sched.job(nid)["state"] == "CANCELLED", (pbs.sched.calls("qdel"), res.notice)
+
+
+async def test_4_pbs_drain_of_an_array_cancels_its_queued_subjobs_only(pbs):
+    from hpc_bridge import server
+
+    out = await _confirmed(pbs.app, command="sleep 3600", partition="workq", array="1-4", envelope={"cap": 50})
+    nid = out.job.native_id.split(".")[0].split("[")[0]
+    tasks = pbs.sched.job(nid)["tasks"]
+    tasks["state"]["1"] = "RUNNING"
+    pbs.sched.set(nid, tasks=tasks)
+    await server._cancel(pbs.app, out.job.job_id, "drain")
+    states = pbs.sched.job(nid)["tasks"]["state"]
+    assert states["1"] == "RUNNING" and {states[k] for k in ("2", "3", "4")} == {"CANCELLED"}, (
+        states, pbs.sched.calls("qdel"))

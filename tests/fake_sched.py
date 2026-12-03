@@ -642,17 +642,47 @@ def qstat(argv: list[str], st: dict[str, Any]) -> int:
 
 
 def qselect(argv: list[str], st: dict[str, Any]) -> int:
+    """`-N name`, `-x` (ended too), `-s <states>` (job_state letters) and `-T` (jobs and subjobs: an array's subjobs in
+    place of its parent), as OpenPBS's qselect."""
     name = argv[argv.index("-N") + 1] if "-N" in argv else None
+    states = argv[argv.index("-s") + 1] if "-s" in argv else None
     for jid, j in sorted(st["jobs"].items(), key=lambda kv: int(kv[0])):
         if name is not None and j["name"] != name:
             continue
-        if "-x" in argv or j["state"] in _LIVE:
+        if not ("-x" in argv or j["state"] in _LIVE):
+            continue
+        if "-T" in argv and j.get("tasks"):
+            for i in j["tasks"]["indices"]:
+                if (states is None or _pbs_job(j, i)["job_state"] in states) and (
+                        "-x" in argv or _task_state(j, i) in _LIVE):
+                    print(f"{jid}[{i}].pbsserver")
+            continue
+        if states is None or _pbs_job(j)["job_state"] in states:
             print(f"{jid}{'[]' if j.get('tasks') else ''}.pbsserver")
     return 0
 
 
 def qdel(argv: list[str], st: dict[str, Any]) -> int:
-    return scancel([a.split(".")[0].split("[")[0] for a in argv if not a.startswith("-")], st)
+    """A job (an array's parent: every subjob), or one subjob `N[i]`."""
+    rc = 0
+    whole = []
+    for a in argv:
+        if a.startswith("-"):
+            continue
+        m = re.match(r"^(\d+)\[(\d+)\]", a)
+        if m is None:
+            whole.append(a.split(".")[0].split("[")[0])
+            continue
+        j = st["jobs"].get(m.group(1))
+        tasks = (j or {}).get("tasks") or {}
+        if j is None or tasks.get("state", {}).get(m.group(2)) not in _LIVE:
+            print(f"qdel: Unknown Job Id {a}", file=sys.stderr)
+            rc = 1
+            continue
+        tasks["state"][m.group(2)] = "CANCELLED"
+        if not any(v in _LIVE for v in tasks["state"].values()):
+            j["state"] = "CANCELLED"
+    return scancel(whole, st) or rc if whole else rc
 
 
 def qrls(argv: list[str], st: dict[str, Any]) -> int:

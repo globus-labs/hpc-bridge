@@ -1508,14 +1508,24 @@ _BENIGN = ("Invalid job id", "already completing or completed", "Unknown Job Id"
 async def _scancel(app: AppCtx, natives: list[str], *, pending_only: bool = False,
                    names: list[str] | None = None) -> Cancelled:
     """Cancel `natives` in ONE scheduler invocation (`scancel a b c` / `qdel a b c`), and by their name hpcb-<job id>
-    the jobs of `names` whose scheduler id is unknown (a submit of unknown fate) — one login call, bounded (r3)."""
+    the jobs of `names` whose scheduler id is unknown (a submit of unknown fate) — one login call, bounded (r3).
+    `pending_only` (a job's drain): only what has not started — Slurm's `scancel --state=PENDING`; PBS's qdel has no
+    such form, so the jobs and array subjobs of `natives` still queued, held or waiting are listed first (`qselect -T
+    -s QHW`, which lists an array's subjobs and never its parent, whose qdel would end its running subjobs too) and
+    only those are qdel'd: a running job runs on (review 2026-12, #4)."""
     ids = [n for n in natives if _NATIVE.match(n)]
     by_name = [n for n in (names or []) if JOB_ID.match(n)]
     if (not ids and not by_name) or not _can_reach(app):
         return Cancelled()
     cmd = f"{meter._bound()}set -f; "
     if scheduler_of(app) == "pbs":
-        if ids:
+        if ids and pending_only:
+            mine = "|".join(sorted({_base(i) for i in ids}))   # digits only (_NATIVE)
+            cmd += (f"__q=$(__hb_bound qselect -T -s QHW -u {_USER} 2>&1); __rc=$?; __r=''; "
+                    f"if [ \"$__rc\" -eq 0 ]; then __q=$(printf '%s\\n' \"$__q\" | grep -E '^({mine})(\\.|\\[)'); "
+                    "if [ -n \"$__q\" ]; then __r=$(__hb_bound qdel $__q 2>&1); __rc=$?; fi; else __r=$__q; fi; "
+                    'echo "HPCB_CAN_RC=$__rc"; ')
+        elif ids:
             cmd += f"__r=$(__hb_bound qdel {' '.join(shlex.quote(i) for i in ids)} 2>&1); echo \"HPCB_CAN_RC=$?\"; "
         for n in by_name:
             cmd += (f"for __j in $(__hb_bound qselect -u {_USER} -N hpcb-{n} 2>/dev/null); do __hb_bound qdel "
