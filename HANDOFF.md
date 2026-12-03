@@ -46,10 +46,14 @@ one stop state (`stop`: drain_due | draining | lead_exit | qdel_due | qdel_sent)
 are the loop's alone (no spend call waits); renewals before reads; a teardown waits (bounded) for a cancelled swarm's
 job to be gone; an unreadable closing swarm closes unconfirmed after deadline + walltime, naming the qdel; the token's
 expiry is checked against the deadline at the submit; discovered counterpart ids are confirmed by the counterpart.
-Next: the SHORT live Aurora checks — runbook (prepared, not run) in
-`.claude/worktrees/_live/aurora-swarm/RUNBOOK.md`; blocking first: nothing sets a real facility's `node_proxy` (A8)
-yet — with the user's plan and cap, then phase 4. academy-py is not a
-dependency: a swarm is refused at ask without it (the user's decision to add it).
+**Round 3** (the user's rulings; `tests/test_swarm_phase3_r3.py`): **academy-py 1.0.0 is a required dependency**
+(pinned with `swarm_nodes.ACADEMY`; bump both, then `uv lock`); the 47 h cap stays for the pilot; `node_proxy` is a
+facility details/catalog field (ALCF: `http://proxy.alcf.anl.gov:3128`), the counterparts' and the venv build's alone;
+the exchange's consent and token ride the user's `hpc-bridge confirm` sign-in (scope from academy-py), kept with the
+confirmation for the swarm's life; the counterpart's venv is built on the login node, through the proxy if PyPI needs
+it. Next: the SHORT live Aurora checks — runbook (prepared, not run) in
+`.claude/worktrees/_live/aurora-swarm/RUNBOOK.md`, with a free venv/PyPI step first and check (g): does the hosted
+exchange accept a token issued to hpc-bridge's client — with the user's plan and cap, then phase 4.
 
 ## Swarm phase 2: agent-keyed state, `open_swarm`, the user's own confirmation (2026-12-02, branch `feat/swarm-phase2`) — BUILT, hermetic only
 

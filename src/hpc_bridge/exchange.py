@@ -7,10 +7,14 @@ because a dead counterpart never answers) and reads the events the counterparts 
 mailbox. Everything goes as JSON (A1): a pickled call is refused before it is read.
 
 `Exchange` is the whole of what hpc_bridge.swarm_nodes uses; the tests give the server their own (tests/swarm_world.py).
-`AcademyExchange` is the real one: the hosted exchange (`HPC_BRIDGE_EXCHANGE_URL`, else Academy's), signed in with a
-token for the exchange's scope (`HPC_BRIDGE_EXCHANGE_SCOPE`). `token()` mints a fresh one — it lives 48 h, and a swarm
-at most 47 (swarm.MAX_DEADLINE_H), so the token written at a swarm's submit outlives the swarm and nothing rotates —
-and this client's own calls use it from then on. It is not exercised by the hermetic tiers: the pilot checks it live.
+`AcademyExchange` is the real one (academy-py, a required dependency: the user's ruling of 2026-12-02): the hosted
+exchange (`HPC_BRIDGE_EXCHANGE_URL`, else Academy's). Its token is a swarm's: the user's `hpc-bridge confirm` sign-in
+asks for the exchange's scope too (`exchange_scope()`: academy-py's own `AcademyExchangeScopes` for the hosted
+exchange), and the token it gives is kept with the confirmation for the swarm's life; the submit hands it to the
+counterparts and to this client (`adopt_token`). It lives 48 h, a swarm at most 47 (swarm.MAX_DEADLINE_H): nothing
+rotates. `token()` is the fallback — hpc-bridge's own login, consented to the scope once by hand. Whether the hosted
+exchange accepts a token issued to hpc-bridge's client (the Compute SDK's) is a live check; its server code checks only
+the token's audience. Not exercised by the hermetic tiers: the pilot checks it live.
 """
 from __future__ import annotations
 
@@ -25,7 +29,24 @@ DEFAULT_URL = "https://exchange.academy-agents.org/v1"
 
 
 class ExchangeUnavailable(RuntimeError):
-    """No exchange can be reached from here (the client is missing, or no token for the exchange's scope)."""
+    """No exchange can be reached from here (no token for the exchange's scope)."""
+
+
+def exchange_scope() -> tuple[str, str] | None:
+    """(the resource server, the scope) a token for the exchange is asked for: `HPC_BRIDGE_EXCHANGE_SCOPE` (an
+    exchange of the user's own; its resource server from `HPC_BRIDGE_EXCHANGE_RESOURCE_SERVER` or the scope's URL),
+    else the hosted exchange's, from academy-py itself (`academy.exchange.cloud.scopes.AcademyExchangeScopes`:
+    https://auth.globus.org/scopes/<its client id>/academy_exchange). None: an exchange of the user's own with no
+    scope set (no auth)."""
+    scope = os.environ.get("HPC_BRIDGE_EXCHANGE_SCOPE", "").strip()
+    if scope:
+        rs = os.environ.get("HPC_BRIDGE_EXCHANGE_RESOURCE_SERVER", "").strip() or scope.rstrip("/").split("/")[-2]
+        return rs, scope
+    if os.environ.get("HPC_BRIDGE_EXCHANGE_URL", "").strip() not in ("", DEFAULT_URL):
+        return None
+    from academy.exchange.cloud.scopes import AcademyExchangeScopes
+
+    return str(AcademyExchangeScopes.resource_server), str(AcademyExchangeScopes.academy_exchange)
 
 
 class Exchange(Protocol):
@@ -49,9 +70,15 @@ class Exchange(Protocol):
 
 
 def exchange_of(app: AppCtx) -> Any:
-    """The app's exchange, connected on first use."""
+    """The app's exchange, connected on first use — with the newest live swarm's token, if the ledger holds one (a
+    process that starts while a swarm runs: its calls to the counterparts need that swarm's token)."""
     if app.exchange is None:
+        from . import batch
+
         app.exchange = AcademyExchange.connect()
+        got = batch.ledger_of(app).newest_exchange_token()
+        if got is not None:
+            app.exchange.adopt_token(*got)
     return app.exchange
 
 
@@ -71,17 +98,21 @@ class AcademyExchange:   # pragma: no cover - the live client: exercised by the 
 
     @classmethod
     def connect(cls) -> AcademyExchange:
-        try:
-            import academy  # noqa: F401
-        except ImportError as exc:
-            raise ExchangeUnavailable("the Academy client (academy-py) is not installed in hpc-bridge's environment: "
-                                      "a swarm's nodes cannot be reached") from exc
-        return cls(os.environ.get("HPC_BRIDGE_EXCHANGE_URL", "").strip() or DEFAULT_URL, _exchange_token())
+        """The client, with no token yet (a swarm's comes with its confirmation: `adopt_token`). No network."""
+        return cls(os.environ.get("HPC_BRIDGE_EXCHANGE_URL", "").strip() or DEFAULT_URL, None)
+
+    def adopt_token(self, tok: str, expires_at: float | None = None) -> None:
+        """This client's calls use `tok` from now on (a swarm's, from the user's confirmation)."""
+        self._token, self._expires_at = tok, expires_at
 
     def token(self) -> str | None:
-        """A token minted now (48 h from here): the one a swarm's counterparts are given at its submit; this client's
-        own calls switch to it too (`_user`)."""
-        self._token, self._expires_at = _exchange_auth(fresh=True)
+        """The fallback: a token minted now (48 h from here) from hpc-bridge's own login, when it was consented to the
+        exchange's scope by hand (the runbook's consent_exchange.py); None when it holds none. This client's own calls
+        switch to it too (`_user`)."""
+        try:
+            self._token, self._expires_at = _exchange_auth(fresh=True)
+        except ExchangeUnavailable:
+            return None
         return self._token
 
     def token_expiry(self) -> float | None:
@@ -137,7 +168,7 @@ class AcademyExchange:   # pragma: no cover - the live client: exercised by the 
         from academy.serialize import SerializationStrategy
 
         client = await self._user()
-        h: Any = Handle(AgentId(uid=uuid.UUID(counterpart)), exchange=client,
+        h: Any = Handle(AgentId(uid=uuid.UUID(counterpart), name=None, role="agent"), exchange=client,
                         request_serializer=SerializationStrategy.JSON)
         got = await asyncio.wait_for(h.action("call", action, args), timeout)
         return got if isinstance(got, dict) else {"refused": f"unexpected answer {got!r}"[:200]}
@@ -148,25 +179,17 @@ class AcademyExchange:   # pragma: no cover - the live client: exercised by the 
         return out
 
 
-def _exchange_token() -> str | None:   # pragma: no cover - needs the user's Globus sign-in
-    return _exchange_auth()[0]
-
-
 def _exchange_auth(fresh: bool = False) -> tuple[str | None, float | None]:   # pragma: no cover - a Globus sign-in
     """(a token for the exchange's scope from hpc-bridge's own Globus login, when it expires); `fresh`: minted now (a
-    refresh), so it lives its full 48 h. (None, None) only for an exchange of the user's own (HPC_BRIDGE_EXCHANGE_URL)
-    with no scope set."""
-    scope = os.environ.get("HPC_BRIDGE_EXCHANGE_SCOPE", "").strip()
-    if not scope:
-        if os.environ.get("HPC_BRIDGE_EXCHANGE_URL", "").strip():
-            return None, None
-        raise ExchangeUnavailable("no scope is set for the exchange (HPC_BRIDGE_EXCHANGE_SCOPE): hpc-bridge cannot "
-                                  "sign in to it")
+    refresh), so it lives its full 48 h. (None, None) for an exchange of the user's own with no scope set (no auth).
+    ExchangeUnavailable when the login holds none (it was never consented to the scope)."""
+    got = exchange_scope()
+    if got is None:
+        return None, None
+    rs, scope = got
     try:
         from .login import _default_app_factory
 
-        # the scope's resource server: https://auth.globus.org/scopes/<resource server>/<name>
-        rs = os.environ.get("HPC_BRIDGE_EXCHANGE_RESOURCE_SERVER", "").strip() or scope.rstrip("/").split("/")[-2]
         app = _default_app_factory(None)
         app.add_scope_requirements({rs: [scope]})
         authorizer = app.get_authorizer(rs)

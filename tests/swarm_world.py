@@ -129,8 +129,13 @@ class LoginRunner(_FakeRunner):
 # ---- the stub commands on the facility's PATH ------------------------------------------------------------------------
 
 _UV = r"""#!/bin/sh
-# a stub uv: `uv venv <dir> …` makes <dir>/bin/python a stub counterpart; `uv pip install …` records and succeeds
+# a stub uv: `uv venv <dir> …` makes <dir>/bin/python a stub counterpart; `uv pip install …` records and succeeds —
+# unless ~/.pypi_needs_proxy exists (a login node with no direct route to PyPI) and no https_proxy is set
 printf '%s\n' "uv $*" >> "$HOME/uv.calls"
+printf 'https_proxy=%s\n' "${https_proxy:-}" >> "$HOME/uv.env"
+if [ "$1" = pip ] && [ -f "$HOME/.pypi_needs_proxy" ] && [ -z "${https_proxy:-}" ]; then
+  echo "error: no route to pypi.org" >&2; exit 2
+fi
 if [ "$1" = venv ]; then
   shift; d=""
   for a in "$@"; do case "$a" in -*) ;; *) [ -z "$d" ] && d="$a";; esac; done
@@ -215,6 +220,7 @@ class FakeExchange:
         self._token = "xtok-0001-not-a-real-token"
         self.n_tokens = 1
         self.expires_in = 48 * 3600.0    # a token's life from when it is minted (a test may shorten it)
+        self.adopted: list[str] = []    # the tokens hpc-bridge's own client was told to use (adopt_token)
         self.started: list[list[str]] = []
         self._sched: Any = None
         self._reaped: set[str] = set()
@@ -260,6 +266,10 @@ class FakeExchange:
         out = self.boxes.get(mailbox, [])
         self.boxes[mailbox] = []
         return out
+
+    def adopt_token(self, tok: str, expires_at: float | None = None) -> None:
+        """hpc-bridge's own calls switch to `tok` (a swarm's, from the user's confirmation): recorded."""
+        self.adopted.append(tok)
 
     def view(self) -> _ProcessClient:
         """One server process's client of this exchange (its own mailboxes)."""
@@ -353,6 +363,9 @@ class _ProcessClient:
     def token_expiry(self) -> float:
         return self.hub.token_expiry()
 
+    def adopt_token(self, tok: str, expires_at: float | None = None) -> None:
+        self.hub.adopt_token(tok, expires_at)
+
     async def call(self, counterpart: str, action: str, args: dict, *, timeout: float = 10.0) -> dict:
         return await self.hub.call(counterpart, action, args, timeout=timeout)
 
@@ -380,14 +393,13 @@ def pbs_world(tmp: Path, *, partitions: tuple[PartitionShape, ...] = (CAPACITY, 
     home.mkdir(parents=True, exist_ok=True)
     f = FakeFacility()
     f.workers = 1
-    f.profile = SimpleNamespace(scheduler="pbs", scheduler_options=scheduler_options)
+    # the machine profile, as a facility's details or its catalog entry make it (`node_proxy`: its one way in)
+    f.profile = SimpleNamespace(scheduler="pbs", scheduler_options=scheduler_options, node_proxy=node_proxy)
     f.partitions = list(partitions)
     f.account_required = False
     f.config_template = lambda profile: ("", {"partition": "capacity"})   # the facility's default queue
     if launch is not None:
         f.swarm_launch = launch
-    if node_proxy is not None:
-        f.node_proxy = node_proxy
     app = AppCtx(facility=f, profile=Profile())
     app.state.endpoint_id = EID
     app.machine = "aurora-small"
@@ -423,7 +435,7 @@ def new_server(w: SimpleNamespace, *, first_gone: bool = True) -> SimpleNamespac
         w.app.ledger = None
     f = w.app.facility
     w2 = pbs_world(w.tmp, partitions=tuple(f.partitions), scheduler_options=f.profile.scheduler_options,
-                   launch=getattr(f, "swarm_launch", None), node_proxy=getattr(f, "node_proxy", None),
+                   launch=getattr(f, "swarm_launch", None), node_proxy=f.profile.node_proxy,
                    exchange=w.exchange, clock=w.clock)
     w2.compute = w.compute
     app2 = w2.app

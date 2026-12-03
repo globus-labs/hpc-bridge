@@ -33,8 +33,8 @@ from pathlib import Path
 
 import pytest
 
-from tests.swarm_world import HOSTS, counterpart_dir, new_server, pbs_world, swarm_job
-from tests.test_swarm_phase2 import COORD, W1, W2, _fake_globus, _ledger, _rows, _user_confirms
+from tests.swarm_world import HOSTS, new_server, pbs_world, swarm_job
+from tests.test_swarm_phase2 import COORD, W1, W2, _fake_globus, _ledger, _user_confirms
 from tests.test_swarm_phase3 import (
     _as,
     _ask,
@@ -548,12 +548,6 @@ async def test_status_stops_counting_once_the_job_has_ended(tmp_path, monkeypatc
     assert first > 0 and later == pytest.approx(first), (first, later)
 
 
-async def test_a_swarm_is_refused_at_ask_when_the_exchange_cannot_be_reached(tmp_path, monkeypatch):
-    _fake_globus(monkeypatch)
-    w = pbs_world(tmp_path)
-    w.app.exchange = None
-    monkeypatch.setitem(sys.modules, "academy", None)                         # academy-py is not installed here
-    got = await _ask(w)
-    assert got.phase == "refused" and got.reason == "no_exchange", got
-    assert "academy" in (got.notice or "").lower(), got.notice
-    assert _rows("swarm") == [] and not counterpart_dir(w).exists()           # nothing recorded, nothing laid down
+# (stage B round 3, the user's ruling: academy-py is a required dependency, so no ask is refused for its absence; the
+# refusal that stays — no token for the exchange — is at the submit:
+# test_swarm_phase3_r3.test_a_submit_with_no_token_for_the_exchange_is_refused_and_submits_nothing)

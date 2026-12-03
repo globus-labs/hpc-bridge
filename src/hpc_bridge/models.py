@@ -954,6 +954,19 @@ def validate_host(v: str) -> str:
     return v
 
 
+# a facility's proxy for its compute nodes' outbound traffic (swarm phase 3, A8): http(s)://host[:port], nothing else
+SAFE_PROXY = re.compile(r"^https?://[A-Za-z0-9][A-Za-z0-9.-]{0,252}(:[0-9]{1,5})?/?$")
+
+
+def validate_node_proxy(v: str | None) -> str | None:
+    if v is None or not str(v).strip():
+        return None
+    v = str(v).strip()
+    if not SAFE_PROXY.match(v):
+        raise ValueError(f"invalid node_proxy {v!r}: http://host:port or https://host:port only")
+    return v
+
+
 class FacilityDetails(BaseModel):
     """User-supplied config for a facility that isn't in the catalog — the elicitation template for
     `connect_facility`'s `needs_facility_details` phase. The field descriptions ARE the questions to
@@ -1045,6 +1058,19 @@ class FacilityDetails(BaseModel):
         examples=["#PBS -l filesystems=home:eagle", "#SBATCH --constraint=gpu"],
     )
     amqp_port: int = Field(default=443, description="AMQPS port (443 is near-universally allowed).")
+    node_proxy: str | None = Field(
+        default=None,
+        description="The proxy a facility's compute nodes must use to reach the internet (http://host:port), when "
+        "they have no direct route — e.g. ALCF's Aurora and Polaris: http://proxy.alcf.anl.gov:3128. Only a swarm's "
+        "node agent (its counterpart) and the login node's build of its environment use it; never a job script or "
+        "an agent's command. Omit if the nodes reach the internet directly.",
+        examples=["http://proxy.alcf.anl.gov:3128"],
+    )
+
+    @field_validator("node_proxy")
+    @classmethod
+    def _safe_proxy(cls, v: str | None) -> str | None:
+        return validate_node_proxy(v)
     partitions: list[PartitionShape] | None = Field(
         default=None,
         description="What the login-node probe saw of each partition/queue: per_core (a block may take a slice of a "

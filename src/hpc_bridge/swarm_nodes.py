@@ -140,19 +140,28 @@ def _shipped() -> bytes:
 
 def install_cmd(cfg: dict[str, Any]) -> str:
     """One POSIX command for the free login shape: the counterpart's directory (0700), counterpart.py (the shipped
-    file, written again only when its sha256 differs), its venv with academy-py (built once), counterpart.json."""
+    file, written again only when its sha256 differs), its venv with academy-py (built once, ON THE LOGIN NODE, with
+    the user's `uv`, a Python >= 3.10; marked `.ready` when whole), counterpart.json. The venv build reaches PyPI
+    directly, and when that fails and the facility names a `node_proxy`, once more through it (ALCF's login nodes may
+    need it) — the proxy is set for that build alone."""
     src = _shipped()
     sha = hashlib.sha256(src).hexdigest()
     b64 = base64.b64encode(src).decode()
     cfg64 = base64.b64encode(json.dumps(cfg, sort_keys=True).encode()).decode()
+    build = (f'rm -rf "$d/venv" && "$u" venv "$d/venv" --python ">=3.10" && "$u" pip install --python '
+             f'"$d/venv/bin/python" "{ACADEMY}" && touch "$d/venv/.ready"')
+    if cfg.get("proxy"):
+        p = shlex.quote(str(cfg["proxy"]))
+        build = (f"{{ {build}; }} || ( export https_proxy={p} http_proxy={p} HTTPS_PROXY={p} HTTP_PROXY={p}; "
+                 f"{build} )")
     return (f'umask 077; d="$HOME/{COUNTERPART_DIR}"; mkdir -p "$d" && chmod 700 "$d" '
             '|| { echo "HPCB_CP_FAILED cannot create $d"; exit 0; }; '
             'h=$( (sha256sum "$d/counterpart.py" 2>/dev/null || shasum -a 256 "$d/counterpart.py" 2>/dev/null) '
             '| cut -c1-64); '
             f'if [ "$h" != "{sha}" ]; then printf %s \'{b64}\' | base64 --decode > "$d/counterpart.py.new" '
             '&& mv "$d/counterpart.py.new" "$d/counterpart.py"; fi; '
-            'if [ ! -x "$d/venv/bin/python" ]; then u=$(command -v uv 2>/dev/null || echo "$HOME/.local/bin/uv"); '
-            f'{{ "$u" venv "$d/venv" && "$u" pip install --python "$d/venv/bin/python" "{ACADEMY}"; }} '
+            'if [ ! -f "$d/venv/.ready" ]; then u=$(command -v uv 2>/dev/null || echo "$HOME/.local/bin/uv"); '
+            f'{{ {build}; }} '
             '>"$d/venv.log" 2>&1 || { echo "HPCB_CP_FAILED the counterpart venv (see $d/venv.log)"; exit 0; }; fi; '
             f"printf %s '{cfg64}' | base64 --decode > \"$d/counterpart.json\"; "
             'echo HPCB_CP_READY')
@@ -185,18 +194,31 @@ def _elsewhere(app: AppCtx, eid: str) -> Any:
     return run
 
 
-async def _token_for(ex: Any, deadline_at: float) -> tuple[str | None, str | None]:
-    """(the exchange token for the counterparts, None) — minted now (the exchange's `token()`: 48 h, longer than any
-    swarm, swarm.MAX_DEADLINE_H) — or (None, why) when it would expire before the swarm's deadline: the nodes would
-    lose the exchange mid-swarm, so nothing is submitted."""
-    tok = await _maybe(ex.token())
-    expiry = getattr(ex, "token_expiry", None)
-    exp = await _maybe(expiry()) if callable(expiry) else None
-    if tok and exp is not None and float(exp) < deadline_at:
-        return None, (f"the exchange token hpc-bridge could get expires at {_when(float(exp))}, before the swarm's "
-                      f"deadline {_when(deadline_at)}: its nodes would lose the exchange. Sign in again (authenticate) "
-                      "and ask for the swarm again, or ask for a shorter one")
-    return (str(tok) if tok else None), None
+async def _token_for(led: Ledger, ex: Any, sid: str, deadline_at: float
+                     ) -> tuple[str | None, str | None, str | None]:
+    """(the exchange token for the counterparts, None, None), or (None, why, reason). The swarm's own first — the one
+    the user's confirmation sign-in gave (48 h from it), which hpc-bridge's own client adopts too — else the fallback,
+    hpc-bridge's login consented to the exchange by hand (the exchange's `token()`, minted now). Refused when there is
+    none (`no_exchange`), or when it would expire before the swarm's deadline (`submit_failed`): the nodes would lose
+    the exchange mid-swarm, so nothing is submitted."""
+    got = led.swarm_exchange_token(sid)
+    if got is not None:
+        tok, exp = got
+        if (adopt := getattr(ex, "adopt_token", None)) is not None:
+            adopt(tok, exp)
+    else:
+        tok = await _maybe(ex.token())
+        expiry = getattr(ex, "token_expiry", None)
+        exp = await _maybe(expiry()) if callable(expiry) else None
+    if not tok:
+        return None, ("there is no token for the exchange the swarm's nodes are reached through: the user's "
+                      "`hpc-bridge confirm` sign-in gives it (if the exchange's scope was consented there); ask for "
+                      "the swarm again"), "no_exchange"
+    if exp is not None and float(exp) < deadline_at:
+        return None, (f"the exchange token expires at {_when(float(exp))}, before the swarm's deadline "
+                      f"{_when(deadline_at)}: its nodes would lose the exchange. Ask for the swarm again (a fresh "
+                      "sign-in), or for a shorter one"), "submit_failed"
+    return str(tok), None, None
 
 
 def _when(t: float) -> str:
@@ -218,7 +240,8 @@ async def _write_token(app: AppCtx, tok: str) -> None:
 async def lay_down(app: AppCtx, ex: Any, tok: str | None) -> str | None:
     """The counterpart on the facility home, and the token. None when ready; else why not."""
     cfg: dict[str, Any] = {"exchange": ex.url, "heartbeat_s": 30}
-    if (proxy := getattr(app.facility, "node_proxy", None)):
+    # the facility's `node_proxy` (its details or catalog entry: the one way in) is the counterpart's alone
+    if (proxy := getattr(getattr(app.facility, "profile", None), "node_proxy", None)):
         cfg["proxy"] = str(proxy)
     out = await _login_run(app, install_cmd(cfg))
     if "HPCB_CP_READY" not in out:
@@ -504,10 +527,10 @@ async def _submit(app: AppCtx, led: Ledger, row: dict[str, Any], deadline_at: fl
     except ExchangeUnavailable as exc:
         _fail_submit(led, sid, None, None, str(exc))
         return SubmitResult(None, "no_exchange", f"Nothing was submitted: {exc}. The swarm is closed.")
-    tok, why = await _token_for(ex, deadline_at)
+    tok, why, reason = await _token_for(led, ex, sid, deadline_at)
     if why is not None:
         _fail_submit(led, sid, None, None, why)
-        return SubmitResult(None, "submit_failed", f"Nothing was submitted: {why}. The swarm is closed.")
+        return SubmitResult(None, reason or "submit_failed", f"Nothing was submitted: {why}. The swarm is closed.")
     if (why := await lay_down(app, ex, tok)) is not None:
         _fail_submit(led, sid, None, None, f"the counterpart could not be laid down on the login node: {why}")
         return SubmitResult(None, "submit_failed", f"Nothing was submitted: the counterpart could not be laid down "

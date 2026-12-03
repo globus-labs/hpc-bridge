@@ -501,8 +501,8 @@ def main(argv: list[str] | None = None) -> int:   # pragma: no cover - runs on t
 
         def _collector(self) -> Any:
             if self._box is None:
-                self._box = Handle(AgentId(uid=uuid.UUID(node.mailbox)), exchange=self.agent_exchange_client,
-                                   request_serializer=JSON)
+                box: Any = AgentId(uid=uuid.UUID(node.mailbox), name=None, role="agent")
+                self._box = Handle(box, exchange=self.agent_exchange_client, request_serializer=JSON)
             return self._box
 
         @action

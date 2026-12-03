@@ -43,7 +43,6 @@ from . import batch, jobs
 from .agents import Agent
 from .config import _parse_hhmmss
 from .context import AppCtx, _no_facility_bound
-from .exchange import ExchangeUnavailable, exchange_of
 from .ledger import SWARM_MAX_HOURS, Ledger
 from .models import JobInfo, SwarmInfo, SwarmResult, SwarmTerms
 
@@ -557,12 +556,6 @@ async def open_swarm(app: AppCtx, agent: Agent, *, agents: Any = None, walltime:
         return SwarmResult(phase="refused", reason=exc.reason, notice=f"{exc.notice}. Nothing was recorded.")
     if (over := swarm_nodes.ceiling_refusal(app, terms)) is not None:
         return SwarmResult(phase="refused", reason="envelope_ceiling", notice=f"Refused: {over}. Nothing was recorded.")
-    try:   # the swarm's nodes are reached only through the exchange: checked before the user is asked to sign in
-        exchange_of(app)
-    except ExchangeUnavailable as exc:
-        return SwarmResult(phase="refused", reason="no_exchange", notice=(
-            f"Refused: {exc}. A swarm reaches its nodes only through the exchange; tell the user. Nothing was "
-            "recorded."))
     identity = login_identity(app)
     if not identity:
         return SwarmResult(phase="refused", reason="no_login", notice=(

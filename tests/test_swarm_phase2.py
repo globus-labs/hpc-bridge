@@ -163,6 +163,7 @@ class _Globus:
     def __init__(self):
         self.signed: dict[str, dict] = {}
         self.sign_ins: list[dict] = []
+        self.exchange_tokens = False   # True: the sign-in also gives a token for the exchange's scope (stage B r3)
 
     def mint(self, claims: dict) -> str:
         tok = f"idt-{uuid.uuid4().hex}"
@@ -187,6 +188,9 @@ class _Globus:
                       "iat": issued, "exp": issued + 172800, "iss": "https://auth.globus.org"}
             if last_authentication is not None:
                 claims["last_authentication"] = issued if last_authentication == "iat" else int(last_authentication)
+            if self.exchange_tokens:
+                return SignedIn(id_token=self.mint(claims), claims=claims, exchange_token=f"xch-{uuid.uuid4().hex}",
+                                exchange_expires_at=issued + 172800)
             return SignedIn(id_token=self.mint(claims), claims=claims)
 
         return sign

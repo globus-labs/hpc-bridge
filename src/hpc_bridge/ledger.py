@@ -699,6 +699,9 @@ _ADDED_COLUMNS = {"batch": [("owner_start", "text"), ("want_at", "real"),
                   # mailbox, the owner's heartbeat, the coordinator's last call, the job's start (stime), and where a
                   # closing swarm's stop is (`stop`, one of swarm_nodes.STOPS; `stop_at` when a drain counts from,
                   # `stop_step_at` when its last step — the TERM, the qdel — went out)
+                  # (stage B r3) the exchange's token the user's confirmation sign-in gave, and when it expires: kept
+                  # (this 0600 file) for the swarm's life, cleared when the swarm is closed
+                  "swarm_confirm": [("exchange_token", "text"), ("exchange_expires", "real")],
                   "swarm": [("job_id", "text"), ("envelope_id", "text"), ("mailbox", "text"), ("heartbeat", "real"),
                             ("coordinator_call", "real"), ("started_at", "real"), ("stop", "text default 'none'"),
                             ("stop_at", "real"), ("stop_step_at", "real")],
@@ -1815,6 +1818,7 @@ class Ledger:
         elif not r["job_id"]:
             c.execute("update swarm set state = 'closed', closed_at = ?, close_reason = coalesce(close_reason, ?) "
                       "where id = ?", (at, reason, swarm_id))
+            c.execute("update swarm_confirm set exchange_token = null where swarm_id = ?", (swarm_id,))
         c.execute("update swarm_confirm set id_token = null where swarm_id = ?", (swarm_id,))
         c.execute("update swarm_handle set released_at = ?, released_why = ? where swarm_id = ? and released_at "
                   "is null", (at, "the swarm closed", swarm_id))
@@ -1861,10 +1865,12 @@ class Ledger:
         return None if r is None else dict(r)
 
     def add_swarm_confirm(self, swarm_id: str, *, digest: str, identity: str, nonce: str | None, id_token: str,
-                          iat: float | None = None, exp: float | None = None, now: float | None = None) -> None:
+                          iat: float | None = None, exp: float | None = None, now: float | None = None,
+                          exchange_token: str | None = None, exchange_expires: float | None = None) -> None:
         """The user's confirmation (written by `hpc-bridge confirm`), only while the swarm still waits for one on the
         terms shown (`digest`): checked and written in one BEGIN IMMEDIATE transaction. The id_token is what the server
-        verifies; the other columns are for reading."""
+        verifies; the other columns are for reading — but the exchange's token (the same sign-in's), kept for the
+        swarm's life."""
         at = time.time() if now is None else now
         with self._tx(immediate=True) as c:
             r = c.execute("select state, digest from swarm where id = ?", (swarm_id,)).fetchone()
@@ -1873,10 +1879,25 @@ class Ledger:
             if r["digest"] != digest:
                 raise SwarmTermsChanged(f"swarm {swarm_id}'s terms changed since they were shown")
             c.execute("insert into swarm_confirm (swarm_id, digest, identity, nonce, iat, exp, id_token, "
-                      "confirmed_at) values (?,?,?,?,?,?,?,?)",
-                      (swarm_id, digest, identity, nonce, iat, exp, id_token, at))
+                      "confirmed_at, exchange_token, exchange_expires) values (?,?,?,?,?,?,?,?,?,?)",
+                      (swarm_id, digest, identity, nonce, iat, exp, id_token, at, exchange_token, exchange_expires))
             c.execute("insert into event (at, batch_id, kind, data) values (?,?,?,?)",
                       (at, swarm_id, "swarm.confirm", json.dumps({"digest": digest})))
+
+    def swarm_exchange_token(self, swarm_id: str) -> tuple[str, float | None] | None:
+        """The exchange's token the swarm's newest confirmation gave (and when it expires), or None."""
+        r = self._con.execute("select exchange_token, exchange_expires from swarm_confirm where swarm_id = ? and "
+                              "exchange_token is not null order by seq desc limit 1", (swarm_id,)).fetchone()
+        return None if r is None else (str(r[0]), None if r[1] is None else float(r[1]))
+
+    def newest_exchange_token(self, now: float | None = None) -> tuple[str, float | None] | None:
+        """The newest unexpired exchange token of a swarm that can still bill (open or closing), or None."""
+        at = time.time() if now is None else now
+        r = self._con.execute("select c.exchange_token, c.exchange_expires from swarm_confirm c join swarm s on "
+                              "s.id = c.swarm_id where s.state in ('open', 'closing') and c.exchange_token is not "
+                              "null and (c.exchange_expires is null or c.exchange_expires > ?) order by c.seq desc "
+                              "limit 1", (at,)).fetchone()
+        return None if r is None else (str(r[0]), None if r[1] is None else float(r[1]))
 
     def swarm_confirms(self, swarm_id: str) -> list[dict[str, Any]]:
         return [dict(r) for r in self._con.execute("select * from swarm_confirm where swarm_id = ? order by seq",
@@ -1967,7 +1988,8 @@ class Ledger:
             c.execute("update swarm set state = 'closed', closed_at = ?, "
                       "close_reason = coalesce(close_reason, ?) where id = ? and state != 'closed'",
                       (at, reason, swarm_id))
-            c.execute("update swarm_confirm set id_token = null where swarm_id = ?", (swarm_id,))
+            c.execute("update swarm_confirm set id_token = null, exchange_token = null where swarm_id = ?",
+                      (swarm_id,))
             c.execute("update swarm_handle set released_at = ?, released_why = ? where swarm_id = ? and "
                       "released_at is null", (at, "the swarm closed", swarm_id))
             c.execute("update swarm_node set state = 'ended' where swarm_id = ?", (swarm_id,))
