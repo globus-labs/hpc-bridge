@@ -130,7 +130,6 @@ from .notices import (  # noqa: F401 - re-exported
     _block_left_s,
     _block_terms,
     _busy_session_outcome,
-    _ceiling_cut,
     _check_pending_notice,
     _check_words,
     _cold_outcome,
@@ -2677,7 +2676,6 @@ async def _dispatch_counted(
 
     try:
         try:
-            sent_at = time.monotonic()
             fut = runner.submit(payload())  # submit; wait a bounded time OFF the lock, else hand back a handle
             # on the record while it runs (#24): a server that restarts mid-command must still see it
             warmth._note_command_sent(app, shape, rt, fut, getattr(runner, "task_client", lambda: None)(),
@@ -2718,8 +2716,7 @@ async def _dispatch_counted(
         except Exception as exc:  # noqa: BLE001 - the submit or the task failed: a structured outcome, never a raise
             out = dispatch.failure_outcome(exc, "warm")
         else:
-            out = _ceiling_cut(dispatch.complete_outcome(res, "warm"), runner.walltime, time.monotonic() - sent_at,
-                               kills=getattr(runner, "kills_at_ceiling", True))
+            out = dispatch.complete_outcome(res, "warm")
         async with app.lock:
             rt.inflight -= 1
             counted = None

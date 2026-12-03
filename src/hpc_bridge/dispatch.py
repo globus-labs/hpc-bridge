@@ -7,7 +7,7 @@ from .cost import cut_streams
 from .lifecycle import BlockState
 from .login import LOGIN_EXPIRED, login_expired
 from .models import LoginShellResult, ShellOutcome
-from .runner import MAX_OUTPUT_CHARS, SNIPPET_LINES
+from .runner import CEILING_CUT_MARKER, MAX_OUTPUT_CHARS, SNIPPET_LINES
 
 
 class ShellLike(Protocol):
@@ -39,13 +39,33 @@ def complete_outcome(res: ShellLike, block_state: BlockState) -> ShellOutcome:
     submit/poll path (server._run_shell / poll_task) so the completion mapping lives in one place.
     The streams are the worker's, uncut: hpc-bridge's own consumers (the pilot probe, the allocation
     parsers) read them whole, and `for_agent` cuts what a tool hands the agent."""
-    return ShellOutcome(
+    out = ShellOutcome(
         phase="complete",
         exit_code=res.returncode,
         stdout=res.stdout,
         stderr_snippet=res.stderr,
         block_state=block_state,
     )
+    return _ceiling_cut(out)
+
+
+def _ceiling_cut(out: ShellOutcome) -> ShellOutcome:
+    """A billed task the worker cut at its ceiling (runner._under_ceiling: TERM, then KILL for a command that ignores
+    it — 124, or 137) carries the worker's marker on stderr: the result says so, and the marker is dropped."""
+    err = out.stderr_snippet or ""
+    m = _CUT.search(err)
+    if m is None:
+        return out
+    out.stderr_snippet = err[:m.start()] + err[m.end():]
+    note = (f"Cut at its ~{m.group(1)}s ceiling: the worker killed it (TERM; then KILL for a command that ignores "
+            "TERM, which reads 137 instead of 124), so its output ends where it was cut, and the session's cwd and env "
+            "are as they were before it. For longer work, checkpoint and resume across blocks, or submit a batch job "
+            "(billed like a block: only with the user's spend confirmation).")
+    out.notice = f"{out.notice} {note}" if out.notice else note
+    return out
+
+
+_CUT = re.compile(rf"^{CEILING_CUT_MARKER} (\d+)\n?", re.M)
 
 
 # A result over Globus Compute's 10 MiB limit (the endpoint's engines/helper.py `_RESULT_SIZE_LIMIT`, applied to the

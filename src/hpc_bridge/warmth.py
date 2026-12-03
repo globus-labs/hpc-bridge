@@ -75,7 +75,6 @@ from .models import ShellOutcome, Submission
 from .notices import (
     _block_size,
     _block_terms,
-    _ceiling_cut,
     _no_account_failure,
     _queue_word,
     _spend_floor_guidance,
@@ -2223,13 +2222,12 @@ def _resolve_task(app: AppCtx, task_id: str) -> ShellOutcome | None:
     return _with_spend(app, _with_submission_notice(out, handle.submission, handle.shape))
 
 def _finished_outcome(handle: TaskHandle) -> ShellOutcome:
-    """A finished handle's result, shaped exactly as execute() would shape it — a cut at its ceiling said so."""
+    """A finished handle's result, shaped exactly as execute() would shape it."""
     try:
         res = handle.future.result()  # done -> returns at once (or raises the task's own exception)
     except Exception as exc:  # noqa: BLE001 - a failed task is an outcome, not a raise
         return dispatch.failure_outcome(exc, "warm")
-    ran = (handle.done_at if handle.done_at is not None else time.monotonic()) - handle.submitted_at
-    return _ceiling_cut(dispatch.complete_outcome(res, "warm"), handle.ceiling_s, ran, kills=handle.shape != "login")
+    return dispatch.complete_outcome(res, "warm")
 
 async def _endpoint_gone(app: AppCtx) -> bool:
     """True when nothing can resolve a pending task any more: the endpoint the task was dispatched

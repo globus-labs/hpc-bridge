@@ -91,11 +91,11 @@ _CANARY_JOB = "HPCB_JOB"
 _CANARY_USER = "HPCB_USER"
 _CANARY_REMAINING = "HPCB_REMAINING"
 _CANARY_WORKERS = "HPCB_WORKERS"
-# What the canary's scheduler and GPU reads (the remaining walltime's squeue / qstat -f, the measure's qstat -f and
-# nvidia-smi) may take together. The canary's own walltime is the client's 8 s wait less one (config.CANARY_TIMEOUT_S),
-# and its answer must still travel back: one slow but healthy read (a loaded PBS server's 3 s qstat) fits; reads that
-# hang are cut at this budget plus their KILL's second (review of this branch: the 2 s per-read cap of round 1 turned a
-# healthy 3 s read into "unknown").
+# What the canary's scheduler and GPU reads (the job's squeue or qstat -f — one qstat serves the remaining walltime and
+# the measure — and nvidia-smi) may take together. The canary's own walltime is the client's 8 s wait less one
+# (config.CANARY_TIMEOUT_S), and its answer must still travel back: one slow but healthy read (a loaded PBS server's 3 s
+# qstat) fits; reads that hang are cut at this budget plus their KILL's second (review of this branch: the 2 s
+# per-read cap of round 1 turned a healthy 3 s read into "unknown").
 CANARY_READS_S = 4
 _CANARY_CMD = (
     f"echo {_CANARY_SENTINEL}; "
@@ -187,17 +187,23 @@ def _escape_for_shellfunction(command: str) -> str:
 
 # A task cut at its ceiling gets this long between TERM and KILL.
 KILL_GRACE_S = 5
+# The line a billed task's wrapper adds to stderr when its ceiling cut the command (dispatch says so, and drops it).
+CEILING_CUT_MARKER = "HPCB_CEILING_CUT"
 
 
 def _under_ceiling(command: str, ceiling_s: float) -> str:
     """`command` under coreutils `timeout` (a billed shape's task): at `ceiling_s` its process group is sent TERM, and
-    KILL `KILL_GRACE_S` later if it is still there; it exits 124 — or, when it ignored the TERM, the KILL ends `timeout`
-    with it and the result reads -9 (137 in a shell). The SDK's own walltime only stops WAITING — ShellFunction returns
-    124 and leaves the command running (review 2026-12, #8). On a worker without `timeout` (macOS) it runs unbounded,
-    as before. The command is passed whole as one argument, so its text is unchanged."""
-    return (f"__hb_cmd={shlex.quote(command)}; if command -v timeout >/dev/null 2>&1; then "
-            f"exec timeout -k {KILL_GRACE_S} {max(1, math.ceil(ceiling_s))} /bin/bash -c \"$__hb_cmd\"; "
-            "else exec /bin/bash -c \"$__hb_cmd\"; fi")
+    KILL `KILL_GRACE_S` later if it is still there; it exits 124, or 137 when it ignored the TERM. The SDK's own
+    walltime only stops WAITING — ShellFunction returns 124 and leaves the command running (review 2026-12, #8). The
+    worker knows when it cut the command (124 or 137, at the ceiling: a command's own 124 comes sooner), so it says so
+    on stderr (`CEILING_CUT_MARKER`). On a worker without `timeout` (macOS) it runs unbounded, as before. The command
+    is passed whole as one argument, so its text is unchanged."""
+    cap = max(1, math.ceil(ceiling_s))
+    return (f"__hb_cmd={shlex.quote(command)}; if command -v timeout >/dev/null 2>&1; then __hb_t0=$(date +%s); "
+            f"timeout -k {KILL_GRACE_S} {cap} /bin/bash -c \"$__hb_cmd\"; __hb_rc=$?; "
+            f"if [ \"$__hb_rc\" -eq 124 ] || [ \"$__hb_rc\" -eq 137 ]; then "
+            f"[ $(( $(date +%s) - __hb_t0 )) -ge {cap - 1} ] && echo \"{CEILING_CUT_MARKER} {cap}\" >&2; fi; "
+            "exit \"$__hb_rc\"; else exec /bin/bash -c \"$__hb_cmd\"; fi")
 
 
 def _error_message(exc: BaseException) -> str:
@@ -377,7 +383,7 @@ class GlobusRunner:
         # and the task runs on until `walltime`. The default (when unset) keeps the old timeout-linked value.
         self.walltime = walltime if walltime is not None else max(timeout - 10.0, 5.0)
         self.user_endpoint_config = user_endpoint_config
-        self.kills_at_ceiling = shapes.billable(user_endpoint_config or {})
+        self.kills_at_ceiling = shapes.killed_at_ceiling(user_endpoint_config or {})
         self._ex = None
         self._factory = executor_factory or self._default_factory
         # The ONE canary task still in flight (and when it resolved). Each canary is a real task; one submitted

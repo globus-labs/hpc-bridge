@@ -1923,7 +1923,7 @@ def _running_outcome(app: AppCtx, task_id: str, ceiling_s: float, *, client_canc
         runs = (f"It runs until the block's walltime ends, about ~{int(block_left_s)}s from now (counted from the "
                 "block's first answer, so it may end a little sooner), then is killed with the block")
     else:
-        runs = (f"It runs up to ~{int(ceiling_s)}s (about the block walltime) then is killed (exit 124, or -9 if it "
+        runs = (f"It runs up to ~{int(ceiling_s)}s (about the block walltime) then is killed (exit 124, or 137 if it "
                 "ignored the TERM)")
     tail = ("The session stays busy until it ends." if reset else
             f"{runs}; for anything longer, "
@@ -1934,25 +1934,6 @@ def _running_outcome(app: AppCtx, task_id: str, ceiling_s: float, *, client_canc
         phase="running", block_state=block_state, task_id=task_id,
         notice=f"{state} {why} — it was NOT cut. Poll for its result with poll_task({task_id!r}). {tail}",
     ))
-
-def _ceiling_cut(out: ShellOutcome, ceiling_s: float, ran_s: float, *, kills: bool) -> ShellOutcome:
-    """A result that came back at its ceiling says what that means. On a billed shape the worker killed it: TERM, and
-    KILL a few seconds later for a command that ignored the TERM — so 124, or -9 / 137 (runner._under_ceiling). On the
-    free login shape the worker only stopped waiting (124) and the command runs on. `ran_s`: from its submit to its
-    result (at least its run); an exit code like these well before the ceiling is the command's own."""
-    if out.phase != "complete" or out.exit_code not in (124, -9, 137) or ran_s < ceiling_s - 1:
-        return out
-    if kills:
-        note = (f"Cut at its ~{int(ceiling_s)}s ceiling: the worker killed it (TERM; then KILL for a command that "
-                "ignores TERM, which reads -9 or 137 instead of 124), so its output ends where it was cut, and the "
-                "session's cwd and env are as they were before it. For longer work, checkpoint and resume across "
-                "blocks, or submit a batch job (billed like a block: only with the user's spend confirmation).")
-    else:
-        note = (f"Past its ~{int(ceiling_s)}s ceiling the worker stopped waiting (exit 124), but the free login shape "
-                "is not killed there: the command may still be running, and the session's cwd and env are saved when "
-                "it ends.")
-    out.notice = f"{out.notice} {note}" if out.notice else note
-    return out
 
 def _past_ceiling_outcome(app: AppCtx, task_id: str, ceiling_s: float, *, shape: str, session_id: str,
                           facility_mep: bool, lost_in: float, block_state: BlockState = "warm") -> ShellOutcome:

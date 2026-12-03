@@ -21,16 +21,19 @@ installed plugin only when that version changes); git tags mark releases.
   bound was 11,672). On PBS, `cancel('job-…', 'drain')` no longer runs `qdel` on a running job: it deletes only what is
   queued, held or waiting. A campaign opened on a dead session's envelope is held to `HPC_BRIDGE_ENVELOPE_MAX`, as a
   job's yes is. The per-task ceiling now kills the command it cuts (coreutils `timeout` on the worker) instead of only
-  returning 124 (124, or -9 when the command ignored TERM; the result says it was cut) — on billed shapes only: the
-  free login shape is never killed at its ceiling, and its running notice no longer calls that ceiling the block
-  walltime. A billed command killed at its ceiling records when it must be over, so `poll_task` after the service's
+  returning 124 (124, or 137 when the command ignored TERM; the worker marks the cut and the result says so) — on
+  billed shapes and env builds only: the free login shape is never killed at its ceiling, and its running notice no
+  longer calls that ceiling the block walltime. A billed command killed at its ceiling records when it must be over, so `poll_task` after the service's
   30-minute window ends with that cause instead of reading "still pending" forever. The scheduler and GPU reads inside
   a task (`squeue`, `qstat -f`, `nvidia-smi`) are waited for at most 15 s each, and the canary's together at most 4 s,
   so a hung one (even one stuck in the driver past its KILL) no longer makes each check of a billing block outlast the
-  client's wait, while a slow but healthy read still fits.
-- **`submit_job(adopt=…)` refuses a job with no time limit** (`unbounded`): an adopted job carries no envelope
-  deadline, so nothing would bound what it bills. The answer names the way out: give it a walltime (`scontrol update
-  JobId=… TimeLimit=…` / `qalter -l walltime=…`), cancel it, or leave it outside the envelope.
+  client's wait, while a slow but healthy read still fits; a cut or failed read is unknown (never a partial answer,
+  never 0 GPUs), and the canary reads the job's `qstat -f` once.
+- **`submit_job(adopt=…)` refuses a job whose time limit cannot be read** (`unbounded`): an adopted job carries no
+  envelope deadline, so nothing would bound what it bills. The answer names the way out: give it a walltime
+  (`scontrol update JobId=… TimeLimit=…` / `qalter -l walltime=…`), cancel it, or leave it outside the envelope. A
+  hand-submitted job with no time limit (adopted after an approved `sbatch`/`qsub`) carries the envelope's deadline,
+  so an `abort` at it ends it, and the answer says so.
 - **A drain of a job whose submit's fate is unknown** cancels it by name only while it has not started, as a drain
   of any job does.
 - **Teardown on a load-balanced login pool acts only on the endpoint's own login node** (NERSC Perlmutter, live

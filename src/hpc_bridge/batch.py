@@ -44,10 +44,11 @@ import sys
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
+from types import SimpleNamespace
 from typing import Any
 
+from . import dispatch, session_shell, warmth
 from . import envs as env_mod  # block environments (`envs` is a local name below: the ledger's envelopes)
-from . import session_shell, warmth
 from . import sizing as sz
 from .config import _parse_hhmmss, _task_ceiling_s
 from .context import AppCtx, ShapeRuntime, _has_login_shape
@@ -4507,7 +4508,7 @@ async def poll_uuid(app: AppCtx, task_id: str) -> ShellOutcome | None:
                             notice="the task failed (its result from the service)")
     if got is not None and got.state == "success":
         rc, out, err = _shell_fields(got.result)
-        return ShellOutcome(phase="complete", exit_code=rc, stdout=out, stderr_snippet=err, block_state="warm")
+        return dispatch.complete_outcome(SimpleNamespace(returncode=rc, stdout=out, stderr=err), "warm")
     # the service cannot answer (no client yet, unreachable, or it has no result: past its window, or not yet
     # delivered) — the session dir the command wrote its rc and tail to may (session_shell.wrap(result_key=…))
     kept = await _session_result(app, it)
