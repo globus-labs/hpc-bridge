@@ -390,6 +390,7 @@ _COND_DEFAULT = re.compile(rf"^([A-Za-z_]\w*)\s*\|\s*default\(\s*({_LIT})\s*\)$"
 # own template renders `max_idletime | default(…) | float` since batch phase 3a)
 _VALUE = re.compile(rf"\{{\{{-?\s*([A-Za-z_]\w*)\s*(\|\s*default\(\s*({_LIT}(?:\s*\|\s*tojson)?)?\s*\))?"
                     rf"\s*(?:\|\s*(?:int|float|tojson)\s*)*-?\}}\}}")
+_COND_DEFINED = re.compile(r"^([A-Za-z_]\w*)\s+is\s+defined(?:\s+and\s+([A-Za-z_]\w*)(\s+is\s+not\s+none)?)?$")
 
 
 def _var_default(vm: re.Match[str]) -> Any:
@@ -398,7 +399,6 @@ def _var_default(vm: re.Match[str]) -> Any:
     if vm.group(3):
         return _literal(vm.group(3))
     return None if vm.group(2) else _UNSET
-_COND_DEFINED = re.compile(r"^([A-Za-z_]\w*)\s+is\s+defined(?:\s+and\s+([A-Za-z_]\w*)(\s+is\s+not\s+none)?)?$")
 
 
 def _cond(expr: str, wire: dict[str, Any], closed: bool) -> bool | None:

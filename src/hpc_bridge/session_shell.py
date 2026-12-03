@@ -24,9 +24,9 @@ _VOLATILE_NAME_GLOBS = "SLURM*|HOSTNAME|PBS_*|PMI_*|OMPI_*|FLUX_*"
 # command runs unguarded, as on a block with no job — the canary, which can land on any worker, says the same.
 JOB_ID_EXPR = "${SLURM_JOB_ID:-${PBS_JOBID:-}}"
 # A read that can hang — a scheduler RPC with its server down, `nvidia-smi` on a GPU fallen off the bus — is cut after
-# READ_CAP_S where coreutils `timeout` exists (TERM, then KILL a second later), so its answer is just missing (unknown);
-# elsewhere it runs as before. The canary runs such reads: uncapped, one hung read took the canary's whole walltime, past
-# the client's wait, so every fresh check of a billing block read "allocating" (review 2026-12, #9).
+# READ_CAP_S where coreutils `timeout` exists (TERM, then KILL a second later), so its answer is just missing
+# (unknown); elsewhere it runs as before. The canary runs such reads: uncapped, one hung read took the canary's whole
+# walltime, past the client's wait, so every fresh check of a billing block read "allocating" (review 2026-12, #9).
 READ_CAP_S = 2
 CAPPED_SH = ('__hb_capped() { if command -v timeout >/dev/null 2>&1; then timeout -k 1 '
              f'{READ_CAP_S} "$@"; else "$@"; fi; }}; ')

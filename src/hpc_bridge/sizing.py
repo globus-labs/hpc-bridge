@@ -32,8 +32,8 @@ from dataclasses import asdict, dataclass, field
 from typing import Any
 
 from . import resources
-from .session_shell import CAPPED_SH
 from .models import PartitionShape
+from .session_shell import CAPPED_SH
 
 # Rows at once on one node until a per-node watcher replaces each row's own 1 s loop (the follow-up: 64 rows measured
 # 11 wrapper processes and 2.5% of a CPU each on 906e303).
@@ -178,7 +178,8 @@ for __hb_e in SLURM_CPUS_ON_NODE SLURM_MEM_PER_NODE SLURM_MEM_PER_CPU SLURM_JOB_
   [ "$__hb_x" = set ] && eval "__hb_m env $__hb_e \"\$$__hb_e\""
 done
 if [ -n "${PBS_JOBID:-}" ]; then
-  __hb_capped qstat -f "$PBS_JOBID" 2>/dev/null | awk '$1 == "Resource_List.mem" {print "HPCB_M pbs Resource_List.mem", $3}'
+  __hb_capped qstat -f "$PBS_JOBID" 2>/dev/null \
+    | awk '$1 == "Resource_List.mem" {print "HPCB_M pbs Resource_List.mem", $3}'
   [ -r "${PBS_NODEFILE:-}" ] && __hb_m nodes "$(sort -u "$PBS_NODEFILE" | wc -l | tr -d ' ')"
 fi
 if [ -z "${CUDA_VISIBLE_DEVICES+x}${ROCR_VISIBLE_DEVICES+x}${ZE_AFFINITY_MASK+x}" ] \

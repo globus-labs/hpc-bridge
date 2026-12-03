@@ -5,7 +5,23 @@ installed plugin only when that version changes); git tags mark releases.
 
 ## Unreleased
 
+### Changed
+- **`session_spend` can be null: "not known"** (code review 2026-12, #1). With no `HPC_BRIDGE_CHARGE_FACTOR` configured
+  (every registry facility), a session that has run a billed block now reports `session_spend: null` on `run_shell`,
+  `poll_task`, `ensure_endpoint_up`, `stop_endpoint`, `teardown_endpoint` and batch results, instead of a 0 that read as
+  a free tier; the field's schema description says null is not free. An explicit `HPC_BRIDGE_CHARGE_FACTOR=0` (local
+  development) and a session that only used the free login shape still read 0.
+
 ### Fixed
+- **Spend honesty (code review 2026-12, #2–#6, #8, #9).** `submit_job(adopt=…)` of a job with no time limit reserved 0
+  and freed envelope room while it ran; it is now held for what it has run and on to the envelope's deadline. An adopted
+  job carries no envelope deadline, so the deadline's `abort` no longer cancels the user's own earlier job. The
+  handoff's worst case now uses the campaign pool's bound, which counts `drain_period` (144 had been stated where the
+  bound was 11,672). On PBS, `cancel('job-…', 'drain')` no longer runs `qdel` on a running job: it deletes only what is
+  queued, held or waiting. A campaign opened on a dead session's envelope is held to `HPC_BRIDGE_ENVELOPE_MAX`, as a
+  job's yes is. The per-task ceiling now kills the command it cuts (coreutils `timeout` on the worker) instead of only
+  returning 124. The canary's `nvidia-smi`, `qstat -f` and `squeue` reads are capped at 2 s, so a hung one no longer
+  makes each check of a billing block outlast the client's wait.
 - **Teardown on a load-balanced login pool acts only on the endpoint's own login node** (NERSC Perlmutter, live
   2026-12-02). Each of `perlmutter.nersc.gov`'s addresses is load-balanced over the login nodes, so the address pin named
   no node: the teardown's ssh landed on another login node, where `stop` failed on the shared pid file after the live
