@@ -1,7 +1,7 @@
 # ledger.py
 
 > [!abstract] Role
-> The durable batch ledger: SQLite at `<state_dir>/ledger.sqlite3` (0600, WAL, a busy timeout) beside [[state]]'s stores — the rows and the command of each batch, every attempt with its Globus task id and settlement, the lease that makes one server the batch's only admitter and collector, the retired block configs, the interactive task ids `poll_task` answers after a restart, and every billed block request a server confirmed (`block`, read by a later server: [[earlier]]). Design: [[Batch and swarm execution]] §4.
+> The durable batch ledger: SQLite at `<state_dir>/ledger.sqlite3` (0600, WAL, a busy timeout) beside [[state]]'s stores — the rows and the command of each batch, every attempt with its Globus task id and settlement, the lease that makes one server the batch's only admitter and collector, the retired block configs, the interactive task ids `poll_task` answers after a restart, and every billed block request a server confirmed (`block`, read by a later server: [[earlier]]). Design: [[Batch and swarm execution]] §4. Every method is its own transaction (`_Tx`): a failed body rolls back, and so does a COMMIT that raises (a full disk, an I/O error) before the error goes on — the shared connection is never left inside a transaction that holds the WAL write lock (code review 2026-12 #21: one failed commit had wedged the process's ledger until restart and stalled other processes' writes).
 
 ## What it does
 

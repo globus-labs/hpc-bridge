@@ -2165,7 +2165,9 @@ class Ledger:
 
 
 class _Tx:
-    """A transaction on an autocommit connection: BEGIN (IMMEDIATE when asked) … COMMIT, ROLLBACK on error."""
+    """A transaction on an autocommit connection: BEGIN (IMMEDIATE when asked) … COMMIT, ROLLBACK on error — and when
+    the COMMIT itself fails (a full disk, an I/O error), so the connection is never left inside a transaction that
+    holds the write lock."""
 
     def __init__(self, con: sqlite3.Connection, immediate: bool) -> None:
         self._con, self._immediate = con, immediate
@@ -2175,4 +2177,12 @@ class _Tx:
         return self._con
 
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
-        self._con.execute("rollback" if exc_type is not None else "commit")
+        if exc_type is not None:
+            self._con.execute("rollback")
+            return
+        try:
+            self._con.execute("commit")
+        except BaseException:
+            if self._con.in_transaction:
+                self._con.execute("rollback")
+            raise

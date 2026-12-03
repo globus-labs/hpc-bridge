@@ -189,7 +189,7 @@ def test_a_failed_commit_rolls_back_and_the_ledger_goes_on(tmp_path):
     other = Ledger.open(tmp_path / "s")
     other._con.execute("pragma busy_timeout = 200")
     other.event(None, "probe", {"n": 3})                     # and another process's write is not locked out
-    kinds = [r[0] for r in other._con.execute("select data from event where kind = 'probe' order by id")]
+    kinds = [r[0] for r in other._con.execute("select data from event where kind = 'probe' order by seq")]
     assert kinds == ['{"n": 2}', '{"n": 3}']
 
 
