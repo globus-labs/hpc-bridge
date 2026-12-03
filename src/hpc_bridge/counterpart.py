@@ -35,6 +35,7 @@ from collections.abc import Callable
 from typing import Any
 
 HEARTBEAT_S = 30.0        # a pushed heartbeat this often
+SOCK_READ_S = 60.0        # an exchange stream silent this long is dead (the hosted exchange pings every 15 s)
 GRACE_S = 120.0           # between the TERM of a wind-down and the kill
 TAIL_CHARS = 8000         # a command's output is returned cut to its last this many characters
 WORK_MARKER = "HPCB_SWARM_WORK"   # every command runs with it: "<counterpart id>/<session>"
@@ -460,19 +461,34 @@ def parse_args(argv: list[str]) -> dict[str, Any]:
             "lead": a.lead}
 
 
-# ---- the exchange's listen stream, guarded against a cut (both ends use it: here and hpc_bridge.exchange) ------------
+# ---- the exchange's listen stream, guarded against a cut or a stall (both ends: here and hpc_bridge.exchange) -------
+
+def client_timeout() -> Any:
+    """The exchange client's timeout: Academy's own default (no total, 30 s to connect) plus a bound on each read
+    (SOCK_READ_S). Without it a half-open stream — a laptop's sleep, a proxy or NAT dropping its state silently —
+    sends nothing more and raises nothing, and Academy's listen waits forever; the hosted exchange pings every 15 s, so
+    a live stream never trips it, and Academy's other calls answer promptly. Passed to HttpExchangeFactory (public since
+    academy#403; kept when its session is rebuilt after re-authentication). Read at call time: a test lowers it."""
+    import aiohttp
+
+    return aiohttp.ClientTimeout(total=None, sock_connect=30, sock_read=SOCK_READ_S)
+
 
 def guard_listen() -> None:
-    """A STOPGAP for academy-agents/academy#421: drop it once Academy reconnects a cut stream itself.
+    """A STOPGAP for academy-agents/academy#421: drop it once Academy reconnects a cut or stalled stream itself.
 
-    The hosted exchange's listen streams (SSE) get cut mid-body: a reset or an early close, on Aurora direct, on Crux
-    through the ALCF proxy, from a laptop. Academy 1.0.0's `HttpExchangeTransport.listen` lets the cut's
-    `aiohttp.ClientPayloadError` escape (its #449 retries only OPENING the request), so the client's listener dies and
-    a Runtime shuts its agent down: live on Aurora (2026-12-03) the lead counterpart exited after 92 s and its job
-    ended. Guarded, a cut logs one line and Academy's own listen starts again after the stream's reconnect delay
-    (`_retry_time_ms`, the wait its listen already makes when a stream ends cleanly). Only ClientPayloadError: aiohttp
-    raises it for every cut while a body is read; a connection lost before the response (ServerDisconnectedError) is
-    the opening's, which Academy already retries. Anything else still propagates.
+    Two ways the hosted exchange's listen stream (SSE) dies under a live client, and Academy 1.0.0's
+    `HttpExchangeTransport.listen` lets either escape (its #449 retries only OPENING the request), so the client's
+    listener dies and a Runtime shuts its agent down — live on Aurora (2026-12-03) the lead counterpart exited after
+    92 s and its job ended:
+    - a CUT mid-body (a reset or an early close: on Aurora direct, on Crux through the ALCF proxy, from a laptop):
+      `aiohttp.ClientPayloadError`, which aiohttp raises for every cut while a body is read;
+    - a STALL (a half-open stream: open, silent, no error): `aiohttp.ServerTimeoutError` once a read waits past
+      `client_timeout()`'s SOCK_READ_S (with no read bound, Academy's own default, it waited forever).
+    Guarded, either logs one line and Academy's own listen starts again after the stream's reconnect delay
+    (`_retry_time_ms`, the wait its listen already makes when a stream ends cleanly). Only those two aiohttp types (not
+    TimeoutError at large): a connection lost before the response (ServerDisconnectedError) is the opening's, which
+    Academy already retries. Anything else still propagates.
 
     It keeps the listener alive; it cannot bring back what the cut took. When a proxy cuts the stream, the exchange's
     end of the old one can go on taking messages until its listen timeout (60 s), and those are lost: a call then
@@ -498,9 +514,10 @@ def guard_listen() -> None:
                     async for message in stream:
                         yield message
                 return
-            except aiohttp.ClientPayloadError as exc:
-                log.warning("hpc-bridge: the exchange cut the listen stream of %s (%s); listening again "
-                            "(academy#421)", self.mailbox_id, exc)
+            except (aiohttp.ClientPayloadError, aiohttp.ServerTimeoutError) as exc:
+                how = "stalled" if isinstance(exc, aiohttp.ServerTimeoutError) else "was cut"
+                log.warning("hpc-bridge: the exchange's listen stream of %s %s (%s); listening again (academy#421)",
+                            self.mailbox_id, how, exc)
                 await asyncio.sleep(self._retry_time_ms / 1000)
 
     guarded.hpcb_guarded = True   # type: ignore[attr-defined]
@@ -535,7 +552,7 @@ def main(argv: list[str] | None = None) -> int:   # pragma: no cover - runs on t
             os.environ[k] = cfg["proxy"]
             added.add(k)
     JSON = SerializationStrategy.JSON
-    factory = HttpExchangeFactory(cfg["exchange"], additional_headers=headers)
+    factory = HttpExchangeFactory(cfg["exchange"], additional_headers=headers, client_timeout=client_timeout())
     outbox: list[dict[str, Any]] = []
     node = Node(**kw, host=socket.gethostname(), proxy=cfg.get("proxy"), push=outbox.append,
                 heartbeat_s=float(cfg.get("heartbeat_s") or HEARTBEAT_S))

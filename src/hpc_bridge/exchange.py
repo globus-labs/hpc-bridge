@@ -127,12 +127,13 @@ class AcademyExchange:   # pragma: no cover - the live client: exercised by the 
     async def _user(self) -> Any:
         from academy.exchange.cloud.client import HttpExchangeFactory
 
-        from .counterpart import guard_listen
+        from .counterpart import client_timeout, guard_listen
 
-        guard_listen()   # a cut listen stream must not silence this client, nor its collectors (academy#421)
+        guard_listen()   # a cut or stalled listen stream must not silence this client, nor its collectors (#421)
         if self._client is None or self._client_token != self._token:   # a new token: a client that sends it
             old = self._client
-            self._factory = HttpExchangeFactory(self.url, additional_headers=self._headers())
+            self._factory = HttpExchangeFactory(self.url, additional_headers=self._headers(),
+                                                client_timeout=client_timeout())
             self._client = await self._factory.create_user_client(start_listener=True)
             self._client_token = self._token
             if old is not None:     # the old client's listener closed, never left running on the old token

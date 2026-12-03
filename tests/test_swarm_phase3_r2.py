@@ -151,7 +151,7 @@ async def test_a_new_tokens_client_closes_the_old_ones_listener(monkeypatch):
             self.closed = True
 
     class Factory:
-        def __init__(self, url, additional_headers=None) -> None:
+        def __init__(self, url, additional_headers=None, client_timeout=None) -> None:
             self.headers = additional_headers
 
         async def create_user_client(self, start_listener=True):

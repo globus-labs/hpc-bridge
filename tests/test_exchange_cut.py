@@ -11,13 +11,20 @@ they pin (each written failing first, against 8eed39b):
 (1) the guarded listen survives a cut and delivers the next message;
 (2) the counterpart's Runtime (the shipped file's own `main()`, run as the node runs it) keeps running across a cut;
 (3) hpc-bridge's exchange client keeps receiving replies (and its collector events) across a cut.
+And a STALL (round 3b, written failing first against 8267cde): a half-open stream (a laptop's sleep, a proxy or NAT
+dropping its state silently) sends nothing more and raises nothing — Academy's default client timeout has no read
+bound, so its listen waited forever. Both ends now bound a read (`counterpart.SOCK_READ_S`; the hosted exchange pings
+every 15 s), and the guard reconnects on the timeout too:
+(4) the guarded listen survives a stall and delivers the next message;
+(5) the counterpart's Runtime keeps answering across a stall;
+(6) hpc-bridge's exchange client keeps receiving replies across a stall.
 """
 from __future__ import annotations
 
 import asyncio
+import functools
 import json
 import os
-import shutil
 import subprocess
 import sys
 import time
@@ -38,6 +45,7 @@ class CuttingExchange:
 
     def __init__(self) -> None:
         self.open: dict[object, tuple[str, asyncio.Task]] = {}   # a listen stream's transport -> (its mailbox, its handler)
+        self.stalls: set[str] = set()   # mailboxes whose next listen stream pings once, then says nothing more
         self.runner: web.AppRunner | None = None
 
     async def start(self) -> str:
@@ -53,6 +61,14 @@ class CuttingExchange:
             t = request.transport          # kept: a closed request's own `transport` reads None
             self.open[t] = (box, asyncio.current_task())   # type: ignore[assignment]
             try:
+                if box in self.stalls:   # a half-open stream: open, one ping, then silence (no error, no end)
+                    self.stalls.discard(box)
+                    resp = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
+                    resp.enable_chunked_encoding()
+                    await resp.prepare(request)
+                    await resp.write(b": ping\n\n")
+                    await asyncio.sleep(3600)
+                    return resp
                 return await handler(request)
             finally:
                 self.open.pop(t, None)
@@ -91,6 +107,16 @@ async def _until(pred, s: float = 20.0, what: str = "it never came to pass") -> 
     while not pred():
         assert time.monotonic() < end, what
         await asyncio.sleep(0.05)
+
+
+@pytest.fixture
+def fast_pings(monkeypatch):
+    """The exchange pings its live streams every 0.2 s (the hosted one: every 15 s), so a read bound lowered to 1 s
+    for a test trips only on a stalled stream, as the real 60 s does."""
+    from academy.exchange.cloud import app
+    from aiohttp_sse import sse_response
+
+    monkeypatch.setattr(app, "sse_response", functools.partial(sse_response, ping_interval=0.2))
 
 
 @pytest.fixture
@@ -146,14 +172,18 @@ async def test_the_guarded_listen_survives_a_cut_and_delivers_the_next_message(u
 
 # ---- (2) the counterpart's Runtime, as the node runs it ---------------------------------------------------------------
 
-def _counterpart_home(tmp_path: Path, url: str) -> tuple[Path, Path]:
-    """The facility home as lay_down leaves it (the shipped counterpart.py alone, counterpart.json), and a job dir."""
+def _counterpart_home(tmp_path: Path, url: str, *, sock_read_s: float | None = None) -> tuple[Path, Path]:
+    """The facility home as lay_down leaves it (the shipped counterpart.py alone, counterpart.json), and a job dir.
+    `sock_read_s`: the shipped file's read bound, lowered in this copy (its process is not this one)."""
     from hpc_bridge import counterpart
 
     home = tmp_path / "home"
     d = home / ".hpc-bridge" / "counterpart"
     d.mkdir(parents=True)
-    shutil.copy(counterpart.__file__, d / "counterpart.py")
+    text = Path(counterpart.__file__).read_text()
+    if sock_read_s is not None:
+        text = text.replace("SOCK_READ_S = 60.0", f"SOCK_READ_S = {sock_read_s}")
+    (d / "counterpart.py").write_text(text)
     (d / "counterpart.json").write_text(json.dumps({"exchange": url, "heartbeat_s": 30}))
     job = tmp_path / "job"
     job.mkdir()
@@ -250,5 +280,132 @@ async def test_hpc_bridges_exchange_client_keeps_receiving_replies_across_a_cut(
         await asyncio.gather(node, *hb._runtimes, return_exceptions=True)
         for c in (hb._client, other):
             if c is not None:   # a client whose listener died re-raises its error here: the test said what failed
+                await asyncio.gather(c.close(), return_exceptions=True)
+        await ex.stop()
+
+
+# ---- (4)-(6) a stalled stream: open, silent, no error -----------------------------------------------------------------
+
+async def _stall_and_wait(ex: CuttingExchange, box: str) -> None:
+    """Its next listen stream stalls: cut the current one, and wait until the client is on the stalled one."""
+    ex.stalls.add(box)
+    await _cut_and_wait(ex, box)
+    await _until(lambda: box not in ex.stalls and ex.streams(box) == 1, what="the client never reopened its stream")
+
+
+async def test_the_guarded_listen_survives_a_stalled_stream_and_delivers_the_next_message(unguarded, fast_pings):
+    import aiohttp
+    from academy.exchange.cloud.client import HttpExchangeTransport, _HttpConnectionInfo
+    from academy.message import Message, PingRequest
+
+    from hpc_bridge import counterpart
+
+    counterpart.guard_listen()
+    ex = CuttingExchange()
+    url = await ex.start()
+    bound = aiohttp.ClientTimeout(total=None, sock_connect=30, sock_read=1.0)     # the real one's 60 s, lowered
+    me = await HttpExchangeTransport.new(connection_info=_HttpConnectionInfo(url=url, additional_headers={},
+                                                                             client_timeout=bound), auth_method=None)
+    other = await HttpExchangeTransport.new(connection_info=_HttpConnectionInfo(url=url, additional_headers={}),
+                                            auth_method=None)
+    got: list = []
+
+    async def listen() -> None:
+        async for m in me.listen():
+            got.append(m)
+
+    task = asyncio.ensure_future(listen())
+    try:
+        await other.send(Message.create(other.mailbox_id, me.mailbox_id, PingRequest()))
+        await _until(lambda: len(got) == 1 or task.done(), what="the first message never came")
+        await _stall_and_wait(ex, str(me.mailbox_id.uid))
+        await other.send(Message.create(other.mailbox_id, me.mailbox_id, PingRequest()))
+        await _until(lambda: len(got) == 2 or task.done(), s=10, what="the message after the stall never came")
+        assert not task.done(), task.exception()
+        assert len(got) == 2
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        await asyncio.gather(me.close(), other.close(), return_exceptions=True)
+        await ex.stop()
+
+
+async def test_the_counterparts_runtime_keeps_answering_across_a_stalled_stream(tmp_path, unguarded, fast_pings):
+    from academy.exchange.cloud.client import HttpExchangeFactory
+    from academy.handle import Handle
+    from academy.identifier import AgentId
+    from academy.serialize import SerializationStrategy
+
+    ex = CuttingExchange()
+    url = await ex.start()
+    home, job = _counterpart_home(tmp_path, url, sock_read_s=1.0)
+    argv = [sys.executable, "-I", str(home / ".hpc-bridge" / "counterpart" / "counterpart.py"),
+            "--swarm", "swm-0123456789ab", "--job", "job-stall", "--node", "0", "--dir", str(job),
+            "--dead-man-s", "600", "--deadline", str(int(time.time()) + 600), "--mailbox", str(uuid.uuid4()),
+            "--native", "9156633", "--lead"]
+    log = (tmp_path / "counterpart.log").open("w")
+    proc = subprocess.Popen(argv, env={"HOME": str(home), "PATH": os.environ.get("PATH", "/usr/bin:/bin")},
+                            stdout=log, stderr=subprocess.STDOUT, cwd=str(job))
+    uc = None
+    try:
+        rec = job / "counterparts" / "node0.json"
+        await _until(lambda: rec.exists() or proc.poll() is not None, s=60, what="the counterpart never started")
+        assert proc.poll() is None, (tmp_path / "counterpart.log").read_text()[-2000:]
+        cp = json.loads(rec.read_text())["counterpart"]
+        uc = await HttpExchangeFactory(url).create_user_client(start_listener=True)
+        h = Handle(AgentId(uid=uuid.UUID(cp), name=None, role="agent"), exchange=uc,
+                   request_serializer=SerializationStrategy.JSON)
+        assert (await asyncio.wait_for(h.action("call", "status", {}), 20))["node"] == 0
+        await _stall_and_wait(ex, cp)                                           # its stream: open and silent
+        again = await asyncio.wait_for(h.action("call", "status", {}), 10)
+        assert again["node"] == 0 and proc.poll() is None, again
+        await asyncio.wait_for(h.action("call", "end", {}), 20)
+        await _until(lambda: proc.poll() is not None, s=30, what="the counterpart did not exit at end()")
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+        proc.wait(timeout=10)
+        log.close()
+        if uc is not None:
+            await asyncio.gather(uc.close(), return_exceptions=True)
+        await ex.stop()
+
+
+async def test_hpc_bridges_exchange_client_keeps_receiving_replies_across_a_stalled_stream(unguarded, fast_pings,
+                                                                                        monkeypatch):
+    from academy.agent import Agent, action
+    from academy.exchange.cloud.client import HttpExchangeFactory
+    from academy.runtime import Runtime, RuntimeConfig
+    from academy.serialize import SerializationStrategy
+
+    from hpc_bridge import counterpart
+    from hpc_bridge.exchange import AcademyExchange
+
+    monkeypatch.setattr(counterpart, "SOCK_READ_S", 1.0, raising=False)         # the real 60 s, lowered
+    JSON = SerializationStrategy.JSON
+
+    class Node(Agent):
+        @action
+        async def call(self, name: str, args: dict) -> dict:
+            return {"answered": name}
+
+    ex = CuttingExchange()
+    url = await ex.start()
+    factory = HttpExchangeFactory(url)
+    other = await factory.create_user_client(start_listener=False)
+    reg = await other.register_agent(Node)
+    node = asyncio.ensure_future(Runtime(Node(), exchange_factory=factory, registration=reg, config=RuntimeConfig(
+        allowed_deserializers={JSON}, default_serializer=JSON)).run_until_complete())
+    hb = AcademyExchange(url, None)
+    try:
+        assert await hb.call(str(reg.agent_id.uid), "status", {}, timeout=20) == {"answered": "status"}
+        await _stall_and_wait(ex, str(hb._client.client_id.uid))               # hpc-bridge's own stream
+        assert await hb.call(str(reg.agent_id.uid), "status", {}, timeout=10) == {"answered": "status"}
+    finally:
+        for t in (node, *hb._runtimes):
+            t.cancel()
+        await asyncio.gather(node, *hb._runtimes, return_exceptions=True)
+        for c in (hb._client, other):
+            if c is not None:
                 await asyncio.gather(c.close(), return_exceptions=True)
         await ex.stop()
