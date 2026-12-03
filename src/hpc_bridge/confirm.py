@@ -241,7 +241,7 @@ def close(swarm_id: str, *, state_dir: str | Path | None = None, say: Callable[[
     confirmations' tokens deleted, every server's roles for it lift, and its job — if it has one — is ended the way
     every close path ends it (swarm_nodes.begin_end/after_end): `qdel <its id>` over its endpoint's login shape,
     printed. When that cannot run (the endpoint offline), the swarm stays `closing` and the command prints the qdel for
-    the user to run, and the dead-man bound. True once it is closed or its qdel ran."""
+    the user to run, and the dead-man bound. True once it is closed or its qdel was sent (the listing came back)."""
     from . import swarm_nodes
 
     led = Ledger.open(state_dir)
@@ -264,15 +264,21 @@ def close(swarm_id: str, *, state_dir: str | Path | None = None, say: Callable[[
             return False
         word = "qdel" if json.loads(row["terms"]).get("scheduler") == "pbs" else "scancel"
         dead_man = int(json.loads(row["terms"]).get("dead_man_minutes") or 60)
+        yourself = (f"End its job yourself on the facility: {word} {native}. Otherwise hpc-bridge sends it on its next "
+                    f"look, or its counterparts end it within {dead_man} minutes (its dead-man time) of hpc-bridge's "
+                    "last renewal, and its walltime at the latest.")
         try:
             out = (run_login or _login_runner_for(row))(cmd)
         except Exception as exc:  # noqa: BLE001 - the user is told what to run instead
             say(f"Swarm {swarm_id} is closing, but its endpoint could not be reached ({type(exc).__name__}: {exc}). "
-                f"End its job yourself on the facility: {word} {native}. Otherwise its counterparts end it within "
-                f"{dead_man} minutes (its dead-man time) of hpc-bridge's last renewal, and its walltime at the latest.")
+                + yourself)
             return False
         gone = swarm_nodes.after_end(led, swarm_id, out, sent=sent)
-        say(f"Ran `{word} {native}` for swarm {swarm_id}: "
+        if gone is None:      # no listing came back: no evidence the qdel ran
+            say(f"Swarm {swarm_id} is closing, but `{word} {native}` could not be sent yet: its endpoint's login "
+                "shape gave no answer. " + yourself)
+            return False
+        say((f"Sent `{word} {native}` for swarm {swarm_id}: " if sent else f"Swarm {swarm_id}: ")
             + ("the scheduler lists its job no more; the swarm is closed." if gone else
                "the scheduler still lists its job (ending); the swarm is closing until it is gone."))
         return True

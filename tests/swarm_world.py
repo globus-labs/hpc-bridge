@@ -82,6 +82,7 @@ class LoginRunner(_FakeRunner):
         super().__init__(EID, _Res(0, "", ""))
         self.world = world
         self.functions: list[tuple[str, tuple, dict]] = []
+        self.sent: list[tuple[Any, tuple]] = []   # each function task's function object and arguments, as sent
 
     def env(self) -> dict[str, str]:
         w = self.world
@@ -106,6 +107,7 @@ class LoginRunner(_FakeRunner):
 
     def submit_function(self, fn, *args, **kwargs):
         self.functions.append((getattr(fn, "__name__", str(fn)), args, kwargs))
+        self.sent.append((fn, args))
         home = str(self.world.home)
         old = os.environ.get("HOME")
         os.environ["HOME"] = home
@@ -148,13 +150,15 @@ exit 0
 
 _SSH = r"""#!/bin/sh
 # a stub ssh: `ssh [-n] [-o opt]… <host> <command…>` runs the command "on" that host as ssh does: in a login's
-# environment (env -i: none of the job's variables), in the home directory, reading stdin to the end unless given -n,
-# and returning only once the remote stdout and stderr close (so a counterpart left on them holds the job script)
+# environment (env -i: none of the job's variables), in the home directory, under the user's login shell
+# ($HPCB_TEST_LOGIN_SHELL: sh unless a test says csh), reading stdin to the end unless given -n, and returning only once
+# the remote stdout and stderr close (so a counterpart left on them holds the job script)
 printf '%s\n' "ssh $*" >> "$HOME/launch.calls"
 case " $* " in *" -n "*) ;; *) cat > /dev/null;; esac
 while [ $# -gt 0 ]; do case "$1" in -o) shift 2;; -*) shift;; *) break;; esac; done
 h="$1"; shift
-cd "$HOME" && env -i HOME="$HOME" USER="${USER:-u}" PATH=/usr/bin:/bin HPCB_TEST_HOST="$h" sh -c "$*" 2>&1 | cat
+cd "$HOME" && env -i HOME="$HOME" USER="${USER:-u}" PATH=/usr/bin:/bin HPCB_TEST_HOST="$h" \
+  "${HPCB_TEST_LOGIN_SHELL:-sh}" -c "$*" 2>&1 | cat
 """
 
 _SRUN = r"""#!/bin/sh
@@ -192,7 +196,11 @@ class FakeExchange:
     `rotate()`); `call(counterpart, action, args, timeout=…)` (bounded: a counterpart in `dead`, or none, answers
     nothing — the call waits out `timeout` and raises TimeoutError; one in `lose_answer` runs the call, then the same);
     `drain(mailbox)` (that mailbox's events since its last drain). `calls` records every call, `events` every event
-    delivered (a log: draining does not empty it)."""
+    delivered (a log: draining does not empty it).
+
+    A server holds a `view()` of it, as a process holds its own exchange client: a mailbox lives in the process that
+    made it (the real collector is an agent run in that process), so only that view drains it — another server, a
+    later one after a restart included, never sees those events."""
 
     url = "https://exchange.example.invalid/v1"
 
@@ -248,6 +256,10 @@ class FakeExchange:
         self.boxes[mailbox] = []
         return out
 
+    def view(self) -> _ProcessClient:
+        """One server process's client of this exchange (its own mailboxes)."""
+        return _ProcessClient(self)
+
     def by_node(self, i: int) -> Any:
         return next(n for n in self.nodes.values() if n.node == i)
 
@@ -284,6 +296,8 @@ class FakeExchange:
         started = w.home / "counterparts.started"
         before = len(started.read_text().splitlines()) if started.exists() else 0
         env = {**w.login.env(), "PBS_JOBID": f"{jid}.pbsserver", "PBS_NODEFILE": str(nodefile)}
+        if getattr(w, "login_shell", None):
+            env["HPCB_TEST_LOGIN_SHELL"] = w.login_shell
         script = Path(job["script_path"])
         subprocess.run([BASH, str(script)], cwd=str(script.parent), env=env, capture_output=True, text=True,
                        timeout=START_TIMEOUT_S)
@@ -312,6 +326,30 @@ class FakeExchange:
             node.announce()
         self._reap()
         return made
+
+
+class _ProcessClient:
+    """A server process's client of the FakeExchange: the calls and the token are the exchange's; the mailboxes it
+    made are its own (only it drains them)."""
+
+    def __init__(self, hub: FakeExchange) -> None:
+        self.hub = hub
+        self.url = hub.url
+        self.mine: set[str] = set()
+
+    def new_mailbox(self) -> str:
+        box = self.hub.new_mailbox()
+        self.mine.add(box)
+        return box
+
+    def token(self) -> str:
+        return self.hub.token()
+
+    async def call(self, counterpart: str, action: str, args: dict, *, timeout: float = 10.0) -> dict:
+        return await self.hub.call(counterpart, action, args, timeout=timeout)
+
+    async def drain(self, mailbox: str) -> list[dict]:
+        return await self.hub.drain(mailbox) if mailbox in self.mine else []
 
 
 def swarm_job(w: SimpleNamespace) -> dict:
@@ -361,7 +399,7 @@ def pbs_world(tmp: Path, *, partitions: tuple[PartitionShape, ...] = (CAPACITY, 
 
     app.runner_factory = factory
     w.exchange = exchange or FakeExchange(clock)
-    app.exchange = w.exchange
+    app.exchange = w.exchange.view()      # this server process's own client (its own mailboxes)
     return w
 
 

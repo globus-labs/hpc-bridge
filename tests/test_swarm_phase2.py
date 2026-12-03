@@ -214,7 +214,7 @@ def _world(tmp_path):
     uv = w.sched.bin / "uv"
     uv.write_text(_UV.replace("$LINGER_S", str(LINGER_S)))
     uv.chmod(0o755)
-    w.login.functions = []
+    w.login.functions, w.login.sent = [], []
     w.login.submit_function = types.MethodType(LoginRunner.submit_function, w.login)
     w.app.exchange = FakeExchange(FakeClock())
     return w
@@ -495,7 +495,7 @@ async def test_the_terms_are_the_scheduler_request_a_user_would_write(tmp_path, 
 
 
 @pytest.mark.parametrize("over,word", [
-    ({"deadline_hours": 169}, "168"),
+    ({"deadline_hours": 48}, "47"),             # stage B r1: at most 47 h (the exchange token minted at the submit)
     ({"walltime": "30:00:00", "deadline_hours": 24}, "walltime"),
     ({"walltime": "2h"}, "HH:MM:SS"),
     ({"walltime": None}, "walltime"),

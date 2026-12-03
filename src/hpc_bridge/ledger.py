@@ -35,7 +35,9 @@ from typing import Any
 from .state import _state_dir
 
 SCHEMA_VERSION = 1
-SWARM_MAX_HOURS = 168.0   # the longest a swarm may run (Aurora `capacity`'s walltime; hpc_bridge.swarm)
+# the longest a swarm may run (hpc_bridge.swarm): inside the 48 h life of the exchange token minted at its submit (A7;
+# no rotation — stage B round 1). Aurora `capacity` takes 168 h; a swarm takes 47 at most, for now.
+SWARM_MAX_HOURS = 47.0
 LEASE_STALE_S = float(os.environ.get("HPC_BRIDGE_LEASE_STALE_S", "") or 30.0)
 BUSY_TIMEOUT_MS = 10_000
 # How long a batch's last refused ask for a slot (`batch.want_at`) makes it a contender for the block's shared window:
@@ -696,9 +698,12 @@ _ADDED_COLUMNS = {"batch": [("owner_start", "text"), ("want_at", "real"),
                   # swarm phase 3: its job ('submitting' while a process holds the submit), envelope, own collector
                   # mailbox, the owner's heartbeat, the coordinator's last call, an end the next look owes it, a stop
                   # asked for (drain|abort, and when), when the token file was last written, the job's start (stime)
+                  # (stage B r1) when the qdel was sent with evidence it ran (the listing came back after it), and when
+                  # a drain's TERM went out
                   "swarm": [("job_id", "text"), ("envelope_id", "text"), ("mailbox", "text"), ("heartbeat", "real"),
                             ("coordinator_call", "real"), ("end_due", "integer default 0"), ("stop_mode", "text"),
-                            ("stop_at", "real"), ("token_at", "real"), ("started_at", "real")],
+                            ("stop_at", "real"), ("token_at", "real"), ("started_at", "real"),
+                            ("qdel_sent_at", "real"), ("term_sent_at", "real")],
                   # the asking server's pid namespace (Linux: /proc/self/ns/pid) — a pid of another namespace sharing
                   # the state dir is never read here as gone (the restart block review's liveness nit) — and its
                   # machine's stable identity (review round 2: never the hostname, which a laptop's network changes)
@@ -1794,14 +1799,20 @@ class Ledger:
     # identity it was asked under. It is open only on a `swarm_confirm` row whose Globus-signed id_token the server
     # verifies (hpc_bridge.swarm), and it ends at the verified token's iat plus the terms' deadline_hours: no column
     # holds the deadline. The token is kept for the swarm's life and deleted when it closes.
-    def _close_swarm(self, c: sqlite3.Connection, swarm_id: str, reason: str, at: float) -> None:
+    def _close_swarm(self, c: sqlite3.Connection, swarm_id: str, reason: str, at: float,
+                     drain_at: float | None = None) -> None:
         """Close a swarm — or, while a job of it may still bill (its job id, or a submit in flight), mark it `closing`
         with its end owed (`end_due`): swarm_nodes.end_job ends the job and closes it once the scheduler lists the job
-        no more. Either way its tokens are deleted and its handles retired."""
+        no more. `drain_at` (its deadline, D15): a drain from then is owed instead — TERM, the grace, then the job
+        ends (swarm_nodes.end_due). Either way its tokens are deleted and its handles retired."""
         r = c.execute("select job_id, state from swarm where id = ?", (swarm_id,)).fetchone()
         if r is None or r["state"] == "closed":
             return
-        if r["job_id"] and r["state"] != "closing":
+        if r["job_id"] and r["state"] != "closing" and drain_at is not None and r["job_id"] != "submitting":
+            c.execute("update swarm set state = 'closing', close_reason = coalesce(close_reason, ?), end_due = 0, "
+                      "stop_mode = 'drain', stop_at = ?, term_sent_at = null where id = ?",
+                      (reason, drain_at, swarm_id))
+        elif r["job_id"] and r["state"] != "closing":
             c.execute("update swarm set state = 'closing', close_reason = coalesce(close_reason, ?), end_due = 1 "
                       "where id = ?", (reason, swarm_id))
         elif not r["job_id"]:
@@ -1821,8 +1832,10 @@ class Ledger:
             hours = min(float(json.loads(r["terms"]).get("deadline_hours") or 0.0), SWARM_MAX_HOURS)
             signed = c.execute("select max(iat) from swarm_confirm where swarm_id = ? and id_token is not null",
                                (r["id"],)).fetchone()[0]
-            if signed is None or float(signed) + hours * 3600.0 <= at:
+            if signed is None:
                 self._close_swarm(c, r["id"], "its deadline passed", at)
+            elif float(signed) + hours * 3600.0 <= at:      # D15: a drain from its deadline, never a qdel at once
+                self._close_swarm(c, r["id"], "its deadline passed", at, drain_at=float(signed) + hours * 3600.0)
 
     def ask_swarm(self, swarm_id: str, *, facility: str | None, endpoint_id: str | None, root_id: str | None,
                   coordinator: str, identity: str, terms: dict[str, Any], digest: str, owner: Owner,
@@ -1885,13 +1898,14 @@ class Ledger:
                           (at, swarm_id, "swarm.open", json.dumps({})))
             return dict(c.execute("select * from swarm where id = ?", (swarm_id,)).fetchone())
 
-    def close_swarm(self, swarm_id: str, *, reason: str, now: float | None = None) -> dict[str, Any] | None:
+    def close_swarm(self, swarm_id: str, *, reason: str, now: float | None = None,
+                    drain_at: float | None = None) -> dict[str, Any] | None:
         """End a swarm (its coordinator's cancel, the user's `hpc-bridge close`, its deadline, a confirmation that no
         longer verifies) and delete its confirmations' tokens, in one BEGIN IMMEDIATE transaction. A closed swarm stays
-        closed."""
+        closed. `drain_at`: drain it from then (its deadline) rather than end its job at once."""
         at = time.time() if now is None else now
         with self._tx(immediate=True) as c:
-            self._close_swarm(c, swarm_id, reason, at)
+            self._close_swarm(c, swarm_id, reason, at, drain_at=drain_at)
             r = c.execute("select * from swarm where id = ?", (swarm_id,)).fetchone()
         return None if r is None else dict(r)
 

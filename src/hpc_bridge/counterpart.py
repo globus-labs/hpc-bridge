@@ -9,16 +9,26 @@ deadline passes), it sends its commands TERM, waits a grace, kills them and stop
 
 This file is shipped as it is to the facility and run with its own venv's Python: the standard library only at
 import, Academy (the exchange client) only in `main()`. `Node` is the whole of its behaviour and is what the tests
-drive; `main()` only wires it to the exchange (JSON only: a pickled call is refused before it is read).
+drive; `main()` only wires it to the exchange (JSON only: a pickled call is refused before it is read). Each call runs
+off the event loop (`serve`), so a long poll never holds up a renewal or a heartbeat.
+
+Commands run under bash, as run_shell's do. On a node the job reached over ssh (a login's environment), a command
+still sees the job's own scheduler variables ($PBS_JOBID, $PBS_NODEFILE; Slurm's), from the job's `job.env`, so the
+agent's own mpiexec works from any node. At start each counterpart writes its id into the job's directory
+(`counterparts/node<i>.json`): an owner that never got its `started` event (a restart) reads it over the login shape.
 """
 from __future__ import annotations
 
 import argparse
+import asyncio
 import json
 import os
+import re
+import shutil
 import signal
 import stat
 import subprocess
+import threading
 import time
 import uuid
 from collections.abc import Callable
@@ -28,10 +38,15 @@ HEARTBEAT_S = 30.0        # a pushed heartbeat this often
 GRACE_S = 120.0           # between the TERM of a wind-down and the kill
 TAIL_CHARS = 8000         # a command's output is returned cut to its last this many characters
 WORK_MARKER = "HPCB_SWARM_WORK"   # every command runs with it: "<counterpart id>/<session>"
+SESSION = re.compile(r"^[A-Za-z0-9_-]{1,64}$")   # a session id: a plain name (run_shell's own rule)
 _OWN_VARS = ("HPCB_COUNTERPART_",)   # the counterpart's own settings: never a command's
 _SIGNALS = {"TERM": signal.SIGTERM, "INT": signal.SIGINT, "USR1": signal.SIGUSR1, "USR2": signal.SIGUSR2,
             "HUP": signal.SIGHUP, "CONT": signal.SIGCONT, "KILL": signal.SIGKILL}
-_SKIP_ENV = ("PWD", "OLDPWD", "SHLVL", "_")
+# never kept in a session's env file: the shell's own, and the marker (set afresh for each command)
+_SKIP_ENV = "PWD|OLDPWD|SHLVL|_|SHELLOPTS|BASHOPTS|BASH_*|" + WORK_MARKER
+# the job's own scheduler variables (job.env, written by the job script): the only names read from that file
+JOB_VARS = ("PBS_JOBID", "PBS_NODEFILE", "SLURM_JOB_ID", "SLURM_JOBID", "SLURM_JOB_NODELIST", "SLURM_NODELIST",
+            "SLURM_JOB_NUM_NODES", "SLURM_NNODES")
 
 
 class _Command:
@@ -39,6 +54,7 @@ class _Command:
         self.ticket, self.session, self.request, self.proc, self.out = ticket, session, request, proc, out
         self.killed = False
         self.reported = False
+        self.gone = False      # its process group was seen gone: never probed or signalled again (a pid is reused)
 
 
 class Node:
@@ -68,6 +84,7 @@ class Node:
         self.commands: dict[str, _Command] = {}
         self.requests: dict[str, str] = {}
         self.n = 0
+        self._lock = threading.RLock()   # calls run in threads (serve), the timer too: one at a time on the state
 
     # ---- events -----------------------------------------------------------------------------------------------
     def _event(self, kind: str, **kw: Any) -> None:
@@ -81,9 +98,25 @@ class Node:
                 pass
 
     def announce(self) -> None:
+        self._record()
         self._event("started", lead=self.lead, native=self.native, mailbox=self.mailbox)
         if self.started_late:
-            self._stop("deadline")
+            with self._lock:
+                self._stop("deadline")
+
+    def _record(self) -> None:
+        """This counterpart's id in the job's directory (counterparts/node<i>.json), for an owner that missed the
+        `started` event."""
+        try:
+            d = os.path.join(self.dir, "counterparts")
+            os.makedirs(d, exist_ok=True)
+            path = os.path.join(d, f"node{self.node}.json")
+            with open(path + ".new", "w") as fh:
+                fh.write(json.dumps({"node": self.node, "host": self.host, "counterpart": self.id,
+                                     "lead": self.lead}) + "\n")
+            os.replace(path + ".new", path)
+        except OSError:
+            pass
 
     # ---- the session shell --------------------------------------------------------------------------------------
     def _session_dir(self, session: str) -> str:
@@ -91,9 +124,23 @@ class Node:
         os.makedirs(d, exist_ok=True)
         return d
 
+    def _job_vars(self) -> dict[str, str]:
+        """The job's own scheduler variables, from the job script's job.env (only the names in JOB_VARS)."""
+        got: dict[str, str] = {}
+        try:
+            with open(os.path.join(self.dir, "job.env")) as fh:
+                for line in fh:
+                    k, eq, v = line.rstrip("\n").partition("=")
+                    if eq and k in JOB_VARS and v:
+                        got[k] = v
+        except OSError:
+            pass
+        return got
+
     def _env(self, session: str) -> dict[str, str]:
         env = {k: v for k, v in os.environ.items()
                if not k.startswith(_OWN_VARS) and k not in self.own_env_keys}
+        env.update(self._job_vars())
         env[WORK_MARKER] = f"{self.id}/{session}"
         return env
 
@@ -107,18 +154,22 @@ class Node:
         with open(cmd_file, "w") as fh:
             fh.write(command + "\n")
         out = os.path.join(sd, f"{ticket}.out")
-        skip = "|".join(_SKIP_ENV)
+        # under bash, as run_shell's commands; the session's env kept one `export NAME=<%q>` line per variable (a
+        # multi-line value stays one line), in a known shell state whatever the command left (IFS, set -eu)
         wrapper = (
             f'cd "$(cat {_q(sd)}/cwd 2>/dev/null || echo {_q(self.dir)})" 2>/dev/null || cd {_q(self.dir)}; '
             f'[ -f {_q(sd)}/env ] && . {_q(sd)}/env; '
             f'. {_q(cmd_file)}; __hpcb_rc=$?; '
+            "set +eu; IFS=$' \\t\\n'; "
             f'pwd > {_q(sd)}/cwd.new && mv {_q(sd)}/cwd.new {_q(sd)}/cwd; '
-            f"export -p | grep -v -E '^(export|declare -x) ({skip})=' > {_q(sd)}/env.new && "
+            f'for __hpcb_n in $(compgen -A export); do case "$__hpcb_n" in {_SKIP_ENV}) continue;; esac; '
+            f'printf "export %s=%q\\n" "$__hpcb_n" "${{!__hpcb_n}}"; done > {_q(sd)}/env.new && '
             f'mv {_q(sd)}/env.new {_q(sd)}/env; '
             'exit $__hpcb_rc')
         with open(out, "wb") as fh:
-            proc = subprocess.Popen(["/bin/sh", "-c", wrapper], stdin=subprocess.DEVNULL, stdout=fh,
-                                    stderr=subprocess.STDOUT, env=self._env(session), start_new_session=True)
+            proc = subprocess.Popen([shutil.which("bash") or "/bin/bash", "-c", wrapper], stdin=subprocess.DEVNULL,
+                                    stdout=fh, stderr=subprocess.STDOUT, env=self._env(session),
+                                    start_new_session=True)
         self.commands[ticket] = _Command(ticket, session, request, proc, out)
         if request:
             self.requests[request] = ticket
@@ -136,30 +187,36 @@ class Node:
         return data.decode("utf-8", "replace"), size > TAIL_CHARS
 
     def _poll(self, ticket: str, wait_s: float) -> dict[str, Any]:
-        c = self.commands.get(str(ticket))
+        """A command's state, waiting up to `wait_s` for its exit — the wait OUTSIDE the lock, so a renewal or the
+        timer is never held up by it."""
+        with self._lock:
+            c = self.commands.get(str(ticket))
         if c is None:
             return {"refused": f"no command {ticket!r} on this node"}
         try:
             c.proc.wait(timeout=max(0.0, min(float(wait_s or 0), 60.0)))
         except subprocess.TimeoutExpired:
             pass
-        rc = c.proc.poll()
-        tail, cut = self._tail(c)
-        state = "running" if rc is None else ("killed" if c.killed else "exited")
+        with self._lock:
+            rc = c.proc.poll()
+            tail, cut = self._tail(c)
+            state = "running" if rc is None else ("killed" if c.killed else "exited")
         return {"ticket": c.ticket, "session": c.session, "request": c.request, "state": state, "rc": rc,
                 "tail": tail, "truncated": cut}
 
     # ---- the node's work: its commands' process groups, and what they detached (Linux: by the marker) ------------
     def _groups(self, session: str | None = None) -> list[_Command]:
-        """The commands (of `session`, or every one) whose process group still has a process."""
+        """The commands (of `session`, or every one) whose process group still has a process. A group once seen gone
+        is never probed again: its pid may since be another process's."""
         live = []
         for c in self.commands.values():
-            if session is not None and c.session != session:
+            if c.gone or (session is not None and c.session != session):
                 continue
             c.proc.poll()
             try:
                 os.killpg(c.proc.pid, 0)
             except (ProcessLookupError, PermissionError):
+                c.gone = True
                 continue
             live.append(c)
         return live
@@ -187,14 +244,6 @@ class Node:
             if any((e == exact) if exact is not None else e.startswith(prefix) for e in env) and pgid not in groups:
                 found.append(pid)
         return found
-
-    @staticmethod
-    def _group_alive(pgid: int) -> bool:
-        try:
-            os.killpg(pgid, 0)
-        except (ProcessLookupError, PermissionError):
-            return False
-        return True
 
     def _signal(self, sig: int, session: str | None = None) -> int:
         n = 0
@@ -257,6 +306,10 @@ class Node:
             self._event("ending", reason=why)
 
     def tick(self, now: float | None = None) -> None:
+        with self._lock:
+            self._tick(now)
+
+    def _tick(self, now: float | None) -> None:
         if self.stopped:
             return
         t = self.clock() if now is None else now
@@ -296,9 +349,22 @@ class Node:
         if not isinstance(args, dict):
             return {"refused": "arguments must be a JSON object"}
         try:
-            return self._act(str(action), args)
+            if action == "poll":       # waits outside the lock (_poll)
+                return self._poll(str(args.get("ticket")), float(args.get("wait_s") or 0))
+            with self._lock:
+                return self._act(str(action), args)
         except (TypeError, ValueError, KeyError) as exc:
             return {"refused": f"{type(exc).__name__}: {exc}"[:300]}
+
+    @staticmethod
+    def _session_of(a: dict[str, Any]) -> str | None:
+        """The call's session: None when it names none; ValueError when it is not a plain name (never a path)."""
+        s = a.get("session")
+        if s is None or s == "":
+            return None
+        if not isinstance(s, str) or not SESSION.match(s):
+            raise ValueError(f"session {s!r} is not a plain name (letters, digits, - and _; at most 64)")
+        return s
 
     def _act(self, action: str, a: dict[str, Any]) -> dict[str, Any]:
         if action == "status":
@@ -311,22 +377,18 @@ class Node:
         if action == "run":
             if self.stopped or self.winding is not None:
                 return {"refused": "this counterpart is stopping: no new command"}
-            session, command = a.get("session"), a.get("command")
-            if not isinstance(session, str) or not session or not isinstance(command, str) or not command.strip():
+            session, command = self._session_of(a), a.get("command")
+            if session is None or not isinstance(command, str) or not command.strip():
                 return {"refused": "run needs a session and a command"}
             request = a.get("request")
             return self._run(session, command, str(request) if request else None)
-        if action == "poll":
-            return self._poll(str(a.get("ticket")), float(a.get("wait_s") or 0))
         if action == "signal":
             sig = _SIGNALS.get(str(a.get("sig") or "TERM").upper().removeprefix("SIG"))
             if sig is None:
                 return {"refused": f"signal {a.get('sig')!r} is not one of {sorted(_SIGNALS)}"}
-            session = a.get("session")
-            return {"signalled": self._signal(sig, str(session) if session else None)}
+            return {"signalled": self._signal(sig, self._session_of(a))}
         if action == "reset":
-            session = a.get("session")
-            return self._reset(str(session) if session else None)
+            return self._reset(self._session_of(a))
         if action == "end":
             if not self.lead:
                 return {"refused": "only the lead counterpart (node 0) ends the job"}
@@ -337,6 +399,12 @@ class Node:
 
 def _q(s: str) -> str:
     return "'" + s.replace("'", "'\\''") + "'"
+
+
+async def serve(node: Node, action: Any, args: Any) -> dict[str, Any]:
+    """One call the exchange delivered, run in a thread off the event loop: a poll that waits 20 s never holds up a
+    renewal, a heartbeat or an event (the node's state is under its lock)."""
+    return await asyncio.to_thread(node.act, action, args)
 
 
 # ---- the credential (A7): a private file, never an environment variable or an argument -----------------------------
@@ -353,9 +421,12 @@ def read_credential(path: str) -> str | None:
         return fh.read().strip() or None
 
 
-def write_secret(rel: str, text: str) -> dict[str, Any]:
+def write_secret(rel: str, text: str) -> dict[str, str]:
     """Write `text` to ~/`rel`: its directory 0700, the file 0600 (sent to the login node as a function task, so the
-    text is in no shell's command line). Returns where, never the text."""
+    text is in no shell's command line). Returns where, never the text. Self-contained — its import inside — because
+    it is sent BY VALUE (hpc_bridge.runner.by_value): the endpoint has no hpc_bridge to import it from."""
+    import os
+
     path = os.path.join(os.path.expanduser("~"), rel)
     d = os.path.dirname(path)
     os.makedirs(d, mode=0o700, exist_ok=True)
@@ -395,7 +466,6 @@ HOME = os.path.join(os.path.expanduser("~"), ".hpc-bridge", "counterpart")
 
 
 def main(argv: list[str] | None = None) -> int:   # pragma: no cover - runs on the facility, with academy installed
-    import asyncio
     import socket
 
     from academy.agent import Agent, action, loop
@@ -437,14 +507,14 @@ def main(argv: list[str] | None = None) -> int:   # pragma: no cover - runs on t
 
         @action
         async def call(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
-            return node.act(name, args)
+            return await serve(node, name, args)
 
         @loop
         async def clock(self, shutdown: asyncio.Event) -> None:
             node.id = str(self.agent_id.uid)
             node.announce()
             while not shutdown.is_set() and not node.stopped:
-                node.tick()
+                await asyncio.to_thread(node.tick)
                 while outbox:
                     ev = outbox.pop(0)
                     try:

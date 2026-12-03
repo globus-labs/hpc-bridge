@@ -34,8 +34,16 @@ proxy, given to the counterpart alone (A8). Vault: `Planned/Agent swarms.md` §1
 `swarm_nodes`, `counterpart`, `exchange`. Tests: `tests/test_swarm_phase3.py` (world `tests/swarm_world.py`),
 `agentic/harness/test_swarm_phase3_scenarios.py` (cells `swarm_shared_assign_release`, `swarm_guard_rails`,
 `swarm_abort_scoped`, `swarm_stop_asks`, green against the real tools in-process; out of the sweep until phase 4's
-Aurora-shaped profile). Next: the live checks (the Academy client, the exchange token's scope, `write_secret` as a
-Compute function, ssh-started counterparts at job end) with the user's plan and cap, then phase 4.
+Aurora-shaped profile). **Stage B round 1** (the review of 95cfceb; `tests/test_swarm_phase3_r1.py`, each finding red
+first): the token writer is sent by value (`runner.by_value`; the endpoint has no hpc_bridge) and any submit failure
+closes the swarm; a qdel counts as sent only with the listing back (`qdel_sent_at`); counterparts write their ids into
+the job dir (`_discover`, for an owner after a restart); the loop starts on any swarm call and at bind and covers every
+facility; **a swarm lasts at most 47 h** (the token minted at the submit lives 48; no rotation — the coordinator's
+fallback, chosen); counterpart calls run off its event loop (`serve`); deadlines drain, never qdel at once; node
+commands under bash, the ssh launch through `sh -c`, `job.env` gives every node the job's scheduler variables; the
+Slurm launch line's `&; fi` syntax error fixed (found by the Linux check). Next: the live checks (the Academy client and
+its fresh token, ssh-started counterparts at job end, `mpiexec` from a non-lead node) with the user's plan and cap, then
+phase 4. academy-py is not a dependency: a swarm is refused at ask without it (the user's decision to add it).
 
 ## Swarm phase 2: agent-keyed state, `open_swarm`, the user's own confirmation (2026-12-02, branch `feat/swarm-phase2`) — BUILT, hermetic only
 

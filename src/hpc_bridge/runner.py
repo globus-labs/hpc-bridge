@@ -326,6 +326,19 @@ def _int_or_none(v: str | None) -> int | None:
         return None
 
 
+def by_value(fn: Any) -> Any:
+    """`fn` remade from its own source in a fresh namespace named `__main__`, so Globus Compute's serializer (dill)
+    sends its code BY VALUE — a function of an importable module goes by reference, and the endpoint's Python has no
+    hpc_bridge. `fn` must be self-contained: its imports inside its body, no module globals."""
+    import inspect
+    import textwrap
+
+    src = "from __future__ import annotations\n" + textwrap.dedent(inspect.getsource(fn))
+    ns: dict[str, Any] = {"__name__": "__main__"}
+    exec(compile(src, f"<{fn.__name__}>", "exec"), ns)  # noqa: S102 - our own function's source, remade
+    return ns[fn.__name__]
+
+
 class GlobusRunner:
     """Dispatches shell commands to a Globus Compute endpoint via a long-lived Executor.
 
@@ -413,7 +426,11 @@ class GlobusRunner:
 
     def submit_function(self, fn: Any, *args: Any) -> Any:
         """Submit a Python function as a task (its arguments go in the task's payload, never in a shell's command
-        line — how a secret reaches the facility: swarm_nodes._write_token). Returns its future."""
+        line — how a secret reaches the facility: swarm_nodes._write_token). Returns its future. Only a function made
+        by `by_value`: Globus Compute pickles a module's function by reference, and the endpoint has no hpc_bridge to
+        import it from."""
+        if getattr(fn, "__module__", None) != "__main__":
+            raise ValueError(f"{getattr(fn, '__name__', fn)!r} would be sent by reference: send by_value(fn)")
         return self.executor().submit(fn, *args)
 
     async def run(self, command: str):

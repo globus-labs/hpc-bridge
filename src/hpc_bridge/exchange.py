@@ -8,7 +8,9 @@ mailbox. Everything goes as JSON (A1): a pickled call is refused before it is re
 
 `Exchange` is the whole of what hpc_bridge.swarm_nodes uses; the tests give the server their own (tests/swarm_world.py).
 `AcademyExchange` is the real one: the hosted exchange (`HPC_BRIDGE_EXCHANGE_URL`, else Academy's), signed in with a
-token for the exchange's scope. It is not exercised by the hermetic tiers: the pilot checks it live.
+token for the exchange's scope (`HPC_BRIDGE_EXCHANGE_SCOPE`). `token()` mints a fresh one — it lives 48 h, and a swarm
+at most 47 (swarm.MAX_DEADLINE_H), so the token written at a swarm's submit outlives the swarm and nothing rotates —
+and this client's own calls use it from then on. It is not exercised by the hermetic tiers: the pilot checks it live.
 """
 from __future__ import annotations
 
@@ -63,6 +65,7 @@ class AcademyExchange:   # pragma: no cover - the live client: exercised by the 
         self._boxes: dict[str, list[dict[str, Any]]] = {}
         self._factory: Any = None
         self._client: Any = None
+        self._client_token: str | None = None
         self._runtimes: list[Any] = []
 
     @classmethod
@@ -75,6 +78,9 @@ class AcademyExchange:   # pragma: no cover - the live client: exercised by the 
         return cls(os.environ.get("HPC_BRIDGE_EXCHANGE_URL", "").strip() or DEFAULT_URL, _exchange_token())
 
     def token(self) -> str | None:
+        """A token minted now (48 h from here): the one a swarm's counterparts are given at its submit; this client's
+        own calls switch to it too (`_user`)."""
+        self._token = _exchange_token(fresh=True)
         return self._token
 
     def _headers(self) -> dict[str, str]:
@@ -83,9 +89,10 @@ class AcademyExchange:   # pragma: no cover - the live client: exercised by the 
     async def _user(self) -> Any:
         from academy.exchange.cloud.client import HttpExchangeFactory
 
-        if self._client is None:
+        if self._client is None or self._client_token != self._token:   # a new token: a client that sends it
             self._factory = HttpExchangeFactory(self.url, additional_headers=self._headers())
             self._client = await self._factory.create_user_client(start_listener=True)
+            self._client_token = self._token
         return self._client
 
     async def new_mailbox(self) -> str:
@@ -129,16 +136,25 @@ class AcademyExchange:   # pragma: no cover - the live client: exercised by the 
         return out
 
 
-def _exchange_token() -> str | None:   # pragma: no cover - needs the user's Globus sign-in for the exchange's scope
-    """A token for the exchange's scope from hpc-bridge's own Globus login (it asks for the scope's consent once)."""
+def _exchange_token(fresh: bool = False) -> str | None:   # pragma: no cover - needs the user's Globus sign-in
+    """A token for the exchange's scope from hpc-bridge's own Globus login; `fresh`: minted now (a refresh), so it
+    lives its full 48 h. None only for an exchange of the user's own (HPC_BRIDGE_EXCHANGE_URL) with no scope set."""
+    scope = os.environ.get("HPC_BRIDGE_EXCHANGE_SCOPE", "").strip()
+    if not scope:
+        if os.environ.get("HPC_BRIDGE_EXCHANGE_URL", "").strip():
+            return None
+        raise ExchangeUnavailable("no scope is set for the exchange (HPC_BRIDGE_EXCHANGE_SCOPE): hpc-bridge cannot "
+                                  "sign in to it")
     try:
         from .login import _default_app_factory
 
+        # the scope's resource server: https://auth.globus.org/scopes/<resource server>/<name>
+        rs = os.environ.get("HPC_BRIDGE_EXCHANGE_RESOURCE_SERVER", "").strip() or scope.rstrip("/").split("/")[-2]
         app = _default_app_factory(None)
-        scope = os.environ.get("HPC_BRIDGE_EXCHANGE_SCOPE", "").strip()
-        if not scope:
-            return None
-        authorizer = app.get_authorizer(scope)
+        app.add_scope_requirements({rs: [scope]})
+        authorizer = app.get_authorizer(rs)
+        if fresh and hasattr(authorizer, "handle_missing_authorization"):
+            authorizer.handle_missing_authorization()   # a refresh: a new access token, its 48 h from now
         return str(authorizer.get_authorization_header()).removeprefix("Bearer ").strip() or None
     except Exception as exc:
         raise ExchangeUnavailable(f"no token for the exchange: {type(exc).__name__}: {exc}"[:300]) from exc

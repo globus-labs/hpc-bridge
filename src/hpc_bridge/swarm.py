@@ -43,10 +43,11 @@ from . import batch, jobs
 from .agents import Agent
 from .config import _parse_hhmmss
 from .context import AppCtx, _no_facility_bound
+from .exchange import ExchangeUnavailable, exchange_of
 from .ledger import SWARM_MAX_HOURS, Ledger
 from .models import JobInfo, SwarmInfo, SwarmResult, SwarmTerms
 
-MAX_DEADLINE_H = SWARM_MAX_HOURS   # 168 h, Aurora `capacity`'s walltime: the longest a swarm may run
+MAX_DEADLINE_H = SWARM_MAX_HOURS   # 47 h: inside the 48 h life of the exchange token minted at its submit
 DEAD_MAN_MINUTES = (15, 24 * 60)    # D19: from 15 minutes to 24 hours (a laptop asleep overnight)
 SKEW_S = 300.0                     # how far Globus's clock (a token's iat) may differ from ours
 GLOBUS_AUTH = "https://auth.globus.org"   # the only issuer a confirmation's token may come from (production Auth)
@@ -188,7 +189,7 @@ def terms_for(app: AppCtx, *, agents: Any, walltime: Any, nodes_per_agent: Any =
         raise SwarmRefusal("invalid", f"deadline_hours {deadline_hours!r} must be a number of hours") from None
     if not 0 < deadline <= MAX_DEADLINE_H:
         raise SwarmRefusal("invalid", f"deadline_hours {deadline:g} is outside what a swarm may run: more than 0, at "
-                           f"most {MAX_DEADLINE_H:g} h (7 days)")
+                           f"most {MAX_DEADLINE_H:g} h (the life of the exchange token its nodes use)")
     if wall_h > deadline + 1e-9:
         raise SwarmRefusal("invalid", f"walltime {wt} is longer than the deadline ({deadline:g} h): ask for a shorter "
                            f"walltime or a later deadline_hours (at most {MAX_DEADLINE_H:g})")
@@ -313,8 +314,8 @@ def _held(app: AppCtx) -> dict[str, dict[str, Any]]:
     led, now, live = batch.ledger_of(app), time.time(), {}
     for sid, held in list(app.swarms.items()):
         row = led.swarm(sid)
-        if row is not None and row["state"] == "open" and float(held["deadline_at"]) <= now:
-            row = led.close_swarm(sid, reason="its deadline passed")
+        if row is not None and row["state"] == "open" and float(held["deadline_at"]) <= now:   # D15: a drain from it
+            row = led.close_swarm(sid, reason="its deadline passed", drain_at=float(held["deadline_at"]))
         if row is None or row["state"] != "open":
             app.swarms.pop(sid, None)
         else:
@@ -335,12 +336,12 @@ def worker_refusal(app: AppCtx, agent: Agent) -> str | None:
 
 
 def _open_rows(app: AppCtx) -> list[dict[str, Any]]:
-    """The ledger's open swarms on this facility, before their time is up (any process's)."""
+    """The ledger's open swarms, on any facility, before their time is up (any process's)."""
     from . import swarm_nodes
 
     led, now = batch.ledger_of(app), time.time()
     out = []
-    for r in led.swarms(facility=jobs.facility_key(app), states=("open",)):
+    for r in led.swarms(states=("open",)):
         dl = swarm_nodes.deadline_of(led, r)
         if dl is None or dl > now:
             out.append(r)
@@ -441,7 +442,8 @@ def _question(row: dict[str, Any], *, reason: str = "out_of_band", why: str = ""
     return SwarmResult(phase="needs_confirmation", reason=reason, swarm=_info(row, as_requested=True), terms=terms,
                        digest=row["digest"], confirm_command=cmd, notice=(
         f"{lead}Nothing is open or started. Show the user these terms — {terms.request}, {terms.jobs} job(s), worst "
-        f"case {terms.worst_case:g} {terms.unit}, cap {terms.cap:g}, deadline {terms.deadline_hours:g} h — and ask "
+        f"case {terms.worst_case:g} {terms.unit}, cap {terms.cap:g}, deadline {terms.deadline_hours:g} h (a swarm "
+        f"lasts {MAX_DEADLINE_H:g} h at most) — and ask "
         f"THEM to run, in their own terminal: {cmd}{alt}. It shows the terms and opens a Globus sign-in in their "
         "browser; a yes in this chat (confirm_spend) does not open a swarm. Then call open_swarm(swarm_id="
         f"\"{sid}\") to collect it." + (f" {_ends(sid)}" if reason == "confirmation_invalid" else "")))
@@ -486,7 +488,7 @@ async def _settle(app: AppCtx, led: Ledger, row: dict[str, Any], *, collect: boo
     deadline = _deadline(claims, json.loads(row["terms"]))
     if deadline <= time.time():
         app.swarms.pop(sid, None)
-        led.close_swarm(sid, reason="its deadline passed")
+        led.close_swarm(sid, reason="its deadline passed", drain_at=deadline)   # D15: a drain, never a qdel at once
         await swarm_nodes.end_due(app)
         return _closed(led.swarm(sid) or row, "its deadline passed")
     terms = SwarmTerms.model_validate(json.loads(row["terms"]))
@@ -521,6 +523,7 @@ async def open_swarm(app: AppCtx, agent: Agent, *, agents: Any = None, walltime:
     yes."""
     from . import swarm_nodes
 
+    swarm_nodes.ensure_loop(app)
     if (why := worker_refusal(app, agent)) is not None:
         return SwarmResult(phase="refused", reason="swarm_worker", notice=why)
     led = batch.ledger_of(app)
@@ -556,6 +559,12 @@ async def open_swarm(app: AppCtx, agent: Agent, *, agents: Any = None, walltime:
         return SwarmResult(phase="refused", reason=exc.reason, notice=f"{exc.notice}. Nothing was recorded.")
     if (over := swarm_nodes.ceiling_refusal(app, terms)) is not None:
         return SwarmResult(phase="refused", reason="envelope_ceiling", notice=f"Refused: {over}. Nothing was recorded.")
+    try:   # the swarm's nodes are reached only through the exchange: checked before the user is asked to sign in
+        exchange_of(app)
+    except ExchangeUnavailable as exc:
+        return SwarmResult(phase="refused", reason="no_exchange", notice=(
+            f"Refused: {exc}. A swarm reaches its nodes only through the exchange; tell the user. Nothing was "
+            "recorded."))
     identity = login_identity(app)
     if not identity:
         return SwarmResult(phase="refused", reason="no_login", notice=(

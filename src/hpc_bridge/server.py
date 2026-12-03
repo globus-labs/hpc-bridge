@@ -1161,8 +1161,11 @@ async def _connect_facility(
     app: AppCtx, facility: str, ssh_host: str | None = None, details: FacilityDetails | None = None
 ) -> ConnectFacilityResult:
     """The connect flow lives in connect.py; this wrapper injects the login-shape runner (resolved from
-    this module at call time, so a test that patches server._run_shell reaches the allocation listing)."""
-    return await connect._connect_facility(app, facility, ssh_host, details, run_login=_login_runner(app))
+    this module at call time, so a test that patches server._run_shell reaches the allocation listing). At bind, the
+    swarms' loop starts (swarm_nodes.ensure_loop: it reconciles every swarm an earlier process left, any facility)."""
+    res = await connect._connect_facility(app, facility, ssh_host, details, run_login=_login_runner(app))
+    swarm_nodes.ensure_loop(app)
+    return res
 
 
 @mcp.tool()
@@ -3504,7 +3507,7 @@ async def open_swarm(ctx: Context, agents: int | None = None, walltime: str | No
     """Ask for a swarm: several agents of this harness, each holding its own nodes of ONE job they share, under one
     budget the user confirms in their own terminal (a fresh Globus sign-in), never through this chat.
 
-    `agents` and `walltime` (HH:MM:SS) are required; `queue`, `account`, `cap`, `deadline_hours` (at most 168) and
+    `agents` and `walltime` (HH:MM:SS) are required; `queue`, `account`, `cap`, `deadline_hours` (at most 47) and
     `dead_man_minutes` (15 to 1440: how long the job outlives silence from here) have defaults.
 
     phase="needs_confirmation": show the `terms` and ask the USER to run `confirm_command` (`hpc-bridge confirm

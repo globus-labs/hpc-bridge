@@ -103,7 +103,7 @@ The surface these tests are written against (the stage-A checkpoint and the user
   PBS's default. "srun": Slurm's default. Never `mpiexec`: a nested one put both inner runs on the first node.
   `pbsdsh` has no `-u` there: not used), chosen by the facility's `swarm_launch`, else the scheduler's default;
   `launch_line(how)`, `end_job(app, swarm_id, why)`, `async tick(app)` (any process's: the owner's events (the
-  swarm's own mailbox), renewals, accounting, the coordinator-gone rule, the deadline, the token's rotation; a
+  swarm's own mailbox), renewals, accounting, the coordinator-gone rule, the deadline; a
   process that is not the owner takes over when the owner's heartbeat is stale (3 × RENEW_S) AND its pid is gone),
   `async reconcile(app)`, `_now()`, RENEW_S, CALL_TIMEOUT_S, COORDINATOR_LAPSE_S, ACTIVE_GRACE_S, ROTATE_S,
   NODE_WAIT_S. `app.exchange`: the exchange (hpc_bridge.exchange.Exchange: url, new_mailbox(), token(), call(…,
@@ -1003,8 +1003,22 @@ async def test_a_submit_with_no_receipt_whose_lookup_fails_stays_closing(tmp_pat
     assert len(_qsubs(w)) == 1                                                # never a second submit
 
 
-def _dead_claim(sid: str) -> None:
-    """The process that claimed the swarm's submit died mid-submit: its claim, pid and heartbeat stay behind."""
+def _dead_claim(sid: str, *, reached_qsub: bool = False) -> None:
+    """The process that claimed the swarm's submit died mid-submit: its claim, pid and heartbeat stay behind.
+    `reached_qsub`: it died at or after its qsub — so, as `_submit` does before the qsub, it had written the swarm's
+    envelope and the job's reserved row (stage B round 1: a dead claimant whose job exists without them is not a state
+    the submit can leave)."""
+    from hpc_bridge.ledger import Owner
+
+    if reached_qsub:
+        led = _ledger()
+        env, job = "env-0d0d0d0d0d0d", "job-0d0d0d0d0d0d"
+        led.add_envelope(env, facility="aurora-small", account=None, unit="billing units", cap=8.0,
+                         deadline=time.time() + 7200, approved_by=sid, owner=Owner.here())
+        led.reserve_job(env, job, session=sid, worst_case=8.0, nodes=4, partition="capacity", source="swarm",
+                        scheduler="pbs")
+        led.update_swarm(sid, envelope_id=env)
+        led.close()
     con = sqlite3.connect(_ledger().path)
     con.execute("update swarm set state = 'open', opened_at = ?, job_id = 'submitting', owner_pid = ?, "
                 "heartbeat = ? where id = ?", (time.time(), os.getpid(), time.time() - 3600, sid))
@@ -1022,7 +1036,7 @@ async def test_a_dead_claimants_submit_is_settled_by_the_jobs_full_name(tmp_path
     ask = await _ask(w)
     sid = ask.swarm.swarm_id
     assert _user_confirms(g, sid).ok
-    _dead_claim(sid)
+    _dead_claim(sid, reached_qsub=submitted)
     _lookalike(w, sid)
     real = w.sched.add_job(name=f"hpcb-{sid}", state="PENDING", nodes=4) if submitted else None
     w2 = new_server(w)                                                        # the claimant's pid is gone here
@@ -1492,9 +1506,12 @@ async def test_a_second_processs_open_leaves_the_counterparts_events_to_the_swar
     assert sorted(n.state for n in st.swarm.nodes) == ["free"] * 4, st.swarm.nodes
 
 
-async def test_when_the_owner_dies_mid_simulation_another_process_takes_over_on_its_tick(tmp_path, monkeypatch):
+async def test_when_the_owner_dies_mid_simulation_another_process_takes_over_on_its_loop(tmp_path, monkeypatch):
+    # stage B round 1: the loop as production runs it (started by B's own swarm call), never a tick by hand; B never
+    # sees A's mailbox (a process's own), so what it knows of the counterparts is the ledger's and the job dir's
     from hpc_bridge import swarm_nodes
     from tests.swarm_world import new_server
+    from tests.test_swarm_phase3_r1 import _loop, _stop_loop, _ticks
 
     g = _fake_globus(monkeypatch)
     w = pbs_world(tmp_path)
@@ -1502,44 +1519,70 @@ async def test_when_the_owner_dies_mid_simulation_another_process_takes_over_on_
     sid = out.swarm.swarm_id
     h = (await _assign(w, sid, "w1")).handle
     w2 = new_server(w)                                                         # server B, the worker's; A then dies
-    assert (await _on(w2, W1, h, "sleep 600")).phase == "running"
-    w.clock.advance(3 * swarm_nodes.RENEW_S + 1)                               # A's heartbeat goes stale
-    w.exchange.tick()
-    await swarm_nodes.tick(w2.app)                                             # an ordinary tick, not a restart
-    s = _ledger().swarm(sid)
-    assert int(s["owner_pid"]) == w2.app.batch_owner.pid, s
-    assert w.exchange.boxes[s["mailbox"]] == []                                # the events were taken, not stranded
-    for _ in range(int(1.2 * 3600 / swarm_nodes.RENEW_S)):                     # past T: renewals kept it
-        w.clock.advance(swarm_nodes.RENEW_S)
-        await swarm_nodes.tick(w2.app)
+    _loop(w2.app, monkeypatch)
+    try:
+        assert (await _on(w2, W1, h, "sleep 600")).phase == "running"         # a swarm call: B's loop starts
+        w.clock.advance(swarm_nodes.STALE_S + 1)                               # A's heartbeat goes stale
         w.exchange.tick()
-    assert not [e for e in w.exchange.events if e["kind"] in ("lease_stale", "ending")]
-    st = await _as(w2.app, COORD, "status", id=sid)
-    assert swarm_job(w)["state"] == "RUNNING" and not [n for n in st.swarm.nodes if n.state == "lost"]
-    assert (await _as(w2.app, W1, "status", id=sid)).swarm.nodes[0].busy_node_hours > 0
-    for n in w.exchange.nodes.values():
-        n.act("reset", {})
+        await _ticks(w2.app, 2)
+        s = _ledger().swarm(sid)
+        assert int(s["owner_pid"]) == w2.app.batch_owner.pid, s
+        for _ in range(int(1.2 * 3600 / swarm_nodes.RENEW_S)):                 # past T: renewals kept it
+            w.clock.advance(swarm_nodes.RENEW_S)
+            await _ticks(w2.app, 1)
+            w.exchange.tick()
+        assert not [e for e in w.exchange.events if e["kind"] in ("lease_stale", "ending")]
+        st = await _as(w2.app, COORD, "status", id=sid)
+        assert swarm_job(w)["state"] == "RUNNING" and not [n for n in st.swarm.nodes if n.state == "lost"]
+        assert (await _as(w2.app, W1, "status", id=sid)).swarm.nodes[0].busy_node_hours > 0
+    finally:
+        await _stop_loop(w2.app)
+        for n in w.exchange.nodes.values():
+            n.act("reset", {})
+
+
+async def _bind(app, monkeypatch) -> None:
+    """connect_facility, as far as the swarm loop cares: the facility is bound (the connect flow itself stubbed)."""
+    from hpc_bridge import connect, server
+    from hpc_bridge.models import ConnectFacilityResult
+
+    async def bound(app, facility, *a, **kw):
+        return ConnectFacilityResult(phase="needs_account", facility=facility)
+
+    monkeypatch.setattr(connect, "_connect_facility", bound)
+    await server._connect_facility(app, "aurora-small")
 
 
 async def test_reconcile_cancels_an_expired_swarms_job_by_its_id_only(tmp_path, monkeypatch):
-    from hpc_bridge import swarm_nodes
+    # stage B round 1: reconcile runs on the loop a bind starts; past its deadline AND the grace (D15: the counterparts'
+    # own wind-down is over) and its lead silent, the job is cancelled by its id
+    from hpc_bridge import counterpart
     from tests.swarm_world import new_server
+    from tests.test_swarm_phase3_r1 import _loop, _stop_loop, _until
 
     g = _fake_globus(monkeypatch)
     w = pbs_world(tmp_path)
     out = await _running(w, g, monkeypatch)
     other = w.sched.add_job(state="RUNNING")
-    w.clock.advance(2 * 3600 + 1)                                              # past its deadline, no owner ticking
+    w.exchange.dead.add(w.exchange.by_node(0).id)                              # its lead no longer answers
+    w.clock.advance(2 * 3600 + counterpart.GRACE_S + 1)                        # past its deadline, no owner ticking
     w2 = new_server(w)
-    await swarm_nodes.reconcile(w2.app)
-    assert w.sched.calls("qdel") == [["qdel", out.job.native_id]]
-    assert w.sched.job(other)["state"] == "RUNNING"
-    _scoped(w2.login.commands)
+    _loop(w2.app, monkeypatch)
+    try:
+        await _bind(w2.app, monkeypatch)                                       # the loop's reconcile ends it
+        await _until(lambda: w.sched.calls("qdel") == [["qdel", out.job.native_id]])
+        assert w.sched.job(other)["state"] == "RUNNING"
+        _scoped(w2.login.commands)
+    finally:
+        await _stop_loop(w2.app)
+        for n in w.exchange.nodes.values():
+            n.act("reset", {})
 
 
 async def test_reconcile_adopts_a_live_swarm_asking_its_counterparts_at_once(tmp_path, monkeypatch):
     from hpc_bridge import swarm_nodes
     from tests.swarm_world import new_server
+    from tests.test_swarm_phase3_r1 import _loop, _stop_loop, _ticks
 
     g = _fake_globus(monkeypatch)
     w = pbs_world(tmp_path)
@@ -1555,11 +1598,16 @@ async def test_reconcile_adopts_a_live_swarm_asking_its_counterparts_at_once(tmp
     assert time.monotonic() - t0 < 2.5 * swarm_nodes.CALL_TIMEOUT_S           # one after another would take 3
     s = _ledger().swarm(sid)
     assert int(s["owner_pid"]) == w2.app.batch_owner.pid, s                    # adopted under the owner lease
-    before = sum(1 for c in w.exchange.calls if c[1] == "renew")
-    w.clock.advance(swarm_nodes.RENEW_S)
-    await swarm_nodes.tick(w2.app)
-    assert sum(1 for c in w.exchange.calls if c[1] == "renew") > before
-    assert w.sched.calls("qdel") == []
+    _loop(w2.app, monkeypatch)
+    try:
+        before = sum(1 for c in w.exchange.calls if c[1] == "renew")
+        await _bind(w2.app, monkeypatch)                                       # and its loop renews from the bind on
+        w.clock.advance(swarm_nodes.RENEW_S)
+        await _ticks(w2.app, 2)
+        assert sum(1 for c in w.exchange.calls if c[1] == "renew") > before
+        assert w.sched.calls("qdel") == []
+    finally:
+        await _stop_loop(w2.app)
 
 
 async def test_roles_are_read_from_the_ledger_in_another_process(tmp_path, monkeypatch):
@@ -1579,21 +1627,8 @@ async def test_roles_are_read_from_the_ledger_in_another_process(tmp_path, monke
     assert getattr(outsider, "reason", None) not in ("swarm_worker", "swarm_open"), outsider   # not a member
 
 
-async def test_the_token_file_is_rewritten_well_within_its_48_hours(tmp_path, monkeypatch):
-    from hpc_bridge import swarm_nodes
-
-    g = _fake_globus(monkeypatch)
-    w = pbs_world(tmp_path)
-    await _running(w, g, monkeypatch)
-    assert swarm_nodes.ROTATE_S < 48 * 3600                                   # A7: the token lives 48 h
-    monkeypatch.setattr(swarm_nodes, "ROTATE_S", 600.0)                       # (inside the swarm's other clocks)
-    new = w.exchange.rotate()
-    w.clock.advance(601)
-    await swarm_nodes.tick(w.app)
-    cred = counterpart_dir(w) / "credential"
-    assert cred.read_text().strip() == new and cred.stat().st_mode & 0o777 == 0o600
-    assert not any(new in c for c in w.login.commands)
-    assert [f[0] for f in w.login.functions] == ["write_secret", "write_secret"]
+# (stage B round 1: the token's rotation is gone — a swarm lasts at most 47 h, inside the 48 h life of the token minted
+# at its submit: test_swarm_phase3_r1.test_a_swarm_lasts_at_most_47_hours_the_life_of_the_token_minted_at_its_submit)
 
 
 # ================================================================================================================
