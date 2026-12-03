@@ -724,7 +724,8 @@ _ADDED_COLUMNS = {"batch": [("owner_start", "text"), ("want_at", "real"),
                           ("blocks", "integer")],   # batch phase 3a: a campaign's reservation, its pool's max_blocks
                   # swarm phase 3: its job ('submitting' while a process holds the submit), envelope, own collector
                   # mailbox, the owner's heartbeat, the coordinator's last call, the job's start (stime), and where a
-                  # closing swarm's stop is (`stop`, one of swarm_nodes.STOPS; `stop_at` when a drain counts from,
+                  # closing swarm's stop is (`stop`, one of swarm_nodes.STOPS; `stop_at` when it was made: a drain
+                  # counts from it, and a job that ended after it reads by it,
                   # `stop_step_at` when its last step — the TERM, the qdel — went out)
                   # (stage B r3) the exchange's token the user's confirmation sign-in gave, and when it expires: kept
                   # (this 0600 file) for the swarm's life, cleared when the swarm is closed
@@ -1853,9 +1854,9 @@ class Ledger:
         if r["job_id"] and r["state"] != "closing" and drain_at is not None and r["job_id"] != "submitting":
             c.execute("update swarm set state = 'closing', close_reason = coalesce(close_reason, ?), "
                       "stop = 'drain_due', stop_at = ?, stop_step_at = null where id = ?", (reason, drain_at, swarm_id))
-        elif r["job_id"] and r["state"] != "closing":
+        elif r["job_id"] and r["state"] != "closing":   # its stop's time too, as a drain's (an abort's job reads by it)
             c.execute("update swarm set state = 'closing', close_reason = coalesce(close_reason, ?), "
-                      "stop = 'qdel_due' where id = ?", (reason, swarm_id))
+                      "stop = 'qdel_due', stop_at = ? where id = ?", (reason, at, swarm_id))
         elif not r["job_id"]:
             c.execute("update swarm set state = 'closed', closed_at = ?, close_reason = coalesce(close_reason, ?) "
                       "where id = ?", (at, reason, swarm_id))

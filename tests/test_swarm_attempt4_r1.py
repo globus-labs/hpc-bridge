@@ -317,6 +317,28 @@ async def test_a_job_ended_after_the_stop_reads_cancelled(tmp_path, monkeypatch)
     assert j["sched_state"] == "CANCELLED" and j["exit_code"] == 143, j
 
 
+async def test_an_abort_records_its_stops_time_so_its_143_reads_cancelled(tmp_path, monkeypatch):
+    # (written failing against 5994db3: an abort set no stop_at, so its job's 143 kept its own reading, FAILED)
+    from hpc_bridge import swarm_nodes
+
+    g = _fake_globus(monkeypatch)
+    w = pbs_world(tmp_path)
+    sid = (await _running(w, g, monkeypatch)).swarm.swarm_id
+    real_parse = swarm_nodes._parse_listing
+
+    def parse(sched, out):            # the job ends as bash reports a TERMed lead: exit 143 (PBS's own qdel says 271)
+        got = real_parse(sched, out)
+        return None if got is None else {k: (v._replace(exit=143) if v.exit is not None else v) for k, v in got.items()}
+
+    monkeypatch.setattr(swarm_nodes, "_parse_listing", parse)
+    w.clock.advance(60)
+    assert (await _as(w.app, COORD, "cancel", id=sid, mode="abort")).status == "down"
+    row = _ledger().swarm(sid)
+    assert row["stop_at"] == pytest.approx(w.clock.t), row                    # when the abort's stop was made
+    j = _job_of(sid)
+    assert j["sched_state"] == "CANCELLED" and j["exit_code"] == 143, j
+
+
 # ---- 7. the install's session is recorded, so it is reset -------------------------------------------------------------
 
 async def test_a_failed_installs_login_session_is_reset(tmp_path, monkeypatch):

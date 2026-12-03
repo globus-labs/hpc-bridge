@@ -829,7 +829,7 @@ def begin_end(led: Ledger, sid: str, why: str) -> tuple[str | None, str | None, 
     row = led.swarm(sid)
     if row is None or row["state"] == "closed":
         return None, None, False
-    led.close_swarm(sid, reason=why)
+    led.close_swarm(sid, reason=why, now=_now())   # an abort's stop is timed (`stop_at`), as a drain's
     row = led.swarm(sid) or row
     jid = row.get("job_id")
     if row["state"] == "closed" or not jid or jid == "submitting":
@@ -886,11 +886,12 @@ _OUR_STOP_EXITS = {0, 128 + 15, 128 + 9, 256 + 15, 256 + 9, -3}
 
 
 def _ended_by_our_stop(row: dict[str, Any], seen: Listed) -> bool:
-    """The job ended by our stop: an exit that stop explains, AND it ended after the stop was made (obittime at or
-    after the swarm's `stop_at`). Unknown either way (no obittime, a stop with no time: an abort's), the exit keeps its
-    own reading — never hiding a failure of the job's own before the stop (an OOM kill, 137, then a cancel)."""
+    """The job ended by our stop: an exit that stop explains, AND it ended after the stop was made (obittime, in whole
+    seconds, at or after the second of the swarm's `stop_at`: a drain's, an abort's). Unknown either way (no obittime,
+    no stop time), the exit keeps its own reading — never hiding a failure of the job's own before the stop (an OOM
+    kill, 137, then a cancel)."""
     return (row.get("stop") not in (None, "none") and seen.exit in _OUR_STOP_EXITS and seen.end is not None
-            and row.get("stop_at") is not None and seen.end >= float(row["stop_at"]))
+            and row.get("stop_at") is not None and seen.end >= int(float(row["stop_at"])))
 
 
 def _finished(led: Ledger, row: dict[str, Any], j: dict[str, Any] | None, seen: Listed | None = None) -> None:
@@ -1425,7 +1426,8 @@ async def cancel_swarm(app: AppCtx, agent: Agent, swarm_id: str, mode: str) -> C
         return CancelResult(id=swarm_id, status="down", mode=m, notice=(
             f"Swarm {swarm_id} is closed: nothing of it was submitted, and the other agents are no longer refused."))
     if row["job_id"] == "submitting":
-        led.close_swarm(swarm_id, reason="cancelled by its coordinator while its job was submitted")   # qdel_due
+        led.close_swarm(swarm_id, reason="cancelled by its coordinator while its job was submitted",   # qdel_due
+                        now=_now())
         return CancelResult(id=swarm_id, status="draining", mode=m, notice=(
             f"Swarm {swarm_id}'s job is being submitted right now: it is cancelled as soon as its id is known. Call "
             f"cancel(\"{swarm_id}\") again: `down` once the scheduler lists nothing of it."))
