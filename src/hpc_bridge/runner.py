@@ -326,19 +326,6 @@ def _int_or_none(v: str | None) -> int | None:
         return None
 
 
-def by_value(fn: Any) -> Any:
-    """`fn` remade from its own source in a fresh namespace named `__main__`, so Globus Compute's serializer (dill)
-    sends its code BY VALUE — a function of an importable module goes by reference, and the endpoint's Python has no
-    hpc_bridge. `fn` must be self-contained: its imports inside its body, no module globals."""
-    import inspect
-    import textwrap
-
-    src = "from __future__ import annotations\n" + textwrap.dedent(inspect.getsource(fn))
-    ns: dict[str, Any] = {"__name__": "__main__"}
-    exec(compile(src, f"<{fn.__name__}>", "exec"), ns)  # noqa: S102 - our own function's source, remade
-    return ns[fn.__name__]
-
-
 class GlobusRunner:
     """Dispatches shell commands to a Globus Compute endpoint via a long-lived Executor.
 
@@ -388,6 +375,9 @@ class GlobusRunner:
         self._client: Any = None
         # Called right after a canary is submitted, before its wait (warmth._confirm_worker records it on disk).
         self.on_sent: Any = None
+        # The function id each function task's source was registered as (`submit_function`): the SDK's Executor
+        # refuses the same source twice, and the id is the service's, good on any Executor of this runner's.
+        self._source_ids: dict[str, str] = {}
 
     def _default_factory(self):
         from globus_compute_sdk import Executor
@@ -426,12 +416,21 @@ class GlobusRunner:
 
     def submit_function(self, fn: Any, *args: Any) -> Any:
         """Submit a Python function as a task (its arguments go in the task's payload, never in a shell's command
-        line — how a secret reaches the facility: swarm_nodes._write_token). Returns its future. Only a function made
-        by `by_value`: Globus Compute pickles a module's function by reference, and the endpoint has no hpc_bridge to
-        import it from."""
-        if getattr(fn, "__module__", None) != "__main__":
-            raise ValueError(f"{getattr(fn, '__name__', fn)!r} would be sent by reference: send by_value(fn)")
-        return self.executor().submit(fn, *args)
+        line — how a secret reaches the facility: swarm_nodes._write_token). Returns its future.
+
+        The function goes as its SOURCE — the SDK's `register_source_code` (Globus Compute's PureSourceTextInspect: the
+        endpoint reads the strategy from the payload's header and execs the source) — never as pickled code: dill
+        cannot pickle a function's code on Python 3.14 (PR #266's CI), a module's function would go by reference (the
+        endpoint has no hpc_bridge), and source survives a laptop and an endpoint on different Python versions. So `fn`
+        must be self-contained: its imports in its body, no module globals. Its arguments go as data, as any task's."""
+        import inspect
+        import textwrap
+
+        source = textwrap.dedent(inspect.getsource(fn))
+        ex = self.executor()
+        if (fid := self._source_ids.get(source)) is None:
+            fid = self._source_ids[source] = ex.register_source_code(source, fn.__name__)
+        return ex.submit_to_registered_function(fid, args=args)
 
     async def run(self, command: str):
         fut = self.submit(command)

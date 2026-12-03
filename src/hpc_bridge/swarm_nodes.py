@@ -263,13 +263,13 @@ def _when(t: float) -> str:
 
 async def _write_token(app: AppCtx, tok: str) -> None:
     """The exchange token into the counterparts' 0600 file, by a FUNCTION task on the login shape: never in a
-    shell's text (another user's `ps` on the login node would show it). The function goes by value (`by_value`): the
-    endpoint has no hpc_bridge. Written once: it outlives the swarm (`_token_for`)."""
+    shell's text (another user's `ps` on the login node would show it). The function goes as its source
+    (`runner.submit_function`), the secret as its argument: the endpoint has no hpc_bridge, and Python 3.14's dill
+    cannot pickle code. Written once: it outlives the swarm (`_token_for`)."""
     from . import counterpart, warmth
-    from .runner import by_value
 
     runner = warmth._runner_for(app, "login")
-    fut = runner.submit_function(by_value(counterpart.write_secret), f"{COUNTERPART_DIR}/credential", tok)
+    fut = runner.submit_function(counterpart.write_secret, f"{COUNTERPART_DIR}/credential", tok)
     await asyncio.to_thread(fut.result, 120)
 
 

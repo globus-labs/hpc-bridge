@@ -119,16 +119,51 @@ _ENDPOINT = textwrap.dedent('''
 ''')
 
 
+class _SourceOnlyExecutor:
+    """The SDK Executor as GlobusRunner.submit_function uses it: what it registers and submits. Pickling a function's
+    code (`submit`, DillCode) is refused: dill cannot do it on Python 3.14 (PR #266's CI)."""
+
+    def __init__(self) -> None:
+        self.registered: list[tuple[str, str]] = []
+        self.submitted: list[tuple] = []
+
+    def register_source_code(self, source: str, function_name: str, **kw) -> str:
+        if any(s == source for s, _ in self.registered):   # as the SDK's Executor: the same source twice is refused
+            raise ValueError("Function already registered")
+        self.registered.append((source, function_name))
+        return "fn-1"
+
+    def submit_to_registered_function(self, function_id, args=None, kwargs=None):
+        self.submitted.append((function_id, tuple(args or ()), kwargs))
+        return "future"
+
+    def submit(self, fn, *args, **kwargs):
+        raise AssertionError("the function's code would be pickled (DillCode): dill cannot, on Python 3.14")
+
+
 async def test_the_token_writer_runs_on_an_endpoint_where_hpc_bridge_is_not_installed(tmp_path, monkeypatch):
+    # (PR #266, CI on Python 3.14: dill cannot pickle a function's code there, so the writer goes as its SOURCE —
+    # Globus Compute's register_source_code, PureSourceTextInspect — which the endpoint execs by the payload's header)
     import globus_compute_sdk
     from globus_compute_sdk.serialize import ComputeSerializer
+    from globus_compute_sdk.serialize.concretes import PureSourceTextInspect
+
+    from hpc_bridge.runner import GlobusRunner
 
     g = _fake_globus(monkeypatch)
     w = pbs_world(tmp_path)
     await _open(w, g)
-    fn, args = w.login.sent[-1]                       # the function task the core sent, as it sent it
-    s = ComputeSerializer()                            # Globus Compute's own default (DillCode)
-    task = json.dumps({"fn": s.serialize(fn), "args": s.serialize(args)})
+    fn, args = w.login.sent[-1]                       # the function task the core sent, and its arguments
+    ex = _SourceOnlyExecutor()
+    runner = GlobusRunner("eid", executor_factory=lambda: ex)
+    assert runner.submit_function(fn, *args) == "future"
+    assert runner.submit_function(fn, *args) == "future"   # a second swarm in this process: registered once, sent twice
+    [(source, name)] = ex.registered                  # as the real runner sends it: its source, by name
+    assert ex.submitted == [("fn-1", tuple(args), None)] * 2
+    assert w.exchange.token() not in source           # the secret is an argument, never in the registered function
+    s = ComputeSerializer()                            # the SDK's register_source_code packs it so: header, name, source
+    payload = f"{PureSourceTextInspect.identifier}{name}{PureSourceTextInspect._separator}{source}"
+    task = json.dumps({"fn": payload, "args": s.serialize(args)})
     home = tmp_path / "endpoint-home"
     home.mkdir()
     site = str(Path(globus_compute_sdk.__file__).resolve().parents[1])

@@ -425,7 +425,8 @@ def read_credential(path: str) -> str | None:
 def write_secret(rel: str, text: str) -> dict[str, str]:
     """Write `text` to ~/`rel`: its directory 0700, the file 0600 (sent to the login node as a function task, so the
     text is in no shell's command line). Returns where, never the text. Self-contained — its import inside — because
-    it is sent BY VALUE (hpc_bridge.runner.by_value): the endpoint has no hpc_bridge to import it from."""
+    it is sent as its SOURCE (hpc_bridge.runner.GlobusRunner.submit_function), the text as its argument: the endpoint
+    has no hpc_bridge to import it from."""
     import os
 
     path = os.path.join(os.path.expanduser("~"), rel)
