@@ -9,8 +9,9 @@ against fa4d816).
    with k unheard swarms rebuilds once; a replaced client's close is bounded, and its aiohttp session closed even when
    Academy's close raises.
 4. A Slurm start is recorded only once the job runs (squeue's %S is an EXPECTED start while it is pending); an ended
-   job hpc-bridge could not read (Slurm's squeue lists it no more; PBS's qstat -x no longer does) is billed from its
-   start to its end, capped at its walltime (`meter_source` "times"), so its envelope never reads spent 0.
+   job hpc-bridge could not read (Slurm's squeue lists it no more; PBS's qstat -x no longer does) ended no later than
+   its start + walltime. (Since the code review's slice 7 its bill is the meter's, Jobs mode's rule: an end not read
+   keeps its last reading and holds the rest of its worst case — status says "not known yet", never 0.)
 5. An install only queued past its ceiling (counted from its submit) is still `running`, as `_poll_task` says; it has
    failed only past the ceiling plus the grace for a lost task (`warmth._overdue`).
 6. A job reads CANCELLED for our stop only if it ended after that stop (obittime >= stop_at); its own earlier failure
@@ -61,19 +62,14 @@ async def test_a_job_read_long_after_its_end_bills_to_its_end_not_to_the_read(tm
     assert float(j["ended_at"]) == pytest.approx(started + 3600, abs=1.0), j            # when it ended
 
 
-async def test_with_no_obittime_a_late_read_is_capped_at_its_walltime(tmp_path, monkeypatch):
-    from hpc_bridge import swarm_nodes
+def test_with_no_obittime_a_late_read_is_capped_at_its_walltime():
+    # (since the code review's slice 7 the swarm's job is billed by Jobs mode's meter reading: the rule lives there)
+    from tests.test_swarm_attempt3_r1 import T0, _pbs_reading, _utc
 
-    g = _fake_globus(monkeypatch)
-    w = pbs_world(tmp_path)
-    out = await _running(w, g, monkeypatch, walltime="01:00:00")
-    sid = out.swarm.swarm_id
-    led = _ledger()
-    row = led.swarm(sid)
-    w.clock.t = float(row["started_at"]) + 20 * 3600
-    swarm_nodes._finished(led, row, _job_of(sid), swarm_nodes.Listed("GONE", None, 271, 1800.0, None, listed=True))
-    j = _job_of(sid)
-    assert j["charged"] / j["rate"] == pytest.approx(1.0, abs=0.01), j                  # its walltime, never 20 h
+    r = _pbs_reading({"job_state": "F", "Exit_status": 271, "stime": _utc(T0),        # read the next morning
+                      "resources_used": {"walltime": "00:30:00"}, "Resource_List": {"walltime": "01:00:00"}},
+                     timestamp=int(T0 + 20 * 3600))
+    assert r.charged == pytest.approx(4.0 * 1.0, abs=1e-6), r                          # its walltime, never 20 h
 
 
 # ---- 2. _finished is idempotent ----------------------------------------------------------------------------------------
@@ -202,7 +198,7 @@ def test_squeues_expected_start_for_a_pending_job_is_not_a_start(tmp_path):
     assert listing().start == pytest.approx(started, abs=1.0)
 
 
-async def test_an_unread_end_is_billed_from_its_times_capped_at_its_walltime(tmp_path, monkeypatch):
+async def test_an_unread_end_holds_its_whole_worst_case_and_reads_not_known(tmp_path, monkeypatch):
     from hpc_bridge import swarm_nodes
 
     g = _fake_globus(monkeypatch)
@@ -229,10 +225,11 @@ async def test_an_unread_end_is_billed_from_its_times_capped_at_its_walltime(tmp
     w.clock.t = t0 + 20 * 3600                                                 # seen gone the next morning
     await swarm_nodes._tick_one(w.app, led.swarm(sid), w.clock.t)
     j = _job_of(sid)
-    assert j["meter_source"] == "times" and j["charged"] / j["rate"] == pytest.approx(1.0, abs=0.01), j
+    assert float(j["ended_at"]) == pytest.approx(t0 + 300 + 3600), j          # it cannot have run past its walltime
     st = await _as(w.app, COORD, "status", id=sid)
-    assert st.swarm.billed_node_hours == pytest.approx(nodes * 1.0, abs=0.01), st.swarm
-    assert st.envelope is not None and st.envelope.spent > 0, st.envelope
+    assert st.swarm.billed_node_hours is None and "not known" in (st.notice or ""), st   # never 0, never a guess
+    assert st.envelope is not None, st                                         # its whole worst case stays held
+    assert st.envelope.spent + st.envelope.committed == pytest.approx(nodes * 1.0, abs=0.01), st.envelope
 
 
 # ---- 5. a queued install is still running; past the grace for a lost task it has failed --------------------------------

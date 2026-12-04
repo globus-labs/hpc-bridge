@@ -119,6 +119,9 @@ HAND_MAX_OPEN_S = 24 * 3600.0         # a hand submit's reconciliation ends with
 # job), are never listed, cancelled or asked about as jobs; a campaign's reservation stays live until its campaign
 # closes (hpc_bridge.pool), so its envelope does too.
 RESERVATIONS = ("pool_block", "campaign")
+# The rows `tick` neither meters nor decides: those reservations, and a swarm's job — the swarm's own look reads it
+# through the swarm's endpoint, whatever is bound, and meters it with this module's rule (`record_reading`).
+NOT_TICKED = (*RESERVATIONS, "swarm")
 BINDS = ("The envelope binds what hpc-bridge starts: submit_job's jobs, the compute blocks confirmed while it is open, "
          "and — counted after the fact, with NO envelope deadline applied to them — the jobs that appear while a hand "
          "sbatch/qsub it gated runs. It cannot bind a shell or code it cannot see — an sbatch inside a script, "
@@ -282,6 +285,24 @@ def _state_of(r: meter.Reading, row: dict[str, Any]) -> str:
     return str(row.get("state"))
 
 
+def record_reading(led: Ledger, j: dict[str, Any], r: meter.Reading, now: float) -> bool:
+    """One meter reading of ledger job `j` written to its row (and to `j`): what it charged and can still charge, its
+    state, its exit code once it ended with one. False when nothing is written: an ended job the accounting does not
+    list now keeps what it was last read at. Every job row is metered by this one rule (a swarm's too)."""
+    if r.source in ("missing", "squeue") and j.get("state") not in JOB_LIVE:
+        return False
+    state = _state_of(r, j)
+    upd = {"charged": r.charged, "committed": r.committed, "meter_source": r.source, "sched_state": r.state,
+           "metered_at": now, "array_counts": json.dumps(r.counts), "state": state, "reason": r.reason}
+    if r.source not in ("missing", "squeue"):   # read: its exit code only once it ended with one (None until)
+        upd["exit_code"] = r.exit_code
+    if state not in JOB_LIVE and not j.get("ended_at"):
+        upd["ended_at"] = now
+    led.update_job(j["id"], **upd)
+    j.update(upd)
+    return True
+
+
 def _link_block(app: AppCtx, led: Ledger, jobs: list[dict[str, Any]]) -> None:
     """A confirmed block's reservation stands for ONE block: the block's own scheduler job, once known, is linked to it
     (it is the reservation, not an unledgered job); every other parsl pilot still counts (review B1)."""
@@ -343,8 +364,8 @@ async def tick(app: AppCtx, *, envelope_ids: list[str] | None = None, also_known
         for j in jobs:
             if j.get("native_id") or j.get("state") not in ("submit_unknown", "reserved"):
                 continue
-            if j.get("source") in RESERVATIONS:   # a block's (a pool's) reservation waits for it, however long
-                continue
+            if j.get("source") in NOT_TICKED:   # a block's (a pool's) reservation waits for it, however long; a
+                continue                        # swarm's submit is its own to decide
             base = by_name.get(f"hpcb-{j['id']}")
             if base is not None:
                 led.update_job(j["id"], native_id=base, state="queued")
@@ -361,21 +382,11 @@ async def tick(app: AppCtx, *, envelope_ids: list[str] | None = None, also_known
     by_env: dict[str, list[dict[str, Any]]] = {}
     for j in jobs:
         by_env.setdefault(j["envelope_id"], []).append(j)
-        if j["envelope_id"] not in env_ids or j.get("state") == "refused" or j.get("source") in RESERVATIONS:
-            continue   # a block's reservation holds its worst case; its own job is `known` once linked
-        r = meter.job_reading(j, view)
-        if r.source in ("missing", "squeue") and j.get("state") not in JOB_LIVE:
-            continue   # an ended job the accounting does not list now keeps what it was last read at
-        t.readings[j["id"]] = r
-        state = _state_of(r, j)
-        upd = {"charged": r.charged, "committed": r.committed, "meter_source": r.source, "sched_state": r.state,
-               "metered_at": now, "array_counts": json.dumps(r.counts), "state": state, "reason": r.reason}
-        if r.source not in ("missing", "squeue"):   # read: its exit code only once it ended with one (None until)
-            upd["exit_code"] = r.exit_code
-        if state not in JOB_LIVE and not j.get("ended_at"):
-            upd["ended_at"] = now
-        led.update_job(j["id"], **upd)
-        j.update(upd)
+        if j["envelope_id"] not in env_ids or j.get("state") == "refused" or j.get("source") in NOT_TICKED:
+            continue   # a block's reservation holds its worst case (its own job is `known` once linked); a swarm's job
+        r = meter.job_reading(j, view)   # is metered by the swarm's own look, with this same reading
+        if record_reading(led, j, r, now):
+            t.readings[j["id"]] = r
     for e in envs:
         excluded = set(json.loads(e.get("excluded") or "[]"))
         if view.ok:
@@ -2391,8 +2402,8 @@ async def billing_jobs(app: AppCtx, *, reconcile: bool = True) -> list[dict[str,
     cache: dict[str, str | None] = {}
     out = []
     for j in led.jobs(states=JOB_LIVE):
-        if j.get("source") in RESERVATIONS or j.get("source") == "swarm":   # a block's, a campaign's, a swarm's: the
-            continue                                                         # stop asks about or releases those itself
+        if j.get("source") in NOT_TICKED:   # a block's, a campaign's, a swarm's: the stop asks about or releases those
+            continue                        # itself
         if here and _facility_of(led, j, cache) == fac:
             out.append(j)
             continue

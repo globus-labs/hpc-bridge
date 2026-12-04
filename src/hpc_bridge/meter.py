@@ -7,7 +7,8 @@ One login-shape call per tick reads what the scheduler says every job of ours ch
   in the same call, `squeue -h -u "$USER" -o "%i|%T|%M|%l|%j"` — what is still live (a cancelled job on its way out),
   the pending tasks of an array (sacct has no row for them: the fake cluster's probe, 2026-11-01), and the fallback for
   a job sacct does not list.
-- **PBS**: `qstat -x -f -F json -t $(qselect -x -u "$USER")` (`-t`: an array's subjobs).
+- **PBS**: `qstat -x -f -F json -t $(qselect -x -u "$USER")` (`-t`: an array's subjobs), under TZ=UTC0. An ended job
+  ran the larger of its used walltime and its stime→obittime (`_pbs_ran_s`).
 
 Each scheduler command runs under a bash-native timeout (`METER_TIMEOUT_S`, below the sync-wait): with slurmdbd down
 sacct HANGS (live 2026-11-01: the tick outlived the sync-wait, read nothing and held the login channel for the next
@@ -23,9 +24,11 @@ says they are not theirs (`exclude_jobs`); one with no time limit (UNLIMITED) is
 """
 from __future__ import annotations
 
+import calendar
 import json
 import math
 import re
+import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
@@ -82,9 +85,11 @@ def slurm_cmd(since_iso: str) -> str:
 
 def pbs_cmd() -> str:
     """The tick's one command on PBS. HPCB_QSTAT_RC is qselect's answer, then qstat's: a server that cannot be reached
-    or a read the bound killed is an UNREAD view (review r2: it parsed as "ok, no jobs")."""
+    or a read the bound killed is an UNREAD view (review r2: it parsed as "ok, no jobs"). qstat runs under TZ=UTC0, so
+    its stime and obittime read as UTC (`utc_epoch`)."""
     return (f'{_bound()}echo {QSTAT_MARK}; ids=$(__hb_bound qselect -x -u "$USER" 2>/dev/null); __rc=$?; '
-            'if [ "$__rc" -eq 0 ]; then if [ -n "$ids" ]; then __hb_bound qstat -x -f -F json -t $ids 2>/dev/null; '
+            'if [ "$__rc" -eq 0 ]; then if [ -n "$ids" ]; then '
+            '__hb_bound env TZ=UTC0 qstat -x -f -F json -t $ids 2>/dev/null; '
             '__rc=$?; else echo "{}"; fi; fi; '
             f'echo "HPCB_QSTAT_RC=$__rc"; echo {END_MARK}')
 
@@ -263,6 +268,29 @@ def _pbs_secs(hms: Any) -> float | None:
     return float(h * 3600 + m * 60 + s)
 
 
+PBS_TIME = "%a %b %d %H:%M:%S %Y"   # how qstat -f prints stime and obittime
+
+
+def utc_epoch(text: Any, fmt: str = PBS_TIME) -> float | None:
+    """A time the scheduler printed under TZ=UTC0, as an epoch; None when there is none. (Read in the laptop's zone,
+    live on Aurora on 2026-12-03, a job's start lay 6 h after its end, and its bill read 0.)"""
+    try:
+        return float(calendar.timegm(time.strptime(text, fmt))) if isinstance(text, str) else None
+    except ValueError:
+        return None
+
+
+def _pbs_ran_s(j: dict[str, Any], used_s: float, limit_s: float | None, read_at: Any) -> float:
+    """What an ended PBS job ran: the larger of the walltime PBS counted and its stime→end — its obittime; without
+    one, this read (qstat's own timestamp), never past its walltime. PBS's count can lag its end (live on Aurora), and
+    a job read late never bills to the read."""
+    start = utc_epoch(j.get("stime"))
+    end = utc_epoch(j.get("obittime"))
+    if start is not None and end is None and isinstance(read_at, int | float) and limit_s:
+        end = min(float(read_at), start + limit_s)
+    return max(used_s, end - start) if start is not None and end is not None and end > start else used_s
+
+
 _PBS_STATE = {"Q": "PENDING", "H": "PENDING", "W": "PENDING", "T": "PENDING", "S": "SUSPENDED", "U": "SUSPENDED",
               "R": "RUNNING", "E": "COMPLETING", "B": "RUNNING", "M": "RUNNING"}
 
@@ -306,8 +334,10 @@ def parse_pbs(out: str) -> SchedView:
             continue   # the subjobs carry the array (qstat -t)
         st = str(j.get("job_state") or "")
         rl, used = j.get("Resource_List") or {}, j.get("resources_used") or {}
+        elapsed = _pbs_secs(used.get("walltime")) or 0.0
         if st in ("F", "X"):
             state = pbs_ended_state(j.get("Exit_status"))
+            elapsed = _pbs_ran_s(j, elapsed, _pbs_secs(rl.get("walltime")), data.get("timestamp"))
         else:
             state = _PBS_STATE.get(st, "PENDING")
             v.live[base] = state
@@ -319,7 +349,7 @@ def parse_pbs(out: str) -> SchedView:
             v.reasons.setdefault(base, why)
         v.rows.setdefault(base, []).append(Row(
             base=base, task=task.group(1) if task else None, name=str(j.get("Job_Name") or ""), state=state,
-            elapsed_s=_pbs_secs(used.get("walltime")) or 0.0, limit_s=_pbs_secs(rl.get("walltime")), billing=None,
+            elapsed_s=elapsed, limit_s=_pbs_secs(rl.get("walltime")), billing=None,
             partition=j.get("queue"), account=j.get("Account_Name"),
             exit_code=j.get("Exit_status") if isinstance(j.get("Exit_status"), int) else None,
             reason=("held" if st == "H" else (str(j.get("comment") or "") or None)),

@@ -670,7 +670,7 @@ def qstat(argv: list[str], st: dict[str, Any]) -> int:
                 jobs[f"{jid}.pbsserver"] = _pbs_job(j)
             if exiting:
                 j["cancel_reads"] -= 1
-        print(json.dumps({"timestamp": int(time.time()), "pbs_version": "23.06.06", "pbs_server": "pbsserver",
+        print(json.dumps({"timestamp": int(_now()), "pbs_version": "23.06.06", "pbs_server": "pbsserver",
                           "Jobs": jobs}))
         return 0
     for jid, j in st["jobs"].items():

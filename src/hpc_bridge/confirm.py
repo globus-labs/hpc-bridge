@@ -104,7 +104,7 @@ def _terms_text(sid: str, row: dict[str, Any], terms: dict[str, Any]) -> str:
     return "\n".join([
         f"hpc-bridge: confirm swarm {sid}",
         f"  asked for by agent {terms.get('coordinator') or '(the one agent)'} at {_when(row['requested_at'])}",
-        f"  on: {terms.get('facility')} (endpoint {row.get('endpoint_id')}); its job is submitted there and nowhere else",
+        f"  on: {terms.get('facility')} (endpoint {row.get('endpoint_id')}): its job is submitted there, nowhere else",
         f"  job{'s' if terms['jobs'] > 1 else ''}: {terms['jobs']} × `{terms['request']}`",
         f"  agents: {terms['agents']}, {terms['nodes_per_agent']} node(s) each "
         f"({'a job per agent' if terms['job_per_agent'] else 'one job they share'}); "

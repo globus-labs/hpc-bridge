@@ -22,7 +22,6 @@ from __future__ import annotations
 
 import asyncio
 import base64
-import calendar
 import hashlib
 import inspect
 import json
@@ -396,14 +395,20 @@ def job_script(app: AppCtx, row: dict[str, Any], *, job_id: str, envelope_id: st
 
 # ---- the scheduler's word --------------------------------------------------------------------------------------------
 
-def _listing_cmd(sched: str, natives: list[str]) -> str:
+def _listing_cmd(sched: str, natives: list[str], since: float | None = None) -> str:
     """The jobs' listing, run under TZ=UTC0 (the repo's idiom, as for sacct and scontrol): the scheduler prints its
-    times in UTC, read as UTC (`_utc`) — never in the login node's zone (Aurora's), nor the laptop's."""
+    times in UTC, read as UTC (`meter.utc_epoch`) — never in the login node's zone (Aurora's), nor the laptop's. The
+    same text is Jobs mode's meter reading (`_meter`): PBS's qstat as its markers say it; on Slurm, with `since`, the
+    meter's own sacct and squeue after the listing."""
     ids = " ".join(shlex.quote(n) for n in natives)
     if sched == "pbs":
-        return f'echo HPCB_QSTAT_BEGIN; env TZ=UTC0 qstat -x -f -F json {ids} 2>/dev/null; echo "HPCB_QSTAT_END $?"'
-    return (f'echo HPCB_QSTAT_BEGIN; env TZ=UTC0 squeue -h -o "%i|%T|%S" -j {",".join(natives)} 2>/dev/null; '
-            'echo "HPCB_QSTAT_END $?"')
+        return (f'echo HPCB_QSTAT_BEGIN; env TZ=UTC0 qstat -x -f -F json {ids} 2>/dev/null; __rc=$?; '
+                'echo "HPCB_QSTAT_END $__rc"; echo "HPCB_QSTAT_RC=$__rc"')
+    listing = (f'echo HPCB_QSTAT_BEGIN; env TZ=UTC0 squeue -h -o "%i|%T|%S" -j {",".join(natives)} 2>/dev/null; '
+               'echo "HPCB_QSTAT_END $?"')
+    if since is None:
+        return listing
+    return f"{listing}; {meter.slurm_cmd(time.strftime('%Y-%m-%dT%H:%M:%S', time.gmtime(since)))}"
 
 
 class Listed(NamedTuple):
@@ -420,15 +425,6 @@ class Listed(NamedTuple):
     end: float | None = None
 
 
-def _utc(text: str, fmt: str) -> float | None:
-    """A time the scheduler printed under TZ=UTC0, as an epoch. (Read in the laptop's zone, live on Aurora on
-    2026-12-03, a job's start lay 6 h after its end, and its bill read 0.)"""
-    try:
-        return float(calendar.timegm(time.strptime(text, fmt)))
-    except ValueError:
-        return None
-
-
 def _parse_listing(sched: str, out: str) -> dict[str, Listed] | None:
     """{base id: Listed} of the jobs listed; None when the read failed."""
     m = re.search(r"HPCB_QSTAT_BEGIN\n(.*?)HPCB_QSTAT_END (\d+)", out, re.S)
@@ -442,21 +438,20 @@ def _parse_listing(sched: str, out: str) -> dict[str, Listed] | None:
         except ValueError:
             return None
         for jid, rec in (data.get("Jobs") or {}).items():
-            start = _utc(rec["stime"], "%a %b %d %H:%M:%S %Y") if rec.get("stime") else None
             es = rec.get("Exit_status")
             out_path = rec.get("Output_Path")
             got[jid.split(".")[0]] = Listed(
-                str(rec.get("job_state") or "?"), start, es if isinstance(es, int) else None,
-                meter._pbs_secs((rec.get("resources_used") or {}).get("walltime")),
+                str(rec.get("job_state") or "?"), meter.utc_epoch(rec.get("stime")),
+                es if isinstance(es, int) else None, meter._pbs_secs((rec.get("resources_used") or {}).get("walltime")),
                 str(out_path).split(":", 1)[-1] if out_path else None, listed=True,
-                end=_utc(rec["obittime"], "%a %b %d %H:%M:%S %Y") if rec.get("obittime") else None)
+                end=meter.utc_epoch(rec.get("obittime")))
         return got
     for line in body.splitlines():
         parts = line.strip().split("|")
         if len(parts) >= 2 and parts[0]:
             start = None   # squeue's %S is a pending job's EXPECTED start: a start only once the job has one
             if len(parts) > 2 and parts[1] in _SLURM_STARTED and re.match(r"^\d{4}-\d{2}-\d{2}T", parts[2]):
-                start = _utc(parts[2][:19], "%Y-%m-%dT%H:%M:%S")
+                start = meter.utc_epoch(parts[2][:19], "%Y-%m-%dT%H:%M:%S")
             got[parts[0].split("_")[0]] = Listed(parts[1], start, listed=True)
     return got
 
@@ -464,15 +459,43 @@ def _parse_listing(sched: str, out: str) -> dict[str, Listed] | None:
 _SLURM_STARTED = {"RUNNING", "COMPLETING", "CONFIGURING", "SUSPENDED"}   # squeue states whose %S is a real start
 _GONE = {"F", "COMPLETED", "CANCELLED", "FAILED", "TIMEOUT", "BOOT_FAIL", "NODE_FAIL", "OUT_OF_MEMORY", "DEADLINE",
          "PREEMPTED"}
-_WORD = {"Q": "QUEUED", "R": "RUNNING", "E": "EXITING", "H": "HELD", "F": "FINISHED", "B": "RUNNING"}
+
+
+def _job_row(led: Ledger, row: dict[str, Any]) -> dict[str, Any] | None:
+    """The swarm's job row, once its submit wrote one."""
+    jid = row.get("job_id")
+    return led.job(jid) if jid and jid != "submitting" else None
+
+
+def _since(led: Ledger, row: dict[str, Any]) -> float | None:
+    """Where the meter's Slurm accounting read starts for the swarm's job: shortly before its row was made."""
+    j = _job_row(led, row)
+    return float(j["created_at"]) - 120 if j else None
+
+
+def _meter(led: Ledger, row: dict[str, Any], out: str) -> None:
+    """The swarm's job metered from its listing's text by Jobs mode's own reading (`meter.job_reading`, written as
+    `jobs.record_reading` writes every job row): what it charged to date and can still charge. This look is its one
+    meter — `jobs.tick` leaves the row to it, as this look reads through the swarm's own endpoint whatever is bound. A
+    swarm closed meanwhile (a cancel finished it while a tick read it) keeps what its close recorded."""
+    cur = led.swarm(row["id"])
+    j = _job_row(led, cur) if cur is not None and cur["state"] != "closed" else None
+    if j is None or not j.get("native_id"):
+        return
+    view = meter.parse_pbs(out) if _terms(row).scheduler == "pbs" else meter.parse_slurm(out)
+    jobs.record_reading(led, j, meter.job_reading(j, view), _now())
 
 
 async def _read_job(app: AppCtx, sched: str, native: str, row: dict[str, Any] | None = None) -> Listed | None:
     """The swarm's job as the scheduler lists it: state "GONE" once it has ended (with what its last listing read) or
-    is listed no more; None: not read."""
-    got = _parse_listing(sched, await _login_run(app, _listing_cmd(sched, [native]), row))
+    is listed no more; None: not read. With the swarm's `row`, its bill is read from the same text (`_meter`)."""
+    led = _led(app)
+    out = await _login_run(app, _listing_cmd(sched, [native], _since(led, row) if row else None), row)
+    got = _parse_listing(sched, out)
     if got is None:
         return None
+    if row is not None:
+        _meter(led, row, out)
     st = got.get(native.split(".")[0])
     if st is None or st.state in _GONE:
         return st._replace(state="GONE") if st else Listed("GONE")
@@ -817,10 +840,10 @@ async def settle_claim(app: AppCtx, row: dict[str, Any]) -> None:
 
 # ---- ending ----------------------------------------------------------------------------------------------------------
 
-def _end_cmd(sched: str, native: str, *, qdel: bool) -> str:
+def _end_cmd(sched: str, native: str, *, qdel: bool, since: float | None = None) -> str:
     q = shlex.quote(native)
     kill = (f"qdel {q} 2>&1; " if sched == "pbs" else f"scancel {q} 2>&1; ") if qdel else ""
-    return kill + _listing_cmd(sched, [native])
+    return kill + _listing_cmd(sched, [native], since)
 
 
 def begin_end(led: Ledger, sid: str, why: str) -> tuple[str | None, str | None, bool]:
@@ -842,7 +865,7 @@ def begin_end(led: Ledger, sid: str, why: str) -> tuple[str | None, str | None, 
     send = row.get("stop") != "qdel_sent"
     if send and row.get("stop") != "qdel_due":      # an end now (abort, close, a stop) overtakes a drain
         led.update_swarm(sid, stop="qdel_due")
-    return _end_cmd(_terms(row).scheduler, str(native), qdel=send), str(native), send
+    return _end_cmd(_terms(row).scheduler, str(native), qdel=send, since=_since(led, row)), str(native), send
 
 
 def after_end(led: Ledger, sid: str, out: str, *, sent: bool) -> bool | None:
@@ -858,14 +881,13 @@ def after_end(led: Ledger, sid: str, out: str, *, sent: bool) -> bool | None:
         return None
     if sent:
         led.update_swarm(sid, stop="qdel_sent", stop_step_at=_now())
-    jid = row.get("job_id")
-    j = led.job(jid) if jid and jid != "submitting" else None
+    _meter(led, row, out)
+    j = _job_row(led, row)
     native = str((j or {}).get("native_id") or "")
     if not native:
         return False
     st = got.get(native.split(".")[0])
     if st is not None and st[0] not in _GONE:
-        led.update_job(str(jid), sched_state=_WORD.get(st[0], st[0]))
         return False
     _finished(led, row, j, st)
     return True
@@ -900,13 +922,11 @@ def _finished(led: Ledger, row: dict[str, Any], j: dict[str, Any] | None, seen: 
     """The swarm's job has ended (or is listed no more): it, its envelope and the swarm closed — once: a swarm already
     closed (a cancel finished it while a tick read it) is left as it is, never rewritten from a stale row.
 
-    Its bill is recorded then, in the terms' unit at its rate, never below its queue's minimum charge
-    (`meter.billed_s`, Jobs mode's rule), for the time it ran: PBS keeps an ended job (`qstat -x`), so the larger of
-    the walltime PBS counted and its stime→obittime (0 only for a job that never started; meter_source "qstat", with its
-    exit status); a job no listing showed ended (Slurm's squeue drops it, PBS's history may) from its start to when it
-    was seen gone, never past its start + walltime (meter_source "times"). An end read late is billed to the job's end,
-    never to the read. Its start is taken from the reading too if no look saw it running. A job that ended while its
-    swarm was open ended on its own (`_ended_on_its_own`)."""
+    Its bill is the meter's, from the same listing (`_meter`: Jobs mode's reading — PBS's stime→obittime, never below
+    the queue's minimum charge); an end no listing showed keeps its last reading, and the rest of its worst case stays
+    held (status says "not known yet"). Recorded here: when it ended (PBS's obittime; else when it was seen gone, never
+    past its start + walltime: it is never requeued), its state and exit status — CANCELLED when our stop ended it —,
+    its start if no look saw it running, and why it ended (`_ended_on_its_own`)."""
     from .config import _parse_hhmmss
 
     sid = row["id"]
@@ -921,16 +941,11 @@ def _finished(led: Ledger, row: dict[str, Any], j: dict[str, Any] | None, seen: 
         end = seen.end
     else:   # seen gone now; it cannot have run past its walltime
         end = min(_now(), float(start) + limit) if start and limit else _now()
-    if start is not None and float(start) > end:   # a start read wrong (after its end): not known, never billed as 0
+    if start is not None and float(start) > end:   # a start read wrong (after its end): not known
         start = None
     if j is not None:
         upd: dict[str, Any] = {"state": "cancelled" if row["state"] == "closing" else "done", "ended_at": end,
                                "sched_state": "FINISHED"}
-        ran = max((seen.used_s or 0.0) if seen is not None else 0.0, end - float(start) if start else 0.0)
-        if read or start:
-            billed = meter.billed_s(ran, j.get("min_charge_h")) if ran > 0 or start else 0.0
-            upd.update(charged=round(float(j.get("rate") or 0.0) * billed / 3600.0, 6), committed=0.0,
-                       meter_source="qstat" if read else "times")
         if read and seen is not None:
             upd["exit_code"] = seen.exit
             if seen.exit is not None:   # its state by its exit status, as jobs mode reads PBS (an exit code shows)…
@@ -1412,7 +1427,6 @@ async def _read_gone(app: AppCtx, row: dict[str, Any]) -> bool:
     if got[0] == "GONE":
         _finished(led, row, j, got)
         return True
-    led.update_job(j["id"], sched_state=_WORD.get(got[0], got[0]))
     return False
 
 
@@ -1532,25 +1546,17 @@ async def status(app: AppCtx, agent: Agent, swarm_id: str) -> BatchStatus:
 
 
 def _billed_node_hours(row: dict[str, Any], job: dict[str, Any] | None, nodes: int) -> float | None:
-    """What the swarm's job has billed, in node-hours: its bill once it ended (`_finished`: its charge at its rate, per
-    node — read from PBS, or from its times); else its nodes × the time from the scheduler's start to now, never past
-    its walltime (a job cannot run longer) nor below its queue's minimum charge (`meter.billed_s`); 0 while it has not
-    started. None when it ended with no start read, or with a start after its end: "not known yet", never 0 for a
-    job that may have run."""
-    from .config import _parse_hhmmss
-
-    if job and job.get("meter_source") in ("qstat", "times") and float(job.get("rate") or 0.0) > 0:
-        return nodes * float(job.get("charged") or 0.0) / float(job["rate"])
-    end = float(job["ended_at"]) if job and job.get("ended_at") else _now()   # billed until its job ended
-    started = row.get("started_at")
-    if not started:
-        return None if job and job.get("ended_at") else 0.0
-    if end < float(started):
-        return None
-    ran = end - float(started)
-    if limit := _parse_hhmmss(_terms(row).walltime):
-        ran = min(ran, limit)
-    return nodes * meter.billed_s(ran, (job or {}).get("min_charge_h")) / 3600.0
+    """What the swarm's job has billed, in node-hours: its meter's last reading (`_meter`, each of the loop's looks) —
+    its charge at its rate, per node. 0 while nothing of it can have run. None when it may have run and no reading
+    says what: nothing read yet, or its end not read (the rest of its worst case then stays held): "not known yet",
+    never 0."""
+    if job is None:
+        return 0.0
+    rate = float(job.get("rate") or 0.0)
+    read = (job.get("meter_source") or "none") in ("qstat", "sacct") and rate > 0
+    if read and not (job.get("ended_at") and float(job.get("committed") or 0.0) > 1e-9):
+        return nodes * float(job.get("charged") or 0.0) / rate
+    return None if row.get("started_at") or job.get("ended_at") else 0.0
 
 
 def _unheard(row: dict[str, Any], nodes: list[dict[str, Any]], now: float) -> bool:
@@ -1724,16 +1730,14 @@ async def _tick_one(app: AppCtx, row: dict[str, Any], now: float) -> None:
             accrue(led, sid, now)
             _finished(led, row, j, got)
             return
-        if got is not None:
-            led.update_job(j["id"], sched_state=_WORD.get(got[0], got[0]),
-                           state="running" if got[0] in ("R", "RUNNING", "B") else j.get("state"))
-            if got[1] is not None and not row.get("started_at") and got[0] in ("R", "RUNNING", "B"):
-                begun = min(float(got[1]), now)   # once it runs (never an expected start), never after now
-                led.update_swarm(sid, started_at=begun)
-                for n in led.swarm_nodes(sid):    # a renewal just now is the newer sign of life
-                    led.update_swarm_node(sid, int(n["idx"]), acct_at=begun,
-                                          last_seen=max(float(n.get("last_seen") or 0.0), begun))
-                row = led.swarm(sid) or row
+        # (its state and bill: the meter's, read from the same listing by `_read_job`)
+        if got is not None and got[1] is not None and not row.get("started_at") and got[0] in ("R", "RUNNING", "B"):
+            begun = min(float(got[1]), now)   # once it runs (never an expected start), never after now
+            led.update_swarm(sid, started_at=begun)
+            for n in led.swarm_nodes(sid):    # a renewal just now is the newer sign of life
+                led.update_swarm_node(sid, int(n["idx"]), acct_at=begun,
+                                      last_seen=max(float(n.get("last_seen") or 0.0), begun))
+            row = led.swarm(sid) or row
     accrue(led, sid, now)
     if row.get("started_at"):
         try:

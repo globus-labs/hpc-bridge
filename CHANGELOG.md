@@ -35,6 +35,19 @@ installed plugin only when that version changes); git tags mark releases.
     session's own (whatever facility is bound). A single agent's stop on Anvil asked about another session's swarm on
     Aurora, and `cancel` ended it. The question names each swarm's facility, and says when one is another hpc-bridge
     session's, naming its coordinator.
+  - A running swarm's bill no longer freezes. Once Jobs mode's meter had read the swarm's job (`status("job-…")`, or a
+    stop with `swarms="keep"`), `status("swm-…")` reported that reading for as long as the job ran: 1 node-hour when 3
+    had billed.
+
+### Changed
+- **One meter for a swarm's job: Jobs mode's.** The swarm's look reads its job through the swarm's own endpoint and
+  meters it with Jobs mode's reading (`meter.job_reading`, recorded by `jobs.record_reading`); its own bill arithmetic
+  is gone, and `jobs.tick` leaves the row to it (`jobs.NOT_TICKED`), so one rule and one writer set its bill.
+  - Jobs mode's PBS reading takes the swarm's never-understate rules: an ended job ran the larger of its used walltime
+    and its stime→obittime (read under `TZ=UTC0`); with no obittime, until the read, never past its walltime. The
+    queue's minimum charge applies as before.
+  - An end no listing showed keeps its last reading and holds the rest of its worst case; `status("swm-…")` says "not
+    known yet" (never 0) rather than estimating from its times.
 
 ## 0.1.28 — 2026-12-04 — agent swarms on one shared job (live on Aurora); campaign pools (fake clusters only); the code review's fixes: spend never understated, state that survives, tcsh and csh logins (live on Anvil), one command per session, a lint for batch templates
 

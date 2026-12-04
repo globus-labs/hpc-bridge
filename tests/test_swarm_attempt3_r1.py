@@ -2,7 +2,8 @@
 
 What it pins (each written failing first, against bec3b05):
 1. An ended job's bill is the larger of PBS's used walltime and its start→end, start→end when PBS has none: never 0
-   for a job that ran (PBS may list an ended job with no used walltime).
+   for a job that ran (PBS may list an ended job with no used walltime). Since the code review's slice 7 that is Jobs
+   mode's meter reading (`meter.parse_pbs`), the swarm's job's one meter, so it is pinned there.
 2. ...and never below its queue's minimum charge (`min_charge_h`, which the swarm's terms quote): the rule Jobs mode's
    meter bills by (`meter.billed_s`).
 3. A node that does not answer says what is known: with a ticket the command started (poll it); without one it may
@@ -42,35 +43,36 @@ def _job_of(sid: str) -> dict:
 
 # ---- 1 and 2. the ended job's bill ------------------------------------------------------------------------------------
 
-async def _ended(w, g, monkeypatch, seen_used: float | None, *, ran_s: float, **over):
-    """A running swarm whose job ends `ran_s` after its start, read by PBS with `seen_used` s of used walltime."""
-    from hpc_bridge import swarm_nodes
+def _pbs_reading(job: dict, **top):
+    """Jobs mode's meter reading (the swarm's job's one meter since the code review's slice 7) of one PBS job 77, as
+    qstat -f -F json lists it under TZ=UTC0, at 4 per hour with a 2 h walltime."""
+    import json
 
-    out = await _running(w, g, monkeypatch, **over)
-    sid = out.swarm.swarm_id
-    led = _ledger()
-    row = led.swarm(sid)
-    w.clock.t = float(row["started_at"]) + ran_s
-    swarm_nodes._finished(led, row, _job_of(sid), swarm_nodes.Listed("GONE", None, 1, seen_used, None, listed=True))
-    return out, sid
+    from hpc_bridge import meter
 
-
-async def test_an_ended_job_bills_the_larger_of_its_used_walltime_and_its_start_to_end(tmp_path, monkeypatch):
-    g = _fake_globus(monkeypatch)
-    w = pbs_world(tmp_path)
-    _out, sid = await _ended(w, g, monkeypatch, 92.0, ran_s=165.0)             # PBS counted 92 s of a 165 s run
-    j = _job_of(sid)
-    assert j["charged"] == pytest.approx(float(j["rate"]) * 165 / 3600, abs=1e-6), j["charged"]
+    out = f"HPCB_QSTAT_BEGIN\n{json.dumps({**top, 'Jobs': {'77.pbs': job}})}\nHPCB_QSTAT_RC=0\n"
+    row = {"native_id": "77.pbs", "rate": 4.0, "worst_case": 8.0, "walltime_s": 7200.0}
+    return meter.job_reading(row, meter.parse_pbs(out))
 
 
-async def test_an_ended_job_with_no_used_walltime_bills_its_start_to_end(tmp_path, monkeypatch):
-    g = _fake_globus(monkeypatch)
-    w = pbs_world(tmp_path)
-    out, sid = await _ended(w, g, monkeypatch, None, ran_s=3600.0)             # e.g. a force-deleted job
-    st = await _as(w.app, COORD, "status", id=sid)
-    nodes = out.terms.nodes_per_job
-    assert st.swarm.billed_node_hours == pytest.approx(nodes * 1.0, abs=1e-4), st.swarm
-    assert _job_of(sid)["charged"] > 0
+def _utc(t: float) -> str:
+    return time.strftime("%a %b %e %H:%M:%S %Y", time.gmtime(t))             # as qstat prints it under TZ=UTC0
+
+
+T0 = 1_800_000_000.0
+
+
+def test_an_ended_job_bills_the_larger_of_its_used_walltime_and_its_start_to_end():
+    r = _pbs_reading({"job_state": "F", "Exit_status": 1, "stime": _utc(T0), "obittime": _utc(T0 + 165),
+                      "resources_used": {"walltime": "00:01:32"},               # PBS counted 92 s of a 165 s run
+                      "Resource_List": {"walltime": "02:00:00"}})
+    assert r.charged == pytest.approx(4.0 * 165 / 3600, abs=1e-6), r
+
+
+def test_an_ended_job_with_no_used_walltime_bills_its_start_to_end():
+    r = _pbs_reading({"job_state": "F", "Exit_status": 271, "stime": _utc(T0), "obittime": _utc(T0 + 3600),
+                      "Resource_List": {"walltime": "02:00:00"}})              # e.g. a force-deleted job
+    assert r.charged == pytest.approx(4.0, abs=1e-6) and r.committed == 0.0, r
 
 
 async def test_an_ended_job_bills_at_least_its_queues_minimum_charge(tmp_path, monkeypatch):

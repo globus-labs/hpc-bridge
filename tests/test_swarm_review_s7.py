@@ -21,6 +21,9 @@
 9. (C8) A stop asks about, and cancels, only the swarms on the endpoint it stops and its own session's: a single
    agent's stop on another facility never names or ends another session's swarm; on the same endpoint the question
    says whose it is.
+10. (C2, p8) One meter for the swarm's job: Jobs mode's reading (`meter.job_reading`), taken by the swarm's own look
+    through its endpoint; `jobs.tick` leaves the row to it. A status after Jobs mode read the job's envelope still
+    counts on (the live bill froze at that reading).
 """
 from __future__ import annotations
 
@@ -267,3 +270,48 @@ async def test_a_stop_asks_about_and_cancels_only_its_own_endpoints_swarms(tmp_p
     q = await server._stop_endpoint(w2.app)
     assert q.status == "needs_confirmation" and [s.swarm_id for s in q.swarms] == [sid], q
     assert "another hpc-bridge session" in (q.notice or ""), q.notice
+
+
+# ---- 10. (C2, p8) one meter for the swarm's job ---------------------------------------------------------------------------
+
+async def _minutes(w, sid, n: int) -> float:
+    """`n` minutes pass, the owner's loop and the coordinator both active every 10 minutes; the coordinator's view."""
+    from hpc_bridge import swarm_nodes
+
+    for _ in range(n // 10):
+        w.clock.advance(600)
+        await swarm_nodes.tick(w.app)
+        st = await _as(w.app, COORD, "status", id=sid)
+    return st.swarm.billed_node_hours
+
+
+async def test_the_live_bill_counts_on_after_jobs_mode_reads_the_swarms_job(tmp_path, monkeypatch):
+    from hpc_bridge.ledger import Ledger
+    from tests.swarm_world import swarm_job
+
+    g = _fake_globus(monkeypatch)
+    w = pbs_world(tmp_path)
+    sid = (await _running(w, g, monkeypatch, agents=2)).swarm.swarm_id     # 2 nodes, 2 h walltime
+    assert await _minutes(w, sid, 30) == pytest.approx(1.0, abs=0.01)      # 2 nodes × 0.5 h
+    jid = Ledger.open().swarm(sid)["job_id"]
+    via = await _as(w.app, COORD, "status", id=jid)                         # the agent looks at the swarm's job
+    assert via.kind == "job", via
+    assert await _minutes(w, sid, 60) == pytest.approx(3.0, abs=0.01)      # 1.5 h in: 3, never frozen at 1
+    assert swarm_job(w)["state"] == "RUNNING"
+
+
+async def test_jobs_mode_leaves_the_swarms_job_to_its_own_look_which_meters_it(tmp_path, monkeypatch):
+    from hpc_bridge import jobs, swarm_nodes
+    from hpc_bridge.ledger import Ledger
+
+    g = _fake_globus(monkeypatch)
+    w = pbs_world(tmp_path)
+    sid = (await _running(w, g, monkeypatch, agents=2)).swarm.swarm_id
+    led = Ledger.open()
+    jid = led.swarm(sid)["job_id"]
+    t = await jobs.tick(w.app)
+    assert jid not in t.readings                                            # one writer of the row's bill
+    w.clock.advance(1800)
+    await swarm_nodes.tick(w.app)                                           # the swarm's look: Jobs mode's reading
+    j = led.job(jid)
+    assert j["meter_source"] == "qstat" and j["charged"] == pytest.approx(float(j["rate"]) * 0.5, abs=1e-3), j
