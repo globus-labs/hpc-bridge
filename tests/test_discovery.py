@@ -415,6 +415,18 @@ def test_the_pbs_probe_counts_every_node_of_a_large_cluster(tmp_path):
     assert resources.refusal({resources.NODES: 200}, prod, named=["nodes_per_block"], word="queue") is None
 
 
+def test_a_pbsnodes_listing_cut_short_is_not_read_as_the_whole_cluster(tmp_path):
+    # review round 2: `timeout` cutting `pbsnodes -a` left an undercount that looked complete, and a request is
+    # refused against it ("more nodes than the queue has")
+    (tmp_path / "nodes.txt").write_text("".join(_PBS_NODE.format(n=f"x{3000 + i}c0s1b0n0") for i in range(3)))
+    out = _probe_with(tmp_path, {"qsub": "true", "qstat": _QSTAT_Q,
+                                 "pbsnodes": f'cat "{tmp_path}/nodes.txt"; exit 124'})   # as `timeout` ends it
+    draft, notes = parse_probe(out, ssh_host="polaris")
+    prod = {p.name: p for p in draft.partitions or []}["prod"]
+    assert prod.nodes is None and prod.cores == 64   # the shape it read stands; the queue's size is not known
+    assert any("`pbsnodes -a`" in n and "partial" in n for n in notes), notes
+
+
 @pytest.mark.parametrize("listing, loads", [
     # Lmod's documented terse decorations: an alias `name(@target)`; a forbidden module ` <F>` is never proposed
     ("/opt/modulefiles:\npython/\npython/{py}(@python/{py}.4)\npython/{py}.4\nuv/0.5.1 <F>\n", "python/{py}"),

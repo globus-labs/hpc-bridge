@@ -157,7 +157,7 @@ if command -v sbatch >/dev/null 2>&1; then
 fi
 if [ "$HPCB_S" = pbs ]; then  # not on Slurm: its slurm-torque wrappers answer these slowly, for nothing
 qstat -Q 2>/dev/null | awk 'NR>2 && $1!="" {print "QUEUE="$1}' || true
-hpcb_capped pbsnodes -a 2>/dev/null | awk '
+{ hpcb_capped pbsnodes -a 2>/dev/null; echo "PNODES_RC=$?" >&3; } | awk '
   function flush() {
     if (n != "") count[c "|" m "|" g "|" sh "|" q]++
     n = ""; c = ""; m = ""; g = ""; sh = ""; q = ""
@@ -377,6 +377,11 @@ def parse_probe(stdout: str, *, ssh_host: str) -> tuple[FacilityDetails, list[st
     if scheduler == "pbs":
         partitions = resources.classify_pbs(queues=f.get("QUEUE", []), nodes=f.get("PNODE", []),
                                             queue_attrs=f.get("PQUEUE", []), server_attrs=f.get("PSERVER", []))
+        rc = f.get("PNODES_RC", "0")
+        if rc != "0" and f.get("PNODE"):   # it listed some nodes, then ended early (124: its time cap)
+            partitions = [p.model_copy(update={"nodes": None}) for p in partitions]
+            notes.append(f"nodes: `pbsnodes -a` did not finish (exit {rc}), so each queue's node count would be "
+                         "partial: it is left unknown, and the node shapes are from the nodes it listed.")
     else:
         # the cluster's own memory cap (slurm.conf): Slurm falls back to it on a partition that sets none of its own
         partitions = resources.classify_slurm(select_type=f.get("SELECT_TYPE"), select_params=f.get("SELECT_PARAMS"),

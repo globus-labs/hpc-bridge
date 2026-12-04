@@ -48,7 +48,8 @@ installed plugin only when that version changes); git tags mark releases.
   IDS sees each step decode base64 and `eval` it; the vault's facility-remote note says why.
 - **A PBS probe counts every node** (code review 2026-12, #13). It kept the first 4,000 lines of `pbsnodes -a`, about
   130 nodes of a 560-node cluster, so a valid `nodes=200` was refused as more than the queue has. The login node now
-  counts the nodes of each shape and sends one row per shape.
+  counts the nodes of each shape and sends one row per shape. A listing its time cap cut short leaves each queue's
+  node count unknown, and the proposal says so, rather than refusing a request against a partial count.
 - **A decorated module name no longer breaks the proposed env_setup** (code review 2026-12, #14). Lmod's terse
   `module -t avail` marks an alias `python/3.13(@python/3.13.4)` and Environment Modules a default `(default)`; the
   proposal pasted that into `module load …`, a bash syntax error. The decoration is dropped, a forbidden module (`<F>`,

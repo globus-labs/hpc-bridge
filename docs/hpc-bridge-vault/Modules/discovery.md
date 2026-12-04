@@ -32,7 +32,9 @@ config`: a partition with no cap of its own falls back to it — review round of
 -o`) and `QOS=` (`sacctmgr -nP show qos format=Name,MaxTRES,MaxTRESPU`), each capped by `hpcb_capped`; on PBS only
 (not on a Slurm site's slurm-torque wrappers) `PNODE=` (`pbsnodes -a`, counted on the login node: one row per node shape
 — ncpus, mem, ngpus, sharing, queue — with its count; until code review 2026-12, #13, the first 4,000 lines were kept,
-about 130 nodes of a 560-node cluster, and a 200-node request was refused), `PQUEUE=` (`qstat -Qf`
+about 130 nodes of a 560-node cluster, and a 200-node request was refused; `PNODES_RC=` is `pbsnodes`'s own exit, and
+one that did not finish leaves each queue's `nodes` unknown, with a note, rather than a partial count that looks whole),
+`PQUEUE=` (`qstat -Qf`
 resources_default/max) and `PSERVER=` (`qstat -Bf`). `parse_probe` classifies them with [[resources]] `classify_slurm` / `classify_pbs` into the draft's
 `partitions` and adds `resources.summary` to the notes. The live Anvil probe is the fixture
 (`tests/resource_fixtures/anvil-probe.txt`).
