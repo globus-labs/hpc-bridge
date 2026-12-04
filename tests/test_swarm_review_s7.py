@@ -18,6 +18,9 @@
    counterpart could never be laid down nor its job submitted, so the user is never sent to a sign-in for it.
 8. (C9) An exchange of the user's own with no auth (`HPC_BRIDGE_EXCHANGE_URL` set, no scope) needs no token: a swarm
    through it opens, and no credential is written.
+9. (C8) A stop asks about, and cancels, only the swarms on the endpoint it stops and its own session's: a single
+   agent's stop on another facility never names or ends another session's swarm; on the same endpoint the question
+   says whose it is.
 """
 from __future__ import annotations
 
@@ -232,3 +235,35 @@ async def test_an_exchange_of_the_users_own_with_no_auth_needs_no_token(tmp_path
     out = await _open(w, g)
     assert out.phase == "open" and out.job is not None, out
     assert not (counterpart_dir(w) / "credential").exists()                 # nothing to write
+
+
+# ---- 9. (C8) a stop's swarms are its endpoint's --------------------------------------------------------------------------
+
+async def test_a_stop_asks_about_and_cancels_only_its_own_endpoints_swarms(tmp_path, monkeypatch):
+    from hpc_bridge import server
+    from hpc_bridge.ledger import Ledger
+    from tests.swarm_world import new_server
+
+    g = _fake_globus(monkeypatch)
+    wa = pbs_world(tmp_path / "a")
+    sid = (await _running(wa, g, monkeypatch, agents=1)).swarm.swarm_id     # a swarm on Aurora, this session's
+    import os
+
+    from hpc_bridge.ledger import Owner
+
+    wb = pbs_world(tmp_path / "b")                                          # another session: a single agent on Anvil
+    wb.app.machine, wb.app.state.endpoint_id = "anvil-small", EID_B
+    wb.app.batch_owner = Owner(host=Owner.here().host, pid=os.getpid() + 200_000)   # its own process
+    wb.app.ledger = Ledger.open()
+    st = await server._stop_endpoint(wb.app)
+    assert st.status != "needs_confirmation" and not st.swarms, st         # nothing of Aurora's swarm is asked
+    await server._stop_endpoint(wb.app, swarms="cancel")
+    from tests.swarm_world import swarm_job
+
+    assert Ledger.open().swarm(sid)["state"] == "open"                      # never ended from Anvil
+    assert swarm_job(wa)["state"] == "RUNNING"                              # its job untouched
+
+    w2 = new_server(wa, first_gone=False)                                   # another live session on Aurora's endpoint
+    q = await server._stop_endpoint(w2.app)
+    assert q.status == "needs_confirmation" and [s.swarm_id for s in q.swarms] == [sid], q
+    assert "another hpc-bridge session" in (q.notice or ""), q.notice

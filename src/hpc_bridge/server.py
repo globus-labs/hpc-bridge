@@ -1460,8 +1460,12 @@ STOP_BUDGET_S = 300.0   # a stop's whole Jobs-mode work around the block release
 
 
 def _swarm_question(app: AppCtx, rows: list[dict], op: str) -> EndpointStatus:
-    """A stop or teardown while a swarm's job can bill: it asks and changes nothing (swarm phase 3, D15)."""
-    named = ", ".join(f"{r['id']} (job {(_swarm_native(app, r) or 'being submitted')})" for r in rows)
+    """A stop or teardown while a swarm's job can bill: it asks and changes nothing (swarm phase 3, D15), naming each
+    swarm's facility, and a swarm another hpc-bridge session runs as such."""
+    named = ", ".join(f"{r['id']} (job {(_swarm_native(app, r) or 'being submitted')} on {r.get('facility')}"
+                      + ("" if swarm_nodes._owner_is_me(app, r) else
+                         f"; another hpc-bridge session's, coordinator {swarm_nodes._coordinator(r) or '?'}") + ")"
+                      for r in rows)
     keep = ("keeps it running to its deadline (draining, never down)" if op == "stop" else
             "tears the endpoint down and leaves the swarm's job running with no lifecycle channel from here: only its "
             "counterparts' end() and their dead-man switch end it, at the latest its walltime")
@@ -1480,8 +1484,9 @@ def _swarm_native(app: AppCtx, row: dict) -> str | None:
 
 async def _swarms_for_stop(app: AppCtx, swarms: str | None, op: str
                            ) -> tuple[EndpointStatus | None, list[dict], list[dict]]:
-    """(the question to answer, or None; the swarms kept; the swarms cancelled) for a stop or teardown."""
-    rows = swarm_nodes.live(app)
+    """(the question to answer, or None; the swarms kept; the swarms cancelled) for a stop or teardown: the swarms on
+    the endpoint it stops and this session's own (`swarm_nodes.for_stop`), never another session's elsewhere."""
+    rows = swarm_nodes.for_stop(app)
     if not rows:
         return None, [], []
     if swarms not in ("cancel", "keep"):
@@ -1518,7 +1523,7 @@ def _after_swarms(app: AppCtx, st: EndpointStatus, kept: list[dict], cancelled: 
 
 async def _stop_endpoint(app: AppCtx, jobs: str | None = None, handoffs: str | None = None,
                          campaigns: str | None = None, swarms: str | None = None) -> EndpointStatus:
-    if (app.state.endpoint_id is not None and swarms is None and swarm_nodes.live(app)):
+    if (app.state.endpoint_id is not None and swarms is None and swarm_nodes.for_stop(app)):
         q, _k, _c = await _swarms_for_stop(app, None, "stop")
         if q is not None:
             return q
@@ -2234,7 +2239,7 @@ async def stop_endpoint(ctx: Context, jobs: Literal["cancel", "keep"] | None = N
 
 async def _teardown_endpoint(app: AppCtx, handoffs: str | None = None,
                              campaigns: str | None = None, swarms: str | None = None) -> EndpointStatus:
-    if app.teardown_task is None and app.state.endpoint_id is not None and swarm_nodes.live(app):
+    if app.teardown_task is None and app.state.endpoint_id is not None and swarm_nodes.for_stop(app):
         q, kept, cancelled = await _swarms_for_stop(app, swarms, "teardown")
         if q is not None:
             return q

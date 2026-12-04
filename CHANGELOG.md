@@ -31,6 +31,10 @@ installed plugin only when that version changes); git tags mark releases.
     endpoint), before the user is sent to a sign-in; its collect could only fail there.
   - An Academy exchange of the user's own with no auth (`HPC_BRIDGE_EXCHANGE_URL` set, no `HPC_BRIDGE_EXCHANGE_SCOPE`)
     works: it needs no token, and every submit through it was refused `no_exchange`.
+  - A stop or teardown asks about, and with `swarms="cancel"` ends, only the swarms on the endpoint it stops and the
+    session's own (whatever facility is bound). A single agent's stop on Anvil asked about another session's swarm on
+    Aurora, and `cancel` ended it. The question names each swarm's facility, and says when one is another hpc-bridge
+    session's, naming its coordinator.
 
 ## 0.1.28 — 2026-12-04 — agent swarms on one shared job (live on Aurora); campaign pools (fake clusters only); the code review's fixes: spend never understated, state that survives, tcsh and csh logins (live on Anvil), one command per session, a lint for batch templates
 

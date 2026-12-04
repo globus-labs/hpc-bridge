@@ -2035,3 +2035,9 @@ def live(app: AppCtx) -> list[dict[str, Any]]:
     state dir) means none: a single agent's stop never fails on a look for swarms."""
     led = batch.ledger_if_any(app)
     return [] if led is None else [r for r in led.swarms(states=("open", "closing")) if r.get("job_id")]
+
+
+def for_stop(app: AppCtx) -> list[dict[str, Any]]:
+    """The live swarms a stop or teardown asks about, and may end: those on the endpoint it stops (any session's), and
+    those this process looks after, whatever facility is bound now. Never another session's swarm elsewhere."""
+    return [r for r in live(app) if r.get("endpoint_id") == app.state.endpoint_id or _owner_is_me(app, r)]
