@@ -52,7 +52,10 @@ jobs:
         run: |
           # Newer npm skips a package's install scripts unless allowed; Claude Code's postinstall sets up claude.exe
           # (seen on windows-11-arm 2026-10-15: "Program 'claude.exe' failed to run"). Older npm ignores the flag.
-          npm install -g --allow-scripts=@anthropic-ai/claude-code @anthropic-ai/claude-code
+          # Pinned to 2.1.336: 2.1.337 (2026-12-04) reports a plugin's MCP server as "Not checked (folder not trusted;
+          # run `claude` here)" in `claude mcp list` instead of connecting to it, and no documented flag or setting
+          # trusts a folder non-interactively. Unpin once a release connects again (2.1.336 printed "✔ Connected").
+          npm install -g --allow-scripts=@anthropic-ai/claude-code @anthropic-ai/claude-code@2.1.336
           claude --version
 
       - name: Claude Code loads the plugin and connects to its server

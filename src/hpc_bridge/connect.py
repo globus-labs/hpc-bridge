@@ -23,7 +23,7 @@ import sys
 import time
 from dataclasses import dataclass
 
-from . import binding, config, earlier, login_gate, warmth
+from . import binding, config, earlier, login_gate, reach, warmth
 from .catalog.entry import CatalogEntry
 from .catalog.parsers import PARSERS
 from .context import (
@@ -702,7 +702,10 @@ async def _connect(
     # Blocks an EARLIER server process left on this endpoint (hpc_bridge.earlier): checked against the scheduler through
     # the login endpoint just proven (one command, only while such a record is open), and named first — so this answer
     # never says "Nothing is started or billed yet" while one bills (live 2026-11, job 40), and says whether a yes to
-    # the next block's terms reuses it.
+    # the next block's terms reuses it. After them, with the reach tools off, reach work another session left open, with
+    # the tools that see and end it (hpc_bridge.reach): named too, never "nothing billed".
+    if reach_note := reach.open_work_note(app):
+        reuse_note, still = reach_note + reuse_note, True
     if app.state.endpoint_id is not None:
         await earlier.refresh(app, app.state.endpoint_id, run_login, force=True)
         if earlier_note := earlier.connect_note(app):
@@ -818,10 +821,13 @@ async def _connect_mep(app: AppCtx, facility: str, fac, *, left: bool = False) -
                 "contact the facility / check its status page, then connect_facility again."
             ),
         )
-    tmpl = ""
+    # reach work another session left open, read now the attach has bound the endpoint (its handoffs are the bound
+    # endpoint's): named first, with the tools that see and end it, and never "nothing billed" (hpc_bridge.reach)
+    tmpl = reach.open_work_note(app)
+    left = left or bool(tmpl)
     if getattr(fac, "display_name", None) or getattr(fac, "endpoint_version", None):
-        tmpl = (f"Facility endpoint: {getattr(fac, 'display_name', None) or 'unnamed'}"
-                + (f" (v{fac.endpoint_version})" if getattr(fac, "endpoint_version", None) else "") + ". ")
+        tmpl += (f"Facility endpoint: {getattr(fac, 'display_name', None) or 'unnamed'}"
+                 + (f" (v{fac.endpoint_version})" if getattr(fac, "endpoint_version", None) else "") + ". ")
     # Read the terms first: fitting the config to the facility's schema notes what it drops (a key the schema has no
     # place for) and how the worker is pinned — said here, before any spend, with the facility's other notes.
     terms = _next_block_terms(app)

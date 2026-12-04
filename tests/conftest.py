@@ -26,6 +26,10 @@ _GC_TOUCHED: list[tuple[str, str]] = []
 
 os.environ["HPC_BRIDGE_TEST_GUARD"] = "1"
 os.environ.setdefault("HPC_BRIDGE_STATE_DIR", tempfile.mkdtemp(prefix="hpcb-test-state-"))
+# The reach tools are opt-in (config.reach, read once as hpc_bridge.server is imported): the unit tier's `server.mcp`
+# registers every tool, since many tests call the reach tools through it. tests/test_reach_opt_in.py builds servers of
+# its own to test the default, reach off. An AppCtx a test builds is reach off (its default) unless the test says so.
+os.environ["HPC_BRIDGE_REACH"] = "1"
 _SCRATCH_GC = tempfile.mkdtemp(prefix="hpcb-test-gc-")
 os.environ["GLOBUS_COMPUTE_USER_DIR"] = _SCRATCH_GC
 os.environ["HPC_BRIDGE_USER_DIR"] = _SCRATCH_GC

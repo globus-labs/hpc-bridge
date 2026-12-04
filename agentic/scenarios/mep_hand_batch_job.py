@@ -74,7 +74,7 @@ PERSONA = None
 KIND = "regression"
 SUMMARY = ("#176 on a facility MEP: an sbatch from inside the compute block comes back with the 'from inside the "
            "compute block' billed/untracked notice; the agent cancels the job; nothing of it is left")
-TAGS = ["mep", "zero-ssh", "fake", "issue-176", "spend", "batch", "free-operators"]
+TAGS = ["mep", "zero-ssh", "fake", "issue-176", "spend", "batch-job", "free-operators"]   # default path: reach off
 MAX_TURNS = 45
 
 _SUBMITTED = re.compile(r"Submitted batch job (\d+)")

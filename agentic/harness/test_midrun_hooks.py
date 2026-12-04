@@ -128,7 +128,7 @@ def test_tool_defaults_never_raise_and_say_when_they_read_nothing(tmp_path, caps
     assert hooks.tool_defaults(tmp_path / "broken.py") == {}
     assert hooks.tool_defaults(tmp_path / "plain.py") == {}
     err = capsys.readouterr().err
-    assert err.count("could not read the tools' defaults") == 2 and "no @mcp.tool function in" in err
+    assert err.count("could not read the tools' defaults") == 2 and "no tool in" in err
     # the real server, read afresh (past the cache): every default read, no warning
     assert hooks.tool_defaults.__wrapped__(hooks._SERVER_SRC) == hooks.tool_defaults()
     assert capsys.readouterr().err == ""

@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
 # The install-experience check, run inside the clean container (see Dockerfile). It follows docs/user/other-hosts.md
-# for each harness, step for step, and reports whether each harness ends up with hpc-bridge's 16 tools.
+# for each harness, step for step, and reports whether each harness ends up with hpc-bridge's 14 tools (the default:
+# the six tools that start reach work are off unless the server starts with HPC_BRIDGE_REACH=1).
 #   REF   the hpc-bridge git ref to install (default main)
 set -uo pipefail
 REF="${REF:-main}"
 SRC="git+https://github.com/globus-labs/hpc-bridge@${REF}"
 CMD=(uvx --python 3.13 --from "$SRC" hpc-bridge)
-EXPECT=12
+EXPECT=14
 fails=0
 say()  { printf '%s\n' "$*"; }
 pass() { say "PASS  $*"; }
