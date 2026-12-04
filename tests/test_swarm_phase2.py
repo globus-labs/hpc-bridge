@@ -20,11 +20,11 @@ The surface these tests are written against (the stage-A checkpoint fixes it):
   given (unchanged); a named agent's is its own, never another agent's. NO tool gains an argument for this.
 - The spend floor and the busy guard are per agent: one agent's yes never covers another agent's call.
 - MCP tool 19, `open_swarm` (flat arguments, HPC vocabulary): agents (required), walltime ("HH:MM:SS", required),
-  nodes_per_agent (1), job_per_agent (False: ONE job of agents × nodes_per_agent nodes, the agents share it; True: a
-  job of nodes_per_agent nodes per agent), queue (the facility's default), account (the session's), cap (the worst
+  nodes_per_agent (1; ONE job of agents × nodes_per_agent nodes, the agents share it — the code review's slice 7
+  removed the unbuilt job-per-agent mode), queue (the facility's default), account (the session's), cap (the worst
   case), deadline_hours (the walltime; at most 168), swarm_id (to collect the user's confirmation). Answers
   `models.SwarmResult` {phase: needs_confirmation | open | refused, reason, swarm: {swarm_id "swm-"+12 hex, state
-  requested | open, coordinator, requested_at}, terms: {agents, nodes_per_agent, job_per_agent, jobs, nodes_per_job,
+  requested | open, coordinator, requested_at}, terms: {facility, agents, nodes_per_agent, jobs, nodes_per_job,
   walltime, queue, account, request (the scheduler line, as a user writes it), hours_per_agent, deadline_hours,
   at_deadline ("drain"), dead_man_minutes (60, D19), cap, unit, rate (per node-hour), worst_case, binds}, digest,
   confirm_command, notice}. reason: needs_confirmation — out_of_band | confirmation_invalid; refused — swarm_worker |
@@ -75,7 +75,7 @@ COORD, W1, W2 = "conv-coordinator-0001", "conv-worker-0001", "conv-worker-0002"
 USER = "b6f1c2d4-1111-4a2b-8c3d-000000000001"     # the hpc-bridge login's Globus identity
 OTHER = "b6f1c2d4-1111-4a2b-8c3d-000000000002"    # someone else's
 SWM = re.compile(r"^swm-[0-9a-f]{12}$")
-# ONE 2-node job the two agents share, 2 h (swarm phase 3: a separate-mode swarm, a job per agent, is refused at ask)
+# ONE 2-node job the two agents share, 2 h (a swarm's only mode)
 TERMS = {"agents": 2, "walltime": "02:00:00"}
 
 # the 18 tools of 0.1.27 and the arguments each REQUIRES: phase 2 adds none to any of them
@@ -488,7 +488,7 @@ async def test_the_terms_are_the_scheduler_request_a_user_would_write(tmp_path, 
     _fake_globus(monkeypatch)
     w = _world(tmp_path)
     t = (await _ask(w)).terms                              # ONE 2-node job they share, 2 h, the default queue
-    assert (t.agents, t.nodes_per_agent, t.job_per_agent, t.jobs, t.nodes_per_job) == (2, 1, False, 1, 2)
+    assert (t.agents, t.nodes_per_agent, t.jobs, t.nodes_per_job) == (2, 1, 1, 2)
     assert (t.walltime, t.queue, t.deadline_hours) == ("02:00:00", "main", 2.0)      # deadline: the walltime
     assert "sbatch" in t.request and "--nodes=2" in t.request and "02:00:00" in t.request and "main" in t.request
     assert t.hours_per_agent == 2.0                        # node-hours: its nodes × the walltime
@@ -496,7 +496,7 @@ async def test_the_terms_are_the_scheduler_request_a_user_would_write(tmp_path, 
     assert t.worst_case == pytest.approx(t.jobs * t.nodes_per_job * 2.0 * t.rate)
     assert t.cap == pytest.approx(t.worst_case)            # no cap named: the worst case
     assert "hpc-bridge" in t.binds and "start" in t.binds
-    one = (await _ask(w, agents=3, walltime="01:00:00", job_per_agent=False)).terms   # ONE job the agents share
+    one = (await _ask(w, agents=3, walltime="01:00:00")).terms                # ONE job the agents share
     assert (one.jobs, one.nodes_per_job) == (1, 3) and "--nodes=3" in one.request
     assert one.worst_case == pytest.approx(3 * 1.0 * one.rate)
 
@@ -787,7 +787,7 @@ def test_open_swarm_is_the_one_new_tool_with_few_flat_arguments():
     assert "open_swarm" in tools and len(tools) == 20, sorted(tools)          # phase 3 adds assign_node
     schema = tools["open_swarm"].inputSchema
     props = schema["properties"]
-    assert set(props) == {"agents", "walltime", "nodes_per_agent", "job_per_agent", "queue", "account", "cap",
+    assert set(props) == {"agents", "walltime", "nodes_per_agent", "queue", "account", "cap",
                           "deadline_hours", "dead_man_minutes", "swarm_id"}, sorted(props)   # phase 3: D19's
     assert sorted(schema.get("required", [])) == []      # swarm_id alone collects; the rest is checked in the tool
     flat = {"string", "integer", "number", "boolean", "null"}

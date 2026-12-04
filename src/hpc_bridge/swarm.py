@@ -6,8 +6,9 @@ What it is: a swarm is several agents of one harness working through one hpc-bri
 account) and its worst case, and opens only after the USER confirms those exact terms in their own terminal —
 `hpc-bridge confirm <swarm_id>`, a fresh Globus sign-in in their browser (hpc_bridge.confirm). A yes the agent relays
 (confirm_spend) never opens one: a harness can run tool calls with no prompt, so a tool call proves nothing about the
-user. Only a shared swarm (one job the agents share) is built, and only for a client that names its agents (`_meta`):
-others are refused at ask. Collecting the user's confirmation submits the swarm's one job (hpc_bridge.swarm_nodes).
+user. A swarm is one job the agents share, for a client that names its agents (`_meta`): others are refused at ask.
+Collecting the user's confirmation submits the swarm's one job (hpc_bridge.swarm_nodes), on the facility and endpoint
+it was asked on, and nowhere else.
 While a swarm is open, every other agent of it is refused spend, and its coordinator's other billed paths are refused
 too (`swarm_open`: the swarm's budget is the one the user confirmed). It ends at its deadline — its token's iat (the
 user's sign-in) plus the terms' deadline_hours —, when its coordinator cancels it (`cancel("swm-…")`) or the user
@@ -160,12 +161,12 @@ def _request_line(scheduler: str, nodes: int, walltime: str, queue: str | None, 
     return " ".join(parts)
 
 
-def terms_for(app: AppCtx, *, agents: Any, walltime: Any, nodes_per_agent: Any = 1, job_per_agent: Any = False,
-              queue: Any = None, account: Any = None, cap: Any = None, deadline_hours: Any = None,
-              dead_man_minutes: Any = 60, coordinator: str = "") -> SwarmTerms:
-    """open_swarm's arguments, checked, as the swarm's terms — the coordinator's agent id among them, so the user's
-    confirmation covers who asked. Refused by name (SwarmRefusal, `invalid`). Separate mode is refused by open_swarm
-    (and at collect): not built yet."""
+def terms_for(app: AppCtx, *, agents: Any, walltime: Any, nodes_per_agent: Any = 1, queue: Any = None,
+              account: Any = None, cap: Any = None, deadline_hours: Any = None, dead_man_minutes: Any = 60,
+              coordinator: str = "") -> SwarmTerms:
+    """open_swarm's arguments, checked, as the swarm's terms: ONE job of agents × nodes_per_agent nodes the agents
+    share — the coordinator's agent id among them, so the user's confirmation covers who asked. Refused by name
+    (SwarmRefusal, `invalid`)."""
     n_agents = _count("agents", agents, what="how many agents may hold nodes at once")
     per_agent = _count("nodes_per_agent", nodes_per_agent, what="the nodes each agent holds")
     lo, hi = DEAD_MAN_MINUTES
@@ -182,7 +183,6 @@ def terms_for(app: AppCtx, *, agents: Any, walltime: Any, nodes_per_agent: Any =
     wall_h = float(_parse_hhmmss(wt)) / 3600.0
     if wall_h <= 0:
         raise SwarmRefusal("invalid", "walltime must be more than 0, as HH:MM:SS")
-    one_job_each = bool(job_per_agent)
     try:
         deadline = wall_h if deadline_hours is None else float(deadline_hours)
     except (TypeError, ValueError):
@@ -193,8 +193,7 @@ def terms_for(app: AppCtx, *, agents: Any, walltime: Any, nodes_per_agent: Any =
     if wall_h > deadline + 1e-9:
         raise SwarmRefusal("invalid", f"walltime {wt} is longer than the deadline ({deadline:g} h): ask for a shorter "
                            f"walltime or a later deadline_hours (at most {MAX_DEADLINE_H:g})")
-    n_jobs = n_agents if one_job_each else 1
-    per_job = per_agent if one_job_each else n_agents * per_agent
+    n_jobs, per_job = 1, n_agents * per_agent   # one job the agents share
     try:
         spec = jobs.spec_of(app, command="true", session_id="default", account=account, partition=queue,
                             nodes=per_job, cores=None, memory_gb=None, gpus=None, whole_node=True, walltime=wt,
@@ -221,7 +220,7 @@ def terms_for(app: AppCtx, *, agents: Any, walltime: Any, nodes_per_agent: Any =
                               if spec.min_charge_h and spec.min_charge_h > wall_h else "")
     basis = f"{n_jobs} job(s) × {per_job} node(s) × {rate:g} per node-hour × {hours}"
     return SwarmTerms(facility=jobs.facility_key(app), scheduler=jobs.scheduler_of(app), coordinator=coordinator,
-                      agents=n_agents, nodes_per_agent=per_agent, job_per_agent=one_job_each, jobs=n_jobs,
+                      agents=n_agents, nodes_per_agent=per_agent, jobs=n_jobs,
                       nodes_per_job=per_job, walltime=wt, queue=spec.partition, account=spec.account,
                       request=_request_line(jobs.scheduler_of(app), per_job, wt, spec.partition, spec.account),
                       hours_per_agent=per_agent * wall_h, deadline_hours=deadline, cap=cap_v,
@@ -517,10 +516,6 @@ async def _settle(app: AppCtx, led: Ledger, row: dict[str, Any], *, collect: boo
         return SwarmResult(phase="refused", reason="other_facility",
                            swarm=_info(row, as_requested=row["state"] != "open"), notice=other)
     if row["state"] == "requested":
-        if terms.job_per_agent:   # separate mode is not built: such a swarm is never opened, whatever wrote its row
-            led.close_swarm(sid, reason="separate mode is not built")
-            return SwarmResult(phase="refused", reason="separate_mode", swarm=_info(led.swarm(sid) or row), notice=(
-                "Separate mode (job_per_agent=True) isn't built yet: this swarm is closed. Ask for a shared swarm."))
         if (over := swarm_nodes.ceiling_refusal(app, terms)) is not None:
             return SwarmResult(phase="refused", reason="envelope_ceiling", swarm=_info(row, as_requested=True),
                                notice=f"Not opened, nothing was submitted: {over}.")
@@ -540,8 +535,8 @@ async def _settle(app: AppCtx, led: Ledger, row: dict[str, Any], *, collect: boo
 
 
 async def open_swarm(app: AppCtx, agent: Agent, *, agents: Any = None, walltime: Any = None, nodes_per_agent: Any = 1,
-                     job_per_agent: Any = False, queue: Any = None, account: Any = None, cap: Any = None,
-                     deadline_hours: Any = None, dead_man_minutes: Any = 60, swarm_id: Any = None) -> SwarmResult:
+                     queue: Any = None, account: Any = None, cap: Any = None, deadline_hours: Any = None,
+                     dead_man_minutes: Any = 60, swarm_id: Any = None) -> SwarmResult:
     """The tool's work: a new request (terms → needs_confirmation; the same request again is the same swarm), or —
     with `swarm_id` — the coordinator collecting the user's confirmation (open: its job submitted), never on a relayed
     yes."""
@@ -577,14 +572,10 @@ async def open_swarm(app: AppCtx, agent: Agent, *, agents: Any = None, walltime:
             "A swarm is for a harness that names each of its agents (in its requests' MCP _meta); this client names "
             "none, so it is one agent and could never use a swarm's nodes. Run its work with ensure_endpoint_up and "
             "run_shell, or submit_job. Nothing was recorded."))
-    if job_per_agent:
-        return SwarmResult(phase="refused", reason="separate_mode", notice=(
-            "Separate mode (job_per_agent=True: a job per agent) isn't built yet: use a shared swarm "
-            "(job_per_agent=False: one job the agents share). Nothing was recorded."))
     try:
-        terms = terms_for(app, agents=agents, walltime=walltime, nodes_per_agent=nodes_per_agent,
-                          job_per_agent=job_per_agent, queue=queue, account=account, cap=cap,
-                          deadline_hours=deadline_hours, dead_man_minutes=dead_man_minutes, coordinator=agent.id)
+        terms = terms_for(app, agents=agents, walltime=walltime, nodes_per_agent=nodes_per_agent, queue=queue,
+                          account=account, cap=cap, deadline_hours=deadline_hours,
+                          dead_man_minutes=dead_man_minutes, coordinator=agent.id)
     except SwarmRefusal as exc:
         return SwarmResult(phase="refused", reason=exc.reason, notice=f"{exc.notice}. Nothing was recorded.")
     if (over := swarm_nodes.ceiling_refusal(app, terms)) is not None:

@@ -1063,9 +1063,6 @@ async def assign(app: AppCtx, agent: Agent, swarm_id: str, worker: str) -> NodeR
                                              "it) gives its nodes out. Ask the coordinator.", swarm_id)
     touch(app, agent, row)
     t = _terms(row)
-    if t.job_per_agent:
-        return _node_refusal("separate_mode", "Separate mode (job_per_agent=True) isn't built yet: use a shared swarm "
-                                              "(one job the agents share).", swarm_id)
     if row["state"] != "open":
         return _node_refusal("closed", f"Swarm {swarm_id} is {row['state']}: it gives out no node. Ask for a new one "
                                        "with open_swarm.", swarm_id)

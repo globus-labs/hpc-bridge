@@ -62,6 +62,8 @@ installed plugin only when that version changes); git tags mark releases.
   consented to the exchange by hand (`token()`, `token_expiry`, `_exchange_auth`, `ExchangeUnavailable`) — is gone,
   with `HPC_BRIDGE_EXCHANGE_RESOURCE_SERVER` (the scope URL names its resource server). Also gone: `SignedIn.claims`
   (always empty), the unused `DEAD_MAN_MIN`/`DEAD_MAN_MAX` and `ORPHAN`, and an `except` that could never run.
+- **`open_swarm`'s `job_per_agent` (separate mode), never built.** It was an argument, a terms field and three
+  refusals (`separate_mode`). One job the agents share is the only mode; the confirm text says so.
 
 ## 0.1.28 — 2026-12-04 — agent swarms on one shared job (live on Aurora); campaign pools (fake clusters only); the code review's fixes: spend never understated, state that survives, tcsh and csh logins (live on Anvil), one command per session, a lint for batch templates
 

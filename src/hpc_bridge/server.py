@@ -3571,11 +3571,12 @@ async def open_campaign(ctx: Context, pool: CampaignPool | None = None, envelope
 
 @mcp.tool()
 async def open_swarm(ctx: Context, agents: int | None = None, walltime: str | None = None, nodes_per_agent: int = 1,
-                     job_per_agent: bool = False, queue: str | None = None, account: str | None = None,
-                     cap: float | None = None, deadline_hours: float | None = None, dead_man_minutes: int = 60,
+                     queue: str | None = None, account: str | None = None, cap: float | None = None,
+                     deadline_hours: float | None = None, dead_man_minutes: int = 60,
                      swarm_id: str | None = None) -> SwarmResult:
-    """Ask for a swarm: several agents of this harness, each holding its own nodes of ONE job they share, under one
-    budget the user confirms in their own terminal (a fresh Globus sign-in), never through this chat.
+    """Ask for a swarm: several agents of this harness, each holding its own nodes of ONE job they share, on the
+    facility bound now, under one budget the user confirms in their own terminal (a fresh Globus sign-in), never
+    through this chat.
 
     `agents` and `walltime` (HH:MM:SS) are required; `queue`, `account`, `cap`, `deadline_hours` (at most 47) and
     `dead_man_minutes` (15 to 1440: how long the job outlives silence from here) have defaults.
@@ -3585,7 +3586,7 @@ async def open_swarm(ctx: Context, agents: int | None = None, walltime: str | No
     assign_node. Meanwhile your other billed paths are refused (swarm_open). End it with cancel("swm-…")."""
     try:
         return await swarm.open_swarm(ctx.request_context.lifespan_context, resolve_agent(ctx), agents=agents,
-                                      walltime=walltime, nodes_per_agent=nodes_per_agent, job_per_agent=job_per_agent,
+                                      walltime=walltime, nodes_per_agent=nodes_per_agent,
                                       queue=queue, account=account, cap=cap, deadline_hours=deadline_hours,
                                       dead_man_minutes=dead_man_minutes, swarm_id=swarm_id)
     except Exception as exc:  # noqa: BLE001 - never crash the tool; return a structured refusal

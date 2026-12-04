@@ -60,9 +60,9 @@ The surface these tests are written against (the stage-A checkpoint and the user
   makes a stop ask first, naming it (`EndpointStatus.swarms`), changing nothing. Its job is named under `swarms`,
   never `jobs`.
 - open_swarm gains ONE optional argument, `dead_man_minutes` (60; 15 to 24 × 60: a swarm can outlive a laptop asleep
-  overnight), shown in the terms (D19). It is refused at ASK time — nothing recorded, no sign-in — for a separate-mode
-  swarm (job_per_agent=True: not built yet), for a client that names no agent (no `_meta`: it could never use a
-  node), and when HPC_BRIDGE_ENVELOPE_MAX cannot hold its cap. Collecting the user's confirmation of a swarm lays down
+  overnight), shown in the terms (D19). It is refused at ASK time — nothing recorded, no sign-in — for a client that
+  names no agent (no `_meta`: it could never use a node), and when HPC_BRIDGE_ENVELOPE_MAX cannot hold its cap. (The
+  unbuilt separate mode, `job_per_agent`, was refused here until the code review's slice 7 removed it.) Collecting the user's confirmation of a swarm lays down
   the counterpart over the login shape (`~/.hpc-bridge/counterpart/`: counterpart.py — the shipped file —,
   counterpart.json {exchange, proxy}, a venv with academy-py, the exchange token in `credential`, 0600 in
   a 0700 dir, written by a function task, never in a shell's text), opens the swarm's envelope (cap = the terms' cap, checked against the ceiling again; jobs listed before
@@ -303,8 +303,8 @@ def test_run_shell_gains_node_open_swarm_dead_man_minutes_and_the_stops_swarms_n
         assert p.get("default") is None
         assert {"cancel", "keep"} <= set(json.dumps(p).replace('"', " ").split())
     osw = tools["open_swarm"].inputSchema["properties"]
-    assert set(osw) == {"agents", "walltime", "nodes_per_agent", "job_per_agent", "queue", "account", "cap",
-                        "deadline_hours", "dead_man_minutes", "swarm_id"}
+    assert set(osw) == {"agents", "walltime", "nodes_per_agent", "queue", "account", "cap",
+                        "deadline_hours", "dead_man_minutes", "swarm_id"}             # one shared job: no mode
     assert osw["dead_man_minutes"].get("default") == 60
     assert set(tools["status"].inputSchema["properties"]) == {"id", "detail", "offset", "limit", "wait_s",
                                                               "facility", "active_only"}
@@ -331,27 +331,6 @@ async def test_a_dead_man_time_can_be_set_to_outlast_a_night_and_is_bounded(tmp_
     assert _user_confirms(g, night.swarm.swarm_id).ok
     await _as(w.app, COORD, "open_swarm", swarm_id=night.swarm.swarm_id)
     assert "--dead-man-s 43200" in Path(swarm_job(w)["script_path"]).read_text()
-
-
-async def test_a_separate_mode_swarm_is_refused_at_ask_and_can_never_be_opened(tmp_path, monkeypatch):
-    from hpc_bridge import swarm
-    from hpc_bridge.ledger import Owner
-
-    g = _fake_globus(monkeypatch)
-    w = pbs_world(tmp_path)
-    got = await _ask(w, agents=2, job_per_agent=True)
-    assert got.phase == "refused" and got.reason == "separate_mode", got      # before any sign-in
-    assert "shared" in (got.notice or "") and _rows("swarm") == [] and g.sign_ins == []
-    terms = swarm.terms_for(w.app, agents=2, walltime="01:00:00", job_per_agent=True,
-                            coordinator=COORD).model_dump(mode="json")        # a row written around the tool
-    led = _ledger()
-    row = led.ask_swarm("swm-00000000feed", facility="aurora-small", endpoint_id=w.app.state.endpoint_id,
-                        root_id=None, coordinator=COORD, identity="b6f1c2d4-1111-4a2b-8c3d-000000000001",
-                        terms=terms, digest=swarm.terms_digest(terms), owner=Owner.here())
-    _user_confirms(g, row["id"])
-    out = await _as(w.app, COORD, "open_swarm", swarm_id=row["id"])
-    assert out.phase != "open" and _ledger().swarm(row["id"])["state"] != "open", out
-    assert _qsubs(w) == []
 
 
 async def test_a_client_that_names_no_agent_cannot_ask_for_a_swarm(tmp_path, monkeypatch):

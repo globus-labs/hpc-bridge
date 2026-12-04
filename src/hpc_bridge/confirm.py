@@ -105,8 +105,7 @@ def _terms_text(sid: str, row: dict[str, Any], terms: dict[str, Any]) -> str:
         f"  asked for by agent {terms.get('coordinator') or '(the one agent)'} at {_when(row['requested_at'])}",
         f"  on: {terms.get('facility')} (endpoint {row.get('endpoint_id')}): its job is submitted there, nowhere else",
         f"  job{'s' if terms['jobs'] > 1 else ''}: {terms['jobs']} × `{terms['request']}`",
-        f"  agents: {terms['agents']}, {terms['nodes_per_agent']} node(s) each "
-        f"({'a job per agent' if terms['job_per_agent'] else 'one job they share'}); "
+        f"  agents: {terms['agents']}, {terms['nodes_per_agent']} node(s) each (one job they share); "
         f"{terms['hours_per_agent']:g} node-hours per agent",
         f"  worst case: {terms['worst_case']:g} {terms['unit']} ({terms['basis']}); cap {terms['cap']:g}",
         f"  deadline: {terms['deadline_hours']:g} h from the open; dead-man time {terms.get('dead_man_minutes', 60)} "

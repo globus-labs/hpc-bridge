@@ -1162,21 +1162,20 @@ class PreauthStatus(BaseModel):
 # ---- swarm phase 2 (hpc_bridge.swarm; vault `Planned/Agent swarms.md` §7, §13 "Phase 2") ----------------------------
 
 class SwarmTerms(BaseModel):
-    """What a swarm may start and bill, in the scheduler's own words: the job(s) it would submit (`request`, as a user
-    writes it), how many agents and nodes, the walltime, the queue and account, and the most it can cost. One job of
-    agents × nodes_per_agent nodes the agents share (`job_per_agent` False), or one job of nodes_per_agent nodes per
-    agent (True). `hours_per_agent`: the node-hours one agent may hold (its nodes × the walltime). `worst_case` = jobs ×
-    nodes_per_job × the walltime (at least the queue's minimum charge) × `rate` (per node-hour); `cap` defaults to it.
-    `deadline_hours` counts from the open. `dead_man_minutes` (swarm phase 3, D19): how long the job runs on with no
-    word from hpc-bridge before its counterparts end it. `binds`: what the swarm's budget can and cannot bind. The user
-    confirms exactly these terms (their digest)."""
+    """What a swarm may start and bill, in the scheduler's own words: on which facility (`facility`: its job is
+    submitted there and nowhere else), the job it would submit (`request`, as a user writes it: ONE job of agents ×
+    nodes_per_agent nodes the agents share, never requeued), how many agents and nodes, the walltime, the queue and
+    account, and the most it can cost. `hours_per_agent`: the node-hours one agent may hold (its nodes × the walltime).
+    `worst_case` = jobs (1) × nodes_per_job × the walltime (at least the queue's minimum charge) × `rate` (per
+    node-hour); `cap` defaults to it. `deadline_hours` counts from the user's sign-in. `dead_man_minutes` (swarm phase
+    3, D19): how long the job runs on with no word from hpc-bridge before its counterparts end it. `binds`: what the
+    swarm's budget can and cannot bind. The user confirms exactly these terms (their digest)."""
 
     facility: str | None = None
     scheduler: str = "slurm"
     coordinator: str = ""   # the agent that asked (its `_meta` id; "" the implicit agent): signed with the rest
     agents: int
     nodes_per_agent: int = 1
-    job_per_agent: bool = False
     jobs: int
     nodes_per_job: int
     walltime: str
@@ -1212,7 +1211,8 @@ class SwarmResult(_OmitsNullReason):
     `confirm_command` the USER runs in their own terminal; `reason` out_of_band — no confirmation yet — or
     confirmation_invalid — one was found that does not prove the user's fresh yes to these terms) | open (`swarm`,
     and its `job`: the one scheduler job the swarm's nodes are) | refused (`reason`: swarm_worker, invalid,
-    no_facility, no_login, unknown_swarm, one_agent, separate_mode, envelope_ceiling, submit_failed, closed).
+    no_facility, no_login_shape, no_login, unknown_swarm, one_agent, other_facility, envelope_ceiling, no_exchange,
+    submit_failed, closed).
     `notice` says what to do next."""
 
     phase: Literal["needs_confirmation", "open", "refused"]
@@ -1271,7 +1271,7 @@ class SwarmStatus(BaseModel):
 
 class NodeResult(_OmitsNullReason):
     """assign_node's answer. phase assigned (`handle`, the `node` given) | refused (`reason`: swarm_worker,
-    unknown_swarm, closed, per_agent_max — with the worker's current `handle` —, swarm_full, separate_mode)."""
+    unknown_swarm, closed, per_agent_max — with the worker's current `handle` —, swarm_full)."""
 
     phase: Literal["assigned", "refused"]
     reason: str | None = None   # omitted when None (_OmitsNullReason)
