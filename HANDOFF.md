@@ -1,6 +1,6 @@
 # hpc-bridge — handoff (state of the repo)
 
-_Snapshot: 2026-11-11. `main` carries **plugin 0.1.27**: batches — `run_batch`, `status` and `cancel` with a durable ledger (#238), Jobs mode under a budget envelope (#240) and the endpoint handoff, `export_handoff` (#241); batch rows sized the sbatch way, the block derived from them (#246); environments for commands, rows and jobs (#247), with the Anvil live test's fixes (#248); a block an earlier session left running named, reused or released (#250); a per-core block whose memory is above its cores' enforced share asking for, and billing, the cores it needs, and a reused block's task bound counting its age (#253, the Anvil retest's R1 and R2); the node shell on Ubuntu 26.04's uutils coreutils, with CI on both 24.04 and 26.04 (#252); and the login-node pin chosen from the client's side (#244). Releases are tagged (annotated, on each release commit): **`v0.1.21`–`v0.1.26`**, and **`v0.1.27`** on this release's commit once it merges; before them, `v0.1.20-beta.1`. The repository is **`globus-labs/hpc-bridge`**. Design rationale
+_Snapshot: 2026-12-04. `main` carries **plugin 0.1.28**: campaign pools — `open_campaign` on hpc-bridge's own SSH endpoints (#259) and, drain-only, on facility endpoints with Polaris's pinned GPU pools (#263), proven on fake clusters, not yet on a real facility; `export_handoff` holding blocks (`min_blocks ≥ 1`) where a facility's template fixes its user endpoint's idle exit (#258, after the Polaris spikes S3 and S6); swarms — agent-keyed state, `open_swarm` and the user's own `hpc-bridge confirm` (#264), then one shared job with a counterpart per node and nodes as handles (#266, proven live on Aurora, attempt 4, 2026-12-03); teardown on a load-balanced login pool (#265, re-checked live on Perlmutter); a batch row's memory kill that reaches a child off Linux (#255); the 2026-12 code review's five fix PRs, merged as four — spend honesty (#267, A), state durability with psutil (#269, C), remote shell portability for tcsh/csh (#270, B), the REPL loop and batch safety (#271, E + D); a new README and wordmark (#256, #257); and the steward spikes, the swarm design and the Antigravity probe (#260–#262; no product code). Releases are tagged (annotated, on each release commit): **`v0.1.21`–`v0.1.27`**, and **`v0.1.28`** on this release's commit once it merges; before them, `v0.1.20-beta.1`. The repository is **`globus-labs/hpc-bridge`**. Design rationale
 lives in `docs/hpc-bridge-vault/`; this file is the live state + how-to-run + gotchas on top._
 
 ## TL;DR
@@ -9,16 +9,45 @@ lives in `docs/hpc-bridge-vault/`; this file is the live state + how-to-run + go
 anonymously (the index id is built in), the first `connect_facility` opens a browser for the one Globus login and
 continues in the same call, an SSH facility is bootstrapped once (or reused with zero SSH) and a facility multi-user
 endpoint (MEP) is attached with zero SSH ever, a billed block is spend-gated (and, since 0.1.17, account-gated where the
-facility requires an allocation), and stop is honest (`down` confirmed / `draining` — terminal on a MEP). Twelve MCP
+facility requires an allocation), and stop is honest (`down` confirmed / `draining` — terminal on a MEP). Twenty MCP
 tools; the operational guidance also ships over MCP (`hpcbridge://guidance/operations`) for hosts without skills.
 
-Unit tier **1582 passed, 4 skipped**; agentic harness hermetic tests **1056 passed** (the CI list: 1032). The live tier has
+Unit tier **4378 passed, 29 skipped** (0.1.28's gate); agentic harness hermetic tests **1056 passed** (the CI list: 1032). The live tier has
 **136 scenarios** and a local **fake cluster with 14 profiles** (`default site mep totp pbs lmod f2b totp_f2b polaris
 internal hostile pbs_mep slices nersc`) and **4 network topologies** (`in_network host_forward bastion vip`,
 `HPCB_FAKE_TOPOLOGY`: where the client sits; `topology_roundtrip`) that is now the main regression backbone; the lab
 cluster is the real-hardware check.
 
-## Swarm phase 3: the shared job, a counterpart per node, nodes as handles (2026-12-02, branch `feat/swarm-phase3`) — BUILT, hermetic only
+## The 2026-12 code review (2026-12-02 – 12-04) — the five fix PRs MERGED (#267, #269, #270, #271)
+
+A review of main at d10391c for simplicity, correctness and reuse (slices 1–6; notes kept outside the repo, in
+`.claude/worktrees/_live/code-review-2026-12/`, `SUMMARY.md` the triage) found 26 ranked correctness findings, nearly
+all confirmed by hermetic probes and none covered by a test. Fixed test-first in five PRs, merged as four: **A** spend
+honesty (#267), **C** state durability (#269), **B** remote shell portability (#270), **E** the REPL loop and **D**
+batch safety (#271, one PR). The CHANGELOG's "code review 2026-12, #N" entries are these findings. Slice 7 (swarm) was
+left until phase 3 merged.
+
+**The user's decisions (2026-12-03), all as recommended:**
+1. The seven reach tools (batch, jobs, handoff, campaign, swarm) become opt-in through an env flag
+   (`HPC_BRIDGE_REACH=1`, off by default; a server restart to change). **Not built yet.**
+2. `psutil` is a core dependency. **Done** in #269 (liveness and the state dir's filesystem; process start stays
+   `/proc` ticks and `ps -o lstart`, since psutil's `create_time` moves with the wall clock).
+3. `jinja2` becomes a core dependency for the facility template render, in place of about 250 lines of regex. **Not
+   built yet** (still a dev extra).
+4. The batch template's bash grammar is replaced by a lint and honest docs (the template is the agent's own code).
+   **Done** in #271.
+5. A public row-engine module for batch and pool, after the five fix PRs.
+6. PR order A → C → B → E → D (E and D shipped together); then the reach opt-in with slice 7, the jobs/pool envelope
+   merge, the row engine, jinja2, batch's bash moved to a `.sh` file, the notices split and a docs pass.
+
+## Swarm phase 3: the shared job, a counterpart per node, nodes as handles (2026-12-02, branch `feat/swarm-phase3`) — MERGED (#266), proven live on Aurora (attempt 4, 2026-12-03)
+
+**Live on Aurora (2026-12-03):** attempt 4 (`swm-5770328e3dc2`, job 9157931) passed every live check. Attempts 1–3's
+findings were fixed test-first before it: round 4 below (a qsub settled while in flight); a lead counterpart killed by
+academy#421's cut listen stream (the stopgap, a bounded read that listens again, `tests/test_exchange_cut.py`); and
+attempt 3's honest bill, a silent node named, a retryable install and no renewals from a deaf hpc-bridge
+(`tests/test_swarm_attempt3.py`, `_r1`). Attempt 4's three small items (a drained job reads CANCELLED, a retired
+handle says why once, node sessions outlive a restart) are in too. The runbook paragraph below is history.
 
 What it is: a confirmed shared swarm becomes ONE Jobs-mode job whose job.sh starts a counterpart on each node
 (`src/hpc_bridge/counterpart.py`, shipped and laid down in `~/.hpc-bridge/counterpart/`); the coordinator hands nodes
@@ -73,7 +102,7 @@ REFUSES every node-hours envelope there (`envelope_ceiling`, naming both units),
 units on the facility and account refuses a node-hours one beside it until it closes: caps in different units are
 never summed. An operator with a ceiling on those facilities must restate it as `"N node-hours"`.
 
-## Teardown on a load-balanced login pool (2026-12-02, branch `fix/teardown-lb-pin`) — BUILT, hermetic + fake cluster; the live Perlmutter check is next
+## Teardown on a load-balanced login pool (2026-12-02, branch `fix/teardown-lb-pin`) — MERGED (#265), re-checked live on Perlmutter
 
 Found live on NERSC Perlmutter: every address of `perlmutter.nersc.gov` is load-balanced over the login nodes, so the
 address pin (`$SSH_CONNECTION`) named no node. The teardown's ssh landed on another login node, where `stop` failed on
@@ -99,7 +128,7 @@ balances per connection — the cells never saw it because one ControlMaster car
 (Perlmutter's charge factor) and F-P5 (`gce delete` asked for a Globus authorization code). Vault: `Modules/facility-
 remote.md` "Teardown on a load-balanced login pool".
 
-## Swarm phase 2: agent-keyed state, `open_swarm`, the user's own confirmation (2026-12-02, branch `feat/swarm-phase2`) — BUILT, hermetic only
+## Swarm phase 2: agent-keyed state, `open_swarm`, the user's own confirmation (2026-12-02, branch `feat/swarm-phase2`) — MERGED (#264); the confirm flow checked live against Globus
 
 What it is: hpc-bridge still connects one agent to compute. When a harness runs several agents through one server (an
 Antigravity swarm), each is told apart by its request's own `_meta`, with no new argument on any tool. Each gets its own
@@ -126,7 +155,7 @@ submitted yet: phase 3 builds the swarm's jobs, nodes and counterparts. Vault: m
   echoed), but Globus's id_tokens carry no `auth_time`; they carry `last_authentication`. Freshness (fix rounds 3–4):
   the swarm-bound nonce + `iat` + `last_authentication` (each within 5 min of the request..now), all verified; the
   deadline counts from `iat`. The second live run (78b557c) passed end to end, the server verifying Globus's signature.
-- **Open (phase 3):**
+- **Open at phase 2, all settled by phase 3 (#266):**
   - The coordinator's own spend paths keep their in-chat floors while a swarm is open (§7 proposed out-of-band for all).
   - Roles last for this process only.
   - The per-agent reservation (against the worst case) and a stop question for a swarm that can bill.
@@ -151,7 +180,7 @@ note "Phase 3b as built", `Modules/pool.md`.
   `pbs_mep` cluster; both now run in the sweep's `batch_cells` (`pbs_mep`). Still to do: a pinned pool on Polaris
   itself (billed: the user's yes).
 
-## Batch phase 3a: campaign pools on SSH endpoints (2026-12-01, branch `feat/batch-phase3a`) — BUILT, five live cells passed (side fake cluster)
+## Batch phase 3a: campaign pools on SSH endpoints (2026-12-01, branch `feat/batch-phase3a`) — MERGED (#259), five live cells passed (side fake cluster)
 
 `open_campaign` (tool 18; module `pool`, vault `Modules/pool.md`): a pool of its own (its own user endpoint, a block
 request of its own), `init_blocks: 0`, `min_blocks: 0`, up to `max_blocks` one-node blocks, a `drain_period` from the
@@ -165,16 +194,16 @@ refused a campaign (`stale_template`) — teardown and connect again to get it. 
 "Phase 3a, fix round 1") and `tests/test_campaign_phase3a_r2.py` (round 2: reconcile in any state after a restart,
 failed group tasks, envelope-gated resume and close, the manager log's rotation, the tighter worst case). Facility
 endpoints' campaigns are 3b.
-- **Live cells to run** (scripted, fake `default`, excluded from the sweep until proven; `run_smoke.sh <cell>` with
+- **Live cells** (passed 2026-12-01; now in the sweep's `batch_cells`, `default`; by hand: `run_smoke.sh <cell>` with
   `HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=default`): `campaign_pool_scale_out`,
   `campaign_abort_with_backlog`, `campaign_scoped_abort`, `campaign_no_block_before_admission`,
   `campaign_stale_template_refused` (its LOCAL_SETUP stands an endpoint up with the pre-pool template:
-  `agentic/harness/pre_pool_endpoint.py`, unproven). An endpoint left by an earlier build and reused by name carries
+  `agentic/harness/pre_pool_endpoint.py`). An endpoint left by an earlier build and reused by name carries
   the old template and is refused (`stale_template`): the four other cells need one this build configured.
 - **Open:** CPU pinning inside a pool (`cpu_affinity`); metering a pool's blocks into its reservation; whether a
   drained, idle campaign should still make a stop ask. Design: vault `Planned/Batch and swarm execution.md`, "Phase 3a".
 
-## Polaris spikes S3 and S6; D6 lifted where proven (2026-11-30, branch `feat/polaris-spikes-d6`)
+## Polaris spikes S3 and S6; D6 lifted where proven (2026-11-30, branch `feat/polaris-spikes-d6`) — MERGED (#258)
 
 S3 and S6 ran live on Polaris's facility endpoint (Diaspora, `debug`, 5 blocks, ≈0.26 node-hours; vault `Reference/Batch spikes Polaris 2026-11-30.md`). `export_handoff` now allows `min_blocks ≥ 1` on a facility endpoint only where its template fixes the user endpoint's idle exit (Polaris: 10 × 30 s), its terms counting a full walltime per held block after the last result (the user endpoint's idle exit, about 6 min, is only the usual end: its idle count can restart, and parsl never starts a block to keep min_blocks without work) (`tests/test_handoff_d6_polaris.py`, on the real Polaris template); elsewhere it is still refused (`mep_min_blocks`). D4 (an IRI cancel channel) is deferred.
 
@@ -386,7 +415,7 @@ connect released both. Fixed test-first (`tests/test_restart_block_record.py`; m
 - Not done: `teardown_endpoint` with nothing bound; a cold stop finds an endpoint only through a block record (a
   leftover handoff alone needs a connect first).
 
-## Confirmed spend-honesty bug on main (2026-10-15) — fix in progress
+## Confirmed spend-honesty bug on main (2026-10-15) — FIXED (#204, #208)
 
 - **The bug** (`queued_check_relaunch`, phase `second`, fake/default, run 1792120434): on a user endpoint that already
   ran a block, `stop_endpoint` answers `down` / `spend_stopped=True` while hpc-bridge's own canary is still queued on
