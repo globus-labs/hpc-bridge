@@ -846,7 +846,7 @@ def test_r3_5_a_cut_read_gives_nothing_and_is_never_cached(tmp_path):
                        env={"PATH": _path(bin_), "PBS_JOBID": "12.fakepbs", "TMPDIR": str(tmp_path),
                             "HOME": str(tmp_path)})
     assert p.stdout.strip().endswith("REM=[]"), p.stdout
-    assert not list(tmp_path.glob("hpcb-end-*")), "a cut read's partial answer was cached for the block"
+    assert not list(tmp_path.glob("hpcb-*/end-*")), "a cut read's partial answer was cached for the block"
 
 
 # ---- item 6: an env build keeps its kill at BUILD_S -------------------------------------------------------------------

@@ -19,6 +19,7 @@ Each test is one of the review's hermetic probes (`_live/code-review-2026-12/sli
 from __future__ import annotations
 
 import asyncio
+import sys
 import time
 from pathlib import Path
 
@@ -437,3 +438,53 @@ async def test_a_clock_a_test_freezes_by_hand_never_freezes_the_event_loops(monk
     app, _runners = _slow_app(timeout=0.05)
     out = await asyncio.wait_for(_run_shell(app, "sleep 999", "default", agent_call=True), 10)
     assert out.phase == "running" and out.task_id, out
+
+
+# ---- the block's end, cached where only this user can write it ----------------------------------------------------------
+
+
+def _pbs_block(tmp_path: Path, left_s: int) -> int:
+    """A PBS block that started 10 minutes ago with `left_s` of its walltime still to run, as `qstat -f` says it; the
+    real end (epoch)."""
+    from tests.test_remaining_walltime_portable import _gnu_like_date, _qstat
+
+    started = int(time.time()) - 600
+    _gnu_like_date(tmp_path / "bin", stime_epoch=started)
+    w = 600 + left_s
+    _qstat(tmp_path / "bin", f"    stime = Fri Dec  4 10:00:00 2026\n    Resource_List.walltime = "
+                             f"{w // 3600:02d}:{w % 3600 // 60:02d}:{w % 60:02d}")
+    return started + w
+
+
+def _left(tmp_path: Path) -> int:
+    from tests.test_remaining_walltime_portable import _remaining
+
+    return int(_remaining(tmp_path).strip("[]"))
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="a POSIX worker's TMPDIR")
+def test_a_block_end_planted_in_the_shared_tmpdir_is_never_believed(tmp_path):
+    """REMAINING_SH cached the block's end at a predictable path in the node's shared TMPDIR (`hpcb-end-<job>`) and read
+    it whenever SLURM_JOB_END_TIME is unset (PBS, older Slurm): another user's planted file made the walltime gate
+    overstate the time left, and a row was admitted into a block about to end. The cache lives in this user's own 0700
+    directory, trusted only when this user owns it and nobody else can write it."""
+    import os
+
+    _pbs_block(tmp_path, left_s=1200)
+    lie = str(int(time.time()) + 999_999)
+    (tmp_path / "hpcb-end-12.fakepbs").write_text(lie)                    # the old path, planted
+    assert 1190 <= _left(tmp_path) <= 1200
+    mine = tmp_path / f"hpcb-{os.getuid()}"
+    assert mine.is_dir() and (mine.stat().st_mode & 0o777) == 0o700, mine
+    (mine / "end-12.fakepbs").write_text(lie)
+    mine.chmod(0o777)                                                      # a directory anyone could write into
+    assert 1190 <= _left(tmp_path) <= 1200
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="a POSIX worker's TMPDIR")
+def test_the_block_end_this_user_cached_is_still_read(tmp_path):
+    """The cache's point: the first row's wrapper reads qstat; later ones read the end it cached (no qstat each row)."""
+    _pbs_block(tmp_path, left_s=1200)
+    assert 1190 <= _left(tmp_path) <= 1200
+    (tmp_path / "bin" / "qstat").write_text("#!/bin/sh\nexit 1\n")         # the scheduler no longer answers
+    assert 1190 <= _left(tmp_path) <= 1200

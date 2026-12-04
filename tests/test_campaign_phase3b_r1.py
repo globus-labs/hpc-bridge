@@ -173,11 +173,16 @@ async def test_an_unknown_end_runs_the_row_and_says_so(tmp_path, monkeypatch):
 async def test_a_block_that_sent_rows_back_is_named_in_status_and_the_drain_on_pbs(tmp_path, monkeypatch):
     """Red on 924ec2a: a block that sent every row back reported nothing — blocks_seen stayed empty and the drain named
     no block. Now its job is seen, status says it was too near its end and when the pool sends again, and the drain
-    names it. PBS: the block's end as its first row's wrapper cached it (`$TMPDIR/hpcb-end-<job>`)."""
+    names it. PBS: the block's end as its first row's wrapper cached it (`$TMPDIR/hpcb-<uid>/end-<job>`, this user's
+    own 0700 directory)."""
+    import os
+
     from hpc_bridge import server
 
     app, cid = await _no_drain(tmp_path, monkeypatch, scheduler="pbs", job="12.fakepbs")
-    (app.runners.block.home / "hpcb-end-12.fakepbs").write_text(str(int(time.time()) + 100))
+    cache = app.runners.block.home / f"hpcb-{os.getuid()}"
+    cache.mkdir(mode=0o700)
+    (cache / "end-12.fakepbs").write_text(str(int(time.time()) + 100))
     b = await _rows(app, cid, n=2)
     await server._status(app, b.batch_id)
     st = await server._status(app, cid)
