@@ -24,6 +24,9 @@ installed plugin only when that version changes); git tags mark releases.
   - A swarm's job is never requeued: its request (the terms the user confirms) and its job.sh carry `-r n` on PBS and
     `--no-requeue` on Slurm. PBS jobs are rerunnable by default, and a rerun would bill a second walltime past the
     confirmed worst case.
+  - A node's submit guard reads the command word, as `run_shell`'s own lexer does: `/opt/pbs/bin/qsub job.sh` and
+    `salloc` are refused now, and `grep -c sbatch run.log` or `echo qsub` run. An `srun` step inside the swarm's own job
+    still runs.
 
 ## 0.1.28 — 2026-12-04 — agent swarms on one shared job (live on Aurora); campaign pools (fake clusters only); the code review's fixes: spend never understated, state that survives, tcsh and csh logins (live on Anvil), one command per session, a lint for batch templates
 

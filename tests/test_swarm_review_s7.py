@@ -12,6 +12,8 @@
    ending: a drain with a command still running in another session TERMs it and waits the grace.
 5. (C6) The swarm's job is never requeued (`-r n`, `--no-requeue`): in the request the user confirms and in its
    job.sh, so it can never run (and bill) a second walltime past its confirmed worst case.
+6. (C7) A node refuses a scheduler submit by its command word (run_shell's own lexer: a qsub or sbatch by any path,
+   salloc), never a command that only names one (a grep of a log, `echo qsub`).
 """
 from __future__ import annotations
 
@@ -168,3 +170,23 @@ async def test_the_swarms_job_is_never_requeued_past_its_confirmed_worst_case(tm
     assert "#PBS -r n" in swarm_job(w)["script"].splitlines()               # what PBS was given
     slurm = swarm._request_line("slurm", 2, "01:00:00", "q", "a")
     assert "--no-requeue" in slurm.split(), slurm
+
+
+# ---- 6. (C7) a submit by its command word ------------------------------------------------------------------------------
+
+async def test_a_node_refuses_a_submit_by_its_command_word_never_a_mention(tmp_path, monkeypatch):
+    import shutil
+
+    g = _fake_globus(monkeypatch)
+    w = pbs_world(tmp_path)
+    sid = (await _running(w, g, monkeypatch, agents=1)).swarm.swarm_id
+    h = (await _assign(w, sid, "w1")).handle
+    qsub = shutil.which("qsub", path=w.sched.env()["PATH"])                 # the facility's qsub, by its full path
+    before = len(w.sched.submitted())
+    for cmd in (f"printf 'true\\n' > j.sh; {qsub} j.sh", "cd /tmp && /usr/bin/sbatch a.sh", "salloc -N 1"):
+        out = await _on(w, W1, h, cmd)
+        assert out.phase == "refused" and out.reason == "node_submit", (cmd, out)
+    assert len(w.sched.submitted()) == before                               # nothing reached the scheduler
+    for cmd in ("grep -c sbatch run.log || true", "echo qsub", "man qsub 2>/dev/null | head -1; true"):
+        out = await _on(w, W1, h, cmd)
+        assert out.phase == "complete", (cmd, out)

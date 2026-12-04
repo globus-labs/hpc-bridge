@@ -34,7 +34,7 @@ import time
 from pathlib import Path
 from typing import Any, Literal, NamedTuple
 
-from . import batch, jobs, meter, session_shell
+from . import batch, jobs, meter, scheduler_ops, session_shell
 from .agents import Agent
 from .context import AppCtx
 from .exchange import ExchangeUnavailable, exchange_of
@@ -69,7 +69,6 @@ COUNTERPART_DIR = ".hpc-bridge/counterpart"   # in the facility home
 ACADEMY = "academy-py==1.0.0"
 HANDLE = re.compile(r"^hnd-[0-9a-f]{12}$")
 TASK = re.compile(r"^(hnd-[0-9a-f]{12})\.(\d+)$")
-_SUBMIT = re.compile(r"(^|[;&|()`\s])(qsub|sbatch)\b")
 
 # Where a closing swarm's stop is (the ledger's `stop`; "none" while it is open). `run_stops` takes it a step a look:
 #   drain_due  a drain is owed (D15), counted from `stop_at`: TERM every command once — or, nothing running, qdel_due
@@ -1206,8 +1205,8 @@ async def node_shell(app: AppCtx, agent: Agent, handle: str, command: str, sessi
         return checked
     _h, row, node = checked
     led = _led(app)
-    if _SUBMIT.search(command or ""):
-        return _shell_refusal("node_submit", "Refused, nothing was sent: a scheduler submit (qsub/sbatch) from a "
+    if (sub := scheduler_ops._submission(command or "", inside_job=True)) is not None:   # by its command word
+        return _shell_refusal("node_submit", f"Refused, nothing was sent: a scheduler submit ({sub.command}) from a "
                                              "swarm's node would bill outside the swarm's budget. Ask the coordinator.")
     if node.get("state") in (None, "starting") or not node.get("counterpart"):
         return _cold(row, led)
