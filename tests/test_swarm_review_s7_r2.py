@@ -23,6 +23,9 @@ written failing first against the branch's c098806).
    earlier build's counterpart (one file per facility home) requires it, and this one accepts an earlier job's.
 7. (M1) The same request through a new endpoint on the same facility (one stood up again) is a new swarm: the old
    one could only be collected through its old endpoint, so returning it again made "ask for a new swarm here" loop.
+8. (M2) A node refuses a submit the lexer cannot see by its command word: one named inside a command substitution
+   (`$(which qsub) j.sh`, `X=$(command -v sbatch); $X a.sh`) or run inside a shell function's body; a substitution or
+   a function that only reads still runs.
 """
 from __future__ import annotations
 
@@ -335,3 +338,23 @@ async def test_the_same_request_through_a_new_endpoint_on_the_same_facility_is_a
     assert _user_confirms(g, again.swarm.swarm_id).ok
     out = await _as(w.app, COORD, "open_swarm", swarm_id=again.swarm.swarm_id)
     assert out.phase == "open", out
+
+
+# ---- 8. (M2) a submit through a substitution or a function --------------------------------------------------------------
+
+async def test_a_node_refuses_a_submit_through_a_substitution_or_a_function(tmp_path, monkeypatch):
+    from tests.test_swarm_phase2 import W1
+    from tests.test_swarm_phase3 import _assign, _on, _running
+
+    g = _fake_globus(monkeypatch)
+    w = pbs_world(tmp_path)
+    sid = (await _running(w, g, monkeypatch, agents=1)).swarm.swarm_id
+    h = (await _assign(w, sid, "w1")).handle
+    for cmd in ("$(which qsub) j.sh", "`which sbatch` a.sh", "X=$(command -v sbatch); $X a.sh",
+                "f() { qsub j.sh; }; f", "function g { sbatch a.sh; }; g"):
+        out = await _on(w, W1, h, cmd)
+        assert out.phase == "refused" and out.reason == "node_submit", (cmd, out)
+    for cmd in ("grep -c sbatch $(ls *.log 2>/dev/null) || true", "f() { grep -c qsub log || true; }; f",
+                'echo "$(date)"; echo qsub'):
+        out = await _on(w, W1, h, cmd)
+        assert out.phase == "complete", (cmd, out)

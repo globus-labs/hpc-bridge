@@ -28,8 +28,9 @@ installed plugin only when that version changes); git tags mark releases.
     `--no-requeue` on Slurm. PBS jobs are rerunnable by default, and a rerun would bill a second walltime past the
     confirmed worst case.
   - A node's submit guard reads the command word, as `run_shell`'s own lexer does: `/opt/pbs/bin/qsub job.sh` and
-    `salloc` are refused now, and `grep -c sbatch run.log` or `echo qsub` run. An `srun` step inside the swarm's own job
-    still runs.
+    `salloc` are refused now, and `grep -c sbatch run.log` or `echo qsub` run. So is a submit the lexer cannot see: one
+    named inside a command substitution (`$(which qsub) job.sh`) or run inside a shell function. Any `srun` (a step
+    inside the swarm's own job) still runs.
   - A swarm is refused at ask on an endpoint with no free login shape (`no_login_shape`: a facility's multi-user
     endpoint), before the user is sent to a sign-in; its collect could only fail there.
   - An Academy exchange of the user's own with no auth (`HPC_BRIDGE_EXCHANGE_URL` set, no `HPC_BRIDGE_EXCHANGE_SCOPE`)
