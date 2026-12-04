@@ -415,8 +415,8 @@ def substitute(template: str, row: Any, index: int, names: set[str] | None = Non
     (`row_values`, `task_script(fields=…)`) — the value itself never enters the command's text. Refused (BatchRefusal,
     saying how to write it) where `_lint` finds an obvious mistake; the template is the agent's own code, and the lint
     no security boundary. Escaped (`\\{x}`) or commented placeholders and any other brace text stay as written
-    (`${HOME}`, `awk '{print $1}'`). The result is plain shell; GlobusRunner.submit brace-escapes it for
-    ShellFunction's `cmd.format()`."""
+    (`${HOME}`, `awk '{print $1}'`). The result is plain shell, which reaches bash as written: GlobusRunner.submit
+    sends it as the shell function's argument, never through a format string."""
     fields = row_fields(row, index)
     use = set(fields) if names is None else names
     decisions, whole, _exposed = _lint(template, use)
