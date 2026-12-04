@@ -495,7 +495,7 @@ def test_each_schedulers_job_script_parses_and_slurms_starts_its_counterparts_wi
                           scratch_root=str(tmp_path / "scratch"))
     row = {"id": "swm-0123456789ab", "terms": json.dumps(terms.model_dump(mode="json"))}
     text = swarm_nodes.job_script(app, row, job_id="job-0123456789ab", envelope_id="env-0123456789ab",
-                                  deadline_at=2e9)
+                                  mailbox="0b7c9a52-1d3e-4f60-8a71-92b3c4d5e6f7", deadline_at=2e9)
     jobdir = tmp_path / "scratch" / "jobs" / "job-0123456789ab"
     jobdir.mkdir(parents=True)
     script = jobdir / "job.sh"

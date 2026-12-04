@@ -18,6 +18,9 @@ every 15 s), and the guard reconnects on the timeout too:
 (4) the guarded listen survives a stall and delivers the next message;
 (5) the counterpart's Runtime keeps answering across a stall;
 (6) hpc-bridge's exchange client keeps receiving replies across a stall.
+And the one "started" message (the slice-7 fix's round 2, the user's decision): (7) the shipped counterpart's `main()`,
+run as the node runs it, sends its id to a swarm's mailbox that hpc-bridge made (`AcademyExchange.new_mailbox`), and
+ANOTHER hpc-bridge client — a restart, a takeover — reads it there (`read_started`), once.
 """
 from __future__ import annotations
 
@@ -393,6 +396,52 @@ async def test_hpc_bridges_exchange_client_keeps_receiving_replies_across_a_stal
         node.cancel()
         await asyncio.gather(node, return_exceptions=True)
         for c in (hb._client, other):
+            if c is not None:
+                await asyncio.gather(c.close(), return_exceptions=True)
+        await ex.stop()
+
+
+# ---- (7) the one "started" message, through a swarm's mailbox that outlives its maker ------------------------------
+
+async def test_a_counterparts_started_message_waits_in_the_swarms_mailbox_for_any_later_client(tmp_path):
+    from hpc_bridge.exchange import AcademyExchange
+
+    ex = CuttingExchange()
+    url = await ex.start()
+    maker, later = AcademyExchange(url, None), AcademyExchange(url, None)
+    home, job = _counterpart_home(tmp_path, url)
+    proc = log = None
+    try:
+        box = await maker.new_mailbox()                                         # at the submit, by the first server
+        await asyncio.gather(maker._client.close(), return_exceptions=True)    # …which then goes away
+        argv = [sys.executable, "-I", str(home / ".hpc-bridge" / "counterpart" / "counterpart.py"),
+                "--swarm", "swm-0123456789ab", "--job", "job-box", "--node", "0", "--dir", str(job),
+                "--dead-man-s", "600", "--deadline", str(int(time.time()) + 600), "--mailbox", box,
+                "--native", "9156633", "--lead"]
+        log = (tmp_path / "counterpart.log").open("w")
+        proc = subprocess.Popen(argv, env={"HOME": str(home), "PATH": os.environ.get("PATH", "/usr/bin:/bin")},
+                                stdout=log, stderr=subprocess.STDOUT, cwd=str(job))
+        rec = job / "counterparts" / "node0.json"
+        await _until(lambda: rec.exists() or proc.poll() is not None, s=60, what="the counterpart never started")
+        assert proc.poll() is None, (tmp_path / "counterpart.log").read_text()[-2000:]
+        cp = json.loads(rec.read_text())["counterpart"]
+        got: list = []
+        end = time.monotonic() + 20
+        while not got and time.monotonic() < end:                               # the restarted server's looks
+            got = await later.read_started(box)
+        assert [(m["counterpart"], m["node"], m["swarm"]) for m in got] == [(cp, 0, "swm-0123456789ab")], got
+        assert await later.read_started(box) == []                              # read once
+        assert (await later.call(cp, "status", {}, timeout=20))["node"] == 0    # and it answers: renewals can begin
+        await later.call(cp, "end", {}, timeout=20)
+        await _until(lambda: proc.poll() is not None, s=30, what="the counterpart did not exit at end()")
+    finally:
+        if proc is not None and proc.poll() is None:
+            proc.kill()
+        if proc is not None:
+            proc.wait(timeout=10)
+        if log is not None:
+            log.close()
+        for c in (maker._client, later._client):
             if c is not None:
                 await asyncio.gather(c.close(), return_exceptions=True)
         await ex.stop()

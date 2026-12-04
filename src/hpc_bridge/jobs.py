@@ -1674,6 +1674,23 @@ def _cancel_words(said: Cancelled, after: list[dict[str, Any]], *, drain: bool =
     return "; ".join(parts)
 
 
+def _not_ours_here(app: AppCtx, ident: str, env: dict[str, Any], rows: list[dict[str, Any]]) -> str | None:
+    """Why `cancel(ident)` must not act, or None. A swarm's job is its coordinator's to end (`cancel("swm-…")`,
+    coordinator only), never through Jobs mode. A job of another facility than the bound one is ended only there: its
+    scheduler id here could be another job of the user's (a qdel on Polaris once ended an unrelated job of the same
+    number)."""
+    sw = next((j for j in rows if j.get("source") == "swarm"), None)
+    if sw is not None:
+        sid = env.get("approved_by") or sw.get("session_id") or "swm-…"
+        return (f"Refused, nothing was cancelled: {ident} is swarm {sid}'s job. Its coordinator ends it with "
+                f"cancel(\"{sid}\"); the user can, with `hpc-bridge close {sid}` in their own terminal.")
+    here, there = facility_key(app), env.get("facility")
+    if there and there != here:
+        return (f"Refused, nothing was cancelled: {ident} is on {there}, and this server is bound to {here}, where its "
+                f"scheduler id could be another job. connect_facility to {there}, then cancel(\"{ident}\") again.")
+    return None
+
+
 async def cancel(app: AppCtx, ident: str, mode: str = "drain") -> CancelResult:
     if mode not in ("drain", "abort"):
         return CancelResult(id=str(ident), status="refused", notice=f"mode must be drain or abort, not {mode!r}")
@@ -1685,18 +1702,22 @@ async def cancel(app: AppCtx, ident: str, mode: str = "drain") -> CancelResult:
                                 notice=f"no job {ident} in the ledger")
         rows = [row]
         eid = row["envelope_id"]
+        env_row = led.envelope(eid) or {}
     elif ENV_ID.match(ident):
-        e = led.envelope(ident)
-        if e is None:
+        found = led.envelope(ident)
+        if found is None:
             return CancelResult(id=ident, status="refused", mode=mode,  # type: ignore[arg-type]
                                 notice=f"no envelope {ident} in the ledger")
-        if e["state"] in ENVELOPE_ADMITTING:
-            led.update_envelope(ident, state="draining", close_reason=f"cancel('{ident}', '{mode}')")
+        env_row = found
         rows = led.jobs(envelope_id=ident)
         eid = ident
     else:
         return CancelResult(id=str(ident), status="refused", mode=mode,  # type: ignore[arg-type]
                             notice=f"{ident!r} is no job or envelope id")
+    if (why := _not_ours_here(app, ident, env_row, rows)) is not None:
+        return CancelResult(id=ident, status="refused", mode=mode, notice=why)  # type: ignore[arg-type]
+    if ENV_ID.match(ident) and env_row["state"] in ENVELOPE_ADMITTING:
+        led.update_envelope(ident, state="draining", close_reason=f"cancel('{ident}', '{mode}')")
     live = [j for j in rows if j.get("state") in JOB_LIVE and j.get("source") not in RESERVATIONS]
     # a cancel is the user's choice: it ends an adopted job too (only automatic ends — an at_deadline abort — never do)
     targets = live

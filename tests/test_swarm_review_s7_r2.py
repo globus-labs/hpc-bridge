@@ -13,6 +13,14 @@ written failing first against the branch's c098806).
 4. (S3) A stop's own swarms are its caller's — the swarm's coordinator, or an agent of the same harness conversation
    — never the ones its process took over: a single agent whose loop adopted a dead coordinator's swarm on another
    facility is neither asked about it nor able to end it; the coordinator's own stop still names it from anywhere.
+5. (S4) Jobs mode's `cancel` ends only what is its own, where it is: a swarm's job (by its `job-` or its envelope's
+   `env-` id) is refused, pointing to `cancel("swm-…")`; and a job of another facility than the bound one is refused,
+   naming both — its id there could be another job of the user's (it was: a qdel on Polaris ended an unrelated job).
+6. (S1, M3; the user's decision) Each counterpart sends ONE "started" message — its id — through the exchange to the
+   swarm's own mailbox, so renewals begin without the login shape: a login outage from before the job starts let the
+   dead-man end it with hpc-bridge and the exchange up. The mailbox lives on the exchange, so a new process (a restart,
+   a takeover) reads it too; the job's directory stays the second path. The job script passes `--mailbox` again: an
+   earlier build's counterpart (one file per facility home) requires it, and this one accepts an earlier job's.
 """
 from __future__ import annotations
 
@@ -188,3 +196,122 @@ async def test_a_single_agent_whose_loop_took_a_swarm_over_neither_asks_about_it
     q = await _as(w2.app, COORD, "stop_endpoint")                              # the coordinator's own stop: its swarm
     assert q.status == "needs_confirmation" and [s.swarm_id for s in q.swarms] == [sid], q
     assert "another hpc-bridge session" not in (q.notice or ""), q.notice
+
+
+# ---- 5. (S4) Jobs mode's cancel: only its own, where it is -------------------------------------------------------------
+
+async def test_a_swarms_job_is_never_cancelled_through_jobs_mode(tmp_path, monkeypatch):
+    from hpc_bridge.ledger import Ledger
+    from tests.test_swarm_phase2 import W1
+    from tests.test_swarm_phase3 import _running
+
+    g = _fake_globus(monkeypatch)
+    w = pbs_world(tmp_path)
+    sid = (await _running(w, g, monkeypatch, agents=2)).swarm.swarm_id
+    row = Ledger.open().swarm(sid)
+    for who, ident in ((W1, row["job_id"]), (COORD, row["job_id"]), (W1, row["envelope_id"])):
+        res = await _as(w.app, who, "cancel", id=ident, mode="abort")
+        assert res.status == "refused" and f'cancel("{sid}")' in (res.notice or ""), (who, ident, res)
+    assert swarm_job(w)["state"] == "RUNNING" and w.sched.calls("qdel") == []
+    assert Ledger.open().envelope(row["envelope_id"])["state"] == "open"      # nothing of it changed
+
+
+async def test_a_job_of_another_facility_is_never_cancelled_through_the_bound_one(tmp_path, monkeypatch):
+    from hpc_bridge import batch
+    from hpc_bridge.ledger import Ledger
+
+    wb = pbs_world(tmp_path / "b")                                            # bound to Polaris
+    wb.app.machine, wb.app.state.endpoint_id = "polaris-small", EID_B
+    led = Ledger.open()
+    wb.app.ledger = led
+    led.add_envelope("env-0000000000aa", facility="aurora-small", account=None, unit="node-hours", cap=4.0,
+                     deadline=time.time() + 3600, approved_by="s", owner=batch.owner_of(wb.app))
+    led.reserve_job("env-0000000000aa", "job-0000000000aa", session="s", worst_case=1.0, native_id="1001.pbsserver",
+                    state="running", ignore_owner=True)                       # a job of Aurora's, id 1001 there
+    other = wb.sched.add_job(name="users-own-sim", state="RUNNING", nodes=8, start_time=wb.clock.t)   # 1001 here
+    res = await _as(wb.app, None, "cancel", id="job-0000000000aa", mode="abort")
+    assert res.status == "refused", res
+    assert "aurora-small" in (res.notice or "") and "polaris-small" in (res.notice or ""), res.notice
+    assert wb.sched.job(other)["state"] == "RUNNING" and wb.sched.calls("qdel") == []
+
+
+# ---- 6. (S1, M3) one "started" message through the exchange ---------------------------------------------------------------
+
+def _login_out(monkeypatch) -> None:
+    """The swarm endpoint's login shape cannot be reached (a login node's reboot, the endpoint offline)."""
+    from hpc_bridge import swarm_nodes
+
+    async def offline(app, cmd, row=None):
+        raise RuntimeError("endpoint offline")
+
+    monkeypatch.setattr(swarm_nodes, "_login_run", offline)
+
+
+async def _twenty_minutes(w, app, sid) -> list:
+    from hpc_bridge import swarm_nodes
+
+    for _ in range(20):                                                       # the owner's looks, a minute apart
+        w.clock.advance(60)
+        w.exchange.tick()
+        await swarm_nodes.tick(app)
+        await _as(app, COORD, "status", id=sid)                               # the coordinator active (no D14 drain)
+    return [c for c in w.exchange.calls if c[1] == "renew"]
+
+
+async def test_a_login_outage_from_before_the_start_never_lets_the_dead_man_end_the_job(tmp_path, monkeypatch):
+    from tests.swarm_world import HOSTS
+
+    g = _fake_globus(monkeypatch)
+    w = pbs_world(tmp_path)
+    _clocked(w, monkeypatch)
+    _node_env(w, monkeypatch)
+    sid = (await _open(w, g, agents=2, dead_man_minutes=15)).swarm.swarm_id
+    _login_out(monkeypatch)
+    w.exchange.start(w, hosts=HOSTS[:2])                                      # PBS starts it; the exchange works
+    renews = await _twenty_minutes(w, w.app, sid)
+    assert renews and not [n for n in w.exchange.nodes.values() if n.winding or n.stopped], renews
+    assert swarm_job(w)["state"] == "RUNNING"
+
+
+async def test_a_new_process_hears_the_started_messages_its_dead_predecessor_never_read(tmp_path, monkeypatch):
+    from hpc_bridge import swarm_nodes
+    from tests.swarm_world import HOSTS, new_server
+
+    g = _fake_globus(monkeypatch)
+    w = pbs_world(tmp_path)
+    _clocked(w, monkeypatch)
+    _node_env(w, monkeypatch)
+    sid = (await _open(w, g, agents=2, dead_man_minutes=15)).swarm.swarm_id   # server A submits, then dies
+    w.clock.advance(swarm_nodes.STALE_S + 1)
+    w2 = new_server(w)                                                         # server B: a restart
+    _login_out(monkeypatch)
+    w.exchange.start(w, hosts=HOSTS[:2])                                      # the job starts while A is gone
+    renews = await _twenty_minutes(w, w2.app, sid)
+    assert renews and not [n for n in w.exchange.nodes.values() if n.winding or n.stopped], renews
+
+
+# what 0.1.28's counterpart.py requires (its parse_args): a newer job.sh must still pass them all — the file is shared
+# per facility home, and an earlier build's collect rewrites it while this build's job is queued
+REQUIRED_0128 = ("--swarm", "--job", "--node", "--dir", "--dead-man-s", "--deadline", "--mailbox", "--native")
+
+
+async def test_the_job_script_and_the_counterpart_work_with_an_earlier_build_both_ways(tmp_path, monkeypatch):
+    import re
+    import shlex
+    import uuid
+    from pathlib import Path
+
+    from hpc_bridge import counterpart
+
+    g = _fake_globus(monkeypatch)
+    w = pbs_world(tmp_path)
+    await _open(w, g, agents=2)
+    text = Path(swarm_job(w)["script_path"]).read_text()
+    cmd = re.search(r'^__hpcb_cmd="(.*)"$', text, re.M).group(1)
+    argv = [*shlex.split(cmd), "--node", "1"]
+    assert all(a in argv for a in REQUIRED_0128), argv                         # an earlier counterpart can start
+    box = argv[argv.index("--mailbox") + 1]
+    assert str(uuid.UUID(box)) == box                                         # a real mailbox, never a placeholder
+    old = ["--swarm", "swm-0123456789ab", "--job", "job-0123456789ab", "--node", "1", "--dir", "/x", "--dead-man-s",
+           "3600", "--deadline", "1796260000", "--mailbox", str(uuid.uuid4()), "--native", "1001.pbsserver"]
+    assert counterpart.parse_args(old)["mailbox"] == old[13]                   # and this one starts an earlier job

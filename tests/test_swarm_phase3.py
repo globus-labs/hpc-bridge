@@ -678,11 +678,11 @@ def test_parse_args_reads_what_the_job_script_passes():
     assert counterpart.parse_args(argv) == {
         "swarm_id": "swm-0123456789ab", "job_id": "job-0123456789ab", "node": 2, "dir": "/x/jobs/job-0123456789ab",
         "dead_man_s": 3600.0, "deadline": 1796260000.0, "native": "1001.pbsserver", "scheduler": "pbs",
-        "lead": False}
+        "lead": False, "mailbox": None}
     assert counterpart.parse_args([*argv, "--lead"])["lead"] is True
-    # an earlier build's job.sh (a job queued across an upgrade) still passes a collector mailbox: accepted, unused
-    assert counterpart.parse_args([*argv, "--mailbox", "0b7c9a52-1d3e-4f60-8a71-92b3c4d5e6f7"]) == \
-        counterpart.parse_args(argv)
+    # the swarm's mailbox, for its one "started" message (every build's job.sh passes it)
+    box = "0b7c9a52-1d3e-4f60-8a71-92b3c4d5e6f7"
+    assert counterpart.parse_args([*argv, "--mailbox", box])["mailbox"] == box
     with pytest.raises(SystemExit):
         counterpart.parse_args([a for a in argv if a != "1001.pbsserver"][:-3] + ["--native"])
 

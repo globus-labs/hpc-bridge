@@ -42,6 +42,10 @@ installed plugin only when that version changes); git tags mark releases.
   - A job that never started bills nothing, in Jobs mode as in a swarm: PBS lists it ended with no `stime` and no
     used walltime, Slurm with no elapsed time and cancelled (or past its deadline) before it ran. It read the queue's
     minimum charge (a swarm cancelled while queued on a 2 h-minimum queue read 8 node-hours).
+  - Jobs mode's `cancel("job-…")` and `cancel("env-…")` end only what is theirs, where it is. A swarm's job is refused,
+    pointing to `cancel("swm-…")` (its coordinator's alone). A job of another facility than the bound one is refused,
+    naming both: from a session bound to Polaris, `cancel("job-<an Aurora job>")` ran `qdel` of its number there and
+    ended an unrelated job of the user's.
   - The `hpc-bridge confirm` text says the deadline counts from the user's sign-in (it said "from the open").
   - A running swarm's bill no longer freezes. Once Jobs mode's meter had read the swarm's job (`status("job-…")`, or a
     stop with `swarms="keep"`), `status("swm-…")` reported that reading for as long as the job ran: 1 node-hour when 3
@@ -60,14 +64,19 @@ installed plugin only when that version changes); git tags mark releases.
   - An end no listing showed keeps its last reading and holds the rest of its worst case; `status("swm-…")` says "not
     known yet", and what is missing (never 0), rather than estimating from its times.
 - A swarm's node reads `lost` after three missed renewals (3 min), as it did after three missed heartbeats: the
-  renewal's answer is now the counterpart's only sign of life.
+  renewal's answer is now the counterpart's sign of life.
 
 ### Removed
-- **The counterparts' pushed events and hpc-bridge's collector mailboxes.** Renewal answers and the job directory's
-  `counterparts/node<i>.json` (`_discover`) already covered every use, and were the only path after a restart or a
-  takeover. Gone: one Academy agent (and listener) per swarm in the process that submitted it, the counterpart's
-  outbox, and its stalls pushing to a dead process's mailbox. A counterpart still accepts the `--mailbox` an earlier
-  build's job.sh passes.
+- **The counterparts' pushed events, but one.** Heartbeats, command exits, `lease_stale`, `node_free` and `ending`
+  are gone, with hpc-bridge's collector agents (one Academy agent and listener per swarm, in the process that
+  submitted it), the counterpart's outbox and its stalls pushing to a dead process's mailbox. What stays (the user's
+  decision): each counterpart sends ONE "started" message, its id, to the swarm's own mailbox on the exchange, so its
+  lease is renewed without the login shape — with none, a login outage from before the job started let the dead-man
+  end it while hpc-bridge and the exchange were up. That mailbox is a registration with no agent behind it: messages
+  wait on the exchange, and any process of the user's identity reads them (`read_started`), so a restarted or
+  taking-over process hears them too (the old collector lived only in the process that made it). The job's
+  directory (`_discover`) stays the second path. The job script still passes `--mailbox` (an earlier build's
+  counterpart, one file per facility home, requires it), and the counterpart accepts an earlier job's.
 - **The exchange-token fallback, and dead code.** A swarm's exchange token is the one the user's `hpc-bridge confirm`
   sign-in gives (or none, for an exchange of the user's own with no scope set). The fallback — hpc-bridge's own login
   consented to the exchange by hand (`token()`, `token_expiry`, `_exchange_auth`, `ExchangeUnavailable`) — is gone,

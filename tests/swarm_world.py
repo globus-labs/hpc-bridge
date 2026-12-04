@@ -4,10 +4,12 @@ What it is: a facility whose login shape is this machine's bash with a fake PBS 
 Aurora in small: whole-node queues billed per node-hour, one with a minimum charge — plus three stand-ins for what a
 laptop cannot reach:
 - `FakeExchange`: the Academy exchange. It hosts REAL counterparts (`hpc_bridge.counterpart.Node`, the shipped file's
-  own core) in this process and routes the core's bounded calls to them; the counterparts push nothing. A counterpart
-  in `dead` never answers: a call to it waits out its timeout, then raises TimeoutError. One in `lose_answer` runs the
-  call and the answer is lost on the way back (the same wait, then TimeoutError), once. With `deaf` set, hpc-bridge's
-  own listener is dead: every call still reaches its counterpart and runs; every answer is lost.
+  own core) in this process and routes the core's bounded calls to them. Each counterpart pushes one "started" message
+  at its start, into the swarm's mailbox its job script names (`new_mailbox()`); the mailboxes live on the exchange,
+  so any server's view reads them (`read_started(mailbox)`, each message once). A counterpart in `dead` never answers (nor
+  sends): a call to it waits out its timeout, then raises TimeoutError. One in `lose_answer` runs the call and the
+  answer is lost on the way back (the same wait, then TimeoutError), once. With `deaf` set, hpc-bridge's own listener
+  is dead: every call still reaches its counterpart and runs; every answer is lost, and nothing is read.
   `reconnect()` (hpc-bridge rebuilding its client) is counted in `reconnects`; with `heals_on_reconnect` it ends `deaf`.
 - the job's start (`FakeExchange.start`): what PBS does when the swarm's job runs — the fake scheduler marks it running
   (its `stime` the world's clock) and the FROZEN job.sh hpc-bridge submitted runs under bash, with a nodefile,
@@ -35,6 +37,7 @@ import shlex
 import shutil
 import subprocess
 import time
+import uuid
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -216,10 +219,22 @@ class FakeExchange:
         self.heals_on_reconnect = False
         self.reconnects = 0
         self.calls: list[tuple[str, str, dict]] = []
+        self.boxes: dict[str, list[dict]] = {}   # the swarms' mailboxes, on the exchange: what waits in each
         self.adopted: list[str] = []    # the tokens hpc-bridge's own client was told to use (adopt_token)
         self.started: list[list[str]] = []
         self._sched: Any = None
         self._reaped: set[str] = set()
+
+    def new_mailbox(self) -> str:
+        box = str(uuid.uuid4())
+        self.boxes[box] = []
+        return box
+
+    async def read_started(self, mailbox: str) -> list[dict]:
+        if self.deaf:   # hpc-bridge cannot hear: it all stays waiting on the exchange
+            return []
+        out, self.boxes[mailbox] = self.boxes.get(mailbox, []), []
+        return out
 
     async def call(self, counterpart: str, action: str, args: dict, *, timeout: float = 10.0) -> dict:
         self.calls.append((counterpart, action, dict(args)))
@@ -314,6 +329,8 @@ class FakeExchange:
             made.append(node)
         for node in made:
             node.announce()
+            if node.mailbox:   # its one message, through the exchange (main() sends it after announce)
+                self.boxes.setdefault(node.mailbox, []).append(node.started())
         self._reap()
         return made
 
@@ -333,6 +350,12 @@ class _ProcessClient:
 
     async def call(self, counterpart: str, action: str, args: dict, *, timeout: float = 10.0) -> dict:
         return await self.hub.call(counterpart, action, args, timeout=timeout)
+
+    def new_mailbox(self) -> str:
+        return self.hub.new_mailbox()
+
+    async def read_started(self, mailbox: str) -> list[dict]:
+        return await self.hub.read_started(mailbox)
 
 
 def swarm_job(w: SimpleNamespace) -> dict:

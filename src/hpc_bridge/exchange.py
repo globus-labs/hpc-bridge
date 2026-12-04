@@ -3,8 +3,11 @@ swarms.md` §3, §10).
 
 What it is: the counterparts on the compute nodes and hpc-bridge on the laptop never connect to each other; both talk
 to an Academy exchange over HTTPS. hpc-bridge calls a counterpart's actions there (bounded: every call has a timeout,
-because a dead counterpart never answers); the counterparts push nothing — their answers (a renewal's, a command's) are
-all hpc-bridge hears of them. Everything goes as JSON (A1): a pickled call is refused before it is read.
+because a dead counterpart never answers). Each counterpart pushes ONE message, at its start: its id, to the swarm's own
+mailbox (`new_mailbox`, made at the submit). That mailbox lives on the exchange, not in a process: messages wait there
+until read, and any process of the user's Globus identity reads them (`read_started`) — after a restart or a takeover.
+Everything else hpc-bridge hears of the counterparts is in their answers (a renewal's, a command's). Everything goes as
+JSON (A1): a pickled call is refused before it is read.
 
 `Exchange` is the whole of what hpc_bridge.swarm_nodes uses; the tests give the server their own (tests/swarm_world.py).
 `AcademyExchange` is the real one (academy-py, a required dependency: the user's ruling of 2026-12-02): the hosted
@@ -56,6 +59,14 @@ class Exchange(Protocol):
         """A counterpart's action, bounded by `timeout` (TimeoutError: no answer in time)."""
         ...
 
+    async def new_mailbox(self) -> str:
+        """A swarm's own mailbox on the exchange: its id."""
+        ...
+
+    async def read_started(self, mailbox: str) -> list[dict[str, Any]]:
+        """The "started" messages waiting in `mailbox` (each read once, by whichever process reads first)."""
+        ...
+
 
 def exchange_of(app: AppCtx) -> Any:
     """The app's exchange, connected on first use — with the newest live swarm's token, if the ledger holds one (a
@@ -72,7 +83,8 @@ def exchange_of(app: AppCtx) -> Any:
 
 class AcademyExchange:   # pragma: no cover - the live client: exercised by the pilot, never by the hermetic tiers
     """Academy's HTTP exchange: a counterpart's action is called through a handle to its mailbox, by this process's
-    one user client (its listener brings the answers back)."""
+    one user client (its listener brings the answers back); a swarm's mailbox is read by a short listen
+    (`read_started`)."""
 
     def __init__(self, url: str, token: str | None) -> None:
         self.url = url
@@ -136,6 +148,40 @@ class AcademyExchange:   # pragma: no cover - the live client: exercised by the 
                         request_serializer=SerializationStrategy.JSON)
         got = await asyncio.wait_for(h.action("call", action, args), timeout)
         return got if isinstance(got, dict) else {"refused": f"unexpected answer {got!r}"[:200]}
+
+    async def new_mailbox(self) -> str:
+        """A swarm's own mailbox: an Academy registration with no runtime behind it — it only holds what the
+        counterparts send it until `read_started` reads it, in this process or any later one of the same identity."""
+        from academy.agent import Agent
+
+        class SwarmMailbox(Agent):
+            pass
+
+        reg = await (await self._user()).register_agent(SwarmMailbox, name=f"hpcb-swarm-{uuid.uuid4().hex[:8]}")
+        return str(reg.agent_id.uid)
+
+    async def read_started(self, mailbox: str) -> list[dict[str, Any]]:
+        """The counterparts' "started" messages waiting in `mailbox`: a short listen on it (a transport bound to it,
+        through the guarded listen), each message read once. Its ids then live in the ledger."""
+        from academy.identifier import AgentId
+        from academy.message import ActionRequest
+
+        await self._user()   # the factory, with the swarm's token
+        box: Any = AgentId(uid=uuid.UUID(mailbox), name=None, role="agent")
+        transport = await self._factory._create_transport(mailbox_id=box)
+        got: list[dict[str, Any]] = []
+        try:
+            async for m in transport.listen(timeout=1.0):
+                body = getattr(m, "body", None)
+                if isinstance(body, dict) and body.get("kind") == "action-request":   # as the transport leaves it
+                    body = ActionRequest.model_validate(body)
+                if isinstance(body, ActionRequest) and body.action == "event":
+                    got += [a for a in body.get_args() if isinstance(a, dict) and a.get("kind") == "started"]
+        except TimeoutError:
+            pass
+        finally:
+            await transport.close()
+        return got
 
 
 async def _close_client(client: Any) -> None:

@@ -324,7 +324,8 @@ def _directives(sched: str, request: str) -> list[str]:
     return [f"#SBATCH {t}" for t in toks]
 
 
-def job_script(app: AppCtx, row: dict[str, Any], *, job_id: str, envelope_id: str, deadline_at: float) -> str:
+def job_script(app: AppCtx, row: dict[str, Any], *, job_id: str, envelope_id: str, mailbox: str,
+               deadline_at: float) -> str:
     """The swarm's frozen job script: its directives exactly the confirmed request's (plus the facility's own
     scheduler_options lines), the job's hosts in order, one counterpart per other host (the launch line), the lead's in
     the foreground — when it exits, the job ends."""
@@ -351,7 +352,7 @@ def job_script(app: AppCtx, row: dict[str, Any], *, job_id: str, envelope_id: st
     native = '${PBS_JOBID:-}' if sched == "pbs" else '${SLURM_JOB_ID:-}'
     dm = int(t.dead_man_minutes) * 60
     cmd = (f"'$__hpcb_cp/venv/bin/python' '$__hpcb_cp/counterpart.py' --swarm {sid} --job {job_id} "
-           f"--dir '$__hpcb_dir' --dead-man-s {dm} --deadline {int(deadline_at)} "
+           f"--dir '$__hpcb_dir' --dead-man-s {dm} --deadline {int(deadline_at)} --mailbox {mailbox} "
            f"--native $__hpcb_job --scheduler {sched}")
     scrub = session_shell.ENDPOINT_VENV_SCRUB.rstrip("\n").split("\n")
     return "\n".join([
@@ -690,14 +691,15 @@ async def _submit(app: AppCtx, led: Ledger, row: dict[str, Any], deadline_at: fl
         _fail_submit(led, sid, None, env_id, str(exc))
         return SubmitResult(None, "submit_failed", f"Nothing was submitted: {exc}. The swarm is closed.")
     ids.reserved = True
-    text = job_script(app, row, job_id=job_id, envelope_id=env_id, deadline_at=deadline_at)
+    mailbox = str(await _maybe(ex.new_mailbox()))   # the swarm's own, on the exchange: each counterpart's "started"
+    text = job_script(app, row, job_id=job_id, envelope_id=env_id, mailbox=mailbox, deadline_at=deadline_at)
     try:
         path, sha = await jobs.write_job_script(app, job_id, text)
     except jobs.JobRefusal as exc:
         _fail_submit(led, sid, job_id, env_id, str(exc))
         return SubmitResult(None, "submit_failed", f"Nothing was submitted: {exc}. The swarm is closed.")
     led.update_job(job_id, script_path=path, script_hash=sha)
-    led.update_swarm(sid, envelope_id=env_id)
+    led.update_swarm(sid, envelope_id=env_id, mailbox=mailbox)
     now_row = led.swarm(sid) or row
     if now_row["state"] != "open" or now_row.get("job_id") != "submitting":   # closed or cancelled meanwhile: its
         why = now_row.get("close_reason") or "closed before its submit"        # qsub never goes
@@ -1702,6 +1704,10 @@ async def _tick_one(app: AppCtx, row: dict[str, Any], now: float) -> None:
     led = _led(app)
     sid = row["id"]
     t = _terms(row)
+    try:
+        await _hear_started(app, row, now)   # through the exchange: no login shape needed
+    except Exception:  # noqa: BLE001 - not heard this look: the next one, or the job's directory
+        pass
     if row["state"] == "open" or row.get("stop") in ("drain_due", "draining"):
         await _renew(app, row, now)
     j = led.job(row["job_id"]) or {}
@@ -1752,16 +1758,27 @@ def _past_its_life(led: Ledger, row: dict[str, Any], now: float) -> bool:
     return dl is not None and now >= dl + float(_parse_hhmmss(_terms(row).walltime))
 
 
+def _missing(led: Ledger, sid: str) -> set[int]:
+    return {int(n["idx"]) for n in led.swarm_nodes(sid) if not n.get("counterpart")}
+
+
+async def _hear_started(app: AppCtx, row: dict[str, Any], now: float) -> None:
+    """The counterparts this owner has no id for, from their one "started" message in the swarm's mailbox on the
+    exchange — any process reads it, a restarted or a taking-over one too, and no login shape is needed: so renewals
+    begin even while the login node is out (`_discover`, the job's directory, is the second path)."""
+    led = _led(app)
+    if not row.get("mailbox") or not _missing(led, row["id"]):
+        return
+    msgs = await asyncio.wait_for(_maybe(exchange_of(app).read_started(str(row["mailbox"]))), CALL_TIMEOUT_S)
+    await _adopt(app, row, [m for m in msgs if m.get("swarm") == row["id"]], now)
+
+
 async def _discover(app: AppCtx, row: dict[str, Any], now: float) -> None:
     """The counterparts this owner has no id for, read from the job's directory (each writes counterparts/node<i>.json
-    at its start): how every owner learns them — the first one, a restarted one, one that took the swarm over. A
-    worker's command can write that directory too, so an id is taken only when that counterpart answers, itself, that
-    it is this node of this swarm; that answer is its first sign of life."""
+    at its start): the second path, over the login shape, should a "started" message be lost (`_hear_started`)."""
     led = _led(app)
-    sid = row["id"]
     j = led.job(row["job_id"]) or {}
-    missing = {int(n["idx"]) for n in led.swarm_nodes(sid) if not n.get("counterpart")}
-    if not j.get("script_path") or not missing:
+    if not j.get("script_path") or not _missing(led, row["id"]):
         return
     d = shlex.quote(posixpath.join(posixpath.dirname(str(j["script_path"])), "counterparts"))
     out = await _login_run(app, f"echo HPCB_CP_BEGIN; cat {d}/node*.json 2>/dev/null; echo; echo HPCB_CP_END", row)
@@ -1769,11 +1786,19 @@ async def _discover(app: AppCtx, row: dict[str, Any], now: float) -> None:
     said = []
     for line in (m.group(1).splitlines() if m else []):
         try:
-            rec = json.loads(line)
+            said.append(json.loads(line))
         except ValueError:
             continue
-        if isinstance(rec, dict) and rec.get("node") in missing and rec.get("counterpart"):   # never a known one
-            said.append(rec)
+    await _adopt(app, row, said, now)
+
+
+async def _adopt(app: AppCtx, row: dict[str, Any], said: list[Any], now: float) -> None:
+    """Take the counterpart ids `said` names for nodes with none yet — each only once that counterpart answers,
+    itself, that it is this node of this swarm (a worker's command can write the job's directory, or send to the
+    mailbox, too); that answer is its first sign of life."""
+    led = _led(app)
+    sid, missing = row["id"], _missing(led, row["id"])
+    said = [r for r in said if isinstance(r, dict) and r.get("node") in missing and r.get("counterpart")]
     ex = exchange_of(app)
 
     async def confirmed(rec: dict[str, Any]) -> dict[str, Any] | None:

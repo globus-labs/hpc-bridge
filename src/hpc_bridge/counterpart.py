@@ -10,13 +10,14 @@ deadline passes), it sends its commands TERM, waits a grace, kills them and stop
 This file is shipped as it is to the facility and run with its own venv's Python: the standard library only at
 import, Academy (the exchange client) only in `main()`. `Node` is the whole of its behaviour and is what the tests
 drive; `main()` only wires it to the exchange (JSON only: a pickled call is refused before it is read). Each call runs
-off the event loop (`serve`), so a long poll never holds up a renewal. It only answers calls: it pushes nothing.
+off the event loop (`serve`), so a long poll never holds up a renewal. It answers calls, and pushes ONE message: at its
+start, its id, to the swarm's mailbox on the exchange (`started`), so its lease is renewed without the login shape.
 
 Commands run under bash, as run_shell's do. On a node the job reached over ssh (a login's environment), a command
 still sees the job's own scheduler variables ($PBS_JOBID, $PBS_NODEFILE; Slurm's), from the job's `job.env`, so the
 agent's own mpiexec works from any node. At start each counterpart writes its id into the job's directory
-(`counterparts/node<i>.json`): hpc-bridge reads it over the login shape (`swarm_nodes._discover`), and takes the id
-once that counterpart answers, itself, that it is that node.
+(`counterparts/node<i>.json`): hpc-bridge's second path, over the login shape (`swarm_nodes._discover`). Either way it
+takes the id once that counterpart answers, itself, that it is that node.
 """
 from __future__ import annotations
 
@@ -63,8 +64,10 @@ class Node:
 
     def __init__(self, *, swarm_id: str, job_id: str, node: int, dir: str, dead_man_s: float,  # noqa: A002
                  deadline: float, native: str, scheduler: str = "pbs", lead: bool = False, host: str = "",
-                 proxy: str | None = None, clock: Callable[[], float] = time.time, grace_s: float = GRACE_S) -> None:
+                 proxy: str | None = None, clock: Callable[[], float] = time.time, grace_s: float = GRACE_S,
+                 mailbox: str | None = None) -> None:
         self.id = str(uuid.uuid4())
+        self.mailbox = mailbox   # the swarm's own, on the exchange: its one "started" message goes there (`started`)
         self.swarm_id, self.job_id, self.node, self.dir = swarm_id, job_id, int(node), dir
         self.dead_man_s, self.deadline = float(dead_man_s), float(deadline)
         self.native, self.scheduler, self.lead, self.host = native, scheduler, bool(lead), host
@@ -88,6 +91,12 @@ class Node:
         if self.started_late:
             with self._lock:
                 self._stop()
+
+    def started(self) -> dict[str, Any]:
+        """Its one message to the swarm's mailbox: who it is, so hpc-bridge renews its lease with no login shape. In
+        the shape of an earlier build's `started` event, so an earlier server's collector reads it too."""
+        return {"kind": "started", "swarm": self.swarm_id, "job": self.job_id, "node": self.node, "host": self.host,
+                "counterpart": self.id, "lead": self.lead, "seq": 1}
 
     def _record(self) -> None:
         """This counterpart's id in the job's directory (counterparts/node<i>.json): how hpc-bridge learns it."""
@@ -426,13 +435,14 @@ def parse_args(argv: list[str]) -> dict[str, Any]:
     p.add_argument("--dir", required=True)
     p.add_argument("--dead-man-s", type=float, required=True)
     p.add_argument("--deadline", type=float, required=True)
-    p.add_argument("--mailbox", help=argparse.SUPPRESS)   # an earlier build's job.sh passes it: accepted, unused
+    p.add_argument("--mailbox")   # the swarm's own; every build's job.sh passes it (an earlier counterpart requires it)
     p.add_argument("--native", required=True)
     p.add_argument("--scheduler", default="pbs")
     p.add_argument("--lead", action="store_true")
     a = p.parse_args(argv)
     return {"swarm_id": a.swarm, "job_id": a.job, "node": a.node, "dir": a.dir, "dead_man_s": a.dead_man_s,
-            "deadline": a.deadline, "native": a.native, "scheduler": a.scheduler, "lead": a.lead}
+            "deadline": a.deadline, "native": a.native, "scheduler": a.scheduler, "lead": a.lead,
+            "mailbox": a.mailbox}
 
 
 # ---- the exchange's listen stream, guarded against a cut or a stall (both ends: here and hpc_bridge.exchange) -------
@@ -509,6 +519,8 @@ def main(argv: list[str] | None = None) -> int:   # pragma: no cover - runs on t
 
     from academy.agent import Agent, action, loop
     from academy.exchange.cloud.client import HttpExchangeFactory
+    from academy.identifier import AgentId
+    from academy.message import ActionRequest, Message
     from academy.runtime import Runtime, RuntimeConfig
     from academy.serialize import SerializationStrategy
 
@@ -538,6 +550,15 @@ def main(argv: list[str] | None = None) -> int:   # pragma: no cover - runs on t
         async def clock(self, shutdown: asyncio.Event) -> None:
             node.id = str(self.agent_id.uid)
             node.announce()
+            if node.mailbox:   # ONE message, sent and not waited on; the job's directory is the second path
+                try:
+                    box: Any = AgentId(uid=uuid.UUID(node.mailbox), name=None, role="agent")
+                    hello = ActionRequest(action="event", pargs=(node.started(),), serialization=JSON,
+                                          kind="action-request")
+                    sent = self.agent_exchange_client.send(Message.create(self.agent_id, box, hello))
+                    await asyncio.wait_for(sent, 10)
+                except Exception:  # noqa: BLE001 - not heard this way: hpc-bridge reads counterparts/node<i>.json
+                    pass
             while not shutdown.is_set() and not node.stopped:
                 await asyncio.to_thread(node.tick)
                 try:

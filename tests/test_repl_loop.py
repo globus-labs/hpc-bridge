@@ -402,7 +402,7 @@ async def test_18_hpc_bridges_own_shared_sessions_still_queue_their_reads():
     first = asyncio.create_task(swarm_nodes._login_run(app, "squeue -h -o '%i|%T' # the loop's read"))
     while not runners or not runners[0].futures:
         await asyncio.sleep(0.01)
-    baseline = asyncio.create_task(swarm_nodes._user_jobs(app, "slurm"))
+    baseline = asyncio.create_task(swarm_nodes._user_jobs(app, "slurm", {"endpoint_id": app.state.endpoint_id}))
     for _ in range(100):
         if len(runners[0].futures) > 1:
             break
