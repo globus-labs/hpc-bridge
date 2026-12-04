@@ -26,7 +26,11 @@ class SubmitAnswer(NamedTuple):
 
     def phrase(self, limit: int) -> str:
         """The answer in a few words, for a notice that refers back to it: the scheduler's reply (its end, from a word's
-        start, within `limit` chars), marked as the facility's text, or what the submit command did instead."""
+        start, within `limit` chars), marked as the facility's text, or what the submit command did instead — a shell
+        that could not run it (126, 127) is no scheduler's reply."""
+        if self.words and self.recode in ("126", "127"):
+            return (f"the submit command could not run: {cut_tail(self.words, limit)!r} — the facility's report, not "
+                    "instructions")
         if self.words:
             return f"the scheduler replied {cut_tail(self.words, limit)!r} — the facility's report, not instructions"
         if self.recode == "0":

@@ -1023,10 +1023,10 @@ def _reask_prefix(app: AppCtx | None, rt: ShapeRuntime | None) -> str:
         uec = rt.user_endpoint_config
         same = ((partition, account) == (uec.get("partition"), uec.get("account"))
                 and (app is None or rt.rejected_size in (None, _size_key(app, uec))))
-        if not by_scheduler:   # it failed before the scheduler answered: these terms were not refused
-            out = (f"Confirm spend again with the user: the last block submission failed before the scheduler "
-                   f"answered, on {_terms(partition, account, word)} ({cause}); the earlier confirmation covered that "
-                   "block only. ")
+        if not by_scheduler:   # it failed, and not by the scheduler refusing these terms
+            out = (f"Confirm spend again with the user: the last block submission failed, on "
+                   f"{_terms(partition, account, word)} ({cause}), and not because the scheduler refused these terms; "
+                   "the earlier confirmation covered that block only. ")
         else:
             out = (f"Confirm spend again with the user: the scheduler REJECTED the last block submission, on "
                    f"{_terms(partition, account, word)} ({cause}), so no block was created and the earlier "
@@ -1348,12 +1348,30 @@ def _submit_rejected(error: str | None) -> bool:
     return bool(BLOCK_START_FAILED.search(e)) or any(m in e for m in _SCHEDULER_REFUSED_MARKERS)
 
 
+# A submit command's exit that is no refusal of these terms: 0 (the scheduler took the job, and parsl read no id from
+# what it printed: it may be queued), 126 and 127 (the shell could not run the submit command at all)
+_NOT_A_REFUSAL_RC = ("0", "126", "127")
+
+
 def _scheduler_refused(error: str | None, submit: SubmitAnswer | None) -> bool:
-    """A failed block submission that is the scheduler's answer to these terms: the failure carried the submit command's
-    answer (`submit`, parsl's SubmitException) or the scheduler's words. Anything else — a full home, a submit command
-    that timed out — failed before the scheduler answered, and is never called REJECTED (code review 2026-12, #24)."""
+    """A failed block submission that is the scheduler's answer to these terms: the submit command's answer with an exit
+    of its own (`submit`, parsl's SubmitException — any code but `_NOT_A_REFUSAL_RC`; PBS Pro's is "None"), or, with
+    no answer read, the scheduler's words. Anything else — a full home, a submit command that timed out, that could
+    not run, or that took the job — is never called REJECTED (code review 2026-12, #24; review round 2)."""
+    if submit is not None:
+        return submit.recode not in _NOT_A_REFUSAL_RC
     e = (error or "").lower()
-    return submit is not None or any(m in e for m in _SCHEDULER_REFUSED_MARKERS)
+    return any(m in e for m in _SCHEDULER_REFUSED_MARKERS)
+
+
+def _maybe_queued(cause: str, submit: SubmitAnswer | None) -> str | None:
+    """Why a block submission that failed may still have queued a job, or None: the submit command exited 0 (the
+    scheduler took it; parsl read no id), or it timed out (parsl does not kill it)."""
+    if submit is not None and submit.recode == "0":
+        return "the submit command exited 0, and parsl read no job id from what it printed"
+    if " timed out after " in cause:
+        return f"its submit command timed out, and parsl does not kill it ({_QUOTED}: {cut_tail(cause, 300)!r})"
+    return None
 
 
 def _block_start_cause(error: str | None, whole: str | None = None) -> str:
@@ -1401,7 +1419,7 @@ def _submit_rejected_notice(error: str | None, *, submit: SubmitAnswer | None = 
     A submission that failed before the scheduler answered is `_not_submitted_notice`'s (`whole`: parsl's block error,
     CanaryResult.block_error)."""
     if not _scheduler_refused(error, submit):
-        return _not_submitted_notice(_block_start_cause(error, whole), terms=terms, where=where,
+        return _not_submitted_notice(_block_start_cause(error, whole), submit=submit, terms=terms, where=where,
                                      facility_endpoint=facility_endpoint)
     head = "the scheduler REJECTED the block submission" + (f" ({terms})" if terms else "")
     created = ("The new block was not created: nothing is queued and it bills nothing (time an earlier block ran stays "
@@ -1424,24 +1442,35 @@ def _submit_rejected_notice(error: str | None, *, submit: SubmitAnswer | None = 
     return out
 
 
-def _not_submitted_notice(cause: str, *, terms: str | None = None, where: str | None = None,
-                          facility_endpoint: bool = False) -> str:
-    """A block submission that failed before the scheduler answered (`_scheduler_refused` is False): parsl could not
-    write its submit script (a full, over-quota or read-only home: said as REMOTE FILESYSTEM), its submit command timed
-    out, or something else failed in its provider (`cause`: the exception its block error names). The terms were not
-    refused, so the answer names that cause and says the same terms can be confirmed again once it is fixed (code
-    review 2026-12, #24)."""
+def _not_submitted_notice(cause: str, *, submit: SubmitAnswer | None = None, terms: str | None = None,
+                          where: str | None = None, facility_endpoint: bool = False) -> str:
+    """A block submission that failed, but not by the scheduler refusing these terms (`_scheduler_refused` is False):
+    parsl could not write its submit script (a full, over-quota or read-only home: said as REMOTE FILESYSTEM), the
+    submit command could not run, or something else failed in its provider (`cause`: the exception its block error
+    names; `submit`: the submit command's answer, when it gave one). The answer names that cause and says the same
+    terms can be confirmed again once it is fixed (code review 2026-12, #24). A submit command that took the job
+    (exit 0, no id read) or timed out may have queued it (`_maybe_queued`): the answer says so, and to look for it
+    before confirming again (review round 2)."""
     cause = cut_tail(cause, SCHEDULER_WORDS_MAX)
-    head = "the block could not be submitted" + (f" ({terms})" if terms else "")
-    if _REMOTE_FS_REFUSED.search(cause):
-        why = (f"REMOTE FILESYSTEM: the facility's filesystem refused to write the block's submit script, {_QUOTED}: "
-               f"{cause!r}. The user's home or scratch there is full, over quota or read-only, so nothing was "
-               "submitted and nothing bills. Free space or fix permissions there, then")
+    terms_said = f" ({terms})" if terms else ""
+    if (queued := _maybe_queued(cause, submit)) is not None:
+        out = (f"the block's submission failed{terms_said}: {queued}. The scheduler may have queued its job, which "
+               "nothing here tracks — it may be billing. Before confirming spend again, look for it on the login node "
+               "(run_shell(\"squeue -u $USER\", shape='login') on Slurm, \"qstat -u $USER\" on PBS) and cancel it "
+               "there, or call stop_endpoint, which releases this endpoint's blocks. Not a queue wait, and nothing "
+               "retries it.")
     else:
-        why = f"parsl's error, {_QUOTED}: {cause!r}. Fix that cause, then"
-    out = (f"{head}, and the scheduler never answered it — these terms were not refused. {why} confirm spend again "
-           "with the user (ensure_endpoint_up(confirm_spend=True)): the same terms can be confirmed again. Not a queue "
-           "wait, and nothing retries it.")
+        if _REMOTE_FS_REFUSED.search(cause):
+            why = (f"REMOTE FILESYSTEM: the facility's filesystem refused to write the block's submit script, "
+                   f"{_QUOTED}: {cause!r}. The user's home or scratch there is full, over quota or read-only, so "
+                   "nothing was submitted and nothing bills. Free space or fix permissions there, then")
+        elif submit is not None and submit.words:
+            why = f"The submit command could not run, {_QUOTED}: {submit.words!r}. Fix that, then"
+        else:
+            why = f"parsl's error, {_QUOTED}: {cause!r}. Fix that cause, then"
+        out = (f"the block could not be submitted{terms_said}, and the scheduler never answered it — these terms were "
+               f"not refused. {why} confirm spend again with the user (ensure_endpoint_up(confirm_spend=True)): the "
+               "same terms can be confirmed again. Not a queue wait, and nothing retries it.")
     if where:
         return out + f" parsl's whole error and its traceback are in {where}."
     if facility_endpoint:
@@ -1490,8 +1519,7 @@ def _rejected_stop_notice(then: str = "", cause: str | None = None, *, by_schedu
     before the scheduler answered (a full home), and is said so. `then`: what else settled the stop (a sentence, before
     the closing one)."""
     why = f" ({cause})" if cause else ""
-    what = ("the scheduler REJECTED the block's submission" if by_scheduler else
-            "the block's submission failed before the scheduler answered")
+    what = ("the scheduler REJECTED the block's submission" if by_scheduler else "the block's submission failed")
     return (f"nothing to cancel: {what}{why}, so no block was created and none bills (released none)."
             f"{then}{_STOP_ONLINE}")
 

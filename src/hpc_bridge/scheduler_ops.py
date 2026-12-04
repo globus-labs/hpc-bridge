@@ -27,7 +27,7 @@ from .context import AppCtx, _has_login_shape
 from .facility.endpoint_venv import WORKER_SAID
 from .facility.remote import BLOCK_REQUEST_LOG, block_number
 from .models import ShellOutcome, Submission
-from .runner import _RECEIPT, SubmitAnswer, submit_answer
+from .runner import _RECEIPT, SubmitAnswer, block_error, cut_tail, submit_answer
 
 LoginRunner = Callable[[str], Awaitable[ShellOutcome]]
 
@@ -298,7 +298,9 @@ def _user_endpoint_logs(app: AppCtx | None, block: object = None, eid: str | Non
 # submit error and the first line of the submit command's stderr, whose further lines run on to the next timestamped
 # record or the next block's error (a line "Error <n>:" alone; blank lines and rules are the scheduler's). Only such a
 # record is read, since the interchange logs the same error again and then logging's "NoneType: None". The capture
-# starts at parsl's "; recode=" (a PBS line names the whole qsub command and its script path before it) and keeps that
+# starts at parsl's "; recode=" (a PBS line names the whole qsub command and its script path before it) — or, for a
+# block error with no submit command's answer (a submit script it could not write, a submit command that timed out:
+# no refusal, `_logged_failure`), at "Failed to start block" (review round 2) — and keeps that
 # head up to 800 bytes, then the LAST 11 further lines, each at most 400 bytes (its end), a "..." row where some were
 # left out, and \r \v \f as spaces. Those cuts count bytes under mawk (an Ubuntu default) or LC_ALL=C, so they can split
 # a multibyte character; and the worker reads a task's stdout strictly as UTF-8 (globus-compute ShellFunction's
@@ -321,7 +323,7 @@ _REFUSAL_AWK = (
     "index($0,p){life();if(substr($0,index($0,p)+length(p))==n)hit=1;next} "
     "index($0,s)==1{life();next} "
     "/^[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9] /{on=0;bad=index($0,\"Setting bad state due to exception\")>0;next} "
-    "bad&&index($0,\"Failed to start block \")&&(i=index($0,\"; recode=\")){on=1;k=0;d=0;b=0;h=substr($0,i,800);"
+    "bad&&(i=index($0,\"Failed to start block \")){j=index($0,\"; recode=\");on=1;k=0;d=0;b=0;h=substr($0,j?j:i,800);"
     "gsub(/[\\r\\v\\f]/,\" \",h);next} "
     "on&&/^Error [0-9]+:[ \\t]*$/{on=0;next} "
     "on&&/^[ \\t]*$/{b++;next} "
@@ -348,11 +350,22 @@ def _refusal_cmd(eid: str, block: int | None) -> str:
             f"{shlex.quote(_REFUSAL_AWK)} \"$f\" 2>/dev/null; done | LC_ALL=C tr -c '\\11\\12\\40-\\176' '?'; true")
 
 
+def _refused_rows(stdout: str) -> str:
+    return "\n".join(ln[len("HPCB_REFUSED "):] for ln in stdout.split("\n") if ln.startswith("HPCB_REFUSED "))
+
+
 def _refused_answer(stdout: str) -> SubmitAnswer | None:
     """The submit command's answer logged by the probed block's user endpoint, from the probe's `HPCB_REFUSED` rows
     (runner.submit_answer on the logged error), or None. Lines are split on "\n" only, as the login node wrote them."""
-    rows = [ln[len("HPCB_REFUSED "):] for ln in stdout.split("\n") if ln.startswith("HPCB_REFUSED ")]
-    return submit_answer("\n".join(rows), framed=False) if rows else None
+    rows = _refused_rows(stdout)
+    return submit_answer(rows, framed=False) if rows else None
+
+
+def _logged_failure(stdout: str) -> str | None:
+    """A block error logged with no submit command's answer — parsl's own exception (a submit script it could not
+    write, a submit command that timed out): no refusal of these terms (notices._scheduler_refused) — or None."""
+    rows = _refused_rows(stdout)
+    return block_error(rows) if rows and submit_answer(rows, framed=False) is None else None
 
 
 # What a notice asks of the agent about text the facility wrote (a scheduler's reply, a held job's comment): relay it to
@@ -551,6 +564,16 @@ def _no_live_pilot(stdout: str, rows: list[list[str]], provisioning_elapsed_s: f
     if provisioning_elapsed_s < PROVISION_GRACE_S:
         return "starting", ""  # normal cold-start window — pilot not visible yet, don't cry wolf
     answer = _refused_answer(stdout)
+    # a block error that is no refusal of these terms (review round 2): parsl's own exception with no submit answer, or
+    # a submit command the shell could not run (126, 127) — said as what failed, never "likely REJECTED"
+    failed = (_logged_failure(stdout) if answer is None else
+              answer.words if answer.recode in ("126", "127") and answer.words else None)
+    if failed:
+        return "rejected", (
+            f"— but {none} is in the scheduler after ~{int(provisioning_elapsed_s)}s, and this block's user endpoint "
+            f"logged that its submission failed, not by the scheduler refusing these terms, {_QUOTED}: "
+            f"{cut_tail(failed, 300)!r}. Not yet conclusive: the failure has not reached the Globus Compute service, "
+            "and that user endpoint may start again. Fix that cause; the same terms can be confirmed again.")
     # a refusal of its own: the scheduler's reply, or nothing printed at all with a non-zero exit (a job receipt or
     # an exit status of 0 is no refusal: that job may exist — the plain verdict below says only what is known)
     if answer is not None and answer.recode != "0" and (answer.words or not answer.printed):

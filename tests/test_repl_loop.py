@@ -104,14 +104,78 @@ async def test_24_the_answer_the_reask_and_the_stop_name_a_full_home_not_the_sch
     assert "the same terms can be confirmed again" in res.notice, res.notice
     again = await server._run_shell(app, "hostname", shape="compute")
     assert again.phase == "needs_confirmation", again
-    assert "REJECTED" not in again.notice and "failed before the scheduler answered" in again.notice, again.notice
+    assert "REJECTED" not in again.notice and "not because the scheduler refused these terms" in again.notice, (
+        again.notice)
     assert "repeats a request the scheduler refuses" not in again.notice, again.notice
     monkeypatch.setattr(server, "_run_shell", _released_none)
     stop = await server._stop_endpoint(app)
     assert stop.status == "down", stop
-    assert stop.notice.startswith("nothing to cancel: the block's submission failed before the scheduler answered ("), (
-        stop.notice)
+    assert stop.notice.startswith("nothing to cancel: the block's submission failed ("), stop.notice
     assert "REJECTED" not in stop.notice, stop.notice
+
+
+# Review round 2 (probe p_rejected.py): a SubmitException is the scheduler's refusal only with a non-zero exit of the
+# scheduler's own — not exit 0 (sbatch took the job, parsl read no id: it may be queued) nor 126/127 (no sbatch to run)
+_J = "parsl.htex.block-0.1733300000.123"
+_RECODE0 = (f"Error 1: Failed to start block 0: Cannot launch job {_J}: Could not read job ID from submit command "
+            "standard output; recode=0, stdout=12345\n, stderr=")
+_NOT_FOUND = (f"Error 1: Failed to start block 0: Cannot launch job {_J}: Could not read job ID from submit command "
+              "standard output; recode=127, stdout=, stderr=/bin/sh: sbatch: command not found\n")
+_TIMED_OUT = (f"Error 1: Failed to start block 0: Command 'sbatch /home/u/.globus_compute/uep.x/submit_scripts/{_J}.submit'"
+              " timed out after 10 seconds")
+
+
+def _rejected_words(err: str) -> tuple[bool, str]:
+    from hpc_bridge import notices
+    from hpc_bridge.runner import block_error, submit_answer
+
+    sub = submit_answer(err)
+    return notices._scheduler_refused(err, sub), notices._submit_rejected_notice(err, submit=sub,
+                                                                                 whole=block_error(err))
+
+
+def test_24_a_submit_that_exited_0_may_have_queued_a_job_and_says_so():
+    refused, said = _rejected_words(_RECODE0)
+    assert not refused and "REJECTED" not in said, said
+    assert "nothing is queued" not in said and "bills nothing" not in said, said
+    assert "may" in said and "queued" in said and "squeue" in said and "qstat" in said, said
+    assert "12345" not in said, said   # what parsl could not read is never quoted as a job id
+
+
+def test_24_a_submit_command_that_could_not_run_is_named_not_called_a_refusal():
+    refused, said = _rejected_words(_NOT_FOUND)
+    assert not refused and "REJECTED" not in said and "sbatch: command not found" in said, said
+
+
+def test_24_a_submit_command_that_timed_out_may_have_queued_a_job():
+    """parsl does not kill a submit command that timed out: the scheduler may still have queued the job."""
+    refused, said = _rejected_words(_TIMED_OUT)
+    assert not refused and "REJECTED" not in said and "timed out after 10 seconds" in said, said
+    assert "may" in said and "queued" in said and "squeue" in said and "qstat" in said, said
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="the login node's shell: sh, awk")
+def test_24_the_cold_probe_names_a_logged_failure_that_is_no_refusal(tmp_path):
+    """scheduler_ops._REFUSAL_AWK read only parsl's SubmitException (`; recode=`): a block error logged for any other
+    cause — a full home — left the cold probe's plain "likely REJECTED (e.g. inactive allocation, wrong account, or
+    bad queue)"."""
+    from hpc_bridge import scheduler_ops
+    from hpc_bridge.scheduler_ops import _pilot_status_cmd
+    from tests.test_rejected_words import _PID, _T, EID, REJECTED, _probe, _write_log
+
+    error = f"\tFailed to start block 0: {_FULL_HOME}"
+    log = (f"{_T}10,000001 INFO {_PID} globus_compute_endpoint.endpoint.endpoint:920 _run_command running "
+           "endpoint_setup command: true hpcb_block=8\n"
+           f"========== Endpoint begins: {REJECTED.uuid}\n"
+           f"{_T}22,455661 ERROR {_PID} parsl.executors.status_handling:145 set_bad_state_and_fail_all Setting bad "
+           f"state due to exception\nparsl.jobs.errors.TooManyJobFailuresError: Error 1:\n{error}\n\n"
+           f"{_T}22,515000 INFO {_PID} globus_compute_endpoint.endpoint.endpoint:626 start_interchange \n"
+           f"---------- Endpoint shutdown: {REJECTED.uuid}\n")
+    root = tmp_path / "gc"
+    _write_log(root, log)
+    out = _probe(_pilot_status_cmd("slurm", EID, 8), root, tmp_path)
+    _cat, notice = scheduler_ops._summarize_pilot(out, 58.0)
+    assert "REJECTED" not in notice and "No space left on device" in notice, notice
 
 
 # ---- #19: a new block's cold-start grace starts with its own request ---------------------------------------------------
