@@ -38,6 +38,12 @@ installed plugin only when that version changes); git tags mark releases.
   crashed the server's import. They are fixed at their old defaults (30 s, 30 s and 256 MB).
 
 ### Fixed
+<!-- PR E -->
+- **A campaign's diagnostics no longer corrupt the MCP stream** (code review 2026-12, #20). Four of `pool.py`'s
+  messages (a pass that failed, a chunk not sent, a REST pull that failed, no client to read tasks) printed to stdout,
+  which carries the server's JSON-RPC; the pass failure repeated every few seconds while Globus Compute was
+  unreachable. They go to stderr, as every other module's do.
+<!-- /PR E -->
 - **SSH works for a user whose login shell is tcsh or csh** (code review 2026-12, #10). sshd runs every remote command
   with the user's login shell, and tcsh and csh refuse a newline inside single quotes and expand `!` even there. For such
   a user each bring-up built a whole endpoint venv, then failed to put it in place and left the `.build.<token>` copy in

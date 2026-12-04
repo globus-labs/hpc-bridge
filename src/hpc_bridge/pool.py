@@ -37,6 +37,7 @@ import re
 import secrets
 import shlex
 import statistics
+import sys
 import time
 from collections.abc import Iterable
 from dataclasses import dataclass, field
@@ -1557,7 +1558,7 @@ def _admit(app: AppCtx, camp: dict[str, Any]) -> int:
             for t in rows:
                 led.unsend(b["id"], t.index, t.attempt)
             live.runner = _runner_for(app, camp)
-            print(f"hpc-bridge: campaign {cid} chunk was not sent ({type(exc).__name__}: {exc})")
+            print(f"hpc-bridge: campaign {cid} chunk was not sent ({type(exc).__name__}: {exc})", file=sys.stderr)
             break
         live.futures[chunk] = fut
         led.update_campaign(cid, last_send_at=_now())
@@ -1745,7 +1746,7 @@ async def _reconcile(app: AppCtx, camp: dict[str, Any], live: _Live) -> None:
         try:
             got = await asyncio.to_thread(batch.collect_rest, client, list(by_tid))
         except Exception as exc:  # noqa: BLE001 - the service unreachable: the next pass tries again
-            print(f"hpc-bridge: campaign {camp['id']}: REST pull failed ({exc})")
+            print(f"hpc-bridge: campaign {camp['id']}: REST pull failed ({exc})", file=sys.stderr)
             got = {}
         for tid, r in got.items():
             if r.state == "success":
@@ -1811,7 +1812,8 @@ def _rest_client(app: AppCtx, live: _Live) -> Any:
         try:
             live.runner.executor()
         except Exception as exc:  # noqa: BLE001 - no client now: the next pass tries again
-            print(f"hpc-bridge: campaign {live.cid}: no client to read its tasks ({type(exc).__name__}: {exc})")
+            print(f"hpc-bridge: campaign {live.cid}: no client to read its tasks ({type(exc).__name__}: {exc})",
+                  file=sys.stderr)
             return None
         client = getattr(live.runner, "task_client", lambda: None)()
     return client
@@ -1883,7 +1885,7 @@ async def _loop(app: AppCtx, cid: str) -> None:
         try:
             camp = await tick(app, cid)
         except Exception as exc:  # noqa: BLE001 - one failed pass is not the campaign's end
-            print(f"hpc-bridge: campaign {cid} pass failed ({type(exc).__name__}: {exc})")
+            print(f"hpc-bridge: campaign {cid} pass failed ({type(exc).__name__}: {exc})", file=sys.stderr)
             camp = led.campaign(cid)
         if camp is None or camp["state"] == "closed" or cid not in app.campaigns or not _mine(app, camp):
             return
