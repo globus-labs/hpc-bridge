@@ -69,8 +69,7 @@ class RemoteTokenStoreExists(RuntimeError):
 # Exit 0 when the SQLite token store at argv[1] holds NO tokens — the empty store `globus-compute-endpoint whoami`
 # itself creates when nobody has logged in; 1 when it holds tokens or cannot be read (a missing table, a lock, not
 # SQLite); 3 when this interpreter has no sqlite3, so the caller tries the next one. Opened read-only, the path
-# URI-escaped. No `!`, `$` or double quotes: it rides inside a double-quoted `sh -c` argument through any login shell
-# (tcsh history-expands `!` even in single quotes).
+# URI-escaped. No `$` or double quotes: the check-and-write passes it to python inside double quotes.
 _EMPTY_STORE_PY = ("import sys,importlib.util,urllib.parse; "
                    "importlib.util.find_spec('_sqlite3') is None and sys.exit(3); import sqlite3; "
                    "c=sqlite3.connect('file:'+urllib.parse.quote(sys.argv[1])+'?mode=ro',uri=True); "
@@ -161,6 +160,19 @@ class SshTarget:
             *self._hostname_opts(),
             "--", self._destination(),
         ]
+
+    def master_alive(self) -> bool:
+        """Is a shared connection (ControlMaster) already open for this target? `ssh -O check` against its socket: never
+        a new login. False with multiplexing off, or when ssh cannot say. Blocks up to 10 s: call it off the loop."""
+        import subprocess
+
+        if not self.control_dir:
+            return False
+        try:
+            return subprocess.run(self.control_argv("check"), stdin=subprocess.DEVNULL, capture_output=True,
+                                  timeout=10, check=False).returncode == 0
+        except Exception:  # noqa: BLE001 - no ssh, a slow master: no master known
+            return False
 
     def preauth_argv(self, command: str | None = None) -> list[str]:
         """argv that opens a ControlMaster INTERACTIVELY (no BatchMode, so ssh prompts) on the same `%C`
@@ -287,17 +299,36 @@ def _is_pinned(target: Any) -> bool:
     return bool(alias) and alias != getattr(target, "host", None)
 
 
+# base64 characters per word of the command: BSD csh (Ubuntu's /bin/csh) refuses a word over about 8 KB, "Word too long"
+_B64_WORD = 1000
+
+
+def remote_bash(script: str, *, login: bool = False) -> str:
+    """The command that runs bash `script` on the remote host, whatever the user's login shell. sshd hands the command
+    to that shell (`$SHELL -c "<command>"`), and tcsh/csh refuse a newline inside single quotes and expand `!` even
+    there; so the script travels as one line of base64, which every shell (sh, bash, zsh, tcsh, csh, fish) passes on
+    untouched, and bash decodes it. The base64 goes as bash's arguments, `_B64_WORD` characters each, so no word nears
+    a shell's limit; `set --` then clears them, and the script sees no arguments, as before. A decode that fails (no
+    `base64`, one that refuses `-d`) fails the command with its own words on stderr, never runs an empty script as a
+    success. `login`: a login bash (`bash -l`: the site's profile, its modules and PATH)."""
+    encoded = base64.b64encode(script.encode()).decode("ascii")
+    words = " ".join(encoded[i:i + _B64_WORD] for i in range(0, len(encoded), _B64_WORD))
+    return (f"bash -{'l' if login else ''}c '__hpcb_s=$(printf %s \"$@\" | base64 -d) && set -- && "
+            f"eval \"$__hpcb_s\"' bash {words}").rstrip()
+
+
 async def ssh_exec(
-    target: SshTarget, remote_cmd: str, *, stdin: str | None = None, timeout: float = 120.0
+    target: SshTarget, script: str, *, login: bool = False, stdin: str | None = None, timeout: float = 120.0
 ) -> tuple[int, str, str]:
-    """Run one command on the remote host over SSH; returns (rc, stdout, stderr).
+    """Run the bash `script` on the remote host over SSH (`remote_bash`: in a login bash with `login`); returns (rc,
+    stdout, stderr). rc 255 is ssh itself failing. `stdin` reaches the script.
 
     With no payload ssh gets /dev/null, never the server's own stdin: that is the MCP channel. An ssh that
     inherited it (2026-10-15, a teardown_endpoint re-call during a background teardown) either read the agent's
     next request itself, so the call never arrived, or set the shared pipe non-blocking, so the server's next read
     came back empty and its stdio loop ended as if the client had gone."""
     proc = await asyncio.create_subprocess_exec(
-        *target.argv(remote_cmd),
+        *target.argv(remote_bash(script, login=login)),
         stdin=asyncio.subprocess.PIPE if stdin is not None else asyncio.subprocess.DEVNULL,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
@@ -717,7 +748,7 @@ class RemoteEndpointCLI:
         node's state — it runs only where `_node_check` lets it (raised as WrongLoginNode elsewhere)."""
         inner = (f"{self._node_check(on_node) if on_node else ''}export COLUMNS={_GCE_COLUMNS}; {self._env_prefix()}"
                  "globus-compute-endpoint " + " ".join(shlex.quote(a) for a in args))
-        rc, out, err = await ssh_exec(self.target, f"bash -lc {shlex.quote(inner)}", timeout=timeout)
+        rc, out, err = await ssh_exec(self.target, inner, login=True, timeout=timeout)
         if on_node:
             self._raise_if_wrong_node(rc, err)
         return rc, out, err
@@ -727,8 +758,7 @@ class RemoteEndpointCLI:
         endpoint `name`'s manager is known stopped, its `daemon.pid` gone from the shared home (globus-compute's own
         stop removes it, gce 4.18 `Endpoint.stop_endpoint`; a running manager always has one, and a stale one left by a
         crash still refuses). Never `list` or psutil from another node: there a live manager reads as not running. On
-        another node it does nothing, prints the node it reached and exits 86. POSIX sh, and no `!`: tcsh expands one
-        even inside single quotes. Empty when the node is not known."""
+        another node it does nothing, prints the node it reached and exits 86. Empty when the node is not known."""
         node = self.login_node
         if not node or not _NODE_NAME.fullmatch(node):
             return ""
@@ -736,11 +766,6 @@ class RemoteEndpointCLI:
                    else "")
         return (f'[ "$(uname -n)" = "{node}" ]{stopped} || '
                 f'{{ echo "{_WRONG_NODE}$(uname -n)" >&2; exit {_WRONG_NODE_RC}; }}; ')
-
-    def _on_node(self, script: str, name: str | None = None) -> str:
-        """`script` (a plain command, run by the user's login shell) behind the node check, in `sh -c`."""
-        check = self._node_check(name)
-        return f"sh -c {shlex.quote(check + script)}" if check else script
 
     def _raise_if_wrong_node(self, rc: int, err: str) -> None:
         if rc == _WRONG_NODE_RC and self.login_node:
@@ -751,14 +776,8 @@ class RemoteEndpointCLI:
     async def node_over_master(self, target: SshTarget) -> str | None:
         """The login node an ALREADY OPEN ControlMaster for `target` reaches (`uname -n` over it), else None. Never a
         new login: with no master open (`ssh -O check`) nothing is sent."""
-        import subprocess
-
-        if target.control_dir is None:
-            return None
         try:
-            check = await asyncio.to_thread(subprocess.run, target.control_argv("check"), stdin=subprocess.DEVNULL,
-                                            capture_output=True, timeout=10, check=False)
-            if check.returncode != 0:
+            if not await asyncio.to_thread(target.master_alive):
                 return None
             rc, out, _err = await ssh_exec(target, "uname -n", timeout=_TEARDOWN_SSH_S)
         except Exception:  # noqa: BLE001 - no ssh, a slow master: nothing known, and nothing was changed
@@ -776,8 +795,8 @@ class RemoteEndpointCLI:
         return f"{es} && " if es else ""
 
     async def _venv_run(self, step: str, script: str, timeout: float) -> tuple[int, str, str]:
-        """One step of the endpoint-venv check/build (`endpoint_venv`), as `bash -lc` over this target."""
-        return await ssh_exec(self.target, f"bash -lc {shlex.quote(script)}", timeout=timeout)
+        """One step of the endpoint-venv check/build (`endpoint_venv`), in a login bash over this target."""
+        return await ssh_exec(self.target, script, login=True, timeout=timeout)
 
     async def ensure_venv(self) -> None:
         """Bring-up only (before whoami/configure/start): make hpc-bridge's keyed venv serve this client — checked
@@ -864,7 +883,7 @@ class RemoteEndpointCLI:
         """Run a read-only command on the login node over SSH for facility discovery
         (sinfo/sacctmgr/module). Unlike `_gce` it does NOT source the endpoint venv — base
         login-node tools are already on PATH — and it provisions nothing."""
-        return await ssh_exec(self.target, f"bash -lc {shlex.quote(command)}")
+        return await ssh_exec(self.target, command, login=True)
 
     async def configure(self, name: str, multi_user: bool = False) -> None:
         # Force --multi-user false (personal endpoint): the default auto-selects from
@@ -961,10 +980,8 @@ class RemoteEndpointCLI:
         # No-clobber, decided ON the login node in the same command as the write: `whoami` failing does not mean
         # there is no store (env_setup broke, gce is not on PATH, the tokens lack a scope, auth.globus.org is
         # unreachable from the node) — overwriting would destroy the user's credential, and teardown would then
-        # delete our replacement (review 2026-09-05 #5).
-        # Run the check-and-write in `sh`, not the user's login shell: under tcsh the `if [ … ]` line is a syntax error
-        # that still runs the write (a silent overwrite), and fish cannot parse it at all. `set -C` (noclobber) closes
-        # the check-then-write race too. stdin passes through `sh -c` to `base64 -d`.
+        # delete our replacement (review 2026-09-05 #5). `set -C` (noclobber) closes the check-then-write race; stdin
+        # reaches `base64 -d`.
         # A store with NO tokens holds no credential to protect: it is what `whoami` itself leaves on a node where
         # nobody has logged in (live 2026-10-06 — refusing it broke every first SSH bring-up), so it is replaced. The
         # check tries the gce environment's python3 first (the plain PATH may have none with sqlite3), then python3.
@@ -978,7 +995,7 @@ class RemoteEndpointCLI:
                  'if [ "$r" -eq 0 ]; then rm -f "$db" "$db-wal" "$db-shm" "$db-journal"; '
                  'elif [ "$r" -eq 1 ]; then echo HPCB_EXISTS; exit 3; else echo HPCB_UNCHECKED; exit 4; fi; fi; '
                  'set -C; ') + 'base64 -d > "$db"')
-        rc, out, err = await ssh_exec(self.target, f"sh -c {shlex.quote(inner)}", stdin=payload)
+        rc, out, err = await ssh_exec(self.target, inner, stdin=payload)
         if "HPCB_UNCHECKED" in (out or ""):
             why = (self.last_whoami_error or "no output").strip()
             raise RemoteTokenStoreExists(
@@ -1048,7 +1065,7 @@ class RemoteEndpointCLI:
             "&& echo \"HPCB_ADDR=$(echo \"$SSH_CONNECTION\" | awk '{print $3}')\" "
             "&& echo \"HPCB_NODE=$(uname -n)\""
         )
-        return await ssh_exec(self.target, f"bash -lc {shlex.quote(inner)}", timeout=_BOOTSTRAP_SSH_S)
+        return await ssh_exec(self.target, inner, login=True, timeout=_BOOTSTRAP_SSH_S)
 
     def _start_failed(self, rc: int, out: str, err: str, probe: PidFile | None = None) -> RuntimeError:
         """The error for a start that failed for good. Its own words, LAST — never the login shell's startup lines
@@ -1077,8 +1094,8 @@ class RemoteEndpointCLI:
         endpoint's heartbeat (config.yaml's `heartbeat_period`, else the default), and the endpoint log's last error.
         None when the probe did not report: ssh failed (rc 255), or its bound ran out — `ssh_exec` raises a bare
         `TimeoutError()` then, which escaped every wait built on this (review round 1, 2026-10-31); the callers read
-        None as "unknown". One `bash -lc`, as every step: what that login shell prints before the markers is its
-        startup noise (`PidFile.noise`)."""
+        None as "unknown". One login bash, as every step: what it prints before the markers is its startup noise
+        (`PidFile.noise`)."""
         if not _SAFE_NAME.match(name):
             raise ValueError(f"unsafe endpoint name {name!r}")
         d = f"{self.remote_dir}/{name}"
@@ -1091,7 +1108,7 @@ class RemoteEndpointCLI:
             "cut -c1-600)\"; echo HPCB_PROBE_END"
         )
         try:
-            rc, out, err = await ssh_exec(self.target, f"bash -lc {shlex.quote(script)}", timeout=_TEARDOWN_SSH_S)
+            rc, out, err = await ssh_exec(self.target, script, login=True, timeout=_TEARDOWN_SSH_S)
         except (TimeoutError, OSError):
             return None
         return PidFile.parse(out, err) if rc != 255 else None
@@ -1218,7 +1235,7 @@ class RemoteEndpointCLI:
             return
         try:
             rm = f'rm -rf "{self.remote_dir}"/uep.{endpoint_id}.*'
-            rc, _out, err = await ssh_exec(self.target, self._on_node(rm, name), timeout=_TEARDOWN_SSH_S)
+            rc, _out, err = await ssh_exec(self.target, self._node_check(name) + rm, timeout=_TEARDOWN_SSH_S)
         except Exception:  # noqa: BLE001 - cleanup must never break teardown
             return
         self._raise_if_wrong_node(rc, err)
@@ -1244,7 +1261,7 @@ class RemoteEndpointCLI:
         """Remove the seeded credential from the remote host. True only when the remote `rm` succeeded —
         teardown's "token copy removed" is spoken from this, never assumed. Where `_node_check` refuses (another login
         node, the manager of `name` not known stopped) it does nothing: WrongLoginNode."""
-        rc, _out, err = await ssh_exec(self.target, self._on_node(f'rm -f "{self.remote_dir}/storage.db"', name),
+        rc, _out, err = await ssh_exec(self.target, self._node_check(name) + f'rm -f "{self.remote_dir}/storage.db"',
                                        timeout=_TEARDOWN_SSH_S)
         self._raise_if_wrong_node(rc, err)
         return rc == 0
@@ -1262,9 +1279,7 @@ class RemoteEndpointCLI:
             return await self._cancel_blocks_pbs(marker)
         try:
             squeue = 'squeue -u "$USER" -h -O "JobID:30,StdOut:1024" 2>/dev/null'
-            rc, out, _err = await ssh_exec(
-                self.target, f"bash -lc {shlex.quote(squeue)}", timeout=_TEARDOWN_SSH_S
-            )
+            rc, out, _err = await ssh_exec(self.target, squeue, login=True, timeout=_TEARDOWN_SSH_S)
         except Exception:  # noqa: BLE001 - scheduler unreachable -> nothing to cancel
             return []
         if rc != 0:
@@ -1276,11 +1291,7 @@ class RemoteEndpointCLI:
         ]
         if ids:
             try:
-                await ssh_exec(
-                    self.target,
-                    f"bash -lc {shlex.quote('scancel ' + ' '.join(ids))}",
-                    timeout=_TEARDOWN_SSH_S,
-                )
+                await ssh_exec(self.target, "scancel " + " ".join(ids), login=True, timeout=_TEARDOWN_SSH_S)
             except Exception:  # noqa: BLE001 - best-effort
                 pass
         return ids
@@ -1292,14 +1303,12 @@ class RemoteEndpointCLI:
         entirely, so `qstat -f -u $USER` returns nothing and the cancel silently no-ops (caught in
         live Polaris validation). The endpoint-unique `uep.<eid>` marker scopes the match to us."""
         try:
-            q = "qstat -f 2>/dev/null | sed ':a;N;$!ba;s/\\n\\t//g'"
-            rc, out, _err = await ssh_exec(
-                self.target, f"bash -lc {shlex.quote(q)}", timeout=_TEARDOWN_SSH_S
-            )
+            rc, out, _err = await ssh_exec(self.target, "qstat -f 2>/dev/null", login=True, timeout=_TEARDOWN_SSH_S)
         except Exception:  # noqa: BLE001 - scheduler unreachable -> nothing to cancel
             return []
         if rc != 0:
             return []
+        out = out.replace("\n\t", "")  # qstat -f wraps a long value onto lines that start with a tab
         ids: list[str] = []
         for record in out.split("Job Id: ")[1:]:
             jid = record.split(None, 1)[0] if record.split() else ""
@@ -1307,11 +1316,7 @@ class RemoteEndpointCLI:
                 ids.append(jid)
         if ids:
             try:
-                await ssh_exec(
-                    self.target,
-                    f"bash -lc {shlex.quote('qdel ' + ' '.join(ids))}",
-                    timeout=_TEARDOWN_SSH_S,
-                )
+                await ssh_exec(self.target, "qdel " + " ".join(ids), login=True, timeout=_TEARDOWN_SSH_S)
             except Exception:  # noqa: BLE001 - best-effort
                 pass
         return ids
@@ -1335,7 +1340,7 @@ class RemoteEndpointCLI:
         whether a store holds tokens, since the login node's plain PATH may have none with sqlite3."""
         inner = (f"export COLUMNS={_GCE_COLUMNS}; {self._env_prefix()}{{ command -v python3 >/dev/null 2>&1 && "
                  f'echo "{_PY_SENTINEL}$(command -v python3)"; globus-compute-endpoint whoami; }}')
-        rc, out, err = await ssh_exec(self.target, f"bash -lc {shlex.quote(inner)}", timeout=_BOOTSTRAP_SSH_S)
+        rc, out, err = await ssh_exec(self.target, inner, login=True, timeout=_BOOTSTRAP_SSH_S)
         kept = []
         for line in (out or "").splitlines():
             if line.startswith(_PY_SENTINEL):

@@ -50,6 +50,10 @@ jobs:
         with: { version: "0.12.9" }
       - run: uv python install ${{ matrix.python }}
       - run: uv sync --python ${{ matrix.python }} --extra dev --extra integration
+      # tcsh and csh as login shells: tests/test_remote_shell.py runs every ssh-delivered script through each one
+      # (sshd's `$SHELL -c`), and skips a shell that is not installed.
+      - name: login shells for the remote-shell tests
+        run: sudo apt-get update -q && sudo apt-get install -y -q tcsh csh
       - name: unit tier (hermetic)
         run: uv run python -m pytest -q -W error::DeprecationWarning
       - name: agentic grading core (hermetic)

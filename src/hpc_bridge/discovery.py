@@ -47,20 +47,52 @@ _UV_ENV_SETUP = short_env_setup("{venv}")
 _FAST_NIC_ORDER = ("hsn", "ipogif", "ib", "hsi", "bond")
 _VIRTUAL_NIC_PREFIXES = ("docker", "virbr", "veth", "br-", "cni", "flannel", "tap")
 
+# The SSH probe's bound: connect's reattach budget leaves it this much of a tool call. The probe starts no capped step
+# past its own deadline, 30 s under it, so the last one (15 s) and the reads that cannot be capped still end inside it.
+_PROBE_SSH_S = 120.0
+
+
+def _probe_deadline() -> int:
+    return int(_PROBE_SSH_S) - 30
+
+
+# What a step the probe skipped for time would have read, by its command (`SKIPPED=<command> <first argument>`)
+_SKIPPED_WHAT = {"scontrol": "partition limits and memory caps", "sacctmgr": "QOS limits",
+                 "sbatch": "the scheduler's test of the partition", "pbsnodes": "node shapes and counts",
+                 "qstat": "queue defaults and limits", "globus-compute-endpoint": "the check of an existing install",
+                 "python": "the check of an existing install"}
+
+
+def _skipped_note(steps: list[str]) -> str | None:
+    """One note for the steps the probe did not start because its time was up: what is missing, and why."""
+    steps = list(dict.fromkeys(s.strip() for s in steps if s.strip()))
+    if not steps:
+        return None
+    lacks = dict.fromkeys(_SKIPPED_WHAT.get(s.split()[0].rstrip("0123456789."), f"`{s}`") for s in steps)
+    return (f"probe: the login node was slow and the probe ran out of time ({_probe_deadline()} s in, inside its "
+            f"{_PROBE_SSH_S:.0f} s SSH limit): it skipped {', '.join(f'`{s}`' for s in steps)}, so this proposal "
+            f"lacks {', '.join(lacks)}. Confirm those with the user, or call connect_facility again later to probe "
+            "afresh.")
+
 # One batched probe. Each command is guarded so one failure can't abort the sweep; output is framed by
-# sentinels so a login banner can't pollute the parse. Multi-valued facts (PART/NIC) repeat their key.
+# sentinels so a login banner can't pollute the parse. Multi-valued facts (PART/NIC) repeat their key. `pbsnodes -a`
+# comes back summarised: one PNODE row per node shape with its count.
 _PROBE = r"""
 echo HPCB_PROBE_BEGIN
+exec 3>&1  # the probe's own stdout, for a step to say it was skipped from inside a pipe or a $(…)
 echo "USER=$(whoami 2>/dev/null)"
 echo "HOME=${HOME:-}"
 echo "SCRATCH=${SCRATCH:-}"
 echo "WORK=${WORK:-}"
 echo "PSCRATCH=${PSCRATCH:-}"
-if command -v sbatch >/dev/null 2>&1; then echo SCHED=slurm;
-elif command -v qsub >/dev/null 2>&1; then echo SCHED=pbs;
-else echo SCHED=none; fi
+if command -v sbatch >/dev/null 2>&1; then HPCB_S=slurm
+elif command -v qsub >/dev/null 2>&1; then HPCB_S=pbs
+else HPCB_S=none; fi
+echo "SCHED=$HPCB_S"
 export PYTHONDONTWRITEBYTECODE=1
-hpcb_capped() {  # run "$@" for at most 20 s where `timeout` exists: a slow filesystem must not eat the probe's budget
+hpcb_capped() {  # run "$@" for at most 15 s where `timeout` exists, and start nothing past the probe's deadline: a slow
+  # filesystem or scheduler must not eat the probe's budget (124, as `timeout` says it; SKIPPED= names the step)
+  [ "$SECONDS" -lt @@DEADLINE@@ ] || { echo "SKIPPED=${1##*/} $2" >&3; return 124; }
   if command -v timeout >/dev/null 2>&1; then timeout 15 "$@"; else "$@"; fi
 }
 hpcb_py() {  # the interpreter an entry point runs: its shebang, or the python a /bin/sh launcher execs (uv's, pip's)
@@ -96,7 +128,7 @@ for f in /etc/profile.d/lmod.sh /etc/profile.d/modules.sh /usr/share/lmod/lmod/i
   [ -r "$f" ] && { echo "LMOD_INIT=$f"; break; }
 done
 if type module >/dev/null 2>&1; then
-  module -t avail 2>&1 | grep -vE ':$|^$|^-|/$' | head -300 | awk '{print "MODULE="$1}'
+  module -t avail 2>&1 | grep -vE ':$|^$|^-|/$' | head -300 | sed 's/^/MODULE=/'
 fi
 HPCB_P=$(sinfo -h -o '%P|%a' 2>/dev/null); [ -n "$HPCB_P" ] && printf '%s\n' "$HPCB_P" | sed 's/^/PART=/'
 sinfo -h -o 'PSHAPE=%P|%c|%m|%G' 2>/dev/null | head -200 || true
@@ -118,14 +150,16 @@ if command -v sbatch >/dev/null 2>&1; then
     | awk -F'|' -v prefs=@@PREFS@@ -v types=@@TYPES@@ -v groups="$(id -Gn 2>/dev/null)" @@TERMS_AWK@@ | head -6 \
     | { t0=$SECONDS  # no test starts @@TEST_BUDGET@@ s in (each is capped at 15 s): the probe keeps its time
         while IFS='|' read -r p c; do
+          [ "$SECONDS" -lt @@DEADLINE@@ ] || { echo "SKIPPED=sbatch --test-only"; break; }  # never ran: no answer
           [ $((SECONDS - t0)) -lt @@TEST_BUDGET@@ ] || { echo "TRY=$p|$c|124|"; break; }
           hpcb_try "$p" "$c" || break
         done; }
 fi
+if [ "$HPCB_S" = pbs ]; then  # not on Slurm: its slurm-torque wrappers answer these slowly, for nothing
 qstat -Q 2>/dev/null | awk 'NR>2 && $1!="" {print "QUEUE="$1}' || true
-hpcb_capped pbsnodes -a 2>/dev/null | head -4000 | awk '
+{ hpcb_capped pbsnodes -a 2>/dev/null; echo "PNODES_RC=$?" >&3; } | awk '
   function flush() {
-    if (n != "") print "PNODE=" n "|" c "|" m "|" g "|" sh "|" q
+    if (n != "") count[c "|" m "|" g "|" sh "|" q]++
     n = ""; c = ""; m = ""; g = ""; sh = ""; q = ""
   }
   /^[^ \t]/ { flush(); n = $1; next }
@@ -134,10 +168,11 @@ hpcb_capped pbsnodes -a 2>/dev/null | head -4000 | awk '
   $1 == "resources_available.ngpus" { g = $3 }
   $1 == "sharing" { sh = $3 }
   $1 == "queue" { q = $3 }
-  END { flush() }' | head -400 || true
+  END { flush(); for (k in count) print "PNODE=" count[k] "|" k }' | head -400 || true
 hpcb_capped qstat -Qf 2>/dev/null | awk '/^Queue:/ { q = $2; next }
   q != "" && $1 ~ /^resources_(default|max)\./ { print "PQUEUE=" q "|" $1 "|" $3 }' | head -300 || true
 hpcb_capped qstat -Bf 2>/dev/null | awk '$1 ~ /^resources_default\./ { print "PSERVER=" $1 "|" $3 }' | head -50 || true
+fi
 ip -o -4 addr show 2>/dev/null | awk '{print "NIC="$2"|"$4}' || true
 echo HPCB_PROBE_END
 """.strip()
@@ -235,10 +270,11 @@ def _probe_script() -> str:
     writes off, so the proposal can say whether it is reused or repaired."""
     from . import config
 
+    probe = _PROBE.replace("@@DEADLINE@@", str(_probe_deadline()))
     venv = shell_path(config.remote_venv() or DEFAULT_REMOTE_VENV)
     if not safe_base(venv):  # a path the probe could not quote as it is: not checked (the bring-up refuses it too)
-        return _PROBE.replace("@@VENV@@", "")
-    return _PROBE.replace("@@VENV@@", keyed_venv(venv, python=_client_python(), gce=_gce_version()))
+        return probe.replace("@@VENV@@", "")
+    return probe.replace("@@VENV@@", keyed_venv(venv, python=_client_python(), gce=_gce_version()))
 
 
 async def discover_facility_details(target: SshTarget) -> tuple[FacilityDetails, list[str]]:
@@ -246,7 +282,7 @@ async def discover_facility_details(target: SshTarget) -> tuple[FacilityDetails,
 
     `notes` names the low-confidence / unresolved fields the agent must confirm with the user
     (`interface` above all). Raises RuntimeError if the probe SSH itself can't reach the host."""
-    rc, out, err = await ssh_exec(target, f"bash -lc {shlex.quote(_probe_script())}")
+    rc, out, err = await ssh_exec(target, _probe_script(), login=True, timeout=_PROBE_SSH_S)
     if "HPCB_PROBE_BEGIN" not in out:  # never even ran the script (auth/connect failure)
         if is_interactive_auth_failure(rc, err):  # needs a one-time interactive pre-auth, not broken
             raise NeedsPreauth(target, otp_ok=offers_one_time_code(err))
@@ -280,6 +316,8 @@ def parse_probe(stdout: str, *, ssh_host: str) -> tuple[FacilityDetails, list[st
     f = _collect(stdout)
     user = f.get("USER") or ""
     notes: list[str] = []
+    if skipped := _skipped_note(f.get("SKIPPED", [])):   # first: it says what the rest of the proposal lacks
+        notes.append(skipped)
 
     scratch_root, scratch_note = _scratch(
         f.get("SCRATCH") or f.get("WORK") or f.get("PSCRATCH"), f.get("HOME"), user)
@@ -321,8 +359,8 @@ def parse_probe(stdout: str, *, ssh_host: str) -> tuple[FacilityDetails, list[st
         # install of the site's to activate by hand (review round 1, 2026-10-31: it proposed `source …/activate`, so
         # the confirmed config named no managed venv and nothing built, checked or repaired it)
         gce, gce_state = None, None
-    env_setup, env_note = _env_setup(gce, f.get("UV"), user,
-                                     modules=f.get("MODULE", []), lmod_init=f.get("LMOD_INIT"),
+    modules = [m for line in f.get("MODULE", []) if (m := _module_name(line))]
+    env_setup, env_note = _env_setup(gce, f.get("UV"), user, modules=modules, lmod_init=f.get("LMOD_INIT"),
                                      gce_state=gce_state, gce_activate=f.get("GCE_ACTIVATE"),
                                      venv=venv, venv_state=venv_state)
     if ours:
@@ -339,6 +377,11 @@ def parse_probe(stdout: str, *, ssh_host: str) -> tuple[FacilityDetails, list[st
     if scheduler == "pbs":
         partitions = resources.classify_pbs(queues=f.get("QUEUE", []), nodes=f.get("PNODE", []),
                                             queue_attrs=f.get("PQUEUE", []), server_attrs=f.get("PSERVER", []))
+        rc = f.get("PNODES_RC", "0")
+        if rc != "0" and f.get("PNODE"):   # it listed some nodes, then ended early (124: its time cap)
+            partitions = [p.model_copy(update={"nodes": None}) for p in partitions]
+            notes.append(f"nodes: `pbsnodes -a` did not finish (exit {rc}), so each queue's node count would be "
+                         "partial: it is left unknown, and the node shapes are from the nodes it listed.")
     else:
         # the cluster's own memory cap (slurm.conf): Slurm falls back to it on a partition that sets none of its own
         partitions = resources.classify_slurm(select_type=f.get("SELECT_TYPE"), select_params=f.get("SELECT_PARAMS"),
@@ -367,7 +410,7 @@ def _collect(stdout: str) -> dict:
     """Frame-bounded parse of `KEY=value` lines; PART/NIC accumulate into lists."""
     scalars: dict[str, str] = {}
     multi: dict[str, list[str]] = {"PART": [], "NIC": [], "QUEUE": [], "MODULE": [], "PSHAPE": [], "PDETAIL": [],
-                                   "QOS": [], "PNODE": [], "PQUEUE": [], "PSERVER": [], "TRY": []}
+                                   "QOS": [], "PNODE": [], "PQUEUE": [], "PSERVER": [], "TRY": [], "SKIPPED": []}
     in_block = False
     for raw in stdout.splitlines():
         line = raw.strip()
@@ -549,6 +592,18 @@ def _interface(nic_lines: list[str]) -> tuple[str, str]:
 _PYTHON_MODULE = re.compile(
     r"^(python|python3|anaconda|anaconda3|miniconda|miniconda3|miniforge|conda|cray-python)(/|$)", re.I)
 _UV_MODULE = re.compile(r"^uv(/|$)", re.I)
+_MODULE_NAME = re.compile(r"[\w.+-]+(?:/[\w.+-]+)*")  # a name `module load` takes as it is
+
+
+def _module_name(line: str) -> str | None:
+    """A `module -t avail` line as the name to `module load`, else None. The terse decorations Lmod documents go: an
+    alias's `(@target)` and a `(default)` (Environment Modules prints that one too); a forbidden or nearly forbidden
+    module (`<F>`, `<NF>`, after a space) is skipped."""
+    name, *marks = line.split() or [""]
+    if {"<F>", "<NF>"} & set(marks):
+        return None
+    name = re.sub(r"\([^()]*\)$", "", name)
+    return name if _MODULE_NAME.fullmatch(name) else None
 
 
 def _module_env_setup(modules: list[str], lmod_init: str | None) -> tuple[str, str] | None:
@@ -568,14 +623,14 @@ def _module_env_setup(modules: list[str], lmod_init: str | None) -> tuple[str, s
     py_mods = [m for m in modules if _PYTHON_MODULE.match(m)]
     py_match = [m for m in py_mods if client_py in m]
     if uv_mods:
-        return (f"{init}module load {uv_mods[0]}; " + _UV_ENV_SETUP,
+        return (f"{init}module load {shlex.quote(uv_mods[0])}; " + _UV_ENV_SETUP,
                 "env_setup: no usable globus-compute-endpoint and no uv on the default PATH, but the module system "
                 f"offers `{uv_mods[0]}` — proposed `module load {uv_mods[0]}`, then hpc-bridge's own venv (Python "
                 f"{client_py}, this client's), which hpc-bridge builds with that uv when it starts the endpoint. "
                 "Confirm the module name (`module avail`).")
     if py_match:
         mod = py_match[0]
-        return (f"{init}module load {mod}; " + _UV_ENV_SETUP,
+        return (f"{init}module load {shlex.quote(mod)}; " + _UV_ENV_SETUP,
                 "env_setup: no usable globus-compute-endpoint and no uv on the default PATH, but the module system "
                 f"offers `{mod}` (matches this client's Python {client_py}, so tasks deserialise) — proposed "
                 f"`module load {mod}`, then hpc-bridge's own venv (hpc-bridge installs uv first if the node has none: "

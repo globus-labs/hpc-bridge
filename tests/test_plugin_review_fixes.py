@@ -128,13 +128,13 @@ async def _seed_command(monkeypatch, tmp_path, *, replace_ours: bool, gce_python
     cli = RemoteEndpointCLI(SshTarget(host="h", user="u"), "true")
     cli.gce_python = gce_python
     await cli.seed_storage_db(_src_db(tmp_path), replace_ours=replace_ours)
-    return next(c for c in calls if "base64 -d" in c)
+    return remote.remote_bash(next(c for c in calls if "base64 -d" in c))   # what the user's login shell is handed
 
 
-@pytest.mark.parametrize("shell", ["/bin/sh", "/bin/tcsh", "/bin/zsh"])
+@pytest.mark.parametrize("shell", ["/bin/sh", "/bin/tcsh", "/bin/bsd-csh", "/bin/zsh"])
 async def test_the_no_clobber_write_holds_in_any_login_shell(shell, tmp_path, monkeypatch):
     # The command runs in the user's LOGIN shell. Under tcsh an `if [ … ]` line was a syntax error that still ran the
-    # write (a silent overwrite); it now runs inside `sh -c` whatever the login shell is.
+    # write (a silent overwrite); it now reaches bash as written whatever the login shell is (`remote_bash`).
     if not shutil.which(shell):
         pytest.skip(f"{shell} not installed")
     guarded = await _seed_command(monkeypatch, tmp_path, replace_ours=False)
@@ -167,7 +167,7 @@ def _sqlite_store(path, tokens: int) -> None:
     c.close()
 
 
-@pytest.mark.parametrize("shell", ["/bin/sh", "/bin/tcsh", "/bin/zsh"])
+@pytest.mark.parametrize("shell", ["/bin/sh", "/bin/tcsh", "/bin/bsd-csh", "/bin/zsh"])
 async def test_an_empty_store_left_by_whoami_is_replaced_and_one_with_tokens_is_not(shell, tmp_path, monkeypatch):
     # `globus-compute-endpoint whoami` on a node where nobody has logged in CREATES an empty storage.db and fails; the
     # no-clobber check then refused every first SSH bring-up (live 2026-10-06). An empty store holds no credential.
@@ -194,7 +194,7 @@ async def test_an_empty_store_left_by_whoami_is_replaced_and_one_with_tokens_is_
     assert out.returncode == 3 and store.read_text() == "not sqlite"
 
 
-@pytest.mark.parametrize("shell", ["/bin/sh", "/bin/tcsh"])
+@pytest.mark.parametrize("shell", ["/bin/sh", "/bin/tcsh", "/bin/bsd-csh"])
 async def test_the_emptiness_check_uses_the_gce_python_and_says_when_it_cannot_check(shell, tmp_path, monkeypatch):
     # the login node's plain PATH may have no python3 with sqlite3 (review of the fix): the check tries the gce
     # environment's python3 first, and with none at all it refuses as UNCHECKED, not as "has tokens"
@@ -206,7 +206,7 @@ async def test_the_emptiness_check_uses_the_gce_python_and_says_when_it_cannot_c
     # CI) it IS /usr/bin, python3 included
     tools = tmp_path / "bin"
     tools.mkdir()
-    for tool in ("sh", "rm", "base64"):
+    for tool in ("sh", "bash", "rm", "base64"):
         (tools / tool).symlink_to(shutil.which(tool))
     env = {"HOME": str(home), "PATH": str(tools)}
     store = home / ".globus_compute" / "storage.db"
@@ -235,7 +235,7 @@ async def test_an_unchecked_store_is_refused_with_its_own_reason(monkeypatch, tm
 
 
 async def test_whoami_notes_the_gce_python_and_keeps_it_out_of_the_error(monkeypatch):
-    async def fake_ssh_exec(target, cmd, *, stdin=None, timeout=None):
+    async def fake_ssh_exec(target, cmd, *, login=False, stdin=None, timeout=None):
         return 1, "HPCB_PY=/home/u/venv/bin/python3\nError: Please log in again.\n", ""
 
     monkeypatch.setattr(remote, "ssh_exec", fake_ssh_exec)

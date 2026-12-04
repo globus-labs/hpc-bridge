@@ -117,17 +117,16 @@ class Pool:
             self.masters[k] = node   # ControlMaster=auto: this connection stays open as the master
         return node
 
-    async def ssh_exec(self, target, remote_cmd, *, stdin=None, timeout=120.0):
+    async def ssh_exec(self, target, script, *, login=False, stdin=None, timeout=120.0):
         node = self.land(target)
         if node is None:
             return 255, "", f"{target.host}: Permission denied (publickey,password,keyboard-interactive)."
-        self.sent.append((node, remote_cmd))
+        self.sent.append((node, script))
         env = {"HOME": str(self.home), "PATH": f"{self.bin}{os.pathsep}{os.environ.get('PATH', '')}",
                "FAKE_NODE": node, "FAKE_PROCS": str(self.procs), "FAKE_LOG": str(self.log)}
-        # the user's login shell runs the command; `bash -lc` would read this machine's own login files
-        cmd = remote_cmd.replace("bash -lc ", "bash -c ", 1)
-        p = await asyncio.to_thread(subprocess.run, ["sh", "-c", cmd], input=stdin, capture_output=True, text=True,
-                                    env=env, timeout=60, check=False)
+        # bash runs the script, never as a login shell here: `bash -l` would read this machine's own login files
+        p = await asyncio.to_thread(subprocess.run, ["bash", "-c", script], input=stdin, capture_output=True,
+                                    text=True, env=env, timeout=60, check=False)
         return p.returncode, p.stdout, p.stderr
 
     # what the world looks like afterwards: every globus-compute-endpoint and rm that RAN, by node
@@ -280,7 +279,7 @@ async def test_the_node_check_is_plain_posix_sh_and_lets_the_right_node_through(
 async def test_start_records_the_login_nodes_hostname_from_the_same_connection(tmp_path, monkeypatch):
     sent = []
 
-    async def fake(target, cmd, *, stdin=None, timeout=120.0):
+    async def fake(target, cmd, *, login=False, stdin=None, timeout=120.0):
         sent.append(cmd)
         return 0, f"noise\nHPCB_HOST=login36.chn.perlmutter.nersc.gov\nHPCB_ADDR={PIN}\nHPCB_NODE={NODE}\n", ""
 
@@ -440,7 +439,7 @@ async def test_node_over_master_never_logs_in_without_an_open_master(tmp_path, m
     assert len(log.read_text().splitlines()) == 1
     monkeypatch.setenv("CHECK_RC", "0")
     assert await cli.node_over_master(cli.target) == "login36"
-    assert any("uname -n" in ln and "-O check" not in ln for ln in log.read_text().splitlines())
+    assert any(ln.endswith(remote.remote_bash("uname -n")) for ln in log.read_text().splitlines())
 
 
 async def test_on_a_pool_with_no_master_each_step_checks_in_the_same_command(tmp_path, monkeypatch):

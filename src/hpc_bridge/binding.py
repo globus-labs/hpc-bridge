@@ -65,18 +65,10 @@ def _ssh_config_user(host: str) -> str:
     `ssh -G`. Sources the user from the config the user already maintains, not a boot-env var the
     already-running server can't see. Falls back to the local username if `ssh -G` is unavailable."""
     import getpass
-    import subprocess
 
-    try:
-        out = subprocess.run(["ssh", "-G", host], stdin=subprocess.DEVNULL, capture_output=True, text=True,
-                             timeout=10).stdout
-        for line in out.splitlines():
-            k, _, v = line.strip().partition(" ")
-            if k.lower() == "user" and v.strip():
-                return v.strip()
-    except Exception:  # noqa: BLE001 - no ssh binary / odd host -> local username
-        pass
-    return getpass.getuser()
+    from .facility.remote import _ssh_config
+
+    return _ssh_config(host).get("user") or getpass.getuser()
 
 def _slurm_facility(profile, *, alias: str, user: str, auth_method: str = "ssh-key") -> Facility:
     """Wire a Slurm `MachineProfile` into a `SlurmFacility` over SSH — shared by the catalog

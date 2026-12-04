@@ -56,6 +56,8 @@ for a in "$@"; do
   [ "$a" = "--" ] && seen=1
 done
 host="${override:-${dest#*@}}"
+# the script bash would run: `remote_bash` sends it as base64, in words after `' bash `
+cmd=$(printf '%s\n' "$cmd" | sed -n "s/.*' bash //p" | tr -d ' ' | base64 -d)
 case "$cmd" in *HPCB_PROBE_BEGIN*) kind=probe;; *) kind=bringup;; esac
 echo "$host $kind" >> "$FAKE_SSH_LOG"
 case " $FAKE_SSH_DOWN " in *" $host "*)

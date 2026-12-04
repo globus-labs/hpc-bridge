@@ -1024,8 +1024,9 @@ def _pbs_mem_gb(v: str | None) -> float | None:
 def classify_pbs(*, queues: Iterable[str], nodes: Iterable[str], queue_attrs: Iterable[str],
                  server_attrs: Iterable[str]) -> list[PartitionShape]:
     """Each PBS queue the probe saw, as a PartitionShape:
-    - `nodes`: `pbsnodes -a` rows as `name|ncpus|mem|ngpus|sharing|queue` (resources_available.*, the node's `sharing`
-      and the queue it is tied to, if any) — the smallest node serving a queue is its shape;
+    - `nodes`: `pbsnodes -a` summarised as `count|ncpus|mem|ngpus|sharing|queue` rows, one per node shape
+      (resources_available.*, the node's `sharing` and the queue it is tied to, if any) — the smallest node serving a
+      queue is its shape, and the count of those nodes its size;
     - `queue_attrs`: `qstat -Qf` rows as `queue|attribute|value` (resources_default.place, resources_max.ncpus/nodect/
       ngpus); `server_attrs`: `qstat -Bf` rows as `attribute|value` (the server's resources_default.place).
     Whole-node: every node serving the queue is `force_excl` / `force_exclhost`. Per-core otherwise — and where the
@@ -1034,7 +1035,7 @@ def classify_pbs(*, queues: Iterable[str], nodes: Iterable[str], queue_attrs: It
     node_rows = []
     for line in nodes:
         cols = [c.strip() for c in line.split("|")]
-        if len(cols) >= 5 and cols[0]:
+        if len(cols) >= 5 and cols[0].isdigit() and int(cols[0]) > 0:
             node_rows.append(cols + [""] * (6 - len(cols)))
     qattrs: dict[str, dict[str, str]] = {}
     for line in queue_attrs:
@@ -1073,7 +1074,7 @@ def classify_pbs(*, queues: Iterable[str], nodes: Iterable[str], queue_attrs: It
                 name=q, kind=kind, why=why, cores=min(ncpus) if ncpus else None,
                 memory_gb=min(mems) if mems else None, gpus=min(gpus) if gpus else (0 if serving else None),
                 max_gpus_per_node=max(gpus) if gpus else (0 if serving else None),
-                nodes=len(serving) or None,
+                nodes=sum(int(r[0]) for r in serving) or None,
                 max_cores_per_job=_lead_int(attrs.get("resources_max.ncpus")),
                 max_nodes_per_job=_lead_int(attrs.get("resources_max.nodect")),
                 max_gpus_per_job=_lead_int(attrs.get("resources_max.ngpus")),

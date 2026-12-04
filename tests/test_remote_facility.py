@@ -849,14 +849,14 @@ async def test_remote_cli_login_exec_runs_bash_lc_over_ssh(monkeypatch):
     captured = {}
 
     async def fake_ssh_exec(target, cmd, **kw):
-        captured["cmd"] = cmd
+        captured["cmd"], captured["login"] = cmd, kw.get("login")
         return (0, "shared*|up|infinite|250|128|257400|226/12/12/250\n", "")
 
     monkeypatch.setattr(remote, "ssh_exec", fake_ssh_exec)
     cli = RemoteEndpointCLI(SshTarget("h", "u", "k"), "true")
     rc, out, _ = await cli.login_exec("sinfo -h")
     assert rc == 0 and "shared" in out
-    assert captured["cmd"].startswith("bash -lc ") and "sinfo" in captured["cmd"]  # login shell, no venv
+    assert captured == {"cmd": "sinfo -h", "login": True}  # a login bash, no venv
 
 
 async def test_slurm_facility_login_exec_delegates_to_cli():

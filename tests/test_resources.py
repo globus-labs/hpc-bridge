@@ -102,7 +102,7 @@ def test_billing_weights_and_qos_caps_are_read_in_slurms_units():
 def test_pbs_queues_are_classified_by_node_sharing_and_default_place():
     parts = resources.classify_pbs(
         queues=["workq", "exclq", "big"],
-        nodes=["n1|64|256gb|4|default_shared|", "n2|64|262144mb|4|default_shared|", "x1|32|128gb|0|force_excl|exclq"],
+        nodes=["1|64|256gb|4|default_shared|", "1|64|262144mb|4|default_shared|", "1|32|128gb|0|force_excl|exclq"],
         queue_attrs=["workq|resources_default.place|excl", "workq|resources_max.ncpus|128",
                      "workq|resources_max.nodect|2", "big|resources_max.ngpus|8"],
         server_attrs=["resources_default.place|scatter"])
@@ -121,7 +121,7 @@ def test_pbs_queues_are_classified_by_node_sharing_and_default_place():
 def test_a_pbs_probe_reaches_the_proposal():
     text = "\n".join([
         "HPCB_PROBE_BEGIN", "USER=u", "HOME=/home/u", "SCHED=pbs", "QUEUE=debug", "QUEUE=prod",
-        "PNODE=n1|32|512gb|4|default_excl|", "PQUEUE=prod|resources_max.nodect|10", "NIC=hsn0|10.1.0.1/16",
+        "PNODE=1|32|512gb|4|default_excl|", "PQUEUE=prod|resources_max.nodect|10", "NIC=hsn0|10.1.0.1/16",
         "HPCB_PROBE_END"])
     draft, notes = discovery.parse_probe(text, ssh_host="polaris.example.edu")
     p = {x.name: x for x in draft.partitions}

@@ -59,10 +59,10 @@ _LIST_TRACEBACK = (
 )
 
 
-def _fake_ssh(monkeypatch, module, answer: tuple[int, str, str], seen: list[str] | None = None) -> None:
-    async def fake(target, cmd, *, stdin=None, timeout=None):
+def _fake_ssh(monkeypatch, module, answer: tuple[int, str, str], seen: list[bool] | None = None) -> None:
+    async def fake(target, cmd, *, login=False, stdin=None, timeout=None):
         if seen is not None:
-            seen.append(cmd)
+            seen.append(login)
         return answer
 
     monkeypatch.setattr(module, "ssh_exec", fake)
@@ -269,7 +269,7 @@ async def test_report_8b_remote_steps_run_in_a_login_shell_by_design(monkeypatch
     # profile, scenario lmod_bootstrap) reads `module -t avail` there. `bash --noprofile --norc` would lose them, and
     # where bash is built with SSH_SOURCE_BASHRC sshd's own `$SHELL -c` sources ~/.bashrc before any remote command
     # anyway. The startup noise is answered by reporting a failure's END (item 5), not by skipping the profile.
-    seen: list[str] = []
+    seen: list[bool] = []   # whether each step ran in a login bash
     _fake_ssh(monkeypatch, discovery, (0, _PROBE_OUT, ""), seen)
     await discovery.discover_facility_details(SshTarget(HOST, "alice"))
     _fake_ssh(monkeypatch, remote, (0, "No endpoints configured!", ""), seen)
@@ -278,4 +278,4 @@ async def test_report_8b_remote_steps_run_in_a_login_shell_by_design(monkeypatch
     await cli.configure("hpc-bridge-perlmutter")                 # configure
     await cli.login_exec("sinfo -h")                             # the free login shape's discovery
     await cli._venv_run("check", "echo HPCB_VENV_BEGIN", 10.0)   # the endpoint venv's check / build
-    assert len(seen) == 5 and all(c.startswith("bash -lc ") for c in seen), seen
+    assert seen == [True] * 5, seen
