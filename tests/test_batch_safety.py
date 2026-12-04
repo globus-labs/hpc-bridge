@@ -135,11 +135,12 @@ def test_c3_a_failed_mkfifo_fails_the_row_with_its_own_words(tmp_path):
 @pytest.mark.skipif(_BASH is None, reason="needs bash")
 def test_e6_a_result_that_says_nothing_quotes_the_wrappers_own_stderr(tmp_path):
     """E6: a row that failed with no output and no reason quotes the tail of the wrapper's own stderr (kept in the
-    attempt directory, never /dev/null). Here the node's `tail` fails, so the result has no output tails."""
+    attempt directory, never /dev/null). Here the stream readers' `tail` fails on the node, saying why on stderr."""
     bindir = tmp_path / "bin"
     bindir.mkdir()
-    (bindir / "tail").write_text("#!/bin/sh\n[ $# -eq 2 ] && cat >/dev/null\n"
-                                 "echo 'tail: simulated failure' >&2\nexit 1\n")
+    real = next(p for p in ("/usr/bin/tail", "/bin/tail") if os.path.exists(p))
+    (bindir / "tail").write_text("#!/bin/sh\nif [ $# -eq 2 ]; then cat >/dev/null; echo 'tail: simulated failure' >&2; "
+                                 f"exit 1; fi\nexec {real} \"$@\"\n")
     (bindir / "tail").chmod(0o755)
     node_tmp = tmp_path / "nodetmp"
     node_tmp.mkdir()

@@ -146,6 +146,13 @@ installed plugin only when that version changes); git tags mark releases.
   `ssh`/`watch` arguments, `awk`/`sed` programs, `test -v`, or `$HPCB_F_x` written into code by hand. As with
   `run_shell`, the template is the agent's own code: the module doc and vault now say plainly that the lint catches
   obvious mistakes and is not a security boundary. A row value starting with `-` is still named in run_batch's notice.
+- **A batch row's output pipes are private, and their failure is said** (code review 2026-12, #16). The FIFOs that
+  carry a row's stdout and stderr sat at a predictable name in the node's shared TMPDIR (`hpcb-<pid>-<row>-<attempt>`),
+  and neither their removal nor their creation was checked: a file another user planted there swallowed the row's
+  output while its result said rc 0 with 0 bytes, and an unusable TMPDIR failed every row with a bare rc 1. They now
+  live in a directory of the row's own (`mktemp -d`, mode 700), removed with the row; a `mktemp` or `mkfifo` that fails
+  fails the row with its own words. The wrapper's own stderr now goes to `.wrapper.err` in the attempt directory
+  instead of `/dev/null`, and a failed row whose result has no output and no reason quotes its end in `error`.
 
 ### Testing
 - **Six timing-sensitive tests no longer depend on the machine's speed** (load-flaky on CI's py3.14 jobs, 2026-11-11).

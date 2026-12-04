@@ -556,6 +556,7 @@ if ! __hb_e=$(mkdir "$__hb_a" 2>&1); then
   [ -d "$__hb_a" ] && { __hb_out ', "duplicate": true'; exit 0; }
   __hb_fail "cannot claim $__hb_a: $__hb_e"
 fi
+exec 2>"$__hb_a/.wrapper.err"   # the wrapper's own stderr, from its claim on: quoted when a result says nothing
 if [ -e "$__hb_rd/@@CANCEL@@" ]; then
   echo @@CRC@@ > "$__hb_a/rc"; __hb_out ', "rc": @@CRC@@, "cancelled": true, "ran": false'; exit 0
 fi
@@ -685,9 +686,13 @@ __hb_start=$(date +%s)
 [ -n "$__hb_t0" ] || __hb_t0=$__hb_start
 printf '{"index": @@I@@, "attempt": @@N@@, "job": "%s", "host": "%s", "start": %s, "remaining_s": %s}\n' \
   "$__hb_j" "$__hb_host" "$__hb_start" "${__hb_rem:-null}" > "$__hb_a/meta.json"
-__hb_f="${TMPDIR:-/tmp}/hpcb-$$-@@I@@-@@N@@"
-rm -f "$__hb_f.o" "$__hb_f.e" "$__hb_f.t" "$__hb_f.u" "$__hb_f.p" "$__hb_f.q" "$__hb_f.go"
-mkfifo "$__hb_f.o" "$__hb_f.e" "$__hb_f.t" "$__hb_f.u" "$__hb_f.p" "$__hb_f.q"
+# the stream FIFOs live in a directory of the row's own (mktemp -d: an unguessable name, mode 700), never at a name
+# another user of the node's shared TMPDIR could plant first; each step is checked
+__hb_td=$(mktemp -d "${TMPDIR:-/tmp}/hpcb.XXXXXX" 2>&1) \
+  || __hb_fail "no private directory for the row's output pipes in ${TMPDIR:-/tmp}: $__hb_td"
+__hb_f="$__hb_td/s"
+__hb_e=$(mkfifo "$__hb_f.o" "$__hb_f.e" "$__hb_f.t" "$__hb_f.u" "$__hb_f.p" "$__hb_f.q" 2>&1) \
+  || { rm -rf "$__hb_td"; __hb_fail "cannot make the row's output pipes in $__hb_td: $__hb_e"; }
 tail -c @@TAIL@@ < "$__hb_f.t" > "$__hb_a/.stdout.tail" 3>&- 4>&- &
 __hb_p1=$!
 { head -c @@CAP@@ > "$__hb_a/stdout"; wc -c | tr -d ' ' > "$__hb_a/.stdout.dropped"; } \
@@ -786,24 +791,24 @@ set +m
   __hb_k=0
   while [ "$__hb_k" -lt @@GRACE@@ ] && kill -0 "$__hb_c"; do sleep 1; __hb_k=$((__hb_k + 1)); done
   __hb_kill KILL
-) > /dev/null 3>&- 4>&- &
+) > /dev/null 2>&1 3>&- 4>&- &   # (its reads race the row's processes ending: their noise is no failure)
 __hb_w=$!
-wait "$__hb_c"
+wait "$__hb_c" 2>/dev/null   # (bash's report of a command killed by a signal is its rc, 128 + the signal)
 __hb_rc=$?
 times > "$__hb_a/.times1"
-kill "$__hb_w"
+kill "$__hb_w" 2>/dev/null
 __hb_kill TERM
 ( sleep @@GRACE@@; __hb_kill KILL; sleep @@RGRACE@@; kill "$__hb_t1" "$__hb_t2"; sleep @@RGRACE@@
-  kill "$__hb_p1" "$__hb_p2" "$__hb_p3" "$__hb_p4" ) > /dev/null 3>&- 4>&- &
+  kill "$__hb_p1" "$__hb_p2" "$__hb_p3" "$__hb_p4" ) > /dev/null 2>&1 3>&- 4>&- &
 __hb_g=$!
 wait "$__hb_t1" "$__hb_t2" "$__hb_p1" "$__hb_p2" "$__hb_p3" "$__hb_p4"
-kill "$__hb_g"
+{ kill "$__hb_g"; wait "$__hb_g"; } 2>/dev/null   # (bash reports a job it killed: no failure of the row's)
 wait "$__hb_w"   # the watcher's TERM wrote its counts (`.rq`): at once, or after its kill grace's current second (a
                  # watcher killing the row ignores the TERM and ends by itself: that second, then its last kill)
 [ -s "$__hb_a/.stdout.tail" ] || tail -c @@TAIL@@ "$__hb_a/stdout" > "$__hb_a/.stdout.tail"
 [ -s "$__hb_a/.stderr.tail" ] || tail -c @@ETAIL@@ "$__hb_a/stderr" > "$__hb_a/.stderr.tail"
-rm -f "$__hb_f.o" "$__hb_f.e" "$__hb_f.t" "$__hb_f.u" "$__hb_f.p" "$__hb_f.q" "$__hb_f.go"
-__hb_why=$(cat "$__hb_a/.why")
+rm -rf "$__hb_td"
+__hb_why=$(cat "$__hb_a/.why" 2>/dev/null)
 case "$__hb_why" in timeout) __hb_rc=@@TRC@@;; cancelled) __hb_rc=@@CRC@@;; memory) __hb_rc=@@MRC@@;; esac
 echo "$__hb_rc" > "$__hb_a/rc"
 __hb_t1=$(printf %s "${EPOCHREALTIME:-}" | tr , .)
@@ -852,6 +857,13 @@ __hb_r="$__hb_r, \"r_samples\": $__hb_rs, \"r_over\": $__hb_ro, \"srun\": $__hb_
 # (review N12: a row that writes the file itself ran, and is reported as a row that ran)
 if [ -f "$__hb_a/.env_refused" ] && grep -q "^@@REFUSED@@ @@ENONCE@@ " "$__hb_a/.env_refused" 2>/dev/null; then
   __hb_r="$__hb_r, \"env_refused_b64\": \"$(head -c 400 "$__hb_a/.env_refused" | base64 | tr -d '\n')\", \"ran\": false"
+fi
+# a failure that says nothing (no output, no reason) quotes the end of the wrapper's own stderr (review E6)
+if [ "$__hb_rc" != 0 ] && [ -z "$__hb_why" ] && [ ! -s "$__hb_a/.stdout.tail" ] && [ ! -s "$__hb_a/.stderr.tail" ] \
+    && [ -s "$__hb_a/.wrapper.err" ]; then
+  __hb_x=$(printf 'no output and no reason; the wrapper said: %s' "$(tail -c 600 "$__hb_a/.wrapper.err")" | base64 \
+    | tr -d '\n')
+  __hb_r="$__hb_r, \"error_b64\": \"$__hb_x\""
 fi
 __hb_out "$__hb_r"
 exit 0
