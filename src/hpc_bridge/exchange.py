@@ -3,8 +3,8 @@ swarms.md` §3, §10).
 
 What it is: the counterparts on the compute nodes and hpc-bridge on the laptop never connect to each other; both talk
 to an Academy exchange over HTTPS. hpc-bridge calls a counterpart's actions there (bounded: every call has a timeout,
-because a dead counterpart never answers) and reads the events the counterparts pushed to the swarm's own collector
-mailbox. Everything goes as JSON (A1): a pickled call is refused before it is read.
+because a dead counterpart never answers); the counterparts push nothing — their answers (a renewal's, a command's) are
+all hpc-bridge hears of them. Everything goes as JSON (A1): a pickled call is refused before it is read.
 
 `Exchange` is the whole of what hpc_bridge.swarm_nodes uses; the tests give the server their own (tests/swarm_world.py).
 `AcademyExchange` is the real one (academy-py, a required dependency: the user's ruling of 2026-12-02): the hosted
@@ -53,20 +53,12 @@ def exchange_scope() -> tuple[str, str] | None:
 class Exchange(Protocol):
     url: str
 
-    def new_mailbox(self) -> Any:
-        """A collector mailbox of ours (one per swarm): its id, a string (or an awaitable of it)."""
-        ...
-
     def token(self) -> Any:
         """The bearer token the counterparts' credential file holds (or an awaitable of it); None: no auth."""
         ...
 
     async def call(self, counterpart: str, action: str, args: dict[str, Any], *, timeout: float) -> dict[str, Any]:
         """A counterpart's action, bounded by `timeout` (TimeoutError: no answer in time)."""
-        ...
-
-    async def drain(self, mailbox: str) -> list[dict[str, Any]]:
-        """The events pushed to `mailbox` since its last drain."""
         ...
 
 
@@ -84,18 +76,16 @@ def exchange_of(app: AppCtx) -> Any:
 
 
 class AcademyExchange:   # pragma: no cover - the live client: exercised by the pilot, never by the hermetic tiers
-    """Academy's HTTP exchange: our collector mailboxes are agents of ours run in this process, each keeping the
-    events pushed to it; a counterpart's action is called through a handle to its mailbox."""
+    """Academy's HTTP exchange: a counterpart's action is called through a handle to its mailbox, by this process's
+    one user client (its listener brings the answers back)."""
 
     def __init__(self, url: str, token: str | None) -> None:
         self.url = url
         self._token = token
-        self._boxes: dict[str, list[dict[str, Any]]] = {}
         self._factory: Any = None
         self._client: Any = None
         self._client_token: str | None = None
         self._expires_at: float | None = None
-        self._runtimes: list[Any] = []
         self._building = asyncio.Lock()   # one client at a time: concurrent calls share the one being built
         self._rebuilt_at: float | None = None
 
@@ -131,7 +121,7 @@ class AcademyExchange:   # pragma: no cover - the live client: exercised by the 
 
         from .counterpart import client_timeout, guard_listen
 
-        guard_listen()   # a cut or stalled listen stream must not silence this client, nor its collectors (#421)
+        guard_listen()   # a cut or stalled listen stream must not silence this client's listener (#421)
         async with self._building:   # a renew round's gathered calls share ONE new client, never one each
             if self._client is None or self._client_token != self._token:   # a new token: a client that sends it
                 old = self._client
@@ -156,30 +146,6 @@ class AcademyExchange:   # pragma: no cover - the live client: exercised by the 
         if old is not None:
             await _close_client(old)
 
-    async def new_mailbox(self) -> str:
-        from academy.agent import Agent, action
-        from academy.runtime import Runtime, RuntimeConfig
-        from academy.serialize import SerializationStrategy
-
-        boxes = self._boxes
-
-        class Collector(Agent):
-            @action
-            async def event(self, ev: dict[str, Any]) -> bool:
-                if isinstance(ev, dict):
-                    boxes.setdefault(str(self.agent_id.uid), []).append(ev)
-                return True
-
-        client = await self._user()
-        reg = await client.register_agent(Collector, name=f"hpcb-collector-{uuid.uuid4().hex[:8]}")
-        json_only = SerializationStrategy.JSON
-        rt = Runtime(Collector(), exchange_factory=self._factory, registration=reg,
-                     config=RuntimeConfig(allowed_deserializers={json_only}, default_serializer=json_only))
-        self._runtimes.append(asyncio.ensure_future(rt.run_until_complete()))
-        box = str(reg.agent_id.uid)
-        boxes.setdefault(box, [])
-        return box
-
     async def call(self, counterpart: str, action: str, args: dict[str, Any], *, timeout: float) -> dict[str, Any]:
         from academy.handle import Handle
         from academy.identifier import AgentId
@@ -190,11 +156,6 @@ class AcademyExchange:   # pragma: no cover - the live client: exercised by the 
                         request_serializer=SerializationStrategy.JSON)
         got = await asyncio.wait_for(h.action("call", action, args), timeout)
         return got if isinstance(got, dict) else {"refused": f"unexpected answer {got!r}"[:200]}
-
-    async def drain(self, mailbox: str) -> list[dict[str, Any]]:
-        out = self._boxes.get(mailbox, [])
-        self._boxes[mailbox] = []
-        return out
 
 
 async def _close_client(client: Any) -> None:

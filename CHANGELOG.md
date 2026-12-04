@@ -48,6 +48,15 @@ installed plugin only when that version changes); git tags mark releases.
     queue's minimum charge applies as before.
   - An end no listing showed keeps its last reading and holds the rest of its worst case; `status("swm-…")` says "not
     known yet" (never 0) rather than estimating from its times.
+- A swarm's node reads `lost` after three missed renewals (3 min), as it did after three missed heartbeats: the
+  renewal's answer is now the counterpart's only sign of life.
+
+### Removed
+- **The counterparts' pushed events and hpc-bridge's collector mailboxes.** Renewal answers and the job directory's
+  `counterparts/node<i>.json` (`_discover`) already covered every use, and were the only path after a restart or a
+  takeover. Gone: one Academy agent (and listener) per swarm in the process that submitted it, the counterpart's
+  outbox, and its stalls pushing to a dead process's mailbox. A counterpart still accepts the `--mailbox` an earlier
+  build's job.sh passes.
 
 ## 0.1.28 — 2026-12-04 — agent swarms on one shared job (live on Aurora); campaign pools (fake clusters only); the code review's fixes: spend never understated, state that survives, tcsh and csh logins (live on Anvil), one command per session, a lint for batch templates
 

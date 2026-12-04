@@ -382,7 +382,7 @@ async def test_a_swarm_lasts_at_most_47_hours_the_life_of_the_token_minted_at_it
 async def test_a_renewal_is_answered_while_a_long_poll_waits(tmp_path):
     from hpc_bridge import counterpart
 
-    n, _ = _node(tmp_path)
+    n = _node(tmp_path)
     t = _run(n, "a", "sleep 3")
     poll = asyncio.create_task(counterpart.serve(n, "poll", {"ticket": t, "wait_s": 20}))
     await asyncio.sleep(0.3)
@@ -432,7 +432,7 @@ async def test_at_its_deadline_a_running_swarm_drains_and_never_qdels_at_once(tm
 # ---- 8. the shell on the node ------------------------------------------------------------------------------------------
 
 def test_a_node_command_runs_under_bash_as_run_shell_does(tmp_path):
-    n, _ = _node(tmp_path)
+    n = _node(tmp_path)
     got = _wait_exit(n, _run(n, "a", '[[ 1 == 1 ]] && echo DOUBLE; case ":$SHELLOPTS:" in *:posix:*) echo POSIX;; '
                                      'esac; source /dev/null && echo SOURCED'))
     assert "DOUBLE" in got["tail"] and "SOURCED" in got["tail"] and "POSIX" not in got["tail"], got
@@ -491,7 +491,7 @@ def test_each_schedulers_job_script_parses_and_slurms_starts_its_counterparts_wi
                           scratch_root=str(tmp_path / "scratch"))
     row = {"id": "swm-0123456789ab", "terms": json.dumps(terms.model_dump(mode="json"))}
     text = swarm_nodes.job_script(app, row, job_id="job-0123456789ab", envelope_id="env-0123456789ab",
-                                  mailbox="0b7c9a52-1d3e-4f60-8a71-92b3c4d5e6f7", deadline_at=2e9)
+                                  deadline_at=2e9)
     jobdir = tmp_path / "scratch" / "jobs" / "job-0123456789ab"
     jobdir.mkdir(parents=True)
     script = jobdir / "job.sh"
@@ -531,7 +531,7 @@ async def test_a_session_id_that_is_not_a_plain_name_is_refused(tmp_path, monkey
     assert got.phase == "refused" and got.reason == "invalid", got
     assert len(w.exchange.calls) == sent
     (tmp_path / "direct").mkdir()
-    n, _ = _node(tmp_path / "direct")
+    n = _node(tmp_path / "direct")
     assert "refused" in n.act("run", {"session": "../../escape", "command": "true"})
     assert "refused" in n.act("run", {"session": "/tmp/abs", "command": "true"})
     assert not (tmp_path / "escape").exists()
@@ -541,7 +541,7 @@ async def test_a_session_id_that_is_not_a_plain_name_is_refused(tmp_path, monkey
 def test_a_command_group_seen_gone_is_never_signalled_again(tmp_path, monkeypatch):
     from hpc_bridge import counterpart
 
-    n, _ = _node(tmp_path)
+    n = _node(tmp_path)
     t = _run(n, "a", "true")
     assert _wait_exit(n, t)["state"] == "exited"
     assert n.running() == 0                                                    # its process group: seen gone
