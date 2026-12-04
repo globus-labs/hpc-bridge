@@ -53,6 +53,26 @@ def omit_instructions() -> bool:
     return v is not None and v.strip().lower() not in ("", "0", "false", "no", "off")
 
 
+_ON = ("1", "true", "yes", "on")
+_OFF = ("0", "false", "no", "off")
+
+
+def reach() -> bool:
+    """HPC_BRIDGE_REACH: whether the server registers the reach tools — batches, jobs and their envelope, the endpoint
+    handoff, campaigns and swarms (run_batch, submit_job, status, cancel, export_handoff, open_campaign, open_swarm,
+    assign_node) — and the REPL tools' reach-only parameters. Off by default: one agent at its REPL needs none of them.
+    Read once, when the server starts (server.REACH): a change needs a restart. 1/true/yes/on turns it on; unset, empty
+    or 0/false/no/off leaves it off; anything else leaves it off and says so on stderr."""
+    v = env("HPC_BRIDGE_REACH")
+    if v is None or v.lower() in _OFF:
+        return False
+    if v.lower() in _ON:
+        return True
+    print(f"hpc-bridge: ignoring invalid HPC_BRIDGE_REACH={v!r}; the reach tools are off (set 1 to turn them on)",
+          file=sys.stderr)
+    return False
+
+
 def catalog_file() -> str | None:
     """A LOCAL catalog (seed-format YAML file or directory) that replaces the registry entirely — a dev/test seam:
     the agentic fake cluster's facility MEPs get fresh UUIDs per cluster and cannot live in the public registry, and a

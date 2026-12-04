@@ -632,6 +632,10 @@ class AppCtx:
     # Cleared by a re-bind or a teardown (`warmth._drop_all_shapes`) and by any switch of the terms (`warmth._repoint`):
     # a quote is for the terms it showed (round 3); a stop keeps them, as it keeps `compute_choice`
     batch_quoted: set[Any] = field(default_factory=set)
+    # Whether this server started with the reach tools (HPC_BRIDGE_REACH=1, server.REACH). Off, it cannot manage reach
+    # work another session left open, so its connect and stop answers name that work and how to manage it
+    # (hpc_bridge.reach).
+    reach: bool = False
     # Batch phase 2a (hpc_bridge.jobs): this server's session — minted once per server lifespan, it is what an envelope
     # belongs to (a later session, a restarted server included, asks again); and the Jobs-mode meter's last reading.
     session_token: str = field(default_factory=lambda: secrets.token_hex(8))
