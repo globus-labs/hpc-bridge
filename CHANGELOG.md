@@ -51,6 +51,10 @@ installed plugin only when that version changes); git tags mark releases.
   submitted", with parsl's cause quoted (read from the whole failure, past the 600-character diagnosis): REMOTE
   FILESYSTEM words for a full or read-only filesystem, and the same terms can be confirmed again once it is fixed. A
   submit command that timed out is now said this way too.
+- **A switch while the old block is queued no longer cries "likely REJECTED"** (code review 2026-12, #19). Moving to
+  another partition, account or size kept the old block's cold-start clock, so the new block's first poll was already
+  past the 45 s grace and said its pilot was "likely REJECTED" seconds after it was asked for: the false alarm #32's
+  grace exists to prevent. Each new block request now starts its own clock.
 <!-- /PR E -->
 - **SSH works for a user whose login shell is tcsh or csh** (code review 2026-12, #10). sshd runs every remote command
   with the user's login shell, and tcsh and csh refuse a newline inside single quotes and expand `!` even there. For such

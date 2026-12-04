@@ -334,8 +334,9 @@ async def test_provisioning_billed_block_surfaces_pilot_rejection():
     f.workers = 1
     app = AppCtx(facility=f, profile=Profile())
     app.runner_factory = _split_shape_factory(_Res(0, "", ""))  # empty pilot query -> no pilot
+    await _ensure_endpoint_up(app, shape="compute", confirm_spend=True)   # the request: its grace starts here
     _shape_runtime(app, "compute").provisioning_since = _time.monotonic() - (PROVISION_GRACE_S + 10)
-    res = await _ensure_endpoint_up(app, shape="compute", confirm_spend=True)
+    res = await _ensure_endpoint_up(app, shape="compute")   # polled again past it
     assert res.status == "provisioning"
     assert "REJECTED" in (res.notice or ""), f"expected a rejection hint past grace; got {res.notice!r}"
 

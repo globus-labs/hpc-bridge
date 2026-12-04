@@ -6,15 +6,25 @@ Each test is one of the review's hermetic probes (`_live/code-review-2026-12/sli
   repeats every few seconds while Compute is unreachable.
 - #24 (slice 4 C3): any parsl "Failed to start block" read as "the scheduler REJECTED these terms", a submit script
   parsl could not write to a full home included; the re-ask and the stop repeated it.
+- #19 (slice 2 C2): a partition, account or size switch while the old block was queued kept the old block's cold-start
+  clock, so the new block's first probe was already past the grace: "likely REJECTED" seconds after the request (#32).
 """
 from __future__ import annotations
 
 import asyncio
+import time
 from pathlib import Path
 
-from hpc_bridge import pool
+import pytest
+
+from hpc_bridge import pool, scheduler_ops
+from hpc_bridge.profile import Profile
+from hpc_bridge.runner import CanaryResult
+from hpc_bridge.server import AppCtx, _ensure_endpoint_up, _shape_runtime
 from tests.fake_sched import FakeSched
+from tests.fakes import FakeFacility
 from tests.test_batch_phase2a import _app as _batch_app
+from tests.test_server import _FakeRunner, _Res
 
 # ---- #20: nothing the server prints goes to stdout (the MCP protocol stream) -----------------------------------------
 
@@ -94,3 +104,44 @@ async def test_24_the_answer_the_reask_and_the_stop_name_a_full_home_not_the_sch
     assert stop.notice.startswith("nothing to cancel: the block's submission failed before the scheduler answered ("), (
         stop.notice)
     assert "REJECTED" not in stop.notice, stop.notice
+
+
+# ---- #19: a new block's cold-start grace starts with its own request ---------------------------------------------------
+
+
+def _cold_app(monkeypatch) -> tuple[AppCtx, list[float]]:
+    """A billed shape whose block never answers (a check that times out: queued), and the elapsed time each pilot probe
+    is handed."""
+    f = FakeFacility()
+    f.workers = 1
+    app = AppCtx(facility=f, profile=Profile())
+    app.runner_factory = lambda eid, **kw: _FakeRunner(eid, _Res(0, "", ""),
+                                                       canary_result=CanaryResult(ok=False, error="timeout"))
+    seen: list[float] = []
+
+    async def probe(app, eid, notice, elapsed, run_login, **kw):
+        seen.append(elapsed)
+        return "", None
+    monkeypatch.setattr(scheduler_ops, "_augment_provisioning", probe)
+    return app, seen
+
+
+@pytest.mark.parametrize("switch", [{"partition": "B"}, {"account": "other"}])
+async def test_19_a_switch_while_the_old_block_is_queued_starts_the_new_blocks_grace(monkeypatch, switch):
+    """The review's probe (slice 2 C2): block A queued for ten minutes, then the user moves to new terms."""
+    app, seen = _cold_app(monkeypatch)
+    st = await _ensure_endpoint_up(app, partition="A", confirm_spend=True)
+    assert st.status == "provisioning", st
+    _shape_runtime(app, "compute").provisioning_since = time.monotonic() - 600
+    st = await _ensure_endpoint_up(app, confirm_spend=True, **switch)   # a NEW block request
+    assert st.status == "provisioning", st
+    assert seen[-1] < 5, seen   # its own clock, not the old block's 600 s
+
+
+async def test_19_the_same_terms_polled_again_keep_their_clock(monkeypatch):
+    """No new request: the block still queued keeps its cold-start clock (the grace is spent once, #32)."""
+    app, seen = _cold_app(monkeypatch)
+    await _ensure_endpoint_up(app, partition="A", confirm_spend=True)
+    _shape_runtime(app, "compute").provisioning_since = time.monotonic() - 600
+    await _ensure_endpoint_up(app, partition="A", confirm_spend=True)
+    assert seen[-1] > 590, seen

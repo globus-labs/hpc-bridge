@@ -687,6 +687,8 @@ async def _provision(
         rt.switch_left_up, rt.switch_left_pilots, rt.switched_size = None, None, False
         rt.resized = None
         new_request = not kicked_up  # this confirmation asks for a block (not one already answering)
+        if new_request:  # its cold-start grace (#32) starts now, never on an earlier request's clock
+            rt.provisioning_since = None
         rt.rejected = rt.rejected_size = None  # a new request: the rejection it follows is history (re-ask answered)
         rt.confirmed_at = time.monotonic()  # a pilot that died before this is an earlier session's, not this block's
         rt.confirmed_wall = time.time()     # the same on the wall clock (the monotonic one stops while asleep)
@@ -1891,6 +1893,7 @@ def _repoint(app: AppCtx, shape: str, rt: ShapeRuntime, updates: dict[str, Any])
     rt.runner_stale = True
     rt.warm_confirmed_at = rt.last_proof_at = rt.clock_stopped_at = None
     rt.block_since = rt.block_job = None  # a different partition or account is a different block: not the old one's age
+    rt.provisioning_since = None  # ...nor the old one's cold-start clock: its grace starts with its own request (#32)
     rt.pilots = None  # the new terms' block request gets a probe of its own
     _forget_presumed(rt)
     rt.block_epoch += 1
