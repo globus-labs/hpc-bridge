@@ -425,7 +425,8 @@ def _open_answer(row: dict[str, Any], deadline_at: float, job: JobInfo | None, e
             job.native_id else (extra or "Its job is being submitted: call open_swarm(swarm_id=…) again shortly"))
     return SwarmResult(phase="open", swarm=_info(row, deadline_at=deadline_at), terms=terms, digest=row["digest"],
                        job=job, notice=(
-                           f"Swarm {sid} is open on the terms the user confirmed ({terms.request}; cap {terms.cap:g} "
+                           f"Swarm {sid} is open on the terms the user confirmed (on {terms.facility}: "
+                           f"{terms.request}; cap {terms.cap:g} "
                            f"{terms.unit}; until {_when(deadline_at)}; dead-man {terms.dead_man_minutes} min). {what}. "
                            "While it is open your other billed paths are refused and other agents may not start "
                            f"spend. End it with cancel(\"{sid}\")."))
@@ -446,12 +447,28 @@ def _question(row: dict[str, Any], *, reason: str = "out_of_band", why: str = ""
     lead = f"{why} " if why else ""
     return SwarmResult(phase="needs_confirmation", reason=reason, swarm=_info(row, as_requested=True), terms=terms,
                        digest=row["digest"], confirm_command=cmd, notice=(
-        f"{lead}Nothing is open or started. Show the user these terms — {terms.request}, {terms.jobs} job(s), worst "
+        f"{lead}Nothing is open or started. Show the user these terms — on {terms.facility}: {terms.request}, "
+        f"{terms.jobs} job(s), worst "
         f"case {terms.worst_case:g} {terms.unit}, cap {terms.cap:g}, deadline {terms.deadline_hours:g} h (a swarm "
         f"lasts {MAX_DEADLINE_H:g} h at most) — and ask "
         f"THEM to run, in their own terminal: {cmd}{alt}. It shows the terms and opens a Globus sign-in in their "
         "browser; a yes in this chat (confirm_spend) does not open a swarm. Then call open_swarm(swarm_id="
         f"\"{sid}\") to collect it." + (f" {_ends(sid)}" if reason == "confirmation_invalid" else "")))
+
+
+def _bound_elsewhere(app: AppCtx, row: dict[str, Any], terms: SwarmTerms) -> str | None:
+    """Why this server may not submit the swarm's job now: the swarm was asked for — and the user confirmed it — on
+    another facility (its signed terms name it) or through another endpoint (its row's) than the one bound now. A
+    submit takes the bound one's login shape, so it would land on a machine the user never confirmed. None: the same."""
+    here, eid = jobs.facility_key(app), app.state.endpoint_id
+    if terms.facility == here and row.get("endpoint_id") == eid:
+        return None
+    sid = row["id"]
+    return (f"Not opened, nothing was submitted here or there: swarm {sid} was asked for on {terms.facility} "
+            f"(endpoint {row.get('endpoint_id')}), and the user confirmed it there; this server is bound to {here} "
+            f"(endpoint {eid}). Connect to {terms.facility} through that endpoint again (connect_facility), then "
+            f"collect it with open_swarm(swarm_id=\"{sid}\"); or ask for a new swarm here (the user confirms it "
+            f"afresh). {_ends(sid)}")
 
 
 def _closed(row: dict[str, Any], why: str) -> SwarmResult:
@@ -495,6 +512,9 @@ async def _settle(app: AppCtx, led: Ledger, row: dict[str, Any], *, collect: boo
         led.close_swarm(sid, reason="its deadline passed", drain_at=deadline)   # D15: a drain, never a qdel at once
         return _closed(led.swarm(sid) or row, "its deadline passed")
     terms = SwarmTerms.model_validate(json.loads(row["terms"]))
+    if not row.get("job_id") and (other := _bound_elsewhere(app, row, terms)) is not None:   # a submit would go there
+        return SwarmResult(phase="refused", reason="other_facility",
+                           swarm=_info(row, as_requested=row["state"] != "open"), notice=other)
     if row["state"] == "requested":
         if terms.job_per_agent:   # separate mode is not built: such a swarm is never opened, whatever wrote its row
             led.close_swarm(sid, reason="separate mode is not built")

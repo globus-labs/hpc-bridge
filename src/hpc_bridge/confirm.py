@@ -104,6 +104,7 @@ def _terms_text(sid: str, row: dict[str, Any], terms: dict[str, Any]) -> str:
     return "\n".join([
         f"hpc-bridge: confirm swarm {sid}",
         f"  asked for by agent {terms.get('coordinator') or '(the one agent)'} at {_when(row['requested_at'])}",
+        f"  on: {terms.get('facility')} (endpoint {row.get('endpoint_id')}); its job is submitted there and nowhere else",
         f"  job{'s' if terms['jobs'] > 1 else ''}: {terms['jobs']} × `{terms['request']}`",
         f"  agents: {terms['agents']}, {terms['nodes_per_agent']} node(s) each "
         f"({'a job per agent' if terms['job_per_agent'] else 'one job they share'}); "
@@ -124,11 +125,12 @@ SESSION_MESSAGE_MAX = 255
 
 
 def sign_in_message(swarm_id: str, digest: str, terms: dict[str, Any]) -> str:
-    """What the browser's sign-in page says: the swarm, its job line, cap, deadline and the terms' digest — at most
-    SESSION_MESSAGE_MAX characters in every case: the job line is shortened first, then anything else but the digest."""
+    """What the browser's sign-in page says: the swarm, the machine, its job line, cap, deadline and the terms' digest
+    — at most SESSION_MESSAGE_MAX characters in every case: the job line is shortened first, then anything else but
+    the digest."""
     end = f"; terms {digest[:12]}"
     tail = f"; cap {terms['cap']:g} {terms['unit']}; deadline {terms['deadline_hours']:g} h"
-    head = f"hpc-bridge: confirm swarm {swarm_id}: {terms['jobs']} × "
+    head = f"hpc-bridge: confirm swarm {swarm_id} on {terms.get('facility')}: {terms['jobs']} × "
     line = str(terms["request"])
     room = SESSION_MESSAGE_MAX - len(head) - len(tail) - len(end)
     if len(line) > room:

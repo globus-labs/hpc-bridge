@@ -10,6 +10,11 @@ installed plugin only when that version changes); git tags mark releases.
   - No ledger means no swarm. On a state dir the ledger cannot live on (a network filesystem), a single agent's
     `stop_endpoint`, `teardown_endpoint` and billed `ensure_endpoint_up` raised from the look for swarms; they now
     answer as the rest of hpc-bridge does there. A single agent's look never creates the ledger either.
+  - A swarm's job is submitted only on the machine the user confirmed. A collect took the facility, endpoint and
+    login channel bound at the time: a coordinator that had switched facility (Aurora to Polaris: the same project and
+    queue names) submitted there, and the next look closed the swarm while that job still queued. The terms, the
+    `hpc-bridge confirm` text and the sign-in page now name the facility and endpoint, and a collect bound to another
+    is refused (`other_facility`), naming both; nothing is laid down or submitted.
 
 ## 0.1.28 — 2026-12-04 — agent swarms on one shared job (live on Aurora); campaign pools (fake clusters only); the code review's fixes: spend never understated, state that survives, tcsh and csh logins (live on Anvil), one command per session, a lint for batch templates
 
