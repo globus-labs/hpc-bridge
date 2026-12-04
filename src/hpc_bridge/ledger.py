@@ -723,9 +723,9 @@ _ADDED_COLUMNS = {"batch": [("owner_start", "text"), ("want_at", "real"),
                           ("hand", "text"),
                           ("env", "text"),   # block environments: the env its job.sh activates (as a batch's)
                           ("blocks", "integer")],   # batch phase 3a: a campaign's reservation, its pool's max_blocks
-                  # swarm phase 3: its job ('submitting' while a process holds the submit), envelope, its collector
-                  # mailbox (unused since the code review's slice 7: the counterparts push nothing), the owner's
-                  # heartbeat, the coordinator's last call, the job's start (stime), and where a
+                  # swarm phase 3: its job ('submitting' while a process holds the submit), envelope, its mailbox on
+                  # the exchange (each counterpart's one "started" message), the owner's heartbeat, the coordinator's
+                  # last call, the job's start (stime), and where a
                   # closing swarm's stop is (`stop`, one of swarm_nodes.STOPS; `stop_at` when it was made: a drain
                   # counts from it, and a job that ended after it reads by it,
                   # `stop_step_at` when its last step — the TERM, the qdel — went out)

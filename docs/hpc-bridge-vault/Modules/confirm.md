@@ -5,7 +5,7 @@
 
 ## What it does
 
-- **How the user runs it:** `server.main()` dispatches `hpc-bridge confirm …` to `main`, and `hpc-bridge close …` to `close_main`. With no arguments the console script is still the MCP server; there is no new entry point. The command line comes in `open_swarm`'s `confirm_command`: the plugin venv's own `hpc-bridge`, or `uv run --directory <plugin folder> hpc-bridge confirm <id>`. Exit codes: 0 done, 1 not, 2 a bad id.
+- **How the user runs it:** `server.main()` dispatches `hpc-bridge confirm …` to `main`, and `hpc-bridge close …` to `close_main`. With no arguments the console script is still the MCP server; there is no new entry point. The command line comes in `open_swarm`'s `confirm_command`: the plugin venv's own `hpc-bridge`, or `uv run --directory <plugin folder> hpc-bridge confirm <id>`; it carries the server's `--state-dir` and, when the server has them, its `--exchange-url` and `--exchange-scope`, which the command sets for its sign-in — so the scope the user consents to is the one the submit uses, whatever the terminal's own environment says. Exit codes: 0 done, 1 not, 2 a bad id.
 - **`confirm(swarm_id, *, sign_in, ask, state_dir)`**, in this order:
   - It refuses a swarm that is unknown (`unknown_swarm`), not waiting (`not_requested`), or whose recorded terms no longer match their digest (`terms_changed`).
   - It prints the terms: the scheduler line, agents and nodes, the worst case and cap, the deadline, what binds, and the digest's first 12 characters.
