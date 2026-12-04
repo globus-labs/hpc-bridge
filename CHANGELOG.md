@@ -47,6 +47,9 @@ installed plugin only when that version changes); git tags mark releases.
     naming both: from a session bound to Polaris, `cancel("job-<an Aurora job>")` ran `qdel` of its number there and
     ended an unrelated job of the user's.
   - The `hpc-bridge confirm` text says the deadline counts from the user's sign-in (it said "from the open").
+  - The same swarm request through a new endpoint on the same facility (one stood up again) is a new swarm. The
+    earlier one could only be collected through its old endpoint, and the refusal's "ask for a new swarm here" gave
+    it back again.
   - A running swarm's bill no longer freezes. Once Jobs mode's meter had read the swarm's job (`status("job-…")`, or a
     stop with `swarms="keep"`), `status("swm-…")` reported that reading for as long as the job ran: 1 node-hour when 3
     had billed.

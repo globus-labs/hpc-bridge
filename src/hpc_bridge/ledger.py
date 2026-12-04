@@ -1885,14 +1885,16 @@ class Ledger:
     def ask_swarm(self, swarm_id: str, *, facility: str | None, endpoint_id: str | None, root_id: str | None,
                   coordinator: str, identity: str, terms: dict[str, Any], digest: str, owner: Owner,
                   now: float | None = None) -> dict[str, Any]:
-        """The swarm this agent asks for on these terms: the one it already asked for (requested, or open and not yet
-        past its time), else a new one. In ONE BEGIN IMMEDIATE transaction, which first closes the swarms whose time is
-        up: two servers asking at once make one, and an expired swarm's token never outlives it."""
+        """The swarm this agent asks for on these terms, through this endpoint: the one it already asked for (requested,
+        or open and not yet past its time), else a new one — a swarm is collected only through the endpoint it was
+        asked through. In ONE BEGIN IMMEDIATE transaction, which first closes the swarms whose time is up: two servers
+        asking at once make one, and an expired swarm's token never outlives it."""
         at = time.time() if now is None else now
         with self._tx(immediate=True) as c:
             self._close_lapsed(c, at)
-            r = c.execute("select * from swarm where coordinator = ? and digest = ? and state in ('requested', 'open') "
-                          "order by created_at limit 1", (coordinator, digest)).fetchone()
+            r = c.execute("select * from swarm where coordinator = ? and digest = ? and endpoint_id is ? and state in "
+                          "('requested', 'open') order by created_at limit 1",
+                          (coordinator, digest, endpoint_id)).fetchone()
             if r is not None:
                 return dict(r)
             c.execute("insert into swarm (id, created_at, facility, endpoint_id, root_id, coordinator, identity, "

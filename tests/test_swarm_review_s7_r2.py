@@ -21,6 +21,8 @@ written failing first against the branch's c098806).
    dead-man end it with hpc-bridge and the exchange up. The mailbox lives on the exchange, so a new process (a restart,
    a takeover) reads it too; the job's directory stays the second path. The job script passes `--mailbox` again: an
    earlier build's counterpart (one file per facility home) requires it, and this one accepts an earlier job's.
+7. (M1) The same request through a new endpoint on the same facility (one stood up again) is a new swarm: the old
+   one could only be collected through its old endpoint, so returning it again made "ask for a new swarm here" loop.
 """
 from __future__ import annotations
 
@@ -315,3 +317,21 @@ async def test_the_job_script_and_the_counterpart_work_with_an_earlier_build_bot
     old = ["--swarm", "swm-0123456789ab", "--job", "job-0123456789ab", "--node", "1", "--dir", "/x", "--dead-man-s",
            "3600", "--deadline", "1796260000", "--mailbox", str(uuid.uuid4()), "--native", "1001.pbsserver"]
     assert counterpart.parse_args(old)["mailbox"] == old[13]                   # and this one starts an earlier job
+
+
+# ---- 7. (M1) a re-ask through a new endpoint is a new swarm -------------------------------------------------------------
+
+async def test_the_same_request_through_a_new_endpoint_on_the_same_facility_is_a_new_swarm(tmp_path, monkeypatch):
+    from tests.test_swarm_phase2 import _user_confirms
+    from tests.test_swarm_phase3 import SHARED
+
+    g = _fake_globus(monkeypatch)
+    w = pbs_world(tmp_path)
+    first = await _as(w.app, COORD, "open_swarm", **SHARED)
+    assert (await _as(w.app, COORD, "open_swarm", **SHARED)).swarm.swarm_id == first.swarm.swarm_id   # same: same
+    w.app.state.endpoint_id = EID_B                                           # the endpoint stood up again
+    again = await _as(w.app, COORD, "open_swarm", **SHARED)
+    assert again.swarm.swarm_id != first.swarm.swarm_id, again
+    assert _user_confirms(g, again.swarm.swarm_id).ok
+    out = await _as(w.app, COORD, "open_swarm", swarm_id=again.swarm.swarm_id)
+    assert out.phase == "open", out
