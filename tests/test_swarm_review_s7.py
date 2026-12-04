@@ -14,6 +14,8 @@
    job.sh, so it can never run (and bill) a second walltime past its confirmed worst case.
 6. (C7) A node refuses a scheduler submit by its command word (run_shell's own lexer: a qsub or sbatch by any path,
    salloc), never a command that only names one (a grep of a log, `echo qsub`).
+7. (C10) A swarm is refused at ask on an endpoint with no free login shape (a facility's multi-user endpoint): its
+   counterpart could never be laid down nor its job submitted, so the user is never sent to a sign-in for it.
 """
 from __future__ import annotations
 
@@ -190,3 +192,17 @@ async def test_a_node_refuses_a_submit_by_its_command_word_never_a_mention(tmp_p
     for cmd in ("grep -c sbatch run.log || true", "echo qsub", "man qsub 2>/dev/null | head -1; true"):
         out = await _on(w, W1, h, cmd)
         assert out.phase == "complete", (cmd, out)
+
+
+# ---- 7. (C10) no login shape, no swarm -----------------------------------------------------------------------------------
+
+async def test_a_swarm_is_refused_at_ask_where_there_is_no_login_shape(tmp_path, monkeypatch):
+    from hpc_bridge.ledger import Ledger
+
+    _fake_globus(monkeypatch)
+    w = pbs_world(tmp_path)
+    w.app.facility.supported_shapes = ("compute",)                          # a facility's multi-user endpoint
+    out = await _as(w.app, COORD, "open_swarm", **SHARED)
+    assert out.phase == "refused" and out.reason == "no_login_shape", out
+    assert "login" in (out.notice or "") and "Nothing was recorded" in (out.notice or ""), out.notice
+    assert Ledger.open().swarms(states=("requested", "open", "closing", "closed")) == []

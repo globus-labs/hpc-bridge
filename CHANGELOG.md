@@ -27,6 +27,8 @@ installed plugin only when that version changes); git tags mark releases.
   - A node's submit guard reads the command word, as `run_shell`'s own lexer does: `/opt/pbs/bin/qsub job.sh` and
     `salloc` are refused now, and `grep -c sbatch run.log` or `echo qsub` run. An `srun` step inside the swarm's own job
     still runs.
+  - A swarm is refused at ask on an endpoint with no free login shape (`no_login_shape`: a facility's multi-user
+    endpoint), before the user is sent to a sign-in; its collect could only fail there.
 
 ## 0.1.28 — 2026-12-04 — agent swarms on one shared job (live on Aurora); campaign pools (fake clusters only); the code review's fixes: spend never understated, state that survives, tcsh and csh logins (live on Anvil), one command per session, a lint for batch templates
 

@@ -566,6 +566,12 @@ async def open_swarm(app: AppCtx, agent: Agent, *, agents: Any = None, walltime:
     if _no_facility_bound(app):
         return SwarmResult(phase="refused", reason="no_facility", notice=(
             "No facility is connected: connect_facility first, then ask for the swarm again. Nothing was recorded."))
+    if not jobs._can_reach(app):   # its counterpart is laid down, and its job submitted and read, over the login shape
+        return SwarmResult(phase="refused", reason="no_login_shape", notice=(
+            "A swarm needs the endpoint's free login shape — its counterpart is laid down, and its job submitted and "
+            "read, through it — and this one has none (a facility's multi-user endpoint) or is not up yet. Use "
+            "run_batch on a confirmed block instead, or ask on an endpoint hpc-bridge stood up over SSH. Nothing was "
+            "recorded."))
     if agent.implicit:
         return SwarmResult(phase="refused", reason="one_agent", notice=(
             "A swarm is for a harness that names each of its agents (in its requests' MCP _meta); this client names "
