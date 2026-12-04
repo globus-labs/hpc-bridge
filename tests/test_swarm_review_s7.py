@@ -8,6 +8,8 @@
 3. (C4) One command at a time in a node's session, as in a block's (#18): a second command while the first still
    runs is refused (`busy_session`), naming the first's poll handle; the same request again is still that request, and
    another session runs at once.
+4. (C5) A node's `running` is its counterpart's own count (every session's), never cleared by one session's command
+   ending: a drain with a command still running in another session TERMs it and waits the grace.
 """
 from __future__ import annotations
 
@@ -124,3 +126,27 @@ async def test_a_node_session_runs_one_command_at_a_time(tmp_path, monkeypatch):
     assert str(d1) in after.stdout and "A=1 B=unset" in after.stdout, after   # the refused one never ran
     third = await _on(w, W1, h, "pwd; export HPCB_B=2")                     # sent again once free: it runs
     assert third.phase == "complete" and "same request" not in (third.notice or ""), third
+
+
+# ---- 4. (C5) a node's `running` is its counterpart's own count -------------------------------------------------------------
+
+async def test_one_sessions_quick_look_never_reads_its_node_as_idle_and_a_drain_terms(tmp_path, monkeypatch):
+    from hpc_bridge import swarm_nodes
+    from hpc_bridge.ledger import Ledger
+
+    g = _fake_globus(monkeypatch)
+    w = pbs_world(tmp_path)
+    sid = (await _running(w, g, monkeypatch, agents=1)).swarm.swarm_id
+    monkeypatch.setattr(swarm_nodes, "NODE_WAIT_S", 0.3)
+    h = (await _assign(w, sid, "w1")).handle
+    long = await _on(w, W1, h, "sleep 30", session_id="sim")                 # the simulation: still running
+    assert long.phase == "running", long
+    quick = await _on(w, W1, h, "echo checked", session_id="watch")          # a quick look in another session
+    assert quick.phase == "complete", quick
+    led = Ledger.open()
+    assert led.swarm_nodes(sid)[0]["running"] >= 1                           # the node still runs the simulation
+    before = len(w.exchange.calls)
+    res = await _as(w.app, COORD, "cancel", id=sid)                           # drain, the default
+    assert [c for c in w.exchange.calls[before:] if c[1] == "signal"], w.exchange.calls[before:]   # TERM went out
+    assert not [c for c in w.login.commands if "qdel" in c]                  # no qdel before the grace
+    assert res.status == "draining" and "nothing was running" not in (res.notice or ""), res

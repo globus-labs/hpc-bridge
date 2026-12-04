@@ -1247,10 +1247,18 @@ async def node_shell(app: AppCtx, agent: Agent, handle: str, command: str, sessi
                       + (f" {out.notice}" if out.notice else ""))
     if out.phase == "complete":
         led.update_request(request, returned=1)
-        led.update_swarm_node(row["id"], int(node["idx"]), running=0)
-    else:
-        led.update_swarm_node(row["id"], int(node["idx"]), running=1)
+    _note_running(led, row, node, polled, out)
     return out
+
+
+def _note_running(led: Ledger, row: dict[str, Any], node: dict[str, Any], got: dict[str, Any],
+                  out: ShellOutcome) -> None:
+    """The node's `running`: its counterpart's own count, every session's (one command ending never clears it while
+    another runs: a drain reads it). A counterpart that sends no count (an earlier build's): at least 1 while this
+    command runs; else the next renewal's count stands."""
+    n = got.get("running", 1 if out.phase == "running" else None)
+    if isinstance(n, int):
+        led.update_swarm_node(row["id"], int(node["idx"]), running=n)
 
 
 async def poll(app: AppCtx, agent: Agent, task_id: str, wait: float) -> ShellOutcome:
@@ -1278,10 +1286,9 @@ async def poll(app: AppCtx, agent: Agent, task_id: str, wait: float) -> ShellOut
         return _shell_refusal("unknown_node", f"The node does not know task {task_id}: {got['refused']}")
     accrue(led, row["id"], _now())
     out = _outcome(got, handle)
-    if out.phase == "complete":
-        if (req := led.request_by_ticket(handle, ticket)) is not None:
-            led.update_request(req["request"], returned=1)
-        led.update_swarm_node(row["id"], int(node["idx"]), running=0)
+    if out.phase == "complete" and (req := led.request_by_ticket(handle, ticket)) is not None:
+        led.update_request(req["request"], returned=1)
+    _note_running(led, row, node, got, out)
     return out
 
 

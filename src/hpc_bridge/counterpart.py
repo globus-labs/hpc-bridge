@@ -205,8 +205,9 @@ class Node:
             rc = c.proc.poll()
             tail, cut = self._tail(c)
             state = "running" if rc is None else ("killed" if c.killed else "exited")
+            running = self.running()   # the node's own count (every session's): never this one command's end
         return {"ticket": c.ticket, "session": c.session, "request": c.request, "state": state, "rc": rc,
-                "tail": tail, "truncated": cut}
+                "tail": tail, "truncated": cut, "running": running}
 
     # ---- the node's work: its commands' process groups, and what they detached (Linux: by the marker) ------------
     def _groups(self, session: str | None = None) -> list[_Command]:

@@ -18,6 +18,9 @@ installed plugin only when that version changes); git tags mark releases.
   - One command at a time in a node's session, as in a block's (#18). `run_shell(node=…)` ran a second command
     beside one still running, and the later to end overwrote the other's `cd` and `export`. It is now refused
     (`busy_session`), naming the running command's poll handle; another session on the node still runs at once.
+  - A drain no longer skips the TERM and the grace while a command still runs. One session's command ending marked
+    its whole node idle until the next renewal, so `cancel("swm-…")` sent `qdel` at once and said "nothing was
+    running". A node's `running` is now its counterpart's own count, sent with every command's answer.
 
 ## 0.1.28 — 2026-12-04 — agent swarms on one shared job (live on Aurora); campaign pools (fake clusters only); the code review's fixes: spend never understated, state that survives, tcsh and csh logins (live on Anvil), one command per session, a lint for batch templates
 
