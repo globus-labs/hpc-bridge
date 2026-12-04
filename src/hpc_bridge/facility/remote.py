@@ -1892,6 +1892,7 @@ class SlurmFacility:
         reused = await self.find_online_endpoint(self.profile.endpoint_name)
         if reused is not None:
             return EndpointHandle(endpoint_id=reused, name=self.profile.endpoint_name, reused=True)
+        self._check_store()   # before anything on the login node: a record that cannot be written stops it here
         # hpc-bridge's own venv, checked (and built only when the check fails) before anything runs through it
         await self._ensure_venv()
         store, alias = self.store, self.alias
@@ -1977,6 +1978,7 @@ class SlurmFacility:
         (a teardown claimed it, a connect re-bound): the repair then starts nothing (review round 2, 2026-10-31: a
         repair left running by a cancelled call registered and started the endpoint again after a teardown)."""
         name = self.profile.endpoint_name
+        self._check_store()   # a restart is recorded (`_record_start`): a record that cannot be written stops it here
         self.cli.venv_ready = None  # checked earlier in this process, perhaps — and deleted since
         dead = await self._ensure_venv_past_a_dead_pin()
         res = getattr(self.cli, "venv_built", None)
@@ -2045,16 +2047,27 @@ class SlurmFacility:
         wrote none, so the next session's stop and teardown went to the round-robin alias (review round 1)."""
         if self.store is None or not self.alias:
             return
-        prior = self.store.get(alias=self.alias, name=self.profile.endpoint_name)
-        same = prior is not None and prior.endpoint_id == handle.endpoint_id
-        self.store.put(EndpointRecord(
-            endpoint_id=handle.endpoint_id,
-            login_host=handle.login_host or (prior.login_host if prior is not None and same else None),
-            alias=self.alias, user=self.cli.target.user, key_path=self.cli.target.key_path, name=handle.name,
-            provisioned_at=datetime.now(UTC).isoformat(),
-            seeded_credentials=bool(prior is not None and prior.seeded_credentials) or self._seeded_by_us(),
-            login_node=handle.login_node or (prior.login_node if prior is not None and same else None),
-        ))
+        alias, ours = self.alias, bool(getattr(self, "_seeded_credentials", False))
+
+        def started(prior: EndpointRecord | None) -> EndpointRecord:
+            same = prior is not None and prior.endpoint_id == handle.endpoint_id
+            return EndpointRecord(
+                endpoint_id=handle.endpoint_id,
+                login_host=handle.login_host or (prior.login_host if prior is not None and same else None),
+                alias=alias, user=self.cli.target.user, key_path=self.cli.target.key_path, name=handle.name,
+                provisioned_at=datetime.now(UTC).isoformat(),
+                seeded_credentials=bool(prior is not None and prior.seeded_credentials) or ours,
+                login_node=handle.login_node or (prior.login_node if prior is not None and same else None))
+
+        self.store.update(alias=alias, name=self.profile.endpoint_name, change=started)
+
+    def _check_store(self) -> None:
+        """Before a step acts on the login node (a token store placed, a manager started): the endpoint record it will
+        write can be written — a file that cannot be read raises StoreUnreadable, naming it, so the step stops before it
+        acts rather than after (code review 2026-12, round 2: a seeded store had been left with no record of who placed
+        it)."""
+        if self.store is not None and self.alias:
+            self.store.check()
 
     async def _ensure_venv_past_a_dead_pin(self) -> str | None:
         """The repair's venv check, on the pinned login node — and, when that node does not answer at all (connection
@@ -2297,14 +2310,21 @@ class SlurmFacility:
                         wiped = False
         except WrongLoginNode as wrong:   # a connection opened after the stop (its master gone) landed elsewhere
             delete_error = f"{wrong}: the rest of the teardown was not done there"
-        if deleted and self.store is not None and self.alias is not None:
-            self.store.remove(alias=self.alias, name=name)  # no endpoint, no pin, no seeded-flag to carry
-        elif wiped and self.store is not None and self.alias is not None:
-            # the record outlives a failed delete, but the store we placed is gone: never let a later bootstrap
-            # believe a store found there is ours to replace (review 2026-10-05)
-            rec = self.store.get(alias=self.alias, name=name)
-            if rec is not None and rec.seeded_credentials:
-                self.store.put(replace(rec, seeded_credentials=False))
+        # The work on the login node is done: a local record that cannot be updated is said as that one thing, never a
+        # failed teardown (code review 2026-12, round 2)
+        record_error = ""
+        try:
+            if deleted and self.store is not None and self.alias is not None:
+                self.store.remove(alias=self.alias, name=name)  # no endpoint, no pin, no seeded-flag to carry
+            elif wiped and self.store is not None and self.alias is not None:
+                # the record outlives a failed delete, but the store we placed is gone: never let a later bootstrap
+                # believe a store found there is ours to replace (review 2026-10-05)
+                self.store.update(alias=self.alias, name=name, change=lambda rec: (
+                    replace(rec, seeded_credentials=False) if rec is not None and rec.seeded_credentials else None))
+        except OSError as exc:
+            where = getattr(self.store, "path", "endpoints.json")
+            record_error = f"hpc-bridge's local record of this endpoint ({where}) could not be updated: {exc}"
+        if wiped:
             self._seeded_credentials = False
         # `ssh_closed`: the tool's notice says so, else the agent infers the connection is "still open" (it did,
         # live 2026-09-04) and tells the user something false about what is left on their machine.
@@ -2320,7 +2340,7 @@ class SlurmFacility:
                       "login pool behind a load balancer a stop sent to another node fails this way")
         return {"stopped": stopped, "deleted": deleted, "credentials_wiped": wiped, "ssh_closed": ssh_closed,
                 "ssh_closed_to": closed_to if ssh_closed else "", "ssh_failed": False, "error": error,
-                "delete_error": delete_error}
+                "delete_error": delete_error, "record_error": record_error}
 
     def _alias_target(self) -> SshTarget:
         """The CLI's target with no pin: the user's alias itself, as before a pin."""

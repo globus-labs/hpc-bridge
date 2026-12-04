@@ -13,13 +13,14 @@ records and a reader never sees half a file.
 """
 from __future__ import annotations
 
+import errno
 import json
 import os
 import re
 import sys
 import tempfile
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
@@ -48,7 +49,8 @@ def _state_dir() -> Path:
 def write_private(path: Path | str, text: str) -> None:
     """Write `text` to `path` atomically, readable by its owner alone: a temp file in the same directory, created 0600
     with O_EXCL (`tempfile.mkstemp`), synced, then renamed over `path` (`os.replace`). A reader sees the old file or the
-    new one, never part of either; a write that fails leaves the old file whole and no temp file behind."""
+    new one, never part of either; a write that fails leaves the old file whole and no temp file behind. On Windows a
+    rename is refused while another process has the target open (a reader, for a moment): it is tried a few times."""
     path = Path(path)
     fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
     try:
@@ -56,7 +58,14 @@ def write_private(path: Path | str, text: str) -> None:
             fh.write(text)
             fh.flush()
             os.fsync(fh.fileno())
-        os.replace(tmp, path)
+        for attempt in range(5):
+            try:
+                os.replace(tmp, path)
+                break
+            except PermissionError:
+                if attempt == 4:
+                    raise
+                time.sleep(0.05)
     except BaseException:
         Path(tmp).unlink(missing_ok=True)
         raise
@@ -86,16 +95,24 @@ def _unlock(fd: int) -> None:
         fcntl.flock(fd, fcntl.LOCK_UN)
 
 
+# A filesystem with no file locks at all says one of these (an NFS mount without a lock service, some FUSE mounts).
+_NO_LOCKS = frozenset({errno.ENOLCK, errno.EOPNOTSUPP, errno.ENOTSUP})
+_UNLOCKED_SAID: set[str] = set()
+
+
 @contextmanager
-def _locked(path: Path) -> Iterator[None]:
+def _locked(path: Path, *, unlocked_ok: bool = False) -> Iterator[None]:
     """An exclusive lock on `path`'s sibling `.lock` file (creating its directory, 0700, when there is none) — never
     blocking: tried without waiting (flock LOCK_NB, or msvcrt's non-blocking lock on Windows) for up to `LOCK_WAIT_S`,
     then OSError, which every caller reads as the record being unusable (fail closed). A lock service that hangs (an NFS
-    home) cannot freeze the caller; an ENOLCK (no locking there at all) fails the same way."""
+    home) cannot freeze the caller. A filesystem with no locks at all (`_NO_LOCKS`) fails the same way, naming it —
+    unless `unlocked_ok`: the caller then goes on without the lock (the write itself is still atomic), said once per
+    directory on stderr."""
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     fd = os.open(path.with_name(f"{path.name}.lock"), os.O_RDWR | os.O_CREAT, 0o600)
     try:
         give_up = time.monotonic() + LOCK_WAIT_S
+        locked = True
         while True:
             try:
                 _try_lock(fd)
@@ -104,10 +121,24 @@ def _locked(path: Path) -> Iterator[None]:
                 if time.monotonic() >= give_up:
                     raise OSError(f"{path.name}'s lock is held by another process") from None
                 time.sleep(0.05)
+            except OSError as exc:
+                if exc.errno not in _NO_LOCKS:
+                    raise
+                if not unlocked_ok:
+                    raise OSError(exc.errno, f"{path.parent} has no file locks ({exc.strerror}), so {path.name} "
+                                             "was not written") from None
+                if str(path.parent) not in _UNLOCKED_SAID:
+                    _UNLOCKED_SAID.add(str(path.parent))
+                    print(f"hpc-bridge: {path.parent} has no file locks ({exc.strerror}): its records are written "
+                          "without one, so two hpc-bridge servers writing there at once can lose an update",
+                          file=sys.stderr)
+                locked = False
+                break
         try:
             yield
         finally:
-            _unlock(fd)
+            if locked:
+                _unlock(fd)
     finally:
         os.close(fd)
 
@@ -124,7 +155,9 @@ class StoreUnreadable(OSError):
 class _JsonStore:
     """A JSON object of records in one file, 0600. A read of a file that cannot be read gets nothing; a change re-reads
     the file under its lock (`_locked`) and writes it whole (`write_private`), so concurrent writers keep each other's
-    records — and a file that cannot be read fails the change (`StoreUnreadable`) instead of being reset."""
+    records — and a file that cannot be read fails the change (`StoreUnreadable`) instead of being reset. An empty file
+    (what an older build's in-place write left on a crash) is an empty store. A caller about to act on a remote host
+    checks first (`check`), so a bad file stops it before it acts, not after."""
 
     def __init__(self, path: Path) -> None:
         self.path = path
@@ -133,7 +166,8 @@ class _JsonStore:
         if not self.path.exists():
             return {}
         try:
-            data = json.loads(self.path.read_text())
+            text = self.path.read_text()
+            data = json.loads(text) if text.strip() else {}
         except (OSError, ValueError) as exc:
             raise StoreUnreadable(self.path, f"{type(exc).__name__}: {exc}") from exc
         if not isinstance(data, dict):
@@ -146,19 +180,33 @@ class _JsonStore:
         except StoreUnreadable:
             return {}
 
-    def _change(self, key: str, value: dict | None) -> None:
-        """Set `key` to `value`, or remove it (None). Raises OSError (StoreUnreadable, a lock not had) when it cannot
-        be written without losing another record."""
-        if value is None and not self.path.exists():
-            return
-        with _locked(self.path):
+    def check(self) -> None:
+        """Raises StoreUnreadable (naming the file) when a write here would fail on what is there."""
+        self._read()
+
+    def _update(self, key: str, change: Callable[[dict | None], dict | None]) -> dict | None:
+        """One read-modify-write of `key` under the lock: `change` gets the record on disk now (None: none) and returns
+        the record to write, or None to leave it. Returns what was written. Raises OSError (StoreUnreadable, a lock not
+        had) when it cannot be written without losing another record."""
+        with _locked(self.path, unlocked_ok=True):
             data = self._read()
-            if value is None:
-                if data.pop(key, None) is None:
-                    return
-            else:
-                data[key] = value
-            write_private(self.path, json.dumps(data, indent=2, sort_keys=True))
+            new = change(data.get(key))
+            if new is not None:
+                data[key] = new
+                write_private(self.path, json.dumps(data, indent=2, sort_keys=True))
+            return new
+
+    def _remove(self, key: str) -> None:
+        """Remove `key`. A file that cannot be read is left alone: no read sees its records anyway."""
+        if not self.path.exists():
+            return
+        with _locked(self.path, unlocked_ok=True):
+            try:
+                data = self._read()
+            except StoreUnreadable:
+                return
+            if data.pop(key, None) is not None:
+                write_private(self.path, json.dumps(data, indent=2, sort_keys=True))
 
 
 @dataclass(frozen=True)
@@ -189,24 +237,33 @@ class LoginNodeStore(_JsonStore):
         super().__init__(Path(path) if path else _state_dir() / "endpoints.json")
 
     def put(self, rec: EndpointRecord) -> None:
-        self._change(_key(rec.alias, rec.name), asdict(rec))
+        self._update(_key(rec.alias, rec.name), lambda _now: asdict(rec))
 
     def get(self, *, alias: str, name: str) -> EndpointRecord | None:
         row = self._load().get(_key(alias, name))
         return EndpointRecord(**row) if row else None
 
     def remove(self, *, alias: str, name: str) -> None:
-        self._change(_key(alias, name), None)
+        self._remove(_key(alias, name))
+
+    def update(self, *, alias: str, name: str,
+               change: Callable[[EndpointRecord | None], EndpointRecord | None]) -> EndpointRecord | None:
+        """Change a record from what is on disk now, in one read-modify-write under the lock — never writing back a
+        copy read earlier over a newer record another server put. `change` returns the record to write, or None to
+        leave it; the record written is returned."""
+        def on_disk(row: dict | None) -> dict | None:
+            new = change(EndpointRecord(**row) if row else None)
+            return asdict(new) if new is not None else None
+
+        row = self._update(_key(alias, name), on_disk)
+        return EndpointRecord(**row) if row else None
 
     def drop_pin(self, *, alias: str, name: str) -> bool:
         """Clear the record's login-node pin (`login_host`), keeping the record: it also says who placed the remote
         token store (`seeded_credentials`, which teardown wipes) and which login node the manager runs on. True when a
         pin was cleared."""
-        rec = self.get(alias=alias, name=name)
-        if rec is None or rec.login_host is None:
-            return False
-        self.put(replace(rec, login_host=None))
-        return True
+        return self.update(alias=alias, name=name, change=lambda rec: (
+            replace(rec, login_host=None) if rec is not None and rec.login_host is not None else None)) is not None
 
     def all(self) -> list[EndpointRecord]:
         return [EndpointRecord(**row) for row in self._load().values()]
@@ -230,10 +287,10 @@ class FacilityStore(_JsonStore):
         return self._load().get(ssh_host)
 
     def put(self, ssh_host: str, details: dict) -> None:
-        self._change(ssh_host, details)
+        self._update(ssh_host, lambda _now: details)
 
     def remove(self, ssh_host: str) -> None:
-        self._change(ssh_host, None)
+        self._remove(ssh_host)
 
 
 _SAFE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")

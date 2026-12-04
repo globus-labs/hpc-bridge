@@ -676,6 +676,9 @@ async def _ensure_up_once(
         switched_from = rt.switched_terms  # the terms that receipt moved from, before a confirmation clears them
 
         def said(notice: str | None) -> str | None:
+            # a block request that could not be recorded for later sessions: said by the first answer after it
+            if unrecorded := earlier.unrecorded_note(rt):
+                notice = unrecorded + (notice or "")
             if receipt and rt.spend_confirmed:  # the confirmation held: what it is for, and the old block's fate
                 return receipt + (notice or "")
             if receipt and rt.rejected is not None and notice:
@@ -2440,6 +2443,8 @@ async def _finish_teardown(app: AppCtx, eid: str, *, fac=None) -> EndpointStatus
                 ssh = (f"; the shared SSH connection to the login node was closed too ({to})"
                        if report.get("ssh_closed") else "")
                 notice = f"endpoint fully torn down ({released}; {deleted}; {creds}{ssh})"
+                if report.get("record_error"):   # the login node's work is done; only the local record is stale
+                    notice += f". But {report['record_error']}"
     async with app.lock:  # clear everything so a stray run_shell can't silently revive a stale endpoint
         # — unless a connect meanwhile bound a NEW endpoint: that state is its, not this teardown's to clear
         ours = app.state.endpoint_id in (eid, None)

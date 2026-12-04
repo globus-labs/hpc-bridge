@@ -653,19 +653,25 @@ def unread_note(app: AppCtx) -> str:
     return notices._earlier_record_unread(view.unread) if view is not None and view.record_unread else ""
 
 
+def unrecorded_note(rt: ShapeRuntime) -> str:
+    """That this block's request could not be recorded for later sessions (`record_request`), said once: by the first
+    answer after it, whichever that is (the confirming one, or an early one such as an expired login's)."""
+    if rt.unrecorded is None:
+        return ""
+    why, rt.unrecorded = rt.unrecorded, None
+    return notices._earlier_unrecorded(why)
+
+
 def receipt(app: AppCtx, rt: ShapeRuntime) -> str:
-    """The answer that newly confirmed a block: that it could not be recorded for later sessions (said once), then the
-    earlier block it reused (said once), or the earlier ones still billing beside it."""
-    lead = ""
-    if rt.unrecorded is not None:
-        lead, rt.unrecorded = notices._earlier_unrecorded(rt.unrecorded), None
+    """The answer that newly confirmed a block: the earlier block it reused (said once), or the earlier ones still
+    billing beside it."""
     if rt.earlier_reused is not None:
         b, rt.earlier_reused = rt.earlier_reused, None
-        return lead + notices._earlier_reused_note(b)
+        return notices._earlier_reused_note(b)
     # (not the block this confirmation landed on — a facility endpoint's same config is that block)
     beside = [b for b in _billing(app) if b.job_ids and rt.block_job not in b.job_ids
               and _second(app, b, rt.user_endpoint_config)]
-    return lead + (notices._earlier_beside_note(beside) if beside else "")
+    return notices._earlier_beside_note(beside) if beside else ""
 
 
 def handoff_note(app: AppCtx) -> str:

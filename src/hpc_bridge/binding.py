@@ -115,8 +115,12 @@ def _slurm_facility(profile, *, alias: str, user: str, auth_method: str = "ssh-k
             cli.rebind(pin, route)
         else:
             # Unusable from here while the alias's own host answers (or sits behind a proxy no probe reaches past): the
-            # pin is forgotten — the record kept, as it also says who placed the remote token store.
-            store.drop_pin(alias=alias, name=profile.endpoint_name)
+            # pin is forgotten — the record kept, as it also says who placed the remote token store. Best-effort, as at
+            # the other drop sites: the CLI is not pinned to it either way.
+            try:
+                store.drop_pin(alias=alias, name=profile.endpoint_name)
+            except OSError:
+                pass
     return SlurmFacility(profile, cli, store=store, alias=alias, auth_method=auth_method)
 
 def _unsupported_entry_reason(entry) -> str | None:
