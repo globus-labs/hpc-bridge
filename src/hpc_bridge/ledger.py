@@ -25,6 +25,8 @@ import os
 import secrets
 import socket
 import sqlite3
+import subprocess
+import sys
 import time
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
@@ -191,28 +193,40 @@ _PROC = Path("/proc")
 
 
 def proc_start(pid: int) -> str | None:
-    """When process `pid` started, or None when it cannot be told (no such process, or not ours to read). Two processes
-    that share a pid over time differ here (`_started_otherwise`).
-    - Linux: /proc/<pid>/stat's starttime, in clock ticks since boot, as `linux:<ticks>`. Nothing moves it: psutil's
-      create_time adds the boot time, which it re-reads on every call, so a step of the wall clock (NTP, a VM resynced
-      after its host slept) moved it, and a live server read as gone (code review 2026-12, round 2).
-    - Elsewhere (macOS, Windows): psutil's create_time, the wall-clock time the process started, fixed then, in whole
-      seconds as `start:<seconds>`."""
+    """When process `pid` started, as the kernel recorded it, or None when it cannot be told (no such process, or not
+    ours to read). Two processes that share a pid over time differ here (`_started_otherwise`). Never a reading that a
+    step of the wall clock (NTP, a VM resynced after its host slept, `date -s`) moves — psutil's create_time is one on
+    Linux (the boot time it adds is re-read on every call) and on macOS (it adds how far kern.boottime moved since it
+    was imported): there a live server read as gone (code review 2026-12, rounds 2 and 3).
+    - Linux: /proc/<pid>/stat's starttime, in clock ticks since boot, as `linux:<ticks>` (read as bytes: the kernel
+      keeps 15 bytes of the process's name, which can end in half a character).
+    - Windows: psutil's create_time — GetProcessTimes' creation time, which psutil does not adjust — in whole seconds,
+      as `start:<seconds>`.
+    - Elsewhere (macOS): `ps -o lstart=` in the C locale and UTC, so every reader renders the same start alike
+      (`psutc:<date>`)."""
     try:
-        stat = (_PROC / str(int(pid)) / "stat").read_text()
-        return "linux:" + stat.rsplit(")", 1)[1].split()[19]
+        stat = (_PROC / str(int(pid)) / "stat").read_bytes()
+        return "linux:" + stat.rsplit(b")", 1)[1].split()[19].decode()
     except (OSError, IndexError, ValueError):
         pass
+    if sys.platform == "win32":
+        try:
+            return f"start:{round(psutil.Process(int(pid)).create_time())}"
+        except (psutil.Error, OSError, ValueError, OverflowError):
+            return None
     try:
-        return f"start:{round(psutil.Process(int(pid)).create_time())}"
-    except (psutil.Error, OSError, ValueError, OverflowError):
+        env = {**os.environ, "LC_ALL": "C", "LANG": "C", "TZ": "UTC0"}
+        out = subprocess.run(["ps", "-o", "lstart=", "-p", str(int(pid))], capture_output=True, text=True, timeout=5,
+                             stdin=subprocess.DEVNULL, env=env).stdout.strip()
+    except (OSError, subprocess.SubprocessError, ValueError):
         return None
+    return ("psutc:" + " ".join(out.split())) if out else None
 
 
 def _started_otherwise(now: str, recorded: str) -> bool:
     """Whether a pid's start read now is another process's than the one recorded: both in one form, and different. A
-    start recorded in another form (an earlier build's `psutc:` ps time) is no evidence: a live pid's lease is never
-    taken on it."""
+    start recorded in another form (an earlier build's local-time `ps:` string) is no evidence: a live pid's lease is
+    never taken on it."""
     return now.split(":", 1)[0] == recorded.split(":", 1)[0] and now != recorded
 
 

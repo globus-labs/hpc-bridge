@@ -238,7 +238,7 @@ def test_liveness_and_start_time_come_from_psutil():
     done.wait()
     assert ledger._pid_alive(os.getpid()) and not ledger._pid_alive(done.pid)
     start = ledger.proc_start(os.getpid())
-    assert start is not None and start.startswith(("linux:", "start:"))
+    assert start is not None and start.startswith(("linux:", "start:", "psutc:"))
     assert start == ledger.proc_start(os.getpid())
     assert ledger.proc_start(done.pid) is None
 
@@ -386,16 +386,34 @@ async def test_an_unreadable_store_stops_the_bring_up_before_it_acts(monkeypatch
     with pytest.raises(StoreUnreadable, match=r"endpoints\.json"):
         await fac.bootstrap(Profile(mode="interactive"))
     assert cli.seeded is None and _kinds(cli) == [], _kinds(cli)
-    with pytest.raises(StoreUnreadable, match=r"endpoints\.json"):      # a repair restarts the manager: the same rule
+    cli.target = SshTarget("login03.anvil.rcac.purdue.edu", "x-u", "/tmp/k")   # pinned: the repair restarts there
+    cli.venv = None
+    with pytest.raises(StoreUnreadable, match=r"endpoints\.json"):      # a restart is recorded: the same rule
         await fac.repair_endpoint_env(Profile(mode="interactive"), "fake-eid")
-    assert _kinds(cli) == [], _kinds(cli)
+    assert _kinds(cli) == [], _kinds(cli)                               # stopped nothing
     assert path.read_text() == '{"x::y": {"endpoint_id": "e"'
+
+
+async def test_a_repair_that_records_nothing_is_not_refused_over_an_unreadable_store(tmp_path):
+    """Review round 3 (4): with no pin the repair rebuilds the venv and writes no record, yet the store check refused
+    it — each refusal using up one of warmth's repair tries. The check guards only a restart, which is recorded."""
+    from hpc_bridge.profile import Profile
+
+    path = tmp_path / "endpoints.json"
+    path.write_text('{"x::y": {"endpoint_id": "e"')          # torn
+    cli = _BootstrapCLI(status="running", remote_db_present=True)       # its target is the alias: no pin
+    cli.venv = "/home/x-u/hpc-bridge/venv"
+    fac = SlurmFacility(_remote_profile(), cli=cli, store=LoginNodeStore(path), alias=ALIAS,
+                        client_factory=_no_endpoints)
+    what, eid = await fac.repair_endpoint_env(Profile(mode="interactive"), "eid-1")
+    assert "not restarted (no pin" in what and eid == "eid-1"
 
 
 async def test_a_teardown_that_did_its_work_never_fails_over_the_local_record(tmp_path):
     """P3: the remote teardown finished (stop, cancel, delete, wipe), then the record's removal raised, so the tool
-    said the teardown failed and the SSH master stayed open. A remove leaves an unreadable file alone; any other
-    failure to update the record is said as that one thing."""
+    said the teardown failed and the SSH master stayed open. Now the record's trouble is said as that one thing.
+    Review round 3 (2): over a record that cannot be read, whether hpc-bridge placed the token store there is not
+    known — it is not wiped (it may be the user's own), and the report says why, instead of "none of ours"."""
     path = tmp_path / "endpoints.json"
     store = LoginNodeStore(path)
     store.put(_rec("eid-1", ALIAS, name="hpc-bridge", login_host="login03", seeded_credentials=True))
@@ -403,7 +421,21 @@ async def test_a_teardown_that_did_its_work_never_fails_over_the_local_record(tm
     cli = _FakeRemoteCLI(status="running")
     fac = SlurmFacility(_remote_profile(), cli=cli, store=store, alias=ALIAS, client_factory=_no_endpoints)
     report = await fac.teardown("eid-1", wipe_credentials=True)
-    assert report["deleted"] and "close" in _kinds(cli) and not report.get("record_error")
+    assert report["deleted"] and "close" in _kinds(cli) and "wipe" not in _kinds(cli)
+    assert report.get("credentials_unknown") is True
+    assert "endpoints.json" in report.get("record_error", "") and "could not be read" in report["record_error"]
+
+    from hpc_bridge import server
+    from tests.fakes import FakeFacility
+    from tests.test_plugin_review_fixes import _ssh_app
+
+    class _Reports(FakeFacility):
+        async def teardown(self, eid, *, wipe_credentials=False):
+            return report
+
+    res = await server._finish_teardown(_ssh_app(_Reports()), "eid-1")
+    assert res.status == "down" and "no token store of ours was removed" not in res.notice
+    assert "is not known" in res.notice and "may be the user's own" in res.notice and "could not be read" in res.notice
 
     store2 = LoginNodeStore(tmp_path / "e2.json")
     store2.put(_rec("eid-1", ALIAS, name="hpc-bridge", login_host="login03"))
@@ -523,3 +555,119 @@ def test_a_replace_refused_for_a_moment_is_tried_again(monkeypatch, tmp_path):
     with pytest.raises(PermissionError):
         write_private(path, "newer")
     assert path.read_text() == "new" and sorted(p.name for p in tmp_path.iterdir()) == ["x.json"]
+
+
+# --- review round 3 ----------------------------------------------------------------------------------------------------
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="ps")
+def test_off_linux_a_start_does_not_move_with_psutils_create_time(monkeypatch, tmp_path):
+    """Review round 3 (blocker): off Linux the start came from psutil's create_time, which on macOS shifts with
+    kern.boottime — moved by any wall-clock step, truncated to whole seconds — so a live holder read as gone. Off Linux
+    (no /proc) the start is the kernel's own, read by `ps -o lstart=` in C/UTC (`psutc:`), which nothing moves."""
+    monkeypatch.setattr(ledger, "_PROC", tmp_path / "no-proc")          # the branch a Mac takes, on any POSIX host
+    holder = subprocess.Popen(["sleep", "60"])                          # the live server that holds the lease
+    try:
+        rec = Owner("mac", holder.pid, ledger.proc_start(holder.pid))
+        assert rec.started is not None and rec.started.startswith("psutc:"), rec.started
+        led = Ledger.open(tmp_path / "s")
+        led.add_batch("batch-0000000000p1", command="echo {x}", rows=[{"x": 1}], task_walltime_s=60, capacity=1,
+                      results_dir="/tmp/x", idempotent=False, endpoint_id="e", uec_hash="u", session_id="default",
+                      owner=rec, now=1_000.0)                           # its heartbeat is stale
+        real = psutil.Process.create_time
+        for step in (0.6, 1.6, -30.0):
+            monkeypatch.setattr(psutil.Process, "create_time", lambda self, s=step: real(self) + s)
+            assert led.holder_alive(rec), f"a {step} s step made a live holder read as gone"
+            assert not led.take_lease("batch-0000000000p1", Owner("mac", 999_999, "psutc:x")).ok
+    finally:
+        holder.kill()
+        holder.wait()
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="psutil's macOS boot-time adjustment")
+def test_on_macos_a_moved_boot_time_never_makes_a_live_session_read_as_earlier(monkeypatch, tmp_path):
+    """Review round 3 probe P1b, on the real macOS path: psutil's create_time adds how far kern.boottime moved since it
+    was imported; a session still running read as an earlier, gone one (named, reused, released here)."""
+    from types import SimpleNamespace
+
+    from psutil import _psosx
+
+    from hpc_bridge import earlier
+
+    other = subprocess.Popen(["sleep", "60"])                           # session A's live server
+    try:
+        app = SimpleNamespace(session_token="session-B", ledger=Ledger.open(tmp_path / "s"))
+        me = earlier._me()
+        r = {"session": "session-A", "owner_machine": earlier._machine_id(), "owner_host": me.host,
+             "owner_ns": earlier._me_ns(), "owner_pid": other.pid, "owner_start": ledger.proc_start(other.pid)}
+        assert earlier._whose(app, r) == "live"
+        real_boot = _psosx.boot_time()
+        for shift in (1.0, 1.6, -1.0):
+            monkeypatch.setattr(_psosx, "boot_time", lambda s=shift: real_boot + s)
+            assert earlier._whose(app, r) == "live", f"a {shift} s boot-time shift made a live session 'earlier'"
+    finally:
+        other.kill()
+        other.wait()
+
+
+def test_a_comm_cut_mid_character_still_reads_the_linux_start(monkeypatch, tmp_path):
+    """Review round 3 (5): the kernel keeps 15 BYTES of a process's name, so one can end in half a UTF-8 character;
+    read as text, /proc/<pid>/stat raised and the start fell through to another form — no evidence of a handed-on pid."""
+    pid = os.getpid()
+    (tmp_path / "proc" / str(pid)).mkdir(parents=True)
+    (tmp_path / "proc" / str(pid) / "stat").write_bytes(
+        f"{pid} (".encode() + ("abcdefghijklmn" + "é").encode()[:15] + b") S " + b"0 " * 18 + b"9999 0 0\n")
+    monkeypatch.setattr(ledger, "_PROC", tmp_path / "proc")
+    assert ledger.proc_start(pid) == "linux:9999"
+    assert not Ledger.open(tmp_path / "s").holder_alive(Owner("h", pid, "linux:4242"))   # the pid was handed on
+
+
+@pytest.mark.skipif(sys.platform == "win32" or os.geteuid() == 0, reason="POSIX permissions, not root")
+async def test_a_store_that_cannot_be_written_stops_the_bring_up_before_it_acts(monkeypatch, tmp_path):
+    """Review round 3 (3): the check read the file only, so a lock file that cannot be opened (left by a sudo run), a
+    read-only state dir or a full disk passed it, and the write failed after the token store was seeded. The check is
+    a real write now: the lock taken, the file written back."""
+    from hpc_bridge.profile import Profile
+
+    made = tmp_path / "trimmed.db"
+    made.write_bytes(b"db")
+    monkeypatch.setattr(remote, "build_minimal_storage_db", lambda **kw: made)
+    locked_out = tmp_path / "a"
+    locked_out.mkdir()
+    (locked_out / "endpoints.json").write_text("{}")
+    (locked_out / "endpoints.json.lock").write_text("")
+    (locked_out / "endpoints.json.lock").chmod(0o000)
+    read_only = tmp_path / "b"
+    read_only.mkdir()
+    LoginNodeStore(read_only / "endpoints.json").put(_rec("old-eid", ALIAS, name="hpc-bridge"))
+    read_only.chmod(0o500)
+    try:
+        for d in (locked_out, read_only):
+            cli = _BootstrapCLI(status=None, remote_db_present=False)
+            fac = SlurmFacility(_remote_profile(), cli=cli, store=LoginNodeStore(d / "endpoints.json"), alias=ALIAS,
+                                client_factory=_no_endpoints)
+            with pytest.raises(PermissionError):
+                await fac.bootstrap(Profile(mode="interactive"))
+            assert cli.seeded is None and _kinds(cli) == [], (d.name, _kinds(cli))
+    finally:
+        read_only.chmod(0o700)
+        (locked_out / "endpoints.json.lock").chmod(0o600)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="flock")
+def test_a_read_on_a_filesystem_with_no_locks_says_so_for_a_read(monkeypatch, tmp_path):
+    """Review round 3 (6): the record of sent checks, read where there are no file locks, said it "was not written"."""
+    import errno
+    import fcntl
+
+    from hpc_bridge import state
+
+    sent = state.SentCheckStore(tmp_path / "sent-checks")
+    assert sent.update("eid", [{"task_id": "t"}], set())               # written while locks work
+
+    def no_locks(fd, op):
+        raise OSError(errno.ENOLCK, os.strerror(errno.ENOLCK))
+
+    monkeypatch.setattr(fcntl, "flock", no_locks)
+    rows, problem = sent.read("eid")
+    assert rows == [] and "no file locks" in problem and "not written" not in problem, problem

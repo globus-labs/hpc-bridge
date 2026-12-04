@@ -89,7 +89,7 @@ def _warn(what: str, exc: BaseException) -> None:
 
 
 def _me() -> Owner:
-    """This process (cached: its start time is read once)."""
+    """This process (cached: its start time is read once — `ps` on macOS)."""
     global _OWNER
     if _OWNER is None or _OWNER.pid != os.getpid():
         _OWNER = Owner.here()
