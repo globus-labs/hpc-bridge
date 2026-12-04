@@ -43,7 +43,9 @@ installed plugin only when that version changes); git tags mark releases.
   a user each bring-up built a whole endpoint venv, then failed to put it in place and left the `.build.<token>` copy in
   `$HOME`; a PBS teardown's block cancel (its `sed '$!ba'`) cancelled nothing; and a bring-your-own probe failed.
   Every script now travels as one line of base64 that bash decodes (`remote_bash`), which every login shell passes on
-  untouched, and the PBS cancel joins `qstat -f`'s wrapped lines in Python.
+  untouched, and the PBS cancel joins `qstat -f`'s wrapped lines in Python. A decode that fails (no `base64` on the
+  login node, or one that refuses `-d`) fails the step with its own words, never reads as success. A site's `ps` or
+  IDS sees each step decode base64 and `eval` it; the vault's facility-remote note says why.
 - **A PBS probe counts every node** (code review 2026-12, #13). It kept the first 4,000 lines of `pbsnodes -a`, about
   130 nodes of a 560-node cluster, so a valid `nodes=200` was refused as more than the queue has. The login node now
   counts the nodes of each shape and sends one row per shape.

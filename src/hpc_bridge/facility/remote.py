@@ -303,9 +303,11 @@ def remote_bash(script: str, *, login: bool = False) -> str:
     """The command that runs bash `script` on the remote host, whatever the user's login shell. sshd hands the command
     to that shell (`$SHELL -c "<command>"`), and tcsh/csh refuse a newline inside single quotes and expand `!` even
     there; so the script travels as one line of base64, which every shell (sh, bash, zsh, tcsh, csh, fish) passes on
-    untouched, and bash decodes it. `login`: a login bash (`bash -l`: the site's profile, its modules and PATH)."""
+    untouched, and bash decodes it. A decode that fails (no `base64`, one that refuses `-d`) fails the command with
+    its own words on stderr, never runs an empty script as a success. `login`: a login bash (`bash -l`: the site's
+    profile, its modules and PATH)."""
     encoded = base64.b64encode(script.encode()).decode("ascii")
-    return f"bash -{'l' if login else ''}c 'eval \"$(printf %s {encoded} | base64 -d)\"'"
+    return f"bash -{'l' if login else ''}c '__hpcb_s=$(printf %s {encoded} | base64 -d) && eval \"$__hpcb_s\"'"
 
 
 async def ssh_exec(

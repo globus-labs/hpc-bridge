@@ -59,8 +59,28 @@ async def test_a_script_reaches_bash_as_written_through_any_login_shell(shell, l
 
 def test_the_command_a_login_shell_sees_is_one_inert_line():
     cmd = remote.remote_bash(_SCRIPT, login=True)
-    assert cmd.startswith("bash -lc 'eval ") and "\n" not in cmd and "!" not in cmd
-    assert remote.remote_bash("true").startswith("bash -c 'eval ")
+    assert cmd.startswith("bash -lc '") and cmd.count("'") == 2 and "\n" not in cmd and "!" not in cmd
+    assert remote.remote_bash("true").startswith("bash -c '")
+
+
+@pytest.mark.parametrize("shell", ["sh", "tcsh", "csh", "bsd-csh"])
+async def test_a_script_that_never_reached_bash_is_a_failure_with_its_cause(shell, tmp_path, monkeypatch):
+    # review round 2: with no `base64` on the login node's PATH, or one that refuses -d, the decode gave nothing and
+    # `eval ""` exited 0: every step read as done, and wipe_storage_db said a token copy it never touched was removed
+    bin_ = tmp_path / "bin"
+    bin_.mkdir()
+    for tool in ("bash", "rm", "uname"):
+        (bin_ / tool).symlink_to(shutil.which(tool))
+    home = _login(tmp_path, monkeypatch, shell, path=str(bin_))
+    store = home / ".globus_compute" / "storage.db"
+    store.parent.mkdir()
+    store.write_text("tokens")
+    assert await RemoteEndpointCLI(SshTarget("login"), "true").wipe_storage_db() is False and store.exists()
+    rc, _out, err = await remote.ssh_exec(SshTarget("login"), "true")
+    assert rc != 0 and "base64" in err, (rc, err)
+    _tool(bin_, "base64", 'echo "base64: invalid option -- d" >&2; exit 64')   # an old BSD one took only -D
+    rc, _out, err = await remote.ssh_exec(SshTarget("login"), "true")
+    assert rc != 0 and "invalid option" in err, (rc, err)
 
 
 EID = "6f1f8a1e-1111-4222-8333-944455556666"
