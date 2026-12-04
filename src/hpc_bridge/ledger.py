@@ -19,6 +19,7 @@ the configs a stop or a reap retired.
 """
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import secrets
@@ -186,30 +187,33 @@ def job_hold(j: dict[str, Any]) -> float:
     return float(j.get("charged") or 0.0) + float(j.get("committed") or 0.0)
 
 
-START_FORM = "start:"
+_PROC = Path("/proc")
 
 
 def proc_start(pid: int) -> str | None:
-    """When process `pid` started — psutil's create_time, in whole seconds since the epoch, as `start:<seconds>` — or
-    None when it cannot be told (no such process, or not ours to read). Two processes that share a pid over time
-    differ here (`_started_otherwise`)."""
+    """When process `pid` started, or None when it cannot be told (no such process, or not ours to read). Two processes
+    that share a pid over time differ here (`_started_otherwise`).
+    - Linux: /proc/<pid>/stat's starttime, in clock ticks since boot, as `linux:<ticks>`. Nothing moves it: psutil's
+      create_time adds the boot time, which it re-reads on every call, so a step of the wall clock (NTP, a VM resynced
+      after its host slept) moved it, and a live server read as gone (code review 2026-12, round 2).
+    - Elsewhere (macOS, Windows): psutil's create_time, the wall-clock time the process started, fixed then, in whole
+      seconds as `start:<seconds>`."""
     try:
-        return f"{START_FORM}{round(psutil.Process(int(pid)).create_time())}"
+        stat = (_PROC / str(int(pid)) / "stat").read_text()
+        return "linux:" + stat.rsplit(")", 1)[1].split()[19]
+    except (OSError, IndexError, ValueError):
+        pass
+    try:
+        return f"start:{round(psutil.Process(int(pid)).create_time())}"
     except (psutil.Error, OSError, ValueError, OverflowError):
         return None
 
 
 def _started_otherwise(now: str, recorded: str) -> bool:
-    """Whether a pid's start read now is another process's than the one recorded: only when both are in this form and
-    more than a second apart. Linux's create_time is the boot time plus the process's start, and the boot time moves
-    with the clock's adjustments, so a second's difference is the same process. A start recorded in another form (an
-    earlier build's `linux:` ticks or `psutc:` ps time) is no evidence: a live pid's lease is never taken on it."""
-    if not (now.startswith(START_FORM) and recorded.startswith(START_FORM)):
-        return False
-    try:
-        return abs(float(now[len(START_FORM):]) - float(recorded[len(START_FORM):])) > 1.0
-    except ValueError:
-        return False
+    """Whether a pid's start read now is another process's than the one recorded: both in one form, and different. A
+    start recorded in another form (an earlier build's `psutc:` ps time) is no evidence: a live pid's lease is never
+    taken on it."""
+    return now.split(":", 1)[0] == recorded.split(":", 1)[0] and now != recorded
 
 
 @dataclass(frozen=True)
@@ -2160,11 +2164,17 @@ class _Tx:
 
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
         if exc_type is not None:
-            self._con.execute("rollback")
+            self._rollback()   # and the error that got here goes on
             return
         try:
             self._con.execute("commit")
         except BaseException:
-            if self._con.in_transaction:
-                self._con.execute("rollback")
+            self._rollback()
             raise
+
+    def _rollback(self) -> None:
+        """Roll back what is still open — after some errors (a full disk, an I/O error) SQLite has rolled back itself —
+        never hiding the error that got here behind the rollback's own."""
+        if self._con.in_transaction:
+            with contextlib.suppress(sqlite3.Error):
+                self._con.execute("rollback")

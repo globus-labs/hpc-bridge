@@ -1693,10 +1693,10 @@ def test_a_reused_pid_does_not_hold_a_dead_servers_lease_forever(tmp_path):
     here = Owner.here()
     dead = subprocess.Popen(["true"])
     dead.wait()
-    an_hour_ago = f"start:{round(time.time() - 3600)}"                 # the dead server's start, in this reader's form
+    form = (here.started or "psutc:").split(":", 1)[0]               # the form this reader compares in
     led.add_batch("batch-0000000000aa", command="echo {x}", rows=[{"x": 1}], task_walltime_s=60, capacity=1,
                   results_dir="/scratch/x", idempotent=False, endpoint_id="e", uec_hash="u", session_id="default",
-                  owner=Owner(here.host, dead.pid, started=an_hour_ago), now=time.time() - 3600)
+                  owner=Owner(here.host, dead.pid, started=f"{form}:an hour ago"), now=time.time() - 3600)
     squatter = subprocess.Popen(["sleep", "30"])                         # started an hour after the last heartbeat
     try:
         led._con.execute("update batch set owner_pid = ?", (squatter.pid,))   # the OS handed the dead pid on
@@ -2018,6 +2018,8 @@ async def test_an_unknown_submit_is_never_presumed_away(monkeypatch):
 def test_a_live_holders_start_time_reads_the_same_whatever_the_readers_tz_or_locale(monkeypatch):
     from hpc_bridge.ledger import proc_start
 
+    if os.path.exists(f"/proc/{os.getpid()}/stat"):
+        pytest.skip("Linux reads /proc, which is environment-independent")
     monkeypatch.setenv("TZ", "UTC")
     a = proc_start(os.getpid())
     monkeypatch.setenv("TZ", "Pacific/Auckland")

@@ -22,6 +22,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+import psutil
 import pytest
 
 import hpc_bridge
@@ -31,6 +32,8 @@ from hpc_bridge.facility.remote import MachineProfile, RemoteEndpointCLI, SlurmF
 from hpc_bridge.ledger import Ledger, Owner
 from hpc_bridge.server import _ensure_endpoint_up
 from hpc_bridge.state import EndpointRecord, FacilityStore, LoginNodeStore
+from tests.test_remote_facility import _BootstrapCLI, _FakeRemoteCLI, _kinds, _no_endpoints
+from tests.test_remote_facility import _profile as _remote_profile
 from tests.test_restart_block_record import _connect, _server, _Slurm
 
 SRC = str(Path(hpc_bridge.__file__).resolve().parents[1])   # the code under test, for a child process
@@ -80,8 +83,8 @@ def test_a_torn_facility_store_fails_the_write_and_is_left_as_it_is(tmp_path):
 
 
 def test_a_corrupt_endpoint_store_is_never_reset_by_a_write(tmp_path):
-    """Slice 1 P5: records `a` and `b` (seeded_credentials) were lost to one put on a corrupt file. A removal is a
-    write too."""
+    """Slice 1 P5: records `a` and `b` (seeded_credentials) were lost to one put on a corrupt file. A removal leaves
+    such a file alone (review round 2: no read sees its records anyway, and a teardown must not fail on it)."""
     store = LoginNodeStore(tmp_path / "endpoints.json")
     store.put(_rec("e0", "c", name="a", seeded_credentials=True))
     store.put(_rec("e1", "c", name="b", seeded_credentials=True))
@@ -89,8 +92,7 @@ def test_a_corrupt_endpoint_store_is_never_reset_by_a_write(tmp_path):
     store.path.write_text(corrupt)
     with pytest.raises(OSError, match=r"endpoints\.json"):
         store.put(_rec("e9", "c", name="z"))
-    with pytest.raises(OSError, match=r"endpoints\.json"):
-        store.remove(alias="c", name="a")
+    store.remove(alias="c", name="a")
     assert store.path.read_text() == corrupt
 
 
@@ -236,21 +238,47 @@ def test_liveness_and_start_time_come_from_psutil():
     done.wait()
     assert ledger._pid_alive(os.getpid()) and not ledger._pid_alive(done.pid)
     start = ledger.proc_start(os.getpid())
-    assert start is not None and start.startswith("start:")
+    assert start is not None and start.startswith(("linux:", "start:"))
+    assert start == ledger.proc_start(os.getpid())
     assert ledger.proc_start(done.pid) is None
 
 
-def test_a_start_read_a_second_apart_is_the_same_process_and_another_form_is_no_evidence(tmp_path):
-    """create_time is compared rounded, within a second (Linux's is the boot time plus the start, and the boot time
-    moves with the clock's adjustments); a start an earlier build recorded (`linux:` ticks, `psutc:` ps time) is no
-    evidence the pid was handed on."""
+def test_a_start_in_another_form_is_no_evidence(tmp_path):
+    """A start in the reader's own form that differs is another process (the pid was handed on); a start an earlier
+    build recorded in another form (`psutc:` ps time) is no evidence."""
     led = Ledger.open(tmp_path / "s")
     led.pid_alive = lambda pid: True
     led.proc_start = lambda pid: "start:1000"
-    assert led.holder_alive(Owner("h", 7, "start:1001"))
+    assert led.holder_alive(Owner("h", 7, "start:1000"))
     assert not led.holder_alive(Owner("h", 7, "start:900"))
     assert led.holder_alive(Owner("h", 7, "linux:12345"))
     assert led.holder_alive(Owner("h", 7, "psutc:Thu Dec  3 10:00:00 2026"))
+
+
+def _fake_proc(root: Path, pid: int, ticks: int) -> Path:
+    """A /proc with `pid`'s stat: its starttime (field 22) is `ticks` clock ticks after boot."""
+    (root / str(pid)).mkdir(parents=True)
+    (root / str(pid) / "stat").write_text(f"{pid} (python3 (x)) S " + "0 " * 18 + f"{ticks} 0 0\n")
+    return root
+
+
+def test_a_clock_step_never_makes_a_live_holder_read_as_gone(monkeypatch, tmp_path):
+    """Review round 2 (blocker): on Linux psutil's create_time is /proc's starttime ticks plus the boot time, which it
+    re-reads on every call, so a wall-clock step (NTP, a VM resynced after its host slept, `date -s`) moved it: 1.6 s
+    made a live server read as gone, and another server took its lease. Linux's start is the ticks themselves."""
+    monkeypatch.setattr(ledger, "_PROC", _fake_proc(tmp_path / "proc", os.getpid(), 4242), raising=False)
+    led = Ledger.open(tmp_path / "s")
+    me = Owner("h", os.getpid(), ledger.proc_start(os.getpid()))
+    led.add_batch("batch-0000000000c1", command="echo {x}", rows=[{"x": 1}], task_walltime_s=60, capacity=1,
+                  results_dir="/tmp/x", idempotent=False, endpoint_id="e", uec_hash="u", session_id="default",
+                  owner=me, now=1_000.0)                       # its heartbeat is stale: its loop is in a long call
+    real = psutil.Process.create_time
+    for step in (1.6, 30.0, -3600.0):                          # what Linux psutil returns once btime moved by `step`
+        monkeypatch.setattr(psutil.Process, "create_time", lambda self, s=step: real(self) + s)
+        assert led.holder_alive(me), f"a {step} s clock step made a live holder read as gone"
+        assert not led.take_lease("batch-0000000000c1", Owner("h", os.getpid() + 100_000, "linux:1")).ok
+    assert led.holder_alive(Owner("h", os.getpid(), "linux:4242"))      # an earlier build's row: still comparable
+    assert not led.holder_alive(Owner("h", os.getpid(), "linux:4000"))  # ...and a handed-on pid still reads as such
 
 
 def test_the_state_dirs_filesystem_is_read_from_psutils_mount_table(monkeypatch, tmp_path):
@@ -304,3 +332,194 @@ async def test_a_block_whose_record_write_failed_is_said_once(monkeypatch):
     assert "database or disk is full" in out.notice
     again = await _ensure_endpoint_up(app)
     assert "could not be recorded" not in (again.notice or "")
+
+
+async def test_a_block_whose_record_failed_is_said_on_the_login_expired_answer_too(monkeypatch):
+    """Review round 2 (7): the confirming call can end on an early answer (the stored Globus login expired at its
+    check): the note is said there, never left for a later confirmation that may not come."""
+    from hpc_bridge.runner import CanaryResult
+
+    dead = CanaryResult(ok=False, error="AuthAPIError: ('POST', 'https://auth.globus.org/v2/oauth2/token', None, 400)",
+                        login_expired=True)
+    app = _server(monkeypatch, _Slurm(), earlier_dead=False, canary=dead)
+
+    def full(*_a, **_kw):
+        raise sqlite3.OperationalError("database or disk is full")
+
+    monkeypatch.setattr(Ledger, "record_block", full)
+    await _connect(app)
+    out = await _ensure_endpoint_up(app, confirm_spend=True)
+    assert "log" in (out.notice or "").lower()                  # the login-expired answer
+    assert "This block could not be recorded for later sessions" in out.notice
+
+
+# --- review round 2: the stores before and after remote side effects -------------------------------------------------
+
+ALIAS = "anvil.rcac.purdue.edu"
+
+
+def test_an_empty_store_file_holds_no_records_and_takes_a_write(tmp_path):
+    """P1: a zero-byte file (what the old in-place write left on a crash or a full disk) is an empty store."""
+    p = tmp_path / "endpoints.json"
+    p.write_text("")
+    store = LoginNodeStore(p)
+    assert store.get(alias="a", name="b") is None
+    store.put(_rec("e", "a", name="b"))
+    assert store.get(alias="a", name="b").endpoint_id == "e"
+
+
+async def test_an_unreadable_store_stops_the_bring_up_before_it_acts(monkeypatch, tmp_path):
+    """P2/P4: the record was read leniently, the token store seeded and the manager started over SSH, and only then did
+    the write fail — so a retry recorded seeded_credentials=False (never wiped) or reused the endpoint with no record.
+    Now a bad file stops the bring-up before anything runs on the login node, naming the file."""
+    from hpc_bridge.profile import Profile
+    from hpc_bridge.state import StoreUnreadable
+
+    path = tmp_path / "endpoints.json"
+    path.write_text('{"x::y": {"endpoint_id": "e"')          # torn
+    cli = _BootstrapCLI(status=None, remote_db_present=False)
+    fac = SlurmFacility(_remote_profile(), cli=cli, store=LoginNodeStore(path), alias=ALIAS,
+                        client_factory=_no_endpoints)
+    made = tmp_path / "trimmed.db"
+    made.write_bytes(b"db")
+    monkeypatch.setattr(remote, "build_minimal_storage_db", lambda **kw: made)
+    with pytest.raises(StoreUnreadable, match=r"endpoints\.json"):
+        await fac.bootstrap(Profile(mode="interactive"))
+    assert cli.seeded is None and _kinds(cli) == [], _kinds(cli)
+    with pytest.raises(StoreUnreadable, match=r"endpoints\.json"):      # a repair restarts the manager: the same rule
+        await fac.repair_endpoint_env(Profile(mode="interactive"), "fake-eid")
+    assert _kinds(cli) == [], _kinds(cli)
+    assert path.read_text() == '{"x::y": {"endpoint_id": "e"'
+
+
+async def test_a_teardown_that_did_its_work_never_fails_over_the_local_record(tmp_path):
+    """P3: the remote teardown finished (stop, cancel, delete, wipe), then the record's removal raised, so the tool
+    said the teardown failed and the SSH master stayed open. A remove leaves an unreadable file alone; any other
+    failure to update the record is said as that one thing."""
+    path = tmp_path / "endpoints.json"
+    store = LoginNodeStore(path)
+    store.put(_rec("eid-1", ALIAS, name="hpc-bridge", login_host="login03", seeded_credentials=True))
+    path.write_text(path.read_text()[:-3])                    # torn later (an old build, a hand edit)
+    cli = _FakeRemoteCLI(status="running")
+    fac = SlurmFacility(_remote_profile(), cli=cli, store=store, alias=ALIAS, client_factory=_no_endpoints)
+    report = await fac.teardown("eid-1", wipe_credentials=True)
+    assert report["deleted"] and "close" in _kinds(cli) and not report.get("record_error")
+
+    store2 = LoginNodeStore(tmp_path / "e2.json")
+    store2.put(_rec("eid-1", ALIAS, name="hpc-bridge", login_host="login03"))
+
+    def held(**_kw):
+        raise OSError("e2.json's lock is held by another process")
+
+    store2.remove = held
+    cli2 = _FakeRemoteCLI(status="running")
+    fac2 = SlurmFacility(_remote_profile(), cli=cli2, store=store2, alias=ALIAS, client_factory=_no_endpoints)
+    report2 = await fac2.teardown("eid-1")
+    assert report2["deleted"] and "close" in _kinds(cli2)
+    assert "lock is held" in report2["record_error"]
+
+
+async def test_an_empty_store_file_still_records_the_pin_at_bring_up(tmp_path):
+    """P4: with an empty file the bring-up started the manager and then failed, and the retry reused it over the web
+    with no record. An empty file is an empty store: the pin and the node are recorded."""
+    from hpc_bridge.profile import Profile
+
+    path = tmp_path / "endpoints.json"
+    path.write_text("")
+    store = LoginNodeStore(path)
+    cli = _BootstrapCLI(status=None, remote_db_present=True)
+    fac = SlurmFacility(_remote_profile(), cli=cli, store=store, alias=ALIAS, client_factory=_no_endpoints)
+    await fac.bootstrap(Profile(mode="interactive"))
+    rec = store.get(alias=ALIAS, name="hpc-bridge")
+    assert rec is not None and rec.login_host == "login03.anvil.rcac.purdue.edu"
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="flock")
+@pytest.mark.parametrize("code", ["ENOLCK", "EOPNOTSUPP"])
+def test_a_filesystem_with_no_locks_still_takes_the_stores_writes(monkeypatch, capsys, tmp_path, code):
+    """Review round 2 (3): a state dir whose filesystem has no lock service failed every write with a bare errno;
+    those writes had worked, unlocked, before. They are written unlocked (still atomic), said once on stderr. The
+    record of sent checks still fails closed there: a lost update could hide a queued check."""
+    import errno
+    import fcntl
+
+    from hpc_bridge import state
+
+    def no_locks(fd, op):
+        raise OSError(getattr(errno, code), os.strerror(getattr(errno, code)))
+
+    monkeypatch.setattr(fcntl, "flock", no_locks)
+    LoginNodeStore(tmp_path / "endpoints.json").put(_rec("e", "h"))
+    FacilityStore(tmp_path / "facilities.json").put("h", {"ssh_host": "h"})
+    assert LoginNodeStore(tmp_path / "endpoints.json").get(alias="h", name="ep") is not None
+    assert FacilityStore(tmp_path / "facilities.json").get("h") == {"ssh_host": "h"}
+    err = capsys.readouterr().err
+    assert err.count("no file locks") == 1 and str(tmp_path) in err and "lose an update" in err
+    assert state.SentCheckStore(tmp_path / "sent-checks").update("eid", [{"task_id": "t"}], set()) is False
+
+
+# --- review round 2: one read-modify-write under the lock --------------------------------------------------------------
+
+
+def test_dropping_a_pin_never_writes_back_an_older_record(monkeypatch, tmp_path):
+    """Review round 2 (5): drop_pin read the record outside the lock and wrote the whole old record back, so a newer
+    record another server put meanwhile (a fresh bootstrap's endpoint id, pin and node) was overwritten."""
+    from hpc_bridge import state
+
+    path = tmp_path / "endpoints.json"
+    a, b = LoginNodeStore(path), LoginNodeStore(path)
+    a.put(_rec("old-eid", "cluster", name="hpc-bridge-cluster", login_host="login01", seeded_credentials=True,
+               login_node="login01"))
+    real, landed = state._locked, []
+
+    def b_lands_first(p, **kw):        # B's put lands between A's decision and A's write
+        if not landed:
+            landed.append(True)
+            b.put(_rec("new-eid", "cluster", name="hpc-bridge-cluster", login_host="login02",
+                       seeded_credentials=True, login_node="login02"))
+        return real(p, **kw)
+
+    monkeypatch.setattr(state, "_locked", b_lands_first)
+    a.drop_pin(alias="cluster", name="hpc-bridge-cluster")
+    rec = LoginNodeStore(path).get(alias="cluster", name="hpc-bridge-cluster")
+    assert rec.endpoint_id == "new-eid" and rec.login_node == "login02", rec
+
+
+# --- review round 2: the ledger's transaction, Windows' replace --------------------------------------------------------
+
+
+def test_a_full_database_says_it_is_full(tmp_path):
+    """Review round 2 (4): on SQLITE_FULL SQLite has already rolled back, so the unconditional ROLLBACK raised "cannot
+    rollback - no transaction is active" and hid the cause; the record of billed blocks then said that."""
+    led = Ledger.open(tmp_path / "s")
+    pages = led._con.execute("pragma page_count").fetchone()[0]
+    led._con.execute(f"pragma max_page_count = {pages}")
+    with pytest.raises(sqlite3.OperationalError, match="full"):
+        led.record_block("e" * 36, "r" * 50_000, facility="f", entry="x" * 50_000, mep=False, scheduler="slurm",
+                         uec_hash="u", partition="p", account="a", walltime_s=60.0, session="s", owner_host="h",
+                         owner_pid=1, owner_start="start:1")
+    assert not led._con.in_transaction
+    led._con.execute(f"pragma max_page_count = {pages + 1000}")
+    led.event(None, "probe", {})                              # the connection goes on
+
+
+def test_a_replace_refused_for_a_moment_is_tried_again(monkeypatch, tmp_path):
+    """Review round 2 (6): on Windows os.replace raises PermissionError while another process has the target open."""
+    from hpc_bridge.state import write_private
+
+    path = tmp_path / "x.json"
+    real, refused = os.replace, []
+
+    def busy(src, dst):
+        if len(refused) < 2:
+            refused.append(dst)
+            raise PermissionError(13, "The process cannot access the file because it is being used by another process")
+        real(src, dst)
+
+    monkeypatch.setattr(os, "replace", busy)
+    write_private(path, "new")
+    assert path.read_text() == "new" and len(refused) == 2
+    monkeypatch.setattr(os, "replace", lambda s, d: (_ for _ in ()).throw(PermissionError(13, "denied")))
+    with pytest.raises(PermissionError):
+        write_private(path, "newer")
+    assert path.read_text() == "new" and sorted(p.name for p in tmp_path.iterdir()) == ["x.json"]
