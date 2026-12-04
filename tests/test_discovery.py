@@ -135,13 +135,13 @@ async def test_discover_runs_login_shell_probe_and_parses(monkeypatch):
     captured = {}
 
     async def fake_ssh_exec(target, cmd, **kw):
-        captured["cmd"] = cmd
+        captured["cmd"], captured["login"] = cmd, kw.get("login")
         return (0, _GLOBUS, "")
 
     monkeypatch.setattr(discovery, "ssh_exec", fake_ssh_exec)
     draft, _notes = await discover_facility_details(SshTarget("globus1", "glabs", "/k"))
     assert draft.interface == "enP7s7"
-    assert captured["cmd"].startswith("bash -lc ")  # raw login-shell SSH, not over the endpoint
+    assert captured["login"] is True  # raw login-shell SSH, not over the endpoint
     assert "HPCB_PROBE_BEGIN" in captured["cmd"]  # the single batched probe script
 
 

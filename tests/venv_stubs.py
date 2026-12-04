@@ -268,3 +268,18 @@ def shells() -> list[str]:
         if (p := shutil.which(s)):
             seen.setdefault(os.path.realpath(p), s)
     return list(seen.values())
+
+
+def sshd(root: Path, shell: str, env: dict) -> Path:
+    """A stub `ssh` that does what sshd does with the remote command (its last argument): the user's login shell runs
+    it, `<shell> -c "<command>"`, with `env` and nothing else, stdin passed on. Returns its directory, for the front of
+    PATH. `shell`: an absolute path."""
+    import shlex
+
+    d = root / "sshd"
+    d.mkdir(exist_ok=True)
+    exports = " ".join(f"{k}={shlex.quote(str(v))}" for k, v in env.items())
+    ssh = d / "ssh"
+    ssh.write_text(f'#!/bin/sh\nfor a; do c=$a; done\nexec env -i {exports} {shlex.quote(shell)} -c "$c"\n')
+    ssh.chmod(0o755)
+    return d

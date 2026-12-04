@@ -362,8 +362,7 @@ _PY_PROBE = (
     "    print('TEXTTABLE_OUTSIDE=1')\n"
     "print(sys.version_info[:2])\n"
 )
-# sent as `exec(<its repr>)`: one line, so the check stays a single line, as it always was
-_PY_CHECK = shlex.quote(f"exec({_PY_PROBE!r})")
+_PY_CHECK = shlex.quote(_PY_PROBE)
 
 
 def check_script(mv: ManagedVenv, path: str | None = None) -> str:

@@ -246,7 +246,7 @@ async def discover_facility_details(target: SshTarget) -> tuple[FacilityDetails,
 
     `notes` names the low-confidence / unresolved fields the agent must confirm with the user
     (`interface` above all). Raises RuntimeError if the probe SSH itself can't reach the host."""
-    rc, out, err = await ssh_exec(target, f"bash -lc {shlex.quote(_probe_script())}")
+    rc, out, err = await ssh_exec(target, _probe_script(), login=True)
     if "HPCB_PROBE_BEGIN" not in out:  # never even ran the script (auth/connect failure)
         if is_interactive_auth_failure(rc, err):  # needs a one-time interactive pre-auth, not broken
             raise NeedsPreauth(target, otp_ok=offers_one_time_code(err))

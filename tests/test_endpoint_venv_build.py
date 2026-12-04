@@ -15,6 +15,7 @@ import errno
 import os
 import re
 import shlex
+import shutil
 import signal
 import subprocess
 import time
@@ -195,7 +196,7 @@ async def test_a_broken_keyed_venv_never_falls_back_to_the_unkeyed_one():
 def test_the_check_reads_versions_through_the_entry_point():
     script = ev.check_script(_mv())
     assert '"$k/bin/globus-compute-endpoint" version' in script
-    assert '"$k/bin/python" -c ' in script and "print(sys.version_info[:2])\\n" in script  # its last line, as before
+    assert '"$k/bin/python" -c ' in script and "print(sys.version_info[:2])\n'" in script  # its last line, as before
     assert "import globus_compute_endpoint" not in script  # fails under -c on a real install
     assert "PYTHONDONTWRITEBYTECODE=1" in script and "timeout 60" in script and "INODE=" in script
     s = ev.parse_check("x\nHPCB_VENV_BEGIN\nEXISTS=1\nPYVENV=1\nENTRY=1\nVERSION_RC=0\n"
@@ -774,6 +775,22 @@ async def test_real_a_first_build(box):
     assert len(venvs) == 1 and "--relocatable" in venvs[0] and ".build." in venvs[0][-1]  # built beside, renamed in
     assert (box["key"] / ".hpcb-arch").read_text().strip() == os.uname().machine
     assert _leftovers(box) == [] and (box["home"] / "keep.txt").read_text() == "not yours"
+
+
+@pytest.mark.parametrize("shell", ["tcsh", "csh", "sh"])
+async def test_real_a_first_build_over_ssh_whatever_the_login_shell(box, shell, monkeypatch):
+    # code review 2026-12 #10: sshd hands every step to the user's login shell; tcsh/csh refused the multi-line claim,
+    # so each bring-up built a whole venv, then failed and left its `.build.<token>` behind
+    from hpc_bridge.facility.remote import RemoteEndpointCLI, SshTarget
+
+    sh = shutil.which(shell)
+    if not sh:
+        pytest.skip(f"{shell} not installed")
+    sshd = vs.sshd(box["tmp"], sh, vs.env(box))
+    monkeypatch.setenv("PATH", f"{sshd}{os.pathsep}{os.environ.get('PATH', '')}")
+    cli = RemoteEndpointCLI(SshTarget("login"), "true")   # its production runner: `ssh_exec`, step by step
+    res = await ev.ensure(cli._venv_run, box["mv"], host="login", gce=PIN, python=PY, sdk=SDK)
+    assert res.built and vs.version_of(box["key"]) == PIN and _leftovers(box) == []
 
 
 async def test_real_a_healthy_venv_costs_nothing(box):
@@ -1452,9 +1469,8 @@ async def test_an_unkeyed_venv_whose_texttable_breaks_list_is_never_changed_and_
         in str(e.value) and str(e.value).endswith("Nothing was started or billed.")
 
 
-def test_the_check_runs_what_list_runs_on_texttable_in_one_line():
+def test_the_check_runs_what_list_runs_on_texttable():
     script = ev.check_script(_mv())
-    assert "\n" not in script  # still one line, as the check always was
     for call in ("tb._compute_cols_width()", "tb._width[2] = max(10, tb._width[2])", "tb.set_max_width(68)"):
         assert call in ev._PY_PROBE
     assert "grep '^TEXTTABLE'" in script

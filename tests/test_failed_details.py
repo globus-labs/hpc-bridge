@@ -516,7 +516,7 @@ async def test_a_poll_of_a_config_that_got_past_start_never_drops_it(monkeypatch
 async def test_the_steps_that_run_env_setup_raise_ConfigStepFailed_unless_ssh_itself_failed(monkeypatch, rc, config_step):
     from hpc_bridge.facility import remote
 
-    async def fake_ssh(target, cmd, *, stdin=None, timeout=None):
+    async def fake_ssh(target, cmd, *, login=False, stdin=None, timeout=None):
         return rc, "", 'Lmod has detected the following error: The following module(s) are unknown: "gcc/10.2.0"'
 
     monkeypatch.setattr(remote, "ssh_exec", fake_ssh)
