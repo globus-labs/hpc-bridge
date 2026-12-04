@@ -120,6 +120,7 @@ class Row:
     pending_tasks: int = 0
     cpus: float | None = None
     nodes: float | None = None   # PBS: Resource_List.nodect
+    started: bool | None = None  # PBS: it has an stime or used walltime (None: the reader cannot say; see `_started`)
 
 
 @dataclass
@@ -354,7 +355,8 @@ def parse_pbs(out: str) -> SchedView:
             exit_code=j.get("Exit_status") if isinstance(j.get("Exit_status"), int) else None,
             reason=("held" if st == "H" else (str(j.get("comment") or "") or None)),
             cpus=float(ncpus) if isinstance(ncpus, int | float) else None,
-            nodes=float(rl["nodect"]) if isinstance(rl.get("nodect"), int | float) else None))
+            nodes=float(rl["nodect"]) if isinstance(rl.get("nodect"), int | float) else None,
+            started=bool(j.get("stime")) or elapsed > 0))
     return v
 
 
@@ -381,6 +383,22 @@ def _phase_state(states: list[str]) -> str:
     if any(s in _FAILED for s in final):
         return next(s for s in final if s in _FAILED)
     return final[-1] if final else "UNKNOWN"
+
+
+# Slurm's ended states a job reaches without ever running (sacct shows no start): cancelled or revoked while pending,
+# or past its --deadline before it began. With no elapsed time they mean it never ran.
+_ENDED_UNSTARTED = frozenset({"CANCELLED", "DEADLINE", "REVOKED"})
+
+
+def _started(r: Row, state: str) -> bool:
+    """Did this row's job (or task) start? Only a job that started bills, and only it pays the queue's minimum charge:
+    no scheduler bills a job that never ran. Any elapsed time says it did; PBS says it by its `stime` (`Row.started`);
+    on Slurm a pending job, or one cancelled before it ran, has none."""
+    if r.elapsed_s > 0:
+        return True
+    if r.started is not None:
+        return r.started
+    return state != "PENDING" and state not in _ENDED_UNSTARTED
 
 
 def job_reading(job: dict[str, Any], view: SchedView) -> Reading:
@@ -424,8 +442,7 @@ def job_reading(job: dict[str, Any], view: SchedView) -> Reading:
             accounted += 1
             counts[state] = counts.get(state, 0) + 1
         states.append(state)
-        started = r.elapsed_s > 0 or state != "PENDING"
-        billed = billed_s(r.elapsed_s, job.get("min_charge_h")) if started and state != "PENDING" else 0.0
+        billed = billed_s(r.elapsed_s, job.get("min_charge_h")) if state != "PENDING" and _started(r, state) else 0.0
         charged += r_rate * billed / 3600
         if state in _ENDED:
             pass

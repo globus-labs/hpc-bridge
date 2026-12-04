@@ -351,7 +351,10 @@ async def test_bound_to_another_facility_the_loop_keeps_its_swarm_and_a_stop_nam
         await _ticks(w.app, 2)
         assert _renews(w) > before                                             # still renewed
         assert any(out.job.native_id in c and "qstat" in c for c in w.login.commands[read:])   # over ITS endpoint
-        ask = await server._stop_endpoint(w.app)
+        from hpc_bridge.agents import Agent
+        from tests.test_swarm_phase2 import ROOT
+
+        ask = await server._stop_endpoint(w.app, agent=Agent(id=COORD, root=ROOT))   # the coordinator's stop
         assert ask.status == "needs_confirmation" and [s.swarm_id for s in ask.swarms] == [sid], ask
     finally:
         await _stop_loop(w.app)

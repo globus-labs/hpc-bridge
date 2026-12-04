@@ -14,7 +14,10 @@ installed plugin only when that version changes); git tags mark releases.
     login channel bound at the time: a coordinator that had switched facility (Aurora to Polaris: the same project and
     queue names) submitted there, and the next look closed the swarm while that job still queued. The terms, the
     `hpc-bridge confirm` text and the sign-in page now name the facility and endpoint, and a collect bound to another
-    is refused (`other_facility`), naming both; nothing is laid down or submitted.
+    is refused (`other_facility`), naming both; nothing is laid down or submitted. The check is made again after the
+    counterpart's install (minutes) and at the qsub itself: a rebind mid-collect sends nothing, undoes the job row
+    and envelope, and leaves the swarm open to collect where it was confirmed. The envelope always names the swarm's
+    own facility and endpoint.
   - One command at a time in a node's session, as in a block's (#18). `run_shell(node=…)` ran a second command
     beside one still running, and the later to end overwrote the other's `cd` and `export`. It is now refused
     (`busy_session`), naming the running command's poll handle; another session on the node still runs at once.
@@ -32,9 +35,13 @@ installed plugin only when that version changes); git tags mark releases.
   - An Academy exchange of the user's own with no auth (`HPC_BRIDGE_EXCHANGE_URL` set, no `HPC_BRIDGE_EXCHANGE_SCOPE`)
     works: it needs no token, and every submit through it was refused `no_exchange`.
   - A stop or teardown asks about, and with `swarms="cancel"` ends, only the swarms on the endpoint it stops and the
-    session's own (whatever facility is bound). A single agent's stop on Anvil asked about another session's swarm on
-    Aurora, and `cancel` ended it. The question names each swarm's facility, and says when one is another hpc-bridge
-    session's, naming its coordinator.
+    caller's own — the swarm's coordinator, or an agent of the same harness conversation — whatever facility is
+    bound; never by which process looks after a swarm (any process's loop takes over a dead owner's). A single agent's
+    stop on Anvil asked about another session's swarm on Aurora, and `cancel` ended it. The question names each
+    swarm's facility, and says when one is another session's, naming its coordinator.
+  - A job that never started bills nothing, in Jobs mode as in a swarm: PBS lists it ended with no `stime` and no
+    used walltime, Slurm with no elapsed time and cancelled (or past its deadline) before it ran. It read the queue's
+    minimum charge (a swarm cancelled while queued on a 2 h-minimum queue read 8 node-hours).
   - The `hpc-bridge confirm` text says the deadline counts from the user's sign-in (it said "from the open").
   - A running swarm's bill no longer freezes. Once Jobs mode's meter had read the swarm's job (`status("job-…")`, or a
     stop with `swarms="keep"`), `status("swm-…")` reported that reading for as long as the job ran: 1 node-hour when 3
@@ -45,11 +52,13 @@ installed plugin only when that version changes); git tags mark releases.
   meters it with Jobs mode's reading (`meter.job_reading`, recorded by `jobs.record_reading`); its own bill arithmetic
   is gone, and `jobs.tick` leaves the row to it (`jobs.NOT_TICKED`), so one rule and one writer set its bill.
   - Jobs mode's PBS reading takes the swarm's never-understate rules: an ended job ran the larger of its used walltime
-    and its stime→obittime (read under `TZ=UTC0`); with no obittime, until the read, never past its walltime. The
-    queue's minimum charge applies as before — so a swarm's job cancelled before it started, on a queue with a
-    minimum charge, now reads that minimum, as a `submit_job` job does (the swarm's own path read 0).
+    and its stime→obittime (read under `TZ=UTC0`); with no obittime, until the read (never below the walltime PBS
+    counted, never past the job's walltime). The queue's minimum charge applies to a job that started.
+  - While the job runs, `status("swm-…")`'s billed node-hours are never below the time it has run: the larger of the
+    meter's last reading (a look behind, and PBS's own count lags) and its nodes × the time since its start (to its
+    walltime, at least the queue's minimum). The first status after a laptop's 5 h sleep read 1 node-hour of 11.
   - An end no listing showed keeps its last reading and holds the rest of its worst case; `status("swm-…")` says "not
-    known yet" (never 0) rather than estimating from its times.
+    known yet", and what is missing (never 0), rather than estimating from its times.
 - A swarm's node reads `lost` after three missed renewals (3 min), as it did after three missed heartbeats: the
   renewal's answer is now the counterpart's only sign of life.
 

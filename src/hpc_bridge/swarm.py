@@ -524,7 +524,7 @@ async def _settle(app: AppCtx, led: Ledger, row: dict[str, Any], *, collect: boo
     got = await swarm_nodes.ensure_job(app, row, deadline)
     swarm_nodes.ensure_loop(app)
     row = led.swarm(sid) or row
-    if got.reason in ("submit_failed", "no_exchange", "envelope_ceiling", "submit_unknown"):
+    if got.reason in ("submit_failed", "no_exchange", "envelope_ceiling", "submit_unknown", "other_facility"):
         app.swarms.pop(sid, None)
         return SwarmResult(phase="refused", reason=got.reason, swarm=_info(row), notice=got.notice)
     if row["state"] != "open":
