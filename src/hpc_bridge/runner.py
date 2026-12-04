@@ -319,11 +319,25 @@ async def wait_result(fut: Any, timeout: float) -> Any:
     running past the wait runs on (a poll handle). Raises what `fut.result()` raises: TimeoutError while it is still
     pending, concurrent.futures.CancelledError when the SDK cancelled it, the task's own failure."""
     if not fut.done():
-        waiter = asyncio.wrap_future(fut)
-        # its outcome is read whenever it lands, so one that comes after this wait gave up is never logged as unread
-        waiter.add_done_callback(lambda w: w.cancelled() or w.exception())
-        await asyncio.wait([waiter], timeout=timeout)   # unlike wait_for, it never cancels what it waits on
+        await asyncio.wait([_waiter(fut)], timeout=timeout)   # unlike wait_for, it never cancels what it waits on
     return fut.result(timeout=0)
+
+
+def _waiter(fut: Any) -> asyncio.Future[Any]:
+    """The ONE asyncio future that mirrors `fut` on this event loop, made at its first wait and kept on it: each wrap
+    adds a callback chain to the SDK future, released only when it resolves, so a new one per poll piled up on a
+    day-long task (review round 2). Its outcome is read whenever it lands, so one that comes after every wait gave up
+    is never logged as unread."""
+    loop = asyncio.get_running_loop()
+    w = getattr(fut, "_hpcb_waiter", None)
+    if w is None or w.get_loop() is not loop:
+        w = asyncio.wrap_future(fut)
+        w.add_done_callback(lambda w: w.cancelled() or w.exception())
+        try:
+            fut._hpcb_waiter = w
+        except AttributeError:   # a future that takes no attribute: a waiter per wait, as before
+            pass
+    return w
 
 
 def _answered(fut) -> bool:
@@ -491,11 +505,13 @@ class GlobusRunner:
         the whole script on every submit (on the event loop, under app.lock), left one function per command in the
         user's account, and a transient failure there shut the Executor down (code review 2026-12). Each task's script
         is its `script` argument: ShellFunction formats only its own "{script}", so the script's braces reach bash as
-        written."""
+        written. The walltime is rounded up to whole seconds: a canary's comes from a deadline's float (connect's
+        reattach), and each distinct float registered a function of its own (review round 2)."""
         from globus_compute_sdk import ShellFunction
 
-        if (fn := self._shell_fns.get(walltime)) is None:
-            fn = self._shell_fns[walltime] = ShellFunction("{script}", walltime=walltime, snippet_lines=SNIPPET_LINES)
+        whole = float(max(1, math.ceil(walltime)))
+        if (fn := self._shell_fns.get(whole)) is None:
+            fn = self._shell_fns[whole] = ShellFunction("{script}", walltime=whole, snippet_lines=SNIPPET_LINES)
         return fn
 
     def submit_function(self, fn: Any, *args: Any) -> Any:

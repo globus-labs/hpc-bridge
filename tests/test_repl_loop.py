@@ -328,6 +328,85 @@ async def test_18_the_session_is_free_again_once_the_call_returns():
     assert second.phase == "running" and len(runners[0].commands) == 2, second
 
 
+async def test_18_hpc_bridges_own_shared_sessions_still_queue_their_reads():
+    """Review round 2 (probe test_p1): the swarm's own login session (`_hpc-bridge-swarm`) is hpc-bridge's, shared on
+    purpose. A second read during the first's sync-wait was refused, and `_user_jobs` read the empty refusal as "the
+    user runs no jobs" — so the envelope's baseline excluded nothing. Only an agent's call is refused."""
+    from hpc_bridge import swarm_nodes
+
+    app, runners = _slow_app(timeout=5.0)
+    first = asyncio.create_task(swarm_nodes._login_run(app, "squeue -h -o '%i|%T' # the loop's read"))
+    while not runners or not runners[0].futures:
+        await asyncio.sleep(0.01)
+    baseline = asyncio.create_task(swarm_nodes._user_jobs(app, "slurm"))
+    for _ in range(100):
+        if len(runners[0].futures) > 1:
+            break
+        await asyncio.sleep(0.01)
+    assert len(runners[0].commands) == 2, "hpc-bridge's own second read was refused, not sent"
+    runners[0].futures[1].set_result(_Res(0, "777\n888\n", ""))
+    runners[0].futures[0].set_result(_Res(0, "", ""))
+    await first
+    assert await baseline == ["777", "888"]
+
+
+@pytest.mark.parametrize("where", ["shared_worker_note", "activation_sh"])
+async def test_18_a_raise_between_the_count_and_the_dispatch_never_wedges_the_session(monkeypatch, where):
+    """Review round 2 (probe test_p2): the session was marked in _ready_session and cleared only in _dispatch_counted's
+    finally, so anything raising in between left it "still waiting for its result" for good, with no task to poll; and
+    the shape's in-flight count leaked."""
+    from hpc_bridge import batch, envs
+    from hpc_bridge.server import _reset_session, _run_shell
+
+    app, _runners = _slow_app(timeout=0.05)
+
+    def boom(*a, **kw):
+        raise RuntimeError("a one-off failure in the window")
+    if where == "shared_worker_note":
+        monkeypatch.setattr(batch, "shared_worker_note", boom)
+    else:
+        monkeypatch.setattr(envs, "for_command", lambda app: envs.ForCommand(act=object()))
+        monkeypatch.setattr(envs, "activation_sh", boom)
+    with pytest.raises(RuntimeError):
+        await _run_shell(app, "true", "default", agent_call=True)
+    monkeypatch.undo()
+    assert _shape_runtime(app, "compute").inflight == 0 and not app.sessions_waiting
+    later = await _run_shell(app, "pwd", "default", agent_call=True)
+    assert later.phase == "running", later
+    reset = await _reset_session(app, "s2", agent_call=True)
+    assert reset.phase in ("running", "complete"), reset
+
+
+async def test_18_a_locked_ledger_in_a_held_submit_never_wedges_the_session(monkeypatch):
+    """Probe test_p2b: the realistic trigger — _run_held writes its hand's ledger row after the count."""
+    import sqlite3
+
+    from hpc_bridge import jobs
+    from hpc_bridge.server import _run_held, _run_shell
+
+    app, _runners = _slow_app(timeout=0.05)
+
+    def locked(app, e, session):
+        raise sqlite3.OperationalError("database is locked")
+    monkeypatch.setattr(jobs, "open_hand", locked)
+    with pytest.raises(sqlite3.OperationalError):
+        await _run_held(app, "sbatch job.sh", "default", "compute", {"id": "env-x"})
+    monkeypatch.undo()
+    later = await _run_shell(app, "pwd", "default", agent_call=True)
+    assert later.phase == "running" and "still waiting for its result" not in (later.notice or ""), later
+
+
+async def test_18_one_session_on_two_shapes_still_runs_one_command_at_a_time():
+    """Probe test_p3: a session's files (<scratch_root>/sessions/<id>) are the same for every shape, so the login and
+    compute shapes' commands on session "default" raced on one .cwd/.env."""
+    from hpc_bridge.server import _run_shell
+
+    app, _runners = _slow_app(timeout=0.3)
+    a, b = await asyncio.gather(_run_shell(app, "cd /a && make", "default", shape="login", agent_call=True),
+                                _run_shell(app, "cd /b && make", "default", shape="compute", agent_call=True))
+    assert sorted([a.phase, b.phase]) == ["failed", "running"], (a, b)
+
+
 # ---- the shell function is registered once per runner; the script is its argument ------------------------------------
 
 
@@ -378,6 +457,21 @@ async def test_the_shell_function_is_registered_once_and_each_script_goes_as_its
         ex.shutdown(wait=False, cancel_futures=True)
 
 
+async def test_a_canary_near_a_deadline_reuses_its_shell_function():
+    """Review round 2: the shell functions were cached by a float walltime, and connect's reattach canary waits
+    `min(_REATTACH_CANARY_S, left)`, so each one near its deadline registered a function of its own."""
+    from hpc_bridge.runner import GlobusRunner
+
+    ex, client, _sent = _counting_executor()
+    runner = GlobusRunner("eid", executor_factory=lambda: ex, walltime=60.0)
+    try:
+        for timeout in (7.3, 7.31, 7.9):
+            await runner.canary(timeout=timeout)
+        assert client.register_function.call_count == 1, client.register_function.call_args_list
+    finally:
+        ex.shutdown(wait=False, cancel_futures=True)
+
+
 # ---- waits on an SDK future hold no thread (asyncio.wrap_future) -------------------------------------------------------
 
 
@@ -422,6 +516,24 @@ async def test_a_future_the_sdk_cancels_mid_poll_is_answered_not_raised():
     fut.cancel()
     out = await asyncio.wait_for(poll, 3)
     assert out.phase == "failed" and "cancelled" in (out.notice or ""), out
+
+
+async def test_polls_of_a_long_task_leave_no_pile_of_callbacks_on_its_future():
+    """Review round 2 (probe test_probe_e_wait.py::test_w2): each timed-out wait chained a new asyncio future onto the
+    SDK future (about 1.4 KB each, released only when it resolves): an agent polling a day-long task every few
+    seconds piled them up. One waiter per SDK future, reused; the SDK future is never cancelled."""
+    import concurrent.futures
+
+    from hpc_bridge.runner import wait_result
+
+    f: concurrent.futures.Future = concurrent.futures.Future()
+    for _ in range(200):
+        with pytest.raises(TimeoutError):
+            await wait_result(f, 0.0001)
+    assert len(f._done_callbacks) <= 2, len(f._done_callbacks)
+    assert not f.cancelled()
+    f.set_result("done")
+    assert await wait_result(f, 1) == "done"
 
 
 async def test_a_clock_a_test_freezes_by_hand_never_freezes_the_event_loops(monkeypatch):

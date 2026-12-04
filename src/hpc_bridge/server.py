@@ -2630,16 +2630,21 @@ async def login_shell(command: str, ctx: Context) -> LoginShellResult:
 
 
 async def _ready_session(
-    app: AppCtx, shape: str, session_id: str, agent: Agent = IMPLICIT
+    app: AppCtx, shape: str, session_id: str, agent: Agent = IMPLICIT, *, agent_call: bool = False
 ) -> tuple[GlobusRunner, Session, ShapeRuntime, session_shell.Guard | None] | ShellOutcome:
     """The shared preamble of run_shell and reset_session: reject an unsupported shape, validate the
     session id, provision + bind the runner atomically under app.lock, and refuse to dispatch when
     the block is cold, the spend is unconfirmed, or a live task owns the session. Returns the runner,
     session and shape state — with the dispatch counted in `rt.inflight` under the lock, which the caller
-    MUST undo when its sync-wait ends — and the dispatch's wrong-block guard (the block job it must run in, read in
-    the same locked step, and a fresh nonce; None: unguarded), or the outcome to hand back. With no facility bound it
-    refuses first: the implicit local default must never be provisioned in place of the facility the agent forgot to
-    connect."""
+    MUST undo when its sync-wait ends (`_dispatch_counted`, or `_uncount` if something raises before it) — and the
+    dispatch's wrong-block guard (the block job it must run in, read in the same locked step, and a fresh nonce; None:
+    unguarded), or the outcome to hand back. With no facility bound it refuses first: the implicit local default must
+    never be provisioned in place of the facility the agent forgot to connect.
+
+    `agent_call`: the agent's own command. Its session is marked as waiting (`AppCtx.sessions_waiting`, by session id:
+    a session's files are the same for every shape) and a second agent command there meanwhile is refused (code review
+    2026-12, #18). hpc-bridge's own calls share their sessions on purpose (the internal one, a swarm's): read-only,
+    they never change its cwd or env, and they queue as before — refused, a read would come back empty, read as data."""
     if _no_facility_bound(app):
         return _no_facility_outcome(app)
     if reject := _shape_reject(app, shape):
@@ -2656,14 +2661,11 @@ async def _ready_session(
         runner = rt.runner
         if not_warm is None:
             busy = _busy_session(app, shape, session_id)
-            # hpc-bridge's own scheduler commands share the internal session on purpose: read-only, they never change
-            # its cwd or env, and a stop's release must not wait on a probe's
-            agents = session_id != _INTERNAL_SESSION
-            if busy is None and agents and (shape, session_id) in app.sessions_waiting:
+            if busy is None and agent_call and session_id in app.sessions_waiting:
                 return _busy_session_outcome(None, shape, session_id)   # its command is still in its sync-wait
             if busy is None:
-                if agents:
-                    app.sessions_waiting.add((shape, session_id))   # handed back by _dispatch_counted, as the count
+                if agent_call:
+                    app.sessions_waiting.add(session_id)   # handed back with the count
                 rt.inflight += 1  # the worker is about to be busy with this: a canary meanwhile is not a reap probe
                 # The confirmed block's job: the command runs only there. Within CANARY_TTL_S no check ran first, so
                 # this guard is what keeps it off a replacement the user never confirmed (session_shell).
@@ -2855,7 +2857,17 @@ async def _dispatch_counted(
         if counted is not None:  # an exception escaped before the count was handed back
             counted.inflight -= 1
         # the session is free for its next command: this one has returned, or is a poll handle that holds it now
-        app.sessions_waiting.discard((shape, session_id))
+        if agent_call:
+            app.sessions_waiting.discard(session_id)
+
+
+def _uncount(app: AppCtx, rt: ShapeRuntime, session_id: str, *, agent_call: bool) -> None:
+    """Hand back what `_ready_session` counted for a dispatch that never reached `_dispatch_counted`: something between
+    them raised (a ledger write, an env's activation). Left, the session read as still waiting for good, with no task
+    to poll, and the shape's in-flight count leaked (review round 2)."""
+    rt.inflight -= 1
+    if agent_call:
+        app.sessions_waiting.discard(session_id)
 
 
 async def _run_shell(
@@ -2883,18 +2895,22 @@ async def _run_shell(
     use = envs.for_command(app) if agent_call else envs.ForCommand()
     if use.building or use.failed is not None:
         return _env_outcome(app, shape, use)
-    ready = await _ready_session(app, shape, session_id, agent)
+    ready = await _ready_session(app, shape, session_id, agent, agent_call=agent_call)
     if isinstance(ready, ShellOutcome):
         return ready
     runner, session, rt, guard = ready
-    # an agent's command also leaves its rc and output tail in the session dir (poll_task by Globus task id outlives
-    # the service's 30-minute window and a restart that lost the handle: batch phase 1)
-    key = secrets.token_hex(8) if agent_call else None
-    nonce = secrets.token_hex(8)
-    env_sh = envs.activation_sh(use.act, nonce) if use.act is not None else None
-    shared = batch.shared_worker_note(app, rt) if agent_call and shape == DEFAULT_SHAPE else None
-    # a billed shape's ceiling kills the command (runner._under_ceiling): the session dir says by when it is over
-    kill_after = runner.walltime if getattr(runner, "kills_at_ceiling", False) else None
+    try:
+        # an agent's command also leaves its rc and output tail in the session dir (poll_task by Globus task id
+        # outlives the service's 30-minute window and a restart that lost the handle: batch phase 1)
+        key = secrets.token_hex(8) if agent_call else None
+        nonce = secrets.token_hex(8)
+        env_sh = envs.activation_sh(use.act, nonce) if use.act is not None else None
+        shared = batch.shared_worker_note(app, rt) if agent_call and shape == DEFAULT_SHAPE else None
+        # a billed shape's ceiling kills the command (runner._under_ceiling): the session dir says by when it is over
+        kill_after = runner.walltime if getattr(runner, "kills_at_ceiling", False) else None
+    except BaseException:
+        _uncount(app, rt, session_id, agent_call=agent_call)
+        raise
     out = await _dispatch_counted(app, rt, runner, shape, session_id, command,
                                   lambda: session_shell.wrap(command, session, guard=guard, result_key=key,
                                                              env_sh=env_sh, kill_after_s=kill_after),
@@ -2934,14 +2950,18 @@ async def _run_held(app: AppCtx, command: str, session_id: str, shape: str, enve
     await between (`jobs.open_hand`). Whatever the outcome, the jobs that appeared are adopted after the fact
     (`jobs.finish_hand`) — or, for a command still running, by the next call once it ends; never cancelled by
     hpc-bridge on its own. With nothing submitted, #176's advisory is kept."""
-    ready = await _ready_session(app, shape, session_id, agent)
+    ready = await _ready_session(app, shape, session_id, agent, agent_call=True)
     if isinstance(ready, ShellOutcome):
         return ready
     runner, session, rt, guard = ready
-    hand = jobmode.open_hand(app, envelope, session)   # sync: nothing awaits between the count and the submit
-    key = secrets.token_hex(8)
-    held = jobmode.hand_command(app, hand, command)
-    kill_after = runner.walltime if getattr(runner, "kills_at_ceiling", False) else None
+    try:
+        hand = jobmode.open_hand(app, envelope, session)   # sync: nothing awaits between the count and the submit
+        key = secrets.token_hex(8)
+        held = jobmode.hand_command(app, hand, command)
+        kill_after = runner.walltime if getattr(runner, "kills_at_ceiling", False) else None
+    except BaseException:
+        _uncount(app, rt, session_id, agent_call=True)
+        raise
     out = await _dispatch_counted(app, rt, runner, shape, session_id, command,
                                   lambda: session_shell.wrap(held, session, guard=guard, result_key=key,
                                                              kill_after_s=kill_after),
@@ -2959,7 +2979,7 @@ async def _reset_session(
 ) -> ShellOutcome:
     if agent_call and session_id.startswith(_RESERVED_SESSION_PREFIX):
         return _reserved_session_outcome(session_id)
-    ready = await _ready_session(app, shape, session_id, agent)
+    ready = await _ready_session(app, shape, session_id, agent, agent_call=agent_call)
     if isinstance(ready, ShellOutcome):
         return ready
     runner, session, rt, guard = ready
