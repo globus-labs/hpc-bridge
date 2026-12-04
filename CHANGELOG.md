@@ -5,6 +5,12 @@ installed plugin only when that version changes); git tags mark releases.
 
 ## Unreleased
 
+### Fixed
+- **Swarms: the 2026-12 code review's slice 7** (vault `Planned/Agent swarms.md`, `Modules/swarm_nodes.md`).
+  - No ledger means no swarm. On a state dir the ledger cannot live on (a network filesystem), a single agent's
+    `stop_endpoint`, `teardown_endpoint` and billed `ensure_endpoint_up` raised from the look for swarms; they now
+    answer as the rest of hpc-bridge does there. A single agent's look never creates the ledger either.
+
 ## 0.1.28 — 2026-12-04 — agent swarms on one shared job (live on Aurora); campaign pools (fake clusters only); the code review's fixes: spend never understated, state that survives, tcsh and csh logins (live on Anvil), one command per session, a lint for batch templates
 
 ### Added

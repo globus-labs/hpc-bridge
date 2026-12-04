@@ -1801,8 +1801,10 @@ async def _drained_nodes(app: AppCtx, row: dict[str, Any], now: float) -> None:
 async def reconcile(app: AppCtx) -> None:
     """When the loop starts (any swarm call, a bind): every swarm on any facility whose owner is gone is taken over —
     one past its deadline drained from then (D15: its job ends by the drain's steps), a live one's counterparts asked
-    at once (bounded) and adopted."""
-    led = _led(app)
+    at once (bounded) and adopted. No ledger: nothing to take over."""
+    led = batch.ledger_if_any(app)
+    if led is None:
+        return
     now = _now()
     me = batch.owner_of(app)
     for row in led.swarms(states=("open", "closing")):
@@ -1883,8 +1885,8 @@ def _swept(led: Ledger, now: float) -> list[dict[str, Any]]:
 
 def _sweeping(app: AppCtx) -> bool:
     """The loop goes on for the sweeper, or for a closed swarm's own login session still to reset."""
-    led, now = _led(app), _now()
-    return bool(_swept(led, now) or _resets(led, now))
+    led, now = batch.ledger_if_any(app), _now()
+    return led is not None and bool(_swept(led, now) or _resets(led, now))
 
 
 def _claim_job(led: Ledger, r: dict[str, Any]) -> str | None:
@@ -2014,5 +2016,7 @@ def ensure_loop(app: AppCtx) -> None:
 # ---- the stop's question ---------------------------------------------------------------------------------------------
 
 def live(app: AppCtx) -> list[dict[str, Any]]:
-    """The swarms whose job can still bill, on ANY facility (a stop names them whatever is bound now)."""
-    return [r for r in _led(app).swarms(states=("open", "closing")) if r.get("job_id")]
+    """The swarms whose job can still bill, on ANY facility. No ledger (none yet, or one that cannot live on this
+    state dir) means none: a single agent's stop never fails on a look for swarms."""
+    led = batch.ledger_if_any(app)
+    return [] if led is None else [r for r in led.swarms(states=("open", "closing")) if r.get("job_id")]

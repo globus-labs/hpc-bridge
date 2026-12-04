@@ -1472,6 +1472,22 @@ def ledger_of(app: AppCtx) -> Ledger:
     return led
 
 
+def ledger_if_any(app: AppCtx) -> Ledger | None:
+    """The ledger, only to LOOK in it (is a swarm open?): the app's own, else the state dir's when it exists. None when
+    there is none (it is never created just to look) or it cannot be used here (a network filesystem: `Ledger.open`
+    refuses it) — then nothing can have been recorded in it."""
+    if app.ledger is not None:
+        return app.ledger
+    from .state import _state_dir
+
+    if not (_state_dir() / "ledger.sqlite3").exists():
+        return None
+    try:
+        return ledger_of(app)
+    except LedgerError:
+        return None
+
+
 def owner_of(app: AppCtx) -> Owner:
     if app.batch_owner is None:
         app.batch_owner = Owner.here()

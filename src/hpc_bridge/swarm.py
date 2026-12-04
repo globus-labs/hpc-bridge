@@ -338,10 +338,13 @@ def worker_refusal(app: AppCtx, agent: Agent) -> str | None:
 
 
 def _open_rows(app: AppCtx) -> list[dict[str, Any]]:
-    """The ledger's open swarms, on any facility, before their time is up (any process's)."""
+    """The ledger's open swarms, on any facility, before their time is up (any process's). No ledger (none yet, or
+    one that cannot live on this state dir) means no swarm."""
     from . import swarm_nodes
 
-    led, now = batch.ledger_of(app), time.time()
+    led, now = batch.ledger_if_any(app), time.time()
+    if led is None:
+        return []
     out = []
     for r in led.swarms(states=("open",)):
         dl = swarm_nodes.deadline_of(led, r)
