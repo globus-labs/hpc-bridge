@@ -35,6 +35,7 @@ installed plugin only when that version changes); git tags mark releases.
     session's own (whatever facility is bound). A single agent's stop on Anvil asked about another session's swarm on
     Aurora, and `cancel` ended it. The question names each swarm's facility, and says when one is another hpc-bridge
     session's, naming its coordinator.
+  - The `hpc-bridge confirm` text says the deadline counts from the user's sign-in (it said "from the open").
   - A running swarm's bill no longer freezes. Once Jobs mode's meter had read the swarm's job (`status("job-…")`, or a
     stop with `swarms="keep"`), `status("swm-…")` reported that reading for as long as the job ran: 1 node-hour when 3
     had billed.
@@ -45,7 +46,8 @@ installed plugin only when that version changes); git tags mark releases.
   is gone, and `jobs.tick` leaves the row to it (`jobs.NOT_TICKED`), so one rule and one writer set its bill.
   - Jobs mode's PBS reading takes the swarm's never-understate rules: an ended job ran the larger of its used walltime
     and its stime→obittime (read under `TZ=UTC0`); with no obittime, until the read, never past its walltime. The
-    queue's minimum charge applies as before.
+    queue's minimum charge applies as before — so a swarm's job cancelled before it started, on a queue with a
+    minimum charge, now reads that minimum, as a `submit_job` job does (the swarm's own path read 0).
   - An end no listing showed keeps its last reading and holds the rest of its worst case; `status("swm-…")` says "not
     known yet" (never 0) rather than estimating from its times.
 - A swarm's node reads `lost` after three missed renewals (3 min), as it did after three missed heartbeats: the

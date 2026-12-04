@@ -108,8 +108,8 @@ def _terms_text(sid: str, row: dict[str, Any], terms: dict[str, Any]) -> str:
         f"  agents: {terms['agents']}, {terms['nodes_per_agent']} node(s) each (one job they share); "
         f"{terms['hours_per_agent']:g} node-hours per agent",
         f"  worst case: {terms['worst_case']:g} {terms['unit']} ({terms['basis']}); cap {terms['cap']:g}",
-        f"  deadline: {terms['deadline_hours']:g} h from the open; dead-man time {terms.get('dead_man_minutes', 60)} "
-        "min (with no word from hpc-bridge that long, the job ends itself)",
+        f"  deadline: {terms['deadline_hours']:g} h from your sign-in; dead-man time "
+        f"{terms.get('dead_man_minutes', 60)} min (with no word from hpc-bridge that long, the job ends itself)",
         f"  {terms['binds']}",
         "  the sign-in also lets this swarm's nodes reach the Academy exchange (its token kept until the swarm ends)",
         f"  terms digest: {row['digest'][:12]}…",
