@@ -57,6 +57,11 @@ installed plugin only when that version changes); git tags mark releases.
   takeover. Gone: one Academy agent (and listener) per swarm in the process that submitted it, the counterpart's
   outbox, and its stalls pushing to a dead process's mailbox. A counterpart still accepts the `--mailbox` an earlier
   build's job.sh passes.
+- **The exchange-token fallback, and dead code.** A swarm's exchange token is the one the user's `hpc-bridge confirm`
+  sign-in gives (or none, for an exchange of the user's own with no scope set). The fallback — hpc-bridge's own login
+  consented to the exchange by hand (`token()`, `token_expiry`, `_exchange_auth`, `ExchangeUnavailable`) — is gone,
+  with `HPC_BRIDGE_EXCHANGE_RESOURCE_SERVER` (the scope URL names its resource server). Also gone: `SignedIn.claims`
+  (always empty), the unused `DEAD_MAN_MIN`/`DEAD_MAN_MAX` and `ORPHAN`, and an `except` that could never run.
 
 ## 0.1.28 — 2026-12-04 — agent swarms on one shared job (live on Aurora); campaign pools (fake clusters only); the code review's fixes: spend never understated, state that survives, tcsh and csh logins (live on Anvil), one command per session, a lint for batch templates
 

@@ -229,12 +229,12 @@ async def test_an_exchange_of_the_users_own_with_no_auth_needs_no_token(tmp_path
     monkeypatch.setenv("HPC_BRIDGE_EXCHANGE_URL", "http://exchange.lab.invalid:8700")
     monkeypatch.delenv("HPC_BRIDGE_EXCHANGE_SCOPE", raising=False)
     assert exchange.exchange_scope() is None                                # "no auth", by the module's own words
-    tok, why, reason = await swarm_nodes._token_for(Ledger.open(), exchange.AcademyExchange.connect(),
-                                                    "swm-000000000000", time.time() + 3600)
+    tok, why, reason = swarm_nodes._token_for(Ledger.open(), exchange.AcademyExchange.connect(),
+                                              "swm-000000000000", time.time() + 3600)
     assert (tok, why, reason) == (None, None, None)                         # no token needed: nothing refused
     g = _fake_globus(monkeypatch)
+    g.exchange_tokens = False                                               # no scope asked: the sign-in gives none
     w = pbs_world(tmp_path)
-    monkeypatch.setattr(w.app.exchange, "token", lambda: None)             # as the real one answers with no auth
     out = await _open(w, g)
     assert out.phase == "open" and out.job is not None, out
     assert not (counterpart_dir(w) / "credential").exists()                 # nothing to write

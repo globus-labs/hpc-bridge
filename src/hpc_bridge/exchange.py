@@ -12,10 +12,10 @@ exchange (`HPC_BRIDGE_EXCHANGE_URL`, else Academy's). Its token is a swarm's: th
 asks for the exchange's scope too (`exchange_scope()`: academy-py's own `AcademyExchangeScopes` for the hosted
 exchange), and the token it gives is kept with the confirmation for the swarm's life; the submit hands it to the
 counterparts and to this client (`adopt_token`). It lives 48 h, a swarm at most 47 (swarm.MAX_DEADLINE_H): nothing
-rotates. `token()` is the fallback — hpc-bridge's own login, consented to the scope once by hand. Whether the hosted
-exchange accepts a token issued to hpc-bridge's client (the Compute SDK's) is a live check; its server code checks only
-the token's audience. The pilot checks it live; tests/test_exchange_cut.py runs it against Academy's own exchange
-server on 127.0.0.1 (a listen stream cut mid-body: `counterpart.guard_listen`, academy#421's stopgap).
+rotates. An exchange of the user's own with no scope set needs no token. Whether the hosted exchange accepts a token
+issued to hpc-bridge's client (the Compute SDK's) is a live check; its server code checks only the token's audience.
+The pilot checks it live; tests/test_exchange_cut.py runs it against Academy's own exchange server on 127.0.0.1 (a
+listen stream cut mid-body: `counterpart.guard_listen`, academy#421's stopgap).
 """
 from __future__ import annotations
 
@@ -29,20 +29,15 @@ from .context import AppCtx
 DEFAULT_URL = "https://exchange.academy-agents.org/v1"
 
 
-class ExchangeUnavailable(RuntimeError):
-    """No exchange can be reached from here (no token for the exchange's scope)."""
-
-
 def exchange_scope() -> tuple[str, str] | None:
     """(the resource server, the scope) a token for the exchange is asked for: `HPC_BRIDGE_EXCHANGE_SCOPE` (an
-    exchange of the user's own; its resource server from `HPC_BRIDGE_EXCHANGE_RESOURCE_SERVER` or the scope's URL),
-    else the hosted exchange's, from academy-py itself (`academy.exchange.cloud.scopes.AcademyExchangeScopes`:
+    exchange of the user's own; its resource server is the scope URL's client id), else the hosted exchange's, from
+    academy-py itself (`academy.exchange.cloud.scopes.AcademyExchangeScopes`:
     https://auth.globus.org/scopes/<its client id>/academy_exchange). None: an exchange of the user's own with no
     scope set (no auth)."""
     scope = os.environ.get("HPC_BRIDGE_EXCHANGE_SCOPE", "").strip()
     if scope:
-        rs = os.environ.get("HPC_BRIDGE_EXCHANGE_RESOURCE_SERVER", "").strip() or scope.rstrip("/").split("/")[-2]
-        return rs, scope
+        return scope.rstrip("/").split("/")[-2], scope
     if os.environ.get("HPC_BRIDGE_EXCHANGE_URL", "").strip() not in ("", DEFAULT_URL):
         return None
     from academy.exchange.cloud.scopes import AcademyExchangeScopes
@@ -53,8 +48,8 @@ def exchange_scope() -> tuple[str, str] | None:
 class Exchange(Protocol):
     url: str
 
-    def token(self) -> Any:
-        """The bearer token the counterparts' credential file holds (or an awaitable of it); None: no auth."""
+    def adopt_token(self, tok: str, expires_at: float | None = None) -> None:
+        """This client's calls use `tok` from now on (a swarm's, from the user's confirmation)."""
         ...
 
     async def call(self, counterpart: str, action: str, args: dict[str, Any], *, timeout: float) -> dict[str, Any]:
@@ -97,21 +92,6 @@ class AcademyExchange:   # pragma: no cover - the live client: exercised by the 
     def adopt_token(self, tok: str, expires_at: float | None = None) -> None:
         """This client's calls use `tok` from now on (a swarm's, from the user's confirmation)."""
         self._token, self._expires_at = tok, expires_at
-
-    def token(self) -> str | None:
-        """The fallback: a token minted now (48 h from here) from hpc-bridge's own login, when it was consented to the
-        exchange's scope by hand (the runbook's consent_exchange.py); None when it holds none. This client's own calls
-        switch to it too (`_user`)."""
-        try:
-            self._token, self._expires_at = _exchange_auth(fresh=True)
-        except ExchangeUnavailable:
-            return None
-        return self._token
-
-    def token_expiry(self) -> float | None:
-        """When the token `token()` last minted expires (epoch seconds; None: not known). The submit refuses a swarm
-        whose deadline it would not reach."""
-        return self._expires_at
 
     def _headers(self) -> dict[str, str]:
         return {"Authorization": f"Bearer {self._token}"} if self._token else {}
@@ -172,26 +152,3 @@ async def _close_client(client: Any) -> None:
     session = getattr(getattr(client, "_transport", None), "_session", None)
     if session is not None and not session.closed:
         await session.close()
-
-
-def _exchange_auth(fresh: bool = False) -> tuple[str | None, float | None]:   # pragma: no cover - a Globus sign-in
-    """(a token for the exchange's scope from hpc-bridge's own Globus login, when it expires); `fresh`: minted now (a
-    refresh), so it lives its full 48 h. (None, None) for an exchange of the user's own with no scope set (no auth).
-    ExchangeUnavailable when the login holds none (it was never consented to the scope)."""
-    got = exchange_scope()
-    if got is None:
-        return None, None
-    rs, scope = got
-    try:
-        from .login import _default_app_factory
-
-        app = _default_app_factory(None)
-        app.add_scope_requirements({rs: [scope]})
-        authorizer = app.get_authorizer(rs)
-        if fresh and hasattr(authorizer, "handle_missing_authorization"):
-            authorizer.handle_missing_authorization()   # a refresh: a new access token, its 48 h from now
-        tok = str(authorizer.get_authorization_header()).removeprefix("Bearer ").strip() or None
-        exp = getattr(authorizer, "expires_at", None)   # a renewing authorizer's, in epoch seconds
-        return tok, (float(exp) if exp is not None else None)
-    except Exception as exc:
-        raise ExchangeUnavailable(f"no token for the exchange: {type(exc).__name__}: {exc}"[:300]) from exc

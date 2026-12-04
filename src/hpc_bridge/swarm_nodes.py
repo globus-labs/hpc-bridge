@@ -37,7 +37,7 @@ from typing import Any, Literal, NamedTuple
 from . import batch, jobs, meter, scheduler_ops, session_shell
 from .agents import Agent
 from .context import AppCtx
-from .exchange import ExchangeUnavailable, exchange_of, exchange_scope
+from .exchange import exchange_of, exchange_scope
 from .ledger import SWARM_MAX_HOURS, EnvelopeCeiling, EnvelopeError, Ledger
 from .models import (
     BatchStatus,
@@ -64,7 +64,6 @@ GONE_POLL_S = 2.0                 # …this often
 NODE_WAIT_S = 20.0                # a node command's sync-wait, well below a harness's 180 s per call
 SILENT_S = 3 * RENEW_S            # 3 missed renewals: a counterpart silent this long is `lost` (never `down`)
 STALE_S = 3 * RENEW_S             # an owner whose heartbeat is this old, and whose process is gone, is taken over
-DEAD_MAN_MIN, DEAD_MAN_MAX = 15, 24 * 60   # D19: the dead-man time, in minutes
 COUNTERPART_DIR = ".hpc-bridge/counterpart"   # in the facility home
 ACADEMY = "academy-py==1.0.0"
 HANDLE = re.compile(r"^hnd-[0-9a-f]{12}$")
@@ -229,29 +228,22 @@ def _elsewhere(app: AppCtx, eid: str) -> Any:
     return run
 
 
-async def _token_for(led: Ledger, ex: Any, sid: str, deadline_at: float
-                     ) -> tuple[str | None, str | None, str | None]:
-    """(the exchange token for the counterparts, None, None), or (None, why, reason). The swarm's own first — the one
-    the user's confirmation sign-in gave (48 h from it), which hpc-bridge's own client adopts too — else the fallback,
-    hpc-bridge's login consented to the exchange by hand (the exchange's `token()`, minted now). An exchange of the
+def _token_for(led: Ledger, ex: Any, sid: str, deadline_at: float) -> tuple[str | None, str | None, str | None]:
+    """(the exchange token for the counterparts, None, None), or (None, why, reason). The swarm's own: the one the
+    user's confirmation sign-in gave (48 h from it), which hpc-bridge's own client adopts too. An exchange of the
     user's own with no auth (no scope set: `exchange_scope()` None) needs none: (None, None, None). Refused when there
     is none (`no_exchange`), or when it would expire before the swarm's deadline (`submit_failed`): the nodes would
     lose the exchange mid-swarm, so nothing is submitted."""
     got = led.swarm_exchange_token(sid)
     if got is None and exchange_scope() is None:
         return None, None, None
-    if got is not None:
-        tok, exp = got
-        if (adopt := getattr(ex, "adopt_token", None)) is not None:
-            adopt(tok, exp)
-    else:
-        tok = await _maybe(ex.token())
-        expiry = getattr(ex, "token_expiry", None)
-        exp = await _maybe(expiry()) if callable(expiry) else None
-    if not tok:
+    if got is None or not got[0]:
         return None, ("there is no token for the exchange the swarm's nodes are reached through: the user's "
                       "`hpc-bridge confirm` sign-in gives it (if the exchange's scope was consented there); ask for "
                       "the swarm again"), "no_exchange"
+    tok, exp = got
+    if (adopt := getattr(ex, "adopt_token", None)) is not None:
+        adopt(tok, exp)
     if exp is not None and float(exp) < deadline_at:
         return None, (f"the exchange token expires at {_when(float(exp))}, before the swarm's deadline "
                       f"{_when(deadline_at)}: its nodes would lose the exchange. Ask for the swarm again (a fresh "
@@ -654,12 +646,8 @@ async def _submit(app: AppCtx, led: Ledger, row: dict[str, Any], deadline_at: fl
     t = _terms(row)
     sched = t.scheduler
     job_id, env_id = ids.job, ids.env
-    try:
-        ex = exchange_of(app)
-    except ExchangeUnavailable as exc:
-        _fail_submit(led, sid, None, None, str(exc))
-        return SubmitResult(None, "no_exchange", f"Nothing was submitted: {exc}. The swarm is closed.")
-    tok, why, reason = await _token_for(led, ex, sid, deadline_at)
+    ex = exchange_of(app)
+    tok, why, reason = _token_for(led, ex, sid, deadline_at)
     if why is not None:
         _fail_submit(led, sid, None, None, why)
         return SubmitResult(None, reason or "submit_failed", f"Nothing was submitted: {why}. The swarm is closed.")
@@ -1816,7 +1804,6 @@ async def reconcile(app: AppCtx) -> None:
 
 # ---- the sweeper: the backstop ---------------------------------------------------------------------------------------
 
-ORPHAN = re.compile(r"^hpcb-(swm-[0-9a-f]{12})$")   # a swarm's job's name: exactly hpcb-<its id>
 _LIVE_STATES = {"Q", "R", "H", "W", "T", "S", "B", "PENDING", "RUNNING", "SUSPENDED", "CONFIGURING", "REQUEUED"}
 
 

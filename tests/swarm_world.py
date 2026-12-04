@@ -199,11 +199,11 @@ def _stubs(root: Path) -> Path:
 # ---- the exchange --------------------------------------------------------------------------------------------------
 
 class FakeExchange:
-    """The Academy exchange, as the core uses it (hpc_bridge.exchange.Exchange): `url`; `token()` (the bearer token
-    the counterparts' 0600 file holds; a new one after `rotate()`); `call(counterpart, action, args, timeout=…)`
-    (bounded: a counterpart in `dead`, or none, answers nothing — the call waits out `timeout` and raises TimeoutError;
-    one in `lose_answer` runs the call, then the same). `calls` records every call. A server holds a `view()` of it,
-    as a process holds its own exchange client."""
+    """The Academy exchange, as the core uses it (hpc_bridge.exchange.Exchange): `url`; `adopt_token(tok, …)` (the
+    swarm's token, from the user's sign-in, recorded in `adopted`: the counterparts' 0600 file holds the same);
+    `call(counterpart, action, args, timeout=…)` (bounded: a counterpart in `dead`, or none, answers nothing — the call
+    waits out `timeout` and raises TimeoutError; one in `lose_answer` runs the call, then the same). `calls` records
+    every call. A server holds a `view()` of it, as a process holds its own exchange client."""
 
     url = "https://exchange.example.invalid/v1"
 
@@ -216,25 +216,10 @@ class FakeExchange:
         self.heals_on_reconnect = False
         self.reconnects = 0
         self.calls: list[tuple[str, str, dict]] = []
-        self._token = "xtok-0001-not-a-real-token"
-        self.n_tokens = 1
-        self.expires_in = 48 * 3600.0    # a token's life from when it is minted (a test may shorten it)
         self.adopted: list[str] = []    # the tokens hpc-bridge's own client was told to use (adopt_token)
         self.started: list[list[str]] = []
         self._sched: Any = None
         self._reaped: set[str] = set()
-
-    def token(self) -> str:
-        return self._token
-
-    def token_expiry(self) -> float:
-        """When the token `token()` last gave expires (the world's clock)."""
-        return self.clock.t + self.expires_in
-
-    def rotate(self) -> str:
-        self.n_tokens += 1
-        self._token = f"xtok-{self.n_tokens:04d}-not-a-real-token"
-        return self._token
 
     async def call(self, counterpart: str, action: str, args: dict, *, timeout: float = 10.0) -> dict:
         self.calls.append((counterpart, action, dict(args)))
@@ -339,12 +324,6 @@ class _ProcessClient:
     def __init__(self, hub: FakeExchange) -> None:
         self.hub = hub
         self.url = hub.url
-
-    def token(self) -> str:
-        return self.hub.token()
-
-    def token_expiry(self) -> float:
-        return self.hub.token_expiry()
 
     def adopt_token(self, tok: str, expires_at: float | None = None) -> None:
         self.hub.adopt_token(tok, expires_at)

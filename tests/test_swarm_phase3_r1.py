@@ -160,7 +160,8 @@ async def test_the_token_writer_runs_on_an_endpoint_where_hpc_bridge_is_not_inst
     assert runner.submit_function(fn, *args) == "future"   # a second swarm in this process: registered once, sent twice
     [(source, name)] = ex.registered                  # as the real runner sends it: its source, by name
     assert ex.submitted == [("fn-1", tuple(args), None)] * 2
-    assert w.exchange.token() not in source           # the secret is an argument, never in the registered function
+    tok = w.exchange.adopted[-1]                      # the swarm's exchange token, from the user's sign-in
+    assert tok not in source                          # the secret is an argument, never in the registered function
     s = ComputeSerializer()                            # the SDK's register_source_code packs it so: header, name, source
     payload = f"{PureSourceTextInspect.identifier}{name}{PureSourceTextInspect._separator}{source}"
     task = json.dumps({"fn": payload, "args": s.serialize(args)})
@@ -171,8 +172,8 @@ async def test_the_token_writer_runs_on_an_endpoint_where_hpc_bridge_is_not_inst
                        text=True, env={"HOME": str(home), "PATH": "/usr/bin:/bin"}, timeout=120)
     assert p.returncode == 0, p.stderr[-800:]
     cred = home / ".hpc-bridge" / "counterpart" / "credential"
-    assert cred.read_text().strip() == w.exchange.token() and cred.stat().st_mode & 0o777 == 0o600
-    assert w.exchange.token() not in p.stdout                                  # it answers where, never the text
+    assert cred.read_text().strip() == tok and cred.stat().st_mode & 0o777 == 0o600
+    assert tok not in p.stdout                                                 # it answers where, never the text
 
 
 async def test_any_failure_while_submitting_closes_the_swarm_and_frees_the_coordinator(tmp_path, monkeypatch):

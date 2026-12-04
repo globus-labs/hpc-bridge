@@ -440,7 +440,8 @@ class _Real:
                   "last_authentication": int(time.time())}
         tok = f"idt-{uuid.uuid4().hex}"
         self.signed[tok] = claims
-        return SignedIn(id_token=tok, claims=claims)
+        return SignedIn(id_token=tok, exchange_token=f"xch-{uuid.uuid4().hex}",   # the exchange's scope too
+                        exchange_expires_at=int(time.time()) + 172800)
 
     def user_confirm(self, sid):
         from hpc_bridge import confirm

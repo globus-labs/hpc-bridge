@@ -803,7 +803,7 @@ async def test_no_secret_is_in_any_shell_text_the_job_script_or_the_config(tmp_p
     g = _fake_globus(monkeypatch)
     w = pbs_world(tmp_path)
     await _open(w, g)
-    tok = w.exchange.token()
+    tok = w.exchange.adopted[-1]                                              # the swarm's, from the user's sign-in
     assert not any(tok in c for c in w.login.commands)                       # never a shell's text (ps on the login)
     assert tok not in Path(swarm_job(w)["script_path"]).read_text()
     cfg = counterpart_dir(w) / "counterpart.json"

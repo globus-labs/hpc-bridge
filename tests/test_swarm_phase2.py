@@ -34,7 +34,7 @@ The surface these tests are written against (the stage-A checkpoint fixes it):
   identity, from its token storage) and `verify_id_token(token) -> dict` (Globus's signature; raises otherwise).
 - `hpc_bridge.confirm`: the console command `hpc-bridge confirm <swm-id>` (server.main dispatches it). `confirm(swarm_id,
   *, sign_in=None, ask=None, state_dir=None) -> ConfirmResult(ok, reason, swarm_id, digest, text)`: shows the terms,
-  asks, then a fresh Globus sign-in (`sign_in(*, nonce, identity, message) -> SignedIn(id_token, claims)`; prompt=login)
+  asks, then a fresh Globus sign-in (`sign_in(*, nonce, identity, message) -> SignedIn(id_token, …)`; prompt=login)
   whose `sub` is the identity the swarm was asked under, whose `iat` is after the request, whose `nonce` is
   confirm_nonce(swarm_id, digest); then writes a `swarm_confirm` row while the digest is still the one shown. reason:
   stale_sign_in | other_identity | other_terms | terms_changed | not_requested | declined | unknown_swarm.
@@ -163,7 +163,10 @@ class _Globus:
     def __init__(self):
         self.signed: dict[str, dict] = {}
         self.sign_ins: list[dict] = []
-        self.exchange_tokens = False   # True: the sign-in also gives a token for the exchange's scope (stage B r3)
+        # the sign-in also gives a token for the exchange's scope (stage B r3), living `exchange_life` s: the only
+        # token a swarm's nodes get (the code review's slice 7 dropped the login-consented fallback)
+        self.exchange_tokens = True
+        self.exchange_life = 172800.0
 
     def mint(self, claims: dict) -> str:
         tok = f"idt-{uuid.uuid4().hex}"
@@ -189,9 +192,9 @@ class _Globus:
             if last_authentication is not None:
                 claims["last_authentication"] = issued if last_authentication == "iat" else int(last_authentication)
             if self.exchange_tokens:
-                return SignedIn(id_token=self.mint(claims), claims=claims, exchange_token=f"xch-{uuid.uuid4().hex}",
-                                exchange_expires_at=issued + 172800)
-            return SignedIn(id_token=self.mint(claims), claims=claims)
+                return SignedIn(id_token=self.mint(claims), exchange_token=f"xch-{uuid.uuid4().hex}",
+                                exchange_expires_at=issued + self.exchange_life)
+            return SignedIn(id_token=self.mint(claims))
 
         return sign
 

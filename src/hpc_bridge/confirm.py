@@ -40,11 +40,10 @@ SCOPES = "openid profile"
 
 @dataclass
 class SignedIn:
-    """What a sign-in returns: the id_token Globus issued (checked by `swarm.verify_id_token`), the claims as the
-    sign-in read them (informational), and the exchange's token the same sign-in gave (and when it expires), if any."""
+    """What a sign-in returns: the id_token Globus issued (checked by `swarm.verify_id_token`), and the exchange's
+    token the same sign-in gave (and when it expires), if any."""
 
     id_token: str
-    claims: dict[str, Any]
     exchange_token: str | None = None
     exchange_expires_at: float | None = None
 
@@ -88,7 +87,7 @@ def sign_in(*, nonce: str, identity: str | None, message: str) -> SignedIn:
     code = input("Paste the code Globus shows after you sign in: ").strip()
     tokens = client.oauth2_exchange_code_for_tokens(code)
     x = (getattr(tokens, "by_resource_server", None) or {}).get(xscope[0]) if xscope else None
-    return SignedIn(id_token=str(tokens["id_token"]), claims={},
+    return SignedIn(id_token=str(tokens["id_token"]),
                     exchange_token=str(x["access_token"]) if x and x.get("access_token") else None,
                     exchange_expires_at=float(x["expires_at_seconds"]) if x and x.get("expires_at_seconds") else None)
 

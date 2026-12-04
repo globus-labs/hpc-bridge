@@ -129,7 +129,7 @@ async def test_no_spend_call_waits_on_a_swarms_owed_end(tmp_path, monkeypatch):
 async def test_a_token_that_would_not_outlive_the_swarm_is_refused_at_its_submit(tmp_path, monkeypatch):
     g = _fake_globus(monkeypatch)
     w = pbs_world(tmp_path)
-    w.exchange.expires_in = 3600.0                                             # the token hpc-bridge got lives 1 h
+    g.exchange_life = 3600.0                                                   # the sign-in's exchange token: 1 h
     sid = (await _ask(w)).swarm.swarm_id                                       # a 2 h swarm
     assert _user_confirms(g, sid).ok
     out = await _as(w.app, COORD, "open_swarm", swarm_id=sid)
@@ -164,11 +164,9 @@ async def test_a_new_tokens_client_closes_the_old_ones_listener(monkeypatch):
     client_mod.HttpExchangeFactory = Factory
     client_mod.HttpExchangeTransport = type("HttpExchangeTransport", (), {"listen": None})   # what guard_listen wraps
     monkeypatch.setitem(sys.modules, "academy.exchange.cloud.client", client_mod)
-    minted = iter([("tok-2", time.time() + 48 * 3600)])
-    monkeypatch.setattr(exchange, "_exchange_auth", lambda fresh=False: next(minted), raising=False)
     ex = exchange.AcademyExchange("https://exchange.example.invalid/v1", "tok-1")
     first = await ex._user()
-    assert ex.token() == "tok-2"
+    ex.adopt_token("tok-2", time.time() + 48 * 3600)                           # another swarm's token
     second = await ex._user()
     assert second is not first and first.closed and not second.closed
 
