@@ -132,6 +132,20 @@ installed plugin only when that version changes); git tags mark releases.
   On Linux the cleanup found it by the row's token (a TERM-ignoring one 5 s late). On macOS/BSD nothing did, and the
   400 MB child slept on after the row reported `why: memory`. The set is now listed first, and a watcher that has
   decided to kill ignores the wrapper's TERM until it is done (vault `Modules/batch.md`).
+<!-- PR D -->
+- **The batch template's check is a lint, and says so** (code review 2026-12, #15; the user's decision, 2026-12-03).
+  The ~500-line reading of bash's grammar promised that a row's value never runs as code, and the review ran one as
+  code in six forms it allowed: `perl -ne {x}`, `perl -le {x}`, `python3 -Ic {x}`, `python3 -Sc {x}`,
+  `a=( [{x}]=1 )` and `declare -i n; n={x}`. A short lint (`batch._lint`) replaces it, and all six are refused.
+  `{name}` still becomes `"$HPCB_F_name"`, one word of data where it is a bare word of an ordinary command. The lint
+  refuses a placeholder inside quotes or a here-document, in arithmetic, `[[ ]]`, `${…}`, an array subscript or
+  assignment, or backticks; as a shell's `-c` code or an interpreter's code flag, combined ones included (`python3
+  -Ic`, `perl -ne`); in a command that evaluates its arguments (`eval`, `source`, `trap`, `let`, `read`, `declare`…);
+  and in an assignment when the template declares an integer variable. It no longer refuses a value piped or
+  here-stringed into a shell or interpreter (`echo {x} | sh`), one in a wrapper's option slot (`env {x}`, `printf {x}`),
+  `ssh`/`watch` arguments, `awk`/`sed` programs, `test -v`, or `$HPCB_F_x` written into code by hand. As with
+  `run_shell`, the template is the agent's own code: the module doc and vault now say plainly that the lint catches
+  obvious mistakes and is not a security boundary. A row value starting with `-` is still named in run_batch's notice.
 
 ### Testing
 - **Six timing-sensitive tests no longer depend on the machine's speed** (load-flaky on CI's py3.14 jobs, 2026-11-11).

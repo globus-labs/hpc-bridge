@@ -1784,22 +1784,20 @@ _REFUSED_TEMPLATES = [
     'echo a >/dev/null #ok\nbash -c "echo {x}"',
     "eval {x}", "eval echo {x}", "if true; then eval echo {x}; fi",
     "bash -c {x}", "sh -lc {x}", "env bash -c {x}", "timeout 5 sh -c -x {x}", "sudo -u u bash -c pre{x}",
-    "python3 -c {x}", "perl -e {x}", "node -e {x}", "ssh host echo {x}", "watch echo {x}",
+    "python3 -c {x}", "perl -e {x}", "node -e {x}",
     "[[ {x} -eq 1 ]]", "(( {x} > 1 ))", "y=$(( {x} + 1 ))", "for ((i=0; i<{x}; i++)); do :; done", "y=$[{x}+1]",
-    "a[{x}]=1", "echo ${arr[{x}]}", "echo ${v:{x}}", "read {x}", "printf -v {x} %s 1", "declare {x}=1",
-    "trap {x} EXIT", "echo `echo {x}`", "test -v {x}", "[ {x} -eq 1 ]", "let n={x}",
-    "awk {x} file", "sed {x} f", "sed -e {x} f",
-    'echo "$(sh -c "echo {x}")"', 'echo "$(case a in a) sh -c "{x}";; esac)"',
-    'bash -c "echo $HPCB_F_x"', 'python3 <<EOF\nprint("$HPCB_F_x")\nEOF', "echo 'unclosed {x}",
+    "a[{x}]=1", "echo ${arr[{x}]}", "echo ${v:{x}}", "read {x}", "declare {x}=1",
+    "trap {x} EXIT", "echo `echo {x}`", "let n={x}", ". /dev/stdin <<< {x}", "source /dev/stdin <<< {x}",
+    "bash &>/dev/null -c {x}",
+    'echo "$(sh -c "echo {x}")"', 'echo "$(case a in a) sh -c "{x}";; esac)"', "echo 'unclosed {x}",
 ]
 
 
 @pytest.mark.parametrize("template", _REFUSED_TEMPLATES)
 def test_a_placeholder_the_outer_shell_could_read_as_code_is_refused(template):
-    """1 (security). Refused wherever this reader cannot vouch that `{x}` is a bare word of a command the outer shell runs
-    as data: quotes and here-documents (also when a `#` bash reads otherwise hides them), arithmetic, `[[ ]]`, `${…}`,
-    subscripts, backticks, a shell's `-c`, an interpreter's code flag, awk/sed's program, ssh/watch, eval-like
-    commands — and a row's variable written straight into such a string."""
+    """1 (security), now the lint's (code review 2026-12, PR D): refused inside quotes and here-documents (also when a
+    `#` bash reads otherwise hides them), arithmetic, `[[ ]]`, `${…}`, subscripts, backticks, as a shell's `-c` or an
+    interpreter's code, and in a command that evaluates its arguments (eval, source, read, declare, trap, let…)."""
     from hpc_bridge import batch
 
     with pytest.raises(batch.BatchRefusal):
@@ -2165,30 +2163,9 @@ async def test_a_switched_left_block_of_unknown_job_is_still_named_in_blocks_lef
 
 
 # ---- review round 3 (afd3981) ---------------------------------------------------------------------------------------
-# Each of these failed on afd3981 (red log: scratchpad bp1/red_batch_r3.txt): the coordinator's probes, adapted.
-
-_STDIN_REFUSED = [
-    "echo {x} | sh", "echo {x} | bash", "echo {x} | python3", "echo {x} | xargs -0 sh -c", "echo {x} | xargs -0 bash",
-    "echo {x} | xargs mytool", "echo {x} | parallel", ". /dev/stdin <<< {x}", "source /dev/stdin <<< {x}",
-    "sh <<< {x}", "python3 - <<< {x}", "{ echo {x}; } | sh", "(echo {x}) | bash",
-    "for v in {x}; do echo $v; done | sh", "echo $(echo {x}) | sh", "sh <(echo {x})", "echo {x} > >(sh)",
-    "echo {x} | env sh", "echo {x} | timeout 5 python3", "echo {x} | perl", "echo {x} | node", "echo {x} | dc",
-    "echo {x} | at now", "echo {x} | ssh host", "echo {x} | awk -f -", "echo {x} | sed -f /dev/stdin f",
-    "echo {x} | python3 -W ignore", "echo {x} |& bash", "echo {x} 2>&1 | sh", "echo {x} | bash -s",
-    "bash &>/dev/null -c {x}",
-]
-
-
-@pytest.mark.parametrize("template", _STDIN_REFUSED)
-def test_a_value_fed_to_a_program_that_reads_code_from_stdin_is_refused(template):
-    """Round 3 (1). A placeholder in a pipeline stage, a here-string or a process substitution that feeds a program
-    reading CODE from its standard input — a shell or interpreter with no script file, `xargs` running one (or a command
-    this reader cannot vouch for), `parallel`, `source /dev/stdin`, `dc`/`at`/`ssh`… — is refused, with advice."""
-    from hpc_bridge import batch
-
-    with pytest.raises(batch.BatchRefusal) as e:
-        batch.validate(template, [{"x": "1"}], 10)
-    assert "file" in str(e.value) or "process substitution" in str(e.value) or "-c" in str(e.value), str(e.value)
+# Each of these failed on afd3981 (red log: scratchpad bp1/red_batch_r3.txt): the coordinator's probes, adapted. Since
+# the lint (code review 2026-12, PR D) a value piped into a program that reads code from stdin, and a value in a
+# wrapper's option slot, are no longer refused: the template is the agent's own code (the module doc says so).
 
 
 @pytest.mark.parametrize("template", [
@@ -2201,39 +2178,6 @@ def test_a_value_fed_only_to_data_readers_is_allowed(template):
     from hpc_bridge import batch
 
     batch.validate(template, [{"x": "1"}], 10)
-
-
-@pytest.mark.parametrize("template", ["env {x}", "env -i {x}", "env A=1 {x}", "sudo {x}", "timeout 5 {x}",
-                                      "nice -n 5 {x}", "xargs {x}", "exec {x}", "command {x}", "printf {x}",
-                                      "printf {x} >/dev/null", "stdbuf -o0 {x}"])
-def test_a_value_in_a_wrappers_option_or_command_slot_is_refused(template):
-    """Round 3 (2). `env {x}` with `-S touch …` ran the command: a placeholder where a wrapper (env, sudo, timeout,
-    xargs…) reads its options and the command it runs is refused, as is printf's format (`-v` assigns)."""
-    from hpc_bridge import batch
-
-    with pytest.raises(batch.BatchRefusal):
-        batch.validate(template, [{"x": "1"}], 10)
-
-
-@pytest.mark.skipif(_BASH is None, reason="needs bash")
-def test_the_coordinators_probes_run_nothing(tmp_path):
-    """Round 3: the probes that ran the value — piped into sh / bash / python3 / xargs sh -c, and `env -S` — are
-    refused; every allowed one keeps it data."""
-    from hpc_bridge.batch import BatchRefusal, substitute
-
-    pwn = tmp_path / "PWNED"
-    cases = [("env {x}", f"-S touch {pwn}"), ("echo {x} | bash", f"touch {pwn}"),
-             ("echo {x} | python3", f"import os; os.system('touch {pwn}')"), ("echo {x} | xargs -0 sh -c", f"touch {pwn}"),
-             ("echo {x} | sh", f"$(touch {pwn})"), ("printf {x} >/dev/null", f"-va[$(touch {pwn})]"),
-             ("find . -maxdepth 0 {x}", "-fprint")]
-    for tpl, val in cases:
-        try:
-            s = substitute(tpl, {"x": val}, 0, {"x", "index"})
-        except BatchRefusal:
-            continue
-        subprocess.run([_BASH, "-c", s], env=dict(os.environ, HPCB_F_x=val), capture_output=True, cwd=tmp_path,
-                       timeout=30)
-        assert not pwn.exists(), (tpl, val)
 
 
 async def test_run_batch_names_rows_whose_value_starts_with_a_dash():
