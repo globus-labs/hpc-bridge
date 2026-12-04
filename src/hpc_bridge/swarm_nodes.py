@@ -37,7 +37,7 @@ from typing import Any, Literal, NamedTuple
 from . import batch, jobs, meter, scheduler_ops, session_shell
 from .agents import Agent
 from .context import AppCtx
-from .exchange import ExchangeUnavailable, exchange_of
+from .exchange import ExchangeUnavailable, exchange_of, exchange_scope
 from .ledger import SWARM_MAX_HOURS, EnvelopeCeiling, EnvelopeError, Ledger
 from .models import (
     BatchStatus,
@@ -233,10 +233,13 @@ async def _token_for(led: Ledger, ex: Any, sid: str, deadline_at: float
                      ) -> tuple[str | None, str | None, str | None]:
     """(the exchange token for the counterparts, None, None), or (None, why, reason). The swarm's own first — the one
     the user's confirmation sign-in gave (48 h from it), which hpc-bridge's own client adopts too — else the fallback,
-    hpc-bridge's login consented to the exchange by hand (the exchange's `token()`, minted now). Refused when there is
-    none (`no_exchange`), or when it would expire before the swarm's deadline (`submit_failed`): the nodes would lose
-    the exchange mid-swarm, so nothing is submitted."""
+    hpc-bridge's login consented to the exchange by hand (the exchange's `token()`, minted now). An exchange of the
+    user's own with no auth (no scope set: `exchange_scope()` None) needs none: (None, None, None). Refused when there
+    is none (`no_exchange`), or when it would expire before the swarm's deadline (`submit_failed`): the nodes would
+    lose the exchange mid-swarm, so nothing is submitted."""
     got = led.swarm_exchange_token(sid)
+    if got is None and exchange_scope() is None:
+        return None, None, None
     if got is not None:
         tok, exp = got
         if (adopt := getattr(ex, "adopt_token", None)) is not None:

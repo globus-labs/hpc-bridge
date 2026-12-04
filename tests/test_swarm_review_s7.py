@@ -16,6 +16,8 @@
    salloc), never a command that only names one (a grep of a log, `echo qsub`).
 7. (C10) A swarm is refused at ask on an endpoint with no free login shape (a facility's multi-user endpoint): its
    counterpart could never be laid down nor its job submitted, so the user is never sent to a sign-in for it.
+8. (C9) An exchange of the user's own with no auth (`HPC_BRIDGE_EXCHANGE_URL` set, no scope) needs no token: a swarm
+   through it opens, and no credential is written.
 """
 from __future__ import annotations
 
@@ -206,3 +208,27 @@ async def test_a_swarm_is_refused_at_ask_where_there_is_no_login_shape(tmp_path,
     assert out.phase == "refused" and out.reason == "no_login_shape", out
     assert "login" in (out.notice or "") and "Nothing was recorded" in (out.notice or ""), out.notice
     assert Ledger.open().swarms(states=("requested", "open", "closing", "closed")) == []
+
+
+# ---- 8. (C9) an exchange with no auth needs no token ------------------------------------------------------------------------
+
+async def test_an_exchange_of_the_users_own_with_no_auth_needs_no_token(tmp_path, monkeypatch):
+    import time
+
+    from hpc_bridge import exchange, swarm_nodes
+    from hpc_bridge.ledger import Ledger
+    from tests.swarm_world import counterpart_dir
+    from tests.test_swarm_phase3 import _open
+
+    monkeypatch.setenv("HPC_BRIDGE_EXCHANGE_URL", "http://exchange.lab.invalid:8700")
+    monkeypatch.delenv("HPC_BRIDGE_EXCHANGE_SCOPE", raising=False)
+    assert exchange.exchange_scope() is None                                # "no auth", by the module's own words
+    tok, why, reason = await swarm_nodes._token_for(Ledger.open(), exchange.AcademyExchange.connect(),
+                                                    "swm-000000000000", time.time() + 3600)
+    assert (tok, why, reason) == (None, None, None)                         # no token needed: nothing refused
+    g = _fake_globus(monkeypatch)
+    w = pbs_world(tmp_path)
+    monkeypatch.setattr(w.app.exchange, "token", lambda: None)             # as the real one answers with no auth
+    out = await _open(w, g)
+    assert out.phase == "open" and out.job is not None, out
+    assert not (counterpart_dir(w) / "credential").exists()                 # nothing to write
