@@ -10,6 +10,8 @@
    another session runs at once.
 4. (C5) A node's `running` is its counterpart's own count (every session's), never cleared by one session's command
    ending: a drain with a command still running in another session TERMs it and waits the grace.
+5. (C6) The swarm's job is never requeued (`-r n`, `--no-requeue`): in the request the user confirms and in its
+   job.sh, so it can never run (and bill) a second walltime past its confirmed worst case.
 """
 from __future__ import annotations
 
@@ -150,3 +152,19 @@ async def test_one_sessions_quick_look_never_reads_its_node_as_idle_and_a_drain_
     assert [c for c in w.exchange.calls[before:] if c[1] == "signal"], w.exchange.calls[before:]   # TERM went out
     assert not [c for c in w.login.commands if "qdel" in c]                  # no qdel before the grace
     assert res.status == "draining" and "nothing was running" not in (res.notice or ""), res
+
+
+# ---- 5. (C6) never requeued ----------------------------------------------------------------------------------------------
+
+async def test_the_swarms_job_is_never_requeued_past_its_confirmed_worst_case(tmp_path, monkeypatch):
+    from hpc_bridge import swarm
+    from tests.swarm_world import swarm_job
+    from tests.test_swarm_phase3 import _open
+
+    g = _fake_globus(monkeypatch)
+    w = pbs_world(tmp_path)
+    out = await _open(w, g)
+    assert " -r n" in out.terms.request, out.terms.request                  # what the user confirmed
+    assert "#PBS -r n" in swarm_job(w)["script"].splitlines()               # what PBS was given
+    slurm = swarm._request_line("slurm", 2, "01:00:00", "q", "a")
+    assert "--no-requeue" in slurm.split(), slurm

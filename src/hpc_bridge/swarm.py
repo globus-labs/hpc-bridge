@@ -147,13 +147,14 @@ def _count(name: str, v: Any, *, what: str) -> int:
 
 
 def _request_line(scheduler: str, nodes: int, walltime: str, queue: str | None, account: str | None) -> str:
-    """The job as a user would submit it (whole nodes: an agent's node is its own)."""
+    """The job as a user would submit it (whole nodes: an agent's node is its own), never requeued (`-r n`,
+    `--no-requeue`): a rerun would bill a second walltime past the worst case the user confirmed."""
     if scheduler == "pbs":   # one whole node per chunk (scatter:excl), as Aurora's own examples ask
-        parts = ["qsub", f"-l select={nodes}", "-l place=scatter:excl", f"-l walltime={walltime}"]
+        parts = ["qsub", f"-l select={nodes}", "-l place=scatter:excl", f"-l walltime={walltime}", "-r n"]
         parts += [f"-q {queue}"] if queue else []
         parts += [f"-A {account}"] if account else []
     else:
-        parts = ["sbatch", f"--nodes={nodes}", "--exclusive", f"--time={walltime}"]
+        parts = ["sbatch", f"--nodes={nodes}", "--exclusive", f"--time={walltime}", "--no-requeue"]
         parts += [f"--partition={queue}"] if queue else []
         parts += [f"--account={account}"] if account else []
     return " ".join(parts)

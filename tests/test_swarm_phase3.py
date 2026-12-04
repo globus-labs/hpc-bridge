@@ -75,7 +75,7 @@ The surface these tests are written against (the stage-A checkpoint and the user
   or a claim whose holder died (its pid gone, its heartbeat stale), is settled by looking the job up by its FULL name
   (`qselect -N hpcb-swm-…`, never a listing's truncated name): found, it is recorded; not found, the swarm closes
   (submit_failed); a lookup that fails (rc ≠ 0) finds nothing either way: the swarm stays `closing`. A coordinator may
-  open a second swarm while one is open: it is another out-of-band confirmation, a re-ask beyond the first budget. The PBS request is `qsub -l select=N -l place=scatter:excl -l walltime=… -q … -A …`.
+  open a second swarm while one is open: it is another out-of-band confirmation, a re-ask beyond the first budget. The PBS request is `qsub -l select=N -l place=scatter:excl -l walltime=… -r n -q … -A …`.
 - `hpc_bridge.counterpart` (a standalone file shipped to the facility; the stdlib only at import, academy only in
   main()): `Node(*, swarm_id, job_id, node, dir, dead_man_s, deadline, mailbox, native, scheduler="pbs", lead=False,
   host="", proxy=None, clock=time.time, push=None, grace_s=GRACE_S, heartbeat_s=HEARTBEAT_S)` with `.id`, `.node`,
@@ -318,7 +318,7 @@ async def test_the_terms_show_the_dead_man_time_and_the_pbs_line_asks_whole_scat
     w = pbs_world(tmp_path)
     t = (await _ask(w)).terms
     assert t.dead_man_minutes == 60                                           # D19: the default, shown in the terms
-    assert t.request == "qsub -l select=4 -l place=scatter:excl -l walltime=02:00:00 -q capacity", t.request
+    assert t.request == "qsub -l select=4 -l place=scatter:excl -l walltime=02:00:00 -r n -q capacity", t.request
 
 
 async def test_a_dead_man_time_can_be_set_to_outlast_a_night_and_is_bounded(tmp_path, monkeypatch):
@@ -791,7 +791,8 @@ async def test_the_job_script_asks_exactly_what_the_user_confirmed(tmp_path, mon
     got = _directives(text)
     request = out.terms.request.split()[1:]                                    # after `qsub`
     asked = [" ".join(request[i:i + 2]) for i in range(0, len(request), 2)]
-    assert asked == ["-l select=4", "-l place=scatter:excl", "-l walltime=02:00:00", "-q capacity", "-A Diaspora"]
+    assert asked == ["-l select=4", "-l place=scatter:excl", "-l walltime=02:00:00", "-r n", "-q capacity",
+                     "-A Diaspora"]
     extra = [d for d in got if d not in asked]
     assert all(d in asked or d.startswith("-N hpcb-swm-") or d == "-l filesystems=home:flare" for d in got), extra
     assert set(asked) <= set(got) and "-l filesystems=home:flare" in got     # Aurora's mandatory filesystems
