@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 import time
 import webbrowser
@@ -303,7 +304,13 @@ def _args(prog: str, what: str, argv: list[str] | None) -> argparse.Namespace | 
     p = argparse.ArgumentParser(prog=prog, description=what)
     p.add_argument("swarm_id", help="the swm-… id the agent showed you")
     p.add_argument("--state-dir", default=None, help="hpc-bridge's state directory (its HPC_BRIDGE_STATE_DIR)")
+    p.add_argument("--exchange-url", default=None, help="the server's HPC_BRIDGE_EXCHANGE_URL")
+    p.add_argument("--exchange-scope", default=None, help="the server's HPC_BRIDGE_EXCHANGE_SCOPE")
     args = p.parse_args(argv)
+    for env, value in (("HPC_BRIDGE_EXCHANGE_URL", args.exchange_url), ("HPC_BRIDGE_EXCHANGE_SCOPE",
+                                                                         args.exchange_scope)):
+        if value:   # the server's, which the command it gave carries: the sign-in asks for what the submit uses
+            os.environ[env] = value
     if not swarm.SWARM_ID.match(args.swarm_id):
         print(f"{args.swarm_id!r} is not a swarm id (swm- and 12 hex digits)", file=sys.stderr)
         return None

@@ -26,6 +26,9 @@ written failing first against the branch's c098806).
 8. (M2) A node refuses a submit the lexer cannot see by its command word: one named inside a command substitution
    (`$(which qsub) j.sh`, `X=$(command -v sbatch); $X a.sh`) or run inside a shell function's body; a substitution or
    a function that only reads still runs.
+9. (M6) The confirm and the submit agree on the exchange: the server's exchange settings (`HPC_BRIDGE_EXCHANGE_URL`,
+   `HPC_BRIDGE_EXCHANGE_SCOPE`) ride in the `hpc-bridge confirm` command it gives, so the sign-in in the user's
+   terminal asks for the scope the submit will use, whatever that terminal's own environment says.
 """
 from __future__ import annotations
 
@@ -358,3 +361,38 @@ async def test_a_node_refuses_a_submit_through_a_substitution_or_a_function(tmp_
                 'echo "$(date)"; echo qsub'):
         out = await _on(w, W1, h, cmd)
         assert out.phase == "complete", (cmd, out)
+
+
+# ---- 9. (M6) the confirm and the submit agree on the exchange -------------------------------------------------------------
+
+async def test_the_confirm_command_carries_the_servers_exchange_settings(tmp_path, monkeypatch):
+    import os
+    import shlex
+
+    from hpc_bridge import confirm, exchange
+    from tests.test_swarm_phase3 import SHARED
+
+    url, scope = "https://exchange.lab.invalid/v1", "https://auth.globus.org/scopes/0f0f0f0f-aaaa/lab_exchange"
+    monkeypatch.setenv("HPC_BRIDGE_EXCHANGE_URL", url)                       # the server's environment
+    monkeypatch.setenv("HPC_BRIDGE_EXCHANGE_SCOPE", scope)
+    g = _fake_globus(monkeypatch)
+    w = pbs_world(tmp_path)
+    ask = await _as(w.app, COORD, "open_swarm", **SHARED)
+    argv = shlex.split(ask.confirm_command)[2:] if " -m " not in ask.confirm_command else \
+        shlex.split(ask.confirm_command)[3:]
+    assert ["--exchange-url", url] == argv[argv.index("--exchange-url"):][:2], argv
+    assert ["--exchange-scope", scope] == argv[argv.index("--exchange-scope"):][:2], argv
+    monkeypatch.setenv("HPC_BRIDGE_EXCHANGE_URL", "")                        # the user's terminal: none of it
+    monkeypatch.setenv("HPC_BRIDGE_EXCHANGE_SCOPE", "")
+    seen: list = []
+    real = g.sign_in()
+
+    def sign_in(**kw):
+        seen.append(exchange.exchange_scope())
+        return real(**kw)
+
+    monkeypatch.setattr(confirm, "sign_in", sign_in)
+    monkeypatch.setattr("builtins.input", lambda q="": "yes")
+    assert confirm.main(argv) == 0
+    assert seen == [(scope.rstrip("/").split("/")[-2], scope)], seen        # the scope the submit will use
+    assert os.environ["HPC_BRIDGE_EXCHANGE_URL"] == url

@@ -34,7 +34,9 @@ installed plugin only when that version changes); git tags mark releases.
   - A swarm is refused at ask on an endpoint with no free login shape (`no_login_shape`: a facility's multi-user
     endpoint), before the user is sent to a sign-in; its collect could only fail there.
   - An Academy exchange of the user's own with no auth (`HPC_BRIDGE_EXCHANGE_URL` set, no `HPC_BRIDGE_EXCHANGE_SCOPE`)
-    works: it needs no token, and every submit through it was refused `no_exchange`.
+    works: it needs no token, and every submit through it was refused `no_exchange`. The `hpc-bridge confirm` command a
+    swarm's ask gives carries the server's exchange settings (`--exchange-url`, `--exchange-scope`), so the sign-in in
+    the user's terminal asks for the scope the submit uses, whatever that terminal's environment says.
   - A stop or teardown asks about, and with `swarms="cancel"` ends, only the swarms on the endpoint it stops and the
     caller's own — the swarm's coordinator, or an agent of the same harness conversation — whatever facility is
     bound; never by which process looks after a swarm (any process's loop takes over a dead owner's). A single agent's
