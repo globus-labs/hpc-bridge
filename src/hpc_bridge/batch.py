@@ -220,6 +220,7 @@ _ASSIGN = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\+?=")
 _NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 # an integer variable declared anywhere in the template: an assignment to it is arithmetic (`declare -i n; n={x}`)
 _INT_DECL = re.compile(r"\b(?:declare|typeset|local)\s+(?:[-+]\w+\s+)*-\w*i")
+_HEREDOC = re.compile(r"<<(-?)[ \t]*([^\s;&|()<>]*)")   # `<<` or `<<-` (tabs stripped) and its delimiter word
 _ARITH = "inside arithmetic, which bash evaluates (a value there can run code)"
 _CLOSER = {"sq": "'", "ansi": "'", "bt": "`", "dq": '"', "cmdsub": ")", "arith": "))", "arith2": "]", "param": "}",
            "cond": "]]", "sub": "]", "array": ")"}
@@ -355,10 +356,8 @@ def _lint(t: str, use: set[str]) -> tuple[dict[int, str | None], str | None, set
         elif t.startswith("<<<", i):
             end_word(f)
             i += 3
-        elif t.startswith("<<", i):
+        elif hd := _HEREDOC.match(t, i):
             end_word(f)
-            hd = re.compile(r"<<(-?)[ \t]*([^\s;&|()<>]*)").match(t, i)
-            assert hd is not None
             if hd.group(2):
                 heredocs.append((re.sub(r"['\"\\]", "", hd.group(2)), hd.group(1) == "-"))
             i = hd.end()
