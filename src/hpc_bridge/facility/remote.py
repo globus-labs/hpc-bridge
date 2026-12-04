@@ -2340,7 +2340,7 @@ class SlurmFacility:
                       "login pool behind a load balancer a stop sent to another node fails this way")
         return {"stopped": stopped, "deleted": deleted, "credentials_wiped": wiped, "ssh_closed": ssh_closed,
                 "ssh_closed_to": closed_to if ssh_closed else "", "ssh_failed": False, "error": error,
-                "delete_error": delete_error, "record_error": record_error}
+                "delete_error": delete_error, **({"record_error": record_error} if record_error else {})}
 
     def _alias_target(self) -> SshTarget:
         """The CLI's target with no pin: the user's alias itself, as before a pin."""
