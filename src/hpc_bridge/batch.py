@@ -3587,7 +3587,8 @@ async def _reconcile_unsent(app: AppCtx, run: _Run) -> None:
     the recorded groups is accounted for, an idempotent row still without one goes back to the backlog. A
     non-idempotent one never does on absence alone, as `_reconcile` rules (code review C4): a runner rebuilt before the
     server died mints a group at its first submit, recorded only at its next pass, so the row's task may be in a group
-    no record names. It stays in flight and is presumed in time (`_presume`), as with no group on the record."""
+    no record names. Its fate cannot be learnt — no task id to pull, no group naming it — so it is settled lost, saying
+    so: kept in flight it was presumed lost, held its slot, and the batch never finished (code review, round 2)."""
     if not run.adopted:
         return
     led = ledger_of(app)
@@ -3619,14 +3620,24 @@ async def _reconcile_unsent(app: AppCtx, run: _Run) -> None:
         if row is not None and row["state"] == "in_flight" and int(row["attempt"]) == rep.attempt:
             led.set_task_id(run.batch_id, rep.index, rep.attempt, tid)
             _settle_result(app, run, rep.index, rep.attempt, res.result, None)
-    if pending or not led.batch(run.batch_id)["idempotent"]:
-        return   # a non-idempotent row is never sent again on absence alone (the docstring)
+    if pending:
+        return
+    idempotent = bool(led.batch(run.batch_id)["idempotent"])
     for t in led.tasks(run.batch_id, states=("in_flight",)):
-        if not t.get("task_id") and (int(t["idx"]), int(t["attempt"])) not in mine:
+        if t.get("task_id") or (int(t["idx"]), int(t["attempt"])) in mine:
+            continue
+        if idempotent:
             led.settle(run.batch_id, int(t["idx"]), int(t["attempt"]), "backlog", only_from=("in_flight",),
                        evidence="never sent, as far as the record can tell: the server that queued it died first, and "
                                 "its recorded task groups list nothing for it; sent again (idempotent)")
             _event(run.batch_id, "batch.settle", int(t["idx"]), int(t["attempt"]), "never_sent")
+            continue
+        why = ("its fate is unknown: the server that sent it died before recording its task, and the recorded task "
+               "groups list nothing for it — it may have run in a group no record names. Not sent again: the batch is "
+               "not idempotent")
+        led.settle(run.batch_id, int(t["idx"]), int(t["attempt"]), "lost", only_from=("in_flight",),
+                   settled_by=f"evidence: {why}", evidence=why)
+        _event(run.batch_id, "batch.settle", int(t["idx"]), int(t["attempt"]), "lost")
 
 
 async def _reconcile(app: AppCtx, run: _Run) -> None:

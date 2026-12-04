@@ -270,7 +270,53 @@ async def test_c4_a_non_idempotent_row_in_an_unrecorded_group_never_runs_twice()
     st = await server._status(app2, out.batch_id, detail="page")
     row2 = next(r for r in st.results if r.index == 2)
     assert row2.state != "backlog", "a non-idempotent row whose task may have run was sent back to the backlog"
-    assert row2.state == "in_flight", row2.state                      # presumed in time, as with no group at all
+    # settled at once, terminal: its fate cannot be known (its task id is nowhere), and it holds nothing
+    assert row2.state == "lost", row2.state
+    evidence = app2.ledger.task(out.batch_id, 2)["evidence"] or ""
+    assert "not idempotent" in evidence and "may have run" in evidence, evidence
+
+
+async def test_c4_a_non_idempotent_row_of_unknown_fate_never_strands_its_batch(monkeypatch):
+    """Round 2's blocker (probe test_p_c4_strand.py): the row #25 kept in flight was presumed lost — a state that holds
+    a slot, which nothing could settle (no task id to pull, no group naming it) — so the batch said `admitting` an hour
+    and a day later, and never finished. Settled lost, the batch ends once its other rows do."""
+    from hpc_bridge import batch, server
+    from hpc_bridge.ledger import Ledger, Owner
+
+    app, _rt, r1 = await _batch_app(workers=3)                         # capacity 2
+    out = await _start(app, n=4, idempotent=False)
+    await batch.tick(app, out.batch_id)
+    r2 = _BatchRunner(canary=None)                                     # a rebuilt runner: a group no record names
+    app.runner_factory = lambda eid, user_endpoint_config=None, **_kw: r2
+    app.batches[out.batch_id].runner = None
+    r1.futures[0].finish(_ok_report(0))
+    await batch.tick(app, out.batch_id)
+    tid1 = r1.futures[1].task_id
+    app.ledger._con.execute("update task set task_id = null where batch_id = ? and idx = 2", (out.batch_id,))
+    app.ledger.close()
+
+    app2, rt2, r3 = await _batch_app(workers=3)
+    r3.rest = {tid1: ("success", _ok_report(1, attempt=1))}
+    app2.batch_owner = _owner(pid=os.getpid() + 100_000, host=Owner.here().host)
+    app2.ledger = Ledger.open()
+    app2.ledger.pid_alive = lambda pid: pid != os.getpid()
+    app2.ledger.lease_stale_s = 0.0
+    rt2.runner = r3
+    await server._status(app2, out.batch_id, detail="page")
+    assert (await server._run_batch(app2, batch_id=out.batch_id, confirm_spend=True)).phase == "admitting"
+    for _ in range(4):                                                 # row 3 goes out and finishes
+        await batch.tick(app2, out.batch_id)
+        for f in r3.futures:
+            if not f.done():
+                f.finish(_ok_report(3))
+        await batch.tick(app2, out.batch_id)
+    real = batch._now
+    monkeypatch.setattr(batch, "_now", lambda: real() + 3600)          # an hour on: presumed, had it stayed in flight
+    for _ in range(3):
+        await batch.tick(app2, out.batch_id)
+    st = await server._status(app2, out.batch_id, detail="page")
+    assert {r.index: r.state for r in st.results} == {0: "done", 1: "done", 2: "lost", 3: "done"}, st.results
+    assert st.phase == "done", st.phase
 
 
 async def test_c4_an_idempotent_row_absent_from_every_group_is_still_sent_again():
