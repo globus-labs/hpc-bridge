@@ -299,15 +299,22 @@ def _is_pinned(target: Any) -> bool:
     return bool(alias) and alias != getattr(target, "host", None)
 
 
+# base64 characters per word of the command: BSD csh (Ubuntu's /bin/csh) refuses a word over about 8 KB, "Word too long"
+_B64_WORD = 1000
+
+
 def remote_bash(script: str, *, login: bool = False) -> str:
     """The command that runs bash `script` on the remote host, whatever the user's login shell. sshd hands the command
     to that shell (`$SHELL -c "<command>"`), and tcsh/csh refuse a newline inside single quotes and expand `!` even
     there; so the script travels as one line of base64, which every shell (sh, bash, zsh, tcsh, csh, fish) passes on
-    untouched, and bash decodes it. A decode that fails (no `base64`, one that refuses `-d`) fails the command with
-    its own words on stderr, never runs an empty script as a success. `login`: a login bash (`bash -l`: the site's
-    profile, its modules and PATH)."""
+    untouched, and bash decodes it. The base64 goes as bash's arguments, `_B64_WORD` characters each, so no word nears
+    a shell's limit; `set --` then clears them, and the script sees no arguments, as before. A decode that fails (no
+    `base64`, one that refuses `-d`) fails the command with its own words on stderr, never runs an empty script as a
+    success. `login`: a login bash (`bash -l`: the site's profile, its modules and PATH)."""
     encoded = base64.b64encode(script.encode()).decode("ascii")
-    return f"bash -{'l' if login else ''}c '__hpcb_s=$(printf %s {encoded} | base64 -d) && eval \"$__hpcb_s\"'"
+    words = " ".join(encoded[i:i + _B64_WORD] for i in range(0, len(encoded), _B64_WORD))
+    return (f"bash -{'l' if login else ''}c '__hpcb_s=$(printf %s \"$@\" | base64 -d) && set -- && "
+            f"eval \"$__hpcb_s\"' bash {words}").rstrip()
 
 
 async def ssh_exec(

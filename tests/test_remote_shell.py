@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import os
 import pwd
+import shlex
 import shutil
 import subprocess
 from pathlib import Path
@@ -56,12 +57,30 @@ async def test_a_script_reaches_bash_as_written_through_any_login_shell(shell, l
     assert want.returncode == 0 and "a!b" in want.stdout and "from stdin" in want.stdout, want.stderr
     rc, out, err = await remote.ssh_exec(SshTarget("login"), _SCRIPT, login=login, stdin="from stdin\n")
     assert (rc, out) == (0, want.stdout), err
+    assert max(map(len, shlex.split(remote.remote_bash(_SCRIPT, login=login)))) <= remote._B64_WORD
 
 
 def test_the_command_a_login_shell_sees_is_one_inert_line():
     cmd = remote.remote_bash(_SCRIPT, login=True)
     assert cmd.startswith("bash -lc '") and cmd.count("'") == 2 and "\n" not in cmd and "!" not in cmd
     assert remote.remote_bash("true").startswith("bash -c '")
+
+
+# Larger than the discovery probe (about 10.7 KB of base64), which BSD csh refused as one word: "Word too long"
+_BIG = "\n".join(f"echo 'line {i}: {'x' * 80}!'" for i in range(200)) + '\necho "done $# $0"'
+
+
+@pytest.mark.parametrize("shell", ["sh", "dash", "bash", "zsh", "ksh", "tcsh", "csh", "bsd-csh", "fish"])
+async def test_a_script_larger_than_the_probe_reaches_bash_intact_through_any_login_shell(shell, tmp_path, monkeypatch):
+    # PR #270's CI: Ubuntu's /bin/csh is BSD csh, and it refused the probe. The words the login shell splits the command
+    # into (shlex here, as csh does for a quoted word and plain ones) stay short, whatever the script's size.
+    assert max(map(len, shlex.split(remote.remote_bash(_BIG, login=True)))) <= remote._B64_WORD
+    home = _login(tmp_path, monkeypatch, shell)
+    want = subprocess.run(["bash", "-c", _BIG], capture_output=True, text=True, check=False,
+                          env={"HOME": str(home), "PATH": "/usr/bin:/bin", "LANG": "C"})
+    assert want.stdout.endswith("done 0 bash\n"), want.stderr
+    rc, out, err = await remote.ssh_exec(SshTarget("login"), _BIG, login=True)
+    assert (rc, out) == (0, want.stdout), err[-300:]
 
 
 @pytest.mark.parametrize("shell", ["sh", "tcsh", "csh", "bsd-csh"])
