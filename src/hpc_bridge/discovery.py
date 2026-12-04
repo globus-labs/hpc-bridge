@@ -51,11 +51,35 @@ _VIRTUAL_NIC_PREFIXES = ("docker", "virbr", "veth", "br-", "cni", "flannel", "ta
 # past its own deadline, 30 s under it, so the last one (15 s) and the reads that cannot be capped still end inside it.
 _PROBE_SSH_S = 120.0
 
+
+def _probe_deadline() -> int:
+    return int(_PROBE_SSH_S) - 30
+
+
+# What a step the probe skipped for time would have read, by its command (`SKIPPED=<command> <first argument>`)
+_SKIPPED_WHAT = {"scontrol": "partition limits and memory caps", "sacctmgr": "QOS limits",
+                 "sbatch": "the scheduler's test of the partition", "pbsnodes": "node shapes and counts",
+                 "qstat": "queue defaults and limits", "globus-compute-endpoint": "the check of an existing install",
+                 "python": "the check of an existing install"}
+
+
+def _skipped_note(steps: list[str]) -> str | None:
+    """One note for the steps the probe did not start because its time was up: what is missing, and why."""
+    steps = list(dict.fromkeys(s.strip() for s in steps if s.strip()))
+    if not steps:
+        return None
+    lacks = dict.fromkeys(_SKIPPED_WHAT.get(s.split()[0].rstrip("0123456789."), f"`{s}`") for s in steps)
+    return (f"probe: the login node was slow and the probe ran out of time ({_probe_deadline()} s in, inside its "
+            f"{_PROBE_SSH_S:.0f} s SSH limit): it skipped {', '.join(f'`{s}`' for s in steps)}, so this proposal "
+            f"lacks {', '.join(lacks)}. Confirm those with the user, or call connect_facility again later to probe "
+            "afresh.")
+
 # One batched probe. Each command is guarded so one failure can't abort the sweep; output is framed by
 # sentinels so a login banner can't pollute the parse. Multi-valued facts (PART/NIC) repeat their key. `pbsnodes -a`
 # comes back summarised: one PNODE row per node shape with its count.
 _PROBE = r"""
 echo HPCB_PROBE_BEGIN
+exec 3>&1  # the probe's own stdout, for a step to say it was skipped from inside a pipe or a $(…)
 echo "USER=$(whoami 2>/dev/null)"
 echo "HOME=${HOME:-}"
 echo "SCRATCH=${SCRATCH:-}"
@@ -67,8 +91,8 @@ else HPCB_S=none; fi
 echo "SCHED=$HPCB_S"
 export PYTHONDONTWRITEBYTECODE=1
 hpcb_capped() {  # run "$@" for at most 15 s where `timeout` exists, and start nothing past the probe's deadline: a slow
-  # filesystem or scheduler must not eat the probe's budget (124, as `timeout` says it)
-  [ "$SECONDS" -lt @@DEADLINE@@ ] || return 124
+  # filesystem or scheduler must not eat the probe's budget (124, as `timeout` says it; SKIPPED= names the step)
+  [ "$SECONDS" -lt @@DEADLINE@@ ] || { echo "SKIPPED=${1##*/} $2" >&3; return 124; }
   if command -v timeout >/dev/null 2>&1; then timeout 15 "$@"; else "$@"; fi
 }
 hpcb_py() {  # the interpreter an entry point runs: its shebang, or the python a /bin/sh launcher execs (uv's, pip's)
@@ -126,6 +150,7 @@ if command -v sbatch >/dev/null 2>&1; then
     | awk -F'|' -v prefs=@@PREFS@@ -v types=@@TYPES@@ -v groups="$(id -Gn 2>/dev/null)" @@TERMS_AWK@@ | head -6 \
     | { t0=$SECONDS  # no test starts @@TEST_BUDGET@@ s in (each is capped at 15 s): the probe keeps its time
         while IFS='|' read -r p c; do
+          [ "$SECONDS" -lt @@DEADLINE@@ ] || { echo "SKIPPED=sbatch --test-only"; break; }  # never ran: no answer
           [ $((SECONDS - t0)) -lt @@TEST_BUDGET@@ ] || { echo "TRY=$p|$c|124|"; break; }
           hpcb_try "$p" "$c" || break
         done; }
@@ -245,7 +270,7 @@ def _probe_script() -> str:
     writes off, so the proposal can say whether it is reused or repaired."""
     from . import config
 
-    probe = _PROBE.replace("@@DEADLINE@@", str(int(_PROBE_SSH_S) - 30))
+    probe = _PROBE.replace("@@DEADLINE@@", str(_probe_deadline()))
     venv = shell_path(config.remote_venv() or DEFAULT_REMOTE_VENV)
     if not safe_base(venv):  # a path the probe could not quote as it is: not checked (the bring-up refuses it too)
         return probe.replace("@@VENV@@", "")
@@ -291,6 +316,8 @@ def parse_probe(stdout: str, *, ssh_host: str) -> tuple[FacilityDetails, list[st
     f = _collect(stdout)
     user = f.get("USER") or ""
     notes: list[str] = []
+    if skipped := _skipped_note(f.get("SKIPPED", [])):   # first: it says what the rest of the proposal lacks
+        notes.append(skipped)
 
     scratch_root, scratch_note = _scratch(
         f.get("SCRATCH") or f.get("WORK") or f.get("PSCRATCH"), f.get("HOME"), user)
@@ -378,7 +405,7 @@ def _collect(stdout: str) -> dict:
     """Frame-bounded parse of `KEY=value` lines; PART/NIC accumulate into lists."""
     scalars: dict[str, str] = {}
     multi: dict[str, list[str]] = {"PART": [], "NIC": [], "QUEUE": [], "MODULE": [], "PSHAPE": [], "PDETAIL": [],
-                                   "QOS": [], "PNODE": [], "PQUEUE": [], "PSERVER": [], "TRY": []}
+                                   "QOS": [], "PNODE": [], "PQUEUE": [], "PSERVER": [], "TRY": [], "SKIPPED": []}
     in_block = False
     for raw in stdout.splitlines():
         line = raw.strip()

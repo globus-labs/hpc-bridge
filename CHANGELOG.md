@@ -55,7 +55,10 @@ installed plugin only when that version changes); git tags mark releases.
   `<NF>`) is no longer proposed, and the name is quoted.
 - **The discovery probe stays inside its SSH time limit** (code review 2026-12, slice 4 E1). Its capped steps could add
   up past the 120 s bound, and a timeout lost every fact. No capped step now starts in the last 30 s, and the PBS
-  commands run only on PBS (a Slurm site's slurm-torque wrappers spent up to 45 s on them for nothing).
+  commands run only on PBS (a Slurm site's slurm-torque wrappers spent up to 45 s on them for nothing). On a slow
+  site the proposal can therefore lack the late facts (partition limits, QOS limits, the scheduler's test of the
+  partition, PBS node counts); it says which steps it skipped and what that leaves out, instead of blaming a test
+  that never ran.
 - **A billed block that could not be recorded for later sessions is said** (code review 2026-12, #7). With the state
   directory on a network filesystem (NFS, Lustre, GPFS), or when the write failed, the record of billed blocks wrote
   nothing and said nothing, so the next session said "Nothing is started or billed yet" while the block billed. The

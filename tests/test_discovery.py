@@ -441,4 +441,18 @@ def test_the_probe_stops_starting_capped_steps_inside_its_ssh_bound(tmp_path, mo
     tools["scontrol"] = f'echo scontrol >> "{log}"; sleep 3'
     out = _probe_with(tmp_path, tools)
     assert log.read_text().split() == ["scontrol"]   # the first capped step, started in time; nothing after it
-    assert "SCHED=slurm" in out and any(ln.startswith("TRY=") and "|124|" in ln for ln in out.splitlines())
+    assert "SCHED=slurm" in out and "SKIPPED=sbatch --test-only" in out.splitlines()
+
+
+def test_a_slow_site_says_which_facts_the_probe_ran_out_of_time_for(tmp_path, monkeypatch):
+    # review round 2: past the deadline every capped step returned 124 with no output. A slow `module -t avail` lost
+    # SELECT_TYPE, PDETAIL and QOS without a word, and the one note blamed `sbatch --test-only`, which never ran.
+    monkeypatch.setattr(discovery, "_PROBE_SSH_S", 32.0)   # its deadline 2 s in
+    out = _probe_with(tmp_path, {
+        "module": "sleep 3; echo uv/0.5.1 >&2",   # a cold Lmod cache: not capped (on a site it is a shell function)
+        "sbatch": "exit 0", "sinfo": 'echo "cpu*|up"', "scontrol": "true", "sacctmgr": "true"})
+    _draft, notes = parse_probe(out, ssh_host="h")
+    said = [n for n in notes if n.startswith("probe:")]
+    assert len(said) == 1 and all(w in said[0] for w in ("scontrol", "sacctmgr", "sbatch --test-only")), notes
+    assert not any("did not answer in time" in n for n in notes), notes
+    assert not any(ln.startswith("TRY=") for ln in out.splitlines())   # a test that never ran gave no answer
