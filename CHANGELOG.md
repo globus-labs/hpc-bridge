@@ -5,7 +5,45 @@ installed plugin only when that version changes); git tags mark releases.
 
 ## Unreleased
 
+## 0.1.28 — 2026-12-04 — agent swarms on one shared job (live on Aurora); campaign pools (fake clusters only); the code review's fixes: spend never understated, state that survives, tcsh and csh logins (live on Anvil), one command per session, a lint for batch templates
+
 ### Added
+- **Campaigns, phase 3a: a pool of blocks for a batch, on an endpoint hpc-bridge stood up over SSH** (#259; vault
+  `Planned/Batch and swarm execution.md`, `Modules/pool.md`). `open_campaign` (tool 18) opens a pool with its own user
+  endpoint and block request: no block held (`init_blocks` and `min_blocks` 0), up to `max_blocks` one-node blocks, a
+  `drain_period` and a `max_idletime` of its own, every block carrying the envelope's deadline. Its whole-life worst
+  case is reserved in the session's budget envelope, by Jobs mode's rules.
+  - `run_batch(…, campaign_id=…)` admits rows in chunks into a window of `max_blocks` × workers; a chunk starts no row
+    past its 60 s span, and the rest go back unrun. `status` and `cancel` take `camp-…` ids: an abort ends only this
+    campaign's user endpoint and jobs, over the login shape. `stop_endpoint` and `teardown_endpoint` take
+    `campaigns="cancel" | "keep"`.
+  - hpc-bridge's templates now render `drain_period` and `max_idletime`. An endpoint configured by 0.1.27 or earlier is
+    refused a campaign (`stale_template`): tear it down and connect again.
+  - Proven on a fake Slurm cluster (five scripted cells, 2026-12-01), not yet on a real facility.
+- **Campaigns, phase 3b: on a facility multi-user endpoint, drain-only** (#263; vault `Modules/pool.md`). The same tool
+  and keys; the pool is what the facility's template renders or fixes, and a key it fixes otherwise is refused by name.
+  - `gpus` pins one worker per GPU (Polaris: `available_accelerators` and `max_workers_per_node`), checked against the
+    node's GPUs. The Polaris registry entry now states its nodes (32 cores, 512 GB, 4 A100s).
+  - An abort is refused. A drain, a stop, a teardown and an envelope's cancel answer `draining` for good, naming each
+    block the rows reported and the user's own `qdel`/`scancel`; the reservation is held until the deadline. A
+    campaign never holds a block: a `min_blocks` above 0 is refused on every facility, Polaris included.
+  - `drain_period` is optional: without it a row starts only while its block has the row's time limit left. A template
+    with no `max_idletime` runs the engine's 120 s, and the terms say so.
+  - Proven on a fake PBS facility endpoint (two scripted cells, 2026-12-02); a pinned pool on Polaris itself has not
+    run.
+- **Swarms, phase 2: several agents through one server, and a swarm's budget confirmed in the user's own terminal**
+  (#264; vault `Planned/Agent swarms.md`, `Modules/agents.md`, `swarm.md`, `confirm.md`). Each agent is told apart by
+  its request's MCP `_meta`, with no new argument on any tool, and gets its own shell, busy guard and spend yes. A
+  client that sends no per-agent `_meta` (Claude Code, its subagents included) is one agent, as before.
+  - `open_swarm` (tool 19) states a swarm's terms in the scheduler's words (the `sbatch`/`qsub` line, worst case and
+    cap). It opens only after the user runs `hpc-bridge confirm swm-…`: a fresh Globus sign-in whose page names the
+    terms. A relayed `confirm_spend` opens nothing.
+  - The sign-in's Globus-signed id_token is kept for the swarm's life and verified (signature, audience, issuer, and a
+    swarm-bound nonce, `iat` and `last_authentication` within 5 minutes) whenever the swarm is taken to be open. These
+    are guard rails against relayed or forged consent, not a boundary against an agent that holds the user's shell.
+  - While a swarm is open the other agents' spend calls are refused (`swarm_worker`), and another agent's budget
+    envelope needs that agent's own yes. A swarm ends at its deadline, by its coordinator's `cancel("swm-…")`, or by the
+    user's `hpc-bridge close swm-…`. The confirm flow was checked live against Globus (2026-12-02).
 - **Swarms, phase 3: one shared job for a swarm of agents** (vault `Planned/Agent swarms.md`,
   `Modules/swarm_nodes.md`). Once the user confirms a swarm in their own terminal (`hpc-bridge confirm`), its
   coordinator's `open_swarm(swarm_id=…)` submits ONE scheduler job, and a counterpart on each of its nodes reaches
@@ -15,8 +53,31 @@ installed plugin only when that version changes); git tags mark releases.
   hpc-bridge process takes a swarm over when its owner is gone. `status("swm-…")` shows each node's billed node-hours;
   its `billed_node_hours` is null when it is not known yet (a job that may have run with no start time read), never 0.
   `academy-py` is now a core dependency, pinned to 1.0.0.
+  - While its swarm is open, the coordinator's own other billed paths are refused too (`swarm_open`); free login
+    commands still run. A swarm lasts at most 47 h.
+  - **Live on Aurora** (#266): attempt 4 (2026-12-03, job 9157931) passed every live check. Attempts 1–3's findings
+    (a submit settled while in flight, a lead counterpart killed by a cut exchange stream, a bill read as 0) were fixed
+    test-first before it.
 
 ### Changed
+- **`export_handoff` allows `min_blocks` ≥ 1 on a facility endpoint whose template fixes its user endpoint's idle
+  exit** (#258; Polaris: 10 heartbeats of 30 s; vault `Reference/Batch spikes Polaris 2026-11-30.md`). The terms count
+  a full walltime for each held block after the last result: the idle exit, about 6 minutes on Polaris, is only the
+  usual end. Elsewhere, and where the template computes `min_blocks`, it is still refused (`mep_min_blocks`), and a
+  `min_blocks` above `max_blocks` is refused as invalid. The Polaris spikes S3 and S6 that decided this ran live (5
+  blocks, about 0.26 node-hours); the gate itself is tested on Polaris's real template and schema, not run live.
+- **Jobs mode on a PBS queue with no charge weights (Aurora, Polaris) counts node-hours** (#266). Its envelopes and the
+  spend question say node-hours, not billing units. `HPC_BRIDGE_ENVELOPE_MAX` now states its unit: a bare number counts
+  billing units, as before, and `"N node-hours"` counts node-hours. Caps in different units are never added, so a
+  ceiling set as a bare number refuses every node-hours envelope there (`envelope_ceiling`, naming both units): restate
+  it as `"N node-hours"`.
+- **A new README** (#256, #257): a front page with a wordmark (one terminal tile that reads on light and dark pages), a
+  real session's recording and a diagram; the user guide brought to 0.1.27.
+- **Design notes and spikes, no product code** (#260, #261, #262). The steward spikes (a steward agent per block: fake
+  Slurm and PBS clusters, then Polaris, 4 jobs, about 0.1 node-hours) in `spikes/steward/` and vault
+  `Planned/Job stewards.md`; the agent swarm design, D7–D20, in `Planned/Agent swarms.md`; and an Antigravity probe
+  plugin in `spikes/antigravity/`, whose CLI runs settled how a swarm's agents reach one MCP server (one shared process,
+  each agent named by its `_meta` conversation id).
 - **`session_spend` can be null: "not known"** (code review 2026-12, #1). With no `HPC_BRIDGE_CHARGE_FACTOR` configured
   (every registry facility), a session that has run a billed block now reports `session_spend: null` on `run_shell`,
   `poll_task`, `ensure_endpoint_up`, `stop_endpoint`, `teardown_endpoint` and batch results, instead of a 0 that read as
@@ -234,6 +295,11 @@ installed plugin only when that version changes); git tags mark releases.
   On Linux the cleanup found it by the row's token (a TERM-ignoring one 5 s late). On macOS/BSD nothing did, and the
   400 MB child slept on after the row reported `why: memory`. The set is now listed first, and a watcher that has
   decided to kill ignores the wrapper's TERM until it is done (vault `Modules/batch.md`).
+- **A PBS block whose `qstat -f` says nothing has an unknown end, not one already past** (#263). The remaining-walltime
+  read (every batch row's wrapper, the warmth check, a campaign chunk's per-row check) ran `date -d ""` there, which GNU
+  and uutils `date` read as today's midnight: the block "ended" that morning, and a campaign sent every row back,
+  forever, instead of starting it with its end unknown. Found by CI on Linux; a test now puts a GNU-like `date` first
+  on PATH, so macOS catches it too.
 
 ### Testing
 - **A test's hand-moved clock no longer freezes the event loop.** Tests that replace `time.monotonic` with a fake
@@ -248,6 +314,17 @@ installed plugin only when that version changes); git tags mark releases.
   - W3 (`test_batch_sizing_r1.py`) checks the child is gone, not the wrapper's time; red on macOS before the fix above.
     R2's worst case (`test_batch_demo_findings.py`) is now a child no kill can find, since the fix kills the old one.
   - The slow login profile (`test_endpoint_venv_build.py`) is slow on bash's `SECONDS`, not a sleep past a 1 s deadline.
+- **The unit tier never touches the real `~/.globus_compute`** (#263): every test gets a scratch
+  `GLOBUS_COMPUTE_USER_DIR`, and a session-wide audit hook fails the run if a path under the real one is touched.
+- **CI installs tcsh and csh** (#270): `tests/test_remote_shell.py` runs every ssh-delivered script through each login
+  shell it finds (`sh`, `dash`, `bash`, `zsh`, `ksh`, `tcsh`, `csh`, `bsd-csh`, `fish`) as sshd does, skipping the ones
+  absent.
+- **Scripted cells for this release's features:** `campaign_pool_scale_out`, `campaign_abort_with_backlog`,
+  `campaign_scoped_abort`, `campaign_no_block_before_admission`, `campaign_stale_template_refused` (#259, fake
+  `default`) and `mep_campaign_drain_only`, `mep_campaign_min_blocks_refused` (#263, fake `pbs_mep`) passed live and run
+  in the sweep's `batch_cells`. `lb_login_teardown` (#265) runs by hand. The swarm cells (`swarm_open_out_of_band`,
+  `swarm_shared_assign_release`, `swarm_guard_rails`, `swarm_abort_scoped`, `swarm_stop_asks`; #264, #266) are green
+  against the real tools in-process and stay out of the sweep until an Aurora-shaped fake profile exists.
 
 ## 0.1.27 — 2026-11-11 — batches, sized rows and environments; a block asks for the cores its memory needs; an earlier session's block is named, reused or released
 
