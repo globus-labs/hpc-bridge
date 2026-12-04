@@ -45,11 +45,15 @@ installed plugin only when that version changes); git tags mark releases.
 - **A block that failed before the scheduler answered is no longer called REJECTED** (code review 2026-12, #24).
   parsl writes "Failed to start block" for any failure in its submit, a submit script it could not write to a full
   home included, and every one read as "the scheduler REJECTED these terms … ask which terms to use, do not retry
-  unchanged"; the re-ask and the stop repeated it. Only a failure that carries the submit command's answer, or the
-  scheduler's own words, is REJECTED now. Any other is still a terminal `down`, worded "the block could not be
-  submitted", with parsl's cause quoted (read from the whole failure, past the 600-character diagnosis): REMOTE
-  FILESYSTEM words for a full or read-only filesystem, and the same terms can be confirmed again once it is fixed. A
-  submit command that timed out is now said this way too.
+  unchanged"; the re-ask and the stop repeated it. Only the scheduler's own refusal is REJECTED now: the submit
+  command's answer with an exit other than 0, 126 or 127, or the scheduler's words. Any other is still a terminal
+  `down`, worded "the block could not be submitted", with its cause quoted (read from the whole failure, past the
+  600-character diagnosis): REMOTE FILESYSTEM words for a full or read-only filesystem, a submit command the shell
+  could not run (`sbatch: command not found`) named as such, and the same terms can be confirmed again once it is
+  fixed. A submit command that exited 0 without a job id parsl could read, or one that timed out (parsl does not kill
+  it), may have queued a job nothing tracks: that answer never says "nothing is queued", and asks to look for it with
+  `squeue`/`qstat` (or `stop_endpoint`) before confirming again. The cold probe's read of the block's log says the
+  same, never "likely REJECTED", for a failure that is no refusal.
 - **A switch while the old block is queued no longer cries "likely REJECTED"** (code review 2026-12, #19). Moving to
   another partition, account or size kept the old block's cold-start clock, so the new block's first poll was already
   past the 45 s grace and said its pilot was "likely REJECTED" seconds after it was asked for: the false alarm #32's
@@ -64,19 +68,21 @@ installed plugin only when that version changes); git tags mark releases.
   two `run_shell`s, or a `run_shell` and a `reset_session`, on the same `session_id` — both dispatched, because the
   busy check saw only poll handles and not a call still inside its sync-wait; they raced on the session's cwd and env.
   The second is now refused with nothing run, and says to let the first call return or use another `session_id`.
-  Other sessions still run side by side.
+  Other sessions still run side by side. A session is one session whatever its shape (its cwd and env files are
+  shared), and only the agent's own calls are refused: hpc-bridge's own scheduler reads share their sessions on purpose
+  and queue as before (a swarm's read, refused, had been taken for "the user runs no jobs").
 - **One shell function per endpoint connection, not one per command** (code review 2026-12, slice 5 R1). Each
   `run_shell`, canary and batch row built a new `ShellFunction`, so the SDK registered it again: a synchronous
   `POST /v3/functions` carrying the whole script (about 32 KB for a batch row) on the server's event loop, one function
   left in the user's Globus Compute account per command, and a transient failure there shut the runner's Executor
-  down. Each runner now registers one shell function (one per time limit: its commands' and its canary's) and sends
-  each script as that function's argument, which also ends the brace escaping the old way needed.
+  down. Each runner now registers one shell function (one per time limit, in whole seconds: its commands' and its
+  canary's) and sends each script as that function's argument, which also ends the brace escaping the old way needed.
 - **Waiting on a command holds no thread** (code review 2026-12, slice 2 C5). `run_shell`'s sync-wait, `poll_task`'s
   `wait`, the canary and connect's probe each waited on the SDK's future in a worker thread, which a client's cancel
   never freed: about 20 cancelled `poll_task(wait=…)` calls stalled every other step of the server that runs off the
-  event loop until their waits ran out. They now wait on the event loop (`asyncio.wrap_future`). A task the SDK
-  cancelled while `poll_task` waited on it (its runner closed under it) now reads as `failed`, "cancelled", instead of
-  the call dying as if the client had cancelled it.
+  event loop until their waits ran out. They now wait on the event loop (`asyncio.wrap_future`), through one waiter per
+  task reused by every poll. A task the SDK cancelled while `poll_task` waited on it (its runner closed under it) now
+  reads as `failed`, "cancelled", instead of the call dying as if the client had cancelled it.
 - **The batch template's check is a lint, and says so** (code review 2026-12, #15; the user's decision, 2026-12-03).
   The ~500-line reading of bash's grammar promised that a row's value never runs as code, and the review ran one as
   code in six forms it allowed: `perl -ne {x}`, `perl -le {x}`, `python3 -Ic {x}`, `python3 -Sc {x}`,
@@ -84,10 +90,16 @@ installed plugin only when that version changes); git tags mark releases.
   `{name}` still becomes `"$HPCB_F_name"`, one word of data where it is a bare word of an ordinary command. The lint
   refuses a placeholder inside quotes or a here-document, in arithmetic, `[[ ]]`, `${…}`, an array subscript or
   assignment, or backticks; as a shell's `-c` code or an interpreter's code flag, combined ones included (`python3
-  -Ic`, `perl -ne`); in a command that evaluates its arguments (`eval`, `source`, `trap`, `let`, `read`, `declare`…);
-  and in an assignment when the template declares an integer variable. It no longer refuses a value piped or
+  -Ic`, `perl -ne`) and attached ones too (`python3 -c{x}`, `node --eval={x}`) — but only while every word between the
+  interpreter and the flag is its own option, so a script's own option after its path is the script's (`python
+  train.py -c {x}`, `perl script.pl -file {x}`, `bash run.sh -config {x}` are no longer refused); as a `>&`/`<&`
+  target; in a command that evaluates its arguments (`eval`, `source`, `trap`, `let`, `read`, `declare`…) — except a
+  declaration's assignment value (`export OMP_NUM_THREADS={x}`, `readonly OUT={x}`) unless `-a`/`-A`/`-i`/`-n` make
+  bash evaluate it, and a redirection's file (`mapfile -t l < {x}`); and in an assignment when the template declares
+  an integer variable. It no longer refuses a value piped or
   here-stringed into a shell or interpreter (`echo {x} | sh`), one in a wrapper's option slot (`env {x}`, `printf {x}`),
-  `ssh`/`watch` arguments, `awk`/`sed` programs, `test -v`, or `$HPCB_F_x` written into code by hand. As with
+  `ssh`/`watch` arguments, `awk`/`sed` programs, `test -v` or `printf -v`'s variable name (whose subscript bash
+  evaluates), or `$HPCB_F_x` written into code by hand. As with
   `run_shell`, the template is the agent's own code: the module doc, `run_batch`'s description (which had still
   promised that piping a value into an interpreter is refused), the skill and the vault now say plainly that the lint
   catches obvious mistakes and is not a security boundary. A row value starting with `-` is still named in run_batch's
@@ -97,8 +109,10 @@ installed plugin only when that version changes); git tags mark releases.
   and neither their removal nor their creation was checked: a file another user planted there swallowed the row's
   output while its result said rc 0 with 0 bytes, and an unusable TMPDIR failed every row with a bare rc 1. They now
   live in a directory of the row's own (`mktemp -d`, mode 700), removed with the row; a `mktemp` or `mkfifo` that fails
-  fails the row with its own words. The wrapper's own stderr now goes to `.wrapper.err` in the attempt directory
-  instead of `/dev/null`, and a failed row whose result has no output and no reason quotes its end in `error`.
+  answers with its own words that the row ran nothing (`why: tmpdir`), so the row goes back to the backlog and the
+  batch pauses naming the node's TMPDIR, as a slot lock directory's refusal does. The wrapper's own stderr now goes to
+  `.wrapper.err` in the attempt directory instead of `/dev/null`, and a failed row whose result has no output and no
+  reason quotes its end in `error`.
 - **The block's cached end time is private too** (code review 2026-12). Every row's wrapper, a campaign's chunks and
   the canary cached the block's end at a predictable name in the node's shared TMPDIR (`hpcb-end-<job>`), and believed
   it whenever `SLURM_JOB_END_TIME` is unset (PBS, older Slurm): a file another user planted there made the walltime
@@ -107,21 +121,25 @@ installed plugin only when that version changes); git tags mark releases.
 - **A late batch result no longer makes the walltime gate overstate the block's time** (code review 2026-12, #17). A
   row's result says how long its block had left when the row ended, and the gate took every result as fresh: one
   pulled late by REST (the laptop asleep, a restart) made it believe 900 s were left when 49 s were, and it admitted a
-  row into a block that was ending (#204's pattern). Every result line now carries `ended` (when the wrapper wrote
-  it), and the block's end is counted from it (from now when the worker's clock is ahead).
+  row into a block that was ending (#204's pattern). Every result line now carries `ended` (when its time left was
+  read, so a row that waited for a busy slot first no longer adds that wait), and the block's end is counted from it
+  (from now when the worker's clock is ahead). Not covered: a late result from an EARLIER block, read once the block
+  in front has changed.
 - **After a restart, a non-idempotent batch row is never run twice** (code review 2026-12, #25). A row in flight with no
   task id that no recorded task group listed was sent again as "never sent", but a runner rebuilt just before the
   server died records its new task group only at its next pass, so the row may have run. Such a row is now sent again
-  only when the batch is `idempotent`, the rule a submit of unknown fate already followed; otherwise it stays in
-  flight, is presumed lost in time, and a result that arrives still settles it. A campaign's pool follows the same
-  rule: a non-idempotent chunk a dead server sent, absent from every recorded task group, is no longer sent back to
-  the backlog; it is settled `lost` on that evidence (it may have run), as a row its chunk said nothing of is.
+  only when the batch is `idempotent`, the rule a submit of unknown fate already followed; otherwise it is settled
+  `lost` at once, its evidence saying its fate is unknown (it may have run) and that it was not sent again — kept in
+  flight, it was presumed lost, held its slot, and the batch never finished. A campaign's pool follows the same rule:
+  a non-idempotent chunk a dead server sent, absent from every recorded task group, is settled `lost` the same way.
 - **A built env links to a uv-managed Python only** (code review 2026-12, #26). `uv venv --python X.Y` takes the first
   X.Y it finds on the login node's PATH, which can be a conda base, a module's Python or `/usr/bin`'s that compute
   nodes lack; every row there then failed with rc 127 while the env read `ready`. The build now passes
   `--python-preference only-managed`, so the env's Python is uv's own under `$HOME` (fetched once if none is
   installed). A login node that cannot download one now fails the build, naming why, where it had linked a system
-  Python. Envs built before keep their key and are not rebuilt.
+  Python. That step runs without the login node's `UV_MANAGED_PYTHON`/`UV_NO_MANAGED_PYTHON`, beside which uv refuses
+  the flag. Envs built before keep their key and are not rebuilt, so one linked to a login-node Python stays so:
+  delete it (its directory under the env root) to have it built again.
 - **SSH works for a user whose login shell is tcsh or csh** (code review 2026-12, #10). sshd runs every remote command
   with the user's login shell, and tcsh and csh refuse a newline inside single quotes and expand `!` even there. For such
   a user each bring-up built a whole endpoint venv, then failed to put it in place and left the `.build.<token>` copy in
