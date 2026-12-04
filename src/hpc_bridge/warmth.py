@@ -77,6 +77,7 @@ from .notices import (
     _block_terms,
     _no_account_failure,
     _queue_word,
+    _scheduler_refused,
     _spend_floor_guidance,
     _submit_rejected,
     _submit_rejection_cause,
@@ -1031,8 +1032,9 @@ def _void_rejected(app: AppCtx, rt: ShapeRuntime) -> None:
     uec = rt.user_endpoint_config
     c = rt.last_canary
     # what the re-ask and the stop refer back to: the submit command's answer the check carried, in brief
-    cause = _submit_rejection_cause(c.error if c is not None else None, c.submit if c is not None else None)
-    rt.rejected = (cause, uec.get("partition"), uec.get("account"))
+    error, submit, whole = (c.error, c.submit, c.block_error) if c is not None else (None, None, None)
+    rt.rejected = (_submit_rejection_cause(error, submit, whole), uec.get("partition"), uec.get("account"),
+                   _scheduler_refused(error, submit))
     rt.rejected_size = _block_size(app, uec)[0].key()  # what it held too: the same terms again are refused again
     rt.spend_confirmed = False
     rt.warm_confirmed_at = rt.last_proof_at = rt.clock_stopped_at = None

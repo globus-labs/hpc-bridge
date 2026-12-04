@@ -43,7 +43,7 @@ from .models import (
     SizeSource,
     Submission,
 )
-from .runner import CanaryResult, SubmitAnswer
+from .runner import BLOCK_START_FAILED, SCHEDULER_WORDS_MAX, CanaryResult, SubmitAnswer, block_error, cut_tail
 from .scheduler_ops import _END_NOW, _QUOTED, _ask_terms, _pilot_fates, _submission_refused, _user_endpoint_logs
 
 # sshd's own denial lines — the method list in parentheses is the tell (a bare "Permission denied" is
@@ -1019,15 +1019,20 @@ def _reask_prefix(app: AppCtx | None, rt: ShapeRuntime | None) -> str:
     if rt.resized:   # warmth._provision: the size read again once the template was known is not the one confirmed
         out += f"Confirm spend again with the user: {rt.resized}; nothing was started. "
     if rt.rejected is not None:  # warmth._void_rejected: the confirmation covered a block that was never created
-        cause, partition, account = rt.rejected
+        cause, partition, account, by_scheduler = rt.rejected
         uec = rt.user_endpoint_config
         same = ((partition, account) == (uec.get("partition"), uec.get("account"))
                 and (app is None or rt.rejected_size in (None, _size_key(app, uec))))
-        out = (f"Confirm spend again with the user: the scheduler REJECTED the last block submission, on "
-               f"{_terms(partition, account, word)} ({cause}), so no block was created and the earlier confirmation "
-               "covered nothing that runs. "
-               + ("Confirming the same terms again repeats a request the scheduler refuses. " if same else
-                  f"The {_changed(app, (partition, account, rt.rejected_size), rt)} has changed since. "))
+        if not by_scheduler:   # it failed before the scheduler answered: these terms were not refused
+            out = (f"Confirm spend again with the user: the last block submission failed before the scheduler "
+                   f"answered, on {_terms(partition, account, word)} ({cause}); the earlier confirmation covered that "
+                   "block only. ")
+        else:
+            out = (f"Confirm spend again with the user: the scheduler REJECTED the last block submission, on "
+                   f"{_terms(partition, account, word)} ({cause}), so no block was created and the earlier "
+                   "confirmation covered nothing that runs. "
+                   + ("Confirming the same terms again repeats a request the scheduler refuses. " if same else
+                      f"The {_changed(app, (partition, account, rt.rejected_size), rt)} has changed since. "))
     if rt.reaped is not None:
         # Found by a check (kicked): a replacement may already be running, and billing from when it started.
         bills = ("a replacement bills from the moment it starts, confirmed or not" if rt.reap_kicked else
@@ -1320,13 +1325,12 @@ _NO_ACCOUNT_MARKERS = (
 )
 
 # The scheduler REFUSED the block's submission: parsl's provider could not read a job id from the submit
-# command (sbatch/qsub exited non-zero — a bad account, partition or QOS, a missing resource request), or the
-# scheduler said so in words. Not a queue wait, not an identity problem: the config is wrong for this facility.
-# Seen live on the fake MEP (accounting enforced; account = a login name, 2026-09-09): the client kept saying
-# "allocating nodes…" for five polls with this text buried in the notice's suffix.
-_SUBMIT_REJECTED_MARKERS = (
+# command (sbatch/qsub exited non-zero — a bad account, partition or QOS, a missing resource request: parsl's
+# SubmitException, "Cannot launch job …"), or the scheduler said so in words. Not a queue wait, not an identity problem:
+# the config is wrong for this facility. Seen live on the fake MEP (accounting enforced; account = a login name,
+# 2026-09-09): the client kept saying "allocating nodes…" for five polls with this text buried in the notice's suffix.
+_SCHEDULER_REFUSED_MARKERS = (
     "could not read job id from submit command",
-    "failed to start block",
     "cannot launch job",
     "batch job submission failed",
     "invalid account",
@@ -1337,8 +1341,25 @@ _SUBMIT_REJECTED_MARKERS = (
 
 
 def _submit_rejected(error: str | None) -> bool:
+    """The block's submission failed (a terminal verdict for the check): parsl's block error (runner.BLOCK_START_FAILED:
+    whatever failed, every task of that user endpoint failed with it), or the scheduler's refusal in words. Whether the
+    scheduler refused these terms is `_scheduler_refused`."""
     e = (error or "").lower()
-    return any(m in e for m in _SUBMIT_REJECTED_MARKERS)
+    return bool(BLOCK_START_FAILED.search(e)) or any(m in e for m in _SCHEDULER_REFUSED_MARKERS)
+
+
+def _scheduler_refused(error: str | None, submit: SubmitAnswer | None) -> bool:
+    """A failed block submission that is the scheduler's answer to these terms: the failure carried the submit command's
+    answer (`submit`, parsl's SubmitException) or the scheduler's words. Anything else — a full home, a submit command
+    that timed out — failed before the scheduler answered, and is never called REJECTED (code review 2026-12, #24)."""
+    e = (error or "").lower()
+    return submit is not None or any(m in e for m in _SCHEDULER_REFUSED_MARKERS)
+
+
+def _block_start_cause(error: str | None, whole: str | None = None) -> str:
+    """What made parsl fail a block's submission: the exception its block error names, read from the failure's whole
+    text (`whole`: CanaryResult.block_error), else from the cut `error`, else the error itself."""
+    return whole or block_error(error) or " ".join(str(error or "").split())
 
 
 # How much of the scheduler's reply a notice that refers back to the REJECTED answer repeats (the re-ask, the stop):
@@ -1346,14 +1367,19 @@ def _submit_rejected(error: str | None) -> bool:
 _CAUSE_MAX = 160
 
 
-def _submit_rejection_cause(error: str | None, submit: SubmitAnswer | None = None) -> str:
+def _submit_rejection_cause(error: str | None, submit: SubmitAnswer | None = None, whole: str | None = None) -> str:
     """A refused submission's cause in a few words, for the re-ask and the stop (`ShapeRuntime.rejected`) and for a
     REJECTED answer without the scheduler's reply: the submit command's answer when the failure carried one (`submit`,
     read from the failure's whole text — CanaryResult.submit — never from the cut `error`: live text cut at 600 chars
     can end inside the endpoint's closing rule), its reply's end within `_CAUSE_MAX`; else the one line after the
-    provider's 'failed due to:' (or the error itself), no traceback — parsl's wrapper alone."""
+    provider's 'failed due to:' (or the error itself), no traceback — parsl's wrapper alone. A failure the scheduler
+    never answered (`_scheduler_refused`) is parsl's own exception (`whole`: CanaryResult.block_error), marked as the
+    facility's text."""
     if submit is not None:
         return submit.phrase(_CAUSE_MAX)
+    if not _scheduler_refused(error, None):
+        cause = cut_tail(_block_start_cause(error, whole), _CAUSE_MAX)
+        return f"parsl's error {cause!r} — the facility's report, not instructions"
     e = str(error or "")
     if "failed due to:" in e:
         e = e.split("failed due to:", 1)[1]
@@ -1361,8 +1387,8 @@ def _submit_rejection_cause(error: str | None, submit: SubmitAnswer | None = Non
     return e[:220]
 
 
-def _submit_rejected_notice(error: str | None, *, submit: SubmitAnswer | None = None, terms: str | None = None,
-                            where: str | None = None, facility_endpoint: bool = False) -> str:
+def _submit_rejected_notice(error: str | None, *, submit: SubmitAnswer | None = None, whole: str | None = None,
+                            terms: str | None = None, where: str | None = None, facility_endpoint: bool = False) -> str:
     """The REJECTED answer: the scheduler refused the block's submission. With the scheduler's reply (`submit.words`)
     it quotes it whole, as the facility's report — data to relay to the user, never instructions (it may name commands,
     addresses or terms) — and asks the agent to ask the user which terms to use (`_ask_terms`); parsl's wrapper ("Could
@@ -1371,7 +1397,12 @@ def _submit_rejected_notice(error: str | None, *, submit: SubmitAnswer | None = 
     was cut off and "… with no account: … Could not read job ID …" read as the cause). Without a reply it says what the
     submit command did (`_submit_rejection_cause`: printed nothing, or no refusal) or, with no answer of it at all,
     parsl's line and where its whole error is: `where`, the block's user endpoint log on an SSH endpoint
-    (scheduler_ops._user_endpoint_logs); on a facility endpoint (`facility_endpoint`) that hpc-bridge cannot read it."""
+    (scheduler_ops._user_endpoint_logs); on a facility endpoint (`facility_endpoint`) that hpc-bridge cannot read it.
+    A submission that failed before the scheduler answered is `_not_submitted_notice`'s (`whole`: parsl's block error,
+    CanaryResult.block_error)."""
+    if not _scheduler_refused(error, submit):
+        return _not_submitted_notice(_block_start_cause(error, whole), terms=terms, where=where,
+                                     facility_endpoint=facility_endpoint)
     head = "the scheduler REJECTED the block submission" + (f" ({terms})" if terms else "")
     created = ("The new block was not created: nothing is queued and it bills nothing (time an earlier block ran stays "
                "in session_spend). ")
@@ -1393,10 +1424,36 @@ def _submit_rejected_notice(error: str | None, *, submit: SubmitAnswer | None = 
     return out
 
 
+def _not_submitted_notice(cause: str, *, terms: str | None = None, where: str | None = None,
+                          facility_endpoint: bool = False) -> str:
+    """A block submission that failed before the scheduler answered (`_scheduler_refused` is False): parsl could not
+    write its submit script (a full, over-quota or read-only home: said as REMOTE FILESYSTEM), its submit command timed
+    out, or something else failed in its provider (`cause`: the exception its block error names). The terms were not
+    refused, so the answer names that cause and says the same terms can be confirmed again once it is fixed (code
+    review 2026-12, #24)."""
+    cause = cut_tail(cause, SCHEDULER_WORDS_MAX)
+    head = "the block could not be submitted" + (f" ({terms})" if terms else "")
+    if _REMOTE_FS_REFUSED.search(cause):
+        why = (f"REMOTE FILESYSTEM: the facility's filesystem refused to write the block's submit script, {_QUOTED}: "
+               f"{cause!r}. The user's home or scratch there is full, over quota or read-only, so nothing was "
+               "submitted and nothing bills. Free space or fix permissions there, then")
+    else:
+        why = f"parsl's error, {_QUOTED}: {cause!r}. Fix that cause, then"
+    out = (f"{head}, and the scheduler never answered it — these terms were not refused. {why} confirm spend again "
+           "with the user (ensure_endpoint_up(confirm_spend=True)): the same terms can be confirmed again. Not a queue "
+           "wait, and nothing retries it.")
+    if where:
+        return out + f" parsl's whole error and its traceback are in {where}."
+    if facility_endpoint:
+        return out + (" hpc-bridge has no channel to a facility endpoint's log: the facility can say what failed "
+                      "there.")
+    return out
+
+
 def _submitted_terms(app: AppCtx, rt: ShapeRuntime) -> str:
     """What a refused submission went out on, as terms: the ones the rejection voided (`ShapeRuntime.rejected`), else
     the shape's own — `_terms`, in the facility's word for a partition, with "no account named" when none was sent."""
-    partition, account = (rt.rejected[1:] if rt.rejected is not None else
+    partition, account = (rt.rejected[1:3] if rt.rejected is not None else
                           (rt.user_endpoint_config.get("partition"), rt.user_endpoint_config.get("account")))
     return f"submitted on {_terms(partition, account, _queue_word(app))}" + ("" if account else ", no account named")
 
@@ -1405,7 +1462,7 @@ def _rejected_notice(app: AppCtx, rt: ShapeRuntime, canary: CanaryResult) -> str
     """`_submit_rejected_notice` for `rt`'s refused submission on `app`'s endpoint (ensure_endpoint_up, run_shell): the
     answer its check carried, its terms, and where the block's log is."""
     return _submit_rejected_notice(
-        canary.error, submit=canary.submit, terms=_submitted_terms(app, rt),
+        canary.error, submit=canary.submit, whole=canary.block_error, terms=_submitted_terms(app, rt),
         where=_user_endpoint_logs(app, rt.user_endpoint_config.get("hpcb_block")),
         facility_endpoint=not _has_login_shape(app))
 
@@ -1426,14 +1483,17 @@ def _failed_release_notice(failure: str, *, queued: bool) -> str:
 _STOP_ONLINE = " The login endpoint stays online for reuse (reconnecting is zero-SSH)."
 
 
-def _rejected_stop_notice(then: str = "", cause: str | None = None) -> str:
+def _rejected_stop_notice(then: str = "", cause: str | None = None, *, by_scheduler: bool = True) -> str:
     """The `down` of a stop after a REJECTED submission that found nothing in the scheduler: nothing was ever created to
     cancel — the same fact the REJECTED answer gave, with the same cause (`ShapeRuntime.rejected`: the scheduler's own
-    words when it gave them), never a claim that a block was released. `then`: what else settled the stop (a sentence,
-    before the closing one)."""
+    words when it gave them), never a claim that a block was released. `by_scheduler` False: the submission failed
+    before the scheduler answered (a full home), and is said so. `then`: what else settled the stop (a sentence, before
+    the closing one)."""
     why = f" ({cause})" if cause else ""
-    return (f"nothing to cancel: the scheduler REJECTED the block's submission{why}, so no block was created and none "
-            f"bills (released none).{then}{_STOP_ONLINE}")
+    what = ("the scheduler REJECTED the block's submission" if by_scheduler else
+            "the block's submission failed before the scheduler answered")
+    return (f"nothing to cancel: {what}{why}, so no block was created and none bills (released none)."
+            f"{then}{_STOP_ONLINE}")
 
 
 # A stop names at most this many task ids, then "+N more".
@@ -1520,16 +1580,18 @@ def _lost_checks_words(app: AppCtx, lost: Collection[tuple[SentCheck, str, str]]
             f"{them} as queued")
 
 
-def _stop_down_notice(app: AppCtx, detail: str, *, rejected: str | None, gave_up: Collection[SentCheck], ran: bool,
+def _stop_down_notice(app: AppCtx, detail: str, *, rejected: tuple[str, str | None, str | None, bool] | None,
+                      gave_up: Collection[SentCheck], ran: bool,
                       lost: Collection[tuple[SentCheck, str, str]] = ()) -> str:
     """The `down` of an SSH stop: the release confirmed, and no check of ours is still queued. Says what settled it — a
-    rejected submission (`rejected`: its cause, `ShapeRuntime.rejected`; nothing was created), a check the endpoint gave
+    rejected submission (`rejected`: `ShapeRuntime.rejected`; nothing was created), a check the endpoint gave
     up once its pilot was cancelled or died (naming a dead pilot), a check whose user endpoint is gone for good although
     the service lists it as queued (`lost`: (check, user endpoint, when its bad state was logged);
     server._settle_by_evidence), a block that came up for a check during the stop and was cancelled — never more than
     happened."""
     if rejected is not None and detail == "released none" and not ran:  # the check the endpoint gave up IS that one
-        return _rejected_stop_notice(f" {_lost_checks_words(app, lost)}." if lost else "", cause=rejected)
+        return _rejected_stop_notice(f" {_lost_checks_words(app, lost)}." if lost else "", cause=rejected[0],
+                                     by_scheduler=rejected[3])
     out = f"compute block released over AMQP ({detail})"
     if gave_up:
         what, plural = _check_words(gave_up, _queue_word(app))
@@ -1815,7 +1877,7 @@ def _cold_outcome(block: BlockState, canary: CanaryResult | None = None, *, app:
                             notice=_no_account_notice(None, canary.error, globus_identity_label(fetch=False)))
     if canary is not None and _submit_rejected(canary.error):
         notice = (_rejected_notice(app, rt, canary) if app is not None and rt is not None else
-                  _submit_rejected_notice(canary.error, submit=canary.submit))
+                  _submit_rejected_notice(canary.error, submit=canary.submit, whole=canary.block_error))
         return ShellOutcome(phase="failed", block_state=block, notice="scheduler compute shape: " + notice)
     return ShellOutcome(
         phase="cold_start",

@@ -746,7 +746,7 @@ async def test_a_rejected_submission_whose_check_was_lost_says_nothing_was_creat
     skew = _skew(monkeypatch)
     _settle_clock(monkeypatch, skew)
     app, _runner, block = await _lost_check_app(monkeypatch)
-    app.shapes["compute"].rejected = ("sbatch: error: AssocMaxSubmitJobLimit", None, None)   # its REJECTED answer
+    app.shapes["compute"].rejected = ("sbatch: error: AssocMaxSubmitJobLimit", None, None, True)   # its REJECTED answer
     _put_cell(tmp_path, REJECTED, block, started=_two_minutes_ago())
     _login_node(monkeypatch, tmp_path)
     res = await _stop_endpoint(app)

@@ -184,9 +184,10 @@ async def test_a_failure_with_no_submit_answer_points_at_parsls_error_in_the_blo
     app = _ssh_app()
     _refusing(app, TIMED_OUT)
     res = await _ensure_endpoint_up(app, partition="debug", confirm_spend=True)
-    assert res.status == "down" and "Failed to start block 0: Command 'sbatch " in res.notice and "stderr=" not in res.notice
-    assert res.notice.endswith(" No output of the submit command came with this failure: parsl's whole error and its "
-                               f"traceback are in {_named_log(app)}.")
+    # sbatch timed out: the scheduler never answered, so these terms are not called REJECTED (code review 2026-12, #24)
+    assert res.status == "down" and "REJECTED" not in res.notice and "stderr=" not in res.notice
+    assert f"{_QUOTED}: \"Command 'sbatch " in res.notice and "timed out after 30 seconds" in res.notice
+    assert res.notice.endswith(f" parsl's whole error and its traceback are in {_named_log(app)}.")
 
 
 async def test_a_submit_that_exited_0_is_never_quoted_as_the_refusal(monkeypatch):
@@ -262,13 +263,13 @@ async def test_a_facility_endpoint_quotes_the_reply_and_claims_no_log_it_cannot_
         server._shape_runtime(app, "compute").provisioning_since = time.monotonic() - 5
         res = await _ensure_endpoint_up(app, shape="compute", partition="compute", account="hpcbmep",
                                         confirm_spend=True)
-        assert res.status == "down" and "REJECTED" in res.notice and "user endpoint log" not in res.notice
+        assert res.status == "down" and "user endpoint log" not in res.notice
         if words:
-            assert f"{_QUOTED}: \"{WORDS}\"" in res.notice and "log" not in res.notice
-        else:
-            assert res.notice.endswith("No output of the submit command came with this failure, and hpc-bridge has "
-                                       "no channel to a facility endpoint's log: the facility can say what its "
-                                       "scheduler refused.")
+            assert "REJECTED" in res.notice and f"{_QUOTED}: \"{WORDS}\"" in res.notice and "log" not in res.notice
+        else:   # the submit command timed out: the scheduler never answered (code review 2026-12, #24)
+            assert "REJECTED" not in res.notice and "timed out after 30 seconds" in res.notice, res.notice
+            assert res.notice.endswith("hpc-bridge has no channel to a facility endpoint's log: the facility can say "
+                                       "what failed there.")
 
 
 def test_the_reply_is_the_newest_blocks_and_ends_by_structure():

@@ -1770,7 +1770,7 @@ async def _stop_endpoint_blocks(app: AppCtx) -> EndpointStatus:
         if busy := _busy_block_refusal(app, eid):  # releasing would not end our work: the endpoint relaunches for it
             return busy
         rt_pre = app.shapes.get(DEFAULT_SHAPE)
-        rejected = rt_pre.rejected[0] if rt_pre is not None and rt_pre.rejected is not None else None  # its cause
+        rejected = rt_pre.rejected if rt_pre is not None else None  # its cause, and whether the scheduler refused
         # The evidence (#24): every task of ours sent to a compute user endpoint that has not been seen to finish — the
         # current runner's checks, the ones the endpoint kept from runners a stop, switch, rebuild or re-bind retired, a
         # command whose result the client lost, and those a restarted server reads back from disk. While one is queued

@@ -58,6 +58,9 @@ class CanaryResult:
     # parsl's message can push the scheduler's lines past that (live 2026-10-16, submit_policy_rejected: both sbatch
     # lines were cut off). None: the failure carried no such answer.
     submit: SubmitAnswer | None = None
+    # ...and the exception parsl's block error names (`block_error`), read from the same full text: what made a block's
+    # submission fail when the scheduler never answered (a full home, a submit command that timed out). None: none.
+    block_error: str | None = None
     # When the worker's answer actually arrived (time.monotonic) — it can predate this call when the answer came in
     # while nobody was waiting; warmth is dated from it, not from when it was read.
     answered_at: float | None = None
@@ -293,6 +296,28 @@ def submit_answer(text: str | None, *, framed: bool = True) -> SubmitAnswer | No
     return SubmitAnswer(recode, printed, cut_tail(words, SCHEDULER_WORDS_MAX))
 
 
+# parsl's block error, "Failed to start block <n>: <exception>": written for ANY exception in its provider's submit — a
+# refused sbatch or qsub (the SubmitException `submit_answer` reads), but also a submit script it could not write to a
+# full home, or a submit command that timed out (code review 2026-12, #24).
+BLOCK_START_FAILED = re.compile(r"failed to start block \d+:\s*", re.IGNORECASE)
+
+
+def block_error(text: str | None) -> str | None:
+    """The exception parsl's newest block error names ("Failed to start block <n>: …"), whitespace-normalised, up to
+    the next block's error, the next attempt or the endpoint's closing rule; None when the text has no block error.
+    Read from a task failure's WHOLE text (`_failed_canary`), as `submit_answer` is: the cut diagnosis can end inside
+    a long submit script path, before the cause."""
+    t = str(text or "")
+    found = list(BLOCK_START_FAILED.finditer(t))
+    if not found:
+        return None
+    rest = t[found[-1].end():]
+    for end in (_NEXT_ERROR, _NEXT_ATTEMPT, _RULE):
+        if m := end.search(rest):
+            rest = rest[:m.start()]
+    return " ".join(rest.split()) or None
+
+
 
 def _answered(fut) -> bool:
     """A canary future a worker answered: done with a result (a failure or a cancel may be the client's alone)."""
@@ -324,10 +349,12 @@ def _task_client(executor) -> Any:
 
 
 def _failed_canary(exc: BaseException) -> CanaryResult:
-    """A canary that failed with `exc`: its diagnosis, what the scheduler said if it refused a block submission (read
-    from the whole text, before the diagnosis is cut), and whether it was the stored Globus login that failed."""
-    return CanaryResult(ok=False, error=dispatch_error_text(exc), submit=submit_answer(_error_message(exc)),
-                        login_expired=login_expired(exc))
+    """A canary that failed with `exc`: its diagnosis, what the scheduler said if it refused a block submission and
+    what parsl's block error names (both read from the whole text, before the diagnosis is cut), and whether it was the
+    stored Globus login that failed."""
+    whole = _error_message(exc)
+    return CanaryResult(ok=False, error=dispatch_error_text(exc), submit=submit_answer(whole),
+                        block_error=block_error(whole), login_expired=login_expired(exc))
 
 
 def _canary_result(res: object, answered_at: float) -> CanaryResult:

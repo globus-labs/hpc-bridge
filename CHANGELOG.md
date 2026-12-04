@@ -43,6 +43,14 @@ installed plugin only when that version changes); git tags mark releases.
   messages (a pass that failed, a chunk not sent, a REST pull that failed, no client to read tasks) printed to stdout,
   which carries the server's JSON-RPC; the pass failure repeated every few seconds while Globus Compute was
   unreachable. They go to stderr, as every other module's do.
+- **A block that failed before the scheduler answered is no longer called REJECTED** (code review 2026-12, #24).
+  parsl writes "Failed to start block" for any failure in its submit, a submit script it could not write to a full
+  home included, and every one read as "the scheduler REJECTED these terms … ask which terms to use, do not retry
+  unchanged"; the re-ask and the stop repeated it. Only a failure that carries the submit command's answer, or the
+  scheduler's own words, is REJECTED now. Any other is still a terminal `down`, worded "the block could not be
+  submitted", with parsl's cause quoted (read from the whole failure, past the 600-character diagnosis): REMOTE
+  FILESYSTEM words for a full or read-only filesystem, and the same terms can be confirmed again once it is fixed. A
+  submit command that timed out is now said this way too.
 <!-- /PR E -->
 - **SSH works for a user whose login shell is tcsh or csh** (code review 2026-12, #10). sshd runs every remote command
   with the user's login shell, and tcsh and csh refuse a newline inside single quotes and expand `!` even there. For such
