@@ -5,14 +5,17 @@
 2. (C1) A swarm is bound to the facility and endpoint it was asked on: the terms the user confirms (and the sign-in
    page) name the machine, and a collect while another facility or endpoint is bound is refused, naming both —
    nothing is laid down or submitted anywhere.
+3. (C4) One command at a time in a node's session, as in a block's (#18): a second command while the first still
+   runs is refused (`busy_session`), naming the first's poll handle; the same request again is still that request, and
+   another session runs at once.
 """
 from __future__ import annotations
 
 import pytest
 
 from tests.swarm_world import pbs_world
-from tests.test_swarm_phase2 import COORD, _fake_globus
-from tests.test_swarm_phase3 import SHARED, _as
+from tests.test_swarm_phase2 import COORD, W1, _fake_globus
+from tests.test_swarm_phase3 import SHARED, _as, _assign, _on, _running
 from tests.test_swarm_phase3 import pytestmark as _phase3_marks
 
 pytestmark = _phase3_marks
@@ -91,3 +94,33 @@ async def test_a_swarm_is_collected_only_on_the_facility_and_endpoint_the_user_c
     out = await _as(wa.app, COORD, "open_swarm", swarm_id=sid)
     assert out.phase == "open", out
     assert len(_swarm_qsubs(wa)) == 1 and not _swarm_qsubs(wb)
+
+
+# ---- 3. (C4) one command at a time in a node's session ---------------------------------------------------------------------
+
+async def test_a_node_session_runs_one_command_at_a_time(tmp_path, monkeypatch):
+    from hpc_bridge import swarm_nodes
+
+    g = _fake_globus(monkeypatch)
+    w = pbs_world(tmp_path)
+    sid = (await _running(w, g, monkeypatch)).swarm.swarm_id
+    monkeypatch.setattr(swarm_nodes, "NODE_WAIT_S", 0.5)
+    h = (await _assign(w, sid, "w1")).handle
+    d1 = tmp_path / "d1"
+    d1.mkdir()
+    slow = f"cd {d1}; export HPCB_A=1; sleep 2"
+    first = await _on(w, W1, h, slow)                                       # configure, say: still running
+    assert first.phase == "running", first
+    second = await _on(w, W1, h, "pwd; export HPCB_B=2")                    # the agent's next step, same session
+    assert second.phase == "refused" and second.reason == "busy_session", second
+    assert first.task_id in (second.notice or ""), second.notice            # the poll handle of the one running
+    again = await _on(w, W1, h, slow)                                       # a retry of the first: the same request
+    assert again.phase == "running" and again.task_id == first.task_id, again
+    other = await _on(w, W1, h, "echo other", session_id="b")               # another session runs at once
+    assert other.phase == "complete" and "other" in other.stdout, other
+    done = await _as(w.app, W1, "poll_task", task_id=first.task_id, wait=5)
+    assert done.phase == "complete", done
+    after = await _on(w, W1, h, "pwd; echo A=${HPCB_A:-unset} B=${HPCB_B:-unset}")
+    assert str(d1) in after.stdout and "A=1 B=unset" in after.stdout, after   # the refused one never ran
+    third = await _on(w, W1, h, "pwd; export HPCB_B=2")                     # sent again once free: it runs
+    assert third.phase == "complete" and "same request" not in (third.notice or ""), third

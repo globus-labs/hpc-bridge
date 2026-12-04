@@ -1223,6 +1223,12 @@ async def node_shell(app: AppCtx, agent: Agent, handle: str, command: str, sessi
     try:
         got = await ex.call(cp, "run", {"session": session, "command": command, "request": request},
                             timeout=bound)
+        if got.get("refused") == "busy":   # as a block's session refuses it (#18): nothing ran, nothing is pending
+            led.update_request(request, returned=1)
+            return _shell_refusal("busy_session", (
+                f"Nothing was run: session {session!r} on this node still runs a command (poll_task(\"{handle}."
+                f"{got.get('ticket')}\")). Poll it, or run in another session_id: two commands can't share one "
+                "session's cwd/env at once."))
         if "ticket" not in got:
             return _shell_refusal("swarm_closed" if "stopping" in str(got) else "invalid",
                                   f"The node refused the command: {got.get('refused')}")

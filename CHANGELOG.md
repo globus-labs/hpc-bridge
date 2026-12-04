@@ -15,6 +15,9 @@ installed plugin only when that version changes); git tags mark releases.
     queue names) submitted there, and the next look closed the swarm while that job still queued. The terms, the
     `hpc-bridge confirm` text and the sign-in page now name the facility and endpoint, and a collect bound to another
     is refused (`other_facility`), naming both; nothing is laid down or submitted.
+  - One command at a time in a node's session, as in a block's (#18). `run_shell(node=…)` ran a second command
+    beside one still running, and the later to end overwrote the other's `cd` and `export`. It is now refused
+    (`busy_session`), naming the running command's poll handle; another session on the node still runs at once.
 
 ## 0.1.28 — 2026-12-04 — agent swarms on one shared job (live on Aurora); campaign pools (fake clusters only); the code review's fixes: spend never understated, state that survives, tcsh and csh logins (live on Anvil), one command per session, a lint for batch templates
 

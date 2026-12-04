@@ -148,6 +148,9 @@ class Node:
     def _run(self, session: str, command: str, request: str | None) -> dict[str, Any]:
         if request and request in self.requests:
             return {"ticket": self.requests[request]}
+        busy = next((c.ticket for c in self.commands.values() if c.session == session and c.proc.poll() is None), None)
+        if busy is not None:   # one command at a time in a session: two would race on its cwd and env files
+            return {"refused": "busy", "ticket": busy}
         sd = self._session_dir(session)
         self.n += 1
         ticket = str(self.n)
