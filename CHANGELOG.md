@@ -153,6 +153,11 @@ installed plugin only when that version changes); git tags mark releases.
   live in a directory of the row's own (`mktemp -d`, mode 700), removed with the row; a `mktemp` or `mkfifo` that fails
   fails the row with its own words. The wrapper's own stderr now goes to `.wrapper.err` in the attempt directory
   instead of `/dev/null`, and a failed row whose result has no output and no reason quotes its end in `error`.
+- **A late batch result no longer makes the walltime gate overstate the block's time** (code review 2026-12, #17). A
+  row's result says how long its block had left when the row ended, and the gate took every result as fresh: one
+  pulled late by REST (the laptop asleep, a restart) made it believe 900 s were left when 49 s were, and it admitted a
+  row into a block that was ending (#204's pattern). Every result line now carries `ended` (when the wrapper wrote
+  it), and the block's end is counted from it (from now when the worker's clock is ahead).
 
 ### Testing
 - **Six timing-sensitive tests no longer depend on the machine's speed** (load-flaky on CI's py3.14 jobs, 2026-11-11).

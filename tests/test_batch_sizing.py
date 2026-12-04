@@ -135,8 +135,10 @@ async def _yes(app, n: int = 6, **kw):
 
 
 def _report(index: int, attempt: int = 1, *, rc: int = 0, **extra):
+    """A fresh result: written now (`ended`, from which its remaining_s counts — code review C2), its row 2 s long."""
+    now = int(time.time())
     rep = {"index": index, "attempt": attempt, "rc": rc, "tail_b64": "", "stderr_tail_b64": "", "job": "101",
-           "host": "c1", "workers": 5, "remaining_s": 800, "started": 1000, "ended": 1002, **extra}
+           "host": "c1", "workers": 5, "remaining_s": 800, "started": now - 2, "ended": now, **extra}
     return _Res(0, "HPCB_RESULT " + json.dumps(rep) + "\n", "")
 
 

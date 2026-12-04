@@ -540,7 +540,7 @@ __hb_host=$(hostname 2>/dev/null)
 __hb_out() {
   printf '@@MARK@@ {"index": @@I@@, "attempt": @@N@@, "job": "%s", "host": "%s", "workers": "%s"' \
     "$__hb_j" "$__hb_host" "${PARSL_WORKER_COUNT:-}" >&3
-  printf ', "remaining_s": %s%s}\n' "${__hb_rem:-null}" "$1" >&3
+  printf ', "remaining_s": %s, "ended": %s%s}\n' "${__hb_rem:-null}" "$(date +%s)" "$1" >&3
 }
 __hb_fail() {
   __hb_out ', "rc": 1, "error_b64": "'"$(printf %s "$1" | base64 | tr -d '\n')"'"'
@@ -844,7 +844,7 @@ case "$__hb_od" in ''|*[!0-9]*) __hb_od=0;; esac
 __hb_tr=false; [ "$__hb_od" -gt 0 ] && __hb_tr=true
 __hb_tl=$(base64 < "$__hb_a/.stdout.tail" | tr -d '\n')
 __hb_el=$(base64 < "$__hb_a/.stderr.tail" | tr -d '\n')
-__hb_r=", \"rc\": $__hb_rc, \"started\": $__hb_start, \"ended\": $(date +%s)"
+__hb_r=", \"rc\": $__hb_rc, \"started\": $__hb_start"
 __hb_r="$__hb_r, \"stdout_path\": \"$__hb_a/stdout\", \"stdout_bytes\": ${__hb_ob:-0}"
 __hb_r="$__hb_r, \"stdout_dropped\": $__hb_od, \"truncated\": $__hb_tr, \"why\": \"$__hb_why\""
 __hb_r="$__hb_r, \"tail_b64\": \"$__hb_tl\", \"stderr_tail_b64\": \"$__hb_el\""
@@ -1154,6 +1154,7 @@ class TaskReport:
     workers: int | None = None
     remaining_s: float | None = None
     started: float | None = None
+    ended: float | None = None          # when the wrapper wrote this result (the worker's clock): remaining_s's "now"
     duplicate: bool = False
     cancelled: bool = False
     no_space: bool = False
@@ -1217,7 +1218,7 @@ def parse_result(stdout: str | None) -> TaskReport | None:
                 if isinstance(d.get("stdout_bytes"), int) else None, truncated=bool(d.get("truncated")),
                 job=str(d["job"]) if d.get("job") else None, host=d.get("host") or None,
                 workers=int(workers) if workers else None, remaining_s=_num(d.get("remaining_s")),
-                started=_num(d.get("started")), duplicate=bool(d.get("duplicate")),
+                started=_num(d.get("started")), ended=_num(d.get("ended")), duplicate=bool(d.get("duplicate")),
                 cancelled=bool(d.get("cancelled")) or d.get("why") == "cancelled",
                 no_space=bool(d.get("no_space")), timed_out=d.get("why") == "timeout",
                 error=_b64(d["error_b64"]) if d.get("error_b64") else d.get("error"),
@@ -3515,7 +3516,9 @@ def _default_memory_killed(app: AppCtx, run: _Run, index: int, b: dict[str, Any]
 def _learn_block(app: AppCtx, run: _Run, rep: TaskReport) -> None:
     led = ledger_of(app)
     if rep.remaining_s is not None:
-        run.block_end_at = _now() + rep.remaining_s
+        # remaining_s held when the wrapper wrote its result (`ended`): a result delivered late (REST after the laptop
+        # slept, a restart) never reads as fresh, and a worker clock ahead of ours adds no time (code review C2)
+        run.block_end_at = (_now() if rep.ended is None else min(_now(), rep.ended)) + rep.remaining_s
     if rep.job:
         if run.block_job != rep.job:
             run.block_job = rep.job
