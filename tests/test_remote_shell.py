@@ -6,6 +6,7 @@ here; the ones not installed skip."""
 from __future__ import annotations
 
 import os
+import pwd
 import shutil
 import subprocess
 from pathlib import Path
@@ -47,7 +48,7 @@ _SCRIPT = ("x='a!b'; echo \"$x\"\n"
 
 
 @pytest.mark.parametrize("login", [False, True])
-@pytest.mark.parametrize("shell", ["sh", "dash", "bash", "zsh", "ksh", "tcsh", "csh", "fish"])
+@pytest.mark.parametrize("shell", ["sh", "dash", "bash", "zsh", "ksh", "tcsh", "csh", "bsd-csh", "fish"])
 async def test_a_script_reaches_bash_as_written_through_any_login_shell(shell, login, tmp_path, monkeypatch):
     home = _login(tmp_path, monkeypatch, shell)
     want = subprocess.run(["bash", "-c", _SCRIPT], input="from stdin\n", capture_output=True, text=True, check=False,
@@ -94,7 +95,7 @@ _QSTAT_F = ("Job Id: 4711.pbs01\n"
             "    Output_Path = login:/home/u/other.stdout\n")
 
 
-@pytest.mark.parametrize("shell", ["tcsh", "csh", "sh"])
+@pytest.mark.parametrize("shell", ["tcsh", "csh", "bsd-csh", "sh"])
 async def test_a_pbs_teardown_cancels_its_blocks_through_any_login_shell(shell, tmp_path, monkeypatch):
     # the cancel is the teardown's "blocks released" backstop: under tcsh its `sed '$!ba'` never ran qstat
     bin_ = tmp_path / "bin"
@@ -108,9 +109,22 @@ async def test_a_pbs_teardown_cancels_its_blocks_through_any_login_shell(shell, 
     assert (bin_ / "qdel.log").read_text().split() == ["4711.pbs01"]
 
 
-@pytest.mark.parametrize("shell", ["tcsh", "csh", "sh"])
+@pytest.mark.parametrize("shell", ["tcsh", "csh", "bsd-csh", "sh"])
 async def test_the_discovery_probe_runs_through_any_login_shell(shell, tmp_path, monkeypatch):
-    # the real probe, on this machine (read-only: it finds no scheduler here): a BYO user on tcsh got no proposal
-    _login(tmp_path, monkeypatch, shell)
+    # the real probe, on this machine (read-only: it finds no scheduler here): a BYO user on tcsh got no proposal.
+    # It must run to its end and read its facts, not merely start (review round 2)
+    home = _login(tmp_path, monkeypatch, shell)
+    said: list[str] = []
+    real = discovery.ssh_exec
+
+    async def watched(*args, **kw):
+        rc, out, err = await real(*args, **kw)
+        said.append(out)
+        return rc, out, err
+
+    monkeypatch.setattr(discovery, "ssh_exec", watched)
     draft, notes = await discovery.discover_facility_details(SshTarget("login"))
+    facts = discovery._collect(said[0])
+    assert "HPCB_PROBE_END" in said[0], said[0][-300:]
+    assert facts["USER"] == pwd.getpwuid(os.getuid()).pw_name and facts["HOME"] == str(home)
     assert draft.ssh_host == "login" and any(n.startswith("scheduler:") for n in notes)

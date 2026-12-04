@@ -131,7 +131,7 @@ async def _seed_command(monkeypatch, tmp_path, *, replace_ours: bool, gce_python
     return remote.remote_bash(next(c for c in calls if "base64 -d" in c))   # what the user's login shell is handed
 
 
-@pytest.mark.parametrize("shell", ["/bin/sh", "/bin/tcsh", "/bin/zsh"])
+@pytest.mark.parametrize("shell", ["/bin/sh", "/bin/tcsh", "/bin/bsd-csh", "/bin/zsh"])
 async def test_the_no_clobber_write_holds_in_any_login_shell(shell, tmp_path, monkeypatch):
     # The command runs in the user's LOGIN shell. Under tcsh an `if [ … ]` line was a syntax error that still ran the
     # write (a silent overwrite); it now reaches bash as written whatever the login shell is (`remote_bash`).
@@ -167,7 +167,7 @@ def _sqlite_store(path, tokens: int) -> None:
     c.close()
 
 
-@pytest.mark.parametrize("shell", ["/bin/sh", "/bin/tcsh", "/bin/zsh"])
+@pytest.mark.parametrize("shell", ["/bin/sh", "/bin/tcsh", "/bin/bsd-csh", "/bin/zsh"])
 async def test_an_empty_store_left_by_whoami_is_replaced_and_one_with_tokens_is_not(shell, tmp_path, monkeypatch):
     # `globus-compute-endpoint whoami` on a node where nobody has logged in CREATES an empty storage.db and fails; the
     # no-clobber check then refused every first SSH bring-up (live 2026-10-06). An empty store holds no credential.
@@ -194,7 +194,7 @@ async def test_an_empty_store_left_by_whoami_is_replaced_and_one_with_tokens_is_
     assert out.returncode == 3 and store.read_text() == "not sqlite"
 
 
-@pytest.mark.parametrize("shell", ["/bin/sh", "/bin/tcsh"])
+@pytest.mark.parametrize("shell", ["/bin/sh", "/bin/tcsh", "/bin/bsd-csh"])
 async def test_the_emptiness_check_uses_the_gce_python_and_says_when_it_cannot_check(shell, tmp_path, monkeypatch):
     # the login node's plain PATH may have no python3 with sqlite3 (review of the fix): the check tries the gce
     # environment's python3 first, and with none at all it refuses as UNCHECKED, not as "has tokens"

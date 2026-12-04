@@ -777,7 +777,7 @@ async def test_real_a_first_build(box):
     assert _leftovers(box) == [] and (box["home"] / "keep.txt").read_text() == "not yours"
 
 
-@pytest.mark.parametrize("shell", ["tcsh", "csh", "sh"])
+@pytest.mark.parametrize("shell", ["tcsh", "csh", "bsd-csh", "sh"])
 async def test_real_a_first_build_over_ssh_whatever_the_login_shell(box, shell, monkeypatch):
     # code review 2026-12 #10: sshd hands every step to the user's login shell; tcsh/csh refused the multi-line claim,
     # so each bring-up built a whole venv, then failed and left its `.build.<token>` behind
