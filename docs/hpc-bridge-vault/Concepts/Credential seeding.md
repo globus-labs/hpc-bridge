@@ -7,11 +7,11 @@
 > placed it (a stale copy of ours is refreshed), and the connect explains whoami's error instead. A store with NO tokens
 > is replaced: `whoami` creates exactly that (an empty SQLite store) on a node where nobody has logged in — the first
 > live run of 0.1.18 (2026-10-06) refused every first bring-up on it. The emptiness test is a read-only sqlite count in
-> the same `sh -c` as the write, run by the gce environment's `python3` (noted by `whoami`) and then the plain PATH's;
+> the same command as the write, run by the gce environment's `python3` (noted by `whoami`) and then the plain PATH's;
 > an unreadable file or a missing table keeps the store, and with no python3 that has sqlite3 the connect says it
 > could not check (`HPCB_UNCHECKED`) rather than "has tokens". The check and the `rm` are not atomic: a store being
-> created by a hand-run `globus-compute-endpoint login` in that instant could be replaced (it holds no tokens yet). The check-and-write runs under `sh -c`
-> (the login shell may be tcsh or fish). Only a store hpc-bridge placed is marked `seeded_credentials` and wiped.
+> created by a hand-run `globus-compute-endpoint login` in that instant could be replaced (it holds no tokens yet). The check-and-write reaches bash
+> as written whatever the login shell (tcsh, fish…: `remote_bash`, [[facility-remote]]). Only a store hpc-bridge placed is marked `seeded_credentials` and wiped.
 
 > [!abstract] In one line
 > On first connect we build a **least-privilege `storage.db`** locally — only the two tokens an endpoint needs to `start` — and ship it to the remote `~/.globus_compute/storage.db` (`0700`/`0600`), so the daemon authenticates non-interactively without us copying our whole credential.

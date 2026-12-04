@@ -38,6 +38,22 @@ installed plugin only when that version changes); git tags mark releases.
   crashed the server's import. They are fixed at their old defaults (30 s, 30 s and 256 MB).
 
 ### Fixed
+- **SSH works for a user whose login shell is tcsh or csh** (code review 2026-12, #10). sshd runs every remote command
+  with the user's login shell, and tcsh and csh refuse a newline inside single quotes and expand `!` even there. For such
+  a user each bring-up built a whole endpoint venv, then failed to put it in place and left the `.build.<token>` copy in
+  `$HOME`; a PBS teardown's block cancel (its `sed '$!ba'`) cancelled nothing; and a bring-your-own probe failed.
+  Every script now travels as one line of base64 that bash decodes (`remote_bash`), which every login shell passes on
+  untouched, and the PBS cancel joins `qstat -f`'s wrapped lines in Python.
+- **A PBS probe counts every node** (code review 2026-12, #13). It kept the first 4,000 lines of `pbsnodes -a`, about
+  130 nodes of a 560-node cluster, so a valid `nodes=200` was refused as more than the queue has. The login node now
+  counts the nodes of each shape and sends one row per shape.
+- **A decorated module name no longer breaks the proposed env_setup** (code review 2026-12, #14). Lmod's terse
+  `module -t avail` marks an alias `python/3.13(@python/3.13.4)` and Environment Modules a default `(default)`; the
+  proposal pasted that into `module load …`, a bash syntax error. The decoration is dropped, a forbidden module (`<F>`,
+  `<NF>`) is no longer proposed, and the name is quoted.
+- **The discovery probe stays inside its SSH time limit** (code review 2026-12, slice 4 E1). Its capped steps could add
+  up past the 120 s bound, and a timeout lost every fact. No capped step now starts in the last 30 s, and the PBS
+  commands run only on PBS (a Slurm site's slurm-torque wrappers spent up to 45 s on them for nothing).
 - **A billed block that could not be recorded for later sessions is said** (code review 2026-12, #7). With the state
   directory on a network filesystem (NFS, Lustre, GPFS), or when the write failed, the record of billed blocks wrote
   nothing and said nothing, so the next session said "Nothing is started or billed yet" while the block billed. The
