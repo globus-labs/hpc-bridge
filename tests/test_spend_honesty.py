@@ -322,8 +322,8 @@ def test_8_the_ceiling_kills_the_command_it_cuts(tmp_path, monkeypatch):
         def __init__(self):
             self.fns = []
 
-        def submit(self, fn):
-            self.fns.append(fn)
+        def submit(self, fn, **kw):   # the task as the worker runs it: the function, called with its arguments
+            self.fns.append(lambda: fn(**kw))
 
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("GC_TASK_SANDBOX_DIR", str(tmp_path))
@@ -347,8 +347,8 @@ def test_8_a_command_inside_its_ceiling_is_untouched(tmp_path, monkeypatch):
         def __init__(self):
             self.fns = []
 
-        def submit(self, fn):
-            self.fns.append(fn)
+        def submit(self, fn, **kw):   # the task as the worker runs it: the function, called with its arguments
+            self.fns.append(lambda: fn(**kw))
 
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("GC_TASK_SANDBOX_DIR", str(tmp_path))
@@ -370,7 +370,6 @@ def _hung(bin_dir: Path, name: str) -> None:
 def _canary_with_hung(tmp_path: Path, *names: str) -> tuple[float, str]:
     """The canary as a PBS GPU worker runs it (no GPU variable set: nvidia-smi is asked), with `names` hanging."""
     from hpc_bridge import runner
-    from hpc_bridge.runner import _escape_for_shellfunction
 
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
@@ -379,7 +378,7 @@ def _canary_with_hung(tmp_path: Path, *names: str) -> tuple[float, str]:
     env = {k: v for k, v in os.environ.items() if not k.startswith(("CUDA_", "ROCR_", "ZE_", "SLURM_"))}
     env.update(PATH=f"{bin_dir}:{env['PATH']}", PBS_JOBID="4242.pbsserver", TMPDIR=str(tmp_path))
     started = time.monotonic()
-    p = subprocess.run([_BASH, "-c", _escape_for_shellfunction(runner._CANARY_CMD).format()], capture_output=True,
+    p = subprocess.run([_BASH, "-c", runner._CANARY_CMD], capture_output=True,
                        text=True, env=env, timeout=15)
     assert "HPCB_JOB 4242.pbsserver" in p.stdout and "HPCB_M nproc" in p.stdout, p.stdout
     return time.monotonic() - started, p.stdout
@@ -477,14 +476,13 @@ def test_r2_2_a_slow_but_healthy_qstat_still_gives_the_time_left(tmp_path):
 
 def test_r2_2_the_canary_reads_a_slow_but_healthy_qstat_inside_its_walltime(tmp_path):
     from hpc_bridge import runner
-    from hpc_bridge.runner import _escape_for_shellfunction
     from tests.test_remaining_walltime_portable import _gnu_like_date
 
     bin_ = tmp_path / "bin"
     _gnu_like_date(bin_, stime_epoch=int(time.time()) - 600)
     _slow_qstat(bin_, 3)
     started = time.monotonic()
-    p = subprocess.run([_BASH, "-c", _escape_for_shellfunction(runner._CANARY_CMD).format()], capture_output=True,
+    p = subprocess.run([_BASH, "-c", runner._CANARY_CMD], capture_output=True,
                        text=True, timeout=60, env={"PATH": _path(bin_), "PBS_JOBID": "12.fakepbs",
                                                    "TMPDIR": str(tmp_path), "HOME": str(tmp_path)})
     took = time.monotonic() - started
@@ -497,12 +495,11 @@ def test_r2_2_the_canary_reads_a_slow_but_healthy_qstat_inside_its_walltime(tmp_
 
 def _canary_took(tmp_path: Path, bin_: Path) -> tuple[float, str]:
     from hpc_bridge import runner
-    from hpc_bridge.runner import _escape_for_shellfunction
 
     env = {k: v for k, v in os.environ.items() if not k.startswith(("CUDA_", "ROCR_", "ZE_", "SLURM_", "PBS_"))}
     env.update(PATH=f"{bin_}:{env['PATH']}", TMPDIR=str(tmp_path))
     started = time.monotonic()
-    p = subprocess.run([_BASH, "-c", _escape_for_shellfunction(runner._CANARY_CMD).format()], capture_output=True,
+    p = subprocess.run([_BASH, "-c", runner._CANARY_CMD], capture_output=True,
                        text=True, env=env, timeout=60)
     assert "HPCB_M nproc" in p.stdout, p.stdout
     return time.monotonic() - started, p.stdout
@@ -544,8 +541,8 @@ def test_r2_4_the_login_shapes_ceiling_does_not_kill_its_command(tmp_path, monke
         def __init__(self):
             self.fns = []
 
-        def submit(self, fn):
-            self.fns.append(fn)
+        def submit(self, fn, **kw):   # the task as the worker runs it: the function, called with its arguments
+            self.fns.append(lambda: fn(**kw))
 
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("GC_TASK_SANDBOX_DIR", str(tmp_path))
@@ -665,8 +662,8 @@ def _capture_runner(tmp_path, monkeypatch, **kw):
         def __init__(self):
             self.fns = []
 
-        def submit(self, fn):
-            self.fns.append(fn)
+        def submit(self, fn, **kw):   # the task as the worker runs it: the function, called with its arguments
+            self.fns.append(lambda: fn(**kw))
 
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("GC_TASK_SANDBOX_DIR", str(tmp_path))
@@ -721,7 +718,8 @@ async def test_r3_1_a_polled_cut_reaches_the_agent_as_a_cut(monkeypatch):
 
     skew = _skew(monkeypatch)
     app = _ssh_app()
-    runner = _R("fake-eid", _Res(0, "", ""), canary_result=_job_answer("112"), walltime=1780.0, timeout=120.0)
+    # a brief sync-wait: it is a real wait on the event loop (runner.wait_result), and the task stays pending through it
+    runner = _R("fake-eid", _Res(0, "", ""), canary_result=_job_answer("112"), walltime=1780.0, timeout=0.05)
     app.runner_factory = lambda eid, user_endpoint_config=None, **_kw: runner
     assert (await _ensure_endpoint_up(app, confirm_spend=True)).status == "up"
     out = await _run_shell(app, "python train.py", agent_call=True)
@@ -770,10 +768,9 @@ def _gpu_pbs_bin(tmp_path: Path, *, qstat_s: int, nvsmi: str = "ok") -> Path:
 
 def _pbs_canary(tmp_path: Path, bin_: Path) -> tuple[float, str]:
     from hpc_bridge import runner
-    from hpc_bridge.runner import _escape_for_shellfunction
 
     started = time.monotonic()
-    p = subprocess.run([_BASH, "-c", _escape_for_shellfunction(runner._CANARY_CMD).format()], capture_output=True,
+    p = subprocess.run([_BASH, "-c", runner._CANARY_CMD], capture_output=True,
                        text=True, timeout=60, env={"PATH": _path(bin_), "PBS_JOBID": "12.fakepbs",
                                                    "TMPDIR": str(tmp_path), "HOME": str(tmp_path)})
     return time.monotonic() - started, p.stdout
@@ -849,7 +846,7 @@ def test_r3_5_a_cut_read_gives_nothing_and_is_never_cached(tmp_path):
                        env={"PATH": _path(bin_), "PBS_JOBID": "12.fakepbs", "TMPDIR": str(tmp_path),
                             "HOME": str(tmp_path)})
     assert p.stdout.strip().endswith("REM=[]"), p.stdout
-    assert not list(tmp_path.glob("hpcb-end-*")), "a cut read's partial answer was cached for the block"
+    assert not list(tmp_path.glob("hpcb-*/end-*")), "a cut read's partial answer was cached for the block"
 
 
 # ---- item 6: an env build keeps its kill at BUILD_S -------------------------------------------------------------------

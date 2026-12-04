@@ -90,7 +90,7 @@ class _Executor:
     def __init__(self, exc):
         self.exc = exc
 
-    def submit(self, fn):
+    def submit(self, fn, **kw):
         raise self.exc
 
     def shutdown(self, wait=False, cancel_futures=True):

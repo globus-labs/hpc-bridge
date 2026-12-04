@@ -35,8 +35,6 @@ def _qdeled(w) -> list[str]:
 
 def _hold_qsub(w) -> list[_LateFuture]:
     """The world's login runner holds the swarm's qsub task (Compute's rate limit) until the test releases it."""
-    from hpc_bridge.runner import _escape_for_shellfunction
-
     real, late = w.login.submit, []
 
     def submit(command):
@@ -47,8 +45,7 @@ def _hold_qsub(w) -> list[_LateFuture]:
         w.login.commands.append(command)
 
         def run():
-            p = subprocess.run([BASH, "-c", _escape_for_shellfunction(command).format()], capture_output=True,
-                               text=True, env=w.login.env(), timeout=60)
+            p = subprocess.run([BASH, "-c", command], capture_output=True, text=True, env=w.login.env(), timeout=60)
             return _Res(p.returncode, p.stdout, p.stderr)
 
         fut = _LateFuture(run)

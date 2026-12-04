@@ -156,7 +156,7 @@ class _Block:
 
 class _Runner(_FakeRunner):
     """A runner as the server builds them: records the endpoint and config it was built for and what it was sent. A
-    submitted command runs on the block (bash, brace-escaped then format()ted, as ShellFunction does); the handoff's
+    submitted command runs on the block (bash, the script as written, as ShellFunction runs it); the handoff's
     canary (the one command carrying the canary's sentinel) may instead stay queued (`pending`) or fail as the
     endpoint's verdict (`fail`). A warmth check (`canary()`) answers, as a live worker does."""
 
@@ -165,7 +165,7 @@ class _Runner(_FakeRunner):
         self.world, self.user_endpoint_config = world, uec
 
     def submit(self, command):
-        from hpc_bridge.runner import _CANARY_SENTINEL, _escape_for_shellfunction
+        from hpc_bridge.runner import _CANARY_SENTINEL
 
         self.commands.append(command)
         w = self.world
@@ -184,8 +184,8 @@ class _Runner(_FakeRunner):
             self.futures.append(fut)
             TASKS[fut.task_id] = fut
             return fut
-        p = subprocess.run([_BASH, "-c", _escape_for_shellfunction(command).format()], capture_output=True, text=True,
-                           env=w.block.env(), cwd=w.block.cwd, timeout=60)
+        p = subprocess.run([_BASH, "-c", command], capture_output=True, text=True, env=w.block.env(), cwd=w.block.cwd,
+                           timeout=60)
         fut = _DoneFuture(_Out(p.returncode, p.stdout, p.stderr))
         if canary:
             fut.task_id = f"canary-{len(w.futures) + 1}"
@@ -218,12 +218,10 @@ class _Runners:
 
     def run_pending(self) -> None:
         """The queued canary's block starts: run it now, resolving its future."""
-        from hpc_bridge.runner import _escape_for_shellfunction
-
         for fut, command in self.futures:
             if isinstance(fut, _PendingFuture) and not fut.done():
-                p = subprocess.run([_BASH, "-c", _escape_for_shellfunction(command).format()], capture_output=True,
-                                   text=True, env=self.block.env(), cwd=self.block.cwd, timeout=60)
+                p = subprocess.run([_BASH, "-c", command], capture_output=True, text=True, env=self.block.env(),
+                                   cwd=self.block.cwd, timeout=60)
                 fut.finish(_Out(p.returncode, p.stdout, p.stderr))
 
 

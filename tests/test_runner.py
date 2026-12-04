@@ -1,23 +1,16 @@
+import concurrent.futures
+
 import pytest
 
-from hpc_bridge.runner import GlobusRunner, _escape_for_shellfunction
+from hpc_bridge.runner import GlobusRunner
 
 
-def test_escape_braces_for_shellfunction_roundtrips():
-    # ShellFunction does cmd.format(**kwargs); literal braces must be doubled so they
-    # survive as single braces (and don't get read as replacement fields).
-    cmd = "mkdir -p x && { echo hi; } && echo ${HOME}"
-    escaped = _escape_for_shellfunction(cmd)
-    assert "{{" in escaped and "}}" in escaped
-    assert escaped.format() == cmd  # collapses back to the original shell command
+class FakeFuture(concurrent.futures.Future):
+    """A task's future (the SDK's is a concurrent.futures.Future), already answered."""
 
-
-class FakeFuture:
     def __init__(self, result):
-        self._r = result
-
-    def result(self, timeout=None):
-        return self._r
+        super().__init__()
+        self.set_result(result)
 
 
 class FakeExecutor:
@@ -26,7 +19,7 @@ class FakeExecutor:
         self.shutdowns = 0
         self.shutdown_kwargs = None
 
-    def submit(self, fn):
+    def submit(self, fn, **kw):
         self.submitted.append(fn)
         return FakeFuture("RESULT")
 
@@ -111,42 +104,20 @@ class _ShellRes:
         self.stderr = ""
 
 
-class _CanaryFuture:
-    """A resolved future (result or exception) — or, with pending=True, one still queued: result() times out
-    until resolve()/fail() is called."""
+class _CanaryFuture(concurrent.futures.Future):
+    """A canary's future (the SDK's is a concurrent.futures.Future): resolved at once (result or exception) — or, with
+    pending=True, one still queued until resolve() is called."""
 
     def __init__(self, result=None, exc=None, *, pending=False):
-        self._r = result
-        self._exc = exc
-        self._pending = pending
-        self._callbacks = []
-
-    def done(self):
-        return not self._pending
-
-    def cancelled(self):
-        return False
-
-    def exception(self, timeout=None):
-        return None if self._pending else self._exc
-
-    def add_done_callback(self, fn):
-        if self._pending:
-            self._callbacks.append(fn)
-        else:
-            fn(self)
+        super().__init__()
+        if not pending:
+            self.resolve(result, exc)
 
     def resolve(self, result=None, exc=None):
-        self._r, self._exc, self._pending = result, exc, False
-        for fn in self._callbacks:
-            fn(self)
-
-    def result(self, timeout=None):
-        if self._pending:
-            raise TimeoutError()
-        if self._exc is not None:
-            raise self._exc
-        return self._r
+        if exc is not None:
+            self.set_exception(exc)
+        else:
+            self.set_result(result)
 
 
 class _CanaryExecutor:
@@ -154,7 +125,7 @@ class _CanaryExecutor:
         self._fut = _CanaryFuture(result, exc)
         self.submitted = []
 
-    def submit(self, fn):
+    def submit(self, fn, **kw):
         self.submitted.append(fn)
         return self._fut
 
@@ -199,7 +170,7 @@ def test_runner_passes_user_endpoint_config_to_executor():
             def __init__(self):
                 captured["made"] = True
 
-            def submit(self, fn):  # not exercised here
+            def submit(self, fn, **kw):  # not exercised here
                 raise AssertionError("not called")
 
         return _Ex()
@@ -213,7 +184,7 @@ def test_runner_passes_user_endpoint_config_to_executor():
 class _ShutdownExecutor:
     """A cached Executor that has already shut down: .submit() raises, as the SDK does."""
 
-    def submit(self, fn):
+    def submit(self, fn, **kw):
         raise RuntimeError("Executor is shutdown; no new functions may be executed")
 
     def shutdown(self, wait=True, cancel_futures=False):
@@ -240,7 +211,7 @@ class _QueueExecutor:
         self.futures = list(futures)
         self.submitted = []
 
-    def submit(self, fn):
+    def submit(self, fn, **kw):
         self.submitted.append(fn)
         return self.futures.pop(0)
 
@@ -336,13 +307,16 @@ async def test_a_cancelled_canary_is_replaced():
     assert (await r.canary(timeout=0.1)).ok and len(ex.submitted) == 2
 
 
-async def test_warmth_is_dated_from_when_the_worker_answered():
+async def test_warmth_is_dated_from_when_the_worker_answered(monkeypatch):
     # an answer that arrived while nobody was waiting is up to _CANARY_FRESH_S old: the 45 s TTL, the idle clock
     # and the reap estimate must measure from it, not from when it was read (review)
     pytest.importorskip("globus_compute_sdk")
     import time
 
+    from hpc_bridge import warmth
     from hpc_bridge.profile import Profile
+
+    monkeypatch.setattr(warmth, "canary_timeout_s", lambda: 0.1)   # the still-queued check's wait, in brief
     from hpc_bridge.server import AppCtx, _ensure_endpoint_up, _shape_runtime
     from tests.fakes import FakeFacility
 
@@ -415,7 +389,7 @@ def test_the_canary_reports_the_scheduler_job_it_ran_in():
 @pytest.mark.parametrize(("env", "job"), [({"SLURM_JOB_ID": "4242"}, "4242"), ({"PBS_JOBID": "77.pbs01"}, "77.pbs01"),
                                           ({}, None)])
 def test_the_canary_command_names_the_job_under_the_shell_the_worker_uses(env, job):
-    # ShellFunction runs cmd.format(**kwargs) and then /bin/bash: the ${A:-${B:-}} braces must survive both
+    # ShellFunction runs it with /bin/bash, as written: the ${A:-${B:-}} braces must survive it
     import os
     import shutil
     import subprocess
@@ -426,8 +400,8 @@ def test_the_canary_command_names_the_job_under_the_shell_the_worker_uses(env, j
     if bash is None:
         pytest.skip("no bash")
     base = {k: v for k, v in os.environ.items() if k not in ("SLURM_JOB_ID", "PBS_JOBID")}
-    cmd = _escape_for_shellfunction(_CANARY_CMD).format()
-    out = subprocess.run([bash, "-c", cmd], env={**base, **env}, capture_output=True, text=True, timeout=30).stdout
+    out = subprocess.run([bash, "-c", _CANARY_CMD], env={**base, **env}, capture_output=True, text=True,
+                         timeout=30).stdout
     assert out.startswith("HPCB_CANARY") and _parse_canary_tagged(out, _CANARY_JOB) == job
 
 

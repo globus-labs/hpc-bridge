@@ -474,13 +474,12 @@ def test_the_canary_reports_the_account_it_ran_as():
 def test_the_canary_command_prints_the_account_under_bash():
     import getpass
 
-    from hpc_bridge.runner import _CANARY_CMD, _escape_for_shellfunction, _parse_canary_user
+    from hpc_bridge.runner import _CANARY_CMD, _parse_canary_user
 
     bash = shutil.which("bash")
     if bash is None:
         pytest.skip("no bash")
-    out = subprocess.run([bash, "-c", _escape_for_shellfunction(_CANARY_CMD).format()], capture_output=True,
-                         text=True, timeout=30).stdout
+    out = subprocess.run([bash, "-c", _CANARY_CMD], capture_output=True, text=True, timeout=30).stdout
     assert _parse_canary_user(out) == getpass.getuser()
 
 

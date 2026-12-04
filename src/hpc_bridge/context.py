@@ -116,10 +116,11 @@ class ShapeRuntime:
     # Batch tasks of ours on this shape's block, admitted and not settled (batch phase 1, hpc_bridge.batch): work on the
     # block like a running task — warmth, the idle presumption and the stop's busy refusal count it.
     batch_inflight: int = 0
-    # The scheduler REJECTED this shape's block submission (one block): (the cause, the partition and account it was
-    # on). Set with the confirmation it voids (warmth._void_rejected), cleared by the next confirmation. The re-ask says
-    # why (notices._reask_prefix), and a stop expects no pilot from it (server._stop_endpoint).
-    rejected: tuple[str, str | None, str | None] | None = None
+    # This shape's block submission failed (one block): (the cause, the partition and account it was on, and whether it
+    # was the scheduler that REJECTED those terms — False: it failed before the scheduler answered, a full home). Set
+    # with the confirmation it voids (warmth._void_rejected), cleared by the next confirmation. The re-ask says why
+    # (notices._reask_prefix), and a stop expects no pilot from it (server._stop_endpoint).
+    rejected: tuple[str, str | None, str | None, bool] | None = None
     # ...and the size it asked for (resources.size_key), so the re-ask tells the same terms from a changed size.
     rejected_size: tuple[Any, ...] | None = None
     # The switches since the last confirmation moved the block's size (warmth._repoint): the re-ask says "partition,
@@ -424,6 +425,11 @@ class AppCtx:
     # Executor; poll_task resolves it. Drained when the block goes away (swap/stop/connect/teardown).
     tasks: dict[str, TaskHandle] = field(default_factory=dict)
     task_seq: int = 0  # monotonic task-id counter (bumped under app.lock)
+    # The agent sessions (by session id: a session's files are the same for every shape) with a run_shell /
+    # reset_session still inside its sync-wait: it holds no poll handle yet, but the session's cwd and env are its own
+    # until it returns (server._ready_session refuses a second agent command there; server._dispatch_counted hands it
+    # back, or server._uncount when something raised before the dispatch).
+    sessions_waiting: set[str] = field(default_factory=set)
     # Session-local facilities the agent supplied for machines NOT in the catalog (the Socratic
     # fallback) — keyed by the id passed to connect_facility. Never written to the shared index.
     session_facilities: dict[str, CatalogEntry] = field(default_factory=dict)

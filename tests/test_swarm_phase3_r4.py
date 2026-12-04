@@ -92,7 +92,6 @@ async def test_a_qsub_task_that_completes_after_a_lookup_found_nothing_is_decide
     # attempt 1's order: the qsub's task is still on its way while its job's name is listed nowhere yet — and then it
     # completes. Nothing is decided until that task is done (its id on the claim); its own receipt decides.
     from hpc_bridge import swarm_nodes
-    from hpc_bridge.runner import _escape_for_shellfunction
 
     g = _fake_globus(monkeypatch)
     w = pbs_world(tmp_path)
@@ -109,7 +108,7 @@ async def test_a_qsub_task_that_completes_after_a_lookup_found_nothing_is_decide
         w.login.commands.append(command)
 
         def run():
-            p = subprocess.run([BASH, "-c", _escape_for_shellfunction(command).format()], capture_output=True,
+            p = subprocess.run([BASH, "-c", command], capture_output=True,
                                text=True, env=w.login.env(), timeout=60)
             return _Res(p.returncode, p.stdout, p.stderr)
 

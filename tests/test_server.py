@@ -1,3 +1,4 @@
+import concurrent.futures
 import time
 from pathlib import Path
 
@@ -54,11 +55,13 @@ class _DoneFuture:
         return self._res
 
 
-class _PendingFuture:
+class _PendingFuture(concurrent.futures.Future):
     """A controllable future: starts not-done so result(timeout) raises TimeoutError (so _run_shell
-    hands back a poll handle). finish()/fail()/cancel() resolve it for a later poll."""
+    hands back a poll handle once its runner's sync-wait is over). finish()/fail()/cancel() resolve it for a later
+    poll. A concurrent.futures.Future, as the SDK's is: the server waits on it with asyncio.wrap_future."""
 
     def __init__(self):
+        super().__init__()
         self._res = None
         self._exc = None
         self._done = False
@@ -115,12 +118,13 @@ class _FakeRunner:
     check_prefix = "check"  # its checks' task ids: check-1, check-2, … (a test with several runners may set its own)
 
     def __init__(
-        self, endpoint_id, res, *, canary_result=None, walltime=1780.0, timeout=120.0, pending=False
+        self, endpoint_id, res, *, canary_result=None, walltime=1780.0, timeout=0.05, pending=False
     ):
         self.endpoint_id = endpoint_id
         self._res = res
         self.walltime = walltime  # the per-task ceiling _run_shell records on a poll handle
-        self.timeout = timeout  # the client sync-wait _run_shell blocks for before handing a handle
+        # the client sync-wait _run_shell blocks for before handing a handle (a real wait: short, for a pending task)
+        self.timeout = timeout
         self.pending = pending  # True -> submit() returns a not-done future (long task -> poll handle)
         # default: a live worker (so existing warm-path tests stay warm); pass a not-ok
         # canary_result to simulate the cold-start gap (manager up, no worker yet).
@@ -334,8 +338,9 @@ async def test_provisioning_billed_block_surfaces_pilot_rejection():
     f.workers = 1
     app = AppCtx(facility=f, profile=Profile())
     app.runner_factory = _split_shape_factory(_Res(0, "", ""))  # empty pilot query -> no pilot
+    await _ensure_endpoint_up(app, shape="compute", confirm_spend=True)   # the request: its grace starts here
     _shape_runtime(app, "compute").provisioning_since = _time.monotonic() - (PROVISION_GRACE_S + 10)
-    res = await _ensure_endpoint_up(app, shape="compute", confirm_spend=True)
+    res = await _ensure_endpoint_up(app, shape="compute")   # polled again past it
     assert res.status == "provisioning"
     assert "REJECTED" in (res.notice or ""), f"expected a rejection hint past grace; got {res.notice!r}"
 
@@ -3713,7 +3718,8 @@ async def test_concurrent_run_shell_serializes_runner_creation():
 
     app.runner_factory = factory
     _confirm_slurm(app)
-    outs = await asyncio.gather(_run_shell(app, "echo a"), _run_shell(app, "echo b"))
+    # two sessions: two commands on ONE session at once are refused (code review 2026-12, #18)
+    outs = await asyncio.gather(_run_shell(app, "echo a"), _run_shell(app, "echo b", session_id="s2"))
     assert all(o.phase == "complete" for o in outs)
     assert len(created) == 1  # the second call reused the runner instead of racing a new one
 

@@ -69,20 +69,17 @@ WORKQ = PartitionShape(name="workq", kind="whole_node", cores=4, billing={"cpu":
 # ---- the world: a facility whose login shape is this machine's bash, a fake scheduler on its PATH -------------------
 
 class _ShellRunner(_FakeRunner):
-    """Every shape's runner: runs what is submitted under bash, as ShellFunction would (brace-escaped, then format()),
-    with the fake scheduler first on PATH and no TZ of the test's own."""
+    """Every shape's runner: runs what is submitted under bash, as ShellFunction would (the script as written), with the
+    fake scheduler first on PATH and no TZ of the test's own."""
 
     def __init__(self, sched: FakeSched, home: Path, endpoint_id: str = "fake-eid") -> None:
         super().__init__(endpoint_id, _Res(0, "", ""))
         self.sched, self.home = sched, home
 
     def submit(self, command):
-        from hpc_bridge.runner import _escape_for_shellfunction
-
         self.commands.append(command)
         env = {**self.sched.env(), "HOME": str(self.home), "TMPDIR": str(self.home)}
-        p = subprocess.run([_BASH, "-c", _escape_for_shellfunction(command).format()], capture_output=True,
-                           text=True, env=env, timeout=60)
+        p = subprocess.run([_BASH, "-c", command], capture_output=True, text=True, env=env, timeout=60)
         fut = _DoneFuture(_Res(p.returncode, p.stdout, p.stderr))
         self.futures.append(fut)
         return fut

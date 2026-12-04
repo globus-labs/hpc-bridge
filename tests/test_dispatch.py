@@ -170,8 +170,8 @@ def test_real_shellfunction_output_reaches_the_agent_whole_or_as_its_marked_end(
         def __init__(self):
             self.fns = []
 
-        def submit(self, fn):
-            self.fns.append(fn)
+        def submit(self, fn, **kw):   # the task as the worker runs it: the function, called with its arguments
+            self.fns.append(lambda: fn(**kw))
 
     monkeypatch.chdir(tmp_path)  # the SDK chdirs into the sandbox dir; monkeypatch restores the cwd afterwards
     monkeypatch.setenv("GC_TASK_SANDBOX_DIR", str(tmp_path))

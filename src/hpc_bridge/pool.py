@@ -37,6 +37,7 @@ import re
 import secrets
 import shlex
 import statistics
+import sys
 import time
 from collections.abc import Iterable
 from dataclasses import dataclass, field
@@ -1557,7 +1558,7 @@ def _admit(app: AppCtx, camp: dict[str, Any]) -> int:
             for t in rows:
                 led.unsend(b["id"], t.index, t.attempt)
             live.runner = _runner_for(app, camp)
-            print(f"hpc-bridge: campaign {cid} chunk was not sent ({type(exc).__name__}: {exc})")
+            print(f"hpc-bridge: campaign {cid} chunk was not sent ({type(exc).__name__}: {exc})", file=sys.stderr)
             break
         live.futures[chunk] = fut
         led.update_campaign(cid, last_send_at=_now())
@@ -1724,8 +1725,9 @@ async def _reconcile(app: AppCtx, camp: dict[str, Any], live: _Live) -> None:
     """After a restart (§4, as phase 1): the chunks a dead server sent, which this process holds no future for. One
     whose task id is on the record is pulled by REST and settled from its answer (pending: it may still run, and holds
     its slot). One whose id was never recorded is looked for in the campaign's task groups: a task the ledger does not
-    know is pulled, and its answer names its chunk (`HPCB_CHUNK`); once every task of the groups is accounted for, a row
-    still without one was never sent — its server is dead, so it never will be — and goes back to the backlog. A task
+    know is pulled, and its answer names its chunk (`HPCB_CHUNK`); once every task of the recorded groups is accounted
+    for, a row of an idempotent batch still without one goes back to the backlog. A non-idempotent one is never sent
+    again on absence alone: its task may be in a group no record names, so it is lost on that evidence. A task
     of the groups that failed was sent, and its answer names no chunk: while one is there, no row is called never sent —
     each chunk still unplaced is settled from that failure, as phase 1 settles a failed task (review round 2).
     It only reads the service: in any state but closed, it starts nothing."""
@@ -1745,7 +1747,7 @@ async def _reconcile(app: AppCtx, camp: dict[str, Any], live: _Live) -> None:
         try:
             got = await asyncio.to_thread(batch.collect_rest, client, list(by_tid))
         except Exception as exc:  # noqa: BLE001 - the service unreachable: the next pass tries again
-            print(f"hpc-bridge: campaign {camp['id']}: REST pull failed ({exc})")
+            print(f"hpc-bridge: campaign {camp['id']}: REST pull failed ({exc})", file=sys.stderr)
             got = {}
         for tid, r in got.items():
             if r.state == "success":
@@ -1793,8 +1795,20 @@ async def _reconcile(app: AppCtx, camp: dict[str, Any], live: _Live) -> None:
                 _settle_chunk(app, camp, ch, None, why)
         else:
             for t in rest:   # back to the backlog — or cancelled, once its batch is (an abort)
-                led.unsend(t["batch_id"], int(t["idx"]), int(t["attempt"]),
-                           state=_ended_state(led.batch(t["batch_id"])))
+                b = led.batch(t["batch_id"])
+                if not int(b.get("idempotent") or 0) and _ended_state(b) == "backlog":
+                    # never sent again on absence alone: its task may be in a group no record names (a runner rebuilt
+                    # after a failed send mints its own), so it may have run — lost on that evidence, as a chunk's
+                    # row with no result is (`_settle_chunk`; batch._reconcile_unsent's rule, code review #25)
+                    why = ("its server died before recording its task, and the recorded task groups list nothing for "
+                           "it: it may have run in a group no record names. Not sent again: the batch is not "
+                           "idempotent")
+                    led.settle(t["batch_id"], int(t["idx"]), int(t["attempt"]), "lost", only_from=HOLDING,
+                               settled_by=f"evidence: {why}", evidence=why)
+                    batch._event(t["batch_id"], "batch.settle", int(t["idx"]), int(t["attempt"]), "lost",
+                                 campaign_id=camp["id"], why="unknown fate, not idempotent")
+                    continue
+                led.unsend(t["batch_id"], int(t["idx"]), int(t["attempt"]), state=_ended_state(b))
                 batch._event(t["batch_id"], "batch.settle", int(t["idx"]), int(t["attempt"]), "never_sent",
                              campaign_id=camp["id"])
     _finish_batches(app, camp["id"])
@@ -1811,7 +1825,8 @@ def _rest_client(app: AppCtx, live: _Live) -> Any:
         try:
             live.runner.executor()
         except Exception as exc:  # noqa: BLE001 - no client now: the next pass tries again
-            print(f"hpc-bridge: campaign {live.cid}: no client to read its tasks ({type(exc).__name__}: {exc})")
+            print(f"hpc-bridge: campaign {live.cid}: no client to read its tasks ({type(exc).__name__}: {exc})",
+                  file=sys.stderr)
             return None
         client = getattr(live.runner, "task_client", lambda: None)()
     return client
@@ -1883,7 +1898,7 @@ async def _loop(app: AppCtx, cid: str) -> None:
         try:
             camp = await tick(app, cid)
         except Exception as exc:  # noqa: BLE001 - one failed pass is not the campaign's end
-            print(f"hpc-bridge: campaign {cid} pass failed ({type(exc).__name__}: {exc})")
+            print(f"hpc-bridge: campaign {cid} pass failed ({type(exc).__name__}: {exc})", file=sys.stderr)
             camp = led.campaign(cid)
         if camp is None or camp["state"] == "closed" or cid not in app.campaigns or not _mine(app, camp):
             return

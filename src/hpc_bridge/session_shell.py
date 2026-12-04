@@ -74,16 +74,22 @@ CAPPED_SH = r"""__hb_capped() {
 # The block's remaining walltime, read from inside it (batch phase 1, spike S8): sets `__hb_rem` to whole seconds, or
 # leaves it empty (unknown). Slurm: SLURM_JOB_END_TIME, exact with no RPC; else `squeue -h -j <job> -o %L` (+1 s: it
 # rounds down). PBS: `qstat -f` stime + Resource_List.walltime (never resources_used.walltime, which lags). The block's
-# END time is cached once per block on node-local ${TMPDIR:-/tmp}, so the next task there asks nothing. No job id (the
-# login shape) is unknown — `squeue -j ""` answers rc 0 and nothing. POSIX sh plus bash's $(…); bash 3.2 runs it too.
-# Each scheduler read is capped (`CAPPED_SH`): one that hangs leaves the remaining time unknown, never the task held.
+# END time is cached once per block on node-local ${TMPDIR:-/tmp}, so the next task there asks nothing — in this user's
+# own directory there (`hpcb-<uid>`, made 0700), read and written only while this user owns it and nobody else can
+# write it: a shared TMPDIR's predictable name let another user plant an end that overstated the time left (code review
+# 2026-12). No job id (the login shape) is unknown — `squeue -j ""` answers rc 0 and nothing. POSIX sh plus bash's $(…);
+# bash 3.2 runs it too. Each scheduler read is capped (`CAPPED_SH`): one that hangs leaves the remaining time unknown,
+# never the task held.
 REMAINING_SH = (
     CAPPED_SH + '__hb_rem=""; __hb_j="${SLURM_JOB_ID:-${PBS_JOBID:-}}"; '
     'if [ -n "$__hb_j" ]; then '
     '__hb_now=$(date +%s); '
-    '__hb_c="${TMPDIR:-/tmp}/hpcb-end-$(printf %s "$__hb_j" | tr -c "A-Za-z0-9._-" _)"; '
+    '__hb_cd="${TMPDIR:-/tmp}/hpcb-$(id -u 2>/dev/null)"; mkdir -m 700 "$__hb_cd" 2>/dev/null; __hb_c=""; '
+    'if [ -d "$__hb_cd" ] && [ ! -L "$__hb_cd" ] && [ -O "$__hb_cd" ]; then '
+    'case "$(ls -ld "$__hb_cd" 2>/dev/null)" in d????-??-*) '
+    '__hb_c="$__hb_cd/end-$(printf %s "$__hb_j" | tr -c "A-Za-z0-9._-" _)";; esac; fi; '
     '__hb_end="${SLURM_JOB_END_TIME:-}"; '
-    'case "$__hb_end" in ""|*[!0-9]*) __hb_end=$(cat "$__hb_c" 2>/dev/null);; esac; '
+    'case "$__hb_end" in ""|*[!0-9]*) [ -n "$__hb_c" ] && __hb_end=$(cat "$__hb_c" 2>/dev/null);; esac; '
     'case "$__hb_end" in ""|*[!0-9]*) __hb_end="";; esac; '
     'if [ -z "$__hb_end" ] && [ -n "${SLURM_JOB_ID:-}" ]; then '
     '__hb_s=$(__hb_capped squeue -h -j "$SLURM_JOB_ID" -o %L 2>/dev/null | head -n 1 | awk \'{ s=$1; d=0; '
@@ -101,7 +107,7 @@ REMAINING_SH = (
     '__hb_t0=""; if [ -n "$__hb_st" ]; then __hb_t0=$(date -d "$__hb_st" +%s 2>/dev/null); fi; '
     'case "$__hb_t0" in ""|*[!0-9]*) ;; *) case "$__hb_w" in ""|*[!0-9]*) ;; '
     '*) __hb_end=$((__hb_t0 + __hb_w));; esac;; esac; fi; '
-    'case "$__hb_end" in ""|*[!0-9]*) ;; *) printf %s "$__hb_end" > "$__hb_c" 2>/dev/null; '
+    'case "$__hb_end" in ""|*[!0-9]*) ;; *) [ -n "$__hb_c" ] && printf %s "$__hb_end" > "$__hb_c" 2>/dev/null; '
     '__hb_rem=$((__hb_end - __hb_now));; esac; '
     'fi'
 )

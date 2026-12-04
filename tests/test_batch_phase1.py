@@ -785,19 +785,17 @@ async def test_unknown_remaining_walltime_admits_nothing_and_a_task_that_cannot_
 
 
 @pytest.mark.skipif(_BASH is None, reason="needs bash")
-def test_rows_are_substituted_then_brace_escaped_for_shellfunction(tmp_path):
-    """ShellFunction runs `cmd.format(**kwargs)`: after the row's fields are in, the task's script must survive that
-    pass — `${HOME}`, an awk program's braces and a value with braces in it all come out as written."""
+def test_rows_are_substituted_and_the_script_runs_as_written(tmp_path):
+    """After the row's fields are in, the task's script reaches bash as written (it is ShellFunction's argument, never
+    its format string) — `${HOME}`, an awk program's braces and a value with braces in it all come out as written."""
     from hpc_bridge import batch
-    from hpc_bridge.runner import _escape_for_shellfunction
 
     names = {"v", "index"}
     cmd = batch.substitute("echo ${HOME} {v}; echo a b | awk '{print $1}'", {"v": "x{y}z"}, 0, names)
     script = batch.task_script(cmd, results_dir=str(tmp_path / "rd"), index=0, attempt=1, task_walltime_s=30,
                                fields=batch.row_values({"v": "x{y}z"}, 0, names))
-    assert _escape_for_shellfunction(script).format() == script
     r = batch.parse_result(subprocess.run(
-        [_BASH, "-c", _escape_for_shellfunction(script).format()], capture_output=True, text=True,
+        [_BASH, "-c", script], capture_output=True, text=True,
         env={"PATH": os.environ["PATH"], "HOME": str(tmp_path), "TMPDIR": str(tmp_path)}).stdout)
     assert r is not None and r.tail == f"{tmp_path} x{{y}}z\na\n", r and r.tail
     with pytest.raises(batch.BatchRefusal, match="not an identifier"):
@@ -850,12 +848,13 @@ async def test_after_a_restart_a_row_sent_without_its_id_is_found_in_the_task_gr
     """Live 2026-10-31 (batch_restart_resume): the server was killed right after admitting a row, before the service's
     answer gave it a task id — the new server listed it in flight for good. The batch's task group (recorded once the
     service minted it) says what was sent: a task in it the ledger does not know settles the row its result names; a row
-    with no task in the group was never sent, and goes back to the backlog."""
+    with no task in the group goes back to the backlog — in an idempotent batch (code review 2026-12, #25: a
+    non-idempotent one is never sent again on absence alone; tests/test_batch_safety.py)."""
     from hpc_bridge import batch, server
     from hpc_bridge.ledger import Ledger, Owner
 
     app, _rt, runner = await _batch_app(workers=4)                    # capacity 3
-    out = await _start(app, n=6)
+    out = await _start(app, n=6, idempotent=True)
     runner.futures[0].finish(_ok_report(0))
     await batch.tick(app, out.batch_id)                                # the group id is on the record now
     hidden = runner.futures[1].task_id                                 # row 1 was sent; its id never reached the ledger
@@ -875,6 +874,36 @@ async def test_after_a_restart_a_row_sent_without_its_id_is_found_in_the_task_gr
     st = await server._status(app2, out.batch_id, detail="page")
     states = {r.index: r.state for r in st.results}
     assert states[1] == "done" and states[2] == "backlog", states   # found in the group; never sent
+
+
+async def test_after_a_restart_a_non_idempotent_row_absent_from_the_task_group_is_lost_not_stranded():
+    """The same live case (batch_restart_resume) with the batch as it was there — not idempotent, the default: row 2 is
+    absent from the recorded group, so its fate is unknown. It is never sent again (code review 2026-12, #25), and it is
+    settled lost at once: kept in flight, it was presumed lost, held its slot, and the batch never finished (round 2)."""
+    from hpc_bridge import batch, server
+    from hpc_bridge.ledger import Ledger, Owner
+
+    app, _rt, runner = await _batch_app(workers=4)                    # capacity 3
+    out = await _start(app, n=6)
+    runner.futures[0].finish(_ok_report(0))
+    await batch.tick(app, out.batch_id)                                # the group id is on the record now
+    hidden = runner.futures[1].task_id
+    for i in (1, 2):
+        app.ledger._con.execute("update task set task_id = null where batch_id = ? and idx = ?", (out.batch_id, i))
+    runner.group_tasks.remove(runner.futures[2].task_id)
+    app.ledger.close()
+    app2, rt2, runner2 = await _batch_app(workers=4)
+    runner2.group_tasks = list(runner.group_tasks)
+    runner2.task_group_id = runner.task_group_id
+    runner2.rest = {hidden: ("success", _ok_report(1))}
+    app2.batch_owner = _owner(pid=os.getpid() + 100_000, host=Owner.here().host)
+    app2.ledger = Ledger.open()
+    app2.ledger.pid_alive = lambda pid: pid != os.getpid()
+    app2.ledger.lease_stale_s = 0.0
+    rt2.runner = runner2
+    st = await server._status(app2, out.batch_id, detail="page")
+    states = {r.index: r.state for r in st.results}
+    assert states[1] == "done" and states[2] == "lost", states
 
 
 async def test_a_batch_whose_server_died_reads_paused_before_its_lease_goes_stale():
@@ -1357,8 +1386,8 @@ _ENV = {"SLURM_JOB_ID": "101", "SLURM_JOB_END_TIME": _END}
 
 
 class _BashRunner(_BatchRunner):
-    """Runs each submitted script locally, the way ShellFunction would (brace-escaped, then .format(), then bash) — at
-    once (`live=False`) or in a thread, its future finishing when the script exits (`live=True`)."""
+    """Runs each submitted script locally, the way ShellFunction would (bash, the script as written) — at once
+    (`live=False`) or in a thread, its future finishing when the script exits (`live=True`)."""
 
     def __init__(self, home, *, live: bool = False, **kw):
         super().__init__(**kw)
@@ -1366,13 +1395,10 @@ class _BashRunner(_BatchRunner):
         self.env = {"PATH": os.environ["PATH"], "HOME": str(home), "TMPDIR": str(home), **_ENV}
 
     def submit(self, command):
-        from hpc_bridge.runner import _escape_for_shellfunction
-
         fut = super().submit(command)
-        script = _escape_for_shellfunction(command).format()
 
         def run():
-            p = subprocess.run([_BASH, "-c", script], capture_output=True, text=True, env=self.env, timeout=120)
+            p = subprocess.run([_BASH, "-c", command], capture_output=True, text=True, env=self.env, timeout=120)
             fut.finish(_Res(p.returncode, p.stdout, p.stderr))
 
         if self.live:
@@ -1784,22 +1810,20 @@ _REFUSED_TEMPLATES = [
     'echo a >/dev/null #ok\nbash -c "echo {x}"',
     "eval {x}", "eval echo {x}", "if true; then eval echo {x}; fi",
     "bash -c {x}", "sh -lc {x}", "env bash -c {x}", "timeout 5 sh -c -x {x}", "sudo -u u bash -c pre{x}",
-    "python3 -c {x}", "perl -e {x}", "node -e {x}", "ssh host echo {x}", "watch echo {x}",
+    "python3 -c {x}", "perl -e {x}", "node -e {x}",
     "[[ {x} -eq 1 ]]", "(( {x} > 1 ))", "y=$(( {x} + 1 ))", "for ((i=0; i<{x}; i++)); do :; done", "y=$[{x}+1]",
-    "a[{x}]=1", "echo ${arr[{x}]}", "echo ${v:{x}}", "read {x}", "printf -v {x} %s 1", "declare {x}=1",
-    "trap {x} EXIT", "echo `echo {x}`", "test -v {x}", "[ {x} -eq 1 ]", "let n={x}",
-    "awk {x} file", "sed {x} f", "sed -e {x} f",
-    'echo "$(sh -c "echo {x}")"', 'echo "$(case a in a) sh -c "{x}";; esac)"',
-    'bash -c "echo $HPCB_F_x"', 'python3 <<EOF\nprint("$HPCB_F_x")\nEOF', "echo 'unclosed {x}",
+    "a[{x}]=1", "echo ${arr[{x}]}", "echo ${v:{x}}", "read {x}", "declare {x}=1",
+    "trap {x} EXIT", "echo `echo {x}`", "let n={x}", ". /dev/stdin <<< {x}", "source /dev/stdin <<< {x}",
+    "bash &>/dev/null -c {x}",
+    'echo "$(sh -c "echo {x}")"', 'echo "$(case a in a) sh -c "{x}";; esac)"', "echo 'unclosed {x}",
 ]
 
 
 @pytest.mark.parametrize("template", _REFUSED_TEMPLATES)
 def test_a_placeholder_the_outer_shell_could_read_as_code_is_refused(template):
-    """1 (security). Refused wherever this reader cannot vouch that `{x}` is a bare word of a command the outer shell runs
-    as data: quotes and here-documents (also when a `#` bash reads otherwise hides them), arithmetic, `[[ ]]`, `${…}`,
-    subscripts, backticks, a shell's `-c`, an interpreter's code flag, awk/sed's program, ssh/watch, eval-like
-    commands — and a row's variable written straight into such a string."""
+    """1 (security), now the lint's (code review 2026-12, PR D): refused inside quotes and here-documents (also when a
+    `#` bash reads otherwise hides them), arithmetic, `[[ ]]`, `${…}`, subscripts, backticks, as a shell's `-c` or an
+    interpreter's code, and in a command that evaluates its arguments (eval, source, read, declare, trap, let…)."""
     from hpc_bridge import batch
 
     with pytest.raises(batch.BatchRefusal):
@@ -2165,30 +2189,9 @@ async def test_a_switched_left_block_of_unknown_job_is_still_named_in_blocks_lef
 
 
 # ---- review round 3 (afd3981) ---------------------------------------------------------------------------------------
-# Each of these failed on afd3981 (red log: scratchpad bp1/red_batch_r3.txt): the coordinator's probes, adapted.
-
-_STDIN_REFUSED = [
-    "echo {x} | sh", "echo {x} | bash", "echo {x} | python3", "echo {x} | xargs -0 sh -c", "echo {x} | xargs -0 bash",
-    "echo {x} | xargs mytool", "echo {x} | parallel", ". /dev/stdin <<< {x}", "source /dev/stdin <<< {x}",
-    "sh <<< {x}", "python3 - <<< {x}", "{ echo {x}; } | sh", "(echo {x}) | bash",
-    "for v in {x}; do echo $v; done | sh", "echo $(echo {x}) | sh", "sh <(echo {x})", "echo {x} > >(sh)",
-    "echo {x} | env sh", "echo {x} | timeout 5 python3", "echo {x} | perl", "echo {x} | node", "echo {x} | dc",
-    "echo {x} | at now", "echo {x} | ssh host", "echo {x} | awk -f -", "echo {x} | sed -f /dev/stdin f",
-    "echo {x} | python3 -W ignore", "echo {x} |& bash", "echo {x} 2>&1 | sh", "echo {x} | bash -s",
-    "bash &>/dev/null -c {x}",
-]
-
-
-@pytest.mark.parametrize("template", _STDIN_REFUSED)
-def test_a_value_fed_to_a_program_that_reads_code_from_stdin_is_refused(template):
-    """Round 3 (1). A placeholder in a pipeline stage, a here-string or a process substitution that feeds a program
-    reading CODE from its standard input — a shell or interpreter with no script file, `xargs` running one (or a command
-    this reader cannot vouch for), `parallel`, `source /dev/stdin`, `dc`/`at`/`ssh`… — is refused, with advice."""
-    from hpc_bridge import batch
-
-    with pytest.raises(batch.BatchRefusal) as e:
-        batch.validate(template, [{"x": "1"}], 10)
-    assert "file" in str(e.value) or "process substitution" in str(e.value) or "-c" in str(e.value), str(e.value)
+# Each of these failed on afd3981 (red log: scratchpad bp1/red_batch_r3.txt): the coordinator's probes, adapted. Since
+# the lint (code review 2026-12, PR D) a value piped into a program that reads code from stdin, and a value in a
+# wrapper's option slot, are no longer refused: the template is the agent's own code (the module doc says so).
 
 
 @pytest.mark.parametrize("template", [
@@ -2201,39 +2204,6 @@ def test_a_value_fed_only_to_data_readers_is_allowed(template):
     from hpc_bridge import batch
 
     batch.validate(template, [{"x": "1"}], 10)
-
-
-@pytest.mark.parametrize("template", ["env {x}", "env -i {x}", "env A=1 {x}", "sudo {x}", "timeout 5 {x}",
-                                      "nice -n 5 {x}", "xargs {x}", "exec {x}", "command {x}", "printf {x}",
-                                      "printf {x} >/dev/null", "stdbuf -o0 {x}"])
-def test_a_value_in_a_wrappers_option_or_command_slot_is_refused(template):
-    """Round 3 (2). `env {x}` with `-S touch …` ran the command: a placeholder where a wrapper (env, sudo, timeout,
-    xargs…) reads its options and the command it runs is refused, as is printf's format (`-v` assigns)."""
-    from hpc_bridge import batch
-
-    with pytest.raises(batch.BatchRefusal):
-        batch.validate(template, [{"x": "1"}], 10)
-
-
-@pytest.mark.skipif(_BASH is None, reason="needs bash")
-def test_the_coordinators_probes_run_nothing(tmp_path):
-    """Round 3: the probes that ran the value — piped into sh / bash / python3 / xargs sh -c, and `env -S` — are
-    refused; every allowed one keeps it data."""
-    from hpc_bridge.batch import BatchRefusal, substitute
-
-    pwn = tmp_path / "PWNED"
-    cases = [("env {x}", f"-S touch {pwn}"), ("echo {x} | bash", f"touch {pwn}"),
-             ("echo {x} | python3", f"import os; os.system('touch {pwn}')"), ("echo {x} | xargs -0 sh -c", f"touch {pwn}"),
-             ("echo {x} | sh", f"$(touch {pwn})"), ("printf {x} >/dev/null", f"-va[$(touch {pwn})]"),
-             ("find . -maxdepth 0 {x}", "-fprint")]
-    for tpl, val in cases:
-        try:
-            s = substitute(tpl, {"x": val}, 0, {"x", "index"})
-        except BatchRefusal:
-            continue
-        subprocess.run([_BASH, "-c", s], env=dict(os.environ, HPCB_F_x=val), capture_output=True, cwd=tmp_path,
-                       timeout=30)
-        assert not pwn.exists(), (tpl, val)
 
 
 async def test_run_batch_names_rows_whose_value_starts_with_a_dash():

@@ -14,8 +14,13 @@ through the session's ONE confirmed compute block, instead of an agent looping r
 - **The ledger** (hpc_bridge.ledger) is the record: the rows, every attempt, its Globus task id and settlement, the
   lease (one admitter and collector per batch), the retired configs.
 - **The template.** `{name}` is replaced by a REFERENCE to an environment variable holding the row's value
-  (`"$HPCB_F_name"`), never by the value: a value is data, whatever it holds. A placeholder inside quotes or a
-  here-document is refused (write it bare: each value reaches the command as one word).
+  (`"$HPCB_F_name"`), never by the value: where it is a bare word of an ordinary command, the value is one word of
+  data, whatever it holds. The template itself is the agent's own code, as a run_shell command is. A short lint
+  (`_lint`) refuses the obvious mistakes: a placeholder inside quotes or a here-document, in arithmetic, `[[ ]]`,
+  `${…}`, an array subscript or assignment, backticks, as a shell's or an interpreter's code (`bash -c`, `python3
+  -Ic`, `perl -ne`…), or in a command that evaluates its arguments (`eval`, `source`, `declare`…). It is not a
+  security boundary: a template can still hand a value to code where no lint can see (`echo {x} > s.sh; bash s.sh`,
+  `echo {x} | sh`).
 - **The wrapper** around each task (`task_script`) works in the batch's own directory, `<results_dir>/<batch id>/`:
   it checks free space, then claims `tasks/<i>/attempt-<n>/` with an atomic mkdir (only an existing attempt is a
   duplicate — a retried POST that ran twice exits early; any other failure fails the row with its cause), caps each
@@ -123,7 +128,8 @@ RESULT_MARK = "HPCB_RESULT"
 CANCEL_MARKER = "CANCELLED"
 # The wrapper's own exit codes — ONE table. `why` in the result is the primary signal; a code is chosen out of 124–128
 # and 137 (timeout's, the shells' and the signals') except where it mirrors exactly what those mean:
-#   75  NO_SPACE_RC   too little free space in the results directory, before the claim (EX_TEMPFAIL); nothing ran
+#   75  NO_SPACE_RC   too little free space in the results directory, before the claim (EX_TEMPFAIL); nothing ran —
+#                     also a TMPDIR that cannot hold the row's output pipes (`why: tmpdir`)
 #   76  NO_SLOT_RC    no free slot (CPUs / GPUs) on the node within the claim wait (batch row sizing); nothing ran
 #   77  LOCK_DIR_RC   the node's slot lock directory is not this user's own (`why: lock_dir`, EX_NOPERM); nothing ran
 #   86  (session_shell.WRONG_BLOCK_EXIT) the wrong-block guard: another block than the confirmed one; nothing ran
@@ -189,119 +195,44 @@ def row_fields(row: Any, index: int) -> dict[str, Any]:
     return fields
 
 
-# ---- where a placeholder stands: a conservative reading of bash's own grammar --------------------------------------
-# The guarantee (review rounds 1 and 2): the OUTER shell never parses a row's value as code. A value is passed as an
-# environment variable and its placeholder becomes `"$HPCB_F_name"` — which is data only where it is a bare word of a
-# command the outer shell runs. So a placeholder is substituted ONLY where this reader is certain of that, and refused
-# wherever it is not: inside quotes or a here-document (bash would read the inserted quotes as closing its own), inside
-# arithmetic, `[[ ]]`, `${…}`, an array subscript or backticks (bash evaluates those), as the code argument of a shell
-# (`sh -c`), an interpreter (`python -c`, `perl -e`), `awk`/`sed`'s program, `ssh`/`watch` (a remote or inner shell),
-# or in a command that reads its arguments as code, names or arithmetic (`eval`, `trap`, `let`, `read`, `declare`…),
-# and after any `#` this reader may judge otherwise than bash does.
+# ---- the template lint: the obvious mistakes, never a guarantee ------------------------------------------------------
+# A placeholder becomes `"$HPCB_F_name"`, which is data where it is a bare word of an ordinary command. `_lint` reads
+# the template's quoting and nesting the way bash does, and refuses a placeholder where that reference would not be a
+# bare word (quotes, here-documents: bash would read the inserted quotes as closing its own), where bash evaluates
+# what it holds (arithmetic, `[[ ]]`, `${…}`, array subscripts and assignments, backticks), and in a short deny-list of
+# code slots (`_code_slot`). The command is the agent's own code: the lint is not a security boundary (module doc).
 
-_BLANK = " \t"
-_META = ";&|()<>"
-_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
-_DIRECT_REF = re.compile(r"\$\{?" + "HPCB_F_")
-_SHELLS = frozenset({"sh", "bash", "zsh", "dash", "ksh", "mksh", "ash", "yash", "fish", "csh", "tcsh", "busybox",
-                     "rbash", "posh", "oksh", "su", "flock", "script", "nsenter", "chroot"})
-_INTERP_FLAGS: tuple[tuple[str, frozenset[str]], ...] = (
-    ("python", frozenset({"-c"})), ("pypy", frozenset({"-c"})), ("perl", frozenset({"-e", "-E"})),
-    ("ruby", frozenset({"-e"})), ("node", frozenset({"-e", "-p", "--eval", "--print"})),
-    ("Rscript", frozenset({"-e"})), ("julia", frozenset({"-e", "--eval"})), ("php", frozenset({"-r"})),
-    ("lua", frozenset({"-e"})), ("osascript", frozenset({"-e"})), ("pwsh", frozenset({"-c", "-command"})),
-    ("powershell", frozenset({"-c", "-command"})), ("tclsh", frozenset()), ("deno", frozenset({"eval"})))
-_EVAL_LIKE = frozenset({"eval", "trap", "let", "declare", "typeset", "local", "readonly", "export", "unset", "read",
-                        "mapfile", "readarray", "getopts", "compgen", "complete", "bind", "alias", "fc", "coproc"})
-_REMOTE = frozenset({"ssh", "rsh", "pdsh", "clush", "watch", "parallel", "sshpass", "mosh", "autossh"})
-_AWK = frozenset({"awk", "gawk", "mawk", "nawk"})
-_SED = frozenset({"sed", "gsed"})
-_ARITH_TEST = frozenset({"-eq", "-ne", "-lt", "-le", "-gt", "-ge"})
-_RESET_WORDS = frozenset({"then", "do", "else", "elif", "if", "while", "until", "!", "{", "}", "time", "fi", "done",
-                          "esac", ";;"})
-
-
-# Programs that read COMMANDS from their standard input whatever their operands (a value fed to one runs as code)
-_STDIN_ALWAYS = frozenset({"dc", "ed", "ex", "at", "batch", "crontab", "parallel", "ssh", "rsh", "sqlite3", "mysql",
-                           "psql", "gdb", "ftp", "expect", "m4", "octave", "gnuplot", "R", "su"})
-# Shells and interpreters: they read their program from standard input when given no script file
-_INTERPRETERS = ("python", "pypy", "perl", "ruby", "node", "nodejs", "Rscript", "php", "lua", "luajit", "tclsh",
-                 "wish", "julia", "osascript", "pwsh", "powershell", "deno", "bun")
-_STDIN_FILES = frozenset({"-", "/dev/stdin", "/dev/fd/0", "/proc/self/fd/0"})
-# their options that take the next word as an argument (so it is no script file)
-_OPT_ARG = frozenset({"-W", "-X", "-I", "-M", "-r", "--require", "-o", "+o", "-O", "+O", "-C", "--input-type"})
-# options that give the program in an argument (`-c` code, `-e` code, `-m` a module): standard input is then data
-_CODE_IN_ARG = frozenset({"-c", "-e", "-E", "-m", "-p", "--eval", "--print", "-r", "-command"})
-_WRAPPERS = frozenset({"env", "sudo", "doas", "timeout", "nice", "nohup", "exec", "command", "builtin", "stdbuf",
-                       "xargs", "srun", "mpirun", "mpiexec", "chrt", "taskset", "ionice", "setsid", "numactl",
-                       "strace", "ltrace", "valgrind", "unbuffer", "caffeinate"})
-_NUMERIC = re.compile(r"^[0-9][0-9.]*[smhd]?$|^0x[0-9a-fA-F]+$")
-_ASSIGN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
-# what `xargs` may run on stdin's items without this reader having to vouch for its options
-_XARGS_SAFE = frozenset({"echo", "printf", "rm", "rmdir", "ls", "cat", "wc", "grep", "egrep", "fgrep", "mkdir", "touch",
-                         "cp", "mv", "ln", "stat", "head", "tail", "gzip", "gunzip", "bzip2", "xz", "md5sum",
-                         "sha1sum", "sha256sum", "basename", "dirname", "readlink", "realpath", "du", "chmod",
-                         "true", "false", "uniq", "cut", "tr", "tee"})
-_XARGS_OPT_ARG = frozenset({"-I", "-L", "-n", "-P", "-s", "-d", "-E", "-a", "--arg-file", "--delimiter", "--max-args",
-                            "--max-procs", "--max-lines", "--max-chars"})
-
-
-def _is_shell_or_interp(n: str) -> bool:
-    return n in _SHELLS or any(n.startswith(p) for p in _INTERPRETERS)
-
-
-def _reads_code_from_stdin(words: list[str]) -> str | None:
-    """Why this simple command would read CODE from its standard input (a value piped or here-stringed into it runs),
-    or None. Errs toward saying it does: a shell or interpreter with no script file, `xargs` running one or a command
-    this reader cannot vouch for, `parallel`, `source /dev/stdin`, awk/sed `-f -`, and programs that read commands
-    from stdin whatever their operands (`dc`, `ed`, `at`, `ssh`, `sqlite3`…)."""
-    names = [_bare(w) for w in words]
-    paths = [w.replace("'", "").replace('"', "").replace("\\", "") for w in words]
-    for k, n in enumerate(names):
-        rest = names[k + 1:]
-        rest = [p if p in _STDIN_FILES else r for p, r in zip(paths[k + 1:], rest, strict=True)]
-        if n in _STDIN_ALWAYS:
-            return f"`{n}` reads commands from its standard input"
-        if n in ("source", ".") and rest and rest[0] in _STDIN_FILES:
-            return f"`{n} {rest[0]}` runs its standard input"
-        if (n in _AWK or n in _SED) and any(rest[j] == "-f" and j + 1 < len(rest) and rest[j + 1] in _STDIN_FILES
-                                            for j in range(len(rest))):
-            return f"`{n} -f -` reads its program from standard input"
-        if n == "xargs":
-            if any(_is_shell_or_interp(w) for w in rest):
-                return "`xargs` runs a shell or an interpreter on its standard input's items"
-            j = 0
-            while j < len(rest) and rest[j].startswith("-"):
-                j += 2 if rest[j] in _XARGS_OPT_ARG else 1
-            cmd = rest[j] if j < len(rest) else None
-            if cmd is not None and cmd not in _XARGS_SAFE:
-                return f"`xargs` runs `{cmd}` on its standard input's items, which this reader cannot vouch for"
-            return None
-        if _is_shell_or_interp(n):
-            j = 0
-            while j < len(rest) and (rest[j].startswith(("-", "+")) and rest[j] not in _STDIN_FILES):
-                if rest[j] in _CODE_IN_ARG or (n in _SHELLS and re.fullmatch(r"-[A-Za-z]*c[A-Za-z]*", rest[j])):
-                    return None   # its program is an argument (checked as such): standard input is data
-                if n in _SHELLS and re.fullmatch(r"-[A-Za-z]*s[A-Za-z]*", rest[j]):
-                    return f"`{n} -s` reads its program from standard input"
-                j += 2 if rest[j] in _OPT_ARG else 1
-            if j >= len(rest) or rest[j] in _STDIN_FILES:
-                return f"`{n}` with no script file reads its program from standard input"
-            return None
-    return None
-
-
-def _wrapper_slot(names: list[str]) -> str | None:
-    """The wrapper (`env`, `sudo`, `timeout`, `xargs`…) whose options or command the word being written would be — no
-    command word after its options yet — or None."""
-    last = max((k for k, n in enumerate(names) if n in _WRAPPERS), default=None)
-    if last is None:
-        return None
-    for w in names[last + 1:]:
-        if w.startswith("-") or _ASSIGN.match(w) or _NUMERIC.match(w):
-            continue
-        return None   # the wrapped command's own word is there: what follows is its argument
-    return names[last]
+_SHELLS = frozenset({"sh", "bash", "zsh", "dash", "ksh", "mksh", "ash", "csh", "tcsh", "fish", "busybox", "su"})
+_SHELL_CODE_FLAG = re.compile(r"-[A-Za-z]*c[A-Za-z]*")             # bash -c, -lc, -xc …: the next operand is code
+# An interpreter (by its name's start: python3.12, perl5.36) and the flags whose next operand is its program
+_INTERP_CODE_FLAGS: tuple[tuple[tuple[str, ...], re.Pattern[str]], ...] = (
+    (("python", "pypy"), re.compile(r"-[A-Za-z]*c")),                  # -c, -Ic, -Sc
+    (("perl", "ruby"), re.compile(r"-[A-Za-z]*[eE]")),                 # -e, -E, -ne, -le, -pe
+    (("node", "deno", "bun"), re.compile(r"-e|-p|--eval|--print")),
+    (("Rscript", "julia", "lua", "osascript"), re.compile(r"-e|--eval")),
+    (("php",), re.compile(r"-r")),
+    (("pwsh", "powershell"), re.compile(r"(?i)-c|-command")))
+# An interpreter's options that take the NEXT word as their argument (`bash -o pipefail -c …`, `python3 -W ignore -c …`,
+# `perl -I lib -e …`): that word is still the interpreter's own. Any other word that is no option — its script, `-m`'s
+# module, `--` — ends the interpreter's options, and a code flag after it is the script's (`python train.py -c {x}`).
+_OPTION_ARGS = frozenset({"-o", "+o", "-O", "+O", "-W", "-X", "-I", "-r", "--require"})
+# Commands that run their arguments as shell code, or read a variable name (whose subscript bash evaluates) or
+# arithmetic from them
+_EVALUATES = frozenset({"eval", "source", ".", "trap", "let", "declare", "typeset", "local", "readonly", "export",
+                        "unset", "read", "mapfile", "readarray"})
+# ...of which these declare variables: an assignment argument's VALUE is data (`export N={x}`, as a bare `N={x}` is),
+# unless an option makes it an array (-a, -A), an integer (-i) or a name reference (-n), which bash evaluates
+_DECLARES = frozenset({"export", "readonly", "declare", "typeset", "local"})
+_RESERVED = frozenset({"if", "then", "elif", "else", "while", "until", "do", "!", "{", "time"})
+_ASSIGN = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\+?=")
+_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+# an integer variable declared anywhere in the template: an assignment to it is arithmetic (`declare -i n; n={x}`)
+_INT_DECL = re.compile(r"\b(?:declare|typeset|local)\s+(?:[-+]\w+\s+)*-\w*i")
+_HEREDOC = re.compile(r"<<(-?)[ \t]*([^\s;&|()<>]*)")   # `<<` or `<<-` (tabs stripped) and its delimiter word
+_ARITH = "inside arithmetic, which bash evaluates (a value there can run code)"
+_CLOSER = {"sq": "'", "ansi": "'", "bt": "`", "dq": '"', "cmdsub": ")", "arith": "))", "arith2": "]", "param": "}",
+           "cond": "]]", "sub": "]", "array": ")"}
+_NESTS = {"cmdsub": "()", "arith": "()", "arith2": "[]", "param": "{}", "sub": "[]", "array": "()"}
 
 
 def _bare(word: str) -> str:
@@ -309,379 +240,224 @@ def _bare(word: str) -> str:
     return w.rsplit("/", 1)[-1]
 
 
-def _first_operand_after(names: list[str], k: int, takes_arg: frozenset[str] = frozenset()) -> bool:
-    """Whether every word after index `k` is an option (or an option's argument): the next operand is the one being
-    written now."""
-    j = k + 1
-    while j < len(names):
-        w = names[j]
-        if w in takes_arg:
-            if j + 1 == len(names):
-                return False   # the word being written is that option's own argument
-            j += 2
-            continue
-        if not w.startswith("-") or w == "-":
+def _own_options(words: list[str]) -> bool:
+    """`words` — after an interpreter, before a flag — are all the interpreter's own options (or an argument of one,
+    `_OPTION_ARGS`). A word that is no option (its script, a module, `--`) ends them."""
+    arg = False
+    for w in words:
+        if arg:
+            arg = False
+        elif w.startswith(("-", "+")) and w not in ("-", "--"):
+            arg = w in _OPTION_ARGS
+        else:
             return False
-        j += 1
     return True
 
 
-def _code_arg(words: list[str]) -> str | None:
-    """Why the word being written after these (the current simple command's words so far) would be read as code — a
-    shell's or an interpreter's program, a remote command, `eval`'s argument, a variable name or arithmetic — or
-    None."""
+def _code_slot(words: list[str], word: str, ints: bool) -> str | None:
+    """Why a placeholder in `word` (the word's text so far), after `words` (its simple command's words before it),
+    stands in an obvious code slot — the deny-list — or None. `ints`: the template declares an integer variable."""
+    at = next((j for j, w in enumerate(words) if not _ASSIGN.match(w) and _bare(w) not in _RESERVED), None)
+    cmd = _bare(words[at]) if at is not None else None
+    opts = "".join(w for w in words[at + 1:] if w.startswith(("-", "+"))) if at is not None else ""
+    if (cmd in _DECLARES and _ASSIGN.fullmatch(word) and not ints
+            and not any(c in opts for c in "aAin")):
+        return None   # an assignment's value: data, as a bare `N={x}` is
+    if cmd in _EVALUATES:
+        return f"in a `{cmd}` command, which reads its arguments as shell code, a variable name or arithmetic"
+    if ints and _ASSIGN.match(word):
+        return "in an assignment, and the command declares an integer variable (bash evaluates its value as arithmetic)"
     names = [_bare(w) for w in words]
-    for n in names:
-        if n in _EVAL_LIKE:
-            return f"in a `{n}` command, which reads its arguments as shell code, a variable name or arithmetic"
-        if n in _REMOTE:
-            return f"in a `{n}` command, which hands its arguments to another shell as code"
-    if "printf" in names and "-v" in names:
-        return "in a `printf -v` command, whose variable name bash evaluates"
-    if "printf" in names:
-        k = len(names) - 1 - names[::-1].index("printf")
-        if "--" not in names[k + 1:] and all(w.startswith("-") for w in names[k + 1:]):
-            return "as printf's format (a value starting with `-v` would make printf assign a variable bash evaluates)"
-    if (w := _wrapper_slot(names)) is not None:
-        return (f"where `{w}` reads its options and the command it runs: a value there could be an option (`env -S …`) "
-                "or the command itself")
-    if {"test", "["} & set(names) and ({"-v", "-R"} & set(names) or _ARITH_TEST & set(names)):
-        return "in a `test` with an integer or variable-name operator, whose operands bash may evaluate"
-    if "wait" in names and "-p" in names:
-        return "in a `wait -p` command, whose variable name bash evaluates"
-    if any(n in _SHELLS for n in names):
-        for k in range(len(names) - 1, -1, -1):
-            if re.fullmatch(r"-[A-Za-z]*c[A-Za-z]*", names[k]) and _first_operand_after(names, k):
-                return "as the code a shell runs (`-c`)"
-    for n in names:
-        for interp, flags in _INTERP_FLAGS:
-            if n.startswith(interp) and flags:
-                for k in range(len(names) - 1, -1, -1):
-                    if names[k] in flags and _first_operand_after(names, k):
-                        return f"as the program `{n} {names[k]}` runs"
-    for k, n in enumerate(names):
-        if n in _AWK and "-f" not in names[k + 1:] and _first_operand_after(names, k, frozenset({"-v", "-F"})):
-            return f"as `{n}`'s program"
-        if n in _SED:
-            rest = names[k + 1:]
-            if rest and rest[-1] in ("-e", "--expression"):
-                return f"as `{n}`'s script"
-            if "-e" not in rest and "-f" not in rest and "--expression" not in rest and _first_operand_after(names, k):
-                return f"as `{n}`'s script"
+    k = len(names)
+    while k and names[k - 1].startswith("-"):
+        k -= 1   # names[k:]: the options right before the placeholder's word, which is the operand they lead to
+
+    def program(before: int, prefixes: tuple[str, ...] | None) -> int | None:
+        """The interpreter a flag before `before` belongs to — a shell (`prefixes` None), else one whose name starts
+        with a prefix: the last word naming one, with only its own options between (`_own_options`); else None (a
+        script's own option, `python train.py -c`)."""
+        p = next((j for j in range(before - 1, -1, -1)
+                  if (names[j] in _SHELLS if prefixes is None else names[j].startswith(prefixes))), None)
+        return p if p is not None and _own_options(names[p + 1:before]) else None
+
+    for flag in names[k:]:
+        if _SHELL_CODE_FLAG.fullmatch(flag) and (p := program(k, None)) is not None:
+            return f"as the code a shell runs (`{names[p]} {flag}`)"
+        for prefixes, pattern in _INTERP_CODE_FLAGS:
+            if pattern.fullmatch(flag) and (p := program(k, prefixes)) is not None:
+                return f"as the program `{names[p]} {flag}` runs"
+    if word.startswith("-"):   # a code flag attached to the placeholder: `python3 -c{x}`, `node --eval={x}`
+        flag = _bare(word).removesuffix("=")
+        for prefixes, pattern in _INTERP_CODE_FLAGS:
+            if pattern.fullmatch(flag) and (p := program(len(names), prefixes)) is not None:
+                return f"as the program `{names[p]} {flag}` runs, attached to its flag"
+    return None
+
+
+def _redirect_before(t: str, i: int) -> str | None:
+    """What a placeholder at `i` that starts a word is the target of: "descriptor" after `>&` or `<&`; "file" after any
+    other `<` or `>` (`>`, `>>`, `2>`, `&>`, `<>`); else None — a here-document's `<<` and a here-string's `<<<` open no
+    file."""
+    j = i
+    while j and t[j - 1] in " \t":
+        j -= 1
+    if t.endswith((">&", "<&"), 0, j):
+        return "descriptor"
+    if t.endswith(("<", ">"), 0, j) and not t.endswith("<<", 0, j):
+        return "file"
     return None
 
 
 @dataclass
 class _Frame:
-    kind: str                  # top | cmdsub | arith | arith2 | sub | param | cond | sq | dq | ansi | bt
-    danger: str | None = None  # why a placeholder anywhere in it is refused (inherited by the frames it opens)
+    kind: str                  # top | cmdsub (plain shell) | sq | dq | ansi | bt | arith | arith2 | param | cond | sub
+    #                            | array
+    danger: str | None = None  # why a placeholder anywhere inside is refused (the frames it opens inherit it)
     depth: int = 0             # its own brackets' nesting, for its closer
-    start: int = 0             # where its text begins
-    words: list[str] = field(default_factory=list)   # top / cmdsub: the current simple command's words so far
+    words: list[str] = field(default_factory=list)   # plain shell: the current simple command's words so far
     wstart: int | None = None                        # …and where the word being read began
-    marks: list[int] = field(default_factory=list)   # …and the placeholders it substitutes (checked once it ends)
-    stage: int = 0             # top / cmdsub: the current simple command's place in its pipeline (0: the first)
-    herestr: bool = False      # …and whether it has a here-string (`<<<`)
-    skip_word: bool = False    # …the next word is the here-string's data, not one of the command's words
-    feeds_from_outer: bool = False   # a `>(…)`: its program reads the enclosing command's output
 
 
-def _template_decisions(t: str, use: set[str]) -> tuple[dict[int, str | None], str | None, set[str]]:
-    """Read the template as bash does — conservatively. Returns, per placeholder start, None (substitute: a bare word
-    of the outer shell, read as data) or "keep" (escaped or in a comment: left as written) or the reason it is refused;
-    a reason the whole template is refused (None when it is not); and the names substituted where a value starting
-    with `-` could be read as an option (a word's start, no `--` before it in its command)."""
-    n = len(t)
-    stack: list[_Frame] = [_Frame("top")]
-    escaped: set[int] = set()
+def _lint(t: str, use: set[str]) -> tuple[dict[int, str | None], str | None, set[str]]:
+    """The template's placeholders (the names in `use`), read with bash's quoting and nesting: per placeholder start,
+    None (substitute) or why it is refused — one this never reaches (escaped, in a comment) stays as written; why the
+    whole template is refused (its quotes, brackets or here-documents do not close), or None; and the names substituted
+    at a word's start with no `--` before them in their command (a value starting with `-` may be read as an
+    option)."""
+    ints = _INT_DECL.search(t) is not None
+    stack = [_Frame("top")]
     decisions: dict[int, str | None] = {}
     exposed: set[str] = set()
-    whole: str | None = None
-    uncertain: str | None = None
-    pending: list[tuple[str, bool, bool]] = []   # here-documents opened on this line: (delimiter, strip tabs, quoted)
+    heredocs: list[tuple[str, bool]] = []   # opened on this line: (delimiter, `<<-` strips tabs)
+    unsure: str | None = None
+    i, n = 0, len(t)
 
-    def plain(f: _Frame) -> bool:
-        return f.kind in ("top", "cmdsub")
+    def push(kind: str, width: int, why: str | None = None) -> None:
+        nonlocal i
+        f = stack[-1]
+        if f.kind in ("top", "cmdsub") and f.wstart is None:
+            f.wstart = i
+        stack.append(_Frame(kind, danger=f.danger or why))
+        i += width
 
-    def end_word(f: _Frame, i: int) -> None:
+    def end_word(f: _Frame) -> None:
+        nonlocal unsure
         if f.wstart is not None:
             w = t[f.wstart:i]
-            if f.skip_word:
-                f.skip_word = False
-            elif not (not f.words and _bare(w) in _RESET_WORDS):
+            # a redirection's file, or the descriptor number before one (`2>`), is no word of the command: `bash
+            # &>/dev/null -c {x}` is still bash's own `-c`
+            if _redirect_before(t, f.wstart) is None and not (w.isdigit() and t[i:i + 1] in ("<", ">")):
                 f.words.append(w)
-            if _bare(w) == "case" and f.kind == "cmdsub":
-                nonlocal uncertain
-                uncertain = uncertain or "a `case` inside `$(…)`, whose `)` this reader may take for the end"
+                # the reserved word `case` (a command's first word, not an argument: `grep -c case f`), whose patterns'
+                # `)` would read as the `$(…)`'s end
+                if f.kind == "cmdsub" and w == "case" and all(x in _RESERVED for x in f.words[:-1]):
+                    unsure = "a `case` inside `$(…)`, whose patterns' `)` this lint cannot tell from the end"
             f.wstart = None
 
-    def close_cmd(f: _Frame, i: int, *, pipe: bool = False) -> None:
-        """The simple command ended: what only its whole words show (a `test` whose operator comes after the
-        placeholder; a pipeline stage or a here-string feeding a program that reads code from stdin) refuses the
-        placeholders it substituted — for stdin, every one before it in this frame (a loop or a group feeds a pipe
-        too)."""
-        end_word(f, i)
-        names = {_bare(w) for w in f.words}
-        if f.marks and {"test", "["} & names and (_ARITH_TEST | {"-v", "-R"}) & names:
-            for k in f.marks:
-                decisions[k] = "in a `test` with an integer or variable-name operator, whose operands bash may evaluate"
-        if f.words and (f.stage > 0 or f.herestr) and (why := _reads_code_from_stdin(f.words)):
-            for k in [k for k, d in decisions.items() if d is None and f.start <= k < i]:
-                decisions[k] = f"fed to a program's standard input that it reads as code ({why})"
-        f.words, f.marks, f.herestr = [], [], False
-        f.stage = f.stage + 1 if pipe else 0
-
-    def outer_words() -> list[str]:
-        for f in reversed(stack):
-            if plain(f):
-                return f.words
-        return []
-
-    def push(kind: str, i: int, why: str | None = None) -> None:
-        stack.append(_Frame(kind, danger=stack[-1].danger or why, start=i))
-
-    i = 0
     while i < n:
-        f = stack[-1]
-        ch = t[i]
-        m = _FIELD.match(t, i) if ch == "{" and (i == 0 or t[i - 1] != "$") else None
-        if m is not None and m.group(1) in use:
+        f, ch = stack[-1], t[i]
+        plain = f.kind in ("top", "cmdsub")
+        if ch == "{" and (m := _FIELD.match(t, i)) and m.group(1) in use:
             if f.kind in ("sq", "dq", "ansi"):
                 decisions[i] = "quotes"
-            elif f.kind == "bt":
-                decisions[i] = "backticks — write $(…) instead"
-            elif f.danger:
+            elif f.danger is not None:
                 decisions[i] = f.danger
-            elif plain(f) and uncertain:
-                decisions[i] = uncertain
-            elif plain(f):
-                at_start = f.wstart is None
+            else:
+                word = "" if f.wstart is None else t[f.wstart:i]
+                redirect = None if word else _redirect_before(t, i)
+                if redirect == "descriptor":
+                    decisions[i] = "as the target of `>&` or `<&`, which bash reads as a descriptor (bash 3.2 ran one)"
+                elif redirect == "file":
+                    decisions[i] = None   # the file a redirection opens: data, whatever its command does with input
+                else:
+                    decisions[i] = _code_slot(f.words, word, ints)
+                    if decisions[i] is None and not word and "--" not in map(_bare, f.words):
+                        exposed.add(m.group(1))
                 if f.wstart is None:
                     f.wstart = i
-                decisions[i] = _code_arg(f.words)
-                if decisions[i] is None:
-                    f.marks.append(i)
-                    if at_start and "--" not in {_bare(w) for w in f.words}:
-                        exposed.add(m.group(1))
-            else:
-                decisions[i] = "a place this reader cannot vouch for"
             i = m.end()
             continue
-        if f.kind == "sq":
-            if ch == "'":
-                stack.pop()
-            i += 1
-            continue
-        if f.kind in ("ansi", "bt"):
-            if ch == "\\" and i + 1 < n:
-                i += 2
-                continue
-            if (f.kind == "ansi" and ch == "'") or (f.kind == "bt" and ch == "`"):
-                stack.pop()
-            i += 1
-            continue
-        if f.kind == "dq":
-            if ch == "\\" and i + 1 < n:
-                i += 2
-                continue
-            if ch == '"':
-                stack.pop()
-                i += 1
-                continue
-            if _DIRECT_REF.match(t, i) and (why := _code_arg(outer_words())):
-                whole = whole or f"a row's variable is expanded inside a string {why}"
-        if f.kind != "dq":
-            # plain-like frames: top, cmdsub (with words, comments, here-documents), arith, sub, param, cond
-            if ch == "\\" and i + 1 < n:
-                escaped.update((i, i + 1))
-                if plain(f) and f.wstart is None:
-                    f.wstart = i
-                i += 2
-                continue
-            if ch == "'" or (ch == "$" and t.startswith("$'", i)):
-                if plain(f) and f.wstart is None:
-                    f.wstart = i
-                push("ansi" if ch == "$" else "sq", i)
-                i += 2 if ch == "$" else 1
-                continue
-            if ch == '"':
-                if plain(f) and f.wstart is None:
-                    f.wstart = i
-                push("dq", i)
-                i += 1
-                continue
-            if f.kind == "cmdsub" and ch == ")" and f.depth == 0:
-                end_word(f, i)
-                reader = _reads_code_from_stdin(f.words) if f.feeds_from_outer and f.words else None
-                close_cmd(f, i)
-                stack.pop()
-                if reader:   # `cmd > >(sh)`: the enclosing command's output is that program's code
-                    parent = stack[-1]
-                    for k in [k for k, d in decisions.items() if d is None and parent.start <= k < i]:
-                        decisions[k] = f"fed to a program's standard input that it reads as code ({reader})"
-                i += 1
-                continue
-            if f.kind == "arith" and ch == ")" and f.depth == 0 and t.startswith("))", i):
-                stack.pop()
-                i += 2
-                continue
-            if f.kind in ("arith2", "sub") and ch == "]" and f.depth == 0:
-                stack.pop()
-                i += 1
-                continue
-            if f.kind == "param" and ch == "}" and f.depth == 0:
-                stack.pop()
-                i += 1
-                continue
-            if f.kind == "cond" and t.startswith("]]", i) and (i == 0 or t[i - 1] in _BLANK + "\n"):
-                stack.pop()
-                i += 2
-                continue
-            if plain(f) and _DIRECT_REF.match(t, i) and (why := _code_arg(f.words)):
-                whole = whole or f"a row's variable is expanded {why}"
-        # openers (in dq too: `$(`, `$((`, `${`, `$[`, backticks)
-        if ch == "`":
-            if plain(f) and f.wstart is None:
+        if ch == "\\" and f.kind != "sq":   # an escaped character (before a newline: a line continuation)
+            if plain and f.wstart is None and t[i + 1:i + 2] != "\n":
                 f.wstart = i
-            push("bt", i, "backticks — write $(…) instead")
+            i += 2
+            continue
+        closer = _CLOSER.get(f.kind, "")
+        if closer and f.depth == 0 and t.startswith(closer, i) and (f.kind != "cond" or t[i - 1] in " \t\n"):
+            stack.pop()
+            i += len(closer)
+            continue
+        if f.kind in ("sq", "ansi", "bt"):
             i += 1
             continue
-        if t.startswith("$((", i):
-            if plain(f) and f.wstart is None:
-                f.wstart = i
-            push("arith", i, "arithmetic, which bash evaluates (a value there can run code)")
-            i += 3
-            continue
-        if t.startswith("$(", i):
-            if plain(f) and f.wstart is None:
-                f.wstart = i
-            push("cmdsub", i + 2)
-            i += 2
-            continue
-        if t.startswith("${", i):
-            if plain(f) and f.wstart is None:
-                f.wstart = i
-            push("param", i, "a `${…}` expansion, whose subscripts and offsets bash evaluates")
-            i += 2
-            continue
-        if t.startswith("$[", i):
-            push("arith2", i, "arithmetic, which bash evaluates (a value there can run code)")
-            i += 2
-            continue
-        if f.kind == "dq":
+        if f.kind != "dq" and (ch == "'" or t.startswith("$'", i)):
+            push("ansi" if ch == "$" else "sq", 2 if ch == "$" else 1)
+        elif f.kind != "dq" and ch == '"':
+            push("dq", 1)
+        elif ch == "`":
+            push("bt", 1, "inside backticks (write $(…) instead)")
+        elif t.startswith("$((", i):
+            push("arith", 3, _ARITH)
+        elif t.startswith("$(", i):
+            push("cmdsub", 2)
+        elif t.startswith("${", i):
+            push("param", 2, "inside a `${…}` expansion, whose subscripts and offsets bash evaluates")
+        elif t.startswith("$[", i):
+            push("arith2", 2, _ARITH)
+        elif not plain:   # inside quotes or brackets: only its own nesting counts
+            if f.kind in _NESTS:
+                f.depth += (ch == _NESTS[f.kind][0]) - (ch == _NESTS[f.kind][1])
             i += 1
-            continue
-        if not plain(f):
-            # the nesting its own closer counts
-            if f.kind == "arith" and ch == "(":
-                f.depth += 1
-            elif f.kind == "arith" and ch == ")":
-                f.depth -= 1
-            elif f.kind in ("arith2", "sub") and ch == "[":
-                f.depth += 1
-            elif f.kind in ("arith2", "sub") and ch == "]":
-                f.depth -= 1
-            elif f.kind == "param" and ch == "{":
-                f.depth += 1
-            elif f.kind == "param" and ch == "}":
-                f.depth -= 1
-            i += 1
-            continue
-        # ---- top / cmdsub: plain shell
-        if t.startswith("((", i):
-            push("arith", i, "arithmetic, which bash evaluates (a value there can run code)")
-            i += 2
-            continue
-        if f.wstart is None and t.startswith("[[", i) and (i + 2 >= n or t[i + 2] in _BLANK + "\n"):
-            push("cond", i, "a `[[ ]]` test, whose operands bash may evaluate as arithmetic")
-            i += 2
-            continue
-        if ch == "[" and f.wstart is not None and _IDENT_RE.match(t[f.wstart:i]):
-            push("sub", i, "an array subscript, which bash evaluates")
-            i += 1
-            continue
-        if ch == "#" and f.wstart is None:
-            j, folded = i - 1, False
-            while j >= 1 and t[j] == "\n" and t[j - 1] == "\\" and (j - 1) in escaped:
-                j, folded = j - 2, True
-            subtle = folded or (j >= f.start and (j in escaped or t[j] in _META))
+        # ---- plain shell: words, commands, comments, here-documents
+        elif ch == "(" and f.wstart is not None and _ASSIGN.fullmatch(t[f.wstart:i]):
+            push("array", 1, "inside an array assignment, whose subscripts bash evaluates")
+        elif ch == "[" and f.wstart is not None and _NAME.fullmatch(t[f.wstart:i]):
+            push("sub", 1, "inside an array subscript, which bash evaluates")
+        elif t.startswith("((", i):
+            push("arith", 2, _ARITH)
+        elif t.startswith("[[", i) and f.wstart is None and t[i + 2:i + 3] in ("", " ", "\t", "\n"):
+            push("cond", 2, "inside a `[[ ]]` test, whose operands bash may evaluate as arithmetic")
+        elif ch == "#" and f.wstart is None:   # a comment, to the end of its line
             eol = t.find("\n", i)
-            eol = n if eol < 0 else eol
-            if subtle and any(c in t[i:eol] for c in "'\"`\\$"):
-                uncertain = uncertain or "a `#` this reader and bash may read differently (a comment or not)"
-            for mm in _FIELD.finditer(t, i, eol):
-                decisions.setdefault(mm.start(), "keep")
-            i = eol
-            continue
-        if ch in "<>" and t.startswith("(", i + 1):
-            # a process substitution: a program may read its output as code (`sh <(…)`) — refused inside
-            end_word(f, i)
-            push("cmdsub", i + 2, "a process substitution, whose output a program may read as code")
-            stack[-1].feeds_from_outer = ch == ">"
-            i += 2
-            continue
-        if t.startswith("<<<", i):
-            end_word(f, i)
-            f.herestr = f.skip_word = True
+            i = n if eol < 0 else eol
+        elif t.startswith("<<<", i):
+            end_word(f)
             i += 3
-            continue
-        if ch == "<" and t.startswith("<<", i) and not t.startswith("<<<", i):
-            end_word(f, i)
-            j = i + 2
-            strip = j < n and t[j] == "-"
-            j += 1 if strip else 0
-            while j < n and t[j] in _BLANK:
-                j += 1
-            k = j
-            while k < n and t[k] not in _BLANK + "\n" + _META:
-                k += 1
-            raw = t[j:k]
-            quoted = any(c in raw for c in "'\"\\")
-            delim = raw.replace("'", "").replace('"', "").replace("\\", "")
-            if delim:
-                pending.append((delim, strip, quoted))
-            i = k
-            continue
-        if ch == "\n":
-            close_cmd(f, i)
+        elif hd := _HEREDOC.match(t, i):
+            end_word(f)
+            if hd.group(2):
+                heredocs.append((re.sub(r"['\"\\]", "", hd.group(2)), hd.group(1) == "-"))
+            i = hd.end()
+        elif ch == "\n":   # the command ends; the here-documents opened on its line follow
+            end_word(f)
+            f.words = []
             i += 1
-            for delim, strip, quoted in pending:
-                while i < n:
-                    e = t.find("\n", i)
-                    eol = n if e < 0 else e
-                    line = t[i:eol]
-                    if (line.lstrip("\t") if strip else line) == delim:
-                        i = eol
-                        break
+            while heredocs and i < n:
+                eol = t.find("\n", i)
+                eol = n if eol < 0 else eol
+                delim, strip = heredocs[0]
+                if (t[i:eol].lstrip("\t") if strip else t[i:eol]) == delim:
+                    heredocs.pop(0)
+                else:
                     for mm in _FIELD.finditer(t, i, eol):
                         if mm.group(1) in use:
                             decisions[mm.start()] = "a here-document"
-                    if not quoted and _DIRECT_REF.search(line):
-                        whole = whole or ("a row's variable is expanded inside a here-document whose delimiter is not "
-                                          "quoted: the value would become part of the text an inner program reads")
-                    i = eol + 1
-            pending = []
-            continue
-        if ch in _BLANK:
-            end_word(f, i)
-        elif ch == "&" and (t.startswith(">", i + 1) or t[i - 1:i] in (">", "<", "|")):
-            end_word(f, i)   # a redirection (`&>`, `>&`, `2>&1`) or the `&` of `|&`: no new command
+                i = eol + 1
+        elif ch in " \t<>" or (ch == "&" and (t[i + 1:i + 2] == ">" or t[i - 1:i] in (">", "<", "|"))):
+            end_word(f)   # a blank, or a redirection (`&>`, `>&`, `2>&1`, the `&` of `|&`): no new command
+            i += 1
         elif ch in ";&|()":
-            close_cmd(f, i, pipe=ch == "|" and t[i + 1:i + 2] != "|" and t[i - 1:i] != "|")
-            if ch == "(":
-                f.depth += 1
-            elif ch == ")":
-                f.depth -= 1
-        elif ch in "<>":
-            end_word(f, i)
-        elif f.wstart is None:
-            f.wstart = i
-        i += 1
-    for f in reversed(stack):
-        if plain(f):
-            close_cmd(f, n)
-    if len(stack) > 1 or pending:
-        whole = whole or "its quotes, brackets or here-documents do not close where this reader can tell"
+            end_word(f)
+            f.words = []
+            f.depth += (ch == "(") - (ch == ")")
+            i += 1
+        else:
+            if f.wstart is None:
+                f.wstart = i
+            i += 1
+    whole = unsure
+    if len(stack) > 1 or heredocs:
+        whole = "its quotes, brackets or here-documents do not close where this lint can tell"
     return decisions, whole, exposed
 
 
@@ -703,18 +479,18 @@ def _refusal_text(name: str, why: str) -> str:
 def substitute(template: str, row: Any, index: int, names: set[str] | None = None) -> str:
     """The template with this row's fields in: `{name}` for each name the batch's rows define (`names`; default: this
     row's own) becomes `"$HPCB_F_name"`, a reference to the environment variable the wrapper sets to the value
-    (`row_values`, `task_script(fields=…)`) — the value itself never enters the command's text. Substituted only where
-    `_template_decisions` is certain the reference is a bare word the outer shell treats as data; refused (BatchRefusal,
-    saying how to write it) everywhere else. Escaped (`\\{x}`) or commented placeholders and any other brace text stay
-    as written (`${HOME}`, `awk '{print $1}'`). The result is plain shell; GlobusRunner.submit brace-escapes it for
-    ShellFunction's `cmd.format()`."""
+    (`row_values`, `task_script(fields=…)`) — the value itself never enters the command's text. Refused (BatchRefusal,
+    saying how to write it) where `_lint` finds an obvious mistake; the template is the agent's own code, and the lint
+    no security boundary. Escaped (`\\{x}`) or commented placeholders and any other brace text stay as written
+    (`${HOME}`, `awk '{print $1}'`). The result is plain shell, which reaches bash as written: GlobusRunner.submit
+    sends it as the shell function's argument, never through a format string."""
     fields = row_fields(row, index)
     use = set(fields) if names is None else names
-    decisions, whole, _exposed = _template_decisions(template, use)
+    decisions, whole, _exposed = _lint(template, use)
     if whole is not None:
-        raise BatchRefusal(f"the command cannot be checked safe: {whole}. Never hand a row's value to eval, sh -c or "
-                           "an interpreter as code; pass it as a bare word, an argument, or read from the environment "
-                           "in a here-document with a quoted delimiter.")
+        raise BatchRefusal(f"the command cannot be read: {whole}. Never hand a row's value to eval, sh -c or an "
+                           "interpreter as code; pass it as a bare word, an argument, or read from the environment in "
+                           "a here-document with a quoted delimiter.")
 
     def one(m: re.Match[str]) -> str:
         name = m.group(1)
@@ -736,7 +512,7 @@ def dash_rows(template: str, rows: list[Any], names: set[str]) -> list[int]:
     """The rows whose value for a placeholder that starts a word (with no `--` before it in its command) begins with
     `-`: a command may read it as an option. run_batch warns of them (a negative number as an option's argument is
     legitimate, so it never refuses)."""
-    _d, _w, exposed = _template_decisions(template, names)
+    _d, _w, exposed = _lint(template, names)
     if not exposed:
         return []
     return [i for i, r in enumerate(rows)
@@ -830,10 +606,19 @@ __hb_host=$(hostname 2>/dev/null)
 __hb_out() {
   printf '@@MARK@@ {"index": @@I@@, "attempt": @@N@@, "job": "%s", "host": "%s", "workers": "%s"' \
     "$__hb_j" "$__hb_host" "${PARSL_WORKER_COUNT:-}" >&3
-  printf ', "remaining_s": %s%s}\n' "${__hb_rem:-null}" "$1" >&3
+  printf ', "remaining_s": %s, "ended": %s%s}\n' "${__hb_rem:-null}" "${__hb_now:-$(date +%s)}" "$1" >&3
 }
+# `ended`: when `remaining_s` was read (REMAINING_SH's own `__hb_now`), never when the result is written — a row that
+# waited for a slot in between would overstate the block's end by that wait
 __hb_fail() {
   __hb_out ', "rc": 1, "error_b64": "'"$(printf %s "$1" | base64 | tr -d '\n')"'"'
+  exit 0
+}
+# the node's TMPDIR cannot hold the row's pipes: it ran nothing — back to the backlog, the batch paused naming why
+__hb_nopipe() {
+  echo @@NRC@@ > "$__hb_a/rc"
+  __hb_x=$(printf '%s; nothing ran' "$1" | base64 | tr -d '\n')
+  __hb_out ', "rc": @@NRC@@, "why": "tmpdir", "ran": false, "error_b64": "'"$__hb_x"'"'
   exit 0
 }
 __hb_e=$(mkdir -p "$__hb_t" 2>&1) || __hb_fail "cannot create $__hb_t: $__hb_e"
@@ -846,6 +631,7 @@ if ! __hb_e=$(mkdir "$__hb_a" 2>&1); then
   [ -d "$__hb_a" ] && { __hb_out ', "duplicate": true'; exit 0; }
   __hb_fail "cannot claim $__hb_a: $__hb_e"
 fi
+exec 2>"$__hb_a/.wrapper.err"   # the wrapper's own stderr, from its claim on: quoted when a result says nothing
 if [ -e "$__hb_rd/@@CANCEL@@" ]; then
   echo @@CRC@@ > "$__hb_a/rc"; __hb_out ', "rc": @@CRC@@, "cancelled": true, "ran": false'; exit 0
 fi
@@ -905,7 +691,7 @@ __hb_tree() {
     __hb_n=""
     for __hb_x in $__hb_q; do
       __hb_all="$__hb_all $__hb_x"
-      __hb_z=""; read -r __hb_z < "/proc/$__hb_x/task/$__hb_x/children"; __hb_n="$__hb_n $__hb_z"
+      __hb_z=""; { read -r __hb_z < "/proc/$__hb_x/task/$__hb_x/children"; } 2>/dev/null; __hb_n="$__hb_n $__hb_z"
     done
     case "$__hb_n" in *[0-9]*) __hb_q=$__hb_n;; *) __hb_q="";; esac
   done
@@ -975,9 +761,13 @@ __hb_start=$(date +%s)
 [ -n "$__hb_t0" ] || __hb_t0=$__hb_start
 printf '{"index": @@I@@, "attempt": @@N@@, "job": "%s", "host": "%s", "start": %s, "remaining_s": %s}\n' \
   "$__hb_j" "$__hb_host" "$__hb_start" "${__hb_rem:-null}" > "$__hb_a/meta.json"
-__hb_f="${TMPDIR:-/tmp}/hpcb-$$-@@I@@-@@N@@"
-rm -f "$__hb_f.o" "$__hb_f.e" "$__hb_f.t" "$__hb_f.u" "$__hb_f.p" "$__hb_f.q" "$__hb_f.go"
-mkfifo "$__hb_f.o" "$__hb_f.e" "$__hb_f.t" "$__hb_f.u" "$__hb_f.p" "$__hb_f.q"
+# the stream FIFOs live in a directory of the row's own (mktemp -d: an unguessable name, mode 700), never at a name
+# another user of the node's shared TMPDIR could plant first; each step is checked
+__hb_td=$(mktemp -d "${TMPDIR:-/tmp}/hpcb.XXXXXX" 2>&1) \
+  || __hb_nopipe "no private directory for the row's output pipes in ${TMPDIR:-/tmp}: $__hb_td"
+__hb_f="$__hb_td/s"
+__hb_e=$(mkfifo "$__hb_f.o" "$__hb_f.e" "$__hb_f.t" "$__hb_f.u" "$__hb_f.p" "$__hb_f.q" 2>&1) \
+  || { rm -rf "$__hb_td"; __hb_nopipe "cannot make the row's output pipes in $__hb_td: $__hb_e"; }
 tail -c @@TAIL@@ < "$__hb_f.t" > "$__hb_a/.stdout.tail" 3>&- 4>&- &
 __hb_p1=$!
 { head -c @@CAP@@ > "$__hb_a/stdout"; wc -c | tr -d ' ' > "$__hb_a/.stdout.dropped"; } \
@@ -1076,24 +866,24 @@ set +m
   __hb_k=0
   while [ "$__hb_k" -lt @@GRACE@@ ] && kill -0 "$__hb_c"; do sleep 1; __hb_k=$((__hb_k + 1)); done
   __hb_kill KILL
-) > /dev/null 3>&- 4>&- &
+) > /dev/null 2>&1 3>&- 4>&- &   # (its reads race the row's processes ending: their noise is no failure)
 __hb_w=$!
-wait "$__hb_c"
+wait "$__hb_c" 2>/dev/null   # (bash's report of a command killed by a signal is its rc, 128 + the signal)
 __hb_rc=$?
 times > "$__hb_a/.times1"
-kill "$__hb_w"
+kill "$__hb_w" 2>/dev/null
 __hb_kill TERM
 ( sleep @@GRACE@@; __hb_kill KILL; sleep @@RGRACE@@; kill "$__hb_t1" "$__hb_t2"; sleep @@RGRACE@@
-  kill "$__hb_p1" "$__hb_p2" "$__hb_p3" "$__hb_p4" ) > /dev/null 3>&- 4>&- &
+  kill "$__hb_p1" "$__hb_p2" "$__hb_p3" "$__hb_p4" ) > /dev/null 2>&1 3>&- 4>&- &
 __hb_g=$!
 wait "$__hb_t1" "$__hb_t2" "$__hb_p1" "$__hb_p2" "$__hb_p3" "$__hb_p4"
-kill "$__hb_g"
+{ kill "$__hb_g"; wait "$__hb_g"; } 2>/dev/null   # (bash reports a job it killed: no failure of the row's)
 wait "$__hb_w"   # the watcher's TERM wrote its counts (`.rq`): at once, or after its kill grace's current second (a
                  # watcher killing the row ignores the TERM and ends by itself: that second, then its last kill)
 [ -s "$__hb_a/.stdout.tail" ] || tail -c @@TAIL@@ "$__hb_a/stdout" > "$__hb_a/.stdout.tail"
 [ -s "$__hb_a/.stderr.tail" ] || tail -c @@ETAIL@@ "$__hb_a/stderr" > "$__hb_a/.stderr.tail"
-rm -f "$__hb_f.o" "$__hb_f.e" "$__hb_f.t" "$__hb_f.u" "$__hb_f.p" "$__hb_f.q" "$__hb_f.go"
-__hb_why=$(cat "$__hb_a/.why")
+rm -rf "$__hb_td"
+__hb_why=$(cat "$__hb_a/.why" 2>/dev/null)
 case "$__hb_why" in timeout) __hb_rc=@@TRC@@;; cancelled) __hb_rc=@@CRC@@;; memory) __hb_rc=@@MRC@@;; esac
 echo "$__hb_rc" > "$__hb_a/rc"
 __hb_t1=$(printf %s "${EPOCHREALTIME:-}" | tr , .)
@@ -1129,7 +919,7 @@ case "$__hb_od" in ''|*[!0-9]*) __hb_od=0;; esac
 __hb_tr=false; [ "$__hb_od" -gt 0 ] && __hb_tr=true
 __hb_tl=$(base64 < "$__hb_a/.stdout.tail" | tr -d '\n')
 __hb_el=$(base64 < "$__hb_a/.stderr.tail" | tr -d '\n')
-__hb_r=", \"rc\": $__hb_rc, \"started\": $__hb_start, \"ended\": $(date +%s)"
+__hb_r=", \"rc\": $__hb_rc, \"started\": $__hb_start"
 __hb_r="$__hb_r, \"stdout_path\": \"$__hb_a/stdout\", \"stdout_bytes\": ${__hb_ob:-0}"
 __hb_r="$__hb_r, \"stdout_dropped\": $__hb_od, \"truncated\": $__hb_tr, \"why\": \"$__hb_why\""
 __hb_r="$__hb_r, \"tail_b64\": \"$__hb_tl\", \"stderr_tail_b64\": \"$__hb_el\""
@@ -1142,6 +932,13 @@ __hb_r="$__hb_r, \"r_samples\": $__hb_rs, \"r_over\": $__hb_ro, \"srun\": $__hb_
 # (review N12: a row that writes the file itself ran, and is reported as a row that ran)
 if [ -f "$__hb_a/.env_refused" ] && grep -q "^@@REFUSED@@ @@ENONCE@@ " "$__hb_a/.env_refused" 2>/dev/null; then
   __hb_r="$__hb_r, \"env_refused_b64\": \"$(head -c 400 "$__hb_a/.env_refused" | base64 | tr -d '\n')\", \"ran\": false"
+fi
+# a failure that says nothing (no output, no reason) quotes the end of the wrapper's own stderr (review E6)
+if [ "$__hb_rc" != 0 ] && [ -z "$__hb_why" ] && [ ! -s "$__hb_a/.stdout.tail" ] && [ ! -s "$__hb_a/.stderr.tail" ] \
+    && [ -s "$__hb_a/.wrapper.err" ]; then
+  __hb_x=$(printf 'no output and no reason; the wrapper said: %s' "$(tail -c 600 "$__hb_a/.wrapper.err")" | base64 \
+    | tr -d '\n')
+  __hb_r="$__hb_r, \"error_b64\": \"$__hb_x\""
 fi
 __hb_out "$__hb_r"
 exit 0
@@ -1432,6 +1229,7 @@ class TaskReport:
     workers: int | None = None
     remaining_s: float | None = None
     started: float | None = None
+    ended: float | None = None          # when the wrapper wrote this result (the worker's clock): remaining_s's "now"
     duplicate: bool = False
     cancelled: bool = False
     no_space: bool = False
@@ -1495,7 +1293,7 @@ def parse_result(stdout: str | None) -> TaskReport | None:
                 if isinstance(d.get("stdout_bytes"), int) else None, truncated=bool(d.get("truncated")),
                 job=str(d["job"]) if d.get("job") else None, host=d.get("host") or None,
                 workers=int(workers) if workers else None, remaining_s=_num(d.get("remaining_s")),
-                started=_num(d.get("started")), duplicate=bool(d.get("duplicate")),
+                started=_num(d.get("started")), ended=_num(d.get("ended")), duplicate=bool(d.get("duplicate")),
                 cancelled=bool(d.get("cancelled")) or d.get("why") == "cancelled",
                 no_space=bool(d.get("no_space")), timed_out=d.get("why") == "timeout",
                 error=_b64(d["error_b64"]) if d.get("error_b64") else d.get("error"),
@@ -3603,7 +3401,7 @@ def _settle_result(app: AppCtx, run: _Run, index: int, attempt: int, res: Any, g
     if rep.slot_busy:
         _slot_busy(app, run, index, attempt)
         return
-    if rep.why == "lock_dir" and rep.ran is not True:
+    if rep.why in ("lock_dir", "tmpdir") and rep.ran is not True:
         _lock_dir_refused(app, run, index, attempt, rep)
         return
     run.busy_streak = 0
@@ -3722,15 +3520,18 @@ def _lock_dir_refused(app: AppCtx, run: _Run, index: int, attempt: int, rep: Tas
     """The row's node refused its slot lock directory (`why: lock_dir`: it could not be made — a full or read-only
     /tmp — or it is not this user's private one): it ran nothing, so it goes back to the backlog, never failed; and the
     batch pauses naming the directory and the cause, as a busy slot's pause does — every row sent to that node would be
-    refused the same way until someone fixes it (review R2-C)."""
+    refused the same way until someone fixes it (review R2-C). The same for a node whose TMPDIR cannot hold the row's
+    output pipes (`why: tmpdir`: a `mktemp -d` or `mkfifo` that failed — review round 2)."""
     led = ledger_of(app)
     bid = run.batch_id
+    what = "its output pipes in the node's TMPDIR" if rep.why == "tmpdir" else "its node's slot lock directory"
     led.settle(bid, index, attempt, "backlog", only_from=list(HOLDING),
-               evidence=f"refused by its node's slot lock directory, it ran nothing: {rep.error or 'no reason given'}")
-    _event(bid, "batch.settle", index, attempt, "lock_dir")
+               evidence=f"refused by {what}, it ran nothing: {rep.error or 'no reason given'}")
+    _event(bid, "batch.settle", index, attempt, rep.why or "lock_dir")
     on = f" on {rep.host}" if rep.host else ""
     job = f" (job {rep.job or run.block_job})" if (rep.job or run.block_job) else ""
-    pause(app, bid, f"a row could not claim its slot{on}{job}: {rep.error or 'its slot lock directory is unusable'}. "
+    act = "make its output pipes" if rep.why == "tmpdir" else "claim its slot"
+    pause(app, bid, f"a row could not {act}{on}{job}: {rep.error or 'its slot lock directory is unusable'}. "
                     "Look at it there (run_shell: ls -ld it; df -h the node's TMPDIR), fix it, then resume with "
                     f"run_batch(batch_id='{bid}', confirm_spend=True)")
 
@@ -3793,7 +3594,9 @@ def _default_memory_killed(app: AppCtx, run: _Run, index: int, b: dict[str, Any]
 def _learn_block(app: AppCtx, run: _Run, rep: TaskReport) -> None:
     led = ledger_of(app)
     if rep.remaining_s is not None:
-        run.block_end_at = _now() + rep.remaining_s
+        # remaining_s held when the wrapper wrote its result (`ended`): a result delivered late (REST after the laptop
+        # slept, a restart) never reads as fresh, and a worker clock ahead of ours adds no time (code review C2)
+        run.block_end_at = (_now() if rep.ended is None else min(_now(), rep.ended)) + rep.remaining_s
     if rep.job:
         if run.block_job != rep.job:
             run.block_job = rep.job
@@ -3860,8 +3663,11 @@ async def _reconcile_unsent(app: AppCtx, run: _Run) -> None:
     """After a restart: a row the dead server admitted whose task id it never recorded (it died between its queueing and
     the service's answer). The batch's task group says what was sent: a task in it the ledger does not know, once it
     answers, settles the row its HPCB_RESULT names; while one is still pending nothing is decided; once every task of
-    the group is accounted for, a row still without one was never sent — the server that queued it is dead, so it never
-    will be — and it goes back to the backlog (no attempt of it ever ran)."""
+    the recorded groups is accounted for, an idempotent row still without one goes back to the backlog. A
+    non-idempotent one never does on absence alone, as `_reconcile` rules (code review C4): a runner rebuilt before the
+    server died mints a group at its first submit, recorded only at its next pass, so the row's task may be in a group
+    no record names. Its fate cannot be learnt — no task id to pull, no group naming it — so it is settled lost, saying
+    so: kept in flight it was presumed lost, held its slot, and the batch never finished (code review, round 2)."""
     if not run.adopted:
         return
     led = ledger_of(app)
@@ -3895,12 +3701,22 @@ async def _reconcile_unsent(app: AppCtx, run: _Run) -> None:
             _settle_result(app, run, rep.index, rep.attempt, res.result, None)
     if pending:
         return
+    idempotent = bool(led.batch(run.batch_id)["idempotent"])
     for t in led.tasks(run.batch_id, states=("in_flight",)):
-        if not t.get("task_id") and (int(t["idx"]), int(t["attempt"])) not in mine:
+        if t.get("task_id") or (int(t["idx"]), int(t["attempt"])) in mine:
+            continue
+        if idempotent:
             led.settle(run.batch_id, int(t["idx"]), int(t["attempt"]), "backlog", only_from=("in_flight",),
-                       evidence="never sent: the server that queued it died first, and its task group lists nothing "
-                                "for it")
+                       evidence="never sent, as far as the record can tell: the server that queued it died first, and "
+                                "its recorded task groups list nothing for it; sent again (idempotent)")
             _event(run.batch_id, "batch.settle", int(t["idx"]), int(t["attempt"]), "never_sent")
+            continue
+        why = ("its fate is unknown: the server that sent it died before recording its task, and the recorded task "
+               "groups list nothing for it — it may have run in a group no record names. Not sent again: the batch is "
+               "not idempotent")
+        led.settle(run.batch_id, int(t["idx"]), int(t["attempt"]), "lost", only_from=("in_flight",),
+                   settled_by=f"evidence: {why}", evidence=why)
+        _event(run.batch_id, "batch.settle", int(t["idx"]), int(t["attempt"]), "lost")
 
 
 async def _reconcile(app: AppCtx, run: _Run) -> None:

@@ -461,16 +461,14 @@ def test_two_user_endpoints_naming_one_block_request_are_no_evidence(tmp_path):
 
 @needs_posix_shell
 def test_the_command_survives_the_real_dispatch_path(tmp_path):
-    # as the login shape runs it: the session wrapper (base64, eval in bash), then the ShellFunction's own brace escape
-    # and `.format` — every awk program and `${…}` must come out whole
+    # as the login shape runs it: the session wrapper (base64, eval in bash), as ShellFunction hands it to bash — every
+    # awk program and `${…}` must come out whole
     from hpc_bridge import scheduler_ops, session_shell
-    from hpc_bridge.runner import _escape_for_shellfunction
 
     started = datetime.now().replace(microsecond=0) - timedelta(minutes=5)
     _put_cell(tmp_path / "gc", LIVE, 11, started=started)
-    wrapped = session_shell.wrap(scheduler_ops._uep_evidence_cmd(LIVE.eid, [11]),
-                                 session_shell.Session("_hpc-bridge-internal", str(tmp_path / "state")))
-    script = _escape_for_shellfunction(wrapped).format()
+    script = session_shell.wrap(scheduler_ops._uep_evidence_cmd(LIVE.eid, [11]),
+                                session_shell.Session("_hpc-bridge-internal", str(tmp_path / "state")))
     env = {**os.environ, "GLOBUS_COMPUTE_USER_DIR": str(tmp_path / "gc")}
     res = subprocess.run(["bash", "-c", script], env=env, capture_output=True, text=True, timeout=60, cwd=tmp_path)
     assert res.returncode == 0, res.stderr
@@ -746,7 +744,7 @@ async def test_a_rejected_submission_whose_check_was_lost_says_nothing_was_creat
     skew = _skew(monkeypatch)
     _settle_clock(monkeypatch, skew)
     app, _runner, block = await _lost_check_app(monkeypatch)
-    app.shapes["compute"].rejected = ("sbatch: error: AssocMaxSubmitJobLimit", None, None)   # its REJECTED answer
+    app.shapes["compute"].rejected = ("sbatch: error: AssocMaxSubmitJobLimit", None, None, True)   # its REJECTED answer
     _put_cell(tmp_path, REJECTED, block, started=_two_minutes_ago())
     _login_node(monkeypatch, tmp_path)
     res = await _stop_endpoint(app)

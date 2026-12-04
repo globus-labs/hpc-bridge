@@ -227,7 +227,7 @@ async def test_a_rejected_block_then_a_new_size_is_not_the_same_terms_again():
     app = _app()
     await _ensure_endpoint_up(app, shape="compute", cores=2)
     rt = app.shapes["compute"]
-    rt.rejected = ("sbatch: error: QOSMaxCpuPerJobLimit", "shared", "")
+    rt.rejected = ("sbatch: error: QOSMaxCpuPerJobLimit", "shared", "", True)
     rt.rejected_size = notices._size_key(app, _compute(app))   # what the rejected block held
     same = await _ensure_endpoint_up(app, shape="compute")
     assert "Confirming the same terms again repeats a request the scheduler refuses" in same.notice

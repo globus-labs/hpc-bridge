@@ -77,6 +77,7 @@ from .notices import (
     _block_terms,
     _no_account_failure,
     _queue_word,
+    _scheduler_refused,
     _spend_floor_guidance,
     _submit_rejected,
     _submit_rejection_cause,
@@ -686,6 +687,8 @@ async def _provision(
         rt.switch_left_up, rt.switch_left_pilots, rt.switched_size = None, None, False
         rt.resized = None
         new_request = not kicked_up  # this confirmation asks for a block (not one already answering)
+        if new_request:  # its cold-start grace (#32) starts now, never on an earlier request's clock
+            rt.provisioning_since = None
         rt.rejected = rt.rejected_size = None  # a new request: the rejection it follows is history (re-ask answered)
         rt.confirmed_at = time.monotonic()  # a pilot that died before this is an earlier session's, not this block's
         rt.confirmed_wall = time.time()     # the same on the wall clock (the monotonic one stops while asleep)
@@ -1031,8 +1034,9 @@ def _void_rejected(app: AppCtx, rt: ShapeRuntime) -> None:
     uec = rt.user_endpoint_config
     c = rt.last_canary
     # what the re-ask and the stop refer back to: the submit command's answer the check carried, in brief
-    cause = _submit_rejection_cause(c.error if c is not None else None, c.submit if c is not None else None)
-    rt.rejected = (cause, uec.get("partition"), uec.get("account"))
+    error, submit, whole = (c.error, c.submit, c.block_error) if c is not None else (None, None, None)
+    rt.rejected = (_submit_rejection_cause(error, submit, whole), uec.get("partition"), uec.get("account"),
+                   _scheduler_refused(error, submit))
     rt.rejected_size = _block_size(app, uec)[0].key()  # what it held too: the same terms again are refused again
     rt.spend_confirmed = False
     rt.warm_confirmed_at = rt.last_proof_at = rt.clock_stopped_at = None
@@ -1889,6 +1893,7 @@ def _repoint(app: AppCtx, shape: str, rt: ShapeRuntime, updates: dict[str, Any])
     rt.runner_stale = True
     rt.warm_confirmed_at = rt.last_proof_at = rt.clock_stopped_at = None
     rt.block_since = rt.block_job = None  # a different partition or account is a different block: not the old one's age
+    rt.provisioning_since = None  # ...nor the old one's cold-start clock: its grace starts with its own request (#32)
     rt.pilots = None  # the new terms' block request gets a probe of its own
     _forget_presumed(rt)
     rt.block_epoch += 1
@@ -2132,8 +2137,8 @@ async def _ensure_warm_runner(app: AppCtx, shape: str) -> ProvisionResult | None
 def _busy_session(app: AppCtx, shape: str, session_id: str) -> str | None:
     """task_id of a task still running on this (shape, session_id), else None. A busy session can't
     take a second command: the two would concurrently mutate the same on-disk cwd/env on the worker.
-    (Covers the sequential case — a prior command that became a poll handle; two *simultaneously*
-    submitted commands on one session is a pre-existing race, unchanged here.)"""
+    (A prior command that became a poll handle; one still inside its sync-wait has no handle yet, and is
+    `AppCtx.sessions_waiting`'s — server._ready_session checks both.)"""
     for tid, h in _live_task_handles(app, shape):
         if h.session_id == session_id:
             return tid

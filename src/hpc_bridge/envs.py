@@ -736,7 +736,12 @@ __hb_b="$__hb_r/.$__hb_k-$__hb_a.build.$__hb_t"
 # the requirements (an index URL's credentials included) and what the installer says are the user's alone: 0600, then
 # 0400 once the env is made read-only (review R2-N3)
 ( umask 077; : >| "$__hb_log" ) 2>/dev/null
-"$__hb_u" venv -q --relocatable --python @@PY@@ "$__hb_b" > "$__hb_log" 2>&1 9>&- \
+# a uv-managed Python only (under $HOME, on the shared filesystem; fetched once): never the first X.Y on the login
+# node's PATH — a conda base, a module's, /usr/bin's — which a compute node may lack (code review C5). The node's own
+# choice of managed Python (UV_MANAGED_PYTHON, UV_NO_MANAGED_PYTHON) is left out of this one step only: uv refuses
+# --python-preference beside either, which failed every build there (review round 2); every other setting applies
+env -u UV_MANAGED_PYTHON -u UV_NO_MANAGED_PYTHON \
+  "$__hb_u" venv -q --relocatable --python-preference only-managed --python @@PY@@ "$__hb_b" > "$__hb_log" 2>&1 9>&- \
   || __hb_fail "$(tail -n 20 "$__hb_log")"
 ( umask 077; printf %s @@B64@@ | base64 --decode >| "$__hb_b/requirements.in" ) \
   || __hb_fail "cannot write $__hb_b/requirements.in"
