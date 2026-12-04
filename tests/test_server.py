@@ -3486,6 +3486,7 @@ async def test_make_facility_sources_ssh_user_from_config_when_env_absent(monkey
     assert "$HOME/hpc-bridge/gce-venv/bin/activate" in fac.profile.env_setup  # the default venv: the login's $HOME
 
 
+@pytest.mark.client_view   # it models the client's `ssh -G` itself
 def test_ssh_config_user_parses_ssh_dash_g(monkeypatch):
     import subprocess
 
@@ -3498,6 +3499,7 @@ def test_ssh_config_user_parses_ssh_dash_g(monkeypatch):
     assert _ssh_config_user("globus1") == "glabs"  # read the User ~/.ssh/config resolves
 
 
+@pytest.mark.client_view
 def test_ssh_config_user_falls_back_to_local_user(monkeypatch):
     import getpass
     import subprocess

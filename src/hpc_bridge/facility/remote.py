@@ -161,6 +161,19 @@ class SshTarget:
             "--", self._destination(),
         ]
 
+    def master_alive(self) -> bool:
+        """Is a shared connection (ControlMaster) already open for this target? `ssh -O check` against its socket: never
+        a new login. False with multiplexing off, or when ssh cannot say. Blocks up to 10 s: call it off the loop."""
+        import subprocess
+
+        if not self.control_dir:
+            return False
+        try:
+            return subprocess.run(self.control_argv("check"), stdin=subprocess.DEVNULL, capture_output=True,
+                                  timeout=10, check=False).returncode == 0
+        except Exception:  # noqa: BLE001 - no ssh, a slow master: no master known
+            return False
+
     def preauth_argv(self, command: str | None = None) -> list[str]:
         """argv that opens a ControlMaster INTERACTIVELY (no BatchMode, so ssh prompts) on the same `%C`
         ControlPath `argv()` uses, so `ControlMaster=auto` joins it. Requires `control_dir`. With `command`, ssh runs it
@@ -754,14 +767,8 @@ class RemoteEndpointCLI:
     async def node_over_master(self, target: SshTarget) -> str | None:
         """The login node an ALREADY OPEN ControlMaster for `target` reaches (`uname -n` over it), else None. Never a
         new login: with no master open (`ssh -O check`) nothing is sent."""
-        import subprocess
-
-        if target.control_dir is None:
-            return None
         try:
-            check = await asyncio.to_thread(subprocess.run, target.control_argv("check"), stdin=subprocess.DEVNULL,
-                                            capture_output=True, timeout=10, check=False)
-            if check.returncode != 0:
+            if not await asyncio.to_thread(target.master_alive):
                 return None
             rc, out, _err = await ssh_exec(target, "uname -n", timeout=_TEARDOWN_SSH_S)
         except Exception:  # noqa: BLE001 - no ssh, a slow master: nothing known, and nothing was changed
