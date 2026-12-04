@@ -38,7 +38,6 @@ installed plugin only when that version changes); git tags mark releases.
   crashed the server's import. They are fixed at their old defaults (30 s, 30 s and 256 MB).
 
 ### Fixed
-<!-- PR E -->
 - **A campaign's diagnostics no longer corrupt the MCP stream** (code review 2026-12, #20). Four of `pool.py`'s
   messages (a pass that failed, a chunk not sent, a REST pull that failed, no client to read tasks) printed to stdout,
   which carries the server's JSON-RPC; the pass failure repeated every few seconds while Globus Compute was
@@ -78,7 +77,51 @@ installed plugin only when that version changes); git tags mark releases.
   event loop until their waits ran out. They now wait on the event loop (`asyncio.wrap_future`). A task the SDK
   cancelled while `poll_task` waited on it (its runner closed under it) now reads as `failed`, "cancelled", instead of
   the call dying as if the client had cancelled it.
-<!-- /PR E -->
+- **The batch template's check is a lint, and says so** (code review 2026-12, #15; the user's decision, 2026-12-03).
+  The ~500-line reading of bash's grammar promised that a row's value never runs as code, and the review ran one as
+  code in six forms it allowed: `perl -ne {x}`, `perl -le {x}`, `python3 -Ic {x}`, `python3 -Sc {x}`,
+  `a=( [{x}]=1 )` and `declare -i n; n={x}`. A short lint (`batch._lint`) replaces it, and all six are refused.
+  `{name}` still becomes `"$HPCB_F_name"`, one word of data where it is a bare word of an ordinary command. The lint
+  refuses a placeholder inside quotes or a here-document, in arithmetic, `[[ ]]`, `${…}`, an array subscript or
+  assignment, or backticks; as a shell's `-c` code or an interpreter's code flag, combined ones included (`python3
+  -Ic`, `perl -ne`); in a command that evaluates its arguments (`eval`, `source`, `trap`, `let`, `read`, `declare`…);
+  and in an assignment when the template declares an integer variable. It no longer refuses a value piped or
+  here-stringed into a shell or interpreter (`echo {x} | sh`), one in a wrapper's option slot (`env {x}`, `printf {x}`),
+  `ssh`/`watch` arguments, `awk`/`sed` programs, `test -v`, or `$HPCB_F_x` written into code by hand. As with
+  `run_shell`, the template is the agent's own code: the module doc, `run_batch`'s description (which had still
+  promised that piping a value into an interpreter is refused), the skill and the vault now say plainly that the lint
+  catches obvious mistakes and is not a security boundary. A row value starting with `-` is still named in run_batch's
+  notice.
+- **A batch row's output pipes are private, and their failure is said** (code review 2026-12, #16). The FIFOs that
+  carry a row's stdout and stderr sat at a predictable name in the node's shared TMPDIR (`hpcb-<pid>-<row>-<attempt>`),
+  and neither their removal nor their creation was checked: a file another user planted there swallowed the row's
+  output while its result said rc 0 with 0 bytes, and an unusable TMPDIR failed every row with a bare rc 1. They now
+  live in a directory of the row's own (`mktemp -d`, mode 700), removed with the row; a `mktemp` or `mkfifo` that fails
+  fails the row with its own words. The wrapper's own stderr now goes to `.wrapper.err` in the attempt directory
+  instead of `/dev/null`, and a failed row whose result has no output and no reason quotes its end in `error`.
+- **The block's cached end time is private too** (code review 2026-12). Every row's wrapper, a campaign's chunks and
+  the canary cached the block's end at a predictable name in the node's shared TMPDIR (`hpcb-end-<job>`), and believed
+  it whenever `SLURM_JOB_END_TIME` is unset (PBS, older Slurm): a file another user planted there made the walltime
+  gate overstate the time left. The cache now lives in this user's own directory there (`hpcb-<uid>`, mode 700), and
+  is read only while this user owns it and nobody else can write it.
+- **A late batch result no longer makes the walltime gate overstate the block's time** (code review 2026-12, #17). A
+  row's result says how long its block had left when the row ended, and the gate took every result as fresh: one
+  pulled late by REST (the laptop asleep, a restart) made it believe 900 s were left when 49 s were, and it admitted a
+  row into a block that was ending (#204's pattern). Every result line now carries `ended` (when the wrapper wrote
+  it), and the block's end is counted from it (from now when the worker's clock is ahead).
+- **After a restart, a non-idempotent batch row is never run twice** (code review 2026-12, #25). A row in flight with no
+  task id that no recorded task group listed was sent again as "never sent", but a runner rebuilt just before the
+  server died records its new task group only at its next pass, so the row may have run. Such a row is now sent again
+  only when the batch is `idempotent`, the rule a submit of unknown fate already followed; otherwise it stays in
+  flight, is presumed lost in time, and a result that arrives still settles it. A campaign's pool follows the same
+  rule: a non-idempotent chunk a dead server sent, absent from every recorded task group, is no longer sent back to
+  the backlog; it is settled `lost` on that evidence (it may have run), as a row its chunk said nothing of is.
+- **A built env links to a uv-managed Python only** (code review 2026-12, #26). `uv venv --python X.Y` takes the first
+  X.Y it finds on the login node's PATH, which can be a conda base, a module's Python or `/usr/bin`'s that compute
+  nodes lack; every row there then failed with rc 127 while the env read `ready`. The build now passes
+  `--python-preference only-managed`, so the env's Python is uv's own under `$HOME` (fetched once if none is
+  installed). A login node that cannot download one now fails the build, naming why, where it had linked a system
+  Python. Envs built before keep their key and are not rebuilt.
 - **SSH works for a user whose login shell is tcsh or csh** (code review 2026-12, #10). sshd runs every remote command
   with the user's login shell, and tcsh and csh refuse a newline inside single quotes and expand `!` even there. For such
   a user each bring-up built a whole endpoint venv, then failed to put it in place and left the `.build.<token>` copy in
@@ -173,51 +216,12 @@ installed plugin only when that version changes); git tags mark releases.
   On Linux the cleanup found it by the row's token (a TERM-ignoring one 5 s late). On macOS/BSD nothing did, and the
   400 MB child slept on after the row reported `why: memory`. The set is now listed first, and a watcher that has
   decided to kill ignores the wrapper's TERM until it is done (vault `Modules/batch.md`).
-<!-- PR D -->
-- **The batch template's check is a lint, and says so** (code review 2026-12, #15; the user's decision, 2026-12-03).
-  The ~500-line reading of bash's grammar promised that a row's value never runs as code, and the review ran one as
-  code in six forms it allowed: `perl -ne {x}`, `perl -le {x}`, `python3 -Ic {x}`, `python3 -Sc {x}`,
-  `a=( [{x}]=1 )` and `declare -i n; n={x}`. A short lint (`batch._lint`) replaces it, and all six are refused.
-  `{name}` still becomes `"$HPCB_F_name"`, one word of data where it is a bare word of an ordinary command. The lint
-  refuses a placeholder inside quotes or a here-document, in arithmetic, `[[ ]]`, `${…}`, an array subscript or
-  assignment, or backticks; as a shell's `-c` code or an interpreter's code flag, combined ones included (`python3
-  -Ic`, `perl -ne`); in a command that evaluates its arguments (`eval`, `source`, `trap`, `let`, `read`, `declare`…);
-  and in an assignment when the template declares an integer variable. It no longer refuses a value piped or
-  here-stringed into a shell or interpreter (`echo {x} | sh`), one in a wrapper's option slot (`env {x}`, `printf {x}`),
-  `ssh`/`watch` arguments, `awk`/`sed` programs, `test -v`, or `$HPCB_F_x` written into code by hand. As with
-  `run_shell`, the template is the agent's own code: the module doc and vault now say plainly that the lint catches
-  obvious mistakes and is not a security boundary. A row value starting with `-` is still named in run_batch's notice.
-- **A batch row's output pipes are private, and their failure is said** (code review 2026-12, #16). The FIFOs that
-  carry a row's stdout and stderr sat at a predictable name in the node's shared TMPDIR (`hpcb-<pid>-<row>-<attempt>`),
-  and neither their removal nor their creation was checked: a file another user planted there swallowed the row's
-  output while its result said rc 0 with 0 bytes, and an unusable TMPDIR failed every row with a bare rc 1. They now
-  live in a directory of the row's own (`mktemp -d`, mode 700), removed with the row; a `mktemp` or `mkfifo` that fails
-  fails the row with its own words. The wrapper's own stderr now goes to `.wrapper.err` in the attempt directory
-  instead of `/dev/null`, and a failed row whose result has no output and no reason quotes its end in `error`.
-- **A late batch result no longer makes the walltime gate overstate the block's time** (code review 2026-12, #17). A
-  row's result says how long its block had left when the row ended, and the gate took every result as fresh: one
-  pulled late by REST (the laptop asleep, a restart) made it believe 900 s were left when 49 s were, and it admitted a
-  row into a block that was ending (#204's pattern). Every result line now carries `ended` (when the wrapper wrote
-  it), and the block's end is counted from it (from now when the worker's clock is ahead).
-- **After a restart, a non-idempotent batch row is never run twice** (code review 2026-12, #25). A row in flight with no
-  task id that no recorded task group listed was sent again as "never sent", but a runner rebuilt just before the
-  server died records its new task group only at its next pass, so the row may have run. Such a row is now sent again
-  only when the batch is `idempotent`, the rule a submit of unknown fate already followed; otherwise it stays in
-  flight, is presumed lost in time, and a result that arrives still settles it.
-- **A built env links to a uv-managed Python only** (code review 2026-12, #26). `uv venv --python X.Y` takes the first
-  X.Y it finds on the login node's PATH, which can be a conda base, a module's Python or `/usr/bin`'s that compute
-  nodes lack; every row there then failed with rc 127 while the env read `ready`. The build now passes
-  `--python-preference only-managed`, so the env's Python is uv's own under `$HOME` (fetched once if none is
-  installed). A login node that cannot download one now fails the build, naming why, where it had linked a system
-  Python. Envs built before keep their key and are not rebuilt.
 
 ### Testing
-<!-- PR E -->
 - **A test's hand-moved clock no longer freezes the event loop.** Tests that replace `time.monotonic` with a fake
   clock froze asyncio's own clock with it (`BaseEventLoop.time` reads the same function), so once the sync-wait became
   an asyncio timer, a test whose task outlived it hung forever. An autouse fixture keeps the event loop on the real
   clock; hpc-bridge's own reads still see the test's.
-<!-- /PR E -->
 - **Six timing-sensitive tests no longer depend on the machine's speed** (load-flaky on CI's py3.14 jobs, 2026-11-11).
   - Three teardown tests (`test_server.py`, `test_plugin_review_fixes.py`): a call that must see the ops finish
     waits for them, the 60 s default only a ceiling. A 0.05 s wait lost to the record's write on its thread.
