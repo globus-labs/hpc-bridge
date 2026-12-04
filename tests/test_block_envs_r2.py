@@ -51,7 +51,22 @@ from tests.test_server import _PendingFuture, _Res
 pytestmark = [pytest.mark.skipif(_BASH is None, reason="needs bash")]
 
 _UV_REAL = shutil.which("uv")
-needs_uv = pytest.mark.skipif(_UV_REAL is None, reason="needs a real uv (run offline here)")
+
+
+def _uv_python_dir() -> str | None:
+    """Where the real uv keeps its managed Pythons, when one of them is this Python's X.Y — a built env takes a
+    uv-managed Python only (code review 2026-12, #26) — found offline, with no cache written; else None."""
+    if _UV_REAL is None:
+        return None
+    env = {**os.environ, "UV_OFFLINE": "1", "UV_PYTHON_DOWNLOADS": "never", "UV_NO_CACHE": "1"}
+    found = subprocess.run([_UV_REAL, "python", "find", "--python-preference", "only-managed", PY],
+                           capture_output=True, text=True, env=env, timeout=60)
+    where = subprocess.run([_UV_REAL, "python", "dir"], capture_output=True, text=True, env=env, timeout=60)
+    return where.stdout.strip() or None if found.returncode == 0 and where.returncode == 0 else None
+
+
+_UV_PYTHONS = _uv_python_dir()
+needs_uv = pytest.mark.skipif(_UV_PYTHONS is None, reason="needs a real uv with a uv-managed Python X.Y (run offline)")
 
 
 @pytest.fixture(autouse=True)
@@ -612,12 +627,14 @@ def _wheel(where: Path, name: str, ver: str, *, extra: tuple[str, ...] = ()) -> 
 
 
 def _real_box(tmp: Path, **extra: str) -> dict[str, str]:
-    """A login node's shell with the REAL uv, offline, and this Python's own interpreter directory on PATH."""
+    """A login node's shell with the REAL uv, offline, this Python's own interpreter directory on PATH, and the uv's
+    managed Pythons where it already keeps them (`UV_PYTHON_INSTALL_DIR`: read, never fetched into)."""
     home = tmp / "home"
     home.mkdir(exist_ok=True)
     pydir = os.path.dirname(os.path.realpath(sys.executable))
     return {"PATH": f"{os.path.dirname(str(_UV_REAL))}:{pydir}:/usr/bin:/bin", "HOME": str(home), "LANG": "C",
-            "XDG_CONFIG_HOME": str(home / ".config"), "UV_OFFLINE": "1", "UV_PYTHON_DOWNLOADS": "never", **extra}
+            "XDG_CONFIG_HOME": str(home / ".config"), "UV_OFFLINE": "1", "UV_PYTHON_DOWNLOADS": "never",
+            "UV_PYTHON_INSTALL_DIR": str(_UV_PYTHONS), **extra}
 
 
 def _real_build(tmp: Path, reqs: str, root: Path, **extra: str):
