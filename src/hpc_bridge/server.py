@@ -2655,7 +2655,14 @@ async def _ready_session(
         runner = rt.runner
         if not_warm is None:
             busy = _busy_session(app, shape, session_id)
+            # hpc-bridge's own scheduler commands share the internal session on purpose: read-only, they never change
+            # its cwd or env, and a stop's release must not wait on a probe's
+            agents = session_id != _INTERNAL_SESSION
+            if busy is None and agents and (shape, session_id) in app.sessions_waiting:
+                return _busy_session_outcome(None, shape, session_id)   # its command is still in its sync-wait
             if busy is None:
+                if agents:
+                    app.sessions_waiting.add((shape, session_id))   # handed back by _dispatch_counted, as the count
                 rt.inflight += 1  # the worker is about to be busy with this: a canary meanwhile is not a reap probe
                 # The confirmed block's job: the command runs only there. Within CANARY_TTL_S no check ran first, so
                 # this guard is what keeps it off a replacement the user never confirmed (session_shell).
@@ -2848,6 +2855,8 @@ async def _dispatch_counted(
     finally:
         if counted is not None:  # an exception escaped before the count was handed back
             counted.inflight -= 1
+        # the session is free for its next command: this one has returned, or is a poll handle that holds it now
+        app.sessions_waiting.discard((shape, session_id))
 
 
 async def _run_shell(

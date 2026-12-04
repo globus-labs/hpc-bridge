@@ -1959,8 +1959,18 @@ def _needs_confirmation_outcome(app: AppCtx, rt: ShapeRuntime) -> ShellOutcome:
 _CLIENT_CANCELLED = "the command of a call the client cancelled — cancelling a call does not stop its command"
 
 
-def _busy_session_outcome(task_id: str, shape: str, session_id: str, *, client_cancelled: bool = False,
+def _busy_session_outcome(task_id: str | None, shape: str, session_id: str, *, client_cancelled: bool = False,
                           internal: bool = False) -> ShellOutcome:
+    """The refusal of a second command on a session whose first still runs: a poll handle (`task_id`), or a call still
+    inside its sync-wait (None: it has no task id yet — parallel tool calls on one session)."""
+    if task_id is None:
+        return ShellOutcome(
+            phase="failed", block_state="warm", exit_code=None,
+            notice=(f"Nothing was run: session {session_id!r} on shape {shape!r} is running a command from another "
+                    "call that is still waiting for its result. Let that call return (it hands back its result, or a "
+                    "task_id to poll_task), or run in a different session_id. Two commands can't share one session's "
+                    "cwd/env at once."),
+        )
     if internal:  # hpc-bridge's own login session: nothing the agent chose or can poll its way around
         return ShellOutcome(
             phase="failed", block_state="warm", exit_code=None,

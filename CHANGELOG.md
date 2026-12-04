@@ -61,6 +61,11 @@ installed plugin only when that version changes); git tags mark releases.
   `online_endpoint_named`'s rule: every error is caught, named on stderr, and the next registration is still read.
   The SDK Client is also built off the event loop in every status check: its constructor makes an HTTPS call, which
   froze every tool call while the network was slow.
+- **Two commands sent at once on one session no longer both run** (code review 2026-12, #18). Parallel tool calls —
+  two `run_shell`s, or a `run_shell` and a `reset_session`, on the same `session_id` — both dispatched, because the
+  busy check saw only poll handles and not a call still inside its sync-wait; they raced on the session's cwd and env.
+  The second is now refused with nothing run, and says to let the first call return or use another `session_id`.
+  Other sessions still run side by side.
 <!-- /PR E -->
 - **SSH works for a user whose login shell is tcsh or csh** (code review 2026-12, #10). sshd runs every remote command
   with the user's login shell, and tcsh and csh refuse a newline inside single quotes and expand `!` even there. For such

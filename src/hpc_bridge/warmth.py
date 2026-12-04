@@ -2137,8 +2137,8 @@ async def _ensure_warm_runner(app: AppCtx, shape: str) -> ProvisionResult | None
 def _busy_session(app: AppCtx, shape: str, session_id: str) -> str | None:
     """task_id of a task still running on this (shape, session_id), else None. A busy session can't
     take a second command: the two would concurrently mutate the same on-disk cwd/env on the worker.
-    (Covers the sequential case — a prior command that became a poll handle; two *simultaneously*
-    submitted commands on one session is a pre-existing race, unchanged here.)"""
+    (A prior command that became a poll handle; one still inside its sync-wait has no handle yet, and is
+    `AppCtx.sessions_waiting`'s — server._ready_session checks both.)"""
     for tid, h in _live_task_handles(app, shape):
         if h.session_id == session_id:
             return tid

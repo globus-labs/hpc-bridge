@@ -10,6 +10,7 @@ Each test is one of the review's hermetic probes (`_live/code-review-2026-12/sli
   clock, so the new block's first probe was already past the grace: "likely REJECTED" seconds after the request (#32).
 - #23 (slice 1 C3, C4): `find_online_endpoint` let a status error escape, so a bring-up failed instead of falling back
   to SSH; and the SDK Client, whose constructor makes an HTTPS call, was built on the event loop.
+- #18 (slice 2 C1): two commands sent at once on one session both ran, and raced on its cwd and env.
 """
 from __future__ import annotations
 
@@ -232,3 +233,91 @@ async def test_23_the_sdk_client_is_built_off_the_event_loop(monkeypatch):
     monkeypatch.setattr(globus_compute_sdk, "Client", Client)
     await LocalFacility(cli=None).manager_online("eid")
     assert len(built_on) == 4 and loop_thread not in built_on, built_on
+
+
+# ---- #18: one command at a time per session, counting a call still in its sync-wait ----------------------------------
+
+
+class _SlowRunner:
+    """A warm runner whose tasks stay running through the sync-wait (real futures, resolved by the test)."""
+
+    def __init__(self, eid, timeout=0.3):
+        self.endpoint_id, self.walltime, self.timeout = eid, 1780.0, timeout
+        self.commands: list[str] = []
+        self.futures: list = []
+
+    def submit(self, command):
+        from concurrent.futures import Future
+
+        f: Future = Future()
+        self.commands.append(command)
+        self.futures.append(f)
+        return f
+
+    async def canary(self, timeout=8.0):
+        return CanaryResult(ok=True, worker_host="n1")
+
+    def sent_checks(self):
+        return []
+
+    def task_client(self):
+        return None
+
+    def close(self):
+        pass
+
+
+def _slow_app(timeout=0.3) -> tuple[AppCtx, list[_SlowRunner]]:
+    f = FakeFacility()
+    f.workers = 1
+    app = AppCtx(facility=f, profile=Profile())
+    runners: list[_SlowRunner] = []
+    app.runner_factory = lambda eid, **kw: runners.append(_SlowRunner(eid, timeout)) or runners[-1]
+    _shape_runtime(app, "compute").spend_confirmed = True
+    return app, runners
+
+
+async def test_18_two_commands_sent_together_on_one_session_run_one_at_a_time():
+    """The review's probe (slice 2 C1): parallel tool calls on session 'default' both dispatched, and raced on its cwd
+    and env. The busy check saw only poll handles, not a call still inside its sync-wait."""
+    from hpc_bridge.server import _run_shell
+
+    app, runners = _slow_app()
+    outs = await asyncio.gather(_run_shell(app, "cd /a && make", "default", agent_call=True),
+                                _run_shell(app, "cd /b && make", "default", agent_call=True))
+    assert len(runners[0].commands) == 1, runners[0].commands
+    ran, refused = sorted(outs, key=lambda o: o.phase != "running")
+    assert ran.phase == "running" and ran.task_id, ran
+    assert refused.phase == "failed" and refused.exit_code is None, refused
+    assert "session 'default'" in refused.notice and "Nothing was run" in refused.notice, refused.notice
+    assert "task_id=None" not in refused.notice, refused.notice
+    # once the first is a poll handle, the session is still its own: refused by the handle, as before
+    later = await _run_shell(app, "pwd", "default", agent_call=True)
+    assert later.phase == "failed" and ran.task_id in later.notice and len(runners[0].commands) == 1, later
+
+
+async def test_18_a_reset_beside_a_running_command_is_refused_and_other_sessions_still_run():
+    from hpc_bridge.server import _reset_session, _run_shell
+
+    app, runners = _slow_app()
+    cmd, reset, other = await asyncio.gather(_run_shell(app, "make", "default", agent_call=True),
+                                             _reset_session(app, "default", agent_call=True),
+                                             _run_shell(app, "make", "s2", agent_call=True))
+    assert len(runners[0].commands) == 2, runners[0].commands   # the command, and the other session's
+    assert {cmd.phase, reset.phase} == {"running", "failed"} and other.phase == "running", (cmd, reset, other)
+
+
+async def test_18_the_session_is_free_again_once_the_call_returns():
+    from hpc_bridge.server import _run_shell
+
+    app, runners = _slow_app(timeout=5.0)
+    first = asyncio.create_task(_run_shell(app, "true", "default", agent_call=True))
+    while not runners or not runners[0].futures:
+        await asyncio.sleep(0.01)
+    from tests.test_server import _Res as Done
+
+    runners[0].futures[0].set_result(Done(0, "", ""))
+    assert (await first).phase == "complete"
+    runners[0].timeout = 0.05
+    second = await asyncio.wait_for(_run_shell(app, "true", "default", agent_call=True), 5)   # not refused
+    assert second.phase == "running" and len(runners[0].commands) == 2, second

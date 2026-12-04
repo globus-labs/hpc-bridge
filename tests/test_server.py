@@ -3714,7 +3714,8 @@ async def test_concurrent_run_shell_serializes_runner_creation():
 
     app.runner_factory = factory
     _confirm_slurm(app)
-    outs = await asyncio.gather(_run_shell(app, "echo a"), _run_shell(app, "echo b"))
+    # two sessions: two commands on ONE session at once are refused (code review 2026-12, #18)
+    outs = await asyncio.gather(_run_shell(app, "echo a"), _run_shell(app, "echo b", session_id="s2"))
     assert all(o.phase == "complete" for o in outs)
     assert len(created) == 1  # the second call reused the runner instead of racing a new one
 

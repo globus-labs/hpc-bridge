@@ -425,6 +425,10 @@ class AppCtx:
     # Executor; poll_task resolves it. Drained when the block goes away (swap/stop/connect/teardown).
     tasks: dict[str, TaskHandle] = field(default_factory=dict)
     task_seq: int = 0  # monotonic task-id counter (bumped under app.lock)
+    # The agent sessions (shape, session_id) with a run_shell / reset_session still inside its sync-wait: it holds no
+    # poll handle yet, but the session's cwd and env are its own until it returns (server._ready_session refuses a
+    # second command there; server._dispatch_counted hands it back).
+    sessions_waiting: set[tuple[str, str]] = field(default_factory=set)
     # Session-local facilities the agent supplied for machines NOT in the catalog (the Socratic
     # fallback) — keyed by the id passed to connect_facility. Never written to the shared index.
     session_facilities: dict[str, CatalogEntry] = field(default_factory=dict)
