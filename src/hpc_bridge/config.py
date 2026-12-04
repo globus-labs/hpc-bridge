@@ -58,11 +58,12 @@ _OFF = ("0", "false", "no", "off")
 
 
 def reach() -> bool:
-    """HPC_BRIDGE_REACH: whether the server registers the reach tools — batches, jobs and their envelope, the endpoint
-    handoff, campaigns and swarms (run_batch, submit_job, status, cancel, export_handoff, open_campaign, open_swarm,
-    assign_node) — and the REPL tools' reach-only parameters. Off by default: one agent at its REPL needs none of them.
-    Read once, when the server starts (server.REACH): a change needs a restart. 1/true/yes/on turns it on; unset, empty
-    or 0/false/no/off leaves it off; anything else leaves it off and says so on stderr."""
+    """HPC_BRIDGE_REACH: whether the server registers the tools that START reach work — batches, jobs and their
+    envelope, the endpoint handoff, campaigns and swarms (run_batch, submit_job, export_handoff, open_campaign,
+    open_swarm, assign_node) — and run_shell's confirm_spend and node. Off by default: one agent at its REPL needs none
+    of them (the tools that manage reach work, status and cancel, are always there). Read once, when the server starts
+    (server.REACH): a change needs a restart. 1/true/yes/on turns it on; unset, empty or 0/false/no/off leaves it off;
+    anything else leaves it off and says so on stderr."""
     v = env("HPC_BRIDGE_REACH")
     if v is None or v.lower() in _OFF:
         return False

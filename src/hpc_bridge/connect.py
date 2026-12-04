@@ -623,15 +623,12 @@ async def _connect(
             checks_note = _left_checks_note(app, old_eid, queued_left, ssh_left)
             # blocks an EARLIER server left on it, from their records (no scheduler channel here): named, never billed
             mep_note = earlier.mep_left(app, here)
-            # reach work another session left open, which a server started without the reach tools cannot manage
-            reach_note = reach.open_work_note(app)
-            res = await _connect_mep(app, facility, fac,
-                                     left=bool(checks_note or mep_note or reach_note) or left is not None)
+            res = await _connect_mep(app, facility, fac, left=bool(checks_note or mep_note) or left is not None)
             if res.phase == "needs_account":  # attached, on another config: the details= that failed is history
                 app.failed_details.pop(facility, None)
             if prior_spend != 0 or left is not None:  # the number (or its 'not known'), and a block left billing
                 res.notice = _prior_note(prior_spend, left, sched, same=here is not None and here == old_eid, old_mep=old_mep) + (res.notice or "")  # noqa: E501
-            res.notice = login_note + presets_note + checks_note + mep_note + reach_note + (res.notice or "")
+            res.notice = login_note + presets_note + checks_note + mep_note + (res.notice or "")
             return res
         # An MFA facility (curated `auth_method: mfa-otp`) with no shared connection yet: don't burn a failing
         # SSH attempt (and a fail2ban strike) to learn what the entry already says — hand off first. But ONLY
@@ -705,8 +702,8 @@ async def _connect(
     # Blocks an EARLIER server process left on this endpoint (hpc_bridge.earlier): checked against the scheduler through
     # the login endpoint just proven (one command, only while such a record is open), and named first — so this answer
     # never says "Nothing is started or billed yet" while one bills (live 2026-11, job 40), and says whether a yes to
-    # the next block's terms reuses it. After them, reach work another session left open, which a server started
-    # without the reach tools cannot manage (hpc_bridge.reach): named too, never "nothing billed".
+    # the next block's terms reuses it. After them, with the reach tools off, reach work another session left open, with
+    # the tools that see and end it (hpc_bridge.reach): named too, never "nothing billed".
     if reach_note := reach.open_work_note(app):
         reuse_note, still = reach_note + reuse_note, True
     if app.state.endpoint_id is not None:
@@ -824,10 +821,13 @@ async def _connect_mep(app: AppCtx, facility: str, fac, *, left: bool = False) -
                 "contact the facility / check its status page, then connect_facility again."
             ),
         )
-    tmpl = ""
+    # reach work another session left open, read now the attach has bound the endpoint (its handoffs are the bound
+    # endpoint's): named first, with the tools that see and end it, and never "nothing billed" (hpc_bridge.reach)
+    tmpl = reach.open_work_note(app)
+    left = left or bool(tmpl)
     if getattr(fac, "display_name", None) or getattr(fac, "endpoint_version", None):
-        tmpl = (f"Facility endpoint: {getattr(fac, 'display_name', None) or 'unnamed'}"
-                + (f" (v{fac.endpoint_version})" if getattr(fac, "endpoint_version", None) else "") + ". ")
+        tmpl += (f"Facility endpoint: {getattr(fac, 'display_name', None) or 'unnamed'}"
+                 + (f" (v{fac.endpoint_version})" if getattr(fac, "endpoint_version", None) else "") + ". ")
     # Read the terms first: fitting the config to the facility's schema notes what it drops (a key the schema has no
     # place for) and how the worker is pinned — said here, before any spend, with the facility's other notes.
     terms = _next_block_terms(app)

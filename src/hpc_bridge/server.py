@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any, Literal, NamedTuple, TypeVar
 
 from mcp.server.fastmcp import Context, FastMCP
+from mcp.server.fastmcp.exceptions import ToolError
 from mcp.types import ToolAnnotations
 
 from . import (
@@ -333,9 +334,9 @@ def _server_instructions() -> str | None:
 # Keep in sync with the mcpServers key in .mcp.json — CC namespaces by that key, this name just mirrors it.
 mcp = FastMCP("endpoint", lifespan=lifespan, instructions=_server_instructions())
 
-# The reach tools (batches, jobs and their envelope, the endpoint handoff, campaigns and swarms) are opt-in, read ONCE
-# here as the server starts (HPC_BRIDGE_REACH, config.reach): a change needs a restart. Off, the default, the server
-# registers the REPL tools alone (`_register_tools`, at the end of this module).
+# The tools that START reach work (batches, jobs and their envelope, the endpoint handoff, campaigns and swarms) are
+# opt-in, read ONCE here as the server starts (HPC_BRIDGE_REACH, config.reach): a change needs a restart. Off, the
+# default, the server registers the REPL tools and those that manage reach work (`_register_tools`, at the end).
 REACH = config.reach()
 
 
@@ -403,9 +404,6 @@ def _install_journal(server: FastMCP) -> None:
         return res
 
     tm.call_tool = call_tool  # type: ignore[method-assign]
-
-
-_install_journal(mcp)
 
 
 @mcp.resource(_GUIDANCE_URI, name="driving-hpc operational guidance", mime_type="text/markdown")
@@ -2192,7 +2190,10 @@ async def _orphaned_stop(app: AppCtx, eid: str, *, queued: bool = False) -> Endp
     )
 
 
-async def stop_endpoint(ctx: Context) -> EndpointStatus:
+async def stop_endpoint(ctx: Context, jobs: Literal["cancel", "keep"] | None = None,
+                        handoffs: Literal["cancel", "keep"] | None = None,
+                        campaigns: Literal["cancel", "keep"] | None = None,
+                        swarms: Literal["cancel", "keep"] | None = None) -> EndpointStatus:
     """Stop spending on the HPC compute block. On an endpoint hpc-bridge stood up over SSH it cancels the billed
     scheduler block over the login endpoint (no SSH) and **leaves the login-node endpoint online** so a later
     reconnect reuses it with zero SSH — "stop" means stop spending, not tear the endpoint down; `down` (with
@@ -2206,14 +2207,8 @@ async def stop_endpoint(ctx: Context) -> EndpointStatus:
     the user runs to end it now — relay those; do not check from here afterwards. Call when you're done with a
     compute block. In a new session with nothing connected yet it still works: it releases the blocks an earlier
     session of hpc-bridge left running (from hpc-bridge's own record, checked against the scheduler), with the same
-    `down` / `draining` meaning."""
-    app = ctx.request_context.lifespan_context
-    # the reach tools are off: reach work another session left open is named, with how to manage it (hpc_bridge.reach)
-    return with_open_work(app, await _heartbeat(ctx, _stop_endpoint(app), "stop_endpoint"))
+    `down` / `draining` meaning.
 
-
-# stop_endpoint with the reach tools on (HPC_BRIDGE_REACH=1): its choices about reach work, after its own words
-_STOP_REACH_DOC = """
     Jobs (submit_job's, or hand submits it adopted) that can still bill make a stop ASK first: it answers
     `needs_confirmation`, names each job (`jobs`) and does nothing. Ask the user, then call stop_endpoint(jobs="cancel")
     — cancel them too (`down` only once the scheduler lists none) — or stop_endpoint(jobs="keep") — release only the
@@ -2231,14 +2226,10 @@ _STOP_REACH_DOC = """
     stop_endpoint(campaigns="keep") releases only the session's block and leaves each campaign's pool running what it
     has out — it admits nothing more (`draining`, naming it). A swarm (open_swarm) whose job can still bill makes it
     ask too: swarms="cancel" ends its job; swarms="keep" leaves it running to its deadline (`draining`)."""
-
-
-async def stop_endpoint_reach(ctx: Context, jobs: Literal["cancel", "keep"] | None = None,
-                              handoffs: Literal["cancel", "keep"] | None = None,
-                              campaigns: Literal["cancel", "keep"] | None = None,
-                              swarms: Literal["cancel", "keep"] | None = None) -> EndpointStatus:
-    return await _heartbeat(ctx, _stop_endpoint(ctx.request_context.lifespan_context, jobs, handoffs, campaigns,
-                                                swarms), "stop_endpoint")
+    app = ctx.request_context.lifespan_context
+    # with the reach tools off, reach work another session left open is named after the answer (hpc_bridge.reach)
+    return with_open_work(app, await _heartbeat(ctx, _stop_endpoint(app, jobs, handoffs, campaigns, swarms),
+                                                "stop_endpoint"))
 
 
 async def _teardown_endpoint(app: AppCtx, handoffs: str | None = None,
@@ -2567,7 +2558,9 @@ async def _teardown_preauth_gate(app: AppCtx, eid: str, *, fac=None, machine: st
     )
 
 
-async def teardown_endpoint(ctx: Context) -> EndpointStatus:
+async def teardown_endpoint(ctx: Context, handoffs: Literal["cancel", "keep"] | None = None,
+                            campaigns: Literal["cancel", "keep"] | None = None,
+                            swarms: Literal["cancel", "keep"] | None = None) -> EndpointStatus:
     """FULLY tear down the login-node endpoint (gce stop + delete over SSH) — the rare 'destroy it'
     operation. **Normally do NOT call this.** The login endpoint is DESIGNED to stay online for
     zero-SSH reuse and costs nothing (a free login-node process, no allocation); `stop_endpoint`
@@ -2575,26 +2568,16 @@ async def teardown_endpoint(ctx: Context) -> EndpointStatus:
     insists on removing the endpoint entirely. Afterwards, do not call run_shell (it re-provisions).
     The login-node ops can take a few minutes on a slow filesystem: a `tearing_down` status means they are
     still running — call teardown_endpoint again in about a minute to confirm `down`; call nothing else
-    meanwhile. On a one-time-code facility the first call may instead ask for a code (`complete_preauth`)."""
-    app = ctx.request_context.lifespan_context
-    # the reach tools are off: reach work another session left open is named, with how to manage it (hpc_bridge.reach)
-    return with_open_work(app, await _heartbeat(ctx, _teardown_endpoint(app), "teardown_endpoint"))
-
-
-# teardown_endpoint with the reach tools on (HPC_BRIDGE_REACH=1): its choices about reach work, after its own words
-_TEARDOWN_REACH_DOC = """
+    meanwhile. On a one-time-code facility the first call may instead ask for a code (`complete_preauth`).
     With an unexpired handoff (export_handoff) of this endpoint the first call asks and does nothing — a teardown ends
     the consumer's user endpoint too: teardown_endpoint(handoffs="cancel") once the user agrees (to keep that pool,
     stop_endpoint(handoffs="keep") instead). A campaign of this endpoint (open_campaign) that can still bill makes it
     ask the same way: teardown_endpoint(campaigns="cancel") aborts each first (to keep one,
     stop_endpoint(campaigns="keep") instead). A swarm whose job can still bill makes it ask the same way (swarms=)."""
-
-
-async def teardown_endpoint_reach(ctx: Context, handoffs: Literal["cancel", "keep"] | None = None,
-                                  campaigns: Literal["cancel", "keep"] | None = None,
-                                  swarms: Literal["cancel", "keep"] | None = None) -> EndpointStatus:
-    return await _heartbeat(ctx, _teardown_endpoint(ctx.request_context.lifespan_context, handoffs, campaigns,
-                                                    swarms), "teardown_endpoint")
+    app = ctx.request_context.lifespan_context
+    # with the reach tools off, reach work another session left open is named after the answer (hpc_bridge.reach)
+    return with_open_work(app, await _heartbeat(ctx, _teardown_endpoint(app, handoffs, campaigns, swarms),
+                                                "teardown_endpoint"))
 
 
 async def _login_shell(app: AppCtx, command: str) -> LoginShellResult:
@@ -3621,18 +3604,39 @@ async def assign_node(ctx: Context, swarm_id: str, worker: str) -> NodeResult:
 # ---- the tool surface ---------------------------------------------------------------------------------------------
 
 
-def _with_reach_words(fn: Callable[..., Any], words: str, sep: str = "\n\n") -> str:
-    """A REPL tool's description with the reach tools on: its own docstring, then its reach-only words — both cleaned
-    as Python 3.13 cleans a docstring, so the text is the same on every Python."""
-    return inspect.cleandoc(fn.__doc__ or "") + sep + inspect.cleandoc(words)
+# The tools that START reach work, and run_shell's arguments that do: registered only with reach on. A server without
+# them refuses a call that names one, saying why, rather than not know the tool or drop the argument unsaid (FastMCP
+# drops an argument its schema lacks), so nothing runs somewhere the agent did not mean.
+_REACH_STARTS = ("run_batch", "submit_job", "export_handoff", "open_campaign", "open_swarm", "assign_node")
+_REACH_ARGUMENTS = {"run_shell": ("confirm_spend", "node")}
+
+
+def _refuse_reach_starts(server: FastMCP) -> None:
+    """With reach off: a call of a tool that starts reach work, or a run_shell that names a swarm's `node` or an
+    envelope's `confirm_spend` (any value but the default), fails with a reason that names HPC_BRIDGE_REACH=1."""
+    tm = server._tool_manager
+    inner = tm.call_tool
+
+    async def call_tool(name: str, arguments: dict, *args: Any, **kwargs: Any) -> Any:
+        given = [a for a in _REACH_ARGUMENTS.get(name, ()) if (arguments or {}).get(a) not in (None, False)]
+        if name in _REACH_STARTS or given:
+            what = f"{name}({', '.join(f'{a}=…' for a in given)})" if given else name
+            raise ToolError(
+                f"Refused. Nothing ran: {what} starts batch, job, campaign, handoff or swarm work, which this "
+                "hpc-bridge server was started without. The user turns it on with HPC_BRIDGE_REACH=1 where "
+                "hpc-bridge starts, then restarts it. Without it, run_shell(command) runs on the session's own block, "
+                "and status() and cancel(id) still see and end such work.")
+        return await inner(name, arguments, *args, **kwargs)
+
+    tm.call_tool = call_tool  # type: ignore[method-assign]
 
 
 def _register_tools(server: FastMCP, *, reach: bool) -> None:
-    """Every tool, on `server`, in one place. The REPL tools always: they connect one agent to compute. The reach tools
-    (batches, jobs and their envelope, the endpoint handoff, campaigns and swarms) only with `reach`
-    (HPC_BRIDGE_REACH=1, read once at start): without it they are not registered at all, and run_shell, stop_endpoint
-    and teardown_endpoint take none of their reach-only parameters (an envelope's yes, a swarm's node, a stop's choices
-    about reach work)."""
+    """Every tool, on `server`, in one place. The REPL tools always: they connect one agent to compute. So do the tools
+    that MANAGE reach work — status, cancel, and the stop's and teardown's answers about it — so any session can see and
+    end what bills. The tools that START reach work (batches, jobs and their envelope, the endpoint handoff, campaigns
+    and swarms) only with `reach` (HPC_BRIDGE_REACH=1, read once at start); without it they are not registered, and
+    run_shell takes neither a swarm's `node` nor an envelope's `confirm_spend` (`_refuse_reach_starts`)."""
     tool = server.add_tool
     tool(ensure_endpoint_up)
     tool(authenticate)
@@ -3640,32 +3644,31 @@ def _register_tools(server: FastMCP, *, reach: bool) -> None:
     tool(complete_preauth)
     tool(list_facilities, annotations=_READ_ONLY)
     tool(connect_facility)
-    if reach:
-        tool(stop_endpoint_reach, name="stop_endpoint", description=_with_reach_words(stop_endpoint, _STOP_REACH_DOC))
-        tool(teardown_endpoint_reach, name="teardown_endpoint", annotations=_DESTRUCTIVE,
-             description=_with_reach_words(teardown_endpoint, _TEARDOWN_REACH_DOC, sep="\n"))
-    else:
-        tool(stop_endpoint)
-        tool(teardown_endpoint, annotations=_DESTRUCTIVE)
+    tool(stop_endpoint)
+    tool(teardown_endpoint, annotations=_DESTRUCTIVE)
     tool(login_shell)
     if reach:
-        tool(run_shell_reach, name="run_shell", description=_with_reach_words(run_shell, _RUN_SHELL_REACH_DOC))
+        tool(run_shell_reach, name="run_shell",
+             description=inspect.cleandoc(run_shell.__doc__ or "") + "\n\n" + inspect.cleandoc(_RUN_SHELL_REACH_DOC))
     else:
         tool(run_shell)
     tool(poll_task, annotations=_READ_ONLY)
     tool(reset_session)
+    tool(status_tool, name="status")
+    tool(cancel_tool, name="cancel")
     if reach:
         tool(run_batch)
         tool(submit_job)
-        tool(status_tool, name="status")
-        tool(cancel_tool, name="cancel")
         tool(export_handoff)
         tool(open_campaign)
         tool(open_swarm)
         tool(assign_node)
+    else:
+        _refuse_reach_starts(server)
 
 
 _register_tools(mcp, reach=REACH)
+_install_journal(mcp)   # after the refusals: a refused call is journalled too
 
 
 def main() -> None:
