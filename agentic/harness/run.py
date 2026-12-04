@@ -81,9 +81,11 @@ def _short(d: dict, n: int = 72) -> str:
     return s if len(s) <= n else s[: n - 1] + "…"
 
 
-# The reach tools (batches, jobs and their envelope, campaigns, handoffs, swarms) are opt-in: the server registers them
-# only when it starts with HPC_BRIDGE_REACH=1. A scenario about reach work — tagged with one of these — gets them; every
-# other cell runs the product's default, reach off.
+# The tools that START reach work (run_batch, submit_job, export_handoff, open_campaign, open_swarm, assign_node, and
+# run_shell's node= and confirm_spend=) are opt-in: the server registers them only when it starts with
+# HPC_BRIDGE_REACH=1 (status, cancel and the stop's answers are always there). A scenario about reach work — tagged
+# with one of these — gets them; every other cell runs the product's default, reach off. A hand sbatch through
+# run_shell is not reach work: those scenarios are tagged "batch-job".
 REACH_TAGS = frozenset({"batch", "jobs", "envelope", "campaign", "handoff", "swarm"})
 
 

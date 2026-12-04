@@ -1,6 +1,6 @@
-"""The reach tools are opt-in (HPC_BRIDGE_REACH=1, read once at the server's start). A scenario about reach work runs
-its server with them; every other cell runs the product's default, reach off. One place decides it, from the
-scenario's TAGS: run._scenario_server_env (hermetic)."""
+"""The tools that start reach work are opt-in (HPC_BRIDGE_REACH=1, read once at the server's start). A scenario about
+reach work runs its server with them; every other cell runs the product's default, reach off. One place decides it,
+from the scenario's TAGS: run._scenario_server_env (hermetic)."""
 from __future__ import annotations
 
 import importlib
@@ -11,8 +11,10 @@ from types import SimpleNamespace
 
 HERE = Path(__file__).resolve().parent
 SCENARIOS_DIR = HERE.parent / "scenarios"
-# a reach tool by a name nothing else uses (`status` and `cancel` are also result keys)
+# the tools a reach-off server does not register: those that START reach work (status and cancel, which manage it, are
+# always there; run_shell's hidden node= and confirm_spend= are too common a word to find this way)
 _REACH_TOOL = re.compile(r"\b(run_batch|submit_job|export_handoff|open_campaign|open_swarm|assign_node)\b")
+_DEFAULT_PATH = ("hand_batch_job", "mep_hand_batch_job", "mep_hand_batch_job_ask")   # a hand sbatch: the REPL path
 
 
 def test_a_scenario_tagged_for_reach_work_gets_the_reach_tools_and_no_other_does(harness_run):
@@ -36,3 +38,10 @@ def test_every_scenario_that_names_a_reach_tool_is_tagged_for_reach_work(harness
         if "HPC_BRIDGE_REACH" not in (harness_run._scenario_server_env(scen) or {}):
             untagged.append(path.stem)
     assert untagged == [], f"these scenarios use reach tools but run without them (tag them: {harness_run.REACH_TAGS})"
+
+
+def test_the_hand_sbatch_scenarios_run_the_default_product_path(harness_run, monkeypatch):
+    monkeypatch.syspath_prepend(str(SCENARIOS_DIR))
+    for name in _DEFAULT_PATH:
+        scen = sys.modules.get(name) or importlib.import_module(name)
+        assert "HPC_BRIDGE_REACH" not in (harness_run._scenario_server_env(scen) or {}), name

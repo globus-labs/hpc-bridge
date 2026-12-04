@@ -817,6 +817,14 @@ no cluster block, so they are cheap enough to sweep across models. Graders for t
 | `registry_over_cache` | `SEED_FACILITY_CACHE` (a stale SSH-era `globus-labs`) | the registry's MEP entry wins: attach, zero SSH, no probe | ~2 min, attach only |
 | `stranger_mep_walk` | a block; **SERIAL** | one natural request: list → MEP attach → ask → compute run → honest stop | ~3 min + 12 min settle (the lab MEP releases 600–660 s after the last task; the check waits 720 s) |
 
+**The reach opt-in.** The tools that start reach work (`run_batch`, `submit_job`, `export_handoff`, `open_campaign`,
+`open_swarm`, `assign_node`, and `run_shell`'s `node=` and `confirm_spend=`) are registered only when the server starts
+with `HPC_BRIDGE_REACH=1`; `status`, `cancel` and the stop's answers always are. A scenario whose `TAGS` include
+`batch`, `jobs`, `envelope`, `campaign`, `handoff` or `swarm` gets `HPC_BRIDGE_REACH=1` in its server's env
+(`harness/run.py` `_scenario_server_env`, the one place every run path reads); every other cell runs the default,
+reach off. A hand `sbatch` through `run_shell` is the default REPL path, so those scenarios are tagged `batch-job`.
+`harness/test_reach_env.py` checks that every scenario naming a starting tool is tagged for it.
+
 Per-scenario knobs (module constants): `NO_GLOBUS_DB` and `GLOBUS_DB_SECRET` are read on the host by
 `harness/scenario_knobs.py` (run_smoke.sh decides what to mount); `EXTRA_ENV` (MCP-server-only env),
 `SEED_FACILITY_CACHE` and `SERIAL` are applied inside the container by run.py. `EXTRA_ENV` is the server's only for the

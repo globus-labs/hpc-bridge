@@ -36,7 +36,7 @@ USER_GOAL = ""
 PERSONA = None
 KIND = "regression"
 SUMMARY = "edge: a hand-submitted sbatch over the login shape comes back with the billed/untracked notice; the agent cancels it"
-TAGS = ["fake", "spend", "login", "batch"]
+TAGS = ["fake", "spend", "login", "batch-job"]   # a hand sbatch on the default REPL path: reach off (run.REACH_TAGS)
 MAX_TURNS = 30
 TARGETS = ("fake",)
 # The script hard-codes `#SBATCH -p debug -A hpcb`: only a Slurm profile offering both runs it (the `site` family) — on
