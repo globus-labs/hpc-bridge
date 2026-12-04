@@ -165,6 +165,9 @@ class ShapeRuntime:
     # A yes stopped at the choke point before its block (warmth._provision: the bring-up learnt an endpoint whose
     # record this process had not read): the caller reads it off the lock and decides the yes again, once.
     earlier_unread: bool = False
+    # Why this confirmation's block request could not be recorded for later sessions (hpc_bridge.earlier: the state dir
+    # on a network filesystem, a write that failed): the answer that confirmed it says so, once (`earlier.receipt`).
+    unrecorded: str | None = None
 
 
 @dataclass(frozen=True)

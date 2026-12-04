@@ -975,6 +975,21 @@ def _earlier_unread_stop(problem: str) -> str:
             "connect_facility to the facility, then stop_endpoint, releases its blocks.")
 
 
+def _earlier_unrecorded(why: str) -> str:
+    """The answer that confirmed a block whose request could not be recorded for later sessions (hpc_bridge.earlier:
+    `rt.unrecorded`): a later session cannot name, reuse or release it."""
+    return (f"This block could not be recorded for later sessions: {why.rstrip('.')}. A later hpc-bridge session will "
+            "not know it bills, so stop it (stop_endpoint) before you leave. ")
+
+
+def _earlier_record_off(why: str) -> str:
+    """connect_facility, where no record of billed blocks can be kept (the state dir on a network filesystem): what an
+    earlier session left is not known here, and what this one starts will not be known to the next."""
+    return (f"hpc-bridge cannot record billed blocks for later sessions here: {why.rstrip('.')}. So a block an earlier "
+            "session left on this endpoint is not known to this one, and a block this session starts will not be known "
+            "to the next: stop it (stop_endpoint) before you leave. ")
+
+
 def _earlier_record_unread(why: str | None) -> str:
     """The record of billed blocks could not be read (hpc_bridge.earlier: a `record_unread` view) — never "nothing is
     billed" in its place."""

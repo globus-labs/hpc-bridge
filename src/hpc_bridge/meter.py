@@ -24,7 +24,7 @@ says they are not theirs (`exclude_jobs`); one with no time limit (UNLIMITED) is
 from __future__ import annotations
 
 import json
-import os
+import math
 import re
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -57,14 +57,14 @@ _BOUND = ('__hb_bound() { "$@" & local p=$!; ( sleep @@S@@; kill -TERM "$p" 2>/d
 
 def timeout_s() -> int:
     """How long one scheduler read may take: HPC_BRIDGE_METER_TIMEOUT_S, else 15 s — and always a few seconds under
-    the sync-wait, so the tick's login call answers in it."""
-    from .config import SYNC_WAIT_S
+    the sync-wait (config.SYNC_WAIT_S), so the tick's login call answers in it."""
+    from . import config
 
-    try:
-        want = float(os.environ.get("HPC_BRIDGE_METER_TIMEOUT_S", "") or 15.0)
-    except ValueError:
+    want = config._env_float("HPC_BRIDGE_METER_TIMEOUT_S", 15.0)
+    if not (math.isfinite(want) and want > 0):
         want = 15.0
-    return max(1, int(min(want, max(1.0, float(os.environ.get("HPC_BRIDGE_SYNC_WAIT_S", "") or SYNC_WAIT_S) - 4))))
+    under = config.SYNC_WAIT_S - 4 if math.isfinite(config.SYNC_WAIT_S) else want
+    return max(1, int(min(want, max(1.0, under))))
 
 
 def _bound() -> str:

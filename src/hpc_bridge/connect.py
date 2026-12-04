@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import sys
 import time
 from dataclasses import dataclass
 
@@ -91,7 +92,10 @@ def _commit_proven_facility(app: AppCtx, facility: str) -> None:
         # entry as it is. An endpoint THIS session bootstrapped and then re-found online is ours: the
         # canary did run on these details (live 2026-09-04: a fresh BYO bring-up was never cached).
         return
-    binding._facility_store().put(*pending)
+    try:
+        binding._facility_store().put(*pending)
+    except OSError as exc:   # a cache: the next session probes again, and the file is left for the user
+        print(f"hpc-bridge: the proven config for {pending[0]} was not cached ({exc})", file=sys.stderr)
 
 
 def _reuse_runs(app: AppCtx, pending: tuple[str, dict]) -> bool:
@@ -299,6 +303,8 @@ def _drop_dead_pin(fac) -> bool:
     """A login-node PIN (endpoints.json) that no longer answers is dropped, so the next connect goes
     back to the facility's canonical host — pins used to be permanent (vault audit 2026-09-03). Only
     an UNREACHABLE host qualifies: a refused login keeps the pin (the host is fine; the access isn't).
+    Only the pin goes (`LoginNodeStore.drop_pin`): the endpoint record stays, since it also says which token store
+    hpc-bridge placed (`seeded_credentials`, which teardown wipes) and which login node the manager runs on.
     True when a pin was in use and got dropped.
 
     The facility's host is probed where the client's ssh connects for the alias: its HostName AND its port (`ssh -G`).
@@ -317,10 +323,9 @@ def _drop_dead_pin(fac) -> bool:
         # and orphan the endpoint the pin protects (review 2). Keep the pin.
         return False
     try:
-        store.remove(alias=alias, name=name)
+        return store.drop_pin(alias=alias, name=name)
     except Exception:  # noqa: BLE001 - best-effort hygiene; the structured failure is what matters
         return False
-    return True
 
 def _discovered_partition(app: AppCtx, facility: str, entry: CatalogEntry) -> bool:
     """A facility you bring yourself whose partition is the one the login-node probe proposed for it this session

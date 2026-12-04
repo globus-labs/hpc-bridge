@@ -183,8 +183,9 @@ def _mono(wall: float) -> float:
 def record_request(app: AppCtx, rt: ShapeRuntime) -> None:
     """Spend was confirmed for a NEW block request on the bound endpoint (warmth._provision, once its block request is
     drawn and before its check is sent): recorded, with how to reach the endpoint again — the facility id and the
-    catalog entry it was bound from — its terms and this server. Best-effort: a ledger that cannot be written is said
-    on stderr, never a failed call."""
+    catalog entry it was bound from — its terms and this server. A record that cannot be written (the state dir on a
+    network filesystem, a write that failed) never fails the call: why is kept on the runtime (`rt.unrecorded`), and
+    the answer that confirmed the block says it (`receipt`) — a later session will not know this block bills."""
     eid = app.state.endpoint_id
     if eid is None:
         return
@@ -204,9 +205,12 @@ def record_request(app: AppCtx, rt: ShapeRuntime) -> None:
             walltime_s=config._parse_hhmmss(uec.get("walltime")) or None, session=app.session_token,
             owner_host=me.host, owner_pid=me.pid, owner_start=me.started, owner_ns=_me_ns(),
             owner_machine=_machine_id())
-    except NetworkFilesystemError:
-        return   # the ledger cannot live there (batch says so); nothing can be recorded
+        rt.unrecorded = None
+    except NetworkFilesystemError as exc:
+        rt.unrecorded = str(exc)   # the ledger cannot live there: nothing can be recorded
+        return
     except Exception as exc:  # noqa: BLE001 - a record is never a reason a call fails
+        rt.unrecorded = f"its write failed ({type(exc).__name__}: {str(exc)[:200]})."
         _warn("written", exc)
     _forget(app, eid, request)   # this server's request now: never named as an earlier one's again
 
@@ -613,14 +617,32 @@ def _note(app: AppCtx, blocks: list[EarlierBlock], uec: dict, *, unread: str | N
     return out
 
 
+def _unrecordable(app: AppCtx) -> str | None:
+    """Why no record of billed blocks can be kept here at all — the ledger cannot live in the state dir (a network
+    filesystem) — else None. (A ledger that opens but cannot be read is said as such: `unread_note`.)"""
+    try:
+        _ledger(app)
+    except NetworkFilesystemError as exc:
+        return str(exc)
+    except Exception:  # noqa: BLE001 - not this note's to say
+        return None
+    return None
+
+
+def _off_note(app: AppCtx) -> str:
+    why = _unrecordable(app)
+    return notices._earlier_record_off(why) if why is not None else ""
+
+
 def connect_note(app: AppCtx) -> str:
     """connect_facility's words for what earlier servers left on the endpoint it bound (after `verify`), against the
-    next block's terms (`warmth._seed_uec`: what a new compute runtime would get)."""
+    next block's terms (`warmth._seed_uec`: what a new compute runtime would get) — or, where no record can be kept,
+    that it cannot (never "Nothing is started or billed yet" on a record that does not exist)."""
     from . import warmth  # warmth imports this module
 
     view = _view(app)
     if view is None or not view.blocks:
-        return unread_note(app)
+        return _off_note(app) + unread_note(app)
     return _note(app, list(view.blocks), warmth._seed_uec(app, "compute"), unread=view.unread)
 
 
@@ -629,6 +651,15 @@ def unread_note(app: AppCtx) -> str:
     nothing (review round 4: connect said "Nothing is started or billed yet" while job 40 ran)."""
     view = _view(app)
     return notices._earlier_record_unread(view.unread) if view is not None and view.record_unread else ""
+
+
+def unrecorded_note(rt: ShapeRuntime) -> str:
+    """That this block's request could not be recorded for later sessions (`record_request`), said once: by the first
+    answer after it, whichever that is (the confirming one, or an early one such as an expired login's)."""
+    if rt.unrecorded is None:
+        return ""
+    why, rt.unrecorded = rt.unrecorded, None
+    return notices._earlier_unrecorded(why)
 
 
 def receipt(app: AppCtx, rt: ShapeRuntime) -> str:
@@ -679,6 +710,8 @@ def mep_left(app: AppCtx, eid: str | None) -> str:
     app.lock."""
     if eid is None:
         return ""
+    if (off := _off_note(app)):   # no record can be kept here: none of an earlier session's blocks can be named
+        return off
     rows, problem = _records(app, eid)
     if problem is not None:   # fail closed: said, and no billed block starts here until it reads (review round 4)
         why = f"the record of billed blocks could not be read ({problem})"

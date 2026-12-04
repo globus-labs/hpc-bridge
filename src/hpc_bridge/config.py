@@ -71,11 +71,12 @@ def plugin_data_dir() -> Path:
 
 
 def release_attempts() -> int:
-    return max(1, int(env("HPC_BRIDGE_RELEASE_ATTEMPTS") or "3"))
+    return max(1, _env_int("HPC_BRIDGE_RELEASE_ATTEMPTS", 3))
 
 
 def release_backoff_s() -> float:
-    return float(env("HPC_BRIDGE_RELEASE_BACKOFF_S") or "6")
+    backoff = _env_float("HPC_BRIDGE_RELEASE_BACKOFF_S", 6.0)
+    return max(0.0, backoff) if math.isfinite(backoff) else 6.0
 
 
 # How long a stop waits for our checks still queued on a FRESH compute user endpoint to resolve (server._stop_endpoint):
@@ -180,11 +181,23 @@ def _short_control_dir(preferred: str) -> str:
     return preferred  # nothing short exists; ssh will say so
 
 def _env_float(name: str, default: float) -> float:
+    """A number from the environment: the default when unset or empty, and — said on stderr — when not a number."""
     raw = os.environ.get(name)
     if raw is None or raw.strip() == "":
         return default
     try:
         return float(raw)
+    except ValueError:
+        print(f"hpc-bridge: ignoring invalid {name}={raw!r}; using {default}", file=sys.stderr)
+        return default
+
+def _env_int(name: str, default: int) -> int:
+    """A whole number from the environment: the default when unset or empty, and — said on stderr — when not one."""
+    raw = os.environ.get(name)
+    if raw is None or raw.strip() == "":
+        return default
+    try:
+        return int(raw)
     except ValueError:
         print(f"hpc-bridge: ignoring invalid {name}={raw!r}; using {default}", file=sys.stderr)
         return default

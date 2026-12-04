@@ -19,6 +19,7 @@ the configs a stop or a reap retired.
 """
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import secrets
@@ -32,13 +33,16 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+import psutil
+
 from .state import _state_dir
 
 SCHEMA_VERSION = 1
 # the longest a swarm may run (hpc_bridge.swarm): inside the 48 h life of the exchange token minted at its submit (A7;
 # no rotation — stage B round 1). Aurora `capacity` takes 168 h; a swarm takes 47 at most, for now.
 SWARM_MAX_HOURS = 47.0
-LEASE_STALE_S = float(os.environ.get("HPC_BRIDGE_LEASE_STALE_S", "") or 30.0)
+# A lease whose heartbeat is this old is stale (a takeover also needs its holder gone); tests set Ledger.lease_stale_s.
+LEASE_STALE_S = 30.0
 BUSY_TIMEOUT_MS = 10_000
 # How long a batch's last refused ask for a slot (`batch.want_at`) makes it a contender for the block's shared window:
 # past the 10 s of an idle batch loop's pass, so a waiting batch stays one; a batch that stopped asking (paused, its
@@ -50,7 +54,8 @@ WANT_FRESH_S = 30.0
 HOLD_MARGIN_S = 75.0
 
 # Network and shared filesystems SQLite's WAL cannot run on (its shared-memory index needs one host's mmap and POSIX
-# locks): Linux's /proc/mounts names and macOS's mount(8) names. Any fuse filesystem counts (sshfs, s3fs, gcsfuse…).
+# locks), as psutil's mount table names them (Linux's /proc/mounts types, macOS's statfs types). Any fuse filesystem
+# counts (sshfs, s3fs, gcsfuse…).
 NETWORK_FS = frozenset({"nfs", "nfs4", "lustre", "gpfs", "cifs", "smb", "smb2", "smb3", "smbfs", "afpfs", "webdav",
                         "ceph", "glusterfs", "beegfs", "panfs", "9p", "osxfuse", "macfuse", "afs", "ocfs2", "gfs2"})
 
@@ -184,21 +189,45 @@ def job_hold(j: dict[str, Any]) -> float:
     return float(j.get("charged") or 0.0) + float(j.get("committed") or 0.0)
 
 
+_PROC = Path("/proc")
+
+
 def proc_start(pid: int) -> str | None:
-    """When process `pid` started, as the OS says (Linux: /proc/<pid>/stat's starttime; elsewhere `ps -o lstart=`), or
-    None when it cannot be told (no such process). Two processes that share a pid over time differ here."""
+    """When process `pid` started, as the kernel recorded it, or None when it cannot be told (no such process, or not
+    ours to read). Two processes that share a pid over time differ here (`_started_otherwise`). Never a reading that a
+    step of the wall clock (NTP, a VM resynced after its host slept, `date -s`) moves — psutil's create_time is one on
+    Linux (the boot time it adds is re-read on every call) and on macOS (it adds how far kern.boottime moved since it
+    was imported): there a live server read as gone (code review 2026-12, rounds 2 and 3).
+    - Linux: /proc/<pid>/stat's starttime, in clock ticks since boot, as `linux:<ticks>` (read as bytes: the kernel
+      keeps 15 bytes of the process's name, which can end in half a character).
+    - Windows: psutil's create_time — GetProcessTimes' creation time, which psutil does not adjust — in whole seconds,
+      as `start:<seconds>`.
+    - Elsewhere (macOS): `ps -o lstart=` in the C locale and UTC, so every reader renders the same start alike
+      (`psutc:<date>`)."""
     try:
-        stat = Path(f"/proc/{int(pid)}/stat").read_text()
-        return "linux:" + stat.rsplit(")", 1)[1].split()[19]
+        stat = (_PROC / str(int(pid)) / "stat").read_bytes()
+        return "linux:" + stat.rsplit(b")", 1)[1].split()[19].decode()
     except (OSError, IndexError, ValueError):
         pass
-    try:   # the C locale and UTC: every reader renders the same start the same way, whatever its own TZ or LC_*
+    if sys.platform == "win32":
+        try:
+            return f"start:{round(psutil.Process(int(pid)).create_time())}"
+        except (psutil.Error, OSError, ValueError, OverflowError):
+            return None
+    try:
         env = {**os.environ, "LC_ALL": "C", "LANG": "C", "TZ": "UTC0"}
         out = subprocess.run(["ps", "-o", "lstart=", "-p", str(int(pid))], capture_output=True, text=True, timeout=5,
                              stdin=subprocess.DEVNULL, env=env).stdout.strip()
     except (OSError, subprocess.SubprocessError, ValueError):
         return None
     return ("psutc:" + " ".join(out.split())) if out else None
+
+
+def _started_otherwise(now: str, recorded: str) -> bool:
+    """Whether a pid's start read now is another process's than the one recorded: both in one form, and different. A
+    start recorded in another form (an earlier build's local-time `ps:` string) is no evidence: a live pid's lease is
+    never taken on it."""
+    return now.split(":", 1)[0] == recorded.split(":", 1)[0] and now != recorded
 
 
 @dataclass(frozen=True)
@@ -265,49 +294,26 @@ def _fits(need: tuple[int, int, int], free: tuple[int, int | None, int, int]) ->
     return max(0, n)
 
 
-def fs_type_from_mounts(path: str, mounts: str) -> str | None:
-    """The filesystem type of `path` from a /proc/mounts-shaped table (`dev mountpoint type opts …`): the mount point
-    that is the longest prefix of the path."""
+def fs_type_of(path: str, mounts: Iterable[tuple[str, str]]) -> str | None:
+    """The filesystem type of `path` from (mount point, type) pairs: the mount point that is the longest prefix of the
+    path."""
     best, kind = "", None
     p = os.path.normpath(path)
-    for line in mounts.splitlines():
-        parts = line.split()
-        if len(parts) < 3:
-            continue
-        mnt = parts[1].replace("\\040", " ")
-        if (p == mnt or p.startswith(mnt.rstrip("/") + "/") or mnt == "/") and len(mnt) >= len(best):
-            best, kind = mnt, parts[2]
+    for mnt, typ in mounts:
+        m = os.path.normpath(mnt)
+        if (p == m or p.startswith(m.rstrip(os.sep) + os.sep)) and len(m) >= len(best):
+            best, kind = m, typ
     return kind
 
 
-def _darwin_mounts() -> str:
-    """macOS's mount(8) (`dev on /path (type, opts)`) as a /proc/mounts table."""
-    try:
-        out = subprocess.run(["/sbin/mount"], capture_output=True, text=True, timeout=10,
-                             stdin=subprocess.DEVNULL).stdout
-    except (OSError, subprocess.SubprocessError):
-        return ""
-    rows = []
-    for line in out.splitlines():
-        if " on " not in line or " (" not in line:
-            continue
-        dev, rest = line.split(" on ", 1)
-        mnt, _, opts = rest.rpartition(" (")
-        rows.append(f"{dev} {mnt.replace(' ', chr(92) + '040')} {opts.split(',')[0].strip(' )')} rw 0 0")
-    return "\n".join(rows)
-
-
 def fs_type(path: Path | str) -> str | None:
-    """The type of the filesystem `path` lives on (the statfs seam), or None when it cannot be told."""
-    real = os.path.realpath(str(path))
+    """The type of the filesystem `path` lives on, from psutil's table of every mount (no subprocess), or None when it
+    cannot be told. A seam: tests set it."""
     try:
-        if os.path.exists("/proc/self/mounts"):
-            return fs_type_from_mounts(real, Path("/proc/self/mounts").read_text())
-        if sys.platform == "darwin":
-            return fs_type_from_mounts(real, _darwin_mounts())
-    except OSError:
+        mounts = [(m.mountpoint, m.fstype) for m in psutil.disk_partitions(all=True)]
+    except (psutil.Error, OSError):
         return None
-    return None
+    return fs_type_of(os.path.realpath(str(path)), mounts)
 
 
 def _network(kind: str | None) -> bool:
@@ -316,13 +322,8 @@ def _network(kind: str | None) -> bool:
 
 
 def _pid_alive(pid: int) -> bool:
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    return True
+    """Whether a process `pid` exists (psutil: on Windows too, where `os.kill(pid, 0)` sends a console event)."""
+    return psutil.pid_exists(pid)
 
 
 _SCHEMA = """
@@ -765,9 +766,9 @@ class Ledger:
         kind = fs_type(base)
         if _network(kind):
             raise NetworkFilesystemError(
-                f"hpc-bridge's batch ledger cannot live on {base} ({kind}, a network filesystem: SQLite's WAL needs "
-                "a local disk). Point HPC_BRIDGE_STATE_DIR at a local directory (e.g. /tmp/<you>/hpc-bridge or a "
-                "node-local disk) and start the server again.")
+                f"hpc-bridge's ledger (its batches, jobs and record of billed blocks) cannot live on {base} ({kind}, a "
+                "network filesystem: SQLite's WAL needs a local disk). Point HPC_BRIDGE_STATE_DIR at a local directory "
+                "(e.g. /tmp/<you>/hpc-bridge or a node-local disk) and start the server again.")
         path = base / "ledger.sqlite3"
         if not path.exists():
             fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
@@ -899,9 +900,8 @@ class Ledger:
             return False
         if holder.started:
             now = self.proc_start(holder.pid)
-            # compared only in one form (/proc's ticks, or ps in C/UTC): a start recorded another way, or unreadable
-            # now, is no evidence — a live pid's lease is never taken on it
-            if now is not None and now.split(":", 1)[0] == holder.started.split(":", 1)[0] and now != holder.started:
+            # a start unreadable now, or recorded in another form, is no evidence (`_started_otherwise`)
+            if now is not None and _started_otherwise(now, holder.started):
                 return False
         return True
 
@@ -2165,7 +2165,9 @@ class Ledger:
 
 
 class _Tx:
-    """A transaction on an autocommit connection: BEGIN (IMMEDIATE when asked) … COMMIT, ROLLBACK on error."""
+    """A transaction on an autocommit connection: BEGIN (IMMEDIATE when asked) … COMMIT, ROLLBACK on error — and when
+    the COMMIT itself fails (a full disk, an I/O error), so the connection is never left inside a transaction that
+    holds the write lock."""
 
     def __init__(self, con: sqlite3.Connection, immediate: bool) -> None:
         self._con, self._immediate = con, immediate
@@ -2175,4 +2177,18 @@ class _Tx:
         return self._con
 
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
-        self._con.execute("rollback" if exc_type is not None else "commit")
+        if exc_type is not None:
+            self._rollback()   # and the error that got here goes on
+            return
+        try:
+            self._con.execute("commit")
+        except BaseException:
+            self._rollback()
+            raise
+
+    def _rollback(self) -> None:
+        """Roll back what is still open — after some errors (a full disk, an I/O error) SQLite has rolled back itself —
+        never hiding the error that got here behind the rollback's own."""
+        if self._con.in_transaction:
+            with contextlib.suppress(sqlite3.Error):
+                self._con.execute("rollback")

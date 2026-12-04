@@ -27,8 +27,47 @@ installed plugin only when that version changes); git tags mark releases.
   agent. Academy 1.0.0 lets a stream cut mid-body (`ClientPayloadError`) escape its listener, and with no read bound a
   half-open stream hung it forever; both ends (each counterpart, and hpc-bridge's own client) now bound a read (60 s)
   and listen again on either (vault `Modules/counterpart.md`). To drop once Academy ships the fix.
+- **`psutil` is now a core dependency** (`>=5.9,<8`; the user's decision, 2026-12-03). It reads whether a process
+  still runs and the state directory's filesystem type, in place of `os.kill(pid, 0)` and a `mount` subprocess. On
+  Windows, `os.kill(pid, 0)` sent a console event instead of checking the pid; it is now a real check, and a process's
+  start there is psutil's `create_time`. On Linux and macOS a process's start stays the kernel's own (`/proc`'s
+  starttime ticks; `ps -o lstart=`): psutil's `create_time` there moves with a step of the wall clock (NTP, a VM
+  resynced after its host slept), and a 1.6 s step made a live server read as gone in review.
+- **Three unused env knobs are gone: `HPC_BRIDGE_LEASE_STALE_S`, `HPC_BRIDGE_BATCH_MARGIN_S` and
+  `HPC_BRIDGE_BATCH_MIN_FREE_MB`** (code review 2026-12, #22). Nothing outside the tests set them, and an invalid value
+  crashed the server's import. They are fixed at their old defaults (30 s, 30 s and 256 MB).
 
 ### Fixed
+- **A billed block that could not be recorded for later sessions is said** (code review 2026-12, #7). With the state
+  directory on a network filesystem (NFS, Lustre, GPFS), or when the write failed, the record of billed blocks wrote
+  nothing and said nothing, so the next session said "Nothing is started or billed yet" while the block billed. The
+  first answer after such a block's confirmation (the confirming one, or an early one such as an expired login's) now
+  says "This block could not be recorded for later sessions: <why> … stop it (stop_endpoint) before you leave", and
+  `connect_facility` says the record cannot be kept there. A full ledger now says it is full, not "cannot rollback -
+  no transaction is active".
+  `Reference/Configuration.md` now says `HPC_BRIDGE_STATE_DIR` holds `ledger.sqlite3` and must be on a local disk.
+- **The state stores no longer lose or wipe records** (code review 2026-12, #11). `endpoints.json` and
+  `facilities.json` were rewritten in place with no lock: two server processes writing at once lost entries (300
+  writes left 7), and a torn or corrupt file was read as empty, so the next write erased every other record. Every
+  write now takes the file's lock, re-reads it and replaces it atomically (`state.write_private`, which every private
+  file hpc-bridge writes now uses), and a record changed from what was read (a dropped pin, a restart's record) is
+  changed from what is on disk under that lock. A file that cannot be read fails the write with an error naming it, and
+  is left as it is; the bring-up and a repair that restarts the manager try a real write first, before they touch the
+  login node, so a bad file, a lock file that cannot be opened, a read-only state dir or a full disk stops them before a
+  token store is placed or a manager started. A teardown that did its work never fails over the local record: it says
+  the record could not be read or updated, and over a record it cannot read it removes no token store and says whether
+  hpc-bridge placed one is not known. An empty file is an empty store. On a filesystem with no file locks the
+  stores are written without one, said once on stderr. A state directory hpc-bridge creates is now `0700`.
+- **Dropping a dead login-node pin keeps the endpoint's record** (code review 2026-12, #12). It removed the whole
+  record, so teardown never wiped a token store hpc-bridge had placed, and the login-node check (#265) was lost. Now
+  only the pin is cleared.
+- **One failed ledger commit no longer wedges the server** (code review 2026-12, #21). A commit that raised (a full
+  disk, an I/O error) left the transaction open: every later ledger call failed until a restart, and other processes'
+  writes timed out on its lock. It now rolls back, and a rollback never hides the error that caused it.
+- **An invalid env value no longer breaks a meter tick or a stop** (code review 2026-12, #22). The meter read
+  `HPC_BRIDGE_SYNC_WAIT_S` again with no check, so every Jobs-mode meter tick raised; an invalid
+  `HPC_BRIDGE_RELEASE_ATTEMPTS` or `HPC_BRIDGE_RELEASE_BACKOFF_S` made every `stop_endpoint` raise before it cancelled
+  anything. All three now fall back to their defaults, with a line on stderr.
 - **Spend honesty (code review 2026-12, #2–#6, #8, #9).** `submit_job(adopt=…)` of a job with no time limit reserved 0
   and freed envelope room while it ran; it is now refused (below). An adopted
   job carries no envelope deadline, so the deadline's `abort` no longer cancels the user's own earlier job. The

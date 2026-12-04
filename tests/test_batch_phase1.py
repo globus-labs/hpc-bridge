@@ -161,13 +161,10 @@ def test_statfs_refuses_network_fs(tmp_path, monkeypatch):
     and beside loam: the ledger refuses at open, naming the variable that moves it."""
     from hpc_bridge import ledger
 
-    mounts = ("/dev/disk1 / apfs rw 0 0\n"
-              "server:/export/home /home nfs4 rw,relatime 0 0\n"
-              "lustre@tcp:/scratch /scratch lustre rw 0 0\n"
-              "sshfs#u@h: /mnt/remote fuse.sshfs rw 0 0\n")
-    assert ledger.fs_type_from_mounts("/home/u/.hpc-bridge", mounts) == "nfs4"
-    assert ledger.fs_type_from_mounts("/scratch/u/x", mounts) == "lustre"
-    assert ledger.fs_type_from_mounts("/var/tmp/x", mounts) == "apfs"
+    mounts = [("/", "apfs"), ("/home", "nfs4"), ("/scratch", "lustre"), ("/mnt/remote", "fuse.sshfs")]
+    assert ledger.fs_type_of("/home/u/.hpc-bridge", mounts) == "nfs4"
+    assert ledger.fs_type_of("/scratch/u/x", mounts) == "lustre"
+    assert ledger.fs_type_of("/var/tmp/x", mounts) == "apfs"
     for fs in ("nfs", "nfs4", "lustre", "gpfs", "cifs", "fuse.sshfs"):
         monkeypatch.setattr(ledger, "fs_type", lambda _p, fs=fs: fs)
         with pytest.raises(ledger.NetworkFilesystemError, match="HPC_BRIDGE_STATE_DIR"):

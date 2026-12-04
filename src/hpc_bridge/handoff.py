@@ -33,7 +33,6 @@ import dataclasses
 import hashlib
 import json
 import math
-import os
 import re
 import secrets
 import shlex
@@ -50,6 +49,7 @@ from . import envs, resources, runner
 from .config import _parse_hhmmss
 from .context import AppCtx, _has_login_shape, _no_facility_bound
 from .models import EndpointStatus, HandoffRef
+from .state import write_private
 
 SCHEMA = "hpc-bridge.handoff"
 VERSION = 1
@@ -1116,11 +1116,7 @@ def _persist(p: Pending) -> None:
         raw = {"key": p.key, "eid": p.eid, "task_id": p.task_id, "sent_at": p.sent_at, "approved": p.approved,
                "hours": p.hours, "wire": p.plan.wire, "access": p.plan.access, "scheduler": p.plan.scheduler,
                "terms": p.terms.model_dump(mode="json"), "env": p.plan.env}
-        tmp = d / f".pending-{p.key[:32]}.tmp"
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "w") as fh:
-            fh.write(json.dumps(raw))
-        tmp.replace(_pending_path(p.key))
+        write_private(_pending_path(p.key), json.dumps(raw))
     except OSError as exc:
         print(f"hpc-bridge: could not record the handoff canary on disk ({exc})", file=sys.stderr)
 
@@ -1621,12 +1617,7 @@ def _write(rec: HandoffRecord) -> Path:
     d = handoffs_dir()
     d.mkdir(parents=True, exist_ok=True, mode=0o700)
     path = d / f"{rec.handoff_id}.json"
-    tmp = d / f".{rec.handoff_id}.tmp"
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w") as fh:
-        fh.write(rec.model_dump_json(indent=1))
-    os.chmod(tmp, 0o600)
-    tmp.replace(path)
+    write_private(path, rec.model_dump_json(indent=1))
     return path
 
 
@@ -1744,9 +1735,8 @@ def end(items: list[Live], how: str) -> None:
     for it in items:
         if it.record is not None:
             try:
-                p = _ended_path(it.record.handoff_id)
-                p.write_text(json.dumps({"ended_at": _iso(time.time()), "how": how}))
-                os.chmod(p, 0o600)
+                ended = {"ended_at": _iso(time.time()), "how": how}
+                write_private(_ended_path(it.record.handoff_id), json.dumps(ended))
             except OSError as exc:
                 print(f"hpc-bridge: could not mark {it.record.handoff_id} ended ({exc})", file=sys.stderr)
 
