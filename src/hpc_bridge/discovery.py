@@ -47,8 +47,13 @@ _UV_ENV_SETUP = short_env_setup("{venv}")
 _FAST_NIC_ORDER = ("hsn", "ipogif", "ib", "hsi", "bond")
 _VIRTUAL_NIC_PREFIXES = ("docker", "virbr", "veth", "br-", "cni", "flannel", "tap")
 
+# The SSH probe's bound: connect's reattach budget leaves it this much of a tool call. The probe starts no capped step
+# past its own deadline, 30 s under it, so the last one (15 s) and the reads that cannot be capped still end inside it.
+_PROBE_SSH_S = 120.0
+
 # One batched probe. Each command is guarded so one failure can't abort the sweep; output is framed by
-# sentinels so a login banner can't pollute the parse. Multi-valued facts (PART/NIC) repeat their key.
+# sentinels so a login banner can't pollute the parse. Multi-valued facts (PART/NIC) repeat their key. `pbsnodes -a`
+# comes back summarised: one PNODE row per node shape with its count.
 _PROBE = r"""
 echo HPCB_PROBE_BEGIN
 echo "USER=$(whoami 2>/dev/null)"
@@ -56,11 +61,14 @@ echo "HOME=${HOME:-}"
 echo "SCRATCH=${SCRATCH:-}"
 echo "WORK=${WORK:-}"
 echo "PSCRATCH=${PSCRATCH:-}"
-if command -v sbatch >/dev/null 2>&1; then echo SCHED=slurm;
-elif command -v qsub >/dev/null 2>&1; then echo SCHED=pbs;
-else echo SCHED=none; fi
+if command -v sbatch >/dev/null 2>&1; then HPCB_S=slurm
+elif command -v qsub >/dev/null 2>&1; then HPCB_S=pbs
+else HPCB_S=none; fi
+echo "SCHED=$HPCB_S"
 export PYTHONDONTWRITEBYTECODE=1
-hpcb_capped() {  # run "$@" for at most 20 s where `timeout` exists: a slow filesystem must not eat the probe's budget
+hpcb_capped() {  # run "$@" for at most 15 s where `timeout` exists, and start nothing past the probe's deadline: a slow
+  # filesystem or scheduler must not eat the probe's budget (124, as `timeout` says it)
+  [ "$SECONDS" -lt @@DEADLINE@@ ] || return 124
   if command -v timeout >/dev/null 2>&1; then timeout 15 "$@"; else "$@"; fi
 }
 hpcb_py() {  # the interpreter an entry point runs: its shebang, or the python a /bin/sh launcher execs (uv's, pip's)
@@ -122,10 +130,11 @@ if command -v sbatch >/dev/null 2>&1; then
           hpcb_try "$p" "$c" || break
         done; }
 fi
+if [ "$HPCB_S" = pbs ]; then  # not on Slurm: its slurm-torque wrappers answer these slowly, for nothing
 qstat -Q 2>/dev/null | awk 'NR>2 && $1!="" {print "QUEUE="$1}' || true
-hpcb_capped pbsnodes -a 2>/dev/null | head -4000 | awk '
+hpcb_capped pbsnodes -a 2>/dev/null | awk '
   function flush() {
-    if (n != "") print "PNODE=" n "|" c "|" m "|" g "|" sh "|" q
+    if (n != "") count[c "|" m "|" g "|" sh "|" q]++
     n = ""; c = ""; m = ""; g = ""; sh = ""; q = ""
   }
   /^[^ \t]/ { flush(); n = $1; next }
@@ -134,10 +143,11 @@ hpcb_capped pbsnodes -a 2>/dev/null | head -4000 | awk '
   $1 == "resources_available.ngpus" { g = $3 }
   $1 == "sharing" { sh = $3 }
   $1 == "queue" { q = $3 }
-  END { flush() }' | head -400 || true
+  END { flush(); for (k in count) print "PNODE=" count[k] "|" k }' | head -400 || true
 hpcb_capped qstat -Qf 2>/dev/null | awk '/^Queue:/ { q = $2; next }
   q != "" && $1 ~ /^resources_(default|max)\./ { print "PQUEUE=" q "|" $1 "|" $3 }' | head -300 || true
 hpcb_capped qstat -Bf 2>/dev/null | awk '$1 ~ /^resources_default\./ { print "PSERVER=" $1 "|" $3 }' | head -50 || true
+fi
 ip -o -4 addr show 2>/dev/null | awk '{print "NIC="$2"|"$4}' || true
 echo HPCB_PROBE_END
 """.strip()
@@ -235,10 +245,11 @@ def _probe_script() -> str:
     writes off, so the proposal can say whether it is reused or repaired."""
     from . import config
 
+    probe = _PROBE.replace("@@DEADLINE@@", str(int(_PROBE_SSH_S) - 30))
     venv = shell_path(config.remote_venv() or DEFAULT_REMOTE_VENV)
     if not safe_base(venv):  # a path the probe could not quote as it is: not checked (the bring-up refuses it too)
-        return _PROBE.replace("@@VENV@@", "")
-    return _PROBE.replace("@@VENV@@", keyed_venv(venv, python=_client_python(), gce=_gce_version()))
+        return probe.replace("@@VENV@@", "")
+    return probe.replace("@@VENV@@", keyed_venv(venv, python=_client_python(), gce=_gce_version()))
 
 
 async def discover_facility_details(target: SshTarget) -> tuple[FacilityDetails, list[str]]:
@@ -246,7 +257,7 @@ async def discover_facility_details(target: SshTarget) -> tuple[FacilityDetails,
 
     `notes` names the low-confidence / unresolved fields the agent must confirm with the user
     (`interface` above all). Raises RuntimeError if the probe SSH itself can't reach the host."""
-    rc, out, err = await ssh_exec(target, _probe_script(), login=True)
+    rc, out, err = await ssh_exec(target, _probe_script(), login=True, timeout=_PROBE_SSH_S)
     if "HPCB_PROBE_BEGIN" not in out:  # never even ran the script (auth/connect failure)
         if is_interactive_auth_failure(rc, err):  # needs a one-time interactive pre-auth, not broken
             raise NeedsPreauth(target, otp_ok=offers_one_time_code(err))

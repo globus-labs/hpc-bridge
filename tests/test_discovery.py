@@ -1,7 +1,9 @@
 """discovery.py — probe parsing into a proposed FacilityDetails (no real SSH)."""
+import subprocess
+
 import pytest
 
-from hpc_bridge import discovery
+from hpc_bridge import discovery, resources
 from hpc_bridge.discovery import discover_facility_details, parse_probe
 from hpc_bridge.facility.remote import SshTarget
 
@@ -359,3 +361,68 @@ def test_a_long_error_in_the_venv_note_is_clipped():
     note = discovery._venv_note("/home/u/hpc-bridge/gce-venv-endpoint-x", err)
     assert "fails its check (ImportError: " in note and "x" * 100 not in note and "…" in note
     assert len(note) < 250
+
+
+def _probe_with(tmp_path, tools: dict[str, str]) -> str:
+    """The real probe, run here by bash with stub `tools` (name: its sh body) first on PATH. Returns what it prints."""
+    bin_ = tmp_path / "bin"
+    bin_.mkdir()
+    for name, body in tools.items():
+        (bin_ / name).write_text(f"#!/bin/sh\n{body}\n")
+        (bin_ / name).chmod(0o755)
+    r = subprocess.run(["bash", "-c", discovery._probe_script()], capture_output=True, text=True, check=False,
+                       env={"PATH": f"{bin_}:/usr/bin:/bin", "HOME": str(tmp_path), "LANG": "C"})
+    assert "HPCB_PROBE_END" in r.stdout, r.stderr
+    return r.stdout
+
+
+# A PBS Pro node as `pbsnodes -a` prints it (Polaris-like, shortened): 23 lines with the blank after it
+_PBS_NODE = """{n}
+     Mom = {n}.hsn.example
+     ntype = PBS
+     state = free
+     pcpus = 64
+     resources_available.arch = linux
+     resources_available.host = {n}
+     resources_available.mem = 527672488kb
+     resources_available.ncpus = 64
+     resources_available.ngpus = 4
+     resources_available.vnode = {n}
+     resources_assigned.mem = 0kb
+     resources_assigned.ncpus = 0
+     resources_assigned.ngpus = 0
+     resv_enable = True
+     sharing = default_excl
+     last_state_change_time = Mon Dec  1 10:00:00 2026
+     last_used_time = Mon Dec  1 10:00:00 2026
+     server_instance_id = pbs-01:15001
+     comment = ok
+     license = l
+     resources_available.tier0 = x3000-x3200
+
+"""
+_QSTAT_Q = 'case "$1" in -Q) printf "Queue Max\\n----- ---\\nprod 0\\n" ;; esac'
+
+
+def test_the_pbs_probe_counts_every_node_of_a_large_cluster(tmp_path):
+    # code review 2026-12 #13: `pbsnodes -a | head -4000` kept ~170 of 560 nodes, so a 200-node block was refused
+    (tmp_path / "nodes.txt").write_text("".join(_PBS_NODE.format(n=f"x{3000 + i}c0s1b0n0") for i in range(560)))
+    out = _probe_with(tmp_path, {"qsub": "true", "pbsnodes": f'cat "{tmp_path}/nodes.txt"', "qstat": _QSTAT_Q})
+    assert sum(ln.startswith("PNODE=") for ln in out.splitlines()) == 1   # one row per node shape: the answer is small
+    draft, _ = parse_probe(out, ssh_host="polaris")
+    prod = {p.name: p for p in draft.partitions or []}["prod"]
+    assert (prod.nodes, prod.cores, prod.gpus) == (560, 64, 4)
+    assert resources.refusal({resources.NODES: 200}, prod, named=["nodes_per_block"], word="queue") is None
+
+
+def test_the_probe_stops_starting_capped_steps_inside_its_ssh_bound(tmp_path, monkeypatch):
+    # code review 2026-12, slice 4 E1: the capped steps alone could outlast the probe's ssh bound, which then lost
+    # every fact. Past its deadline no capped step starts; on Slurm no PBS command runs (slurm-torque wrappers).
+    monkeypatch.setattr(discovery, "_PROBE_SSH_S", 32.0)   # its deadline 2 s in ($SECONDS ticks on the clock's second)
+    log = tmp_path / "ran.log"
+    tools = {t: f'echo {t} >> "{log}"' for t in ("sbatch", "sacctmgr", "pbsnodes", "qstat", "qsub")}
+    tools["sinfo"] = 'echo "debug*|up"'
+    tools["scontrol"] = f'echo scontrol >> "{log}"; sleep 3'
+    out = _probe_with(tmp_path, tools)
+    assert log.read_text().split() == ["scontrol"]   # the first capped step, started in time; nothing after it
+    assert "SCHED=slurm" in out and any(ln.startswith("TRY=") and "|124|" in ln for ln in out.splitlines())
