@@ -282,9 +282,10 @@ def utc_epoch(text: Any, fmt: str = PBS_TIME) -> float | None:
 
 
 def _pbs_ran_s(j: dict[str, Any], used_s: float, limit_s: float | None, read_at: Any) -> float:
-    """What an ended PBS job ran: the larger of the walltime PBS counted and its stime→end — its obittime; without
-    one, this read (qstat's own timestamp), never past its walltime. PBS's count can lag its end (live on Aurora), and
-    a job read late never bills to the read."""
+    """What an ended PBS job ran: never less than the walltime PBS counted (its count can lag the end: live on Aurora),
+    and at least its stime→obittime. With no obittime, the end is taken as this read (qstat's own timestamp), capped
+    at the job's walltime — for a job read late that can bill more than it ran, up to its walltime: an
+    overstatement at most, never less than PBS counted."""
     start = utc_epoch(j.get("stime"))
     end = utc_epoch(j.get("obittime"))
     if start is not None and end is None and isinstance(read_at, int | float) and limit_s:

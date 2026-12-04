@@ -29,6 +29,11 @@ written failing first against the branch's c098806).
 9. (M6) The confirm and the submit agree on the exchange: the server's exchange settings (`HPC_BRIDGE_EXCHANGE_URL`,
    `HPC_BRIDGE_EXCHANGE_SCOPE`) ride in the `hpc-bridge confirm` command it gives, so the sign-in in the user's
    terminal asks for the scope the submit will use, whatever that terminal's own environment says.
+10. (coverage the review asked for) End to end through the fake PBS, a job listed ended with no used walltime bills
+    its stime→obittime in status; on a state dir that is a network filesystem with a ledger file already there, the
+    look for swarms finds none and the stop answers (`batch.ledger_if_any`'s refusal branch); and Jobs mode's tick does
+    read the facility's other jobs while it leaves the swarm's to the swarm's look (the round-1 test could pass with a
+    tick that read nothing).
 """
 from __future__ import annotations
 
@@ -396,3 +401,53 @@ async def test_the_confirm_command_carries_the_servers_exchange_settings(tmp_pat
     assert confirm.main(argv) == 0
     assert seen == [(scope.rstrip("/").split("/")[-2], scope)], seen        # the scope the submit will use
     assert os.environ["HPC_BRIDGE_EXCHANGE_URL"] == url
+
+
+# ---- 10. coverage --------------------------------------------------------------------------------------------------------
+
+async def test_status_bills_a_job_listed_ended_with_no_used_walltime_its_start_to_end(tmp_path, monkeypatch):
+    from hpc_bridge import swarm_nodes
+    from tests.test_swarm_phase3 import _running
+
+    g = _fake_globus(monkeypatch)
+    w = pbs_world(tmp_path)
+    out = await _running(w, g, monkeypatch, agents=2)
+    sid, nodes = out.swarm.swarm_id, out.terms.nodes_per_job
+    w.clock.advance(3600)
+    w.exchange.dead.update(w.exchange.nodes)
+    w.sched.set(str(swarm_job(w)["id"]), state="FAILED", end_time=w.clock.t, no_used=True)   # e.g. force-deleted
+    await swarm_nodes.tick(w.app)
+    st = await _as(w.app, COORD, "status", id=sid)
+    assert st.swarm.state == "closed", st.swarm
+    assert st.swarm.billed_node_hours == pytest.approx(nodes * 1.0, abs=0.01), st.swarm   # its stime→obittime
+
+
+async def test_on_a_network_filesystem_with_a_ledger_already_there_the_stop_still_answers(tmp_path, monkeypatch):
+    from hpc_bridge import ledger, server, swarm_nodes
+
+    w = pbs_world(tmp_path)
+    ledger.Ledger.open().close()                                              # written while on a local disk
+    w.app.ledger = None
+    monkeypatch.setattr(ledger, "fs_type", lambda p: "nfs")                  # the state dir is NFS now
+    assert swarm_nodes.live(w.app) == [] and w.app.ledger is None             # the refusal branch: no swarm
+    st = await server._stop_endpoint(w.app)
+    assert st.status in ("down", "draining"), st
+
+
+async def test_jobs_modes_tick_reads_the_facilitys_other_jobs_and_leaves_the_swarms(tmp_path, monkeypatch):
+    from hpc_bridge import batch, jobs
+    from hpc_bridge.ledger import Ledger
+    from tests.test_swarm_phase3 import _running
+
+    g = _fake_globus(monkeypatch)
+    w = pbs_world(tmp_path)
+    sid = (await _running(w, g, monkeypatch, agents=2)).swarm.swarm_id
+    led = Ledger.open()
+    other = w.sched.add_job(name="hpcb-job-0000000000bb", state="RUNNING", nodes=1, start_time=w.clock.t)
+    led.add_envelope("env-0000000000bb", facility="aurora-small", account=None, unit="node-hours", cap=4.0,
+                     deadline=time.time() + 3600, approved_by="s", owner=batch.owner_of(w.app))
+    led.reserve_job("env-0000000000bb", "job-0000000000bb", session="s", worst_case=1.0, native_id=f"{other}.pbsserver",
+                    state="running", ignore_owner=True)
+    t = await jobs.tick(w.app)
+    assert t.ok and "job-0000000000bb" in t.readings, (t.ok, t.error, list(t.readings))   # it does read…
+    assert led.swarm(sid)["job_id"] not in t.readings                         # …and leaves the swarm's job alone

@@ -632,7 +632,8 @@ def _pbs_job(j: dict[str, Any], task: Any = None) -> dict[str, Any]:
         "Resource_List": {"walltime": _hms(j["timelimit_min"]), "nodect": j["nodes"],
                           "ncpus": (j.get("ncpus") or 4) * j["nodes"],
                           "select": f"{j['nodes']}:ncpus={j.get('ncpus') or 4}"},
-        "resources_used": {"walltime": _hms(used / 60)} if raw != "PENDING" else {},
+        # `no_used`: PBS lists it with no used walltime (a force-deleted job, say)
+        "resources_used": {"walltime": _hms(used / 60)} if raw != "PENDING" and not j.get("no_used") else {},
         "comment": j.get("reason") or "",
     }
     if j.get("start_time"):
