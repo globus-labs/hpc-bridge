@@ -80,6 +80,78 @@ async def test_c1_the_run_batch_tool_promises_no_more_than_the_lint():
     assert "The command is your own code, as run_shell's is" in doc, doc
 
 
+def _refused(template: str) -> str | None:
+    """Why the lint refuses `template` (with a row field `x`), or None when it substitutes it."""
+    from hpc_bridge import batch
+
+    try:
+        batch.substitute(template, {"x": "v"}, 0, {"x", "index"})
+    except batch.BatchRefusal as e:
+        return str(e)
+    return None
+
+
+# Round 2 (probe p_lint2.py): a script's own options after its path, read as the interpreter's code flag — the regexes
+# round 1 widened (`-[A-Za-z]*[eE]`, `-[A-Za-z]*c`) caught `-file`, `-src`, `-config`… — and plain data refused by name
+_SCRIPT_OPTIONS = ["python train.py -c {x}", "python3 -u train.py -c {x}", "srun python train.py -c {x}",
+                   "mpirun -np 4 python a.py -c {x}", "node server.js -p {x}", "ruby app.rb -e {x}",
+                   "perl script.pl -file {x}", "perl script.pl -name {x}", "ruby a.rb -type {x}",
+                   "python convert.py -src {x}", "python a.py -nc {x}", "bash run.sh -c {x}", "bash run.sh -config {x}",
+                   "bash run.sh -checkpoint {x}", "sh ./run.sh -ncpus {x}", "bash run_model.sh -case {x}",
+                   "Rscript analysis.R -e {x}", "python -m pkg.main -c {x}"]
+_PLAIN_DATA = ["export OMP_NUM_THREADS={x}; ./a.out", "export CUDA_VISIBLE_DEVICES={x}", "readonly OUT={x}",
+               "local_dir={x}; export local_dir", "mapfile -t lines < {x}", "IFS= read -r first < {x}",
+               "echo $(grep -c case {x})", "sort {x} > {x}.sorted 2> {x}.err"]
+
+
+@pytest.mark.parametrize("template", _SCRIPT_OPTIONS + _PLAIN_DATA)
+def test_r2_a_scripts_own_options_and_plain_data_are_not_refused(template):
+    assert _refused(template) is None
+
+
+# ...while the interpreter's own code flags stay refused: the C1 forms, an option or its argument before the flag, a
+# launcher before the interpreter, the flag attached to its operand, and the evaluating forms of a declaration
+_STILL_REFUSED = [*_C1_TEMPLATES, "python3 -u -c {x}", "python3 -W ignore -c {x}", "bash -o pipefail -c {x}",
+                  "mpirun -np 4 python -c {x}", "srun bash -lc {x}", "perl -I lib -e {x}", "node --eval {x}",
+                  "python3 -c{x}", "python3 -Ic{x}", "perl -e{x}", "perl -ne{x} /dev/null", "ruby -e{x}",
+                  "node --eval={x}", "declare -a arr={x}", "declare -n ref={x}", "local -A m={x}", "export {x}",
+                  "read {x}", "eval {x}", "source /dev/stdin <<< {x}", "[[ -f {x} ]] && cat {x}",
+                  "declare -i n; export n={x}", "cat >&{x}", "cat <&{x}", "echo hi 2>&{x}",
+                  "bash 2>/dev/null -c {x}", "python3 > out.log -c {x}"]
+
+
+@pytest.mark.parametrize("template", _STILL_REFUSED)
+def test_r2_the_obvious_code_slots_stay_refused(template):
+    assert _refused(template) is not None
+
+
+def test_r2_a_scripts_option_is_never_named_as_the_interpreters_code():
+    """The refusal named the wrong cause: `perl script.pl -file {x}` "as the program `perl -file` runs"."""
+    for template in ("perl script.pl -file {x}", "bash run.sh -config {x}"):
+        why = _refused(template) or ""
+        assert "runs" not in why, (template, why)
+
+
+@pytest.mark.skipif(_BASH is None, reason="needs bash")
+def test_r2_an_attached_code_flags_value_runs_nothing(tmp_path):
+    """Probe p_lint2.py (b): `python3 -c{x}` and its kin substituted, and the value ran as code."""
+    import shutil
+
+    from hpc_bridge import batch
+
+    m = tmp_path / "PWNED"
+    for template, value in [("python3 -c{x}", f"open({str(m)!r},'w')"), ("perl -e{x}", f"open(F,'>{m}')")]:
+        if shutil.which(template.split()[0]) is None:
+            continue
+        try:
+            cmd = batch.substitute(template, {"x": value}, 0, {"x", "index"})
+        except batch.BatchRefusal:
+            continue
+        script = batch._field_exports(batch.row_values({"x": value}, 0, {"x"})) + "\n" + cmd
+        subprocess.run([_BASH, "-c", script], capture_output=True, text=True, timeout=20, cwd=tmp_path)
+        assert not m.exists(), template
+
+
 # ---- #16 (C3, E6): the wrapper's stream FIFOs ---------------------------------------------------------------------------
 
 def _node_env(tmp: Path, tmpdir: Path, path: str | None = None) -> dict[str, str]:

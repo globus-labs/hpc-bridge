@@ -211,10 +211,17 @@ _INTERP_CODE_FLAGS: tuple[tuple[tuple[str, ...], re.Pattern[str]], ...] = (
     (("Rscript", "julia", "lua", "osascript"), re.compile(r"-e|--eval")),
     (("php",), re.compile(r"-r")),
     (("pwsh", "powershell"), re.compile(r"(?i)-c|-command")))
+# An interpreter's options that take the NEXT word as their argument (`bash -o pipefail -c …`, `python3 -W ignore -c …`,
+# `perl -I lib -e …`): that word is still the interpreter's own. Any other word that is no option — its script, `-m`'s
+# module, `--` — ends the interpreter's options, and a code flag after it is the script's (`python train.py -c {x}`).
+_OPTION_ARGS = frozenset({"-o", "+o", "-O", "+O", "-W", "-X", "-I", "-r", "--require"})
 # Commands that run their arguments as shell code, or read a variable name (whose subscript bash evaluates) or
 # arithmetic from them
 _EVALUATES = frozenset({"eval", "source", ".", "trap", "let", "declare", "typeset", "local", "readonly", "export",
                         "unset", "read", "mapfile", "readarray"})
+# ...of which these declare variables: an assignment argument's VALUE is data (`export N={x}`, as a bare `N={x}` is),
+# unless an option makes it an array (-a, -A), an integer (-i) or a name reference (-n), which bash evaluates
+_DECLARES = frozenset({"export", "readonly", "declare", "typeset", "local"})
 _RESERVED = frozenset({"if", "then", "elif", "else", "while", "until", "do", "!", "{", "time"})
 _ASSIGN = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\+?=")
 _NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
@@ -232,10 +239,29 @@ def _bare(word: str) -> str:
     return w.rsplit("/", 1)[-1]
 
 
+def _own_options(words: list[str]) -> bool:
+    """`words` — after an interpreter, before a flag — are all the interpreter's own options (or an argument of one,
+    `_OPTION_ARGS`). A word that is no option (its script, a module, `--`) ends them."""
+    arg = False
+    for w in words:
+        if arg:
+            arg = False
+        elif w.startswith(("-", "+")) and w not in ("-", "--"):
+            arg = w in _OPTION_ARGS
+        else:
+            return False
+    return True
+
+
 def _code_slot(words: list[str], word: str, ints: bool) -> str | None:
     """Why a placeholder in `word` (the word's text so far), after `words` (its simple command's words before it),
     stands in an obvious code slot — the deny-list — or None. `ints`: the template declares an integer variable."""
-    cmd = next((_bare(w) for w in words if not _ASSIGN.match(w) and _bare(w) not in _RESERVED), None)
+    at = next((j for j, w in enumerate(words) if not _ASSIGN.match(w) and _bare(w) not in _RESERVED), None)
+    cmd = _bare(words[at]) if at is not None else None
+    opts = "".join(w for w in words[at + 1:] if w.startswith(("-", "+"))) if at is not None else ""
+    if (cmd in _DECLARES and _ASSIGN.fullmatch(word) and not ints
+            and not any(c in opts for c in "aAin")):
+        return None   # an assignment's value: data, as a bare `N={x}` is
     if cmd in _EVALUATES:
         return f"in a `{cmd}` command, which reads its arguments as shell code, a variable name or arithmetic"
     if ints and _ASSIGN.match(word):
@@ -244,12 +270,40 @@ def _code_slot(words: list[str], word: str, ints: bool) -> str | None:
     k = len(names)
     while k and names[k - 1].startswith("-"):
         k -= 1   # names[k:]: the options right before the placeholder's word, which is the operand they lead to
+
+    def program(before: int, prefixes: tuple[str, ...] | None) -> int | None:
+        """The interpreter a flag before `before` belongs to — a shell (`prefixes` None), else one whose name starts
+        with a prefix: the last word naming one, with only its own options between (`_own_options`); else None (a
+        script's own option, `python train.py -c`)."""
+        p = next((j for j in range(before - 1, -1, -1)
+                  if (names[j] in _SHELLS if prefixes is None else names[j].startswith(prefixes))), None)
+        return p if p is not None and _own_options(names[p + 1:before]) else None
+
     for flag in names[k:]:
-        if _SHELL_CODE_FLAG.fullmatch(flag) and _SHELLS & set(names[:k]):
-            return f"as the code a shell runs (`{flag}`)"
+        if _SHELL_CODE_FLAG.fullmatch(flag) and (p := program(k, None)) is not None:
+            return f"as the code a shell runs (`{names[p]} {flag}`)"
         for prefixes, pattern in _INTERP_CODE_FLAGS:
-            if pattern.fullmatch(flag) and (prog := next((p for p in names[:k] if p.startswith(prefixes)), None)):
-                return f"as the program `{prog} {flag}` runs"
+            if pattern.fullmatch(flag) and (p := program(k, prefixes)) is not None:
+                return f"as the program `{names[p]} {flag}` runs"
+    if word.startswith("-"):   # a code flag attached to the placeholder: `python3 -c{x}`, `node --eval={x}`
+        flag = _bare(word).removesuffix("=")
+        for prefixes, pattern in _INTERP_CODE_FLAGS:
+            if pattern.fullmatch(flag) and (p := program(len(names), prefixes)) is not None:
+                return f"as the program `{names[p]} {flag}` runs, attached to its flag"
+    return None
+
+
+def _redirect_before(t: str, i: int) -> str | None:
+    """What a placeholder at `i` that starts a word is the target of: "descriptor" after `>&` or `<&`; "file" after any
+    other `<` or `>` (`>`, `>>`, `2>`, `&>`, `<>`); else None — a here-document's `<<` and a here-string's `<<<` open no
+    file."""
+    j = i
+    while j and t[j - 1] in " \t":
+        j -= 1
+    if t.endswith((">&", "<&"), 0, j):
+        return "descriptor"
+    if t.endswith(("<", ">"), 0, j) and not t.endswith("<<", 0, j):
+        return "file"
     return None
 
 
@@ -288,9 +342,15 @@ def _lint(t: str, use: set[str]) -> tuple[dict[int, str | None], str | None, set
     def end_word(f: _Frame) -> None:
         nonlocal unsure
         if f.wstart is not None:
-            f.words.append(t[f.wstart:i])
-            if f.kind == "cmdsub" and f.words[-1] == "case":   # its patterns' `)` would read as the `$(…)`'s end
-                unsure = "a `case` inside `$(…)`, whose patterns' `)` this lint cannot tell from the end"
+            w = t[f.wstart:i]
+            # a redirection's file, or the descriptor number before one (`2>`), is no word of the command: `bash
+            # &>/dev/null -c {x}` is still bash's own `-c`
+            if _redirect_before(t, f.wstart) is None and not (w.isdigit() and t[i:i + 1] in ("<", ">")):
+                f.words.append(w)
+                # the reserved word `case` (a command's first word, not an argument: `grep -c case f`), whose patterns'
+                # `)` would read as the `$(…)`'s end
+                if f.kind == "cmdsub" and w == "case" and all(x in _RESERVED for x in f.words[:-1]):
+                    unsure = "a `case` inside `$(…)`, whose patterns' `)` this lint cannot tell from the end"
             f.wstart = None
 
     while i < n:
@@ -303,9 +363,15 @@ def _lint(t: str, use: set[str]) -> tuple[dict[int, str | None], str | None, set
                 decisions[i] = f.danger
             else:
                 word = "" if f.wstart is None else t[f.wstart:i]
-                decisions[i] = _code_slot(f.words, word, ints)
-                if decisions[i] is None and not word and "--" not in map(_bare, f.words):
-                    exposed.add(m.group(1))
+                redirect = None if word else _redirect_before(t, i)
+                if redirect == "descriptor":
+                    decisions[i] = "as the target of `>&` or `<&`, which bash reads as a descriptor (bash 3.2 ran one)"
+                elif redirect == "file":
+                    decisions[i] = None   # the file a redirection opens: data, whatever its command does with input
+                else:
+                    decisions[i] = _code_slot(f.words, word, ints)
+                    if decisions[i] is None and not word and "--" not in map(_bare, f.words):
+                        exposed.add(m.group(1))
                 if f.wstart is None:
                     f.wstart = i
             i = m.end()
