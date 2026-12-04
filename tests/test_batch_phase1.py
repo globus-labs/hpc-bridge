@@ -785,19 +785,17 @@ async def test_unknown_remaining_walltime_admits_nothing_and_a_task_that_cannot_
 
 
 @pytest.mark.skipif(_BASH is None, reason="needs bash")
-def test_rows_are_substituted_then_brace_escaped_for_shellfunction(tmp_path):
-    """ShellFunction runs `cmd.format(**kwargs)`: after the row's fields are in, the task's script must survive that
-    pass — `${HOME}`, an awk program's braces and a value with braces in it all come out as written."""
+def test_rows_are_substituted_and_the_script_runs_as_written(tmp_path):
+    """After the row's fields are in, the task's script reaches bash as written (it is ShellFunction's argument, never
+    its format string) — `${HOME}`, an awk program's braces and a value with braces in it all come out as written."""
     from hpc_bridge import batch
-    from hpc_bridge.runner import _escape_for_shellfunction
 
     names = {"v", "index"}
     cmd = batch.substitute("echo ${HOME} {v}; echo a b | awk '{print $1}'", {"v": "x{y}z"}, 0, names)
     script = batch.task_script(cmd, results_dir=str(tmp_path / "rd"), index=0, attempt=1, task_walltime_s=30,
                                fields=batch.row_values({"v": "x{y}z"}, 0, names))
-    assert _escape_for_shellfunction(script).format() == script
     r = batch.parse_result(subprocess.run(
-        [_BASH, "-c", _escape_for_shellfunction(script).format()], capture_output=True, text=True,
+        [_BASH, "-c", script], capture_output=True, text=True,
         env={"PATH": os.environ["PATH"], "HOME": str(tmp_path), "TMPDIR": str(tmp_path)}).stdout)
     assert r is not None and r.tail == f"{tmp_path} x{{y}}z\na\n", r and r.tail
     with pytest.raises(batch.BatchRefusal, match="not an identifier"):
@@ -1357,8 +1355,8 @@ _ENV = {"SLURM_JOB_ID": "101", "SLURM_JOB_END_TIME": _END}
 
 
 class _BashRunner(_BatchRunner):
-    """Runs each submitted script locally, the way ShellFunction would (brace-escaped, then .format(), then bash) — at
-    once (`live=False`) or in a thread, its future finishing when the script exits (`live=True`)."""
+    """Runs each submitted script locally, the way ShellFunction would (bash, the script as written) — at once
+    (`live=False`) or in a thread, its future finishing when the script exits (`live=True`)."""
 
     def __init__(self, home, *, live: bool = False, **kw):
         super().__init__(**kw)
@@ -1366,13 +1364,10 @@ class _BashRunner(_BatchRunner):
         self.env = {"PATH": os.environ["PATH"], "HOME": str(home), "TMPDIR": str(home), **_ENV}
 
     def submit(self, command):
-        from hpc_bridge.runner import _escape_for_shellfunction
-
         fut = super().submit(command)
-        script = _escape_for_shellfunction(command).format()
 
         def run():
-            p = subprocess.run([_BASH, "-c", script], capture_output=True, text=True, env=self.env, timeout=120)
+            p = subprocess.run([_BASH, "-c", command], capture_output=True, text=True, env=self.env, timeout=120)
             fut.finish(_Res(p.returncode, p.stdout, p.stderr))
 
         if self.live:

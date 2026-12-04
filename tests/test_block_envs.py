@@ -327,7 +327,7 @@ class _EnvRunner(_Runner):
     install) until the test releases it."""
 
     def submit(self, command):
-        from hpc_bridge.runner import _CANARY_SENTINEL, _escape_for_shellfunction
+        from hpc_bridge.runner import _CANARY_SENTINEL
 
         if _CANARY_SENTINEL in command:
             return super().submit(command)
@@ -340,7 +340,7 @@ class _EnvRunner(_Runner):
             return fut
         self.world.seq += 1
         fut.task_id = f"task-{self.world.seq}"                            # as the SDK's future has once sent
-        fut.finish(self.run_here(_escape_for_shellfunction(command).format()))
+        fut.finish(self.run_here(command))
         return fut
 
     def run_here(self, script: str) -> _Out:
@@ -376,11 +376,9 @@ class _EnvRunners(_Runners):
 
     def release(self) -> None:
         """The held builds finish: each runs now, on its own shape's node."""
-        from hpc_bridge.runner import _escape_for_shellfunction
-
         for r, fut, command in self.held:
             if not fut.done():
-                fut.finish(r.run_here(_escape_for_shellfunction(command).format()))
+                fut.finish(r.run_here(command))
 
 
 async def _ssh(tmp: Path):

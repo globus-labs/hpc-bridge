@@ -11,6 +11,8 @@ Each test is one of the review's hermetic probes (`_live/code-review-2026-12/sli
 - #23 (slice 1 C3, C4): `find_online_endpoint` let a status error escape, so a bring-up failed instead of falling back
   to SSH; and the SDK Client, whose constructor makes an HTTPS call, was built on the event loop.
 - #18 (slice 2 C1): two commands sent at once on one session both ran, and raced on its cwd and env.
+- The shell function registered once (slice 5 R1, E2; slice 2): a new ShellFunction per task made a synchronous
+  registration of the whole script on every submit, and left one function per command in the user's account.
 """
 from __future__ import annotations
 
@@ -321,3 +323,53 @@ async def test_18_the_session_is_free_again_once_the_call_returns():
     runners[0].timeout = 0.05
     second = await asyncio.wait_for(_run_shell(app, "true", "default", agent_call=True), 5)   # not refused
     assert second.phase == "running" and len(runners[0].commands) == 2, second
+
+
+# ---- the shell function is registered once per runner; the script is its argument ------------------------------------
+
+
+def _counting_executor():
+    """The SDK's real Executor on a mock web client that counts function registrations (POST /v3/functions); each task
+    it would send comes back as a done future holding a worker's empty answer. No network."""
+    import uuid
+    from concurrent.futures import Future
+    from unittest import mock
+
+    from globus_compute_sdk import Executor
+
+    client = mock.MagicMock()
+    client.register_function.side_effect = lambda fn, **kw: str(uuid.uuid4())
+    ex = Executor(endpoint_id=str(uuid.uuid4()), client=client)
+    sent: list[dict] = []
+
+    def send(function_id, args=(), kwargs=None):
+        sent.append({"function_id": function_id, **(kwargs or {})})
+        f: Future = Future()
+        f.set_result(_Res(0, "HPCB_CANARY\n", ""))
+        return f
+    ex.submit_to_registered_function = send
+    return ex, client, sent
+
+
+async def test_the_shell_function_is_registered_once_and_each_script_goes_as_its_argument():
+    """slice 5 R1 / E2 (probe p_register.py): a new ShellFunction per submit made the SDK register it again — a
+    synchronous POST /v3/functions with the whole script, on the event loop under app.lock, one function left in the
+    user's account per command or batch row, and a transient failure there shut the Executor down. 5 submits made 5."""
+    from hpc_bridge.runner import GlobusRunner
+
+    ex, client, sent = _counting_executor()
+    runner = GlobusRunner("eid", executor_factory=lambda: ex, walltime=60.0)
+    for i in range(5):
+        runner.submit(f"echo row {i} {{x}} ${{HOME}}")
+    for _ in range(3):
+        assert (await runner.canary(timeout=2.0)).ok
+    try:
+        # one for commands, one for the canary (its own walltime): never one per task
+        assert client.register_function.call_count == 2, client.register_function.call_args_list
+        assert len({s["function_id"] for s in sent}) == 2 and len(sent) == 8
+        # the script travels as the task's argument, whole and unescaped: ShellFunction formats only "{script}"
+        assert sent[0]["script"].startswith("__hb_cmd=") and "echo row 0 {x} ${HOME}" in sent[0]["script"]
+        (fn,), _kw = client.register_function.call_args_list[0]
+        assert fn.cmd == "{script}" and fn.cmd.format(script=sent[0]["script"]) == sent[0]["script"]
+    finally:
+        ex.shutdown(wait=False, cancel_futures=True)

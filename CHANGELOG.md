@@ -66,6 +66,12 @@ installed plugin only when that version changes); git tags mark releases.
   busy check saw only poll handles and not a call still inside its sync-wait; they raced on the session's cwd and env.
   The second is now refused with nothing run, and says to let the first call return or use another `session_id`.
   Other sessions still run side by side.
+- **One shell function per endpoint connection, not one per command** (code review 2026-12, slice 5 R1). Each
+  `run_shell`, canary and batch row built a new `ShellFunction`, so the SDK registered it again: a synchronous
+  `POST /v3/functions` carrying the whole script (about 32 KB for a batch row) on the server's event loop, one function
+  left in the user's Globus Compute account per command, and a transient failure there shut the runner's Executor
+  down. Each runner now registers one shell function (one per time limit: its commands' and its canary's) and sends
+  each script as that function's argument, which also ends the brace escaping the old way needed.
 <!-- /PR E -->
 - **SSH works for a user whose login shell is tcsh or csh** (code review 2026-12, #10). sshd runs every remote command
   with the user's login shell, and tcsh and csh refuse a newline inside single quotes and expand `!` even there. For such

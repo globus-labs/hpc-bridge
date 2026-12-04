@@ -7,7 +7,7 @@ over 13 minutes, and no check ever ran). Now each command on a confirmed single 
 refuses it anywhere else, and the refusal is the kicked reap a check makes when a different job answers.
 
 These run every wrapped command for REAL under bash, as the worker of the scheduler job the fake block holds — the
-wrapper and its guard exactly as the server sends them, through ShellFunction's format pass.
+wrapper and its guard exactly as the server sends them, as ShellFunction hands them to bash.
 """
 import asyncio
 import os
@@ -20,7 +20,7 @@ import pytest
 from hpc_bridge import server, warmth
 from hpc_bridge.cost import _block_nodes, _total_session_spend
 from hpc_bridge.profile import Profile
-from hpc_bridge.runner import SNIPPET_LINES, CanaryResult, _escape_for_shellfunction
+from hpc_bridge.runner import SNIPPET_LINES, CanaryResult
 from hpc_bridge.server import (
     AppCtx,
     _ensure_endpoint_up,
@@ -57,8 +57,7 @@ class _Block(_FakeRunner):
         env = {k: os.environ[k] for k in ("PATH", "HOME", "LANG", "TMPDIR") if k in os.environ}
         if self.job is not None:
             env[self.var] = self.job
-        r = subprocess.run(["bash", "-c", _escape_for_shellfunction(script).format()], capture_output=True, text=True,
-                           env=env, timeout=30)
+        r = subprocess.run(["bash", "-c", script], capture_output=True, text=True, env=env, timeout=30)
         return _Res(r.returncode, r.stdout, r.stderr)
 
     def submit(self, command):
@@ -244,7 +243,7 @@ class _SdkBlock(_Block):
             if self.bash_env:
                 os.environ["BASH_ENV"] = self.bash_env
             os.chdir(self.workdir)
-            r = ShellFunction(_escape_for_shellfunction(script), snippet_lines=SNIPPET_LINES)()
+            r = ShellFunction("{script}", snippet_lines=SNIPPET_LINES)(script=script)   # as GlobusRunner sends it
         finally:
             os.chdir(cwd)
             os.environ.clear()
@@ -354,8 +353,7 @@ class _NoisyBlock(_Block):
         if self.job is not None:
             env[self.var] = self.job
         env["BASH_ENV"] = self.noise_file
-        r = subprocess.run(["bash", "-c", _escape_for_shellfunction(script).format()], capture_output=True, text=True,
-                           env=env, timeout=30)
+        r = subprocess.run(["bash", "-c", script], capture_output=True, text=True, env=env, timeout=30)
         return _Res(r.returncode, r.stdout, r.stderr)
 
 

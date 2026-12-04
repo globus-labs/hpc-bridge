@@ -94,15 +94,12 @@ class LoginRunner(_FakeRunner):
         return env
 
     def submit(self, command):
-        from hpc_bridge.runner import _escape_for_shellfunction
-
         # what is recorded: the command as sent AND what it decodes to (the session shell sends the agent's command
         # base64-encoded), so a test reads the command that ran — a qdel's id, a lookup's name, a secret it must lack
         inner = [base64.b64decode(m).decode("utf-8", "replace")
                  for m in re.findall(r"printf %s '?([A-Za-z0-9+/=]{8,})'? \| base64", command)]
         self.commands.append("\n".join([command, *inner]))
-        p = subprocess.run([BASH, "-c", _escape_for_shellfunction(command).format()], capture_output=True, text=True,
-                           env=self.env(), timeout=60)
+        p = subprocess.run([BASH, "-c", command], capture_output=True, text=True, env=self.env(), timeout=60)
         fut = _DoneFuture(_Res(p.returncode, p.stdout, p.stderr))
         self.futures.append(fut)
         return fut

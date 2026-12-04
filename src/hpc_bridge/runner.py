@@ -114,8 +114,7 @@ _CANARY_CMD = (
     # The scheduler job the worker runs in (Slurm's or PBS's job id; empty on a LocalProvider block): which BLOCK
     # answered. After an idle presumption, the block that answers next is dated by it: the old block keeps its age, a
     # new one starts its own (warmth._provision). The wrong-block guard compares the SAME expression with the confirmed
-    # block's job before every command it wraps (session_shell). ShellFunction runs this through str.format, then
-    # /bin/bash.
+    # block's job before every command it wraps (session_shell). ShellFunction runs this with /bin/bash.
     f'echo "{_CANARY_JOB} {JOB_ID_EXPR}"; '
     # Its scheduler and GPU reads share CANARY_READS_S (session_shell.CAPPED_SH), so they end inside its walltime
     f"__hb_reads_until=$(( $(date +%s) + {CANARY_READS_S} )); "
@@ -180,12 +179,6 @@ MAX_OUTPUT_CHARS = 16_000
 # The cost: output averaging under 8 chars a line comes back as its last 2,001 lines, under 16,000 chars. Text that
 # reaches the limit may be the SDK's cut, so it is marked ("at least"); the +1 keeps a `head -n 2000` unmarked.
 SNIPPET_LINES = MAX_OUTPUT_CHARS // 8 + 1
-
-
-def _escape_for_shellfunction(command: str) -> str:
-    """ShellFunction runs cmd.format(**kwargs); double literal braces so arbitrary
-    shell (brace groups, ${VAR}) survives the format pass as single braces."""
-    return command.replace("{", "{{").replace("}", "}}")
 
 
 # A task cut at its ceiling gets this long between TERM and KILL.
@@ -439,6 +432,8 @@ class GlobusRunner:
         # The function id each function task's source was registered as (`submit_function`): the SDK's Executor
         # refuses the same source twice, and the id is the service's, good on any Executor of this runner's.
         self._source_ids: dict[str, str] = {}
+        # The ONE shell function per walltime (`_shell`): the commands' and the canary's.
+        self._shell_fns: dict[float, Any] = {}
 
     def _default_factory(self):
         from globus_compute_sdk import Executor
@@ -470,14 +465,24 @@ class GlobusRunner:
         the worker up to `walltime` regardless of when the caller stops waiting; the long-lived
         Executor's result subscription resolves the future whenever it finishes, so a later poll can
         retrieve it. This is what lets a long task outlive the client sync-wait as a poll handle."""
-        from globus_compute_sdk import ShellFunction
-
         if self.kills_at_ceiling:   # the SDK waits a little past the kill: what it returns is the killed command's own
             command, wait = _under_ceiling(command, self.walltime), self.walltime + KILL_GRACE_S + 2
         else:
             wait = self.walltime
-        fn = ShellFunction(_escape_for_shellfunction(command), walltime=wait, snippet_lines=SNIPPET_LINES)
-        return self.executor().submit(fn)
+        return self.executor().submit(self._shell(wait), script=command)
+
+    def _shell(self, walltime: float) -> Any:
+        """This runner's shell function for tasks that run up to `walltime`, built once: the SDK's Executor registers a
+        function once per function OBJECT, so a new ShellFunction per task made a synchronous POST /v3/functions with
+        the whole script on every submit (on the event loop, under app.lock), left one function per command in the
+        user's account, and a transient failure there shut the Executor down (code review 2026-12). Each task's script
+        is its `script` argument: ShellFunction formats only its own "{script}", so the script's braces reach bash as
+        written."""
+        from globus_compute_sdk import ShellFunction
+
+        if (fn := self._shell_fns.get(walltime)) is None:
+            fn = self._shell_fns[walltime] = ShellFunction("{script}", walltime=walltime, snippet_lines=SNIPPET_LINES)
+        return fn
 
     def submit_function(self, fn: Any, *args: Any) -> Any:
         """Submit a Python function as a task (its arguments go in the task's payload, never in a shell's command
@@ -516,8 +521,6 @@ class GlobusRunner:
         # owns this runner's canary state.
         from concurrent.futures import CancelledError
 
-        from globus_compute_sdk import ShellFunction
-
         now = time.monotonic()
         fut = self._canary_fut
         if fut is not None:
@@ -530,9 +533,8 @@ class GlobusRunner:
             elif self._canary_submitted_at is not None and now - self._canary_submitted_at > _CANARY_MAX_WAIT_S:
                 fut = self._canary_fut = None  # waited long enough: the endpoint may have lost it; ask once more
         if fut is None:
-            fn = ShellFunction(_escape_for_shellfunction(_CANARY_CMD), walltime=max(timeout - 1.0, 2.0))
             try:
-                fut = self.executor().submit(fn)
+                fut = self.executor().submit(self._shell(max(timeout - 1.0, 2.0)), script=_CANARY_CMD)
             except Exception as exc:  # noqa: BLE001 - shutdown Executor / broken dispatch path, not a crash
                 return _failed_canary(exc)
             self._canary_fut, self._canary_done_at, self._canary_submitted_at = fut, None, now

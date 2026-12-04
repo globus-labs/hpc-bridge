@@ -204,7 +204,7 @@ def test_behaviour_home_root_with_quoted_remainder_keeps_env_fingerprint_intact(
 # worker's job — the expression the canary reports — and on any other job refuses before it touches anything, with a
 # stderr line carrying this dispatch's nonce (wherever other output puts it).
 
-from hpc_bridge.runner import _CANARY_CMD, _escape_for_shellfunction  # noqa: E402
+from hpc_bridge.runner import _CANARY_CMD  # noqa: E402
 from hpc_bridge.session_shell import (  # noqa: E402
     JOB_ID_EXPR,
     WRONG_BLOCK_EXIT,
@@ -224,14 +224,13 @@ def _g(job):
 
 
 def _worker(shell, script, *, job=None, var="SLURM_JOB_ID", extra=None):
-    """Run `script` as a worker of scheduler job `job` would: through ShellFunction's str.format pass, then the shell,
-    with no scheduler variable but the one given (and a small environment: the wrapper fingerprints every var)."""
+    """Run `script` as a worker of scheduler job `job` would: in the shell, as written (ShellFunction's argument), with
+    no scheduler variable but the one given (and a small environment: the wrapper fingerprints every var)."""
     env = {k: os.environ[k] for k in ("PATH", "HOME", "LANG", "TMPDIR") if k in os.environ}
     if job is not None:
         env[var] = job
     env.update(extra or {})
-    return subprocess.run([shell, "-c", _escape_for_shellfunction(script).format()], capture_output=True, text=True,
-                          env=env, timeout=30)
+    return subprocess.run([shell, "-c", script], capture_output=True, text=True, env=env, timeout=30)
 
 
 def _state(sd):

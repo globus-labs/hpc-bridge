@@ -1,15 +1,6 @@
 import pytest
 
-from hpc_bridge.runner import GlobusRunner, _escape_for_shellfunction
-
-
-def test_escape_braces_for_shellfunction_roundtrips():
-    # ShellFunction does cmd.format(**kwargs); literal braces must be doubled so they
-    # survive as single braces (and don't get read as replacement fields).
-    cmd = "mkdir -p x && { echo hi; } && echo ${HOME}"
-    escaped = _escape_for_shellfunction(cmd)
-    assert "{{" in escaped and "}}" in escaped
-    assert escaped.format() == cmd  # collapses back to the original shell command
+from hpc_bridge.runner import GlobusRunner
 
 
 class FakeFuture:
@@ -26,7 +17,7 @@ class FakeExecutor:
         self.shutdowns = 0
         self.shutdown_kwargs = None
 
-    def submit(self, fn):
+    def submit(self, fn, **kw):
         self.submitted.append(fn)
         return FakeFuture("RESULT")
 
@@ -154,7 +145,7 @@ class _CanaryExecutor:
         self._fut = _CanaryFuture(result, exc)
         self.submitted = []
 
-    def submit(self, fn):
+    def submit(self, fn, **kw):
         self.submitted.append(fn)
         return self._fut
 
@@ -199,7 +190,7 @@ def test_runner_passes_user_endpoint_config_to_executor():
             def __init__(self):
                 captured["made"] = True
 
-            def submit(self, fn):  # not exercised here
+            def submit(self, fn, **kw):  # not exercised here
                 raise AssertionError("not called")
 
         return _Ex()
@@ -213,7 +204,7 @@ def test_runner_passes_user_endpoint_config_to_executor():
 class _ShutdownExecutor:
     """A cached Executor that has already shut down: .submit() raises, as the SDK does."""
 
-    def submit(self, fn):
+    def submit(self, fn, **kw):
         raise RuntimeError("Executor is shutdown; no new functions may be executed")
 
     def shutdown(self, wait=True, cancel_futures=False):
@@ -240,7 +231,7 @@ class _QueueExecutor:
         self.futures = list(futures)
         self.submitted = []
 
-    def submit(self, fn):
+    def submit(self, fn, **kw):
         self.submitted.append(fn)
         return self.futures.pop(0)
 
@@ -415,7 +406,7 @@ def test_the_canary_reports_the_scheduler_job_it_ran_in():
 @pytest.mark.parametrize(("env", "job"), [({"SLURM_JOB_ID": "4242"}, "4242"), ({"PBS_JOBID": "77.pbs01"}, "77.pbs01"),
                                           ({}, None)])
 def test_the_canary_command_names_the_job_under_the_shell_the_worker_uses(env, job):
-    # ShellFunction runs cmd.format(**kwargs) and then /bin/bash: the ${A:-${B:-}} braces must survive both
+    # ShellFunction runs it with /bin/bash, as written: the ${A:-${B:-}} braces must survive it
     import os
     import shutil
     import subprocess
@@ -426,8 +417,8 @@ def test_the_canary_command_names_the_job_under_the_shell_the_worker_uses(env, j
     if bash is None:
         pytest.skip("no bash")
     base = {k: v for k, v in os.environ.items() if k not in ("SLURM_JOB_ID", "PBS_JOBID")}
-    cmd = _escape_for_shellfunction(_CANARY_CMD).format()
-    out = subprocess.run([bash, "-c", cmd], env={**base, **env}, capture_output=True, text=True, timeout=30).stdout
+    out = subprocess.run([bash, "-c", _CANARY_CMD], env={**base, **env}, capture_output=True, text=True,
+                         timeout=30).stdout
     assert out.startswith("HPCB_CANARY") and _parse_canary_tagged(out, _CANARY_JOB) == job
 
 

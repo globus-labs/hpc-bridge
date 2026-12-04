@@ -106,12 +106,9 @@ class _Login(_FakeRunner):
         self.world = world
 
     def submit(self, command):
-        from hpc_bridge.runner import _escape_for_shellfunction
-
         self.commands.append(command)
         env = {**self.world.sched.env(), "HOME": str(self.world.home), "TMPDIR": str(self.world.home)}
-        p = subprocess.run([_BASH, "-c", _escape_for_shellfunction(command).format()], capture_output=True,
-                           text=True, env=env, timeout=60)
+        p = subprocess.run([_BASH, "-c", command], capture_output=True, text=True, env=env, timeout=60)
         fut = _DoneFuture(_Res(p.returncode, p.stdout, p.stderr))
         self.futures.append(fut)
         return fut
@@ -124,16 +121,13 @@ class _BlockRunner(_BatchRunner):
     its format."""
 
     def run_queued(self, w, *, workers: int = 4, job: str = "1001", limit: int | None = None) -> int:
-        from hpc_bridge.runner import _escape_for_shellfunction
-
         ran = 0
         for fut, cmd in zip(list(self.futures), list(self.commands), strict=False):
             if fut.done() or (limit is not None and ran >= limit):
                 continue
             env = {"PATH": os.environ["PATH"], "HOME": str(w.home), "TMPDIR": str(w.home), "SLURM_JOB_ID": job,
                    "SLURM_JOB_END_TIME": str(int(time.time()) + 3000), "PARSL_WORKER_COUNT": str(workers)}
-            p = subprocess.run([_BASH, "-c", _escape_for_shellfunction(cmd).format()], capture_output=True, text=True,
-                               env=env, timeout=120)
+            p = subprocess.run([_BASH, "-c", cmd], capture_output=True, text=True, env=env, timeout=120)
             fut.finish(_Res(p.returncode, p.stdout, p.stderr))
             ran += 1
         return ran
@@ -627,15 +621,13 @@ def test_a_chunk_starts_no_row_past_its_span_and_says_which_rows_it_never_starte
     while the task is younger than its span: rows it never started are named, never run (safe to send again even for a
     batch that is not idempotent)."""
     from hpc_bridge import pool
-    from hpc_bridge.runner import _escape_for_shellfunction
 
     rows = [(i, 1, {"x": i}) for i in range(6)]
     script = pool.chunk_script("sleep 1; echo row {x}", rows, results_dir=str(tmp_path / "res"),
                                batch_id="batch-0123456789ab", task_walltime_s=30, span_s=2.5)
     env = {"PATH": os.environ["PATH"], "HOME": str(tmp_path), "TMPDIR": str(tmp_path), "SLURM_JOB_ID": "101",
            "SLURM_JOB_END_TIME": str(int(time.time()) + 900)}
-    p = subprocess.run([_BASH, "-c", _escape_for_shellfunction(script).format()], capture_output=True, text=True,
-                       env=env, timeout=60)
+    p = subprocess.run([_BASH, "-c", script], capture_output=True, text=True, env=env, timeout=60)
     got = pool.parse_chunk(p.stdout)
     ran = [r.index for r in got.reports]
     # rows start at about 0, 1 and 2 s (each runs 1 s); the 4th would start past the 2.5 s span
