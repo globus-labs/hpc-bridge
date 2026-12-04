@@ -68,6 +68,18 @@ def test_c1_the_lint_says_it_is_no_security_boundary():
     assert "not a security boundary" in doc and "own code" in doc, doc
 
 
+async def test_c1_the_run_batch_tool_promises_no_more_than_the_lint():
+    """The agent reads the tool's description, not the module: it said piping a value into an interpreter is refused
+    ("the obvious forms are refused"), which a lint no longer promises."""
+    from hpc_bridge import server
+
+    tool = next(t for t in await server.mcp.list_tools() if t.name == "run_batch")
+    doc = " ".join((tool.description or "").split())
+    assert "the obvious forms are refused" not in doc and "backticks (refused)" not in doc, doc
+    assert "a lint refuses the obvious mistakes, but it is not a security boundary" in doc, doc
+    assert "The command is your own code, as run_shell's is" in doc, doc
+
+
 # ---- #16 (C3, E6): the wrapper's stream FIFOs ---------------------------------------------------------------------------
 
 def _node_env(tmp: Path, tmpdir: Path, path: str | None = None) -> dict[str, str]:

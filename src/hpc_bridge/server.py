@@ -3284,9 +3284,10 @@ async def run_batch(
     result carries its peak_rss_mb, cpu_s and nproc; status names rows that ran over their size.
 
     `command`: shell, with `{name}` for each field of a row and `{index}` for the row's number — written BARE, never
-    inside quotes, a here-document, arithmetic, [[ ]], ${…} or backticks (refused): each value reaches the command as
-    one word, as data (the environment variable HPCB_F_<name>). Never hand a value to eval, sh -c, ssh or an
-    interpreter as code, nor pipe it into one (the obvious forms are refused). A value starting with `-` can be read
+    inside quotes, a here-document, arithmetic, [[ ]], ${…} or backticks: each value reaches the command as one word,
+    as data (the environment variable HPCB_F_<name>). The command is your own code, as run_shell's is: a lint refuses
+    the obvious mistakes, but it is not a security boundary. Never hand a value to eval, sh -c, ssh or an interpreter
+    as code, nor pipe it into one. A value starting with `-` can be read
     as an option: put `--` before its placeholder (run_batch names such rows). For an inner program pass it as an
     argument or read
     $HPCB_F_<name> from the environment in a here-document with a quoted delimiter (<<'EOF'). Other braces such as
