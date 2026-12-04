@@ -90,9 +90,9 @@ Once the block is up, run work through `run_shell(shape="compute")`. **Long work
 
 **One task per session.** A `session_id` whose task is still running is busy — issue the next command in a **different `session_id`** (or `poll_task` the running one first); two commands can't share one session's cwd/env at once.
 
-## Batches, jobs, campaigns, handoffs and swarms are opt-in: `HPC_BRIDGE_REACH=1`
+## Starting batches, jobs, campaigns, handoffs and swarms is opt-in: `HPC_BRIDGE_REACH=1`
 
-**The reach tools — `run_batch`, `submit_job`, `status`, `cancel`, `open_campaign` and `export_handoff` (the sections below), and the swarm tools `open_swarm` and `assign_node` — exist only when the user started hpc-bridge with `HPC_BRIDGE_REACH=1`**, and so do `run_shell`'s `confirm_spend` and `node` and the stop's `jobs=` / `handoffs=` / `campaigns=` / `swarms=` choices. Without them, run the work with `run_shell` (many inputs: one command that loops over them). If the user wants a batch, a scheduler job, a campaign, a handoff or a swarm, tell them it needs `HPC_BRIDGE_REACH=1` and a restart of hpc-bridge. When `connect_facility`, `stop_endpoint` or `teardown_endpoint` names reach work another session left open, that work may still bill and this server cannot end it: tell the user, and that managing it needs the same restart.
+**The tools that START such work — `run_batch`, `submit_job`, `open_campaign` and `export_handoff` (the sections below), and the swarm tools `open_swarm` and `assign_node` — exist only when the user started hpc-bridge with `HPC_BRIDGE_REACH=1`**, and so do `run_shell`'s `confirm_spend` and `node`. Without them, run the work with `run_shell` (many inputs: one command that loops over them). If the user wants a batch, a scheduler job, a campaign, a handoff or a swarm, tell them it needs `HPC_BRIDGE_REACH=1` where hpc-bridge starts, and a restart. **The tools that see and end that work are always there:** `status` lists it and `status(id)` reads one, `cancel(id)` ends one, and the stop's `jobs=` / `handoffs=` / `campaigns=` / `swarms=` answers (below). When `connect_facility`, `stop_endpoint` or `teardown_endpoint` names reach work another session left open, it may still bill: tell the user, and end it with those tools if they say so. Stopping spend never needs a restart.
 
 ## Many independent runs: `run_batch`
 

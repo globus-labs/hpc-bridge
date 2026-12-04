@@ -69,8 +69,8 @@ pi mcp add hpc-bridge --exposure direct -- uvx --python 3.13 --from git+https://
 ```
 
 Then add `"timeout": 300` to the `hpc-bridge` entry in `~/.pi/agent/mcp.json` (Pi's default is 60 s, and the first
-start takes about a minute). `pi mcp list` should show `hpc-bridge: connected, 12 tools` (20 with
-`HPC_BRIDGE_REACH=1` in the server's environment, which turns on the batch, job, campaign, handoff and swarm tools).
+start takes about a minute). `pi mcp list` should show `hpc-bridge: connected, 14 tools` (20 with
+`HPC_BRIDGE_REACH=1`: see [below](#turning-on-the-reach-tools)).
 
 - **`--exposure direct` matters.** Pi's default exposure (`codemode`) keeps MCP tools away from the model.
 - Long calls stay alive: hpc-bridge reports progress every 15 s, and Pi shows it.
@@ -103,6 +103,20 @@ The shape is identical — give the host the same command; only the "add a serve
 Check three things on any host: a **startup/connect timeout of a few minutes** (the first build), a **per-call timeout
 of at least 5 minutes** (some calls wait on a scheduler), and that the host **passes `HOME`** to the server (the Globus
 login and your SSH config live there).
+
+## Turning on the reach tools
+
+The tools that start batches, scheduler jobs, campaigns, endpoint handoffs and swarms are off unless the server starts
+with `HPC_BRIDGE_REACH=1` (the tools that list and end that work are always there). Set it in the server's own
+environment, then restart the host:
+
+| Host | Where |
+|---|---|
+| **Codex** | `env = { HPC_BRIDGE_REACH = "1" }` under `[mcp_servers.hpc-bridge]` in `~/.codex/config.toml` (or `codex mcp add hpc-bridge --env HPC_BRIDGE_REACH=1 -- …`) |
+| **Pi** | Pi hands the server its own environment: export `HPC_BRIDGE_REACH=1` in the shell that starts Pi |
+| **Hermes** | add `--env HPC_BRIDGE_REACH=1` to `hermes mcp add` (Hermes filters the environment it gives the server) |
+| **Claude Code** | the `env` block of `settings.json`: see [Install](install.md#optional-environment-variables) |
+| **Any other host** | the server entry's `env` map |
 
 ## Updating
 

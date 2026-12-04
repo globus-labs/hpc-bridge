@@ -99,11 +99,23 @@ are unaffected); deleting the token store logs you out of Globus.
 
 ### Optional environment variables
 
-The defaults are right for almost everyone. Set these in the shell that starts Claude Code.
+The defaults are right for almost everyone. Set a variable where hpc-bridge's server starts, then restart:
+
+- **Claude Code** (the terminal, the desktop app or an IDE extension): the `env` block of a `settings.json`, either
+  `~/.claude/settings.json` for every project or `.claude/settings.local.json` in one. The desktop app and the IDE
+  extensions start the server with a minimal environment, so a variable exported in your shell reaches it only when
+  you start Claude Code from that shell.
+
+  ```json
+  { "env": { "HPC_BRIDGE_REACH": "1" } }
+  ```
+
+- **Codex, Pi, Hermes and other hosts**: the server's environment in that host's MCP configuration; see
+  [Other MCP hosts](other-hosts.md#turning-on-the-reach-tools).
 
 | Variable | Use |
 |---|---|
-| `HPC_BRIDGE_REACH` | `1` turns on the tools for [batches, jobs, campaigns, endpoint handoffs and swarms](batches-jobs-envs.md) (off by default; restart Claude Code after changing it) |
+| `HPC_BRIDGE_REACH` | `1` turns on the tools that start [batches, jobs, campaigns, endpoint handoffs and swarms](batches-jobs-envs.md) (off by default; the tools that list and end them are always there) |
 | `HPC_BRIDGE_SSH_USER`, `HPC_BRIDGE_SSH_KEY` | SSH login name and key when `~/.ssh/config` can't provide them |
 | `HPC_BRIDGE_CHARGE_FACTOR` | your allocation's service-unit rate per node-hour, so the spend estimate is a real number (default `0`: hpc-bridge does not know your facility's rate, and the estimate reads as unmetered) |
 | `HPC_BRIDGE_SYNC_WAIT_S` | how long a command blocks before it becomes a background task you can poll (default `120`) |

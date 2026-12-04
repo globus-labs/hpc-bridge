@@ -1,21 +1,21 @@
 # reach
 
 > [!abstract] Role
-> The reach opt-in (`HPC_BRIDGE_REACH`). What a server started **without** the reach tools says about reach work it cannot manage: it names that work as work that may still bill, and says how to manage it.
+> The reach opt-in (`HPC_BRIDGE_REACH`). What a server started **without** the tools that start reach work says about reach work that is still open: it names that work as work that may still bill, with the tools that see and end it.
 
 ## Why
-hpc-bridge connects ONE agent to compute. Batches, jobs and their envelope, the endpoint handoff, campaigns and swarms reach past that, so their tools are opt-in (the user's decision of 2026-12-03, from the 2026-12 code review). Their descriptions and schemas came to about 32K characters, as much again as the twelve REPL tools, on every turn. [[server]] `_register_tools` registers them only when the server starts with `HPC_BRIDGE_REACH=1` (read once: [[config]] `reach`, `server.REACH`). It also hides the REPL tools' reach-only parameters: `run_shell`'s `confirm_spend` and `node`, and the stop's `jobs`/`handoffs`/`campaigns`/`swarms`.
+hpc-bridge connects ONE agent to compute. Batches, jobs and their envelope, the endpoint handoff, campaigns and swarms reach past that, so the tools that START them are opt-in (the user's decision of 2026-12-03, from the 2026-12 code review). [[server]] `_register_tools` registers `run_batch`, `submit_job`, `export_handoff`, `open_campaign`, `open_swarm` and `assign_node`, and `run_shell`'s `confirm_spend` and `node`, only when the server starts with `HPC_BRIDGE_REACH=1` (read once: [[config]] `reach`, `server.REACH`). Off, a call that names one fails with a reason naming the flag (`_refuse_reach_starts`); FastMCP would otherwise drop an argument its schema lacks and run the command anyway.
 
-Reach work outlives the server that started it, in the [[ledger]], so a server without the tools can meet it. Such a server cannot follow it, end it, or take a stop's choice about it. It must never stay silent about it either: never hide spend.
+The tools that MANAGE reach work are always registered (the user's decision of 2026-12-04, after a review found the first build wedged): `status`, `cancel`, and the stop's and teardown's `jobs`/`handoffs`/`campaigns`/`swarms` answers. A stop asks about billing jobs and swarms on any facility; with those answers hidden, a job on another facility had kept every reach-off stop from releasing the session's own block. Any session can now see and end what bills. A restart with the flag is needed only to start new reach work.
+
+Reach work outlives the server that started it, in the [[ledger]], so a reach-off server meets it, and its agent may not know it exists. Never hide spend.
 
 ## How it works
 - `open_work(app)`: the reach work still open. That is the ledger's active batches, jobs, envelopes and campaigns (any facility, as `status()` lists them: [[batch]] `listing`), the swarms whose job can bill ([[swarm_nodes]] `live`), and the handoffs of the bound endpoint ([[handoff]] `live`). Each is named `<id> (<facility>, <state>)`.
-- `open_work_note(app)`: with reach off (`AppCtx.reach` False), the words for it. They name up to six pieces of work and count the rest, say it may bill and that this server can neither follow nor end it, and give the restart with `HPC_BRIDGE_REACH=1` (then `status()` lists it, and `stop_endpoint` or `cancel(id)` ends it). It is "" with reach on or nothing open. A ledger that cannot be read is said too, not taken for empty. A state dir on a network filesystem keeps no ledger at all, so it is "".
-- [[connect]] puts the note in its answer after the earlier blocks' note, on an SSH endpoint and on a facility endpoint. It then says "Nothing new is started or billed by this connect", never "Nothing is started or billed yet".
-- `with_open_work`: the reach-off `stop_endpoint` and `teardown_endpoint` tools ([[server]]) add the note after their own answer. The stop's logic is unchanged: a stop that asks about jobs, a handoff, a campaign or a swarm still asks and changes nothing. With reach off the agent cannot answer the question, so the note says how to: restart with the reach tools.
-
-## Not covered
-Other REPL answers that name a reach tool are left as they are. One example is the swarm refusal of a billed start, which only an agent of an open swarm's conversation meets.
+- `open_work_note(app)`: with reach off (`AppCtx.reach` False), the words for it. They name up to six pieces of work and count the rest, say it may bill, and point at `status()`, `status(id)`, `cancel(id)` and the stop's answers. They say the flag is needed only to start new batch, job, campaign, handoff or swarm work. It is "" with reach on or nothing open. A ledger that cannot be read is said too, not taken for empty. A state dir on a network filesystem keeps no ledger at all, so it is "".
+- [[connect]] puts the note in its answer: on an SSH endpoint after the earlier blocks' note; on a facility endpoint in `_connect_mep`, once the attach has bound the endpoint (a handoff is the bound endpoint's). The terms then say "Nothing new is started or billed by this connect", never "Nothing is started or billed yet".
+- `with_open_work`: `stop_endpoint` and `teardown_endpoint` ([[server]]) add the note after their answer when reach is off.
+- [[swarm]] `spend_refusal`: a coordinator refused a billed start is told the way on in the tools it has. With reach off that is `cancel("swm-…")` or the user's `hpc-bridge close`, not `assign_node`.
 
 ## See also
 [[server]] · [[config]] · [[connect]] · [[The MCP tools]] · [[Configuration]]

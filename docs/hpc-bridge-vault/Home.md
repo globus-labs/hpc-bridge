@@ -29,7 +29,7 @@ This vault has two halves:
 *(The `catalog/` package — `entry` · `search` · `bundled` · `ingest` · `parsers` — is documented in [[Facility catalog]].)*
 
 ## Reference
-- [[The MCP tools]] — the agent-facing surface (twelve REPL tools; eight reach tools more with `HPC_BRIDGE_REACH=1`)
+- [[The MCP tools]] — the agent-facing surface (twelve REPL tools and `status`/`cancel`; six tools that start reach work more with `HPC_BRIDGE_REACH=1`)
 - [[Plugin packaging]] — `.mcp.json` · `plugin.json` · the `driving-hpc` skill · `hpc-connect` · the fresh-user script
 - [[Configuration]] — environment variables
 - [[Batch spikes 2026-10-30]] · [[Batch design review 2026-10-30]] — the evidence behind [[Batch and swarm execution]]: the phase-0 spike results (S1, S2, S4, S5, S7, S8; fake cluster, S7 read-only on Delta and Anvil) and the adversarial review the design answered
