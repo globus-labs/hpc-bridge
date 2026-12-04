@@ -1,11 +1,13 @@
 # server.py
 
 > [!abstract] Role
-> The FastMCP server — the agent-facing entry point. Declares the **sixteen** MCP tools (the three batch tools are thin wrappers over [[batch]], `submit_job` and the `job-`/`env-` ids of `status`/`cancel` over [[jobs]]), holds session state (`AppCtx`), gates on the Globus login, selects/binds the facility (SSH personal endpoint or facility MEP), and runs the provision → canary → dispatch → spend flow under a lock.
+> The FastMCP server — the agent-facing entry point. Declares the MCP tools — **twelve** REPL tools, plus **eight** reach tools only when it starts with `HPC_BRIDGE_REACH=1` ([[reach]]; the batch tools are thin wrappers over [[batch]], `submit_job` and the `job-`/`env-` ids of `status`/`cancel` over [[jobs]]), holds session state (`AppCtx`), gates on the Globus login, selects/binds the facility (SSH personal endpoint or facility MEP), and runs the provision → canary → dispatch → spend flow under a lock.
 
 ## What it does
 
-`server.py` is the runtime heart. It exposes sixteen tools ([[The MCP tools]]; `submit_job` delegates to [[jobs]] through `_submit_job`, and `stop_endpoint(jobs=…)` asks about Jobs-mode jobs first (`_stop_endpoint` → `jobs.billing_jobs`, then `_stop_endpoint_blocks`, the stop as it was); `run_batch` / `status` / `cancel` delegate to [[batch]] through `_run_batch` / `_status` / `_cancel`), each a thin `@mcp.tool()` wrapper over a private `_`-helper that takes the `AppCtx`:
+**The tool surface is registered in one place**, `_register_tools(server, reach=…)` at the end of the module, from `REACH` (`config.reach()`, read once at import: the server's start). The REPL tools are always there. The reach tools (`run_batch`, `submit_job`, `status`, `cancel`, `export_handoff`, `open_campaign`, `open_swarm`, `assign_node`) are there only with reach on. `run_shell`, `stop_endpoint` and `teardown_endpoint` come in two forms: the REPL one (no reach-only parameters, its own docstring) and `*_reach` (the parameters as before, its description the REPL docstring followed by `_RUN_SHELL_REACH_DOC` / `_STOP_REACH_DOC` / `_TEARDOWN_REACH_DOC`). The reach-off stop and teardown name open reach work after their answer ([[reach]] `with_open_work`). Tests build their own server with `_register_tools(FastMCP(...), reach=False)`; the unit tier's `server.mcp` starts with reach on (conftest).
+
+`server.py` is the runtime heart. It exposes the tools ([[The MCP tools]]; `submit_job` delegates to [[jobs]] through `_submit_job`, and `stop_endpoint(jobs=…)` asks about Jobs-mode jobs first (`_stop_endpoint` → `jobs.billing_jobs`, then `_stop_endpoint_blocks`, the stop as it was); `run_batch` / `status` / `cancel` delegate to [[batch]] through `_run_batch` / `_status` / `_cancel`), each a thin `@mcp.tool()` wrapper over a private `_`-helper that takes the `AppCtx`:
 
 | Tool | Helper | Does |
 |---|---|---|

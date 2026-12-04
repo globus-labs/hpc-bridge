@@ -23,13 +23,13 @@ This vault has two halves:
 - [[Facility catalog]] — the public registry (a Globus Search index, read anonymously) → `MachineProfile` or `MEPFacility`; `list_facilities` / `connect_facility`; the resolution precedence
 
 ## Modules — `src/hpc_bridge/`
-**Server & runtime:** [[server]] · [[login]] · [[login_flow_manager]] · [[runner]] · [[dispatch]] · [[lifecycle]] · [[session_shell]] · [[cost]] · [[models]] · [[profile]] · [[shapes]] · [[discovery]] · [[resources]] · [[batch]] · [[sizing]] · [[jobs]] · [[meter]] · [[handoff]] · [[pool]] · [[envs]] · [[earlier]] (billed blocks an earlier server process left) · [[agents]] (who is calling) · [[swarm]] · [[confirm]] (swarm phase 2)
+**Server & runtime:** [[server]] · [[login]] · [[login_flow_manager]] · [[runner]] · [[dispatch]] · [[lifecycle]] · [[session_shell]] · [[cost]] · [[models]] · [[profile]] · [[shapes]] · [[discovery]] · [[resources]] · [[batch]] · [[sizing]] · [[jobs]] · [[meter]] · [[handoff]] · [[pool]] · [[envs]] · [[earlier]] (billed blocks an earlier server process left) · [[reach]] (the reach tools' opt-in, `HPC_BRIDGE_REACH`) · [[agents]] (who is calling) · [[swarm]] · [[confirm]] (swarm phase 2)
 **Facility seam:** [[facility-base]] · [[facility-local]] · [[facility-remote]] · [[facility-endpoint_venv]] · [[facility-mep]]
 **Bootstrap & state:** [[endpoint]] · [[credentials]] · [[state]] · [[ledger]]
 *(The `catalog/` package — `entry` · `search` · `bundled` · `ingest` · `parsers` — is documented in [[Facility catalog]].)*
 
 ## Reference
-- [[The MCP tools]] — the agent-facing surface (sixteen tools: the phase-1 batch tools and phase 2a's `submit_job`)
+- [[The MCP tools]] — the agent-facing surface (twelve REPL tools; eight reach tools more with `HPC_BRIDGE_REACH=1`)
 - [[Plugin packaging]] — `.mcp.json` · `plugin.json` · the `driving-hpc` skill · `hpc-connect` · the fresh-user script
 - [[Configuration]] — environment variables
 - [[Batch spikes 2026-10-30]] · [[Batch design review 2026-10-30]] — the evidence behind [[Batch and swarm execution]]: the phase-0 spike results (S1, S2, S4, S5, S7, S8; fake cluster, S7 read-only on Delta and Anvil) and the adversarial review the design answered

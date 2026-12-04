@@ -103,6 +103,7 @@ The defaults are right for almost everyone. Set these in the shell that starts C
 
 | Variable | Use |
 |---|---|
+| `HPC_BRIDGE_REACH` | `1` turns on the tools for [batches, jobs, campaigns, endpoint handoffs and swarms](batches-jobs-envs.md) (off by default; restart Claude Code after changing it) |
 | `HPC_BRIDGE_SSH_USER`, `HPC_BRIDGE_SSH_KEY` | SSH login name and key when `~/.ssh/config` can't provide them |
 | `HPC_BRIDGE_CHARGE_FACTOR` | your allocation's service-unit rate per node-hour, so the spend estimate is a real number (default `0`: hpc-bridge does not know your facility's rate, and the estimate reads as unmetered) |
 | `HPC_BRIDGE_SYNC_WAIT_S` | how long a command blocks before it becomes a background task you can poll (default `120`) |

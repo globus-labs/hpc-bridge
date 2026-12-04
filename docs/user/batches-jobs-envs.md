@@ -3,6 +3,11 @@
 Beyond one command at a time, hpc-bridge has three ways to work. Ask for them in plain language; the agent picks the
 tool.
 
+> **Batches and jobs are opt-in.** Their tools, and those for campaigns, endpoint handoffs and swarms, are off by
+> default. Set `HPC_BRIDGE_REACH=1` in the shell that starts Claude Code (or in the server's environment on another
+> host), then restart it. Environments need no flag. With the flag off, a batch or job another session left running
+> is still named when you connect or stop, with this same restart as the way to manage it.
+
 | | What it's for | Where it runs | Lasts |
 |---|---|---|---|
 | **[Batch](#batches)** | the same command over many inputs | the session's block, several rows at once | as long as the block; its record outlives the session |

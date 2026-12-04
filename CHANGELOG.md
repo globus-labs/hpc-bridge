@@ -5,6 +5,24 @@ installed plugin only when that version changes); git tags mark releases.
 
 ## Unreleased
 
+### Changed
+- **Behaviour change: the batch, jobs, campaign, handoff and swarm tools now need `HPC_BRIDGE_REACH=1`** (the user's
+  decision of 2026-12-03, from the 2026-12 code review; vault `Modules/reach.md`). hpc-bridge connects one agent to
+  compute, so by default the server registers the twelve REPL tools alone. `run_batch`, `submit_job`, `status`,
+  `cancel`, `export_handoff`, `open_campaign`, `open_swarm` and `assign_node` are registered only when it starts with
+  `HPC_BRIDGE_REACH=1`.
+  - The REPL tools also lose their reach-only parameters and the lines that describe them. These are `run_shell`'s
+    `confirm_spend` and `node`, `stop_endpoint`'s `jobs`/`handoffs`/`campaigns`/`swarms` and `teardown_endpoint`'s
+    `handoffs`/`campaigns`/`swarms`. Tool descriptions and input schemas fall from about 64K characters to 28K: about
+    9K tokens fewer on every turn.
+  - The flag is read once, when the server starts: change it, then restart. `1`/`true`/`yes`/`on` turns it on. Any
+    value that is not on or off leaves it off, with one line on stderr. Set it in the shell that starts Claude Code, or
+    in the server's environment on another host.
+  - With reach off, reach work another session left open (a batch, job, envelope, campaign, swarm or handoff) is still
+    named. `connect_facility`, `stop_endpoint` and `teardown_endpoint` list it as work that may bill, with how to manage
+    it: restart with `HPC_BRIDGE_REACH=1`. A stop that asks about such work still asks and changes nothing.
+  - With `HPC_BRIDGE_REACH=1` every tool is as before.
+
 ## 0.1.28 — 2026-12-04 — agent swarms on one shared job (live on Aurora); campaign pools (fake clusters only); the code review's fixes: spend never understated, state that survives, tcsh and csh logins (live on Anvil), one command per session, a lint for batch templates
 
 ### Added

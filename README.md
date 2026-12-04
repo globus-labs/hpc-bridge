@@ -93,6 +93,12 @@ Long or array work can go to the scheduler as jobs, under a budget you approve o
 job's worst case counted against it. Jobs need a facility hpc-bridge reaches over SSH; see
 [Jobs](docs/user/batches-jobs-envs.md#jobs).
 
+### Batches and jobs are opt-in
+
+Batches, jobs, campaigns, endpoint handoffs and swarms reach past one agent at its prompt, so their tools are off by
+default and the agent sees the tools for commands on a node alone. To turn them on, set `HPC_BRIDGE_REACH=1` where
+hpc-bridge starts (the shell that starts Claude Code, or the server's environment on another host) and restart it.
+
 ### Environments
 
 Name an environment once, and every command, row and job runs in it: a `module load` or `conda activate` line on any
