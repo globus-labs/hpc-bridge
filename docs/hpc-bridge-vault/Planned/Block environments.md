@@ -161,7 +161,7 @@ Two reviewers reproduced 29 defects: S1–S17 on the server, N1–N12 on the nod
 4. **Settled at the checkpoint:** a built env's default Python is the client's major.minor (`uv venv --python X.Y` finds it or fetches a managed build).
    - One env spec then means one Python on every kind of facility.
    - The key is known before any remote call.
-   - It is never whatever `python3` a login node's PATH offers today. On RHEL 8 that is 3.6, which uv cannot use.
+   - It is never whatever `python3` a login node's PATH offers today. On RHEL 8 that is 3.6, which uv cannot use. Nor is it the first X.Y on that PATH (a conda base, a module's Python, `/usr/bin`'s), which compute nodes may lack: the build passes `--python-preference only-managed`, so the env links to a uv-managed Python under `$HOME` (code review 2026-12, #26; uv had picked a miniforge base over an installed managed 3.13).
    - Cost: a client on a very new Python may meet a package with no wheel yet. The build then fails in uv's own words, and the user names `python`.
    - The facility's module Python is one `activate` away.
 

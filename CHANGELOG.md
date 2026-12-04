@@ -163,6 +163,12 @@ installed plugin only when that version changes); git tags mark releases.
   server died records its new task group only at its next pass, so the row may have run. Such a row is now sent again
   only when the batch is `idempotent`, the rule a submit of unknown fate already followed; otherwise it stays in
   flight, is presumed lost in time, and a result that arrives still settles it.
+- **A built env links to a uv-managed Python only** (code review 2026-12, #26). `uv venv --python X.Y` takes the first
+  X.Y it finds on the login node's PATH, which can be a conda base, a module's Python or `/usr/bin`'s that compute
+  nodes lack; every row there then failed with rc 127 while the env read `ready`. The build now passes
+  `--python-preference only-managed`, so the env's Python is uv's own under `$HOME` (fetched once if none is
+  installed). A login node that cannot download one now fails the build, naming why, where it had linked a system
+  Python. Envs built before keep their key and are not rebuilt.
 
 ### Testing
 - **Six timing-sensitive tests no longer depend on the machine's speed** (load-flaky on CI's py3.14 jobs, 2026-11-11).
