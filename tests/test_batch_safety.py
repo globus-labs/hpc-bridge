@@ -291,6 +291,36 @@ async def test_c4_an_idempotent_row_absent_from_every_group_is_still_sent_again(
     assert {r.index: r.state for r in st.results}[2] == "backlog"
 
 
+@pytest.mark.skipif(_BASH is None, reason="needs bash")
+@pytest.mark.parametrize("idempotent", [False, True])
+async def test_c4_a_campaign_chunk_absent_from_every_recorded_group(tmp_path, idempotent):
+    """The same rule for a campaign's pool (pool._reconcile): after a restart, a chunk whose task id the dead server
+    never recorded, absent from every RECORDED task group, went back to the backlog whatever the batch's idempotency —
+    though its task may be in a group no record names (a pool runner rebuilt after a failed send mints a new one). A
+    non-idempotent chunk is never sent again on absence alone; an idempotent one still is."""
+    from hpc_bridge import server
+    from tests.test_campaign_phase3a import _new_app, _opened, _pool_runners, _rows, _sent, _world
+    from tests.test_campaign_phase3a_r1 import _late
+
+    world = _late(_world(tmp_path))
+    c = (await _opened(world.app)).campaign
+    b = await _rows(world.app, c.campaign_id, 2, idempotent=idempotent)   # one row a chunk, two chunks
+    first = _pool_runners(world, c.token)[0]
+    first.run_queued(world)                                  # both ran; the server died before it saw their ids
+    first.group_tasks.remove(first.futures[1].task_id)       # the second's task is in a group no record names
+    w2 = _late(_new_app(world))
+    sent = _sent(world)
+    yes = await server._open_campaign(w2.app, campaign_id=c.campaign_id, confirm_spend=True)
+    assert yes.phase == "open", yes
+    rows = {int(t["idx"]): t for t in w2.app.ledger.tasks(b.batch_id)}
+    assert rows[0]["state"] == "done", rows[0]
+    if idempotent:
+        assert _sent(world) > sent, "an idempotent chunk absent from every group was not sent again"
+    else:
+        assert _sent(world) == sent, "a non-idempotent chunk whose task may have run was sent again"
+        assert rows[1]["state"] == "lost" and "not idempotent" in (rows[1].get("evidence") or ""), rows[1]
+
+
 # ---- #26 (C5): a built env's Python -----------------------------------------------------------------------------------
 
 def test_c5_a_built_env_uses_a_uv_managed_python_only(tmp_path):
