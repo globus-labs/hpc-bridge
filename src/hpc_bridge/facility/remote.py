@@ -1978,7 +1978,6 @@ class SlurmFacility:
         (a teardown claimed it, a connect re-bound): the repair then starts nothing (review round 2, 2026-10-31: a
         repair left running by a cancelled call registered and started the endpoint again after a teardown)."""
         name = self.profile.endpoint_name
-        self._check_store()   # a restart is recorded (`_record_start`): a record that cannot be written stops it here
         self.cli.venv_ready = None  # checked earlier in this process, perhaps — and deleted since
         dead = await self._ensure_venv_past_a_dead_pin()
         res = getattr(self.cli, "venv_built", None)
@@ -1991,6 +1990,7 @@ class SlurmFacility:
         if getattr(target, "host_key_alias", None) in (None, target.host) and target.host == self.alias:
             return f"{what}; the endpoint was not restarted (no pin says which login node runs it)", endpoint_id
         _still_wanted(wanted, what, "stopped or started again")
+        self._check_store()   # the restart is recorded (`_record_start`): a record that cannot be written stops it here
         rc, said = await self.cli.stop(name)
         if rc == 255:
             raise RuntimeError(f"{what}, but could not reach {target.host} to restart the endpoint: {said[-200:]}")
@@ -2063,9 +2063,10 @@ class SlurmFacility:
 
     def _check_store(self) -> None:
         """Before a step acts on the login node (a token store placed, a manager started): the endpoint record it will
-        write can be written — a file that cannot be read raises StoreUnreadable, naming it, so the step stops before it
-        acts rather than after (code review 2026-12, round 2: a seeded store had been left with no record of who placed
-        it)."""
+        write can be written — tried for real (`LoginNodeStore.check`: the lock taken, the file written back), so an
+        unreadable file (StoreUnreadable, naming it), a lock file that cannot be opened, a read-only state dir or a full
+        disk stops the step before it acts rather than after (code review 2026-12, rounds 2 and 3: a seeded store had
+        been left with no record of who placed it)."""
         if self.store is not None and self.alias:
             self.store.check()
 
@@ -2136,6 +2137,7 @@ class SlurmFacility:
                                f"manager on {dead} still runs is not known: nothing was restarted (hpc-bridge tries "
                                "again at the next check)")
         gone = "its pid file removed" if verdict == "gone" else "its pid file no longer refreshed"
+        self._check_store()   # the restart is recorded (`_record_start`): a record that cannot be written stops it here
         done = await self._start_again(hpc, f"{head}; its manager there was gone too ({gone})", self.alias or dead,
                                        wanted)
         # forgotten only once the restart happened: a start that failed is tried again past the same dead node — never
@@ -2143,13 +2145,15 @@ class SlurmFacility:
         self._past_dead_pin = None
         return done
 
-    def _seeded_by_us(self) -> bool:
+    def _seeded_by_us(self, *, strict: bool = False) -> bool:
         """Did hpc-bridge place the remote token store? This process remembers its own bootstrap; across
-        sessions the endpoint record does. Unknown ⇒ False: never delete a credential we did not create."""
+        sessions the endpoint record does. Unknown ⇒ False: never delete a credential we did not create. `strict`: a
+        record that cannot be read raises (StoreUnreadable) instead of reading as "not ours", so the caller can say
+        that it is not known."""
         if getattr(self, "_seeded_credentials", False):
             return True
         if self.store is not None and self.alias is not None:
-            rec = self.store.get(alias=self.alias, name=self.profile.endpoint_name)
+            rec = self.store.get(alias=self.alias, name=self.profile.endpoint_name, strict=strict)
             return bool(rec is not None and rec.seeded_credentials)
         return False
 
@@ -2288,7 +2292,8 @@ class SlurmFacility:
         # A slow filesystem (Expanse: minutes) can time an SSH op out AFTER the stop succeeded: report what is known
         # instead of letting the timeout escape as "nothing was removed, still running" (review 2026-10-05).
         delete_error = ""
-        deleted = wiped = False
+        deleted = wiped = seed_unknown = False
+        unread: str | None = None   # why the endpoint's local record cannot be read or updated
         # A stop that FAILED with the manager still running ends here: nothing of the endpoint is removed from under
         # it, whichever node this ssh reached (an endpoint with no login node recorded checks nothing: Perlmutter,
         # 2026-12-02, a stop sent to another login node failed and the uep.* dirs and token store went). Unconfirmed
@@ -2303,27 +2308,35 @@ class SlurmFacility:
                     await self.cli.remove_uep_dirs(endpoint_id, name=name)
                 except TimeoutError:
                     pass  # leftover uep.* dirs are inert; the next teardown or a manual rm clears them
-                if wipe_credentials and self._seeded_by_us():
+                if wipe_credentials:
                     try:
-                        wiped = await self.cli.wipe_storage_db(name=name)
-                    except TimeoutError:
-                        wiped = False
+                        ours = self._seeded_by_us(strict=True)
+                    except OSError as exc:   # who placed the token store there cannot be read: it is never wiped (it
+                        ours, seed_unknown, unread = False, True, str(exc)   # may be the user's own), and that is said
+                    if ours:
+                        try:
+                            wiped = await self.cli.wipe_storage_db(name=name)
+                        except TimeoutError:
+                            wiped = False
         except WrongLoginNode as wrong:   # a connection opened after the stop (its master gone) landed elsewhere
             delete_error = f"{wrong}: the rest of the teardown was not done there"
-        # The work on the login node is done: a local record that cannot be updated is said as that one thing, never a
-        # failed teardown (code review 2026-12, round 2)
+        # The work on the login node is done: a local record that cannot be read or updated is said as that one thing,
+        # never a failed teardown (code review 2026-12, rounds 2 and 3)
         record_error = ""
-        try:
-            if deleted and self.store is not None and self.alias is not None:
-                self.store.remove(alias=self.alias, name=name)  # no endpoint, no pin, no seeded-flag to carry
-            elif wiped and self.store is not None and self.alias is not None:
-                # the record outlives a failed delete, but the store we placed is gone: never let a later bootstrap
-                # believe a store found there is ours to replace (review 2026-10-05)
-                self.store.update(alias=self.alias, name=name, change=lambda rec: (
-                    replace(rec, seeded_credentials=False) if rec is not None and rec.seeded_credentials else None))
-        except OSError as exc:
-            where = getattr(self.store, "path", "endpoints.json")
-            record_error = f"hpc-bridge's local record of this endpoint ({where}) could not be updated: {exc}"
+        if self.store is not None and self.alias is not None and (deleted or wiped):
+            try:
+                self.store.get(alias=self.alias, name=name, strict=True)
+                if deleted:
+                    self.store.remove(alias=self.alias, name=name)  # no endpoint, no pin, no seeded-flag to carry
+                else:
+                    # the record outlives a failed delete, but the store we placed is gone: never let a later bootstrap
+                    # believe a store found there is ours to replace (review 2026-10-05)
+                    self.store.update(alias=self.alias, name=name, change=lambda rec: (
+                        replace(rec, seeded_credentials=False) if rec is not None and rec.seeded_credentials else None))
+            except OSError as exc:
+                unread = str(exc)
+        if unread is not None:
+            record_error = f"hpc-bridge's local record of this endpoint was not updated: {unread}"
         if wiped:
             self._seeded_credentials = False
         # `ssh_closed`: the tool's notice says so, else the agent infers the connection is "still open" (it did,
@@ -2340,7 +2353,8 @@ class SlurmFacility:
                       "login pool behind a load balancer a stop sent to another node fails this way")
         return {"stopped": stopped, "deleted": deleted, "credentials_wiped": wiped, "ssh_closed": ssh_closed,
                 "ssh_closed_to": closed_to if ssh_closed else "", "ssh_failed": False, "error": error,
-                "delete_error": delete_error, **({"record_error": record_error} if record_error else {})}
+                "delete_error": delete_error, **({"record_error": record_error} if record_error else {}),
+                **({"credentials_unknown": True} if seed_unknown else {})}
 
     def _alias_target(self) -> SshTarget:
         """The CLI's target with no pin: the user's alias itself, as before a pin."""

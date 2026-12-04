@@ -28,14 +28,11 @@ installed plugin only when that version changes); git tags mark releases.
   half-open stream hung it forever; both ends (each counterpart, and hpc-bridge's own client) now bound a read (60 s)
   and listen again on either (vault `Modules/counterpart.md`). To drop once Academy ships the fix.
 - **`psutil` is now a core dependency** (`>=5.9,<8`; the user's decision, 2026-12-03). It reads whether a process
-  still runs and the state directory's filesystem type, and, off Linux, when a process started, in place of
-  hand-written code (`os.kill(pid, 0)`, a `ps -o lstart=` subprocess, a `mount` subprocess). On Windows,
-  `os.kill(pid, 0)` sent a console event instead of checking the pid; it is now a real check. No `ps` or `mount` runs on
-  the event loop or inside the ledger's write lock. On Linux a process's start is still `/proc`'s starttime in clock
-  ticks since boot: psutil's `create_time` there adds the boot time, which a step of the wall clock moves (NTP, a VM
-  resynced after its host slept), and a 1.6 s step made a live server read as gone. Off Linux the start is recorded in
-  a new form (`start:<epoch seconds>`); one an earlier build recorded (`psutc:`) is read as no evidence, so a live
-  server's lease is never taken on it.
+  still runs and the state directory's filesystem type, in place of `os.kill(pid, 0)` and a `mount` subprocess. On
+  Windows, `os.kill(pid, 0)` sent a console event instead of checking the pid; it is now a real check, and a process's
+  start there is psutil's `create_time`. On Linux and macOS a process's start stays the kernel's own (`/proc`'s
+  starttime ticks; `ps -o lstart=`): psutil's `create_time` there moves with a step of the wall clock (NTP, a VM
+  resynced after its host slept), and a 1.6 s step made a live server read as gone in review.
 - **Three unused env knobs are gone: `HPC_BRIDGE_LEASE_STALE_S`, `HPC_BRIDGE_BATCH_MARGIN_S` and
   `HPC_BRIDGE_BATCH_MIN_FREE_MB`** (code review 2026-12, #22). Nothing outside the tests set them, and an invalid value
   crashed the server's import. They are fixed at their old defaults (30 s, 30 s and 256 MB).
@@ -55,9 +52,11 @@ installed plugin only when that version changes); git tags mark releases.
   write now takes the file's lock, re-reads it and replaces it atomically (`state.write_private`, which every private
   file hpc-bridge writes now uses), and a record changed from what was read (a dropped pin, a restart's record) is
   changed from what is on disk under that lock. A file that cannot be read fails the write with an error naming it, and
-  is left as it is; the bring-up and a repair check it before they touch the login node, so a bad file stops them
-  before a token store is placed or a manager started. A teardown that did its work never fails over the local record:
-  it says the record could not be updated. An empty file is an empty store. On a filesystem with no file locks the
+  is left as it is; the bring-up and a repair that restarts the manager try a real write first, before they touch the
+  login node, so a bad file, a lock file that cannot be opened, a read-only state dir or a full disk stops them before a
+  token store is placed or a manager started. A teardown that did its work never fails over the local record: it says
+  the record could not be read or updated, and over a record it cannot read it removes no token store and says whether
+  hpc-bridge placed one is not known. An empty file is an empty store. On a filesystem with no file locks the
   stores are written without one, said once on stderr. A state directory hpc-bridge creates is now `0700`.
 - **Dropping a dead login-node pin keeps the endpoint's record** (code review 2026-12, #12). It removed the whole
   record, so teardown never wiped a token store hpc-bridge had placed, and the login-node check (#265) was lost. Now

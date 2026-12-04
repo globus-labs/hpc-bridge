@@ -2435,7 +2435,10 @@ async def _finish_teardown(app: AppCtx, eid: str, *, fac=None) -> EndpointStatus
                            "remain on the login node (the next connect will re-adopt them)"
                            + (f" — {report.get('delete_error')}" if report.get("delete_error") else ""))
                 creds = ("the Globus token copy hpc-bridge placed on the login node removed"
-                         if report.get("credentials_wiped") else "no token store of ours was removed")
+                         if report.get("credentials_wiped") else
+                         "whether hpc-bridge placed the Globus token copy on the login node is not known (its local "
+                         "record could not be read), so none was removed — it may be the user's own"
+                         if report.get("credentials_unknown") else "no token store of ours was removed")
                 # the connection it closed, by name: another one (a master to a pin that reached another node, the
                 # user's own) may still be open
                 to = f"{report.get('ssh_closed_to')}, the one the teardown used; any other stays as it was" \

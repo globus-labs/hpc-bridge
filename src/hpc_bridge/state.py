@@ -125,8 +125,8 @@ def _locked(path: Path, *, unlocked_ok: bool = False) -> Iterator[None]:
                 if exc.errno not in _NO_LOCKS:
                     raise
                 if not unlocked_ok:
-                    raise OSError(exc.errno, f"{path.parent} has no file locks ({exc.strerror}), so {path.name} "
-                                             "was not written") from None
+                    raise OSError(exc.errno, f"{path.parent} has no file locks ({exc.strerror}), so {path.name} is "
+                                             "neither read nor written there") from None
                 if str(path.parent) not in _UNLOCKED_SAID:
                     _UNLOCKED_SAID.add(str(path.parent))
                     print(f"hpc-bridge: {path.parent} has no file locks ({exc.strerror}): its records are written "
@@ -181,8 +181,11 @@ class _JsonStore:
             return {}
 
     def check(self) -> None:
-        """Raises StoreUnreadable (naming the file) when a write here would fail on what is there."""
-        self._read()
+        """That a change here would be written: under the lock the file is read and written back as it is, so the lock,
+        the directory and its free space are tried, not only the file's text. Raises OSError otherwise (StoreUnreadable,
+        naming the file, when it cannot be read)."""
+        with _locked(self.path, unlocked_ok=True):
+            write_private(self.path, json.dumps(self._read(), indent=2, sort_keys=True))
 
     def _update(self, key: str, change: Callable[[dict | None], dict | None]) -> dict | None:
         """One read-modify-write of `key` under the lock: `change` gets the record on disk now (None: none) and returns
@@ -239,8 +242,10 @@ class LoginNodeStore(_JsonStore):
     def put(self, rec: EndpointRecord) -> None:
         self._update(_key(rec.alias, rec.name), lambda _now: asdict(rec))
 
-    def get(self, *, alias: str, name: str) -> EndpointRecord | None:
-        row = self._load().get(_key(alias, name))
+    def get(self, *, alias: str, name: str, strict: bool = False) -> EndpointRecord | None:
+        """The record, or None. A file that cannot be read gives None — or, `strict`, raises StoreUnreadable: where
+        "no record" would be read as "not ours" (teardown's token store)."""
+        row = (self._read() if strict else self._load()).get(_key(alias, name))
         return EndpointRecord(**row) if row else None
 
     def remove(self, *, alias: str, name: str) -> None:
