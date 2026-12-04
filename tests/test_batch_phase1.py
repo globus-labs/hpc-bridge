@@ -850,12 +850,13 @@ async def test_after_a_restart_a_row_sent_without_its_id_is_found_in_the_task_gr
     """Live 2026-10-31 (batch_restart_resume): the server was killed right after admitting a row, before the service's
     answer gave it a task id — the new server listed it in flight for good. The batch's task group (recorded once the
     service minted it) says what was sent: a task in it the ledger does not know settles the row its result names; a row
-    with no task in the group was never sent, and goes back to the backlog."""
+    with no task in the group goes back to the backlog — in an idempotent batch (code review 2026-12, #25: a
+    non-idempotent one is never sent again on absence alone; tests/test_batch_safety.py)."""
     from hpc_bridge import batch, server
     from hpc_bridge.ledger import Ledger, Owner
 
     app, _rt, runner = await _batch_app(workers=4)                    # capacity 3
-    out = await _start(app, n=6)
+    out = await _start(app, n=6, idempotent=True)
     runner.futures[0].finish(_ok_report(0))
     await batch.tick(app, out.batch_id)                                # the group id is on the record now
     hidden = runner.futures[1].task_id                                 # row 1 was sent; its id never reached the ledger

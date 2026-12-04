@@ -3585,8 +3585,10 @@ async def _reconcile_unsent(app: AppCtx, run: _Run) -> None:
     """After a restart: a row the dead server admitted whose task id it never recorded (it died between its queueing and
     the service's answer). The batch's task group says what was sent: a task in it the ledger does not know, once it
     answers, settles the row its HPCB_RESULT names; while one is still pending nothing is decided; once every task of
-    the group is accounted for, a row still without one was never sent — the server that queued it is dead, so it never
-    will be — and it goes back to the backlog (no attempt of it ever ran)."""
+    the recorded groups is accounted for, an idempotent row still without one goes back to the backlog. A
+    non-idempotent one never does on absence alone, as `_reconcile` rules (code review C4): a runner rebuilt before the
+    server died mints a group at its first submit, recorded only at its next pass, so the row's task may be in a group
+    no record names. It stays in flight and is presumed in time (`_presume`), as with no group on the record."""
     if not run.adopted:
         return
     led = ledger_of(app)
@@ -3618,13 +3620,13 @@ async def _reconcile_unsent(app: AppCtx, run: _Run) -> None:
         if row is not None and row["state"] == "in_flight" and int(row["attempt"]) == rep.attempt:
             led.set_task_id(run.batch_id, rep.index, rep.attempt, tid)
             _settle_result(app, run, rep.index, rep.attempt, res.result, None)
-    if pending:
-        return
+    if pending or not led.batch(run.batch_id)["idempotent"]:
+        return   # a non-idempotent row is never sent again on absence alone (the docstring)
     for t in led.tasks(run.batch_id, states=("in_flight",)):
         if not t.get("task_id") and (int(t["idx"]), int(t["attempt"])) not in mine:
             led.settle(run.batch_id, int(t["idx"]), int(t["attempt"]), "backlog", only_from=("in_flight",),
-                       evidence="never sent: the server that queued it died first, and its task group lists nothing "
-                                "for it")
+                       evidence="never sent, as far as the record can tell: the server that queued it died first, and "
+                                "its recorded task groups list nothing for it; sent again (idempotent)")
             _event(run.batch_id, "batch.settle", int(t["idx"]), int(t["attempt"]), "never_sent")
 
 

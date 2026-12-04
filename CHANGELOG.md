@@ -158,6 +158,11 @@ installed plugin only when that version changes); git tags mark releases.
   pulled late by REST (the laptop asleep, a restart) made it believe 900 s were left when 49 s were, and it admitted a
   row into a block that was ending (#204's pattern). Every result line now carries `ended` (when the wrapper wrote
   it), and the block's end is counted from it (from now when the worker's clock is ahead).
+- **After a restart, a non-idempotent batch row is never run twice** (code review 2026-12, #25). A row in flight with no
+  task id that no recorded task group listed was sent again as "never sent", but a runner rebuilt just before the
+  server died records its new task group only at its next pass, so the row may have run. Such a row is now sent again
+  only when the batch is `idempotent`, the rule a submit of unknown fate already followed; otherwise it stays in
+  flight, is presumed lost in time, and a result that arrives still settles it.
 
 ### Testing
 - **Six timing-sensitive tests no longer depend on the machine's speed** (load-flaky on CI's py3.14 jobs, 2026-11-11).
