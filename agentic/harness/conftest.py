@@ -37,6 +37,9 @@ _GC_TOUCHED: list[tuple[str, str]] = []
 
 os.environ["HPC_BRIDGE_TEST_GUARD"] = "1"
 os.environ.setdefault("HPC_BRIDGE_STATE_DIR", tempfile.mkdtemp(prefix="hpcb-harness-state-"))
+# The reach tools are opt-in (config.reach, read once as hpc_bridge.server is imported): these tests drive the reach
+# tools through the in-process `server.mcp`, so it registers every tool. As tests/conftest.py.
+os.environ["HPC_BRIDGE_REACH"] = "1"
 _SCRATCH_GC = tempfile.mkdtemp(prefix="hpcb-harness-gc-")
 os.environ["GLOBUS_COMPUTE_USER_DIR"] = _SCRATCH_GC
 os.environ["HPC_BRIDGE_USER_DIR"] = _SCRATCH_GC

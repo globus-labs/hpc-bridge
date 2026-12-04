@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # The install-experience check, run inside the clean container (see Dockerfile). It follows docs/user/other-hosts.md
-# for each harness, step for step, and reports whether each harness ends up with hpc-bridge's 16 tools.
+# for each harness, step for step, and reports whether each harness ends up with hpc-bridge's 12 tools (the default:
+# the reach tools are off unless the server starts with HPC_BRIDGE_REACH=1).
 #   REF   the hpc-bridge git ref to install (default main)
 set -uo pipefail
 REF="${REF:-main}"

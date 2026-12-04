@@ -92,9 +92,10 @@ from typing import Any
 from invariants import ToolCall, logical_name
 from trace_adapter import _result_to_dict
 
-# hpc-bridge's tools, as the product defines them: the `@mcp.tool` functions of its server. Read from the source, not
-# imported — the harness' interpreter in the jail has no Globus Compute SDK, which importing the server pulls in (the
-# repo is in the jail: the server runs from it). test_midrun_hooks pins what this reads to the server's MCP schema.
+# hpc-bridge's tools, as the product defines them: the functions its server registers (`tool(fn, name=…)` in
+# `_register_tools`, or an `@mcp.tool` function). Read from the source, not imported — the harness' interpreter in the
+# jail has no Globus Compute SDK, which importing the server pulls in (the repo is in the jail: the server runs from
+# it). test_midrun_hooks pins what this reads to the server's MCP schema.
 _SERVER_SRC = Path(__file__).resolve().parents[2] / "src" / "hpc_bridge" / "server.py"
 _LITERAL_ERRORS = (ValueError, TypeError, SyntaxError, MemoryError, RecursionError)
 _ARITHMETIC: dict[type, Callable[[Any, Any], Any]] = {
@@ -195,20 +196,35 @@ def _tool_name(deco: ast.expr, fn: ast.FunctionDef | ast.AsyncFunctionDef) -> st
     return fn.name
 
 
+def _registered(fns: dict[str, ast.FunctionDef | ast.AsyncFunctionDef]
+                ) -> list[tuple[str, ast.FunctionDef | ast.AsyncFunctionDef]]:
+    """(tool name, function) for each `tool(fn)` / `tool(fn, name="x")` call in the server's `_register_tools` — with
+    the reach tools on and off alike: run_shell's two forms both count, and their defaults are merged (the REPL form's
+    are the reach form's, less its reach-only parameters)."""
+    reg = fns.get("_register_tools")
+    out = []
+    for call in ast.walk(reg) if reg is not None else ():
+        if not (isinstance(call, ast.Call) and isinstance(call.func, ast.Name) and call.func.id == "tool"
+                and call.args and isinstance(call.args[0], ast.Name) and call.args[0].id in fns):
+            continue
+        fn = fns[call.args[0].id]
+        given = next((k.value for k in call.keywords if k.arg == "name"), None)
+        out.append((given.value if isinstance(given, ast.Constant) and isinstance(given.value, str) else fn.name, fn))
+    return out
+
+
 def _read_tool_defaults(server_src: Path) -> dict[str, dict[str, Any]]:
     out: dict[str, dict[str, Any]] = {}
-    for node in ast.parse(server_src.read_text()).body:
-        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            continue
-        deco = next((d for d in node.decorator_list if _is_tool_decorator(d)), None)
-        if deco is None:
-            continue
-        name = _tool_name(deco, node)
+    fns = {n.name: n for n in ast.parse(server_src.read_text()).body
+           if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))}
+    tools = [(_tool_name(deco, fn), fn) for fn in fns.values()
+             if (deco := next((d for d in fn.decorator_list if _is_tool_decorator(d)), None)) is not None]
+    for name, node in tools + _registered(fns):
         a = node.args
         positional = [*a.posonlyargs, *a.args]
         pairs = [*zip(positional[len(positional) - len(a.defaults):], a.defaults, strict=True),
                  *((k, d) for k, d in zip(a.kwonlyargs, a.kw_defaults, strict=True) if d is not None)]
-        out[name] = {}
+        out.setdefault(name, {})
         for arg, default in pairs:
             try:
                 out[name][arg.arg] = _value(default, server_src)
@@ -216,14 +232,15 @@ def _read_tool_defaults(server_src: Path) -> dict[str, dict[str, Any]]:
                 why = str(exc) if isinstance(exc, _Unresolved) else f"{type(exc).__name__}: {exc}"
                 _warn(f"{name}({arg.arg}=…): default not read ({why}) — when_input matches it only as sent")
     if not out:
-        _warn(f"no @mcp.tool function in {server_src} — when_input matches the arguments as sent")
+        _warn(f"no tool in {server_src} (no @mcp.tool function, no _register_tools entry) — when_input matches the "
+              "arguments as sent")
     return out
 
 
 @functools.cache
 def tool_defaults(server_src: Path = _SERVER_SRC) -> dict[str, dict[str, Any]]:
-    """Each hpc-bridge tool's defaults, {tool: {argument: default}}, as its `@mcp.tool` signature in server.py states
-    them — what the server takes for an argument a call leaves out (run_shell's `shape` is "compute"). An argument with
+    """Each hpc-bridge tool's defaults, {tool: {argument: default}}, as the signature of the function server.py
+    registers for it states them (with the reach tools on: `_registered`) — what the server takes for an argument a call leaves out (run_shell's `shape` is "compute"). An argument with
     no default is left out; so is a default the source does not state as a literal, arithmetic on literals or a
     package constant, with a warning on stderr. Never raises: a source that cannot be read gives {} and a warning, and
     `when_input` then matches the arguments as sent, as it did before — a hook watcher that raised would end the SDK

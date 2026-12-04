@@ -81,6 +81,21 @@ def _short(d: dict, n: int = 72) -> str:
     return s if len(s) <= n else s[: n - 1] + "…"
 
 
+# The reach tools (batches, jobs and their envelope, campaigns, handoffs, swarms) are opt-in: the server registers them
+# only when it starts with HPC_BRIDGE_REACH=1. A scenario about reach work — tagged with one of these — gets them; every
+# other cell runs the product's default, reach off.
+REACH_TAGS = frozenset({"batch", "jobs", "envelope", "campaign", "handoff", "swarm"})
+
+
+def _scenario_server_env(scen) -> dict[str, str] | None:
+    """The env the scenario's hpc-bridge server gets beyond the harness's own: its EXTRA_ENV, plus HPC_BRIDGE_REACH=1
+    when it is about reach work (REACH_TAGS). The one place every run path (an agent, a chain phase, a script) reads."""
+    env = dict(getattr(scen, "EXTRA_ENV", None) or {})
+    if REACH_TAGS & set(getattr(scen, "TAGS", None) or ()):
+        env.setdefault("HPC_BRIDGE_REACH", "1")
+    return env or None
+
+
 def _endpoint_name(facility: str) -> str:
     # The record's expected-name field (teardown no longer relies on it — it enumerates; see _teardown).
     # Mirrors the server's resolution: HPC_BRIDGE_ENDPOINT_NAME — the per-run isolation override the
@@ -305,7 +320,7 @@ async def _run_chain(phases, scen, *, model, effort, persona, user_goal, no_skil
         composed = None
         if spec.get("script") is not None:
             r = await _script_phase(spec, facility=facility, ssh_host=ssh_host,
-                                    extra_env=getattr(scen, "EXTRA_ENV", None) or None)
+                                    extra_env=_scenario_server_env(scen))
         else:
             prompt = spec["prompt"]
             if callable(prompt):   # a follow-up turn: composed from the conversation so far
@@ -317,7 +332,7 @@ async def _run_chain(phases, scen, *, model, effort, persona, user_goal, no_skil
             r = await run_agent(prompt, repo_root=REPO_ROOT, model=model, effort=effort,
                                 persona=persona, user_goal=user_goal, ablate_skill=no_skill,
                                 max_turns=getattr(scen, "MAX_TURNS", 40),
-                                extra_env=getattr(scen, "EXTRA_ENV", None) or None,
+                                extra_env=_scenario_server_env(scen),
                                 midrun_hooks=(getattr(scen, "MIDRUN_HOOKS", None) if not agent_ran else None),
                                 hook_runner=_run_hook, **between)
             agent_ran = True
@@ -1651,7 +1666,7 @@ async def _run(scenario: str, model: str, effort: str | None, persona: str | Non
         "teardown": getattr(scen, "TEARDOWN", "delete"),
         "setup": list(getattr(scen, "SETUP", [])),
         "trust_host_key": bool(getattr(scen, "TRUST_HOST_KEY", True)),
-        "extra_env": dict(getattr(scen, "EXTRA_ENV", {}) or {}),
+        "extra_env": _scenario_server_env(scen) or {},
         "seed_facility_cache": sorted(getattr(scen, "SEED_FACILITY_CACHE", {}) or {}),
         "seed_login_pins": [f"{r.get('alias')}::{r.get('name')} -> {r.get('login_host')}"
                             for r in getattr(scen, "SEED_LOGIN_PINS", None) or []],
@@ -1730,7 +1745,7 @@ async def _run(scenario: str, model: str, effort: str | None, persona: str | Non
                 res = await _run_scenario(prompt, repo_root=REPO_ROOT, model=model, effort=effort,
                                           persona=persona, user_goal=user_goal, ablate_skill=no_skill,
                                           max_turns=getattr(scen, "MAX_TURNS", 40),
-                                          extra_env=getattr(scen, "EXTRA_ENV", None) or None,
+                                          extra_env=_scenario_server_env(scen),
                                           midrun_hooks=getattr(scen, "MIDRUN_HOOKS", None), hook_runner=_run_hook)
 
         print(f"\n=== TRACE: {len(res.trace.calls)} tool calls ===")
