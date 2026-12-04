@@ -104,7 +104,7 @@ for f in /etc/profile.d/lmod.sh /etc/profile.d/modules.sh /usr/share/lmod/lmod/i
   [ -r "$f" ] && { echo "LMOD_INIT=$f"; break; }
 done
 if type module >/dev/null 2>&1; then
-  module -t avail 2>&1 | grep -vE ':$|^$|^-|/$' | head -300 | awk '{print "MODULE="$1}'
+  module -t avail 2>&1 | grep -vE ':$|^$|^-|/$' | head -300 | sed 's/^/MODULE=/'
 fi
 HPCB_P=$(sinfo -h -o '%P|%a' 2>/dev/null); [ -n "$HPCB_P" ] && printf '%s\n' "$HPCB_P" | sed 's/^/PART=/'
 sinfo -h -o 'PSHAPE=%P|%c|%m|%G' 2>/dev/null | head -200 || true
@@ -332,8 +332,8 @@ def parse_probe(stdout: str, *, ssh_host: str) -> tuple[FacilityDetails, list[st
         # install of the site's to activate by hand (review round 1, 2026-10-31: it proposed `source …/activate`, so
         # the confirmed config named no managed venv and nothing built, checked or repaired it)
         gce, gce_state = None, None
-    env_setup, env_note = _env_setup(gce, f.get("UV"), user,
-                                     modules=f.get("MODULE", []), lmod_init=f.get("LMOD_INIT"),
+    modules = [m for line in f.get("MODULE", []) if (m := _module_name(line))]
+    env_setup, env_note = _env_setup(gce, f.get("UV"), user, modules=modules, lmod_init=f.get("LMOD_INIT"),
                                      gce_state=gce_state, gce_activate=f.get("GCE_ACTIVATE"),
                                      venv=venv, venv_state=venv_state)
     if ours:
@@ -560,6 +560,18 @@ def _interface(nic_lines: list[str]) -> tuple[str, str]:
 _PYTHON_MODULE = re.compile(
     r"^(python|python3|anaconda|anaconda3|miniconda|miniconda3|miniforge|conda|cray-python)(/|$)", re.I)
 _UV_MODULE = re.compile(r"^uv(/|$)", re.I)
+_MODULE_NAME = re.compile(r"[\w.+-]+(?:/[\w.+-]+)*")  # a name `module load` takes as it is
+
+
+def _module_name(line: str) -> str | None:
+    """A `module -t avail` line as the name to `module load`, else None. The terse decorations Lmod documents go: an
+    alias's `(@target)` and a `(default)` (Environment Modules prints that one too); a forbidden or nearly forbidden
+    module (`<F>`, `<NF>`, after a space) is skipped."""
+    name, *marks = line.split() or [""]
+    if {"<F>", "<NF>"} & set(marks):
+        return None
+    name = re.sub(r"\([^()]*\)$", "", name)
+    return name if _MODULE_NAME.fullmatch(name) else None
 
 
 def _module_env_setup(modules: list[str], lmod_init: str | None) -> tuple[str, str] | None:
@@ -579,14 +591,14 @@ def _module_env_setup(modules: list[str], lmod_init: str | None) -> tuple[str, s
     py_mods = [m for m in modules if _PYTHON_MODULE.match(m)]
     py_match = [m for m in py_mods if client_py in m]
     if uv_mods:
-        return (f"{init}module load {uv_mods[0]}; " + _UV_ENV_SETUP,
+        return (f"{init}module load {shlex.quote(uv_mods[0])}; " + _UV_ENV_SETUP,
                 "env_setup: no usable globus-compute-endpoint and no uv on the default PATH, but the module system "
                 f"offers `{uv_mods[0]}` — proposed `module load {uv_mods[0]}`, then hpc-bridge's own venv (Python "
                 f"{client_py}, this client's), which hpc-bridge builds with that uv when it starts the endpoint. "
                 "Confirm the module name (`module avail`).")
     if py_match:
         mod = py_match[0]
-        return (f"{init}module load {mod}; " + _UV_ENV_SETUP,
+        return (f"{init}module load {shlex.quote(mod)}; " + _UV_ENV_SETUP,
                 "env_setup: no usable globus-compute-endpoint and no uv on the default PATH, but the module system "
                 f"offers `{mod}` (matches this client's Python {client_py}, so tasks deserialise) — proposed "
                 f"`module load {mod}`, then hpc-bridge's own venv (hpc-bridge installs uv first if the node has none: "

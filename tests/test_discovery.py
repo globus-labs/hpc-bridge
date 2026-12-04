@@ -415,6 +415,22 @@ def test_the_pbs_probe_counts_every_node_of_a_large_cluster(tmp_path):
     assert resources.refusal({resources.NODES: 200}, prod, named=["nodes_per_block"], word="queue") is None
 
 
+@pytest.mark.parametrize("listing, loads", [
+    # Lmod's documented terse decorations: an alias `name(@target)`; a forbidden module ` <F>` is never proposed
+    ("/opt/modulefiles:\npython/\npython/{py}(@python/{py}.4)\npython/{py}.4\nuv/0.5.1 <F>\n", "python/{py}"),
+    # Environment Modules: a default version `name(default)`
+    ("/opt/modulefiles:\nuv/\nuv/0.5.1(default)\n", "uv/0.5.1"),
+])
+def test_a_decorated_module_name_is_proposed_as_one_bash_can_load(listing, loads, tmp_path):
+    # code review 2026-12 #14: the decorated name went into env_setup as it was, a bash syntax error
+    py = discovery._client_python()
+    (tmp_path / "avail.txt").write_text(listing.format(py=py))
+    out = _probe_with(tmp_path, {"module": f'cat "{tmp_path}/avail.txt" >&2'})   # Lmod prints `avail` on stderr
+    draft, _ = parse_probe(out, ssh_host="h")
+    assert f"module load {loads.format(py=py)}; " in draft.env_setup and draft.env_setup.count("module load") == 1
+    assert subprocess.run(["bash", "-n", "-c", draft.env_setup], capture_output=True).returncode == 0
+
+
 def test_the_probe_stops_starting_capped_steps_inside_its_ssh_bound(tmp_path, monkeypatch):
     # code review 2026-12, slice 4 E1: the capped steps alone could outlast the probe's ssh bound, which then lost
     # every fact. Past its deadline no capped step starts; on Slurm no PBS command runs (slurm-torque wrappers).
