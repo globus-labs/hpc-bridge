@@ -8,6 +8,8 @@ Each test is one of the review's hermetic probes (`_live/code-review-2026-12/sli
   parsl could not write to a full home included; the re-ask and the stop repeated it.
 - #19 (slice 2 C2): a partition, account or size switch while the old block was queued kept the old block's cold-start
   clock, so the new block's first probe was already past the grace: "likely REJECTED" seconds after the request (#32).
+- #23 (slice 1 C3, C4): `find_online_endpoint` let a status error escape, so a bring-up failed instead of falling back
+  to SSH; and the SDK Client, whose constructor makes an HTTPS call, was built on the event loop.
 """
 from __future__ import annotations
 
@@ -145,3 +147,88 @@ async def test_19_the_same_terms_polled_again_keep_their_clock(monkeypatch):
     _shape_runtime(app, "compute").provisioning_since = time.monotonic() - 600
     await _ensure_endpoint_up(app, partition="A", confirm_spend=True)
     assert seen[-1] > 590, seen
+
+
+# ---- #23: the reuse check falls back to SSH on any web error, and builds the SDK Client off the event loop ------------
+
+_NAME = "hpc-bridge-x"
+
+
+def _slurm(client_factory):
+    from hpc_bridge.facility.remote import MachineProfile, RemoteEndpointCLI, SlurmFacility, SshTarget
+
+    prof = MachineProfile(name="m", endpoint_name=_NAME, env_setup="true", interface="eth0", partition="debug",
+                          account="", worker_init="true")
+    return SlurmFacility(prof, RemoteEndpointCLI(SshTarget("h"), "true"), client_factory=client_factory)
+
+
+class _TwoNamed:
+    """Two registrations of the name: the first one's status read fails (a 503), the second is online."""
+
+    def get_endpoints(self, role):
+        return [{"name": _NAME, "uuid": "11111111-1111-1111-1111-111111111111"},
+                {"name": _NAME, "uuid": "22222222-2222-2222-2222-222222222222"}]
+
+    def get_endpoint_status(self, eid):
+        if eid.startswith("1"):
+            raise RuntimeError("503 Service Unavailable")
+        return {"status": "online"}
+
+
+async def test_23_one_unreadable_registration_does_not_hide_the_online_one():
+    """The review's probe P1 (slice 1 C3): the 503 escaped, so bootstrap failed instead of reusing or using SSH."""
+    assert await _slurm(_TwoNamed).find_online_endpoint(_NAME) == "22222222-2222-2222-2222-222222222222"
+
+
+async def test_23_a_status_or_client_that_fails_falls_back_to_ssh_with_its_cause_said(capsys):
+    def no_client():
+        raise ConnectionError("version check: api.globus.org unreachable")
+
+    class OnlyBroken(_TwoNamed):
+        def get_endpoints(self, role):
+            return super().get_endpoints(role)[:1]
+
+    assert await _slurm(no_client).find_online_endpoint(_NAME) is None
+    assert await _slurm(OnlyBroken).find_online_endpoint(_NAME) is None
+    err = capsys.readouterr().err
+    assert "ConnectionError: version check: api.globus.org unreachable" in err, err
+    assert "RuntimeError: 503 Service Unavailable" in err and "SSH" in err, err
+
+
+async def test_23_a_ghost_is_skipped_for_the_next_online_registration():
+    class BothOnline(_TwoNamed):
+        def get_endpoint_status(self, eid):
+            return {"status": "online"}
+
+    fac = _slurm(BothOnline)
+    fac.ghosts = {"11111111-1111-1111-1111-111111111111"}
+    assert await fac.find_online_endpoint(_NAME) == "22222222-2222-2222-2222-222222222222"
+
+
+async def test_23_the_sdk_client_is_built_off_the_event_loop(monkeypatch):
+    """The review's probe P3 (slice 1 C4): Client() runs a version check over HTTPS and opens the token store; built on
+    the loop, a slow network froze every tool call. Each place a facility builds one now does it in a worker thread."""
+    import threading
+
+    import globus_compute_sdk
+
+    from hpc_bridge.facility import remote
+    from hpc_bridge.facility.local import LocalFacility
+
+    loop_thread = threading.get_ident()
+    built_on: list[int] = []
+
+    class Client(_TwoNamed):
+        def __init__(self):
+            built_on.append(threading.get_ident())
+
+        def get_endpoint_status(self, eid):
+            return {"status": "online"}
+
+    fac = _slurm(Client)
+    await fac.manager_online("eid")
+    await fac.find_online_endpoint(_NAME)
+    await remote.online_endpoint_named(_NAME, Client)
+    monkeypatch.setattr(globus_compute_sdk, "Client", Client)
+    await LocalFacility(cli=None).manager_online("eid")
+    assert len(built_on) == 4 and loop_thread not in built_on, built_on

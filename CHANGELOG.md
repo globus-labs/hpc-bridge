@@ -55,6 +55,12 @@ installed plugin only when that version changes); git tags mark releases.
   another partition, account or size kept the old block's cold-start clock, so the new block's first poll was already
   past the 45 s grace and said its pilot was "likely REJECTED" seconds after it was asked for: the false alarm #32's
   grace exists to prevent. Each new block request now starts its own clock.
+- **The endpoint reuse check falls back to SSH on any web error** (code review 2026-12, #23). A registration whose
+  status could not be read (a 503), or an SDK Client that could not be built, escaped `find_online_endpoint`, so a
+  bring-up failed instead of reusing another online registration of the name or using SSH. It now shares
+  `online_endpoint_named`'s rule: every error is caught, named on stderr, and the next registration is still read.
+  The SDK Client is also built off the event loop in every status check: its constructor makes an HTTPS call, which
+  froze every tool call while the network was slow.
 <!-- /PR E -->
 - **SSH works for a user whose login shell is tcsh or csh** (code review 2026-12, #10). sshd runs every remote command
   with the user's login shell, and tcsh and csh refuse a newline inside single quotes and expand `!` even there. For such

@@ -159,8 +159,13 @@ with no HostKeyAlias and no HostName override (`ssh_alias=None`), as before a pi
   on the dead node still runs: it is left running and starts its next user endpoints from the venv rebuilt at the same
   path. A second manager elsewhere would be refused by `_pidfile_check`. Otherwise the endpoint is started again
   (`provision`) on the node the facility's host reaches.
-- `online_endpoint_named(name, client_factory)`: `find_online_endpoint` for a caller with no facility yet (the new
-  laptop's reattach, [[connect]]).
+- `online_endpoint_named(name, client_factory, skip)`: the one web reuse check. `find_online_endpoint` is it, with
+  the session's ghosts skipped and its error said on stderr before the SSH fallback; a caller with no facility yet
+  (the new laptop's reattach, [[connect]]) uses it directly. Every web error — building the SDK Client, listing, one
+  registration's status — is caught and named, so one unreadable registration never hides an online one, and a failed
+  check falls back to SSH instead of failing the bring-up (code review 2026-12, #23). The SDK Client is built in a
+  worker thread here and in every `manager_online` (SSH, local and MEP): its constructor opens the token store and
+  checks the service's version over HTTPS, which on the event loop froze every tool call on a slow network.
 
 **Review round 1 (2026-10-31).**
 - **The pinned restart** (`repair_endpoint_env` → `_manager_exited`) no longer runs `provision` right after `stop`.

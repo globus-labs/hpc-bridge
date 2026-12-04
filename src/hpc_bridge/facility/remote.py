@@ -17,6 +17,7 @@ import shlex
 import sys
 import tempfile
 import time
+from collections.abc import Collection
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -387,16 +388,17 @@ def offers_one_time_code(stderr: str) -> bool:
     return key_accepted_second_factor_pending(stderr)
 
 
-async def online_endpoint_named(name: str, client_factory) -> tuple[str | None, str | None]:
-    """`SlurmFacility.find_online_endpoint` for a caller with no facility yet (a new laptop's first connect: no config,
-    connect._probe_through_endpoint): (the id of an endpoint OWNED by this identity named `name` that the web service
-    lists online, else None; the web or login error that kept the service from saying, else None). NO SSH. "online" is
-    the manager's heartbeat as the service last saw it — a ghost reads online too (#37): the caller's check of a login
-    worker decides. The error is returned, never swallowed: the caller says why it probes over SSH (review round 1) —
-    but only when no registration of the name is online: one whose status could not be read does not hide the next
-    (review round 2)."""
+async def online_endpoint_named(name: str, client_factory, skip: Collection[str] = ()) -> tuple[str | None, str | None]:
+    """(the id of an endpoint OWNED by this identity named `name` that the web service lists online, else None; the web
+    or login error that kept the service from saying, else None). NO SSH. For `SlurmFacility.find_online_endpoint`, and
+    for a caller with no facility yet (a new laptop's first connect: no config, connect._probe_through_endpoint).
+    "online" is the manager's heartbeat as the service last saw it — a ghost reads online too (#37): the caller's check
+    of a login worker decides, and the ids in `skip` (ghosts found already) are passed over. The error is returned,
+    never swallowed: the caller says why it probes over SSH (review round 1) — but only when no registration of the name
+    is online: one whose status could not be read does not hide the next (review round 2). The SDK Client is built in a
+    worker thread: its constructor opens the token store and checks the service's version over HTTPS."""
     try:
-        client = client_factory()
+        client = await asyncio.to_thread(client_factory)
         endpoints = await asyncio.to_thread(client.get_endpoints, "owner")
     except Exception as exc:  # noqa: BLE001 - web/auth failure -> said by the caller, which probes over SSH
         return None, f"{type(exc).__name__}: {' '.join(str(exc).split())[:200]}"
@@ -404,7 +406,7 @@ async def online_endpoint_named(name: str, client_factory) -> tuple[str | None, 
     for ep in endpoints or []:
         ep_name = ep.get("name") or ep.get("display_name")
         ep_id = ep.get("uuid") or ep.get("endpoint_uuid") or ep.get("id")
-        if ep_name != name or not ep_id:
+        if ep_name != name or not ep_id or ep_id in skip:
             continue
         try:
             status = await asyncio.to_thread(client.get_endpoint_status, ep_id)
@@ -2419,10 +2421,9 @@ class SlurmFacility:
         return await self.cli.login_exec(command)
 
     async def manager_online(self, endpoint_id: str) -> bool:
-        # Web-service query (runs in the MCP process, not over SSH) — works for any
-        # endpoint UUID regardless of where it runs.
-        client = self._client_factory()
-        status = await asyncio.to_thread(client.get_endpoint_status, endpoint_id)
+        # Web-service query (runs in the MCP process, not over SSH) — works for any endpoint UUID regardless of where it
+        # runs. The whole call off the loop: the SDK Client's constructor makes an HTTPS call of its own.
+        status = await asyncio.to_thread(lambda: self._client_factory().get_endpoint_status(endpoint_id))
         return status.get("status") == "online"
 
     async def find_online_endpoint(self, name: str) -> str | None:
@@ -2438,23 +2439,13 @@ class SlurmFacility:
         genuinely dead 'online' ghost is instead handled gracefully downstream: the robust canary maps
         its shut-down Executor to not-warm ('provisioning'), which the agent recovers by teardown.
 
-        Web errors (e.g. the local Globus identity isn't logged in) are swallowed to None so we fall
-        through to the SSH path, which surfaces the auth problem with a clearer error."""
-        client = self._client_factory()
-        try:
-            endpoints = await asyncio.to_thread(client.get_endpoints, "owner")
-        except Exception as exc:  # noqa: BLE001 - web/auth failure -> can't reuse, fall back to SSH
-            print(f"hpc-bridge: endpoint reuse check failed ({type(exc).__name__}: {exc}); "
-                  "falling back to SSH bootstrap", file=sys.stderr)
-            return None
-        for ep in endpoints or []:
-            ep_name = ep.get("name") or ep.get("display_name")
-            ep_id = ep.get("uuid") or ep.get("endpoint_uuid") or ep.get("id")
-            if ep_name != name or not ep_id or ep_id in self.ghosts:   # a ghost this session found: never re-adopted
-                continue
-            if await self.manager_online(ep_id):  # our endpoint, reported online -> reuse over AMQP
-                return ep_id
-        return None
+        Web errors — building the SDK Client, listing the endpoints, or reading a registration's status (the local
+        Globus identity isn't logged in, the service is down) — fall through to the SSH path, which surfaces an auth
+        problem with a clearer error; the cause goes to stderr. A ghost this session found is never re-adopted."""
+        eid, error = await online_endpoint_named(name, self._client_factory, skip=self.ghosts)
+        if eid is None and error is not None:
+            print(f"hpc-bridge: endpoint reuse check failed ({error}); falling back to SSH bootstrap", file=sys.stderr)
+        return eid
 
     def _default_client(self):
         from globus_compute_sdk import Client

@@ -69,5 +69,6 @@ class LocalFacility:
         # a dispatch-time concern.
         from globus_compute_sdk import Client
 
-        status = await asyncio.to_thread(Client().get_endpoint_status, endpoint_id)
+        # the whole call off the loop: Client()'s constructor makes an HTTPS call (its version check)
+        status = await asyncio.to_thread(lambda: Client().get_endpoint_status(endpoint_id))
         return status.get("status") == "online"
