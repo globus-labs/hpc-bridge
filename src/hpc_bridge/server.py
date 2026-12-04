@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import dataclasses
 import inspect
 import itertools
@@ -185,7 +186,7 @@ from .notices import (  # noqa: F401 - re-exported
     broken_endpoint_env,
 )
 from .profile import Profile
-from .runner import GlobusRunner
+from .runner import GlobusRunner, wait_result
 from .scheduler_ops import (  # noqa: F401 - re-exported for imports; PATCH scheduler_ops.<name>
     _augment_provisioning_notice,
     _pilot_status_cmd,
@@ -2791,12 +2792,10 @@ async def _dispatch_counted(
             # on the record while it runs (#24): a server that restarts mid-command must still see it
             warmth._note_command_sent(app, shape, rt, fut, getattr(runner, "task_client", lambda: None)(),
                                       runner.walltime)
-            res = await asyncio.to_thread(fut.result, runner.timeout)
-        except asyncio.CancelledError:
-            me = asyncio.current_task()
-            if fut is None or not fut.cancelled() or (me is not None and me.cancelling()):
-                raise  # the CLIENT cancelled the call: handled below (a cancelled future here is the SDK's)
-            # NOT this call: the SDK cancelled the task before sending it — its runner was closed under the call
+            res = await wait_result(fut, runner.timeout)
+        except concurrent.futures.CancelledError:
+            # NOT this call (the client's cancel is asyncio's, handled below): the SDK cancelled the task before
+            # sending it — its runner was closed under the call
             out = _never_sent_outcome(app)
         except TimeoutError as exc:
             if fut is None:  # the submit itself timed out: nothing was sent
@@ -3003,8 +3002,8 @@ async def _poll_task(app: AppCtx, task_id: str, wait: float = 0.0) -> ShellOutco
     # (or its endpoint is gone), and a cancellation propagates past every await here.
     if wait > 0:
         try:
-            await asyncio.to_thread(fut.result, wait)
-        except Exception:  # noqa: BLE001 - the re-resolve reads the true state (done / failed / timeout)
+            await wait_result(fut, wait)
+        except Exception:  # noqa: BLE001 - the re-resolve reads the true state (done / failed / cancelled / timeout)
             pass
         async with app.lock:
             resolved = _resolve_task(app, task_id)

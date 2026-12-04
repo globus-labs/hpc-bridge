@@ -718,7 +718,8 @@ async def test_r3_1_a_polled_cut_reaches_the_agent_as_a_cut(monkeypatch):
 
     skew = _skew(monkeypatch)
     app = _ssh_app()
-    runner = _R("fake-eid", _Res(0, "", ""), canary_result=_job_answer("112"), walltime=1780.0, timeout=120.0)
+    # a brief sync-wait: it is a real wait on the event loop (runner.wait_result), and the task stays pending through it
+    runner = _R("fake-eid", _Res(0, "", ""), canary_result=_job_answer("112"), walltime=1780.0, timeout=0.05)
     app.runner_factory = lambda eid, user_endpoint_config=None, **_kw: runner
     assert (await _ensure_endpoint_up(app, confirm_spend=True)).status == "up"
     out = await _run_shell(app, "python train.py", agent_call=True)

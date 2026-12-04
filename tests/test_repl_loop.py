@@ -13,6 +13,8 @@ Each test is one of the review's hermetic probes (`_live/code-review-2026-12/sli
 - #18 (slice 2 C1): two commands sent at once on one session both ran, and raced on its cwd and env.
 - The shell function registered once (slice 5 R1, E2; slice 2): a new ShellFunction per task made a synchronous
   registration of the whole script on every submit, and left one function per command in the user's account.
+- asyncio.wrap_future (slice 2 C5): each wait on an SDK future held a thread that a client's cancel never freed, and a
+  future the SDK cancelled mid-poll made poll_task raise CancelledError.
 """
 from __future__ import annotations
 
@@ -373,3 +375,65 @@ async def test_the_shell_function_is_registered_once_and_each_script_goes_as_its
         assert fn.cmd == "{script}" and fn.cmd.format(script=sent[0]["script"]) == sent[0]["script"]
     finally:
         ex.shutdown(wait=False, cancel_futures=True)
+
+
+# ---- waits on an SDK future hold no thread (asyncio.wrap_future) -------------------------------------------------------
+
+
+async def _a_poll_handle() -> tuple[AppCtx, str, object]:
+    """A command still running past its sync-wait: its poll handle, and the SDK future behind it (a real one)."""
+    from hpc_bridge.server import _run_shell
+
+    app, runners = _slow_app(timeout=0.05)
+    out = await _run_shell(app, "sleep 999", "default", agent_call=True)
+    assert out.phase == "running" and out.task_id, out
+    return app, out.task_id, runners[0].futures[0]
+
+
+async def test_cancelled_polls_hold_no_thread_the_rest_of_the_server_needs():
+    """slice 2 C5, probe p3: each poll_task(wait=W) waited in a default-executor thread, which a client's cancel never
+    freed; that pool is min(32, cpus+4) threads, so enough cancelled polls stalled every other to_thread (the sync-wait,
+    the login check, lookups) for W seconds — 4.7 s in the probe."""
+    import os
+
+    from hpc_bridge.server import _poll_task
+
+    app, tid, _fut = await _a_poll_handle()
+    polls = [asyncio.create_task(_poll_task(app, tid, wait=5.0)) for _ in range(min(32, (os.cpu_count() or 1) + 4))]
+    await asyncio.sleep(0.2)
+    for p in polls:
+        p.cancel()   # the client gives up on each
+    await asyncio.gather(*polls, return_exceptions=True)
+    started = time.monotonic()
+    await asyncio.to_thread(lambda: None)   # any later off-loop step
+    assert time.monotonic() - started < 2.0
+
+
+async def test_a_future_the_sdk_cancels_mid_poll_is_answered_not_raised():
+    """slice 2 C5, probe p5: the runner closed under a poll (Executor.shutdown(cancel_futures=True)) cancels the SDK
+    future; fut.result in a thread came back as asyncio.CancelledError, which `except Exception` misses, so poll_task
+    died as if the client had cancelled it."""
+    from hpc_bridge.server import _poll_task
+
+    app, tid, fut = await _a_poll_handle()
+    poll = asyncio.create_task(_poll_task(app, tid, wait=5.0))
+    await asyncio.sleep(0.1)
+    fut.cancel()
+    out = await asyncio.wait_for(poll, 3)
+    assert out.phase == "failed" and "cancelled" in (out.notice or ""), out
+
+
+async def test_a_clock_a_test_freezes_by_hand_never_freezes_the_event_loops(monkeypatch):
+    """The sync-wait is now an asyncio timer (runner.wait_result). Tests that freeze time.monotonic by hand (a `clock`
+    fixture) froze the event loop's clock with it — asyncio's BaseEventLoop.time reads the same function — so that
+    timer never fired, and the full suite hung in test_mep_stop_names_block's reconnect test (a run_shell whose task
+    outlives its sync-wait). The thread-based wait never asked the loop's clock. The loop keeps the real one
+    (conftest). Checked first, so a frozen loop clock fails here at once instead of hanging."""
+    from hpc_bridge.server import _run_shell
+
+    frozen = 100000.0
+    monkeypatch.setattr(time, "monotonic", lambda: frozen)
+    assert asyncio.get_running_loop().time() != frozen
+    app, _runners = _slow_app(timeout=0.05)
+    out = await asyncio.wait_for(_run_shell(app, "sleep 999", "default", agent_call=True), 10)
+    assert out.phase == "running" and out.task_id, out

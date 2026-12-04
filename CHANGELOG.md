@@ -72,6 +72,12 @@ installed plugin only when that version changes); git tags mark releases.
   left in the user's Globus Compute account per command, and a transient failure there shut the runner's Executor
   down. Each runner now registers one shell function (one per time limit: its commands' and its canary's) and sends
   each script as that function's argument, which also ends the brace escaping the old way needed.
+- **Waiting on a command holds no thread** (code review 2026-12, slice 2 C5). `run_shell`'s sync-wait, `poll_task`'s
+  `wait`, the canary and connect's probe each waited on the SDK's future in a worker thread, which a client's cancel
+  never freed: about 20 cancelled `poll_task(wait=…)` calls stalled every other step of the server that runs off the
+  event loop until their waits ran out. They now wait on the event loop (`asyncio.wrap_future`). A task the SDK
+  cancelled while `poll_task` waited on it (its runner closed under it) now reads as `failed`, "cancelled", instead of
+  the call dying as if the client had cancelled it.
 <!-- /PR E -->
 - **SSH works for a user whose login shell is tcsh or csh** (code review 2026-12, #10). sshd runs every remote command
   with the user's login shell, and tcsh and csh refuse a newline inside single quotes and expand `!` even there. For such
@@ -169,6 +175,12 @@ installed plugin only when that version changes); git tags mark releases.
   decided to kill ignores the wrapper's TERM until it is done (vault `Modules/batch.md`).
 
 ### Testing
+<!-- PR E -->
+- **A test's hand-moved clock no longer freezes the event loop.** Tests that replace `time.monotonic` with a fake
+  clock froze asyncio's own clock with it (`BaseEventLoop.time` reads the same function), so once the sync-wait became
+  an asyncio timer, a test whose task outlived it hung forever. An autouse fixture keeps the event loop on the real
+  clock; hpc-bridge's own reads still see the test's.
+<!-- /PR E -->
 - **Six timing-sensitive tests no longer depend on the machine's speed** (load-flaky on CI's py3.14 jobs, 2026-11-11).
   - Three teardown tests (`test_server.py`, `test_plugin_review_fixes.py`): a call that must see the ops finish
     waits for them, the 60 s default only a ceiling. A 0.05 s wait lost to the record's write on its thread.

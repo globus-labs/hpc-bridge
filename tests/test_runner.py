@@ -1,14 +1,16 @@
+import concurrent.futures
+
 import pytest
 
 from hpc_bridge.runner import GlobusRunner
 
 
-class FakeFuture:
-    def __init__(self, result):
-        self._r = result
+class FakeFuture(concurrent.futures.Future):
+    """A task's future (the SDK's is a concurrent.futures.Future), already answered."""
 
-    def result(self, timeout=None):
-        return self._r
+    def __init__(self, result):
+        super().__init__()
+        self.set_result(result)
 
 
 class FakeExecutor:
@@ -102,42 +104,20 @@ class _ShellRes:
         self.stderr = ""
 
 
-class _CanaryFuture:
-    """A resolved future (result or exception) — or, with pending=True, one still queued: result() times out
-    until resolve()/fail() is called."""
+class _CanaryFuture(concurrent.futures.Future):
+    """A canary's future (the SDK's is a concurrent.futures.Future): resolved at once (result or exception) — or, with
+    pending=True, one still queued until resolve() is called."""
 
     def __init__(self, result=None, exc=None, *, pending=False):
-        self._r = result
-        self._exc = exc
-        self._pending = pending
-        self._callbacks = []
-
-    def done(self):
-        return not self._pending
-
-    def cancelled(self):
-        return False
-
-    def exception(self, timeout=None):
-        return None if self._pending else self._exc
-
-    def add_done_callback(self, fn):
-        if self._pending:
-            self._callbacks.append(fn)
-        else:
-            fn(self)
+        super().__init__()
+        if not pending:
+            self.resolve(result, exc)
 
     def resolve(self, result=None, exc=None):
-        self._r, self._exc, self._pending = result, exc, False
-        for fn in self._callbacks:
-            fn(self)
-
-    def result(self, timeout=None):
-        if self._pending:
-            raise TimeoutError()
-        if self._exc is not None:
-            raise self._exc
-        return self._r
+        if exc is not None:
+            self.set_exception(exc)
+        else:
+            self.set_result(result)
 
 
 class _CanaryExecutor:
@@ -327,13 +307,16 @@ async def test_a_cancelled_canary_is_replaced():
     assert (await r.canary(timeout=0.1)).ok and len(ex.submitted) == 2
 
 
-async def test_warmth_is_dated_from_when_the_worker_answered():
+async def test_warmth_is_dated_from_when_the_worker_answered(monkeypatch):
     # an answer that arrived while nobody was waiting is up to _CANARY_FRESH_S old: the 45 s TTL, the idle clock
     # and the reap estimate must measure from it, not from when it was read (review)
     pytest.importorskip("globus_compute_sdk")
     import time
 
+    from hpc_bridge import warmth
     from hpc_bridge.profile import Profile
+
+    monkeypatch.setattr(warmth, "canary_timeout_s", lambda: 0.1)   # the still-queued check's wait, in brief
     from hpc_bridge.server import AppCtx, _ensure_endpoint_up, _shape_runtime
     from tests.fakes import FakeFacility
 

@@ -311,6 +311,20 @@ def block_error(text: str | None) -> str | None:
     return " ".join(rest.split()) or None
 
 
+async def wait_result(fut: Any, timeout: float) -> Any:
+    """`fut`'s result — the SDK's future, a concurrent.futures.Future it resolves from its own thread — waited for up to
+    `timeout` seconds on the event loop (`asyncio.wrap_future`): no thread is held while it waits. A wait in a thread
+    (`to_thread(fut.result, …)`) kept that thread busy for its whole timeout after its caller was cancelled, and enough
+    of them starved every other `to_thread` in the server (code review 2026-12). Never cancels `fut`: a task still
+    running past the wait runs on (a poll handle). Raises what `fut.result()` raises: TimeoutError while it is still
+    pending, concurrent.futures.CancelledError when the SDK cancelled it, the task's own failure."""
+    if not fut.done():
+        waiter = asyncio.wrap_future(fut)
+        # its outcome is read whenever it lands, so one that comes after this wait gave up is never logged as unread
+        waiter.add_done_callback(lambda w: w.cancelled() or w.exception())
+        await asyncio.wait([waiter], timeout=timeout)   # unlike wait_for, it never cancels what it waits on
+    return fut.result(timeout=0)
+
 
 def _answered(fut) -> bool:
     """A canary future a worker answered: done with a result (a failure or a cancel may be the client's alone)."""
@@ -503,9 +517,7 @@ class GlobusRunner:
         return ex.submit_to_registered_function(fid, args=args)
 
     async def run(self, command: str):
-        fut = self.submit(command)
-        # .result() blocks on the AMQP round-trip; run it off the event loop.
-        return await asyncio.to_thread(fut.result, self.timeout)
+        return await wait_result(self.submit(command), self.timeout)
 
     async def canary(self, timeout: float = 8.0) -> CanaryResult:
         """Confirm a WORKER answers a trivial task within `timeout`.
@@ -555,7 +567,7 @@ class GlobusRunner:
 
             fut.add_done_callback(_stamp)
         try:
-            res = await asyncio.to_thread(fut.result, timeout)
+            res = await wait_result(fut, timeout)
         except TimeoutError:
             task_exc = fut.exception() if fut.done() and not fut.cancelled() else None
             if isinstance(task_exc, TimeoutError):
@@ -565,9 +577,7 @@ class GlobusRunner:
                     self._canary_fut = None
                 return _failed_canary(task_exc)
             return CanaryResult(ok=False, error="timeout")  # still queued: the NEXT probe waits on the same task
-        except (CancelledError, asyncio.CancelledError):  # asyncio.to_thread raises asyncio's for a cancelled Future
-            if not fut.cancelled():
-                raise  # this coroutine was cancelled, not the task
+        except CancelledError:  # the TASK was cancelled (a close); this coroutine's own cancel is asyncio's: it goes on
             if self._canary_fut is fut:
                 self._canary_fut = None
             return CanaryResult(ok=False, error="canary task was cancelled")

@@ -1,9 +1,12 @@
 """Shared test fixtures."""
+import asyncio.base_events
 import atexit
 import os
 import shutil
 import sys
 import tempfile
+import time
+import types
 from pathlib import Path
 
 import pytest
@@ -155,3 +158,17 @@ def _a_known_machine_identity(monkeypatch):
     from hpc_bridge import earlier
 
     monkeypatch.setattr(earlier, "_MACHINE", "this-test-machine", raising=False)
+
+
+_REAL_MONOTONIC = time.monotonic   # read at import, before any test replaces it
+
+
+@pytest.fixture(autouse=True)
+def _the_event_loop_keeps_real_time(monkeypatch):
+    """A test may freeze or move `time.monotonic` by hand: a fake clock for hpc-bridge's own timing. asyncio's event loop
+    reads its clock through the same function (`BaseEventLoop.time`), so a frozen clock froze every asyncio timer too,
+    and a wait the server makes on the loop — a sync-wait (`runner.wait_result`: asyncio.wait with a timeout), an
+    asyncio.sleep — never ended (the full suite hung on one, code review 2026-12 PR E). The loop keeps the real clock;
+    hpc-bridge's own reads still see the test's."""
+    monkeypatch.setattr(asyncio.base_events, "time",
+                        types.SimpleNamespace(monotonic=_REAL_MONOTONIC, get_clock_info=time.get_clock_info))
