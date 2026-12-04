@@ -128,7 +128,8 @@ RESULT_MARK = "HPCB_RESULT"
 CANCEL_MARKER = "CANCELLED"
 # The wrapper's own exit codes — ONE table. `why` in the result is the primary signal; a code is chosen out of 124–128
 # and 137 (timeout's, the shells' and the signals') except where it mirrors exactly what those mean:
-#   75  NO_SPACE_RC   too little free space in the results directory, before the claim (EX_TEMPFAIL); nothing ran
+#   75  NO_SPACE_RC   too little free space in the results directory, before the claim (EX_TEMPFAIL); nothing ran —
+#                     also a TMPDIR that cannot hold the row's output pipes (`why: tmpdir`)
 #   76  NO_SLOT_RC    no free slot (CPUs / GPUs) on the node within the claim wait (batch row sizing); nothing ran
 #   77  LOCK_DIR_RC   the node's slot lock directory is not this user's own (`why: lock_dir`, EX_NOPERM); nothing ran
 #   86  (session_shell.WRONG_BLOCK_EXIT) the wrong-block guard: another block than the confirmed one; nothing ran
@@ -605,10 +606,19 @@ __hb_host=$(hostname 2>/dev/null)
 __hb_out() {
   printf '@@MARK@@ {"index": @@I@@, "attempt": @@N@@, "job": "%s", "host": "%s", "workers": "%s"' \
     "$__hb_j" "$__hb_host" "${PARSL_WORKER_COUNT:-}" >&3
-  printf ', "remaining_s": %s, "ended": %s%s}\n' "${__hb_rem:-null}" "$(date +%s)" "$1" >&3
+  printf ', "remaining_s": %s, "ended": %s%s}\n' "${__hb_rem:-null}" "${__hb_now:-$(date +%s)}" "$1" >&3
 }
+# `ended`: when `remaining_s` was read (REMAINING_SH's own `__hb_now`), never when the result is written — a row that
+# waited for a slot in between would overstate the block's end by that wait
 __hb_fail() {
   __hb_out ', "rc": 1, "error_b64": "'"$(printf %s "$1" | base64 | tr -d '\n')"'"'
+  exit 0
+}
+# the node's TMPDIR cannot hold the row's pipes: it ran nothing — back to the backlog, the batch paused naming why
+__hb_nopipe() {
+  echo @@NRC@@ > "$__hb_a/rc"
+  __hb_x=$(printf '%s; nothing ran' "$1" | base64 | tr -d '\n')
+  __hb_out ', "rc": @@NRC@@, "why": "tmpdir", "ran": false, "error_b64": "'"$__hb_x"'"'
   exit 0
 }
 __hb_e=$(mkdir -p "$__hb_t" 2>&1) || __hb_fail "cannot create $__hb_t: $__hb_e"
@@ -681,7 +691,7 @@ __hb_tree() {
     __hb_n=""
     for __hb_x in $__hb_q; do
       __hb_all="$__hb_all $__hb_x"
-      __hb_z=""; read -r __hb_z < "/proc/$__hb_x/task/$__hb_x/children"; __hb_n="$__hb_n $__hb_z"
+      __hb_z=""; { read -r __hb_z < "/proc/$__hb_x/task/$__hb_x/children"; } 2>/dev/null; __hb_n="$__hb_n $__hb_z"
     done
     case "$__hb_n" in *[0-9]*) __hb_q=$__hb_n;; *) __hb_q="";; esac
   done
@@ -754,10 +764,10 @@ printf '{"index": @@I@@, "attempt": @@N@@, "job": "%s", "host": "%s", "start": %
 # the stream FIFOs live in a directory of the row's own (mktemp -d: an unguessable name, mode 700), never at a name
 # another user of the node's shared TMPDIR could plant first; each step is checked
 __hb_td=$(mktemp -d "${TMPDIR:-/tmp}/hpcb.XXXXXX" 2>&1) \
-  || __hb_fail "no private directory for the row's output pipes in ${TMPDIR:-/tmp}: $__hb_td"
+  || __hb_nopipe "no private directory for the row's output pipes in ${TMPDIR:-/tmp}: $__hb_td"
 __hb_f="$__hb_td/s"
 __hb_e=$(mkfifo "$__hb_f.o" "$__hb_f.e" "$__hb_f.t" "$__hb_f.u" "$__hb_f.p" "$__hb_f.q" 2>&1) \
-  || { rm -rf "$__hb_td"; __hb_fail "cannot make the row's output pipes in $__hb_td: $__hb_e"; }
+  || { rm -rf "$__hb_td"; __hb_nopipe "cannot make the row's output pipes in $__hb_td: $__hb_e"; }
 tail -c @@TAIL@@ < "$__hb_f.t" > "$__hb_a/.stdout.tail" 3>&- 4>&- &
 __hb_p1=$!
 { head -c @@CAP@@ > "$__hb_a/stdout"; wc -c | tr -d ' ' > "$__hb_a/.stdout.dropped"; } \
@@ -3391,7 +3401,7 @@ def _settle_result(app: AppCtx, run: _Run, index: int, attempt: int, res: Any, g
     if rep.slot_busy:
         _slot_busy(app, run, index, attempt)
         return
-    if rep.why == "lock_dir" and rep.ran is not True:
+    if rep.why in ("lock_dir", "tmpdir") and rep.ran is not True:
         _lock_dir_refused(app, run, index, attempt, rep)
         return
     run.busy_streak = 0
@@ -3510,15 +3520,18 @@ def _lock_dir_refused(app: AppCtx, run: _Run, index: int, attempt: int, rep: Tas
     """The row's node refused its slot lock directory (`why: lock_dir`: it could not be made — a full or read-only
     /tmp — or it is not this user's private one): it ran nothing, so it goes back to the backlog, never failed; and the
     batch pauses naming the directory and the cause, as a busy slot's pause does — every row sent to that node would be
-    refused the same way until someone fixes it (review R2-C)."""
+    refused the same way until someone fixes it (review R2-C). The same for a node whose TMPDIR cannot hold the row's
+    output pipes (`why: tmpdir`: a `mktemp -d` or `mkfifo` that failed — review round 2)."""
     led = ledger_of(app)
     bid = run.batch_id
+    what = "its output pipes in the node's TMPDIR" if rep.why == "tmpdir" else "its node's slot lock directory"
     led.settle(bid, index, attempt, "backlog", only_from=list(HOLDING),
-               evidence=f"refused by its node's slot lock directory, it ran nothing: {rep.error or 'no reason given'}")
-    _event(bid, "batch.settle", index, attempt, "lock_dir")
+               evidence=f"refused by {what}, it ran nothing: {rep.error or 'no reason given'}")
+    _event(bid, "batch.settle", index, attempt, rep.why or "lock_dir")
     on = f" on {rep.host}" if rep.host else ""
     job = f" (job {rep.job or run.block_job})" if (rep.job or run.block_job) else ""
-    pause(app, bid, f"a row could not claim its slot{on}{job}: {rep.error or 'its slot lock directory is unusable'}. "
+    act = "make its output pipes" if rep.why == "tmpdir" else "claim its slot"
+    pause(app, bid, f"a row could not {act}{on}{job}: {rep.error or 'its slot lock directory is unusable'}. "
                     "Look at it there (run_shell: ls -ld it; df -h the node's TMPDIR), fix it, then resume with "
                     f"run_batch(batch_id='{bid}', confirm_spend=True)")
 

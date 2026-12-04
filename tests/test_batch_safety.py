@@ -195,10 +195,12 @@ def test_c3_a_planted_path_in_the_shared_tmpdir_swallows_no_output(tmp_path):
 
 @pytest.mark.skipif(_BASH is None, reason="needs bash")
 def test_c3_an_unusable_tmpdir_fails_the_row_naming_why(tmp_path):
-    """Probe A: TMPDIR is unusable (a per-job TMPDIR the prolog did not make). The row fails with its cause, never a
-    bare rc 1 with nothing said."""
+    """Probe A: TMPDIR is unusable (a per-job TMPDIR the prolog did not make). The row says so, never a bare rc 1 with
+    nothing said — and that it ran nothing (round 2: `ran: false`, `why: tmpdir`, the row back to the backlog)."""
+    from hpc_bridge import batch
+
     rep, _script = _run_row(tmp_path, "echo hi", tmp_path / "no-such-dir")
-    assert rep is not None and rep.rc == 1 and rep.ran is not True, rep
+    assert rep is not None and rep.ran is False and rep.why == "tmpdir" and rep.rc == batch.NO_SPACE_RC, rep
     assert rep.error and "no-such-dir" in rep.error and "pipes" in rep.error, rep.error
 
 
@@ -211,9 +213,74 @@ def test_c3_a_failed_mkfifo_fails_the_row_with_its_own_words(tmp_path):
     node_tmp = tmp_path / "nodetmp"
     node_tmp.mkdir()
     rep, _script = _run_row(tmp_path, "echo hi", node_tmp, path=f"{bindir}:{os.environ['PATH']}")
-    assert rep is not None and rep.rc == 1, rep
+    assert rep is not None and rep.ran is False and rep.why == "tmpdir", rep
     assert rep.error and "simulated: Operation not permitted" in rep.error and "pipes" in rep.error, rep.error
     assert not [x.name for x in node_tmp.iterdir() if x.name.startswith("hpcb.")]   # its private dir went with it
+
+
+async def test_r2_a_row_whose_pipes_could_not_be_made_goes_back_and_the_batch_pauses_naming_why():
+    """Round 2: the row whose TMPDIR could not hold its pipes ran nothing, yet it was settled `failed` and the batch went
+    on, sending row after row to the same broken node. As a lock-dir refusal does: back to the backlog, the batch
+    paused, the cause named."""
+    import base64
+    import re
+
+    from hpc_bridge import batch
+    from tests.test_batch_sizing_r2 import _app_with, _measure, _run
+    from tests.test_server import _Res
+
+    app, _rt, runner = _app_with(_measure(cpus=4, workers=5, mem_limit_mb=4000, idle_mb=500))
+    out = await _run(app, n=12, cores=1, memory_gb=0.5)
+    bid = out.batch_id
+    err = "no private directory for the row's output pipes in /scratch/job101: No such file or directory; nothing ran"
+    for _ in range(3):
+        for cmd, f in list(zip(runner.commands, runner.futures, strict=True)):
+            if not f.done():
+                idx = int(re.search(r"HPCB_ROW_INDEX=(\d+)", cmd).group(1))
+                att = int(re.search(r"HPCB_ATTEMPT=(\d+)", cmd).group(1))
+                rep = {"index": idx, "attempt": att, "job": "101", "host": "c1", "workers": "5", "remaining_s": 800,
+                       "rc": batch.NO_SPACE_RC, "why": "tmpdir", "ran": False,
+                       "error_b64": base64.b64encode(err.encode()).decode()}
+                f.finish(_Res(0, "HPCB_RESULT " + json.dumps(rep) + "\n", ""))
+        await batch.tick(app, bid)
+    c = app.ledger.counts(bid)
+    assert not c.get("failed"), c
+    b = app.ledger.batch(bid)
+    assert b["state"] == "needs_confirmation" and "/scratch/job101" in (b["pause_reason"] or ""), b
+    assert "output pipes" in b["pause_reason"], b["pause_reason"]
+
+
+@pytest.mark.skipif(_BASH is None, reason="needs bash")
+def test_r2_a_quiet_failing_row_on_a_node_with_no_ps_carries_no_proc_noise(tmp_path):
+    """Probe p_wrapper.py (1): with no `ps`, the row's tree is read from /proc, and a process gone by then made the
+    shell print "…/task/<pid>/children: No such file or directory" — which E6 then quoted as the row's reason."""
+    node_tmp = tmp_path / "nodetmp"
+    node_tmp.mkdir()
+    rep, _script = _run_row(tmp_path, "grep -q zzz /dev/null", node_tmp, prefix="ps() { return 127; }\n")
+    assert rep is not None and rep.rc == 1, rep
+    assert "children" not in (rep.error or "") and "/proc/" not in (rep.error or ""), rep.error
+
+
+@pytest.mark.skipif(_BASH is None, reason="needs bash")
+def test_r2_a_slot_busy_results_end_is_counted_from_when_its_time_left_was_read(tmp_path):
+    """Probe p_wrapper.py (2), #17's other half: a row that gave way to a busy slot read the block's time left before
+    the claim wait, but `ended` was the moment it wrote its result — after the wait — so `ended + remaining_s`
+    overstated the block's end by the claim wait (CLAIM_WAIT_S, 60 s: twice MARGIN_S)."""
+    from hpc_bridge import batch
+
+    node_tmp = tmp_path / "nodetmp"
+    node_tmp.mkdir()
+    end = int(time.time()) + 600
+    env = {**_node_env(tmp_path, node_tmp), "SLURM_JOB_END_TIME": str(end)}
+    lockdir = node_tmp / f"hpcb-slots-{os.getuid()}-101tk"
+    pre = f"mkdir -p -m 700 {lockdir}/cpu-0.d; echo $$ > {lockdir}/cpu-0.d/pid\nflock() {{ return 1; }}\n"
+    slot = batch.Slot(cores=1, cpu_ids=(0,), claim_wait_s=2, token="tk")
+    script = batch.task_script("true", results_dir=str(tmp_path / "rd"), index=0, attempt=1, task_walltime_s=30,
+                               slot=slot)
+    p = subprocess.run([_BASH, "-c", pre + script], capture_output=True, text=True, timeout=60, env=env)
+    rep = batch.parse_result(p.stdout)
+    assert rep is not None and rep.slot_busy and rep.remaining_s is not None and rep.ended is not None, p.stdout
+    assert rep.ended + rep.remaining_s <= end, (rep.ended + rep.remaining_s - end, rep)
 
 
 @pytest.mark.skipif(_BASH is None, reason="needs bash")
@@ -451,3 +518,23 @@ def test_c5_a_built_env_uses_a_uv_managed_python_only(tmp_path):
     venv = next(c["argv"] for c in _uv(tmp_path) if c["argv"][:1] == ["venv"])
     assert venv[venv.index("--python") + 1] == PY
     assert "--python-preference" in venv and venv[venv.index("--python-preference") + 1] == "only-managed", venv
+
+
+@pytest.mark.skipif(_BASH is None, reason="needs bash")
+@pytest.mark.parametrize("var", ["UV_MANAGED_PYTHON", "UV_NO_MANAGED_PYTHON"])
+def test_r2_a_login_node_that_sets_uvs_managed_python_variable_still_builds(tmp_path, var):
+    """Round 2: uv refuses `--python-preference` beside UV_MANAGED_PYTHON or UV_NO_MANAGED_PYTHON, so a login node that
+    sets either refused every env build. The venv step runs without them."""
+    from tests.test_block_envs import _built
+
+    wrap = tmp_path / "uvwrap"
+    wrap.mkdir()
+    (wrap / "uv").write_text(
+        "#!/bin/sh\n"
+        'if [ -n "${UV_MANAGED_PYTHON+x}${UV_NO_MANAGED_PYTHON+x}" ]; then for a in "$@"; do\n'
+        '  [ "$a" = --python-preference ] && { echo "error: --python-preference conflicts with the environment" >&2;'
+        " exit 2; }\ndone; fi\n"
+        f'exec {tmp_path / "uvbin" / "uv"} "$@"\n')
+    (wrap / "uv").chmod(0o755)
+    _spec, _key, _root, b, p = _built(tmp_path, PATH=f"{wrap}:{tmp_path / 'uvbin'}:{os.environ['PATH']}", **{var: "1"})
+    assert p.returncode == 0 and b is not None and b.ok, (p.stdout, p.stderr)
