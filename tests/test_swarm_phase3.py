@@ -662,7 +662,7 @@ def test_its_start_records_its_id_and_status_shows_whats_running(tmp_path):
     n = _node(tmp_path)
     n.announce()                                                              # how hpc-bridge learns its id
     rec = json.loads((tmp_path / "job" / "counterparts" / "node1.json").read_text())
-    assert rec == {"node": 1, "host": "h1", "counterpart": n.id, "lead": False}, rec
+    assert rec == {"node": 1, "host": "h1", "counterpart": n.id, "lead": False, "began": n.began}, rec
     t = _run(n, "sim", "sleep 300")
     st = n.act("status", {})
     assert st["running"] >= 1 and t in st["sessions"]["sim"]["running"], st   # D20: a running command is activity
