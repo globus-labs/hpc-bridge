@@ -1267,26 +1267,20 @@ async def open_campaign(app: AppCtx, *, pool: Any = None, envelope: Any = None, 
 
 async def _offer_again(app: AppCtx, e: dict[str, Any], spec: PoolSpec, req: EnvelopeRequest, *,
                        confirm_spend: bool, agent_id: str = "") -> CampaignResult:
-    """An envelope another session approved (its server is gone): offered again, naming what remains; the yes makes it
-    this session's, and the campaign opens in it."""
-    led = _led(app)
+    """An envelope another session approved (its server is gone): offered again (`jobs.offer_again`); the yes makes it
+    this session's (`jobs.take_offer`), and the campaign opens in it."""
     try:
         plan = _plan(app, spec, float(e["deadline"]), e.get("site_backstop"))
     except PoolRefusal as exc:
         return _plan_refused(exc)
-    info = jobs.envelope_info(app, e)
     if not confirm_spend:
+        e, info, words = await jobs.offer_again(app, e, need=plan.terms.worst_case, basis=plan.terms.basis,
+                                                what="campaign", call="open_campaign", nothing="Nothing was opened.")
         return CampaignResult(phase="needs_confirmation", reason="envelope_new_session", terms=plan.terms,
-                              envelope=info, notice=(
-                                  f"Envelope {e['id']} was approved in an earlier session (a server that is gone): "
-                                  f"this session must ask the user again. It has {jobs._gd(info.remaining)} of "
-                                  f"{_g(info.cap)} {jobs.UNIT} left; this campaign needs "
-                                  f"{jobs._gu(plan.terms.worst_case)} ({plan.terms.basis}). On the user's yes call "
-                                  "open_campaign again with confirm_spend=True. Nothing was opened."))
-    if (refused := jobs.rebind_on_yes(app, e, req.cap)) is not None:   # the operator's ceiling, as for a job
+                              envelope=info, notice=words)
+    if (refused := jobs.take_offer(app, e, req.cap, agent_id)) is not None:   # the operator's ceiling, as for a job
         return _refused(refused.reason or "envelope_ceiling", refused.notice or "")
-    jobs.add_agent(app, e, agent_id, only=True)   # the yes that rebound it: its agent's
-    return await _open_in(app, led.envelope(e["id"]) or e, plan)
+    return await _open_in(app, _led(app).envelope(e["id"]) or e, plan)
 
 
 async def _open_in(app: AppCtx, e: dict[str, Any], plan: _Plan, *, local: str | None = None,
@@ -1420,8 +1414,7 @@ async def _resume(app: AppCtx, cid: str, *, confirm_spend: bool, agent_id: str =
                                       "unchanged (the same pool and config)."))
     e = led.envelope(camp.get("envelope_id") or "")
     if e is not None and e.get("approved_by") != app.session_token:
-        led.rebind_envelope(e["id"], session=app.session_token, owner=batch.owner_of(app))
-        jobs.add_agent(app, e, agent_id, only=True)   # the yes that rebound it: its agent's
+        jobs.take_offer(app, e, None, agent_id)       # rebound at its own cap: the ceiling is not asked again
     elif e is not None:
         jobs.add_agent(app, e, agent_id)              # this agent's own yes to the envelope it resumes under
     own = batch.owner_of(app)

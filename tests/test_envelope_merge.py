@@ -212,6 +212,9 @@ async def test_campaign_a_dead_sessions_envelope_is_offered_again_and_the_yes_re
     assert asked.phase == "needs_confirmation" and asked.reason == "envelope_new_session", asked
     assert "approved in an earlier session" in (asked.notice or ""), asked.notice
     assert "billing units left" in (asked.notice or ""), asked.notice
+    # merge item 3 (one offer again): BEFORE, the campaign's offer read the ledger's last view and always said
+    # "billing units"; AFTER it reads the meter first and says the envelope's own unit and what still bills, as a job's
+    assert "what still bills" in (asked.notice or "") and "spent" in (asked.notice or ""), asked.notice
     yes = await _camp(w2.app, envelope={"deadline_hours": 24}, confirm_spend=True)
     assert yes.phase == "open" and yes.envelope.envelope_id == eid, yes
     assert w2.app.ledger.envelope(eid)["approved_by"] == w2.app.session_token

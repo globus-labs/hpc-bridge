@@ -1405,29 +1405,43 @@ def rebind_on_yes(app: AppCtx, e: dict[str, Any], cap: float | None) -> JobStatu
     return None
 
 
-async def _offer_again(app: AppCtx, e: dict[str, Any], spec: Spec, req: EnvelopeRequest, *, confirm_spend: bool,
-                       exclude: list[str] | None, agent_id: str = "") -> JobStatus:
-    """Rule 3: an envelope another session approved (its server is gone) is offered again, naming what remains; the
-    user's yes makes it this session's."""
-    led = _ledger(app)
+async def offer_again(app: AppCtx, e: dict[str, Any], *, need: float, basis: str, what: str, call: str,
+                      nothing: str) -> tuple[dict[str, Any], EnvelopeInfo, str]:
+    """Rule 3, for jobs and campaigns alike: an envelope another session approved (its server is gone) is offered
+    again, naming what remains as the meter reads it now. (the envelope, its info, the words of the question)."""
     await tick(app, envelope_ids=[e["id"]])
-    e = led.envelope(e["id"]) or e
+    e = _ledger(app).envelope(e["id"]) or e
     info = envelope_info(app, e)
-    terms = terms_of(app, spec, float(e["deadline"]), e.get("site_backstop"))
-    if not confirm_spend:
-        return JobStatus(phase="needs_confirmation", reason="envelope_new_session", terms=terms, envelope=info,
-                         notice=(f"Envelope {e['id']} was approved in an earlier session (a server that is gone): this "
-                                 f"session must ask the user again before it admits anything. It has "
-                                 f"{_gd(info.remaining)} of {_g(info.cap)} {info.unit} left (spent {_g(info.spent)}, "
-                                 f"committed {_g(info.committed)}), deadline {info.deadline}; what still bills: "
-                                 f"{_bills_note(info)}. This job needs {_gu(spec.worst_case)} ({spec.basis}). On the "
-                                 "user's yes call submit_job again with confirm_spend=True. Nothing was submitted."))
-    if (refused := rebind_on_yes(app, e, req.cap)) is not None:
+    return e, info, (f"Envelope {e['id']} was approved in an earlier session (a server that is gone): this session "
+                     f"must ask the user again before it admits anything. It has {_gd(info.remaining)} of "
+                     f"{_g(info.cap)} {info.unit} left (spent {_g(info.spent)}, committed {_g(info.committed)}), "
+                     f"deadline {info.deadline}; what still bills: {_bills_note(info)}. This {what} needs "
+                     f"{_gu(need)} ({basis}). On the user's yes call {call} again with confirm_spend=True. {nothing}")
+
+
+def take_offer(app: AppCtx, e: dict[str, Any], cap: float | None, agent_id: str,
+               exclude: list[str] | None = None) -> JobStatus | None:
+    """The user's yes to an envelope offered again: rebound to this session (`rebind_on_yes`: at the yes's cap, held
+    to the ceiling), the jobs they say are not theirs to count excluded, and this agent's yes recorded as the one that
+    rebound it. The refusal, or None."""
+    if (refused := rebind_on_yes(app, e, cap)) is not None:
         return refused
     if exclude:
-        led.exclude_jobs(e["id"], exclude)
-    add_agent(app, e, agent_id, only=True)   # the yes that rebound it to this session: its agent's
-    return await _admit(app, led.envelope(e["id"]) or e, spec, confirm_spend=True)
+        _ledger(app).exclude_jobs(e["id"], exclude)
+    add_agent(app, e, agent_id, only=True)
+    return None
+
+
+async def _offer_again(app: AppCtx, e: dict[str, Any], spec: Spec, req: EnvelopeRequest, *, confirm_spend: bool,
+                       exclude: list[str] | None, agent_id: str = "") -> JobStatus:
+    if not confirm_spend:
+        e, info, words = await offer_again(app, e, need=spec.worst_case, basis=spec.basis, what="job",
+                                           call="submit_job", nothing="Nothing was submitted.")
+        return JobStatus(phase="needs_confirmation", reason="envelope_new_session", envelope=info, notice=words,
+                         terms=terms_of(app, spec, float(e["deadline"]), e.get("site_backstop")))
+    if (refused := take_offer(app, e, req.cap, agent_id, exclude)) is not None:
+        return refused
+    return await _admit(app, _ledger(app).envelope(e["id"]) or e, spec, confirm_spend=True)
 
 
 async def _admit(app: AppCtx, e: dict[str, Any], spec: Spec, *, confirm_spend: bool) -> JobStatus:
