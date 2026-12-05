@@ -5,6 +5,8 @@ installed plugin only when that version changes); git tags mark releases.
 
 ## Unreleased
 
+## 0.1.29 — 2026-12-05 — starting reach work is opt-in (`HPC_BRIDGE_REACH=1`; 14 tools by default); swarms bound to their facility at sign-in, one meter and a durable "started" message (live on Aurora)
+
 ### Fixed
 - **Swarms: the 2026-12 code review's slice 7** (vault `Planned/Agent swarms.md`, `Modules/swarm_nodes.md`).
   - No ledger means no swarm. On a state dir the ledger cannot live on (a network filesystem), a single agent's
