@@ -76,6 +76,8 @@ class Node:
         self.clock = clock
         self.grace_s = float(grace_s)
         self.last_heard = clock()
+        self.began = self.last_heard   # when it came up, seconds into its job: the start hpc-bridge bills from until
+        #                                it reads the scheduler's own (`started`)
         self.stopped = False
         self.winding: tuple[str, float] | None = None   # (why, when the TERM went out)
         self.started_late = self.last_heard >= self.deadline   # it came up past the swarm's deadline
@@ -96,7 +98,7 @@ class Node:
         """Its one message to the swarm's mailbox: who it is, so hpc-bridge renews its lease with no login shape. In
         the shape of an earlier build's `started` event, so an earlier server's collector reads it too."""
         return {"kind": "started", "swarm": self.swarm_id, "job": self.job_id, "node": self.node, "host": self.host,
-                "counterpart": self.id, "lead": self.lead, "seq": 1}
+                "counterpart": self.id, "lead": self.lead, "seq": 1, "began": self.began}
 
     def _record(self) -> None:
         """This counterpart's id in the job's directory (counterparts/node<i>.json): how hpc-bridge learns it."""
@@ -106,7 +108,7 @@ class Node:
             path = os.path.join(d, f"node{self.node}.json")
             with open(path + ".new", "w") as fh:
                 fh.write(json.dumps({"node": self.node, "host": self.host, "counterpart": self.id,
-                                     "lead": self.lead}) + "\n")
+                                     "lead": self.lead, "began": self.began}) + "\n")
             os.replace(path + ".new", path)
         except OSError:
             pass

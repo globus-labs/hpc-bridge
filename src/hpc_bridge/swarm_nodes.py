@@ -1744,12 +1744,8 @@ async def _tick_one(app: AppCtx, row: dict[str, Any], now: float) -> None:
             _finished(led, row, j, got)
             return
         # (its state and bill: the meter's, read from the same listing by `_read_job`)
-        if got is not None and got[1] is not None and not row.get("started_at") and got[0] in ("R", "RUNNING", "B"):
-            begun = min(float(got[1]), now)   # once it runs (never an expected start), never after now
-            led.update_swarm(sid, started_at=begun)
-            for n in led.swarm_nodes(sid):    # a renewal just now is the newer sign of life
-                led.update_swarm_node(sid, int(n["idx"]), acct_at=begun,
-                                      last_seen=max(float(n.get("last_seen") or 0.0), begun))
+        if got is not None and got[1] is not None and got[0] in ("R", "RUNNING", "B"):
+            _start_at(led, sid, min(float(got[1]), now))   # once it runs (never an expected start), never after now
             row = led.swarm(sid) or row
     accrue(led, sid, now)
     if row.get("started_at"):
@@ -1766,6 +1762,23 @@ async def _tick_one(app: AppCtx, row: dict[str, Any], now: float) -> None:
             await _drain(app, row, "its deadline passed", at=dl)
         elif now - last > COORDINATOR_LAPSE_S and not _active(led, row, now):
             await _drain(app, row, "its coordinator has been gone (no call) and no worker is active (D14)")
+
+
+def _start_at(led: Ledger, sid: str, begun: float) -> None:
+    """The job's start: the earliest word of it — the scheduler's stime (its listing), or a confirmed counterpart's own
+    start (seconds into the job; all there is while no listing is read). A later word (a rerun's stime, which `-r n` /
+    `--no-requeue` rule out) never moves it: the bill never counts from less. Each node's account runs from the first
+    start known; time an earlier one adds counts as `starting`."""
+    was = (led.swarm(sid) or {}).get("started_at")
+    if was is not None and begun >= float(was):
+        return
+    led.update_swarm(sid, started_at=begun)
+    for n in led.swarm_nodes(sid):
+        if was is None:   # a renewal just now is the newer sign of life
+            led.update_swarm_node(sid, int(n["idx"]), acct_at=begun,
+                                  last_seen=max(float(n.get("last_seen") or 0.0), begun))
+        elif n["state"] != "ended":
+            led.update_swarm_node(sid, int(n["idx"]), starting_s=float(n.get("starting_s") or 0.0) + float(was) - begun)
 
 
 def _past_its_life(led: Ledger, row: dict[str, Any], now: float) -> bool:
@@ -1835,8 +1848,9 @@ def _kept(n: dict[str, Any]) -> list[dict[str, Any]]:
 async def _adopt(app: AppCtx, row: dict[str, Any], said: list[Any], now: float) -> None:
     """Take a counterpart id for each node with none yet — from `said` (the job's directory) or kept on its row (the
     mailbox's) — only once that counterpart answers, itself, that it is this node of this swarm (a worker's command
-    can write the job's directory, or send to the mailbox, too); that answer is its first sign of life. One that
-    answers it is not is dropped; one that does not answer stays kept, for the next look."""
+    can write the job's directory, or send to the mailbox, too); that answer is its first sign of life, and proof its
+    job started (`_start_at`: from when it came up, never after now). One that answers it is not is dropped; one
+    that does not answer stays kept, for the next look."""
     led = _led(app)
     sid = row["id"]
     open_ = {int(n["idx"]): n for n in led.swarm_nodes(sid) if not n.get("counterpart")}
@@ -1864,6 +1878,11 @@ async def _adopt(app: AppCtx, row: dict[str, Any], said: list[Any], now: float) 
         state = ("assigned" if n.get("handle") else "free") if n["state"] in ("starting", "lost") else n["state"]
         led.update_swarm_node(sid, i, counterpart=cp, host=recs[(i, cp)].get("host"), last_seen=now, state=state,
                               said=None)
+        try:
+            began = min(float(recs[(i, cp)].get("began")), now)
+        except (TypeError, ValueError):   # an earlier build's counterpart says nothing of it
+            began = now
+        _start_at(led, sid, began)
 
 
 async def _drained_nodes(app: AppCtx, row: dict[str, Any], now: float) -> None:
