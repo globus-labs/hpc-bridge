@@ -551,6 +551,10 @@ alias and orphan the manager.
   read as a reap); `stop_endpoint` is not refused during a sync-wait, and the returning dispatch recreates the shape.
 - A MEP teardown with a live task still drops the task handles (`stop_endpoint` refuses; teardown should too).
 - The Expanse seed's frozen worker Python.
+- Give a hand-submitted job with no time limit a limit at adoption (Slurm lets the user lower their own job's limit,
+  even while it runs). Today it is counted to the envelope's deadline and, under `at_deadline: drain`, nothing ends
+  it (said at adoption, never called a bound). Build only if a real facility shows the case (user's decision,
+  2026-12-05).
 
 **Product questions waiting on a decision:**
 - A side-effect-free status tool: `ensure_endpoint_up` always forces the canary, which can re-kick a billed block — a

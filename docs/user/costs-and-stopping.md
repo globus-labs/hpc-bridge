@@ -81,12 +81,24 @@ one that does not asks again, and the agent never splits or shrinks work to slip
 
 hpc-bridge reads what its jobs have used from the scheduler's accounting (`sacct` on Slurm, `qstat` on PBS), and
 counts what a running job may still use (its remaining walltime) as held. Every Slurm job carries the deadline
-(`--deadline`), so none runs past it; on PBS the deadline is the server's to enforce. The budget binds only what
-hpc-bridge starts, and a new session asks for it again, naming what is left.
+(`--deadline`), so none runs past it; on PBS the deadline is the server's to enforce. At the deadline the budget
+admits nothing more and, by default, lets what is still running finish (it *drains*); ask for it to *abort* instead
+and hpc-bridge cancels what is still running then. The budget binds only what hpc-bridge starts, and a new session
+asks for it again, naming what is left.
 
 A job you submit by hand (`sbatch`, `qsub`) bills too. While a budget is open, hpc-bridge asks first, runs your
 command as you wrote it, and adopts the jobs it started into the budget. With no budget open, the agent asks before
 it submits one, and hpc-bridge does not track it unless you ask the agent to adopt it.
+
+> **Edge case: a job of yours with no time limit.** hpc-bridge runs a hand `sbatch` or `qsub` exactly as you wrote
+> it and adds no limit to it. A job with no time limit of its own is rare: on Slurm, a job without `--time` gets its
+> partition's default limit and the partition's maximum always applies, so it takes a partition set to `UNLIMITED`
+> with no QOS cap; on PBS, a queue with no default walltime. Under a budget that drains at its deadline (the
+> default), nothing ends such a job, and it keeps billing past the deadline. hpc-bridge says so when it adopts the
+> job, keeps counting what it bills, and never calls that figure a bound. A budget set to abort at its deadline does
+> end it. To bound it yourself, give it a time limit or cancel it. On Slurm, `scontrol update JobId=<id>
+> TimeLimit=<time>`: you may lower your own job's limit, even while it runs, and only an administrator can raise
+> it. On PBS, `qalter -l walltime=<time> <id>`, where your site allows it.
 
 Jobs need a facility hpc-bridge reaches over SSH. A facility-run endpoint gives it no way to check on or cancel a
 job, so the agent refuses to submit one there: run the work as a [batch](batches-jobs-envs.md#batches) on one block
