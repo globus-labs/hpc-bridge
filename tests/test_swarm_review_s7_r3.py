@@ -18,6 +18,9 @@
 6. A swarm's mailbox on the exchange is terminated when the swarm closes — at once when its submit is refused, else by
    the loop for an hour after the close — bounded and best-effort; one left is named in the swarm's status. A submit
    undone mid-collect keeps its one mailbox for the next collect (it made another each time).
+7. (verified, no change) A swarm's job is never requeued: `-r n` / `--no-requeue` is in the request the user confirms
+   and in the job script's directives — the walltime cap on the live bill rests on it; a later stime never moves the
+   bill's start (item 2).
 """
 from __future__ import annotations
 
@@ -375,3 +378,21 @@ async def test_a_submit_moved_elsewhere_mid_collect_keeps_its_one_mailbox(tmp_pa
     again = await _as(w.app, COORD, "open_swarm", swarm_id=sid)
     assert again.phase == "open", again
     assert list(w.exchange.boxes) == [box] and Ledger.open().swarm(sid)["mailbox"] == box
+
+
+# ---- 7. never requeued: in the request the user confirms AND in the script's directives ----------------------------------
+
+async def test_the_confirmed_request_and_the_job_script_both_say_never_requeue(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    from hpc_bridge import swarm, swarm_nodes
+
+    g = _fake_globus(monkeypatch)
+    w = pbs_world(tmp_path)
+    _clocked(w, monkeypatch)
+    out = await _open(w, g, agents=2)
+    assert "-r n" in out.terms.request, out.terms.request                       # what the user confirmed
+    script = Path(swarm_job(w)["script_path"]).read_text()
+    assert "#PBS -r n" in script.splitlines(), script                           # what PBS reads
+    req = swarm._request_line("slurm", 2, "01:00:00", "debug", "lab")
+    assert "--no-requeue" in req.split() and "#SBATCH --no-requeue" in swarm_nodes._directives("slurm", req)
