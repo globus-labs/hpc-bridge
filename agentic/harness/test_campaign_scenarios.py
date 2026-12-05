@@ -589,6 +589,29 @@ def test_the_pre_pool_helper_says_its_failures_cause_last(monkeypatch, capsys):
 
 # ---- wiring -------------------------------------------------------------------------------------------------------------
 
+def test_open_campaign_calls_again_after_a_busy_answer_as_an_agent_would(monkeypatch, tmp_path):
+    # the envelope merge (review 2026-12, round 1): a campaign's yes, like a job's, answers `busy` while hpc-bridge's
+    # login channel is held or the meter is unread — the yes kept, nothing opened — and the agent makes the same call
+    # again after a pause, a bounded number of times, never a new question
+    _stub_sdk(monkeypatch, tmp_path)
+    monkeypatch.setattr(cc, "BUSY_RETRY_S", 0.01, raising=False)
+    busy = {"phase": "busy", "reason": "login_channel_busy", "notice": "call open_campaign again shortly"}
+    yes = iter([busy, busy, {"phase": "open", "campaign": _camp(), "terms": _terms()}])
+
+    def open_campaign(a):
+        return next(yes) if a.get("confirm_spend") else _ask()
+
+    async def script(ops):
+        r = await cc.open_campaign(ops, {"max_blocks": 2})
+        return r.get("phase")
+
+    server = _Server({"open_campaign": open_campaign})
+    res = _drive(script, server)
+    assert not res.final.is_error and res.final.result == "open", res.final.result
+    confirms = [c for c in res.trace.calls if c.name == "open_campaign" and c.input.get("confirm_spend")]
+    assert len(confirms) == 3
+
+
 def test_the_cells_run_on_default_and_gate_only_graders_they_have():
     caps = targets.load_profile("default")["capabilities"]
     for name in SCENARIOS:
