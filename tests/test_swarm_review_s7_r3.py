@@ -7,11 +7,18 @@
 2. (B1 × S1) A swarm heard only through the exchange (the login shape out: no listing) billed 0 while it ran. A
    confirmed counterpart proves its job started: the start is the earliest word of it — the counterpart's own start
    (it reports when it came up), until the scheduler's earlier stime is read; a later stime (a rerun) never moves it.
+3. (M2) A node refuses a scheduler submit by its command position — run_shell's own lexer, which reads command
+   substitutions, here with the bodies of the functions a command defines too — never by a submit command's name
+   anywhere in it (a regex refused `echo "$(grep -c qsub log)"`, and missed a function whose body held a `${…}`).
+   A command named by a variable (`$X a.sh`) is not seen; the refusal and the docs say what is read.
+4. (M2) The refusal says what the command runs, never that a read "would bill".
 """
 from __future__ import annotations
 
 import asyncio
 import json
+
+import pytest
 
 from tests.swarm_world import HOSTS, FakeExchange, new_server, pbs_world, swarm_job
 from tests.test_swarm_phase2 import COORD, _fake_globus
@@ -176,3 +183,79 @@ async def test_the_schedulers_earlier_start_replaces_the_counterparts_and_a_late
     w.sched.set(jid, start_time=w.clock.t)                       # a rerun's start (`-r n` rules one out): later
     await _look(w)
     assert Ledger.open().swarm(sid)["started_at"] == early       # the bill never counts from the later one
+
+
+# ---- 3, 4. (M2) a submit by its command position, never a mention -------------------------------------------------------
+
+READS = [   # a submit command's name that is no command here: these run
+    'echo "$(grep -c qsub log)"',
+    'n=$(grep -c "salloc: Granted" slurm-*.out); echo $n',
+    'ls -l $(find . -name "qsub*.log")',
+    'du -sh $(ls -d ~/logs/qsub/)',
+    'tail -n 5 $(ls -t logs/sbatch/*.out | head -1)',
+    'echo "$(module show slurm 2>&1 | grep sbatch)"',
+    'X=$(type -t qsub); echo "qsub is a $X"',
+    'f() { grep -c qsub log; }; f',
+    'report() { echo "${HOSTNAME}"; grep qsub log; }; report',
+    'awk \'function f() { print "sbatch" } BEGIN { f() }\'',
+    'echo "main() { qsub x; }" > notes.txt',
+    'grep -n "sbatch" $(ls *.py)',
+    'for f in $(ls jobs/); do echo $f; done',
+    'command -v sbatch || echo none',
+    'qsub --version; sbatch --help',
+]
+SUBMITS = [   # a submit command in command position — in a function's body, a substitution, a loop: refused
+    'run() { cd ${DIR}; qsub job.sh; }; run',
+    'go() { local d=${1:-.}; sbatch "$d/a.sh"; }; go',
+    'f() {\n  for i in {1..3}; do sbatch a.sh; done\n}; f',
+    'function g { sbatch a.sh; }; g',
+    'echo "$(qsub j.sh)"',
+    'id=`sbatch --parsable a.sh`',
+    'if qsub j.sh; then echo ok; fi',
+    'nohup nice -n 5 /opt/pbs/bin/qsub j.sh &',
+    'xargs -n 1 sbatch < list.txt',
+    '( cd x && salloc -N 1 )',
+    'env A=1 qsub j.sh',
+    'bash -lc "module load pbs; qsub j.sh"',
+]
+
+
+@pytest.mark.parametrize("cmd", READS)
+def test_a_node_command_that_only_names_a_submit_command_runs(cmd):
+    from hpc_bridge.swarm_nodes import _node_submit
+
+    assert _node_submit(cmd) is None, cmd
+
+
+@pytest.mark.parametrize("cmd", SUBMITS)
+def test_a_node_command_with_a_submit_in_command_position_is_refused(cmd):
+    from hpc_bridge.swarm_nodes import _node_submit
+
+    assert _node_submit(cmd) is not None, cmd
+
+
+def test_a_submit_named_by_a_variable_is_not_seen_and_the_docs_say_so():
+    from hpc_bridge import swarm_nodes
+
+    for cmd in ('X=$(command -v sbatch); $X a.sh', '$(which qsub) j.sh'):   # its command word is known only when it runs
+        assert swarm_nodes._node_submit(cmd) is None, cmd
+    doc = " ".join((swarm_nodes._node_submit.__doc__ or "").split())
+    assert "named by a variable" in doc and "command position" in doc, doc
+
+
+async def test_a_function_with_a_parameter_expansion_never_submits_from_the_node(tmp_path, monkeypatch):
+    from tests.test_swarm_phase2 import W1
+    from tests.test_swarm_phase3 import _assign, _on, _running
+
+    g = _fake_globus(monkeypatch)
+    w = pbs_world(tmp_path)
+    sid = (await _running(w, g, monkeypatch, agents=1)).swarm.swarm_id
+    h = (await _assign(w, sid, "w1")).handle
+    (tmp_path / "j.sh").write_text("#!/bin/bash\n#PBS -l walltime=00:10:00\ntrue\n")
+    before = len(w.sched.calls("qsub"))
+    out = await _on(w, W1, h, f'run() {{ cd ${{TMPDIR:-{tmp_path}}}; qsub {tmp_path}/j.sh; }}; run')
+    assert out.phase == "refused" and out.reason == "node_submit", out
+    assert w.sched.calls("qsub")[before:] == []
+    assert "would bill" not in (out.notice or "") and "qsub" in (out.notice or ""), out.notice
+    read = await _on(w, W1, h, 'echo "$(grep -c qsub /dev/null)"')
+    assert read.phase == "complete", read

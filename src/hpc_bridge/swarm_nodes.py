@@ -1213,22 +1213,15 @@ def _no_answer(led: Ledger, row: dict[str, Any], node: dict[str, Any], handle: s
                         notice=f"{said}{known}{then} status(\"{sid}\") shows the swarm.")
 
 
-_SUBST = re.compile(r"\$\(([^()]*)\)|`([^`]*)`")   # a command substitution's text (the innermost)
-_FUNCTION = re.compile(r"(?:\b\w+\s*\(\)|\bfunction\s+\w+(?:\s*\(\))?)\s*\{(.*?)\}", re.S)   # a shell function's body
-_SUBMIT_WORD = re.compile(r"(?<![\w.-])(?:\S*/)?(?:qsub|sbatch|salloc)(?![\w.-])")
-
-
 def _node_submit(command: str) -> str | None:
-    """The scheduler submit a node's command would make, or None: by its command word (run_shell's own lexer; an
-    `srun` step in the swarm's own job runs), or one the lexer cannot see — a submit command named inside a command
-    substitution (`$(which qsub) j.sh`), or run inside a shell function's body."""
-    if (sub := scheduler_ops._submission(command, inside_job=True)) is not None:
-        return sub.command
-    if any(_SUBMIT_WORD.search(m.group(1) or m.group(2) or "") for m in _SUBST.finditer(command)):
-        return "a submit command named in a command substitution"
-    if any(scheduler_ops._submission(m.group(1), inside_job=True) for m in _FUNCTION.finditer(command)):
-        return "a submit inside a shell function"
-    return None
+    """The scheduler submit (qsub, sbatch, salloc: by any path) a node's command runs, or None. Read only in command
+    position, by run_shell's own lexer: past keywords, VAR=value and wrappers (`nohup`, `env`, `xargs`, …), inside
+    command substitutions, `bash -c`, `eval`, `find -exec` and the bodies of the functions the command defines; never
+    a name in an argument, a quoted string or a comment (`grep qsub log` runs). An `srun` step in the swarm's own job
+    runs. A command named by a variable or a substitution (`$X a.sh`, `$(which qsub) a.sh`) is known only when it
+    runs, so it is not seen here; nor is a submit inside a script the command runs."""
+    sub = scheduler_ops._submission(command, inside_job=True, bodies=True)
+    return sub.command if sub is not None else None
 
 
 async def node_shell(app: AppCtx, agent: Agent, handle: str, command: str, session_id: str, shape: str,
@@ -1250,8 +1243,9 @@ async def node_shell(app: AppCtx, agent: Agent, handle: str, command: str, sessi
     _h, row, node = checked
     led = _led(app)
     if (sub := _node_submit(command or "")) is not None:
-        return _shell_refusal("node_submit", f"Refused, nothing was sent: a scheduler submit ({sub}) from a swarm's "
-                                             "node would bill outside the swarm's budget. Ask the coordinator.")
+        return _shell_refusal("node_submit", f"Refused, nothing was sent: the command runs `{sub}`, and a job "
+                                             "submitted from a swarm's node is billed outside the swarm's budget. Ask "
+                                             "the coordinator.")
     if node.get("state") in (None, "starting") or not node.get("counterpart"):
         return _cold(row, led)
     session = session_id or "default"
