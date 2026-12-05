@@ -62,7 +62,6 @@ from .ledger import (
     EnvelopeNotOwned,
     Ledger,
     LedgerError,
-    ceiling_share,
     envelope_accounts,
     job_hold,
     unit_clash,
@@ -951,17 +950,17 @@ def find_envelope(app: AppCtx, account: str | None) -> tuple[dict[str, Any] | No
 def _ceiling_room(app: AppCtx, accounts: list[str], unit: str, *, except_id: str | None = None
                   ) -> tuple[float | None, float, str | None]:
     """(the ceiling, the most that is open on this facility on any of `accounts` — every account an envelope admits
-    counts (review B7), each at its cap or what it holds when more (`ceiling_share`) —, without `except_id`; and why a
-    cap in `unit` cannot be added to it at all — the ceiling or an
-    open envelope counts another unit (`unit_clash`) — else None). The transaction that opens or widens checks it
-    again (the race)."""
+    counts (review B7), each at its cap or what it holds when more (`Ledger.ceiling_share`, read from its jobs) —,
+    without `except_id`; and why a cap in `unit` cannot be added to it at all — the ceiling or an open envelope counts
+    another unit (`unit_clash`) — else None). The transaction that opens or widens checks it again (the race)."""
     top = ceiling()
     if top is None:
         return None, 0.0, None
-    envs = [e for e in _ledger(app).envelopes(facility=facility_key(app), states=("open", "exhausted", "draining"))
+    led = _ledger(app)
+    envs = [e for e in led.envelopes(facility=facility_key(app), states=("open", "exhausted", "draining"))
             if e["id"] != except_id]
     clash = unit_clash(envs, accounts=accounts or [""], unit=unit, ceiling_unit=ceiling_unit())
-    return top, max((sum(ceiling_share(e) for e in envs if a in envelope_accounts(e)) for a in accounts or [""]),
+    return top, max((sum(led.ceiling_share(e) for e in envs if a in envelope_accounts(e)) for a in accounts or [""]),
                     default=0.0), clash
 
 

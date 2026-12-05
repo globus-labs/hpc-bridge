@@ -437,9 +437,10 @@ async def test_an_envelope_held_past_its_cap_counts_what_it_holds_against_the_ce
     and the excess was room another session could open; AFTER an envelope counts its cap or what it holds, if more."""
     from hpc_bridge import jobs
 
-    out = await _confirmed(world.app, command="sleep 60", envelope={"cap": 10})
+    out = await _confirmed(world.app, command="sleep 60", envelope={"cap": 10})   # holds 4
     eid = out.envelope.envelope_id
-    world.app.ledger.update_envelope(eid, spent=0.0, committed=30.0)     # held past its cap of 10
+    world.app.ledger.reserve_job(eid, "job-0000000000ad", session="s", worst_case=26.0, source="adopt",
+                                 ignore_owner=True)                       # held past its cap of 10: 30
     monkeypatch.setenv("HPC_BRIDGE_ENVELOPE_MAX", "35")
     assert jobs._over_ceiling(world.app, [""], "billing units", 10.0) is not None   # 30 + 10 > 35 (caps alone: 20)
     assert jobs._over_ceiling(world.app, [""], "billing units", 5.0) is None
