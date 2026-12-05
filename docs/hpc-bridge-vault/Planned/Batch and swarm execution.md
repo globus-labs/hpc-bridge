@@ -572,7 +572,9 @@ sweep until their live proof. Where this proposal departs from the sections abov
   opens on its first call; one that does not asks (`envelope_exhausted`). The campaign's whole-life worst case is
   reserved against the envelope at its open (a `job` row, source `campaign`).
 - **The worst case** is the handoff's rule (§8, phase 2b): `max_blocks × rate × (horizon_h × max(1, min_charge ÷
-  min(idle, walltime)) + max(walltime, min_charge))`, the horizon running to the envelope's deadline. The pool's
+  min(idle, walltime)) + max(walltime, min_charge))`, the horizon running to the envelope's deadline. (Built: the
+  shortest life also counts `drain_period` — min(idle, drain_period, walltime) — and `after` blocks end it, 2 on PBS;
+  since the 2026-12 envelope merge `pool.worst_case` is this one formula for campaigns and handoffs.) The pool's
   `max_idletime` is raised to a queue's minimum charge (§7). `max_concurrent_blocks` bounds the sum of the envelope's
   pools' `max_blocks`.
 - **The pool's config**, fixed at the open: the facility's defaults, `compute: true`, the size, `init_blocks: 0`

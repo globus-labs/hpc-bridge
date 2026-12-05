@@ -106,5 +106,7 @@ A task still running on the block makes stop *refuse* (`up`, `spend_stopped` fal
 > [!note] session_spend is not the real SU charge (today)
 > No registry facility configures `charge_factor`, so on a billed block `session_spend` is null ("not known"; until the 2026-12 review it read 0 while Slurm charged the allocation). The authoritative number is the live `mybalance` delta, and the spend question's `max_charge` and the envelope are the priced paths; wiring a real per-facility rate is [[Discovery today|future discovery]] work, not current behaviour.
 
+**The priced paths share one rate and one pool bound (review 2026-12, the envelope merge).** A job's, a compute block's, a campaign block's and a handoff block's rate is [[resources]] `rate_of`: the partition's charge weights (exact), else node-hours on PBS, else the CPUs held on Slurm; a figure in one unit is never added to an envelope in the other. A pool's worst case — a campaign's and a handoff's — is [[pool]] `worst_case`: each slot's blocks back to back, `hours × max(1, minimum ÷ the shortest block life) + after × max(walltime, minimum)`, the shortest life being min(idle release, drain_period, walltime). The operator's ceiling counts each open envelope at its cap, or at what it holds when more.
+
 ## See also
 [[Resource shapes & the spend floor]] · [[Warmth, the canary & cold-start]] · [[cost]] · [[server]]

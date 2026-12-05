@@ -5,6 +5,47 @@ installed plugin only when that version changes); git tags mark releases.
 
 ## Unreleased
 
+### Fixed
+- **Jobs and campaigns: the envelope merge** (the 2026-12 code review's slice 6, "Cut / merge"; vault `Modules/jobs.md`,
+  `pool.md`, `handoff.md`, `resources.md`, `Concepts/Cost control.md`).
+  - A transient unread no longer turns a campaign's yes into the same spend question again (E1). When what else the
+    user runs cannot be read, the yes opens the envelope at the proposed cap, as a job's always did, and the campaign
+    answers `busy` (`meter_unread`, or `login_channel_busy`) until one reading works. Nothing is reserved meanwhile,
+    and the same call opens it with no new yes. `open_campaign` gains the phase `busy`. A job's first admission with
+    the accounting unread now answers `busy` too (it was `refused`): nothing was refused, and the same call admits it.
+  - One worst case for campaigns and handoffs: the handoff's own bound, with `drain_period` counted in a block's
+    shortest life, `hours × max(1, minimum ÷ shortest life) + after × max(walltime, minimum)` a slot. It is tighter
+    than the two-bound formula it replaces (slice 6's probe: 11,568 rather than 11,672; 36 h a slot rather than 62
+    with no drain), and a search over every schedule of block lives shows it is never below the true worst case.
+  - One rate rule, `resources.rate_of`, for a job, a compute block admitted into an envelope, a campaign block and a
+    handoff block: the partition's charge weights, read exactly (a job's rate had been rounded to cents, under the
+    bill); else node-hours on PBS; else the CPUs held on Slurm. A handoff block on a Slurm partition with no weights
+    is now its CPUs in billing units (it was node-hours), and an SSH campaign on a PBS queue with no weights is in
+    node-hours, as a job there already was. A job, block or campaign counted in a different unit from its envelope is
+    refused by name and never added to it: a node-hours figure in a billing-units envelope understated it.
+  - A job the user submitted by hand with no time limit, adopted after an approved `sbatch`/`qsub`, now records no
+    deadline, because no scheduler enforces one on it. A stop bound to another facility lists it until a read shows
+    it ended (it was dropped once the envelope's deadline and the job's held walltime had passed). `at_deadline:
+    "abort"` still ends it. Under `drain` nothing ends it, so no answer calls its figure "at most": the adoption says
+    it is counted to the deadline with no bound after it, and that a drain does not end it. The stop's question and
+    what still bills name it as having no time limit of its own.
+  - `HPC_BRIDGE_ENVELOPE_MAX` counts each open envelope at its cap, or at what it holds when that is more. A hand
+    submit's jobs are reserved past the cap, and the excess was room another session could open.
+  - A campaign offered again on a dead session's envelope reads the meter before it states what remains, and names
+    the envelope's own unit and what still bills (it always said "billing units").
+
+### Changed
+- **One envelope path for jobs and campaigns** (internal; slice 6's "Cut / merge" table). `submit_job` and
+  `open_campaign` share the proposal (`jobs.propose`, `open_envelope`, `proposal_deadline`), the first reading
+  (`first_reading`), the offer again (`offer_again`, `take_offer`, used by a campaign's resume too) and the worst
+  case (`pool.worst_case`, `shortest_life_s`). A campaign's proposed cap also carries a minute of the running held
+  jobs' billing, as a job's did. Jobs mode checks the envelope's limits before it reads what is held.
+- **Smaller merges from the same table** (internal): the value checks (`NAME`, `WALLTIME`, `NATIVE_ID`, `UUID`) live
+  once, in `models`; the "deadline in the cluster's local time" shell is one snippet (`jobs.local_time_sh`);
+  `scheduler_of` is one function with one documented precedence (`context.scheduler_of`: the profile's, else the
+  facility's, else Slurm; the handoff read them the other way round); `Cancelled.ok`, `HandResult.closed`,
+  `Ledger.add_hand`'s always-empty `shim_dir`/`before` and pool's one-line `_iso`/`_g`/`_env_rec` are gone.
+
 ## 0.1.29 — 2026-12-05 — starting reach work is opt-in (`HPC_BRIDGE_REACH=1`; 14 tools by default); swarms bound to their facility at sign-in, one meter and a durable "started" message (live on Aurora)
 
 ### Fixed
