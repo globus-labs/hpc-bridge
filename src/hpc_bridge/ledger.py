@@ -173,10 +173,16 @@ def _ceiling_check(c: sqlite3.Connection, *, facility: str | None, accounts: Ite
         raise EnvelopeCeiling(f"the ceiling of {ceiling:g}{named}: {clash}", open_caps=0.0, ceiling=float(ceiling),
                               account=None, clash=clash)
     for acct in accounts:
-        open_caps = sum(float(e["cap"]) for e in rows if e["id"] != except_id and acct in envelope_accounts(e))
+        open_caps = sum(ceiling_share(e) for e in rows if e["id"] != except_id and acct in envelope_accounts(e))
         if open_caps + float(cap) > float(ceiling) + 1e-9:
             raise EnvelopeCeiling(f"{open_caps:g} is open on account {acct or '(none)'} of a ceiling of {ceiling:g}",
                                   open_caps=open_caps, ceiling=float(ceiling), account=acct or None)
+
+
+def ceiling_share(e: dict[str, Any]) -> float:
+    """What an open envelope counts against HPC_BRIDGE_ENVELOPE_MAX: its cap — or what it holds, when more (a hand
+    submit's jobs are reserved past the cap, and one with no time limit bills on past a drain's deadline)."""
+    return max(float(e["cap"]), float(e.get("spent") or 0.0) + float(e.get("committed") or 0.0))
 
 
 def job_hold(j: dict[str, Any]) -> float:

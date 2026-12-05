@@ -62,6 +62,7 @@ from .ledger import (
     EnvelopeNotOwned,
     Ledger,
     LedgerError,
+    ceiling_share,
     envelope_accounts,
     job_hold,
     unit_clash,
@@ -519,7 +520,8 @@ def _bills_note(info: EnvelopeInfo) -> str:
     here (the demo of 2026-11-03 listed a CANCELLED job "+ 0")."""
     live = [j for j in info.jobs if j.committed > 0 or j.state in ("RUNNING", "PENDING", "HELD", "RESERVED")]
     parts = [f"{j.job_id} ({j.native_id or 'not submitted'}, {j.state}"
-             + (", adopted, no envelope deadline" if j.unheld else "")
+             + (", adopted, no envelope deadline" if j.unheld else
+                ", adopted, no time limit of its own: counted only to the deadline" if j.source == "adopt" else "")
              + (f", held by a site limit: {j.reason}" if j.state == "PENDING" and site_limit(j.reason) else "")
              + f", {_g(j.charged)} charged, up to {_gu(j.committed)} more)" for j in live]
     parts += [f"job {u.native_id} ({u.name or '?'}, {u.state}: "
@@ -951,7 +953,8 @@ def find_envelope(app: AppCtx, account: str | None) -> tuple[dict[str, Any] | No
 def _ceiling_room(app: AppCtx, accounts: list[str], unit: str, *, except_id: str | None = None
                   ) -> tuple[float | None, float, str | None]:
     """(the ceiling, the most that is open on this facility on any of `accounts` — every account an envelope admits
-    counts (review B7) —, without `except_id`; and why a cap in `unit` cannot be added to it at all — the ceiling or an
+    counts (review B7), each at its cap or what it holds when more (`ceiling_share`) —, without `except_id`; and why a
+    cap in `unit` cannot be added to it at all — the ceiling or an
     open envelope counts another unit (`unit_clash`) — else None). The transaction that opens or widens checks it
     again (the race)."""
     top = ceiling()
@@ -960,7 +963,7 @@ def _ceiling_room(app: AppCtx, accounts: list[str], unit: str, *, except_id: str
     envs = [e for e in _ledger(app).envelopes(facility=facility_key(app), states=("open", "exhausted", "draining"))
             if e["id"] != except_id]
     clash = unit_clash(envs, accounts=accounts or [""], unit=unit, ceiling_unit=ceiling_unit())
-    return top, max((sum(float(e["cap"]) for e in envs if a in envelope_accounts(e)) for a in accounts or [""]),
+    return top, max((sum(ceiling_share(e) for e in envs if a in envelope_accounts(e)) for a in accounts or [""]),
                     default=0.0), clash
 
 
@@ -2104,21 +2107,31 @@ def _adopt_horizon(e: dict[str, Any], r: _Request) -> float:
 def _adopt_row(app: AppCtx, e: dict[str, Any], job_id: str, native: str, r: _Request, *, session: str,
                **fields: Any) -> float:
     """Ledger a job the user submitted themselves — adopted after a hand submit (D2) or by submit_job(adopt=…) — and
-    return its worst case: reserved at its full request, never below the queue's minimum. A job with a time limit is
-    recorded with NO envelope deadline (`unheld`), because it carries none, so the deadline's abort never cancels it
-    (review 2026-12, #6). One with no time limit has nothing else to bound it: submit_job(adopt=…) refuses it
-    (`_no_limit`); a hand submit's — already submitted, so it cannot be refused — is held for what it has run and on to
-    the envelope's deadline, and carries that deadline, so an abort at it ends it (as before #6)."""
+    return its worst case: reserved at its full request, never below the queue's minimum. It carries no deadline any
+    scheduler enforces, so its row records none (review 2026-12, #6): a stop bound to another facility lists it until a
+    read shows it ended. One with a time limit is `unheld`: the envelope's deadline never cancels it. One with no time
+    limit has nothing else to bound it: submit_job(adopt=…) refuses it (`_no_limit`); a hand submit's — already
+    submitted, so it cannot be refused — is held for what it has run and on to the envelope's deadline, and is the one
+    adopted job an `abort` at that deadline ends. Under `drain` nothing ends it, and no answer calls its figure a bound
+    (`_unlimited_words`, `_adopted_words`)."""
     horizon = _adopt_horizon(e, r)
     worst, min_h = _worst(app, r, horizon_s=horizon)
-    limited = r.walltime_s > 0
     _ledger(app).reserve_job(e["id"], job_id, session=session, worst_case=worst, tasks=r.tasks, nodes=r.nodes,
                              account=r.account, partition=r.partition, source="adopt", native_id=native,
                              state={"RUNNING": "running"}.get(r.state, "held" if r.held else "queued"),
                              scheduler=scheduler_of(app), walltime_s=r.walltime_s or horizon, rate=r.rate,
-                             min_charge_h=min_h, deadline=None if limited else float(e["deadline"]),
-                             unheld=1 if limited else 0, **fields)
+                             min_charge_h=min_h, deadline=None, unheld=1 if r.walltime_s > 0 else 0, **fields)
     return worst
+
+
+def _adopted_words(j: dict[str, Any]) -> str:
+    """How an answer names a job the user submitted themselves (none for one hpc-bridge submitted)."""
+    if j.get("source") != "adopt":
+        return ""
+    return ((", appeared while your approved command ran" if j.get("hand") else ", adopted")
+            + (", no envelope deadline" if j.get("unheld") else
+               ", no time limit of its own: counted only to the envelope's deadline, which ends it only under "
+               "at_deadline abort"))
 
 
 @dataclass
@@ -2231,7 +2244,11 @@ async def _adopt_from(app: AppCtx, h: dict[str, Any], e: dict[str, Any] | None, 
         job_id = _new_id("job")
         worst = _adopt_row(app, e, job_id, n, reqs[_base(n)], session=str(e["approved_by"]), hand=token,
                            ignore_owner=True, reason="appeared while your approved command ran")
-        words.append(f"{job_id} (scheduler job {n}, at most {_gu(worst)} {UNIT})")
+        if reqs[_base(n)].walltime_s > 0 or e.get("at_deadline") == "abort":
+            words.append(f"{job_id} (scheduler job {n}, at most {_gu(worst)} {UNIT})")
+        else:   # nothing ends it (drain): its figure is no bound
+            words.append(f"{job_id} (scheduler job {n}, {_gu(worst)} {UNIT} to the envelope's deadline and no bound "
+                         "after it)")
         if reqs[_base(n)].walltime_s <= 0:
             unlimited.append(f"{job_id} ({n})")
     gave_up = [x for x in fresh if _base(x) in tried and _base(x) not in reqs]
@@ -2264,11 +2281,14 @@ async def _adopt_from(app: AppCtx, h: dict[str, Any], e: dict[str, Any] | None, 
 
 
 def _unlimited_words(e: dict[str, Any], ids: list[str]) -> str:
-    """What bounds a hand-submitted job with no time limit: only the envelope's deadline, which it carries."""
-    end = ("at that deadline hpc-bridge cancels it (at_deadline abort)" if e.get("at_deadline") == "abort" else
-           "nothing ends it at that deadline (at_deadline drain): give it a walltime, or cancel it")
-    return (f" Except {', '.join(ids)}: no time limit, so its count above runs only to the envelope's deadline "
-            f"({_iso(float(e['deadline']))}), which it carries — {end}.")
+    """What bounds a hand-submitted job with no time limit: only the envelope's deadline, and only under abort."""
+    if e.get("at_deadline") == "abort":
+        return (f" Except {', '.join(ids)}: no time limit, so it is counted to the envelope's deadline "
+                f"({_iso(float(e['deadline']))}), when hpc-bridge cancels it (at_deadline abort): nothing else bounds "
+                "it.")
+    return (f" Except {', '.join(ids)}: no time limit, so its count runs only to the envelope's deadline "
+            f"({_iso(float(e['deadline']))}) and nothing bounds what it bills after that — a drain does not end it "
+            "(at_deadline drain), and hpc-bridge never cancels it on its own: give it a walltime, or cancel it.")
 
 
 async def _late_after(app: AppCtx, h: dict[str, Any]) -> None:
@@ -2527,9 +2547,7 @@ def _jobs_words(app: AppCtx, rows: list[dict[str, Any]]) -> str:
                    + (f", {info.reason}" if info.reason else "") + f", up to {_gu(info.committed)} {UNIT} more, "
                    f"envelope {j['envelope_id']}"
                    + (f", on {where}: connect_facility to it to cancel it" if where and where != fac else "")
-                   + ((", appeared while your approved command ran" if j.get("hand") else ", adopted")
-                      + ", no envelope deadline" if j.get("unheld") else "")
-                   + ")")
+                   + _adopted_words(j) + ")")
     return "; ".join(out)
 
 
