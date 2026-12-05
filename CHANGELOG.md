@@ -58,6 +58,26 @@ installed plugin only when that version changes); git tags mark releases.
     had billed.
 
 ### Changed
+- **Behaviour change: the tools that start batch, job, campaign, handoff and swarm work now need
+  `HPC_BRIDGE_REACH=1`** (the user's decisions of 2026-12-03 and 2026-12-04, from the 2026-12 code review; vault
+  `Modules/reach.md`). hpc-bridge connects one agent to compute, so by default the server registers the twelve REPL
+  tools and the two that manage reach work, `status` and `cancel`. `run_batch`, `submit_job`, `export_handoff`,
+  `open_campaign`, `open_swarm` and `assign_node`, and `run_shell`'s `confirm_spend` and `node`, are registered only
+  when it starts with `HPC_BRIDGE_REACH=1`.
+  - The tools that see and end reach work stay, so any session can stop what bills: `status`, `cancel`,
+    `stop_endpoint`'s `jobs`/`handoffs`/`campaigns`/`swarms` answers and `teardown_endpoint`'s
+    `handoffs`/`campaigns`/`swarms`. A restart with the flag is needed only to start new reach work.
+  - Off, a call of a starting tool, or a `run_shell` that passes `node` or `confirm_spend`, fails with a reason naming
+    the flag, and nothing runs (the MCP layer would otherwise drop the argument and run the command anyway).
+  - Tool descriptions and input schemas fall from 63.5K characters to 34.4K: about 7K tokens fewer on every turn.
+  - The flag is read once, when the server starts: change it, then restart. `1`/`true`/`yes`/`on` turns it on. Any
+    value that is not on or off leaves it off, with one line on stderr. Set it in the `env` block of Claude Code's
+    `settings.json` (the desktop app and the IDE extensions start the server with a minimal environment), in Codex's
+    `env` for the server, with Hermes' `--env`, or in Pi's own environment.
+  - With reach off, reach work another session left open (a batch, job, envelope, campaign, swarm or handoff) is named:
+    `connect_facility`, `stop_endpoint` and `teardown_endpoint` list it as work that may bill, with `status` and
+    `cancel`.
+  - With `HPC_BRIDGE_REACH=1` every tool is as before.
 - **One meter for a swarm's job: Jobs mode's.** The swarm's look reads its job through the swarm's own endpoint and
   meters it with Jobs mode's reading (`meter.job_reading`, recorded by `jobs.record_reading`); its own bill arithmetic
   is gone, and `jobs.tick` leaves the row to it (`jobs.NOT_TICKED`), so one rule and one writer set its bill.

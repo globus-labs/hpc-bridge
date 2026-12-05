@@ -1,11 +1,13 @@
 # server.py
 
 > [!abstract] Role
-> The FastMCP server — the agent-facing entry point. Declares the **sixteen** MCP tools (the three batch tools are thin wrappers over [[batch]], `submit_job` and the `job-`/`env-` ids of `status`/`cancel` over [[jobs]]), holds session state (`AppCtx`), gates on the Globus login, selects/binds the facility (SSH personal endpoint or facility MEP), and runs the provision → canary → dispatch → spend flow under a lock.
+> The FastMCP server — the agent-facing entry point. Declares the MCP tools — **twelve** REPL tools and the **two** that manage reach work (`status`, `cancel`), plus the **six** that start it only when it starts with `HPC_BRIDGE_REACH=1` ([[reach]]; the batch tools are thin wrappers over [[batch]], `submit_job` and the `job-`/`env-` ids of `status`/`cancel` over [[jobs]]), holds session state (`AppCtx`), gates on the Globus login, selects/binds the facility (SSH personal endpoint or facility MEP), and runs the provision → canary → dispatch → spend flow under a lock.
 
 ## What it does
 
-`server.py` is the runtime heart. It exposes sixteen tools ([[The MCP tools]]; `submit_job` delegates to [[jobs]] through `_submit_job`, and `stop_endpoint(jobs=…)` asks about Jobs-mode jobs first (`_stop_endpoint` → `jobs.billing_jobs`, then `_stop_endpoint_blocks`, the stop as it was); `run_batch` / `status` / `cancel` delegate to [[batch]] through `_run_batch` / `_status` / `_cancel`), each a thin `@mcp.tool()` wrapper over a private `_`-helper that takes the `AppCtx`:
+**The tool surface is registered in one place**, `_register_tools(server, reach=…)` at the end of the module, from `REACH` (`config.reach()`, read once at import: the server's start). The REPL tools are always there, and so are the tools that manage reach work: `status`, `cancel`, and the stop's and teardown's `jobs`/`handoffs`/`campaigns`/`swarms` answers. The tools that start it (`run_batch`, `submit_job`, `export_handoff`, `open_campaign`, `open_swarm`, `assign_node`) are there only with reach on. `run_shell` alone comes in two forms: `run_shell` (no `confirm_spend`, no `node`) and `run_shell_reach` (as before; its description is `run_shell`'s docstring followed by `_RUN_SHELL_REACH_DOC`). With reach off, `_refuse_reach_starts` wraps the tool manager's `call_tool`: a call of a starting tool, or a `run_shell` that passes `node` or `confirm_spend` (any value but the default), raises a `ToolError` naming `HPC_BRIDGE_REACH=1`, and nothing runs. The journal (`_install_journal`) wraps it after, so a refused call is journalled. The reach-off stop and teardown name open reach work after their answer ([[reach]] `with_open_work`). Tests build their own server with `_register_tools(FastMCP(...), reach=False)`; the unit tier's `server.mcp` starts with reach on (conftest).
+
+`server.py` is the runtime heart. It exposes the tools ([[The MCP tools]]; `submit_job` delegates to [[jobs]] through `_submit_job`, and `stop_endpoint(jobs=…)` asks about Jobs-mode jobs first (`_stop_endpoint` → `jobs.billing_jobs`, then `_stop_endpoint_blocks`, the stop as it was); `run_batch` / `status` / `cancel` delegate to [[batch]] through `_run_batch` / `_status` / `_cancel`), each a thin tool function (registered by `_register_tools`) over a private `_`-helper that takes the `AppCtx`:
 
 | Tool | Helper | Does |
 |---|---|---|
@@ -30,7 +32,7 @@
 | `run_shell` (an env) | `_run_shell` → `envs.for_command` | an agent's command gets the activation (`session_shell.wrap(env_sh=)`, with the dispatch's nonce, also kept on a poll handle: S9). While the session's own env is rebuilt, or after its build failed, nothing is sent (`_env_outcome`: `env_building` / `failed`, in the words of what failed: U9). A refusal from the node (`envs.refusal`, rc 88) is `envs.refused`. What became of a pending env is said once (`envs.take_note`). hpc-bridge's internal session never gets the env |
 | `run_batch` / `submit_job` / `export_handoff` (`env=`) | `_run_batch` / `_submit_job` / `_export_handoff` | each passes `env` to [[batch]], [[jobs]] and [[handoff]]. The call journal stores an env's requirements and activate line with every URL's credentials redacted (`_journal_args`, review R2-S8) |
 
-(Helpers carry the logic; the `@mcp.tool()` wrappers are thin. Exact line numbers drift — grep the symbol.)
+(Helpers carry the logic; the tool functions are thin. Exact line numbers drift — grep the symbol.)
 
 ## How it works
 

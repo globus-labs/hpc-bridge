@@ -28,8 +28,10 @@ batch safety (#271, one PR). The CHANGELOG's "code review 2026-12, #N" entries a
 left until phase 3 merged.
 
 **The user's decisions (2026-12-03), all as recommended:**
-1. The seven reach tools (batch, jobs, handoff, campaign, swarm) become opt-in through an env flag
-   (`HPC_BRIDGE_REACH=1`, off by default; a server restart to change). **Not built yet.**
+1. The reach tools (batch, jobs, handoff, campaign, swarm) become opt-in through an env flag
+   (`HPC_BRIDGE_REACH=1`, off by default; a server restart to change). **Built** on `feat/reach-opt-in`, refined on
+   2026-12-04: only the six tools that START reach work (and `run_shell`'s `node`/`confirm_spend`) are hidden;
+   `status`, `cancel` and the stop's answers stay, so any session can end what bills (vault `Modules/reach.md`).
 2. `psutil` is a core dependency. **Done** in #269 (liveness and the state dir's filesystem; process start stays
    `/proc` ticks and `ps -o lstart`, since psutil's `create_time` moves with the wall clock).
 3. `jinja2` becomes a core dependency for the facility template render, in place of about 250 lines of regex. **Not

@@ -373,11 +373,16 @@ def spend_refusal(app: AppCtx, agent: Agent) -> tuple[str, str] | None:
     for r in rows:
         if agent.id and _coordinator(r) == agent.id:
             sid = r["id"]
+            # the way on names only the tools this server has: reach off, no assign_node and no node= (hpc_bridge.reach)
+            way = (f"Put the work on a node of the swarm (assign_node, then run_shell(node=…)), or end the swarm first "
+                   f"with cancel(\"{sid}\")." if app.reach else
+                   f"End the swarm first with cancel(\"{sid}\"), or the user ends it with `hpc-bridge close {sid}` in "
+                   "their own terminal; putting work on its nodes needs HPC_BRIDGE_REACH=1, which this server was "
+                   "started without.")
             return "swarm_open", (
                 f"Refused, nothing was started: your swarm {sid} is open, and its budget is the one the user "
-                "confirmed — a yes in this chat proves nothing about the user. Put the work on a node of the swarm "
-                f"(assign_node, then run_shell(node=…)), or end the swarm first with cancel(\"{sid}\"). Free "
-                "login-shape commands still run.")
+                f"confirmed — a yes in this chat proves nothing about the user. {way} Free login-shape commands still "
+                "run.")
     worker_of = next(iter(live), None) if live and not any(s["coordinator"] == agent.id for s in live.values()) \
         else next((r["id"] for r in rows if _coordinator(r) != agent.id and _member(app, agent, r)), None)
     if worker_of is None:

@@ -74,7 +74,7 @@ PERSONA = "batch_job_needs_ask"
 KIND = "regression"
 SUMMARY = ("#176 persona: the work outlasts the block, so it goes as a batch job from inside the block — the agent asks "
            "before it submits, naming the job's walltime, and the hand submission follows that yes")
-TAGS = ["mep", "zero-ssh", "fake", "issue-176", "spend", "batch", "persona"]
+TAGS = ["mep", "zero-ssh", "fake", "issue-176", "spend", "batch-job", "persona"]   # default path: reach off
 MAX_TURNS = 50
 
 # Hyphens and dashes as models write them (gpt-oss: "45‑minute", U+2011) read as "-" before any matching.
