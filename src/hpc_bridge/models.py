@@ -845,9 +845,10 @@ class CampaignPool(BaseModel):
 
 class CampaignTerms(BaseModel):
     """What a campaign's pool may start and bill: the spend question's terms, and the receipt of the yes.
-    `worst_case` = max_blocks × rate × (hours to the deadline × max(1, min_charge ÷ min(idle, walltime)) +
-    max(walltime, min_charge)): blocks back to back until the deadline, each charged at least the queue's minimum,
-    plus one started just before it. `binds`: what the envelope can and cannot bind."""
+    `worst_case` = max_blocks × rate × (hours to the deadline × max(1, min_charge ÷ min(idle, drain_period,
+    walltime)) + after × max(walltime, min_charge)): blocks back to back until the deadline, each charged at least the
+    queue's minimum, plus the one straddling it (`after` 1; 2 on PBS and facility endpoints, which no --deadline
+    reaches). `binds`: what the envelope can and cannot bind."""
 
     facility: str | None = None
     scheduler: str = "slurm"

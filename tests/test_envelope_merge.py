@@ -223,23 +223,82 @@ async def test_campaign_a_dead_sessions_envelope_is_offered_again_and_the_yes_re
 # ---- 3. the worst-case figures (the slice's cases) --------------------------------------------------------------------
 
 def test_the_pools_worst_case_on_the_slices_cases():
+    """Merge item 4 (one worst-case formula): BEFORE, pool.worst_case took the tighter of round 2's two bounds — 11,672
+    on probe p5, 248 (62 h a slot) without its drain_period; AFTER, the handoff's own bound, drain-aware: 11,568 (1,440
+    blocks of 60 s each billed the 2 h minimum, and the one straddling the deadline its 12 h) and 144 (36 h a slot:
+    blocks of at least 2 h bill their runs, 24 h of them, plus the last one's 12 h). Never below the simulated cycle
+    (`test_one_worst_case_never_below_the_cycle`)."""
     from hpc_bridge import pool
 
     # probe p5: 1 block of 12 h, a 2 h idle release, drain_period 60, a 2 h minimum, 24 h, 4 an hour
     p5 = pool.worst_case(max_blocks=1, rate=4.0, walltime_s=12 * 3600, idle_s=7200, min_charge_h=2.0,
                          horizon_s=24 * 3600, drain_s=60, after=1)
-    assert p5 == pytest.approx(11_672.0)
-    # the same with no drain_period (review round 2's example: 62 h a slot)
+    assert p5 == pytest.approx(11_568.0)
+    # the same with no drain_period (review round 2's example)
     nodrain = pool.worst_case(max_blocks=1, rate=4.0, walltime_s=12 * 3600, idle_s=7200, min_charge_h=2.0,
                               horizon_s=24 * 3600, after=1)
-    assert nodrain == pytest.approx(248.0)
+    assert nodrain == pytest.approx(144.0)
 
 
 def test_the_handoffs_worst_case_on_the_slices_case(tmp_path):
     from tests.test_spend_honesty import _WIRE, _handoff_terms
 
     t = _handoff_terms(tmp_path, {**_WIRE, "drain_period": 60})
-    assert t.worst_case == pytest.approx(11_672.0), (t.worst_case, t.basis)
+    assert t.worst_case == pytest.approx(11_568.0), (t.worst_case, t.basis)
+    assert "drain_period" in t.basis and "120×" in t.basis, t.basis
+
+
+def _cycle_max(*, life_s: int, wall_s: int, step_s: int, horizon_s: int, min_charge_h: float, after: int) -> float:
+    """The true worst case of ONE slot, rate 1, by search (not the formula): blocks back to back, each living any
+    multiple of `step_s` between `life_s` and its walltime, each billed max(its run, the minimum); every block that
+    starts before the horizon is billed, and `after` − 1 more after the last of them (PBS: one more for rows out).
+    Every time is a multiple of `step_s`."""
+    assert life_s % step_s == 0 and wall_s % step_s == 0 and horizon_s % step_s == 0
+    lives = [k // step_s for k in range(life_s, wall_s + 1, step_s)]
+    slots = horizon_s // step_s
+    tail = (after - 1) * max(wall_s / 3600, min_charge_h)
+    best = [0.0] * slots                    # best[t]: the most a slot bills from a block starting at step t
+    for t in range(slots - 1, -1, -1):
+        best[t] = max(max(n * step_s / 3600, min_charge_h) + (best[t + n] if t + n < slots else tail) for n in lives)
+    return best[0]
+
+
+def _handoffs_own(*, walltime_s, idle_s, drain_s, min_charge_h, horizon_s, after) -> float:
+    """The handoff's bound before PR A, `hours × max(1, minimum ÷ life) + max(walltime, minimum)` a slot, with
+    drain_period counted in the life (review 2026-12 #3) and `after` blocks at the end."""
+    life_h = min(idle_s, drain_s or walltime_s, walltime_s) / 3600
+    factor = max(1.0, min_charge_h / life_h) if min_charge_h else 1.0
+    return horizon_s / 3600 * factor + after * max(walltime_s / 3600, min_charge_h)
+
+
+@pytest.mark.parametrize("wall,idle,drain,mc,horizon,after,step", [
+    (12 * 3600, 7200, 60, 2.0, 24 * 3600, 1, 60),        # probe p5
+    (12 * 3600, 7200, None, 2.0, 24 * 3600, 1, 600),     # p5 with no drain_period (review round 2's example)
+    (7200, 7200, 4005, 2.0, 24 * 3600, 1, 15),           # phase 3a round 1's case: drain 4005 s
+    (3600, 7200, 3405, 2.0, 24 * 3600, 2, 15),           # PBS: one more after the deadline
+    (14400, 600, 13665, 0.5, 24 * 3600, 1, 300),         # an idle release under the minimum charge
+    (3600, 120, 3405, 0.0, 24 * 3600, 1, 60),            # no minimum charge
+    (3600, 120, 3405, 0.0, 24 * 3600, 2, 60),
+    (5400, 900, 600, 3.0, 6 * 3600, 2, 60),              # a drain shorter than the idle release, a 3 h minimum
+])
+def test_one_worst_case_never_below_the_cycle(wall, idle, drain, mc, horizon, after, step):
+    """Merge item 4: the one formula is the handoff's own bound (equal to it on every case), never below the true
+    worst case of the cycle (searched, not restated), and never above round 2's bound it replaces."""
+    import math
+
+    from hpc_bridge import pool
+
+    got = pool.worst_case(max_blocks=1, rate=1.0, walltime_s=wall, idle_s=idle, min_charge_h=mc or None,
+                          horizon_s=horizon, drain_s=drain, after=after)
+    assert got == pytest.approx(_handoffs_own(walltime_s=wall, idle_s=idle, drain_s=drain, min_charge_h=mc,
+                                              horizon_s=horizon, after=after))
+    life = int(min(idle, drain or wall, wall))
+    truth = _cycle_max(life_s=life, wall_s=wall, step_s=step, horizon_s=horizon, min_charge_h=mc, after=after)
+    assert got >= truth - 1e-9, (got, truth)
+    n = math.ceil(horizon / life) + after
+    round2 = (min(n * max(mc, wall / 3600), horizon / 3600 + after * wall / 3600 + n * mc) if mc
+              else horizon / 3600 + after * wall / 3600)
+    assert got <= round2 + 1e-9, (got, round2)
 
 
 # ---- 4. the rate: one rule for a job, a pool block and a handoff's block ---------------------------------------------

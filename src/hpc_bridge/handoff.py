@@ -1037,13 +1037,13 @@ def terms_of(app: AppCtx, plan: Plan, hours: float) -> HandoffTerms:
     worst = worst_pool + kept * rate * last
     canary = max(1, int(f["init_blocks"]), kept) * rate * last
     if m:
-        life_s = min(float(idle or wall_s), float(drain_s or wall_s), wall_s)
+        life_s = pool.shortest_life_s(float(idle or wall_s), drain_s, wall_s)
         ends = "its idle release" + (", its drain_period" if drain_s else "") + ", or its walltime with work queued"
-        basis = (f"{max_blocks} block slot{'s' if max_blocks > 1 else ''} × {rate:g} {unit}/h ({per}): a block may "
-                 f"last only {life_s / 60:.4g} min ({ends}), so ⌈{hours:g} h ÷ that⌉ of them start in each slot "
-                 f"before the record expires, plus one, each charged max(the queue's {m:g} h minimum, its {wall} "
-                 f"walltime) — or, if less, the slot's {hours:g} h plus one walltime of running and a {m:g} h minimum "
-                 "for each of those blocks")
+        basis = (f"{max_blocks} block slot{'s' if max_blocks > 1 else ''} × {rate:g} {unit}/h ({per}), each slot's "
+                 f"blocks back to back: a block may last only {life_s / 60:.4g} min ({ends}) and is charged at least "
+                 f"the queue's {m:g} h minimum, so the {hours:g} h until the record expires bill at most "
+                 f"{max(1.0, m * 3600 / life_s):.4g}× their hours, plus one block started just before it expires, "
+                 f"charged max(its {wall} walltime, the {m:g} h minimum)")
     else:
         basis = (f"{max_blocks} block{'s' if max_blocks > 1 else ''} at once × {rate:g} {unit}/h ({per}) × "
                  f"({hours:g} h until the record expires + {last:g} h for a block started just before it expires)")
