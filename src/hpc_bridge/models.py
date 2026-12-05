@@ -919,10 +919,10 @@ class CampaignResult(BaseModel):
     `reason` envelope_needed | envelope_exhausted | envelope_new_session | restart) | needs_account | refused
     (`reason`: stale_template, mep — a facility endpoint whose template could not be read —, not_rendered — a key the
     pool needs that the facility's template fixes otherwise —, schema, no_facility, invalid, unbounded, envelope_limit,
-    envelope_ceiling, closed) | busy (`reason` login_channel_busy | meter_unread: nothing opened and nothing refused —
-    the envelope's first admission waits for one reading of what else the user runs; the same call again shortly, no
-    new yes) | open (`campaign`: opened — or resumed — with NO block started: its pool's first block starts with the
-    first row admitted)."""
+    envelope_ceiling, closed) | busy (`reason` login_channel_busy | meter_unread | deadline_unread: nothing opened and
+    nothing refused — the envelope's first admission waits for one reading of what else the user runs, and the
+    deadline said in the cluster's local time; the same call again shortly, no new yes) | open (`campaign`: opened — or
+    resumed — with NO block started: its pool's first block starts with the first row admitted)."""
 
     phase: CampaignPhase
     reason: str | None = None

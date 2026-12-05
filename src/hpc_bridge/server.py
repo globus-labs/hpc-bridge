@@ -3552,8 +3552,8 @@ async def open_campaign(ctx: Context, pool: CampaignPool | None = None, envelope
     arguments and confirm_spend=True. Inside this session's open envelope a campaign that fits opens on its first call
     (the envelope is the approval); one that does not answers needs_confirmation (envelope_exhausted) — ask, never
     split the work to fit. The envelope binds what hpc-bridge starts, not what a row's own code can do. phase="busy"
-    (what else the user runs could not be read yet): nothing was opened or refused — the same call again shortly, no
-    new yes.
+    (hpc-bridge's login channel was busy, what else the user runs could not be read yet, or the deadline could not be
+    said in the cluster's local time): nothing was opened or refused — the same call again shortly, no new yes.
 
     phase="open": `campaign` (campaign_id camp-…, its config as sent, window, chunk). Follow it with
     status(campaign_id), end it with cancel(campaign_id, "drain") (admit nothing more, let rows out finish) or

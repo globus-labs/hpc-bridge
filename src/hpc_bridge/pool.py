@@ -733,15 +733,23 @@ def _refused(reason: str, notice: str, **kw: Any) -> CampaignResult:
 
 # ---- open_campaign ---------------------------------------------------------------------------------------------------
 
-async def _deadline_local(app: AppCtx, deadline: float) -> str | None:
-    """The deadline in the cluster's own local time (Slurm's --deadline is read in it), said by the login node."""
+async def _deadline_local(app: AppCtx, deadline: float) -> tuple[str | None, tuple[str, str] | None]:
+    """The deadline in the cluster's own local time (Slurm's --deadline is read in it), said by the login node once
+    hpc-bridge's login channel is free (waited for, as the meter's reads are). (it, None) — or, not said just now,
+    (None, (reason, why)): transient — login_channel_busy, or deadline_unread (review 2026-12, round 1: never a
+    refusal naming the wrong cause)."""
+    if (held := await jobs._login_free(app, jobs.LOGIN_BUSY_WAIT_S)) is not None:
+        return None, ("login_channel_busy", jobs._busy_words(held, jobs.LOGIN_BUSY_WAIT_S))
     cmd = f'{jobs.local_time_sh(deadline)}; echo "HPCB_DEADLINE ${{__dl:-}}"'
     try:
         out = await jobs._login(app, cmd)
-    except Exception:  # noqa: BLE001 - not said: the caller refuses
-        return None
+    except Exception as exc:  # noqa: BLE001 - not said: the caller answers busy
+        return None, ("deadline_unread", f"the login node did not say the deadline in its own local time "
+                                         f"({type(exc).__name__}: {exc})")
     m = re.search(r"HPCB_DEADLINE (\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})", jobs._text(out))
-    return m.group(1) if m else None
+    if m is not None:
+        return m.group(1), None
+    return None, ("deadline_unread", "the login node did not say the deadline in its own local time just now")
 
 
 def _pool_uec(app: AppCtx, spec: PoolSpec, *, workers: int | None, idle_s: float) -> dict[str, Any]:
@@ -1251,14 +1259,10 @@ async def open_campaign(app: AppCtx, *, pool: Any = None, envelope: Any = None, 
                                   f"{req.site_backstop or 'none'}.{p.note} "
                                   f"{_binds(plan)} Ask the user; on their yes call open_campaign again with the same "
                                   "arguments and confirm_spend=True."))
-    local = await _deadline_local(app, deadline) if jobs.scheduler_of(app) != "pbs" and not plan.facility else ""
-    if local is None:
-        return _refused("invalid", "Refused, nothing was opened: the facility could not say the deadline in its own "
-                                   "local time (every pool block carries it as --deadline). Try again.")
     e, refused = jobs.open_envelope(app, req, p, account=account, unit=plan.unit, agent_id=agent_id)
     if e is None:
         return _refused("envelope_ceiling", (refused.notice if refused is not None else None) or "")
-    return await _open_in(app, e, plan, local=local)
+    return await _open_in(app, e, plan)
 
 
 async def _offer_again(app: AppCtx, e: dict[str, Any], spec: PoolSpec, req: EnvelopeRequest, *,
@@ -1279,21 +1283,31 @@ async def _offer_again(app: AppCtx, e: dict[str, Any], spec: PoolSpec, req: Enve
     return await _open_in(app, _led(app).envelope(e["id"]) or e, plan)
 
 
-async def _open_in(app: AppCtx, e: dict[str, Any], plan: _Plan, *, local: str | None = None,
-                   limit_blocks: int | None = None) -> CampaignResult:
+async def _open_in(app: AppCtx, e: dict[str, Any], plan: _Plan, *, limit_blocks: int | None = None
+                   ) -> CampaignResult:
     """Reserve the campaign's worst case in envelope `e` (BEGIN IMMEDIATE: it fits, or nothing is recorded) — on an
-    SSH endpoint only once what else the user runs has been read into it (`jobs.first_reading`) — then record the
-    campaign with its own block request and build its pool's runner. No task is sent: init_blocks 0."""
+    SSH endpoint only once what else the user runs has been read into it (`jobs.first_reading`) and, on Slurm, the
+    deadline said in the cluster's local time (`_deadline_local`); either not done just now answers `busy`, the yes kept
+    on the open envelope — then record the campaign with its own block request and build its pool's runner. No task is
+    sent: init_blocks 0."""
     led = _led(app)
     eid = _eid(app)
     if (why := jobs.unit_refusal(e, plan.unit)) is not None:
         return CampaignResult(phase="needs_confirmation", reason="envelope_limit", terms=plan.terms,
                               envelope=jobs.envelope_info(app, e), notice=f"The campaign: {why}. Nothing was opened.")
-    if local is None and jobs.scheduler_of(app) != "pbs" and not plan.facility:
-        local = await _deadline_local(app, plan.deadline)
-        if local is None:
-            return _refused("invalid", "Refused, nothing was opened: the facility could not say the deadline in its "
-                                       "own local time (every pool block carries it as --deadline). Try again.")
+    local: str | None = None
+    if not plan.facility:   # a facility endpoint's scheduler is never read (no channel): its envelope said so
+        e, wait = await jobs.first_reading(app, e, call="open_campaign", done="opened")
+        if wait is None and jobs.scheduler_of(app) != "pbs":
+            local, unsaid = await _deadline_local(app, plan.deadline)
+            if unsaid is not None:
+                wait = (unsaid[0], jobs.wait_words(
+                    e, f"{unsaid[1]}, and every pool block carries it as --deadline", call="open_campaign",
+                    done="opened", tail="" if unsaid[0] == "login_channel_busy" else " If it keeps answering this, "
+                                                                                    "tell the user."))
+        if wait is not None:
+            return CampaignResult(phase="busy", reason=wait[0], terms=plan.terms,
+                                  envelope=jobs.envelope_info(app, e), notice=wait[1])
     used = {int(c["token"]) for c in led.campaigns()}
     rt = app.shapes.get("compute")
     if rt is not None and block_number(rt.user_endpoint_config.get("hpcb_block")) is not None:
@@ -1315,11 +1329,6 @@ async def _open_in(app: AppCtx, e: dict[str, Any], plan: _Plan, *, local: str | 
         wire = getattr(app.facility, "dispatch_uec", lambda d: d)(runtime)
     uh = batch.uec_hash(wire)
     job_id = jobs._new_id("job")
-    if not plan.facility:   # a facility endpoint's scheduler is never read (no channel): its envelope said so
-        e, wait = await jobs.first_reading(app, e, call="open_campaign", done="opened")
-        if wait is not None:
-            return CampaignResult(phase="busy", reason=wait[0], terms=plan.terms,
-                                  envelope=jobs.envelope_info(app, e), notice=wait[1])
     try:
         led.reserve_job(e["id"], job_id, session=app.session_token, worst_case=plan.terms.worst_case,
                         nodes=1, account=plan.account, partition=plan.partition, source="campaign",

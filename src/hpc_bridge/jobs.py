@@ -1199,11 +1199,18 @@ async def first_reading(app: AppCtx, e: dict[str, Any], *, call: str, done: str
     reason, why = (("login_channel_busy", f"hpc-bridge's login channel is busy ({t.error or 'no answer'})") if t.busy
                    else ("meter_unread", f"the scheduler's accounting could not be read just now "
                                          f"({t.error or 'no answer'})"))
-    return e, (reason, (f"Not {done} yet, and not refused: {why}, and envelope {e['id']} admits nothing until what "
-                        "else the user runs has been read once. The envelope stays open with the user's yes on it: "
-                        f"call {call} again with the same arguments in about {LOGIN_BUSY_WAIT_S:.0f} s — no new yes "
-                        "is needed unless that answer asks for one."
-                        + ("" if t.busy else " If it keeps answering this, the accounting is down: tell the user.")))
+    return e, (reason, wait_words(e, f"{why}, and envelope {e['id']} admits nothing until what else the user runs has "
+                                     "been read once", call=call, done=done,
+                                  tail="" if t.busy else " If it keeps answering this, the accounting is down: tell "
+                                                         "the user."))
+
+
+def wait_words(e: dict[str, Any], why: str, *, call: str, done: str, tail: str = "") -> str:
+    """The words of a transient `busy`: nothing done and nothing refused, `why`, the yes kept on open envelope `e` —
+    never a new spend question (review 2026-12, E1)."""
+    return (f"Not {done} yet, and not refused: {why}. Envelope {e['id']} stays open with the user's yes on it: call "
+            f"{call} again with the same arguments in about {LOGIN_BUSY_WAIT_S:.0f} s — no new yes is needed unless "
+            f"that answer asks for one.{tail}")
 
 
 def _limits_refusal(req: EnvelopeRequest | None, e: dict[str, Any] | None, spec: Spec) -> str | None:
@@ -1494,6 +1501,13 @@ async def _write_and_submit(app: AppCtx, e: dict[str, Any], spec: Spec, job_id: 
                             terms: JobTerms) -> JobStatus:
     led = _ledger(app)
     text = job_script(app, job_id=job_id, envelope_id=e["id"], spec=spec, deadline=deadline)
+    if (held := await _login_free(app, LOGIN_BUSY_WAIT_S)) is not None:   # a reading that outlived its wait: busy
+        led.update_job(job_id, state="refused", reason="not submitted: hpc-bridge's login channel was busy")
+        return JobStatus(phase="busy", reason="login_channel_busy", terms=terms,
+                         envelope=envelope_info(app, led.envelope(e["id"]) or e),
+                         notice=wait_words(e, f"{_busy_words(held, LOGIN_BUSY_WAIT_S)}, so its script could not be "
+                                              "written; its reservation was released", call="submit_job",
+                                           done="submitted"))
     try:
         path, digest = await write_job_script(app, job_id, text, session_id=spec.session_id, deadline=deadline)
     except Exception as exc:  # noqa: BLE001 - nothing reached the scheduler: the reservation goes
