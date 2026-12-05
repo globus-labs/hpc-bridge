@@ -62,7 +62,12 @@ AccountSource = Literal["this_call", "earlier_call", "env", "none_set", "none_ne
 #                `exclusive`, parsl's whole node, or a facility endpoint's template)
 SizeSource = Literal["this_call", "earlier_call", "proposed", "partition", "facility"]
 
-_PARTITION_NAME = re.compile(r"^[A-Za-z0-9_.:-]{1,64}$")
+# The value checks of what reaches a scheduler's command line or a shell, in one place (jobs, pool, handoff and
+# scheduler_ops read them; review 2026-12): none of these lets a value become code.
+NAME = re.compile(r"^[A-Za-z0-9_.:-]{1,64}$")                                     # a partition, account, queue
+WALLTIME = re.compile(r"^(\d{1,3}-)?\d{1,3}:\d{2}:\d{2}$")                        # HH:MM:SS or D-HH:MM:SS
+NATIVE_ID = re.compile(r"^[0-9]{1,12}(\[\])?(\.[A-Za-z0-9][A-Za-z0-9.-]{0,63})?$")  # a Slurm or PBS job id
+UUID = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")  # fullmatch it
 
 
 def _positive(v: Any, *, zero: bool = False) -> float | None:
@@ -121,7 +126,7 @@ class PartitionShape(BaseModel):
     @classmethod
     def _safe_name(cls, v: str) -> str:
         v = (v or "").strip().rstrip("*")
-        if not _PARTITION_NAME.match(v):
+        if not NAME.match(v):
             raise ValueError(f"invalid partition name {v!r}")
         return v
 

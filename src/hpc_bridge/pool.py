@@ -58,6 +58,9 @@ from .ledger import (
     RetiredConfig,
 )
 from .models import (
+    NAME,
+    UUID,
+    WALLTIME,
     BatchCounts,
     BatchStatus,
     BlockLeft,
@@ -69,7 +72,7 @@ from .models import (
     EnvelopeInfo,
     EnvelopeRequest,
 )
-from .scheduler_ops import _GC_DIR, _UUID, _release_cmd, _scope_sh
+from .scheduler_ops import _GC_DIR, _release_cmd, _scope_sh
 
 CAMP_ID = re.compile(r"^camp-[0-9a-f]{12}$")
 STATES = ("open", "paused", "aborting", "closed")
@@ -91,8 +94,6 @@ SEND_GRACE_S = 60.0            # an abort is `down` only this long after the las
                                # submit revived a user endpoint and a block in ~18 s)
 REST_EVERY_S = 10.0            # how often a restarted server pulls the chunks it holds no future for
 PHASE = {"open": "open", "paused": "needs_confirmation", "aborting": "draining", "closed": "closed"}
-_WALLTIME = re.compile(r"^(\d{1,3}-)?\d{1,3}:\d{2}:\d{2}$")
-_NAME = re.compile(r"^[A-Za-z0-9_.:-]{1,64}$")
 _KEYS = frozenset({"max_blocks", "walltime", "task_walltime_s", "partition", "account", "nodes", "cores", "memory_gb",
                    "gpus", "whole_node", "workers_per_node", "max_idletime"})
 _SERVERS = {
@@ -243,7 +244,7 @@ def shortest_life_s(idle_s: float, drain_s: float | None, walltime_s: float) -> 
 # ---- the login-node commands (run over the free login shape, never a fresh SSH) --------------------------------------
 
 def _checked(eid: str, token: Any) -> int:
-    if not _UUID.fullmatch(eid or ""):
+    if not UUID.fullmatch(eid or ""):
         raise ValueError(f"not an endpoint id: {eid!r}")
     n = block_number(token)
     if n is None:
@@ -506,7 +507,7 @@ def parse_pool(raw: Any) -> PoolSpec:
     wt = raw.get("walltime")
     if wt is None:
         raise PoolRefusal("walltime is required: each block's walltime, HH:MM:SS")
-    if not isinstance(wt, str) or not _WALLTIME.match(wt):
+    if not isinstance(wt, str) or not WALLTIME.match(wt):
         raise PoolRefusal(f"invalid walltime {wt!r}: HH:MM:SS (or D-HH:MM:SS)")
     wall_s = float(_parse_hhmmss(wt))
     if wall_s <= 0:
@@ -528,7 +529,7 @@ def parse_pool(raw: Any) -> PoolSpec:
                           "multi-node pools are not built")
     for k in ("partition", "account"):
         v = raw.get(k)
-        if v is not None and (not isinstance(v, str) or not _NAME.match(v)):
+        if v is not None and (not isinstance(v, str) or not NAME.match(v)):
             raise PoolRefusal(f"invalid {k} {v!r}: a scheduler name (letters, digits, _ . : -)")
     _upd, bad = resources.requested(cores=raw.get("cores"), memory_gb=raw.get("memory_gb"), gpus=raw.get("gpus"),
                                     whole_node=raw.get("whole_node"))

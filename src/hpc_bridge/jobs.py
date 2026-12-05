@@ -68,6 +68,9 @@ from .ledger import (
     unit_clash,
 )
 from .models import (
+    NAME,
+    NATIVE_ID,
+    WALLTIME,
     BatchStatus,
     BlockLeft,
     CancelResult,
@@ -111,10 +114,7 @@ def unit_refusal(e: dict[str, Any], unit: str) -> str | None:
         return None
     return (f"this is counted in {unit} and envelope {e['id']} in {theirs}, which cannot be added together: pick a "
             f"partition the envelope counts in {theirs}, or open another envelope for it once this one has closed")
-_VALID_NAME = re.compile(r"^[A-Za-z0-9_.:-]{1,64}$")
-_WALLTIME = re.compile(r"^(\d{1,3}-)?\d{1,3}:\d{2}:\d{2}$")
 _ARRAY = re.compile(r"^\d{1,6}(-\d{1,6})?(,\d{1,6}(-\d{1,6})?){0,63}(%\d{1,5})?$")
-_NATIVE = re.compile(r"^[0-9]{1,12}(\[\])?(\.[A-Za-z0-9][A-Za-z0-9.-]{0,63})?$")
 # What the REAL sbatch / qsub prints for a job it took (read only from the submit's own output, never a command's):
 # Slurm `Submitted batch job N` or `N[;cluster]` (--parsable); PBS `<seq>[[]].<server>` — a server name starts with a
 # letter, so `3.14` or `10.0.0.1` is never a receipt (review A1).
@@ -318,7 +318,7 @@ def _link_block(app: AppCtx, led: Ledger, jobs: list[dict[str, Any]]) -> None:
     (it is the reservation, not an unledgered job); every other parsl pilot still counts (review B1)."""
     rt = app.shapes.get("compute")
     bj = str(getattr(rt, "block_job", None) or "") if rt is not None else ""
-    if not bj or not _NATIVE.match(bj) or any(_base(j.get("native_id")) == _base(bj) for j in jobs
+    if not bj or not NATIVE_ID.match(bj) or any(_base(j.get("native_id")) == _base(bj) for j in jobs
                                                if j.get("native_id")):
         return
     pools = [j for j in jobs if j.get("source") == "pool_block" and j.get("state") in JOB_LIVE
@@ -625,16 +625,16 @@ def spec_of(app: AppCtx, *, command: Any, session_id: str, account: Any, partiti
         raise JobRefusal(str(exc)) from None
     uec = _default_uec(app)
     for name, v in (("partition", partition), ("account", account)):
-        if v is not None and (not isinstance(v, str) or not _VALID_NAME.match(v)):
+        if v is not None and (not isinstance(v, str) or not NAME.match(v)):
             raise JobRefusal(f"invalid {name} {v!r}: must match [A-Za-z0-9_.:-]{{1,64}}")
     part = partition if partition is not None else (uec.get("partition") or None)
     acct = account if account is not None else (uec.get("account") or None)
-    if part is not None and not _VALID_NAME.match(str(part)):
+    if part is not None and not NAME.match(str(part)):
         part = None
-    if acct is not None and not _VALID_NAME.match(str(acct)):
+    if acct is not None and not NAME.match(str(acct)):
         acct = None
     wt = walltime if walltime is not None else (uec.get("walltime") or "00:30:00")
-    if not isinstance(wt, str) or not _WALLTIME.match(wt.strip()):
+    if not isinstance(wt, str) or not WALLTIME.match(wt.strip()):
         raise JobRefusal(f"invalid walltime {walltime!r}: HH:MM:SS (or D-HH:MM:SS)")
     wall = float(_parse_hhmmss(wt.strip()))
     if wall <= 0:
@@ -870,7 +870,7 @@ def _receipts_in(sched: str, text: str) -> list[str]:
     out: list[str] = []
     for m in pat.finditer(text or ""):
         nid = next((g for g in m.groups() if g), None)
-        if nid and _NATIVE.match(nid) and nid not in out:
+        if nid and NATIVE_ID.match(nid) and nid not in out:
             out.append(nid)
     return out
 
@@ -1246,7 +1246,7 @@ async def submit_job(app: AppCtx, *, command: Any = None, session_id: str = "def
                         "collapses into Campaign (a pilot block with fan-out inside it): use run_batch on the "
                         "confirmed block.", "mep")
     if exclude_jobs is not None and (not isinstance(exclude_jobs, list)
-                                     or not all(isinstance(x, str) and _NATIVE.match(x) for x in exclude_jobs)):
+                                     or not all(isinstance(x, str) and NATIVE_ID.match(x) for x in exclude_jobs)):
         return _refused("exclude_jobs is a list of scheduler job ids (the ones the notice names)")
     try:
         req = EnvelopeRequest.model_validate(envelope or {})
@@ -1255,11 +1255,11 @@ async def submit_job(app: AppCtx, *, command: Any = None, session_id: str = "def
     if req.site_backstop is not None:
         req.site_backstop = " ".join("".join(ch for ch in req.site_backstop if ch.isprintable()).split())[:160] or None
     for name in (req.accounts or []) + (req.partitions or []):
-        if not _VALID_NAME.match(name):
+        if not NAME.match(name):
             return _refused(f"envelope: invalid name {name!r}")
     await reconcile_pending(app)   # a hand submit still open: its jobs are on the ledger before anything is admitted
     if adopt is not None:
-        if not isinstance(adopt, str) or not _NATIVE.match(adopt):
+        if not isinstance(adopt, str) or not NATIVE_ID.match(adopt):
             return _refused(f"invalid adopt {adopt!r}: a scheduler job id")
         return await _adopt_existing(app, adopt, req=req, confirm_spend=confirm_spend)
     try:
@@ -1671,14 +1671,14 @@ async def _scancel(app: AppCtx, natives: list[str], *, pending_only: bool = Fals
     such form, so the jobs and array subjobs of `natives` still queued, held or waiting are listed first (`qselect -T
     -s QHW`, which lists an array's subjobs and never its parent, whose qdel would end its running subjobs too) and
     only those are qdel'd: a running job runs on (review 2026-12, #4). A cancel by name honours it too."""
-    ids = [n for n in natives if _NATIVE.match(n)]
+    ids = [n for n in natives if NATIVE_ID.match(n)]
     by_name = [n for n in (names or []) if JOB_ID.match(n)]
     if (not ids and not by_name) or not _can_reach(app):
         return Cancelled()
     cmd = f"{meter._bound()}set -f; "
     if scheduler_of(app) == "pbs":
         if ids and pending_only:
-            mine = "|".join(sorted({_base(i) for i in ids}))   # digits only (_NATIVE)
+            mine = "|".join(sorted({_base(i) for i in ids}))   # digits only (NATIVE_ID)
             cmd += (f"__q=$(__hb_bound qselect -T -s QHW -u {_USER} 2>&1); __rc=$?; __r=''; "
                     f"if [ \"$__rc\" -eq 0 ]; then __q=$(printf '%s\\n' \"$__q\" | grep -E '^({mine})(\\.|\\[)'); "
                     "if [ -n \"$__q\" ]; then __r=$(__hb_bound qdel $__q 2>&1); __rc=$?; fi; else __r=$__q; fi; "
@@ -2075,7 +2075,7 @@ READ_BATCH = 100   # requests one login call reads; what is left is read by the 
 async def _read_requests(app: AppCtx, natives: list[str]) -> dict[str, _Request]:
     """Up to READ_BATCH jobs' requests in ONE login call (each read bounded)."""
     sched = scheduler_of(app)
-    ids = [n for n in natives if _NATIVE.match(n)]
+    ids = [n for n in natives if NATIVE_ID.match(n)]
     if not ids:
         return {}
     cmd = (f"{meter._bound()}set -f; for __j in {' '.join(shlex.quote(n) for n in ids[:READ_BATCH])}; do "
@@ -2198,7 +2198,7 @@ async def _adopt_from(app: AppCtx, h: dict[str, Any], e: dict[str, Any] | None, 
     before_ok, after_ok = "HPCB_BEFORE_OK" in raw, "HPCB_AFTER_OK" in raw
     ended = "HPCB_CMD_ENDED" in raw
     body = raw.split("HPCB_NEW_BEGIN", 1)[-1].split("HPCB_NEW_END", 1)[0]
-    new = [x.strip() for x in body.splitlines() if _NATIVE.match(x.strip())]
+    new = [x.strip() for x in body.splitlines() if NATIVE_ID.match(x.strip())]
     fresh = [x for x in new if _base(x) not in known and x not in excluded and _base(x) not in excluded]
     res.found = bool(new)
     now = _now()

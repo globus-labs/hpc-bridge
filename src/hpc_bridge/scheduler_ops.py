@@ -26,7 +26,7 @@ from .config import PROVISION_GRACE_S
 from .context import AppCtx, _has_login_shape
 from .facility.endpoint_venv import WORKER_SAID
 from .facility.remote import BLOCK_REQUEST_LOG, block_number
-from .models import ShellOutcome, Submission
+from .models import UUID, ShellOutcome, Submission
 from .runner import _RECEIPT, SubmitAnswer, block_error, cut_tail, submit_answer
 
 LoginRunner = Callable[[str], Awaitable[ShellOutcome]]
@@ -43,10 +43,10 @@ def _scope_sh(eid: str, scope: Scope) -> str:
     about (batch phase 2b: a handed-off pool): the ids given (UUIDs only), and the user endpoints whose own log
     names one of the block requests given (BLOCK_REQUEST_LOG + the number, read to the end of the line — the template's
     endpoint_setup line, as the stop's evidence finds a user endpoint). Built only from a UUID and whole numbers."""
-    ueps = [u for u in scope[0] if _UUID.fullmatch(u or "")]
+    ueps = [u for u in scope[0] if UUID.fullmatch(u or "")]
     nums = [n for n in (block_number(b) for b in scope[1]) if n is not None]
     out = f"x={shlex.quote(' '.join(f'uep.{eid}.{u}' for u in ueps))}; "
-    if nums and _UUID.fullmatch(eid or ""):
+    if nums and UUID.fullmatch(eid or ""):
         pats = " ".join(f"-e {shlex.quote(BLOCK_REQUEST_LOG + str(n) + '$')}" for n in nums)
         out += (f'x="$x $(grep -lE {pats} -- "{_GC_DIR}"/uep.{eid}.*/endpoint.log 2>/dev/null '
                 "| sed 's#/endpoint[.]log$##; s#.*/##' | tr '\\n' ' ')\"; ")
@@ -251,7 +251,7 @@ def _request_cmd(eid: str, request: int | None) -> str:
     (no pilot of it to tell). "" with no block request (an endpoint configured before the template named one) or an
     endpoint id that is not a UUID; `request` only gates it (the reader compares the numbers). Read-only; built only
     from a UUID and a whole number, and a failed read only leaves the lookup out (`|| true`), never the rows."""
-    if block_number(request) is None or not _UUID.fullmatch(eid or ""):
+    if block_number(request) is None or not UUID.fullmatch(eid or ""):
         return ""
     return (f"printf '%s\\n' \"$o\" | HPCB_GC=\"{_GC_DIR}\" awk -v q={shlex.quote(BLOCK_REQUEST_LOG)} "
             f"-v L={_REQUEST_LINES} -v e={eid} {shlex.quote(_REQUEST_AWK)} 2>/dev/null || true")
@@ -280,7 +280,7 @@ def _user_endpoint_logs(app: AppCtx | None, block: object = None, eid: str | Non
     if app is None or not _has_login_shape(app):
         return None
     eid = eid or getattr(getattr(app, "state", None), "endpoint_id", None)
-    if not (isinstance(eid, str) and _UUID.fullmatch(eid)):
+    if not (isinstance(eid, str) and UUID.fullmatch(eid)):
         return None
     logs = f"{_GC_DIR}/uep.{eid}.*/endpoint.log"
     if (n := block_number(block)) is not None and getattr(app.facility, "logs_block_requests", False) is True:
@@ -342,7 +342,7 @@ def _refusal_cmd(eid: str, block: int | None) -> str:
     a cut through a multibyte character can never fail the probe's task. Read-only; built only from a UUID and a whole
     number."""
     n = block_number(block)
-    if n is None or not _UUID.fullmatch(eid or ""):
+    if n is None or not UUID.fullmatch(eid or ""):
         return ""
     want = shlex.quote(BLOCK_REQUEST_LOG + str(n))
     return (f'; grep -lF -e {want} -- "{_GC_DIR}"/uep.{eid}.*/endpoint.log 2>/dev/null | while IFS= read -r f; do '
@@ -917,7 +917,7 @@ async def _probe_pilots_over_login(app: AppCtx, eid: str, elapsed_s: float, run_
     rows = _pilot_rows(stdout)
     # a pilot's user endpoint, only when it reads as a whole id (a path cut short, or a wrapped record unjoined, names
     # none: unknown — a candidate, never "another's"); and the block request each user endpoint was started for
-    pilot_dir = {w[1]: w[2] for w in meta if w[0] == "HPCB_DIR" and len(w) > 2 and _UUID.fullmatch(w[2])}
+    pilot_dir = {w[1]: w[2] for w in meta if w[0] == "HPCB_DIR" and len(w) > 2 and UUID.fullmatch(w[2])}
     told = _request_cmd(eid, request) != ""  # the probe asked which block request each user endpoint was started for
     # (from the listed pilots' user endpoints, and — past the grace — from the log naming this request, `_refusal_cmd`;
     # read only where the template names block requests, so `request` is the number they are compared with)
@@ -1022,7 +1022,6 @@ async def _augment_provisioning_notice(app: AppCtx, eid: str, notice: str, elaps
 # task to the queue more than about a second after returning its id, and its start request to reach the manager more
 # than 35 s late — and the stop reads this only where a new life starts no block without a task (`init_blocks` 0).
 
-_UUID = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
 _DIGITS = re.compile(r"[0-9]+")  # never str.isdigit: it takes '²', which int() refuses
 _LOCAL_TIME = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}")
 # Between the two samples: well past the manager's reap (a 1 s command-queue poll) and the revival it logs at once.
@@ -1089,7 +1088,7 @@ def _uep_evidence_cmd(eid: str, blocks: Collection[int], *, gap_s: float | None 
     Read-only. Built from validated values only: `eid` must be a UUID and every block a whole number in range (else a
     ValueError); a user endpoint's id is read from its directory name and used only when it is a UUID's characters,
     inside double quotes or as awk data; times reach `date` only as the digits and separators the awk pattern took."""
-    if not _UUID.fullmatch(eid or ""):
+    if not UUID.fullmatch(eid or ""):
         raise ValueError(f"not an endpoint id: {eid!r}")
     if not blocks or not all(block_number(b) is not None for b in blocks):
         raise ValueError("block requests must be whole numbers in range")
@@ -1194,19 +1193,19 @@ def _read_samples(stdout: str) -> dict[str, _Sample]:
             s["now"] = (lo, lo if ns else lo + 1.0)
         elif tag == "HPCB_FAIL":
             s["failed"].add(rest[0])
-            if rest[0] == "read" and len(rest) == 2 and _UUID.fullmatch(rest[1]):
+            if rest[0] == "read" and len(rest) == 2 and UUID.fullmatch(rest[1]):
                 s["unreadable"].add(rest[1])
-        elif (tag == "HPCB_UEP" and len(rest) == 15 and _DIGITS.fullmatch(rest[0]) and _UUID.fullmatch(rest[1])
+        elif (tag == "HPCB_UEP" and len(rest) == 15 and _DIGITS.fullmatch(rest[0]) and UUID.fullmatch(rest[1])
               and all(_DIGITS.fullmatch(x) for x in rest[2:9]) and (rest[9] == "-" or _DIGITS.fullmatch(rest[9]))
               and ((rest[10], rest[11]) == ("-", "-") or _LOCAL_TIME.fullmatch(f"{rest[10]} {rest[11]}"))
               and (rest[12] == "-" or _DIGITS.fullmatch(rest[12])) and rest[13] in ("0", "1")
               and (rest[14] == "-" or (_DIGITS.fullmatch(rest[14]) and len(rest[14]) == 6))):
             s["ueps"].setdefault(int(rest[0]), []).append(tuple(rest[1:]))
-        elif tag == "HPCB_PS" and len(rest) == 2 and _UUID.fullmatch(rest[0]) and _DIGITS.fullmatch(rest[1]):
+        elif tag == "HPCB_PS" and len(rest) == 2 and UUID.fullmatch(rest[0]) and _DIGITS.fullmatch(rest[1]):
             s["ps"][rest[0]] = rest[1]
-        elif tag == "HPCB_PID" and len(rest) == 2 and _UUID.fullmatch(rest[0]):
+        elif tag == "HPCB_PID" and len(rest) == 2 and UUID.fullmatch(rest[0]):
             s["pid"][rest[0]] = rest[1]
-        elif (tag == "HPCB_MGR" and len(rest) == 6 and _UUID.fullmatch(rest[0]) and _DIGITS.fullmatch(rest[1])
+        elif (tag == "HPCB_MGR" and len(rest) == 6 and UUID.fullmatch(rest[0]) and _DIGITS.fullmatch(rest[1])
               and _DIGITS.fullmatch(rest[3]) and _DIGITS.fullmatch(rest[5])
               and all(x == "-" or _DIGITS.fullmatch(x) for x in (rest[2], rest[4]))):
             s["mgr"][rest[0]] = tuple(rest[1:])
