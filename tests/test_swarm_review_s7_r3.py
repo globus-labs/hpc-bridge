@@ -12,6 +12,9 @@
    anywhere in it (a regex refused `echo "$(grep -c qsub log)"`, and missed a function whose body held a `${…}`).
    A command named by a variable (`$X a.sh`) is not seen; the refusal and the docs say what is read.
 4. (M2) The refusal says what the command runs, never that a read "would bill".
+5. (S4) Jobs mode's cancel knows another facility's job by the endpoint its envelope was made through, then by its
+   facility's name: the same endpoint connected under another name is the same scheduler. An envelope's drain sends
+   nothing to a scheduler (it admits nothing more), so it is allowed from anywhere.
 """
 from __future__ import annotations
 
@@ -259,3 +262,46 @@ async def test_a_function_with_a_parameter_expansion_never_submits_from_the_node
     assert "would bill" not in (out.notice or "") and "qsub" in (out.notice or ""), out.notice
     read = await _on(w, W1, h, 'echo "$(grep -c qsub /dev/null)"')
     assert read.phase == "complete", read
+
+
+# ---- 5. (S4) another facility's job: known by its endpoint, and a drain sends nothing ----------------------------------
+
+def _envelope_with_a_running_job(w, *, facility: str, endpoint_id: str, hexid: str) -> str:
+    import time
+
+    from hpc_bridge import batch
+    from hpc_bridge.ledger import Ledger
+
+    led = w.app.ledger or Ledger.open()
+    w.app.ledger = led
+    led.add_envelope(f"env-{hexid}", facility=facility, account=None, unit="node-hours", cap=4.0,
+                     deadline=time.time() + 3600, approved_by="s", owner=batch.owner_of(w.app), endpoint_id=endpoint_id)
+    native = w.sched.add_job(name=f"hpcb-job-{hexid}", state="RUNNING", nodes=1, start_time=w.clock.t)
+    led.reserve_job(f"env-{hexid}", f"job-{hexid}", session="s", worst_case=1.0, native_id=f"{native}.pbsserver",
+                    state="running", ignore_owner=True)
+    return str(native)
+
+
+async def test_a_cancel_through_the_same_endpoint_under_another_name_is_not_refused(tmp_path, monkeypatch):
+    w = pbs_world(tmp_path)
+    native = _envelope_with_a_running_job(w, facility="aurora-small", endpoint_id=w.app.state.endpoint_id,
+                                          hexid="0000000000aa")
+    w.app.machine = "aurora"                                     # the same endpoint, connected under an alias
+    res = await _as(w.app, None, "cancel", id="job-0000000000aa", mode="abort")
+    assert res.status != "refused", res.notice
+    assert any(native in " ".join(c) for c in w.sched.calls("qdel")), w.sched.calls("qdel")
+
+
+async def test_another_endpoints_job_is_refused_and_its_envelopes_drain_sends_nothing(tmp_path, monkeypatch):
+    from hpc_bridge.ledger import Ledger
+
+    w = pbs_world(tmp_path)
+    _envelope_with_a_running_job(w, facility="polaris", endpoint_id="0be1f2a3-0000-4000-8000-000000000001",
+                                 hexid="0000000000bb")
+    for ident, mode in (("job-0000000000bb", "drain"), ("job-0000000000bb", "abort"), ("env-0000000000bb", "abort")):
+        res = await _as(w.app, None, "cancel", id=ident, mode=mode)
+        assert res.status == "refused" and "polaris" in (res.notice or ""), (ident, mode, res)
+    res = await _as(w.app, None, "cancel", id="env-0000000000bb", mode="drain")   # admits nothing more: no qdel
+    assert res.status != "refused", res.notice
+    assert w.sched.calls("qdel") == []
+    assert Ledger.open().envelope("env-0000000000bb")["state"] == "draining"
