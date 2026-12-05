@@ -1650,7 +1650,6 @@ class Cancelled:
     """What the scheduler said to a cancel. What the cancel DID is read from each job's state after it (`_cancel_words`)
     — scancel answers rc 0 for a job that had already ended (probe r1). `failed`: what it said, for each id it was sent,
     when it answered non-zero."""
-    ok: list[str] = field(default_factory=list)
     failed: dict[str, str] = field(default_factory=dict)
     text: str = ""
 
@@ -1704,9 +1703,7 @@ async def _scancel(app: AppCtx, natives: list[str], *, pending_only: bool = Fals
     rc = re.search(r"HPCB_CAN_RC=(\d+)", raw)
     m_said = re.search(r"HPCB_CAN_SAID (.*)", raw)
     words_said = m_said.group(1) if m_said else ""
-    if rc is not None and rc.group(1) == "0":
-        said.ok = list(ids)
-    elif ids:
+    if ids and (rc is None or rc.group(1) != "0"):
         said.failed = {i: words_said.strip() or f"rc {rc.group(1) if rc else '?'}" for i in ids}
     return said
 
@@ -1917,7 +1914,7 @@ def open_hand(app: AppCtx, e: dict[str, Any], session: session_shell.Session) ->
     token = secrets.token_hex(6)
     hd = f"{session.state_dir}/hands/{token}"
     led.add_hand(token, envelope_id=e["id"], facility=facility_key(app), session=app.session_token,
-                 mark_path=f"{hd}/after", shim_dir="", before=[])
+                 mark_path=f"{hd}/after")
     row = next((h for h in led.hands(facility=facility_key(app)) if h["token"] == token), None)
     assert row is not None
     return row
@@ -2137,7 +2134,6 @@ class HandResult:
     jobs: list[JobInfo] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
     found: bool = False     # the command submitted something: a job of the user's appeared while it ran
-    closed: bool = False
     pending: list[str] = field(default_factory=list)   # jobs that appeared, not yet adopted (read-only, or unread)
     running: bool = False   # the command has not ended (no `after` snapshot yet)
 
@@ -2212,7 +2208,6 @@ async def _adopt_from(app: AppCtx, h: dict[str, Any], e: dict[str, Any] | None, 
                              "hpc-bridge did not start).")
             if adopt:
                 led.update_hand(token, state="closed", note="no after snapshot")
-                res.closed = True
             return res
         res.running = True
         return res
@@ -2222,7 +2217,6 @@ async def _adopt_from(app: AppCtx, h: dict[str, Any], e: dict[str, Any] | None, 
                          "start).")
         if adopt:
             led.update_hand(token, state="closed", note="no before snapshot")
-            res.closed = True
         return res
     if not adopt or e is None:
         res.pending = fresh
@@ -2273,7 +2267,6 @@ async def _adopt_from(app: AppCtx, h: dict[str, Any], e: dict[str, Any] | None, 
         res.pending = pending
     elif adopt:
         led.update_hand(token, state="closed")
-        res.closed = True
     res.jobs = [job_info(j) for j in led.jobs(envelope_id=e["id"]) if j.get("hand") == token]
     return res
 

@@ -1681,12 +1681,13 @@ class Ledger:
 
     # -- hand submits in flight (D2): what a reconciliation needs, whatever the command's outcome ----------------
     def add_hand(self, token: str, *, envelope_id: str, facility: str | None, session: str, mark_path: str,
-                 shim_dir: str, before: list[str], now: float | None = None) -> None:
+                 now: float | None = None) -> None:
+        """An approved hand submit, recorded before its command is sent (the `shim_dir` and `before` columns are left
+        from the hold design D2's round 3 removed: always empty)."""
         with self._tx() as c:
             c.execute("insert into hand (token, envelope_id, facility, session, mark_path, shim_dir, before, "
-                      "created_at, state) values (?,?,?,?,?,?,?,?,'open')",
-                      (token, envelope_id, facility, session, mark_path, shim_dir, json.dumps(before),
-                       time.time() if now is None else now))
+                      "created_at, state) values (?,?,?,?,?,'','[]',?,'open')",
+                      (token, envelope_id, facility, session, mark_path, time.time() if now is None else now))
 
     def hands(self, *, facility: str | None = None, states: Iterable[str] = ("open",)) -> list[dict[str, Any]]:
         st = list(states)

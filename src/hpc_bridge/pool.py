@@ -47,6 +47,7 @@ from . import batch, jobs, notices, resources, session_shell, warmth
 from .config import _parse_hhmmss
 from .context import AppCtx, _has_login_shape, _no_facility_bound
 from .facility.remote import BLOCK_MAX, BLOCK_REQUEST_LOG, block_number
+from .jobs import _g, _iso
 from .ledger import (
     ENVELOPE_ADMITTING,
     HOLDING,
@@ -580,14 +581,6 @@ def _led(app: AppCtx) -> Any:
 
 def _eid(app: AppCtx) -> str:
     return str(app.state.endpoint_id or "")
-
-
-def _iso(t: float | None) -> str | None:
-    return jobs._iso(t)
-
-
-def _g(x: float) -> str:
-    return jobs._g(x)
 
 
 def _owner_row(camp: dict[str, Any]) -> Owner:
@@ -1452,10 +1445,6 @@ def _names_of(led: Any, live: _Live, bid: str) -> set[str]:
     return live.names[bid]
 
 
-def _env_rec(b: dict[str, Any]) -> dict[str, Any] | None:
-    return batch._env_rec(b)
-
-
 def _admit(app: AppCtx, camp: dict[str, Any]) -> int:
     """Fill the campaign's window: each free task takes the next chunk of the batch with the fewest tasks out (round
     robin), reserved in the ledger (BEGIN IMMEDIATE: open, this session's, not retired, a free slot) and sent to the
@@ -1499,7 +1488,7 @@ def _admit(app: AppCtx, camp: dict[str, Any]) -> int:
         script = chunk_script(str(b["command"]), [(t.index, t.attempt, t.row) for t in rows],
                               results_dir=str(b["results_dir"]), batch_id=b["id"],
                               task_walltime_s=float(b["task_walltime_s"]), session=session,
-                              names=_names_of(led, live, b["id"]), env_rec=_env_rec(b), chunk=chunk,
+                              names=_names_of(led, live, b["id"]), env_rec=batch._env_rec(b), chunk=chunk,
                               need_left_s=need)
         try:
             fut = live.runner.submit(script)
