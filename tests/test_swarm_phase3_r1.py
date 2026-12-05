@@ -198,19 +198,19 @@ async def test_any_failure_while_submitting_closes_the_swarm_and_frees_the_coord
 
 async def test_a_failure_after_the_qsub_finds_the_job_by_its_name_and_goes_on(tmp_path, monkeypatch):
     # stage B round 4: a qsub whose answer was lost is decided by its job's full name — found, the swarm goes on
-    from hpc_bridge import swarm_nodes
+    from hpc_bridge import swarm_sched
 
     g = _fake_globus(monkeypatch)
     w = pbs_world(tmp_path)
     sid = (await _ask(w)).swarm.swarm_id
     assert _user_confirms(g, sid).ok
-    real = swarm_nodes._qsub
+    real = swarm_sched._qsub
 
     async def lost(*a, **kw):
         await real(*a, **kw)                                                   # the qsub went through…
         raise ConnectionError("the answer was lost")                           # …and its answer never came back
 
-    monkeypatch.setattr(swarm_nodes, "_qsub", lost)
+    monkeypatch.setattr(swarm_sched, "_qsub", lost)
     out = await _as(w.app, COORD, "open_swarm", swarm_id=sid)
     native = str(swarm_job(w)["id"])
     assert out.phase == "open" and out.job is not None and out.job.native_id.split(".")[0] == native, out
@@ -223,13 +223,13 @@ _RAN = re.compile(r"`(qdel|scancel) \S+` ran\b|\bRan `")
 
 
 async def test_a_qdel_with_no_listing_back_is_owed_again_and_never_said_to_have_run(tmp_path, monkeypatch):
-    from hpc_bridge import swarm_nodes
+    from hpc_bridge import swarm_nodes, swarm_sched
 
     g = _fake_globus(monkeypatch)
     w = pbs_world(tmp_path)
     out = await _running(w, g, monkeypatch)
     sid, native = out.swarm.swarm_id, out.job.native_id
-    real = swarm_nodes._login_run
+    real = swarm_sched._login_run
     busy = {"left": 1}
 
     async def busy_once(app, cmd, *a, **kw):
@@ -238,7 +238,8 @@ async def test_a_qdel_with_no_listing_back_is_owed_again_and_never_said_to_have_
             return ""                                                          # the login session was busy
         return await real(app, cmd, *a, **kw)
 
-    monkeypatch.setattr(swarm_nodes, "_login_run", busy_once)
+    for mod in (swarm_sched, swarm_nodes):
+        monkeypatch.setattr(mod, "_login_run", busy_once)
     first = await _as(w.app, COORD, "cancel", id=sid, mode="abort")
     assert not _RAN.search(first.notice or "") and "could not be sent yet" in (first.notice or ""), first
     row = _ledger().swarm(sid)
@@ -483,7 +484,7 @@ def test_each_schedulers_job_script_parses_and_slurms_starts_its_counterparts_wi
     # found by the Linux check (stage B round 1): srun's launch line ends in `&`, and `then … &; fi` is a syntax error
     from types import SimpleNamespace
 
-    from hpc_bridge import swarm_nodes
+    from hpc_bridge import swarm_sched
     from hpc_bridge.models import SwarmTerms
     from tests.swarm_world import BASH
 
@@ -494,7 +495,7 @@ def test_each_schedulers_job_script_parses_and_slurms_starts_its_counterparts_wi
     app = SimpleNamespace(facility=SimpleNamespace(profile=SimpleNamespace(scheduler_options=None)),
                           scratch_root=str(tmp_path / "scratch"))
     row = {"id": "swm-0123456789ab", "terms": json.dumps(terms.model_dump(mode="json"))}
-    text = swarm_nodes.job_script(app, row, job_id="job-0123456789ab", envelope_id="env-0123456789ab",
+    text = swarm_sched.job_script(app, row, job_id="job-0123456789ab", envelope_id="env-0123456789ab",
                                   mailbox="0b7c9a52-1d3e-4f60-8a71-92b3c4d5e6f7", deadline_at=2e9)
     jobdir = tmp_path / "scratch" / "jobs" / "job-0123456789ab"
     jobdir.mkdir(parents=True)

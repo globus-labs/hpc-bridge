@@ -396,13 +396,13 @@ async def test_18_hpc_bridges_own_shared_sessions_still_queue_their_reads():
     """Review round 2 (probe test_p1): the swarm's own login session (`_hpc-bridge-swarm`) is hpc-bridge's, shared on
     purpose. A second read during the first's sync-wait was refused, and `_user_jobs` read the empty refusal as "the
     user runs no jobs" — so the envelope's baseline excluded nothing. Only an agent's call is refused."""
-    from hpc_bridge import swarm_nodes
+    from hpc_bridge import swarm_sched
 
     app, runners = _slow_app(timeout=5.0)
-    first = asyncio.create_task(swarm_nodes._login_run(app, "squeue -h -o '%i|%T' # the loop's read"))
+    first = asyncio.create_task(swarm_sched._login_run(app, "squeue -h -o '%i|%T' # the loop's read"))
     while not runners or not runners[0].futures:
         await asyncio.sleep(0.01)
-    baseline = asyncio.create_task(swarm_nodes._user_jobs(app, "slurm", {"endpoint_id": app.state.endpoint_id}))
+    baseline = asyncio.create_task(swarm_sched._user_jobs(app, "slurm", {"endpoint_id": app.state.endpoint_id}))
     for _ in range(100):
         if len(runners[0].futures) > 1:
             break

@@ -726,7 +726,7 @@ _ADDED_COLUMNS = {"batch": [("owner_start", "text"), ("want_at", "real"),
                   # swarm phase 3: its job ('submitting' while a process holds the submit), envelope, its mailbox on
                   # the exchange (each counterpart's one "started" message), the owner's heartbeat, the coordinator's
                   # last call, the job's start (stime), and where a
-                  # closing swarm's stop is (`stop`, one of swarm_nodes.STOPS; `stop_at` when it was made: a drain
+                  # closing swarm's stop is (`stop`, one of swarm_sched.STOPS; `stop_at` when it was made: a drain
                   # counts from it, and a job that ended after it reads by it,
                   # `stop_step_at` when its last step — the TERM, the qdel — went out)
                   # (stage B r3) the exchange's token the user's confirmation sign-in gave, and when it expires: kept
@@ -1850,9 +1850,9 @@ class Ledger:
     def _close_swarm(self, c: sqlite3.Connection, swarm_id: str, reason: str, at: float,
                      drain_at: float | None = None) -> None:
         """Close a swarm — or, while a job of it may still bill (its job id, or a submit in flight), mark it `closing`
-        with its stop owed: `qdel_due` (swarm_nodes.end_job ends the job and closes the swarm once the scheduler lists
+        with its stop owed: `qdel_due` (swarm_sched.end_job ends the job and closes the swarm once the scheduler lists
         the job no more), or with `drain_at` (its deadline, D15) `drain_due` from then — TERM, the grace, then the job
-        ends (swarm_nodes.run_stops). Either way its tokens are deleted and its handles retired."""
+        ends (swarm_sched.run_stops). Either way its tokens are deleted and its handles retired."""
         r = c.execute("select job_id, state from swarm where id = ?", (swarm_id,)).fetchone()
         if r is None or r["state"] == "closed":
             return
@@ -1977,7 +1977,7 @@ class Ledger:
             r = c.execute("select * from swarm where id = ?", (swarm_id,)).fetchone()
         return None if r is None else dict(r)
 
-    # -- swarm phase 3: the swarm's job, its nodes, handles and commands (hpc_bridge.swarm_nodes) ---------------------
+    # -- swarm phase 3: the swarm's job, its nodes, handles and commands (hpc_bridge.swarm_sched, swarm_nodes) --------
     def swarms(self, *, facility: str | None = None, states: Iterable[str] | None = None) -> list[dict[str, Any]]:
         q, args = "select * from swarm where 1=1", list[Any]()
         if facility is not None:

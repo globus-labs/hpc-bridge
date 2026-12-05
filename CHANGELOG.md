@@ -111,6 +111,17 @@ installed plugin only when that version changes); git tags mark releases.
     known yet", and what is missing (never 0), rather than estimating from its times.
 - A swarm's node reads `lost` after three missed renewals (3 min), as it did after three missed heartbeats: the
   renewal's answer is now the counterpart's sign of life.
+- **Internal: `swarm_nodes.py` is split in two, with no behaviour change** (the 2026-12 code review, slice 7; vault
+  `Modules/swarm_sched.md`, `Modules/swarm_nodes.md`). Its 2,186 lines were the swarm's job and its nodes in one
+  module. The code moved as it was:
+  - `swarm_sched.py` has the swarm's job on the scheduler: the counterpart's install, the job script, the submit and
+    its outcome, reading and metering the job, ending it (qdel, drain, the stop's steps), the sweeper, and the stop's
+    question. It never imports `swarm_nodes`.
+  - `swarm_nodes.py` has the nodes over the exchange: assignment, node commands, release, `cancel("swm-…")`,
+    `status("swm-…")`, the owner's tick (renewals, adoption, lost nodes, the dead-man rule) and its loop. It imports
+    what it uses from `swarm_sched`.
+  - A test that patches a `swarm_sched` name that `swarm_nodes` imports (the clock `_now`, `CALL_TIMEOUT_S`,
+    `_login_run`, `_read_job`) patches it in both modules.
 
 ### Removed
 - **The counterparts' pushed events, but one.** Heartbeats, command exits, `lease_stale`, `node_free` and `ending`

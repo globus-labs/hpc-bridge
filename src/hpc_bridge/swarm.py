@@ -7,12 +7,12 @@ account) and its worst case, and opens only after the USER confirms those exact 
 `hpc-bridge confirm <swarm_id>`, a fresh Globus sign-in in their browser (hpc_bridge.confirm). A yes the agent relays
 (confirm_spend) never opens one: a harness can run tool calls with no prompt, so a tool call proves nothing about the
 user. A swarm is one job the agents share, for a client that names its agents (`_meta`): others are refused at ask.
-Collecting the user's confirmation submits the swarm's one job (hpc_bridge.swarm_nodes), on the facility and endpoint
+Collecting the user's confirmation submits the swarm's one job (hpc_bridge.swarm_sched), on the facility and endpoint
 it was asked on, and nowhere else.
 While a swarm is open, every other agent of it is refused spend, and its coordinator's other billed paths are refused
 too (`swarm_open`: the swarm's budget is the one the user confirmed). It ends at its deadline — its token's iat (the
 user's sign-in) plus the terms' deadline_hours —, when its coordinator cancels it (`cancel("swm-…")`) or the user
-closes it (`hpc-bridge close`), or when its confirmation no longer verifies; each ends its job (swarm_nodes.end_job).
+closes it (`hpc-bridge close`), or when its confirmation no longer verifies; each ends its job (swarm_sched.end_job).
 
 Consent comes only from the Globus-signed id_token the user's sign-in returned, kept with the confirmation for the
 swarm's life and deleted when it ends. Every time a swarm is taken to be open (opening it, collecting it again, asking
@@ -340,14 +340,14 @@ def worker_refusal(app: AppCtx, agent: Agent) -> str | None:
 def _open_rows(app: AppCtx) -> list[dict[str, Any]]:
     """The ledger's open swarms, on any facility, before their time is up (any process's). No ledger (none yet, or
     one that cannot live on this state dir) means no swarm."""
-    from . import swarm_nodes
+    from . import swarm_sched
 
     led, now = batch.ledger_if_any(app), time.time()
     if led is None:
         return []
     out = []
     for r in led.swarms(states=("open",)):
-        dl = swarm_nodes.deadline_of(led, r)
+        dl = swarm_sched.deadline_of(led, r)
         if dl is None or dl > now:
             out.append(r)
     return out
@@ -495,7 +495,7 @@ async def _settle(app: AppCtx, led: Ledger, row: dict[str, Any], *, collect: boo
     verified: when Globus cannot be reached, nothing changes (its roles here too) and the answer says so; an open swarm
     whose confirmation no longer verifies, or whose time is up, is closed (it can be asked for again); a requested one
     opens on `collect` once a confirmation verifies. The deadline is the verified sign-in's, never a column's."""
-    from . import swarm_nodes
+    from . import swarm_nodes, swarm_sched
 
     sid = row["id"]
     if row["state"] in ("closed", "closing"):
@@ -526,12 +526,12 @@ async def _settle(app: AppCtx, led: Ledger, row: dict[str, Any], *, collect: boo
         return SwarmResult(phase="refused", reason="other_facility",
                            swarm=_info(row, as_requested=row["state"] != "open"), notice=other)
     if row["state"] == "requested":
-        if (over := swarm_nodes.ceiling_refusal(app, terms)) is not None:
+        if (over := swarm_sched.ceiling_refusal(app, terms)) is not None:
             return SwarmResult(phase="refused", reason="envelope_ceiling", swarm=_info(row, as_requested=True),
                                notice=f"Not opened, nothing was submitted: {over}.")
         row = led.open_swarm(sid)
     app.swarms[sid] = {"coordinator": _coordinator(row), "deadline_at": deadline}
-    got = await swarm_nodes.ensure_job(app, row, deadline)
+    got = await swarm_sched.ensure_job(app, row, deadline)
     swarm_nodes.ensure_loop(app)
     row = led.swarm(sid) or row
     if got.reason in ("submit_failed", "no_exchange", "envelope_ceiling", "submit_unknown", "other_facility"):
@@ -550,7 +550,7 @@ async def open_swarm(app: AppCtx, agent: Agent, *, agents: Any = None, walltime:
     """The tool's work: a new request (terms → needs_confirmation; the same request again is the same swarm), or —
     with `swarm_id` — the coordinator collecting the user's confirmation (open: its job submitted), never on a relayed
     yes."""
-    from . import swarm_nodes
+    from . import swarm_nodes, swarm_sched
 
     swarm_nodes.ensure_loop(app)
     if (why := worker_refusal(app, agent)) is not None:
@@ -588,7 +588,7 @@ async def open_swarm(app: AppCtx, agent: Agent, *, agents: Any = None, walltime:
                           dead_man_minutes=dead_man_minutes, coordinator=agent.id)
     except SwarmRefusal as exc:
         return SwarmResult(phase="refused", reason=exc.reason, notice=f"{exc.notice}. Nothing was recorded.")
-    if (over := swarm_nodes.ceiling_refusal(app, terms)) is not None:
+    if (over := swarm_sched.ceiling_refusal(app, terms)) is not None:
         return SwarmResult(phase="refused", reason="envelope_ceiling", notice=f"Refused: {over}. Nothing was recorded.")
     identity = login_identity(app)
     if not identity:

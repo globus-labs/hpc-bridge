@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import sys
 
-from . import batch, handoff, swarm_nodes
+from . import batch, handoff, swarm_sched
 from .context import AppCtx
 from .ledger import LedgerError, NetworkFilesystemError
 from .models import EndpointStatus
@@ -32,7 +32,7 @@ def open_work(app: AppCtx) -> tuple[list[str], int]:
         raise LedgerError(listed.notice or listed.reason or "the ledger could not be read")
     names = [f"{e.id} ({e.facility or 'facility not recorded'}, {e.state})" for e in listed.entries]
     swarms = [f"{r['id']} ({r.get('facility') or 'facility not recorded'}, {r['state']})"
-              for r in swarm_nodes.live(app)]
+              for r in swarm_sched.live(app)]
     handoffs = [f"handoff {it.ref.handoff_id} ({it.ref.state})" for it in handoff.live(app)]
     total = (listed.total if listed.total is not None else len(names)) + len(swarms) + len(handoffs)
     return names + swarms + handoffs, total

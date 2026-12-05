@@ -90,7 +90,7 @@ async def test_a_started_message_whose_confirm_answer_is_lost_is_kept_and_confir
 
 
 async def test_a_read_cut_short_by_its_timeout_keeps_what_it_had_read(tmp_path, monkeypatch):
-    from hpc_bridge import swarm_nodes
+    from hpc_bridge import swarm_sched
 
     async def one_then_hang(self, mailbox, keep):              # one message read, then the stream stalls
         if self.boxes.get(mailbox):
@@ -107,7 +107,7 @@ async def test_a_read_cut_short_by_its_timeout_keeps_what_it_had_read(tmp_path, 
     made = w.exchange.start(w, hosts=HOSTS[:2])
     for _ in range(2):
         await _look(w)
-    assert swarm_nodes.CALL_TIMEOUT_S == 0.5
+    assert swarm_sched.CALL_TIMEOUT_S == 0.5
     assert sorted(n["counterpart"] for n in _nodes(sid)) == sorted(n.id for n in made)
 
 
@@ -177,7 +177,7 @@ async def test_a_swarm_heard_only_through_the_exchange_bills_from_its_counterpar
 
 async def test_the_schedulers_earlier_start_replaces_the_counterparts_and_a_later_one_never_does(tmp_path,
                                                                                                   monkeypatch):
-    from hpc_bridge import swarm_nodes
+    from hpc_bridge import swarm_nodes, swarm_sched
     from hpc_bridge.ledger import Ledger
 
     g = _fake_globus(monkeypatch)
@@ -185,7 +185,7 @@ async def test_the_schedulers_earlier_start_replaces_the_counterparts_and_a_late
     _clocked(w, monkeypatch)
     _node_env(w, monkeypatch)
     sid = (await _open(w, g, agents=2, dead_man_minutes=15)).swarm.swarm_id
-    real = swarm_nodes._login_run
+    real = swarm_sched._login_run
     _login_out(monkeypatch)
     up = w.clock.t
     w.exchange.start(w, hosts=HOSTS[:2])
@@ -193,7 +193,8 @@ async def test_the_schedulers_earlier_start_replaces_the_counterparts_and_a_late
     assert Ledger.open().swarm(sid)["started_at"] == up
     jid, early = str(swarm_job(w)["id"]), float(int(up) - 300)  # (qstat prints whole seconds)
     w.sched.set(jid, start_time=early)                           # PBS's stime: before the counterparts came up
-    monkeypatch.setattr(swarm_nodes, "_login_run", real)         # the login node is back
+    for mod in (swarm_sched, swarm_nodes):                       # the login node is back
+        monkeypatch.setattr(mod, "_login_run", real)
     await _look(w)
     assert Ledger.open().swarm(sid)["started_at"] == early
     w.sched.set(jid, start_time=w.clock.t)                       # a rerun's start (`-r n` rules one out): later
@@ -339,7 +340,7 @@ async def test_a_refused_submit_removes_the_mailbox_it_made(tmp_path, monkeypatc
 
 
 async def test_a_closed_swarms_mailbox_is_removed_and_one_that_cannot_be_is_named(tmp_path, monkeypatch):
-    from hpc_bridge import swarm_nodes
+    from hpc_bridge import swarm_sched
     from hpc_bridge.ledger import Ledger
     from tests.test_swarm_phase3 import _running
 
@@ -352,7 +353,7 @@ async def test_a_closed_swarms_mailbox_is_removed_and_one_that_cannot_be_is_name
     for _ in range(3):
         await _look(w)
     assert Ledger.open().swarm(sid)["state"] == "closed"
-    assert swarm_nodes._sweeping(w.app)                          # the loop goes on to try again
+    assert swarm_sched._sweeping(w.app)                          # the loop goes on to try again
     st = await _as(w.app, COORD, "status", id=sid)
     assert box in (st.notice or "") and "mailbox" in (st.notice or ""), st.notice   # named while it is left
     w.exchange.end_fails = None
@@ -392,7 +393,7 @@ async def test_a_submit_moved_elsewhere_mid_collect_keeps_its_one_mailbox(tmp_pa
 async def test_the_confirmed_request_and_the_job_script_both_say_never_requeue(tmp_path, monkeypatch):
     from pathlib import Path
 
-    from hpc_bridge import swarm, swarm_nodes
+    from hpc_bridge import swarm, swarm_sched
 
     g = _fake_globus(monkeypatch)
     w = pbs_world(tmp_path)
@@ -402,7 +403,7 @@ async def test_the_confirmed_request_and_the_job_script_both_say_never_requeue(t
     script = Path(swarm_job(w)["script_path"]).read_text()
     assert "#PBS -r n" in script.splitlines(), script                           # what PBS reads
     req = swarm._request_line("slurm", 2, "01:00:00", "debug", "lab")
-    assert "--no-requeue" in req.split() and "#SBATCH --no-requeue" in swarm_nodes._directives("slurm", req)
+    assert "--no-requeue" in req.split() and "#SBATCH --no-requeue" in swarm_sched._directives("slurm", req)
 
 
 # ---- 8. a listener deaf before anything is adopted: rebuilt; and the fake reads as the real one does ---------------------

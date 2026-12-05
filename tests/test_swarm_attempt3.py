@@ -91,7 +91,7 @@ async def test_a_job_that_ran_never_reads_0_billed_when_its_start_is_not_known(t
 # ---- 2. a node that does not answer -----------------------------------------------------------------------------------
 
 async def test_a_node_that_does_not_answer_names_the_bound_and_what_is_known_of_it(tmp_path, monkeypatch):
-    from hpc_bridge import swarm_nodes
+    from hpc_bridge import swarm_nodes, swarm_sched
 
     g = _fake_globus(monkeypatch)
     w = pbs_world(tmp_path)
@@ -105,7 +105,7 @@ async def test_a_node_that_does_not_answer_names_the_bound_and_what_is_known_of_
     got = await _on(w, W1, h, "hostname")
     notice = got.notice or ""
     assert got.phase == "failed" and "()" not in notice, notice
-    assert f"{swarm_nodes.CALL_TIMEOUT_S:g} s" in notice and "TimeoutError" in notice, notice
+    assert f"{swarm_sched.CALL_TIMEOUT_S:g} s" in notice and "TimeoutError" in notice, notice
     w.clock.advance(swarm_nodes.SILENT_S + 1)                                  # no heartbeat since: lost
     await swarm_nodes.tick(w.app)
     lost = await _on(w, W1, h, "hostname")
@@ -117,12 +117,13 @@ async def test_a_node_that_does_not_answer_names_the_bound_and_what_is_known_of_
 # ---- 3. a swarm hpc-bridge cannot hear --------------------------------------------------------------------------------
 
 async def test_a_swarm_hpc_bridge_cannot_hear_is_not_kept_alive_by_its_renewals(tmp_path, monkeypatch):
-    from hpc_bridge import swarm_nodes
+    from hpc_bridge import swarm_nodes, swarm_sched
 
     g = _fake_globus(monkeypatch)
     w = pbs_world(tmp_path)
     out = await _running(w, g, monkeypatch, dead_man_minutes=15)
-    monkeypatch.setattr(swarm_nodes, "CALL_TIMEOUT_S", 0.05)
+    for mod in (swarm_sched, swarm_nodes):
+        monkeypatch.setattr(mod, "CALL_TIMEOUT_S", 0.05)
     sid = out.swarm.swarm_id
     w.exchange.deaf = True                       # hpc-bridge's listener is dead: its calls still arrive, nothing returns
     renews: list[int] = []

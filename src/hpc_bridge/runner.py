@@ -520,7 +520,7 @@ class GlobusRunner:
 
     def submit_function(self, fn: Any, *args: Any) -> Any:
         """Submit a Python function as a task (its arguments go in the task's payload, never in a shell's command
-        line — how a secret reaches the facility: swarm_nodes._write_token). Returns its future.
+        line — how a secret reaches the facility: swarm_sched._write_token). Returns its future.
 
         The function goes as its SOURCE — the SDK's `register_source_code` (Globus Compute's PureSourceTextInspect: the
         endpoint reads the strategy from the payload's header and execs the source) — never as pickled code: dill

@@ -99,7 +99,7 @@ def test_the_ledgers_own_check_never_adds_node_hours_to_billing_units(tmp_path):
 
 @pytest.mark.parametrize("how", ["job_gone", "qsub_refused"])
 async def test_a_swarm_closed_with_evidence_is_not_swept(tmp_path, monkeypatch, how):
-    from hpc_bridge import swarm_nodes
+    from hpc_bridge import swarm_nodes, swarm_sched
 
     g = _fake_globus(monkeypatch)
     w = pbs_world(tmp_path)
@@ -116,13 +116,13 @@ async def test_a_swarm_closed_with_evidence_is_not_swept(tmp_path, monkeypatch, 
     assert _ledger().swarm(sid)["state"] == "closed"
     before = _names_read(w)
     await swarm_nodes.tick(w.app)
-    assert _names_read(w) == before and not swarm_nodes._sweeping(w.app)
+    assert _names_read(w) == before and not swarm_sched._sweeping(w.app)
 
 
 # ---- 3. a submit that never answers, at its deadline ---------------------------------------------------------------
 
 async def test_an_open_swarm_whose_submit_never_answers_closes_at_its_deadline_on_the_tick(tmp_path, monkeypatch):
-    from hpc_bridge import swarm_nodes
+    from hpc_bridge import swarm_nodes, swarm_sched
 
     g = _fake_globus(monkeypatch)
     w = pbs_world(tmp_path)
@@ -133,23 +133,23 @@ async def test_an_open_swarm_whose_submit_never_answers_closes_at_its_deadline_o
     w.clock.advance(2 * 3600 + 60)                                             # past its deadline: no agent calls
     await swarm_nodes.tick(w.app)
     row = _ledger().swarm(sid)
-    assert row["state"] == "closed" and "no job" in row["close_reason"] and swarm_nodes.live(w.app) == [], row
+    assert row["state"] == "closed" and "no job" in row["close_reason"] and swarm_sched.live(w.app) == [], row
 
 
 # ---- 4. the swarm's own login session, reset when it ends -----------------------------------------------------------
 
 async def test_the_swarms_own_login_session_is_reset_on_the_login_node_when_it_ends(tmp_path, monkeypatch):
-    from hpc_bridge import swarm_nodes
+    from hpc_bridge import swarm_nodes, swarm_sched
 
     g = _fake_globus(monkeypatch)
     w = pbs_world(tmp_path)
     sid, out = await _collected(w, g)
     assert out.phase == "open", out
-    sd = Path(w.app.scratch_root) / "sessions" / swarm_nodes._submit_session(sid)
+    sd = Path(w.app.scratch_root) / "sessions" / swarm_sched._submit_session(sid)
     assert (sd / ".cwd").exists()                                              # its qsub ran there
     await _as(w.app, COORD, "cancel", id=sid, mode="abort")
     for _ in range(3):
         await swarm_nodes.tick(w.app)
     assert _ledger().swarm(sid)["state"] == "closed"
     assert not sd.exists(), sorted(p.name for p in sd.iterdir())
-    assert not swarm_nodes._sweeping(w.app)                                    # nothing more keeps the loop
+    assert not swarm_sched._sweeping(w.app)                                    # nothing more keeps the loop

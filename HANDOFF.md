@@ -56,7 +56,7 @@ What it is: a confirmed shared swarm becomes ONE Jobs-mode job whose job.sh star
 out with `assign_node` (tool 20), workers use them with `run_shell(node="hnd-…")` and `poll_task`, and give them back
 with `cancel("hnd-…")`; the owner process renews the leases on its tick (`swarm_nodes.tick`; takeover of a dead
 owner), the counterparts end the job themselves after the swarm's dead-man time (`open_swarm(dead_man_minutes=60)`,
-15 min–24 h) or at its deadline; every close path ends the job through `swarm_nodes.end_job` (`qdel <id>`, `closing`
+15 min–24 h) or at its deadline; every close path ends the job through `swarm_sched.end_job` (`qdel <id>`, `closing`
 until the scheduler lists it no more), `hpc-bridge close` included; `swarms=` on the stops; billed node-hours from
 `stime` (until a listing is read, from a confirmed counterpart's own start) as busy/held/free/starting/lost; each
 counterpart's one "started" message is kept on its node's row as it is read (`swarm_node.said`) until confirmed, and
@@ -65,7 +65,8 @@ code review's slice 7 removed it); a swarm is submitted only on the facility and
 requeued, and metered by Jobs mode's reading; the coordinator's other billed paths are refused while its swarm is open. The per-node launch (O3) is settled live on Aurora (job 9153546):
 `ssh <host> 'nohup … &'` from the head node (never `mpiexec`); compute nodes reach the exchange only through ALCF's
 proxy, given to the counterpart alone (A8). Vault: `Planned/Agent swarms.md` §13 "Phase 3, as built"; modules
-`swarm_nodes`, `counterpart`, `exchange`. Tests: `tests/test_swarm_phase3.py` (world `tests/swarm_world.py`),
+`swarm_sched` (the job on the scheduler), `swarm_nodes` (the nodes, over the exchange; the owner's tick),
+`counterpart`, `exchange`. Tests: `tests/test_swarm_phase3.py` (world `tests/swarm_world.py`),
 `agentic/harness/test_swarm_phase3_scenarios.py` (cells `swarm_shared_assign_release`, `swarm_guard_rails`,
 `swarm_abort_scoped`, `swarm_stop_asks`, green against the real tools in-process; out of the sweep until phase 4's
 Aurora-shaped profile). **Stage B round 1** (the review of 95cfceb; `tests/test_swarm_phase3_r1.py`, each finding red
@@ -81,7 +82,7 @@ are the loop's alone (no spend call waits); renewals before reads; a teardown wa
 job to be gone; an unreadable closing swarm closes unconfirmed after deadline + walltime, naming the qdel; the token's
 expiry is checked against the deadline at the submit; discovered counterpart ids are confirmed by the counterpart.
 **Round 3** (the user's rulings; `tests/test_swarm_phase3_r3.py`): **academy-py 1.0.0 is a required dependency**
-(pinned with `swarm_nodes.ACADEMY`; bump both, then `uv lock`); the 47 h cap stays for the pilot; `node_proxy` is a
+(pinned with `swarm_sched.ACADEMY`; bump both, then `uv lock`); the 47 h cap stays for the pilot; `node_proxy` is a
 facility details/catalog field (ALCF: `http://proxy.alcf.anl.gov:3128`), the counterparts' and the venv build's alone;
 the exchange's consent and token ride the user's `hpc-bridge confirm` sign-in (scope from academy-py), kept with the
 confirmation for the swarm's life; the counterpart's venv is built on the login node, through the proxy if PyPI needs

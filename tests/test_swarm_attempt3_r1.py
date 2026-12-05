@@ -95,13 +95,14 @@ async def test_an_ended_job_bills_at_least_its_queues_minimum_charge(tmp_path, m
 # ---- 3. a node that does not answer: what is known --------------------------------------------------------------------
 
 async def test_a_lost_node_whose_answer_is_lost_may_have_run_the_command(tmp_path, monkeypatch):
-    from hpc_bridge import swarm_nodes
+    from hpc_bridge import swarm_nodes, swarm_sched
 
     g = _fake_globus(monkeypatch)
     w = pbs_world(tmp_path)
     sid = (await _running(w, g, monkeypatch)).swarm.swarm_id
     h = (await _assign(w, sid, "w1")).handle
-    monkeypatch.setattr(swarm_nodes, "CALL_TIMEOUT_S", 0.05)
+    for mod in (swarm_sched, swarm_nodes):
+        monkeypatch.setattr(mod, "CALL_TIMEOUT_S", 0.05)
     w.exchange.deaf = True                                                    # sends arrive, nothing comes back
     w.clock.advance(swarm_nodes.SILENT_S + 1)
     await swarm_nodes.tick(w.app)
@@ -202,10 +203,10 @@ async def test_the_install_takes_the_facility_homes_install_lock(tmp_path, monke
 # ---- 5. times read under TZ=UTC0 --------------------------------------------------------------------------------------
 
 def test_the_listing_runs_under_utc_and_reads_its_times_as_utc_whatever_the_laptops_zone():
-    from hpc_bridge import swarm_nodes
+    from hpc_bridge import swarm_sched
 
-    assert "env TZ=UTC0 qstat" in swarm_nodes._listing_cmd("pbs", ["77"])
-    assert "env TZ=UTC0 squeue" in swarm_nodes._listing_cmd("slurm", ["77"])
+    assert "env TZ=UTC0 qstat" in swarm_sched._listing_cmd("pbs", ["77"])
+    assert "env TZ=UTC0 squeue" in swarm_sched._listing_cmd("slurm", ["77"])
     start = calendar.timegm((2026, 11, 1, 8, 30, 0, 0, 0, 0))                # 00:30 PDT, just before a fall-back
     printed = time.strftime("%a %b %e %H:%M:%S %Y", time.gmtime(start))      # as qstat prints it under TZ=UTC0
     out = f'HPCB_QSTAT_BEGIN\n{{"Jobs":{{"77.pbs":{{"job_state":"R","stime":"{printed}"}}}}}}\nHPCB_QSTAT_END 0\n'
@@ -213,9 +214,9 @@ def test_the_listing_runs_under_utc_and_reads_its_times_as_utc_whatever_the_lapt
     os.environ["TZ"] = "America/Los_Angeles"                                  # the laptop's zone: never used
     time.tzset()
     try:
-        assert swarm_nodes._parse_listing("pbs", out)["77"].start == float(start)
+        assert swarm_sched._parse_listing("pbs", out)["77"].start == float(start)
         sq = f"HPCB_QSTAT_BEGIN\n77|RUNNING|{time.strftime('%Y-%m-%dT%H:%M:%S', time.gmtime(start))}\nHPCB_QSTAT_END 0\n"
-        assert swarm_nodes._parse_listing("slurm", sq)["77"].start == float(start)
+        assert swarm_sched._parse_listing("slurm", sq)["77"].start == float(start)
     finally:
         if old is None:
             os.environ.pop("TZ", None)
@@ -242,12 +243,13 @@ async def _deaf_for_an_hour(w, sid) -> list[int]:
 
 
 async def test_a_listener_a_rebuild_revives_keeps_its_swarm(tmp_path, monkeypatch):
-    from hpc_bridge import swarm_nodes
+    from hpc_bridge import swarm_nodes, swarm_sched
 
     g = _fake_globus(monkeypatch)
     w = pbs_world(tmp_path)
     out = await _running(w, g, monkeypatch, dead_man_minutes=15)
-    monkeypatch.setattr(swarm_nodes, "CALL_TIMEOUT_S", 0.05)
+    for mod in (swarm_sched, swarm_nodes):
+        monkeypatch.setattr(mod, "CALL_TIMEOUT_S", 0.05)
     w.exchange.deaf = True
     w.exchange.heals_on_reconnect = True                                      # a dead listener a new client revives
     await _deaf_for_an_hour(w, out.swarm.swarm_id)
@@ -256,12 +258,13 @@ async def test_a_listener_a_rebuild_revives_keeps_its_swarm(tmp_path, monkeypatc
 
 
 async def test_a_listener_a_rebuild_does_not_revive_gives_up_after_one_rebuild(tmp_path, monkeypatch):
-    from hpc_bridge import swarm_nodes
+    from hpc_bridge import swarm_nodes, swarm_sched
 
     g = _fake_globus(monkeypatch)
     w = pbs_world(tmp_path)
     out = await _running(w, g, monkeypatch, dead_man_minutes=15)
-    monkeypatch.setattr(swarm_nodes, "CALL_TIMEOUT_S", 0.05)
+    for mod in (swarm_sched, swarm_nodes):
+        monkeypatch.setattr(mod, "CALL_TIMEOUT_S", 0.05)
     w.exchange.deaf = True
     renews = await _deaf_for_an_hour(w, out.swarm.swarm_id)
     assert w.exchange.reconnects == 1, w.exchange.reconnects
@@ -272,7 +275,7 @@ async def test_a_listener_a_rebuild_does_not_revive_gives_up_after_one_rebuild(t
 # ---- 9. wording --------------------------------------------------------------------------------------------------------
 
 async def test_an_ended_job_names_its_cause_only_when_known(tmp_path, monkeypatch):
-    from hpc_bridge import swarm_nodes
+    from hpc_bridge import swarm_sched
 
     g = _fake_globus(monkeypatch)
     w = pbs_world(tmp_path)
@@ -281,7 +284,7 @@ async def test_an_ended_job_names_its_cause_only_when_known(tmp_path, monkeypatc
     led = _ledger()
     row = led.swarm(sid)
     w.clock.t = float(row["started_at"]) + 3600
-    swarm_nodes._finished(led, row, _job_of(sid), swarm_nodes.Listed("GONE", None, 271, 3600.0, None, listed=True))
+    swarm_sched._finished(led, row, _job_of(sid), swarm_sched.Listed("GONE", None, 271, 3600.0, None, listed=True))
     why = led.swarm(sid)["close_reason"]
     assert "walltime" in why and "exit 271" in why and "lead counterpart" not in why, why
 
