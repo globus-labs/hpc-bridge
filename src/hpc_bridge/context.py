@@ -692,6 +692,13 @@ def _supported_shapes(app: AppCtx) -> tuple[str, ...]:
 def _has_login_shape(app: AppCtx) -> bool:
     return "login" in _supported_shapes(app)
 
+def scheduler_of(app: AppCtx) -> str:
+    """The bound facility's batch scheduler, by one precedence (review 2026-12: jobs and handoff had read it in
+    opposite orders): its profile's (an SSH facility's; `RemoteFacility.scheduler` reads the same), else the facility's
+    own (a facility endpoint's registry entry: `MEPFacility.scheduler`, Polaris is PBS), else Slurm."""
+    return str(getattr(getattr(app.facility, "profile", None), "scheduler", None)
+               or getattr(app.facility, "scheduler", None) or "slurm")
+
 def _no_facility_bound(app: AppCtx) -> bool:
     """Nothing is bound: the facility is the server's IMPLICIT local default (no machine pinned or connected, local
     dev not opted into — binding._default_local_facility marks it). Read from that mark, never from the facility's

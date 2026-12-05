@@ -50,7 +50,7 @@ from typing import Any
 from . import batch, meter, resources, session_shell
 from . import envs as env_mod  # block environments
 from .config import _parse_hhmmss
-from .context import AppCtx, _has_login_shape
+from .context import AppCtx, _has_login_shape, scheduler_of
 from .ledger import (
     ENVELOPE_ADMITTING,
     JOB_LIVE,
@@ -207,13 +207,6 @@ def ceiling_unit() -> str:
 
 def facility_key(app: AppCtx) -> str:
     return str(app.machine or getattr(app.facility, "name", None) or app.state.endpoint_id or "local")
-
-
-def scheduler_of(app: AppCtx) -> str:
-    """The bound facility's batch scheduler: an SSH facility's profile says it, a facility endpoint's entry
-    (MEPFacility.scheduler: Polaris is PBS)."""
-    return str(getattr(getattr(app.facility, "profile", None), "scheduler", None)
-               or getattr(app.facility, "scheduler", None) or "slurm")
 
 
 def _ledger(app: AppCtx) -> Ledger:

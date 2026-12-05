@@ -47,7 +47,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from . import envs, resources, runner
 from .config import _parse_hhmmss
-from .context import AppCtx, _has_login_shape, _no_facility_bound
+from .context import AppCtx, _has_login_shape, _no_facility_bound, scheduler_of
 from .models import NAME, NATIVE_ID, UUID, WALLTIME, EndpointStatus, HandoffRef
 from .state import write_private
 
@@ -548,11 +548,6 @@ def effective(text: str, yaml_key: str, wire: dict[str, Any], parsl_default: Any
 
 # ---- the config: validated, fitted, rendered -------------------------------------------------------------------------
 
-def _scheduler(app: AppCtx) -> str:
-    return str(getattr(app.facility, "scheduler", None)
-               or getattr(getattr(app.facility, "profile", None), "scheduler", None) or "slurm")
-
-
 def _check_value(key: str, v: Any, scheduler: str) -> str | None:
     """Why `key`'s value cannot be sent (it must be data a template renders, never code), or None."""
     if isinstance(v, bool):
@@ -748,7 +743,7 @@ def _kmap(app: AppCtx, access: str) -> dict[str, str]:
 def normalize(app: AppCtx, given: Any, access: str) -> dict[str, Any]:
     """The caller's own config, in the template's key names, every value checked as data: what a handoff is keyed on
     (with the endpoint) and what is laid over the facility's defaults. Raises HandoffRefusal."""
-    sched = _scheduler(app)
+    sched = scheduler_of(app)
     kmap = _kmap(app, access)
     if not isinstance(given, dict):
         raise HandoffRefusal("invalid", "Refused, nothing was sent: user_endpoint_config must be an object of keys.")
@@ -783,7 +778,7 @@ def build(app: AppCtx, caller: dict[str, Any], md: dict[str, Any], access: str) 
     a block request of its own. Raises HandoffRefusal."""
     from . import warmth
 
-    sched = _scheduler(app)
+    sched = scheduler_of(app)
     text = md.get("user_config_template")
     if not isinstance(text, str) or not text.strip():
         raise HandoffRefusal("template_unknown", "Refused, nothing was sent: the facility's published template could "
