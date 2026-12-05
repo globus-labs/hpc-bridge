@@ -1872,9 +1872,9 @@ async def _adopt(app: AppCtx, row: dict[str, Any], said: list[Any], now: float) 
         state = ("assigned" if n.get("handle") else "free") if n["state"] in ("starting", "lost") else n["state"]
         led.update_swarm_node(sid, i, counterpart=cp, host=recs[(i, cp)].get("host"), last_seen=now, state=state,
                               said=None)
-        try:
-            began = min(float(recs[(i, cp)].get("began")), now)
-        except (TypeError, ValueError):   # an earlier build's counterpart says nothing of it
+        try:   # (an earlier build's counterpart says nothing of it: from now)
+            began = min(float(recs[(i, cp)].get("began") or now), now)
+        except (TypeError, ValueError):
             began = now
         _start_at(led, sid, began)
 
