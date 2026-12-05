@@ -9,7 +9,8 @@ laptop cannot reach:
   so any server's view reads them (`read_started(mailbox, keep)`, each message once, handed to `keep`). A counterpart in `dead` never answers (nor
   sends): a call to it waits out its timeout, then raises TimeoutError. One in `lose_answer` runs the call and the
   answer is lost on the way back (the same wait, then TimeoutError), once. With `deaf` set, hpc-bridge's own listener
-  is dead: every call still reaches its counterpart and runs; every answer is lost, and nothing is read.
+  is dead: every call still reaches its counterpart and runs; every answer is lost. A mailbox's read still takes its
+  messages (the real one listens on a transport of its own).
   `reconnect()` (hpc-bridge rebuilding its client) is counted in `reconnects`; with `heals_on_reconnect` it ends `deaf`.
 - the job's start (`FakeExchange.start`): what PBS does when the swarm's job runs — the fake scheduler marks it running
   (its `stime` the world's clock) and the FROZEN job.sh hpc-bridge submitted runs under bash, with a nodefile,
@@ -233,8 +234,8 @@ class FakeExchange:
         return box
 
     async def read_started(self, mailbox: str, keep) -> None:
-        if self.deaf:   # hpc-bridge cannot hear: it all stays waiting on the exchange
-            return
+        # deaf or not: the real read listens on a transport of its own, not hpc-bridge's dead listener
+        # (tests/test_exchange_cut.py pins it against Academy's own server)
         while self.boxes.get(mailbox):
             keep(self.boxes[mailbox].pop(0))   # read: off the exchange, handed over at once
 

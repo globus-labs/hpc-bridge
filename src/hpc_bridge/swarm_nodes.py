@@ -1624,17 +1624,30 @@ def _unheard_words(row: dict[str, Any], nodes: list[dict[str, Any]], t: SwarmTer
 # ---- the owner's tick, takeover, reconcile ---------------------------------------------------------------------------
 
 REBUILT: set[str] = set()   # swarms unheard for their dead-man time whose exchange client was rebuilt once (`_renew`)
+CONFIRM_GRACE_S = 2 * RENEW_S   # a job run this long with no counterpart confirmed: this process may be deaf
+
+
+def _none_confirmed(row: dict[str, Any], nodes: list[dict[str, Any]], now: float) -> bool:
+    """The swarm's job has run CONFIRM_GRACE_S — its start read, or a "started" message kept (`_hear_started`) — and
+    none of its counterparts is confirmed: every confirm's answer may be lost to this process's dead listener."""
+    if any(n.get("counterpart") for n in nodes):
+        return False
+    seen = [float(row["started_at"])] if row.get("started_at") else []
+    seen += [float(s.get("read_at") or now) for n in nodes for s in _kept(n)]
+    return bool(seen) and now - min(seen) > CONFIRM_GRACE_S
 
 
 async def _renew(app: AppCtx, row: dict[str, Any], now: float) -> None:
     """Every counterpart's lease, renewed. A swarm none of whose counterparts has been heard for its dead-man time
-    (`_unheard`) first gets this process's exchange client rebuilt, once — a listener dead of a refused reopen, or
-    hung on a half-open stream, is otherwise rebuilt only for a new token — and is renewed no more if that brings no
-    answer: its counterparts then end its job themselves."""
+    (`_unheard`), or none confirmed though its job has run a while (`_none_confirmed`), first gets this process's
+    exchange client rebuilt, once — a listener dead of a refused reopen, or hung on a half-open stream, is otherwise
+    rebuilt only for a new token — and is renewed no more if that brings no answer: its counterparts then end its job
+    themselves."""
     led = _led(app)
     ex = exchange_of(app)
-    nodes = [n for n in led.swarm_nodes(row["id"]) if n.get("counterpart") and n["state"] != "ended"]
-    if not _unheard(row, nodes, now):
+    every = led.swarm_nodes(row["id"])
+    nodes = [n for n in every if n.get("counterpart") and n["state"] != "ended"]
+    if not (_unheard(row, nodes, now) or _none_confirmed(row, every, now)):
         REBUILT.discard(row["id"])
     elif row["id"] in REBUILT:
         return

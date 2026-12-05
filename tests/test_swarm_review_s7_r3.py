@@ -21,6 +21,11 @@
 7. (verified, no change) A swarm's job is never requeued: `-r n` / `--no-requeue` is in the request the user confirms
    and in the job script's directives — the walltime cap on the live bill rests on it; a later stime never moves the
    bill's start (item 2).
+8. The fake's `deaf` read kept the messages, but the real read has a transport of its own and takes them while
+   hpc-bridge's listener is dead (pinned against Academy's server in tests/test_exchange_cut.py); now the fake does
+   too. Then every confirm fails, and the client was rebuilt only once an ADOPTED node went unheard: never, here, so
+   the dead-man ended a job a rebuild would have saved. A job that has run past a grace with nothing confirmed (its
+   start read, or a "started" message kept) gets the client rebuilt once too.
 """
 from __future__ import annotations
 
@@ -396,3 +401,34 @@ async def test_the_confirmed_request_and_the_job_script_both_say_never_requeue(t
     assert "#PBS -r n" in script.splitlines(), script                           # what PBS reads
     req = swarm._request_line("slurm", 2, "01:00:00", "debug", "lab")
     assert "--no-requeue" in req.split() and "#SBATCH --no-requeue" in swarm_nodes._directives("slurm", req)
+
+
+# ---- 8. a listener deaf before anything is adopted: rebuilt; and the fake reads as the real one does ---------------------
+
+async def test_the_fakes_read_takes_the_messages_even_while_hpc_bridges_listener_is_deaf():
+    from tests.swarm_world import FakeClock
+
+    ex = FakeExchange(FakeClock())
+    box = ex.new_mailbox()
+    ex.boxes[box].append({"kind": "started", "node": 0})
+    ex.deaf = True               # the real read has a transport of its own (tests/test_exchange_cut.py pins it)
+    got: list = []
+    await ex.read_started(box, got.append)
+    assert got == [{"kind": "started", "node": 0}] and ex.boxes[box] == []
+
+
+async def test_a_listener_deaf_from_before_the_start_is_rebuilt_and_its_job_lives(tmp_path, monkeypatch):
+    g = _fake_globus(monkeypatch)
+    w = pbs_world(tmp_path)
+    _clocked(w, monkeypatch)
+    _node_env(w, monkeypatch)
+    sid = (await _open(w, g, agents=2, dead_man_minutes=15)).swarm.swarm_id
+    w.exchange.deaf = True                                       # hpc-bridge's listener died before the job started…
+    w.exchange.heals_on_reconnect = True                         # …and one rebuild of its client heals it
+    made = w.exchange.start(w, hosts=HOSTS[:2])
+    for _ in range(25):
+        await _look(w)
+        await _as(w.app, COORD, "status", id=sid)
+    assert w.exchange.reconnects == 1, w.exchange.reconnects
+    assert sorted(n["counterpart"] for n in _nodes(sid)) == sorted(n.id for n in made)
+    assert swarm_job(w)["state"] == "RUNNING"

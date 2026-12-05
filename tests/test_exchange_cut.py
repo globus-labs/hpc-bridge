@@ -20,7 +20,10 @@ every 15 s), and the guard reconnects on the timeout too:
 (6) hpc-bridge's exchange client keeps receiving replies across a stall.
 And the one "started" message (the slice-7 fix's round 2, the user's decision): (7) the shipped counterpart's `main()`,
 run as the node runs it, sends its id to a swarm's mailbox that hpc-bridge made (`AcademyExchange.new_mailbox`), and
-ANOTHER hpc-bridge client — a restart, a takeover — reads it there (`read_started`), once.
+ANOTHER hpc-bridge client — a restart, a takeover — reads it there (`read_started`), once; and (slice 7, round 3)
+(8) that read listens on a transport of its own, so it takes the message even while the client's own listen stream
+is stalled, and the confirming call then gets no answer: what the read took must be kept (swarm_nodes._hear_started),
+and tests/swarm_world.py's `deaf` read takes it too.
 """
 from __future__ import annotations
 
@@ -448,4 +451,54 @@ async def test_a_counterparts_started_message_waits_in_the_swarms_mailbox_for_an
         for c in (maker._client, later._client):
             if c is not None:
                 await asyncio.gather(c.close(), return_exceptions=True)
+        await ex.stop()
+
+
+# ---- (8) the read takes the message while hpc-bridge's own listener is stalled ---------------------------------------
+
+async def test_a_mailbox_read_takes_the_message_while_the_clients_listener_is_stalled(tmp_path):
+    from hpc_bridge.exchange import AcademyExchange
+
+    ex = CuttingExchange()
+    url = await ex.start()
+    maker, later = AcademyExchange(url, None), AcademyExchange(url, None)
+    home, job = _counterpart_home(tmp_path, url)
+    proc = log = None
+    try:
+        box = await maker.new_mailbox()
+        argv = [sys.executable, "-I", str(home / ".hpc-bridge" / "counterpart" / "counterpart.py"),
+                "--swarm", "swm-0123456789ab", "--job", "job-box", "--node", "0", "--dir", str(job),
+                "--dead-man-s", "600", "--deadline", str(int(time.time()) + 600), "--mailbox", box,
+                "--native", "9156633", "--lead"]
+        log = (tmp_path / "counterpart.log").open("w")
+        proc = subprocess.Popen(argv, env={"HOME": str(home), "PATH": os.environ.get("PATH", "/usr/bin:/bin")},
+                                stdout=log, stderr=subprocess.STDOUT, cwd=str(job))
+        rec = job / "counterparts" / "node0.json"
+        await _until(lambda: rec.exists() or proc.poll() is not None, s=60, what="the counterpart never started")
+        assert proc.poll() is None, (tmp_path / "counterpart.log").read_text()[-2000:]
+        cp = json.loads(rec.read_text())["counterpart"]
+        await asyncio.sleep(2.0)                                                # its one message is in the mailbox
+        me = str((await later._user()).client_id.uid)                           # the client and its listener
+        await _until(lambda: ex.streams(me) >= 1, s=10, what="no listen stream of the client's")
+        ex.stalls.add(me)                                                       # its next stream: a ping, silence
+        ex.cut(me)
+        await asyncio.sleep(1.5)
+        got: list = []
+        await later.read_started(box, got.append)                              # a transport of its own: it reads
+        assert [m["counterpart"] for m in got] == [cp], got
+        with pytest.raises(TimeoutError):
+            await later.call(cp, "status", {}, timeout=3)                       # the confirm's answer: lost
+        again: list = []
+        await later.read_started(box, again.append)
+        assert again == []                                                      # gone from the exchange: kept or lost
+    finally:
+        if proc is not None and proc.poll() is None:
+            proc.kill()
+        if proc is not None:
+            proc.wait(timeout=10)
+        if log is not None:
+            log.close()
+        for c in (maker._client, later._client):
+            if c is not None:
+                await asyncio.gather(asyncio.wait_for(c.close(), 5), return_exceptions=True)
         await ex.stop()
