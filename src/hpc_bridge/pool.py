@@ -51,7 +51,6 @@ from .ledger import (
     ENVELOPE_ADMITTING,
     HOLDING,
     CampaignNotOpen,
-    EnvelopeCeiling,
     EnvelopeError,
     EnvelopeExhausted,
     LedgerError,
@@ -1216,12 +1215,9 @@ async def open_campaign(app: AppCtx, *, pool: Any = None, envelope: Any = None, 
                                   envelope=jobs.envelope_info(app, mine),
                                   notice=jobs.another_agents_envelope(mine, "campaigns"))
         jobs.add_agent(app, mine, agent_id)
-    deadline = float(mine["deadline"]) if mine is not None else None
     key = _key(app, spec)
-    prop = app.campaign_proposals.get(key)
-    if deadline is None:
-        deadline = (float(prop["deadline"]) if prop is not None and float(prop["deadline"]) > _now() + spec.walltime_s
-                    else _now() + hours * 3600)
+    deadline = (float(mine["deadline"]) if mine is not None else
+                jobs.proposal_deadline(app.campaign_proposals, key, spec.walltime_s, hours))
     try:
         plan = _plan(app, spec, deadline, req.site_backstop)
     except PoolRefusal as exc:
@@ -1233,91 +1229,40 @@ async def open_campaign(app: AppCtx, *, pool: Any = None, envelope: Any = None, 
         return CampaignResult(phase="needs_confirmation", reason="envelope_limit", terms=plan.terms,
                               notice=f"{why}. Nothing was opened.")
     if mine is not None:
-        return await _open_in(app, mine, plan, proposal=None, limit_blocks=req.max_concurrent_blocks)
-    # no envelope of this session here: propose one (the campaign's terms), or open it on the yes
-    accts = req.accounts or ([account] if account else [])
-    held: list[dict[str, Any]] = []
-    if plan.facility:   # no free channel to a facility's scheduler: what else the user runs there is never read
-        read, unread = False, "a facility endpoint gives hpc-bridge no channel to its scheduler"
-    else:
-        read, held, unread = await jobs._held_now(app, accts or [account or ""], [], deadline - _now(),
-                                                  wait_s=jobs.LOGIN_BUSY_WAIT_S)
-    held_sum = sum(float(u.get("charged") or 0) + float(u.get("committed") or 0) for u in held)
-    need = jobs._up(held_sum + plan.terms.worst_case, 2)
-    if req.cap is not None:
-        cap = float(req.cap)
-    elif prop is not None and need <= float(prop["cap"]) + 1e-9:
-        cap = float(prop["cap"])
-    else:
-        cap = need
-    if (over := jobs._over_ceiling(app, accts or [account or ""], plan.unit, cap)) is not None:
-        return _refused("envelope_ceiling", over.notice or "")
-    proposed = EnvelopeInfo(envelope_id="env-" + "0" * 12, state="proposed", facility=jobs.facility_key(app),
-                            account=account, unit=plan.unit, cap=cap, deadline=_iso(deadline) or "",
-                            committed=round(held_sum, 4), remaining=jobs._down(cap - held_sum),
-                            max_jobs=req.max_jobs, max_nodes_per_block=req.max_nodes_per_block,
-                            accounts=accts, partitions=req.partitions or [], at_deadline=req.at_deadline,
-                            site_backstop=req.site_backstop or "none", binds=_binds(plan))
-    held_note = (f" Already held on this facility and account: {jobs._gu(held_sum)} {plan.unit} "
-                 f"({jobs._held_words(held)}), which counts against the envelope." if held else "")
-    if not read:
-        held_note = (f" What else the user runs could not be read {'here' if plan.facility else 'just now'} "
-                     f"({unread}): the cap covers this campaign alone.")
-    if cap + 1e-9 < held_sum + plan.terms.worst_case:
-        return CampaignResult(phase="needs_confirmation", reason="envelope_exhausted", terms=plan.terms,
-                              envelope=proposed, notice=(
-                                  f"The envelope asked for ({_g(cap)} {plan.unit}) cannot hold this campaign: its "
-                                  f"worst case is {jobs._gu(plan.terms.worst_case)} ({plan.terms.basis})."
-                                  f"{held_note} Ask the user to approve at least "
-                                  f"{jobs._gu(held_sum + plan.terms.worst_case)}, or a smaller pool — do not split the "
-                                  "work to fit. Nothing was opened."))
-    # a yes opens only at a figure an answer of this server showed (phase 2a's rule, review round 1): the proposal's;
-    # with no proposal before it (a restart, the question skipped), or with what is held grown past it, it is proposed
-    again = confirm_spend and req.cap is None and (prop is None or need > float(prop["cap"]) + 1e-9)
-    if not confirm_spend or again or (not read and not plan.facility):
-        if req.cap is None:
-            app.campaign_proposals[key] = {"cap": cap, "held": held_sum, "at": _now(), "deadline": deadline}
-        why_again = ""
-        if again and prop is not None:
-            why_again = (f"What is held changed since the proposal ({jobs._gu(float(prop['held']))} then, "
-                         f"{jobs._gu(held_sum)} now), so the yes is not taken at a figure the user did not see: this "
-                         "is the proposal again. ")
-        elif again:
-            why_again = ("No proposal of this server came before this yes (a restart, or the question was skipped), "
-                         "so nothing is opened at a figure the user did not see: this is the proposal. ")
-        return CampaignResult(phase="needs_confirmation", reason="envelope_needed", terms=plan.terms, envelope=proposed,
+        return await _open_in(app, mine, plan, limit_blocks=req.max_concurrent_blocks)
+    # no envelope of this session here: propose one (the campaign's terms), or open it on the yes (jobs.propose)
+    p = await jobs.propose(app, req, proposals=app.campaign_proposals, key=key, account=account, unit=plan.unit,
+                           worst=plan.terms.worst_case, basis=plan.terms.basis, deadline=deadline,
+                           confirm_spend=confirm_spend, what="campaign", nothing="Nothing was opened.",
+                           binds=_binds(plan), readable=not plan.facility)
+    if p.refusal is not None:
+        reason, words = p.refusal
+        if reason == "envelope_ceiling":
+            return _refused(reason, words)
+        return CampaignResult(phase="needs_confirmation", reason=reason, terms=plan.terms, envelope=p.info,
+                              notice=words)
+    if p.ask is not None:
+        return CampaignResult(phase="needs_confirmation", reason="envelope_needed", terms=plan.terms, envelope=p.info,
                               user_endpoint_config=dict(plan.shown), notice=(
-                                  why_again
+                                  p.ask
                                   + f"This campaign needs the user's yes to a budget envelope first — nothing was "
                                   f"opened or started. The pool: {plan.terms.basis} = at most "
                                   f"{jobs._gu(plan.terms.worst_case)} {plan.unit}; init_blocks 0 (no block starts "
                                   f"before a row is admitted), min_blocks 0, up to {spec.max_blocks} block(s) of "
                                   f"{spec.walltime}; {_pool_life(app, plan)}. It would send {_shown(plan.shown)}, "
-                                  f"and {_token_words(plan)} on the yes. The envelope: a cap of {_g(cap)} "
-                                  f"{plan.unit}, deadline {proposed.deadline}, site backstop "
-                                  f"{req.site_backstop or 'none'}.{held_note} "
+                                  f"and {_token_words(plan)} on the yes. The envelope: a cap of {_g(p.cap)} "
+                                  f"{plan.unit}, deadline {p.info.deadline}, site backstop "
+                                  f"{req.site_backstop or 'none'}.{p.note} "
                                   f"{_binds(plan)} Ask the user; on their yes call open_campaign again with the same "
                                   "arguments and confirm_spend=True."))
-    app.campaign_proposals.pop(key, None)
     local = await _deadline_local(app, deadline) if jobs.scheduler_of(app) != "pbs" and not plan.facility else ""
     if local is None:
         return _refused("invalid", "Refused, nothing was opened: the facility could not say the deadline in its own "
                                    "local time (every pool block carries it as --deadline). Try again.")
-    env_id = jobs._new_id("env")
-    try:
-        led.add_envelope(env_id, facility=jobs.facility_key(app), account=account, unit=plan.unit, cap=cap,
-                         deadline=deadline, approved_by=app.session_token, owner=batch.owner_of(app),
-                         endpoint_id=eid, max_jobs=req.max_jobs, max_nodes_per_block=req.max_nodes_per_block,
-                         accounts=accts, partitions=req.partitions, at_deadline=req.at_deadline,
-                         site_backstop=req.site_backstop, ceiling=jobs.ceiling(), ceiling_unit=jobs.ceiling_unit(),
-                         max_concurrent_blocks=req.max_concurrent_blocks)
-    except EnvelopeCeiling as exc:
-        return _refused("envelope_ceiling",
-                        jobs._ceiling_refusal(exc.ceiling, exc.open_caps, cap, plan.unit, exc.clash).notice or "")
-    e = led.envelope(env_id)
-    assert e is not None
-    jobs.add_agent(app, e, agent_id, only=True)   # the yes that opened it: its agent's
-    return await _open_in(app, led.envelope(env_id) or e, plan, proposal=None, local=local)
+    e, refused = jobs.open_envelope(app, req, p, account=account, unit=plan.unit, agent_id=agent_id)
+    if e is None:
+        return _refused("envelope_ceiling", (refused.notice if refused is not None else None) or "")
+    return await _open_in(app, e, plan, local=local)
 
 
 async def _offer_again(app: AppCtx, e: dict[str, Any], spec: PoolSpec, req: EnvelopeRequest, *,
@@ -1341,13 +1286,14 @@ async def _offer_again(app: AppCtx, e: dict[str, Any], spec: PoolSpec, req: Enve
     if (refused := jobs.rebind_on_yes(app, e, req.cap)) is not None:   # the operator's ceiling, as for a job
         return _refused(refused.reason or "envelope_ceiling", refused.notice or "")
     jobs.add_agent(app, e, agent_id, only=True)   # the yes that rebound it: its agent's
-    return await _open_in(app, led.envelope(e["id"]) or e, plan, proposal=None)
+    return await _open_in(app, led.envelope(e["id"]) or e, plan)
 
 
-async def _open_in(app: AppCtx, e: dict[str, Any], plan: _Plan, *, proposal: Any,
-                   local: str | None = None, limit_blocks: int | None = None) -> CampaignResult:
-    """Reserve the campaign's worst case in envelope `e` (BEGIN IMMEDIATE: it fits, or nothing is recorded), then
-    record the campaign with its own block request and build its pool's runner. No task is sent: init_blocks 0."""
+async def _open_in(app: AppCtx, e: dict[str, Any], plan: _Plan, *, local: str | None = None,
+                   limit_blocks: int | None = None) -> CampaignResult:
+    """Reserve the campaign's worst case in envelope `e` (BEGIN IMMEDIATE: it fits, or nothing is recorded) — on an
+    SSH endpoint only once what else the user runs has been read into it (`jobs.first_reading`) — then record the
+    campaign with its own block request and build its pool's runner. No task is sent: init_blocks 0."""
     led = _led(app)
     eid = _eid(app)
     if local is None and jobs.scheduler_of(app) != "pbs" and not plan.facility:
@@ -1376,8 +1322,12 @@ async def _open_in(app: AppCtx, e: dict[str, Any], plan: _Plan, *, proposal: Any
         wire = getattr(app.facility, "dispatch_uec", lambda d: d)(runtime)
     uh = batch.uec_hash(wire)
     job_id = jobs._new_id("job")
+    if not plan.facility:   # a facility endpoint's scheduler is never read (no channel): its envelope said so
+        e, wait = await jobs.first_reading(app, e, call="open_campaign", done="opened")
+        if wait is not None:
+            return CampaignResult(phase="busy", reason=wait[0], terms=plan.terms,
+                                  envelope=jobs.envelope_info(app, e), notice=wait[1])
     try:
-        await jobs.tick(app, envelope_ids=[e["id"]])
         led.reserve_job(e["id"], job_id, session=app.session_token, worst_case=plan.terms.worst_case,
                         nodes=1, account=plan.account, partition=plan.partition, source="campaign",
                         walltime_s=plan.spec.walltime_s, rate=plan.rate, min_charge_h=plan.min_h,

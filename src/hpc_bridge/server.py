@@ -3382,7 +3382,8 @@ async def submit_job(
     max_jobs, site_backstop, …}` when the user set them). Later jobs that fit are admitted at once; one that does not
     answers needs_confirmation, reason "envelope_exhausted" — ask the user, never split the work to fit. A later
     session asks again ("envelope_new_session"). phase="busy" (hpc-bridge's login channel was still busy with a
-    scheduler command of its own): nothing was submitted or refused — make the same call again shortly, no new yes.
+    scheduler command of its own, or the accounting could not be read before the envelope's first job): nothing was
+    submitted or refused — make the same call again shortly, no new yes.
     `exclude_jobs`: scheduler ids of jobs the meter counts that the user
     says are not theirs to count (with confirm_spend=True). Follow a job with status("job-…"), the envelope with
     status("env-…"); end them with cancel(id, "abort"). `env` (as ensure_endpoint_up's; omitted: the session's env):
@@ -3550,7 +3551,9 @@ async def open_campaign(ctx: Context, pool: CampaignPool | None = None, envelope
     started. Ask the user; on their yes call again with the same
     arguments and confirm_spend=True. Inside this session's open envelope a campaign that fits opens on its first call
     (the envelope is the approval); one that does not answers needs_confirmation (envelope_exhausted) — ask, never
-    split the work to fit. The envelope binds what hpc-bridge starts, not what a row's own code can do.
+    split the work to fit. The envelope binds what hpc-bridge starts, not what a row's own code can do. phase="busy"
+    (what else the user runs could not be read yet): nothing was opened or refused — the same call again shortly, no
+    new yes.
 
     phase="open": `campaign` (campaign_id camp-…, its config as sent, window, chunk). Follow it with
     status(campaign_id), end it with cancel(campaign_id, "drain") (admit nothing more, let rows out finish) or

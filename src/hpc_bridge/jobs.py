@@ -997,22 +997,6 @@ def _deadline_hours(req: EnvelopeRequest) -> float:
     return h
 
 
-def _proposed(app: AppCtx, req: EnvelopeRequest, spec: Spec, deadline: float, *, cap: float,
-               held: list[dict[str, Any]]) -> EnvelopeInfo:
-    """The envelope a proposal shows: its cap, and what the jobs hpc-bridge did not start already hold in it."""
-    spent = sum(float(u.get("charged") or 0) for u in held)
-    committed = sum(float(u.get("committed") or 0) for u in held)
-    return EnvelopeInfo(envelope_id="env-" + "0" * 12, state="proposed", facility=facility_key(app),
-                        account=spec.account, unit=spec.unit, cap=cap, spent=round(spent, 4),
-                        committed=round(committed, 4),
-                        remaining=_down(cap - spent - committed),
-                        max_jobs=req.max_jobs, max_nodes_per_block=req.max_nodes_per_block,
-                        accounts=req.accounts or ([spec.account] if spec.account else []),
-                        partitions=req.partitions or [], deadline=_iso(deadline) or "", at_deadline=req.at_deadline,
-                        site_backstop=req.site_backstop or "none", owned=True, binds=BINDS,
-                        unledgered=[UnledgeredJob(**u) for u in held])
-
-
 def _proposal_key(app: AppCtx, spec: Spec) -> tuple:
     return (facility_key(app), spec.account or "", spec.partition or "", spec.tasks, round(spec.worst_case, 6))
 
@@ -1081,6 +1065,148 @@ def _held_words(held: list[dict[str, Any]]) -> str:
                      + (", the session's compute block, confirmed before this envelope" if u.get("session_block")
                         else ", not started by hpc-bridge")
                      + f": {_gu(float(u.get('charged') or 0) + float(u.get('committed') or 0))})" for u in held)
+
+
+# ---- the envelope a call proposes, or opens on the user's yes (submit_job and open_campaign share it) ---------------
+
+def proposal_deadline(proposals: dict[tuple, dict[str, Any]], key: tuple, walltime_s: float, hours: float) -> float:
+    """A proposal is STABLE (round 3): its absolute deadline is reused by the yes and every re-proposal while the work
+    still fits before it, so a job of the user's with no time limit, held to it, does not grow with the think-time."""
+    prop, now = proposals.get(key), _now()
+    if prop is not None and float(prop.get("deadline") or 0) > now + walltime_s:
+        return float(prop["deadline"])
+    return now + hours * 3600
+
+
+@dataclass
+class Proposal:
+    """What a call with no envelope of this session's here proposes, or opens on the user's yes (`propose`)."""
+
+    cap: float
+    deadline: float
+    info: EnvelopeInfo                # the envelope as the answer shows it (state "proposed")
+    note: str                         # what is held, or why it could not be read, for the answer's words
+    ask: str | None                   # None: the yes opens it at `cap`; else why it is asked again ("" the first time)
+    refusal: tuple[str, str] | None   # (reason, words): envelope_exhausted (a question), envelope_ceiling (refused)
+    store: dict[tuple, dict[str, Any]]
+    key: tuple
+
+
+async def propose(app: AppCtx, req: EnvelopeRequest, *, proposals: dict[tuple, dict[str, Any]], key: tuple,
+                  account: str | None, unit: str, worst: float, basis: str, deadline: float, confirm_spend: bool,
+                  what: str, nothing: str, binds: str = BINDS, exclude: list[str] | None = None,
+                  excludable: bool = False, readable: bool = True) -> Proposal:
+    """The envelope a job or a campaign proposes when this session has none here (review 2026-12: one proposal for
+    both). What the jobs hpc-bridge did not start hold is read first — never on a facility endpoint (`readable`): no
+    channel there — and the cap covers them, this `worst` case and a minute of the running ones' billing (the clock's
+    jitter between two reads), rounded up, unless the call names a cap. A yes takes the cap this server PROPOSED while
+    what is held and `worst` still fit it; when they outgrew it, or no proposal came first (a restart, a skipped
+    question), it is proposed again: a yes never opens at a figure the user was not shown (round 2). A transient unread
+    is never a new question: the yes opens at the proposal's cap and the first admission waits for a reading
+    (`first_reading`)."""
+    now = _now()
+    prop = proposals.get(key)
+    accounts = req.accounts or ([account] if account else [])
+    if readable:
+        read, held, unread = await _held_now(app, accounts or [account or ""], list(exclude or []), deadline - now,
+                                             wait_s=LOGIN_BUSY_WAIT_S)
+    else:
+        read, held, unread = False, [], "a facility endpoint gives hpc-bridge no channel to its scheduler"
+    spent = sum(float(u.get("charged") or 0) for u in held)
+    committed = sum(float(u.get("committed") or 0) for u in held)
+    held_sum = spent + committed
+    jitter = sum(float(u.get("rate") or 0) for u in held if u.get("state") == "RUNNING") * 60 / 3600
+    if req.cap is not None:
+        cap = float(req.cap)
+    elif confirm_spend and prop is not None and held_sum + worst <= float(prop["cap"]) + 1e-9:
+        cap = float(prop["cap"])
+    else:
+        cap = _up(held_sum + worst + jitter, 2)
+    info = EnvelopeInfo(envelope_id="env-" + "0" * 12, state="proposed", facility=facility_key(app), account=account,
+                        unit=unit, cap=cap, spent=round(spent, 4), committed=round(committed, 4),
+                        remaining=_down(cap - spent - committed), max_jobs=req.max_jobs,
+                        max_nodes_per_block=req.max_nodes_per_block, accounts=accounts,
+                        partitions=req.partitions or [], deadline=_iso(deadline) or "", at_deadline=req.at_deadline,
+                        site_backstop=req.site_backstop or "none", owned=True, binds=binds,
+                        unledgered=[UnledgeredJob(**u) for u in held])
+    if not read:
+        note = (f" What else the user runs could not be read {'just now' if readable else 'here'} ({unread}): the cap "
+                f"covers this {what} alone" + (", and the yes is admitted only once a reading works." if readable
+                                               else "."))
+    elif held:
+        note = (f" Already held on this facility and account: {_gu(held_sum)} {unit}, which counts against any "
+                f"envelope here — {_held_words(held)}.")
+        if excludable and any(not u.get("session_block") for u in held):   # never the session's own block
+            note += (" If a job hpc-bridge did not start is not the user's to count here, pass exclude_jobs=[…] "
+                     "with their yes and it is never counted.")
+    else:
+        note = ""
+    refusal: tuple[str, str] | None = None
+    if cap + 1e-9 < held_sum + worst:
+        refusal = ("envelope_exhausted", (f"The envelope asked for ({_g(cap)} {unit}) cannot hold this {what}: its "
+                                          f"worst case is {_gu(worst)} ({basis}).{note} Ask the user to approve at "
+                                          f"least {_gu(held_sum + worst)}, or a smaller {what} — do not split the "
+                                          f"work to fit. {nothing}"))
+    elif (over := _over_ceiling(app, accounts or [account or ""], unit, cap)) is not None:
+        refusal = ("envelope_ceiling", over.notice or "")
+    again = confirm_spend and req.cap is None and (prop is None or cap > float(prop["cap"]) + 1e-9)
+    ask: str | None = None
+    if refusal is None and (not confirm_spend or again):
+        if req.cap is None:
+            proposals[key] = {"cap": cap, "held": held_sum, "at": now, "deadline": deadline}
+        ask = ""
+        if again and prop is not None:
+            ask = (f"What is held changed since the proposal ({_gu(float(prop['held']))} then, {_gu(held_sum)} now), "
+                   "so the yes is not taken at a figure the user did not see: this is the proposal again. ")
+        elif again:
+            ask = ("No proposal of this server came before this yes (a restart, or the question was skipped), so "
+                   "nothing is opened at a figure the user did not see: this is the proposal. ")
+    return Proposal(cap, deadline, info, note, ask, refusal, proposals, key)
+
+
+def open_envelope(app: AppCtx, req: EnvelopeRequest, p: Proposal, *, account: str | None, unit: str, agent_id: str,
+                  exclude: list[str] | None = None) -> tuple[dict[str, Any] | None, JobStatus | None]:
+    """The user's yes to proposal `p`: the envelope opened at its cap, this session's and its agent's — held to the
+    operator's ceiling inside the transaction that opens it (another session may have opened one meanwhile). (the
+    envelope, None), or (None, the ceiling's refusal)."""
+    p.store.pop(p.key, None)
+    led = _ledger(app)
+    eid = _new_id("env")
+    try:
+        led.add_envelope(eid, facility=facility_key(app), account=account, unit=unit, cap=p.cap, deadline=p.deadline,
+                         approved_by=app.session_token, owner=batch.owner_of(app), endpoint_id=app.state.endpoint_id,
+                         max_jobs=req.max_jobs, max_nodes_per_block=req.max_nodes_per_block,
+                         accounts=p.info.accounts, partitions=req.partitions, at_deadline=req.at_deadline,
+                         site_backstop=req.site_backstop, ceiling=ceiling(), ceiling_unit=ceiling_unit(),
+                         max_concurrent_blocks=req.max_concurrent_blocks)
+    except EnvelopeCeiling as exc:
+        return None, _ceiling_refusal(exc.ceiling, exc.open_caps, p.cap, unit, exc.clash)
+    if exclude:
+        led.exclude_jobs(eid, exclude)
+    e = led.envelope(eid)
+    assert e is not None
+    add_agent(app, e, agent_id, only=True)   # the yes that opened it: its agent's
+    return led.envelope(eid) or e, None
+
+
+async def first_reading(app: AppCtx, e: dict[str, Any], *, call: str, done: str
+                        ) -> tuple[dict[str, Any], tuple[str, str] | None]:
+    """The meter reads before anything is admitted: the first admission into an envelope waits for ONE reading of what
+    else the user runs (review B3). (the envelope as read now, None) — or, when it has never been read and this read
+    failed, (it, (reason, words)): `busy`, transient (login_channel_busy: hpc-bridge's own channel; meter_unread: the
+    accounting), the yes kept on the open envelope — never a new spend question (review 2026-12, E1)."""
+    t = await tick(app, envelope_ids=[e["id"]], wait_s=LOGIN_BUSY_WAIT_S)
+    e = _ledger(app).envelope(e["id"]) or e
+    if t.ok or e.get("metered_at"):
+        return e, None
+    reason, why = (("login_channel_busy", f"hpc-bridge's login channel is busy ({t.error or 'no answer'})") if t.busy
+                   else ("meter_unread", f"the scheduler's accounting could not be read just now "
+                                         f"({t.error or 'no answer'})"))
+    return e, (reason, (f"Not {done} yet, and not refused: {why}, and envelope {e['id']} admits nothing until what "
+                        "else the user runs has been read once. The envelope stays open with the user's yes on it: "
+                        f"call {call} again with the same arguments in about {LOGIN_BUSY_WAIT_S:.0f} s — no new yes "
+                        "is needed unless that answer asks for one."
+                        + ("" if t.busy else " If it keeps answering this, the accounting is down: tell the user.")))
 
 
 def _limits_refusal(req: EnvelopeRequest | None, e: dict[str, Any] | None, spec: Spec) -> str | None:
@@ -1223,97 +1349,42 @@ async def _submit_spec(app: AppCtx, spec: Spec, req: EnvelopeRequest, hours: flo
 
 async def _open_and_admit(app: AppCtx, spec: Spec, req: EnvelopeRequest, hours: float, *, confirm_spend: bool,
                           exclude: list[str] | None, agent_id: str = "") -> JobStatus:
-    """No envelope of this session here yet: propose one, after reading what the jobs hpc-bridge did not start already
-    hold (its cap, by default, covers them plus this job — rounded up), or open it on the user's yes. A yes with no cap
-    of its own opens at the cap this session PROPOSED; when what is held outgrew it (or no proposal of this server
-    preceded the yes) it is proposed again — the yes never refuses itself for an amount the user could not see, and
-    never opens at one they did not see (round 2). A proposal is STABLE (round 3): it names an absolute deadline,
-    reused by the yes and every re-proposal, and a job of the user's with no time limit (or past it) is held to that
-    deadline — so what is held does not grow with the user's think-time; the cap also carries a minute of the running
-    held jobs' billing, the clock's own jitter between two reads."""
+    """No envelope of this session here yet: propose one (`propose`: its cap covers what the jobs hpc-bridge did not
+    start already hold, plus this job), or open it on the user's yes and admit the job. The envelope's limits are
+    checked first, before anything is read."""
     now = _now()
     key = _proposal_key(app, spec)
-    prop = app.jobs_proposals.get(key)
-    deadline = (float(prop["deadline"]) if prop is not None and float(prop.get("deadline") or 0) > now
-                + spec.walltime_s else now + hours * 3600)
+    deadline = proposal_deadline(app.jobs_proposals, key, spec.walltime_s, hours)
     terms = terms_of(app, spec, deadline, req.site_backstop)
     if spec.walltime_s > deadline - now:
         return _refused(f"the job's walltime ({_hms(spec.walltime_s)}) does not fit before the envelope's deadline "
                         f"({_g(hours)} h): it could never finish in it — ask for a longer deadline or a shorter job")
-    accts = req.accounts or ([spec.account] if spec.account else [])
-    read, held, unread = await _held_now(app, accts or [spec.account or ""], list(exclude or []), deadline - now,
-                                         wait_s=LOGIN_BUSY_WAIT_S)
-    held_sum = sum(float(u.get("charged") or 0) + float(u.get("committed") or 0) for u in held)
-    jitter = sum(float(u.get("rate") or 0) for u in held if u.get("state") == "RUNNING") * 60 / 3600
-    need = _up(held_sum + spec.worst_case + jitter, 2)
-    if req.cap is not None:
-        cap = float(req.cap)
-    elif confirm_spend and prop is not None and held_sum + spec.worst_case <= float(prop["cap"]) + 1e-9:
-        cap = float(prop["cap"])
-    else:
-        cap = need
-    proposal = _proposed(app, req, spec, deadline, cap=cap, held=held)
     if (why := _limits_refusal(req, None, spec)) is not None:
         return JobStatus(phase="refused" if confirm_spend else "needs_confirmation", reason="envelope_limit",
-                         terms=terms, envelope=proposal, notice=f"{why}. Nothing was submitted.")
-    held_note = (f" Already held on this facility and account: {_gu(held_sum)} {spec.unit}, which counts against any "
-                 f"envelope here — {_held_words(held)}." if held else "")
-    if any(not u.get("session_block") for u in held):   # never the session's own block: it bills this allocation
-        held_note += (" If a job hpc-bridge did not start is not the user's to count here, pass exclude_jobs=[…] "
-                      "with their yes and it is never counted.")
-    if not read:
-        held_note = (f" What else the user runs could not be read just now ({unread}): the cap covers this job alone, "
-                     "and the yes is admitted only once a reading works.")
-    if cap + 1e-9 < held_sum + spec.worst_case:
-        return JobStatus(phase="needs_confirmation", reason="envelope_exhausted", terms=terms, envelope=proposal,
-                         notice=(f"The envelope asked for ({_g(cap)} {spec.unit}) cannot hold this job: its worst case "
-                                 f"is {_gu(spec.worst_case)} ({spec.basis}).{held_note} Ask the user to approve at "
-                                 f"least {_gu(held_sum + spec.worst_case)}, or a smaller job — do not split the work "
-                                 "to fit. Nothing was submitted."))
-    accounts = proposal.accounts or [spec.account or ""]
-    if (over := _over_ceiling(app, accounts, spec.unit, proposal.cap)) is not None:
-        return over
-    asking_again = confirm_spend and req.cap is None and (prop is None or cap > float(prop["cap"]) + 1e-9)
-    if not confirm_spend or asking_again:
-        if req.cap is None:
-            app.jobs_proposals[key] = {"cap": cap, "held": held_sum, "at": now, "deadline": deadline}
-        backstop = (f"site backstop: {req.site_backstop}" if req.site_backstop else "site backstop: none")
-        why_again = ""
-        if asking_again and prop is not None:
-            why_again = (f"What is held changed since the proposal ({_gu(float(prop['held']))} then, "
-                         f"{_gu(held_sum)} now), so the yes is not admitted at a figure the user did not see: this is "
-                         "the proposal again. ")
-        elif asking_again:
-            why_again = ("No proposal of this server came before this yes (a restart, or the question was skipped), "
-                         "so nothing is opened at a figure the user did not see: this is the proposal. ")
-        return JobStatus(phase="needs_confirmation", reason="envelope_needed", terms=terms, envelope=proposal,
-                         notice=(f"{why_again}This job needs the user's yes to a budget envelope first — nothing was "
+                         terms=terms, notice=f"{why}. Nothing was submitted.")
+    p = await propose(app, req, proposals=app.jobs_proposals, key=key, account=spec.account, unit=spec.unit,
+                      worst=spec.worst_case, basis=spec.basis, deadline=deadline, confirm_spend=confirm_spend,
+                      what="job", nothing="Nothing was submitted.", exclude=exclude, excludable=True)
+    if p.refusal is not None:
+        reason, words = p.refusal
+        if reason == "envelope_ceiling":
+            return JobStatus(phase="refused", reason=reason, notice=words)
+        return JobStatus(phase="needs_confirmation", reason=reason, terms=terms, envelope=p.info, notice=words)
+    if p.ask is not None:
+        backstop = f"site backstop: {req.site_backstop or 'none'}"
+        return JobStatus(phase="needs_confirmation", reason="envelope_needed", terms=terms, envelope=p.info,
+                         notice=(f"{p.ask}This job needs the user's yes to a budget envelope first — nothing was "
                                  f"submitted. The job: {spec.basis} = at most {_gu(spec.worst_case)} {spec.unit} "
                                  f"({spec.partition or 'the default partition'}, account {spec.account or 'none'}). "
-                                 f"The envelope: a cap of {_g(proposal.cap)} {spec.unit}, deadline {proposal.deadline} "
-                                 f"({_g((deadline - now) / 3600)} h; every job carries it), {backstop}.{held_note} "
+                                 f"The envelope: a cap of {_g(p.cap)} {spec.unit}, deadline {p.info.deadline} "
+                                 f"({_g((deadline - now) / 3600)} h; every job carries it), {backstop}.{p.note} "
                                  f"{BINDS} Ask the user; "
                                  "on their yes call submit_job again with the same arguments and confirm_spend=True. "
                                  "Within the envelope, later jobs that fit are admitted without asking."))
-    app.jobs_proposals.pop(key, None)
-    led = _ledger(app)
-    eid = _new_id("env")
-    try:
-        led.add_envelope(eid, facility=facility_key(app), account=spec.account, unit=spec.unit, cap=proposal.cap,
-                         deadline=deadline, approved_by=app.session_token, owner=batch.owner_of(app),
-                         endpoint_id=app.state.endpoint_id, max_jobs=req.max_jobs,
-                         max_nodes_per_block=req.max_nodes_per_block, accounts=proposal.accounts,
-                         partitions=req.partitions, at_deadline=req.at_deadline, site_backstop=req.site_backstop,
-                         ceiling=ceiling(), ceiling_unit=ceiling_unit(),
-                         max_concurrent_blocks=req.max_concurrent_blocks)
-    except EnvelopeCeiling as exc:   # another session opened one meanwhile: the transaction's own check
-        return _ceiling_refusal(exc.ceiling, exc.open_caps, proposal.cap, spec.unit, exc.clash)
-    if exclude:
-        led.exclude_jobs(eid, exclude)
-    e = led.envelope(eid)
-    assert e is not None
-    add_agent(app, e, agent_id, only=True)   # the yes that opened it: its agent's
-    return await _admit(app, led.envelope(eid) or e, spec, confirm_spend=True)
+    e, refused = open_envelope(app, req, p, account=spec.account, unit=spec.unit, agent_id=agent_id, exclude=exclude)
+    if e is None:
+        return refused or _refused("the envelope could not be opened")
+    return await _admit(app, e, spec, confirm_spend=True)
 
 
 def rebind_on_yes(app: AppCtx, e: dict[str, Any], cap: float | None) -> JobStatus | None:
@@ -1368,22 +1439,9 @@ async def _admit(app: AppCtx, e: dict[str, Any], spec: Spec, *, confirm_spend: b
     if spec.walltime_s > deadline - _now():
         return _refused(f"the job's walltime ({_hms(spec.walltime_s)}) does not fit before envelope {e['id']}'s "
                         f"deadline ({_iso(deadline)}): it could never finish")
-    t = await tick(app, envelope_ids=[e["id"]], wait_s=LOGIN_BUSY_WAIT_S)
-    e = led.envelope(e["id"]) or e
-    if not t.ok and not e.get("metered_at") and t.busy:
-        # transient: hpc-bridge's own channel, not the accounting and not the job — retryable, never a refusal
-        return JobStatus(phase="busy", reason="login_channel_busy", terms=terms, envelope=envelope_info(app, e),
-                         notice=(f"Not submitted yet, and not refused: the scheduler's accounting could not be read in "
-                                 f"time ({t.error or 'no answer'}), and envelope {e['id']}'s first job is admitted "
-                                 "only once it has been. The envelope stays open with the user's yes on it: call "
-                                 f"submit_job again with the same arguments in about {LOGIN_BUSY_WAIT_S:.0f} s — no "
-                                 "new yes is needed unless that answer asks for one."))
-    if not t.ok and not e.get("metered_at"):
-        return JobStatus(phase="refused", reason="meter_unread", terms=terms, envelope=envelope_info(app, e),
-                         notice=(f"The scheduler's accounting could not be read just now ({t.error or 'no answer'}), "
-                                 f"so the jobs hpc-bridge did not start cannot be counted against envelope {e['id']} "
-                                 "before its first job: nothing was submitted. The envelope stays open; try the same "
-                                 "call again shortly."))
+    e, wait = await first_reading(app, e, call="submit_job", done="submitted")
+    if wait is not None:
+        return JobStatus(phase="busy", reason=wait[0], terms=terms, envelope=envelope_info(app, e), notice=wait[1])
     job_id = _new_id("job")
     try:
         led.reserve_job(e["id"], job_id, session=app.session_token, worst_case=spec.worst_case, tasks=spec.tasks,

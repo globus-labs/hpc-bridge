@@ -83,11 +83,15 @@ async def test_jobs_proposal_counts_what_is_held_and_a_minute_of_its_running(wor
     assert "exclude_jobs" in (out.notice or ""), out.notice
 
 
-async def test_campaign_proposal_counts_what_is_held(camp):
+async def test_campaign_proposal_counts_what_is_held_and_a_minute_of_its_running(camp):
+    """Merge item 2 (one proposal): BEFORE, a campaign's cap was what is held + its worst case; AFTER it also carries a
+    minute of the running held jobs' billing, as a job's always did (the clock's jitter between the proposal's read and
+    the yes's). Higher by 0.07 here, never lower."""
     _bypass(camp.sched)
     out = await _camp(camp.app)
-    assert out.envelope.cap == pytest.approx(out.terms.worst_case + 4, abs=0.011), (out.envelope, out.terms)
+    assert out.envelope.cap == pytest.approx(out.terms.worst_case + 4 + 0.07, abs=0.011), (out.envelope, out.terms)
     assert "Already held on this facility and account" in (out.notice or ""), out.notice
+    assert "exclude_jobs" not in (out.notice or ""), out.notice     # open_campaign takes none
 
 
 async def test_jobs_a_yes_after_what_is_held_grew_is_the_proposal_again(world):
@@ -147,11 +151,15 @@ async def test_campaign_the_operator_ceiling_refuses_the_proposal(camp, monkeypa
 
 
 async def test_jobs_an_unread_yes_keeps_the_yes_and_is_never_a_new_spend_question(world):
+    """E1, decided once for both paths: the yes opens the envelope at the proposal's cap, and its first admission
+    waits for one reading — `busy`, the yes kept. Merge item 2: BEFORE, a job answered phase `refused` (reason
+    meter_unread) here; AFTER `busy`, as for a busy login channel: nothing was refused, the same call admits later."""
     world.sched.knob(sacct_down=True)
     ask = await _submit(world.app, command="sleep 60")
     assert ask.phase == "needs_confirmation" and "could not be read just now" in (ask.notice or ""), ask.notice
     yes = await _submit(world.app, command="sleep 60", confirm_spend=True)
-    assert yes.phase != "needs_confirmation" and yes.reason == "meter_unread", yes
+    assert yes.phase == "busy" and yes.reason == "meter_unread", yes
+    assert "no new yes" in (yes.notice or ""), yes.notice
     assert yes.envelope is not None and yes.envelope.state == "open", yes.envelope    # the yes stands
     assert world.sched.calls("sbatch") == []
     world.sched.knob(sacct_down=False)
@@ -159,17 +167,25 @@ async def test_jobs_an_unread_yes_keeps_the_yes_and_is_never_a_new_spend_questio
     assert again.phase in ("queued", "running"), again
 
 
-async def test_campaign_an_unread_yes_is_asked_again(camp):
-    """Today (E1): a transient unread turns a campaign's yes into the same spend question again."""
+async def test_campaign_an_unread_yes_keeps_the_yes_and_is_never_a_new_spend_question(camp):
+    """E1 (slice 6): BEFORE, a transient unread turned a campaign's yes into the same spend question again
+    (needs_confirmation, envelope_needed), and again, until a read worked. AFTER, as a job's: the yes opens the
+    envelope at the proposal's cap and the campaign waits for one reading (`busy`, reason meter_unread) — nothing is
+    reserved or started meanwhile, and the same call opens it once the accounting answers."""
     camp.sched.knob(sacct_down=True)
     ask = await _camp(camp.app)
     assert ask.phase == "needs_confirmation" and "could not be read just now" in (ask.notice or ""), ask.notice
     yes = await _camp(camp.app, confirm_spend=True)
-    assert yes.phase == "needs_confirmation" and yes.reason == "envelope_needed", yes
-    assert camp.app.ledger.envelopes() == []
+    assert yes.phase == "busy" and yes.reason == "meter_unread", yes
+    assert "no new yes" in (yes.notice or ""), yes.notice
+    (env,) = camp.app.ledger.envelopes()
+    assert env["state"] == "open" and camp.app.ledger.campaigns() == [], env           # the yes stands, nothing held
+    assert camp.app.ledger.jobs(envelope_id=env["id"]) == []
+    again = await _camp(camp.app, confirm_spend=True)                                  # still unread: still busy
+    assert again.phase == "busy", again
     camp.sched.knob(sacct_down=False)
-    again = await _camp(camp.app, confirm_spend=True)
-    assert again.phase == "open", again
+    opened = await _camp(camp.app)                                  # the envelope is the approval: no new yes
+    assert opened.phase == "open" and opened.envelope.envelope_id == env["id"], opened
 
 
 # ---- 2. the offer again: an envelope another (dead) session approved ---------------------------------------------------

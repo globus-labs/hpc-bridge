@@ -430,9 +430,10 @@ JobPhase = Literal["needs_confirmation", "needs_account", "refused", "busy", "qu
 class JobStatus(BaseModel):
     """submit_job's answer. phase: needs_confirmation (nothing submitted: `reason` envelope_needed — no envelope yet;
     envelope_exhausted — it does not fit what is left; envelope_new_session — another session approved the envelope;
-    and `terms` say what the yes approves) | needs_account | refused (`reason`) | busy (`reason` login_channel_busy:
-    nothing submitted and nothing refused — hpc-bridge's login channel was still busy; the same call again shortly) |
-    queued | running | done | failed | cancelled (the job, submitted)."""
+    and `terms` say what the yes approves) | needs_account | refused (`reason`) | busy (`reason` login_channel_busy |
+    meter_unread: nothing submitted and nothing refused — hpc-bridge's login channel was still busy, or the accounting
+    could not be read before the envelope's first job; the same call again shortly, no new yes) | queued | running |
+    done | failed | cancelled (the job, submitted)."""
 
     phase: JobPhase
     reason: str | None = None
@@ -903,7 +904,7 @@ class CampaignInfo(BaseModel):
     envelope_id: str | None = None
 
 
-CampaignPhase = Literal["needs_confirmation", "needs_account", "refused", "open"]
+CampaignPhase = Literal["needs_confirmation", "needs_account", "refused", "busy", "open"]
 
 
 class CampaignResult(BaseModel):
@@ -912,8 +913,10 @@ class CampaignResult(BaseModel):
     `reason` envelope_needed | envelope_exhausted | envelope_new_session | restart) | needs_account | refused
     (`reason`: stale_template, mep — a facility endpoint whose template could not be read —, not_rendered — a key the
     pool needs that the facility's template fixes otherwise —, schema, no_facility, invalid, unbounded, envelope_limit,
-    envelope_ceiling, closed) | open (`campaign`: opened — or resumed — with NO block started: its pool's first block
-    starts with the first row admitted)."""
+    envelope_ceiling, closed) | busy (`reason` login_channel_busy | meter_unread: nothing opened and nothing refused —
+    the envelope's first admission waits for one reading of what else the user runs; the same call again shortly, no
+    new yes) | open (`campaign`: opened — or resumed — with NO block started: its pool's first block starts with the
+    first row admitted)."""
 
     phase: CampaignPhase
     reason: str | None = None
