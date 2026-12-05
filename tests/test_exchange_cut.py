@@ -434,6 +434,8 @@ async def test_a_counterparts_started_message_waits_in_the_swarms_mailbox_for_an
         await later.read_started(box, again.append)
         assert again == []                                                      # read once
         assert (await later.call(cp, "status", {}, timeout=20))["node"] == 0    # and it answers: renewals can begin
+        await later.end_mailbox(box)                                            # the swarm closed: its mailbox goes
+        await later.end_mailbox(box)                                            # (again: nothing)
         await later.call(cp, "end", {}, timeout=20)
         await _until(lambda: proc.poll() is not None, s=30, what="the counterpart did not exit at end()")
     finally:

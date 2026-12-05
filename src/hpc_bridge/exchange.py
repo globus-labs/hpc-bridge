@@ -70,6 +70,10 @@ class Exchange(Protocol):
         nothing."""
         ...
 
+    async def end_mailbox(self, mailbox: str) -> None:
+        """A closed swarm's mailbox, terminated on the exchange (nothing if it is gone)."""
+        ...
+
 
 def exchange_of(app: AppCtx) -> Any:
     """The app's exchange, connected on first use — with the newest live swarm's token, if the ledger holds one (a
@@ -186,6 +190,13 @@ class AcademyExchange:   # pragma: no cover - the live client: exercised by the 
             pass
         finally:
             await transport.close()
+
+    async def end_mailbox(self, mailbox: str) -> None:
+        """A closed swarm's mailbox terminated, by the user's client (Academy's terminate: nothing if it is gone)."""
+        from academy.identifier import AgentId
+
+        box: Any = AgentId(uid=uuid.UUID(mailbox), name=None, role="agent")
+        await (await self._user()).terminate(box)
 
 
 async def _close_client(client: Any) -> None:

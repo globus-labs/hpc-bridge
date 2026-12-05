@@ -625,11 +625,14 @@ async def ensure_job(app: AppCtx, row: dict[str, Any], deadline_at: float) -> Su
     SUBMITTING.add(sid)
     ids = _Ids()
     try:
-        return await _submit(app, led, row, deadline_at, ids)
+        got = await _submit(app, led, row, deadline_at, ids)
     except Exception as exc:  # noqa: BLE001 - whatever failed, the swarm is settled, never left 'submitting'
-        return await _submit_failed(app, led, row, ids, f"{type(exc).__name__}: {exc}"[:300])
+        got = await _submit_failed(app, led, row, ids, f"{type(exc).__name__}: {exc}"[:300])
     finally:
         SUBMITTING.discard(sid)
+    if (left := await end_mailbox(app, sid)) is not None:   # a submit refused after its mailbox was made
+        got.notice = f"{got.notice} {left}".strip()
+    return got
 
 
 SUBMITTING: set[str] = set()   # the swarms whose submit THIS process is making (its tick never settles their claim)
@@ -691,7 +694,10 @@ async def _submit(app: AppCtx, led: Ledger, row: dict[str, Any], deadline_at: fl
         _fail_submit(led, sid, None, env_id, str(exc))
         return SubmitResult(None, "submit_failed", f"Nothing was submitted: {exc}. The swarm is closed.")
     ids.reserved = True
-    mailbox = str(await _maybe(ex.new_mailbox()))   # the swarm's own, on the exchange: each counterpart's "started"
+    # the swarm's own mailbox on the exchange (each counterpart's "started" message): made once, on its row at once —
+    # a collect undone mid-way keeps it for the next; it is terminated when the swarm closes (`end_mailbox`)
+    mailbox = (led.swarm(sid) or {}).get("mailbox") or str(await _maybe(ex.new_mailbox()))
+    led.update_swarm(sid, mailbox=mailbox)
     text = job_script(app, row, job_id=job_id, envelope_id=env_id, mailbox=mailbox, deadline_at=deadline_at)
     try:
         path, sha = await jobs.write_job_script(app, job_id, text)
@@ -699,7 +705,7 @@ async def _submit(app: AppCtx, led: Ledger, row: dict[str, Any], deadline_at: fl
         _fail_submit(led, sid, job_id, env_id, str(exc))
         return SubmitResult(None, "submit_failed", f"Nothing was submitted: {exc}. The swarm is closed.")
     led.update_job(job_id, script_path=path, script_hash=sha)
-    led.update_swarm(sid, envelope_id=env_id, mailbox=mailbox)
+    led.update_swarm(sid, envelope_id=env_id)
     now_row = led.swarm(sid) or row
     if now_row["state"] != "open" or now_row.get("job_id") != "submitting":   # closed or cancelled meanwhile: its
         why = now_row.get("close_reason") or "closed before its submit"        # qsub never goes
@@ -1561,6 +1567,8 @@ async def status(app: AppCtx, agent: Agent, swarm_id: str) -> BatchStatus:
                            + (f"{billed:.3g} node-hours billed since its job started." if billed is not None else
                               f"node-hours billed: not known yet ({_unknown_why(job)}).")
                            + (f" Closed: {row.get('close_reason')}." if row["state"] == "closed" else "")
+                           + (f" Its mailbox on the exchange ({row['mailbox']}) is not removed yet: it holds nothing "
+                              "that bills." if row["state"] == "closed" and row.get("mailbox") else "")
                            + _unheard_words(row, led.swarm_nodes(swarm_id), t) if coord else
                            f"Swarm {swarm_id}: your node(s) only."))
 
@@ -1692,6 +1700,7 @@ async def tick(app: AppCtx) -> None:
     await sweep(app)
     await run_stops(app)
     await reset_sessions(app)
+    await end_mailboxes(app)
 
 
 def _submitting_here(app: AppCtx, sid: str) -> bool:
@@ -1922,6 +1931,7 @@ async def reconcile(app: AppCtx) -> None:
     await sweep(app)
     await run_stops(app)
     await reset_sessions(app)
+    await end_mailboxes(app)
 
 
 # ---- the sweeper: the backstop ---------------------------------------------------------------------------------------
@@ -1980,9 +1990,10 @@ def _swept(led: Ledger, now: float) -> list[dict[str, Any]]:
 
 
 def _sweeping(app: AppCtx) -> bool:
-    """The loop goes on for the sweeper, or for a closed swarm's own login session still to reset."""
+    """The loop goes on for the sweeper, or for a closed swarm's own login session still to reset, or its mailbox
+    still to remove."""
     led, now = batch.ledger_if_any(app), _now()
-    return led is not None and bool(_swept(led, now) or _resets(led, now))
+    return led is not None and bool(_swept(led, now) or _resets(led, now) or _mailboxes_left(led, now))
 
 
 def _claim_job(led: Ledger, r: dict[str, Any]) -> str | None:
@@ -2080,6 +2091,37 @@ async def reset_sessions(app: AppCtx) -> None:
             continue
         if re.search(r"^HPCB_SESSION_RESET$", out, re.M):
             led.update_swarm(r["id"], session_root=None)
+
+
+# ---- a closed swarm's mailbox ----------------------------------------------------------------------------------------
+
+def _mailboxes_left(led: Ledger, now: float) -> list[dict[str, Any]]:
+    """Closed swarms whose mailbox is still on the exchange, closed within SESSION_RESET_S."""
+    return [r for r in led.swarms(states=("closed",))
+            if r.get("mailbox") and now - float(r.get("closed_at") or 0.0) < SESSION_RESET_S]
+
+
+async def end_mailbox(app: AppCtx, sid: str) -> str | None:
+    """A closed swarm's mailbox terminated on the exchange (bounded: CALL_TIMEOUT_S), then off its row. None once it
+    is gone, or there is none; else what is left and why — the loop tries again (`end_mailboxes`), and the swarm's
+    status names it. It holds nothing that bills."""
+    led = _led(app)
+    row = led.swarm(sid)
+    if row is None or row["state"] != "closed" or not row.get("mailbox"):
+        return None
+    box = str(row["mailbox"])
+    try:
+        await asyncio.wait_for(_maybe(exchange_of(app).end_mailbox(box)), CALL_TIMEOUT_S)
+    except Exception as exc:  # noqa: BLE001 - left on the exchange: named, and tried again
+        return f"Its mailbox on the exchange ({box}) was not removed yet ({type(exc).__name__}: {exc})."
+    led.update_swarm(sid, mailbox=None)
+    return None
+
+
+async def end_mailboxes(app: AppCtx) -> None:
+    """Each closed swarm's mailbox still on the exchange, terminated (`end_mailbox`), for an hour after its close."""
+    for r in _mailboxes_left(_led(app), _now()):
+        await end_mailbox(app, r["id"])
 
 
 

@@ -220,6 +220,8 @@ class FakeExchange:
         self.reconnects = 0
         self.calls: list[tuple[str, str, dict]] = []
         self.boxes: dict[str, list[dict]] = {}   # the swarms' mailboxes, on the exchange: what waits in each
+        self.ended: list[str] = []               # the mailboxes hpc-bridge terminated (`end_mailbox`)
+        self.end_fails: str | None = None        # set: `end_mailbox` fails with it (the exchange unreachable)
         self.adopted: list[str] = []    # the tokens hpc-bridge's own client was told to use (adopt_token)
         self.started: list[list[str]] = []
         self._sched: Any = None
@@ -235,6 +237,12 @@ class FakeExchange:
             return
         while self.boxes.get(mailbox):
             keep(self.boxes[mailbox].pop(0))   # read: off the exchange, handed over at once
+
+    async def end_mailbox(self, mailbox: str) -> None:
+        if self.end_fails:
+            raise ConnectionError(self.end_fails)
+        self.boxes.pop(mailbox, None)
+        self.ended.append(mailbox)
 
     async def call(self, counterpart: str, action: str, args: dict, *, timeout: float = 10.0) -> dict:
         self.calls.append((counterpart, action, dict(args)))
@@ -356,6 +364,9 @@ class _ProcessClient:
 
     async def read_started(self, mailbox: str, keep) -> None:
         await self.hub.read_started(mailbox, keep)
+
+    async def end_mailbox(self, mailbox: str) -> None:
+        await self.hub.end_mailbox(mailbox)
 
 
 def swarm_job(w: SimpleNamespace) -> dict:

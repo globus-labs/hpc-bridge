@@ -15,6 +15,9 @@
 5. (S4) Jobs mode's cancel knows another facility's job by the endpoint its envelope was made through, then by its
    facility's name: the same endpoint connected under another name is the same scheduler. An envelope's drain sends
    nothing to a scheduler (it admits nothing more), so it is allowed from anywhere.
+6. A swarm's mailbox on the exchange is terminated when the swarm closes — at once when its submit is refused, else by
+   the loop for an hour after the close — bounded and best-effort; one left is named in the swarm's status. A submit
+   undone mid-collect keeps its one mailbox for the next collect (it made another each time).
 """
 from __future__ import annotations
 
@@ -305,3 +308,70 @@ async def test_another_endpoints_job_is_refused_and_its_envelopes_drain_sends_no
     assert res.status != "refused", res.notice
     assert w.sched.calls("qdel") == []
     assert Ledger.open().envelope("env-0000000000bb")["state"] == "draining"
+
+
+# ---- 6. the swarm's mailbox ends with the swarm -------------------------------------------------------------------------
+
+async def test_a_refused_submit_removes_the_mailbox_it_made(tmp_path, monkeypatch):
+    from hpc_bridge.ledger import Ledger
+    from tests.test_swarm_phase3 import _ask, _user_confirms
+
+    g = _fake_globus(monkeypatch)
+    w = pbs_world(tmp_path)
+    _clocked(w, monkeypatch)
+    ask = await _ask(w)
+    assert _user_confirms(g, ask.swarm.swarm_id).ok
+    w.sched.knob(refuse=True)                                    # the scheduler refuses the swarm's qsub
+    out = await _as(w.app, COORD, "open_swarm", swarm_id=ask.swarm.swarm_id)
+    assert out.reason == "submit_failed", out
+    assert w.exchange.boxes == {} and len(w.exchange.ended) == 1, (w.exchange.boxes, w.exchange.ended)
+    assert Ledger.open().swarm(ask.swarm.swarm_id)["mailbox"] is None
+
+
+async def test_a_closed_swarms_mailbox_is_removed_and_one_that_cannot_be_is_named(tmp_path, monkeypatch):
+    from hpc_bridge import swarm_nodes
+    from hpc_bridge.ledger import Ledger
+    from tests.test_swarm_phase3 import _running
+
+    g = _fake_globus(monkeypatch)
+    w = pbs_world(tmp_path)
+    sid = (await _running(w, g, monkeypatch, agents=2)).swarm.swarm_id
+    box = Ledger.open().swarm(sid)["mailbox"]
+    w.exchange.end_fails = "exchange unreachable"                # the first tries fail
+    await _as(w.app, COORD, "cancel", id=sid, mode="abort")
+    for _ in range(3):
+        await _look(w)
+    assert Ledger.open().swarm(sid)["state"] == "closed"
+    assert swarm_nodes._sweeping(w.app)                          # the loop goes on to try again
+    st = await _as(w.app, COORD, "status", id=sid)
+    assert box in (st.notice or "") and "mailbox" in (st.notice or ""), st.notice   # named while it is left
+    w.exchange.end_fails = None
+    await _look(w)
+    assert Ledger.open().swarm(sid)["mailbox"] is None and w.exchange.ended == [box]
+
+
+async def test_a_submit_moved_elsewhere_mid_collect_keeps_its_one_mailbox(tmp_path, monkeypatch):
+    from hpc_bridge import swarm as swarm_mod
+    from hpc_bridge.ledger import Ledger
+    from tests.test_swarm_phase3 import _ask, _user_confirms
+
+    g = _fake_globus(monkeypatch)
+    w = pbs_world(tmp_path)
+    _clocked(w, monkeypatch)
+    ask = await _ask(w)
+    sid = ask.swarm.swarm_id
+    assert _user_confirms(g, sid).ok
+    real, looks = swarm_mod._bound_elsewhere, []
+
+    def once_moved(app, row, t):                                 # the check right before the qsub finds a rebind
+        looks.append(1)
+        return "bound elsewhere for a moment" if len(looks) == 3 else real(app, row, t)
+
+    monkeypatch.setattr(swarm_mod, "_bound_elsewhere", once_moved)
+    first = await _as(w.app, COORD, "open_swarm", swarm_id=sid)
+    assert first.phase != "open" and len(looks) == 3, (first, looks)
+    box = Ledger.open().swarm(sid)["mailbox"]
+    assert box and list(w.exchange.boxes) == [box]
+    again = await _as(w.app, COORD, "open_swarm", swarm_id=sid)
+    assert again.phase == "open", again
+    assert list(w.exchange.boxes) == [box] and Ledger.open().swarm(sid)["mailbox"] == box
