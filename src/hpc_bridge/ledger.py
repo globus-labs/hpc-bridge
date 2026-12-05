@@ -742,6 +742,10 @@ _ADDED_COLUMNS = {"batch": [("owner_start", "text"), ("want_at", "real"),
                             # (stage B r6) the scratch root its own login session (its qsub's) is under, until that
                             # session's cwd and env files are reset on the login node after the swarm ends
                             ("session_root", "text")],
+                  # (slice 7 review r3) the counterpart ids read for a node from the swarm's mailbox and not yet
+                  # confirmed (JSON [{counterpart, host, began, read_at}]): a read takes a message off the exchange, so
+                  # what it read is kept here until its counterpart answers (`swarm_nodes._adopt`)
+                  "swarm_node": [("said", "text")],
                   # the asking server's pid namespace (Linux: /proc/self/ns/pid) — a pid of another namespace sharing
                   # the state dir is never read here as gone (the restart block review's liveness nit) — and its
                   # machine's stable identity (review round 2: never the hostname, which a laptop's network changes)
@@ -2072,6 +2076,28 @@ class Ledger:
             with self._tx(immediate=True) as c:
                 c.execute(f"update swarm_node set {', '.join(f'{k} = ?' for k in fields)} where swarm_id = ? and "
                           "idx = ?", (*fields.values(), swarm_id, idx))
+
+    def say_swarm_node(self, swarm_id: str, idx: int, said: dict[str, Any]) -> None:
+        """A counterpart id read for node `idx` (its "started" message), kept until it is confirmed or disowned —
+        never for a node that has its counterpart, never twice."""
+        with self._tx(immediate=True) as c:
+            r = c.execute("select counterpart, said from swarm_node where swarm_id = ? and idx = ?",
+                          (swarm_id, idx)).fetchone()
+            if r is None or r["counterpart"]:
+                return
+            have = json.loads(r["said"] or "[]")
+            if all(s.get("counterpart") != said.get("counterpart") for s in have):
+                c.execute("update swarm_node set said = ? where swarm_id = ? and idx = ?",
+                          (json.dumps([*have, said]), swarm_id, idx))
+
+    def unsay_swarm_node(self, swarm_id: str, idx: int, counterpart: str) -> None:
+        """A kept counterpart id dropped: it answered that it is not this node of this swarm."""
+        with self._tx(immediate=True) as c:
+            r = c.execute("select said from swarm_node where swarm_id = ? and idx = ?", (swarm_id, idx)).fetchone()
+            if r is not None:
+                left = [s for s in json.loads(r["said"] or "[]") if s.get("counterpart") != counterpart]
+                c.execute("update swarm_node set said = ? where swarm_id = ? and idx = ?",
+                          (json.dumps(left) if left else None, swarm_id, idx))
 
     def assign_swarm_node(self, swarm_id: str, worker: str, handle: str, *, per_agent: int, agents: int,
                           now: float) -> tuple[str, dict[str, Any]]:

@@ -25,6 +25,7 @@ from __future__ import annotations
 import asyncio
 import os
 import uuid
+from collections.abc import Callable
 from typing import Any, Protocol
 
 from .context import AppCtx
@@ -63,8 +64,10 @@ class Exchange(Protocol):
         """A swarm's own mailbox on the exchange: its id."""
         ...
 
-    async def read_started(self, mailbox: str) -> list[dict[str, Any]]:
-        """The "started" messages waiting in `mailbox` (each read once, by whichever process reads first)."""
+    async def read_started(self, mailbox: str, keep: Callable[[dict[str, Any]], None]) -> None:
+        """The "started" messages waiting in `mailbox`, each handed to `keep` the moment it is read: a read takes a
+        message off the exchange (by whichever process reads first), so a timeout or a cancel after it loses
+        nothing."""
         ...
 
 
@@ -160,28 +163,29 @@ class AcademyExchange:   # pragma: no cover - the live client: exercised by the 
         reg = await (await self._user()).register_agent(SwarmMailbox, name=f"hpcb-swarm-{uuid.uuid4().hex[:8]}")
         return str(reg.agent_id.uid)
 
-    async def read_started(self, mailbox: str) -> list[dict[str, Any]]:
-        """The counterparts' "started" messages waiting in `mailbox`: a short listen on it (a transport bound to it,
-        through the guarded listen), each message read once. Its ids then live in the ledger."""
+    async def read_started(self, mailbox: str, keep: Callable[[dict[str, Any]], None]) -> None:
+        """The counterparts' "started" messages waiting in `mailbox`: a short listen on it (a transport of its own,
+        bound to it, through the guarded listen), each message read once and handed to `keep` at once — the ledger
+        then holds it (swarm_nodes._hear_started)."""
         from academy.identifier import AgentId
         from academy.message import ActionRequest
 
         await self._user()   # the factory, with the swarm's token
         box: Any = AgentId(uid=uuid.UUID(mailbox), name=None, role="agent")
         transport = await self._factory._create_transport(mailbox_id=box)
-        got: list[dict[str, Any]] = []
         try:
             async for m in transport.listen(timeout=1.0):
                 body = getattr(m, "body", None)
                 if isinstance(body, dict) and body.get("kind") == "action-request":   # as the transport leaves it
                     body = ActionRequest.model_validate(body)
                 if isinstance(body, ActionRequest) and body.action == "event":
-                    got += [a for a in body.get_args() if isinstance(a, dict) and a.get("kind") == "started"]
+                    for a in body.get_args():
+                        if isinstance(a, dict) and a.get("kind") == "started":
+                            keep(a)
         except TimeoutError:
             pass
         finally:
             await transport.close()
-        return got
 
 
 async def _close_client(client: Any) -> None:

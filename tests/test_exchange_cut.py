@@ -428,9 +428,11 @@ async def test_a_counterparts_started_message_waits_in_the_swarms_mailbox_for_an
         got: list = []
         end = time.monotonic() + 20
         while not got and time.monotonic() < end:                               # the restarted server's looks
-            got = await later.read_started(box)
+            await later.read_started(box, got.append)
         assert [(m["counterpart"], m["node"], m["swarm"]) for m in got] == [(cp, 0, "swm-0123456789ab")], got
-        assert await later.read_started(box) == []                              # read once
+        again: list = []
+        await later.read_started(box, again.append)
+        assert again == []                                                      # read once
         assert (await later.call(cp, "status", {}, timeout=20))["node"] == 0    # and it answers: renewals can begin
         await later.call(cp, "end", {}, timeout=20)
         await _until(lambda: proc.poll() is not None, s=30, what="the counterpart did not exit at end()")

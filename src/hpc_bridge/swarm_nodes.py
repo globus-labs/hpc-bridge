@@ -1783,12 +1783,25 @@ def _missing(led: Ledger, sid: str) -> set[int]:
 async def _hear_started(app: AppCtx, row: dict[str, Any], now: float) -> None:
     """The counterparts this owner has no id for, from their one "started" message in the swarm's mailbox on the
     exchange — any process reads it, a restarted or a taking-over one too, and no login shape is needed: so renewals
-    begin even while the login node is out (`_discover`, the job's directory, is the second path)."""
+    begin even while the login node is out (`_discover`, the job's directory, is the second path). A read takes a
+    message off the exchange, so each is kept on its node's row the moment it is read (`said`) and confirmed from
+    there, on this look and the later ones (`_adopt`): a lost answer, a read cut short, a restart lose nothing."""
     led = _led(app)
-    if not row.get("mailbox") or not _missing(led, row["id"]):
+    sid = row["id"]
+    if not _missing(led, sid):
         return
-    msgs = await asyncio.wait_for(_maybe(exchange_of(app).read_started(str(row["mailbox"]))), CALL_TIMEOUT_S)
-    await _adopt(app, row, [m for m in msgs if m.get("swarm") == row["id"]], now)
+
+    def keep(m: dict[str, Any]) -> None:
+        if m.get("swarm") == sid and isinstance(m.get("node"), int) and m.get("counterpart"):
+            led.say_swarm_node(sid, m["node"], {"counterpart": str(m["counterpart"]), "host": m.get("host"),
+                                                "began": m.get("began"), "read_at": now})
+
+    if row.get("mailbox"):
+        try:
+            await asyncio.wait_for(_maybe(exchange_of(app).read_started(str(row["mailbox"]), keep)), CALL_TIMEOUT_S)
+        except Exception:  # noqa: BLE001 - what it read is kept; the rest waits on the exchange for the next look
+            pass
+    await _adopt(app, row, [], now)
 
 
 async def _discover(app: AppCtx, row: dict[str, Any], now: float) -> None:
@@ -1810,30 +1823,47 @@ async def _discover(app: AppCtx, row: dict[str, Any], now: float) -> None:
     await _adopt(app, row, said, now)
 
 
+def _kept(n: dict[str, Any]) -> list[dict[str, Any]]:
+    """The counterpart ids read for node `n` and not yet confirmed (`_hear_started`)."""
+    try:
+        got = json.loads(n.get("said") or "[]")
+    except ValueError:
+        return []
+    return [s for s in got if isinstance(s, dict) and s.get("counterpart")] if isinstance(got, list) else []
+
+
 async def _adopt(app: AppCtx, row: dict[str, Any], said: list[Any], now: float) -> None:
-    """Take the counterpart ids `said` names for nodes with none yet — each only once that counterpart answers,
-    itself, that it is this node of this swarm (a worker's command can write the job's directory, or send to the
-    mailbox, too); that answer is its first sign of life."""
+    """Take a counterpart id for each node with none yet — from `said` (the job's directory) or kept on its row (the
+    mailbox's) — only once that counterpart answers, itself, that it is this node of this swarm (a worker's command
+    can write the job's directory, or send to the mailbox, too); that answer is its first sign of life. One that
+    answers it is not is dropped; one that does not answer stays kept, for the next look."""
     led = _led(app)
-    sid, missing = row["id"], _missing(led, row["id"])
-    said = [r for r in said if isinstance(r, dict) and r.get("node") in missing and r.get("counterpart")]
+    sid = row["id"]
+    open_ = {int(n["idx"]): n for n in led.swarm_nodes(sid) if not n.get("counterpart")}
+    recs = {(i, str(s["counterpart"])): s for i, n in open_.items() for s in _kept(n)}
+    recs.update({(r["node"], str(r["counterpart"])): r for r in said
+                 if isinstance(r, dict) and r.get("node") in open_ and r.get("counterpart")})
     ex = exchange_of(app)
 
-    async def confirmed(rec: dict[str, Any]) -> dict[str, Any] | None:
+    async def answer(cp: str) -> Any:
         try:
-            st = await ex.call(str(rec["counterpart"]), "status", {}, timeout=CALL_TIMEOUT_S)
-        except Exception:  # noqa: BLE001 - no answer: not taken
+            return await ex.call(cp, "status", {}, timeout=CALL_TIMEOUT_S)
+        except Exception:  # noqa: BLE001 - no answer: kept for the next look
             return None
-        ok = isinstance(st, dict) and st.get("node") == rec["node"] and st.get("swarm") == sid
-        return rec if ok else None
 
-    for r in await asyncio.gather(*(confirmed(r) for r in said)):
-        n = next((x for x in led.swarm_nodes(sid) if r is not None and x["idx"] == r["node"]), None)
-        if r is None or n is None or n.get("counterpart"):
+    keys = list(recs)
+    for (i, cp), st in zip(keys, await asyncio.gather(*(answer(cp) for _, cp in keys)), strict=True):
+        if st is None:
+            continue
+        if not (isinstance(st, dict) and st.get("node") == i and st.get("swarm") == sid):
+            led.unsay_swarm_node(sid, i, cp)   # it answered: not this node of this swarm
+            continue
+        n = next((x for x in led.swarm_nodes(sid) if x["idx"] == i), None)
+        if n is None or n.get("counterpart"):
             continue
         state = ("assigned" if n.get("handle") else "free") if n["state"] in ("starting", "lost") else n["state"]
-        led.update_swarm_node(sid, int(r["node"]), counterpart=str(r["counterpart"]), host=r.get("host"),
-                              last_seen=now, state=state)
+        led.update_swarm_node(sid, i, counterpart=cp, host=recs[(i, cp)].get("host"), last_seen=now, state=state,
+                              said=None)
 
 
 async def _drained_nodes(app: AppCtx, row: dict[str, Any], now: float) -> None:

@@ -6,7 +6,7 @@ laptop cannot reach:
 - `FakeExchange`: the Academy exchange. It hosts REAL counterparts (`hpc_bridge.counterpart.Node`, the shipped file's
   own core) in this process and routes the core's bounded calls to them. Each counterpart pushes one "started" message
   at its start, into the swarm's mailbox its job script names (`new_mailbox()`); the mailboxes live on the exchange,
-  so any server's view reads them (`read_started(mailbox)`, each message once). A counterpart in `dead` never answers (nor
+  so any server's view reads them (`read_started(mailbox, keep)`, each message once, handed to `keep`). A counterpart in `dead` never answers (nor
   sends): a call to it waits out its timeout, then raises TimeoutError. One in `lose_answer` runs the call and the
   answer is lost on the way back (the same wait, then TimeoutError), once. With `deaf` set, hpc-bridge's own listener
   is dead: every call still reaches its counterpart and runs; every answer is lost, and nothing is read.
@@ -230,11 +230,11 @@ class FakeExchange:
         self.boxes[box] = []
         return box
 
-    async def read_started(self, mailbox: str) -> list[dict]:
+    async def read_started(self, mailbox: str, keep) -> None:
         if self.deaf:   # hpc-bridge cannot hear: it all stays waiting on the exchange
-            return []
-        out, self.boxes[mailbox] = self.boxes.get(mailbox, []), []
-        return out
+            return
+        while self.boxes.get(mailbox):
+            keep(self.boxes[mailbox].pop(0))   # read: off the exchange, handed over at once
 
     async def call(self, counterpart: str, action: str, args: dict, *, timeout: float = 10.0) -> dict:
         self.calls.append((counterpart, action, dict(args)))
@@ -354,8 +354,8 @@ class _ProcessClient:
     def new_mailbox(self) -> str:
         return self.hub.new_mailbox()
 
-    async def read_started(self, mailbox: str) -> list[dict]:
-        return await self.hub.read_started(mailbox)
+    async def read_started(self, mailbox: str, keep) -> None:
+        await self.hub.read_started(mailbox, keep)
 
 
 def swarm_job(w: SimpleNamespace) -> dict:
