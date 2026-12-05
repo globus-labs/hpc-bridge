@@ -37,13 +37,13 @@ def _reset_all(w) -> None:
 # ---- 1. academy-py, required -----------------------------------------------------------------------------------------
 
 def test_academy_py_is_a_required_dependency_at_the_version_the_nodes_install():
-    from hpc_bridge import swarm_nodes
+    from hpc_bridge import swarm_sched
 
     deps = tomllib.loads((ROOT / "pyproject.toml").read_text())["project"]["dependencies"]
     pinned = [d for d in deps if d.replace(" ", "").startswith("academy-py")]
-    assert pinned == [swarm_nodes.ACADEMY], (pinned, swarm_nodes.ACADEMY)       # one version, here and on the nodes
+    assert pinned == [swarm_sched.ACADEMY], (pinned, swarm_sched.ACADEMY)       # one version, here and on the nodes
     lock = (ROOT / "uv.lock").read_text()
-    version = swarm_nodes.ACADEMY.split("==")[1]
+    version = swarm_sched.ACADEMY.split("==")[1]
     assert f'name = "academy-py"\nversion = "{version}"' in lock
 
 

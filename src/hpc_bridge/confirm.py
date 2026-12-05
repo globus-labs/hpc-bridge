@@ -253,10 +253,10 @@ def close(swarm_id: str, *, state_dir: str | Path | None = None, say: Callable[[
           run_login: Callable[[str], str] | None = None) -> bool:
     """`hpc-bridge close <swarm_id>`: the user ends a swarm (its coordinator gone, or a swarm opened by mistake): its
     confirmations' tokens deleted, every server's roles for it lift, and its job — if it has one — is ended the way
-    every close path ends it (swarm_nodes.begin_end/after_end): `qdel <its id>` over its endpoint's login shape,
+    every close path ends it (swarm_sched.begin_end/after_end): `qdel <its id>` over its endpoint's login shape,
     printed. When that cannot run (the endpoint offline), the swarm stays `closing` and the command prints the qdel for
     the user to run, and the dead-man bound. True once it is closed or its qdel was sent (the listing came back)."""
-    from . import swarm_nodes
+    from . import swarm_sched
 
     led = Ledger.open(state_dir)
     try:
@@ -271,7 +271,7 @@ def close(swarm_id: str, *, state_dir: str | Path | None = None, say: Callable[[
             led.close_swarm(swarm_id, reason="closed by the user (hpc-bridge close)")
             say(f"Closed swarm {swarm_id}: nothing of it was submitted, and its other agents are no longer refused.")
             return True
-        cmd, native, sent = swarm_nodes.begin_end(led, swarm_id, "closed by the user (hpc-bridge close)")
+        cmd, native, sent = swarm_sched.begin_end(led, swarm_id, "closed by the user (hpc-bridge close)")
         if cmd is None:
             say(f"Swarm {swarm_id} is closing: its job is still being submitted, and the server that submits it ends "
                 "it. Run `hpc-bridge close` again shortly.")
@@ -287,7 +287,7 @@ def close(swarm_id: str, *, state_dir: str | Path | None = None, say: Callable[[
             say(f"Swarm {swarm_id} is closing, but its endpoint could not be reached ({type(exc).__name__}: {exc}). "
                 + yourself)
             return False
-        gone = swarm_nodes.after_end(led, swarm_id, out, sent=sent)
+        gone = swarm_sched.after_end(led, swarm_id, out, sent=sent)
         if gone is None:      # no listing came back: no evidence the qdel ran
             say(f"Swarm {swarm_id} is closing, but `{word} {native}` could not be sent yet: its endpoint's login "
                 "shape gave no answer. " + yourself)

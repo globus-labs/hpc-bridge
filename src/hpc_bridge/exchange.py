@@ -9,7 +9,8 @@ until read, and any process of the user's Globus identity reads them (`read_star
 Everything else hpc-bridge hears of the counterparts is in their answers (a renewal's, a command's). Everything goes as
 JSON (A1): a pickled call is refused before it is read.
 
-`Exchange` is the whole of what hpc_bridge.swarm_nodes uses; the tests give the server their own (tests/swarm_world.py).
+`Exchange` is the whole of what hpc_bridge.swarm_sched and swarm_nodes use; the tests give the server their own
+(tests/swarm_world.py).
 `AcademyExchange` is the real one (academy-py, a required dependency: the user's ruling of 2026-12-02): the hosted
 exchange (`HPC_BRIDGE_EXCHANGE_URL`, else Academy's). Its token is a swarm's: the user's `hpc-bridge confirm` sign-in
 asks for the exchange's scope too (`exchange_scope()`: academy-py's own `AcademyExchangeScopes` for the hosted
@@ -201,10 +202,10 @@ class AcademyExchange:   # pragma: no cover - the live client: exercised by the 
 
 async def _close_client(client: Any) -> None:
     """A replaced client, closed without holding up the caller (the swarm loop's look): bounded like every call to a
-    counterpart (swarm_nodes.CALL_TIMEOUT_S) — the exchange is likely unreachable when its client is replaced — and its
+    counterpart (swarm_sched.CALL_TIMEOUT_S) — the exchange is likely unreachable when its client is replaced — and its
     aiohttp session closed even when Academy's close raises or runs out of time (it terminates the client's mailbox
     first; one left on the exchange is harmless)."""
-    from .swarm_nodes import CALL_TIMEOUT_S
+    from .swarm_sched import CALL_TIMEOUT_S
 
     try:
         await asyncio.wait_for(client.close(), CALL_TIMEOUT_S)

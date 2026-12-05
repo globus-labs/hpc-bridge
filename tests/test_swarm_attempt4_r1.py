@@ -75,19 +75,20 @@ def test_with_no_obittime_a_late_read_is_capped_at_its_walltime():
 # ---- 2. _finished is idempotent ----------------------------------------------------------------------------------------
 
 async def test_a_cancel_during_a_ticks_read_is_never_overwritten_by_its_stale_row(tmp_path, monkeypatch):
-    from hpc_bridge import swarm_nodes
+    from hpc_bridge import swarm_nodes, swarm_sched
 
     g = _fake_globus(monkeypatch)
     w = pbs_world(tmp_path)
     sid = (await _running(w, g, monkeypatch)).swarm.swarm_id
     led = _ledger()
-    real_read, gate = swarm_nodes._read_job, asyncio.Event()
+    real_read, gate = swarm_sched._read_job, asyncio.Event()
 
     async def read_job(*a, **k):      # the tick's qstat is in flight while the cancel lands
         await gate.wait()
         return await real_read(*a, **k)
 
-    monkeypatch.setattr(swarm_nodes, "_read_job", read_job)
+    for mod in (swarm_sched, swarm_nodes):   # swarm_sched's, imported by swarm_nodes (the tick reads it there)
+        monkeypatch.setattr(mod, "_read_job", read_job)
     stale = led.swarm(sid)
     after_cancel: list = []
 
@@ -181,16 +182,16 @@ async def test_a_replaced_clients_close_is_bounded_and_its_session_closed_when_c
 # ---- 4. a Slurm start only once it runs; an unread end billed from its times -------------------------------------------
 
 def test_squeues_expected_start_for_a_pending_job_is_not_a_start(tmp_path):
-    from hpc_bridge import swarm_nodes
+    from hpc_bridge import swarm_sched
 
     sched = FakeSched(tmp_path / "sched", scheduler="slurm", user="u")
     soon = time.time() + 1800
     jid = sched.add_job(state="PENDING", expected_start=soon)            # a backfill estimate
 
-    def listing() -> swarm_nodes.Listed:
-        p = subprocess.run([BASH, "-c", swarm_nodes._listing_cmd("slurm", [jid])], capture_output=True, text=True,
+    def listing() -> swarm_sched.Listed:
+        p = subprocess.run([BASH, "-c", swarm_sched._listing_cmd("slurm", [jid])], capture_output=True, text=True,
                            env={**os.environ, **sched.env()}, timeout=60)
-        return swarm_nodes._parse_listing("slurm", p.stdout)[jid]
+        return swarm_sched._parse_listing("slurm", p.stdout)[jid]
 
     assert listing().start is None
     started = time.time() - 300
@@ -199,7 +200,7 @@ def test_squeues_expected_start_for_a_pending_job_is_not_a_start(tmp_path):
 
 
 async def test_an_unread_end_holds_its_whole_worst_case_and_reads_not_known(tmp_path, monkeypatch):
-    from hpc_bridge import swarm_nodes
+    from hpc_bridge import swarm_nodes, swarm_sched
 
     g = _fake_globus(monkeypatch)
     w = pbs_world(tmp_path)
@@ -209,14 +210,15 @@ async def test_an_unread_end_holds_its_whole_worst_case_and_reads_not_known(tmp_
     sid, nodes = out.swarm.swarm_id, out.terms.nodes_per_job
     led = _ledger()
     t0 = w.clock.t
-    listings = iter([swarm_nodes.Listed("PENDING", t0 + 1800, listed=True),     # an expected start, never a start
-                     swarm_nodes.Listed("RUNNING", t0 + 300, listed=True),      # it really started at 5 min
-                     swarm_nodes.Listed("GONE")])                               # then listed no more: nothing read
+    listings = iter([swarm_sched.Listed("PENDING", t0 + 1800, listed=True),     # an expected start, never a start
+                     swarm_sched.Listed("RUNNING", t0 + 300, listed=True),      # it really started at 5 min
+                     swarm_sched.Listed("GONE")])                               # then listed no more: nothing read
 
     async def read_job(*a, **k):
         return next(listings)
 
-    monkeypatch.setattr(swarm_nodes, "_read_job", read_job)
+    for mod in (swarm_sched, swarm_nodes):   # swarm_sched's, imported by swarm_nodes (the tick reads it there)
+        monkeypatch.setattr(mod, "_read_job", read_job)
     await swarm_nodes._tick_one(w.app, led.swarm(sid), w.clock.t)
     assert not led.swarm(sid).get("started_at")
     w.clock.t = t0 + 600
@@ -288,15 +290,15 @@ async def test_an_install_past_its_ceiling_and_the_lost_task_grace_has_failed(tm
 # ---- 6. CANCELLED only if it ended after the stop ----------------------------------------------------------------------
 
 async def _ended(w, g, monkeypatch, *, exit_status: int, ended: float, stop_at: float):
-    from hpc_bridge import swarm_nodes
+    from hpc_bridge import swarm_sched
 
     sid = (await _running(w, g, monkeypatch)).swarm.swarm_id
     led = _ledger()
     led.update_swarm(sid, state="closing", stop="qdel_sent", stop_at=stop_at, close_reason="drained by its "
                      "coordinator (cancel)")
     row = led.swarm(sid)
-    swarm_nodes._finished(led, row, led.job(row["job_id"]),
-                          swarm_nodes.Listed("GONE", None, exit_status, 400.0, None, listed=True, end=ended))
+    swarm_sched._finished(led, row, led.job(row["job_id"]),
+                          swarm_sched.Listed("GONE", None, exit_status, 400.0, None, listed=True, end=ended))
     return led.job(row["job_id"])
 
 
@@ -316,18 +318,18 @@ async def test_a_job_ended_after_the_stop_reads_cancelled(tmp_path, monkeypatch)
 
 async def test_an_abort_records_its_stops_time_so_its_143_reads_cancelled(tmp_path, monkeypatch):
     # (written failing against 5994db3: an abort set no stop_at, so its job's 143 kept its own reading, FAILED)
-    from hpc_bridge import swarm_nodes
+    from hpc_bridge import swarm_sched
 
     g = _fake_globus(monkeypatch)
     w = pbs_world(tmp_path)
     sid = (await _running(w, g, monkeypatch)).swarm.swarm_id
-    real_parse = swarm_nodes._parse_listing
+    real_parse = swarm_sched._parse_listing
 
     def parse(sched, out):            # the job ends as bash reports a TERMed lead: exit 143 (PBS's own qdel says 271)
         got = real_parse(sched, out)
         return None if got is None else {k: (v._replace(exit=143) if v.exit is not None else v) for k, v in got.items()}
 
-    monkeypatch.setattr(swarm_nodes, "_parse_listing", parse)
+    monkeypatch.setattr(swarm_sched, "_parse_listing", parse)
     w.clock.advance(60)
     assert (await _as(w.app, COORD, "cancel", id=sid, mode="abort")).status == "down"
     row = _ledger().swarm(sid)
@@ -339,18 +341,18 @@ async def test_an_abort_records_its_stops_time_so_its_143_reads_cancelled(tmp_pa
 # ---- 7. the install's session is recorded, so it is reset -------------------------------------------------------------
 
 async def test_a_failed_installs_login_session_is_reset(tmp_path, monkeypatch):
-    from hpc_bridge import swarm_nodes
+    from hpc_bridge import swarm_sched
 
     g = _fake_globus(monkeypatch)
     w = pbs_world(tmp_path)
     (w.home / ".pypi_needs_proxy").write_text("")                              # the venv build fails
     sid = await _confirmed(w, g)
     assert (await _as(w.app, COORD, "open_swarm", swarm_id=sid)).reason == "submit_failed"
-    name = swarm_nodes._submit_session(sid)
+    name = swarm_sched._submit_session(sid)
     made = [p for p in tmp_path.rglob(name) if p.is_dir()]
     assert made, "the install made no session"
     assert _ledger().swarm(sid).get("session_root")
-    await swarm_nodes.reset_sessions(w.app)
+    await swarm_sched.reset_sessions(w.app)
     assert not [p for p in made if p.exists()], made
 
 

@@ -60,7 +60,7 @@ async def test_on_a_network_filesystem_the_single_agents_stop_and_bring_up_still
 async def test_a_single_agents_look_for_swarms_never_creates_the_ledger(tmp_path, monkeypatch):
     import os
 
-    from hpc_bridge import swarm, swarm_nodes
+    from hpc_bridge import swarm, swarm_sched
     from hpc_bridge.agents import resolve
 
     w = pbs_world(tmp_path)
@@ -69,7 +69,7 @@ async def test_a_single_agents_look_for_swarms_never_creates_the_ledger(tmp_path
     if os.path.exists(path):
         os.remove(path)
     assert swarm.spend_refusal(w.app, resolve(None)) is None
-    assert swarm_nodes.live(w.app) == []
+    assert swarm_sched.live(w.app) == []
     assert not os.path.exists(path) and w.app.ledger is None
 
 
@@ -221,7 +221,7 @@ async def test_a_swarm_is_refused_at_ask_where_there_is_no_login_shape(tmp_path,
 async def test_an_exchange_of_the_users_own_with_no_auth_needs_no_token(tmp_path, monkeypatch):
     import time
 
-    from hpc_bridge import exchange, swarm_nodes
+    from hpc_bridge import exchange, swarm_sched
     from hpc_bridge.ledger import Ledger
     from tests.swarm_world import counterpart_dir
     from tests.test_swarm_phase3 import _open
@@ -229,7 +229,7 @@ async def test_an_exchange_of_the_users_own_with_no_auth_needs_no_token(tmp_path
     monkeypatch.setenv("HPC_BRIDGE_EXCHANGE_URL", "http://exchange.lab.invalid:8700")
     monkeypatch.delenv("HPC_BRIDGE_EXCHANGE_SCOPE", raising=False)
     assert exchange.exchange_scope() is None                                # "no auth", by the module's own words
-    tok, why, reason = swarm_nodes._token_for(Ledger.open(), exchange.AcademyExchange.connect(),
+    tok, why, reason = swarm_sched._token_for(Ledger.open(), exchange.AcademyExchange.connect(),
                                               "swm-000000000000", time.time() + 3600)
     assert (tok, why, reason) == (None, None, None)                         # no token needed: nothing refused
     g = _fake_globus(monkeypatch)

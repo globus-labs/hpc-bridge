@@ -185,7 +185,7 @@ async def test_a_closing_swarm_whose_claim_never_answers_has_its_job_adopted_and
 
 async def test_a_closing_swarm_whose_claim_never_answers_and_no_job_appears_closes_at_its_deadline(tmp_path,
                                                                                                     monkeypatch):
-    from hpc_bridge import swarm_nodes
+    from hpc_bridge import swarm_nodes, swarm_sched
 
     g = _fake_globus(monkeypatch)
     w = pbs_world(tmp_path)
@@ -197,7 +197,7 @@ async def test_a_closing_swarm_whose_claim_never_answers_and_no_job_appears_clos
     w.clock.advance(2 * 3600 + 60)                                             # past its deadline (2 h)
     await swarm_nodes.tick(w.app)
     row = _ledger().swarm(sid)
-    assert row["state"] == "closed" and "no job" in row["close_reason"] and swarm_nodes.live(w.app) == [], row
+    assert row["state"] == "closed" and "no job" in row["close_reason"] and swarm_sched.live(w.app) == [], row
 
 
 # ---- 4. one unit rule: node-hours on a PBS queue with no charge weights --------------------------------------------------

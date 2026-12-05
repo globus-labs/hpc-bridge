@@ -524,7 +524,7 @@ class MachineProfile:
     available_accelerators: int | list[str] | None = None  # GPU count or device IDs
     amqp_port: int = 443    # facilities firewall the default AMQPS 5671; 443 is allowed
     scheduler_options: str | None = None
-    # the compute nodes' proxy (swarm phase 3, A8): a swarm's counterparts and their venv build only (swarm_nodes)
+    # the compute nodes' proxy (swarm phase 3, A8): a swarm's counterparts and their venv build only (swarm_sched)
     node_proxy: str | None = None
     scratch_root: str | None = None  # session-shell root on the shared filesystem
     scheduler: Literal["slurm", "pbs"] = "slurm"  # "slurm" | "pbs" — selects the config_template branch

@@ -1,7 +1,7 @@
 # counterpart.py
 
 > [!abstract] Role
-> The program that runs on each node of a swarm's job: the node's shell for the agent that holds it. Shipped as it is to the facility home (`~/.hpc-bridge/counterpart/`, [[swarm_nodes]] `install_cmd`) and run with its own venv's Python: the standard library at import, Academy only in `main()`. It answers calls, and pushes ONE message: at its start, its id, to the swarm's mailbox on the exchange, so its lease is renewed with no login shape; everything else hpc-bridge hears of it is in its answers. Design: [[Agent swarms]] §8, §10, D19, D20.
+> The program that runs on each node of a swarm's job: the node's shell for the agent that holds it. Shipped as it is to the facility home (`~/.hpc-bridge/counterpart/`, [[swarm_sched]] `install_cmd`) and run with its own venv's Python: the standard library at import, Academy only in `main()`. It answers calls, and pushes ONE message: at its start, its id, to the swarm's mailbox on the exchange, so its lease is renewed with no login shape; everything else hpc-bridge hears of it is in its answers. Design: [[Agent swarms]] §8, §10, D19, D20.
 
 ## What it does
 

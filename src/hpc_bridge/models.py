@@ -1225,7 +1225,7 @@ class SwarmResult(_OmitsNullReason):
     notice: str | None = None
 
 
-# ---- swarm phase 3 (hpc_bridge.swarm_nodes; vault `Planned/Agent swarms.md` §4–§9, §13 "Phase 3") -------------------
+# ---- swarm phase 3 (hpc_bridge.swarm_sched, swarm_nodes; vault `Planned/Agent swarms.md` §4–§9, §13 "Phase 3") ------
 
 class SwarmNode(BaseModel):
     """One node of a swarm's job: its index, host and `state` (starting — its counterpart not up yet | free | assigned

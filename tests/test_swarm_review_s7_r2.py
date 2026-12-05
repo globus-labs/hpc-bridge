@@ -152,7 +152,7 @@ async def test_between_two_looks_the_live_bill_counts_to_now(tmp_path, monkeypat
 # ---- 3. (S2) C1 through the whole collect ------------------------------------------------------------------------------
 
 async def test_a_rebind_while_the_counterpart_installs_sends_nothing_anywhere(tmp_path, monkeypatch):
-    from hpc_bridge import swarm_nodes
+    from hpc_bridge import swarm_sched
     from hpc_bridge.ledger import Ledger
     from tests.test_swarm_phase2 import _user_confirms
     from tests.test_swarm_phase3 import SHARED
@@ -162,7 +162,7 @@ async def test_a_rebind_while_the_counterpart_installs_sends_nothing_anywhere(tm
     wb = pbs_world(tmp_path / "b")
     sid = (await _as(wa.app, COORD, "open_swarm", **SHARED)).swarm.swarm_id
     assert _user_confirms(g, sid).ok
-    eid_a, real = wa.app.state.endpoint_id, swarm_nodes.lay_down
+    eid_a, real = wa.app.state.endpoint_id, swarm_sched.lay_down
 
     async def install_then_rebind(app, ex, tok, s):                           # connect_facility("polaris") meanwhile
         got = await real(app, ex, tok, s)
@@ -170,7 +170,7 @@ async def test_a_rebind_while_the_counterpart_installs_sends_nothing_anywhere(tm
         wa.login.world = wb                                                   # the bound login channel is now B's
         return got
 
-    monkeypatch.setattr(swarm_nodes, "lay_down", install_then_rebind)
+    monkeypatch.setattr(swarm_sched, "lay_down", install_then_rebind)
     out = await _as(wa.app, COORD, "open_swarm", swarm_id=sid)
     led = Ledger.open()
     qsubs = [j for w in (wa, wb) for j in w.sched.submitted() if str(j.get("name")).startswith("hpcb-swm-")]
@@ -178,7 +178,7 @@ async def test_a_rebind_while_the_counterpart_installs_sends_nothing_anywhere(tm
     row = led.swarm(sid)
     assert row["state"] == "open" and not row.get("job_id"), row             # collectable again where confirmed
     assert all(e["state"] == "closed" for e in led.envelopes() if e.get("approved_by") == sid)
-    monkeypatch.setattr(swarm_nodes, "lay_down", real)
+    monkeypatch.setattr(swarm_sched, "lay_down", real)
     wa.login.world, wa.app.machine, wa.app.state.endpoint_id = wa, "aurora-small", eid_a   # back where confirmed
     out = await _as(wa.app, COORD, "open_swarm", swarm_id=sid)
     env = led.envelope(led.swarm(sid)["envelope_id"])
@@ -189,7 +189,7 @@ async def test_a_rebind_while_the_counterpart_installs_sends_nothing_anywhere(tm
 # ---- 4. (S3) a stop's own swarms are its caller's ------------------------------------------------------------------------
 
 async def test_a_single_agent_whose_loop_took_a_swarm_over_neither_asks_about_it_nor_ends_it(tmp_path, monkeypatch):
-    from hpc_bridge import swarm_nodes
+    from hpc_bridge import swarm_nodes, swarm_sched
     from hpc_bridge.ledger import Ledger
     from tests.swarm_world import new_server
     from tests.test_swarm_phase3 import _running
@@ -201,7 +201,7 @@ async def test_a_single_agent_whose_loop_took_a_swarm_over_neither_asks_about_it
     w2 = new_server(w)                                                        # a single agent's session, on Anvil
     w2.app.machine, w2.app.state.endpoint_id = "anvil-small", EID_B
     await swarm_nodes.reconcile(w2.app)                                       # its loop takes the swarm over
-    assert swarm_nodes._owner_is_me(w2.app, Ledger.open().swarm(sid))
+    assert swarm_sched._owner_is_me(w2.app, Ledger.open().swarm(sid))
     st = await _as(w2.app, None, "stop_endpoint")                              # it stops ITS endpoint
     assert st.status != "needs_confirmation" and not st.swarms, st
     await _as(w2.app, None, "stop_endpoint", swarms="cancel")
@@ -251,13 +251,15 @@ async def test_a_job_of_another_facility_is_never_cancelled_through_the_bound_on
 # ---- 6. (S1, M3) one "started" message through the exchange ---------------------------------------------------------------
 
 def _login_out(monkeypatch) -> None:
-    """The swarm endpoint's login shape cannot be reached (a login node's reboot, the endpoint offline)."""
-    from hpc_bridge import swarm_nodes
+    """The swarm endpoint's login shape cannot be reached (a login node's reboot, the endpoint offline). `_login_run`
+    is swarm_sched's, and swarm_nodes imports it (`_discover`): it is patched in both."""
+    from hpc_bridge import swarm_nodes, swarm_sched
 
     async def offline(app, cmd, row=None):
         raise RuntimeError("endpoint offline")
 
-    monkeypatch.setattr(swarm_nodes, "_login_run", offline)
+    for mod in (swarm_sched, swarm_nodes):
+        monkeypatch.setattr(mod, "_login_run", offline)
 
 
 async def _twenty_minutes(w, app, sid) -> list:
@@ -425,13 +427,13 @@ async def test_status_bills_a_job_listed_ended_with_no_used_walltime_its_start_t
 
 
 async def test_on_a_network_filesystem_with_a_ledger_already_there_the_stop_still_answers(tmp_path, monkeypatch):
-    from hpc_bridge import ledger, server, swarm_nodes
+    from hpc_bridge import ledger, server, swarm_sched
 
     w = pbs_world(tmp_path)
     ledger.Ledger.open().close()                                              # written while on a local disk
     w.app.ledger = None
     monkeypatch.setattr(ledger, "fs_type", lambda p: "nfs")                  # the state dir is NFS now
-    assert swarm_nodes.live(w.app) == [] and w.app.ledger is None             # the refusal branch: no swarm
+    assert swarm_sched.live(w.app) == [] and w.app.ledger is None             # the refusal branch: no swarm
     st = await server._stop_endpoint(w.app)
     assert st.status in ("down", "draining"), st
 

@@ -1,4 +1,4 @@
-"""The counterpart's install at a swarm's submit (`swarm_nodes.lay_down`), when its dispatch does not run.
+"""The counterpart's install at a swarm's submit (`swarm_sched.lay_down`), when its dispatch does not run.
 
 Found live on Aurora (2026-12-03): the swarm's collect was the server's first Globus Compute call after 8.5 h idle. The
 install's task was sent but never ran on the login node, and came back `failed` (the cause in its notice, no output).
@@ -35,10 +35,10 @@ def _installs(w) -> int:
 def _install_never_runs(monkeypatch, times: int, notice: str = "X") -> list[str]:
     """The install's dispatch comes back `failed` with `notice`, having never run, the first `times` times it is sent;
     after that it reaches the login node. Returns each send's fate, in order ("failed" or "ran")."""
-    from hpc_bridge import swarm_nodes
+    from hpc_bridge import swarm_sched
     from hpc_bridge.models import ShellOutcome
 
-    real = swarm_nodes._login_shell
+    real = swarm_sched._login_shell
     sends: list[str] = []
 
     async def flaky(app, cmd, session):
@@ -50,7 +50,7 @@ def _install_never_runs(monkeypatch, times: int, notice: str = "X") -> list[str]
         sends.append("ran")
         return await real(app, cmd, session)
 
-    monkeypatch.setattr(swarm_nodes, "_login_shell", flaky)
+    monkeypatch.setattr(swarm_sched, "_login_shell", flaky)
     return sends
 
 

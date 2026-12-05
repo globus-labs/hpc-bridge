@@ -34,7 +34,7 @@ The surface these tests are written against (the stage-A checkpoint and the user
   shell there (cwd and env persist), never as a Globus Compute task; with node, shape="login" or confirm_spend=True
   is refused (invalid), as is any shape but the default. phase complete | running (task_id "<handle>.<n>", polled
   with poll_task) | cold_start (the job is not running yet: nothing sent) | failed (the counterpart did not answer
-  within `swarm_nodes.CALL_TIMEOUT_S`) | refused (reason node_released, not_your_node, per_agent_max, swarm_closed,
+  within `swarm_sched.CALL_TIMEOUT_S`) | refused (reason node_released, not_your_node, per_agent_max, swarm_closed,
   node_submit — a qsub/sbatch in a node command —, unknown_node, invalid). A command is sent with a request id (a
   random id, never made from the command's text) kept in the ledger, and it is PENDING until its outcome has been
   returned to the agent once: the same command on the same handle and session while it is pending (a retry after a
@@ -47,7 +47,7 @@ The surface these tests are written against (the stage-A checkpoint and the user
 - `cancel("swm-…", mode)`: coordinator only. abort = `qdel <the swarm's job id>` over the login shape now; drain =
   admit nothing more, TERM every node's commands, the grace, then the lead counterpart exits (the job ends). The swarm
   is `closing` until the scheduler lists its job no more, then `closed`; every handle retires.
-- ONE function ends a swarm's job, `swarm_nodes.end_job(app, swarm_id, why)`, and every close path goes through it:
+- ONE function ends a swarm's job, `swarm_sched.end_job(app, swarm_id, why)`, and every close path goes through it:
   cancel("swm-…"), the user's `hpc-bridge close` (`confirm.close(swarm_id, say=…, run_login=…)`: it prints the
   `qdel <id>` it ran over the swarm's endpoint's login shape; when that cannot run — the endpoint offline — the swarm
   stays `closing` and it prints the `qdel <id>` for the user to run and the dead-man bound), a confirmation that no
@@ -96,7 +96,8 @@ The surface these tests are written against (the stage-A checkpoint and the user
   command's environment (a user's own proxy, already in the login environment, is left alone). `parse_args(argv)`,
   `read_credential(path)`, `write_secret(rel, text)` (0700 dir, 0600 file, never returns the text),
   GRACE_S = 120, TAIL_CHARS, WORK_MARKER = "HPCB_SWARM_WORK".
-- `hpc_bridge.swarm_nodes` (the core): `LAUNCHERS` (O3, settled live on Aurora 2026-12-02, job 9153546: "ssh" — the
+- `hpc_bridge.swarm_sched` (the job on the scheduler) and `hpc_bridge.swarm_nodes` (the nodes; the tick), the core:
+  `LAUNCHERS` (O3, settled live on Aurora 2026-12-02, job 9153546: "ssh" — the
   job's head node starts each other host's counterpart with `ssh -n -o BatchMode=yes -o
   StrictHostKeyChecking=accept-new <host> 'nohup … >/dev/null 2>&1 &'`, after which the agent's own `mpiexec` worked;
   PBS's default. "srun": Slurm's default. Never `mpiexec`: a nested one put both inner runs on the first node.
@@ -107,7 +108,7 @@ The surface these tests are written against (the stage-A checkpoint and the user
   `async reconcile(app)`, `_now()`, RENEW_S, CALL_TIMEOUT_S, COORDINATOR_LAPSE_S, ACTIVE_GRACE_S, ROTATE_S,
   NODE_WAIT_S. `app.exchange`: the exchange (hpc_bridge.exchange.Exchange: url, token(), call(…, timeout=)).
 - The ledger: `swarm` gains job_id ('submitting' while claimed: the claim is the owner's, with its pid and
-  heartbeat), envelope_id, heartbeat (the owner's, by `swarm_nodes._now()`), coordinator_call; state requested | open | closing | closed; tables `swarm_node` and
+  heartbeat), envelope_id, heartbeat (the owner's, by `swarm_sched._now()`), coordinator_call; state requested | open | closing | closed; tables `swarm_node` and
   `swarm_handle` (with the request ids of the commands in flight).
 - While a swarm is open its coordinator's OTHER billed paths are refused (reason swarm_open): the swarm's budget is
   the one the user confirmed, and a relayed yes proves nothing (the user's ruling). Free login-shape commands run.
@@ -172,12 +173,14 @@ async def _as(app, caller: str | None, tool: str, **args):
 
 
 def _clocked(w, monkeypatch) -> None:
-    """The core reads the world's clock (the counterparts already do); its waits are short for the tests."""
-    from hpc_bridge import swarm_nodes
+    """The core reads the world's clock (the counterparts already do); its waits are short for the tests. `_now` and
+    CALL_TIMEOUT_S are swarm_sched's, and swarm_nodes imports them: each is patched in both."""
+    from hpc_bridge import swarm_nodes, swarm_sched
 
-    monkeypatch.setattr(swarm_nodes, "_now", w.clock)
+    for mod in (swarm_sched, swarm_nodes):
+        monkeypatch.setattr(mod, "_now", w.clock)
+        monkeypatch.setattr(mod, "CALL_TIMEOUT_S", 0.5)
     monkeypatch.setattr(swarm_nodes, "NODE_WAIT_S", 1.0)
-    monkeypatch.setattr(swarm_nodes, "CALL_TIMEOUT_S", 0.5)
 
 
 def _node_env(w, monkeypatch) -> None:
@@ -692,18 +695,18 @@ def test_parse_args_reads_what_the_job_script_passes():
 # ================================================================================================================
 
 def test_the_launchers_are_one_line_each_and_mpiexec_is_not_one():
-    from hpc_bridge import swarm_nodes
+    from hpc_bridge import swarm_sched
 
-    assert {"ssh", "srun"} <= set(swarm_nodes.LAUNCHERS)
-    for how in swarm_nodes.LAUNCHERS:
-        line = swarm_nodes.launch_line(how)
+    assert {"ssh", "srun"} <= set(swarm_sched.LAUNCHERS)
+    for how in swarm_sched.LAUNCHERS:
+        line = swarm_sched.launch_line(how)
         assert "\n" not in line.strip() and "mpiexec" not in line, (how, line)
-    ssh = swarm_nodes.launch_line("ssh")       # Aurora, live: one ssh per other host from the head node
+    ssh = swarm_sched.launch_line("ssh")       # Aurora, live: one ssh per other host from the head node
     assert "BatchMode=yes" in ssh and "StrictHostKeyChecking=accept-new" in ssh, ssh
     assert "StrictHostKeyChecking=no" not in ssh, ssh                         # never blind trust of a host key
     assert re.search(r"(^|\s)-n(\s|$)", ssh) and "nohup" in ssh and ">/dev/null" in ssh, ssh
     with pytest.raises(ValueError):
-        swarm_nodes.launch_line("mpiexec")      # a nested mpiexec puts its runs on the first node (Aurora, live)
+        swarm_sched.launch_line("mpiexec")      # a nested mpiexec puts its runs on the first node (Aurora, live)
 
 
 @pytest.mark.parametrize("launch", [None, "ssh"])
@@ -1335,7 +1338,7 @@ async def test_a_scheduler_submit_on_a_node_is_refused_by_name(tmp_path, monkeyp
 
 
 async def test_a_silent_counterpart_is_a_bounded_failure_and_its_node_reads_lost_never_ended(tmp_path, monkeypatch):
-    from hpc_bridge import swarm_nodes
+    from hpc_bridge import swarm_nodes, swarm_sched
 
     g = _fake_globus(monkeypatch)
     w = pbs_world(tmp_path)
@@ -1345,7 +1348,7 @@ async def test_a_silent_counterpart_is_a_bounded_failure_and_its_node_reads_lost
     t0 = time.monotonic()
     out = await _on(w, W1, got.handle, "hostname")
     assert out.phase == "failed" and "answer" in (out.notice or ""), out
-    assert swarm_nodes.CALL_TIMEOUT_S <= time.monotonic() - t0 < 5            # the fake waits out the bound
+    assert swarm_sched.CALL_TIMEOUT_S <= time.monotonic() - t0 < 5            # the fake waits out the bound
     w.clock.advance(swarm_nodes.SILENT_S + 1)                                  # past 3 missed renewals
     w.exchange.tick()
     await swarm_nodes.tick(w.app)
@@ -1564,7 +1567,7 @@ async def test_reconcile_cancels_an_expired_swarms_job_by_its_id_only(tmp_path, 
 
 
 async def test_reconcile_adopts_a_live_swarm_asking_its_counterparts_at_once(tmp_path, monkeypatch):
-    from hpc_bridge import swarm_nodes
+    from hpc_bridge import swarm_nodes, swarm_sched
     from tests.swarm_world import new_server
     from tests.test_swarm_phase3_r1 import _loop, _stop_loop, _ticks
 
@@ -1572,14 +1575,15 @@ async def test_reconcile_adopts_a_live_swarm_asking_its_counterparts_at_once(tmp
     w = pbs_world(tmp_path)
     out = await _running(w, g, monkeypatch)
     sid = out.swarm.swarm_id
-    monkeypatch.setattr(swarm_nodes, "CALL_TIMEOUT_S", 1.0)
+    for mod in (swarm_sched, swarm_nodes):
+        monkeypatch.setattr(mod, "CALL_TIMEOUT_S", 1.0)
     for i in (1, 2, 3):
         w.exchange.dead.add(w.exchange.by_node(i).id)                          # three silent: asked side by side
     w.clock.advance(3 * swarm_nodes.RENEW_S + 1)                               # the first owner's heartbeat goes stale
     w2 = new_server(w)
     t0 = time.monotonic()
     await swarm_nodes.reconcile(w2.app)
-    assert time.monotonic() - t0 < 2.5 * swarm_nodes.CALL_TIMEOUT_S           # one after another would take 3
+    assert time.monotonic() - t0 < 2.5 * swarm_sched.CALL_TIMEOUT_S           # one after another would take 3
     s = _ledger().swarm(sid)
     assert int(s["owner_pid"]) == w2.app.batch_owner.pid, s                    # adopted under the owner lease
     _loop(w2.app, monkeypatch)

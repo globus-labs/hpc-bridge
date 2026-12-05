@@ -36,27 +36,29 @@ def _renews(w) -> int:
 
 
 def _offline(monkeypatch, *, hang_s: float = 0.0) -> None:
-    """The swarm's endpoint cannot be reached: every login-shape command of the swarm core fails (after `hang_s`)."""
-    from hpc_bridge import swarm_nodes
+    """The swarm's endpoint cannot be reached: every login-shape command of the swarm core fails (after `hang_s`).
+    `_login_run` is swarm_sched's, and swarm_nodes imports it (`_discover`): it is patched in both."""
+    from hpc_bridge import swarm_nodes, swarm_sched
 
     async def gone(app, cmd, *a, **kw):
         if hang_s:
             await asyncio.sleep(hang_s)
         raise ConnectionError("the endpoint is gone")
 
-    monkeypatch.setattr(swarm_nodes, "_login_run", gone)
+    for mod in (swarm_sched, swarm_nodes):
+        monkeypatch.setattr(mod, "_login_run", gone)
 
 
 # ---- 1. a teardown that cancels a swarm; a swarm whose endpoint is gone -------------------------------------------------
 
 async def test_a_teardown_that_cancels_a_swarm_waits_for_its_job_to_be_gone_before_deleting(tmp_path, monkeypatch):
-    from hpc_bridge import server, swarm_nodes
+    from hpc_bridge import server, swarm_sched
     from hpc_bridge.models import EndpointStatus
 
     g = _fake_globus(monkeypatch)
     w = pbs_world(tmp_path)
     sid = (await _running(w, g, monkeypatch)).swarm.swarm_id
-    monkeypatch.setattr(swarm_nodes, "GONE_POLL_S", 0.01, raising=False)
+    monkeypatch.setattr(swarm_sched, "GONE_POLL_S", 0.01, raising=False)
     w.sched.knob(cancel_lag=3)                                                 # qdel'd, still listed (E) a while
     at_delete: list[str] = []
 
@@ -67,13 +69,13 @@ async def test_a_teardown_that_cancels_a_swarm_waits_for_its_job_to_be_gone_befo
     monkeypatch.setattr(server, "_teardown_endpoint_rest", delete)
     await server._teardown_endpoint(w.app, swarms="cancel")
     assert at_delete == ["closed"], at_delete                                  # gone before the endpoint was deleted
-    assert swarm_nodes.live(w.app) == []
+    assert swarm_sched.live(w.app) == []
     _reset_all(w)
 
 
 async def test_a_swarm_whose_endpoint_is_gone_closes_unconfirmed_after_its_deadline_and_walltime(tmp_path,
                                                                                                  monkeypatch):
-    from hpc_bridge import counterpart, server, swarm_nodes
+    from hpc_bridge import counterpart, server, swarm_nodes, swarm_sched
 
     g = _fake_globus(monkeypatch)
     w = pbs_world(tmp_path)
@@ -88,7 +90,7 @@ async def test_a_swarm_whose_endpoint_is_gone_closes_unconfirmed_after_its_deadl
     row = _ledger().swarm(sid)
     assert row["state"] == "closed", row
     assert "unconfirmed" in (row["close_reason"] or "") and f"qdel {native}" in row["close_reason"], row
-    assert swarm_nodes.live(w.app) == []
+    assert swarm_sched.live(w.app) == []
     ask = await server._stop_endpoint(w.app)
     assert not ask.swarms, ask                                                 # no stop names it forever
     _reset_all(w)

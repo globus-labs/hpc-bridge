@@ -21,7 +21,8 @@ laptop cannot reach:
   daemon. So a launch line that single-quotes `$PBS_JOBID`, uses a path relative to the job directory, or leaves the
   counterpart's stdio on the ssh fails here as it would on Aurora. Each recorded argv becomes a `Node`
   (`counterpart.parse_args`, plus counterpart.json's `proxy`).
-- a fake clock (`FakeClock`), shared by the counterparts and the core (`swarm_nodes._now`, patched by the tests).
+- a fake clock (`FakeClock`), shared by the counterparts and the core (`_now` of swarm_sched and swarm_nodes, patched
+  by the tests).
 
 The login runner also runs a Python function task (`submit_function`), as a Globus Compute task would on the login
 node: with HOME pointed at the world's facility home, never the real one. Nothing here reaches a network, Globus,

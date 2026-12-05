@@ -424,6 +424,8 @@ class _Real:
             nodes = importlib.import_module("hpc_bridge.swarm_nodes")
             monkeypatch.setattr(nodes, "NODE_WAIT_S", 1.0)
             monkeypatch.setattr(nodes, "CALL_TIMEOUT_S", 0.5)
+            # (swarm_sched's, imported by swarm_nodes: patched in both)
+            monkeypatch.setattr(importlib.import_module("hpc_bridge.swarm_sched"), "CALL_TIMEOUT_S", 0.5)
         except ImportError:
             nodes = None
         self.nodes = nodes
