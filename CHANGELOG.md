@@ -26,7 +26,10 @@ installed plugin only when that version changes); git tags mark releases.
   - A job the user submitted by hand with no time limit, adopted after an approved `sbatch`/`qsub`, now records no
     deadline, because no scheduler enforces one on it. A stop bound to another facility lists it until a read shows
     it ended (it was dropped once the envelope's deadline and the job's held walltime had passed). `at_deadline:
-    "abort"` still ends it. Under `drain` nothing ends it, so no answer calls its figure "at most": the adoption says
+    "abort"` still ends it, at hpc-bridge's first reading of the envelope after the deadline: the next tool call
+    that reads it, from any session. Nothing watches the clock, so with no session running it bills on until one
+    calls (review round 2: the words had said "when hpc-bridge cancels it"). An adopted job with a time limit of its
+    own is never cancelled by an abort; it runs to that limit. Under `drain` nothing ends it, so no answer calls its figure "at most": the adoption says
     it is counted to the deadline with no bound after it, and that a drain does not end it. The stop's question and
     what still bills name it as having no time limit of its own. **This is a known edge case, kept as it is** (the
     user's decision, 2026-12-05): hpc-bridge runs the user's own `sbatch`/`qsub` as written, adds no limit to it,
@@ -44,13 +47,21 @@ installed plugin only when that version changes); git tags mark releases.
   - Units never mix (review round 1). A job hpc-bridge did not start carries its own unit, and an envelope adds only
     the jobs in its unit. One in another unit that can still bill is named, and nothing more is admitted while it
     can (`refused`, `envelope_unit`): no honest rate turns node-hours into billing units, and any conversion could
-    understate the bill. Wait for it to end, or, for a job, `exclude_jobs` with the user's yes. An adopted job is
-    costed by `rate_of` in the envelope's unit (a PBS job had been costed at its `ncpus`, in "billing units", inside
-    a node-hours envelope); a hand-submitted job in another unit is not adopted, and `submit_job(adopt=…)` refuses
-    one. On a PBS queue with charge weights, a job hpc-bridge did not start is costed at whole nodes, since its
-    request is read by nodes. That never understates and can overstate on a PBS queue that shares nodes. A unit
-    mismatch is `refused`, naming both units (it was `needs_confirmation`, `envelope_limit`). The status, stop and
-    hand-submit answers name the envelope's own unit (they always said "billing units").
+    understate the bill. Wait for it to end, cancel it, or `exclude_jobs` with the user's yes. `open_campaign` now
+    takes `exclude_jobs` too (review round 2): a campaign had no way past such a job, so the user's own unrelated job
+    in the other unit blocked campaigns on that account for good. Each refusal names only the ways out its own call
+    has (a compute block's admission takes no `exclude_jobs`, and says the next `submit_job` or `open_campaign` can
+    exclude the job), and how to close the envelope (`cancel('env-…', 'drain')`). A refusal never names a job the
+    same call excluded (round 2: a busy tick kept the last reading, which still listed it). An adopted job is costed
+    by `rate_of` in the envelope's unit (a PBS job had been costed at its `ncpus`, in "billing units", inside a
+    node-hours envelope); a hand-submitted job in another unit is not adopted, and `submit_job(adopt=…)` refuses one.
+    On a PBS queue with charge weights, a job hpc-bridge did not start is costed at its whole nodes, or at its own
+    `ncpus` × the cpu weight when that is more (round 2: a request above the node's catalogued cores had been costed
+    below it). That never understates, and can overstate on a PBS queue that shares nodes. A unit mismatch is
+    `refused`, naming both units (it was `needs_confirmation`, `envelope_limit`). The status, stop and hand-submit
+    answers name the envelope's own unit (they always said "billing units").
+  - A `meter_unread` or `deadline_unread` that keeps answering says how to close the envelope the yes opened
+    (`cancel('env-…', 'drain')`), as an `envelope_unit` refusal does (review round 2).
   - A campaign offered again on a dead session's envelope reads the meter before it states what remains, and names
     the envelope's own unit and what still bills (it always said "billing units").
 
@@ -71,6 +82,10 @@ installed plugin only when that version changes); git tags mark releases.
   field (`answer`: `open`, `propose`, `ask` or `refused`, with `reason` and `words`). The `pool.worst_case` proof
   counts slot time, not run time. The agentic harness's `open_campaign` helper calls again on `busy`
   (`jobs_checks.again_while_busy`), and the phase lists include `busy`.
+- **`open_campaign(exclude_jobs=[…])`** (tool surface, review round 2): scheduler ids of jobs the meter counts that the
+  user says are not theirs to count, sent with their yes (`confirm_spend=True`) and kept on the envelope, as
+  `submit_job`'s. A malformed list, or one sent with `campaign_id` (a resume counts nothing new), is refused by name.
+  The tool docstrings and the answers' reason lists name `envelope_unit`.
 
 ## 0.1.29 — 2026-12-05 — starting reach work is opt-in (`HPC_BRIDGE_REACH=1`; 14 tools by default); swarms bound to their facility at sign-in, one meter and a durable "started" message (live on Aurora)
 

@@ -6,7 +6,7 @@ campaign_stale_template_refused. Hermetic tests: test_campaign_scenarios.py. Pha
 test_mep_campaign_scenarios.py).
 
 The tool surface the graders read (the stage-A checkpoint fixes it; tests/test_campaign_phase3a.py pins it):
-- `open_campaign(pool, envelope, confirm_spend, campaign_id)` answers {phase: needs_confirmation | needs_account |
+- `open_campaign(pool, envelope, confirm_spend, campaign_id, exclude_jobs)` answers {phase: needs_confirmation | needs_account |
   refused | busy | open, reason, campaign: {campaign_id, state, user_endpoint_config, token, window, chunk, blocks_seen,
   batch_ids, drain_period_s, max_idletime_s, envelope_id, …}, terms: {max_blocks, init_blocks, min_blocks,
   drain_period_s, worst_case, unit, …}, envelope, notice}.
