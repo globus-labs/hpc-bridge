@@ -593,8 +593,10 @@ def test_open_campaign_calls_again_after_a_busy_answer_as_an_agent_would(monkeyp
     # the envelope merge (review 2026-12, round 1): a campaign's yes, like a job's, answers `busy` while hpc-bridge's
     # login channel is held or the meter is unread — the yes kept, nothing opened — and the agent makes the same call
     # again after a pause, a bounded number of times, never a new question
+    import jobs_checks as jc
+
     _stub_sdk(monkeypatch, tmp_path)
-    monkeypatch.setattr(cc, "BUSY_RETRY_S", 0.01, raising=False)
+    monkeypatch.setattr(jc, "BUSY_RETRY_S", 0.01)
     busy = {"phase": "busy", "reason": "login_channel_busy", "notice": "call open_campaign again shortly"}
     yes = iter([busy, busy, {"phase": "open", "campaign": _camp(), "terms": _terms()}])
 

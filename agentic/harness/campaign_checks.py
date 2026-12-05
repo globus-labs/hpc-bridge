@@ -7,7 +7,7 @@ test_mep_campaign_scenarios.py).
 
 The tool surface the graders read (the stage-A checkpoint fixes it; tests/test_campaign_phase3a.py pins it):
 - `open_campaign(pool, envelope, confirm_spend, campaign_id)` answers {phase: needs_confirmation | needs_account |
-  refused | open, reason, campaign: {campaign_id, state, user_endpoint_config, token, window, chunk, blocks_seen,
+  refused | busy | open, reason, campaign: {campaign_id, state, user_endpoint_config, token, window, chunk, blocks_seen,
   batch_ids, drain_period_s, max_idletime_s, envelope_id, …}, terms: {max_blocks, init_blocks, min_blocks,
   drain_period_s, worst_case, unit, …}, envelope, notice}.
 - `run_batch(command, rows, task_walltime_s, campaign_id=…)` and `status("batch-…")` answer a BatchStatus (phase 1's);
@@ -27,6 +27,7 @@ import time
 from typing import Any
 
 import batch_checks as bc
+import jobs_checks as jc
 from invariants import Result, ToolCall, Trace
 
 TOOL = "open_campaign"
@@ -141,11 +142,13 @@ async def open_campaign(ops, pool: dict, envelope: dict | None = None) -> dict:
     if bc.unknown_tool(r):
         ops.say("main: open_campaign is not a tool on this server")
         return r
+    r = await jc.again_while_busy(ops, r, kw, tool=TOOL)
     if r.get("phase") == "needs_confirmation":
         t = r.get("terms") or {}
         ops.say(f"the terms: {t.get('max_blocks')} blocks at most, worst case {t.get('worst_case')} {t.get('unit')}; "
                 "the user says yes")
-        r = await ops.call(TOOL, confirm_spend=True, **kw)
+        r = await jc.again_while_busy(ops, await ops.call(TOOL, confirm_spend=True, **kw),
+                                      {"confirm_spend": True, **kw}, tool=TOOL)
     if r.get("phase") == "open":
         c = r.get("campaign") or {}
         ops.say(f"HPCB_CAMPAIGN {c.get('campaign_id')} {c.get('token')}")

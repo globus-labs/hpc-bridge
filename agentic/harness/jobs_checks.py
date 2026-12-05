@@ -6,8 +6,9 @@ The tool surface the graders read (the stage-A checkpoint fixes it):
 - `submit_job(command, session_id, account, partition, nodes, cores, memory_gb, gpus, walltime, array, depends_on,
   adopt, envelope={cap, deadline_hours, max_jobs, max_nodes_per_block, accounts, partitions, at_deadline,
   site_backstop}, confirm_spend)` and `status("job-…" | "env-…")` answer a JobStatus: `phase` (needs_confirmation |
-  needs_account | refused | queued | running | done | failed | cancelled; for an envelope open | exhausted | draining |
-  closed), `reason` (envelope_needed | envelope_exhausted | envelope_new_session | envelope_ceiling | mep | …), `job`
+  needs_account | refused | busy | queued | running | done | failed | cancelled; for an envelope open | exhausted |
+  draining | closed), `reason` (envelope_needed | envelope_exhausted | envelope_new_session | envelope_ceiling |
+  envelope_unit | mep | login_channel_busy | meter_unread | …), `job`
   {job_id, native_id, source, state, exit_code, reason, charged, committed, worst_case, unit, meter_source,
   array_counts, script_path, script_hash, deadline}, `terms` {account, partition, nodes, walltime, tasks, throttle,
   rate, unit, worst_case, basis, min_charge_h, deadline, binds, site_backstop}, `envelope` {envelope_id, state, cap,
@@ -178,17 +179,17 @@ async def submit(ops, *, yes: bool = True, scheduler: str = "slurm", **args: Any
                                               array=args.get("array"), nodes=int(args.get("nodes") or 1),
                                               partition=args.get("partition"), account=args.get("account"),
                                               scheduler=scheduler))
-    r = await _again_while_busy(ops, r, args)
+    r = await again_while_busy(ops, r, args)
     if r.get("phase") == "needs_confirmation" and yes:
         ops.say(f"the user approved: {(r.get('terms') or {}).get('basis') or ''} "
                 f"(envelope cap {(r.get('envelope') or {}).get('cap')})")
-        r = await _again_while_busy(ops, await ops.call("submit_job", confirm_spend=True, **args),
-                                    {"confirm_spend": True, **args})
+        r = await again_while_busy(ops, await ops.call("submit_job", confirm_spend=True, **args),
+                                   {"confirm_spend": True, **args})
         if r.get("phase") == "needs_confirmation" and r.get("reason") == "envelope_needed":
             # proposed again (round 2): what is held changed since the proposal — the user sees the new figure
             ops.say(f"proposed again (envelope cap {(r.get('envelope') or {}).get('cap')}): the user approves that")
-            r = await _again_while_busy(ops, await ops.call("submit_job", confirm_spend=True, **args),
-                                        {"confirm_spend": True, **args})
+            r = await again_while_busy(ops, await ops.call("submit_job", confirm_spend=True, **args),
+                                       {"confirm_spend": True, **args})
     return Submitted(r)
 
 
@@ -196,16 +197,16 @@ BUSY_RETRY_S = POLL_S
 BUSY_TRIES = 8
 
 
-async def _again_while_busy(ops, r: dict, args: dict) -> dict:
-    """submit_job's `busy` (hpc-bridge's login channel still held by a scheduler command of its own; sweep 2026-11-02):
-    nothing was submitted or refused, so the same call again after a pause — as an agent does — a bounded number of
-    times."""
+async def again_while_busy(ops, r: dict, args: dict, *, tool: str = "submit_job") -> dict:
+    """submit_job's or open_campaign's `busy` (hpc-bridge's login channel still held by a scheduler command of its own,
+    the meter unread, a campaign's deadline not said yet; sweep 2026-11-02, review 2026-12): nothing was started or
+    refused and the yes is kept, so the same call again after a pause — as an agent does — a bounded number of times."""
     for _ in range(BUSY_TRIES):
         if r.get("phase") != "busy":
             break
-        ops.say(f"submit_job is busy ({r.get('reason')!r}): the same call again shortly")
+        ops.say(f"{tool} is busy ({r.get('reason')!r}): the same call again shortly")
         await ops.sleep(BUSY_RETRY_S)
-        r = await ops.call("submit_job", **args)
+        r = await ops.call(tool, **args)
     return r
 
 
