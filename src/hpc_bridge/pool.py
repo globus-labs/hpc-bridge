@@ -742,9 +742,7 @@ def _refused(reason: str, notice: str, **kw: Any) -> CampaignResult:
 
 async def _deadline_local(app: AppCtx, deadline: float) -> str | None:
     """The deadline in the cluster's own local time (Slurm's --deadline is read in it), said by the login node."""
-    ep = math.floor(deadline)
-    cmd = (f"__dl=$(date -d @{ep} +%Y-%m-%dT%H:%M:%S 2>/dev/null || date -r {ep} +%Y-%m-%dT%H:%M:%S 2>/dev/null); "
-           'echo "HPCB_DEADLINE ${__dl:-}"')
+    cmd = f'{jobs.local_time_sh(deadline)}; echo "HPCB_DEADLINE ${{__dl:-}}"'
     try:
         out = await jobs._login(app, cmd)
     except Exception:  # noqa: BLE001 - not said: the caller refuses

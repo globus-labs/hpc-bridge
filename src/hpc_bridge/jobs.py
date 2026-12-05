@@ -808,6 +808,13 @@ def job_script(app: AppCtx, *, job_id: str, envelope_id: str, spec: Spec, deadli
 _LOCAL_TIME = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}$")
 
 
+def local_time_sh(t: float) -> str:
+    """Shell that sets `__dl` to time `t` in the cluster's own local time — Slurm reads `--deadline` in it, and no TZ is
+    forced on sbatch (it would reach the job): GNU `date -d @N`, else BSD `date -r N`; empty when neither says it."""
+    ep = math.floor(t)
+    return f"__dl=$(date -d @{ep} +%Y-%m-%dT%H:%M:%S 2>/dev/null || date -r {ep} +%Y-%m-%dT%H:%M:%S 2>/dev/null)"
+
+
 async def write_job_script(app: AppCtx, job_id: str, text: str, *, session_id: str | None = None,
                            deadline: float | None = None) -> tuple[str, str]:
     """Write `text` as the job's job.sh ONCE (noclobber: an existing one is never replaced), with the session's cwd and
@@ -824,9 +831,7 @@ async def write_job_script(app: AppCtx, job_id: str, text: str, *, session_id: s
     if marked:
         if deadline is None:
             raise JobRefusal("job.sh carries a deadline and none was given")
-        ep = math.floor(deadline)
-        local = (f"__dl=$(date -d @{ep} +%Y-%m-%dT%H:%M:%S 2>/dev/null || date -r {ep} +%Y-%m-%dT%H:%M:%S "
-                 "2>/dev/null); case \"$__dl\" in "
+        local = (f"{local_time_sh(deadline)}; case \"$__dl\" in "
                  "[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]) ;; "
                  '*) echo "HPCB_WRITE_FAILED the facility could not say the deadline in its local time"; exit 0;; '
                  "esac; ")
