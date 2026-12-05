@@ -58,7 +58,9 @@ with `cancel("hnd-…")`; the owner process renews the leases on its tick (`swar
 owner), the counterparts end the job themselves after the swarm's dead-man time (`open_swarm(dead_man_minutes=60)`,
 15 min–24 h) or at its deadline; every close path ends the job through `swarm_nodes.end_job` (`qdel <id>`, `closing`
 until the scheduler lists it no more), `hpc-bridge close` included; `swarms=` on the stops; billed node-hours from
-`stime` as busy/held/free/starting/lost. One-agent clients are refused at ask (separate mode was never built, and the
+`stime` (until a listing is read, from a confirmed counterpart's own start) as busy/held/free/starting/lost; each
+counterpart's one "started" message is kept on its node's row as it is read (`swarm_node.said`) until confirmed, and
+the swarm's mailbox is removed when it closes. One-agent clients are refused at ask (separate mode was never built, and the
 code review's slice 7 removed it); a swarm is submitted only on the facility and endpoint it was asked on, never
 requeued, and metered by Jobs mode's reading; the coordinator's other billed paths are refused while its swarm is open. The per-node launch (O3) is settled live on Aurora (job 9153546):
 `ssh <host> 'nohup … &'` from the head node (never `mpiexec`); compute nodes reach the exchange only through ALCF's
