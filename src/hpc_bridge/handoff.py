@@ -988,16 +988,12 @@ def terms_of(app: AppCtx, plan: Plan, hours: float) -> HandoffTerms:
             f"block to {size.cores} CPUs and parsl's srun would fail at start on the cores it was asked for. Send "
             f"`{kmap.get(resources.CORES, resources.CORES)}`: {size.cores} (it is billed for {size.cores} either way), "
             "or less memory."))
-    got = resources.charge(size, shape, 3600.0)
-    if got is not None:
-        # the exact hourly rate: `charge` rounds its figure to 2 decimals, so it is read over a million hours and
-        # divided back — only the final figures are rounded, and up (review round 1, item 6)
-        exact = resources.charge(size, shape, 3600.0 * 1_000_000)
-        rate = (exact[0] / 1_000_000) if exact is not None else got[0]
-        per = got[1]
-        unit = getattr(app, "charge_unit", None) or "billing units"
-    else:
-        rate, per, unit = float(nodes), f"{nodes} node{'s' if nodes > 1 else ''}", "node-hours"
+    # the one rate rule (resources.rate_of: exact, never rounded down); none known — a whole node whose cores are
+    # not — its nodes an hour, the one count known (nothing meters a handoff's blocks in another unit)
+    rate, unit, per = (resources.rate_of(size, shape, plan.scheduler)
+                       or (float(nodes), resources.NODE_HOURS, f"{nodes} node{'s' if nodes > 1 else ''}"))
+    if unit == resources.BILLING_UNITS:
+        unit = getattr(app, "charge_unit", None) or unit
     m = shape.min_charge_h if shape is not None else None
     idle = f["max_idletime_s"]
     wall_h = wall_s / 3600

@@ -751,6 +751,41 @@ def charge(size: Size, shape: PartitionShape | None, walltime_s: float) -> tuple
     return round(total, 2), basis
 
 
+BILLING_UNITS = "billing units"
+NODE_HOURS = "node-hours"
+
+
+def node_hours(shape: PartitionShape | None, scheduler: str) -> bool:
+    """Whether a queue is counted in node-hours: a PBS queue that states no charge weights (ALCF's allocations are
+    node-hours, and its cores would be a made-up rate: 208 a node-hour on Aurora)."""
+    return scheduler == "pbs" and not (shape is not None and shape.billing)
+
+
+def rate_of(size: Size, shape: PartitionShape | None, scheduler: str) -> tuple[float, str, str] | None:
+    """THE rate rule — a job's task, a pool's block and a handoff's block are each costed by it, and the meter counts
+    by it (jobs.node_hours): (the billing an hour, its unit, how it is reached).
+    1. The partition's charge weights, where they are known (`charge`), in billing units — read exactly: `charge`
+       rounds its own figure to cents, which on a rate could read below the bill.
+    2. Else, on PBS, its nodes in node-hours (`node_hours`).
+    3. Else Slurm's default billing: the CPUs the job holds (`billed_cores`: a memory above the per-core share counts
+       as cores) × its nodes, in billing units.
+    None: none of these is known (a whole node of a partition whose cores are not known)."""
+    per = charge(size, shape, 3600.0)
+    exact = charge(size, shape, 3600.0 * 1_000_000)
+    if per is not None and exact is not None:
+        return exact[0] / 1_000_000, BILLING_UNITS, per[1]
+    nodes = f"{size.nodes} node{'s' if size.nodes > 1 else ''}"
+    if node_hours(shape, scheduler):
+        return float(size.nodes), NODE_HOURS, f"{nodes}, in node-hours (the queue states no charge weights)"
+    billed, _why = billed_cores(size, shape)
+    if not billed:
+        return None
+    words = f"{nodes} × {billed} cores (its CPUs, the default billing)"
+    if raised := memory_cores_words(size, shape):
+        words += f"; {raised}"
+    return float(billed * size.nodes), BILLING_UNITS, words
+
+
 def size_words(*, nodes: int | None, whole_node: bool | None, cores: int | None, memory_gb: float | None,
                memory_default: bool, gpus: int | None, why: str | None = None) -> str:
     """The block's size for a terms line: "1 node × 8 cores, 14.8 GB", "1 whole node (128 cores)", "2 nodes". `why`

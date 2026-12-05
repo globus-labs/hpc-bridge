@@ -315,10 +315,11 @@ async def test_jobs_rate_on_a_pbs_queue_with_no_charge_weights_is_node_hours(tmp
     assert out.terms.rate == pytest.approx(1.0) and out.terms.unit == "node-hours", out.terms
 
 
-async def test_jobs_rate_is_rounded_to_two_decimals(world):
-    """Today a job's rate is `charge(…, 1 h)`, rounded to 2 decimals: 1.33 for 4 cores at 0.333."""
+async def test_jobs_rate_is_exact(world):
+    """Merge item 5 (one rate rule, resources.rate_of): BEFORE, a job's rate was `charge(…, 1 h)`, rounded to cents
+    (1.33 for 4 cores at 0.333 — 0.002 an hour under the bill); AFTER the exact rate, as the handoff's always was."""
     out = await _submit(world.app, command="sleep 60", partition="thirds")
-    assert out.terms.rate == pytest.approx(1.33), out.terms
+    assert out.terms.rate == pytest.approx(1.332), out.terms
 
 
 async def test_campaign_rate_with_no_charge_weights_is_its_cpus_on_slurm(camp):
@@ -326,9 +327,10 @@ async def test_campaign_rate_with_no_charge_weights_is_its_cpus_on_slurm(camp):
     assert out.terms.rate == pytest.approx(4.0) and out.terms.unit == "billing units", out.terms
 
 
-def test_handoff_rate_with_no_charge_weights_is_node_hours_on_slurm(tmp_path):
-    """Today a handoff's block on a Slurm partition with no charge weights is stated in node-hours (1 an hour), where a
-    job and a pool block on the same partition are stated in billing units (its 4 CPUs)."""
+def test_handoff_rate_with_no_charge_weights_is_its_cpus_on_slurm(tmp_path):
+    """Merge item 5: BEFORE, a handoff's block on a Slurm partition with no charge weights was stated in node-hours
+    (1 an hour), where a job and a pool block on the same partition were stated in billing units (its 4 CPUs, Slurm's
+    default billing). AFTER, the one rule for all three: its CPUs, in billing units."""
     from hpc_bridge import handoff
     from tests.test_spend_honesty import _DRAIN_TEMPLATE
 
@@ -339,7 +341,37 @@ def test_handoff_rate_with_no_charge_weights_is_node_hours_on_slurm(tmp_path):
                         scheduler="slurm")
     handoff._facts(plan)
     t = handoff.terms_of(app, plan, 24.0)
-    assert t.unit == "node-hours" and t.rate == pytest.approx(1.0), t
+    assert t.unit == "billing units" and t.rate == pytest.approx(4.0), t
+
+
+def test_one_rate_rule():
+    """resources.rate_of: the weights (exact), else node-hours on PBS, else the CPUs held × nodes; None when none of
+    these is known."""
+    from hpc_bridge import resources
+
+    whole = resources._whole(2, PLAIN, None)
+    assert resources.rate_of(resources._whole(1, THIRDS, None), THIRDS, "slurm")[:2] == (pytest.approx(1.332),
+                                                                                       "billing units")
+    assert resources.rate_of(whole, PLAIN, "slurm")[:2] == (8.0, "billing units")
+    assert resources.rate_of(whole, PLAIN, "pbs")[:2] == (2.0, "node-hours")
+    assert resources.rate_of(resources._whole(1, WHOLE, None), WHOLE, "pbs")[:2] == (4.0, "billing units")
+    unknown = PartitionShape(name="x", kind="whole_node")
+    assert resources.rate_of(resources._whole(1, unknown, None), unknown, "slurm") is None
+
+
+async def test_a_job_counted_in_another_unit_than_its_envelope_is_never_added_to_it(tmp_path):
+    """Merge item 5: node-hours and billing units are not one count. BEFORE, a job on a PBS queue with no charge
+    weights (node-hours: 1 an hour) was admitted into an envelope opened in billing units (a weighted queue's), where
+    its 1 understated what its node bills there; AFTER it is refused by name, nothing submitted."""
+    sched = FakeSched(tmp_path / "sched", scheduler="pbs", user="u")
+    workq = PartitionShape(name="workq", kind="whole_node", cores=4, billing={"cpu": 1.0})
+    app = _app(tmp_path, sched, scheduler="pbs", partitions=[workq, PLAINQ])
+    first = await _confirmed(app, command="sleep 60", partition="workq", envelope={"cap": 50})
+    assert first.envelope.unit == "billing units"
+    out = await _submit(app, command="sleep 60", partition="plainq")
+    assert out.phase == "needs_confirmation" and out.reason == "envelope_limit", out
+    assert "node-hours" in (out.notice or "") and "cannot be added" in (out.notice or ""), out.notice
+    assert len(sched.calls("qsub")) == 1
 
 
 def _pool():

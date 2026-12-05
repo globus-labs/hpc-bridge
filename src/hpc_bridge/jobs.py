@@ -87,8 +87,8 @@ ENV_ID = re.compile(r"^env-[0-9a-f]{12}$")
 DEFAULT_DEADLINE_H = 24.0
 MAX_DEADLINE_H = 168.0
 MAX_TASKS = 10_000
-UNIT = "billing units"
-NODE_HOURS = "node-hours"
+UNIT = resources.BILLING_UNITS
+NODE_HOURS = resources.NODE_HOURS
 
 
 def _per_node(app: AppCtx) -> Any:
@@ -97,10 +97,19 @@ def _per_node(app: AppCtx) -> Any:
 
 
 def node_hours(app: AppCtx, shape: PartitionShape | None) -> bool:
-    """THE unit rule: a PBS queue that states no charge weights is counted in node-hours — ALCF's allocations are
-    node-hours, and its cores would be a made-up rate (208 a node-hour on Aurora). Slurm's default billing is the
-    job's CPUs (spec_of), and any queue with weights is costed by them (resources.charge)."""
-    return scheduler_of(app) == "pbs" and not (shape is not None and shape.billing)
+    """THE unit rule (resources.node_hours, which resources.rate_of costs by): a PBS queue that states no charge weights
+    is counted in node-hours; every other queue in billing units."""
+    return resources.node_hours(shape, scheduler_of(app))
+
+
+def unit_refusal(e: dict[str, Any], unit: str) -> str | None:
+    """Why a cost in `unit` cannot be counted in envelope `e`, or None: node-hours and billing units are not one count,
+    so neither is ever added to an envelope of the other (review 2026-12: one rate rule)."""
+    theirs = str(e.get("unit") or UNIT)
+    if unit == theirs:
+        return None
+    return (f"this is counted in {unit} and envelope {e['id']} in {theirs}, which cannot be added together: pick a "
+            f"partition the envelope counts in {theirs}, or open another envelope for it once this one has closed")
 _VALID_NAME = re.compile(r"^[A-Za-z0-9_.:-]{1,64}$")
 _WALLTIME = re.compile(r"^(\d{1,3}-)?\d{1,3}:\d{2}:\d{2}$")
 _ARRAY = re.compile(r"^\d{1,6}(-\d{1,6})?(,\d{1,6}(-\d{1,6})?){0,63}(%\d{1,5})?$")
@@ -675,23 +684,11 @@ def spec_of(app: AppCtx, *, command: Any, session_id: str, account: Any, partiti
                              "for fewer cores or another partition")
     else:
         size = resources._whole(n, shape, int(gpus) if gpus else None)
-    got = resources.charge(size, shape, 3600.0)
-    unit = UNIT
-    if got is not None:
-        rate, per_hour = got
-    elif node_hours(app, shape):   # a PBS queue that states no charge weights: its allocation is node-hours (ALCF)
-        rate, unit = float(size.nodes), NODE_HOURS
-        per_hour = (f"{size.nodes} node{'s' if size.nodes > 1 else ''}, in node-hours (the queue states no charge "
-                    "weights)")
-    else:   # no weights known: Slurm bills a job's CPUs by default — never fewer than the job holds
-        billed, _why = resources.billed_cores(size, shape)
-        if not billed:
-            raise JobRefusal("the job's cost cannot be bounded (the partition's cores per node are not known): name "
-                             "cores= (a slice) or pick a partition whose node size is known")
-        rate = float(billed * size.nodes)
-        per_hour = f"{size.nodes} node{'s' if size.nodes > 1 else ''} × {billed} cores (its CPUs, the default billing)"
-        if raised := resources.memory_cores_words(size, shape):
-            per_hour += f"; {raised}"
+    got = resources.rate_of(size, shape, scheduler_of(app))
+    if got is None:
+        raise JobRefusal("the job's cost cannot be bounded (the partition's cores per node are not known): name "
+                         "cores= (a slice) or pick a partition whose node size is known")
+    rate, unit, per_hour = got
     min_h = shape.min_charge_h if shape is not None else None
     per_task = rate * max(wall / 3600, min_h or 0.0)
     hours = f"{_g(wall / 3600)} h" + (f" (at least the queue's minimum charge of {_g(min_h)} h)"
@@ -1453,6 +1450,9 @@ async def _admit(app: AppCtx, e: dict[str, Any], spec: Spec, *, confirm_spend: b
     if spec.walltime_s > deadline - _now():
         return _refused(f"the job's walltime ({_hms(spec.walltime_s)}) does not fit before envelope {e['id']}'s "
                         f"deadline ({_iso(deadline)}): it could never finish")
+    if (why := unit_refusal(e, spec.unit)) is not None:
+        return JobStatus(phase="needs_confirmation", reason="envelope_limit", terms=terms,
+                         envelope=envelope_info(app, e), notice=f"The job: {why}. Nothing was submitted.")
     e, wait = await first_reading(app, e, call="submit_job", done="submitted")
     if wait is not None:
         return JobStatus(phase="busy", reason=wait[0], terms=terms, envelope=envelope_info(app, e), notice=wait[1])
@@ -2445,17 +2445,17 @@ async def block_admission(app: AppCtx, shape: str, *, partition: str | None, acc
     except (TypeError, ValueError):
         wall = 0.0
     size, sh = notices._block_size(app, uec)
-    got = resources.charge(size, sh, 3600.0)
-    rate = got[0] if got is not None else None
-    if rate is None:
-        billed, _why = resources.billed_cores(size, sh)
-        rate = float(billed * size.nodes) if billed else None
+    got = resources.rate_of(size, sh, scheduler_of(app))
     min_h = sh.min_charge_h if sh is not None else None
-    if rate is None or not wall:
+    if got is None or not wall:
         return EndpointStatus(status="needs_confirmation", block_state="cold", endpoint_id=app.state.endpoint_id,
                               notice=(f"Envelope {e['id']} is open, and this block's cost cannot be bounded (its "
                                       "partition's node size or the walltime is not known), so it cannot be admitted "
                                       "against the envelope: name cores=/nodes= and a walltime. Nothing was started."))
+    rate, unit, _per = got
+    if (why := unit_refusal(e, unit)) is not None:
+        return EndpointStatus(status="needs_confirmation", block_state="cold", endpoint_id=app.state.endpoint_id,
+                              notice=f"This block: {why}. Nothing was started.")
     worst = rate * max(wall / 3600, min_h or 0.0)
     await tick(app, envelope_ids=[e["id"]])
     try:
@@ -2467,7 +2467,7 @@ async def block_admission(app: AppCtx, shape: str, *, partition: str | None, acc
         info = envelope_info(app, _ledger(app).envelope(e["id"]) or e)
         return EndpointStatus(status="needs_confirmation", block_state="cold", endpoint_id=app.state.endpoint_id,
                               notice=(f"This block does not fit envelope {e['id']}, which binds everything hpc-bridge "
-                                      f"starts: it needs up to {_gu(worst)} {UNIT} and {_gd(info.remaining)} of "
+                                      f"starts: it needs up to {_gu(worst)} {unit} and {_gd(info.remaining)} of "
                                       f"{_g(info.cap)} is left ({exc}). Ask the user to raise the envelope's cap or to "
                                       "wait for its jobs to end. Nothing was started."))
     return None

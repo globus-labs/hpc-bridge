@@ -802,34 +802,31 @@ def _plan(app: AppCtx, spec: PoolSpec, deadline: float, backstop: str | None) ->
         return _facility_plan(app, spec, deadline, backstop)
     probe = _pool_uec(app, spec, workers=None, idle_s=POOL_IDLE_S)
     size, shape = notices._block_size(app, probe)
-    got = resources.charge(size, shape, 3600.0)
-    rate = got[0] if got is not None else None
-    if rate is None:
-        billed, _w = resources.billed_cores(size, shape)
-        rate = float(billed * size.nodes) if billed else None
-    if not rate:
+    sched = jobs.scheduler_of(app)
+    got = resources.rate_of(size, shape, sched)
+    if got is None or not got[0]:
         raise PoolRefusal("the pool's cost cannot be bounded: its partition's node size (or billing) is not known — "
                           "name cores= (or the partition hpc-bridge discovered) so a block's rate can be read",
                           reason="unbounded")
+    rate, unit, _per = got
     min_h = shape.min_charge_h if shape is not None else None
     idle = max(float(spec.max_idletime or POOL_IDLE_S), float(min_h or 0.0) * 3600)
     workers = spec.workers_per_node or spec.gpus or size.gpus or size.cores or None
     uec = _pool_uec(app, spec, workers=workers, idle_s=idle)
     horizon = max(0.0, deadline - _now())
-    sched = jobs.scheduler_of(app)
     worst = worst_case(max_blocks=spec.max_blocks, rate=float(rate), walltime_s=spec.walltime_s, idle_s=idle,
                        min_charge_h=min_h, horizon_s=horizon, drain_s=spec.drain_period_s, scheduler=sched)
     worst = jobs._up(worst, 2)
     after = "two more (PBS has no --deadline)" if sched == "pbs" else "one more"
     if min_h:
         life = shortest_life_s(idle, spec.drain_period_s, spec.walltime_s)
-        basis = (f"{spec.max_blocks} block slot(s) × {_g(float(rate))} {jobs.UNIT}/h, each slot's blocks back to back: "
+        basis = (f"{spec.max_blocks} block slot(s) × {_g(float(rate))} {unit}/h, each slot's blocks back to back: "
                  f"a block lives at least {life:g} s (the idle release or the drain period) and is charged at least "
                  f"the queue's {min_h:g} h minimum, so the {horizon / 3600:.4g} h to the deadline bill at most "
                  f"{max(1.0, min_h * 3600 / life):.4g}× their hours, plus {after}, each charged max({spec.walltime} "
                  f"walltime, {min_h:g} h minimum)")
     else:
-        basis = (f"{spec.max_blocks} block(s) × {_g(float(rate))} {jobs.UNIT}/h, back to back for the "
+        basis = (f"{spec.max_blocks} block(s) × {_g(float(rate))} {unit}/h, back to back for the "
                  f"{horizon / 3600:.4g} h to the deadline, plus {after} of {spec.walltime} past it")
     partition = uec.get("partition")
     account = uec.get("account") or None
@@ -838,12 +835,13 @@ def _plan(app: AppCtx, spec: PoolSpec, deadline: float, backstop: str | None) ->
         max_blocks=spec.max_blocks, init_blocks=0, min_blocks=0, cores_per_node=size.cores,
         memory_gb=size.memory_gb, gpus_per_node=size.gpus, workers_per_node=workers, walltime=spec.walltime,
         task_walltime_s=spec.task_walltime_s, drain_period_s=spec.drain_period_s, max_idletime_s=idle, rate=float(rate),
-        unit=jobs.UNIT, min_charge_h=min_h, worst_case=worst, basis=basis, deadline=_iso(deadline) or "",
+        unit=unit, min_charge_h=min_h, worst_case=worst, basis=basis, deadline=_iso(deadline) or "",
         binds=jobs.BINDS + (" Every pool block carries the deadline (Slurm --deadline)." if sched != "pbs" else
                             " PBS has no --deadline: a pool block's own walltime is its end."),
         site_backstop=backstop or "none")
     shown = getattr(app.facility, "dispatch_uec", lambda d: d)(dict(uec))
-    return _Plan(spec, uec, terms, float(rate), min_h, idle, workers, account, partition, deadline, shown=shown)
+    return _Plan(spec, uec, terms, float(rate), min_h, idle, workers, account, partition, deadline, unit=unit,
+                 shown=shown)
 
 
 # ---- a facility endpoint's pool (batch phase 3b; design §7's gate) ---------------------------------------------------
@@ -1047,8 +1045,10 @@ def _facility_plan(app: AppCtx, spec: PoolSpec, deadline: float, backstop: str |
                           f"{node_gpus} or fewer (one worker each)")
     fit = fit_facility_pool(app, spec, pool_token=None, min_charge_h=min_h)
     size, _shape = notices._block_size(app, fit.runtime)
-    got = resources.charge(size, shape, 3600.0)
-    rate, unit = (float(got[0]), jobs.UNIT) if got is not None and got[0] else (1.0, "node-hours")
+    got = resources.rate_of(size, shape, fit.scheduler)
+    # none known (a whole node whose cores are not): its one node an hour — nothing meters a facility pool's blocks in
+    # another unit, so the envelope opens in node-hours
+    rate, unit = (got[0], got[1]) if got is not None and got[0] else (1.0, jobs.NODE_HOURS)
     horizon = max(0.0, deadline - _now())
     worst = jobs._up(worst_case(max_blocks=spec.max_blocks, rate=rate, walltime_s=spec.walltime_s, idle_s=fit.idle_s,
                                 min_charge_h=min_h, horizon_s=horizon, drain_s=fit.drain_s or None,
@@ -1294,6 +1294,9 @@ async def _open_in(app: AppCtx, e: dict[str, Any], plan: _Plan, *, local: str | 
     campaign with its own block request and build its pool's runner. No task is sent: init_blocks 0."""
     led = _led(app)
     eid = _eid(app)
+    if (why := jobs.unit_refusal(e, plan.unit)) is not None:
+        return CampaignResult(phase="needs_confirmation", reason="envelope_limit", terms=plan.terms,
+                              envelope=jobs.envelope_info(app, e), notice=f"The campaign: {why}. Nothing was opened.")
     if local is None and jobs.scheduler_of(app) != "pbs" and not plan.facility:
         local = await _deadline_local(app, plan.deadline)
         if local is None:
