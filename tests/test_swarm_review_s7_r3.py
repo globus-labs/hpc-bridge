@@ -26,6 +26,8 @@
    too. Then every confirm fails, and the client was rebuilt only once an ADOPTED node went unheard: never, here, so
    the dead-man ended a job a rebuild would have saved. A job that has run past a grace with nothing confirmed (its
    start read, or a "started" message kept) gets the client rebuilt once too.
+9. (M6) The `hpc-bridge confirm` command always names the exchange — the server's URL and scope, or `default` — so
+   the terminal's own `HPC_BRIDGE_EXCHANGE_URL`/`_SCOPE` never decides the scope the sign-in asks for.
 """
 from __future__ import annotations
 
@@ -432,3 +434,36 @@ async def test_a_listener_deaf_from_before_the_start_is_rebuilt_and_its_job_live
     assert w.exchange.reconnects == 1, w.exchange.reconnects
     assert sorted(n["counterpart"] for n in _nodes(sid)) == sorted(n.id for n in made)
     assert swarm_job(w)["state"] == "RUNNING"
+
+
+# ---- 9. the confirm command always names the exchange ------------------------------------------------------------------
+
+async def test_the_confirm_command_says_default_and_the_terminals_own_exchange_never_wins(tmp_path, monkeypatch):
+    import shlex
+
+    from hpc_bridge import confirm, exchange
+    from tests.test_swarm_phase3 import SHARED
+
+    monkeypatch.delenv("HPC_BRIDGE_EXCHANGE_URL", raising=False)    # the server: the hosted exchange, nothing set
+    monkeypatch.delenv("HPC_BRIDGE_EXCHANGE_SCOPE", raising=False)
+    hosted = exchange.exchange_scope()
+    g = _fake_globus(monkeypatch)
+    w = pbs_world(tmp_path)
+    ask = await _as(w.app, COORD, "open_swarm", **SHARED)
+    words = shlex.split(ask.confirm_command)
+    argv = words[words.index(ask.swarm.swarm_id):]
+    assert argv[argv.index("--exchange-url") + 1] == "default", argv
+    assert argv[argv.index("--exchange-scope") + 1] == "default", argv
+    monkeypatch.setenv("HPC_BRIDGE_EXCHANGE_URL", "https://exchange.lab.invalid/v1")   # the user's terminal's own
+    monkeypatch.setenv("HPC_BRIDGE_EXCHANGE_SCOPE", "https://auth.globus.org/scopes/0f0f0f0f-aaaa/lab_exchange")
+    seen: list = []
+    real = g.sign_in()
+
+    def sign_in(**kw):
+        seen.append(exchange.exchange_scope())
+        return real(**kw)
+
+    monkeypatch.setattr(confirm, "sign_in", sign_in)
+    monkeypatch.setattr("builtins.input", lambda q="": "yes")
+    assert confirm.main(argv) == 0
+    assert seen == [hosted], seen                                     # the scope the submit uses, not the terminal's

@@ -397,18 +397,19 @@ def spend_refusal(app: AppCtx, agent: Agent) -> tuple[str, str] | None:
 
 def confirm_command(swarm_id: str) -> str:
     """The command the USER runs in their own terminal: this server's own console script (the plugin's venv), else
-    this Python with the module; the state directory when it is not the default one, and this server's exchange
-    settings when set — the sign-in there asks for the scope the submit here will use, whatever that terminal's own
-    environment says."""
+    this Python with the module; the state directory when it is not the default one; and, always, this server's
+    exchange settings (`default`: none set) — the sign-in there asks for the scope the submit here will use, whatever
+    that terminal's own environment says."""
     exe = Path(sys.prefix) / "bin" / "hpc-bridge"
     if exe.is_file():
         base = f"{shlex.quote(str(exe))} confirm"
     else:
         base = f"{shlex.quote(sys.executable)} -m hpc_bridge.confirm"
-    opts = [(flag, os.environ.get(env, "").strip()) for flag, env in (
-        ("--state-dir", "HPC_BRIDGE_STATE_DIR"), ("--exchange-url", "HPC_BRIDGE_EXCHANGE_URL"),
-        ("--exchange-scope", "HPC_BRIDGE_EXCHANGE_SCOPE"))]
-    return f"{base} {swarm_id}" + "".join(f" {flag} {shlex.quote(v)}" for flag, v in opts if v)
+    state = os.environ.get("HPC_BRIDGE_STATE_DIR", "").strip()
+    opts = [("--state-dir", state)] if state else []
+    opts += [(flag, os.environ.get(env, "").strip() or "default") for flag, env in (
+        ("--exchange-url", "HPC_BRIDGE_EXCHANGE_URL"), ("--exchange-scope", "HPC_BRIDGE_EXCHANGE_SCOPE"))]
+    return f"{base} {swarm_id}" + "".join(f" {flag} {shlex.quote(v)}" for flag, v in opts)
 
 
 def _source_tree() -> Path | None:
