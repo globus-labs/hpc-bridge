@@ -33,6 +33,8 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
+from .resources import BILLING_UNITS
+
 SACCT_FIELDS = ("JobID", "JobName", "State", "ElapsedRaw", "TimelimitRaw", "AllocTRES", "ReqTRES", "Partition",
                 "Account", "ExitCode", "Reason")
 # %r: a pending job's reason — sacct's Reason says `None` for a job a site limit holds (live 2026-11-01:
@@ -474,10 +476,15 @@ def job_reading(job: dict[str, Any], view: SchedView) -> Reading:
     return Reading(round(charged, 6), round(committed, 6), state, view.source, exit_code, reason, counts, live)
 
 
+def _cpus(r: Row) -> tuple[float, str]:
+    return (r.cpus or 1.0), BILLING_UNITS
+
+
 def unledgered(view: SchedView, known: set[str], excluded: set[str], *, accounts: set[str] | None = None,
-               horizon_s: float = 0.0, per_node: Callable[[str | None], bool] = lambda part: False) -> list[dict]:
+               horizon_s: float = 0.0, rate_of: Callable[[Row], tuple[float, str]] = _cpus) -> list[dict]:
     """Every job in the tick that is not a ledger job's and not one the user excluded (on one of the envelope's
-    accounts when the row says one): what it charged and can still charge, at its own billing (else its cpus) per hour.
+    accounts when the row says one): what it charged and can still charge per hour, and in what `unit` — its own
+    billing where the scheduler states one, else `rate_of` (jobs.held_rate: the one rate rule; PBS states none).
     A job with no time limit (UNLIMITED) holds the whole time left to `horizon_s` (the envelope's deadline), never
     nothing; an array's pending tasks — in squeue only — count too, and an array no task of which has started (no sacct
     row at all) is counted from squeue's limit and CPUs (review r2)."""
@@ -489,11 +496,9 @@ def unledgered(view: SchedView, known: set[str], excluded: set[str], *, accounts
             continue
         ch = co = 0.0
         states = []
+        unit = BILLING_UNITS
         for r in rows:
-            # its billing; else, where jobs.node_hours counts the queue in node-hours (`per_node`), its nodes; else
-            # its CPUs (Slurm's default billing)
-            rate = r.billing if r.billing is not None else (
-                (r.nodes or 1.0) if per_node(r.partition) else (r.cpus or 1.0))
+            rate, unit = (r.billing, BILLING_UNITS) if r.billing is not None else rate_of(r)
             n = r.pending_tasks or 1
             states.append(r.state)
             # no limit (UNLIMITED, a PBS job with none) — or running past it — holds all the time to `horizon_s`:
@@ -508,8 +513,7 @@ def unledgered(view: SchedView, known: set[str], excluded: set[str], *, accounts
             if r.state not in _ENDED:
                 co += rate * max(0.0, limit - r.elapsed_s) / 3600
         first = rows[0]
-        rate0 = first.billing if first.billing is not None else (
-            (first.nodes or 1.0) if per_node(first.partition) else (first.cpus or 1.0))
+        rate0, unit = (first.billing, BILLING_UNITS) if first.billing is not None else rate_of(first)
         pend = view.pending.get(base, 0) if not any(r.pending_tasks for r in rows) else 0
         if pend:   # sacct has no row for an array's pending tasks (probe 3b): squeue's count
             limit = first.limit_s if first.limit_s is not None else (view.queued.get(base, (None, None))[0]
@@ -517,7 +521,7 @@ def unledgered(view: SchedView, known: set[str], excluded: set[str], *, accounts
             co += pend * rate0 * limit / 3600
             states.append("PENDING")
         out.append({"native_id": base, "name": first.name, "state": _phase_state(states), "charged": round(ch, 6),
-                    "committed": round(co, 6), "rate": rate0})
+                    "committed": round(co, 6), "rate": rate0, "unit": unit})
     for base in view.squeue_only():   # squeue lists it, sacct does not: an unstarted array, one not recorded yet
         if base in known or base in excluded:
             continue
@@ -529,7 +533,8 @@ def unledgered(view: SchedView, known: set[str], excluded: set[str], *, accounts
         n = view.pending.get(base, 0) + view.units.get(base, 0)
         state = view.live.get(base, "PENDING")
         out.append({"native_id": base, "name": x.get("name") or view.names.get(base, ""), "state": state,
-                    "charged": 0.0, "committed": round(max(n, 1) * rate * sq_limit / 3600, 6), "rate": rate})
+                    "charged": 0.0, "committed": round(max(n, 1) * rate * sq_limit / 3600, 6), "rate": rate,
+                    "unit": BILLING_UNITS})   # squeue only: Slurm's, whose billing is billing units
     return out
 
 

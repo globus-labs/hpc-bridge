@@ -64,10 +64,12 @@ SizeSource = Literal["this_call", "earlier_call", "proposed", "partition", "faci
 
 # The value checks of what reaches a scheduler's command line or a shell, in one place (jobs, pool, handoff and
 # scheduler_ops read them; review 2026-12): none of these lets a value become code.
-NAME = re.compile(r"^[A-Za-z0-9_.:-]{1,64}$")                                     # a partition, account, queue
-WALLTIME = re.compile(r"^(\d{1,3}-)?\d{1,3}:\d{2}:\d{2}$")                        # HH:MM:SS or D-HH:MM:SS
-NATIVE_ID = re.compile(r"^[0-9]{1,12}(\[\])?(\.[A-Za-z0-9][A-Za-z0-9.-]{0,63})?$")  # a Slurm or PBS job id
-UUID = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")  # fullmatch it
+# Each is applied with `fullmatch`: a whole value, never a prefix, and never one with a trailing newline (`$` with
+# `match` let '01:00:00\n' through: review 2026-12, round 1).
+NAME = re.compile(r"[A-Za-z0-9_.:-]{1,64}")                                     # a partition, account, queue
+WALLTIME = re.compile(r"(\d{1,3}-)?\d{1,3}:\d{2}:\d{2}")                        # HH:MM:SS or D-HH:MM:SS
+NATIVE_ID = re.compile(r"[0-9]{1,12}(\[\])?(\.[A-Za-z0-9][A-Za-z0-9.-]{0,63})?")  # a Slurm or PBS job id
+UUID = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
 
 
 def _positive(v: Any, *, zero: bool = False) -> float | None:
@@ -126,7 +128,7 @@ class PartitionShape(BaseModel):
     @classmethod
     def _safe_name(cls, v: str) -> str:
         v = (v or "").strip().rstrip("*")
-        if not NAME.match(v):
+        if not NAME.fullmatch(v):
             raise ValueError(f"invalid partition name {v!r}")
         return v
 
@@ -298,7 +300,8 @@ class UnledgeredJob(BaseModel):
     """A job of the user's the meter's sweep found that hpc-bridge did not start (a script's own sbatch, a subprocess):
     counted against the envelope until the user says it is not theirs (submit_job(exclude_jobs=[…])). `session_block`:
     it is this session's own compute block, confirmed before the envelope opened — counted (it bills the same
-    allocation), never one to exclude."""
+    allocation), never one to exclude. `unit`: what its figures count; one in another unit than its envelope's is never
+    added to it, nor converted, and the envelope admits nothing while it can bill."""
 
     native_id: str
     name: str | None = None
@@ -306,6 +309,7 @@ class UnledgeredJob(BaseModel):
     charged: float = 0.0
     committed: float = 0.0
     session_block: bool = False
+    unit: str | None = None
 
 
 class JobInfo(BaseModel):

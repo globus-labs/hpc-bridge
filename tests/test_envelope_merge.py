@@ -362,15 +362,16 @@ def test_one_rate_rule():
 async def test_a_job_counted_in_another_unit_than_its_envelope_is_never_added_to_it(tmp_path):
     """Merge item 5: node-hours and billing units are not one count. BEFORE, a job on a PBS queue with no charge
     weights (node-hours: 1 an hour) was admitted into an envelope opened in billing units (a weighted queue's), where
-    its 1 understated what its node bills there; AFTER it is refused by name, nothing submitted."""
+    its 1 understated what its node bills there; AFTER it is refused by name, nothing submitted (round 1: `refused`,
+    reason envelope_unit — a yes cannot fix it)."""
     sched = FakeSched(tmp_path / "sched", scheduler="pbs", user="u")
     workq = PartitionShape(name="workq", kind="whole_node", cores=4, billing={"cpu": 1.0})
     app = _app(tmp_path, sched, scheduler="pbs", partitions=[workq, PLAINQ])
     first = await _confirmed(app, command="sleep 60", partition="workq", envelope={"cap": 50})
     assert first.envelope.unit == "billing units"
     out = await _submit(app, command="sleep 60", partition="plainq")
-    assert out.phase == "needs_confirmation" and out.reason == "envelope_limit", out
-    assert "node-hours" in (out.notice or "") and "cannot be added" in (out.notice or ""), out.notice
+    assert out.phase == "refused" and out.reason == "envelope_unit", out
+    assert "node-hours" in (out.notice or "") and "never added together" in (out.notice or ""), out.notice
     assert len(sched.calls("qsub")) == 1
 
 

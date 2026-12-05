@@ -561,9 +561,9 @@ def _check_value(key: str, v: Any, scheduler: str) -> str | None:
         return (None if isinstance(v, int | float) and math.isfinite(v) and 0 <= v <= 86400
                 else "must be a number of seconds, 0 to 86400")
     if key == "walltime":
-        return None if isinstance(v, str) and WALLTIME.match(v) else "must be HH:MM:SS (or D-HH:MM:SS)"
+        return None if isinstance(v, str) and WALLTIME.fullmatch(v) else "must be HH:MM:SS (or D-HH:MM:SS)"
     if key in _NAME_KEYS:
-        return None if isinstance(v, str) and NAME.match(v) else "must match [A-Za-z0-9_.:-]{1,64}"
+        return None if isinstance(v, str) and NAME.fullmatch(v) else "must match [A-Za-z0-9_.:-]{1,64}"
     if key == "available_accelerators":
         if isinstance(v, int):
             return None if 1 <= v <= 1024 else "a count must be 1 to 1024"
@@ -1468,7 +1468,7 @@ def _exported(app: AppCtx, pend: Pending, res: Any) -> HandoffResult:
     # use there makes the whole validation not ok (review S10), and the answer says so first
     env_ok = _tagged(out, "HPCB_ENV_OK")[-1:] == ["1"] if pend.plan.env else None
     ok = runner._CANARY_SENTINEL in out and env_ok is not False
-    job = seen.worker_job if seen.worker_job and NATIVE_ID.match(seen.worker_job) else None
+    job = seen.worker_job if seen.worker_job and NATIVE_ID.fullmatch(seen.worker_job) else None
     host = seen.worker_host if seen.worker_host and _HOST.match(seen.worker_host) else None
     pins: dict[str, str] = {}
     for item in _tagged(out, "HPCB_PIN"):

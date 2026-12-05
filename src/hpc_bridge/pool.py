@@ -45,9 +45,9 @@ from typing import Any, Protocol
 
 from . import batch, jobs, notices, resources, session_shell, warmth
 from .config import _parse_hhmmss
-from .context import AppCtx, _has_login_shape, _no_facility_bound
+from .context import AppCtx, _has_login_shape, _no_facility_bound, scheduler_of
 from .facility.remote import BLOCK_MAX, BLOCK_REQUEST_LOG, block_number
-from .jobs import _g, _iso
+from .jobs import fig, iso_utc
 from .ledger import (
     ENVELOPE_ADMITTING,
     HOLDING,
@@ -217,12 +217,16 @@ def worst_case(*, max_blocks: int, rate: float, walltime_s: float, idle_s: float
                after: int | None = None) -> float:
     """The most a pool can bill to its deadline — a campaign's and a handoff's alike. Each of its `max_blocks` slots
     holds one block at a time (parsl counts a draining block among them), back to back. `rate`: one block's billing
-    per hour. A block lives at least `shortest_life_s` — min(idle release, drain_period, walltime): a busy one drains
-    at its drain_period and parsl starts the next for the work queued (review round 1) — and is charged max(its run,
-    the queue's minimum), which is at most its run × max(1, minimum ÷ that life). In a slot, every block that starts
-    before the deadline but the last had ended before the last one started, so their runs sum to at most the horizon;
-    the last, and on PBS (no --deadline) one more started after it for rows already out — `after` blocks in all — are
-    charged at most max(walltime, minimum) each:
+    per hour. A block holds its slot from its submission to its end — its slot time, queued and running — and is
+    charged max(its run, the queue's minimum); one that never runs is charged nothing. Its slot time is at least
+    `shortest_life_s` — min(idle release, drain_period, walltime): its idle clock starts no earlier than its
+    submission (parsl submits a block only for work queued), so even a block idle-released soon after it starts has
+    held its slot that long; a busy one drains at its drain_period and parsl starts the next for the work queued
+    (review round 1); walltime counts from its start. So its charge is at most its slot time × max(1, minimum ÷ that
+    life). In a slot, every block submitted before the deadline but the last had ended before the last was submitted,
+    so their slot times sum to at most the horizon (review 2026-12, round 1: slot time, not run time — a run alone
+    can be shorter than the life); the last, and on PBS (no --deadline) one more submitted after it for rows already
+    out — `after` blocks in all — are charged at most max(walltime, minimum) each:
 
         per slot = horizon × max(1, minimum ÷ shortest life) + after × max(walltime, minimum)
 
@@ -508,7 +512,7 @@ def parse_pool(raw: Any) -> PoolSpec:
     wt = raw.get("walltime")
     if wt is None:
         raise PoolRefusal("walltime is required: each block's walltime, HH:MM:SS")
-    if not isinstance(wt, str) or not WALLTIME.match(wt):
+    if not isinstance(wt, str) or not WALLTIME.fullmatch(wt):
         raise PoolRefusal(f"invalid walltime {wt!r}: HH:MM:SS (or D-HH:MM:SS)")
     wall_s = float(_parse_hhmmss(wt))
     if wall_s <= 0:
@@ -530,7 +534,7 @@ def parse_pool(raw: Any) -> PoolSpec:
                           "multi-node pools are not built")
     for k in ("partition", "account"):
         v = raw.get(k)
-        if v is not None and (not isinstance(v, str) or not NAME.match(v)):
+        if v is not None and (not isinstance(v, str) or not NAME.fullmatch(v)):
             raise PoolRefusal(f"invalid {k} {v!r}: a scheduler name (letters, digits, _ . : -)")
     _upd, bad = resources.requested(cores=raw.get("cores"), memory_gb=raw.get("memory_gb"), gpus=raw.get("gpus"),
                                     whole_node=raw.get("whole_node"))
@@ -657,7 +661,7 @@ def info_of(app: AppCtx, camp: dict[str, Any]) -> CampaignInfo:
         user_endpoint_config=_uec(camp), token=int(camp["token"]), uep_id_seen=camp.get("uep_id"),
         window=_window_of(camp), workers_per_block=camp.get("workers_seen"), chunk=_chunk_now(led, camp),
         batch_ids=bids, blocks_seen=json.loads(camp.get("blocks_seen") or "[]"), counts=counts,
-        deadline=_iso(float(camp["deadline"])), drain_period_s=int(float(camp.get("drain_period_s") or 0)),
+        deadline=iso_utc(float(camp["deadline"])), drain_period_s=int(float(camp.get("drain_period_s") or 0)),
         max_idletime_s=float(camp.get("max_idletime_s") or 0.0), envelope_id=camp.get("envelope_id"))
 
 
@@ -802,7 +806,7 @@ def _plan(app: AppCtx, spec: PoolSpec, deadline: float, backstop: str | None) ->
         return _facility_plan(app, spec, deadline, backstop)
     probe = _pool_uec(app, spec, workers=None, idle_s=POOL_IDLE_S)
     size, shape = notices._block_size(app, probe)
-    sched = jobs.scheduler_of(app)
+    sched = scheduler_of(app)
     got = resources.rate_of(size, shape, sched)
     if got is None or not got[0]:
         raise PoolRefusal("the pool's cost cannot be bounded: its partition's node size (or billing) is not known — "
@@ -820,13 +824,13 @@ def _plan(app: AppCtx, spec: PoolSpec, deadline: float, backstop: str | None) ->
     after = "two more (PBS has no --deadline)" if sched == "pbs" else "one more"
     if min_h:
         life = shortest_life_s(idle, spec.drain_period_s, spec.walltime_s)
-        basis = (f"{spec.max_blocks} block slot(s) × {_g(float(rate))} {unit}/h, each slot's blocks back to back: "
+        basis = (f"{spec.max_blocks} block slot(s) × {fig(float(rate))} {unit}/h, each slot's blocks back to back: "
                  f"a block lives at least {life:g} s (the idle release or the drain period) and is charged at least "
                  f"the queue's {min_h:g} h minimum, so the {horizon / 3600:.4g} h to the deadline bill at most "
                  f"{max(1.0, min_h * 3600 / life):.4g}× their hours, plus {after}, each charged max({spec.walltime} "
                  f"walltime, {min_h:g} h minimum)")
     else:
-        basis = (f"{spec.max_blocks} block(s) × {_g(float(rate))} {unit}/h, back to back for the "
+        basis = (f"{spec.max_blocks} block(s) × {fig(float(rate))} {unit}/h, back to back for the "
                  f"{horizon / 3600:.4g} h to the deadline, plus {after} of {spec.walltime} past it")
     partition = uec.get("partition")
     account = uec.get("account") or None
@@ -835,7 +839,7 @@ def _plan(app: AppCtx, spec: PoolSpec, deadline: float, backstop: str | None) ->
         max_blocks=spec.max_blocks, init_blocks=0, min_blocks=0, cores_per_node=size.cores,
         memory_gb=size.memory_gb, gpus_per_node=size.gpus, workers_per_node=workers, walltime=spec.walltime,
         task_walltime_s=spec.task_walltime_s, drain_period_s=spec.drain_period_s, max_idletime_s=idle, rate=float(rate),
-        unit=unit, min_charge_h=min_h, worst_case=worst, basis=basis, deadline=_iso(deadline) or "",
+        unit=unit, min_charge_h=min_h, worst_case=worst, basis=basis, deadline=iso_utc(deadline) or "",
         binds=jobs.BINDS + (" Every pool block carries the deadline (Slurm --deadline)." if sched != "pbs" else
                             " PBS has no --deadline: a pool block's own walltime is its end."),
         site_backstop=backstop or "none")
@@ -1057,7 +1061,7 @@ def _facility_plan(app: AppCtx, spec: PoolSpec, deadline: float, backstop: str |
             + handoff.skipped_end(fit.uep_exit_s, end=f"at its walltime ({spec.walltime})")
             + ", which this bound counts")
     blocks = (f"{spec.max_blocks} one-node block(s), billed in node-hours" if unit == "node-hours" else
-              f"{spec.max_blocks} block(s) × {_g(rate)} {unit} an hour")
+              f"{spec.max_blocks} block(s) × {fig(rate)} {unit} an hour")
     pinned = ""
     if spec.gpus:
         pinned = ((f"; pinned: {spec.gpus} of the node's {node_gpus} GPUs, one worker each"
@@ -1076,7 +1080,7 @@ def _facility_plan(app: AppCtx, spec: PoolSpec, deadline: float, backstop: str |
         memory_gb=size.memory_gb, gpus_per_node=node_gpus or spec.gpus or size.gpus, workers_per_node=fit.workers,
         walltime=spec.walltime, task_walltime_s=spec.task_walltime_s, drain_period_s=fit.drain_s,
         row_walltime_check=fit.drain_s == 0, max_idletime_s=fit.idle_s, rate=rate, unit=unit, min_charge_h=min_h,
-        worst_case=worst, basis=basis, deadline=_iso(deadline) or "", binds=binds, site_backstop=backstop or "none")
+        worst_case=worst, basis=basis, deadline=iso_utc(deadline) or "", binds=binds, site_backstop=backstop or "none")
     return _Plan(spec, fit.runtime, terms, rate, min_h, fit.idle_s, fit.workers, account, partition, deadline,
                  unit=unit, shown=fit.wire, facility=True)
 
@@ -1239,22 +1243,21 @@ async def open_campaign(app: AppCtx, *, pool: Any = None, envelope: Any = None, 
                            worst=plan.terms.worst_case, basis=plan.terms.basis, deadline=deadline,
                            confirm_spend=confirm_spend, what="campaign", nothing="Nothing was opened.",
                            binds=_binds(plan), readable=not plan.facility)
-    if p.refusal is not None:
-        reason, words = p.refusal
-        if reason == "envelope_ceiling":
-            return _refused(reason, words)
-        return CampaignResult(phase="needs_confirmation", reason=reason, terms=plan.terms, envelope=p.info,
-                              notice=words)
-    if p.ask is not None:
-        return CampaignResult(phase="needs_confirmation", reason="envelope_needed", terms=plan.terms, envelope=p.info,
+    if p.answer == "refused":
+        return _refused(p.reason, p.words)
+    if p.answer == "ask":
+        return CampaignResult(phase="needs_confirmation", reason=p.reason, terms=plan.terms, envelope=p.info,
+                              notice=p.words)
+    if p.answer == "propose":
+        return CampaignResult(phase="needs_confirmation", reason=p.reason, terms=plan.terms, envelope=p.info,
                               user_endpoint_config=dict(plan.shown), notice=(
-                                  p.ask
+                                  p.words
                                   + f"This campaign needs the user's yes to a budget envelope first — nothing was "
                                   f"opened or started. The pool: {plan.terms.basis} = at most "
-                                  f"{jobs._gu(plan.terms.worst_case)} {plan.unit}; init_blocks 0 (no block starts "
+                                  f"{jobs.fig_up(plan.terms.worst_case)} {plan.unit}; init_blocks 0 (no block starts "
                                   f"before a row is admitted), min_blocks 0, up to {spec.max_blocks} block(s) of "
                                   f"{spec.walltime}; {_pool_life(app, plan)}. It would send {_shown(plan.shown)}, "
-                                  f"and {_token_words(plan)} on the yes. The envelope: a cap of {_g(p.cap)} "
+                                  f"and {_token_words(plan)} on the yes. The envelope: a cap of {fig(p.cap)} "
                                   f"{plan.unit}, deadline {p.info.deadline}, site backstop "
                                   f"{req.site_backstop or 'none'}.{p.note} "
                                   f"{_binds(plan)} Ask the user; on their yes call open_campaign again with the same "
@@ -1283,6 +1286,11 @@ async def _offer_again(app: AppCtx, e: dict[str, Any], spec: PoolSpec, req: Enve
     return await _open_in(app, _led(app).envelope(e["id"]) or e, plan)
 
 
+def _busy(app: AppCtx, e: dict[str, Any], plan: _Plan, wait: tuple[str, str]) -> CampaignResult:
+    return CampaignResult(phase="busy", reason=wait[0], terms=plan.terms, envelope=jobs.envelope_info(app, e),
+                          notice=wait[1])
+
+
 async def _open_in(app: AppCtx, e: dict[str, Any], plan: _Plan, *, limit_blocks: int | None = None
                    ) -> CampaignResult:
     """Reserve the campaign's worst case in envelope `e` (BEGIN IMMEDIATE: it fits, or nothing is recorded) — on an
@@ -1292,22 +1300,20 @@ async def _open_in(app: AppCtx, e: dict[str, Any], plan: _Plan, *, limit_blocks:
     sent: init_blocks 0."""
     led = _led(app)
     eid = _eid(app)
-    if (why := jobs.unit_refusal(e, plan.unit)) is not None:
-        return CampaignResult(phase="needs_confirmation", reason="envelope_limit", terms=plan.terms,
-                              envelope=jobs.envelope_info(app, e), notice=f"The campaign: {why}. Nothing was opened.")
-    local: str | None = None
     if not plan.facility:   # a facility endpoint's scheduler is never read (no channel): its envelope said so
         e, wait = await jobs.first_reading(app, e, call="open_campaign", done="opened")
-        if wait is None and jobs.scheduler_of(app) != "pbs":
-            local, unsaid = await _deadline_local(app, plan.deadline)
-            if unsaid is not None:
-                wait = (unsaid[0], jobs.wait_words(
-                    e, f"{unsaid[1]}, and every pool block carries it as --deadline", call="open_campaign",
-                    done="opened", tail="" if unsaid[0] == "login_channel_busy" else " If it keeps answering this, "
-                                                                                    "tell the user."))
         if wait is not None:
-            return CampaignResult(phase="busy", reason=wait[0], terms=plan.terms,
-                                  envelope=jobs.envelope_info(app, e), notice=wait[1])
+            return _busy(app, e, plan, wait)
+    if (why := jobs.unit_refusal(e, plan.unit)) is not None:   # a yes cannot fix it: refused, never asked
+        return _refused("envelope_unit", f"Refused: the campaign: {why}. Nothing was opened.", terms=plan.terms,
+                        envelope=jobs.envelope_info(app, e))
+    local: str | None = None
+    if not plan.facility and scheduler_of(app) != "pbs":
+        local, unsaid = await _deadline_local(app, plan.deadline)
+        if unsaid is not None:
+            return _busy(app, e, plan, (unsaid[0], jobs.wait_words(
+                e, f"{unsaid[1]}, and every pool block carries it as --deadline", call="open_campaign", done="opened",
+                tail="" if unsaid[0] == "login_channel_busy" else " If it keeps answering this, tell the user.")))
     used = {int(c["token"]) for c in led.campaigns()}
     rt = app.shapes.get("compute")
     if rt is not None and block_number(rt.user_endpoint_config.get("hpcb_block")) is not None:
@@ -1338,9 +1344,10 @@ async def _open_in(app: AppCtx, e: dict[str, Any], plan: _Plan, *, limit_blocks:
         info = jobs.envelope_info(app, led.envelope(e["id"]) or e)
         return CampaignResult(phase="needs_confirmation", reason="envelope_exhausted", terms=plan.terms, envelope=info,
                               notice=(f"This campaign does not fit envelope {e['id']}, which binds everything "
-                                      f"hpc-bridge starts: its worst case is {jobs._gu(plan.terms.worst_case)} "
+                                      f"hpc-bridge starts: its worst case is {jobs.fig_up(plan.terms.worst_case)} "
                                       f"{plan.unit} "
-                                      f"({plan.terms.basis}) and {jobs._gd(info.remaining)} of {_g(info.cap)} is left "
+                                      f"({plan.terms.basis}) and {jobs.fig_down(info.remaining)} of "
+                                      f"{fig(info.cap)} is left "
                                       f"({exc}). Ask the user to raise the envelope's cap or for a smaller pool — do "
                                       "not split the work to fit. Nothing was opened."))
     except EnvelopeError as exc:
@@ -1348,8 +1355,8 @@ async def _open_in(app: AppCtx, e: dict[str, Any], plan: _Plan, *, limit_blocks:
                               envelope=jobs.envelope_info(app, led.envelope(e["id"]) or e),
                               notice=f"The envelope does not admit this campaign: {exc}. Nothing was opened.")
     cid = "camp-" + secrets.token_hex(6)
-    terms = plan.terms.model_copy(update={"deadline": _iso(float(e["deadline"])) or plan.terms.deadline})
-    led.add_campaign(cid, facility=jobs.facility_key(app), endpoint_id=eid, scheduler=jobs.scheduler_of(app),
+    terms = plan.terms.model_copy(update={"deadline": iso_utc(float(e["deadline"])) or plan.terms.deadline})
+    led.add_campaign(cid, facility=jobs.facility_key(app), endpoint_id=eid, scheduler=scheduler_of(app),
                      session=app.session_token, owner=batch.owner_of(app), uec=wire, uec_hash=uh,
                      pool=plan.spec.asked(), terms=terms.model_dump(), task_walltime_s=plan.spec.task_walltime_s,
                      walltime_s=plan.spec.walltime_s, max_blocks=plan.spec.max_blocks, nodes=1,
@@ -1371,8 +1378,8 @@ async def _open_in(app: AppCtx, e: dict[str, Any], plan: _Plan, *, limit_blocks:
                           user_endpoint_config=dict(wire), notice=(
         f"{cid} is open in envelope {e['id']} with NO block started: its pool's first block starts with the first row "
         f"admitted. Its own user endpoint, up to {plan.spec.max_blocks} block(s) of {plan.spec.walltime} "
-        f"({terms.basis}: at most {jobs._gu(terms.worst_case)} {plan.unit}); {_pool_life(app, plan)}. Send rows with "
-        f"run_batch(command, rows, "
+        f"({terms.basis}: at most {jobs.fig_up(terms.worst_case)} {plan.unit}); {_pool_life(app, plan)}. "
+        f"Send rows with run_batch(command, rows, "
         f"task_walltime_s ≤ {plan.spec.task_walltime_s:g}, campaign_id='{cid}'); follow it with status('{cid}'); "
         f"{ends}."))
 
@@ -2025,7 +2032,7 @@ async def resume_batch(app: AppCtx, bid: str, *, confirm_spend: bool) -> BatchSt
 # ---- status and cancel of a campaign ---------------------------------------------------------------------------------
 
 def _left(app: AppCtx, jobs_: Iterable[str]) -> list[BlockLeft]:
-    cancel = "qdel" if jobs.scheduler_of(app) == "pbs" else "scancel"
+    cancel = "qdel" if scheduler_of(app) == "pbs" else "scancel"
     return [BlockLeft(job_id=j, bill_until=None, how_to_end=f"{cancel} {j} (it is cancelled with the campaign's pool; "
                                                             "call cancel again to see it gone)") for j in jobs_]
 
@@ -2046,7 +2053,7 @@ def _left_facility(app: AppCtx, camp: dict[str, Any]) -> list[BlockLeft]:
     out = []
     for j in json.loads(camp.get("blocks_seen") or "[]"):
         until = first[str(j)] + wall if str(j) in first else _now() + wall
-        out.append(BlockLeft(job_id=str(j), bill_until=_iso(until), how_to_end=(
+        out.append(BlockLeft(job_id=str(j), bill_until=iso_utc(until), how_to_end=(
             f"`{cancel} {shlex.quote(str(j))}` on the facility ends it — once nothing of the campaign is queued or "
             "running: a cancel while work is queued gets a replacement block (S6); nothing here can cancel it. Else it "
             f"ends by itself after {float(camp.get('max_idletime_s') or 0):g} s idle{notices._skipped_end(app)}")))
@@ -2107,7 +2114,7 @@ class LoginShapeChannel:
 
     async def end(self, app: AppCtx, camp: dict[str, Any]) -> Ended:
         try:
-            said = await _login(app, abort_cmd(jobs.scheduler_of(app), str(camp["endpoint_id"]), int(camp["token"])))
+            said = await _login(app, abort_cmd(scheduler_of(app), str(camp["endpoint_id"]), int(camp["token"])))
         except Exception as exc:  # noqa: BLE001 - not sent: the listing says what is left
             said = f"{type(exc).__name__}: {exc}"
         m = re.search(r"^HPCB_POOL_UEP ([0-9a-fA-F-]{36}) ", said, re.M)
@@ -2115,7 +2122,7 @@ class LoginShapeChannel:
 
     async def listing(self, app: AppCtx, camp: dict[str, Any]) -> Listing:
         try:
-            return parse_listing(await _login(app, listing_cmd(jobs.scheduler_of(app), str(camp["endpoint_id"]),
+            return parse_listing(await _login(app, listing_cmd(scheduler_of(app), str(camp["endpoint_id"]),
                                                                int(camp["token"]))))
         except Exception as exc:  # noqa: BLE001 - not read: never `down`
             return Listing(False, said=f"{type(exc).__name__}: {exc}")
@@ -2250,8 +2257,8 @@ def _row_check_words(app: AppCtx, camp: dict[str, Any]) -> str:
             out += f" Block {job} had {left:.0f} s left — too near its end for a row: its rows went back unrun."
     held = _held_until(app, camp, live) if live is not None else None
     if held is not None:
-        out += (f" Every block of the pool is that near its end, so it sends nothing before {_iso(held)} (by then one "
-                "has ended or idle-released, and new work gets a fresh block).")
+        out += (f" Every block of the pool is that near its end, so it sends nothing before {iso_utc(held)} "
+                "(by then one has ended or idle-released, and new work gets a fresh block).")
     led = _led(app)
     unknown = sorted({str(t["job_id"]) for b in led.campaign_batches(camp["id"]) for t in led.tasks(b["id"])
                       if t.get("job_id") and t.get("started_at") and t.get("remaining_s") is None})
@@ -2372,7 +2379,7 @@ def _facility_ends(app: AppCtx, camp: dict[str, Any]) -> str:
     """How a facility endpoint's drained campaign ends, said plainly (the user's choice, 2026-12-02): `draining`, its
     reservation held until its deadline; its blocks end by themselves."""
     held = ("Its reservation ended at its deadline." if camp["state"] == "closed" else
-            f"Draining — reservation held until {_iso(float(camp['deadline']))}.")
+            f"Draining — reservation held until {iso_utc(float(camp['deadline']))}.")
     return (f"{held} A facility endpoint gives hpc-bridge no channel to its scheduler, so nothing here can read or end "
             "its blocks, and this answer stays `draining`. Each block ends by itself, released after "
             f"{float(camp.get('max_idletime_s') or 0):g} s idle{notices._skipped_end(app)}. A block still pending in "

@@ -397,7 +397,7 @@ def _left(led: Ledger, row: dict[str, Any]) -> list[BlockLeft]:
     j = led.job(row["job_id"]) if row.get("job_id") and row["job_id"] != "submitting" else None
     if not j or not j.get("native_id"):
         return []
-    return [BlockLeft(job_id=str(j["native_id"]), bill_until=jobs._iso(j.get("deadline")),
+    return [BlockLeft(job_id=str(j["native_id"]), bill_until=jobs.iso_utc(j.get("deadline")),
                       how_to_end=f"cancel(\"{row['id']}\") ends the swarm's job; its walltime ends it at the latest")]
 
 
