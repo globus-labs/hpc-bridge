@@ -60,6 +60,7 @@ from .ledger import (
 )
 from .models import (
     NAME,
+    NATIVE_ID,
     UUID,
     WALLTIME,
     BatchCounts,
@@ -1160,14 +1161,24 @@ def _limit_refusal(led: Any, e: dict[str, Any] | None, req: EnvelopeRequest, spe
 
 
 async def open_campaign(app: AppCtx, *, pool: Any = None, envelope: Any = None, confirm_spend: bool = False,
-                        campaign_id: str | None = None, agent_id: str = "") -> CampaignResult:
+                        campaign_id: str | None = None, agent_id: str = "", exclude_jobs: Any = None
+                        ) -> CampaignResult:
     """open_campaign (see the tool). The first call states the terms and opens nothing; the user's yes
     (confirm_spend=True) opens the envelope with the campaign, or — inside this session's open envelope — the campaign
     alone; a campaign that fits that envelope opens on its first call (the envelope is the approval, as for a job) —
-    when the envelope's yes covers this agent (`agent_id`, swarm phase 2; another agent's needs its own yes)."""
+    when the envelope's yes covers this agent (`agent_id`, swarm phase 2; another agent's needs its own yes).
+    `exclude_jobs`: as submit_job's — the jobs the user says are not theirs to count, applied with their yes and kept
+    on the envelope (review round 2: a campaign had no way past a job of another unit)."""
     if _no_facility_bound(app):
         return _refused("no_facility", "No facility is connected: connect_facility first. Nothing was opened.")
+    if exclude_jobs is not None and (not isinstance(exclude_jobs, list)
+                                     or not all(isinstance(x, str) and NATIVE_ID.fullmatch(x) for x in exclude_jobs)):
+        return _refused("invalid", "Refused, nothing was opened: exclude_jobs is a list of scheduler job ids (the ones "
+                                   "the notice names)")
     if campaign_id is not None:
+        if exclude_jobs:
+            return _refused("invalid", "Refused, nothing was resumed: exclude_jobs goes with a new campaign's open, "
+                                       "not a resume (campaign_id), which counts nothing new")
         return await _resume(app, campaign_id, confirm_spend=confirm_spend, agent_id=agent_id)
     facility = not _has_login_shape(app)   # a facility endpoint: drain-only, shaped by its template (phase 3b)
     eid = app.state.endpoint_id
@@ -1216,7 +1227,8 @@ async def open_campaign(app: AppCtx, *, pool: Any = None, envelope: Any = None, 
     account = spec.account or warmth._seed_uec(app, "compute", session_size=False).get("account") or None
     mine, orphan = jobs.find_envelope(app, account)
     if mine is None and orphan is not None:
-        return await _offer_again(app, orphan, spec, req, confirm_spend=confirm_spend, agent_id=agent_id)
+        return await _offer_again(app, orphan, spec, req, confirm_spend=confirm_spend, agent_id=agent_id,
+                                  exclude=exclude_jobs)
     if mine is not None and not jobs.covers(mine, agent_id):
         if not confirm_spend:
             return CampaignResult(phase="needs_confirmation", reason="envelope_other_agent",
@@ -1237,12 +1249,15 @@ async def open_campaign(app: AppCtx, *, pool: Any = None, envelope: Any = None, 
         return CampaignResult(phase="needs_confirmation", reason="envelope_limit", terms=plan.terms,
                               notice=f"{why}. Nothing was opened.")
     if mine is not None:
+        if exclude_jobs and confirm_spend:
+            mine = jobs.exclude_on_yes(app, mine, exclude_jobs)
         return await _open_in(app, mine, plan, limit_blocks=req.max_concurrent_blocks)
     # no envelope of this session here: propose one (the campaign's terms), or open it on the yes (jobs.propose)
     p = await jobs.propose(app, req, proposals=app.campaign_proposals, key=key, account=account, unit=plan.unit,
                            worst=plan.terms.worst_case, basis=plan.terms.basis, deadline=deadline,
-                           confirm_spend=confirm_spend, what="campaign", nothing="Nothing was opened.",
-                           binds=_binds(plan), readable=not plan.facility)
+                           confirm_spend=confirm_spend, what="campaign", call="open_campaign",
+                           nothing="Nothing was opened.", binds=_binds(plan), exclude=exclude_jobs,
+                           readable=not plan.facility)
     if p.answer == "refused":
         return _refused(p.reason, p.words)
     if p.answer == "ask":
@@ -1262,14 +1277,15 @@ async def open_campaign(app: AppCtx, *, pool: Any = None, envelope: Any = None, 
                                   f"{req.site_backstop or 'none'}.{p.note} "
                                   f"{_binds(plan)} Ask the user; on their yes call open_campaign again with the same "
                                   "arguments and confirm_spend=True."))
-    e, refused = jobs.open_envelope(app, req, p, account=account, unit=plan.unit, agent_id=agent_id)
+    e, refused = jobs.open_envelope(app, req, p, account=account, unit=plan.unit, agent_id=agent_id,
+                                    exclude=exclude_jobs)
     if e is None:
         return _refused("envelope_ceiling", (refused.notice if refused is not None else None) or "")
     return await _open_in(app, e, plan)
 
 
 async def _offer_again(app: AppCtx, e: dict[str, Any], spec: PoolSpec, req: EnvelopeRequest, *,
-                       confirm_spend: bool, agent_id: str = "") -> CampaignResult:
+                       confirm_spend: bool, agent_id: str = "", exclude: list[str] | None = None) -> CampaignResult:
     """An envelope another session approved (its server is gone): offered again (`jobs.offer_again`); the yes makes it
     this session's (`jobs.take_offer`), and the campaign opens in it."""
     try:
@@ -1281,7 +1297,7 @@ async def _offer_again(app: AppCtx, e: dict[str, Any], spec: PoolSpec, req: Enve
                                                 what="campaign", call="open_campaign", nothing="Nothing was opened.")
         return CampaignResult(phase="needs_confirmation", reason="envelope_new_session", terms=plan.terms,
                               envelope=info, notice=words)
-    if (refused := jobs.take_offer(app, e, req.cap, agent_id)) is not None:   # the operator's ceiling, as for a job
+    if (refused := jobs.take_offer(app, e, req.cap, agent_id, exclude)) is not None:   # the ceiling, as for a job
         return _refused(refused.reason or "envelope_ceiling", refused.notice or "")
     return await _open_in(app, _led(app).envelope(e["id"]) or e, plan)
 
@@ -1304,16 +1320,17 @@ async def _open_in(app: AppCtx, e: dict[str, Any], plan: _Plan, *, limit_blocks:
         e, wait = await jobs.first_reading(app, e, call="open_campaign", done="opened")
         if wait is not None:
             return _busy(app, e, plan, wait)
-    if (why := jobs.unit_refusal(e, plan.unit)) is not None:   # a yes cannot fix it: refused, never asked
-        return _refused("envelope_unit", f"Refused: the campaign: {why}. Nothing was opened.", terms=plan.terms,
-                        envelope=jobs.envelope_info(app, e))
+    if (why := jobs.unit_refusal(e, plan.unit, call="open_campaign")) is not None:   # a yes cannot fix it: refused
+        return _refused("envelope_unit", f"Refused: the campaign: {why}. Nothing was opened.{jobs.close_words(e)}",
+                        terms=plan.terms, envelope=jobs.envelope_info(app, e))
     local: str | None = None
     if not plan.facility and scheduler_of(app) != "pbs":
         local, unsaid = await _deadline_local(app, plan.deadline)
         if unsaid is not None:
             return _busy(app, e, plan, (unsaid[0], jobs.wait_words(
                 e, f"{unsaid[1]}, and every pool block carries it as --deadline", call="open_campaign", done="opened",
-                tail="" if unsaid[0] == "login_channel_busy" else " If it keeps answering this, tell the user.")))
+                tail="" if unsaid[0] == "login_channel_busy" else (" If it keeps answering this, tell the user."
+                                                                   + jobs.close_words(e)))))
     used = {int(c["token"]) for c in led.campaigns()}
     rt = app.shapes.get("compute")
     if rt is not None and block_number(rt.user_endpoint_config.get("hpcb_block")) is not None:

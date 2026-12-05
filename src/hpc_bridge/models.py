@@ -416,8 +416,10 @@ class EnvelopeRequest(BaseModel):
     """submit_job's `envelope`: what the user approves. `cap` in the facility's unit (the terms name it; default: this
     job's worst case); `deadline_hours` (default 24, at most 168); `max_jobs` (array tasks counted);
     `max_nodes_per_block`; allowed `accounts` / `partitions` (default: this job's account, any partition);
-    `at_deadline`: drain (admit no more) or abort (cancel what is left); `site_backstop`: the user's own words for a
-    site limit that holds jobs past a cap (else "none")."""
+    `at_deadline`: drain (admit no more) or abort (cancel what is still running: its jobs at hpc-bridge's first
+    reading of the envelope after the deadline — the next tool call that reads it, from any session —, a campaign's
+    pool at its server's next pass; an adopted job with a time limit of its own runs on to it); `site_backstop`: the
+    user's own words for a site limit that holds jobs past a cap (else "none")."""
 
     cap: float | None = None
     deadline_hours: float | None = None
@@ -439,7 +441,8 @@ JobPhase = Literal["needs_confirmation", "needs_account", "refused", "busy", "qu
 class JobStatus(BaseModel):
     """submit_job's answer. phase: needs_confirmation (nothing submitted: `reason` envelope_needed — no envelope yet;
     envelope_exhausted — it does not fit what is left; envelope_new_session — another session approved the envelope;
-    and `terms` say what the yes approves) | needs_account | refused (`reason`) | busy (`reason` login_channel_busy |
+    and `terms` say what the yes approves) | needs_account | refused (`reason`; envelope_unit — a job the meter counts
+    bills in another unit than the envelope, never added nor converted) | busy (`reason` login_channel_busy |
     meter_unread: nothing submitted and nothing refused — hpc-bridge's login channel was still busy, or the accounting
     could not be read before the envelope's first job; the same call again shortly, no new yes) | queued | running |
     done | failed | cancelled (the job, submitted)."""
@@ -607,7 +610,8 @@ class EndpointStatus(_OmitsNullReason):
     # needs_account: the facility requires an allocation account for every block and none is set — nothing was
     # provisioned; re-call with account=… (a LOGIN NAME is not an account) and confirm_spend=True to proceed.
     # refused (swarm phase 2): nothing was set or started — `reason` says why (swarm_worker: a swarm is open and a
-    # billed block is a spend only its coordinator may start).
+    # billed block is a spend only its coordinator may start; envelope_unit: a job the meter counts in this session's
+    # open envelope bills in another unit than it).
     status: Literal["up", "provisioning", "down", "needs_confirmation", "needs_account", "draining", "tearing_down",
                     "refused"]
     reason: str | None = None   # omitted when None (_OmitsNullReason)
@@ -923,10 +927,11 @@ class CampaignResult(BaseModel):
     `reason` envelope_needed | envelope_exhausted | envelope_new_session | restart) | needs_account | refused
     (`reason`: stale_template, mep — a facility endpoint whose template could not be read —, not_rendered — a key the
     pool needs that the facility's template fixes otherwise —, schema, no_facility, invalid, unbounded, envelope_limit,
-    envelope_ceiling, closed) | busy (`reason` login_channel_busy | meter_unread | deadline_unread: nothing opened and
-    nothing refused — the envelope's first admission waits for one reading of what else the user runs, and the
-    deadline said in the cluster's local time; the same call again shortly, no new yes) | open (`campaign`: opened — or
-    resumed — with NO block started: its pool's first block starts with the first row admitted)."""
+    envelope_ceiling, envelope_unit — a job the meter counts bills in another unit than the envelope —, closed) | busy
+    (`reason` login_channel_busy | meter_unread | deadline_unread: nothing opened and nothing refused — the
+    envelope's first admission waits for one reading of what else the user runs, and the deadline said in the
+    cluster's local time; the same call again shortly, no new yes) | open (`campaign`: opened — or resumed — with NO
+    block started: its pool's first block starts with the first row admitted)."""
 
     phase: CampaignPhase
     reason: str | None = None

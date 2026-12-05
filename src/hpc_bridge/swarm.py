@@ -200,7 +200,7 @@ def terms_for(app: AppCtx, *, agents: Any, walltime: Any, nodes_per_agent: Any =
                             array=None, depends_on=None)
     except jobs.JobRefusal as exc:
         raise SwarmRefusal("invalid", str(exc)) from None
-    # one job: its nodes × max(walltime, the queue's minimum) × rate, in spec_of's unit (jobs.node_hours: node-hours
+    # one job: its nodes × max(walltime, the queue's minimum) × rate, in spec_of's unit (resources.rate_of: node-hours
     # on a PBS queue with no charge weights — ALCF's — as for Jobs mode)
     unit = spec.unit if spec.unit == jobs.NODE_HOURS else (app.charge_unit or jobs.UNIT)
     job_cost = spec.per_task

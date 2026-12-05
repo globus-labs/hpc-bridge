@@ -96,15 +96,17 @@ NODE_HOURS = resources.NODE_HOURS
 
 def held_rate(app: AppCtx, partition: str | None, nodes: float | None, cpus: float | None) -> tuple[float, str]:
     """THE rate (an hour) and unit of a job hpc-bridge did not cost itself — one the meter found, or one adopted — where
-    the scheduler states no billing of its own (PBS never does): on PBS `resources.rate_of` of its nodes, whole — the
-    most they can bill, and its nodes in node-hours on a queue that states no charge weights —, else its CPUs (Slurm's
-    default billing) in billing units. One rule, so a figure in one unit never enters a count in the other (review
-    2026-12, round 1)."""
+    the scheduler states no billing of its own (PBS never does): on PBS `resources.rate_of` of its nodes, whole, or
+    its own ncpus at the queue's cpu weight when that is more (a request above the catalogued cores: review round 2)
+    — the most it can bill —, and its nodes in node-hours on a queue that states no charge weights; else its CPUs
+    (Slurm's default billing) in billing units. One rule, so a figure in one unit never enters a count in the other
+    (review 2026-12, round 1)."""
     if scheduler_of(app) == "pbs":
         shape = resources.shape_of(getattr(app.facility, "partitions", None), partition)
         got = resources.rate_of(resources.Size(nodes=max(1, int(nodes or 1))), shape, "pbs")
         if got is not None:
-            return got[0], got[1]
+            per_cpu = float((shape.billing or {}).get("cpu") or 0.0) if shape is not None and got[1] == UNIT else 0.0
+            return max(got[0], float(cpus or 0.0) * per_cpu), got[1]
     return float(cpus or 1.0), UNIT
 
 
@@ -124,13 +126,32 @@ def _counted(un: list[dict[str, Any]], unit: str) -> list[dict[str, Any]]:
     return [u for u in un if (u.get("unit") or unit) == unit]
 
 
-def _other_unit_words(other: list[dict[str, Any]], unit: str, *, excludable: bool = True) -> str:
+def unledgered_rows(e: dict[str, Any]) -> list[dict[str, Any]]:
+    """The jobs hpc-bridge did not start that envelope `e`'s last reading found, less those it excludes: a reading a
+    busy channel kept from running still lists a job the user excluded in this very call (review round 2)."""
+    out = set(json.loads(e.get("excluded") or "[]"))
+    return [u for u in json.loads(e.get("unledgered") or "[]")
+            if u.get("native_id") not in out and _base(u.get("native_id")) not in out]
+
+
+def _other_unit_words(other: list[dict[str, Any]], unit: str, *, call: str | None) -> str:
+    """Why nothing more is admitted, and the ways out that exist: `call`, the tool being answered, when it takes
+    exclude_jobs (submit_job, open_campaign); None for one that does not (a compute block's admission)."""
     ids = ", ".join(f"{u['native_id']} ({u.get('name') or '?'}, {u.get('unit')})" for u in other)
+    way = (f"call {call} again with exclude_jobs=[its id] and their yes (confirm_spend=True)" if call else
+           "the next submit_job or open_campaign can exclude it with their yes (exclude_jobs=[its id], "
+           "confirm_spend=True); this call takes no exclude_jobs")
     return (f"the meter counts job(s) hpc-bridge did not start, on a queue counted in another unit than this "
             f"envelope's {unit} — {ids} — and the two are never added together nor converted, so nothing more is "
-            "admitted while they can bill: wait for them to end"
-            + (", or, if the user says one is not hpc-bridge's to count, call again with exclude_jobs=[its id] and "
-               "their yes (confirm_spend=True)" if excludable else ", or ask the user to cancel them"))
+            "admitted while they can bill: wait for them to end, or ask the user to cancel them; if the user says one "
+            f"is not hpc-bridge's to count, {way}")
+
+
+def close_words(e: dict[str, Any]) -> str:
+    """How the user closes envelope `e` when what holds it back does not clear (review round 2: an envelope a yes
+    opened, then refused, held its cap with no word of how to close it)."""
+    return (f" If the user gives up, cancel('{e['id']}', 'drain') closes envelope {e['id']}: it admits nothing more, "
+            "and what it holds runs on.")
 
 
 def unit_mismatch(e: dict[str, Any], unit: str) -> str | None:
@@ -144,13 +165,14 @@ def unit_mismatch(e: dict[str, Any], unit: str) -> str | None:
             "one has closed")
 
 
-def unit_refusal(e: dict[str, Any], unit: str) -> str | None:
+def unit_refusal(e: dict[str, Any], unit: str, *, call: str | None) -> str | None:
     """`unit_mismatch` — or, the same unit, why envelope `e` admits nothing now: the meter lists a job of the other
-    unit that can still bill (round 1). Read it after the envelope's reading: it names the jobs that reading found."""
+    unit that can still bill (round 1), never one it excludes (round 2). Read it after the envelope's reading: it names
+    the jobs that reading found. `call`: as `_other_unit_words`."""
     if (why := unit_mismatch(e, unit)) is not None:
         return why
-    other = _other_unit(json.loads(e.get("unledgered") or "[]"), unit)
-    return _other_unit_words(other, unit) if other else None
+    other = _other_unit(unledgered_rows(e), unit)
+    return _other_unit_words(other, unit, call=call) if other else None
 
 
 _ARRAY = re.compile(r"^\d{1,6}(-\d{1,6})?(,\d{1,6}(-\d{1,6})?){0,63}(%\d{1,5})?$")
@@ -510,8 +532,9 @@ def envelope_info(app: AppCtx, e: dict[str, Any], *, state: str | None = None) -
     led = _ledger(app)
     jobs = [j for j in led.jobs(envelope_id=e["id"]) if j.get("state") != "refused"]
     held = sum(job_hold(j) for j in jobs) + float(e.get("unledgered_hold") or 0.0)
+    un = unledgered_rows(e)
     spent = sum(float(j.get("charged") or 0) for j in jobs) + sum(
-        float(u.get("charged") or 0) for u in _counted(json.loads(e.get("unledgered") or "[]"), e.get("unit") or UNIT))
+        float(u.get("charged") or 0) for u in _counted(un, e.get("unit") or UNIT))
     cap = float(e["cap"])
     return EnvelopeInfo(
         envelope_id=e["id"], state=state or e["state"], facility=e.get("facility"), account=e.get("account"),  # type: ignore[arg-type]
@@ -523,8 +546,7 @@ def envelope_info(app: AppCtx, e: dict[str, Any], *, state: str | None = None) -
         partitions=json.loads(e.get("partitions") or "[]"), deadline=iso_utc(float(e["deadline"])) or "",
         at_deadline=e.get("at_deadline") or "drain", site_backstop=e.get("site_backstop") or "none",
         owned=e.get("approved_by") == app.session_token, binds=BINDS, job_ids=[j["id"] for j in jobs],
-        unledgered=[UnledgeredJob(**u) for u in json.loads(e.get("unledgered") or "[]")],
-        excluded=json.loads(e.get("excluded") or "[]"))
+        unledgered=[UnledgeredJob(**u) for u in un], excluded=json.loads(e.get("excluded") or "[]"))
 
 
 # Why a pending job waits, when it is a SITE LIMIT (an association's or QOS's Grp*/Max* limit, a partition's limit, a
@@ -1142,8 +1164,8 @@ class Proposal:
 
 async def propose(app: AppCtx, req: EnvelopeRequest, *, proposals: dict[tuple, dict[str, Any]], key: tuple,
                   account: str | None, unit: str, worst: float, basis: str, deadline: float, confirm_spend: bool,
-                  what: str, nothing: str, binds: str = BINDS, exclude: list[str] | None = None,
-                  excludable: bool = False, readable: bool = True) -> Proposal:
+                  what: str, call: str, nothing: str, binds: str = BINDS, exclude: list[str] | None = None,
+                  readable: bool = True) -> Proposal:
     """The envelope a job or a campaign proposes when this session has none here (review 2026-12: one proposal for
     both). What the jobs hpc-bridge did not start hold is read first — never on a facility endpoint (`readable`): no
     channel there — and the cap covers them, this `worst` case and a minute of the running ones' billing (the clock's
@@ -1186,7 +1208,7 @@ async def propose(app: AppCtx, req: EnvelopeRequest, *, proposals: dict[tuple, d
     elif held:
         note = (f" Already held on this facility and account: {fig_up(held_sum)} {unit}, which counts against any "
                 f"envelope here — {_held_words(held)}.")
-        if excludable and any(not u.get("session_block") for u in held):   # never the session's own block
+        if any(not u.get("session_block") for u in held):   # never the session's own block
             note += (" If a job hpc-bridge did not start is not the user's to count here, pass exclude_jobs=[…] "
                      "with their yes and it is never counted.")
     else:
@@ -1196,7 +1218,7 @@ async def propose(app: AppCtx, req: EnvelopeRequest, *, proposals: dict[tuple, d
 
     if other:
         return answer("refused", "envelope_unit",
-                      f"Refused: {_other_unit_words(other, unit, excludable=excludable)}. {nothing}")
+                      f"Refused: {_other_unit_words(other, unit, call=call)}. {nothing}")
     if cap + 1e-9 < held_sum + worst:
         return answer("ask", "envelope_exhausted",
                       f"The envelope asked for ({fig(cap)} {unit}) cannot hold this {what}: its worst case is "
@@ -1261,8 +1283,8 @@ async def first_reading(app: AppCtx, e: dict[str, Any], *, call: str, done: str
                                          f"({t.error or 'no answer'})"))
     return e, (reason, wait_words(e, f"{why}, and envelope {e['id']} admits nothing until what else the user runs has "
                                      "been read once", call=call, done=done,
-                                  tail="" if t.busy else " If it keeps answering this, the accounting is down: tell "
-                                                         "the user."))
+                                  tail="" if t.busy else (" If it keeps answering this, the accounting is down: tell "
+                                                          "the user." + close_words(e))))
 
 
 def wait_words(e: dict[str, Any], why: str, *, call: str, done: str, tail: str = "") -> str:
@@ -1389,10 +1411,7 @@ async def _submit_spec(app: AppCtx, spec: Spec, req: EnvelopeRequest, hours: flo
         add_agent(app, mine, agent_id)
     # this session's envelope: a job that fits is admitted at once; widening it is the user's yes
     if exclude_jobs and confirm_spend:
-        led.exclude_jobs(mine["id"], exclude_jobs)
-        for j in led.jobs(envelope_id=mine["id"]):   # an adopted job the user says was not from their command
-            if j.get("hand") and _base(j.get("native_id")) in {_base(x) for x in exclude_jobs}:
-                led.update_job(j["id"], state="refused", reason="the user said it was not from the approved command")
+        mine = exclude_on_yes(app, mine, exclude_jobs)
     if (why := _limits_refusal(None, mine, spec)) is not None:
         return JobStatus(phase="needs_confirmation", reason="envelope_limit", envelope=envelope_info(app, mine),
                          terms=terms_of(app, spec, float(mine["deadline"]), mine.get("site_backstop")),
@@ -1428,7 +1447,7 @@ async def _open_and_admit(app: AppCtx, spec: Spec, req: EnvelopeRequest, hours: 
                          terms=terms, notice=f"{why}. Nothing was submitted.")
     p = await propose(app, req, proposals=app.jobs_proposals, key=key, account=spec.account, unit=spec.unit,
                       worst=spec.worst_case, basis=spec.basis, deadline=deadline, confirm_spend=confirm_spend,
-                      what="job", nothing="Nothing was submitted.", exclude=exclude, excludable=True)
+                      what="job", call="submit_job", nothing="Nothing was submitted.", exclude=exclude)
     if p.answer == "refused":
         return JobStatus(phase="refused", reason=p.reason, notice=p.words)
     if p.answer == "ask":
@@ -1491,9 +1510,21 @@ def take_offer(app: AppCtx, e: dict[str, Any], cap: float | None, agent_id: str,
     if (refused := rebind_on_yes(app, e, cap)) is not None:
         return refused
     if exclude:
-        _ledger(app).exclude_jobs(e["id"], exclude)
+        exclude_on_yes(app, e, exclude)
     add_agent(app, e, agent_id, only=True)
     return None
+
+
+def exclude_on_yes(app: AppCtx, e: dict[str, Any], ids: list[str]) -> dict[str, Any]:
+    """The user's yes with exclude_jobs (submit_job's and open_campaign's alike): those scheduler jobs are never counted
+    in envelope `e` again, and an adopted one among them — which the user says was not from their approved command —
+    leaves it. The envelope as it is now."""
+    led = _ledger(app)
+    led.exclude_jobs(e["id"], ids)
+    for j in led.jobs(envelope_id=e["id"]):
+        if j.get("hand") and _base(j.get("native_id")) in {_base(x) for x in ids}:
+            led.update_job(j["id"], state="refused", reason="the user said it was not from the approved command")
+    return led.envelope(e["id"]) or e
 
 
 async def _offer_again(app: AppCtx, e: dict[str, Any], spec: Spec, req: EnvelopeRequest, *, confirm_spend: bool,
@@ -1520,9 +1551,9 @@ async def _admit(app: AppCtx, e: dict[str, Any], spec: Spec, *, confirm_spend: b
     e, wait = await first_reading(app, e, call="submit_job", done="submitted")
     if wait is not None:
         return JobStatus(phase="busy", reason=wait[0], terms=terms, envelope=envelope_info(app, e), notice=wait[1])
-    if (why := unit_refusal(e, spec.unit)) is not None:   # a yes cannot fix it: refused, never asked
+    if (why := unit_refusal(e, spec.unit, call="submit_job")) is not None:   # a yes cannot fix it: refused
         return JobStatus(phase="refused", reason="envelope_unit", terms=terms, envelope=envelope_info(app, e),
-                         notice=f"Refused: {why}. Nothing was submitted.")
+                         notice=f"Refused: {why}. Nothing was submitted.{close_words(e)}")
     job_id = _new_id("job")
     try:
         led.reserve_job(e["id"], job_id, session=app.session_token, worst_case=spec.worst_case, tasks=spec.tasks,
@@ -1870,7 +1901,7 @@ async def cancel(app: AppCtx, ident: str, mode: str = "drain") -> CancelResult:
     if ENV_ID.match(ident) and env_row["state"] in ENVELOPE_ADMITTING:
         led.update_envelope(ident, state="draining", close_reason=f"cancel('{ident}', '{mode}')")
     live = [j for j in rows if j.get("state") in JOB_LIVE and j.get("source") not in RESERVATIONS]
-    # a cancel is the user's choice: it ends an adopted job too (only automatic ends — an at_deadline abort — never do)
+    # a cancel is the user's choice: it ends an adopted job too (an at_deadline abort ends one only with no time limit)
     targets = live
     natives = [str(j["native_id"]) for j in targets if j.get("native_id")]
     unsent = [j for j in targets if not j.get("native_id")]
@@ -2191,7 +2222,8 @@ def _adopt_row(app: AppCtx, e: dict[str, Any], job_id: str, native: str, r: _Req
     read shows it ended. One with a time limit is `unheld`: the envelope's deadline never cancels it. One with no time
     limit has nothing else to bound it: submit_job(adopt=…) refuses it (`_no_limit`); a hand submit's — already
     submitted, so it cannot be refused — is held for what it has run and on to the envelope's deadline, and is the one
-    adopted job an `abort` at that deadline ends. Under `drain` nothing ends it, and no answer calls its figure a bound
+    adopted job an `abort` at that deadline ends (at `tick`'s first reading after it: a tool call, from any session;
+    nothing watches the clock). Under `drain` nothing ends it, and no answer calls its figure a bound
     (`_unlimited_words`, `_adopted_words`). Costed by `_request_rate`, in the envelope's unit (the caller checks it)."""
     horizon = _adopt_horizon(e, r)
     rate, _unit = _request_rate(app, r)
@@ -2210,8 +2242,8 @@ def _adopted_words(j: dict[str, Any]) -> str:
         return ""
     return ((", appeared while your approved command ran" if j.get("hand") else ", adopted")
             + (", no envelope deadline" if j.get("unheld") else
-               ", no time limit of its own: counted only to the envelope's deadline, which ends it only under "
-               "at_deadline abort"))
+               ", no time limit of its own: counted only to the envelope's deadline; only at_deadline abort ends it, "
+               "at hpc-bridge's first reading of the envelope after that deadline"))
 
 
 @dataclass
@@ -2369,11 +2401,13 @@ async def _adopt_from(app: AppCtx, h: dict[str, Any], e: dict[str, Any] | None, 
 
 
 def _unlimited_words(e: dict[str, Any], ids: list[str]) -> str:
-    """What bounds a hand-submitted job with no time limit: only the envelope's deadline, and only under abort."""
+    """What bounds a hand-submitted job with no time limit: only the envelope's deadline, and only under abort — which
+    `tick` applies at the first reading after it, never by itself (review round 2)."""
     if e.get("at_deadline") == "abort":
         return (f" Except {', '.join(ids)}: no time limit, so it is counted to the envelope's deadline "
-                f"({iso_utc(float(e['deadline']))}), when hpc-bridge cancels it (at_deadline abort): nothing "
-                "else bounds it.")
+                f"({iso_utc(float(e['deadline']))}), and nothing else bounds it: at_deadline abort cancels it at "
+                "hpc-bridge's first reading of the envelope after that deadline — the next tool call that reads it, "
+                "from any session; until then it keeps billing.")
     return (f" Except {', '.join(ids)}: no time limit, so its count runs only to the envelope's deadline "
             f"({iso_utc(float(e['deadline']))}) and nothing bounds what it bills after that — a drain does not end it "
             "(at_deadline drain), and hpc-bridge never cancels it on its own: give it a walltime, or cancel it.")
@@ -2568,10 +2602,10 @@ async def block_admission(app: AppCtx, shape: str, *, partition: str | None, acc
     worst = rate * max(wall / 3600, min_h or 0.0)
     await tick(app, envelope_ids=[e["id"]])
     e = _ledger(app).envelope(e["id"]) or e
-    if (why := unit_refusal(e, unit)) is not None:   # a yes cannot fix it: refused, never asked
+    if (why := unit_refusal(e, unit, call=None)) is not None:   # a yes cannot fix it: refused, never asked
         return EndpointStatus(status="refused", reason="envelope_unit", block_state="cold",
-                              endpoint_id=app.state.endpoint_id, notice=f"Refused: this block: {why}. Nothing was "
-                                                                        "started.")
+                              endpoint_id=app.state.endpoint_id,
+                              notice=f"Refused: this block: {why}. Nothing was started.{close_words(e)}")
     try:
         _ledger(app).reserve_job(e["id"], _new_id("job"), session=app.session_token, worst_case=worst,
                                  nodes=size.nodes, account=uec.get("account"), partition=uec.get("partition"),

@@ -91,7 +91,7 @@ async def test_campaign_proposal_counts_what_is_held_and_a_minute_of_its_running
     out = await _camp(camp.app)
     assert out.envelope.cap == pytest.approx(out.terms.worst_case + 4 + 0.07, abs=0.011), (out.envelope, out.terms)
     assert "Already held on this facility and account" in (out.notice or ""), out.notice
-    assert "exclude_jobs" not in (out.notice or ""), out.notice     # open_campaign takes none
+    assert "pass exclude_jobs" in (out.notice or ""), out.notice    # open_campaign takes it too (review round 2)
 
 
 async def test_jobs_a_yes_after_what_is_held_grew_is_the_proposal_again(world):
