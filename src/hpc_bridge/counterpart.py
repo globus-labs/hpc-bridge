@@ -10,12 +10,14 @@ deadline passes), it sends its commands TERM, waits a grace, kills them and stop
 This file is shipped as it is to the facility and run with its own venv's Python: the standard library only at
 import, Academy (the exchange client) only in `main()`. `Node` is the whole of its behaviour and is what the tests
 drive; `main()` only wires it to the exchange (JSON only: a pickled call is refused before it is read). Each call runs
-off the event loop (`serve`), so a long poll never holds up a renewal or a heartbeat.
+off the event loop (`serve`), so a long poll never holds up a renewal. It answers calls, and pushes ONE message: at its
+start, its id, to the swarm's mailbox on the exchange (`started`), so its lease is renewed without the login shape.
 
 Commands run under bash, as run_shell's do. On a node the job reached over ssh (a login's environment), a command
 still sees the job's own scheduler variables ($PBS_JOBID, $PBS_NODEFILE; Slurm's), from the job's `job.env`, so the
 agent's own mpiexec works from any node. At start each counterpart writes its id into the job's directory
-(`counterparts/node<i>.json`): an owner that never got its `started` event (a restart) reads it over the login shape.
+(`counterparts/node<i>.json`): hpc-bridge's second path, over the login shape (`swarm_nodes._discover`). Either way it
+takes the id once that counterpart answers, itself, that it is that node.
 """
 from __future__ import annotations
 
@@ -34,8 +36,7 @@ import uuid
 from collections.abc import Callable
 from typing import Any
 
-HEARTBEAT_S = 30.0        # a pushed heartbeat this often
-SOCK_READ_S = 60.0        # an exchange stream silent this long is dead (the hosted exchange pings every 15 s)
+SOCK_READ_S = 60.0       # an exchange stream silent this long is dead (the hosted exchange pings every 15 s)
 GRACE_S = 120.0           # between the TERM of a wind-down and the kill
 TAIL_CHARS = 8000         # a command's output is returned cut to its last this many characters
 WORK_MARKER = "HPCB_SWARM_WORK"   # every command runs with it: "<counterpart id>/<session>"
@@ -54,67 +55,60 @@ class _Command:
     def __init__(self, ticket: str, session: str, request: str | None, proc: subprocess.Popen[bytes], out: str):
         self.ticket, self.session, self.request, self.proc, self.out = ticket, session, request, proc, out
         self.killed = False
-        self.reported = False
-        self.gone = False      # its process group was seen gone: never probed or signalled again (a pid is reused)
+        self.gone = False     # its process group was seen gone: never probed or signalled again (a pid is reused)
 
 
 class Node:
     """One node's counterpart. `act(action, args)` is every call the exchange delivers (JSON in, JSON out);
-    `tick()` is its own timer (heartbeats, command exits, the deadline, the dead-man switch); events go to `push`."""
+    `tick()` is its own timer (the deadline, the dead-man switch)."""
 
     def __init__(self, *, swarm_id: str, job_id: str, node: int, dir: str, dead_man_s: float,  # noqa: A002
-                 deadline: float, mailbox: str, native: str, scheduler: str = "pbs", lead: bool = False,
-                 host: str = "", proxy: str | None = None, clock: Callable[[], float] = time.time,
-                 push: Callable[[dict[str, Any]], Any] | None = None, grace_s: float = GRACE_S,
-                 heartbeat_s: float = HEARTBEAT_S) -> None:
+                 deadline: float, native: str, scheduler: str = "pbs", lead: bool = False, host: str = "",
+                 proxy: str | None = None, clock: Callable[[], float] = time.time, grace_s: float = GRACE_S,
+                 mailbox: str | None = None) -> None:
         self.id = str(uuid.uuid4())
+        self.mailbox = mailbox   # the swarm's own, on the exchange: its one "started" message goes there (`started`)
         self.swarm_id, self.job_id, self.node, self.dir = swarm_id, job_id, int(node), dir
-        self.dead_man_s, self.deadline, self.mailbox = float(dead_man_s), float(deadline), mailbox
+        self.dead_man_s, self.deadline = float(dead_man_s), float(deadline)
         self.native, self.scheduler, self.lead, self.host = native, scheduler, bool(lead), host
         self.proxy = proxy   # for the counterpart's own traffic to the exchange only
         self.own_env_keys: set[str] = set()   # variables main() set for its own client: never a command's
-        self.clock, self._push = clock, push
-        self.grace_s, self.heartbeat_s = float(grace_s), float(heartbeat_s)
-        now = clock()
-        self.last_heard = now
-        self.last_beat = now
-        self.seq = 0
+        self.clock = clock
+        self.grace_s = float(grace_s)
+        self.last_heard = clock()
+        self.began = self.last_heard   # when it came up, seconds into its job: the start hpc-bridge bills from until
+        #                                it reads the scheduler's own (`started`)
         self.stopped = False
         self.winding: tuple[str, float] | None = None   # (why, when the TERM went out)
-        self.started_late = now >= self.deadline
+        self.started_late = self.last_heard >= self.deadline   # it came up past the swarm's deadline
         self.commands: dict[str, _Command] = {}
         self.requests: dict[str, str] = {}
         self.n = 0
         self._lock = threading.RLock()   # calls run in threads (serve), the timer too: one at a time on the state
 
-    # ---- events -----------------------------------------------------------------------------------------------
-    def _event(self, kind: str, **kw: Any) -> None:
-        self.seq += 1
-        ev = {"kind": kind, "swarm": self.swarm_id, "job": self.job_id, "node": self.node, "host": self.host,
-              "counterpart": self.id, "seq": self.seq, "t": self.clock(), **kw}
-        if self._push is not None:
-            try:
-                self._push(ev)
-            except Exception:  # noqa: BLE001 - a lost event is the collector's silence, never the node's failure
-                pass
-
+    # ---- its start ------------------------------------------------------------------------------------------------
     def announce(self) -> None:
+        """Up: its id written where hpc-bridge reads it (`_record`); one started past the deadline stops at once."""
         self._record()
-        self._event("started", lead=self.lead, native=self.native, mailbox=self.mailbox)
         if self.started_late:
             with self._lock:
-                self._stop("deadline")
+                self._stop()
+
+    def started(self) -> dict[str, Any]:
+        """Its one message to the swarm's mailbox: who it is, so hpc-bridge renews its lease with no login shape. In
+        the shape of an earlier build's `started` event, so an earlier server's collector reads it too."""
+        return {"kind": "started", "swarm": self.swarm_id, "job": self.job_id, "node": self.node, "host": self.host,
+                "counterpart": self.id, "lead": self.lead, "seq": 1, "began": self.began}
 
     def _record(self) -> None:
-        """This counterpart's id in the job's directory (counterparts/node<i>.json), for an owner that missed the
-        `started` event."""
+        """This counterpart's id in the job's directory (counterparts/node<i>.json): how hpc-bridge learns it."""
         try:
             d = os.path.join(self.dir, "counterparts")
             os.makedirs(d, exist_ok=True)
             path = os.path.join(d, f"node{self.node}.json")
             with open(path + ".new", "w") as fh:
                 fh.write(json.dumps({"node": self.node, "host": self.host, "counterpart": self.id,
-                                     "lead": self.lead}) + "\n")
+                                     "lead": self.lead, "began": self.began}) + "\n")
             os.replace(path + ".new", path)
         except OSError:
             pass
@@ -148,6 +142,9 @@ class Node:
     def _run(self, session: str, command: str, request: str | None) -> dict[str, Any]:
         if request and request in self.requests:
             return {"ticket": self.requests[request]}
+        busy = next((c.ticket for c in self.commands.values() if c.session == session and c.proc.poll() is None), None)
+        if busy is not None:   # one command at a time in a session: two would race on its cwd and env files
+            return {"refused": "busy", "ticket": busy}
         sd = self._session_dir(session)
         self.n += 1
         ticket = str(self.n)
@@ -202,8 +199,9 @@ class Node:
             rc = c.proc.poll()
             tail, cut = self._tail(c)
             state = "running" if rc is None else ("killed" if c.killed else "exited")
+            running = self.running()   # the node's own count (every session's): never this one command's end
         return {"ticket": c.ticket, "session": c.session, "request": c.request, "state": state, "rc": rc,
-                "tail": tail, "truncated": cut}
+                "tail": tail, "truncated": cut, "running": running}
 
     # ---- the node's work: its commands' process groups, and what they detached (Linux: by the marker) ------------
     def _groups(self, session: str | None = None) -> list[_Command]:
@@ -281,8 +279,6 @@ class Node:
                     os.remove(os.path.join(self.dir, f"node{self.node}", s, name))
                 except OSError:
                     pass
-        if session is None:
-            self._event("node_free")
         return {"reset": sorted(sessions), "killed": killed}
 
     def running(self) -> int:
@@ -292,19 +288,16 @@ class Node:
     def _wind_down(self, why: str, now: float) -> None:
         if self.winding is None:
             self.winding = (why, now)
-            if why == "dead_man":
-                self._event("lease_stale", heard_s=round(now - self.last_heard, 1))
             self._signal(signal.SIGTERM)
         elif now - self.winding[1] >= self.grace_s:
-            self._stop(why)
+            self._stop()
 
-    def _stop(self, why: str) -> None:
+    def _stop(self) -> None:
+        """Its commands killed, and it stops (`main()` exits; the lead's exit ends the job)."""
         if self.stopped:
             return
         self._reset(None)
         self.stopped = True
-        if self.lead:
-            self._event("ending", reason=why)
 
     def tick(self, now: float | None = None) -> None:
         with self._lock:
@@ -315,22 +308,14 @@ class Node:
             return
         t = self.clock() if now is None else now
         if self.started_late:
-            self._stop("deadline")
+            self._stop()
             return
-        for c in self.commands.values():
-            if not c.reported and c.proc.poll() is not None:
-                c.reported = True
-                self._event("command_exit", session=c.session, ticket=c.ticket, request=c.request,
-                            rc=c.proc.returncode)
         if self.winding is not None:
             self._wind_down(self.winding[0], t)
         elif t >= self.deadline:
             self._wind_down("deadline", t)
         elif t - self.last_heard >= self.dead_man_s:
             self._wind_down("dead_man", t)
-        if not self.stopped and t - self.last_beat >= self.heartbeat_s:
-            self.last_beat = t
-            self._event("heartbeat", running=self.running())
 
     # ---- the actions --------------------------------------------------------------------------------------------
     def status(self) -> dict[str, Any]:
@@ -393,7 +378,7 @@ class Node:
         if action == "end":
             if not self.lead:
                 return {"refused": "only the lead counterpart (node 0) ends the job"}
-            self._stop("end()")
+            self._stop()
             return {"ending": True, "job": self.native}
         return {"refused": f"no action {action!r}"}
 
@@ -404,7 +389,7 @@ def _q(s: str) -> str:
 
 async def serve(node: Node, action: Any, args: Any) -> dict[str, Any]:
     """One call the exchange delivered, run in a thread off the event loop: a poll that waits 20 s never holds up a
-    renewal, a heartbeat or an event (the node's state is under its lock)."""
+    renewal or the timer (the node's state is under its lock)."""
     return await asyncio.to_thread(node.act, action, args)
 
 
@@ -452,14 +437,14 @@ def parse_args(argv: list[str]) -> dict[str, Any]:
     p.add_argument("--dir", required=True)
     p.add_argument("--dead-man-s", type=float, required=True)
     p.add_argument("--deadline", type=float, required=True)
-    p.add_argument("--mailbox", required=True)
+    p.add_argument("--mailbox")   # the swarm's own; every build's job.sh passes it (an earlier counterpart requires it)
     p.add_argument("--native", required=True)
     p.add_argument("--scheduler", default="pbs")
     p.add_argument("--lead", action="store_true")
     a = p.parse_args(argv)
     return {"swarm_id": a.swarm, "job_id": a.job, "node": a.node, "dir": a.dir, "dead_man_s": a.dead_man_s,
-            "deadline": a.deadline, "mailbox": a.mailbox, "native": a.native, "scheduler": a.scheduler,
-            "lead": a.lead}
+            "deadline": a.deadline, "native": a.native, "scheduler": a.scheduler, "lead": a.lead,
+            "mailbox": a.mailbox}
 
 
 # ---- the exchange's listen stream, guarded against a cut or a stall (both ends: here and hpc_bridge.exchange) -------
@@ -536,8 +521,8 @@ def main(argv: list[str] | None = None) -> int:   # pragma: no cover - runs on t
 
     from academy.agent import Agent, action, loop
     from academy.exchange.cloud.client import HttpExchangeFactory
-    from academy.handle import Handle
     from academy.identifier import AgentId
+    from academy.message import ActionRequest, Message
     from academy.runtime import Runtime, RuntimeConfig
     from academy.serialize import SerializationStrategy
 
@@ -555,22 +540,10 @@ def main(argv: list[str] | None = None) -> int:   # pragma: no cover - runs on t
             added.add(k)
     JSON = SerializationStrategy.JSON
     factory = HttpExchangeFactory(cfg["exchange"], additional_headers=headers, client_timeout=client_timeout())
-    outbox: list[dict[str, Any]] = []
-    node = Node(**kw, host=socket.gethostname(), proxy=cfg.get("proxy"), push=outbox.append,
-                heartbeat_s=float(cfg.get("heartbeat_s") or HEARTBEAT_S))
+    node = Node(**kw, host=socket.gethostname(), proxy=cfg.get("proxy"))
     node.own_env_keys = added
 
     class Counterpart(Agent):
-        def __init__(self) -> None:
-            super().__init__()
-            self._box: Any = None
-
-        def _collector(self) -> Any:
-            if self._box is None:
-                box: Any = AgentId(uid=uuid.UUID(node.mailbox), name=None, role="agent")
-                self._box = Handle(box, exchange=self.agent_exchange_client, request_serializer=JSON)
-            return self._box
-
         @action
         async def call(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
             return await serve(node, name, args)
@@ -579,14 +552,17 @@ def main(argv: list[str] | None = None) -> int:   # pragma: no cover - runs on t
         async def clock(self, shutdown: asyncio.Event) -> None:
             node.id = str(self.agent_id.uid)
             node.announce()
+            if node.mailbox:   # ONE message, sent and not waited on; the job's directory is the second path
+                try:
+                    box: Any = AgentId(uid=uuid.UUID(node.mailbox), name=None, role="agent")
+                    hello = ActionRequest(action="event", pargs=(node.started(),), serialization=JSON,
+                                          kind="action-request")
+                    sent = self.agent_exchange_client.send(Message.create(self.agent_id, box, hello))
+                    await asyncio.wait_for(sent, 10)
+                except Exception:  # noqa: BLE001 - not heard this way: hpc-bridge reads counterparts/node<i>.json
+                    pass
             while not shutdown.is_set() and not node.stopped:
                 await asyncio.to_thread(node.tick)
-                while outbox:
-                    ev = outbox.pop(0)
-                    try:
-                        await asyncio.wait_for(self._collector().action("event", ev), 10)
-                    except Exception:  # noqa: BLE001 - a lost event is silence; the ledger stays the record
-                        pass
                 try:
                     await asyncio.wait_for(shutdown.wait(), 1.0)
                 except asyncio.TimeoutError:  # noqa: UP041 - the node's Python may be 3.10

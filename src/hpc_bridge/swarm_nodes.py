@@ -15,14 +15,14 @@ more.
 The pieces: the counterpart laid down over the login shape (`lay_down`); the frozen job script (`job_script`, with
 `launch_line` the one pluggable line that starts a counterpart on another node); the submit, claimed in one
 transaction (`ensure_job`); assignment and handles (`assign`, `node_shell`, `poll`, `release`); the owner's `tick`
-(events, renewals, the account, takeover, the deadline, the coordinator-gone rule), on any facility;
+(renewals — their answers are all it hears of the counterparts —, the account, takeover, the deadline, the
+coordinator-gone rule), on any facility;
 `reconcile`; `end_job`, `cancel_swarm`, the stop's question (`live`). The exchange is hpc_bridge.exchange's.
 """
 from __future__ import annotations
 
 import asyncio
 import base64
-import calendar
 import hashlib
 import inspect
 import json
@@ -34,10 +34,10 @@ import time
 from pathlib import Path
 from typing import Any, Literal, NamedTuple
 
-from . import batch, jobs, meter, session_shell
+from . import batch, jobs, meter, scheduler_ops, session_shell
 from .agents import Agent
 from .context import AppCtx
-from .exchange import ExchangeUnavailable, exchange_of
+from .exchange import exchange_of, exchange_scope
 from .ledger import SWARM_MAX_HOURS, EnvelopeCeiling, EnvelopeError, Ledger
 from .models import (
     BatchStatus,
@@ -62,14 +62,12 @@ LOGIN_WAIT_S = 120.0              # a login-shape command on another facility's 
 GONE_WAIT_S = 60.0                # a teardown that cancels a swarm reads its job this long for it to be gone…
 GONE_POLL_S = 2.0                 # …this often
 NODE_WAIT_S = 20.0                # a node command's sync-wait, well below a harness's 180 s per call
-SILENT_S = 90.0                   # 3 missed heartbeats: a counterpart silent this long is `lost` (never `down`)
+SILENT_S = 3 * RENEW_S            # 3 missed renewals: a counterpart silent this long is `lost` (never `down`)
 STALE_S = 3 * RENEW_S             # an owner whose heartbeat is this old, and whose process is gone, is taken over
-DEAD_MAN_MIN, DEAD_MAN_MAX = 15, 24 * 60   # D19: the dead-man time, in minutes
 COUNTERPART_DIR = ".hpc-bridge/counterpart"   # in the facility home
 ACADEMY = "academy-py==1.0.0"
 HANDLE = re.compile(r"^hnd-[0-9a-f]{12}$")
 TASK = re.compile(r"^(hnd-[0-9a-f]{12})\.(\d+)$")
-_SUBMIT = re.compile(r"(^|[;&|()`\s])(qsub|sbatch)\b")
 
 # Where a closing swarm's stop is (the ledger's `stop`; "none" while it is open). `run_stops` takes it a step a look:
 #   drain_due  a drain is owed (D15), counted from `stop_at`: TERM every command once — or, nothing running, qdel_due
@@ -230,26 +228,22 @@ def _elsewhere(app: AppCtx, eid: str) -> Any:
     return run
 
 
-async def _token_for(led: Ledger, ex: Any, sid: str, deadline_at: float
-                     ) -> tuple[str | None, str | None, str | None]:
-    """(the exchange token for the counterparts, None, None), or (None, why, reason). The swarm's own first — the one
-    the user's confirmation sign-in gave (48 h from it), which hpc-bridge's own client adopts too — else the fallback,
-    hpc-bridge's login consented to the exchange by hand (the exchange's `token()`, minted now). Refused when there is
-    none (`no_exchange`), or when it would expire before the swarm's deadline (`submit_failed`): the nodes would lose
-    the exchange mid-swarm, so nothing is submitted."""
+def _token_for(led: Ledger, ex: Any, sid: str, deadline_at: float) -> tuple[str | None, str | None, str | None]:
+    """(the exchange token for the counterparts, None, None), or (None, why, reason). The swarm's own: the one the
+    user's confirmation sign-in gave (48 h from it), which hpc-bridge's own client adopts too. An exchange of the
+    user's own with no auth (no scope set: `exchange_scope()` None) needs none: (None, None, None). Refused when there
+    is none (`no_exchange`), or when it would expire before the swarm's deadline (`submit_failed`): the nodes would
+    lose the exchange mid-swarm, so nothing is submitted."""
     got = led.swarm_exchange_token(sid)
-    if got is not None:
-        tok, exp = got
-        if (adopt := getattr(ex, "adopt_token", None)) is not None:
-            adopt(tok, exp)
-    else:
-        tok = await _maybe(ex.token())
-        expiry = getattr(ex, "token_expiry", None)
-        exp = await _maybe(expiry()) if callable(expiry) else None
-    if not tok:
+    if got is None and exchange_scope() is None:
+        return None, None, None
+    if got is None or not got[0]:
         return None, ("there is no token for the exchange the swarm's nodes are reached through: the user's "
                       "`hpc-bridge confirm` sign-in gives it (if the exchange's scope was consented there); ask for "
                       "the swarm again"), "no_exchange"
+    tok, exp = got
+    if (adopt := getattr(ex, "adopt_token", None)) is not None:
+        adopt(tok, exp)
     if exp is not None and float(exp) < deadline_at:
         return None, (f"the exchange token expires at {_when(float(exp))}, before the swarm's deadline "
                       f"{_when(deadline_at)}: its nodes would lose the exchange. Ask for the swarm again (a fresh "
@@ -288,7 +282,7 @@ async def lay_down(app: AppCtx, ex: Any, tok: str | None, sid: str) -> tuple[str
     (the venv build): never retried."""
     from . import server, warmth
 
-    cfg: dict[str, Any] = {"exchange": ex.url, "heartbeat_s": 30}
+    cfg: dict[str, Any] = {"exchange": ex.url}
     # the facility's `node_proxy` (its details or catalog entry: the one way in) is the counterpart's alone
     if (proxy := getattr(getattr(app.facility, "profile", None), "node_proxy", None)):
         cfg["proxy"] = str(proxy)
@@ -394,14 +388,20 @@ def job_script(app: AppCtx, row: dict[str, Any], *, job_id: str, envelope_id: st
 
 # ---- the scheduler's word --------------------------------------------------------------------------------------------
 
-def _listing_cmd(sched: str, natives: list[str]) -> str:
+def _listing_cmd(sched: str, natives: list[str], since: float | None = None) -> str:
     """The jobs' listing, run under TZ=UTC0 (the repo's idiom, as for sacct and scontrol): the scheduler prints its
-    times in UTC, read as UTC (`_utc`) — never in the login node's zone (Aurora's), nor the laptop's."""
+    times in UTC, read as UTC (`meter.utc_epoch`) — never in the login node's zone (Aurora's), nor the laptop's. The
+    same text is Jobs mode's meter reading (`_meter`): PBS's qstat as its markers say it; on Slurm, with `since`, the
+    meter's own sacct and squeue after the listing."""
     ids = " ".join(shlex.quote(n) for n in natives)
     if sched == "pbs":
-        return f'echo HPCB_QSTAT_BEGIN; env TZ=UTC0 qstat -x -f -F json {ids} 2>/dev/null; echo "HPCB_QSTAT_END $?"'
-    return (f'echo HPCB_QSTAT_BEGIN; env TZ=UTC0 squeue -h -o "%i|%T|%S" -j {",".join(natives)} 2>/dev/null; '
-            'echo "HPCB_QSTAT_END $?"')
+        return (f'echo HPCB_QSTAT_BEGIN; env TZ=UTC0 qstat -x -f -F json {ids} 2>/dev/null; __rc=$?; '
+                'echo "HPCB_QSTAT_END $__rc"; echo "HPCB_QSTAT_RC=$__rc"')
+    listing = (f'echo HPCB_QSTAT_BEGIN; env TZ=UTC0 squeue -h -o "%i|%T|%S" -j {",".join(natives)} 2>/dev/null; '
+               'echo "HPCB_QSTAT_END $?"')
+    if since is None:
+        return listing
+    return f"{listing}; {meter.slurm_cmd(time.strftime('%Y-%m-%dT%H:%M:%S', time.gmtime(since)))}"
 
 
 class Listed(NamedTuple):
@@ -418,15 +418,6 @@ class Listed(NamedTuple):
     end: float | None = None
 
 
-def _utc(text: str, fmt: str) -> float | None:
-    """A time the scheduler printed under TZ=UTC0, as an epoch. (Read in the laptop's zone, live on Aurora on
-    2026-12-03, a job's start lay 6 h after its end, and its bill read 0.)"""
-    try:
-        return float(calendar.timegm(time.strptime(text, fmt)))
-    except ValueError:
-        return None
-
-
 def _parse_listing(sched: str, out: str) -> dict[str, Listed] | None:
     """{base id: Listed} of the jobs listed; None when the read failed."""
     m = re.search(r"HPCB_QSTAT_BEGIN\n(.*?)HPCB_QSTAT_END (\d+)", out, re.S)
@@ -440,21 +431,20 @@ def _parse_listing(sched: str, out: str) -> dict[str, Listed] | None:
         except ValueError:
             return None
         for jid, rec in (data.get("Jobs") or {}).items():
-            start = _utc(rec["stime"], "%a %b %d %H:%M:%S %Y") if rec.get("stime") else None
             es = rec.get("Exit_status")
             out_path = rec.get("Output_Path")
             got[jid.split(".")[0]] = Listed(
-                str(rec.get("job_state") or "?"), start, es if isinstance(es, int) else None,
-                meter._pbs_secs((rec.get("resources_used") or {}).get("walltime")),
+                str(rec.get("job_state") or "?"), meter.utc_epoch(rec.get("stime")),
+                es if isinstance(es, int) else None, meter._pbs_secs((rec.get("resources_used") or {}).get("walltime")),
                 str(out_path).split(":", 1)[-1] if out_path else None, listed=True,
-                end=_utc(rec["obittime"], "%a %b %d %H:%M:%S %Y") if rec.get("obittime") else None)
+                end=meter.utc_epoch(rec.get("obittime")))
         return got
     for line in body.splitlines():
         parts = line.strip().split("|")
         if len(parts) >= 2 and parts[0]:
             start = None   # squeue's %S is a pending job's EXPECTED start: a start only once the job has one
             if len(parts) > 2 and parts[1] in _SLURM_STARTED and re.match(r"^\d{4}-\d{2}-\d{2}T", parts[2]):
-                start = _utc(parts[2][:19], "%Y-%m-%dT%H:%M:%S")
+                start = meter.utc_epoch(parts[2][:19], "%Y-%m-%dT%H:%M:%S")
             got[parts[0].split("_")[0]] = Listed(parts[1], start, listed=True)
     return got
 
@@ -462,15 +452,43 @@ def _parse_listing(sched: str, out: str) -> dict[str, Listed] | None:
 _SLURM_STARTED = {"RUNNING", "COMPLETING", "CONFIGURING", "SUSPENDED"}   # squeue states whose %S is a real start
 _GONE = {"F", "COMPLETED", "CANCELLED", "FAILED", "TIMEOUT", "BOOT_FAIL", "NODE_FAIL", "OUT_OF_MEMORY", "DEADLINE",
          "PREEMPTED"}
-_WORD = {"Q": "QUEUED", "R": "RUNNING", "E": "EXITING", "H": "HELD", "F": "FINISHED", "B": "RUNNING"}
+
+
+def _job_row(led: Ledger, row: dict[str, Any]) -> dict[str, Any] | None:
+    """The swarm's job row, once its submit wrote one."""
+    jid = row.get("job_id")
+    return led.job(jid) if jid and jid != "submitting" else None
+
+
+def _since(led: Ledger, row: dict[str, Any]) -> float | None:
+    """Where the meter's Slurm accounting read starts for the swarm's job: shortly before its row was made."""
+    j = _job_row(led, row)
+    return float(j["created_at"]) - 120 if j else None
+
+
+def _meter(led: Ledger, row: dict[str, Any], out: str) -> None:
+    """The swarm's job metered from its listing's text by Jobs mode's own reading (`meter.job_reading`, written as
+    `jobs.record_reading` writes every job row): what it charged to date and can still charge. This look is its one
+    meter — `jobs.tick` leaves the row to it, as this look reads through the swarm's own endpoint whatever is bound. A
+    swarm closed meanwhile (a cancel finished it while a tick read it) keeps what its close recorded."""
+    cur = led.swarm(row["id"])
+    j = _job_row(led, cur) if cur is not None and cur["state"] != "closed" else None
+    if j is None or not j.get("native_id"):
+        return
+    view = meter.parse_pbs(out) if _terms(row).scheduler == "pbs" else meter.parse_slurm(out)
+    jobs.record_reading(led, j, meter.job_reading(j, view), _now())
 
 
 async def _read_job(app: AppCtx, sched: str, native: str, row: dict[str, Any] | None = None) -> Listed | None:
     """The swarm's job as the scheduler lists it: state "GONE" once it has ended (with what its last listing read) or
-    is listed no more; None: not read."""
-    got = _parse_listing(sched, await _login_run(app, _listing_cmd(sched, [native]), row))
+    is listed no more; None: not read. With the swarm's `row`, its bill is read from the same text (`_meter`)."""
+    led = _led(app)
+    out = await _login_run(app, _listing_cmd(sched, [native], _since(led, row) if row else None), row)
+    got = _parse_listing(sched, out)
     if got is None:
         return None
+    if row is not None:
+        _meter(led, row, out)
     st = got.get(native.split(".")[0])
     if st is None or st.state in _GONE:
         return st._replace(state="GONE") if st else Listed("GONE")
@@ -492,11 +510,12 @@ async def lookup(app: AppCtx, sched: str, name: str, row: dict[str, Any] | None 
     return ("found", ids[0]) if ids else ("none", None)
 
 
-async def _user_jobs(app: AppCtx, sched: str) -> list[str]:
-    """The user's jobs listed now (the baseline: what the user runs before the swarm is never the swarm's)."""
+async def _user_jobs(app: AppCtx, sched: str, row: dict[str, Any]) -> list[str]:
+    """The user's jobs listed now on the swarm's endpoint (the baseline: what the user runs before the swarm is never
+    the swarm's)."""
     cmd = ('qselect -u "${USER:-$(id -un)}" 2>/dev/null' if sched == "pbs"
            else 'squeue -h -u "${USER:-$(id -un)}" -o %i 2>/dev/null')
-    out = await _login_run(app, cmd + "; true")
+    out = await _login_run(app, cmd + "; true", row)
     return [ln.strip() for ln in out.splitlines() if re.match(r"^\d+", ln.strip())]
 
 
@@ -606,11 +625,14 @@ async def ensure_job(app: AppCtx, row: dict[str, Any], deadline_at: float) -> Su
     SUBMITTING.add(sid)
     ids = _Ids()
     try:
-        return await _submit(app, led, row, deadline_at, ids)
+        got = await _submit(app, led, row, deadline_at, ids)
     except Exception as exc:  # noqa: BLE001 - whatever failed, the swarm is settled, never left 'submitting'
-        return await _submit_failed(app, led, row, ids, f"{type(exc).__name__}: {exc}"[:300])
+        got = await _submit_failed(app, led, row, ids, f"{type(exc).__name__}: {exc}"[:300])
     finally:
         SUBMITTING.discard(sid)
+    if (left := await end_mailbox(app, sid)) is not None:   # a submit refused after its mailbox was made
+        got.notice = f"{got.notice} {left}".strip()
+    return got
 
 
 SUBMITTING: set[str] = set()   # the swarms whose submit THIS process is making (its tick never settles their claim)
@@ -629,12 +651,8 @@ async def _submit(app: AppCtx, led: Ledger, row: dict[str, Any], deadline_at: fl
     t = _terms(row)
     sched = t.scheduler
     job_id, env_id = ids.job, ids.env
-    try:
-        ex = exchange_of(app)
-    except ExchangeUnavailable as exc:
-        _fail_submit(led, sid, None, None, str(exc))
-        return SubmitResult(None, "no_exchange", f"Nothing was submitted: {exc}. The swarm is closed.")
-    tok, why, reason = await _token_for(led, ex, sid, deadline_at)
+    ex = exchange_of(app)
+    tok, why, reason = _token_for(led, ex, sid, deadline_at)
     if why is not None:
         _fail_submit(led, sid, None, None, why)
         return SubmitResult(None, reason or "submit_failed", f"Nothing was submitted: {why}. The swarm is closed.")
@@ -650,15 +668,16 @@ async def _submit(app: AppCtx, led: Ledger, row: dict[str, Any], deadline_at: fl
         _fail_submit(led, sid, None, None, f"the counterpart could not be laid down on the login node: {why}")
         return SubmitResult(None, "submit_failed", f"Nothing was submitted: the counterpart could not be laid down "
                                                    f"on the login node ({why}). The swarm is closed.")
-    mailbox = str(await _maybe(ex.new_mailbox()))
+    if (moved := _rebound(app, led, row, t, None, None)) is not None:   # the install took minutes: still there?
+        return moved
     spec = jobs.spec_of(app, command="true", session_id="default", account=t.account, partition=t.queue,
                         nodes=t.nodes_per_job, cores=None, memory_gb=None, gpus=None, whole_node=True,
                         walltime=t.walltime, array=None, depends_on=None)
-    baseline = await _user_jobs(app, sched)
-    try:
-        led.add_envelope(env_id, facility=jobs.facility_key(app), account=t.account, unit=t.unit, cap=float(t.cap),
-                         deadline=deadline_at, approved_by=sid, owner=batch.owner_of(app),
-                         endpoint_id=app.state.endpoint_id, ceiling=jobs.ceiling(), ceiling_unit=jobs.ceiling_unit())
+    baseline = await _user_jobs(app, sched, row)
+    try:   # the swarm's own facility and endpoint, never whatever is bound
+        led.add_envelope(env_id, facility=t.facility or row.get("facility"), account=t.account, unit=t.unit,
+                         cap=float(t.cap), deadline=deadline_at, approved_by=sid, owner=batch.owner_of(app),
+                         endpoint_id=row.get("endpoint_id"), ceiling=jobs.ceiling(), ceiling_unit=jobs.ceiling_unit())
     except EnvelopeCeiling as exc:
         _fail_submit(led, sid, None, None, str(exc))
         return SubmitResult(None, "envelope_ceiling", f"Nothing was submitted: {exc}. The swarm is closed.")
@@ -675,6 +694,10 @@ async def _submit(app: AppCtx, led: Ledger, row: dict[str, Any], deadline_at: fl
         _fail_submit(led, sid, None, env_id, str(exc))
         return SubmitResult(None, "submit_failed", f"Nothing was submitted: {exc}. The swarm is closed.")
     ids.reserved = True
+    # the swarm's own mailbox on the exchange (each counterpart's "started" message): made once, on its row at once —
+    # a collect undone mid-way keeps it for the next; it is terminated when the swarm closes (`end_mailbox`)
+    mailbox = (led.swarm(sid) or {}).get("mailbox") or str(await _maybe(ex.new_mailbox()))
+    led.update_swarm(sid, mailbox=mailbox)
     text = job_script(app, row, job_id=job_id, envelope_id=env_id, mailbox=mailbox, deadline_at=deadline_at)
     try:
         path, sha = await jobs.write_job_script(app, job_id, text)
@@ -682,13 +705,15 @@ async def _submit(app: AppCtx, led: Ledger, row: dict[str, Any], deadline_at: fl
         _fail_submit(led, sid, job_id, env_id, str(exc))
         return SubmitResult(None, "submit_failed", f"Nothing was submitted: {exc}. The swarm is closed.")
     led.update_job(job_id, script_path=path, script_hash=sha)
-    led.update_swarm(sid, envelope_id=env_id, mailbox=mailbox)
+    led.update_swarm(sid, envelope_id=env_id)
     now_row = led.swarm(sid) or row
     if now_row["state"] != "open" or now_row.get("job_id") != "submitting":   # closed or cancelled meanwhile: its
         why = now_row.get("close_reason") or "closed before its submit"        # qsub never goes
         _fail_submit(led, sid, job_id, env_id, why)
         return SubmitResult(None, "closed", (f"Swarm {sid} was {now_row['state']} before its job was submitted "
                                              f"({why}): nothing was submitted, nothing bills."))
+    if (moved := _rebound(app, led, row, t, job_id, env_id)) is not None:   # C1 at the moment of the qsub itself
+        return moved
     ids.sent = True                          # from here the job may reach the scheduler, whatever comes back
     out = await _qsub(app, sid, job_id, path, spec)
     task = getattr(out, "globus_task_id", None) or getattr(out, "task_id", None)
@@ -701,6 +726,23 @@ async def _submit(app: AppCtx, led: Ledger, row: dict[str, Any], deadline_at: fl
                                           f"{task}). Nothing is decided until it is done; call open_swarm(swarm_id="
                                           f"\"{sid}\") again shortly"))
     return await _decide(app, led, row, job_id, env_id, jobs._text(out))
+
+
+def _rebound(app: AppCtx, led: Ledger, row: dict[str, Any], t: SwarmTerms, job_id: str | None,
+             env_id: str | None) -> SubmitResult | None:
+    """None while the server is still bound to the swarm's own facility and endpoint. Else nothing is sent: its job
+    row and envelope, if made, are undone, and the claim is released — the swarm stays open, to be collected again
+    where the user confirmed it (`swarm._bound_elsewhere`, C1, checked again here: a rebind can come mid-collect)."""
+    from . import swarm as swarm_mod
+
+    if (why := swarm_mod._bound_elsewhere(app, row, t)) is None:
+        return None
+    if job_id:
+        led.update_job(job_id, state="refused", reason="its swarm's server was bound elsewhere at its submit")
+    if env_id:
+        led.update_envelope(env_id, state="closed", closed_at=_now(), close_reason="nothing was submitted")
+    led.update_swarm(row["id"], job_id=None)
+    return SubmitResult(None, "other_facility", why)
 
 
 async def _qsub(app: AppCtx, sid: str, job_id: str, path: str, spec: Any) -> Any:
@@ -815,10 +857,10 @@ async def settle_claim(app: AppCtx, row: dict[str, Any]) -> None:
 
 # ---- ending ----------------------------------------------------------------------------------------------------------
 
-def _end_cmd(sched: str, native: str, *, qdel: bool) -> str:
+def _end_cmd(sched: str, native: str, *, qdel: bool, since: float | None = None) -> str:
     q = shlex.quote(native)
     kill = (f"qdel {q} 2>&1; " if sched == "pbs" else f"scancel {q} 2>&1; ") if qdel else ""
-    return kill + _listing_cmd(sched, [native])
+    return kill + _listing_cmd(sched, [native], since)
 
 
 def begin_end(led: Ledger, sid: str, why: str) -> tuple[str | None, str | None, bool]:
@@ -840,7 +882,7 @@ def begin_end(led: Ledger, sid: str, why: str) -> tuple[str | None, str | None, 
     send = row.get("stop") != "qdel_sent"
     if send and row.get("stop") != "qdel_due":      # an end now (abort, close, a stop) overtakes a drain
         led.update_swarm(sid, stop="qdel_due")
-    return _end_cmd(_terms(row).scheduler, str(native), qdel=send), str(native), send
+    return _end_cmd(_terms(row).scheduler, str(native), qdel=send, since=_since(led, row)), str(native), send
 
 
 def after_end(led: Ledger, sid: str, out: str, *, sent: bool) -> bool | None:
@@ -856,14 +898,13 @@ def after_end(led: Ledger, sid: str, out: str, *, sent: bool) -> bool | None:
         return None
     if sent:
         led.update_swarm(sid, stop="qdel_sent", stop_step_at=_now())
-    jid = row.get("job_id")
-    j = led.job(jid) if jid and jid != "submitting" else None
+    _meter(led, row, out)
+    j = _job_row(led, row)
     native = str((j or {}).get("native_id") or "")
     if not native:
         return False
     st = got.get(native.split(".")[0])
     if st is not None and st[0] not in _GONE:
-        led.update_job(str(jid), sched_state=_WORD.get(st[0], st[0]))
         return False
     _finished(led, row, j, st)
     return True
@@ -898,13 +939,11 @@ def _finished(led: Ledger, row: dict[str, Any], j: dict[str, Any] | None, seen: 
     """The swarm's job has ended (or is listed no more): it, its envelope and the swarm closed — once: a swarm already
     closed (a cancel finished it while a tick read it) is left as it is, never rewritten from a stale row.
 
-    Its bill is recorded then, in the terms' unit at its rate, never below its queue's minimum charge
-    (`meter.billed_s`, Jobs mode's rule), for the time it ran: PBS keeps an ended job (`qstat -x`), so the larger of
-    the walltime PBS counted and its stime→obittime (0 only for a job that never started; meter_source "qstat", with its
-    exit status); a job no listing showed ended (Slurm's squeue drops it, PBS's history may) from its start to when it
-    was seen gone, never past its start + walltime (meter_source "times"). An end read late is billed to the job's end,
-    never to the read. Its start is taken from the reading too if no look saw it running. A job that ended while its
-    swarm was open ended on its own (`_ended_on_its_own`)."""
+    Its bill is the meter's, from the same listing (`_meter`: Jobs mode's reading — PBS's stime→obittime, never below
+    the queue's minimum charge); an end no listing showed keeps its last reading, and the rest of its worst case stays
+    held (status says "not known yet"). Recorded here: when it ended (PBS's obittime; else when it was seen gone, never
+    past its start + walltime: it is never requeued), its state and exit status — CANCELLED when our stop ended it —,
+    its start if no look saw it running, and why it ended (`_ended_on_its_own`)."""
     from .config import _parse_hhmmss
 
     sid = row["id"]
@@ -919,16 +958,11 @@ def _finished(led: Ledger, row: dict[str, Any], j: dict[str, Any] | None, seen: 
         end = seen.end
     else:   # seen gone now; it cannot have run past its walltime
         end = min(_now(), float(start) + limit) if start and limit else _now()
-    if start is not None and float(start) > end:   # a start read wrong (after its end): not known, never billed as 0
+    if start is not None and float(start) > end:   # a start read wrong (after its end): not known
         start = None
     if j is not None:
         upd: dict[str, Any] = {"state": "cancelled" if row["state"] == "closing" else "done", "ended_at": end,
                                "sched_state": "FINISHED"}
-        ran = max((seen.used_s or 0.0) if seen is not None else 0.0, end - float(start) if start else 0.0)
-        if read or start:
-            billed = meter.billed_s(ran, j.get("min_charge_h")) if ran > 0 or start else 0.0
-            upd.update(charged=round(float(j.get("rate") or 0.0) * billed / 3600.0, 6), committed=0.0,
-                       meter_source="qstat" if read else "times")
         if read and seen is not None:
             upd["exit_code"] = seen.exit
             if seen.exit is not None:   # its state by its exit status, as jobs mode reads PBS (an exit code shows)…
@@ -1059,9 +1093,6 @@ async def assign(app: AppCtx, agent: Agent, swarm_id: str, worker: str) -> NodeR
                                              "it) gives its nodes out. Ask the coordinator.", swarm_id)
     touch(app, agent, row)
     t = _terms(row)
-    if t.job_per_agent:
-        return _node_refusal("separate_mode", "Separate mode (job_per_agent=True) isn't built yet: use a shared swarm "
-                                              "(one job the agents share).", swarm_id)
     if row["state"] != "open":
         return _node_refusal("closed", f"Swarm {swarm_id} is {row['state']}: it gives out no node. Ask for a new one "
                                        "with open_swarm.", swarm_id)
@@ -1188,6 +1219,17 @@ def _no_answer(led: Ledger, row: dict[str, Any], node: dict[str, Any], handle: s
                         notice=f"{said}{known}{then} status(\"{sid}\") shows the swarm.")
 
 
+def _node_submit(command: str) -> str | None:
+    """The scheduler submit (qsub, sbatch, salloc: by any path) a node's command runs, or None. Read only in command
+    position, by run_shell's own lexer: past keywords, VAR=value and wrappers (`nohup`, `env`, `xargs`, …), inside
+    command substitutions, `bash -c`, `eval`, `find -exec` and the bodies of the functions the command defines; never
+    a name in an argument, a quoted string or a comment (`grep qsub log` runs). An `srun` step in the swarm's own job
+    runs. A command named by a variable or a substitution (`$X a.sh`, `$(which qsub) a.sh`) is known only when it
+    runs, so it is not seen here; nor is a submit inside a script the command runs."""
+    sub = scheduler_ops._submission(command, inside_job=True, bodies=True)
+    return sub.command if sub is not None else None
+
+
 async def node_shell(app: AppCtx, agent: Agent, handle: str, command: str, session_id: str, shape: str,
                      confirm_spend: bool) -> ShellOutcome:
     """run_shell(node=…): the command on the node, through its counterpart (never a Compute task)."""
@@ -1206,9 +1248,10 @@ async def node_shell(app: AppCtx, agent: Agent, handle: str, command: str, sessi
         return checked
     _h, row, node = checked
     led = _led(app)
-    if _SUBMIT.search(command or ""):
-        return _shell_refusal("node_submit", "Refused, nothing was sent: a scheduler submit (qsub/sbatch) from a "
-                                             "swarm's node would bill outside the swarm's budget. Ask the coordinator.")
+    if (sub := _node_submit(command or "")) is not None:
+        return _shell_refusal("node_submit", f"Refused, nothing was sent: the command runs `{sub}`, and a job "
+                                             "submitted from a swarm's node is billed outside the swarm's budget. Ask "
+                                             "the coordinator.")
     if node.get("state") in (None, "starting") or not node.get("counterpart"):
         return _cold(row, led)
     session = session_id or "default"
@@ -1223,6 +1266,12 @@ async def node_shell(app: AppCtx, agent: Agent, handle: str, command: str, sessi
     try:
         got = await ex.call(cp, "run", {"session": session, "command": command, "request": request},
                             timeout=bound)
+        if got.get("refused") == "busy":   # as a block's session refuses it (#18): nothing ran, nothing is pending
+            led.update_request(request, returned=1)
+            return _shell_refusal("busy_session", (
+                f"Nothing was run: session {session!r} on this node still runs a command (poll_task(\"{handle}."
+                f"{got.get('ticket')}\")). Poll it, or run in another session_id: two commands can't share one "
+                "session's cwd/env at once."))
         if "ticket" not in got:
             return _shell_refusal("swarm_closed" if "stopping" in str(got) else "invalid",
                                   f"The node refused the command: {got.get('refused')}")
@@ -1241,10 +1290,18 @@ async def node_shell(app: AppCtx, agent: Agent, handle: str, command: str, sessi
                       + (f" {out.notice}" if out.notice else ""))
     if out.phase == "complete":
         led.update_request(request, returned=1)
-        led.update_swarm_node(row["id"], int(node["idx"]), running=0)
-    else:
-        led.update_swarm_node(row["id"], int(node["idx"]), running=1)
+    _note_running(led, row, node, polled, out)
     return out
+
+
+def _note_running(led: Ledger, row: dict[str, Any], node: dict[str, Any], got: dict[str, Any],
+                  out: ShellOutcome) -> None:
+    """The node's `running`: its counterpart's own count, every session's (one command ending never clears it while
+    another runs: a drain reads it). A counterpart that sends no count (an earlier build's): at least 1 while this
+    command runs; else the next renewal's count stands."""
+    n = got.get("running", 1 if out.phase == "running" else None)
+    if isinstance(n, int):
+        led.update_swarm_node(row["id"], int(node["idx"]), running=n)
 
 
 async def poll(app: AppCtx, agent: Agent, task_id: str, wait: float) -> ShellOutcome:
@@ -1272,10 +1329,9 @@ async def poll(app: AppCtx, agent: Agent, task_id: str, wait: float) -> ShellOut
         return _shell_refusal("unknown_node", f"The node does not know task {task_id}: {got['refused']}")
     accrue(led, row["id"], _now())
     out = _outcome(got, handle)
-    if out.phase == "complete":
-        if (req := led.request_by_ticket(handle, ticket)) is not None:
-            led.update_request(req["request"], returned=1)
-        led.update_swarm_node(row["id"], int(node["idx"]), running=0)
+    if out.phase == "complete" and (req := led.request_by_ticket(handle, ticket)) is not None:
+        led.update_request(req["request"], returned=1)
+    _note_running(led, row, node, got, out)
     return out
 
 
@@ -1397,7 +1453,6 @@ async def _read_gone(app: AppCtx, row: dict[str, Any]) -> bool:
     if got[0] == "GONE":
         _finished(led, row, j, got)
         return True
-    led.update_job(j["id"], sched_state=_WORD.get(got[0], got[0]))
     return False
 
 
@@ -1510,36 +1565,47 @@ async def status(app: AppCtx, agent: Agent, swarm_id: str) -> BatchStatus:
                        envelope=jobs.envelope_info(app, env) if env else None, notice=(
                            f"Swarm {swarm_id}: {row['state']}; {len(nodes)} node(s) shown, "
                            + (f"{billed:.3g} node-hours billed since its job started." if billed is not None else
-                              "node-hours billed: not known yet (no start time was read for its job).")
+                              f"node-hours billed: not known yet ({_unknown_why(job)}).")
                            + (f" Closed: {row.get('close_reason')}." if row["state"] == "closed" else "")
+                           + (f" Its mailbox on the exchange ({row['mailbox']}) is not removed yet: it holds nothing "
+                              "that bills." if row["state"] == "closed" and row.get("mailbox") else "")
                            + _unheard_words(row, led.swarm_nodes(swarm_id), t) if coord else
                            f"Swarm {swarm_id}: your node(s) only."))
 
 
 def _billed_node_hours(row: dict[str, Any], job: dict[str, Any] | None, nodes: int) -> float | None:
-    """What the swarm's job has billed, in node-hours: its bill once it ended (`_finished`: its charge at its rate, per
-    node — read from PBS, or from its times); else its nodes × the time from the scheduler's start to now, never past
-    its walltime (a job cannot run longer) nor below its queue's minimum charge (`meter.billed_s`); 0 while it has not
-    started. None when it ended with no start read, or with a start after its end: "not known yet", never 0 for a
-    job that may have run."""
+    """What the swarm's job has billed, in node-hours, never below what it has run. Ended: its meter's reading (its
+    charge at its rate, per node). Live: the larger of the meter's last reading (`_meter`, each of the loop's looks: a
+    look behind, and PBS's own count lags) and its nodes × the time since its start — to its walltime (it is never
+    requeued), at least the queue's minimum (`meter.billed_s`). 0 while nothing of it can have run. None ("not known
+    yet", never 0) when it may have run and nothing says how long (`_unknown_why`)."""
     from .config import _parse_hhmmss
 
-    if job and job.get("meter_source") in ("qstat", "times") and float(job.get("rate") or 0.0) > 0:
-        return nodes * float(job.get("charged") or 0.0) / float(job["rate"])
-    end = float(job["ended_at"]) if job and job.get("ended_at") else _now()   # billed until its job ended
-    started = row.get("started_at")
-    if not started:
-        return None if job and job.get("ended_at") else 0.0
-    if end < float(started):
-        return None
-    ran = end - float(started)
-    if limit := _parse_hhmmss(_terms(row).walltime):
-        ran = min(ran, limit)
-    return nodes * meter.billed_s(ran, (job or {}).get("min_charge_h")) / 3600.0
+    if job is None:
+        return 0.0
+    rate = float(job.get("rate") or 0.0)
+    reading = (nodes * float(job.get("charged") or 0.0) / rate
+               if (job.get("meter_source") or "none") in ("qstat", "sacct") and rate > 0 else None)
+    if job.get("ended_at"):   # its end read (nothing more committed), or not known
+        return reading if reading is not None and float(job.get("committed") or 0.0) <= 1e-9 else None
+    start, now = row.get("started_at"), _now()
+    if start is not None and now >= float(start):
+        ran = now - float(start)
+        if limit := _parse_hhmmss(_terms(row).walltime):
+            ran = min(ran, float(limit))
+        return max(nodes * meter.billed_s(ran, job.get("min_charge_h")) / 3600.0, reading or 0.0)
+    return reading if reading is not None else (None if start is not None else 0.0)
+
+
+def _unknown_why(job: dict[str, Any] | None) -> str:
+    """What a bill that is not known yet is missing."""
+    if job is not None and job.get("ended_at"):
+        return "its end was not read; the rest of its worst case stays held in its envelope"
+    return "the scheduler has not been read since its job may have started, and no start time was read"
 
 
 def _unheard(row: dict[str, Any], nodes: list[dict[str, Any]], now: float) -> bool:
-    """No counterpart of the swarm has been heard (an event, an answer) for its dead-man time: hpc-bridge cannot hear
+    """No counterpart of the swarm has been heard (an answer) for its dead-man time: hpc-bridge cannot hear
     its job (its own listener dead), or none of its counterparts lives. Renewing then would only keep alive a job it
     cannot hear — a renewal is a send, and reaches them all the same — so it stops (`_renew`), and they end the job
     themselves within their dead-man time."""
@@ -1557,50 +1623,31 @@ def _unheard_words(row: dict[str, Any], nodes: list[dict[str, Any]], t: SwarmTer
 
 # ---- the owner's tick, takeover, reconcile ---------------------------------------------------------------------------
 
-def _events(led: Ledger, row: dict[str, Any], evs: list[dict[str, Any]], now: float) -> None:
-    """The counterparts' pushed events (the swarm's own mailbox; deduplicated by counterpart and seq): a node's
-    `started` names its counterpart and host; any event is a sign of life."""
-    sid = row["id"]
-    seen: set[tuple[Any, Any]] = set()
-    for ev in evs:
-        key = (ev.get("counterpart"), ev.get("seq"))
-        if ev.get("swarm") != sid or key in seen:
-            continue
-        seen.add(key)
-        idx = ev.get("node")
-        if not isinstance(idx, int):
-            continue
-        n = next((x for x in led.swarm_nodes(sid) if x["idx"] == idx), None)
-        if n is None:
-            continue
-        fields: dict[str, Any] = {"last_seen": now}
-        if ev.get("kind") == "started":
-            fields.update(counterpart=ev.get("counterpart"), host=ev.get("host"))
-            if n["state"] == "starting":
-                fields["state"] = "assigned" if n.get("handle") else "free"
-        elif n.get("counterpart") != ev.get("counterpart"):
-            continue
-        if n["state"] == "lost":
-            fields["state"] = "assigned" if n.get("handle") else "free"
-        if ev.get("kind") == "heartbeat" and isinstance(ev.get("running"), int):
-            fields["running"] = int(ev["running"])
-        if ev.get("kind") == "node_free" and n["state"] == "draining":
-            fields.update(state="free", running=0)
-        led.update_swarm_node(sid, idx, **fields)
-
-
 REBUILT: set[str] = set()   # swarms unheard for their dead-man time whose exchange client was rebuilt once (`_renew`)
+CONFIRM_GRACE_S = 2 * RENEW_S   # a job run this long with no counterpart confirmed: this process may be deaf
+
+
+def _none_confirmed(row: dict[str, Any], nodes: list[dict[str, Any]], now: float) -> bool:
+    """The swarm's job has run CONFIRM_GRACE_S — its start read, or a "started" message kept (`_hear_started`) — and
+    none of its counterparts is confirmed: every confirm's answer may be lost to this process's dead listener."""
+    if any(n.get("counterpart") for n in nodes):
+        return False
+    seen = [float(row["started_at"])] if row.get("started_at") else []
+    seen += [float(s.get("read_at") or now) for n in nodes for s in _kept(n)]
+    return bool(seen) and now - min(seen) > CONFIRM_GRACE_S
 
 
 async def _renew(app: AppCtx, row: dict[str, Any], now: float) -> None:
     """Every counterpart's lease, renewed. A swarm none of whose counterparts has been heard for its dead-man time
-    (`_unheard`) first gets this process's exchange client rebuilt, once — a listener dead of a refused reopen, or
-    hung on a half-open stream, is otherwise rebuilt only for a new token — and is renewed no more if that brings no
-    answer: its counterparts then end its job themselves."""
+    (`_unheard`), or none confirmed though its job has run a while (`_none_confirmed`), first gets this process's
+    exchange client rebuilt, once — a listener dead of a refused reopen, or hung on a half-open stream, is otherwise
+    rebuilt only for a new token — and is renewed no more if that brings no answer: its counterparts then end its job
+    themselves."""
     led = _led(app)
     ex = exchange_of(app)
-    nodes = [n for n in led.swarm_nodes(row["id"]) if n.get("counterpart") and n["state"] != "ended"]
-    if not _unheard(row, nodes, now):
+    every = led.swarm_nodes(row["id"])
+    nodes = [n for n in every if n.get("counterpart") and n["state"] != "ended"]
+    if not (_unheard(row, nodes, now) or _none_confirmed(row, every, now)):
         REBUILT.discard(row["id"])
     elif row["id"] in REBUILT:
         return
@@ -1642,7 +1689,7 @@ def _active(led: Ledger, row: dict[str, Any], now: float) -> bool:
 
 async def tick(app: AppCtx) -> None:
     """One look by this process at every swarm, on ANY facility (each through its own endpoint's login shape): take
-    over a dead owner's; for the swarms it owns, read the job, the events, find counterparts it missed, renew the
+    over a dead owner's; for the swarms it owns, read the job, find counterparts it has no id for, renew the
     leases, keep the account, and apply the deadline and the coordinator-gone rule; end what is owed."""
     led = _led(app)
     now = _now()
@@ -1666,6 +1713,7 @@ async def tick(app: AppCtx) -> None:
     await sweep(app)
     await run_stops(app)
     await reset_sessions(app)
+    await end_mailboxes(app)
 
 
 def _submitting_here(app: AppCtx, sid: str) -> bool:
@@ -1690,8 +1738,10 @@ async def _tick_one(app: AppCtx, row: dict[str, Any], now: float) -> None:
     led = _led(app)
     sid = row["id"]
     t = _terms(row)
-    if row.get("mailbox"):
-        _events(led, row, await exchange_of(app).drain(str(row["mailbox"])), now)
+    try:
+        await _hear_started(app, row, now)   # through the exchange: no login shape needed
+    except Exception:  # noqa: BLE001 - not heard this look: the next one, or the job's directory
+        pass
     if row["state"] == "open" or row.get("stop") in ("drain_due", "draining"):
         await _renew(app, row, now)
     j = led.job(row["job_id"]) or {}
@@ -1709,16 +1759,10 @@ async def _tick_one(app: AppCtx, row: dict[str, Any], now: float) -> None:
             accrue(led, sid, now)
             _finished(led, row, j, got)
             return
-        if got is not None:
-            led.update_job(j["id"], sched_state=_WORD.get(got[0], got[0]),
-                           state="running" if got[0] in ("R", "RUNNING", "B") else j.get("state"))
-            if got[1] is not None and not row.get("started_at") and got[0] in ("R", "RUNNING", "B"):
-                begun = min(float(got[1]), now)   # once it runs (never an expected start), never after now
-                led.update_swarm(sid, started_at=begun)
-                for n in led.swarm_nodes(sid):    # a renewal just now is the newer sign of life
-                    led.update_swarm_node(sid, int(n["idx"]), acct_at=begun,
-                                          last_seen=max(float(n.get("last_seen") or 0.0), begun))
-                row = led.swarm(sid) or row
+        # (its state and bill: the meter's, read from the same listing by `_read_job`)
+        if got is not None and got[1] is not None and got[0] in ("R", "RUNNING", "B"):
+            _start_at(led, sid, min(float(got[1]), now))   # once it runs (never an expected start), never after now
+            row = led.swarm(sid) or row
     accrue(led, sid, now)
     if row.get("started_at"):
         try:
@@ -1736,6 +1780,23 @@ async def _tick_one(app: AppCtx, row: dict[str, Any], now: float) -> None:
             await _drain(app, row, "its coordinator has been gone (no call) and no worker is active (D14)")
 
 
+def _start_at(led: Ledger, sid: str, begun: float) -> None:
+    """The job's start: the earliest word of it — the scheduler's stime (its listing), or a confirmed counterpart's own
+    start (seconds into the job; all there is while no listing is read). A later word (a rerun's stime, which `-r n` /
+    `--no-requeue` rule out) never moves it: the bill never counts from less. Each node's account runs from the first
+    start known; time an earlier one adds counts as `starting`."""
+    was = (led.swarm(sid) or {}).get("started_at")
+    if was is not None and begun >= float(was):
+        return
+    led.update_swarm(sid, started_at=begun)
+    for n in led.swarm_nodes(sid):
+        if was is None:   # a renewal just now is the newer sign of life
+            led.update_swarm_node(sid, int(n["idx"]), acct_at=begun,
+                                  last_seen=max(float(n.get("last_seen") or 0.0), begun))
+        elif n["state"] != "ended":
+            led.update_swarm_node(sid, int(n["idx"]), starting_s=float(n.get("starting_s") or 0.0) + float(was) - begun)
+
+
 def _past_its_life(led: Ledger, row: dict[str, Any], now: float) -> bool:
     """The swarm's job cannot be running any more: its deadline (its counterparts end it there) plus its walltime."""
     from .config import _parse_hhmmss
@@ -1744,16 +1805,40 @@ def _past_its_life(led: Ledger, row: dict[str, Any], now: float) -> bool:
     return dl is not None and now >= dl + float(_parse_hhmmss(_terms(row).walltime))
 
 
-async def _discover(app: AppCtx, row: dict[str, Any], now: float) -> None:
-    """The counterparts this owner has no id for, read from the job's directory (each writes counterparts/node<i>.json
-    at its start): their `started` events went to a mailbox this process never had (a restart while the job queued,
-    a takeover). A worker's command can write that directory too, so an id is taken only when that counterpart
-    answers, itself, that it is this node of this swarm."""
+def _missing(led: Ledger, sid: str) -> set[int]:
+    return {int(n["idx"]) for n in led.swarm_nodes(sid) if not n.get("counterpart")}
+
+
+async def _hear_started(app: AppCtx, row: dict[str, Any], now: float) -> None:
+    """The counterparts this owner has no id for, from their one "started" message in the swarm's mailbox on the
+    exchange — any process reads it, a restarted or a taking-over one too, and no login shape is needed: so renewals
+    begin even while the login node is out (`_discover`, the job's directory, is the second path). A read takes a
+    message off the exchange, so each is kept on its node's row the moment it is read (`said`) and confirmed from
+    there, on this look and the later ones (`_adopt`): a lost answer, a read cut short, a restart lose nothing."""
     led = _led(app)
     sid = row["id"]
+    if not _missing(led, sid):
+        return
+
+    def keep(m: dict[str, Any]) -> None:
+        if m.get("swarm") == sid and isinstance(m.get("node"), int) and m.get("counterpart"):
+            led.say_swarm_node(sid, m["node"], {"counterpart": str(m["counterpart"]), "host": m.get("host"),
+                                                "began": m.get("began"), "read_at": now})
+
+    if row.get("mailbox"):
+        try:
+            await asyncio.wait_for(_maybe(exchange_of(app).read_started(str(row["mailbox"]), keep)), CALL_TIMEOUT_S)
+        except Exception:  # noqa: BLE001 - what it read is kept; the rest waits on the exchange for the next look
+            pass
+    await _adopt(app, row, [], now)
+
+
+async def _discover(app: AppCtx, row: dict[str, Any], now: float) -> None:
+    """The counterparts this owner has no id for, read from the job's directory (each writes counterparts/node<i>.json
+    at its start): the second path, over the login shape, should a "started" message be lost (`_hear_started`)."""
+    led = _led(app)
     j = led.job(row["job_id"]) or {}
-    missing = {int(n["idx"]) for n in led.swarm_nodes(sid) if not n.get("counterpart")}
-    if not j.get("script_path") or not missing:
+    if not j.get("script_path") or not _missing(led, row["id"]):
         return
     d = shlex.quote(posixpath.join(posixpath.dirname(str(j["script_path"])), "counterparts"))
     out = await _login_run(app, f"echo HPCB_CP_BEGIN; cat {d}/node*.json 2>/dev/null; echo; echo HPCB_CP_END", row)
@@ -1761,25 +1846,59 @@ async def _discover(app: AppCtx, row: dict[str, Any], now: float) -> None:
     said = []
     for line in (m.group(1).splitlines() if m else []):
         try:
-            rec = json.loads(line)
+            said.append(json.loads(line))
         except ValueError:
             continue
-        if isinstance(rec, dict) and rec.get("node") in missing and rec.get("counterpart"):   # never a known one
-            said.append(rec)
+    await _adopt(app, row, said, now)
+
+
+def _kept(n: dict[str, Any]) -> list[dict[str, Any]]:
+    """The counterpart ids read for node `n` and not yet confirmed (`_hear_started`)."""
+    try:
+        got = json.loads(n.get("said") or "[]")
+    except ValueError:
+        return []
+    return [s for s in got if isinstance(s, dict) and s.get("counterpart")] if isinstance(got, list) else []
+
+
+async def _adopt(app: AppCtx, row: dict[str, Any], said: list[Any], now: float) -> None:
+    """Take a counterpart id for each node with none yet — from `said` (the job's directory) or kept on its row (the
+    mailbox's) — only once that counterpart answers, itself, that it is this node of this swarm (a worker's command
+    can write the job's directory, or send to the mailbox, too); that answer is its first sign of life, and proof its
+    job started (`_start_at`: from when it came up, never after now). One that answers it is not is dropped; one
+    that does not answer stays kept, for the next look."""
+    led = _led(app)
+    sid = row["id"]
+    open_ = {int(n["idx"]): n for n in led.swarm_nodes(sid) if not n.get("counterpart")}
+    recs = {(i, str(s["counterpart"])): s for i, n in open_.items() for s in _kept(n)}
+    recs.update({(r["node"], str(r["counterpart"])): r for r in said
+                 if isinstance(r, dict) and r.get("node") in open_ and r.get("counterpart")})
     ex = exchange_of(app)
 
-    async def confirmed(rec: dict[str, Any]) -> dict[str, Any] | None:
+    async def answer(cp: str) -> Any:
         try:
-            st = await ex.call(str(rec["counterpart"]), "status", {}, timeout=CALL_TIMEOUT_S)
-        except Exception:  # noqa: BLE001 - no answer: not taken
+            return await ex.call(cp, "status", {}, timeout=CALL_TIMEOUT_S)
+        except Exception:  # noqa: BLE001 - no answer: kept for the next look
             return None
-        ok = isinstance(st, dict) and st.get("node") == rec["node"] and st.get("swarm") == sid
-        return rec if ok else None
 
-    found = [{"kind": "started", "swarm": sid, "node": r["node"], "host": r.get("host"),
-              "counterpart": str(r["counterpart"]), "seq": 0}
-             for r in await asyncio.gather(*(confirmed(r) for r in said)) if r is not None]
-    _events(led, row, found, now)
+    keys = list(recs)
+    for (i, cp), st in zip(keys, await asyncio.gather(*(answer(cp) for _, cp in keys)), strict=True):
+        if st is None:
+            continue
+        if not (isinstance(st, dict) and st.get("node") == i and st.get("swarm") == sid):
+            led.unsay_swarm_node(sid, i, cp)   # it answered: not this node of this swarm
+            continue
+        n = next((x for x in led.swarm_nodes(sid) if x["idx"] == i), None)
+        if n is None or n.get("counterpart"):
+            continue
+        state = ("assigned" if n.get("handle") else "free") if n["state"] in ("starting", "lost") else n["state"]
+        led.update_swarm_node(sid, i, counterpart=cp, host=recs[(i, cp)].get("host"), last_seen=now, state=state,
+                              said=None)
+        try:   # (an earlier build's counterpart says nothing of it: from now)
+            began = min(float(recs[(i, cp)].get("began") or now), now)
+        except (TypeError, ValueError):
+            began = now
+        _start_at(led, sid, began)
 
 
 async def _drained_nodes(app: AppCtx, row: dict[str, Any], now: float) -> None:
@@ -1801,8 +1920,10 @@ async def _drained_nodes(app: AppCtx, row: dict[str, Any], now: float) -> None:
 async def reconcile(app: AppCtx) -> None:
     """When the loop starts (any swarm call, a bind): every swarm on any facility whose owner is gone is taken over —
     one past its deadline drained from then (D15: its job ends by the drain's steps), a live one's counterparts asked
-    at once (bounded) and adopted."""
-    led = _led(app)
+    at once (bounded) and adopted. No ledger: nothing to take over."""
+    led = batch.ledger_if_any(app)
+    if led is None:
+        return
     now = _now()
     me = batch.owner_of(app)
     for row in led.swarms(states=("open", "closing")):
@@ -1823,11 +1944,11 @@ async def reconcile(app: AppCtx) -> None:
     await sweep(app)
     await run_stops(app)
     await reset_sessions(app)
+    await end_mailboxes(app)
 
 
 # ---- the sweeper: the backstop ---------------------------------------------------------------------------------------
 
-ORPHAN = re.compile(r"^hpcb-(swm-[0-9a-f]{12})$")   # a swarm's job's name: exactly hpcb-<its id>
 _LIVE_STATES = {"Q", "R", "H", "W", "T", "S", "B", "PENDING", "RUNNING", "SUSPENDED", "CONFIGURING", "REQUEUED"}
 
 
@@ -1882,9 +2003,10 @@ def _swept(led: Ledger, now: float) -> list[dict[str, Any]]:
 
 
 def _sweeping(app: AppCtx) -> bool:
-    """The loop goes on for the sweeper, or for a closed swarm's own login session still to reset."""
-    led, now = _led(app), _now()
-    return bool(_swept(led, now) or _resets(led, now))
+    """The loop goes on for the sweeper, or for a closed swarm's own login session still to reset, or its mailbox
+    still to remove."""
+    led, now = batch.ledger_if_any(app), _now()
+    return led is not None and bool(_swept(led, now) or _resets(led, now) or _mailboxes_left(led, now))
 
 
 def _claim_job(led: Ledger, r: dict[str, Any]) -> str | None:
@@ -1984,6 +2106,37 @@ async def reset_sessions(app: AppCtx) -> None:
             led.update_swarm(r["id"], session_root=None)
 
 
+# ---- a closed swarm's mailbox ----------------------------------------------------------------------------------------
+
+def _mailboxes_left(led: Ledger, now: float) -> list[dict[str, Any]]:
+    """Closed swarms whose mailbox is still on the exchange, closed within SESSION_RESET_S."""
+    return [r for r in led.swarms(states=("closed",))
+            if r.get("mailbox") and now - float(r.get("closed_at") or 0.0) < SESSION_RESET_S]
+
+
+async def end_mailbox(app: AppCtx, sid: str) -> str | None:
+    """A closed swarm's mailbox terminated on the exchange (bounded: CALL_TIMEOUT_S), then off its row. None once it
+    is gone, or there is none; else what is left and why — the loop tries again (`end_mailboxes`), and the swarm's
+    status names it. It holds nothing that bills."""
+    led = _led(app)
+    row = led.swarm(sid)
+    if row is None or row["state"] != "closed" or not row.get("mailbox"):
+        return None
+    box = str(row["mailbox"])
+    try:
+        await asyncio.wait_for(_maybe(exchange_of(app).end_mailbox(box)), CALL_TIMEOUT_S)
+    except Exception as exc:  # noqa: BLE001 - left on the exchange: named, and tried again
+        return f"Its mailbox on the exchange ({box}) was not removed yet ({type(exc).__name__}: {exc})."
+    led.update_swarm(sid, mailbox=None)
+    return None
+
+
+async def end_mailboxes(app: AppCtx) -> None:
+    """Each closed swarm's mailbox still on the exchange, terminated (`end_mailbox`), for an hour after its close."""
+    for r in _mailboxes_left(_led(app), _now()):
+        await end_mailbox(app, r["id"])
+
+
 
 def ensure_loop(app: AppCtx) -> None:
     """This process's background loop — started by any swarm call and at bind (`batch_autoloop`): reconcile once,
@@ -2014,5 +2167,20 @@ def ensure_loop(app: AppCtx) -> None:
 # ---- the stop's question ---------------------------------------------------------------------------------------------
 
 def live(app: AppCtx) -> list[dict[str, Any]]:
-    """The swarms whose job can still bill, on ANY facility (a stop names them whatever is bound now)."""
-    return [r for r in _led(app).swarms(states=("open", "closing")) if r.get("job_id")]
+    """The swarms whose job can still bill, on ANY facility. No ledger (none yet, or one that cannot live on this
+    state dir) means none: a single agent's stop never fails on a look for swarms."""
+    led = batch.ledger_if_any(app)
+    return [] if led is None else [r for r in led.swarms(states=("open", "closing")) if r.get("job_id")]
+
+
+def callers(agent: Agent, row: dict[str, Any]) -> bool:
+    """Is swarm `row` the caller's: it coordinates it, or it is an agent of the same harness conversation (its `_meta`
+    root)? Never by which process looks after it: any process's loop takes over a dead owner's swarm."""
+    return bool(agent.id) and (agent.id == _coordinator(row) or bool(agent.root and agent.root == row.get("root_id")))
+
+
+def for_stop(app: AppCtx, agent: Agent) -> list[dict[str, Any]]:
+    """The live swarms a stop or teardown asks about, and may end: those on the endpoint it stops (any session's: the
+    question says whose), and the caller's own (`callers`), whatever facility is bound now. Never another session's
+    swarm elsewhere."""
+    return [r for r in live(app) if r.get("endpoint_id") == app.state.endpoint_id or callers(agent, r)]

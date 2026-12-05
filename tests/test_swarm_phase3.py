@@ -60,56 +60,54 @@ The surface these tests are written against (the stage-A checkpoint and the user
   makes a stop ask first, naming it (`EndpointStatus.swarms`), changing nothing. Its job is named under `swarms`,
   never `jobs`.
 - open_swarm gains ONE optional argument, `dead_man_minutes` (60; 15 to 24 × 60: a swarm can outlive a laptop asleep
-  overnight), shown in the terms (D19). It is refused at ASK time — nothing recorded, no sign-in — for a separate-mode
-  swarm (job_per_agent=True: not built yet), for a client that names no agent (no `_meta`: it could never use a
-  node), and when HPC_BRIDGE_ENVELOPE_MAX cannot hold its cap. Collecting the user's confirmation of a swarm lays down
+  overnight), shown in the terms (D19). It is refused at ASK time — nothing recorded, no sign-in — for a client that
+  names no agent (no `_meta`: it could never use a node), and when HPC_BRIDGE_ENVELOPE_MAX cannot hold its cap. (The
+  unbuilt separate mode, `job_per_agent`, was refused here until the code review's slice 7 removed it.) Collecting the user's confirmation of a swarm lays down
   the counterpart over the login shape (`~/.hpc-bridge/counterpart/`: counterpart.py — the shipped file —,
-  counterpart.json {exchange, heartbeat_s, proxy}, a venv with academy-py, the exchange token in `credential`, 0600 in
-  a 0700 dir, written by a function task, never in a shell's text), gives the swarm its own collector mailbox (on the
-  swarm row), opens the swarm's envelope (cap = the terms' cap, checked against the ceiling again; jobs listed before
+  counterpart.json {exchange, proxy}, a venv with academy-py, the exchange token in `credential`, 0600 in
+  a 0700 dir, written by a function task, never in a shell's text), opens the swarm's envelope (cap = the terms' cap, checked against the ceiling again; jobs listed before
   the open are the user's, never counted), claims the submit (job_id 'submitting', in one BEGIN IMMEDIATE), reserves
   the job's whole worst case (a `job` row, source "swarm": nodes × max(walltime, the queue's minimum) × rate), writes
   the frozen job.sh (its directives are the confirmed `request`'s, plus the facility's scheduler_options; the
-  counterparts' argv carries the swarm, the job, the mailbox, the dead-man time and the swarm's deadline) and qsubs it
+  counterparts' argv carries the swarm, the job, the dead-man time and the swarm's deadline) and qsubs it
   ONCE: answer phase open with `job`. A refused qsub closes the swarm (reason submit_failed). A qsub with no receipt,
   or a claim whose holder died (its pid gone, its heartbeat stale), is settled by looking the job up by its FULL name
   (`qselect -N hpcb-swm-…`, never a listing's truncated name): found, it is recorded; not found, the swarm closes
   (submit_failed); a lookup that fails (rc ≠ 0) finds nothing either way: the swarm stays `closing`. A coordinator may
-  open a second swarm while one is open: it is another out-of-band confirmation, a re-ask beyond the first budget. The PBS request is `qsub -l select=N -l place=scatter:excl -l walltime=… -q … -A …`.
+  open a second swarm while one is open: it is another out-of-band confirmation, a re-ask beyond the first budget. The PBS request is `qsub -l select=N -l place=scatter:excl -l walltime=… -r n -q … -A …`.
 - `hpc_bridge.counterpart` (a standalone file shipped to the facility; the stdlib only at import, academy only in
-  main()): `Node(*, swarm_id, job_id, node, dir, dead_man_s, deadline, mailbox, native, scheduler="pbs", lead=False,
-  host="", proxy=None, clock=time.time, push=None, grace_s=GRACE_S, heartbeat_s=HEARTBEAT_S)` with `.id`, `.node`,
-  `.host`, `.lead`, `.native`, `.dead_man_s`, `.deadline`, `.mailbox`, `.stopped` (True once it should exit: its
+  main()): `Node(*, swarm_id, job_id, node, dir, dead_man_s, deadline, native, scheduler="pbs", lead=False,
+  host="", proxy=None, clock=time.time, grace_s=GRACE_S)` with `.id`, `.node`,
+  `.host`, `.lead`, `.native`, `.dead_man_s`, `.deadline`, `.winding`, `.stopped` (True once it should exit: its
   dead-man switch ran, its deadline passed, or — the lead — end()), `.act(action, args) -> dict` (JSON in, JSON out;
   args not a dict, or an unknown action: {refused}): status → {node, host, lead, lease_left_s, running (commands,
   and processes they detached), sessions {sid: {running: [tickets]}}} | run{session, command, request} → {ticket} (the
   same request again: the same ticket, run once) | poll{ticket, wait_s} → {state running | exited | killed, rc, tail,
-  truncated} | signal{session?, sig} | reset{session?} (no session: every one; kills each command's process group and
-  whatever it detached under the session — nohup, setsid —, clears, pushes node_free) → {killed} | renew{} (the
-  caller's times never read) → {lease_until} | end{} (the lead: it exits, so job.sh does and the job ends — no PBS
-  command on a compute node; another counterpart: refused) → {ending}; `.tick(now=None)`, `.announce()`; events
-  pushed to its mailbox {kind, swarm, job, node, host, counterpart, seq, t}: started, heartbeat (every HEARTBEAT_S),
-  command_exit {request, rc}, lease_stale, node_free, ending {reason dead_man | deadline | end()}. Every command runs
+  truncated, running (the node's count)} | signal{session?, sig} | reset{session?} (no session: every one; kills each
+  command's process group and whatever it detached under the session — nohup, setsid —, clears) → {killed} | renew{}
+  (the caller's times never read) → {lease_until, running} | end{} (the lead: it exits, so job.sh does and the job
+  ends — no PBS command on a compute node; another counterpart: refused) → {ending}; `.tick(now=None)`,
+  `.announce()` (its id written to the job's counterparts/node<i>.json). It pushes nothing (the code review's slice 7
+  dropped its events): hpc-bridge hears it only in its answers. Every command runs
   with the environment marker HPCB_SWARM_WORK (its counterpart and session); what reset kills is the command's
   process group and the processes carrying its marker (found through /proc, on Linux) — never a kill by uid. At the
   swarm's deadline a running counterpart does as its dead-man switch does (D15): TERM, the grace, kill, then stops;
   one started past the deadline stops at once (the lead too: the job ends). The proxy is for its own traffic: it never ADDS it to a
   command's environment (a user's own proxy, already in the login environment, is left alone). `parse_args(argv)`,
-  `read_credential(path)`, `write_secret(rel, text)` (0700 dir, 0600 file, never returns the text), HEARTBEAT_S = 30,
+  `read_credential(path)`, `write_secret(rel, text)` (0700 dir, 0600 file, never returns the text),
   GRACE_S = 120, TAIL_CHARS, WORK_MARKER = "HPCB_SWARM_WORK".
 - `hpc_bridge.swarm_nodes` (the core): `LAUNCHERS` (O3, settled live on Aurora 2026-12-02, job 9153546: "ssh" — the
   job's head node starts each other host's counterpart with `ssh -n -o BatchMode=yes -o
   StrictHostKeyChecking=accept-new <host> 'nohup … >/dev/null 2>&1 &'`, after which the agent's own `mpiexec` worked;
   PBS's default. "srun": Slurm's default. Never `mpiexec`: a nested one put both inner runs on the first node.
   `pbsdsh` has no `-u` there: not used), chosen by the facility's `swarm_launch`, else the scheduler's default;
-  `launch_line(how)`, `end_job(app, swarm_id, why)`, `async tick(app)` (any process's: the owner's events (the
-  swarm's own mailbox), renewals, accounting, the coordinator-gone rule, the deadline; a
+  `launch_line(how)`, `end_job(app, swarm_id, why)`, `async tick(app)` (any process's: the owner's renewals,
+  accounting, the coordinator-gone rule, the deadline; a
   process that is not the owner takes over when the owner's heartbeat is stale (3 × RENEW_S) AND its pid is gone),
   `async reconcile(app)`, `_now()`, RENEW_S, CALL_TIMEOUT_S, COORDINATOR_LAPSE_S, ACTIVE_GRACE_S, ROTATE_S,
-  NODE_WAIT_S. `app.exchange`: the exchange (hpc_bridge.exchange.Exchange: url, new_mailbox(), token(), call(…,
-  timeout=), drain(mailbox)).
+  NODE_WAIT_S. `app.exchange`: the exchange (hpc_bridge.exchange.Exchange: url, token(), call(…, timeout=)).
 - The ledger: `swarm` gains job_id ('submitting' while claimed: the claim is the owner's, with its pid and
-  heartbeat), envelope_id, mailbox, heartbeat (the owner's, by `swarm_nodes._now()`), coordinator_call; state requested | open | closing | closed; tables `swarm_node` and
+  heartbeat), envelope_id, heartbeat (the owner's, by `swarm_nodes._now()`), coordinator_call; state requested | open | closing | closed; tables `swarm_node` and
   `swarm_handle` (with the request ids of the commands in flight).
 - While a swarm is open its coordinator's OTHER billed paths are refused (reason swarm_open): the swarm's budget is
   the one the user confirmed, and a relayed yes proves nothing (the user's ruling). Free login-shape commands run.
@@ -305,8 +303,8 @@ def test_run_shell_gains_node_open_swarm_dead_man_minutes_and_the_stops_swarms_n
         assert p.get("default") is None
         assert {"cancel", "keep"} <= set(json.dumps(p).replace('"', " ").split())
     osw = tools["open_swarm"].inputSchema["properties"]
-    assert set(osw) == {"agents", "walltime", "nodes_per_agent", "job_per_agent", "queue", "account", "cap",
-                        "deadline_hours", "dead_man_minutes", "swarm_id"}
+    assert set(osw) == {"agents", "walltime", "nodes_per_agent", "queue", "account", "cap",
+                        "deadline_hours", "dead_man_minutes", "swarm_id"}             # one shared job: no mode
     assert osw["dead_man_minutes"].get("default") == 60
     assert set(tools["status"].inputSchema["properties"]) == {"id", "detail", "offset", "limit", "wait_s",
                                                               "facility", "active_only"}
@@ -318,7 +316,7 @@ async def test_the_terms_show_the_dead_man_time_and_the_pbs_line_asks_whole_scat
     w = pbs_world(tmp_path)
     t = (await _ask(w)).terms
     assert t.dead_man_minutes == 60                                           # D19: the default, shown in the terms
-    assert t.request == "qsub -l select=4 -l place=scatter:excl -l walltime=02:00:00 -q capacity", t.request
+    assert t.request == "qsub -l select=4 -l place=scatter:excl -l walltime=02:00:00 -r n -q capacity", t.request
 
 
 async def test_a_dead_man_time_can_be_set_to_outlast_a_night_and_is_bounded(tmp_path, monkeypatch):
@@ -333,27 +331,6 @@ async def test_a_dead_man_time_can_be_set_to_outlast_a_night_and_is_bounded(tmp_
     assert _user_confirms(g, night.swarm.swarm_id).ok
     await _as(w.app, COORD, "open_swarm", swarm_id=night.swarm.swarm_id)
     assert "--dead-man-s 43200" in Path(swarm_job(w)["script_path"]).read_text()
-
-
-async def test_a_separate_mode_swarm_is_refused_at_ask_and_can_never_be_opened(tmp_path, monkeypatch):
-    from hpc_bridge import swarm
-    from hpc_bridge.ledger import Owner
-
-    g = _fake_globus(monkeypatch)
-    w = pbs_world(tmp_path)
-    got = await _ask(w, agents=2, job_per_agent=True)
-    assert got.phase == "refused" and got.reason == "separate_mode", got      # before any sign-in
-    assert "shared" in (got.notice or "") and _rows("swarm") == [] and g.sign_ins == []
-    terms = swarm.terms_for(w.app, agents=2, walltime="01:00:00", job_per_agent=True,
-                            coordinator=COORD).model_dump(mode="json")        # a row written around the tool
-    led = _ledger()
-    row = led.ask_swarm("swm-00000000feed", facility="aurora-small", endpoint_id=w.app.state.endpoint_id,
-                        root_id=None, coordinator=COORD, identity="b6f1c2d4-1111-4a2b-8c3d-000000000001",
-                        terms=terms, digest=swarm.terms_digest(terms), owner=Owner.here())
-    _user_confirms(g, row["id"])
-    out = await _as(w.app, COORD, "open_swarm", swarm_id=row["id"])
-    assert out.phase != "open" and _ledger().swarm(row["id"])["state"] != "open", out
-    assert _qsubs(w) == []
 
 
 async def test_a_client_that_names_no_agent_cannot_ask_for_a_swarm(tmp_path, monkeypatch):
@@ -390,17 +367,20 @@ async def test_the_ceiling_on_open_envelopes_bounds_a_swarm_at_ask_and_again_at_
 # ================================================================================================================
 
 def _node(tmp_path, *, clock=None, lead=False, dead_man_s=3600.0, deadline=None, native="1001.pbsserver", node=1,
-          events=None, **kw):
+          **kw):
     from hpc_bridge import counterpart
 
     d = tmp_path / "job"
     d.mkdir(exist_ok=True)
-    out = events if events is not None else []
     clock = clock or time.time
     return counterpart.Node(swarm_id="swm-0123456789ab", job_id="job-0123456789ab", node=node, dir=str(d),
                             dead_man_s=dead_man_s, deadline=deadline if deadline is not None else clock() + 86400,
-                            mailbox="0b7c9a52-1d3e-4f60-8a71-92b3c4d5e6f7", native=native, scheduler="pbs",
-                            lead=lead, host=f"h{node}", clock=clock, push=out.append, **kw), out
+                            native=native, scheduler="pbs", lead=lead, host=f"h{node}", clock=clock, **kw)
+
+
+def _wound_down(w) -> list:
+    """The counterparts that began winding down (their dead-man time or the deadline: TERM sent) or stopped."""
+    return [n for n in w.exchange.nodes.values() if n.winding is not None or n.stopped]
 
 
 def _run(n, session: str, command: str, request: str | None = None) -> str:
@@ -445,7 +425,7 @@ def test_the_counterpart_is_a_standalone_file_the_stdlib_only_at_import():
 
 
 def test_every_action_is_json_in_and_json_out(tmp_path):
-    n, _ = _node(tmp_path)
+    n = _node(tmp_path)
     for action, args in (("status", {}), ("run", {"session": "a", "command": "echo x", "request": "r1"}),
                          ("renew", {}), ("signal", {"session": "a", "sig": "TERM"}), ("reset", {"session": "a"}),
                          ("nope", {}), ("run", {"session": "a"})):
@@ -456,7 +436,7 @@ def test_every_action_is_json_in_and_json_out(tmp_path):
 
 
 def test_the_same_request_runs_once(tmp_path):
-    n, events = _node(tmp_path)
+    n = _node(tmp_path)
     m = tmp_path / "ran"
     t1 = _run(n, "a", f"echo once >> {m}", request="req-1")
     t2 = _run(n, "a", f"echo once >> {m}", request="req-1")                  # a retry after a lost answer
@@ -465,13 +445,11 @@ def test_the_same_request_runs_once(tmp_path):
     assert m.read_text().count("once") == 1
     t3 = _run(n, "a", f"echo once >> {m}", request="req-2")                  # a new request: runs again
     assert t3 != t1 and _wait_exit(n, t3)["rc"] == 0 and m.read_text().count("once") == 2
-    n.tick()
-    exits = [e for e in events if e["kind"] == "command_exit"]
-    assert {e.get("request") for e in exits} == {"req-1", "req-2"}, exits      # the core settles a request by it
+    assert _wait_exit(n, t1)["request"] == "req-1"                            # the core settles a request by it
 
 
 def test_a_session_keeps_its_cwd_and_env_and_two_sessions_are_apart(tmp_path):
-    n, _ = _node(tmp_path)
+    n = _node(tmp_path)
     here = tmp_path / "work"
     here.mkdir()
     assert _wait_exit(n, _run(n, "a", f"cd {here} && export HPCB_X=kept"))["rc"] == 0
@@ -484,14 +462,12 @@ def test_a_session_keeps_its_cwd_and_env_and_two_sessions_are_apart(tmp_path):
 def test_a_command_is_a_ticket_polled_to_its_exit_and_its_tail_is_cut_to_the_end(tmp_path):
     from hpc_bridge import counterpart
 
-    n, events = _node(tmp_path)
+    n = _node(tmp_path)
     t = _run(n, "a", "sleep 0.6; echo done; exit 3")
     first = n.act("poll", {"ticket": t, "wait_s": 0})
     assert first["state"] == "running" and first["rc"] is None, first
     got = _wait_exit(n, t)
     assert (got["state"], got["rc"]) == ("exited", 3) and "done" in got["tail"], got
-    n.tick()
-    assert any(e["kind"] == "command_exit" and e.get("rc") == 3 for e in events)
     out = _wait_exit(n, _run(n, "a", "seq 1 200000; echo THE_END"))
     assert out["truncated"] is True and out["tail"].rstrip().endswith("THE_END")
     assert len(out["tail"]) <= counterpart.TAIL_CHARS + 200
@@ -509,7 +485,7 @@ def _decoy() -> subprocess.Popen:
 
 
 def test_a_reset_kills_the_sessions_commands_and_their_background_work_never_by_uid(tmp_path):
-    n, events = _node(tmp_path)
+    n = _node(tmp_path)
     decoy = _decoy()
     try:
         t = _run(n, "a", f"echo $$ > {tmp_path}/fg; exec sleep 300")
@@ -525,15 +501,14 @@ def test_a_reset_kills_the_sessions_commands_and_their_background_work_never_by_
         assert _settle(lambda: not any(_alive(p) for p in pids)), [p for p in pids if _alive(p)]
         assert decoy.poll() is None                                           # never a kill by uid
         assert n.act("poll", {"ticket": t, "wait_s": 1})["state"] in ("killed", "exited")
-        assert n.act("status", {})["running"] == 0
-        assert any(e["kind"] == "node_free" for e in events)
+        assert n.act("status", {})["running"] == 0                            # the node is free
     finally:
         decoy.kill()
 
 
 @pytest.mark.skipif(not Path("/proc/self/environ").exists(), reason="the marker is read through /proc: Linux")
 def test_a_reset_kills_what_a_command_detached_with_setsid_by_its_marker(tmp_path):
-    n, _ = _node(tmp_path)
+    n = _node(tmp_path)
     decoy = _decoy()                                                          # setsid'd too, but unmarked
     try:
         d = _run(n, "b", f"{sys.executable} -c 'import os, time; os.setsid(); time.sleep(300)' >/dev/null 2>&1 & "
@@ -562,21 +537,20 @@ def test_the_dead_man_switch_terms_then_kills_frees_the_node_and_stops(tmp_path)
     from tests.swarm_world import FakeClock
 
     clock = FakeClock()
-    n, events = _node(tmp_path, clock=clock, dead_man_s=3600)
+    n = _node(tmp_path, clock=clock, dead_man_s=3600)
     t, m = _stubborn(n, tmp_path)
     clock.advance(3599)
     n.tick()
-    assert not m.exists() and not any(e["kind"] == "lease_stale" for e in events)
+    assert not m.exists() and n.winding is None
     clock.advance(2)
     n.tick()
     assert _settle(lambda: m.exists() and "TERM" in m.read_text())          # the checkpoint signal first
-    assert any(e["kind"] == "lease_stale" for e in events)
+    assert n.winding is not None and n.winding[0] == "dead_man"
     assert n.act("poll", {"ticket": t, "wait_s": 0})["state"] == "running"   # it ignored TERM: the grace runs
     clock.advance(counterpart.GRACE_S + 1)
     n.tick()
     assert _settle(lambda: n.act("poll", {"ticket": t, "wait_s": 0})["state"] in ("killed", "exited"))
-    assert any(e["kind"] == "node_free" for e in events) and n.stopped       # no orphan left on the node
-    assert not any(e["kind"] == "ending" for e in events)                    # a non-lead never ends the job
+    assert n.stopped and n.act("status", {})["running"] == 0                 # no orphan left on the node
 
 
 def test_the_lead_counterparts_dead_man_switch_ends_the_job_by_exiting(tmp_path, monkeypatch):
@@ -588,13 +562,13 @@ def test_the_lead_counterparts_dead_man_switch_ends_the_job_by_exiting(tmp_path,
     for k, v in sched.env().items():
         monkeypatch.setenv(k, v)
     clock = FakeClock()
-    n, events = _node(tmp_path, clock=clock, lead=True, node=0)
+    n = _node(tmp_path, clock=clock, lead=True, node=0)
     clock.advance(3601)
     n.tick()
     assert not n.stopped
     clock.advance(counterpart.GRACE_S + 1)
     n.tick()
-    assert n.stopped and any(e["kind"] == "ending" and e.get("reason") == "dead_man" for e in events)
+    assert n.stopped and n.winding is not None and n.winding[0] == "dead_man"
     assert sched.calls("qdel") == [] and sched.calls("qstat") == []          # the job ends because the lead exits
 
 
@@ -602,13 +576,13 @@ def test_renewals_keep_it_alive_on_its_own_clock(tmp_path):
     from tests.swarm_world import FakeClock
 
     clock = FakeClock()
-    n, events = _node(tmp_path, clock=clock, dead_man_s=3600)
+    n = _node(tmp_path, clock=clock, dead_man_s=3600)
     for _ in range(12):                                     # 3 × T, renewed every 15 minutes
         clock.advance(900)
         got = n.act("renew", {"lease_until": 0, "now": 0})  # the laptop's times are never read
         assert got["lease_until"] == pytest.approx(clock.t + 3600), got
         n.tick()
-    assert not any(e["kind"] in ("lease_stale", "node_free", "ending") for e in events) and not n.stopped
+    assert n.winding is None and not n.stopped
     assert n.act("status", {})["lease_left_s"] == pytest.approx(3600)
 
 
@@ -618,12 +592,11 @@ def test_end_is_the_lead_exiting_and_only_the_lead_ends_the_job(tmp_path, monkey
     sched = FakeSched(tmp_path / "sched", scheduler="pbs", user="u")
     for k, v in sched.env().items():
         monkeypatch.setenv(k, v)
-    other, _ = _node(tmp_path, node=1)
+    other = _node(tmp_path, node=1)
     assert "refused" in other.act("end", {}) and not other.stopped
-    lead, events = _node(tmp_path, node=0, lead=True)
+    lead = _node(tmp_path, node=0, lead=True)
     got = lead.act("end", {"job": "9999.pbsserver"})                          # no id is ever taken from the caller
     assert "ending" in got and lead.stopped, got
-    assert any(e["kind"] == "ending" and e.get("reason") == "end()" for e in events)
     assert sched.calls("qdel") == []
 
 
@@ -632,7 +605,7 @@ def test_at_the_swarms_deadline_a_running_counterpart_terms_waits_the_grace_then
     from tests.swarm_world import FakeClock
 
     clock = FakeClock()
-    n, events = _node(tmp_path, clock=clock, lead=True, node=0, deadline=clock.t + 100, dead_man_s=86400)
+    n = _node(tmp_path, clock=clock, lead=True, node=0, deadline=clock.t + 100, dead_man_s=86400)
     t, m = _stubborn(n, tmp_path)
     clock.advance(101)
     n.tick()
@@ -641,18 +614,18 @@ def test_at_the_swarms_deadline_a_running_counterpart_terms_waits_the_grace_then
     clock.advance(counterpart.GRACE_S + 1)
     n.tick()
     assert _settle(lambda: n.act("poll", {"ticket": t, "wait_s": 0})["state"] in ("killed", "exited"))
-    assert n.stopped and any(e["kind"] == "ending" and e.get("reason") == "deadline" for e in events)
+    assert n.stopped and n.winding is not None and n.winding[0] == "deadline"
 
 
 def test_a_counterpart_started_past_the_swarms_deadline_stops_at_once(tmp_path):
     from tests.swarm_world import FakeClock
 
     clock = FakeClock()
-    lead, events = _node(tmp_path, clock=clock, lead=True, node=0, deadline=clock.t - 1)
+    lead = _node(tmp_path, clock=clock, lead=True, node=0, deadline=clock.t - 1)
     lead.announce()
     lead.tick()
-    assert lead.stopped and any(e["kind"] == "ending" and e.get("reason") == "deadline" for e in events)
-    other, _ = _node(tmp_path, clock=clock, node=1, deadline=clock.t - 1)
+    assert lead.started_late and lead.stopped
+    other = _node(tmp_path, clock=clock, node=1, deadline=clock.t - 1)
     other.tick()
     assert other.stopped and "refused" in other.act("run", {"session": "a", "command": "echo late", "request": "r"})
 
@@ -662,7 +635,7 @@ def test_the_counterpart_never_adds_its_proxy_to_a_command_and_leaves_the_users_
     monkeypatch.delenv("http_proxy", raising=False)
     monkeypatch.delenv("HTTP_PROXY", raising=False)
     monkeypatch.setenv("HPCB_COUNTERPART_CRED", str(tmp_path / "credential"))
-    n, _ = _node(tmp_path, proxy="http://node-proxy.example.invalid:3128")
+    n = _node(tmp_path, proxy="http://node-proxy.example.invalid:3128")
     env = _wait_exit(n, _run(n, "a", "env | sort"))["tail"]
     assert "node-proxy.example.invalid" not in env, env                       # never added
     assert "https_proxy=http://user-own.example.invalid:8080" in env, env     # an Aurora worker's pip needs its own
@@ -685,21 +658,11 @@ def test_the_credential_is_a_private_file_written_by_a_function_and_refused_when
     assert p.stat().st_mode & 0o777 == 0o600 and counterpart.read_credential(str(p)) == "secret-value-2"
 
 
-def test_events_carry_the_counterpart_and_a_rising_seq_and_status_shows_whats_running(tmp_path):
-    from hpc_bridge import counterpart
-    from tests.swarm_world import FakeClock
-
-    clock = FakeClock()
-    n, events = _node(tmp_path, clock=clock)
-    n.announce()
-    for _ in range(3):
-        clock.advance(counterpart.HEARTBEAT_S)
-        n.tick()
-    kinds = [e["kind"] for e in events]
-    assert kinds[0] == "started" and kinds.count("heartbeat") == 3, kinds
-    assert all(e["counterpart"] == n.id and e["node"] == 1 and e["swarm"] == "swm-0123456789ab" for e in events)
-    seqs = [e["seq"] for e in events]
-    assert seqs == sorted(seqs) and len(set(seqs)) == len(seqs)
+def test_its_start_records_its_id_and_status_shows_whats_running(tmp_path):
+    n = _node(tmp_path)
+    n.announce()                                                              # how hpc-bridge learns its id
+    rec = json.loads((tmp_path / "job" / "counterparts" / "node1.json").read_text())
+    assert rec == {"node": 1, "host": "h1", "counterpart": n.id, "lead": False, "began": n.began}, rec
     t = _run(n, "sim", "sleep 300")
     st = n.act("status", {})
     assert st["running"] >= 1 and t in st["sessions"]["sim"]["running"], st   # D20: a running command is activity
@@ -710,13 +673,16 @@ def test_parse_args_reads_what_the_job_script_passes():
     from hpc_bridge import counterpart
 
     argv = ["--swarm", "swm-0123456789ab", "--job", "job-0123456789ab", "--node", "2", "--dir",
-            "/x/jobs/job-0123456789ab", "--dead-man-s", "3600", "--deadline", "1796260000", "--mailbox",
-            "0b7c9a52-1d3e-4f60-8a71-92b3c4d5e6f7", "--native", "1001.pbsserver", "--scheduler", "pbs"]
+            "/x/jobs/job-0123456789ab", "--dead-man-s", "3600", "--deadline", "1796260000",
+            "--native", "1001.pbsserver", "--scheduler", "pbs"]
     assert counterpart.parse_args(argv) == {
         "swarm_id": "swm-0123456789ab", "job_id": "job-0123456789ab", "node": 2, "dir": "/x/jobs/job-0123456789ab",
-        "dead_man_s": 3600.0, "deadline": 1796260000.0, "mailbox": "0b7c9a52-1d3e-4f60-8a71-92b3c4d5e6f7",
-        "native": "1001.pbsserver", "scheduler": "pbs", "lead": False}
+        "dead_man_s": 3600.0, "deadline": 1796260000.0, "native": "1001.pbsserver", "scheduler": "pbs",
+        "lead": False, "mailbox": None}
     assert counterpart.parse_args([*argv, "--lead"])["lead"] is True
+    # the swarm's mailbox, for its one "started" message (every build's job.sh passes it)
+    box = "0b7c9a52-1d3e-4f60-8a71-92b3c4d5e6f7"
+    assert counterpart.parse_args([*argv, "--mailbox", box])["mailbox"] == box
     with pytest.raises(SystemExit):
         counterpart.parse_args([a for a in argv if a != "1001.pbsserver"][:-3] + ["--native"])
 
@@ -758,7 +724,7 @@ async def test_the_job_starts_one_counterpart_per_node_the_first_the_lead(tmp_pa
     s = _ledger().swarm(out.swarm.swarm_id)
     for n in nodes:
         assert n.dead_man_s == 3600 and n.native == f"{swarm_job(w)['id']}.pbsserver"
-        assert n.mailbox == s["mailbox"] and n.deadline == pytest.approx(out.swarm.deadline_at, abs=1)
+        assert n.swarm_id == s["id"] and n.deadline == pytest.approx(out.swarm.deadline_at, abs=1)
 
 
 async def test_the_job_ends_when_its_lead_counterpart_exits(tmp_path, monkeypatch):
@@ -791,7 +757,8 @@ async def test_the_job_script_asks_exactly_what_the_user_confirmed(tmp_path, mon
     got = _directives(text)
     request = out.terms.request.split()[1:]                                    # after `qsub`
     asked = [" ".join(request[i:i + 2]) for i in range(0, len(request), 2)]
-    assert asked == ["-l select=4", "-l place=scatter:excl", "-l walltime=02:00:00", "-q capacity", "-A Diaspora"]
+    assert asked == ["-l select=4", "-l place=scatter:excl", "-l walltime=02:00:00", "-r n", "-q capacity",
+                     "-A Diaspora"]
     extra = [d for d in got if d not in asked]
     assert all(d in asked or d.startswith("-N hpcb-swm-") or d == "-l filesystems=home:flare" for d in got), extra
     assert set(asked) <= set(got) and "-l filesystems=home:flare" in got     # Aurora's mandatory filesystems
@@ -815,7 +782,7 @@ async def test_no_secret_is_in_any_shell_text_the_job_script_or_the_config(tmp_p
     g = _fake_globus(monkeypatch)
     w = pbs_world(tmp_path)
     await _open(w, g)
-    tok = w.exchange.token()
+    tok = w.exchange.adopted[-1]                                              # the swarm's, from the user's sign-in
     assert not any(tok in c for c in w.login.commands)                       # never a shell's text (ps on the login)
     assert tok not in Path(swarm_job(w)["script_path"]).read_text()
     cfg = counterpart_dir(w) / "counterpart.json"
@@ -834,8 +801,8 @@ async def test_the_counterpart_is_laid_down_once_from_the_shipped_file(tmp_path,
     shipped = (SRC / "counterpart.py").read_bytes()
     assert hashlib.sha256((d / "counterpart.py").read_bytes()).digest() == hashlib.sha256(shipped).digest()
     cfg = read_json(d / "counterpart.json")
-    assert cfg["exchange"] == w.exchange.url and cfg.get("heartbeat_s") == 30
-    assert "mailbox" not in cfg                                                # a swarm's own: in its job's argv
+    assert cfg == {"exchange": w.exchange.url}                                 # nothing else: a swarm's own is in
+                                                                               # its job's argv
     uv = (w.home / "uv.calls").read_text()
     assert "uv venv" in uv and re.search(r"pip install .*academy-py==\d", uv), uv
     await _open(w, g, agents=2)                                                # a second swarm: nothing rebuilt
@@ -858,7 +825,7 @@ async def test_collecting_the_users_confirmation_submits_one_job_and_reserves_it
     s = led.swarm(sid)
     job = led.job(s["job_id"])
     assert job["source"] == "swarm" and job["nodes"] == 4 and job["native_id"] == out.job.native_id
-    assert s["mailbox"] and s["state"] == "open"
+    assert s["state"] == "open"
     env = led.envelope(s["envelope_id"])
     assert env["cap"] == pytest.approx(out.terms.cap) and env["approved_by"] == sid
     nodes = _rows("swarm_node", swarm_id=sid)
@@ -1127,8 +1094,7 @@ async def test_a_job_still_queued_at_the_deadline_ends_as_soon_as_it_starts(tmp_
     nodes = w.exchange.start(w)
     w.exchange.tick()
     lead = next(n for n in nodes if n.lead)
-    assert lead.stopped and all(n.stopped for n in nodes)
-    assert any(e["kind"] == "ending" and e.get("reason") == "deadline" for e in w.exchange.events)
+    assert lead.stopped and all(n.stopped for n in nodes) and lead.started_late
     assert _settle(lambda: _job_ended(w))                                     # the lead exited: so did the job
 
 
@@ -1380,7 +1346,7 @@ async def test_a_silent_counterpart_is_a_bounded_failure_and_its_node_reads_lost
     out = await _on(w, W1, got.handle, "hostname")
     assert out.phase == "failed" and "answer" in (out.notice or ""), out
     assert swarm_nodes.CALL_TIMEOUT_S <= time.monotonic() - t0 < 5            # the fake waits out the bound
-    w.clock.advance(4 * 30)                                                    # past 3 missed heartbeats
+    w.clock.advance(swarm_nodes.SILENT_S + 1)                                  # past 3 missed renewals
     w.exchange.tick()
     await swarm_nodes.tick(w.app)
     st = await _as(w.app, COORD, "status", id=sid)
@@ -1408,7 +1374,7 @@ async def test_the_owner_renews_every_counterpart_and_none_fires_while_it_does(t
         w.exchange.tick()
     renewed = {c[0] for c in w.exchange.calls if c[1] == "renew"}
     assert renewed == set(w.exchange.nodes)
-    assert not [e for e in w.exchange.events if e["kind"] in ("lease_stale", "ending")]
+    assert not _wound_down(w)
     assert swarm_job(w)["state"] == "RUNNING"
 
 
@@ -1436,7 +1402,7 @@ async def test_a_swarm_outlives_a_laptop_asleep_overnight(tmp_path, monkeypatch)
     assert (await _on(w, W1, h, "sleep 600")).phase == "running"             # a simulation, Waiting on it overnight
     w.clock.advance(10 * 3600)                                                 # asleep 10 h: no tick, no renewal
     w.exchange.tick()
-    assert not [e for e in w.exchange.events if e["kind"] in ("lease_stale", "ending")]
+    assert not _wound_down(w)
     await swarm_nodes.tick(w.app)                                              # the laptop wakes
     assert swarm_job(w)["state"] == "RUNNING" and _ledger().swarm(sid)["state"] == "open"
     for n in w.exchange.nodes.values():
@@ -1502,7 +1468,7 @@ async def test_at_its_deadline_the_swarm_drains_and_its_job_ends(tmp_path, monke
     assert _ledger().swarm(sid)["state"] == "closed"
 
 
-async def test_a_second_processs_open_leaves_the_counterparts_events_to_the_swarms_owner(tmp_path, monkeypatch):
+async def test_a_second_processs_open_leaves_the_counterparts_to_the_swarms_owner(tmp_path, monkeypatch):
     from hpc_bridge import swarm_nodes
     from tests.swarm_world import new_server
 
@@ -1516,10 +1482,9 @@ async def test_a_second_processs_open_leaves_the_counterparts_events_to_the_swar
     w2 = new_server(w, first_gone=False)
     out = await _as(w2.app, COORD, "open_swarm", swarm_id=sid)                 # …collected (and owned) in server B
     assert out.phase == "open", out
-    box = _ledger().swarm(sid)["mailbox"]
     w.exchange.start(w)
     await swarm_nodes.tick(w.app)                                              # A is not the owner: it takes nothing
-    assert len(w.exchange.boxes[box]) == 4
+    assert not [n for n in _ledger().swarm_nodes(sid) if n.get("counterpart")]
     await swarm_nodes.tick(w2.app)
     st = await _as(w2.app, COORD, "status", id=sid)
     assert sorted(n.state for n in st.swarm.nodes) == ["free"] * 4, st.swarm.nodes
@@ -1550,7 +1515,7 @@ async def test_when_the_owner_dies_mid_simulation_another_process_takes_over_on_
             w.clock.advance(swarm_nodes.RENEW_S)
             await _ticks(w2.app, 1)
             w.exchange.tick()
-        assert not [e for e in w.exchange.events if e["kind"] in ("lease_stale", "ending")]
+        assert not _wound_down(w)
         st = await _as(w2.app, COORD, "status", id=sid)
         assert swarm_job(w)["state"] == "RUNNING" and not [n for n in st.swarm.nodes if n.state == "lost"]
         assert (await _as(w2.app, W1, "status", id=sid)).swarm.nodes[0].busy_node_hours > 0

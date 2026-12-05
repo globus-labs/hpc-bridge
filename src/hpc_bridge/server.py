@@ -1458,9 +1458,13 @@ def _login_runner(app: AppCtx):
 STOP_BUDGET_S = 300.0   # a stop's whole Jobs-mode work around the block release has one deadline (review r3)
 
 
-def _swarm_question(app: AppCtx, rows: list[dict], op: str) -> EndpointStatus:
-    """A stop or teardown while a swarm's job can bill: it asks and changes nothing (swarm phase 3, D15)."""
-    named = ", ".join(f"{r['id']} (job {(_swarm_native(app, r) or 'being submitted')})" for r in rows)
+def _swarm_question(app: AppCtx, rows: list[dict], op: str, agent: Agent) -> EndpointStatus:
+    """A stop or teardown while a swarm's job can bill: it asks and changes nothing (swarm phase 3, D15), naming each
+    swarm's facility, and a swarm that is not the caller's (`swarm_nodes.callers`) as another session's."""
+    named = ", ".join(f"{r['id']} (job {(_swarm_native(app, r) or 'being submitted')} on {r.get('facility')}"
+                      + ("" if swarm_nodes.callers(agent, r) else
+                         f"; another hpc-bridge session's, coordinator {swarm_nodes._coordinator(r) or '?'}") + ")"
+                      for r in rows)
     keep = ("keeps it running to its deadline (draining, never down)" if op == "stop" else
             "tears the endpoint down and leaves the swarm's job running with no lifecycle channel from here: only its "
             "counterparts' end() and their dead-man switch end it, at the latest its walltime")
@@ -1477,14 +1481,15 @@ def _swarm_native(app: AppCtx, row: dict) -> str | None:
     return str(j["native_id"]) if j and j.get("native_id") else None
 
 
-async def _swarms_for_stop(app: AppCtx, swarms: str | None, op: str
+async def _swarms_for_stop(app: AppCtx, swarms: str | None, op: str, agent: Agent
                            ) -> tuple[EndpointStatus | None, list[dict], list[dict]]:
-    """(the question to answer, or None; the swarms kept; the swarms cancelled) for a stop or teardown."""
-    rows = swarm_nodes.live(app)
+    """(the question to answer, or None; the swarms kept; the swarms cancelled) for a stop or teardown: the swarms on
+    the endpoint it stops and the caller's own (`swarm_nodes.for_stop`), never another session's elsewhere."""
+    rows = swarm_nodes.for_stop(app, agent)
     if not rows:
         return None, [], []
     if swarms not in ("cancel", "keep"):
-        return _swarm_question(app, rows, op), [], []
+        return _swarm_question(app, rows, op, agent), [], []
     if swarms == "keep":
         return None, rows, []
     for r in rows:   # a teardown reads until each job is gone (bounded): once deleted, its endpoint reads nothing
@@ -1516,15 +1521,16 @@ def _after_swarms(app: AppCtx, st: EndpointStatus, kept: list[dict], cancelled: 
 
 
 async def _stop_endpoint(app: AppCtx, jobs: str | None = None, handoffs: str | None = None,
-                         campaigns: str | None = None, swarms: str | None = None) -> EndpointStatus:
-    if (app.state.endpoint_id is not None and swarms is None and swarm_nodes.live(app)):
-        q, _k, _c = await _swarms_for_stop(app, None, "stop")
+                         campaigns: str | None = None, swarms: str | None = None,
+                         agent: Agent = IMPLICIT) -> EndpointStatus:
+    if (app.state.endpoint_id is not None and swarms is None and swarm_nodes.for_stop(app, agent)):
+        q, _k, _c = await _swarms_for_stop(app, None, "stop", agent)
         if q is not None:
             return q
     kept: list[dict] = []
     cancelled: list[dict] = []
     if app.state.endpoint_id is not None and swarms in ("cancel", "keep"):
-        _q, kept, cancelled = await _swarms_for_stop(app, swarms, "stop")
+        _q, kept, cancelled = await _swarms_for_stop(app, swarms, "stop", agent)
     st = await _stop_endpoint_rest(app, jobs, handoffs, campaigns)
     return _after_swarms(app, st, kept, cancelled) if (kept or cancelled) else st
 
@@ -2228,14 +2234,15 @@ async def stop_endpoint(ctx: Context, jobs: Literal["cancel", "keep"] | None = N
     ask too: swarms="cancel" ends its job; swarms="keep" leaves it running to its deadline (`draining`)."""
     app = ctx.request_context.lifespan_context
     # with the reach tools off, reach work another session left open is named after the answer (hpc_bridge.reach)
-    return with_open_work(app, await _heartbeat(ctx, _stop_endpoint(app, jobs, handoffs, campaigns, swarms),
-                                                "stop_endpoint"))
+    return with_open_work(app, await _heartbeat(ctx, _stop_endpoint(app, jobs, handoffs, campaigns, swarms,
+                                                                    agent=resolve_agent(ctx)), "stop_endpoint"))
 
 
 async def _teardown_endpoint(app: AppCtx, handoffs: str | None = None,
-                             campaigns: str | None = None, swarms: str | None = None) -> EndpointStatus:
-    if app.teardown_task is None and app.state.endpoint_id is not None and swarm_nodes.live(app):
-        q, kept, cancelled = await _swarms_for_stop(app, swarms, "teardown")
+                             campaigns: str | None = None, swarms: str | None = None,
+                             agent: Agent = IMPLICIT) -> EndpointStatus:
+    if app.teardown_task is None and app.state.endpoint_id is not None and swarm_nodes.for_stop(app, agent):
+        q, kept, cancelled = await _swarms_for_stop(app, swarms, "teardown", agent)
         if q is not None:
             return q
         st = await _teardown_endpoint_rest(app, handoffs, campaigns)
@@ -2576,7 +2583,8 @@ async def teardown_endpoint(ctx: Context, handoffs: Literal["cancel", "keep"] | 
     stop_endpoint(campaigns="keep") instead). A swarm whose job can still bill makes it ask the same way (swarms=)."""
     app = ctx.request_context.lifespan_context
     # with the reach tools off, reach work another session left open is named after the answer (hpc_bridge.reach)
-    return with_open_work(app, await _heartbeat(ctx, _teardown_endpoint(app, handoffs, campaigns, swarms),
+    return with_open_work(app, await _heartbeat(ctx, _teardown_endpoint(app, handoffs, campaigns, swarms,
+                                                                        agent=resolve_agent(ctx)),
                                                 "teardown_endpoint"))
 
 
@@ -3564,11 +3572,12 @@ async def open_campaign(ctx: Context, pool: CampaignPool | None = None, envelope
 # ---- swarm phase 2: open_swarm, the swarm's budget on the user's own confirmation (hpc_bridge.swarm) ----------------
 
 async def open_swarm(ctx: Context, agents: int | None = None, walltime: str | None = None, nodes_per_agent: int = 1,
-                     job_per_agent: bool = False, queue: str | None = None, account: str | None = None,
-                     cap: float | None = None, deadline_hours: float | None = None, dead_man_minutes: int = 60,
+                     queue: str | None = None, account: str | None = None, cap: float | None = None,
+                     deadline_hours: float | None = None, dead_man_minutes: int = 60,
                      swarm_id: str | None = None) -> SwarmResult:
-    """Ask for a swarm: several agents of this harness, each holding its own nodes of ONE job they share, under one
-    budget the user confirms in their own terminal (a fresh Globus sign-in), never through this chat.
+    """Ask for a swarm: several agents of this harness, each holding its own nodes of ONE job they share, on the
+    facility bound now, under one budget the user confirms in their own terminal (a fresh Globus sign-in), never
+    through this chat.
 
     `agents` and `walltime` (HH:MM:SS) are required; `queue`, `account`, `cap`, `deadline_hours` (at most 47) and
     `dead_man_minutes` (15 to 1440: how long the job outlives silence from here) have defaults.
@@ -3578,7 +3587,7 @@ async def open_swarm(ctx: Context, agents: int | None = None, walltime: str | No
     assign_node. Meanwhile your other billed paths are refused (swarm_open). End it with cancel("swm-…")."""
     try:
         return await swarm.open_swarm(ctx.request_context.lifespan_context, resolve_agent(ctx), agents=agents,
-                                      walltime=walltime, nodes_per_agent=nodes_per_agent, job_per_agent=job_per_agent,
+                                      walltime=walltime, nodes_per_agent=nodes_per_agent,
                                       queue=queue, account=account, cap=cap, deadline_hours=deadline_hours,
                                       dead_man_minutes=dead_man_minutes, swarm_id=swarm_id)
     except Exception as exc:  # noqa: BLE001 - never crash the tool; return a structured refusal

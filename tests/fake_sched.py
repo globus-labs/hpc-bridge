@@ -632,7 +632,8 @@ def _pbs_job(j: dict[str, Any], task: Any = None) -> dict[str, Any]:
         "Resource_List": {"walltime": _hms(j["timelimit_min"]), "nodect": j["nodes"],
                           "ncpus": (j.get("ncpus") or 4) * j["nodes"],
                           "select": f"{j['nodes']}:ncpus={j.get('ncpus') or 4}"},
-        "resources_used": {"walltime": _hms(used / 60)} if raw != "PENDING" else {},
+        # `no_used`: PBS lists it with no used walltime (a force-deleted job, say)
+        "resources_used": {"walltime": _hms(used / 60)} if raw != "PENDING" and not j.get("no_used") else {},
         "comment": j.get("reason") or "",
     }
     if j.get("start_time"):
@@ -670,7 +671,7 @@ def qstat(argv: list[str], st: dict[str, Any]) -> int:
                 jobs[f"{jid}.pbsserver"] = _pbs_job(j)
             if exiting:
                 j["cancel_reads"] -= 1
-        print(json.dumps({"timestamp": int(time.time()), "pbs_version": "23.06.06", "pbs_server": "pbsserver",
+        print(json.dumps({"timestamp": int(_now()), "pbs_version": "23.06.06", "pbs_server": "pbsserver",
                           "Jobs": jobs}))
         return 0
     for jid, j in st["jobs"].items():

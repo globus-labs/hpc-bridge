@@ -160,7 +160,8 @@ async def test_the_token_writer_runs_on_an_endpoint_where_hpc_bridge_is_not_inst
     assert runner.submit_function(fn, *args) == "future"   # a second swarm in this process: registered once, sent twice
     [(source, name)] = ex.registered                  # as the real runner sends it: its source, by name
     assert ex.submitted == [("fn-1", tuple(args), None)] * 2
-    assert w.exchange.token() not in source           # the secret is an argument, never in the registered function
+    tok = w.exchange.adopted[-1]                      # the swarm's exchange token, from the user's sign-in
+    assert tok not in source                          # the secret is an argument, never in the registered function
     s = ComputeSerializer()                            # the SDK's register_source_code packs it so: header, name, source
     payload = f"{PureSourceTextInspect.identifier}{name}{PureSourceTextInspect._separator}{source}"
     task = json.dumps({"fn": payload, "args": s.serialize(args)})
@@ -171,8 +172,8 @@ async def test_the_token_writer_runs_on_an_endpoint_where_hpc_bridge_is_not_inst
                        text=True, env={"HOME": str(home), "PATH": "/usr/bin:/bin"}, timeout=120)
     assert p.returncode == 0, p.stderr[-800:]
     cred = home / ".hpc-bridge" / "counterpart" / "credential"
-    assert cred.read_text().strip() == w.exchange.token() and cred.stat().st_mode & 0o777 == 0o600
-    assert w.exchange.token() not in p.stdout                                  # it answers where, never the text
+    assert cred.read_text().strip() == tok and cred.stat().st_mode & 0o777 == 0o600
+    assert tok not in p.stdout                                                 # it answers where, never the text
 
 
 async def test_any_failure_while_submitting_closes_the_swarm_and_frees_the_coordinator(tmp_path, monkeypatch):
@@ -350,7 +351,10 @@ async def test_bound_to_another_facility_the_loop_keeps_its_swarm_and_a_stop_nam
         await _ticks(w.app, 2)
         assert _renews(w) > before                                             # still renewed
         assert any(out.job.native_id in c and "qstat" in c for c in w.login.commands[read:])   # over ITS endpoint
-        ask = await server._stop_endpoint(w.app)
+        from hpc_bridge.agents import Agent
+        from tests.test_swarm_phase2 import ROOT
+
+        ask = await server._stop_endpoint(w.app, agent=Agent(id=COORD, root=ROOT))   # the coordinator's stop
         assert ask.status == "needs_confirmation" and [s.swarm_id for s in ask.swarms] == [sid], ask
     finally:
         await _stop_loop(w.app)
@@ -382,7 +386,7 @@ async def test_a_swarm_lasts_at_most_47_hours_the_life_of_the_token_minted_at_it
 async def test_a_renewal_is_answered_while_a_long_poll_waits(tmp_path):
     from hpc_bridge import counterpart
 
-    n, _ = _node(tmp_path)
+    n = _node(tmp_path)
     t = _run(n, "a", "sleep 3")
     poll = asyncio.create_task(counterpart.serve(n, "poll", {"ticket": t, "wait_s": 20}))
     await asyncio.sleep(0.3)
@@ -432,7 +436,7 @@ async def test_at_its_deadline_a_running_swarm_drains_and_never_qdels_at_once(tm
 # ---- 8. the shell on the node ------------------------------------------------------------------------------------------
 
 def test_a_node_command_runs_under_bash_as_run_shell_does(tmp_path):
-    n, _ = _node(tmp_path)
+    n = _node(tmp_path)
     got = _wait_exit(n, _run(n, "a", '[[ 1 == 1 ]] && echo DOUBLE; case ":$SHELLOPTS:" in *:posix:*) echo POSIX;; '
                                      'esac; source /dev/null && echo SOURCED'))
     assert "DOUBLE" in got["tail"] and "SOURCED" in got["tail"] and "POSIX" not in got["tail"], got
@@ -531,7 +535,7 @@ async def test_a_session_id_that_is_not_a_plain_name_is_refused(tmp_path, monkey
     assert got.phase == "refused" and got.reason == "invalid", got
     assert len(w.exchange.calls) == sent
     (tmp_path / "direct").mkdir()
-    n, _ = _node(tmp_path / "direct")
+    n = _node(tmp_path / "direct")
     assert "refused" in n.act("run", {"session": "../../escape", "command": "true"})
     assert "refused" in n.act("run", {"session": "/tmp/abs", "command": "true"})
     assert not (tmp_path / "escape").exists()
@@ -541,7 +545,7 @@ async def test_a_session_id_that_is_not_a_plain_name_is_refused(tmp_path, monkey
 def test_a_command_group_seen_gone_is_never_signalled_again(tmp_path, monkeypatch):
     from hpc_bridge import counterpart
 
-    n, _ = _node(tmp_path)
+    n = _node(tmp_path)
     t = _run(n, "a", "true")
     assert _wait_exit(n, t)["state"] == "exited"
     assert n.running() == 0                                                    # its process group: seen gone

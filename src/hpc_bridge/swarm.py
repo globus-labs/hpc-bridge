@@ -6,8 +6,9 @@ What it is: a swarm is several agents of one harness working through one hpc-bri
 account) and its worst case, and opens only after the USER confirms those exact terms in their own terminal —
 `hpc-bridge confirm <swarm_id>`, a fresh Globus sign-in in their browser (hpc_bridge.confirm). A yes the agent relays
 (confirm_spend) never opens one: a harness can run tool calls with no prompt, so a tool call proves nothing about the
-user. Only a shared swarm (one job the agents share) is built, and only for a client that names its agents (`_meta`):
-others are refused at ask. Collecting the user's confirmation submits the swarm's one job (hpc_bridge.swarm_nodes).
+user. A swarm is one job the agents share, for a client that names its agents (`_meta`): others are refused at ask.
+Collecting the user's confirmation submits the swarm's one job (hpc_bridge.swarm_nodes), on the facility and endpoint
+it was asked on, and nowhere else.
 While a swarm is open, every other agent of it is refused spend, and its coordinator's other billed paths are refused
 too (`swarm_open`: the swarm's budget is the one the user confirmed). It ends at its deadline — its token's iat (the
 user's sign-in) plus the terms' deadline_hours —, when its coordinator cancels it (`cancel("swm-…")`) or the user
@@ -147,24 +148,25 @@ def _count(name: str, v: Any, *, what: str) -> int:
 
 
 def _request_line(scheduler: str, nodes: int, walltime: str, queue: str | None, account: str | None) -> str:
-    """The job as a user would submit it (whole nodes: an agent's node is its own)."""
+    """The job as a user would submit it (whole nodes: an agent's node is its own), never requeued (`-r n`,
+    `--no-requeue`): a rerun would bill a second walltime past the worst case the user confirmed."""
     if scheduler == "pbs":   # one whole node per chunk (scatter:excl), as Aurora's own examples ask
-        parts = ["qsub", f"-l select={nodes}", "-l place=scatter:excl", f"-l walltime={walltime}"]
+        parts = ["qsub", f"-l select={nodes}", "-l place=scatter:excl", f"-l walltime={walltime}", "-r n"]
         parts += [f"-q {queue}"] if queue else []
         parts += [f"-A {account}"] if account else []
     else:
-        parts = ["sbatch", f"--nodes={nodes}", "--exclusive", f"--time={walltime}"]
+        parts = ["sbatch", f"--nodes={nodes}", "--exclusive", f"--time={walltime}", "--no-requeue"]
         parts += [f"--partition={queue}"] if queue else []
         parts += [f"--account={account}"] if account else []
     return " ".join(parts)
 
 
-def terms_for(app: AppCtx, *, agents: Any, walltime: Any, nodes_per_agent: Any = 1, job_per_agent: Any = False,
-              queue: Any = None, account: Any = None, cap: Any = None, deadline_hours: Any = None,
-              dead_man_minutes: Any = 60, coordinator: str = "") -> SwarmTerms:
-    """open_swarm's arguments, checked, as the swarm's terms — the coordinator's agent id among them, so the user's
-    confirmation covers who asked. Refused by name (SwarmRefusal, `invalid`). Separate mode is refused by open_swarm
-    (and at collect): not built yet."""
+def terms_for(app: AppCtx, *, agents: Any, walltime: Any, nodes_per_agent: Any = 1, queue: Any = None,
+              account: Any = None, cap: Any = None, deadline_hours: Any = None, dead_man_minutes: Any = 60,
+              coordinator: str = "") -> SwarmTerms:
+    """open_swarm's arguments, checked, as the swarm's terms: ONE job of agents × nodes_per_agent nodes the agents
+    share — the coordinator's agent id among them, so the user's confirmation covers who asked. Refused by name
+    (SwarmRefusal, `invalid`)."""
     n_agents = _count("agents", agents, what="how many agents may hold nodes at once")
     per_agent = _count("nodes_per_agent", nodes_per_agent, what="the nodes each agent holds")
     lo, hi = DEAD_MAN_MINUTES
@@ -181,7 +183,6 @@ def terms_for(app: AppCtx, *, agents: Any, walltime: Any, nodes_per_agent: Any =
     wall_h = float(_parse_hhmmss(wt)) / 3600.0
     if wall_h <= 0:
         raise SwarmRefusal("invalid", "walltime must be more than 0, as HH:MM:SS")
-    one_job_each = bool(job_per_agent)
     try:
         deadline = wall_h if deadline_hours is None else float(deadline_hours)
     except (TypeError, ValueError):
@@ -192,8 +193,7 @@ def terms_for(app: AppCtx, *, agents: Any, walltime: Any, nodes_per_agent: Any =
     if wall_h > deadline + 1e-9:
         raise SwarmRefusal("invalid", f"walltime {wt} is longer than the deadline ({deadline:g} h): ask for a shorter "
                            f"walltime or a later deadline_hours (at most {MAX_DEADLINE_H:g})")
-    n_jobs = n_agents if one_job_each else 1
-    per_job = per_agent if one_job_each else n_agents * per_agent
+    n_jobs, per_job = 1, n_agents * per_agent   # one job the agents share
     try:
         spec = jobs.spec_of(app, command="true", session_id="default", account=account, partition=queue,
                             nodes=per_job, cores=None, memory_gb=None, gpus=None, whole_node=True, walltime=wt,
@@ -220,7 +220,7 @@ def terms_for(app: AppCtx, *, agents: Any, walltime: Any, nodes_per_agent: Any =
                               if spec.min_charge_h and spec.min_charge_h > wall_h else "")
     basis = f"{n_jobs} job(s) × {per_job} node(s) × {rate:g} per node-hour × {hours}"
     return SwarmTerms(facility=jobs.facility_key(app), scheduler=jobs.scheduler_of(app), coordinator=coordinator,
-                      agents=n_agents, nodes_per_agent=per_agent, job_per_agent=one_job_each, jobs=n_jobs,
+                      agents=n_agents, nodes_per_agent=per_agent, jobs=n_jobs,
                       nodes_per_job=per_job, walltime=wt, queue=spec.partition, account=spec.account,
                       request=_request_line(jobs.scheduler_of(app), per_job, wt, spec.partition, spec.account),
                       hours_per_agent=per_agent * wall_h, deadline_hours=deadline, cap=cap_v,
@@ -338,10 +338,13 @@ def worker_refusal(app: AppCtx, agent: Agent) -> str | None:
 
 
 def _open_rows(app: AppCtx) -> list[dict[str, Any]]:
-    """The ledger's open swarms, on any facility, before their time is up (any process's)."""
+    """The ledger's open swarms, on any facility, before their time is up (any process's). No ledger (none yet, or
+    one that cannot live on this state dir) means no swarm."""
     from . import swarm_nodes
 
-    led, now = batch.ledger_of(app), time.time()
+    led, now = batch.ledger_if_any(app), time.time()
+    if led is None:
+        return []
     out = []
     for r in led.swarms(states=("open",)):
         dl = swarm_nodes.deadline_of(led, r)
@@ -394,14 +397,19 @@ def spend_refusal(app: AppCtx, agent: Agent) -> tuple[str, str] | None:
 
 def confirm_command(swarm_id: str) -> str:
     """The command the USER runs in their own terminal: this server's own console script (the plugin's venv), else
-    this Python with the module; the state directory when it is not the default one."""
+    this Python with the module; the state directory when it is not the default one; and, always, this server's
+    exchange settings (`default`: none set) — the sign-in there asks for the scope the submit here will use, whatever
+    that terminal's own environment says."""
     exe = Path(sys.prefix) / "bin" / "hpc-bridge"
     if exe.is_file():
         base = f"{shlex.quote(str(exe))} confirm"
     else:
         base = f"{shlex.quote(sys.executable)} -m hpc_bridge.confirm"
     state = os.environ.get("HPC_BRIDGE_STATE_DIR", "").strip()
-    return f"{base} {swarm_id}" + (f" --state-dir {shlex.quote(state)}" if state else "")
+    opts = [("--state-dir", state)] if state else []
+    opts += [(flag, os.environ.get(env, "").strip() or "default") for flag, env in (
+        ("--exchange-url", "HPC_BRIDGE_EXCHANGE_URL"), ("--exchange-scope", "HPC_BRIDGE_EXCHANGE_SCOPE"))]
+    return f"{base} {swarm_id}" + "".join(f" {flag} {shlex.quote(v)}" for flag, v in opts)
 
 
 def _source_tree() -> Path | None:
@@ -427,7 +435,8 @@ def _open_answer(row: dict[str, Any], deadline_at: float, job: JobInfo | None, e
             job.native_id else (extra or "Its job is being submitted: call open_swarm(swarm_id=…) again shortly"))
     return SwarmResult(phase="open", swarm=_info(row, deadline_at=deadline_at), terms=terms, digest=row["digest"],
                        job=job, notice=(
-                           f"Swarm {sid} is open on the terms the user confirmed ({terms.request}; cap {terms.cap:g} "
+                           f"Swarm {sid} is open on the terms the user confirmed (on {terms.facility}: "
+                           f"{terms.request}; cap {terms.cap:g} "
                            f"{terms.unit}; until {_when(deadline_at)}; dead-man {terms.dead_man_minutes} min). {what}. "
                            "While it is open your other billed paths are refused and other agents may not start "
                            f"spend. End it with cancel(\"{sid}\")."))
@@ -448,12 +457,28 @@ def _question(row: dict[str, Any], *, reason: str = "out_of_band", why: str = ""
     lead = f"{why} " if why else ""
     return SwarmResult(phase="needs_confirmation", reason=reason, swarm=_info(row, as_requested=True), terms=terms,
                        digest=row["digest"], confirm_command=cmd, notice=(
-        f"{lead}Nothing is open or started. Show the user these terms — {terms.request}, {terms.jobs} job(s), worst "
+        f"{lead}Nothing is open or started. Show the user these terms — on {terms.facility}: {terms.request}, "
+        f"{terms.jobs} job(s), worst "
         f"case {terms.worst_case:g} {terms.unit}, cap {terms.cap:g}, deadline {terms.deadline_hours:g} h (a swarm "
         f"lasts {MAX_DEADLINE_H:g} h at most) — and ask "
         f"THEM to run, in their own terminal: {cmd}{alt}. It shows the terms and opens a Globus sign-in in their "
         "browser; a yes in this chat (confirm_spend) does not open a swarm. Then call open_swarm(swarm_id="
         f"\"{sid}\") to collect it." + (f" {_ends(sid)}" if reason == "confirmation_invalid" else "")))
+
+
+def _bound_elsewhere(app: AppCtx, row: dict[str, Any], terms: SwarmTerms) -> str | None:
+    """Why this server may not submit the swarm's job now: the swarm was asked for — and the user confirmed it — on
+    another facility (its signed terms name it) or through another endpoint (its row's) than the one bound now. A
+    submit takes the bound one's login shape, so it would land on a machine the user never confirmed. None: the same."""
+    here, eid = jobs.facility_key(app), app.state.endpoint_id
+    if terms.facility == here and row.get("endpoint_id") == eid:
+        return None
+    sid = row["id"]
+    return (f"Not opened, nothing was submitted here or there: swarm {sid} was asked for on {terms.facility} "
+            f"(endpoint {row.get('endpoint_id')}), and the user confirmed it there; this server is bound to {here} "
+            f"(endpoint {eid}). Connect to {terms.facility} through that endpoint again (connect_facility), then "
+            f"collect it with open_swarm(swarm_id=\"{sid}\"); or ask for a new swarm here (the user confirms it "
+            f"afresh). {_ends(sid)}")
 
 
 def _closed(row: dict[str, Any], why: str) -> SwarmResult:
@@ -497,11 +522,10 @@ async def _settle(app: AppCtx, led: Ledger, row: dict[str, Any], *, collect: boo
         led.close_swarm(sid, reason="its deadline passed", drain_at=deadline)   # D15: a drain, never a qdel at once
         return _closed(led.swarm(sid) or row, "its deadline passed")
     terms = SwarmTerms.model_validate(json.loads(row["terms"]))
+    if not row.get("job_id") and (other := _bound_elsewhere(app, row, terms)) is not None:   # a submit would go there
+        return SwarmResult(phase="refused", reason="other_facility",
+                           swarm=_info(row, as_requested=row["state"] != "open"), notice=other)
     if row["state"] == "requested":
-        if terms.job_per_agent:   # separate mode is not built: such a swarm is never opened, whatever wrote its row
-            led.close_swarm(sid, reason="separate mode is not built")
-            return SwarmResult(phase="refused", reason="separate_mode", swarm=_info(led.swarm(sid) or row), notice=(
-                "Separate mode (job_per_agent=True) isn't built yet: this swarm is closed. Ask for a shared swarm."))
         if (over := swarm_nodes.ceiling_refusal(app, terms)) is not None:
             return SwarmResult(phase="refused", reason="envelope_ceiling", swarm=_info(row, as_requested=True),
                                notice=f"Not opened, nothing was submitted: {over}.")
@@ -510,7 +534,7 @@ async def _settle(app: AppCtx, led: Ledger, row: dict[str, Any], *, collect: boo
     got = await swarm_nodes.ensure_job(app, row, deadline)
     swarm_nodes.ensure_loop(app)
     row = led.swarm(sid) or row
-    if got.reason in ("submit_failed", "no_exchange", "envelope_ceiling", "submit_unknown"):
+    if got.reason in ("submit_failed", "no_exchange", "envelope_ceiling", "submit_unknown", "other_facility"):
         app.swarms.pop(sid, None)
         return SwarmResult(phase="refused", reason=got.reason, swarm=_info(row), notice=got.notice)
     if row["state"] != "open":
@@ -521,8 +545,8 @@ async def _settle(app: AppCtx, led: Ledger, row: dict[str, Any], *, collect: boo
 
 
 async def open_swarm(app: AppCtx, agent: Agent, *, agents: Any = None, walltime: Any = None, nodes_per_agent: Any = 1,
-                     job_per_agent: Any = False, queue: Any = None, account: Any = None, cap: Any = None,
-                     deadline_hours: Any = None, dead_man_minutes: Any = 60, swarm_id: Any = None) -> SwarmResult:
+                     queue: Any = None, account: Any = None, cap: Any = None, deadline_hours: Any = None,
+                     dead_man_minutes: Any = 60, swarm_id: Any = None) -> SwarmResult:
     """The tool's work: a new request (terms → needs_confirmation; the same request again is the same swarm), or —
     with `swarm_id` — the coordinator collecting the user's confirmation (open: its job submitted), never on a relayed
     yes."""
@@ -547,19 +571,21 @@ async def open_swarm(app: AppCtx, agent: Agent, *, agents: Any = None, walltime:
     if _no_facility_bound(app):
         return SwarmResult(phase="refused", reason="no_facility", notice=(
             "No facility is connected: connect_facility first, then ask for the swarm again. Nothing was recorded."))
+    if not jobs._can_reach(app):   # its counterpart is laid down, and its job submitted and read, over the login shape
+        return SwarmResult(phase="refused", reason="no_login_shape", notice=(
+            "A swarm needs the endpoint's free login shape — its counterpart is laid down, and its job submitted and "
+            "read, through it — and this one has none (a facility's multi-user endpoint) or is not up yet. Use "
+            "run_batch on a confirmed block instead, or ask on an endpoint hpc-bridge stood up over SSH. Nothing was "
+            "recorded."))
     if agent.implicit:
         return SwarmResult(phase="refused", reason="one_agent", notice=(
             "A swarm is for a harness that names each of its agents (in its requests' MCP _meta); this client names "
             "none, so it is one agent and could never use a swarm's nodes. Run its work with ensure_endpoint_up and "
             "run_shell, or submit_job. Nothing was recorded."))
-    if job_per_agent:
-        return SwarmResult(phase="refused", reason="separate_mode", notice=(
-            "Separate mode (job_per_agent=True: a job per agent) isn't built yet: use a shared swarm "
-            "(job_per_agent=False: one job the agents share). Nothing was recorded."))
     try:
-        terms = terms_for(app, agents=agents, walltime=walltime, nodes_per_agent=nodes_per_agent,
-                          job_per_agent=job_per_agent, queue=queue, account=account, cap=cap,
-                          deadline_hours=deadline_hours, dead_man_minutes=dead_man_minutes, coordinator=agent.id)
+        terms = terms_for(app, agents=agents, walltime=walltime, nodes_per_agent=nodes_per_agent, queue=queue,
+                          account=account, cap=cap, deadline_hours=deadline_hours,
+                          dead_man_minutes=dead_man_minutes, coordinator=agent.id)
     except SwarmRefusal as exc:
         return SwarmResult(phase="refused", reason=exc.reason, notice=f"{exc.notice}. Nothing was recorded.")
     if (over := swarm_nodes.ceiling_refusal(app, terms)) is not None:

@@ -4,11 +4,13 @@ What it is: a facility whose login shape is this machine's bash with a fake PBS 
 Aurora in small: whole-node queues billed per node-hour, one with a minimum charge — plus three stand-ins for what a
 laptop cannot reach:
 - `FakeExchange`: the Academy exchange. It hosts REAL counterparts (`hpc_bridge.counterpart.Node`, the shipped file's
-  own core) in this process and routes the core's bounded calls to them; each counterpart's events land in the mailbox
-  its job script named (one per swarm: `new_mailbox()`), and only `drain(mailbox)` takes them out. A counterpart in
-  `dead` never answers: a call to it waits out its timeout, then raises TimeoutError. One in `lose_answer` runs the
-  call and the answer is lost on the way back (the same wait, then TimeoutError), once. With `deaf` set, hpc-bridge's
-  own listener is dead: every call still reaches its counterpart and runs; every answer and event is lost.
+  own core) in this process and routes the core's bounded calls to them. Each counterpart pushes one "started" message
+  at its start, into the swarm's mailbox its job script names (`new_mailbox()`); the mailboxes live on the exchange,
+  so any server's view reads them (`read_started(mailbox, keep)`, each message once, handed to `keep`). A counterpart in `dead` never answers (nor
+  sends): a call to it waits out its timeout, then raises TimeoutError. One in `lose_answer` runs the call and the
+  answer is lost on the way back (the same wait, then TimeoutError), once. With `deaf` set, hpc-bridge's own listener
+  is dead: every call still reaches its counterpart and runs; every answer is lost. A mailbox's read still takes its
+  messages (the real one listens on a transport of its own).
   `reconnect()` (hpc-bridge rebuilding its client) is counted in `reconnects`; with `heals_on_reconnect` it ends `deaf`.
 - the job's start (`FakeExchange.start`): what PBS does when the swarm's job runs — the fake scheduler marks it running
   (its `stime` the world's clock) and the FROZEN job.sh hpc-bridge submitted runs under bash, with a nodefile,
@@ -201,33 +203,26 @@ def _stubs(root: Path) -> Path:
 # ---- the exchange --------------------------------------------------------------------------------------------------
 
 class FakeExchange:
-    """The Academy exchange, as the core uses it (hpc_bridge.exchange.Exchange): `url`; `new_mailbox()` (a collector
-    mailbox of ours: one per swarm); `token()` (the bearer token the counterparts' 0600 file holds; a new one after
-    `rotate()`); `call(counterpart, action, args, timeout=…)` (bounded: a counterpart in `dead`, or none, answers
-    nothing — the call waits out `timeout` and raises TimeoutError; one in `lose_answer` runs the call, then the same);
-    `drain(mailbox)` (that mailbox's events since its last drain). `calls` records every call, `events` every event
-    delivered (a log: draining does not empty it).
-
-    A server holds a `view()` of it, as a process holds its own exchange client: a mailbox lives in the process that
-    made it (the real collector is an agent run in that process), so only that view drains it — another server, a
-    later one after a restart included, never sees those events."""
+    """The Academy exchange, as the core uses it (hpc_bridge.exchange.Exchange): `url`; `adopt_token(tok, …)` (the
+    swarm's token, from the user's sign-in, recorded in `adopted`: the counterparts' 0600 file holds the same);
+    `call(counterpart, action, args, timeout=…)` (bounded: a counterpart in `dead`, or none, answers nothing — the call
+    waits out `timeout` and raises TimeoutError; one in `lose_answer` runs the call, then the same). `calls` records
+    every call. A server holds a `view()` of it, as a process holds its own exchange client."""
 
     url = "https://exchange.example.invalid/v1"
 
     def __init__(self, clock: FakeClock) -> None:
         self.clock = clock
         self.nodes: dict[str, Any] = {}
-        self.boxes: dict[str, list[dict]] = {}
-        self.events: list[dict] = []
         self.dead: set[str] = set()
         self.lose_answer: set[str] = set()
         self.deaf = False
         self.heals_on_reconnect = False
         self.reconnects = 0
         self.calls: list[tuple[str, str, dict]] = []
-        self._token = "xtok-0001-not-a-real-token"
-        self.n_tokens = 1
-        self.expires_in = 48 * 3600.0    # a token's life from when it is minted (a test may shorten it)
+        self.boxes: dict[str, list[dict]] = {}   # the swarms' mailboxes, on the exchange: what waits in each
+        self.ended: list[str] = []               # the mailboxes hpc-bridge terminated (`end_mailbox`)
+        self.end_fails: str | None = None        # set: `end_mailbox` fails with it (the exchange unreachable)
         self.adopted: list[str] = []    # the tokens hpc-bridge's own client was told to use (adopt_token)
         self.started: list[list[str]] = []
         self._sched: Any = None
@@ -238,17 +233,17 @@ class FakeExchange:
         self.boxes[box] = []
         return box
 
-    def token(self) -> str:
-        return self._token
+    async def read_started(self, mailbox: str, keep) -> None:
+        # deaf or not: the real read listens on a transport of its own, not hpc-bridge's dead listener
+        # (tests/test_exchange_cut.py pins it against Academy's own server)
+        while self.boxes.get(mailbox):
+            keep(self.boxes[mailbox].pop(0))   # read: off the exchange, handed over at once
 
-    def token_expiry(self) -> float:
-        """When the token `token()` last gave expires (the world's clock)."""
-        return self.clock.t + self.expires_in
-
-    def rotate(self) -> str:
-        self.n_tokens += 1
-        self._token = f"xtok-{self.n_tokens:04d}-not-a-real-token"
-        return self._token
+    async def end_mailbox(self, mailbox: str) -> None:
+        if self.end_fails:
+            raise ConnectionError(self.end_fails)
+        self.boxes.pop(mailbox, None)
+        self.ended.append(mailbox)
 
     async def call(self, counterpart: str, action: str, args: dict, *, timeout: float = 10.0) -> dict:
         self.calls.append((counterpart, action, dict(args)))
@@ -273,31 +268,19 @@ class FakeExchange:
         if self.heals_on_reconnect:
             self.deaf = False
 
-    def deliver(self, mailbox: str, ev: dict) -> None:
-        """A counterpart's push: it reaches the mailbox its job named unless that counterpart is cut off (`dead`)."""
-        if ev.get("counterpart") in self.dead or self.deaf:
-            return
-        self.events.append(ev)
-        self.boxes.setdefault(mailbox, []).append(ev)
-
-    async def drain(self, mailbox: str) -> list[dict]:
-        out = self.boxes.get(mailbox, [])
-        self.boxes[mailbox] = []
-        return out
-
     def adopt_token(self, tok: str, expires_at: float | None = None) -> None:
         """hpc-bridge's own calls switch to `tok` (a swarm's, from the user's confirmation): recorded."""
         self.adopted.append(tok)
 
     def view(self) -> _ProcessClient:
-        """One server process's client of this exchange (its own mailboxes)."""
+        """One server process's client of this exchange."""
         return _ProcessClient(self)
 
     def by_node(self, i: int) -> Any:
         return next(n for n in self.nodes.values() if n.node == i)
 
     def tick(self) -> None:
-        """Each counterpart's own timer runs (heartbeats, command exits, the deadline, the dead-man switch)."""
+        """Each counterpart's own timer runs (the deadline, the dead-man switch)."""
         for n in list(self.nodes.values()):
             n.tick()
         self._reap()
@@ -350,36 +333,23 @@ class FakeExchange:
             kw = counterpart.parse_args(args[1:])      # args[0]: the shipped counterpart.py
             if kw["node"] in skip:
                 continue
-            box = kw["mailbox"]
-            node = counterpart.Node(**kw, host=host or hosts[0], clock=self.clock, proxy=cfg.get("proxy"),
-                                    push=lambda ev, box=box: self.deliver(box, ev))
+            node = counterpart.Node(**kw, host=host or hosts[0], clock=self.clock, proxy=cfg.get("proxy"))
             self.nodes[node.id] = node
             made.append(node)
         for node in made:
             node.announce()
+            if node.mailbox:   # its one message, through the exchange (main() sends it after announce)
+                self.boxes.setdefault(node.mailbox, []).append(node.started())
         self._reap()
         return made
 
 
 class _ProcessClient:
-    """A server process's client of the FakeExchange: the calls and the token are the exchange's; the mailboxes it
-    made are its own (only it drains them)."""
+    """A server process's client of the FakeExchange: the calls and the token are the exchange's."""
 
     def __init__(self, hub: FakeExchange) -> None:
         self.hub = hub
         self.url = hub.url
-        self.mine: set[str] = set()
-
-    def new_mailbox(self) -> str:
-        box = self.hub.new_mailbox()
-        self.mine.add(box)
-        return box
-
-    def token(self) -> str:
-        return self.hub.token()
-
-    def token_expiry(self) -> float:
-        return self.hub.token_expiry()
 
     def adopt_token(self, tok: str, expires_at: float | None = None) -> None:
         self.hub.adopt_token(tok, expires_at)
@@ -390,8 +360,14 @@ class _ProcessClient:
     async def call(self, counterpart: str, action: str, args: dict, *, timeout: float = 10.0) -> dict:
         return await self.hub.call(counterpart, action, args, timeout=timeout)
 
-    async def drain(self, mailbox: str) -> list[dict]:
-        return await self.hub.drain(mailbox) if mailbox in self.mine else []
+    def new_mailbox(self) -> str:
+        return self.hub.new_mailbox()
+
+    async def read_started(self, mailbox: str, keep) -> None:
+        await self.hub.read_started(mailbox, keep)
+
+    async def end_mailbox(self, mailbox: str) -> None:
+        await self.hub.end_mailbox(mailbox)
 
 
 def swarm_job(w: SimpleNamespace) -> dict:
@@ -440,7 +416,7 @@ def pbs_world(tmp: Path, *, partitions: tuple[PartitionShape, ...] = (CAPACITY, 
 
     app.runner_factory = factory
     w.exchange = exchange or FakeExchange(clock)
-    app.exchange = w.exchange.view()      # this server process's own client (its own mailboxes)
+    app.exchange = w.exchange.view()      # this server process's own client
     return w
 
 

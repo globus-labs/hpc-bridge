@@ -10,7 +10,7 @@ These tests run REAL Academy (client, Runtime and its own exchange server, `acad
 they pin (each written failing first, against 8eed39b):
 (1) the guarded listen survives a cut and delivers the next message;
 (2) the counterpart's Runtime (the shipped file's own `main()`, run as the node runs it) keeps running across a cut;
-(3) hpc-bridge's exchange client keeps receiving replies (and its collector events) across a cut.
+(3) hpc-bridge's exchange client keeps receiving replies across a cut.
 And a STALL (round 3b, written failing first against 8267cde): a half-open stream (a laptop's sleep, a proxy or NAT
 dropping its state silently) sends nothing more and raises nothing — Academy's default client timeout has no read
 bound, so its listen waited forever. Both ends now bound a read (`counterpart.SOCK_READ_S`; the hosted exchange pings
@@ -18,6 +18,12 @@ every 15 s), and the guard reconnects on the timeout too:
 (4) the guarded listen survives a stall and delivers the next message;
 (5) the counterpart's Runtime keeps answering across a stall;
 (6) hpc-bridge's exchange client keeps receiving replies across a stall.
+And the one "started" message (the slice-7 fix's round 2, the user's decision): (7) the shipped counterpart's `main()`,
+run as the node runs it, sends its id to a swarm's mailbox that hpc-bridge made (`AcademyExchange.new_mailbox`), and
+ANOTHER hpc-bridge client — a restart, a takeover — reads it there (`read_started`), once; and (slice 7, round 3)
+(8) that read listens on a transport of its own, so it takes the message even while the client's own listen stream
+is stalled, and the confirming call then gets no answer: what the read took must be kept (swarm_nodes._hear_started),
+and tests/swarm_world.py's `deaf` read takes it too.
 """
 from __future__ import annotations
 
@@ -184,7 +190,7 @@ def _counterpart_home(tmp_path: Path, url: str, *, sock_read_s: float | None = N
     if sock_read_s is not None:
         text = text.replace("SOCK_READ_S = 60.0", f"SOCK_READ_S = {sock_read_s}")
     (d / "counterpart.py").write_text(text)
-    (d / "counterpart.json").write_text(json.dumps({"exchange": url, "heartbeat_s": 30}))
+    (d / "counterpart.json").write_text(json.dumps({"exchange": url}))
     job = tmp_path / "job"
     job.mkdir()
     return home, job
@@ -201,7 +207,7 @@ async def test_the_counterparts_runtime_keeps_running_across_a_cut(tmp_path, ung
     home, job = _counterpart_home(tmp_path, url)
     argv = [sys.executable, "-I", str(home / ".hpc-bridge" / "counterpart" / "counterpart.py"),
             "--swarm", "swm-0123456789ab", "--job", "job-cut", "--node", "0", "--dir", str(job),
-            "--dead-man-s", "600", "--deadline", str(int(time.time()) + 600), "--mailbox", str(uuid.uuid4()),
+            "--dead-man-s", "600", "--deadline", str(int(time.time()) + 600),
             "--native", "9156633", "--lead"]
     log = (tmp_path / "counterpart.log").open("w")
     proc = subprocess.Popen(argv, env={"HOME": str(home), "PATH": os.environ.get("PATH", "/usr/bin:/bin")},
@@ -237,8 +243,6 @@ async def test_the_counterparts_runtime_keeps_running_across_a_cut(tmp_path, ung
 async def test_hpc_bridges_exchange_client_keeps_receiving_replies_across_a_cut(unguarded):
     from academy.agent import Agent, action
     from academy.exchange.cloud.client import HttpExchangeFactory
-    from academy.handle import Handle
-    from academy.identifier import AgentId
     from academy.runtime import Runtime, RuntimeConfig
     from academy.serialize import SerializationStrategy
 
@@ -260,24 +264,14 @@ async def test_hpc_bridges_exchange_client_keeps_receiving_replies_across_a_cut(
         allowed_deserializers={JSON}, default_serializer=JSON)).run_until_complete())
     hb = AcademyExchange(url, None)
     try:
-        box = await hb.new_mailbox()
-        collector = Handle(AgentId(uid=uuid.UUID(box), name=None, role="agent"), exchange=other,
-                           request_serializer=JSON)
         assert await hb.call(str(reg.agent_id.uid), "status", {}, timeout=20) == {"answered": "status"}
-        await asyncio.wait_for(collector.action("event", {"kind": "heartbeat", "n": 1}), 20)
-        await _until(lambda: bool(hb._boxes.get(box)), what="the first event never reached the collector")
-        mine = [str(hb._client.client_id.uid), box]          # hpc-bridge's own streams: its client's, its collector's
-        assert all(ex.streams(b) == 1 for b in mine), ex.boxes()
-        await _cut_and_wait(ex, *mine)
+        mine = str(hb._client.client_id.uid)                 # hpc-bridge's one stream: its client's (no collector)
+        assert ex.streams(mine) == 1, ex.boxes()
+        await _cut_and_wait(ex, mine)
         assert await hb.call(str(reg.agent_id.uid), "status", {}, timeout=20) == {"answered": "status"}
-        await asyncio.wait_for(collector.action("event", {"kind": "heartbeat", "n": 2}), 20)
-        await _until(lambda: [e.get("n") for e in hb._boxes.get(box, [])] == [1, 2],
-                     what="the event after the cut never reached the collector")
     finally:
         node.cancel()
-        for t in (node, *hb._runtimes):
-            t.cancel()
-        await asyncio.gather(node, *hb._runtimes, return_exceptions=True)
+        await asyncio.gather(node, return_exceptions=True)
         for c in (hb._client, other):
             if c is not None:   # a client whose listener died re-raises its error here: the test said what failed
                 await asyncio.gather(c.close(), return_exceptions=True)
@@ -341,7 +335,7 @@ async def test_the_counterparts_runtime_keeps_answering_across_a_stalled_stream(
     home, job = _counterpart_home(tmp_path, url, sock_read_s=1.0)
     argv = [sys.executable, "-I", str(home / ".hpc-bridge" / "counterpart" / "counterpart.py"),
             "--swarm", "swm-0123456789ab", "--job", "job-stall", "--node", "0", "--dir", str(job),
-            "--dead-man-s", "600", "--deadline", str(int(time.time()) + 600), "--mailbox", str(uuid.uuid4()),
+            "--dead-man-s", "600", "--deadline", str(int(time.time()) + 600),
             "--native", "9156633", "--lead"]
     log = (tmp_path / "counterpart.log").open("w")
     proc = subprocess.Popen(argv, env={"HOME": str(home), "PATH": os.environ.get("PATH", "/usr/bin:/bin")},
@@ -402,10 +396,109 @@ async def test_hpc_bridges_exchange_client_keeps_receiving_replies_across_a_stal
         await _stall_and_wait(ex, str(hb._client.client_id.uid))               # hpc-bridge's own stream
         assert await hb.call(str(reg.agent_id.uid), "status", {}, timeout=10) == {"answered": "status"}
     finally:
-        for t in (node, *hb._runtimes):
-            t.cancel()
-        await asyncio.gather(node, *hb._runtimes, return_exceptions=True)
+        node.cancel()
+        await asyncio.gather(node, return_exceptions=True)
         for c in (hb._client, other):
             if c is not None:
                 await asyncio.gather(c.close(), return_exceptions=True)
+        await ex.stop()
+
+
+# ---- (7) the one "started" message, through a swarm's mailbox that outlives its maker ------------------------------
+
+async def test_a_counterparts_started_message_waits_in_the_swarms_mailbox_for_any_later_client(tmp_path):
+    from hpc_bridge.exchange import AcademyExchange
+
+    ex = CuttingExchange()
+    url = await ex.start()
+    maker, later = AcademyExchange(url, None), AcademyExchange(url, None)
+    home, job = _counterpart_home(tmp_path, url)
+    proc = log = None
+    try:
+        box = await maker.new_mailbox()                                         # at the submit, by the first server
+        await asyncio.gather(maker._client.close(), return_exceptions=True)    # …which then goes away
+        argv = [sys.executable, "-I", str(home / ".hpc-bridge" / "counterpart" / "counterpart.py"),
+                "--swarm", "swm-0123456789ab", "--job", "job-box", "--node", "0", "--dir", str(job),
+                "--dead-man-s", "600", "--deadline", str(int(time.time()) + 600), "--mailbox", box,
+                "--native", "9156633", "--lead"]
+        log = (tmp_path / "counterpart.log").open("w")
+        proc = subprocess.Popen(argv, env={"HOME": str(home), "PATH": os.environ.get("PATH", "/usr/bin:/bin")},
+                                stdout=log, stderr=subprocess.STDOUT, cwd=str(job))
+        rec = job / "counterparts" / "node0.json"
+        await _until(lambda: rec.exists() or proc.poll() is not None, s=60, what="the counterpart never started")
+        assert proc.poll() is None, (tmp_path / "counterpart.log").read_text()[-2000:]
+        cp = json.loads(rec.read_text())["counterpart"]
+        got: list = []
+        end = time.monotonic() + 20
+        while not got and time.monotonic() < end:                               # the restarted server's looks
+            await later.read_started(box, got.append)
+        assert [(m["counterpart"], m["node"], m["swarm"]) for m in got] == [(cp, 0, "swm-0123456789ab")], got
+        again: list = []
+        await later.read_started(box, again.append)
+        assert again == []                                                      # read once
+        assert (await later.call(cp, "status", {}, timeout=20))["node"] == 0    # and it answers: renewals can begin
+        await later.end_mailbox(box)                                            # the swarm closed: its mailbox goes
+        await later.end_mailbox(box)                                            # (again: nothing)
+        await later.call(cp, "end", {}, timeout=20)
+        await _until(lambda: proc.poll() is not None, s=30, what="the counterpart did not exit at end()")
+    finally:
+        if proc is not None and proc.poll() is None:
+            proc.kill()
+        if proc is not None:
+            proc.wait(timeout=10)
+        if log is not None:
+            log.close()
+        for c in (maker._client, later._client):
+            if c is not None:
+                await asyncio.gather(c.close(), return_exceptions=True)
+        await ex.stop()
+
+
+# ---- (8) the read takes the message while hpc-bridge's own listener is stalled ---------------------------------------
+
+async def test_a_mailbox_read_takes_the_message_while_the_clients_listener_is_stalled(tmp_path):
+    from hpc_bridge.exchange import AcademyExchange
+
+    ex = CuttingExchange()
+    url = await ex.start()
+    maker, later = AcademyExchange(url, None), AcademyExchange(url, None)
+    home, job = _counterpart_home(tmp_path, url)
+    proc = log = None
+    try:
+        box = await maker.new_mailbox()
+        argv = [sys.executable, "-I", str(home / ".hpc-bridge" / "counterpart" / "counterpart.py"),
+                "--swarm", "swm-0123456789ab", "--job", "job-box", "--node", "0", "--dir", str(job),
+                "--dead-man-s", "600", "--deadline", str(int(time.time()) + 600), "--mailbox", box,
+                "--native", "9156633", "--lead"]
+        log = (tmp_path / "counterpart.log").open("w")
+        proc = subprocess.Popen(argv, env={"HOME": str(home), "PATH": os.environ.get("PATH", "/usr/bin:/bin")},
+                                stdout=log, stderr=subprocess.STDOUT, cwd=str(job))
+        rec = job / "counterparts" / "node0.json"
+        await _until(lambda: rec.exists() or proc.poll() is not None, s=60, what="the counterpart never started")
+        assert proc.poll() is None, (tmp_path / "counterpart.log").read_text()[-2000:]
+        cp = json.loads(rec.read_text())["counterpart"]
+        await asyncio.sleep(2.0)                                                # its one message is in the mailbox
+        me = str((await later._user()).client_id.uid)                           # the client and its listener
+        await _until(lambda: ex.streams(me) >= 1, s=10, what="no listen stream of the client's")
+        ex.stalls.add(me)                                                       # its next stream: a ping, silence
+        ex.cut(me)
+        await asyncio.sleep(1.5)
+        got: list = []
+        await later.read_started(box, got.append)                              # a transport of its own: it reads
+        assert [m["counterpart"] for m in got] == [cp], got
+        with pytest.raises(TimeoutError):
+            await later.call(cp, "status", {}, timeout=3)                       # the confirm's answer: lost
+        again: list = []
+        await later.read_started(box, again.append)
+        assert again == []                                                      # gone from the exchange: kept or lost
+    finally:
+        if proc is not None and proc.poll() is None:
+            proc.kill()
+        if proc is not None:
+            proc.wait(timeout=10)
+        if log is not None:
+            log.close()
+        for c in (maker._client, later._client):
+            if c is not None:
+                await asyncio.gather(asyncio.wait_for(c.close(), 5), return_exceptions=True)
         await ex.stop()

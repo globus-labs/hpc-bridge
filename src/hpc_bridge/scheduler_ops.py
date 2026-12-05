@@ -1483,10 +1483,11 @@ def _lex(text: str, subs: list[str]) -> list[_Token]:
     return toks
 
 
-def _group(toks: list[_Token]) -> list[list[str]]:
+def _group(toks: list[_Token], bodies: bool = False) -> list[list[str]]:
     """The simple commands among the tokens — leaving out the body of a function DEFINED here (`f() { sbatch …; }`
-    runs nothing until it is called; a later call is not followed) and the patterns of a `case` (`*/qsub) …` after
-    `;;` is a pattern, not a command)."""
+    runs nothing until it is called; a later call is not followed) unless `bodies` (a guard: a function a command
+    defines is mostly called by it), and the patterns of a `case` (`*/qsub) …` after `;;` is a pattern, not a
+    command)."""
     cmds: list[list[str]] = []
     cur: list[str] = []
     body = 0             # brace depth inside a function body
@@ -1506,7 +1507,7 @@ def _group(toks: list[_Token]) -> list[list[str]]:
             elif t == ")" and (pattern or header):   # a pattern ends (the `case … in` header may share its line)
                 cur, pattern = [], False
             elif not (t == "(" and pattern and not cur):   # `(slurm)`: a pattern's optional opening paren
-                if cur and not body and not pattern:
+                if cur and (bodies or not body) and not pattern:
                     cmds.append(cur)
                 if header or (cases and t in (";", "&") and prev == (True, ";")):
                     pattern = True                   # after `case … in`, and after `;;` / `;&`, comes a pattern
@@ -1523,19 +1524,20 @@ def _group(toks: list[_Token]) -> list[list[str]]:
             fn_pending = False
             cur.append(t)
         prev = (is_op, t)
-    if cur and not body and not pattern:
+    if cur and (bodies or not body) and not pattern:
         cmds.append(cur)
     return cmds
 
 
-def _simple_commands(command: str, depth: int = 0) -> list[list[str]]:
-    """Each simple command `command` runs, as words with the quotes removed — command substitutions included."""
+def _simple_commands(command: str, depth: int = 0, bodies: bool = False) -> list[list[str]]:
+    """Each simple command `command` runs, as words with the quotes removed — command substitutions included (and
+    the bodies of the functions it defines, with `bodies`)."""
     if depth > _MAX_DEPTH:
         return []
     subs: list[str] = []
-    cmds = _group(_lex(command, subs))
+    cmds = _group(_lex(command, subs), bodies)
     for sub in subs:
-        cmds += _simple_commands(sub, depth + 1)
+        cmds += _simple_commands(sub, depth + 1, bodies)
     return cmds
 
 
@@ -1596,9 +1598,9 @@ class _Call(NamedTuple):
 _OWN_EXIT_HIDDEN = frozenset({"timeout", "xargs"})
 
 
-def _submit_call(words: list[str], depth: int, inside_job: bool) -> _Call | None:
+def _submit_call(words: list[str], depth: int, inside_job: bool, bodies: bool = False) -> _Call | None:
     """The submit command one simple command runs, with its arguments — past keywords, VAR=value, redirections and
-    wrappers; into `bash -c '…'`, `eval` and `find -exec`."""
+    wrappers; into `bash -c '…'`, `eval` and `find -exec` (`bodies`: as `_group`)."""
     k, direct = 0, True
     while k < len(words):
         w, base = words[k], words[k].rsplit("/", 1)[-1]
@@ -1623,23 +1625,23 @@ def _submit_call(words: list[str], depth: int, inside_job: bool) -> _Call | None
         return None
     if name in _SHELLS:  # `bash -lc 'module load slurm; sbatch job.sh'`
         script = next((args[j + 1] for j, a in enumerate(args[:-1]) if _DASH_C.fullmatch(a)), None)
-        inner = _first_call(script, depth + 1, inside_job) if script else None
+        inner = _first_call(script, depth + 1, inside_job, bodies) if script else None
         return inner._replace(direct=False) if inner else None
     if name == "eval":
-        inner = _first_call(" ".join(args), depth + 1, inside_job)
+        inner = _first_call(" ".join(args), depth + 1, inside_job, bodies)
         return inner._replace(direct=False) if inner else None
     if name == "find":  # `find . -name '*.sh' -exec sbatch {} \;`
         for j, a in enumerate(args):
             if a in _FIND_EXEC:
                 end = next((e for e in range(j + 1, len(args)) if args[e] in (";", "+")), len(args))
-                if found := _submit_call(args[j + 1 : end], depth + 1, inside_job):
+                if found := _submit_call(args[j + 1 : end], depth + 1, inside_job, bodies):
                     return found._replace(direct=False)
     return None
 
 
-def _first_call(command: str, depth: int, inside_job: bool) -> _Call | None:
-    for words in _simple_commands(command, depth):
-        if found := _submit_call(words, depth, inside_job):
+def _first_call(command: str, depth: int, inside_job: bool, bodies: bool = False) -> _Call | None:
+    for words in _simple_commands(command, depth, bodies):
+        if found := _submit_call(words, depth, inside_job, bodies):
             return found
     return None
 
@@ -1663,11 +1665,13 @@ def _waits(command: str, args: list[str]) -> bool:
     return command == "sbatch" and ("--wait" in opts or "-W" in opts)
 
 
-def _submission(command: str, *, inside_job: bool = False) -> Submission | None:
+def _submission(command: str, *, inside_job: bool = False, bodies: bool = False) -> Submission | None:
     """The scheduler job `command` starts by hand (see `_scheduler_submission`), how many submit calls the line makes,
     and whether the line's exit code is that one submission's own answer: the line's LAST command, its only submit,
-    run directly (not under `timeout`/`xargs`/`bash -c`), not waiting for the job (then the exit code is the job's)."""
-    calls = [c for words in _simple_commands(command) if (c := _submit_call(words, 0, inside_job)) is not None]
+    run directly (not under `timeout`/`xargs`/`bash -c`), not waiting for the job (then the exit code is the job's).
+    `bodies`: the bodies of the functions the line defines are read too (a swarm node's guard)."""
+    calls = [c for words in _simple_commands(command, bodies=bodies)
+             if (c := _submit_call(words, 0, inside_job, bodies)) is not None]
     if not calls:
         return None
     top = _group(_lex(command, []))

@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 import time
 import webbrowser
@@ -40,11 +41,10 @@ SCOPES = "openid profile"
 
 @dataclass
 class SignedIn:
-    """What a sign-in returns: the id_token Globus issued (checked by `swarm.verify_id_token`), the claims as the
-    sign-in read them (informational), and the exchange's token the same sign-in gave (and when it expires), if any."""
+    """What a sign-in returns: the id_token Globus issued (checked by `swarm.verify_id_token`), and the exchange's
+    token the same sign-in gave (and when it expires), if any."""
 
     id_token: str
-    claims: dict[str, Any]
     exchange_token: str | None = None
     exchange_expires_at: float | None = None
 
@@ -88,7 +88,7 @@ def sign_in(*, nonce: str, identity: str | None, message: str) -> SignedIn:
     code = input("Paste the code Globus shows after you sign in: ").strip()
     tokens = client.oauth2_exchange_code_for_tokens(code)
     x = (getattr(tokens, "by_resource_server", None) or {}).get(xscope[0]) if xscope else None
-    return SignedIn(id_token=str(tokens["id_token"]), claims={},
+    return SignedIn(id_token=str(tokens["id_token"]),
                     exchange_token=str(x["access_token"]) if x and x.get("access_token") else None,
                     exchange_expires_at=float(x["expires_at_seconds"]) if x and x.get("expires_at_seconds") else None)
 
@@ -104,13 +104,13 @@ def _terms_text(sid: str, row: dict[str, Any], terms: dict[str, Any]) -> str:
     return "\n".join([
         f"hpc-bridge: confirm swarm {sid}",
         f"  asked for by agent {terms.get('coordinator') or '(the one agent)'} at {_when(row['requested_at'])}",
+        f"  on: {terms.get('facility')} (endpoint {row.get('endpoint_id')}): its job is submitted there, nowhere else",
         f"  job{'s' if terms['jobs'] > 1 else ''}: {terms['jobs']} × `{terms['request']}`",
-        f"  agents: {terms['agents']}, {terms['nodes_per_agent']} node(s) each "
-        f"({'a job per agent' if terms['job_per_agent'] else 'one job they share'}); "
+        f"  agents: {terms['agents']}, {terms['nodes_per_agent']} node(s) each (one job they share); "
         f"{terms['hours_per_agent']:g} node-hours per agent",
         f"  worst case: {terms['worst_case']:g} {terms['unit']} ({terms['basis']}); cap {terms['cap']:g}",
-        f"  deadline: {terms['deadline_hours']:g} h from the open; dead-man time {terms.get('dead_man_minutes', 60)} "
-        "min (with no word from hpc-bridge that long, the job ends itself)",
+        f"  deadline: {terms['deadline_hours']:g} h from your sign-in; dead-man time "
+        f"{terms.get('dead_man_minutes', 60)} min (with no word from hpc-bridge that long, the job ends itself)",
         f"  {terms['binds']}",
         "  the sign-in also lets this swarm's nodes reach the Academy exchange (its token kept until the swarm ends)",
         f"  terms digest: {row['digest'][:12]}…",
@@ -124,11 +124,12 @@ SESSION_MESSAGE_MAX = 255
 
 
 def sign_in_message(swarm_id: str, digest: str, terms: dict[str, Any]) -> str:
-    """What the browser's sign-in page says: the swarm, its job line, cap, deadline and the terms' digest — at most
-    SESSION_MESSAGE_MAX characters in every case: the job line is shortened first, then anything else but the digest."""
+    """What the browser's sign-in page says: the swarm, the machine, its job line, cap, deadline and the terms' digest
+    — at most SESSION_MESSAGE_MAX characters in every case: the job line is shortened first, then anything else but
+    the digest."""
     end = f"; terms {digest[:12]}"
     tail = f"; cap {terms['cap']:g} {terms['unit']}; deadline {terms['deadline_hours']:g} h"
-    head = f"hpc-bridge: confirm swarm {swarm_id}: {terms['jobs']} × "
+    head = f"hpc-bridge: confirm swarm {swarm_id} on {terms.get('facility')}: {terms['jobs']} × "
     line = str(terms["request"])
     room = SESSION_MESSAGE_MAX - len(head) - len(tail) - len(end)
     if len(line) > room:
@@ -303,7 +304,17 @@ def _args(prog: str, what: str, argv: list[str] | None) -> argparse.Namespace | 
     p = argparse.ArgumentParser(prog=prog, description=what)
     p.add_argument("swarm_id", help="the swm-… id the agent showed you")
     p.add_argument("--state-dir", default=None, help="hpc-bridge's state directory (its HPC_BRIDGE_STATE_DIR)")
+    p.add_argument("--exchange-url", default=None, help="the server's HPC_BRIDGE_EXCHANGE_URL (default: none set)")
+    p.add_argument("--exchange-scope", default=None, help="the server's HPC_BRIDGE_EXCHANGE_SCOPE (default: none set)")
     args = p.parse_args(argv)
+    for env, value in (("HPC_BRIDGE_EXCHANGE_URL", args.exchange_url), ("HPC_BRIDGE_EXCHANGE_SCOPE",
+                                                                         args.exchange_scope)):
+        # the server's, which the command it gave carries: the sign-in asks for what the submit uses — never this
+        # terminal's own (`default`: the server sets none; a command from an earlier build may carry neither)
+        if value == "default":
+            os.environ.pop(env, None)
+        elif value:
+            os.environ[env] = value
     if not swarm.SWARM_ID.match(args.swarm_id):
         print(f"{args.swarm_id!r} is not a swarm id (swm- and 12 hex digits)", file=sys.stderr)
         return None

@@ -53,13 +53,13 @@ def test_the_exchange_client_connects_with_no_token_and_no_network():
     from hpc_bridge import exchange
 
     ex = exchange.AcademyExchange.connect()
-    assert ex.url.startswith("https://") and ex.token_expiry() is None        # its token comes with a confirmation
+    assert ex.url.startswith("https://") and ex._headers() == {}              # its token comes with a confirmation
 
 
 async def test_a_submit_with_no_token_for_the_exchange_is_refused_and_submits_nothing(tmp_path, monkeypatch):
     g = _fake_globus(monkeypatch)
+    g.exchange_tokens = False                                                  # its scope was not consented there
     w = pbs_world(tmp_path)
-    w.exchange._token = None                                                   # hpc-bridge's login holds none either
     sid = (await _ask(w)).swarm.swarm_id
     assert _user_confirms(g, sid).ok                                           # a sign-in with no exchange token
     out = await _as(w.app, COORD, "open_swarm", swarm_id=sid)
@@ -165,7 +165,6 @@ async def test_the_confirmations_exchange_token_is_the_swarms_for_its_life(tmp_p
     assert out.phase == "open", out
     assert (counterpart_dir(w) / "credential").read_text().strip() == tok       # the counterparts' token
     assert w.app.exchange.hub.adopted == [tok]                                 # hpc-bridge's own calls use it too
-    assert w.exchange.token() != tok
     for _ in range(4):
         if (await _as(w.app, COORD, "cancel", id=sid, mode="abort")).status == "down":
             break

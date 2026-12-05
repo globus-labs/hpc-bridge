@@ -5,6 +5,78 @@ installed plugin only when that version changes); git tags mark releases.
 
 ## Unreleased
 
+### Fixed
+- **Swarms: the 2026-12 code review's slice 7** (vault `Planned/Agent swarms.md`, `Modules/swarm_nodes.md`).
+  - No ledger means no swarm. On a state dir the ledger cannot live on (a network filesystem), a single agent's
+    `stop_endpoint`, `teardown_endpoint` and billed `ensure_endpoint_up` raised from the look for swarms; they now
+    answer as the rest of hpc-bridge does there. A single agent's look never creates the ledger either.
+  - A swarm's job is submitted only on the machine the user confirmed. A collect took the facility, endpoint and
+    login channel bound at the time: a coordinator that had switched facility (Aurora to Polaris: the same project and
+    queue names) submitted there, and the next look closed the swarm while that job still queued. The terms, the
+    `hpc-bridge confirm` text and the sign-in page now name the facility and endpoint, and a collect bound to another
+    is refused (`other_facility`), naming both; nothing is laid down or submitted. The check is made again after the
+    counterpart's install (minutes) and at the qsub itself: a rebind mid-collect sends nothing, undoes the job row
+    and envelope, and leaves the swarm open to collect where it was confirmed. The envelope always names the swarm's
+    own facility and endpoint.
+  - One command at a time in a node's session, as in a block's (#18). `run_shell(node=…)` ran a second command
+    beside one still running, and the later to end overwrote the other's `cd` and `export`. It is now refused
+    (`busy_session`), naming the running command's poll handle; another session on the node still runs at once.
+  - A drain no longer skips the TERM and the grace while a command still runs. One session's command ending marked
+    its whole node idle until the next renewal, so `cancel("swm-…")` sent `qdel` at once and said "nothing was
+    running". A node's `running` is now its counterpart's own count, sent with every command's answer.
+  - A swarm's job is never requeued: its request (the terms the user confirms) and its job.sh carry `-r n` on PBS and
+    `--no-requeue` on Slurm. PBS jobs are rerunnable by default, and a rerun would bill a second walltime past the
+    confirmed worst case.
+  - A node's submit guard reads command position, with `run_shell`'s own lexer: `/opt/pbs/bin/qsub job.sh`, `salloc`,
+    a submit inside a command substitution, a loop, `bash -c` or the body of a function the command defines
+    (`run() { cd ${DIR}; qsub job.sh; }; run`) are refused; `grep -c sbatch run.log`, `echo "$(grep -c qsub log)"` or
+    `echo qsub` run. A command named by a variable or a substitution (`$X a.sh`, `$(which qsub) a.sh`) is known only
+    when it runs, and is not seen. Any `srun` (a step inside the swarm's own job) still runs. The refusal names what
+    the command runs.
+  - A swarm is refused at ask on an endpoint with no free login shape (`no_login_shape`: a facility's multi-user
+    endpoint), before the user is sent to a sign-in; its collect could only fail there.
+  - An Academy exchange of the user's own with no auth (`HPC_BRIDGE_EXCHANGE_URL` set, no `HPC_BRIDGE_EXCHANGE_SCOPE`)
+    works: it needs no token, and every submit through it was refused `no_exchange`. The `hpc-bridge confirm` command a
+    swarm's ask gives always carries the server's exchange settings (`--exchange-url`, `--exchange-scope`; `default`
+    when it sets none), so the sign-in in the user's terminal asks for the scope the submit uses, whatever that
+    terminal's environment says.
+  - A stop or teardown asks about, and with `swarms="cancel"` ends, only the swarms on the endpoint it stops and the
+    caller's own — the swarm's coordinator, or an agent of the same harness conversation — whatever facility is
+    bound; never by which process looks after a swarm (any process's loop takes over a dead owner's). A single agent's
+    stop on Anvil asked about another session's swarm on Aurora, and `cancel` ended it. The question names each
+    swarm's facility, and says when one is another session's, naming its coordinator.
+  - A job that never started bills nothing, in Jobs mode as in a swarm: PBS lists it ended with no `stime` and no
+    used walltime, Slurm with no elapsed time and cancelled (or past its deadline) before it ran. It read the queue's
+    minimum charge (a swarm cancelled while queued on a 2 h-minimum queue read 8 node-hours).
+  - Jobs mode's `cancel("job-…")` and `cancel("env-…")` end only what is theirs, where it is. A swarm's job is refused,
+    pointing to `cancel("swm-…")` (its coordinator's alone). A job of another facility than the bound one is refused,
+    naming both: from a session bound to Polaris, `cancel("job-<an Aurora job>")` ran `qdel` of its number there and
+    ended an unrelated job of the user's. Another facility means neither the endpoint its envelope was made through
+    (the same endpoint connected under another name is the same scheduler) nor its facility's name; an envelope's
+    drain, which sends nothing to a scheduler, is allowed from anywhere.
+  - A counterpart's "started" message is never lost. A read takes it off the exchange, but its id was adopted only if
+    the confirming call answered in that same look: a lost answer, a read cut short, or a restart lost it, and with
+    the login shape out the dead-man ended a healthy job. What a read takes is now kept on its node's row at once
+    (unconfirmed) and confirmed on each later look, by any process, until that counterpart answers that it is that
+    node (taken) or that it is not (dropped).
+  - A swarm heard only through the exchange (the login shape out: no listing) billed 0 node-hours while it ran. A
+    confirmed counterpart proves its job started: the bill counts from when that counterpart came up (it says so),
+    until the scheduler's earlier start is read; a later start (a rerun, which `-r n` / `--no-requeue` rule out)
+    never moves it.
+  - hpc-bridge's exchange client is rebuilt once when the swarm's job has run 2 minutes with no counterpart
+    confirmed, as it already was once confirmed counterparts went unheard: a listener dead from before the job
+    started (every confirm's answer lost) let the dead-man end a job one rebuild would have saved.
+  - A swarm's mailbox on the exchange is removed when the swarm closes: at once when its submit is refused, else by the
+    loop within the hour after the close; one not removed is named in the swarm's status. A collect undone mid-way
+    keeps its one mailbox for the next (it made a new one each time).
+  - The `hpc-bridge confirm` text says the deadline counts from the user's sign-in (it said "from the open").
+  - The same swarm request through a new endpoint on the same facility (one stood up again) is a new swarm. The
+    earlier one could only be collected through its old endpoint, and the refusal's "ask for a new swarm here" gave
+    it back again.
+  - A running swarm's bill no longer freezes. Once Jobs mode's meter had read the swarm's job (`status("job-…")`, or a
+    stop with `swarms="keep"`), `status("swm-…")` reported that reading for as long as the job ran: 1 node-hour when 3
+    had billed.
+
 ### Changed
 - **Behaviour change: the tools that start batch, job, campaign, handoff and swarm work now need
   `HPC_BRIDGE_REACH=1`** (the user's decisions of 2026-12-03 and 2026-12-04, from the 2026-12 code review; vault
@@ -26,6 +98,38 @@ installed plugin only when that version changes); git tags mark releases.
     `connect_facility`, `stop_endpoint` and `teardown_endpoint` list it as work that may bill, with `status` and
     `cancel`.
   - With `HPC_BRIDGE_REACH=1` every tool is as before.
+- **One meter for a swarm's job: Jobs mode's.** The swarm's look reads its job through the swarm's own endpoint and
+  meters it with Jobs mode's reading (`meter.job_reading`, recorded by `jobs.record_reading`); its own bill arithmetic
+  is gone, and `jobs.tick` leaves the row to it (`jobs.NOT_TICKED`), so one rule and one writer set its bill.
+  - Jobs mode's PBS reading takes the swarm's never-understate rules: an ended job ran the larger of its used walltime
+    and its stime→obittime (read under `TZ=UTC0`); with no obittime, until the read (never below the walltime PBS
+    counted, never past the job's walltime). The queue's minimum charge applies to a job that started.
+  - While the job runs, `status("swm-…")`'s billed node-hours are never below the time it has run: the larger of the
+    meter's last reading (a look behind, and PBS's own count lags) and its nodes × the time since its start (to its
+    walltime, at least the queue's minimum). The first status after a laptop's 5 h sleep read 1 node-hour of 11.
+  - An end no listing showed keeps its last reading and holds the rest of its worst case; `status("swm-…")` says "not
+    known yet", and what is missing (never 0), rather than estimating from its times.
+- A swarm's node reads `lost` after three missed renewals (3 min), as it did after three missed heartbeats: the
+  renewal's answer is now the counterpart's sign of life.
+
+### Removed
+- **The counterparts' pushed events, but one.** Heartbeats, command exits, `lease_stale`, `node_free` and `ending`
+  are gone, with hpc-bridge's collector agents (one Academy agent and listener per swarm, in the process that
+  submitted it), the counterpart's outbox and its stalls pushing to a dead process's mailbox. What stays (the user's
+  decision): each counterpart sends ONE "started" message, its id, to the swarm's own mailbox on the exchange, so its
+  lease is renewed without the login shape — with none, a login outage from before the job started let the dead-man
+  end it while hpc-bridge and the exchange were up. That mailbox is a registration with no agent behind it: messages
+  wait on the exchange, and any process of the user's identity reads them (`read_started`), so a restarted or
+  taking-over process hears them too (the old collector lived only in the process that made it). The job's
+  directory (`_discover`) stays the second path. The job script still passes `--mailbox` (an earlier build's
+  counterpart, one file per facility home, requires it), and the counterpart accepts an earlier job's.
+- **The exchange-token fallback, and dead code.** A swarm's exchange token is the one the user's `hpc-bridge confirm`
+  sign-in gives (or none, for an exchange of the user's own with no scope set). The fallback — hpc-bridge's own login
+  consented to the exchange by hand (`token()`, `token_expiry`, `_exchange_auth`, `ExchangeUnavailable`) — is gone,
+  with `HPC_BRIDGE_EXCHANGE_RESOURCE_SERVER` (the scope URL names its resource server). Also gone: `SignedIn.claims`
+  (always empty), the unused `DEAD_MAN_MIN`/`DEAD_MAN_MAX` and `ORPHAN`, and an `except` that could never run.
+- **`open_swarm`'s `job_per_agent` (separate mode), never built.** It was an argument, a terms field and three
+  refusals (`separate_mode`). One job the agents share is the only mode; the confirm text says so.
 
 ## 0.1.28 — 2026-12-04 — agent swarms on one shared job (live on Aurora); campaign pools (fake clusters only); the code review's fixes: spend never understated, state that survives, tcsh and csh logins (live on Anvil), one command per session, a lint for batch templates
 
