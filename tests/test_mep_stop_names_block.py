@@ -15,7 +15,7 @@ import time
 import pytest
 
 from hpc_bridge import binding, notices, scheduler_ops, server, warmth
-from hpc_bridge.context import LeftBlock
+from hpc_bridge.context import Block, LeftBlock
 from hpc_bridge.facility.mep import MEPFacility
 from hpc_bridge.lifecycle import EndpointState
 from hpc_bridge.profile import Profile
@@ -114,7 +114,8 @@ async def _warm(monkeypatch, job="100", **kw):
 
 def _age(rt: ShapeRuntime, s: float) -> None:
     """Move the block's whole history `s` seconds into the past."""
-    for owner, f in ((rt, "warm_confirmed_at"), (rt.block, "since"), (rt, "warm_since"), (rt.block, "last_proof_at")):
+    for owner, f in ((rt.block, "warm_confirmed_at"), (rt.block, "since"), (rt, "warm_since"),
+                     (rt.block, "last_proof_at")):
         if getattr(owner, f) is not None:
             setattr(owner, f, getattr(owner, f) - s)
 
@@ -132,7 +133,7 @@ async def _case_provisioning(mp):
 async def _case_kicked(mp):
     # a check found the block replaced: job 101 answered for job 100 — the stop names the replacement, which bills
     app, runner = await _warm(mp, "100")
-    app.shapes["compute"].warm_confirmed_at -= 100  # past the canary TTL, well inside the idle window
+    app.shapes["compute"].block.warm_confirmed_at -= 100  # past the canary TTL, well inside the idle window
     runner._canary = _ok("101")
     assert (await _run_shell(app, "true")).phase == "needs_confirmation"
     return app, await _stop_endpoint(app)
@@ -339,7 +340,7 @@ async def test_a_block_left_twice_is_billed_once(monkeypatch):
     # both, and billed to its bound by the first only
     app, runner = await _warm(monkeypatch, "100")
     app.charge_factor = 1.0
-    app.shapes["compute"].warm_confirmed_at -= 100
+    app.shapes["compute"].block.warm_confirmed_at -= 100
     runner._canary = _ok("101")
     assert (await _run_shell(app, "true")).phase == "needs_confirmation"
     res = await _ensure_endpoint_up(app, shape="compute", partition="other")
@@ -410,7 +411,8 @@ def _ssh_app(*, manager_up=True):
     f.manager_up = manager_up
     app = AppCtx(facility=f, profile=Profile(), state=EndpointState(endpoint_id="eid-1"))
     app.shapes["compute"] = ShapeRuntime(user_endpoint_config={"compute": True}, runner=_FakeRunner("eid-1", _Res(0, "", "")))
-    app.shapes["login"] = ShapeRuntime(user_endpoint_config={"provider_type": "LocalProvider"}, warm_confirmed_at=1.0)
+    app.shapes["login"] = ShapeRuntime(user_endpoint_config={"provider_type": "LocalProvider"},
+                                       block=Block(warm_confirmed_at=1.0))
     return app
 
 
@@ -449,7 +451,7 @@ def test_the_allocating_notice_names_the_known_job_and_the_mapped_account():
 async def test_a_block_that_stops_answering_is_named_after_five_minutes(monkeypatch):
     app, runner = await _warm(monkeypatch, "1226")
     rt = app.shapes["compute"]
-    rt.warm_confirmed_at -= 60  # past the TTL
+    rt.block.warm_confirmed_at -= 60  # past the TTL
     runner._canary = CanaryResult(ok=False, error="TaskExecutionFailed: the worker was lost")  # identity kept
     assert (await _ensure_endpoint_up(app, shape="compute")).status == "provisioning"
     rt.provisioning_since -= 400
@@ -514,7 +516,8 @@ def test_a_left_block_is_up_released_or_a_queued_check():
     assert notices._left_job([gone, up], now) == "1" and notices._left_job([gone], now) == "2"
     assert notices._left_spend_stopped([], now) is None and notices._left_job([], now) is None
     assert warmth._check_queued(ShapeRuntime(user_endpoint_config={}, last_canary=_TIMEOUT))
-    assert not warmth._check_queued(ShapeRuntime(user_endpoint_config={}, last_canary=_TIMEOUT, warm_confirmed_at=now))
+    assert not warmth._check_queued(ShapeRuntime(user_endpoint_config={}, last_canary=_TIMEOUT,
+                                                 block=Block(warm_confirmed_at=now)))
 
 
 # --- review of e0010c0: fake-clock timelines, the busy bound, a second teardown, stale ids --------------------------
@@ -726,7 +729,7 @@ async def test_a_block_only_a_check_saw_is_never_named_by_the_allocating_notice(
     # only a CONFIRMED block's job is named there: a replacement a check found (job 101, never confirmed) is not, even
     # on the same partition and account
     app, runner = await _warm(monkeypatch, "100")
-    app.shapes["compute"].warm_confirmed_at -= 100
+    app.shapes["compute"].block.warm_confirmed_at -= 100
     runner._canary = _ok("101")
     assert (await _run_shell(app, "true")).phase == "needs_confirmation"  # 101 found by the check
     await _stop_endpoint(app)

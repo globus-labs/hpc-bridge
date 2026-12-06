@@ -88,7 +88,7 @@ async def test_run_batch_still_checks_a_block_whose_check_is_stale():
     from tests.test_batch_phase1 import _batch_app
     app, rt, runner = await _batch_app()
     await server._ensure_endpoint_up(app, "compute")
-    rt.warm_confirmed_at -= CANARY_TTL_S + 1
+    rt.block.warm_confirmed_at -= CANARY_TTL_S + 1
     sent = runner.canaries
     out = await server._run_batch(app, command="echo {x}", rows=[{"x": 0}], task_walltime_s=60)
     assert out.batch_id and runner.canaries == sent + 1, out

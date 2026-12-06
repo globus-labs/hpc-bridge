@@ -3624,7 +3624,7 @@ def _learn_block(app: AppCtx, run: _Run, rep: TaskReport) -> None:
         _learn_workers(app, run, rep.job, rep.workers)
     rt = run.rt
     if rt is not None and app.shapes.get("compute") is rt:
-        rt.warm_confirmed_at = time.monotonic()   # a worker of the block answered: liveness, as a task result is
+        rt.block.warm_confirmed_at = time.monotonic()   # a worker of the block answered: liveness, as a task result is
 
 
 def _maybe_done(app: AppCtx, run: _Run) -> None:

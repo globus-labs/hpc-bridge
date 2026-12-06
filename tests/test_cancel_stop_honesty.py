@@ -263,7 +263,7 @@ async def test_a_cancelled_login_call_does_not_hold_the_compute_stop(monkeypatch
     # Drives the REAL release.
     monkeypatch.setenv("HPC_BRIDGE_RELEASE_BACKOFF_S", "0")
     app, rt, runner = _app()
-    rt.warm_confirmed_at = time.monotonic()  # a warm block: the plain release
+    rt.block.warm_confirmed_at = time.monotonic()  # a warm block: the plain release
     try:
         login = _shape_runtime(app, "login")
         await _cancel_mid_wait(app, login, _run_shell(app, "make -j8", shape="login", agent_call=True))
@@ -302,7 +302,7 @@ async def test_a_cancelled_stop_leaves_nothing_in_the_agents_session(monkeypatch
     # call it never made, and the retried stop's scancel refused as busy ("channel was cold"). Drives the REAL release.
     monkeypatch.setenv("HPC_BRIDGE_RELEASE_BACKOFF_S", "0")
     app, rt, runner = _app()
-    rt.warm_confirmed_at = time.monotonic()  # a warm block: the plain release
+    rt.block.warm_confirmed_at = time.monotonic()  # a warm block: the plain release
     try:
         login = _shape_runtime(app, "login")
         stop = asyncio.ensure_future(server._heartbeat(_Ctx(), _stop_endpoint(app), "stop_endpoint"))
@@ -501,7 +501,7 @@ async def test_a_rebind_under_a_waiting_call(released, same):
             runner.futures[0].set_result(_Res(0, "done\n", ""))
             got = await _poll_task(app, out.task_id)
             assert got.phase == "complete" and got.block_state == "cold"
-            assert new_rt.warm_confirmed_at is None  # the old block's result is not news about the new one
+            assert new_rt.block.warm_confirmed_at is None  # the old block's result is not news about the new one
         else:
             assert st.status == "down" and released == ["other-eid"]
             assert out.phase == "failed" and out.task_id is None and app.tasks == {}
@@ -523,7 +523,7 @@ async def test_a_stop_behind_a_busy_internal_op_says_so(monkeypatch):
     # sent. It must say that — not relay "run in a different session_id", nor blame a cold channel.
     monkeypatch.setenv("HPC_BRIDGE_RELEASE_BACKOFF_S", "0")
     app, rt, runner = _app(timeout=0.05)
-    rt.warm_confirmed_at = time.monotonic()
+    rt.block.warm_confirmed_at = time.monotonic()
     try:
         out = await server._login_runner(app)("squeue -u $USER")
         assert out.phase == "running"
@@ -545,7 +545,7 @@ async def test_a_stops_own_cancel_still_queued_is_reported_as_sent(monkeypatch):
     # single login worker, or a slow scheduler): it WAS sent — not "could not be sent"
     monkeypatch.setenv("HPC_BRIDGE_RELEASE_BACKOFF_S", "0")
     app, rt, runner = _app(timeout=0.05)
-    rt.warm_confirmed_at = time.monotonic()
+    rt.block.warm_confirmed_at = time.monotonic()
     try:
         agent = await _run_shell(app, "make -j8", session_id="b", shape="login", agent_call=True)
         assert agent.phase == "running"
@@ -577,7 +577,7 @@ async def test_a_login_task_past_its_ceiling_does_not_hold_the_stop(released):
     # a login command queued behind another on the single login worker: the advice must fit the free login shape —
     # not "teardown_endpoint" (an SSH teardown to drop a free command), and stop is not held by it
     app, rt, runner = _app(timeout=0.05)
-    rt.warm_confirmed_at = time.monotonic()
+    rt.block.warm_confirmed_at = time.monotonic()
     try:
         out = await _run_shell(app, "make -j8", session_id="b", shape="login", agent_call=True)
         h = app.tasks[out.task_id]
@@ -691,7 +691,7 @@ async def test_a_task_past_its_ceiling_still_holds_an_ssh_block_and_its_session(
         n = len(runner.commands)
         refused = await _run_shell(app, "python train.py")
         assert refused.phase == "failed" and out.task_id in refused.notice and len(runner.commands) == n
-        rt.warm_confirmed_at -= app.profile.max_idletime_s + 600  # long quiet: but a task may be queued on the block
+        rt.block.warm_confirmed_at -= app.profile.max_idletime_s + 600  # long quiet: but a task may be queued on the block
         assert warmth._presumed_reaped(app, "compute", rt) is None
         runner._canary = _TIMEOUT
         res = await _ensure_endpoint_up(app)
@@ -735,7 +735,7 @@ async def test_a_submit_that_raises_is_a_dispatch_failure(tool):
     runner.submit = boom
     out = await (_run_shell(app, "true") if tool == "run_shell" else _reset_session(app))
     assert out.phase == "failed" and "is shutdown" in out.stderr_snippet and "Dispatch error" in out.notice
-    assert rt.inflight == 0 and rt.warm_confirmed_at is None  # warm trust cleared: the next call re-checks
+    assert rt.inflight == 0 and rt.block.warm_confirmed_at is None  # warm trust cleared: the next call re-checks
 
 
 # --- a facility detach -------------------------------------------------------------------------------------------------

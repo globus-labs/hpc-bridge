@@ -32,8 +32,11 @@ DEFAULT_SHAPE = "compute"
 @dataclass
 class Block:
     """The block a shape's spend clock is on, as hpc-bridge knows it (`ShapeRuntime.block`). A reap, a rejected
-    submission or a switch starts a fresh one; `ShapeRuntime.warm_confirmed_at` is cleared with it."""
+    submission or a switch starts a fresh one."""
 
+    # When a worker of the block last answered (a check, a task's result): the warm trust a call skips its check on.
+    # Voided alone by a failed dispatch or check, which keeps the block's identity (warmth._void_warm).
+    warm_confirmed_at: float | None = None
     # When the block was first confirmed warm (for its walltime).
     since: float | None = None
     # The scheduler job id the block's canary reported when it was first confirmed warm (None: unknown).
@@ -115,8 +118,8 @@ class ShapeRuntime:
 
     user_endpoint_config: dict
     runner: GlobusRunner | None = None
+    # The spend clock: when the block's current warm interval began (None: not billing now; cost._bank_warm_interval).
     warm_since: float | None = None
-    warm_confirmed_at: float | None = None
     # When this block first went 'provisioning' (cleared on warm) — the grace clock for the #32
     # pilot-rejection hint, so a not-yet-visible pilot during normal cold-start isn't cried as rejected.
     provisioning_since: float | None = None

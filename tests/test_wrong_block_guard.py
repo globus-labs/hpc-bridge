@@ -118,7 +118,7 @@ def _assert_refused_and_kicked(out, rt, old, new, *, what="command"):
     assert "JOB=" not in out.stdout and WRONG_BLOCK_MARKER not in out.stdout + out.stderr_snippet  # no raw marker shown
     # the kicked reap, exactly as a check finds it: the replacement is not adopted until the user confirms it
     assert rt.reap.kicked is True and rt.spend_confirmed is False and rt.reap.why and rt.reap.told is True
-    assert (rt.block.since, rt.block.job, rt.warm_since, rt.warm_confirmed_at) == (None, None, None, None)
+    assert (rt.block.since, rt.block.job, rt.warm_since, rt.block.warm_confirmed_at) == (None, None, None, None)
 
 
 # -- the gap, closed --------------------------------------------------------------------------------------------------
@@ -157,7 +157,7 @@ async def test_twenty_commands_forty_seconds_apart_never_run_on_the_replacement(
     runner.job = "113"
     outs = []
     for _ in range(20):
-        rt.warm_confirmed_at = time.monotonic() - 40 if rt.warm_confirmed_at is not None else None
+        rt.block.warm_confirmed_at = time.monotonic() - 40 if rt.block.warm_confirmed_at is not None else None
         outs.append(await _run_shell(app, _probe(tmp_path)))
     assert [o.phase for o in outs] == ["needs_confirmation"] * 20 and not _side(tmp_path).exists()
     assert sum(WRONG_BLOCK_MARKER in c for c in runner.commands) == 2   # the warm-up run and the one refused probe
@@ -339,7 +339,7 @@ async def test_a_command_that_exits_86_on_the_right_block_is_an_ordinary_result(
     app, rt, _runner = await _warm(tmp_path)
     out = await _run_shell(app, "echo out; echo oops >&2; exit 86")
     assert out.phase == "complete" and out.exit_code == 86 and "out" in out.stdout and "oops" in out.stderr_snippet
-    assert rt.spend_confirmed and rt.reap.why is None and rt.warm_confirmed_at is not None  # proof of life, as ever
+    assert rt.spend_confirmed and rt.reap.why is None and rt.block.warm_confirmed_at is not None  # proof of life, as ever
 
 
 class _NoisyBlock(_Block):
@@ -508,7 +508,7 @@ async def test_the_reap_banks_the_old_block_once_and_the_replacement_bills_from_
     rt.warm_since = rt.block.since = now - 600            # the old block billed for 10 minutes
     rt.spend_accrued = 0.0
     if found_by == "check":
-        rt.warm_confirmed_at = now - 55                   # past the window: the check (not the guard) finds it
+        rt.block.warm_confirmed_at = now - 55                   # past the window: the check (not the guard) finds it
     runner.job = "113"
     out = await _run_shell(app, _probe(tmp_path))
     assert out.phase == "needs_confirmation" and rt.reap.kicked and not _side(tmp_path).exists()
@@ -539,7 +539,7 @@ async def test_a_refusal_found_long_after_banks_the_old_block_to_its_release_bou
     assert out.phase == "running"
     now = time.monotonic()
     rt.warm_since = rt.block.since = now - 3600         # up an hour by the clock...
-    rt.warm_confirmed_at = now - 1800                   # ...its last proof of life half an hour ago
+    rt.block.warm_confirmed_at = now - 1800                   # ...its last proof of life half an hour ago
     rt.spend_accrued = 0.0
     runner.land()
     _assert_refused_and_kicked(await _poll_task(app, out.task_id), rt, "112", "113")

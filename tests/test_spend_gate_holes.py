@@ -553,7 +553,7 @@ async def test_a_task_that_finished_on_the_old_block_never_vouches_for_the_new_o
     new_runner = rt.runner
     polled = await _poll_task(app, out.task_id)
     assert polled.phase == "complete" and polled.block_state == "cold"   # its result, but no news about the new block
-    assert rt.warm_confirmed_at is None and warmth._last_activity(app, "compute", rt) is None
+    assert rt.block.warm_confirmed_at is None and warmth._last_activity(app, "compute", rt) is None
     canaries = new_runner.canaries
     nxt = await _run_shell(app, "hostname")
     assert nxt.phase == "cold_start" and new_runner.canaries == canaries + 1 and rt.block.since is None

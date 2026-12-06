@@ -31,6 +31,7 @@ from typing import NamedTuple
 
 import pytest
 
+from hpc_bridge.context import Block
 from hpc_bridge.lifecycle import EndpointState
 from hpc_bridge.profile import Profile
 from hpc_bridge.runner import CanaryResult
@@ -950,7 +951,7 @@ async def test_a_restarted_server_reads_the_block_request_back_and_settles_the_c
     restarted = AppCtx(facility=fac, profile=Profile(), state=EndpointState(endpoint_id=REJECTED.eid))
     restarted.shapes["login"] = ShapeRuntime(user_endpoint_config={"provider_type": "LocalProvider"},
                                              runner=_FakeRunner(REJECTED.eid, _Res(0, "", "")),
-                                             warm_confirmed_at=time.monotonic())
+                                             block=Block(warm_confirmed_at=time.monotonic()))
     restarted.shapes["login"].runner.lookup = lambda tid: {"pending": True, "status": "waiting-for-nodes"}
     _put_cell(tmp_path, REJECTED, block, started=_two_minutes_ago())
     log = _login_node(monkeypatch, tmp_path)

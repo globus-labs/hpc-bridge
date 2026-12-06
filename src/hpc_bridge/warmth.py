@@ -213,9 +213,10 @@ def _void_warm(rt: ShapeRuntime) -> None:
     """Force a check on the next call without saying the block is gone: void the warm confirmation, and keep it as the
     block's last proof of life (`block.last_proof_at`), which the idle presumption and the billing bound still count
     from."""
-    if rt.warm_confirmed_at is not None:  # the latest wins: a late poll can set an older confirmation over a newer one
-        rt.block.last_proof_at = max(rt.warm_confirmed_at, rt.block.last_proof_at or rt.warm_confirmed_at)
-    rt.warm_confirmed_at = None
+    block = rt.block
+    if block.warm_confirmed_at is not None:  # the latest wins: a late poll can set an older one over a newer one
+        block.last_proof_at = max(block.warm_confirmed_at, block.last_proof_at or block.warm_confirmed_at)
+    block.warm_confirmed_at = None
 
 def _single_block(rt: ShapeRuntime) -> bool:
     """One block at most (max_blocks 1: every template and registry entry we know, and a facility template's own
@@ -259,10 +260,10 @@ async def _confirm_worker(app: AppCtx, shape: str, *, force: bool) -> BlockState
     # flip us to 'not warm', banking the spend clock while the block is still burning (#21). A synchronous
     # dispatch still inside its sync-wait holds no handle but counts the same (rt.inflight).
     if _live_task_handles(app, shape) or rt.inflight or rt.batch_inflight:   # a batch task is our work there too
-        rt.warm_confirmed_at = now
+        rt.block.warm_confirmed_at = now
         rt.provisioning_since = None
         return "warm"
-    if not force and rt.warm_confirmed_at is not None and now - rt.warm_confirmed_at < CANARY_TTL_S:
+    if not force and rt.block.warm_confirmed_at is not None and now - rt.block.warm_confirmed_at < CANARY_TTL_S:
         rt.provisioning_since = None
         return "warm"
     timeout = canary_timeout_s()
@@ -310,7 +311,7 @@ async def _confirm_worker(app: AppCtx, shape: str, *, force: bool) -> BlockState
     if result.ok:
         # dated from when the worker actually answered (it can predate this call by up to the runner's freshness
         # window), so the TTL, the idle clock and the reap estimate all measure from real proof
-        rt.warm_confirmed_at = min(now, result.answered_at) if result.answered_at else now
+        rt.block.warm_confirmed_at = min(now, result.answered_at) if result.answered_at else now
         rt.transient_conflicts = 0
         rt.provisioning_since = None  # warm by any route: a later cold start must not inherit a stale clock
         return "warm"
@@ -394,7 +395,8 @@ def _note_dispatch(rt: ShapeRuntime, out: ShellOutcome, *, at: float | None = No
     if out.phase in ("complete", "running") or out._worker_answered:
         # `at`: when a polled task actually finished — the block's last proof of life, not the poll's time
         seen = time.monotonic() if at is None else at
-        rt.warm_confirmed_at = seen if rt.warm_confirmed_at is None else max(rt.warm_confirmed_at, seen)
+        last = rt.block.warm_confirmed_at
+        rt.block.warm_confirmed_at = seen if last is None else max(last, seen)
         rt.transient_conflicts = 0
     elif out.phase == "failed":
         _void_warm(rt)
@@ -428,7 +430,7 @@ def _last_activity(app: AppCtx, shape: str, rt: ShapeRuntime) -> float | None:
     billing bound — the bound used to read the confirmation alone, and billed a block short after a long task; and a
     voided confirmation used to stop the idle presumption for good."""
     ends = [h.done_at for h in app.tasks.values() if h.shape == shape]
-    stamps = [t for t in (rt.warm_confirmed_at, rt.block.last_proof_at, *ends) if t is not None]
+    stamps = [t for t in (rt.block.warm_confirmed_at, rt.block.last_proof_at, *ends) if t is not None]
     return max(stamps) if stamps else None
 
 def _no_idle_block(app: AppCtx, shape: str, rt: ShapeRuntime) -> bool:
@@ -491,7 +493,6 @@ def _mark_reaped(app: AppCtx, rt: ShapeRuntime, why: str, released_at: float | N
     _bank_warm_interval(rt, app, until=released_at)
     if rt.pilots is not None:  # that block's pilot is gone with it: never named as still in the queue
         rt.pilots = rt.pilots.without({rt.pilots.subject, rt.block.job})
-    rt.warm_confirmed_at = None
     rt.block = Block()
     rt.provisioning_since = None
     rt.spend_confirmed = False
@@ -1042,7 +1043,6 @@ def _void_rejected(app: AppCtx, rt: ShapeRuntime) -> None:
                              _scheduler_refused(error, submit),
                              size=_block_size(app, uec)[0].key())  # what it held too: the same terms are refused again
     rt.spend_confirmed = False
-    rt.warm_confirmed_at = None
     rt.block = Block()
     rt.provisioning_since = None
     _forget_presumed(rt)
@@ -1103,7 +1103,7 @@ def _record_dead_pilot(app: AppCtx, shape: str, rt: ShapeRuntime, eid: str, epoc
     this shape (it names a pilot; the checks are the evidence). Callers hold app.lock."""
     if app.state.endpoint_id != eid or app.shapes.get(shape) is not rt or rt.block_epoch != epoch:
         return
-    if rt.warm_confirmed_at is None or (answered is not None and rt.warm_confirmed_at <= answered):
+    if rt.block.warm_confirmed_at is None or (answered is not None and rt.block.warm_confirmed_at <= answered):
         _note_dead_pilot(rt, job, exit_status, jobs)
 
 def _record_pilots(app: AppCtx, shape: str, rt: ShapeRuntime, eid: str, epoch: int,
@@ -1117,7 +1117,7 @@ def _record_pilots(app: AppCtx, shape: str, rt: ShapeRuntime, eid: str, epoch: i
 
 def _came_up(rt: ShapeRuntime) -> bool:
     """A worker answered on this shape's block (it was up), and no reap has been found since."""
-    return rt.reap.why is None and (rt.block.since is not None or rt.warm_confirmed_at is not None
+    return rt.reap.why is None and (rt.block.since is not None or rt.block.warm_confirmed_at is not None
                                   or rt.block.last_proof_at is not None)
 
 def _ssh_left(rt: ShapeRuntime | None) -> SshLeft | None:
@@ -1894,7 +1894,6 @@ def _repoint(app: AppCtx, shape: str, rt: ShapeRuntime, updates: dict[str, Any])
         if key != resources.WORKERS:   # a derived block's workers are that block's alone, never the session's
             app.compute_choice[key] = value
     rt.runner_stale = True
-    rt.warm_confirmed_at = None
     rt.block = Block()  # a different partition or account is a different block: not the old one's age
     rt.provisioning_since = None  # ...nor the old one's cold-start clock: its grace starts with its own request (#32)
     rt.pilots = None  # the new terms' block request gets a probe of its own
@@ -1923,7 +1922,7 @@ def _check_queued(rt: ShapeRuntime) -> bool:
     if getattr(rt.runner, "canary_pending", False) is True:
         return True
     c = rt.last_canary
-    return c is not None and c.error == "timeout" and rt.warm_confirmed_at is None
+    return c is not None and c.error == "timeout" and rt.block.warm_confirmed_at is None
 
 def _work_on_block(app: AppCtx, shape: str, rt: ShapeRuntime) -> bool:
     """Work of ours may still be on the block: a task whose end is not stamped yet (running, or presumed lost but never

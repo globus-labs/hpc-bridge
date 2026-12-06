@@ -95,10 +95,13 @@ installed plugin only when that version changes); git tags mark releases.
 - **Long functions split into their steps** (internal; code review 2026-12, slice 1; no behaviour change).
   `connect._connect` (370 lines) reads as `_login_gate`, `_resolve_entry`, `_rebind`, `_bring_up_login` and `_finish`.
   `server._ensure_up_once` (331) reads as `_checked_args`, `_apply_terms`, `warmth._provision` and `_block_answer` /
-  `_finish_answer`, with one builder, `_down_status`, for the `down` answers after a failed bring-up. The stop's
-  nine "Spend is NOT confirmed stopped" texts are one table, `server._UNCONFIRMED`, keyed on the reason, word for word
-  as before. `ShapeRuntime`'s nineteen fields that are set and cleared together are five records, each reset in one
-  line: `block`, `reap`, `switch`, `presumed` and `rejection` (vault `Modules/context.md`). Nothing of it is persisted.
+  `_finish_answer`. Its four terminal `down` answers once the terms are applied (a bring-up that raised, the conflict
+  streak at its limit, no account, a rejected submission) share one builder, `_down_status`; the other `down` answers,
+  such as the refusals before any terms are set, build their own. The stop's nine "Spend is NOT confirmed stopped"
+  texts are one table, `server._UNCONFIRMED`, keyed on the reason, word for word as before. `ShapeRuntime`'s twenty
+  fields that are set and cleared together are five records, each reset in one line: `block`, `reap`, `switch`,
+  `presumed` and `rejection` (vault `Modules/context.md`); `warm_confirmed_at` is in `block`, so a fresh `Block()`
+  clears it with the rest. Nothing of it is persisted.
 
 ## 0.1.29 — 2026-12-05 — starting reach work is opt-in (`HPC_BRIDGE_REACH=1`; 14 tools by default); swarms bound to their facility at sign-in, one meter and a durable "started" message (live on Aurora)
 

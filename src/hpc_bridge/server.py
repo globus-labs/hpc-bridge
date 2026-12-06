@@ -995,7 +995,7 @@ async def _probe_cold_block(app: AppCtx, shape: str, rt: ShapeRuntime, eid: str,
     adds to the notice ("" when it could not tell, or inside the grace) and the probe (None: it could not tell)."""
     # what the probe is for, read before it runs off the lock: a concurrent switch bumps `block_epoch`
     # (and when a worker last answered, so the record can tell one that answered DURING the probe)
-    probe_epoch, answered = rt.block_epoch, rt.warm_confirmed_at
+    probe_epoch, answered = rt.block_epoch, rt.block.warm_confirmed_at
     # the block request names its user endpoint's log, where the probe may read a refusal's own words (quoted only:
     # a log read is not conclusive, so nothing is voided on it — the block stays `provisioning`)
     found, probe = await scheduler_ops._augment_provisioning(app, eid, "", elapsed, _login_runner(app),
@@ -1030,7 +1030,7 @@ def _dropped_term_status(app: AppCtx, shape: str, dropped: str) -> EndpointStatu
     # the refusal says what to send again; the current terms follow — never "ask which account": the call carried it
     stood = f" {_terms_line(app, terms, lead='The current terms')}" if terms is not None else ""
     if rt.spend_confirmed or terms is None:
-        warm = rt.block.since is not None or rt.warm_confirmed_at is not None
+        warm = rt.block.since is not None or rt.block.warm_confirmed_at is not None
         return EndpointStatus(status="up" if warm else "provisioning", block_state="warm" if warm else "provisioning",
                               endpoint_id=app.state.endpoint_id, session_spend=_total_session_spend(app),
                               partition=uec.get("partition"), account=uec.get("account"),
@@ -1497,7 +1497,7 @@ _ANOTHER_AGENTS_YES = ("This block's spend was confirmed by another agent's yes,
 
 def _block_word(app: AppCtx, shape: str) -> Literal["warm", "cold"]:
     rt = app.shapes.get(shape)
-    return "warm" if rt is not None and rt.warm_confirmed_at is not None else "cold"
+    return "warm" if rt is not None and rt.block.warm_confirmed_at is not None else "cold"
 
 
 def _refused_shell(app: AppCtx, shape: str, why: str, reason: str = "swarm_worker") -> ShellOutcome:
@@ -2061,7 +2061,7 @@ def _answered_since(rt: ShapeRuntime | None, since: float | None) -> bool:
     check that answered after its caller stopped waiting (`canary_answer`, not read yet)."""
     if rt is None or since is None:
         return False
-    if rt.warm_confirmed_at is not None and rt.warm_confirmed_at >= since:
+    if rt.block.warm_confirmed_at is not None and rt.block.warm_confirmed_at >= since:
         return True
     late = getattr(rt.runner, "canary_answer", lambda: None)() if rt.runner is not None else None
     return late is not None and late.answered_at is not None and late.answered_at >= since
@@ -3041,7 +3041,7 @@ def _env_outcome(app: AppCtx, shape: str, use: envs.ForCommand) -> ShellOutcome:
     being rebuilt on the login node (`env_building`), or its rebuild failed (`failed`, in the words of what failed:
     the installer, or the runner — review U9)."""
     rt = app.shapes.get(shape)
-    warm = rt is not None and rt.warm_confirmed_at is not None
+    warm = rt is not None and rt.block.warm_confirmed_at is not None
     if use.building:
         return ShellOutcome(phase="env_building", block_state="warm" if warm else "cold",
                             session_spend=_total_session_spend(app), notice=envs.building_words(use.info))
