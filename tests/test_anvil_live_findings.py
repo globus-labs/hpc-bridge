@@ -17,7 +17,7 @@ from __future__ import annotations
 import json
 import os
 
-from hpc_bridge import server
+from hpc_bridge import row_engine, server
 from tests.test_batch_sizing import _app_with, _canary, _measure, _report, _run, _sized_app, _yes
 
 # =====================================================================================================================
@@ -63,7 +63,7 @@ async def test_f1_status_never_flags_a_pinned_row_on_its_thread_count_alone():
 async def test_f3_a_row_that_ran_srun_steps_says_so_in_its_result_and_status():
     from hpc_bridge import batch
 
-    rep = batch.parse_result("HPCB_RESULT " + json.dumps({"index": 0, "attempt": 1, "rc": 0, "srun": True}))
+    rep = row_engine.parse_result("HPCB_RESULT " + json.dumps({"index": 0, "attempt": 1, "rc": 0, "srun": True}))
     assert rep is not None and getattr(rep, "srun", None) is True
     app, _rt, runner = _app_with(_measure(cpus=4, workers=5))
     out = await _run(app, n=2, cores=1)

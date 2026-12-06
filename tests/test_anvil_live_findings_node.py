@@ -28,6 +28,7 @@ from pathlib import Path
 
 import pytest
 
+from hpc_bridge import row_engine
 from tests.test_batch_sizing import _fake_tool, _result, _spawn, _wrapper_env
 
 _BASH = shutil.which("bash")
@@ -40,21 +41,19 @@ NONCE = "a1b2c3d4e5f60718"
 
 
 def _slot(**kw):
-    from hpc_bridge import batch
 
     base = dict(cores=1, cpu_ids=tuple(range(8)), pin=True, claim_wait_s=20)
     base.update(kw)
-    return batch.Slot(**base)
+    return row_engine.Slot(**base)
 
 
 def _row(tmp: Path, command: str, slot=None, *, env_sh: str | None = None, session=None, walltime: float = 60,
          index: int = 0, **env: str):
     """One batch row as the worker runs it: its wrapper under bash, a fake taskset (the pin's call succeeds)."""
-    from hpc_bridge import batch
 
     if not (tmp / "bin" / "taskset").exists():
         _fake_tool(tmp, "taskset", "true")
-    script = batch.task_script(command, results_dir=str(tmp / "rd"), index=index, attempt=1,
+    script = row_engine.task_script(command, results_dir=str(tmp / "rd"), index=index, attempt=1,
                                task_walltime_s=walltime, slot=slot, env_sh=env_sh, session=session)
     return _result(_spawn(script, _wrapper_env(tmp, **env)), timeout=120)
 
@@ -209,12 +208,11 @@ def test_f2_a_row_growing_fast_is_killed_near_its_limit_not_a_second_later(tmp_p
     """Anvil: a row allocating 2 GB at once on a 1 GB slot peaked at 2052 MB before the 1 s sample saw it. Here a row
     grows ~250 MB/s from its start, on a 100 MB slot: sampled once a second it is first seen at ~250 MB. (Where /proc
     lists no task's children — macOS — the looks stay a second apart: no node runs there.)"""
-    from hpc_bridge import batch
 
     grow = ("python3 -c \"import time; b = []; [(b.append(b'x' * (25 << 20)), time.sleep(0.1)) for _ in range(40)]; "
             "time.sleep(5)\"")
     rep = _row(tmp_path, grow, _slot(cores=1, memory_mb=100, pin=False))
-    assert rep.rc == batch.MEMORY_RC and rep.why == "memory", (rep.rc, rep.why, rep.stderr_tail)
+    assert rep.rc == row_engine.MEMORY_RC and rep.why == "memory", (rep.rc, rep.why, rep.stderr_tail)
     assert rep.peak_rss_kb < 200 * 1024, f"killed at {rep.peak_rss_kb // 1024} MB on a 100 MB slot"
 
 
@@ -222,12 +220,11 @@ def test_f2_the_watchers_cost_stays_small(tmp_path):
     """The faster sampling of a young row costs a few samples more, once: over a 5 s row with a memory limit the whole
     wrapper — its watcher, the stream readers, the claim — stays a small share of one CPU (measured: the row itself
     is `sleep`, which costs nothing)."""
-    from hpc_bridge import batch
 
     _fake_tool(tmp_path, "taskset", "true")
 
     def cost(index: int, memory_mb: int | None) -> tuple[float, float]:
-        script = batch.task_script("sleep 5", results_dir=str(tmp_path / "rd"), index=index, attempt=1,
+        script = row_engine.task_script("sleep 5", results_dir=str(tmp_path / "rd"), index=index, attempt=1,
                                    task_walltime_s=60, slot=_slot(cores=1, memory_mb=memory_mb, pin=False))
         r0 = resource.getrusage(resource.RUSAGE_CHILDREN)
         t0 = time.monotonic()
@@ -235,7 +232,7 @@ def test_f2_the_watchers_cost_stays_small(tmp_path):
                            timeout=60)
         wall = time.monotonic() - t0
         r1 = resource.getrusage(resource.RUSAGE_CHILDREN)
-        assert batch.parse_result(p.stdout) is not None, p.stdout[-300:]
+        assert row_engine.parse_result(p.stdout) is not None, p.stdout[-300:]
         return (r1.ru_utime - r0.ru_utime) + (r1.ru_stime - r0.ru_stime), wall
 
     plain, _w = cost(0, None)            # no memory limit: a look a second, as before
