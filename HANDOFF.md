@@ -51,7 +51,9 @@ left until phase 3 merged.
    `user_runtime` — is assumed to be a one-line scalar.
 4. The batch template's bash grammar is replaced by a lint and honest docs (the template is the agent's own code).
    **Done** in #271.
-5. A public row-engine module for batch and pool, after the five fix PRs.
+5. A public row-engine module for batch and pool, after the five fix PRs. **Done** on `refactor/row-engine`
+   (`row_engine.py`; the wrapper's bash is `src/hpc_bridge/row_wrapper.sh`, read once on first use and cached —
+   restart the server after editing it).
 6. PR order A → C → B → E → D (E and D shipped together); then the reach opt-in with slice 7, the jobs/pool envelope
    merge, the row engine, jinja2, batch's bash moved to a `.sh` file, the notices split and a docs pass.
 

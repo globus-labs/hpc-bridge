@@ -36,7 +36,7 @@ The surface these tests are written against (the checkpoint fixed it):
   root, python, token)` (every one carries `BUILD_TAG`), `parse_build`, `check_script(*, key, root)` / `parse_check`
   (ready|partial|gone|failed|arch), `delivery(spec, *, access, client_python)`, `MARKER` (".hpcb-env"),
   `BUILD_UEC_KEY`, `BUILD_S` (a build's own runner's walltime), `VERIFY_EVERY_S`.
-- `session_shell.wrap(…, env_sh=)`, `batch.task_script(…, env_sh=)`: the activation, after the session's own env and
+- `session_shell.wrap(…, env_sh=)`, `row_engine.task_script(…, env_sh=)`: the activation, after the session's own env and
   before the row's slot env; the session never persists what the activation changed. `Ledger.add_batch(…, env=)`.
 
 The world: the facility is this machine's bash (the handoff tests' block: a scheduler's env, HOME in tmp), with a `uv`
@@ -60,7 +60,7 @@ from pathlib import Path
 
 import pytest
 
-from hpc_bridge import server
+from hpc_bridge import row_engine, server
 from tests.test_handoff_phase2b import (
     FAKE_SCHEMA,
     FAKE_TEMPLATE,
@@ -728,24 +728,24 @@ def test_a_purged_failed_or_foreign_arch_env_runs_nothing_and_says_why(tmp_path)
 
 
 def test_a_batch_row_runs_in_its_env_and_its_slot_still_sizes_the_libraries(tmp_path):
-    from hpc_bridge import batch, envs
+    from hpc_bridge import envs
     from tests.test_batch_sizing import _fake_tool, _result, _slot, _spawn, _wrapper_env
 
     _spec, key, root, _b, _p = _built(tmp_path)
     _fake_tool(tmp_path, "taskset", "true")
     built = envs.Activation(how="built", key=key, root=str(root))
-    rep = _result(_spawn(batch.task_script("echo PY=$(command -v python)", results_dir=str(tmp_path / "rd"), index=0,
+    rep = _result(_spawn(row_engine.task_script("echo PY=$(command -v python)", results_dir=str(tmp_path / "rd"), index=0,
                                            attempt=1, task_walltime_s=60, slot=_slot(cores=1, cpu_ids=(0, 1)),
                                            env_sh=envs.activation_sh(built, NONCE)), _wrapper_env(tmp_path)))
     assert rep.rc == 0 and rep.tail.strip() == f"PY={root}/{key}-{ARCH}/bin/python", rep
     # a module that sets its own thread count cannot widen the row: the slot's env comes after the activation
     mod = envs.Activation(how="activate", key="d" * 16, line="export OMP_NUM_THREADS=64 HPCB_TAG=act")
-    rep = _result(_spawn(batch.task_script('echo "OMP=$OMP_NUM_THREADS T=$HPCB_TAG"', results_dir=str(tmp_path / "rd"),
+    rep = _result(_spawn(row_engine.task_script('echo "OMP=$OMP_NUM_THREADS T=$HPCB_TAG"', results_dir=str(tmp_path / "rd"),
                                            index=1, attempt=1, task_walltime_s=60, slot=_slot(cores=1, cpu_ids=(0, 1)),
                                            env_sh=envs.activation_sh(mod, NONCE)), _wrapper_env(tmp_path)))
     assert rep.rc == 0 and rep.tail.strip() == "OMP=1 T=act", rep
     _purge(root / f"{key}-{ARCH}")
-    rep = _result(_spawn(batch.task_script("echo RAN", results_dir=str(tmp_path / "rd"), index=2, attempt=1,
+    rep = _result(_spawn(row_engine.task_script("echo RAN", results_dir=str(tmp_path / "rd"), index=2, attempt=1,
                                            task_walltime_s=60, env_sh=envs.activation_sh(built, NONCE)),
                          _wrapper_env(tmp_path)))
     r = envs.refusal(rep.rc, rep.stderr_tail, NONCE)
@@ -1000,7 +1000,7 @@ async def test_a_batch_row_whose_env_is_gone_ran_nothing_goes_back_and_the_env_i
     finish_builds()
     assert (await server._ensure_endpoint_up(app, "compute")).env.state == "ready"
     out = await server._run_batch(app, command="echo {x}", rows=[{"x": 0}, {"x": 1}], task_walltime_s=60)
-    rows = [c for c in runner.commands if batch.RESULT_MARK in c]
+    rows = [c for c in runner.commands if row_engine.RESULT_MARK in c]
     assert len(rows) == 2 and all(envs.REFUSED in c for c in rows), out
     nonce = re.search(envs.REFUSED + r" ([0-9a-f]{16})", rows[0]).group(1)
     i0 = runner.commands.index(rows[0])
@@ -1018,7 +1018,7 @@ async def test_a_batch_row_whose_env_is_gone_ran_nothing_goes_back_and_the_env_i
     assert len(runner.commands) == n                                      # nothing admitted while it rebuilds
     finish_builds()
     await batch.tick(app, out.batch_id)
-    again = [c for c in runner.commands[n:] if batch.RESULT_MARK in c]
+    again = [c for c in runner.commands[n:] if row_engine.RESULT_MARK in c]
     assert len(again) == 1 and envs.REFUSED in again[0]                   # row 0 again, once the env is back
 
 

@@ -196,6 +196,20 @@ installed plugin only when that version changes); git tags mark releases.
     is cut (a cut build string had survived), and a YAML error quotes its line and problem, never PyYAML's snippet.
 - **`jinja2` is a core dependency** (`>=3.1.6,<3.2`, the range globus-compute-endpoint 4.18 renders with; it was a
   dev extra).
+- **One row's engine in its own module** (internal; the 2026-12 code review's S9; vault `Modules/row_engine.md`). The
+  template and its lint, the wrapper a row runs on its worker, its result line and the reads of results by REST moved
+  unchanged from `batch.py` into `row_engine.py`, which batch phase 1 and campaign pools both import. `batch.py` keeps
+  phase 1's engine. The batch helpers pool calls have public names (`batch.refused`, `journal`, `event`,
+  `change_key`, `env_rec`, `batch_env`, `task_result`, `new_id`, `lookup_client`; `row_engine.RESULTS_DIR_RE`,
+  `group_tasks`, `shell_fields`, `decode_b64`).
+- **The row wrapper's bash is a real file** (internal; S9). It is `src/hpc_bridge/row_wrapper.sh`, shipped in the
+  wheel and read once, on first use, with `importlib.resources`: edit it, then restart the server. A row now sends
+  the wrong-block guard, one shell-quoted `__hb_<NAME>=` line per value, then the file's code, the same for every
+  row. No value is spliced into the code any more (the `@@NAME@@` replace chain is gone). Whole-line comments are not
+  sent, so one row's script, in raw bytes (what is sent, and what its result echoes back), is smaller: unsized
+  27.5 → 25.7 KB bare and 30.5 → 28.5 KB with guard, session and env; sized (128 CPUs, 4 GPUs) 34.6 → 26.1 KB and
+  37.5 → 29.0 KB. A missing file leaves the server's other tools working: `run_batch` refuses naming the file, the
+  cause and the fix (reinstall), before anything is recorded or started.
 - **Long functions split into their steps** (internal; code review 2026-12, slice 1; no behaviour change).
   `connect._connect` (370 lines) reads as `_login_gate`, `_resolve_entry`, `_rebind`, `_bring_up_login` and `_finish`.
   `server._ensure_up_once` (331) reads as `_checked_args`, `_apply_terms`, `warmth._provision` and `_block_answer` /

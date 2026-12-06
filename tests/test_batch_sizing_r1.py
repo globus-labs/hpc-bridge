@@ -19,6 +19,7 @@ from pathlib import Path
 
 import pytest
 
+from hpc_bridge import row_engine
 from tests.test_batch_phase1 import _owner
 from tests.test_batch_sizing import (
     _app_with,
@@ -60,9 +61,8 @@ def _lock_dir(env: dict[str, str], job: str = "101") -> Path:
 
 
 def _busy(index: int, attempt: int = 1) -> _Res:
-    from hpc_bridge import batch
 
-    return _Res(0, "HPCB_RESULT " + json.dumps({"index": index, "attempt": attempt, "rc": batch.NO_SLOT_RC,
+    return _Res(0, "HPCB_RESULT " + json.dumps({"index": index, "attempt": attempt, "rc": row_engine.NO_SLOT_RC,
                                                 "slot_busy": True, "ran": False, "job": "101",
                                                 "remaining_s": 800}) + "\n", "")
 
@@ -79,10 +79,9 @@ def _ensure():
 def test_w1_oom_kills_is_the_oom_delta_not_the_stdout_dropped_count(tmp_path):
     """The oom delta's variable was reused for stdout's dropped bytes: a row printing past the cap reported hundreds of
     OOM kills, and a real one would have read 0."""
-    from hpc_bridge import batch
 
     _fake_tool(tmp_path, "taskset", "true")
-    script = batch.task_script("i=0; while [ $i -lt 500 ]; do printf x; i=$((i + 1)); done",
+    script = row_engine.task_script("i=0; while [ $i -lt 500 ]; do printf x; i=$((i + 1)); done",
                                results_dir=str(tmp_path / "rd"), index=0, attempt=1, task_walltime_s=60,
                                slot=_slot(pin=False), cap_bytes=10)
     rep = _result(_spawn(script, _wrapper_env(tmp_path)))
@@ -95,7 +94,6 @@ def test_w2_a_lock_dir_another_user_could_have_made_is_refused(tmp_path):
     """SECURITY: the slot lock directory sits in a shared /tmp, and job ids are sequential. It carries the uid, is made
     with mode 700 (never `mkdir -p`), and one found there is used only when it is a real directory of this user's,
     mode 700 — else the row runs nothing (`why: lock_dir`, LOCK_DIR_RC)."""
-    from hpc_bridge import batch
 
     _fake_tool(tmp_path, "taskset", "true")
     env = _wrapper_env(tmp_path)
@@ -104,7 +102,7 @@ def test_w2_a_lock_dir_another_user_could_have_made_is_refused(tmp_path):
     planted.chmod(0o777)                                   # open to anyone: not ours alone
     side = tmp_path / "ran"
     rep = _result(_spawn(_script(f"touch {side}", tmp_path / "rd", 0, _slot()), env))
-    assert (rep.rc, rep.why) == (batch.LOCK_DIR_RC, "lock_dir") and "not private to this user" in (rep.error or ""), rep
+    assert (rep.rc, rep.why) == (row_engine.LOCK_DIR_RC, "lock_dir") and "not private to this user" in (rep.error or ""), rep
     assert not side.exists()
     planted.chmod(0o700)
     planted.rmdir()
@@ -112,7 +110,7 @@ def test_w2_a_lock_dir_another_user_could_have_made_is_refused(tmp_path):
     elsewhere.mkdir(mode=0o700)
     planted.symlink_to(elsewhere)                          # a symlink in its place
     rep = _result(_spawn(_script(f"touch {side}", tmp_path / "rd", 1, _slot()), env))
-    assert rep.rc == batch.LOCK_DIR_RC and not side.exists(), rep
+    assert rep.rc == row_engine.LOCK_DIR_RC and not side.exists(), rep
 
 
 @needs_bash
@@ -120,7 +118,6 @@ def test_w2_a_planted_symlink_never_truncates_the_users_files(tmp_path):
     """`exec N>"$dir/cpu-0.lock"` followed a symlink planted there and TRUNCATED its target. The lock files are opened
     read-write (`<>`, never truncating) and a symlink lock file refuses the row. The old directory name (no uid) is
     ignored outright. flock path: a fake python `flock`."""
-    from hpc_bridge import batch
 
     _fake_tool(tmp_path, "taskset", "true")
     _fake_flock(tmp_path)
@@ -137,7 +134,7 @@ def test_w2_a_planted_symlink_never_truncates_the_users_files(tmp_path):
     (mine / "cpu-0.lock").unlink()
     (mine / "cpu-0.lock").symlink_to(victim)               # in our own directory, after the fact
     rep = _result(_spawn(_script("echo ran", tmp_path / "rd", 1, _slot(cpu_ids=(0, 1))), env))
-    assert rep.rc == batch.LOCK_DIR_RC and "symlink" in (rep.error or ""), rep
+    assert rep.rc == row_engine.LOCK_DIR_RC and "symlink" in (rep.error or ""), rep
     assert victim.read_text() == "the user's work\n", "the planted symlink's target was truncated by the claim"
 
 
@@ -153,7 +150,6 @@ def test_w3_the_memory_watch_sees_and_kills_a_child_that_left_the_rows_process_g
     while the 400 MB child slept on to its own end, and the wrapper returned only by its reader grace. The child
     sleeps far past any kill, so only the kill can end it in time; its pages are random (a memory compressor cannot
     shrink them under the watch: macOS)."""
-    from hpc_bridge import batch
 
     _fake_tool(tmp_path, "taskset", "true")
     pidf = tmp_path / "hog.pid"
@@ -162,7 +158,7 @@ def test_w3_the_memory_watch_sees_and_kills_a_child_that_left_the_rows_process_g
     try:
         rep = _result(_spawn(_script(hog, tmp_path / "rd", 0, _slot(memory_mb=100, pin=False)),
                              _wrapper_env(tmp_path)))
-        assert rep.why == "memory" and rep.rc == batch.MEMORY_RC, (
+        assert rep.why == "memory" and rep.rc == row_engine.MEMORY_RC, (
             f"a 400 MB row with a 100 MB limit ran to its end: rc={rep.rc} why={rep.why!r} peak_rss_kb={rep.peak_rss_kb}")
         pid = int(pidf.read_text())
         assert _gone(pid, within_s=30), f"the row reported its memory kill, but its child (pid {pid}) still runs"
@@ -197,7 +193,6 @@ def test_w4_a_row_waiting_for_its_slot_runs_nothing_after_the_cancel_marker(tmp_
     """The CANCELLED marker was checked only before the claim: a row that waited for its slot through cancel(abort)
     started its command when the slot freed. It is checked in the claim loop and after a claim; the row reports
     cancelled, ran false."""
-    from hpc_bridge import batch
 
     _fake_tool(tmp_path, "taskset", "true")
     env = _wrapper_env(tmp_path)
@@ -208,11 +203,11 @@ def test_w4_a_row_waiting_for_its_slot_runs_nothing_after_the_cancel_marker(tmp_
     time.sleep(1.0)
     waiter = _spawn(_script(f"touch {side}; sleep 5", rd, 1, one), env)
     time.sleep(0.5)
-    (rd / batch.CANCEL_MARKER).write_text("")
+    (rd / row_engine.CANCEL_MARKER).write_text("")
     _result(holder)
     rep = _result(waiter)
     assert not side.exists(), f"row 1 started after the abort (rc={rep.rc}, why={rep.why!r})"
-    assert rep.cancelled and rep.rc == batch.CANCEL_RC
+    assert rep.cancelled and rep.rc == row_engine.CANCEL_RC
 
 
 @needs_bash
@@ -447,7 +442,7 @@ async def test_f3_stop_endpoint_is_refused_while_a_needs_sizing_batch_has_rows_i
 
     app, _rt, runner = _app_with(_measure(cpus=4, workers=5, mem_limit_mb=4000, idle_mb=500))
     out = await _run(app, n=8)
-    runner.futures[0].finish(_report(0, rc=batch.MEMORY_RC, why="memory", cpu_s=1.0, wall_s=1.0,
+    runner.futures[0].finish(_report(0, rc=row_engine.MEMORY_RC, why="memory", cpu_s=1.0, wall_s=1.0,
                                      peak_rss_kb=900 * 1024, nproc=1, cpus="0"))
     await batch.tick(app, out.batch_id)
     assert app.ledger.batch(out.batch_id)["state"] == "needs_sizing"
@@ -548,7 +543,7 @@ async def test_f6_a_row_killed_at_the_default_memory_after_the_resize_is_retried
     app, _rt, runner = _app_with(_measure(cpus=4, workers=5, mem_limit_mb=4000, idle_mb=500))
     out = await _run(app, n=8, idempotent=True)
     assert out.sizing.defaulted and len(runner.commands) == 4
-    runner.futures[0].finish(_report(0, rc=batch.MEMORY_RC, why="memory", cpu_s=1.0, wall_s=1.0,
+    runner.futures[0].finish(_report(0, rc=row_engine.MEMORY_RC, why="memory", cpu_s=1.0, wall_s=1.0,
                                      peak_rss_kb=900 * 1024, nproc=1, cpus="0"))
     await batch.tick(app, out.batch_id)
     assert app.ledger.batch(out.batch_id)["state"] == "needs_sizing"
@@ -556,7 +551,7 @@ async def test_f6_a_row_killed_at_the_default_memory_after_the_resize_is_retried
     assert resumed.phase == "admitting"
     t1 = app.ledger.task(out.batch_id, 1)
     assert (t1["req_memory_mb"], t1["req_mem_default"]) == (875, 1)        # still out at the default share
-    runner.futures[1].finish(_report(1, rc=batch.MEMORY_RC, why="memory", cpu_s=1.0, wall_s=1.0,
+    runner.futures[1].finish(_report(1, rc=row_engine.MEMORY_RC, why="memory", cpu_s=1.0, wall_s=1.0,
                                      peak_rss_kb=880 * 1024, nproc=1, cpus="1"))
     await batch.tick(app, out.batch_id)
     assert app.ledger.task(out.batch_id, 1)["state"] != "failed"

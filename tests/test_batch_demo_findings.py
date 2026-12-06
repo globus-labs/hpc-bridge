@@ -19,6 +19,7 @@ import time
 
 import pytest
 
+from hpc_bridge import row_engine
 from hpc_bridge.ledger import HOLDING
 from tests.test_batch_phase1 import _add, _batch_app, _ledger, _ok_report, _owner, _start
 from tests.test_batch_phase2a import _BASH, _confirmed, _hand_script, _submit, world
@@ -256,7 +257,7 @@ async def test_a_holder_of_unknown_fate_on_ssh_is_named_with_what_frees_it():
 def test_r1_1_hold_margin_is_one_value():
     from hpc_bridge import batch, ledger
 
-    assert ledger.HOLD_MARGIN_S == batch.HOLD_MARGIN_S == batch.WRAPPER_TAIL_S + batch.DELIVERY_S
+    assert ledger.HOLD_MARGIN_S == batch.HOLD_MARGIN_S == row_engine.WRAPPER_TAIL_S + batch.DELIVERY_S
 
 
 async def test_r1_1_an_aborted_batchs_unknown_submit_holds_the_window_until_evidence_and_says_so(monkeypatch):
@@ -485,7 +486,7 @@ def test_r2_the_wrapper_holds_its_worker_no_longer_than_its_own_arithmetic_says(
     pidf = tmp_path / "esc.pid"
     wall = 1
     cmd = f"trap '' TERM; set -m; ( env -u HPCB_ROW_TOKEN sleep 40 & echo $! > {pidf} ); sleep 40"
-    script = batch.task_script(cmd, results_dir=str(rd), index=0, attempt=1, task_walltime_s=wall)
+    script = row_engine.task_script(cmd, results_dir=str(rd), index=0, attempt=1, task_walltime_s=wall)
     try:
         _run_wrapper(script, {}, tmp_path)
         ended = time.time()
@@ -496,10 +497,10 @@ def test_r2_the_wrapper_holds_its_worker_no_longer_than_its_own_arithmetic_says(
             pass
     start = json.loads((rd / "tasks" / "0" / "attempt-1" / "meta.json").read_text())["start"]
     held = ended - start
-    allowed = wall + batch.WRAPPER_TAIL_S + 1      # + 1: meta's start is stamped in whole seconds
-    assert held >= wall + 2 * batch.KILL_GRACE_S, held      # the slow path was really taken
+    allowed = wall + row_engine.WRAPPER_TAIL_S + 1      # + 1: meta's start is stamped in whole seconds
+    assert held >= wall + 2 * row_engine.KILL_GRACE_S, held      # the slow path was really taken
     assert held <= allowed, f"the worker was held {held:.1f} s past the task's start; the bound is {allowed:g} s"
-    assert batch.HOLD_MARGIN_S >= batch.WRAPPER_TAIL_S + batch.DELIVERY_S
+    assert batch.HOLD_MARGIN_S >= row_engine.WRAPPER_TAIL_S + batch.DELIVERY_S
 
 
 def _cancelled_report(index: int, attempt: int = 1):
