@@ -128,7 +128,7 @@ def _counted(un: list[dict[str, Any]], unit: str) -> list[dict[str, Any]]:
 
 def _own(u: dict[str, Any]) -> bool:
     """A meter row that is hpc-bridge's own block (`_mark_session_blocks`): counted, and never excluded."""
-    return bool(u.get("session_block") or u.get("earlier_block"))
+    return bool(u.get("session_block") or u.get("other_session_block"))
 
 
 def _less_excluded(un: list[dict[str, Any]], excluded: set[str]) -> list[dict[str, Any]]:
@@ -389,19 +389,30 @@ def record_reading(led: Ledger, j: dict[str, Any], r: meter.Reading, now: float)
 def _link_block(app: AppCtx, led: Ledger, jobs: list[dict[str, Any]]) -> None:
     """A confirmed block's reservation stands for ONE block: the block's own scheduler job, once known, is linked to it
     (it is the reservation, not an unledgered job); every other parsl pilot still counts (review B1). Known means a
-    worker answered on it (`block.job`) — or, while it starts, the pilot a probe named for it (`pilots.subject`): else
-    a block confirmed inside the envelope was counted twice while it provisioned (review round 1, S3)."""
+    worker answered on it (`block.job`) — or, while it starts, the pilot a probe TOLD by its user endpoint
+    (`pilots.exact`: one started for this block request, so on the reservation's terms). A pilot the probe only guessed
+    (the endpoint's newest live one, where it cannot tell them apart) is never linked: it may be a bigger block of an
+    earlier request, whose charges a reservation of this block's worst case would hide (review round 2, B1); it stays
+    a row the meter counts. A worker's job links the reservation again, away from a pilot the probe named. So a block
+    confirmed inside the envelope is counted once once a probe names its pilot by its user endpoint, or a worker
+    answers on it; before that it may be counted twice (the reservation, and its pilot as a row): an overstatement
+    (review round 1, S3)."""
     rt = app.shapes.get("compute")
-    named = rt.pilots.subject if rt is not None and rt.spend_confirmed and rt.pilots is not None else None
-    bj = str(rt.block.job or named or "") if rt is not None else ""
+    if rt is None:
+        return
+    named = rt.pilots.subject if rt.spend_confirmed and rt.pilots is not None and rt.pilots.exact else None
+    bj = str(rt.block.job or named or "")
     if not bj or not NATIVE_ID.fullmatch(bj) or any(_base(j.get("native_id")) == _base(bj) for j in jobs
                                                if j.get("native_id")):
         return
     pools = [j for j in jobs if j.get("source") == "pool_block" and j.get("state") in JOB_LIVE
-             and not j.get("native_id") and j.get("approved_by") == app.session_token]
-    if pools:
-        led.update_job(pools[-1]["id"], native_id=bj)
-        pools[-1]["native_id"] = bj
+             and j.get("approved_by") == app.session_token]
+    # the newest reservation stands for the block confirmed last: an unlinked one takes its job; one linked to another
+    # pilot takes it only from a worker's answer (`block.job`), never from a probe
+    take = pools[-1] if pools and (not pools[-1].get("native_id") or rt.block.job) else None
+    if take is not None:
+        led.update_job(take["id"], native_id=bj)
+        take["native_id"] = bj
 
 
 async def tick(app: AppCtx, *, envelope_ids: list[str] | None = None, also_known: set[str] | None = None,
@@ -594,26 +605,30 @@ def _limit_words(reason: str, ident: str) -> str:
 # confirmed in it: then it is one beside that (review round 1, S3: "confirmed before" was said of one confirmed in it).
 SESSION_BLOCK = "the session's compute block, confirmed before this envelope opened"
 SESSION_BLOCK_IN = "the session's compute block, counted in this envelope"
-STARTING_BLOCK = "taken for the session's compute block, which is starting (its job is not known yet)"
-EARLIER_BLOCK = "an earlier hpc-bridge session's block"
-_SHORT = {"session": "the session's compute block", "starting": "taken for the session's compute block, which is "
-          "starting", "earlier": EARLIER_BLOCK}
+# a pilot taken for the session's block while that block's job is not known — it is starting, or it came up with no
+# worker naming its job yet (review round 2, S-a: "which is starting" was said of a block that was up)
+TAKEN_BLOCK = "taken for the session's compute block, whose job is not known yet"
+# an earlier session's (its server gone) or a concurrent live one's on the same endpoint: words true of both (review
+# round 2: "an earlier" was said of a live one's)
+OTHER_SESSION_BLOCK = "another hpc-bridge session's block"
+_SHORT = {"session": "the session's compute block", "taken": TAKEN_BLOCK, "other": OTHER_SESSION_BLOCK}
 # …and as a refusal of exclude_jobs names it
 _REFUSED_AS = {"session": "this session's own block",
-               "starting": "taken for this session's compute block, which is starting (its job is not known yet)",
-               "earlier": EARLIER_BLOCK}
+               "taken": "taken for this session's compute block, whose job is not known yet",
+               "other": OTHER_SESSION_BLOCK}
 # What a Globus Compute block's scheduler job is called (notices._PARSL_NAME_NOTE): `parsl.<executor label>.block-<n>…`.
-# It does not single out this endpoint's, so it is read only while the session's block starts (`_block_starting`).
+# It does not single out this endpoint's, so it is read only while the session's block's job is not known
+# (`_block_job_unknown`).
 _PILOT_NAME = "parsl."
 
 
 def _block_kind(u: dict[str, Any]) -> str | None:
-    """Whose block a marked meter row is ("starting", "session", "earlier"), or None: a job hpc-bridge did not start."""
-    if u.get("starting"):
-        return "starting"
+    """Whose block a marked meter row is ("taken", "session", "other"), or None: a job hpc-bridge did not start."""
+    if u.get("taken_for_block"):
+        return "taken"
     if u.get("session_block"):
         return "session"
-    return "earlier" if u.get("earlier_block") else None
+    return "other" if u.get("other_session_block") else None
 
 
 def _block_words(u: dict[str, Any], *, inside: bool = False) -> str | None:
@@ -621,7 +636,7 @@ def _block_words(u: dict[str, Any], *, inside: bool = False) -> str | None:
     kind = _block_kind(u)
     if kind == "session":
         return SESSION_BLOCK_IN if inside else SESSION_BLOCK
-    return {"starting": STARTING_BLOCK, "earlier": EARLIER_BLOCK}.get(kind or "")
+    return {"taken": TAKEN_BLOCK, "other": OTHER_SESSION_BLOCK}.get(kind or "")
 
 
 def _ended(state: str | None) -> bool:
@@ -655,7 +670,7 @@ def _bills_note(info: EnvelopeInfo, *, inside: bool = False) -> str:
 def _unledgered_note(info: EnvelopeInfo) -> str:
     """The jobs hpc-bridge did not start, which the user may say are not theirs to count (never one of hpc-bridge's own
     blocks: it bills the same allocation, and is counted as such)."""
-    theirs = [u for u in info.unledgered if not (u.session_block or u.earlier_block)]
+    theirs = [u for u in info.unledgered if not (u.session_block or u.other_session_block)]
     if not theirs:
         return ""
     ids = ", ".join(f"{u.native_id} ({u.name or '?'})" for u in theirs)
@@ -668,8 +683,9 @@ def session_blocks(app: AppCtx) -> set[str]:
     a check of ours proved up there (`job_seen_since`), every pilot a cold-block probe named for a billed block while
     it provisioned (`session_pilots`: the answer's block_job_id, before any worker answered — sweep 2026-12-06, P1),
     each shape's confirmed or presumed block, and the blocks a stop or switch left (`left_blocks`). A block confirmed
-    while an envelope is open is that envelope's reservation (`_link_block`); one confirmed before is counted beside
-    the jobs hpc-bridge did not start, named for what it is, and never excluded (`own_block_refusal`)."""
+    while an envelope is open is that envelope's reservation once its job is known (`_link_block`); one confirmed
+    before is counted beside the jobs hpc-bridge did not start, named for what it is, and never excluded
+    (`own_block_refusal`)."""
     eid = app.state.endpoint_id
     jobs = {j for (e, j) in app.job_seen_since if e == eid}
     jobs |= {j for (e, j) in app.session_pilots if e == eid}
@@ -680,10 +696,12 @@ def session_blocks(app: AppCtx) -> set[str]:
 
 
 def earlier_blocks(app: AppCtx) -> set[str]:
-    """The scheduler jobs that are an EARLIER hpc-bridge session's blocks on the bound endpoint (their base ids): the
-    job of each open block record another session left in the ledger (hpc_bridge.earlier), and its pilots as this
-    process last read them from the scheduler (`app.earlier`: earlier.verify, by the endpoint's marker and block
-    request). What a server knew of its blocks ends with it; the record does not (review round 1, S2)."""
+    """The scheduler jobs that are ANOTHER hpc-bridge session's blocks on the bound endpoint (their base ids): the job
+    of each open block record another session keeps in the ledger (hpc_bridge.earlier) — an earlier session's, its
+    server gone, or a concurrent live one's — and an earlier session's pilots as this process last read them from the
+    scheduler (`app.earlier`: earlier.verify, by the endpoint's marker and block request). What a server knew of its
+    blocks ends with it; the record does not (review round 1, S2). Named as another session's, never "an earlier"
+    one's: a live session's is among them (review round 2)."""
     eid = app.state.endpoint_id
     if eid is None:
         return set()
@@ -697,35 +715,39 @@ def earlier_blocks(app: AppCtx) -> set[str]:
     return {_base(j) for j in found} - session_blocks(app)
 
 
-def _block_starting(app: AppCtx) -> bool:
-    """The session's compute block is starting on the bound endpoint: its spend confirmed, and no worker has answered on
-    it (no `block.job`), so its scheduler job is not known — a probe may not have listed it yet (review round 1, S1:
-    the confirm's probe ran before the scheduler listed the pilot, and the next call offered it for exclusion)."""
+def _block_job_unknown(app: AppCtx) -> bool:
+    """The session's compute block's scheduler job is not known on the bound endpoint: its spend confirmed, and no
+    worker has named its job (no `block.job`). It is starting — a probe may not have listed it yet (review round 1,
+    S1: the confirm's probe ran before the scheduler listed the pilot, and the next call offered it for exclusion) — or
+    it came up with no check naming it (found warm by a task of ours: a later check's answer names it,
+    warmth._learn_block_job; review round 2, S-a)."""
     rt = app.shapes.get("compute")
     return app.state.endpoint_id is not None and rt is not None and rt.spend_confirmed and not rt.block.job
 
 
 def _mark_session_blocks(app: AppCtx, un: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Each of hpc-bridge's own blocks among the meter's rows, marked for whose it is: this session's
-    (`session_block`: `session_blocks`), a Globus Compute pilot taken for it while it starts (`starting`, with
-    `session_block`: its job is not known yet, so every one of the account's counts as it — overstated, never left
-    out), or an earlier session's (`earlier_block`: `earlier_blocks`). Counted, never excluded (`_less_excluded`)."""
-    mine, theirs, starting = session_blocks(app), earlier_blocks(app), _block_starting(app)
+    """Each of hpc-bridge's own blocks among the meter's rows, marked for whose it is, as the session knows it now (a
+    stored reading's marks are read again): this session's (`session_block`: `session_blocks`), a Globus Compute pilot
+    taken for it while its job is not known (`taken_for_block`, with `session_block`: every one of the account's counts
+    as it — overstated, never left out), or another session's (`other_session_block`: `earlier_blocks`). Counted, never
+    excluded (`_less_excluded`)."""
+    mine, theirs, unknown = session_blocks(app), earlier_blocks(app), _block_job_unknown(app)
     for u in un:
         b = _base(u.get("native_id"))
+        u["session_block"] = u["taken_for_block"] = u["other_session_block"] = False
         if b in mine:
-            u["session_block"], u["starting"] = True, False
+            u["session_block"] = True
         elif b in theirs:
-            u["earlier_block"] = True
-        elif starting and str(u.get("name") or "").startswith(_PILOT_NAME):
-            u["session_block"] = u["starting"] = True
+            u["other_session_block"] = True
+        elif unknown and str(u.get("name") or "").startswith(_PILOT_NAME):
+            u["session_block"] = u["taken_for_block"] = True
     return un
 
 
 def _not_own(app: AppCtx, ids: set[str]) -> set[str]:
-    """Of excluded `ids`, those no reading needs to price: none while the session's block starts (any may be it), and
-    never one of hpc-bridge's own blocks (it is counted whatever was excluded)."""
-    if _block_starting(app):
+    """Of excluded `ids`, those no reading needs to price: none while the session's block's job is not known (any may
+    be it), and never one of hpc-bridge's own blocks (it is counted whatever was excluded)."""
+    if _block_job_unknown(app):
         return set()
     own = session_blocks(app) | earlier_blocks(app)
     return {x for x in ids if _base(x) not in own}
@@ -756,23 +778,50 @@ def _read_rows(app: AppCtx) -> list[dict[str, Any]]:
 
 def own_block_refusal(app: AppCtx, ids: list[str] | None, rows: list[dict[str, Any]] | None = None) -> str | None:
     """Why exclude_jobs cannot take `ids`, or None: one of them is hpc-bridge's own block — this session's
-    (`session_blocks`), an earlier session's (`earlier_blocks`), or a pilot a reading took for the session's block while
-    it starts (`rows`, a reading just made, or an open envelope's last one). It bills the same allocation: the user's
-    yes never stops counting it (sweep 2026-12-06, P1; review round 1). The next step is named only for a block a stop
-    releases (`_releasable`): one that has ended needs none."""
+    (`session_blocks`), another session's (`earlier_blocks`), or a pilot taken for the session's block while its job is
+    not known, in a reading (`rows`, one just made or an envelope's last one; and this session's open envelopes' last
+    ones), marked as the session knows it now. It bills the same allocation: the user's yes never stops counting it
+    (sweep 2026-12-06, P1; review round 1). The next step is named only for a block a stop releases (`_releasable`): one
+    that has ended needs none."""
     if not ids:
         return None
     mine, theirs = session_blocks(app), earlier_blocks(app)
-    marked = {_base(u.get("native_id")): k for u in [*_read_rows(app), *(rows or [])] if (k := _block_kind(u))}
+    read = _mark_session_blocks(app, [dict(u) for u in [*_read_rows(app), *(rows or [])]])
+    marked = {_base(u.get("native_id")): k for u in read if (k := _block_kind(u))}
     stop = _releasable(app)
     said = []
     for x in ids:
         b = _base(x)
-        kind = "session" if b in mine else "earlier" if b in theirs else marked.get(b)
+        kind = "session" if b in mine else "other" if b in theirs else marked.get(b)
         if kind is not None:
             said.append(f"job {x} is {_REFUSED_AS[kind]}: it is counted, and is never excluded"
                         + (" (stop_endpoint releases it)" if b in stop else ""))
     return "; ".join(said) + " — leave it out of exclude_jobs" if said else None
+
+
+def exclusion_refusal(app: AppCtx, e: dict[str, Any], ids: list[str] | None) -> str | None:
+    """Why the yes's exclude_jobs cannot be taken into open envelope `e` (submit_job's and open_campaign's inside it, an
+    envelope offered again), or None. hpc-bridge's own block, by `e`'s last reading too (`own_block_refusal`); and,
+    while the session's block's job is not known (`_block_job_unknown`), a job that reading did not list: no reading has
+    said what it is, so it may be that block's pilot, listed since. Taken, it would be listed as excluded while the
+    meter still counts it (review round 2: the guess of round 1, S1, is applied before the read). Once a reading lists
+    it as a job hpc-bridge did not start, the same yes takes it."""
+    if not ids:
+        return None
+    rows = json.loads(e.get("unledgered") or "[]")
+    if (own := own_block_refusal(app, ids, rows)) is not None:
+        return own
+    if not _block_job_unknown(app):
+        return None
+    listed = {_base(u.get("native_id")) for u in rows}
+    unread = [x for x in ids if _base(x) not in listed]
+    if not unread:
+        return None
+    which = f"job {unread[0]} is" if len(unread) == 1 else f"jobs {', '.join(unread)} are"
+    return (f"{which} not in envelope {e['id']}'s last reading, and this session's compute block's job is not known "
+            "yet: a job no reading has listed may be that block, which is counted and never excluded — call "
+            f"status('{e['id']}') to read the scheduler, then send exclude_jobs again with the user's yes if it names "
+            "the job as not started by hpc-bridge")
 
 
 # ---- the job's spec and terms ----------------------------------------------------------------------------------------
@@ -1568,6 +1617,8 @@ async def _submit_spec(app: AppCtx, spec: Spec, req: EnvelopeRequest, hours: flo
         add_agent(app, mine, agent_id)
     # this session's envelope: a job that fits is admitted at once; widening it is the user's yes
     if exclude_jobs and confirm_spend:
+        if (why := exclusion_refusal(app, mine, exclude_jobs)) is not None:
+            return _refused(why)
         mine = exclude_on_yes(app, mine, exclude_jobs)
     if (why := _limits_refusal(None, mine, spec)) is not None:
         return JobStatus(phase="needs_confirmation", reason="envelope_limit", envelope=envelope_info(app, mine),
@@ -1661,10 +1712,13 @@ async def offer_again(app: AppCtx, e: dict[str, Any], *, need: float, basis: str
 
 
 def take_offer(app: AppCtx, e: dict[str, Any], cap: float | None, agent_id: str,
-               exclude: list[str] | None = None) -> JobStatus | None:
+               exclude: list[str] | None = None, *, nothing: str = "Nothing was submitted.") -> JobStatus | None:
     """The user's yes to an envelope offered again: rebound to this session (`rebind_on_yes`: at the yes's cap, held
     to the ceiling), the jobs they say are not theirs to count excluded, and this agent's yes recorded as the one that
-    rebound it. The refusal, or None."""
+    rebound it. The refusal, or None — an exclusion it cannot take (`exclusion_refusal`) refused before anything
+    changes."""
+    if (why := exclusion_refusal(app, e, exclude)) is not None:
+        return JobStatus(phase="refused", reason="invalid", notice=f"Refused: {why}. {nothing}")
     if (refused := rebind_on_yes(app, e, cap)) is not None:
         return refused
     if exclude:

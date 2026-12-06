@@ -1015,10 +1015,13 @@ async def _probe_cold_block(app: AppCtx, shape: str, rt: ShapeRuntime, eid: str,
             if probe.subject:
                 # the block's pilot, as the answer names it (`block_job_id`): this session's own block from here, so
                 # the envelope's meter counts it as such and exclude_jobs refuses it (sweep 2026-12-06, P1) — even
-                # when a switch during the probe makes it an earlier request's (still this session's)
+                # when a switch during the probe makes it an earlier request's (still this session's). A guessed one
+                # (not `exact`) is a pilot of this endpoint all the same (the probe lists only those), so it is
+                # counted so too; only one told by its user endpoint stands for the block's reservation
+                # (jobs._link_block: a guess linked there hid a bigger block behind it — review round 2, B1)
                 app.session_pilots.add((eid, probe.subject))
             # what is still queued or HELD, for a switch or a reconnect to say (a held pilot never idle-releases)
-            warmth._record_pilots(app, shape, rt, eid, probe_epoch, probe.live, probe.subject)
+            warmth._record_pilots(app, shape, rt, eid, probe_epoch, probe.live, probe.subject, probe.exact)
             if probe.dead is not None:
                 # A pilot that ran and died before any worker answered: the check it was started for is still
                 # queued, and the endpoint can submit pilots for it. Recorded to NAME it (a stop says what became of
@@ -3500,7 +3503,9 @@ async def submit_job(
     meter counts bills in another unit than the envelope (node-hours vs billing units, never added nor converted) —
     wait for it, or the user cancels it, or exclude_jobs. `exclude_jobs`: scheduler ids of jobs the meter counts that
     the user says are not theirs to count (with confirm_spend=True) — never one of hpc-bridge's own blocks (this
-    session's, one starting, an earlier session's), which is always counted (refused). Follow a job with
+    session's, a pilot taken for it while its job is not known, another session's), which is always counted
+    (refused); inside an open envelope while the session's block's job is not known, never a job the envelope's last
+    reading did not list (refused: read it with status first). Follow a job with
     status("job-…"), the envelope
     with status("env-…"); end them with cancel(id, "abort"). `env` (as ensure_endpoint_up's; omitted: the session's
     env): the env the job's script activates before its command (frozen in it)."""

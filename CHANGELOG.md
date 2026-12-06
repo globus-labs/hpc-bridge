@@ -19,17 +19,27 @@ installed plugin only when that version changes); git tags mark releases.
     too), with "(stop_endpoint releases it)" only for the bound SSH endpoint's live block.
   - **…and by every other way to the same mislabel** (the fix's review, round 1; vault `Modules/earlier.md` too):
     - a pilot no probe has named yet (the confirm's probe ran before the scheduler listed it): while the session's
-      block starts, every Globus Compute pilot of the account is "taken for the session's compute block, which is
-      starting (its job is not known yet)" (`UnledgeredJob.starting`) — counted, never excluded; another's on a
-      shared account is overstated so until the session's job is known;
-    - a restart: an earlier hpc-bridge session's block (its ledger block record, or its pilots as the earlier read
-      found them) is "an earlier hpc-bridge session's block" (`UnledgeredJob.earlier_block`), counted and never
-      excluded; submit_job reads the earlier blocks first, as open_campaign does;
-    - a block confirmed inside an open envelope is linked to its reservation as soon as a probe names its pilot, so
-      it is counted once (it was counted twice while it provisioned: 12 committed where 8 is right), and a session
-      block beside that reservation is "counted in this envelope", never "confirmed before this envelope opened";
+      block's job is not known (it is starting, or it came up with no check naming its job), every Globus Compute
+      pilot of the account is "taken for the session's compute block, whose job is not known yet"
+      (`UnledgeredJob.taken_for_block`) — counted, never excluded; another's on a shared account is overstated so
+      until the session's job is known. A block that came up with no job named (found warm by a task of ours) is
+      named by the next check that answers on it — on its record too — and is never called "starting" once up;
+    - a restart, or a concurrent session on the same endpoint: another hpc-bridge session's block (its ledger block
+      record, or its pilots as the earlier read found them) is "another hpc-bridge session's block"
+      (`UnledgeredJob.other_session_block`), counted and never excluded; submit_job reads the earlier blocks first,
+      as open_campaign does;
+    - a block confirmed inside an open envelope is linked to its reservation once a probe names its pilot by its
+      user endpoint (one started for this block request), or a worker answers on it: then it is counted once. Before
+      that it may be counted twice (its reservation, and its pilot as a row): an overstatement. A pilot the probe only
+      guessed (the endpoint's newest live one, where it cannot tell them apart) is never linked — linked, a bigger
+      block of an earlier request hid behind a reservation of this block's worst case (8 spent and 8 more under a
+      4); a worker's job links the reservation again. A session block beside that reservation is "counted in this
+      envelope", never "confirmed before this envelope opened";
     - an exclusion stored before a job was known to be hpc-bridge's never stops counting it: the meter marks every
-      row before the exclusions apply.
+      row before the exclusions apply. Inside an open envelope, while the session's block's job is not known, an
+      `exclude_jobs` naming a job the envelope's last reading did not list is refused (it may be that block's pilot,
+      listed since): it had been taken and listed in `excluded` while the meter still counted it. Read the envelope
+      with `status` and send it again.
   - A `connect_facility` with no `ssh_host` reads `facilities.json` for the host `HPC_BRIDGE_SSH_HOST` pins, as the
     rest of connect does; it had looked the record up by the facility id, missed it and probed again.
   - A probe through an endpoint an earlier hpc-bridge started no longer proposes that endpoint's own (unkeyed) venv

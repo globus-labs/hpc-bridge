@@ -277,6 +277,7 @@ class SeenPilots:
     jobs: tuple[tuple[str, str, str, str], ...]
     at: float
     subject: str | None = None  # the pilot the probe's verdict was about (its block request's newest), if listed
+    exact: bool = False  # the probe told `subject` by its user endpoint (PilotProbe.exact), not guessed it
 
     @property
     def subject_state(self) -> str | None:
@@ -308,7 +309,8 @@ class SeenPilots:
         kept = tuple(p for p in self.jobs if p[0] not in jobs)
         if not kept:
             return None
-        return SeenPilots(jobs=kept, at=self.at, subject=None if self.subject in jobs else self.subject)
+        gone = self.subject in jobs
+        return SeenPilots(jobs=kept, at=self.at, subject=None if gone else self.subject, exact=self.exact and not gone)
 
 
 @dataclass(frozen=True)
