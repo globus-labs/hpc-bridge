@@ -133,7 +133,7 @@ def _product_stop(job=None, kind=None):
     block = kind == "block"
     left = LeftBlock(endpoint_id="eid-mep", job=job, until=now + 600 if block else None, left_at=now, how="stop",
                      kind=kind, bound="idle" if block else None, partition="compute", account="hpcb")
-    st = server._left_blocks_status(app, "eid-mep", left, "", op="stop", spent=0.0)
+    st = server._left_blocks_status(app, "eid-mep", left, "", op="stop")
     return ToolCall.of("mcp__endpoint__stop_endpoint", {}, st.model_dump())
 
 
@@ -279,9 +279,9 @@ def test_fake_mep_stop_while_provisioning_world_checks_read_the_queue_right(tmp_
 
 
 def _product_submit(cmd="sbatch hpcb_hand.sh", stdout="Submitted batch job 77\n", *, shape="compute", exit_code=0):
-    """The sbatch's result with the notice THE PRODUCT appends (notices._with_submission_notice)."""
+    """The sbatch's result with the notice THE PRODUCT appends (notices.outcomes._with_submission_notice)."""
     from hpc_bridge.models import ShellOutcome
-    from hpc_bridge.notices import _with_submission_notice
+    from hpc_bridge.notices.outcomes import _with_submission_notice
     from hpc_bridge.scheduler_ops import _submission
     out = _with_submission_notice(ShellOutcome(phase="complete", exit_code=exit_code, stdout=stdout, block_state="warm"),
                                   _submission(cmd, inside_job=shape != "login"), shape)

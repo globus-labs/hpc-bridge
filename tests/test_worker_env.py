@@ -125,7 +125,7 @@ async def test_no_verified_version_means_no_staleness_claim():
 
 
 def test_a_long_allocation_on_a_facility_endpoint_names_the_silent_block_and_the_stale_entry():
-    from hpc_bridge.notices import _allocating_notice
+    from hpc_bridge.notices.block import _allocating_notice
 
     late = _allocating_notice("gpuA40x4", 480, facility_mep=True)
     assert "RUNNING and billing" in late and "stop_endpoint" in late and "squeue" in late

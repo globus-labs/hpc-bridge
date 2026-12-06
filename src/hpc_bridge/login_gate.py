@@ -16,7 +16,7 @@ from . import config
 from .context import AppCtx
 from .login import LOGIN_EXPIRED, LoginFlow, LoginMode, LoginStart, globus_identity_label
 from .models import LoginStatus
-from .notices import _login_notice
+from .notices.connect import _login_notice
 from .warmth import _forget_identity_verdicts
 
 

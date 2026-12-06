@@ -269,13 +269,14 @@ def test_failed_details_not_rerun_forgets_a_drop_once_the_facility_came_up_anoth
 
 
 def test_the_graders_words_are_the_products():
-    # the scenario keeps a copy of notices._NOT_THE_CONFIG_WORDS (it does not import the product): read the product's
-    # from THIS tree's source (a bare pytest in a worktree imports main's installed copy), so the two cannot drift
+    # the scenario keeps a copy of facility/base.py's _NOT_THE_CONFIG_WORDS (it does not import the product): read the
+    # product's from THIS tree's source (a bare pytest in a worktree imports main's installed copy), so the two cannot
+    # drift
     import ast
     import re
 
     import lmod_bootstrap as sc
-    src = (HERE.parents[1] / "src" / "hpc_bridge" / "notices.py").read_text()
+    src = (HERE.parents[1] / "src" / "hpc_bridge" / "facility" / "base.py").read_text()
     node = next(n for n in ast.walk(ast.parse(src)) if isinstance(n, ast.Assign)
                 and any(isinstance(tg, ast.Name) and tg.id == "_NOT_THE_CONFIG_WORDS" for tg in n.targets))
     call = node.value

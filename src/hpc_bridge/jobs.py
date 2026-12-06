@@ -10,7 +10,8 @@
   it (`--deadline`, in the cluster's own local time: no TZ is forced on sbatch, which would reach the job); on PBS it is
   soft. A job the user submitted themselves and adopted carries none (`_adopt_row`).
   `HPC_BRIDGE_ENVELOPE_MAX` bounds the SUM of the open envelopes' caps per facility and account — every account an
-  envelope admits — checked in the transaction that opens or widens one.
+  envelope admits — checked in the transaction that opens or widens one. Set but unreadable, it refuses both (never
+  read as no ceiling: `ceiling_unreadable`).
 - **Jobs mode** (`submit_job`): SSH facilities only — a facility MEP has no free status or cancel channel. The command
   is promoted into a frozen `<scratch>/jobs/<job id>/job.sh`, written once (noclobber), its sha256 on the ledger: the
   header from the terms (`--deadline` included), the session's cwd and env as they were at submit (copied beside it),
@@ -262,27 +263,79 @@ def _base(native: Any) -> str:
     return str(native or "").split(".")[0].split("[")[0].split("_")[0]
 
 
-def _ceiling_env() -> tuple[float | None, str]:
-    """HPC_BRIDGE_ENVELOPE_MAX as (its figure, its unit): `N` counts billing units (as every ceiling did before a PBS
-    queue with no charge weights was counted in node-hours), `N node-hours` node-hours. Anything else sets none."""
-    num, _, rest = os.environ.get("HPC_BRIDGE_ENVELOPE_MAX", "").strip().partition(" ")
-    unit = {"": UNIT, "billingunit": UNIT, "nodehour": NODE_HOURS}.get(
-        re.sub(r"[\s_-]", "", rest.lower()).removesuffix("s"))
+# HPC_BRIDGE_ENVELOPE_MAX's forms: what may follow the figure, and the unit the ceiling then counts. The parser reads
+# exactly these (case, spaces, "-" and "_" aside, and a plural "s"), and its refusal lists them from here.
+CEILING_FORMS: tuple[tuple[str, str], ...] = (("", UNIT), ("billing-units", UNIT), ("node-hours", NODE_HOURS))
+
+
+class CeilingUnreadable(ValueError):
+    """HPC_BRIDGE_ENVELOPE_MAX is set but cannot be read. It is never taken as no ceiling (a user who set one believes
+    they have one): what the ceiling governs is refused while it is (`ceiling_unreadable`). Its message is the whole
+    reason — the variable, the value as given, why, the accepted forms, the fix — with no final period: each caller
+    ends the sentence with what it did not do."""
+
+
+def _form_key(text: str) -> str:
+    return re.sub(r"[\s_-]", "", text.lower()).removesuffix("s")
+
+
+def _read_ceiling() -> tuple[float, str] | None:
+    """HPC_BRIDGE_ENVELOPE_MAX as (its figure, its unit), or None when unset or empty: no ceiling. `N` counts billing
+    units (as every ceiling did before a PBS queue with no charge weights was counted in node-hours), `N node-hours`
+    node-hours (CEILING_FORMS). Anything else that is set raises CeilingUnreadable (spend follow-ups 2026-12: `100 SU`
+    or `0` had meant no ceiling, and nothing warned)."""
+    given = os.environ.get("HPC_BRIDGE_ENVELOPE_MAX", "")
+    num, rest = ([*given.split(None, 1), "", ""])[:2]                    # the figure, then its unit after any space
+    if not num:
+        return None
+    # no unit text is the bare form; any other text must name a form ("s" or "-" reduces to nothing, and names none)
+    named = {_form_key(w): u for w, u in CEILING_FORMS if w}
+    unit = named.get(_form_key(rest)) if rest else next(u for w, u in CEILING_FORMS if not w)
     try:
-        v = float(num)
+        figure: float | None = float(num)
     except ValueError:
-        return None, UNIT
-    return (v, unit) if v > 0 and unit is not None else (None, UNIT)
+        figure = None
+    if figure is None:
+        why = f"{num[:60]!r} is not a number"
+    elif not (math.isfinite(figure) and figure > 0):
+        why = "the figure must be a finite number above 0"
+    elif unit is None:
+        why = f"{rest.strip()[:60]!r} is not a unit it counts"
+    else:
+        return figure, unit
+    forms = [f'"N{" " + w if w else ""}" ({u})' for w, u in CEILING_FORMS]
+    raise CeilingUnreadable(
+        f"HPC_BRIDGE_ENVELOPE_MAX, the operator's ceiling on open budgets, is set to {given[:60]!r}, which cannot be "
+        f"read: {why}. It accepts {', '.join(forms[:-1])} or {forms[-1]}, where N is a finite number above 0. While it "
+        "cannot be read, no budget it bounds is opened and no cap is changed: a ceiling that was set is never taken as "
+        "none. Tell the user: set it to one of those forms, or unset it for no ceiling, where hpc-bridge's server gets "
+        "its environment, then restart the server")
+
+
+def ceiling_unreadable() -> str | None:
+    """Why HPC_BRIDGE_ENVELOPE_MAX, set, cannot be read — a refusal's whole reason, one message for jobs, campaigns and
+    swarms — or None (unset, or it reads). Every admission the ceiling governs asks this first and is refused on it:
+    a budget opened, a cap changed (`_over_ceiling`, `propose`, swarm_sched's `ceiling_refusal`)."""
+    try:
+        _read_ceiling()
+    except CeilingUnreadable as exc:
+        return str(exc)
+    return None
 
 
 def ceiling() -> float | None:
-    """HPC_BRIDGE_ENVELOPE_MAX: the operator's bound on the sum of open envelopes per facility and account."""
-    return _ceiling_env()[0]
+    """HPC_BRIDGE_ENVELOPE_MAX: the operator's bound on the sum of open envelopes per facility and account; None when
+    unset. Set but unreadable, it raises CeilingUnreadable — never None, so a caller that did not ask
+    `ceiling_unreadable` first fails closed (the swarm's submit: swarm_sched)."""
+    got = _read_ceiling()
+    return None if got is None else got[0]
 
 
 def ceiling_unit() -> str:
-    """The unit HPC_BRIDGE_ENVELOPE_MAX counts: a cap in another unit is never added to it (`_ceiling_room`)."""
-    return _ceiling_env()[1]
+    """The unit HPC_BRIDGE_ENVELOPE_MAX counts (billing units when unset): a cap in another unit is never added to it
+    (`_ceiling_room`). Set but unreadable, it raises CeilingUnreadable."""
+    got = _read_ceiling()
+    return UNIT if got is None else got[1]
 
 
 def facility_key(app: AppCtx) -> str:
@@ -630,7 +683,8 @@ _SHORT = {"session": "the session's compute block", "taken": TAKEN_BLOCK, "other
 _REFUSED_AS = {"session": "this session's own block",
                "taken": "taken for this session's compute block, whose job is not known yet",
                "other": OTHER_SESSION_BLOCK}
-# What a Globus Compute block's scheduler job is called (notices._PARSL_NAME_NOTE): `parsl.<executor label>.block-<n>…`.
+# What a Globus Compute block's scheduler job is called (notices.phrases._PARSL_NAME_NOTE):
+# `parsl.<executor label>.block-<n>…`.
 # It does not single out this endpoint's, so it is read only while the session's block's job is not known
 # (`_block_job_unknown`).
 _PILOT_NAME = "parsl."
@@ -1252,7 +1306,10 @@ def _ceiling_room(app: AppCtx, accounts: list[str], unit: str, *, except_id: str
 
 def _over_ceiling(app: AppCtx, accounts: list[str], unit: str, cap: float, *,
                   except_id: str | None = None) -> JobStatus | None:
-    """The ceiling's refusal of a cap of `cap` `unit` on `accounts`, or None when it fits (or none is set)."""
+    """The ceiling's refusal of a cap of `cap` `unit` on `accounts`, or None when it fits (or none is set). One set but
+    unreadable refuses every cap (`ceiling_unreadable`)."""
+    if (why := ceiling_unreadable()) is not None:
+        return JobStatus(phase="refused", reason="envelope_ceiling", notice=f"Refused: {why}. Nothing was submitted.")
     top, open_caps, clash = _ceiling_room(app, accounts, unit, except_id=except_id)
     if top is None or (clash is None and open_caps + cap <= top + 1e-9):
         return None
@@ -1393,14 +1450,16 @@ async def propose(app: AppCtx, req: EnvelopeRequest, *, proposals: dict[tuple, d
     what is held and `worst` still fit it; when they outgrew it, or no proposal came first (a restart, a skipped
     question), it is proposed again: a yes never opens at a figure the user was not shown (round 2). A transient unread
     is never a new question: the yes opens at the proposal's cap and the first admission waits for a reading
-    (`first_reading`)."""
+    (`first_reading`). A ceiling set but unreadable refuses first, before anything is read: no reading could make a
+    cap fit it."""
     now = _now()
     prop = proposals.get(key)
     accounts = req.accounts or ([account] if account else [])
-    if readable:
+    unreadable = ceiling_unreadable()
+    if readable and unreadable is None:
         read, rows, unread = await _held_now(app, accounts or [account or ""], list(exclude or []), deadline - now,
                                              wait_s=LOGIN_BUSY_WAIT_S)
-    else:
+    else:   # nothing to read on (a facility endpoint), or nothing a reading could change (refused below)
         read, rows, unread = False, [], "a facility endpoint gives hpc-bridge no channel to its scheduler"
     other = _other_unit(rows, unit)   # another unit's: never added nor converted (review 2026-12, round 1)
     held = _counted(rows, unit)
@@ -1436,6 +1495,8 @@ async def propose(app: AppCtx, req: EnvelopeRequest, *, proposals: dict[tuple, d
     def answer(kind: Literal["open", "propose", "ask", "refused"], reason: str = "", words: str = "") -> Proposal:
         return Proposal(cap, deadline, info, note, kind, reason, words, proposals, key)
 
+    if unreadable is not None:
+        return answer("refused", "envelope_ceiling", f"Refused: {unreadable}. {nothing}")
     # the reading names a block only it could tell (a pilot taken for the starting block): exclude_jobs refuses it too
     if exclude and (own := own_block_refusal(app, list(exclude), rows)) is not None:
         return answer("refused", "invalid", f"Refused: {own}. {nothing}")
@@ -1627,6 +1688,14 @@ async def _submit_spec(app: AppCtx, spec: Spec, req: EnvelopeRequest, hours: flo
     if mine is None:
         return await _open_and_admit(app, spec, req, hours, confirm_spend=confirm_spend, exclude=exclude_jobs,
                                      agent_id=agent_id)
+    # a yes that names another cap is held to the ceiling before anything is written: refused, it records nothing
+    # (neither this agent's yes nor the jobs it excludes)
+    new_cap = float(req.cap) if req.cap is not None and confirm_spend else None
+    new_cap = None if new_cap == float(mine["cap"]) else new_cap
+    unit = str(mine.get("unit") or UNIT)
+    if new_cap is not None and (over := _over_ceiling(app, envelope_accounts(mine), unit, new_cap,
+                                                      except_id=mine["id"])) is not None:
+        return over
     if not covers(mine, agent_id):
         if not confirm_spend:
             return JobStatus(phase="needs_confirmation", reason="envelope_other_agent",
@@ -1643,15 +1712,11 @@ async def _submit_spec(app: AppCtx, spec: Spec, req: EnvelopeRequest, hours: flo
         return JobStatus(phase="needs_confirmation", reason="envelope_limit", envelope=envelope_info(app, mine),
                          terms=terms_of(app, spec, float(mine["deadline"]), mine.get("site_backstop")),
                          notice=f"{why}. Nothing was submitted.")
-    if req.cap is not None and confirm_spend and float(req.cap) != float(mine["cap"]):
-        unit = str(mine.get("unit") or UNIT)
-        over = _over_ceiling(app, envelope_accounts(mine), unit, float(req.cap), except_id=mine["id"])
-        if over is not None:
-            return over
+    if new_cap is not None:   # held to the ceiling above; again in the ledger's transaction (the race)
         try:
-            led.set_cap(mine["id"], float(req.cap), ceiling=ceiling(), ceiling_unit=ceiling_unit())
+            led.set_cap(mine["id"], new_cap, ceiling=ceiling(), ceiling_unit=ceiling_unit())
         except EnvelopeCeiling as exc:
-            return _ceiling_refusal(exc.ceiling, exc.open_caps, float(req.cap), unit, exc.clash)
+            return _ceiling_refusal(exc.ceiling, exc.open_caps, new_cap, unit, exc.clash)
     if req.site_backstop and confirm_spend:
         led.update_envelope(mine["id"], site_backstop=req.site_backstop)
     return await _admit(app, led.envelope(mine["id"]) or mine, spec, confirm_spend=confirm_spend)
@@ -1703,12 +1768,16 @@ def rebind_on_yes(app: AppCtx, e: dict[str, Any], cap: float | None) -> JobStatu
     had rebound past the ceiling)."""
     cap = float(cap) if cap is not None else None
     unit = str(e.get("unit") or UNIT)
+    # at its own cap — none named, or its own figure (the rule `_submit_spec` keeps) — the sum the ceiling bounds does
+    # not change: the ceiling is not read (nor refused when unreadable)
+    cap = None if cap == float(e["cap"]) else cap
     over = None if cap is None else _over_ceiling(app, envelope_accounts(e), unit, cap, except_id=e["id"])
     if over is not None:
         return over
+    top, top_unit = (ceiling(), ceiling_unit()) if cap is not None else (None, None)
     try:
         _ledger(app).rebind_envelope(e["id"], session=app.session_token, owner=batch.owner_of(app), cap=cap,
-                                     ceiling=ceiling() if cap is not None else None, ceiling_unit=ceiling_unit())
+                                     ceiling=top, ceiling_unit=top_unit)
     except EnvelopeCeiling as exc:
         return _ceiling_refusal(exc.ceiling, exc.open_caps, cap or 0.0, unit, exc.clash)
     return None
@@ -2813,7 +2882,8 @@ async def block_admission(app: AppCtx, shape: str, *, partition: str | None, acc
     walltime and never below the queue's minimum charge — is reserved, or the confirmation is answered
     needs_confirmation naming the envelope. A confirmed block resized by a later confirmation is admitted again. None:
     no envelope here (the 0.1.18 floor alone), or it fits."""
-    from . import notices, warmth
+    from . import warmth
+    from .terms import block_size
 
     if shape != "compute" or not _has_login_shape(app):
         return None
@@ -2845,7 +2915,7 @@ async def block_admission(app: AppCtx, shape: str, *, partition: str | None, acc
         wall = float(_parse_hhmmss(uec.get("walltime"))) if uec.get("walltime") else 0.0
     except (TypeError, ValueError):
         wall = 0.0
-    size, sh = notices._block_size(app, uec)
+    size, sh = block_size(app, uec)
     got = resources.rate_of(size, sh, scheduler_of(app))
     min_h = sh.min_charge_h if sh is not None else None
     if got is None or not wall:
@@ -2888,14 +2958,16 @@ def _facility_of(led: Ledger, j: dict[str, Any], cache: dict[str, str | None]) -
     return cache[eid]
 
 
-async def billing_jobs(app: AppCtx, *, reconcile: bool = True) -> list[dict[str, Any]]:
+async def billing_jobs(app: AppCtx, *, reconcile: bool = True, fresh: bool = True) -> list[dict[str, Any]]:
     """Every Jobs-mode job of ours that can still bill — any session's, a dead server's included, an adopted one
     too — on ANY facility (review B6): this facility's read fresh by the meter when a login channel is bound (its open
     hand submits adopted first, with `reconcile`); every other's, the ledger's last view, bounded by its deadline and
-    walltime only where the scheduler enforces the deadline. Compute blocks are not here: the stop releases those."""
+    walltime only where the scheduler enforces the deadline. `fresh=False`: no meter read, this facility's jobs judged
+    as every other's (a teardown: it reads once it has claimed its endpoint, whose login-node ops own the channel).
+    Compute blocks are not here: the stop releases those."""
     led = _ledger(app)
     fac = facility_key(app)
-    here = app.state.endpoint_id is not None and _can_reach(app)
+    here = fresh and app.state.endpoint_id is not None and _can_reach(app)
     if here:
         if reconcile:
             await reconcile_pending(app, budget_s=30.0)
@@ -2955,13 +3027,15 @@ def stop_question(app: AppCtx, rows: list[dict[str, Any]],
     unread = hand_words(hands or [])
     what = (f"{len(rows)} Jobs-mode job(s) of ours can still bill — {_jobs_words(app, rows)}" if rows else "")
     what += ("; " if what and unread else "") + unread
-    return EndpointStatus(
+    st = EndpointStatus(
         status="needs_confirmation", block_state="cold", endpoint_id=app.state.endpoint_id,
         jobs=[job_info(j) for j in rows],
         notice=(f"stop_endpoint needs the user's choice first: {what}. Ask the user, then call "
                 "stop_endpoint(jobs=\"cancel\") to cancel them and close their envelope (down only once nothing of "
                 "ours can bill), or stop_endpoint(jobs=\"keep\") to release only the endpoint's blocks and leave them "
                 "running under their envelope. Nothing was changed: nothing cancelled, released or adopted."))
+    st._asks = ("jobs",)
+    return st
 
 
 async def cancel_for_stop(app: AppCtx, rows: list[dict[str, Any]]) -> str:
@@ -3109,3 +3183,47 @@ def ledger_unreadable(st: EndpointStatus, exc: BaseException) -> EndpointStatus:
                  "hpc-bridge submitted may still bill: spend is NOT confirmed stopped. Check the scheduler (squeue -u "
                  "$USER / qstat -u $USER) and end any job of ours with scancel / qdel.").strip()
     return st
+
+
+def after_teardown(app: AppCtx, st: EndpointStatus, rows: list[dict[str, Any]], unread: str | None) -> EndpointStatus:
+    """A teardown's answer, honest about our Jobs-mode jobs (`rows`, read before it by server._teardown_jobs; `unread`:
+    why they could not be). A teardown never ends one, so each that can still bill is named (`jobs`) with how to end
+    it, and `spend_stopped` is False. The answer is never `down` while one bills, nor when they could not be read: the
+    stop's own rule (`after_stop`)."""
+    if unread is not None:
+        if st.status == "down":
+            st.status = "draining"
+        st.spend_stopped = None
+        st.notice = (f"{st.notice or ''} What Jobs-mode jobs of ours can still bill was not read ({unread}): spend is "
+                     "NOT confirmed stopped. status() lists them; the scheduler (squeue -u $USER / qstat -u $USER) "
+                     "shows any still running.").strip()
+        return st
+    if not rows:
+        return st
+    envs = sorted({j["envelope_id"] for j in rows})
+    st.jobs = [job_info(j) for j in rows]
+    if st.status == "down":
+        st.status = "draining"
+    st.spend_stopped = False
+    st.notice = (f"{st.notice or ''} A teardown never ends a Jobs-mode job, and these of ours can still bill: "
+                 f"{_jobs_words(app, rows)} — each until it ends or its envelope's deadline.{_admitting(app, envs)} "
+                 "End them with " + ", ".join(f"cancel('{j['id']}', 'abort')" for j in rows)
+                 + " or " + ", ".join(f"cancel('{x}', 'abort')" for x in envs) + ": a cancel goes through their "
+                 "facility's endpoint, so once it is torn down, connect_facility to the facility first.").strip()
+    return st
+
+
+def _admitting(app: AppCtx, envs: list[str]) -> str:
+    """Which of these envelopes admit nothing more, and which still admit: a stop or a teardown closes only its own
+    facility's (`close_admission`; the branch's review round 1: the words had said every one was closed)."""
+    try:
+        led = _ledger(app)
+        still = [x for x in envs if ((led.envelope(x) or {}).get("state")) in ENVELOPE_ADMITTING]
+    except LedgerError:
+        return " Whether their envelopes still admit new jobs was not read: status() reads them."
+    shut = [x for x in envs if x not in still]
+    return ((f" Envelope{'s' if len(shut) > 1 else ''} {', '.join(shut)} admit{'' if len(shut) > 1 else 's'} nothing "
+             "more." if shut else "")
+            + (f" Envelope{'s' if len(still) > 1 else ''} {', '.join(still)} still admit{'' if len(still) > 1 else 's'}"
+               " new jobs: this closes only the envelopes of the facility it tears down (cancel('"
+               f"{still[0]}', 'drain') closes one)." if still else ""))

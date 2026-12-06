@@ -1,0 +1,48 @@
+{# test fixture: ALCF Polaris's facility endpoint (gce 4.9), its published user_config_template as get_endpoint_metadata gave it, read-only, 2026-12-05. Kept on line 1 so the lines and the render are as fetched. #}
+{% set launcher_type = launcher_type | default("SimpleLauncher") -%}
+endpoint_setup: {{ endpoint_setup | default() }}
+allowed_functions: {{ allowed_functions | default() }}
+idle_heartbeats_soft: 10
+idle_heartbeats_hard: 5760
+engine:
+  type: GlobusComputeEngine
+  max_retries_on_system_failure: {{ max_retries_on_system_failure | default(0)}}
+  max_workers_per_node: {{ max_workers_per_node | default(100) }}
+  cores_per_worker: {{ cores_per_worker | default(1.0) }}
+  drain_period: {{ drain_period | default() }}
+  job_status_kwargs:
+    max_idletime: {{ max_idletime | default(240) }}
+  address:
+    type: address_by_interface
+    ifname: hsn0
+  available_accelerators: {{ available_accelerators | default() }}
+  cpu_affinity: {{ cpu_affinity | default('alternating') }}
+  container_type: {{ container_type | default() }}
+  container_uri: {{ container_uri | default() }}
+  container_cmd_options: {{ container_cmd_options | default() }}
+  provider:
+
+    type: PBSProProvider
+
+{%  set _default_init = "export TMPDIR=/tmp; export PATH=\"$PATH\":/opt/globus-compute-agent/venv-py313/bin/" -%}
+{% if worker_init is defined %}
+    worker_init: {{ worker_init[1:-1] }}; {{ _default_init }}
+{% else %}
+    worker_init: {{ _default_init }}
+{% endif %}
+    launcher:
+      type: {{ launcher_type }}
+
+{% if launcher_type == '"MpiExecLauncher"' %}
+      bind_cmd: {{ bind_cmd | default("--cpu-bind") }}
+      overrides: {{ overrides | default("\"--depth=64 --ppn 1\"") }}
+{% endif %}
+    queue: {{ queue }}
+    select_options: {{ select_options | default("system=polaris") }}
+    account: {{ account }}
+    scheduler_options: {{ scheduler_options | default("\"#PBS -l filesystems=home\"") }}
+    init_blocks: {{ init_blocks | default(0) }}
+    max_blocks: {{ max_blocks | default(1) }}
+    min_blocks: {{ min_blocks | default(0) }}
+    nodes_per_block: {{ nodes_per_block | default(1) }}
+    walltime: {{ walltime| default("1:00:00") }}

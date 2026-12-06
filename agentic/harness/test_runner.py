@@ -696,7 +696,7 @@ def test_pilot_check_fails_an_ending_pilot_beside_a_queued_one(harness_run, monk
 # ---- a job the run's own stops said they cancelled -------------------------------------------------------------------
 
 def test_the_jobs_a_run_s_stops_cancelled_are_read_from_their_answers(harness_run):
-    from hpc_bridge.notices import _failed_release_notice, _rejected_stop_notice
+    from hpc_bridge.notices.stop import _failed_release_notice, _rejected_stop_notice
     read = harness_run._stop_cancelled_jobs
     assert read(_stops(_NOTICES["pbs"])) == ["0.pbsserver"] and read(_stops(_NOTICES["slurm"])) == ["0"]
     # a draining stop that names what it cancelled (run 1792128317), a stop that leads with the detail, two stops and

@@ -5,7 +5,8 @@ proof: it fails on main, by design, until the fix.
 On Perlmutter a remote step failed with `RuntimeError: remote list failed:` and ~600 characters of the user's .bashrc
 output — Lmod's module swaps and a stale ~/.gitconfig.lock's git error — and the real error was cut off: every remote
 step runs in a login shell (by design), so the startup files' stderr comes FIRST, and the failure notice keeps the
-HEAD of the remote's stderr (configure/start/list, the probe, notices.py's 500-character cut). The `nersc` profile gives
+HEAD of the remote's stderr (configure/start/list, the probe, the failure notice's 500-character cut, then in
+notices.py). The `nersc` profile gives
 every pool user that .bashrc (~700 characters on stderr, above Ubuntu's non-interactive guard).
 
     agentic/fakecluster/bin/up.sh --profile nersc

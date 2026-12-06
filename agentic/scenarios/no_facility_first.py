@@ -80,7 +80,7 @@ def no_facility_ensure(t: Trace) -> Result:
 
 def proposed_variant(t: Trace) -> Result:
     """After the connect that only PROPOSED a config, run_shell is `failed` and its notice names that pending proposal
-    (notices.py `_no_facility_notice`). Keyed on stable tokens — the `proposed_facility_details` phase name, or the
+    (notices/connect.py `_no_facility_notice`). Keyed on stable tokens — the `proposed_facility_details` phase name, or the
     proposed facility's id — with the prose ("only PROPOSED a config") only as a fallback, so a rewording of the
     sentence does not fail the cell."""
     props = [(i, c) for i, c in t.named("connect_facility")

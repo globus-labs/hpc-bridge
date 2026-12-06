@@ -28,7 +28,7 @@ from hpc_bridge import binding, connect, earlier, scheduler_ops, server
 from hpc_bridge.context import AppCtx, _no_facility_bound
 from hpc_bridge.facility.mep import MEPFacility
 from hpc_bridge.ledger import Ledger
-from hpc_bridge.models import FacilityDetails, ShellOutcome
+from hpc_bridge.models import EndpointStatus, FacilityDetails, ShellOutcome
 from hpc_bridge.profile import Profile
 from hpc_bridge.runner import CanaryResult
 from hpc_bridge.server import _ensure_endpoint_up, _stop_endpoint, _teardown_endpoint
@@ -393,7 +393,7 @@ async def test_4_a_jobs_mode_job_still_asks_first_on_a_cold_stop(monkeypatch):
     fac = _Slurm()
     await _session_1(monkeypatch, fac)
     s2 = _server(monkeypatch, fac, bound=False)
-    asked = SimpleNamespace(status="needs_confirmation")
+    asked = EndpointStatus(status="needs_confirmation", block_state="cold")   # what a question is (server._whole_call)
 
     async def live(app, reconcile=True):
         return [{"id": "job-1"}]

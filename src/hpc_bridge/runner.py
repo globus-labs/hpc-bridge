@@ -5,7 +5,7 @@ import math
 import re
 import shlex
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, NamedTuple
 
 from . import shapes
@@ -68,6 +68,11 @@ class CanaryResult:
     # When the worker's answer actually arrived (time.monotonic) — it can predate this call when the answer came in
     # while nobody was waiting; warmth is dated from it, not from when it was read.
     answered_at: float | None = None
+    # When this same block (the same scheduler job) first answered a check, when that is earlier than `answered_at`
+    # (time.monotonic): an answer set aside as too old to prove a worker is live now still proves the block was up
+    # then — unless the job was requeued since, which warmth judges by `answered_at` (the modelling review of 2026-12,
+    # M2 C3). Only the check sent in the same call as the set-aside carries it. None: no earlier answer of this job.
+    up_since: float | None = None
     # Globus Auth refused to refresh the stored login (login.login_expired): nothing can be sent until the user logs
     # in again — not a queue wait, not the config.
     login_expired: bool = False
@@ -100,9 +105,11 @@ _CANARY_REMAINING = "HPCB_REMAINING"
 _CANARY_WORKERS = "HPCB_WORKERS"
 # What the canary's scheduler and GPU reads (the job's squeue or qstat -f — one qstat serves the remaining walltime and
 # the measure — and nvidia-smi) may take together. The canary's own walltime is the client's 8 s wait less one
-# (config.CANARY_TIMEOUT_S), and its answer must still travel back: one slow but healthy read (a loaded PBS server's 3 s
-# qstat) fits; reads that hang are cut at this budget plus their KILL's second (review of this branch: the 2 s
-# per-read cap of round 1 turned a healthy 3 s read into "unknown").
+# (config.CANARY_TIMEOUT_S), and its answer must still travel back; reads that hang are cut at this budget plus their
+# KILL's second. The budget counts whole seconds (`date +%s`): a second that ticks between its start and a read's start
+# takes one off, so a read is guaranteed at least CANARY_READS_S - 1 s. A read under that always fits; a slower one may
+# be cut, and then that canary reports the remaining walltime as unknown and the next canary reads it again (nothing is
+# cached from a cut read). Round 1 capped each read at 2 s, which turned a healthy 3 s qstat into "unknown" every time.
 CANARY_READS_S = 4
 _CANARY_CMD = (
     f"echo {_CANARY_SENTINEL}; "
@@ -313,6 +320,92 @@ def block_error(text: str | None) -> str | None:
         if m := end.search(rest):
             rest = rest[:m.start()]
     return " ".join(rest.split()) or None
+
+
+# --- what a failed check's text says went wrong (CanaryResult.error): each tool picks its words by these -----------
+
+# A user endpoint that could not even start: its Python could not import what it needs. The manager's answer to a check
+# (delivered by the web service as the task's failure), live on a manager reused over the web whose venv had been
+# deleted (returning-user cell c09, 2026-10-30): "Unable to start user endpoint process for <user> [exit code: 73;
+# (ModuleNotFoundError) No module named 'jinja2']".
+_IMPORT_FAILURE = re.compile(r"No module named '[^']+'|cannot import name '[^']+'(?: from '[^']+')?"
+                             r"|(?:ImportError|ModuleNotFoundError): [^\]\n]{1,200}")
+
+
+def broken_endpoint_env(error: str | None) -> str | None:
+    """The import failure that kept a check's user endpoint from starting (`_IMPORT_FAILURE`), else None: the endpoint's
+    environment — the venv its manager runs from — is broken. Not the config, the partition or the scheduler: no block
+    was ever submitted (the probe's "likely REJECTED" only guesses from the empty queue)."""
+    m = _IMPORT_FAILURE.search(error or "")
+    return m.group(0).strip() if m else None
+
+
+def _transient_dispatch_failure(error: str | None) -> bool:
+    """The web service's 409 RESOURCE_CONFLICT ('Endpoint … is already in use: possibly due to concurrent
+    requests -- please try again'): seen live when a submit followed another within ~2 s."""
+    e = (error or "").lower()
+    return "resource_conflict" in e or ("already in use" in e and ("endpoint" in e or "concurrent requests" in e))
+
+# The MEP manager's failure notices when it cannot start a user endpoint for the caller's identity
+# (globus_compute_endpoint/endpoint/endpoint_manager.py; delivered by the web service as the task's
+# failure reason, so our canary future raises with this text). None of them is a queue wait, and
+# nothing on our side changes them: the facility must grant an account / add the identity mapping.
+_NO_ACCOUNT_MARKERS = (
+    "failed to map to a local user",          # identity mapping found no local user
+    "local user does not exist",              # mapped, but the account isn't on the machine
+    "untrusted identity",                     # single-user endpoint: not the owner's identity
+)
+
+# The scheduler REFUSED the block's submission: parsl's provider could not read a job id from the submit
+# command (sbatch/qsub exited non-zero — a bad account, partition or QOS, a missing resource request: parsl's
+# SubmitException, "Cannot launch job …"), or the scheduler said so in words. Not a queue wait, not an identity problem:
+# the config is wrong for this facility. Seen live on the fake MEP (accounting enforced; account = a login name,
+# 2026-09-09): the client kept saying "allocating nodes…" for five polls with this text buried in the notice's suffix.
+_SCHEDULER_REFUSED_MARKERS = (
+    "could not read job id from submit command",
+    "cannot launch job",
+    "batch job submission failed",
+    "invalid account",
+    "invalid qos",
+    "invalid partition",
+    "requested node configuration is not available",
+)
+
+
+def _submit_rejected(error: str | None) -> bool:
+    """The block's submission failed (a terminal verdict for the check): parsl's block error (runner.BLOCK_START_FAILED:
+    whatever failed, every task of that user endpoint failed with it), or the scheduler's refusal in words. Whether the
+    scheduler refused these terms is `_scheduler_refused`."""
+    e = (error or "").lower()
+    return bool(BLOCK_START_FAILED.search(e)) or any(m in e for m in _SCHEDULER_REFUSED_MARKERS)
+
+
+# A submit command's exit that is no refusal of these terms: 0 (the scheduler took the job, and parsl read no id from
+# what it printed: it may be queued), 126 and 127 (the shell could not run the submit command at all)
+_NOT_A_REFUSAL_RC = ("0", "126", "127")
+
+
+def _scheduler_refused(error: str | None, submit: SubmitAnswer | None) -> bool:
+    """A failed block submission that is the scheduler's answer to these terms: the submit command's answer with an exit
+    of its own (`submit`, parsl's SubmitException — any code but `_NOT_A_REFUSAL_RC`; PBS Pro's is "None"), or, with
+    no answer read, the scheduler's words. Anything else — a full home, a submit command that timed out, that could
+    not run, or that took the job — is never called REJECTED (code review 2026-12, #24; review round 2)."""
+    if submit is not None:
+        return submit.recode not in _NOT_A_REFUSAL_RC
+    e = (error or "").lower()
+    return any(m in e for m in _SCHEDULER_REFUSED_MARKERS)
+
+
+def _no_account_failure(error: str | None) -> bool:
+    e = (error or "").lower()
+    return any(m in e for m in _NO_ACCOUNT_MARKERS)
+
+_GLOBUS_USERNAME_RE = re.compile(r"Globus username:\s*([^\s'\"),]+)")
+
+def _identity_from_error(error: str | None) -> str | None:
+    """The web service echoes the submitter in the 422 ('Globus username: alice@example.edu')."""
+    m = _GLOBUS_USERNAME_RE.search(error or "")
+    return m.group(1) if m else None
 
 
 async def wait_result(fut: Any, timeout: float) -> Any:
@@ -555,12 +648,17 @@ class GlobusRunner:
 
         now = time.monotonic()
         fut = self._canary_fut
+        early: CanaryResult | None = None   # a stale success, set aside for the check this call sends next
         if fut is not None:
             if fut.done():
                 fresh = self._canary_done_at is not None and now - self._canary_done_at <= _CANARY_FRESH_S
                 # a FAILURE is handed back once whatever its age (its text is the diagnosis — a no-account verdict
-                # is terminal); a stale SUCCESS proves nothing about now and is replaced
+                # is terminal); a stale SUCCESS proves nothing about now and is replaced — but if the check this call
+                # sends is answered by the same job, it says the block was up since then (`up_since`). Only that
+                # check: one still queued when this call stops waiting, answered later, is dated by its own answer.
                 if fut.cancelled() or (not fresh and fut.exception() is None):
+                    if not fut.cancelled() and self._canary_done_at is not None:
+                        early = _canary_result(fut.result(), self._canary_done_at)
                     fut = self._canary_fut = None
             elif self._canary_submitted_at is not None and now - self._canary_submitted_at > _CANARY_MAX_WAIT_S:
                 fut = self._canary_fut = None  # waited long enough: the endpoint may have lost it; ask once more
@@ -608,7 +706,10 @@ class GlobusRunner:
         answered_at = self._canary_done_at or time.monotonic()
         if self._canary_fut is fut:
             self._canary_fut = None
-        return _canary_result(res, answered_at)
+        result = _canary_result(res, answered_at)
+        if early is not None and early.worker_job and early.worker_job == result.worker_job:
+            return replace(result, up_since=early.answered_at)   # the same block answered then too
+        return result
 
     def canary_answer(self) -> CanaryResult | None:
         """The answer of a canary that resolved after its caller stopped waiting (a timeout) and that nobody has read

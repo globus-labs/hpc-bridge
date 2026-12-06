@@ -515,7 +515,12 @@ def _entry_from_details(facility: str, details: FacilityDetails) -> CatalogEntry
     set only when a listing command + a parser were given (else the human supplies the account).
     Its scheduler_options are written as directives first (`_directive_details`, which also refuses the account,
     the queue and any line that is not a directive)."""
-    details, _rewrites = _directive_details(details)
+    return _entry_from_written(facility, _directive_details(details)[0])
+
+
+def _entry_from_written(facility: str, details: FacilityDetails) -> CatalogEntry:
+    """`_entry_from_details` for details whose scheduler_options `_directive_details` has already written (a connect
+    writes them once, and says each rewrite back): they are not written again."""
     if details.env_setup is None:
         raise ValueError("env_setup is missing and there is no proposal to take it from: call connect_facility with "
                          "ssh_host=… (no details) for a proposed config, or give env_setup")
@@ -527,7 +532,7 @@ def _entry_from_details(facility: str, details: FacilityDetails) -> CatalogEntry
     # across concurrent runs. Wins over an agent-supplied name too, so a flailing agent can't defeat run
     # isolation. Real users leave it unset and get the ssh-host key (_session_endpoint_name).
     ep_name = ((config.endpoint_name() or "")
-               or details.endpoint_name or _session_endpoint_name(details.ssh_host or facility))
+               or details.endpoint_name or _session_endpoint_name(details.ssh_host))   # required, never empty
     return CatalogEntry(
         id=facility,
         facility_key=SESSION_KEY,

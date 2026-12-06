@@ -1,0 +1,106 @@
+{# test fixture: NCSA Delta's facility endpoint (gce 4.19), its published user_config_template as get_endpoint_metadata gave it, read-only, 2026-12-05. Kept on line 1 so the lines and the render are as fetched. #}# User endpoints generate a user-endpoint-specific configuration by
+# processing this YAML file as a Jinja template against user-provided
+# variables -- please modify this template to suit your site's requirements.
+#
+# Optionally, you can define a JSON schema for the user-provided variables in a
+# file named `user_config_schema.json` within the same directory. The variables
+# will be validated against the schema before rendering this template.
+#
+# For more information, please see the `user_endpoint_config` in Globus Compute
+# SDK's Executor.
+#
+# Some common options site-administrators may want to set:
+#  - address
+#  - provider (e.g., SlurmProvider, TorqueProvider, CobaltProvider, etc.)
+#  - account
+#  - scheduler_options
+#  - walltime
+#  - worker_init
+#
+# There are a number of example configurations available in the documentation:
+#    https://globus-compute.readthedocs.io/en/stable/endpoints.html#example-configurations
+#
+# These values are taken from the sample Delta config. I'm sure they will need changes
+{% set def_python_tuple = ("3", "13", "14") %}
+{% set def_sdk_ver = "4.8.1" %}
+endpoint_setup: {{ endpoint_setup | default() }}
+
+engine:
+    type: GlobusComputeEngine
+    max_workers_per_node: 4
+
+    address:
+        type: address_by_interface
+        ifname: eth1
+
+    provider:
+        type: SlurmProvider
+        account: {{ account | default() }}
+        constraint: {{ constraint | default() }}
+        cores_per_node: {{ cores_per_node | default(1) }}
+        exclusive: {{ exclusive | default(False) }}
+        launcher:
+           type: SrunLauncher
+        mem_per_node: {{ mem_per_node | default() }}
+        partition: {{ partition | default() }}
+        qos: {{ qos | default() }}
+        scheduler_options: {{ scheduler_options | default() }}
+        walltime: {{ walltime | default("00:30:00") }}
+
+        init_blocks: 1
+        min_blocks: 0
+        max_blocks: 1
+
+{% if worker_init is defined %}
+        worker_init: {{ worker_init }}
+{% else %}
+    {% if _GC.user_runtime is defined and _GC.user_runtime.python is defined and _GC.user_runtime.python.version_tuple is defined %}
+      {% set major, minor, micro = _GC.user_runtime.python.version_tuple %}
+    {% else %}
+        {% set major, minor, micro = def_python_tuple %}
+    {% endif %}
+        worker_init: |
+            export PATH="$HOME/.local/bin:$PATH"
+            export UV_LINK_MODE=hardlink 
+            export UV_COMPILE_BYTECODE=1
+            export UV_TORCH_BACKEND=auto
+            if ! command -v uv &> /dev/null ; then
+                echo "Command 'uv' not found. Installing from Astral..."
+                curl -LsSf https://astral.sh/uv/install.sh | sh
+            fi
+            venv_base={{ venvs_base | default ("$HOME/.globus_compute/.venvs") }}
+            echo "Setting python venv directory to $venv_base"
+            pyenv_dir={{ venv_dir | default("py" ~ major ~ "." ~ minor ~ "." ~ micro) }}
+     {% if requirements is defined %}
+            md5sum=$(echo {{ requirements }} | md5sum | awk '{print $1}')
+            pyenv_dir="$pyenv_dir-$md5sum"
+     {% endif %} 
+            echo "Setting python venv diriectory to $pyenv_dir."
+            venv_path="$venv_base/$pyenv_dir"
+            echo "Setting python venv path to $venv_path"
+            uv venv --allow-existing "$venv_path" --python {{ major }}.{{ minor }}.{{ micro }}
+            source "$venv_path/bin/activate"
+            {% if _GC.user_runtime is defined and _GC.user_runtime.globus_compute_sdk_version is defined %}
+                sdk_ver={{ _GC.user_runtime.globus_compute_sdk_version }}
+            {% else %}
+                sdk_ver={{ def_sdk_ver }}
+                echo "Globus SDK version not available in user environment. Setting default SDK version: $sdk_ver" 
+            {% endif %}
+            echo "Ensuring Globus Compute sdk version matches $sdk_ver"
+            uv pip install globus-compute-endpoint==$sdk_ver
+     {% if requirements is defined %}
+            echo "Installing requested packages from requirements.txt"
+            uv pip install -r <(echo -e {{ requirements }})
+     {% endif %} 
+{% endif %} 
+
+# Endpoints will be restarted when a user submits new tasks to the
+# web-services, so eagerly shut down if endpoint is idle.  At 30s/hb (default
+# value), 10 heartbeats is 300s.
+idle_heartbeats_soft: 10
+
+# If endpoint is *apparently* idle (e.g., outstanding tasks, but no movement)
+# for this many heartbeats, then shutdown anyway.  At 30s/hb (default value),
+# 5,760 heartbeats == "48 hours".  (Note that this value will be ignored if
+# idle_heartbeats_soft is 0 or not set.)
+idle_heartbeats_hard: 5760
