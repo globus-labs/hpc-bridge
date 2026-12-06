@@ -46,7 +46,11 @@ Same tool, same pool keys; `gpus` there pins one worker per GPU.
   template with it as the endpoint would (`template_render.render`, [[handoff]] step 2) and reads the figures where parsl reads
   them (`handoff.read`): `max_blocks`, `min_blocks`, `init_blocks`, `nodes_per_block` and `walltime` must come out as
   the pool needs (else `not_rendered`, naming the template's value and the fix; one built from what only the endpoint
-  knows, or a template that does not render for the pool's config: `unbounded`, naming why); the idle release is the
+  knows, a template that does not render for the pool's config, or a template `scheduler_options` that sets the
+  walltime or node count (`handoff.size_directive`): `unbounded`, naming why; a template that does not parse,
+  includes another file, or uses what only its endpoint knows other than to print it: `mep`). The gate and the plan
+  run in a worker thread (`asyncio.to_thread`): the render is bounded ([[template_render]]) but never on the event
+  loop. The idle release is the
   template's, the pool's where it renders `max_idletime`, or the engine's 120 s where it sets none (said in the terms).
   `drain_period` is sent where it renders, and the drain the terms count is the one the template renders (a template
   that fixes its own is refused `not_rendered` where it differs from the pool's); where it does not render, the terms

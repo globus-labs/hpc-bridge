@@ -1001,10 +1001,14 @@ def fit_facility_pool(app: AppCtx, spec: PoolSpec, *, pool_token: int | None,
         raise PoolRefusal(f"this facility's template does not render for the pool's config ({e}), so its blocks, "
                           "walltime and idle release are not known — campaigns cannot run here; use run_batch on the "
                           "session's block", reason="unbounded") from None
+    if (directive := handoff.size_directive(cfg)) is not None:
+        raise PoolRefusal(f"this facility's template gives scheduler_options {directive}, which the scheduler takes "
+                          "over the provider's own walltime or node count, so the pool's blocks cannot be bounded — "
+                          "campaigns cannot run here; use run_batch on the session's block", reason="unbounded")
 
     def fixed(key: str, got: Any, want: Any, fix: str) -> PoolRefusal:
-        return PoolRefusal(f"this facility's template gives {key} as {got!r}, not the pool's own, and the pool needs "
-                           f"{want!r} — {fix}", reason="not_rendered")
+        return PoolRefusal(f"this facility's template gives {key} as {template_render.said(repr(got))}, not the pool's "
+                           f"own, and the pool needs {want!r} — {fix}", reason="not_rendered")
 
     def unread(key: str) -> PoolRefusal:
         return PoolRefusal(f"this facility's template gives no {key} the pool can read, so the pool cannot be bounded "
@@ -1254,8 +1258,8 @@ async def open_campaign(app: AppCtx, *, pool: Any = None, envelope: Any = None, 
     key = _key(app, spec)
     deadline = (float(mine["deadline"]) if mine is not None else
                 jobs.proposal_deadline(app.campaign_proposals, key, spec.walltime_s, hours))
-    try:
-        plan = _plan(app, spec, deadline, req.site_backstop)
+    try:   # off the event loop: a facility's template renders in a child process
+        plan = await asyncio.to_thread(_plan, app, spec, deadline, req.site_backstop)
     except PoolRefusal as exc:
         return _plan_refused(exc)
     if spec.walltime_s > deadline - _now():
@@ -1305,7 +1309,7 @@ async def _offer_again(app: AppCtx, e: dict[str, Any], spec: PoolSpec, req: Enve
     """An envelope another session approved (its server is gone): offered again (`jobs.offer_again`); the yes makes it
     this session's (`jobs.take_offer`), and the campaign opens in it."""
     try:
-        plan = _plan(app, spec, float(e["deadline"]), e.get("site_backstop"))
+        plan = await asyncio.to_thread(_plan, app, spec, float(e["deadline"]), e.get("site_backstop"))
     except PoolRefusal as exc:
         return _plan_refused(exc)
     if not confirm_spend:
@@ -1356,7 +1360,8 @@ async def _open_in(app: AppCtx, e: dict[str, Any], plan: _Plan, *, limit_blocks:
         token = secrets.randbelow(BLOCK_MAX - 1) + 1
     if plan.facility:   # a facility endpoint: its pool token (`hpcb_pool`) where its template lets one ride
         try:
-            wire = fit_facility_pool(app, plan.spec, pool_token=token, min_charge_h=plan.min_h).wire
+            wire = (await asyncio.to_thread(fit_facility_pool, app, plan.spec, pool_token=token,
+                                            min_charge_h=plan.min_h)).wire
         except PoolRefusal as exc:
             return _plan_refused(exc)
     else:

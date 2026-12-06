@@ -2131,6 +2131,9 @@ async def _ensure_warm_runner(app: AppCtx, shape: str) -> ProvisionResult | None
     """Ensure a worker is live and the shape's runner is bound to it; returns the block state
     if NOT warm (caller returns a cold_start), else None. _provision -> _confirm_worker
     (re)creates the runner and proves a worker answered, so on 'warm' the runner is ready."""
+    window = getattr(app.facility, "idle_release_s", None)
+    if callable(window):   # a facility template's idle window for this config, rendered off the loop and kept
+        await asyncio.to_thread(window, dict(_shape_runtime(app, shape).user_endpoint_config))
     block = await _provision(app, shape, force_canary=False)
     return None if block == "warm" else block
 

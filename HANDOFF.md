@@ -35,8 +35,13 @@ left until phase 3 merged.
 2. `psutil` is a core dependency. **Done** in #269 (liveness and the state dir's filesystem; process start stays
    `/proc` ticks and `ps -o lstart`, since psutil's `create_time` moves with the wall clock).
 3. `jinja2` becomes a core dependency for the facility template render, in place of about 250 lines of regex. **Built**
-   on `refactor/jinja-template` (`handoff.render`: the template rendered as its endpoint renders it, then read as
-   YAML; vault `Modules/handoff.md` step 2).
+   on `refactor/jinja-template` (`template_render.render`: the template rendered as its endpoint renders it, in a
+   bounded child Python, then read as YAML; vault `Modules/template_render.md`, `Modules/handoff.md` step 2).
+   **Gotcha:** a template may only PRINT the names its endpoint fills in (`user_runtime`, `parent_config`,
+   `mapped_identity`, `_GC`); a test, filter or comparison on one is refused by name. globus-compute-endpoint's own
+   default user template tests `_GC.user_runtime`, so a facility that ships it unchanged gets no handoff or campaign
+   (`template_unknown` / `mep`). Polaris's captured template (`tests/mep_fixtures/`) and Anvil's shape (it prints
+   `user_runtime.globus_compute_sdk_version[1:-1]`) pass; the live Delta and globus-labs templates were not re-read.
 4. The batch template's bash grammar is replaced by a lint and honest docs (the template is the agent's own code).
    **Done** in #271.
 5. A public row-engine module for batch and pool, after the five fix PRs.

@@ -304,16 +304,49 @@ _WHERE: dict[str, tuple[str, ...]] = {
 }
 
 
+def _knows(v: Any) -> bool:
+    """Whether a rendered value holds anything only the facility's endpoint knows (`template_render.MARKER`)."""
+    if isinstance(v, str):
+        return template_render.MARKER in v
+    if isinstance(v, dict):
+        return any(_knows(k) or _knows(x) for k, x in v.items())
+    return isinstance(v, list) and any(_knows(x) for x in v)
+
+
 def read(cfg: dict[str, Any], key: str, absent: Any) -> Any:
-    """`key`'s value in a rendered config (`render`), where the endpoint and parsl read it; `absent` (their default)
-    where it is not set; _UNSET where it is built from what only the facility's endpoint knows."""
+    """`key`'s value in a rendered config (`template_render.render`), where the endpoint and parsl read it; `absent`
+    (their default) where it is not set; _UNSET where it, or a mapping or key on its way, is something only the
+    facility's endpoint knows (a whole `provider: {{ _GC.env.P }}`, or `{{ _GC.env.K }}: 50`, could set it there)."""
     node: Any = cfg
-    for part in _WHERE.get(key, ("engine", "provider")):
-        node = node.get(part) if isinstance(node, dict) else None
-    if not isinstance(node, dict) or key not in node:
-        return absent
-    value = node[key]
-    return _UNSET if isinstance(value, str) and template_render.MARKER in value else value
+    for part in (*_WHERE.get(key, ("engine", "provider")), key):
+        if isinstance(node, str) and template_render.MARKER in node:
+            return _UNSET
+        if not isinstance(node, dict):
+            return absent
+        if any(isinstance(k, str) and template_render.MARKER in k for k in node):
+            return _UNSET
+        if part not in node:
+            return absent
+        node = node[part]
+    return _UNSET if _knows(node) else node
+
+
+# A facility template's own scheduler_options: the scheduler takes its directives over the provider's (parsl writes
+# them after its own), so one that sets the walltime or the node count moves the figures the terms read.
+_SETS_SIZE = re.compile(r"(?:walltime|select|nodes)\s*=|--(?:time|nodes)\b|#SBATCH\s+-[tN]\b")
+
+
+def size_directive(cfg: dict[str, Any]) -> str | None:
+    """The directive in the rendered provider's `scheduler_options` that sets the block's walltime or node count, as
+    written (or that it is something only the endpoint knows); None where there is none. Never parsed further."""
+    opts = read(cfg, "scheduler_options", None)
+    if opts is _UNSET:
+        return "a value only the facility's endpoint knows"
+    if not isinstance(opts, str) or (m := _SETS_SIZE.search(opts)) is None:
+        return None
+    start = opts.rfind("\n", 0, m.start()) + 1
+    end = opts.find("\n", m.end())
+    return f"`{template_render.said(opts[start:end if end >= 0 else None])}`"
 
 
 def walltime_of(cfg: dict[str, Any], scheduler: str, absent: str) -> Any:
@@ -688,9 +721,10 @@ def build(app: AppCtx, caller: dict[str, Any], md: dict[str, Any], access: str) 
             "that user endpoint's idle exit — how such a pool usually ends — and the count is known. Send "
             "min_blocks: 0 — blocks then start on demand and idle-release after max_idletime"
             + skipped_end(plan.facts["uep_exit"][2] if plan.facts["uep_exit"] else None, their=True) + "."))
-    if plan.facts["min_blocks"] is _UNSET:
-        raise HandoffRefusal("unbounded", "Refused, nothing was sent: the template's min_blocks cannot be read, so the "
-                                          "pool cannot be bounded. Send min_blocks: 0 if the template takes it.")
+    if mb0 is _UNSET or isinstance(mb0, bool) or not isinstance(mb0, int) or mb0 < 0:   # null (`min_blocks:`) too
+        said = "cannot be read" if mb0 is _UNSET else f"renders as {mb0!r}, not a whole number of blocks"
+        raise HandoffRefusal("unbounded", f"Refused, nothing was sent: the template's min_blocks {said}, so the pool "
+                                          "cannot be bounded. Send min_blocks: 0 if the template takes it.")
     ib, mb = plan.facts["init_blocks"], plan.facts["max_blocks"]
     if isinstance(ib, int) and isinstance(mb, int) and ib > mb:
         raise HandoffRefusal("invalid", (
@@ -706,15 +740,20 @@ def build(app: AppCtx, caller: dict[str, Any], md: dict[str, Any], access: str) 
 
 
 def _facts(plan: Plan) -> None:
-    """What the template renders for the plan's config (`render`): the figures the terms stand on. Raises
-    HandoffRefusal (template_unknown) where it does not render — its endpoint would refuse the config too, or it decides
-    on what only that endpoint knows."""
+    """What the template renders for the plan's config (`template_render.render`): the figures the terms stand on.
+    Raises HandoffRefusal: template_unknown where it does not render — its endpoint would refuse the config too, or it
+    decides on what only that endpoint knows — and unbounded where its own scheduler_options sets the walltime or node
+    count over the provider's."""
     try:
         cfg = template_render.render(plan.template, plan.wire)
     except template_render.TemplateUnread as e:
         raise HandoffRefusal("template_unknown", f"Refused, nothing was sent: the facility's template does not render "
                              f"for this config ({e}), so its blocks, walltime and idle release — what the terms stand "
                              "on — are not known.") from None
+    if (directive := size_directive(cfg)) is not None:
+        raise HandoffRefusal("unbounded", f"Refused, nothing was sent: the facility's template gives scheduler_options "
+                             f"{directive}, which the scheduler takes over the provider's own walltime or node count, "
+                             "so the block's walltime and size — what the terms stand on — are not known.")
     f = plan.facts
     f["min_blocks"] = read(cfg, "min_blocks", 0)
     f["max_blocks"] = read(cfg, "max_blocks", 1)
@@ -731,7 +770,10 @@ def _facts(plan: Plan) -> None:
     f["drain_period_s"] = drain if drain is _UNSET else (
         int(drain) if isinstance(drain, int | float) and not isinstance(drain, bool) and drain > 0 else None)
     f["max_workers_per_node"] = read(cfg, "max_workers_per_node", None)
-    f["available_accelerators"] = plan.wire.get("available_accelerators")
+    # the accelerators parsl gets, which the template may set otherwise than the config sent (words only: workers)
+    acc = read(cfg, "available_accelerators", None)
+    f["available_accelerators"] = acc if (isinstance(acc, int) and not isinstance(acc, bool)) or (
+        isinstance(acc, list) and all(isinstance(x, str | int) and not isinstance(x, bool) for x in acc)) else None
     # The user endpoint's own idle exit (top-level keys only). Where the template FIXES it — a whole
     # idle_heartbeats_soft above 0, at a known heartbeat, never below the engine's floor — an idle user endpoint exits
     # that many heartbeats after its last result, and its blocks end with it (globus-compute-endpoint's interchange
@@ -741,9 +783,8 @@ def _facts(plan: Plan) -> None:
     # what D6's lift is gated on (2026-11-30).
     f["uep_exit"] = uep_exit(cfg)
     f["uep_idle_exit_s"] = int(f["uep_exit"][0] * f["uep_exit"][1]) if f["uep_exit"] else None
-    for k in ("max_workers_per_node", "available_accelerators"):
-        if f[k] is _UNSET:
-            f[k] = None
+    if f["max_workers_per_node"] is _UNSET:
+        f["max_workers_per_node"] = None
 
 
 # ---- the terms -------------------------------------------------------------------------------------------------------
@@ -924,6 +965,7 @@ class Pending:
     hours: float
     sent_at: float = 0.0
     task_id: str | None = None
+    unread: str | None = None   # read back from an earlier version's record whose template no longer renders: why
 
 
 NO_ID_S = 300.0   # a canary with no task id that long after its send was never registered (warmth's _NO_ID_BOUND_S)
@@ -933,15 +975,20 @@ def _pending_path(key: str) -> Path:
     return handoffs_dir() / f"pending-{key[:32]}.json"
 
 
+_UNREAD_FACT = "(unread)"   # a figure the template builds from what only its endpoint knows, as kept on disk
+
+
 def _persist(p: Pending) -> None:
     """The pending canary on disk: what a restarted server needs to collect it (its task id) and to build the record
-    from the config it validated (its wire config, terms and the template's access/scheduler)."""
+    from the config it validated (its wire config, terms, the figures the terms stood on, and the template's
+    access/scheduler) — never from the template read again, which may have changed or no longer render."""
     d = handoffs_dir()
+    facts = {k: _UNREAD_FACT if v is _UNSET else v for k, v in p.plan.facts.items()}
     try:
         d.mkdir(parents=True, exist_ok=True, mode=0o700)
         raw = {"key": p.key, "eid": p.eid, "task_id": p.task_id, "sent_at": p.sent_at, "approved": p.approved,
                "hours": p.hours, "wire": p.plan.wire, "access": p.plan.access, "scheduler": p.plan.scheduler,
-               "terms": p.terms.model_dump(mode="json"), "env": p.plan.env}
+               "terms": p.terms.model_dump(mode="json"), "env": p.plan.env, "facts": facts}
         write_private(_pending_path(p.key), json.dumps(raw))
     except OSError as exc:
         print(f"hpc-bridge: could not record the handoff canary on disk ({exc})", file=sys.stderr)
@@ -956,18 +1003,29 @@ def _unpersist(key: str) -> None:
 
 def _from_disk(raw: dict[str, Any], md: dict[str, Any]) -> Pending | None:
     """A pending canary read back from disk (another life of this server): no future of its own — the service is asked
-    by its task id."""
+    by its task id. Its figures are the ones kept with it (the terms the user approved stood on them). An earlier
+    version's record has none: they are read from the template, and where it no longer renders the canary is still
+    listed (it is out, and can start a block), with why (`unread`)."""
     try:
         text = md.get("user_config_template") or ""
         wire = dict(raw["wire"])
         plan = Plan(wire=wire, hb=wire, template=str(text), access=str(raw["access"]), scheduler=str(raw["scheduler"]),
                     env=raw.get("env") if isinstance(raw.get("env"), dict) else None)
-        _facts(plan)
+        unread = None
+        kept = raw.get("facts")
+        if isinstance(kept, dict):
+            plan.facts = {k: _UNSET if v == _UNREAD_FACT else tuple(v) if k == "uep_exit" and isinstance(v, list)
+                          else v for k, v in kept.items()}
+        else:
+            try:
+                _facts(plan)
+            except HandoffRefusal as r:
+                unread = r.notice
         tid = raw.get("task_id")
         return Pending(key=str(raw["key"]), runner=None, future=None, plan=plan,
                        terms=HandoffTerms.model_validate(raw["terms"]), md=md, eid=str(raw["eid"]),
                        approved=float(raw["approved"]), hours=float(raw["hours"]),
-                       sent_at=float(raw.get("sent_at") or 0.0), task_id=str(tid) if tid else None)
+                       sent_at=float(raw.get("sent_at") or 0.0), task_id=str(tid) if tid else None, unread=unread)
     except (KeyError, TypeError, ValueError):
         return None
 
@@ -1129,7 +1187,7 @@ async def _export(app: AppCtx, given: Any, expires_hours: Any, confirm_spend: bo
     pend = app.handoffs.get(key)
     if pend is None:   # another life of this server sent it: collect it by its task id, never send another
         raw = next((r for r in _disk_pendings(eid) if r.get("key") == key), None)
-        if raw is not None and (pend := _from_disk(raw, md)) is not None:
+        if raw is not None and (pend := await asyncio.to_thread(_from_disk, raw, md)) is not None:
             if time.time() > pend.approved + pend.hours * 3600:
                 _unpersist(key)
                 pend = None
@@ -1137,9 +1195,13 @@ async def _export(app: AppCtx, given: Any, expires_hours: Any, confirm_spend: bo
                 app.handoffs[key] = pend
     if pend is not None:
         _same_env(pend, env)
+        if pend.unread is not None:   # an earlier version's record: listed, never collected into a record unread
+            raise HandoffRefusal("template_unknown", f"{pend.unread} The canary sent with this config earlier (task "
+                                 f"{pend.task_id}) is still out and listed — status and stop_endpoint name it — until "
+                                 f"its handoff expires ({pend.terms.expires_at}); nothing more is sent.")
         return await _collect(app, pend)
     env_rec, env_said = await _env_record(app, env, access)
-    plan = build(app, caller, md, access)
+    plan = await asyncio.to_thread(build, app, caller, md, access)   # the template renders in a child process
     plan.env = env_rec
     if getattr(app.facility, "account_required", False) and not plan.hb.get("account"):
         raise HandoffRefusal("needs_account", _NEEDS_ACCOUNT)
@@ -1327,6 +1389,10 @@ def _exported(app: AppCtx, pend: Pending, res: Any) -> HandoffResult:
     system = str(app.machine or getattr(app.facility, "name", None) or "unknown")
     created = time.time()
     rid = "hoff-" + secrets.token_hex(6)
+    try:
+        rendered = {k: template_render.renders(plan.template, k) for k in plan.wire}
+    except template_render.TemplateUnread:   # the template changed since the canary was sent: not said
+        rendered = {}
     rec = HandoffRecord(
         schema=SCHEMA, version=VERSION, handoff_id=rid, created_at=_iso(created),
         expires_at=terms.expires_at or _iso(created),
@@ -1338,7 +1404,7 @@ def _exported(app: AppCtx, pend: Pending, res: Any) -> HandoffResult:
                                  uep_id_seen=uep, uep_id_note=why),
         user_endpoint_config=dict(plan.wire),
         template=HandoffTemplate(sha256=facility_fingerprint(pend.md).get("template_sha256"),
-                                 renders={k: template_render.renders(plan.template, k) for k in plan.wire}),
+                                 renders=rendered),
         worker=HandoffWorker(python=py, dill=seen.worker_dill, parsl=seen.worker_parsl,
                              globus_compute_endpoint=seen.worker_gce, host=host),
         client_requirements=HandoffClient(python=mm, dill=seen.worker_dill, globus_compute_sdk=_sdk_version()),

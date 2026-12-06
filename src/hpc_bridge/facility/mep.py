@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import asyncio
-import re
 import sys
 from typing import Any
 
@@ -31,23 +30,20 @@ def _same_version(a: str, b: str) -> bool:
     return norm(a) == norm(b)
 
 
-_IDLE_RE = re.compile(
-    r"^\s*max_idletime:\s*(?:(?P<lit>\d+(?:\.\d+)?)|\{\{\s*max_idletime\s*\|\s*default\(\s*(?P<dflt>\d+(?:\.\d+)?)\s*\)\s*\}\})\s*(?:#.*)?$",
-    re.MULTILINE,
-)
-
-
-def _template_idle_s(template: object) -> int | None:
-    """The block idle-release window a facility's published UEP template sets (`max_idletime: 600.0`, or the
-    Jinja default of a templated one), in seconds — None when it is not a readable constant. Feeds the agent-facing
+def template_idle_s(template: object, wire: dict) -> int | None:
+    """The block idle-release window a facility's published UEP template renders for the config `wire` it is sent
+    (the engine's `job_status_kwargs.max_idletime`, where parsl reads it), in seconds — None where it sets none,
+    cannot be read, or does not render for that config. Feeds the session meter's idle window and the agent-facing
     "idle-releases after …" text, which must be the facility's number or say it is unknown (review 2026-09-05 #6a)."""
+    from .. import handoff, template_render
+
     if not isinstance(template, str):
         return None
-    m = _IDLE_RE.search(template)
-    if m is None:
+    try:
+        val = handoff.read(template_render.render(template, dict(wire)), "max_idletime", None)
+    except template_render.TemplateUnread:
         return None
-    val = float(m.group("lit") or m.group("dflt"))
-    return int(val) if val >= 1 else None
+    return int(val) if isinstance(val, int | float) and not isinstance(val, bool) and val >= 1 else None
 
 
 class MEPFacility:
@@ -145,12 +141,34 @@ class MEPFacility:
                                    scheduler=self.scheduler)
 
     def renders(self, key: str) -> bool:
-        """Whether the facility's published template (when it was read: `load_template`) renders the value of a
-        block-size key, under the facility's name for it (`key_map`): `{{ exclusive }}`, `{{ mem_per_node |
-        default(none) }}`. A schema may list a key its template never uses."""
-        wire = self.key_map.get(key, key)
-        return isinstance(self.template_text, str) and re.search(
-            r"\{\{-?\s*" + re.escape(wire) + r"\b", self.template_text) is not None
+        """Whether the facility's published template (when it was read: `load_template`) looks up a block-size key,
+        under the facility's name for it (`key_map`): `{{ exclusive }}`, `{% if mem_per_node is defined %}`
+        (`template_render.renders`). A schema may list a key its template never uses; a template that cannot be read
+        takes none."""
+        from .. import template_render
+
+        if not isinstance(self.template_text, str):
+            return False
+        try:
+            return template_render.renders(self.template_text, self.key_map.get(key, key))
+        except template_render.TemplateUnread:
+            return False
+
+    @staticmethod
+    def _render_ahead(text: str) -> None:
+        """What the notices read from the template, rendered (and kept) before they ask: its user endpoint's idle exit
+        with no config (`handoff.uep_exit_of`)."""
+        from .. import handoff
+
+        handoff.uep_exit_of(text, {})
+
+    def idle_release_s(self, uec: dict) -> int | None:
+        """The idle-release window of a block of the compute config `uec`: the registry's own value where it states
+        one, else what the facility's template renders for what this facility receives (`dispatch_uec`), else None
+        (unknown: nothing is presumed released)."""
+        if self.max_idletime_s is not None:
+            return int(self.max_idletime_s)
+        return template_idle_s(self.template_text, self.dispatch_uec(dict(uec)))
 
     def takes_size_key(self, key: str) -> bool:
         """Whether this facility's own template takes a block-size key (hpc-bridge's name: cores_per_node, mem_per_node,
@@ -270,11 +288,11 @@ class MEPFacility:
             self.template_notes.append(
                 f"facility template not readable ({type(exc).__name__}): sending the entry's config as-is")
             return
-        if self.max_idletime_s is None:  # a curated value wins; otherwise the facility's own template says
-            self.max_idletime_s = _template_idle_s(md.get("user_config_template"))
         self.schema = md.get("user_config_schema") or None
         tmpl = md.get("user_config_template")
         self.template_text = tmpl if isinstance(tmpl, str) else None  # what it renders: a block-size key's evidence
+        if self.template_text is not None:   # rendered now, off the loop: the notices read it kept
+            await asyncio.to_thread(self._render_ahead, self.template_text)
         self.endpoint_version = str(md.get("endpoint_version") or "") or None
         self.display_name = md.get("display_name") or None
         from ..catalog.entry import facility_fingerprint

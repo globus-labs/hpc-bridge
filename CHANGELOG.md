@@ -93,9 +93,36 @@ installed plugin only when that version changes); git tags mark releases.
   resolves it for this config (the regex kept both branches it could not judge and took the larger). A value the
   template computes from the config is read and counted (a computed `min_blocks` or idle exit had been unread, and
   a computed pool bound `unbounded`). A template that does not render for the config is refused `template_unknown`
-  (campaigns: `unbounded`), naming Jinja's own error. So is one that decides on what only its endpoint knows
-  (`user_runtime`, `_GC.env`) or includes another file. A facility campaign counts the `drain_period` its template
+  (a campaign: `unbounded`), naming Jinja's own error. A template that does not parse, or includes another file, is
+  refused `template_unknown` (a campaign: `mep`). A facility campaign counts the `drain_period` its template
   renders (it had counted the one it sent). `tests/test_template_render.py` pins every figure that moved.
+  Review round 1 (`tests/test_template_render_r1.py`, each red before):
+  - **What only the endpoint knows is checked before the render, not during it** (`template_render.names`).
+    `user_runtime`, `parent_config`, `mapped_identity` and `_GC` may only be printed as they are
+    (`{{ _GC.env.HOME }}`, `{{ user_runtime.python_version }}`). Any other use is refused (`template_unknown`; a
+    campaign: `mep`), naming the name and its line: a test (`is defined`), a filter (`| lower`, `| string`), a comparison, a `{% set %}`, a macro or a filter
+    block. A filter that turns one into text had let the template decide on it and read a figure from one branch.
+    So globus-compute-endpoint's default user template, which tests `_GC.user_runtime`, is now refused.
+  - A figure under a mapping or key built from one of those names is unread (a provider map built from one had been
+    read as rendered).
+  - **The render is bounded and runs off the event loop.** It runs in a child Python (`python -I`), stopped after
+    10 s or 256 MB, and its output is capped at 1 MB. Each is refused, naming the bound. The result is kept per
+    template and config. `export_handoff` and `open_campaign` render in a worker thread. A template that never
+    finished had hung the server.
+  - A `min_blocks:` left empty, `~` or `null` is refused `unbounded` (it had crashed the terms).
+  - A template `scheduler_options` that sets the walltime or node count (`#PBS -l walltime=`, `select=`, `nodes=`,
+    `#SBATCH -t`, `--time`, `-N`, `--nodes`) is refused `unbounded`, naming the line. The scheduler takes it over
+    the provider's own, so the terms would have counted the wrong block.
+  - The accelerators the terms state are the ones the template renders (they had been the ones sent).
+  - A facility endpoint's idle window (the session meter's, and every "idle-releases after …") is what its template
+    renders for the config sent, under `engine.job_status_kwargs` where parsl reads it. It had been the first
+    `max_idletime:` line in the text, whatever the queue. Which size keys a facility takes is read from the names its
+    template looks up (it had been a regex).
+  - A canary still out when the server restarts is collected with the figures it was approved with, now kept in its
+    pending file. A legacy pending file whose template no longer renders stays listed, and is refused, naming why
+    (it had been dropped from the list while still billing).
+  - A refusal quoting facility text caps it at 200 characters. A render error no longer says "its endpoint renders
+    it the same way" where it is hpc-bridge's own bound.
 - **`jinja2` is a core dependency** (`>=3.1.6,<3.2`, the range globus-compute-endpoint 4.18 renders with; it was a
   dev extra).
 
