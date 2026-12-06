@@ -62,7 +62,7 @@ It returns `activate`, or `login` (a built env on SSH). It raises `EnvRefusal("f
 
 The full check reads each RECORD as csv, with the env's own Python (`-I`), so a quoted path holding a comma counts (R2-N1).
 
-`flock`, where the node has it, only spares a second build its work. The script prints one line:
+`flock`, where the node has it, makes a second build wait for the first (up to `BUILD_S`), so it finds the env built; without it, see the warning below. The script prints one line:
 - `HPCB_ENV_READY key= dir= arch= python= lock= size_mb= free_mb= cached= ambient= config=`, or
 - `HPCB_ENV_FAILED key= arch= ambient= config= error_b64=`, which leaves `<key>-<arch>.failed`, never in an unsafe root.
 
@@ -157,8 +157,8 @@ The full check reads each RECORD as csv, with the env's own Python (`-I`), so a 
 - **`_known_of(app, rec)`** finds or makes the env a record names. It never makes another env under the record's key (S3), and a redacted record only with this server's own text.
 - **`activation_of`, `record_state`, `record_error`, `rebuild_record`, `current_record`, `info_of_record`** work from that record; `info_of_record` gives the state as known here (S11). `label` is the listing's.
 
-> [!warning] Correctness is the rename, never the lock
-> Two builds of one env (two servers, a retry) both build beside it. Exactly one rename claims the path; the other finds it claimed and discards its own. A build cut off at any point leaves only a hidden `.build.*` tree, never a half-built env at the path. A stop never touches a build (it is no shape's task); a teardown ends it. See [[Block environments]], "A build cut off by a stop or a teardown".
+> [!warning] The claim is one rename; without `flock` one race is left
+> Two builds of one env (two servers, a retry) both build beside it. Exactly one rename claims the path; the other finds it claimed and discards its own. Where the node has `flock`, the second build also waits for the first. Without `flock` (macOS, minimal images), or once its wait runs out, one interleaving is not covered: a build that re-checked the path (step 10) just before the other's claim moves that fresh env aside as partly purged (step 11) and claims its own, and the other build's final check (step 13) can fall in between. That build answers FAILED and leaves a `<key>-<arch>.failed` mark beside a ready env (code review 2026-12). A build cut off at any point leaves only a hidden `.build.*` tree, never a half-built env at the path. A stop never touches a build (it is no shape's task); a teardown ends it. See [[Block environments]], "A build cut off by a stop or a teardown".
 
 > [!warning] A built env is read-only, and the user's alone
 > An install into the activated env fails loudly: adding a package means changing the requirements, which makes another env. An env, or a root, owned by someone else or writable by its group or anyone is never used or built into. Keys are predictable, so a planted env would otherwise be found.
