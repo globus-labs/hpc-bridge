@@ -86,6 +86,10 @@ installed plugin only when that version changes); git tags mark releases.
   user says are not theirs to count, sent with their yes (`confirm_spend=True`) and kept on the envelope, as
   `submit_job`'s. A malformed list, or one sent with `campaign_id` (a resume counts nothing new), is refused by name.
   The tool docstrings and the answers' reason lists name `envelope_unit`.
+- **Long functions split into their steps** (internal; code review 2026-12, slice 1; no behaviour change).
+  `connect._connect` (370 lines) reads as `_login_gate`, `_resolve_entry`, `_rebind`, `_bring_up_login` and `_finish`.
+  `server._ensure_up_once` (331) reads as `_checked_args`, `_apply_terms`, `warmth._provision` and `_block_answer` /
+  `_finish_answer`, with one builder, `_down_status`, for the `down` answers after a failed bring-up.
 
 ## 0.1.29 — 2026-12-05 — starting reach work is opt-in (`HPC_BRIDGE_REACH=1`; 14 tools by default); swarms bound to their facility at sign-in, one meter and a durable "started" message (live on Aurora)
 

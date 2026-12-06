@@ -99,7 +99,7 @@ from .cost import (  # noqa: F401 - re-exported
     _total_session_spend,
     _with_spend,
 )
-from .lifecycle import BlockState, EndpointState
+from .lifecycle import BlockState, EndpointState, ProvisionResult
 from .login import LoginFlow, LoginMode
 from .login_gate import (  # noqa: F401 - re-exported for imports
     _authenticate,
@@ -108,6 +108,7 @@ from .login_gate import (  # noqa: F401 - re-exported for imports
 )
 from .models import (
     BatchStatus,
+    BlockTerms,
     CampaignPool,
     CampaignResult,
     CancelResult,
@@ -556,18 +557,66 @@ async def _ensure_up_once(
     recheck: bool = True,
     workers: int | None = None,
 ) -> EndpointStatus:
-    """ensure_endpoint_up. `recheck` (the tool's own call): a check is sent even when one passed moments ago — a status
-    probe re-verifies the worker. A caller about to send work there (run_batch) passes False: a check that passed
-    within the canary TTL is trusted, as run_shell trusts it — its work carries the wrong-block guard. `workers`
-    (run_batch's derived block): the block runs exactly that many workers — on our own template (resources.WORKERS),
-    on a facility endpoint only where its template renders max_workers_per_node (else its own count stands)."""
+    """ensure_endpoint_up, in four steps: the call's arguments checked (`_checked_args`: nothing is set unless all of
+    them hold), the terms applied to the shape (`_apply_terms`), the block provisioned behind the spend and account
+    floors (`warmth._provision`), and the answer shaped (`_block_answer` under the lock, `_finish_answer` off it).
+    `recheck` (the tool's own call): a check is sent even when one passed moments ago — a status probe re-verifies the
+    worker. A caller about to send work there (run_batch) passes False: a check that passed within the canary TTL is
+    trusted, as run_shell trusts it — its work carries the wrong-block guard. `workers` (run_batch's derived block): the
+    block runs exactly that many workers — on our own template (resources.WORKERS), on a facility endpoint only where
+    its template renders max_workers_per_node (else its own count stands)."""
+    asked = await _checked_args(app, shape, partition, account, cores, memory_gb, gpus, nodes, whole_node,
+                                confirm_spend=confirm_spend, workers=workers)
+    if isinstance(asked, EndpointStatus):
+        return asked
+    if shape == DEFAULT_SHAPE and not getattr(app.shapes.get(shape), "spend_confirmed", False):
+        # a spend question or a new block may follow: what an EARLIER server left billing on this endpoint, read from
+        # the scheduler again when the last read is stale (off the lock: the read rides the login shape); no endpoint id
+        # yet, its facility's records are only named — warmth._provision reads them once the bring-up knows the id
+        await earlier.refresh(app, earlier.bound_eid(app), _login_runner(app) if _has_login_shape(app) else None)
+    async with app.lock:  # serialize provisioning/state mutation across concurrent tool calls
+        rt = _shape_runtime(app, shape)
+        applied = _apply_terms(app, shape, rt, asked, confirm_spend=confirm_spend)
+        if isinstance(applied, EndpointStatus):
+            return applied
+        try:
+            # force_canary: a status probe must re-verify the worker (and kick a cold block),
+            # never trust the TTL — that's exactly the cold-start gap callers are asking about. Not run_batch's: a
+            # second check right after one passed, slow under load, read a live block as reaped (sweep 2026-11-02).
+            block = await warmth._provision(app, shape, force_canary=recheck, confirm_spend=confirm_spend)
+        except Exception as exc:  # noqa: BLE001 - provisioning unavailable (e.g. non-Linux host)
+            # _provision stopped the clock: a down leaves none running
+            return _down_status(app.state.endpoint_id, applied, applied.said(app, rt, _hpc_bridge_error(exc)),
+                                spend=_total_session_spend(app))
+        answer = _block_answer(app, shape, rt, block, applied, confirm_spend=confirm_spend)
+        if isinstance(answer, EndpointStatus):
+            return answer
+    return await _finish_answer(app, shape, rt, applied, answer)
+
+
+class _Asked(NamedTuple):
+    """An ensure_endpoint_up's arguments, checked (`_checked_args`)."""
+
+    partition: str | None   # (the terms' empty queue sent back for a facility that sends none: None, the session's)
+    account: str | None
+    sizing: dict[str, Any]  # resources.requested's, with a derived block's workers ({} on the login shape)
+    sizes_named: list[str]  # the size arguments the call gave, by name: a login shape says them ignored
+
+
+async def _checked_args(
+    app: AppCtx, shape: str, partition: str | None, account: str | None, cores: int | None, memory_gb: float | None,
+    gpus: int | None, nodes: int | None, whole_node: bool | None, *, confirm_spend: bool, workers: int | None,
+) -> _Asked | EndpointStatus:
+    """An ensure_endpoint_up's arguments, checked before anything is set: a facility bound and a shape it serves, a
+    well-formed partition and account, a well-formed size, terms the facility sends and a size the partition and its
+    template can hold (`_template_refusal`), and — while this session's envelope is open — a block this call confirms
+    admitted against it. The first refusal is the answer, and nothing in the call is set (`_set_nothing`)."""
     if _no_facility_bound(app):  # nothing pinned or connected: never stand up a local endpoint in its place
         return _set_nothing(EndpointStatus(status="down", block_state="cold", endpoint_id=app.state.endpoint_id,
                                            notice=_no_facility_notice(app)))
     if reject := _shape_reject(app, shape):  # compute-only facility: never build a login runtime
-        return _set_nothing(EndpointStatus(
-            status="down", block_state="cold", endpoint_id=app.state.endpoint_id, notice=reject,
-        ))
+        return _set_nothing(EndpointStatus(status="down", block_state="cold", endpoint_id=app.state.endpoint_id,
+                                           notice=reject))
     if partition == "" and shape != "login":
         # the terms' empty queue sent back: a facility whose details= set partition "" sends none (the scheduler routes
         # the block, as on NERSC); that is already the session's partition, so it is kept, never refused as invalid
@@ -576,18 +625,12 @@ async def _ensure_up_once(
             partition = None
     if partition is not None and not _VALID_PARTITION.match(partition):
         return _set_nothing(EndpointStatus(
-            status="down",
-            block_state="cold",
-            endpoint_id=app.state.endpoint_id,
-            notice=f"invalid partition {partition!r}: must match [A-Za-z0-9_.:-]{{1,64}}",
-        ))
+            status="down", block_state="cold", endpoint_id=app.state.endpoint_id,
+            notice=f"invalid partition {partition!r}: must match [A-Za-z0-9_.:-]{{1,64}}"))
     if account is not None and not _VALID_ACCOUNT.match(account):
         return _set_nothing(EndpointStatus(
-            status="down",
-            block_state="cold",
-            endpoint_id=app.state.endpoint_id,
-            notice=f"invalid account {account!r}: must match [A-Za-z0-9_.:-]{{1,64}}",
-        ))
+            status="down", block_state="cold", endpoint_id=app.state.endpoint_id,
+            notice=f"invalid account {account!r}: must match [A-Za-z0-9_.:-]{{1,64}}"))
     # the block's size (hpc_bridge.resources): cores, memory and GPUs per node, the node count, whole nodes or not
     sizing, bad_size = resources.requested(cores, memory_gb, gpus, nodes, whole_node)
     login_only = shape == "login"  # the login shape is free and has no size: a size named for it is said ignored
@@ -605,37 +648,10 @@ async def _ensure_up_once(
             sizing["max_workers_per_node"] = workers
     # (a size asked alone keeps a derived block's worker count only while it IS that block — its own size restated, the
     # same block (review R2-H); any real switch drops it: warmth._repoint, review F1 / R2-E)
-    if partition is not None or account is not None or sizing:
-        # a facility endpoint whose schema has no such setting drops it at the wire: never set what is not sent. A
-        # startup-pinned one has not read its template yet (that happens at its first block): read it first.
-        load = getattr(app.facility, "load_template", None)
-        if inspect.iscoroutinefunction(load):
-            await load()
-        dropped = next((n for k, v in (("partition", partition), ("account", account))
-                        if v is not None and (n := _dropped_term_notice(app, k, v))), None)  # all or nothing
-        takes_key = getattr(app.facility, "takes_size_key", None)
-        if (not _has_login_shape(app) and callable(takes_key) and sizing.get(resources.WHOLE, False) is None
-                and (sizing.get(resources.CORES) or sizing.get(resources.MEM)) and takes_key(resources.WHOLE)):
-            # on a facility endpoint a slice is only a slice when `exclusive: false` reaches its template (parsl's
-            # default is the whole node): cores= / memory_gb= send it where the template takes the key
-            sizing[resources.WHOLE] = False
-        if not dropped and (sizing or partition is not None) and not login_only:
-            # the size this call asks for, on the partition it names (or the session's), checked against what
-            # discovery or the registry saw of it — a slice of a whole-node partition, more than a node has, over a QOS
-            # per-job cap — and against what the facility's template renders; nothing is set unless all of it holds
-            base = app.shapes[shape].user_endpoint_config if shape in app.shapes else warmth._seed_uec(app, shape)
-            after = {**base, **({"partition": partition} if partition is not None else {})}
-            for k, v in sizing.items():
-                if v is None:
-                    after.pop(k, None)
-                else:
-                    after[k] = v
-            if after.get("compute"):
-                named_now = set(sizing) | ({"partition"} if partition is not None else set())
-                dropped = _size_refusal(app, after, sizing, named_now)
-        if dropped:
-            async with app.lock:
-                return _set_nothing(_dropped_term_status(app, shape, dropped))
+    if ((partition is not None or account is not None or sizing)
+            and (dropped := await _template_refusal(app, shape, partition, account, sizing, login_only=login_only))):
+        async with app.lock:
+            return _set_nothing(_dropped_term_status(app, shape, dropped))
     if confirm_spend and shape == DEFAULT_SHAPE:
         # batch phase 2a: while this session's envelope is open, a block it confirms is admitted against it (read off
         # the lock: the meter rides the login shape)
@@ -644,234 +660,295 @@ async def _ensure_up_once(
         if refused is not None:
             refused.session_spend = _total_session_spend(app)
             return _set_nothing(refused)
-    if shape == DEFAULT_SHAPE and not getattr(app.shapes.get(shape), "spend_confirmed", False):
-        # a spend question or a new block may follow: what an EARLIER server left billing on this endpoint, read from
-        # the scheduler again when the last read is stale (off the lock: the read rides the login shape); no endpoint id
-        # yet, its facility's records are only named — warmth._provision reads them once the bring-up knows the id
-        await earlier.refresh(app, earlier.bound_eid(app), _login_runner(app) if _has_login_shape(app) else None)
-    async with app.lock:  # serialize provisioning/state mutation across concurrent tool calls
-        rt = _shape_runtime(app, shape)
+    named = [a for a, v in (("cores", cores), ("memory_gb", memory_gb), ("gpus", gpus), ("nodes", nodes),
+                            ("whole_node", whole_node)) if v is not None]
+    return _Asked(partition, account, sizing, named)
+
+
+async def _template_refusal(app: AppCtx, shape: str, partition: str | None, account: str | None,
+                            sizing: dict[str, Any], *, login_only: bool) -> str | None:
+    """Why the partition, account or size a call names cannot be set — all or nothing — or None. A facility endpoint
+    whose schema has no such setting drops it at the wire: never set what is not sent. A size is checked on the
+    partition the call names (or the session's) against what discovery or the registry saw of it and what the
+    facility's template renders. On a facility endpoint whose template takes it, a slice gets `exclusive: false` in
+    `sizing` here (parsl's default is the whole node)."""
+    # A startup-pinned facility endpoint has not read its template yet (that happens at its first block): read it first.
+    load = getattr(app.facility, "load_template", None)
+    if inspect.iscoroutinefunction(load):
+        await load()
+    dropped = next((n for k, v in (("partition", partition), ("account", account))
+                    if v is not None and (n := _dropped_term_notice(app, k, v))), None)  # all or nothing
+    takes_key = getattr(app.facility, "takes_size_key", None)
+    if (not _has_login_shape(app) and callable(takes_key) and sizing.get(resources.WHOLE, False) is None
+            and (sizing.get(resources.CORES) or sizing.get(resources.MEM)) and takes_key(resources.WHOLE)):
+        # on a facility endpoint a slice is only a slice when `exclusive: false` reaches its template (parsl's
+        # default is the whole node): cores= / memory_gb= send it where the template takes the key
+        sizing[resources.WHOLE] = False
+    if not dropped and (sizing or partition is not None) and not login_only:
+        # the size this call asks for, on the partition it names (or the session's), checked against what
+        # discovery or the registry saw of it — a slice of a whole-node partition, more than a node has, over a QOS
+        # per-job cap — and against what the facility's template renders; nothing is set unless all of it holds
+        base = app.shapes[shape].user_endpoint_config if shape in app.shapes else warmth._seed_uec(app, shape)
+        after = {**base, **({"partition": partition} if partition is not None else {})}
+        for k, v in sizing.items():
+            if v is None:
+                after.pop(k, None)
+            else:
+                after[k] = v
+        if after.get("compute"):
+            named_now = set(sizing) | ({"partition"} if partition is not None else set())
+            dropped = _size_refusal(app, after, sizing, named_now)
+    return dropped
+
+
+@dataclasses.dataclass(frozen=True)
+class _Applied:
+    """What applying an ensure_endpoint_up's terms to the shape left, for its answer (`_apply_terms`)."""
+
+    named: set[str]            # what THIS call named for the block (BlockTerms' "this_call"); the login shape has none
+    partition: str | None      # the block's terms now
+    account: str | None
+    receipt: str               # a switch confirmed in this same call: what it is for, and the old block's fate
+    switched_from: tuple[Any, ...] | None  # the terms that receipt moved from, read before a confirmation clears them
+    was_confirmed: bool        # after a switch dropped it: this call's own confirmation is what is new
+    ignored_partition: str | None  # a partition named for a login shape, which has none: said ignored
+    ignored_size: list[str]    # a size named for a login shape, which has no block: said ignored
+
+    def said(self, app: AppCtx, rt: ShapeRuntime, notice: str | None) -> str | None:
+        """`notice` as this call's answer says it: what the first answer after a block request that could not be
+        recorded for later sessions says, then the switch receipt (no needs_confirmation answer said what became of the
+        old block, so the call that confirms the new one does, once)."""
+        if unrecorded := earlier.unrecorded_note(rt):
+            notice = unrecorded + (notice or "")
+        if self.receipt and rt.spend_confirmed:  # the confirmation held: what it is for, and the old block's fate
+            return self.receipt + (notice or "")
+        if self.receipt and rt.rejected is not None and notice:
+            # this call's own check met a rejection (warmth._void_rejected): no new block exists, so not the
+            # receipt ("…this new one included") — only what became of the old terms' block, then the rejection
+            return _rejected_switch_note(app, rt, self.switched_from) + notice[:1].upper() + notice[1:]
+        return notice
+
+
+def _apply_terms(app: AppCtx, shape: str, rt: ShapeRuntime, asked: _Asked, *,
+                 confirm_spend: bool) -> _Applied | EndpointStatus:
+    """The call's partition, account and size applied to the shape (a real change is a different block:
+    warmth._repoint) — or, while a live task holds the block (the swap would cancel it), nothing changed, and the answer
+    says why. Callers hold app.lock."""
+    compute = rt.user_endpoint_config.get("compute")
+    # what THIS call named for the block (BlockTerms' "this_call"); the login shape has neither
+    named = {k for k, v in (("partition", asked.partition), ("account", asked.account)) if v is not None and compute}
+    if compute:
+        named |= set(asked.sizing)
+    epoch = rt.block_epoch
+    reject = (_apply_partition(app, shape, rt, asked.partition) or _apply_account(app, shape, rt, asked.account)
+              or warmth._apply_resources(app, shape, rt, asked.sizing))
+    if reject:  # a live task blocks repointing the block (the swap would cancel it) — change nothing
+        return _set_nothing(EndpointStatus(
+            status="up",
+            block_state="warm",
+            endpoint_id=app.state.endpoint_id,
+            session_spend=_total_session_spend(app),
+            partition=rt.user_endpoint_config.get("partition"),
+            account=rt.user_endpoint_config.get("account"),
+            notice=reject,
+        ))
+    applied = _Applied(
+        named=named, partition=rt.user_endpoint_config.get("partition"), account=rt.user_endpoint_config.get("account"),
+        receipt=_switch_receipt(app, rt) if confirm_spend and rt.block_epoch != epoch else "",
+        switched_from=rt.switched_terms, was_confirmed=rt.spend_confirmed,
         # A login shape has no partition; surface that we ignored a supplied one rather than
         # silently dropping the user's selection.
-        ignored = partition is not None and not rt.user_endpoint_config.get("compute")
-        ignored_size = [a for a, v in (("cores", cores), ("memory_gb", memory_gb), ("gpus", gpus),
-                                       ("nodes", nodes), ("whole_node", whole_node))
-                        if v is not None and not rt.user_endpoint_config.get("compute")]
-        # what THIS call named for the block (BlockTerms' "this_call"); the login shape has neither
-        named = {k for k, v in (("partition", partition), ("account", account))
-                 if v is not None and rt.user_endpoint_config.get("compute")}
-        if rt.user_endpoint_config.get("compute"):
-            named |= set(sizing)
-        epoch = rt.block_epoch
-        reject = (_apply_partition(app, shape, rt, partition) or _apply_account(app, shape, rt, account)
-                  or warmth._apply_resources(app, shape, rt, sizing))
-        if reject:  # a live task blocks repointing the block (the swap would cancel it) — change nothing
-            return _set_nothing(EndpointStatus(
-                status="up",
-                block_state="warm",
-                endpoint_id=app.state.endpoint_id,
-                session_spend=_total_session_spend(app),
-                partition=rt.user_endpoint_config.get("partition"),
-                account=rt.user_endpoint_config.get("account"),
-                notice=reject,
-            ))
-        active_partition = rt.user_endpoint_config.get("partition")
-        active_account = rt.user_endpoint_config.get("account")
-        # A switch confirmed in this same call: no needs_confirmation answer said what became of the old block, so the
-        # answer of the call that confirms the new one does, once.
-        receipt = _switch_receipt(app, rt) if confirm_spend and rt.block_epoch != epoch else ""
-        switched_from = rt.switched_terms  # the terms that receipt moved from, before a confirmation clears them
+        ignored_partition=asked.partition if not compute else None, ignored_size=[] if compute else asked.sizes_named)
+    if confirm_spend and named and rt.user_endpoint_config.get("compute"):
+        rt.question_size = notices._size_key(app, rt.user_endpoint_config)  # the terms this call named itself
+    return applied
 
-        def said(notice: str | None) -> str | None:
-            # a block request that could not be recorded for later sessions: said by the first answer after it
-            if unrecorded := earlier.unrecorded_note(rt):
-                notice = unrecorded + (notice or "")
-            if receipt and rt.spend_confirmed:  # the confirmation held: what it is for, and the old block's fate
-                return receipt + (notice or "")
-            if receipt and rt.rejected is not None and notice:
-                # this call's own check met a rejection (warmth._void_rejected): no new block exists, so not the
-                # receipt ("…this new one included") — only what became of the old terms' block, then the rejection
-                return _rejected_switch_note(app, rt, switched_from) + notice[:1].upper() + notice[1:]
-            return notice
 
-        was_confirmed = rt.spend_confirmed  # after a switch dropped it: this call's own confirmation is what is new
-        if confirm_spend and named and rt.user_endpoint_config.get("compute"):
-            rt.question_size = notices._size_key(app, rt.user_endpoint_config)  # the terms this call named itself
-        try:
-            # force_canary: a status probe must re-verify the worker (and kick a cold block),
-            # never trust the TTL — that's exactly the cold-start gap callers are asking about. Not run_batch's: a
-            # second check right after one passed, slow under load, read a live block as reaped (sweep 2026-11-02).
-            block = await warmth._provision(app, shape, force_canary=recheck, confirm_spend=confirm_spend)
-        except Exception as exc:  # noqa: BLE001 - provisioning unavailable (e.g. non-Linux host)
-            return EndpointStatus(
-                status="down",
-                block_state="cold",
-                endpoint_id=app.state.endpoint_id,
-                session_spend=_total_session_spend(app),  # _provision stopped the clock: a down leaves none running
-                partition=active_partition,
-                account=active_account,
-                notice=said(_hpc_bridge_error(exc)),
-            )
-        if block == "needs_confirmation" and rt.earlier_unread:   # read off the lock, then decided again (the caller)
-            return EndpointStatus(status="needs_confirmation", block_state="cold", endpoint_id=app.state.endpoint_id,
-                                  session_spend=_total_session_spend(app), partition=active_partition,
-                                  account=active_account,
-                                  notice=earlier.unread_note(app) + notices._EARLIER_UNREAD)
-        if block == "needs_confirmation":  # the spend floor — nothing started by this call (a reap's check may have)
-            terms = _block_terms(app, rt, named=named)
-            rt.question_size = notices._size_key(app, rt.user_endpoint_config)  # the size this question names
-            # what an earlier server left billing here, first: this question names it, and a yes after it is informed
-            lead = earlier.spend_lead(app, rt, yes=confirm_spend)
-            return EndpointStatus(
-                status="needs_confirmation",
-                block_state="provisioning" if rt.reap_kicked else "cold",
-                endpoint_id=app.state.endpoint_id,
-                session_spend=_total_session_spend(app),  # a reap this call found has just banked the old block
-                partition=active_partition,
-                account=active_account,
-                block=terms,
-                notice=lead + _needs_confirmation_notice(app, rt, terms),
-            )
-        if block == "needs_account":  # the account floor (account_required facility, no account) — nothing was started
-            terms = _block_terms(app, rt, named=named)
-            return EndpointStatus(
-                status="needs_account",
-                block_state="cold",
-                endpoint_id=app.state.endpoint_id,
-                session_spend=_total_session_spend(app),
-                partition=active_partition,
-                account=None,
-                block=terms,
-                notice=_needs_account_notice(app, terms),
-            )
-        billable = _billable(rt)
-        # The receipt: the call that newly confirmed a billed block names what it confirmed, so a one-call start (no
-        # needs_confirmation answer before it) still shows its queue, account and size. A poll that passes
-        # confirm_spend=True again on a block already confirmed confirmed nothing new: no receipt.
-        receipt_terms = (_block_terms(app, rt, named=named)
-                         if confirm_spend and billable and not was_confirmed and rt.spend_confirmed else None)
-        eid = app.state.endpoint_id
-        spend = _total_session_spend(app)
-        provisioning_elapsed = 0.0
-        status: Literal["up", "provisioning"]
-        if block == "warm" and app.state.endpoint_id is not None:
-            app.env_repair_handoff.pop(app.state.endpoint_id, None)   # up: nothing waits for the user's login now
-        repaired = _env_repair_note(app)
-        if block == "warm":
-            status, notice = "up", repaired + (_worker_notice(rt.last_canary) or "worker live")
-            rt.provisioning_since = None  # warm -> the cold-start grace clock resets (#32)
-            if shape == "login" and app.machine:  # the login shape is PROVEN here too, not only inside connect
-                connect._commit_proven_facility(app, app.machine)
-            if billable:  # #21: name the block's bounds so a caller runs long work as a task
-                bounds = _billed_bounds_note(app, rt)
-                notice = f"{notice}. {bounds}" if notice else bounds
-                if spend is None:  # walk finding: "session_spend: 0" on a billed block read as a free tier
-                    notice += (" (session_spend is null — not known — because no charge factor is configured for "
-                               "this facility: the block is still a billed allocation, not a free tier)")
-        else:
-            status = "provisioning"
-            if rt.provisioning_since is None:  # start the grace clock on the first cold poll
-                rt.provisioning_since = time.monotonic()
-            provisioning_elapsed = time.monotonic() - rt.provisioning_since
-            stale = getattr(app.facility, "stale_worker_note", lambda: None)()
-            job, verified = warmth._known_block_job(app, rt)
-            notice = _allocating_notice(active_partition, provisioning_elapsed, facility_mep=not _has_login_shape(app),
-                                        stale=stale, job=job, job_verified=verified,
-                                        scheduler=getattr(app.facility, "scheduler", None), user=app.worker_user)
-            if rt.transient_conflicts >= TRANSIENT_CONFLICT_LIMIT:
-                rt.provisioning_since = None
-                return EndpointStatus(
-                    status="down", block_state="cold", endpoint_id=eid, session_spend=spend,
-                    partition=active_partition, account=active_account,
-                    notice=said(repaired + f"the endpoint refused to start for this identity {rt.transient_conflicts} times in a row "  # noqa: E501
-                            f"(RESOURCE_CONFLICT: 'already in use … concurrent requests'). This is NO LONGER transient: "  # noqa: E501
-                            "another session with the SAME Globus identity is starting or holding a user endpoint here "
-                            "(a concurrent hpc-bridge run?), or the facility's manager is wedged. Stop retrying: end the "  # noqa: E501
-                            "other session or wait a few minutes, then call ensure_endpoint_up again. Nothing was started."),  # noqa: E501
-                )
-            if rt.last_canary is not None and rt.last_canary.login_expired:
-                # Globus Auth refused to refresh the stored login: nothing can be sent until the user logs in again.
-                # Not "allocating nodes…", not a config fault (live 2026-10-14). The block's state is not known, so it
-                # stays `provisioning`, never a `down` that could hide a block still billing.
-                rt.provisioning_since = None  # the cold-start clock restarts once work can be sent again
-                return EndpointStatus(
-                    status="provisioning", block_state=block, endpoint_id=eid, session_spend=spend,
-                    partition=active_partition, account=active_account, block=receipt_terms,  # what it confirmed
-                    notice=said(repaired + _login_expired_notice(rt.last_canary.error)),
-                )
-            if rt.last_canary is not None and _no_account_failure(rt.last_canary.error):
-                # The manager refused to start a user endpoint for THIS identity: no local account. Not
-                # 'allocating nodes' — a terminal `down`, so the agent stops polling and tells the user.
-                from .login import globus_identity_label
+def _down_status(eid: str | None, applied: _Applied, notice: str | None, *, spend: float | None) -> EndpointStatus:
+    """A terminal `down` for the block this call asked for — cold, nothing of it running, no clock left running — with
+    the session spend so far, the terms it was on, and the notice that names the cause, so the agent stops polling."""
+    return EndpointStatus(status="down", block_state="cold", endpoint_id=eid, session_spend=spend,
+                          partition=applied.partition, account=applied.account, notice=notice)
 
-                identity = globus_identity_label(fetch=False)  # never a network call under app.lock
-                rt.provisioning_since = None
-                return EndpointStatus(
-                    status="down", block_state="cold", endpoint_id=eid, session_spend=spend,
-                    partition=active_partition, account=active_account,
-                    notice=said(repaired + _no_account_notice(app, rt.last_canary.error, identity)),
-                )
-            if rt.last_canary is not None and _submit_rejected(rt.last_canary.error):
-                # The scheduler refused the submission (bad account/partition/QOS, missing resource request): a
-                # terminal `down` for THIS config, so the agent stops polling and changes it — not "allocating
-                # nodes…" with the cause buried in a suffix (live 2026-09-09: five polls before anyone read it).
-                # With one block, _provision has voided the spend confirmation (warmth._void_rejected): the next
-                # call without confirm_spend asks again, and a stop expects no pilot from it.
-                rt.provisioning_since = None
-                return EndpointStatus(
-                    status="down", block_state="cold", endpoint_id=eid, session_spend=spend,
-                    partition=active_partition, account=active_account,
-                    notice=said(repaired + _rejected_notice(app, rt, rt.last_canary)),
-                )
-            if not _has_login_shape(app) and rt.last_canary is None:
-                # On a MEP a canary runs on EVERY poll whose manager gate passes (and is recorded even
-                # when it fails), so "provisioning with no canary ever recorded" means the manager
-                # itself reported OFFLINE — a facility outage, not a queue wait. "allocating nodes…"
-                # would have the agent wait on a queue that doesn't exist (the #32 pilot query that
-                # normally disambiguates rides the login shape, which a MEP hasn't got).
-                notice = (
-                    f"the facility's multi-user endpoint {eid} reports OFFLINE — not a queue wait. It is run "
-                    "by the facility (not hpc-bridge), so nothing here restarts it: contact the facility / "
-                    "check its status page, then try again."
-                )
-            notice = repaired + notice + _dispatch_error_suffix(rt.last_canary)
-        if receipt_terms is not None:   # the earlier server's block it reused, or those still billing beside it
-            notice = earlier.receipt(app, rt) + (notice or "")
-        if ignored:
-            notice = f"{notice or ''} (login shape has no partition; ignored {partition!r})".strip()
-        if ignored_size:
-            notice = (f"{notice or ''} (the login shape is the login node itself, with no block to size; ignored "
-                      f"{', '.join(ignored_size)})").strip()
-    # OUTSIDE the lock (dispatch takes it): for a still-cold BILLED block, ask the scheduler whether
-    # the pilot actually submitted. A rejected/held qsub is otherwise indistinguishable from a normal
-    # queue wait, leaving the caller stuck on "allocating nodes…" forever ([#32]). The grace clock
-    # keeps a not-yet-visible pilot during normal cold-start from being cried as rejected.
-    # (The query rides the free login shape — a compute-only facility has none, so skip it there; the
-    # #37 failure-signal path for a MEP is the dispatch-error suffix already on the notice.)
-    # the block's scheduler job: the one its check answered from, once it is up; while it provisions, the newest pilot
-    # the probe lists for this endpoint (the one its verdict names)
-    job_id = rt.block_job if status == "up" and billable else None
-    if status == "provisioning" and billable and eid and _has_login_shape(app):
-        found, probe = await _probe_cold_block(app, shape, rt, eid, provisioning_elapsed)
+
+class _Pending(NamedTuple):
+    """An ensure_endpoint_up answer that `_finish_answer` completes off the lock: the answer as it stands (its notice
+    not yet said), how long the block has been provisioning, and whether it is billed."""
+
+    status: EndpointStatus
+    elapsed: float
+    billable: bool
+
+
+def _block_answer(app: AppCtx, shape: str, rt: ShapeRuntime, block: ProvisionResult, applied: _Applied, *,
+                  confirm_spend: bool) -> EndpointStatus | _Pending:
+    """The answer to the block's state after `warmth._provision`: the spend or account floor's question (nothing started
+    by this call), a still-cold block's verdict that ends the polling (`_cold_verdict`), or — up, or still provisioning
+    — the answer as it stands (`_Pending`). Callers hold app.lock."""
+    if block == "needs_confirmation" and rt.earlier_unread:   # read off the lock, then decided again (the caller)
+        return EndpointStatus(status="needs_confirmation", block_state="cold", endpoint_id=app.state.endpoint_id,
+                              session_spend=_total_session_spend(app), partition=applied.partition,
+                              account=applied.account,
+                              notice=earlier.unread_note(app) + notices._EARLIER_UNREAD)
+    if block == "needs_confirmation":  # the spend floor — nothing started by this call (a reap's check may have)
+        terms = _block_terms(app, rt, named=applied.named)
+        rt.question_size = notices._size_key(app, rt.user_endpoint_config)  # the size this question names
+        # what an earlier server left billing here, first: this question names it, and a yes after it is informed
+        lead = earlier.spend_lead(app, rt, yes=confirm_spend)
+        return EndpointStatus(
+            status="needs_confirmation",
+            block_state="provisioning" if rt.reap_kicked else "cold",
+            endpoint_id=app.state.endpoint_id,
+            session_spend=_total_session_spend(app),  # a reap this call found has just banked the old block
+            partition=applied.partition,
+            account=applied.account,
+            block=terms,
+            notice=lead + _needs_confirmation_notice(app, rt, terms),
+        )
+    if block == "needs_account":  # the account floor (account_required facility, no account) — nothing was started
+        terms = _block_terms(app, rt, named=applied.named)
+        return EndpointStatus(
+            status="needs_account",
+            block_state="cold",
+            endpoint_id=app.state.endpoint_id,
+            session_spend=_total_session_spend(app),
+            partition=applied.partition,
+            account=None,
+            block=terms,
+            notice=_needs_account_notice(app, terms),
+        )
+    billable = _billable(rt)
+    # The receipt: the call that newly confirmed a billed block names what it confirmed, so a one-call start (no
+    # needs_confirmation answer before it) still shows its queue, account and size. A poll that passes
+    # confirm_spend=True again on a block already confirmed confirmed nothing new: no receipt.
+    receipt_terms = (_block_terms(app, rt, named=applied.named)
+                     if confirm_spend and billable and not applied.was_confirmed and rt.spend_confirmed else None)
+    eid = app.state.endpoint_id
+    spend = _total_session_spend(app)
+    elapsed = 0.0
+    status: Literal["up", "provisioning"]
+    if block == "warm" and app.state.endpoint_id is not None:
+        app.env_repair_handoff.pop(app.state.endpoint_id, None)   # up: nothing waits for the user's login now
+    repaired = _env_repair_note(app)
+    if block == "warm":
+        status, notice = "up", repaired + (_worker_notice(rt.last_canary) or "worker live")
+        rt.provisioning_since = None  # warm -> the cold-start grace clock resets (#32)
+        if shape == "login" and app.machine:  # the login shape is PROVEN here too, not only inside connect
+            connect._commit_proven_facility(app, app.machine)
+        if billable:  # #21: name the block's bounds so a caller runs long work as a task
+            bounds = _billed_bounds_note(app, rt)
+            notice = f"{notice}. {bounds}" if notice else bounds
+            if spend is None:  # walk finding: "session_spend: 0" on a billed block read as a free tier
+                notice += (" (session_spend is null — not known — because no charge factor is configured for "
+                           "this facility: the block is still a billed allocation, not a free tier)")
+    else:
+        status = "provisioning"
+        if rt.provisioning_since is None:  # start the grace clock on the first cold poll
+            rt.provisioning_since = time.monotonic()
+        elapsed = time.monotonic() - rt.provisioning_since
+        stale = getattr(app.facility, "stale_worker_note", lambda: None)()
+        job, verified = warmth._known_block_job(app, rt)
+        notice = _allocating_notice(applied.partition, elapsed, facility_mep=not _has_login_shape(app),
+                                    stale=stale, job=job, job_verified=verified,
+                                    scheduler=getattr(app.facility, "scheduler", None), user=app.worker_user)
+        if (verdict := _cold_verdict(app, rt, block, applied, repaired, eid=eid, spend=spend,
+                                     receipt_terms=receipt_terms)) is not None:
+            return verdict
+        if not _has_login_shape(app) and rt.last_canary is None:
+            # On a MEP a canary runs on EVERY poll whose manager gate passes (and is recorded even
+            # when it fails), so "provisioning with no canary ever recorded" means the manager
+            # itself reported OFFLINE — a facility outage, not a queue wait. "allocating nodes…"
+            # would have the agent wait on a queue that doesn't exist (the #32 pilot query that
+            # normally disambiguates rides the login shape, which a MEP hasn't got).
+            notice = (
+                f"the facility's multi-user endpoint {eid} reports OFFLINE — not a queue wait. It is run "
+                "by the facility (not hpc-bridge), so nothing here restarts it: contact the facility / "
+                "check its status page, then try again."
+            )
+        notice = repaired + notice + _dispatch_error_suffix(rt.last_canary)
+    if receipt_terms is not None:   # the earlier server's block it reused, or those still billing beside it
+        notice = earlier.receipt(app, rt) + (notice or "")
+    if applied.ignored_partition is not None:
+        notice = f"{notice or ''} (login shape has no partition; ignored {applied.ignored_partition!r})".strip()
+    if applied.ignored_size:
+        notice = (f"{notice or ''} (the login shape is the login node itself, with no block to size; ignored "
+                  f"{', '.join(applied.ignored_size)})").strip()
+    # the block's scheduler job: the one its check answered from, once it is up (while it provisions: _finish_answer)
+    st = EndpointStatus(status=status, block_state=block, endpoint_id=eid, session_spend=spend,
+                        partition=applied.partition, account=applied.account,
+                        block_job_id=rt.block_job if status == "up" and billable else None, block=receipt_terms,
+                        notice=notice)
+    return _Pending(st, elapsed, billable)
+
+
+def _cold_verdict(app: AppCtx, rt: ShapeRuntime, block: BlockState, applied: _Applied, repaired: str, *,
+                  eid: str | None, spend: float | None, receipt_terms: BlockTerms | None) -> EndpointStatus | None:
+    """A still-cold block's verdict that ends the polling, or None: the conflict streak at its limit, a stored login
+    Globus refuses to refresh, no account for this identity, or a submission the scheduler REJECTED — each said as its
+    cause. `repaired`: what a repair of the endpoint's environment did, which opens every answer. Callers hold
+    app.lock."""
+    if rt.transient_conflicts >= TRANSIENT_CONFLICT_LIMIT:
+        rt.provisioning_since = None
+        why = (f"the endpoint refused to start for this identity {rt.transient_conflicts} times in a row "
+               f"(RESOURCE_CONFLICT: 'already in use … concurrent requests'). This is NO LONGER transient: "
+               "another session with the SAME Globus identity is starting or holding a user endpoint here "
+               "(a concurrent hpc-bridge run?), or the facility's manager is wedged. Stop retrying: end the "
+               "other session or wait a few minutes, then call ensure_endpoint_up again. Nothing was started.")
+        return _down_status(eid, applied, applied.said(app, rt, repaired + why), spend=spend)
+    if rt.last_canary is not None and rt.last_canary.login_expired:
+        # Globus Auth refused to refresh the stored login: nothing can be sent until the user logs in again.
+        # Not "allocating nodes…", not a config fault (live 2026-10-14). The block's state is not known, so it
+        # stays `provisioning`, never a `down` that could hide a block still billing.
+        rt.provisioning_since = None  # the cold-start clock restarts once work can be sent again
+        return EndpointStatus(
+            status="provisioning", block_state=block, endpoint_id=eid, session_spend=spend,
+            partition=applied.partition, account=applied.account, block=receipt_terms,  # what it confirmed
+            notice=applied.said(app, rt, repaired + _login_expired_notice(rt.last_canary.error)),
+        )
+    if rt.last_canary is not None and _no_account_failure(rt.last_canary.error):
+        # The manager refused to start a user endpoint for THIS identity: no local account. Not
+        # 'allocating nodes' — a terminal `down`, so the agent stops polling and tells the user.
+        from .login import globus_identity_label
+
+        identity = globus_identity_label(fetch=False)  # never a network call under app.lock
+        rt.provisioning_since = None
+        return _down_status(eid, applied, applied.said(app, rt, repaired + _no_account_notice(
+            app, rt.last_canary.error, identity)), spend=spend)
+    if rt.last_canary is not None and _submit_rejected(rt.last_canary.error):
+        # The scheduler refused the submission (bad account/partition/QOS, missing resource request): a
+        # terminal `down` for THIS config, so the agent stops polling and changes it — not "allocating
+        # nodes…" with the cause buried in a suffix (live 2026-09-09: five polls before anyone read it).
+        # With one block, _provision has voided the spend confirmation (warmth._void_rejected): the next
+        # call without confirm_spend asks again, and a stop expects no pilot from it.
+        rt.provisioning_since = None
+        return _down_status(eid, applied, applied.said(app, rt, repaired + _rejected_notice(app, rt, rt.last_canary)),
+                            spend=spend)
+    return None
+
+
+async def _finish_answer(app: AppCtx, shape: str, rt: ShapeRuntime, applied: _Applied,
+                         pending: _Pending) -> EndpointStatus:
+    """The answer, finished OUTSIDE the lock (dispatch takes it): for a still-cold BILLED block, ask the scheduler
+    whether the pilot actually submitted. A rejected/held qsub is otherwise indistinguishable from a normal queue wait,
+    leaving the caller stuck on "allocating nodes…" forever ([#32]). The grace clock keeps a not-yet-visible pilot
+    during normal cold-start from being cried as rejected. (The query rides the free login shape — a compute-only
+    facility has none, so it is skipped there; the #37 failure-signal path for a MEP is the dispatch-error suffix
+    already on the notice.) While the block provisions, its scheduler job is the newest pilot the probe lists for this
+    endpoint (the one its verdict names)."""
+    st = pending.status
+    notice, eid = st.notice, st.endpoint_id
+    if st.status == "provisioning" and pending.billable and eid and _has_login_shape(app):
+        found, probe = await _probe_cold_block(app, shape, rt, eid, pending.elapsed)
         broken = rt.last_canary is not None and broken_endpoint_env(rt.last_canary.error)
         if found and not (broken and probe is not None and probe.category == "rejected"):
             # (an endpoint that could not start its user endpoint submitted nothing: the empty queue is that, not a
             # rejection the probe could only guess at)
             notice = f"{notice} {found}"
         if probe is not None and probe.category != "unknown":
-            job_id = probe.subject
-    return EndpointStatus(
-        status=status,
-        block_state=block,
-        endpoint_id=eid,
-        session_spend=spend,
-        partition=active_partition,
-        account=active_account,
-        block_job_id=job_id,
-        block=receipt_terms,
-        notice=said(notice),
-        preauth_command=_env_repair_preauth(app) if status == "provisioning" else None,
-    )
+            st.block_job_id = probe.subject
+    st.notice = applied.said(app, rt, notice)
+    st.preauth_command = _env_repair_preauth(app) if st.status == "provisioning" else None
+    return st
 
 
 def _env_repair_note(app: AppCtx) -> str:
