@@ -2267,6 +2267,27 @@ def test_a_stop_the_lock_held_off_says_so_word_for_word():
     assert res.notice == "compute block released over AMQP (released 4), but " + tail
 
 
+def test_every_unconfirmed_notice_call_passes_exactly_its_templates_words():
+    # str.format is checked by neither ruff nor mypy: a word missing from a call is a KeyError only on that stop path,
+    # and a word its template never names is dropped silently. Every call passes exactly what its template names, and
+    # every reason in the table is used.
+    import ast
+    import string
+
+    from hpc_bridge import server
+
+    tree = ast.parse(Path(server.__file__).read_text())
+    calls = [n for n in ast.walk(tree)
+             if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == "_unconfirmed_notice"]
+    assert calls
+    for call in calls:
+        reason = call.args[0]
+        assert isinstance(reason, ast.Constant) and reason.value in server._UNCONFIRMED, ast.unparse(call)
+        wanted = {field for _, field, _, _ in string.Formatter().parse(server._UNCONFIRMED[reason.value]) if field}
+        assert {k.arg for k in call.keywords} == wanted, f"line {call.lineno}: {ast.unparse(call)}"
+    assert {c.args[0].value for c in calls} == set(server._UNCONFIRMED)
+
+
 async def test_the_budget_covers_the_liveness_check(monkeypatch):
     import asyncio
 

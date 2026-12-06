@@ -583,12 +583,13 @@ async def _ensure_up_once(
             # force_canary: a status probe must re-verify the worker (and kick a cold block),
             # never trust the TTL — that's exactly the cold-start gap callers are asking about. Not run_batch's: a
             # second check right after one passed, slow under load, read a live block as reaped (sweep 2026-11-02).
-            block = await warmth._provision(app, shape, force_canary=recheck, confirm_spend=confirm_spend)
+            state = await warmth._provision(app, shape, force_canary=recheck, confirm_spend=confirm_spend)
         except Exception as exc:  # noqa: BLE001 - provisioning unavailable (e.g. non-Linux host)
             # _provision stopped the clock: a down leaves none running
-            return _down_status(app.state.endpoint_id, applied, applied.said(app, rt, _hpc_bridge_error(exc)),
+            return _down_status(app.state.endpoint_id, applied,
+                                _answer_notice(app, rt, applied, _hpc_bridge_error(exc)),
                                 spend=_total_session_spend(app))
-        answer = _block_answer(app, shape, rt, block, applied, confirm_spend=confirm_spend)
+        answer = _block_answer(app, shape, rt, state, applied, confirm_spend=confirm_spend)
         if isinstance(answer, EndpointStatus):
             return answer
     return await _finish_answer(app, shape, rt, applied, answer)
@@ -725,19 +726,20 @@ class _Applied:
     ignored_partition: str | None  # a partition named for a login shape, which has none: said ignored
     ignored_size: list[str]    # a size named for a login shape, which has no block: said ignored
 
-    def said(self, app: AppCtx, rt: ShapeRuntime, notice: str | None) -> str | None:
-        """`notice` as this call's answer says it: what the first answer after a block request that could not be
-        recorded for later sessions says, then the switch receipt (no needs_confirmation answer said what became of the
-        old block, so the call that confirms the new one does, once)."""
-        if unrecorded := earlier.unrecorded_note(rt):
-            notice = unrecorded + (notice or "")
-        if self.receipt and rt.spend_confirmed:  # the confirmation held: what it is for, and the old block's fate
-            return self.receipt + (notice or "")
-        if self.receipt and rt.rejection is not None and notice:
-            # this call's own check met a rejection (warmth._void_rejected): no new block exists, so not the
-            # receipt ("…this new one included") — only what became of the old terms' block, then the rejection
-            return _rejected_switch_note(app, rt, self.switched_from) + notice[:1].upper() + notice[1:]
-        return notice
+
+def _answer_notice(app: AppCtx, rt: ShapeRuntime, applied: _Applied, notice: str | None) -> str | None:
+    """`notice` as this call's answer says it: what the first answer after a block request that could not be recorded
+    for later sessions says (said once: this clears `rt.unrecorded`), then the switch receipt (no needs_confirmation
+    answer said what became of the old block, so the call that confirms the new one does, once)."""
+    if unrecorded := earlier.unrecorded_note(rt):
+        notice = unrecorded + (notice or "")
+    if applied.receipt and rt.spend_confirmed:  # the confirmation held: what it is for, and the old block's fate
+        return applied.receipt + (notice or "")
+    if applied.receipt and rt.rejection is not None and notice:
+        # this call's own check met a rejection (warmth._void_rejected): no new block exists, so not the
+        # receipt ("…this new one included") — only what became of the old terms' block, then the rejection
+        return _rejected_switch_note(app, rt, applied.switched_from) + notice[:1].upper() + notice[1:]
+    return notice
 
 
 def _apply_terms(app: AppCtx, shape: str, rt: ShapeRuntime, asked: _Asked, *,
@@ -791,17 +793,17 @@ class _Pending(NamedTuple):
     billable: bool
 
 
-def _block_answer(app: AppCtx, shape: str, rt: ShapeRuntime, block: ProvisionResult, applied: _Applied, *,
+def _block_answer(app: AppCtx, shape: str, rt: ShapeRuntime, state: ProvisionResult, applied: _Applied, *,
                   confirm_spend: bool) -> EndpointStatus | _Pending:
-    """The answer to the block's state after `warmth._provision`: the spend or account floor's question (nothing started
-    by this call), a still-cold block's verdict that ends the polling (`_cold_verdict`), or — up, or still provisioning
-    — the answer as it stands (`_Pending`). Callers hold app.lock."""
-    if block == "needs_confirmation" and rt.earlier_unread:   # read off the lock, then decided again (the caller)
+    """The answer to the block's state after `warmth._provision` (`state`): the spend or account floor's question
+    (nothing started by this call), a still-cold block's verdict that ends the polling (`_cold_verdict`), or — up, or
+    still provisioning — the answer as it stands (`_Pending`). Callers hold app.lock."""
+    if state == "needs_confirmation" and rt.earlier_unread:   # read off the lock, then decided again (the caller)
         return EndpointStatus(status="needs_confirmation", block_state="cold", endpoint_id=app.state.endpoint_id,
                               session_spend=_total_session_spend(app), partition=applied.partition,
                               account=applied.account,
                               notice=earlier.unread_note(app) + notices._EARLIER_UNREAD)
-    if block == "needs_confirmation":  # the spend floor — nothing started by this call (a reap's check may have)
+    if state == "needs_confirmation":  # the spend floor — nothing started by this call (a reap's check may have)
         terms = _block_terms(app, rt, named=applied.named)
         rt.question_size = notices._size_key(app, rt.user_endpoint_config)  # the size this question names
         # what an earlier server left billing here, first: this question names it, and a yes after it is informed
@@ -816,7 +818,7 @@ def _block_answer(app: AppCtx, shape: str, rt: ShapeRuntime, block: ProvisionRes
             block=terms,
             notice=lead + _needs_confirmation_notice(app, rt, terms),
         )
-    if block == "needs_account":  # the account floor (account_required facility, no account) — nothing was started
+    if state == "needs_account":  # the account floor (account_required facility, no account) — nothing was started
         terms = _block_terms(app, rt, named=applied.named)
         return EndpointStatus(
             status="needs_account",
@@ -838,10 +840,10 @@ def _block_answer(app: AppCtx, shape: str, rt: ShapeRuntime, block: ProvisionRes
     spend = _total_session_spend(app)
     elapsed = 0.0
     status: Literal["up", "provisioning"]
-    if block == "warm" and app.state.endpoint_id is not None:
+    if state == "warm" and app.state.endpoint_id is not None:
         app.env_repair_handoff.pop(app.state.endpoint_id, None)   # up: nothing waits for the user's login now
     repaired = _env_repair_note(app)
-    if block == "warm":
+    if state == "warm":
         status, notice = "up", repaired + (_worker_notice(rt.last_canary) or "worker live")
         rt.provisioning_since = None  # warm -> the cold-start grace clock resets (#32)
         if shape == "login" and app.machine:  # the login shape is PROVEN here too, not only inside connect
@@ -862,7 +864,7 @@ def _block_answer(app: AppCtx, shape: str, rt: ShapeRuntime, block: ProvisionRes
         notice = _allocating_notice(applied.partition, elapsed, facility_mep=not _has_login_shape(app),
                                     stale=stale, job=job, job_verified=verified,
                                     scheduler=getattr(app.facility, "scheduler", None), user=app.worker_user)
-        if (verdict := _cold_verdict(app, rt, block, applied, repaired, eid=eid, spend=spend,
+        if (verdict := _cold_verdict(app, rt, state, applied, repaired, eid=eid, spend=spend,
                                      receipt_terms=receipt_terms)) is not None:
             return verdict
         if not _has_login_shape(app) and rt.last_canary is None:
@@ -885,14 +887,14 @@ def _block_answer(app: AppCtx, shape: str, rt: ShapeRuntime, block: ProvisionRes
         notice = (f"{notice or ''} (the login shape is the login node itself, with no block to size; ignored "
                   f"{', '.join(applied.ignored_size)})").strip()
     # the block's scheduler job: the one its check answered from, once it is up (while it provisions: _finish_answer)
-    st = EndpointStatus(status=status, block_state=block, endpoint_id=eid, session_spend=spend,
+    st = EndpointStatus(status=status, block_state=state, endpoint_id=eid, session_spend=spend,
                         partition=applied.partition, account=applied.account,
                         block_job_id=rt.block.job if status == "up" and billable else None, block=receipt_terms,
                         notice=notice)
     return _Pending(st, elapsed, billable)
 
 
-def _cold_verdict(app: AppCtx, rt: ShapeRuntime, block: BlockState, applied: _Applied, repaired: str, *,
+def _cold_verdict(app: AppCtx, rt: ShapeRuntime, state: BlockState, applied: _Applied, repaired: str, *,
                   eid: str | None, spend: float | None, receipt_terms: BlockTerms | None) -> EndpointStatus | None:
     """A still-cold block's verdict that ends the polling, or None: the conflict streak at its limit, a stored login
     Globus refuses to refresh, no account for this identity, or a submission the scheduler REJECTED — each said as its
@@ -905,16 +907,16 @@ def _cold_verdict(app: AppCtx, rt: ShapeRuntime, block: BlockState, applied: _Ap
                "another session with the SAME Globus identity is starting or holding a user endpoint here "
                "(a concurrent hpc-bridge run?), or the facility's manager is wedged. Stop retrying: end the "
                "other session or wait a few minutes, then call ensure_endpoint_up again. Nothing was started.")
-        return _down_status(eid, applied, applied.said(app, rt, repaired + why), spend=spend)
+        return _down_status(eid, applied, _answer_notice(app, rt, applied, repaired + why), spend=spend)
     if rt.last_canary is not None and rt.last_canary.login_expired:
         # Globus Auth refused to refresh the stored login: nothing can be sent until the user logs in again.
         # Not "allocating nodes…", not a config fault (live 2026-10-14). The block's state is not known, so it
         # stays `provisioning`, never a `down` that could hide a block still billing.
         rt.provisioning_since = None  # the cold-start clock restarts once work can be sent again
         return EndpointStatus(
-            status="provisioning", block_state=block, endpoint_id=eid, session_spend=spend,
+            status="provisioning", block_state=state, endpoint_id=eid, session_spend=spend,
             partition=applied.partition, account=applied.account, block=receipt_terms,  # what it confirmed
-            notice=applied.said(app, rt, repaired + _login_expired_notice(rt.last_canary.error)),
+            notice=_answer_notice(app, rt, applied, repaired + _login_expired_notice(rt.last_canary.error)),
         )
     if rt.last_canary is not None and _no_account_failure(rt.last_canary.error):
         # The manager refused to start a user endpoint for THIS identity: no local account. Not
@@ -923,7 +925,7 @@ def _cold_verdict(app: AppCtx, rt: ShapeRuntime, block: BlockState, applied: _Ap
 
         identity = globus_identity_label(fetch=False)  # never a network call under app.lock
         rt.provisioning_since = None
-        return _down_status(eid, applied, applied.said(app, rt, repaired + _no_account_notice(
+        return _down_status(eid, applied, _answer_notice(app, rt, applied, repaired + _no_account_notice(
             app, rt.last_canary.error, identity)), spend=spend)
     if rt.last_canary is not None and _submit_rejected(rt.last_canary.error):
         # The scheduler refused the submission (bad account/partition/QOS, missing resource request): a
@@ -932,7 +934,8 @@ def _cold_verdict(app: AppCtx, rt: ShapeRuntime, block: BlockState, applied: _Ap
         # With one block, _provision has voided the spend confirmation (warmth._void_rejected): the next
         # call without confirm_spend asks again, and a stop expects no pilot from it.
         rt.provisioning_since = None
-        return _down_status(eid, applied, applied.said(app, rt, repaired + _rejected_notice(app, rt, rt.last_canary)),
+        return _down_status(eid, applied,
+                            _answer_notice(app, rt, applied, repaired + _rejected_notice(app, rt, rt.last_canary)),
                             spend=spend)
     return None
 
@@ -957,7 +960,7 @@ async def _finish_answer(app: AppCtx, shape: str, rt: ShapeRuntime, applied: _Ap
             notice = f"{notice} {found}"
         if probe is not None and probe.category != "unknown":
             st.block_job_id = probe.subject
-    st.notice = applied.said(app, rt, notice)
+    st.notice = _answer_notice(app, rt, applied, notice)
     st.preauth_command = _env_repair_preauth(app) if st.status == "provisioning" else None
     return st
 
