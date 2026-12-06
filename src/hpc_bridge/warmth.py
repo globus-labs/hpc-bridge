@@ -20,7 +20,6 @@ import asyncio
 import dataclasses
 import inspect
 import queue
-import re
 import secrets
 import sys
 import threading
@@ -1709,12 +1708,6 @@ def _fresh_block(app: AppCtx, shape: str, rt: ShapeRuntime) -> None:
     rt.user_endpoint_config["hpcb_block"] = secrets.randbelow(_BLOCK_MAX - 1) + 1
     rt.runner_stale = True
 
-# Partition names come from the discovery gate (agent/user-supplied), then flow into a Jinja
-# template rendered on the login node — so validate the token at the boundary (no shell/YAML
-# metacharacters). Scheduler partition/queue names are short identifiers; this allowlist covers
-# real ones (letters, digits, '_', '-', '.', ':') without admitting an injection vector.
-_VALID_PARTITION = re.compile(r"^[A-Za-z0-9_.:-]{1,64}$")
-_VALID_ACCOUNT = re.compile(r"^[A-Za-z0-9_.:-]{1,64}$")
 
 def _batch_rows_refusal(app: AppCtx, shape: str, what: str) -> str | None:
     """A block switch (`what`: the change, said) refused while batch rows are in flight on the compute block, naming

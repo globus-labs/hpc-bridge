@@ -16,6 +16,10 @@ installed plugin only when that version changes); git tags mark releases.
   the fix: set one of them, or unset it for no ceiling, then restart the server. Unset or empty still means no
   ceiling. What the ceiling never governed is unaffected: a job admitted into an envelope already open, an envelope
   rebound at its own cap, `ensure_endpoint_up`'s spend question, `run_shell` and `run_batch` on the session's block.
+- **`ensure_endpoint_up` checks a partition and an account by the one name rule** (`models.NAME`, whole), as
+  `submit_job` does. Its own two copies of the pattern (`warmth._VALID_PARTITION`, `_VALID_ACCOUNT`) were applied with
+  `match`, where `$` also matches before a final newline, so `partition="main\n"` reached the endpoint's template. It is
+  now refused as any other malformed name is; the words are unchanged.
 - **Jobs and campaigns: the envelope merge** (the 2026-12 code review's slice 6, "Cut / merge"; vault `Modules/jobs.md`,
   `pool.md`, `handoff.md`, `resources.md`, `Concepts/Cost control.md`).
   - A transient unread no longer turns a campaign's yes into the same spend question again (E1). When what else the
