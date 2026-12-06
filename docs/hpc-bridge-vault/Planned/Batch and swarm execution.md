@@ -771,7 +771,7 @@ The review's findings, each test-first (`tests/test_campaign_phase3b_r1.py`, 18 
   job is recorded (status and the drain name it). An end that cannot be read (PBS with no readable stime, Slurm with
   neither SLURM_JOB_END_TIME nor squeue) starts the row, and status says so: never a bounce forever.
 - **The idle release is read in both forms**: an inline `job_status_kwargs: {max_idletime: N}` (`handoff.readings`, so
-  the handoff too); the engine's 120 s only where the key is truly absent. An inline 30 s had been read as 120 s and the
+  the handoff too; since the 2026-12 review the template is rendered and read as YAML, [[handoff]] step 2); the engine's 120 s only where the key is truly absent. An inline 30 s had been read as 120 s and the
   bound understated on a minimum-charge queue.
 - **The qdel advice** carries handoff's caveat (only once nothing is queued or running: a cancel while work is queued
   gets a replacement block), says a block still pending cannot be named, and uses the campaign's own scheduler.
@@ -794,7 +794,8 @@ Test-first (`tests/test_campaign_phase3b_r2.py`, 5 cases red on `fd2a5ea`):
   near its end, and then until the first of those ends or idle-releases. A hold for one near-end block had starved a
   healthy block of a multi-block pool, which idled out. Dropping the hold was the other option: simpler code, but a
   one-block pool would then send a no-op task every pass until its block's walltime (up to `task_walltime_s` + 45 s).
-- `handoff.readings` ignores YAML comments in an inline mapping (`# e.g. {max_blocks: 10}` had read as 10).
+- `handoff.readings` ignores YAML comments in an inline mapping (`# e.g. {max_blocks: 10}` had read as 10). (The
+  jinja2 render that replaced it in the 2026-12 review reads YAML as the endpoint does.)
 - The facility stop's answer is composed: the campaigns' part, then "The session's own block: " and the stop's own
   words, unaltered (it had patched them with str.replace).
 - A closed facility campaign's cancel reads in sentences ("Its reservation ended at its deadline. … this answer stays

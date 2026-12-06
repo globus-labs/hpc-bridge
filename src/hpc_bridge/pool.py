@@ -903,6 +903,11 @@ def fit_facility_pool(app: AppCtx, spec: PoolSpec, *, pool_token: int | None,
     text = getattr(fac, "template_text", None)
     if not isinstance(text, str) or not text.strip():
         raise PoolRefusal(_MEP_UNREAD, reason="mep")
+    try:
+        handoff.names(text)
+    except handoff.TemplateUnread as e:
+        raise PoolRefusal(f"this facility endpoint's template cannot be read — {e} — so what a pool there would render "
+                          "is not known; use run_batch on the session's block", reason="mep") from None
     raw_schema = getattr(fac, "schema", None)
     schema: dict[str, Any] = raw_schema if isinstance(raw_schema, dict) else {}
     raw_props = schema.get("properties")
@@ -944,7 +949,7 @@ def fit_facility_pool(app: AppCtx, spec: PoolSpec, *, pool_token: int | None,
                                                "max_idletime out")
         rt["max_idletime"] = round(max(float(spec.max_idletime), float(min_charge_h or 0.0) * 3600))
     elif min_charge_h and renders("max_idletime"):   # never below the queue's minimum charge (§7)
-        held = handoff.effective(text, "max_idletime", {}, None, pick="one")
+        held = handoff.unsent_value(text, "max_idletime")
         if not isinstance(held, int | float) or held < min_charge_h * 3600:
             rt["max_idletime"] = math.ceil(min_charge_h * 3600)
     if spec.gpus:   # a pinned pool: one worker per GPU, each its own device (parsl's available_accelerators; A9)
@@ -980,39 +985,7 @@ def fit_facility_pool(app: AppCtx, spec: PoolSpec, *, pool_token: int | None,
         if k in ("compute", "interface") or (k != "hpcb_pool" and not handoff.renders(text, k)):
             wire.pop(k)   # (compute, interface: hpc-bridge's own markers, never a facility template's keys)
 
-    def fixed(key: str, got: Any, want: Any, fix: str) -> PoolRefusal:
-        return PoolRefusal(f"this facility's template fixes {key} at {got!r} (it does not render the pool's own), and "
-                           f"the pool needs {want!r} — {fix}", reason="not_rendered")
-
-    def unread(key: str) -> PoolRefusal:
-        return PoolRefusal(f"this facility's template computes {key}, which cannot be read, so the pool cannot be "
-                           "bounded — campaigns cannot run here; use run_batch on the session's block",
-                           reason="unbounded")
-
-    for key, want, dflt, fix in (
-            ("max_blocks", spec.max_blocks, 1, "ask for that many blocks at most"),
-            ("min_blocks", 0, 0, "a campaign holds no block, so campaigns cannot run here"),
-            ("init_blocks", 0, 1, "a campaign starts no block before a row, so campaigns cannot run here"),
-            ("nodes_per_block", 1, 1, "a campaign's pool runs one-node blocks, so campaigns cannot run here")):
-        got = handoff.effective(text, key, wire, dflt)
-        if not isinstance(got, int) or isinstance(got, bool):
-            raise unread(key)
-        if got != want:
-            raise fixed(key, got, want, fix)
-    wall = handoff.effective(text, "walltime", wire, "00:20:00" if sched == "pbs" else "00:10:00", pick="one")
-    if not isinstance(wall, str) or not _parse_hhmmss(wall):
-        raise unread("walltime")
-    if float(_parse_hhmmss(wall)) != spec.walltime_s:
-        raise fixed("walltime", wall, spec.walltime, f"ask for walltime {wall!r}")
-    idle = handoff.effective(text, "max_idletime", wire, None, pick="one")
-    if idle is None:
-        idle_s, said = ENGINE_IDLE_S, f"{ENGINE_IDLE_S:g} s — the engine's default; the template doesn't set it"
-    elif isinstance(idle, int | float) and not isinstance(idle, bool) and idle > 0:
-        idle_s = float(idle)
-        said = f"{idle_s:g} s" + ("" if wk("max_idletime") in wire else " (the template's)")
-    else:
-        raise unread("max_idletime")
-    for k, v in wire.items():
+    for k, v in wire.items():   # the schema first: the endpoint checks a config against it before it renders
         if isinstance(props.get(k), dict) and (why := handoff._schema_problem(k, v, props[k])) is not None:
             raise PoolRefusal(f"`{k}`={v!r}: {why}", reason="schema")
     missing_keys = [k for k in (schema.get("required") or []) if isinstance(k, str) and k not in wire]
@@ -1022,10 +995,53 @@ def fit_facility_pool(app: AppCtx, spec: PoolSpec, *, pool_token: int | None,
                           reason="needs_account")
     if missing_keys:
         raise PoolRefusal(f"the facility's schema requires {missing_keys}", reason="schema")
-    workers = handoff.effective(text, "max_workers_per_node", wire, None, pick="one")
-    got_exit = handoff.uep_exit_of(text, wire)
-    return _Fitted(runtime=rt, wire=wire, idle_s=idle_s, idle_said=said,
-                   drain_s=int(rt["drain_period"]) if wk("drain_period") in wire else 0,
+    try:
+        cfg = handoff.render(text, wire)
+    except handoff.TemplateUnread as e:
+        raise PoolRefusal(f"this facility's template does not render for the pool's config ({e}), so its blocks, "
+                          "walltime and idle release are not known — campaigns cannot run here; use run_batch on the "
+                          "session's block", reason="unbounded") from None
+
+    def fixed(key: str, got: Any, want: Any, fix: str) -> PoolRefusal:
+        return PoolRefusal(f"this facility's template gives {key} as {got!r}, not the pool's own, and the pool needs "
+                           f"{want!r} — {fix}", reason="not_rendered")
+
+    def unread(key: str) -> PoolRefusal:
+        return PoolRefusal(f"this facility's template gives no {key} the pool can read, so the pool cannot be bounded "
+                           "— campaigns cannot run here; use run_batch on the session's block", reason="unbounded")
+
+    for key, want, dflt, fix in (
+            ("max_blocks", spec.max_blocks, 1, "ask for that many blocks at most"),
+            ("min_blocks", 0, 0, "a campaign holds no block, so campaigns cannot run here"),
+            ("init_blocks", 0, 1, "a campaign starts no block before a row, so campaigns cannot run here"),
+            ("nodes_per_block", 1, 1, "a campaign's pool runs one-node blocks, so campaigns cannot run here")):
+        got = handoff.read(cfg, key, dflt)
+        if not isinstance(got, int) or isinstance(got, bool):
+            raise unread(key)
+        if got != want:
+            raise fixed(key, got, want, fix)
+    wall = handoff.walltime_of(cfg, sched, "00:20:00" if sched == "pbs" else "00:10:00")
+    if not isinstance(wall, str) or not _parse_hhmmss(wall):
+        raise unread("walltime")
+    if float(_parse_hhmmss(wall)) != spec.walltime_s:
+        raise fixed("walltime", wall, spec.walltime, f"ask for walltime {wall!r}")
+    idle = handoff.read(cfg, "max_idletime", None)
+    if idle is None:
+        idle_s, said = ENGINE_IDLE_S, f"{ENGINE_IDLE_S:g} s — the engine's default; the template doesn't set it"
+    elif isinstance(idle, int | float) and not isinstance(idle, bool) and idle > 0:
+        idle_s = float(idle)
+        said = f"{idle_s:g} s" + ("" if wk("max_idletime") in wire else " (the template's)")
+    else:
+        raise unread("max_idletime")
+    # the drain_period that renders (the pool's own where the template takes it): a shorter one cycles blocks faster
+    drain = handoff.read(cfg, "drain_period", None)
+    if drain is not None and (isinstance(drain, bool) or not isinstance(drain, int | float) or drain < 0):
+        raise unread("drain_period")
+    if wk("drain_period") in wire and int(drain or 0) != rt["drain_period"]:
+        raise fixed("drain_period", drain, rt["drain_period"], "campaigns cannot run here")
+    workers = handoff.read(cfg, "max_workers_per_node", None)
+    got_exit = handoff.uep_exit(cfg)
+    return _Fitted(runtime=rt, wire=wire, idle_s=idle_s, idle_said=said, drain_s=int(drain or 0),
                    workers=workers if isinstance(workers, int) and not isinstance(workers, bool) else None,
                    uep_exit_s=got_exit[2] if got_exit else None, scheduler=sched)
 

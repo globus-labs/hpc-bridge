@@ -86,6 +86,18 @@ installed plugin only when that version changes); git tags mark releases.
   user says are not theirs to count, sent with their yes (`confirm_spend=True`) and kept on the envelope, as
   `submit_job`'s. A malformed list, or one sent with `campaign_id` (a resume counts nothing new), is refused by name.
   The tool docstrings and the answers' reason lists name `envelope_unit`.
+- **A facility's template is rendered, not read with regexes** (the 2026-12 code review; vault `Modules/handoff.md`
+  step 2, `pool.md`). `export_handoff` and a facility campaign render the template with jinja2 as its endpoint does
+  (a sandbox, StrictUndefined, strings JSON-quoted, the `shell_escape` filter, then `yaml.safe_load`) and read each
+  figure where parsl reads it. That replaces about 250 lines of regex. Every branch now resolves as the endpoint
+  resolves it for this config (the regex kept both branches it could not judge and took the larger). A value the
+  template computes from the config is read and counted (a computed `min_blocks` or idle exit had been unread, and
+  a computed pool bound `unbounded`). A template that does not render for the config is refused `template_unknown`
+  (campaigns: `unbounded`), naming Jinja's own error. So is one that decides on what only its endpoint knows
+  (`user_runtime`, `_GC.env`) or includes another file. A facility campaign counts the `drain_period` its template
+  renders (it had counted the one it sent). `tests/test_template_render.py` pins every figure that moved.
+- **`jinja2` is a core dependency** (`>=3.1.6,<3.2`, the range globus-compute-endpoint 4.18 renders with; it was a
+  dev extra).
 
 ## 0.1.29 — 2026-12-05 — starting reach work is opt-in (`HPC_BRIDGE_REACH=1`; 14 tools by default); swarms bound to their facility at sign-in, one meter and a durable "started" message (live on Aurora)
 

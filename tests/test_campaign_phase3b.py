@@ -10,11 +10,11 @@ The surface these tests are written against (the stage-A checkpoint fixes it):
 - `open_campaign` on a facility endpoint (no login shape) is no longer refused `mep` as such. The pool's config is the
   facility's compute defaults plus the pool's keys, mapped to the wire (`dispatch_uec`: key_map, the schema filter),
   and it passes THE MEP GATE or is refused by name, nothing recorded or sent:
-  - KNOWN (rendered from the config, or fixed in the template — a literal, or a `default(…)` never overridden — and
-    read by `handoff.effective`): max_blocks = the pool's, min_blocks 0, init_blocks 0, walltime = the pool's,
-    nodes_per_block 1, the idle release (max_idletime). A key the template fixes at another value → `not_rendered`
-    (naming it and the fixed value); one it computes → `unbounded`. The schema's bounds → `schema`. The template not
-    read → `mep` (3a's reason, kept).
+  - KNOWN (read from the template rendered for the pool's config, as its endpoint renders it — `handoff.render`, since
+    the 2026-12 review): max_blocks = the pool's, min_blocks 0, init_blocks 0, walltime = the pool's,
+    nodes_per_block 1, the idle release (max_idletime). A key the template renders at another value → `not_rendered`
+    (naming it and the value); one built from what only the endpoint knows → `unbounded`. The schema's bounds →
+    `schema`. The template not read → `mep` (3a's reason, kept).
   - RENDERED: `drain_period` (always: a pool's manager must drain before its block's walltime, the rule 3a's
     `takes_pools` keeps on SSH — a departure from §7's gate list, see the checkpoint); `max_blocks` for scale-out
     (> 1); `available_accelerators` AND `max_workers_per_node` for pinning (a pool's `gpus` on a facility endpoint is
@@ -304,11 +304,17 @@ async def test_a_bound_the_template_fixes_otherwise_is_refused_by_name(tmp_path,
     assert _ledger_ids(app) == [] and _sent(app) == 0
 
 
-async def test_a_bound_the_template_computes_is_unbounded(tmp_path, monkeypatch):
-    """Red on main (refused `mep`). A max_blocks the template computes cannot be read: refused `unbounded`."""
+async def test_a_bound_the_template_computes_is_read_as_it_renders(tmp_path, monkeypatch):
+    """A max_blocks the template computes from the pool's own renders twice it: refused by name, the rendered value
+    said (the regex reader could not read it and refused `unbounded`). One built from what only the facility's
+    endpoint knows cannot be read: refused `unbounded`."""
     line = "    max_blocks: {{ max_blocks | default(1) }}\n"
     app = await _polaris(tmp_path, monkeypatch,
                          template=REAL_TEMPLATE.replace(line, "    max_blocks: {{ max_blocks | default(1) * 2 }}\n"))
+    out = await _open(app, confirm_spend=True)
+    assert out.phase == "refused" and out.reason == "not_rendered" and "max_blocks as 4" in (out.notice or ""), out
+    app = await _polaris(tmp_path / "b", monkeypatch,
+                         template=REAL_TEMPLATE.replace(line, "    max_blocks: {{ _GC.env.BLOCKS }}\n"))
     out = await _open(app, confirm_spend=True)
     assert out.phase == "refused" and out.reason == "unbounded" and "max_blocks" in (out.notice or ""), out
 

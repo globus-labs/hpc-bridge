@@ -34,8 +34,9 @@ left until phase 3 merged.
    `status`, `cancel` and the stop's answers stay, so any session can end what bills (vault `Modules/reach.md`).
 2. `psutil` is a core dependency. **Done** in #269 (liveness and the state dir's filesystem; process start stays
    `/proc` ticks and `ps -o lstart`, since psutil's `create_time` moves with the wall clock).
-3. `jinja2` becomes a core dependency for the facility template render, in place of about 250 lines of regex. **Not
-   built yet** (still a dev extra).
+3. `jinja2` becomes a core dependency for the facility template render, in place of about 250 lines of regex. **Built**
+   on `refactor/jinja-template` (`handoff.render`: the template rendered as its endpoint renders it, then read as
+   YAML; vault `Modules/handoff.md` step 2).
 4. The batch template's bash grammar is replaced by a lint and honest docs (the template is the agent's own code).
    **Done** in #271.
 5. A public row-engine module for batch and pool, after the five fix PRs.

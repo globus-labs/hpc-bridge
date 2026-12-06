@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import functools
 import hashlib
 import json
 import math
@@ -41,8 +42,12 @@ import time
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, NoReturn
 
+import jinja2
+import yaml
+from jinja2 import meta, nodes
+from jinja2.sandbox import SandboxedEnvironment
 from pydantic import BaseModel, ConfigDict, Field
 
 from . import envs, resources, runner
@@ -286,225 +291,203 @@ class HandoffResult(BaseModel):
 
 
 # ---- reading the facility's template ---------------------------------------------------------------------------------
+#
+# The facility's endpoint renders its user endpoint template with Jinja for each config it is sent, then reads the YAML
+# (globus-compute-endpoint 4.18, endpoint/config/utils.py: `render_config_user_template`, `load_config_yaml`).
+# hpc-bridge renders it the same way to read the figures the terms stand on. The template is the facility's, so it is
+# untrusted: a sandboxed environment with no loader (an include, extends or import is refused, never read from disk).
 
-_COMMENT = re.compile(r"\{#.*?#\}", re.S)
-_UNSET = object()
+_UNSET = object()   # a figure built from what only the facility's endpoint knows: unread
+_ONLY_THERE = "only-the-endpoint-knows-"   # how such a value renders here, so `read` can tell it
+# what globus-compute-endpoint passes the template itself (its RESERVED_USER_CONFIG_TEMPLATE_VARIABLES)
+_ENDPOINT_NAMES = ("user_runtime", "parent_config", "mapped_identity", "_GC")
 
 
-def _strip(text: str) -> str:
-    return _COMMENT.sub("", text or "")
+class TemplateUnread(ValueError):
+    """Why the facility's template cannot be read for a config: the words a refusal quotes."""
+
+
+class _OnlyTheEndpointKnows:
+    """A name the endpoint fills in itself when it renders: `user_runtime` (the CLIENT's Python and SDK versions — a
+    consumer's are not hpc-bridge's), `parent_config`, `mapped_identity`, and `_GC` (all of them and the endpoint's
+    environment). Unknown here: a value built from it renders as a marker, which `read` calls unread; anything that
+    decides on it — a test, a comparison, a number, a loop, a call — fails the render, so no branch or count is
+    guessed."""
+
+    __slots__ = ("_name",)
+
+    def __init__(self, name: str) -> None:
+        self._name = name
+
+    def __str__(self) -> str:
+        return _ONLY_THERE + self._name
+
+    def __getattr__(self, attr: str) -> _OnlyTheEndpointKnows:
+        if attr.startswith("_"):
+            raise AttributeError(attr)
+        return self
+
+    def __getitem__(self, _key: object) -> _OnlyTheEndpointKnows:
+        return self
+
+    def _decides(self, *_args: object, **_kwargs: object) -> NoReturn:
+        raise jinja2.UndefinedError(f"it decides on `{self._name}`, which only the facility's endpoint knows when it "
+                                    "renders")
+
+    __bool__ = __eq__ = __ne__ = __lt__ = __le__ = __gt__ = __ge__ = _decides
+    __contains__ = __iter__ = __len__ = __int__ = __float__ = __call__ = _decides
+
+
+def _quoted(value: Any) -> Any:
+    """A config value as the endpoint hands it to the template (its `_sanitize_user_json`): every string JSON-quoted,
+    so YAML reads it back as that string whatever it holds; numbers and booleans as they are; None as `null`."""
+    if isinstance(value, dict):
+        return {k: _quoted(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_quoted(v) for v in value]
+    if isinstance(value, str):
+        return json.dumps(value)
+    if value is None:
+        return "null"
+    if isinstance(value, int | float):
+        return value
+    raise TemplateUnread(f"the config holds a {type(value).__name__}, which is not JSON data")
+
+
+def _shell_escape(value: Any) -> Any:
+    """The endpoint's own `shell_escape` filter: a JSON-quoted string, shell-quoted inside its quotes."""
+    if not isinstance(value, str):
+        return value
+    loaded = json.loads(value)
+    return json.dumps(shlex.quote(loaded)) if isinstance(loaded, str) else value
+
+
+def _environment(undefined: type[jinja2.Undefined]) -> SandboxedEnvironment:
+    env = SandboxedEnvironment(undefined=undefined)
+    env.filters["shell_escape"] = _shell_escape
+    return env
+
+
+_STRICT = _environment(jinja2.StrictUndefined)        # the endpoint's own: a name it needs and is not sent fails
+_LENIENT = _environment(jinja2.ChainableUndefined)    # a name not sent renders as nothing
+
+
+@functools.lru_cache(maxsize=32)
+def names(text: str) -> frozenset[str]:
+    """Every name the template looks up from its config (`jinja2.meta.find_undeclared_variables`). Raises
+    TemplateUnread where it does not parse (its endpoint could not render it either) or pulls in another file."""
+    try:
+        ast = _STRICT.parse(text)
+        found = frozenset(meta.find_undeclared_variables(ast))
+    except jinja2.TemplateSyntaxError as e:
+        raise TemplateUnread(f"it does not parse as Jinja (line {e.lineno}: {e.message})") from None
+    if next(ast.find_all((nodes.Extends, nodes.Include, nodes.Import, nodes.FromImport)), None) is not None:
+        raise TemplateUnread("it includes, extends or imports another template file, which only the facility's "
+                             "endpoint can read")
+    return found
 
 
 def renders(text: str, key: str) -> bool:
-    """Whether the template uses the config's `key` at all — inside a `{{ … }}` or a `{% … %}` (an `{% if mem_per_node
-    is defined %}`, `{{ 'true' if exclusive else 'false' }}`): a key it never reads would be dropped on the way, and the
-    record would not be the config that ran."""
-    pat = r"\{[{%][^}]*?(?<![\w.])" + re.escape(key) + r"(?![\w])"
-    return re.search(pat, _strip(text)) is not None
+    """Whether the template uses the config's `key` at all: a key it never looks up would be dropped on the way, and
+    the record would not be the config that ran. Raises TemplateUnread."""
+    return key in names(text)
 
 
-def _literal(s: str) -> Any:
-    s = s.strip()
-    s = re.sub(r"\s*\|\s*tojson\s*$", "", s)
-    if len(s) >= 2 and s[0] == s[-1] and s[0] in "\"'":
-        return s[1:-1]
-    low = s.lower()
-    if low in ("true", "false"):
-        return low == "true"
-    if low in ("none", "null", "~"):
-        return None
+def render(text: str, wire: dict[str, Any], *, strict: bool = True) -> dict[str, Any]:
+    """The user endpoint config the facility's endpoint renders from its template for `wire`, rendered as it renders
+    it: every string JSON-quoted first, its own names (`_OnlyTheEndpointKnows`) and `shell_escape` filter, then the
+    YAML read with `yaml.safe_load`. `strict`, the endpoint's StrictUndefined: a name the template needs and the config
+    does not send fails, as it fails there. `strict=False`: such a name renders as nothing — what the template gives a
+    config that does not send it, for a choice or a notice's words, never a figure. Raises TemplateUnread."""
+    names(text)
+    if taken := sorted(set(wire) & set(_ENDPOINT_NAMES)):
+        raise TemplateUnread(f"`{taken[0]}` is a name globus-compute-endpoint keeps for itself; no config sends it")
+    context = {**_quoted(wire), **{n: _OnlyTheEndpointKnows(n) for n in _ENDPOINT_NAMES}}
     try:
-        return int(s)
-    except ValueError:
-        pass
-    try:
-        f = float(s)
-        return int(f) if f.is_integer() else f
-    except ValueError:
-        return _UNSET
+        cfg = yaml.safe_load((_STRICT if strict else _LENIENT).from_string(text).render(context))
+    except TemplateUnread:
+        raise
+    except jinja2.TemplateError as e:   # an undefined name, an unsafe access: what the endpoint itself would raise
+        raise TemplateUnread(f"{e.message} — its endpoint renders it the same way") from None
+    except yaml.YAMLError as e:
+        raise TemplateUnread(f"it does not render as YAML ({' '.join(str(e).split())[:200]})") from None
+    except Exception as e:  # noqa: BLE001 - anything else a facility's template raises (1/0): unread, never guessed
+        raise TemplateUnread(f"{type(e).__name__}: {e}") from None
+    if cfg is None:
+        return {}
+    if not isinstance(cfg, dict):
+        raise TemplateUnread("it does not render as a YAML mapping")
+    return cfg
 
 
-def _code(line: str) -> str:
-    """A template line without its YAML comment (`# …`, at the line's start or after a space; fix round 2 of batch
-    phase 3b: `# e.g. {max_blocks: 10}` had been read as a value)."""
-    if line.lstrip().startswith("#"):
-        return ""
-    return re.split(r"\s#", line, maxsplit=1)[0]
+# Where the endpoint and parsl read each figure the terms stand on: the user endpoint's own keys at the top level (an
+# indented `heartbeat_period` under `engine:` is the executor's), the engine's (parsl's HighThroughputExecutor), its
+# job_status_kwargs (parsl's JobStatusPoller); every other key is the provider's.
+_WHERE: dict[str, tuple[str, ...]] = {
+    "idle_heartbeats_soft": (), "heartbeat_period": (),
+    "max_workers_per_node": ("engine",), "drain_period": ("engine",), "available_accelerators": ("engine",),
+    "max_idletime": ("engine", "job_status_kwargs"),
+}
 
 
-def readings(text: str, yaml_key: str) -> list[tuple[str, Any, Any]]:
-    """Every value the template gives its YAML key `yaml_key`: ("lit", value, None) for a literal, ("var", <config
-    key>, <its default or _UNSET>) for `{{ key }}`, `{{ key | default(<one literal>) }}` or `{{ key | default() }}`
-    (Jinja's empty default renders nothing: YAML null, so None) (then `| int` / `| tojson` at most), ("expr", None,
-    None) for anything else — `default(1, true)` (Jinja's boolean default renders a falsy
-    value as the default), `d(…)`, an operator, a call — and for the key on a line of `{% … %}` statements (review
-    round 2: those had read the config's value and understated what Jinja renders)."""
-    out: list[tuple[str, Any, Any]] = []
-    key = re.escape(yaml_key)
-    for line in _strip(text).splitlines():
-        m = re.match(rf"^\s*{key}:[ \t]*(.*?)[ \t]*$", line)
-        if m is None:
-            if "{%" in line and re.search(rf"(?<![\w.]){key}\s*:", line):
-                out.append(("expr", None, None))
-            elif re.search(rf"[{{,]\s*{key}\s*:", _code(line)):
-                # an entry of an inline mapping — `job_status_kwargs: {max_idletime: 30, strategy_period: 5}` (fix
-                # round 1 of batch phase 3b: it had been read as absent): the value up to the entry's end, read as a
-                # line's would be; anything else in that place is not read
-                im = re.search(rf"[{{,]\s*{key}\s*:\s*(\{{\{{.*?\}}\}}|\"[^\"]*\"|'[^']*'|[^,{{}}\s]+)\s*[,}}]",
-                               _code(line))
-                if im is None:
-                    out.append(("expr", None, None))
-                    continue
-                v = im.group(1)
-                if v.startswith("{{"):
-                    vm = _VALUE.fullmatch(v)
-                    out.append(("expr", None, None) if vm is None else ("var", vm.group(1), _var_default(vm)))
-                else:
-                    out.append(("lit", _literal(v), None))
-            continue
-        v = m.group(1)
-        if "{{" in v or "{%" in v:
-            vm = _VALUE.fullmatch(v)
-            if vm is None:
-                out.append(("expr", None, None))
-                continue
-            out.append(("var", vm.group(1), _var_default(vm)))
-        else:
-            if v[:1] not in ('"', "'"):
-                v = v.split(" #", 1)[0]
-            out.append(("lit", _literal(v), None))
-    return out
-
-
-_STMT = re.compile(r"^\s*\{%-?\s*(if|elif|else|endif)\b\s*(.*?)\s*-?%\}\s*$")
-# `x | default(<one literal>)` and nothing more (review round 1: `(.*?)\)$` had swallowed `default(x, true)` — Jinja's
-# boolean default, which turns a falsy value into the default — and `default(a) or (…)` up to the line's last `)`)
-_LIT = r"""(?:"[^"\\]*"|'[^'\\]*'|-?\d+(?:\.\d+)?|[Tt]rue|[Ff]alse|[Nn]one|null)"""
-_COND_DEFAULT = re.compile(rf"^([A-Za-z_]\w*)\s*\|\s*default\(\s*({_LIT})\s*\)$")
-# a value line read exactly (`readings`): `{{ x }}`, `{{ x | default(<one literal>) }}` or `{{ x | default() }}` (ALCF's
-# Polaris template: `drain_period: {{ drain_period | default() }}`), then `| int` / `| float` / `| tojson` (hpc-bridge's
-# own template renders `max_idletime | default(…) | float` since batch phase 3a)
-_VALUE = re.compile(rf"\{{\{{-?\s*([A-Za-z_]\w*)\s*(\|\s*default\(\s*({_LIT}(?:\s*\|\s*tojson)?)?\s*\))?"
-                    rf"\s*(?:\|\s*(?:int|float|tojson)\s*)*-?\}}\}}")
-_COND_DEFINED = re.compile(r"^([A-Za-z_]\w*)\s+is\s+defined(?:\s+and\s+([A-Za-z_]\w*)(\s+is\s+not\s+none)?)?$")
-
-
-def _var_default(vm: re.Match[str]) -> Any:
-    """A `_VALUE` match's default: its literal; None for `default()` (Jinja renders an empty string: YAML null);
-    _UNSET with no default (a key the template requires)."""
-    if vm.group(3):
-        return _literal(vm.group(3))
-    return None if vm.group(2) else _UNSET
-
-
-def _cond(expr: str, wire: dict[str, Any], closed: bool) -> bool | None:
-    """An `{% if %}` condition's value for this config, or None where it cannot be told: only `x | default(<one
-    literal>)`, `x is defined`, `x is defined and x` and `x is defined and x is not none` are read — anything else
-    (another default argument, an operator after it, a call) is unknown, both branches stay, and the terms take the
-    most of their readings: never less than the template renders. A string is never judged by its
-    truth (the endpoint's manager JSON-quotes every string value, so '' arrives truthy). `closed`: the template is
-    hpc-bridge's own, rendered with the config alone, so a name the config does not carry is undefined."""
-    m = _COND_DEFAULT.match(expr)
-    if m:
-        lit = _literal(m.group(2))
-        v = wire.get(m.group(1), lit if closed else _UNSET)
-    elif (m := _COND_DEFINED.match(expr)) is not None and m.group(2) in (None, m.group(1)):
-        name = m.group(1)
-        if name not in wire:
-            return False if closed else None
-        if m.group(2) is None:
-            return True
-        if m.group(3):
-            return wire[name] is not None
-        v = wire[name]
-    else:
-        return None
-    if v is _UNSET or isinstance(v, str):
-        return None
-    return bool(v)
-
-
-def taken(text: str, wire: dict[str, Any], *, closed: bool = False) -> str:
-    """The template's lines this config can reach: a branch of an `{% if %}` whose condition `_cond` can tell is
-    dropped when it is not taken; every other branch is kept (a reading there still counts). The demo of 2026-11-03:
-    hpc-bridge's own template sets `init_blocks: 1` in its LOGIN branch, and the terms took it over the 0 the compute
-    config sends. Unbalanced statements: the whole text, as it is."""
-    lines = _walk(text, wire, closed)
-    return text if lines is None else "\n".join(line for line, _sure in lines)
-
-
-def _walk(text: str, wire: dict[str, Any], closed: bool) -> list[tuple[str, bool]] | None:
-    """`taken`'s lines, each with whether it surely renders for this config (every enclosing branch known taken), or
-    None when the statements are unbalanced."""
-    out: list[tuple[str, bool]] = []
-    stack: list[dict[str, Any]] = []
-    for line in _strip(text).splitlines():
-        m = _STMT.match(line)
-        if m is None:
-            if all(f["cur"] is not False for f in stack):
-                out.append((line, all(f["cur"] is True for f in stack)))
-            continue
-        kw, expr = m.group(1), m.group(2)
-        if kw == "if":
-            c = _cond(expr, wire, closed)
-            stack.append({"cur": c, "done": c is True, "maybe": c is None})
-            continue
-        if not stack:
-            return None
-        f = stack[-1]
-        if kw == "elif":
-            c = _cond(expr, wire, closed)
-            cur = False if f["done"] else (None if f["maybe"] and c is not False else c)
-            f.update(cur=cur, done=f["done"] or cur is True, maybe=f["maybe"] or cur is None)
-        elif kw == "else":
-            f["cur"] = False if f["done"] else (None if f["maybe"] else True)
-        else:
-            stack.pop()
-    return None if stack else out
-
-
-def endpoint_value(text: str, key: str, wire: dict[str, Any], absent: Any, *, closed: bool = False) -> Any:
-    """What the template gives one of the USER ENDPOINT's own keys (`idle_heartbeats_soft`, `heartbeat_period`) for
-    this config, read strictly (fix round 1 of D6's lift): only at the top level — indented, the key is another
-    object's (`heartbeat_period` under `engine:` is the executor's; the endpoint keeps its own) — and, where its line
-    sits in a branch hpc-bridge cannot judge, `absent` (the engine's default) counts as a reading too, since that branch
-    may not render. Readings that disagree, or one that cannot be read, give _UNSET; no reading at all gives
-    `absent`."""
-    walked = _walk(text, wire, closed)
-    lines = walked if walked is not None else [(line, False) for line in _strip(text).splitlines()]
-    name = re.escape(key)
-    vals: list[Any] = []
-    for line, sure in lines:
-        if re.match(rf"{name}\s*:", line) is None:
-            if "{%" in line and re.search(rf"(?<![\w.]){name}\s*:", line):
-                vals.append(_UNSET)   # the key on a line of statements: not read
-            continue
-        for kind, a, b in readings(line, key):
-            vals.append(a if kind == "lit" else wire.get(a, b) if kind == "var" else _UNSET)
-        if not sure:
-            vals.append(absent)
-    if not vals:
+def read(cfg: dict[str, Any], key: str, absent: Any) -> Any:
+    """`key`'s value in a rendered config (`render`), where the endpoint and parsl read it; `absent` (their default)
+    where it is not set; _UNSET where it is built from what only the facility's endpoint knows."""
+    node: Any = cfg
+    for part in _WHERE.get(key, ("engine", "provider")):
+        node = node.get(part) if isinstance(node, dict) else None
+    if not isinstance(node, dict) or key not in node:
         return absent
-    if any(v is _UNSET for v in vals) or len(set(map(repr, vals))) > 1:
+    value = node[key]
+    return _UNSET if isinstance(value, str) and _ONLY_THERE in value else value
+
+
+def walltime_of(cfg: dict[str, Any], scheduler: str, absent: str) -> Any:
+    """The block walltime parsl's provider gets, as HH:MM:SS. YAML reads an unquoted `1:00:00` as the number 3600 (base
+    60), as the endpoint does: PBS takes a bare number as seconds; parsl's SlurmProvider cannot read one (its blocks
+    never start), so there it is unread (_UNSET)."""
+    v = read(cfg, "walltime", absent)
+    if isinstance(v, bool) or not isinstance(v, int):
+        return v
+    if scheduler != "pbs" or v <= 0:
         return _UNSET
-    return vals[0]
+    return f"{v // 3600:02d}:{v % 3600 // 60:02d}:{v % 60:02d}"
 
 
-def uep_exit_of(text: str | None, wire: dict[str, Any], *, closed: bool = False) -> tuple[int, float, int] | None:
-    """Where the template FIXES its user endpoint's idle exit — a whole top-level `idle_heartbeats_soft` above 0, at a
-    known heartbeat (its own top-level `heartbeat_period`, else the engine's 30 s; never below the engine's 5 s floor)
-    — (soft, heartbeat s, the usual end in s after the last result: two heartbeats more, as S3c saw); else None. It is
-    the USUAL end of an idle user endpoint and its blocks, never a sure one (the idle count can restart)."""
-    if not isinstance(text, str):
+def unsent_value(text: str, key: str) -> Any:
+    """What the template gives `key` for a config that sends nothing (`render(strict=False)`), or None where that
+    cannot be read — for a choice (whether to send a value of hpc-bridge's own) or a refusal's words, never a figure."""
+    try:
+        v = read(render(text, {}, strict=False), key, None)
+    except TemplateUnread:
         return None
-    hb = endpoint_value(text, "idle_heartbeats_soft", wire, 0, closed=closed)
-    period = endpoint_value(text, "heartbeat_period", wire, HEARTBEAT_S, closed=closed)
+    return None if v is _UNSET else v
+
+
+def uep_exit(cfg: dict[str, Any]) -> tuple[int, float, int] | None:
+    """Where a rendered config FIXES its user endpoint's idle exit — a whole top-level `idle_heartbeats_soft` above 0,
+    at a known heartbeat (its own top-level `heartbeat_period`, else the engine's 30 s; never below the engine's 5 s
+    floor) — (soft, heartbeat s, the usual end in s after the last result: two heartbeats more, as S3c saw); else
+    None. It is the USUAL end of an idle user endpoint and its blocks, never a sure one (the idle count can restart)."""
+    hb = read(cfg, "idle_heartbeats_soft", 0)
+    period = read(cfg, "heartbeat_period", HEARTBEAT_S)
     known = (isinstance(hb, int) and not isinstance(hb, bool) and hb > 0 and isinstance(period, int | float)
              and not isinstance(period, bool) and math.isfinite(period) and period > 0)
     if not known:
         return None
     beat = max(float(period), MIN_HEARTBEAT_S)
     return hb, beat, math.ceil((hb + 2) * beat)
+
+
+def uep_exit_of(text: str | None, wire: dict[str, Any]) -> tuple[int, float, int] | None:
+    """`uep_exit` of what the template renders for `wire`, a name it does not send rendering as nothing
+    (`render(strict=False)`): for the notices' words, which read it with no config. None where it cannot be read."""
+    if not isinstance(text, str):
+        return None
+    try:
+        return uep_exit(render(text, wire, strict=False))
+    except TemplateUnread:
+        return None
 
 
 def skipped_end(usual_s: float | None, *, their: bool = False, end: str | None = None) -> str:
@@ -518,32 +501,6 @@ def skipped_end(usual_s: float | None, *, their: bool = False, end: str | None =
         return (f" — or, if that is skipped (as after an external cancel), when {its} user endpoint exits, about "
                 f"{max(1, round(usual_s / 60))} min after the last result, and at the latest {end}")
     return f" — or, if that is skipped (as after an external cancel), at the latest {end}"
-
-
-def effective(text: str, yaml_key: str, wire: dict[str, Any], parsl_default: Any, *, pick: str = "max",
-              closed: bool = False) -> Any:
-    """What the template gives `yaml_key` for this config: the config's value where it renders it, else its default
-    or its literal; parsl's default where the template never sets it; _UNSET where it cannot be read (an expression,
-    a key required and not sent, readings that disagree under pick="one"). Only the branches the config can reach are
-    read (`taken`; `closed`: hpc-bridge's own template); readings left in a branch that cannot be told apart take the
-    most (pick="max")."""
-    vals = []
-    for kind, a, b in readings(taken(text, wire, closed=closed), yaml_key):
-        if kind == "lit":
-            vals.append(a)
-        elif kind == "var":
-            vals.append(wire.get(a, b))
-        else:
-            vals.append(_UNSET)
-    if not vals:
-        return parsl_default
-    if any(v is _UNSET for v in vals):
-        return _UNSET
-    if len(set(map(repr, vals))) == 1:
-        return vals[0]
-    if pick == "max" and all(isinstance(v, int | float) and not isinstance(v, bool) for v in vals):
-        return max(vals)
-    return _UNSET
 
 
 # ---- the config: validated, fitted, rendered -------------------------------------------------------------------------
@@ -784,6 +741,12 @@ def build(app: AppCtx, caller: dict[str, Any], md: dict[str, Any], access: str) 
         raise HandoffRefusal("template_unknown", "Refused, nothing was sent: the facility's published template could "
                              "not be read, and the terms need its values (blocks, walltime, idle release). Try again "
                              "later.")
+    try:
+        names(text)
+    except TemplateUnread as e:
+        raise HandoffRefusal("template_unknown", f"Refused, nothing was sent: the facility's published template cannot "
+                             f"be read — {e} — and the terms need its values (blocks, walltime, idle "
+                             "release).") from None
     raw_schema = md.get("user_config_schema")
     schema: dict[str, Any] = raw_schema if isinstance(raw_schema, dict) else {}
     kmap = _kmap(app, access)
@@ -802,8 +765,8 @@ def build(app: AppCtx, caller: dict[str, Any], md: dict[str, Any], access: str) 
             continue
         if not renders(text, k):
             if k in caller:
-                fixed = effective(text, k, {}, _UNSET)
-                said = f" (it fixes it at {fixed!r})" if fixed is not _UNSET else ""
+                fixed = unsent_value(text, k)
+                said = f" (it fixes it at {fixed!r})" if fixed is not None else ""
                 raise HandoffRefusal("not_rendered", f"Refused, nothing was sent: the facility's template does not use "
                                                      f"`{k}`{said}, so it would be dropped on the way and the record "
                                                      "would not be the config that ran. Send the config without it.")
@@ -832,13 +795,12 @@ def build(app: AppCtx, caller: dict[str, Any], md: dict[str, Any], access: str) 
     held = isinstance(mb0, int | float) and mb0 >= 1
     # D6, lifted where proven (2026-11-30): a held block is allowed on a facility endpoint only where the template fixes
     # its user endpoint's idle exit (`uep_exit`), which then usually ends the pool (at the latest, each held block's
-    # walltime does: terms_of); a count the template computes is
-    # never allowed (the blocks it keeps could not be counted)
+    # walltime does: terms_of); a count that cannot be read is never allowed (the blocks it keeps could not be counted)
     proven = isinstance(mb0, int) and not isinstance(mb0, bool) and plan.facts["uep_exit"] is not None
     if access == "mep" and (mb0 is _UNSET or (held and not proven)):
         if mb0 is _UNSET:
-            why = ("the template computes min_blocks, which cannot be read as 0 (it may render 1 or more), so the "
-                   "blocks such a pool holds could not be counted")
+            why = ("the template builds min_blocks from what only its endpoint knows when it renders, so it cannot be "
+                   "read as 0 (it may render 1 or more) and the blocks such a pool holds could not be counted")
         elif plan.facts["uep_exit"] is None:
             why = (f"min_blocks {mb0}, and the template fixes no idle exit hpc-bridge can read for its user endpoints "
                    "(a whole idle_heartbeats_soft above 0 at the top level, at a known heartbeat), so how the "
@@ -869,38 +831,40 @@ def build(app: AppCtx, caller: dict[str, Any], md: dict[str, Any], access: str) 
 
 
 def _facts(plan: Plan) -> None:
-    t, w = plan.template, plan.wire
-    wall_default = "00:20:00" if plan.scheduler == "pbs" else "00:10:00"   # parsl's PBSPro / Slurm providers'
+    """What the template renders for the plan's config (`render`): the figures the terms stand on. Raises
+    HandoffRefusal (template_unknown) where it does not render — its endpoint would refuse the config too, or it decides
+    on what only that endpoint knows."""
+    try:
+        cfg = render(plan.template, plan.wire)
+    except TemplateUnread as e:
+        raise HandoffRefusal("template_unknown", f"Refused, nothing was sent: the facility's template does not render "
+                             f"for this config ({e}), so its blocks, walltime and idle release — what the terms stand "
+                             "on — are not known.") from None
     f = plan.facts
-    own = plan.access == "ssh"   # hpc-bridge's own template: a name the config does not carry is undefined in it
-
-    def eff(key: str, default: Any, pick: str = "max") -> Any:
-        return effective(t, key, w, default, pick=pick, closed=own)
-
-    f["min_blocks"] = eff("min_blocks", 0)
-    f["max_blocks"] = eff("max_blocks", 1)
-    f["init_blocks"] = eff("init_blocks", 1)
-    f["nodes_per_block"] = eff("nodes_per_block", 1)
-    f["walltime"] = eff("walltime", wall_default, pick="one")
-    idle = eff("max_idletime", None, pick="one")
+    f["min_blocks"] = read(cfg, "min_blocks", 0)
+    f["max_blocks"] = read(cfg, "max_blocks", 1)
+    f["init_blocks"] = read(cfg, "init_blocks", 1)
+    f["nodes_per_block"] = read(cfg, "nodes_per_block", 1)
+    # parsl's PBSPro / Slurm providers' default walltime
+    f["walltime"] = walltime_of(cfg, plan.scheduler, "00:20:00" if plan.scheduler == "pbs" else "00:10:00")
+    idle = read(cfg, "max_idletime", None)
     f["max_idletime_s"] = int(idle) if isinstance(idle, int | float) and not isinstance(idle, bool) and idle > 0 \
         else None
     # parsl's drain_period (none by default): a busy block drains that long after it starts, and parsl starts the next
     # for the work queued — so it bounds a block's life as the idle release does. _UNSET: it cannot be read.
-    drain = eff("drain_period", None, pick="one")
+    drain = read(cfg, "drain_period", None)
     f["drain_period_s"] = drain if drain is _UNSET else (
         int(drain) if isinstance(drain, int | float) and not isinstance(drain, bool) and drain > 0 else None)
-    f["max_workers_per_node"] = eff("max_workers_per_node", None, pick="one")
-    f["available_accelerators"] = w.get("available_accelerators")
-    # The user endpoint's own idle exit, read strictly (`endpoint_value`: top-level keys only; a branch that may not
-    # render counts the engine's default — soft 0, no exit; heartbeat 30 s — as a reading too). Where the template FIXES
-    # it — a whole idle_heartbeats_soft above 0, at a known heartbeat, never below the engine's floor — an idle user
-    # endpoint exits that many heartbeats after its last result, and its blocks end with it (globus-compute-endpoint's
-    # interchange `_main_loop`; spike S3c on Polaris). `uep_exit` = (soft, heartbeat, usual end in s), the usual end
-    # two heartbeats more — the count starts at the first heartbeat after the result, and the exit then cancels the
-    # blocks (S3c: 324–351 s for 10 × 30 s; 360 s) — or None: not proven. It is the USUAL end, never the bound: see
-    # terms_of. It is what D6's lift is gated on (2026-11-30).
-    f["uep_exit"] = uep_exit_of(t, w, closed=own)
+    f["max_workers_per_node"] = read(cfg, "max_workers_per_node", None)
+    f["available_accelerators"] = plan.wire.get("available_accelerators")
+    # The user endpoint's own idle exit (top-level keys only). Where the template FIXES it — a whole
+    # idle_heartbeats_soft above 0, at a known heartbeat, never below the engine's floor — an idle user endpoint exits
+    # that many heartbeats after its last result, and its blocks end with it (globus-compute-endpoint's interchange
+    # `_main_loop`; spike S3c on Polaris). `uep_exit` = (soft, heartbeat, usual end in s), the usual end two heartbeats
+    # more — the count starts at the first heartbeat after the result, and the exit then cancels the blocks (S3c:
+    # 324–351 s for 10 × 30 s; 360 s) — or None: not proven. It is the USUAL end, never the bound: see terms_of. It is
+    # what D6's lift is gated on (2026-11-30).
+    f["uep_exit"] = uep_exit(cfg)
     f["uep_idle_exit_s"] = int(f["uep_exit"][0] * f["uep_exit"][1]) if f["uep_exit"] else None
     for k in ("max_workers_per_node", "available_accelerators"):
         if f[k] is _UNSET:
