@@ -5,7 +5,7 @@ from __future__ import annotations
 
 from ..context import AppCtx, EarlierBlock
 from ..terms import queue_word
-from .phrases import _idle_window_text, _scheduler_cmds, _skipped_end, _terms, _wall_clock
+from .phrases import _idle_window_text, _partition_account, _scheduler_cmds, _skipped_end, _wall_clock
 
 
 def _earlier_job_words(jobs: tuple[tuple[str, str, str, str], ...]) -> str:
@@ -47,7 +47,7 @@ def _earlier_note(app: AppCtx, items: list[tuple[EarlierBlock, str | None]], *, 
     word = queue_word(app)
     out = []
     for b, why_not in items:
-        where = _terms(b.partition, b.account, word)
+        where = _partition_account(b.partition, b.account, word)
         if not b.verified:
             what = f"block job {b.job}" if b.job else f"block request (asked for at {_wall_clock(b.confirmed_at)})"
             why = f" ({unread})" if unread else ""

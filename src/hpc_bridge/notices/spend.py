@@ -13,7 +13,7 @@ from .. import config, resources
 from ..context import AppCtx, LeftBlock, SeenPilots, ShapeRuntime, _has_login_shape
 from ..models import BlockTerms
 from ..terms import block_key, block_terms, queue_word, size_key, size_moved, wire_keys
-from .phrases import _ago, _idle_window_text, _left_block_clause, _skipped_end, _terms
+from .phrases import _ago, _idle_window_text, _left_block_clause, _partition_account, _skipped_end
 
 
 def _dropped_term_notice(app: AppCtx, key: str, value: str) -> str | None:
@@ -232,11 +232,11 @@ def _reask_prefix(app: AppCtx | None, rt: ShapeRuntime | None) -> str:
                 and (app is None or rt.rejected_size in (None, size_key(app, uec))))
         if not by_scheduler:   # it failed, and not by the scheduler refusing these terms
             out = (f"Confirm spend again with the user: the last block submission failed, on "
-                   f"{_terms(partition, account, word)} ({cause}), and not because the scheduler refused these terms; "
-                   "the earlier confirmation covered that block only. ")
+                   f"{_partition_account(partition, account, word)} ({cause}), and not because the scheduler refused "
+                   "these terms; the earlier confirmation covered that block only. ")
         else:
             out = (f"Confirm spend again with the user: the scheduler REJECTED the last block submission, on "
-                   f"{_terms(partition, account, word)} ({cause}), so no block was created and the earlier "
+                   f"{_partition_account(partition, account, word)} ({cause}), so no block was created and the earlier "
                    "confirmation covered nothing that runs. "
                    + ("Confirming the same terms again repeats a request the scheduler refuses. " if same else
                       f"The {_changed(app, (partition, account, rt.rejected_size), rt)} has changed since. "))
@@ -355,7 +355,7 @@ def _changed(app: AppCtx | None, old: tuple[Any, ...], rt: ShapeRuntime, *, back
 def _old_terms(app: AppCtx | None, old: tuple[Any, ...], rt: ShapeRuntime | None = None) -> str:
     """The terms a switch moved away from: the partition and account, and the block's size where the size moved."""
     word = queue_word(app) if app is not None else "partition"
-    out = _terms(old[0], old[1], word)
+    out = _partition_account(old[0], old[1], word)
     size = old[2] if len(old) > 2 and old[2] is not None else None
     if size is not None and rt is not None and (size_moved(app, old, rt) or rt.switched_size):
         nodes, whole, cores, mem, gpus = size

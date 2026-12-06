@@ -85,7 +85,7 @@ def _clock_time(t: float, now: float, *, rel: bool = True) -> str:
     return f"{hhmm} ({off})"
 
 
-def _terms(partition: str | None, account: str | None, word: str = "partition") -> str:
+def _partition_account(partition: str | None, account: str | None, word: str = "partition") -> str:
     """A block's partition (and account), for a notice — in the facility's word for it (`terms.queue_word`)."""
     where = f"{word} {partition!r}" if partition else f"the default {word}"
     return where + (f", account {account!r}" if account else "")

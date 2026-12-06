@@ -22,7 +22,7 @@ from ..runner import (
 )
 from ..scheduler_ops import _QUOTED, _ask_terms, _user_endpoint_logs
 from ..terms import queue_word
-from .phrases import _PARSL_NAME_NOTE, _idle_window_text, _scheduler_cmds, _skipped_end, _terms
+from .phrases import _PARSL_NAME_NOTE, _idle_window_text, _partition_account, _scheduler_cmds, _skipped_end
 
 
 def _local_dill() -> str | None:
@@ -232,10 +232,12 @@ def _not_submitted_notice(cause: str, *, submit: SubmitAnswer | None = None, ter
 
 def _submitted_terms(app: AppCtx, rt: ShapeRuntime) -> str:
     """What a refused submission went out on, as terms: the ones the rejection voided (`ShapeRuntime.rejected`), else
-    the shape's own — `_terms`, in the facility's word for a partition, with "no account named" when none was sent."""
+    the shape's own — `_partition_account`, in the facility's word for a partition, with "no account named" when none
+    was sent."""
     partition, account = (rt.rejected[1:3] if rt.rejected is not None else
                           (rt.user_endpoint_config.get("partition"), rt.user_endpoint_config.get("account")))
-    return f"submitted on {_terms(partition, account, queue_word(app))}" + ("" if account else ", no account named")
+    return (f"submitted on {_partition_account(partition, account, queue_word(app))}"
+            + ("" if account else ", no account named"))
 
 
 def _rejected_notice(app: AppCtx, rt: ShapeRuntime, canary: CanaryResult) -> str:

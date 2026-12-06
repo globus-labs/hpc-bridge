@@ -8,7 +8,7 @@ from collections.abc import Collection
 
 from ..context import AppCtx, LeftBlock, SentCheck, _left_state
 from ..terms import queue_word
-from .phrases import _PARSL_NAME_NOTE, _clock_time, _scheduler_cmds, _skipped_end, _terms
+from .phrases import _PARSL_NAME_NOTE, _clock_time, _partition_account, _scheduler_cmds, _skipped_end
 
 
 def _failed_release_notice(failure: str, *, queued: bool) -> str:
@@ -59,7 +59,7 @@ def _check_words(items: Collection[SentCheck], word: str) -> tuple[str, bool]:
     cmds = [c for c in items if c.what == "command"]
     parts = []
     if checks:
-        on = " and ".join(_terms(*t, word) for t in dict.fromkeys(c.terms for c in checks))
+        on = " and ".join(_partition_account(*t, word) for t in dict.fromkeys(c.terms for c in checks))
         parts.append(f"hpc-bridge's check{'' if len(checks) == 1 else 's'} for the block on {on}{_task_ids(checks)}")
     if cmds:
         parts.append(f"hpc-bridge's command{'' if len(cmds) == 1 else 's'} whose result the client lost"
@@ -189,7 +189,8 @@ def _no_cancel_notice(app: AppCtx, blocks: list[LeftBlock], now: float, *, curre
         state, own = _left_state(b, now), b is current
         if state == "queued":
             if own:
-                out.append(f"A check of ours is still queued there ({_terms(b.partition, b.account, word)}): the "
+                where = _partition_account(b.partition, b.account, word)
+                out.append(f"A check of ours is still queued there ({where}): the "
                            "facility will start (or keep) a block for it, which bills until its idle window passes — "
                            "session_spend does not count that block; its job id is unknown here. The user finds it "
                            f"with {find} and {unknown_end}")
@@ -226,7 +227,7 @@ def _no_cancel_notice(app: AppCtx, blocks: list[LeftBlock], now: float, *, curre
             out.append("A check of ours is also still queued there, so the facility may keep this block or start "
                        "another.")
     if checks:  # earlier queued checks, newest first: dated and hedged, never dropped (the queue wait is unbounded)
-        named = [f"{_terms(b.partition, b.account, word)} at {_clock_time(b.left_at, now, rel=False)}"
+        named = [f"{_partition_account(b.partition, b.account, word)} at {_clock_time(b.left_at, now, rel=False)}"
                  for b in checks[:_CHECKS_NAMED]]
         more = f", and {len(checks) - _CHECKS_NAMED} more" if len(checks) > _CHECKS_NAMED else ""
         one = len(checks) == 1
