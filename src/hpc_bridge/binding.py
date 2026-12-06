@@ -527,7 +527,7 @@ def _entry_from_details(facility: str, details: FacilityDetails) -> CatalogEntry
     # across concurrent runs. Wins over an agent-supplied name too, so a flailing agent can't defeat run
     # isolation. Real users leave it unset and get the ssh-host key (_session_endpoint_name).
     ep_name = ((config.endpoint_name() or "")
-               or details.endpoint_name or _session_endpoint_name(details.ssh_host or facility))
+               or details.endpoint_name or _session_endpoint_name(details.ssh_host))   # required, never empty
     return CatalogEntry(
         id=facility,
         facility_key=SESSION_KEY,

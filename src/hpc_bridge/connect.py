@@ -555,8 +555,9 @@ def _details_entry(app: AppCtx, facility: str, details: FacilityDetails) -> _Res
     app.from_cache.pop(facility, None)       # the session's config is this one, not the cache's
     app.failed_details.pop(facility, None)  # a new config replaces the one that failed
     app.details_started.discard(facility)   # …and has not started yet
-    if details.ssh_host:  # persist for LOCAL DISCOVERY — but only once the login shape is PROVEN warm
-        app.pending_facility_cache[facility] = (details.ssh_host, details.model_dump(mode="json"))
+    # persist for LOCAL DISCOVERY (keyed on its ssh_host, which FacilityDetails requires non-empty) — but only once the
+    # login shape is PROVEN warm
+    app.pending_facility_cache[facility] = (details.ssh_host, details.model_dump(mode="json"))
     return _Resolved(entry, directive_note, session_scoped=False)
 
 
