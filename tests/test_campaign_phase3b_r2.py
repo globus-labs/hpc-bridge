@@ -4,7 +4,7 @@ fix round 2"). Each test is red on fd2a5ea for the reason its docstring names, a
 1. The late hold was campaign-wide: one near-end block's bounce stopped sends to every block for its idle release + 30 s
    — longer than a healthy block's own idle release, so it idled out and the next row queued for a new one. Now the
    pool holds only while EVERY block it knows of is near its end.
-2. `handoff.readings`' inline branch read YAML comments (`# e.g. {max_blocks: 10}` → 10).
+2. The template reader's inline branch read YAML comments (`# e.g. {max_blocks: 10}` → 10).
 3. `after_stop_facility` patched the stop's own sentence with str.replace; the answer is composed explicitly now.
 4. A closed facility campaign's cancel read "closed at its deadline. its reservation ended…".
 5. Answers say "each row checks its block's remaining walltime", not the field's name.
@@ -45,13 +45,14 @@ async def test_a_near_end_block_holds_nothing_back_while_another_block_of_the_po
 
 
 def test_the_inline_reader_ignores_yaml_comments():
-    """Red on fd2a5ea: `# e.g. {max_blocks: 10}` was read as a second value of max_blocks (10)."""
-    from hpc_bridge import handoff
+    """Red on fd2a5ea: `# e.g. {max_blocks: 10}` was read as a second value of max_blocks (10). (The render that
+    replaced the regex reader reads the YAML as the endpoint does: a comment is never a value, an inline mapping is.)"""
+    from hpc_bridge import handoff, template_render
 
     text = "engine:\n  # e.g. {max_blocks: 10}\n  provider:\n    max_blocks: {{ max_blocks | default(1) }}\n"
-    assert handoff.readings(text, "max_blocks") == [("var", "max_blocks", 1)], handoff.readings(text, "max_blocks")
-    inline = "  job_status_kwargs: {max_idletime: 30}  # was {max_idletime: 600}\n"
-    assert handoff.readings(inline, "max_idletime") == [("lit", 30, None)], handoff.readings(inline, "max_idletime")
+    assert handoff.read(template_render.render(text, {}), "max_blocks", None) == 1
+    inline = "engine:\n  job_status_kwargs: {max_idletime: 30}  # was {max_idletime: 600}\n"
+    assert handoff.read(template_render.render(inline, {}), "max_idletime", None) == 30
 
 
 async def test_the_stop_answer_is_composed_not_patched(tmp_path, monkeypatch):

@@ -20,7 +20,7 @@ from hpc_bridge.facility import endpoint_venv as ev
 from hpc_bridge.facility import remote
 from hpc_bridge.facility.base import ConfigStepFailed, said_end
 from hpc_bridge.facility.remote import RemoteEndpointCLI, SshTarget
-from hpc_bridge.notices import _FAILURE_CAP, _explain_provision_error
+from hpc_bridge.notices.connect import _FAILURE_CAP, _explain_provision_error
 
 HOME = "/global/homes/a/alice"
 HOST = "perlmutter.nersc.gov"
@@ -124,7 +124,7 @@ async def test_report_5_a_list_traceback_after_startup_noise_names_the_exception
 
 # The steps that quoted the remote's WHOLE output in their message (configure, start, and list when there is no Python
 # traceback), each failing with its own decisive last line after the startup noise. FIXED: each quotes its END
-# (`_cli_said` → `base.said_end`), and the notice is cut from its middle, never its end (`notices._ends`).
+# (`_cli_said` → `base.said_end`), and the notice is cut from its middle, never its end (`notices.connect._ends`).
 _LAST_LINES = {
     "configure": f"bash: line 1: {HOME}/gce/bin/activate: No such file or directory",
     "configure-traceback": "ImportError: cannot import name 'GlobusApp' from 'globus_sdk'",
@@ -210,7 +210,7 @@ def test_report_5_an_unreachable_host_behind_noise_quotes_ssh_s_last_line():
 
 
 def test_report_5_the_end_kept_and_the_cut_marked():
-    from hpc_bridge.notices import _ends
+    from hpc_bridge.notices.connect import _ends
 
     assert said_end("a\n\nb\n") == "a\nb" and said_end("") == ""  # nothing dropped: no mark
     lines = [f"{i:02d} " + "x" * 97 for i in range(10)]  # 100 characters each: the last three fit in 400 with newlines

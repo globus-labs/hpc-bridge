@@ -34,8 +34,28 @@ left until phase 3 merged.
    `status`, `cancel` and the stop's answers stay, so any session can end what bills (vault `Modules/reach.md`).
 2. `psutil` is a core dependency. **Done** in #269 (liveness and the state dir's filesystem; process start stays
    `/proc` ticks and `ps -o lstart`, since psutil's `create_time` moves with the wall clock).
-3. `jinja2` becomes a core dependency for the facility template render, in place of about 250 lines of regex. **Not
-   built yet** (still a dev extra).
+3. `jinja2` becomes a core dependency for the facility template render, in place of about 250 lines of regex. **Built**
+   on `refactor/jinja-template` (`template_render.render`: the template rendered as its endpoint renders it, in a
+   bounded child Python, then read as YAML; vault `Modules/template_render.md`, `Modules/handoff.md` step 2).
+   **Gotchas:** where hpc-bridge submits (a session's block, a campaign) the template is rendered with hpc-bridge's
+   own client runtime (`template_render.client_runtime`, what its SDK sends), so globus-compute-endpoint's default
+   template and the live Delta and Anvil templates (read 2026-12-05, fixtures in
+   `tests/mep_fixtures/live-2026-12-05/`) render as their endpoint renders them. A HANDOFF on those three is refused
+   `client_runtime`: they decide on `user_runtime` (Delta line 57, Anvil line 8, stock line 39), and a consumer
+   submits from its own runtime. Polaris and globus-cluster do not, and are unchanged. The other endpoint names
+   (`_GC.env`, `parent_config`, `mapped_identity`) may only be PRINTED; a test, filter or comparison on one is refused
+   by name. `_GC.user_runtime` reads a context key no template can bind (a template naming `_GC` itself — a set, a
+   macro of that name — is refused); the bare `user_runtime` is passed as the facility endpoint's version passes it
+   (4.14+: a copy of its DeprecatedTemplateVar; before: the mapping, and no `_GC`; version unknown: print-only), and
+   `_GC.env` before 4.16 (or `_GC` before 4.14) is refused naming the version, so every render path passes
+   `endpoint_version` (MEPFacility's, from its metadata). A printed `_GC.env` / identity value — and a handoff's
+   printed `user_runtime` — is assumed to be a one-line scalar. A REPL block's terms count what the template's own
+   `scheduler_options` set that parsl does not override: a `--mem` where it renders no mem_per_node, a `--nodes`, a
+   longer `--time` (UNLIMITED: the charge not known), a PBS `-l select`/`-l nodes` chunk count; a line read nowhere
+   here (`--mem-per-cpu`, `--mem-per-gpu`, `--cpus-per-gpu`, `--ntasks`, `--ntasks-per-node`, `--mincpus`, a PBS chunk
+   of its own) costs the whole node. **Known limitation (follow-up):** the spend METER (`cost._block_nodes`, the
+   release estimates) still counts the config's nodes and walltime, not such a template line's — it needs the size
+   stored at provision (no live template carries one; handoff and campaigns refuse them).
 4. The batch template's bash grammar is replaced by a lint and honest docs (the template is the agent's own code).
    **Done** in #271.
 5. A public row-engine module for batch and pool, after the five fix PRs. **Done** on `refactor/row-engine`
@@ -226,7 +246,7 @@ test-first in `tests/test_per_core_memory_share.py` (red on f05cc99, green after
   - **The rule** (`resources.cores_for_memory`; vault `Modules/resources.md`, "The per-core memory share"): where the
     ENFORCED share is known (MaxMemPerCPU), a memory above the cores' share RAISES the cores the block asks
     for to ceil(memory / share), so the request and Slurm's CPUs agree; the terms say so ("15.5 GB needs 9 cores'
-    memory share on partition 'shared' (1896 MB each): 9 cores are billed, and the block asks for 9, not 8") and the
+    memory share on partition 'shared' (1896 MB each): 9 cores are billed for that much memory, not the 8 asked") and the
     cost counts them. Chosen over capping the memory and refusing: the scheduler gives and bills those cores anyway,
     and raising never fails at start and never understates.
   - **Every path:** ensure_endpoint_up (sizes and the default proposal, now never over the share: "14.8 GB"), N
@@ -251,7 +271,7 @@ test-first in `tests/test_per_core_memory_share.py` (red on f05cc99, green after
     23.11's TRES check, run on the block script the wire renders (parsl's own where importable:
     `uv run --with parsl==2026.8.10 …`).
 - **R2.** A reused block's "a task runs up to ~880s (the block walltime)" ignored its age (up 5 min of its 15): the
-  bound is about what is left of the block's walltime from its first answer (`notices._block_left_s`), in the bounds
+  bound is about what is left of the block's walltime from its first answer (`notices.block._block_left_s`), in the bounds
   note and a running task's answer. It can overstate by the worker's start-up (Slurm's StartTime is a little earlier).
 - Live re-check to run on Anvil (billed, needs the user's yes): `ensure_endpoint_up(cores=8, memory_gb=15.5)` on
   `shared` comes up (9 CPUs, `srun` passes), and the default proposal's block comes up.
@@ -676,7 +696,7 @@ This repo ships a **live-agent regression harness** — its own test tier, separ
 
 > The **vault (`docs/hpc-bridge-vault/`) is committed in THIS repo** — not a submodule, not a separate remote. It ships with the code. It's an Obsidian vault (has `.obsidian/`), so open that folder in Obsidian for the wikilinks/graph — but every file is plain markdown you can read anywhere.
 
-- `src/hpc_bridge/server.py` — the FastMCP tools, lifespan and orchestration seams (`_connect_facility`, `_ensure_endpoint_up`, `_run_shell`/`_poll_task`, `_stop_endpoint`/`_stop_mep`, teardown). Since the split the rest lives beside it: `connect.py` (the connect flow, `_connect_mep`, `_drop_dead_pin`), `warmth.py` (the warmth state machine, `_shape_reject`, `_provision`), `notices.py` (every agent-facing text, `_explain_provision_error`), `cost.py`, `binding.py`, `scheduler_ops.py`, `login_gate.py`, `context.py`, `config.py`.
+- `src/hpc_bridge/server.py` — the FastMCP tools, lifespan and orchestration seams (`_connect_facility`, `_ensure_endpoint_up`, `_run_shell`/`_poll_task`, `_stop_endpoint`/`_stop_mep`, teardown). Since the split the rest lives beside it: `connect.py` (the connect flow, `_connect_mep`, `_drop_dead_pin`), `warmth.py` (the warmth state machine, `_shape_reject`, `_provision`), `notices/` (every agent-facing text, one module per tool that speaks it: `connect`, `spend`, `block`, `earlier`, `stop`, `outcomes`, `phrases`), `terms.py` (a block's terms and size, worked out), `cost.py`, `binding.py`, `scheduler_ops.py`, `login_gate.py`, `context.py`, `config.py`.
 - `src/hpc_bridge/login.py` + `login_flow_manager.py` — the in-terminal Globus login (`LoginFlow`; the quiet loopback manager + paste-back).
 - `src/hpc_bridge/facility/` — `remote.py` (SSH `SlurmFacility`, Slurm + PBS), `local.py`, **`mep.py`** (`MEPFacility`, zero SSH), `base.py` (the `Facility` protocol + `EndpointHandle`).
 - `src/hpc_bridge/catalog/` — `entry.py` (the `CatalogEntry` model + `CatalogSummary.access`), `search.py` (the registry client + `PUBLIC_REGISTRY_INDEX`), `seed/*.yaml` (curator ingest sources), `ingest.py` (`hpc-bridge-catalog` CLI).
@@ -706,7 +726,8 @@ This repo ships a **live-agent regression harness** — its own test tier, separ
 - **The endpoint venv takes whatever PyPI has for everything it doesn't pin.** hpc-bridge pins only the endpoint, globus-sdk and (since 2026-10-20) `texttable<1.7.2`. globus-compute-endpoint 4.18 leaves most of its other dependencies unbounded (`parsl>=2026.7.27`, `cryptography>=50`, `cachetools>=6`, texttable through the SDK). texttable 1.7.2 (2026-10-18) broke `globus-compute-endpoint list`, and with it every SSH bring-up on a freshly built venv, while `version` still passed the venv check. Now the check runs what `list` calls on texttable and rebuilds a venv that fails it. A fresh build on 2026-10-20 also took parsl 2026.10.19, a week newer than anything proven. When a bring-up breaks right after an upstream release, `uv pip list --python <venv>/bin/python` on the login node shows what the build took.
 - **A stacked PR closes when its base branch is deleted on merge** and cannot be reopened or retargeted afterwards (#152 → #154): retarget the child to `main` before merging the parent.
 - **`gh pr merge` from an agent session is refused** by the auto-mode classifier as a merge without review; the maintainer runs merges.
+- **`notices` is a package that re-exports nothing** (the notices split, code review 2026-12). Import a notice from the module that speaks it (`from hpc_bridge.notices.spend import _terms_line`) and patch it there: `server` no longer re-exports the notices, so `server._explain_provision_error` and `hpc_bridge.notices._x` are gone. The terms and size are in `terms.py`, the failure classifiers in `runner.py` (`_submit_rejected`, `broken_endpoint_env`, …) and `facility/base.py` (`_failure_of_the_config`), a left block's state in `context.py` (`_left_state`, beside `LeftBlock`) and the stop fields read from it in `warmth.py`. A test that freezes the wall clock for a notice patches `hpc_bridge.notices.phrases.time`.
 
 ## The server split (2026-09-03, done)
 
-`server.py` was 2276 lines carrying six responsibilities; it was ≈820 lines after the split (≈1,100 today) of FastMCP app, lifespan, tool wrappers and orchestration seams, with the rest in leaf modules — `context` (runtime data), `config` (env accessors + tunables), `notices` (every agent-facing text), `cost` (spend clock), `binding` (facility/catalog construction), `scheduler_ops` (block release + pilot status, login-shape runner injected), `warmth` (the state machine + task handles), `login_gate`, `connect`. **Patch-target rule:** tests patch names on the OWNING module (`binding.make_catalog`, `warmth._provision`, `connect.discover_facility_details`, `config._control_settings`, `scheduler_ops._release_blocks_over_login`), never on `server` — `server` re-exports for imports only. Each step was its own CI-green PR (#58–#66); the plan and rationale are in the vault's `Reference/Review 2026-09-03 — code quality.md` §1.
+`server.py` was 2276 lines carrying six responsibilities; it was ≈820 lines after the split (≈1,100 today) of FastMCP app, lifespan, tool wrappers and orchestration seams, with the rest in leaf modules — `context` (runtime data), `config` (env accessors + tunables), `notices` (every agent-facing text), `cost` (spend clock), `binding` (facility/catalog construction), `scheduler_ops` (block release + pilot status, login-shape runner injected), `warmth` (the state machine + task handles), `login_gate`, `connect`. **Patch-target rule:** tests patch names on the OWNING module (`binding.make_catalog`, `warmth._provision`, `connect.discover_facility_details`, `config._control_settings`, `scheduler_ops._release_blocks_over_login`), never on `server` — `server` re-exports for imports only, and no longer re-exports the notices at all (import those from their `notices.<tool>` module, the gotcha above). Each step was its own CI-green PR (#58–#66); the plan and rationale are in the vault's `Reference/Review 2026-09-03 — code quality.md` §1.

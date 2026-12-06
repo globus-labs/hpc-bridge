@@ -26,7 +26,7 @@ from hpc_bridge import binding, connect, scheduler_ops, warmth
 from hpc_bridge.catalog.entry import CatalogEntry
 from hpc_bridge.context import AppCtx, SeenPilots, ShapeRuntime
 from hpc_bridge.models import FacilityDetails, ShellOutcome
-from hpc_bridge.notices import _directive_note, _ssh_left_note
+from hpc_bridge.notices.connect import _directive_note, _ssh_left_note
 from hpc_bridge.profile import Profile
 from hpc_bridge.runner import CanaryResult
 from hpc_bridge.server import _ensure_endpoint_up
@@ -646,7 +646,7 @@ async def test_a_switch_away_from_a_held_pilot_does_not_promise_an_idle_release(
 
 
 def test_a_switch_away_from_a_pilot_refused_as_submitted_says_it_never_runs():
-    from hpc_bridge.notices import _ssh_block_fate
+    from hpc_bridge.notices.spend import _ssh_block_fate
     app = AppCtx(facility=SimpleNamespace(supported_shapes=("login", "compute")), profile=Profile())
     seen = SeenPilots(jobs=(("7", "N", "PartitionTimeLimit", "PENDING"),), at=time.monotonic() - 5, subject="7")
     fate, stays = _ssh_block_fate(app, False, seen)

@@ -226,14 +226,17 @@ _EARLY = [_reserved, _no_facility, _shape_not_served, _spend_not_confirmed, _col
           _teardown_nothing_up]
 
 
-async def test_every_early_answer_says_the_sessions_real_spend(monkeypatch):
+async def test_every_early_answer_says_the_sessions_real_spend(monkeypatch, tmp_path):
     """run_shell's, reset_session's, poll_task's, ensure_endpoint_up's, status's, stop's and teardown's answers that
     return before (or instead of) any work: each says the session's real total — not known (None) beside a billed
     block with no charge factor, the number with one, and 0 only when nothing billed (never None there)."""
     wrong = []
     for factor, billed in ((None, 1.0), (1.0, 1.0), (1.0, 0.0), (None, 0.0)):
-        for path in _EARLY:
+        for i, path in enumerate(_EARLY):
             with monkeypatch.context() as mp:
+                # each path on a ledger of its own: a block request an earlier path recorded is, to a teardown with
+                # nothing up, a block on record that may still bill, which it answers `draining` for (#287)
+                mp.setenv("HPC_BRIDGE_STATE_DIR", str(tmp_path / f"state-{factor}-{billed}-{i}"))
                 app = _app(_FakeRunner("fake-eid", _Res(0, "ok", "")), factor=factor, billed=billed)
                 out = await path(app, mp)
                 real = cost._total_session_spend(app)

@@ -516,7 +516,9 @@ def info_of(row: dict[str, Any], deadline_at: float | None = None) -> SwarmInfo:
 
 def ceiling_refusal(app: AppCtx, terms: SwarmTerms) -> str | None:
     """HPC_BRIDGE_ENVELOPE_MAX: the swarm's cap with the open envelopes' on its facility and account must fit — never
-    added across units (node-hours to billing units)."""
+    added across units (node-hours to billing units). Set but unreadable, it refuses (`jobs.ceiling_unreadable`)."""
+    if (why := jobs.ceiling_unreadable()) is not None:
+        return why
     top, open_caps, clash = jobs._ceiling_room(app, [terms.account or ""], terms.unit)
     if top is None:
         return None
@@ -622,9 +624,10 @@ async def _submit(app: AppCtx, led: Ledger, row: dict[str, Any], deadline_at: fl
         led.add_envelope(env_id, facility=t.facility or row.get("facility"), account=t.account, unit=t.unit,
                          cap=float(t.cap), deadline=deadline_at, approved_by=sid, owner=batch.owner_of(app),
                          endpoint_id=row.get("endpoint_id"), ceiling=jobs.ceiling(), ceiling_unit=jobs.ceiling_unit())
-    except EnvelopeCeiling as exc:
+    except (EnvelopeCeiling, jobs.CeilingUnreadable) as exc:   # unreadable: `swarm._settle` refuses before the claim
         _fail_submit(led, sid, None, None, str(exc))
-        return SubmitResult(None, "envelope_ceiling", f"Nothing was submitted: {exc}. The swarm is closed.")
+        again = " Ask for the swarm again after the restart." if isinstance(exc, jobs.CeilingUnreadable) else ""
+        return SubmitResult(None, "envelope_ceiling", f"Nothing was submitted: {exc}. The swarm is closed.{again}")
     ids.env_made = True
     if baseline:
         led.exclude_jobs(env_id, baseline)
@@ -1292,5 +1295,6 @@ def callers(agent: Agent, row: dict[str, Any]) -> bool:
 def for_stop(app: AppCtx, agent: Agent) -> list[dict[str, Any]]:
     """The live swarms a stop or teardown asks about, and may end: those on the endpoint it stops (any session's: the
     question says whose), and the caller's own (`callers`), whatever facility is bound now. Never another session's
-    swarm elsewhere."""
-    return [r for r in live(app) if r.get("endpoint_id") == app.state.endpoint_id or callers(agent, r)]
+    swarm elsewhere. With nothing bound: the caller's own alone."""
+    eid = app.state.endpoint_id
+    return [r for r in live(app) if (eid is not None and r.get("endpoint_id") == eid) or callers(agent, r)]

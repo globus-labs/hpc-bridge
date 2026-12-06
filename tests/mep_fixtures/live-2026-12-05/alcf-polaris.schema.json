@@ -1,0 +1,124 @@
+{
+ "$comment": "test fixture: ALCF Polaris's facility endpoint (gce 4.9), its published user_config_schema, read-only, 2026-12-05",
+ "type": "object",
+ "$schema": "https://json-schema.org/draft/2020-12/schema",
+ "required": [
+  "queue",
+  "account"
+ ],
+ "properties": {
+  "queue": {
+   "type": "string",
+   "minLength": 1
+  },
+  "account": {
+   "type": "string",
+   "minLength": 1
+  },
+  "bind_cmd": {
+   "type": "string"
+  },
+  "walltime": {
+   "type": "string"
+  },
+  "IDLE_HARD": {
+   "type": "integer",
+   "maximum": 5760,
+   "minimum": 0
+  },
+  "IDLE_SOFT": {
+   "type": "integer",
+   "maximum": 100,
+   "minimum": 0
+  },
+  "overrides": {
+   "type": "string"
+  },
+  "max_blocks": {
+   "type": "integer",
+   "maximum": 100,
+   "minimum": 0
+  },
+  "min_blocks": {
+   "type": "integer",
+   "minimum": 0
+  },
+  "init_blocks": {
+   "type": "integer",
+   "minimum": 0
+  },
+  "worker_init": {
+   "type": "string"
+  },
+  "cpu_affinity": {
+   "type": "string"
+  },
+  "drain_period": {
+   "type": "integer"
+  },
+  "max_idletime": {
+   "type": "integer"
+  },
+  "container_uri": {
+   "type": "string"
+  },
+  "launcher_type": {
+   "enum": [
+    "SimpleLauncher",
+    "MpiExecLauncher"
+   ],
+   "type": "string",
+   "default": "SimpleLauncher"
+  },
+  "container_type": {
+   "enum": [
+    "apptainer",
+    "singularity",
+    "podman",
+    "podman-hpc",
+    "custom"
+   ],
+   "type": "string"
+  },
+  "endpoint_setup": {
+   "type": "string"
+  },
+  "select_options": {
+   "type": "string"
+  },
+  "nodes_per_block": {
+   "type": "integer",
+   "maximum": 496,
+   "minimum": 1
+  },
+  "cores_per_worker": {
+   "type": "number"
+  },
+  "allowed_functions": {
+   "type": "array",
+   "items": {
+    "type": "string",
+    "format": "uuid",
+    "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+   }
+  },
+  "scheduler_options": {
+   "type": "string"
+  },
+  "max_workers_per_node": {
+   "type": "integer"
+  },
+  "container_cmd_options": {
+   "type": "string"
+  },
+  "available_accelerators": {
+   "type": "integer"
+  },
+  "max_retries_on_system_failure": {
+   "type": "integer",
+   "maximum": 3,
+   "minimum": 0
+  }
+ },
+ "additionalProperties": true
+}

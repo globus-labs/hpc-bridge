@@ -26,6 +26,34 @@ installed plugin only when that version changes); git tags mark releases.
     (`envelope.spent`, the swarm's `billed_node_hours`); beside one, `session_spend` can read 0 while it bills.
   - Known limitation: a laptop sleep pauses the REPL spend clock (monotonic); a sleep-inclusive clock is the planned
     fix.
+- **`HPC_BRIDGE_ENVELOPE_MAX` fails closed** (spend follow-ups; vault `Reference/Configuration.md`, `Modules/jobs.md`).
+  A value set in a form it cannot read (another unit such as `100 SU` or `100 core-hours`, not a number, `0`, a
+  negative or non-finite figure) meant no ceiling at all, and nothing warned, so a user who set one believed they had
+  one. Now every admission the ceiling governs is refused (`envelope_ceiling`) until it is fixed or unset: a job's,
+  campaign's or swarm's budget opened (proposed, said yes to, collected or submitted), a cap changed, or an envelope
+  rebound at a new cap. Nothing is submitted or recorded. The refusal names the variable, the value as given, why it
+  cannot be read, the accepted forms (`N`, `N billing-units`, `N node-hours`, where N is a finite number above 0,
+  listed from the parser's own table) and the fix: set one of them, or unset it for no ceiling, then restart the
+  server. Unset or empty still means no ceiling. Any whitespace may separate the figure from its unit
+  (`100<TAB>node-hours` reads). What the ceiling never governed is unaffected: a job admitted into an envelope already
+  open, an envelope rebound at its own cap, `ensure_endpoint_up`'s spend question, `run_shell` and `run_batch` on the
+  session's block.
+  - **Values that were read before and are now refused:** `inf`, `Infinity` and `1e400` (read as an infinite ceiling,
+    so no limit), and unit text that reduced to nothing (`100 s`, `100 -`, `100 _`, `100 --s`, read as 100 billing
+    units). Any non-empty unit text must name a listed form. Every other value that read before reads the same.
+  - **A refused cap change records nothing.** A yes that names another cap is held to the ceiling before anything is
+    written: its `exclude_jobs` and another agent's yes are no longer recorded when it is refused. This held for a
+    valid ceiling's refusal too, which had recorded both.
+  - **A rebind at the envelope's own figure is a rebind at its own cap.** A new session's yes that names the cap the
+    envelope already has is not held to the ceiling, as one naming no cap never was (it had been refused while the
+    value was unreadable, and by a valid ceiling below that cap).
+  - **An open swarm whose job is not submitted yet is refused at collect before anything is laid down** and stays
+    open: once the server has restarted, the coordinator collects it again with `open_swarm(swarm_id=…)`, and the
+    user's confirmation is not used up.
+- **`ensure_endpoint_up` checks a partition and an account by the one name rule** (`models.NAME`, whole), as
+  `submit_job` does. Its own two copies of the pattern (`warmth._VALID_PARTITION`, `_VALID_ACCOUNT`) were applied with
+  `match`, where `$` also matches before a final newline, so `partition="main\n"` reached the endpoint's template. It is
+  now refused as any other malformed name is; the words are unchanged.
 - **Jobs and campaigns: the envelope merge** (the 2026-12 code review's slice 6, "Cut / merge"; vault `Modules/jobs.md`,
   `pool.md`, `handoff.md`, `resources.md`, `Concepts/Cost control.md`).
   - A transient unread no longer turns a campaign's yes into the same spend question again (E1). When what else the
@@ -84,14 +112,74 @@ installed plugin only when that version changes); git tags mark releases.
     (`cancel('env-…', 'drain')`), as an `envelope_unit` refusal does (review round 2).
   - A campaign offered again on a dead session's envelope reads the meter before it states what remains, and names
     the envelope's own unit and what still bills (it always said "billing units").
+- **A site banner no longer decides why a first contact failed** (code review 2026-12, slice 4 C4). The class of a
+  bootstrap failure (NO SSH ACCESS, REMOTE FILESYSTEM, …) is read from ssh's verdict lines, not the whole stderr: a
+  pre-auth banner that warned "repeated authentication failed attempts are reported" made a refused write under
+  `~/.globus_compute` read NO SSH ACCESS. Each class is now decided by a line of its own, the last that says it, and
+  that line is the one quoted. A denial counts only in sshd's own shapes ("Permission denied (publickey…)", "Too many
+  authentication failures", a bare "Authentication failed."), so a banner ahead of a full disk, a missing command or a
+  timeout no longer reads NO SSH ACCESS, and a line after a real denial that names a host key or a failed request no
+  longer turns it into REMOTE FILESYSTEM.
 - **`ensure_endpoint_up`'s early refusals no longer understate spend** (code review 2026-12, longfn review). No
   facility bound, a shape the facility does not serve, and a malformed `partition` or `account` answered
   `session_spend` 0.0 whatever the session had billed; they now say its real spend (null: not known). A malformed
   `partition` or `account` on a shape with a block confirmed answers that block's standing state (`up`, or
   `provisioning` until first seen warm; the spend question while unconfirmed), never `down`, which read as the block
   gone while it billed. With no runtime for the shape yet it is still `down`.
+- **The stop and the teardown reckon with every kind of billing work** (the 2026-12 modelling review, slice M4; vault
+  `Modules/earlier.md`, `server.md`, `jobs.md`, `reach.md`; `tests/test_stop_kinds.py`).
+  - A stop with nothing bound (a fresh server's first call) now treats a swarm as a bound stop does. Its call to each
+    recorded endpoint's stop dropped `swarms=` and the caller, so `swarms="cancel"` never reached the swarm and the
+    same question came back forever; the caller's own swarm was named as another session's. The cold stop now settles
+    the swarms itself, once: the caller's own, wherever they run, and any session's on an endpoint whose blocks it
+    stops. It asks about them with the recorded endpoints' questions, before anything is released anywhere, and even
+    when no recorded endpoint can be reached. It then ends or keeps each once, however many endpoints are on record.
+    Asked alone, the swarm question names the block on record the answer will release (`block_job_id`).
+  - A cold stop that released a block but answers `draining` for work it kept (a job, a handoff, a campaign) no
+    longer adds that the block on record is "NOT confirmed stopped", with the user's own `scancel` of it.
+  - With nothing bound and nothing on record, a stop no longer answers `down` while the caller's own swarm bills on
+    another endpoint: it asks about it, as a bound stop does (`swarms="keep"` answers `draining`; `swarms="cancel"`
+    ends its job).
+  - A stop or teardown question that comes back once some answers were given now ends naming the whole call, in the
+    tool's argument order, the given answers filled in (e.g. `stop_endpoint(jobs=…, swarms="keep")`). Each kind's
+    question names only its own argument and answers are not kept between calls, so an agent that sent just the one
+    each question named was asked the others again, round and round, and nothing was ever stopped. The whole call
+    names only values that call takes. A teardown takes only `"cancel"` for `handoffs` and `campaigns` (it ends them
+    with the endpoint; `stop_endpoint` keeps them), so its whole call and its campaign question never offer `"keep"`
+    there.
+  - The swarm question names `cancel("swm-…")` for a swarm the caller coordinates: that ends it too.
+  - A teardown no longer answers `down` while a submit_job job bills on. It never ends one (it takes no `jobs=`): it
+    names each that can still bill (`jobs`, with its scheduler id and how to end it), says `spend_stopped` false, and
+    is `draining` where it was `down`, the stop's own rule. As after a stop, this facility's envelopes admit nothing
+    more; the answer names which do not, and which (another facility's) still admit. A teardown whose jobs cannot be
+    read is never `down` either, and says so. The jobs are read once the teardown has claimed its endpoint, from the
+    ledger's view, never the meter. A read before the claim was a window a parallel `connect_facility` could retarget
+    the teardown in, and the teardown's login-node ops own the login channel. With no ledger (a single agent's
+    teardown) nothing is read or created. A ledger that is there but will not open is never taken for "no ledger":
+    that teardown is not `down` either.
+  - A teardown with nothing bound no longer answers `down` while work of ours can still bill. It names the caller's
+    own swarms, wherever they run (`cancel("swm-…")` or `stop_endpoint(swarms="cancel")` ends one), and the blocks
+    hpc-bridge's record names (`stop_endpoint()` reaches and releases them), and answers `draining`. It ends none.
+  - With reach off, the note on open reach work no longer says `status(id)` and `cancel(id)` take a handoff's id; they
+    do not. It says the stop asks about a handoff, and `handoffs="cancel"` ends it on an endpoint hpc-bridge stood up.
 
 ### Changed
+- **The spend follow-ups' small cleanups** (internal; no behaviour change). A connect with details= no longer tests
+  `details.ssh_host` before keeping its config for local discovery, nor falls back to the facility id for its endpoint
+  name: `FacilityDetails.ssh_host` is required and validated non-empty, so neither branch could be taken. One connect
+  writes its scheduler_options as directives once (`binding._directive_details`), on the details= rung and the cache
+  rung alike, and builds its entry from them (`binding._entry_from_written`); it had written them again inside
+  `_entry_from_details`.
+- **`notices.py` is split** (internal; code review 2026-12). The words are a package, one module per tool that speaks
+  them (`notices.connect`, `spend`, `block`, `earlier`, `stop`, `outcomes`, and `phrases` for what several share), and
+  re-export nothing. The computation moved out beside its data: a block's terms and size to a new `terms.py`
+  (`block_terms`, `block_size`, `size_key`, `size_refusal`, `queue_word`, …, now public), the failure classifiers to
+  `runner.py` and `facility/base.py`, a left block's state to `context.py` and the stop fields read from it to
+  `warmth.py`. `server` no longer re-exports the notices: tests import each from its module. Builders written twice are one: a handoff's and a new block's
+  "earlier block" note, run_shell's and ensure_endpoint_up's spend question (each with its own "nothing ran" /
+  "nothing was started"), the hand-submission note and the per-scheduler command table, the wall-clock and
+  monotonic clock times, and warmth's and the notices' comparable block terms (`terms.block_key`); the unused
+  `resources.size_key` is gone. The words are unchanged.
 - **One envelope path for jobs and campaigns** (internal; slice 6's "Cut / merge" table). `submit_job` and
   `open_campaign` share the proposal (`jobs.propose`, `open_envelope`, `proposal_deadline`), the first reading
   (`first_reading`), the offer again (`offer_again`, `take_offer`, used by a campaign's resume too) and the worst
@@ -112,6 +200,141 @@ installed plugin only when that version changes); git tags mark releases.
   user says are not theirs to count, sent with their yes (`confirm_spend=True`) and kept on the envelope, as
   `submit_job`'s. A malformed list, or one sent with `campaign_id` (a resume counts nothing new), is refused by name.
   The tool docstrings and the answers' reason lists name `envelope_unit`.
+- **A facility's template is rendered, not read with regexes** (the 2026-12 code review; vault `Modules/handoff.md`
+  step 2, `pool.md`). `export_handoff` and a facility campaign render the template with jinja2 as its endpoint does
+  (a sandbox, StrictUndefined, strings JSON-quoted, the `shell_escape` filter, then `yaml.safe_load`) and read each
+  figure where parsl reads it. That replaces about 250 lines of regex. Every branch now resolves as the endpoint
+  resolves it for this config (the regex kept both branches it could not judge and took the larger). A value the
+  template computes from the config is read and counted (a computed `min_blocks` or idle exit had been unread, and
+  a computed pool bound `unbounded`). A template that does not render for the config is refused `template_unknown`
+  (a campaign: `unbounded`), naming Jinja's own error. A template that does not parse, or includes another file, is
+  refused `template_unknown` (a campaign: `mep`). A facility campaign counts the `drain_period` its template
+  renders (it had counted the one it sent). `tests/test_template_render.py` pins every figure that moved.
+  Review round 1 (`tests/test_template_render_r1.py`, each red before):
+  - **What only the endpoint knows is checked in the render** (`template_render._marked`, in the child; `names`
+    only collects names). `parent_config`, `mapped_identity` and `_GC` (and `user_runtime` in a handoff, round 2)
+    may only be printed as they are (`{{ _GC.env.HOME }}`, `{{ user_runtime.python_version }}`). Any other use is
+    refused (`template_unknown`; a campaign: `unbounded`), naming the name and its line: a test (`is defined`), a
+    filter (`| lower`, `| string`), a comparison, a `{% set %}`, a macro or a filter block. A filter that turns one
+    into text had let the template decide on it and read a figure from one branch.
+  - A figure under a mapping or key built from one of those names is unread (a provider map built from one had been
+    read as rendered).
+  - **The render is bounded and runs off the event loop.** It runs in a child Python (`python -I`), stopped after
+    10 s or 256 MB, and its output is capped at 1 MB. Each is refused, naming the bound. The result is kept per
+    template and config. `export_handoff` and `open_campaign` render in a worker thread. A template that never
+    finished had hung the server.
+  - A `min_blocks:` left empty, `~` or `null` is refused `unbounded` (it had crashed the terms).
+  - A template `scheduler_options` that sets the walltime or node count is refused `unbounded`, naming the line
+    (round 2 widened this to the caller's own allow-list). The scheduler takes it over the provider's own, so the
+    terms would have counted the wrong block.
+  - The accelerators the terms state are the ones the template renders (they had been the ones sent).
+  - A facility endpoint's idle window (the session meter's, and every "idle-releases after …") is what its template
+    renders for the config sent, under `engine.job_status_kwargs` where parsl reads it. It had been the first
+    `max_idletime:` line in the text, whatever the queue. Which size keys a facility takes is read from the names its
+    template looks up (it had been a regex).
+  - A canary still out when the server restarts is collected with the figures it was approved with, now kept in its
+    pending file. A legacy pending file whose template no longer renders stays listed, and is refused, naming why
+    (it had been dropped from the list while still billing).
+  - A refusal quoting facility text caps it at 200 characters. A render error no longer says "its endpoint renders
+    it the same way" where it is hpc-bridge's own bound.
+
+  Review round 2 (`tests/test_template_render_r2.py`, 64 of 71 red before; the 7 green are pins and guards):
+  - **Where hpc-bridge submits, the template is rendered with hpc-bridge's own client runtime** as `user_runtime`
+    (also `_GC.user_runtime`): exactly what its Globus Compute SDK sends with each batch
+    (`template_render.client_runtime`, computed once per process, part of the render's cache key, its host name and
+    Python build never quoted or stored). A session's block (its idle window, its size, the user endpoint's idle
+    exit) and a facility campaign use it. So globus-compute-endpoint's default template and the live Delta and Anvil
+    templates (read 2026-12-05, now test fixtures in `tests/mep_fixtures/live-2026-12-05/`) render as their
+    endpoint renders them: an Anvil campaign is offered, a Delta or stock-template one is refused `not_rendered`
+    for the single block it fixes (both had been `unbounded`, naming `_GC` or `user_runtime`).
+  - **A handoff on a template that decides on `user_runtime` is refused `client_runtime`** (new reason), naming
+    the line: the consumer submits from its own runtime, so the blocks, walltime and idle release cannot be told;
+    nothing was sent or asked; run_shell and open_campaign are not stopped. It had been `template_unknown`, "does
+    not render for this config … only the facility's endpoint knows".
+  - A `{% block %}` called again as `self.name()` no longer carries a name past the check (BLOCKER: a block's
+    output had been marked as printed, then used as a value).
+  - **A facility block's size is read from the rendered `exclusive`, cores and memory** (BLOCKER: it had been
+    whether the template looks up `exclusive` at all, so a template that fixed `exclusive: true` was costed as the
+    slice). Where the template does not render for the config, or renders one as unread, the whole node is costed:
+    a template that needs the account renders nothing before one is chosen, so the connect terms cost the whole node
+    until then. A template whose own default is `exclusive: true` now says "1 whole node" (it had said "the facility
+    template's own default — parsl's is the whole node"); the cost is the same.
+  - **A template's `scheduler_options` is checked on its rendered value against the list a caller's own lines
+    pass** (`handoff.template_directive`, replacing `size_directive`'s regexes, which missed `--time=`, `-t1:00:00`,
+    `--ntasks`, memory, GPUs, exclusive and placement). Lines the config sent itself are skipped: the terms size the
+    block from them. The four facility templates read 2026-12-05 pass with their defaults.
+  - **An assumption, stated:** a value printed as it is from `_GC.env`, `parent_config` or `mapped_identity` is
+    assumed to be a one-line plain scalar at the facility; one carrying YAML structure there is not seen.
+  - The render's child sets `RLIMIT_CPU` (11 s) on POSIX, so it ends should the server die first. Memory is read
+    for the child and its children (a Windows venv launcher), about every 0.02 s. A render a bound stopped is kept
+    as refused for 60 s, then retried; one whose process could not start or died is never kept.
+  - The refusal for `_GC.env` / `parent_config` / `mapped_identity` names what the endpoint fills in and says
+    run_shell is not affected. A literal Python cannot read (an integer over 4,300 digits) is refused as unread (it
+    had crashed). Facility values quoted in the `min_blocks` and fixed-value refusals are capped. The idle-window
+    words no longer claim the template sets none where hpc-bridge simply has not read one.
+  - No template render on the event loop: listing pending handoffs renders nothing; the connect terms, a handoff's
+    terms and a block's first idle and size reads render in a worker thread. A handoff's block size is read with no
+    client runtime (its consumer submits from its own).
+
+  Review round 3 (`tests/test_template_render_r3.py`, 29 of 31 red before; the 2 green are pins):
+  - **`_GC.user_runtime` is always the client's runtime** (BLOCKER): it reads a context key with a dot
+    (`"_GC.user_runtime"`), which no template can write or bind. Round 2 had rewritten it to the bare name, so a
+    template's own `{% set user_runtime %}`, `for`, `with` or macro parameter stood in for it (hpc-bridge read 1
+    where the endpoint reads 100). A template that binds the bare name reads its own binding, as on the endpoint.
+  - **The bare `user_runtime` is what the facility endpoint's version passes**: from globus-compute-endpoint 4.14
+    (round 4: it had said 4.15) a copy of its `DeprecatedTemplateVar` (no mapping, no length; a missing attribute
+    raises), before 4.14 the mapping itself and no `_GC`. Where the version is not known, the bare name may only be printed. `render` and
+    its callers take `endpoint_version` (the facility's metadata). `user_runtime is mapping` had read 1 where Anvil
+    4.16 and Delta 4.19 render 100.
+  - **A facility block's size counts the template's own rendered `scheduler_options` and `select_options`**: a
+    `#SBATCH --exclusive` or `--mem=0` there is a whole node, a `--gpus-per-node=4` four GPUs (a 4-core slice with no
+    GPUs had been costed); one built from what the endpoint fills in itself costs the whole node. Before an account
+    is set, a template that needs one says so: the size is "read from the facility's template once an account is set:
+    it renders nothing without one" (it had said "the facility template's own default"); still the whole node.
+  - The directive refusal says what the scheduler takes the line over (an account line: "the config's own account or
+    queue", not "walltime, node count…") and the way on (no handoff here; run_shell is not affected); a value the
+    endpoint fills in reads "builds scheduler_options from a value its endpoint fills in itself". Over-refusals of
+    lines that move no figure (`--constraint`, `--exclude`, `--time-min`, `--account`, `--partition`) are documented
+    as conservative; the list is not widened. The lines the check skips as sent are pinned: a registry entry's and
+    hpc-bridge's own, each counted by the terms or moving no figure.
+  - A template a handoff cannot read is refused with its cause and the way on ("send the key it names, or no
+    handoff here; run_shell is not affected"); an include says the facility does not publish the file; Python's
+    `sys.set_int_max_str_digits()` hint is no longer quoted.
+  - This machine's host name, Python build, compiler and platform are scrubbed in the render's child before any text
+    is cut (a cut build string had survived), and a YAML error quotes its line and problem, never PyYAML's snippet.
+
+  Review round 4 (`tests/test_template_render_r4.py`, 46 of 58 red before; the 12 green are pins):
+  - **A template naming `_GC` itself is refused, a macro too** (BLOCKER): jinja keeps a macro's name (and a namespace
+    assignment's) as a string, which the check never scanned, so `{% macro _GC() %}` left `_GC.user_runtime` reading
+    the client's runtime where the endpoint reads the macro (hpc-bridge read 1, the endpoint 100).
+  - **The versions:** `_GC` and the wrapped bare names from globus-compute-endpoint 4.14 (its CHANGELOG), not 4.15;
+    `_GC.env` only from 4.16. A template that uses `_GC.env` on an older endpoint (or `_GC` before 4.14) is refused
+    naming both versions, where a printed one had rendered a marker; the endpoint fails that render. The bare
+    `user_runtime`'s copy has the endpoint's `warn` (a no-op).
+  - **A REPL block's terms never understate what the template's own `scheduler_options` set**: parsl writes its own
+    `--nodes`, `--time` and `--ntasks-per-node` before them and its `--mem` only for mem_per_node, so a template's
+    `#SBATCH --mem=200G` on Anvil's `shared` bills 109 cores (the terms said 4; 54 with a Mem weight, not 5.95), a
+    `--nodes=4` four nodes, a `--time=48:00:00` 48 h (`UNLIMITED`: the charge not known); a `--mem-per-cpu`,
+    `--mem-per-gpu` or `--ntasks-per-node` line costs the whole node.
+  - Words: a memory raise reads "109 cores are billed for that much memory, not the 4 asked" (it had said "the block
+    asks for 109", where the wire sends 4); "account_first" only where the account is the name the render needs;
+    "Until an account is set, …" no longer repeats the size's words; a template line parsl writes after its own
+    "may take" over the config's (`--account`, `--mem`, …; "takes" stays for `--time`, `--nodes`,
+    `--ntasks-per-node`); a key the template needs reads "the facility's template needs `qos`, which this config does
+    not send … Send `qos` in user_endpoint_config and ask again" (it had read "'qos' is undefined — its endpoint
+    would refuse this config the same way — so …").
+
+  Review round 5 (`tests/test_template_render_r5.py`, 16 of 20 red before; the 4 green are pins):
+  - **More template lines counted, never below the bill**: a tab after `#SBATCH` / `#PBS` (the line had read as
+    empty: `\t--nodes=4` charged 4, not 16); a PBS `-l select=N` / `-l nodes=N` (N nodes, each the whole node its own
+    chunk may be); `-lwalltime=48:00:00` with no space (192, not 4); a node-count list (`--nodes=1,5,9,13`: 13);
+    `--mincpus`, `--ntasks`, `-n` and `--cpus-per-gpu` cost the whole node (a 4-core slice had been charged 4).
+  - A name an older endpoint does not pass reads "…the facility's endpoint runs 4.13, so what this template renders
+    there cannot be read here" (it had said the endpoint refuses the config: not so for `_GC is defined`).
+  - **Known limitation:** the spend meter (`cost._block_nodes`, the release estimates) still counts the config's nodes
+    and walltime, not a template line's; it needs the block's size stored at provision.
+- **`jinja2` is a core dependency** (`>=3.1.6,<3.2`, the range globus-compute-endpoint 4.18 renders with; it was a
+  dev extra).
 - **One row's engine in its own module** (internal; the 2026-12 code review's S9; vault `Modules/row_engine.md`). The
   template and its lint, the wrapper a row runs on its worker, its result line and the reads of results by REST moved
   unchanged from `batch.py` into `row_engine.py`, which batch phase 1 and campaign pools both import. `batch.py` keeps
@@ -143,6 +366,22 @@ installed plugin only when that version changes); git tags mark releases.
   the tool counts: 14 by default, 20 with `HPC_BRIDGE_REACH=1`); `Reference/Configuration.md` names every
   environment variable the code reads; the user docs give the right defaults for `HPC_BRIDGE_CHARGE_FACTOR` (unset:
   "not known" once a billed block has run, never 0), `HPC_BRIDGE_MAX_TASK_S` and `HPC_BRIDGE_STATE_DIR`.
+- **Two docstrings say what holds**: `envs`' env build claim (one rename keeps the path from ever holding a half-built
+  env; without `flock` one interleaving of two builds is left, as the vault's `envs` note warns; it had said
+  "correctness needs no lock") and `config`'s scope (most variables are read there, the rest named in
+  `Reference/Configuration.md`; it had said "every environment variable", and a test now holds the note to the code).
+
+### Testing
+- **The claim that the canary's reads fit a 3 s `qstat` is corrected; the product's behaviour is unchanged.** The
+  reads' budget (`runner.CANARY_READS_S`, 4 s) counts whole seconds, so a read is guaranteed at least 3 s. A slower
+  read may be cut, and then that canary reports the remaining walltime as unknown and the next canary reads it again.
+  The comment, the vault (`Modules/runner.md`, `session_shell.md`) and the test now say so. The test's 3 s `qstat` had
+  been cut whenever a second ticked before the read started (CI, py3.14). Whether 3 s reads should always fit is left
+  open: it would change the budget, which a review had tuned.
+- **The probe's time-up test no longer races bash's whole-second clock**
+  (`test_7a_the_tests_stop_when_their_time_is_up_and_say_so`). It had cut the budget to 1 s and slept 2 s, so a
+  `SECONDS` tick before the first test started none (~1% of runs). Now the test moves the probe's clock on by the real
+  budget instead of sleeping.
 
 ## 0.1.29 — 2026-12-05 — starting reach work is opt-in (`HPC_BRIDGE_REACH=1`; 14 tools by default); swarms bound to their facility at sign-in, one meter and a durable "started" message (live on Aurora)
 

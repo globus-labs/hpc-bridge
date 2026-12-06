@@ -204,19 +204,15 @@ _NOT_PROVEN = {
     "soft_absent": REAL_TEMPLATE.replace(SOFT_LINE, ""),
     "soft_zero": REAL_TEMPLATE.replace(SOFT_LINE, "idle_heartbeats_soft: 0\n"),
     "soft_bool": REAL_TEMPLATE.replace(SOFT_LINE, "idle_heartbeats_soft: true\n"),
-    "soft_computed": REAL_TEMPLATE.replace(SOFT_LINE, "idle_heartbeats_soft: {{ IDLE_SOFT | default(10, true) }}\n"),
-    "heartbeat_computed": REAL_TEMPLATE.replace(SOFT_LINE,
-                                                SOFT_LINE + "heartbeat_period: {{ hb_s | default(30) * 2 }}\n"),
-    # a branch hpc-bridge cannot judge may not render: then the key is absent (the engine's 0: no idle exit at all)
-    "soft_in_an_unjudged_branch": REAL_TEMPLATE.replace(
+    # what only the endpoint knows when it renders (its environment): never guessed
+    "soft_from_the_endpoint": REAL_TEMPLATE.replace(SOFT_LINE, "idle_heartbeats_soft: {{ _GC.env.SOFT }}\n"),
+    # a branch the config does not take (the manager JSON-quotes strings: `queue == "debug"` is false): no idle exit
+    "soft_in_a_branch_not_taken": REAL_TEMPLATE.replace(
         SOFT_LINE, '{% if queue == "debug" %}\n' + SOFT_LINE + "{% endif %}\n"),
-    # ... or, for the heartbeat, the engine's 30 s against the branch's 60: which one runs is not known
-    "heartbeat_in_an_unjudged_branch": REAL_TEMPLATE.replace(
-        SOFT_LINE, SOFT_LINE + '{% if queue == "debug" %}\nheartbeat_period: 60\n{% endif %}\n'),
     # indented under engine: it is the executor's, not the endpoint's
     "soft_indented": REAL_TEMPLATE.replace(SOFT_LINE, "").replace(ENGINE_LINE, ENGINE_LINE + "  " + SOFT_LINE),
-    "min_blocks_computed": REAL_TEMPLATE.replace("min_blocks: {{ min_blocks | default(0) }}",
-                                                 "min_blocks: {{ min_blocks | default(1, true) }}"),
+    "min_blocks_from_the_endpoint": REAL_TEMPLATE.replace("min_blocks: {{ min_blocks | default(0) }}",
+                                                          "min_blocks: {{ _GC.env.MIN_BLOCKS }}"),
 }
 
 
@@ -227,7 +223,7 @@ async def test_d6_is_still_refused_where_the_template_fixes_no_idle_exit(tmp_pat
     else:
         app = await _polaris(tmp_path, monkeypatch, template=_NOT_PROVEN[case])
     uec = {**LOAM_UEC, "min_blocks": 1}
-    if case == "min_blocks_computed":
+    if case == "min_blocks_from_the_endpoint":
         uec.pop("min_blocks")
     for confirm in (False, True):
         out = await _export(app, uec, confirm_spend=confirm)
@@ -236,11 +232,42 @@ async def test_d6_is_still_refused_where_the_template_fixes_no_idle_exit(tmp_pat
         notice = out.notice or ""
         assert "min_blocks" in notice and "min_blocks: 0" in notice, notice
         assert "S3" not in notice and "until spike" not in notice, notice
-        if case == "min_blocks_computed":   # Polaris's idle exit is fixed here: the reason is the count, said truly
-            assert "computes" in notice and "fixes no idle exit" not in notice, notice
+        if case == "min_blocks_from_the_endpoint":   # Polaris's idle exit is fixed here: the reason is the count
+            assert "only its endpoint knows" in notice and "fixes no idle exit" not in notice, notice
         else:
             assert "fixes no idle exit" in notice, notice
     assert app.runners.built == []
+
+
+@pytest.mark.parametrize("case, template, usual", [
+    ("soft_with_a_boolean_default",
+     REAL_TEMPLATE.replace(SOFT_LINE, "idle_heartbeats_soft: {{ IDLE_SOFT | default(10, true) }}\n"), "about 6 min"),
+    ("heartbeat_computed",
+     REAL_TEMPLATE.replace(SOFT_LINE, SOFT_LINE + "heartbeat_period: {{ hb_s | default(30) * 2 }}\n"), "about 12 min"),
+    ("heartbeat_in_a_branch_not_taken",
+     REAL_TEMPLATE.replace(SOFT_LINE, SOFT_LINE + '{% if queue == "debug" %}\nheartbeat_period: 60\n{% endif %}\n'),
+     "about 6 min"),
+], ids=["soft_with_a_boolean_default", "heartbeat_computed", "heartbeat_in_a_branch_not_taken"])
+async def test_d6_reads_an_idle_exit_the_template_computes_as_it_renders(tmp_path, monkeypatch, case, template, usual):
+    """The regex reader refused these (a value it could not read, a branch it could not judge); the render reads what
+    the endpoint renders for this config: the exit is proven, said as the usual end, and the bound is unchanged."""
+    app = await _polaris(tmp_path, monkeypatch, template=template)
+    out = await _export(app, {**LOAM_UEC, "min_blocks": 1})
+    assert out.phase == "needs_confirmation", (case, out)
+    assert "usually" in out.terms.basis and usual in out.terms.basis, out.terms.basis
+
+
+async def test_d6_counts_a_min_blocks_the_template_computes_as_it_renders(tmp_path, monkeypatch):
+    """`default(1, true)` turns the 0 hpc-bridge sends into 1: Polaris's idle exit is fixed, so the pool is allowed — its
+    held block counted a full walltime after the last result, as a min_blocks the caller sends is."""
+    template = REAL_TEMPLATE.replace("min_blocks: {{ min_blocks | default(0) }}",
+                                     "min_blocks: {{ min_blocks | default(1, true) }}")
+    app = await _polaris(tmp_path, monkeypatch, template=template)
+    computed = await _export(app, LOAM_UEC)
+    assert computed.phase == "needs_confirmation" and computed.terms.min_blocks == 1, computed
+    assert computed.user_endpoint_config["min_blocks"] == 0, "sent as 0; the template renders 1"
+    sent = await _export(await _polaris(tmp_path / "b", monkeypatch), {**LOAM_UEC, "min_blocks": 1})
+    assert computed.terms.worst_case == sent.terms.worst_case, (computed.terms, sent.terms)
 
 
 # ---- SSH: unchanged (a guard, green on main too) ----------------------------------------------------------------------

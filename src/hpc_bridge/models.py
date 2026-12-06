@@ -243,7 +243,7 @@ class EnvInfo(BaseModel):
 @dataclass(frozen=True)
 class TermsOrigin:
     """Where the bound facility's DEFAULT terms came from, recorded when it is bound (connect_facility, or the startup
-    pin): read by notices._block_terms for every block of that binding."""
+    pin): read by terms.block_terms for every block of that binding."""
 
     partition: DefaultSource = "registry"   # the default partition's source (facility_template is decided per block)
     account_needed: bool | None = None      # the registry entry's account_required; None: a facility you bring yourself
@@ -653,7 +653,7 @@ class EndpointStatus(_OmitsNullReason):
     preauth_command: str | None = None
     # stop_endpoint while Jobs-mode jobs of ours can still bill (batch phase 2a): each one — its scheduler id, state and
     # what it can still bill. needs_confirmation asks stop_endpoint(jobs="cancel"|"keep"); a stop that kept them names
-    # them here (draining, never down).
+    # them here (draining, never down), and so does teardown_endpoint, which never ends one.
     jobs: list[JobInfo] = Field(default_factory=list)
     # stop_endpoint / teardown_endpoint while an endpoint handoff (export_handoff, batch phase 2b) of this endpoint is
     # unexpired, or its canary is still out: each one. On an endpoint hpc-bridge stood up, needs_confirmation asks
@@ -674,6 +674,9 @@ class EndpointStatus(_OmitsNullReason):
     # (not on the wire) the block part refused this call's arguments and set nothing — so the env asked with them is
     # not applied either (block environments, review R2-S1: never read from the notice's words)
     _nothing_set: bool = PrivateAttr(default=False)
+    # (not on the wire) a stop's or teardown's needs_confirmation: the answers it asks for (`swarms`, `handoffs`,
+    # `campaigns`, `jobs`), so the whole call can be named (server._whole_call) — never read from the notice's words
+    _asks: tuple[str, ...] = PrivateAttr(default=())
 
 
 # ---- batch phase 1 (vault `Planned/Batch and swarm execution.md`) ----------------------------------------------------

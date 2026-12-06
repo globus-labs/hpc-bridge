@@ -3740,14 +3740,14 @@ def test_total_session_spend_sums_only_billable_shapes(monkeypatch):
 
 
 def test_worker_notice_flags_dill_skew(monkeypatch):
-    import hpc_bridge.server as srv
+    from hpc_bridge.notices import block
 
-    monkeypatch.setattr("hpc_bridge.notices._local_dill", lambda: "0.3.9")
-    skewed = srv._worker_notice(
+    monkeypatch.setattr(block, "_local_dill", lambda: "0.3.9")
+    skewed = block._worker_notice(
         CanaryResult(ok=True, worker_host="a070", worker_python="3.11.7", worker_dill="0.3.8")
     )
     assert "a070" in skewed and "skew" in skewed and "0.3.8" in skewed and "0.3.9" in skewed
-    matched = srv._worker_notice(CanaryResult(ok=True, worker_dill="0.3.9"))
+    matched = block._worker_notice(CanaryResult(ok=True, worker_dill="0.3.9"))
     assert matched and "skew" not in matched
 
 
@@ -4557,7 +4557,7 @@ async def test_submission_notice_never_fails_the_command(monkeypatch):
 
 def test_long_work_advice_puts_the_spend_on_a_batch_job():
     from hpc_bridge.dispatch import failure_outcome
-    from hpc_bridge.notices import _running_outcome
+    from hpc_bridge.notices.outcomes import _running_outcome
 
     mep = FakeFacility()
     mep.supported_shapes = ("compute",)  # a compute-only facility: a batch job comes from inside the block, same rule

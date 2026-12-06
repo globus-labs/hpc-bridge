@@ -1,0 +1,98 @@
+{# test fixture: the globus-cluster testbed's facility endpoint (gce 4.15), its published user_config_template as get_endpoint_metadata gave it, read-only, 2026-12-05. Kept on line 1 so the lines and the render are as fetched. #}# Managed by Ansible (globus-admin roles/globus_compute_mep). Edit the role, not this file.
+#
+# THIS IS THE MEP's TEMPLATE, NOT ANSIBLE's. Every double-brace expression below is
+# evaluated by the multi-user endpoint at task time, against the user_endpoint_config the
+# CLIENT submits. It is therefore shipped with `copy:`, never `template:` — running it
+# through Ansible's Jinja would consume these markers at deploy time and bake every
+# client-supplied value to its default, silently ignoring whatever the client asked for.
+#
+# NEVER write a bare empty double-brace pair in these comments. A leading '#' is a YAML
+# comment, NOT a Jinja one: Jinja parses this entire file, comment lines included, and an
+# empty expression makes it reject the whole template with "Expected an expression, got
+# 'end of print statement'" (exit 78, EX_CONFIG). A comment describing that hazard is how
+# this file broke once already.
+#
+# Shape mirrors hpc-bridge's _SLURM_TEMPLATE so the client sends one config to either
+# endpoint: `compute` is the discriminator, false = run on the login node, true = submit to
+# Slurm. Client-supplied keys: provider_type, compute, partition, account, walltime,
+# nodes_per_block, max_workers_per_node, worker_init, init_blocks, max_blocks (`interface`
+# is accepted and ignored). Topology since 2026-10-01: six Sparks, 20 cores each, partitions
+# main and backfill, DefaultTime 1 h (D-053); the schema carries the limits.
+# Top-level, not under engine: each user endpoint applies only its own config's amqp_port, so
+# without this line they would use the service default (5671) while the manager uses 443.
+amqp_port: 443
+engine:
+  type: GlobusComputeEngine
+  run_in_sandbox: true
+  max_workers_per_node: {{ max_workers_per_node | default(2) }}
+  # THE ADDRESS THE WORKERS CONNECT BACK TO. The user endpoint runs on globus1 (login node);
+  # its workers run inside Slurm jobs on the Sparks, which reach globus1 over the private LAN
+  # as 10.123.0.1. A literal is used on purpose (the config loader passes a string through
+  # unchanged -- AddressDispatcher in globus_compute_endpoint/endpoint/config/dispatch.py):
+  # address_by_interface on globus1's single NIC would pick the CAMPUS address first, and
+  # address_by_hostname resolves to 127.0.1.1 via /etc/hosts. Both are wrong here. The old
+  # `interface` client key named a Spark-only NIC (enP7s7) and is ignored since 2026-10-01.
+  address: "10.123.0.1"
+  job_status_kwargs:
+    max_idletime: 600.0
+    strategy_period: 30
+  provider:
+    # ALWAYS SlurmProvider. LocalProvider was removed deliberately (see the schema, which
+    # rejects compute:false outright): work run through a LocalProvider executes inside the
+    # user-endpoint process, which lives in /system.slice/globus-cluster-mep.service — NOT
+    # user.slice. Measured, not assumed. That means neither Slurm's --mem enforcement nor
+    # memory_guard's 24G user.slice wall (D-028) applies to it, on the node that is also the
+    # Slurm controller, NFS server and Globus endpoint. That is the exact shape of the leak
+    # that took globus1 down on 2026-08-04.
+    type: {{ provider_type | default("SlurmProvider" | tojson) }}
+    partition: {{ partition | default("main" | tojson) }}
+{% if (account | default("")) not in ("", '""') %}
+    # Emitted ONLY when non-empty: --account is optional (Slurm uses the default account, `lab` for the -gc
+    # aliases), and passing an empty one makes sbatch reject the job. AccountingStorageEnforce is
+    # associations,limits,qos,safe (2026-10-13), so an account the person isn't in is refused.
+    account: {{ account }}
+{% endif %}
+    walltime: {{ walltime | default("00:30:00" | tojson) }}
+    nodes_per_block: {{ nodes_per_block | default(1) }}
+    # QUOTE THE DEFAULT, NOT THE VARIABLE — this is the opposite of the obvious thing.
+    # The MEP already runs every CLIENT-supplied string through json.dumps() in
+    # _sanitize_user_opts ("this will enforce double quoted YAML strings"), so a value that
+    # arrives from the client is ALREADY a quoted YAML scalar. Piping it through tojson
+    # again double-encodes it: the endpoint rendered type: "\"LocalProvider\"" and rejected
+    # the config with '"LocalProvider" could not be found'.
+    #
+    # A literal default written here does NOT pass through that sanitiser, so it must be
+    # quoted by us — and it must be, because this one contains "||" and "[", which YAML
+    # reads as a block-scalar indicator and a flow sequence.
+    #
+    # `x | default(y | tojson)` satisfies both: supplied values stay untouched (already
+    # quoted), and only the fallback literal gets quoted.
+    #
+    # The version pin below is load-bearing and must equal globus_compute_mep_version.
+    # It installs UNCONDITIONALLY rather than behind a `command -v` presence check: the
+    # old guard skipped an existing venv, so a worker venv holding 4.13.0 silently stayed
+    # there while the endpoint ran 3.14.0, and every Slurm job died at worker startup.
+    # uv makes the reinstall a fast no-op when the version already matches.
+    # The venv is named by architecture: it lives on NFS, the workers run on arm64 Sparks, and
+    # a venv once created from the x86 login node would otherwise be kept forever by the
+    # `[ -d ]` guard and fail every job at import time.
+    # The venv is made with --python 3.12 (vault Changes/79). With none, uv takes the newest
+    # uv-managed Python the person has installed (`uv python install 3.13`, as the users' quick
+    # start shows) over the Spark's own 3.12, and a 3.12 client's functions die unpickling in a 3.13
+    # worker with nothing but WorkerLost to show for it (D-055). A venv that already exists is
+    # kept as it is: only new ones change.
+    worker_init: {{ worker_init | default("v=$HOME/hpc-bridge/gce-venv-$(uname -m); [ -d $v ] || uv venv --python 3.12 $v; . $v/bin/activate; uv pip install -q globus-compute-endpoint==4.15.0" | tojson) }}
+    # The node's GPU, asked for by name (vault Changes/71). Every block holds a whole Spark (exclusive: Parsl's own
+    # default, written here because the GPU's reasoning rests on it), so the job is allocated the GPU either way. But
+    # Slurm gives a step only the GRES its job asked for, "except those implicitly requested when a job is exclusive"
+    # (srun(1), Slurm 23.11.4), and the workers are a step (SrunLauncher). Without --gres they had no /dev/nvidia0
+    # (ConstrainDevices=yes): nvidia-smi found no device and CUDA none (cuInit 100), while the job held the node's GPU
+    # and was charged for it (job 1226, measured 2026-10-12). Parsl writes it as `#SBATCH --gres=gpu:1`. Every node
+    # of main and backfill has its one GPU (gres.conf), so this keeps no job off a node it could have had.
+    exclusive: true
+    gres: "gpu:1"
+    launcher:
+      type: SrunLauncher
+    init_blocks: {{ init_blocks | default(0) }}
+    min_blocks: 0
+    max_blocks: {{ max_blocks | default(1) }}

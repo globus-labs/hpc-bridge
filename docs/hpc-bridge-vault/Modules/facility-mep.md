@@ -10,7 +10,8 @@
 - **`from_entry(entry, account=…)`** — builds one from a catalog entry carrying `compute_mep_uuid` ([[Facility catalog]]): the pinned `compute.interface` and `compute.env_setup` (→ `worker_init`) plus the tunables `defaults.*` (partition, walltime, workers, nodes, **`init_blocks`** — the warm-block knob — `max_blocks`) and the account when given (the startup-pin path's `HPC_BRIDGE_ACCOUNT`; the agentic path supplies it per user via `ensure_endpoint_up(account=…)`). The constructor **drops empty/None values**: the manager `json.dumps`'s every string, so an `account: ""` would arrive as the truthy two-char string `'""'` and `sbatch` would reject an empty `--account`. The entry's `account_required` tells `_connect_mep` whether to ask for one at all.
 - **`provision(profile)`** — does **no work**: returns `EndpointHandle(endpoint_id=<catalogued UUID>, reused=True)` (there was never anything to bootstrap; the connect result reports a zero-SSH attach). There is no `bootstrap`, no `teardown`, no `login_exec`.
 - **`manager_online(endpoint_id)`** — a best-effort web check that **degrades to `True` on any error**: the authoritative liveness signal on a MEP is the dispatch [[Warmth, the canary & cold-start|canary]], so a status-API hiccup — or a foreign-endpoint read we aren't authorized for — must not strand us as `provisioning`. A manager that *reports* offline is still honoured: `_connect_mep` returns `failed` naming the facility as the owner, and `poll_task`'s ORPHANED check ([[The MCP tools]]) keys on it.
-- **`load_template()`** — reads the facility's published template contract once, best-effort (schema, endpoint version, display name); a failure leaves a note for the connect result, "facility template not readable (…): sending the entry's config as-is". When the failure is the stored Globus login that Globus refuses to renew ([[login]] `login_expired`), the note says so instead and names `authenticate(force=True)`: live 2026-10-14 the bare note hid a dead login while the attach carried on.
+- **`idle_release_s(uec)`** — the block's idle-release window for the compute config `uec`: the registry entry's `max_idletime_s` where it states one, else what the facility's template renders for what this facility receives (`template_idle_s(template, dispatch_uec(uec))`, with hpc-bridge's own client runtime as `user_runtime`, read under `engine.job_status_kwargs` where parsl reads it, [[template_render]]), else None, said as unknown. Rendered per config, because a template can set the window by queue. [[context]] `_idle_release_s` reads it for the session meter and every "idle-releases after …"; [[warmth]] `_provision` reads it first (`warm_template_reads`, in a thread), so the render is cached by the time the meter asks.
+- **`load_template()`** — reads the facility's published template contract once, best-effort (template text, schema, endpoint version, display name), then renders the template once for no config in a worker thread, so a first notice finds it cached. A failure leaves a note for the connect result, "facility template not readable (…): sending the entry's config as-is". When the failure is the stored Globus login that Globus refuses to renew ([[login]] `login_expired`), the note says so instead and names `authenticate(force=True)`: live 2026-10-14 the bare note hid a dead login while the attach carried on.
 - **`config_template(profile)`** — `("", user_opts)`: only the compute-shape `user_endpoint_config` defaults; the template slot is empty because the *facility* owns the template (`_shape_runtime` reads element `[1]` only). `shape_config("compute")` ([[shapes]]) merges `compute=True` over these.
 - **`scratch_root`** — kept in worker-side form (`$HOME/.hpc-bridge`), expanded by the mapped user's shell through `Session.quoted_state_dir` ([[session_shell]]); we cannot know the local username client-side.
 
@@ -33,14 +34,32 @@
 > Only the facility template's own keys size its block. `takes_size_key`: a STRICT schema must
 > list the key (under its `key_map` name — `cores_per_node`, `mem_per_node`, `gpus_per_node` and `exclusive` are now
 > renameable); where the published template was read (`template_text`, by `load_template`) it must also render it
-> (`renders`, `{{ key …`: review round 2 — a schema listing, or the registry entry sending the key, is no
-> evidence the template uses it). With no template read, the schema listing it or the registry entry sending it
+> (`renders`: a name the template looks up, [[template_render]] `names`; review round 2 — a schema listing, or the
+> registry entry sending the key, is no evidence the template uses it; a template that does not parse renders
+> nothing). With no template read, the schema listing it or the registry entry sending it
 > (`defaults.extra`) lets the request through. Anything else is refused — "this facility's endpoint sets the block
 > size: …" — never dropped.
 > `partitions` (from the entry's `defaults.partitions`) validates a request and prices it; there is no default slice
 > (the entry's defaults are the facility's). `block_size` reads the size from what the facility RECEIVES
-> (`dispatch_uec`, key_map undone): a slice only when `exclusive: false` reaches a template that renders it, on a
-> partition the entry calls per-core (review round 2); a curated whole-node partition is whole, and is sent
+> (`dispatch_uec`, key_map undone), as its template RENDERS it (`_rendered_size`, with hpc-bridge's own client
+> runtime; review round 2 of the jinja work): a slice only where the rendered `exclusive` is false, and the cores and
+> memory the template renders where they differ from the ones sent, and its rendered `scheduler_options` and
+> `select_options` as the block runs with them (`resources.options_size` counts `--exclusive`, `--mem=0` or
+> `place=excl` as a whole node, and the GPUs a line asks for; round 3 of the jinja review). Round 4: parsl's job script
+> writes its own `--nodes`, `--time` and `--ntasks-per-node` BEFORE the template's lines and its `--mem` only where
+> mem_per_node renders, so a template's own `--mem=<n>` is the block's memory where it renders no mem_per_node (Slurm
+> bills its cores' share: 200 GB is 109 cores on Anvil's `shared`), a `--nodes=N` and a longer `--time` are counted by
+> the terms (an unreadable one, `UNLIMITED`, leaves the charge not known; on PBS a `-l select=N` / `-l nodes=N` is
+> N nodes), and a line read nowhere here — a memory per CPU or GPU, a CPU or task count (`--mincpus`, `--ntasks`,
+> `--cpus-per-gpu`, `--ntasks-per-node`), a PBS chunk of its own — costs the whole node (`why_whole` `unsized`). Where the template does
+> not render for the config, or renders one of those as unread, the block is the whole node, never the slice; where
+> the name it fails on is the account and none is set yet, the terms say so (`why_whole` `account_first`: "read from
+> the facility's template once an account is set: it renders nothing without one"; any other failure says nothing
+> of the account). The render is the one the idle
+> window reads (the same request), and [[warmth]] `warm_template_reads` makes it in a thread before a block starts.
+> A handoff's terms read it with no client runtime (`block_size(consumer=True)`, in a worker thread): the consumer
+> submits from its own.
+> A slice also needs a partition the entry calls per-core (review round 2); a curated whole-node partition is whole, and is sent
 > `exclusive: true` (where the template takes it) and none of the entry's `cores_per_node`/`mem_per_node`; else the
 > template's own default, costed as a whole node (review round 1). Several nodes are not offered. The Anvil entry
 > sends no `exclusive` (round 2: on every partition it read as a slice, `wide` and `gpu` too). A memory above the
