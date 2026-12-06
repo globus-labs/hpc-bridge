@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import sqlite3
 import subprocess
@@ -46,6 +47,19 @@ def _owner(pid: int | None = None, host: str = "laptop"):
     from hpc_bridge.ledger import Owner
 
     return Owner(host=host, pid=os.getpid() if pid is None else pid)
+
+
+def _row_of(script: str) -> tuple[int, int] | None:
+    """The (row, attempt) a sent script runs, read from its header (`row_engine.task_script`: one `__hb_<NAME>=` line
+    per value, before the wrapper); None for a script that is not a row's."""
+    index = re.search(r"^__hb_INDEX=(\d+)$", script, re.M)
+    attempt = re.search(r"^__hb_ATTEMPT=(\d+)$", script, re.M)
+    return (int(index.group(1)), int(attempt.group(1))) if index and attempt else None
+
+
+def _sends(commands: list[str], index: int, attempt: int | None = None) -> int:
+    """How many of the sent scripts run row `index` (that attempt, when given)."""
+    return sum(1 for c in commands if (r := _row_of(c)) and r[0] == index and attempt in (None, r[1]))
 
 
 def _ledger(tmp_path: Path):
@@ -441,7 +455,7 @@ async def test_submit_unknown_never_resubmitted():
     st = await server._status(app, out.batch_id, detail="page")
     row0 = next(r for r in st.results if r.index == 0)
     assert row0.state == "submit_unknown" and st.counts.submit_unknown == 1
-    assert sum("/tasks/0/attempt-" in c for c in runner.commands) == 1
+    assert _sends(runner.commands, 0) == 1
 
     app2, _rt2, runner2 = await _batch_app(workers=4)
     # Another block. On the same endpoint and config this would be the first half's block, whose window (3) its rows
@@ -454,10 +468,10 @@ async def test_submit_unknown_never_resubmitted():
     for i in (1, 2):
         runner2.futures[i].finish(_ok_report(i))
     await batch.tick(app2, out2.batch_id)
-    assert sum("/tasks/0/attempt-" in c for c in runner2.commands) == 1   # not while a stray task may be it
+    assert _sends(runner2.commands, 0) == 1   # not while a stray task may be it
     runner2.group_tasks.remove(stray)
     await batch.tick(app2, out2.batch_id)
-    assert sum("/tasks/0/attempt-2" in c for c in runner2.commands) == 1  # reconciled: attempt 2, once
+    assert _sends(runner2.commands, 0, attempt=2) == 1  # reconciled: attempt 2, once
 
 
 def test_mep_clock_starts_at_block_evidence():
@@ -494,7 +508,7 @@ async def test_presumed_keeps_slot_never_retried(monkeypatch):
     assert len(runner.futures) == 2                                   # slots held: no refill, no retry
     runner.futures[0].fail(TaskExecutionFailed("parsl.executors.high_throughput.errors.ManagerLost: gone", "0"))
     await batch.tick(app, out.batch_id)
-    assert len(runner.futures) == 3 and "attempt-2" in runner.commands[-1]   # retried on evidence, attempt 2
+    assert len(runner.futures) == 3 and _row_of(runner.commands[-1])[1] == 2   # retried on evidence, attempt 2
 
 
 def test_collector_reads_raw_task_batch():
@@ -594,7 +608,7 @@ async def test_restart_resumes_only_with_confirm_spend(tmp_path):
     assert nocf.phase == "needs_confirmation" and len(runner2.futures) == 0, nocf
     res = await server._run_batch(app2, batch_id=out.batch_id, confirm_spend=True)
     assert res.phase in ("admitting", "waiting") and len(runner2.futures) == 1   # row 3 still holds its slot
-    assert "/tasks/4/attempt-1" in runner2.commands[-1]
+    assert _row_of(runner2.commands[-1]) == (4, 1)
 
 
 async def test_poll_task_resolves_a_globus_uuid_from_the_ledger():
@@ -1203,7 +1217,7 @@ async def test_a_non_idempotent_unknown_submit_is_never_resent_nor_called_lost_o
     await batch.tick(app, out.batch_id)
     t = app.ledger.task(out.batch_id, 0)
     assert t["state"] == "submit_unknown" and t["unheld"] is None, t
-    assert sum("/tasks/0/attempt-" in c for c in runner.commands) == 1
+    assert _sends(runner.commands, 0) == 1
     assert batch.unknown_note(app) is not None
 
 
@@ -1471,7 +1485,7 @@ async def test_an_unwritable_results_dir_fails_the_row_with_its_cause(tmp_path, 
                                       results_dir=str(tmp_path / "out"), idempotent=True)
         for _ in range(6):
             await batch.tick(app, out.batch_id)
-        sends = sum("/tasks/0/attempt-" in c for c in runner.commands)
+        sends = _sends(runner.commands, 0)
         t = app.ledger.task(out.batch_id, 0)
         assert sends == 1 and t["state"] == "failed", (sends, t["state"], t["attempt"])
         assert "Permission denied" in (t["settled_by"] or "") + (t["evidence"] or ""), t
@@ -1656,7 +1670,7 @@ async def test_submit_unknown_is_not_resent_while_its_copy_in_an_old_group_is_pe
         await batch.tick(app, out.batch_id)
     second = app.batches[out.batch_id].runner
     assert second is not first
-    assert not any("/tasks/0/attempt-2" in c for c in second.commands), "row 0 resent while its first copy may run"
+    assert _sends(second.commands, 0, attempt=2) == 0, "row 0 resent while its first copy may run"
     assert set(app.ledger.task_groups(out.batch_id)) == {first.task_group_id, second.task_group_id}
 
 

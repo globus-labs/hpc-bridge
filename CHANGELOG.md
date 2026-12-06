@@ -92,6 +92,11 @@ installed plugin only when that version changes); git tags mark releases.
   phase 1's engine. The batch helpers pool calls have public names (`batch.refused`, `journal`, `event`,
   `change_key`, `env_rec`, `batch_env`, `task_result`, `new_id`, `lookup_client`; `row_engine.RESULTS_DIR`,
   `group_tasks`, `shell_fields`, `decode_b64`).
+- **The row wrapper's bash is a real file** (internal; S9). It is `src/hpc_bridge/row_wrapper.sh`, shipped in the
+  wheel and read once at import with `importlib.resources`: edit it, then restart the server. A row now sends the
+  wrong-block guard, one shell-quoted `__hb_<NAME>=` line per value, then the file's code, the same for every row.
+  No value is spliced into the code any more (the `@@NAME@@` replace chain is gone). Whole-line comments are not sent,
+  so a row's script is smaller than before (26–29 KB, was 28–38 KB). A missing file fails the import naming its path.
 
 ## 0.1.29 — 2026-12-05 — starting reach work is opt-in (`HPC_BRIDGE_REACH=1`; 14 tools by default); swarms bound to their facility at sign-in, one meter and a durable "started" message (live on Aurora)
 

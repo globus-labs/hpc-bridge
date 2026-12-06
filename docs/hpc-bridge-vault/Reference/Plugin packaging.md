@@ -22,7 +22,7 @@ scripts/fresh_user_session.sh    # the same, AS A FRESH USER: scratch token + st
 ```
 
 > [!note] In-repo development vs an installed plugin
-> The repo's `.mcp.json` launches the server with `uv run` (not `uvx`, which served stale builds — see `[tool.uv] cache-keys` in `pyproject.toml`), and `.claude/settings.local.json` (gitignored) may carry the maintainer's env (e.g. `HPC_BRIDGE_SEARCH_INDEX`) that an installed plugin never sees — `scripts/fresh_user_session.sh` deliberately strips such overrides so the built-in defaults are what gets exercised. "No hpc-bridge tools" in a session means a server boot crash (check stderr), not "disabled".
+> The repo's `.mcp.json` launches the server with `uv run` (not `uvx`, which served stale builds — see `[tool.uv] cache-keys` in `pyproject.toml`, which lists every non-Python file the package reads too: the catalog's `*.yaml` and the batch row wrapper `row_wrapper.sh`, [[row_engine]]), and `.claude/settings.local.json` (gitignored) may carry the maintainer's env (e.g. `HPC_BRIDGE_SEARCH_INDEX`) that an installed plugin never sees — `scripts/fresh_user_session.sh` deliberately strips such overrides so the built-in defaults are what gets exercised. "No hpc-bridge tools" in a session means a server boot crash (check stderr), not "disabled".
 
 > [!note] The `integration` extra
 > Core deps are just `mcp` / `pydantic` / `pyyaml`. `globus-compute-sdk` (and, Linux-only, `globus-compute-endpoint`) live in the optional `integration` extra — unit tests are hermetic and don't need it. `globus_sdk` comes transitively (used for the Search index query and `get_endpoints`).

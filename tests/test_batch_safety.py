@@ -25,7 +25,7 @@ from pathlib import Path
 import pytest
 
 from hpc_bridge import row_engine
-from tests.test_batch_phase1 import _BASH, _batch_app, _BatchRunner, _ok_report, _owner, _start
+from tests.test_batch_phase1 import _BASH, _batch_app, _BatchRunner, _ok_report, _owner, _row_of, _start
 
 # ---- #15 (C1): the template lint --------------------------------------------------------------------------------------
 
@@ -215,7 +215,6 @@ async def test_r2_a_row_whose_pipes_could_not_be_made_goes_back_and_the_batch_pa
     on, sending row after row to the same broken node. As a lock-dir refusal does: back to the backlog, the batch
     paused, the cause named."""
     import base64
-    import re
 
     from hpc_bridge import batch
     from tests.test_batch_sizing_r2 import _app_with, _measure, _run
@@ -228,8 +227,7 @@ async def test_r2_a_row_whose_pipes_could_not_be_made_goes_back_and_the_batch_pa
     for _ in range(3):
         for cmd, f in list(zip(runner.commands, runner.futures, strict=True)):
             if not f.done():
-                idx = int(re.search(r"HPCB_ROW_INDEX=(\d+)", cmd).group(1))
-                att = int(re.search(r"HPCB_ATTEMPT=(\d+)", cmd).group(1))
+                idx, att = _row_of(cmd)
                 rep = {"index": idx, "attempt": att, "job": "101", "host": "c1", "workers": "5", "remaining_s": 800,
                        "rc": row_engine.NO_SPACE_RC, "why": "tmpdir", "ran": False,
                        "error_b64": base64.b64encode(err.encode()).decode()}

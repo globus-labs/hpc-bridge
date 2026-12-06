@@ -17,7 +17,7 @@ import time
 import pytest
 
 from hpc_bridge import row_engine
-from tests.test_batch_phase1 import _login_fake, _owner
+from tests.test_batch_phase1 import _login_fake, _owner, _row_of
 from tests.test_batch_sizing import (
     _app_with,
     _canary,
@@ -64,8 +64,7 @@ async def _needs_sizing(n: int = 8):
 
 def _lock_dir_result(cmd: str, err: str) -> _Res:
 
-    idx = int(re.search(r"HPCB_ROW_INDEX=(\d+)", cmd).group(1))
-    att = int(re.search(r"HPCB_ATTEMPT=(\d+)", cmd).group(1))
+    idx, att = _row_of(cmd)
     rep = {"index": idx, "attempt": att, "job": "101", "host": "c1", "workers": "5", "remaining_s": 800,
            "rc": row_engine.LOCK_DIR_RC, "why": "lock_dir", "ran": False,
            "error_b64": base64.b64encode(err.encode()).decode()}
@@ -229,7 +228,7 @@ async def test_r2_2_every_row_on_a_block_names_the_blocks_own_unguessable_lock_d
     measured = app.ledger.block_measure("fake-eid", batch.uec_hash(rt))
     assert measured is not None and measured["slot_token"] == token                  # kept with the block's measure
     for cmd in runner.commands:
-        assert f'hpcb-slots-$(id -u)-${{__hb_jn}}-{token}"' in cmd
+        assert f"\n__hb_SLOT_TOKEN=-{token}\n" in cmd and 'hpcb-slots-$(id -u)-${__hb_jn}${__hb_SLOT_TOKEN}"' in cmd
 
 
 # ==== 3. a pilot: a resize merges over the user's own size; a pilot memory kill ends the pilot ========================

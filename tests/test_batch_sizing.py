@@ -56,7 +56,7 @@ from hpc_bridge.profile import Profile
 from hpc_bridge.runner import CanaryResult
 from hpc_bridge.server import AppCtx, _shape_runtime
 from tests.fakes import FakeFacility
-from tests.test_batch_phase1 import _BatchRunner, _owner
+from tests.test_batch_phase1 import _BatchRunner, _owner, _row_of
 from tests.test_server import _Res
 
 _BASH = shutil.which("bash")
@@ -894,7 +894,7 @@ async def test_a_busy_slot_backs_off_and_three_in_a_row_pause_the_batch_saying_w
     await batch.tick(app, out.batch_id)
     t0 = app.ledger.task(out.batch_id, 0)
     assert t0["state"] == "backlog" and t0["not_before"] > time.time() + 5
-    assert len(runner.commands) == 2 and "HPCB_ROW_INDEX=1 " in runner.commands[-1]    # row 1 went; row 0 waits
+    assert len(runner.commands) == 2 and _row_of(runner.commands[-1]) == (1, 1)    # row 1 went; row 0 waits
     for k, idx in ((1, 1), (2, 2)):
         runner.futures[k].finish(_Res(0, busy.stdout.replace('"index": 0', f'"index": {idx}'), ""))
         await batch.tick(app, out.batch_id)
