@@ -149,7 +149,8 @@ instead.
   billing the same way and says the same. The session spend counts the block up to that latest time,
   an upper bound. If you use the block again after the stop, it counts from that new confirmation, so
   that stretch can count twice; a later stop never counts the same tail again. A block an earlier stop
-  left was counted in the spend reported then, and a block a still-queued check starts is not counted.
+  left is still in the session spend, counted to the end named then, and a block a still-queued check
+  starts is not counted.
 - **Jobs:** while jobs hpc-bridge started can still bill, a stop asks first and names each one, with nothing
   cancelled yet. *Cancel* ends them too and closes their budget; the stop says `down` only once the scheduler lists
   none of them. *Keep* releases only the blocks and leaves the jobs running under their budget and deadline; the
