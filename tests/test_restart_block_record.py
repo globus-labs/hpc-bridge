@@ -403,6 +403,7 @@ async def test_4_a_jobs_mode_job_still_asks_first_on_a_cold_stop(monkeypatch):
 
     monkeypatch.setattr(jobmode, "billing_jobs", live)
     monkeypatch.setattr(jobmode, "hand_results", hands)
+    monkeypatch.setattr(jobmode, "cancellable", lambda app, rows: rows)   # this facility's: a cancel reaches it
     monkeypatch.setattr(jobmode, "stop_question", lambda app, rows, hands, **kw: asked)
     log = _scripted_login(monkeypatch)
     assert await _stop_endpoint(s2) is asked and log == []
