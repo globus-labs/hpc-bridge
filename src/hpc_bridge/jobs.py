@@ -1279,12 +1279,22 @@ def another_agents_envelope(e: dict[str, Any], what: str) -> str:
 
 
 def find_envelope(app: AppCtx, account: str | None) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
-    """(this session's admitting envelope for the account, another session's that is ownerless — offered again)."""
+    """(this session's admitting envelope for the account, another session's that is ownerless — offered again). A
+    swarm's envelope is never offered (`_a_swarms`): it is the swarm's own budget, not a session's."""
     envs = [e for e in _ledger(app).envelopes(facility=facility_key(app), states=ENVELOPE_ADMITTING)
             if _account_ok(e, account) and float(e["deadline"]) > _now()]
     mine = next((e for e in envs if e.get("approved_by") == app.session_token), None)
-    orphan = next((e for e in envs if e.get("approved_by") != app.session_token and not _owner_alive(app, e)), None)
+    orphan = next((e for e in envs if e.get("approved_by") != app.session_token and not _a_swarms(app, e)
+                   and not _owner_alive(app, e)), None)
     return mine, orphan
+
+
+def _a_swarms(app: AppCtx, e: dict[str, Any]) -> bool:
+    """Is envelope `e` a swarm's (approved by a swarm the ledger records: swarm_sched opens it with the swarm id)? Its
+    owner is the server that runs the swarm, and once that server restarts the owner is gone — yet the swarm's
+    lifecycle owns it (taken over with the swarm, closed with it), so no later session may take it as an orphan (review
+    of 2026-12-06: a yes had rebound it, and the swarm's close then left it open)."""
+    return _ledger(app).swarm(str(e.get("approved_by") or "")) is not None
 
 
 def _ceiling_room(app: AppCtx, accounts: list[str], unit: str, *, except_id: str | None = None

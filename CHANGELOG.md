@@ -47,6 +47,15 @@ installed plugin only when that version changes); git tags mark releases.
   - **The limit, documented.** A campaign's budget is agreed when it opens, and `open_campaign` cannot raise its
     envelope's cap. A cap raise for campaigns may be added later if users want one. The skill says so beside a
     campaign's `envelope_exhausted`.
+- **A swarm's envelope is never offered to a later session as an orphan** (review of 2026-12-06; vault
+  `Modules/jobs.md`, `ledger.md`, `swarm_sched.md`; proofs `tests/test_swarm_envelope_orphan.py`). A swarm's envelope
+  is approved by its swarm id and owned by the server that runs the swarm. After that server restarted, its owner was
+  gone, so `submit_job` and `open_campaign` offered it to the next session as an orphan (`envelope_new_session`). The
+  user's yes rebound it to that session, at the cap the yes named, and the swarm's close then left it open. A server
+  that took the swarm over moved only the swarm's owner, not its envelope's. Now `find_envelope` never offers an
+  envelope approved by a swarm the ledger records, and `Ledger.take_swarm` moves the swarm's envelopes with it. Spend
+  was never understated: the swarm's job stayed reserved in its envelope at its whole worst case, and the meter
+  counted it.
 - **The free sweep of 2026-12-06** (sweep-20261206-0036, gpt-oss-120b on pi / codex / hermes; vault `Modules/jobs.md`,
   `server.md`, `context.md`, `pool.md`, `connect.md`, `discovery.md`; proofs `tests/test_sweep_20261206.py`).
   - **Spend is never understated by the session's own provisioning block.** While a billed block provisions, its

@@ -2027,7 +2027,9 @@ class Ledger:
 
     def take_swarm(self, swarm_id: str, owner: Owner, *, now: float, stale_s: float) -> bool:
         """Take a swarm over from an owner that is gone — its heartbeat older than `stale_s` AND its process gone —
-        in ONE BEGIN IMMEDIATE transaction. True when this process owns it now (or already did)."""
+        in ONE BEGIN IMMEDIATE transaction. True when this process owns it now (or already did). Its envelopes move
+        with it (`approved_by` the swarm, not closed): their owner is the swarm's server, and one left with the gone
+        owner read as an orphan (review of 2026-12-06)."""
         with self._tx(immediate=True) as c:
             r = c.execute("select * from swarm where id = ?", (swarm_id,)).fetchone()
             if r is None:
@@ -2040,6 +2042,8 @@ class Ledger:
                     return False
             c.execute("update swarm set owner_host = ?, owner_pid = ?, owner_start = ?, heartbeat = ? where id = ?",
                       (owner.host, owner.pid, owner.started, now, swarm_id))
+            c.execute("update envelope set owner_host = ?, owner_pid = ?, owner_start = ? where approved_by = ? and "
+                      "state != 'closed'", (owner.host, owner.pid, owner.started, swarm_id))
             if not mine:
                 c.execute("insert into event (at, batch_id, kind, data) values (?,?,?,?)",
                           (now, swarm_id, "swarm.takeover", json.dumps({"pid": owner.pid})))
