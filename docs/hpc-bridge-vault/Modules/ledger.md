@@ -52,6 +52,7 @@ The methods:
 - **`add_swarm_confirm`** writes only while the swarm waits on the digest shown (`SwarmTermsChanged`).
 - **`open_swarm`** moves it from requested to open.
 - **`close_swarm`** closes it and deletes its confirmations' tokens.
+- **`take_swarm`** takes a swarm over from an owner that is gone (a stale heartbeat AND a dead process), in one transaction, and moves its envelopes' owner with it (`approved_by` the swarm, not closed). A swarm's envelope is owned by the server that runs the swarm; left with the gone owner, it had read as an orphan ([[jobs]] `find_envelope`, review of 2026-12-06).
 
 **`envelope.agents`** (an added column) lists the agents whose yes covers the envelope ([[agents]]). An earlier ledger gains the tables and the column on open (the same fixture).
 
