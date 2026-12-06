@@ -152,9 +152,12 @@ class MEPFacility:
         rendered with no client runtime); whether a slice reaches the block — only where `exclusive` renders false;
         and why it is the whole node where the template could not tell (`why_whole`). A value the template fixes is
         its own; one it renders as sent stays as sent (the terms say what raised it); its `scheduler_options` and
-        `select_options` are the ones the block runs with (resources.options_size counts a whole node or GPUs there).
-        No template read, a render that fails, or a value only the endpoint knows: no slice — the whole node is
-        costed, never the slice ("account_first" where the template needs an account not set yet)."""
+        `select_options` are the ones the block runs with (resources.options_size counts a whole node, GPUs, a node
+        count and a walltime there). A `--mem` line of its own is the block's memory where it renders no
+        mem_per_node (parsl writes its own `--mem` only for one, after the template's lines); a size line nothing here
+        reads (a memory per CPU or GPU, a task count per node: "unsized") is the whole node it may be. No template
+        read, a render that fails, or a value only the endpoint knows: no slice — the whole node is costed, never the
+        slice ("account_first" where the account is the name the render needs and none is set yet)."""
         from .. import handoff, resources, template_render
 
         if not isinstance(self.template_text, str):
@@ -164,8 +167,10 @@ class MEPFacility:
         try:
             cfg = template_render.render(self.template_text, wire, runtime=runtime,
                                          endpoint_version=self.endpoint_version)
-        except template_render.TemplateUnread:
-            return sent, False, ("account_first" if self.account_required and not sent.get("account") else None)
+        except template_render.TemplateUnread as e:
+            first = (self.account_required and not sent.get("account")
+                     and e.missing == self.key_map.get("account", "account"))
+            return sent, False, "account_first" if first else None
         out = dict(sent)
         for key in (resources.WHOLE, resources.CORES, resources.MEM, "scheduler_options", "select_options"):
             got = handoff.read(cfg, key, None)
@@ -178,6 +183,12 @@ class MEPFacility:
                     out[key] = got
             elif got is not None and got != wire.get(self.key_map.get(key, key)):
                 out[key] = got
+        own = handoff.read(cfg, "scheduler_options", None)
+        lines = resources.options_size(own if isinstance(own, str) else None)
+        if lines.unsized:
+            return out, False, "unsized"
+        if lines.mem_gb and handoff.read(cfg, resources.MEM, None) is None:
+            out[resources.MEM] = lines.mem_gb
         return out, out.get(resources.WHOLE) is False, None
 
     def renders(self, key: str) -> bool:
@@ -331,7 +342,8 @@ class MEPFacility:
         self.schema = md.get("user_config_schema") or None
         tmpl = md.get("user_config_template")
         self.template_text = tmpl if isinstance(tmpl, str) else None  # what it renders: a block-size key's evidence
-        # first: how its endpoint passes the bare `user_runtime` hangs on its version (template_render.bare_runtime)
+        # first: what its endpoint passes a template (`_GC`, `_GC.env`, the bare `user_runtime`) hangs on its version,
+        # which template_render.release reads
         self.endpoint_version = str(md.get("endpoint_version") or "") or None
         if self.template_text is not None:   # rendered now, off the loop: the notices read it kept
             await asyncio.to_thread(self._render_ahead)

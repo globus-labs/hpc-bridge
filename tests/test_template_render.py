@@ -248,7 +248,7 @@ def test_a_branch_is_read_as_jinja_renders_it_for_this_config(text, wire, key, w
 
 
 @pytest.mark.parametrize("text, cause", [
-    (_tmpl(provider="    select_options: {{ project }}\n"), "'project' is undefined"),
+    (_tmpl(provider="    select_options: {{ project }}\n"), "needs `project`"),   # its words since review round 4
     (_tmpl(provider="{% if queue %}\n    nodes_per_block: 2\n"), "parse"),
     (_tmpl(top="{% include 'site.yaml' %}\n"), "include"),
     (_tmpl(provider="{% if user_runtime.python_version == '\"3.13\"' %}\n    nodes_per_block: 4\n{% endif %}\n"),

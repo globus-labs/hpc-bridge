@@ -173,16 +173,16 @@ installed plugin only when that version changes); git tags mark releases.
     (`"_GC.user_runtime"`), which no template can write or bind. Round 2 had rewritten it to the bare name, so a
     template's own `{% set user_runtime %}`, `for`, `with` or macro parameter stood in for it (hpc-bridge read 1
     where the endpoint reads 100). A template that binds the bare name reads its own binding, as on the endpoint.
-  - **The bare `user_runtime` is what the facility endpoint's version passes**: from globus-compute-endpoint 4.15 a
-    copy of its `DeprecatedTemplateVar` (no mapping, no length; a missing attribute raises), before 4.15 the
-    mapping itself and no `_GC`. Where the version is not known, the bare name may only be printed. `render` and
+  - **The bare `user_runtime` is what the facility endpoint's version passes**: from globus-compute-endpoint 4.14
+    (round 4: it had said 4.15) a copy of its `DeprecatedTemplateVar` (no mapping, no length; a missing attribute
+    raises), before 4.14 the mapping itself and no `_GC`. Where the version is not known, the bare name may only be printed. `render` and
     its callers take `endpoint_version` (the facility's metadata). `user_runtime is mapping` had read 1 where Anvil
     4.16 and Delta 4.19 render 100.
   - **A facility block's size counts the template's own rendered `scheduler_options` and `select_options`**: a
     `#SBATCH --exclusive` or `--mem=0` there is a whole node, a `--gpus-per-node=4` four GPUs (a 4-core slice with no
     GPUs had been costed); one built from what the endpoint fills in itself costs the whole node. Before an account
-    is set, a template that needs one says so: the size is "read from the facility's template once an account is set
-    (it renders nothing without one)" (it had said "the facility template's own default"); still the whole node.
+    is set, a template that needs one says so: the size is "read from the facility's template once an account is set:
+    it renders nothing without one" (it had said "the facility template's own default"); still the whole node.
   - The directive refusal says what the scheduler takes the line over (an account line: "the config's own account or
     queue", not "walltime, node count…") and the way on (no handoff here; run_shell is not affected); a value the
     endpoint fills in reads "builds scheduler_options from a value its endpoint fills in itself". Over-refusals of
@@ -194,6 +194,27 @@ installed plugin only when that version changes); git tags mark releases.
     `sys.set_int_max_str_digits()` hint is no longer quoted.
   - This machine's host name, Python build, compiler and platform are scrubbed in the render's child before any text
     is cut (a cut build string had survived), and a YAML error quotes its line and problem, never PyYAML's snippet.
+
+  Review round 4 (`tests/test_template_render_r4.py`, 46 of 58 red before; the 12 green are pins):
+  - **A template naming `_GC` itself is refused, a macro too** (BLOCKER): jinja keeps a macro's name (and a namespace
+    assignment's) as a string, which the check never scanned, so `{% macro _GC() %}` left `_GC.user_runtime` reading
+    the client's runtime where the endpoint reads the macro (hpc-bridge read 1, the endpoint 100).
+  - **The versions:** `_GC` and the wrapped bare names from globus-compute-endpoint 4.14 (its CHANGELOG), not 4.15;
+    `_GC.env` only from 4.16. A template that uses `_GC.env` on an older endpoint (or `_GC` before 4.14) is refused
+    naming both versions, where a printed one had rendered a marker; the endpoint fails that render. The bare
+    `user_runtime`'s copy has the endpoint's `warn` (a no-op).
+  - **A REPL block's terms never understate what the template's own `scheduler_options` set**: parsl writes its own
+    `--nodes`, `--time` and `--ntasks-per-node` before them and its `--mem` only for mem_per_node, so a template's
+    `#SBATCH --mem=200G` on Anvil's `shared` bills 109 cores (the terms said 4; 54 with a Mem weight, not 5.95), a
+    `--nodes=4` four nodes, a `--time=48:00:00` 48 h (`UNLIMITED`: the charge not known); a `--mem-per-cpu`,
+    `--mem-per-gpu` or `--ntasks-per-node` line costs the whole node. The spend meter still counts the config's.
+  - Words: a memory raise reads "109 cores are billed for that much memory, not the 4 asked" (it had said "the block
+    asks for 109", where the wire sends 4); "account_first" only where the account is the name the render needs;
+    "Until an account is set, …" no longer repeats the size's words; a template line parsl writes after its own
+    "may take" over the config's (`--account`, `--mem`, …; "takes" stays for `--time`, `--nodes`,
+    `--ntasks-per-node`); a key the template needs reads "the facility's template needs `qos`, which this config does
+    not send … Send `qos` in user_endpoint_config and ask again" (it had read "'qos' is undefined — its endpoint
+    would refuse this config the same way — so …").
 - **`jinja2` is a core dependency** (`>=3.1.6,<3.2`, the range globus-compute-endpoint 4.18 renders with; it was a
   dev extra).
 - **One row's engine in its own module** (internal; the 2026-12 code review's S9; vault `Modules/row_engine.md`). The

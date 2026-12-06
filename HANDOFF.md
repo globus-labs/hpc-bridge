@@ -44,11 +44,17 @@ left until phase 3 merged.
    `client_runtime`: they decide on `user_runtime` (Delta line 57, Anvil line 8, stock line 39), and a consumer
    submits from its own runtime. Polaris and globus-cluster do not, and are unchanged. The other endpoint names
    (`_GC.env`, `parent_config`, `mapped_identity`) may only be PRINTED; a test, filter or comparison on one is refused
-   by name. `_GC.user_runtime` reads a context key no template can bind; the bare `user_runtime` is passed as the
-   facility endpoint's version passes it (4.15+: a copy of its DeprecatedTemplateVar; before: the mapping, and no
-   `_GC`; version unknown: print-only), so every render path that passes the runtime passes `endpoint_version` too
-   (MEPFacility's, from its metadata). A printed `_GC.env` / identity value — and a handoff's printed
-   `user_runtime` — is assumed to be a one-line scalar.
+   by name. `_GC.user_runtime` reads a context key no template can bind (a template naming `_GC` itself — a set, a
+   macro of that name — is refused); the bare `user_runtime` is passed as the facility endpoint's version passes it
+   (4.14+: a copy of its DeprecatedTemplateVar; before: the mapping, and no `_GC`; version unknown: print-only), and
+   `_GC.env` before 4.16 (or `_GC` before 4.14) is refused naming the version, so every render path passes
+   `endpoint_version` (MEPFacility's, from its metadata). A printed `_GC.env` / identity value — and a handoff's
+   printed `user_runtime` — is assumed to be a one-line scalar. A REPL block's terms count what the template's own
+   `scheduler_options` set that parsl does not override: a `--mem` where it renders no mem_per_node, a `--nodes`, a
+   longer `--time` (UNLIMITED: the charge not known); a `--mem-per-cpu`/`--mem-per-gpu`/`--ntasks-per-node` costs the
+   whole node. Not done: the spend METER (cost.py `_block_nodes`, the release estimates) still counts the config's
+   node count and walltime, not such a template line's (no live template carries one; handoff and campaigns refuse
+   them).
 4. The batch template's bash grammar is replaced by a lint and honest docs (the template is the agent's own code).
    **Done** in #271.
 5. A public row-engine module for batch and pool, after the five fix PRs. **Done** on `refactor/row-engine`
@@ -239,7 +245,7 @@ test-first in `tests/test_per_core_memory_share.py` (red on f05cc99, green after
   - **The rule** (`resources.cores_for_memory`; vault `Modules/resources.md`, "The per-core memory share"): where the
     ENFORCED share is known (MaxMemPerCPU), a memory above the cores' share RAISES the cores the block asks
     for to ceil(memory / share), so the request and Slurm's CPUs agree; the terms say so ("15.5 GB needs 9 cores'
-    memory share on partition 'shared' (1896 MB each): 9 cores are billed, and the block asks for 9, not 8") and the
+    memory share on partition 'shared' (1896 MB each): 9 cores are billed for that much memory, not the 8 asked") and the
     cost counts them. Chosen over capping the memory and refusing: the scheduler gives and bills those cores anyway,
     and raising never fails at start and never understates.
   - **Every path:** ensure_endpoint_up (sizes and the default proposal, now never over the share: "14.8 GB"), N

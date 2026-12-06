@@ -3,7 +3,7 @@ its docstring names, and green after.
 
 B1. A template's own `user_runtime` (a `set`, a `for`, a `with`, a macro parameter) stood in for `_GC.user_runtime`,
     which the round-2 rewrite had turned into the bare name: hpc-bridge read 1 where the endpoint reads 100.
-SF2. The bare `user_runtime` is what the endpoint passes: a DeprecatedTemplateVar from globus-compute-endpoint 4.15
+SF2. The bare `user_runtime` is what the endpoint passes: a DeprecatedTemplateVar from globus-compute-endpoint 4.14
     (no mapping, no length), the runtime itself before (and no `_GC`).
 SF3. A REPL block's size counts the directives the template's own rendered scheduler_options carry.
 N4–N10. The directive list's sent lines, the refusals' words and next steps, a scrub that ran after the cut, and the
@@ -78,8 +78,8 @@ def test_b1_in_a_handoff_GC_user_runtime_is_still_the_consumers_and_refused():
 MAPPING = P + "    max_blocks: {{ 1 if user_runtime is mapping else 100 }}\n"
 
 
-@pytest.mark.parametrize("version, want", [("4.16.0", 100), ("4.19.0", 100), ("4.15.0", 100), ("4.13.0", 1),
-                                           ("4.12.0", 1)])
+@pytest.mark.parametrize("version, want", [("4.16.0", 100), ("4.19.0", 100), ("4.15.0", 100), ("4.14.0", 100),
+                                           ("4.13.0", 1), ("4.12.0", 1)])
 def test_sf2_the_bare_user_runtime_is_what_the_endpoints_version_passes(version, want):
     """Red on 1224641: the bare name was the runtime as a mapping on every version — Anvil (4.16) and Delta (4.19)
     render 100 for this, hpc-bridge read 1."""
@@ -87,18 +87,19 @@ def test_sf2_the_bare_user_runtime_is_what_the_endpoints_version_passes(version,
 
 
 def test_sf2_what_the_wrapper_refuses_at_the_endpoint_is_refused_here():
-    """Red on 1224641: a length of the bare name was read (1) where 4.15+ raises (it has no length)."""
+    """Red on 1224641: a length of the bare name was read (1) where 4.14+ raises (it has no length)."""
     with pytest.raises(template_render.TemplateUnread):
         _ours(P + "    max_blocks: {{ 1 if (user_runtime | length) > 0 else 100 }}\n")
     with pytest.raises(Exception):   # noqa: B017 - the endpoint fails the render (a TypeError)
         _theirs(P + "    max_blocks: {{ 1 if (user_runtime | length) > 0 else 100 }}\n")
 
 
-def test_sf2_before_4_15_there_is_no_GC():
-    """Red on 1224641: `_GC.user_runtime` was read on an endpoint that has no `_GC` (it refuses the config)."""
+def test_sf2_before_4_14_there_is_no_GC():
+    """Red on 1224641: `_GC.user_runtime` was read on an endpoint that has no `_GC` (it refuses the config). Since
+    round 4 the refusal names the versions."""
     with pytest.raises(template_render.TemplateUnread) as e:
         _ours(P + DECIDES, version="4.13.0")
-    assert "`_GC`" in str(e.value), e.value
+    assert "`_GC`" in str(e.value) and "from 4.14" in str(e.value), e.value
 
 
 def test_sf2_where_the_endpoints_version_is_not_known_the_bare_name_is_only_printed():
@@ -137,9 +138,10 @@ def test_sf3_a_scheduler_options_built_from_the_endpoints_own_values_costs_the_w
 
 def test_n4_every_line_a_registry_entry_or_hpc_bridge_sends_is_counted_or_harmless():
     """The check skips the lines a config sends (handoff.template_directive). A pin that keeps the gap visible:
-    resources.options_size counts a whole node, GPUs and cores, never a walltime, node or task count or a memory — so
-    every line sent today must be one it counts, one the size it was written from counts, or one that moves no
-    figure. A new kind of line fails here first."""
+    resources.options_size counts a whole node, GPUs and cores (since round 4 also a memory, a node count and a
+    walltime, read for a template's own lines), never a task count or a memory per CPU or GPU — so every line sent
+    today must be one it counts, one the size it was written from counts, or one that moves no figure. A new kind of
+    line fails here first."""
     from hpc_bridge.catalog.bundled import BundledCatalog
     from tests.test_resource_review_r2 import SEEDS
 

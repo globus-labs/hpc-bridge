@@ -55,11 +55,15 @@ def _rt() -> dict[str, Any]:
 
 class EndpointDeprecatedVar:
     """globus-compute-endpoint 4.15–4.18's DeprecatedTemplateVar (endpoint/config/utils.py), as it behaves: what the
-    endpoint passes as the BARE `user_runtime`, `parent_config` and `mapped_identity` (its warning left out). Kept here,
-    apart from hpc-bridge's own copy, so the reference render does not lean on the code it checks."""
+    endpoint passes as the BARE `user_runtime`, `parent_config` and `mapped_identity` (its warning, a log line, left
+    out: `warn` does nothing). Kept here, apart from hpc-bridge's own copy, so the reference render does not lean on
+    the code it checks."""
 
     def __init__(self, name: str, data: Any) -> None:
         self.name, self.data = name, data
+
+    def warn(self) -> None:
+        pass
 
     def __getattr__(self, key: str) -> Any:
         d, val = self.data, None
@@ -79,9 +83,9 @@ class EndpointDeprecatedVar:
 
 def _endpoint(text: str, wire: dict[str, Any], runtime: dict[str, Any], version: str = "4.18.0") -> dict[str, Any]:
     """What globus-compute-endpoint renders (endpoint/config/utils.py, render_config_user_template) for `wire`, sent
-    with `runtime`: every string JSON-quoted; from 4.15 `_GC` (its `user_runtime` the runtime, as a mapping) and the
-    bare names as DeprecatedTemplateVar (fix round 3: the helper had passed the bare `user_runtime` as a plain dict);
-    before 4.15 the bare `user_runtime` a mapping and no `_GC`."""
+    with `runtime`: every string JSON-quoted; from 4.14 `_GC` (its `user_runtime` the runtime, as a mapping; its `env`
+    from 4.16) and the bare names as DeprecatedTemplateVar (fix round 3: the helper had passed the bare `user_runtime`
+    as a plain dict); before 4.14 the bare `user_runtime` a mapping and no `_GC` (CHANGELOG v4.14.0)."""
     import jinja2
     import yaml
     from jinja2.sandbox import SandboxedEnvironment
@@ -89,11 +93,13 @@ def _endpoint(text: str, wire: dict[str, Any], runtime: dict[str, Any], version:
     env = SandboxedEnvironment(undefined=jinja2.StrictUndefined)
     env.filters["shell_escape"] = template_render._shell_escape
     rt = template_render._quoted(runtime)
-    if tuple(int(p) for p in version.split(".")[:2]) < (4, 15):
+    release = tuple(int(p) for p in version.split(".")[:2])
+    if release < (4, 14):
         out = env.from_string(text).render(**template_render._quoted(wire), user_runtime=rt, parent_config={},
                                            mapped_identity={})
     else:
-        gc = {"parent_config": {}, "mapped_identity": {}, "user_runtime": rt, "env": {}}
+        gc = {"parent_config": {}, "mapped_identity": {}, "user_runtime": rt} | ({"env": {}} if release >= (4, 16)
+                                                                                 else {})
         out = env.from_string(text).render(**template_render._quoted(wire), _GC=gc,
                                            user_runtime=EndpointDeprecatedVar("user_runtime", rt),
                                            parent_config=EndpointDeprecatedVar("parent_config", {}),

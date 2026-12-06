@@ -342,6 +342,11 @@ _MOVES = (("walltime", ("--time", "-t", "-l walltime")),
           ("GPUs", ("--gpus", "--gpus-per-node", "--gpus-per-task", "-G", "--gres", "-l ngpus")),
           ("node sharing", ("--exclusive", "--oversubscribe", "-s", "--core-spec", "-S", "-l place")),
           ("account or queue", ("--account", "-A", "--partition", "-p", "--qos", "-q")))
+# parsl's Slurm job script writes these BEFORE the template's scheduler_options (parsl/providers/slurm/template.py), so
+# sbatch takes the template's; the others parsl writes after them where the config sets one (`--account`,
+# `--partition`, `--exclusive`, `--mem`, `--cpus-per-task`: slurm.py), and qsub's order is not read here — the
+# template's "may take" over the config's
+_WRITTEN_BEFORE = frozenset({"--time", "-t", "--nodes", "-N", "--ntasks-per-node"})
 
 
 def template_directive(cfg: dict[str, Any], sent: dict[str, Any], scheduler: str) -> str | None:
@@ -354,11 +359,11 @@ def template_directive(cfg: dict[str, Any], sent: dict[str, Any], scheduler: str
     A line the config sent itself is skipped. Only three kinds are ever sent: a registry entry's curated lines (today
     Delta's `#SBATCH --gpus-per-node=1`), a caller's lines (which passed the same list) and hpc-bridge's own
     (`--gpus-per-node`, a slice's `--mem=<n>M`, `-l place=`, a campaign's `--deadline`). The terms count a whole node,
-    GPUs and cores from such lines (resources.options_size), a memory from the size it was written from, and none of
-    them sets a walltime, a node or task count: options_size counts none of those, so a line that did would pass
-    uncounted (tests/test_template_render_r3.py pins the lines sent today). The list is the caller's and kept as it
-    is, so a template line that moves no figure — `--constraint`, `--exclude`, `--time-min`, an `--account` or
-    `--partition` of its own — is refused too: conservative, never widened here."""
+    GPUs, cores, a node count and a walltime from such lines (resources.options_size) and a memory from the size it
+    was written from; none of them sets a task count or a memory per CPU or GPU, which nothing here counts
+    (tests/test_template_render_r3.py pins the lines sent today). The list is the caller's and kept as it is, so a
+    template line that moves no figure — `--constraint`, `--exclude`, `--time-min`, an `--account` or `--partition` of
+    its own — is refused too: conservative, never widened here."""
     opts = read(cfg, "scheduler_options", None)
     if opts is _UNSET:
         return ("builds scheduler_options from a value its endpoint fills in itself (its environment, the user's "
@@ -371,11 +376,13 @@ def template_directive(cfg: dict[str, Any], sent: dict[str, Any], scheduler: str
     for line in opts.split("\n"):
         s = line.strip()
         if s.upper().startswith(prefix) and s not in own and (d := _directive_problem(s, scheduler)) is not None:
-            what = next((w for w, names in _MOVES if d.lower() in {n.lower() for n in names}), None)
+            what = next((w for w, names in _MOVES if d in names), None)   # as written: -N nodes, -n tasks
             added = f"adds `{template_render.said(s)}` to scheduler_options"
             if what is None:
                 return f"{added}, a directive outside the list a config may carry"
-            return f"{added}, and {'qsub' if scheduler == 'pbs' else 'sbatch'} takes `{d}` over the config's own {what}"
+            tool = "qsub" if scheduler == "pbs" else "sbatch"
+            verb = "takes" if tool == "sbatch" and d in _WRITTEN_BEFORE else "may take"
+            return f"{added}, and {tool} {verb} `{d}` over the config's own {what}"
     return None
 
 
@@ -786,15 +793,20 @@ def _unread(e: template_render.TemplateUnread) -> HandoffRefusal:
             "cannot be told. A handoff is not possible on this facility while its template decides on the client's "
             "runtime; run_shell and open_campaign submit with hpc-bridge's own runtime, so this does not stop them."))
     way_on = "run_shell is not affected — the facility's endpoint renders its template itself for each block."
+    if e.missing is not None:
+        key = template_render.said(e.missing)
+        return HandoffRefusal("template_unknown", (
+            f"Refused, nothing was sent: the facility's template needs `{key}`, which this config does not send, so "
+            f"its endpoint would refuse the config too. Send `{key}` in user_endpoint_config and ask again; {way_on}"))
     if e.name is not None:
         return HandoffRefusal("template_unknown", (
             f"Refused, nothing was sent or asked: the facility's template cannot be read for a handoff — {e} — so the "
             "blocks, walltime and idle release it gives a config cannot be told. A handoff is not possible on this "
             f"facility while its template does that; {way_on}"))
     return HandoffRefusal("template_unknown", (
-        f"Refused, nothing was sent: hpc-bridge cannot read the facility's template for this config — {e} — so the "
-        "blocks, walltime and idle release it gives it, what the terms stand on, are not known. Where that names a "
-        f"key the config does not send, send it; otherwise a handoff is not possible on this facility. {way_on}"))
+        f"Refused, nothing was sent: hpc-bridge cannot read the facility's template for this config: {e}. The blocks, "
+        "walltime and idle release it gives the config, what the terms stand on, are not known, so a handoff is not "
+        f"possible on this facility. {way_on}"))
 
 
 def _facts(plan: Plan) -> None:

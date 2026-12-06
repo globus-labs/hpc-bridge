@@ -45,10 +45,16 @@
 > runtime; review round 2 of the jinja work): a slice only where the rendered `exclusive` is false, and the cores and
 > memory the template renders where they differ from the ones sent, and its rendered `scheduler_options` and
 > `select_options` as the block runs with them (`resources.options_size` counts `--exclusive`, `--mem=0` or
-> `place=excl` as a whole node, and the GPUs a line asks for; round 3 of the jinja review). Where the template does not
-> render for the config, or renders one of those as unread, the block is the whole node, never the slice; where it
-> does not render because the facility needs an account not yet set, the terms say so (`why_whole` `account_first`:
-> "read from the facility's template once an account is set"). The render is the one the idle
+> `place=excl` as a whole node, and the GPUs a line asks for; round 3 of the jinja review). Round 4: parsl's job script
+> writes its own `--nodes`, `--time` and `--ntasks-per-node` BEFORE the template's lines and its `--mem` only where
+> mem_per_node renders, so a template's own `--mem=<n>` is the block's memory where it renders no mem_per_node (Slurm
+> bills its cores' share: 200 GB is 109 cores on Anvil's `shared`), a `--nodes=N` and a longer `--time` are counted by
+> the terms (an unreadable one, `UNLIMITED`, leaves the charge not known), and a `--mem-per-cpu`, `--mem-per-gpu` or
+> `--ntasks-per-node` line, read nowhere here, costs the whole node (`why_whole` `unsized`). Where the template does
+> not render for the config, or renders one of those as unread, the block is the whole node, never the slice; where
+> the name it fails on is the account and none is set yet, the terms say so (`why_whole` `account_first`: "read from
+> the facility's template once an account is set: it renders nothing without one"; any other failure says nothing
+> of the account). The render is the one the idle
 > window reads (the same request), and [[warmth]] `warm_template_reads` makes it in a thread before a block starts.
 > A handoff's terms read it with no client runtime (`block_size(consumer=True)`, in a worker thread): the consumer
 > submits from its own.
