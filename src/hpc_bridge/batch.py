@@ -43,7 +43,7 @@ from . import dispatch, row_engine, session_shell, warmth
 from . import envs as env_mod  # block environments (`envs` is a local name below: the ledger's envelopes)
 from . import sizing as sz
 from .config import _parse_hhmmss, _task_ceiling_s
-from .context import AppCtx, Block, ShapeRuntime, _has_login_shape
+from .context import AppCtx, Block, LetGoRow, ShapeRuntime, _has_login_shape
 from .ledger import (
     HOLDING,
     JOB_LIVE,
@@ -2057,11 +2057,23 @@ def _let_go(app: AppCtx, bid: str) -> None:
     """Another server holds `bid`'s lease now: this one stops running it, and reads it only (status). Its rows still
     out are the ledger's, which the lease holder collects; their counts come off this server's runtime and block too
     (`_drop`) — nothing here ticks the run again, so left up they would read as work on the block for good, and as an
-    earlier block's after a reap (review round 2 of the spend clock, N2: D9's clock never ended)."""
+    earlier block's after a reap (review round 2 of the spend clock, N2: D9's clock never ended). Still running on
+    the block they went out on, they are kept as `AppCtx.let_go_rows` until they end, or until their walltime and the
+    hold margin (`HOLD_MARGIN_S`, the ledger's own bound for a row whose sender has let go) from now have passed: work
+    on that block, an earlier block's after a reap, and no idle presumption while they run (review round 3, N7: they
+    were counted nowhere)."""
     run = app.batches.pop(bid, None)
-    if run is not None:
-        for key in {*run.futures, *run.sent_on, *run.sent_block}:
-            _drop(run, key)
+    if run is None:
+        return
+    now = time.monotonic()
+    until = now + float(ledger_of(app).batch(bid)["task_walltime_s"] or 0.0) + HOLD_MARGIN_S
+    kept = [r for r in app.let_go_rows if not r.future.done() and now < r.until]
+    for key in {*run.futures, *run.sent_on, *run.sent_block}:
+        fut, block = run.futures.get(key), run.sent_block.get(key)
+        if fut is not None and block is not None and not fut.done():
+            kept.append(LetGoRow(block=block, future=fut, until=until, endpoint_id=app.state.endpoint_id))
+        _drop(run, key)
+    app.let_go_rows = kept
 
 
 def _collect(app: AppCtx, run: _Run) -> None:

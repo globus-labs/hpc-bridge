@@ -239,6 +239,7 @@ async def lifespan(server: FastMCP) -> AsyncIterator[AppCtx]:
         login_flow=LoginFlow(),
         # the startup pin's default terms (registry or preset; recorded only by a pin that succeeded); None unpinned
         terms_origin=binding._PINNED_ORIGIN.get(config.machine() or ""),
+        pinned_machine=binding.pinned_id(),   # its facility key, however HPC_BRIDGE_MACHINE spelled it
         reach=REACH,
     )
     try:
@@ -3353,7 +3354,9 @@ async def _poll_task(app: AppCtx, task_id: str, wait: float = 0.0) -> ShellOutco
             if orphan is not None:
                 rt = app.shapes.get(orphan.shape)
                 if rt is not None and (orphan.runtime is None or orphan.runtime is rt):
-                    _bank_warm_interval(rt, app)  # its endpoint is gone: the block's clock stops with the verdict
+                    # its endpoint is gone: the block's clock stops with the verdict — but D9's, which one status read
+                    # never stops (review round 3, N5: after a reap the earlier block's task shares the runtime)
+                    warmth._bank_unless_behind(app, orphan.shape, rt)
                 return _orphaned_outcome(app, task_id)
     still = app.tasks.get(task_id)
     # its block was released under it (its runtime is no longer the shape's) or ended since it was sent (a reap, a

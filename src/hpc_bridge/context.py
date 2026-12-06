@@ -16,7 +16,6 @@ from concurrent.futures import Future
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
-from . import config
 from .catalog.entry import CatalogEntry
 from .facility.base import Facility
 from .lifecycle import EndpointState
@@ -75,9 +74,25 @@ class Block:
     own_endpoint: bool = False
     # D9's clock (warmth._billed_behind): where it was started, at the confirmation (set once: a clock banked and
     # started again meanwhile is never dated back twice), and — once the earlier work it ran for has ended — the
-    # latest the block that work ran on could idle to, where it is banked.
+    # latest the block that work ran on could idle to, where it is banked. `behind_held`: that work as the last call
+    # found it out (warmth._earlier_block_work), which says how late it can have ended (warmth._work_ended_by).
     behind_from: float | None = None
     behind_until: float | None = None
+    behind_held: list[Any] = field(default_factory=list, repr=False, compare=False)
+
+
+@dataclass
+class LetGoRow:
+    """A batch row of ours still out on the endpoint when another server took its batch's lease (batch._let_go): the
+    lease holder collects it, and it still runs on the block it went out on — so it is work on that block, an earlier
+    block's after a reap (warmth._earlier_block_work), and holds off the block's idle presumption
+    (warmth._no_idle_block) until it ends, or until its walltime and the batch's hold margin from the let-go have
+    passed at the latest."""
+
+    block: Block = field(repr=False, compare=False)
+    future: Future[Any] = field(repr=False, compare=False)
+    until: float = 0.0   # monotonic
+    endpoint_id: str | None = None
 
 
 @dataclass
@@ -551,6 +566,9 @@ class AppCtx:
     # the session's config for the machine is still this one (review round 4: one another connect's details= put in its
     # place, while this binding came up, was cached as PROVEN without ever running).
     bound_entry: CatalogEntry | None = None
+    # The catalog id the startup pin resolved to (HPC_BRIDGE_MACHINE by its id, its subject or an alias; set by lifespan
+    # from binding.pinned_id), the facility key of a pinned binding (`facility_key`). None: no pin, or one that failed.
+    pinned_machine: str | None = None
     # The facility id the LAST connect_facility answered with proposed_facility_details (a draft config, nothing bound).
     # While no facility is bound, the "No facility connected" notice tells the agent to FINISH that connect with
     # details=… rather than start over. Every connect_facility clears it first; only a new proposal sets it again.
@@ -639,6 +657,8 @@ class AppCtx:
     # them: the dispatch's command is on the endpoint, so a stop must still see it — while that endpoint is the bound
     # one (warmth._retain_inflight; server._block_work).
     released_inflight: list[ShapeRuntime] = field(default_factory=list)
+    # Rows of batches another server took over, still out (batch._let_go; pruned there once ended or past their bound).
+    let_go_rows: list[LetGoRow] = field(default_factory=list)
     # Billed blocks a facility-endpoint stop, detach or switch left running (no cancel channel there; #178), so a
     # second stop or a stop after a reconnect still names them. Kept across a detach and a reconnect to the same
     # endpoint, dropped by a bind to another one (connect) and when a block on the same endpoint takes one over
@@ -807,9 +827,10 @@ def scheduler_of(app: AppCtx) -> str:
 
 def facility_key(app: AppCtx) -> str:
     """The bound facility, as the envelopes (jobs) and the session's spend (cost) key it: the machine connect_facility
-    bound, else the one the startup pin names (HPC_BRIDGE_MACHINE, as a block's terms name it: a pin and a connect to
-    the same machine are one facility), else the facility's own name, else its endpoint id."""
-    return str(app.machine or config.machine() or getattr(app.facility, "name", None) or app.state.endpoint_id
+    bound, else the catalog id the startup pin resolved to (`pinned_machine`: a pin and a connect to the same machine
+    are one facility, however the pin spelled it — review rounds 2 and 3, N3 and N6), else the facility's own name,
+    else its endpoint id. An SSH pin's key is the one it always had: its facility's name is that id."""
+    return str(app.machine or app.pinned_machine or getattr(app.facility, "name", None) or app.state.endpoint_id
                or "local")
 
 def _no_facility_bound(app: AppCtx) -> bool:

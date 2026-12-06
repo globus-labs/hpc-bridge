@@ -8,9 +8,9 @@ installed plugin only when that version changes); git tags mark releases.
 ### Fixed
 - **Evidence keeps its block: a task of one block never vouches for another** (the user's decision #6 of 2026-12-06:
   the modelling review's M1 C2 + C3, extended to M5 P4 — its D8 and D9; vault `Modules/warmth.md` "Evidence keeps its
-  block", `context.md`, `server.md`, `batch.md`, `Concepts/Cost control.md`; proofs `tests/test_block_identity.py`, 35
-  tests: the first 15 red on edeab7a, review round 1's 9 red on 91973c9, with 7 guards that kill its mutants, and
-  review round 2's 7 red on 8087ab3, with 1 guard).
+  block", `context.md`, `server.md`, `batch.md`, `Concepts/Cost control.md`; proofs `tests/test_block_identity.py`, 39
+  tests: the first 15 red on edeab7a, review round 1's 9 red on 91973c9, with 7 guards that kill its mutants, review
+  round 2's 7 red on 8087ab3, with 1 guard, and review round 3's 4 red on 25d2c22).
   - The `Block` record is the block's identity. A reap, a rejection and a switch each start a fresh one, and evidence
     keeps the record it was gathered on: `TaskHandle.block` (read at the send, before the sync-wait), batch
     `_Run.sent_block`, and the pilot probe's block. One rule, `warmth._same_block` (`rt.block is block`), replaces
@@ -25,7 +25,10 @@ installed plugin only when that version changes); git tags mark releases.
     A first confirmation takes its job from its own block's answer only (`Block.answer`). A batch run another
     server's lease takes over is let go with its rows' counts handed back (`batch._let_go`; review round 2, N2): popped
     with them up, nothing ticked it again, so after a reap they read as an earlier block's work for good and D9's clock
-    below never ended. Its rows still out are the ledger's, which the lease holder collects.
+    below never ended. Its rows still out are the ledger's, which the lease holder collects. Those still running are
+    kept (`AppCtx.let_go_rows`) until they end, or their walltime and the batch's hold margin pass: work on the block
+    they went out on, an earlier block's after a reap, and no idle presumption of it while they run (review round 3,
+    N7: counted nowhere, they let a block confirmed after a reap queue its check behind them unbilled).
   - D8: a task that finished on a block since reaped or rejected, polled later, marked the new, still-queued block
     warm. The next command then ran with no check, adopted the block with no job, and with the wrong-block guard off.
     Only a switch had closed this (0.1.25).
@@ -33,15 +36,21 @@ installed plugin only when that version changes); git tags mark releases.
     `up` with no check sent, adopted with no job. Now its own check is sent.
   - The clock decision (D9's): on a single-worker block that check queues behind the earlier block's work and reads
     `provisioning` while the block bills (`warmth._billed_behind`). That work is a task, a call in its sync-wait or a
-    batch row of an earlier block, or a call still waiting on a runtime a release retired (`_earlier_block_work`).
-    While it is still out, a confirmed block nothing has answered on is billed from its confirmation, once: a clock
-    banked and started again meanwhile is never dated back twice. Once it runs, nothing that looked at no block stops
-    it (review round 2, N1): a call that sent no check (the manager offline for one read), one that raised before its
-    check, and a runner rebuild each banked it, and the next call started it again there, so the stretch between was
-    in no figure. Once none is out, the clock runs on to the latest the block that work ran on could idle to, its idle
-    window plus 65 s from the call that finds the work ended, and is banked there (review round 1: it banked at that
-    call). Then the earliest-proof rule (#288) applies, as it does everywhere else. That can count a stretch twice if
-    the block's first answer predates the bank: an over-count, never under. It never applies to a block that answered
+    batch row of an earlier block, a call still waiting on a runtime a release retired, or a row of a batch another
+    server took over (`_earlier_block_work`). While it is still out, a confirmed block nothing has answered on is
+    billed from its confirmation, once: a clock banked and started again meanwhile is never dated back twice. Once it
+    runs, nothing that looked at no block stops it: a call that sent no check (the manager offline for one read), one
+    that raised before its check, a runner rebuild (review round 2, N1) and a poll that found the manager offline
+    (review round 3, N5: after a reap its task shares the runtime) each banked it, and the next call started it again
+    there, or never, so the stretch after was in no figure. Those sites now stop a clock through one helper,
+    `warmth._bank_unless_behind`, which asks `_billed_behind`. Each piece of that work is out for a bounded time: a
+    task until it is presumed lost (`_overdue`; review round 3: a lost task kept the clock running for good, 10
+    node-hours on a block only queued), a call until its sync-wait ends, a row until its batch settles it or its
+    bound passes. Once none is out, the clock runs on to the latest the block that work ran on could idle to, its idle
+    window plus 65 s from the latest the work can have run — a task's end or presumed-lost time, a let-go row's bound,
+    or, for a call or a row, which leave no stamp, the call that finds it ended — and is banked there (review round 1:
+    it banked at that call). Then the earliest-proof rule (#288) applies, as it does everywhere else. That can count a
+    stretch twice if the block's first answer predates the bank: an over-count, never under. It never applies to a block that answered
     (its own proof dates it, even with earlier work still out; review round 1: it was dated back to the confirmation),
     a terminal verdict, or a block whose request went to a compute user endpoint of its own (`Block.own_endpoint`,
     `_fresh_block`: nothing earlier waits there), and never starts on a call that sent no check.
@@ -343,8 +352,9 @@ installed plugin only when that version changes); git tags mark releases.
 - **`session_spend` is in node-hours by default, names its unit, and is the whole session's** (the user's decision
   #8 of 2026-12-06: the modelling review's M2 D1 and D2; vault `Modules/cost.md`, `models.md`, `server.md`,
   `warmth.md`, `connect.md`, `context.md`, `Concepts/Cost control.md`, `Reference/Configuration.md`; proofs
-  `tests/test_session_spend_units.py`, 25 tests: the first 19 red on edeab7a, review round 1's 5 red on 91973c9,
-  with one of the first 19 extended and red there too, and review round 2's 1 red on 8087ab3).
+  `tests/test_session_spend_units.py`, 30 tests: the first 19 red on edeab7a, review round 1's 5 red on 91973c9,
+  with one of the first 19 extended and red there too, review round 2's 1 red on 8087ab3, and review round 3's 5 red
+  on 25d2c22).
   - No registry facility sets `HPC_BRIDGE_CHARGE_FACTOR`, so on every real facility the figure was null ("not known")
     once a billed block had run: the whole spend clock told the agent one bit. With no factor it is now the session's
     node-hours: each block's nodes × the hours it was held, counted from the first proof it was up (a worker
@@ -355,9 +365,13 @@ installed plugin only when that version changes); git tags mark releases.
     `AppCtx.billed_on`, keyed by `context.facility_key`, the envelopes' key). Once a second facility's have, the
     figure is node-hours, and a re-bind to a facility that has not billed yet says what a block billed there does
     (`connect._prior_note`). A startup pin and a connect to the same machine are one facility (review round 2, N3):
-    only connect set `app.machine`, so a block billed under the pin was keyed by the facility's own name, and the
-    connect then dropped the factor and said another facility had billed. The key now falls back to the pin
-    (`config.machine()`), as a block's terms do.
+    only connect set `app.machine`, so a block billed under a pin of a facility endpoint whose entry names its
+    endpoint (`compute.endpoint_name`) was keyed by that name, and the connect then dropped the factor and said another
+    facility had billed. The key is now the catalog id the pin resolved to, whichever spelling named it
+    (`AppCtx.pinned_machine`, from `binding.pinned_id` at startup). Review round 3 (N6): round 2 keyed the pin by its
+    spelling, so two servers on one state dir pinned by `anvil` and `access:anvil` went past `HPC_BRIDGE_ENVELOPE_MAX`
+    (a sum per key), and the envelopes an SSH pin had recorded were stranded. An SSH pin's key does not move: its
+    facility's name is its catalog id.
   - A 0 no longer claims nothing billed (review round 1). A pilot of ours already `RUNNING`, its worker still
     starting, reads 0, since a clock starts at a worker's first answer. The field said "0 = nothing billed ran" and
     called the figure an upper bound. It now says "0 = no block of ours has been seen up yet — one still starting may

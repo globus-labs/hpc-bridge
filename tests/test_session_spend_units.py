@@ -26,6 +26,7 @@ from hpc_bridge.context import AppCtx, ShapeRuntime
 from hpc_bridge.models import BatchStatus, EndpointStatus, ShellOutcome
 from hpc_bridge.profile import Profile
 from tests.fakes import FakeFacility
+from tests.test_batch_phase2a import world  # noqa: F401  (a fixture: the envelope ceiling's world)
 from tests.test_mep_stop_names_block import _age, _reconnect, _warm
 from tests.test_server import _Ctx, _FakeRunner, _Res
 from tests.test_session_spend import _EARLY, _app, _same
@@ -104,16 +105,34 @@ async def test_a_re_bind_to_another_facility_says_the_factor_prices_one():
     assert rebound.unit == "billing units"                       # nothing has billed here yet
 
 
-async def test_a_startup_pin_and_a_connect_to_the_same_machine_are_one_facility(monkeypatch):
+async def _pinned_warm(monkeypatch, spelling: str) -> AppCtx:
+    """`test_spend_gate_holes._warm` on a server pinned at startup (HPC_BRIDGE_MACHINE=`spelling`) to the catalog
+    machine `anvil`, recorded as lifespan records it (`AppCtx.pinned_machine`). The facility's own name is another: a
+    facility endpoint's entry can name its endpoint (`compute.endpoint_name`)."""
+    from tests.test_spend_gate_holes import _ok
+
+    monkeypatch.setenv("HPC_BRIDGE_MACHINE", spelling)
+    f = FakeFacility()
+    f.workers = 1
+    app = AppCtx(facility=f, profile=Profile())
+    app.pinned_machine = "anvil"
+    app.runner_factory = lambda eid, user_endpoint_config=None, **_kw: _FakeRunner(eid, _Res(0, "ok", ""),
+                                                                                  canary_result=_ok("112"))
+    assert (await server._ensure_endpoint_up(app, partition="debug", account="hpcb", confirm_spend=True)).status == "up"
+    assert (await server._run_shell(app, "true")).phase == "complete"
+    return app
+
+
+@pytest.mark.parametrize("spelling", ["anvil", "access:anvil"])
+async def test_a_startup_pin_and_a_connect_to_the_same_machine_are_one_facility(monkeypatch, spelling):
     """Review round 2 (N3): a startup pin (HPC_BRIDGE_MACHINE) leaves `app.machine` unset — only connect_facility sets
     it — so the pinned block billed under the facility's own name, and a connect to the same machine then keyed it
-    `anvil`: two facilities for one. The factor was dropped and the note said another facility had billed. The key
-    falls back to the pin, as the block's terms do (terms.block_terms)."""
+    `anvil`: two facilities for one. The factor was dropped and the note said another facility had billed. Round 2
+    keyed the pin by its spelling, so `access:anvil` (its subject) split again (review round 3, N6); it is keyed by the
+    catalog id it resolved to."""
     from tests.fakes import fake_entry
-    from tests.test_spend_gate_holes import _warm as _ssh_warm
 
-    monkeypatch.setenv("HPC_BRIDGE_MACHINE", "anvil")
-    app = await _ssh_warm()                                      # billed on the pinned facility
+    app = await _pinned_warm(monkeypatch, spelling)              # billed on the pinned facility
     app.charge_factor = 2.0
     assert app.machine is None
     async with app.lock:
@@ -122,6 +141,62 @@ async def test_a_startup_pin_and_a_connect_to_the_same_machine_are_one_facility(
     assert not rebound.factor_ends and "another" not in note, note
     assert rebound.unit == "billing units" and cost.spend_unit(app) == "billing units"
     assert app.billed_on == {"anvil"}
+
+
+@pytest.mark.parametrize("spelling", ["sdsc:expanse", "comet-next"])
+async def test_a_startup_pin_by_any_spelling_keys_its_facility_by_its_catalog_id(monkeypatch, spelling):
+    """Review round 3 (N6): the pin's subject, or an alias, is the machine its catalog id names. Keyed by its spelling,
+    two servers on one state dir pinned to one machine were two facilities: the envelope ceiling split. And it moved
+    the key of an SSH pin, whose facility's name already is that id, which stranded the envelopes recorded under it."""
+    from hpc_bridge import binding, context
+    from tests.fakes import FakeCatalog
+    from tests.test_spend_terms import _ssh_entry
+
+    entry = _ssh_entry()                                         # expanse, of sdsc
+    monkeypatch.setenv("HPC_BRIDGE_MACHINE", spelling)
+    monkeypatch.setenv("HPC_BRIDGE_ACCOUNT", "chi152")
+    monkeypatch.setenv("HPC_BRIDGE_SSH_USER", "u")
+    monkeypatch.setattr(binding, "make_catalog", lambda: FakeCatalog([entry], aliases={"expanse": ["comet-next"]}))
+    async with server.lifespan(server.mcp) as app:
+        assert app.machine is None and app.facility.name == "expanse"   # the key an SSH pin had before round 2
+        assert context.facility_key(app) == "expanse"
+
+
+async def test_a_startup_pin_of_a_facility_endpoint_is_keyed_by_its_catalog_id_not_its_endpoint_name(monkeypatch):
+    """N3's own case (review round 3's reading): a facility endpoint's entry can name its endpoint
+    (`compute.endpoint_name`), and that is its facility's name; a connect to it keys it by its catalog id."""
+    from hpc_bridge import binding, context
+    from tests.fakes import FakeCatalog, fake_mep_entry
+
+    entry = fake_mep_entry(id="globus1", facility_key="globus")
+    entry = entry.model_copy(update={"compute": entry.compute.model_copy(update={"endpoint_name": "glabs-gc"})})
+    monkeypatch.setenv("HPC_BRIDGE_MACHINE", "globus:globus1")
+    monkeypatch.delenv("HPC_BRIDGE_ENDPOINT_ID", raising=False)
+    monkeypatch.setattr(binding, "make_catalog", lambda: FakeCatalog([entry]))
+    async with server.lifespan(server.mcp) as app:
+        assert app.machine is None and app.facility.name == "glabs-gc"
+        assert context.facility_key(app) == "globus1"
+
+
+async def test_the_envelope_ceiling_holds_across_two_spellings_of_one_pin(world, monkeypatch):  # noqa: F811
+    """Review round 3 (N6): HPC_BRIDGE_ENVELOPE_MAX caps the caps of every open envelope per facility. A server pinned by
+    the machine's id holds one of 6 under a ceiling of 10; one pinned by its subject asked for 8 and got it (14 open),
+    and could not see the first one's envelope at all."""
+    from hpc_bridge import context, jobs
+    from tests.test_batch_phase2a import _confirmed, _new_session, _submit
+
+    monkeypatch.setenv("HPC_BRIDGE_ENVELOPE_MAX", "10")
+    monkeypatch.setenv("HPC_BRIDGE_MACHINE", "anvil")
+    first = world.app
+    first.machine, first.facility.name, first.pinned_machine = None, "anvil", "anvil"   # an SSH pin, as lifespan sets
+    await _confirmed(first, command="sleep 60", account="hpcb", envelope={"cap": 6})
+    monkeypatch.setenv("HPC_BRIDGE_MACHINE", "access:anvil")    # a second server on the same state dir
+    second = _new_session(world, owner_gone=False)
+    second.machine, second.facility.name, second.pinned_machine = None, "anvil", "anvil"
+    out = await _submit(second, command="sleep 61", account="hpcb", envelope={"cap": 8}, confirm_spend=True)
+    assert out.phase not in ("queued", "running"), out
+    assert sum(float(e["cap"]) for e in jobs._ledger(second).envelopes(states=("open",))) <= 10
+    assert context.facility_key(second) == context.facility_key(first) == "anvil"
 
 
 def test_a_charge_factor_of_0_is_the_users_word_that_it_is_free(monkeypatch):
