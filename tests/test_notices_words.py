@@ -42,7 +42,7 @@ def test_run_shells_spend_question_is_ensure_endpoint_ups_but_for_what_ran():
     for kicked in (False, True):
         rt = ShapeRuntime(user_endpoint_config={"compute": True, "nodes_per_block": 2, "walltime": "01:00:00",
                                                 "partition": "debug"})
-        rt.reap_kicked = kicked
+        rt.reap.kicked = kicked
         asked = _needs_confirmation_notice(app, rt)
         out = _needs_confirmation_outcome(app, rt)
         said = "Spend not yet confirmed. " if kicked else "Spend not yet confirmed: nothing was started. "

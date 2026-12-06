@@ -6,7 +6,7 @@ from __future__ import annotations
 
 from collections.abc import Collection
 
-from ..context import AppCtx, LeftBlock, SentCheck, _left_state
+from ..context import AppCtx, LeftBlock, Rejection, SentCheck, _left_state
 from ..terms import queue_word
 from .phrases import _PARSL_NAME_NOTE, _clock_time, _partition_account, _scheduler_cmds, _skipped_end
 
@@ -29,7 +29,7 @@ _STOP_ONLINE = " The login endpoint stays online for reuse (reconnecting is zero
 
 def _rejected_stop_notice(then: str = "", cause: str | None = None, *, by_scheduler: bool = True) -> str:
     """The `down` of a stop after a REJECTED submission that found nothing in the scheduler: nothing was ever created to
-    cancel — the same fact the REJECTED answer gave, with the same cause (`ShapeRuntime.rejected`: the scheduler's own
+    cancel — the same fact the REJECTED answer gave, with the same cause (`ShapeRuntime.rejection`: the scheduler's own
     words when it gave them), never a claim that a block was released. `by_scheduler` False: the submission failed
     before the scheduler answered (a full home), and is said so. `then`: what else settled the stop (a sentence, before
     the closing one)."""
@@ -123,18 +123,18 @@ def _lost_checks_words(app: AppCtx, lost: Collection[tuple[SentCheck, str, str]]
             f"{them} as queued")
 
 
-def _stop_down_notice(app: AppCtx, detail: str, *, rejected: tuple[str, str | None, str | None, bool] | None,
+def _stop_down_notice(app: AppCtx, detail: str, *, rejected: Rejection | None,
                       gave_up: Collection[SentCheck], ran: bool,
                       lost: Collection[tuple[SentCheck, str, str]] = ()) -> str:
     """The `down` of an SSH stop: the release confirmed, and no check of ours is still queued. Says what settled it — a
-    rejected submission (`rejected`: `ShapeRuntime.rejected`; nothing was created), a check the endpoint gave
+    rejected submission (`rejected`: `ShapeRuntime.rejection`; nothing was created), a check the endpoint gave
     up once its pilot was cancelled or died (naming a dead pilot), a check whose user endpoint is gone for good although
     the service lists it as queued (`lost`: (check, user endpoint, when its bad state was logged);
     server._settle_by_evidence), a block that came up for a check during the stop and was cancelled — never more than
     happened."""
     if rejected is not None and detail == "released none" and not ran:  # the check the endpoint gave up IS that one
-        return _rejected_stop_notice(f" {_lost_checks_words(app, lost)}." if lost else "", cause=rejected[0],
-                                     by_scheduler=rejected[3])
+        return _rejected_stop_notice(f" {_lost_checks_words(app, lost)}." if lost else "", cause=rejected.cause,
+                                     by_scheduler=rejected.by_scheduler)
     out = f"compute block released over AMQP ({detail})"
     if gave_up:
         what, plural = _check_words(gave_up, queue_word(app))

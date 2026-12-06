@@ -63,7 +63,7 @@ def _billed_bounds_note(app: AppCtx, rt: ShapeRuntime) -> str:
     left = _block_left_s(rt)
     if left is not None and left < ceiling:
         wall = rt.user_endpoint_config.get("walltime")
-        age = int((time.monotonic() - rt.block_since) // 60) if rt.block_since is not None else 0
+        age = int((time.monotonic() - rt.block.since) // 60) if rt.block.since is not None else 0
         # counted from the block's first answer, not the scheduler's start time: about, and it may end up to the
         # worker's start-up sooner (review round of #253)
         bound = (f"~{int(left)}s (about what is left of the block's {wall} walltime, counted from its first answer "
@@ -78,15 +78,15 @@ def _billed_bounds_note(app: AppCtx, rt: ShapeRuntime) -> str:
             "long work as a foreground task — don't detach it (a detached process isn't a Compute task).")
 
 def _block_left_s(rt: ShapeRuntime | None) -> float | None:
-    """What is left of the shape's confirmed block's walltime, from its known start (`ShapeRuntime.block_since`: dated
+    """What is left of the shape's confirmed block's walltime, from its known start (`ShapeRuntime.block.since`: dated
     by its scheduler job, so a reused block keeps its age — warmth._answering_block_since), or None when its start or
     its walltime is not known."""
-    if rt is None or rt.block_since is None:
+    if rt is None or rt.block.since is None:
         return None
     wall = _parse_hhmmss(rt.user_endpoint_config.get("walltime"))
     if not wall:
         return None
-    return max(0.0, rt.block_since + wall - time.monotonic())
+    return max(0.0, rt.block.since + wall - time.monotonic())
 
 
 def _dispatch_error_suffix(canary: CanaryResult | None) -> str:
@@ -137,7 +137,7 @@ _CAUSE_MAX = 160
 
 
 def _submit_rejection_cause(error: str | None, submit: SubmitAnswer | None = None, whole: str | None = None) -> str:
-    """A refused submission's cause in a few words, for the re-ask and the stop (`ShapeRuntime.rejected`) and for a
+    """A refused submission's cause in a few words, for the re-ask and the stop (`ShapeRuntime.rejection`) and for a
     REJECTED answer without the scheduler's reply: the submit command's answer when the failure carried one (`submit`,
     read from the failure's whole text — CanaryResult.submit — never from the cut `error`: live text cut at 600 chars
     can end inside the endpoint's closing rule), its reply's end within `_CAUSE_MAX`; else the one line after the
@@ -231,10 +231,11 @@ def _not_submitted_notice(cause: str, *, submit: SubmitAnswer | None = None, ter
 
 
 def _submitted_terms(app: AppCtx, rt: ShapeRuntime) -> str:
-    """What a refused submission went out on, as terms: the ones the rejection voided (`ShapeRuntime.rejected`), else
+    """What a refused submission went out on, as terms: the ones the rejection voided (`ShapeRuntime.rejection`), else
     the shape's own — `_partition_account`, in the facility's word for a partition, with "no account named" when none
     was sent."""
-    partition, account = (rt.rejected[1:3] if rt.rejected is not None else
+    rej = rt.rejection
+    partition, account = ((rej.partition, rej.account) if rej is not None else
                           (rt.user_endpoint_config.get("partition"), rt.user_endpoint_config.get("account")))
     return (f"submitted on {_partition_account(partition, account, queue_word(app))}"
             + ("" if account else ", no account named"))

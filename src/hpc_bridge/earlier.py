@@ -685,7 +685,7 @@ def receipt(app: AppCtx, rt: ShapeRuntime) -> str:
         b, rt.earlier_reused = rt.earlier_reused, None
         return _earlier_reused_note(b)
     # (not the block this confirmation landed on — a facility endpoint's same config is that block)
-    beside = [b for b in _billing(app) if b.job_ids and rt.block_job not in b.job_ids
+    beside = [b for b in _billing(app) if b.job_ids and rt.block.job not in b.job_ids
               and _second(app, b, rt.user_endpoint_config)]
     return _earlier_beside_note(beside) if beside else ""
 

@@ -68,7 +68,7 @@ def _needs_confirmation_outcome(app: AppCtx, rt: ShapeRuntime) -> ShellOutcome:
     terms = block_terms(app, rt)
     return ShellOutcome(
         phase="needs_confirmation",
-        block_state="provisioning" if rt.reap_kicked else "cold",
+        block_state="provisioning" if rt.reap.kicked else "cold",
         block=terms,
         notice=_needs_confirmation_notice(app, rt, terms, said="Spend not confirmed, so nothing ran. "),
     )

@@ -204,61 +204,61 @@ def _connect_terms_note(app: AppCtx, terms: BlockTerms | None, *, listed: bool =
 def _needs_confirmation_notice(app: AppCtx, rt: ShapeRuntime, terms: BlockTerms | None = None, *,
                                said: str | None = None) -> str:
     """The spend-floor notice: the block's terms first (queue and account with their sources, size, walltime), then why
-    spend is asked again if it is, then what to do. After a reap a check found (`reap_kicked`), a replacement may
+    spend is asked again if it is, then what to do. After a reap a check found (`reap.kicked`), a replacement may
     already be starting, so it does not say nothing was started. The size is the block's own (its config), not the
     never-set profile default (review 2026-09-05 #6b). `said`: run_shell's own sentence for what did not happen (its
     command did not run), in place of ensure_endpoint_up's."""
     terms = terms or block_terms(app, rt)
-    started = said or ("Spend not yet confirmed. " if rt.reap_kicked else
+    started = said or ("Spend not yet confirmed. " if rt.reap.kicked else
                        "Spend not yet confirmed: nothing was started. ")
     return _terms_line(app, terms) + _reask_prefix(app, rt) + started + _spend_floor_guidance(app, terms)
 
 def _reask_prefix(app: AppCtx | None, rt: ShapeRuntime | None) -> str:
     """Why spend is being asked AGAIN: the confirmation covered one block, and that block is gone — or the partition or
-    account has changed since (`rt.switched_terms`), which is a different block, unless it is back to the terms the
-    confirmation covered. A block a facility-endpoint switch left is named either way (`rt.switch_left`), while it may
+    account has changed since (`rt.switch.terms`), which is a different block, unless it is back to the terms the
+    confirmation covered. A block a facility-endpoint switch left is named either way (`rt.switch.left`), while it may
     still bill (`_still_left`)."""
     if rt is None:
         return ""
     out = ""
     word = queue_word(app) if app is not None else "partition"
-    left = rt.switch_left if app is not None and _still_left(app, rt.switch_left) else None
+    left = rt.switch.left if app is not None and _still_left(app, rt.switch.left) else None
     if rt.resized:   # warmth._provision: the size read again once the template was known is not the one confirmed
         out += f"Confirm spend again with the user: {rt.resized}; nothing was started. "
-    if rt.rejected is not None:  # warmth._void_rejected: the confirmation covered a block that was never created
-        cause, partition, account, by_scheduler = rt.rejected
+    if (rej := rt.rejection) is not None:  # warmth._void_rejected: the confirmation covered a block never created
         uec = rt.user_endpoint_config
-        same = ((partition, account) == (uec.get("partition"), uec.get("account"))
-                and (app is None or rt.rejected_size in (None, size_key(app, uec))))
-        if not by_scheduler:   # it failed, and not by the scheduler refusing these terms
+        same = ((rej.partition, rej.account) == (uec.get("partition"), uec.get("account"))
+                and (app is None or rej.size in (None, size_key(app, uec))))
+        on = _partition_account(rej.partition, rej.account, word)
+        if not rej.by_scheduler:   # it failed, and not by the scheduler refusing these terms
             out = (f"Confirm spend again with the user: the last block submission failed, on "
-                   f"{_partition_account(partition, account, word)} ({cause}), and not because the scheduler refused "
-                   "these terms; the earlier confirmation covered that block only. ")
+                   f"{on} ({rej.cause}), and not because the scheduler refused these terms; "
+                   "the earlier confirmation covered that block only. ")
         else:
             out = (f"Confirm spend again with the user: the scheduler REJECTED the last block submission, on "
-                   f"{_partition_account(partition, account, word)} ({cause}), so no block was created and the earlier "
+                   f"{on} ({rej.cause}), so no block was created and the earlier "
                    "confirmation covered nothing that runs. "
                    + ("Confirming the same terms again repeats a request the scheduler refuses. " if same else
-                      f"The {_changed(app, (partition, account, rt.rejected_size), rt)} has changed since. "))
-    if rt.reaped is not None:
+                      f"The {_changed(app, (rej.partition, rej.account, rej.size), rt)} has changed since. "))
+    if rt.reap.why is not None:
         # Found by a check (kicked): a replacement may already be running, and billing from when it started.
-        bills = ("a replacement bills from the moment it starts, confirmed or not" if rt.reap_kicked else
+        bills = ("a replacement bills from the moment it starts, confirmed or not" if rt.reap.kicked else
                  "a new block bills again")
-        out += (f"Confirm spend again with the user: {rt.reaped}. The earlier confirmation covered that block only; "
+        out += (f"Confirm spend again with the user: {rt.reap.why}. The earlier confirmation covered that block only; "
                 f"{bills}. ")
-    if rt.switched_terms is not None:
-        if rt.switched_terms == block_key(app, rt):
-            return out + (f"Confirm spend again with the user: a {_changed(app, rt.switched_terms, rt, back=True)} "
+    if rt.switch.terms is not None:
+        if rt.switch.terms == block_key(app, rt):
+            return out + (f"Confirm spend again with the user: a {_changed(app, rt.switch.terms, rt, back=True)} "
                           "switch dropped the confirmation, and the terms are back to the ones it covered "
-                          f"({_old_terms(app, rt.switched_terms, rt)}). Confirming "
+                          f"({_old_terms(app, rt.switch.terms, rt)}). Confirming "
                           "again uses that block if it is still up, or starts a new one. ")
-        out += (f"Confirm spend again with the user: the {_changed(app, rt.switched_terms, rt)} has changed since "
+        out += (f"Confirm spend again with the user: the {_changed(app, rt.switch.terms, rt)} has changed since "
                 "spend was confirmed, and that is a different block (the earlier confirmation covered only the one on "
-                f"{_old_terms(app, rt.switched_terms, rt)}). ")
-    elif rt.reap_terms is not None and rt.reap_terms != block_key(app, rt):  # a switch since
-        out += (f"The {_changed(app, rt.reap_terms, rt)} was switched since, so a confirmation now starts a block on "
-                "the new terms. ")
-    if app is not None and (rt.switched_terms is not None or left is not None):
+                f"{_old_terms(app, rt.switch.terms, rt)}). ")
+    elif rt.switch.reap_terms is not None and rt.switch.reap_terms != block_key(app, rt):  # a switch since
+        out += (f"The {_changed(app, rt.switch.reap_terms, rt)} was switched since, so a confirmation now starts a "
+                "block on the new terms. ")
+    if app is not None and (rt.switch.terms is not None or left is not None):
         out += _switch_fate(app, left, confirmed=False, rt=rt)
     return out
 
@@ -310,8 +310,8 @@ def _switch_fate(app: AppCtx, left: LeftBlock | None, *, confirmed: bool, rt: Sh
     named as a reconnect names one (`_left_block_clause`); None: no block of ours was known there. `confirmed`: the new
     block is already confirmed (a stop now ends it too)."""
     if _has_login_shape(app):
-        fate, held = _ssh_block_fate(app, rt.switch_left_up if rt is not None else None,
-                                     rt.switch_left_pilots if rt is not None else None)
+        fate, held = _ssh_block_fate(app, rt.switch.left_up if rt is not None else None,
+                                     rt.switch.left_pilots if rt is not None else None)
         if confirmed:
             return (f"Nothing cancelled the previous block: {fate}; stop_endpoint cancels every block of this "
                     f"endpoint, {'that one and ' if held else ''}this new one included. ")
@@ -327,11 +327,11 @@ def _switch_receipt(app: AppCtx, rt: ShapeRuntime) -> str:
     """For the call that switched and confirmed at once (server._ensure_endpoint_up): the old terms' block is not what
     this confirmation covers, and what became of it — no needs_confirmation answer told it. Empty when there was no
     confirmed block to move from, or the terms are back to the ones it covered."""
-    terms = rt.switched_terms
+    terms = rt.switch.terms
     if terms is None or terms == block_key(app, rt):
         return ""
     return (f"This confirmation is for a new block: the {_changed(app, terms, rt)} changed from "
-            f"{_old_terms(app, terms, rt)}. " + _switch_fate(app, rt.switch_left, confirmed=True, rt=rt))
+            f"{_old_terms(app, terms, rt)}. " + _switch_fate(app, rt.switch.left, confirmed=True, rt=rt))
 
 def _rejected_switch_note(app: AppCtx, rt: ShapeRuntime, switched: tuple[Any, ...] | None) -> str:
     """For the call that switched the partition or account, confirmed and met a REJECTED submission at once: no new
@@ -340,15 +340,15 @@ def _rejected_switch_note(app: AppCtx, rt: ShapeRuntime, switched: tuple[Any, ..
     if switched is None or switched == block_key(app, rt):
         return ""
     return (f"The {_changed(app, switched, rt)} changed from {_old_terms(app, switched, rt)} in this call. "
-            + _switch_fate(app, rt.switch_left, confirmed=False, rt=rt))
+            + _switch_fate(app, rt.switch.left, confirmed=False, rt=rt))
 
 
 def _changed(app: AppCtx | None, old: tuple[Any, ...], rt: ShapeRuntime, *, back: bool = False) -> str:
     """What a switch moved, in the words the notices always used: "partition or account" — "…, account or size" when
     the block's size is among what changed (or, `back`, among what the switches since the confirmation moved:
-    `rt.switched_size`)."""
+    `rt.switch.size_moved`)."""
     word = queue_word(app) if app is not None else "partition"
-    moved = rt.switched_size if back else size_moved(app, old, rt)
+    moved = rt.switch.size_moved if back else size_moved(app, old, rt)
     return f"{word}, account or size" if moved else f"{word} or account"
 
 
@@ -357,7 +357,7 @@ def _old_terms(app: AppCtx | None, old: tuple[Any, ...], rt: ShapeRuntime | None
     word = queue_word(app) if app is not None else "partition"
     out = _partition_account(old[0], old[1], word)
     size = old[2] if len(old) > 2 and old[2] is not None else None
-    if size is not None and rt is not None and (size_moved(app, old, rt) or rt.switched_size):
+    if size is not None and rt is not None and (size_moved(app, old, rt) or rt.switch.size_moved):
         nodes, whole, cores, mem, gpus = size
         out += ", " + resources.size_words(nodes=nodes, whole_node=whole, cores=cores, memory_gb=mem,
                                            memory_default=False, gpus=gpus)

@@ -353,7 +353,7 @@ def test_r2_the_bounds_note_counts_the_blocks_age():
     rt = server._shape_runtime(app, "compute")
     fresh = _billed_bounds_note(app, rt)
     assert "a task runs up to ~880s" in fresh, fresh                        # no age known: the walltime less margin
-    rt.block_since = time.monotonic() - 300                                  # up 5 min of its 15
+    rt.block.since = time.monotonic() - 300                                  # up 5 min of its 15
     aged = _billed_bounds_note(app, rt)
     assert "~880s" not in aged, aged
     n = int(aged.split("a task runs up to ~")[1].split("s")[0])

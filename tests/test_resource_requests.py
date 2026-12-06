@@ -8,6 +8,7 @@ import dataclasses
 
 from hpc_bridge import connect, warmth
 from hpc_bridge.catalog.entry import CatalogEntry
+from hpc_bridge.context import Rejection
 from hpc_bridge.facility import remote
 from hpc_bridge.facility.mep import MEPFacility
 from hpc_bridge.facility.remote import SlurmFacility
@@ -132,7 +133,7 @@ async def test_a_size_change_is_a_term_switch_and_the_terms_can_come_back():
     assert switched.status == "needs_confirmation" and not app.shapes["compute"].spend_confirmed
     assert "the partition, account or size has changed since spend was confirmed" in switched.notice
     assert "the one on partition 'shared', 1 node × 2 cores, 3.7 GB)" in switched.notice
-    assert app.shapes["compute"].switched_terms == ("shared", "", (1, False, 2, 3.7, None))   # what the block held
+    assert app.shapes["compute"].switch.terms == ("shared", "", (1, False, 2, 3.7, None))   # what the block held
     back = await _ensure_endpoint_up(app, shape="compute", cores=2)
     assert ("a partition, account or size switch dropped the confirmation, and the terms are back to the ones it "
             "covered (partition 'shared', 1 node × 2 cores, 3.7 GB)") in back.notice
@@ -229,8 +230,8 @@ async def test_a_rejected_block_then_a_new_size_is_not_the_same_terms_again():
     app = _app()
     await _ensure_endpoint_up(app, shape="compute", cores=2)
     rt = app.shapes["compute"]
-    rt.rejected = ("sbatch: error: QOSMaxCpuPerJobLimit", "shared", "", True)
-    rt.rejected_size = size_key(app, _compute(app))   # what the rejected block held
+    rt.rejection = Rejection("sbatch: error: QOSMaxCpuPerJobLimit", "shared", "", True,
+                             size=size_key(app, _compute(app)))   # what the rejected block held
     same = await _ensure_endpoint_up(app, shape="compute")
     assert "Confirming the same terms again repeats a request the scheduler refuses" in same.notice
     changed = await _ensure_endpoint_up(app, shape="compute", cores=1)

@@ -148,7 +148,7 @@ async def test_6_run_shell_alone_reads_the_refusal_past_the_grace_and_reuses_it_
     assert out.phase == "cold_start" and len(probes) == 1 and out.notice.startswith("allocating nodes…")
     assert (f"this block's user endpoint logged the scheduler's reply to its submission, {_QUOTED}: {PM!r}. {_LIKELY} "
             f"Tell the user what the reply says and ask which terms to use: {_ASK}.") in out.notice
-    assert rt.spend_confirmed is True and rt.rejected is None         # a log read voids nothing (#213)
+    assert rt.spend_confirmed is True and rt.rejection is None         # a log read voids nothing (#213)
     again = await _run_shell(app, "hostname", shape="compute")        # the next poll: the same words, no second probe
     assert again.notice == out.notice and len(probes) == 1
     epoch, at, words = rt.probe_said
