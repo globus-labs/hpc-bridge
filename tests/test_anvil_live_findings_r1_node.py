@@ -19,6 +19,7 @@ import time
 
 import pytest
 
+from hpc_bridge import row_engine
 from tests.test_anvil_live_findings_node import (
     _CHILDREN,
     _LINUX,
@@ -68,17 +69,16 @@ def test_r1_1_a_row_of_six_thousand_threads_still_gets_its_full_look_and_is_flag
 def test_r1_1_the_watchers_cost_on_a_row_of_three_thousand_idle_threads_stays_small(tmp_path):
     """3000 idle threads had cost the watcher ~28% of a CPU (6000: ~50%), on an unpinned watcher taking other rows'
     CPUs. The whole wrapper less the row's own CPU-seconds (the python's, from inside it)."""
-    from hpc_bridge import batch
 
     _fake_tool(tmp_path, "taskset", "true")
-    script = batch.task_script(_threads_py(3000, 10, report=True), results_dir=str(tmp_path / "rd"), index=0,
+    script = row_engine.task_script(_threads_py(3000, 10, report=True), results_dir=str(tmp_path / "rd"), index=0,
                                attempt=1, task_walltime_s=60, slot=_slot(cores=1, memory_mb=2000, pin=False))
     r0 = resource.getrusage(resource.RUSAGE_CHILDREN)
     t0 = time.monotonic()
     p = subprocess.run([_BASH, "-c", script], capture_output=True, text=True, env=_wrapper_env(tmp_path), timeout=120)
     wall = time.monotonic() - t0
     r1 = resource.getrusage(resource.RUSAGE_CHILDREN)
-    rep = batch.parse_result(p.stdout)
+    rep = row_engine.parse_result(p.stdout)
     assert rep is not None and rep.rc == 0, p.stdout[-300:]
     row = float(next(ln for ln in rep.tail.splitlines() if ln.startswith("ROWCPU")).split()[1])
     watcher = (r1.ru_utime - r0.ru_utime) + (r1.ru_stime - r0.ru_stime) - row
@@ -119,17 +119,16 @@ def test_r1_2_an_older_endpoint_venvs_bin_in_a_persisted_path_is_dropped_too(tmp
 def test_r1_5_the_runnable_counts_are_kept_by_the_watcher_and_written_when_the_watch_ends(tmp_path):
     """`.rq` was rewritten every look into the results directory — GPFS on Anvil: ~127 metadata writes a second for a
     full node. The counts are the watcher's until it ends (or a rare flush); the result still carries them."""
-    from hpc_bridge import batch
     from tests.test_batch_sizing import _spawn
 
     _fake_tool(tmp_path, "taskset", "true")
-    script = batch.task_script("sleep 6", results_dir=str(tmp_path / "rd"), index=0, attempt=1, task_walltime_s=60,
+    script = row_engine.task_script("sleep 6", results_dir=str(tmp_path / "rd"), index=0, attempt=1, task_walltime_s=60,
                                slot=_slot(cores=1))
     p = _spawn(script, _wrapper_env(tmp_path))
     time.sleep(4)
     mid = list((tmp_path / "rd").glob("tasks/0/attempt-1/.rq"))
     out, _err = p.communicate(timeout=60)
-    rep = batch.parse_result(out)
+    rep = row_engine.parse_result(out)
     assert rep is not None and (rep.r_samples or 0) >= 3, rep
     assert mid == [], "the counts were written to the results directory mid-row"
 
@@ -158,13 +157,13 @@ def test_r1_7_an_init_that_calls_exit_in_a_batch_row_ran_nothing(tmp_path):
 def test_r1_7_a_slow_activation_never_eats_the_young_window(tmp_path):
     """The young window began with the watcher: an env whose activation takes 3 s left the row's own first seconds to
     the 1 s looks. (A regression guard: on 0eaf3e9 its outcome depends on where the 1 s looks fall.)"""
-    from hpc_bridge import batch, envs
+    from hpc_bridge import envs
 
     grow = ("python3 -c \"import time; b = []; [(b.append(b'x' * (25 << 20)), time.sleep(0.1)) for _ in range(40)]; "
             "time.sleep(5)\"")
     rep = _row(tmp_path, grow, _slot(cores=1, memory_mb=100, pin=False),
                env_sh=envs.activation_sh(_act("sleep 3"), NONCE))
-    assert rep.rc == batch.MEMORY_RC and rep.why == "memory", (rep.rc, rep.why, rep.stderr_tail)
+    assert rep.rc == row_engine.MEMORY_RC and rep.why == "memory", (rep.rc, rep.why, rep.stderr_tail)
     assert rep.peak_rss_kb < 200 * 1024, f"killed at {rep.peak_rss_kb // 1024} MB on a 100 MB slot"
 
 

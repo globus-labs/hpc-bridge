@@ -18,7 +18,7 @@ from pathlib import Path
 
 import pytest
 
-from hpc_bridge import server
+from hpc_bridge import row_engine, server
 from tests import test_block_envs as tbe
 from tests.test_block_envs import (
     _BASH,
@@ -215,7 +215,7 @@ async def _batch_with_a_purged_env(tmp_path):
     finish_builds()
     assert (await server._ensure_endpoint_up(app, "compute")).env.state == "ready"
     out = await server._run_batch(app, command="echo {x}", rows=[{"x": 0}, {"x": 1}], task_walltime_s=60)
-    rows = [c for c in runner.commands if batch.RESULT_MARK in c]
+    rows = [c for c in runner.commands if row_engine.RESULT_MARK in c]
     _purge(tmp_path / "scratch" / "envs" / f"{_key()}-{ARCH}")   # the scratch purge the refusal reports
     nonce = re.search(envs.REFUSED + r" ([0-9a-f]{16})", rows[0]).group(1)
     gone = f"{envs.REFUSED} {nonce} gone {_key()} {ARCH}\n"
@@ -281,7 +281,7 @@ async def test_s11_a_jobs_env_says_its_state_as_this_server_knows_it(tmp_path):
     k.info = k.info.model_copy(update={"state": "building"})
     assert jobs.job_info(j, app).env.state == "building"
     assert jobs.job_info(j).env.state == "ready"                                    # no server: the record's word
-    assert batch._env_rec(j)["key"] == _key()
+    assert batch.env_rec(j)["key"] == _key()
 
 
 # ---- what the answers say -------------------------------------------------------------------------------------------
@@ -453,13 +453,13 @@ async def test_s3_a_restarted_server_on_another_python_rebuilds_the_env_its_rows
                                   env={"requirements": REQS})
     finish_builds()
     bid, key = out.batch_id, _key()
-    rec = batch._env_rec(batch.ledger_of(app).batch(bid))
+    rec = batch.env_rec(batch.ledger_of(app).batch(bid))
     assert key == rec["key"] and rec["python_asked"] == PY                          # the Python the key was made with
     app.env_known.clear()
     monkeypatch.setattr(envs, "default_python", lambda: "3.9")
     _purge(tmp_path / "scratch" / "envs" / f"{key}-{ARCH}")
     await batch.tick(app, bid)
-    rows = [c for c in runner.commands if batch.RESULT_MARK in c]
+    rows = [c for c in runner.commands if row_engine.RESULT_MARK in c]
     nonce = re.search(envs.REFUSED + r" ([0-9a-f]{16})", rows[-1]).group(1)
     gone = f"{envs.REFUSED} {nonce} gone {key} {ARCH}\n"
     runner.futures[runner.commands.index(rows[-1])].finish(
@@ -579,11 +579,11 @@ def test_n1_an_activate_line_that_ends_the_shell_is_still_a_refusal_and_nothing_
 
 
 def test_n1_a_batch_row_whose_activate_line_ends_the_shell_ran_nothing(tmp_path):
-    from hpc_bridge import batch, envs
+    from hpc_bridge import envs
     from tests.test_batch_sizing import _result, _spawn, _wrapper_env
 
     act = envs.Activation(how="activate", key="f" * 16, line="set -e; false")
-    rep = _result(_spawn(batch.task_script("echo RAN", results_dir=str(tmp_path / "rd"), index=0, attempt=1,
+    rep = _result(_spawn(row_engine.task_script("echo RAN", results_dir=str(tmp_path / "rd"), index=0, attempt=1,
                                            task_walltime_s=60, env_sh=envs.activation_sh(act, NONCE)),
                          _wrapper_env(tmp_path)))
     assert "RAN" not in rep.tail
@@ -833,20 +833,20 @@ def test_n11_a_moved_aside_env_is_swept_once_old_even_one_rm_alone_could_not_rem
 def test_n12_a_rows_command_cannot_forge_the_env_refused_mark(tmp_path):
     """The `.env_refused` mark sits in the row's own HPCB_TASK_DIR; a row that writes it itself ran. The mark carries
     the nonce, and the wrapper — and `refusal_mark(text, nonce)`, which takes the nonce now — believe only their own."""
-    from hpc_bridge import batch, envs
+    from hpc_bridge import envs
     from tests.test_batch_sizing import _result, _spawn, _wrapper_env
 
     act = envs.Activation(how="activate", key="b" * 16, line="true")
     forged = f"{envs.REFUSED} 0000000000000000 gone {'a' * 16} {ARCH}"
     cmd = f"echo RAN; echo '{forged}' > \"$HPCB_TASK_DIR/.env_refused\"; exit 88"
-    rep = _result(_spawn(batch.task_script(cmd, results_dir=str(tmp_path / "rd"), index=0, attempt=1,
+    rep = _result(_spawn(row_engine.task_script(cmd, results_dir=str(tmp_path / "rd"), index=0, attempt=1,
                                            task_walltime_s=60, env_sh=envs.activation_sh(act, NONCE)),
                          _wrapper_env(tmp_path)))
     assert "RAN" in rep.tail and rep.rc == envs.ENV_RC
     assert rep.ran is not False and envs.refusal_mark(rep.env_refused, NONCE) is None, (rep.ran, rep.env_refused)
     # the activation's own refusal still is one
     bad = envs.Activation(how="activate", key="b" * 16, line="false")
-    rep = _result(_spawn(batch.task_script("echo RAN", results_dir=str(tmp_path / "rd"), index=1, attempt=1,
+    rep = _result(_spawn(row_engine.task_script("echo RAN", results_dir=str(tmp_path / "rd"), index=1, attempt=1,
                                            task_walltime_s=60, env_sh=envs.activation_sh(bad, NONCE)),
                          _wrapper_env(tmp_path)))
     assert rep.ran is False and envs.refusal_mark(rep.env_refused, NONCE).why == "activate", rep
@@ -883,12 +883,12 @@ def test_n7_a_purged_env_beside_another_archs_build_is_gone_not_arch(tmp_path):
 
 
 def test_n8_an_activate_lines_banner_never_lands_in_a_rows_stdout(tmp_path):
-    from hpc_bridge import batch, envs
+    from hpc_bridge import envs
     from tests.test_batch_sizing import _result, _spawn, _wrapper_env
 
     act = envs.Activation(how="activate", key="d" * 16,
                           line="echo ':: initializing oneAPI environment ...'; export HPCB_TAG=act")
-    rep = _result(_spawn(batch.task_script('echo "result,$HPCB_TAG"', results_dir=str(tmp_path / "rd"), index=0,
+    rep = _result(_spawn(row_engine.task_script('echo "result,$HPCB_TAG"', results_dir=str(tmp_path / "rd"), index=0,
                                            attempt=1, task_walltime_s=60, env_sh=envs.activation_sh(act, NONCE)),
                          _wrapper_env(tmp_path)))
     stdout = (tmp_path / "rd" / "tasks" / "0" / "attempt-1" / "stdout").read_text()
