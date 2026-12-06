@@ -8,17 +8,20 @@ import re
 
 from .. import config
 from ..context import AppCtx, SeenPilots, SshLeft
-from ..facility.base import _REMOTE_FS_REFUSED, END_CHARS, ConfigStepFailed, last_said
+from ..facility.base import _REMOTE_FS_REFUSED, END_CHARS, ConfigStepFailed, said_lines
 from ..login import LoginStart, login_expired
 from ..models import ConnectFacilityResult
 from ..scheduler_ops import _END_NOW, _pilot_fates
 from .phrases import _ago, _hpc_bridge_error, _idle_window_text, _skipped_end
 
-# sshd's own denial lines — the method list in parentheses is the tell (a bare "Permission denied" is
-# usually the remote filesystem: `mkdir … : Permission denied` on an over-quota home, found in review).
+# sshd's own denial, matched on one line — the method list in parentheses is the tell (a bare "Permission denied" is
+# usually the remote filesystem: `mkdir … : Permission denied` on an over-quota home, found in review). Each form ends
+# its line, and the bare ones open it (or follow ssh's "host: " prefix), so a site banner's words ("repeated
+# authentication failed attempts are reported") are never a denial (code review 2026-12, slice 4 C4).
 _SSH_AUTH_DENIED = re.compile(
-    r"permission denied \((?:publickey|password|keyboard-interactive|gssapi|hostbased)[^)]*\)"
-    r"|permission denied, please try again|authentication failed",
+    r"permission denied \((?:publickey|password|keyboard-interactive|gssapi|hostbased)[^)]*\)\.?$"
+    r"|(?:^|: )(?:permission denied, please try again|authentication failed"
+    r"|too many authentication failures(?: for \S+)?)\.?$",
     re.IGNORECASE,
 )
 
@@ -28,6 +31,12 @@ _HOST_KEY_UNKNOWN = re.compile(
     r"|host key for \S+ has changed",
     re.IGNORECASE,
 )
+
+# ssh's words for a login host it could not reach (lower case, as `_explain_provision_error` matches them)
+_UNREACHABLE = ("could not resolve hostname", "connection timed out", "connection refused", "no route to host",
+                "network is unreachable", "operation timed out",  # macOS strerror
+                "host is down", "network is down", "connection reset by peer", "kex_exchange_identification",
+                "ssh: connect to host")
 
 
 def _first_contact_note(fac) -> str:
@@ -70,71 +79,72 @@ def _explain_provision_error(exc: BaseException, fac=None, *, host: str | None =
         if refused is not None:
             return _remote_fs_notice(host, refused)
         return _ends(fallback or f"hpc-bridge error: {type(exc).__name__}: {raw}")
-    low = raw.lower()
-    ssh_line = raw.rsplit("failed: ", 1)[-1].strip() if "failed: " in raw else raw
-    # ssh prefixes the verdict with warnings ("Identity file … not accessible") — quote the verdict line, else its last
-    verdict = [ln for ln in ssh_line.splitlines()
-               if "denied" in ln.lower() or "host key" in ln.lower() or "authentication fail" in ln.lower()]
-    if verdict:
-        ssh_line = verdict[-1].strip()
-    elif "\n" in ssh_line:  # a banner, a stale control socket or a cut mark ahead of it: ssh's verdict comes last
-        ssh_line = last_said(ssh_line) or ssh_line
+    # The step's name ("seed storage.db (mkdir) failed: ") opens the first line; the rest is ssh's stderr. Each class is
+    # decided by a line that says it (the last such line), and that line is the one quoted: a site's pre-auth banner
+    # prints first, warnings ("Identity file … not accessible") come ahead of ssh's verdict and trailers ("Connection
+    # closed by …") after it, and a word in one of them never decides the class (code review 2026-12, slice 4 C4).
+    head, sep, rest = raw.partition("failed: ")
+    lines = said_lines(rest if sep and "\n" not in head else raw)
+
+    def last(says) -> str | None:  # `says` reads the line in lower case
+        return next((ln for ln in reversed(lines) if says(ln.lower())), None)
+
     if user is None:
         user = getattr(target, "user", None)
-    # the class is the verdict line's, never the whole stderr's: a site's pre-auth banner prints first, and its words
-    # ("repeated authentication failed attempts are reported") made a filesystem refusal read NO SSH ACCESS (code review
-    # 2026-12, slice 4 C4)
-    if _SSH_AUTH_DENIED.search(ssh_line) or "too many authentication failures" in ssh_line.lower():
+    denial = last(_SSH_AUTH_DENIED.search)
+    if denial is not None:
         who = f"as {user!r}" if user else "as your local username (no login name is configured for this host)"
         src = ("HPC_BRIDGE_SSH_USER" if (config.ssh_user() or "")
                else "~/.ssh/config" if user else "nowhere")
         return (
-            f"NO SSH ACCESS to {host}: the login-node SSH {who} was refused ({ssh_line[:200]}). hpc-bridge "
+            f"NO SSH ACCESS to {host}: the login-node SSH {who} was refused ({denial[:200]}). hpc-bridge "
             "needs an account on this facility and key-based SSH to its login node. Put the host's User and "
             "IdentityFile in ~/.ssh/config (or set HPC_BRIDGE_SSH_USER / HPC_BRIDGE_SSH_KEY) and call "
             "connect_facility again; on a multi-factor facility, pre-open a session in your own terminal "
             f"first. The login name came from {src}. Nothing was started or billed."
         )
-    if "revoked" in low and ("host key" in low or "revoked by file" in low):
+    revoked = last(lambda ln: "revoked by file" in ln or ("revoked" in ln and "host key" in ln))
+    if revoked is not None:
         # never "not in known_hosts yet, connect and accept": the key is on a revocation list (known_hosts @revoked
         # or RevokedHostKeys) — a stolen-key signature. Not prefixed UNKNOWN HOST KEY, so the pin is not dropped.
-        return (f"REVOKED HOST KEY for {host}: the key it presents is on your revocation list ({ssh_line[:160]}). "
+        return (f"REVOKED HOST KEY for {host}: the key it presents is on your revocation list ({revoked[:160]}). "
                 "Do NOT connect; contact the facility. Nothing was started or billed.")
-    if _HOST_KEY_UNKNOWN.search(raw):
+    unknown = last(_HOST_KEY_UNKNOWN.search)
+    if unknown is not None:
         who = f"{user}@{host}" if user else host
-        changed = "identification has changed" in low or ("host key for" in low and "changed" in low)
+        changed = last(lambda ln: "identification has changed" in ln or ("host key for" in ln and "changed" in ln))
         why = ("its host key has CHANGED since you last connected — verify the new fingerprint with the facility "
-               "before trusting it" if changed else
+               "before trusting it" if changed is not None else
                "its host key is not in your ~/.ssh/known_hosts yet")
-        line = ssh_line[:200].rstrip(".")  # OpenSSH's own line ends with a full stop already
+        line = unknown[:200].rstrip(".")  # OpenSSH's own line ends with a full stop already
         return (f"UNKNOWN HOST KEY for {host}: {line}. hpc-bridge connects only to hosts your own ssh "
                 f"already trusts, and {why}. Verify the fingerprint and connect once from your own terminal "
                 f"(`ssh {who}`), which saves the key; then call connect_facility again. Nothing was started or billed.")
-    if "permission denied" in low:  # a denial from the remote FILESYSTEM (quota, read-only home), not from sshd
-        return _remote_fs_notice(host, ssh_line)
-    if any(k in low for k in ("could not resolve hostname", "connection timed out", "connection refused",
-                              "no route to host", "network is unreachable", "operation timed out",  # macOS strerror
-                              "host is down", "network is down", "connection reset by peer",
-                              "kex_exchange_identification", "ssh: connect to host")):
+    fs = last(lambda ln: "permission denied" in ln)  # the remote FILESYSTEM's (quota, read-only home), not sshd's
+    if fs is not None:
+        return _remote_fs_notice(host, fs)
+    unreachable = last(lambda ln: any(k in ln for k in _UNREACHABLE))
+    if unreachable is not None:
         # A REFUSED connection (not a name that does not resolve, not a timeout) is also what a firewall or an
         # intrusion-prevention ban answers: fail2ban's REJECT after repeated failed logins from this address. Agents
         # read the bare "Connection refused" as a wrong host name (the f2b_banned cell, 2026-10-22 sweep) — and a
         # banned address that keeps retrying only extends its ban.
         # ssh's own verdict, never any line of the stderr: "Control socket connect(…): Connection refused" (a stale
         # multiplexing socket) ahead of a timed-out "connect to host" is no refused connection
-        banned = ("" if not re.search(r"connect to host [^\n]*connection refused", low) else
+        banned = ("" if not re.search(r"connect to host .*connection refused", unreachable.lower()) else
                   " If the name is right, a refused connection can also be a firewall or an intrusion-prevention ban "
                   "(e.g. fail2ban, after repeated failed logins from this address): then wait — a ban lifts after its "
                   "ban time — or check with the site, rather than retrying now; each refused attempt can extend a ban.")
-        return (f"CANNOT REACH {host}: {ssh_line[:200]}. Check the login host name and your network/VPN, "
+        return (f"CANNOT REACH {host}: {unreachable[:200]}. Check the login host name and your network/VPN, "
                 f"then call connect_facility again.{banned} Nothing was started or billed.")
     if isinstance(exc, TimeoutError | asyncio.TimeoutError) or type(exc).__name__ == "TimeoutError":
         return (f"TIMED OUT waiting for the login node {host}: a bootstrap step did not finish in time (a slow login "
                 "node or filesystem). Every step is safe to repeat: an unfinished build of hpc-bridge's endpoint venv "
                 "is stopped and never takes the venv's place, and the next connect builds it again — call "
                 "connect_facility again in a minute or two. Nothing was billed.")
-    if "controlpath too long" in low:
-        return (f"hpc-bridge error: the SSH ControlMaster socket path is too long ({ssh_line[:160]}); set "
+    long_path = last(lambda ln: "controlpath too long" in ln)
+    if long_path is not None:
+        return (f"hpc-bridge error: the SSH ControlMaster socket path is too long ({long_path[:160]}); set "
                 "HPC_BRIDGE_STATE_DIR to a short path (e.g. ~/.hpc-bridge). Nothing was started.")
     return _ends(fallback or f"hpc-bridge error: {type(exc).__name__}: {raw}")
 

@@ -67,7 +67,11 @@ installed plugin only when that version changes); git tags mark releases.
 - **A site banner no longer decides why a first contact failed** (code review 2026-12, slice 4 C4). The class of a
   bootstrap failure (NO SSH ACCESS, REMOTE FILESYSTEM, …) is read from ssh's verdict lines, not the whole stderr: a
   pre-auth banner that warned "repeated authentication failed attempts are reported" made a refused write under
-  `~/.globus_compute` read NO SSH ACCESS.
+  `~/.globus_compute` read NO SSH ACCESS. Each class is now decided by a line of its own, the last that says it, and
+  that line is the one quoted. A denial counts only in sshd's own shapes ("Permission denied (publickey…)", "Too many
+  authentication failures", a bare "Authentication failed."), so a banner ahead of a full disk, a missing command or a
+  timeout no longer reads NO SSH ACCESS, and a line after a real denial that names a host key or a failed request no
+  longer turns it into REMOTE FILESYSTEM.
 
 ### Changed
 - **`notices.py` is split** (internal; code review 2026-12). The words are a package, one module per tool that speaks

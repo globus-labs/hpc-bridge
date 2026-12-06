@@ -109,6 +109,57 @@ def test_a_banners_words_do_not_decide_the_class():
     assert _explain_provision_error(failed, host="h", user="u").startswith("NO SSH ACCESS to h")
 
 
+_STEP = "seed storage.db (mkdir) failed: "
+_BANNER = "*** Authorized use only. Repeated authentication failed attempts are reported. ***\n"
+_MKDIR = "mkdir: cannot create directory '/home/u/.globus_compute': "
+
+
+@pytest.mark.parametrize("tail, opens, quotes", [
+    # a login that worked, then the remote's own error: never NO SSH ACCESS, and never the banner quoted as ssh's verdict
+    (_MKDIR + "Disk quota exceeded", "hpc-bridge error: RuntimeError:", "Disk quota exceeded"),
+    (_MKDIR + "Read-only file system", "hpc-bridge error: RuntimeError:", "Read-only file system"),
+    ("bash: line 1: globus-compute-endpoint: command not found", "hpc-bridge error: RuntimeError:", "command not found"),
+    ("Connection closed by 10.0.0.1 port 22", "hpc-bridge error: RuntimeError:", "Connection closed by"),
+    ("ssh: connect to host h port 22: Connection timed out", "CANNOT REACH h: ssh: connect to host h port 22", ""),
+    ("kex_exchange_identification: read: Connection reset by peer", "CANNOT REACH h: kex_exchange_identification", ""),
+])
+def test_a_banner_ahead_of_a_real_error_is_not_ssh_s_refusal(tail, opens, quotes):
+    # the banner's words matched the verdict filter, so the banner became the "verdict" line and every error after it
+    # read NO SSH ACCESS, quoting the banner (code review 2026-12, slice 4 C4, second round)
+    said = _explain_provision_error(RuntimeError(_STEP + _BANNER + tail), host="h", user="u")
+    assert said.startswith(opens) and quotes in said, said
+    assert "NO SSH ACCESS" not in said
+
+
+@pytest.mark.parametrize("tail, verdict", [
+    ("u@h: Permission denied (publickey).", "u@h: Permission denied (publickey)."),
+    ("u@h: Permission denied (publickey,password,keyboard-interactive).", "(publickey,password,keyboard-interactive)"),
+    ("u@h: Permission denied (keyboard-interactive).", "(keyboard-interactive)"),
+    ("u@h: Permission denied (gssapi-with-mic,publickey).", "(gssapi-with-mic,publickey)"),
+    ("Permission denied, please try again.\nPermission denied, please try again.\nu@h: Permission denied (password).",
+     "u@h: Permission denied (password)."),
+    ('Authenticated using "publickey" with partial success.\nu@h: Permission denied (keyboard-interactive).',
+     "u@h: Permission denied (keyboard-interactive)."),
+    ("Duo two-factor login for u\nLogin request denied.\nu@h: Permission denied (keyboard-interactive).",
+     "u@h: Permission denied (keyboard-interactive)."),
+    ("Received disconnect from 10.0.0.1 port 22:2: Too many authentication failures\nDisconnected from 10.0.0.1 port 22",
+     "Too many authentication failures"),
+    ("Authentication failed.\nConnection closed by 10.0.0.1 port 22", "(Authentication failed.)"),
+    ("u@bastion: Permission denied (publickey).\r\nConnection closed by UNKNOWN port 65535",
+     "u@bastion: Permission denied (publickey)."),
+    ("u@h: Permission denied (publickey,keyboard-interactive).\r\n", "u@h: Permission denied (publickey,keyboard"),
+    (_BANNER + "u@h: Permission denied (publickey).", "(u@h: Permission denied (publickey).)"),
+    # a line after the denial that names a host key or a failed request is not a verdict of its own
+    ("u@h: Permission denied (publickey).\nmux_client_request_session: session request failed: Session open refused",
+     "(u@h: Permission denied (publickey).)"),
+    ("u@h: Permission denied (publickey).\nWarning: the ECDSA host key for 'h' differs from the key for the IP address",
+     "(u@h: Permission denied (publickey).)"),
+])
+def test_sshd_s_own_denial_is_no_ssh_access_and_is_quoted(tail, verdict):
+    said = _explain_provision_error(RuntimeError(_STEP + tail), host="h", user="u")
+    assert said.startswith("NO SSH ACCESS to h") and verdict in said and "Authorized use" not in said, said
+
+
 # 5 + 6. login flow: TTL expiry is not a browser failure; an explicit mode re-arms ------------
 class _Mgr:
     def __init__(self, on_url):
