@@ -10,8 +10,8 @@ The surface these tests are written against (the stage-A checkpoint fixes it):
 - `Ledger.add_batch(...)`, `take_lease(batch_id, owner)`, `reserve(batch_id, owner, n, uec_hash=…)` (the ONE admission
   choke point: lease holder, retired configs and the window are checked in one BEGIN IMMEDIATE transaction),
   `retire(endpoint_id, uec_hash, why)`, `counts(batch_id)`, `tasks(batch_id)`.
-- `batch.admit_ok(remaining_s, task_walltime_s, margin_s)`, `batch.presumed_lost(...)`, `batch.task_script(...)` (the
-  wrapper), `batch.parse_result(stdout)`, `batch.collect_rest(client, task_ids)`, `batch.tick(app, batch_id)` (one
+- `batch.admit_ok(remaining_s, task_walltime_s, margin_s)`, `batch.presumed_lost(...)`, `row_engine.task_script(...)` (the
+  wrapper), `row_engine.parse_result(stdout)`, `row_engine.collect_rest(client, task_ids)`, `batch.tick(app, batch_id)` (one
   admission + collection pass; `app.batch_autoloop = False` keeps the background loop off in tests).
 - `server._run_batch / _status / _cancel` — the tools' orchestration seams, like `_run_shell`.
 """
@@ -30,6 +30,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from hpc_bridge import row_engine
 from hpc_bridge.profile import Profile
 from hpc_bridge.runner import CanaryResult
 from hpc_bridge.server import AppCtx, _shape_runtime
@@ -304,15 +305,14 @@ def _fake_tool(tmp: Path, name: str, body: str) -> Path:
 def test_attempt_dir_first_writer_wins(tmp_path):
     """A retried batch_run POST can run a task twice (S4). The wrapper claims `<results_dir>/tasks/<i>/attempt-<n>/`
     with an atomic mkdir: the first writer runs the command, a duplicate exits early without running it."""
-    from hpc_bridge import batch
 
     rd = tmp_path / "results"
     counter = tmp_path / "ran"
-    script = batch.task_script(f"echo ran >> {counter}; echo hello", results_dir=str(rd), index=4, attempt=1,
+    script = row_engine.task_script(f"echo ran >> {counter}; echo hello", results_dir=str(rd), index=4, attempt=1,
                                task_walltime_s=30)
     first = _run_wrapper(script, {"SLURM_JOB_ID": "101", "SLURM_JOB_END_TIME": str(int(time.time()) + 600)}, tmp_path)
     second = _run_wrapper(script, {"SLURM_JOB_ID": "101", "SLURM_JOB_END_TIME": str(int(time.time()) + 600)}, tmp_path)
-    a, b = batch.parse_result(first.stdout), batch.parse_result(second.stdout)
+    a, b = row_engine.parse_result(first.stdout), row_engine.parse_result(second.stdout)
     assert a is not None and a.rc == 0 and a.index == 4 and a.attempt == 1 and not a.duplicate
     assert b is not None and b.duplicate and b.index == 4
     assert counter.read_text().count("ran") == 1
@@ -324,28 +324,27 @@ def test_remaining_walltime_end_time_cached(tmp_path):
     """The block's remaining walltime from inside it (S8): Slurm's SLURM_JOB_END_TIME − now, exact and with no RPC,
     read once per block and cached on node-local /tmp; `squeue … %L` only as the fallback; with no job id it is
     `unknown`, and `squeue -j ""` (rc 0, empty) is never run."""
-    from hpc_bridge import batch
 
     calls = tmp_path / "squeue-calls"
     _fake_tool(tmp_path, "squeue", f'echo "$@" >> {calls}; echo 4:00')
     end = int(time.time()) + 500
-    s1 = batch.task_script("true", results_dir=str(tmp_path / "rd"), index=0, attempt=1, task_walltime_s=30)
-    r1 = batch.parse_result(_run_wrapper(s1, {"SLURM_JOB_ID": "77", "SLURM_JOB_END_TIME": str(end)}, tmp_path).stdout)
+    s1 = row_engine.task_script("true", results_dir=str(tmp_path / "rd"), index=0, attempt=1, task_walltime_s=30)
+    r1 = row_engine.parse_result(_run_wrapper(s1, {"SLURM_JOB_ID": "77", "SLURM_JOB_END_TIME": str(end)}, tmp_path).stdout)
     assert r1 is not None and r1.job == "77" and abs(r1.remaining_s - 500) <= 3
     assert not calls.exists()                                      # exact, no RPC
     # the next task on the same block reads the cache (here its env lacks the end time: the cache still answers)
-    s2 = batch.task_script("true", results_dir=str(tmp_path / "rd"), index=1, attempt=1, task_walltime_s=30)
-    r2 = batch.parse_result(_run_wrapper(s2, {"SLURM_JOB_ID": "77"}, tmp_path).stdout)
+    s2 = row_engine.task_script("true", results_dir=str(tmp_path / "rd"), index=1, attempt=1, task_walltime_s=30)
+    r2 = row_engine.parse_result(_run_wrapper(s2, {"SLURM_JOB_ID": "77"}, tmp_path).stdout)
     assert r2 is not None and abs(r2.remaining_s - 500) <= 3 and not calls.exists()
     # another block with no end time in its env: the %L fallback (+1 s)
-    r3 = batch.parse_result(_run_wrapper(
-        batch.task_script("true", results_dir=str(tmp_path / "rd"), index=2, attempt=1, task_walltime_s=30),
+    r3 = row_engine.parse_result(_run_wrapper(
+        row_engine.task_script("true", results_dir=str(tmp_path / "rd"), index=2, attempt=1, task_walltime_s=30),
         {"SLURM_JOB_ID": "78"}, tmp_path).stdout)
     assert r3 is not None and abs(r3.remaining_s - 241) <= 3 and "-j 78" in calls.read_text()
     # no job id (the login shape): unknown, and squeue is not asked about an empty job
     before = calls.read_text()
-    r4 = batch.parse_result(_run_wrapper(
-        batch.task_script("true", results_dir=str(tmp_path / "rd"), index=3, attempt=1, task_walltime_s=30),
+    r4 = row_engine.parse_result(_run_wrapper(
+        row_engine.task_script("true", results_dir=str(tmp_path / "rd"), index=3, attempt=1, task_walltime_s=30),
         {}, tmp_path).stdout)
     assert r4 is not None and r4.remaining_s is None and calls.read_text() == before
 
@@ -355,19 +354,18 @@ def test_wrapper_caps_output_and_times_out_itself(tmp_path):
     """(Phase-1 scope beyond §10's list: the output cap and the wrapper's own timeout.) Each stream is capped at the
     source and the result carries a tail, the stored size and a pointer — never the output itself, so a big stdout is
     no MaxResultSizeExceeded; a command past task_walltime_s is killed by the wrapper, which still writes rc 124."""
-    from hpc_bridge import batch
 
     rd = tmp_path / "rd"
-    big = batch.task_script("head -c 3000000 /dev/zero | tr '\\0' x; echo; echo the-end", results_dir=str(rd),
+    big = row_engine.task_script("head -c 3000000 /dev/zero | tr '\\0' x; echo; echo the-end", results_dir=str(rd),
                             index=0, attempt=1, task_walltime_s=30, cap_bytes=1_000_000)
-    r = batch.parse_result(_run_wrapper(big, {"SLURM_JOB_ID": "5"}, tmp_path).stdout)
+    r = row_engine.parse_result(_run_wrapper(big, {"SLURM_JOB_ID": "5"}, tmp_path).stdout)
     assert r is not None and r.rc == 0 and r.truncated and r.stdout_bytes == 1_000_000
     assert (rd / "tasks" / "0" / "attempt-1" / "stdout").stat().st_size == 1_000_000
-    assert r.stdout_path.endswith("tasks/0/attempt-1/stdout") and len(r.tail) <= batch.TAIL_BYTES
+    assert r.stdout_path.endswith("tasks/0/attempt-1/stdout") and len(r.tail) <= row_engine.TAIL_BYTES
     assert r.tail.endswith("the-end\n")          # the tail is the stream's real end, past the cap
-    slow = batch.task_script("sleep 30", results_dir=str(rd), index=1, attempt=1, task_walltime_s=2)
+    slow = row_engine.task_script("sleep 30", results_dir=str(rd), index=1, attempt=1, task_walltime_s=2)
     t0 = time.monotonic()
-    r = batch.parse_result(_run_wrapper(slow, {"SLURM_JOB_ID": "5"}, tmp_path).stdout)
+    r = row_engine.parse_result(_run_wrapper(slow, {"SLURM_JOB_ID": "5"}, tmp_path).stdout)
     assert r is not None and r.rc == 124 and time.monotonic() - t0 < 20
     assert (rd / "tasks" / "1" / "attempt-1" / "rc").read_text().strip() == "124"
 
@@ -502,7 +500,6 @@ async def test_presumed_keeps_slot_never_retried(monkeypatch):
 def test_collector_reads_raw_task_batch():
     """After a restart the collector pulls by REST with the raw `v2.get_task_batch`: `Client.get_batch_result` drops a
     failed task silently (S4), and a failure must not read as 'missing'."""
-    from hpc_bridge import batch
 
     ok_id, failed_id, pending_id = (str(uuid.uuid4()) for _ in range(3))
     results = {
@@ -523,7 +520,7 @@ def test_collector_reads_raw_task_batch():
     client = SimpleNamespace(_compute_web_client=SimpleNamespace(v2=SimpleNamespace(get_task_batch=get_task_batch)),
                              get_batch_result=dropped,
                              fx_serializer=SimpleNamespace(deserialize=lambda s: _ok_report(0).__dict__))
-    got = batch.collect_rest(client, [ok_id, failed_id, pending_id])
+    got = row_engine.collect_rest(client, [ok_id, failed_id, pending_id])
     assert asked and sorted(asked[0]) == sorted([ok_id, failed_id, pending_id])
     assert got[ok_id].state == "success"
     assert got[failed_id].state == "failed" and "ManagerLost" in got[failed_id].error
@@ -679,11 +676,10 @@ def test_the_wrapper_ends_its_command_on_the_cancel_marker(tmp_path):
     """An abort ends what is in flight (design §5): the wrapper watches the CANCELLED marker while its command runs,
     kills the command's process group — a background child it started too — writes rc 143 and reports the attempt
     cancelled. The block itself is never touched (it is the session's: interactive work runs there too)."""
-    from hpc_bridge import batch
 
     rd = tmp_path / "rd"
     pidf = tmp_path / "child.pid"
-    script = batch.task_script(f"sleep 300 & echo $! > {pidf}; sleep 300", results_dir=str(rd), index=0, attempt=1,
+    script = row_engine.task_script(f"sleep 300 & echo $! > {pidf}; sleep 300", results_dir=str(rd), index=0, attempt=1,
                                task_walltime_s=600)
     proc = subprocess.Popen([_BASH, "-c", script], stdout=subprocess.PIPE, text=True,
                             env={"PATH": os.environ["PATH"], "HOME": str(tmp_path), "TMPDIR": str(tmp_path)})
@@ -694,10 +690,10 @@ def test_the_wrapper_ends_its_command_on_the_cancel_marker(tmp_path):
     child = int(pidf.read_text())
     os.kill(child, 0)                                                   # the background child runs
     t0 = time.monotonic()
-    (rd / batch.CANCEL_MARKER).touch()
+    (rd / row_engine.CANCEL_MARKER).touch()
     out, _ = proc.communicate(timeout=30)
-    r = batch.parse_result(out)
-    assert r is not None and r.cancelled and r.rc == batch.CANCEL_RC and time.monotonic() - t0 < 15
+    r = row_engine.parse_result(out)
+    assert r is not None and r.cancelled and r.rc == row_engine.CANCEL_RC and time.monotonic() - t0 < 15
     assert (rd / "tasks" / "0" / "attempt-1" / "rc").read_text().strip() == "143"
     for _ in range(60):
         try:
@@ -743,7 +739,7 @@ async def test_cancel_abort_ends_what_is_in_flight(tmp_path, monkeypatch):
     t0 = time.monotonic()
     first = await server._cancel(app, out.batch_id, "abort")
     assert first.status == "draining" and first.backlog_dropped == 4 and first.in_flight == 2, first
-    assert (bd / batch.CANCEL_MARKER).exists() and "kills its command" in (first.notice or ""), first.notice
+    assert (bd / row_engine.CANCEL_MARKER).exists() and "kills its command" in (first.notice or ""), first.notice
     assert len(runner.futures) == 2                                   # nothing admitted after the abort
     again = first
     for _ in range(150):
@@ -755,7 +751,7 @@ async def test_cancel_abort_ends_what_is_in_flight(tmp_path, monkeypatch):
     st = await server._status(app, out.batch_id, detail="page")
     assert st.phase == "cancelled" and st.counts.cancelled == 6
     ran = [r for r in st.results if r.index < 2]
-    assert all("CANCELLED" in (r.settled_by or "") and r.exit_code == batch.CANCEL_RC for r in ran), ran
+    assert all("CANCELLED" in (r.settled_by or "") and r.exit_code == row_engine.CANCEL_RC for r in ran), ran
 
 
 async def test_a_one_worker_block_still_admits_and_interactive_work_names_the_batch():
@@ -788,18 +784,17 @@ async def test_unknown_remaining_walltime_admits_nothing_and_a_task_that_cannot_
 def test_rows_are_substituted_and_the_script_runs_as_written(tmp_path):
     """After the row's fields are in, the task's script reaches bash as written (it is ShellFunction's argument, never
     its format string) — `${HOME}`, an awk program's braces and a value with braces in it all come out as written."""
-    from hpc_bridge import batch
 
     names = {"v", "index"}
-    cmd = batch.substitute("echo ${HOME} {v}; echo a b | awk '{print $1}'", {"v": "x{y}z"}, 0, names)
-    script = batch.task_script(cmd, results_dir=str(tmp_path / "rd"), index=0, attempt=1, task_walltime_s=30,
-                               fields=batch.row_values({"v": "x{y}z"}, 0, names))
-    r = batch.parse_result(subprocess.run(
+    cmd = row_engine.substitute("echo ${HOME} {v}; echo a b | awk '{print $1}'", {"v": "x{y}z"}, 0, names)
+    script = row_engine.task_script(cmd, results_dir=str(tmp_path / "rd"), index=0, attempt=1, task_walltime_s=30,
+                               fields=row_engine.row_values({"v": "x{y}z"}, 0, names))
+    r = row_engine.parse_result(subprocess.run(
         [_BASH, "-c", script], capture_output=True, text=True,
         env={"PATH": os.environ["PATH"], "HOME": str(tmp_path), "TMPDIR": str(tmp_path)}).stdout)
     assert r is not None and r.tail == f"{tmp_path} x{{y}}z\na\n", r and r.tail
-    with pytest.raises(batch.BatchRefusal, match="not an identifier"):
-        batch.validate("echo {a-b}", [{"a-b": 1}], 10)
+    with pytest.raises(row_engine.BatchRefusal, match="not an identifier"):
+        row_engine.validate("echo {a-b}", [{"a-b": 1}], 10)
 
 
 async def test_a_bad_row_key_is_refused_through_the_tool(monkeypatch):
@@ -1146,13 +1141,13 @@ async def test_a_mep_abort_marker_is_never_a_submit_to_an_unconfirmed_block():
 async def test_a_mep_abort_sends_one_marker_task_at_most():
     """S2. On a live, confirmed MEP block with a worker to spare the marker is one small task — and only one: an abort
     called again while it is out sends no other."""
-    from hpc_bridge import batch, server
+    from hpc_bridge import server
 
     app, _rt, runner = await _batch_app(mep=True, workers=3)          # capacity 2: a worker kept free
     out = await _start(app, n=4)
     await server._cancel(app, out.batch_id, "abort")
     await server._cancel(app, out.batch_id, "abort")
-    markers = [c for c in runner.commands if batch.CANCEL_MARKER in c and "HPCB_MARKED" in c]
+    markers = [c for c in runner.commands if row_engine.CANCEL_MARKER in c and "HPCB_MARKED" in c]
     assert len(markers) == 1, markers
 
 
@@ -1288,12 +1283,12 @@ async def test_abort_after_a_restart_does_not_claim_a_marker_it_never_wrote():
 async def test_a_one_worker_mep_block_gets_no_marker_task_and_says_so():
     """S6. On a one-worker MEP block the batch's task holds the only worker: a marker task would wait behind the very
     row it is meant to end. None is sent; the answer says the row runs to its end."""
-    from hpc_bridge import batch, server
+    from hpc_bridge import server
 
     app, _rt, runner = await _batch_app(mep=True, workers=1)
     out = await _start(app, n=3)
     c = await server._cancel(app, out.batch_id, "abort")
-    assert not any(batch.CANCEL_MARKER in cmd and "HPCB_MARKED" in cmd for cmd in runner.commands)
+    assert not any(row_engine.CANCEL_MARKER in cmd and "HPCB_MARKED" in cmd for cmd in runner.commands)
     assert c.status == "draining" and "one worker" in (c.notice or "") and "not written" in (c.notice or ""), c.notice
 
 
@@ -1450,9 +1445,9 @@ async def test_an_old_cancel_marker_does_not_cancel_a_new_batch_in_the_same_dir(
     app, _rt, _ = await _batch_app(runner=runner)
     rd = tmp_path / "out"
     (rd).mkdir()
-    (rd / batch.CANCEL_MARKER).touch()                                   # a marker at the old, unscoped place
+    (rd / row_engine.CANCEL_MARKER).touch()                                   # a marker at the old, unscoped place
     a = await server._run_batch(app, command="true", rows=[1], task_walltime_s=60, results_dir=str(rd))
-    (Path(a.results_dir) / batch.CANCEL_MARKER).touch()                  # and the batch's own: a's alone
+    (Path(a.results_dir) / row_engine.CANCEL_MARKER).touch()                  # and the batch's own: a's alone
     b = await server._run_batch(app, command="echo {row}", rows=[7], task_walltime_s=60, results_dir=str(rd))
     for _ in range(3):
         await batch.tick(app, b.batch_id)
@@ -1488,13 +1483,12 @@ async def test_an_unwritable_results_dir_fails_the_row_with_its_cause(tmp_path, 
 def test_too_little_free_space_is_found_before_the_claim(tmp_path):
     """L1. The free-space check comes before the claim: a full disk fails the row (rc 75) without leaving an attempt
     directory that a retry would read as a duplicate."""
-    from hpc_bridge import batch
 
     rd = tmp_path / "rd"
-    s = batch.task_script("echo hi", results_dir=str(rd), index=0, attempt=1, task_walltime_s=30,
+    s = row_engine.task_script("echo hi", results_dir=str(rd), index=0, attempt=1, task_walltime_s=30,
                           min_free_mb=10 ** 9)
-    r = batch.parse_result(_bash(s, tmp_path).stdout)
-    assert r is not None and r.no_space and r.rc == batch.NO_SPACE_RC
+    r = row_engine.parse_result(_bash(s, tmp_path).stdout)
+    assert r is not None and r.no_space and r.rc == row_engine.NO_SPACE_RC
     assert not (rd / "tasks" / "0" / "attempt-1").exists()
 
 
@@ -1528,15 +1522,14 @@ def test_a_row_value_never_runs_as_code(tmp_path, value):
     """L3 (security). A row value reaches the command as data, never as shell: it is passed in an environment variable
     and the placeholder becomes a reference to it, whatever the value holds — command substitution, a separator,
     backticks, a newline, ANSI-C quoting, quotes, or another placeholder's name."""
-    from hpc_bridge import batch
 
     m = tmp_path / "pwned"
     row = {"x": value.replace("{m}", str(m)), "y": f"$(touch {m})"}
     names = {"x", "y", "index"}
-    cmd = batch.substitute("printf '%s|' {x}", row, 0, names)
-    s = batch.task_script(cmd, results_dir=str(tmp_path / "rd"), index=0, attempt=1, task_walltime_s=30,
-                          fields=batch.row_values(row, 0, names))
-    r = batch.parse_result(_bash(s, tmp_path).stdout)
+    cmd = row_engine.substitute("printf '%s|' {x}", row, 0, names)
+    s = row_engine.task_script(cmd, results_dir=str(tmp_path / "rd"), index=0, attempt=1, task_walltime_s=30,
+                          fields=row_engine.row_values(row, 0, names))
+    r = row_engine.parse_result(_bash(s, tmp_path).stdout)
     assert not m.exists(), cmd
     assert r is not None and r.rc == 0 and r.tail == row["x"] + "|", (r and r.tail)
 
@@ -1546,18 +1539,16 @@ def test_a_row_value_never_runs_as_code(tmp_path, value):
 def test_a_placeholder_inside_quotes_or_a_heredoc_is_refused(template):
     """L3. A placeholder inside quotes or a here-document is refused, saying how to write it (bare: each value reaches
     the command as one word)."""
-    from hpc_bridge import batch
 
-    with pytest.raises(batch.BatchRefusal, match="bare"):
-        batch.validate(template, [{"x": 1}], 10)
+    with pytest.raises(row_engine.BatchRefusal, match="bare"):
+        row_engine.validate(template, [{"x": 1}], 10)
 
 
 def test_braces_that_are_no_placeholder_are_left_as_written():
-    from hpc_bridge import batch
 
     t = "echo ${HOME} out_{x}.txt '{print $1}' \"{other}\" \\{x}; cat <<EOF\n{other}\nEOF\necho {x}"
-    cmd, _rows, _wall, names = batch.validate(t, [{"x": 1}], 10)
-    got = batch.substitute(cmd, {"x": 1}, 0, names)
+    cmd, _rows, _wall, names = row_engine.validate(t, [{"x": 1}], 10)
+    got = row_engine.substitute(cmd, {"x": 1}, 0, names)
     assert got == ("echo ${HOME} out_\"$HPCB_F_x\".txt '{print $1}' \"{other}\" \\{x}; cat <<EOF\n{other}\nEOF\n"
                    "echo \"$HPCB_F_x\"")
 
@@ -1690,23 +1681,21 @@ async def test_the_next_block_waits_for_an_unknown_submit():
 def test_a_backgrounded_child_does_not_hold_the_task_past_its_walltime(tmp_path):
     """L6. A command that leaves a background child holding its stdout: the task still ends with its command (the
     child, of the command's own process group, is ended with it) and prints its result line."""
-    from hpc_bridge import batch
 
-    s = batch.task_script("sleep 25 & echo started", results_dir=str(tmp_path / "rd"), index=0, attempt=1,
+    s = row_engine.task_script("sleep 25 & echo started", results_dir=str(tmp_path / "rd"), index=0, attempt=1,
                           task_walltime_s=2)
     t0 = time.monotonic()
-    r = batch.parse_result(_bash(s, tmp_path).stdout)
+    r = row_engine.parse_result(_bash(s, tmp_path).stdout)
     assert r is not None and r.rc == 0 and r.tail == "started\n" and time.monotonic() - t0 < 12, time.monotonic() - t0
 
 
 @pytest.mark.skipif(_BASH is None, reason="needs bash")
 def test_the_stderr_tail_is_the_streams_real_end_past_the_cap(tmp_path):
     """L6. stderr's tail past the cap is the stream's real end, as stdout's is — not the head's last kilobyte."""
-    from hpc_bridge import batch
 
-    s = batch.task_script("head -c 1500000 /dev/zero | tr '\\0' y >&2; echo >&2; echo FINAL-ERROR >&2; exit 2",
+    s = row_engine.task_script("head -c 1500000 /dev/zero | tr '\\0' y >&2; echo >&2; echo FINAL-ERROR >&2; exit 2",
                           results_dir=str(tmp_path / "rd"), index=0, attempt=1, task_walltime_s=30)
-    r = batch.parse_result(_bash(s, tmp_path).stdout)
+    r = row_engine.parse_result(_bash(s, tmp_path).stdout)
     assert r is not None and r.rc == 2 and r.stderr_tail.endswith("FINAL-ERROR\n"), r and r.stderr_tail[-40:]
 
 
@@ -1824,10 +1813,9 @@ def test_a_placeholder_the_outer_shell_could_read_as_code_is_refused(template):
     """1 (security), now the lint's (code review 2026-12, PR D): refused inside quotes and here-documents (also when a
     `#` bash reads otherwise hides them), arithmetic, `[[ ]]`, `${…}`, subscripts, backticks, as a shell's `-c` or an
     interpreter's code, and in a command that evaluates its arguments (eval, source, read, declare, trap, let…)."""
-    from hpc_bridge import batch
 
-    with pytest.raises(batch.BatchRefusal):
-        batch.validate(template, [{"x": "1"}], 10)
+    with pytest.raises(row_engine.BatchRefusal):
+        row_engine.validate(template, [{"x": "1"}], 10)
 
 
 @pytest.mark.parametrize("template", [
@@ -1838,7 +1826,7 @@ def test_a_placeholder_the_outer_shell_could_read_as_code_is_refused(template):
 def test_a_placeholder_bash_reads_inside_quotes_is_refused_or_never_runs(tmp_path, template):
     """1, the reviewer's: the detector's comment rule disagreed with bash's, so a quote it never saw opened a `bash -c`
     string around the placeholder, and the row's value ran as code."""
-    from hpc_bridge.batch import BatchRefusal, substitute
+    from hpc_bridge.row_engine import BatchRefusal, substitute
 
     pwn = tmp_path / "PWNED"
     val = f";touch${{IFS}}{pwn};"
@@ -1873,16 +1861,15 @@ def test_a_template_it_allows_keeps_every_value_data(tmp_path, template):
     """1. What it allows — bare words, `"$(…)"` around one, a case word, the value as an inner shell's argument, a
     here-document with a QUOTED delimiter reading the value from the environment (the refusal's own advice) — keeps
     each adversarial value data: nothing runs, and the value comes out intact."""
-    from hpc_bridge import batch
 
     m = tmp_path / "pwned"
     for k, raw in enumerate(_ADVERSARIAL_VALUES):
         row = {"x": raw.replace("{m}", str(m))}
         names = {"x", "index"}
-        cmd = batch.substitute(template, row, 0, names)
-        s = batch.task_script(cmd, results_dir=str(tmp_path / "rd" / str(k)), index=0, attempt=1,
-                              task_walltime_s=30, fields=batch.row_values(row, 0, names))
-        r = batch.parse_result(_bash(s, tmp_path).stdout)
+        cmd = row_engine.substitute(template, row, 0, names)
+        s = row_engine.task_script(cmd, results_dir=str(tmp_path / "rd" / str(k)), index=0, attempt=1,
+                              task_walltime_s=30, fields=row_engine.row_values(row, 0, names))
+        r = row_engine.parse_result(_bash(s, tmp_path).stdout)
         assert not m.exists(), (template, raw)
         assert r is not None and r.rc == 0, (template, raw, r)
         if "printf %s {x}" not in template or "\n" not in raw:   # $(…) drops a value's trailing newlines only
@@ -1892,23 +1879,21 @@ def test_a_template_it_allows_keeps_every_value_data(tmp_path, template):
 def test_the_refusal_advises_a_quoted_delimiter_and_the_environment():
     """1(A). The advice for a value an inner program needs: a QUOTED delimiter, the program reading the variable from
     its environment, or the value as an argument — never `$HPCB_F_x` pasted into an unquoted here-document."""
-    from hpc_bridge import batch
 
-    with pytest.raises(batch.BatchRefusal) as e:
-        batch.validate("python3 <<EOF\nprint('{x}')\nEOF", [{"x": 1}], 10)
+    with pytest.raises(row_engine.BatchRefusal) as e:
+        row_engine.validate("python3 <<EOF\nprint('{x}')\nEOF", [{"x": 1}], 10)
     text = str(e.value)
     assert "<<'EOF'" in text and 'os.environ["HPCB_F_x"]' in text and "never hand" in text.lower(), text
 
 
 def test_common_safe_forms_are_not_refused():
     """1. The false refusal of `out="$(basename {x})"` is gone (`$(…)` opens a quoting context of its own)."""
-    from hpc_bridge import batch
 
     for t in ['out="$(basename {x})"; echo $out', "echo $(basename {x})", "cd run-{x} && ./sim",
               "awk -v n={x} '{print n, $1}' data", "f=results/{x}.txt; [ -f $f ] || ./run {x} > $f",
               "sed -n '1p' {x}", "python -c \"import sys; print(sys.argv[1])\" {x}", "ls *.{x}", "echo {x}{y}",
               "grep -c {x} out.txt", "cat <<'EOF' > in.txt\nN=5\nEOF\n./sim {x}"]:
-        batch.validate(t, [{"x": "1", "y": "2"}], 10)
+        row_engine.validate(t, [{"x": "1", "y": "2"}], 10)
 
 
 # 2. An unknown submit is never `lost` on absence; it holds the stop until evidence says where it could run.
@@ -2142,7 +2127,7 @@ async def test_a_tool_calls_pass_never_starts_the_next_block_switch():
 
 @pytest.mark.skipif(_BASH is None, reason="needs bash")
 def test_the_result_keeps_the_output_tail_when_a_leftover_child_ignores_term(tmp_path):
-    from hpc_bridge.batch import parse_result, task_script
+    from hpc_bridge.row_engine import parse_result, task_script
 
     s = task_script("(trap '' TERM; sleep 300) & echo started; echo oops >&2", results_dir=str(tmp_path / "rd"),
                     index=0, attempt=1, task_walltime_s=30, min_free_mb=1)
@@ -2158,7 +2143,7 @@ def test_the_result_keeps_the_output_tail_when_a_leftover_child_ignores_term(tmp
 def test_the_result_keeps_the_output_tail_when_a_setsid_child_holds_the_stream(tmp_path):
     """5. A child that left the command's process group (setsid) still holds stdout: the wrapper ends in bounded time,
     and the tail comes from what was written."""
-    from hpc_bridge.batch import parse_result, task_script
+    from hpc_bridge.row_engine import parse_result, task_script
 
     tag = f"hpcb-setsid-{uuid.uuid4().hex[:8]}"
     s = task_script(f"perl -MPOSIX -e 'POSIX::setsid(); $0=\"{tag}\"; sleep 40' & sleep 1; echo started",
@@ -2201,9 +2186,8 @@ async def test_a_switched_left_block_of_unknown_job_is_still_named_in_blocks_lef
     "echo {x} && bash job.sh", "printf '%s\\n' {x} | sort | uniq -c", "sudo -u u ./sim {x}",
 ])
 def test_a_value_fed_only_to_data_readers_is_allowed(template):
-    from hpc_bridge import batch
 
-    batch.validate(template, [{"x": "1"}], 10)
+    row_engine.validate(template, [{"x": "1"}], 10)
 
 
 async def test_run_batch_names_rows_whose_value_starts_with_a_dash():
@@ -2223,6 +2207,5 @@ async def test_run_batch_names_rows_whose_value_starts_with_a_dash():
 
 def test_a_here_string_is_read_as_one():
     """`<<<` is a here-string, not a here-document followed by `<` (the template was refused for the wrong reason)."""
-    from hpc_bridge import batch
 
-    batch.validate("grep -c a <<< {x}; echo done", [{"x": "1"}], 10)
+    row_engine.validate("grep -c a <<< {x}; echo done", [{"x": "1"}], 10)

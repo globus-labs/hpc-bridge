@@ -16,6 +16,7 @@ import time
 
 import pytest
 
+from hpc_bridge import row_engine
 from tests.test_batch_phase1 import _login_fake, _owner
 from tests.test_batch_sizing import (
     _app_with,
@@ -43,9 +44,8 @@ needs_py = pytest.mark.skipif(_BASH is None or _PY3 is None, reason="needs bash 
 
 def _kill(index: int, **extra):
     """A row's result: killed at its memory."""
-    from hpc_bridge import batch
 
-    return _report(index, rc=batch.MEMORY_RC, why="memory", wall_s=1.0, peak_rss_kb=900 * 1024, nproc=1, cpus="0",
+    return _report(index, rc=row_engine.MEMORY_RC, why="memory", wall_s=1.0, peak_rss_kb=900 * 1024, nproc=1, cpus="0",
                    **extra)
 
 
@@ -63,12 +63,11 @@ async def _needs_sizing(n: int = 8):
 
 
 def _lock_dir_result(cmd: str, err: str) -> _Res:
-    from hpc_bridge import batch
 
     idx = int(re.search(r"HPCB_ROW_INDEX=(\d+)", cmd).group(1))
     att = int(re.search(r"HPCB_ATTEMPT=(\d+)", cmd).group(1))
     rep = {"index": idx, "attempt": att, "job": "101", "host": "c1", "workers": "5", "remaining_s": 800,
-           "rc": batch.LOCK_DIR_RC, "why": "lock_dir", "ran": False,
+           "rc": row_engine.LOCK_DIR_RC, "why": "lock_dir", "ran": False,
            "error_b64": base64.b64encode(err.encode()).decode()}
     return _Res(0, "HPCB_RESULT " + json.dumps(rep) + "\n", "")
 
@@ -89,7 +88,7 @@ async def test_r2b_a_reap_of_a_needs_sizing_batch_does_not_let_the_yes_skip_the_
     out = await _run(app, n=8)                                  # defaulted: 1 CPU, the block's share of memory
     bid = out.batch_id
     assert out.sizing.defaulted and len(runner.commands) == 4
-    runner.futures[0].finish(_report(0, rc=batch.MEMORY_RC, why="memory", cpu_s=1.0, wall_s=1.0,
+    runner.futures[0].finish(_report(0, rc=row_engine.MEMORY_RC, why="memory", cpu_s=1.0, wall_s=1.0,
                                      peak_rss_kb=900 * 1024, nproc=1, cpus="0"))
     await batch.tick(app, bid)
     assert app.ledger.batch(bid)["state"] == "needs_sizing"
@@ -185,7 +184,6 @@ def test_r2d_a_lock_dir_that_cannot_be_made_is_not_reported_as_planted_by_anothe
     that path: no one planted anything. With R2-C (the server fails every lock_dir row for good) a full /tmp on the
     node drains the whole batch as failed — where before the fix the claim failed as slot_busy and paused the batch.
     (mkfifo, the wrapper's other /tmp use, needs no data block and still works on a full ext4/xfs /tmp.)"""
-    from hpc_bridge import batch
 
     _fake_tool(tmp_path, "taskset", "true")
     _fake_tool(tmp_path, "mkdir", 'for a in "$@"; do case "$a" in *hpcb-slots-*) '
@@ -195,7 +193,7 @@ def test_r2d_a_lock_dir_that_cannot_be_made_is_not_reported_as_planted_by_anothe
     rep = _result(_spawn(_script("echo ran", tmp_path / "rd", 0, _slot()), env))
     lock = tmp_path / "nodetmp"
     assert not any(p.name.startswith("hpcb-slots-") for p in lock.iterdir())        # nothing was planted
-    assert not (rep.rc == batch.LOCK_DIR_RC and "another user" in (rep.error or "")), (
+    assert not (rep.rc == row_engine.LOCK_DIR_RC and "another user" in (rep.error or "")), (
         f"a lock dir that could not be MADE (ENOSPC) was reported as planted by another user: rc={rep.rc} "
         f"why={rep.why!r} error={rep.error!r}")
     assert rep.why == "lock_dir" and "could not be made" in rep.error and "No space left" in rep.error, rep
@@ -206,7 +204,6 @@ def test_r2d_a_lock_dir_that_cannot_be_made_is_not_reported_as_planted_by_anothe
 def test_r2_2_a_lock_dir_another_user_could_have_made_is_still_refused_as_not_ours(tmp_path):
     """Defence in depth stays: a directory at the name that is not this user's private one (mode 755 here) is refused,
     saying so."""
-    from hpc_bridge import batch
 
     _fake_tool(tmp_path, "taskset", "true")
     env = _wrapper_env(tmp_path)
@@ -214,7 +211,7 @@ def test_r2_2_a_lock_dir_another_user_could_have_made_is_still_refused_as_not_ou
     planted.mkdir(mode=0o755)
     planted.chmod(0o755)
     rep = _result(_spawn(_script("echo ran", tmp_path / "rd", 0, _slot(token="feedc0de")), env))
-    assert rep.rc == batch.LOCK_DIR_RC and rep.why == "lock_dir", rep
+    assert rep.rc == row_engine.LOCK_DIR_RC and rep.why == "lock_dir", rep
     assert "not 700" in rep.error and "could not be made" not in rep.error, rep.error
 
 
@@ -268,7 +265,7 @@ async def test_r2a2_a_pilot_row_killed_at_a_default_memory_restores_the_users_si
     out = await _run(app, n=8, pilot=1, gpus=1, cores=1, idempotent=True)
     assert len(runner.commands) == 1, out
     assert not app.ledger.task(out.batch_id, 0)["req_mem_default"]              # the whole block: no default memory
-    runner.futures[0].finish(_report(0, rc=batch.MEMORY_RC, why="memory", cpu_s=4.0, wall_s=2.0,
+    runner.futures[0].finish(_report(0, rc=row_engine.MEMORY_RC, why="memory", cpu_s=4.0, wall_s=2.0,
                                      peak_rss_kb=16000 * 1024, nproc=8, cpus="0-7"))
     await batch.tick(app, out.batch_id)
     st = await batch.status(app, out.batch_id)
@@ -404,7 +401,7 @@ def test_r2g_a_row_killed_at_its_memory_still_reports_the_cpu_its_processes_used
     die with their parent, are reparented and reaped by init, and their CPU is lost — cpu_s ≈ 0. That number is then
     EVIDENCE: `_default_memory_killed` proposes ⌈cpu_s ÷ wall⌉ = 1 CPU for a row that kept 2 CPUs busy (the fix's
     "a null cpu_s is no evidence, never 1" holds only for null, not for this undercount)."""
-    from hpc_bridge import batch, sizing
+    from hpc_bridge import sizing
 
     _fake_tool(tmp_path, "taskset", "true")
     two_busy_then_hog = (
@@ -420,7 +417,7 @@ def test_r2g_a_row_killed_at_its_memory_still_reports_the_cpu_its_processes_used
         "time.sleep(30)\"")
     rep = _result(_spawn(_script(two_busy_then_hog, tmp_path / "rd", 0, _slot(memory_mb=150, pin=False)),
                          _wrapper_env(tmp_path)), timeout=90)
-    assert rep.why == "memory" and rep.rc == batch.MEMORY_RC, rep
+    assert rep.why == "memory" and rep.rc == row_engine.MEMORY_RC, rep
     proposal = sizing.pilot_proposal([{"cpu_s": rep.cpu_s, "wall_s": rep.wall_s, "peak_rss_kb": rep.peak_rss_kb}],
                                      _measure(cpus=4, workers=5))
     assert rep.cpu_s is None or rep.cpu_s >= 3.0, (
@@ -462,7 +459,7 @@ async def test_r2i_an_adopted_needs_sizing_batch_resumes_only_on_the_users_yes()
     app, _rt, runner = _app_with(m)
     out = await _run(app, n=8)
     bid = out.batch_id
-    runner.futures[0].finish(_report(0, rc=batch.MEMORY_RC, why="memory", cpu_s=1.0, wall_s=1.0,
+    runner.futures[0].finish(_report(0, rc=row_engine.MEMORY_RC, why="memory", cpu_s=1.0, wall_s=1.0,
                                      peak_rss_kb=900 * 1024, nproc=1, cpus="0"))
     for i in (1, 2, 3):
         runner.futures[i].finish(_report(i))

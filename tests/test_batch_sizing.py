@@ -28,8 +28,8 @@ The surface these tests are written against (the stage-A checkpoint fixes it):
   `parse_measure(text) -> BlockMeasure | None`; `fit(measure, sizing) -> Fit(slots, bound_by, memory_mb, why_not)`;
   `derive_block(sizing, shape=None) -> DerivedBlock(cores, memory_gb, gpus, workers, nodes)` or `SizingRefusal`;
   `pilot_proposal(evidence, measure) -> Proposal(cores, memory_gb, concurrency)`.
-- `batch.Slot(cores, cpu_ids, gpus=0, gpu_ids=(), gpu_kind=None, memory_mb=None, pin=True, claim_wait_s=…)` passed as
-  `task_script(…, slot=…)`; `batch.MEMORY_RC`, `batch.NO_SLOT_RC`; `TaskReport` gains peak_rss_kb, cpu_s, wall_s,
+- `row_engine.Slot(cores, cpu_ids, gpus=0, gpu_ids=(), gpu_kind=None, memory_mb=None, pin=True, claim_wait_s=…)` passed as
+  `task_script(…, slot=…)`; `row_engine.MEMORY_RC`, `row_engine.NO_SLOT_RC`; `TaskReport` gains peak_rss_kb, cpu_s, wall_s,
   nproc, cpus, gpu_ids, why, threads, slot_busy. The wrapper exports HPCB_SLOT_CPUS (the claimed CPUs).
 - `runner.CanaryResult.block_measure`; the canary runs `MEASURE_SH`.
 - `Ledger.add_batch(…, cores=, memory_mb=, gpus=, concurrency=, pin=, pilot=)`, `learn_measure(endpoint_id, uec_hash,
@@ -50,6 +50,7 @@ from pathlib import Path
 
 import pytest
 
+from hpc_bridge import row_engine
 from hpc_bridge.models import PartitionShape
 from hpc_bridge.profile import Profile
 from hpc_bridge.runner import CanaryResult
@@ -166,17 +167,15 @@ def _spawn(script: str, env: dict[str, str]) -> subprocess.Popen:
 
 
 def _script(command: str, rd: Path, index: int, slot, *, walltime: float = 60, session=None):
-    from hpc_bridge import batch
 
-    return batch.task_script(command, results_dir=str(rd), index=index, attempt=1, task_walltime_s=walltime,
+    return row_engine.task_script(command, results_dir=str(rd), index=index, attempt=1, task_walltime_s=walltime,
                              slot=slot, session=session)
 
 
 def _result(p: subprocess.Popen, timeout: float = 60):
-    from hpc_bridge import batch
 
     out, _err = p.communicate(timeout=timeout)
-    rep = batch.parse_result(out)
+    rep = row_engine.parse_result(out)
     assert rep is not None, out[-500:]
     return rep
 
@@ -534,11 +533,10 @@ def test_the_measure_is_kept_per_block(tmp_path):
 # ---- the wrapper: the slot, the pin, the env (portable: fake taskset where the OS has none) ---------------------------
 
 def _slot(**kw):
-    from hpc_bridge import batch
 
     base = dict(cores=1, cpu_ids=(0, 1), pin=True, claim_wait_s=20)
     base.update(kw)
-    return batch.Slot(**base)
+    return row_engine.Slot(**base)
 
 
 @pytest.mark.skipif(_BASH is None, reason="needs bash")
@@ -602,7 +600,6 @@ def test_rows_claim_different_cpus_a_full_pool_is_reported_and_a_dead_row_releas
     """The node-local claim (flock where the node has it): two rows at once take different CPUs; a third finds none
     within its wait and runs nothing (`slot_busy`, NO_SLOT_RC: the server puts it back); a row whose wrapper was killed
     frees its CPU once its command is gone."""
-    from hpc_bridge import batch
 
     _fake_tool(tmp_path, "taskset", "true")
     env = _wrapper_env(tmp_path)
@@ -612,7 +609,7 @@ def test_rows_claim_different_cpus_a_full_pool_is_reported_and_a_dead_row_releas
     time.sleep(1.0)
     c = _spawn(_script("echo ran", rd, 2, _slot(claim_wait_s=1)), env)
     rc_ = _result(c)
-    assert rc_.slot_busy and rc_.rc == batch.NO_SLOT_RC and "ran" not in rc_.tail
+    assert rc_.slot_busy and rc_.rc == row_engine.NO_SLOT_RC and "ran" not in rc_.tail
     assert sorted([_result(a).cpus, _result(b).cpus]) == ["0", "1"]
     d = _spawn(_script("sleep 2", rd, 3, _slot(cpu_ids=(0,))), env)
     time.sleep(0.8)
@@ -624,7 +621,6 @@ def test_rows_claim_different_cpus_a_full_pool_is_reported_and_a_dead_row_releas
 
 @pytest.mark.skipif(_BASH is None or _PY3 is None, reason="needs bash and python3")
 def test_the_memory_kill_ends_the_row_at_its_limit_and_spares_its_neighbour(tmp_path):
-    from hpc_bridge import batch
 
     _fake_tool(tmp_path, "taskset", "true")
     env = _wrapper_env(tmp_path)
@@ -633,7 +629,7 @@ def test_the_memory_kill_ends_the_row_at_its_limit_and_spares_its_neighbour(tmp_
     p0 = _spawn(_script(hog, tmp_path / "rd", 0, _slot(memory_mb=100, pin=False)), env)
     p1 = _spawn(_script("sleep 4; echo fine", tmp_path / "rd", 1, _slot(memory_mb=100, pin=False)), env)
     r0, r1 = _result(p0), _result(p1)
-    assert r0.rc == batch.MEMORY_RC and r0.why == "memory" and r0.peak_rss_kb >= 100 * 1024, r0
+    assert r0.rc == row_engine.MEMORY_RC and r0.why == "memory" and r0.peak_rss_kb >= 100 * 1024, r0
     assert time.monotonic() - t0 < 20
     assert r1.rc == 0 and r1.tail.strip() == "fine" and r1.why in ("", None)
 
@@ -814,7 +810,7 @@ async def test_results_carry_their_use_and_status_flags_rows_over_their_size():
     app, _rt, runner = _app_with(_measure(cpus=4, workers=5))
     out = await _run(app, n=3, cores=1, memory_gb=0.5, pin=False)
     runner.futures[0].finish(_report(0, cpu_s=7.6, wall_s=2.0, peak_rss_kb=100 * 1024, nproc=4, cpus="0"))
-    runner.futures[1].finish(_report(1, rc=batch.MEMORY_RC, why="memory", cpu_s=0.5, wall_s=1.0,
+    runner.futures[1].finish(_report(1, rc=row_engine.MEMORY_RC, why="memory", cpu_s=0.5, wall_s=1.0,
                                      peak_rss_kb=520 * 1024, nproc=4, cpus="1"))
     runner.futures[2].finish(_report(2, cpu_s=0.9, wall_s=1.0, peak_rss_kb=50 * 1024, nproc=4, cpus="2"))
     await batch.tick(app, out.batch_id)
@@ -848,7 +844,7 @@ async def test_a_kill_at_a_default_memory_pauses_the_batch_with_a_size_from_that
     app, _rt, runner = _app_with(_measure(cpus=4, workers=5, mem_limit_mb=4000, idle_mb=500))
     out = await _run(app, n=8)                                      # no size: 1 CPU, the block's share of memory
     assert out.sizing.defaulted and len(runner.commands) == 4
-    runner.futures[0].finish(_report(0, rc=batch.MEMORY_RC, why="memory", cpu_s=1.0, wall_s=1.0,
+    runner.futures[0].finish(_report(0, rc=row_engine.MEMORY_RC, why="memory", cpu_s=1.0, wall_s=1.0,
                                      peak_rss_kb=900 * 1024, nproc=1, cpus="0"))
     await batch.tick(app, out.batch_id)
     st = await batch.status(app, out.batch_id)
@@ -870,7 +866,7 @@ async def test_an_explicit_memory_keeps_the_plain_kill_and_the_batch_runs_on():
 
     app, _rt, runner = _app_with(_measure(cpus=4, workers=5, mem_limit_mb=4000, idle_mb=500))
     out = await _run(app, n=8, cores=1, memory_gb=0.5)
-    runner.futures[0].finish(_report(0, rc=batch.MEMORY_RC, why="memory", cpu_s=1.0, wall_s=1.0,
+    runner.futures[0].finish(_report(0, rc=row_engine.MEMORY_RC, why="memory", cpu_s=1.0, wall_s=1.0,
                                      peak_rss_kb=520 * 1024, nproc=1, cpus="0"))
     await batch.tick(app, out.batch_id)
     st = await batch.status(app, out.batch_id)
@@ -892,7 +888,7 @@ async def test_a_busy_slot_backs_off_and_three_in_a_row_pause_the_batch_saying_w
     app, _rt, runner = _app_with(_measure(cpus=1, cpu_ids=(0,), workers=2))
     out = await _run(app, n=4, cores=1, memory_gb=0.25)
     assert len(runner.commands) == 1
-    busy = _Res(0, "HPCB_RESULT " + json.dumps({"index": 0, "attempt": 1, "rc": batch.NO_SLOT_RC, "slot_busy": True,
+    busy = _Res(0, "HPCB_RESULT " + json.dumps({"index": 0, "attempt": 1, "rc": row_engine.NO_SLOT_RC, "slot_busy": True,
                                                 "ran": False, "job": "101", "remaining_s": 800}) + "\n", "")
     runner.futures[0].finish(busy)
     await batch.tick(app, out.batch_id)

@@ -57,8 +57,9 @@ from .models import EnvInfo
 if TYPE_CHECKING:
     from .context import AppCtx
 
-# The exit code of a command its env refused (nothing ran), beside the batch wrapper's (batch.CANCEL_RC's table) and the
-# wrong-block guard's 86; and the one stderr line that says why: `HPCB_ENV_REFUSED <nonce> <why> <key> <detail…>`.
+# The exit code of a command its env refused (nothing ran), beside the batch wrapper's (row_engine.CANCEL_RC's table)
+# and the wrong-block guard's 86; and the one stderr line that says why: `HPCB_ENV_REFUSED <nonce> <why> <key>
+# <detail…>`.
 ENV_RC = 88
 REFUSED = "HPCB_ENV_REFUSED"
 BUILD_TAG = "HPCB_ENV_BUILD"           # every build script carries it (the tests, and a reader of the task, find it)
@@ -102,7 +103,7 @@ _KEYS = frozenset({"activate", "requirements", "python", "root", "name"})
 # Each is matched WHOLE (`fullmatch`): `$` in `re.match` also matches before a final newline (review N10).
 _PYTHON = re.compile(r"3\.\d{1,2}(\.\d{1,3})?")
 _NAME = re.compile(r"[A-Za-z0-9_.-]{1,64}")
-_ROOT = re.compile(r"(\$HOME/|\$\{HOME\}/|~/|/)[A-Za-z0-9_./+-]{0,400}")   # batch._RESULTS_DIR's rule
+_ROOT = re.compile(r"(\$HOME/|\$\{HOME\}/|~/|/)[A-Za-z0-9_./+-]{0,400}")   # row_engine._RESULTS_DIR's rule
 _HEX16 = re.compile(r"[0-9a-f]{16}")
 _NONCE = re.compile(r"[0-9a-f]{16,64}")
 _TOKEN = re.compile(r"[0-9a-f]{1,32}|t[0-9]{1,3}")
@@ -353,7 +354,7 @@ def env_root(scratch_root: str, root: str | None = None) -> tuple[str, str | Non
 
 
 def _qroot(root: str) -> str:
-    """The root as a shell word: `$HOME` (or `$HOME/…`) expands on the node, the rest is quoted (batch.quoted_dir's
+    """The root as a shell word: `$HOME` (or `$HOME/…`) expands on the node, the rest is quoted (row_engine.quoted_dir's
     rule). A root that is not one line is refused: the build's one answer line must stay one."""
     if "\n" in root or "\r" in root or "\0" in root:
         raise ValueError(f"invalid env root {root!r}")
@@ -540,14 +541,14 @@ _CHECK_NONCE = "c" * 16
 
 
 def activation_sh(act: Activation, nonce: str) -> str:
-    """The shell that activates `act` before a command (session_shell.wrap's `env_sh`, batch.task_script's, a job.sh's):
-    a built env by its marker alone (one `grep`, after the root and the env are found to be this user's alone) — then
-    what `bin/activate` does, without it (a relocatable venv's `activate` cannot find itself under sh) — or the user's
-    line, carried base64 (it is code by design, the user's; never spliced). Anything else — the env gone (a scratch
-    purge: a build for this node's own architecture missing), its build failed, built only for another architecture
-    than this node's, a directory not the user's alone, the line's own failure — refuses: ONE `HPCB_ENV_REFUSED <nonce>
-    <why> <key> …` line and exit ENV_RC, before the command runs. The shell's options and cwd are as they were after it
-    (`_TAIL`), and what it prints goes to stderr."""
+    """The shell that activates `act` before a command (session_shell.wrap's `env_sh`, row_engine.task_script's, a
+    job.sh's): a built env by its marker alone (one `grep`, after the root and the env are found to be this user's
+    alone) — then what `bin/activate` does, without it (a relocatable venv's `activate` cannot find itself under sh)
+    — or the user's line, carried base64 (it is code by design, the user's; never spliced). Anything else — the env
+    gone (a scratch purge: a build for this node's own architecture missing), its build failed, built only for another
+    architecture than this node's, a directory not the user's alone, the line's own failure — refuses: ONE
+    `HPCB_ENV_REFUSED <nonce> <why> <key> …` line and exit ENV_RC, before the command runs. The shell's options and
+    cwd are as they were after it (`_TAIL`), and what it prints goes to stderr."""
     if not _NONCE.fullmatch(nonce):
         raise ValueError(f"invalid env nonce {nonce!r}")
     if not _HEX16.fullmatch(act.key):

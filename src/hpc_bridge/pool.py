@@ -43,7 +43,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
-from . import batch, jobs, notices, resources, session_shell, warmth
+from . import batch, jobs, notices, resources, row_engine, session_shell, warmth
 from .config import _parse_hhmmss
 from .context import AppCtx, _has_login_shape, _no_facility_bound, scheduler_of
 from .facility.remote import BLOCK_MAX, BLOCK_REQUEST_LOG, block_number
@@ -197,7 +197,7 @@ def next_chunk(row_walls: list[float], *, window: int, backlog: int) -> int:
 
 def chunk_bound_s(task_walltime_s: float) -> float:
     """The most one task (a chunk) runs: its span, then one more row's task_walltime_s, and the wrapper's tail."""
-    return float(task_walltime_s) + CHUNK_SPAN_S + batch.WRAPPER_TAIL_S
+    return float(task_walltime_s) + CHUNK_SPAN_S + row_engine.WRAPPER_TAIL_S
 
 
 def drain_period_s(walltime_s: float, task_walltime_s: float) -> int:
@@ -394,19 +394,19 @@ def chunk_script(command: str, rows: list[tuple[int, int, Any]], *, results_dir:
                  names: set[str] | None = None, env_rec: dict[str, Any] | None = None, chunk: str = "-",
                  need_left_s: float = 0.0) -> str:
     """The script one campaign task runs: its rows (index, attempt, row), each under phase 1's own wrapper
-    (`batch.task_script`: its attempt claim, its own task_walltime_s, its output files, its HPCB_RESULT line), in
+    (`row_engine.task_script`: its attempt claim, its own task_walltime_s, its output files, its HPCB_RESULT line), in
     order — the next one only while the task is younger than `span_s` and the batch has no CANCELLED marker;
     `HPCB_UNSTARTED <index>` for each row it never started (no attempt was claimed for it). The rows' wrappers travel
     gzipped (they are near-identical) and are unpacked into a private temporary directory. `results_dir` is the
-    batch's base: its own directory is `batch.batch_dir(results_dir, batch_id)`. Its first line names its `chunk` (the
-    ledger's key for its rows): a restarted server finds a task it never recorded by it. `need_left_s` > 0 (a pool whose
-    facility template renders no drain_period): no row starts while its block has less than that walltime left, read
-    as every row's wrapper reads it (`session_shell.REMAINING_SH`) — `HPCB_UNSTARTED <index> walltime <s left> <job>`,
-    the row back to the backlog unrun. An end that cannot be read starts the row (fix round 1: never bounce forever);
-    its result says so (`remaining_s` unknown) and status names the block."""
+    batch's base: its own directory is `row_engine.batch_dir(results_dir, batch_id)`. Its first line names its `chunk`
+    (the ledger's key for its rows): a restarted server finds a task it never recorded by it. `need_left_s` > 0 (a pool
+    whose facility template renders no drain_period): no row starts while its block has less than that walltime left,
+    read as every row's wrapper reads it (`session_shell.REMAINING_SH`) — `HPCB_UNSTARTED <index> walltime <s left>
+    <job>`, the row back to the backlog unrun. An end that cannot be read starts the row (fix round 1: never bounce
+    forever); its result says so (`remaining_s` unknown) and status names the block."""
     if not re.fullmatch(r"[-a-z0-9]{1,40}", chunk):
         raise ValueError(f"not a chunk key: {chunk!r}")
-    rd = batch.batch_dir(results_dir, batch_id)
+    rd = row_engine.batch_dir(results_dir, batch_id)
     if names is None:
         names = {"index"}
         for _i, _a, r in rows:
@@ -420,23 +420,24 @@ def chunk_script(command: str, rows: list[tuple[int, int, Any]], *, results_dir:
         if env_rec:
             nonce = env_mod.nonce_for(env_rec, batch_id, int(index), int(attempt))
             env_sh = env_mod.activation_sh(env_mod.activation_of(env_rec), nonce)
-        w = batch.task_script(batch.substitute(command, row, int(index), names), results_dir=rd, index=int(index),
-                              attempt=int(attempt), task_walltime_s=float(task_walltime_s), session=session,
-                              fields=batch.row_values(row, int(index), names), env_sh=env_sh, env_nonce=nonce)
+        w = row_engine.task_script(row_engine.substitute(command, row, int(index), names), results_dir=rd,
+                                   index=int(index), attempt=int(attempt), task_walltime_s=float(task_walltime_s),
+                                   session=session, fields=row_engine.row_values(row, int(index), names),
+                                   env_sh=env_sh, env_nonce=nonce)
         parts.append(f"cat > \"$__hc_d/{k}.sh\" <<'__HCEOF_{tag}'\n{w}\n__HCEOF_{tag}\n")
     blob = base64.b64encode(gzip.compress("".join(parts).encode(), mtime=0)).decode()
     span = f"{max(0.0, float(span_s)):g}"
     idx = " ".join(str(int(i)) for i, _a, _r in rows)
     return (_DRIVER.replace("@@B64@@", shlex.quote(blob)).replace("@@IDX@@", idx)
-            .replace("@@SPAN@@", span).replace("@@RD@@", batch.quoted_dir(rd))
-            .replace("@@CANCEL@@", batch.CANCEL_MARKER).replace("@@CHUNK@@", chunk)
+            .replace("@@SPAN@@", span).replace("@@RD@@", row_engine.quoted_dir(rd))
+            .replace("@@CANCEL@@", row_engine.CANCEL_MARKER).replace("@@CHUNK@@", chunk)
             .replace("@@NEED@@", str(max(0, math.ceil(float(need_left_s)))))
             .replace("@@REMAINING@@", session_shell.REMAINING_SH))
 
 
 @dataclass
 class ChunkResult:
-    reports: list[batch.TaskReport] = field(default_factory=list)
+    reports: list[row_engine.TaskReport] = field(default_factory=list)
     unstarted: list[int] = field(default_factory=list)
     late: list[int] = field(default_factory=list)          # unstarted: its block had too little walltime left
     late_left: int | None = None                           # ...that many seconds
@@ -449,8 +450,8 @@ def parse_chunk(stdout: str | None) -> ChunkResult:
     """A chunk's output: every row's HPCB_RESULT, the rows it never started, and why it could not run at all."""
     out = ChunkResult()
     for line in str(stdout or "").splitlines():
-        if line.startswith(batch.RESULT_MARK + " "):
-            rep = batch.parse_result(line)
+        if line.startswith(row_engine.RESULT_MARK + " "):
+            rep = row_engine.parse_result(line)
             if rep is not None:
                 out.reports.append(rep)
         elif m := re.match(r"^HPCB_UNSTARTED (\d+)(?: walltime (-?\d+) (\S+))?\s*$", line):
@@ -1517,7 +1518,7 @@ def _admit(app: AppCtx, camp: dict[str, Any]) -> int:
         # the terms' row_walltime_check (a facility template that renders no drain_period): each row first checks
         # that its block has the row's bound left
         check = bool(getattr(_terms_of(camp), "row_walltime_check", False))
-        need = float(b["task_walltime_s"]) + batch.WRAPPER_TAIL_S + batch.MARGIN_S if check else 0.0
+        need = float(b["task_walltime_s"]) + row_engine.WRAPPER_TAIL_S + batch.MARGIN_S if check else 0.0
         script = chunk_script(str(b["command"]), [(t.index, t.attempt, t.row) for t in rows],
                               results_dir=str(b["results_dir"]), batch_id=b["id"],
                               task_walltime_s=float(b["task_walltime_s"]), session=session,
@@ -1578,9 +1579,9 @@ _FIELDS = ("rc", "tail", "stderr_tail", "stdout_path", "stdout_bytes", "truncate
            "remaining_s", "started_at", "wall_s", "cpu_s", "peak_rss_kb", "why", "nproc", "cpus", "gpu_ids")
 
 
-def _report_fields(rep: batch.TaskReport) -> dict[str, Any]:
-    out = {"rc": rep.rc, "tail": rep.tail[-batch.TAIL_BYTES:],
-           "stderr_tail": rep.stderr_tail[-batch.STDERR_TAIL_BYTES:],
+def _report_fields(rep: row_engine.TaskReport) -> dict[str, Any]:
+    out = {"rc": rep.rc, "tail": rep.tail[-row_engine.TAIL_BYTES:],
+           "stderr_tail": rep.stderr_tail[-row_engine.STDERR_TAIL_BYTES:],
            "stdout_path": rep.stdout_path, "stdout_bytes": rep.stdout_bytes, "truncated": int(bool(rep.truncated)),
            "job_id": rep.job, "host": rep.host, "workers": rep.workers, "remaining_s": rep.remaining_s,
            "started_at": rep.started, "wall_s": rep.wall_s, "cpu_s": rep.cpu_s, "peak_rss_kb": rep.peak_rss_kb,
@@ -1628,7 +1629,7 @@ def _settle_chunk(app: AppCtx, camp: dict[str, Any], chunk: str, res: Any, err: 
     if rows:
         bid = rows[0]["batch_id"]
         b = led.batch(bid)
-        got = parse_chunk(batch._shell_fields(res)[1]) if res is not None else ChunkResult()
+        got = parse_chunk(row_engine._shell_fields(res)[1]) if res is not None else ChunkResult()
         if got.failed and not got.reports:
             err = err or f"the chunk could not run: {got.failed}"
         by = {(r["idx"], int(r["attempt"])): r for r in rows}
@@ -1716,7 +1717,7 @@ async def _reconcile(app: AppCtx, camp: dict[str, Any], live: _Live) -> None:
             by_tid[str(t["task_id"])] = str(t["chunk"])
     if by_tid:
         try:
-            got = await asyncio.to_thread(batch.collect_rest, client, list(by_tid))
+            got = await asyncio.to_thread(row_engine.collect_rest, client, list(by_tid))
         except Exception as exc:  # noqa: BLE001 - the service unreachable: the next pass tries again
             print(f"hpc-bridge: campaign {camp['id']}: REST pull failed ({exc})", file=sys.stderr)
             got = {}
@@ -1733,7 +1734,7 @@ async def _reconcile(app: AppCtx, camp: dict[str, Any], live: _Live) -> None:
     if not unsent or not groups:
         _finish_batches(app, camp["id"])
         return
-    ids = await batch._group_tasks(client, camp["id"], groups)
+    ids = await row_engine._group_tasks(client, camp["id"], groups)
     if ids is None:
         return
     known = {str(t["task_id"]) for b in led.campaign_batches(camp["id"]) for t in led.tasks(b["id"])
@@ -1742,12 +1743,12 @@ async def _reconcile(app: AppCtx, camp: dict[str, Any], live: _Live) -> None:
     pending = False
     unplaced: list[str] = []   # a task the service lists, sent, whose answer names no chunk (a failure)
     if strays:
-        got2 = await asyncio.to_thread(batch.collect_rest, client, strays)
+        got2 = await asyncio.to_thread(row_engine.collect_rest, client, strays)
         for tid, r in got2.items():
             if r.state == "pending":
                 pending = True
                 continue
-            ch = parse_chunk(batch._shell_fields(r.result)[1]).chunk if r.state == "success" else None
+            ch = parse_chunk(row_engine._shell_fields(r.result)[1]).chunk if r.state == "success" else None
             if not ch:
                 unplaced.append(r.error or "its task ended with no result the record can place")
                 continue
@@ -1897,14 +1898,14 @@ async def run_into(app: AppCtx, cid: str, *, command: Any, rows: Any, task_wallt
                               f"memory_gb=, gpus=, concurrency=, pin= and pilot= do not apply to {cid}. Run the rows "
                               "without them, or open a campaign of another size.")
     try:
-        command, rows, wall, _names = batch.validate(command, rows, task_walltime_s)
-    except batch.BatchRefusal as exc:
+        command, rows, wall, _names = row_engine.validate(command, rows, task_walltime_s)
+    except row_engine.BatchRefusal as exc:
         return batch._refused(str(exc))
     if wall > float(camp["task_walltime_s"]) + 1e-9:
         return batch._refused(f"task_walltime_s {wall:g} is over {cid}'s own task_walltime_s "
                               f"{float(camp['task_walltime_s']):g} (its pool's drain period leaves room for that "
                               "much): split the rows' work, or open a campaign with a longer task_walltime_s")
-    if results_dir is not None and not batch._RESULTS_DIR.match(results_dir):
+    if results_dir is not None and not row_engine._RESULTS_DIR.match(results_dir):
         return batch._refused(f"results_dir {results_dir!r} is not a plain absolute path (or one under $HOME / ~)")
     if (why := _elsewhere(app, camp)) is not None:
         return batch._refused(why)
@@ -1929,7 +1930,7 @@ async def run_into(app: AppCtx, cid: str, *, command: Any, rows: Any, task_wallt
         return env_refusal
     bid = batch._new_id()
     rd = results_dir or f"{app.scratch_root.rstrip('/')}/batches"
-    if not batch._RESULTS_DIR.match(batch.batch_dir(rd, bid)):
+    if not row_engine._RESULTS_DIR.match(row_engine.batch_dir(rd, bid)):
         return batch._refused(f"the default results directory {rd!r} cannot be used; pass results_dir=")
     led.add_batch(bid, command=command, rows=rows, task_walltime_s=wall, capacity=_window_of(camp), results_dir=rd,
                   idempotent=idempotent, endpoint_id=camp.get("endpoint_id"), uec_hash=camp["uec_hash"],
@@ -1943,7 +1944,7 @@ async def run_into(app: AppCtx, cid: str, *, command: Any, rows: Any, task_wallt
     out.admitted = admitted
     out.notice = (f"{bid}: {len(rows)} row(s) accepted into {cid}; {admitted} task(s) sent now, at most {out.capacity} "
                   f"out at once ({out.chunk} row(s) a task; the window grows as its blocks report their workers). "
-                  f"Results land in {batch.batch_dir(rd, bid)}. Follow it with status('{bid}', wait_s=60).") + (
+                  f"Results land in {row_engine.batch_dir(rd, bid)}. Follow it with status('{bid}', wait_s=60).") + (
                       f" The batch's env: {env_said}" if env_said else "")
     return out
 
@@ -1994,7 +1995,7 @@ def _batch_status(app: AppCtx, bid: str, *, detail: str = "summary", offset: int
         capacity=_window_of(camp) if camp else int(b["capacity"] or 1),
         counts=BatchCounts(**{k: c.get(k, 0) for k in BatchCounts.model_fields}),
         results=[batch._task_result(t, b) for t in rows], offset=offset, next_offset=nxt,
-        results_dir=batch.batch_dir(str(b["results_dir"]), bid) if b.get("results_dir") else None,
+        results_dir=row_engine.batch_dir(str(b["results_dir"]), bid) if b.get("results_dir") else None,
         blocks_seen=json.loads(b.get("blocks_seen") or "[]"), reason=reason, notice=text,
         campaign=info_of(app, camp) if camp else None)
 
@@ -2427,9 +2428,9 @@ async def cancel_batch(app: AppCtx, bid: str, mode: str = "drain") -> CancelResu
         elif b["state"] == "admitting":
             led.update_batch(bid, state="needs_confirmation", pause_reason="drained")
     if mode == "abort" and b.get("results_dir") and _has_login_shape(app):
-        d = batch.quoted_dir(batch.batch_dir(str(b["results_dir"]), bid))
+        d = row_engine.quoted_dir(row_engine.batch_dir(str(b["results_dir"]), bid))
         try:
-            await _login(app, f"umask 077; mkdir -p {d} && : > {d}/{batch.CANCEL_MARKER}")
+            await _login(app, f"umask 077; mkdir -p {d} && : > {d}/{row_engine.CANCEL_MARKER}")
         except Exception:  # noqa: BLE001 - its rows run to their own end then: said below
             pass
     cid = str(b.get("campaign_id") or "")
