@@ -45,10 +45,13 @@ needs 9 cores' memory share on partition 'shared' (1896 MB each): 9 cores are bi
 8". Where it does not know the cap, it guesses nothing, and the terms say the scheduler may give, and bill, more cores
 than asked. On PBS, it raises the cores only where the registry's entry for the facility states the share.
 
-The agent reports a session spend estimate; it is a number only if you have set `HPC_BRIDGE_CHARGE_FACTOR` to
-your allocation's service-unit rate per node-hour (hpc-bridge does not know your facility's rates). Otherwise, once
-a billed block has run, the estimate says it is not known, never a zero that reads as free. Set the variable to `0`
-for a machine that does not meter its blocks.
+The agent reports a session spend estimate, an upper bound, with its unit. By default it is in node-hours (each
+block's nodes × the hours it was held), since hpc-bridge does not know your facility's rates; a node-hour is not
+your allocation's unit on most Slurm sites, where a service unit is often a core-hour. Set
+`HPC_BRIDGE_CHARGE_FACTOR` to your allocation's service-unit rate per node-hour and it is in those billing units
+instead. A billed block never reads zero; set the variable to `0` for a machine that does not meter its blocks. The
+estimate covers the whole session: connecting to another facility, or tearing an endpoint down, keeps what earlier
+blocks billed.
 
 ## Warm between commands
 

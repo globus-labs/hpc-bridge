@@ -224,6 +224,34 @@ installed plugin only when that version changes); git tags mark releases.
     do not. It says the stop asks about a handoff, and `handoffs="cancel"` ends it on an endpoint hpc-bridge stood up.
 
 ### Changed
+- **`session_spend` is in node-hours by default, names its unit, and is the whole session's** (the user's decision
+  #8 of 2026-12-06: the modelling review's M2 D1 and D2; vault `Modules/cost.md`, `models.md`, `server.md`,
+  `warmth.md`, `Concepts/Cost control.md`, `Reference/Configuration.md`; proofs `tests/test_session_spend_units.py`,
+  19 tests, all red on edeab7a).
+  - No registry facility sets `HPC_BRIDGE_CHARGE_FACTOR`, so on every real facility the figure was null ("not known")
+    once a billed block had run: the whole spend clock told the agent one bit. With no factor it is now the session's
+    node-hours (each block's nodes × the hours it was held, an upper bound). A set factor keeps its meaning:
+    node-hours × the factor.
+  - A new field beside it on every `ShellOutcome`, `EndpointStatus` and `BatchStatus`, `session_spend_unit`, says
+    what it counts: `"node-hours"`, or `"billing units"` with a factor — the envelope's own two unit words, never mixed
+    nor converted. The boundary fills both together (`cost.with_session_spend`, `cost.spend_unit`); their defaults stay
+    `None` ("not known", no unit claimed, never free), and the AST guard refuses a by-hand set of either.
+  - A billed block never reads 0: once one's clock has started, the session's figure is at least one second of one
+    node (`cost._MIN_BILLED_S`, `AppCtx.billed_block_seen`), even read or banked in the tick it started. The free
+    login shape reads 0, and so does an explicit factor of 0.
+  - The session's spend survives a re-bind: a connect to another facility or the same one, a teardown and a facility
+    detach keep the binding's blocks in `AppCtx.released_spend` (`warmth._drop_all_shapes`), which nothing clears now.
+    So a teardown and a detach no longer carry a figure of their own read before the reset (`_BY_HAND` is the
+    boundary alone). A block of one endpoint confirmed again after a bind elsewhere and back can count its earlier
+    tail twice (`billed_to` is dropped on a bind elsewhere): over, never under.
+  - Answers, old → new. `session_spend` on a billed session with no factor: `null` → its node-hours (`4.0` for 4
+    nodes × 1 h). Every answer: + `session_spend_unit`. After a re-bind, a teardown or a detach: `0.0` (the new
+    binding's) → the session's total. A warm billed block's `up` notice with no factor: "(session_spend is null — not
+    known — because no charge factor is configured …)" → "(session_spend counts node-hours, an upper bound: no charge
+    factor is configured for this facility, so it is not in the allocation's own units — the block is a billed
+    allocation, not a free tier)". A re-bind's "session spend so far ≈ 1.23" / "not known: …" → "≈ 1.24 node-hours"
+    (rounded up; 4 decimals below 0.01). The stop notice's "A block left earlier was counted in the spend reported
+    when it was left." → "A block left earlier is still in session_spend, counted to the end named when it was left."
 - **The spend follow-ups' small cleanups** (internal; no behaviour change). A connect with details= no longer tests
   `details.ssh_host` before keeping its config for local discovery, nor falls back to the facility id for its endpoint
   name: `FacilityDetails.ssh_host` is required and validated non-empty, so neither branch could be taken. One connect

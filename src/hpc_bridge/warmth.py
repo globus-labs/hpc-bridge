@@ -357,12 +357,13 @@ def _retain_inflight(app: AppCtx, rt: ShapeRuntime | None) -> None:
     app.released_inflight = [r for r in app.released_inflight if r.inflight] + (
         [rt] if rt is not None and rt.inflight else [])
 
-def _drop_all_shapes(app: AppCtx, *, bank: bool) -> float | None:
+def _drop_all_shapes(app: AppCtx, *, bank: bool) -> float:
     """Forget every task handle, close every shape's runner, and unbind the endpoint. With `bank`, fold
-    each shape's running warm interval into the spend FIRST and return the session total as it stood —
-    the four inline copies of this block disagreed, and the connect re-bind's copy silently dropped a
-    warm block's interval (found in review). A block the clock presumes released is banked to that time, not to
-    now. Callers hold app.lock."""
+    each shape's running warm interval into the spend FIRST — the four inline copies of this block disagreed, and the
+    connect re-bind's copy silently dropped a warm block's interval (found in review). A block the clock presumes
+    released is banked to that time, not to now. The binding's blocks stay in the session's spend
+    (`app.released_spend`): a re-bind, a teardown or a detach never starts it again at 0 (the user's decision of
+    2026-12-06). Returns the session's spend (`_total_session_spend`). Callers hold app.lock."""
     untils = {name: _presumed_release_at(app, name, rt) for name, rt in app.shapes.items()} if bank else {}
     _abandon_env_repairs(app)   # the binding ends: a repair of its endpoint never starts a manager after it
     app.tasks.clear()
@@ -371,7 +372,7 @@ def _drop_all_shapes(app: AppCtx, *, bank: bool) -> float | None:
         if bank:
             _bank_warm_interval(rt, app, until=untils.get(name))
         _retire_runner(app, rt)  # its checks stay with the endpoint: a re-bind to it keeps them
-    spent = _total_session_spend(app) if bank else 0.0
+        app.released_spend += rt.spend_accrued   # still the session's: _total_session_spend counts it
     app.shapes.clear()
     app.compute_choice.clear()  # chosen for this binding: a stop keeps them, a new binding or a teardown does not
     app.batch_quoted.clear()  # so are the derived blocks its answers quoted (review round 3: a yes after a re-bind)
@@ -381,9 +382,8 @@ def _drop_all_shapes(app: AppCtx, *, bank: bool) -> float | None:
     app.env_known.clear()
     envs.drop_runner(app)
     app.charge_unit = None  # the binding's allocation listing said it
-    app.released_spend = 0.0  # the binding's released blocks are in `spent`; a new binding starts from zero
     app.state = EndpointState()
-    return spent
+    return _total_session_spend(app)
 
 def _note_dispatch(rt: ShapeRuntime, out: ShellOutcome, *, at: float | None = None) -> None:
     """A real result — or a task still running — is the strongest liveness proof, so refresh the canary

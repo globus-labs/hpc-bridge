@@ -97,6 +97,7 @@ from .cost import (  # noqa: F401 - re-exported
     _session_spend,
     _settle_billing,
     _total_session_spend,
+    spend_unit,
     with_session_spend,
 )
 from .lifecycle import BlockState, EndpointState, ProvisionResult
@@ -857,7 +858,6 @@ def _block_answer(app: AppCtx, shape: str, rt: ShapeRuntime, state: ProvisionRes
     receipt_terms = (block_terms(app, rt, named=applied.named)
                      if confirm_spend and billable and not applied.was_confirmed and rt.spend_confirmed else None)
     eid = app.state.endpoint_id
-    spend = _total_session_spend(app)   # for the notice's words only: the answer's figure is the boundary's
     elapsed = 0.0
     status: Literal["up", "provisioning"]
     if state == "warm" and app.state.endpoint_id is not None:
@@ -871,9 +871,10 @@ def _block_answer(app: AppCtx, shape: str, rt: ShapeRuntime, state: ProvisionRes
         if billable:  # #21: name the block's bounds so a caller runs long work as a task
             bounds = _billed_bounds_note(app, rt)
             notice = f"{notice}. {bounds}" if notice else bounds
-            if spend is None:  # walk finding: "session_spend: 0" on a billed block read as a free tier
-                notice += (" (session_spend is null — not known — because no charge factor is configured for "
-                           "this facility: the block is still a billed allocation, not a free tier)")
+            if spend_unit(app) == "node-hours":   # walk finding: a 0, then a null, on a billed block read as free
+                notice += (" (session_spend counts node-hours, an upper bound: no charge factor is configured for "
+                           "this facility, so it is not in the allocation's own units — the block is a billed "
+                           "allocation, not a free tier)")
     else:
         status = "provisioning"
         if rt.provisioning_since is None:  # start the grace clock on the first cold poll
@@ -2587,11 +2588,10 @@ async def _teardown_endpoint_blocks(app: AppCtx) -> EndpointStatus:
             # the block it leaves, resolved before the shapes go, banked to its latest end and remembered (#178)
             rt = app.shapes.get(DEFAULT_SHAPE)
             current = warmth._leave_block(app, DEFAULT_SHAPE, rt, how="detach") if rt is not None else None
-            spent = _drop_all_shapes(app, bank=True)  # banks the compute shape too; app.tasks cleared
+            # banks the compute shape too (its hours stay in the session's spend: the boundary says it); tasks cleared
+            _drop_all_shapes(app, bank=True)
             # `down`: OUR state is fully cleared; the facility's endpoint is untouched — and so is its block
-            out = _left_blocks_status(app, eid, current, lost, op="detach")
-            out.session_spend = spent   # what the binding billed, read before the drop reset it (the boundary keeps it)
-            return out
+            return _left_blocks_status(app, eid, current, lost, op="detach")
         if task is None:
             assert eid is not None  # the no-endpoint case returned above
             app.teardown_eid, app.teardown_release, app.teardown_asked_code = eid, None, False
@@ -2737,8 +2737,8 @@ async def _finish_teardown(app: AppCtx, eid: str, *, fac=None) -> EndpointStatus
                     notice += f". But {report['record_error']}"
     async with app.lock:  # clear everything so a stray run_shell can't silently revive a stale endpoint
         # — unless a connect meanwhile bound a NEW endpoint: that state is its, not this teardown's to clear
-        ours = app.state.endpoint_id in (eid, None)
-        spent = _drop_all_shapes(app, bank=True) if ours else _total_session_spend(app)
+        if app.state.endpoint_id in (eid, None):   # its blocks' hours stay in the session's spend (the boundary's)
+            _drop_all_shapes(app, bank=True)
         warmth._forget_checks(app, eid)  # the endpoint is deleted, and its user endpoints with our checks with it
         app.ssh_left.pop(eid, None)
         earlier.end_endpoint(app, eid, "teardown")   # its blocks were released with it: their records close
@@ -2747,7 +2747,6 @@ async def _finish_teardown(app: AppCtx, eid: str, *, fac=None) -> EndpointStatus
         status="down",
         block_state="cold",
         endpoint_id=eid,
-        session_spend=spent,
         notice=notice + ". It will NOT be reused — a fresh connect_facility re-bootstraps over SSH. "
         "Do NOT call run_shell now (it would provision a new endpoint).",
     )

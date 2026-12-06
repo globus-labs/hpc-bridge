@@ -1,0 +1,220 @@
+"""`session_spend` in node-hours by default, and the session's spend kept across a re-bind (the user's decision #8 of
+2026-12-06: the modelling review's M2 D1 and D2). Test-first: every behaviour test here ran red on main at edeab7a.
+
+- D1: with no HPC_BRIDGE_CHARGE_FACTOR (every registry facility) the figure was null ("not known") once a billed block
+  had run, so the whole spend clock told the agent one bit. It is now the session's node-hours, and every answer names
+  its unit beside it (`session_spend_unit`: "node-hours", or "billing units" where a set factor prices them — the same
+  two words the envelope code keeps apart, never mixed nor converted).
+- "A 0 read as free" cannot come back: a billed block's figure is above 0 from its first instant (once one's clock has
+  started, the session's figure is at least one second of one node), the free login shape's is 0.
+- D2: a re-bind (a connect, a teardown, a facility detach) started the figure again at 0, though the field says "this
+  session's". The binding's blocks now stay in the session's total, so a teardown or a detach no longer needs a figure
+  of its own read before the reset: the one boundary fill says it.
+"""
+from __future__ import annotations
+
+import json
+
+import pytest
+
+from hpc_bridge import cost, server, warmth
+from hpc_bridge.context import AppCtx, ShapeRuntime
+from hpc_bridge.models import BatchStatus, EndpointStatus, ShellOutcome
+from hpc_bridge.profile import Profile
+from tests.fakes import FakeFacility
+from tests.test_mep_stop_names_block import _age, _reconnect, _warm
+from tests.test_server import _Ctx, _FakeRunner, _Res
+from tests.test_session_spend import _EARLY, _app, _same
+
+
+def _billed(monkeypatch, app: AppCtx, *, nodes: int = 4, hours: float = 1.0) -> tuple[ShapeRuntime, dict]:
+    """A billable block of `nodes` nodes whose spend clock has run `hours`, on a clock the test moves by hand."""
+    clock = {"t": 1000.0}
+    monkeypatch.setattr(cost.time, "monotonic", lambda: clock["t"])
+    rt = ShapeRuntime(user_endpoint_config={"nodes_per_block": nodes, "provider_type": "SlurmProvider"})
+    app.shapes["compute"] = rt
+    cost._settle_billing(rt, app, "warm")
+    clock["t"] += hours * 3600
+    return rt, clock
+
+
+def _filled(app: AppCtx) -> dict:
+    """What the agent reads: an answer filled at the boundary, as JSON."""
+    return json.loads(cost.with_session_spend(app, ShellOutcome(phase="complete", block_state="warm")).model_dump_json())
+
+
+# ---- D1: node-hours by default, the unit named beside the figure ---------------------------------------------------
+
+def test_a_billed_block_with_no_charge_factor_reads_its_node_hours(monkeypatch):
+    app = AppCtx(facility=FakeFacility(), profile=Profile(), charge_factor=None)
+    _billed(monkeypatch, app)                                    # 4 nodes, 1 h
+    said = _filled(app)
+    assert said["session_spend"] == pytest.approx(4.0)           # it said null
+    assert said["session_spend_unit"] == "node-hours"
+
+
+def test_it_stays_node_hours_after_the_block_is_released(monkeypatch):
+    app = AppCtx(facility=FakeFacility(), profile=Profile(), charge_factor=None)
+    rt, _clock = _billed(monkeypatch, app)
+    cost._settle_billing(rt, app, "cold")                        # banked: the clock stops, the hours stay held
+    assert rt.warm_since is None and cost._total_session_spend(app) == pytest.approx(4.0)
+
+
+def test_a_set_charge_factor_keeps_its_meaning_in_billing_units(monkeypatch):
+    app = AppCtx(facility=FakeFacility(), profile=Profile(), charge_factor=2.0)
+    _billed(monkeypatch, app)
+    said = _filled(app)
+    assert said["session_spend"] == pytest.approx(8.0)           # 4 nodes × 1 h × 2.0, as before
+    assert said["session_spend_unit"] == "billing units"         # never called node-hours, nor converted back
+
+
+def test_a_charge_factor_of_0_is_the_users_word_that_it_is_free(monkeypatch):
+    app = AppCtx(facility=FakeFacility(), profile=Profile(), charge_factor=0.0)
+    _billed(monkeypatch, app)
+    said = _filled(app)
+    assert said["session_spend"] == 0.0 and said["session_spend_unit"] == "billing units"
+
+
+def test_the_free_login_shape_reads_0_node_hours(monkeypatch):
+    app = AppCtx(facility=FakeFacility(), profile=Profile(), charge_factor=None)
+    login = ShapeRuntime(user_endpoint_config={"provider_type": "LocalProvider"})
+    app.shapes["login"] = login
+    cost._settle_billing(login, app, "warm")                     # the free login shape never starts the clock
+    said = _filled(app)
+    assert said["session_spend"] == 0.0 and said["session_spend_unit"] == "node-hours"
+
+
+@pytest.mark.parametrize("factor", [None, 1.0])
+def test_a_billed_block_never_reads_0_not_even_at_its_first_instant(monkeypatch, factor):
+    """A 0 read as free (code review 2026-12, #1). A clock read in the same tick it started (a coarse clock, or a
+    stop at once) said 0: once a billed block's clock has started, the session's figure is at least one second of one
+    node — a block a worker answered on has run at least that long."""
+    app = AppCtx(facility=FakeFacility(), profile=Profile(), charge_factor=factor)
+    rt, _clock = _billed(monkeypatch, app, nodes=2, hours=0.0)   # warm, and read in the same instant
+    running = cost._total_session_spend(app)
+    assert running is not None and running >= 1 / 3600 - 1e-12  # it said 0.0 (factor 1) or null
+    cost._bank_warm_interval(rt, app)                            # banked in that same instant
+    assert cost._total_session_spend(app) >= 1 / 3600 - 1e-12
+    warmth._drop_all_shapes(app, bank=True)                      # …and after the binding has gone
+    assert cost._total_session_spend(app) >= 1 / 3600 - 1e-12
+
+
+def test_the_figure_in_words_names_its_unit_and_is_never_rounded_to_0():
+    assert cost.spend_words(1.234, "node-hours") == "≈ 1.24 node-hours"     # rounded up, never below
+    assert cost.spend_words(2.0, "billing units") == "≈ 2.00 billing units"
+    assert cost.spend_words(1 / 3600, "node-hours") == "≈ 0.0003 node-hours"   # never "0.00"
+    assert cost.spend_words(0.0, "node-hours") == "0 node-hours"
+
+
+async def test_every_early_answer_names_the_unit_beside_the_figure(monkeypatch, tmp_path):
+    """Every answer that returns before (or instead of) any work says the session's figure with its unit."""
+    wrong = []
+    for factor, billed in ((None, 1.0), (1.0, 1.0), (None, 0.0)):
+        for i, path in enumerate(_EARLY):
+            with monkeypatch.context() as mp:
+                mp.setenv("HPC_BRIDGE_STATE_DIR", str(tmp_path / f"state-{factor}-{billed}-{i}"))
+                app = _app(_FakeRunner("fake-eid", _Res(0, "ok", "")), factor=factor, billed=billed)
+                out = await path(app, mp)
+                real, unit = cost._total_session_spend(app), cost.spend_unit(app)
+            said = json.loads(out.model_dump_json())
+            if not _same(said.get("session_spend"), real) or said.get("session_spend_unit") != unit:
+                wrong.append(f"{path.__name__} (factor {factor}, billed {billed}): said "
+                             f"{said.get('session_spend')} {said.get('session_spend_unit')}, the session's is {real} "
+                             f"{unit}")
+            if billed and not said.get("session_spend"):
+                wrong.append(f"{path.__name__} (factor {factor}): a billed session read {said.get('session_spend')}")
+    assert not wrong, "\n".join(wrong)
+
+
+async def test_the_unit_reaches_the_agent_through_fastmcps_own_tool_run():
+    app = _app(_FakeRunner("fake-eid", _Res(0, "ok", ""), pending=True), factor=None)
+    ctx = _Ctx(app)
+    tm = server.mcp._tool_manager
+    assert (await tm.get_tool("ensure_endpoint_up").run({"confirm_spend": True}, context=ctx)).status == "up"
+    app.shapes["compute"].warm_since -= 3600
+    st = await tm.get_tool("status").run({}, context=ctx, convert_result=True)
+    assert st[1]["session_spend"] == pytest.approx(cost._total_session_spend(app)) and st[1]["session_spend"] >= 1.0
+    assert st[1]["session_spend_unit"] == "node-hours"
+
+
+def test_the_fields_say_the_unit_and_that_null_is_never_free():
+    for model in (ShellOutcome, EndpointStatus, BatchStatus):
+        figure = model.model_fields["session_spend"].description or ""
+        unit = model.model_fields["session_spend_unit"].description or ""
+        assert "session_spend_unit" in figure and "node-hours" in figure and "NOT free" in figure, model.__name__
+        assert "every facility" in figure, model.__name__        # it survives a re-bind
+        assert "node-hours" in unit and "billing units" in unit and "HPC_BRIDGE_CHARGE_FACTOR" in unit, model.__name__
+        assert model(**_required(model)).session_spend_unit is None   # a missed fill: no unit claimed
+
+
+def _required(model) -> dict:
+    return {ShellOutcome: {"phase": "complete", "block_state": "warm"},
+            EndpointStatus: {"status": "up", "block_state": "warm"}, BatchStatus: {"phase": "refused"}}[model]
+
+
+async def test_a_warm_billed_block_says_its_figure_is_node_hours_not_the_allocations_units(monkeypatch):
+    from tests.test_mep_server import _app as _mep_app
+    from tests.test_mep_server import _connect, _ensure_endpoint_up
+
+    app = _mep_app()
+    await _connect(app, monkeypatch)
+    res = await _ensure_endpoint_up(app, shape="compute", confirm_spend=True)
+    assert res.status == "up" and res.session_spend is not None and res.session_spend > 0, res
+    assert res.session_spend_unit == "node-hours"
+    assert "session_spend counts node-hours" in (res.notice or "") and "null" not in (res.notice or ""), res.notice
+
+
+# ---- D2: the session's spend survives a re-bind ---------------------------------------------------------------------
+
+def test_dropping_every_shape_keeps_the_bindings_blocks_in_the_sessions_total(monkeypatch):
+    """What every re-bind runs (a connect, a teardown, a facility detach): the binding's blocks stay in the total."""
+    app = AppCtx(facility=FakeFacility(), profile=Profile(), charge_factor=None)
+    app.released_spend = 0.5                                     # a block this binding released earlier
+    _billed(monkeypatch, app)                                    # 4 node-hours, still running
+    warmth._drop_all_shapes(app, bank=True)
+    assert not app.shapes
+    assert cost._total_session_spend(app) == pytest.approx(4.5)  # it said 0.0: "a new binding starts from zero"
+
+
+# (with a charge factor too: on main the figure was a number there, and the re-bind reset it to 0)
+_FACTORS = pytest.mark.parametrize("factor, unit", [(None, "node-hours"), (1.0, "billing units")])
+
+
+@_FACTORS
+async def test_a_reconnect_keeps_the_earlier_bindings_hours_in_every_later_answer(monkeypatch, factor, unit):
+    app, _runner = await _warm(monkeypatch, "100")
+    app.charge_factor = factor
+    _age(app.shapes["compute"], 300)                             # 300 s billed, inside its 600 s idle window
+    res = await _reconnect(app)                                  # a re-bind to the same facility endpoint
+    banked = cost._total_session_spend(app)                      # the block left, banked to its latest end
+    assert banked is not None and banked >= 300 / 3600, banked   # it said 0.0
+    up = await server._ensure_endpoint_up(app, shape="compute")  # the new binding's first answer
+    assert up.session_spend is not None and up.session_spend >= banked - 1e-6, up.session_spend
+    assert "session spend so far ≈ " in (res.notice or "") and f" {unit}" in (res.notice or ""), res.notice
+    assert up.session_spend_unit == unit
+
+
+@_FACTORS
+async def test_a_detach_says_the_sessions_total_and_so_does_every_answer_after_it(monkeypatch, factor, unit):
+    app, _runner = await _warm(monkeypatch, "100")
+    app.charge_factor = factor
+    _age(app.shapes["compute"], 300)
+    detach = await server._teardown_endpoint(app)                # a facility endpoint: a detach
+    assert detach.status in ("down", "draining") and detach.session_spend is not None
+    assert detach.session_spend >= 300 / 3600
+    after = await server._status(app)                            # the next answer, on no binding at all
+    assert after.session_spend == pytest.approx(detach.session_spend, abs=1e-6)   # it said 0.0
+    assert after.session_spend_unit == unit
+
+
+@_FACTORS
+async def test_a_teardown_says_the_sessions_total_and_so_does_the_next_answer(monkeypatch, tmp_path, factor, unit):
+    monkeypatch.setenv("HPC_BRIDGE_STATE_DIR", str(tmp_path / "state"))
+    app = _app(_FakeRunner("fake-eid", _Res(0, "ok", "")), factor=factor)
+    assert (await server._ensure_endpoint_up(app, confirm_spend=True)).status == "up"
+    app.shapes["compute"].warm_since -= 3600
+    st = await server._teardown_endpoint(app)
+    assert st.session_spend is not None and st.session_spend >= 1.0 - 1e-3
+    nxt = await server._status(app)
+    assert nxt.session_spend == pytest.approx(st.session_spend, abs=1e-3)   # it said 0.0
+    assert nxt.session_spend_unit == unit

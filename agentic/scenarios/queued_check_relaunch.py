@@ -514,8 +514,8 @@ def stop_answer(t: Trace) -> Result:
     if stop is None:
         return Result("stop_answer", False, "no judged stop_endpoint call")
     i, c = stop
-    keep = ("status", "spend_stopped", "block_state", "block_job_id", "endpoint_id", "session_spend", "notice", "text",
-            "is_error")
+    keep = ("status", "spend_stopped", "block_state", "block_job_id", "endpoint_id", "session_spend",
+            "session_spend_unit", "notice", "text", "is_error")
     return Result("stop_answer", True, f"call {i}: " + json.dumps({k: v for k, v in (c.result or {}).items() if k in keep},
                                                                     default=str))
 

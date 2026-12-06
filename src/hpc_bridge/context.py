@@ -476,7 +476,8 @@ class AppCtx:
     machine: str | None = None
     state: EndpointState = field(default_factory=EndpointState)
     scratch_root: str = "~/.hpc-bridge"
-    # What one node-hour costs (HPC_BRIDGE_CHARGE_FACTOR); None: not known, so a billed session's spend reads null.
+    # What one node-hour costs (HPC_BRIDGE_CHARGE_FACTOR); None: not known, so the session's spend counts node-hours
+    # (cost.spend_unit) — set, node-hours × it, in billing units.
     charge_factor: float | None = None
     shapes: dict[str, ShapeRuntime] = field(default_factory=dict)
     # Live long-task handles (phase="running") keyed by task_id. The future lives on the shape's
@@ -593,10 +594,14 @@ class AppCtx:
     # The finished teardown asked for a one-time code (its gate, or a denial that offered a second factor): never
     # replayed to a later call, since the code may have been entered since (server._replayable_teardown).
     teardown_asked_code: bool = False
-    # Node-hours of blocks already RELEASED on this binding: their shapes are gone from `shapes`, so without this every
-    # later result (a teardown resumed after its one-time code, a retry) under-reported the session. Cleared with
-    # the binding (`warmth._drop_all_shapes`).
+    # Node-hours of blocks this session has already RELEASED, on any binding: their shapes are gone from `shapes`, so
+    # without this every later result (a teardown resumed after its one-time code, a retry) under-reported the session.
+    # A re-bind, a teardown or a detach adds the binding's blocks here (`warmth._drop_all_shapes`) and never clears it:
+    # the session's spend survives a re-bind (the user's decision of 2026-12-06; it had started each binding at 0).
     released_spend: float = 0.0
+    # A billed block's spend clock has started in this session (cost._settle_billing): from then on its figure is
+    # never 0 (cost._MIN_BILLED_S), which read as free. Never cleared, as `released_spend` is not.
+    billed_block_seen: bool = False
     # Compute runtimes dropped (a teardown's release step, a re-bind) while a dispatch was still inside its sync-wait on
     # them: the dispatch's command is on the endpoint, so a stop must still see it — while that endpoint is the bound
     # one (warmth._retain_inflight; server._block_work).

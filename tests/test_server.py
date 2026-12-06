@@ -3461,7 +3461,7 @@ def _billing_app(facility, factor):
                                            ({"account": "bad acct;"}, "invalid account")])
 async def test_a_malformed_argument_never_reads_as_the_billing_block_gone(arg, word, factor):
     # code review 2026-12 (longfn review): the refusal answered down/cold with session_spend 0.0 while a confirmed block
-    # billed — its standing state, and the session's real spend (None: not known), as every other refusal says
+    # billed — its standing state, and the session's real spend (node-hours with no factor), as every other refusal says
     from hpc_bridge.server import _total_session_spend
 
     app, rt = _billing_app(FakeFacility(), factor)
@@ -3469,7 +3469,7 @@ async def test_a_malformed_argument_never_reads_as_the_billing_block_gone(arg, w
     assert res.notice and word in res.notice
     assert (res.status, res.block_state) == ("up", "warm")
     truth = _total_session_spend(app)
-    assert (res.session_spend is None) if factor is None else res.session_spend == pytest.approx(truth, abs=0.01)
+    assert truth > 0 and res.session_spend == pytest.approx(truth, abs=0.01)
     assert rt.spend_confirmed and rt.user_endpoint_config["partition"] == "debug"     # nothing changed
 
 
@@ -3485,7 +3485,7 @@ async def test_a_shape_the_facility_does_not_serve_says_the_sessions_real_spend(
     assert res.status == "down" and "isn't available on this facility" in (res.notice or "")
     assert "login" not in app.shapes                                                  # never a login runtime
     truth = _total_session_spend(app)
-    assert (res.session_spend is None) if factor is None else res.session_spend == pytest.approx(truth, abs=0.01)
+    assert truth > 0 and res.session_spend == pytest.approx(truth, abs=0.01)
 
 
 async def test_login_shape_ignores_partition():
