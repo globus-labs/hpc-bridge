@@ -40,6 +40,7 @@ from .context import (
 from .cost import spend_words
 from .discovery import discover_facility_details
 from .dispatch import for_agent
+from .facility.base import _failure_of_the_config
 from .facility.remote import (
     NeedsPreauth,
     SshTarget,
@@ -51,21 +52,18 @@ from .facility.remote import (
 )
 from .lifecycle import EndpointState, ProvisionResult, ensure_warm
 from .models import BlockTerms, ConnectFacilityResult, FacilityDetails, validate_host
-from .notices import (
-    _block_terms,
-    _connect_terms_note,
+from .notices.connect import (
     _directive_note,
     _explain_provision_error,
-    _failure_of_the_config,
     _first_contact_note,
-    _hpc_bridge_error,
-    _left_block_clause,
     _needs_login_result,
     _needs_preauth_result,
     _ssh_left_note,
-    _unapplied_presets_note,
 )
+from .notices.phrases import _hpc_bridge_error, _left_block_clause
+from .notices.spend import _connect_terms_note, _unapplied_presets_note
 from .scheduler_ops import LoginRunner
+from .terms import block_terms
 from .warmth import _drop_all_shapes
 
 
@@ -117,7 +115,7 @@ def _reuse_runs(app: AppCtx, pending: tuple[str, dict]) -> bool:
 
 
 def _drop_failed_details(app: AppCtx, facility: str, notice: str, entry: CatalogEntry) -> str:
-    """A configuration this session gave with details= failed ON THE LOGIN NODE (`notices._failure_of_the_config`)
+    """A configuration this session gave with details= failed ON THE LOGIN NODE (`facility.base._failure_of_the_config`)
     before it was ever proven: drop it from the session (and from what would be cached once proven), so a connect
     without details= resolves the facility afresh — the registry, a config already proven for that host, else a probe
     that proposes one — instead of running it again. Live 2026-10-16 (lmod_bootstrap): a made-up `module load
@@ -333,7 +331,7 @@ def _next_block_terms(app: AppCtx) -> BlockTerms | None:
     if DEFAULT_SHAPE not in _facility_shapes(app.facility):
         return None
     try:
-        return _block_terms(app, ShapeRuntime(user_endpoint_config=warmth._seed_uec(app, DEFAULT_SHAPE)))
+        return block_terms(app, ShapeRuntime(user_endpoint_config=warmth._seed_uec(app, DEFAULT_SHAPE)))
     except Exception:  # noqa: BLE001 - a preview must never fail the connect it describes
         return None
 
@@ -878,7 +876,7 @@ def _left_checks_note(app: AppCtx, old_eid: str | None, queued: int, left: SshLe
     """A re-bind of an SSH endpoint cancels nothing there (a stop does): what this session's earlier work left in its
     scheduler — the block that was up, the pilots last seen queued or HELD (`left`, warmth._ssh_left), else tasks of
     ours not seen to finish (#24: while one is queued, the endpoint can start a block for it) — on this endpoint again,
-    or on the one this connect left (notices._ssh_left_note). Empty when nothing is known left."""
+    or on the one this connect left (notices.connect._ssh_left_note). Empty when nothing is known left."""
     if old_eid is None:
         return ""
     return _ssh_left_note(app, old_eid, same=app.state.endpoint_id == old_eid, queued=queued, left=left)
@@ -1105,7 +1103,7 @@ async def _online_for_host(app: AppCtx, facility: str, host: str) -> tuple[str, 
 
 def _answered(error: str) -> str:
     """What an online endpoint's manager answered a check with — a failure it returned, not a silence."""
-    from .notices import broken_endpoint_env
+    from .runner import broken_endpoint_env
 
     cause = broken_endpoint_env(error)
     if cause:
@@ -1134,7 +1132,7 @@ async def _probe_through_endpoint(app: AppCtx, facility: str, host: str
     import shlex
 
     from .discovery import _probe_script, parse_probe
-    from .notices import _transient_dispatch_failure
+    from .runner import _transient_dispatch_failure
     from .shapes import shape_config
 
     found = await _online_for_host(app, facility, host)

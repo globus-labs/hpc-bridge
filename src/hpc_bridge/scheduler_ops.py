@@ -363,7 +363,7 @@ def _refused_answer(stdout: str) -> SubmitAnswer | None:
 
 def _logged_failure(stdout: str) -> str | None:
     """A block error logged with no submit command's answer — parsl's own exception (a submit script it could not
-    write, a submit command that timed out): no refusal of these terms (notices._scheduler_refused) — or None."""
+    write, a submit command that timed out): no refusal of these terms (runner._scheduler_refused) — or None."""
     rows = _refused_rows(stdout)
     return block_error(rows) if rows and submit_answer(rows, framed=False) is None else None
 

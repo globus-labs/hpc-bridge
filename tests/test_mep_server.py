@@ -158,7 +158,7 @@ async def test_unmapped_identity_is_a_terminal_down_not_allocating(monkeypatch):
 
 
 def test_no_account_markers_cover_the_manager_messages():
-    from hpc_bridge.server import _no_account_failure
+    from hpc_bridge.runner import _no_account_failure
     assert _no_account_failure("TaskExecutionFailed: Identity failed to map to a local user name.  (LookupError) ")
     assert _no_account_failure("(KeyError)\n  Identity mapped to a local user name, but local user does not exist.")
     assert _no_account_failure("Ignoring start request for untrusted identity.")
@@ -167,7 +167,7 @@ def test_no_account_markers_cover_the_manager_messages():
 
 
 def test_cold_run_shell_on_no_account_is_failed_not_cold_start():
-    from hpc_bridge.server import _cold_outcome
+    from hpc_bridge.notices.outcomes import _cold_outcome
     out = _cold_outcome("cold", CanaryResult(ok=False, error="TaskExecutionFailed: Identity failed to map to a local user name."))
     assert out.phase == "failed" and "NO ACCOUNT" in out.notice
     assert _cold_outcome("cold", CanaryResult(ok=False, error="timeout")).phase == "cold_start"
@@ -290,7 +290,7 @@ def test_dispatch_error_text_keeps_the_api_message_not_the_url_preamble():
 
 
 async def test_documented_422_is_terminal_and_names_the_identity_from_the_error(monkeypatch):
-    from hpc_bridge.server import _identity_from_error
+    from hpc_bridge.runner import _identity_from_error
     assert _identity_from_error("ComputeAPIError[SEMANTICALLY_INVALID]: " + " ".join(_DOCUMENTED_422.split())) == "alice@example.edu"
     assert _identity_from_error("timeout") is None
 
@@ -341,7 +341,8 @@ async def test_no_account_verdict_is_sticky_and_stops_submitting(monkeypatch):
 
 
 def test_transient_conflict_hint_is_not_fix_your_config():
-    from hpc_bridge.server import _dispatch_error_suffix, _transient_dispatch_failure
+    from hpc_bridge.notices.block import _dispatch_error_suffix
+    from hpc_bridge.runner import _transient_dispatch_failure
     assert _transient_dispatch_failure(_LIVE_409) and not _transient_dispatch_failure(_LIVE_422)
     s = _dispatch_error_suffix(CanaryResult(ok=False, error=_LIVE_409))
     assert "TRANSIENT" in s and "wait ~10 s" in s and "fix the config" not in s
@@ -639,7 +640,7 @@ async def test_account_not_required_is_unchanged(monkeypatch):
 
 def test_compute_only_wording_names_the_channel_not_the_facility():
     """'no login node' was wrong (the facility has them); the notices now say the CHANNEL has no login shape."""
-    from hpc_bridge.notices import _spend_floor_guidance
+    from hpc_bridge.notices.spend import _spend_floor_guidance
     from tests.fakes import fake_mep_entry as _e
     app = _acct_app()
     text = _spend_floor_guidance(app)
@@ -706,7 +707,8 @@ async def test_stop_after_a_rejected_submission_names_no_block_left_billing(monk
 
 
 def test_submit_rejection_classifier_and_cause():
-    from hpc_bridge.notices import _submit_rejected, _submit_rejection_cause
+    from hpc_bridge.notices.block import _submit_rejection_cause
+    from hpc_bridge.runner import _submit_rejected
     assert _submit_rejected(_PARSL_SUBMIT_FAILED)
     assert _submit_rejected("sbatch: error: Batch job submission failed: Invalid qos specification")
     assert not _submit_rejected("timeout") and not _submit_rejected(None)

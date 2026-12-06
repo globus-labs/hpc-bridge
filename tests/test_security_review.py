@@ -16,7 +16,7 @@ from hpc_bridge.catalog.entry import CatalogEntry
 from hpc_bridge.facility import remote
 from hpc_bridge.facility.remote import RemoteEndpointCLI, SshTarget
 from hpc_bridge.models import FacilityDetails, validate_host
-from hpc_bridge.notices import _explain_provision_error, _first_contact_note
+from hpc_bridge.notices.connect import _explain_provision_error, _first_contact_note
 
 
 def _seed_entry():
@@ -618,7 +618,7 @@ async def test_seed_is_recorded_before_provision_so_an_aborted_bootstrap_cannot_
 
 
 def test_allocating_notice_hints_at_rejection_on_a_facility_mep_after_five_minutes():
-    from hpc_bridge.notices import _allocating_notice
+    from hpc_bridge.notices.block import _allocating_notice
 
     assert _allocating_notice("gpu-debug", 60, facility_mep=True) == "allocating nodes on 'gpu-debug'…"
     late = _allocating_notice("gpu-debug", 480, facility_mep=True)

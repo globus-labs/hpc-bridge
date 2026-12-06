@@ -131,11 +131,6 @@ def needs_new_template(request: Mapping[str, Any]) -> list[str]:
     return asked
 
 
-def size_key(uec: Mapping[str, Any]) -> tuple[Any, ...]:
-    """The block's size as its runtime config asks for it, comparable: a different size is a different block."""
-    return tuple(uec.get(k) for k in SIZE_KEYS)
-
-
 # ---- what the block gets ---------------------------------------------------------------------------------------------
 #
 # The rule behind every reading here (review round 1, 2026-10-24): the terms must never UNDERSTATE what the block can
@@ -241,7 +236,7 @@ def tenth_down(gb: float) -> float:
 #   alone): Slurm adds no CPUs for memory — no raise, no line. DefMemPerCPU alone NEVER raises cores: it only caps the
 #   default proposal's memory (`_slice_memory`: at most cores × DefMemPerCPU, which stays under any equal cap);
 # - (c) not known (a registry entry stating no cap, a discovery capture without the field): no raise, and the terms say
-#   the scheduler may give and bill more cores than asked (`notices._memory_cores_sentence`).
+#   the scheduler may give and bill more cores than asked (`notices.spend._memory_cores_sentence`).
 # On PBS, which adds no ncpus for memory by itself, the raise happens only where a registry entry states an enforced
 # share (`max_mem_per_core_mb`): its probe never reads one.
 

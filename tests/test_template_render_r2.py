@@ -155,13 +155,13 @@ def test_a_the_idle_exit_the_notices_read_comes_from_delta_anvil_and_the_stock_t
 
 
 async def test_a_a_facility_session_reads_delta_s_idle_exit(tmp_path, monkeypatch):
-    from hpc_bridge import notices
+    from hpc_bridge.notices.phrases import _uep_exit_s
     from tests.test_handoff_phase2b import MEP_UUID, _mep_app
     from tests.test_resource_review_r2 import _seed
 
     entry = _seed("ncsa-delta.yaml", "delta").model_copy(update={"compute_mep_uuid": MEP_UUID})
     app = await _mep_app(tmp_path, monkeypatch, template=_live("ncsa-delta"), schema=_schema("ncsa-delta"), entry=entry)
-    assert notices._uep_exit_s(app) == 360
+    assert _uep_exit_s(app) == 360
 
 
 @pytest.mark.parametrize("name, phase, reason", [
@@ -515,14 +515,14 @@ async def test_n12_facility_values_quoted_in_the_build_refusals_are_capped(tmp_p
 def test_n13_an_idle_window_not_read_is_never_said_to_be_one_the_template_does_not_set():
     """Red on 0ff4260: Polaris sets 240 s, but renders only once queue and account are known; before then the words
     said its template sets none."""
-    from hpc_bridge import notices
     from hpc_bridge.context import AppCtx
+    from hpc_bridge.notices.phrases import _idle_window_text
     from hpc_bridge.profile import Profile
     from tests.fakes import FakeFacility
 
     fac = FakeFacility()
     fac.max_idletime_s = None
-    words = notices._idle_window_text(AppCtx(facility=fac, profile=Profile()))
+    words = _idle_window_text(AppCtx(facility=fac, profile=Profile()))
     assert "the facility's own idle window" in words and "sets none" not in words, words
 
 

@@ -344,7 +344,7 @@ async def test_a_teardown_forgets_what_a_re_bind_left(monkeypatch):
 
 
 def test_the_reconnect_note_says_this_endpoints():
-    from hpc_bridge.notices import _ssh_left_note
+    from hpc_bridge.notices.connect import _ssh_left_note
 
     app = AppCtx(facility=SimpleNamespace(supported_shapes=("login", "compute")), profile=Profile())
     note = _ssh_left_note(app, "eid", same=True, queued=0, left=_left())

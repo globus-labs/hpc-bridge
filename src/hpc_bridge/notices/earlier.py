@@ -1,0 +1,221 @@
+"""What is said about blocks an EARLIER hpc-bridge server process left (hpc_bridge.earlier): at connect and the spend
+question, when a new block is confirmed beside one or reuses it, at export_handoff, and when a stop with nothing bound
+goes to a recorded endpoint."""
+from __future__ import annotations
+
+from ..context import AppCtx, EarlierBlock
+from ..terms import queue_word
+from .phrases import _idle_window_text, _partition_account, _scheduler_cmds, _skipped_end, _wall_clock
+
+
+def _earlier_job_words(jobs: tuple[tuple[str, str, str, str], ...]) -> str:
+    """'block job 40 (RUNNING)', 'block jobs 40 (RUNNING) and 42 (PENDING, reason 'Resources')' — each in its
+    scheduler's own words."""
+    def one(job: str, word: str, reason: str) -> str:
+        said = word if len(word) > 1 else _STATE_LETTERS.get(word.upper(), word)
+        why = f", reason {reason[:60]!r}" if reason and reason.lower() != "none" else ""
+        return f"{job} ({said}{why})"
+    shown = [one(j, w, r) for j, _s, r, w in jobs[:4]]
+    if len(shown) == 1:
+        return f"block job {shown[0]}"
+    more = f" and {len(jobs) - 4} more" if len(jobs) > 4 else ""
+    return "block jobs " + ", ".join(shown[:-1]) + f" and {shown[-1]}{more}"
+
+
+_STATE_LETTERS = {"Q": "queued", "W": "waiting for its start time", "R": "running", "H": "held", "S": "suspended"}
+
+
+def _earlier_fate(app: AppCtx, b: EarlierBlock) -> str:
+    """What becomes of an earlier block, by its pilots' states (scheduler_ops._pilot_state's letters)."""
+    states = {s for _j, s, _r, _w in b.jobs}
+    end = b.walltime_end
+    wall = f" by {_wall_clock(end)}" if end is not None else ""
+    if "R" in states:
+        return (f"still billing: it idle-releases {_idle_window_text(app)} after its last task"
+                + _skipped_end(app, end=f"at its walltime{wall}"))
+    if states and states <= {"H", "N"}:
+        return ("it never starts on its own (held, or not startable as submitted) and stays queued until it is "
+                "cancelled")
+    return "once it starts it bills until it idle-releases after its last task" + _skipped_end(app)
+
+
+def _earlier_note(app: AppCtx, items: list[tuple[EarlierBlock, str | None]], *, unread: str | None = None) -> str:
+    """What earlier hpc-bridge server processes left billing on the bound SSH endpoint, as this process read it from
+    the scheduler (hpc_bridge.earlier.verify): connect_facility and the spend question say it, so neither says
+    "Nothing is started or billed yet" while one runs. Each block as (block, why a yes to the next block's terms would
+    NOT reuse it — "terms", "held", "unverified" — or None: it would). Empty: nothing."""
+    word = queue_word(app)
+    out = []
+    for b, why_not in items:
+        where = _partition_account(b.partition, b.account, word)
+        if not b.verified:
+            what = f"block job {b.job}" if b.job else f"block request (asked for at {_wall_clock(b.confirmed_at)})"
+            why = f" ({unread})" if unread else ""
+            out.append(f"An earlier hpc-bridge session's {what} is on record for this endpoint, on {where}; whether it "
+                       f"still runs could not be read from the scheduler{why}, so it may still bill. stop_endpoint "
+                       "cancels every block of this endpoint and says when none is left.")
+        elif not b.jobs:
+            out.append(f"An earlier hpc-bridge session asked for a block on this endpoint at "
+                       f"{_wall_clock(b.confirmed_at)}, on {where}, and the scheduler lists no pilot of it yet: its "
+                       "check may still be queued, and the endpoint can start a billed block for it. stop_endpoint "
+                       "cancels every block of this endpoint and says when none is left.")
+        else:
+            out.append(f"An earlier hpc-bridge session left {_earlier_job_words(b.jobs)} on this endpoint, on {where} "
+                       f"— {_earlier_fate(app, b)}. stop_endpoint cancels it (every block of this endpoint) and says "
+                       "when none is left.")
+        if why_not is None:
+            out.append("It is on the next block's terms: a yes to them reuses it instead of starting a second block.")
+        elif why_not == "terms":
+            out.append("Its terms differ from the next block's: a yes to those starts a second block beside it, and "
+                       "both bill — to end this one first, call stop_endpoint.")
+        else:   # held, or not read from the scheduler: never reused
+            out.append("A yes to the next block's terms starts a second block beside it, and both bill — to end this "
+                       "one first, call stop_endpoint.")
+    return " ".join(out) + " " if out else ""
+
+
+def _earlier_mep_note(b: EarlierBlock, scheduler: str | None) -> str:
+    """An earlier server's block on a facility multi-user endpoint, from its record alone: hpc-bridge has no scheduler
+    channel there, so it is named unverified — and as possibly ended (review round 2: its record is closed only by the
+    clock, so it is named until its block cannot still run) —, with the user's own commands."""
+    cancel, check, _by_user = _scheduler_cmds(scheduler)
+    end = b.walltime_end
+    until = (f", at the latest until its walltime ends at {_wall_clock(end)}" if end is not None else
+             " (its walltime's end is unknown here)")
+    where = f", partition {b.partition!r}" if b.partition else ""
+    if not b.job:
+        return (f"An earlier hpc-bridge session asked this facility endpoint for a block at "
+                f"{_wall_clock(b.confirmed_at)}{where} and never saw it come up: it may have ended, or never started, "
+                "or the facility may still start one for its check, which then bills until the facility's "
+                "idle-release. hpc-bridge cannot read this facility's scheduler, so this is not verified; "
+                "stop_endpoint here cannot cancel it. ")
+    return (f"An earlier hpc-bridge session's block on this facility endpoint is on record: scheduler job {b.job} (up "
+            f"at {_wall_clock(b.up_at or b.confirmed_at)}{where}). hpc-bridge cannot read this facility's scheduler, "
+            f"so it is not verified: it may have ended already, or may bill until the facility's idle-release{until}. "
+            f"The user checks with `{check.format(job=b.job)}` and ends it with `{cancel.format(job=b.job)}` on the "
+            "facility; stop_endpoint here cannot cancel it. ")
+
+
+_EARLIER_UNREAD = ("Nothing was started: what earlier hpc-bridge sessions left billing on this endpoint could not be "
+                   "read before its block. Call ensure_endpoint_up again; it reads that first.")
+_EARLIER_ASK = ("This yes came before that was said, so nothing was started: ask the user again — with their yes, the "
+                "same call starts a second block beside it; stop_endpoint first ends the earlier one. ")
+
+
+def _earlier_reused_note(b: EarlierBlock) -> str:
+    """The answer that confirmed a block by reusing an earlier server's (hpc_bridge.earlier.adopt)."""
+    job = b.jobs[0][0] if b.jobs else b.job
+    since = f" (up since {_wall_clock(b.up_at)})" if b.up_at is not None and job == b.job else ""
+    return (f"Reused block job {job}, which an earlier hpc-bridge session left running on these terms{since}: no "
+            "second block was started; it is this session's block now. ")
+
+
+def _earlier_beside_note(blocks: list[EarlierBlock], *, handoff: bool = False) -> str:
+    """Earlier servers' blocks still billing on the endpoint, beside the NEW block a confirming answer started — or,
+    `handoff`, beside the block export_handoff's billed canary starts."""
+    jobs = [j for b in blocks for j in b.job_ids]
+    which = f"block job {jobs[0]} still bills" if len(jobs) == 1 else f"block jobs {', '.join(jobs)} still bill"
+    if handoff:
+        return (f"An earlier hpc-bridge session's {which} on this endpoint, beside the block this handoff's billed "
+                "canary starts: stop_endpoint cancels every block of this endpoint (say it to the user with these "
+                "terms). ")
+    return (f"An earlier hpc-bridge session's {which} beside this one: stop_endpoint cancels every block of this "
+            "endpoint, both included. ")
+
+
+def _earlier_released_note(jobs: list[str]) -> str:
+    return (f" Job {jobs[0]} was the block an earlier hpc-bridge session had left running." if len(jobs) == 1 else
+            f" Jobs {', '.join(jobs)} were blocks an earlier hpc-bridge session had left running.")
+
+
+def _earlier_what(blocks: list[EarlierBlock]) -> str:
+    jobs = [b.job for b in blocks if b.job]
+    if not jobs:
+        return "a block request an earlier hpc-bridge session made"
+    return (f"block job {jobs[0]}" if len(jobs) == 1 else f"block jobs {', '.join(jobs)}") + \
+        ", which an earlier hpc-bridge session started"
+
+
+def _earlier_cold_lead(blocks: list[EarlierBlock], facility: str | None, eid: str, *, reached: bool | None) -> str:
+    """A stop with no endpoint bound went to a recorded one: what it found on record, and what happened — it reached
+    that endpoint (`reached`), it tried and could not (False: the answer after it says why), or (None) a facility
+    endpoint, where nothing can be cancelled — then that stop's own answer."""
+    where = f"{facility!r} (endpoint {eid})" if facility else f"endpoint {eid}"
+    if reached is None:
+        how = "this is a facility endpoint, where hpc-bridge has no cancel channel: "
+    elif reached:
+        how = "this stop reached that endpoint over its login endpoint (AMQP, no SSH): "
+    else:
+        how = "this stop tried to reach that endpoint over its login endpoint (AMQP, no SSH): "
+    return (f"No endpoint was bound in this session; hpc-bridge's record names {_earlier_what(blocks)} on {where}, so "
+            + how)
+
+
+def _earlier_user_cancel(blocks: list[EarlierBlock], scheduler: str | None, host: str | None) -> str:
+    cancel, check, _u = _scheduler_cmds(scheduler)
+    jobs = [b.job for b in blocks if b.job]
+    if not jobs:
+        return ""
+    on = f"on {host}" if host else "on the login node"
+    return (f" The record names job {', '.join(jobs)}: the user checks with `{check.format(job=jobs[0])}` and ends it "
+            f"with `{cancel.format(job=' '.join(jobs))}` {on}.")
+
+
+def _earlier_unreachable(blocks: list[EarlierBlock], facility: str | None, eid: str, host: str | None,
+                         why: str) -> str:
+    """A recorded block a stop with nothing bound could not reach: named as recorded, not reachable from here, why,
+    how to reach it, and the user's own cancel. It stays on record until its walltime (and queue allowance) has passed
+    (`earlier._latest_end`): bounded, and never dropped unseen."""
+    sched = next((b.scheduler for b in blocks if b.scheduler), None)
+    where = f"{facility!r} (endpoint {eid})" if facility else f"endpoint {eid}"
+    again = f"connect_facility({facility!r})" if facility else "connect_facility to its facility"
+    login = " (it asks for the login)" if "Globus login" in why else ""
+    return (f"Spend is NOT confirmed stopped: hpc-bridge's record names {_earlier_what(blocks)} on {where} — recorded, "
+            f"not reachable from here: {why}. {again}{login}, then stop_endpoint, releases it."
+            + _earlier_user_cancel(blocks, sched, host))
+
+
+def _earlier_live_stop(blocks: list[EarlierBlock], *, here: bool = True) -> str:
+    """A recorded block a cold stop leaves alone: another server of this machine that still runs holds it (`here`), or
+    a server of another machine (or another pid namespace sharing the state directory) whose state cannot be read
+    here — and whose block the scheduler still lists, or could not be read."""
+    jobs = [b.job for b in blocks if b.job]
+    what = (f"block job {', '.join(jobs)}" if jobs else "a block request") + f" on endpoint {blocks[0].endpoint_id}"
+    if here:
+        whose = (f"belongs to another hpc-bridge session that is still running ({blocks[0].owner}); this stop leaves "
+                 "another session's work alone — that session's stop_endpoint releases it (or end that session, then "
+                 "call stop_endpoint here)")
+    else:
+        whose = (f"was started by an hpc-bridge server on another machine ({blocks[0].owner_host or 'unknown'}), or in "
+                 "another process namespace sharing this state directory: whether it still runs cannot be told from "
+                 "here, so this stop leaves it alone — that session's stop_endpoint releases it")
+    return f"Spend is NOT confirmed stopped: {what} {whose}."
+
+
+def _earlier_unread_stop(problem: str) -> str:
+    return (f"No endpoint was bound in this session, and hpc-bridge's record of the billed blocks earlier sessions "
+            f"started could not be read ({problem}): one may still bill. Spend is NOT confirmed stopped — "
+            "connect_facility to the facility, then stop_endpoint, releases its blocks.")
+
+
+def _earlier_unrecorded(why: str) -> str:
+    """The answer that confirmed a block whose request could not be recorded for later sessions (hpc_bridge.earlier:
+    `rt.unrecorded`): a later session cannot name, reuse or release it."""
+    return (f"This block could not be recorded for later sessions: {why.rstrip('.')}. A later hpc-bridge session will "
+            "not know it bills, so stop it (stop_endpoint) before you leave. ")
+
+
+def _earlier_record_off(why: str) -> str:
+    """connect_facility, where no record of billed blocks can be kept (the state dir on a network filesystem): what an
+    earlier session left is not known here, and what this one starts will not be known to the next."""
+    return (f"hpc-bridge cannot record billed blocks for later sessions here: {why.rstrip('.')}. So a block an earlier "
+            "session left on this endpoint is not known to this one, and a block this session starts will not be known "
+            "to the next: stop it (stop_endpoint) before you leave. ")
+
+
+def _earlier_record_unread(why: str | None) -> str:
+    """The record of billed blocks could not be read (hpc_bridge.earlier: a `record_unread` view) — never "nothing is
+    billed" in its place."""
+    why = why or "the record of billed blocks could not be read"
+    return (f"{why[:1].upper()}{why[1:]}: a block an earlier hpc-bridge session started may still bill on this "
+            "endpoint, and nothing new is started here until the record reads again. ")
