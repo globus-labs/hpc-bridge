@@ -17,7 +17,7 @@
 | What does the metadata contain? | `display_name`, `description`, `multi_user`, `public`, `hostname`, `endpoint_version`, `sdk_version`, `python_version`, `subscription_uuid`, `high_assurance`, **`user_config_template`** (the full Jinja template), **`user_config_schema`**, **`endpoint_config`** (raw `config.yaml`: contact `email`, `admins`, `public`, `amqp_port`). | `scratchpad/delta-mep-metadata.json` (session copy) |
 | What does `public: true` mean? | Discoverable in the Globus web portal (and in `role=any`). **Not** access: access is the identity mapping, checked at first submit (the `NO ACCOUNT` verdict, [[facility-mep]]). | Compute docs, config_reference |
 | Does anyone self-describe today? | **Nobody uses `description`** (empty on all 57 public MEPs). Schemas vary: Delta typed 2 props, permissive; Anvil 18 typed props, strict; Grex 15 strict; **ALCF 27 props, `required: [queue, account]`, enums on `launcher_type`/`container_type`**; Perlmutter enum `container_type`. Only the lab MEP and our fake MEPs put `description` on properties. No `x-` extension keys anywhere. | the sweep |
-| What does hpc-bridge read of it now? | `user_config_schema`, `endpoint_version`, `display_name` — at attach, to fit the config to the schema (`MEPFacility.load_template`, [[facility-mep]]). Nothing at discovery. | `facility/mep.py:167` |
+| What does hpc-bridge read of it now? | `user_config_schema`, `endpoint_version`, `display_name` — at attach, to fit the config to the schema (`MEPFacility.load_template`, [[facility-mep]]). Nothing at discovery. | `facility/mep.py` |
 
 ## What a registry entry says that the metadata does not — and where it could come from
 

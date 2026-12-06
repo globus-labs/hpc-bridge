@@ -45,10 +45,10 @@ needs 9 cores' memory share on partition 'shared' (1896 MB each): 9 cores are bi
 8". Where it does not know the cap, it guesses nothing, and the terms say the scheduler may give, and bill, more cores
 than asked. On PBS, it raises the cores only where the registry's entry for the facility states the share.
 
-The agent reports a session spend estimate; it is a real number only if you have set `HPC_BRIDGE_CHARGE_FACTOR` to
-your allocation's service-unit rate per node-hour (hpc-bridge does not know your facility's rates), and reads as zero
-otherwise, as it always does on unmetered machines such as Globus Labs' cluster. Zero does not mean free tier, it
-means unmetered.
+The agent reports a session spend estimate; it is a number only if you have set `HPC_BRIDGE_CHARGE_FACTOR` to
+your allocation's service-unit rate per node-hour (hpc-bridge does not know your facility's rates). Otherwise, once
+a billed block has run, the estimate says it is not known, never a zero that reads as free. Set the variable to `0`
+for a machine that does not meter its blocks.
 
 ## Warm between commands
 
@@ -64,9 +64,11 @@ busy, so the idle timeout never reclaims it under you. Do not ask for work to be
 is still running. If the endpoint disappears while a task is pending, the task is reported as
 orphaned rather than left to poll forever.
 
-A task cannot outlive its block. When the block's walltime expires (30 minutes on Expanse by
-default, 15 on Anvil's facility endpoint), the task is killed with exit code 124 and you get the output it produced up to
-then; hpc-bridge does not resubmit it. For work longer than a block, either have it checkpoint and resume
+A task cannot outlive its block (the block's walltime is 30 minutes on Expanse by default, 15 on Anvil's facility
+endpoint). Each task's limit is the block's walltime less 20 seconds, counted from when the task starts. A task that
+reaches it is killed with exit code 124 (137 if it ignores the polite stop) and you get the output it produced up to
+then. A task started later in the block reaches the block's end first: the scheduler ends it with the block, and its
+output may not come back. hpc-bridge does not resubmit either. For work longer than a block, either have it checkpoint and resume
 on the next block, or ask the agent to run it as a [job](batches-jobs-envs.md#jobs), which has its own walltime and
 outlives the session.
 

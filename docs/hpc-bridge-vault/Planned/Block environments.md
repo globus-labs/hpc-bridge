@@ -305,7 +305,7 @@ These use the checkpoint's numbering. The table and API above say what was built
    - **What changed from the proposal:** the build runs on its own user endpoint on the login node, not on a second runner over the login shape's config. That endpoint is the login seed config plus `BUILD_UEC_KEY` (`hpcb_env_build: True`), which our template ignores.
    - **Why:** the login shape's user endpoint has ONE worker (`max_workers_per_node: 1`, [[shapes]]). A second Executor on the same config would take that worker or queue behind it.
    - **Its limits:** the walltime is `BUILD_S` (30 min, `HPC_BRIDGE_ENV_BUILD_S`). A call waits `WAIT_S` (20 s) and then answers `building` with the task id; the next call reads the result.
-   - **Correctness is the rename.** `flock`, where the node has it, only saves a second build its work.
+   - **The claim is one rename.** `flock`, where the node has it, makes a second build wait for the first; without it, one race is left (code review 2026-12: [[envs]], the warning on the claim).
    - **The tests:**
      - (a) a build in progress never takes the login worker: `run_shell(shape="login")` and `stop_endpoint` both answer while it runs;
      - (b) `stop_endpoint` during a build is never held by it, cancels nothing of it, and leaves no half-claimed env;

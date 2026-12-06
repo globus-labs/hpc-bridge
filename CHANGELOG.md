@@ -87,6 +87,13 @@ installed plugin only when that version changes); git tags mark releases.
   `submit_job`'s. A malformed list, or one sent with `campaign_id` (a resume counts nothing new), is refused by name.
   The tool docstrings and the answers' reason lists name `envelope_unit`.
 
+### Docs
+- **An accuracy pass over the docs** (the 2026-12 code review's docs paragraph): the vault cites functions by name,
+  never line numbers, and its over-claims are corrected (a task's ceiling kill, the env build claim without `flock`,
+  the tool counts: 14 by default, 20 with `HPC_BRIDGE_REACH=1`); `Reference/Configuration.md` names every
+  environment variable the code reads; the user docs give the right defaults for `HPC_BRIDGE_CHARGE_FACTOR` (unset:
+  "not known" once a billed block has run, never 0), `HPC_BRIDGE_MAX_TASK_S` and `HPC_BRIDGE_STATE_DIR`.
+
 ## 0.1.29 — 2026-12-05 — starting reach work is opt-in (`HPC_BRIDGE_REACH=1`; 14 tools by default); swarms bound to their facility at sign-in, one meter and a durable "started" message (live on Aurora)
 
 ### Fixed
