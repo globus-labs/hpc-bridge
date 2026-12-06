@@ -1,0 +1,11 @@
+{
+  "$comment": "test fixture: globus-compute-endpoint 4.18.0's own default user_config_schema.json, from its wheel, 2026-12-05",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "properties": {
+    "endpoint_setup": { "type": "string" },
+    "worker_init": { "type": "string" },
+    "requirements": { "type": "string", "minLength": 1 }
+  },
+  "additionalProperties": true
+}

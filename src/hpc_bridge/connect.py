@@ -931,8 +931,9 @@ async def _connect_mep(app: AppCtx, facility: str, fac, *, left: bool = False) -
         tmpl += (f"Facility endpoint: {getattr(fac, 'display_name', None) or 'unnamed'}"
                  + (f" (v{fac.endpoint_version})" if getattr(fac, "endpoint_version", None) else "") + ". ")
     # Read the terms first: fitting the config to the facility's schema notes what it drops (a key the schema has no
-    # place for) and how the worker is pinned — said here, before any spend, with the facility's other notes.
-    terms = _next_block_terms(app)
+    # place for) and how the worker is pinned — said here, before any spend, with the facility's other notes. Off the
+    # loop: the block's size is read from the facility's template, rendered (template_render; kept for later reads).
+    terms = await asyncio.to_thread(_next_block_terms, app)
     notes = list(getattr(fac, "template_notes", []) or [])
     if notes:
         tmpl += "; ".join(notes) + ". "

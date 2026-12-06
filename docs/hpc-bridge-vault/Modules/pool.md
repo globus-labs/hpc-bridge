@@ -42,11 +42,25 @@ Same tool, same pool keys; `gpus` there pins one worker per GPU.
 - **The gate** (`fit_facility_pool`): it builds the config the pool would send — the facility's compute defaults
   (`warmth._seed_uec`, fitted to its schema), the pool's keys, `init_blocks` 0, `min_blocks` 0, `nodes_per_block` 1 —
   maps it to the wire (`dispatch_uec`), drops every key the template does not render (and hpc-bridge's `compute` and
-  `interface` markers), then reads the result back through the template (`handoff.effective`): `max_blocks`,
-  `min_blocks`, `init_blocks`, `nodes_per_block` and `walltime` must come out as the pool needs (else `not_rendered`,
-  naming the template's value and the fix; computed: `unbounded`); the idle release is the template's, the pool's where
-  it renders `max_idletime`, or the engine's 120 s where it sets none (said in the terms). `drain_period` is sent where
-  it renders; where it does not, the terms say `row_walltime_check` and `_admit` asks each chunk
+  `interface` markers), checks it against the schema (as the endpoint does before it renders), then renders the
+  template with it as the endpoint would (`template_render.render`, [[handoff]] step 2) — with hpc-bridge's own
+  client runtime (`template_render.client_runtime`, as the endpoint's version passes it), since hpc-bridge submits
+  the pool — and reads
+  the figures where parsl reads them (`handoff.read`): `max_blocks`, `min_blocks`, `init_blocks`, `nodes_per_block`
+  and `walltime` must come out as the pool needs (else `not_rendered`, naming the template's value and the fix; one
+  built from what only the endpoint knows, a template that uses such a name other than to print it (named, with its
+  line), a template that does not render for the pool's config, or a template `scheduler_options` that adds a
+  directive outside the list a config may carry (`handoff.template_directive`, on the rendered value, saying what the
+  scheduler takes it over; lines the config sent itself are skipped — only registry-curated lines and hpc-bridge's
+  own are ever sent, see [[handoff]] step 2 — and lines that move no figure, `--constraint` or `--exclude`, are
+  refused too, conservatively): `unbounded`, naming why; a template that does not parse or
+  includes another file: `mep`). The gate and the plan
+  run in a worker thread (`asyncio.to_thread`): the render is bounded ([[template_render]]) but never on the event
+  loop. The idle release is the
+  template's, the pool's where it renders `max_idletime`, or the engine's 120 s where it sets none (said in the terms).
+  `drain_period` is sent where it renders, and the drain the terms count is the one the template renders (a template
+  that fixes its own is refused `not_rendered` where it differs from the pool's); where it does not render, the terms
+  say `row_walltime_check` and `_admit` asks each chunk
   (`chunk_script(need_left_s=)`) to start no row while its block has less than `task_walltime_s` + the wrapper's tail
   + `batch.MARGIN_S` left — read in the block as every row's wrapper reads it (`session_shell.REMAINING_SH`) — sending
   the rest back (`HPCB_UNSTARTED <i> walltime <s left> <job>`): that block is recorded (blocks_seen; status names it).

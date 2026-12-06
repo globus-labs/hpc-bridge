@@ -762,7 +762,13 @@ def _idle_release_s(app: AppCtx) -> int | None:
     A facility that declares the attribute (a MEP) owns the window: its template's value when hpc-bridge could read
     it, else None — never our profile's 600 s, which is what we WRITE into our own endpoints' templates, not theirs
     (review 2026-09-05 #6a). Every other facility runs the template we wrote, so the profile value is the truth.
-    One source — the warm-block bounds note and the MEP stop notice used to read different ones."""
+    One source — the warm-block bounds note and the MEP stop notice used to read different ones. A facility endpoint's
+    template is rendered for the compute config sent (`idle_release_s`): its window can hang on the queue."""
+    window = getattr(app.facility, "idle_release_s", None)
+    if callable(window):
+        rt = app.shapes.get("compute")
+        got = window(rt.user_endpoint_config if rt is not None else {})
+        return int(got) if isinstance(got, int | float) and not isinstance(got, bool) and got else None
     if hasattr(app.facility, "max_idletime_s"):
         val = app.facility.max_idletime_s
         return int(val) if val else None

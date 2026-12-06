@@ -58,6 +58,14 @@ def block_terms(app: AppCtx, rt: ShapeRuntime, *, named: Collection[str] = ()) -
     walltime = str(uec["walltime"]) if "walltime" in sent else None
     secs = _parse_hhmmss(walltime)
     size, shape = block_size(app, uec, sent)
+    # a node count or walltime the facility's own scheduler_options set stands over the config's (parsl writes its own
+    # first: resources.options_size): the terms count the larger; a walltime set there that cannot be read leaves the
+    # most it can bill not known
+    if nodes is not None:
+        nodes = max(nodes, size.nodes)
+    if size.walltime_s is not None and (size.walltime_s == 0 or size.walltime_s > secs):
+        secs = size.walltime_s
+        walltime = f"{secs // 3600:02d}:{secs % 3600 // 60:02d}:{secs % 60:02d}" if secs else None
     cost = resources.charge(size, shape, secs) if nodes is not None else None
     size_source: SizeSource
     if size.proposed:   # its cores are hpc-bridge's proposal, whatever else this call named (the node count)
@@ -99,6 +107,11 @@ def _size_why(size: resources.Size, app: AppCtx) -> str | None:
         return "the facility's own scheduler_options ask for it"
     if size.why_whole == "unshared":   # a slice asked where the partition is not known to hand one out (round 2)
         return "not known to share its nodes: the partition decides, and it may hold — and bill — the whole node"
+    if size.why_whole == "account_first":   # the facility's template renders nothing without one (facility/mep.py)
+        return "read from the facility's template once an account is set: it renders nothing without one"
+    if size.why_whole == "unsized":   # a size line of the template's own that nothing here reads (facility/mep.py)
+        return ("the facility's template sets a size hpc-bridge does not read — a memory per CPU or GPU, a CPU or task "
+                "count, or a PBS chunk of its own — so it may hold, and bill, the whole node")
     if size.whole_node is None and not _has_login_shape(app):
         known = size.cores or size.gpus or size.memory_gb or getattr(app.facility, "partitions", None)
         # said where a size is in play (cores sent, a GPU, a partition's cost); a plain node count claims nothing

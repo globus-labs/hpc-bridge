@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import functools
 import hashlib
 import json
 import math
@@ -45,7 +46,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from . import envs, resources, runner
+from . import envs, resources, runner, template_render
 from .config import _parse_hhmmss
 from .context import AppCtx, _has_login_shape, _no_facility_bound, scheduler_of
 from .models import NAME, NATIVE_ID, UUID, WALLTIME, EndpointStatus, HandoffRef
@@ -272,8 +273,9 @@ class HandoffResult(BaseModel):
     """export_handoff's answer. phase: needs_confirmation (nothing sent: `terms`, and the config the canary would
     send) | validating (the one canary is out: call again with the same config to collect it) | exported (`record`,
     written to `path`) | needs_account | refused (`reason`: mep_min_blocks — D6 — invalid, schema, not_rendered,
-    unbounded, expires, canary_failed, no_facility, template_unknown, env) | env_building (block environments: nothing
-    sent and nothing refused — the env is being built on the login node; call again)."""
+    unbounded, expires, canary_failed, no_facility, template_unknown, client_runtime — the template decides on the
+    submitting client's runtime, which a consumer sends from its own machine — env) | env_building (block
+    environments: nothing sent and nothing refused — the env is being built on the login node; call again)."""
 
     phase: Literal["needs_confirmation", "validating", "exported", "needs_account", "refused", "env_building"]
     reason: str | None = None
@@ -285,226 +287,157 @@ class HandoffResult(BaseModel):
     notice: str | None = None
 
 
-# ---- reading the facility's template ---------------------------------------------------------------------------------
+# ---- reading the facility's template's figures -----------------------------------------------------------------------
+#
+# The template is rendered as its endpoint renders it (`template_render.render`); these read the figures the terms
+# stand on from what it renders, where parsl and the endpoint read them.
 
-_COMMENT = re.compile(r"\{#.*?#\}", re.S)
-_UNSET = object()
-
-
-def _strip(text: str) -> str:
-    return _COMMENT.sub("", text or "")
+_UNSET = object()   # a figure built from what the facility's endpoint fills in itself (a handoff: the client's runtime)
 
 
-def renders(text: str, key: str) -> bool:
-    """Whether the template uses the config's `key` at all — inside a `{{ … }}` or a `{% … %}` (an `{% if mem_per_node
-    is defined %}`, `{{ 'true' if exclusive else 'false' }}`): a key it never reads would be dropped on the way, and the
-    record would not be the config that ran."""
-    pat = r"\{[{%][^}]*?(?<![\w.])" + re.escape(key) + r"(?![\w])"
-    return re.search(pat, _strip(text)) is not None
+# Where the endpoint and parsl read each figure the terms stand on: the user endpoint's own keys at the top level (an
+# indented `heartbeat_period` under `engine:` is the executor's), the engine's (parsl's HighThroughputExecutor), its
+# job_status_kwargs (parsl's JobStatusPoller); every other key is the provider's.
+_WHERE: dict[str, tuple[str, ...]] = {
+    "idle_heartbeats_soft": (), "heartbeat_period": (),
+    "max_workers_per_node": ("engine",), "drain_period": ("engine",), "available_accelerators": ("engine",),
+    "max_idletime": ("engine", "job_status_kwargs"),
+}
 
 
-def _literal(s: str) -> Any:
-    s = s.strip()
-    s = re.sub(r"\s*\|\s*tojson\s*$", "", s)
-    if len(s) >= 2 and s[0] == s[-1] and s[0] in "\"'":
-        return s[1:-1]
-    low = s.lower()
-    if low in ("true", "false"):
-        return low == "true"
-    if low in ("none", "null", "~"):
+def _knows(v: Any) -> bool:
+    """Whether a rendered value holds anything the facility's endpoint fills in itself, or (a handoff) the consumer's
+    runtime: a value printed as it is, which renders as `template_render.MARKER`."""
+    if isinstance(v, str):
+        return template_render.MARKER in v
+    if isinstance(v, dict):
+        return any(_knows(k) or _knows(x) for k, x in v.items())
+    return isinstance(v, list) and any(_knows(x) for x in v)
+
+
+def read(cfg: dict[str, Any], key: str, absent: Any) -> Any:
+    """`key`'s value in a rendered config (`template_render.render`), where the endpoint and parsl read it; `absent`
+    (their default) where it is not set; _UNSET where it, or a mapping or key on its way, is something only the
+    facility's endpoint knows (a whole `provider: {{ _GC.env.P }}`, or `{{ _GC.env.K }}: 50`, could set it there)."""
+    node: Any = cfg
+    for part in (*_WHERE.get(key, ("engine", "provider")), key):
+        if isinstance(node, str) and template_render.MARKER in node:
+            return _UNSET
+        if not isinstance(node, dict):
+            return absent
+        if any(isinstance(k, str) and template_render.MARKER in k for k in node):
+            return _UNSET
+        if part not in node:
+            return absent
+        node = node[part]
+    return _UNSET if _knows(node) else node
+
+
+# What a directive the list does not take sets over the config's own, in a refusal's words (template_directive).
+_MOVES = (("walltime", ("--time", "-t", "-l walltime")),
+          ("node count", ("--nodes", "-N", "-l select", "-l nodes", "-l nodect")),
+          ("cores or tasks", ("--ntasks", "--ntasks-per-node", "-n", "--cpus-per-task", "-c", "--mincpus",
+                              "-l ncpus")),
+          ("memory", ("--mem", "--mem-per-cpu", "--mem-per-gpu", "-l mem")),
+          ("GPUs", ("--gpus", "--gpus-per-node", "--gpus-per-task", "-G", "--gres", "-l ngpus")),
+          ("node sharing", ("--exclusive", "--oversubscribe", "-s", "--core-spec", "-S", "-l place")),
+          ("account or queue", ("--account", "-A", "--partition", "-p", "--qos", "-q")))
+# parsl's Slurm job script writes these BEFORE the template's scheduler_options (parsl/providers/slurm/template.py), so
+# sbatch takes the template's; the others parsl writes after them where the config sets one (`--account`,
+# `--partition`, `--exclusive`, `--mem`, `--cpus-per-task`: slurm.py), and qsub's order is not read here — the
+# template's "may take" over the config's
+_WRITTEN_BEFORE = frozenset({"--time", "-t", "--nodes", "-N", "--ntasks-per-node"})
+
+
+def template_directive(cfg: dict[str, Any], sent: dict[str, Any], scheduler: str) -> str | None:
+    """Why a facility template's own `scheduler_options` (as rendered) would move the block the terms count, as a
+    clause after "the facility's template …", or None. A line it ADDS whose directive the list a caller's own lines
+    must pass does not take (`_directive_problem`) — the scheduler takes it over the provider's own; a value the
+    endpoint fills in itself. Only the scheduler's own directive lines are read (`#SBATCH`, `#PBS`, in any case): a
+    comment or a shell line sizes nothing.
+
+    A line the config sent itself is skipped. Only three kinds are ever sent: a registry entry's curated lines (today
+    Delta's `#SBATCH --gpus-per-node=1`), a caller's lines (which passed the same list) and hpc-bridge's own
+    (`--gpus-per-node`, a slice's `--mem=<n>M`, `-l place=`, a campaign's `--deadline`). The terms count a whole node,
+    GPUs, cores, a node count and a walltime from such lines (resources.options_size) and a memory from the size it
+    was written from; none of them sets a task count or a memory per CPU or GPU, which nothing here counts
+    (tests/test_template_render_r3.py pins the lines sent today). The list is the caller's and kept as it is, so a
+    template line that moves no figure — `--constraint`, `--exclude`, `--time-min`, an `--account` or `--partition` of
+    its own — is refused too: conservative, never widened here."""
+    opts = read(cfg, "scheduler_options", None)
+    if opts is _UNSET:
+        return ("builds scheduler_options from a value its endpoint fills in itself (its environment, the user's "
+                "identity mapping or its own config)")
+    if not isinstance(opts, str):
         return None
-    try:
-        return int(s)
-    except ValueError:
-        pass
-    try:
-        f = float(s)
-        return int(f) if f.is_integer() else f
-    except ValueError:
+    mine = sent.get("scheduler_options")
+    own = {ln.strip() for ln in mine.split("\n")} if isinstance(mine, str) else set()
+    prefix = "#PBS" if scheduler == "pbs" else "#SBATCH"
+    for line in opts.split("\n"):
+        s = line.strip()
+        if s.upper().startswith(prefix) and s not in own and (d := _directive_problem(s, scheduler)) is not None:
+            what = next((w for w, names in _MOVES if d in names), None)   # as written: -N nodes, -n tasks
+            added = f"adds `{template_render.said(s)}` to scheduler_options"
+            if what is None:
+                return f"{added}, a directive outside the list a config may carry"
+            tool = "qsub" if scheduler == "pbs" else "sbatch"
+            verb = "takes" if tool == "sbatch" and d in _WRITTEN_BEFORE else "may take"
+            return f"{added}, and {tool} {verb} `{d}` over the config's own {what}"
+    return None
+
+
+def walltime_of(cfg: dict[str, Any], scheduler: str, absent: str) -> Any:
+    """The block walltime parsl's provider gets, as HH:MM:SS. YAML reads an unquoted `1:00:00` as the number 3600 (base
+    60), as the endpoint does: PBS takes a bare number as seconds; parsl's SlurmProvider cannot read one (its blocks
+    never start), so there it is unread (_UNSET)."""
+    v = read(cfg, "walltime", absent)
+    if isinstance(v, bool) or not isinstance(v, int):
+        return v
+    if scheduler != "pbs" or v <= 0:
         return _UNSET
+    return f"{v // 3600:02d}:{v % 3600 // 60:02d}:{v % 60:02d}"
 
 
-def _code(line: str) -> str:
-    """A template line without its YAML comment (`# …`, at the line's start or after a space; fix round 2 of batch
-    phase 3b: `# e.g. {max_blocks: 10}` had been read as a value)."""
-    if line.lstrip().startswith("#"):
-        return ""
-    return re.split(r"\s#", line, maxsplit=1)[0]
-
-
-def readings(text: str, yaml_key: str) -> list[tuple[str, Any, Any]]:
-    """Every value the template gives its YAML key `yaml_key`: ("lit", value, None) for a literal, ("var", <config
-    key>, <its default or _UNSET>) for `{{ key }}`, `{{ key | default(<one literal>) }}` or `{{ key | default() }}`
-    (Jinja's empty default renders nothing: YAML null, so None) (then `| int` / `| tojson` at most), ("expr", None,
-    None) for anything else — `default(1, true)` (Jinja's boolean default renders a falsy
-    value as the default), `d(…)`, an operator, a call — and for the key on a line of `{% … %}` statements (review
-    round 2: those had read the config's value and understated what Jinja renders)."""
-    out: list[tuple[str, Any, Any]] = []
-    key = re.escape(yaml_key)
-    for line in _strip(text).splitlines():
-        m = re.match(rf"^\s*{key}:[ \t]*(.*?)[ \t]*$", line)
-        if m is None:
-            if "{%" in line and re.search(rf"(?<![\w.]){key}\s*:", line):
-                out.append(("expr", None, None))
-            elif re.search(rf"[{{,]\s*{key}\s*:", _code(line)):
-                # an entry of an inline mapping — `job_status_kwargs: {max_idletime: 30, strategy_period: 5}` (fix
-                # round 1 of batch phase 3b: it had been read as absent): the value up to the entry's end, read as a
-                # line's would be; anything else in that place is not read
-                im = re.search(rf"[{{,]\s*{key}\s*:\s*(\{{\{{.*?\}}\}}|\"[^\"]*\"|'[^']*'|[^,{{}}\s]+)\s*[,}}]",
-                               _code(line))
-                if im is None:
-                    out.append(("expr", None, None))
-                    continue
-                v = im.group(1)
-                if v.startswith("{{"):
-                    vm = _VALUE.fullmatch(v)
-                    out.append(("expr", None, None) if vm is None else ("var", vm.group(1), _var_default(vm)))
-                else:
-                    out.append(("lit", _literal(v), None))
-            continue
-        v = m.group(1)
-        if "{{" in v or "{%" in v:
-            vm = _VALUE.fullmatch(v)
-            if vm is None:
-                out.append(("expr", None, None))
-                continue
-            out.append(("var", vm.group(1), _var_default(vm)))
-        else:
-            if v[:1] not in ('"', "'"):
-                v = v.split(" #", 1)[0]
-            out.append(("lit", _literal(v), None))
-    return out
-
-
-_STMT = re.compile(r"^\s*\{%-?\s*(if|elif|else|endif)\b\s*(.*?)\s*-?%\}\s*$")
-# `x | default(<one literal>)` and nothing more (review round 1: `(.*?)\)$` had swallowed `default(x, true)` — Jinja's
-# boolean default, which turns a falsy value into the default — and `default(a) or (…)` up to the line's last `)`)
-_LIT = r"""(?:"[^"\\]*"|'[^'\\]*'|-?\d+(?:\.\d+)?|[Tt]rue|[Ff]alse|[Nn]one|null)"""
-_COND_DEFAULT = re.compile(rf"^([A-Za-z_]\w*)\s*\|\s*default\(\s*({_LIT})\s*\)$")
-# a value line read exactly (`readings`): `{{ x }}`, `{{ x | default(<one literal>) }}` or `{{ x | default() }}` (ALCF's
-# Polaris template: `drain_period: {{ drain_period | default() }}`), then `| int` / `| float` / `| tojson` (hpc-bridge's
-# own template renders `max_idletime | default(…) | float` since batch phase 3a)
-_VALUE = re.compile(rf"\{{\{{-?\s*([A-Za-z_]\w*)\s*(\|\s*default\(\s*({_LIT}(?:\s*\|\s*tojson)?)?\s*\))?"
-                    rf"\s*(?:\|\s*(?:int|float|tojson)\s*)*-?\}}\}}")
-_COND_DEFINED = re.compile(r"^([A-Za-z_]\w*)\s+is\s+defined(?:\s+and\s+([A-Za-z_]\w*)(\s+is\s+not\s+none)?)?$")
-
-
-def _var_default(vm: re.Match[str]) -> Any:
-    """A `_VALUE` match's default: its literal; None for `default()` (Jinja renders an empty string: YAML null);
-    _UNSET with no default (a key the template requires)."""
-    if vm.group(3):
-        return _literal(vm.group(3))
-    return None if vm.group(2) else _UNSET
-
-
-def _cond(expr: str, wire: dict[str, Any], closed: bool) -> bool | None:
-    """An `{% if %}` condition's value for this config, or None where it cannot be told: only `x | default(<one
-    literal>)`, `x is defined`, `x is defined and x` and `x is defined and x is not none` are read — anything else
-    (another default argument, an operator after it, a call) is unknown, both branches stay, and the terms take the
-    most of their readings: never less than the template renders. A string is never judged by its
-    truth (the endpoint's manager JSON-quotes every string value, so '' arrives truthy). `closed`: the template is
-    hpc-bridge's own, rendered with the config alone, so a name the config does not carry is undefined."""
-    m = _COND_DEFAULT.match(expr)
-    if m:
-        lit = _literal(m.group(2))
-        v = wire.get(m.group(1), lit if closed else _UNSET)
-    elif (m := _COND_DEFINED.match(expr)) is not None and m.group(2) in (None, m.group(1)):
-        name = m.group(1)
-        if name not in wire:
-            return False if closed else None
-        if m.group(2) is None:
-            return True
-        if m.group(3):
-            return wire[name] is not None
-        v = wire[name]
-    else:
+def unsent_value(text: str, key: str, *, runtime: dict[str, Any] | None = None,
+                 endpoint_version: object = None) -> Any:
+    """What the template gives `key` for a config that sends nothing (`render(strict=False)`; `runtime`, the client's
+    where hpc-bridge submits, to an endpoint of `endpoint_version`), or None where that cannot be read — for a choice
+    (whether to send a value of hpc-bridge's own) or a refusal's words, never a figure."""
+    try:
+        v = read(template_render.render(text, {}, strict=False, runtime=runtime, endpoint_version=endpoint_version),
+                 key, None)
+    except template_render.TemplateUnread:
         return None
-    if v is _UNSET or isinstance(v, str):
-        return None
-    return bool(v)
+    return None if v is _UNSET else v
 
 
-def taken(text: str, wire: dict[str, Any], *, closed: bool = False) -> str:
-    """The template's lines this config can reach: a branch of an `{% if %}` whose condition `_cond` can tell is
-    dropped when it is not taken; every other branch is kept (a reading there still counts). The demo of 2026-11-03:
-    hpc-bridge's own template sets `init_blocks: 1` in its LOGIN branch, and the terms took it over the 0 the compute
-    config sends. Unbalanced statements: the whole text, as it is."""
-    lines = _walk(text, wire, closed)
-    return text if lines is None else "\n".join(line for line, _sure in lines)
-
-
-def _walk(text: str, wire: dict[str, Any], closed: bool) -> list[tuple[str, bool]] | None:
-    """`taken`'s lines, each with whether it surely renders for this config (every enclosing branch known taken), or
-    None when the statements are unbalanced."""
-    out: list[tuple[str, bool]] = []
-    stack: list[dict[str, Any]] = []
-    for line in _strip(text).splitlines():
-        m = _STMT.match(line)
-        if m is None:
-            if all(f["cur"] is not False for f in stack):
-                out.append((line, all(f["cur"] is True for f in stack)))
-            continue
-        kw, expr = m.group(1), m.group(2)
-        if kw == "if":
-            c = _cond(expr, wire, closed)
-            stack.append({"cur": c, "done": c is True, "maybe": c is None})
-            continue
-        if not stack:
-            return None
-        f = stack[-1]
-        if kw == "elif":
-            c = _cond(expr, wire, closed)
-            cur = False if f["done"] else (None if f["maybe"] and c is not False else c)
-            f.update(cur=cur, done=f["done"] or cur is True, maybe=f["maybe"] or cur is None)
-        elif kw == "else":
-            f["cur"] = False if f["done"] else (None if f["maybe"] else True)
-        else:
-            stack.pop()
-    return None if stack else out
-
-
-def endpoint_value(text: str, key: str, wire: dict[str, Any], absent: Any, *, closed: bool = False) -> Any:
-    """What the template gives one of the USER ENDPOINT's own keys (`idle_heartbeats_soft`, `heartbeat_period`) for
-    this config, read strictly (fix round 1 of D6's lift): only at the top level — indented, the key is another
-    object's (`heartbeat_period` under `engine:` is the executor's; the endpoint keeps its own) — and, where its line
-    sits in a branch hpc-bridge cannot judge, `absent` (the engine's default) counts as a reading too, since that branch
-    may not render. Readings that disagree, or one that cannot be read, give _UNSET; no reading at all gives
-    `absent`."""
-    walked = _walk(text, wire, closed)
-    lines = walked if walked is not None else [(line, False) for line in _strip(text).splitlines()]
-    name = re.escape(key)
-    vals: list[Any] = []
-    for line, sure in lines:
-        if re.match(rf"{name}\s*:", line) is None:
-            if "{%" in line and re.search(rf"(?<![\w.]){name}\s*:", line):
-                vals.append(_UNSET)   # the key on a line of statements: not read
-            continue
-        for kind, a, b in readings(line, key):
-            vals.append(a if kind == "lit" else wire.get(a, b) if kind == "var" else _UNSET)
-        if not sure:
-            vals.append(absent)
-    if not vals:
-        return absent
-    if any(v is _UNSET for v in vals) or len(set(map(repr, vals))) > 1:
-        return _UNSET
-    return vals[0]
-
-
-def uep_exit_of(text: str | None, wire: dict[str, Any], *, closed: bool = False) -> tuple[int, float, int] | None:
-    """Where the template FIXES its user endpoint's idle exit — a whole top-level `idle_heartbeats_soft` above 0, at a
-    known heartbeat (its own top-level `heartbeat_period`, else the engine's 30 s; never below the engine's 5 s floor)
-    — (soft, heartbeat s, the usual end in s after the last result: two heartbeats more, as S3c saw); else None. It is
-    the USUAL end of an idle user endpoint and its blocks, never a sure one (the idle count can restart)."""
-    if not isinstance(text, str):
-        return None
-    hb = endpoint_value(text, "idle_heartbeats_soft", wire, 0, closed=closed)
-    period = endpoint_value(text, "heartbeat_period", wire, HEARTBEAT_S, closed=closed)
+def uep_exit(cfg: dict[str, Any]) -> tuple[int, float, int] | None:
+    """Where a rendered config FIXES its user endpoint's idle exit — a whole top-level `idle_heartbeats_soft` above 0,
+    at a known heartbeat (its own top-level `heartbeat_period`, else the engine's 30 s; never below the engine's 5 s
+    floor) — (soft, heartbeat s, the usual end in s after the last result: two heartbeats more, as S3c saw); else
+    None. It is the USUAL end of an idle user endpoint and its blocks, never a sure one (the idle count can restart)."""
+    hb = read(cfg, "idle_heartbeats_soft", 0)
+    period = read(cfg, "heartbeat_period", HEARTBEAT_S)
     known = (isinstance(hb, int) and not isinstance(hb, bool) and hb > 0 and isinstance(period, int | float)
              and not isinstance(period, bool) and math.isfinite(period) and period > 0)
     if not known:
         return None
     beat = max(float(period), MIN_HEARTBEAT_S)
     return hb, beat, math.ceil((hb + 2) * beat)
+
+
+def uep_exit_of(text: str | None, wire: dict[str, Any], *, runtime: dict[str, Any] | None = None,
+                endpoint_version: object = None) -> tuple[int, float, int] | None:
+    """`uep_exit` of what the template renders for `wire`, a name it does not send rendering as nothing
+    (`render(strict=False)`; `runtime`, the client's where hpc-bridge submits, to an endpoint of `endpoint_version`):
+    for the notices' words, which read it with no config. None where it cannot be read."""
+    if not isinstance(text, str):
+        return None
+    try:
+        return uep_exit(template_render.render(text, wire, strict=False, runtime=runtime,
+                                               endpoint_version=endpoint_version))
+    except template_render.TemplateUnread:
+        return None
 
 
 def skipped_end(usual_s: float | None, *, their: bool = False, end: str | None = None) -> str:
@@ -518,32 +451,6 @@ def skipped_end(usual_s: float | None, *, their: bool = False, end: str | None =
         return (f" — or, if that is skipped (as after an external cancel), when {its} user endpoint exits, about "
                 f"{max(1, round(usual_s / 60))} min after the last result, and at the latest {end}")
     return f" — or, if that is skipped (as after an external cancel), at the latest {end}"
-
-
-def effective(text: str, yaml_key: str, wire: dict[str, Any], parsl_default: Any, *, pick: str = "max",
-              closed: bool = False) -> Any:
-    """What the template gives `yaml_key` for this config: the config's value where it renders it, else its default
-    or its literal; parsl's default where the template never sets it; _UNSET where it cannot be read (an expression,
-    a key required and not sent, readings that disagree under pick="one"). Only the branches the config can reach are
-    read (`taken`; `closed`: hpc-bridge's own template); readings left in a branch that cannot be told apart take the
-    most (pick="max")."""
-    vals = []
-    for kind, a, b in readings(taken(text, wire, closed=closed), yaml_key):
-        if kind == "lit":
-            vals.append(a)
-        elif kind == "var":
-            vals.append(wire.get(a, b))
-        else:
-            vals.append(_UNSET)
-    if not vals:
-        return parsl_default
-    if any(v is _UNSET for v in vals):
-        return _UNSET
-    if len(set(map(repr, vals))) == 1:
-        return vals[0]
-    if pick == "max" and all(isinstance(v, int | float) and not isinstance(v, bool) for v in vals):
-        return max(vals)
-    return _UNSET
 
 
 # ---- the config: validated, fitted, rendered -------------------------------------------------------------------------
@@ -784,6 +691,13 @@ def build(app: AppCtx, caller: dict[str, Any], md: dict[str, Any], access: str) 
         raise HandoffRefusal("template_unknown", "Refused, nothing was sent: the facility's published template could "
                              "not be read, and the terms need its values (blocks, walltime, idle release). Try again "
                              "later.")
+    renders = functools.partial(template_render.renders, text)
+    try:
+        template_render.names(text)
+    except template_render.TemplateUnread as e:
+        raise HandoffRefusal("template_unknown", f"Refused, nothing was sent: the facility's published template cannot "
+                             f"be read — {e} — and the terms need its values (blocks, walltime, idle "
+                             "release).") from None
     raw_schema = md.get("user_config_schema")
     schema: dict[str, Any] = raw_schema if isinstance(raw_schema, dict) else {}
     kmap = _kmap(app, access)
@@ -800,10 +714,10 @@ def build(app: AppCtx, caller: dict[str, Any], md: dict[str, Any], access: str) 
                                                f"accepts only {sorted(props)}); send the config without it.")
             wire.pop(k)
             continue
-        if not renders(text, k):
+        if not renders(k):
             if k in caller:
-                fixed = effective(text, k, {}, _UNSET)
-                said = f" (it fixes it at {fixed!r})" if fixed is not _UNSET else ""
+                fixed = unsent_value(text, k)
+                said = f" (it fixes it at {template_render.said(repr(fixed))})" if fixed is not None else ""
                 raise HandoffRefusal("not_rendered", f"Refused, nothing was sent: the facility's template does not use "
                                                      f"`{k}`{said}, so it would be dropped on the way and the record "
                                                      "would not be the config that ran. Send the config without it.")
@@ -812,9 +726,9 @@ def build(app: AppCtx, caller: dict[str, Any], md: dict[str, Any], access: str) 
         if k not in caller and (why := _check_value(k, v, sched)) is not None:
             raise _bad(k, why + " (the facility's default — send your own value for it)")
     for k in ("init_blocks", "min_blocks"):
-        if k not in caller and renders(text, k):
+        if k not in caller and renders(k):
             wire[k] = 0
-    if access == "ssh" and renders(text, "hpcb_block"):
+    if access == "ssh" and renders("hpcb_block"):
         wire["hpcb_block"] = secrets.randbelow(2 ** 48 - 1) + 1   # its own user endpoint, never the session's
     for k, v in wire.items():
         if isinstance(props.get(k), dict) and (why := _schema_problem(k, v, props[k])) is not None:
@@ -832,13 +746,12 @@ def build(app: AppCtx, caller: dict[str, Any], md: dict[str, Any], access: str) 
     held = isinstance(mb0, int | float) and mb0 >= 1
     # D6, lifted where proven (2026-11-30): a held block is allowed on a facility endpoint only where the template fixes
     # its user endpoint's idle exit (`uep_exit`), which then usually ends the pool (at the latest, each held block's
-    # walltime does: terms_of); a count the template computes is
-    # never allowed (the blocks it keeps could not be counted)
+    # walltime does: terms_of); a count that cannot be read is never allowed (the blocks it keeps could not be counted)
     proven = isinstance(mb0, int) and not isinstance(mb0, bool) and plan.facts["uep_exit"] is not None
     if access == "mep" and (mb0 is _UNSET or (held and not proven)):
         if mb0 is _UNSET:
-            why = ("the template computes min_blocks, which cannot be read as 0 (it may render 1 or more), so the "
-                   "blocks such a pool holds could not be counted")
+            why = ("the template builds min_blocks from what only its endpoint knows when it renders, so it cannot be "
+                   "read as 0 (it may render 1 or more) and the blocks such a pool holds could not be counted")
         elif plan.facts["uep_exit"] is None:
             why = (f"min_blocks {mb0}, and the template fixes no idle exit hpc-bridge can read for its user endpoints "
                    "(a whole idle_heartbeats_soft above 0 at the top level, at a known heartbeat), so how the "
@@ -851,9 +764,11 @@ def build(app: AppCtx, caller: dict[str, Any], md: dict[str, Any], access: str) 
             "that user endpoint's idle exit — how such a pool usually ends — and the count is known. Send "
             "min_blocks: 0 — blocks then start on demand and idle-release after max_idletime"
             + skipped_end(plan.facts["uep_exit"][2] if plan.facts["uep_exit"] else None, their=True) + "."))
-    if plan.facts["min_blocks"] is _UNSET:
-        raise HandoffRefusal("unbounded", "Refused, nothing was sent: the template's min_blocks cannot be read, so the "
-                                          "pool cannot be bounded. Send min_blocks: 0 if the template takes it.")
+    if mb0 is _UNSET or isinstance(mb0, bool) or not isinstance(mb0, int) or mb0 < 0:   # null (`min_blocks:`) too
+        said = ("cannot be read" if mb0 is _UNSET
+                else f"renders as {template_render.said(repr(mb0))}, not a whole number of blocks")
+        raise HandoffRefusal("unbounded", f"Refused, nothing was sent: the template's min_blocks {said}, so the pool "
+                                          "cannot be bounded. Send min_blocks: 0 if the template takes it.")
     ib, mb = plan.facts["init_blocks"], plan.facts["max_blocks"]
     if isinstance(ib, int) and isinstance(mb, int) and ib > mb:
         raise HandoffRefusal("invalid", (
@@ -868,43 +783,79 @@ def build(app: AppCtx, caller: dict[str, Any], md: dict[str, Any], access: str) 
     return plan
 
 
+def _unread(e: template_render.TemplateUnread) -> HandoffRefusal:
+    """The refusal for a template a handoff cannot read, its cause and the way on named."""
+    if e.name == template_render.RUNTIME:
+        return HandoffRefusal("client_runtime", (
+            f"Refused, nothing was sent or asked: the facility's template decides on `user_runtime` (line {e.line}) — "
+            "the Python, Globus Compute SDK and platform of the client that submits. A consumer submits from its own "
+            "runtime, which hpc-bridge cannot see, so the blocks, walltime and idle release this template gives it "
+            "cannot be told. A handoff is not possible on this facility while its template decides on the client's "
+            "runtime; run_shell and open_campaign submit with hpc-bridge's own runtime, so this does not stop them."))
+    way_on = "run_shell is not affected — the facility's endpoint renders its template itself for each block."
+    if e.missing is not None:
+        key = template_render.said(e.missing)
+        return HandoffRefusal("template_unknown", (
+            f"Refused, nothing was sent: the facility's template needs `{key}`, which this config does not send, so "
+            f"its endpoint would refuse the config too. Send `{key}` in user_endpoint_config and ask again; {way_on}"))
+    if e.name is not None:
+        return HandoffRefusal("template_unknown", (
+            f"Refused, nothing was sent or asked: the facility's template cannot be read for a handoff — {e} — so the "
+            "blocks, walltime and idle release it gives a config cannot be told. A handoff is not possible on this "
+            f"facility while its template does that; {way_on}"))
+    return HandoffRefusal("template_unknown", (
+        f"Refused, nothing was sent: hpc-bridge cannot read the facility's template for this config: {e}. The blocks, "
+        "walltime and idle release it gives the config, what the terms stand on, are not known, so a handoff is not "
+        f"possible on this facility. {way_on}"))
+
+
 def _facts(plan: Plan) -> None:
-    t, w = plan.template, plan.wire
-    wall_default = "00:20:00" if plan.scheduler == "pbs" else "00:10:00"   # parsl's PBSPro / Slurm providers'
+    """What the template renders for the plan's config (`template_render.render`, with no client runtime: the
+    consumer submits from its own): the figures the terms stand on. Raises HandoffRefusal: client_runtime where the
+    template decides on that runtime; template_unknown where hpc-bridge cannot read it for this config (a name it
+    needs and is not sent, which its endpoint would refuse too; a file it pulls in; one of hpc-bridge's bounds) or it
+    uses what its endpoint fills in itself other than to print it; unbounded where its scheduler_options would move
+    the block (`template_directive`)."""
+    try:
+        cfg = template_render.render(plan.template, plan.wire)
+    except template_render.TemplateUnread as e:
+        raise _unread(e) from None
+    if (directive := template_directive(cfg, plan.wire, plan.scheduler)) is not None:
+        raise HandoffRefusal("unbounded", (
+            f"Refused, nothing was sent: the facility's template {directive}, so the terms would not describe the "
+            "block that runs. A handoff is not possible on this facility while its template does that; run_shell is "
+            "not affected — the facility's endpoint renders its template itself for each block."))
     f = plan.facts
-    own = plan.access == "ssh"   # hpc-bridge's own template: a name the config does not carry is undefined in it
-
-    def eff(key: str, default: Any, pick: str = "max") -> Any:
-        return effective(t, key, w, default, pick=pick, closed=own)
-
-    f["min_blocks"] = eff("min_blocks", 0)
-    f["max_blocks"] = eff("max_blocks", 1)
-    f["init_blocks"] = eff("init_blocks", 1)
-    f["nodes_per_block"] = eff("nodes_per_block", 1)
-    f["walltime"] = eff("walltime", wall_default, pick="one")
-    idle = eff("max_idletime", None, pick="one")
+    f["min_blocks"] = read(cfg, "min_blocks", 0)
+    f["max_blocks"] = read(cfg, "max_blocks", 1)
+    f["init_blocks"] = read(cfg, "init_blocks", 1)
+    f["nodes_per_block"] = read(cfg, "nodes_per_block", 1)
+    # parsl's PBSPro / Slurm providers' default walltime
+    f["walltime"] = walltime_of(cfg, plan.scheduler, "00:20:00" if plan.scheduler == "pbs" else "00:10:00")
+    idle = read(cfg, "max_idletime", None)
     f["max_idletime_s"] = int(idle) if isinstance(idle, int | float) and not isinstance(idle, bool) and idle > 0 \
         else None
     # parsl's drain_period (none by default): a busy block drains that long after it starts, and parsl starts the next
     # for the work queued — so it bounds a block's life as the idle release does. _UNSET: it cannot be read.
-    drain = eff("drain_period", None, pick="one")
+    drain = read(cfg, "drain_period", None)
     f["drain_period_s"] = drain if drain is _UNSET else (
         int(drain) if isinstance(drain, int | float) and not isinstance(drain, bool) and drain > 0 else None)
-    f["max_workers_per_node"] = eff("max_workers_per_node", None, pick="one")
-    f["available_accelerators"] = w.get("available_accelerators")
-    # The user endpoint's own idle exit, read strictly (`endpoint_value`: top-level keys only; a branch that may not
-    # render counts the engine's default — soft 0, no exit; heartbeat 30 s — as a reading too). Where the template FIXES
-    # it — a whole idle_heartbeats_soft above 0, at a known heartbeat, never below the engine's floor — an idle user
-    # endpoint exits that many heartbeats after its last result, and its blocks end with it (globus-compute-endpoint's
-    # interchange `_main_loop`; spike S3c on Polaris). `uep_exit` = (soft, heartbeat, usual end in s), the usual end
-    # two heartbeats more — the count starts at the first heartbeat after the result, and the exit then cancels the
-    # blocks (S3c: 324–351 s for 10 × 30 s; 360 s) — or None: not proven. It is the USUAL end, never the bound: see
-    # terms_of. It is what D6's lift is gated on (2026-11-30).
-    f["uep_exit"] = uep_exit_of(t, w, closed=own)
+    f["max_workers_per_node"] = read(cfg, "max_workers_per_node", None)
+    # the accelerators parsl gets, which the template may set otherwise than the config sent (words only: workers)
+    acc = read(cfg, "available_accelerators", None)
+    f["available_accelerators"] = acc if (isinstance(acc, int) and not isinstance(acc, bool)) or (
+        isinstance(acc, list) and all(isinstance(x, str | int) and not isinstance(x, bool) for x in acc)) else None
+    # The user endpoint's own idle exit (top-level keys only). Where the template FIXES it — a whole
+    # idle_heartbeats_soft above 0, at a known heartbeat, never below the engine's floor — an idle user endpoint exits
+    # that many heartbeats after its last result, and its blocks end with it (globus-compute-endpoint's interchange
+    # `_main_loop`; spike S3c on Polaris). `uep_exit` = (soft, heartbeat, usual end in s), the usual end two heartbeats
+    # more — the count starts at the first heartbeat after the result, and the exit then cancels the blocks (S3c:
+    # 324–351 s for 10 × 30 s; 360 s) — or None: not proven. It is the USUAL end, never the bound: see terms_of. It is
+    # what D6's lift is gated on (2026-11-30).
+    f["uep_exit"] = uep_exit(cfg)
     f["uep_idle_exit_s"] = int(f["uep_exit"][0] * f["uep_exit"][1]) if f["uep_exit"] else None
-    for k in ("max_workers_per_node", "available_accelerators"):
-        if f[k] is _UNSET:
-            f[k] = None
+    if f["max_workers_per_node"] is _UNSET:
+        f["max_workers_per_node"] = None
 
 
 # ---- the terms -------------------------------------------------------------------------------------------------------
@@ -955,6 +906,10 @@ def terms_of(app: AppCtx, plan: Plan, hours: float) -> HandoffTerms:
         # the config goes out as it is — no wire mapping gives it D3's proposed slice: what it does not ask for is
         # parsl's default block (on a per-core partition the terms had costed a 2-core slice parsl never asked for)
         size = size_of(dict(sized), propose=False)
+        shape = resources.shape_of(getattr(app.facility, "partitions", None), sized.get("partition"))
+    elif plan.access == "mep" and callable(size_of):
+        # the consumer submits it, from its own client runtime: the template's size read with none (MEPFacility)
+        size = size_of(dict(sized), consumer=True)
         shape = resources.shape_of(getattr(app.facility, "partitions", None), sized.get("partition"))
     else:
         size, shape = block_size(app, sized)
@@ -1085,6 +1040,7 @@ class Pending:
     hours: float
     sent_at: float = 0.0
     task_id: str | None = None
+    unread: str | None = None   # read back from an earlier version's record whose template no longer renders: why
 
 
 NO_ID_S = 300.0   # a canary with no task id that long after its send was never registered (warmth's _NO_ID_BOUND_S)
@@ -1094,15 +1050,20 @@ def _pending_path(key: str) -> Path:
     return handoffs_dir() / f"pending-{key[:32]}.json"
 
 
+_UNREAD_FACT = "(unread)"   # a figure the template builds from what only its endpoint knows, as kept on disk
+
+
 def _persist(p: Pending) -> None:
     """The pending canary on disk: what a restarted server needs to collect it (its task id) and to build the record
-    from the config it validated (its wire config, terms and the template's access/scheduler)."""
+    from the config it validated (its wire config, terms, the figures the terms stood on, and the template's
+    access/scheduler) — never from the template read again, which may have changed or no longer render."""
     d = handoffs_dir()
+    facts = {k: _UNREAD_FACT if v is _UNSET else v for k, v in p.plan.facts.items()}
     try:
         d.mkdir(parents=True, exist_ok=True, mode=0o700)
         raw = {"key": p.key, "eid": p.eid, "task_id": p.task_id, "sent_at": p.sent_at, "approved": p.approved,
                "hours": p.hours, "wire": p.plan.wire, "access": p.plan.access, "scheduler": p.plan.scheduler,
-               "terms": p.terms.model_dump(mode="json"), "env": p.plan.env}
+               "terms": p.terms.model_dump(mode="json"), "env": p.plan.env, "facts": facts}
         write_private(_pending_path(p.key), json.dumps(raw))
     except OSError as exc:
         print(f"hpc-bridge: could not record the handoff canary on disk ({exc})", file=sys.stderr)
@@ -1115,20 +1076,32 @@ def _unpersist(key: str) -> None:
         pass
 
 
-def _from_disk(raw: dict[str, Any], md: dict[str, Any]) -> Pending | None:
+def _from_disk(raw: dict[str, Any], md: dict[str, Any], *, figures: bool = True) -> Pending | None:
     """A pending canary read back from disk (another life of this server): no future of its own — the service is asked
-    by its task id."""
+    by its task id. Its figures are the ones kept with it (the terms the user approved stood on them). An earlier
+    version's record has none: they are read from the template (`figures`; a listing needs none and renders nothing),
+    and where it no longer renders the canary is still listed (it is out, and can start a block), with why
+    (`unread`)."""
     try:
         text = md.get("user_config_template") or ""
         wire = dict(raw["wire"])
         plan = Plan(wire=wire, hb=wire, template=str(text), access=str(raw["access"]), scheduler=str(raw["scheduler"]),
                     env=raw.get("env") if isinstance(raw.get("env"), dict) else None)
-        _facts(plan)
+        unread = None
+        kept = raw.get("facts")
+        if isinstance(kept, dict):
+            plan.facts = {k: _UNSET if v == _UNREAD_FACT else tuple(v) if k == "uep_exit" and isinstance(v, list)
+                          else v for k, v in kept.items()}
+        elif figures:
+            try:
+                _facts(plan)
+            except HandoffRefusal as r:
+                unread = r.notice
         tid = raw.get("task_id")
         return Pending(key=str(raw["key"]), runner=None, future=None, plan=plan,
                        terms=HandoffTerms.model_validate(raw["terms"]), md=md, eid=str(raw["eid"]),
                        approved=float(raw["approved"]), hours=float(raw["hours"]),
-                       sent_at=float(raw.get("sent_at") or 0.0), task_id=str(tid) if tid else None)
+                       sent_at=float(raw.get("sent_at") or 0.0), task_id=str(tid) if tid else None, unread=unread)
     except (KeyError, TypeError, ValueError):
         return None
 
@@ -1290,7 +1263,7 @@ async def _export(app: AppCtx, given: Any, expires_hours: Any, confirm_spend: bo
     pend = app.handoffs.get(key)
     if pend is None:   # another life of this server sent it: collect it by its task id, never send another
         raw = next((r for r in _disk_pendings(eid) if r.get("key") == key), None)
-        if raw is not None and (pend := _from_disk(raw, md)) is not None:
+        if raw is not None and (pend := await asyncio.to_thread(_from_disk, raw, md)) is not None:
             if time.time() > pend.approved + pend.hours * 3600:
                 _unpersist(key)
                 pend = None
@@ -1298,13 +1271,17 @@ async def _export(app: AppCtx, given: Any, expires_hours: Any, confirm_spend: bo
                 app.handoffs[key] = pend
     if pend is not None:
         _same_env(pend, env)
+        if pend.unread is not None:   # an earlier version's record: listed, never collected into a record unread
+            raise HandoffRefusal("template_unknown", f"{pend.unread} The canary sent with this config earlier (task "
+                                 f"{pend.task_id}) is still out and listed — status and stop_endpoint name it — until "
+                                 f"its handoff expires ({pend.terms.expires_at}); nothing more is sent.")
         return await _collect(app, pend)
     env_rec, env_said = await _env_record(app, env, access)
-    plan = build(app, caller, md, access)
+    plan = await asyncio.to_thread(build, app, caller, md, access)   # the template renders in a child process
     plan.env = env_rec
     if getattr(app.facility, "account_required", False) and not plan.hb.get("account"):
         raise HandoffRefusal("needs_account", _NEEDS_ACCOUNT)
-    terms = terms_of(app, plan, hours)
+    terms = await asyncio.to_thread(terms_of, app, plan, hours)   # the block's size renders the template too
     if not confirm_spend:
         notice = _ask_notice(terms, plan)
         return HandoffResult(phase="needs_confirmation", terms=terms, user_endpoint_config=dict(plan.wire),
@@ -1488,6 +1465,10 @@ def _exported(app: AppCtx, pend: Pending, res: Any) -> HandoffResult:
     system = str(app.machine or getattr(app.facility, "name", None) or "unknown")
     created = time.time()
     rid = "hoff-" + secrets.token_hex(6)
+    try:
+        rendered = {k: template_render.renders(plan.template, k) for k in plan.wire}
+    except template_render.TemplateUnread:   # the template changed since the canary was sent: not said
+        rendered = {}
     rec = HandoffRecord(
         schema=SCHEMA, version=VERSION, handoff_id=rid, created_at=_iso(created),
         expires_at=terms.expires_at or _iso(created),
@@ -1499,7 +1480,7 @@ def _exported(app: AppCtx, pend: Pending, res: Any) -> HandoffResult:
                                  uep_id_seen=uep, uep_id_note=why),
         user_endpoint_config=dict(plan.wire),
         template=HandoffTemplate(sha256=facility_fingerprint(pend.md).get("template_sha256"),
-                                 renders={k: renders(plan.template, k) for k in plan.wire}),
+                                 renders=rendered),
         worker=HandoffWorker(python=py, dill=seen.worker_dill, parsl=seen.worker_parsl,
                              globus_compute_endpoint=seen.worker_gce, host=host),
         client_requirements=HandoffClient(python=mm, dill=seen.worker_dill, globus_compute_sdk=_sdk_version()),
@@ -1647,7 +1628,7 @@ def live(app: AppCtx, now: float | None = None) -> list[Live]:
             continue
         if now > float(raw["approved"]) + float(raw.get("hours") or 0) * 3600:
             continue
-        p2 = _from_disk(raw, app.handoff_meta.get(eid, {}))
+        p2 = _from_disk(raw, app.handoff_meta.get(eid, {}), figures=False)   # listed: no render on the loop
         if p2 is not None:
             out.append(Live(ref=HandoffRef(handoff_id="(validating)", state="validating",
                                            expires_at=p2.terms.expires_at, task_id=p2.task_id), pending=p2))

@@ -16,7 +16,7 @@ def _idle_window_text(app: AppCtx) -> str:
     idle = _idle_release_s(app)
     if idle is not None:
         return f"~{idle}s"
-    return "the facility's own idle window (its template sets none hpc-bridge can read)"
+    return "the facility's own idle window (hpc-bridge has not read one from its template for this config)"
 
 def _uep_exit_s(app: AppCtx) -> int | None:
     """When an idle compute user endpoint of the bound facility usually exits after its last result, in seconds — the
@@ -24,11 +24,12 @@ def _uep_exit_s(app: AppCtx) -> int | None:
     on an endpoint hpc-bridge stood up whose template gives each block request its own user endpoint (`fresh_ueps`),
     hpc-bridge's own (Profile.uep_idle_heartbeats × the engine's 30 s). None: nothing fixes it (an earlier plugin's
     endpoint, a template that sets none)."""
-    from .. import handoff
+    from .. import handoff, template_render
 
     fac = app.facility
-    if not _has_login_shape(app):
-        got = handoff.uep_exit_of(getattr(fac, "template_text", None), {})
+    if not _has_login_shape(app):   # the request MEPFacility._render_ahead makes at connect: kept
+        got = handoff.uep_exit_of(getattr(fac, "template_text", None), {}, runtime=template_render.client_runtime(),
+                                  endpoint_version=getattr(fac, "endpoint_version", None))
         return got[2] if got else None
     hb = int(getattr(app.profile, "uep_idle_heartbeats", 0) or 0)
     if getattr(fac, "fresh_ueps", False) is True and hb > 0:

@@ -1,0 +1,87 @@
+{
+ "$comment": "test fixture: Purdue Anvil's facility endpoint (gce 4.16), its published user_config_schema, read-only, 2026-12-05",
+ "type": "object",
+ "$schema": "https://json-schema.org/draft/2020-12/schema",
+ "properties": {
+  "qos": {
+   "type": "string",
+   "maxLength": 32
+  },
+  "account": {
+   "type": "string",
+   "maxLength": 32
+  },
+  "walltime": {
+   "type": "string",
+   "maxLength": 32
+  },
+  "exclusive": {
+   "type": "boolean"
+  },
+  "partition": {
+   "type": "string",
+   "$comment": "Could also add enumerated list (https://jsonforms.io/docs/multiple-choice/#single-select)",
+   "maxLength": 32
+  },
+  "venvs_dir": {
+   "type": "string",
+   "maxLength": 512
+  },
+  "constraint": {
+   "type": "string",
+   "maxLength": 256
+  },
+  "max_blocks": {
+   "type": "integer",
+   "maximum": 12,
+   "minimum": 1
+  },
+  "min_blocks": {
+   "type": "integer",
+   "maximum": 1,
+   "minimum": 0
+  },
+  "init_blocks": {
+   "type": "integer",
+   "maximum": 1,
+   "minimum": 0
+  },
+  "worker_init": {
+   "type": "string",
+   "maxLength": 10240
+  },
+  "mem_per_node": {
+   "type": "number",
+   "maximum": 8192,
+   "minimum": 0,
+   "$comment": "SlurmProvider expects this value to be in GBs"
+  },
+  "requirements": {
+   "type": "string",
+   "maxLength": 10240
+  },
+  "cores_per_node": {
+   "type": "integer",
+   "maximum": 256,
+   "minimum": 1
+  },
+  "endpoint_setup": {
+   "type": "string",
+   "maxLength": 512
+  },
+  "nodes_per_block": {
+   "type": "integer",
+   "maximum": 2,
+   "minimum": 1
+  },
+  "scheduler_options": {
+   "type": "string",
+   "maxLength": 1024
+  },
+  "resource_specification": {
+   "type": "string",
+   "maxLength": 256
+  }
+ },
+ "additionalProperties": false
+}

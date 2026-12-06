@@ -222,21 +222,33 @@ def test_3_with_no_drain_period_the_figure_is_not_lowered(tmp_path):
 def test_3_a_drain_period_the_template_hides_is_unbounded_under_a_minimum_charge(tmp_path):
     from hpc_bridge import handoff
 
-    with pytest.raises(handoff.HandoffRefusal) as e:
-        _handoff_terms(tmp_path, {**_WIRE, "drain_period": 60},
-                       drain_line="  drain_period: {{ drain_period | default(30, true) }}")
+    with pytest.raises(handoff.HandoffRefusal) as e:   # built from what only the facility's endpoint knows
+        _handoff_terms(tmp_path, {**_WIRE, "drain_period": 60}, drain_line="  drain_period: {{ _GC.env.DRAIN }}")
     assert e.value.reason == "unbounded" and "drain_period" in str(e.value), e.value
+
+
+def test_3_a_drain_period_the_template_computes_is_counted_as_it_renders(tmp_path):
+    """Jinja's boolean default renders the config's 60 (a falsy one would be 30): counted as rendered. (The regex
+    reader could not read `default(30, true)` and refused the terms as unbounded.)"""
+    from hpc_bridge import pool
+
+    t = _handoff_terms(tmp_path, {**_WIRE, "drain_period": 60},
+                       drain_line="  drain_period: {{ drain_period | default(30, true) }}")
+    want = pool.worst_case(max_blocks=1, rate=t.rate, walltime_s=12 * 3600, idle_s=7200, min_charge_h=2.0,
+                           horizon_s=24 * 3600, drain_s=60, scheduler="slurm", after=1)
+    assert "drain_period" in t.basis and t.worst_case >= want - 1e-6, (t.worst_case, want, t.basis)
 
 
 def test_3_polaris_renders_the_configs_drain_period_or_none():
     """ALCF's published Polaris template writes `drain_period: {{ drain_period | default() }}`: Jinja's empty default
     renders nothing (YAML null: no drain) — so the config's value, or none."""
-    from hpc_bridge import handoff
+    from hpc_bridge import handoff, template_render
 
     text = json.loads((Path(__file__).parent / "mep_fixtures" / "polaris-2026-11-30.json").read_text())[
         "user_config_template"]
-    assert handoff.effective(text, "drain_period", {"drain_period": 60}, None, pick="one") == 60
-    assert handoff.effective(text, "drain_period", {}, None, pick="one") is None
+    wire = {"queue": "debug", "account": "a"}
+    assert handoff.read(template_render.render(text, {**wire, "drain_period": 60}), "drain_period", None) == 60
+    assert handoff.read(template_render.render(text, wire), "drain_period", None) is None
 
 
 # ---- #4: on PBS, drain cancels only what has not started ------------------------------------------------------------

@@ -168,6 +168,10 @@ class Size:
     # agree — and these say from what (the cores asked) and at what share (MB per core). None: not raised.
     cores_asked: int | None = None
     share_mb: int | None = None
+    # the walltime the facility's own scheduler_options set (`#SBATCH --time`, `#PBS -l walltime`; `options_size`),
+    # in seconds: parsl's job script writes the config's own before them, so the terms count the longer of the two; 0,
+    # one is set that cannot be read (`UNLIMITED`), so the most the block can bill is not known
+    walltime_s: int | None = None
 
     def key(self) -> tuple[Any, ...]:
         """What the block holds, comparable: the same key is the same block whatever the config says."""
@@ -301,14 +305,16 @@ def _cover(size: Size, shape: PartitionShape | None) -> Size:
 def memory_cores_words(size: Size, shape: PartitionShape | None, word: str = "partition", *,
                        billed: bool = True) -> str:
     """The raise, in hpc-bridge's words: "15.5 GB needs 9 cores' memory share on partition 'shared' (1896 MB each): 9
-    cores are billed, and the block asks for 9, not 8" (`billed` False: where the terms cost the block otherwise — as
-    the whole node its partition may give — only what it asks for). Empty when nothing was raised."""
+    cores are billed for that much memory, not the 8 asked" (`billed` False: "… are held …", where the terms cost the
+    block otherwise — as the whole node its partition may give). Whether hpc-bridge's wire sends the raised count or
+    the scheduler raises it (a memory the facility's template fixes), those are the cores billed. Empty when nothing
+    was raised."""
     if size.cores_asked is None or not size.share_mb or size.memory_gb is None:
         return ""
     where = f"{word} {shape.name!r}" if shape is not None else f"this {word}"
-    bill = f"{size.cores} cores are billed, and " if billed else ""
+    held = "are billed" if billed else "are held"
     return (f"{size.memory_gb:g} GB needs {size.cores} cores' memory share on {where} ({size.share_mb} MB each): "
-            f"{bill}the block asks for {size.cores}, not {size.cores_asked}")
+            f"{size.cores} cores {held} for that much memory, not the {size.cores_asked} asked")
 
 
 @dataclass(frozen=True)
@@ -319,6 +325,12 @@ class OptionsSize:
     gpus: int | None = None
     cores: int | None = None
     line: str | None = None   # the first such directive, as written
+    mem_gb: float | None = None      # `--mem=<n>[KMGT]`, per node (a bare number is MB, as Slurm reads it)
+    nodes: int | None = None         # `--nodes` / `-N` (the largest of a range or list); PBS `-l select` / `-l nodes`
+    walltime_s: int | None = None    # `--time` / `-t` / `-l walltime`; 0, one that cannot be read (`UNLIMITED`)
+    # the first line that sets a size read nowhere here — a memory per CPU or GPU, a CPU or task count, a PBS chunk of
+    # its own: the block is the whole node it may be, never a slice
+    unsized: str | None = None
 
 
 # Anchored at a directive's start (review round 2): `--exclude=gpu007` is no `--exclusive`, `--mincpus=16` and
@@ -330,6 +342,18 @@ _OPT_CORES = re.compile(r"(?:^|\s)(?:--cpus-per-task[= ]|-c\s*)(\d+)|(?:(?<![A-Z
 # specialisation — Slurm: "explicitly setting a job's specialized core value implicitly sets its --exclusive option"
 _OPT_WHOLE = re.compile(r"(?:^|\s)(?:--exclusive|--core-spec|--thread-spec|-S\s*\d)|(?:^|\s)--mem(?:=|\s+)0(?:\s|$)"
                         r"|place=[a-z:]*excl")
+# what an `#SBATCH` line sets that parsl's own lines do not override (review round 4): a memory where the config sends
+# none (parsl writes `--mem` only for mem_per_node), a node count and a walltime (parsl writes its own BEFORE the
+# template's lines); and the sizes nothing here reads
+_OPT_MEM = re.compile(r"(?:^|\s)--mem(?:=|\s+)(\d+(?:\.\d+)?)([KMGT]?)B?(?=\s|$)", re.I)
+_MEM_GB = {"K": 1 / 1024 ** 2, "M": 1 / 1024, "": 1 / 1024, "G": 1.0, "T": 1024.0}   # a bare number is MB (Slurm)
+_OPT_NODES = re.compile(r"(?:^|\s)(?:--nodes[= ]|-N\s*)(\d[\d,-]*)")   # a count, a range or a list: the largest
+_OPT_TIME = re.compile(r"(?:^|\s)(?:--time[= ]|-t\s*)(\S+)")
+_OPT_UNSIZED = re.compile(r"(?:^|\s)(?:--mem-per-cpu|--mem-per-gpu|--cpus-per-gpu|--ntasks-per-node|--ntasks|--mincpus)"
+                          r"(?:[= ]|$)|(?:^|\s)-n\s*\d")
+# a `#PBS -l` resource list (`-l walltime=…`, `-lwalltime=…`, `-l select=1,walltime=…`): its walltime, and its own
+# chunks (`select=N:…`, `nodes=N`) — parsl's script writes its `-l select` before the template's lines
+_PBS_L = re.compile(r"(?:^|\s)-l\s*(\S+)")
 
 
 def _gres_count(spec: str) -> int | None:
@@ -347,13 +371,45 @@ def _gres_count(spec: str) -> int | None:
 def options_size(options: str | None, select: str | None = None) -> OptionsSize:
     """The size directives a facility's own scheduler_options carry — Delta's `#SBATCH --gpus-per-node=1`, an older
     configuration's `--gres=gpu:1` or `--exclusive`, a `--core-spec` (whole nodes), a PBS `-l place=excl` /
-    `-l ngpus=4` — and a PBS chunk's select_options (`ngpus=4`), so the terms name what the block really asks for."""
+    `-l ngpus=4` — and a PBS chunk's select_options (`ngpus=4`), so the terms name what the block really asks for.
+    Also what such a line sets that the config's own value does not override (parsl/providers/slurm: the template's
+    lines come after parsl's `--nodes`, `--time` and `--ntasks-per-node`, before its `--mem`; PBSPro's after its
+    `-l select` and `-l walltime`): a memory, a node count (the most of them), a walltime (the longest; 0 where one
+    cannot be read), a size read nowhere here (`unsized`). A space or a tab may follow the directive."""
+    from .config import _parse_hhmmss
+
     whole, gpus, cores, first = False, None, None, None
+    mem_gb: float | None = None
+    nodes: int | None = None
+    walltime: int | None = None
+    unsized: str | None = None
     for raw in (options or "").splitlines():
         line = raw.strip()
         if not line.startswith("#"):
             continue
-        body = line.split(None, 1)[1] if " " in line else ""
+        parts = line.split(None, 1)   # a space or a tab after the directive
+        body = parts[1] if len(parts) > 1 else ""
+        times: list[str] = []
+        if line[:7].upper() == "#SBATCH":
+            if (m := _OPT_MEM.search(body)) and float(m.group(1)) > 0:
+                mem_gb = float(m.group(1)) * _MEM_GB[m.group(2).upper()]
+            if m := _OPT_NODES.search(body):
+                nodes = max(nodes or 0, *(int(n) for n in re.findall(r"\d+", m.group(1))))
+            times = _OPT_TIME.findall(body)
+            if unsized is None and _OPT_UNSIZED.search(body):
+                unsized = line
+        elif line[:4].upper() == "#PBS":
+            for spec in _PBS_L.findall(body):
+                for name, _eq, value in (p.partition("=") for p in spec.split(",")):
+                    if name == "walltime":
+                        times.append(value)
+                    elif name in ("select", "nodes", "nodect"):   # each chunk a node (never fewer: place=pack
+                        # could put them on one); the chunk's own size is not read: the whole node it may be
+                        count = sum(_lead_int(c) or 1 for c in value.split("+"))
+                        nodes, unsized = max(nodes or 0, count), unsized or line
+        for t in times:   # never the shorter: one that cannot be read leaves the walltime not known (0)
+            s = _parse_hhmmss(t)
+            walltime = 0 if s == 0 or walltime == 0 else max(walltime or 0, s)
         hit = False
         if _OPT_WHOLE.search(body):
             whole, hit = True, True
@@ -372,7 +428,8 @@ def options_size(options: str | None, select: str | None = None) -> OptionsSize:
         name, _eq, value = pair.partition("=")
         if name.strip() == "ngpus" and value.strip().isdigit():
             gpus = int(value)
-    return OptionsSize(whole=whole, gpus=gpus, cores=cores, line=first)
+    return OptionsSize(whole=whole, gpus=gpus, cores=cores, line=first, mem_gb=mem_gb, nodes=nodes,
+                       walltime_s=walltime, unsized=unsized)
 
 
 def default_slice_cores(shape: PartitionShape | None, nodes: int = 1) -> int:
@@ -435,7 +492,21 @@ def effective(uec: Mapping[str, Any], shape: PartitionShape | None, *, channel: 
     - otherwise Slurm's block is parsl's default WHOLE node (no `exclusive` is sent: `--exclusive`), PBS's its
       profile's ncpus on the queue's default placement (None), a facility endpoint's its template's own default (None,
       parsl's being the whole node);
-    - anything else (local dev): nodes only."""
+    - anything else (local dev): nodes only.
+    A node count or a walltime the facility's own scheduler_options set (`options_size`) stands over the config's
+    (parsl writes its own lines before them): the most nodes are counted, and the walltime is carried
+    (`Size.walltime_s`) for the terms to count the longer."""
+    size = _sized(uec, shape, channel=channel, takes=takes, profile_cpus=profile_cpus, scheduler=scheduler,
+                  propose=propose)
+    opts = options_size(uec.get("scheduler_options"))
+    if channel == "other" or ((opts.nodes or 0) <= size.nodes and opts.walltime_s is None):
+        return size
+    return dataclasses.replace(size, nodes=max(size.nodes, opts.nodes or 0), walltime_s=opts.walltime_s)
+
+
+def _sized(uec: Mapping[str, Any], shape: PartitionShape | None, *, channel: Channel, takes: bool | None,
+           profile_cpus: int | None, scheduler: str | None, propose: bool) -> Size:
+    """`effective`'s size of one node's worth, and its node count as the config sends it."""
     nodes = _int(uec.get(NODES)) or 1
     cores, mem = _int(uec.get(CORES)), _mem(uec.get(MEM))
     whole = uec.get(WHOLE)

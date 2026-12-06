@@ -18,7 +18,7 @@ import pytest
 from hpc_bridge import binding, connect, preauth, server
 from hpc_bridge.cost import _block_nodes, _session_spend, estimate_spend
 from hpc_bridge.facility import remote
-from hpc_bridge.facility.mep import MEPFacility, _template_idle_s
+from hpc_bridge.facility.mep import MEPFacility, template_idle_s
 from hpc_bridge.facility.remote import (
     NeedsPreauth,
     RemoteEndpointCLI,
@@ -266,26 +266,31 @@ def test_the_refusal_is_not_misread_as_an_ssh_denial():
 
 # --- #6a: the idle window is the facility's, or said to be unknown ---------------------------------------------------
 
-@pytest.mark.parametrize(("template", "want"), [
-    ("engine:\n  max_idletime: 600.0\n", 600),                          # the lab MEP
-    ("      max_idletime: {{ max_idletime | default(240) }}\n", 240),   # ALCF Polaris
-    ("max_idletime: 300  # seconds\n", 300),
-    ("max_idletime: {{ max_idletime }}\n", None),
-    ("idle_heartbeats_soft: 10\n", None),                               # Delta, Anvil: no window set
-    (None, None),
+_KW = "engine:\n  job_status_kwargs:\n    max_idletime: "
+
+
+@pytest.mark.parametrize(("template", "wire", "want"), [
+    (_KW + "600.0\n", {}, 600),                                                   # the lab MEP
+    (_KW + "{{ max_idletime | default(240) }}\n", {}, 240),                       # ALCF Polaris
+    (_KW + "{{ max_idletime | default(240) }}\n", {"max_idletime": 90}, 90),      # what the config sent renders
+    (_KW + "300  # seconds\n", {}, 300),
+    (_KW + "{{ max_idletime }}\n", {}, None),                                     # does not render without it
+    ("engine:\n  max_idletime: 600.0\n", {}, None),                               # not where parsl reads it
+    ("idle_heartbeats_soft: 10\n", {}, None),                                     # Delta, Anvil: no window set
+    (None, {}, None),
 ])
-def test_template_idle_window(template, want):
-    assert _template_idle_s(template) == want
+def test_template_idle_window(template, wire, want):
+    assert template_idle_s(template, wire) == want
 
 
 async def test_mep_reads_its_idle_window_from_the_published_template():
     class _Client:
         def get_endpoint_metadata(self, eid):
-            return {"user_config_template": "engine:\n  max_idletime: 240.0\n", "endpoint_version": "4.16.0"}
+            return {"user_config_template": _KW + "240.0\n", "endpoint_version": "4.16.0"}
 
     fac = MEPFacility(endpoint_id="mep-eid", name="m", user_opts={}, client_factory=_Client)
     await fac.load_template()
-    assert fac.max_idletime_s == 240
+    assert fac.idle_release_s({}) == 240
 
 
 def test_an_unknown_facility_window_is_never_quoted_as_600():

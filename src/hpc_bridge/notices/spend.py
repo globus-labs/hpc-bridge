@@ -119,6 +119,10 @@ def _size_sentence(app: AppCtx, t: BlockTerms) -> str:
         out += ("Whether that node is shared is the facility template's own default (parsl's is the whole node), so "
                 + ("the most it can bill is counted as a whole node. " if t.max_charge is not None else
                    "it may hold — and bill — the whole node. "))
+    elif t.whole_node is None and t.size_why and t.size_why.startswith("read from the facility's template once"):
+        out += ("Until an account is set, " + ("the most it can bill is counted as a whole node. "
+                                               if t.max_charge is not None else
+                                               "it may hold — and bill — the whole node. "))
     return out + _memory_cores_sentence(app, t) + resources.multinode_note(t.nodes, t.compute_only)
 
 

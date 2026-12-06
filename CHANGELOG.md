@@ -110,6 +110,141 @@ installed plugin only when that version changes); git tags mark releases.
   user says are not theirs to count, sent with their yes (`confirm_spend=True`) and kept on the envelope, as
   `submit_job`'s. A malformed list, or one sent with `campaign_id` (a resume counts nothing new), is refused by name.
   The tool docstrings and the answers' reason lists name `envelope_unit`.
+- **A facility's template is rendered, not read with regexes** (the 2026-12 code review; vault `Modules/handoff.md`
+  step 2, `pool.md`). `export_handoff` and a facility campaign render the template with jinja2 as its endpoint does
+  (a sandbox, StrictUndefined, strings JSON-quoted, the `shell_escape` filter, then `yaml.safe_load`) and read each
+  figure where parsl reads it. That replaces about 250 lines of regex. Every branch now resolves as the endpoint
+  resolves it for this config (the regex kept both branches it could not judge and took the larger). A value the
+  template computes from the config is read and counted (a computed `min_blocks` or idle exit had been unread, and
+  a computed pool bound `unbounded`). A template that does not render for the config is refused `template_unknown`
+  (a campaign: `unbounded`), naming Jinja's own error. A template that does not parse, or includes another file, is
+  refused `template_unknown` (a campaign: `mep`). A facility campaign counts the `drain_period` its template
+  renders (it had counted the one it sent). `tests/test_template_render.py` pins every figure that moved.
+  Review round 1 (`tests/test_template_render_r1.py`, each red before):
+  - **What only the endpoint knows is checked in the render** (`template_render._marked`, in the child; `names`
+    only collects names). `parent_config`, `mapped_identity` and `_GC` (and `user_runtime` in a handoff, round 2)
+    may only be printed as they are (`{{ _GC.env.HOME }}`, `{{ user_runtime.python_version }}`). Any other use is
+    refused (`template_unknown`; a campaign: `unbounded`), naming the name and its line: a test (`is defined`), a
+    filter (`| lower`, `| string`), a comparison, a `{% set %}`, a macro or a filter block. A filter that turns one
+    into text had let the template decide on it and read a figure from one branch.
+  - A figure under a mapping or key built from one of those names is unread (a provider map built from one had been
+    read as rendered).
+  - **The render is bounded and runs off the event loop.** It runs in a child Python (`python -I`), stopped after
+    10 s or 256 MB, and its output is capped at 1 MB. Each is refused, naming the bound. The result is kept per
+    template and config. `export_handoff` and `open_campaign` render in a worker thread. A template that never
+    finished had hung the server.
+  - A `min_blocks:` left empty, `~` or `null` is refused `unbounded` (it had crashed the terms).
+  - A template `scheduler_options` that sets the walltime or node count is refused `unbounded`, naming the line
+    (round 2 widened this to the caller's own allow-list). The scheduler takes it over the provider's own, so the
+    terms would have counted the wrong block.
+  - The accelerators the terms state are the ones the template renders (they had been the ones sent).
+  - A facility endpoint's idle window (the session meter's, and every "idle-releases after …") is what its template
+    renders for the config sent, under `engine.job_status_kwargs` where parsl reads it. It had been the first
+    `max_idletime:` line in the text, whatever the queue. Which size keys a facility takes is read from the names its
+    template looks up (it had been a regex).
+  - A canary still out when the server restarts is collected with the figures it was approved with, now kept in its
+    pending file. A legacy pending file whose template no longer renders stays listed, and is refused, naming why
+    (it had been dropped from the list while still billing).
+  - A refusal quoting facility text caps it at 200 characters. A render error no longer says "its endpoint renders
+    it the same way" where it is hpc-bridge's own bound.
+
+  Review round 2 (`tests/test_template_render_r2.py`, 64 of 71 red before; the 7 green are pins and guards):
+  - **Where hpc-bridge submits, the template is rendered with hpc-bridge's own client runtime** as `user_runtime`
+    (also `_GC.user_runtime`): exactly what its Globus Compute SDK sends with each batch
+    (`template_render.client_runtime`, computed once per process, part of the render's cache key, its host name and
+    Python build never quoted or stored). A session's block (its idle window, its size, the user endpoint's idle
+    exit) and a facility campaign use it. So globus-compute-endpoint's default template and the live Delta and Anvil
+    templates (read 2026-12-05, now test fixtures in `tests/mep_fixtures/live-2026-12-05/`) render as their
+    endpoint renders them: an Anvil campaign is offered, a Delta or stock-template one is refused `not_rendered`
+    for the single block it fixes (both had been `unbounded`, naming `_GC` or `user_runtime`).
+  - **A handoff on a template that decides on `user_runtime` is refused `client_runtime`** (new reason), naming
+    the line: the consumer submits from its own runtime, so the blocks, walltime and idle release cannot be told;
+    nothing was sent or asked; run_shell and open_campaign are not stopped. It had been `template_unknown`, "does
+    not render for this config … only the facility's endpoint knows".
+  - A `{% block %}` called again as `self.name()` no longer carries a name past the check (BLOCKER: a block's
+    output had been marked as printed, then used as a value).
+  - **A facility block's size is read from the rendered `exclusive`, cores and memory** (BLOCKER: it had been
+    whether the template looks up `exclusive` at all, so a template that fixed `exclusive: true` was costed as the
+    slice). Where the template does not render for the config, or renders one as unread, the whole node is costed:
+    a template that needs the account renders nothing before one is chosen, so the connect terms cost the whole node
+    until then. A template whose own default is `exclusive: true` now says "1 whole node" (it had said "the facility
+    template's own default — parsl's is the whole node"); the cost is the same.
+  - **A template's `scheduler_options` is checked on its rendered value against the list a caller's own lines
+    pass** (`handoff.template_directive`, replacing `size_directive`'s regexes, which missed `--time=`, `-t1:00:00`,
+    `--ntasks`, memory, GPUs, exclusive and placement). Lines the config sent itself are skipped: the terms size the
+    block from them. The four facility templates read 2026-12-05 pass with their defaults.
+  - **An assumption, stated:** a value printed as it is from `_GC.env`, `parent_config` or `mapped_identity` is
+    assumed to be a one-line plain scalar at the facility; one carrying YAML structure there is not seen.
+  - The render's child sets `RLIMIT_CPU` (11 s) on POSIX, so it ends should the server die first. Memory is read
+    for the child and its children (a Windows venv launcher), about every 0.02 s. A render a bound stopped is kept
+    as refused for 60 s, then retried; one whose process could not start or died is never kept.
+  - The refusal for `_GC.env` / `parent_config` / `mapped_identity` names what the endpoint fills in and says
+    run_shell is not affected. A literal Python cannot read (an integer over 4,300 digits) is refused as unread (it
+    had crashed). Facility values quoted in the `min_blocks` and fixed-value refusals are capped. The idle-window
+    words no longer claim the template sets none where hpc-bridge simply has not read one.
+  - No template render on the event loop: listing pending handoffs renders nothing; the connect terms, a handoff's
+    terms and a block's first idle and size reads render in a worker thread. A handoff's block size is read with no
+    client runtime (its consumer submits from its own).
+
+  Review round 3 (`tests/test_template_render_r3.py`, 29 of 31 red before; the 2 green are pins):
+  - **`_GC.user_runtime` is always the client's runtime** (BLOCKER): it reads a context key with a dot
+    (`"_GC.user_runtime"`), which no template can write or bind. Round 2 had rewritten it to the bare name, so a
+    template's own `{% set user_runtime %}`, `for`, `with` or macro parameter stood in for it (hpc-bridge read 1
+    where the endpoint reads 100). A template that binds the bare name reads its own binding, as on the endpoint.
+  - **The bare `user_runtime` is what the facility endpoint's version passes**: from globus-compute-endpoint 4.14
+    (round 4: it had said 4.15) a copy of its `DeprecatedTemplateVar` (no mapping, no length; a missing attribute
+    raises), before 4.14 the mapping itself and no `_GC`. Where the version is not known, the bare name may only be printed. `render` and
+    its callers take `endpoint_version` (the facility's metadata). `user_runtime is mapping` had read 1 where Anvil
+    4.16 and Delta 4.19 render 100.
+  - **A facility block's size counts the template's own rendered `scheduler_options` and `select_options`**: a
+    `#SBATCH --exclusive` or `--mem=0` there is a whole node, a `--gpus-per-node=4` four GPUs (a 4-core slice with no
+    GPUs had been costed); one built from what the endpoint fills in itself costs the whole node. Before an account
+    is set, a template that needs one says so: the size is "read from the facility's template once an account is set:
+    it renders nothing without one" (it had said "the facility template's own default"); still the whole node.
+  - The directive refusal says what the scheduler takes the line over (an account line: "the config's own account or
+    queue", not "walltime, node count…") and the way on (no handoff here; run_shell is not affected); a value the
+    endpoint fills in reads "builds scheduler_options from a value its endpoint fills in itself". Over-refusals of
+    lines that move no figure (`--constraint`, `--exclude`, `--time-min`, `--account`, `--partition`) are documented
+    as conservative; the list is not widened. The lines the check skips as sent are pinned: a registry entry's and
+    hpc-bridge's own, each counted by the terms or moving no figure.
+  - A template a handoff cannot read is refused with its cause and the way on ("send the key it names, or no
+    handoff here; run_shell is not affected"); an include says the facility does not publish the file; Python's
+    `sys.set_int_max_str_digits()` hint is no longer quoted.
+  - This machine's host name, Python build, compiler and platform are scrubbed in the render's child before any text
+    is cut (a cut build string had survived), and a YAML error quotes its line and problem, never PyYAML's snippet.
+
+  Review round 4 (`tests/test_template_render_r4.py`, 46 of 58 red before; the 12 green are pins):
+  - **A template naming `_GC` itself is refused, a macro too** (BLOCKER): jinja keeps a macro's name (and a namespace
+    assignment's) as a string, which the check never scanned, so `{% macro _GC() %}` left `_GC.user_runtime` reading
+    the client's runtime where the endpoint reads the macro (hpc-bridge read 1, the endpoint 100).
+  - **The versions:** `_GC` and the wrapped bare names from globus-compute-endpoint 4.14 (its CHANGELOG), not 4.15;
+    `_GC.env` only from 4.16. A template that uses `_GC.env` on an older endpoint (or `_GC` before 4.14) is refused
+    naming both versions, where a printed one had rendered a marker; the endpoint fails that render. The bare
+    `user_runtime`'s copy has the endpoint's `warn` (a no-op).
+  - **A REPL block's terms never understate what the template's own `scheduler_options` set**: parsl writes its own
+    `--nodes`, `--time` and `--ntasks-per-node` before them and its `--mem` only for mem_per_node, so a template's
+    `#SBATCH --mem=200G` on Anvil's `shared` bills 109 cores (the terms said 4; 54 with a Mem weight, not 5.95), a
+    `--nodes=4` four nodes, a `--time=48:00:00` 48 h (`UNLIMITED`: the charge not known); a `--mem-per-cpu`,
+    `--mem-per-gpu` or `--ntasks-per-node` line costs the whole node.
+  - Words: a memory raise reads "109 cores are billed for that much memory, not the 4 asked" (it had said "the block
+    asks for 109", where the wire sends 4); "account_first" only where the account is the name the render needs;
+    "Until an account is set, …" no longer repeats the size's words; a template line parsl writes after its own
+    "may take" over the config's (`--account`, `--mem`, …; "takes" stays for `--time`, `--nodes`,
+    `--ntasks-per-node`); a key the template needs reads "the facility's template needs `qos`, which this config does
+    not send … Send `qos` in user_endpoint_config and ask again" (it had read "'qos' is undefined — its endpoint
+    would refuse this config the same way — so …").
+
+  Review round 5 (`tests/test_template_render_r5.py`, 16 of 20 red before; the 4 green are pins):
+  - **More template lines counted, never below the bill**: a tab after `#SBATCH` / `#PBS` (the line had read as
+    empty: `\t--nodes=4` charged 4, not 16); a PBS `-l select=N` / `-l nodes=N` (N nodes, each the whole node its own
+    chunk may be); `-lwalltime=48:00:00` with no space (192, not 4); a node-count list (`--nodes=1,5,9,13`: 13);
+    `--mincpus`, `--ntasks`, `-n` and `--cpus-per-gpu` cost the whole node (a 4-core slice had been charged 4).
+  - A name an older endpoint does not pass reads "…the facility's endpoint runs 4.13, so what this template renders
+    there cannot be read here" (it had said the endpoint refuses the config: not so for `_GC is defined`).
+  - **Known limitation:** the spend meter (`cost._block_nodes`, the release estimates) still counts the config's nodes
+    and walltime, not a template line's; it needs the block's size stored at provision.
+- **`jinja2` is a core dependency** (`>=3.1.6,<3.2`, the range globus-compute-endpoint 4.18 renders with; it was a
+  dev extra).
 - **One row's engine in its own module** (internal; the 2026-12 code review's S9; vault `Modules/row_engine.md`). The
   template and its lint, the wrapper a row runs on its worker, its result line and the reads of results by REST moved
   unchanged from `batch.py` into `row_engine.py`, which batch phase 1 and campaign pools both import. `batch.py` keeps
