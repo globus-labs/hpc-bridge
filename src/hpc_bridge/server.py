@@ -1905,11 +1905,7 @@ async def _stop_endpoint_blocks(app: AppCtx) -> EndpointStatus:
             # Its command was sent to a block being cancelled: the endpoint may relaunch one to run it. Keep the shape
             # (its handle or returning call stays tracked there, and the next stop refuses or releases honestly).
             what, action = work
-            return EndpointStatus(
-                status="draining", block_state="cold", endpoint_id=eid, session_spend=_total_session_spend(app),
-                notice=(f"{detail}. Spend is NOT confirmed stopped: {what} — it reached the block while it was being "
-                        f"released, so the endpoint may relaunch a block to run it. {action}"),
-            )
+            return _draining(app, eid, _unconfirmed_notice("reached_block", detail=detail, what=what, action=action))
         # A worker answered a check of another call AFTER this stop's last cancel began: that block is up now.
         up_late = _answered_since(app.shapes.get(DEFAULT_SHAPE), settled.released_at)
         warmth._drop_compute_shape_locked(app)  # its spend stays in the session total, its checks with the endpoint
@@ -1924,27 +1920,17 @@ async def _stop_endpoint_blocks(app: AppCtx) -> EndpointStatus:
     finally:
         app.lock.release()
     if up_late and confirmed:
-        return EndpointStatus(
-            status="draining", block_state="cold", endpoint_id=eid, session_spend=_total_session_spend(app),
-            notice=(f"{detail}. Spend is NOT confirmed stopped: a block came up and answered a check of hpc-bridge's "
-                    "after this stop's last cancel began — it is up now. Call stop_endpoint again to cancel it. The "
-                    "login endpoint stays online for reuse."),
-        )
+        return _draining(app, eid, _unconfirmed_notice("came_up", detail=detail))
     pending = [c for c, st in zip(checks, states, strict=True) if st in ("pending", "unknown")] + late
     unknown = "unknown" in states
     gave_up = [c for c, st in zip(checks, states, strict=True) if st == "failed"]
     lost = [(c, ev.uep or "", ev.bad_at or "") for c, st in zip(checks, states, strict=True)
             if st == "lost" and (ev := evidence.get(warmth._check_key(c))) is not None]
     if confirmed and not pending and store_problem:  # fail closed: a task we cannot see may still be queued
-        return EndpointStatus(
-            status="draining", block_state="cold", endpoint_id=eid, session_spend=_total_session_spend(app),
-            notice=_store_problem_notice(detail, store_problem))
+        return _draining(app, eid, _unconfirmed_notice("record_unread", detail=detail, problem=store_problem))
     if confirmed and not pending and (unknown_batch := batch.unknown_note(app)) is not None:
         # a batch submit of unknown fate may be queued at the service: the endpoint can start a block for it
-        return EndpointStatus(
-            status="draining", block_state="cold", endpoint_id=eid, session_spend=_total_session_spend(app),
-            notice=(f"{detail}. Spend is NOT confirmed stopped: {unknown_batch}. Call stop_endpoint again once they "
-                    "are settled. The login endpoint stays online for reuse."))
+        return _draining(app, eid, _unconfirmed_notice("batch_unknown", detail=detail, batch=unknown_batch))
     if confirmed and not pending:
         # every block of this endpoint is gone (the release read them all by its marker): their records close — an
         # earlier server's included, which the answer names
@@ -1960,47 +1946,21 @@ async def _stop_endpoint_blocks(app: AppCtx) -> EndpointStatus:
         )
     if confirmed:  # the scheduler holds nothing of ours now, but a task still queued can start a block
         released = detail if detail != "released none" else None
-        return EndpointStatus(
-            status="draining", block_state="cold", endpoint_id=eid, session_spend=_total_session_spend(app),
-            notice=_check_pending_notice(app, pending, released=released, unknown=unknown, waited_s=waited,
-                                         fresh=fresh, looked=looked) + _store_problem_note(store_problem),
-        )
+        return _draining(app, eid, _check_pending_notice(app, pending, released=released, unknown=unknown,
+                                                         waited_s=waited, fresh=fresh, looked=looked)
+                         + _store_problem_note(store_problem))
     if await _gone_within(app, call_deadline):
         return await _orphaned_stop(app, eid, queued=bool(pending))
     # HONEST unconfirmed release (#24): NEVER "down" here — the agent must know spend may still be running.
-    # idle-release (min_blocks=0) ends a block after its idle window — or, if that is skipped (S6: after an external
-    # cancel), at its user endpoint's exit, at the latest its walltime — ONLY while no task of ours is outstanding
-    # there: never offered as the backstop while one may be queued (it is named instead), nor while the record of our
-    # tasks cannot be trusted
-    if pending:
-        what, plural = _check_words(pending, _queue_word(app))
-        backstop = (f" {what} {'are' if plural else 'is'} also not seen to finish, and the endpoint can start a block "
-                    "to run " + ("them" if plural else "it") + ": idle-release does not end that.")
-    elif store_problem:
-        backstop = _store_problem_note(store_problem)
-    else:
-        backstop = (" No task of hpc-bridge's is queued there, so idle-release (min_blocks=0) ends the block "
-                    f"{notices._idle_window_text(app)} after its last task{notices._skipped_end(app)}.")
+    backstop = _backstop(app, pending, store_problem)
     internal = _busy_session(app, "login", _INTERNAL_SESSION)
     held = app.tasks.get(internal) if internal is not None else None
     if held is not None and internal != internal_before and held.command == scheduler_ops._release_cmd_for(app, eid):
-        # this stop's own cancel went out but outlived its sync-wait: queued behind other login-node work, or a slow
-        # scheduler — sent, not confirmed
-        notice = (f"Spend is NOT confirmed stopped: the cancel was sent (task_id={internal!r}) but has not finished — "
-                  "it is queued behind other work on the login node, or the scheduler is slow. Call stop_endpoint "
-                  "again in a little while to confirm." + backstop + " The login endpoint stays online for reuse.")
+        notice = _unconfirmed_notice("cancel_running", task=internal, backstop=backstop)
     elif internal is not None:
-        # the cancel never left: another scheduler command of ours (an earlier one, or one started meanwhile)
-        # occupies the internal login session
-        notice = ("Spend is NOT confirmed stopped: the cancel could not be sent — the login release channel is busy, "
-                  f"not cold, with another scheduler command of hpc-bridge's own (task_id={internal!r}) that is "
-                  "still running. Call stop_endpoint again in a little while." + backstop + " The login endpoint stays "
-                  "online for reuse.")
+        notice = _unconfirmed_notice("channel_busy", task=internal, backstop=backstop)
     elif detail == _OUT_OF_TIME:
-        # this call's time ran out before the scheduler answered (the login node or the scheduler is slow)
-        notice = ("Spend is NOT confirmed stopped: the cancel did not finish within this call — the login node or the "
-                  "scheduler is slow. Call stop_endpoint again in a little while to confirm." + backstop + " The login "
-                  "endpoint stays online for reuse.")
+        notice = _unconfirmed_notice("out_of_time", backstop=backstop)
     elif (failure := scheduler_ops._release_failure(detail)) is not None:
         # a scheduler command itself failed (unreachable, or a cancel refused): not a cold channel, quoted as it is
         notice = _failed_release_notice(failure, queued=bool(pending))
@@ -2009,16 +1969,79 @@ async def _stop_endpoint_blocks(app: AppCtx) -> EndpointStatus:
                                        reason="the login release channel was cold, and ") + _store_problem_note(
                                            store_problem)
     else:
-        notice = (f"{detail}. Spend is NOT confirmed stopped — the login release channel was cold. Call stop_endpoint "
-                  "again in a few seconds (the channel is warming) to confirm the cancel." + backstop + " The login "
-                  "endpoint stays online for reuse.")
-    return EndpointStatus(
-        status="draining",
-        block_state="cold",
-        endpoint_id=eid,
-        session_spend=_total_session_spend(app),
-        notice=notice,
-    )
+        notice = _unconfirmed_notice("channel_cold", detail=detail, backstop=backstop)
+    return _draining(app, eid, notice)
+
+
+# Why a stop could not confirm that spend stopped, by cause: the text of its `draining` answers (`_unconfirmed_notice`,
+# `_draining`). Those after a release open with the release's own words (`detail`); `backstop` is what may still end
+# the block (`_backstop`).
+_UNCONFIRMED: dict[str, str] = {
+    # another hpc-bridge operation holds the endpoint past the stop's budget (`head`: what this stop's cancel did first)
+    "lock_busy": ("{head}Spend is NOT confirmed stopped: another hpc-bridge operation holds this endpoint (for example "
+                  "a bring-up over SSH, or a long provisioning call), and this stop could not finish within its time. "
+                  "Call stop_endpoint again in a little while. The login endpoint stays online for reuse."),
+    # a command of ours was sent to the block while it was being released: the endpoint may relaunch a block for it
+    "reached_block": ("{detail}. Spend is NOT confirmed stopped: {what} — it reached the block while it was being "
+                      "released, so the endpoint may relaunch a block to run it. {action}"),
+    # a worker answered a check of another call after this stop's last cancel began: that block is up now
+    "came_up": ("{detail}. Spend is NOT confirmed stopped: a block came up and answered a check of hpc-bridge's after "
+                "this stop's last cancel began — it is up now. Call stop_endpoint again to cancel it. The login "
+                "endpoint stays online for reuse."),
+    # a confirmed release and no task of ours seen queued — but the record on disk could not be read: fail closed
+    "record_unread": ("compute block released over AMQP ({detail}). Spend is NOT confirmed stopped: hpc-bridge's "
+                      "record of the checks it sent to this endpoint cannot be trusted — {problem} — so a check of an "
+                      "earlier session may still be queued there, which can start a block to run it. teardown_endpoint "
+                      "ends every one of them (the user's call). The login endpoint stays online for reuse."),
+    # a batch submit of unknown fate may be queued at the service: the endpoint can start a block for it
+    "batch_unknown": ("{detail}. Spend is NOT confirmed stopped: {batch}. Call stop_endpoint again once they are "
+                      "settled. The login endpoint stays online for reuse."),
+    # this stop's own cancel went out but outlived its sync-wait: queued behind other login-node work, or a slow
+    # scheduler — sent, not confirmed
+    "cancel_running": ("Spend is NOT confirmed stopped: the cancel was sent (task_id={task!r}) but has not finished — "
+                       "it is queued behind other work on the login node, or the scheduler is slow. Call stop_endpoint "
+                       "again in a little while to confirm.{backstop} The login endpoint stays online for reuse."),
+    # the cancel never left: another scheduler command of ours (an earlier one, or one started meanwhile) occupies the
+    # internal login session
+    "channel_busy": ("Spend is NOT confirmed stopped: the cancel could not be sent — the login release channel is "
+                     "busy, not cold, with another scheduler command of hpc-bridge's own (task_id={task!r}) that is "
+                     "still running. Call stop_endpoint again in a little while.{backstop} The login endpoint stays "
+                     "online for reuse."),
+    # this call's time ran out before the scheduler answered (the login node or the scheduler is slow)
+    "out_of_time": ("Spend is NOT confirmed stopped: the cancel did not finish within this call — the login node or "
+                    "the scheduler is slow. Call stop_endpoint again in a little while to confirm.{backstop} The login "
+                    "endpoint stays online for reuse."),
+    # the release could not look: the login release channel was cold (it is warming)
+    "channel_cold": ("{detail}. Spend is NOT confirmed stopped — the login release channel was cold. Call "
+                     "stop_endpoint again in a few seconds (the channel is warming) to confirm the cancel.{backstop} "
+                     "The login endpoint stays online for reuse."),
+}
+
+
+def _unconfirmed_notice(reason: str, **words: object) -> str:
+    """The `draining` notice for `reason` (a key of `_UNCONFIRMED`), its words filled in."""
+    return _UNCONFIRMED[reason].format(**words)
+
+
+def _draining(app: AppCtx, eid: str, notice: str) -> EndpointStatus:
+    """A stop's `draining` answer: spend is NOT confirmed stopped, and `notice` says why and what to do."""
+    return EndpointStatus(status="draining", block_state="cold", endpoint_id=eid,
+                          session_spend=_total_session_spend(app), notice=notice)
+
+
+def _backstop(app: AppCtx, pending: list[SentCheck], store_problem: str | None) -> str:
+    """What may still end the block after a release that was not confirmed. Idle-release (min_blocks=0) ends a block
+    after its idle window — or, if that is skipped (S6: after an external cancel), at its user endpoint's exit, at the
+    latest its walltime — ONLY while no task of ours is outstanding there: never offered as the backstop while one may
+    be queued (it is named instead), nor while the record of our tasks cannot be trusted."""
+    if pending:
+        what, plural = _check_words(pending, _queue_word(app))
+        return (f" {what} {'are' if plural else 'is'} also not seen to finish, and the endpoint can start a block "
+                "to run " + ("them" if plural else "it") + ": idle-release does not end that.")
+    if store_problem:
+        return _store_problem_note(store_problem)
+    return (" No task of hpc-bridge's is queued there, so idle-release (min_blocks=0) ends the block "
+            f"{notices._idle_window_text(app)} after its last task{notices._skipped_end(app)}.")
 
 
 def _answered_since(rt: ShapeRuntime | None, since: float | None) -> bool:
@@ -2069,12 +2092,7 @@ def _lock_busy_status(app: AppCtx, eid: str, *, released: str | None) -> Endpoin
     """The stop could not take the endpoint within its budget: another hpc-bridge operation holds it. Nothing is
     confirmed — `released`: what this stop's cancel did before that."""
     head = f"compute block released over AMQP ({released}), but " if released else ""
-    return EndpointStatus(
-        status="draining", block_state="cold", endpoint_id=eid, session_spend=_total_session_spend(app),
-        notice=(f"{head}Spend is NOT confirmed stopped: another hpc-bridge operation holds this endpoint (for example "
-                "a bring-up over SSH, or a long provisioning call), and this stop could not finish within its time. "
-                "Call stop_endpoint again in a little while. The login endpoint stays online for reuse."),
-    )
+    return _draining(app, eid, _unconfirmed_notice("lock_busy", head=head))
 
 
 async def _gone_within(app: AppCtx, deadline: float) -> bool:
@@ -2125,14 +2143,6 @@ def _store_problem_note(problem: str | None) -> str:
         return ""
     return (f" hpc-bridge's record of the checks it sent to this endpoint cannot be trusted — {problem} — so a check "
             "still queued there may go unseen; teardown_endpoint ends every one of them (the user's call).")
-
-
-def _store_problem_notice(detail: str, problem: str) -> str:
-    """A confirmed release and no task of ours seen queued — but the record on disk could not be read: fail closed."""
-    return (f"compute block released over AMQP ({detail}). Spend is NOT confirmed stopped: hpc-bridge's record of the "
-            f"checks it sent to this endpoint cannot be trusted — {problem} — so a check of an earlier session may "
-            "still be queued there, which can start a block to run it. teardown_endpoint ends every one of them (the "
-            "user's call). The login endpoint stays online for reuse.")
 
 
 def _lookup_client(app: AppCtx) -> Any:
