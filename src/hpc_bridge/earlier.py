@@ -797,12 +797,13 @@ async def stop_cold(app: AppCtx, stop: Stopper, ask: Asker | None = None,
     """stop_endpoint with no endpoint bound (a fresh server's first call, a startup pin before its first block): the
     blocks the record names — this server's, and earlier servers' that are gone — are reached again, each endpoint on a
     scratch context bound to it for this call alone (nothing stays bound here), and get the WHOLE stop a bound endpoint
-    gets (`stop`: server._stop_once with every answer the call carries — jobs=, handoffs=, campaigns=, swarms= —
-    and its caller: its swarm and handoff questions, its release scope, its campaigns, its Jobs-mode keep/cancel, its
-    busy refusal; review round 1's blocker: the block release alone had cancelled a handoff consumer's pool unasked).
-    What any of them would ASK (`ask`, read only, with the same answers) is asked first, for all of them, and
-    then nothing is changed anywhere; an ask that fails still lets that endpoint's stop run, answered unconfirmed, as a
-    bound stop does (review round 2). A block of another server that still runs, or of another machine, is named and
+    gets (`stop`: server._stop_endpoint_rest with every answer the call carries — jobs=, handoffs=, campaigns= — its
+    handoff question and release scope, its campaigns, its Jobs-mode keep/cancel, its busy refusal; review round 1's
+    blocker: the block release alone had cancelled a handoff consumer's pool unasked). What any of them would ASK
+    (`ask`: server._stop_question, read only, with the same answers: every kind of each in one question) is asked
+    first, for all of them, as ONE question (`questions`), and then nothing is changed anywhere; an ask that fails still
+    lets that endpoint's stop run, answered unconfirmed, as a bound stop does (review round 2). A block of another
+    server that still runs, or of another machine, is named and
     left alone — another machine's is first read against the scheduler (`login_of`: the scratch's login runner), and
     closed when gone. The session's lock is held throughout: a connect and a confirmation meanwhile cannot have their
     new block released under them. None: nothing on record, or an endpoint got bound meanwhile (the caller's bound
@@ -823,12 +824,12 @@ async def stop_cold(app: AppCtx, stop: Stopper, ask: Asker | None = None,
             for eid in dict.fromkeys(r["endpoint_id"] for r in rows):
                 targets.append(await _target(app, eid, [r for r in rows if r["endpoint_id"] == eid], whose, login_of))
             reach = [t for t in targets if t.scratch is not None and t.part is None]
-            questions = [q for q in await asyncio.gather(*(_guarded(t, ask, read=True) for t in reach))
-                         if q is not None and q.status == "needs_confirmation"] if ask is not None else []
+            asked = [q for q in await asyncio.gather(*(_guarded(t, ask, read=True) for t in reach))
+                     if q is not None and q.status == "needs_confirmation"] if ask is not None else []
             if also is not None:   # alone, it is led by what the record names where the stop goes (review round 1)
-                questions.append(also if questions or not reach else _led(reach, also))
-            if questions:
-                return _questions(questions)
+                asked.append(also if asked or not reach else _led(reach, also))
+            if asked:
+                return questions(asked)
             reach = [t for t in reach if not t.failed]
             done = await asyncio.gather(*(_guarded(t, stop) for t in reach))
             for t, st in zip(reach, done, strict=True):
@@ -963,13 +964,20 @@ def _cold_part(t: _Target, st: EndpointStatus | None) -> EndpointStatus | None:
     return out
 
 
-def _questions(qs: list[EndpointStatus]) -> EndpointStatus:
-    """What the cold stop asks before changing anything anywhere: every endpoint's question, its jobs, handoffs and
-    swarms."""
+def questions(qs: list[EndpointStatus]) -> EndpointStatus:
+    """Several stop questions as ONE, asked before anything is changed anywhere — several kinds' (server._stop_question)
+    or several recorded endpoints' (`stop_cold`): every one's words, its jobs, handoffs and swarms, and the answers each
+    asks for (server._whole_call then names the one call that carries them all), and the endpoint and block job each
+    names when they all name the same one. One question is returned as it is."""
     if len(qs) == 1:
         return qs[0]
     notices_ = list(dict.fromkeys((q.notice or "").strip() for q in qs))
-    out = EndpointStatus(status="needs_confirmation", block_state="cold", notice=" Also: ".join(notices_))
+    eids = {q.endpoint_id for q in qs}
+    blocks = {q.block_job_id for q in qs if q.block_job_id}
+    out = EndpointStatus(status="needs_confirmation", block_state="cold",
+                         endpoint_id=next(iter(eids)) if len(eids) == 1 else None,
+                         block_job_id=next(iter(blocks)) if len(blocks) == 1 else None,
+                         notice=" Also: ".join(notices_))
     out.jobs, out.handoffs, out.swarms = _lists(qs)
     out._asks = _asked(qs)
     return out

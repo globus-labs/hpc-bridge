@@ -657,9 +657,9 @@ class EndpointStatus(_OmitsNullReason):
     # terminal (a password / one-time code) — relay this command, as connect_facility's needs_preauth; never handle the
     # secret. Then call ensure_endpoint_up again: the repair rides that connection.
     preauth_command: str | None = None
-    # stop_endpoint while Jobs-mode jobs of ours can still bill (batch phase 2a): each one — its scheduler id, state and
-    # what it can still bill. needs_confirmation asks stop_endpoint(jobs="cancel"|"keep"); a stop that kept them names
-    # them here (draining, never down), and so does teardown_endpoint, which never ends one.
+    # stop_endpoint / teardown_endpoint while Jobs-mode jobs of ours can still bill (batch phase 2a): each one — its
+    # scheduler id, state and what it can still bill. needs_confirmation asks jobs="cancel"|"keep"; a stop or a teardown
+    # that kept them, or whose cancel is not confirmed, names them here (draining, never down).
     jobs: list[JobInfo] = Field(default_factory=list)
     # stop_endpoint / teardown_endpoint while an endpoint handoff (export_handoff, batch phase 2b) of this endpoint is
     # unexpired, or its canary is still out: each one. On an endpoint hpc-bridge stood up, needs_confirmation asks
@@ -680,8 +680,9 @@ class EndpointStatus(_OmitsNullReason):
     # (not on the wire) the block part refused this call's arguments and set nothing — so the env asked with them is
     # not applied either (block environments, review R2-S1: never read from the notice's words)
     _nothing_set: bool = PrivateAttr(default=False)
-    # (not on the wire) a stop's or teardown's needs_confirmation: the answers it asks for (`swarms`, `handoffs`,
-    # `campaigns`, `jobs`), so the whole call can be named (server._whole_call) — never read from the notice's words
+    # (not on the wire) a stop's or teardown's needs_confirmation: the answers it asks for (`jobs`, `handoffs`,
+    # `campaigns`, `swarms`; several, from the one ask's merge, earlier.questions), so the whole call can be named
+    # (server._whole_call) — never read from the notice's words
     _asks: tuple[str, ...] = PrivateAttr(default=())
 
 

@@ -11,8 +11,9 @@ B2. With nothing bound and nothing on record, the caller's own swarm on another 
    while its job billed (the slice's verify, VB2). The swarm question now also names its coordinator's cancel("swm-…").
 C. A teardown never looked at Jobs-mode jobs (submit_job's). It answered `down` while one billed on, never named it, and
    left its envelope admitting. Now it names each (`jobs`, `spend_stopped` False), is never `down` while one bills —
-   the stop's own rule — and closes admission as a stop does. It takes no `jobs=`: a teardown never ends a job (asking
-   `jobs=` as the stop does is the user's open decision).
+   the stop's own rule — and closes admission as a stop does. Since the one ask (test_stop_one_ask, the user's option
+   (b) of 2026-12-06) it asks first and takes `jobs=` as the stop does; these tests answer jobs="keep", which is what
+   a teardown did before the question.
 D. The guard: every place that lists the kinds covers all four, so the next kind cannot be dropped silently.
    Deliberately not pinned here (each needs a decision, not a fix): status() lists no handoff, status(id) and
    cancel(id) take no `hoff-` id (reach's note now says so), and EndpointStatus has no `campaigns` list (a campaign is
@@ -182,7 +183,9 @@ async def test_b_the_cold_stop_hands_every_answer_to_where_it_is_settled(monkeyp
         calls = [args for n, args in seen if n == name]
         assert calls and all(a["scratch"] for a in calls), (name, seen)
         for args in calls:
-            assert {k: args.get(k) for k in theirs} == {k: "keep" for k in theirs}, (name, args)
+            got = args.get("given") or args                  # the ask takes every answer as one value
+            assert {k: got.get(k) for k in theirs} == {k: "keep" for k in theirs}, (name, args)
+    assert all(a["swarms"] == [] for n, a in seen if n == "_stop_question"), seen   # the swarms: never a scratch's
     own = [args for n, args in seen if n == "_swarms_for_stop"]
     assert len(own) == 1 and not own[0]["scratch"], seen    # the swarms: once, by the cold stop itself
     assert own[0]["swarms"] == "keep" and own[0]["agent"] == me, own
@@ -246,13 +249,13 @@ async def test_c_a_teardown_with_a_live_job_names_it_is_never_down_and_closes_it
     jid = _a_job(s1, env, "4242")
     monkeypatch.setattr(server, "_teardown_preauth_gate", lambda *a, **k: _none())
     _login(monkeypatch)
-    st = await server._teardown_endpoint(s1)
+    st = await server._teardown_endpoint(s1, jobs="keep")   # it asks first (test_stop_one_ask): the user keeps them
     assert s1.state.endpoint_id is None and "torn down" in st.notice, st   # the teardown itself went through
     assert st.status == "draining" and st.spend_stopped is False, st      # a job still bills: never down
     assert [j.job_id for j in st.jobs] == [jid] and jid in st.notice and "4242" in st.notice, st
     assert f"cancel('{jid}', 'abort')" in st.notice and "connect_facility" in st.notice, st.notice
     led = Ledger.open()
-    assert led.job(jid)["state"] == "queued"                 # a teardown never ends a job
+    assert led.job(jid)["state"] == "queued"                 # a teardown that keeps them never ends a job
     assert led.envelope(env)["state"] == "draining"          # nothing more is admitted, as after a stop
     with pytest.raises(EnvelopeClosed):
         led.reserve_job(env, "job-feedfacefeed", session=s1.session_token, worst_case=1.0, partition="main")
@@ -276,7 +279,7 @@ async def test_c_a_teardown_under_way_names_the_job_on_every_call_and_never_read
     monkeypatch.setattr(server, "_teardown_preauth_gate", lambda *a, **k: _none())
     monkeypatch.setenv("HPC_BRIDGE_TEARDOWN_WAIT_S", "0.05")
     sent = _login(monkeypatch)
-    first = await server._teardown_endpoint(s1)
+    first = await server._teardown_endpoint(s1, jobs="keep")
     assert first.status == "tearing_down" and [j.job_id for j in first.jobs] == [jid], first
     assert first.spend_stopped is False and _meter_reads(sent) == 0, (first, sent)   # read after the claim: the ledger
     second = await server._teardown_endpoint(s1)             # the ops still run: they own the login channel
@@ -355,15 +358,16 @@ def test_reachs_note_says_a_handoff_ends_through_the_stop_never_by_its_id(world)
 # ---- D. the guard: every list of the kinds covers all four -----------------------------------------------------------
 
 def _answers(fn) -> set[str]:
-    return set(inspect.signature(fn).parameters) - {"app", "ctx", "agent"}
+    return set(inspect.signature(fn).parameters) - {"app", "ctx", "agent", "t0"}
 
 
-def _asks(st: EndpointStatus, given=()) -> str:
-    """The kind a question asks about: the one answer, of those not `given` yet, its words ask for."""
+def _asks(st: EndpointStatus, given=()) -> list[str]:
+    """The kinds a question asks about: the answers, of those not `given` yet, its words ask for — one question asks
+    about every kind still live (the one ask, server._stop_question)."""
     words = st.notice or ""
     kinds = [k for k in KINDS if k not in given and (f'{k}="cancel"' in words or f"{k}=…" in words)]
-    assert st.status == "needs_confirmation" and len(kinds) == 1, (kinds, st)
-    return kinds[0]
+    assert st.status == "needs_confirmation" and kinds, (kinds, st)
+    return kinds
 
 
 def _named(st: EndpointStatus, ids: dict[str, str]) -> set[str]:
@@ -374,8 +378,8 @@ def _named(st: EndpointStatus, ids: dict[str, str]) -> set[str]:
 
 
 async def _chain(call, answer: str) -> tuple[list[str], list[EndpointStatus], EndpointStatus | None]:
-    """Answer each question as it comes, `answer` for its kind, until the call stops asking. (the kinds asked, the
-    questions, the last answer)"""
+    """Answer each question as it comes, `answer` for every kind it asks about, until the call stops asking. (the
+    kinds asked, the questions, the last answer)"""
     answers: dict[str, str] = {}
     asked: list[str] = []
     questions: list[EndpointStatus] = []
@@ -383,21 +387,24 @@ async def _chain(call, answer: str) -> tuple[list[str], list[EndpointStatus], En
         st = await call(**answers)
         if st is None or st.status != "needs_confirmation":
             return asked, questions, st
-        kind = _asks(st, answers)                            # an answer given is never asked for again
-        asked.append(kind)
+        kinds = _asks(st, answers)                           # an answer given is never asked for again
+        asked += kinds
         questions.append(st)
-        answers[kind] = answer
+        answers.update({k: answer for k in kinds})
     raise AssertionError(f"still asking after {asked}")
 
 
-def test_d_the_stop_its_ask_and_the_tool_take_one_answer_per_kind_and_the_teardown_all_but_jobs():
-    """The tripwire: a new kind's answer added to one of these and not to the others (or not to KINDS) fails here. The
-    cold stop's ask of each recorded endpoint takes all but swarms: it settles those once, itself (`_cold_swarms`)."""
-    assert _answers(server._stop_endpoint) == _answers(server._stop_once) == set(KINDS)
-    assert _answers(server._stop_question) == _answers(server._stop_endpoint_rest) == set(KINDS) - {"swarms"}
-    assert _answers(server.stop_endpoint) == set(KINDS)
-    assert set(server._TAKES["stop"]) == set(KINDS) and set(server._TAKES["teardown"]) == set(KINDS) - {"jobs"}
-    assert _answers(server._teardown_endpoint) == _answers(server.teardown_endpoint) == set(KINDS) - {"jobs"}
+def test_d_the_stop_the_teardown_and_their_tools_take_one_answer_per_kind():
+    """The tripwire: a new kind's answer added to one of these and not to the others (or not to KINDS, or to `_TAKES`,
+    the one list the ask reads, in the tools' argument order) fails here. Each recorded endpoint's stop takes all but
+    swarms: the cold stop settles those once, itself (`_cold_swarms`); the ask takes them all as one value."""
+    assert _answers(server._stop_endpoint) == _answers(server._stop_once) == _answers(server.stop_endpoint) == set(KINDS)
+    assert _answers(server._stop_endpoint_rest) == _answers(server._teardown_endpoint_rest) == set(KINDS) - {"swarms"}
+    assert _answers(server._teardown_endpoint) == _answers(server._teardown_once) == set(KINDS)
+    assert _answers(server.teardown_endpoint) == set(KINDS)
+    order = [p for p in inspect.signature(server.stop_endpoint).parameters if p != "ctx"]
+    assert list(server._TAKES["stop"]) == list(server._TAKES["teardown"]) == order, order
+    assert [p for p in inspect.signature(server.teardown_endpoint).parameters if p != "ctx"] == order
 
 
 @pytest.mark.skipif(_BASH is None, reason="needs bash")
@@ -414,15 +421,15 @@ async def test_d_every_list_of_the_kinds_covers_all_four(world, monkeypatch):  #
 
     monkeypatch.setattr(server, "_teardown_endpoint_blocks", torn)
     covered: dict[str, set[str]] = {}
-    # read only: the cold stop's asks — each recorded endpoint's (_stop_question, as the cold stop calls it: jobs and
-    # handoffs by position) and its own of the swarms (`_cold_swarms`) — their merges, and reach's open work
+    # read only: the cold stop's asks — each recorded endpoint's (_stop_question, as the cold stop calls it: its swarms
+    # settled by the cold stop itself) and its own of the swarms (`_cold_swarms`) — their merges, and reach's open work
     asked, questions, last = await _chain(
-        lambda **kw: server._stop_question(app, kw.pop("jobs", None), kw.pop("handoffs", None), **kw), "keep")
-    assert last is None
+        lambda **kw: server._stop_question(app, "stop", kw, Agent(id="coord"), swarms=[]), "keep")
+    assert last is None and len(questions) == 1, questions   # every kind of the endpoint, in one question
     own = server._cold_swarms(app, Agent(id="coord"))
     questions.append(server._swarm_question(app, own, "stop", Agent(id="coord")))
-    covered["the cold stop's asks (_stop_question, _cold_swarms)"] = set(asked) | {_asks(questions[-1])}
-    covered["the cold stop's merged question (earlier._questions)"] = _named(earlier._questions(questions), ids)
+    covered["the cold stop's asks (_stop_question, _cold_swarms)"] = set(asked) | set(_asks(questions[-1]))
+    covered["the cold stop's merged question (earlier.questions)"] = _named(earlier.questions(questions), ids)
     covered["the cold stop's merged answer (earlier.combined)"] = _named(earlier.combined(questions), ids)
     names, _total = reach.open_work(app)
     covered["reach's open work (reach.open_work)"] = {k for k, i in ids.items() if any(i in n for n in names)}
@@ -601,7 +608,7 @@ async def test_f6_a_teardown_says_which_envelopes_still_admit(monkeypatch):
     _a_job(s1, there, "777", jid="job-feedfacefeed")
     monkeypatch.setattr(server, "_teardown_preauth_gate", lambda *a, **k: _none())
     _login(monkeypatch)
-    st = await server._teardown_endpoint(s1, agent=Agent(id="coord"))
+    st = await server._teardown_endpoint(s1, jobs="keep", agent=Agent(id="coord"))
     assert {j.job_id for j in st.jobs} == {JID, "job-feedfacefeed"}, st
     assert Ledger.open().envelope(there)["state"] == "open"           # another facility's: not this teardown's to close
     assert "the envelope admits nothing more" not in st.notice, st.notice
@@ -630,7 +637,8 @@ async def test_f8_the_whole_call_is_in_the_tools_argument_order(monkeypatch):
 
 async def test_f9_a_teardown_claims_its_endpoint_before_it_awaits_the_jobs_read(monkeypatch):
     """`_teardown_endpoint_blocks` decides what is torn down in one locked step with no await before it: a read before
-    the claim is a window in which a parallel connect_facility could retarget the teardown."""
+    the claim is a window in which a parallel connect_facility could retarget the teardown. With every answer in (the
+    one ask asks nothing, and its read is the ledger's view, which awaits nothing), the claim is still first."""
     fac = _Slurm()
     s1, _n = await _session_1(monkeypatch, fac)
     _a_job(s1, _an_envelope(s1, EID), "4242")
@@ -649,6 +657,6 @@ async def test_f9_a_teardown_claims_its_endpoint_before_it_awaits_the_jobs_read(
 
     monkeypatch.setattr(server, "_teardown_endpoint_blocks", claiming)
     monkeypatch.setattr(jobmode, "billing_jobs", reading)
-    st = await server._teardown_endpoint(s1, agent=Agent(id="coord"))
+    st = await server._teardown_endpoint(s1, jobs="keep", agent=Agent(id="coord"))
     assert order and order[0] == "claim" and "read" in order, order
     assert [j.job_id for j in st.jobs] == [JID] and st.status == "draining", st

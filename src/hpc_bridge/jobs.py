@@ -3023,17 +3023,24 @@ def hand_words(results: list[tuple[dict[str, Any], HandResult]]) -> str:
 
 
 def stop_question(app: AppCtx, rows: list[dict[str, Any]],
-                  hands: list[tuple[dict[str, Any], HandResult]] | None = None) -> EndpointStatus:
+                  hands: list[tuple[dict[str, Any], HandResult]] | None = None, *,
+                  op: Literal["stop", "teardown"] = "stop") -> EndpointStatus:
+    """A stop or a teardown while Jobs-mode jobs of ours can still bill: ask first, change nothing. A teardown asks it
+    too (the user's choice of 2026-12-06, option b): its cancel rides the endpoint it removes, so it ends them first."""
     unread = hand_words(hands or [])
     what = (f"{len(rows)} Jobs-mode job(s) of ours can still bill — {_jobs_words(app, rows)}" if rows else "")
     what += ("; " if what and unread else "") + unread
+    ends = ("stop_endpoint(jobs=\"cancel\") to cancel them and close their envelope (down only once nothing of ours "
+            "can bill), or stop_endpoint(jobs=\"keep\") to release only the endpoint's blocks and leave them running "
+            "under their envelope. Nothing was changed: nothing cancelled, released or adopted." if op == "stop" else
+            "teardown_endpoint(jobs=\"cancel\") to cancel them before the endpoint goes (a cancel rides this endpoint; "
+            "down only once the scheduler lists none of them), or teardown_endpoint(jobs=\"keep\") to tear it down and "
+            "leave them running under their envelope (ending one later needs connect_facility first). Nothing was "
+            "changed: nothing cancelled, torn down or adopted.")
     st = EndpointStatus(
         status="needs_confirmation", block_state="cold", endpoint_id=app.state.endpoint_id,
         jobs=[job_info(j) for j in rows],
-        notice=(f"stop_endpoint needs the user's choice first: {what}. Ask the user, then call "
-                "stop_endpoint(jobs=\"cancel\") to cancel them and close their envelope (down only once nothing of "
-                "ours can bill), or stop_endpoint(jobs=\"keep\") to release only the endpoint's blocks and leave them "
-                "running under their envelope. Nothing was changed: nothing cancelled, released or adopted."))
+        notice=f"{op}_endpoint needs the user's choice first: {what}. Ask the user, then call {ends}")
     st._asks = ("jobs",)
     return st
 
@@ -3185,31 +3192,55 @@ def ledger_unreadable(st: EndpointStatus, exc: BaseException) -> EndpointStatus:
     return st
 
 
-def after_teardown(app: AppCtx, st: EndpointStatus, rows: list[dict[str, Any]], unread: str | None) -> EndpointStatus:
-    """A teardown's answer, honest about our Jobs-mode jobs (`rows`, read before it by server._teardown_jobs; `unread`:
-    why they could not be). A teardown never ends one, so each that can still bill is named (`jobs`) with how to end
-    it, and `spend_stopped` is False. The answer is never `down` while one bills, nor when they could not be read: the
-    stop's own rule (`after_stop`)."""
+def after_teardown(app: AppCtx, st: EndpointStatus, rows: list[dict[str, Any]], unread: str | None, *,
+                   choice: str | None = None, cancelled: str = "", cancel_error: str | None = None) -> EndpointStatus:
+    """A teardown's answer, honest about our Jobs-mode jobs (`rows`: what can still bill, read once it claimed its
+    endpoint by server._teardown_jobs; `unread`: why they could not be read). `choice`, the user's jobs= answer:
+    "cancel" sent ONE cancel of this facility's before the endpoint went (`cancelled`: the job ids it went to;
+    `cancel_error`: why it was not done or not confirmed — server._teardown_cancel_jobs), "keep" left them running.
+    Each that can still bill is named (`jobs`) with how to end it; the answer is never `down` while one bills, nor when
+    they could not be read: the stop's own rule (`after_stop`). `spend_stopped`: False for jobs known to bill on (kept,
+    or never cancelled), None for a cancel the scheduler had not confirmed."""
+    done: list[str] = []
+    if cancelled:
+        try:
+            led = _ledger(app)
+            done = [str(r["native_id"]) for r in (led.job(i) for i in cancelled.split())
+                    if r is not None and r.get("state") == "cancelled"]
+        except LedgerError:
+            done = []
+    prefix = f"Jobs-mode job(s) cancelled before the endpoint went: {' '.join(done)}. " if done else ""
     if unread is not None:
         if st.status == "down":
             st.status = "draining"
         st.spend_stopped = None
-        st.notice = (f"{st.notice or ''} What Jobs-mode jobs of ours can still bill was not read ({unread}): spend is "
-                     "NOT confirmed stopped. status() lists them; the scheduler (squeue -u $USER / qstat -u $USER) "
-                     "shows any still running.").strip()
+        st.notice = (f"{prefix}{st.notice or ''} What Jobs-mode jobs of ours can still bill was not read ({unread}): "
+                     "spend is NOT confirmed stopped. status() lists them; the scheduler (squeue -u $USER / qstat -u "
+                     "$USER) shows any still running.").strip()
         return st
     if not rows:
+        st.notice = f"{prefix}{st.notice or ''}".strip()
         return st
     envs = sorted({j["envelope_id"] for j in rows})
     st.jobs = [job_info(j) for j in rows]
     if st.status == "down":
         st.status = "draining"
+    ends = ("End them with " + ", ".join(f"cancel('{j['id']}', 'abort')" for j in rows) + " or "
+            + ", ".join(f"cancel('{x}', 'abort')" for x in envs) + ": a cancel goes through their facility's endpoint, "
+            "so once it is torn down, connect_facility to the facility first.")
+    if choice == "cancel":
+        st.spend_stopped = None
+        why = (f"the cancel could not be done or confirmed ({cancel_error})" if cancel_error else
+               "the cancel went before the endpoint did, and the scheduler had not confirmed them gone (a job of "
+               "another facility is not reached from here)")
+        st.notice = (f"{prefix}{st.notice or ''} Spend is NOT confirmed stopped: these of ours can still bill — "
+                     f"{_jobs_words(app, rows)} — {why}.{_admitting(app, envs)} {ends}").strip()
+        return st
     st.spend_stopped = False
-    st.notice = (f"{st.notice or ''} A teardown never ends a Jobs-mode job, and these of ours can still bill: "
-                 f"{_jobs_words(app, rows)} — each until it ends or its envelope's deadline.{_admitting(app, envs)} "
-                 "End them with " + ", ".join(f"cancel('{j['id']}', 'abort')" for j in rows)
-                 + " or " + ", ".join(f"cancel('{x}', 'abort')" for x in envs) + ": a cancel goes through their "
-                 "facility's endpoint, so once it is torn down, connect_facility to the facility first.").strip()
+    lead = ("Kept running, as asked: these Jobs-mode jobs of ours can still bill" if choice == "keep" else
+            "This teardown did not end these Jobs-mode jobs of ours, which can still bill")
+    st.notice = (f"{prefix}{st.notice or ''} {lead}: {_jobs_words(app, rows)} — each until it ends or its envelope's "
+                 f"deadline.{_admitting(app, envs)} {ends}").strip()
     return st
 
 

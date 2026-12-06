@@ -241,7 +241,7 @@ async def test_5_a_cold_question_runs_no_other_stop_and_keeps_its_jobs(monkeypat
                            jobs=[JobInfo(job_id="job-1")])
     monkeypatch.setattr(jobmode, "billing_jobs", live)
     monkeypatch.setattr(jobmode, "hand_results", hands)
-    monkeypatch.setattr(jobmode, "stop_question", lambda a, rows, h: asked.model_copy())
+    monkeypatch.setattr(jobmode, "stop_question", lambda a, rows, h, **kw: asked.model_copy())
     st = await _stop_endpoint(app)
     assert st.status == "needs_confirmation" and paused == [], "the question changed state (a batch paused)"
     assert [j.job_id for j in st.jobs] == ["job-1"]

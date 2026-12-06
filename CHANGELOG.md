@@ -208,8 +208,8 @@ installed plugin only when that version changes); git tags mark releases.
     with the endpoint; `stop_endpoint` keeps them), so its whole call and its campaign question never offer `"keep"`
     there.
   - The swarm question names `cancel("swm-…")` for a swarm the caller coordinates: that ends it too.
-  - A teardown no longer answers `down` while a submit_job job bills on. It never ends one (it takes no `jobs=`): it
-    names each that can still bill (`jobs`, with its scheduler id and how to end it), says `spend_stopped` false, and
+  - A teardown no longer answers `down` while a submit_job job bills on. It asks first (`jobs=`, under Changed: one
+    question for every kind), and once answered it names each that can still bill (`jobs`, with its scheduler id and how to end it), says `spend_stopped` false, and
     is `draining` where it was `down`, the stop's own rule. As after a stop, this facility's envelopes admit nothing
     more; the answer names which do not, and which (another facility's) still admit. A teardown whose jobs cannot be
     read is never `down` either, and says so. The jobs are read once the teardown has claimed its endpoint, from the
@@ -224,6 +224,31 @@ installed plugin only when that version changes); git tags mark releases.
     do not. It says the stop asks about a handoff, and `handoffs="cancel"` ends it on an endpoint hpc-bridge stood up.
 
 ### Changed
+- **A stop asks ONE question, then the call that carries every answer acts** (the stop-path redesign of 2026-12-06:
+  the modelling review's M4, as its skeptic corrected it; vault `Modules/server.md`, `earlier.md`, `jobs.md`,
+  `pool.md`, `models.md`, `Concepts/Cost control.md`, `Reference/The MCP tools.md`; proofs
+  `tests/test_stop_one_ask.py`, the fake-cluster cell `stop_asks_every_kind`).
+  - A stop with several kinds of billing work live (Jobs-mode jobs, a handoff, a campaign, a swarm) asked about one
+    kind per call and acted between its questions: with a campaign and a job live, `campaigns="cancel"` aborted the
+    campaign, and the answer was the jobs question saying "Nothing was changed" (finding D7). Now `stop_endpoint`
+    and `teardown_endpoint` make one read-only ask first: every kind still live with no answer, in ONE question, led
+    by "This stop asks about campaigns and Jobs-mode jobs at once, and nothing is changed until every answer is in",
+    and ending with the one call that carries every answer (`stop_endpoint(jobs=…, campaigns=…)`). A call with only
+    some of the answers changes nothing and asks again, naming those given. An agent that does what the words say
+    ends a stop in two calls, however many kinds are live. A stop with nothing bound asks it of every recorded
+    endpoint, as one question with its own swarms. A stop with one kind asks in that kind's own words, unchanged.
+  - **`teardown_endpoint` takes `jobs=`** (the user's option (b)). With a Jobs-mode job of ours that can still bill it
+    asks first, as the stop does, and changes nothing. `jobs="cancel"` cancels them before the endpoint goes (the
+    cancel rides its login channel), then reads the scheduler until it lists none of them (up to 60 s): `down` only
+    then, else `draining`, "NOT confirmed stopped", saying why. `jobs="keep"` is what a teardown did before: it tears
+    down and leaves them running under their envelope, "Kept running, as asked", `spend_stopped` false, naming each
+    and how to end it.
+  - A facility endpoint's campaigns, which a stop drains without asking, are paused only once the ask is answered: a
+    stop that asked about a job had paused them first.
+  - A Jobs-mode read that fails inside the ask asks nothing: the stop's own read meets it again and answers
+    unconfirmed (`draining`), never `down`. With no ledger there is no jobs question, and none is made.
+  - A stop's answers are all checked first: a `swarms=` that is not `"cancel"` or `"keep"` is refused by name, as the
+    others are.
 - **The spend follow-ups' small cleanups** (internal; no behaviour change). A connect with details= no longer tests
   `details.ssh_host` before keeping its config for local discovery, nor falls back to the facility id for its endpoint
   name: `FacilityDetails.ssh_host` is required and validated non-empty, so neither branch could be taken. One connect
