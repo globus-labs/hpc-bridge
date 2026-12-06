@@ -587,6 +587,7 @@ async def _ensure_up_once(
     its template renders max_workers_per_node (else its own count stands)."""
     asked = await _checked_args(app, shape, partition, account, cores, memory_gb, gpus, nodes, whole_node,
                                 confirm_spend=confirm_spend, workers=workers)
+    reserved = app.block_reserved.pop(shape, None)   # the envelope's reservation this confirmation made, if any
     if isinstance(asked, EndpointStatus):
         return asked
     if shape == DEFAULT_SHAPE and not getattr(app.shapes.get(shape), "spend_confirmed", False):
@@ -599,6 +600,10 @@ async def _ensure_up_once(
         applied = _apply_terms(app, shape, rt, asked, confirm_spend=confirm_spend)
         if isinstance(applied, EndpointStatus):
             return applied
+        if reserved is not None:
+            # it stands for the block these terms now name (a switch just started a fresh one), never a later block:
+            # a reap, a rejection or a switch starts another Block (jobs._link_block; review round 3, R3-B1)
+            rt.block.reservation = reserved
         try:
             # force_canary: a status probe must re-verify the worker (and kick a cold block),
             # never trust the TTL — that's exactly the cold-start gap callers are asking about. Not run_batch's: a
@@ -1008,7 +1013,8 @@ def _env_repair_preauth(app: AppCtx) -> str | None:
 async def _probe_cold_block(app: AppCtx, shape: str, rt: ShapeRuntime, eid: str,
                             elapsed: float) -> tuple[str, scheduler_ops.PilotProbe | None]:
     """The pilot probe of a billed block still cold after `elapsed` s (scheduler_ops._augment_provisioning), run OFF the
-    lock (its dispatch takes it), and what it found recorded on the runtime and terms it was for. Returns the words it
+    lock (its dispatch takes it), and what it found recorded on the runtime and terms it was for — and the pilot it
+    names recorded as one of this session's blocks (`AppCtx.session_pilots`). Returns the words it
     adds to the notice ("" when it could not tell, or inside the grace) and the probe (None: it could not tell)."""
     # what the probe is for, read before it runs off the lock: a concurrent switch bumps `block_epoch`
     # (and when a worker last answered, so the record can tell one that answered DURING the probe)
@@ -1025,8 +1031,16 @@ async def _probe_cold_block(app: AppCtx, shape: str, rt: ShapeRuntime, eid: str,
                 and rt.block_epoch == probe_epoch):
             rt.probe_said = (probe_epoch, time.monotonic(), found)  # for run_shell's cold answer (_cold_answer)
         if probe is not None and probe.category != "unknown":
+            if probe.subject:
+                # the block's pilot, as the answer names it (`block_job_id`): this session's own block from here, so
+                # the envelope's meter counts it as such and exclude_jobs refuses it (sweep 2026-12-06, P1) — even
+                # when a switch during the probe makes it an earlier request's (still this session's). A guessed one
+                # (not `exact`) is a pilot of this endpoint all the same (the probe lists only those), so it is
+                # counted so too; only one told by its user endpoint stands for the block's reservation
+                # (jobs._link_block: a guess linked there hid a bigger block behind it — review round 2, B1)
+                app.session_pilots.add((eid, probe.subject))
             # what is still queued or HELD, for a switch or a reconnect to say (a held pilot never idle-releases)
-            warmth._record_pilots(app, shape, rt, eid, probe_epoch, probe.live, probe.subject)
+            warmth._record_pilots(app, shape, rt, eid, probe_epoch, probe.live, probe.subject, probe.exact)
             if probe.dead is not None:
                 # A pilot that ran and died before any worker answered: the check it was started for is still
                 # queued, and the endpoint can submit pilots for it. Recorded to NAME it (a stop says what became of
@@ -3551,6 +3565,10 @@ async def _submit_job(
         if st.status not in ("up", "provisioning") or app.state.endpoint_id is None:
             down = f"The login shape is not up ({st.status}): {st.notice or ''}".strip()
             return _say_env(app, JobStatus(phase="refused", reason="login shape", notice=down))
+    if app.state.endpoint_id is not None and _has_login_shape(app):
+        # an earlier server's blocks, read before the meter names what it counts (as open_campaign does): each is
+        # hpc-bridge's own, never "not started by hpc-bridge" (review round 1, S2); a ledger read when none is open
+        await earlier.refresh(app, app.state.endpoint_id, _login_runner(app))
     out = await jobmode.submit_job(
         app, command=command, session_id=session_id, account=account, partition=partition, nodes=nodes, cores=cores,
         memory_gb=memory_gb, gpus=gpus, whole_node=whole_node, walltime=walltime, array=array,
@@ -3661,7 +3679,12 @@ async def submit_job(
     submitted or refused — make the same call again shortly, no new yes. refused, reason "envelope_unit": a job the
     meter counts bills in another unit than the envelope (node-hours vs billing units, never added nor converted) —
     wait for it, or the user cancels it, or exclude_jobs. `exclude_jobs`: scheduler ids of jobs the meter counts that
-    the user says are not theirs to count (with confirm_spend=True). Follow a job with status("job-…"), the envelope
+    the user says are not theirs to count (with confirm_spend=True) — never one of hpc-bridge's own blocks (this
+    session's, a pilot taken for it while its job is not known, another session's), which is always counted
+    (refused); inside an open envelope while the session's block's job is not known, never a job the envelope's last
+    reading did not list (refused: read it with status first; one the reading does not list is not counted — call
+    again without it). Follow a job with
+    status("job-…"), the envelope
     with status("env-…"); end them with cancel(id, "abort"). `env` (as ensure_endpoint_up's; omitted: the session's
     env): the env the job's script activates before its command (frozen in it)."""
     try:
@@ -3836,7 +3859,7 @@ async def open_campaign(ctx: Context, pool: CampaignPool | None = None, envelope
     refused, reason "envelope_unit": a job the meter counts bills in another unit than the envelope (node-hours vs
     billing units, never added nor converted) — wait for it to end, or the user cancels it, or `exclude_jobs`:
     as submit_job's, scheduler ids of jobs the meter counts that the user says are not theirs to count, sent with
-    their yes (confirm_spend=True) and never counted in the envelope again.
+    their yes (confirm_spend=True) and never counted in the envelope again — never one of hpc-bridge's own blocks.
 
     phase="open": `campaign` (campaign_id camp-…, its config as sent, window, chunk). Follow it with
     status(campaign_id), end it with cancel(campaign_id, "drain") (admit nothing more, let rows out finish) or

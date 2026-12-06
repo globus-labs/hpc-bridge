@@ -210,16 +210,16 @@ def bundle_infra(d: Path, rec: dict, t: Trace, crit_fail_names: list[str], postc
     POSTCHECKS, which say which stored world failures only found missing what the agent's work would have left."""
     if not crit_fail_names or rec.get("rc") == 3 or rec.get("result") not in (None, "OK", "FAILED", "INFRA"):
         return None   # INFRA replaces a graded FAILED only: never RATE_LIMITED, INTERRUPTED, SETUP FAILED or CRASHED
-    # what was not re-run here but did fail live — world checks, the harness rows (the leak probe after the teardown):
-    # INFRA never hides one, except a world check that failed only because nothing ran (infra.absences)
-    world = [(str(g["name"]), str(g.get("detail") or "")) for g in rec.get("grading", [])
-             if str(g.get("name", "")).startswith("world:") and not g.get("ok")]
+    # what was not re-run here but did fail live — world checks, the harness rows (the leak probe after the teardown,
+    # the mid-run hooks): INFRA never hides one, except a check that failed only because nothing ran (infra.absences)
+    failed_rows = [(str(g["name"]), str(g.get("detail") or "")) for g in rec.get("grading", []) if not g.get("ok")]
+    world = [(name, detail) for name, detail in failed_rows if name.startswith("world:")]
     stored = list(rec.get("failed") or []) + [name for name, _ in world]
     rows = _rows(d)
     operator = (rec.get("config") or {}).get("operator") or "claude"
     return infra_reason(outcome_of(operator, *agent_part(t, rows), bundle_final(rows, rec.get("final"))),
                         crit_fail_names + stored,
-                        absences(world, postchecks))
+                        absences(failed_rows, postchecks))
 
 
 def regrade(runs_dir: Path, *, strict: bool = False) -> int:

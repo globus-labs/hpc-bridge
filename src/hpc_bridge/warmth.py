@@ -312,6 +312,8 @@ async def _confirm_worker(app: AppCtx, shape: str, *, force: bool) -> BlockState
         rt.block.warm_confirmed_at = min(now, result.answered_at) if result.answered_at else now
         rt.transient_conflicts = 0
         rt.provisioning_since = None  # warm by any route: a later cold start must not inherit a stale clock
+        if rt.block.since is not None and rt.block.job is None and result.worker_job:
+            _learn_block_job(app, rt, result.worker_job, rt.block.since)
         return "warm"
     if was_warm and result.error == "timeout" and _billable(rt) and rt.spend_confirmed:
         # A block we had confirmed warm, with no task of ours on it, no longer answers: cancelled, preempted or
@@ -595,6 +597,16 @@ def _check_reaped(app: AppCtx, shape: str, rt: ShapeRuntime) -> None:
 
 def _forget_presumed(rt: ShapeRuntime) -> None:
     rt.presumed = Presumed()
+
+def _learn_block_job(app: AppCtx, rt: ShapeRuntime, job: str, since: float) -> None:
+    """A block that came up with no job named (first found warm by a task of ours, so no check ran: `_provision`
+    dates it with no job) is named by the first check that answers on it since: its job, on the runtime and on its
+    record. Until then every Globus Compute pilot of the account is taken for it (jobs._block_job_unknown); after,
+    only its own job is the session's (review round 2, S-a)."""
+    rt.block.job = job
+    earlier.record_up(app, rt, job, since)
+    if rt.pilots is not None:
+        rt.pilots = rt.pilots.without({rt.pilots.subject, job})
 
 # How many jobs `AppCtx.job_seen_since` remembers: far more than one session meets. The oldest go first, never the job
 # of a shape's confirmed or presumed block.
@@ -1127,13 +1139,13 @@ def _record_dead_pilot(app: AppCtx, shape: str, rt: ShapeRuntime, eid: str, epoc
         _note_dead_pilot(rt, job, exit_status, jobs)
 
 def _record_pilots(app: AppCtx, shape: str, rt: ShapeRuntime, eid: str, epoch: int,
-                   live: tuple[tuple[str, str, str, str], ...], subject: str | None) -> None:
-    """The provisioning probe's live pilots (scheduler_ops.PilotProbe.live, and the one its verdict is about),
-    recorded on the runtime and terms it was for — as `_record_dead_pilot` guards it — so a switch (`_repoint`) or a
-    reconnect (`_ssh_left`) can say what is still queued or held. Callers hold app.lock."""
+                   live: tuple[tuple[str, str, str, str], ...], subject: str | None, exact: bool = False) -> None:
+    """The provisioning probe's live pilots (scheduler_ops.PilotProbe.live, and the one its verdict is about — `exact`:
+    told by its user endpoint), recorded on the runtime and terms it was for — as `_record_dead_pilot` guards it — so a
+    switch (`_repoint`) or a reconnect (`_ssh_left`) can say what is still queued or held. Callers hold app.lock."""
     if app.state.endpoint_id != eid or app.shapes.get(shape) is not rt or rt.block_epoch != epoch:
         return
-    rt.pilots = SeenPilots(jobs=live, at=time.monotonic(), subject=subject)
+    rt.pilots = SeenPilots(jobs=live, at=time.monotonic(), subject=subject, exact=exact)
 
 def _came_up(rt: ShapeRuntime) -> bool:
     """A worker answered on this shape's block (it was up), and no reap has been found since."""
