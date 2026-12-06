@@ -13,11 +13,15 @@
 """
 from __future__ import annotations
 
+import importlib
 import json
+import pathlib
+import re
+import time
 
 import pytest
 
-from hpc_bridge import cost, server, warmth
+from hpc_bridge import connect, cost, server, warmth
 from hpc_bridge.context import AppCtx, ShapeRuntime
 from hpc_bridge.models import BatchStatus, EndpointStatus, ShellOutcome
 from hpc_bridge.profile import Profile
@@ -66,6 +70,38 @@ def test_a_set_charge_factor_keeps_its_meaning_in_billing_units(monkeypatch):
     said = _filled(app)
     assert said["session_spend"] == pytest.approx(8.0)           # 4 nodes × 1 h × 2.0, as before
     assert said["session_spend_unit"] == "billing units"         # never called node-hours, nor converted back
+
+
+def test_a_charge_factor_never_prices_a_second_facilitys_node_hours(monkeypatch):
+    """Review round 1 (M1): with a factor set, 1 node-hour on one facility and 1 on another read 2.0 "billing units" —
+    one allocation's price for both, though a node-hour of one machine is not priced as one of another's. The factor
+    prices the one facility the session has billed on; once a second one's blocks have billed, it is node-hours."""
+    app = AppCtx(facility=FakeFacility(), profile=Profile(), charge_factor=2.0)
+    app.machine = "anvil"
+    _billed(monkeypatch, app, nodes=1)                           # 1 node-hour on anvil
+    said = _filled(app)
+    assert said["session_spend"] == pytest.approx(2.0) and said["session_spend_unit"] == "billing units"
+    warmth._drop_all_shapes(app, bank=True)                      # connect_facility("polaris") re-binds
+    app.machine = "polaris"
+    said = _filled(app)                                          # a bind alone bills nothing: still the one facility
+    assert said["session_spend"] == pytest.approx(2.0) and said["session_spend_unit"] == "billing units"
+    _billed(monkeypatch, app, nodes=1)                           # 1 node-hour on polaris
+    said = _filled(app)
+    assert said["session_spend_unit"] == "node-hours"            # it said 4.0 "billing units"
+    assert said["session_spend"] == pytest.approx(2.0)
+
+
+async def test_a_re_bind_to_another_facility_says_the_factor_prices_one():
+    from tests.fakes import fake_entry
+    from tests.test_spend_gate_holes import _warm as _ssh_warm
+
+    app = await _ssh_warm()                                      # billed on the startup facility
+    app.charge_factor = 2.0
+    async with app.lock:
+        rebound = await connect._rebind(app, "polaris", fake_entry(id="polaris", facility_key="alcf"), FakeFacility())
+    note = rebound.prior_note(same=False)
+    assert "HPC_BRIDGE_CHARGE_FACTOR" in note and "node-hours" in note, note
+    assert rebound.unit == "billing units"                       # nothing has billed here yet
 
 
 def test_a_charge_factor_of_0_is_the_users_word_that_it_is_free(monkeypatch):
@@ -147,6 +183,26 @@ def test_the_fields_say_the_unit_and_that_null_is_never_free():
         assert model(**_required(model)).session_spend_unit is None   # a missed fill: no unit claimed
 
 
+def test_the_figure_never_says_a_0_means_nothing_billed():
+    """Review round 1 (Z1): the clock starts at a block's first proof (a worker answering), so a pilot of ours already
+    RUNNING, its worker still starting, reads 0 — while the field said "0 = nothing billed ran" and "an upper bound"."""
+    for model in (ShellOutcome, EndpointStatus, BatchStatus):
+        figure = model.model_fields["session_spend"].description or ""
+        assert "nothing billed ran" not in figure and "upper bound" not in figure, model.__name__
+        assert "0 = no block of ours has been seen up yet" in figure and "may already bill" in figure, model.__name__
+        unit = model.model_fields["session_spend_unit"].description or ""
+        assert "one facility" in unit, model.__name__            # the factor prices one facility's node-hours
+
+
+def test_every_cost_and_warmth_name_the_source_cites_exists():
+    # review round 1 (7): a comment named cost._MIN_INTERVAL_S, which is cost._MIN_BILLED_S
+    src = pathlib.Path(cost.__file__).parent
+    stale = sorted({f"{p.name}: {m.group(0)}" for p in src.rglob("*.py")
+                    for m in re.finditer(r"\b(cost|warmth)\.(_?[A-Za-z][A-Za-z0-9_]*)", p.read_text())
+                    if not hasattr(importlib.import_module(f"hpc_bridge.{m.group(1)}"), m.group(2))})
+    assert not stale, stale
+
+
 def _required(model) -> dict:
     return {ShellOutcome: {"phase": "complete", "block_state": "warm"},
             EndpointStatus: {"status": "up", "block_state": "warm"}, BatchStatus: {"phase": "refused"}}[model]
@@ -162,6 +218,7 @@ async def test_a_warm_billed_block_says_its_figure_is_node_hours_not_the_allocat
     assert res.status == "up" and res.session_spend is not None and res.session_spend > 0, res
     assert res.session_spend_unit == "node-hours"
     assert "session_spend counts node-hours" in (res.notice or "") and "null" not in (res.notice or ""), res.notice
+    assert "upper bound" not in (res.notice or ""), res.notice   # counted from its first proof, not from its start
 
 
 # ---- D2: the session's spend survives a re-bind ---------------------------------------------------------------------
@@ -192,6 +249,23 @@ async def test_a_reconnect_keeps_the_earlier_bindings_hours_in_every_later_answe
     assert up.session_spend is not None and up.session_spend >= banked - 1e-6, up.session_spend
     assert "session spend so far ≈ " in (res.notice or "") and f" {unit}" in (res.notice or ""), res.notice
     assert up.session_spend_unit == unit
+
+
+async def test_an_ssh_re_bind_banks_the_block_it_leaves_to_its_release_bound():
+    """Review round 1 (M2): an SSH re-bind cancels nothing, so the block it leaves idles on until its idle window is out
+    — it was banked to the re-bind's instant, and every later answer carried that figure as the session's."""
+    from tests.fakes import fake_entry
+    from tests.test_spend_gate_holes import _warm as _ssh_warm
+
+    app = await _ssh_warm()
+    rt = app.shapes["compute"]
+    _age(rt, 300)                                                # 300 s billed, inside its 600 s idle window
+    started, bound = rt.warm_since, warmth._release_bound(app, "compute", rt)
+    assert started is not None and bound is not None and bound > time.monotonic()
+    async with app.lock:
+        await connect._rebind(app, "polaris", fake_entry(id="polaris", facility_key="alcf"), FakeFacility())
+    banked = cost._total_session_spend(app) * 3600 / warmth._block_nodes(rt, app)
+    assert banked >= bound - started - 1, banked                 # it said ≈ 300 s
 
 
 @_FACTORS

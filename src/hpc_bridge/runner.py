@@ -446,7 +446,7 @@ def never_sent(fut) -> bool:
     """A future whose task the web service certainly never took: it ended with no `task_id` because a close cancelled
     it before the submit, or the service REFUSED the submission (an HTTP 4xx: auth, a bad request). A submit that
     failed any other way (a timeout, a 5xx, a malformed answer, "only partially initiated") may have been taken — the
-    caller treats that as unknown for a while (warmth._check_state)."""
+    caller treats that as unknown for a while (warmth._check_states)."""
     if not fut.done() or getattr(fut, "task_id", None) is not None:
         return False
     if fut.cancelled():

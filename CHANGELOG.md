@@ -8,24 +8,37 @@ installed plugin only when that version changes); git tags mark releases.
 ### Fixed
 - **Evidence keeps its block: a task of one block never vouches for another** (the user's decision #6 of 2026-12-06:
   the modelling review's M1 C2 + C3, extended to M5 P4 — its D8 and D9; vault `Modules/warmth.md` "Evidence keeps its
-  block", `context.md`, `server.md`, `batch.md`, `Concepts/Cost control.md`; proofs `tests/test_block_identity.py`, 15
-  tests, all red on edeab7a).
+  block", `context.md`, `server.md`, `batch.md`, `Concepts/Cost control.md`; proofs `tests/test_block_identity.py`, 27
+  tests: the first 15 red on edeab7a, and review round 1's 9 red on 91973c9, with 7 guards that kill its mutants).
   - The `Block` record is the block's identity. A reap, a rejection and a switch each start a fresh one, and evidence
     keeps the record it was gathered on: `TaskHandle.block` (read at the send, before the sync-wait), batch
     `_Run.sent_block`, and the pilot probe's block. One rule, `warmth._same_block` (`rt.block is block`), replaces
     the runtime-and-epoch checks. Its readers are `_resolve_task`, `_dispatch_counted`'s own answer, `poll_task`'s
     running answer, `_confirm_worker`'s live-task shortcut, `batch._learn_block`, `_record_pilots`,
     `_record_dead_pilot`, `probe_said` and `_settle_refusals`. `block_epoch` stays for wording only.
+  - Every kind of our work keeps its block (review round 1). The shortcut that skips a check had counted a call in
+    its sync-wait and a batch row per runtime, so after a reap one sent on the gone block still vouched: the confirm
+    read `up` with no check, and took the gone block's job from the runtime's last check. That check can be another
+    block's, since the batch's own reaps refresh none. The counts are now kept on the block a call or row went out on
+    too (`Block.waiting`, `Block.rows`; `server._hand_back`, `batch._send` / `_drop`). The shortcut trusts only those.
+    A first confirmation takes its job from its own block's answer only (`Block.answer`).
   - D8: a task that finished on a block since reaped or rejected, polled later, marked the new, still-queued block
     warm. The next command then ran with no check, adopted the block with no job, and with the wrong-block guard off.
     Only a switch had closed this (0.1.25).
   - D9: a task a stop's release left on the old runtime (or one of a reaped block) made the newly confirmed block read
     `up` with no check sent, adopted with no job. Now its own check is sent.
-  - The clock decision (D9's): on a single-worker block that check queues behind the earlier block's task and reads
-    `provisioning` while the block bills. While a task sent on an earlier block is still out on the endpoint, a
-    confirmed block nothing has answered on is billed from its confirmation (`warmth._earlier_block_work`). Once none
-    is out, the clock banks at the next call and the earliest-proof rule (#288) applies, as it does everywhere else.
-    That can count a stretch twice if the block's first answer predates the bank: an over-count, never under.
+  - The clock decision (D9's): on a single-worker block that check queues behind the earlier block's work and reads
+    `provisioning` while the block bills (`warmth._billed_behind`). That work is a task, a call in its sync-wait or a
+    batch row of an earlier block, or a call still waiting on a runtime a release retired (`_earlier_block_work`).
+    While it is still out, a confirmed block nothing has answered on is billed from its confirmation, once: a clock
+    banked and started again meanwhile is never dated back twice. Once none is out, the clock runs on to the latest
+    the block that work ran on could idle to, its idle window plus 65 s from the call that finds the work ended, and is
+    banked there (review round 1: it banked at that call). Then the earliest-proof rule (#288) applies, as it does
+    everywhere else. That can count a stretch twice if the block's first answer predates the bank: an over-count,
+    never under. It never applies to a block that answered (its own proof dates it, even with earlier work still out;
+    review round 1: it was dated back to the confirmation), a terminal verdict, a call that sent no check, or a block
+    whose request went to a compute user endpoint of its own (`Block.own_endpoint`, `_fresh_block`: nothing earlier
+    waits there).
   - C3: the cold-start grace clock moves into the block (`ShapeRuntime.provisioning_since` → `Block.cold_since`). A
     fresh block never inherits an earlier one's (#19's class), and the resets that went with each `Block()` are gone.
   - Answers, old → new:
@@ -35,7 +48,11 @@ installed plugin only when that version changes); git tags mark releases.
     - A `run_shell` whose block was reaped during its sync-wait: `block_state` `warm` → `cold`.
     - The next `run_shell` after the poll above: `complete`, with no check → `cold_start`, with its check sent.
     - `ensure_endpoint_up(confirm_spend=True)` with a task of an earlier block still out: `up`, with no check → `up`
-      or `provisioning` on its own check, and `session_spend` running from the confirmation while that task is out.
+      or `provisioning` on its own check. When `provisioning`, `session_spend` runs from the confirmation while that
+      task is out and to its idle bound after. When `up`, it runs from the block's own answer.
+    - The same with a call in its sync-wait, or a batch row, on a block since reaped: `up`, with no check and the gone
+      block's job adopted (the wrong-block guard then expected it) → `provisioning` (or `up`) on its own check, no job
+      until its own answer names one.
     - A batch row of an ended block (or pulled by REST) no longer refreshes the block's warm trust, so the next call
       may send a check.
 - **The free sweep of 2026-12-06** (sweep-20261206-0036, gpt-oss-120b on pi / codex / hermes; vault `Modules/jobs.md`,
@@ -258,32 +275,53 @@ installed plugin only when that version changes); git tags mark releases.
 ### Changed
 - **`session_spend` is in node-hours by default, names its unit, and is the whole session's** (the user's decision
   #8 of 2026-12-06: the modelling review's M2 D1 and D2; vault `Modules/cost.md`, `models.md`, `server.md`,
-  `warmth.md`, `Concepts/Cost control.md`, `Reference/Configuration.md`; proofs `tests/test_session_spend_units.py`,
-  19 tests, all red on edeab7a).
+  `warmth.md`, `connect.md`, `context.md`, `Concepts/Cost control.md`, `Reference/Configuration.md`; proofs
+  `tests/test_session_spend_units.py`, 24 tests: the first 19 red on edeab7a, and review round 1's 5 red on 91973c9,
+  with one of the first 19 extended and red there too).
   - No registry facility sets `HPC_BRIDGE_CHARGE_FACTOR`, so on every real facility the figure was null ("not known")
     once a billed block had run: the whole spend clock told the agent one bit. With no factor it is now the session's
-    node-hours (each block's nodes × the hours it was held, an upper bound). A set factor keeps its meaning:
-    node-hours × the factor.
+    node-hours: each block's nodes × the hours it was held, counted from the first proof it was up (a worker
+    answering) to the latest it can bill. A set factor keeps its meaning: node-hours × the factor.
+  - The factor prices one facility (review round 1). One factor had priced every facility the session was bound to
+    and called the sum one allocation's billing units: 1 node-hour on one facility and 1 on another read `2.0
+    billing units`. It applies now while the session's blocks have billed on one facility (`cost._factor`,
+    `AppCtx.billed_on`, keyed by `context.facility_key`, the envelopes' key). Once a second facility's have, the
+    figure is node-hours, and a re-bind to a facility that has not billed yet says what a block billed there does
+    (`connect._prior_note`).
+  - A 0 no longer claims nothing billed (review round 1). A pilot of ours already `RUNNING`, its worker still
+    starting, reads 0, since a clock starts at a worker's first answer. The field said "0 = nothing billed ran" and
+    called the figure an upper bound. It now says "0 = no block of ours has been seen up yet — one still starting may
+    already bill". Starting the clock at a pilot probe's `RUNNING` was weighed and not taken. It would need a hold of
+    its own with its own end rules, for a pilot that dies before its worker connects.
   - A new field beside it on every `ShellOutcome`, `EndpointStatus` and `BatchStatus`, `session_spend_unit`, says
     what it counts: `"node-hours"`, or `"billing units"` with a factor — the envelope's own two unit words, never mixed
     nor converted. The boundary fills both together (`cost.with_session_spend`, `cost.spend_unit`); their defaults stay
     `None` ("not known", no unit claimed, never free), and the AST guard refuses a by-hand set of either.
-  - A billed block never reads 0: once one's clock has started, the session's figure is at least one second of one
+  - A block seen up never reads 0: once one's clock has started, the session's figure is at least one second of one
     node (`cost._MIN_BILLED_S`, `AppCtx.billed_block_seen`), even read or banked in the tick it started. The free
     login shape reads 0, and so does an explicit factor of 0.
   - The session's spend survives a re-bind: a connect to another facility or the same one, a teardown and a facility
     detach keep the binding's blocks in `AppCtx.released_spend` (`warmth._drop_all_shapes`), which nothing clears now.
+    The block a re-bind leaves on an SSH endpoint is banked to its latest end, its idle window plus 65 s, as a
+    facility endpoint's is (`warmth._leave_block(remember=False)`). A re-bind cancels nothing there either, and it
+    had been banked to the re-bind's instant (review round 1).
     So a teardown and a detach no longer carry a figure of their own read before the reset (`_BY_HAND` is the
     boundary alone). A block of one endpoint confirmed again after a bind elsewhere and back can count its earlier
     tail twice (`billed_to` is dropped on a bind elsewhere): over, never under.
   - Answers, old → new. `session_spend` on a billed session with no factor: `null` → its node-hours (`4.0` for 4
     nodes × 1 h). Every answer: + `session_spend_unit`. After a re-bind, a teardown or a detach: `0.0` (the new
     binding's) → the session's total. A warm billed block's `up` notice with no factor: "(session_spend is null — not
-    known — because no charge factor is configured …)" → "(session_spend counts node-hours, an upper bound: no charge
-    factor is configured for this facility, so it is not in the allocation's own units — the block is a billed
-    allocation, not a free tier)". A re-bind's "session spend so far ≈ 1.23" / "not known: …" → "≈ 1.24 node-hours"
-    (rounded up; 4 decimals below 0.01). The stop notice's "A block left earlier was counted in the spend reported
-    when it was left." → "A block left earlier is still in session_spend, counted to the end named when it was left."
+    known — because no charge factor is configured …)" → "(session_spend counts node-hours: no charge factor is
+    configured for this facility, so it is not in the allocation's own units — the block is a billed allocation, not a
+    free tier)"; with a factor and a second facility billed, "…: HPC_BRIDGE_CHARGE_FACTOR prices one facility, and
+    this session has billed on more, so …". A re-bind's "session spend so far ≈ 1.23" / "not known: …" → "≈ 1.24
+    node-hours" (rounded up; 4 decimals below 0.01), and, priced by a factor on a re-bind to a facility that has not
+    billed yet, + "HPC_BRIDGE_CHARGE_FACTOR prices a node-hour of one facility, and this session has billed on
+    another: once a block bills here, session_spend counts the whole session in node-hours." A factor set, after a
+    second facility's block has billed: `session_spend` × the factor in `"billing units"` → node-hours in
+    `"node-hours"`. After an SSH re-bind: the left block's bank to now → to its idle bound. The stop notice's "A block
+    left earlier was counted in the spend reported when it was left." → "A block left earlier is still in
+    session_spend, counted to the end named when it was left."
 - **The spend follow-ups' small cleanups** (internal; no behaviour change). A connect with details= no longer tests
   `details.ssh_host` before keeping its config for local discovery, nor falls back to the facility id for its endpoint
   name: `FacilityDetails.ssh_host` is required and validated non-empty, so neither branch could be taken. One connect

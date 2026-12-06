@@ -22,16 +22,17 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import time
 
 import pytest
 
 from hpc_bridge import scheduler_ops, server, warmth
-from hpc_bridge.context import Block, ShapeRuntime
+from hpc_bridge.context import Block, Reap, ShapeRuntime
 from hpc_bridge.runner import CanaryResult
 from hpc_bridge.server import _ensure_endpoint_up, _poll_task, _run_shell
 from tests.test_cancel_stop_honesty import _app, _Ctx, _until
 from tests.test_server import _FakeRunner, _Res
-from tests.test_spend_gate_holes import _warm
+from tests.test_spend_gate_holes import _ok, _warm
 
 _TIMEOUT = CanaryResult(ok=False, error="timeout")
 _REJECTED = CanaryResult(ok=False, error="Failed to start block 0: sbatch: error: Batch job submission failed: "
@@ -69,8 +70,9 @@ async def test_a_task_left_on_an_ended_block_never_vouches_for_the_next_one(ende
         assert new.block is not rt.block or ended_by == "reap"
         assert runner.canaries == before + 1, "a check is sent for the new block"
         assert up.status == "up" and new.last_canary is not None and new.last_canary.ok   # up on its own check
-        # a task of the earlier block was out at the confirmation: the bill runs from it (D9's clock decision)
-        assert new.warm_since == new.confirmed_at
+        # its own check answered: the bill starts at that proof, as everywhere else — D9's clock is for a block nothing
+        # has answered on (review round 1: it was dated back to the confirmation here too)
+        assert new.warm_since is not None and new.confirmed_at is not None and new.warm_since > new.confirmed_at
     finally:
         runner.settle()
 
@@ -91,8 +93,38 @@ async def test_a_new_block_queued_behind_the_earlier_blocks_task_is_billed_from_
         assert up.session_spend is not None and up.session_spend > 0
         runner.settle()                                            # the earlier block's task ends
         again = await _ensure_endpoint_up(app, shape="compute")
-        # nothing of an earlier block is out now: back to the earliest-proof rule — no clock until the block answers
-        assert again.status == "provisioning" and new.warm_since is None and new.spend_accrued > 0
+        # it ran on the block it went out on — this one, if our check queued behind it — which idles on after it: billed
+        # on to the latest that could be (its idle window and the release margin), never cut at the next call (review
+        # round 1: it was banked at the call that found the task ended)
+        assert again.status == "provisioning" and new.warm_since is not None
+        until = new.block.behind_until
+        assert until is not None and until >= time.monotonic() + (warmth._idle_window(app) or 0)
+        shift = until - time.monotonic() + 1.0                     # …and once that has passed: the history moved back
+        for owner, name in ((new, "warm_since"), (new, "confirmed_at"), (new.block, "behind_from"),
+                            (new.block, "behind_until")):
+            setattr(owner, name, getattr(owner, name) - shift)
+        held, started, until = new.spend_accrued, new.warm_since, new.block.behind_until
+        nxt = await _ensure_endpoint_up(app, shape="compute")
+        assert nxt.status == "provisioning" and new.warm_since is None   # banked to it, not to this call
+        assert new.spend_accrued - held == pytest.approx(warmth.node_hours(until - started, warmth._block_nodes(new, app)))
+    finally:
+        runner.settle()
+
+
+async def test_the_clock_behind_earlier_work_is_dated_back_to_the_confirmation_once():
+    # a clock banked and started again while the earlier work is still out (a runner rebuild banks it) runs on from
+    # then: dated back to the confirmation a second time, the span between was billed twice
+    app, _rt, runner, _out = await _left_task_world("release")
+    try:
+        runner._canary = _TIMEOUT
+        assert (await _ensure_endpoint_up(app, shape="compute", confirm_spend=True)).status == "provisioning"
+        new = app.shapes["compute"]
+        assert new.warm_since == new.confirmed_at
+        warmth._bank_warm_interval(new, app)                       # as a runner rebuild does
+        banked = new.spend_accrued
+        assert (await _ensure_endpoint_up(app, shape="compute")).status == "provisioning"
+        assert new.warm_since is not None and new.confirmed_at is not None and new.warm_since > new.confirmed_at
+        assert new.spend_accrued == banked
     finally:
         runner.settle()
 
@@ -229,3 +261,203 @@ async def test_every_way_a_block_ends_starts_the_next_without_a_cold_clock(ended
         else:
             warmth._repoint(app, "compute", rt, {"partition": "compute"})
     assert rt.block.cold_since is None
+
+
+# ---- review round 1 (on 91973c9): every kind of our work keeps its block --------------------------------------------
+
+async def test_a_call_still_in_its_sync_wait_on_a_gone_block_never_vouches_for_the_next():
+    # P1: the check-skipping shortcut counted the RUNTIME's calls in their sync-wait, of any block: after a reap the
+    # confirm read `up` with no check sent, and took the gone block's job from its last check
+    app, rt, runner = _app(timeout=5.0)
+    runner._canary = _ok("112")
+    assert (await _ensure_endpoint_up(app, shape="compute", confirm_spend=True)).status == "up"
+    call = asyncio.ensure_future(_run_shell(app, "make", agent_call=True))
+    try:
+        await _reaped_mid_wait(app, rt)                          # job 112 found gone while `make` waits on it
+        runner._canary = _TIMEOUT                                # nothing answers for the next block yet
+        assert (await _ensure_endpoint_up(app, shape="compute")).status == "needs_confirmation"
+        before = runner.canaries
+        st = await _ensure_endpoint_up(app, shape="compute", confirm_spend=True)
+        assert runner.canaries > before, "a check is sent for the new block"
+        assert st.status == "provisioning" and rt.block.since is None and rt.block.job is None
+        assert warmth._guard_job(rt) is None                     # the next command is never guarded for job 112
+        assert rt.warm_since == rt.confirmed_at                  # D9: that call is earlier work its check may queue behind
+    finally:
+        runner.settle()
+        await call
+
+
+async def test_a_call_in_its_sync_wait_on_this_block_still_vouches_for_it():
+    # the other side of the shortcut: our call waiting on THIS block is liveness — a forced check meanwhile would queue
+    # behind it on a single worker and read as a reap (#21). Counted on the block it went out on (`Block.waiting`).
+    app, rt, runner = _app(timeout=5.0)
+    runner._canary = _ok("112")
+    assert (await _ensure_endpoint_up(app, shape="compute", confirm_spend=True)).status == "up"
+    call = asyncio.ensure_future(_run_shell(app, "make", agent_call=True))
+    try:
+        await _until(lambda: rt.inflight == 1)
+        assert rt.block.waiting == 1
+        runner._canary, before = _TIMEOUT, runner.canaries
+        st = await _ensure_endpoint_up(app, shape="compute")
+        assert st.status == "up" and runner.canaries == before and rt.reap.why is None
+    finally:
+        runner.settle()
+        await call
+    assert rt.inflight == 0 and rt.block.waiting == 0           # handed back with the call
+
+
+async def test_a_batch_row_out_on_this_block_still_vouches_for_it():
+    from tests.test_batch_phase1 import _batch_app, _start
+
+    app, rt, runner = await _batch_app()
+    assert (await _ensure_endpoint_up(app, shape="compute", confirm_spend=True)).status == "up"
+    await _start(app, n=2)
+    assert rt.batch_inflight == 2 and rt.block.rows == 2
+    runner._canary, before = _TIMEOUT, runner.canaries
+    st = await _ensure_endpoint_up(app, shape="compute")
+    assert st.status == "up" and runner.canaries == before and rt.reap.why is None
+
+
+async def _batch_reaped_by_a_refusal():
+    """A confirmed batch block (job 101) runs two rows; row 0 reaches job 102 and refuses, and the batch's own path reaps
+    the block (batch._settle_result) with row 1 still out on it. Returns (app, rt, runner)."""
+    from hpc_bridge import batch
+    from tests.test_batch_phase1 import _batch_app, _start
+
+    app, rt, runner = await _batch_app()
+    assert (await _ensure_endpoint_up(app, shape="compute", confirm_spend=True)).status == "up"
+    assert rt.block.job == "101"
+    out = await _start(app, n=2)
+    assert len(runner.futures) == 2 and rt.batch_inflight == 2
+    guard = app.batches[out.batch_id].guards[(0, 1)]
+    runner.futures[0].finish(_Res(86, "", f"HPCB_WRONG_BLOCK {guard.nonce} 102\n"))
+    await batch.tick(app, out.batch_id)
+    assert rt.reap.why is not None and rt.batch_inflight == 1    # its last check, still job 101's, refreshed by no one
+    assert rt.last_canary is not None and rt.last_canary.worker_job == "101"
+    runner._canary = _TIMEOUT
+    assert (await _ensure_endpoint_up(app, shape="compute")).status == "needs_confirmation"
+    return app, rt, runner
+
+
+async def test_a_batch_row_still_out_on_a_gone_block_never_vouches_for_the_next():
+    # P2: the shortcut counted the runtime's batch rows, of any block
+    app, rt, runner = await _batch_reaped_by_a_refusal()
+    before = runner.canaries
+    st = await _ensure_endpoint_up(app, shape="compute", confirm_spend=True)
+    assert runner.canaries > before, "a check is sent for the new block"
+    assert st.status == "provisioning" and rt.block.job is None and warmth._guard_job(rt) is None
+    assert rt.warm_since == rt.confirmed_at                      # D9: the row is earlier work
+
+
+async def test_a_first_confirmation_takes_its_job_from_its_own_blocks_answer_only():
+    # the adoption read the runtime's last check, whichever block had answered it: here job 101's, the block the
+    # batch's reap found gone — and the wrong-block guard then expected that block. A row of THIS block out (the
+    # shortcut's own case: no check is sent) dates the block, but names no job it has not answered with.
+    app, rt, _runner = await _batch_reaped_by_a_refusal()
+    rt.block.rows = 1                                            # a row sent on this block, out
+    st = await _ensure_endpoint_up(app, shape="compute", confirm_spend=True)
+    assert st.status == "up" and rt.block.since is not None
+    assert rt.block.job != "101" and warmth._guard_job(rt) != "101"
+
+
+async def test_a_refusal_of_an_earlier_block_never_reaps_a_later_one_with_the_same_job():
+    # `_settle_refusals` takes in a refused command of THIS block only: a requeued job keeps its id, so a refusal from
+    # the block before says nothing about a later block that is job 112 again (mutant: by runtime, not by block)
+    app = await _warm()                                          # job 112, confirmed, warm
+    rt = app.shapes["compute"]
+    rt.runner.pending = True
+    out = await _run_shell(app, "sleep 200")
+    handle = app.tasks[out.task_id]
+    assert handle.guard is not None
+    handle.future.finish(_Res(86, "", f"HPCB_WRONG_BLOCK {handle.guard.nonce} 113\n"))   # refused on job 113
+    async with app.lock:
+        warmth._mark_reaped(app, rt, "the block was found gone (a test's reap)", None)
+    rt.spend_confirmed, rt.reap = True, Reap()                   # confirmed again, and job 112 (requeued) answered
+    rt.block.since, rt.block.job = time.monotonic(), "112"
+    async with app.lock:
+        warmth._settle_refusals(app, "compute", rt)
+    assert rt.reap.why is None and rt.block.job == "112" and rt.spend_confirmed
+
+
+async def test_a_rejected_confirmation_starts_no_clock_while_earlier_work_is_out():
+    # a terminal verdict (a `down`) never leaves a clock, nor bills the block it refused (mutant: behind ignores it)
+    app, _rt, runner, _out = await _left_task_world("release")
+    try:
+        runner._canary = _REJECTED
+        up = await _ensure_endpoint_up(app, shape="compute", confirm_spend=True)
+        new = app.shapes["compute"]
+        assert up.status == "down", up
+        assert new.warm_since is None and new.spend_accrued == 0
+    finally:
+        runner.settle()
+
+
+async def test_a_confirmation_that_sent_no_check_starts_no_clock():
+    # the manager reports offline: no check went out, so none can queue behind the earlier work (mutant: no `checked`)
+    app, _rt, runner, _out = await _left_task_world("release")
+    try:
+        app.facility.workers = 0
+        before = runner.canaries
+        up = await _ensure_endpoint_up(app, shape="compute", confirm_spend=True)
+        new = app.shapes["compute"]
+        assert runner.canaries == before and up.status != "up", up
+        assert new.warm_since is None and new.spend_accrued == 0
+    finally:
+        runner.settle()
+
+
+async def _released_mid_wait(app, rt):
+    """A stop's release step drops the shape while a call is still inside its sync-wait on it (no handle yet)."""
+    await _until(lambda: rt.inflight == 1)
+    await warmth._drop_compute_shape(app)
+
+
+async def test_a_call_still_waiting_on_a_released_block_is_earlier_work():
+    # the confirm meets only a call in its sync-wait on the runtime a release retired (`_released_waiting`): its check
+    # can queue behind it all the same (mutant: that call dropped from the earlier work)
+    app, rt, runner = _app(timeout=5.0)
+    call = asyncio.ensure_future(_run_shell(app, "python train.py", agent_call=True))
+    try:
+        await _released_mid_wait(app, rt)
+        runner._canary = _TIMEOUT
+        up = await _ensure_endpoint_up(app, shape="compute", confirm_spend=True)
+        new = app.shapes["compute"]
+        assert up.status == "provisioning" and not app.tasks     # no handle: only the waiting call is out
+        assert new.warm_since == new.confirmed_at
+    finally:
+        runner.settle()
+        await call
+
+
+async def test_a_block_on_a_user_endpoint_of_its_own_queues_behind_nothing():
+    # review round 1 (6b): where each confirmation gets its own compute user endpoint (`fresh_ueps`), the new block's
+    # check never waits behind work on the endpoint the earlier block was on — no clock until it answers
+    app, rt, runner = _app(timeout=5.0)
+    app.facility.fresh_ueps = True
+    call = asyncio.ensure_future(_run_shell(app, "python train.py", agent_call=True))
+    try:
+        await _released_mid_wait(app, rt)
+        runner._canary = _TIMEOUT
+        up = await _ensure_endpoint_up(app, shape="compute", confirm_spend=True)
+        new = app.shapes["compute"]
+        assert up.status == "provisioning" and new.user_endpoint_config.get("hpcb_block")   # moved to its own
+        assert new.warm_since is None and new.spend_accrued == 0
+    finally:
+        runner.settle()
+        await call
+
+
+async def test_a_proven_block_whose_check_errs_with_no_idle_window_is_banked_not_started_again(monkeypatch):
+    # a block that has answered is out of D9's reach (mutant: `block.since is None` dropped): a later check that fails
+    # with an error, with no idle window to bound a hold, stops its clock — earlier work still out or not
+    app, _rt, runner, _out = await _left_task_world("release")   # the earlier block's task stays out throughout
+    try:
+        up = await _ensure_endpoint_up(app, shape="compute", confirm_spend=True)
+        new = app.shapes["compute"]
+        assert up.status == "up" and new.block.since is not None
+        monkeypatch.setattr(warmth, "_idle_window", lambda _app: None)
+        runner._canary = CanaryResult(ok=False, error="TaskExecutionFailed: the worker died")
+        again = await _ensure_endpoint_up(app, shape="compute")
+        assert again.status != "up" and new.warm_since is None
+    finally:
+        runner.settle()

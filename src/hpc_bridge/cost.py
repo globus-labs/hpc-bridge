@@ -5,7 +5,7 @@ import time
 from typing import TypeVar
 
 from . import shapes
-from .context import AppCtx, ShapeRuntime
+from .context import AppCtx, ShapeRuntime, facility_key
 from .models import BatchStatus, EndpointStatus, ShellOutcome, SpendUnit
 
 # The answers that carry `session_spend` (with_session_spend).
@@ -129,6 +129,7 @@ def _settle_billing(rt: ShapeRuntime, app: AppCtx, block: str) -> None:
         if rt.warm_since is None:
             rt.warm_since = time.monotonic()
         app.billed_block_seen = True
+        app.billed_on.add(facility_key(app))   # (a runtime is one binding's: the facility bound now is its own)
     else:
         _bank_warm_interval(rt, app)
 
@@ -139,16 +140,24 @@ def _held(rt: ShapeRuntime, app: AppCtx) -> float:
         held += node_hours(max(0.0, time.monotonic() - rt.warm_since), _block_nodes(rt, app))
     return held
 
+def _factor(app: AppCtx) -> float | None:
+    """The charge factor the session's figure is priced at: HPC_BRIDGE_CHARGE_FACTOR, what a node-hour costs in ONE
+    allocation's units — so only while the session's blocks have billed on one facility at most (`AppCtx.billed_on`).
+    Once a second facility's have, None: a node-hour there is not priced as one here (review round 1, 2026-12-06: one
+    factor had priced every facility's hours and called the sum one allocation's billing units)."""
+    return app.charge_factor if len(app.billed_on) <= 1 else None
+
 def spend_unit(app: AppCtx) -> SpendUnit:
     """What `session_spend` counts: node-hours — or billing units, where HPC_BRIDGE_CHARGE_FACTOR says what one
-    node-hour costs in the allocation's units. The envelope's two units (resources.NODE_HOURS, BILLING_UNITS), never
-    mixed: the factor is one for the whole server, so the whole session's figure is in one of them."""
-    return "node-hours" if app.charge_factor is None else "billing units"
+    node-hour costs in the allocation's units and the session has billed on that one facility only (`_factor`). The
+    envelope's two units (resources.NODE_HOURS, BILLING_UNITS), never mixed: the whole session's figure is in one."""
+    return "node-hours" if _factor(app) is None else "billing units"
 
 def _priced(app: AppCtx, held: float) -> float:
-    """`held` node-hours in the session's unit (`spend_unit`): as they are, or × the charge factor when one is set (0:
-    the user's word that the machine does not meter its blocks)."""
-    return held if app.charge_factor is None else held * app.charge_factor
+    """`held` node-hours in the session's unit (`spend_unit`): as they are, or × the charge factor while it applies
+    (`_factor`; 0: the user's word that the machine does not meter its blocks)."""
+    factor = _factor(app)
+    return held if factor is None else held * factor
 
 def _session_spend(rt: ShapeRuntime, app: AppCtx) -> float:
     return _priced(app, _held(rt, app))

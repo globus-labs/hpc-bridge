@@ -178,12 +178,45 @@ def _same_block(rt: ShapeRuntime | None, block: Block | None) -> TypeGuard[Shape
 
 def _earlier_block_work(app: AppCtx, shape: str, rt: ShapeRuntime) -> bool:
     """Work of ours sent on an EARLIER block of this shape is still out on the bound endpoint: a poll handle whose block
-    is not the current one (a reap, a rejection or a switch since it was sent), or a call still inside its sync-wait on
-    a runtime a release retired under it (`_released_waiting`). The new block's check can queue behind it — on a
-    single-worker block it does — so the new block may bill while it reads provisioning (`_provision`)."""
+    is not the current one (a reap, a rejection or a switch since it was sent), a call still inside its sync-wait or a
+    batch row sent on one (the runtime's counts beyond the block's own: `Block.waiting`, `Block.rows`), or a call still
+    inside its sync-wait on a runtime a release retired under it (`_released_waiting`). The new block's check can queue
+    behind it — on a single-worker block it does — so the new block may bill while it reads provisioning
+    (`_billed_behind`)."""
     if any(not _same_block(rt, h.block) for _, h in _live_task_handles(app, shape)):
         return True
+    if rt.inflight > rt.block.waiting or rt.batch_inflight > rt.block.rows:
+        return True
     return shape == DEFAULT_SHAPE and bool(_released_waiting(app))
+
+def _billed_behind(app: AppCtx, shape: str, rt: ShapeRuntime, *, checked: bool, answered: bool) -> bool:
+    """D9 (the user's clock decision of 2026-12-06; the modelling review's M5 P4): is this confirmed block, which
+    nothing has answered on, billed as warm all the same? Work we sent on an earlier block (`_earlier_block_work`) is
+    still out on the user endpoint its check went to: the check can queue behind that work — on a single-worker block
+    it does — and read provisioning while the block bills. The clock runs from the confirmation (`_provision`) while
+    that work is out, and after it ends to the latest the block it ran on could idle to: its idle window plus
+    _RELEASE_BOUND_S from the first call that finds the work ended (a call that returned in its sync-wait leaves no
+    stamp of its end), or to that call when no idle window is known. Not for a call that sent no check (`checked`: the
+    manager offline), a block that answered (`answered`, or `since`: the bill starts at its proof), a terminal verdict
+    (a `down` leaves no clock), nor a block whose request went to a user endpoint of its own (`Block.own_endpoint`: no
+    earlier work waits there)."""
+    blk = rt.block
+    if (not checked or answered or not _billable(rt) or not rt.spend_confirmed or blk.since is not None
+            or rt.confirmed_at is None or blk.own_endpoint or _terminal_failure(rt)):
+        return False
+    if _earlier_block_work(app, shape, rt):
+        blk.behind_until = None
+        return True
+    if rt.warm_since is None:   # it never started, or has been banked
+        return False
+    now = time.monotonic()
+    if blk.behind_until is None:   # the work has ended since the last call: the block it ran on idles on
+        idle = _idle_window(app)
+        blk.behind_until = now + idle + _RELEASE_BOUND_S if idle else now
+    if now < blk.behind_until:
+        return True
+    _bank_warm_interval(rt, app, until=blk.behind_until)
+    return False
 
 def _drain_shape_tasks(app: AppCtx, shape: str) -> None:
     """Drop a shape's still-RUNNING task handles — its block is going away (endpoint swap/stop/
@@ -272,10 +305,11 @@ async def _confirm_worker(app: AppCtx, shape: str, *, force: bool) -> BlockState
     # A task still running on this block IS liveness — the worker is demonstrably executing our work.
     # Trust it and skip the canary, which would otherwise queue behind the sole worker and (on timeout)
     # flip us to 'not warm', banking the spend clock while the block is still burning (#21). A synchronous
-    # dispatch still inside its sync-wait holds no handle but counts the same (rt.inflight). A task sent on an EARLIER
-    # block (one a release dropped, a reap or a rejection ended) is no news about this one: the check runs (M5 P4).
+    # dispatch still inside its sync-wait holds no handle but counts the same (`Block.waiting`), as does a batch row
+    # (`Block.rows`). Work sent on an EARLIER block (one a release dropped, a reap, a rejection or a switch ended) is no
+    # news about this one, whichever kind it is: the check runs (M5 P4; review round 1 of it, P1/P2).
     on_block = any(_same_block(rt, h.block) for _, h in _live_task_handles(app, shape))
-    if on_block or rt.inflight or rt.batch_inflight:   # a batch task is our work there too
+    if on_block or rt.block.waiting or rt.block.rows:
         rt.block.warm_confirmed_at = now
         rt.block.cold_since = None
         return "warm"
@@ -328,6 +362,7 @@ async def _confirm_worker(app: AppCtx, shape: str, *, force: bool) -> BlockState
         # dated from when the worker actually answered (it can predate this call by up to the runner's freshness
         # window), so the TTL, the idle clock and the reap estimate all measure from real proof
         rt.block.warm_confirmed_at = min(now, result.answered_at) if result.answered_at else now
+        rt.block.answer = result  # this block's own answer: what a first confirmation dates it by and names it from
         rt.transient_conflicts = 0
         rt.block.cold_since = None  # warm by any route: a later cold start of this block must not inherit a stale clock
         if rt.block.since is not None and rt.block.job is None and result.worker_job:
@@ -567,10 +602,9 @@ def _wrong_block_outcome(app: AppCtx, shape: str, runtime: ShapeRuntime | None, 
                      f"{_kicked_release_note(app)}", _release_bound(app, shape, rt), kicked=True)
         rt.reap.told = True  # this result tells it
         rt.transient_conflicts = 0
-        # The last worker to answer is the replacement's. A confirm that skips its canary (a call of this runtime still
-        # in its sync-wait, or a batch row, holds the block; a task handle of the block that is gone no longer does)
-        # dates the block by the last answer's job (_provision): make that this job, not the old block's, or the next
-        # guard would expect the block that is gone.
+        # The last worker to answer is the replacement's: the confirmation reads it as a block already answering
+        # (`kicked_up`), never as the old block's. (It names no block: a first confirmation takes its job from its own
+        # block's answer only, `Block.answer`.)
         prev = rt.last_canary if rt.last_canary is not None and rt.last_canary.ok else CanaryResult(ok=True)
         seen = at if at is not None else time.monotonic()  # when it refused (a polled handle's end), not when read
         rt.last_canary = dataclasses.replace(prev, worker_host=None, worker_job=refused.job, answered_at=seen)
@@ -837,14 +871,10 @@ async def _provision(
             billed_as = "warm"
         else:
             _bank_warm_interval(rt, app, until=bound)
-    # A confirmed block nothing has answered on yet, while work we sent on an EARLIER block (one a release dropped, a
-    # reap or a rejection ended) is still out on the endpoint: the new block's check can queue behind that work — on a
-    # single-worker block it does — and read provisioning while the block bills. Its clock starts at the confirmation
-    # and runs while that work is out (the user's clock decision of 2026-12-06, the modelling review's D9). Everywhere
-    # else the bill starts at the block's earliest proof (below). Never on a terminal verdict: a `down` leaves no clock.
-    behind = (checked and _billable(rt) and rt.spend_confirmed and rt.block.since is None
-              and rt.confirmed_at is not None and _earlier_block_work(app, shape, rt))
-    if behind and billed_as != "warm" and not _terminal_failure(rt):
+    # D9: a confirmed block nothing has answered on, billed as warm while its check may queue behind work of an earlier
+    # block (`_billed_behind`). Everywhere else the bill starts at the block's earliest proof (below).
+    behind = _billed_behind(app, shape, rt, checked=checked, answered=block == "warm")
+    if behind:
         billed_as = "warm"
     if billed_as == "warm":
         if rt.block.since is not None and rt.warm_since is None and rt.block.clock_stopped_at is not None:
@@ -855,12 +885,14 @@ async def _provision(
         rt.block.clock_stopped_at = None
     clock_was_off = rt.warm_since is None
     _settle_billing(rt, app, billed_as)
-    if behind and clock_was_off and rt.warm_since is not None and rt.confirmed_at is not None:
-        # (only the call that starts it: once none of that work is out, none of it comes back — new work goes out on
-        # this block — so the clock starts at the confirmation at most once)
-        rt.warm_since = min(rt.warm_since, rt.confirmed_at)
+    if (behind and clock_was_off and rt.block.behind_from is None and rt.warm_since is not None
+            and rt.confirmed_at is not None):
+        # D9's clock starts at the confirmation, once: a clock banked and started again meanwhile (a runner rebuild)
+        # runs on from then, never from the confirmation a second time
+        rt.warm_since = rt.block.behind_from = min(rt.warm_since, rt.confirmed_at)
     if block == "warm" and rt.block.since is None:  # a block first confirmed warm: its age (for its walltime) and job
-        answer = rt.last_canary if rt.last_canary is not None and rt.last_canary.ok else None
+        # its own answer only: the runtime's last check may be another block's (one a reap or a refusal found gone)
+        answer = rt.block.answer
         job = answer.worker_job if answer is not None else None
         now = time.monotonic()  # dated by its answer: a cached one may be older than this call
         answered = min(now, answer.answered_at) if answer is not None and answer.answered_at else now
@@ -1770,6 +1802,7 @@ def _fresh_block(app: AppCtx, shape: str, rt: ShapeRuntime) -> None:
     # own log names it from its start (the template's endpoint_setup line), which is how a stop finds that endpoint
     rt.user_endpoint_config["hpcb_block"] = secrets.randbelow(_BLOCK_MAX - 1) + 1
     rt.runner_stale = True
+    rt.block.own_endpoint = True   # its check queues behind no earlier block's work (_billed_behind)
 
 
 def _batch_rows_refusal(app: AppCtx, shape: str, what: str) -> str | None:

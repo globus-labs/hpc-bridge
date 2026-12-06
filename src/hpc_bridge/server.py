@@ -82,6 +82,7 @@ from .connect import (  # noqa: F401 - re-exported for imports; PATCH connect.di
 from .context import (  # noqa: F401 - re-exported: tools + tests import them from here
     DEFAULT_SHAPE,
     AppCtx,
+    Block,
     LeftBlock,
     SentCheck,
     ShapeRuntime,
@@ -872,9 +873,10 @@ def _block_answer(app: AppCtx, shape: str, rt: ShapeRuntime, state: ProvisionRes
             bounds = _billed_bounds_note(app, rt)
             notice = f"{notice}. {bounds}" if notice else bounds
             if spend_unit(app) == "node-hours":   # walk finding: a 0, then a null, on a billed block read as free
-                notice += (" (session_spend counts node-hours, an upper bound: no charge factor is configured for "
-                           "this facility, so it is not in the allocation's own units — the block is a billed "
-                           "allocation, not a free tier)")
+                why = ("no charge factor is configured for this facility" if app.charge_factor is None else
+                       "HPC_BRIDGE_CHARGE_FACTOR prices one facility, and this session has billed on more")
+                notice += (f" (session_spend counts node-hours: {why}, so it is not in the allocation's own units — "
+                           "the block is a billed allocation, not a free tier)")
     else:
         status = "provisioning"
         if rt.block.cold_since is None:  # start the grace clock on the first cold poll
@@ -2956,7 +2958,10 @@ async def _ready_session(
             if busy is None:
                 if agent_call:
                     app.sessions_waiting.add(session_id)   # handed back with the count
-                rt.inflight += 1  # the worker is about to be busy with this: a canary meanwhile is not a reap probe
+                # the worker is about to be busy with this: a canary meanwhile is not a reap probe — on this block only
+                # (`Block.waiting`: a reap during the wait starts another, which this call is no news about)
+                rt.inflight += 1
+                rt.block.waiting += 1
                 # The confirmed block's job: the command runs only there. Within CANARY_TTL_S no check ran first, so
                 # this guard is what keeps it off a replacement the user never confirmed (session_shell).
                 guard = warmth._new_guard(rt)
@@ -3095,7 +3100,7 @@ async def _dispatch_counted(
                 out = dispatch.failure_outcome(exc, "warm")
             else:  # still running past the sync-wait -> a poll handle, NOT a kill
                 async with app.lock:
-                    rt.inflight -= 1  # the handle takes over as the liveness signal, in the same locked step
+                    _hand_back(rt, sent_block)  # the handle takes over as the liveness signal, in the same locked step
                     counted = None
                     if not tracked():
                         return _released_under_outcome(app, None, runner.walltime)
@@ -3123,7 +3128,7 @@ async def _dispatch_counted(
         else:
             out = dispatch.complete_outcome(res, "warm")
         async with app.lock:
-            rt.inflight -= 1
+            _hand_back(rt, sent_block)
             counted = None
             if fut is not None:  # a future that failed on the client's side alone: the task may live on — evidence
                 warmth._keep_lost_command(app, shape, rt, fut, getattr(runner, "task_client", lambda: None)(),
@@ -3143,7 +3148,7 @@ async def _dispatch_counted(
             return out
     except asyncio.CancelledError:
         if counted is not None:  # cancelled before the count was handed back
-            rt.inflight -= 1
+            _hand_back(rt, sent_block)
             counted = None
             if agent_call and fut is not None and not fut.done() and tracked():  # still running and reachable
                 _register_task(app, shape, session_id, command, fut, runner.walltime, client_cancelled=True,
@@ -3151,7 +3156,7 @@ async def _dispatch_counted(
         raise
     finally:
         if counted is not None:  # an exception escaped before the count was handed back
-            counted.inflight -= 1
+            _hand_back(counted, sent_block)
         # the session is free for its next command: this one has returned, or is a poll handle that holds it now
         if agent_call:
             app.sessions_waiting.discard(session_id)
@@ -3160,10 +3165,17 @@ async def _dispatch_counted(
 def _uncount(app: AppCtx, rt: ShapeRuntime, session_id: str, *, agent_call: bool) -> None:
     """Hand back what `_ready_session` counted for a dispatch that never reached `_dispatch_counted`: something between
     them raised (a ledger write, an env's activation). Left, the session read as still waiting for good, with no task
-    to poll, and the shape's in-flight count leaked (review round 2)."""
-    rt.inflight -= 1
+    to poll, and the shape's in-flight count leaked (review round 2). Nothing awaits between the count and here, so the
+    block counted is still the shape's."""
+    _hand_back(rt, rt.block)
     if agent_call:
         app.sessions_waiting.discard(session_id)
+
+
+def _hand_back(rt: ShapeRuntime, block: Block) -> None:
+    """Hand back one dispatch's count (`_ready_session`): the runtime's, and the block's it went out on."""
+    rt.inflight -= 1
+    block.waiting = max(0, block.waiting - 1)
 
 
 @_fills_spend

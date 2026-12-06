@@ -1930,6 +1930,7 @@ def _send(app: AppCtx, run: _Run, rt: ShapeRuntime, b: dict[str, Any], index: in
     run.sent_block[key] = rt.block
     run.sent_job[key] = run.block_job
     rt.batch_inflight += 1
+    rt.block.rows += 1   # our work on THIS block: it vouches for no other (warmth._confirm_worker)
     tid = getattr(fut, "task_id", None)
     if tid:
         led.settle(bid, index, attempt, "in_flight", only_from=("in_flight",), sent_job=run.block_job,
@@ -2044,7 +2045,9 @@ def _drop(run: _Run, key: tuple[int, int]) -> None:
     run.futures.pop(key, None)
     run.guards.pop(key, None)
     run.sent_job.pop(key, None)
-    run.sent_block.pop(key, None)
+    block = run.sent_block.pop(key, None)
+    if block is not None and block.rows > 0:
+        block.rows -= 1
     rt = run.sent_on.pop(key, None)
     if rt is not None and rt.batch_inflight > 0:
         rt.batch_inflight -= 1

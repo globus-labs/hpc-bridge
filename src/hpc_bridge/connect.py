@@ -36,6 +36,7 @@ from .context import (
     SshLeft,
     _facility_shapes,
     _has_login_shape,
+    facility_key,
 )
 from .cost import spend_unit, spend_words
 from .discovery import discover_facility_details
@@ -661,10 +662,13 @@ class _Rebound:
     queued: int
     ssh_left: SshLeft | None
     here: str | None
+    # the session's figure is priced by a charge factor for another facility: a block billed here turns it to node-hours
+    factor_ends: bool = False
 
     def prior_note(self, *, same: bool) -> str:
         """What the re-bind did to the old binding's blocks, with the session spend so far (`_prior_note`)."""
-        return _prior_note(self.spend, self.unit, self.left, self.scheduler, same=same, old_mep=self.mep)
+        return _prior_note(self.spend, self.unit, self.left, self.scheduler, same=same, old_mep=self.mep,
+                           factor_ends=self.factor_ends)
 
 
 async def _rebind(app: AppCtx, facility: str, entry: CatalogEntry, fac) -> _Rebound:
@@ -682,6 +686,11 @@ async def _rebind(app: AppCtx, facility: str, entry: CatalogEntry, fac) -> _Rebo
     if compute is not None and old_mep:
         # the old binding is a facility endpoint: nothing cancels its block, which bills on — remember it (#178)
         left = warmth._leave_block(app, DEFAULT_SHAPE, compute, how="reconnect")
+    elif compute is not None:
+        # an SSH endpoint: a re-bind cancels nothing either (a stop does), so its block idles on to its latest end —
+        # banked there, as a facility endpoint's is (review round 1: it was banked to now), and never named here:
+        # `ssh_left` says what is left
+        warmth._leave_block(app, DEFAULT_SHAPE, compute, how="reconnect", remember=False)
     sched = getattr(app.facility, "scheduler", None)
     # an SSH endpoint's block and pilots: a re-bind cancels none of them (a stop does) — said, not "nothing billed"
     ssh_left = None if old_mep else warmth._ssh_left(compute)
@@ -714,8 +723,11 @@ async def _rebind(app: AppCtx, facility: str, entry: CatalogEntry, fac) -> _Rebo
     # The session-shell root follows the bound facility — else run_shell would use the local
     # ~/.hpc-bridge path on the remote node (same resolution as lifespan's).
     app.scratch_root = binding._resolve_scratch_root(fac)
+    # HPC_BRIDGE_CHARGE_FACTOR prices one facility's node-hours (cost._factor): a session priced on another one is told
+    # what a block billed here does to its figure
+    factor_ends = spend_unit(app) == "billing units" and bool(app.billed_on) and facility_key(app) not in app.billed_on
     return _Rebound(spend=prior_spend, unit=spend_unit(app), left=left, scheduler=sched, endpoint_id=old_eid,
-                    mep=old_mep, queued=queued_left, ssh_left=ssh_left, here=here)
+                    mep=old_mep, queued=queued_left, ssh_left=ssh_left, here=here, factor_ends=factor_ends)
 
 
 async def _bring_up_login(
@@ -888,19 +900,23 @@ def _left_checks_note(app: AppCtx, old_eid: str | None, queued: int, left: SshLe
 
 
 def _prior_note(spent: float, unit: str, left: LeftBlock | None, scheduler: str | None, *, same: bool,
-                old_mep: bool) -> str:
+                old_mep: bool, factor_ends: bool = False) -> str:
     """What a re-bind did to the previous binding's blocks, with the session spend so far, in its unit (the re-bind
     keeps it: the next answers' session_spend says the same figure, or more). An SSH facility's shapes are
     closed (nothing is cancelled: `_left_checks_note` says what is left); a facility endpoint's block is NOT — nothing
     here cancels it (#178): it bills until that facility's idle-release, so the note names it (and a stop on the same
-    endpoint names it again)."""
+    endpoint names it again). `factor_ends`: the figure is priced by a charge factor of another facility, which never
+    prices this one's node-hours (cost._factor) — said."""
+    factor = ("HPC_BRIDGE_CHARGE_FACTOR prices a node-hour of one facility, and this session has billed on another: "
+              "once a block bills here, session_spend counts the whole session in node-hours. ") if factor_ends else ""
     if not old_mep:
-        return f"the previous facility's shapes were closed (session spend so far {spend_words(spent, unit)}). "
+        return f"the previous facility's shapes were closed (session spend so far {spend_words(spent, unit)}). {factor}"
     where = "this endpoint" if same else "the previous facility's endpoint"
     note = f"the previous session on {where} was closed (session spend so far {spend_words(spent, unit)})"
     if left is None:
-        return note + ". "
-    return f"{note}, but {_left_block_clause(left, scheduler)}" + ("; stop_endpoint names it. " if same else ". ")
+        return f"{note}. {factor}"
+    return (f"{note}, but {_left_block_clause(left, scheduler)}" + ("; stop_endpoint names it. " if same else ". ")
+            + factor)
 
 
 async def _connect_mep(app: AppCtx, facility: str, fac, *, left: bool = False) -> ConnectFacilityResult:

@@ -60,6 +60,23 @@ class Block:
     # switch starts a fresh Block, so a reservation never stands for a later block (review round 3 of the 2026-12-06
     # sweep fix: a closed envelope's was moved onto one).
     reservation: str | None = None
+    # Our work out on THIS block: calls still inside their sync-wait (`waiting`, counted with ShapeRuntime.inflight)
+    # and batch rows (`rows`, with ShapeRuntime.batch_inflight). Only these vouch for it without a check
+    # (warmth._confirm_worker); the runtime's counts beyond them went out on an earlier block
+    # (warmth._earlier_block_work).
+    waiting: int = 0
+    rows: int = 0
+    # The last check a worker of THIS block answered: what a first confirmation dates the block by and takes its job
+    # from (warmth._provision) — never a check another block answered (the runtime's `last_canary` may be one).
+    answer: CanaryResult | None = None
+    # The block's request went to a compute user endpoint of its own (warmth._fresh_block): no work of an earlier block
+    # waits there, so its check never queues behind any (warmth._billed_behind).
+    own_endpoint: bool = False
+    # D9's clock (warmth._billed_behind): where it was started, at the confirmation (set once: a clock banked and
+    # started again meanwhile is never dated back twice), and — once the earlier work it ran for has ended — the
+    # latest the block that work ran on could idle to, where it is banked.
+    behind_from: float | None = None
+    behind_until: float | None = None
 
 
 @dataclass
@@ -609,6 +626,10 @@ class AppCtx:
     # A billed block's spend clock has started in this session (cost._settle_billing): from then on its figure is
     # never 0 (cost._MIN_BILLED_S), which read as free. Never cleared, as `released_spend` is not.
     billed_block_seen: bool = False
+    # The facilities (`facility_key`) whose blocks' spend clocks have started in this session (cost._settle_billing):
+    # HPC_BRIDGE_CHARGE_FACTOR prices a node-hour of ONE facility, so once a second one's blocks have billed, the
+    # session's figure is node-hours (cost.spend_unit). Never cleared, as `released_spend` is not.
+    billed_on: set[str] = field(default_factory=set)
     # Compute runtimes dropped (a teardown's release step, a re-bind) while a dispatch was still inside its sync-wait on
     # them: the dispatch's command is on the endpoint, so a stop must still see it — while that endpoint is the bound
     # one (warmth._retain_inflight; server._block_work).
@@ -778,6 +799,11 @@ def scheduler_of(app: AppCtx) -> str:
     own (a facility endpoint's registry entry: `MEPFacility.scheduler`, Polaris is PBS), else Slurm."""
     return str(getattr(getattr(app.facility, "profile", None), "scheduler", None)
                or getattr(app.facility, "scheduler", None) or "slurm")
+
+def facility_key(app: AppCtx) -> str:
+    """The bound facility, as the envelopes (jobs) and the session's spend (cost) key it: the machine connect_facility
+    bound, else the facility's own name, else its endpoint id."""
+    return str(app.machine or getattr(app.facility, "name", None) or app.state.endpoint_id or "local")
 
 def _no_facility_bound(app: AppCtx) -> bool:
     """Nothing is bound: the facility is the server's IMPLICIT local default (no machine pinned or connected, local

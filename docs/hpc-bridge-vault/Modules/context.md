@@ -24,6 +24,12 @@ each is reset in one line:
   the modelling review's M1 C2): evidence carries the record it was gathered on (`TaskHandle.block`, a batch row's
   `_Run.sent_block`, the probe's words in `probe_said`), and `warmth._same_block` — `rt.block is block` — is the one
   rule for whether it is news about the shape's block. `block_epoch` (bumped by a switch) is read for wording only.
+  The block also keeps what is out on it and what it answered (review round 1, 2026-12-06): `waiting` (calls in their
+  sync-wait, beside the runtime's `inflight`) and `rows` (batch rows, beside `batch_inflight`). The runtime's counts
+  beyond them went out on an earlier block. `answer` is the last check a worker of it answered, which a first
+  confirmation dates it by and names it from. `own_endpoint` is set when its request went to a compute user endpoint
+  of its own (`warmth._fresh_block`). `behind_from` / `behind_until` are D9's clock: where it started, and the latest
+  it bills to once the earlier work has ended (`warmth._billed_behind`).
 - `reap` (`Reap`): why the block is presumed or known gone (`why`), whether the agent was `told`, and whether a check
   found it (`kicked`). `_mark_reaped` sets `Reap(why, kicked=…)`; a confirmation sets `Reap()`.
 - `switch` (`Switch`): what a switch since the last confirmation left (`terms`, `left`, `reap_terms`, `size_moved`,
@@ -35,6 +41,12 @@ each is reset in one line:
 
 None of it is written to disk: `ShapeRuntime` is built only in memory (`warmth._shape_runtime`, `connect`'s terms
 preview), and what reaches the ledger and the state files are values read from it (a job id, a time), not the record.
+
+**The session's spend (2026-12-06, decision #8 and its review round 1).** `AppCtx.released_spend` holds the node-hours
+of every block a binding let go, on any binding, and nothing clears it. `AppCtx.billed_block_seen` keeps a block seen
+up from ever reading 0. `AppCtx.billed_on` is the set of facilities whose blocks' clocks have started, by
+`facility_key(app)`: the machine connect bound, else the facility's name, else its endpoint id. That is the key the
+envelopes use ([[jobs]] imports it from here). [[cost]] `_factor` prices the figure only while one facility is in it.
 
 **Configs read from the cache (2026-10-29).** `AppCtx.from_cache` marks the facility ids whose `session_facilities`
 config the cache rung read from `facilities.json` (id → the `ssh_host` the call named, None when found under the id). It
