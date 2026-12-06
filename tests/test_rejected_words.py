@@ -552,7 +552,7 @@ async def test_a_refusal_only_the_log_saw_keeps_the_block_provisioning_and_the_s
                 f"{_LIKELY} Tell the user what the reply says") in res.notice
             # nothing is voided on a log read: spend stays confirmed, no rejection is recorded, and the check it was
             # sent for is the one still waited on (no new one sent)
-            assert rt.spend_confirmed is True and rt.rejected is None and len(runner.checks) == 1
+            assert rt.spend_confirmed is True and rt.rejection is None and len(runner.checks) == 1
             assert (await _ensure_endpoint_up(app)).status == "provisioning"
         stop = await _stop_endpoint(app)
         stops.append((stop.status, stop.spend_stopped, stop.notice))

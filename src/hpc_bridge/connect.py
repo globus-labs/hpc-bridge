@@ -1,10 +1,11 @@
 """The connect flow (split step 10, 2026-09-03): bind a facility and bring up its free login shape.
 
-`_connect_facility` is the entry point the agent drives: the Globus login gate FIRST (before the registry
-read and any SSH), then the resolution ladder — explicit details this session → the registry → the local
-BYO cache → the SSH probe (`_propose_or_ask`, which proposes a config for the user to confirm) — then the
-switch of shapes/state to the bound facility, the attach (`_connect_mep`, identity-blind) or the
-bootstrap, and the allocation listing over the login shape. `_commit_proven_facility` writes a BYO
+`_connect_facility` is the entry point the agent drives (`_connect`, one function per step): the Globus login gate
+FIRST (`_login_gate`, before the registry read and any SSH), then the resolution ladder (`_resolve_entry`) — explicit
+details this session → the registry → the local BYO cache → the SSH probe (`_propose_or_ask`, which proposes a config
+for the user to confirm) — then the switch of shapes/state to the bound facility (`_rebind`), the attach
+(`_connect_mep`, identity-blind) or the bootstrap (`_bring_up_login`), and the allocation listing over the login shape
+(`_finish`). `_commit_proven_facility` writes a BYO
 config to the local cache only once the login-shape canary has answered; `_drop_failed_details` drops one whose
 bring-up failed on the login node before that, so a connect without details resolves the facility afresh instead of
 running it again; `_drop_cached_config` drops a config read from the cache whose bring-up failed or handed off, so the
@@ -48,7 +49,7 @@ from .facility.remote import (
     key_accepted_second_factor_pending,
     offers_one_time_code,
 )
-from .lifecycle import EndpointState, ensure_warm
+from .lifecycle import EndpointState, ProvisionResult, ensure_warm
 from .models import BlockTerms, ConnectFacilityResult, FacilityDetails, validate_host
 from .notices import (
     _block_terms,
@@ -378,167 +379,24 @@ async def _connect(
     app: AppCtx, facility: str, ssh_host: str | None, details: FacilityDetails | None,
     *, run_login: LoginRunner, failed: FailedDetails | None, carried: str = "",
 ) -> ConnectFacilityResult | _Again:
-    """The connect flow; `_Again` when a connect without details= finds, once it holds the lock, that the session's
-    config it resolved is no longer the session's (`_connect_facility` then resolves again). `carried`: the login note
-    an earlier pass made."""
-    # Globus login gate — FIRST, before the catalog read and before any SSH. Every non-`unsupported`
-    # outcome needs Globus (the SSH path seeds the endpoint's credential from our token storage; the
-    # MEP path dispatches with it) — and, found in review, constructing the Compute SDK Client for
-    # the catalog on a fresh install would run the SDK's OWN command-line login: a URL on stdout and
-    # input() on stdin — i.e. the MCP transport. A phase, not a prompt: the agent shows the link, the
-    # user's browser completes it, the next call proceeds. (login_required() is a local SQLite read; the check that
-    # the stored login still works adds a token refresh only for an access token past its expiry.)
+    """The connect flow: the Globus login gate, the configuration to bring up (`_resolve_entry`), the facility built
+    from it, then, under the lock, the re-bind (`_rebind`) and either the attach of a facility endpoint (`_connect_mep`)
+    or the bring-up of the login shape (`_bring_up_login`), and the answer (`_finish`). `_Again` when a connect without
+    details= finds, once it holds the lock, that the session's config it resolved is no longer the session's
+    (`_connect_facility` then resolves again). `carried`: the login note an earlier pass made."""
     app.proposed_facility = None  # a draft belongs to the connect that made it: this one proposes again, or doesn't
     if ssh_host:
         try:
             ssh_host = validate_host(ssh_host)
         except ValueError as exc:
             return ConnectFacilityResult(phase="failed", facility=facility, notice=f"hpc-bridge error: {exc}")
-    # A stored login Globus refuses to renew is gated like a missing one (live 2026-10-14: it passed, the MEP attach
-    # said only "template not readable", and an SSH bootstrap would copy the dead token to the login node); a check
-    # that cannot reach Globus carries on as before.
-    verdict = (await login_gate._stored_login(app.login_flow))[0] if app.login_flow is not None else "works"
-    if app.login_flow is not None and verdict in ("missing", "expired"):
-        why = login_gate.EXPIRED_WHY if verdict == "expired" else None
-        start, status = await login_gate._start_login_and_wait(app.login_flow)
-        if status != "done":
-            return _needs_login_result(facility, start, app.login_flow.error,
-                                       waited_s=config.login_wait_s() if status == "waiting" else None, why=why)
-        # the browser flow completed while we waited — carry straight on with the connection, but NAME the
-        # identity that landed: on this (most common) path nothing else would (security review B-02). A new login may
-        # be another identity, and runners hold the old token: forget both first, as authenticate() does.
-        warmth._forget_identity_verdicts(app)
-        login_note = (carried + "Globus login landed" + await login_gate._as_identity()
-                      + (login_gate.REPLACED if why else "") + ". ")
-    else:
-        login_note = carried
-    entry: CatalogEntry | None = None
-    directive_note = ""  # how the details' scheduler_options were written as directives, said back
-    session_scoped = False  # a connect without details= took this session's own config (or put the cache's there)
-    # Resolve the entry: a session-local one the agent already supplied wins; else the catalog. An
-    # index error is treated as "unresolved" (the agent can still supply details), not a hard fail.
-    if details is not None:
-        # An explicit details= is a (re)definition — it OVERRIDES any cached session entry or catalog
-        # match, so a correction after discovery actually takes effect. Previously the cached entry
-        # (frozen on the FIRST call — even one that later failed) silently won, so a wrong field could
-        # never be fixed and stranded the whole session (seen live on Midway).
-        if details.env_setup is None:
-            # env_setup is optional after a proposal: the proposal's line is used, never an agent's copy of it
-            draft = app.proposed_drafts.get(facility)
-            # the advice says what a connect without details does from HERE (this session may keep a config for it)
-            if draft is None or draft.env_setup is None:
-                return ConnectFacilityResult(
-                    phase="failed", facility=facility,
-                    notice=("details= has no env_setup and there is no proposal for this facility to take it from. "
-                            f"Give env_setup; otherwise {_without_details(app, facility, details.ssh_host)}. Nothing "
-                            "was started."))
-            if draft.ssh_host != details.ssh_host:
-                return ConnectFacilityResult(
-                    phase="failed", facility=facility,
-                    notice=(f"details= has no env_setup, and the proposal for {facility!r} was for {draft.ssh_host!r}, "
-                            f"not {details.ssh_host!r}: its env_setup may not fit. Give env_setup; otherwise "
-                            f"{_without_details(app, facility, details.ssh_host)}. Nothing was started."))
-            details = details.model_copy(update={"env_setup": draft.env_setup})
-        if details.partitions is None:
-            # what the probe saw of each partition rides the proposal: kept server-side like its env_setup, so a
-            # details= that leaves it out (as the proposal asks) still sizes the block by it (hpc_bridge.resources)
-            draft = app.proposed_drafts.get(facility)
-            if draft is not None and draft.partitions and draft.ssh_host == details.ssh_host:
-                details = details.model_copy(update={"partitions": draft.partitions})
-        try:
-            # scheduler_options as the submit script carries them (a bare "-l …" gets the scheduler's prefix), said back
-            details, rewrites = binding._directive_details(details)
-            entry = binding._entry_from_details(facility, details)
-        except Exception as exc:  # noqa: BLE001 - bad details -> structured failure, not a crash
-            return ConnectFacilityResult(
-                phase="failed",
-                facility=facility,
-                notice=f"invalid facility details: {type(exc).__name__}: {exc}"[:_DETAILS_ERROR_CAP],
-            )
-        directive_note = _directive_note(rewrites)
-        if directive_note:  # kept until a result carries it (a needs_preauth first is resumed with no details)
-            app.directive_notes[facility] = directive_note
-        else:
-            app.directive_notes.pop(facility, None)
-        # this session's config, kept from here so a connect while it comes up keeps polling it (and a one-time-code
-        # handoff resumes it); on disk only once PROVEN (below); dropped if it fails on the login node first
-        app.session_facilities[facility] = entry
-        app.from_cache.pop(facility, None)       # the session's config is this one, not the cache's
-        app.failed_details.pop(facility, None)  # a new config replaces the one that failed
-        app.details_started.discard(facility)   # …and has not started yet
-        if details.ssh_host:  # persist for LOCAL DISCOVERY — but only once the login shape is PROVEN warm
-            app.pending_facility_cache[facility] = (details.ssh_host, details.model_dump(mode="json"))
-    else:
-        if failed is not None and not ssh_host:
-            ssh_host = failed.ssh_host  # the host the dropped details= named: the facility is resolved afresh for it
-        entry = app.session_facilities.get(facility)  # never the dropped config: _drop_failed_details took it out
-        if entry is not None and ssh_host and ssh_host != entry.ssh_host:
-            # the call names another host than the config this session keeps: resolved afresh for that host, never the
-            # kept config silently (Perlmutter report 2026-10-29, #1: a retry naming the facility's own host went to the
-            # kept config's dead login node again)
-            entry = None
-        if entry is None and not ssh_host:
-            ssh_host = app.from_cache.get(facility)  # a config read from facilities.json and dropped: that record again
-        session_scoped = entry is not None  # read before the lock: checked again once it is held (below)
-        # the rewrite of the session's own config, said until a result carries it — never a dropped config's (its note
-        # went with it: _drop_failed_details)
-        directive_note = app.directive_notes.get(facility, "") if entry is not None else ""
-        lead = _failed_details_lead(facility, failed) if failed is not None else ""
-        registry_error: Exception | None = None
-        if entry is None:
-            # THE REGISTRY WINS for any catalogued id (decision 2026-09-03: curated entries are the stable
-            # ones). Found live: the maintainer's local cache held an SSH-era `globus1` config that would
-            # have shadowed the registry's MEP entry and silently taken the SSH path.
-            try:
-                entry = await binding.make_catalog().get(facility)
-            except Exception as exc:  # noqa: BLE001 - registry unreachable -> the cache may still serve
-                registry_error = exc
-        if entry is None:
-            # LOCAL DISCOVERY: a previously-confirmed BYO config for this host, cached to disk (keyed on
-            # ssh_host, canonical; facility id as fallback) — only for facilities the registry does NOT
-            # know (or when it is unreachable). Used with NO SSH probe; bootstrap then reuses the online
-            # endpoint over the web. A stale/invalid cache falls through to the probe.
-            cached = binding._facility_store().get(ssh_host or facility)
-            if cached is not None and ssh_host and cached.get("ssh_host") != ssh_host:
-                # a record whose host is not the host it is filed under must never redirect the bootstrap (C-5)
-                cached = None
-            if cached is not None:
-                try:
-                    cached_details, rewrites = binding._directive_details(FacilityDetails(**cached))
-                    entry = binding._entry_from_details(facility, cached_details)
-                    _forget_kept_config(app, facility)  # one kept for another host (the call named this one)
-                    app.session_facilities[facility] = entry
-                    app.from_cache[facility] = ssh_host
-                    session_scoped = True
-                    directive_note = _directive_note(rewrites)  # a bare option cached by an earlier plugin
-                    if directive_note:
-                        app.directive_notes[facility] = directive_note
-                except binding.SchedulerOptionsError:  # cached before such lines were refused: offered back, without
-                    # them, for the user to confirm — "with ssh_host=" would re-read this same record (keyed on it);
-                    # after a dropped details=, it opens with what failed, as a probe's proposal does
-                    return _cached_refusal_proposal(app, facility, FacilityDetails(**cached), lead=lead)
-                except Exception:  # noqa: BLE001 - stale/invalid cached config
-                    entry = None
-        if entry is None and registry_error is not None:
-            # the registry, not the facility: say so in the service's words, and put "connect again" first — a
-            # catalogued facility (polaris, reached through its own endpoint) is no SSH cluster to probe instead
-            return await _propose_or_ask(
-                facility, ssh_host,
-                f"the facility registry (a Globus Search index) is unavailable — "
-                f"{binding.registry_outage(registry_error)}. That is the registry, not {facility!r}: if it is a "
-                "catalogued facility, connect_facility again once the registry is back (a maintenance window is "
-                "usually short). To use a cluster you bring instead, give its SSH host (ssh_host=… or "
-                "HPC_BRIDGE_SSH_HOST) to probe it, or supply details= directly.", app=app,
-                proposal_lead=lead)
-        if entry is None:
-            # the registry answered and knows no such facility, and no record is cached: the reuse ladder's facility
-            # endpoint rung does not apply, so our own endpoint for the host is asked for before any SSH (`reattach`)
-            return await _propose_or_ask(
-                facility, ssh_host,
-                f"{facility!r} isn't in the catalog. Give me its SSH host (ssh_host=… or "
-                "HPC_BRIDGE_SSH_HOST) and I'll probe the login node to propose a config, or supply "
-                "details= directly (or list_facilities() if you meant a catalogued one).", app=app,
-                proposal_lead=lead, reattach=True)
+    login_note = await _login_gate(app, facility, carried)
+    if isinstance(login_note, ConnectFacilityResult):
+        return login_note
+    resolved = await _resolve_entry(app, facility, ssh_host, details, failed)
+    if isinstance(resolved, ConnectFacilityResult):
+        return resolved
+    entry = resolved.entry
     reason = binding._unsupported_entry_reason(entry)
     if reason is None and entry.allocation is not None and entry.allocation.parser not in PARSERS:
         reason = (
@@ -565,7 +423,7 @@ async def _connect(
             notice=f"hpc-bridge error: {type(exc).__name__}: {exc}"[:500],
         )
     async with app.lock:  # switch facilities: drop the old shapes/endpoint, bind the new one
-        if session_scoped and app.session_facilities.get(facility) is not entry:
+        if resolved.session_scoped and app.session_facilities.get(facility) is not entry:
             # another connect changed this session's config for the facility while this one waited for the lock (it
             # dropped a failed one, or a details= replaced it): nothing is touched, and the connect resolves again
             return _Again(login_note)
@@ -577,117 +435,363 @@ async def _connect(
                 notice=("a teardown of the current endpoint is still running on its login node. Call "
                         "teardown_endpoint to wait for it (it reports 'down' when done), then connect_facility again."),
             )
-        app.teardown_task = None  # a FINISHED teardown's result belongs to the endpoint this connect replaces
-        # A pending one-time-code handoff belongs to the previous binding: complete_preauth must not open a
-        # connection to it and tell the agent to re-connect there, dropping this facility (review 2026-09-05 #3).
-        app.pending_preauth = None
-        app.preauth_resume = None
-        compute, old_eid, old_mep = app.shapes.get(DEFAULT_SHAPE), app.state.endpoint_id, not _has_login_shape(app)
-        left = None
-        if compute is not None and old_mep:
-            # the old binding is a facility endpoint: nothing cancels its block, which bills on — remember it (#178)
-            left = warmth._leave_block(app, DEFAULT_SHAPE, compute, how="reconnect")
-        sched = getattr(app.facility, "scheduler", None)
-        # an SSH endpoint's block and pilots: a re-bind cancels none of them (a stop does) — said, not "nothing billed"
-        ssh_left = None if old_mep else warmth._ssh_left(compute)
-        if ssh_left is None and not old_mep and old_eid is not None:
-            # an earlier re-bind left it and dropped the shape it was read from: name it again (the live polaris run's
-            # follow-up connect fell back to "a check … may still be queued")
-            ssh_left = app.ssh_left.get(old_eid)
-        if ssh_left is not None and old_eid is not None:  # until a confirmation or a stop there (warmth, server)
-            app.ssh_left[old_eid] = ssh_left
-        prior_spend = _drop_all_shapes(app, bank=True)  # the old endpoint's runners and handles are gone
-        # …and a repair of it, cancelled there: unwound before this binding brings anything up (review round 2)
-        await warmth._settle_env_repairs(app)
-        # tasks of ours the old SSH endpoint may still hold (#24): they can start a block there after this connect
-        queued_left = 0 if old_mep or old_eid is None else warmth._unresolved_count(
-            app, old_eid, await warmth._read_checks(old_eid, 2.0))
-        # Blocks a facility stop, detach or switch left belong to THAT endpoint: a reconnect to it keeps them (the next
-        # stop still names them); a bind to any other endpoint drops them, and the account its identity was mapped to.
-        here = None if "login" in _facility_shapes(fac) else getattr(fac, "endpoint_id", None)
-        app.left_blocks = [b for b in app.left_blocks if here is not None and b.endpoint_id == here]
-        app.billed_to = {k: t for k, t in app.billed_to.items() if here is not None and k[0] == here}
-        app.job_seen_since = {k: t for k, t in app.job_seen_since.items() if here is not None and k[0] == here}
-        if not app.left_blocks and (here is None or here != old_eid):
-            app.worker_user = None
-        app.facility = fac
-        app.bound_entry = entry   # what this binding was built from: only its pending config may be committed as proven
-        app.dropped_binding = None  # a new facility object: what a dropped config's bring-up refused is behind it
-        app.machine = facility
-        # where this binding's default partition and account come from, for every block's terms (BlockTerms)
-        app.terms_origin = binding._terms_origin(entry, discovered=_discovered_partition(app, facility, entry))
-        # The session-shell root follows the bound facility — else run_shell would use the local
-        # ~/.hpc-bridge path on the remote node (same resolution as lifespan's).
-        app.scratch_root = binding._resolve_scratch_root(fac)
+        old = await _rebind(app, facility, entry, fac)
         if not _has_login_shape(app):  # a facility-run multi-user endpoint: attach, don't provision
-            checks_note = _left_checks_note(app, old_eid, queued_left, ssh_left)
+            checks_note = _left_checks_note(app, old.endpoint_id, old.queued, old.ssh_left)
             # blocks an EARLIER server left on it, from their records (no scheduler channel here): named, never billed
-            mep_note = earlier.mep_left(app, here)
-            res = await _connect_mep(app, facility, fac, left=bool(checks_note or mep_note) or left is not None)
+            mep_note = earlier.mep_left(app, old.here)
+            res = await _connect_mep(app, facility, fac, left=bool(checks_note or mep_note) or old.left is not None)
             if res.phase == "needs_account":  # attached, on another config: the details= that failed is history
                 app.failed_details.pop(facility, None)
-            if prior_spend != 0 or left is not None:  # the number (or its 'not known'), and a block left billing
-                res.notice = _prior_note(prior_spend, left, sched, same=here is not None and here == old_eid, old_mep=old_mep) + (res.notice or "")  # noqa: E501
+            if old.spend != 0 or old.left is not None:  # the number (or its 'not known'), and a block left billing
+                same = old.here is not None and old.here == old.endpoint_id
+                res.notice = old.prior_note(same=same) + (res.notice or "")
             res.notice = login_note + presets_note + checks_note + mep_note + (res.notice or "")
             return res
-        # An MFA facility (curated `auth_method: mfa-otp`) with no shared connection yet: don't burn a failing
-        # SSH attempt (and a fail2ban strike) to learn what the entry already says — hand off first. But ONLY
-        # a bootstrap needs SSH: reuse asks the web service whether our endpoint is online and the login shape
-        # runs over AMQP. So the reuse check comes first — live 2026-09-04 the code was requested, typed, and
-        # then never used, because the very next step found the endpoint online (zero-SSH reconnect).
-        target = getattr(getattr(fac, "cli", None), "target", None)
-        if getattr(entry, "auth_method", None) == "mfa-otp" and target is not None \
-                and not await asyncio.to_thread(_master_alive, target):
-            online = await _online_endpoint(fac)
-            if online is None:
-                app.pending_preauth = (facility, target)
-                app.preauth_resume = f"connect_facility({facility!r})"
-                return _needs_preauth_result(facility, target, otp_ok=True)
-            app.state = EndpointState(endpoint_id=online, reused=True)  # _provision then skips the bootstrap
+        block = await _bring_up_login(app, facility, entry, fac)
+        if isinstance(block, ConnectFacilityResult):
+            return block
+    return await _finish(app, facility, entry, fac, block, old,
+                         lead=login_note + presets_note + resolved.directive_note, run_login=run_login)
+
+
+async def _login_gate(app: AppCtx, facility: str, carried: str) -> str | ConnectFacilityResult:
+    """The Globus login gate — FIRST, before the catalog read and before any SSH: the login note that opens the answer
+    (`carried`, and the identity a login that landed while this call waited landed as), or the needs_login answer.
+
+    Every non-`unsupported` outcome needs Globus (the SSH path seeds the endpoint's credential from our token storage;
+    the MEP path dispatches with it) — and, found in review, constructing the Compute SDK Client for the catalog on a
+    fresh install would run the SDK's OWN command-line login: a URL on stdout and input() on stdin — i.e. the MCP
+    transport. A phase, not a prompt: the agent shows the link, the user's browser completes it, the next call
+    proceeds. (login_required() is a local SQLite read; the check that the stored login still works adds a token
+    refresh only for an access token past its expiry.)"""
+    # A stored login Globus refuses to renew is gated like a missing one (live 2026-10-14: it passed, the MEP attach
+    # said only "template not readable", and an SSH bootstrap would copy the dead token to the login node); a check
+    # that cannot reach Globus carries on as before.
+    verdict = (await login_gate._stored_login(app.login_flow))[0] if app.login_flow is not None else "works"
+    if app.login_flow is None or verdict not in ("missing", "expired"):
+        return carried
+    why = login_gate.EXPIRED_WHY if verdict == "expired" else None
+    start, status = await login_gate._start_login_and_wait(app.login_flow)
+    if status != "done":
+        return _needs_login_result(facility, start, app.login_flow.error,
+                                   waited_s=config.login_wait_s() if status == "waiting" else None, why=why)
+    # the browser flow completed while we waited — carry straight on with the connection, but NAME the identity that
+    # landed: on this (most common) path nothing else would (security review B-02). A new login may be another
+    # identity, and runners hold the old token: forget both first, as authenticate() does.
+    warmth._forget_identity_verdicts(app)
+    return (carried + "Globus login landed" + await login_gate._as_identity()
+            + (login_gate.REPLACED if why else "") + ". ")
+
+
+@dataclass(frozen=True)
+class _Resolved:
+    """The configuration a connect resolved (`_resolve_entry`), before anything is bound."""
+
+    entry: CatalogEntry
+    directive_note: str   # how its scheduler_options were written as directives, said back ("" when none was)
+    session_scoped: bool  # this session's own config (a connect without details= took it, or put the cache's there)
+
+
+async def _resolve_entry(
+    app: AppCtx, facility: str, ssh_host: str | None, details: FacilityDetails | None, failed: FailedDetails | None,
+) -> _Resolved | ConnectFacilityResult:
+    """Which configuration this connect brings up — or the answer when there is none to bring up yet (a refused
+    details=, a proposal, a question for the SSH host). An explicit details= is a (re)definition that overrides every
+    other rung (`_details_entry`); without it, the resolution ladder (`_ladder_entry`)."""
+    if details is not None:
+        return _details_entry(app, facility, details)
+    return await _ladder_entry(app, facility, ssh_host, failed)
+
+
+def _details_entry(app: AppCtx, facility: str, details: FacilityDetails) -> _Resolved | ConnectFacilityResult:
+    """The configuration given with details=, kept by this session from here on — or why it is refused. It OVERRIDES
+    any cached session entry or catalog match, so a correction after discovery actually takes effect. Previously the
+    cached entry (frozen on the FIRST call — even one that later failed) silently won, so a wrong field could never be
+    fixed and stranded the whole session (seen live on Midway). What it leaves out of a proposal (env_setup, the
+    partitions seen) comes from that proposal."""
+    if details.env_setup is None:
+        # env_setup is optional after a proposal: the proposal's line is used, never an agent's copy of it
+        draft = app.proposed_drafts.get(facility)
+        # the advice says what a connect without details does from HERE (this session may keep a config for it)
+        if draft is None or draft.env_setup is None:
+            return ConnectFacilityResult(
+                phase="failed", facility=facility,
+                notice=("details= has no env_setup and there is no proposal for this facility to take it from. "
+                        f"Give env_setup; otherwise {_without_details(app, facility, details.ssh_host)}. Nothing "
+                        "was started."))
+        if draft.ssh_host != details.ssh_host:
+            return ConnectFacilityResult(
+                phase="failed", facility=facility,
+                notice=(f"details= has no env_setup, and the proposal for {facility!r} was for {draft.ssh_host!r}, "
+                        f"not {details.ssh_host!r}: its env_setup may not fit. Give env_setup; otherwise "
+                        f"{_without_details(app, facility, details.ssh_host)}. Nothing was started."))
+        details = details.model_copy(update={"env_setup": draft.env_setup})
+    if details.partitions is None:
+        # what the probe saw of each partition rides the proposal: kept server-side like its env_setup, so a
+        # details= that leaves it out (as the proposal asks) still sizes the block by it (hpc_bridge.resources)
+        draft = app.proposed_drafts.get(facility)
+        if draft is not None and draft.partitions and draft.ssh_host == details.ssh_host:
+            details = details.model_copy(update={"partitions": draft.partitions})
+    try:
+        # scheduler_options as the submit script carries them (a bare "-l …" gets the scheduler's prefix), said back
+        details, rewrites = binding._directive_details(details)
+        entry = binding._entry_from_details(facility, details)
+    except Exception as exc:  # noqa: BLE001 - bad details -> structured failure, not a crash
+        return ConnectFacilityResult(
+            phase="failed",
+            facility=facility,
+            notice=f"invalid facility details: {type(exc).__name__}: {exc}"[:_DETAILS_ERROR_CAP],
+        )
+    directive_note = _directive_note(rewrites)
+    if directive_note:  # kept until a result carries it (a needs_preauth first is resumed with no details)
+        app.directive_notes[facility] = directive_note
+    else:
+        app.directive_notes.pop(facility, None)
+    # this session's config, kept from here so a connect while it comes up keeps polling it (and a one-time-code
+    # handoff resumes it); on disk only once PROVEN (_commit_proven_facility); dropped by _drop_failed_details if it
+    # fails on the login node before that
+    app.session_facilities[facility] = entry
+    app.from_cache.pop(facility, None)       # the session's config is this one, not the cache's
+    app.failed_details.pop(facility, None)  # a new config replaces the one that failed
+    app.details_started.discard(facility)   # …and has not started yet
+    if details.ssh_host:  # persist for LOCAL DISCOVERY — but only once the login shape is PROVEN warm
+        app.pending_facility_cache[facility] = (details.ssh_host, details.model_dump(mode="json"))
+    return _Resolved(entry, directive_note, session_scoped=False)
+
+
+async def _ladder_entry(
+    app: AppCtx, facility: str, ssh_host: str | None, failed: FailedDetails | None,
+) -> _Resolved | ConnectFacilityResult:
+    """The resolution ladder, for a connect without details=: this session's own config (never a dropped one, nor one
+    for another host than the call names) → the registry, which wins for any catalogued id → the local BYO cache (a
+    config proven earlier, keyed on ssh_host) → the SSH probe, which proposes a config (`_propose_or_ask`). A registry
+    error is treated as "unresolved" (the cache may still serve, the agent can still supply details), not a hard fail.
+    `failed`: a details= this session gave that lies dropped — the facility is resolved afresh for its host, and a
+    proposal opens with what failed."""
+    if failed is not None and not ssh_host:
+        ssh_host = failed.ssh_host  # the host the dropped details= named: the facility is resolved afresh for it
+    entry = app.session_facilities.get(facility)  # never the dropped config: _drop_failed_details took it out
+    if entry is not None and ssh_host and ssh_host != entry.ssh_host:
+        # the call names another host than the config this session keeps: resolved afresh for that host, never the
+        # kept config silently (Perlmutter report 2026-10-29, #1: a retry naming the facility's own host went to the
+        # kept config's dead login node again)
+        entry = None
+    if entry is None and not ssh_host:
+        ssh_host = app.from_cache.get(facility)  # a config read from facilities.json and dropped: that record again
+    session_scoped = entry is not None  # read before the lock: checked again once it is held (_connect)
+    # the rewrite of the session's own config, said until a result carries it — never a dropped config's (its note
+    # went with it: _drop_failed_details)
+    directive_note = app.directive_notes.get(facility, "") if entry is not None else ""
+    lead = _failed_details_lead(facility, failed) if failed is not None else ""
+    registry_error: Exception | None = None
+    if entry is None:
+        # THE REGISTRY WINS for any catalogued id (decision 2026-09-03: curated entries are the stable
+        # ones). Found live: the maintainer's local cache held an SSH-era `globus1` config that would
+        # have shadowed the registry's MEP entry and silently taken the SSH path.
         try:
-            block = await warmth._provision(app, "login", force_canary=True)
-            if not app.state.reused:  # a FRESH bootstrap: later calls re-find it online and read as reused
-                app.bootstrapped_facilities.add(facility)
-            if (facility in app.pending_facility_cache and app.session_facilities.get(facility) is entry
-                    and not app.state.reused):  # a reused endpoint ran none of this config: nothing of it started
-                app.details_started.add(facility)  # past `start` on it: a later poll's failure never drops it
-        except Exception as exc:  # noqa: BLE001 - provisioning unavailable (e.g. non-Linux host)
-            # A denial that OFFERS an interactive method is the pre-auth handoff, not "no access": the
-            # discovery probe knew this; the registry/cached bootstrap path did not (Expanse, live 2026-09-04 —
-            # a curated MFA entry came back NO SSH ACCESS and the agent went hunting in ~/.ssh/config).
-            if target is not None and key_accepted_second_factor_pending(str(exc)):
-                return _preauth_handoff(app, facility, target, entry, otp_ok=True)
-            notice = _explain_provision_error(exc, fac)
-            # So is any denial that offers a password or keyboard-interactive on a host this user has PROVEN access to
-            # (a facilities.json record): NERSC is password + one-time code, and its denial still lists publickey
-            # (Perlmutter report 2026-10-29, #2). A stranger whose key is refused on a 2FA site (Anvil) has no such
-            # record: still NO SSH ACCESS.
-            if (target is not None and notice.startswith("NO SSH ACCESS") and is_interactive_auth_failure(255, str(exc))
-                    and _access_proven(entry)):
-                return _preauth_handoff(app, facility, target, entry, otp_ok=offers_one_time_code(str(exc)))
-            if notice.startswith(("CANNOT REACH", "UNKNOWN HOST KEY")) and await asyncio.to_thread(_drop_dead_pin, fac):
-                notice += " (The remembered login-node pin was dropped: the next connect resolves the facility's host afresh.)"  # noqa: E501
-            if _failure_of_the_config(exc):  # the login node ran the config and refused it: not run again unasked
-                notice += _drop_failed_details(app, facility, notice, entry)
-            _drop_cached_config(app, facility, entry)
-            return ConnectFacilityResult(phase="failed", facility=facility, notice=notice)
-        if block == "warm" and _session_is_ours(app, facility, entry):  # never another connect's waiting config
-            _commit_proven_facility(app, facility)
-            app.failed_details.pop(facility, None)  # up, on whichever config: the details= that failed is history
-            app.details_started.discard(facility)   # proven now (or the cache's): nothing pending to protect
+            entry = await binding.make_catalog().get(facility)
+        except Exception as exc:  # noqa: BLE001 - registry unreachable -> the cache may still serve
+            registry_error = exc
+    if entry is None:
+        # LOCAL DISCOVERY: a previously-confirmed BYO config for this host, cached to disk (keyed on
+        # ssh_host, canonical; facility id as fallback) — only for facilities the registry does NOT
+        # know (or when it is unreachable). Used with NO SSH probe; bootstrap then reuses the online
+        # endpoint over the web. A stale/invalid cache falls through to the probe.
+        cached = binding._facility_store().get(ssh_host or facility)
+        if cached is not None and ssh_host and cached.get("ssh_host") != ssh_host:
+            # a record whose host is not the host it is filed under must never redirect the bootstrap (C-5)
+            cached = None
+        if cached is not None:
+            try:
+                cached_details, rewrites = binding._directive_details(FacilityDetails(**cached))
+                entry = binding._entry_from_details(facility, cached_details)
+                _forget_kept_config(app, facility)  # one kept for another host (the call named this one)
+                app.session_facilities[facility] = entry
+                app.from_cache[facility] = ssh_host
+                session_scoped = True
+                directive_note = _directive_note(rewrites)  # a bare option cached by an earlier plugin
+                if directive_note:
+                    app.directive_notes[facility] = directive_note
+            except binding.SchedulerOptionsError:  # cached before such lines were refused: offered back, without
+                # them, for the user to confirm — "with ssh_host=" would re-read this same record (keyed on it);
+                # after a dropped details=, it opens with what failed, as a probe's proposal does
+                return _cached_refusal_proposal(app, facility, FacilityDetails(**cached), lead=lead)
+            except Exception:  # noqa: BLE001 - stale/invalid cached config
+                entry = None
+    if entry is None and registry_error is not None:
+        # the registry, not the facility: say so in the service's words, and put "connect again" first — a
+        # catalogued facility (polaris, reached through its own endpoint) is no SSH cluster to probe instead
+        return await _propose_or_ask(
+            facility, ssh_host,
+            f"the facility registry (a Globus Search index) is unavailable — "
+            f"{binding.registry_outage(registry_error)}. That is the registry, not {facility!r}: if it is a "
+            "catalogued facility, connect_facility again once the registry is back (a maintenance window is "
+            "usually short). To use a cluster you bring instead, give its SSH host (ssh_host=… or "
+            "HPC_BRIDGE_SSH_HOST) to probe it, or supply details= directly.", app=app,
+            proposal_lead=lead)
+    if entry is None:
+        # the registry answered and knows no such facility, and no record is cached: the reuse ladder's facility
+        # endpoint rung does not apply, so our own endpoint for the host is asked for before any SSH (`reattach`)
+        return await _propose_or_ask(
+            facility, ssh_host,
+            f"{facility!r} isn't in the catalog. Give me its SSH host (ssh_host=… or "
+            "HPC_BRIDGE_SSH_HOST) and I'll probe the login node to propose a config, or supply "
+            "details= directly (or list_facilities() if you meant a catalogued one).", app=app,
+            proposal_lead=lead, reattach=True)
+    return _Resolved(entry, directive_note, session_scoped)
+
+
+@dataclass(frozen=True)
+class _Rebound:
+    """What the re-bind (`_rebind`) let go of, for the answer to name — a re-bind cancels nothing: the session spend so
+    far, a facility endpoint's block left billing (`left`, #178), the old binding's scheduler, endpoint id and kind, and
+    on an SSH endpoint its block and pilots (`ssh_left`) and our tasks it may still hold (`queued`, #24). `here`: the
+    new binding's endpoint id when it is a facility endpoint (None: an SSH facility, whose id comes with its
+    bring-up)."""
+
+    spend: float | None
+    left: LeftBlock | None
+    scheduler: str | None
+    endpoint_id: str | None
+    mep: bool
+    queued: int
+    ssh_left: SshLeft | None
+    here: str | None
+
+    def prior_note(self, *, same: bool) -> str:
+        """What the re-bind did to the old binding's blocks, with the session spend so far (`_prior_note`)."""
+        return _prior_note(self.spend, self.left, self.scheduler, same=same, old_mep=self.mep)
+
+
+async def _rebind(app: AppCtx, facility: str, entry: CatalogEntry, fac) -> _Rebound:
+    """Switch the session's binding to `fac`, built from `entry`: what the old binding left is remembered (`_Rebound`),
+    its shapes are dropped with their spend banked, a repair of it is unwound, the blocks other bindings left are
+    forgotten unless this binding is their endpoint again, and the new facility, entry, terms' origin and session-shell
+    root are bound. Callers hold app.lock, once no teardown is running."""
+    app.teardown_task = None  # a FINISHED teardown's result belongs to the endpoint this connect replaces
+    # A pending one-time-code handoff belongs to the previous binding: complete_preauth must not open a
+    # connection to it and tell the agent to re-connect there, dropping this facility (review 2026-09-05 #3).
+    app.pending_preauth = None
+    app.preauth_resume = None
+    compute, old_eid, old_mep = app.shapes.get(DEFAULT_SHAPE), app.state.endpoint_id, not _has_login_shape(app)
+    left = None
+    if compute is not None and old_mep:
+        # the old binding is a facility endpoint: nothing cancels its block, which bills on — remember it (#178)
+        left = warmth._leave_block(app, DEFAULT_SHAPE, compute, how="reconnect")
+    sched = getattr(app.facility, "scheduler", None)
+    # an SSH endpoint's block and pilots: a re-bind cancels none of them (a stop does) — said, not "nothing billed"
+    ssh_left = None if old_mep else warmth._ssh_left(compute)
+    if ssh_left is None and not old_mep and old_eid is not None:
+        # an earlier re-bind left it and dropped the shape it was read from: name it again (the live polaris run's
+        # follow-up connect fell back to "a check … may still be queued")
+        ssh_left = app.ssh_left.get(old_eid)
+    if ssh_left is not None and old_eid is not None:  # until a confirmation or a stop there (warmth, server)
+        app.ssh_left[old_eid] = ssh_left
+    prior_spend = _drop_all_shapes(app, bank=True)  # the old endpoint's runners and handles are gone
+    # …and a repair of it, cancelled there: unwound before this binding brings anything up (review round 2)
+    await warmth._settle_env_repairs(app)
+    # tasks of ours the old SSH endpoint may still hold (#24): they can start a block there after this connect
+    queued_left = 0 if old_mep or old_eid is None else warmth._unresolved_count(
+        app, old_eid, await warmth._read_checks(old_eid, 2.0))
+    # Blocks a facility stop, detach or switch left belong to THAT endpoint: a reconnect to it keeps them (the next
+    # stop still names them); a bind to any other endpoint drops them, and the account its identity was mapped to.
+    here = None if "login" in _facility_shapes(fac) else getattr(fac, "endpoint_id", None)
+    app.left_blocks = [b for b in app.left_blocks if here is not None and b.endpoint_id == here]
+    app.billed_to = {k: t for k, t in app.billed_to.items() if here is not None and k[0] == here}
+    app.job_seen_since = {k: t for k, t in app.job_seen_since.items() if here is not None and k[0] == here}
+    if not app.left_blocks and (here is None or here != old_eid):
+        app.worker_user = None
+    app.facility = fac
+    app.bound_entry = entry   # what this binding was built from: only its pending config may be committed as proven
+    app.dropped_binding = None  # a new facility object: what a dropped config's bring-up refused is behind it
+    app.machine = facility
+    # where this binding's default partition and account come from, for every block's terms (BlockTerms)
+    app.terms_origin = binding._terms_origin(entry, discovered=_discovered_partition(app, facility, entry))
+    # The session-shell root follows the bound facility — else run_shell would use the local
+    # ~/.hpc-bridge path on the remote node (same resolution as lifespan's).
+    app.scratch_root = binding._resolve_scratch_root(fac)
+    return _Rebound(spend=prior_spend, left=left, scheduler=sched, endpoint_id=old_eid, mep=old_mep,
+                    queued=queued_left, ssh_left=ssh_left, here=here)
+
+
+async def _bring_up_login(
+    app: AppCtx, facility: str, entry: CatalogEntry, fac,
+) -> ProvisionResult | ConnectFacilityResult:
+    """Bring up the bound SSH facility's free login shape (`warmth._provision`, its canary forced): its state ("warm"
+    once a worker answered, else still coming up), or the answer when it cannot come up — a one-time-code handoff, or
+    a failure said in the facility's words (a dead pin dropped, a config the login node refused dropped). A warm login
+    shape PROVES this connect's config (`_commit_proven_facility`). Callers hold app.lock, after `_rebind`."""
+    # An MFA facility (curated `auth_method: mfa-otp`) with no shared connection yet: don't burn a failing
+    # SSH attempt (and a fail2ban strike) to learn what the entry already says — hand off first. But ONLY
+    # a bootstrap needs SSH: reuse asks the web service whether our endpoint is online and the login shape
+    # runs over AMQP. So the reuse check comes first — live 2026-09-04 the code was requested, typed, and
+    # then never used, because the very next step found the endpoint online (zero-SSH reconnect).
+    target = getattr(getattr(fac, "cli", None), "target", None)
+    if getattr(entry, "auth_method", None) == "mfa-otp" and target is not None \
+            and not await asyncio.to_thread(_master_alive, target):
+        online = await _online_endpoint(fac)
+        if online is None:
+            app.pending_preauth = (facility, target)
+            app.preauth_resume = f"connect_facility({facility!r})"
+            return _needs_preauth_result(facility, target, otp_ok=True)
+        app.state = EndpointState(endpoint_id=online, reused=True)  # _provision then skips the bootstrap
+    try:
+        block = await warmth._provision(app, "login", force_canary=True)
+        if not app.state.reused:  # a FRESH bootstrap: later calls re-find it online and read as reused
+            app.bootstrapped_facilities.add(facility)
+        if (facility in app.pending_facility_cache and app.session_facilities.get(facility) is entry
+                and not app.state.reused):  # a reused endpoint ran none of this config: nothing of it started
+            app.details_started.add(facility)  # past `start` on it: a later poll's failure never drops it
+    except Exception as exc:  # noqa: BLE001 - provisioning unavailable (e.g. non-Linux host)
+        # A denial that OFFERS an interactive method is the pre-auth handoff, not "no access": the
+        # discovery probe knew this; the registry/cached bootstrap path did not (Expanse, live 2026-09-04 —
+        # a curated MFA entry came back NO SSH ACCESS and the agent went hunting in ~/.ssh/config).
+        if target is not None and key_accepted_second_factor_pending(str(exc)):
+            return _preauth_handoff(app, facility, target, entry, otp_ok=True)
+        notice = _explain_provision_error(exc, fac)
+        # So is any denial that offers a password or keyboard-interactive on a host this user has PROVEN access to
+        # (a facilities.json record): NERSC is password + one-time code, and its denial still lists publickey
+        # (Perlmutter report 2026-10-29, #2). A stranger whose key is refused on a 2FA site (Anvil) has no such
+        # record: still NO SSH ACCESS.
+        if (target is not None and notice.startswith("NO SSH ACCESS") and is_interactive_auth_failure(255, str(exc))
+                and _access_proven(entry)):
+            return _preauth_handoff(app, facility, target, entry, otp_ok=offers_one_time_code(str(exc)))
+        if notice.startswith(("CANNOT REACH", "UNKNOWN HOST KEY")) and await asyncio.to_thread(_drop_dead_pin, fac):
+            notice += " (The remembered login-node pin was dropped: the next connect resolves the facility's host afresh.)"  # noqa: E501
+        if _failure_of_the_config(exc):  # the login node ran the config and refused it: not run again unasked
+            notice += _drop_failed_details(app, facility, notice, entry)
+        _drop_cached_config(app, facility, entry)
+        return ConnectFacilityResult(phase="failed", facility=facility, notice=notice)
+    if block == "warm" and _session_is_ours(app, facility, entry):  # never another connect's waiting config
+        _commit_proven_facility(app, facility)
+        app.failed_details.pop(facility, None)  # up, on whichever config: the details= that failed is history
+        app.details_started.discard(facility)   # proven now (or the cache's): nothing pending to protect
+    return block
+
+
+async def _finish(
+    app: AppCtx, facility: str, entry: CatalogEntry, fac, block: ProvisionResult, old: _Rebound,
+    *, lead: str, run_login: LoginRunner,
+) -> ConnectFacilityResult:
+    """The answer to a connect that brought up an SSH facility's login shape: `provisioning` while it comes up, else
+    `needs_account` — with the allocations listed over it where the entry names a listing command. Every answer first
+    names what may still bill (what the re-bind left, `old`; reach work another session left open; blocks an earlier
+    server left), so none says "nothing billed" while something may, then states the next block's terms. `lead`: the
+    login, presets and directive notes, which open the reuse note. Called off the lock."""
     wi_note = getattr(fac, "worker_init_note", "")  # an edited env_setup that a reused endpoint does not run
     sel_note = getattr(fac, "select_note", "")  # select_options a reused endpoint's older template does not render
-    reuse_note = (login_note + presets_note + directive_note + _reuse_note(app, facility, app.state.reused, fac)
+    reuse_note = (lead + _reuse_note(app, facility, app.state.reused, fac)
                   + (wi_note if isinstance(wi_note, str) else "") + (sel_note if isinstance(sel_note, str) else "")
                   + _venv_note(fac) + _start_note(fac))
     # `reused` in the RESULT means "reattached to an endpoint from before this session" — our own
     # just-started endpoint re-found online is not a reuse the agent should report as one
     reused = app.state.reused and facility not in app.bootstrapped_facilities
-    if prior_spend != 0 or left is not None:  # say what it cost, and name a block left billing, rather than lose them
-        reuse_note = _prior_note(prior_spend, left, sched, same=False, old_mep=old_mep) + reuse_note
-    checks_note = _left_checks_note(app, old_eid, queued_left, ssh_left)
+    if old.spend != 0 or old.left is not None:  # say what it cost, and name a block left billing, rather than lose them
+        reuse_note = old.prior_note(same=False) + reuse_note
+    checks_note = _left_checks_note(app, old.endpoint_id, old.queued, old.ssh_left)
     reuse_note = checks_note + reuse_note
-    still = bool(checks_note) or left is not None  # something of this session is still there: never "nothing billed"
+    still = bool(checks_note) or old.left is not None  # something of this session is still there: never nothing billed
     terms = _next_block_terms(app)
     rewrite_held = app.directive_notes.pop(facility, None)  # the result below carries it (bar a failed listing)
     if block != "warm":  # login node still coming up — nothing to read yet

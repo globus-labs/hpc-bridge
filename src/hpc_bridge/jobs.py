@@ -374,7 +374,7 @@ def _link_block(app: AppCtx, led: Ledger, jobs: list[dict[str, Any]]) -> None:
     """A confirmed block's reservation stands for ONE block: the block's own scheduler job, once known, is linked to it
     (it is the reservation, not an unledgered job); every other parsl pilot still counts (review B1)."""
     rt = app.shapes.get("compute")
-    bj = str(getattr(rt, "block_job", None) or "") if rt is not None else ""
+    bj = str(rt.block.job or "") if rt is not None else ""
     if not bj or not NATIVE_ID.fullmatch(bj) or any(_base(j.get("native_id")) == _base(bj) for j in jobs
                                                if j.get("native_id")):
         return
@@ -610,7 +610,7 @@ def session_blocks(app: AppCtx) -> set[str]:
     eid = app.state.endpoint_id
     jobs = {j for (e, j) in app.job_seen_since if e == eid}
     for rt in app.shapes.values():
-        jobs |= {j for j in (rt.block_job, rt.presumed_block_job) if j}
+        jobs |= {j for j in (rt.block.job, rt.presumed.job) if j}
     jobs |= {lb.job for lb in app.left_blocks if lb.job and lb.endpoint_id == eid}
     return {_base(j) for j in jobs if j}
 

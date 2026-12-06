@@ -239,13 +239,13 @@ def _guard_notice(old="101", new="202"):
     """The guard's refusal as the product words it (warmth._wrong_block_outcome), not a copy that could drift."""
     import types
 
-    from hpc_bridge.context import AppCtx, ShapeRuntime
+    from hpc_bridge.context import AppCtx, Block, ShapeRuntime
     from hpc_bridge.profile import Profile
     from hpc_bridge.session_shell import Guard, Refusal
     from hpc_bridge.warmth import _wrong_block_outcome
 
     app = AppCtx(facility=types.SimpleNamespace(), profile=Profile())
-    rt = ShapeRuntime(user_endpoint_config={"compute": True}, spend_confirmed=True, block_job=old, block_since=0.0)
+    rt = ShapeRuntime(user_endpoint_config={"compute": True}, spend_confirmed=True, block=Block(since=0.0, job=old))
     app.shapes["compute"] = rt
     out = _wrong_block_outcome(app, "compute", rt, Guard.new(old), Refusal(new))
     assert out.phase == "needs_confirmation"
