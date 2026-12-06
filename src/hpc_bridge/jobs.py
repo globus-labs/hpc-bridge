@@ -414,6 +414,17 @@ def _link_block(app: AppCtx, led: Ledger, jobs: list[dict[str, Any]]) -> None:
         take["native_id"] = bj
 
 
+def _ended_blocks(jobs: list[dict[str, Any]], envs: list[dict[str, Any]], now: float) -> dict[str, str]:
+    """The linked jobs of block reservations whose envelope admits no more — cancelled, its deadline passed, closed —
+    by base id, to that envelope's id. Nothing stops a block with its envelope, so it may run on: it stands for its
+    reservation in that envelope only, and every other envelope counts it as the meter finds it (the session's block:
+    counted, never excluded). It had stayed `known` to every envelope on the facility, so no later one counted it
+    (review round 4 of the 2026-12-06 sweep fix; on main too)."""
+    admitting = {e["id"] for e in envs if e["state"] in ENVELOPE_ADMITTING and float(e["deadline"]) > now}
+    return {_base(j["native_id"]): str(j["envelope_id"]) for j in jobs
+            if j.get("source") == "pool_block" and j.get("native_id") and j["envelope_id"] not in admitting}
+
+
 async def tick(app: AppCtx, *, envelope_ids: list[str] | None = None, also_known: set[str] | None = None,
                wait_s: float = 0.0) -> Tick:
     """One meter reading of this facility's envelopes (or `envelope_ids`): ONE login-shape call, then every ledger job
@@ -471,7 +482,9 @@ async def tick(app: AppCtx, *, envelope_ids: list[str] | None = None, also_known
                 led.update_job(j["id"], state="refused", reason="never reached the scheduler (its admission did not "
                                                                 "finish)")
                 j["state"] = "refused"
-    known = {_base(j["native_id"]) for j in jobs if j.get("native_id")} | {_base(x) for x in (also_known or ())}
+    ended = _ended_blocks(jobs, all_envs, now)
+    known = ({_base(j["native_id"]) for j in jobs if j.get("native_id")} - set(ended)) | {_base(x) for x in
+                                                                                          (also_known or ())}
     if view.ok and sched != "pbs":
         excluded_all = {x for e in envs for x in json.loads(e.get("excluded") or "[]")}
         await _fill_squeue_only(app, view, known | _not_own(app, excluded_all))
@@ -485,15 +498,17 @@ async def tick(app: AppCtx, *, envelope_ids: list[str] | None = None, also_known
             t.readings[j["id"]] = r
     for e in envs:
         excluded = set(json.loads(e.get("excluded") or "[]"))
+        # an ended envelope's block is its reservation there, and a job the meter finds everywhere else
+        known_e = known | {b for b, owner in ended.items() if owner == e["id"]}
         if view.ok:
             accts = {a for a in envelope_accounts(e) if a}
             # every row marked before the exclusions apply: hpc-bridge's own block is never excluded (review round 1)
             un = _less_excluded(_mark_session_blocks(app, meter.unledgered(
-                view, known, set(), accounts=accts or None, rate_of=_held_rate_of(app),
+                view, known_e, set(), accounts=accts or None, rate_of=_held_rate_of(app),
                 horizon_s=max(0.0, float(e["deadline"]) - now))), excluded)
         else:   # not read: the jobs it did not start keep their last count, never nothing (review B3)
             un = _less_excluded(_mark_session_blocks(app, [u for u in json.loads(e.get("unledgered") or "[]")
-                                                           if _base(u.get("native_id")) not in known]), excluded)
+                                                           if _base(u.get("native_id")) not in known_e]), excluded)
         counted = _counted(un, str(e.get("unit") or UNIT))   # one in another unit is listed, never added
         hold_un = sum(float(u["charged"]) + float(u["committed"]) for u in counted)
         mine = [j for j in by_env.get(e["id"], []) if j.get("state") != "refused"]
@@ -1305,9 +1320,11 @@ async def _held_now(app: AppCtx, accounts: list[str], exclude: list[str], horizo
         return False, [], _busy_words(held, wait_s)
     led = _ledger(app)
     sched = scheduler_of(app)
-    known = {_base(j["native_id"]) for j in led.jobs(envelope_ids=[e["id"] for e in
-                                                                   led.envelopes(facility=facility_key(app))])
-             if j.get("native_id")}
+    envs = led.envelopes(facility=facility_key(app))
+    ledgered = led.jobs(envelope_ids=[e["id"] for e in envs])
+    # (an ended envelope's block is no new envelope's to leave out: `_ended_blocks`)
+    known = ({_base(j["native_id"]) for j in ledgered if j.get("native_id")}
+             - set(_ended_blocks(ledgered, envs, _now())))
     cmd = meter.pbs_cmd() if sched == "pbs" else meter.slurm_cmd(time.strftime("%Y-%m-%dT%H:%M:%S",
                                                                                 time.gmtime(_now() - 120)))
     try:
@@ -2088,6 +2105,25 @@ def _not_ours_here(app: AppCtx, ident: str, env: dict[str, Any], rows: list[dict
     return None
 
 
+def _admitted_block_words(app: AppCtx, rows: list[dict[str, Any]]) -> str | None:
+    """The session's compute block an envelope admitted (its reservation among `rows` is the one the live block was
+    confirmed on: `Block.reservation`), as its cancel names it — still billing, and how it ends — or None. A cancel
+    ends the envelope's jobs, never the block, which bills on (review round 4: "Nothing of it can bill now" was said
+    while it ran)."""
+    rt = app.shapes.get("compute")
+    if rt is None or not rt.spend_confirmed or rt.block.reservation is None:
+        return None
+    r = next((j for j in rows if j["id"] == rt.block.reservation and j.get("source") == "pool_block"), None)
+    if r is None:
+        return None
+    job = f" (job {r['native_id']})" if r.get("native_id") else " (its job not known yet)"
+    state = ("is still running and billing" if rt.block.since is not None
+             else "is still starting, and bills while the scheduler runs it")
+    how = ("stop_endpoint releases it" if _has_login_shape(app)
+           else "it ends when it idles out or reaches its walltime (hpc-bridge has no cancel channel there)")
+    return f"the session's compute block it admitted{job} {state} — {how}"
+
+
 async def cancel(app: AppCtx, ident: str, mode: str = "drain") -> CancelResult:
     if mode not in ("drain", "abort"):
         return CancelResult(id=str(ident), status="refused", notice=f"mode must be drain or abort, not {mode!r}")
@@ -2175,8 +2211,12 @@ async def cancel(app: AppCtx, ident: str, mode: str = "drain") -> CancelResult:
         cannot = "an abort cannot be done there, so " if mode == "abort" else ""
         tail += (f" Its campaign(s) on a facility endpoint are drained — {cannot}`draining` is final there (hpc-bridge "
                  "has no channel to that scheduler): " + " ".join(r.notice or r.id for r in fac_left))
+    block = _admitted_block_words(app, rows) if ident.startswith("env-") else None
     if not still and not camp_left and not fac_left:
-        tail = " Nothing of it can bill now."
+        tail = (" Nothing of it can bill now." if block is None else
+                f" Its jobs can bill no more, but {block}; any later envelope counts it.")
+    elif block is not None:
+        tail += f" Beside them, {block}."
     left = _left(still) + [b for r in camp_left + fac_left for b in r.blocks_left]
     return CancelResult(id=ident, status=status_, mode=mode,  # type: ignore[arg-type]
                         in_flight=len(still) + sum(r.in_flight for r in camp_left + fac_left),

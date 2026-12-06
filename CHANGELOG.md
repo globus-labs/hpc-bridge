@@ -37,6 +37,12 @@ installed plugin only when that version changes); git tags mark releases.
       the block it was made for (`Block.reservation`), and a link is never moved: neither a closed envelope's
       reservation nor an earlier block's is taken by a later block. A session block beside that reservation is
       "counted in this envelope", never "confirmed before this envelope opened";
+    - a block confirmed inside an envelope that then ends (cancelled, its deadline passed) while the block runs on is
+      counted by every later envelope, as the session's block, never excluded. It stands for its reservation in the
+      ended envelope only, whose own figures do not change; before, its job stayed known to every envelope on the
+      facility, so none counted it (also on main: a new envelope's proposal capped at the job alone). An envelope's
+      cancel no longer says "Nothing of it can bill now" while that block runs: it names the block as still billing,
+      and that stop_endpoint releases it;
     - an exclusion stored before a job was known to be hpc-bridge's never stops counting it: the meter marks every
       row before the exclusions apply. Inside an open envelope, while the session's block's job is not known, an
       `exclude_jobs` naming a job the envelope's last reading did not list is refused (it may be that block's pilot,

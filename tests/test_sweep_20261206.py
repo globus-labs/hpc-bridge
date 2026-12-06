@@ -638,3 +638,91 @@ async def test_r3_s1_an_exclusion_no_reading_will_list_has_a_way_out(world):  # 
     assert theirs not in {u.native_id for u in st.envelope.unledgered}
     yes = await _submit(world.app, command="sleep 61", account="hpcb", confirm_spend=True)
     assert yes.phase in ("queued", "running"), yes
+
+
+# ---- review round 4 (871fe74) ----------------------------------------------------------------------------------------
+#
+# R4-B1 (its root on main): a block confirmed inside an envelope stood for that envelope's reservation for good. Once
+# the envelope admitted no more (cancelled, its deadline passed) while the block kept running, its job stayed "known"
+# to every envelope on the facility, so no later envelope counted it; cancel said "Nothing of it can bill now".
+
+
+async def _ended_with_its_block_up(world, monkeypatch, how: str, *, state: str = "RUNNING", warm: bool = True):  # noqa: F811
+    """E1 open, the compute block confirmed inside it (its reservation R1), its job j linked to R1 — by a worker's
+    answer (`warm`), or while it starts by the pilot a probe told — then E1 ends (`how`: cancel abort, or its deadline)
+    while the block keeps running. (E1's id, j, the cancel's answer or None)."""
+    from hpc_bridge import warmth
+    from hpc_bridge.context import SeenPilots
+
+    e1, rt = await _confirmed_in_envelope(world, monkeypatch)
+    j = world.sched.add_job(name=_PILOT, state=state, elapsed=60 if state == "RUNNING" else 0, timelimit_min=60,
+                            billing=4)
+    if warm:
+        rt.block.since, rt.block.job, rt.block.warm_confirmed_at = time.monotonic(), j, time.monotonic()
+        warmth._saw_job(world.app, j, time.monotonic())
+    else:
+        rt.pilots = SeenPilots(jobs=((j, "R" if state == "RUNNING" else "Q", "None", state),), at=time.monotonic(),
+                               subject=j, exact=True)
+        world.app.session_pilots.add((world.app.state.endpoint_id, j))   # as _probe_cold_block records it
+    await server._status(world.app, e1)
+    assert _pools(world) == [j]
+    c = None
+    if how == "cancel":
+        c = await server._cancel(world.app, e1, "abort")
+    else:
+        jobs._ledger(world.app).update_envelope(e1, deadline=time.time() - 1)
+        await server._status(world.app, e1)
+    assert world.app.ledger.envelope(e1)["state"] in ("closed", "draining")   # it admits no more
+    return e1, j, c
+
+
+@pytest.mark.skipif(_BASH is None, reason="needs bash")
+@pytest.mark.parametrize("how", ["cancel", "deadline"])
+async def test_r4_a_block_left_running_after_its_envelope_ends_is_counted_by_the_next(world, monkeypatch, how):  # noqa: F811
+    """Red on 871fe74 and on main (review probe test_linked_block_left_running_after_its_envelope_closes): E2's
+    proposal capped at 4 and named nothing of job j, which billed on. The ended envelope keeps its own figures and
+    counts j once, by its reservation; every later envelope counts j once, as the session's block, never excluded."""
+    e1, j, c = await _ended_with_its_block_up(world, monkeypatch, how)
+    if c is not None:
+        assert "Nothing of it can bill now" not in (c.notice or ""), c.notice
+        assert f"the session's compute block it admitted (job {j}) is still running and billing" in c.notice, c.notice
+        assert "stop_endpoint releases it" in c.notice, c.notice
+    before = jobs._ledger(world.app).envelope(e1)
+    world.sched.set(j, elapsed=1800)   # the block keeps billing
+    ask = await _submit(world.app, command="sleep 60")
+    assert ask.phase == "needs_confirmation" and f"job {j} ({_PILOT}, RUNNING, the session's compute block" in (
+        ask.notice or ""), ask.notice
+    assert ask.envelope.cap >= 4 + 4 - 1e-6, ask.envelope   # the job, and j (2 spent + 2 more)
+    yes = await _submit(world.app, command="sleep 60", confirm_spend=True)
+    e2 = (await server._status(world.app, yes.envelope.envelope_id)).envelope
+    rows = [u for u in e2.unledgered if u.native_id == j]
+    assert len(rows) == 1 and rows[0].session_block is True, e2.unledgered   # counted once, never excluded
+    assert e2.spent + e2.committed >= 4 + 4 - 1e-6, (e2.spent, e2.committed)
+    out = await _submit(world.app, command="sleep 61", confirm_spend=True, exclude_jobs=[j])
+    assert out.phase == "refused" and "it is counted, and is never excluded" in (out.notice or ""), out
+    after = jobs._ledger(world.app).envelope(e1)
+    assert after["state"] == before["state"] and j not in after["unledgered"], after   # E1 counts j by R1 only
+    assert (after["spent"], after["committed"]) == (before["spent"], before["committed"]), (before, after)
+
+
+@pytest.mark.skipif(_BASH is None, reason="needs bash")
+@pytest.mark.parametrize("state", ["RUNNING", "PENDING"])
+async def test_r4_a_starting_block_whose_envelope_ends_is_counted_by_the_next(world, monkeypatch, state):  # noqa: F811
+    """Red on 871fe74 (review probe test_starting_block_told_pilot_then_envelope_closes; on main only once a worker
+    answers): the exact pilot's link, made while the block queued, kept it out of E2 — capped at 4, counting 4. E2
+    counts it at its proposal, at its first reading, and after a worker answers on it."""
+    from hpc_bridge import warmth
+
+    _e1, j, _c = await _ended_with_its_block_up(world, monkeypatch, "cancel", state=state, warm=False)
+    ask = await _submit(world.app, command="sleep 60")
+    assert f"job {j} ({_PILOT}, {state}, the session's compute block" in (ask.notice or ""), ask.notice
+    yes = await _submit(world.app, command="sleep 60", confirm_spend=True)
+    e2 = yes.envelope.envelope_id
+    st = (await server._status(world.app, e2)).envelope
+    assert [u.native_id for u in st.unledgered].count(j) == 1, st.unledgered
+    rt = server._shape_runtime(world.app, "compute")
+    rt.block.since, rt.block.job, rt.block.warm_confirmed_at = time.monotonic(), j, time.monotonic()
+    warmth._saw_job(world.app, j, time.monotonic())
+    st = (await server._status(world.app, e2)).envelope
+    assert [u.native_id for u in st.unledgered].count(j) == 1, st.unledgered
+    assert st.spent + st.committed >= 4 + 4 - 1e-6, (st.spent, st.committed)
