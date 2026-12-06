@@ -62,12 +62,16 @@ def _a_swarm(app, eid: str, *, coordinator: str = "coord", sid: str = SID) -> st
 
 
 def _swarm_ends(monkeypatch) -> list[str]:
-    """The swarm's qdel, the one seam (no swarm world here): the swarm closes once its job is said gone. Returns the
-    ids it ended, once per call that ended one."""
+    """The swarm's qdel, the one seam (no swarm world here): the swarm closes once its job is said gone — after a turn
+    of the loop, as the real one's qdel awaits the login channel first. Returns the ids it ended, once per call that
+    ended one."""
+    import asyncio
+
     ended: list[str] = []
 
     async def end_job(app, sid, why):
         ended.append(sid)
+        await asyncio.sleep(0.01)
         Ledger.open().update_swarm(sid, state="closed", closed_at=time.time())
         return ""
 
@@ -97,14 +101,14 @@ def _an_envelope(app, eid: str) -> str:
                             owner=batch.owner_of(app), endpoint_id=eid)
 
 
-def _a_job(app, envelope_id: str, native: str) -> str:
+def _a_job(app, envelope_id: str, native: str, *, jid: str = JID) -> str:
     """A submit_job job of ours in `envelope_id`, as the ledger holds one once submitted (queued as `native`)."""
     led = batch.ledger_of(app)
-    led.reserve_job(envelope_id, JID, session=app.session_token, worst_case=4.0, partition="main",
+    led.reserve_job(envelope_id, jid, session=app.session_token, worst_case=4.0, partition="main",
                     source="submit_job", walltime_s=3600.0, rate=4.0,
                     deadline=(led.envelope(envelope_id) or {}).get("deadline"))
-    led.update_job(JID, native_id=native, state="queued")
-    return JID
+    led.update_job(jid, native_id=native, state="queued")
+    return jid
 
 
 def _login(monkeypatch, releases=("released 40\n",)) -> list[str]:
@@ -152,20 +156,20 @@ async def test_b_a_cold_stop_asks_about_a_swarm_once_and_its_cancel_ends_it_once
     assert again.status == "down" and not again.swarms and ended == [sid], again   # never asked again
 
 
-async def test_b_the_cold_stop_hands_every_answer_and_the_caller_to_each_recorded_endpoint(monkeypatch):
-    """The guard for the cold stop's call (and its ask): whatever answers a stop with nothing bound is given, the stop
-    of each recorded endpoint gets every one of them, and the caller."""
+async def test_b_the_cold_stop_hands_every_answer_to_where_it_is_settled(monkeypatch):
+    """The guard for the cold stop's calls: whatever answers a stop with nothing bound is given, each recorded
+    endpoint's stop and ask get every answer of theirs (jobs=, handoffs=, campaigns=), and the cold stop's own swarm
+    step gets swarms= and the caller (it settles the swarms once: `server._cold_swarms`)."""
     fac = _Slurm()
     await _session_1(monkeypatch, fac)
     s2 = _server(monkeypatch, fac, bound=False)
     _scripted_login(monkeypatch, releases=["released 40\n"])
     seen: list[tuple[str, dict]] = []
-    for name in ("_stop_once", "_stop_question"):         # the cold stop's call of each endpoint's stop, and its ask
+    for name in ("_stop_endpoint_rest", "_stop_question", "_swarms_for_stop"):
         real = getattr(server, name)
 
         async def spy(app, *a, _real=real, _name=name, **kw):
-            if app is not s2:                                # a scratch context: a recorded endpoint's
-                seen.append((_name, dict(inspect.signature(_real).bind(app, *a, **kw).arguments)))
+            seen.append((_name, dict(inspect.signature(_real).bind(app, *a, **kw).arguments) | {"scratch": app is not s2}))
             return await _real(app, *a, **kw)
 
         monkeypatch.setattr(server, name, spy)
@@ -173,11 +177,15 @@ async def test_b_the_cold_stop_hands_every_answer_and_the_caller_to_each_recorde
     me = Agent(id="coord")
     st = await server._stop_endpoint(s2, **answers, agent=me)
     assert st.status == "down", st
-    for name in ("_stop_question", "_stop_once"):
+    theirs = set(KINDS) - {"swarms"}
+    for name in ("_stop_question", "_stop_endpoint_rest"):   # each recorded endpoint's ask, then its stop
         calls = [args for n, args in seen if n == name]
-        assert calls, (name, seen)
+        assert calls and all(a["scratch"] for a in calls), (name, seen)
         for args in calls:
-            assert {k: args.get(k) for k in KINDS} == answers and args.get("agent") == me, (name, args)
+            assert {k: args.get(k) for k in theirs} == {k: "keep" for k in theirs}, (name, args)
+    own = [args for n, args in seen if n == "_swarms_for_stop"]
+    assert len(own) == 1 and not own[0]["scratch"], seen    # the swarms: once, by the cold stop itself
+    assert own[0]["swarms"] == "keep" and own[0]["agent"] == me, own
 
 
 # ---- B2. the caller's own swarm on another endpoint, with nothing bound ----------------------------------------------
@@ -252,7 +260,7 @@ async def test_c_a_teardown_with_a_live_job_names_it_is_never_down_and_closes_it
     assert again.status == "draining" and [j.job_id for j in again.jobs] == [jid], again
 
 
-async def test_c_a_teardown_under_way_names_the_job_on_every_call_and_reads_no_meter_meanwhile(monkeypatch):
+async def test_c_a_teardown_under_way_names_the_job_on_every_call_and_never_reads_the_meter(monkeypatch):
     import asyncio
 
     ops = asyncio.Event()
@@ -270,10 +278,10 @@ async def test_c_a_teardown_under_way_names_the_job_on_every_call_and_reads_no_m
     sent = _login(monkeypatch)
     first = await server._teardown_endpoint(s1)
     assert first.status == "tearing_down" and [j.job_id for j in first.jobs] == [jid], first
-    assert first.spend_stopped is False and _meter_reads(sent) == 1, (first, sent)   # read while the channel was up
+    assert first.spend_stopped is False and _meter_reads(sent) == 0, (first, sent)   # read after the claim: the ledger
     second = await server._teardown_endpoint(s1)             # the ops still run: they own the login channel
     assert second.status == "tearing_down" and [j.job_id for j in second.jobs] == [jid], second
-    assert _meter_reads(sent) == 1, sent                     # the ledger's view, no meter read meanwhile
+    assert _meter_reads(sent) == 0, sent                     # the ledger's view, never the meter
     ops.set()
     monkeypatch.delenv("HPC_BRIDGE_TEARDOWN_WAIT_S")
     done = await server._teardown_endpoint(s1)
@@ -383,9 +391,12 @@ async def _chain(call, answer: str) -> tuple[list[str], list[EndpointStatus], En
 
 
 def test_d_the_stop_its_ask_and_the_tool_take_one_answer_per_kind_and_the_teardown_all_but_jobs():
-    """The tripwire: a new kind's answer added to one of these and not to the others (or not to KINDS) fails here."""
-    assert _answers(server._stop_endpoint) == _answers(server._stop_once) == _answers(server._stop_question) == set(KINDS)
+    """The tripwire: a new kind's answer added to one of these and not to the others (or not to KINDS) fails here. The
+    cold stop's ask of each recorded endpoint takes all but swarms: it settles those once, itself (`_cold_swarms`)."""
+    assert _answers(server._stop_endpoint) == _answers(server._stop_once) == set(KINDS)
+    assert _answers(server._stop_question) == _answers(server._stop_endpoint_rest) == set(KINDS) - {"swarms"}
     assert _answers(server.stop_endpoint) == set(KINDS)
+    assert set(server._TAKES["stop"]) == set(KINDS) and set(server._TAKES["teardown"]) == set(KINDS) - {"jobs"}
     assert _answers(server._teardown_endpoint) == _answers(server.teardown_endpoint) == set(KINDS) - {"jobs"}
 
 
@@ -403,11 +414,14 @@ async def test_d_every_list_of_the_kinds_covers_all_four(world, monkeypatch):  #
 
     monkeypatch.setattr(server, "_teardown_endpoint_blocks", torn)
     covered: dict[str, set[str]] = {}
-    # read only: the cold stop's ask (as it asks each recorded endpoint), its merges, and reach's open work
-    asked, questions, last = await _chain(   # as the cold stop calls it: jobs and handoffs by position
+    # read only: the cold stop's asks — each recorded endpoint's (_stop_question, as the cold stop calls it: jobs and
+    # handoffs by position) and its own of the swarms (`_cold_swarms`) — their merges, and reach's open work
+    asked, questions, last = await _chain(
         lambda **kw: server._stop_question(app, kw.pop("jobs", None), kw.pop("handoffs", None), **kw), "keep")
     assert last is None
-    covered["the cold stop's ask (_stop_question)"] = set(asked)
+    own = server._cold_swarms(app, Agent(id="coord"))
+    questions.append(server._swarm_question(app, own, "stop", Agent(id="coord")))
+    covered["the cold stop's asks (_stop_question, _cold_swarms)"] = set(asked) | {_asks(questions[-1])}
     covered["the cold stop's merged question (earlier._questions)"] = _named(earlier._questions(questions), ids)
     covered["the cold stop's merged answer (earlier.combined)"] = _named(earlier.combined(questions), ids)
     names, _total = reach.open_work(app)
@@ -474,3 +488,167 @@ async def test_e_a_cold_stop_with_a_swarm_and_a_job_ends_for_an_agent_that_does_
     assert sent[-1] == {"swarms": "keep", "jobs": "keep"}, sent
     assert last.status == "draining" and last.spend_stopped is not True, last
     assert [x.swarm_id for x in last.swarms] == [SID] and [j.job_id for j in last.jobs] == [JID], last
+
+
+# ---- F. the branch's review, round 1 (each written failing first against 60b349d) ------------------------------------
+
+OTHER_REC = "22222222-0000-0000-0000-000000000002"   # a second recorded endpoint, an earlier server's (job 7)
+
+
+def _a_second_record() -> None:
+    """A second endpoint on record, its block (job 7) started by an earlier server of this machine that is gone."""
+    entry = _open(EID)[0]["entry"]
+    led = Ledger.open()
+    led.record_block(OTHER_REC, "9", facility="mine", entry=entry, mep=False, scheduler="slurm", uec_hash="h",
+                     partition=None, account=None, walltime_s=None, session="gone", owner_host=earlier._me().host,
+                     owner_pid=1, owner_start=None, owner_ns=earlier._me_ns(), owner_machine=earlier._machine_id())
+    led.block_up(OTHER_REC, "9", "7")
+
+
+async def test_f1_a_teardown_with_nothing_bound_names_the_callers_swarm_elsewhere_never_down(monkeypatch):
+    s = _server(monkeypatch, _Slurm(), bound=False)
+    _login(monkeypatch)
+    sid = _a_swarm(s, OTHER_EID)
+    ended = _swarm_ends(monkeypatch)
+    st = await server._teardown_endpoint(s, agent=Agent(id="coord"))
+    assert st.status == "draining" and st.spend_stopped is False and [x.swarm_id for x in st.swarms] == [sid], st
+    assert f'cancel("{sid}")' in st.notice and 'stop_endpoint(swarms="cancel")' in st.notice, st.notice
+    assert ended == [], ended                                # named, never ended unasked
+
+
+async def test_f1_a_teardown_with_nothing_bound_names_a_block_on_record_never_down(monkeypatch):
+    fac = _Slurm()
+    await _session_1(monkeypatch, fac)                       # an earlier server's block on EID (job 40)
+    s2 = _server(monkeypatch, fac, bound=False)
+    sent = _login(monkeypatch)
+    st = await server._teardown_endpoint(s2, agent=Agent(id="coord"))
+    assert st.status == "draining" and st.spend_stopped is None, st
+    assert "block job 40" in st.notice and EID in st.notice and "stop_endpoint()" in st.notice, st.notice
+    assert sent == [] and len(_open(EID)) == 1, sent         # nothing reached, nothing released
+
+
+async def test_f2_a_cold_stop_that_reaches_no_endpoint_still_asks_about_the_callers_swarm(monkeypatch):
+    fac = _Slurm()
+    await _session_1(monkeypatch, fac)
+    s2 = _server(monkeypatch, fac, bound=False, earlier_dead=False)   # the earlier server still runs: its block is held
+    _login(monkeypatch)
+    sid = _a_swarm(s2, OTHER_EID)
+    ended = _swarm_ends(monkeypatch)
+    me = Agent(id="coord")
+    ask = await server._stop_endpoint(s2, agent=me)
+    assert ask.status == "needs_confirmation" and [x.swarm_id for x in ask.swarms] == [sid] and ended == [], ask
+    st = await server._stop_endpoint(s2, swarms="cancel", agent=me)
+    assert ended == [sid] and f"Swarm(s) {sid} ended" in st.notice, (ended, st)
+    assert st.status == "draining" and "another hpc-bridge session" in st.notice, st   # the held block, still named
+
+
+@pytest.mark.skipif(_BASH is None, reason="needs bash")
+async def test_f3_a_teardown_whole_call_names_only_what_a_teardown_takes(world, monkeypatch):  # noqa: F811
+    """An agent that picks "keep" wherever it is offered: a teardown takes no campaigns="keep" (it ends them), so the
+    whole call it names never offers it, and the agent's calls end."""
+    app = world.app
+    await _with_rows(world, 4)                               # a campaign of this endpoint that can still bill
+    _a_swarm(app, CAMP_EID)
+    _swarm_ends(monkeypatch)
+
+    async def torn(a):
+        return EndpointStatus(status="down", block_state="cold", endpoint_id=CAMP_EID, notice="endpoint torn down")
+
+    monkeypatch.setattr(server, "_teardown_endpoint_blocks", torn)
+    sent, last = await _worded(lambda **kw: server._teardown_endpoint(app, **kw, agent=Agent(id="coord")), "teardown")
+    assert sent[-1] == {"campaigns": "cancel", "swarms": "keep"}, sent
+    assert last.status == "draining", last
+
+
+async def test_f5_a_cold_stop_over_two_endpoints_settles_the_callers_swarm_once(monkeypatch):
+    fac = _Slurm()
+    await _session_1(monkeypatch, fac)
+    _a_second_record()
+    s2 = _server(monkeypatch, fac, bound=False)
+    _login(monkeypatch, releases=("released 40\n", "released 7\n"))
+    sid = _a_swarm(s2, OTHER_EID)
+    ended = _swarm_ends(monkeypatch)
+    me = Agent(id="coord")
+    kept = await server._stop_endpoint(s2, swarms="keep", agent=me)
+    assert kept.notice.count(f"Kept running, as asked: swarm(s) {sid}") == 1, kept.notice
+    st = await server._stop_endpoint(s2, swarms="cancel", agent=me)
+    assert ended == [sid] and st.notice.count(f"Swarm(s) {sid} ended") == 1, (ended, st.notice)
+
+
+async def test_f5_a_cold_stop_whose_release_was_confirmed_never_says_it_was_not(monkeypatch):
+    """A job kept makes the answer `draining`, but block job 40 WAS released (its record closed): the answer never adds
+    that the block on record is not confirmed stopped, nor the user's own scancel of it."""
+    fac = _Slurm()
+    s1, _n = await _session_1(monkeypatch, fac)
+    _a_job(s1, _an_envelope(s1, EID), "4242")
+    s2 = _server(monkeypatch, fac, bound=False)
+    _login(monkeypatch)
+    st = await server._stop_endpoint(s2, jobs="keep", agent=Agent(id="coord"))
+    assert "released 40" in st.notice and _open(EID) == [], st.notice
+    assert "NOT confirmed stopped for the block on record" not in st.notice and "scancel 40" not in st.notice, st.notice
+    assert "this stop reached that endpoint" in st.notice, st.notice
+
+
+async def test_f6_a_teardown_says_which_envelopes_still_admit(monkeypatch):
+    fac = _Slurm()
+    s1, _n = await _session_1(monkeypatch, fac)
+    here = _an_envelope(s1, EID)
+    _a_job(s1, here, "4242")
+    led = Ledger.open()
+    there = led.add_envelope("env-bbbbbbbbbbbb", facility="elsewhere-fac", account=None, unit="node-hours", cap=10.0,
+                             deadline=time.time() + 86400, approved_by=s1.session_token, owner=batch.owner_of(s1),
+                             endpoint_id=OTHER_EID)
+    _a_job(s1, there, "777", jid="job-feedfacefeed")
+    monkeypatch.setattr(server, "_teardown_preauth_gate", lambda *a, **k: _none())
+    _login(monkeypatch)
+    st = await server._teardown_endpoint(s1, agent=Agent(id="coord"))
+    assert {j.job_id for j in st.jobs} == {JID, "job-feedfacefeed"}, st
+    assert Ledger.open().envelope(there)["state"] == "open"           # another facility's: not this teardown's to close
+    assert "the envelope admits nothing more" not in st.notice, st.notice
+    assert f"{here} admits nothing more" in st.notice and f"{there} still admits" in st.notice, st.notice
+
+
+async def test_f7_the_cold_swarm_question_names_the_block_it_will_release(monkeypatch):
+    fac = _Slurm()
+    await _session_1(monkeypatch, fac)
+    s2 = _server(monkeypatch, fac, bound=False)
+    _login(monkeypatch)
+    _a_swarm(s2, EID)
+    ask = await server._stop_endpoint(s2, agent=Agent(id="coord"))
+    assert ask.status == "needs_confirmation" and ask.block_job_id == "40", ask
+    assert ask.notice.startswith("No endpoint was bound in this session; hpc-bridge's record names block job 40"), ask
+
+
+async def test_f8_the_whole_call_is_in_the_tools_argument_order(monkeypatch):
+    fac = _Slurm()
+    s1, _n = await _session_1(monkeypatch, fac)
+    _a_swarm(s1, EID)
+    _a_handoff(EID)
+    st = await server._stop_endpoint(s1, swarms="keep", agent=Agent(id="coord"))
+    assert 'stop_endpoint(handoffs=…, swarms="keep")' in st.notice, st.notice
+
+
+async def test_f9_a_teardown_claims_its_endpoint_before_it_awaits_the_jobs_read(monkeypatch):
+    """`_teardown_endpoint_blocks` decides what is torn down in one locked step with no await before it: a read before
+    the claim is a window in which a parallel connect_facility could retarget the teardown."""
+    fac = _Slurm()
+    s1, _n = await _session_1(monkeypatch, fac)
+    _a_job(s1, _an_envelope(s1, EID), "4242")
+    monkeypatch.setattr(server, "_teardown_preauth_gate", lambda *a, **k: _none())
+    _login(monkeypatch)
+    order: list[str] = []
+    claim, read = server._teardown_endpoint_blocks, jobmode.billing_jobs
+
+    async def claiming(app):
+        order.append("claim")
+        return await claim(app)
+
+    async def reading(app, **kw):
+        order.append("read")
+        return await read(app, **kw)
+
+    monkeypatch.setattr(server, "_teardown_endpoint_blocks", claiming)
+    monkeypatch.setattr(jobmode, "billing_jobs", reading)
+    st = await server._teardown_endpoint(s1, agent=Agent(id="coord"))
+    assert order and order[0] == "claim" and "read" in order, order
+    assert [j.job_id for j in st.jobs] == [JID] and st.status == "draining", st

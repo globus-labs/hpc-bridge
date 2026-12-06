@@ -74,24 +74,36 @@ installed plugin only when that version changes); git tags mark releases.
   `Modules/earlier.md`, `server.md`, `jobs.md`, `reach.md`; `tests/test_stop_kinds.py`).
   - A stop with nothing bound (a fresh server's first call) now treats a swarm as a bound stop does. Its call to each
     recorded endpoint's stop dropped `swarms=` and the caller, so `swarms="cancel"` never reached the swarm and the
-    same question came back forever; the caller's own swarm was named as another session's. Its read-only ask now asks
-    about a swarm first, before anything is released anywhere, and its merged answers keep each endpoint's `swarms`
-    (each once), as they kept `jobs` and `handoffs`.
+    same question came back forever; the caller's own swarm was named as another session's. The cold stop now settles
+    the swarms itself, once: the caller's own, wherever they run, and any session's on an endpoint whose blocks it
+    stops. It asks about them with the recorded endpoints' questions, before anything is released anywhere, and even
+    when no recorded endpoint can be reached. It then ends or keeps each once, however many endpoints are on record.
+    Asked alone, the swarm question names the block on record the answer will release (`block_job_id`).
+  - A cold stop that released a block but answers `draining` for work it kept (a job, a handoff, a campaign) no
+    longer adds that the block on record is "NOT confirmed stopped", with the user's own `scancel` of it.
   - With nothing bound and nothing on record, a stop no longer answers `down` while the caller's own swarm bills on
     another endpoint: it asks about it, as a bound stop does (`swarms="keep"` answers `draining`; `swarms="cancel"`
     ends its job).
-  - A stop or teardown question that comes back once some answers were given now ends naming the whole call, the
-    given answers filled in (e.g. `stop_endpoint(swarms="keep", jobs=…)`). Each kind's question names only its own
-    argument and answers are not kept between calls, so an agent that sent just the one each question named was asked
-    the others again, round and round, and nothing was ever stopped.
+  - A stop or teardown question that comes back once some answers were given now ends naming the whole call, in the
+    tool's argument order, the given answers filled in (e.g. `stop_endpoint(jobs=…, swarms="keep")`). Each kind's
+    question names only its own argument and answers are not kept between calls, so an agent that sent just the one
+    each question named was asked the others again, round and round, and nothing was ever stopped. The whole call
+    names only values that call takes. A teardown takes only `"cancel"` for `handoffs` and `campaigns` (it ends them
+    with the endpoint; `stop_endpoint` keeps them), so its whole call and its campaign question never offer `"keep"`
+    there.
   - The swarm question names `cancel("swm-…")` for a swarm the caller coordinates: that ends it too.
   - A teardown no longer answers `down` while a submit_job job bills on. It never ends one (it takes no `jobs=`): it
     names each that can still bill (`jobs`, with its scheduler id and how to end it), says `spend_stopped` false, and
-    is `draining` where it was `down`, the stop's own rule. As after a stop, the envelope admits nothing more. A
-    teardown whose jobs cannot be read is never `down` either, and says so. A teardown under way reads the ledger's
-    view on its later calls, never the meter: its login-node ops own the login channel. With no ledger (a single
-    agent's teardown) nothing is read or created. A ledger that is there but will not open is never taken for "no
-    ledger": that teardown is not `down` either.
+    is `draining` where it was `down`, the stop's own rule. As after a stop, this facility's envelopes admit nothing
+    more; the answer names which do not, and which (another facility's) still admit. A teardown whose jobs cannot be
+    read is never `down` either, and says so. The jobs are read once the teardown has claimed its endpoint, from the
+    ledger's view, never the meter. A read before the claim was a window a parallel `connect_facility` could retarget
+    the teardown in, and the teardown's login-node ops own the login channel. With no ledger (a single agent's
+    teardown) nothing is read or created. A ledger that is there but will not open is never taken for "no ledger":
+    that teardown is not `down` either.
+  - A teardown with nothing bound no longer answers `down` while work of ours can still bill. It names the caller's
+    own swarms, wherever they run (`cancel("swm-…")` or `stop_endpoint(swarms="cancel")` ends one), and the blocks
+    hpc-bridge's record names (`stop_endpoint()` reaches and releases them), and answers `draining`. It ends none.
   - With reach off, the note on open reach work no longer says `status(id)` and `cancel(id)` take a handoff's id; they
     do not. It says the stop asks about a handoff, and `handoffs="cancel"` ends it on an endpoint hpc-bridge stood up.
 

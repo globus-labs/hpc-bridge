@@ -2636,8 +2636,8 @@ async def billing_jobs(app: AppCtx, *, reconcile: bool = True, fresh: bool = Tru
     too — on ANY facility (review B6): this facility's read fresh by the meter when a login channel is bound (its open
     hand submits adopted first, with `reconcile`); every other's, the ledger's last view, bounded by its deadline and
     walltime only where the scheduler enforces the deadline. `fresh=False`: no meter read, this facility's jobs judged
-    as every other's (a teardown under way: its login-node ops own the channel). Compute blocks are not here: the stop
-    releases those."""
+    as every other's (a teardown: it reads once it has claimed its endpoint, whose login-node ops own the channel).
+    Compute blocks are not here: the stop releases those."""
     led = _ledger(app)
     fac = facility_key(app)
     here = fresh and app.state.endpoint_id is not None and _can_reach(app)
@@ -2879,8 +2879,24 @@ def after_teardown(app: AppCtx, st: EndpointStatus, rows: list[dict[str, Any]], 
         st.status = "draining"
     st.spend_stopped = False
     st.notice = (f"{st.notice or ''} A teardown never ends a Jobs-mode job, and these of ours can still bill: "
-                 f"{_jobs_words(app, rows)} — each until it ends or its envelope's deadline; the envelope admits "
-                 "nothing more. End them with " + ", ".join(f"cancel('{j['id']}', 'abort')" for j in rows)
+                 f"{_jobs_words(app, rows)} — each until it ends or its envelope's deadline.{_admitting(app, envs)} "
+                 "End them with " + ", ".join(f"cancel('{j['id']}', 'abort')" for j in rows)
                  + " or " + ", ".join(f"cancel('{x}', 'abort')" for x in envs) + ": a cancel goes through their "
                  "facility's endpoint, so once it is torn down, connect_facility to the facility first.").strip()
     return st
+
+
+def _admitting(app: AppCtx, envs: list[str]) -> str:
+    """Which of these envelopes admit nothing more, and which still admit: a stop or a teardown closes only its own
+    facility's (`close_admission`; the branch's review round 1: the words had said every one was closed)."""
+    try:
+        led = _ledger(app)
+        still = [x for x in envs if ((led.envelope(x) or {}).get("state")) in ENVELOPE_ADMITTING]
+    except LedgerError:
+        return " Whether their envelopes still admit new jobs was not read: status() reads them."
+    shut = [x for x in envs if x not in still]
+    return ((f" Envelope{'s' if len(shut) > 1 else ''} {', '.join(shut)} admit{'' if len(shut) > 1 else 's'} nothing "
+             "more." if shut else "")
+            + (f" Envelope{'s' if len(still) > 1 else ''} {', '.join(still)} still admit{'' if len(still) > 1 else 's'}"
+               " new jobs: this closes only the envelopes of the facility it tears down (cancel('"
+               f"{still[0]}', 'drain') closes one)." if still else ""))
