@@ -82,7 +82,7 @@ Batch tasks replay the session's `.cwd` and `.env` read-only and never write the
 **Approval:**
 - **A single-agent session works like today's floor** ([[Resource shapes & the spend floor]]). `needs_confirmation` carries the terms; the user's yes, relayed through `confirm_spend=True`, opens the envelope.
 - **The envelope belongs to the session that approved it.** Any later session, a restarted stdio server included, asks again, naming what remains.
-- **An operator ceiling** (`HPC_BRIDGE_ENVELOPE_MAX`) bounds the **sum** of open envelopes per facility and account, in its own unit (a bare number counts billing units, `N node-hours` node-hours): caps in different units are never added — one in another unit is refused.
+- **An operator ceiling** (`HPC_BRIDGE_ENVELOPE_MAX`) bounds the **sum** of open envelopes per facility and account, in its own unit (a bare number counts billing units, `N node-hours` node-hours): caps in different units are never added — one in another unit is refused. Set but unreadable (`100 SU`, `0`), it fails closed: every budget it bounds is refused until it is fixed or unset (built 2026-12; it had meant no ceiling).
 - **In the shared service (§6), only the operator opens envelopes, shared by design.**
 - *Alternative:* approval only out of band, as a signed token from the user's terminal. It is stronger, but adds friction to every single-agent use; keep it for a remote service.
 

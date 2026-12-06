@@ -106,6 +106,7 @@ from .login_gate import (  # noqa: F401 - re-exported for imports
     _start_login_and_wait,
 )
 from .models import (
+    NAME,
     BatchStatus,
     BlockTerms,
     CampaignPool,
@@ -185,8 +186,6 @@ from .scheduler_ops import (  # noqa: F401 - re-exported for imports; PATCH sche
 from .session_shell import Session
 from .terms import block_terms, queue_word, size_key, size_refusal
 from .warmth import (  # noqa: F401 - re-exported for imports; PATCH warmth._provision / warmth._drop_compute_shape
-    _VALID_ACCOUNT,
-    _VALID_PARTITION,
     _apply_account,
     _apply_partition,
     _busy_session,
@@ -609,10 +608,12 @@ async def _checked_args(
         uec = app.shapes[shape].user_endpoint_config if shape in app.shapes else warmth._seed_uec(app, shape)
         if uec.get("compute") and uec.get("partition") == "":
             partition = None
-    if partition is not None and not _VALID_PARTITION.match(partition):
-        return await _malformed(app, shape, f"invalid partition {partition!r}: must match [A-Za-z0-9_.:-]{{1,64}}")
-    if account is not None and not _VALID_ACCOUNT.match(account):
-        return await _malformed(app, shape, f"invalid account {account!r}: must match [A-Za-z0-9_.:-]{{1,64}}")
+    # a partition or account renders into the endpoint's template on the login node: checked whole by the one name rule
+    # (models.NAME, as submit_job's are) before anything is set — no shell or YAML character, no trailing newline
+    if partition is not None and not NAME.fullmatch(partition):
+        return await _malformed(app, shape, f"invalid partition {partition!r}: must match {NAME.pattern}")
+    if account is not None and not NAME.fullmatch(account):
+        return await _malformed(app, shape, f"invalid account {account!r}: must match {NAME.pattern}")
     # the block's size (hpc_bridge.resources): cores, memory and GPUs per node, the node count, whole nodes or not
     sizing, bad_size = resources.requested(cores, memory_gb, gpus, nodes, whole_node)
     login_only = shape == "login"  # the login shape is free and has no size: a size named for it is said ignored

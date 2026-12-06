@@ -534,7 +534,7 @@ def _details_entry(app: AppCtx, facility: str, details: FacilityDetails) -> _Res
     try:
         # scheduler_options as the submit script carries them (a bare "-l …" gets the scheduler's prefix), said back
         details, rewrites = binding._directive_details(details)
-        entry = binding._entry_from_details(facility, details)
+        entry = binding._entry_from_written(facility, details)   # written once: not again inside
     except Exception as exc:  # noqa: BLE001 - bad details -> structured failure, not a crash
         return ConnectFacilityResult(
             phase="failed",
@@ -553,8 +553,9 @@ def _details_entry(app: AppCtx, facility: str, details: FacilityDetails) -> _Res
     app.from_cache.pop(facility, None)       # the session's config is this one, not the cache's
     app.failed_details.pop(facility, None)  # a new config replaces the one that failed
     app.details_started.discard(facility)   # …and has not started yet
-    if details.ssh_host:  # persist for LOCAL DISCOVERY — but only once the login shape is PROVEN warm
-        app.pending_facility_cache[facility] = (details.ssh_host, details.model_dump(mode="json"))
+    # persist for LOCAL DISCOVERY (keyed on its ssh_host, which FacilityDetails requires non-empty) — but only once the
+    # login shape is PROVEN warm
+    app.pending_facility_cache[facility] = (details.ssh_host, details.model_dump(mode="json"))
     return _Resolved(entry, directive_note, session_scoped=False)
 
 
@@ -603,7 +604,7 @@ async def _ladder_entry(
         if cached is not None:
             try:
                 cached_details, rewrites = binding._directive_details(FacilityDetails(**cached))
-                entry = binding._entry_from_details(facility, cached_details)
+                entry = binding._entry_from_written(facility, cached_details)
                 _forget_kept_config(app, facility)  # one kept for another host (the call named this one)
                 app.session_facilities[facility] = entry
                 app.from_cache[facility] = ssh_host

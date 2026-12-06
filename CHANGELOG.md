@@ -6,6 +6,34 @@ installed plugin only when that version changes); git tags mark releases.
 ## Unreleased
 
 ### Fixed
+- **`HPC_BRIDGE_ENVELOPE_MAX` fails closed** (spend follow-ups; vault `Reference/Configuration.md`, `Modules/jobs.md`).
+  A value set in a form it cannot read (another unit such as `100 SU` or `100 core-hours`, not a number, `0`, a
+  negative or non-finite figure) meant no ceiling at all, and nothing warned, so a user who set one believed they had
+  one. Now every admission the ceiling governs is refused (`envelope_ceiling`) until it is fixed or unset: a job's,
+  campaign's or swarm's budget opened (proposed, said yes to, collected or submitted), a cap changed, or an envelope
+  rebound at a new cap. Nothing is submitted or recorded. The refusal names the variable, the value as given, why it
+  cannot be read, the accepted forms (`N`, `N billing-units`, `N node-hours`, where N is a finite number above 0,
+  listed from the parser's own table) and the fix: set one of them, or unset it for no ceiling, then restart the
+  server. Unset or empty still means no ceiling. Any whitespace may separate the figure from its unit
+  (`100<TAB>node-hours` reads). What the ceiling never governed is unaffected: a job admitted into an envelope already
+  open, an envelope rebound at its own cap, `ensure_endpoint_up`'s spend question, `run_shell` and `run_batch` on the
+  session's block.
+  - **Values that were read before and are now refused:** `inf`, `Infinity` and `1e400` (read as an infinite ceiling,
+    so no limit), and unit text that reduced to nothing (`100 s`, `100 -`, `100 _`, `100 --s`, read as 100 billing
+    units). Any non-empty unit text must name a listed form. Every other value that read before reads the same.
+  - **A refused cap change records nothing.** A yes that names another cap is held to the ceiling before anything is
+    written: its `exclude_jobs` and another agent's yes are no longer recorded when it is refused. This held for a
+    valid ceiling's refusal too, which had recorded both.
+  - **A rebind at the envelope's own figure is a rebind at its own cap.** A new session's yes that names the cap the
+    envelope already has is not held to the ceiling, as one naming no cap never was (it had been refused while the
+    value was unreadable, and by a valid ceiling below that cap).
+  - **An open swarm whose job is not submitted yet is refused at collect before anything is laid down** and stays
+    open: once the server has restarted, the coordinator collects it again with `open_swarm(swarm_id=…)`, and the
+    user's confirmation is not used up.
+- **`ensure_endpoint_up` checks a partition and an account by the one name rule** (`models.NAME`, whole), as
+  `submit_job` does. Its own two copies of the pattern (`warmth._VALID_PARTITION`, `_VALID_ACCOUNT`) were applied with
+  `match`, where `$` also matches before a final newline, so `partition="main\n"` reached the endpoint's template. It is
+  now refused as any other malformed name is; the words are unchanged.
 - **Jobs and campaigns: the envelope merge** (the 2026-12 code review's slice 6, "Cut / merge"; vault `Modules/jobs.md`,
   `pool.md`, `handoff.md`, `resources.md`, `Concepts/Cost control.md`).
   - A transient unread no longer turns a campaign's yes into the same spend question again (E1). When what else the
@@ -80,6 +108,12 @@ installed plugin only when that version changes); git tags mark releases.
   gone while it billed. With no runtime for the shape yet it is still `down`.
 
 ### Changed
+- **The spend follow-ups' small cleanups** (internal; no behaviour change). A connect with details= no longer tests
+  `details.ssh_host` before keeping its config for local discovery, nor falls back to the facility id for its endpoint
+  name: `FacilityDetails.ssh_host` is required and validated non-empty, so neither branch could be taken. One connect
+  writes its scheduler_options as directives once (`binding._directive_details`), on the details= rung and the cache
+  rung alike, and builds its entry from them (`binding._entry_from_written`); it had written them again inside
+  `_entry_from_details`.
 - **`notices.py` is split** (internal; code review 2026-12). The words are a package, one module per tool that speaks
   them (`notices.connect`, `spend`, `block`, `earlier`, `stop`, `outcomes`, and `phrases` for what several share), and
   re-export nothing. The computation moved out beside its data: a block's terms and size to a new `terms.py`
@@ -276,6 +310,10 @@ installed plugin only when that version changes); git tags mark releases.
   the tool counts: 14 by default, 20 with `HPC_BRIDGE_REACH=1`); `Reference/Configuration.md` names every
   environment variable the code reads; the user docs give the right defaults for `HPC_BRIDGE_CHARGE_FACTOR` (unset:
   "not known" once a billed block has run, never 0), `HPC_BRIDGE_MAX_TASK_S` and `HPC_BRIDGE_STATE_DIR`.
+- **Two docstrings say what holds**: `envs`' env build claim (one rename keeps the path from ever holding a half-built
+  env; without `flock` one interleaving of two builds is left, as the vault's `envs` note warns; it had said
+  "correctness needs no lock") and `config`'s scope (most variables are read there, the rest named in
+  `Reference/Configuration.md`; it had said "every environment variable", and a test now holds the note to the code).
 
 ### Testing
 - **The claim that the canary's reads fit a 3 s `qstat` is corrected; the product's behaviour is unchanged.** The
