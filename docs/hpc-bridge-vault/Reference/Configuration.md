@@ -51,7 +51,7 @@
 
 | Var | Effect |
 |---|---|
-| `HPC_BRIDGE_ENVELOPE_MAX` | The operator's ceiling on the **sum of open envelopes** (job and campaign budgets) per facility and account. `N` counts the facility's billing units; `N node-hours` counts node-hours, and a cap in the other unit is never added to it. Unset, not a number, or not above 0: no ceiling ([[jobs]] `ceiling`). |
+| `HPC_BRIDGE_ENVELOPE_MAX` | The operator's ceiling on the **sum of open envelopes** (job, campaign and swarm budgets) per facility and account. `N` counts the facility's billing units; `N node-hours` counts node-hours, and a cap in the other unit is never added to it. Unset, not a number, not above 0, **or any other unit** (`100 SU`, `100 core-hours`): no ceiling, and nothing warns — check the spelling ([[jobs]] `_ceiling_env`; swarms: [[swarm_sched]] `ceiling_refusal`). |
 | `HPC_BRIDGE_METER_TIMEOUT_S` | How long one scheduler read of the jobs [[meter]] may take (default `15`; a value that is not a positive number keeps 15), always kept a few seconds under `HPC_BRIDGE_SYNC_WAIT_S` so the meter's login-shape call answers within it ([[meter]] `timeout_s`). |
 | `HPC_BRIDGE_EXCHANGE_URL` | The Academy exchange a swarm's agents talk through (default: the hosted one, `https://exchange.academy-agents.org/v1`). The `hpc-bridge confirm` command the server gives the user carries it, so the sign-in in the user's terminal asks for what the server uses ([[exchange]], [[confirm]]). |
 | `HPC_BRIDGE_EXCHANGE_SCOPE` | The Globus Auth scope a token for an exchange of the user's own is asked for (default: unset; the hosted exchange's scope comes from academy-py). With `HPC_BRIDGE_EXCHANGE_URL` set to another exchange and no scope, no token is asked for (no auth) ([[exchange]] `exchange_scope`). |

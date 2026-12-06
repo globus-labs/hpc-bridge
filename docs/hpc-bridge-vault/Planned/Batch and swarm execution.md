@@ -63,7 +63,7 @@ Ids carry a type prefix (`job-`, `batch-`, `camp-`; a task is its Globus UUID), 
 
 `poll_task` stays, and accepts a Globus UUID through the ledger. Interactive tasks also write rc and their output tail to the session directory, so a result survives a gap longer than the 30-minute window (spike S2).
 
-**Rows are substituted in the server, then brace-escaped.** `ShellFunction` always runs `cmd.format(**kwargs)`, so any `{…}`, the wrapper's `${…}` included, must be doubled, as `runner.py` did ([[runner]]).
+**Rows are substituted in the server.** At design time `ShellFunction` ran `cmd.format(**kwargs)` on the command itself, so every `{…}` had to be doubled. Today one `ShellFunction("{script}")` is registered per runner and the command goes in as the `script` value (#271, [[runner]]), so its braces reach bash as written; doubling them now would be a bug.
 
 Batch tasks replay the session's `.cwd` and `.env` read-only and never write them back. The busy guard covers only sequential use (`_busy_session`, [[warmth]]).
 
