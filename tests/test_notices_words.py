@@ -7,7 +7,7 @@ import time
 from hpc_bridge.context import AppCtx, EarlierBlock, LeftBlock, SentCheck, ShapeRuntime
 from hpc_bridge.models import Submission
 from hpc_bridge.notices import phrases
-from hpc_bridge.notices.earlier import _earlier_beside_note, _earlier_handoff_note
+from hpc_bridge.notices.earlier import _earlier_beside_note
 from hpc_bridge.notices.outcomes import _needs_confirmation_outcome, _scheduler_submit_notice
 from hpc_bridge.notices.spend import _needs_confirmation_notice
 from hpc_bridge.notices.stop import _check_words, _no_cancel_notice
@@ -27,11 +27,11 @@ def test_an_earlier_block_beside_this_one_and_beside_a_handoff():
     assert _earlier_beside_note([_earlier("40", "41"), _earlier("42")]) == (
         "An earlier hpc-bridge session's block jobs 40, 41, 42 still bill beside this one: stop_endpoint cancels every "
         "block of this endpoint, both included. ")
-    assert _earlier_handoff_note([_earlier("40")]) == (
+    assert _earlier_beside_note([_earlier("40")], handoff=True) == (
         "An earlier hpc-bridge session's block job 40 still bills on this endpoint, beside the block this handoff's "
         "billed canary starts: stop_endpoint cancels every block of this endpoint (say it to the user with these "
         "terms). ")
-    assert _earlier_handoff_note([_earlier("40", "41")]) == (
+    assert _earlier_beside_note([_earlier("40", "41")], handoff=True) == (
         "An earlier hpc-bridge session's block jobs 40, 41 still bill on this endpoint, beside the block this "
         "handoff's billed canary starts: stop_endpoint cancels every block of this endpoint (say it to the user with "
         "these terms). ")

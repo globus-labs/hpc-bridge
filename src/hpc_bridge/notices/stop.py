@@ -163,10 +163,6 @@ _UNTIL_WHY = {
 # At most this many earlier queued checks are named one by one (most recent first); the rest are counted.
 _CHECKS_NAMED = 5
 
-def _where(b: LeftBlock, word: str = "partition") -> str:
-    """The partition (and account) a left block or check belongs to, for a notice."""
-    return _terms(b.partition, b.account, word)
-
 def _no_cancel_notice(app: AppCtx, blocks: list[LeftBlock], now: float, *, current: LeftBlock | None = None,
                       lost: str = "", op: str = "stop") -> str:
     """What a stop or detach on a facility multi-user endpoint leaves billing, said so the agent can relay it (#178).
@@ -194,10 +190,10 @@ def _no_cancel_notice(app: AppCtx, blocks: list[LeftBlock], now: float, *, curre
         state, own = _left_state(b, now), b is current
         if state == "queued":
             if own:
-                out.append(f"A check of ours is still queued there ({_where(b, word)}): the facility will start "
-                           "(or keep) a "
-                           "block for it, which bills until its idle window passes — session_spend does not count "
-                           f"that block; its job id is unknown here. The user finds it with {find} and {unknown_end}")
+                out.append(f"A check of ours is still queued there ({_terms(b.partition, b.account, word)}): the "
+                           "facility will start (or keep) a block for it, which bills until its idle window passes — "
+                           "session_spend does not count that block; its job id is unknown here. The user finds it "
+                           f"with {find} and {unknown_end}")
             else:
                 checks.append(b)
             continue
@@ -231,7 +227,8 @@ def _no_cancel_notice(app: AppCtx, blocks: list[LeftBlock], now: float, *, curre
             out.append("A check of ours is also still queued there, so the facility may keep this block or start "
                        "another.")
     if checks:  # earlier queued checks, newest first: dated and hedged, never dropped (the queue wait is unbounded)
-        named = [f"{_where(b, word)} at {_clock_time(b.left_at, now, rel=False)}" for b in checks[:_CHECKS_NAMED]]
+        named = [f"{_terms(b.partition, b.account, word)} at {_clock_time(b.left_at, now, rel=False)}"
+                 for b in checks[:_CHECKS_NAMED]]
         more = f", and {len(checks) - _CHECKS_NAMED} more" if len(checks) > _CHECKS_NAMED else ""
         one = len(checks) == 1
         out.append(f"{'A check' if one else 'Checks'} of ours {'was' if one else 'were'} still queued there "

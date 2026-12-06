@@ -110,20 +110,17 @@ def _earlier_reused_note(b: EarlierBlock) -> str:
             "second block was started; it is this session's block now. ")
 
 
-def _earlier_beside_note(blocks: list[EarlierBlock]) -> str:
-    """The answer that confirmed a NEW block while earlier servers' blocks still bill on the endpoint."""
-    jobs = [j for b in blocks for j in b.job_ids]
-    which = f"job {jobs[0]} still bills" if len(jobs) == 1 else f"jobs {', '.join(jobs)} still bill"
-    return (f"An earlier hpc-bridge session's block {which} beside this one: stop_endpoint cancels every block of this "
-            "endpoint, both included. ")
-
-
-def _earlier_handoff_note(blocks: list[EarlierBlock]) -> str:
-    """export_handoff, while an earlier server's block still bills on the endpoint."""
+def _earlier_beside_note(blocks: list[EarlierBlock], *, handoff: bool = False) -> str:
+    """Earlier servers' blocks still billing on the endpoint, beside the NEW block a confirming answer started — or,
+    `handoff`, beside the block export_handoff's billed canary starts."""
     jobs = [j for b in blocks for j in b.job_ids]
     which = f"block job {jobs[0]} still bills" if len(jobs) == 1 else f"block jobs {', '.join(jobs)} still bill"
-    return (f"An earlier hpc-bridge session's {which} on this endpoint, beside the block this handoff's billed canary "
-            "starts: stop_endpoint cancels every block of this endpoint (say it to the user with these terms). ")
+    if handoff:
+        return (f"An earlier hpc-bridge session's {which} on this endpoint, beside the block this handoff's billed "
+                "canary starts: stop_endpoint cancels every block of this endpoint (say it to the user with these "
+                "terms). ")
+    return (f"An earlier hpc-bridge session's {which} beside this one: stop_endpoint cancels every block of this "
+            "endpoint, both included. ")
 
 
 def _earlier_released_note(jobs: list[str]) -> str:

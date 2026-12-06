@@ -201,13 +201,16 @@ def _connect_terms_note(app: AppCtx, terms: BlockTerms | None, *, listed: bool =
     return (lead + _terms_line(app, terms, compute_note=False, lead="The next block's terms") + said + ask)
 
 
-def _needs_confirmation_notice(app: AppCtx, rt: ShapeRuntime, terms: BlockTerms | None = None) -> str:
+def _needs_confirmation_notice(app: AppCtx, rt: ShapeRuntime, terms: BlockTerms | None = None, *,
+                               said: str | None = None) -> str:
     """The spend-floor notice: the block's terms first (queue and account with their sources, size, walltime), then why
     spend is asked again if it is, then what to do. After a reap a check found (`reap_kicked`), a replacement may
     already be starting, so it does not say nothing was started. The size is the block's own (its config), not the
-    never-set profile default (review 2026-09-05 #6b)."""
+    never-set profile default (review 2026-09-05 #6b). `said`: run_shell's own sentence for what did not happen (its
+    command did not run), in place of ensure_endpoint_up's."""
     terms = terms or block_terms(app, rt)
-    started = "Spend not yet confirmed. " if rt.reap_kicked else "Spend not yet confirmed: nothing was started. "
+    started = said or ("Spend not yet confirmed. " if rt.reap_kicked else
+                       "Spend not yet confirmed: nothing was started. ")
     return _terms_line(app, terms) + _reask_prefix(app, rt) + started + _spend_floor_guidance(app, terms)
 
 def _reask_prefix(app: AppCtx | None, rt: ShapeRuntime | None) -> str:

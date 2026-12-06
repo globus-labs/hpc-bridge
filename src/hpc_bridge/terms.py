@@ -202,7 +202,10 @@ def queue_word(app: AppCtx) -> str:
 
 
 def block_key(app: AppCtx | None, rt: ShapeRuntime) -> tuple[Any, ...]:
-    """The block's terms as warmth._block_key compares them: partition, account, and what the block holds."""
+    """A block's terms, comparable: its partition, account and what it HOLDS (`size_key`: the effective size, so a
+    request equal to the proposed slice is the same block) — a change in any one is a different block (warmth's
+    `_repoint`), and a switch back to all three is back on the confirmed terms. With no app (a notice that has none),
+    the size is None."""
     uec = rt.user_endpoint_config
     return uec.get("partition"), uec.get("account"), (size_key(app, uec) if app is not None else None)
 

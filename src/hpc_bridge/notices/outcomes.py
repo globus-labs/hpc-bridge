@@ -20,8 +20,8 @@ from .block import (
     _submit_rejected_notice,
 )
 from .connect import _no_facility_notice
-from .phrases import _hpc_bridge_error
-from .spend import _needs_account_notice, _reask_prefix, _spend_floor_guidance, _terms_line
+from .phrases import _hpc_bridge_error, _scheduler_cmds
+from .spend import _needs_account_notice, _needs_confirmation_notice
 
 
 def _cold_outcome(block: BlockState, canary: CanaryResult | None = None, *, app: AppCtx | None = None,
@@ -70,8 +70,7 @@ def _needs_confirmation_outcome(app: AppCtx, rt: ShapeRuntime) -> ShellOutcome:
         phase="needs_confirmation",
         block_state="provisioning" if rt.reap_kicked else "cold",
         block=terms,
-        notice=(_terms_line(app, terms) + _reask_prefix(app, rt) + "Spend not confirmed, so nothing ran. "
-                + _spend_floor_guidance(app, terms)),
+        notice=_needs_confirmation_notice(app, rt, terms, said="Spend not confirmed, so nothing ran. "),
     )
 
 # A task whose call the client cancelled: the agent never saw its id, so a notice naming one says where it came from.
@@ -215,8 +214,8 @@ def _scheduler_submit_notice(sub: Submission, *, inside_block: bool, phase: str,
     command = sub.command
     where = "from inside the compute block (a new job beside this block)" if inside_block else "from the login node"
     confirm = "Like a block, it needs the user's spend confirmation first (allocation, partition, size, walltime)"
-    queued = "qstat -u $USER" if command == "qsub" else "squeue -u $USER"
-    cancel = "qdel" if command == "qsub" else "scancel"
+    end, _check, listing = _scheduler_cmds("pbs" if command == "qsub" else "slurm")
+    queued, cancel = listing.format(user="$USER"), end.format(job="<jobid>")
     untracked = ("hpc-bridge neither tracks nor stops it (session_spend does not count it; stop_endpoint does not "
                  "cancel it)")
     if command in ("sbatch", "qsub"):
@@ -234,13 +233,13 @@ def _scheduler_submit_notice(sub: Submission, *, inside_block: bool, phase: str,
             did = (f"`{command}` here may have submitted scheduler jobs {where} (the command exited {exit_code}, which "
                    f"is not the scheduler's answer alone — `{queued}` lists what was queued)")
         return (f"{did}: an accepted job bills the user's allocation like a compute block, but {untracked}. {confirm}: "
-                f"if they have not given it, tell them about this job now. Cancel it with `{cancel} <jobid>` when it "
+                f"if they have not given it, tell them about this job now. Cancel it with `{cancel}` when it "
                 "is no longer wanted.")
     if phase == "running":
         return (f"`{command}` here is running as a scheduler job {where}: it bills the user's allocation like a "
                 "compute block while it holds its nodes, and hpc-bridge neither tracks nor stops it (stop_endpoint "
                 f"does not cancel it). {confirm}: if they have not given it, tell them now, and cancel it with "
-                f"`scancel <jobid>` (`{queued}` lists it) if it is not wanted.")
+                f"`{cancel}` (`{queued}` lists it) if it is not wanted.")
     ended = ("has finished" if exit_code in (0, None)
              else f"has ended (exit {exit_code}; if the scheduler refused it, nothing was billed)")
     return (f"`{command}` here ran as a scheduler job {where} and {ended}: it billed the user's allocation like a "

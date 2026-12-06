@@ -61,7 +61,6 @@ from .notices.earlier import (
     _EARLIER_ASK,
     _earlier_beside_note,
     _earlier_cold_lead,
-    _earlier_handoff_note,
     _earlier_live_stop,
     _earlier_mep_note,
     _earlier_note,
@@ -695,7 +694,7 @@ def handoff_note(app: AppCtx) -> str:
     """export_handoff's words for an earlier server's block still billing on the endpoint: its billed canary starts a
     block beside it (review round 1, as the spend question names it)."""
     blocks = [b for b in _billing(app) if b.job_ids]
-    return _earlier_handoff_note(blocks) if blocks else ""
+    return _earlier_beside_note(blocks, handoff=True) if blocks else ""
 
 
 def released_note(app: AppCtx, eid: str, detail: str) -> str:

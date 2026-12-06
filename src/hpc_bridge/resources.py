@@ -131,11 +131,6 @@ def needs_new_template(request: Mapping[str, Any]) -> list[str]:
     return asked
 
 
-def size_key(uec: Mapping[str, Any]) -> tuple[Any, ...]:
-    """The block's size as its runtime config asks for it, comparable: a different size is a different block."""
-    return tuple(uec.get(k) for k in SIZE_KEYS)
-
-
 # ---- what the block gets ---------------------------------------------------------------------------------------------
 #
 # The rule behind every reading here (review round 1, 2026-10-24): the terms must never UNDERSTATE what the block can

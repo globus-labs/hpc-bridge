@@ -90,7 +90,7 @@ class ShapeRuntime:
     reap_kicked: bool = False
     # A partition, account or size switch on a block spend was confirmed for: that confirmation covered the old terms'
     # block only, so the switch drops it and the next start asks again (warmth._repoint). `switched_terms`: the
-    # (partition, account, size) it covered (warmth._block_key; the size is resources.size_key's); `switch_left`: on a
+    # (partition, account, size) it covered (terms.block_key; the size is terms.size_key's); `switch_left`: on a
     # facility endpoint, the block or check the switch left billing, to name.
     # A confirmation clears them. (A block the old terms asked for that may still land is not tracked here: the check
     # that asked for it is — the old runner's SentCheck, which the endpoint keeps when the switch retires that runner.)
@@ -121,7 +121,7 @@ class ShapeRuntime:
     # with the confirmation it voids (warmth._void_rejected), cleared by the next confirmation. The re-ask says why
     # (notices.spend._reask_prefix), and a stop expects no pilot from it (server._stop_endpoint).
     rejected: tuple[str, str | None, str | None, bool] | None = None
-    # ...and the size it asked for (resources.size_key), so the re-ask tells the same terms from a changed size.
+    # ...and the size it asked for (terms.size_key), so the re-ask tells the same terms from a changed size.
     rejected_size: tuple[Any, ...] | None = None
     # The switches since the last confirmation moved the block's size (warmth._repoint): the re-ask says "partition,
     # account or size" even when the terms are back to the confirmed ones. Cleared with `switched_terms`.

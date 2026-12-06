@@ -87,7 +87,7 @@ from .runner import (
 )
 from .shapes import SHAPES, shape_config
 from .state import SentCheckStore
-from .terms import block_size, block_terms, queue_word
+from .terms import block_key, block_size, block_terms, queue_word, size_key
 
 
 def _shape_reject(app: AppCtx, shape: str) -> str | None:
@@ -679,7 +679,7 @@ async def _provision(
             return "needs_confirmation"
         # a replacement already up — on these terms: a kick met before a switch is the other terms' block
         kicked_up = (rt.reap_kicked and rt.last_canary is not None and rt.last_canary.ok
-                     and (rt.reap_terms is None or rt.reap_terms == _block_key(app, rt)))
+                     and (rt.reap_terms is None or rt.reap_terms == block_key(app, rt)))
         rt.spend_confirmed = True  # ack persists for this block (cleared when it is reaped, rejected or switched)
         rt.reaped, rt.reap_told, rt.reap_kicked = None, False, False
         rt.switched_terms, rt.switch_left, rt.reap_terms = None, None, None
@@ -697,7 +697,7 @@ async def _provision(
         new_request = False
     # what the block holds as the user saw it (the spend question's terms, or this call's own), else as it reads now:
     # read again once the endpoint's template is known (below)
-    asked_size = rt.question_size or block_size(app, rt.user_endpoint_config)[0].key() if new_request else None
+    asked_size = rt.question_size or size_key(app, rt.user_endpoint_config) if new_request else None
     if app.state.endpoint_id is None:
         bootstrap = getattr(app.facility, "bootstrap", None)
         if bootstrap is not None:
@@ -1036,7 +1036,7 @@ def _void_rejected(app: AppCtx, rt: ShapeRuntime) -> None:
     error, submit, whole = (c.error, c.submit, c.block_error) if c is not None else (None, None, None)
     rt.rejected = (_submit_rejection_cause(error, submit, whole), uec.get("partition"), uec.get("account"),
                    _scheduler_refused(error, submit))
-    rt.rejected_size = block_size(app, uec)[0].key()  # what it held too: the same terms again are refused again
+    rt.rejected_size = size_key(app, uec)  # what it held too: the same terms again are refused again
     rt.spend_confirmed = False
     rt.warm_confirmed_at = rt.last_proof_at = rt.clock_stopped_at = None
     rt.block_since = rt.block_job = None
@@ -1050,14 +1050,6 @@ def _void_rejected(app: AppCtx, rt: ShapeRuntime) -> None:
 def _terms_of(rt: ShapeRuntime) -> tuple[str | None, str | None]:
     uec = rt.user_endpoint_config
     return uec.get("partition"), uec.get("account")
-
-def _block_key(app: AppCtx, rt: ShapeRuntime) -> tuple[Any, ...]:
-    """A block's terms, comparable: its partition, account and what it HOLDS (terms.block_size's Size.key: the
-    effective size, so a request equal to the proposed slice is the same block) — a change in any one is a different
-    block (`_repoint`), and a switch back to all three is back on the confirmed terms."""
-    uec = rt.user_endpoint_config
-    return uec.get("partition"), uec.get("account"), block_size(app, uec)[0].key()
-
 
 def _size_phrase(size: resources.Size) -> str:
     return resources.size_words(nodes=size.nodes, whole_node=size.whole_node, cores=size.cores,
@@ -1802,7 +1794,7 @@ def _apply_resources(app: AppCtx, shape: str, rt: ShapeRuntime, updates: dict[st
             after.pop(k, None)
         else:
             after[k] = v
-    if (block_size(app, after)[0].key() == block_size(app, uec)[0].key()
+    if (size_key(app, after) == size_key(app, uec)
             and after.get(resources.WORKERS) == uec.get(resources.WORKERS)):   # other workers: another block
         # The same block in other words (cores=8 when 8 is the proposed slice; whole_node=True on a whole-node
         # partition): the session's choice now, no switch — the block that is up stays the confirmed one (review
@@ -1852,7 +1844,7 @@ def _repoint(app: AppCtx, shape: str, rt: ShapeRuntime, updates: dict[str, Any])
     # again (review round 3: 65 CPUs quoted on one partition started on another after ensure_endpoint_up moved it)
     app.batch_quoted.clear()
     uec = rt.user_endpoint_config
-    terms = _block_key(app, rt)  # partition, account and what the block holds: what the confirmation covered
+    terms = block_key(app, rt)  # partition, account and what the block holds: what the confirmation covered
     confirmed = _billable(rt) and rt.spend_confirmed
     sized = any(k in resources.SIZE_KEYS for k in updates)
     if _has_login_shape(app):  # an SSH endpoint: a block idles out — banked to that latest end, not named

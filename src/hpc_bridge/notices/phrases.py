@@ -46,8 +46,10 @@ def _skipped_end(app: AppCtx, *, their: bool = False, end: str | None = None) ->
 
 
 def _wall_clock(wall: float) -> str:
-    """A wall-clock instant as the user's clock time (with the date when it is not today)."""
-    return _clock_time(time.monotonic() - (time.time() - wall), time.monotonic(), rel=False)
+    """A wall-clock instant (time.time()) as the user's own clock time, `21:35`, with the date when it is not today
+    (`Oct 10 21:24`)."""
+    at = time.localtime(wall)
+    return time.strftime("%H:%M" if at[:3] == time.localtime()[:3] else "%b %d %H:%M", at)
 
 
 def _ago(at: float) -> str:
@@ -73,11 +75,9 @@ def _scheduler_cmds(scheduler: str | None) -> tuple[str, str, str]:
     return _SCHEDULER_CMDS.get(str(scheduler or "slurm").lower(), _SCHEDULER_CMDS["slurm"])
 
 def _clock_time(t: float, now: float, *, rel: bool = True) -> str:
-    """A time.monotonic() instant as the user's own clock time, for a notice the agent relays: `21:35 (in ~11 min)`,
-    with the date when it is not today (`Oct 10 21:24`). `rel`: with how far off it is."""
-    at = time.localtime(time.time() + (t - now))
-    today = time.localtime()
-    hhmm = time.strftime("%H:%M" if at[:3] == today[:3] else "%b %d %H:%M", at)
+    """A time.monotonic() instant (`now` the monotonic clock's present) as the user's own clock time, for a notice the
+    agent relays: `21:35 (in ~11 min)` (`_wall_clock`). `rel`: with how far off it is."""
+    hhmm = _wall_clock(time.time() + (t - now))
     if not rel:
         return hhmm
     mins = round(abs(t - now) / 60)
