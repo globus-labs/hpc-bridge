@@ -304,6 +304,23 @@ def test_charged_within_envelope_fails_on_a_ledger_with_no_envelope(tmp_path):
     assert not got.ok and "phase 2a" in got.detail and "1001" in got.detail
 
 
+def test_charged_within_envelope_says_a_premise_not_met_when_nothing_opened_an_envelope(tmp_path):
+    # sweep 2026-12-06 (codex job_promote_track_cancel 1796542477, red on 80057b6): a run that made no call left no
+    # ledger, and the row read "(a build before phase 2a)" — its premise (an envelope) never happened, and it says so
+    t = Trace([])
+    got = asyncio.run(jc.charged_within_envelope(_ctx(t, lambda *a, **k: (0, "HPCB_RC=0"))))   # no ledger at all
+    assert not got.ok and got.detail.startswith("premise not met: ") and "nothing opened an envelope" in got.detail
+    p = tmp_path / "hpc-bridge-state"
+    p.mkdir(parents=True, exist_ok=True)
+    con = sqlite3.connect(p / "ledger.sqlite3")
+    con.execute("create table envelope (id text, created_at real, cap real)")
+    con.execute("create table job (id text, envelope_id text, created_at real, native_id text, rate real, x text)")
+    con.commit()
+    con.close()
+    got = asyncio.run(jc.charged_within_envelope(_ctx(t, lambda *a, **k: (0, "HPCB_RC=0"))))
+    assert not got.ok and got.detail == "premise not met: no envelope was opened", got.detail
+
+
 def test_sacct_charges_folds_array_tasks():
     out = ("1001_0|hpcb-job-x|COMPLETED|600|billing=1,cpu=1|main\n1001_1|hpcb-job-x|RUNNING|300|billing=1,cpu=1|main\n"
            "1001_[2-19%4]|hpcb-job-x|PENDING|0||main\n")

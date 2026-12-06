@@ -291,11 +291,14 @@ async def discover_facility_details(target: SshTarget) -> tuple[FacilityDetails,
     return parse_probe(out, ssh_host=target.host)
 
 
-def _managed_install(gce: str | None, home: str | None) -> str | None:
+def _managed_install(gce: str | None, home: str | None, *, unkeyed: bool = False) -> str | None:
     """The venv of a globus-compute-endpoint the probe found on PATH when it is hpc-bridge's own managed one — keyed
     (`<base>-endpoint-<gce>-py<X.Y>`, `keyed_venv`) beside the configured base (HPC_BRIDGE_REMOTE_VENV, else
     `$HOME/hpc-bridge/gce-venv`, with the probe's $HOME) — else None. Only hpc-bridge's line puts a keyed venv on PATH;
-    the unkeyed base may be one a user or an older plugin made, an install like any other (as an SSH probe reads it)."""
+    over SSH the unkeyed base may be one a user or an older plugin made, an install like any other. `unkeyed`: the base
+    itself is hpc-bridge's too — a probe run THROUGH our endpoint, whose worker's PATH is the env_setup the endpoint
+    was started with: an earlier plugin's line activated the unkeyed base (0.1.23's), so an install there is that
+    endpoint's own venv, never one of the user's (sweep 2026-12-06, P2)."""
     from . import config
 
     tail = "/bin/globus-compute-endpoint"
@@ -308,11 +311,12 @@ def _managed_install(gce: str | None, home: str | None) -> str | None:
             return None
         base = home.rstrip("/") + base[len("$HOME"):]
     keyed = re.compile(re.escape(base) + r"-endpoint-(?:[\w.+!-]+-)?py\d+\.\d+")
-    return venv if keyed.fullmatch(venv) else None
+    return venv if keyed.fullmatch(venv) or (unkeyed and venv == base.rstrip("/")) else None
 
 
-def parse_probe(stdout: str, *, ssh_host: str) -> tuple[FacilityDetails, list[str]]:
-    """Pure parse of the probe stdout into a proposed FacilityDetails + low-confidence notes."""
+def parse_probe(stdout: str, *, ssh_host: str, through_endpoint: bool = False) -> tuple[FacilityDetails, list[str]]:
+    """Pure parse of the probe stdout into a proposed FacilityDetails + low-confidence notes. `through_endpoint`: the
+    probe ran through our online endpoint's login worker (connect._probe_through_endpoint), not over SSH."""
     f = _collect(stdout)
     user = f.get("USER") or ""
     notes: list[str] = []
@@ -351,9 +355,12 @@ def parse_probe(stdout: str, *, ssh_host: str) -> tuple[FacilityDetails, list[st
     gce, gce_state = f.get("GCE"), f.get("GCE_STATE")
     venv, venv_state = f.get("VENV"), f.get("VENV_STATE")
     ours = _managed_install(gce, f.get("HOME"))
+    # through our endpoint, an earlier plugin's unkeyed venv is that endpoint's own: never proposed as the user's
+    # `source …/activate` (sweep 2026-12-06, P2: the confirm then said "started with a different env_setup")
+    earlier = None if ours or not through_endpoint else _managed_install(gce, f.get("HOME"), unkeyed=True)
     if ours and not venv:
         venv, venv_state = ours, gce_state   # what the found install's check said is that venv's state
-    if ours:
+    if ours or earlier:
         # the probe ran through the endpoint's own login worker (connect._probe_through_endpoint), whose env_setup —
         # hpc-bridge's line — put hpc-bridge's venv on PATH: that is the venv hpc-bridge builds and checks, not an
         # install of the site's to activate by hand (review round 1, 2026-10-31: it proposed `source …/activate`, so
@@ -366,6 +373,10 @@ def parse_probe(stdout: str, *, ssh_host: str) -> tuple[FacilityDetails, list[st
     if ours:
         env_note += (f" (The globus-compute-endpoint on PATH, {ours}, is hpc-bridge's own venv — the endpoint's worker "
                      "ran with it — so hpc-bridge's line is proposed for it.)")
+    elif earlier:
+        env_note += (f" (The globus-compute-endpoint on PATH, {earlier}, is the venv an earlier hpc-bridge started "
+                     "this endpoint with — its worker ran with it — so hpc-bridge's line is proposed; the endpoint "
+                     "keeps running from its own.)")
     notes.append(env_note)
 
     alloc_cmd, alloc_parser, alloc_note = _allocation(f)

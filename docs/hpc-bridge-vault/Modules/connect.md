@@ -79,6 +79,18 @@ a ghost. Now:
   error is reported only when none of them is online.
 - **A re-bind settles the repair.** connect's `_drop_all_shapes` cancels a repair of the endpoint being replaced, and
   connect waits for it to unwind (`warmth._settle_env_repairs`) before the new binding brings anything up.
+- **The probe through it is parsed as such** (sweep 2026-12-06, P2): `parse_probe(…, through_endpoint=True)`, so the
+  venv an earlier plugin started the endpoint from is proposed as hpc-bridge's line, never as the user's own
+  `source …/activate` ([[discovery]]).
+
+## The cache rung reads the host HPC_BRIDGE_SSH_HOST pins (sweep 2026-12-06, P2)
+`_ladder_entry`'s local-cache rung looks `facilities.json` up by the call's `ssh_host`, else `HPC_BRIDGE_SSH_HOST` —
+the host the probe would use (`_propose_or_ask`) — and only then the facility id; the C-5 guard (a record whose host
+is not the one it is filed under never redirects the bootstrap) checks that same host, and `from_cache` keeps it. It
+had read `ssh_host or facility`: with the host pinned by env, `connect_facility(<id>)` missed the user's own record,
+probed again through the endpoint, and on an endpoint an earlier plugin started the proposal's env_setup then read as
+"different" (hermes endpoint_upgrade_reuse 1796543843; pi and codex had passed `ssh_host` and saw nothing of it).
+Proofs: `tests/test_sweep_20261206.py`.
 
 ## See also
 [[server]] · [[binding]] · [[warmth]] · [[login_gate]] · [[notices]]

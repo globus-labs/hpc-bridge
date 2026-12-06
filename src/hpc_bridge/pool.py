@@ -1176,6 +1176,8 @@ async def open_campaign(app: AppCtx, *, pool: Any = None, envelope: Any = None, 
                                      or not all(isinstance(x, str) and NATIVE_ID.fullmatch(x) for x in exclude_jobs)):
         return _refused("invalid", "Refused, nothing was opened: exclude_jobs is a list of scheduler job ids (the ones "
                                    "the notice names)")
+    if (own := jobs.own_block_refusal(app, exclude_jobs)) is not None:
+        return _refused("invalid", f"Refused, nothing was opened: {own}")
     if campaign_id is not None:
         if exclude_jobs:
             return _refused("invalid", "Refused, nothing was resumed: exclude_jobs goes with a new campaign's open, "
@@ -1251,6 +1253,8 @@ async def open_campaign(app: AppCtx, *, pool: Any = None, envelope: Any = None, 
                               notice=f"{why}. Nothing was opened.")
     if mine is not None:
         if exclude_jobs and confirm_spend:
+            if (why := jobs.exclusion_refusal(app, mine, exclude_jobs)) is not None:
+                return _refused("invalid", f"Refused, nothing was opened: {why}")
             mine = jobs.exclude_on_yes(app, mine, exclude_jobs)
         return await _open_in(app, mine, plan, limit_blocks=req.max_concurrent_blocks)
     # no envelope of this session here: propose one (the campaign's terms), or open it on the yes (jobs.propose)
@@ -1298,7 +1302,8 @@ async def _offer_again(app: AppCtx, e: dict[str, Any], spec: PoolSpec, req: Enve
                                                 what="campaign", call="open_campaign", nothing="Nothing was opened.")
         return CampaignResult(phase="needs_confirmation", reason="envelope_new_session", terms=plan.terms,
                               envelope=info, notice=words)
-    if (refused := jobs.take_offer(app, e, req.cap, agent_id, exclude)) is not None:   # the ceiling, as for a job
+    if (refused := jobs.take_offer(app, e, req.cap, agent_id, exclude,   # the ceiling, as for a job
+                                   nothing="Nothing was opened.")) is not None:
         return _refused(refused.reason or "envelope_ceiling", refused.notice or "")
     return await _open_in(app, _led(app).envelope(e["id"]) or e, plan)
 

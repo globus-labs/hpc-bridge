@@ -597,9 +597,12 @@ async def _ladder_entry(
         # LOCAL DISCOVERY: a previously-confirmed BYO config for this host, cached to disk (keyed on
         # ssh_host, canonical; facility id as fallback) — only for facilities the registry does NOT
         # know (or when it is unreachable). Used with NO SSH probe; bootstrap then reuses the online
-        # endpoint over the web. A stale/invalid cache falls through to the probe.
-        cached = binding._facility_store().get(ssh_host or facility)
-        if cached is not None and ssh_host and cached.get("ssh_host") != ssh_host:
+        # endpoint over the web. A stale/invalid cache falls through to the probe. The host is the call's, else
+        # HPC_BRIDGE_SSH_HOST — the one the probe would use (`_propose_or_ask`): with the host pinned by env, a connect
+        # with no ssh_host missed the record for it and probed again (sweep 2026-12-06, P2)
+        host = ssh_host or config.ssh_host()
+        cached = binding._facility_store().get(host or facility)
+        if cached is not None and host and cached.get("ssh_host") != host:
             # a record whose host is not the host it is filed under must never redirect the bootstrap (C-5)
             cached = None
         if cached is not None:
@@ -608,7 +611,7 @@ async def _ladder_entry(
                 entry = binding._entry_from_details(facility, cached_details)
                 _forget_kept_config(app, facility)  # one kept for another host (the call named this one)
                 app.session_facilities[facility] = entry
-                app.from_cache[facility] = ssh_host
+                app.from_cache[facility] = host
                 session_scoped = True
                 directive_note = _directive_note(rewrites)  # a bare option cached by an earlier plugin
                 if directive_note:
@@ -1185,7 +1188,7 @@ async def _probe_through_endpoint(app: AppCtx, facility: str, host: str
         if "HPCB_PROBE_BEGIN" not in out:
             return (f"your endpoint {name} ({eid}) answered, but the probe did not run through it "
                     f"(exit {getattr(res, 'returncode', '?')}): probed over SSH instead. ")
-        draft, notes = parse_probe(out, ssh_host=host)
+        draft, notes = parse_probe(out, ssh_host=host, through_endpoint=True)
         return draft, notes, name, eid
     except Exception as exc:  # noqa: BLE001 - the SSH probe is the fallback; why is said
         return (f"your endpoint {name} ({eid}) is listed online, but probing through it failed "

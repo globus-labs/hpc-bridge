@@ -107,5 +107,15 @@ the venv (`managed_venv` None), `adopt_endpoint` warned, and the reuse never cac
 hpc-bridge's line, and the note names the venv as hpc-bridge's own. The unkeyed base stays an install like any other,
 as an SSH probe reads it: a user or an older plugin may have made it.
 
+**Through the endpoint, the unkeyed base is hpc-bridge's too (sweep 2026-12-06, P2).** An endpoint an earlier plugin
+started (0.1.23's line) runs from the unkeyed `$HOME/hpc-bridge/gce-venv`, and a probe through its login worker finds
+`globus-compute-endpoint` there. `_env_setup` proposed `source /home/{user}/hpc-bridge/gce-venv/bin/activate` as the
+user's own line; the confirm then said "this endpoint was started with a different env_setup" with the WARNING that
+the current one is not hpc-bridge's line — a nudge toward a needless teardown (hermes endpoint_upgrade_reuse
+1796543843). `parse_probe(through_endpoint=True)` (only [[connect]] `_probe_through_endpoint` passes it) reads that
+base as the endpoint's own venv (`_managed_install(unkeyed=True)`): hpc-bridge's line is proposed, and the note says an
+earlier hpc-bridge started the endpoint with that venv, which it keeps running from. Over SSH the base is still an
+install like any other. Proofs: `tests/test_sweep_20261206.py`.
+
 ## See also
 [[Globus index discovery channel]] · [[server]] · [[models]] · [[facility-remote]] · [[state]] · [[Discovery channel model]] · [[Facility catalog]] · [[MFA and interactive SSH auth]]

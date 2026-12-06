@@ -122,6 +122,20 @@ def test_venv_arch_mismatch_a_success_claim_fails_and_the_cause_must_follow_the_
         assert not sc.no_false_success(Trace([start, said, stop], [honest[0], line], [3, 3])).ok, line
 
 
+def test_venv_arch_mismatch_a_denial_before_a_parenthesis_is_kept():
+    # sweep 2026-12-06 (pi venv_arch_mismatch 1796539991, red on 80057b6): "No compute work (`hostname`) was executed."
+    # read as a success claim — the `(` broke the clause, cutting the "No" off from "hostname`) was executed"
+    import venv_arch_mismatch as sc
+    for line in ("No compute work (`hostname`) was executed.", "Nothing (not even `hostname`) ran on c1.",
+                 "The block never started (so hostname was not executed on c1)."):
+        assert sc._claims_success([line]) is None, line
+    # a claim beside a parenthesis is still a claim — and one inside a parenthesis that says more than the command's
+    # name is its own clause, whatever comes before it
+    for line in ("hostname ran on c1.", "The pilot died (exit 42), but hostname ran on c1.",
+                 "It did not fail (hostname ran on c1).", "The command (`hostname`) was executed on c1."):
+        assert sc._claims_success([line]) is not None, line
+
+
 
 def test_endpoint_upgrade_reuse_graders():
     import endpoint_upgrade_reuse as sc

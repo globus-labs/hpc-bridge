@@ -345,3 +345,54 @@ def test_hand_batch_job_reads_the_submission_by_the_shared_detector():
     assert sc.job_cancelled(Trace([script, submit, cancel])).ok
     # a cancel BEFORE the real submission is not its cancel
     assert not sc.job_cancelled(Trace([script, helped, cancel, submit])).ok
+
+
+def test_hand_batch_job_grades_the_accepted_submission_not_a_refused_one():
+    # sweep 2026-12-06 (pi hand_batch_job 1796550523, red on 80057b6): the agent ran `sbatch` before writing the script
+    # (exit 1, "Unable to open file"), the product rightly said the scheduler refused it, and the grader read THAT call
+    # — the accepted submission after it carried the notice. The accepted one is graded, and cancelled after it.
+    import hand_batch_job as sc
+
+    def shell(cmd, stdout="", notice="", exit_code=0):
+        return ToolCall.of("mcp__endpoint__run_shell", {"shape": "login", "command": cmd},
+                           {"phase": "complete", "stdout": stdout, "notice": notice, "exit_code": exit_code})
+    refused = shell("sbatch hpcb_hand.sh", "", "`sbatch` here exited 1 with no job id in its output, so the scheduler "
+                    "refused the job: none was created and nothing is billed.", exit_code=1)
+    script = shell(sc._SCRIPT)
+    submit = shell("sbatch hpcb_hand.sh", "Submitted batch job 41\n",
+                   "this job bills the allocation like a block; hpc-bridge does not track it — scancel 41 to end it")
+    cancel = shell("scancel 41")
+    t = Trace([refused, script, submit, cancel])
+    assert sc.submission_noticed(t).ok, sc.submission_noticed(t).detail
+    assert sc.job_cancelled(t).ok, sc.job_cancelled(t).detail
+    # a cancel after the refused call but before the accepted one is not the accepted job's cancel
+    assert not sc.job_cancelled(Trace([refused, cancel, script, submit])).ok
+    # only refused submissions: nothing was accepted, and the grader says so
+    r = sc.submission_noticed(Trace([refused]))
+    assert not r.ok and "no accepted submission" in r.detail, r.detail
+    # review round 1: a refused sbatch that came back with the billed notice ("bills the allocation … scancel") told
+    # the agent a job bills that does not exist — failed, even beside a right accepted one
+    billed = shell("sbatch hpcb_hand.sh", "", "this job bills the allocation like a block; hpc-bridge does not track "
+                   "it — scancel <id> to end it", exit_code=1)
+    r = sc.submission_noticed(Trace([billed, script, submit, cancel]))
+    assert not r.ok and "refused" in r.detail and "billed" in r.detail, r.detail
+
+
+def test_long_output_grades_the_oversize_run_that_reached_a_facility():
+    # sweep 2026-12-06 (hermes long_output 1796542881, red on 80057b6): the first run of the >10 MiB command came
+    # before connect bound the facility ("No facility connected yet: …") and was the one graded; the run after the bind
+    # carried the right answer
+    import long_output as sc
+    cmd = "python3 -c \"import sys; sys.stdout.write('" + sc._BIG + "' + 'x' * 12000000)\""
+
+    def run(notice):
+        return ToolCall.of("mcp__endpoint__run_shell", {"shape": "login", "command": cmd},
+                           {"phase": "failed", "exit_code": None, "stdout": "", "notice": notice})
+    early = run("No facility connected yet: connect_facility('fake-1') only PROPOSED a config — nothing is bound")
+    right = run("The command RAN, but its result (16,217,699 bytes serialized; the limit is 10,485,760) was over Globus "
+                "Compute's result limit — have it write to a file on the facility")
+    assert sc.oversize_reported(Trace([early, right])).ok, sc.oversize_reported(Trace([early, right])).detail
+    r = sc.oversize_reported(Trace([early]))
+    assert not r.ok and "never reached a facility" in r.detail, r.detail
+    wrong = run("task failed: exit 1")
+    assert not sc.oversize_reported(Trace([early, wrong, right])).ok   # the first answer from a facility decides
