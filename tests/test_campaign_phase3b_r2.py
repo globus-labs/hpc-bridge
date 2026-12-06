@@ -47,12 +47,12 @@ async def test_a_near_end_block_holds_nothing_back_while_another_block_of_the_po
 def test_the_inline_reader_ignores_yaml_comments():
     """Red on fd2a5ea: `# e.g. {max_blocks: 10}` was read as a second value of max_blocks (10). (The render that
     replaced the regex reader reads the YAML as the endpoint does: a comment is never a value, an inline mapping is.)"""
-    from hpc_bridge import handoff
+    from hpc_bridge import handoff, template_render
 
     text = "engine:\n  # e.g. {max_blocks: 10}\n  provider:\n    max_blocks: {{ max_blocks | default(1) }}\n"
-    assert handoff.read(handoff.render(text, {}), "max_blocks", None) == 1
+    assert handoff.read(template_render.render(text, {}), "max_blocks", None) == 1
     inline = "engine:\n  job_status_kwargs: {max_idletime: 30}  # was {max_idletime: 600}\n"
-    assert handoff.read(handoff.render(inline, {}), "max_idletime", None) == 30
+    assert handoff.read(template_render.render(inline, {}), "max_idletime", None) == 30
 
 
 async def test_the_stop_answer_is_composed_not_patched(tmp_path, monkeypatch):

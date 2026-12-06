@@ -10,8 +10,8 @@ The surface these tests are written against (the stage-A checkpoint fixes it):
 - `open_campaign` on a facility endpoint (no login shape) is no longer refused `mep` as such. The pool's config is the
   facility's compute defaults plus the pool's keys, mapped to the wire (`dispatch_uec`: key_map, the schema filter),
   and it passes THE MEP GATE or is refused by name, nothing recorded or sent:
-  - KNOWN (read from the template rendered for the pool's config, as its endpoint renders it — `handoff.render`, since
-    the 2026-12 review): max_blocks = the pool's, min_blocks 0, init_blocks 0, walltime = the pool's,
+  - KNOWN (read from the template rendered for the pool's config, as its endpoint renders it —
+    `template_render.render`, since the 2026-12 review): max_blocks = the pool's, min_blocks 0, init_blocks 0, walltime = the pool's,
     nodes_per_block 1, the idle release (max_idletime). A key the template renders at another value → `not_rendered`
     (naming it and the value); one built from what only the endpoint knows → `unbounded`. The schema's bounds →
     `schema`. The template not read → `mep` (3a's reason, kept).

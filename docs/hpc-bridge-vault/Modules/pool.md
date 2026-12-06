@@ -43,7 +43,7 @@ Same tool, same pool keys; `gpus` there pins one worker per GPU.
   (`warmth._seed_uec`, fitted to its schema), the pool's keys, `init_blocks` 0, `min_blocks` 0, `nodes_per_block` 1 —
   maps it to the wire (`dispatch_uec`), drops every key the template does not render (and hpc-bridge's `compute` and
   `interface` markers), checks it against the schema (as the endpoint does before it renders), then renders the
-  template with it as the endpoint would (`handoff.render`, [[handoff]] step 2) and reads the figures where parsl reads
+  template with it as the endpoint would (`template_render.render`, [[handoff]] step 2) and reads the figures where parsl reads
   them (`handoff.read`): `max_blocks`, `min_blocks`, `init_blocks`, `nodes_per_block` and `walltime` must come out as
   the pool needs (else `not_rendered`, naming the template's value and the fix; one built from what only the endpoint
   knows, or a template that does not render for the pool's config: `unbounded`, naming why); the idle release is the

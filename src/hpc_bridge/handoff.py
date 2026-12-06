@@ -42,15 +42,11 @@ import time
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Literal, NoReturn
+from typing import Any, Literal
 
-import jinja2
-import yaml
-from jinja2 import meta, nodes
-from jinja2.sandbox import SandboxedEnvironment
 from pydantic import BaseModel, ConfigDict, Field
 
-from . import envs, resources, runner
+from . import envs, resources, runner, template_render
 from .config import _parse_hhmmss
 from .context import AppCtx, _has_login_shape, _no_facility_bound, scheduler_of
 from .models import NAME, NATIVE_ID, UUID, WALLTIME, EndpointStatus, HandoffRef
@@ -290,134 +286,12 @@ class HandoffResult(BaseModel):
     notice: str | None = None
 
 
-# ---- reading the facility's template ---------------------------------------------------------------------------------
+# ---- reading the facility's template's figures -----------------------------------------------------------------------
 #
-# The facility's endpoint renders its user endpoint template with Jinja for each config it is sent, then reads the YAML
-# (globus-compute-endpoint 4.18, endpoint/config/utils.py: `render_config_user_template`, `load_config_yaml`).
-# hpc-bridge renders it the same way to read the figures the terms stand on. The template is the facility's, so it is
-# untrusted: a sandboxed environment with no loader (an include, extends or import is refused, never read from disk).
+# The template is rendered as its endpoint renders it (`template_render.render`); these read the figures the terms
+# stand on from what it renders, where parsl and the endpoint read them.
 
 _UNSET = object()   # a figure built from what only the facility's endpoint knows: unread
-_ONLY_THERE = "only-the-endpoint-knows-"   # how such a value renders here, so `read` can tell it
-# what globus-compute-endpoint passes the template itself (its RESERVED_USER_CONFIG_TEMPLATE_VARIABLES)
-_ENDPOINT_NAMES = ("user_runtime", "parent_config", "mapped_identity", "_GC")
-
-
-class TemplateUnread(ValueError):
-    """Why the facility's template cannot be read for a config: the words a refusal quotes."""
-
-
-class _OnlyTheEndpointKnows:
-    """A name the endpoint fills in itself when it renders: `user_runtime` (the CLIENT's Python and SDK versions — a
-    consumer's are not hpc-bridge's), `parent_config`, `mapped_identity`, and `_GC` (all of them and the endpoint's
-    environment). Unknown here: a value built from it renders as a marker, which `read` calls unread; anything that
-    decides on it — a test, a comparison, a number, a loop, a call — fails the render, so no branch or count is
-    guessed."""
-
-    __slots__ = ("_name",)
-
-    def __init__(self, name: str) -> None:
-        self._name = name
-
-    def __str__(self) -> str:
-        return _ONLY_THERE + self._name
-
-    def __getattr__(self, attr: str) -> _OnlyTheEndpointKnows:
-        if attr.startswith("_"):
-            raise AttributeError(attr)
-        return self
-
-    def __getitem__(self, _key: object) -> _OnlyTheEndpointKnows:
-        return self
-
-    def _decides(self, *_args: object, **_kwargs: object) -> NoReturn:
-        raise jinja2.UndefinedError(f"it decides on `{self._name}`, which only the facility's endpoint knows when it "
-                                    "renders")
-
-    __bool__ = __eq__ = __ne__ = __lt__ = __le__ = __gt__ = __ge__ = _decides
-    __contains__ = __iter__ = __len__ = __int__ = __float__ = __call__ = _decides
-
-
-def _quoted(value: Any) -> Any:
-    """A config value as the endpoint hands it to the template (its `_sanitize_user_json`): every string JSON-quoted,
-    so YAML reads it back as that string whatever it holds; numbers and booleans as they are; None as `null`."""
-    if isinstance(value, dict):
-        return {k: _quoted(v) for k, v in value.items()}
-    if isinstance(value, list):
-        return [_quoted(v) for v in value]
-    if isinstance(value, str):
-        return json.dumps(value)
-    if value is None:
-        return "null"
-    if isinstance(value, int | float):
-        return value
-    raise TemplateUnread(f"the config holds a {type(value).__name__}, which is not JSON data")
-
-
-def _shell_escape(value: Any) -> Any:
-    """The endpoint's own `shell_escape` filter: a JSON-quoted string, shell-quoted inside its quotes."""
-    if not isinstance(value, str):
-        return value
-    loaded = json.loads(value)
-    return json.dumps(shlex.quote(loaded)) if isinstance(loaded, str) else value
-
-
-def _environment(undefined: type[jinja2.Undefined]) -> SandboxedEnvironment:
-    env = SandboxedEnvironment(undefined=undefined)
-    env.filters["shell_escape"] = _shell_escape
-    return env
-
-
-_STRICT = _environment(jinja2.StrictUndefined)        # the endpoint's own: a name it needs and is not sent fails
-_LENIENT = _environment(jinja2.ChainableUndefined)    # a name not sent renders as nothing
-
-
-@functools.lru_cache(maxsize=32)
-def names(text: str) -> frozenset[str]:
-    """Every name the template looks up from its config (`jinja2.meta.find_undeclared_variables`). Raises
-    TemplateUnread where it does not parse (its endpoint could not render it either) or pulls in another file."""
-    try:
-        ast = _STRICT.parse(text)
-        found = frozenset(meta.find_undeclared_variables(ast))
-    except jinja2.TemplateSyntaxError as e:
-        raise TemplateUnread(f"it does not parse as Jinja (line {e.lineno}: {e.message})") from None
-    if next(ast.find_all((nodes.Extends, nodes.Include, nodes.Import, nodes.FromImport)), None) is not None:
-        raise TemplateUnread("it includes, extends or imports another template file, which only the facility's "
-                             "endpoint can read")
-    return found
-
-
-def renders(text: str, key: str) -> bool:
-    """Whether the template uses the config's `key` at all: a key it never looks up would be dropped on the way, and
-    the record would not be the config that ran. Raises TemplateUnread."""
-    return key in names(text)
-
-
-def render(text: str, wire: dict[str, Any], *, strict: bool = True) -> dict[str, Any]:
-    """The user endpoint config the facility's endpoint renders from its template for `wire`, rendered as it renders
-    it: every string JSON-quoted first, its own names (`_OnlyTheEndpointKnows`) and `shell_escape` filter, then the
-    YAML read with `yaml.safe_load`. `strict`, the endpoint's StrictUndefined: a name the template needs and the config
-    does not send fails, as it fails there. `strict=False`: such a name renders as nothing — what the template gives a
-    config that does not send it, for a choice or a notice's words, never a figure. Raises TemplateUnread."""
-    names(text)
-    if taken := sorted(set(wire) & set(_ENDPOINT_NAMES)):
-        raise TemplateUnread(f"`{taken[0]}` is a name globus-compute-endpoint keeps for itself; no config sends it")
-    context = {**_quoted(wire), **{n: _OnlyTheEndpointKnows(n) for n in _ENDPOINT_NAMES}}
-    try:
-        cfg = yaml.safe_load((_STRICT if strict else _LENIENT).from_string(text).render(context))
-    except TemplateUnread:
-        raise
-    except jinja2.TemplateError as e:   # an undefined name, an unsafe access: what the endpoint itself would raise
-        raise TemplateUnread(f"{e.message} — its endpoint renders it the same way") from None
-    except yaml.YAMLError as e:
-        raise TemplateUnread(f"it does not render as YAML ({' '.join(str(e).split())[:200]})") from None
-    except Exception as e:  # noqa: BLE001 - anything else a facility's template raises (1/0): unread, never guessed
-        raise TemplateUnread(f"{type(e).__name__}: {e}") from None
-    if cfg is None:
-        return {}
-    if not isinstance(cfg, dict):
-        raise TemplateUnread("it does not render as a YAML mapping")
-    return cfg
 
 
 # Where the endpoint and parsl read each figure the terms stand on: the user endpoint's own keys at the top level (an
@@ -439,7 +313,7 @@ def read(cfg: dict[str, Any], key: str, absent: Any) -> Any:
     if not isinstance(node, dict) or key not in node:
         return absent
     value = node[key]
-    return _UNSET if isinstance(value, str) and _ONLY_THERE in value else value
+    return _UNSET if isinstance(value, str) and template_render.MARKER in value else value
 
 
 def walltime_of(cfg: dict[str, Any], scheduler: str, absent: str) -> Any:
@@ -458,8 +332,8 @@ def unsent_value(text: str, key: str) -> Any:
     """What the template gives `key` for a config that sends nothing (`render(strict=False)`), or None where that
     cannot be read — for a choice (whether to send a value of hpc-bridge's own) or a refusal's words, never a figure."""
     try:
-        v = read(render(text, {}, strict=False), key, None)
-    except TemplateUnread:
+        v = read(template_render.render(text, {}, strict=False), key, None)
+    except template_render.TemplateUnread:
         return None
     return None if v is _UNSET else v
 
@@ -485,8 +359,8 @@ def uep_exit_of(text: str | None, wire: dict[str, Any]) -> tuple[int, float, int
     if not isinstance(text, str):
         return None
     try:
-        return uep_exit(render(text, wire, strict=False))
-    except TemplateUnread:
+        return uep_exit(template_render.render(text, wire, strict=False))
+    except template_render.TemplateUnread:
         return None
 
 
@@ -741,9 +615,10 @@ def build(app: AppCtx, caller: dict[str, Any], md: dict[str, Any], access: str) 
         raise HandoffRefusal("template_unknown", "Refused, nothing was sent: the facility's published template could "
                              "not be read, and the terms need its values (blocks, walltime, idle release). Try again "
                              "later.")
+    renders = functools.partial(template_render.renders, text)
     try:
-        names(text)
-    except TemplateUnread as e:
+        template_render.names(text)
+    except template_render.TemplateUnread as e:
         raise HandoffRefusal("template_unknown", f"Refused, nothing was sent: the facility's published template cannot "
                              f"be read — {e} — and the terms need its values (blocks, walltime, idle "
                              "release).") from None
@@ -763,7 +638,7 @@ def build(app: AppCtx, caller: dict[str, Any], md: dict[str, Any], access: str) 
                                                f"accepts only {sorted(props)}); send the config without it.")
             wire.pop(k)
             continue
-        if not renders(text, k):
+        if not renders(k):
             if k in caller:
                 fixed = unsent_value(text, k)
                 said = f" (it fixes it at {fixed!r})" if fixed is not None else ""
@@ -775,9 +650,9 @@ def build(app: AppCtx, caller: dict[str, Any], md: dict[str, Any], access: str) 
         if k not in caller and (why := _check_value(k, v, sched)) is not None:
             raise _bad(k, why + " (the facility's default — send your own value for it)")
     for k in ("init_blocks", "min_blocks"):
-        if k not in caller and renders(text, k):
+        if k not in caller and renders(k):
             wire[k] = 0
-    if access == "ssh" and renders(text, "hpcb_block"):
+    if access == "ssh" and renders("hpcb_block"):
         wire["hpcb_block"] = secrets.randbelow(2 ** 48 - 1) + 1   # its own user endpoint, never the session's
     for k, v in wire.items():
         if isinstance(props.get(k), dict) and (why := _schema_problem(k, v, props[k])) is not None:
@@ -835,8 +710,8 @@ def _facts(plan: Plan) -> None:
     HandoffRefusal (template_unknown) where it does not render — its endpoint would refuse the config too, or it decides
     on what only that endpoint knows."""
     try:
-        cfg = render(plan.template, plan.wire)
-    except TemplateUnread as e:
+        cfg = template_render.render(plan.template, plan.wire)
+    except template_render.TemplateUnread as e:
         raise HandoffRefusal("template_unknown", f"Refused, nothing was sent: the facility's template does not render "
                              f"for this config ({e}), so its blocks, walltime and idle release — what the terms stand "
                              "on — are not known.") from None
@@ -1463,7 +1338,7 @@ def _exported(app: AppCtx, pend: Pending, res: Any) -> HandoffResult:
                                  uep_id_seen=uep, uep_id_note=why),
         user_endpoint_config=dict(plan.wire),
         template=HandoffTemplate(sha256=facility_fingerprint(pend.md).get("template_sha256"),
-                                 renders={k: renders(plan.template, k) for k in plan.wire}),
+                                 renders={k: template_render.renders(plan.template, k) for k in plan.wire}),
         worker=HandoffWorker(python=py, dill=seen.worker_dill, parsl=seen.worker_parsl,
                              globus_compute_endpoint=seen.worker_gce, host=host),
         client_requirements=HandoffClient(python=mm, dill=seen.worker_dill, globus_compute_sdk=_sdk_version()),

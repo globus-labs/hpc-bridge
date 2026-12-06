@@ -897,15 +897,15 @@ def fit_facility_pool(app: AppCtx, spec: PoolSpec, *, pool_token: int | None,
     """The pool's config on the bound facility endpoint, gated by its template (see the section's note). Raises
     PoolRefusal (reason mep | not_rendered | unbounded | schema | invalid | needs_account). `pool_token` (`hpcb_pool`)
     None: the config without it (the ask), its place still checked."""
-    from . import handoff
+    from . import handoff, template_render
 
     fac = app.facility
     text = getattr(fac, "template_text", None)
     if not isinstance(text, str) or not text.strip():
         raise PoolRefusal(_MEP_UNREAD, reason="mep")
     try:
-        handoff.names(text)
-    except handoff.TemplateUnread as e:
+        template_render.names(text)
+    except template_render.TemplateUnread as e:
         raise PoolRefusal(f"this facility endpoint's template cannot be read — {e} — so what a pool there would render "
                           "is not known; use run_batch on the session's block", reason="mep") from None
     raw_schema = getattr(fac, "schema", None)
@@ -920,7 +920,7 @@ def fit_facility_pool(app: AppCtx, spec: PoolSpec, *, pool_token: int | None,
         return str(kmap.get(k, k))
 
     def renders(k: str) -> bool:
-        return handoff.renders(text, wk(k)) and (not strict or wk(k) in props)
+        return template_render.renders(text, wk(k)) and (not strict or wk(k) in props)
 
     def not_rendered(k: str, why: str) -> PoolRefusal:
         return PoolRefusal(f"this facility's template does not render `{wk(k)}`: {why}", reason="not_rendered")
@@ -972,7 +972,7 @@ def fit_facility_pool(app: AppCtx, spec: PoolSpec, *, pool_token: int | None,
     if not strict:
         if pool_token is not None:
             rt["hpcb_pool"] = int(pool_token)
-    elif wi_key in props and handoff.renders(text, wi_key):
+    elif wi_key in props and template_render.renders(text, wi_key):
         if pool_token is not None:
             own = str(rt.get("worker_init") or "").strip()
             rt["worker_init"] = f"true hpcb_pool={int(pool_token)}" + (f"; {own}" if own else "")
@@ -982,7 +982,7 @@ def fit_facility_pool(app: AppCtx, spec: PoolSpec, *, pool_token: int | None,
                           "run_batch on the session's block", reason="not_rendered")
     wire = dict(getattr(fac, "dispatch_uec", lambda d: d)(dict(rt)))
     for k in list(wire):   # not rendered: not sent — the template's own value stands (read below)
-        if k in ("compute", "interface") or (k != "hpcb_pool" and not handoff.renders(text, k)):
+        if k in ("compute", "interface") or (k != "hpcb_pool" and not template_render.renders(text, k)):
             wire.pop(k)   # (compute, interface: hpc-bridge's own markers, never a facility template's keys)
 
     for k, v in wire.items():   # the schema first: the endpoint checks a config against it before it renders
@@ -996,8 +996,8 @@ def fit_facility_pool(app: AppCtx, spec: PoolSpec, *, pool_token: int | None,
     if missing_keys:
         raise PoolRefusal(f"the facility's schema requires {missing_keys}", reason="schema")
     try:
-        cfg = handoff.render(text, wire)
-    except handoff.TemplateUnread as e:
+        cfg = template_render.render(text, wire)
+    except template_render.TemplateUnread as e:
         raise PoolRefusal(f"this facility's template does not render for the pool's config ({e}), so its blocks, "
                           "walltime and idle release are not known — campaigns cannot run here; use run_batch on the "
                           "session's block", reason="unbounded") from None

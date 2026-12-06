@@ -18,7 +18,7 @@ from typing import Any
 
 import pytest
 
-from hpc_bridge import handoff
+from hpc_bridge import handoff, template_render
 from hpc_bridge.facility import remote
 from hpc_bridge.profile import Profile
 
@@ -211,7 +211,7 @@ def test_the_user_endpoints_idle_exit_with_no_config(name):
 
 @pytest.mark.parametrize("name", UNSENT)
 def test_the_keys_a_template_uses(name):
-    assert [k for k in PROBE_KEYS if handoff.renders(TEMPLATES[name], k)] == RENDERED[name]
+    assert [k for k in PROBE_KEYS if template_render.renders(TEMPLATES[name], k)] == RENDERED[name]
 
 
 # ---- the render: what a real Jinja render reads that the regex reader could not -----------------------------------------
@@ -310,4 +310,4 @@ async def test_a_campaign_pool_counts_the_drain_period_its_template_renders(tmp_
     ("{% if mem is defined %}\nmem: 1\n{% endif %}\n", "mem", True),
 ])
 def test_renders_is_whether_jinja_looks_the_name_up(text, key, want):
-    assert handoff.renders(text, key) is want
+    assert template_render.renders(text, key) is want

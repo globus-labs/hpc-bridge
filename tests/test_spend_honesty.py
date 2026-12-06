@@ -242,13 +242,13 @@ def test_3_a_drain_period_the_template_computes_is_counted_as_it_renders(tmp_pat
 def test_3_polaris_renders_the_configs_drain_period_or_none():
     """ALCF's published Polaris template writes `drain_period: {{ drain_period | default() }}`: Jinja's empty default
     renders nothing (YAML null: no drain) — so the config's value, or none."""
-    from hpc_bridge import handoff
+    from hpc_bridge import handoff, template_render
 
     text = json.loads((Path(__file__).parent / "mep_fixtures" / "polaris-2026-11-30.json").read_text())[
         "user_config_template"]
     wire = {"queue": "debug", "account": "a"}
-    assert handoff.read(handoff.render(text, {**wire, "drain_period": 60}), "drain_period", None) == 60
-    assert handoff.read(handoff.render(text, wire), "drain_period", None) is None
+    assert handoff.read(template_render.render(text, {**wire, "drain_period": 60}), "drain_period", None) == 60
+    assert handoff.read(template_render.render(text, wire), "drain_period", None) is None
 
 
 # ---- #4: on PBS, drain cancels only what has not started ------------------------------------------------------------
