@@ -1,10 +1,15 @@
 from __future__ import annotations
 
 import time
+from typing import TypeVar
 
 from . import shapes
+from .config import _parse_hhmmss
 from .context import AppCtx, ShapeRuntime
-from .models import ShellOutcome
+from .models import BatchStatus, EndpointStatus, ShellOutcome
+
+# The answers that carry `session_spend` (with_session_spend).
+Answer = TypeVar("Answer", bound=ShellOutcome | EndpointStatus | BatchStatus)
 
 
 def node_hours(elapsed_s: float, nodes: int) -> float:
@@ -93,14 +98,40 @@ def _block_nodes(rt: ShapeRuntime, app: AppCtx) -> int:
     except (TypeError, ValueError):
         return max(1, int(app.profile.nodes_per_block or 1))
 
+def _lead() -> float:
+    """How far the wall clock is ahead of the monotonic one. It grows by every second the machine sleeps
+    (time.monotonic stops then, on macOS and Linux; the wall clock does not), and moves with a step of the wall
+    clock."""
+    return time.time() - time.monotonic()
+
+def _warm_s(rt: ShapeRuntime, *, until: float | None = None) -> float:
+    """How long the running warm interval has held its block: to now, or to `until` (monotonic: the latest the block
+    could have lived). The larger of two legs, so it is never understated across a sleep: the monotonic span, and the
+    same span on the wall clock — the monotonic one plus what the wall clock has gained on it since the clock last
+    started or stopped (`ShapeRuntime.clock_lead`), which is time slept. When in the span the machine slept is not
+    known, so a bounded span counts all of it, never past the block's walltime (no block outlives it). A step of the
+    wall clock backwards only shortens the wall leg, and the larger leg is billed: it never lowers the figure (the
+    swarm's bill takes the same larger of the two since 0.1.29; the modelling review of 2026-12, M2 C2)."""
+    if rt.warm_since is None:
+        return 0.0
+    now = time.monotonic()
+    held = max(0.0, (now if until is None else min(now, until)) - rt.warm_since)
+    slept = _lead() - rt.clock_lead if rt.clock_lead is not None else 0.0
+    if slept > 0:
+        on_wall = held + slept
+        if wall := _parse_hhmmss(rt.user_endpoint_config.get("walltime")):
+            on_wall = min(on_wall, float(wall))
+        held = max(held, on_wall)
+    return held
+
 def _bank_warm_interval(rt: ShapeRuntime, app: AppCtx, *, until: float | None = None) -> None:
     """Fold the elapsed warm interval into the node-hours held and stop the clock. `until` (monotonic) ends the
     interval earlier than now — when the block is known to have been released at an estimated time (its idle
     window or walltime ran out while nobody was calling), so the gap after it is not billed."""
     if rt.warm_since is not None:
         end = time.monotonic() if until is None else min(time.monotonic(), until)
-        rt.spend_accrued += node_hours(max(0.0, end - rt.warm_since), _block_nodes(rt, app))
-        rt.warm_since = None
+        rt.spend_accrued += node_hours(_warm_s(rt, until=until), _block_nodes(rt, app))
+        rt.warm_since, rt.clock_lead = None, _lead()   # a sleep after this stop is the gap's, if the clock resumes
         if rt.block.since is not None:  # the block keeps its identity: if it answers again, its clock resumes here
             rt.block.clock_stopped_at = end
 
@@ -116,7 +147,7 @@ def _settle_billing(rt: ShapeRuntime, app: AppCtx, block: str) -> None:
     not billable, so their clock never starts and nothing accrues."""
     if block == "warm" and _billable(rt):
         if rt.warm_since is None:
-            rt.warm_since = time.monotonic()
+            rt.warm_since, rt.clock_lead = time.monotonic(), _lead()
     else:
         _bank_warm_interval(rt, app)
 
@@ -124,7 +155,7 @@ def _held(rt: ShapeRuntime, app: AppCtx) -> float:
     """Node-hours this shape's blocks have held: what is banked, plus the warm interval still running."""
     held = rt.spend_accrued
     if rt.warm_since is not None:
-        held += node_hours(max(0.0, time.monotonic() - rt.warm_since), _block_nodes(rt, app))
+        held += node_hours(_warm_s(rt), _block_nodes(rt, app))
     return held
 
 def _priced(app: AppCtx, held: float, *, billing: bool) -> float | None:
@@ -149,6 +180,12 @@ def spend_words(spent: float | None) -> str:
         return "not known: billed blocks ran and no charge factor is configured"
     return f"≈ {spent:.2f}"
 
-def _with_spend(app: AppCtx, out: ShellOutcome) -> ShellOutcome:
-    out.session_spend = _total_session_spend(app)
+def with_session_spend(app: AppCtx, out: Answer) -> Answer:
+    """THE place an answer's `session_spend` is set, at the tool boundary (server._fills_spend): the session's real
+    total (`_total_session_spend`) — a number when it is known, None ("not known") when no charge factor is set, and 0
+    only when nothing billed. Answers do not carry it by hand: 69 of 111 had relied on the model's default, 0.0, which
+    read as free beside a billed block (the modelling review of 2026-12, M2 C1). An answer whose builder set it keeps
+    it, None included: a teardown or a detach says what the binding billed, read before the binding reset to 0."""
+    if "session_spend" not in out.model_fields_set:
+        out.session_spend = _total_session_spend(app)
     return out

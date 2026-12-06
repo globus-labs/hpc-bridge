@@ -19,13 +19,16 @@ each is reset in one line:
 - `block` (`Block`): the current block's liveness (`warm_confirmed_at`), age (`since`), scheduler `job`,
   `last_proof_at` and `clock_stopped_at`. A reap ([[warmth]] `_mark_reaped`), a rejected submission (`_void_rejected`)
   and a switch (`_repoint`) set `rt.block = Block()`; `_void_warm` clears `block.warm_confirmed_at` alone, since a
-  failed dispatch or check keeps the block's identity. `warm_since` (the spend clock) stays a plain field.
+  failed dispatch or check keeps the block's identity. `warm_since` (the spend clock) stays a plain field. Beside it,
+  `clock_lead` holds the wall clock's lead on the monotonic one from when the clock last started or stopped. The lead
+  grows by the time the machine slept, so [[cost]] `_warm_s` bills a sleep too (M2 C2).
 - `reap` (`Reap`): why the block is presumed or known gone (`why`), whether the agent was `told`, and whether a check
   found it (`kicked`). `_mark_reaped` sets `Reap(why, kicked=…)`; a confirmation sets `Reap()`.
 - `switch` (`Switch`): what a switch since the last confirmation left (`terms`, `left`, `reap_terms`, `size_moved`,
   `left_up`, `left_pilots`). A confirmation sets `Switch()`.
-- `presumed` (`Presumed`): the block an idle presumption may have left up (`since`, `job`, `until`, `billed_until`).
-  `_check_reaped` sets it; `_forget_presumed` sets `Presumed()`.
+- `presumed` (`Presumed`): the block an idle presumption may have left up (`since`, `job`, `until`, `billed_until`,
+  and `billed_lead`: the clock's lead at `billed_until`, so a clock that continues from there bills a sleep in the
+  gap too). `_check_reaped` sets it; `_forget_presumed` sets `Presumed()`.
 - `rejection` (`Rejection | None`, frozen): a failed submission's `cause`, `partition`, `account`, `by_scheduler` and
   `size`. A confirmation sets None.
 

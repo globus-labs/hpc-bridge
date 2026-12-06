@@ -6,6 +6,23 @@ installed plugin only when that version changes); git tags mark releases.
 ## Unreleased
 
 ### Fixed
+- **`session_spend` says what the session has really billed** (the 2026-12 modelling review, M2 C1–C3; vault
+  `Modules/cost.md`, `server.md`, `models.md`, `context.md`, `runner.md`, `warmth.md`,
+  `Concepts/Warmth, the canary & cold-start.md`).
+  - One place sets it: the tool boundary (`server._fills_spend` → `cost.with_session_spend`), from the session's real
+    total. Before, 69 of 111 answer constructions relied on the model's default `0.0`. A busy session, a command still
+    in its sync-wait, a cold start (after a stop, too), an expired login, a refusal, a reserved session id, a tool
+    error, an unknown task id, `status()`'s listing, and a stop or teardown with no endpoint up all said 0 beside a
+    billed block. They now say the session's figure: a number, or null ("not known") when no charge factor is set.
+    The fields' default is `None`, so an answer the boundary missed says "not known", never free. A teardown and a
+    facility detach still say what the binding billed, read before it reset to 0.
+  - The REPL spend clock bills a sleep. `time.monotonic` stops while the laptop sleeps, and a block on the facility
+    does not, so 5 h asleep while a task held the block read as ~0. The warm interval is now the larger of its
+    monotonic span and its wall-clock span, the swarm bill's rule since 0.1.29. A span bounded by a presumed release
+    counts the whole sleep, capped at the block's walltime. A wall-clock step backwards never lowers the figure.
+  - The bill starts at the block's proof, not at the call that reads it. A cached canary answer can be up to 30 s old
+    (25 s in the probe). A success set aside as stale still dates the block when the fresh answer comes from the same
+    scheduler job (`CanaryResult.up_since`).
 - **Jobs and campaigns: the envelope merge** (the 2026-12 code review's slice 6, "Cut / merge"; vault `Modules/jobs.md`,
   `pool.md`, `handoff.md`, `resources.md`, `Concepts/Cost control.md`).
   - A transient unread no longer turns a campaign's yes into the same spend question again (E1). When what else the

@@ -98,6 +98,9 @@ class Presumed:
     job: str | None = None
     until: float | None = None
     billed_until: float | None = None
+    # The spend clock's lead at `billed_until` (ShapeRuntime.clock_lead): a clock that continues from there bills a
+    # sleep in the gap too.
+    billed_lead: float | None = None
 
 
 @dataclass(frozen=True)
@@ -120,6 +123,10 @@ class ShapeRuntime:
     runner: GlobusRunner | None = None
     # The spend clock: when the block's current warm interval began (None: not billing now; cost._bank_warm_interval).
     warm_since: float | None = None
+    # The wall clock's lead over the monotonic one (cost._lead) when that clock last started or stopped. What the wall
+    # clock has gained on the monotonic one since is time the machine slept, which `warm_since` alone misses: the
+    # interval bills the larger of the two spans (cost._warm_s). None: not known (a clock set by hand): monotonic only.
+    clock_lead: float | None = None
     # When this block first went 'provisioning' (cleared on warm) — the grace clock for the #32
     # pilot-rejection hint, so a not-yet-visible pilot during normal cold-start isn't cried as rejected.
     provisioning_since: float | None = None

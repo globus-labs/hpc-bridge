@@ -30,7 +30,7 @@ from .context import (
     _has_login_shape,
     _idle_release_s,
 )
-from .cost import _block_nodes, _with_spend
+from .cost import _block_nodes
 from .facility.base import END_CHARS, ConfigStepFailed, last_said
 from .lifecycle import BlockState
 from .login import LOGIN_EXPIRED, LoginExpiredError, LoginStart, login_expired
@@ -2047,10 +2047,10 @@ def _running_outcome(app: AppCtx, task_id: str, ceiling_s: float, *, client_canc
             "checkpoint and resume across blocks, or submit a batch job (billed to the allocation like a block, so "
             "only with the user's spend confirmation)."
             + (" The block stays warm while it runs." if block_state == "warm" else ""))
-    return _with_spend(app, ShellOutcome(
+    return ShellOutcome(
         phase="running", block_state=block_state, task_id=task_id,
         notice=f"{state} {why} — it was NOT cut. Poll for its result with poll_task({task_id!r}). {tail}",
-    ))
+    )
 
 def _past_ceiling_outcome(app: AppCtx, task_id: str, ceiling_s: float, *, shape: str, session_id: str,
                           facility_mep: bool, lost_in: float, block_state: BlockState = "warm") -> ShellOutcome:
@@ -2073,12 +2073,12 @@ def _past_ceiling_outcome(app: AppCtx, task_id: str, ceiling_s: float, *, shape:
     else:
         abandon = ("It is now presumed lost: stop_endpoint / teardown_endpoint no longer wait for it and would abandon "
                    "it (its result is then no longer retrievable here)")
-    return _with_spend(app, ShellOutcome(
+    return ShellOutcome(
         phase="running", block_state=block_state, task_id=task_id,
         notice=(f"task {task_id!r} has no result past its ~{int(ceiling_s)}s ceiling — queued behind another task or a "
                 "relaunching block, or lost (the ceiling counts from when it starts). Keep polling: a relaunching "
                 f"block still reads running. {abandon}."),
-    ))
+    )
 
 def _released_under_outcome(app: AppCtx, out: ShellOutcome | None, ceiling_s: float) -> ShellOutcome:
     """The call's block was released while it waited — by a teardown (its release step) or a re-bind; a stop looks
@@ -2087,14 +2087,14 @@ def _released_under_outcome(app: AppCtx, out: ShellOutcome | None, ceiling_s: fl
     on a block now gone), a `running` handle for a sent task still tracked (its endpoint is bound again or still), or
     None for a command still running that nothing here can track (its endpoint is no longer the bound one)."""
     if out is None:
-        return _with_spend(app, ShellOutcome(
+        return ShellOutcome(
             phase="failed", block_state="cold", exit_code=None,
             notice=("this command was still running when the endpoint it was sent to stopped being the bound one "
                     "(teardown_endpoint or connect_facility ran while the call waited), so its result can no longer "
                     "be retrieved here (no task_id was kept). If that endpoint is still up it may still run the "
                     f"command — relaunching a block to do so (spend) — until it ends or reaches its ~{int(ceiling_s)}s "
                     "ceiling. Tell the user; do not assume spend has stopped."),
-        ))
+        )
     out.block_state = "cold"
     if out.phase == "running":
         note = ("its block was released while this call waited, by a teardown or a re-connect to the same endpoint; "
@@ -2104,16 +2104,16 @@ def _released_under_outcome(app: AppCtx, out: ShellOutcome | None, ceiling_s: fl
         note = ("its block was released while this call waited, by a teardown or re-connect: the next command starts "
                 "on a new block (a billed one asks for spend again)")
     out.notice = f"{out.notice} ({note})" if out.notice else f"{note}."
-    return _with_spend(app, out)
+    return out
 
 def _never_sent_outcome(app: AppCtx) -> ShellOutcome:
     """The SDK cancelled the task before sending it: its runner was closed under the call. Nothing ran."""
-    return _with_spend(app, ShellOutcome(
+    return ShellOutcome(
         phase="failed", block_state="cold", exit_code=None,
         notice=("this command never reached the endpoint: its runner was closed while the call waited (a teardown or "
                 "re-connect ran meanwhile, or the runner was rebuilt for a new endpoint) — nothing ran. Run it again "
                 "if it is still wanted."),
-    ))
+    )
 
 def _scheduler_submit_notice(sub: Submission, *, inside_block: bool, phase: str, exit_code: int | None,
                              stdout: str = "") -> str:
@@ -2204,7 +2204,7 @@ def _no_facility_outcome(app: AppCtx) -> ShellOutcome:
     return ShellOutcome(phase="failed", block_state="cold", exit_code=None, notice=_no_facility_notice(app))
 
 def _orphaned_outcome(app: AppCtx, task_id: str) -> ShellOutcome:
-    return _with_spend(app, ShellOutcome(
+    return ShellOutcome(
         phase="failed", block_state="cold", exit_code=None,
         notice=(
             f"task {task_id!r} is ORPHANED: the endpoint it was dispatched to is offline or gone, so its "
@@ -2213,7 +2213,7 @@ def _orphaned_outcome(app: AppCtx, task_id: str) -> ShellOutcome:
             "stopped or tore down the endpoint, this is expected; otherwise connect_facility again "
             "and re-run the command."
         ),
-    ))
+    )
 
 def _hpc_bridge_error(exc: BaseException) -> str:
     """'hpc-bridge error: <type>: <text>' for a failure no notice explains — but a stored Globus login Globus refuses to
