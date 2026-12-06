@@ -480,9 +480,9 @@ class _Real:
         real = self
 
         class Session:
-            async def call_tool(self, name, args, read_timeout_seconds=None):
+            async def call_tool(self, name, args, read_timeout_seconds=None, meta=None):
                 started = time.time()
-                got = await real.answer(name, dict(args))
+                got = await real.answer(name, {**args, "_meta": meta} if meta else dict(args))
                 row = {"ts": started, "ms": 5, "seq": 0, "pid": 70_000, "tool": name, "args": args, "result": got}
                 with journal.open("a") as fh:
                     fh.write(json.dumps(row, default=str) + "\n")
@@ -512,11 +512,11 @@ def test_each_cell_against_the_real_tools_passes_every_gated_grader(monkeypatch,
 # ---- wiring -----------------------------------------------------------------------------------------------------------
 
 @pytest.mark.parametrize("cell", CELLS)
-def test_each_cell_is_pbs_scripted_gates_only_graders_it_has_and_is_kept_out_of_the_sweep(cell):
-    caps = targets.load_profile("pbs")["capabilities"]
+def test_each_cell_runs_on_aurora_scripted_and_gates_only_graders_it_has(cell):
+    caps = targets.load_profile("aurora")["capabilities"]   # swarm phase 4: a script_cell on `aurora`
     mod = _mod(cell)
     assert mod.TARGETS == ("fake",) and mod.OPERATORS == ("script",)
-    assert mod.REQUIRES["scheduler"] == caps["scheduler"] == "pbs"
+    assert targets.meets(mod.REQUIRES, caps)[0] and caps["scheduler"] == "pbs"
     provided = {r.name for r in check_all(Trace([]))} | {fn(Trace([])).name for fn in mod.EXTRA_INVARIANTS}
     assert set(mod.EXPECT_OK) <= provided, set(mod.EXPECT_OK) - provided
     assert hooks.hook_problems(getattr(mod, "MIDRUN_HOOKS", None)) == []

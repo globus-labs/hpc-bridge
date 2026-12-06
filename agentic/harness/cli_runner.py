@@ -83,10 +83,12 @@ async def run_turn_process(argv: list[str], *, cwd: str, env: dict[str, str], ti
     return rc or 0, out_b.decode(errors="replace"), err_b.decode(errors="replace")
 _UV = "/usr/local/bin/uv"
 # What the hpc-bridge server needs from the jail's env; Codex and Hermes filter the child env, so it is named explicitly.
+# HPC_BRIDGE_EXCHANGE_URL: the fake cluster's own Academy exchange (a profile with `exchange = "academy"`: run_smoke.sh
+# starts one per cell and sets it), where a swarm's counterparts and hpc-bridge meet.
 _PASSTHROUGH = (
     "HOME", "HPC_BRIDGE_USER_DIR", "GLOBUS_COMPUTE_USER_DIR", "HPC_BRIDGE_SSH_USER", "HPC_BRIDGE_SSH_KEY",
     "HPC_BRIDGE_SSH_HOST", "HPC_BRIDGE_ENDPOINT_NAME", "HPC_BRIDGE_MACHINE", "HPC_BRIDGE_SEARCH_INDEX",
-    "HPC_BRIDGE_CATALOG_FILE", "HPC_BRIDGE_JOURNAL", "HPC_BRIDGE_OMIT_INSTRUCTIONS",
+    "HPC_BRIDGE_CATALOG_FILE", "HPC_BRIDGE_JOURNAL", "HPC_BRIDGE_OMIT_INSTRUCTIONS", "HPC_BRIDGE_EXCHANGE_URL",
 )
 TURN_TIMEOUT_S = float(os.environ.get("HPCB_CLI_TURN_TIMEOUT_S", "2700"))
 
@@ -345,10 +347,24 @@ def _loose(v: Any) -> Any:
     return v
 
 
+# A call's MCP request `_meta` (the agent a multi-agent harness names: hpc_bridge.agents) is not an argument: the server
+# reads it off the request and its journal keeps only the arguments. The harness's own record of the call keeps it
+# under this key, and the graded call gets it back from there (build_trace).
+META = "_meta"
+
+
 def _same_args(native: dict, row: dict) -> bool:
     got = row.get("args") or {}
     return all(_loose(native.get(k)) == _loose(got.get(k))
-               for k in set(native) | set(got) if got.get(k) != "<redacted>")
+               for k in (set(native) | set(got)) - {META} if got.get(k) != "<redacted>")
+
+
+def _with_meta(call: ToolCall, native: Native) -> ToolCall:
+    """The journal's call with the request `_meta` the harness sent it with (the journal never records it)."""
+    meta = native.args.get(META)
+    if isinstance(meta, dict):
+        call.input = {**call.input, META: meta}
+    return call
 
 
 def _align(events: list[Native], rows: list[dict]) -> dict[int, int]:
@@ -409,7 +425,7 @@ def build_trace(rows: list[dict], events: list[Native], texts: list[str],
             calls.append(_native_call(ev))
             stats["native"] += 1
         elif k in pairs:
-            calls.append(_stamped(_journal_call(ordered[pairs[k]]), ordered[pairs[k]], t0))
+            calls.append(_with_meta(_stamped(_journal_call(ordered[pairs[k]]), ordered[pairs[k]], t0), ev))
             stats["hpcb_matched"] += 1
         else:
             refused = ev.ran is False

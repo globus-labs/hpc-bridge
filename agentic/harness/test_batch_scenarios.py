@@ -172,13 +172,14 @@ class _Server:
         n, server = self.opened, self
 
         class Session:
-            async def call_tool(self, name, args, read_timeout_seconds=None):
+            async def call_tool(self, name, args, read_timeout_seconds=None, meta=None):
                 started = time.time()   # the real journal's `ts`: when the call STARTED (it writes the row at its end)
-                server.calls.append((n, name, dict(args)))
+                seen = {**args, "_meta": meta} if meta else dict(args)   # the answers see the request's own _meta
+                server.calls.append((n, name, seen))
                 if isinstance(args.get("delay"), int | float):
                     await asyncio.sleep(args["delay"])
                 fn = server.answers.get(name)
-                got = fn(dict(args)) if fn else {}
+                got = fn(dict(seen)) if fn else {}
                 row = {"ts": started, "ms": 5, "seq": len(server.calls), "pid": server.pid_of(n), "tool": name,
                        "args": args, "result": got}
                 with journal.open("a") as fh:

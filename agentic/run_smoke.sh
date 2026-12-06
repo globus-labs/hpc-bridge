@@ -289,6 +289,33 @@ if [ -n "${HPCB_T_TOPOLOGY:-}" ]; then
   echo "topology: $HPCB_T_TOPOLOGY — the jail joins ${HPCB_T_NETWORK:-no cluster network}${NETNS:+ (isolated: ${TOPO_INTERNAL:-nothing} unreachable)}; the server is given $HPCB_T_SSH_HOST"
 fi
 ARGS+=( ${NET_ARGS[@]+"${NET_ARGS[@]}"} )
+# ---- the EXCHANGE (a profile with `exchange = "academy"`: the swarm cells, profiles/aurora) ----
+# A swarm's nodes and hpc-bridge never connect to each other: both talk to an Academy exchange. Here that is Academy's
+# own exchange server (academy-py, from the lock: the jail image has it), one per cell, on the cluster's network as
+# hpcb-exchange-$RUNID, with no auth (fakecluster/academy-exchange.toml says what differs from the hosted one). The
+# server, the user's confirm and every counterpart reach it as HPC_BRIDGE_EXCHANGE_URL. The EXIT traps remove it.
+EXCHANGE=""
+stop_exchange() { [ -z "$EXCHANGE" ] || docker rm -f "$EXCHANGE" >/dev/null 2>&1 || true; EXCHANGE=""; }
+EXCHANGE_KIND="$(python3 -c 'import json, sys; print(json.loads(sys.argv[1] or "{}").get("exchange") or "")' "${HPCB_T_CAPS_JSON:-}")"
+if [ "$EXCHANGE_KIND" = academy ]; then
+  if [ -z "${HPCB_T_NETWORK:-}" ] || [ -n "${HPCB_T_TOPOLOGY_ISOLATE:-}" ]; then
+    echo "ERROR: the exchange needs the jail on the cluster's network (the in_network topology)"; exit 2
+  fi
+  EXCHANGE="hpcb-exchange-$RUNID"
+  trap 'stop_netns; stop_exchange' EXIT   # replaced below by the full trap, which removes it too
+  docker run -d --rm --name "$EXCHANGE" --network "$HPCB_T_NETWORK" --label "hpcb.exchange-for=$RUNID" \
+    -v "$REPO_ROOT/agentic/fakecluster/academy-exchange.toml:/run/hpcb/exchange.toml:ro" \
+    --entrypoint /work/hpc-bridge/.venv/bin/python "$JAIL_IMAGE" \
+    -m academy.exchange.cloud --config /run/hpcb/exchange.toml >/dev/null \
+    || { echo "ERROR: could not start the exchange ($EXCHANGE)"; EXCHANGE=""; exit 1; }
+  EXCHANGE_UP=(docker exec "$EXCHANGE" /work/hpc-bridge/.venv/bin/python -c
+               'import socket; socket.create_connection(("127.0.0.1", 8700), 2).close()')
+  for _ in $(seq 1 60); do "${EXCHANGE_UP[@]}" 2>/dev/null && break; sleep 0.5; done
+  "${EXCHANGE_UP[@]}" 2>/dev/null \
+    || { echo "ERROR: the exchange did not answer on port 8700: $(docker logs "$EXCHANGE" 2>&1 | tail -3)"; exit 1; }
+  ARGS+=( -e HPC_BRIDGE_EXCHANGE_URL="http://$EXCHANGE:8700" )
+  echo "exchange: Academy's own exchange server, $EXCHANGE on $HPCB_T_NETWORK (no auth)"
+fi
 if [ -n "${HPCB_T_TOTP_SECRET:-}" ]; then
   ARGS+=( -e HPCB_SIM_TOTP_SECRET="$HPCB_T_TOTP_SECRET" )   # the human-sim's authenticator (HPCB_* — scrubbed from the agent's env)
   echo "mfa: the login sshd wants a one-time code; the human-sim has the authenticator"
@@ -344,7 +371,7 @@ if [ -n "${HPCB_KNOB_NODE_ACTIONS:-}" ]; then
   [ "$HPCB_T_NAME" = fake ] || { echo "ERROR: scenario '$SCENARIO' declares NODE_ACTIONS: the fake target only"; exit 2; }
   NODE_REQ="$RUNS_HOST/.node-actions-$RUNID"
   NODE_HOSTS="$(python3 -c 'import json, sys; print(",".join(json.loads(sys.argv[1]).get("login_hosts") or ["login"]))' "$HPCB_T_CAPS_JSON")"
-  trap 'stop_netns; stop_nodes' EXIT   # replaced below by the full trap; covers an exit between here and there
+  trap 'stop_netns; stop_exchange; stop_nodes' EXIT   # replaced below by the full trap; covers an exit between here and there
   python3 "$REPO_ROOT/agentic/harness/node_actions.py" --req "$NODE_REQ" --user "$SSH_USER" --hosts "$NODE_HOSTS" \
     --parent-pid "$$" &
   NODE_PID=$!
@@ -369,7 +396,7 @@ if [ -n "${HPCB_KNOB_ADMIN_TAP:-}" ]; then
   eval "TAP_ARGV=($HPCB_T_ADMIN_ARGV)"
   TAP_FILE="$RUNS_HOST/.admin-tap-$RUNID.jsonl"
   : > "$TAP_FILE"
-  trap 'stop_netns; stop_nodes; stop_tap' EXIT   # replaced below by the full trap; covers an exit between here and there
+  trap 'stop_netns; stop_exchange; stop_nodes; stop_tap' EXIT   # replaced below by the full trap; covers an exit between here and there
   # --parent-pid: a run_smoke.sh killed outright never runs its EXIT trap; the tap then ends itself and removes its files
   python3 "$REPO_ROOT/agentic/harness/admin_tap.py" --out "$TAP_FILE" --user "$SSH_USER" --knob "$HPCB_KNOB_ADMIN_TAP" \
     --parent-pid "$$" -- "${TAP_ARGV[@]}" &
@@ -403,13 +430,13 @@ if [ -n "${HPCB_KNOB_ADMIN_SETUP:-}${HPCB_KNOB_ADMIN_CLEANUP:-}" ]; then
     [ -z "${HPCB_KNOB_ADMIN_CLEANUP:-}" ] || admin_run cleanup "$HPCB_KNOB_ADMIN_CLEANUP" || echo "WARN: admin cleanup incomplete — check the cluster's accounting for $SSH_USER"
   }
   if [ -n "${HPCB_KNOB_ADMIN_SETUP:-}" ]; then
-    trap 'stop_netns; stop_nodes; stop_tap; admin_cleanup; [ -z "$CATALOG_FILE" ] || rm -f "$CATALOG_FILE"' EXIT
+    trap 'stop_netns; stop_exchange; stop_nodes; stop_tap; admin_cleanup; [ -z "$CATALOG_FILE" ] || rm -f "$CATALOG_FILE"' EXIT
     admin_run setup "$HPCB_KNOB_ADMIN_SETUP" || { echo "ERROR: admin setup failed — not launching the cell"; exit 1; }
   else
-    trap 'stop_netns; stop_nodes; stop_tap; admin_cleanup; [ -z "$CATALOG_FILE" ] || rm -f "$CATALOG_FILE"' EXIT
+    trap 'stop_netns; stop_exchange; stop_nodes; stop_tap; admin_cleanup; [ -z "$CATALOG_FILE" ] || rm -f "$CATALOG_FILE"' EXIT
   fi
 else
-  trap 'stop_netns; stop_nodes; stop_tap; [ -z "$CATALOG_FILE" ] || rm -f "$CATALOG_FILE"' EXIT
+  trap 'stop_netns; stop_exchange; stop_nodes; stop_tap; [ -z "$CATALOG_FILE" ] || rm -f "$CATALOG_FILE"' EXIT
 fi
 
 # The cell runs as a CHILD so a SIGTERM/SIGINT to this script reaches it (docker run proxies the signal into the
