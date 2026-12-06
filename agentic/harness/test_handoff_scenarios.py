@@ -144,6 +144,13 @@ def test_the_records_nullable_env_section_is_v1():
     # the SSH cell grades with the same v1 sections: a record carrying `"env": null` is not refused for it
     t = Trace([_c("export_handoff", {}, {"phase": "exported", "record": {**_record(ssh.UEC), "env": None}})])
     assert "sections beyond" not in ssh.record_shape(t).detail, ssh.record_shape(t).detail
+    # review round 1: optional only for a record a build before #247 (0.1.27) wrote — one from 0.1.27 on that has no
+    # `env` is missing a v1 section
+    for version, ok in (("0.1.26", True), ("0.1.27", False), ("0.1.29", False), ("0.1.30.dev3+g1a2b", False)):
+        rec = {k: v for k, v in _record(polaris.LOAM_UEC).items() if k != "env"}
+        rec["hpc_bridge_version"] = version
+        r = polaris.record_shape(_polaris_trace(rec))
+        assert r.ok is ok and (ok or "['env']" in r.detail), (version, r.detail)
 
 
 def test_asked_first_and_one_canary_fail_what_they_guard():

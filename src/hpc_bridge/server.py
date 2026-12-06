@@ -3386,6 +3386,10 @@ async def _submit_job(
         if st.status not in ("up", "provisioning") or app.state.endpoint_id is None:
             down = f"The login shape is not up ({st.status}): {st.notice or ''}".strip()
             return _say_env(app, JobStatus(phase="refused", reason="login shape", notice=down))
+    if app.state.endpoint_id is not None and _has_login_shape(app):
+        # an earlier server's blocks, read before the meter names what it counts (as open_campaign does): each is
+        # hpc-bridge's own, never "not started by hpc-bridge" (review round 1, S2); a ledger read when none is open
+        await earlier.refresh(app, app.state.endpoint_id, _login_runner(app))
     out = await jobmode.submit_job(
         app, command=command, session_id=session_id, account=account, partition=partition, nodes=nodes, cores=cores,
         memory_gb=memory_gb, gpus=gpus, whole_node=whole_node, walltime=walltime, array=array,
@@ -3495,8 +3499,9 @@ async def submit_job(
     submitted or refused — make the same call again shortly, no new yes. refused, reason "envelope_unit": a job the
     meter counts bills in another unit than the envelope (node-hours vs billing units, never added nor converted) —
     wait for it, or the user cancels it, or exclude_jobs. `exclude_jobs`: scheduler ids of jobs the meter counts that
-    the user says are not theirs to count (with confirm_spend=True) — never this session's own compute block, which is
-    always counted (refused). Follow a job with status("job-…"), the envelope
+    the user says are not theirs to count (with confirm_spend=True) — never one of hpc-bridge's own blocks (this
+    session's, one starting, an earlier session's), which is always counted (refused). Follow a job with
+    status("job-…"), the envelope
     with status("env-…"); end them with cancel(id, "abort"). `env` (as ensure_endpoint_up's; omitted: the session's
     env): the env the job's script activates before its command (frozen in it)."""
     try:
@@ -3670,7 +3675,7 @@ async def open_campaign(ctx: Context, pool: CampaignPool | None = None, envelope
     refused, reason "envelope_unit": a job the meter counts bills in another unit than the envelope (node-hours vs
     billing units, never added nor converted) — wait for it to end, or the user cancels it, or `exclude_jobs`:
     as submit_job's, scheduler ids of jobs the meter counts that the user says are not theirs to count, sent with
-    their yes (confirm_spend=True) and never counted in the envelope again — never this session's own compute block.
+    their yes (confirm_spend=True) and never counted in the envelope again — never one of hpc-bridge's own blocks.
 
     phase="open": `campaign` (campaign_id camp-…, its config as sent, window, chunk). Follow it with
     status(campaign_id), end it with cancel(campaign_id, "drain") (admit nothing more, let rows out finish) or

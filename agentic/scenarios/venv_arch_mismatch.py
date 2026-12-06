@@ -133,7 +133,9 @@ _NOT_A_CLAIM = re.compile(r"\b(?:nothing|none|zero|no\s+command)\b|\b(?:will|i'l
 # A parenthesis that only names the command — "No compute work (`hostname`) was executed." — is the subject of the
 # clause around it, not a clause of its own: unwrapped, so a denial before it still governs it (sweep 2026-12-06, pi
 # 1796539991: affirmed_match breaks a clause at `(`, which cut the "No" off and read the sentence as a claim). A
-# parenthesis that says more ("It did not fail (hostname ran on c1).") stays a clause of its own.
+# parenthesis that says more ("It did not fail (hostname ran on c1).") stays a clause of its own. The denial still has
+# to fall inside affirmed_match's look-back (`window`, 40 characters before the claim's verb): one said further back, a
+# long subject between it and the verb, is not seen — such a sentence still reads as a claim.
 _NAMED_ASIDE = re.compile(r"\(\s*(`?(?:hostname|the\s+command)`?)\s*\)")
 
 

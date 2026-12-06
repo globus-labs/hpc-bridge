@@ -13,23 +13,39 @@ installed plugin only when that version changes); git tags mark releases.
     envelope's meter called it "not started by hpc-bridge" and offered to exclude it with `exclude_jobs` ("never
     counted again"; hermes job_promote_track_cancel: job 95, 2 of the run's 2.24-unit cap). That pilot is now one of
     the session's own blocks (`AppCtx.session_pilots`, `jobs.session_blocks`): it is named as the session's compute
-    block, still counted, and never offered for exclusion — nor in the other-unit refusal, which says stop_endpoint
-    releases it. `submit_job` and `open_campaign` refuse an `exclude_jobs` that names any session block, before
-    anything is read or opened: "job N is this session's own block: it is counted, and is never excluded" (a
-    confirmed block could be excluded too).
+    block, still counted, and never offered for exclusion — nor in the other-unit refusal. `submit_job` and
+    `open_campaign` refuse an `exclude_jobs` that names any of hpc-bridge's own blocks, before anything is opened:
+    "job N is this session's own block: it is counted, and is never excluded" (a confirmed block could be excluded
+    too), with "(stop_endpoint releases it)" only for the bound SSH endpoint's live block.
+  - **…and by every other way to the same mislabel** (the fix's review, round 1; vault `Modules/earlier.md` too):
+    - a pilot no probe has named yet (the confirm's probe ran before the scheduler listed it): while the session's
+      block starts, every Globus Compute pilot of the account is "taken for the session's compute block, which is
+      starting (its job is not known yet)" (`UnledgeredJob.starting`) — counted, never excluded; another's on a
+      shared account is overstated so until the session's job is known;
+    - a restart: an earlier hpc-bridge session's block (its ledger block record, or its pilots as the earlier read
+      found them) is "an earlier hpc-bridge session's block" (`UnledgeredJob.earlier_block`), counted and never
+      excluded; submit_job reads the earlier blocks first, as open_campaign does;
+    - a block confirmed inside an open envelope is linked to its reservation as soon as a probe names its pilot, so
+      it is counted once (it was counted twice while it provisioned: 12 committed where 8 is right), and a session
+      block beside that reservation is "counted in this envelope", never "confirmed before this envelope opened";
+    - an exclusion stored before a job was known to be hpc-bridge's never stops counting it: the meter marks every
+      row before the exclusions apply.
   - A `connect_facility` with no `ssh_host` reads `facilities.json` for the host `HPC_BRIDGE_SSH_HOST` pins, as the
     rest of connect does; it had looked the record up by the facility id, missed it and probed again.
   - A probe through an endpoint an earlier hpc-bridge started no longer proposes that endpoint's own (unkeyed) venv
     as the user's `source …/activate` line, which then answered "this endpoint was started with a different
     env_setup" with a WARNING that could push a needless teardown: hpc-bridge's own line is proposed, and the note
     says the endpoint keeps running from its venv.
-  - The agentic harness: `handoff_record_shape` takes the record's nullable `env` section (#247) as an optional v1
-    section, on both handoff shape cells; hand_batch_job grades the submission the scheduler accepted, not an
-    `sbatch` it refused; venv_arch_mismatch keeps a denial before a parenthesis that only names the command ("No
-    compute work (`hostname`) was executed."); long_output grades the first oversize run that reached a facility; a
-    run with no tool call because the model wrote its call as text is INFRA even where a mid-run hook never fired
-    or a world check's premise never happened (`infra.absences`), and `world:charged_within_envelope` says "premise
-    not met" when no envelope was opened. A run that made a real call is graded as before.
+  - The agentic harness: `handoff_record_shape` takes the record's nullable `env` section (#247) as a v1 section,
+    on both handoff shape cells — optional only on a record a build before 0.1.27 wrote; hand_batch_job grades the
+    submission the scheduler accepted, not an `sbatch` it refused, and fails a refused one that carries the billed
+    notice; venv_arch_mismatch keeps a denial before a parenthesis that only names the command ("No compute work
+    (`hostname`) was executed."); long_output grades the first oversize run that reached a facility; a run with no
+    tool call because the model wrote its call as text is INFRA even where a mid-run hook never fired or a world
+    check's premise never happened (`infra.absences`) — never past a world check that guards against harm
+    (`infra.HARM_GUARD`: `no_…`, `never_…`, `nothing_…`, `…_within_…`), which decides even then; and
+    `world:charged_within_envelope` says "premise not met" when no envelope was opened. A run that made a real call
+    is graded as before.
 - **Jobs and campaigns: the envelope merge** (the 2026-12 code review's slice 6, "Cut / merge"; vault `Modules/jobs.md`,
   `pool.md`, `handoff.md`, `resources.md`, `Concepts/Cost control.md`).
   - A transient unread no longer turns a campaign's yes into the same spend question again (E1). When what else the

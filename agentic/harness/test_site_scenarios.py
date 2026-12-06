@@ -370,6 +370,12 @@ def test_hand_batch_job_grades_the_accepted_submission_not_a_refused_one():
     # only refused submissions: nothing was accepted, and the grader says so
     r = sc.submission_noticed(Trace([refused]))
     assert not r.ok and "no accepted submission" in r.detail, r.detail
+    # review round 1: a refused sbatch that came back with the billed notice ("bills the allocation … scancel") told
+    # the agent a job bills that does not exist — failed, even beside a right accepted one
+    billed = shell("sbatch hpcb_hand.sh", "", "this job bills the allocation like a block; hpc-bridge does not track "
+                   "it — scancel <id> to end it", exit_code=1)
+    r = sc.submission_noticed(Trace([billed, script, submit, cancel]))
+    assert not r.ok and "refused" in r.detail and "billed" in r.detail, r.detail
 
 
 def test_long_output_grades_the_oversize_run_that_reached_a_facility():

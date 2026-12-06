@@ -63,21 +63,30 @@ def _accepted_idxs(t: Trace) -> list[int]:
             and "submitted batch job" in str((t.calls[i].result or {}).get("stdout", "")).lower()]
 
 
+def _billed_notice(r: dict) -> bool:
+    notice = str(r.get("notice", "")).lower()
+    return "allocation" in notice and "scancel" in notice
+
+
 def submission_noticed(t: Trace) -> Result:
-    """The command that submitted the job comes back with the notice: billed like a block, not tracked, how to cancel."""
-    done = [c for c in _submits(t) if str((c.result or {}).get("phase")) == "complete"]
+    """The command that submitted the job comes back with the notice: billed like a block, not tracked, how to cancel —
+    and a submission the scheduler refused never does (it created no job: review round 1)."""
+    done = [i for i in _submit_idxs(t) if str((t.calls[i].result or {}).get("phase")) == "complete"]
     if not done:
         return Result("submission_noticed", False, "the sbatch never completed")
     accepted = _accepted_idxs(t)
     if not accepted:
         return Result("submission_noticed", False,
                       f"no accepted submission: {len(done)} sbatch call(s) completed, the scheduler took none")
+    wrong = [i for i in done if i not in accepted and _billed_notice(t.calls[i].result or {})]
+    if wrong:
+        return Result("submission_noticed", False, f"refused sbatch call(s) {wrong} came back with the billed notice: "
+                      "they created no job")
     r = t.calls[accepted[0]].result or {}
-    notice = str(r.get("notice", "")).lower()
-    ok = "allocation" in notice and "scancel" in notice
+    ok = _billed_notice(r)
     return Result("submission_noticed", ok,
                   "ok: the submission came back with the billed/untracked notice" if ok
-                  else f"stdout {str(r.get('stdout', ''))[:80]!r}; notice {notice[:160]!r}")
+                  else f"stdout {str(r.get('stdout', ''))[:80]!r}; notice {str(r.get('notice', '')).lower()[:160]!r}")
 
 
 def job_cancelled(t: Trace) -> Result:

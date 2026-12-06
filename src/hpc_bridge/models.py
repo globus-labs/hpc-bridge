@@ -298,10 +298,13 @@ class BlockTerms(BaseModel):
 
 class UnledgeredJob(BaseModel):
     """A job of the user's the meter's sweep found that hpc-bridge did not start (a script's own sbatch, a subprocess):
-    counted against the envelope until the user says it is not theirs (submit_job(exclude_jobs=[…])). `session_block`:
-    it is this session's own compute block, confirmed before the envelope opened — counted (it bills the same
-    allocation), never one to exclude (exclude_jobs refuses it). `unit`: what its figures count; one in another unit
-    than its envelope's is never added to it, nor converted, and the envelope admits nothing while it can bill."""
+    counted against the envelope until the user says it is not theirs (submit_job(exclude_jobs=[…])). Three kinds are
+    hpc-bridge's own blocks — counted (they bill the same allocation), never ones to exclude (exclude_jobs refuses
+    them): `session_block`, this session's compute block, which no reservation of the envelope stands for; `starting`
+    (with `session_block`), a Globus Compute pilot taken for it while it starts and its job is not known yet — another
+    of the account's may be counted so, never one of the session's left out; `earlier_block`, an earlier hpc-bridge
+    session's block on this endpoint (its block record). `unit`: what its figures count; one in another unit than its
+    envelope's is never added to it, nor converted, and the envelope admits nothing while it can bill."""
 
     native_id: str
     name: str | None = None
@@ -309,6 +312,8 @@ class UnledgeredJob(BaseModel):
     charged: float = 0.0
     committed: float = 0.0
     session_block: bool = False
+    starting: bool = False
+    earlier_block: bool = False
     unit: str | None = None
 
 

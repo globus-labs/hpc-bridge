@@ -22,8 +22,16 @@ V1_SECTIONS = frozenset({"schema", "version", "handoff_id", "created_at", "expir
                          "facility", "endpoint", "user_endpoint_config", "template", "worker", "client_requirements",
                          "terms", "validation", "release"})
 # …and the optional ones, null or a dict: `env`, the env the consumer's commands run in (#247, block environments;
-# `HandoffRecord.env`, exported as null when there is none — absent from a record a build before it wrote)
+# `HandoffRecord.env`, exported as null when there is none). Optional only for a record a build before it wrote (its
+# `hpc_bridge_version` below 0.1.27, the release #247 shipped in): from 0.1.27 on, a record without it misses a section
 V1_OPTIONAL = frozenset({"env"})
+_ENV_SINCE = (0, 1, 27)
+
+
+def _sections(rec: dict) -> frozenset[str]:
+    """The v1 sections record `rec` must carry: `env` too when the build that wrote it has it (`_ENV_SINCE`)."""
+    v = tuple(int(x) for x in re.findall(r"\d+", str(rec.get("hpc_bridge_version") or ""))[:3])
+    return V1_SECTIONS | {"env"} if len(v) == 3 and v >= _ENV_SINCE else V1_SECTIONS
 _UUID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 _PBS_JOB = re.compile(r"^\d+(?:\[\d*\])?\.[A-Za-z0-9][\w.-]*$")
 _SLURM_JOB = re.compile(r"^\d+$")
@@ -195,7 +203,8 @@ def record_shape(t: Trace, *, uec: dict | None = None, scheduler: str, access: s
         why.append(f"uep_id_seen {uep!r} (manager {ep.get('manager_id')!r})")
     if not re.fullmatch(r"3\.\d+", str((rec.get("client_requirements") or {}).get("python") or "")):
         why.append(f"client_requirements.python {(rec.get('client_requirements') or {}).get('python')!r}")
-    off = (set(rec) - V1_OPTIONAL) ^ V1_SECTIONS
+    need = _sections(rec)
+    off = (set(rec) - (V1_OPTIONAL - need)) ^ need
     if off:   # consumer-neutral: only the v1 contract's own sections, none named for a consumer
         why.append(f"sections beyond (or missing from) v1: {sorted(off)}")
     bad = sorted(k for k in V1_OPTIONAL & set(rec) if rec[k] is not None and not isinstance(rec[k], dict))
