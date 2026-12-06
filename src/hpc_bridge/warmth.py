@@ -56,6 +56,7 @@ from .context import (
     TaskHandle,
     _has_login_shape,
     _idle_release_s,
+    _left_state,
     _supported_shapes,
 )
 from .cost import (
@@ -2045,13 +2046,6 @@ def _prune_left(app: AppCtx, now: float | None = None) -> list[LeftBlock]:
     now = time.monotonic() if now is None else now
     app.left_blocks = [b for b in app.left_blocks if b.ends_by is None or b.ends_by > now]
     return app.left_blocks
-
-def _left_state(b: LeftBlock, now: float) -> str:
-    """'up': a block that may still bill (its latest end ahead, or unknown); 'released': presumed gone by its latest
-    end, not verified; 'queued': no block seen, only a check of ours queued."""
-    if b.kind == "check":
-        return "queued"
-    return "up" if b.until is None or b.until > now else "released"
 
 def _left_spend_stopped(blocks: list[LeftBlock], now: float) -> bool | None:
     """`spend_stopped` for a facility-endpoint stop or detach: never True (nothing here cancels a block). False while a

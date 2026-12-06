@@ -6,9 +6,8 @@ from __future__ import annotations
 
 from collections.abc import Collection
 
-from ..context import AppCtx, LeftBlock, SentCheck
+from ..context import AppCtx, LeftBlock, SentCheck, _left_state
 from ..terms import queue_word
-from ..warmth import _left_state
 from .phrases import _PARSL_NAME_NOTE, _clock_time, _scheduler_cmds, _skipped_end, _terms
 
 

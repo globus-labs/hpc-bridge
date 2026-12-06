@@ -21,6 +21,8 @@ next connect (Perlmutter report, left-over local state). A `details=` for the id
 
 **Blocks an earlier server left (2026-11-06; [[earlier]]).** `EarlierBlock` is a ledger `block` record of an earlier server process as this one last read it from the scheduler (its live pilots as (job, state, reason, word), `verified`, `mep`, its terms, the hash of its config as sent, when it came up and its walltime); `EarlierView` one endpoint's read (when, the blocks, why the scheduler could not be read). `AppCtx.earlier` keeps the latest view per endpoint, `AppCtx.earlier_told` the blocks a spend question of this process named (a yes after that is given knowing), and `ShapeRuntime.earlier_reused` the block a confirmation took over, for its answer.
 
+**Blocks a stop left (#178).** `LeftBlock` is what a facility endpoint's stop, detach, reconnect or partition/account switch left running, kept in `AppCtx.left_blocks` only to name it later. `_left_state` says what one is now: `up` (may still bill), `released` (presumed gone by its latest end, not verified) or `queued` (only a check of ours). It sits beside the record (moved from [[warmth]] in the notices split's review round), so [[notices]] `notices.stop`, which words it, does not import the state machine.
+
 **Block environments (PR 3, 2026-11-05; [[envs]]).** These fields hold the session's env state:
 - `AppCtx.env_spec`: the session's env (an `envs.EnvSpec`). It applies to the user's commands on both shapes, and never to the internal session.
 - `env_pending` and `env_note` (review round 1, S4): a new built env still being built, and what became of it, said once.

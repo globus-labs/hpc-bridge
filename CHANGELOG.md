@@ -78,7 +78,8 @@ installed plugin only when that version changes); git tags mark releases.
   them (`notices.connect`, `spend`, `block`, `earlier`, `stop`, `outcomes`, and `phrases` for what several share), and
   re-export nothing. The computation moved out beside its data: a block's terms and size to a new `terms.py`
   (`block_terms`, `block_size`, `size_key`, `size_refusal`, `queue_word`, …, now public), the failure classifiers to
-  `runner.py` and `facility/base.py`, the left-block states to `warmth.py`. `server` no longer re-exports the
+  `runner.py` and `facility/base.py`, a left block's state to `context.py` and the stop fields read from it to
+  `warmth.py`. `server` no longer re-exports the
   notices: tests import each from its module. Builders written twice are one: a handoff's and a new block's
   "earlier block" note, run_shell's and ensure_endpoint_up's spend question (each with its own "nothing ran" /
   "nothing was started"), the hand-submission note and the per-scheduler command table, the wall-clock and

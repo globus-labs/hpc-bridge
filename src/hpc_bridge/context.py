@@ -340,6 +340,14 @@ class LeftBlock:
     multi: bool = False          # the shape could run more than one block (max_blocks > 1): "at least" this one
 
 
+def _left_state(b: LeftBlock, now: float) -> str:
+    """'up': a block that may still bill (its latest end ahead, or unknown); 'released': presumed gone by its latest
+    end, not verified; 'queued': no block seen, only a check of ours queued."""
+    if b.kind == "check":
+        return "queued"
+    return "up" if b.until is None or b.until > now else "released"
+
+
 @dataclass(frozen=True)
 class DeadPilot:
     """A pilot that ran and died before it ran hpc-bridge's check: the block started and its worker exited (a failed
@@ -488,7 +496,7 @@ class AppCtx:
     # re-finds that endpoint online and reads as `reused` — which used to (a) skip the proven-cache commit
     # forever and (b) tell the agent it 'reused an already-online endpoint' (live, 2026-09-04).
     bootstrapped_facilities: set[str] = field(default_factory=set)
-    # A broken endpoint environment met by a check (notices.broken_endpoint_env), by endpoint id: what the latest repair
+    # A broken endpoint environment met by a check (runner.broken_endpoint_env), by endpoint id: what the latest repair
     # said (warmth._repair_broken_env) — rebuilt and restarted, or why not. `env_repair_said`: the note an answer has
     # already carried, per id (a later attempt's new note is said again). `env_repaired`: the ids whose repair the
     # facility verified done; `env_repair_tries`: repairs started per id (warmth._REPAIR_TRIES); `env_repair_tasks`: one
