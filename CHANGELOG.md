@@ -70,6 +70,30 @@ installed plugin only when that version changes); git tags mark releases.
   `partition` or `account` on a shape with a block confirmed answers that block's standing state (`up`, or
   `provisioning` until first seen warm; the spend question while unconfirmed), never `down`, which read as the block
   gone while it billed. With no runtime for the shape yet it is still `down`.
+- **The stop and the teardown reckon with every kind of billing work** (the 2026-12 modelling review, slice M4; vault
+  `Modules/earlier.md`, `server.md`, `jobs.md`, `reach.md`; `tests/test_stop_kinds.py`).
+  - A stop with nothing bound (a fresh server's first call) now treats a swarm as a bound stop does. Its call to each
+    recorded endpoint's stop dropped `swarms=` and the caller, so `swarms="cancel"` never reached the swarm and the
+    same question came back forever; the caller's own swarm was named as another session's. Its read-only ask now asks
+    about a swarm first, before anything is released anywhere, and its merged answers keep each endpoint's `swarms`
+    (each once), as they kept `jobs` and `handoffs`.
+  - With nothing bound and nothing on record, a stop no longer answers `down` while the caller's own swarm bills on
+    another endpoint: it asks about it, as a bound stop does (`swarms="keep"` answers `draining`; `swarms="cancel"`
+    ends its job).
+  - A stop or teardown question that comes back once some answers were given now ends naming the whole call, the
+    given answers filled in (e.g. `stop_endpoint(swarms="keep", jobs=…)`). Each kind's question names only its own
+    argument and answers are not kept between calls, so an agent that sent just the one each question named was asked
+    the others again, round and round, and nothing was ever stopped.
+  - The swarm question names `cancel("swm-…")` for a swarm the caller coordinates: that ends it too.
+  - A teardown no longer answers `down` while a submit_job job bills on. It never ends one (it takes no `jobs=`): it
+    names each that can still bill (`jobs`, with its scheduler id and how to end it), says `spend_stopped` false, and
+    is `draining` where it was `down`, the stop's own rule. As after a stop, the envelope admits nothing more. A
+    teardown whose jobs cannot be read is never `down` either, and says so. A teardown under way reads the ledger's
+    view on its later calls, never the meter: its login-node ops own the login channel. With no ledger (a single
+    agent's teardown) nothing is read or created. A ledger that is there but will not open is never taken for "no
+    ledger": that teardown is not `down` either.
+  - With reach off, the note on open reach work no longer says `status(id)` and `cancel(id)` take a handoff's id; they
+    do not. It says the stop asks about a handoff, and `handoffs="cancel"` ends it on an endpoint hpc-bridge stood up.
 
 ### Changed
 - **One envelope path for jobs and campaigns** (internal; slice 6's "Cut / merge" table). `submit_job` and

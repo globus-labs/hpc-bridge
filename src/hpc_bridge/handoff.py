@@ -1708,12 +1708,14 @@ def question(app: AppCtx, items: list[Live], *, op: Literal["stop", "teardown"])
             "A teardown stops this endpoint's manager and every user endpoint it runs — the consumer's included, "
             "ending its pool: teardown_endpoint(handoffs=\"cancel\") does that. To keep the consumer's pool, do not "
             "tear down: stop_endpoint(handoffs=\"keep\") releases only this session's block.")
-    return EndpointStatus(status="needs_confirmation", block_state="cold", endpoint_id=app.state.endpoint_id,
-                          handoffs=[it.ref for it in items], notice=(
-                              f"Nothing was done: this endpoint was handed off (export_handoff) — {_named(items)}. "
-                              f"{what} Ask the "
-                              f"user, then call {tool}(handoffs=\"cancel\")"
-                              + (" or stop_endpoint(handoffs=\"keep\")." if op == "stop" else ".")))
+    st = EndpointStatus(status="needs_confirmation", block_state="cold", endpoint_id=app.state.endpoint_id,
+                        handoffs=[it.ref for it in items], notice=(
+                            f"Nothing was done: this endpoint was handed off (export_handoff) — {_named(items)}. "
+                            f"{what} Ask the "
+                            f"user, then call {tool}(handoffs=\"cancel\")"
+                            + (" or stop_endpoint(handoffs=\"keep\")." if op == "stop" else ".")))
+    st._asks = ("handoffs",)
+    return st
 
 
 def end(items: list[Live], how: str) -> None:

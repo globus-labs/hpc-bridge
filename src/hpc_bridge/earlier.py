@@ -752,9 +752,10 @@ async def stop_cold(app: AppCtx, stop: Stopper, ask: Asker | None = None,
     """stop_endpoint with no endpoint bound (a fresh server's first call, a startup pin before its first block): the
     blocks the record names — this server's, and earlier servers' that are gone — are reached again, each endpoint on a
     scratch context bound to it for this call alone (nothing stays bound here), and get the WHOLE stop a bound endpoint
-    gets (`stop`: server._stop_endpoint with the call's own jobs= and handoffs= — its handoff question and scope, its
-    Jobs-mode keep/cancel, its busy refusal; review round 1's blocker: the block release alone had cancelled a
-    handoff consumer's pool unasked). What any of them would ASK (`ask`, read only) is asked first, for all of them, and
+    gets (`stop`: server._stop_once with every answer the call carries — jobs=, handoffs=, campaigns=, swarms= —
+    and its caller: its swarm and handoff questions, its release scope, its campaigns, its Jobs-mode keep/cancel, its
+    busy refusal; review round 1's blocker: the block release alone had cancelled a handoff consumer's pool unasked).
+    What any of them would ASK (`ask`, read only, with the same answers) is asked first, for all of them, and
     then nothing is changed anywhere; an ask that fails still lets that endpoint's stop run, answered unconfirmed, as a
     bound stop does (review round 2). A block of another server that still runs, or of another machine, is named and
     left alone — another machine's is first read against the scheduler (`login_of`: the scratch's login runner), and
@@ -901,23 +902,33 @@ def _cold_part(t: _Target, st: EndpointStatus | None) -> EndpointStatus | None:
 
 
 def _questions(qs: list[EndpointStatus]) -> EndpointStatus:
-    """What the cold stop asks before changing anything anywhere: every endpoint's question, its handoffs and jobs."""
+    """What the cold stop asks before changing anything anywhere: every endpoint's question, its jobs, handoffs and
+    swarms."""
     if len(qs) == 1:
         return qs[0]
     notices_ = list(dict.fromkeys((q.notice or "").strip() for q in qs))
     out = EndpointStatus(status="needs_confirmation", block_state="cold", notice=" Also: ".join(notices_))
-    out.jobs, out.handoffs = _jobs_and_handoffs(qs)
+    out.jobs, out.handoffs, out.swarms = _lists(qs)
+    out._asks = _asked(qs)
     return out
 
 
-def _jobs_and_handoffs(parts: list[EndpointStatus]) -> tuple[list[Any], list[Any]]:
-    """Every part's Jobs-mode jobs — each once, by its `job_id` (the same jobs are every endpoint's answer) — and
-    handoffs."""
+def _asked(parts: list[EndpointStatus]) -> tuple[str, ...]:
+    """The answers every part asks for, each once (the whole call is named from them: server._whole_call)."""
+    return tuple(dict.fromkeys(k for p in parts for k in p._asks))
+
+
+def _lists(parts: list[EndpointStatus]) -> tuple[list[Any], list[Any], list[Any]]:
+    """Every part's Jobs-mode jobs, handoffs and swarms. A job or a swarm once, by its id: the same jobs are every
+    endpoint's answer, and so is a swarm of the caller's own (`swarm_sched.for_stop`)."""
     jobs: dict[str, Any] = {}
+    swarms: dict[str, Any] = {}
     for p in parts:
         for j in p.jobs or []:
             jobs.setdefault(str(getattr(j, "job_id", None) or id(j)), j)
-    return list(jobs.values()), [h for p in parts for h in (p.handoffs or [])]
+        for s in p.swarms or []:
+            swarms.setdefault(str(getattr(s, "swarm_id", None) or id(s)), s)
+    return list(jobs.values()), [h for p in parts for h in (p.handoffs or [])], list(swarms.values())
 
 
 def combined(parts: list[EndpointStatus]) -> EndpointStatus:
@@ -977,7 +988,8 @@ def _unreachable(blocks: list[EarlierBlock], facility: str | None, eid: str, hos
 
 def _combined(parts: list[EndpointStatus]) -> EndpointStatus:
     """Several stops as one answer: the worst status, spend_stopped true only when every part's was, and every part's
-    Jobs-mode jobs (each once) and handoffs (review round 2: they had been dropped)."""
+    Jobs-mode jobs, handoffs and swarms (review round 2: jobs and handoffs had been dropped; the 2026-12 modelling
+    review: swarms too)."""
     if len(parts) == 1:
         return parts[0]
     rank = {"up": 0, "draining": 1, "down": 2}
@@ -988,5 +1000,6 @@ def _combined(parts: list[EndpointStatus]) -> EndpointStatus:
         block_job_id=next((p.block_job_id for p in parts if p.block_job_id), None),
         spend_stopped=True if all(s is True for s in stopped) else (False if False in stopped else None),
         notice=" Also: ".join((p.notice or "").strip() for p in parts))
-    out.jobs, out.handoffs = _jobs_and_handoffs(parts)
+    out.jobs, out.handoffs, out.swarms = _lists(parts)
+    out._asks = _asked(parts)
     return out

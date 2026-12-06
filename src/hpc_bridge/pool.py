@@ -2473,9 +2473,11 @@ def stop_question(app: AppCtx, camps: list[dict[str, Any]], *, op: str = "stop")
             "A teardown stops every user endpoint of this endpoint — each campaign's pool too: "
             "teardown_endpoint(campaigns=\"cancel\") aborts them first. To keep a campaign, do not tear down: "
             "stop_endpoint(campaigns=\"keep\").")
-    return EndpointStatus(status="needs_confirmation", block_state="cold", endpoint_id=app.state.endpoint_id,
-                          notice=(f"Nothing was done: campaign(s) of this endpoint can still bill — {_named(camps)}. "
-                                  f"{what} Ask the user, then call {tool}(campaigns=…)."))
+    st = EndpointStatus(status="needs_confirmation", block_state="cold", endpoint_id=app.state.endpoint_id,
+                        notice=(f"Nothing was done: campaign(s) of this endpoint can still bill — {_named(camps)}. "
+                                f"{what} Ask the user, then call {tool}(campaigns=…)."))
+    st._asks = ("campaigns",)
+    return st
 
 
 async def keep_scope(app: AppCtx, camps: list[dict[str, Any]]) -> tuple[tuple[str, ...], tuple[int, ...]]:

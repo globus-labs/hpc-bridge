@@ -2631,14 +2631,16 @@ def _facility_of(led: Ledger, j: dict[str, Any], cache: dict[str, str | None]) -
     return cache[eid]
 
 
-async def billing_jobs(app: AppCtx, *, reconcile: bool = True) -> list[dict[str, Any]]:
+async def billing_jobs(app: AppCtx, *, reconcile: bool = True, fresh: bool = True) -> list[dict[str, Any]]:
     """Every Jobs-mode job of ours that can still bill — any session's, a dead server's included, an adopted one
     too — on ANY facility (review B6): this facility's read fresh by the meter when a login channel is bound (its open
     hand submits adopted first, with `reconcile`); every other's, the ledger's last view, bounded by its deadline and
-    walltime only where the scheduler enforces the deadline. Compute blocks are not here: the stop releases those."""
+    walltime only where the scheduler enforces the deadline. `fresh=False`: no meter read, this facility's jobs judged
+    as every other's (a teardown under way: its login-node ops own the channel). Compute blocks are not here: the stop
+    releases those."""
     led = _ledger(app)
     fac = facility_key(app)
-    here = app.state.endpoint_id is not None and _can_reach(app)
+    here = fresh and app.state.endpoint_id is not None and _can_reach(app)
     if here:
         if reconcile:
             await reconcile_pending(app, budget_s=30.0)
@@ -2698,13 +2700,15 @@ def stop_question(app: AppCtx, rows: list[dict[str, Any]],
     unread = hand_words(hands or [])
     what = (f"{len(rows)} Jobs-mode job(s) of ours can still bill — {_jobs_words(app, rows)}" if rows else "")
     what += ("; " if what and unread else "") + unread
-    return EndpointStatus(
+    st = EndpointStatus(
         status="needs_confirmation", block_state="cold", endpoint_id=app.state.endpoint_id,
         jobs=[job_info(j) for j in rows],
         notice=(f"stop_endpoint needs the user's choice first: {what}. Ask the user, then call "
                 "stop_endpoint(jobs=\"cancel\") to cancel them and close their envelope (down only once nothing of "
                 "ours can bill), or stop_endpoint(jobs=\"keep\") to release only the endpoint's blocks and leave them "
                 "running under their envelope. Nothing was changed: nothing cancelled, released or adopted."))
+    st._asks = ("jobs",)
+    return st
 
 
 async def cancel_for_stop(app: AppCtx, rows: list[dict[str, Any]]) -> str:
@@ -2851,4 +2855,32 @@ def ledger_unreadable(st: EndpointStatus, exc: BaseException) -> EndpointStatus:
     st.notice = (f"{st.notice or ''} The Jobs-mode ledger could not be read ({type(exc).__name__}: {exc}), so jobs "
                  "hpc-bridge submitted may still bill: spend is NOT confirmed stopped. Check the scheduler (squeue -u "
                  "$USER / qstat -u $USER) and end any job of ours with scancel / qdel.").strip()
+    return st
+
+
+def after_teardown(app: AppCtx, st: EndpointStatus, rows: list[dict[str, Any]], unread: str | None) -> EndpointStatus:
+    """A teardown's answer, honest about our Jobs-mode jobs (`rows`, read before it by server._teardown_jobs; `unread`:
+    why they could not be). A teardown never ends one, so each that can still bill is named (`jobs`) with how to end
+    it, and `spend_stopped` is False. The answer is never `down` while one bills, nor when they could not be read: the
+    stop's own rule (`after_stop`)."""
+    if unread is not None:
+        if st.status == "down":
+            st.status = "draining"
+        st.spend_stopped = None
+        st.notice = (f"{st.notice or ''} What Jobs-mode jobs of ours can still bill was not read ({unread}): spend is "
+                     "NOT confirmed stopped. status() lists them; the scheduler (squeue -u $USER / qstat -u $USER) "
+                     "shows any still running.").strip()
+        return st
+    if not rows:
+        return st
+    envs = sorted({j["envelope_id"] for j in rows})
+    st.jobs = [job_info(j) for j in rows]
+    if st.status == "down":
+        st.status = "draining"
+    st.spend_stopped = False
+    st.notice = (f"{st.notice or ''} A teardown never ends a Jobs-mode job, and these of ours can still bill: "
+                 f"{_jobs_words(app, rows)} — each until it ends or its envelope's deadline; the envelope admits "
+                 "nothing more. End them with " + ", ".join(f"cancel('{j['id']}', 'abort')" for j in rows)
+                 + " or " + ", ".join(f"cancel('{x}', 'abort')" for x in envs) + ": a cancel goes through their "
+                 "facility's endpoint, so once it is torn down, connect_facility to the facility first.").strip()
     return st
