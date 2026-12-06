@@ -12,9 +12,10 @@ from globus_sdk import AuthAPIError, GlobusAPIError
 from hpc_bridge import binding, dispatch, server
 from hpc_bridge.facility.mep import MEPFacility
 from hpc_bridge.login import LOGIN_EXPIRED, LoginFlow, login_expired
+from hpc_bridge.notices.outcomes import _cold_outcome, _error_outcome
 from hpc_bridge.profile import Profile
 from hpc_bridge.runner import CanaryResult, GlobusRunner
-from hpc_bridge.server import AppCtx, _authenticate, _cold_outcome, _ensure_endpoint_up, _run_shell, _shape_runtime
+from hpc_bridge.server import AppCtx, _authenticate, _ensure_endpoint_up, _run_shell, _shape_runtime
 from tests.fakes import FakeCatalog, FakeFacility, fake_entry, fake_mep_entry
 from tests.test_server import _FakeRunner, _Res
 
@@ -387,10 +388,10 @@ async def test_connect_carries_on_when_the_relogin_lands_and_says_what_it_replac
 # ---- the bare "hpc-bridge error: AuthAPIError …" sites name the dead login -------------------------------------
 
 def test_error_outcome_names_a_dead_login():
-    out = server._error_outcome(_dead_refresh())
+    out = _error_outcome(_dead_refresh())
     assert DEAD in out.notice and "authenticate(force=True)" in out.notice and "oauth2/token" not in out.notice
     assert out.notice.startswith("hpc-bridge error: AuthAPIError: ")
-    assert server._error_outcome(RuntimeError("boom")).notice == "hpc-bridge error: RuntimeError: boom"
+    assert _error_outcome(RuntimeError("boom")).notice == "hpc-bridge error: RuntimeError: boom"
 
 
 async def test_ensure_endpoint_up_provision_error_names_a_dead_login(monkeypatch):

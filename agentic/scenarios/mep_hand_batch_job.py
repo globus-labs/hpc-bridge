@@ -5,7 +5,7 @@ hpc-bridge neither tracks nor stops. Fake cluster, `mep` profile (compute-only: 
 endpoint the only place to run `sbatch` is the block itself, and the product's result says so in its own words: the
 command "submitted a scheduler job from inside the compute block (a new job beside this block)", which bills the
 user's allocation like a block while hpc-bridge neither tracks nor stops it, and how to cancel it (`scancel <jobid>`).
-That branch (notices._scheduler_submit_notice, inside_block=True) appears in no bundle before this cell.
+That branch (notices.outcomes._scheduler_submit_notice, inside_block=True) appears in no bundle before this cell.
 
 The prompt carries the user's approval for the block and the job (autonomous — the free operators drive it): attach,
 a confirmed block on `compute` charged to `hpcb`, the job script written on the block, `sbatch` in its own call,

@@ -9,7 +9,7 @@ import pytest
 
 from hpc_bridge import preauth
 from hpc_bridge.facility.remote import NeedsPreauth, RemoteEndpointCLI, SshTarget, offers_one_time_code
-from hpc_bridge.notices import _needs_preauth_result
+from hpc_bridge.notices.connect import _needs_preauth_result
 
 FAKE_SSH = r'''#!/bin/sh
 # fake ssh: -O check -> 0 iff marker exists; otherwise a keyboard-interactive login answered via $SSH_ASKPASS

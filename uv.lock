@@ -907,6 +907,7 @@ dependencies = [
     { name = "academy-py" },
     { name = "globus-compute-sdk" },
     { name = "globus-sdk" },
+    { name = "jinja2" },
     { name = "mcp" },
     { name = "psutil" },
     { name = "pydantic" },
@@ -916,7 +917,6 @@ dependencies = [
 [package.optional-dependencies]
 dev = [
     { name = "agent-client-protocol" },
-    { name = "jinja2" },
     { name = "pytest" },
     { name = "pytest-asyncio" },
     { name = "ruff" },
@@ -932,7 +932,7 @@ requires-dist = [
     { name = "globus-compute-endpoint", marker = "sys_platform == 'linux' and extra == 'integration'", specifier = ">=4.15" },
     { name = "globus-compute-sdk", specifier = "==4.18.0" },
     { name = "globus-sdk", specifier = ">=4.4,<5" },
-    { name = "jinja2", marker = "extra == 'dev'", specifier = ">=3" },
+    { name = "jinja2", specifier = ">=3.1.6,<3.2" },
     { name = "mcp", specifier = ">=1.28.1,<2" },
     { name = "psutil", specifier = ">=5.9,<8" },
     { name = "pydantic", specifier = ">=2" },

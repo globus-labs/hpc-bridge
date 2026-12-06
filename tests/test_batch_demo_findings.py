@@ -773,40 +773,54 @@ async def test_G_a_config_that_asks_no_slice_is_costed_as_the_whole_node_it_gets
 
 
 def _branchy(cond: str) -> str:
-    return (f"provider:\n{{% if {cond} %}}\n  nodes_per_block: 4\n{{% else %}}\n  nodes_per_block: 1\n"
+    return (f"engine:\n  provider:\n{{% if {cond} %}}\n    nodes_per_block: 4\n{{% else %}}\n    nodes_per_block: 1\n"
             "{% endif %}\n")
+
+
+def _provider_value(t: str, wire: dict, key: str):
+    """What Jinja renders for `key` in the template's provider, with `wire` — every value here a number or a bool,
+    which the endpoint's JSON quoting leaves as it is."""
+    import jinja2
+    import yaml
+
+    return yaml.safe_load(jinja2.Template(t).render(**wire))["engine"]["provider"][key]
 
 
 @pytest.mark.parametrize("cond, wire", [
     ("full_node | default(true, true)", {"full_node": False}),          # Jinja's boolean default: a falsy value -> true
     ("full_node | default(false) or (nodes_wanted > 1)", {"full_node": False, "nodes_wanted": 2}),
     ("full_node | default(false) and big", {"full_node": True, "big": False}),
-    ("full_node | default(lookup('x'))", {"full_node": False}),
-], ids=["default_boolean_arg", "default_then_or", "default_then_and", "default_of_a_call"])
-def test_r1_5_taken_never_drops_a_branch_jinja_renders(cond, wire):
+], ids=["default_boolean_arg", "default_then_or", "default_then_and"])
+def test_r1_5_a_branch_is_read_as_jinja_renders_it(cond, wire):
     """Review round 1: `_COND_DEFAULT`'s `(.*?)\\)$` swallowed anything after the default's literal up to the line's last
     `)`, so `x | default(true, true)` and `x | default(a) or (…)` were read as `x`, and the branch Jinja takes was
-    dropped. Only `default(<one literal>)` is read now; anything else keeps both branches (their max)."""
-    from hpc_bridge import handoff
+    dropped. The regex reader then kept both branches (their max); the render that replaced it (review 2026-12) reads
+    the branch Jinja takes for this config."""
+    from hpc_bridge import handoff, template_render
 
-    jinja2 = pytest.importorskip("jinja2")
     t = _branchy(cond)
-    rendered = jinja2.Template(t).render(**wire, lookup=lambda _k: True)          # what the endpoint renders
-    got = handoff.effective(t, "nodes_per_block", wire, 1)
-    assert got >= (4 if "nodes_per_block: 4" in rendered else 1), (got, handoff.taken(t, wire))
-    assert got == 4, handoff.taken(t, wire)             # never told apart: both branches, the most of them
+    assert (handoff.read(template_render.render(t, wire), "nodes_per_block", 1)
+            == _provider_value(t, wire, "nodes_per_block"))
+
+
+def test_r1_5_a_branch_on_a_call_the_config_cannot_make_is_refused():
+    """`default(lookup('x'))`: the endpoint renders with the config alone, where `lookup` is undefined — it would refuse
+    the config, and the render says why."""
+    from hpc_bridge import template_render
+
+    with pytest.raises(template_render.TemplateUnread, match="lookup"):
+        template_render.render(_branchy("full_node | default(lookup('x'))"), {"full_node": False})
 
 
 @pytest.mark.parametrize("cond, wire, want", [
     ("full_node | default(true)", {"full_node": False}, 1), ("full_node | default(true)", {}, 4),
     ("full_node is defined and full_node", {"full_node": True}, 4)])
 def test_r1_5_a_condition_it_can_tell_still_picks_the_branch_jinja_renders(cond, wire, want):
-    from hpc_bridge import handoff
+    from hpc_bridge import handoff, template_render
 
-    jinja2 = pytest.importorskip("jinja2")
     t = _branchy(cond)
-    assert f"nodes_per_block: {want}" in jinja2.Template(t).render(**wire)
-    assert handoff.effective(t, "nodes_per_block", wire, 1, closed=True) == want
+    assert _provider_value(t, wire, "nodes_per_block") == want
+    assert handoff.read(template_render.render(t, wire), "nodes_per_block", 1) == want
 
 
 FACILITY_TEMPLATE = """engine:
@@ -860,6 +874,10 @@ LINE_TEMPLATE = """engine:
 """
 
 
+def _in_provider(lines: str) -> str:
+    return "engine:\n  provider:\n" + "".join(f"    {line}\n" for line in lines.splitlines())
+
+
 @pytest.mark.parametrize("line, key, wire", [
     ("min_blocks: {{ min_blocks|default(1, true) }}", "min_blocks", {"min_blocks": 0}),
     ("init_blocks: {{ init_blocks | default(1, boolean=true) }}", "init_blocks", {"init_blocks": 0}),
@@ -868,20 +886,15 @@ LINE_TEMPLATE = """engine:
     ("x: 1\n{% if full_node %}nodes_per_block: 4{% else %}nodes_per_block: 1{% endif %}\n", "nodes_per_block",
      {"full_node": True}),
 ], ids=["default_boolean", "default_boolean_kw", "d_alias", "default_then_or", "inline_if"])
-def test_r2_a_value_line_is_never_read_as_less_than_jinja_renders(line, key, wire):
+def test_r2_a_value_line_is_read_as_jinja_renders_it(line, key, wire):
     """Review round 2: `readings` (a value line, `key: {{ x | default(lit, true) }}`) read the config's value, though
     Jinja's boolean default turns a falsy one (the 0 hpc-bridge itself sends for init_blocks / min_blocks) into the
-    default. A value line is read only as `x` or `x | default(<one literal>)` (then `| int` / `| tojson`); anything
-    else — and the key on a line of statements — is unreadable (`_UNSET`: the terms refuse it as unbounded)."""
-    import yaml
+    default. The regex reader then called anything but `x | default(<one literal>)` unreadable; the render that replaced
+    it (review 2026-12) reads what Jinja renders."""
+    from hpc_bridge import handoff, template_render
 
-    from hpc_bridge import handoff
-
-    jinja2 = pytest.importorskip("jinja2")
-    rendered = yaml.safe_load(jinja2.Template(line).render(**wire))[key]
-    got = handoff.effective(line, key, wire, 1)
-    assert got is handoff._UNSET or (isinstance(got, int) and got >= rendered), (
-        f"{line!r} with {wire}: Jinja renders {key}={rendered}, the terms read {got!r}")
+    t = _in_provider(line)
+    assert handoff.read(template_render.render(t, wire), key, 1) == _provider_value(t, wire, key)
 
 
 @pytest.mark.parametrize("line, wire, want", [
@@ -889,16 +902,16 @@ def test_r2_a_value_line_is_never_read_as_less_than_jinja_renders(line, key, wir
     ("init_blocks: {{ init_blocks | default(0) | int }}", {"init_blocks": 2}, 2),
     ("max_blocks: {{ max_blocks }}", {"max_blocks": 3}, 3)])
 def test_r2_the_value_lines_it_reads_exactly_still_read(line, wire, want):
-    from hpc_bridge import handoff
+    from hpc_bridge import handoff, template_render
 
     key = line.split(":", 1)[0]
-    assert handoff.effective(line, key, wire, None, pick="one") == want
+    assert handoff.read(template_render.render(_in_provider(line), wire), key, None) == want
 
 
 async def test_r2_export_handoff_refuses_d6_on_a_template_whose_min_blocks_cannot_be_read_as_0(tmp_path, monkeypatch):
     """Through export_handoff on a facility MEP: hpc-bridge sends min_blocks 0, and the template's boolean default
-    renders it 1 — a pool parsl keeps at one block and replaces when cancelled, which D6 refuses on a MEP. A min_blocks
-    that cannot be read as 0 is refused as D6, never asked for."""
+    renders it 1 — a pool parsl keeps at one block and replaces when cancelled. The template fixes no idle exit for its
+    user endpoints, so D6 refuses it on a MEP, never asks."""
     from tests.test_handoff_phase2b import POLARIS_SCHEMA, _export, _mep_app
 
     jinja2 = pytest.importorskip("jinja2")
