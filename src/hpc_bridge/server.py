@@ -567,6 +567,7 @@ async def _ensure_up_once(
     its template renders max_workers_per_node (else its own count stands)."""
     asked = await _checked_args(app, shape, partition, account, cores, memory_gb, gpus, nodes, whole_node,
                                 confirm_spend=confirm_spend, workers=workers)
+    reserved = app.block_reserved.pop(shape, None)   # the envelope's reservation this confirmation made, if any
     if isinstance(asked, EndpointStatus):
         return asked
     if shape == DEFAULT_SHAPE and not getattr(app.shapes.get(shape), "spend_confirmed", False):
@@ -579,6 +580,10 @@ async def _ensure_up_once(
         applied = _apply_terms(app, shape, rt, asked, confirm_spend=confirm_spend)
         if isinstance(applied, EndpointStatus):
             return applied
+        if reserved is not None:
+            # it stands for the block these terms now name (a switch just started a fresh one), never a later block:
+            # a reap, a rejection or a switch starts another Block (jobs._link_block; review round 3, R3-B1)
+            rt.block.reservation = reserved
         try:
             # force_canary: a status probe must re-verify the worker (and kick a cold block),
             # never trust the TTL — that's exactly the cold-start gap callers are asking about. Not run_batch's: a
@@ -3505,7 +3510,8 @@ async def submit_job(
     the user says are not theirs to count (with confirm_spend=True) — never one of hpc-bridge's own blocks (this
     session's, a pilot taken for it while its job is not known, another session's), which is always counted
     (refused); inside an open envelope while the session's block's job is not known, never a job the envelope's last
-    reading did not list (refused: read it with status first). Follow a job with
+    reading did not list (refused: read it with status first; one the reading does not list is not counted — call
+    again without it). Follow a job with
     status("job-…"), the envelope
     with status("env-…"); end them with cancel(id, "abort"). `env` (as ensure_endpoint_up's; omitted: the session's
     env): the env the job's script activates before its command (frozen in it)."""

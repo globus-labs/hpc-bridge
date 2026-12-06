@@ -49,6 +49,11 @@ class Block:
     # that block answers again, its clock resumes from here, so the gap is billed (cost._bank_warm_interval records it;
     # warmth._provision resumes it).
     clock_stopped_at: float | None = None
+    # The envelope's reservation made for THIS block (jobs.block_admission, bound by server._ensure_up_once once the
+    # confirmation's terms are applied): the only one its job is linked to (jobs._link_block). A reap, a rejection or a
+    # switch starts a fresh Block, so a reservation never stands for a later block (review round 3 of the 2026-12-06
+    # sweep fix: a closed envelope's was moved onto one).
+    reservation: str | None = None
 
 
 @dataclass
@@ -643,6 +648,9 @@ class AppCtx:
     # the user could exclude (sweep 2026-12-06, P1). Never dated (job_seen_since dates a block from its first proof) and
     # never dropped: read for the bound endpoint only (jobs.session_blocks), so another endpoint's never matches.
     session_pilots: set[tuple[str | None, str]] = field(default_factory=set)
+    # Per shape: the reservation jobs.block_admission just made for the block this ensure_endpoint_up confirms, until
+    # server._ensure_up_once binds it to that block (`Block.reservation`) in the same call.
+    block_reserved: dict[str, str] = field(default_factory=dict)
     # Per endpoint id: the tasks of ours its compute user endpoints may still hold (SentCheck), taken from each compute
     # runner as it is retired (a stop, a switch, a rebuild, a re-bind: warmth._retire_runner), from a command whose
     # result the client lost, and from disk after a restart (warmth._our_checks), so a later stop still sees them. A

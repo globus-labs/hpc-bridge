@@ -387,29 +387,28 @@ def record_reading(led: Ledger, j: dict[str, Any], r: meter.Reading, now: float)
 
 
 def _link_block(app: AppCtx, led: Ledger, jobs: list[dict[str, Any]]) -> None:
-    """A confirmed block's reservation stands for ONE block: the block's own scheduler job, once known, is linked to it
-    (it is the reservation, not an unledgered job); every other parsl pilot still counts (review B1). Known means a
-    worker answered on it (`block.job`) — or, while it starts, the pilot a probe TOLD by its user endpoint
-    (`pilots.exact`: one started for this block request, so on the reservation's terms). A pilot the probe only guessed
-    (the endpoint's newest live one, where it cannot tell them apart) is never linked: it may be a bigger block of an
-    earlier request, whose charges a reservation of this block's worst case would hide (review round 2, B1); it stays
-    a row the meter counts. A worker's job links the reservation again, away from a pilot the probe named. So a block
-    confirmed inside the envelope is counted once once a probe names its pilot by its user endpoint, or a worker
-    answers on it; before that it may be counted twice (the reservation, and its pilot as a row): an overstatement
-    (review round 1, S3)."""
+    """A confirmed block's reservation stands for ONE block, the one it was made for (`Block.reservation`, bound by
+    the confirmation that made it): that block's own scheduler job, once known, is linked to it (it is the reservation,
+    not an unledgered job); every other parsl pilot still counts (review B1). Known means a worker answered on it
+    (`block.job`) — or, while it starts, the pilot a probe TOLD by its user endpoint (`pilots.exact`: one started for
+    this block request, so on the reservation's terms). A pilot the probe only guessed (the endpoint's newest live one,
+    where it cannot tell them apart) is never linked: it may be a bigger block of an earlier request, whose charges a
+    reservation of this block's worst case would hide (review round 2, B1). A link is never moved, and a reservation
+    never stands for a later block — a reap, a rejection or a switch starts a fresh Block (review round 3: a closed
+    envelope's reservation was moved onto a later block, which then counted nowhere). So a block confirmed inside the
+    envelope is counted once once a probe names its pilot by its user endpoint, or a worker answers on it; before that
+    — or when a worker answers on another job of its request than the probe named — it may be counted twice (the
+    reservation, and its job as a row): an overstatement, never an understatement (review round 1, S3)."""
     rt = app.shapes.get("compute")
-    if rt is None:
+    if rt is None or rt.block.reservation is None:
         return
     named = rt.pilots.subject if rt.spend_confirmed and rt.pilots is not None and rt.pilots.exact else None
     bj = str(rt.block.job or named or "")
     if not bj or not NATIVE_ID.fullmatch(bj) or any(_base(j.get("native_id")) == _base(bj) for j in jobs
                                                if j.get("native_id")):
         return
-    pools = [j for j in jobs if j.get("source") == "pool_block" and j.get("state") in JOB_LIVE
-             and j.get("approved_by") == app.session_token]
-    # the newest reservation stands for the block confirmed last: an unlinked one takes its job; one linked to another
-    # pilot takes it only from a worker's answer (`block.job`), never from a probe
-    take = pools[-1] if pools and (not pools[-1].get("native_id") or rt.block.job) else None
+    take = next((j for j in jobs if j["id"] == rt.block.reservation and j.get("source") == "pool_block"
+                 and j.get("state") in JOB_LIVE and not j.get("native_id")), None)
     if take is not None:
         led.update_job(take["id"], native_id=bj)
         take["native_id"] = bj
@@ -805,7 +804,9 @@ def exclusion_refusal(app: AppCtx, e: dict[str, Any], ids: list[str] | None) -> 
     while the session's block's job is not known (`_block_job_unknown`), a job that reading did not list: no reading has
     said what it is, so it may be that block's pilot, listed since. Taken, it would be listed as excluded while the
     meter still counts it (review round 2: the guess of round 1, S1, is applied before the read). Once a reading lists
-    it as a job hpc-bridge did not start, the same yes takes it."""
+    it as a job hpc-bridge did not start, the same yes takes it; one no reading lists (another account's, an ended
+    one, a typo) is not counted here, so the words name the way out without it (review round 3, R3-S1: the refusal
+    had held for as long as the block's job was unknown)."""
     if not ids:
         return None
     rows = json.loads(e.get("unledgered") or "[]")
@@ -817,11 +818,12 @@ def exclusion_refusal(app: AppCtx, e: dict[str, Any], ids: list[str] | None) -> 
     unread = [x for x in ids if _base(x) not in listed]
     if not unread:
         return None
-    which = f"job {unread[0]} is" if len(unread) == 1 else f"jobs {', '.join(unread)} are"
-    return (f"{which} not in envelope {e['id']}'s last reading, and this session's compute block's job is not known "
-            "yet: a job no reading has listed may be that block, which is counted and never excluded — call "
-            f"status('{e['id']}') to read the scheduler, then send exclude_jobs again with the user's yes if it names "
-            "the job as not started by hpc-bridge")
+    them = f"job {unread[0]}" if len(unread) == 1 else f"jobs {', '.join(unread)}"
+    return (f"{them} {'is' if len(unread) == 1 else 'are'} not in envelope {e['id']}'s last reading, and this "
+            "session's compute block's job is not known yet: a job no reading has listed may be that block, which is "
+            f"counted and never excluded. Call status('{e['id']}') to read the scheduler: if it names {them} as not "
+            f"started by hpc-bridge, send exclude_jobs again with the user's yes; if it does not list {them}, this "
+            "envelope does not count it — call again without it")
 
 
 # ---- the job's spec and terms ----------------------------------------------------------------------------------------
@@ -2819,8 +2821,9 @@ async def block_admission(app: AppCtx, shape: str, *, partition: str | None, acc
         return EndpointStatus(status="refused", reason="envelope_unit", block_state="cold",
                               endpoint_id=app.state.endpoint_id,
                               notice=f"Refused: this block: {why}. Nothing was started.{close_words(e)}")
+    rid = _new_id("job")
     try:
-        _ledger(app).reserve_job(e["id"], _new_id("job"), session=app.session_token, worst_case=worst,
+        _ledger(app).reserve_job(e["id"], rid, session=app.session_token, worst_case=worst,
                                  nodes=size.nodes, account=uec.get("account"), partition=uec.get("partition"),
                                  source="pool_block", walltime_s=wall, rate=rate, min_charge_h=min_h,
                                  deadline=float(e["deadline"]))
@@ -2832,6 +2835,7 @@ async def block_admission(app: AppCtx, shape: str, *, partition: str | None, acc
                                       f"{fig_down(info.remaining)} of {fig(info.cap)} is left ({exc}). Ask the user "
                                       "to raise the envelope's cap or to wait for its jobs to end. Nothing was "
                                       "started."))
+    app.block_reserved[shape] = rid   # bound to the block this confirmation stands for (server._ensure_up_once)
     return None
 
 

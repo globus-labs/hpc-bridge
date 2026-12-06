@@ -30,16 +30,19 @@ installed plugin only when that version changes); git tags mark releases.
       as open_campaign does;
     - a block confirmed inside an open envelope is linked to its reservation once a probe names its pilot by its
       user endpoint (one started for this block request), or a worker answers on it: then it is counted once. Before
-      that it may be counted twice (its reservation, and its pilot as a row): an overstatement. A pilot the probe only
-      guessed (the endpoint's newest live one, where it cannot tell them apart) is never linked — linked, a bigger
-      block of an earlier request hid behind a reservation of this block's worst case (8 spent and 8 more under a
-      4); a worker's job links the reservation again. A session block beside that reservation is "counted in this
-      envelope", never "confirmed before this envelope opened";
+      that — or when a worker answers on another job of the request than the probe named — it may be counted twice
+      (its reservation, and its job as a row): an overstatement. A pilot the probe only guessed (the endpoint's newest
+      live one, where it cannot tell them apart) is never linked — linked, a bigger block of an earlier request hid
+      behind a reservation of this block's worst case (8 spent and 8 more under a 4). A reservation stands only for
+      the block it was made for (`Block.reservation`), and a link is never moved: neither a closed envelope's
+      reservation nor an earlier block's is taken by a later block. A session block beside that reservation is
+      "counted in this envelope", never "confirmed before this envelope opened";
     - an exclusion stored before a job was known to be hpc-bridge's never stops counting it: the meter marks every
       row before the exclusions apply. Inside an open envelope, while the session's block's job is not known, an
       `exclude_jobs` naming a job the envelope's last reading did not list is refused (it may be that block's pilot,
-      listed since): it had been taken and listed in `excluded` while the meter still counted it. Read the envelope
-      with `status` and send it again.
+      listed since): it had been taken and listed in `excluded` while the meter still counted it. The refusal names
+      the way out: read the envelope with `status`; send it again if the reading names the job as not started by
+      hpc-bridge, and call again without it if the reading does not list it (this envelope does not count it).
   - A `connect_facility` with no `ssh_host` reads `facilities.json` for the host `HPC_BRIDGE_SSH_HOST` pins, as the
     rest of connect does; it had looked the record up by the facility id, missed it and probed again.
   - A probe through an endpoint an earlier hpc-bridge started no longer proposes that endpoint's own (unkeyed) venv
