@@ -24,8 +24,9 @@ installed plugin only when that version changes); git tags mark releases.
   - `session_spend` counts the session's own compute blocks (`run_shell`, `run_batch`) only, and its description now
     says so. A `submit_job` job, a campaign or a swarm bills on its own envelope or job, which `status(id)` reports
     (`envelope.spent`, the swarm's `billed_node_hours`); beside one, `session_spend` can read 0 while it bills.
-  - Known limitation: a laptop sleep pauses the REPL spend clock (monotonic); a sleep-inclusive clock is the planned
-    fix.
+  - Known limitation: a laptop sleep pauses the REPL spend clock (monotonic), so hours a machine sleeps while a task
+    holds the block are not in `session_spend`. hpc-bridge assumes it runs on a host that does not sleep (a server or
+    workstation) for production work; no sleep-inclusive clock is planned.
 - **`HPC_BRIDGE_ENVELOPE_MAX` fails closed** (spend follow-ups; vault `Reference/Configuration.md`, `Modules/jobs.md`).
   A value set in a form it cannot read (another unit such as `100 SU` or `100 core-hours`, not a number, `0`, a
   negative or non-finite figure) meant no ceiling at all, and nothing warned, so a user who set one believed they had
