@@ -1,0 +1,119 @@
+"""Phrases several notices share: the idle-release window and its skipped end, clock times, a block's partition and
+account, the user's own scheduler commands, what a facility endpoint did not do to a block it let go of, and the bare
+`hpc-bridge error: …` for a failure no notice explains."""
+from __future__ import annotations
+
+import math
+import time
+
+from ..context import AppCtx, DroppedConfigError, LeftBlock, _has_login_shape, _idle_release_s
+from ..login import LOGIN_EXPIRED, LoginExpiredError, login_expired
+
+
+def _idle_window_text(app: AppCtx) -> str:
+    """The idle-release window as the agent should relay it: a number only when it is KNOWN. A facility endpoint's
+    window is the facility's (its template), and hpc-bridge's own 600 s default is not it (review 2026-09-05 #6a)."""
+    idle = _idle_release_s(app)
+    if idle is not None:
+        return f"~{idle}s"
+    return "the facility's own idle window (its template sets none hpc-bridge can read)"
+
+def _uep_exit_s(app: AppCtx) -> int | None:
+    """When an idle compute user endpoint of the bound facility usually exits after its last result, in seconds — the
+    template's fixed idle exit (`handoff.uep_exit_of`): a facility endpoint's published one (Polaris: 10 × 30 s), or,
+    on an endpoint hpc-bridge stood up whose template gives each block request its own user endpoint (`fresh_ueps`),
+    hpc-bridge's own (Profile.uep_idle_heartbeats × the engine's 30 s). None: nothing fixes it (an earlier plugin's
+    endpoint, a template that sets none)."""
+    from .. import handoff
+
+    fac = app.facility
+    if not _has_login_shape(app):
+        got = handoff.uep_exit_of(getattr(fac, "template_text", None), {})
+        return got[2] if got else None
+    hb = int(getattr(app.profile, "uep_idle_heartbeats", 0) or 0)
+    if getattr(fac, "fresh_ueps", False) is True and hb > 0:
+        return math.ceil((hb + 2) * handoff.HEARTBEAT_S)
+    return None
+
+
+def _skipped_end(app: AppCtx, *, their: bool = False, end: str | None = None) -> str:
+    """The clause that follows a text naming a min_blocks-0 block's idle release as its end: S6 saw it skipped after an
+    external cancel, the block then held to its user endpoint's exit — at the latest to its walltime
+    (`handoff.skipped_end`)."""
+    from .. import handoff
+
+    return handoff.skipped_end(_uep_exit_s(app), their=their, end=end)
+
+
+def _wall_clock(wall: float) -> str:
+    """A wall-clock instant (time.time()) as the user's own clock time, `21:35`, with the date when it is not today
+    (`Oct 10 21:24`)."""
+    at = time.localtime(wall)
+    return time.strftime("%H:%M" if at[:3] == time.localtime()[:3] else "%b %d %H:%M", at)
+
+
+def _ago(at: float) -> str:
+    return f"{max(0, int(time.monotonic() - at))}s ago"
+
+
+# The user's own commands for a facility's block, by scheduler: end it, check it, list the account's jobs (#178).
+_SCHEDULER_CMDS = {
+    "slurm": ("scancel {job}", "squeue -j {job}", "squeue -u {user}"),
+    "pbs": ("qdel {job}", "qstat {job}", "qstat -u {user}"),
+    "lsf": ("bkill {job}", "bjobs {job}", "bjobs -u {user}"),
+}
+# What a Globus Compute block's scheduler job is called (parsl status_handling `parsl.<executor label>.block-<n>`, plus
+# the provider's timestamp): `parsl.GlobusComputeEngine-HighThroughputExecutor.block-0.1760…`, which squeue's default
+# NAME column cuts to `parsl.Gl`. It does NOT single out ours: every Globus Compute block of a SHARED mapped account
+# (globus-labs maps to glabs-gc) has it, and a facility's own --job-name can override it. Only for a block whose job id
+# is unknown — a named job id is always preferred.
+_PARSL_NAME_NOTE = ("Globus Compute blocks are named `parsl.GlobusComputeEngine-…` (squeue shows `parsl.Gl`) unless "
+                    "the facility renames them, and others on a shared account may show the same prefix: check the "
+                    "start time and partition before cancelling")
+
+def _scheduler_cmds(scheduler: str | None) -> tuple[str, str, str]:
+    return _SCHEDULER_CMDS.get(str(scheduler or "slurm").lower(), _SCHEDULER_CMDS["slurm"])
+
+def _clock_time(t: float, now: float, *, rel: bool = True) -> str:
+    """A time.monotonic() instant (`now` the monotonic clock's present) as the user's own clock time, for a notice the
+    agent relays: `21:35 (in ~11 min)` (`_wall_clock`). `rel`: with how far off it is."""
+    hhmm = _wall_clock(time.time() + (t - now))
+    if not rel:
+        return hhmm
+    mins = round(abs(t - now) / 60)
+    off = "about now" if mins == 0 else (f"in ~{mins} min" if t > now else f"~{mins} min ago")
+    return f"{hhmm} ({off})"
+
+
+def _partition_account(partition: str | None, account: str | None, word: str = "partition") -> str:
+    """A block's partition (and account), for a notice — in the facility's word for it (`terms.queue_word`)."""
+    where = f"{word} {partition!r}" if partition else f"the default {word}"
+    return where + (f", account {account!r}" if account else "")
+
+
+def _left_block_clause(left: LeftBlock, scheduler: str | None, *, subject: str = "its block") -> str:
+    """What a facility endpoint did not do to a block it let go of (a reconnect, a switch): "its block, scheduler job
+    N, was not cancelled — no cancel channel on a facility endpoint: it bills until that facility's idle-release
+    (`scancel N` on that facility ends it)", the cancel per scheduler. A check still queued is said as one."""
+    if left.kind == "check":
+        return ("a check of ours was still queued there and was not cancelled — no cancel channel on a facility "
+                "endpoint: a block the facility starts for it bills until that facility's idle-release")
+    which = f"{subject}, scheduler job {left.job}," if left.job else subject
+    end = f" (`{_scheduler_cmds(scheduler)[0].format(job=left.job)}` on that facility ends it)" if left.job else ""
+    return (f"{which} was not cancelled — no cancel channel on a facility endpoint: it bills until that facility's "
+            f"idle-release{end}")
+
+
+def _hpc_bridge_error(exc: BaseException) -> str:
+    """'hpc-bridge error: <type>: <text>' for a failure no notice explains — but a stored Globus login Globus refuses to
+    renew (`login_expired`) gets its remedy instead of the raw token-endpoint tuple."""
+    if isinstance(exc, DroppedConfigError):  # its text is the whole answer: the dropped config, and what to do instead
+        return str(exc)
+    if login_expired(exc):
+        # the gate before a bootstrap raised it: no SSH was made and nothing was copied or started
+        gated = " Nothing was started, and no login was copied to the login node." \
+            if isinstance(exc, LoginExpiredError) else ""
+        return (f"hpc-bridge error: {type(exc).__name__}: {LOGIN_EXPIRED} — Globus refused to refresh it.{gated} "
+                "Nothing is wrong with the facility or its config: the user must log in to Globus again — call "
+                "authenticate(force=True) and give the user its link — then retry.")
+    return f"hpc-bridge error: {type(exc).__name__}: {exc}"[:500]

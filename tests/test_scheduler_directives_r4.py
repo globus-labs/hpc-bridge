@@ -12,9 +12,10 @@ from pathlib import Path
 
 import pytest
 
-from hpc_bridge import binding, connect, notices, scheduler_ops
+from hpc_bridge import binding, connect, scheduler_ops
 from hpc_bridge.context import AppCtx, SeenPilots, SshLeft
 from hpc_bridge.models import FacilityDetails, ShellOutcome
+from hpc_bridge.notices.connect import _pilots_left_words, _ssh_left_note
 from hpc_bridge.profile import Profile
 from tests.fakes import fake_entry, fake_mep_entry
 from tests.test_scheduler_directives import (
@@ -48,18 +49,18 @@ def test_recorded_pilots_keep_the_schedulers_own_state_word():
 
 def test_a_slurm_reconnect_note_names_its_pilots_in_slurm_words():
     # review r4 #1 (seen_words.py): "pilots 57 (PBS state P: see qstat, …)" on a Slurm site
-    words = " ".join(notices._pilots_left_words(_slurm_seen()))
+    words = " ".join(_pilots_left_words(_slurm_seen()))
     assert "57 (PENDING, reason 'Priority')" in words and "58 (CONFIGURING)" in words and "59 (SUSPENDED)" in words
     assert "PBS state" not in words and "qstat" not in words
     app = AppCtx(facility=_uep_app().facility, profile=Profile())
-    note = notices._ssh_left_note(app, EID, same=True, queued=0, left=SshLeft(up=False, pilots=_slurm_seen()))
+    note = _ssh_left_note(app, EID, same=True, queued=0, left=SshLeft(up=False, pilots=_slurm_seen()))
     assert note.startswith("This connect cancels nothing on this endpoint") and "57 (PENDING, reason 'Priority')" in note
     assert "PBS state" not in note and "qstat" not in note
 
 
 def test_a_pbs_reconnect_note_still_names_the_pbs_letter():
     seen = SeenPilots(jobs=scheduler_ops._live_pilots([["Q", "7.pbs", "-", ""], ["W", "8.pbs", "-", ""]]), at=0.0)
-    words = " ".join(notices._pilots_left_words(seen))
+    words = " ".join(_pilots_left_words(seen))
     assert "7.pbs (PBS state Q: queued)" in words and "8.pbs (PBS state W: waiting for its start time)" in words
 
 

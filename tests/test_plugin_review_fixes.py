@@ -28,7 +28,9 @@ from hpc_bridge.facility.remote import (
 )
 from hpc_bridge.lifecycle import EndpointState
 from hpc_bridge.models import ShellOutcome
-from hpc_bridge.notices import _billed_bounds_note, _explain_provision_error, _needs_confirmation_notice
+from hpc_bridge.notices.block import _billed_bounds_note
+from hpc_bridge.notices.connect import _explain_provision_error
+from hpc_bridge.notices.spend import _needs_confirmation_notice
 from hpc_bridge.profile import Profile
 from hpc_bridge.server import AppCtx, ShapeRuntime, _idle_release_s
 from hpc_bridge.state import EndpointRecord, LoginNodeStore

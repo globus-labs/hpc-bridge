@@ -560,12 +560,12 @@ def test_r2_4_the_login_shapes_ceiling_does_not_kill_its_command(tmp_path, monke
 
 
 def test_r2_4_the_running_notice_says_what_each_shape_does_at_its_ceiling():
-    from hpc_bridge import notices
+    from hpc_bridge.notices.outcomes import _running_outcome
 
     app = AppCtx(facility=FakeFacility(), profile=Profile())
-    login = notices._running_outcome(app, "t1", 280.0, kills=False).notice or ""
+    login = _running_outcome(app, "t1", 280.0, kills=False).notice or ""
     assert "block walltime" not in login and "not killed" in login, login
-    billed = notices._running_outcome(app, "t2", 3580.0).notice or ""
+    billed = _running_outcome(app, "t2", 3580.0).notice or ""
     assert "killed" in billed and "block walltime" in billed, billed
 
 

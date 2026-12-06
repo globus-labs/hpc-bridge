@@ -20,13 +20,15 @@ from __future__ import annotations
 
 import pytest
 
-from hpc_bridge import binding, config, connect, notices, server, warmth
+from hpc_bridge import binding, config, connect, server, warmth
 from hpc_bridge.context import AppCtx, DroppedConfigError
 from hpc_bridge.facility import endpoint_venv as ev
-from hpc_bridge.facility.base import ConfigStepFailed, step_error
+from hpc_bridge.facility.base import ConfigStepFailed, _failure_of_the_config, step_error
 from hpc_bridge.facility.remote import RemoteEndpointCLI, RemoteTokenStoreExists, SshTarget
 from hpc_bridge.login import LoginExpiredError
 from hpc_bridge.models import FacilityDetails
+from hpc_bridge.notices.connect import _explain_provision_error
+from hpc_bridge.notices.outcomes import _error_outcome
 from hpc_bridge.profile import Profile
 from tests.fakes import FakeCatalog, FakeFacility, fake_entry
 
@@ -476,8 +478,8 @@ for _text, _drops in ((_BANNER_LMOD, True), (_SDK_MISMATCH, True), (_NO_PARSL, T
 def test_every_explanation_says_what_it_says_and_only_the_configs_own_failure_drops_it(exc, opens, drops):
     from types import SimpleNamespace
     fac = SimpleNamespace(cli=SimpleNamespace(target=SshTarget(host="login", user="u")))
-    assert notices._explain_provision_error(exc, fac).startswith(opens)
-    assert notices._failure_of_the_config(exc) is drops
+    assert _explain_provision_error(exc, fac).startswith(opens)
+    assert _failure_of_the_config(exc) is drops
 
 
 _CONNECTED = [x for x in EXPLAINED if not isinstance(x[0], LoginExpiredError)]   # the gate answers that one first
@@ -574,7 +576,7 @@ async def test_ensure_endpoint_up_and_run_shell_refuse_to_bring_a_dropped_config
             "details resolves the facility afresh") in st.notice and "or give details= again" in st.notice
     with pytest.raises(DroppedConfigError) as got:
         await server._run_shell(app, "module avail", shape="login")
-    assert server._error_outcome(got.value).notice == str(got.value) and str(got.value).startswith(expect)
+    assert _error_outcome(got.value).notice == str(got.value) and str(got.value).startswith(expect)
     assert bound.provisioned is False and w.brought_up == [BAD]         # nothing of it ran again
     # the next connect binds a new facility object: the refusal is behind it
     monkeypatch.setattr(warmth, "_provision", w._provision)
@@ -780,16 +782,16 @@ _UV_TIMEOUT = ("error: Failed to download `globus-compute-endpoint==4.15.0`\n  C
 def test_a_steps_cause_is_read_from_its_last_few_lines(output, said, drops):
     exc = step_error(1, f"remote start failed (rc=1): {output}; `list` failed too: rc=1", output=output)
     assert isinstance(exc, ConfigStepFailed) and exc.said == said
-    assert notices._failure_of_the_config(exc) is drops
+    assert _failure_of_the_config(exc) is drops
 
 
 def test_a_banner_far_above_the_error_never_keeps_it_and_the_list_note_never_decides():
     # the tail is the last few lines: a banner well above an Lmod error stays out of it
     text = "*** idle sessions timed out after 30 minutes ***\n" + _LMOD_NEW + "\nmore\nlines\nhere"
-    assert notices._failure_of_the_config(step_error(1, f"remote configure failed: {text}", output=text))
+    assert _failure_of_the_config(step_error(1, f"remote configure failed: {text}", output=text))
     # F7: a start that printed nothing is judged by nothing — never by the `list` note the message adds after it
     quiet = step_error(73, "remote start failed (rc=73): no output; `list` failed too: Read timed out", output="")
-    assert isinstance(quiet, ConfigStepFailed) and quiet.said == "" and notices._failure_of_the_config(quiet)
+    assert isinstance(quiet, ConfigStepFailed) and quiet.said == "" and _failure_of_the_config(quiet)
 
 
 @pytest.mark.parametrize("waiting_on", ["details", "poll"])
@@ -853,7 +855,7 @@ async def test_a_bring_up_that_reused_an_endpoint_never_marks_the_config_started
 def test_a_refused_connection_names_a_firewall_or_ban_and_asks_to_wait_not_retry(raw, banned):
     # f2b_banned, sweep 2026-10-22: fail2ban's REJECT answers "Connection refused", and every agent (pi, codex,
     # hermes21) read it as a wrong host name — a banned address that keeps retrying only extends its ban
-    notice = notices._explain_provision_error(RuntimeError(raw), host="login")
+    notice = _explain_provision_error(RuntimeError(raw), host="login")
     assert notice.startswith("CANNOT REACH login:") and notice.endswith("Nothing was started or billed.")
     assert "call connect_facility again" in notice                       # the host name / VPN remedy stays first
     said = ("a refused connection can also be a firewall or an intrusion-prevention ban (e.g. fail2ban, after repeated "

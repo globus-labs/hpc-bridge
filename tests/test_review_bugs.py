@@ -10,14 +10,14 @@ from pathlib import Path
 import pytest
 
 from hpc_bridge import binding, connect, scheduler_ops, warmth
+from hpc_bridge.notices.connect import _explain_provision_error
 from hpc_bridge.profile import Profile
-from hpc_bridge.runner import CanaryResult
+from hpc_bridge.runner import CanaryResult, _transient_dispatch_failure
 from hpc_bridge.server import (
     AppCtx,
     ShapeRuntime,
     _confirm_worker,
     _connect_facility,
-    _explain_provision_error,
     _forget_identity_verdicts,
     _parse_hhmmss,
     _poll_task,
@@ -26,7 +26,6 @@ from hpc_bridge.server import (
     _shape_runtime,
     _stop_endpoint,
     _task_ceiling_s,
-    _transient_dispatch_failure,
 )
 from tests.fakes import FakeFacility, fake_entry, fake_mep_entry
 from tests.test_server import _FakeRunner, _Res
@@ -88,6 +87,77 @@ def test_remote_filesystem_denial_is_not_an_ssh_refusal():
     auth = RuntimeError("seed storage.db (mkdir) failed: alice@h: Permission denied (publickey,gssapi-with-mic).")
     assert _explain_provision_error(auth, host="h", user="alice").startswith("NO SSH ACCESS to h")
     assert _explain_provision_error(RuntimeError("x: Permission denied, please try again."), host="h", user="a").startswith("NO SSH ACCESS")
+
+
+def test_a_banners_words_do_not_decide_the_class():
+    # code review 2026-12, slice 4 C4: a site's pre-auth banner prints ahead of everything, so words in it ("repeated
+    # authentication failed attempts…") must not turn a refusal of the remote filesystem, after a login that worked,
+    # into NO SSH ACCESS — the class is ssh's verdict line's
+    banner = "*** Authorized use only. Repeated authentication failed attempts are reported. ***\n"
+    fs = RuntimeError("seed storage.db (mkdir) failed: u@login.example: " + banner
+                      + "mkdir: cannot create directory '/home/u/.globus_compute': Permission denied")
+    said = _explain_provision_error(fs, host="login.example", user="u")
+    assert said.startswith("REMOTE FILESYSTEM refused a write on login.example: mkdir: cannot create directory"), said
+    # the same banner ahead of sshd's own denial is still that denial
+    auth = RuntimeError("seed storage.db (mkdir) failed: " + banner + "u@login.example: Permission denied (publickey).")
+    assert _explain_provision_error(auth, host="login.example", user="u").startswith("NO SSH ACCESS to login.example")
+    # ssh's verdict need not be its last line: "Disconnected from …" or "Connection closed by …" may follow it
+    many = RuntimeError("seed storage.db (mkdir) failed: Received disconnect from 10.0.0.1 port 22:2: Too many "
+                        "authentication failures\nDisconnected from 10.0.0.1 port 22")
+    assert _explain_provision_error(many, host="h", user="u").startswith("NO SSH ACCESS to h")
+    failed = RuntimeError("seed storage.db (mkdir) failed: Authentication failed.\nConnection closed by 10.0.0.1 port 22")
+    assert _explain_provision_error(failed, host="h", user="u").startswith("NO SSH ACCESS to h")
+
+
+_STEP = "seed storage.db (mkdir) failed: "
+_BANNER = "*** Authorized use only. Repeated authentication failed attempts are reported. ***\n"
+_MKDIR = "mkdir: cannot create directory '/home/u/.globus_compute': "
+
+
+@pytest.mark.parametrize("tail, opens, quotes", [
+    # a login that worked, then the remote's own error: never NO SSH ACCESS, and never the banner quoted as ssh's verdict
+    (_MKDIR + "Disk quota exceeded", "hpc-bridge error: RuntimeError:", "Disk quota exceeded"),
+    (_MKDIR + "Read-only file system", "hpc-bridge error: RuntimeError:", "Read-only file system"),
+    ("bash: line 1: globus-compute-endpoint: command not found", "hpc-bridge error: RuntimeError:", "command not found"),
+    ("Connection closed by 10.0.0.1 port 22", "hpc-bridge error: RuntimeError:", "Connection closed by"),
+    ("ssh: connect to host h port 22: Connection timed out", "CANNOT REACH h: ssh: connect to host h port 22", ""),
+    ("kex_exchange_identification: read: Connection reset by peer", "CANNOT REACH h: kex_exchange_identification", ""),
+])
+def test_a_banner_ahead_of_a_real_error_is_not_ssh_s_refusal(tail, opens, quotes):
+    # the banner's words matched the verdict filter, so the banner became the "verdict" line and every error after it
+    # read NO SSH ACCESS, quoting the banner (code review 2026-12, slice 4 C4, second round)
+    said = _explain_provision_error(RuntimeError(_STEP + _BANNER + tail), host="h", user="u")
+    assert said.startswith(opens) and quotes in said, said
+    assert "NO SSH ACCESS" not in said
+
+
+@pytest.mark.parametrize("tail, verdict", [
+    ("u@h: Permission denied (publickey).", "u@h: Permission denied (publickey)."),
+    ("u@h: Permission denied (publickey,password,keyboard-interactive).", "(publickey,password,keyboard-interactive)"),
+    ("u@h: Permission denied (keyboard-interactive).", "(keyboard-interactive)"),
+    ("u@h: Permission denied (gssapi-with-mic,publickey).", "(gssapi-with-mic,publickey)"),
+    ("Permission denied, please try again.\nPermission denied, please try again.\nu@h: Permission denied (password).",
+     "u@h: Permission denied (password)."),
+    ('Authenticated using "publickey" with partial success.\nu@h: Permission denied (keyboard-interactive).',
+     "u@h: Permission denied (keyboard-interactive)."),
+    ("Duo two-factor login for u\nLogin request denied.\nu@h: Permission denied (keyboard-interactive).",
+     "u@h: Permission denied (keyboard-interactive)."),
+    ("Received disconnect from 10.0.0.1 port 22:2: Too many authentication failures\nDisconnected from 10.0.0.1 port 22",
+     "Too many authentication failures"),
+    ("Authentication failed.\nConnection closed by 10.0.0.1 port 22", "(Authentication failed.)"),
+    ("u@bastion: Permission denied (publickey).\r\nConnection closed by UNKNOWN port 65535",
+     "u@bastion: Permission denied (publickey)."),
+    ("u@h: Permission denied (publickey,keyboard-interactive).\r\n", "u@h: Permission denied (publickey,keyboard"),
+    (_BANNER + "u@h: Permission denied (publickey).", "(u@h: Permission denied (publickey).)"),
+    # a line after the denial that names a host key or a failed request is not a verdict of its own
+    ("u@h: Permission denied (publickey).\nmux_client_request_session: session request failed: Session open refused",
+     "(u@h: Permission denied (publickey).)"),
+    ("u@h: Permission denied (publickey).\nWarning: the ECDSA host key for 'h' differs from the key for the IP address",
+     "(u@h: Permission denied (publickey).)"),
+])
+def test_sshd_s_own_denial_is_no_ssh_access_and_is_quoted(tail, verdict):
+    said = _explain_provision_error(RuntimeError(_STEP + tail), host="h", user="u")
+    assert said.startswith("NO SSH ACCESS to h") and verdict in said and "Authorized use" not in said, said
 
 
 # 5 + 6. login flow: TTL expiry is not a browser failure; an explicit mode re-arms ------------
@@ -395,7 +465,7 @@ async def test_unreachable_pinned_login_node_drops_the_pin(monkeypatch, tmp_path
 
 # --- review 2 (2026-09-03, late) -------------------------------------------------------------
 def test_cannot_reach_recognises_macos_and_ssh_prefixes():
-    from hpc_bridge.notices import _explain_provision_error
+    from hpc_bridge.notices.connect import _explain_provision_error
     for text in ("seed storage.db (mkdir) failed: ssh: connect to host 10.255.255.1 port 22: Operation timed out",
                  "bootstrap failed: ssh: connect to host h port 22: Host is down",
                  "x failed: kex_exchange_identification: read: Connection reset by peer"):

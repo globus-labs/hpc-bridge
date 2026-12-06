@@ -29,7 +29,6 @@ from . import (
     envs,
     handoff,
     login_gate,
-    notices,
     resources,
     scheduler_ops,
     session_shell,
@@ -126,71 +125,55 @@ from .models import (
     Submission,
     SwarmResult,
 )
-from .notices import (  # noqa: F401 - re-exported
-    _CLIENT_CANCELLED,
-    _GLOBUS_USERNAME_RE,
-    _NO_ACCOUNT_MARKERS,
-    _SSH_AUTH_DENIED,
+from .notices.block import (
     _allocating_notice,
     _billed_bounds_note,
     _block_left_s,
-    _block_terms,
-    _busy_session_outcome,
-    _check_pending_notice,
-    _check_words,
-    _cold_outcome,
     _dispatch_error_suffix,
-    _dropped_term_notice,
-    _error_outcome,
-    _explain_provision_error,
-    _failed_release_notice,
-    _hpc_bridge_error,
-    _identity_from_error,
-    _idle_window_text,
-    _left_block_state,
-    _left_job,
-    _left_spend_stopped,
-    _local_dill,
     _login_expired_notice,
-    _login_notice,
-    _needs_account_notice,
-    _needs_account_outcome,
-    _needs_confirmation_notice,
-    _needs_confirmation_outcome,
-    _needs_login_result,
-    _needs_preauth_result,
-    _never_sent_outcome,
-    _no_account_failure,
     _no_account_notice,
-    _no_cancel_notice,
-    _no_facility_notice,
+    _rejected_notice,
+    _worker_notice,
+)
+from .notices.connect import _explain_provision_error, _needs_preauth_result, _no_facility_notice
+from .notices.earlier import _EARLIER_UNREAD
+from .notices.outcomes import (
+    _CLIENT_CANCELLED,
+    _busy_session_outcome,
+    _cold_outcome,
+    _error_outcome,
+    _needs_account_outcome,
+    _needs_confirmation_outcome,
+    _never_sent_outcome,
     _no_facility_outcome,
     _orphaned_outcome,
     _past_ceiling_outcome,
-    _queue_word,
-    _rejected_notice,
-    _rejected_stop_notice,
-    _rejected_switch_note,
     _released_under_outcome,
     _reserved_session_outcome,
     _running_outcome,
     _scheduler_submit_notice,
     _shape_reject_outcome,
-    _size_refusal,
-    _spend_floor_guidance,
-    _stop_down_notice,
-    _submit_rejected,
-    _submit_rejected_notice,
+    _with_submission_notice,
+)
+from .notices.phrases import _hpc_bridge_error, _idle_window_text, _skipped_end
+from .notices.spend import (
+    _dropped_term_notice,
+    _needs_account_notice,
+    _needs_confirmation_notice,
+    _rejected_switch_note,
     _switch_receipt,
     _terms_line,
-    _transient_dispatch_failure,
-    _with_submission_notice,
-    _worker_notice,
-    broken_endpoint_env,
+)
+from .notices.stop import (
+    _check_pending_notice,
+    _check_words,
+    _failed_release_notice,
+    _no_cancel_notice,
+    _stop_down_notice,
 )
 from .profile import Profile
 from .reach import with_open_work
-from .runner import GlobusRunner, wait_result
+from .runner import GlobusRunner, _no_account_failure, _submit_rejected, broken_endpoint_env, wait_result
 from .scheduler_ops import (  # noqa: F401 - re-exported for imports; PATCH scheduler_ops.<name>
     _augment_provisioning_notice,
     _pilot_status_cmd,
@@ -200,6 +183,7 @@ from .scheduler_ops import (  # noqa: F401 - re-exported for imports; PATCH sche
     _summarize_pilot,
 )
 from .session_shell import Session
+from .terms import block_terms, queue_word, size_key, size_refusal
 from .warmth import (  # noqa: F401 - re-exported for imports; PATCH warmth._provision / warmth._drop_compute_shape
     _VALID_ACCOUNT,
     _VALID_PARTITION,
@@ -213,6 +197,9 @@ from .warmth import (  # noqa: F401 - re-exported for imports; PATCH warmth._pro
     _endpoint_gone,
     _ensure_warm_runner,
     _forget_identity_verdicts,
+    _left_block_state,
+    _left_job,
+    _left_spend_stopped,
     _live_task_handles,
     _note_dispatch,
     _provision,
@@ -709,7 +696,7 @@ async def _template_refusal(app: AppCtx, shape: str, partition: str | None, acco
                 after[k] = v
         if after.get("compute"):
             named_now = set(sizing) | ({"partition"} if partition is not None else set())
-            dropped = _size_refusal(app, after, sizing, named_now)
+            dropped = size_refusal(app, after, sizing, named_now)
     return dropped
 
 
@@ -773,7 +760,7 @@ def _apply_terms(app: AppCtx, shape: str, rt: ShapeRuntime, asked: _Asked, *,
         # silently dropping the user's selection.
         ignored_partition=asked.partition if not compute else None, ignored_size=[] if compute else asked.sizes_named)
     if confirm_spend and named and rt.user_endpoint_config.get("compute"):
-        rt.question_size = notices._size_key(app, rt.user_endpoint_config)  # the terms this call named itself
+        rt.question_size = size_key(app, rt.user_endpoint_config)  # the terms this call named itself
     return applied
 
 
@@ -802,10 +789,10 @@ def _block_answer(app: AppCtx, shape: str, rt: ShapeRuntime, state: ProvisionRes
         return EndpointStatus(status="needs_confirmation", block_state="cold", endpoint_id=app.state.endpoint_id,
                               session_spend=_total_session_spend(app), partition=applied.partition,
                               account=applied.account,
-                              notice=earlier.unread_note(app) + notices._EARLIER_UNREAD)
+                              notice=earlier.unread_note(app) + _EARLIER_UNREAD)
     if state == "needs_confirmation":  # the spend floor — nothing started by this call (a reap's check may have)
-        terms = _block_terms(app, rt, named=applied.named)
-        rt.question_size = notices._size_key(app, rt.user_endpoint_config)  # the size this question names
+        terms = block_terms(app, rt, named=applied.named)
+        rt.question_size = size_key(app, rt.user_endpoint_config)  # the size this question names
         # what an earlier server left billing here, first: this question names it, and a yes after it is informed
         lead = earlier.spend_lead(app, rt, yes=confirm_spend)
         return EndpointStatus(
@@ -819,7 +806,7 @@ def _block_answer(app: AppCtx, shape: str, rt: ShapeRuntime, state: ProvisionRes
             notice=lead + _needs_confirmation_notice(app, rt, terms),
         )
     if state == "needs_account":  # the account floor (account_required facility, no account) — nothing was started
-        terms = _block_terms(app, rt, named=applied.named)
+        terms = block_terms(app, rt, named=applied.named)
         return EndpointStatus(
             status="needs_account",
             block_state="cold",
@@ -834,7 +821,7 @@ def _block_answer(app: AppCtx, shape: str, rt: ShapeRuntime, state: ProvisionRes
     # The receipt: the call that newly confirmed a billed block names what it confirmed, so a one-call start (no
     # needs_confirmation answer before it) still shows its queue, account and size. A poll that passes
     # confirm_spend=True again on a block already confirmed confirmed nothing new: no receipt.
-    receipt_terms = (_block_terms(app, rt, named=applied.named)
+    receipt_terms = (block_terms(app, rt, named=applied.named)
                      if confirm_spend and billable and not applied.was_confirmed and rt.spend_confirmed else None)
     eid = app.state.endpoint_id
     spend = _total_session_spend(app)
@@ -1028,7 +1015,7 @@ def _dropped_term_status(app: AppCtx, shape: str, dropped: str) -> EndpointStatu
     (or `provisioning` until first seen warm) on its current terms; an unconfirmed shape is the spend question for
     those terms. No probe: a refusal sends nothing."""
     rt = _shape_runtime(app, shape)
-    terms = _block_terms(app, rt) if _billable(rt) else None
+    terms = block_terms(app, rt) if _billable(rt) else None
     uec = rt.user_endpoint_config
     # the refusal says what to send again; the current terms follow — never "ask which account": the call carried it
     stood = f" {_terms_line(app, terms, lead='The current terms')}" if terms is not None else ""
@@ -1520,7 +1507,7 @@ async def _swarm_refusal(app: AppCtx, agent: Agent) -> tuple[str, str] | None:
 
 
 def _another_agents_yes_status(app: AppCtx, rt: ShapeRuntime) -> EndpointStatus:
-    terms = _block_terms(app, rt)
+    terms = block_terms(app, rt)
     uec = rt.user_endpoint_config
     return EndpointStatus(status="needs_confirmation", block_state=_block_word(app, DEFAULT_SHAPE),
                           endpoint_id=app.state.endpoint_id, session_spend=_total_session_spend(app),
@@ -2049,13 +2036,13 @@ def _backstop(app: AppCtx, pending: list[SentCheck], store_problem: str | None) 
     latest its walltime — ONLY while no task of ours is outstanding there: never offered as the backstop while one may
     be queued (it is named instead), nor while the record of our tasks cannot be trusted."""
     if pending:
-        what, plural = _check_words(pending, _queue_word(app))
+        what, plural = _check_words(pending, queue_word(app))
         return (f" {what} {'are' if plural else 'is'} also not seen to finish, and the endpoint can start a block "
                 "to run " + ("them" if plural else "it") + ": idle-release does not end that.")
     if store_problem:
         return _store_problem_note(store_problem)
     return (" No task of hpc-bridge's is queued there, so idle-release (min_blocks=0) ends the block "
-            f"{notices._idle_window_text(app)} after its last task{notices._skipped_end(app)}.")
+            f"{_idle_window_text(app)} after its last task{_skipped_end(app)}.")
 
 
 def _answered_since(rt: ShapeRuntime | None, since: float | None) -> bool:
@@ -2812,7 +2799,7 @@ _COLD_PROBE_WAIT_S = 15.0
 
 
 async def _cold_answer(app: AppCtx, shape: str, rt: ShapeRuntime, block: BlockState) -> ShellOutcome:
-    """run_shell's and reset_session's answer on a shape that is not warm (notices._cold_outcome). A billed block still
+    """run_shell's and reset_session's answer on a shape that is not warm (`_cold_outcome`). A billed block still
     cold past the cold-start grace says what ensure_endpoint_up's answer says of its pilot (#32, #213) — queued, HELD,
     already FINISHED, or none in the scheduler and likely REJECTED, with the reply its user endpoint logged — so an
     agent polling run_shell learns it too, not "allocating nodes…" forever (Perlmutter report, 2026-10-29): the last
