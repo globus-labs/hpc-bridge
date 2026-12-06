@@ -166,8 +166,12 @@ def _total_session_spend(app: AppCtx) -> float:
     """The session's spend, in `spend_unit`: every shape's blocks, plus the blocks this session has released — on any
     binding, so a re-bind (a connect, a teardown, a facility detach) never drops what an earlier binding billed (the
     user's decision of 2026-12-06; `AppCtx.released_spend`). The cost the agent sees on every outcome and status. Once
-    a billed block has run, above 0 (`_MIN_BILLED_S`); 0 only where none has, or the factor is 0."""
-    held = sum(_held(rt, app) for rt in app.shapes.values()) + app.released_spend
+    a billed block has run, above 0 (`_MIN_BILLED_S`); 0 only where none has, or the factor is 0. A block let go of
+    while D9's clock ran on it, its earlier work still out, is counted to now on its own record
+    (`AppCtx.left_behind`)."""
+    now = time.monotonic()
+    held = sum(_held(rt, app) for rt in app.shapes.values()) + app.released_spend + sum(
+        node_hours(max(0.0, now - b.since), b.nodes) for b in app.left_behind)
     if app.billed_block_seen:
         held = max(held, node_hours(_MIN_BILLED_S, 1))
     return _priced(app, held)

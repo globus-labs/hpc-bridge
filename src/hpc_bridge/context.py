@@ -75,7 +75,9 @@ class Block:
     # D9's clock (warmth._billed_behind): where it was started, at the confirmation (set once: a clock banked and
     # started again meanwhile is never dated back twice), and — once the earlier work it ran for has ended — the
     # latest the block that work ran on could idle to, where it is banked. `behind_held`: that work as the last call
-    # found it out (warmth._earlier_block_work), which says how late it can have ended (warmth._work_ended_by).
+    # found it out (warmth._earlier_block_work: poll handles, let-go rows, and runtimes whose calls or rows were out),
+    # which says how late it can have ended (warmth._work_ended_by). A poll handle in it stays out until its own end,
+    # whatever lets go of it meanwhile (a poll that found the endpoint offline).
     behind_from: float | None = None
     behind_until: float | None = None
     behind_held: list[Any] = field(default_factory=list, repr=False, compare=False)
@@ -86,12 +88,31 @@ class LetGoRow:
     """A batch row of ours still out on the endpoint when another server took its batch's lease (batch._let_go): the
     lease holder collects it, and it still runs on the block it went out on — so it is work on that block, an earlier
     block's after a reap (warmth._earlier_block_work), and holds off the block's idle presumption
-    (warmth._no_idle_block) until it ends, or until its walltime and the batch's hold margin from the let-go have
-    passed at the latest."""
+    (warmth._no_idle_block) until it ends: its own future resolves, or the ledger's row for its attempt is settled
+    (warmth._let_go_ended). No time ends it: a row queued behind a relaunched block runs past any bound guessed for it
+    (review round 4 of the spend clock, N8)."""
 
     block: Block = field(repr=False, compare=False)
     future: Future[Any] = field(repr=False, compare=False)
-    until: float = 0.0   # monotonic
+    endpoint_id: str | None = None
+    batch_id: str = ""
+    index: int = 0
+    attempt: int = 0
+
+
+@dataclass
+class LeftBehind:
+    """A block D9's clock was running on (warmth._billed_behind) when a re-bind, a switch or a facility endpoint's stop
+    or detach let go of it (warmth._leave_block), its earlier work still out. Nothing has answered on it, and that work
+    is out where its check went, so it may bill on there: its clock runs on here — from `since`, over `nodes` — until
+    that work has ended (`work`: what `Block.behind_held` held, each read by its own evidence), when it is banked into
+    the session's spend to `idle` and the release margin after that end, as a block left is banked to its latest end
+    (warmth._settle_left_behind; review round 4 of the spend clock, N9: it was banked at the leave)."""
+
+    since: float
+    nodes: int
+    work: list[Any] = field(repr=False, compare=False)
+    idle: float | None = None
     endpoint_id: str | None = None
 
 
@@ -657,8 +678,11 @@ class AppCtx:
     # them: the dispatch's command is on the endpoint, so a stop must still see it — while that endpoint is the bound
     # one (warmth._retain_inflight; server._block_work).
     released_inflight: list[ShapeRuntime] = field(default_factory=list)
-    # Rows of batches another server took over, still out (batch._let_go; pruned there once ended or past their bound).
+    # Rows of batches another server took over, still out (batch._let_go; pruned once ended: warmth._let_go_out).
     let_go_rows: list[LetGoRow] = field(default_factory=list)
+    # Blocks let go of while D9's clock ran on them, still counted (warmth._leave_block, _settle_left_behind): in the
+    # session's spend (cost._total_session_spend) until their earlier work ends and their idle bound after it passes.
+    left_behind: list[LeftBehind] = field(default_factory=list)
     # Billed blocks a facility-endpoint stop, detach or switch left running (no cancel channel there; #178), so a
     # second stop or a stop after a reconnect still names them. Kept across a detach and a reconnect to the same
     # endpoint, dropped by a bind to another one (connect) and when a block on the same endpoint takes one over
@@ -826,11 +850,14 @@ def scheduler_of(app: AppCtx) -> str:
                or getattr(app.facility, "scheduler", None) or "slurm")
 
 def facility_key(app: AppCtx) -> str:
-    """The bound facility, as the envelopes (jobs) and the session's spend (cost) key it: the machine connect_facility
-    bound, else the catalog id the startup pin resolved to (`pinned_machine`: a pin and a connect to the same machine
-    are one facility, however the pin spelled it — review rounds 2 and 3, N3 and N6), else the facility's own name,
-    else its endpoint id. An SSH pin's key is the one it always had: its facility's name is that id."""
-    return str(app.machine or app.pinned_machine or getattr(app.facility, "name", None) or app.state.endpoint_id
+    """The bound facility, as the envelopes (jobs) and the session's spend (cost) key it: the catalog id of the entry
+    connect_facility bound (`bound_entry`), else the catalog id the startup pin resolved to (`pinned_machine`), else
+    the facility's own name, else its endpoint id. A pin and a connect to one machine are one facility, however either
+    spelled it — its id, its subject or an alias (review rounds 2 to 4, N3, N6 and the connect's own case); what was
+    recorded under an older key is moved to this one as it binds (jobs.adopt_facility_key). An SSH pin's key is the
+    one it always had: its facility's name is that id."""
+    connected = app.bound_entry.id if app.bound_entry is not None else app.machine
+    return str(connected or app.pinned_machine or getattr(app.facility, "name", None) or app.state.endpoint_id
                or "local")
 
 def _no_facility_bound(app: AppCtx) -> bool:

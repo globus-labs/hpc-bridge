@@ -44,7 +44,10 @@ import os
 import re
 import secrets
 import shlex
+import sqlite3
+import sys
 import time
+from collections.abc import Iterable
 from dataclasses import dataclass, field, replace
 from typing import Any, Literal
 
@@ -340,6 +343,21 @@ def ceiling_unit() -> str:
 
 def _ledger(app: AppCtx) -> Ledger:
     return batch.ledger_of(app)
+
+
+def adopt_facility_key(app: AppCtx, spellings: Iterable[str | None]) -> None:
+    """The binding is keyed by its catalog id (facility_key): what this state dir recorded under another spelling of
+    the same facility — the name a connect was typed with, its subject, a facility endpoint's name, which earlier
+    versions keyed it by — moves to that key now, so no envelope, hand submit or campaign is stranded from its lookups
+    or summed apart by the envelope ceiling (review round 4 of the spend clock, N11). A ledger only looked in: none is
+    created for this, and one that cannot be read leaves the records where they are."""
+    led = batch.ledger_if_any(app)
+    if led is None:
+        return
+    try:
+        led.rekey_facility([s for s in spellings if s], facility_key(app))
+    except (LedgerError, sqlite3.Error) as exc:
+        print(f"hpc-bridge: the records of {facility_key(app)} kept their older key ({exc})", file=sys.stderr)
 
 
 # ---- the login channel -----------------------------------------------------------------------------------------------

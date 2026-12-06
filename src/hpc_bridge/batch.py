@@ -2058,20 +2058,19 @@ def _let_go(app: AppCtx, bid: str) -> None:
     out are the ledger's, which the lease holder collects; their counts come off this server's runtime and block too
     (`_drop`) — nothing here ticks the run again, so left up they would read as work on the block for good, and as an
     earlier block's after a reap (review round 2 of the spend clock, N2: D9's clock never ended). Still running on
-    the block they went out on, they are kept as `AppCtx.let_go_rows` until they end, or until their walltime and the
-    hold margin (`HOLD_MARGIN_S`, the ledger's own bound for a row whose sender has let go) from now have passed: work
-    on that block, an earlier block's after a reap, and no idle presumption while they run (review round 3, N7: they
-    were counted nowhere)."""
+    the block they went out on, they are kept as `AppCtx.let_go_rows` until they end — their own future, or the
+    ledger's row for their attempt settled by the lease holder (warmth._let_go_ended): work on that block, an earlier
+    block's after a reap, and no idle presumption while they run (review round 3, N7: they were counted nowhere). No
+    time bound ends them (review round 4, N8: one queued behind a relaunched block ran past it)."""
     run = app.batches.pop(bid, None)
     if run is None:
         return
-    now = time.monotonic()
-    until = now + float(ledger_of(app).batch(bid)["task_walltime_s"] or 0.0) + HOLD_MARGIN_S
-    kept = [r for r in app.let_go_rows if not r.future.done() and now < r.until]
+    kept = [r for r in app.let_go_rows if not warmth._let_go_ended(app, r)]
     for key in {*run.futures, *run.sent_on, *run.sent_block}:
         fut, block = run.futures.get(key), run.sent_block.get(key)
         if fut is not None and block is not None and not fut.done():
-            kept.append(LetGoRow(block=block, future=fut, until=until, endpoint_id=app.state.endpoint_id))
+            kept.append(LetGoRow(block=block, future=fut, endpoint_id=app.state.endpoint_id, batch_id=bid,
+                                 index=key[0], attempt=key[1]))
         _drop(run, key)
     app.let_go_rows = kept
 
@@ -2170,16 +2169,23 @@ def _settle_result(app: AppCtx, run: _Run, index: int, attempt: int, res: Any, g
         wrong_block = session_shell.refusal(rc, err, guard)
     elif rc == session_shell.WRONG_BLOCK_EXIT and session_shell.WRONG_BLOCK_MARKER in err:
         wrong_block = session_shell.Refusal(None)
-    if wrong_block is not None:   # it reached ANOTHER block than the confirmed one and ran nothing: the block is gone
+    if wrong_block is not None:   # it reached ANOTHER block than the one it went out on and ran nothing
         led.settle(bid, index, attempt, "backlog", only_from=holding, evidence="refused on a replacement block")
         rt = app.shapes.get("compute")
         if wrong_block.job and wrong_block.job not in run.relaunched and wrong_block.job != run.block_job:
             run.relaunched.append(wrong_block.job)
             led.add_block_seen(bid, wrong_block.job)
+        if not warmth._same_block(rt, sent_block):
+            # it went out on an earlier block — one a reap, a rejection or a switch has replaced since — or on one not
+            # known here (pulled by REST after a restart): that block's end is known already, or is not this block's
+            # to say. The block confirmed now is not the one it was sent to: it is left alone (review round 4 of the
+            # spend clock, N10: it was reaped, the user's yes withdrawn and D9's clock banked)
+            event(bid, "batch.settle", index, attempt, "backlog", reason="refused on a block it was not sent to")
+            return
         job = "job " + wrong_block.job if wrong_block.job else "a job hpc-bridge cannot read"
         why = (f"the confirmed block (job {run.block_job or '?'}) is gone: a task of {bid} reached another block "
                f"({job}) and refused to run there")
-        if rt is not None and rt is run.rt and rt.reap.why is None:
+        if rt is run.rt and rt.reap.why is None:
             warmth._mark_reaped(app, rt, why, warmth._release_bound(app, "compute", rt), kicked=True)
         retire_all(app, run.rt, why)
         pause(app, bid, f"the block was reaped — {why}")
@@ -2744,6 +2750,12 @@ async def _evidence_for(app: AppCtx, run: _Run, job: str, keys: list[tuple[int, 
         return
     why = f"sacct says the block's job {job} is {state}" if state != "F" else f"PBS says the block's job {job} finished"
     rt = run.rt
+    # the block confirmed now is the one that ended only if these rows went out on it, or the job is its own (a dead
+    # server's rows, which this process never sent): rows of an earlier block (a check found it gone, and the user
+    # confirmed the next) say nothing of it (review round 4 of the spend clock, N10). `run.block_job` is no ground: it
+    # still names the earlier block until the pass after a confirmation (`_sync_block` runs after this one)
+    on_bound = rt is not None and (any(warmth._same_block(rt, run.sent_block.get(k)) for k in keys)
+                                   or (rt.block.job is not None and job == rt.block.job))
     if re.fullmatch(r"uep\.[0-9a-f-]{36}\.[0-9a-f-]{36}", m.group(4) or "") and job == run.block_job:
         run.old_uep, run.old_uep_until = m.group(4), now + RELEASE_OLD_UEP_S
         run.old_uep_hash = run.runner_hash or (uec_hash(rt) if rt is not None else None)
@@ -2758,6 +2770,8 @@ async def _evidence_for(app: AppCtx, run: _Run, job: str, keys: list[tuple[int, 
                        evidence=why)
         event(run.batch_id, "batch.settle", index, attempt, "lost", reason=why)
     full = f"the block (job {job}) ended under the batch — {why}"
+    if not on_bound:
+        return
     if job == run.block_job and rt is not None:
         if app.shapes.get("compute") is rt and rt.reap.why is None:
             warmth._mark_reaped(app, rt, full, warmth._release_bound(app, "compute", rt), kicked=False)

@@ -242,6 +242,8 @@ async def lifespan(server: FastMCP) -> AsyncIterator[AppCtx]:
         pinned_machine=binding.pinned_id(),   # its facility key, however HPC_BRIDGE_MACHINE spelled it
         reach=REACH,
     )
+    if app.pinned_machine is not None:   # what earlier versions recorded under the facility's own name or the pin's
+        jobmode.adopt_facility_key(app, (getattr(facility, "name", None), config.machine()))
     try:
         yield app
     finally:
@@ -427,12 +429,17 @@ def _fills_spend(tool: Callable[_P, Awaitable[_R]]) -> Callable[_P, Awaitable[_R
     """The tool boundary of every answer that carries `session_spend` (ShellOutcome, EndpointStatus, BatchStatus): the
     figure is filled here, from the session's real total (cost.with_session_spend), never by the answer's builder. On
     the tools and on the inner `_tool(app, …)` each wraps (what tests and run_batch call); the first fill stands. The
-    signature and annotations are the tool's own: FastMCP builds the tool's schema from them."""
+    signature and annotations are the tool's own: FastMCP builds the tool's schema from them. The clocks of blocks let
+    go of while D9's ran on them are settled first (warmth._settle_left_behind), and while D9's clock runs with its
+    earlier work out the answer says why the block is counted (warmth._behind_note)."""
     @functools.wraps(tool, assigned=(*functools.WRAPPER_ASSIGNMENTS, "__annotations__"))
     async def answered(*args: _P.args, **kwargs: _P.kwargs) -> _R:
         out = await tool(*args, **kwargs)
         if isinstance(out, (ShellOutcome, EndpointStatus, BatchStatus)) and (app := _app_of(args, kwargs)) is not None:
+            warmth._settle_left_behind(app)
             with_session_spend(app, out)
+            if (note := warmth._behind_note(app)) is not None and note not in (out.notice or ""):
+                out.notice = f"{out.notice} {note}" if out.notice else note
         return out
     return answered
 
@@ -2015,6 +2022,7 @@ async def _stop_endpoint_blocks(app: AppCtx) -> EndpointStatus:
         warmth._drop_compute_shape_locked(app)  # its spend stays in the session total, its checks with the endpoint
         if confirmed:  # the release cancelled every pilot of this endpoint: a re-bind names none (an unconfirmed one —
             app.ssh_left.pop(eid, None)  # a cold channel, a refused qdel, out of time — may have left a held one)
+            warmth._end_left_behind(app, eid)   # …and a block left there behind earlier work ended with them
         warmth._settle_checks(app, eid, checks, states)
         # a check sent while the release ran (a concurrent ensure_endpoint_up) was not looked at: what its own future
         # says, else queued
@@ -2745,6 +2753,8 @@ async def _finish_teardown(app: AppCtx, eid: str, *, fac=None) -> EndpointStatus
             _drop_all_shapes(app, bank=True)
         warmth._forget_checks(app, eid)  # the endpoint is deleted, and its user endpoints with our checks with it
         app.ssh_left.pop(eid, None)
+        if app.teardown_release is not False:   # its blocks were released with it: a block left behind earlier work too
+            warmth._end_left_behind(app, eid)
         earlier.end_endpoint(app, eid, "teardown")   # its blocks were released with it: their records close
     await warmth._flush_all(app, timeout=5.0)  # its record goes before the answer says it is gone
     return EndpointStatus(

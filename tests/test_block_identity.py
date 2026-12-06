@@ -30,7 +30,7 @@ from hpc_bridge import scheduler_ops, server, warmth
 from hpc_bridge.context import Block, Reap, ShapeRuntime
 from hpc_bridge.runner import CanaryResult
 from hpc_bridge.server import _ensure_endpoint_up, _poll_task, _run_shell
-from tests.test_cancel_stop_honesty import _app, _Ctx, _until
+from tests.test_cancel_stop_honesty import _app, _Ctx, _until, released  # noqa: F401  (a fixture: a stop's release)
 from tests.test_server import _FakeRunner, _Res
 from tests.test_spend_gate_holes import _ok, _warm
 
@@ -210,7 +210,9 @@ async def test_a_runner_rebuild_never_stops_the_clock_behind_earlier_work():
 async def test_a_poll_that_finds_the_manager_offline_never_stops_the_clock_behind_earlier_work():
     # review round 3 (N5): after a reap the earlier block's task shares the runtime, so a poll of it that found the
     # manager offline (one status read) called it orphaned and banked the runtime's clock — D9's — for good: nothing
-    # started it again while that task ran on. The poll still lets the task go; the clock runs to that work's idle bound.
+    # started it again while that task ran on. Review round 4 (N8): the poll let the handle go with its task still
+    # running, and the clock was then dated to end idle + 65 s after that poll. The task is out until its own end: the
+    # clock runs on to that end's idle bound.
     app, _rt, runner, out = await _left_task_world("reap")
     try:
         runner._canary = _TIMEOUT
@@ -218,37 +220,41 @@ async def test_a_poll_that_finds_the_manager_offline_never_stops_the_clock_behin
         new = app.shapes["compute"]
         assert new.warm_since == new.confirmed_at
         banked = new.spend_accrued                                  # the reaped block's, on the same runtime
+        h = app.tasks[out.task_id]
         app.facility.workers = 0
         assert (await _poll_task(app, out.task_id)).phase == "failed"            # orphaned: its endpoint reads gone
         app.facility.workers = 1
+        assert out.task_id not in app.tasks and not h.future.done()             # let go, and still running
         assert new.warm_since == new.confirmed_at and new.spend_accrued == banked
-        until = new.block.behind_until
-        assert until is not None and until >= time.monotonic() + (warmth._idle_window(app) or 0)
         assert (await _ensure_endpoint_up(app, shape="compute")).status == "provisioning"
-        assert new.warm_since == new.confirmed_at
+        assert new.warm_since == new.confirmed_at and new.block.behind_until is None   # no end while it runs
+        runner.settle()                                             # the task ends on the endpoint…
+        assert h.done_at is not None
+        h.done_at -= 30.0                                           # …half a minute before the next call
+        assert (await _ensure_endpoint_up(app, shape="compute")).status == "provisioning"
+        idle = warmth._idle_window(app)
+        until = h.done_at + idle + warmth._RELEASE_BOUND_S if idle else h.done_at
+        assert new.block.behind_until == pytest.approx(until, abs=1e-6) and new.warm_since == new.confirmed_at
     finally:
         runner.settle()
 
 
-async def test_the_clock_behind_a_task_presumed_lost_ends_at_that_presumption_and_its_idle_bound():
-    # review round 3 (4): the earlier task never resolved (lost) and the new block never answered: D9 billed every call
-    # on, with no end (10 node-hours on a block only queued). A poll handle pending past its ceiling and the grace is
-    # presumed lost (`_overdue`): it is earlier work no longer, and the clock ends idle + 65 s after that presumption.
+async def test_the_clock_behind_a_task_that_never_resolves_runs_on_and_says_so():
+    # review round 4 (N8): a task's ceiling runs from its start on a worker, its handle's clock from the submit, so a
+    # task pending past its ceiling and the grace (`_overdue`) may only be queued — behind the very block confirmed now
+    # (round 3 took it for lost and ended the clock). Only evidence ends D9's clock: ten hours on, it still runs, and
+    # the answer says why and how that ends. (The accepted cost: a task that is truly lost holds it until a teardown.)
     app, new, runner = await _behind_world()
     try:
-        (h,) = [h for h in app.tasks.values() if not h.future.done()]
+        ((tid, h),) = [(t, h) for t, h in app.tasks.items() if not h.future.done()]
         shift = 10 * 3600.0                                         # ten hours on, no call since the confirmation
         for owner, name in ((new, "warm_since"), (new, "confirmed_at"), (new.block, "behind_from"), (h, "submitted_at")):
             setattr(owner, name, getattr(owner, name) - shift)
-        started = new.warm_since
-        assert warmth._overdue(h) and not h.future.done()
-        assert (await _ensure_endpoint_up(app, shape="compute")).status == "provisioning"
-        assert new.warm_since is None                               # banked: ended, not running on
-        lost, idle = h.submitted_at + h.ceiling_s + warmth._LOST_TASK_GRACE_S, warmth._idle_window(app)
-        until = lost + idle + warmth._RELEASE_BOUND_S if idle else lost
-        assert new.block.behind_until == pytest.approx(until)
-        assert new.spend_accrued == pytest.approx(warmth.node_hours(until - started, warmth._block_nodes(new, app)))
-        assert new.spend_accrued < 10 * warmth._block_nodes(new, app)
+        assert warmth._overdue(h)
+        up = await _ensure_endpoint_up(app, shape="compute")
+        assert up.status == "provisioning" and new.warm_since == new.confirmed_at and new.block.behind_until is None
+        assert up.session_spend is not None and up.session_spend >= 10 * warmth._block_nodes(new, app)
+        assert tid in (up.notice or "") and "poll_task" in (up.notice or "")
     finally:
         runner.settle()
 
@@ -551,19 +557,28 @@ async def _let_go_world(monkeypatch):
 async def test_rows_a_let_go_batch_still_runs_are_earlier_work_after_a_reap(monkeypatch):
     # review round 3 (N7): the rows of a run let go still run on the endpoint, where the next block's check queues
     # behind them — as D9 supposes — but they were counted nowhere, so its clock never started. Kept (`let_go_rows`)
-    # until they end, or until their walltime and the batch's hold margin pass.
+    # until they end. Review round 4 (N8): round 3 also ended them at a guessed bound (walltime + hold margin from the
+    # let-go), which a row queued behind a relaunch passes while it still runs. They end on evidence only: their own
+    # future, or the ledger's row settled by the server that holds the batch now.
+    from hpc_bridge import batch, ledger
+
     app, rt, runner = await _let_go_world(monkeypatch)
     async with app.lock:
         warmth._mark_reaped(app, rt, "the block was found gone (a test's reap)", None)
     runner._canary = _TIMEOUT
     await _ensure_endpoint_up(app, shape="compute")              # the reap is told
     assert (await _ensure_endpoint_up(app, shape="compute", confirm_spend=True)).status == "provisioning"
-    assert warmth._earlier_block_work(app, "compute", rt) and rt.warm_since == rt.confirmed_at
+    assert len(warmth._earlier_block_work(app, "compute", rt)) == 2 and rt.warm_since == rt.confirmed_at
     app.state = dataclasses.replace(app.state, endpoint_id="another-eid")   # bound elsewhere: they run there, not here
     assert not warmth._earlier_block_work(app, "compute", rt)
     app.state = dataclasses.replace(app.state, endpoint_id="fake-eid")
-    for r in app.let_go_rows:                                    # past their bound: presumed ended
-        r.until = time.monotonic() - 1.0
+    led = batch.ledger_of(app)
+    (bid,) = {t["batch_id"] for t in led._con.execute("select batch_id from task").fetchall()}
+    first, second = led.tasks(bid, states=ledger.HOLDING)
+    led._con.execute("update task set attempt = attempt + 1 where batch_id = ? and idx = ?",   # the holder sent it
+                     (bid, int(first["idx"])))                                                  # again: a new attempt
+    assert len(warmth._earlier_block_work(app, "compute", rt)) == 1   # the other still runs: no time ends it
+    led.settle(bid, int(second["idx"]), int(second["attempt"]), "lost", only_from=ledger.HOLDING)
     assert not warmth._earlier_block_work(app, "compute", rt)
 
 
@@ -692,3 +707,212 @@ async def test_a_proven_block_whose_check_errs_with_no_idle_window_is_banked_not
         assert again.status != "up" and new.warm_since is None
     finally:
         runner.settle()
+
+
+# ---- review round 4 (written failing first on 186c876) ---------------------------------------------------------------
+
+async def test_a_task_queued_past_its_ceiling_behind_a_relaunch_is_still_earlier_work():
+    # N8 (R4A): reaped at its walltime while the task ran, the task is relaunched: it waits for the next block — the one
+    # confirmed now — and that block's check queues behind it there. Pending past its ceiling and the grace counted from
+    # its submit, round 3 took it for lost (`_overdue`), so D9's clock never started while that block ran it.
+    app, _rt, runner, out = await _left_task_world("reap")
+    try:
+        h = app.tasks[out.task_id]
+        h.submitted_at -= h.ceiling_s + warmth._LOST_TASK_GRACE_S + 1
+        assert warmth._overdue(h)
+        runner._canary = _TIMEOUT
+        up = await _ensure_endpoint_up(app, shape="compute", confirm_spend=True)
+        new = app.shapes["compute"]
+        assert up.status == "provisioning" and new.warm_since == new.confirmed_at
+    finally:
+        runner.settle()
+
+
+async def test_a_task_whose_result_the_client_lost_is_still_earlier_work():
+    # N8: only evidence ends the earlier work, and a future that failed on the client's side alone is none — the SDK's
+    # result watcher quit ("SDK thread quit unexpectedly."), which fails every open future while the tasks run on, on
+    # the endpoint, where the next block's check queues behind them. Round 3 read that failure as the task's end.
+    app, _rt, runner, out = await _left_task_world("reap")
+    try:
+        h = app.tasks[out.task_id]
+        h.future.task_id = out.task_id                                # the web service registered it
+        h.future.set_exception(RuntimeError("SDK thread quit unexpectedly."))
+        runner._canary = _TIMEOUT
+        up = await _ensure_endpoint_up(app, shape="compute", confirm_spend=True)
+        new = app.shapes["compute"]
+        assert up.status == "provisioning" and new.warm_since == new.confirmed_at and new.block.behind_until is None
+    finally:
+        runner.settle()
+
+
+async def test_while_the_clock_runs_behind_earlier_work_each_answer_says_why_and_how_it_ends():
+    # N8: the figure grew on a block that read provisioning, and no answer said why. Each answer that carries
+    # session_spend names the earlier block's task still out and what ends that — while it is out, and only then.
+    app, _new, runner = await _behind_world()
+    try:
+        ((tid, _h),) = [(t, h) for t, h in app.tasks.items() if not h.future.done()]
+        for answer in (await _ensure_endpoint_up(app, shape="compute"), await _poll_task(app, tid)):
+            said = answer.notice or ""
+            assert "counted from its confirmation" in said and f"poll_task({tid!r})" in said, said
+            assert "teardown_endpoint" in said, said     # what ends it on SSH (a stop refuses while it runs)
+        runner.settle()
+        done = await _poll_task(app, tid)
+        assert done.phase == "complete" and "counted from its confirmation" not in (done.notice or "")
+    finally:
+        runner.settle()
+
+
+async def test_a_block_left_while_its_clock_runs_behind_earlier_work_is_counted_on():
+    # N9 (R4D): a re-bind left the block — its check still queued behind the earlier task there, so it may still bill —
+    # and, nothing having answered on it, its clock was banked at the re-bind with no tail. It keeps counting on its
+    # own record until that work ends, then to the idle window and the release margin after that end.
+    from hpc_bridge import connect, cost
+    from tests.fakes import FakeFacility, fake_entry
+
+    app, _rt, runner, out = await _left_task_world("reap")
+    try:
+        runner._canary = _TIMEOUT
+        assert (await _ensure_endpoint_up(app, shape="compute", confirm_spend=True)).status == "provisioning"
+        new = app.shapes["compute"]
+        for owner, name in ((new, "warm_since"), (new, "confirmed_at"), (new.block, "behind_from")):
+            setattr(owner, name, getattr(owner, name) - 60.0)         # a minute on: past the figure's 1 s floor
+        since, nodes, idle = new.warm_since, warmth._block_nodes(new, app), warmth._idle_window(app)
+        banked = new.spend_accrued + app.released_spend               # the reaped block's
+        h = app.tasks[out.task_id]
+        async with app.lock:
+            await connect._rebind(app, "polaris", fake_entry(id="polaris", facility_key="alcf"), FakeFacility())
+        first = cost._total_session_spend(app)
+        await asyncio.sleep(0.2)
+        assert cost._total_session_spend(app) > first                  # still counted after the re-bind…
+        warmth._settle_left_behind(app)                                # …and after an answer, while the task runs:
+        assert len(app.left_behind) == 1                               # nothing ends it but its own end
+        runner.settle()                                                # the earlier block's task ends there
+        assert h.done_at is not None
+        st = await _ensure_endpoint_up(app, shape="compute")           # any answer reads where it stands
+        until = h.done_at + idle + warmth._RELEASE_BOUND_S if idle else h.done_at
+        assert st.session_spend == pytest.approx(banked + warmth.node_hours(until - since, nodes), rel=1e-6)
+    finally:
+        runner.settle()
+
+
+@pytest.mark.usefixtures("released")
+@pytest.mark.parametrize("ends", ["stop", "teardown"])
+async def test_a_block_left_behind_earlier_work_ends_with_its_endpoints_blocks(ends):
+    # N9: …and once every block of that endpoint has ended — an SSH stop's confirmed release there, after a re-bind
+    # back to it, or its teardown — the block left there has ended with them: its clock stops, though the earlier task
+    # it queued behind never resolved here (its handle went with the re-bind)
+    from hpc_bridge import connect, cost
+    from hpc_bridge.lifecycle import EndpointState
+    from tests.fakes import FakeFacility, fake_entry
+
+    app, _rt, runner, _out = await _left_task_world("reap")
+    try:
+        runner._canary = _TIMEOUT
+        assert (await _ensure_endpoint_up(app, shape="compute", confirm_spend=True)).status == "provisioning"
+        async with app.lock:
+            await connect._rebind(app, "polaris", fake_entry(id="polaris", facility_key="alcf"), FakeFacility())
+            await connect._rebind(app, "fake", fake_entry(id="fake", facility_key="test"), FakeFacility())
+        app.state = EndpointState(endpoint_id="fake-eid")         # the endpoint it was left on, bound again
+        assert [b.endpoint_id for b in app.left_behind] == ["fake-eid"]
+        st = await (server._stop_endpoint(app) if ends == "stop" else server._teardown_endpoint(app))
+        assert st.status == "down" and not app.left_behind, st
+        first = cost._total_session_spend(app)
+        await asyncio.sleep(0.05)
+        assert cost._total_session_spend(app) == first
+    finally:
+        runner.settle()
+
+
+async def test_a_row_of_an_earlier_block_refusing_on_the_confirmed_block_leaves_that_block_alone():
+    # N10 (R4C): a row sent on job 101, which a check then found gone, reached the block the user confirmed next (job
+    # 102) and refused there, as its guard must — and the batch's refusal path reaped that new block, the confirmed one:
+    # spend asked again, D9's clock banked. A refusal is evidence about the block its row went out on only.
+    from hpc_bridge import batch, session_shell
+    from tests.test_batch_phase1 import _batch_app, _start
+
+    app, rt, runner = await _batch_app()
+    assert (await _ensure_endpoint_up(app, shape="compute", confirm_spend=True)).status == "up"
+    out = await _start(app, n=2)
+    guard = app.batches[out.batch_id].guards[(0, 1)]
+    async with app.lock:
+        warmth._mark_reaped(app, rt, "the block was found gone (a test's reap)", None)
+    ok, runner._canary = runner._canary, _TIMEOUT
+    await _ensure_endpoint_up(app, shape="compute")                    # the reap is told
+    assert (await _ensure_endpoint_up(app, shape="compute", confirm_spend=True)).status == "provisioning"
+    confirmed = rt.block
+    assert rt.warm_since == rt.confirmed_at                            # D9: the rows are earlier work
+    runner.futures[0].finish(_Res(session_shell.WRONG_BLOCK_EXIT, "",
+                                  f"{session_shell.WRONG_BLOCK_MARKER} {guard.nonce} 102\n"))
+    await batch.tick(app, out.batch_id)
+    assert rt.block is confirmed and rt.spend_confirmed and rt.reap.why is None
+    assert rt.warm_since == rt.confirmed_at
+    st = await batch.status(app, out.batch_id, detail="page")
+    assert {r.index: r.state for r in st.results}[0] == "backlog"      # it ran nothing: back in the backlog
+    runner._canary = dataclasses.replace(ok, worker_job="102")
+    assert (await _ensure_endpoint_up(app, shape="compute")).status == "up"   # the confirmed block answers: up
+
+
+async def test_word_that_an_earlier_blocks_job_ended_leaves_the_confirmed_block_alone(monkeypatch):
+    # N10: …nor does the scheduler's word that job 101 ended (sacct CANCELLED, read by the batch's evidence pass): it
+    # reaped the block confirmed since, and retired its config. That job is the block a check had already found gone.
+    from types import SimpleNamespace
+
+    from hpc_bridge import batch
+    from tests.test_batch_phase1 import _batch_app, _start
+
+    def runner_for(_app):
+        async def run(cmd):
+            if "HPCB_JOB_STATE" in cmd and "-j 101 " in cmd:
+                return SimpleNamespace(stdout="HPCB_JOB_STATE squeue= sacct=CANCELLED pbs= uep=\n")
+            return SimpleNamespace(stdout="")
+        return run
+
+    monkeypatch.setattr(batch, "login_runner", runner_for)
+    app, rt, runner = await _batch_app()
+    assert (await _ensure_endpoint_up(app, shape="compute", confirm_spend=True)).status == "up"
+    out = await _start(app, n=2)
+    async with app.lock:
+        warmth._mark_reaped(app, rt, "the block was found gone (a test's reap)", None)
+    runner._canary = _TIMEOUT
+    await _ensure_endpoint_up(app, shape="compute")                    # the reap is told
+    assert (await _ensure_endpoint_up(app, shape="compute", confirm_spend=True)).status == "provisioning"
+    confirmed = rt.block
+    app.ledger._con.execute("update task set admitted_at = admitted_at - 600 where batch_id = ?", (out.batch_id,))
+    await batch.tick(app, out.batch_id)
+    st = await batch.status(app, out.batch_id, detail="page")
+    assert {r.state for r in st.results} <= {"lost", "backlog"}         # job 101's rows: settled on its evidence
+    assert rt.block is confirmed and rt.spend_confirmed and rt.reap.why is None
+    assert not app.ledger.retired(app.state.endpoint_id, batch.uec_hash(rt))   # the confirmed block's config stays
+
+
+async def test_word_that_the_confirmed_blocks_own_job_ended_still_reaps_it(monkeypatch):
+    # The other side of N10's rule: rows this process never sent (a dead server's: no block record of theirs here) on
+    # the confirmed block's own job (`Block.job`) — that job ending IS the block's end: it is reaped and the batch
+    # pauses, as before. (A guard on round 4's own gate: it passes on 186c876.)
+    from types import SimpleNamespace
+
+    from hpc_bridge import batch
+    from tests.test_batch_phase1 import _batch_app, _start
+
+    def runner_for(_app):
+        async def run(cmd):
+            if "HPCB_JOB_STATE" in cmd and "-j 101 " in cmd:
+                return SimpleNamespace(stdout="HPCB_JOB_STATE squeue= sacct=CANCELLED pbs= uep=\n")
+            return SimpleNamespace(stdout="")
+        return run
+
+    monkeypatch.setattr(batch, "login_runner", runner_for)
+    app, rt, _runner = await _batch_app()
+    assert (await _ensure_endpoint_up(app, shape="compute", confirm_spend=True)).status == "up"
+    assert rt.block.job == "101"
+    out = await _start(app, n=6)   # (a backlog stays: the batch pauses rather than ends)
+    run = app.batches[out.batch_id]
+    run.sent_block.clear()   # as a dead server's rows: no block record of theirs in this process…
+    run.sent_job.clear()     # …and their job read from the ledger's record
+    app.ledger._con.execute("update task set sent_job = '101', admitted_at = admitted_at - 600 where batch_id = ? "
+                            "and state = 'in_flight'", (out.batch_id,))
+    await batch.tick(app, out.batch_id)
+    assert rt.reap.why is not None and "101" in rt.reap.why
+    b = app.ledger.batch(out.batch_id)
+    assert b["state"] == "needs_confirmation" and "reaped" in b["pause_reason"]   # paused: the user's yes is owed
+    assert app.ledger.retired(app.state.endpoint_id, batch.uec_hash(rt))

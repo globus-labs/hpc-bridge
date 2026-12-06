@@ -48,6 +48,7 @@ from .context import (
     Block,
     DeadPilot,
     DroppedConfigError,
+    LeftBehind,
     LeftBlock,
     LetGoRow,
     Presumed,
@@ -74,6 +75,7 @@ from .cost import (
 )
 from .facility.remote import BLOCK_MAX as _BLOCK_MAX  # the block-request numbers `_fresh_block` draws
 from .facility.remote import block_number as _block_number
+from .ledger import HOLDING as _ROW_HOLDING
 from .lifecycle import BlockState, EndpointState, ProvisionResult, ensure_warm
 from .login import LoginExpiredError
 from .models import ShellOutcome, Submission
@@ -177,49 +179,81 @@ def _same_block(rt: ShapeRuntime | None, block: Block | None) -> TypeGuard[Shape
     a runtime a release dropped (its record is that runtime's)."""
     return rt is not None and block is not None and rt.block is block
 
-def _let_go_out(app: AppCtx) -> list[LetGoRow]:
-    """Rows of batches another server took over still out on the bound endpoint (batch._let_go): not ended, and inside
-    their bound (their walltime and the batch's hold margin from the let-go)."""
-    now, eid = time.monotonic(), app.state.endpoint_id
-    return [r for r in app.let_go_rows if r.endpoint_id == eid and not r.future.done() and now < r.until]
+def _let_go_ended(app: AppCtx, r: LetGoRow) -> bool:
+    """A let-go row has ended, on evidence: its own future resolved, or the ledger's row for its attempt was settled by
+    the server that holds the batch now (a later attempt, or a state that no longer holds the block). A ledger that
+    cannot be read, or that knows no such row, says nothing: the row is still out."""
+    if r.future.done():
+        return True
+    led = app.ledger
+    if led is None:
+        return False
+    try:
+        t = led.task(r.batch_id, r.index)
+    except Exception:  # noqa: BLE001 - no evidence from this read
+        return False
+    return t is not None and (int(t.get("attempt") or 0) != r.attempt or t.get("state") not in _ROW_HOLDING)
 
-def _earlier_block_work(app: AppCtx, shape: str, rt: ShapeRuntime) -> list[TaskHandle | LetGoRow | None]:
+def _let_go_out(app: AppCtx) -> list[LetGoRow]:
+    """Rows of batches another server took over still out on the bound endpoint (batch._let_go), each until it ends on
+    evidence (`_let_go_ended`): no time bound ends one (review round 4, N8: a row queued behind a relaunched block ran
+    past the one round 3 guessed). Those that ended are dropped from `AppCtx.let_go_rows`."""
+    app.let_go_rows = [r for r in app.let_go_rows if not _let_go_ended(app, r)]
+    return [r for r in app.let_go_rows if r.endpoint_id == app.state.endpoint_id]
+
+def _lives_on(fut: Any) -> bool:
+    """A future that FAILED on the client's side alone — not the service's verdict (TaskExecutionFailed) — on a task the
+    web service registered (a task id): e.g. "SDK thread quit unexpectedly.", which fails every open future while the
+    tasks live on. Its end says nothing of the task's."""
+    if not fut.done() or fut.cancelled() or getattr(fut, "task_id", None) is None:
+        return False
+    exc = fut.exception()
+    return exc is not None and not isinstance(exc, TaskExecutionFailed)
+
+EarlierWork = TaskHandle | LetGoRow | ShapeRuntime
+
+def _still_out(app: AppCtx, w: EarlierWork) -> bool:
+    """Is this work still out, on its own evidence? A poll handle until its future resolves (one whose future failed on
+    the client's side alone never resolves here: `_lives_on`); a let-go row until it ends (`_let_go_ended`); a runtime
+    while a call of it is inside its sync-wait or a batch row of it is out."""
+    if isinstance(w, TaskHandle):
+        return not w.future.done() or _lives_on(w.future)
+    if isinstance(w, LetGoRow):
+        return not _let_go_ended(app, w)
+    return bool(w.inflight or w.batch_inflight)
+
+def _earlier_block_work(app: AppCtx, shape: str, rt: ShapeRuntime) -> list[EarlierWork]:
     """Work of ours sent on an EARLIER block of this shape still out on the bound endpoint — empty when none is: a poll
-    handle whose block is not the current one (a reap, a rejection or a switch since it was sent), a call still inside
-    its sync-wait or a batch row sent on one (the runtime's counts beyond the block's own: `Block.waiting`,
-    `Block.rows`), a call still inside its sync-wait on a runtime a release retired under it (`_released_waiting`), or a
-    row of a batch another server took over (`_let_go_out`). The new block's check can queue behind it — on a
-    single-worker block it does — so the new block may bill while it reads provisioning (`_billed_behind`). Each is out
-    for a bounded time: a poll handle until it is presumed lost (`_overdue`, review round 3: one never resolved kept the
-    clock running for good), a call until its sync-wait ends (it is then a poll handle, or done), a row until its batch
-    settles or presumes it, a let-go row until its bound. Returned as the handles and let-go rows themselves, which say
-    how late they can have ended (`_work_ended_by`), and None for a call or a row, which leave no stamp of their end."""
-    out: list[TaskHandle | LetGoRow | None] = [
-        h for _, h in _live_task_handles(app, shape) if not _same_block(rt, h.block) and not _overdue(h)]
+    handle whose block is not the current one (a reap, a rejection or a switch since it was sent) — also once something
+    let go of it while its task runs on (a poll that found the endpoint offline: `Block.behind_held` keeps it) — the
+    runtime itself while a call inside its sync-wait or a batch row went out on one (its counts beyond the block's own:
+    `Block.waiting`, `Block.rows`), a runtime a release retired under a call still in its sync-wait
+    (`_released_waiting`), or a row of a batch another server took over (`_let_go_out`). The new block's check can
+    queue behind it — on a single-worker block it does — so the new block may bill while it reads provisioning
+    (`_billed_behind`). Each is out until evidence says it ended (`_still_out`), never until a guess at its end: a
+    task's ceiling runs from its start on a worker, so one pending past its ceiling and the grace from its submit may
+    only be queued — behind the very block confirmed now (review round 4, N8: round 3 took it for lost)."""
+    out: list[EarlierWork] = [h for h in app.tasks.values()
+                              if h.shape == shape and not _same_block(rt, h.block) and _still_out(app, h)]
+    seen = {id(h) for h in out}
+    out += [w for w in rt.block.behind_held if isinstance(w, TaskHandle) and id(w) not in seen and _still_out(app, w)]
     if rt.inflight > rt.block.waiting or rt.batch_inflight > rt.block.rows:
-        out.append(None)
+        out.append(rt)
     if shape == DEFAULT_SHAPE:
-        if _released_waiting(app):
-            out.append(None)
+        out.extend(_released_waiting(app))
         out.extend(r for r in _let_go_out(app) if not _same_block(rt, r.block))
     return out
 
-def _work_ended_by(held: list[TaskHandle | LetGoRow | None], now: float) -> float:
-    """The latest the earlier work in `held` — what the last call found out (`Block.behind_held`) — can have run, now
-    that none is: a poll handle to its end (`done_at`) or, still pending, to its presumed-lost time; a let-go row to
-    its bound; a call or a row, which leave no stamp of their end — or a handle whose end is not stamped — to now."""
+def _work_ended_by(held: list[EarlierWork], now: float) -> float:
+    """The latest the earlier work in `held` — what the last call found out (`Block.behind_held`), none of it out any
+    more (`_still_out`) — can have run: a poll handle to its own end (`done_at`); a let-go row, a runtime's call or
+    row, and a handle whose end is not stamped (a cancel) leave no date of their end, so to now — the first call that
+    finds them ended."""
     ends = []
     for w in held:
-        if isinstance(w, TaskHandle):
-            done = w.future.done()
-            if done and w.done_at is None:
-                return now
-            ends.append(w.done_at if done and w.done_at is not None
-                        else w.submitted_at + w.ceiling_s + _LOST_TASK_GRACE_S)
-        elif isinstance(w, LetGoRow):
-            ends.append(now if w.future.done() else w.until)
-        else:
+        if not isinstance(w, TaskHandle) or w.done_at is None:
             return now
+        ends.append(w.done_at)
     return min(now, max(ends, default=now))
 
 def _billed_behind(app: AppCtx, shape: str, rt: ShapeRuntime, *, checked: bool, answered: bool) -> bool:
@@ -227,15 +261,17 @@ def _billed_behind(app: AppCtx, shape: str, rt: ShapeRuntime, *, checked: bool, 
     nothing has answered on, billed as warm all the same? Work we sent on an earlier block (`_earlier_block_work`) is
     still out on the user endpoint its check went to: the check can queue behind that work — on a single-worker block
     it does — and read provisioning while the block bills. The clock runs from the confirmation (`_provision`) while
-    that work is out, and after it ends to the latest the block it ran on could idle to: its idle window plus
-    _RELEASE_BOUND_S from the latest that work can have run (`_work_ended_by`: a poll handle's end or presumed-lost
-    time; a call that returned in its sync-wait leaves no stamp of its end, so the first call that finds it ended), or
-    to that point when no idle window is known. Not for a block that answered (`answered`, or
-    `since`: the bill starts at its proof), a terminal verdict (a `down` leaves no clock), nor a block whose request
-    went to a user endpoint of its own (`Block.own_endpoint`: no earlier work waits there). A call that sent no check
-    (`checked`: the manager offline) never starts the clock — nothing of it can queue — but once it runs, nothing that
-    looked at no block stops it (`_bank_unless_behind`, the one way those sites stop a clock). It ends at its bound, or
-    with the block."""
+    that work is out — for as long as it is: only evidence ends it (review round 4, N8), and the answers say why it
+    runs (`_behind_note`) — and after it ends to the latest the block it ran on could idle to: its idle window plus
+    _RELEASE_BOUND_S from the latest that work can have run (`_work_ended_by`: a poll handle's own end; work that
+    leaves no date of its end, the first call that finds it ended), or to that point when no idle window is known. Not
+    for a block that answered (`answered`, or `since`: the bill starts at its proof), a terminal verdict (a `down`
+    leaves no clock), nor a block whose request went to a user endpoint of its own (`Block.own_endpoint`: no earlier
+    work waits there). A call that sent no check (`checked`: the manager offline) never starts the clock — nothing of
+    it can queue — but once it runs, nothing that looked at no block stops it (`_bank_unless_behind`, the one way
+    those sites stop a clock). It ends at its bound, or with the block (a stop, a release, a reap, a terminal verdict);
+    a block let go of while it runs is counted on (`_carry_behind`). The accepted cost: work that never resolves (a
+    truly lost task) holds it until one of those."""
     blk = rt.block
     if (answered or not _billable(rt) or not rt.spend_confirmed or blk.since is not None
             or rt.confirmed_at is None or blk.own_endpoint or _terminal_failure(rt)):
@@ -265,6 +301,97 @@ def _bank_unless_behind(app: AppCtx, shape: str, rt: ShapeRuntime) -> None:
     stopped, so the stretch after was in no figure (review rounds 2 and 3, N1 and N5)."""
     if not _billed_behind(app, shape, rt, checked=False, answered=False):
         _bank_warm_interval(rt, app)
+
+def _carry_behind(app: AppCtx, shape: str, rt: ShapeRuntime) -> None:
+    """A block let go of (`_leave_block`: a re-bind, a switch, a facility endpoint's stop or detach) while D9's clock
+    runs on it (`_billed_behind`): nothing has answered on it, and the earlier work its check may queue behind is
+    still out there — or has ended, the idle bound after it not yet passed — so it may bill on (review round 4, N9: it
+    was banked at the leave, with no tail). Work ended: banked at once to that bound (`Block.behind_until`), beyond now
+    when that is still ahead, as a block left is banked to its latest end. Work still out: its clock moves to a record
+    of its own (`AppCtx.left_behind`), counted in the session's spend until the same evidence ends it
+    (`_settle_left_behind`). Either way the runtime's clock stops, so nothing counts it twice. Callers hold app.lock."""
+    if rt.warm_since is None or not _billed_behind(app, shape, rt, checked=False, answered=False):
+        return
+    blk = rt.block
+    if blk.behind_until is not None:
+        rt.spend_accrued += node_hours(max(0.0, blk.behind_until - rt.warm_since), _block_nodes(rt, app))
+    else:
+        app.left_behind.append(LeftBehind(since=rt.warm_since, nodes=_block_nodes(rt, app),
+                                          work=list(blk.behind_held), idle=_idle_window(app),
+                                          endpoint_id=app.state.endpoint_id))
+    rt.warm_since = None
+
+def _settle_left_behind(app: AppCtx) -> None:
+    """End the clocks of the blocks let go of while D9's ran on them (`AppCtx.left_behind`), on the same evidence D9
+    reads: once none of a block's earlier work is out (`_still_out`), it is banked into the session's spend
+    (`AppCtx.released_spend`) to its idle window and the release margin after the latest that work can have run
+    (`_work_ended_by`) — to that end, with no idle window known — beyond now when that is still ahead. Read by every
+    answer that carries the figure (server._fills_spend). Nothing here awaits."""
+    now, kept = time.monotonic(), []
+    for b in app.left_behind:
+        if any(_still_out(app, w) for w in b.work):
+            kept.append(b)
+            continue
+        ended = _work_ended_by(b.work, now)
+        until = ended + b.idle + _RELEASE_BOUND_S if b.idle else ended
+        app.released_spend += node_hours(max(0.0, until - b.since), b.nodes)
+    app.left_behind = kept
+
+def _end_left_behind(app: AppCtx, eid: str | None) -> None:
+    """Every block of endpoint `eid` has ended — a stop's release confirmed there, or its teardown — and with them the
+    blocks let go of there while D9's clock ran on them (`AppCtx.left_behind`), and the work they ran: banked to now,
+    after the release."""
+    now, kept = time.monotonic(), []
+    for b in app.left_behind:
+        if b.endpoint_id == eid:
+            app.released_spend += node_hours(max(0.0, now - b.since), b.nodes)
+        else:
+            kept.append(b)
+    app.left_behind = kept
+
+def _work_words(app: AppCtx, work: list[EarlierWork]) -> tuple[str, str]:
+    """(what, what ends it) for D9's earlier work, as `_behind_note` says them."""
+    names = {id(h): tid for tid, h in app.tasks.items()}
+    what, ends = [], []
+    for w in work:
+        if isinstance(w, TaskHandle) and (tid := names.get(id(w))) is not None:
+            what.append(f"task {tid!r}")
+            ends.append(f"poll_task({tid!r}) says when")
+        elif isinstance(w, TaskHandle):
+            what.append(f"the task running {w.command[:60]!r} (let go of here: its result can no longer be polled)")
+        elif isinstance(w, LetGoRow):
+            what.append(f"a row of {w.batch_id} (another hpc-bridge server holds that batch now)")
+            ends.append(f"status({w.batch_id!r}) says when it settles")
+        else:
+            what.append("a command still inside its sync-wait, or a batch row")
+    return ", ".join(dict.fromkeys(what)), "; ".join(dict.fromkeys(ends))
+
+def _behind_note(app: AppCtx) -> str | None:
+    """While D9's clock runs with its earlier work out — on the bound compute block, or on one let go of
+    (`AppCtx.left_behind`) — what every answer carrying session_spend says (server._fills_spend): the block is counted
+    from its confirmation though nothing has answered on it, because that work (named) is still out where its check
+    went, and what ends that (review round 4, N8: the figure grew on a block that read provisioning, and no answer said
+    why). None otherwise."""
+    parts = []
+    rt = app.shapes.get(DEFAULT_SHAPE)
+    if (rt is not None and rt.warm_since is not None and rt.block.behind_from is not None and rt.block.since is None
+            and (work := _earlier_block_work(app, DEFAULT_SHAPE, rt))):
+        what, ends = _work_words(app, work)
+        how = (" — teardown_endpoint ends it all (stop_endpoint refuses while a task of ours still runs)"
+               if _has_login_shape(app)
+               else " — nothing here can cancel it on a facility endpoint")
+        parts.append(f"The compute block is counted from its confirmation in session_spend, though nothing has "
+                     f"answered on it yet: {what}, sent on an earlier block, is still out on this endpoint, and the "
+                     f"block's check can queue behind it while the block bills. That ends when that work does"
+                     f"{f' ({ends})' if ends else ''} or the block answers{how}.")
+    for b in app.left_behind:
+        if out := [w for w in b.work if _still_out(app, w)]:
+            what, ends = _work_words(app, out)
+            parts.append(f"A block let go of on endpoint {b.endpoint_id} is counted from its confirmation in "
+                         f"session_spend too: {what}, sent on an earlier block, is still out there, and its check can "
+                         f"queue behind it — counted until that work ends{f' ({ends})' if ends else ''}, then to its "
+                         "idle window after.")
+    return " ".join(parts) or None
 
 def _drain_shape_tasks(app: AppCtx, shape: str) -> None:
     """Drop a shape's still-RUNNING task handles — its block is going away (endpoint swap/stop/
@@ -1654,10 +1781,7 @@ def _keep_lost_command(app: AppCtx, shape: str, rt: ShapeRuntime | None, fut: An
     eid = app.state.endpoint_id
     if eid is None or rt is None or not _billable(rt) or not _has_login_shape(app) or shape != DEFAULT_SHAPE:
         return
-    if not fut.done() or fut.cancelled() or getattr(fut, "task_id", None) is None:
-        return
-    exc = fut.exception()
-    if exc is None or isinstance(exc, TaskExecutionFailed):
+    if not _lives_on(fut):
         return
     at = sent_at if sent_at is not None else time.time()
     # past its ceiling (it is killed at its walltime once running) plus the grace a queued one gets, it can no longer
@@ -2138,9 +2262,10 @@ def _leave_block(app: AppCtx, shape: str, rt: ShapeRuntime, *, how: str, remembe
     cancel channel there, #178): resolve it (`_resolve_left`), stop its spend clock and bank it ONCE to its latest end —
     the honest upper bound, beyond now when that is still ahead — and remember it in `app.left_blocks`, where it is
     only ever NAMED again (a later stop, a teardown, a re-bind note), never billed or dated. A refused command not yet
-    polled is taken in first (`_settle_refusals`): the block left is then the replacement it found. Callers hold
-    app.lock."""
+    polled is taken in first (`_settle_refusals`): the block left is then the replacement it found. A block D9's clock
+    runs on is counted on, from its own record (`_carry_behind`). Callers hold app.lock."""
     _settle_refusals(app, shape, rt)
+    _carry_behind(app, shape, rt)
     now = time.monotonic()
     _prune_left(app, now)
     found = _resolve_left(app, shape, rt, now, how)

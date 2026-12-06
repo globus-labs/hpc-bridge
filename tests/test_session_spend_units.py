@@ -199,6 +199,52 @@ async def test_the_envelope_ceiling_holds_across_two_spellings_of_one_pin(world,
     assert context.facility_key(second) == context.facility_key(first) == "anvil"
 
 
+async def test_what_a_pin_recorded_under_its_endpoint_name_is_still_its_own(monkeypatch):
+    """Review round 4 (N11): round 3 keyed a pinned facility endpoint by its catalog id, not its endpoint's name, so the
+    envelopes and hand submits an earlier server recorded under the old key were found no more, and the envelope
+    ceiling summed them apart. The stored key moves to the catalog id once, as the pin binds."""
+    from hpc_bridge import binding, context, jobs, ledger
+    from tests.fakes import FakeCatalog, fake_mep_entry
+
+    led = ledger.Ledger.open()
+    led.add_envelope("env-old", facility="glabs-gc", account="hpcb", unit="node-hours", cap=6.0,
+                     deadline=time.time() + 3600, approved_by="user", owner=ledger.Owner.here())
+    led.add_hand("tok-old", envelope_id="env-old", facility="glabs-gc", session="s", mark_path="/m")
+    led.close()
+    entry = fake_mep_entry(id="globus1", facility_key="globus")
+    entry = entry.model_copy(update={"compute": entry.compute.model_copy(update={"endpoint_name": "glabs-gc"})})
+    monkeypatch.setenv("HPC_BRIDGE_MACHINE", "globus:globus1")
+    monkeypatch.delenv("HPC_BRIDGE_ENDPOINT_ID", raising=False)
+    monkeypatch.setattr(binding, "make_catalog", lambda: FakeCatalog([entry]))
+    async with server.lifespan(server.mcp) as app:
+        key = context.facility_key(app)
+        led = jobs._ledger(app)
+        assert key == "globus1" and [e["id"] for e in led.envelopes(facility=key)] == ["env-old"]
+        assert [h["token"] for h in led.hands(facility=key)] == ["tok-old"]
+        with pytest.raises(ledger.EnvelopeCeiling):              # one facility: 6 open + 8 asked > 10
+            led.add_envelope("env-new", facility=key, account="hpcb", unit="node-hours", cap=8.0,
+                             deadline=time.time() + 3600, approved_by="user", owner=ledger.Owner.here(),
+                             ceiling=10.0, ceiling_unit="node-hours")
+
+
+@pytest.mark.parametrize("spelling", ["access:anvil", "purdue-anvil"])
+async def test_a_connect_by_any_spelling_is_keyed_by_its_catalog_id(spelling):
+    """Review round 4 (N6's root, for a connect): connect_facility keyed the binding by the name as typed, so a connect
+    by its subject or an alias split HPC_BRIDGE_ENVELOPE_MAX from one by its id. Keyed by the entry it resolved to —
+    and what an earlier connect by that spelling recorded moves to that key with it."""
+    from hpc_bridge import context, jobs, ledger
+    from tests.fakes import fake_entry
+
+    app = AppCtx(facility=FakeFacility(), profile=Profile())
+    led = jobs._ledger(app)
+    led.add_envelope("env-typed", facility=spelling, account="hpcb", unit="node-hours", cap=6.0,
+                     deadline=time.time() + 3600, approved_by="user", owner=ledger.Owner.here())
+    async with app.lock:
+        await connect._rebind(app, spelling, fake_entry(id="anvil", facility_key="access"), FakeFacility())
+    assert context.facility_key(app) == "anvil"
+    assert [e["id"] for e in led.envelopes(facility="anvil")] == ["env-typed"]
+
+
 def test_a_charge_factor_of_0_is_the_users_word_that_it_is_free(monkeypatch):
     app = AppCtx(facility=FakeFacility(), profile=Profile(), charge_factor=0.0)
     _billed(monkeypatch, app)
