@@ -167,6 +167,33 @@ installed plugin only when that version changes); git tags mark releases.
   - No template render on the event loop: listing pending handoffs renders nothing; the connect terms, a handoff's
     terms and a block's first idle and size reads render in a worker thread. A handoff's block size is read with no
     client runtime (its consumer submits from its own).
+
+  Review round 3 (`tests/test_template_render_r3.py`, 29 of 31 red before; the 2 green are pins):
+  - **`_GC.user_runtime` is always the client's runtime** (BLOCKER): it reads a context key with a dot
+    (`"_GC.user_runtime"`), which no template can write or bind. Round 2 had rewritten it to the bare name, so a
+    template's own `{% set user_runtime %}`, `for`, `with` or macro parameter stood in for it (hpc-bridge read 1
+    where the endpoint reads 100). A template that binds the bare name reads its own binding, as on the endpoint.
+  - **The bare `user_runtime` is what the facility endpoint's version passes**: from globus-compute-endpoint 4.15 a
+    copy of its `DeprecatedTemplateVar` (no mapping, no length; a missing attribute raises), before 4.15 the
+    mapping itself and no `_GC`. Where the version is not known, the bare name may only be printed. `render` and
+    its callers take `endpoint_version` (the facility's metadata). `user_runtime is mapping` had read 1 where Anvil
+    4.16 and Delta 4.19 render 100.
+  - **A facility block's size counts the template's own rendered `scheduler_options` and `select_options`**: a
+    `#SBATCH --exclusive` or `--mem=0` there is a whole node, a `--gpus-per-node=4` four GPUs (a 4-core slice with no
+    GPUs had been costed); one built from what the endpoint fills in itself costs the whole node. Before an account
+    is set, a template that needs one says so: the size is "read from the facility's template once an account is set
+    (it renders nothing without one)" (it had said "the facility template's own default"); still the whole node.
+  - The directive refusal says what the scheduler takes the line over (an account line: "the config's own account or
+    queue", not "walltime, node count…") and the way on (no handoff here; run_shell is not affected); a value the
+    endpoint fills in reads "builds scheduler_options from a value its endpoint fills in itself". Over-refusals of
+    lines that move no figure (`--constraint`, `--exclude`, `--time-min`, `--account`, `--partition`) are documented
+    as conservative; the list is not widened. The lines the check skips as sent are pinned: a registry entry's and
+    hpc-bridge's own, each counted by the terms or moving no figure.
+  - A template a handoff cannot read is refused with its cause and the way on ("send the key it names, or no
+    handoff here; run_shell is not affected"); an include says the facility does not publish the file; Python's
+    `sys.set_int_max_str_digits()` hint is no longer quoted.
+  - This machine's host name, Python build, compiler and platform are scrubbed in the render's child before any text
+    is cut (a cut build string had survived), and a YAML error quotes its line and problem, never PyYAML's snippet.
 - **`jinja2` is a core dependency** (`>=3.1.6,<3.2`, the range globus-compute-endpoint 4.18 renders with; it was a
   dev extra).
 - **Long functions split into their steps** (internal; code review 2026-12, slice 1; no behaviour change).

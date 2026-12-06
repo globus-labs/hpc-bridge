@@ -328,7 +328,8 @@ def _uep_exit_s(app: AppCtx) -> int | None:
 
     fac = app.facility
     if not _has_login_shape(app):   # the request MEPFacility._render_ahead makes at connect: kept
-        got = handoff.uep_exit_of(getattr(fac, "template_text", None), {}, runtime=template_render.client_runtime())
+        got = handoff.uep_exit_of(getattr(fac, "template_text", None), {}, runtime=template_render.client_runtime(),
+                                  endpoint_version=getattr(fac, "endpoint_version", None))
         return got[2] if got else None
     hb = int(getattr(app.profile, "uep_idle_heartbeats", 0) or 0)
     if getattr(fac, "fresh_ueps", False) is True and hb > 0:
@@ -443,6 +444,8 @@ def _size_why(size: resources.Size, app: AppCtx) -> str | None:
         return "the facility's own scheduler_options ask for it"
     if size.why_whole == "unshared":   # a slice asked where the partition is not known to hand one out (round 2)
         return "not known to share its nodes: the partition decides, and it may hold — and bill — the whole node"
+    if size.why_whole == "account_first":   # the facility's template renders nothing without one (facility/mep.py)
+        return "read from the facility's template once an account is set (it renders nothing without one)"
     if size.whole_node is None and not _has_login_shape(app):
         known = size.cores or size.gpus or size.memory_gb or getattr(app.facility, "partitions", None)
         # said where a size is in play (cores sent, a GPU, a partition's cost); a plain node count claims nothing
@@ -630,6 +633,10 @@ def _size_sentence(app: AppCtx, t: BlockTerms) -> str:
     elif t.whole_node is None and t.compute_only and t.cores_per_node and t.size_why and "parsl's" in t.size_why:
         # "counted" only where a count is shown (review round 2)
         out += ("Whether that node is shared is the facility template's own default (parsl's is the whole node), so "
+                + ("the most it can bill is counted as a whole node. " if t.max_charge is not None else
+                   "it may hold — and bill — the whole node. "))
+    elif t.whole_node is None and t.size_why and t.size_why.startswith("read from the facility's template once"):
+        out += ("The block's size is read from the facility's template once an account is set, so until then "
                 + ("the most it can bill is counted as a whole node. " if t.max_charge is not None else
                    "it may hold — and bill — the whole node. "))
     return out + _memory_cores_sentence(app, t) + resources.multinode_note(t.nodes, t.compute_only)

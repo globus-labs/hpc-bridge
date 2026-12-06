@@ -44,13 +44,16 @@ Same tool, same pool keys; `gpus` there pins one worker per GPU.
   maps it to the wire (`dispatch_uec`), drops every key the template does not render (and hpc-bridge's `compute` and
   `interface` markers), checks it against the schema (as the endpoint does before it renders), then renders the
   template with it as the endpoint would (`template_render.render`, [[handoff]] step 2) — with hpc-bridge's own
-  client runtime as `user_runtime` (`template_render.client_runtime`), since hpc-bridge submits the pool — and reads
+  client runtime (`template_render.client_runtime`, as the endpoint's version passes it), since hpc-bridge submits
+  the pool — and reads
   the figures where parsl reads them (`handoff.read`): `max_blocks`, `min_blocks`, `init_blocks`, `nodes_per_block`
   and `walltime` must come out as the pool needs (else `not_rendered`, naming the template's value and the fix; one
   built from what only the endpoint knows, a template that uses such a name other than to print it (named, with its
   line), a template that does not render for the pool's config, or a template `scheduler_options` that adds a
-  directive outside the list a config may carry (`handoff.template_directive`, on the rendered value; lines the config
-  sent itself are counted by the terms and skipped): `unbounded`, naming why; a template that does not parse or
+  directive outside the list a config may carry (`handoff.template_directive`, on the rendered value, saying what the
+  scheduler takes it over; lines the config sent itself are skipped — only registry-curated lines and hpc-bridge's
+  own are ever sent, see [[handoff]] step 2 — and lines that move no figure, `--constraint` or `--exclude`, are
+  refused too, conservatively): `unbounded`, naming why; a template that does not parse or
   includes another file: `mep`). The gate and the plan
   run in a worker thread (`asyncio.to_thread`): the render is bounded ([[template_render]]) but never on the event
   loop. The idle release is the

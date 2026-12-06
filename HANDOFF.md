@@ -44,8 +44,11 @@ left until phase 3 merged.
    `client_runtime`: they decide on `user_runtime` (Delta line 57, Anvil line 8, stock line 39), and a consumer
    submits from its own runtime. Polaris and globus-cluster do not, and are unchanged. The other endpoint names
    (`_GC.env`, `parent_config`, `mapped_identity`) may only be PRINTED; a test, filter or comparison on one is refused
-   by name. On gce 4.15+ a bare `user_runtime.<missing key>` raises at the endpoint, where hpc-bridge's gives
-   Undefined: never an understatement. A printed `_GC.env` / identity value is assumed to be a one-line scalar.
+   by name. `_GC.user_runtime` reads a context key no template can bind; the bare `user_runtime` is passed as the
+   facility endpoint's version passes it (4.15+: a copy of its DeprecatedTemplateVar; before: the mapping, and no
+   `_GC`; version unknown: print-only), so every render path that passes the runtime passes `endpoint_version` too
+   (MEPFacility's, from its metadata). A printed `_GC.env` / identity value — and a handoff's printed
+   `user_runtime` — is assumed to be a one-line scalar.
 4. The batch template's bash grammar is replaced by a lint and honest docs (the template is the agent's own code).
    **Done** in #271.
 5. A public row-engine module for batch and pool, after the five fix PRs.

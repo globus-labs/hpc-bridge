@@ -6,14 +6,17 @@ hpc-bridge renders it the same way to read the figures the terms stand on. The t
 untrusted:
 
 - a sandboxed environment with no loader: an include, extends or import is refused, never read from disk;
-- `user_runtime` (also `_GC.user_runtime`) is the submitting CLIENT's Python, SDK and platform, sent with each batch:
-  where hpc-bridge itself submits, the template is rendered with exactly what its SDK sends (`client_runtime`); a
-  handoff's consumer submits from its own runtime, so there it is one of the names below;
+- `_GC.user_runtime` (and the bare `user_runtime`) is the submitting CLIENT's Python, SDK and platform, sent with each
+  batch: where hpc-bridge itself submits, the template is rendered with exactly what its SDK sends (`client_runtime`),
+  `_GC.user_runtime` bound under a name no template can write or bind (`GC_RUNTIME`) and the bare name as the
+  facility's endpoint version passes it (`bare_runtime`); a handoff's consumer submits from its own runtime, so there
+  both are names of the kind below;
 - the other names the endpoint fills in itself (`_GC.env`, `parent_config`, `mapped_identity`) may only be printed as
   they are (`{{ _GC.env.HOME }}`), which renders a marker the figure reads call unread; any other use of them is
   refused, naming it (`_marked`, in the render). hpc-bridge ASSUMES such a printed value is a one-line plain scalar
   there: a facility environment value or identity field that carries YAML structure (a newline, a `,` in a flow
-  mapping, a quote) could change what the endpoint renders, and is not seen here;
+  mapping, a quote) could change what the endpoint renders, and is not seen here. The same holds for a handoff's
+  printed `user_runtime`: the consumer's runtime fills it, and a slice such as `[1:-1]` takes off its JSON quotes;
 - each render runs in a child Python process (this file, run with `python -I`), killed past `RENDER_TIMEOUT_S` or
   about `RENDER_MEMORY_MB` (read every `_POLL_S`, so a fast allocation can pass it before it is seen), and ending
   itself past its CPU limit where its server died (POSIX); its answer is kept per template, config and runtime.
@@ -26,6 +29,7 @@ import dataclasses
 import functools
 import json
 import math
+import re
 import shlex
 import subprocess
 import sys
@@ -42,6 +46,12 @@ MARKER = "only-the-endpoint-knows-"   # how a value only the facility's endpoint
 # what globus-compute-endpoint passes the template itself (its RESERVED_USER_CONFIG_TEMPLATE_VARIABLES)
 ENDPOINT_NAMES = ("user_runtime", "parent_config", "mapped_identity", "_GC")
 RUNTIME = "user_runtime"       # the submitting client's: known where hpc-bridge submits (`client_runtime`)
+# what `_GC.user_runtime` is rewritten to read: a context key with a dot, which no template can write or bind, so a
+# template's own `user_runtime` (a set, a for, a macro parameter) never stands for it — as on the endpoint
+GC_RUNTIME = "_GC.user_runtime"
+# how the facility's endpoint passes the bare `user_runtime` (`bare_runtime`)
+BARE_DICT = "dict"             # before globus-compute-endpoint 4.15: the runtime itself, a mapping; no `_GC`
+BARE_WRAPPED = "deprecated"    # from 4.15: a DeprecatedTemplateVar over it (`_DeprecatedTemplateVar`)
 RENDER_TIMEOUT_S = 10.0        # a facility template renders in milliseconds: one that takes longer is refused
 RENDER_MEMORY_MB = 256         # about: the child's resident memory, read by this process (psutil) every _POLL_S
 CONFIG_MAX_CHARS = 1_000_000   # the rendered config (as JSON) a template may give: a real one is a few KB
@@ -70,6 +80,21 @@ class _NoAnswer(Exception):
         self.keep = keep
 
 
+def _private_words(runtime: Any) -> list[str]:
+    """What of a client runtime names this machine: its host name, Python build, compiler and platform — never quoted.
+    Longest first, so a build string goes before the compiler inside it."""
+    def get(*path: str) -> Any:
+        node = runtime
+        for p in path:
+            node = node.get(p) if isinstance(node, dict) else None
+        return node
+
+    words = [get("platform", "node"), get("python_version"), get("python", "version_description"),
+             get("python", "compiler"), get("platform", "platform")]
+    return sorted({" ".join(w.split()) for w in words if isinstance(w, str) and len(w.strip()) >= 3}, key=len,
+                  reverse=True)
+
+
 def _scrub(text: str) -> str:
     for word in _PRIVATE:
         text = text.replace(word, "(this machine)")
@@ -77,7 +102,8 @@ def _scrub(text: str) -> str:
 
 
 def said(text: object) -> str:
-    """Facility text quoted in a refusal: on one line, at most WORDS_MAX characters, this machine's name never in it."""
+    """Facility text quoted in a refusal: on one line, this machine's name and build scrubbed out first, then at most
+    WORDS_MAX characters (the child scrubs too, before it cuts: it knows the words from the runtime it renders with)."""
     one = _scrub(" ".join(str(text).split()))
     return one if len(one) <= WORDS_MAX else one[:WORDS_MAX - 1] + "…"
 
@@ -87,15 +113,23 @@ def client_runtime() -> dict[str, Any]:
     """What hpc-bridge's Globus Compute SDK sends as `user_runtime` with each batch it submits (`Client.create_batch`:
     `asdict(create_user_runtime())`), as the endpoint receives it (JSON: tuples arrive as lists). Computed once per
     process: the SDK computes it per batch, and of what it holds only the host name (`platform.node()`) can change
-    while a process runs. Its host name and Python build are never quoted (`said`)."""
+    while a process runs. Its host name, Python build, compiler and platform are never quoted (`said`)."""
     from globus_compute_sdk.sdk.batch import create_user_runtime
 
     rt: dict[str, Any] = json.loads(json.dumps(dataclasses.asdict(create_user_runtime())))
-    plat = rt.get("platform")
-    for word in (plat.get("node") if isinstance(plat, dict) else None, rt.get("python_version")):
-        if isinstance(word, str) and len(word.strip()) >= 3:
-            _PRIVATE.append(" ".join(word.split()))
+    _PRIVATE[:] = sorted({*_PRIVATE, *_private_words(rt)}, key=len, reverse=True)
     return rt
+
+
+def bare_runtime(endpoint_version: object) -> str | None:
+    """How a facility's endpoint of `endpoint_version` passes the bare `user_runtime` (globus-compute-endpoint
+    endpoint/config/utils.py, `render_config_user_template`): BARE_DICT before 4.15 (the runtime itself; there is no
+    `_GC`), BARE_WRAPPED from 4.15 (a DeprecatedTemplateVar; `_GC.user_runtime` is the mapping). None where the
+    version is not known: the bare name may then only be printed (`_marked`)."""
+    m = re.match(r"\s*v?(\d+)\.(\d+)", str(endpoint_version or ""))
+    if m is None:
+        return None
+    return BARE_DICT if (int(m.group(1)), int(m.group(2))) < (4, 15) else BARE_WRAPPED
 
 
 def _shell_escape(value: Any) -> Any:
@@ -129,11 +163,11 @@ def names(text: str) -> frozenset[str]:
         raise TemplateUnread(f"it does not parse as Jinja (line {e.lineno}: {said(e.message)})") from None
     except RecursionError:
         raise TemplateUnread("it nests too deeply to parse") from None
-    except ValueError as e:   # a literal Python will not read (an integer of more than 4300 digits)
-        raise TemplateUnread(f"it does not parse as Jinja ({said(e)})") from None
+    except ValueError as e:   # a literal Python will not read (an integer of more than 4300 digits): its words only
+        raise TemplateUnread(f"it holds a literal Python will not read ({said(str(e).split(';')[0])})") from None
     if next(ast.find_all((nodes.Extends, nodes.Include, nodes.Import, nodes.FromImport)), None) is not None:
-        raise TemplateUnread("it includes, extends or imports another template file, which only the facility's "
-                             "endpoint can read")
+        raise TemplateUnread("it includes, extends or imports another template file, which the facility does not "
+                             "publish and hpc-bridge does not read")
     return found
 
 
@@ -143,19 +177,22 @@ def renders(text: str, key: str) -> bool:
     return key in names(text)
 
 
-def render(text: str, wire: dict[str, Any], *, strict: bool = True,
-           runtime: dict[str, Any] | None = None) -> dict[str, Any]:
+def render(text: str, wire: dict[str, Any], *, strict: bool = True, runtime: dict[str, Any] | None = None,
+           endpoint_version: object = None) -> dict[str, Any]:
     """The user endpoint config the facility's endpoint renders from its template for `wire`, rendered as it renders
     it (`_render_here`, in a child process: bounded, kept). `strict`, the endpoint's StrictUndefined: a name the
     template needs and the config does not send fails, as it fails there. `strict=False`: such a name renders as
     nothing — what the template gives a config that does not send it, for a choice or a notice's words, never a
     figure. `runtime`: the client runtime the config is submitted with (`client_runtime`, where hpc-bridge submits);
-    None, it is a name only the endpoint knows. Raises TemplateUnread."""
+    None, it is a name only the endpoint knows. `endpoint_version`: the facility endpoint's, which decides how it
+    passes the bare `user_runtime` (`bare_runtime`). Raises TemplateUnread."""
     names(text)
     if taken := sorted(set(wire) & set(ENDPOINT_NAMES)):
         raise TemplateUnread(f"`{taken[0]}` is a name globus-compute-endpoint keeps for itself; no config sends it")
+    bare = bare_runtime(endpoint_version) if runtime is not None else None
     try:
-        request = json.dumps({"text": text, "wire": wire, "strict": strict, "runtime": runtime}, sort_keys=True)
+        request = json.dumps({"text": text, "wire": wire, "strict": strict, "runtime": runtime, "bare": bare},
+                             sort_keys=True)
     except (TypeError, ValueError):
         raise TemplateUnread("the config holds a value that is not JSON data") from None
     kept = _stopped.get(request)
@@ -170,7 +207,7 @@ def render(text: str, wire: dict[str, Any], *, strict: bool = True,
             _stopped[request] = (time.monotonic(), str(e))
         raise TemplateUnread(str(e)) from None
     _stopped.pop(request, None)
-    if "unread" in answer:
+    if "unread" in answer:   # scrubbed in the child before it cut anything, and again here
         raise TemplateUnread(_scrub(answer["unread"]), name=answer.get("name"), line=answer.get("line"))
     config: dict[str, Any] = answer["config"]
     return config
@@ -254,9 +291,48 @@ def _quoted(value: Any) -> Any:
     return "null" if value is None else value
 
 
+class _DeprecatedTemplateVar:
+    """The bare `user_runtime` as globus-compute-endpoint 4.15–4.18 passes it: its `DeprecatedTemplateVar`
+    (endpoint/config/utils.py, read from the 4.18.0 wheel; the same in 4.15 and 4.16), copied for how it behaves —
+    an attribute gives the item (a missing one raises, as there), it is true where its data is, it prints as its data;
+    no mapping, no length, no iteration. Its warning (a log line) is left out."""
+
+    def __init__(self, name: str, data: Any) -> None:
+        self.name = name
+        self.data = data
+
+    def __getattr__(self, key: str) -> Any:
+        d = self.data
+        val = None
+        if d:
+            try:
+                val = d[key]
+            except TypeError:
+                val = getattr(d, key)
+        return val
+
+    def __bool__(self) -> bool:
+        return bool(self.data)
+
+    def __str__(self) -> str:
+        return str(self.data)
+
+
+def _client_ref(lineno: int | None) -> nodes.Getitem:
+    """What `_GC.user_runtime` reads here: the context's GC_RUNTIME (`context['_GC.user_runtime']`), never a variable
+    of the template's."""
+    return nodes.Getitem(nodes.ContextReference(lineno=lineno), nodes.Const(GC_RUNTIME, lineno=lineno), "load",
+                         lineno=lineno)
+
+
+def _is_client_ref(node: nodes.Node) -> bool:
+    return (isinstance(node, nodes.Getitem) and isinstance(node.node, nodes.ContextReference)
+            and isinstance(node.arg, nodes.Const) and node.arg.value == GC_RUNTIME)
+
+
 def _printed_as_is(node: nodes.Node, unseen: tuple[str, ...]) -> str | None:
     """The name in `unseen` an expression prints as it is — `_GC.env.HOME`, `user_runtime["v"]`,
-    `user_runtime.globus_compute_sdk_version[1:-1]` — else None."""
+    `_GC.user_runtime.globus_compute_sdk_version[1:-1]` — else None."""
     def literal(p: nodes.Expr | None) -> bool:   # `1`, `-1`, `"v"`
         return isinstance(p, nodes.Const) or (isinstance(p, nodes.Neg | nodes.Pos) and isinstance(p.node, nodes.Const))
 
@@ -264,27 +340,31 @@ def _printed_as_is(node: nodes.Node, unseen: tuple[str, ...]) -> str | None:
         return literal(arg) or (isinstance(arg, nodes.Slice) and all(
             p is None or literal(p) for p in (arg.start, arg.stop, arg.step)))
 
-    while isinstance(node, nodes.Getattr) or (isinstance(node, nodes.Getitem) and plain(node.arg)):
+    while not _is_client_ref(node) and (
+            isinstance(node, nodes.Getattr) or (isinstance(node, nodes.Getitem) and plain(node.arg))):
         node = node.node
+    if _is_client_ref(node):
+        return GC_RUNTIME if GC_RUNTIME in unseen else None
     return node.name if isinstance(node, nodes.Name) and node.name in unseen else None
 
 
 def _is_gc(node: nodes.Node) -> bool:
-    return isinstance(node, nodes.Name) and node.name == "_GC"
+    return isinstance(node, nodes.Name) and node.name == "_GC" and node.ctx == "load"
 
 
 class _ClientRuntime(NodeTransformer):
-    """`_GC.user_runtime` and `_GC['user_runtime']` (a literal key) are the bare `user_runtime`: the client's runtime
-    under either name. Every other `_GC` use is left as it is, for `_marked` to mark or refuse."""
+    """`_GC.user_runtime` and `_GC['user_runtime']` (a literal key) read the client's runtime (`_client_ref`), which
+    no binding of the template's can stand for. Every other `_GC` use is left as it is, for `_marked` to mark or
+    refuse — a template that binds `_GC` itself among them."""
 
     def visit_Getattr(self, node: nodes.Getattr) -> nodes.Node:
         if _is_gc(node.node) and node.attr == RUNTIME:
-            return nodes.Name(RUNTIME, "load", lineno=node.lineno)
+            return _client_ref(node.lineno)
         return self.generic_visit(node)
 
     def visit_Getitem(self, node: nodes.Getitem) -> nodes.Node:
         if _is_gc(node.node) and isinstance(node.arg, nodes.Const) and node.arg.value == RUNTIME:
-            return nodes.Name(RUNTIME, "load", lineno=node.lineno)
+            return _client_ref(node.lineno)
         return self.generic_visit(node)
 
 
@@ -294,22 +374,31 @@ _FILLS = {"_GC": "its environment, the user's identity mapping or its own config
           "mapped_identity": "the user's identity mapping"}
 
 
-def _uses(name: str, line: int) -> TemplateUnread:
-    if name == RUNTIME:
+def _uses(name: str, line: int, runtime_known: bool) -> TemplateUnread:
+    if name == GC_RUNTIME or (name == RUNTIME and not runtime_known):
         return TemplateUnread(f"it uses `user_runtime` (line {line}) beyond printing it: the Python, Globus Compute "
-                              "SDK and platform of the client that submits", name=name, line=line)
+                              "SDK and platform of the client that submits", name=RUNTIME, line=line)
+    if name == RUNTIME:   # the runtime is hpc-bridge's, but not how this endpoint passes the bare name
+        return TemplateUnread(f"it uses the bare `user_runtime` (line {line}) beyond printing it, and how the "
+                              "facility's endpoint passes that name (a mapping before globus-compute-endpoint 4.15, a "
+                              "deprecated wrapper since) hangs on its version, which hpc-bridge has not read",
+                              name=name, line=line)
     return TemplateUnread(f"it uses `{name}` (line {line}) beyond printing it: {_FILLS[name]}, which the facility's "
                           "endpoint fills in itself when it renders and hpc-bridge cannot see (hpc-bridge reads such "
                           "a value only where the template prints it as it is)", name=name, line=line)
 
 
-def _marked(env: SandboxedEnvironment, text: str, runtime_known: bool) -> nodes.Template:
+def _marked(env: SandboxedEnvironment, text: str, runtime_known: bool, bare: str | None) -> nodes.Template:
     """The template, each value it prints as it is (straight into the document) that only its endpoint knows printed
     as MARKER + its name. Raises TemplateUnread where it uses such a value any other way: what the endpoint renders
     from it there — a branch, a count, a stored or transformed value — cannot be told here. The client's runtime is
-    such a value only where it is not known (`runtime_known` False: a handoff)."""
-    ast: nodes.Template = _ClientRuntime().visit(env.parse(text))
-    unseen = tuple(n for n in ENDPOINT_NAMES if not (runtime_known and n == RUNTIME))
+    such a value only where it is not known (`runtime_known` False: a handoff); the bare `user_runtime` also where
+    the endpoint's version is not (`bare` None). Before 4.15 (`bare` BARE_DICT) there is no `_GC` to rewrite."""
+    ast: nodes.Template = env.parse(text)
+    if bare != BARE_DICT:
+        ast = _ClientRuntime().visit(ast)
+    unseen = tuple(n for n in ENDPOINT_NAMES if not (n == RUNTIME and runtime_known and bare is not None)) + (
+        () if runtime_known else (GC_RUNTIME,))
 
     def mark(node: nodes.Node, kept: bool) -> None:
         if isinstance(node, nodes.Output) and not kept:
@@ -319,23 +408,32 @@ def _marked(env: SandboxedEnvironment, text: str, runtime_known: bool) -> nodes.
             mark(child, kept or isinstance(node, _KEEPS))
 
     mark(ast, False)
-    for n in ast.find_all(nodes.Name):
-        if n.name in unseen:
-            raise _uses(n.name, n.lineno)
+    for n in ast.find_all((nodes.Name, nodes.Getitem)):
+        name = n.name if isinstance(n, nodes.Name) else GC_RUNTIME if _is_client_ref(n) else None
+        if name in unseen:
+            raise _uses(name, n.lineno, runtime_known)
     ast.set_environment(env)
     return ast
 
 
-def _render_here(text: str, wire: dict[str, Any], strict: bool, runtime: dict[str, Any] | None) -> dict[str, Any]:
+def _render_here(text: str, wire: dict[str, Any], strict: bool, runtime: dict[str, Any] | None,
+                 bare: str | None) -> dict[str, Any]:
     """The config the endpoint renders for `wire` (in the child): JSON-quoted strings, its `shell_escape` filter, its
-    StrictUndefined (`strict`), the client's runtime as `user_runtime` where known, then `yaml.safe_load`. Raises
+    StrictUndefined (`strict`), the client's runtime where known — as `_GC.user_runtime` (from 4.15, or a version not
+    known) and as the bare `user_runtime` the endpoint's version passes (`bare`) — then `yaml.safe_load`. Raises
     TemplateUnread, naming the cause."""
     env = _STRICT if strict else _LENIENT
     context = _quoted(wire)
     if runtime is not None:
-        context[RUNTIME] = _quoted(runtime)
+        rt = _quoted(runtime)
+        if bare != BARE_DICT:
+            context[GC_RUNTIME] = rt
+        if bare == BARE_DICT:
+            context[RUNTIME] = rt
+        elif bare == BARE_WRAPPED:
+            context[RUNTIME] = _DeprecatedTemplateVar(RUNTIME, rt)
     try:
-        cfg = yaml.safe_load(env.from_string(_marked(env, text, runtime is not None)).render(context))
+        cfg = yaml.safe_load(env.from_string(_marked(env, text, runtime is not None, bare)).render(context))
     except TemplateUnread:
         raise
     except jinja2.TemplateSyntaxError as e:
@@ -343,8 +441,12 @@ def _render_here(text: str, wire: dict[str, Any], strict: bool, runtime: dict[st
     except jinja2.TemplateError as e:   # an undefined name, an unsafe access: what the endpoint itself would raise
         raise TemplateUnread(f"{said(e.message or type(e).__name__)} — its endpoint would refuse this config the "
                              "same way") from None
-    except yaml.YAMLError as e:
-        raise TemplateUnread(f"it does not render as YAML ({said(e)})") from None
+    except yaml.MarkedYAMLError as e:   # its words and line only: the snippet may cut a value mid-way
+        where = f"line {e.problem_mark.line + 1}: " if e.problem_mark is not None else ""
+        raise TemplateUnread(f"it does not render as YAML ({where}{said(e.problem or e.context or 'invalid')})") \
+            from None
+    except yaml.YAMLError:
+        raise TemplateUnread("it does not render as YAML") from None
     except RecursionError:
         raise TemplateUnread("it nests too deeply to render") from None
     except Exception as e:  # noqa: BLE001 - anything else a facility's template raises (1/0): unread, never guessed
@@ -368,9 +470,10 @@ def _main() -> None:
         except (ValueError, OSError):
             pass
     req = json.loads(sys.stdin.buffer.read().decode("utf-8"))
+    _PRIVATE[:] = _private_words(req.get("runtime"))   # scrubbed here, before any cut (`said`)
     try:
-        out = json.dumps({"config": _render_here(req["text"], req["wire"], req["strict"], req.get("runtime"))},
-                         default=str)
+        out = json.dumps({"config": _render_here(req["text"], req["wire"], req["strict"], req.get("runtime"),
+                                                 req.get("bare"))}, default=str)
         if len(out) > CONFIG_MAX_CHARS:
             raise TemplateUnread(f"it renders more than {CONFIG_MAX_CHARS // 1000} KB of config")
     except TemplateUnread as e:

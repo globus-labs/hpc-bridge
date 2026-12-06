@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import sys
 from typing import Any
 
@@ -30,19 +31,20 @@ def _same_version(a: str, b: str) -> bool:
     return norm(a) == norm(b)
 
 
-def template_idle_s(template: object, wire: dict) -> int | None:
+def template_idle_s(template: object, wire: dict, endpoint_version: object = None) -> int | None:
     """The block idle-release window a facility's published UEP template renders for the config `wire` it is sent
-    by hpc-bridge (so with the runtime its SDK sends: `template_render.client_runtime`) — the engine's
-    `job_status_kwargs.max_idletime`, where parsl reads it — in seconds; None where it sets none, cannot be read, or
-    does not render for that config. Feeds the session meter's idle window and the agent-facing "idle-releases after
-    …" text, which must be the facility's number or say it is unknown (review 2026-09-05 #6a)."""
+    by hpc-bridge (so with the runtime its SDK sends, `template_render.client_runtime`, as an endpoint of
+    `endpoint_version` passes it) — the engine's `job_status_kwargs.max_idletime`, where parsl reads it — in seconds;
+    None where it sets none, cannot be read, or does not render for that config. Feeds the session meter's idle window
+    and the agent-facing "idle-releases after …" text, which must be the facility's number or say it is unknown
+    (review 2026-09-05 #6a)."""
     from .. import handoff, template_render
 
     if not isinstance(template, str):
         return None
     try:
-        val = handoff.read(template_render.render(template, dict(wire), runtime=template_render.client_runtime()),
-                           "max_idletime", None)
+        val = handoff.read(template_render.render(template, dict(wire), runtime=template_render.client_runtime(),
+                                                  endpoint_version=endpoint_version), "max_idletime", None)
     except template_render.TemplateUnread:
         return None
     return int(val) if isinstance(val, int | float) and not isinstance(val, bool) and val >= 1 else None
@@ -140,36 +142,43 @@ class MEPFacility:
         # (resources.cores_for_memory) and says from what
         sent = {back.get(k, k): v for k, v in self._wire(dict(uec), cover=False).items()}
         shape = resources.shape_of(self.partitions, sent.get("partition"))
-        size, takes = self._rendered_size(uec, sent, consumer=consumer)
-        return resources.effective(size, shape, channel="mep", takes=takes, scheduler=self.scheduler)
+        size, takes, why = self._rendered_size(uec, sent, consumer=consumer)
+        got = resources.effective(size, shape, channel="mep", takes=takes, scheduler=self.scheduler)
+        return dataclasses.replace(got, why_whole=why) if why and got.whole_node is None else got
 
-    def _rendered_size(self, uec: dict, sent: dict, *, consumer: bool = False) -> tuple[dict, bool]:
-        """`sent` with the block's `exclusive`, cores and memory as the template renders them for what this facility
-        receives (the same render as `idle_release_s`'s: one, kept; `consumer`, a handoff's: rendered with no client
-        runtime), and whether a slice reaches the block — only
-        where `exclusive` renders false. A value the template fixes is its own; one it renders as sent stays as sent
-        (the terms say what raised it). No template read, a render that fails, or a value only the endpoint knows:
-        no slice — the whole node is costed, never the slice."""
+    def _rendered_size(self, uec: dict, sent: dict, *, consumer: bool = False) -> tuple[dict, bool, str | None]:
+        """`sent` with the block's `exclusive`, cores, memory and scheduler directives as the template renders them for
+        what this facility receives (the same render as `idle_release_s`'s: one, kept; `consumer`, a handoff's:
+        rendered with no client runtime); whether a slice reaches the block — only where `exclusive` renders false;
+        and why it is the whole node where the template could not tell (`why_whole`). A value the template fixes is
+        its own; one it renders as sent stays as sent (the terms say what raised it); its `scheduler_options` and
+        `select_options` are the ones the block runs with (resources.options_size counts a whole node or GPUs there).
+        No template read, a render that fails, or a value only the endpoint knows: no slice — the whole node is
+        costed, never the slice ("account_first" where the template needs an account not set yet)."""
         from .. import handoff, resources, template_render
 
         if not isinstance(self.template_text, str):
-            return sent, False
+            return sent, False, None
         wire = self.dispatch_uec(dict(uec))
         runtime = None if consumer else template_render.client_runtime()
         try:
-            cfg = template_render.render(self.template_text, wire, runtime=runtime)
+            cfg = template_render.render(self.template_text, wire, runtime=runtime,
+                                         endpoint_version=self.endpoint_version)
         except template_render.TemplateUnread:
-            return sent, False
+            return sent, False, ("account_first" if self.account_required and not sent.get("account") else None)
         out = dict(sent)
-        for key in (resources.WHOLE, resources.CORES, resources.MEM):
+        for key in (resources.WHOLE, resources.CORES, resources.MEM, "scheduler_options", "select_options"):
             got = handoff.read(cfg, key, None)
             if got is handoff._UNSET:
-                return sent, False
+                return sent, False, None
             if key == resources.WHOLE:
                 out[key] = got if isinstance(got, bool) else None   # none rendered: parsl's whole node
+            elif key in ("scheduler_options", "select_options"):
+                if isinstance(got, str):
+                    out[key] = got
             elif got is not None and got != wire.get(self.key_map.get(key, key)):
                 out[key] = got
-        return out, out.get(resources.WHOLE) is False
+        return out, out.get(resources.WHOLE) is False, None
 
     def renders(self, key: str) -> bool:
         """Whether the facility's published template (when it was read: `load_template`) looks up a block-size key,
@@ -185,13 +194,13 @@ class MEPFacility:
         except template_render.TemplateUnread:
             return False
 
-    @staticmethod
-    def _render_ahead(text: str) -> None:
+    def _render_ahead(self) -> None:
         """What the notices read from the template, rendered (and kept) before they ask: its user endpoint's idle exit
         with no config — exactly the request `notices._uep_exit_s` makes (`handoff.uep_exit_of`)."""
         from .. import handoff, template_render
 
-        handoff.uep_exit_of(text, {}, runtime=template_render.client_runtime())
+        handoff.uep_exit_of(self.template_text, {}, runtime=template_render.client_runtime(),
+                            endpoint_version=self.endpoint_version)
 
     def idle_release_s(self, uec: dict) -> int | None:
         """The idle-release window of a block of the compute config `uec`: the registry's own value where it states
@@ -199,7 +208,7 @@ class MEPFacility:
         (unknown: nothing is presumed released)."""
         if self.max_idletime_s is not None:
             return int(self.max_idletime_s)
-        return template_idle_s(self.template_text, self.dispatch_uec(dict(uec)))
+        return template_idle_s(self.template_text, self.dispatch_uec(dict(uec)), self.endpoint_version)
 
     def takes_size_key(self, key: str) -> bool:
         """Whether this facility's own template takes a block-size key (hpc-bridge's name: cores_per_node, mem_per_node,
@@ -322,9 +331,10 @@ class MEPFacility:
         self.schema = md.get("user_config_schema") or None
         tmpl = md.get("user_config_template")
         self.template_text = tmpl if isinstance(tmpl, str) else None  # what it renders: a block-size key's evidence
-        if self.template_text is not None:   # rendered now, off the loop: the notices read it kept
-            await asyncio.to_thread(self._render_ahead, self.template_text)
+        # first: how its endpoint passes the bare `user_runtime` hangs on its version (template_render.bare_runtime)
         self.endpoint_version = str(md.get("endpoint_version") or "") or None
+        if self.template_text is not None:   # rendered now, off the loop: the notices read it kept
+            await asyncio.to_thread(self._render_ahead)
         self.display_name = md.get("display_name") or None
         from ..catalog.entry import facility_fingerprint
 

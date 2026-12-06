@@ -53,9 +53,35 @@ def _rt() -> dict[str, Any]:
     return template_render.client_runtime()
 
 
-def _endpoint(text: str, wire: dict[str, Any], runtime: dict[str, Any]) -> dict[str, Any]:
-    """What globus-compute-endpoint 4.18 renders (endpoint/config/utils.py, render_config_user_template) for `wire`,
-    sent with `runtime`: every string JSON-quoted, the runtime as `_GC.user_runtime` and as `user_runtime`."""
+class EndpointDeprecatedVar:
+    """globus-compute-endpoint 4.15–4.18's DeprecatedTemplateVar (endpoint/config/utils.py), as it behaves: what the
+    endpoint passes as the BARE `user_runtime`, `parent_config` and `mapped_identity` (its warning left out). Kept here,
+    apart from hpc-bridge's own copy, so the reference render does not lean on the code it checks."""
+
+    def __init__(self, name: str, data: Any) -> None:
+        self.name, self.data = name, data
+
+    def __getattr__(self, key: str) -> Any:
+        d, val = self.data, None
+        if d:
+            try:
+                val = d[key]
+            except TypeError:
+                val = getattr(d, key)
+        return val
+
+    def __bool__(self) -> bool:
+        return bool(self.data)
+
+    def __str__(self) -> str:
+        return str(self.data)
+
+
+def _endpoint(text: str, wire: dict[str, Any], runtime: dict[str, Any], version: str = "4.18.0") -> dict[str, Any]:
+    """What globus-compute-endpoint renders (endpoint/config/utils.py, render_config_user_template) for `wire`, sent
+    with `runtime`: every string JSON-quoted; from 4.15 `_GC` (its `user_runtime` the runtime, as a mapping) and the
+    bare names as DeprecatedTemplateVar (fix round 3: the helper had passed the bare `user_runtime` as a plain dict);
+    before 4.15 the bare `user_runtime` a mapping and no `_GC`."""
     import jinja2
     import yaml
     from jinja2.sandbox import SandboxedEnvironment
@@ -63,10 +89,21 @@ def _endpoint(text: str, wire: dict[str, Any], runtime: dict[str, Any]) -> dict[
     env = SandboxedEnvironment(undefined=jinja2.StrictUndefined)
     env.filters["shell_escape"] = template_render._shell_escape
     rt = template_render._quoted(runtime)
-    gc = {"parent_config": {}, "mapped_identity": {}, "user_runtime": rt, "env": {}}
-    out = env.from_string(text).render(**template_render._quoted(wire), _GC=gc, user_runtime=rt, parent_config={},
-                                       mapped_identity={})
+    if tuple(int(p) for p in version.split(".")[:2]) < (4, 15):
+        out = env.from_string(text).render(**template_render._quoted(wire), user_runtime=rt, parent_config={},
+                                           mapped_identity={})
+    else:
+        gc = {"parent_config": {}, "mapped_identity": {}, "user_runtime": rt, "env": {}}
+        out = env.from_string(text).render(**template_render._quoted(wire), _GC=gc,
+                                           user_runtime=EndpointDeprecatedVar("user_runtime", rt),
+                                           parent_config=EndpointDeprecatedVar("parent_config", {}),
+                                           mapped_identity=EndpointDeprecatedVar("mapped_identity", {}))
     return yaml.safe_load(out) or {}
+
+
+# the endpoint version each live fixture was read from (its line-1 header)
+VERSION = {"ncsa-delta": "4.19.0", "anvil": "4.16.0", "stock-4.18": "4.18.0", "alcf-polaris": "4.9.0",
+           "globus-cluster": "4.15.0"}
 
 
 def _main_thread_renders(monkeypatch) -> list[bool]:
@@ -99,14 +136,16 @@ def test_a_the_runtime_rendered_with_is_what_the_sdk_sends_computed_once():
 def test_a_where_hpc_bridge_submits_a_live_template_renders_as_its_endpoint_renders_it(name, wire):
     """Red on 0ff4260: Delta (line 57, `{% if _GC.user_runtime is defined %}`), Anvil (line 8, `{% set major, minor,
     micro = user_runtime.python.version_tuple %}`) and the stock 4.18 template were refused outright."""
-    assert template_render.render(_live(name), wire, runtime=_rt()) == _endpoint(_live(name), wire, _rt())
+    v = VERSION[name]   # round 3: the bare `user_runtime` is passed as the endpoint's version passes it
+    assert template_render.render(_live(name), wire, runtime=_rt(), endpoint_version=v) == _endpoint(
+        _live(name), wire, _rt(), v)
 
 
 @pytest.mark.parametrize("name", ["ncsa-delta", "anvil", "stock-4.18"])
 def test_a_the_idle_exit_the_notices_read_comes_from_delta_anvil_and_the_stock_template(name):
     """Red on 0ff4260: none of the three rendered, so the notices said nothing fixes their user endpoint's idle exit
     (each sets idle_heartbeats_soft: 10 at the engine's 30 s)."""
-    assert handoff.uep_exit_of(_live(name), {}, runtime=_rt()) == (10, 30.0, 360)
+    assert handoff.uep_exit_of(_live(name), {}, runtime=_rt(), endpoint_version=VERSION[name]) == (10, 30.0, 360)
 
 
 async def test_a_a_facility_session_reads_delta_s_idle_exit(tmp_path, monkeypatch):
@@ -194,7 +233,8 @@ def test_a_with_the_runtime_given_the_template_may_decide_on_it_and_the_rest_sta
     for text in ("{% set _rt = _GC.user_runtime %}\n" + _branch(f"_rt.python.version_tuple[0] == {major}", 4, 1),
                  _branch(f"_GC['user_runtime'].python.version_tuple[0] == {major}", 4, 1),
                  _branch("user_runtime.globus_compute_sdk_version | length > 2", 4, 1)):
-        assert handoff.read(template_render.render(text, WIRE, runtime=_rt()), "nodes_per_block", 1) == 4, text
+        assert handoff.read(template_render.render(text, WIRE, runtime=_rt(), endpoint_version="4.18.0"),
+                            "nodes_per_block", 1) == 4, text
     printed = _tmpl().replace("{{ max_blocks | default(1) }}", "{{ _GC.env.MAXB }}")
     assert handoff.read(template_render.render(printed, WIRE, runtime=_rt()), "max_blocks", 1) is handoff._UNSET
 
@@ -342,7 +382,7 @@ def test_sf4_a_directive_the_config_sends_itself_is_counted_by_the_terms_not_ref
     ("ncsa-delta", SLURM_WIRE, "slurm"), ("anvil", SLURM_WIRE, "slurm"), ("alcf-polaris", POLARIS_WIRE, "pbs"),
     ("globus-cluster", SLURM_WIRE, "slurm")])
 def test_sf4_no_live_template_s_own_default_is_refused(name, wire, scheduler):
-    cfg = template_render.render(_live(name), wire, runtime=_rt())
+    cfg = template_render.render(_live(name), wire, runtime=_rt(), endpoint_version=VERSION[name])
     assert handoff.template_directive(cfg, wire, scheduler) is None
 
 
