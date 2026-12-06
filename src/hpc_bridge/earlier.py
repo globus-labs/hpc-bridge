@@ -42,7 +42,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
-from . import binding, config, notices, scheduler_ops
+from . import binding, config, scheduler_ops
 from .catalog.entry import CatalogEntry
 from .context import (
     AppCtx,
@@ -57,6 +57,23 @@ from .facility.remote import block_number
 from .ledger import Ledger, NetworkFilesystemError, Owner
 from .lifecycle import EndpointState
 from .models import EndpointStatus, ShellOutcome
+from .notices.earlier import (
+    _EARLIER_ASK,
+    _earlier_beside_note,
+    _earlier_cold_lead,
+    _earlier_cold_leads,
+    _earlier_live_stop,
+    _earlier_mep_note,
+    _earlier_note,
+    _earlier_record_off,
+    _earlier_record_unread,
+    _earlier_released_note,
+    _earlier_reused_note,
+    _earlier_unreachable,
+    _earlier_unread_stop,
+    _earlier_unrecorded,
+    _earlier_user_cancel,
+)
 
 # A read of the scheduler this recent stands for the spend question and the billed start that follow it.
 VIEW_TTL_S = 60.0
@@ -610,10 +627,10 @@ def _why_not(app: AppCtx, b: EarlierBlock, uec: dict) -> str | None:
 def _note(app: AppCtx, blocks: list[EarlierBlock], uec: dict, *, unread: str | None = None, ask: bool = False) -> str:
     ssh = [(b, _why_not(app, b, uec)) for b in blocks if not b.mep]
     mep = [b for b in blocks if b.mep]
-    out = notices._earlier_note(app, ssh, unread=unread) if ssh else ""
-    out += "".join(notices._earlier_mep_note(b, b.scheduler or _scheduler(app)) for b in mep)
+    out = _earlier_note(app, ssh, unread=unread) if ssh else ""
+    out += "".join(_earlier_mep_note(b, b.scheduler or _scheduler(app)) for b in mep)
     if ask and out:
-        out += notices._EARLIER_ASK
+        out += _EARLIER_ASK
     return out
 
 
@@ -631,7 +648,7 @@ def _unrecordable(app: AppCtx) -> str | None:
 
 def _off_note(app: AppCtx) -> str:
     why = _unrecordable(app)
-    return notices._earlier_record_off(why) if why is not None else ""
+    return _earlier_record_off(why) if why is not None else ""
 
 
 def connect_note(app: AppCtx) -> str:
@@ -650,7 +667,7 @@ def unread_note(app: AppCtx) -> str:
     """While the record itself could not be read: that it could not, and that an earlier block may still bill — never
     nothing (review round 4: connect said "Nothing is started or billed yet" while job 40 ran)."""
     view = _view(app)
-    return notices._earlier_record_unread(view.unread) if view is not None and view.record_unread else ""
+    return _earlier_record_unread(view.unread) if view is not None and view.record_unread else ""
 
 
 def unrecorded_note(rt: ShapeRuntime) -> str:
@@ -659,7 +676,7 @@ def unrecorded_note(rt: ShapeRuntime) -> str:
     if rt.unrecorded is None:
         return ""
     why, rt.unrecorded = rt.unrecorded, None
-    return notices._earlier_unrecorded(why)
+    return _earlier_unrecorded(why)
 
 
 def receipt(app: AppCtx, rt: ShapeRuntime) -> str:
@@ -667,18 +684,18 @@ def receipt(app: AppCtx, rt: ShapeRuntime) -> str:
     billing beside it."""
     if rt.earlier_reused is not None:
         b, rt.earlier_reused = rt.earlier_reused, None
-        return notices._earlier_reused_note(b)
+        return _earlier_reused_note(b)
     # (not the block this confirmation landed on — a facility endpoint's same config is that block)
     beside = [b for b in _billing(app) if b.job_ids and rt.block.job not in b.job_ids
               and _second(app, b, rt.user_endpoint_config)]
-    return notices._earlier_beside_note(beside) if beside else ""
+    return _earlier_beside_note(beside) if beside else ""
 
 
 def handoff_note(app: AppCtx) -> str:
     """export_handoff's words for an earlier server's block still billing on the endpoint: its billed canary starts a
     block beside it (review round 1, as the spend question names it)."""
     blocks = [b for b in _billing(app) if b.job_ids]
-    return notices._earlier_handoff_note(blocks) if blocks else ""
+    return _earlier_beside_note(blocks, handoff=True) if blocks else ""
 
 
 def released_note(app: AppCtx, eid: str, detail: str) -> str:
@@ -688,7 +705,7 @@ def released_note(app: AppCtx, eid: str, detail: str) -> str:
         return ""
     ids = set(scheduler_ops._released_jobs(detail))
     theirs = [j for b in view.blocks for j in b.job_ids if j in ids]
-    return notices._earlier_released_note(theirs) if theirs else ""
+    return _earlier_released_note(theirs) if theirs else ""
 
 
 # --- a facility endpoint: named from the record --------------------------------------------------------------------
@@ -716,14 +733,14 @@ def mep_left(app: AppCtx, eid: str | None) -> str:
     if problem is not None:   # fail closed: said, and no billed block starts here until it reads (review round 4)
         why = f"the record of billed blocks could not be read ({problem})"
         app.earlier[eid] = EarlierView(at=time.monotonic(), unread=why, record_unread=True)
-        return notices._earlier_record_unread(why)
+        return _earlier_record_unread(why)
     blocks = [_block(r, verified=False) for r in rows if r.get("mep") and _whose(app, r) == "earlier"]
     app.earlier[eid] = EarlierView(at=time.monotonic(), blocks=tuple(blocks))
     if not blocks:
         return ""
     have = {(b.endpoint_id, b.job) for b in app.left_blocks if b.job}
     app.left_blocks += [_left(b) for b in blocks if (b.endpoint_id, b.job) not in have or not b.job]
-    return "".join(notices._earlier_mep_note(b, b.scheduler or _scheduler(app)) for b in blocks)
+    return "".join(_earlier_mep_note(b, b.scheduler or _scheduler(app)) for b in blocks)
 
 
 # --- a stop with no endpoint bound ------------------------------------------------------------------------------------
@@ -795,7 +812,7 @@ async def stop_cold(app: AppCtx, stop: Stopper, ask: Asker | None = None,
     theirs — even when none can be reached — before anything is changed anywhere."""
     rows, whose, problem = _to_stop(app)
     if problem is not None:
-        return EndpointStatus(status="draining", block_state="cold", notice=notices._earlier_unread_stop(problem))
+        return EndpointStatus(status="draining", block_state="cold", notice=_earlier_unread_stop(problem))
     if not rows:
         return None
     async with app.lock:
@@ -859,9 +876,9 @@ async def _target(app: AppCtx, eid: str, recs: list[dict], whose: dict,
     if held:
         here = all(whose[(eid, r["request"])] == "live" for r in held)
         blocks = [_block(r, verified=False) for r in held]
-        notice = notices._earlier_live_stop(blocks, here=here)
+        notice = _earlier_live_stop(blocks, here=here)
         if not here:   # another machine's: the user can still end it by its id
-            notice += notices._earlier_user_cancel(blocks, recs[-1].get("scheduler"), host)
+            notice += _earlier_user_cancel(blocks, recs[-1].get("scheduler"), host)
         if problem is not None:
             notice += f" The record of billed blocks could not be read again ({problem})."
         t.part = EndpointStatus(status="draining", block_state="warm", endpoint_id=eid,
@@ -905,7 +922,7 @@ def _led(reach: list[_Target], q: EndpointStatus) -> EndpointStatus:
     """The caller's own question (`also`) asked alone, led by what the record names where this stop goes: the blocks
     its answer releases (as an endpoint's own question was when the swarms were asked there: review round 1)."""
     leads = [([_block(r, verified=False) for r in t.recs], t.recs[-1].get("facility"), t.eid) for t in reach]
-    q.notice = notices._earlier_cold_leads(leads) + (q.notice or "")
+    q.notice = _earlier_cold_leads(leads) + (q.notice or "")
     q.block_job_id = q.block_job_id or next((b.job for blocks, _f, _e in leads for b in blocks if b.job), None)
     return q
 
@@ -920,7 +937,7 @@ def _cold_part(t: _Target, st: EndpointStatus | None) -> EndpointStatus | None:
         return t.part
     blocks = [_block(r, verified=False) for r in t.recs]
     if any(b.mep for b in blocks):   # a facility endpoint: no cancel channel; its answer names what may still bill
-        st.notice = notices._earlier_cold_lead(blocks, t.recs[-1].get("facility"), t.eid, reached=None) + (
+        st.notice = _earlier_cold_lead(blocks, t.recs[-1].get("facility"), t.eid, reached=None) + (
             st.notice or "")
         return st
     out = st.model_copy()
@@ -933,7 +950,7 @@ def _cold_part(t: _Target, st: EndpointStatus | None) -> EndpointStatus | None:
         out.notice = (f"{out.notice or ''} The stop could not first read what of ours can still bill there "
                       f"({t.ask_error}): spend is NOT confirmed stopped — call stop_endpoint again.").strip()
     ok = out.status == "down" and out.spend_stopped is True
-    out.notice = notices._earlier_cold_lead(blocks, t.recs[-1].get("facility"), t.eid, reached=reached
+    out.notice = _earlier_cold_lead(blocks, t.recs[-1].get("facility"), t.eid, reached=reached
                                             ) + (out.notice or "")
     if not ok and st.status not in ("up", "needs_confirmation"):
         out.status = "draining"   # not reached, not confirmed, or work kept: never `down`
@@ -941,7 +958,7 @@ def _cold_part(t: _Target, st: EndpointStatus | None) -> EndpointStatus | None:
             out.spend_stopped = None
             if "NOT confirmed" not in out.notice:
                 out.notice += " Spend is NOT confirmed stopped for the block on record."
-            out.notice += notices._earlier_user_cancel(blocks, t.recs[-1].get("scheduler"), _host(t.recs))
+            out.notice += _earlier_user_cancel(blocks, t.recs[-1].get("scheduler"), _host(t.recs))
     out.block_job_id = st.block_job_id or next((b.job for b in blocks if b.job), None)
     return out
 
@@ -1028,7 +1045,7 @@ def _unreachable(blocks: list[EarlierBlock], facility: str | None, eid: str, hos
                  why: str) -> EndpointStatus:
     return EndpointStatus(status="draining", block_state="warm", endpoint_id=eid,
                           block_job_id=next((b.job for b in blocks if b.job), None),
-                          notice=notices._earlier_unreachable(blocks, facility, eid, host, why))
+                          notice=_earlier_unreachable(blocks, facility, eid, host, why))
 
 
 def _combined(parts: list[EndpointStatus]) -> EndpointStatus:

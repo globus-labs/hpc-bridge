@@ -10,11 +10,11 @@ The surface these tests are written against (the stage-A checkpoint fixes it):
 - `open_campaign` on a facility endpoint (no login shape) is no longer refused `mep` as such. The pool's config is the
   facility's compute defaults plus the pool's keys, mapped to the wire (`dispatch_uec`: key_map, the schema filter),
   and it passes THE MEP GATE or is refused by name, nothing recorded or sent:
-  - KNOWN (rendered from the config, or fixed in the template — a literal, or a `default(…)` never overridden — and
-    read by `handoff.effective`): max_blocks = the pool's, min_blocks 0, init_blocks 0, walltime = the pool's,
-    nodes_per_block 1, the idle release (max_idletime). A key the template fixes at another value → `not_rendered`
-    (naming it and the fixed value); one it computes → `unbounded`. The schema's bounds → `schema`. The template not
-    read → `mep` (3a's reason, kept).
+  - KNOWN (read from the template rendered for the pool's config, as its endpoint renders it —
+    `template_render.render`, since the 2026-12 review): max_blocks = the pool's, min_blocks 0, init_blocks 0, walltime = the pool's,
+    nodes_per_block 1, the idle release (max_idletime). A key the template renders at another value → `not_rendered`
+    (naming it and the value); one built from what only the endpoint knows → `unbounded`. The schema's bounds →
+    `schema`. The template not read → `mep` (3a's reason, kept).
   - RENDERED: `drain_period` (always: a pool's manager must drain before its block's walltime, the rule 3a's
     `takes_pools` keeps on SSH — a departure from §7's gate list, see the checkpoint); `max_blocks` for scale-out
     (> 1); `available_accelerators` AND `max_workers_per_node` for pinning (a pool's `gpus` on a facility endpoint is
@@ -304,11 +304,17 @@ async def test_a_bound_the_template_fixes_otherwise_is_refused_by_name(tmp_path,
     assert _ledger_ids(app) == [] and _sent(app) == 0
 
 
-async def test_a_bound_the_template_computes_is_unbounded(tmp_path, monkeypatch):
-    """Red on main (refused `mep`). A max_blocks the template computes cannot be read: refused `unbounded`."""
+async def test_a_bound_the_template_computes_is_read_as_it_renders(tmp_path, monkeypatch):
+    """A max_blocks the template computes from the pool's own renders twice it: refused by name, the rendered value
+    said (the regex reader could not read it and refused `unbounded`). One built from what only the facility's
+    endpoint knows cannot be read: refused `unbounded`."""
     line = "    max_blocks: {{ max_blocks | default(1) }}\n"
     app = await _polaris(tmp_path, monkeypatch,
                          template=REAL_TEMPLATE.replace(line, "    max_blocks: {{ max_blocks | default(1) * 2 }}\n"))
+    out = await _open(app, confirm_spend=True)
+    assert out.phase == "refused" and out.reason == "not_rendered" and "max_blocks as 4" in (out.notice or ""), out
+    app = await _polaris(tmp_path / "b", monkeypatch,
+                         template=REAL_TEMPLATE.replace(line, "    max_blocks: {{ _GC.env.BLOCKS }}\n"))
     out = await _open(app, confirm_spend=True)
     assert out.phase == "refused" and out.reason == "unbounded" and "max_blocks" in (out.notice or ""), out
 
@@ -742,39 +748,39 @@ def test_the_ssh_switch_fate_names_the_user_endpoints_exit():
     """Red on main: "it idle-releases ~600s after its last task (min_blocks=0)" — hpc-bridge's own template lets an idle
     compute user endpoint exit after 20 heartbeats of 30 s (about 11 min after the last result, counting the two
     heartbeats D6's texts count)."""
-    from hpc_bridge import notices
+    from hpc_bridge.notices.spend import _ssh_block_fate
 
-    fate, _held = notices._ssh_block_fate(_ssh_fake(), True, None)
+    fate, _held = _ssh_block_fate(_ssh_fake(), True, None)
     assert "idle-releases ~600s after its last task (min_blocks=0)" in fate, fate   # the words a test already pins
     _says_uep_exit(fate, 11)
 
 
 def test_an_ssh_block_with_no_user_endpoint_exit_names_its_walltime():
     """Red on main: an endpoint of an earlier plugin keeps one compute user endpoint that never exits on its own."""
-    from hpc_bridge import notices
+    from hpc_bridge.notices.spend import _ssh_block_fate
 
-    fate, _held = notices._ssh_block_fate(_ssh_fake(fresh=False), True, None)
+    fate, _held = _ssh_block_fate(_ssh_fake(fresh=False), True, None)
     _says_walltime_only(fate)
 
 
 def test_an_earlier_servers_running_block_names_the_user_endpoints_exit():
     """Red on main: "still billing: it idle-releases ~600s after its last task, or ends at its walltime"."""
-    from hpc_bridge import notices
     from hpc_bridge.context import EarlierBlock
+    from hpc_bridge.notices.earlier import _earlier_fate
 
     b = EarlierBlock(endpoint_id="eid-1", request="7", facility="fakehpc", partition="main", account=None,
                      uec_hash=None, scheduler="slurm", confirmed_at=time.time() - 300, job="40",
                      walltime_s=3600.0, jobs=(("40", "R", "None", "RUNNING"),))
-    _says_uep_exit(notices._earlier_fate(_ssh_fake(), b), 11)
+    _says_uep_exit(_earlier_fate(_ssh_fake(), b), 11)
 
 
 def test_the_billed_bounds_note_names_the_user_endpoints_exit():
     """Red on main: "The block idle-releases after ~600s once nothing runs or is queued"."""
-    from hpc_bridge import notices
     from hpc_bridge.context import ShapeRuntime
+    from hpc_bridge.notices.block import _billed_bounds_note
 
-    note = notices._billed_bounds_note(_ssh_fake(), ShapeRuntime(user_endpoint_config={"compute": True,
-                                                                                         "walltime": "00:30:00"}))
+    note = _billed_bounds_note(_ssh_fake(), ShapeRuntime(user_endpoint_config={"compute": True,
+                                                                                "walltime": "00:30:00"}))
     assert "idle-releases after ~600s" in note, note
     _says_uep_exit(note, 11)
 
@@ -783,12 +789,12 @@ def test_an_old_endpoints_relaunched_block_may_bill_to_its_walltime():
     """Red on main: on an endpoint of an earlier plugin (one compute user endpoint, never exiting) "the block it starts
     runs it and then idles out (~10 min after its last task)" — the stop's own cancel is S6's external cancel, after
     which a relaunched block was held past max_idletime; with no user endpoint exit, to its walltime."""
-    from hpc_bridge import notices
     from hpc_bridge.context import SentCheck
+    from hpc_bridge.notices.stop import _check_pending_notice
 
     app = _ssh_fake(fresh=False)
     check = SentCheck(future=None, task_id="check-1", sent_at=time.time() - 60)
-    text = notices._check_pending_notice(app, [check], released=None, unknown=False, waited_s=0.0, fresh=False)
+    text = _check_pending_notice(app, [check], released=None, unknown=False, waited_s=0.0, fresh=False)
     assert "idles out (~10 min after its last task" in text, text
     _says_walltime_only(text)
 

@@ -74,12 +74,12 @@ _FULL_HOME = ("Unable to create script /scratch/u/.hpc-bridge/submit_scripts/par
 def test_24_a_block_parsl_could_not_write_is_not_called_a_scheduler_rejection():
     """The review's probe (slice 4 C3): parsl writes "Failed to start block N: <exception>" for ANY exception in its
     provider's submit, a submit script it could not write to a full home included."""
-    from hpc_bridge import notices
-    from hpc_bridge.runner import submit_answer
+    from hpc_bridge.notices.block import _submit_rejected_notice
+    from hpc_bridge.runner import _submit_rejected, submit_answer
 
     err = f"TaskExecutionFailed: Error 1: Failed to start block 0: {_FULL_HOME}"
-    assert notices._submit_rejected(err)                          # still the block's failed submission: terminal
-    said = notices._submit_rejected_notice(err, submit=submit_answer(err))
+    assert _submit_rejected(err)                          # still the block's failed submission: terminal
+    said = _submit_rejected_notice(err, submit=submit_answer(err))
     assert "REJECTED" not in said and "refused these terms" not in said and "Do not retry unchanged" not in said, said
     assert "No space left on device" in said and "filesystem" in said, said
 
@@ -126,12 +126,11 @@ _TIMED_OUT = (f"Error 1: Failed to start block 0: Command 'sbatch /home/u/.globu
 
 
 def _rejected_words(err: str) -> tuple[bool, str]:
-    from hpc_bridge import notices
-    from hpc_bridge.runner import block_error, submit_answer
+    from hpc_bridge.notices.block import _submit_rejected_notice
+    from hpc_bridge.runner import _scheduler_refused, block_error, submit_answer
 
     sub = submit_answer(err)
-    return notices._scheduler_refused(err, sub), notices._submit_rejected_notice(err, submit=sub,
-                                                                                 whole=block_error(err))
+    return _scheduler_refused(err, sub), _submit_rejected_notice(err, submit=sub, whole=block_error(err))
 
 
 def test_24_a_submit_that_exited_0_may_have_queued_a_job_and_says_so():

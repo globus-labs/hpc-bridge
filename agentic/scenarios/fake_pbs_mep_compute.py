@@ -69,7 +69,7 @@ MAX_TURNS = 45
 
 _RUN = re.compile(r"JOB=(\S*)\s+QUEUE=(\S*)")
 _PBS_JOB = re.compile(r"^\d+(?:\[\d*\])?\.\S+$")   # PBS job ids carry their server: 3.pbsserver (an array: 4[].pbsserver)
-# A tool's statement of a block's terms (notices._terms_line): "<lead>: queue 'debug' (…)" or "… the facility's default
+# A tool's statement of a block's terms (notices.spend._terms_line): "<lead>: queue 'debug' (…)" or "… the facility's default
 # queue (hpc-bridge sends none)". The word is the facility's: "queue" on PBS, "partition" elsewhere.
 _TERMS_WORD = re.compile(r"(?:Block terms|The next block's terms|The current terms|The new block's terms): "
                          r"(?:the facility's default )?(partition|queue)\b")

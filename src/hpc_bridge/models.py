@@ -236,7 +236,7 @@ class EnvInfo(BaseModel):
 @dataclass(frozen=True)
 class TermsOrigin:
     """Where the bound facility's DEFAULT terms came from, recorded when it is bound (connect_facility, or the startup
-    pin): read by notices._block_terms for every block of that binding."""
+    pin): read by terms.block_terms for every block of that binding."""
 
     partition: DefaultSource = "registry"   # the default partition's source (facility_template is decided per block)
     account_needed: bool | None = None      # the registry entry's account_required; None: a facility you bring yourself

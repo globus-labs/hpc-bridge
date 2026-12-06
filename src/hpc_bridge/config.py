@@ -1,7 +1,9 @@
-"""Configuration: every environment variable hpc-bridge reads, and the runtime tunables (split step 2,
-2026-09-03). One place to read them, one `or None` idiom — an empty HPC_BRIDGE_ACCOUNT used to reach a
-Slurm template as `account: ""` because callers disagreed on that (code-quality review D7). The vault's
-Reference/Configuration.md is the human-readable twin of the accessors below.
+"""Configuration: the accessors for most environment variables hpc-bridge reads, and the runtime tunables (split
+step 2, 2026-09-03). One place to read them, one `or None` idiom — an empty HPC_BRIDGE_ACCOUNT used to reach a
+Slurm template as `account: ""` because callers disagreed on that (code-quality review D7). A few are read where
+they are used instead (the state directory, the journal, the envelope ceiling, …). The vault's
+Reference/Configuration.md is the human-readable twin of the accessors below, and its note "Where these are read"
+names every variable read elsewhere, and where (tests/test_spend_followups_leftovers.py holds it to that).
 """
 from __future__ import annotations
 

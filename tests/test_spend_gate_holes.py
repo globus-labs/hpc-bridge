@@ -17,12 +17,15 @@ from pathlib import Path
 import pytest
 from globus_compute_sdk.errors import TaskExecutionFailed
 
-from hpc_bridge import binding, connect, notices, scheduler_ops, server, warmth
+from hpc_bridge import binding, connect, scheduler_ops, server, warmth
 from hpc_bridge.context import LeftBlock
 from hpc_bridge.facility.mep import MEPFacility
 from hpc_bridge.facility.remote import SlurmFacility
 from hpc_bridge.lifecycle import EndpointState
 from hpc_bridge.models import FacilityDetails, ShellOutcome
+from hpc_bridge.notices.block import _allocating_notice
+from hpc_bridge.notices.phrases import _left_block_clause
+from hpc_bridge.notices.spend import _needs_account_notice, _switch_fate, _unapplied_presets_note
 from hpc_bridge.profile import Profile
 from hpc_bridge.runner import CanaryResult
 from hpc_bridge.server import AppCtx, _ensure_endpoint_up, _poll_task, _run_shell, _shape_runtime, _stop_endpoint
@@ -120,8 +123,8 @@ async def test_the_needs_account_notice_points_an_ssh_user_at_the_login_shape(mo
     # ...and a facility endpoint's keeps pointing at the facility's own tool or portal (no login shape there)
     mep = AppCtx(facility=MEPFacility.from_entry(fake_mep_entry(account_required=True), client_factory=_Status),
                  profile=Profile())
-    assert "shape='login'" not in server._needs_account_notice(mep)
-    assert "allocation tool or portal" in server._needs_account_notice(mep)
+    assert "shape='login'" not in _needs_account_notice(mep)
+    assert "allocation tool or portal" in _needs_account_notice(mep)
 
 
 # --- the env presets apply only to the facility HPC_BRIDGE_MACHINE names --------------------------------------------
@@ -197,7 +200,7 @@ def test_both_presets_unused_read_as_one_clause(monkeypatch):
     monkeypatch.setenv("HPC_BRIDGE_ACCOUNT", "secret-project")
     monkeypatch.setenv("HPC_BRIDGE_PARTITION", "gpu")
     monkeypatch.delenv("HPC_BRIDGE_MACHINE", raising=False)
-    note = notices._unapplied_presets_note(named=False, facility_endpoint=True, own_partition=False)
+    note = _unapplied_presets_note(named=False, facility_endpoint=True, own_partition=False)
     assert note == ("(HPC_BRIDGE_ACCOUNT and HPC_BRIDGE_PARTITION apply only to the facility HPC_BRIDGE_MACHINE names, "
                     "and HPC_BRIDGE_MACHINE is unset, so they were not used here.) ")
 
@@ -220,7 +223,7 @@ def test_details_win_over_the_partition_preset_of_the_machine_they_define(monkey
         ssh_host="login.example.edu", interface="ib0", env_setup="module load x", scratch_root="/scratch/{user}",
         partition="batch"))
     assert binding._facility_from_entry(entry, account="").profile.partition == "batch"
-    assert notices._unapplied_presets_note(named=True, facility_endpoint=False, own_partition=True) == (
+    assert _unapplied_presets_note(named=True, facility_endpoint=False, own_partition=True) == (
         "(HPC_BRIDGE_PARTITION gives way to the partition given in details=, so it was not used here.) ")
 
 
@@ -704,10 +707,10 @@ def test_a_reconnect_and_a_switch_name_a_left_block_in_the_same_words(kind):
     fac = MEPFacility.from_entry(fake_mep_entry(), client_factory=_Status)
     fac.scheduler = "pbs"
     app = AppCtx(facility=fac, profile=Profile())
-    clause = notices._left_block_clause(left, "pbs")
+    clause = _left_block_clause(left, "pbs")
     assert clause in connect._prior_note(0.0, left, "pbs", same=True, old_mep=True)
-    switch = notices._left_block_clause(left, "pbs", subject="that block")
-    assert switch[1:] in notices._switch_fate(app, left, confirmed=False)       # (capitalised there)
+    switch = _left_block_clause(left, "pbs", subject="that block")
+    assert switch[1:] in _switch_fate(app, left, confirmed=False)       # (capitalised there)
     assert clause.split("was not cancelled")[1] == switch.split("was not cancelled")[1]
     assert ("`qdel 7.pbs01` on that facility ends it" in clause) is (kind == "block")
     assert ("a block the facility starts for it bills" in clause) is (kind == "check")
@@ -747,7 +750,7 @@ async def test_a_held_pilot_offers_details_only_for_a_facility_you_bring(rows):
 
 
 def test_the_agent_facing_texts_promise_no_directive_a_registry_facility_cannot_take():
-    late = notices._allocating_notice("gpuA40x4", 480, facility_mep=True)
+    late = _allocating_notice("gpuA40x4", 480, facility_mep=True)
     assert "scheduler_options" not in late and "cannot add to a facility endpoint's block yet" in late
     desc = FacilityDetails.model_fields["scheduler_options"].description or ""
     assert "Polaris" not in desc and "filesystems directive" in desc
