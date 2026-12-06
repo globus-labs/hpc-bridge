@@ -1399,8 +1399,9 @@ async def _open_in(app: AppCtx, e: dict[str, Any], plan: _Plan, *, limit_blocks:
                                       f"{plan.unit} "
                                       f"({plan.terms.basis}) and {jobs.fig_down(info.remaining)} of "
                                       f"{fig(info.cap)} is left "
-                                      f"({exc}). Ask the user to raise the envelope's cap or for a smaller pool — do "
-                                      "not split the work to fit. Nothing was opened."))
+                                      f"({exc}). open_campaign cannot raise this envelope's cap. Ask the user for a "
+                                      "smaller pool (fewer max_blocks) or to wait for the envelope's other work to "
+                                      "end — do not split the work to fit. Nothing was opened."))
     except EnvelopeError as exc:
         return CampaignResult(phase="needs_confirmation", reason="envelope_limit", terms=plan.terms,
                               envelope=jobs.envelope_info(app, led.envelope(e["id"]) or e),

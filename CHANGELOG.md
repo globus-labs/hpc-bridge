@@ -6,6 +6,28 @@ installed plugin only when that version changes); git tags mark releases.
 ## Unreleased
 
 ### Fixed
+- **Words that misled an agent, as the user decided on 2026-12-06** (vault `Concepts/Cost control.md`,
+  `Modules/pool.md`, `jobs.md`, `swarm.md`, `connect.md`, `models.md`; proofs `tests/test_words_20261206.py`).
+  - **A same-session reconnect says it is the same endpoint.** By #78's design, a connect that reattaches to the
+    endpoint this session started answers `reused: false`. Asked "was the existing endpoint REUSED or a new one set
+    up?", two gpt-oss agents read that as "a new endpoint was set up" (sweep 20261206-0036, P3). The bool is
+    unchanged. The note now reads "reconnected to the endpoint this session started (zero-SSH): the SAME endpoint, not
+    a new one (`reused` is true only for one from before this session)", and the field's description says what false
+    covers: a fresh set-up, or a reconnect to this session's own endpoint. The endpoint_reuse graders key on the
+    note's opening words, which stay; a harness test now pins them against the real note.
+  - **A refusal names only the ways out its own call has.** `open_campaign` cannot raise an envelope's cap: its yes
+    with `envelope={cap: …}` was exhausted again, the cap unchanged (modelling review M4, spike E1). Yet its
+    `envelope_exhausted` said "raise the envelope's cap". It now says `open_campaign` cannot raise it, and names a
+    smaller pool (fewer `max_blocks`) or waiting for the envelope's other work to end. Two more refusals named a raise
+    their call cannot do:
+    - a compute block confirmed inside an envelope now names a smaller block, or waiting for the envelope's jobs;
+    - `submit_job(adopt=…)`, which never reads a cap, now names cancelling the job, or adopting it again later.
+
+    A Jobs-mode job keeps "raise the cap (submit_job(…, envelope={cap: …}, confirm_spend=True))": that call does raise
+    it. A swarm's cap below one job's worst case now names the smallest cap to ask for, rounded up, not "raise the cap".
+  - **The limit, documented.** A campaign's budget is agreed when it opens, and `open_campaign` cannot raise its
+    envelope's cap. A cap raise for campaigns may be added later if users want one. The skill says so beside a
+    campaign's `envelope_exhausted`.
 - **The free sweep of 2026-12-06** (sweep-20261206-0036, gpt-oss-120b on pi / codex / hermes; vault `Modules/jobs.md`,
   `server.md`, `context.md`, `pool.md`, `connect.md`, `discovery.md`; proofs `tests/test_sweep_20261206.py`).
   - **Spend is never understated by the session's own provisioning block.** While a billed block provisions, its

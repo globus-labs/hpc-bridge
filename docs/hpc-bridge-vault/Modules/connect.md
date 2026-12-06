@@ -142,7 +142,11 @@ Three fresh-user sessions on globus1 showed: (1) the connect right after our own
 and reads as `reused` — which skipped the proven-cache commit forever and told the agent it had "reused an already-online
 endpoint" seconds after a fresh start. `AppCtx.bootstrapped_facilities` records the facilities THIS session bootstrapped;
 `_commit_proven_facility` skips only a reuse of an endpoint from before the session, `_reuse_note` says "reconnected to
-the endpoint this session started", and the result's `reused` flag is False for our own start. (2) Claude Code's
+the endpoint this session started", and the result's `reused` flag is False for our own start. Since 2026-12-06 the note
+goes on: "the SAME endpoint, not a new one (`reused` is true only for one from before this session)". Asked whether the
+endpoint was reused or a new one set up, two gpt-oss agents had read the false flag as "a new endpoint was set up" (sweep
+20261206-0036, P3). The user kept the bool (option b): #78's contract stands, and the endpoint_reuse graders still key on
+the note's opening words (`INTRA_SESSION_RECONNECT`, pinned against the real note in `agentic/harness`). (2) Claude Code's
 auto-memory carried a previous session's "confirmed config" into the next one and the agent registered the facility
 without asking — the proposal notice now says the confirmation must come from the user in THIS conversation and that the
 probe must not be re-run over the agent's own ssh. (3) On the silent (wait-and-continue) login path nothing named the

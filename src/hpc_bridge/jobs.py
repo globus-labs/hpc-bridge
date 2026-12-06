@@ -2861,10 +2861,13 @@ async def _adopt_existing(app: AppCtx, native: str, *, req: EnvelopeRequest, con
     job_id = _new_id("job")
     try:
         worst = _adopt_row(app, e, job_id, native, r, session=app.session_token)
-    except EnvelopeError as exc:
+    except EnvelopeError as exc:   # adopt= never reads envelope.cap: no cap raise is named (decision 2026-12-06)
+        end = f"qdel {native}" if scheduler_of(app) == "pbs" else f"scancel {native}"
         return JobStatus(phase="needs_confirmation", reason="envelope_exhausted", envelope=envelope_info(app, e),
                          notice=f"Job {native} does not fit envelope {e['id']}: {exc}. It runs on, uncounted by the "
-                                "envelope's admission; ask the user (raise the cap, or cancel it).")
+                                "envelope's admission. An adoption cannot raise the envelope's cap: ask the user "
+                                f"whether to cancel it (`{end}`) or to adopt it again once the envelope's jobs have "
+                                "ended.")
     row = _ledger(app).job(job_id) or {}
     return JobStatus(phase="queued", job=job_info(row), envelope=envelope_info(app, e),
                      notice=(f"job {native} adopted as {job_id} into envelope {e['id']} "
@@ -2942,9 +2945,9 @@ async def block_admission(app: AppCtx, shape: str, *, partition: str | None, acc
         return EndpointStatus(status="needs_confirmation", block_state="cold", endpoint_id=app.state.endpoint_id,
                               notice=(f"This block does not fit envelope {e['id']}, which binds everything hpc-bridge "
                                       f"starts: it needs up to {fig_up(worst)} {unit} and "
-                                      f"{fig_down(info.remaining)} of {fig(info.cap)} is left ({exc}). Ask the user "
-                                      "to raise the envelope's cap or to wait for its jobs to end. Nothing was "
-                                      "started."))
+                                      f"{fig_down(info.remaining)} of {fig(info.cap)} is left ({exc}). A block's "
+                                      "confirmation cannot raise the envelope's cap: ask the user for a smaller block "
+                                      "or to wait for the envelope's jobs to end. Nothing was started."))
     app.block_reserved[shape] = rid   # bound to the block this confirmation stands for (server._ensure_up_once)
     return None
 

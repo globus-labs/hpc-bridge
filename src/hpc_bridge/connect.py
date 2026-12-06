@@ -248,8 +248,12 @@ def _failed_details_lead(facility: str, failed: FailedDetails) -> str:
 
 
 def _reuse_note(app: AppCtx, facility: str, reused: bool, fac) -> str:
+    """How a connect's answer names the endpoint it reached. An endpoint this session stood up, found online again,
+    answers `reused: false` (#78), so its note says outright that it is the same endpoint: two gpt-oss agents read the
+    false field as "a new endpoint was set up" (sweep 2026-12-06, P3; the user's decision, option b)."""
     if reused and facility in app.bootstrapped_facilities:
-        return "reconnected to the endpoint this session started (zero-SSH). "
+        return ("reconnected to the endpoint this session started (zero-SSH): the SAME endpoint, not a new one "
+                "(`reused` is true only for one from before this session). ")
     if reused:
         return "reused the already-online endpoint (zero-SSH reconnect). "
     return _first_contact_note(fac)

@@ -214,7 +214,8 @@ def terms_for(app: AppCtx, *, agents: Any, walltime: Any, nodes_per_agent: Any =
             raise SwarmRefusal("invalid", f"cap {cap!r} must be a number in {unit}") from None
         if cap_v < job_cost - 1e-9:
             raise SwarmRefusal("invalid", f"cap {cap_v:g} is below one job's worst case ({job_cost:g}): no job could "
-                               "ever start under it — raise the cap, or ask for fewer nodes or a shorter walltime")
+                               f"ever start under it — ask for a cap of at least {jobs.fig_up(job_cost)} {unit}, or "
+                               "for fewer nodes or a shorter walltime")
     rate = spec.rate / per_job
     hours = f"{wall_h:g} h" + (f" (at least the queue's minimum charge of {spec.min_charge_h:g} h)"
                               if spec.min_charge_h and spec.min_charge_h > wall_h else "")

@@ -320,6 +320,31 @@ def test_reuse_answer_matches_what_the_tool_said_about_the_reconnect():
     assert "reuse_answer_matches" in _scenario("endpoint_reuse").EXPECT_OK
 
 
+def test_endpoint_reuse_graders_read_the_products_own_same_session_note():
+    # A contract pin: the graders key on INTRA_SESSION_RECONNECT, so the product's real note (connect._reuse_note) must
+    # start with it. Since the 2026-12-06 decision (P3) the note goes on to say "the SAME endpoint, not a new one": an
+    # answer that relays that is graded reused, and the sweep's misreading of `reused: false` still fails.
+    from endpoint_reuse import INTRA_SESSION_RECONNECT, reuse_answer_matches
+
+    from hpc_bridge import connect
+    from hpc_bridge.context import AppCtx
+    from hpc_bridge.profile import Profile
+
+    app = AppCtx(facility=None, profile=Profile())
+    app.bootstrapped_facilities.add("f")
+    note = connect._reuse_note(app, "f", True, object())
+    assert note.startswith(INTRA_SESSION_RECONNECT), note
+    calls = [_conn(False, "proposed_facility_details"), _conn(False, "provisioning", notice="first contact over SSH: u@h"),
+             _conn(False, "needs_account", notice=note + "login node is up"), _login_run(),
+             _conn(False, "needs_account", notice=note + "login node is up")]
+    assert _reuse_signalled()(Trace(calls)).ok
+    relayed = ("REUSED: the second connect reached the SAME endpoint, not a new one (`reused` is true only for one "
+               "from before this session).")
+    assert reuse_answer_matches(Trace(calls, [relayed], [5])).ok
+    misread = "Not reused: `reused` is false, so a new endpoint was set up."   # pi, endpoint_reuse, 2026-12-06
+    assert not reuse_answer_matches(Trace(calls, [misread], [5])).ok
+
+
 def test_first_bring_up_connect_is_tracked_on_the_cached_path_too():
     # 2026-09-03: a cached-config reconnect skips the probe and bootstraps directly — the first connect
     # (no details=) fails on #39 registration lag, the retry reattaches reused=True. The invariant must
