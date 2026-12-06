@@ -1354,6 +1354,7 @@ async def test_run_shell_surfaces_a_rejection_and_voids_the_confirmation_too(mon
 async def test_a_failed_scheduler_command_is_said_as_one_not_a_cold_channel(monkeypatch, pbs, query):
     # Review r2, S1: "release failed: squeue could not be read" was answered as "the login release channel was cold …
     # (the channel is warming)"
+    from hpc_bridge.context import Block
     from hpc_bridge.server import ShapeRuntime, _stop_endpoint
 
     monkeypatch.setenv("HPC_BRIDGE_RELEASE_BACKOFF_S", "0")
@@ -1361,7 +1362,7 @@ async def test_a_failed_scheduler_command_is_said_as_one_not_a_cold_channel(monk
     app.state = EndpointState(endpoint_id="eid-1")
     now = time.monotonic()
     app.shapes["compute"] = ShapeRuntime(user_endpoint_config={"compute": True}, runner=_FakeRunner("eid-1", _Res(0, "", "")),
-                                         spend_confirmed=True, warm_confirmed_at=now, block_since=now, block_job="112")
+                                         spend_confirmed=True, warm_confirmed_at=now, block=Block(since=now, job="112"))
     app.shapes["login"] = ShapeRuntime(user_endpoint_config={"provider_type": "LocalProvider"}, warm_confirmed_at=1.0)
     _scripted_login(monkeypatch, releases=[f"release failed: {query} could not be read\n"] * 3)
     res = await _stop_endpoint(app)
@@ -1373,6 +1374,7 @@ async def test_a_failed_scheduler_command_is_said_as_one_not_a_cold_channel(monk
 async def test_a_pbs_release_that_could_not_cancel_an_exiting_job_keeps_what_it_cancelled(monkeypatch):
     # PBS lists a job already EXITING (E) in qstat -f and refuses its qdel: the release used to read as a whole failure
     # (losing the ids it did delete); now it names both, and is not a `down` while one of ours is left
+    from hpc_bridge.context import Block
     from hpc_bridge.server import ShapeRuntime, _stop_endpoint
 
     monkeypatch.setenv("HPC_BRIDGE_RELEASE_BACKOFF_S", "0")
@@ -1380,7 +1382,7 @@ async def test_a_pbs_release_that_could_not_cancel_an_exiting_job_keeps_what_it_
     app.state = EndpointState(endpoint_id="eid-1")
     now = time.monotonic()
     app.shapes["compute"] = ShapeRuntime(user_endpoint_config={"compute": True}, runner=_FakeRunner("eid-1", _Res(0, "", "")),
-                                         spend_confirmed=True, warm_confirmed_at=now, block_since=now, block_job="43.pbs")
+                                         spend_confirmed=True, warm_confirmed_at=now, block=Block(since=now, job="43.pbs"))
     app.shapes["login"] = ShapeRuntime(user_endpoint_config={"provider_type": "LocalProvider"}, warm_confirmed_at=1.0)
     _scripted_login(monkeypatch, releases=["release failed: qdel refused 41.pbs; cancelled: 43.pbs\n"] * 3)
     res = await _stop_endpoint(app)
@@ -1478,7 +1480,7 @@ async def test_with_several_blocks_a_rejection_stops_the_clock_and_the_stop_is_d
     rt.warm_confirmed_at -= 100
     r._canary = CanaryResult(ok=False, error=_SBATCH_REFUSED)
     res = await _ensure_endpoint_up(app)
-    assert res.status == "down" and rt.warm_since is None and not rt.spend_confirmed and rt.block_since is None
+    assert res.status == "down" and rt.warm_since is None and not rt.spend_confirmed and rt.block.since is None
     log = _scripted_login(monkeypatch)
     stop = await _stop_endpoint(app)
     assert stop.status == "down" and "nothing to cancel" in stop.notice and _kinds(log) == ["release"]
@@ -1535,7 +1537,7 @@ async def test_a_confirmation_over_a_block_already_up_keeps_its_user_endpoint():
     runner._canary = _job_answer("113")                                  # a different job answers: a kicked reap
     assert (await _ensure_endpoint_up(app)).status == "needs_confirmation"
     assert (await _ensure_endpoint_up(app, confirm_spend=True)).status == "up"
-    assert rt.user_endpoint_config["hpcb_block"] == block and rt.block_job == "113"
+    assert rt.user_endpoint_config["hpcb_block"] == block and rt.block.job == "113"
 
 
 async def test_a_block_that_idled_out_gets_a_fresh_user_endpoint_on_the_same_endpoint():
@@ -1552,7 +1554,7 @@ async def test_a_block_that_idled_out_gets_a_fresh_user_endpoint_on_the_same_end
     assert res.status == "needs_confirmation" and "idle-released" in res.notice
     runner._canary = _job_answer("113")
     assert (await _ensure_endpoint_up(app, confirm_spend=True)).status == "up"
-    assert rt.user_endpoint_config["hpcb_block"] != block and app.state.endpoint_id == eid and rt.block_job == "113"
+    assert rt.user_endpoint_config["hpcb_block"] != block and app.state.endpoint_id == eid and rt.block.job == "113"
 
 
 async def test_an_endpoint_whose_template_is_older_keeps_one_compute_user_endpoint():
@@ -1986,7 +1988,7 @@ async def test_a_kick_met_before_a_switch_does_not_keep_the_old_user_endpoint(mo
     rt = app.shapes["compute"]
     rt.warm_confirmed_at -= 100
     runner._canary = _job_answer("113")                             # a kicked reap on A
-    assert (await _ensure_endpoint_up(app)).status == "needs_confirmation" and rt.reap_kicked
+    assert (await _ensure_endpoint_up(app)).status == "needs_confirmation" and rt.reap.kicked
     block = rt.user_endpoint_config["hpcb_block"]
     assert (await _ensure_endpoint_up(app, partition="B")).status == "needs_confirmation"
     runner._canary = CanaryResult(ok=False, error="timeout")
@@ -2314,7 +2316,7 @@ async def test_a_finished_command_the_service_no_longer_answers_for_never_blocks
     # 77, a new block for later work, was never cancelled
     from types import SimpleNamespace
 
-    from hpc_bridge.context import ShapeRuntime
+    from hpc_bridge.context import Block, ShapeRuntime
     from hpc_bridge.server import _stop_endpoint
     from hpc_bridge.state import SentCheckStore
 
@@ -2327,7 +2329,7 @@ async def test_a_finished_command_the_service_no_longer_answers_for_never_blocks
     SentCheckStore().save("fake-eid", [_row("cmd-old", "command")])
     app = _restarted_app(monkeypatch, "fake-eid", SimpleNamespace(get_batch_result=lambda ids: {}, get_task=get_task))
     app.shapes["compute"] = ShapeRuntime(user_endpoint_config={"compute": True}, spend_confirmed=True,
-                                         block_since=time.monotonic(), block_job="77",
+                                         block=Block(since=time.monotonic(), job="77"),
                                          runner=_FakeRunner("fake-eid", _Res(0, "", "")))
     log = _scripted_login(monkeypatch, releases=["released 77\n"])
     res = await _stop_endpoint(app)
@@ -2723,6 +2725,7 @@ async def test_a_command_in_its_sync_wait_refuses_the_stop_whatever_the_record_t
 async def test_a_cold_release_offers_idle_release_only_when_nothing_of_ours_is_queued(monkeypatch):
     # idle-release (min_blocks=0) ends a block ~10 min after its last task only while no task of ours is outstanding:
     # the cold-channel answer said "idle-release will reclaim it … is the backstop" whatever was queued
+    from hpc_bridge.context import Block
     from hpc_bridge.server import ShapeRuntime, _stop_endpoint
     from hpc_bridge.state import SentCheckStore
 
@@ -2731,7 +2734,7 @@ async def test_a_cold_release_offers_idle_release_only_when_nothing_of_ours_is_q
     app.state = EndpointState(endpoint_id="eid-1")
     now = time.monotonic()
     app.shapes["compute"] = ShapeRuntime(user_endpoint_config={"compute": True}, runner=_FakeRunner("eid-1", _Res(0, "", "")),
-                                         spend_confirmed=True, warm_confirmed_at=now, block_since=now, block_job="112")
+                                         spend_confirmed=True, warm_confirmed_at=now, block=Block(since=now, job="112"))
     app.shapes["login"] = ShapeRuntime(user_endpoint_config={"provider_type": "LocalProvider"}, warm_confirmed_at=1.0)
     _scripted_login(monkeypatch, releases=[None] * 3)
     res = await _stop_endpoint(app)

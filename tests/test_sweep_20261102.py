@@ -71,14 +71,14 @@ async def test_run_batch_right_after_a_passing_check_sends_no_second_check_that_
     from tests.test_batch_phase1 import _batch_app
     app, rt, runner = await _batch_app()
     st = await server._ensure_endpoint_up(app, "compute")     # the block is up: a worker answered this check
-    assert st.status == "up" and rt.block_since is not None, st
+    assert st.status == "up" and rt.block.since is not None, st
     sent = runner.canaries
     # the next check would outlive the canary wait — the sweep's load, on a block that is up
     runner._canary = CanaryResult(ok=False, error="timeout")
     out = await server._run_batch(app, command="echo {x}", rows=[{"x": i} for i in range(3)], task_walltime_s=60)
     assert out.batch_id and out.phase not in ("needs_confirmation", "refused"), out
     assert runner.canaries == sent, "run_batch sent a second check moments after one passed"
-    assert rt.spend_confirmed and rt.reaped is None
+    assert rt.spend_confirmed and rt.reap.why is None
 
 
 async def test_run_batch_still_checks_a_block_whose_check_is_stale():

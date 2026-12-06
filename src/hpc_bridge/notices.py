@@ -22,6 +22,7 @@ from .context import (
     DroppedConfigError,
     EarlierBlock,
     LeftBlock,
+    Rejection,
     SeenPilots,
     SentCheck,
     ShapeRuntime,
@@ -284,7 +285,7 @@ def _billed_bounds_note(app: AppCtx, rt: ShapeRuntime) -> str:
     left = _block_left_s(rt)
     if left is not None and left < ceiling:
         wall = rt.user_endpoint_config.get("walltime")
-        age = int((time.monotonic() - rt.block_since) // 60) if rt.block_since is not None else 0
+        age = int((time.monotonic() - rt.block.since) // 60) if rt.block.since is not None else 0
         # counted from the block's first answer, not the scheduler's start time: about, and it may end up to the
         # worker's start-up sooner (review round of #253)
         bound = (f"~{int(left)}s (about what is left of the block's {wall} walltime, counted from its first answer "
@@ -299,15 +300,15 @@ def _billed_bounds_note(app: AppCtx, rt: ShapeRuntime) -> str:
             "long work as a foreground task — don't detach it (a detached process isn't a Compute task).")
 
 def _block_left_s(rt: ShapeRuntime | None) -> float | None:
-    """What is left of the shape's confirmed block's walltime, from its known start (`ShapeRuntime.block_since`: dated
+    """What is left of the shape's confirmed block's walltime, from its known start (`ShapeRuntime.block.since`: dated
     by its scheduler job, so a reused block keeps its age — warmth._answering_block_since), or None when its start or
     its walltime is not known."""
-    if rt is None or rt.block_since is None:
+    if rt is None or rt.block.since is None:
         return None
     wall = _parse_hhmmss(rt.user_endpoint_config.get("walltime"))
     if not wall:
         return None
-    return max(0.0, rt.block_since + wall - time.monotonic())
+    return max(0.0, rt.block.since + wall - time.monotonic())
 
 def _idle_window_text(app: AppCtx) -> str:
     """The idle-release window as the agent should relay it: a number only when it is KNOWN. A facility endpoint's
@@ -999,59 +1000,59 @@ def _earlier_record_unread(why: str | None) -> str:
 
 def _needs_confirmation_notice(app: AppCtx, rt: ShapeRuntime, terms: BlockTerms | None = None) -> str:
     """The spend-floor notice: the block's terms first (queue and account with their sources, size, walltime), then why
-    spend is asked again if it is, then what to do. After a reap a check found (`reap_kicked`), a replacement may
+    spend is asked again if it is, then what to do. After a reap a check found (`reap.kicked`), a replacement may
     already be starting, so it does not say nothing was started. The size is the block's own (its config), not the
     never-set profile default (review 2026-09-05 #6b)."""
     terms = terms or _block_terms(app, rt)
-    started = "Spend not yet confirmed. " if rt.reap_kicked else "Spend not yet confirmed: nothing was started. "
+    started = "Spend not yet confirmed. " if rt.reap.kicked else "Spend not yet confirmed: nothing was started. "
     return _terms_line(app, terms) + _reask_prefix(app, rt) + started + _spend_floor_guidance(app, terms)
 
 def _reask_prefix(app: AppCtx | None, rt: ShapeRuntime | None) -> str:
     """Why spend is being asked AGAIN: the confirmation covered one block, and that block is gone — or the partition or
-    account has changed since (`rt.switched_terms`), which is a different block, unless it is back to the terms the
-    confirmation covered. A block a facility-endpoint switch left is named either way (`rt.switch_left`), while it may
+    account has changed since (`rt.switch.terms`), which is a different block, unless it is back to the terms the
+    confirmation covered. A block a facility-endpoint switch left is named either way (`rt.switch.left`), while it may
     still bill (`_still_left`)."""
     if rt is None:
         return ""
     out = ""
     word = _queue_word(app) if app is not None else "partition"
-    left = rt.switch_left if app is not None and _still_left(app, rt.switch_left) else None
+    left = rt.switch.left if app is not None and _still_left(app, rt.switch.left) else None
     if rt.resized:   # warmth._provision: the size read again once the template was known is not the one confirmed
         out += f"Confirm spend again with the user: {rt.resized}; nothing was started. "
-    if rt.rejected is not None:  # warmth._void_rejected: the confirmation covered a block that was never created
-        cause, partition, account, by_scheduler = rt.rejected
+    if (rej := rt.rejection) is not None:  # warmth._void_rejected: the confirmation covered a block never created
         uec = rt.user_endpoint_config
-        same = ((partition, account) == (uec.get("partition"), uec.get("account"))
-                and (app is None or rt.rejected_size in (None, _size_key(app, uec))))
-        if not by_scheduler:   # it failed, and not by the scheduler refusing these terms
+        same = ((rej.partition, rej.account) == (uec.get("partition"), uec.get("account"))
+                and (app is None or rej.size in (None, _size_key(app, uec))))
+        on = _terms(rej.partition, rej.account, word)
+        if not rej.by_scheduler:   # it failed, and not by the scheduler refusing these terms
             out = (f"Confirm spend again with the user: the last block submission failed, on "
-                   f"{_terms(partition, account, word)} ({cause}), and not because the scheduler refused these terms; "
+                   f"{on} ({rej.cause}), and not because the scheduler refused these terms; "
                    "the earlier confirmation covered that block only. ")
         else:
             out = (f"Confirm spend again with the user: the scheduler REJECTED the last block submission, on "
-                   f"{_terms(partition, account, word)} ({cause}), so no block was created and the earlier "
+                   f"{on} ({rej.cause}), so no block was created and the earlier "
                    "confirmation covered nothing that runs. "
                    + ("Confirming the same terms again repeats a request the scheduler refuses. " if same else
-                      f"The {_changed(app, (partition, account, rt.rejected_size), rt)} has changed since. "))
-    if rt.reaped is not None:
+                      f"The {_changed(app, (rej.partition, rej.account, rej.size), rt)} has changed since. "))
+    if rt.reap.why is not None:
         # Found by a check (kicked): a replacement may already be running, and billing from when it started.
-        bills = ("a replacement bills from the moment it starts, confirmed or not" if rt.reap_kicked else
+        bills = ("a replacement bills from the moment it starts, confirmed or not" if rt.reap.kicked else
                  "a new block bills again")
-        out += (f"Confirm spend again with the user: {rt.reaped}. The earlier confirmation covered that block only; "
+        out += (f"Confirm spend again with the user: {rt.reap.why}. The earlier confirmation covered that block only; "
                 f"{bills}. ")
-    if rt.switched_terms is not None:
-        if rt.switched_terms == _key(app, rt):
-            return out + (f"Confirm spend again with the user: a {_changed(app, rt.switched_terms, rt, back=True)} "
+    if rt.switch.terms is not None:
+        if rt.switch.terms == _key(app, rt):
+            return out + (f"Confirm spend again with the user: a {_changed(app, rt.switch.terms, rt, back=True)} "
                           "switch dropped the confirmation, and the terms are back to the ones it covered "
-                          f"({_old_terms(app, rt.switched_terms, rt)}). Confirming "
+                          f"({_old_terms(app, rt.switch.terms, rt)}). Confirming "
                           "again uses that block if it is still up, or starts a new one. ")
-        out += (f"Confirm spend again with the user: the {_changed(app, rt.switched_terms, rt)} has changed since "
+        out += (f"Confirm spend again with the user: the {_changed(app, rt.switch.terms, rt)} has changed since "
                 "spend was confirmed, and that is a different block (the earlier confirmation covered only the one on "
-                f"{_old_terms(app, rt.switched_terms, rt)}). ")
-    elif rt.reap_terms is not None and rt.reap_terms != _key(app, rt):  # a switch since
-        out += (f"The {_changed(app, rt.reap_terms, rt)} was switched since, so a confirmation now starts a block on "
-                "the new terms. ")
-    if app is not None and (rt.switched_terms is not None or left is not None):
+                f"{_old_terms(app, rt.switch.terms, rt)}). ")
+    elif rt.switch.reap_terms is not None and rt.switch.reap_terms != _key(app, rt):  # a switch since
+        out += (f"The {_changed(app, rt.switch.reap_terms, rt)} was switched since, so a confirmation now starts a "
+                "block on the new terms. ")
+    if app is not None and (rt.switch.terms is not None or left is not None):
         out += _switch_fate(app, left, confirmed=False, rt=rt)
     return out
 
@@ -1107,8 +1108,8 @@ def _switch_fate(app: AppCtx, left: LeftBlock | None, *, confirmed: bool, rt: Sh
     named as a reconnect names one (`_left_block_clause`); None: no block of ours was known there. `confirmed`: the new
     block is already confirmed (a stop now ends it too)."""
     if _has_login_shape(app):
-        fate, held = _ssh_block_fate(app, rt.switch_left_up if rt is not None else None,
-                                     rt.switch_left_pilots if rt is not None else None)
+        fate, held = _ssh_block_fate(app, rt.switch.left_up if rt is not None else None,
+                                     rt.switch.left_pilots if rt is not None else None)
         if confirmed:
             return (f"Nothing cancelled the previous block: {fate}; stop_endpoint cancels every block of this "
                     f"endpoint, {'that one and ' if held else ''}this new one included. ")
@@ -1124,11 +1125,11 @@ def _switch_receipt(app: AppCtx, rt: ShapeRuntime) -> str:
     """For the call that switched and confirmed at once (server._ensure_endpoint_up): the old terms' block is not what
     this confirmation covers, and what became of it — no needs_confirmation answer told it. Empty when there was no
     confirmed block to move from, or the terms are back to the ones it covered."""
-    terms = rt.switched_terms
+    terms = rt.switch.terms
     if terms is None or terms == _key(app, rt):
         return ""
     return (f"This confirmation is for a new block: the {_changed(app, terms, rt)} changed from "
-            f"{_old_terms(app, terms, rt)}. " + _switch_fate(app, rt.switch_left, confirmed=True, rt=rt))
+            f"{_old_terms(app, terms, rt)}. " + _switch_fate(app, rt.switch.left, confirmed=True, rt=rt))
 
 def _rejected_switch_note(app: AppCtx, rt: ShapeRuntime, switched: tuple[Any, ...] | None) -> str:
     """For the call that switched the partition or account, confirmed and met a REJECTED submission at once: no new
@@ -1137,7 +1138,7 @@ def _rejected_switch_note(app: AppCtx, rt: ShapeRuntime, switched: tuple[Any, ..
     if switched is None or switched == _key(app, rt):
         return ""
     return (f"The {_changed(app, switched, rt)} changed from {_old_terms(app, switched, rt)} in this call. "
-            + _switch_fate(app, rt.switch_left, confirmed=False, rt=rt))
+            + _switch_fate(app, rt.switch.left, confirmed=False, rt=rt))
 
 
 def _key(app: AppCtx | None, rt: ShapeRuntime) -> tuple[Any, ...]:
@@ -1154,9 +1155,9 @@ def _size_moved(app: AppCtx | None, old: tuple[Any, ...], rt: ShapeRuntime) -> b
 def _changed(app: AppCtx | None, old: tuple[Any, ...], rt: ShapeRuntime, *, back: bool = False) -> str:
     """What a switch moved, in the words the notices always used: "partition or account" — "…, account or size" when
     the block's size is among what changed (or, `back`, among what the switches since the confirmation moved:
-    `rt.switched_size`)."""
+    `rt.switch.size_moved`)."""
     word = _queue_word(app) if app is not None else "partition"
-    moved = rt.switched_size if back else _size_moved(app, old, rt)
+    moved = rt.switch.size_moved if back else _size_moved(app, old, rt)
     return f"{word}, account or size" if moved else f"{word} or account"
 
 
@@ -1165,7 +1166,7 @@ def _old_terms(app: AppCtx | None, old: tuple[Any, ...], rt: ShapeRuntime | None
     word = _queue_word(app) if app is not None else "partition"
     out = _terms(old[0], old[1], word)
     size = old[2] if len(old) > 2 and old[2] is not None else None
-    if size is not None and rt is not None and (_size_moved(app, old, rt) or rt.switched_size):
+    if size is not None and rt is not None and (_size_moved(app, old, rt) or rt.switch.size_moved):
         nodes, whole, cores, mem, gpus = size
         out += ", " + resources.size_words(nodes=nodes, whole_node=whole, cores=cores, memory_gb=mem,
                                            memory_default=False, gpus=gpus)
@@ -1386,7 +1387,7 @@ _CAUSE_MAX = 160
 
 
 def _submit_rejection_cause(error: str | None, submit: SubmitAnswer | None = None, whole: str | None = None) -> str:
-    """A refused submission's cause in a few words, for the re-ask and the stop (`ShapeRuntime.rejected`) and for a
+    """A refused submission's cause in a few words, for the re-ask and the stop (`ShapeRuntime.rejection`) and for a
     REJECTED answer without the scheduler's reply: the submit command's answer when the failure carried one (`submit`,
     read from the failure's whole text — CanaryResult.submit — never from the cut `error`: live text cut at 600 chars
     can end inside the endpoint's closing rule), its reply's end within `_CAUSE_MAX`; else the one line after the
@@ -1480,9 +1481,10 @@ def _not_submitted_notice(cause: str, *, submit: SubmitAnswer | None = None, ter
 
 
 def _submitted_terms(app: AppCtx, rt: ShapeRuntime) -> str:
-    """What a refused submission went out on, as terms: the ones the rejection voided (`ShapeRuntime.rejected`), else
+    """What a refused submission went out on, as terms: the ones the rejection voided (`ShapeRuntime.rejection`), else
     the shape's own — `_terms`, in the facility's word for a partition, with "no account named" when none was sent."""
-    partition, account = (rt.rejected[1:3] if rt.rejected is not None else
+    rej = rt.rejection
+    partition, account = ((rej.partition, rej.account) if rej is not None else
                           (rt.user_endpoint_config.get("partition"), rt.user_endpoint_config.get("account")))
     return f"submitted on {_terms(partition, account, _queue_word(app))}" + ("" if account else ", no account named")
 
@@ -1514,7 +1516,7 @@ _STOP_ONLINE = " The login endpoint stays online for reuse (reconnecting is zero
 
 def _rejected_stop_notice(then: str = "", cause: str | None = None, *, by_scheduler: bool = True) -> str:
     """The `down` of a stop after a REJECTED submission that found nothing in the scheduler: nothing was ever created to
-    cancel — the same fact the REJECTED answer gave, with the same cause (`ShapeRuntime.rejected`: the scheduler's own
+    cancel — the same fact the REJECTED answer gave, with the same cause (`ShapeRuntime.rejection`: the scheduler's own
     words when it gave them), never a claim that a block was released. `by_scheduler` False: the submission failed
     before the scheduler answered (a full home), and is said so. `then`: what else settled the stop (a sentence, before
     the closing one)."""
@@ -1608,18 +1610,18 @@ def _lost_checks_words(app: AppCtx, lost: Collection[tuple[SentCheck, str, str]]
             f"{them} as queued")
 
 
-def _stop_down_notice(app: AppCtx, detail: str, *, rejected: tuple[str, str | None, str | None, bool] | None,
+def _stop_down_notice(app: AppCtx, detail: str, *, rejected: Rejection | None,
                       gave_up: Collection[SentCheck], ran: bool,
                       lost: Collection[tuple[SentCheck, str, str]] = ()) -> str:
     """The `down` of an SSH stop: the release confirmed, and no check of ours is still queued. Says what settled it — a
-    rejected submission (`rejected`: `ShapeRuntime.rejected`; nothing was created), a check the endpoint gave
+    rejected submission (`rejected`: `ShapeRuntime.rejection`; nothing was created), a check the endpoint gave
     up once its pilot was cancelled or died (naming a dead pilot), a check whose user endpoint is gone for good although
     the service lists it as queued (`lost`: (check, user endpoint, when its bad state was logged);
     server._settle_by_evidence), a block that came up for a check during the stop and was cancelled — never more than
     happened."""
     if rejected is not None and detail == "released none" and not ran:  # the check the endpoint gave up IS that one
-        return _rejected_stop_notice(f" {_lost_checks_words(app, lost)}." if lost else "", cause=rejected[0],
-                                     by_scheduler=rejected[3])
+        return _rejected_stop_notice(f" {_lost_checks_words(app, lost)}." if lost else "", cause=rejected.cause,
+                                     by_scheduler=rejected.by_scheduler)
     out = f"compute block released over AMQP ({detail})"
     if gave_up:
         what, plural = _check_words(gave_up, _queue_word(app))
@@ -1977,7 +1979,7 @@ def _needs_confirmation_outcome(app: AppCtx, rt: ShapeRuntime) -> ShellOutcome:
     terms = _block_terms(app, rt)
     return ShellOutcome(
         phase="needs_confirmation",
-        block_state="provisioning" if rt.reap_kicked else "cold",
+        block_state="provisioning" if rt.reap.kicked else "cold",
         block=terms,
         notice=(_terms_line(app, terms) + _reask_prefix(app, rt) + "Spend not confirmed, so nothing ran. "
                 + _spend_floor_guidance(app, terms)),

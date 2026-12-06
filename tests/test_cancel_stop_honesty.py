@@ -139,7 +139,7 @@ async def test_a_call_cancelled_mid_wait_leaves_a_tracked_task(released):
         clock = rt.warm_since
         runner._canary = _TIMEOUT
         res = await _ensure_endpoint_up(app)
-        assert res.status == "up" and rt.reaped is None and rt.spend_confirmed is True
+        assert res.status == "up" and rt.reap.why is None and rt.spend_confirmed is True
         assert rt.warm_since == clock is not None and res.session_spend > 0
 
         # poll_task says it is still running (and why the agent may not know it), then returns its result
@@ -695,7 +695,7 @@ async def test_a_task_past_its_ceiling_still_holds_an_ssh_block_and_its_session(
         assert warmth._presumed_reaped(app, "compute", rt) is None
         runner._canary = _TIMEOUT
         res = await _ensure_endpoint_up(app)
-        assert res.status == "up" and rt.reaped is None and rt.spend_confirmed is True
+        assert res.status == "up" and rt.reap.why is None and rt.spend_confirmed is True
         polled = await _poll_task(app, out.task_id)
         assert polled.phase == "running" and "Keep polling" in polled.notice
         assert "To abandon it, teardown_endpoint" in polled.notice and "presumed lost" not in polled.notice

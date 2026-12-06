@@ -91,7 +91,8 @@ installed plugin only when that version changes); git tags mark releases.
   `server._ensure_up_once` (331) reads as `_checked_args`, `_apply_terms`, `warmth._provision` and `_block_answer` /
   `_finish_answer`, with one builder, `_down_status`, for the `down` answers after a failed bring-up. The stop's
   nine "Spend is NOT confirmed stopped" texts are one table, `server._UNCONFIRMED`, keyed on the reason, word for word
-  as before.
+  as before. `ShapeRuntime`'s nineteen fields that are set and cleared together are five records, each reset in one
+  line: `block`, `reap`, `switch`, `presumed` and `rejection` (vault `Modules/context.md`). Nothing of it is persisted.
 
 ## 0.1.29 — 2026-12-05 — starting reach work is opt-in (`HPC_BRIDGE_REACH=1`; 14 tools by default); swarms bound to their facility at sign-in, one meter and a durable "started" message (live on Aurora)
 

@@ -253,7 +253,7 @@ async def test_a_kicked_reap_does_not_say_nothing_was_started(tmp_path):
     runner.job = "113"
     await _run_shell(app, _probe(tmp_path))
     res = await _ensure_endpoint_up(app)
-    assert rt.reap_kicked and res.status == "needs_confirmation" and res.block_state == "provisioning"
+    assert rt.reap.kicked and res.status == "needs_confirmation" and res.block_state == "provisioning"
     assert "Spend not yet confirmed." in res.notice and "nothing was started" not in res.notice
 
 

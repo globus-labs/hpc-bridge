@@ -332,7 +332,7 @@ async def test_a_switch_without_a_confirmation_starts_nothing(switch):
     res = await _ensure_endpoint_up(app, confirm_spend=True)
     assert res.status == "up" and len(app.built) == built + 1
     assert all(app.built[-1][k] == v for k, v in switch.items())
-    assert rt.switched_terms is None
+    assert rt.switch.terms is None
 
 
 async def test_a_switch_of_both_in_one_call_asks_once_and_names_the_old_terms():
@@ -481,7 +481,7 @@ async def test_a_stop_keeps_the_chosen_partition_and_account(monkeypatch):
     assert (await _ensure_endpoint_up(app, confirm_spend=True)).status == "up"
     assert app.built[-1]["partition"] == "debug" and app.built[-1]["account"] == "hpcb"
     rt = app.shapes["compute"]
-    assert rt.block_job == "112" and warmth._guard_job(rt) == "112"   # #186's guard covers the new block
+    assert rt.block.job == "112" and warmth._guard_job(rt) == "112"   # #186's guard covers the new block
 
 
 async def test_a_facility_endpoint_stop_keeps_them_too():
@@ -556,7 +556,7 @@ async def test_a_task_that_finished_on_the_old_block_never_vouches_for_the_new_o
     assert rt.warm_confirmed_at is None and warmth._last_activity(app, "compute", rt) is None
     canaries = new_runner.canaries
     nxt = await _run_shell(app, "hostname")
-    assert nxt.phase == "cold_start" and new_runner.canaries == canaries + 1 and rt.block_since is None
+    assert nxt.phase == "cold_start" and new_runner.canaries == canaries + 1 and rt.block.since is None
 
 
 async def test_a_switch_back_to_the_confirmed_terms_says_so():
@@ -579,7 +579,7 @@ async def test_a_switch_back_answered_by_the_same_job_keeps_its_age_bills_fresh_
     await _ensure_endpoint_up(app, partition="debug")
     clock[0] = t0 + 300
     res = await _ensure_endpoint_up(app, confirm_spend=True)           # job 112 answers again
-    assert res.status == "up" and rt.block_job == "112" and rt.block_since == t0   # its walltime counts from t0
+    assert res.status == "up" and rt.block.job == "112" and rt.block.since == t0   # its walltime counts from t0
     assert rt.warm_since == t0 + 300                                   # it bills fresh from this confirmation
     assert server._total_session_spend(app) * 3600 >= 300              # nothing since t0 went unbilled
     clock[0] = t0 + 900
@@ -598,7 +598,7 @@ async def test_a_new_block_with_no_job_id_on_other_terms_is_not_dated_as_the_one
                                                                                    canary_result=_ok(None))
     clock[0] = t0 + 200
     assert (await _ensure_endpoint_up(app, confirm_spend=True)).status == "up"
-    assert rt.block_since == t0 + 200
+    assert rt.block.since == t0 + 200
 
 
 async def test_a_switch_from_a_block_seen_up_leaves_no_check_queued(monkeypatch):
@@ -676,7 +676,7 @@ async def test_a_facility_switch_after_a_kicked_reap_names_the_replacement_it_le
     assert (await _ensure_endpoint_up(app, confirm_spend=True)).status == "up"
     rt = app.shapes["compute"]
     rt.runner._canary = _ok("101")                                     # job 100 was replaced: job 101 answers the check
-    assert (await _ensure_endpoint_up(app, confirm_spend=True)).status == "needs_confirmation" and rt.reap_kicked
+    assert (await _ensure_endpoint_up(app, confirm_spend=True)).status == "needs_confirmation" and rt.reap.kicked
     res = await _ensure_endpoint_up(app, partition="other")
     assert res.status == "needs_confirmation"
     assert "That block, scheduler job 101, was not cancelled" in res.notice and "`scancel 101`" in res.notice
@@ -775,11 +775,11 @@ async def test_a_job_met_again_after_two_switches_keeps_its_age_and_its_walltime
     _answer(app, "200")
     clock[0] = t0 + 100
     assert (await _ensure_endpoint_up(app, partition="compute", confirm_spend=True)).status == "up"
-    assert rt.block_job == "200"
+    assert rt.block.job == "200"
     _answer(app, "112")
     clock[0] = t0 + 200
     assert (await _ensure_endpoint_up(app, partition="debug", confirm_spend=True)).status == "up"
-    assert rt.block_job == "112" and rt.block_since == t0
+    assert rt.block.job == "112" and rt.block.since == t0
     for k in range(1, 16):                                             # a command every 100 s keeps it busy
         clock[0] = t0 + 200 + 100 * k
         assert (await _run_shell(app, "true")).phase == "complete"
@@ -801,7 +801,7 @@ async def test_the_same_on_a_facility_endpoint(clock):
     _answer(app, "100")
     clock[0] = t0 + 200
     assert (await _ensure_endpoint_up(app, partition="main", confirm_spend=True)).status == "up"
-    assert rt.block_job == "100" and rt.block_since == t0
+    assert rt.block.job == "100" and rt.block.since == t0
 
 
 async def test_a_job_met_again_never_resumes_a_clock_inside_what_a_switch_banked(clock):
@@ -818,7 +818,7 @@ async def test_a_job_met_again_never_resumes_a_clock_inside_what_a_switch_banked
     await _ensure_endpoint_up(app, partition="main")
     clock[0] = t0 + 630
     assert (await _ensure_endpoint_up(app, confirm_spend=True)).status == "up"
-    assert rt.block_job == "100" and rt.block_since == t0 and rt.warm_since == t0 + 630
+    assert rt.block.job == "100" and rt.block.since == t0 and rt.warm_since == t0 + 630
 
 
 @pytest.mark.parametrize("kind", ["ssh", "mep"])
@@ -857,7 +857,7 @@ async def test_an_ssh_switch_bills_the_replacement_a_check_found(clock):
     rt = app.shapes["compute"]
     rt.runner._canary = _ok("113")
     clock[0] = t0 + 100
-    assert (await _ensure_endpoint_up(app, confirm_spend=True)).status == "needs_confirmation" and rt.reap_kicked
+    assert (await _ensure_endpoint_up(app, confirm_spend=True)).status == "needs_confirmation" and rt.reap.kicked
     before = server._total_session_spend(app) * 3600
     clock[0] = t0 + 120
     await _ensure_endpoint_up(app, partition="compute")
@@ -1030,7 +1030,7 @@ async def test_a_job_requeued_under_its_id_runs_a_fresh_walltime_and_bills_on(cl
     assert (await _run_shell(app, "true")).phase == "needs_confirmation"   # its walltime, presumed
     clock[0] = t0 + 1840                                               # past its walltime + the kill grace
     assert (await _ensure_endpoint_up(app, confirm_spend=True)).status == "up"   # the requeued job answers
-    assert rt.block_job == job and rt.block_since == t0 + 1840
+    assert rt.block.job == job and rt.block.since == t0 + 1840
     clock[0] = t0 + 1850
     assert (await _run_shell(app, "true")).phase == "complete"
     before = server._total_session_spend(app) * 3600
@@ -1088,7 +1088,7 @@ async def test_a_reconnect_to_the_same_endpoint_keeps_the_jobs_ages(monkeypatch,
     await _reconnect(app)
     clock[0] = t0 + 3010
     assert (await _ensure_endpoint_up(app, shape="compute", confirm_spend=True)).status == "up"
-    assert app.shapes["compute"].block_since == t0                    # job 100 keeps its age across the reconnect
+    assert app.shapes["compute"].block.since == t0                    # job 100 keeps its age across the reconnect
     monkeypatch.setattr(binding, "_facility_from_entry", lambda e, *, account: FakeFacility())
     monkeypatch.setattr(warmth, "_provision", _no_provision)
     await server._connect_facility(app, "globus1")                     # a bind elsewhere drops them
@@ -1125,7 +1125,7 @@ async def test_the_bound_on_remembered_jobs_never_drops_the_confirmed_blocks(clo
     t0 = clock[0]
     app = await _warm()
     key = (app.state.endpoint_id, "112")
-    assert key in app.job_seen_since and app.shapes["compute"].block_job == "112"
+    assert key in app.job_seen_since and app.shapes["compute"].block.job == "112"
     for i in range(warmth._JOBS_SEEN_MAX + 5):
         warmth._saw_job(app, str(5000 + i), t0 + 1 + i)
     assert key in app.job_seen_since and len(app.job_seen_since) == warmth._JOBS_SEEN_MAX
@@ -1160,13 +1160,13 @@ async def test_a_job_at_its_hard_end_is_not_taken_for_a_requeued_one(clock, kind
         assert (await _run_shell(app, "true")).phase == "complete"
     clock[0] = t0 + 1790
     rt.runner.job = None                                               # the check is not answered within its wait
-    assert (await _ensure_endpoint_up(app)).status == "needs_confirmation" and rt.reaped
+    assert (await _ensure_endpoint_up(app)).status == "needs_confirmation" and rt.reap.why
     clock[0] = t0 + 1810
     rt.runner.job = "112"
     if how == "cached_answer":
         rt.runner.answered, clock[0] = t0 + 1810, t0 + 1835
     assert (await _ensure_endpoint_up(app, confirm_spend=True)).status == "up"
-    assert rt.block_job == "112" and rt.block_since == t0                # its first proof: not a fresh walltime
+    assert rt.block.job == "112" and rt.block.since == t0                # its first proof: not a fresh walltime
     clock[0] += 10
     sent = len(rt.runner.commands)
     out = await _run_shell(app, "hostname")

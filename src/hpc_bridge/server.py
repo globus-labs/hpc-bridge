@@ -722,7 +722,7 @@ class _Applied:
             notice = unrecorded + (notice or "")
         if self.receipt and rt.spend_confirmed:  # the confirmation held: what it is for, and the old block's fate
             return self.receipt + (notice or "")
-        if self.receipt and rt.rejected is not None and notice:
+        if self.receipt and rt.rejection is not None and notice:
             # this call's own check met a rejection (warmth._void_rejected): no new block exists, so not the
             # receipt ("…this new one included") — only what became of the old terms' block, then the rejection
             return _rejected_switch_note(app, rt, self.switched_from) + notice[:1].upper() + notice[1:]
@@ -755,7 +755,7 @@ def _apply_terms(app: AppCtx, shape: str, rt: ShapeRuntime, asked: _Asked, *,
     applied = _Applied(
         named=named, partition=rt.user_endpoint_config.get("partition"), account=rt.user_endpoint_config.get("account"),
         receipt=_switch_receipt(app, rt) if confirm_spend and rt.block_epoch != epoch else "",
-        switched_from=rt.switched_terms, was_confirmed=rt.spend_confirmed,
+        switched_from=rt.switch.terms, was_confirmed=rt.spend_confirmed,
         # A login shape has no partition; surface that we ignored a supplied one rather than
         # silently dropping the user's selection.
         ignored_partition=asked.partition if not compute else None, ignored_size=[] if compute else asked.sizes_named)
@@ -797,7 +797,7 @@ def _block_answer(app: AppCtx, shape: str, rt: ShapeRuntime, block: ProvisionRes
         lead = earlier.spend_lead(app, rt, yes=confirm_spend)
         return EndpointStatus(
             status="needs_confirmation",
-            block_state="provisioning" if rt.reap_kicked else "cold",
+            block_state="provisioning" if rt.reap.kicked else "cold",
             endpoint_id=app.state.endpoint_id,
             session_spend=_total_session_spend(app),  # a reap this call found has just banked the old block
             partition=applied.partition,
@@ -876,7 +876,7 @@ def _block_answer(app: AppCtx, shape: str, rt: ShapeRuntime, block: ProvisionRes
     # the block's scheduler job: the one its check answered from, once it is up (while it provisions: _finish_answer)
     st = EndpointStatus(status=status, block_state=block, endpoint_id=eid, session_spend=spend,
                         partition=applied.partition, account=applied.account,
-                        block_job_id=rt.block_job if status == "up" and billable else None, block=receipt_terms,
+                        block_job_id=rt.block.job if status == "up" and billable else None, block=receipt_terms,
                         notice=notice)
     return _Pending(st, elapsed, billable)
 
@@ -1019,12 +1019,12 @@ def _dropped_term_status(app: AppCtx, shape: str, dropped: str) -> EndpointStatu
     # the refusal says what to send again; the current terms follow — never "ask which account": the call carried it
     stood = f" {_terms_line(app, terms, lead='The current terms')}" if terms is not None else ""
     if rt.spend_confirmed or terms is None:
-        warm = rt.block_since is not None or rt.warm_confirmed_at is not None
+        warm = rt.block.since is not None or rt.warm_confirmed_at is not None
         return EndpointStatus(status="up" if warm else "provisioning", block_state="warm" if warm else "provisioning",
                               endpoint_id=app.state.endpoint_id, session_spend=_total_session_spend(app),
                               partition=uec.get("partition"), account=uec.get("account"),
                               notice=(dropped + stood).strip())
-    return EndpointStatus(status="needs_confirmation", block_state="provisioning" if rt.reap_kicked else "cold",
+    return EndpointStatus(status="needs_confirmation", block_state="provisioning" if rt.reap.kicked else "cold",
                           endpoint_id=app.state.endpoint_id, session_spend=_total_session_spend(app),
                           partition=uec.get("partition"), account=uec.get("account"), block=terms,
                           notice=(dropped + stood).strip())
@@ -1370,7 +1370,7 @@ def _busy_block_refusal(app: AppCtx, eid: str, *, op: Literal["stop", "detach"] 
     if (held := batch.in_flight_note(app)) is not None:
         return EndpointStatus(
             status="up", block_state="warm" if rt is not None else "cold", endpoint_id=eid,
-            session_spend=_total_session_spend(app), block_job_id=rt.block_job if rt is not None else None,
+            session_spend=_total_session_spend(app), block_job_id=rt.block.job if rt is not None else None,
             spend_stopped=False,
             notice=(f"can't {op} yet: {held}. Releasing the block now would not end that work"
                     + ("" if not _has_login_shape(app) else " — the endpoint would relaunch a block to run it") + "."))
@@ -1383,7 +1383,7 @@ def _busy_block_refusal(app: AppCtx, eid: str, *, op: Literal["stop", "detach"] 
            "spend would continue after a false 'down'")
     return EndpointStatus(  # "cold" when the shape holding the work was already released under it
         status="up", block_state="warm" if rt is not None else "cold", endpoint_id=eid,
-        session_spend=_total_session_spend(app), block_job_id=rt.block_job if rt is not None else None,
+        session_spend=_total_session_spend(app), block_job_id=rt.block.job if rt is not None else None,
         spend_stopped=False,  # refused: the block runs on with our work on it
         notice=f"can't {op} yet: {what}{why}. {action}",
     )
@@ -1856,7 +1856,7 @@ async def _stop_endpoint_blocks(app: AppCtx) -> EndpointStatus:
         if busy := _busy_block_refusal(app, eid):  # releasing would not end our work: the endpoint relaunches for it
             return busy
         rt_pre = app.shapes.get(DEFAULT_SHAPE)
-        rejected = rt_pre.rejected if rt_pre is not None else None  # its cause, and whether the scheduler refused
+        rejected = rt_pre.rejection if rt_pre is not None else None  # its cause, and whether the scheduler refused
         # The evidence (#24): every task of ours sent to a compute user endpoint that has not been seen to finish — the
         # current runner's checks, the ones the endpoint kept from runners a stop, switch, rebuild or re-bind retired, a
         # command whose result the client lost, and those a restarted server reads back from disk. While one is queued
@@ -2127,7 +2127,7 @@ async def _lost_command_refusal(app: AppCtx, eid: str, checks: list[SentCheck], 
     rt = app.shapes.get(DEFAULT_SHAPE)
     return EndpointStatus(
         status="up", block_state="warm" if rt is not None else "cold", endpoint_id=eid,
-        session_spend=_total_session_spend(app), block_job_id=rt.block_job if rt is not None else None,
+        session_spend=_total_session_spend(app), block_job_id=rt.block.job if rt is not None else None,
         spend_stopped=False,
         notice=(f"can't stop yet: hpc-bridge's command whose result the client lost (task {ids}) may still be "
                 f"running on the block{read}. Releasing the block now would not end it — the endpoint would start "

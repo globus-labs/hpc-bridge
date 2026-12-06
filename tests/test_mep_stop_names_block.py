@@ -114,9 +114,9 @@ async def _warm(monkeypatch, job="100", **kw):
 
 def _age(rt: ShapeRuntime, s: float) -> None:
     """Move the block's whole history `s` seconds into the past."""
-    for f in ("warm_confirmed_at", "block_since", "warm_since", "last_proof_at"):
-        if getattr(rt, f) is not None:
-            setattr(rt, f, getattr(rt, f) - s)
+    for owner, f in ((rt, "warm_confirmed_at"), (rt.block, "since"), (rt, "warm_since"), (rt.block, "last_proof_at")):
+        if getattr(owner, f) is not None:
+            setattr(owner, f, getattr(owner, f) - s)
 
 
 # --- the seven stale-or-missing job-id cases -----------------------------------------------------------------------
@@ -143,7 +143,7 @@ async def _case_presumed_up(mp):
     app, _r = await _warm(mp, "100")
     _age(app.shapes["compute"], IDLE + _IDLE_GRACE_S + 10)
     assert (await _run_shell(app, "true")).phase == "needs_confirmation"
-    assert app.shapes["compute"].presumed_block_job == "100"
+    assert app.shapes["compute"].presumed.job == "100"
     return app, await _stop_endpoint(app)
 
 
@@ -255,9 +255,9 @@ async def test_the_latest_end_is_the_release_bound_as_a_clock_time(monkeypatch, 
 async def test_the_bound_is_capped_at_the_walltime(monkeypatch):
     app, _r = await _warm(monkeypatch, "100")
     rt = app.shapes["compute"]
-    rt.block_since -= 2 * 3600 - 120  # the 02:00:00 block has two minutes left: it ends before its idle window would
+    rt.block.since -= 2 * 3600 - 120  # the 02:00:00 block has two minutes left: it ends before its idle window would
     await _stop_endpoint(app)
-    assert app.left_blocks[-1].until == pytest.approx(rt.block_since + 7200, abs=0.5)
+    assert app.left_blocks[-1].until == pytest.approx(rt.block.since + 7200, abs=0.5)
 
 
 async def test_an_unknown_idle_window_bounds_the_block_by_its_walltime_alone(monkeypatch):
@@ -265,7 +265,7 @@ async def test_an_unknown_idle_window_bounds_the_block_by_its_walltime_alone(mon
     app, _r = await _warm(monkeypatch, "100")
     app.facility.max_idletime_s = None
     rt = app.shapes["compute"]
-    since = rt.block_since
+    since = rt.block.since
     res = await _stop_endpoint(app)
     assert app.left_blocks[-1].until == pytest.approx(since + 7200, abs=0.5)
     assert "(in ~120 min) at the latest (its walltime: the facility's idle window is unknown here)" in res.notice
@@ -303,7 +303,7 @@ async def test_a_stop_banks_the_block_once_and_a_later_confirmation_bills_fresh(
     assert (await _ensure_endpoint_up(app, shape="compute", confirm_spend=True)).status == "up"
     rt = app.shapes["compute"]
     # it bills fresh from its own confirmation, never continued from the left entry; dated by its job, it keeps its age
-    assert rt.warm_since == t0 + 30 and rt.block_since == t0
+    assert rt.warm_since == t0 + 30 and rt.block.since == t0
     assert app.left_blocks == []  # the entry named it; now it is the confirmed block again
     for t in (60, 300):
         clock[0] = t0 + t
@@ -546,7 +546,7 @@ async def test_a_reconnect_under_a_running_task_bounds_the_block_by_its_walltime
     await _ensure_endpoint_up(app, shape="compute", confirm_spend=True)
     runner.pending = True
     assert (await _run_shell(app, "sleep 3000")).phase == "running"
-    since = app.shapes["compute"].block_since
+    since = app.shapes["compute"].block.since
     await _reconnect(app)
     left = app.left_blocks[-1]
     assert left.how == "reconnect" and left.bound == "busy" and left.until == pytest.approx(since + 7200)
@@ -601,7 +601,7 @@ async def test_a_queued_check_is_kept_dated_and_a_block_expires_past_its_walltim
         assert when in res.notice and res.spend_stopped is False and res.block_state == "provisioning"
     # a confirmed block past its walltime's end cannot still run: dropped
     app2, _r2 = await _warm(monkeypatch, "100")
-    since = app2.shapes["compute"].block_since
+    since = app2.shapes["compute"].block.since
     await _teardown_endpoint(app2)
     assert app2.left_blocks[0].ends_by == pytest.approx(since + 7200)  # its 02:00:00 walltime's end
     app2.left_blocks[0].ends_by = time.monotonic() - 1
@@ -704,7 +704,7 @@ async def test_a_switch_lets_go_of_the_old_runner_so_a_stop_cannot_file_its_answ
     res = await _ensure_endpoint_up(app, shape="compute", partition="other")  # unconfirmed: no rebuild
     assert res.status == "needs_confirmation"
     rt = app.shapes["compute"]
-    assert rt.runner is None and runner.closed and rt.last_canary is None and rt.reap_kicked is False
+    assert rt.runner is None and runner.closed and rt.last_canary is None and rt.reap.kicked is False
     assert [(b.job, b.partition, b.how) for b in app.left_blocks] == [("101", "main", "switch")]
     switched = _billed_s(app)
     # 100 to the reap that found it gone (t0+100); 101 once, from its answer to its bound

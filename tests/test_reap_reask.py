@@ -57,7 +57,7 @@ async def _warm_app(facility=None, job=None):
     rt = _shape_runtime(app, "compute")
     rt.spend_confirmed = True
     out = await _run_shell(app, "true")
-    assert out.phase == "complete" and rt.block_since is not None
+    assert out.phase == "complete" and rt.block.since is not None
     return app, rt, runner
 
 
@@ -77,7 +77,7 @@ async def test_idle_release_is_presumed_before_anything_is_submitted():
     assert out.phase == "needs_confirmation" and "idle-released" in out.notice
 
     res = await _ensure_endpoint_up(app, confirm_spend=True)
-    assert res.status == "up" and rt.reaped is None and rt.spend_confirmed is True
+    assert res.status == "up" and rt.reap.why is None and rt.spend_confirmed is True
     assert (await _run_shell(app, "true")).phase == "complete"
 
 
@@ -92,13 +92,13 @@ async def test_a_confirmation_sent_before_the_reap_was_known_is_not_taken():
     assert rt.spend_confirmed is False
 
     res = await _ensure_endpoint_up(app, confirm_spend=True)
-    assert res.status == "up" and rt.spend_confirmed is True and rt.reaped is None
+    assert res.status == "up" and rt.spend_confirmed is True and rt.reap.why is None
 
 
 async def test_walltime_is_presumed_even_while_tasks_keep_the_block_busy():
     app, rt, _runner = await _warm_app()
     rt.user_endpoint_config["walltime"] = "00:10:00"
-    rt.block_since -= 601  # the block is older than its walltime; the last task was just now
+    rt.block.since -= 601  # the block is older than its walltime; the last task was just now
     out = await _run_shell(app, "true")
     assert out.phase == "needs_confirmation" and "walltime (00:10:00)" in out.notice
 
@@ -118,7 +118,7 @@ async def test_a_check_that_finds_a_warm_block_gone_reasks_and_says_a_block_may_
 
     runner._canary = _OK
     res = await _ensure_endpoint_up(app, confirm_spend=True)
-    assert res.status == "up" and rt.reap_kicked is False
+    assert res.status == "up" and rt.reap.kicked is False
 
 
 async def test_a_cold_start_timeout_is_not_a_reap():
@@ -182,7 +182,7 @@ async def test_the_reaped_block_is_billed_to_the_latest_it_could_have_lived_not_
     app.charge_factor = 1.0
     now = time.monotonic()
     rt.warm_since = now - 3600          # warm for an hour by the clock
-    rt.block_since = now - 3600
+    rt.block.since = now - 3600
     rt.warm_confirmed_at = now - 1800   # last activity 30 min ago; released by 600 s + the slowest release after it
     rt.spend_accrued = 0.0
     await _run_shell(app, "true")
@@ -196,7 +196,7 @@ async def test_stop_clears_a_pending_reap():
     assert (await _run_shell(app, "true")).phase == "needs_confirmation"
     from hpc_bridge.warmth import _drop_all_shapes
     _drop_all_shapes(app, bank=True)
-    assert _shape_runtime(app, "compute").reaped is None
+    assert _shape_runtime(app, "compute").reap.why is None
 
 
 # -- the 0.1.18 review of this change: paths that hid the reap, or invented one --------------------------------------
@@ -237,7 +237,7 @@ async def test_a_canary_queued_behind_synchronous_work_is_not_a_reap():
     runner._canary = _TIMEOUT
     assert _presumed_reaped(app, "compute", rt) is None
     res = await _ensure_endpoint_up(app)
-    assert res.status == "up" and rt.spend_confirmed is True and rt.reaped is None
+    assert res.status == "up" and rt.spend_confirmed is True and rt.reap.why is None
 
 
 async def test_the_in_flight_count_is_handed_back_on_every_path():
@@ -257,10 +257,10 @@ async def test_a_partition_switch_does_not_hide_a_reap_or_inherit_the_old_block_
     assert res.status == "needs_confirmation" and "idle-released" in res.notice
 
     app, rt, _runner = await _warm_app()
-    rt.block_since -= 3000
+    rt.block.since -= 3000
     assert _apply_partition(app, "compute", rt, "other") is None
     # a live block: no reap, and a fresh age — and a different block, so spend is asked again
-    assert rt.block_since is None and rt.reaped is None and rt.spend_confirmed is False and rt.switched_terms
+    assert rt.block.since is None and rt.reap.why is None and rt.spend_confirmed is False and rt.switch.terms
 
 
 async def test_stop_after_a_reap_check_waits_for_the_pilot_that_check_may_have_requested(monkeypatch):
@@ -300,7 +300,7 @@ async def test_releasing_a_long_idle_block_bills_it_to_its_presumed_release():
     app, rt, _runner = await _warm_app()
     app.charge_factor = 1.0
     now = time.monotonic()
-    rt.warm_since = rt.block_since = now - 3600
+    rt.warm_since = rt.block.since = now - 3600
     rt.warm_confirmed_at = now - 3000
     rt.spend_accrued = 0.0
     spent = await _drop_compute_shape(app)
@@ -332,7 +332,7 @@ async def test_once_a_5s_pass_has_released_the_block_the_reap_is_presumed_withou
     canaries, commands = runner.canaries, len(runner.commands)
     out = await _run_shell(app, "true")
     assert out.phase == "needs_confirmation" and out.block_state == "cold" and "idle-released" in out.notice
-    assert runner.canaries == canaries and len(runner.commands) == commands and rt.reap_kicked is False
+    assert runner.canaries == canaries and len(runner.commands) == commands and rt.reap.kicked is False
 
 
 @pytest.mark.parametrize("profile", [_slurm_profile, _pbs_profile], ids=["slurm", "pbs"])
@@ -360,7 +360,7 @@ async def test_the_release_bound_counts_an_unpolled_tasks_end_and_bills_up_to_th
     assert _release_bound(app, "compute", rt) == now - 100 + app.profile.max_idletime_s + 65.0
     # ...but never past its walltime's end
     rt.user_endpoint_config["walltime"] = "00:30:00"
-    rt.block_since = now - 1500
+    rt.block.since = now - 1500
     assert _release_bound(app, "compute", rt) == now - 1500 + 1800
 
 
@@ -382,19 +382,19 @@ async def test_a_block_presumed_early_that_answers_keeps_its_walltime_age(old, n
     app, rt, runner = await _warm_app(job=old)
     rt.user_endpoint_config["walltime"] = "00:30:00"
     now = time.monotonic()
-    rt.block_since = now - 1200                                  # 20 min into its 30 min walltime
+    rt.block.since = now - 1200                                  # 20 min into its 30 min walltime
     rt.warm_confirmed_at = now - (app.profile.max_idletime_s + 20)
     assert (await _run_shell(app, "true")).phase == "needs_confirmation"
     runner._canary = _job(new)                                   # the old block answers
     assert (await _ensure_endpoint_up(app, confirm_spend=True)).status == "up"
-    assert abs(rt.block_since - (now - 1200)) < 1e-6             # its age is kept
-    rt.block_since -= 700                                        # the user kept working past its real walltime...
+    assert abs(rt.block.since - (now - 1200)) < 1e-6             # its age is kept
+    rt.block.since -= 700                                        # the user kept working past its real walltime...
     rt.warm_confirmed_at = time.monotonic() - 100
     runner._canary = _TIMEOUT                                    # ...and Slurm ended it there
     canaries = runner.canaries
     out = await _run_shell(app, "true")
     assert out.phase == "needs_confirmation" and "reached its walltime" in out.notice
-    assert runner.canaries == canaries and rt.reap_kicked is False
+    assert runner.canaries == canaries and rt.reap.kicked is False
 
 
 async def test_a_new_block_answering_after_a_presumption_is_aged_from_now_by_its_job_id():
@@ -404,46 +404,46 @@ async def test_a_new_block_answering_after_a_presumption_is_aged_from_now_by_its
     app, rt, runner = await _warm_app(job="101")
     rt.user_endpoint_config["walltime"] = "00:30:00"
     now = time.monotonic()
-    rt.block_since = now - 1200                                  # the old block was 20 min old
+    rt.block.since = now - 1200                                  # the old block was 20 min old
     rt.warm_confirmed_at = now - (app.profile.max_idletime_s + 20)
     assert (await _run_shell(app, "true")).phase == "needs_confirmation"
     runner._canary = _job("202")                                 # a new block answers
     assert (await _ensure_endpoint_up(app, confirm_spend=True)).status == "up"
-    assert rt.block_since > now - 1 and rt.block_job == "202"    # aged from now
+    assert rt.block.since > now - 1 and rt.block.job == "202"    # aged from now
 
-    rt.block_since -= 600                                        # 10 min of work on it: no early walltime question
+    rt.block.since -= 600                                        # 10 min of work on it: no early walltime question
     rt.warm_confirmed_at = time.monotonic() - 10
     assert (await _run_shell(app, "true")).phase == "complete"
 
-    rt.block_since -= 1260                                       # 21 more minutes: past ITS walltime
+    rt.block.since -= 1260                                       # 21 more minutes: past ITS walltime
     rt.warm_confirmed_at = time.monotonic() - 60
     runner._canary = _TIMEOUT                                    # Slurm ended it there
     canaries = runner.canaries
     out = await _run_shell(app, "true")
     assert out.phase == "needs_confirmation" and "reached its walltime" in out.notice
-    assert runner.canaries == canaries and rt.reap_kicked is False
+    assert runner.canaries == canaries and rt.reap.kicked is False
 
 
 async def test_the_same_job_keeps_its_age_even_past_the_presumed_blocks_latest_end():
     # a facility MEP's scaling pass can be slower than any we write: the job id, not the bound, says it is that block
     app, rt, runner = await _warm_app(job="101")
     now = time.monotonic()
-    rt.block_since = now - 1200
+    rt.block.since = now - 1200
     rt.warm_confirmed_at = now - (app.profile.max_idletime_s + 200)  # past the 65 s bound
     assert (await _run_shell(app, "true")).phase == "needs_confirmation"
     runner._canary = _job("101")
     assert (await _ensure_endpoint_up(app, confirm_spend=True)).status == "up"
-    assert abs(rt.block_since - (now - 1200)) < 1e-6
+    assert abs(rt.block.since - (now - 1200)) < 1e-6
 
 
 async def test_a_block_answering_after_the_presumed_ones_latest_end_is_dated_from_now():
     app, rt, _runner = await _warm_app()
     now = time.monotonic()
-    rt.block_since = now - 1200
+    rt.block.since = now - 1200
     rt.warm_confirmed_at = now - (app.profile.max_idletime_s + 200)  # long past any release: a new block answers
     assert (await _run_shell(app, "true")).phase == "needs_confirmation"
     assert (await _ensure_endpoint_up(app, confirm_spend=True)).status == "up"
-    assert rt.block_since > now - 1 and rt.presumed_block_since is None
+    assert rt.block.since > now - 1 and rt.presumed.since is None
 
 
 @pytest.mark.parametrize(("new", "kept"), [("101", True), ("202", False)], ids=["same-job", "new-job"])
@@ -454,9 +454,9 @@ async def test_the_spend_clock_of_a_presumed_block_continues_when_it_answers(new
     app.charge_factor = 1.0
     rt.warm_confirmed_at -= app.profile.max_idletime_s + 20
     assert (await _run_shell(app, "true")).phase == "needs_confirmation"
-    assert rt.warm_since is None and rt.presumed_billed_until is not None
-    rt.presumed_billed_until -= 300  # the user answered five minutes after the presumption
-    stopped_at = rt.presumed_billed_until
+    assert rt.warm_since is None and rt.presumed.billed_until is not None
+    rt.presumed.billed_until -= 300  # the user answered five minutes after the presumption
+    stopped_at = rt.presumed.billed_until
     runner._canary = _job(new)
     assert (await _ensure_endpoint_up(app, confirm_spend=True)).status == "up"
     assert (rt.warm_since == stopped_at) is kept
@@ -470,10 +470,10 @@ async def test_a_switch_forgets_the_presumed_block(switch):
     app, rt, _runner = await _warm_app(job="101")
     rt.warm_confirmed_at -= app.profile.max_idletime_s + 20
     assert (await _run_shell(app, "true")).phase == "needs_confirmation"
-    assert rt.presumed_block_since is not None and rt.presumed_billed_until is not None
+    assert rt.presumed.since is not None and rt.presumed.billed_until is not None
     apply = _apply_partition if switch == "partition" else _apply_account
     assert apply(app, "compute", rt, "other") is None
-    assert (rt.presumed_block_since, rt.presumed_block_job, rt.presumed_block_until, rt.presumed_billed_until) == (
+    assert (rt.presumed.since, rt.presumed.job, rt.presumed.until, rt.presumed.billed_until) == (
         None, None, None, None)
 
 
@@ -490,9 +490,9 @@ async def test_a_new_job_answering_a_check_before_the_presumption_is_a_kicked_re
     assert out.phase == "needs_confirmation" and out.block_state == "provisioning"
     assert "a check was answered by a new block (job 202)" in out.notice and "stop_endpoint releases it" in out.notice
     assert len(runner.commands) == commands                  # nothing ran on the new block before the re-ask
-    assert rt.reap_kicked is True and rt.spend_confirmed is False
+    assert rt.reap.kicked is True and rt.spend_confirmed is False
     # left exactly like a timeout-found reap: the new block is not adopted until the user confirms it
-    assert rt.block_since is None and rt.block_job is None and rt.warm_since is None and rt.warm_confirmed_at is None
+    assert rt.block.since is None and rt.block.job is None and rt.warm_since is None and rt.warm_confirmed_at is None
 
 
 async def test_a_cancelled_block_replaced_by_the_check_is_asked_for_before_work_runs_on_it():
@@ -505,10 +505,10 @@ async def test_a_cancelled_block_replaced_by_the_check_is_asked_for_before_work_
     commands = len(runner.commands)
     out = await _run_shell(app, "cat marker")
     assert out.phase == "needs_confirmation" and "previous block (job 101) is gone" in out.notice
-    assert len(runner.commands) == commands and rt.reap_kicked is True
+    assert len(runner.commands) == commands and rt.reap.kicked is True
     res = await _ensure_endpoint_up(app, confirm_spend=True)  # the user confirms; the confirm's canary dates job 202
-    assert res.status == "up" and rt.spend_confirmed is True and rt.reaped is None and rt.block_job == "202"
-    assert rt.block_since > time.monotonic() - 1 and rt.warm_since is not None
+    assert res.status == "up" and rt.spend_confirmed is True and rt.reap.why is None and rt.block.job == "202"
+    assert rt.block.since > time.monotonic() - 1 and rt.warm_since is not None
     assert (await _run_shell(app, "cat marker")).phase == "complete"
 
 
@@ -520,15 +520,15 @@ async def test_a_late_yes_after_a_kicked_reap_is_asked_for_once(answer):
     app, rt, runner = await _warm_app(job="101")
     rt.warm_confirmed_at -= 55
     runner._canary = _job("202")
-    assert (await _run_shell(app, "true")).phase == "needs_confirmation" and rt.reap_kicked is True
-    assert (rt.block_since, rt.block_job, rt.warm_since, rt.warm_confirmed_at) == (None, None, None, None)
+    assert (await _run_shell(app, "true")).phase == "needs_confirmation" and rt.reap.kicked is True
+    assert (rt.block.since, rt.block.job, rt.warm_since, rt.warm_confirmed_at) == (None, None, None, None)
     assert (await _ensure_endpoint_up(app)).status == "needs_confirmation"  # an unconfirmed poll meanwhile
     runner._canary = _TIMEOUT if answer == "timeout" else _job("303")
     res = await _ensure_endpoint_up(app, confirm_spend=True)
     assert res.status == ("provisioning" if answer == "timeout" else "up")
-    assert rt.spend_confirmed is True and rt.reaped is None and rt.reap_kicked is False
+    assert rt.spend_confirmed is True and rt.reap.why is None and rt.reap.kicked is False
     if answer == "303":
-        assert rt.block_job == "303" and rt.block_since > time.monotonic() - 1
+        assert rt.block.job == "303" and rt.block.since > time.monotonic() - 1
 
 
 async def test_spend_does_not_run_on_for_a_block_nobody_confirmed():
@@ -553,12 +553,12 @@ async def test_a_billed_block_is_dated_and_billed_only_once_spend_is_confirmed_f
 
     async def unconfirming_check(app_, shape, *, force):
         rt.spend_confirmed = False
-        rt.block_since = rt.block_job = rt.warm_since = None
+        rt.block.since = rt.block.job = rt.warm_since = None
         return "warm"
 
     monkeypatch.setattr(warmth, "_confirm_worker", unconfirming_check)
     assert await warmth._provision(app, "compute") == "provisioning"
-    assert rt.block_since is None and rt.block_job is None and rt.warm_since is None
+    assert rt.block.since is None and rt.block.job is None and rt.warm_since is None
 
 
 @pytest.mark.parametrize("max_blocks", [2, "2"])
@@ -569,7 +569,7 @@ async def test_with_several_blocks_a_canary_on_a_sibling_is_not_a_reap(max_block
     rt.warm_confirmed_at -= 55
     runner._canary = _job("102")
     out = await _run_shell(app, "true")
-    assert out.phase == "complete" and rt.reaped is None and rt.spend_confirmed is True
+    assert out.phase == "complete" and rt.reap.why is None and rt.spend_confirmed is True
 
 
 async def test_max_blocks_given_as_the_string_1_is_one_block():
@@ -578,7 +578,7 @@ async def test_max_blocks_given_as_the_string_1_is_one_block():
     rt.warm_confirmed_at -= 55
     runner._canary = _job("202")
     out = await _run_shell(app, "true")
-    assert out.phase == "needs_confirmation" and rt.reap_kicked is True
+    assert out.phase == "needs_confirmation" and rt.reap.kicked is True
 
 
 async def test_a_facility_endpoint_whose_strict_schema_drops_max_blocks_is_one_block():
@@ -595,11 +595,11 @@ async def test_a_facility_endpoint_whose_strict_schema_drops_max_blocks_is_one_b
     app.runner_factory = lambda eid, user_endpoint_config=None, **_kw: runner
     assert (await _ensure_endpoint_up(app, confirm_spend=True)).status == "up"
     rt = _shape_runtime(app, "compute")
-    assert "max_blocks" not in rt.user_endpoint_config and rt.block_job == "101"
+    assert "max_blocks" not in rt.user_endpoint_config and rt.block.job == "101"
     rt.warm_confirmed_at -= 55
     runner._canary = _job("202")
     out = await _run_shell(app, "true")
-    assert out.phase == "needs_confirmation" and rt.reap_kicked is True and "nothing can cancel it" in out.notice
+    assert out.phase == "needs_confirmation" and rt.reap.kicked is True and "nothing can cancel it" in out.notice
 
 
 @pytest.mark.parametrize(("old", "new"), [(None, "202"), ("101", None)], ids=["old-id-unknown", "new-id-unknown"])
@@ -609,7 +609,7 @@ async def test_with_a_job_id_unknown_a_canary_answer_is_taken_as_before(old, new
     rt.warm_confirmed_at -= 55
     runner._canary = _job(new)
     out = await _run_shell(app, "true")
-    assert out.phase == "complete" and rt.reaped is None and rt.spend_confirmed is True
+    assert out.phase == "complete" and rt.reap.why is None and rt.spend_confirmed is True
 
 
 async def test_a_switch_is_refused_while_a_synchronous_command_runs():
@@ -623,7 +623,7 @@ async def test_a_switch_is_refused_while_a_synchronous_command_runs():
 
 
 def runner_untouched(rt):
-    return rt.runner_stale is False and rt.block_since is not None
+    return rt.runner_stale is False and rt.block.since is not None
 
 
 def test_a_cancelled_task_is_not_activity():
@@ -655,11 +655,11 @@ async def test_reap_replaced_block_a_failed_check_then_a_new_job_answering_is_as
     runner._canary = _TEF
     out = await _run_shell(app, "echo JOB=$SLURM_JOB_ID")               # 4. the check fails with an error
     assert out.phase == "cold_start" and "last dispatch failed: TaskExecutionFailed" in out.notice
-    assert rt.spend_confirmed is True and rt.block_job == "112" and rt.reaped is None  # not a reap; 112 is still it
+    assert rt.spend_confirmed is True and rt.block.job == "112" and rt.reap.why is None  # not a reap; 112 is still it
     runner._canary = _job("113")
     commands = len(runner.commands)
     res = await _ensure_endpoint_up(app)                                # 5. answered by job 113
-    assert res.status == "needs_confirmation" and res.block_state == "provisioning" and rt.reap_kicked is True
+    assert res.status == "needs_confirmation" and res.block_state == "provisioning" and rt.reap.kicked is True
     assert "previous block (job 112) is gone" in res.notice and "new block (job 113)" in res.notice
     assert "already running and billing the allocation" in res.notice   # not "a new block bills again": it is
     assert "started it for work sent after the old block went" in res.notice
@@ -667,9 +667,9 @@ async def test_reap_replaced_block_a_failed_check_then_a_new_job_answering_is_as
     assert "bills from the moment it starts, confirmed or not" in res.notice and "bills again" not in res.notice
     out = await _run_shell(app, "echo JOB=$SLURM_JOB_ID")               # 6. nothing runs on job 113 before the re-ask
     assert out.phase == "needs_confirmation" and len(runner.commands) == commands
-    assert (rt.spend_confirmed, rt.block_job, rt.block_since, rt.warm_since) == (False, None, None, None)
+    assert (rt.spend_confirmed, rt.block.job, rt.block.since, rt.warm_since) == (False, None, None, None)
     res = await _ensure_endpoint_up(app, confirm_spend=True)            # the user says yes: job 113 is taken now
-    assert res.status == "up" and rt.block_job == "113" and rt.spend_confirmed is True and rt.reaped is None
+    assert res.status == "up" and rt.block.job == "113" and rt.spend_confirmed is True and rt.reap.why is None
     assert (await _run_shell(app, "echo JOB=$SLURM_JOB_ID")).phase == "complete"
 
 
@@ -693,7 +693,7 @@ async def test_a_new_job_answering_after_the_warm_confirmation_was_voided_is_a_k
     runner._canary = _job("113")
     commands = len(runner.commands)
     out = await _run_shell(app, "true")
-    assert out.phase == "needs_confirmation" and out.block_state == "provisioning" and rt.reap_kicked is True
+    assert out.phase == "needs_confirmation" and out.block_state == "provisioning" and rt.reap.kicked is True
     assert "previous block (job 112) is gone" in out.notice and len(runner.commands) == commands
 
 
@@ -715,19 +715,19 @@ async def test_a_check_that_fails_with_an_error_keeps_the_confirmed_block_to_com
     # started (so its walltime is still presumed without a check).
     app, rt, runner = await _warm_app(job="112")
     rt.user_endpoint_config["walltime"] = "00:30:00"
-    rt.block_since -= 600                                       # 10 minutes into its walltime
-    age = rt.block_since
+    rt.block.since -= 600                                       # 10 minutes into its walltime
+    age = rt.block.since
     rt.warm_confirmed_at -= 55
     runner._canary = CanaryResult(ok=False, error=error)
     assert (await _run_shell(app, "true")).phase == "cold_start"
-    assert (rt.spend_confirmed, rt.block_job, rt.block_since, rt.reaped) == (True, "112", age, None)
+    assert (rt.spend_confirmed, rt.block.job, rt.block.since, rt.reap.why) == (True, "112", age, None)
     runner._canary = {"new-job": _job("113"), "timeout": _TIMEOUT, "same-job": _job("112")}[then]
     commands = len(runner.commands)
     out = await _run_shell(app, "true")
     if then == "same-job":
-        assert out.phase == "complete" and rt.block_since == age and rt.spend_confirmed is True and rt.reaped is None
+        assert out.phase == "complete" and rt.block.since == age and rt.spend_confirmed is True and rt.reap.why is None
     else:
-        assert out.phase == "needs_confirmation" and out.block_state == "provisioning" and rt.reap_kicked is True
+        assert out.phase == "needs_confirmation" and out.block_state == "provisioning" and rt.reap.kicked is True
         assert len(runner.commands) == commands and rt.spend_confirmed is False
         assert ("new block (job 113)" if then == "new-job" else "did not answer a check") in out.notice
 
@@ -755,14 +755,14 @@ async def test_after_the_confirmation_is_voided_the_idle_presumption_still_count
             proof = rt.warm_confirmed_at
         runner._canary = CanaryResult(ok=False, error=_CHECK_ERRORS["transient-conflict"])
         assert (await _run_shell(app, "true")).phase == "cold_start"
-    assert rt.warm_confirmed_at is None and rt.last_proof_at == proof
-    rt.last_proof_at -= app.profile.max_idletime_s + 300           # the idle window and more, with no call
+    assert rt.warm_confirmed_at is None and rt.block.last_proof_at == proof
+    rt.block.last_proof_at -= app.profile.max_idletime_s + 300           # the idle window and more, with no call
     runner._canary = _job("113")                                    # what a check would find
     canaries, commands = runner.canaries, len(runner.commands)
     out = await _run_shell(app, "true")
     assert out.phase == "needs_confirmation" and out.block_state == "cold" and "idle-released" in out.notice
-    assert runner.canaries == canaries and len(runner.commands) == commands and rt.reap_kicked is False
-    assert rt.presumed_block_job == "112"                           # the answer after the yes is dated by its job
+    assert runner.canaries == canaries and len(runner.commands) == commands and rt.reap.kicked is False
+    assert rt.presumed.job == "112"                           # the answer after the yes is dated by its job
 
 
 async def test_a_late_poll_of_an_older_task_does_not_hide_a_newer_proof():
@@ -779,10 +779,10 @@ async def test_a_late_poll_of_an_older_task_does_not_hide_a_newer_proof():
     assert (await _run_shell(app, "true")).phase == "cold_start"    # the failed check: last proof 55 s ago
     assert (await _poll_task(app, tid)).phase == "complete"         # sets the older end as the confirmation
     assert (await _run_shell(app, "true")).phase == "cold_start"    # the next check fails too: its rebuild re-voids
-    assert rt.reaped is None and rt.last_proof_at > time.monotonic() - 60  # the newer proof is the one kept
+    assert rt.reap.why is None and rt.block.last_proof_at > time.monotonic() - 60  # the newer proof is the one kept
     runner._canary = _job("112")
     out = await _run_shell(app, "true")
-    assert out.phase == "complete" and rt.reaped is None
+    assert out.phase == "complete" and rt.reap.why is None
 
 
 @pytest.mark.parametrize("failed_checks", [1, 2])
@@ -876,7 +876,7 @@ async def test_with_no_idle_window_known_a_failed_check_stops_the_clock():
     rt = _shape_runtime(app, "compute")
     runner._canary = CanaryResult(ok=False, error=_LIVE_409)
     assert (await _ensure_endpoint_up(app)).status == "provisioning"
-    assert rt.warm_since is None and rt.block_job == "112"
+    assert rt.warm_since is None and rt.block.job == "112"
 
 
 def _skewed(monkeypatch):
@@ -905,7 +905,7 @@ async def test_the_same_job_answering_after_its_clock_stopped_bills_the_gap(wind
     skew["s"] += gap
     runner._canary = _job("112")
     assert (await _ensure_endpoint_up(app)).status == "up"
-    assert _total_session_spend(app) >= gap / 3600 * _block_nodes(rt, app) and rt.clock_stopped_at is None
+    assert _total_session_spend(app) >= gap / 3600 * _block_nodes(rt, app) and rt.block.clock_stopped_at is None
 
 
 @pytest.mark.parametrize(("verdict", "then"), [("conflict-limit", "answer"), ("conflict-limit", "presumed-then-answer"),
@@ -925,15 +925,15 @@ async def test_a_block_that_answers_after_a_down_is_billed_through_it(verdict, t
     res = await _ensure_endpoint_up(app)
     for _ in range(2 if verdict == "conflict-limit" else 0):
         res = await _ensure_endpoint_up(app)
-    assert res.status == "down" and rt.warm_since is None and rt.clock_stopped_at is not None
-    stopped = rt.clock_stopped_at
+    assert res.status == "down" and rt.warm_since is None and rt.block.clock_stopped_at is not None
+    stopped = rt.block.clock_stopped_at
     if verdict != "conflict-limit":
         _forget_identity_verdicts(app)                                # a new login
     runner._canary = _job("112")
     if then == "presumed-then-answer":
         skew["s"] += app.profile.max_idletime_s + 300               # past the idle window: presumed released
         assert (await _run_shell(app, "true")).phase == "needs_confirmation"
-        assert rt.presumed_billed_until == stopped
+        assert rt.presumed.billed_until == stopped
         assert (await _ensure_endpoint_up(app, confirm_spend=True)).status == "up" and rt.warm_since == stopped
         return
     skew["s"] += 300
@@ -959,8 +959,8 @@ async def test_an_error_while_checking_stops_the_clock_and_reports_the_spend(pat
     else:
         with pytest.raises(RuntimeError):
             await _run_shell(app, "true")
-    assert rt.warm_since is None and rt.clock_stopped_at is not None
-    stopped = rt.clock_stopped_at
+    assert rt.warm_since is None and rt.block.clock_stopped_at is not None
+    stopped = rt.block.clock_stopped_at
     monkeypatch.undo()
     assert (await _ensure_endpoint_up(app)).status == "up" and rt.warm_since == stopped
 
@@ -979,7 +979,7 @@ async def test_with_several_blocks_a_rejected_submission_is_terminal_too():
     runner._canary = CanaryResult(ok=False, error=_REJECTED)
     res = await _ensure_endpoint_up(app)
     assert res.status == "down" and "REJECTED" in res.notice
-    assert rt.warm_since is None and rt.spend_confirmed is False and rt.block_since is None and rt.block_job is None
+    assert rt.warm_since is None and rt.spend_confirmed is False and rt.block.since is None and rt.block.job is None
     spent = _total_session_spend(app)
     again = await _ensure_endpoint_up(app)
     assert again.status == "needs_confirmation" and "REJECTED the last block submission" in again.notice
@@ -1020,7 +1020,7 @@ async def test_a_check_that_fails_with_no_confirmed_block_starts_no_clock(case):
         app.runner_factory = lambda eid, user_endpoint_config=None, **_kw: runner
         res = await _ensure_endpoint_up(app, confirm_spend=True)
         rt = _shape_runtime(app, "compute")
-    assert res.status == "provisioning" and rt.block_since is None and rt.warm_since is None
+    assert res.status == "provisioning" and rt.block.since is None and rt.warm_since is None
 
 
 async def test_a_manager_reported_offline_stops_the_clock():
@@ -1028,7 +1028,7 @@ async def test_a_manager_reported_offline_stops_the_clock():
     app, rt, _runner = await _warm_app(job="112")
     app.facility.manager_up = False
     res = await _ensure_endpoint_up(app)
-    assert res.status == "provisioning" and rt.warm_since is None and rt.block_job == "112"
+    assert res.status == "provisioning" and rt.warm_since is None and rt.block.job == "112"
 
 
 async def test_the_spend_floors_report_the_spend_a_reap_just_banked():
@@ -1058,17 +1058,17 @@ async def test_a_no_account_verdict_keeps_the_block_but_asks_for_no_spend():
     rt.warm_confirmed_at -= 55
     runner._canary = CanaryResult(ok=False, error=_LIVE_422)
     out = await _run_shell(app, "true")
-    assert out.phase == "failed" and rt.no_account and rt.block_job == "112" and rt.warm_since is None
-    rt.block_since -= 1900                                          # past its walltime
+    assert out.phase == "failed" and rt.no_account and rt.block.job == "112" and rt.warm_since is None
+    rt.block.since -= 1900                                          # past its walltime
     out = await _run_shell(app, "true")
-    assert out.phase == "failed" and rt.reaped is None and "Confirm spend again" not in (out.notice or "")
+    assert out.phase == "failed" and rt.reap.why is None and "Confirm spend again" not in (out.notice or "")
     res = await _ensure_endpoint_up(app, confirm_spend=True)
-    assert res.status == "down" and rt.reaped is None
-    rt.block_since += 1900                                          # (inside its walltime again)
+    assert res.status == "down" and rt.reap.why is None
+    rt.block.since += 1900                                          # (inside its walltime again)
     _forget_identity_verdicts(app)                                  # a new login
     runner._canary = _job("113")
     out = await _run_shell(app, "true")
-    assert out.phase == "needs_confirmation" and rt.reap_kicked is True and "previous block (job 112)" in out.notice
+    assert out.phase == "needs_confirmation" and rt.reap.kicked is True and "previous block (job 112)" in out.notice
 
 
 async def test_on_a_facility_endpoint_a_block_replaced_after_a_transient_conflict_is_asked_for():
@@ -1080,11 +1080,11 @@ async def test_on_a_facility_endpoint_a_block_replaced_after_a_transient_conflic
     rt = _shape_runtime(app, "compute")
     runner._canary = CanaryResult(ok=False, error=_LIVE_409)
     res = await _ensure_endpoint_up(app)
-    assert res.status == "provisioning" and "TRANSIENT" in res.notice and rt.block_job == "101"
+    assert res.status == "provisioning" and "TRANSIENT" in res.notice and rt.block.job == "101"
     runner._canary = _job("202")
     commands = len(runner.commands)
     out = await _run_shell(app, "true")
-    assert out.phase == "needs_confirmation" and rt.reap_kicked is True and "nothing can cancel it" in out.notice
+    assert out.phase == "needs_confirmation" and rt.reap.kicked is True and "nothing can cancel it" in out.notice
     assert "previous block (job 101) is gone" in out.notice and len(runner.commands) == commands
 
 
@@ -1096,7 +1096,7 @@ async def test_after_a_switch_the_first_block_to_answer_is_taken_not_compared(sw
     app, rt, runner = await _warm_app(job="112")
     runner._canary = _job("113")
     res = await _ensure_endpoint_up(app, **{switch: "other"}, confirm_spend=True)
-    assert res.status == "up" and rt.block_job == "113" and rt.spend_confirmed is True and rt.reaped is None
+    assert res.status == "up" and rt.block.job == "113" and rt.spend_confirmed is True and rt.reap.why is None
 
 
 async def test_a_first_confirmation_has_no_block_to_compare_against():
@@ -1108,7 +1108,7 @@ async def test_a_first_confirmation_has_no_block_to_compare_against():
     assert (await _ensure_endpoint_up(app, confirm_spend=True)).status == "provisioning"
     runner._canary = _job("113")
     res = await _ensure_endpoint_up(app)
-    assert res.status == "up" and _shape_runtime(app, "compute").block_job == "113"
+    assert res.status == "up" and _shape_runtime(app, "compute").block.job == "113"
 
 
 @pytest.mark.parametrize(("new", "kept"), [("112", True), ("113", False)], ids=["same-job", "new-job"])
@@ -1117,15 +1117,15 @@ async def test_after_an_idle_presumption_a_failed_check_still_dates_the_answer_b
     # presumed one (presumed_block_job), never compared as a replacement, even after a check that failed with an error
     app, rt, runner = await _warm_app(job="112")
     now = time.monotonic()
-    rt.block_since = now - 1200
+    rt.block.since = now - 1200
     rt.warm_confirmed_at = now - (app.profile.max_idletime_s + 20)
     assert (await _run_shell(app, "true")).phase == "needs_confirmation"
     runner._canary = _TEF
     assert (await _ensure_endpoint_up(app, confirm_spend=True)).status == "provisioning"
-    assert rt.block_job is None and rt.presumed_block_job == "112"
+    assert rt.block.job is None and rt.presumed.job == "112"
     runner._canary = _job(new)
-    assert (await _ensure_endpoint_up(app)).status == "up" and rt.reaped is None and rt.spend_confirmed is True
-    assert (abs(rt.block_since - (now - 1200)) < 1e-6) is kept and rt.block_job == new
+    assert (await _ensure_endpoint_up(app)).status == "up" and rt.reap.why is None and rt.spend_confirmed is True
+    assert (abs(rt.block.since - (now - 1200)) < 1e-6) is kept and rt.block.job == new
 
 
 # -- the HPC_BRIDGE_CANARY_TIMEOUT_S test seam (config.canary_timeout_s) -----------------------------------------------

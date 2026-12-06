@@ -796,7 +796,7 @@ def test_an_old_endpoints_relaunched_block_may_bill_to_its_walltime():
 async def test_the_ssh_stop_backstop_names_the_user_endpoints_exit(monkeypatch):
     """Red on main: "No task of hpc-bridge's is queued there, so idle-release (min_blocks=0) ends the block ~10 min after
     its last task." (the cold release channel's backstop)."""
-    from hpc_bridge.context import EndpointState, ShapeRuntime
+    from hpc_bridge.context import Block, EndpointState, ShapeRuntime
     from hpc_bridge.server import _stop_endpoint
     from tests.test_server import _FakeRunner, _Res, _scripted_login
 
@@ -806,7 +806,7 @@ async def test_the_ssh_stop_backstop_names_the_user_endpoints_exit(monkeypatch):
     now = time.monotonic()
     app.shapes["compute"] = ShapeRuntime(user_endpoint_config={"compute": True},
                                          runner=_FakeRunner("eid-1", _Res(0, "", "")), spend_confirmed=True,
-                                         warm_confirmed_at=now, block_since=now, block_job="112")
+                                         warm_confirmed_at=now, block=Block(since=now, job="112"))
     app.shapes["login"] = ShapeRuntime(user_endpoint_config={"provider_type": "LocalProvider"}, warm_confirmed_at=1.0)
     _scripted_login(monkeypatch, releases=[None] * 3)
     res = await _stop_endpoint(app)
