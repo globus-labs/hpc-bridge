@@ -32,6 +32,7 @@ from collections.abc import Awaitable, Callable, Iterable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 import server_stderr
 import topology
@@ -91,11 +92,31 @@ REACH_TAGS = frozenset({"batch", "jobs", "envelope", "campaign", "handoff", "swa
 
 def _scenario_server_env(scen) -> dict[str, str] | None:
     """The env the scenario's hpc-bridge server gets beyond the harness's own: its EXTRA_ENV, plus HPC_BRIDGE_REACH=1
-    when it is about reach work (REACH_TAGS). The one place every run path (an agent, a chain phase, a script) reads."""
+    when it is about reach work (REACH_TAGS). The one place every run path (an agent, a chain phase, a script) reads.
+    The run's record keeps it (config["extra_env"]), so nothing secret goes here: the sign-in stand-in's key is
+    `_signin_cmds`'s `secret_env`."""
     env = dict(getattr(scen, "EXTRA_ENV", None) or {})
     if REACH_TAGS & set(getattr(scen, "TAGS", None) or ()):
         env.setdefault("HPC_BRIDGE_REACH", "1")
     return env or None
+
+
+# A swarm cell's out-of-band user (`SIGN_IN = "stand-in"`, script operator only): its server and the user's confirm
+# command run through signin_standin.py, which stands in for Globus's signature on the sign-in and nothing else.
+SIGN_IN_STAND_IN = "stand-in"
+
+
+def _signin_cmds(scen) -> dict[str, Any]:
+    """The script operator's server_cmd and confirm_cmd for a `SIGN_IN = "stand-in"` scenario, and `secret_env`: the
+    stand-in's key, which only those two processes get (never the record, a log or the harness's own env); else {}."""
+    if getattr(scen, "SIGN_IN", None) != SIGN_IN_STAND_IN:
+        return {}
+    from cli_runner import _UV
+    from signin_standin import signin_env
+
+    tool = str(Path(__file__).resolve().with_name("signin_standin.py"))
+    base = [_UV, "run", "--directory", str(REPO_ROOT), "--extra", "integration", "python", tool]
+    return {"server_cmd": [*base, "serve"], "confirm_cmd": [*base, "confirm"], "secret_env": signin_env()}
 
 
 def _endpoint_name(facility: str) -> str:
@@ -1621,7 +1642,7 @@ async def _run(scenario: str, model: str, effort: str | None, persona: str | Non
             print(f"RESULT: SETUP FAILED — {why}")
             return 2
         _run_scenario = functools.partial(_script_run, script=getattr(scen, "SCRIPT", None), facility=facility,
-                                          ssh_host=ssh_host, world=_ssh_run)
+                                          ssh_host=ssh_host, world=_ssh_run, **_signin_cmds(scen))
         model = "script"
     elif operator in ("codex", "pi", "hermes21"):
         # Codex / Pi / Hermes at their LATEST releases, headless, on the ALCF open model, configured as the user docs

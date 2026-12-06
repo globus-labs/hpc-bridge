@@ -32,6 +32,17 @@ Batch phase 1 adds two server-lifecycle steps (design §10's harness work):
   same state directory and journal; the script's steps go on against the new process.
 - `b = await ops.open_server("B")` starts a SECOND server on the same state directory and journal, beside the first;
   `b.call(...)` is a step of the same run, labelled with its server (`ToolCall.server`: "A", "B").
+  `open_server("B", env={"HPC_BRIDGE_REACH": None})` starts it with that env changed (None: unset) — a server started
+  without the reach tools, say, beside one that has them.
+
+Swarms (phase 4 of the swarm design, the fake-cluster cells) add what a multi-agent harness does:
+- `ops.call(tool, _meta={...}, **args)` sends `_meta` as the REQUEST's own MCP `_meta` (how a harness names its agents:
+  hpc_bridge.agents), never as an argument. The step keeps it under `_meta`, and the graded call gets it back
+  (cli_runner.build_trace: the server's journal records arguments only).
+- `await ops.user_confirm(swarm_id)` is the USER's out-of-band yes (`hpc-bridge confirm <swarm_id>`, a fresh Globus
+  sign-in): a run whose scenario declares SIGN_IN = "stand-in" runs it as a process of its own on the same state
+  directory (signin_standin.py: the product's own confirm, with the Globus sign-in stood in). {ok, reason, text}.
+- `await ops.tools()`: the names of the tools this server registered (MCP list_tools), for a script to say.
 """
 from __future__ import annotations
 
@@ -86,6 +97,17 @@ def _read_timeout(session: Any) -> float | timedelta:
         param = None
     ann = "" if param is None or param.annotation is inspect.Parameter.empty else str(param.annotation)
     return timedelta(seconds=CALL_TIMEOUT_S) if "timedelta" in ann else CALL_TIMEOUT_S
+
+
+def _sends_meta(session: Any) -> bool:
+    """Can this MCP client send a request's own `_meta` (`call_tool(…, meta=…)`, mcp ≥ 1.10)? An older one cannot,
+    and the call is then refused here: sent as an argument, `_meta` would be dropped by the server's argument model and
+    every agent would read as the one implicit agent."""
+    import inspect
+    try:
+        return "meta" in inspect.signature(session.call_tool).parameters
+    except (TypeError, ValueError, AttributeError):
+        return False
 
 
 class ScriptAbort(Exception):
@@ -148,15 +170,21 @@ def _short(obj: Any, n: int = 110) -> str:
 World = Callable[..., tuple[int, str]]   # run.py's `_ssh_run(cmd, timeout=…, host=…)`
 
 
-Opener = Callable[[], contextlib.AbstractAsyncContextManager[Any]]
+# A server's opener: no argument for the run's own server env, or the changes to it for one server (None: unset)
+Opener = Callable[..., contextlib.AbstractAsyncContextManager[Any]]
+EnvChange = dict[str, str | None]
 
 
 class ScriptOps:
     """What a SCRIPT drives hpc-bridge with. `facility` / `ssh_host`: this run's (run.py: `{facility}`, `{ssh_host}`).
-    `label`: the server this handle talks to ("A"; `open_server` makes "B"…), whose steps share one record."""
+    `label`: the server this handle talks to ("A"; `open_server` makes "B"…), whose steps share one record. `env`:
+    this server's changes to the run's server env (`open_server(…, env=…)`), kept across its restarts. `confirm`: the
+    out-of-band user's command and env (run_scenario's `confirm_cmd`), or None."""
 
     def __init__(self, session: Any, *, facility: str, ssh_host: str, world: World | None = None, label: str = "A",
-                 opener: Opener | None = None, journal: Path | None = None, parent: ScriptOps | None = None) -> None:
+                 opener: Opener | None = None, journal: Path | None = None, parent: ScriptOps | None = None,
+                 env: EnvChange | None = None,
+                 confirm: tuple[list[str], dict[str, str]] | None = None) -> None:
         self._session = session
         self._world = world
         self.facility = facility
@@ -164,6 +192,7 @@ class ScriptOps:
         self.label = label
         self._opener = opener
         self._journal = journal
+        self._env = dict(env) if env else None
         self._stack: asyncio.Task[BaseException | None] | None = None   # the server's host task (`_open`)
         self._closing = asyncio.Event()
         self.server_pid: int | None = None   # learnt from the journal rows this server wrote (its `pid`)
@@ -175,15 +204,27 @@ class ScriptOps:
             self.texts: list[str] = []
             self.text_at: list[int] = []   # how many steps came before each text (the Trace's text_at: cli_runner)
             self.servers: list[ScriptOps] = [self]
+            self._confirm = confirm
         else:
             self.steps, self.texts, self.text_at, self.servers = root.steps, root.texts, root.text_at, root.servers
+            self._confirm = root._confirm
 
     async def call(self, tool: str, **args: Any) -> dict:
-        """One hpc-bridge tool call, recorded as a step. Never raises for the tool's failure (see the module doc)."""
+        """One hpc-bridge tool call, recorded as a step. Never raises for the tool's failure (see the module doc). A
+        `_meta` among `args` is the request's own MCP `_meta` (an agent's name), sent as such — never an argument."""
         t_start = time.time()
         print(f"  → {tool}({_short(args, 90)})", flush=True)
+        sent = {k: v for k, v in args.items() if k != "_meta"}
+        meta = args.get("_meta")
         try:
-            res = await self._session.call_tool(tool, args, read_timeout_seconds=_read_timeout(self._session))
+            timeout = _read_timeout(self._session)
+            if meta is None:
+                res = await self._session.call_tool(tool, sent, read_timeout_seconds=timeout)
+            elif not _sends_meta(self._session):
+                raise RuntimeError("this MCP client cannot send a request's own _meta (call_tool(meta=…)): the "
+                                   "call was not sent")
+            else:
+                res = await self._session.call_tool(tool, sent, read_timeout_seconds=timeout, meta=dict(meta))
             out = tool_result(res)
         except asyncio.CancelledError:
             raise
@@ -238,11 +279,11 @@ class ScriptOps:
         loop = asyncio.get_running_loop()
         ready: asyncio.Future[Any] = loop.create_future()
         closing = asyncio.Event()
-        opener = self._opener
+        opener, env = self._opener, self._env
 
         async def host() -> BaseException | None:
             try:
-                async with opener() as session:
+                async with (opener(env) if env else opener()) as session:
                     if not ready.done():
                         ready.set_result(session)
                     await closing.wait()
@@ -303,14 +344,51 @@ class ScriptOps:
                  "started again on the same state directory")
         return rec
 
-    async def open_server(self, label: str = "B") -> ScriptOps:
-        """A second server process on the same state directory and journal, beside this one."""
+    async def open_server(self, label: str = "B", *, env: EnvChange | None = None) -> ScriptOps:
+        """A second server process on the same state directory and journal, beside this one; `env`: its changes to the
+        run's server env (None: unset — e.g. {"HPC_BRIDGE_REACH": None}, the product's default)."""
         other = ScriptOps(None, facility=self.facility, ssh_host=self.ssh_host, world=self._world, label=label,
-                          opener=self._opener, journal=self._journal, parent=self._root)
+                          opener=self._opener, journal=self._journal, parent=self._root, env=env)
         await other._open()
         self.servers.append(other)
-        self.say(f"server {label} started beside {self.label} on the same state directory")
+        changed = f" with {', '.join(f'{k}={v}' if v is not None else f'{k} unset' for k, v in env.items())}" if env \
+            else ""
+        self.say(f"server {label} started beside {self.label} on the same state directory{changed}")
         return other
+
+    async def tools(self) -> list[str]:
+        """The tools this server registered (MCP list_tools), sorted; [] when it cannot say."""
+        try:
+            listed = await self._session.list_tools()
+        except Exception:  # noqa: BLE001 - a closed channel: nothing to say
+            return []
+        return sorted(str(getattr(t, "name", t)) for t in (getattr(listed, "tools", None) or []))
+
+    async def user_confirm(self, swarm_id: str) -> dict:
+        """The USER's out-of-band yes to a swarm — `hpc-bridge confirm <swarm_id>` in their own terminal, a fresh Globus
+        sign-in — run as a process of its own on the same state directory (the run's `confirm_cmd`: the product's own
+        confirm, its Globus sign-in stood in: signin_standin.py). Not a tool call: nothing of it is in the trace (the
+        script says it is done: swarm_checks.user_confirms). {ok, reason, text}."""
+        if self._confirm is None:
+            self.abort("this run has no out-of-band user: its scenario declares no SIGN_IN = \"stand-in\"")
+        cmd, env = self._confirm
+        print(f"  ⚙ the user confirms {swarm_id} out of band (sign-in stand-in)", flush=True)
+        proc = await asyncio.create_subprocess_exec(*cmd, swarm_id, env=env, stdout=asyncio.subprocess.PIPE,
+                                                    stderr=asyncio.subprocess.STDOUT)
+        try:
+            out_b, _ = await asyncio.wait_for(proc.communicate(), timeout=STARTUP_TIMEOUT_S)
+        except TimeoutError:
+            proc.kill()
+            return {"ok": False, "reason": "timed_out", "text": f"the confirm did not finish in {STARTUP_TIMEOUT_S:.0f} s"}
+        text = out_b.decode(errors="replace")
+        last = next((ln for ln in reversed(text.splitlines()) if ln.startswith("HPCB_CONFIRM ")), "")
+        try:
+            got = json.loads(last[len("HPCB_CONFIRM "):]) if last else {}
+        except ValueError:
+            got = {}
+        return {"ok": bool(got.get("ok")) and proc.returncode == 0,
+                "reason": got.get("reason") or (None if proc.returncode == 0 else f"rc={proc.returncode}"),
+                "text": text[-2000:]}
 
     async def sleep(self, seconds: float) -> None:
         await asyncio.sleep(seconds)
@@ -380,13 +458,17 @@ async def run_scenario(prompt: str, *, repo_root: Path, model: str = OPERATOR, e
                        midrun_hooks: list[dict] | None = None, hook_runner=None,
                        script: Script | None = None, facility: str = "", ssh_host: str = "",
                        session_factory: SessionFactory | None = None, world: World | None = None,
-                       server_cmd: list[str] | None = None, journal_kept: bool = True):
+                       server_cmd: list[str] | None = None, journal_kept: bool = True,
+                       confirm_cmd: list[str] | None = None, secret_env: dict[str, str] | None = None):
     """Drive `script` against a fresh hpc-bridge server and return the RunResult run.py grades. `prompt`, `model`,
     `effort`, `user_goal` and `max_turns` mean nothing here (run.py passes every operator the same arguments).
     `world`: the harness' world channel the script's `ops.world` uses (run.py's `_ssh_run`). `server_cmd`: another
-    hpc-bridge server than this checkout's (the previous release, prev_release.server_argv), started behind the same
-    stderr wrapper; `journal_kept=False` says it writes no HPC_BRIDGE_JOURNAL, so the steps are the record
-    (`steps_trace`)."""
+    hpc-bridge server than this checkout's (the previous release, prev_release.server_argv; or the sign-in stand-in's
+    server), started behind the same stderr wrapper; `journal_kept=False` says it writes no HPC_BRIDGE_JOURNAL, so the
+    steps are the record (`steps_trace`). `confirm_cmd`: the out-of-band user's command (`ops.user_confirm`: the swarm
+    id is appended), run with the server's env minus its journal. `secret_env`: env only the server's and the confirm's
+    processes get (the sign-in stand-in's key: run._signin_cmds) — never this process's env, the run's messages or a
+    log."""
     if script is None:
         raise ValueError("the script operator needs the scenario's SCRIPT")
     if persona:   # run.py reports such a cell SKIPPED first; this keeps a direct caller honest too
@@ -410,8 +492,22 @@ async def run_scenario(prompt: str, *, repo_root: Path, model: str = OPERATOR, e
           flush=True)
     t0 = time.monotonic()
     factory = session_factory or stdio_session
-    ops = ScriptOps(None, facility=facility, ssh_host=ssh_host, world=world,
-                    opener=lambda: factory(cmd, server_env, str(ws)), journal=journal)
+
+    def opener(change: EnvChange | None = None) -> contextlib.AbstractAsyncContextManager[Any]:
+        senv = dict(server_env)
+        for k, v in (change or {}).items():
+            if v is None:
+                senv.pop(k, None)
+            else:
+                senv[k] = v
+        return factory(cmd, {**senv, **(secret_env or {})}, str(ws))
+
+    confirm = None
+    if confirm_cmd:   # the user's own terminal: the server's env (its state dir, its login), never its journal
+        confirm = (list(confirm_cmd), {**{k: v for k, v in env.items() if k != "HPC_BRIDGE_JOURNAL"},
+                                       **(secret_env or {})})
+    ops = ScriptOps(None, facility=facility, ssh_host=ssh_host, world=world, opener=opener, journal=journal,
+                    confirm=confirm)
     # MIDRUN_HOOKS (`cmd` after a tool result, polling ones too): fed from the server's journal while the script runs,
     # as cli_runner does for the CLI operators
     watcher = HookWatcher(midrun_hooks)

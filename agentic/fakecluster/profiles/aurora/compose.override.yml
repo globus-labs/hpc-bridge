@@ -1,0 +1,19 @@
+# `aurora` overlay (docker compose -f docker-compose.pbs.yml -f profiles/aurora/compose.override.yml): a third mom,
+# c3, so a swarm of three agents gets three whole nodes. The same image, roles and shared /home as c1 and c2 (a YAML
+# anchor cannot reach across files, so its settings are written out again here).
+services:
+  c3:
+    build:
+      context: .
+      dockerfile: Dockerfile.pbs
+    image: hpcb-fake-pbs:latest
+    platform: linux/arm64
+    hostname: c3
+    command: [mom]
+    environment:
+      PBS_SERVER_HOST: pbsserver
+    depends_on: [pbsserver]
+    volumes:
+      - home:/home:nocopy
+      - ${HPCB_FAKE_PROFILE_DIR:-./profiles/pbs}:/etc/hpcb/profile:ro
+    restart: unless-stopped

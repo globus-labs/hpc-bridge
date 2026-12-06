@@ -1,7 +1,8 @@
 """Hermetic: swarm phase 3's harness work (design §13 "Phase 3", phase 4's cells) — the graders
 (agentic/harness/swarm_checks.py, "Swarm phase 3") on synthetic traces, and the four scripted cells
 (swarm_shared_assign_release, swarm_guard_rails, swarm_abort_scoped, swarm_stop_asks) driven against a stand-in
-answering as main does (assign_node is no tool, the open swarm submits nothing: every gated grader fails, naming why),
+answering as main did before phase 3 (assign_node is no tool, the open swarm submits nothing: the script stops, the
+swarm never got its job, and every gated grader fails),
 against one answering as the build should (every gated grader passes), and against the REAL hpc-bridge tools in this
 process (tests/swarm_world.py: a fake PBS under bash, a fake exchange hosting real counterparts): every gated grader
 passes (strict xfails at stage A; green with the build). No cluster, no network, no Globus."""
@@ -237,16 +238,17 @@ async def _fast(self, s):
 
 @pytest.mark.parametrize("cell", CELLS)
 def test_against_mains_answers_every_gated_grader_fails(monkeypatch, tmp_path, cell):
+    # main before phase 3 opened a swarm's budget only, never its job: the collect (swarm_checks.collect) waits for the
+    # job, and the script stops, saying the swarm never got one (phase 4's review, round 1)
     _stub_sdk(monkeypatch, tmp_path)
     monkeypatch.setattr(script_runner.ScriptOps, "sleep", _fast)
     mod = _mod(cell)
     stand = _Swarmish(build=False)
     _user(monkeypatch, stand.user_confirm)
     res = _drive(mod.SCRIPT, stand.server())
-    assert not res.final.is_error, res.final.result
+    assert res.final.is_error and "never got its job" in res.final.result, res.final.result
     gated = _gated(mod, res.trace)
     assert not any(gated.values()), _details(mod, res.trace)
-    assert all("not a tool" in d for d in _details(mod, res.trace).values()), _details(mod, res.trace)
 
 
 @pytest.mark.parametrize("cell", CELLS)
@@ -480,9 +482,9 @@ class _Real:
         real = self
 
         class Session:
-            async def call_tool(self, name, args, read_timeout_seconds=None):
+            async def call_tool(self, name, args, read_timeout_seconds=None, meta=None):
                 started = time.time()
-                got = await real.answer(name, dict(args))
+                got = await real.answer(name, {**args, "_meta": meta} if meta else dict(args))
                 row = {"ts": started, "ms": 5, "seq": 0, "pid": 70_000, "tool": name, "args": args, "result": got}
                 with journal.open("a") as fh:
                     fh.write(json.dumps(row, default=str) + "\n")
@@ -512,11 +514,11 @@ def test_each_cell_against_the_real_tools_passes_every_gated_grader(monkeypatch,
 # ---- wiring -----------------------------------------------------------------------------------------------------------
 
 @pytest.mark.parametrize("cell", CELLS)
-def test_each_cell_is_pbs_scripted_gates_only_graders_it_has_and_is_kept_out_of_the_sweep(cell):
-    caps = targets.load_profile("pbs")["capabilities"]
+def test_each_cell_runs_on_aurora_scripted_and_gates_only_graders_it_has(cell):
+    caps = targets.load_profile("aurora")["capabilities"]   # swarm phase 4: a script_cell on `aurora`
     mod = _mod(cell)
     assert mod.TARGETS == ("fake",) and mod.OPERATORS == ("script",)
-    assert mod.REQUIRES["scheduler"] == caps["scheduler"] == "pbs"
+    assert targets.meets(mod.REQUIRES, caps)[0] and caps["scheduler"] == "pbs"
     provided = {r.name for r in check_all(Trace([]))} | {fn(Trace([])).name for fn in mod.EXTRA_INVARIANTS}
     assert set(mod.EXPECT_OK) <= provided, set(mod.EXPECT_OK) - provided
     assert hooks.hook_problems(getattr(mod, "MIDRUN_HOOKS", None)) == []

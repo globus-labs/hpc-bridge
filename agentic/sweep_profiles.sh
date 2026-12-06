@@ -38,9 +38,12 @@
 # `topology` is a SWEEP profile too: one cluster boot per NETWORK TOPOLOGY (topology_cells: where the jail sits relative
 # to the cluster — agentic/harness/topology.py), each running topology_roundtrip once under the script operator, then
 # wiped (`bin/up.sh --profile <its cluster> --topology <name>`).
+# `aurora` is script-only too: the swarm cells (swarm phase 4), each with Academy's exchange server for the cell
+# (run_smoke.sh starts it: the profile's `exchange = "academy"`) and the user's confirmation through the sign-in
+# stand-in (agentic/harness/signin_standin.py).
 set -uo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-MODELS="claude-opus-5"; PROFILES="default,site,totp,pbs,lmod,f2b,totp_f2b,polaris,internal,hostile,mep,pbs_mep,slices,nersc,returning,topology"
+MODELS="claude-opus-5"; PROFILES="default,site,totp,pbs,lmod,f2b,totp_f2b,polaris,internal,hostile,mep,pbs_mep,slices,nersc,returning,topology,aurora"
 OPERATORS=""; PAID_ONLY=""
 while [ $# -gt 0 ]; do case "$1" in --models) MODELS="$2"; shift 2;; --profiles) PROFILES="$2"; shift 2;;
   --operators) OPERATORS="$2"; shift 2;; --paid-only) PAID_ONLY=1; shift;; *) echo "unknown arg $1"; exit 2;; esac; done
@@ -120,11 +123,16 @@ returning_user                scripted only: one script_cell per returning-user 
 restart_cold_stop             a scripted chain (built, not yet run live): joins the default script cells after its live proof
 topology_roundtrip            scripted only: one script_cell per network topology on `topology` (a cluster boot each)
 lb_login_teardown             scripted only: `site` under the vip topology, run by hand (Perlmutter teardown, 2026-12-02); joins topology_cell vip once the user's live Perlmutter check agrees
-swarm_open_out_of_band        swarm phase 2 (built, hermetic): live needs _meta from the script operator and a sign-in stand-in (phase 4)
-swarm_shared_assign_release   swarm phase 3 (stage A, hermetic): live needs phase 4's Aurora-shaped PBS profile, an exchange, _meta and a sign-in stand-in
-swarm_guard_rails             swarm phase 3 (stage A, hermetic): live needs phase 4's Aurora-shaped PBS profile, an exchange, _meta and a sign-in stand-in
-swarm_abort_scoped            swarm phase 3 (stage A, hermetic): live needs phase 4's Aurora-shaped PBS profile, an exchange, _meta and a sign-in stand-in
-swarm_stop_asks               swarm phase 3 (stage A, hermetic): live needs phase 4's Aurora-shaped PBS profile, an exchange, _meta and a sign-in stand-in
+swarm_open_out_of_band        scripted only: a script_cell on `aurora` (swarm phase 4: the script-only pass after the profiles)
+swarm_shared_assign_release   scripted only: a script_cell on `aurora` (swarm phase 4: the script-only pass after the profiles)
+swarm_guard_rails             scripted only: a script_cell on `aurora` (swarm phase 4: the script-only pass after the profiles)
+swarm_abort_scoped            scripted only: a script_cell on `aurora` (swarm phase 4: the script-only pass after the profiles)
+swarm_stop_asks               scripted only: a script_cell on `aurora` (swarm phase 4: the script-only pass after the profiles)
+swarm_bound_facility          scripted only: a script_cell on `aurora` (swarm phase 4: the script-only pass after the profiles)
+swarm_one_meter               scripted only: a script_cell on `aurora` (swarm phase 4: the script-only pass after the profiles)
+swarm_started_after_restart   scripted only: a script_cell on `aurora` (swarm phase 4: the script-only pass after the profiles)
+swarm_stop_scoped             scripted only: a script_cell on `aurora` (swarm phase 4: the script-only pass after the profiles)
+swarm_reach_off               scripted only: a script_cell on `aurora` (swarm phase 4: the script-only pass after the profiles)
 EXCLUDED
 }
 
@@ -238,6 +246,7 @@ script_only() {  # script_only <profile>: the scripted cells of a profile no age
     slices) echo "slice_request multinode_allocation" ;;   # resource requests (2026-10-24)
     returning) echo "returning_user" ;;   # once per returning-user cell (returning_cells), on the nersc cluster
     topology) echo "topology_roundtrip" ;;   # once per network topology (topology_cells), a cluster boot each
+    aurora) echo "swarm_open_out_of_band swarm_shared_assign_release swarm_guard_rails swarm_abort_scoped swarm_stop_asks swarm_bound_facility swarm_one_meter swarm_started_after_restart swarm_stop_scoped swarm_reach_off" ;;   # swarm phase 4
   esac
 }
 

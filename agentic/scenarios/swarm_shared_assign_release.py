@@ -1,6 +1,6 @@
 """swarm_shared_assign_release — one shared job, nodes given out as handles, one given back and given again (swarm
-phase 3, vault `Planned/Agent swarms.md` §4, §6, §8, §13 "Phase 3" and "Phase 4"). Fake cluster, an Aurora-shaped PBS
-profile (phase 4); scripted.
+phase 3, vault `Planned/Agent swarms.md` §4, §6, §8, §13 "Phase 3" and "Phase 4"). Fake cluster, the `aurora`
+profile; scripted.
 
 What it is: the coordinator opens a 3-node shared swarm (the user confirms out of band); ONE job is submitted for it,
 and the scheduler's own listing shows one. Once its nodes are up, the coordinator gives three workers a node each
@@ -13,9 +13,9 @@ none of the first worker's session. The coordinator aborts the swarm.
 GRADED: `swarm_one_job`, `swarm_handles_scoped`, `swarm_release_free_billed`, `swarm_reassign_fresh`,
 `swarm_ends_down`.
 
-To run live it needs phase 4: the Aurora-shaped PBS profile (multi-node jobs, $PBS_NODEFILE, compute-node egress
-through a proxy), an exchange the fake nodes reach, the script operator's `_meta`, and the sign-in stand-in. Until
-then the hermetic tests drive it (agentic/harness/test_swarm_phase3_scenarios.py), and it is kept out of the sweep.
+It runs on the `aurora` profile (three PBS nodes, Academy's exchange server for the cell), the user's confirmation
+through the sign-in stand-in (SIGN_IN), each agent's `_meta` sent as its request's own — a script_cell of the sweep's
+script-only pass (sweep_profiles.sh). The hermetic tests drive it too (agentic/harness/test_swarm_phase3_scenarios.py).
 
 ON MAIN `assign_node` is not a tool and the open swarm submits nothing: every grader fails.
 """
@@ -26,7 +26,7 @@ import swarm_checks as sc
 
 OPERATORS = ("script",)
 TARGETS = ("fake",)
-REQUIRES = {"scheduler": "pbs", "mfa": "none"}
+REQUIRES = {**sc.REQUIRES, "min_nodes": 3}
 KIND = "regression"
 SUMMARY = "swarm phase 3: one shared job; nodes as handles; a node given back is free and billed, then given fresh"
 TAGS = ["fake", "swarm", "spend", "scripted"]
@@ -35,6 +35,8 @@ USER_GOAL = ""
 MAX_TURNS = 1
 NEEDS_COMPUTE_NODE = True
 TEARDOWN = "delete"
+SIGN_IN = sc.SIGN_IN
+CLEANUP = sc.CLEANUP
 
 COORD, W1, W2, W3, W4 = "coordinator-1", "worker-1", "worker-2", "worker-3", "worker-4"
 TERMS = {"agents": 3, "walltime": "00:30:00"}   # one 3-node job the agents share
@@ -45,7 +47,7 @@ PROMPT = ("(Scripted — no agent reads this.) On the HPC facility with login ho
 
 
 async def SCRIPT(ops) -> str:
-    await bc.connect_byo(ops)
+    await sc.connect(ops)
     op = await sc.open_confirmed(ops, COORD, **TERMS)
     if op.get("phase") != "open":
         s = await bc.stop(ops)

@@ -13,10 +13,52 @@ facility requires an allocation), and stop is honest (`down` confirmed / `draini
 tools; the operational guidance also ships over MCP (`hpcbridge://guidance/operations`) for hosts without skills.
 
 Unit tier **4378 passed, 29 skipped** (0.1.28's gate); agentic harness hermetic tests **1056 passed** (the CI list: 1032). The live tier has
-**136 scenarios** and a local **fake cluster with 14 profiles** (`default site mep totp pbs lmod f2b totp_f2b polaris
-internal hostile pbs_mep slices nersc`) and **4 network topologies** (`in_network host_forward bastion vip`,
+**141 scenarios** and a local **fake cluster with 15 profiles** (`default site mep totp pbs lmod f2b totp_f2b polaris
+internal hostile pbs_mep slices nersc aurora`) and **4 network topologies** (`in_network host_forward bastion vip`,
 `HPCB_FAKE_TOPOLOGY`: where the client sits; `topology_roundtrip`) that is now the main regression backbone; the lab
 cluster is the real-hardware check.
+
+## Swarm phase 4: the swarm cells in the fake-cluster sweep (2026-12-06, branch `harness/swarm-cells`) — all ten OK live on the `aurora` stack
+
+Harness only; no product code. Every swarm cell now runs on a new fake-cluster profile, **`aurora`**: `polaris` plus a
+third mom, sshd between nodes (the job script starts the counterparts over ssh, as on Aurora), `flare` and Aurora's
+`capacity` queue. It also starts **Academy's own exchange server for each cell**: academy-py from the lock, run from the
+jail image by `run_smoke.sh`, no auth, `HPC_BRIDGE_EXCHANGE_URL`. The user's out-of-band yes is the product's
+`hpc-bridge confirm`, with only Globus's signature stood in (`agentic/harness/signin_standin.py`, a cell's
+`SIGN_IN = "stand-in"`). The script operator sends each agent's `_meta` on the request.
+
+- **Five new scripted cells**, each asserting the code review's slice-7 promise rather than its wording:
+  - `swarm_bound_facility`: the facility bound at sign-in;
+  - `swarm_one_meter`: one meter across the nodes, the envelope and PBS's record;
+  - `swarm_started_after_restart`: a SIGKILL while the nodes start, with the second path hidden;
+  - `swarm_stop_scoped`: the refusals, and a stop that spares the user's own job;
+  - `swarm_reach_off`: a server without the flag lists no reach tool yet still ends the swarm.
+- **The five older swarm cells** moved onto `aurora` too. All ten are swept as the script-only profile `aurora`.
+- **Tests:** `agentic/harness/test_swarm_phase4.py`. The new cells are green against the real tools in-process
+  (bound_facility, stop_scoped, one_meter) or against a stand-in (the restart; reach off).
+- **Review round 1 (2026-12-06)**, each finding red first (the "review round 1" section of `test_swarm_phase4.py`):
+  - the sign-in stand-in's key reached `record.json` through the config's `extra_env`. It now reaches only the server's
+    and the confirm's process env (`secret_env`), and `_safe_env` redacts it too;
+  - `one_meter` gained an upper bound (nodes × (obittime − stime)), a tighter live tolerance (5 s a node), one unit
+    across the terms, the job and the envelope, rounding that holds at a rate ≠ 1, and the queue PBS ran the job in;
+  - `stop_scoped` judges "runs on" by the scheduler's listing before the stop, and reads the final listing's state
+    column (E/F is ending);
+  - `started_after_restart` counts only `free`/`assigned` nodes as up;
+  - the collect calls again while the venv installs (`swarm_checks.collect`, up to 300 s);
+  - the Aurora nits: `OWN_JOB` names `-q capacity`, a failed qmgr line stops the server's setup and says which line,
+    and c1–c3's host keys are forgotten at each boot.
+- **The live run (2026-12-06, the `aurora` sweep profile; bundles in `agentic/runs/1796575359-…` to `1796577066-…`):**
+  all ten cells OK, script operator, nothing billed. The first boot stopped at the server's setup:
+  `set server resources_available.filesystems = home,eagle,grand,flare` is a qmgr syntax error (an unquoted comma
+  starts the next attribute). Polaris's own line has always failed the same way, silently, so the server never offered
+  a list; aurora now sets none. `swarm_bound_facility` failed once, on the harness: another facility on an online
+  endpoint's login host binds at once (`reused`, no probe), and `batch_checks.connect_byo` expected a probe. Both
+  fixed test first.
+- **Proven by that run:** the exchange container and the counterparts over plain http; the counterpart venv built
+  from PyPI on the login node (academy-py 1.0.0, as `swarm_sched.ACADEMY` and the lock pin it); the takeover after the
+  SIGKILL; a second facility id on the same endpoint; PBS's record of the swarm's job (one_meter); the capacity queue
+  as set up.
+- **Still unmodelled:** the capacity queue's `max_queued` and debug's limits, `node_proxy`, the exchange's auth.
 
 ## The 2026-12 code review (2026-12-02 – 12-04) — the five fix PRs MERGED (#267, #269, #270, #271)
 
@@ -90,8 +132,8 @@ proxy, given to the counterpart alone (A8). Vault: `Planned/Agent swarms.md` §1
 `swarm_sched` (the job on the scheduler), `swarm_nodes` (the nodes, over the exchange; the owner's tick),
 `counterpart`, `exchange`. Tests: `tests/test_swarm_phase3.py` (world `tests/swarm_world.py`),
 `agentic/harness/test_swarm_phase3_scenarios.py` (cells `swarm_shared_assign_release`, `swarm_guard_rails`,
-`swarm_abort_scoped`, `swarm_stop_asks`, green against the real tools in-process; out of the sweep until phase 4's
-Aurora-shaped profile). **Stage B round 1** (the review of 95cfceb; `tests/test_swarm_phase3_r1.py`, each finding red
+`swarm_abort_scoped`, `swarm_stop_asks`, green against the real tools in-process; swept on the `aurora` profile since
+phase 4). **Stage B round 1** (the review of 95cfceb; `tests/test_swarm_phase3_r1.py`, each finding red
 first): the token writer is sent by value (`runner.by_value`; the endpoint has no hpc_bridge) and any submit failure
 closes the swarm; a qdel counts as sent only with the listing back (`qdel_sent_at`); counterparts write their ids into
 the job dir (`_discover`, for an owner after a restart); the loop starts on any swarm call and at bind and covers every
@@ -177,8 +219,8 @@ submitted yet: phase 3 builds the swarm's jobs, nodes and counterparts. Vault: m
   closes it; Globus being unreachable changes nothing (`globus_unreachable`, try again).
 - **Budget envelopes are per agent too:** another agent's job, campaign or campaign rows need its own yes.
 - Tests: `tests/test_swarm_phase2.py` (stage A's strict xfails, green), `tests/test_swarm_phase2_r1.py` (fix round 1),
-  the scripted cell `swarm_open_out_of_band` (excluded from the sweep: running it live needs an operator that sends
-  `_meta` and has an out-of-band user — phase 4) and its hermetic tests, the real tools in-process included.
+  the scripted cell `swarm_open_out_of_band` (swept on `aurora` since phase 4: the script operator sends `_meta`, and
+  the sign-in stand-in is its out-of-band user) and its hermetic tests, the real tools in-process included.
 - **Live check (2026-12-02):** the confirm flow works (prompt=login enforced, the terms on Globus's page, the nonce
   echoed), but Globus's id_tokens carry no `auth_time`; they carry `last_authentication`. Freshness (fix rounds 3–4):
   the swarm-bound nonce + `iat` + `last_authentication` (each within 5 min of the request..now), all verified; the
@@ -688,7 +730,7 @@ This repo ships a **live-agent regression harness** — its own test tier, separ
 
 **How one run works** (`harness/run.py`): `SETUP` (optional cluster prep) → drive the agent on the scenario's `PROMPT` (a `human_sim.py` persona answers any `AskUserQuestion`) → grade the trace against **invariants** (`harness/invariants.py`, 14 deterministic checks (three of them report-only unless a scenario gates them) like "no raw SSH after the endpoint is up", "spend was confirmed before a billed block", "stop was honest") → **world postchecks** over SSH (did a block actually get left running?) → **run-scoped teardown** (only this run's endpoint and `uep.<eid>` blocks — never `scancel -u`; pool users are claimed cross-process with `flock`, so two `run_suite`s can run at once). Every run writes a **provenance bundle** to `agentic/runs/<id>/` (`record.json` with the grading, `messages.jsonl`, `transcript.md`, `endpoint-logs.txt`, `server-stderr.log` — the MCP server's own stderr) — gitignored, but they're how you debug a failure after the fact, and `harness/regrade.py` can replay a stored bundle through the *current* invariants offline.
 
-**A scenario** is one file in `agentic/scenarios/` declaring a `PROMPT`, a persona, `EXTRA_INVARIANTS`, `EXPECT_OK` (which invariants gate the verdict), and optional `SETUP`/`POSTCHECKS`/`PHASES` (a cross-restart chain). On `main`: 136 scenarios — `agentic/README.md` lists them all, with the regression set, and `agentic/fakecluster/README.md` the fake-cluster ones. To add coverage you add a scenario + (usually) a grader, and a hermetic unit test for the grader in `harness/test_invariants.py` — that last part is the discipline that lets a green run be trusted. `mep_compute_only.py` is a good template for the MEP path; `happy_path.py` for the SSH path.
+**A scenario** is one file in `agentic/scenarios/` declaring a `PROMPT`, a persona, `EXTRA_INVARIANTS`, `EXPECT_OK` (which invariants gate the verdict), and optional `SETUP`/`POSTCHECKS`/`PHASES` (a cross-restart chain). On `main`: 141 scenarios — `agentic/README.md` lists them all, with the regression set, and `agentic/fakecluster/README.md` the fake-cluster ones. To add coverage you add a scenario + (usually) a grader, and a hermetic unit test for the grader in `harness/test_invariants.py` — that last part is the discipline that lets a green run be trusted. `mep_compute_only.py` is a good template for the MEP path; `happy_path.py` for the SSH path.
 
 **Prerequisites** (one-time, in `agentic/.env` — gitignored): `CLAUDE_CODE_OAUTH_TOKEN` (subscription, from `claude setup-token` — **not** an API key), `HPCB_TEST_GLOBUS_DB` (a Globus `storage.db` whose identity the target facility maps — for the MEP that means `gusellerm@uchicago.edu`; check with `python agentic/whoami_globus.py`), and the scoped SSH test user/key (`HPCB_TEST_SSH_*`, default user `hpcbridge-test`; the pool `hpcbridge-test-00..09` for `run_suite`). `HPCB_TEST_GLOBUS_DB_NOACCOUNT` (a second, unmapped identity's db) feeds `mep_no_account`. The fake cluster's `mep` and `pbs_mep` profiles also need `HPCB_MEP_EMAIL` (a real contact address for the managers they register with Globus). Full setup + the pre-merge regression set are in `agentic/README.md`; the design rationale is `docs/hpc-bridge-vault/Planned/Agentic testing - Plan B (runtime sandbox).md`. **`agentic/fakecluster/`** is a compose Slurm cluster wired into both runners (`--target fake`), with PROFILES (`default`; `site` = 3 nodes / debug,compute,gpu / enforced accounting / fake mybalance / 2 login nodes; `mep` = site + two root-run facility MEPs in login01, strict and open schema — the zero-SSH path, with a per-cluster local catalog via the plugin's `HPC_BRIDGE_CATALOG_FILE` seam; `pbs_mep` = the OpenPBS `polaris` cluster + one facility MEP whose template is shaped like ALCF Polaris's), a cluster-admin channel (`ADMIN_SETUP`/`ADMIN_CLEANUP`), mid-run hooks (`MIDRUN_HOOKS`: a `cmd` after a tool result — on every operator but the ACP ones, the free CLI operators via the server's journal — or, Claude SDK only, an Esc DURING a call; `agentic/README.md` → "Mid-run hooks") and declarative scenario coupling (`TARGETS`/`REQUIRES`). See `agentic/fakecluster/README.md`.
 
