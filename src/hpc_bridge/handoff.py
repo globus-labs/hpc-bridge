@@ -47,8 +47,8 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from . import envs, resources, runner
 from .config import _parse_hhmmss
-from .context import AppCtx, _has_login_shape, _no_facility_bound
-from .models import EndpointStatus, HandoffRef
+from .context import AppCtx, _has_login_shape, _no_facility_bound, scheduler_of
+from .models import NAME, NATIVE_ID, UUID, WALLTIME, EndpointStatus, HandoffRef
 from .state import write_private
 
 SCHEMA = "hpc-bridge.handoff"
@@ -73,14 +73,10 @@ CANARY_CMD = (runner._CANARY_CMD + "; "
               + '; echo "HPCB_WHERE $PWD"')
 
 _KEY = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,63}$")
-_NAME = re.compile(r"^[A-Za-z0-9_.:-]{1,64}$")
-_WALL = re.compile(r"^(\d{1,3}-)?\d{1,3}:\d{2}:\d{2}$")
 _TOKEN = re.compile(r"^[A-Za-z0-9_.,:=+/@%-]{1,256}$")
 _ACCEL = re.compile(r"^[A-Za-z0-9_.:-]{1,32}$")
-_NATIVE = re.compile(r"^[0-9]{1,12}(\[\])?(\.[A-Za-z0-9][A-Za-z0-9.-]{0,63})?$")
 _HOST = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.-]{0,252}$")
 _PIN = re.compile(r"^[A-Za-z0-9,._:-]{1,64}$")
-_UUID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 _ID = re.compile(r"^hoff-[0-9a-f]{12}$")
 _NAME_KEYS = frozenset({"account", "queue", "partition", "qos", "constraint", "interface"})
 _INT_KEYS = frozenset({"nodes_per_block", "init_blocks", "min_blocks", "max_blocks", "max_workers_per_node",
@@ -552,11 +548,6 @@ def effective(text: str, yaml_key: str, wire: dict[str, Any], parsl_default: Any
 
 # ---- the config: validated, fitted, rendered -------------------------------------------------------------------------
 
-def _scheduler(app: AppCtx) -> str:
-    return str(getattr(app.facility, "scheduler", None)
-               or getattr(getattr(app.facility, "profile", None), "scheduler", None) or "slurm")
-
-
 def _check_value(key: str, v: Any, scheduler: str) -> str | None:
     """Why `key`'s value cannot be sent (it must be data a template renders, never code), or None."""
     if isinstance(v, bool):
@@ -570,9 +561,9 @@ def _check_value(key: str, v: Any, scheduler: str) -> str | None:
         return (None if isinstance(v, int | float) and math.isfinite(v) and 0 <= v <= 86400
                 else "must be a number of seconds, 0 to 86400")
     if key == "walltime":
-        return None if isinstance(v, str) and _WALL.match(v) else "must be HH:MM:SS (or D-HH:MM:SS)"
+        return None if isinstance(v, str) and WALLTIME.fullmatch(v) else "must be HH:MM:SS (or D-HH:MM:SS)"
     if key in _NAME_KEYS:
-        return None if isinstance(v, str) and _NAME.match(v) else "must match [A-Za-z0-9_.:-]{1,64}"
+        return None if isinstance(v, str) and NAME.fullmatch(v) else "must match [A-Za-z0-9_.:-]{1,64}"
     if key == "available_accelerators":
         if isinstance(v, int):
             return None if 1 <= v <= 1024 else "a count must be 1 to 1024"
@@ -752,7 +743,7 @@ def _kmap(app: AppCtx, access: str) -> dict[str, str]:
 def normalize(app: AppCtx, given: Any, access: str) -> dict[str, Any]:
     """The caller's own config, in the template's key names, every value checked as data: what a handoff is keyed on
     (with the endpoint) and what is laid over the facility's defaults. Raises HandoffRefusal."""
-    sched = _scheduler(app)
+    sched = scheduler_of(app)
     kmap = _kmap(app, access)
     if not isinstance(given, dict):
         raise HandoffRefusal("invalid", "Refused, nothing was sent: user_endpoint_config must be an object of keys.")
@@ -787,7 +778,7 @@ def build(app: AppCtx, caller: dict[str, Any], md: dict[str, Any], access: str) 
     a block request of its own. Raises HandoffRefusal."""
     from . import warmth
 
-    sched = _scheduler(app)
+    sched = scheduler_of(app)
     text = md.get("user_config_template")
     if not isinstance(text, str) or not text.strip():
         raise HandoffRefusal("template_unknown", "Refused, nothing was sent: the facility's published template could "
@@ -988,16 +979,12 @@ def terms_of(app: AppCtx, plan: Plan, hours: float) -> HandoffTerms:
             f"block to {size.cores} CPUs and parsl's srun would fail at start on the cores it was asked for. Send "
             f"`{kmap.get(resources.CORES, resources.CORES)}`: {size.cores} (it is billed for {size.cores} either way), "
             "or less memory."))
-    got = resources.charge(size, shape, 3600.0)
-    if got is not None:
-        # the exact hourly rate: `charge` rounds its figure to 2 decimals, so it is read over a million hours and
-        # divided back — only the final figures are rounded, and up (review round 1, item 6)
-        exact = resources.charge(size, shape, 3600.0 * 1_000_000)
-        rate = (exact[0] / 1_000_000) if exact is not None else got[0]
-        per = got[1]
-        unit = getattr(app, "charge_unit", None) or "billing units"
-    else:
-        rate, per, unit = float(nodes), f"{nodes} node{'s' if nodes > 1 else ''}", "node-hours"
+    # the one rate rule (resources.rate_of: exact, never rounded down); none known — a whole node whose cores are
+    # not — its nodes an hour, the one count known (nothing meters a handoff's blocks in another unit)
+    rate, unit, per = (resources.rate_of(size, shape, plan.scheduler)
+                       or (float(nodes), resources.NODE_HOURS, f"{nodes} node{'s' if nodes > 1 else ''}"))
+    if unit == resources.BILLING_UNITS:
+        unit = getattr(app, "charge_unit", None) or unit
     m = shape.min_charge_h if shape is not None else None
     idle = f["max_idletime_s"]
     wall_h = wall_s / 3600
@@ -1037,13 +1024,13 @@ def terms_of(app: AppCtx, plan: Plan, hours: float) -> HandoffTerms:
     worst = worst_pool + kept * rate * last
     canary = max(1, int(f["init_blocks"]), kept) * rate * last
     if m:
-        life_s = min(float(idle or wall_s), float(drain_s or wall_s), wall_s)
+        life_s = pool.shortest_life_s(float(idle or wall_s), drain_s, wall_s)
         ends = "its idle release" + (", its drain_period" if drain_s else "") + ", or its walltime with work queued"
-        basis = (f"{max_blocks} block slot{'s' if max_blocks > 1 else ''} × {rate:g} {unit}/h ({per}): a block may "
-                 f"last only {life_s / 60:.4g} min ({ends}), so ⌈{hours:g} h ÷ that⌉ of them start in each slot "
-                 f"before the record expires, plus one, each charged max(the queue's {m:g} h minimum, its {wall} "
-                 f"walltime) — or, if less, the slot's {hours:g} h plus one walltime of running and a {m:g} h minimum "
-                 "for each of those blocks")
+        basis = (f"{max_blocks} block slot{'s' if max_blocks > 1 else ''} × {rate:g} {unit}/h ({per}), each slot's "
+                 f"blocks back to back: a block may last only {life_s / 60:.4g} min ({ends}) and is charged at least "
+                 f"the queue's {m:g} h minimum, so the {hours:g} h until the record expires bill at most "
+                 f"{max(1.0, m * 3600 / life_s):.4g}× their hours, plus one block started just before it expires, "
+                 f"charged max(its {wall} walltime, the {m:g} h minimum)")
     else:
         basis = (f"{max_blocks} block{'s' if max_blocks > 1 else ''} at once × {rate:g} {unit}/h ({per}) × "
                  f"({hours:g} h until the record expires + {last:g} h for a block started just before it expires)")
@@ -1481,7 +1468,7 @@ def _exported(app: AppCtx, pend: Pending, res: Any) -> HandoffResult:
     # use there makes the whole validation not ok (review S10), and the answer says so first
     env_ok = _tagged(out, "HPCB_ENV_OK")[-1:] == ["1"] if pend.plan.env else None
     ok = runner._CANARY_SENTINEL in out and env_ok is not False
-    job = seen.worker_job if seen.worker_job and _NATIVE.match(seen.worker_job) else None
+    job = seen.worker_job if seen.worker_job and NATIVE_ID.fullmatch(seen.worker_job) else None
     host = seen.worker_host if seen.worker_host and _HOST.match(seen.worker_host) else None
     pins: dict[str, str] = {}
     for item in _tagged(out, "HPCB_PIN"):
@@ -1690,7 +1677,7 @@ def scope_of(items: list[Live]) -> tuple[tuple[str, ...], tuple[int, ...]]:
     for it in items:
         wire = it.record.user_endpoint_config if it.record is not None else (
             it.pending.plan.wire if it.pending is not None else {})
-        if it.ref.uep_id_seen and _UUID.match(it.ref.uep_id_seen):
+        if it.ref.uep_id_seen and UUID.fullmatch(it.ref.uep_id_seen):
             ueps.append(it.ref.uep_id_seen)
         n = wire.get("hpcb_block")
         if isinstance(n, int) and not isinstance(n, bool) and 0 < n < 2 ** 48:

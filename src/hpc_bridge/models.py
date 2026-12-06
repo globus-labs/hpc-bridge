@@ -62,7 +62,14 @@ AccountSource = Literal["this_call", "earlier_call", "env", "none_set", "none_ne
 #                `exclusive`, parsl's whole node, or a facility endpoint's template)
 SizeSource = Literal["this_call", "earlier_call", "proposed", "partition", "facility"]
 
-_PARTITION_NAME = re.compile(r"^[A-Za-z0-9_.:-]{1,64}$")
+# The value checks of what reaches a scheduler's command line or a shell, in one place (jobs, pool, handoff and
+# scheduler_ops read them; review 2026-12): none of these lets a value become code.
+# Each is applied with `fullmatch`: a whole value, never a prefix, and never one with a trailing newline (`$` with
+# `match` let '01:00:00\n' through: review 2026-12, round 1).
+NAME = re.compile(r"[A-Za-z0-9_.:-]{1,64}")                                     # a partition, account, queue
+WALLTIME = re.compile(r"(\d{1,3}-)?\d{1,3}:\d{2}:\d{2}")                        # HH:MM:SS or D-HH:MM:SS
+NATIVE_ID = re.compile(r"[0-9]{1,12}(\[\])?(\.[A-Za-z0-9][A-Za-z0-9.-]{0,63})?")  # a Slurm or PBS job id
+UUID = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
 
 
 def _positive(v: Any, *, zero: bool = False) -> float | None:
@@ -121,7 +128,7 @@ class PartitionShape(BaseModel):
     @classmethod
     def _safe_name(cls, v: str) -> str:
         v = (v or "").strip().rstrip("*")
-        if not _PARTITION_NAME.match(v):
+        if not NAME.fullmatch(v):
             raise ValueError(f"invalid partition name {v!r}")
         return v
 
@@ -293,7 +300,8 @@ class UnledgeredJob(BaseModel):
     """A job of the user's the meter's sweep found that hpc-bridge did not start (a script's own sbatch, a subprocess):
     counted against the envelope until the user says it is not theirs (submit_job(exclude_jobs=[…])). `session_block`:
     it is this session's own compute block, confirmed before the envelope opened — counted (it bills the same
-    allocation), never one to exclude."""
+    allocation), never one to exclude. `unit`: what its figures count; one in another unit than its envelope's is never
+    added to it, nor converted, and the envelope admits nothing while it can bill."""
 
     native_id: str
     name: str | None = None
@@ -301,6 +309,7 @@ class UnledgeredJob(BaseModel):
     charged: float = 0.0
     committed: float = 0.0
     session_block: bool = False
+    unit: str | None = None
 
 
 class JobInfo(BaseModel):
@@ -407,8 +416,10 @@ class EnvelopeRequest(BaseModel):
     """submit_job's `envelope`: what the user approves. `cap` in the facility's unit (the terms name it; default: this
     job's worst case); `deadline_hours` (default 24, at most 168); `max_jobs` (array tasks counted);
     `max_nodes_per_block`; allowed `accounts` / `partitions` (default: this job's account, any partition);
-    `at_deadline`: drain (admit no more) or abort (cancel what is left); `site_backstop`: the user's own words for a
-    site limit that holds jobs past a cap (else "none")."""
+    `at_deadline`: drain (admit no more) or abort (cancel what is still running: its jobs at hpc-bridge's first
+    reading of the envelope after the deadline — the next tool call that reads it, from any session —, a campaign's
+    pool at its server's next pass; an adopted job with a time limit of its own runs on to it); `site_backstop`: the
+    user's own words for a site limit that holds jobs past a cap (else "none")."""
 
     cap: float | None = None
     deadline_hours: float | None = None
@@ -430,9 +441,11 @@ JobPhase = Literal["needs_confirmation", "needs_account", "refused", "busy", "qu
 class JobStatus(BaseModel):
     """submit_job's answer. phase: needs_confirmation (nothing submitted: `reason` envelope_needed — no envelope yet;
     envelope_exhausted — it does not fit what is left; envelope_new_session — another session approved the envelope;
-    and `terms` say what the yes approves) | needs_account | refused (`reason`) | busy (`reason` login_channel_busy:
-    nothing submitted and nothing refused — hpc-bridge's login channel was still busy; the same call again shortly) |
-    queued | running | done | failed | cancelled (the job, submitted)."""
+    and `terms` say what the yes approves) | needs_account | refused (`reason`; envelope_unit — a job the meter counts
+    bills in another unit than the envelope, never added nor converted) | busy (`reason` login_channel_busy |
+    meter_unread: nothing submitted and nothing refused — hpc-bridge's login channel was still busy, or the accounting
+    could not be read before the envelope's first job; the same call again shortly, no new yes) | queued | running |
+    done | failed | cancelled (the job, submitted)."""
 
     phase: JobPhase
     reason: str | None = None
@@ -597,7 +610,8 @@ class EndpointStatus(_OmitsNullReason):
     # needs_account: the facility requires an allocation account for every block and none is set — nothing was
     # provisioned; re-call with account=… (a LOGIN NAME is not an account) and confirm_spend=True to proceed.
     # refused (swarm phase 2): nothing was set or started — `reason` says why (swarm_worker: a swarm is open and a
-    # billed block is a spend only its coordinator may start).
+    # billed block is a spend only its coordinator may start; envelope_unit: a job the meter counts in this session's
+    # open envelope bills in another unit than it).
     status: Literal["up", "provisioning", "down", "needs_confirmation", "needs_account", "draining", "tearing_down",
                     "refused"]
     reason: str | None = None   # omitted when None (_OmitsNullReason)
@@ -844,9 +858,10 @@ class CampaignPool(BaseModel):
 
 class CampaignTerms(BaseModel):
     """What a campaign's pool may start and bill: the spend question's terms, and the receipt of the yes.
-    `worst_case` = max_blocks × rate × (hours to the deadline × max(1, min_charge ÷ min(idle, walltime)) +
-    max(walltime, min_charge)): blocks back to back until the deadline, each charged at least the queue's minimum,
-    plus one started just before it. `binds`: what the envelope can and cannot bind."""
+    `worst_case` = max_blocks × rate × (hours to the deadline × max(1, min_charge ÷ min(idle, drain_period,
+    walltime)) + after × max(walltime, min_charge)): blocks back to back until the deadline, each charged at least the
+    queue's minimum, plus the one straddling it (`after` 1; 2 on PBS and facility endpoints, which no --deadline
+    reaches). `binds`: what the envelope can and cannot bind."""
 
     facility: str | None = None
     scheduler: str = "slurm"
@@ -903,7 +918,7 @@ class CampaignInfo(BaseModel):
     envelope_id: str | None = None
 
 
-CampaignPhase = Literal["needs_confirmation", "needs_account", "refused", "open"]
+CampaignPhase = Literal["needs_confirmation", "needs_account", "refused", "busy", "open"]
 
 
 class CampaignResult(BaseModel):
@@ -912,8 +927,11 @@ class CampaignResult(BaseModel):
     `reason` envelope_needed | envelope_exhausted | envelope_new_session | restart) | needs_account | refused
     (`reason`: stale_template, mep — a facility endpoint whose template could not be read —, not_rendered — a key the
     pool needs that the facility's template fixes otherwise —, schema, no_facility, invalid, unbounded, envelope_limit,
-    envelope_ceiling, closed) | open (`campaign`: opened — or resumed — with NO block started: its pool's first block
-    starts with the first row admitted)."""
+    envelope_ceiling, envelope_unit — a job the meter counts bills in another unit than the envelope —, closed) | busy
+    (`reason` login_channel_busy | meter_unread | deadline_unread: nothing opened and nothing refused — the
+    envelope's first admission waits for one reading of what else the user runs, and the deadline said in the
+    cluster's local time; the same call again shortly, no new yes) | open (`campaign`: opened — or resumed — with NO
+    block started: its pool's first block starts with the first row admitted)."""
 
     phase: CampaignPhase
     reason: str | None = None

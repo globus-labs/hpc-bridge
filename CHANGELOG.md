@@ -5,6 +5,88 @@ installed plugin only when that version changes); git tags mark releases.
 
 ## Unreleased
 
+### Fixed
+- **Jobs and campaigns: the envelope merge** (the 2026-12 code review's slice 6, "Cut / merge"; vault `Modules/jobs.md`,
+  `pool.md`, `handoff.md`, `resources.md`, `Concepts/Cost control.md`).
+  - A transient unread no longer turns a campaign's yes into the same spend question again (E1). When what else the
+    user runs cannot be read, the yes opens the envelope at the proposed cap, as a job's always did, and the campaign
+    answers `busy` (`meter_unread`, or `login_channel_busy`) until one reading works. Nothing is reserved meanwhile,
+    and the same call opens it with no new yes. `open_campaign` gains the phase `busy`. A job's first admission with
+    the accounting unread now answers `busy` too (it was `refused`): nothing was refused, and the same call admits it.
+  - One worst case for campaigns and handoffs: the handoff's own bound, with `drain_period` counted in a block's
+    shortest life, `hours × max(1, minimum ÷ shortest life) + after × max(walltime, minimum)` a slot. It is tighter
+    than the two-bound formula it replaces (slice 6's probe: 11,568 rather than 11,672; 36 h a slot rather than 62
+    with no drain), and a search over every schedule of block lives shows it is never below the true worst case.
+  - One rate rule, `resources.rate_of`, for a job, a compute block admitted into an envelope, a campaign block and a
+    handoff block: the partition's charge weights, read exactly (a job's rate had been rounded to cents, under the
+    bill); else node-hours on PBS; else the CPUs held on Slurm. A handoff block on a Slurm partition with no weights
+    is now its CPUs in billing units (it was node-hours), and an SSH campaign on a PBS queue with no weights is in
+    node-hours, as a job there already was. A job, block or campaign counted in a different unit from its envelope is
+    refused by name and never added to it: a node-hours figure in a billing-units envelope understated it.
+  - A job the user submitted by hand with no time limit, adopted after an approved `sbatch`/`qsub`, now records no
+    deadline, because no scheduler enforces one on it. A stop bound to another facility lists it until a read shows
+    it ended (it was dropped once the envelope's deadline and the job's held walltime had passed). `at_deadline:
+    "abort"` still ends it, at hpc-bridge's first reading of the envelope after the deadline: the next tool call
+    that reads it, from any session. Nothing watches the clock, so with no session running it bills on until one
+    calls (review round 2: the words had said "when hpc-bridge cancels it"). An adopted job with a time limit of its
+    own is never cancelled by an abort; it runs to that limit. Under `drain` nothing ends it, so no answer calls its figure "at most": the adoption says
+    it is counted to the deadline with no bound after it, and that a drain does not end it. The stop's question and
+    what still bills name it as having no time limit of its own. **This is a known edge case, kept as it is** (the
+    user's decision, 2026-12-05): hpc-bridge runs the user's own `sbatch`/`qsub` as written, adds no limit to it,
+    and under `drain` never cancels it, so such a job keeps billing past the envelope's deadline until the user gives
+    it a time limit or cancels it. `docs/user/costs-and-stopping.md` says how.
+  - `HPC_BRIDGE_ENVELOPE_MAX` counts each open envelope at its cap, or at what it holds when that is more. A hand
+    submit's jobs are reserved past the cap, and the excess was room another session could open. What it holds is
+    read from its jobs inside the check's own transaction (review round 1): it had been read from figures only a
+    meter tick writes, so a hand submit's jobs went uncounted until the next tick.
+  - A transient failure answers `busy`, naming its cause (review round 1). A campaign's yes while hpc-bridge's login
+    channel was busy answered `refused` (Slurm) or `invalid`, because the cluster's-local-time `date` ran first and
+    did not wait for the channel. It now waits as the meter's reads do, and answers `busy` (`login_channel_busy`, or
+    `deadline_unread` when the `date` said nothing). A job's script write had the same hazard and now answers `busy`
+    too. Either way the yes is kept and nothing is reserved; the same call goes on.
+  - Units never mix (review round 1). A job hpc-bridge did not start carries its own unit, and an envelope adds only
+    the jobs in its unit. One in another unit that can still bill is named, and nothing more is admitted while it
+    can (`refused`, `envelope_unit`): no honest rate turns node-hours into billing units, and any conversion could
+    understate the bill. Wait for it to end, cancel it, or `exclude_jobs` with the user's yes. `open_campaign` now
+    takes `exclude_jobs` too (review round 2): a campaign had no way past such a job, so the user's own unrelated job
+    in the other unit blocked campaigns on that account for good. Each refusal names only the ways out its own call
+    has (a compute block's admission takes no `exclude_jobs`, and says the next `submit_job` or `open_campaign` can
+    exclude the job), and how to close the envelope (`cancel('env-…', 'drain')`). A refusal never names a job the
+    same call excluded (round 2: a busy tick kept the last reading, which still listed it). An adopted job is costed
+    by `rate_of` in the envelope's unit (a PBS job had been costed at its `ncpus`, in "billing units", inside a
+    node-hours envelope); a hand-submitted job in another unit is not adopted, and `submit_job(adopt=…)` refuses one.
+    On a PBS queue with charge weights, a job hpc-bridge did not start is costed at its whole nodes, or at its own
+    `ncpus` × the cpu weight when that is more (round 2: a request above the node's catalogued cores had been costed
+    below it). That never understates, and can overstate on a PBS queue that shares nodes. A unit mismatch is
+    `refused`, naming both units (it was `needs_confirmation`, `envelope_limit`). The status, stop and hand-submit
+    answers name the envelope's own unit (they always said "billing units").
+  - A `meter_unread` or `deadline_unread` that keeps answering says how to close the envelope the yes opened
+    (`cancel('env-…', 'drain')`), as an `envelope_unit` refusal does (review round 2).
+  - A campaign offered again on a dead session's envelope reads the meter before it states what remains, and names
+    the envelope's own unit and what still bills (it always said "billing units").
+
+### Changed
+- **One envelope path for jobs and campaigns** (internal; slice 6's "Cut / merge" table). `submit_job` and
+  `open_campaign` share the proposal (`jobs.propose`, `open_envelope`, `proposal_deadline`), the first reading
+  (`first_reading`), the offer again (`offer_again`, `take_offer`, used by a campaign's resume too) and the worst
+  case (`pool.worst_case`, `shortest_life_s`). A campaign's proposed cap also carries a minute of the running held
+  jobs' billing, as a job's did. Jobs mode checks the envelope's limits before it reads what is held.
+- **Smaller merges from the same table** (internal): the value checks (`NAME`, `WALLTIME`, `NATIVE_ID`, `UUID`) live
+  once, in `models`; the "deadline in the cluster's local time" shell is one snippet (`jobs.local_time_sh`);
+  `scheduler_of` is one function with one documented precedence (`context.scheduler_of`: the profile's, else the
+  facility's, else Slurm; the handoff read them the other way round); `Cancelled.ok`, `HandResult.closed`,
+  `Ledger.add_hand`'s always-empty `shim_dir`/`before` and pool's one-line `_iso`/`_g`/`_env_rec` are gone.
+- **Review round 1's smaller items** (internal): `NAME`, `WALLTIME` and `NATIVE_ID` are applied with `fullmatch`
+  everywhere, so a value with a trailing newline is refused. The figure helpers are public (`jobs.fig`, `fig_up`,
+  `fig_down`, `iso_utc`), and pool imports `scheduler_of` from `context`. `jobs.Proposal` says what it answers in one
+  field (`answer`: `open`, `propose`, `ask` or `refused`, with `reason` and `words`). The `pool.worst_case` proof
+  counts slot time, not run time. The agentic harness's `open_campaign` helper calls again on `busy`
+  (`jobs_checks.again_while_busy`), and the phase lists include `busy`.
+- **`open_campaign(exclude_jobs=[…])`** (tool surface, review round 2): scheduler ids of jobs the meter counts that the
+  user says are not theirs to count, sent with their yes (`confirm_spend=True`) and kept on the envelope, as
+  `submit_job`'s. A malformed list, or one sent with `campaign_id` (a resume counts nothing new), is refused by name.
+  The tool docstrings and the answers' reason lists name `envelope_unit`.
+
 ## 0.1.29 — 2026-12-05 — starting reach work is opt-in (`HPC_BRIDGE_REACH=1`; 14 tools by default); swarms bound to their facility at sign-in, one meter and a durable "started" message (live on Aurora)
 
 ### Fixed

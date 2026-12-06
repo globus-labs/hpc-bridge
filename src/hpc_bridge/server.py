@@ -1017,7 +1017,9 @@ async def ensure_endpoint_up(
     with the reason — even one that passes confirm_spend=True — so the user is asked again for the new block.
     A different partition or account is a different block too: the call that changes them answers
     needs_confirmation (saying what becomes of the old block) unless it passes confirm_spend=True itself.
-    Not needed for shape="login" (free).
+    Not needed for shape="login" (free). While a budget envelope of this session's is open (submit_job,
+    open_campaign), the block is admitted against it; status="refused", reason "envelope_unit", while a job the meter
+    counts there bills in another unit than the envelope (the notice names it and the ways out).
 
     The block's size, per node — `cores`, `memory_gb` (GB), `gpus` — and `nodes` ask for what the work needs: a slice of
     a node, not a whole one, unless `whole_node=True` or the partition hands out only whole nodes. With none of them on
@@ -3382,11 +3384,13 @@ async def submit_job(
     max_jobs, site_backstop, …}` when the user set them). Later jobs that fit are admitted at once; one that does not
     answers needs_confirmation, reason "envelope_exhausted" — ask the user, never split the work to fit. A later
     session asks again ("envelope_new_session"). phase="busy" (hpc-bridge's login channel was still busy with a
-    scheduler command of its own): nothing was submitted or refused — make the same call again shortly, no new yes.
-    `exclude_jobs`: scheduler ids of jobs the meter counts that the user
-    says are not theirs to count (with confirm_spend=True). Follow a job with status("job-…"), the envelope with
-    status("env-…"); end them with cancel(id, "abort"). `env` (as ensure_endpoint_up's; omitted: the session's env):
-    the env the job's script activates before its command (frozen in it)."""
+    scheduler command of its own, or the accounting could not be read before the envelope's first job): nothing was
+    submitted or refused — make the same call again shortly, no new yes. refused, reason "envelope_unit": a job the
+    meter counts bills in another unit than the envelope (node-hours vs billing units, never added nor converted) —
+    wait for it, or the user cancels it, or exclude_jobs. `exclude_jobs`: scheduler ids of jobs the meter counts that
+    the user says are not theirs to count (with confirm_spend=True). Follow a job with status("job-…"), the envelope
+    with status("env-…"); end them with cancel(id, "abort"). `env` (as ensure_endpoint_up's; omitted: the session's
+    env): the env the job's script activates before its command (frozen in it)."""
     try:
         app, agent = ctx.request_context.lifespan_context, resolve_agent(ctx)
         if (got := await _swarm_refusal(app, agent)) is not None:
@@ -3514,18 +3518,20 @@ async def export_handoff(ctx: Context, user_endpoint_config: dict[str, Any], exp
 # ---- batch phase 3a: open_campaign, campaign pools on an endpoint hpc-bridge stood up (hpc_bridge.pool; §7, §10) ---
 
 async def _open_campaign(app: AppCtx, pool: Any = None, envelope: Any = None, confirm_spend: bool = False,
-                         campaign_id: str | None = None, *, agent: Agent = IMPLICIT) -> CampaignResult:
+                         campaign_id: str | None = None, exclude_jobs: Any = None, *,
+                         agent: Agent = IMPLICIT) -> CampaignResult:
     if app.state.endpoint_id is not None and _has_login_shape(app):   # an earlier server's blocks: read before
         await earlier.refresh(app, app.state.endpoint_id, _login_runner(app))
     out = await poolmode.open_campaign(app, pool=pool, envelope=envelope, confirm_spend=confirm_spend,
-                                      campaign_id=campaign_id, agent_id=agent.id)
+                                      campaign_id=campaign_id, agent_id=agent.id, exclude_jobs=exclude_jobs)
     if out.phase == "needs_confirmation" and (beside := earlier.handoff_note(app)):
         out.notice = beside + (out.notice or "")
     return out
 
 
 async def open_campaign(ctx: Context, pool: CampaignPool | None = None, envelope: EnvelopeRequest | None = None,
-                        confirm_spend: bool = False, campaign_id: str | None = None) -> CampaignResult:
+                        confirm_spend: bool = False, campaign_id: str | None = None,
+                        exclude_jobs: list[str] | None = None) -> CampaignResult:
     """Open a CAMPAIGN: a pool of blocks of its own (its own user endpoint), for many rows over hours — run_batch(…,
     campaign_id=…) sends rows to it. The pool starts with NO block (init_blocks 0) and holds none when idle
     (min_blocks 0): its first block starts with the first row, and it runs up to max_blocks one-node blocks at once.
@@ -3550,7 +3556,13 @@ async def open_campaign(ctx: Context, pool: CampaignPool | None = None, envelope
     started. Ask the user; on their yes call again with the same
     arguments and confirm_spend=True. Inside this session's open envelope a campaign that fits opens on its first call
     (the envelope is the approval); one that does not answers needs_confirmation (envelope_exhausted) — ask, never
-    split the work to fit. The envelope binds what hpc-bridge starts, not what a row's own code can do.
+    split the work to fit. The envelope binds what hpc-bridge starts, not what a row's own code can do. phase="busy"
+    (hpc-bridge's login channel was busy, what else the user runs could not be read yet, or the deadline could not be
+    said in the cluster's local time): nothing was opened or refused — the same call again shortly, no new yes.
+    refused, reason "envelope_unit": a job the meter counts bills in another unit than the envelope (node-hours vs
+    billing units, never added nor converted) — wait for it to end, or the user cancels it, or `exclude_jobs`:
+    as submit_job's, scheduler ids of jobs the meter counts that the user says are not theirs to count, sent with
+    their yes (confirm_spend=True) and never counted in the envelope again.
 
     phase="open": `campaign` (campaign_id camp-…, its config as sent, window, chunk). Follow it with
     status(campaign_id), end it with cancel(campaign_id, "drain") (admit nothing more, let rows out finish) or
@@ -3564,7 +3576,7 @@ async def open_campaign(ctx: Context, pool: CampaignPool | None = None, envelope
         return await _heartbeat(ctx, _open_campaign(
             app, pool.model_dump(exclude_none=True) if pool is not None else None,
             envelope.model_dump(exclude_none=True) if envelope is not None else None, confirm_spend, campaign_id,
-            agent=agent), "open_campaign")
+            exclude_jobs, agent=agent), "open_campaign")
     except Exception as exc:  # noqa: BLE001 - never crash the tool; return a structured refusal
         return CampaignResult(phase="refused", reason=f"{type(exc).__name__}"[:80],
                               notice=f"open_campaign failed: {type(exc).__name__}: {exc}"[:400])

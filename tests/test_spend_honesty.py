@@ -879,7 +879,9 @@ async def test_r3_7_a_hand_submitted_job_with_no_time_limit_is_bounded_by_the_en
                                   confirm_spend=True)
     row = next(j for j in world.app.ledger.jobs(envelope_id=eid) if j.get("source") == "adopt")
     deadline = float(world.app.ledger.envelope(eid)["deadline"])
-    assert row["deadline"] == deadline and not row["unheld"], row        # it carries the envelope's deadline
+    # held to the envelope's deadline, and the abort ends it (not `unheld`); no scheduler enforces that deadline on
+    # it, so the row carries none (the 2026-12 merge, item 6: it had carried the envelope's)
+    assert row["deadline"] is None and not row["unheld"], row
     assert row["walltime_s"] >= deadline - time.time() - 120 and row["worst_case"] > 0, row
     assert "no time limit" in (out.notice or "") and "deadline" in (out.notice or ""), out.notice
     real_now = jobs._now

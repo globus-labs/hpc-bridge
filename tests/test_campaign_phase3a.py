@@ -451,8 +451,10 @@ async def test_a_queue_minimum_charge_raises_the_pools_idle_release_and_is_count
     assert out.phase == "needs_confirmation", out
     assert out.terms.max_idletime_s == pytest.approx(7200.0) and out.terms.min_charge_h == pytest.approx(2.0)
     # review round 1: each slot's blocks drain at 6705 s (walltime 7200 − 375 − 120) and restart, each billed the 2 h
-    # minimum: ⌈24 h ÷ 6705 s⌉ + 1 = 14 blocks a slot, not 24 h + one block
-    assert out.terms.worst_case == pytest.approx(2 * 4 * 14 * 2, abs=0.05), out.terms
+    # minimum: 13 of them start in a day (the last straddles the deadline), not 24 h + one block. The bound (the
+    # 2026-12 merge's one formula): the day × 2 h ÷ 6705 s, plus the straddling block's 2 h — a slot, at 4 an hour
+    assert out.terms.worst_case >= 2 * 4 * 13 * 2, out.terms
+    assert out.terms.worst_case == pytest.approx(2 * 4 * (24 * 2 / (6705 / 3600) + 2), abs=0.05), out.terms
 
 
 @pytest.mark.parametrize("partition,walltime", [("main", "01:00:00"), ("preempt", "01:00:00"), ("preempt", "03:00:00")])

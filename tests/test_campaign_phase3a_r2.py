@@ -299,7 +299,10 @@ def test_the_worst_case_takes_the_tighter_sound_bound():
     wc = pool.worst_case(max_blocks=1, rate=1.0, walltime_s=wall, idle_s=7200, min_charge_h=2.0, horizon_s=day,
                          drain_s=d)
     n = math.ceil(day / 7200) + 1
-    assert wc == pytest.approx(min(n * 12.0, 24 + 12 + n * 2.0)) == pytest.approx(62.0)
+    # the 2026-12 merge: one formula, the handoff's own — blocks of at least the 2 h minimum bill their runs (24 h),
+    # plus the straddling one's 12 h: 36, under round 2's tighter bound (62) and never under the simulation below
+    assert wc == pytest.approx(24 * max(1, 2.0 / 2.0) + 12.0) == pytest.approx(36.0)
+    assert wc <= min(n * 12.0, 24 + 12 + n * 2.0)
     rng = random.Random(11)
     cases = [[7200.0], [wall], [7200.0, wall]] + [[rng.uniform(7200, wall) for _ in range(9)] for _ in range(30)]
     assert wc >= max(_simulated(lives, horizon_s=day, min_charge_h=2.0, rate=1.0, extra=0) for lives in cases)

@@ -173,10 +173,32 @@ def _ceiling_check(c: sqlite3.Connection, *, facility: str | None, accounts: Ite
         raise EnvelopeCeiling(f"the ceiling of {ceiling:g}{named}: {clash}", open_caps=0.0, ceiling=float(ceiling),
                               account=None, clash=clash)
     for acct in accounts:
-        open_caps = sum(float(e["cap"]) for e in rows if e["id"] != except_id and acct in envelope_accounts(e))
+        open_caps = sum(ceiling_share(c, e) for e in rows if e["id"] != except_id and acct in envelope_accounts(e))
         if open_caps + float(cap) > float(ceiling) + 1e-9:
             raise EnvelopeCeiling(f"{open_caps:g} is open on account {acct or '(none)'} of a ceiling of {ceiling:g}",
                                   open_caps=open_caps, ceiling=float(ceiling), account=acct or None)
+
+
+def ceiling_share(c: sqlite3.Connection, e: dict[str, Any]) -> float:
+    """What an open envelope counts against HPC_BRIDGE_ENVELOPE_MAX: its cap — or what it holds, when more (a hand
+    submit's jobs are reserved past the cap, and one with no time limit bills on past a drain's deadline). What it
+    holds is read from its jobs on `c` (`envelope_hold`), never the spent / committed columns only a tick writes: a
+    hand submit's adoption reserves after its tick (review 2026-12, round 1)."""
+    return max(float(e["cap"]), envelope_hold(c, e["id"])[0])
+
+
+def envelope_hold(c: sqlite3.Connection, envelope_id: str) -> tuple[float, int]:
+    """(what the envelope holds now — every job's `job_hold` plus the unledgered jobs the meter counted —, the array
+    tasks admitted), read on connection `c` (inside a transaction, where the caller has one)."""
+    e = c.execute("select unledgered_hold from envelope where id = ?", (envelope_id,)).fetchone()
+    held = float((e[0] if e else 0.0) or 0.0)
+    tasks = 0
+    for r in c.execute("select * from job where envelope_id = ?", (envelope_id,)):
+        j = dict(r)
+        held += job_hold(j)
+        if j.get("state") != "refused":
+            tasks += int(j.get("tasks") or 1)
+    return held, tasks
 
 
 def job_hold(j: dict[str, Any]) -> float:
@@ -1550,18 +1572,9 @@ class Ledger:
                       (time.time(), envelope_id, "envelope.exclude", json.dumps(have)))
         return have
 
-    def envelope_hold(self, c: sqlite3.Connection, envelope_id: str) -> tuple[float, int]:
-        """(what the envelope holds now — every job's `job_hold` plus the unledgered jobs the meter counted —, the
-        array tasks admitted), read on connection `c` (inside a transaction)."""
-        e = c.execute("select unledgered_hold from envelope where id = ?", (envelope_id,)).fetchone()
-        held = float((e[0] if e else 0.0) or 0.0)
-        tasks = 0
-        for r in c.execute("select * from job where envelope_id = ?", (envelope_id,)):
-            j = dict(r)
-            held += job_hold(j)
-            if j.get("state") != "refused":
-                tasks += int(j.get("tasks") or 1)
-        return held, tasks
+    def ceiling_share(self, e: dict[str, Any]) -> float:
+        """`ceiling_share` read now (outside a transaction: the one that opens or widens checks it again)."""
+        return ceiling_share(self._con, e)
 
     def reserve_job(self, envelope_id: str, job_id: str, *, session: str, worst_case: float, tasks: int = 1,
                     nodes: int = 1, account: str | None = None, partition: str | None = None,
@@ -1596,7 +1609,7 @@ class Ledger:
             if e.get("max_nodes_per_block") and nodes > int(e["max_nodes_per_block"]) and not ignore_owner:
                 raise EnvelopeLimit(f"{nodes} nodes is over the envelope's max_nodes_per_block "
                                     f"{int(e['max_nodes_per_block'])}")
-            held, admitted = self.envelope_hold(c, envelope_id)
+            held, admitted = envelope_hold(c, envelope_id)
             mcb = [int(v) for v in (e.get("max_concurrent_blocks"), limit_blocks) if v]
             if blocks and mcb and not ignore_owner:
                 live = ",".join(repr(s) for s in JOB_LIVE)
@@ -1675,12 +1688,13 @@ class Ledger:
 
     # -- hand submits in flight (D2): what a reconciliation needs, whatever the command's outcome ----------------
     def add_hand(self, token: str, *, envelope_id: str, facility: str | None, session: str, mark_path: str,
-                 shim_dir: str, before: list[str], now: float | None = None) -> None:
+                 now: float | None = None) -> None:
+        """An approved hand submit, recorded before its command is sent (the `shim_dir` and `before` columns are left
+        from the hold design D2's round 3 removed: always empty)."""
         with self._tx() as c:
             c.execute("insert into hand (token, envelope_id, facility, session, mark_path, shim_dir, before, "
-                      "created_at, state) values (?,?,?,?,?,?,?,?,'open')",
-                      (token, envelope_id, facility, session, mark_path, shim_dir, json.dumps(before),
-                       time.time() if now is None else now))
+                      "created_at, state) values (?,?,?,?,?,'','[]',?,'open')",
+                      (token, envelope_id, facility, session, mark_path, time.time() if now is None else now))
 
     def hands(self, *, facility: str | None = None, states: Iterable[str] = ("open",)) -> list[dict[str, Any]]:
         st = list(states)

@@ -222,5 +222,8 @@ def test_the_meter_estimates_a_users_own_job_there_in_node_hours():
            '{"Jobs": {"4242.pbs": {"Job_Name": "mine", "job_state": "Q", "queue": "debug", '
            '"Resource_List": {"walltime": "01:00:00", "nodect": 3, "ncpus": 624}}}}\nHPCB_QSTAT_RC=0\n')
     view = meter.parse_pbs(out)
-    rows = meter.unledgered(view, set(), set(), horizon_s=7200.0, per_node=lambda part: part == "debug")
+    rows = meter.unledgered(view, set(), set(), horizon_s=7200.0,
+                            rate_of=lambda r: (r.nodes or 1.0, "node-hours") if r.partition == "debug" else
+                            (r.cpus or 1.0, "billing units"))
     assert len(rows) == 1 and abs(rows[0]["committed"] - 3.0) < 1e-6, rows    # 3 nodes × 1 h, not 624 cores
+    assert rows[0]["unit"] == "node-hours", rows

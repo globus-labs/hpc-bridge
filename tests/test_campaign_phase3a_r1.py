@@ -195,7 +195,10 @@ def test_the_worst_case_bounds_a_simulated_block_cycle(wall, tw, idle, mc, sched
     worst = max(_simulated(lives, horizon_s=day, min_charge_h=mc, rate=4.0, extra=extra) for lives in cases)
     assert bound >= worst - 1e-6, (bound, worst)
     if (wall, tw, mc) == (7200, 3000, 2.0):
-        assert bound >= 181.0
+        # the review's case: blocks of at least 4005 s, each billed the 2 h minimum at 4 an hour — 22 start before the
+        # deadline (176); the bound is 24 h × 2 ÷ (4005 s) + one block of 2 h: 180.58 (the 2026-12 merge: one formula,
+        # the handoff's own; this floor was 181, set above that count by hand)
+        assert bound >= 4 * 2 * 22 and bound == pytest.approx(4 * (24 * 2 / (4005 / 3600) + 2))
 
 
 async def test_the_terms_count_the_drain_cycle(tmp_path):
@@ -206,7 +209,10 @@ async def test_the_terms_count_the_drain_cycle(tmp_path):
 
     d = out.terms.drain_period_s
     lives = [min(out.terms.max_idletime_s, d)]
-    sim = 2 * _simulated(lives, horizon_s=24 * 3600 - 60, min_charge_h=2.0, rate=4.0, extra=1)
+    # Slurm: every block that starts before the deadline counts (the last straddles it), none after — as the
+    # simulation above (extra 0 on Slurm). This had passed extra=1, one block past the model, which the 2026-12 merge's
+    # one formula (the handoff's own) no longer adds.
+    sim = 2 * _simulated(lives, horizon_s=24 * 3600, min_charge_h=2.0, rate=4.0, extra=0)
     assert out.terms.worst_case >= sim, (out.terms.worst_case, sim)
     _ = pool
 
