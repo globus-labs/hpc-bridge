@@ -110,6 +110,18 @@ installed plugin only when that version changes); git tags mark releases.
   environment variable the code reads; the user docs give the right defaults for `HPC_BRIDGE_CHARGE_FACTOR` (unset:
   "not known" once a billed block has run, never 0), `HPC_BRIDGE_MAX_TASK_S` and `HPC_BRIDGE_STATE_DIR`.
 
+### Testing
+- **The claim that the canary's reads fit a 3 s `qstat` is corrected; the product's behaviour is unchanged.** The
+  reads' budget (`runner.CANARY_READS_S`, 4 s) counts whole seconds, so a read is guaranteed at least 3 s. A slower
+  read may be cut, and then that canary reports the remaining walltime as unknown and the next canary reads it again.
+  The comment, the vault (`Modules/runner.md`, `session_shell.md`) and the test now say so. The test's 3 s `qstat` had
+  been cut whenever a second ticked before the read started (CI, py3.14). Whether 3 s reads should always fit is left
+  open: it would change the budget, which a review had tuned.
+- **The probe's time-up test no longer races bash's whole-second clock**
+  (`test_7a_the_tests_stop_when_their_time_is_up_and_say_so`). It had cut the budget to 1 s and slept 2 s, so a
+  `SECONDS` tick before the first test started none (~1% of runs). Now the test moves the probe's clock on by the real
+  budget instead of sleeping.
+
 ## 0.1.29 — 2026-12-05 — starting reach work is opt-in (`HPC_BRIDGE_REACH=1`; 14 tools by default); swarms bound to their facility at sign-in, one meter and a durable "started" message (live on Aurora)
 
 ### Fixed

@@ -480,7 +480,10 @@ def test_r2_2_the_canary_reads_a_slow_but_healthy_qstat_inside_its_walltime(tmp_
 
     bin_ = tmp_path / "bin"
     _gnu_like_date(bin_, stime_epoch=int(time.time()) - 600)
-    _slow_qstat(bin_, 3)
+    # The reads' budget counts whole seconds (`date +%s`): a second that ticks between the budget's start and the read's
+    # takes one off, so one read is promised CANARY_READS_S - 1 s, not CANARY_READS_S. This one takes a second less
+    # than that, for a loaded machine (a 3 s qstat was cut whenever the tick fell there: ~2-5% of runs).
+    _slow_qstat(bin_, runner.CANARY_READS_S - 2)
     started = time.monotonic()
     p = subprocess.run([_BASH, "-c", runner._CANARY_CMD], capture_output=True,
                        text=True, timeout=60, env={"PATH": _path(bin_), "PBS_JOBID": "12.fakepbs",
