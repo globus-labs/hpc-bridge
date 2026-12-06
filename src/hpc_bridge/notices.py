@@ -455,8 +455,8 @@ def _size_why(size: resources.Size, app: AppCtx) -> str | None:
     if size.why_whole == "account_first":   # the facility's template renders nothing without one (facility/mep.py)
         return "read from the facility's template once an account is set: it renders nothing without one"
     if size.why_whole == "unsized":   # a size line of the template's own that nothing here reads (facility/mep.py)
-        return ("the facility's template sets a memory per CPU or GPU, or a task count per node, which hpc-bridge does "
-                "not read: it may hold — and bill — the whole node")
+        return ("the facility's template sets a size hpc-bridge does not read — a memory per CPU or GPU, a CPU or task "
+                "count, or a PBS chunk of its own — so it may hold, and bill, the whole node")
     if size.whole_node is None and not _has_login_shape(app):
         known = size.cores or size.gpus or size.memory_gb or getattr(app.facility, "partitions", None)
         # said where a size is in play (cores sent, a GPU, a partition's cost); a plain node count claims nothing

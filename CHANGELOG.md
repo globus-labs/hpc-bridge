@@ -207,7 +207,7 @@ installed plugin only when that version changes); git tags mark releases.
     `--nodes`, `--time` and `--ntasks-per-node` before them and its `--mem` only for mem_per_node, so a template's
     `#SBATCH --mem=200G` on Anvil's `shared` bills 109 cores (the terms said 4; 54 with a Mem weight, not 5.95), a
     `--nodes=4` four nodes, a `--time=48:00:00` 48 h (`UNLIMITED`: the charge not known); a `--mem-per-cpu`,
-    `--mem-per-gpu` or `--ntasks-per-node` line costs the whole node. The spend meter still counts the config's.
+    `--mem-per-gpu` or `--ntasks-per-node` line costs the whole node.
   - Words: a memory raise reads "109 cores are billed for that much memory, not the 4 asked" (it had said "the block
     asks for 109", where the wire sends 4); "account_first" only where the account is the name the render needs;
     "Until an account is set, …" no longer repeats the size's words; a template line parsl writes after its own
@@ -215,6 +215,16 @@ installed plugin only when that version changes); git tags mark releases.
     `--ntasks-per-node`); a key the template needs reads "the facility's template needs `qos`, which this config does
     not send … Send `qos` in user_endpoint_config and ask again" (it had read "'qos' is undefined — its endpoint
     would refuse this config the same way — so …").
+
+  Review round 5 (`tests/test_template_render_r5.py`, 16 of 20 red before; the 4 green are pins):
+  - **More template lines counted, never below the bill**: a tab after `#SBATCH` / `#PBS` (the line had read as
+    empty: `\t--nodes=4` charged 4, not 16); a PBS `-l select=N` / `-l nodes=N` (N nodes, each the whole node its own
+    chunk may be); `-lwalltime=48:00:00` with no space (192, not 4); a node-count list (`--nodes=1,5,9,13`: 13);
+    `--mincpus`, `--ntasks`, `-n` and `--cpus-per-gpu` cost the whole node (a 4-core slice had been charged 4).
+  - A name an older endpoint does not pass reads "…the facility's endpoint runs 4.13, so what this template renders
+    there cannot be read here" (it had said the endpoint refuses the config: not so for `_GC is defined`).
+  - **Known limitation:** the spend meter (`cost._block_nodes`, the release estimates) still counts the config's nodes
+    and walltime, not a template line's; it needs the block's size stored at provision.
 - **`jinja2` is a core dependency** (`>=3.1.6,<3.2`, the range globus-compute-endpoint 4.18 renders with; it was a
   dev extra).
 - **One row's engine in its own module** (internal; the 2026-12 code review's S9; vault `Modules/row_engine.md`). The

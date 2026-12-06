@@ -331,10 +331,10 @@ class OptionsSize:
     cores: int | None = None
     line: str | None = None   # the first such directive, as written
     mem_gb: float | None = None      # `--mem=<n>[KMGT]`, per node (a bare number is MB, as Slurm reads it)
-    nodes: int | None = None         # `--nodes` / `-N` (a range's larger end)
+    nodes: int | None = None         # `--nodes` / `-N` (the largest of a range or list); PBS `-l select` / `-l nodes`
     walltime_s: int | None = None    # `--time` / `-t` / `-l walltime`; 0, one that cannot be read (`UNLIMITED`)
-    # the first line that sets a size read nowhere here — a memory per CPU or GPU, a task count per node: the block is
-    # the whole node it may be, never a slice
+    # the first line that sets a size read nowhere here — a memory per CPU or GPU, a CPU or task count, a PBS chunk of
+    # its own: the block is the whole node it may be, never a slice
     unsized: str | None = None
 
 
@@ -352,10 +352,13 @@ _OPT_WHOLE = re.compile(r"(?:^|\s)(?:--exclusive|--core-spec|--thread-spec|-S\s*
 # template's lines); and the sizes nothing here reads
 _OPT_MEM = re.compile(r"(?:^|\s)--mem(?:=|\s+)(\d+(?:\.\d+)?)([KMGT]?)B?(?=\s|$)", re.I)
 _MEM_GB = {"K": 1 / 1024 ** 2, "M": 1 / 1024, "": 1 / 1024, "G": 1.0, "T": 1024.0}   # a bare number is MB (Slurm)
-_OPT_NODES = re.compile(r"(?:^|\s)(?:--nodes[= ]|-N\s*)(\d+)(?:-(\d+))?")
+_OPT_NODES = re.compile(r"(?:^|\s)(?:--nodes[= ]|-N\s*)(\d[\d,-]*)")   # a count, a range or a list: the largest
 _OPT_TIME = re.compile(r"(?:^|\s)(?:--time[= ]|-t\s*)(\S+)")
-_OPT_UNSIZED = re.compile(r"(?:^|\s)(?:--mem-per-cpu|--mem-per-gpu|--ntasks-per-node)(?:[= ]|$)")
-_PBS_WALLTIME = re.compile(r"(?<![A-Za-z0-9_])walltime=([^,\s]+)")
+_OPT_UNSIZED = re.compile(r"(?:^|\s)(?:--mem-per-cpu|--mem-per-gpu|--cpus-per-gpu|--ntasks-per-node|--ntasks|--mincpus)"
+                          r"(?:[= ]|$)|(?:^|\s)-n\s*\d")
+# a `#PBS -l` resource list (`-l walltime=…`, `-lwalltime=…`, `-l select=1,walltime=…`): its walltime, and its own
+# chunks (`select=N:…`, `nodes=N`) — parsl's script writes its `-l select` before the template's lines
+_PBS_L = re.compile(r"(?:^|\s)-l\s*(\S+)")
 
 
 def _gres_count(spec: str) -> int | None:
@@ -375,8 +378,9 @@ def options_size(options: str | None, select: str | None = None) -> OptionsSize:
     configuration's `--gres=gpu:1` or `--exclusive`, a `--core-spec` (whole nodes), a PBS `-l place=excl` /
     `-l ngpus=4` — and a PBS chunk's select_options (`ngpus=4`), so the terms name what the block really asks for.
     Also what such a line sets that the config's own value does not override (parsl/providers/slurm: the template's
-    lines come after parsl's `--nodes`, `--time` and `--ntasks-per-node`, before its `--mem`): a memory, a node count
-    (the most of them), a walltime (the longest; 0 where one cannot be read), a size read nowhere here (`unsized`)."""
+    lines come after parsl's `--nodes`, `--time` and `--ntasks-per-node`, before its `--mem`; PBSPro's after its
+    `-l select` and `-l walltime`): a memory, a node count (the most of them), a walltime (the longest; 0 where one
+    cannot be read), a size read nowhere here (`unsized`). A space or a tab may follow the directive."""
     from .config import _parse_hhmmss
 
     whole, gpus, cores, first = False, None, None, None
@@ -388,18 +392,26 @@ def options_size(options: str | None, select: str | None = None) -> OptionsSize:
         line = raw.strip()
         if not line.startswith("#"):
             continue
-        body = line.split(None, 1)[1] if " " in line else ""
+        parts = line.split(None, 1)   # a space or a tab after the directive
+        body = parts[1] if len(parts) > 1 else ""
         times: list[str] = []
         if line[:7].upper() == "#SBATCH":
             if (m := _OPT_MEM.search(body)) and float(m.group(1)) > 0:
                 mem_gb = float(m.group(1)) * _MEM_GB[m.group(2).upper()]
             if m := _OPT_NODES.search(body):
-                nodes = max(nodes or 0, int(m.group(2) or m.group(1)))
+                nodes = max(nodes or 0, *(int(n) for n in re.findall(r"\d+", m.group(1))))
             times = _OPT_TIME.findall(body)
             if unsized is None and _OPT_UNSIZED.search(body):
                 unsized = line
         elif line[:4].upper() == "#PBS":
-            times = _PBS_WALLTIME.findall(body)
+            for spec in _PBS_L.findall(body):
+                for name, _eq, value in (p.partition("=") for p in spec.split(",")):
+                    if name == "walltime":
+                        times.append(value)
+                    elif name in ("select", "nodes", "nodect"):   # each chunk a node (never fewer: place=pack
+                        # could put them on one); the chunk's own size is not read: the whole node it may be
+                        count = sum(_lead_int(c) or 1 for c in value.split("+"))
+                        nodes, unsized = max(nodes or 0, count), unsized or line
         for t in times:   # never the shorter: one that cannot be read leaves the walltime not known (0)
             s = _parse_hhmmss(t)
             walltime = 0 if s == 0 or walltime == 0 else max(walltime or 0, s)

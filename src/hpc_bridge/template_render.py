@@ -17,8 +17,8 @@ untrusted:
   there: a facility environment value or identity field that carries YAML structure (a newline, a `,` in a flow
   mapping, a quote) could change what the endpoint renders, and is not seen here. The same holds for a handoff's
   printed `user_runtime`: the consumer's runtime fills it, and a slice such as `[1:-1]` takes off its JSON quotes;
-- a name the facility's endpoint version does not pass (`_GC` before 4.14, `_GC.env` before 4.16: `release`) fails
-  its render there, and is refused here naming the version; one the template binds itself (a set, a for, a macro
+- a name the facility's endpoint version does not pass (`_GC` before 4.14, `_GC.env` before 4.16: `release`) renders
+  otherwise there, and is refused here naming the version; one the template binds itself (a set, a for, a macro
   of that name) is refused, as the `_GC.user_runtime` rewrite would not see it;
 - each render runs in a child Python process (this file, run with `python -I`), killed past `RENDER_TIMEOUT_S` or
   about `RENDER_MEMORY_MB` (read every `_POLL_S`, so a fast allocation can pass it before it is seen), and ending
@@ -415,8 +415,8 @@ def _uses(name: str, line: int, runtime_known: bool) -> TemplateUnread:
 
 def _not_passed(what: str, line: int, since: tuple[int, int], version: tuple[int, int]) -> TemplateUnread:
     return TemplateUnread(f"it uses `{what}` (line {line}), which globus-compute-endpoint passes a template only from "
-                          f"{since[0]}.{since[1]}: the facility's endpoint runs {version[0]}.{version[1]}, so it "
-                          "refuses this config")
+                          f"{since[0]}.{since[1]}; the facility's endpoint runs {version[0]}.{version[1]}, so what "
+                          "this template renders there cannot be read here")
 
 
 def _marked(env: SandboxedEnvironment, text: str, runtime_known: bool, version: tuple[int, int] | None
@@ -439,7 +439,8 @@ def _marked(env: SandboxedEnvironment, text: str, runtime_known: bool, version: 
         bound = b.name if isinstance(b, nodes.Macro) or (isinstance(b, nodes.Name) and b.ctx != "load") else None
         if bound in unseen:
             raise _uses(bound, b.lineno, runtime_known)
-    # 2. what the endpoint's version does not pass: its StrictUndefined fails the render there
+    # 2. what the endpoint's version does not pass: what the template renders there (most often a StrictUndefined
+    # failure, but `_GC is defined` is false there) is not what it renders here
     if version is not None and version < GC_ENV_SINCE:
         what, since = ("_GC", GC_SINCE) if version < GC_SINCE else ("_GC.env", GC_ENV_SINCE)
         for n in ast.find_all((nodes.Name, nodes.Getattr, nodes.Getitem)):

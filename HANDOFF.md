@@ -51,10 +51,11 @@ left until phase 3 merged.
    `endpoint_version` (MEPFacility's, from its metadata). A printed `_GC.env` / identity value — and a handoff's
    printed `user_runtime` — is assumed to be a one-line scalar. A REPL block's terms count what the template's own
    `scheduler_options` set that parsl does not override: a `--mem` where it renders no mem_per_node, a `--nodes`, a
-   longer `--time` (UNLIMITED: the charge not known); a `--mem-per-cpu`/`--mem-per-gpu`/`--ntasks-per-node` costs the
-   whole node. Not done: the spend METER (cost.py `_block_nodes`, the release estimates) still counts the config's
-   node count and walltime, not such a template line's (no live template carries one; handoff and campaigns refuse
-   them).
+   longer `--time` (UNLIMITED: the charge not known), a PBS `-l select`/`-l nodes` chunk count; a line read nowhere
+   here (`--mem-per-cpu`, `--mem-per-gpu`, `--cpus-per-gpu`, `--ntasks`, `--ntasks-per-node`, `--mincpus`, a PBS chunk
+   of its own) costs the whole node. **Known limitation (follow-up):** the spend METER (`cost._block_nodes`, the
+   release estimates) still counts the config's nodes and walltime, not such a template line's — it needs the size
+   stored at provision (no live template carries one; handoff and campaigns refuse them).
 4. The batch template's bash grammar is replaced by a lint and honest docs (the template is the agent's own code).
    **Done** in #271.
 5. A public row-engine module for batch and pool, after the five fix PRs. **Done** on `refactor/row-engine`

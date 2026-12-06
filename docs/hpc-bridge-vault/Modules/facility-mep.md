@@ -49,8 +49,9 @@
 > writes its own `--nodes`, `--time` and `--ntasks-per-node` BEFORE the template's lines and its `--mem` only where
 > mem_per_node renders, so a template's own `--mem=<n>` is the block's memory where it renders no mem_per_node (Slurm
 > bills its cores' share: 200 GB is 109 cores on Anvil's `shared`), a `--nodes=N` and a longer `--time` are counted by
-> the terms (an unreadable one, `UNLIMITED`, leaves the charge not known), and a `--mem-per-cpu`, `--mem-per-gpu` or
-> `--ntasks-per-node` line, read nowhere here, costs the whole node (`why_whole` `unsized`). Where the template does
+> the terms (an unreadable one, `UNLIMITED`, leaves the charge not known; on PBS a `-l select=N` / `-l nodes=N` is
+> N nodes), and a line read nowhere here — a memory per CPU or GPU, a CPU or task count (`--mincpus`, `--ntasks`,
+> `--cpus-per-gpu`, `--ntasks-per-node`), a PBS chunk of its own — costs the whole node (`why_whole` `unsized`). Where the template does
 > not render for the config, or renders one of those as unread, the block is the whole node, never the slice; where
 > the name it fails on is the account and none is set yet, the terms say so (`why_whole` `account_first`: "read from
 > the facility's template once an account is set: it renders nothing without one"; any other failure says nothing
