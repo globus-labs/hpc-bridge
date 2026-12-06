@@ -6,6 +6,16 @@ installed plugin only when that version changes); git tags mark releases.
 ## Unreleased
 
 ### Fixed
+- **`HPC_BRIDGE_ENVELOPE_MAX` fails closed** (spend follow-ups; vault `Reference/Configuration.md`, `Modules/jobs.md`).
+  A value set in a form it cannot read (another unit such as `100 SU` or `100 core-hours`, not a number, `0`, a
+  negative or non-finite figure) meant no ceiling at all, and nothing warned, so a user who set one believed they had
+  one. Now every admission the ceiling governs is refused (`envelope_ceiling`) until it is fixed or unset: a job's,
+  campaign's or swarm's budget opened (proposed, said yes to, collected or submitted), a cap changed, or an envelope
+  rebound at a new cap. Nothing is submitted or recorded. The refusal names the variable, the value as given, why it
+  cannot be read, the accepted forms (`N`, `N billing-units`, `N node-hours`, listed from the parser's own table) and
+  the fix: set one of them, or unset it for no ceiling, then restart the server. Unset or empty still means no
+  ceiling. What the ceiling never governed is unaffected: a job admitted into an envelope already open, an envelope
+  rebound at its own cap, `ensure_endpoint_up`'s spend question, `run_shell` and `run_batch` on the session's block.
 - **Jobs and campaigns: the envelope merge** (the 2026-12 code review's slice 6, "Cut / merge"; vault `Modules/jobs.md`,
   `pool.md`, `handoff.md`, `resources.md`, `Concepts/Cost control.md`).
   - A transient unread no longer turns a campaign's yes into the same spend question again (E1). When what else the
