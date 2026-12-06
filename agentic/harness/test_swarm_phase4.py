@@ -515,27 +515,31 @@ def _ready(monkeypatch, tmp_path):
 
 class _TwoFacilities(p3._Real):
     """The real tools, the server bound to the facility each connect_facility names (its probe proposes once per
-    facility id; the next connect binds it): another facility on the same login host and endpoint."""
+    facility id; the next connect binds it): another facility on the same login host and endpoint. `reuse`: as the
+    live server answered on the aurora stack (2026-12-06), another facility on the login host of an endpoint already
+    online binds at once, with no probe (`needs_account`, `reused`)."""
 
-    def __init__(self, *a, **kw):
+    def __init__(self, *a, reuse: bool = False, **kw):
         super().__init__(*a, **kw)
         self.proposed: set[str] = set()
+        self.reuse = reuse
 
     async def answer(self, name: str, args: dict) -> dict:
         if name != "connect_facility":
             return await super().answer(name, args)
         fid = str(args.get("facility") or "")
-        if fid not in self.proposed:
+        if fid not in self.proposed and not (self.reuse and self.proposed):
             self.proposed.add(fid)
             return {"phase": "proposed_facility_details", "proposed_details": {"ssh_host": "login", "env_setup": "x"}}
         self.w.app.machine = fid
-        return {"phase": "needs_account"}
+        return {"phase": "needs_account", "facility": fid, "reused": fid not in self.proposed}
 
 
-def test_bound_facility_against_the_real_tools_and_the_stand_in_user(monkeypatch, tmp_path):
+@pytest.mark.parametrize("reuse", [False, True], ids=["probed", "reused"])
+def test_bound_facility_against_the_real_tools_and_the_stand_in_user(monkeypatch, tmp_path, reuse):
     _ready(monkeypatch, tmp_path)
     mod = _mod("swarm_bound_facility")
-    real = _TwoFacilities(tmp_path, monkeypatch)
+    real = _TwoFacilities(tmp_path, monkeypatch, reuse=reuse)
     _stand_in_user(monkeypatch)
     res = _drive(mod.SCRIPT, real)
     assert not res.final.is_error, res.final.result
@@ -855,3 +859,17 @@ def test_the_aurora_fidelity_nits():
     assert "failed" in server and "set -u" not in server     # sourced under the entrypoint's set -euo pipefail
     login = (AURORA / "setup.d" / "login-aurora.sh").read_text()
     assert "ssh-keygen -q -R" in login and all(n in login for n in ("c1", "c2", "c3"))   # stale host keys forgotten
+
+
+def test_no_qmgr_line_of_the_aurora_server_is_one_qmgr_rejects():
+    """The live boot of 2026-12-06: `set server resources_available.filesystems = home,eagle,grand,flare` is a qmgr
+    syntax error (an unquoted comma starts the next attribute), so the server's setup stopped there, now that a failed
+    line is loud. Polaris's own line has always failed the same way, silently: the server offers no filesystems list,
+    and polaris's cells run without one. A value with a comma must be quoted, and aurora sets no list at all."""
+    server = (AURORA / "setup.d" / "server-z-aurora.sh").read_text()
+    lines = re.findall(r'aurora_qmgr "([^"]*)"', server)
+    assert lines, "no aurora_qmgr line found"
+    for line in lines:
+        value = line.split("=", 1)[1] if "=" in line else ""
+        assert "," not in value, f"qmgr reads this comma as the next attribute: {line}"
+    assert not [line for line in lines if "filesystems" in line]

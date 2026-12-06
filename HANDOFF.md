@@ -18,7 +18,7 @@ internal hostile pbs_mep slices nersc aurora`) and **4 network topologies** (`in
 `HPCB_FAKE_TOPOLOGY`: where the client sits; `topology_roundtrip`) that is now the main regression backbone; the lab
 cluster is the real-hardware check.
 
-## Swarm phase 4: the swarm cells in the fake-cluster sweep (2026-12-06, branch `harness/swarm-cells`) — hermetic, not yet run live
+## Swarm phase 4: the swarm cells in the fake-cluster sweep (2026-12-06, branch `harness/swarm-cells`) — all ten OK live on the `aurora` stack
 
 Harness only; no product code. Every swarm cell now runs on a new fake-cluster profile, **`aurora`**: `polaris` plus a
 third mom, sshd between nodes (the job script starts the counterparts over ssh, as on Aurora), `flare` and Aurora's
@@ -47,13 +47,18 @@ jail image by `run_smoke.sh`, no auth, `HPC_BRIDGE_EXCHANGE_URL`. The user's out
   - the collect calls again while the venv installs (`swarm_checks.collect`, up to 300 s);
   - the Aurora nits: `OWN_JOB` names `-q capacity`, a failed qmgr line stops the server's setup and says which line,
     and c1–c3's host keys are forgotten at each boot.
-- **Unproven until a live run on the `aurora` stack:**
-  - the exchange container and the counterparts over plain http;
-  - the counterpart venv built from PyPI on the login node;
-  - the takeover timing after the SIGKILL (`STALE_S` 180 s);
-  - a second facility id on the same endpoint;
-  - PBS's `resources_used` after a `qdel`;
-  - the capacity queue's limits.
+- **The live run (2026-12-06, the `aurora` sweep profile; bundles in `agentic/runs/1796575359-…` to `1796577066-…`):**
+  all ten cells OK, script operator, nothing billed. The first boot stopped at the server's setup:
+  `set server resources_available.filesystems = home,eagle,grand,flare` is a qmgr syntax error (an unquoted comma
+  starts the next attribute). Polaris's own line has always failed the same way, silently, so the server never offered
+  a list; aurora now sets none. `swarm_bound_facility` failed once, on the harness: another facility on an online
+  endpoint's login host binds at once (`reused`, no probe), and `batch_checks.connect_byo` expected a probe. Both
+  fixed test first.
+- **Proven by that run:** the exchange container and the counterparts over plain http; the counterpart venv built
+  from PyPI on the login node (academy-py 1.0.0, as `swarm_sched.ACADEMY` and the lock pin it); the takeover after the
+  SIGKILL; a second facility id on the same endpoint; PBS's record of the swarm's job (one_meter); the capacity queue
+  as set up.
+- **Still unmodelled:** the capacity queue's `max_queued` and debug's limits, `node_proxy`, the exchange's auth.
 
 ## The 2026-12 code review (2026-12-02 – 12-04) — the five fix PRs MERGED (#267, #269, #270, #271)
 

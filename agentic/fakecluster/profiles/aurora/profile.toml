@@ -3,8 +3,8 @@
 #   * THREE compute nodes (c1, c2, c3), each running sshd: the swarm's job script starts a counterpart on every node
 #     but the first over ssh from the first (Aurora's way, settled live 2026-12-02: never mpiexec), so the pool users
 #     have a key between nodes (setup.d/login-aurora.sh) and `$PBS_NODEFILE` names every host of the job
-#   * Aurora's filesystems rule, from `polaris`: a job that does not request `-l filesystems=…` is HELD; Aurora's own
-#     filesystem `flare` is offered beside polaris's, so a job asks `-l filesystems=home:flare` as on Aurora
+#   * Aurora's filesystems rule, from `polaris`: a job that does not request `-l filesystems=…` is HELD, so a job asks
+#     `-l filesystems=home:flare` as on Aurora (the PBS server offers no list: setup.d/server-z-aurora.sh says why)
 #   * Aurora's `capacity` queue for small multi-node jobs: whole nodes, at most 16 per job, 2 running per user, 168 h
 #   * the EXCHANGE: `exchange = "academy"` makes run_smoke.sh start Academy's own exchange server (academy-py from the
 #     lock, in the jail image) for the cell, on the cluster's network, with no auth; the server and every counterpart
