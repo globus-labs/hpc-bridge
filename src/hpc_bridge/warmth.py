@@ -72,23 +72,22 @@ from .facility.remote import block_number as _block_number
 from .lifecycle import BlockState, EndpointState, ProvisionResult, ensure_warm
 from .login import LoginExpiredError
 from .models import ShellOutcome, Submission
-from .notices import (
-    _block_size,
-    _block_terms,
+from .notices.block import _submit_rejection_cause
+from .notices.outcomes import _with_submission_notice
+from .notices.spend import _spend_floor_guidance, _terms_line
+from .runner import (
+    CanaryResult,
+    GlobusRunner,
     _no_account_failure,
-    _queue_word,
     _scheduler_refused,
-    _spend_floor_guidance,
     _submit_rejected,
-    _submit_rejection_cause,
-    _terms_line,
     _transient_dispatch_failure,
-    _with_submission_notice,
     broken_endpoint_env,
+    never_sent,
 )
-from .runner import CanaryResult, GlobusRunner, never_sent
 from .shapes import SHAPES, shape_config
 from .state import SentCheckStore
+from .terms import _block_size, _block_terms, _queue_word
 
 
 def _shape_reject(app: AppCtx, shape: str) -> str | None:
@@ -2054,6 +2053,37 @@ def _prune_left(app: AppCtx, now: float | None = None) -> list[LeftBlock]:
     now = time.monotonic() if now is None else now
     app.left_blocks = [b for b in app.left_blocks if b.ends_by is None or b.ends_by > now]
     return app.left_blocks
+
+def _left_state(b: LeftBlock, now: float) -> str:
+    """'up': a block that may still bill (its latest end ahead, or unknown); 'released': presumed gone by its latest
+    end, not verified; 'queued': no block seen, only a check of ours queued."""
+    if b.kind == "check":
+        return "queued"
+    return "up" if b.until is None or b.until > now else "released"
+
+def _left_spend_stopped(blocks: list[LeftBlock], now: float) -> bool | None:
+    """`spend_stopped` for a facility-endpoint stop or detach: never True (nothing here cancels a block). False while a
+    block it left may still bill or a check of ours is queued (the facility starts or keeps a block for it); None when
+    every block is presumed released by now, or none is known."""
+    if any(_left_state(b, now) in ("up", "queued") or b.check_queued for b in blocks):
+        return False
+    return None
+
+def _left_block_state(blocks: list[LeftBlock], now: float) -> BlockState:
+    """`block_state` for a facility-endpoint stop or detach: the block's PRESUMED state, never 'cold' while one may
+    still run — 'warm' (a block may still bill), 'provisioning' (a check of ours queued: the facility may be starting
+    one), else 'cold'."""
+    states = {_left_state(b, now) for b in blocks}
+    if "up" in states:
+        return "warm"
+    return "provisioning" if "queued" in states or any(b.check_queued for b in blocks) else "cold"
+
+def _left_job(blocks: list[LeftBlock], now: float) -> str | None:
+    """`block_job_id`: the first named block that may still bill (the stop's own first), else the first named at all."""
+    for b in blocks:
+        if b.job and _left_state(b, now) == "up":
+            return b.job
+    return next((b.job for b in blocks if b.job), None)
 
 def _take_left(app: AppCtx, rt: ShapeRuntime, job: str | None) -> None:
     """A block first confirmed warm answers for the entries a facility stop, detach, reconnect or switch left on this

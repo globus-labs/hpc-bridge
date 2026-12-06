@@ -43,7 +43,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
-from . import batch, jobs, notices, resources, session_shell, warmth
+from . import batch, jobs, resources, session_shell, warmth
 from .config import _parse_hhmmss
 from .context import AppCtx, _has_login_shape, _no_facility_bound, scheduler_of
 from .facility.remote import BLOCK_MAX, BLOCK_REQUEST_LOG, block_number
@@ -74,7 +74,9 @@ from .models import (
     EnvelopeInfo,
     EnvelopeRequest,
 )
+from .notices.phrases import _skipped_end
 from .scheduler_ops import _GC_DIR, _release_cmd, _scope_sh
+from .terms import _block_size
 
 CAMP_ID = re.compile(r"^camp-[0-9a-f]{12}$")
 STATES = ("open", "paused", "aborting", "closed")
@@ -806,7 +808,7 @@ def _plan(app: AppCtx, spec: PoolSpec, deadline: float, backstop: str | None) ->
     if not _has_login_shape(app):
         return _facility_plan(app, spec, deadline, backstop)
     probe = _pool_uec(app, spec, workers=None, idle_s=POOL_IDLE_S)
-    size, shape = notices._block_size(app, probe)
+    size, shape = _block_size(app, probe)
     sched = scheduler_of(app)
     got = resources.rate_of(size, shape, sched)
     if got is None or not got[0]:
@@ -1049,7 +1051,7 @@ def _facility_plan(app: AppCtx, spec: PoolSpec, deadline: float, backstop: str |
         raise PoolRefusal(f"gpus={spec.gpus}: a node of queue {partition!r} has {node_gpus} GPUs — ask for gpus="
                           f"{node_gpus} or fewer (one worker each)")
     fit = fit_facility_pool(app, spec, pool_token=None, min_charge_h=min_h)
-    size, _shape = notices._block_size(app, fit.runtime)
+    size, _shape = _block_size(app, fit.runtime)
     got = resources.rate_of(size, shape, fit.scheduler)
     # none known (a whole node whose cores are not): its one node an hour — nothing meters a facility pool's blocks in
     # another unit, so the envelope opens in node-hours
@@ -1111,7 +1113,7 @@ def _pool_life(app: AppCtx, plan: _Plan) -> str:
     words = f"{_drain_words(plan.terms.drain_period_s)}; released after {plan.idle_s:g} s idle"
     if plan.facility:   # the terms' basis already says how a facility's block ends
         return words
-    return words + notices._skipped_end(app)
+    return words + _skipped_end(app)
 
 
 def _token_words(plan: _Plan) -> str:
@@ -2073,7 +2075,7 @@ def _left_facility(app: AppCtx, camp: dict[str, Any]) -> list[BlockLeft]:
         out.append(BlockLeft(job_id=str(j), bill_until=iso_utc(until), how_to_end=(
             f"`{cancel} {shlex.quote(str(j))}` on the facility ends it — once nothing of the campaign is queued or "
             "running: a cancel while work is queued gets a replacement block (S6); nothing here can cancel it. Else it "
-            f"ends by itself after {float(camp.get('max_idletime_s') or 0):g} s idle{notices._skipped_end(app)}")))
+            f"ends by itself after {float(camp.get('max_idletime_s') or 0):g} s idle{_skipped_end(app)}")))
     return out
 
 
@@ -2370,7 +2372,7 @@ async def cancel_campaign(app: AppCtx, cid: str, mode: str = "drain") -> CancelR
     else:
         word = (f"drained: it admits nothing more; {holding} row(s) out finish on their own, and its blocks "
                 f"idle-release after {float(camp.get('max_idletime_s') or 0):g} s"
-                f"{notices._skipped_end(app, their=True)}"
+                f"{_skipped_end(app, their=True)}"
                 f" (resume with open_campaign(campaign_id='{cid}', confirm_spend=True))")
     if down:
         tail = " Nothing of its pool is out or listed now."
@@ -2399,7 +2401,7 @@ def _facility_ends(app: AppCtx, camp: dict[str, Any]) -> str:
             f"Draining — reservation held until {iso_utc(float(camp['deadline']))}.")
     return (f"{held} A facility endpoint gives hpc-bridge no channel to its scheduler, so nothing here can read or end "
             "its blocks, and this answer stays `draining`. Each block ends by itself, released after "
-            f"{float(camp.get('max_idletime_s') or 0):g} s idle{notices._skipped_end(app)}. A block still pending in "
+            f"{float(camp.get('max_idletime_s') or 0):g} s idle{_skipped_end(app)}. A block still pending in "
             "the queue reported nothing and cannot be named here (the user's own qstat/squeue lists it).")
 
 

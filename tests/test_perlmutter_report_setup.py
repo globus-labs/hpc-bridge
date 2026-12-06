@@ -20,7 +20,7 @@ from hpc_bridge.facility import endpoint_venv as ev
 from hpc_bridge.facility import remote
 from hpc_bridge.facility.base import ConfigStepFailed, said_end
 from hpc_bridge.facility.remote import RemoteEndpointCLI, SshTarget
-from hpc_bridge.notices import _FAILURE_CAP, _explain_provision_error
+from hpc_bridge.notices.connect import _FAILURE_CAP, _explain_provision_error
 
 HOME = "/global/homes/a/alice"
 HOST = "perlmutter.nersc.gov"
@@ -210,7 +210,7 @@ def test_report_5_an_unreachable_host_behind_noise_quotes_ssh_s_last_line():
 
 
 def test_report_5_the_end_kept_and_the_cut_marked():
-    from hpc_bridge.notices import _ends
+    from hpc_bridge.notices.connect import _ends
 
     assert said_end("a\n\nb\n") == "a\nb" and said_end("") == ""  # nothing dropped: no mark
     lines = [f"{i:02d} " + "x" * 97 for i in range(10)]  # 100 characters each: the last three fit in 400 with newlines

@@ -315,6 +315,92 @@ def block_error(text: str | None) -> str | None:
     return " ".join(rest.split()) or None
 
 
+# --- what a failed check's text says went wrong (CanaryResult.error): each tool picks its words by these -----------
+
+# A user endpoint that could not even start: its Python could not import what it needs. The manager's answer to a check
+# (delivered by the web service as the task's failure), live on a manager reused over the web whose venv had been
+# deleted (returning-user cell c09, 2026-10-30): "Unable to start user endpoint process for <user> [exit code: 73;
+# (ModuleNotFoundError) No module named 'jinja2']".
+_IMPORT_FAILURE = re.compile(r"No module named '[^']+'|cannot import name '[^']+'(?: from '[^']+')?"
+                             r"|(?:ImportError|ModuleNotFoundError): [^\]\n]{1,200}")
+
+
+def broken_endpoint_env(error: str | None) -> str | None:
+    """The import failure that kept a check's user endpoint from starting (`_IMPORT_FAILURE`), else None: the endpoint's
+    environment — the venv its manager runs from — is broken. Not the config, the partition or the scheduler: no block
+    was ever submitted (the probe's "likely REJECTED" only guesses from the empty queue)."""
+    m = _IMPORT_FAILURE.search(error or "")
+    return m.group(0).strip() if m else None
+
+
+def _transient_dispatch_failure(error: str | None) -> bool:
+    """The web service's 409 RESOURCE_CONFLICT ('Endpoint … is already in use: possibly due to concurrent
+    requests -- please try again'): seen live when a submit followed another within ~2 s."""
+    e = (error or "").lower()
+    return "resource_conflict" in e or ("already in use" in e and ("endpoint" in e or "concurrent requests" in e))
+
+# The MEP manager's failure notices when it cannot start a user endpoint for the caller's identity
+# (globus_compute_endpoint/endpoint/endpoint_manager.py; delivered by the web service as the task's
+# failure reason, so our canary future raises with this text). None of them is a queue wait, and
+# nothing on our side changes them: the facility must grant an account / add the identity mapping.
+_NO_ACCOUNT_MARKERS = (
+    "failed to map to a local user",          # identity mapping found no local user
+    "local user does not exist",              # mapped, but the account isn't on the machine
+    "untrusted identity",                     # single-user endpoint: not the owner's identity
+)
+
+# The scheduler REFUSED the block's submission: parsl's provider could not read a job id from the submit
+# command (sbatch/qsub exited non-zero — a bad account, partition or QOS, a missing resource request: parsl's
+# SubmitException, "Cannot launch job …"), or the scheduler said so in words. Not a queue wait, not an identity problem:
+# the config is wrong for this facility. Seen live on the fake MEP (accounting enforced; account = a login name,
+# 2026-09-09): the client kept saying "allocating nodes…" for five polls with this text buried in the notice's suffix.
+_SCHEDULER_REFUSED_MARKERS = (
+    "could not read job id from submit command",
+    "cannot launch job",
+    "batch job submission failed",
+    "invalid account",
+    "invalid qos",
+    "invalid partition",
+    "requested node configuration is not available",
+)
+
+
+def _submit_rejected(error: str | None) -> bool:
+    """The block's submission failed (a terminal verdict for the check): parsl's block error (runner.BLOCK_START_FAILED:
+    whatever failed, every task of that user endpoint failed with it), or the scheduler's refusal in words. Whether the
+    scheduler refused these terms is `_scheduler_refused`."""
+    e = (error or "").lower()
+    return bool(BLOCK_START_FAILED.search(e)) or any(m in e for m in _SCHEDULER_REFUSED_MARKERS)
+
+
+# A submit command's exit that is no refusal of these terms: 0 (the scheduler took the job, and parsl read no id from
+# what it printed: it may be queued), 126 and 127 (the shell could not run the submit command at all)
+_NOT_A_REFUSAL_RC = ("0", "126", "127")
+
+
+def _scheduler_refused(error: str | None, submit: SubmitAnswer | None) -> bool:
+    """A failed block submission that is the scheduler's answer to these terms: the submit command's answer with an exit
+    of its own (`submit`, parsl's SubmitException — any code but `_NOT_A_REFUSAL_RC`; PBS Pro's is "None"), or, with
+    no answer read, the scheduler's words. Anything else — a full home, a submit command that timed out, that could
+    not run, or that took the job — is never called REJECTED (code review 2026-12, #24; review round 2)."""
+    if submit is not None:
+        return submit.recode not in _NOT_A_REFUSAL_RC
+    e = (error or "").lower()
+    return any(m in e for m in _SCHEDULER_REFUSED_MARKERS)
+
+
+def _no_account_failure(error: str | None) -> bool:
+    e = (error or "").lower()
+    return any(m in e for m in _NO_ACCOUNT_MARKERS)
+
+_GLOBUS_USERNAME_RE = re.compile(r"Globus username:\s*([^\s'\"),]+)")
+
+def _identity_from_error(error: str | None) -> str | None:
+    """The web service echoes the submitter in the 422 ('Globus username: alice@example.edu')."""
+    m = _GLOBUS_USERNAME_RE.search(error or "")
+    return m.group(1) if m else None
+
+
 async def wait_result(fut: Any, timeout: float) -> Any:
     """`fut`'s result — the SDK's future, a concurrent.futures.Future it resolves from its own thread — waited for up to
     `timeout` seconds on the event loop (`asyncio.wrap_future`): no thread is held while it waits. A wait in a thread

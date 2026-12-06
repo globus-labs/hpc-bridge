@@ -14,10 +14,13 @@ import time
 
 import pytest
 
-from hpc_bridge import binding, notices, scheduler_ops, server, warmth
+from hpc_bridge import binding, scheduler_ops, server, warmth
 from hpc_bridge.context import LeftBlock
 from hpc_bridge.facility.mep import MEPFacility
 from hpc_bridge.lifecycle import EndpointState
+from hpc_bridge.notices import phrases
+from hpc_bridge.notices.block import _allocating_notice
+from hpc_bridge.notices.stop import _CHECKS_NAMED
 from hpc_bridge.profile import Profile
 from hpc_bridge.runner import CanaryResult
 from hpc_bridge.server import (
@@ -37,7 +40,7 @@ IDLE = 600
 
 
 class _FrozenWall:
-    """`notices.time` with the WALL clock frozen (monotonic and the rest stay real): a clock time a notice states is the
+    """`phrases.time` with the WALL clock frozen (monotonic and the rest stay real): a clock time a notice states is the
     same at any hour and in any time zone. A bound ~11 min ahead at 23:55 is tomorrow and carries its date
     ("Oct 15 00:06"), which a test expecting today's "%H:%M" read as a failure (2026-10-14, 23:55 CDT)."""
 
@@ -60,7 +63,7 @@ def noon(monkeypatch):
     minutes ahead still lands on its minute). Returns that instant."""
     t = time.localtime()
     at = time.mktime((t.tm_year, t.tm_mon, t.tm_mday, 12, 0, 30, 0, 0, -1))
-    monkeypatch.setattr(notices, "time", _FrozenWall(at))
+    monkeypatch.setattr(phrases, "time", _FrozenWall(at))
     return at
 _TIMEOUT = CanaryResult(ok=False, error="timeout")
 _HEAD = "NO CANCEL WAS ISSUED: hpc-bridge has no cancel channel on a facility endpoint."
@@ -437,13 +440,13 @@ async def test_no_endpoint_says_nothing_about_spend():
 
 
 def test_the_allocating_notice_names_the_known_job_and_the_mapped_account():
-    late = notices._allocating_notice("main", 480, facility_mep=True, job="1226", job_verified=True, scheduler="slurm",
+    late = _allocating_notice("main", 480, facility_mep=True, job="1226", job_verified=True, scheduler="slurm",
                                       user="glabs-gc")
     assert "scheduler job 1226 (`scancel 1226` ends it)" in late and "squeue -u glabs-gc" in late
     assert "scancel 1226)" in late  # the RUNNING-but-silent case names it too
-    pbs = notices._allocating_notice("q", 480, facility_mep=True, job="9.pbs", job_verified=True, scheduler="pbs")
+    pbs = _allocating_notice("q", 480, facility_mep=True, job="9.pbs", job_verified=True, scheduler="pbs")
     assert "qdel 9.pbs" in pbs and "qstat -u <the account the facility maps you to>" in pbs
-    assert "scheduler job" not in notices._allocating_notice("main", 480, facility_mep=True)  # unknown: unnamed
+    assert "scheduler job" not in _allocating_notice("main", 480, facility_mep=True)  # unknown: unnamed
 
 
 async def test_a_block_that_stops_answering_is_named_after_five_minutes(monkeypatch):
@@ -507,12 +510,12 @@ def test_a_left_block_is_up_released_or_a_queued_check():
     up = LeftBlock(endpoint_id="e", job="1", until=now + 60, left_at=now, how="stop")
     gone = LeftBlock(endpoint_id="e", job="2", until=now - 60, left_at=now, how="stop")
     check = LeftBlock(endpoint_id="e", job=None, until=None, left_at=now, how="stop", kind="check")
-    assert notices._left_spend_stopped([gone], now) is None and notices._left_block_state([gone], now) == "cold"
-    assert notices._left_spend_stopped([gone, up], now) is False and notices._left_block_state([gone, up], now) == "warm"
-    assert notices._left_spend_stopped([check], now) is False
-    assert notices._left_block_state([check], now) == "provisioning"
-    assert notices._left_job([gone, up], now) == "1" and notices._left_job([gone], now) == "2"
-    assert notices._left_spend_stopped([], now) is None and notices._left_job([], now) is None
+    assert warmth._left_spend_stopped([gone], now) is None and warmth._left_block_state([gone], now) == "cold"
+    assert warmth._left_spend_stopped([gone, up], now) is False and warmth._left_block_state([gone, up], now) == "warm"
+    assert warmth._left_spend_stopped([check], now) is False
+    assert warmth._left_block_state([check], now) == "provisioning"
+    assert warmth._left_job([gone, up], now) == "1" and warmth._left_job([gone], now) == "2"
+    assert warmth._left_spend_stopped([], now) is None and warmth._left_job([], now) is None
     assert warmth._check_queued(ShapeRuntime(user_endpoint_config={}, last_canary=_TIMEOUT))
     assert not warmth._check_queued(ShapeRuntime(user_endpoint_config={}, last_canary=_TIMEOUT, warm_confirmed_at=now))
 
@@ -611,8 +614,8 @@ async def test_a_queued_check_is_kept_dated_and_a_block_expires_past_its_walltim
 
 def test_a_clock_time_off_today_carries_its_date(noon):
     now = time.monotonic()
-    assert notices._clock_time(now + 60, now, rel=False) == "12:01"   # today: the time alone
-    two_days = notices._clock_time(now - 2 * 86400, now)
+    assert phrases._clock_time(now + 60, now, rel=False) == "12:01"   # today: the time alone
+    two_days = phrases._clock_time(now - 2 * 86400, now)
     assert two_days == time.strftime("%b %d %H:%M", time.localtime(noon - 2 * 86400)) + " (~2880 min ago)"
 
 
@@ -654,7 +657,7 @@ async def test_the_allocating_notice_never_names_another_partitions_job(monkeypa
 
 
 def test_an_unverified_job_is_named_but_never_given_a_cancel():
-    late = notices._allocating_notice("main", 480, facility_mep=True, job="1226", job_verified=False)
+    late = _allocating_notice("main", 480, facility_mep=True, job="1226", job_verified=False)
     assert "last confirmed scheduler job 1226" in late and "may be gone" in late
     assert "scancel 1226" not in late and "scancel <job id>" in late
 
@@ -886,7 +889,7 @@ async def test_queued_checks_are_kept_per_partition_and_account(monkeypatch, clo
         await _ensure_endpoint_up(app, shape="compute", partition=f"q{k}", confirm_spend=True)
     res = await _stop_endpoint(app)
     assert len([b for b in app.left_blocks if b.kind == "check"]) == 13
-    assert f", and {12 - notices._CHECKS_NAMED} more)" in res.notice
+    assert f", and {12 - _CHECKS_NAMED} more)" in res.notice
 
 
 async def test_a_queued_check_beside_a_block_is_said(monkeypatch, clock):

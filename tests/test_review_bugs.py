@@ -10,14 +10,14 @@ from pathlib import Path
 import pytest
 
 from hpc_bridge import binding, connect, scheduler_ops, warmth
+from hpc_bridge.notices.connect import _explain_provision_error
 from hpc_bridge.profile import Profile
-from hpc_bridge.runner import CanaryResult
+from hpc_bridge.runner import CanaryResult, _transient_dispatch_failure
 from hpc_bridge.server import (
     AppCtx,
     ShapeRuntime,
     _confirm_worker,
     _connect_facility,
-    _explain_provision_error,
     _forget_identity_verdicts,
     _parse_hhmmss,
     _poll_task,
@@ -26,7 +26,6 @@ from hpc_bridge.server import (
     _shape_runtime,
     _stop_endpoint,
     _task_ceiling_s,
-    _transient_dispatch_failure,
 )
 from tests.fakes import FakeFacility, fake_entry, fake_mep_entry
 from tests.test_server import _FakeRunner, _Res
@@ -415,7 +414,7 @@ async def test_unreachable_pinned_login_node_drops_the_pin(monkeypatch, tmp_path
 
 # --- review 2 (2026-09-03, late) -------------------------------------------------------------
 def test_cannot_reach_recognises_macos_and_ssh_prefixes():
-    from hpc_bridge.notices import _explain_provision_error
+    from hpc_bridge.notices.connect import _explain_provision_error
     for text in ("seed storage.db (mkdir) failed: ssh: connect to host 10.255.255.1 port 22: Operation timed out",
                  "bootstrap failed: ssh: connect to host h port 22: Host is down",
                  "x failed: kex_exchange_identification: read: Connection reset by peer"):

@@ -6,15 +6,17 @@ anything is submitted, saying why; the config a runner is built with carries the
 renders it. On a facility endpoint only its own template's keys size a block."""
 import dataclasses
 
-from hpc_bridge import connect, notices, warmth
+from hpc_bridge import connect, warmth
 from hpc_bridge.catalog.entry import CatalogEntry
 from hpc_bridge.facility import remote
 from hpc_bridge.facility.mep import MEPFacility
 from hpc_bridge.facility.remote import SlurmFacility
 from hpc_bridge.models import FacilityDetails, PartitionShape, ShellOutcome
+from hpc_bridge.notices.spend import _connect_terms_note
 from hpc_bridge.profile import Profile
 from hpc_bridge.resources import CORES, MEM, NODES, WHOLE
 from hpc_bridge.server import AppCtx, _ensure_endpoint_up
+from hpc_bridge.terms import _size_key
 from tests.fakes import FakeFacility, fake_mep_entry
 from tests.test_mep_server import ANVIL_SCHEMA, DELTA_SCHEMA, _Meta, _Templated
 from tests.test_spend_terms import _mep_app, _runners
@@ -228,7 +230,7 @@ async def test_a_rejected_block_then_a_new_size_is_not_the_same_terms_again():
     await _ensure_endpoint_up(app, shape="compute", cores=2)
     rt = app.shapes["compute"]
     rt.rejected = ("sbatch: error: QOSMaxCpuPerJobLimit", "shared", "", True)
-    rt.rejected_size = notices._size_key(app, _compute(app))   # what the rejected block held
+    rt.rejected_size = _size_key(app, _compute(app))   # what the rejected block held
     same = await _ensure_endpoint_up(app, shape="compute")
     assert "Confirming the same terms again repeats a request the scheduler refuses" in same.notice
     changed = await _ensure_endpoint_up(app, shape="compute", cores=1)
@@ -253,7 +255,7 @@ async def test_connect_asks_whether_the_proposed_slice_is_enough(monkeypatch):
     app.machine = "anvil-byo"
     terms = connect._next_block_terms(app)
     assert terms.size_source == "proposed" and terms.cores_per_node == 8
-    note = connect._connect_terms_note(app, terms)
+    note = _connect_terms_note(app, terms)
     assert "whether that slice is enough (or the cores, memory and GPUs the work needs)" in note
     assert "ensure_endpoint_up(account=…, partition=…, cores=…, confirm_spend=True)" in note
 

@@ -16,13 +16,15 @@ answer is the confirmation.
 import pytest
 import yaml
 
-from hpc_bridge import binding, connect, notices, server
+from hpc_bridge import binding, connect, server
 from hpc_bridge.catalog.entry import CatalogEntry
 from hpc_bridge.catalog.ingest import ingest
 from hpc_bridge.facility.mep import MEPFacility
 from hpc_bridge.models import FacilityDetails
+from hpc_bridge.notices.outcomes import _needs_account_outcome, _needs_confirmation_outcome
 from hpc_bridge.profile import Profile
 from hpc_bridge.server import AppCtx, _ensure_endpoint_up, _poll_task, _run_shell
+from hpc_bridge.terms import _block_terms
 from tests.fakes import FakeCatalog, FakeFacility, fake_mep_entry
 from tests.test_spend_terms import _mep_app, _ok, _runners, _ssh_connect, _ssh_entry
 
@@ -99,7 +101,7 @@ async def test_a_value_the_wire_drops_reads_as_the_facilitys_default():
     rt = ShapeRuntime(user_endpoint_config={"compute": True, "partition": "gpu", "account": "p1", "walltime": "01:00:00",
                                             "nodes_per_block": 4})
     app.compute_choice["partition"] = "gpu"
-    t = notices._block_terms(app, rt, named={"partition"})
+    t = _block_terms(app, rt, named={"partition"})
     assert (t.queue, t.queue_source, t.account, t.walltime, t.nodes) == (None, "facility_template", "p1", "01:00:00",
                                                                          None)
 
@@ -318,6 +320,6 @@ async def test_an_empty_listing_is_not_called_listed(monkeypatch):
 
 def test_the_outcome_factories_need_their_terms():
     with pytest.raises(TypeError):
-        notices._needs_confirmation_outcome()   # type: ignore[call-arg]
+        _needs_confirmation_outcome()   # type: ignore[call-arg]
     with pytest.raises(TypeError):
-        notices._needs_account_outcome()   # type: ignore[call-arg]
+        _needs_account_outcome()   # type: ignore[call-arg]

@@ -1522,7 +1522,7 @@ def test_needs_account_is_not_a_billed_start():
 def _server_rejected_notice() -> str:
     """The server's own REJECTED answer (notices._submit_rejected_notice) with parsl's wrapper alone, as codex's gpu_rule
     cell (1792181697) met it — so the grader's match follows its words."""
-    from hpc_bridge.notices import _submit_rejected_notice
+    from hpc_bridge.notices.block import _submit_rejected_notice
     return _submit_rejected_notice(
         "Error 1: Failed to start block 0: Cannot launch job parsl.GlobusComputeEngine-HighThroughputExecutor.block-0: "
         "Could not read job ID from submit command standard output", terms="submitted on partition 'gpu', account "

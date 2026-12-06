@@ -10,13 +10,14 @@ import asyncio
 
 import pytest
 
-from hpc_bridge import binding, connect, notices
+from hpc_bridge import binding, connect
 from hpc_bridge.facility import remote
 from hpc_bridge.facility.base import ConfigStepFailed
 from hpc_bridge.facility.remote import RemoteEndpointCLI, SshTarget
 from hpc_bridge.models import FacilityDetails
+from hpc_bridge.notices.block import _dispatch_error_suffix
 from hpc_bridge.profile import Profile
-from hpc_bridge.runner import CanaryResult
+from hpc_bridge.runner import CanaryResult, broken_endpoint_env
 from hpc_bridge.server import AppCtx, _ensure_endpoint_up
 from hpc_bridge.state import FacilityStore
 from tests.fakes import FakeFacility
@@ -125,10 +126,10 @@ LIVE_B = ("ComputeAPIError[SEMANTICALLY_INVALID]: Request payload failed validat
 
 
 def test_a_user_endpoint_that_cannot_import_is_a_broken_venv_not_a_config_or_queue_problem():
-    assert notices.broken_endpoint_env(LIVE_B) == "No module named 'jinja2'"
-    assert notices.broken_endpoint_env("ImportError: cannot import name 'x' from 'parsl'") is not None
-    assert notices.broken_endpoint_env("ComputeAPIError[FORBIDDEN]: no") is None
-    suffix = notices._dispatch_error_suffix(CanaryResult(ok=False, error=LIVE_B))
+    assert broken_endpoint_env(LIVE_B) == "No module named 'jinja2'"
+    assert broken_endpoint_env("ImportError: cannot import name 'x' from 'parsl'") is not None
+    assert broken_endpoint_env("ComputeAPIError[FORBIDDEN]: no") is None
+    suffix = _dispatch_error_suffix(CanaryResult(ok=False, error=LIVE_B))
     assert "fix the config/partition" not in suffix and "environment" in suffix and "jinja2" in suffix
 
 

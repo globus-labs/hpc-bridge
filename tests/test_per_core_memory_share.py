@@ -22,8 +22,10 @@ from pathlib import Path
 
 import pytest
 
-from hpc_bridge import notices, resources, server, sizing
+from hpc_bridge import resources, server, sizing
 from hpc_bridge.models import PartitionShape
+from hpc_bridge.notices.block import _billed_bounds_note
+from hpc_bridge.notices.outcomes import _running_outcome
 from hpc_bridge.server import _ensure_endpoint_up
 from tests.test_resource_requests import SHARED, _app
 
@@ -349,10 +351,10 @@ async def test_r1_the_block_hpc_bridge_sends_passes_sruns_check_under_slurms_rai
 def test_r2_the_bounds_note_counts_the_blocks_age():
     app = _app(walltime="00:15:00")
     rt = server._shape_runtime(app, "compute")
-    fresh = notices._billed_bounds_note(app, rt)
+    fresh = _billed_bounds_note(app, rt)
     assert "a task runs up to ~880s" in fresh, fresh                        # no age known: the walltime less margin
     rt.block_since = time.monotonic() - 300                                  # up 5 min of its 15
-    aged = notices._billed_bounds_note(app, rt)
+    aged = _billed_bounds_note(app, rt)
     assert "~880s" not in aged, aged
     n = int(aged.split("a task runs up to ~")[1].split("s")[0])
     assert 590 <= n <= 600, aged
@@ -363,7 +365,7 @@ def test_r2_the_bounds_note_counts_the_blocks_age():
 
 def test_r2_a_running_tasks_words_never_outlast_the_block():
     app = _app(walltime="00:15:00")
-    out = notices._running_outcome(app, "t-1", 880.0, block_left_s=600.0)
+    out = _running_outcome(app, "t-1", 880.0, block_left_s=600.0)
     assert "~880s" not in out.notice and "~600s" in out.notice, out.notice
     assert "about ~600s" in out.notice and "first answer" in out.notice, out.notice
 

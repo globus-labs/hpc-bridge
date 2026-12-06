@@ -18,12 +18,14 @@ from pathlib import Path
 import pytest
 import yaml
 
-from hpc_bridge import binding, connect, notices, server, warmth
+from hpc_bridge import binding, connect, server, warmth
 from hpc_bridge.catalog.bundled import BundledCatalog
 from hpc_bridge.catalog.entry import ACCOUNT_HINT_MAX, CatalogEntry
 from hpc_bridge.catalog.ingest import ingest
 from hpc_bridge.facility.mep import MEPFacility
 from hpc_bridge.models import FacilityDetails, ShellOutcome
+from hpc_bridge.notices.outcomes import _needs_account_outcome
+from hpc_bridge.notices.spend import _terms_line
 from hpc_bridge.profile import Profile
 from hpc_bridge.runner import CanaryResult
 from hpc_bridge.server import AppCtx, _ensure_endpoint_up, _run_shell, _stop_endpoint
@@ -138,7 +140,7 @@ async def test_needs_account_names_the_block_and_the_hint_on_both_tools(monkeypa
                                  f"account (the facility registry's words): \"{hint}\". ")
     assert "LOGIN NAME is not an account" in res.notice
     # run_shell meets the spend floor first (it never confirms), so its needs_account is the same factory's answer
-    out = notices._needs_account_outcome(app, app.shapes["compute"])
+    out = _needs_account_outcome(app, app.shapes["compute"])
     assert out.phase == "needs_account" and out.block == res.block
     assert out.notice == res.notice                       # one text for both tools
     assert app.built == []
@@ -163,7 +165,7 @@ async def test_run_shell_needs_confirmation_carries_the_same_terms(monkeypatch):
     res = await _ensure_endpoint_up(app, shape="compute")
     out = await _run_shell(app, "hostname")
     assert out.phase == "needs_confirmation" and out.block == res.block
-    head = notices._terms_line(app, res.block)
+    head = _terms_line(app, res.block)
     assert res.notice.startswith(head) and out.notice.startswith(head)   # the same words, at the head of both
     assert "Spend not confirmed, so nothing ran." in out.notice
 
@@ -207,7 +209,7 @@ async def test_a_refused_replacement_names_the_block_it_asks_for(tmp_path):
     out = await _run_shell(app, _probe(tmp_path))
     assert out.phase == "needs_confirmation" and out.notice.startswith("Your command did NOT run")
     assert out.block is not None and out.block.queue_source == "facility_template"
-    assert notices._terms_line(app, out.block) in out.notice
+    assert _terms_line(app, out.block) in out.notice
 
 
 # --- the sources ------------------------------------------------------------------------------------------------------
@@ -245,7 +247,7 @@ async def test_a_new_connect_forgets_the_choice(monkeypatch):
 async def test_no_account_needed_only_where_the_registry_says_so(monkeypatch):
     app, res = await _mep_app(monkeypatch, fake_mep_entry(account_required=False))
     assert (res.block.account, res.block.account_source, res.block.account_required) == (None, "none_needed", False)
-    assert "no allocation account is needed — do not look for one" in notices._terms_line(app, res.block)
+    assert "no allocation account is needed — do not look for one" in _terms_line(app, res.block)
     # a facility you bring yourself says nothing either way: none set, the scheduler's default applies
     byo = binding._entry_from_details("mine", FacilityDetails(
         ssh_host="login.example.edu", interface="ib0", env_setup="module load x", scratch_root="/scratch/{user}",

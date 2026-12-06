@@ -6,6 +6,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, Protocol, runtime_checkable
 
+from ..login import login_expired
 from ..profile import Profile
 
 # Terminal control sequences a login shell may print around a command's words: CSI (colours, cursor) and OSC (a window
@@ -84,6 +85,51 @@ def step_error(rc: int, message: str, *, output: str | None = None) -> RuntimeEr
     if output is None:
         return ConfigStepFailed(message)
     return ConfigStepFailed(message, said=last_said(output), tail=said_tail(output))
+
+
+# A write refused by the login node's filesystem, in a step's last few lines: globus-compute-endpoint's own under
+# ~/.globus_compute (Errno 13, a read-only file system — live 2026-09-03: `PermissionError: [Errno 13] Permission
+# denied: '…/.globus_compute/…/endpoint.log'`), or a full disk or quota anywhere. Explained as REMOTE FILESYSTEM.
+_REMOTE_FS_REFUSED = re.compile(
+    r"read-only file system|\[errno 30\]|(?:\[errno 13\]|permission denied)[^\n]*\.globus_compute"
+    r"|no space left on device|\[errno 28\]|disk quota exceeded|\[errno 122\]",
+    re.IGNORECASE,
+)
+
+# Words that make a step that ran the configuration fail for something else, read from the step's LAST FEW meaningful
+# lines (`ConfigStepFailed.tail`, `base.TAIL_LINES`: the final error and what printed just before it — pip's "Connection
+# to pypi.org timed out" warning above its "No matching distribution", a site script's `curl: (28)` above its own last
+# line — but never a banner far above): the network or a timeout (a pip, uv or license server env_setup calls that did
+# not answer in time), the Globus service — globus-compute-endpoint's own "Network failure; unable to register endpoint:
+# ConnectionError on request" (exit 75, EX_TEMPFAIL) and its "Endpoint registration blocked" (409/423) — an ssh
+# connection lost under the step, an endpoint still registering, the login node's own state (out of processes, a stale
+# NFS handle) or its filesystem (`_REMOTE_FS_REFUSED`). The same configuration may come up on the next try, so it is
+# kept. Narrow on purpose: a bare "timeout" (`sock.settimeout`, "idle sessions timeout") or a `globus_sdk` path is no
+# cause. (agentic/scenarios/lmod_bootstrap.py keeps a copy for its grader; a hermetic test holds the two equal.)
+_NOT_THE_CONFIG_WORDS = re.compile(
+    r"\btimed out\b|timeout ?error|network timeout|globus_sdk\.\S*error|globus ?api ?error|globus ?connection ?error"
+    r"|globus ?timeout ?error|auth\.globus\.org|api\.globus\.org"
+    r"|network failure|unable to register endpoint|(?:connect)?(?:connection|timeout)error on request"
+    r"|registration blocked"
+    r"|connection (?:to \S+ )?closed|client_loop:|broken pipe|connection reset by peer|kex_exchange_identification"
+    r"|ssh: connect to host|could not find endpoint|resource temporarily unavailable|stale file handle"
+    r"|read-only file system|\[errno 30\]|(?:\[errno 13\]|permission denied)[^\n]*\.globus_compute"
+    r"|no space left on device|\[errno 28\]|disk quota exceeded|\[errno 122\]",
+    re.IGNORECASE,
+)
+
+
+def _failure_of_the_config(exc: BaseException) -> bool:
+    """Did the configuration being brought up fail on the login node? Decided POSITIVELY: only a step that ran through
+    its env_setup and was refused there (`ConfigStepFailed`: configure, start, list, the endpoint venv's check or
+    build — never ssh's own exit status 255 or a negative one) whose last few meaningful lines (`tail`) name none of
+    `_NOT_THE_CONFIG_WORDS`. Everything else says nothing about the configuration and connect keeps it, for the retry
+    its answer asks for: ssh refused or unreachable, a host key, the socket path, a timeout, the Globus service (the
+    manager check's web error), the Globus login, an endpoint still registering, the login node out of processes or on
+    a stale handle, a write the remote filesystem refused, a token store hpc-bridge will not replace, a venv in the way,
+    an old uv, a venv build that could not reach the network."""
+    return (isinstance(exc, ConfigStepFailed) and not login_expired(exc)
+            and not _NOT_THE_CONFIG_WORDS.search(exc.tail))
 
 
 async def endpoint_metadata(client_factory: Callable[[], Any], endpoint_id: str) -> dict:

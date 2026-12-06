@@ -29,7 +29,6 @@ from . import (
     envs,
     handoff,
     login_gate,
-    notices,
     resources,
     scheduler_ops,
     session_shell,
@@ -125,71 +124,55 @@ from .models import (
     Submission,
     SwarmResult,
 )
-from .notices import (  # noqa: F401 - re-exported
-    _CLIENT_CANCELLED,
-    _GLOBUS_USERNAME_RE,
-    _NO_ACCOUNT_MARKERS,
-    _SSH_AUTH_DENIED,
+from .notices.block import (
     _allocating_notice,
     _billed_bounds_note,
     _block_left_s,
-    _block_terms,
-    _busy_session_outcome,
-    _check_pending_notice,
-    _check_words,
-    _cold_outcome,
     _dispatch_error_suffix,
-    _dropped_term_notice,
-    _error_outcome,
-    _explain_provision_error,
-    _failed_release_notice,
-    _hpc_bridge_error,
-    _identity_from_error,
-    _idle_window_text,
-    _left_block_state,
-    _left_job,
-    _left_spend_stopped,
-    _local_dill,
     _login_expired_notice,
-    _login_notice,
-    _needs_account_notice,
-    _needs_account_outcome,
-    _needs_confirmation_notice,
-    _needs_confirmation_outcome,
-    _needs_login_result,
-    _needs_preauth_result,
-    _never_sent_outcome,
-    _no_account_failure,
     _no_account_notice,
-    _no_cancel_notice,
-    _no_facility_notice,
+    _rejected_notice,
+    _worker_notice,
+)
+from .notices.connect import _explain_provision_error, _needs_preauth_result, _no_facility_notice
+from .notices.earlier import _EARLIER_UNREAD
+from .notices.outcomes import (
+    _CLIENT_CANCELLED,
+    _busy_session_outcome,
+    _cold_outcome,
+    _error_outcome,
+    _needs_account_outcome,
+    _needs_confirmation_outcome,
+    _never_sent_outcome,
     _no_facility_outcome,
     _orphaned_outcome,
     _past_ceiling_outcome,
-    _queue_word,
-    _rejected_notice,
-    _rejected_stop_notice,
-    _rejected_switch_note,
     _released_under_outcome,
     _reserved_session_outcome,
     _running_outcome,
     _scheduler_submit_notice,
     _shape_reject_outcome,
-    _size_refusal,
-    _spend_floor_guidance,
-    _stop_down_notice,
-    _submit_rejected,
-    _submit_rejected_notice,
+    _with_submission_notice,
+)
+from .notices.phrases import _hpc_bridge_error, _idle_window_text, _skipped_end
+from .notices.spend import (
+    _dropped_term_notice,
+    _needs_account_notice,
+    _needs_confirmation_notice,
+    _rejected_switch_note,
     _switch_receipt,
     _terms_line,
-    _transient_dispatch_failure,
-    _with_submission_notice,
-    _worker_notice,
-    broken_endpoint_env,
+)
+from .notices.stop import (
+    _check_pending_notice,
+    _check_words,
+    _failed_release_notice,
+    _no_cancel_notice,
+    _stop_down_notice,
 )
 from .profile import Profile
 from .reach import with_open_work
-from .runner import GlobusRunner, wait_result
+from .runner import GlobusRunner, _no_account_failure, _submit_rejected, broken_endpoint_env, wait_result
 from .scheduler_ops import (  # noqa: F401 - re-exported for imports; PATCH scheduler_ops.<name>
     _augment_provisioning_notice,
     _pilot_status_cmd,
@@ -199,6 +182,7 @@ from .scheduler_ops import (  # noqa: F401 - re-exported for imports; PATCH sche
     _summarize_pilot,
 )
 from .session_shell import Session
+from .terms import _block_terms, _queue_word, _size_key, _size_refusal
 from .warmth import (  # noqa: F401 - re-exported for imports; PATCH warmth._provision / warmth._drop_compute_shape
     _VALID_ACCOUNT,
     _VALID_PARTITION,
@@ -212,6 +196,9 @@ from .warmth import (  # noqa: F401 - re-exported for imports; PATCH warmth._pro
     _endpoint_gone,
     _ensure_warm_runner,
     _forget_identity_verdicts,
+    _left_block_state,
+    _left_job,
+    _left_spend_stopped,
     _live_task_handles,
     _note_dispatch,
     _provision,
@@ -696,7 +683,7 @@ async def _ensure_up_once(
 
         was_confirmed = rt.spend_confirmed  # after a switch dropped it: this call's own confirmation is what is new
         if confirm_spend and named and rt.user_endpoint_config.get("compute"):
-            rt.question_size = notices._size_key(app, rt.user_endpoint_config)  # the terms this call named itself
+            rt.question_size = _size_key(app, rt.user_endpoint_config)  # the terms this call named itself
         try:
             # force_canary: a status probe must re-verify the worker (and kick a cold block),
             # never trust the TTL — that's exactly the cold-start gap callers are asking about. Not run_batch's: a
@@ -716,10 +703,10 @@ async def _ensure_up_once(
             return EndpointStatus(status="needs_confirmation", block_state="cold", endpoint_id=app.state.endpoint_id,
                                   session_spend=_total_session_spend(app), partition=active_partition,
                                   account=active_account,
-                                  notice=earlier.unread_note(app) + notices._EARLIER_UNREAD)
+                                  notice=earlier.unread_note(app) + _EARLIER_UNREAD)
         if block == "needs_confirmation":  # the spend floor — nothing started by this call (a reap's check may have)
             terms = _block_terms(app, rt, named=named)
-            rt.question_size = notices._size_key(app, rt.user_endpoint_config)  # the size this question names
+            rt.question_size = _size_key(app, rt.user_endpoint_config)  # the size this question names
             # what an earlier server left billing here, first: this question names it, and a yes after it is informed
             lead = earlier.spend_lead(app, rt, yes=confirm_spend)
             return EndpointStatus(
@@ -1903,7 +1890,7 @@ async def _stop_endpoint_blocks(app: AppCtx) -> EndpointStatus:
         backstop = _store_problem_note(store_problem)
     else:
         backstop = (" No task of hpc-bridge's is queued there, so idle-release (min_blocks=0) ends the block "
-                    f"{notices._idle_window_text(app)} after its last task{notices._skipped_end(app)}.")
+                    f"{_idle_window_text(app)} after its last task{_skipped_end(app)}.")
     internal = _busy_session(app, "login", _INTERNAL_SESSION)
     held = app.tasks.get(internal) if internal is not None else None
     if held is not None and internal != internal_before and held.command == scheduler_ops._release_cmd_for(app, eid):
