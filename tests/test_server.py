@@ -2253,6 +2253,19 @@ async def test_the_budget_covers_a_lock_another_operation_holds(monkeypatch):
     assert "another hpc-bridge operation holds this endpoint" in res.notice and "compute" in app.shapes
 
 
+def test_a_stop_the_lock_held_off_says_so_word_for_word():
+    from hpc_bridge.server import _lock_busy_status
+
+    app = AppCtx(facility=FakeFacility(), profile=Profile())
+    tail = ("Spend is NOT confirmed stopped: another hpc-bridge operation holds this endpoint (for example a bring-up "
+            "over SSH, or a long provisioning call), and this stop could not finish within its time. Call "
+            "stop_endpoint again in a little while. The login endpoint stays online for reuse.")
+    res = _lock_busy_status(app, "eid-1", released=None)
+    assert (res.status, res.block_state, res.endpoint_id, res.notice) == ("draining", "cold", "eid-1", tail)
+    res = _lock_busy_status(app, "eid-1", released="released 4")
+    assert res.notice == "compute block released over AMQP (released 4), but " + tail
+
+
 async def test_the_budget_covers_the_liveness_check(monkeypatch):
     import asyncio
 
