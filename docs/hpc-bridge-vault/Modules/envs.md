@@ -76,7 +76,7 @@ The full check reads each RECORD as csv, with the env's own Python (`-I`), so a 
 - `arch` (built only for `others=`)
 - `unsafe` (`dir=` names the directory)
 
-**`activation_sh(Activation, nonce)`** is per command, row and job. It goes into `session_shell.wrap`, `batch.task_script` and the job script, and into the two checks below.
+**`activation_sh(Activation, nonce)`** is per command, row and job. It goes into `session_shell.wrap`, `row_engine.task_script` and the job script, and into the two checks below.
 - **Around it (R2-N5, NS6):**
   - The shell's errexit, nounset, noclobber, pipefail, allexport, xtrace, IFS and cwd are saved before it and restored after it.
   - errexit is off while it runs.

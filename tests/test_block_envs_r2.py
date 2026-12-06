@@ -27,7 +27,7 @@ from pathlib import Path
 
 import pytest
 
-from hpc_bridge import server
+from hpc_bridge import row_engine, server
 from tests import test_block_envs as tbe
 from tests.test_block_envs import (
     _BASH,
@@ -189,7 +189,7 @@ async def test_r2_s2_the_yes_a_failed_mark_pause_asks_for_sends_the_build(tmp_pa
     env_dir = tmp_path / "scratch" / "envs" / f"{_key()}-{ARCH}"
     _purge(env_dir)                                                         # scratch purged…
     Path(str(env_dir) + ".failed").write_text("error: network unreachable\n")  # …and a rebuild failed there
-    rows = [c for c in runner.commands if batch.RESULT_MARK in c]
+    rows = [c for c in runner.commands if row_engine.RESULT_MARK in c]
     _refuse_row(runner, rows[0], 0, "failed")
     _refuse_row(runner, rows[1], 1, "failed")
     await batch.tick(app, bid)
@@ -199,7 +199,7 @@ async def test_r2_s2_the_yes_a_failed_mark_pause_asks_for_sends_the_build(tmp_pa
     await server._run_batch(app, batch_id=bid, confirm_spend=True)          # the user's yes, as the pause asks
     await batch.tick(app, bid)
     sent = sum(envs.BUILD_TAG in c for c in runner.commands) - builds
-    resent_rows = len([c for c in runner.commands if batch.RESULT_MARK in c]) - len(rows)
+    resent_rows = len([c for c in runner.commands if row_engine.RESULT_MARK in c]) - len(rows)
     assert sent == 1, (f"the yes sent {sent} builds and re-sent {resent_rows} rows to the block, where the same mark "
                        "refuses them")
 
@@ -217,16 +217,16 @@ async def test_r2_s7_a_retry_that_worked_does_not_make_the_next_failure_final(tm
     await server._run_batch(app, batch_id=bid, confirm_spend=True)   # the user's yes: tried once more…
     finish_builds()                                              # …and it works
     await batch.tick(app, bid)
-    again = [c for c in runner.commands if batch.RESULT_MARK in c][-1]
+    again = [c for c in runner.commands if row_engine.RESULT_MARK in c][-1]
     assert "HPCB_ENV_REFUSED" in again                          # row 0 sent again, in the rebuilt env
-    assert "retried" not in batch._env_rec(batch.ledger_of(app).batch(bid))   # the retry is spent
+    assert "retried" not in batch.env_rec(batch.ledger_of(app).batch(bid))   # the retry is spent
     _purge(tmp_path / "scratch" / "envs" / f"{_key()}-{ARCH}")   # a later purge…
     _refuse_row(runner, again, 0, "gone", attempt=2)
     await batch.tick(app, bid)
     finish_builds(HPCB_TEST_UV_FAIL="venv")                      # …whose rebuild fails for the first time
     await batch.tick(app, bid)
     st = await server._status(app, bid)
-    rec = batch._env_rec(batch.ledger_of(app).batch(bid))
+    rec = batch.env_rec(batch.ledger_of(app).batch(bid))
     assert not rec.get("unbuildable"), rec.get("unbuildable")
     assert "confirm_spend=True" in (st.notice or ""), st.notice  # the one retry this failure is owed
     assert sum(envs.BUILD_TAG in c for c in runner.commands) == 4
@@ -242,14 +242,14 @@ async def test_ss3_the_rows_sent_once_the_env_is_built_carry_the_arch_it_was_bui
     app.scratch_root = str(tmp_path / "scratch")
     out = await server._run_batch(app, command="echo {x}", rows=[{"x": 0}], task_walltime_s=60,
                                   env={"requirements": REQS})
-    assert [c for c in runner.commands if batch.RESULT_MARK in c] == []            # nothing sent while it builds
+    assert [c for c in runner.commands if row_engine.RESULT_MARK in c] == []            # nothing sent while it builds
     env = _box(tmp_path)
     for fut, cmd in zip(runner.futures, runner.commands, strict=True):
         if envs.BUILD_TAG in cmd and not fut.done():
             p = _bash(cmd, env, cwd=tmp_path)
             fut.finish(_Res(p.returncode, p.stdout, p.stderr))
     await batch.tick(app, out.batch_id)
-    rows = [c for c in runner.commands if batch.RESULT_MARK in c]
+    rows = [c for c in runner.commands if row_engine.RESULT_MARK in c]
     assert rows and f"__hb_eb={ARCH}" in rows[0], rows[:1]
 
 
@@ -342,7 +342,7 @@ async def test_r2_s11_a_batch_started_after_the_pending_env_is_ready_runs_in_it(
     app.runners.release()                                        # the new env's build answers: it is ready
     out = await server._run_batch(app, command="echo {x}", rows=[{"x": 1}], task_walltime_s=60)
     assert out.batch_id, out
-    rec = batch._env_rec(batch.ledger_of(app).batch(out.batch_id))
+    rec = batch.env_rec(batch.ledger_of(app).batch(out.batch_id))
     assert rec is not None and rec.get("key") == _key(), (rec, app.env_spec)
 
 
@@ -466,7 +466,7 @@ async def test_ss2_a_job_its_env_refused_says_so_and_its_resubmit_checks_the_env
     app = _app(tmp_path, sched)
     out = await _confirmed(app, command="echo RAN", env={"requirements": REQS})
     job = out.job
-    rec = batch._env_rec(batch.ledger_of(app).job(job.job_id))
+    rec = batch.env_rec(batch.ledger_of(app).job(job.job_id))
     assert rec.get("nonce_key"), rec                                               # the job's own secret, kept
     _purge(Path(job.env.path))                                                     # purged before the job ran
     p = subprocess.run([_BASH, job.script_path], capture_output=True, text=True, timeout=60,
@@ -498,7 +498,7 @@ async def test_ss2_a_jobs_mark_without_its_nonce_is_never_believed(tmp_path):
     sched.set(job.native_id, state="FAILED", exit="88:0")
     st = await server._status(app, job.job_id)
     assert "its env refused it" not in f"{st.job.reason or ''} {st.notice or ''}", st.notice
-    assert batch._env_rec(batch.ledger_of(app).job(job.job_id)) is not None
+    assert batch.env_rec(batch.ledger_of(app).job(job.job_id)) is not None
 
 
 # ---- SS4 / SS5 / SS6 / SS7 ---------------------------------------------------------------------------------------------
@@ -671,12 +671,12 @@ def test_r2n9_a_lines_own_errexit_stops_it_and_is_a_refusal_in_the_session(tmp_p
 
 @pytest.mark.parametrize("form", ["inline", "sourced"])
 def test_r2n9_in_a_batch_row(tmp_path, form):
-    from hpc_bridge import batch, envs
+    from hpc_bridge import envs
     from tests.test_batch_sizing import _result, _spawn, _wrapper_env
 
     line = "set -e; false; export HALF=1" if form == "inline" else _sourced(tmp_path)
     act = envs.Activation(how="activate", key="f" * 16, line=line)
-    rep = _result(_spawn(batch.task_script("echo RAN", results_dir=str(tmp_path / "rd"), index=0, attempt=1,
+    rep = _result(_spawn(row_engine.task_script("echo RAN", results_dir=str(tmp_path / "rd"), index=0, attempt=1,
                                            task_walltime_s=60, env_sh=envs.activation_sh(act, NONCE)),
                          _wrapper_env(tmp_path)))
     assert "RAN" not in rep.tail and rep.rc == envs.ENV_RC and rep.ran is False, (rep.rc, rep.ran, rep.stderr_tail)

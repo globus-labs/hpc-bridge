@@ -737,15 +737,15 @@ async def test_r3_1_a_polled_cut_reaches_the_agent_as_a_cut(monkeypatch):
 async def test_r3_1_a_cut_read_back_by_its_globus_id_says_so(monkeypatch):
     import uuid
 
-    from hpc_bridge import batch, server
+    from hpc_bridge import batch, row_engine, server
     from tests.test_batch_phase1 import _batch_app
 
     app, _rt, _runner = await _batch_app()
     tid = str(uuid.uuid4())
     batch.ledger_of(app).record_itask(tid, endpoint_id="fake-eid", shape="compute", session_id="default",
                                       result_key="k1", state_dir="/nowhere", handle=None)
-    monkeypatch.setattr(batch, "_lookup_client", lambda app, run=None: object())
-    monkeypatch.setattr(batch, "collect_rest", lambda client, ids: {tid: batch.RestResult("success", result={
+    monkeypatch.setattr(batch, "lookup_client", lambda app, run=None: object())
+    monkeypatch.setattr(row_engine, "collect_rest", lambda client, ids: {tid: row_engine.RestResult("success", result={
         "returncode": 124, "stdout": "epoch 41\n", "stderr": "HPCB_CEILING_CUT 1780\n"})})
     got = await server._poll_task(app, tid, 0)
     assert got.phase == "complete" and got.exit_code == 124 and "Cut at its" in (got.notice or ""), got

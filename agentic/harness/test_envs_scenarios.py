@@ -88,10 +88,10 @@ def test_each_env_scenario_runs_on_an_ssh_slurm_profile_and_never_a_facility_end
 
 
 def test_the_switch_cells_batch_command_passes_the_template_reader():
-    from hpc_bridge import batch
+    from hpc_bridge import row_engine
 
     mod = importlib.import_module("env_ssh_switch")
-    batch.validate(mod.COMMAND, mod.ROWS, 60)
+    row_engine.validate(mod.COMMAND, mod.ROWS, 60)
 
 
 def test_the_probe_reads_back_what_the_command_saw():
