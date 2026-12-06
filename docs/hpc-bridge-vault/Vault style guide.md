@@ -40,11 +40,11 @@ Keep notes **concise** — the vault *explains*; the code holds the detail. Aim 
 [[linked]] · [[notes]]        ← footer; build the graph
 ```
 
-Modules add a short **code-anchor** style: cite the symbol with its line, e.g. `_provision` (`:297`) or `ssh_exec` (`remote.py:55`).
+Modules add a short **code-anchor** style: cite the symbol by name, e.g. `_provision`, or `ssh_exec` ([[facility-remote]]) when it lives in another module.
 
 ## Conventions
 
-- **Code anchors:** cite `symbol` + `:line`. The *symbol* is the durable anchor (survives line drift); the line is a convenience. When you move code, fix the anchors — they are part of "tracks the codebase."
+- **Code anchors:** cite the `symbol`, never a line number (`:297`, `remote.py:55`): line numbers go stale on every edit, and a name is greppable. When you rename or move code, fix the anchors — they are part of "tracks the codebase."
 - **Callouts** (`> [!type]`): use sparingly and meaningfully.
   - `[!abstract]` — the one-line role at the top (every note).
   - `[!warning]` — a **load-bearing invariant or trap**: the thing that silently breaks if you get it wrong (e.g. the `compute` bool, login-node pinning, "warm = a worker answered"). If it wouldn't cause a real bug, it's not a warning.
@@ -60,7 +60,7 @@ Modules add a short **code-anchor** style: cite the symbol with its line, e.g. `
 
 ## Adding or updating a note (the recipe, esp. for agents)
 
-1. **Read the ground truth** — the module(s) the note covers. Don't write from memory; cite real symbols/lines.
+1. **Read the ground truth** — the module(s) the note covers. Don't write from memory; cite real symbols.
 2. **Follow the template** above; keep it concise.
 3. **Link it** — add `[[wiki-links]]` to related notes and a See also footer, and ensure it's listed on [[Home]] (drop the `*(stub)*` marker once written).
 4. **Capture invariants, not narration** — a `[!warning]` for each genuine trap the code defends against; skip the obvious.

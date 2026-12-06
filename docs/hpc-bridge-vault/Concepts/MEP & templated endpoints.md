@@ -25,12 +25,12 @@ flowchart TD
 
 ## Shapes: one endpoint, many configs
 
-`user_endpoint_config` is a named bag of template vars — a **shape** ([[shapes]]). `shape="compute"` renders a scheduler block (billed compute); `shape="login"` renders a `LocalProvider` (a free process on the login node — also the no-SSH discovery channel). `compute` is **scheduler-neutral**: the facility's `profile.scheduler` (`config_template`, `remote.py:657`) selects `_SLURM_TEMPLATE`/`_PBS_TEMPLATE`, and thus the provider (`SlurmProvider` / `PBSProProvider`) and launcher. A facility MEP serves **only** `compute` (its schema rejects the `LocalProvider` login shape) — see [[Resource shapes & the spend floor]].
+`user_endpoint_config` is a named bag of template vars — a **shape** ([[shapes]]). `shape="compute"` renders a scheduler block (billed compute); `shape="login"` renders a `LocalProvider` (a free process on the login node — also the no-SSH discovery channel). `compute` is **scheduler-neutral**: the facility's `profile.scheduler` (`SlurmFacility.config_template`, [[facility-remote]]) selects `_SLURM_TEMPLATE`/`_PBS_TEMPLATE`, and thus the provider (`SlurmProvider` / `PBSProProvider`) and launcher. A facility MEP serves **only** `compute` (its schema rejects the `LocalProvider` login shape) — see [[Resource shapes & the spend floor]].
 
 ## How it shows up in the code
 
-- The template + default vars: `SlurmFacility.config_template()` ([[facility-remote]], `remote.py:657`); a `MEPFacility` returns only the defaults — the facility owns the template ([[facility-mep]]).
-- The manager + UEP config written at provision: `provision()` (`remote.py:753`).
+- The template + default vars: `SlurmFacility.config_template()` ([[facility-remote]]); a `MEPFacility` returns only the defaults — the facility owns the template ([[facility-mep]]).
+- The manager + UEP config written at provision: `SlurmFacility.provision()` ([[facility-remote]]).
 - The shape → vars mapping: `shape_config()` ([[shapes]]).
 
 > [!warning] `config.yaml` must be engine-free

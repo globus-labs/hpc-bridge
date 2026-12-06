@@ -21,7 +21,7 @@ One entry per machine, a **superset of `MachineProfile`**, split by *who control
 
 A `Protocol` with `get(machine)` (exact → provisioning) and `discover(query)` (browse). Three implementations:
 
-- **`SearchCatalog`** (`catalog/search.py`) — the runtime catalog: live `get_subject` (then a bare-id search, so `anvil` resolves as well as `purdue:anvil`) → write-through cache under `<CLAUDE_PLUGIN_DATA or ~/.hpc-bridge>/catalog-cache/` (a *fetched-data* offline copy; **no bundled fallback**). An index miss returns `None`. `PUBLIC_REGISTRY_INDEX` (`search.py:14`) is the built-in registry id.
+- **`SearchCatalog`** (`catalog/search.py`) — the runtime catalog: live `get_subject` (then a bare-id search, so `anvil` resolves as well as `purdue:anvil`) → write-through cache under `<CLAUDE_PLUGIN_DATA or ~/.hpc-bridge>/catalog-cache/` (a *fetched-data* offline copy; **no bundled fallback**). An index miss returns `None`. `PUBLIC_REGISTRY_INDEX` (`catalog/search.py`) is the built-in registry id.
 - **`BundledCatalog`** (`catalog/bundled.py`) — loads the checked-in seed YAML: the **curator's ingest source** + a test fixture. *Not* a runtime catalog.
 - **`FakeCatalog`** (`tests/fakes.py`) — in-memory test double.
 

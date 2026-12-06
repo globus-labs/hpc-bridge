@@ -79,8 +79,7 @@ installed plugin only when that version changes); git tags mark releases.
   re-export nothing. The computation moved out beside its data: a block's terms and size to a new `terms.py`
   (`block_terms`, `block_size`, `size_key`, `size_refusal`, `queue_word`, …, now public), the failure classifiers to
   `runner.py` and `facility/base.py`, a left block's state to `context.py` and the stop fields read from it to
-  `warmth.py`. `server` no longer re-exports the
-  notices: tests import each from its module. Builders written twice are one: a handoff's and a new block's
+  `warmth.py`. `server` no longer re-exports the notices: tests import each from its module. Builders written twice are one: a handoff's and a new block's
   "earlier block" note, run_shell's and ensure_endpoint_up's spend question (each with its own "nothing ran" /
   "nothing was started"), the hand-submission note and the per-scheduler command table, the wall-clock and
   monotonic clock times, and warmth's and the notices' comparable block terms (`terms.block_key`); the unused
@@ -105,6 +104,13 @@ installed plugin only when that version changes); git tags mark releases.
   user says are not theirs to count, sent with their yes (`confirm_spend=True`) and kept on the envelope, as
   `submit_job`'s. A malformed list, or one sent with `campaign_id` (a resume counts nothing new), is refused by name.
   The tool docstrings and the answers' reason lists name `envelope_unit`.
+
+### Docs
+- **An accuracy pass over the docs** (the 2026-12 code review's docs paragraph): the vault cites functions by name,
+  never line numbers, and its over-claims are corrected (a task's ceiling kill, the env build claim without `flock`,
+  the tool counts: 14 by default, 20 with `HPC_BRIDGE_REACH=1`); `Reference/Configuration.md` names every
+  environment variable the code reads; the user docs give the right defaults for `HPC_BRIDGE_CHARGE_FACTOR` (unset:
+  "not known" once a billed block has run, never 0), `HPC_BRIDGE_MAX_TASK_S` and `HPC_BRIDGE_STATE_DIR`.
 
 ## 0.1.29 — 2026-12-05 — starting reach work is opt-in (`HPC_BRIDGE_REACH=1`; 14 tools by default); swarms bound to their facility at sign-in, one meter and a durable "started" message (live on Aurora)
 

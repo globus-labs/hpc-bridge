@@ -148,7 +148,7 @@ The user's design (b) (D8). The stateful job is a coupling between a swarm agent
 
 **In-process.** The research says one hpc-bridge process most likely serves the coordinator and every worker of an Antigravity process (U1). So the core lives in the server process, as phase 3a's campaigns do, and **every piece of per-agent state is keyed on an explicit agent id.** Today it is not:
 - `run_shell` and the batch tools default to `session_id="default"` ([[server]]), so N workers would share one shell;
-- `spend_confirmed` lives on the shape's runtime in the process (`ShapeRuntime.spend_confirmed`, `context.py:65`, [[context]]), so one agent's yes would cover all of them.
+- `spend_confirmed` lives on the shape's runtime in the process (`ShapeRuntime.spend_confirmed`, [[context]]), so one agent's yes would cover all of them.
 
 **Many processes, one swarm.** Under the SDK, `agy acp --process-per-session` or one `agy` per agent, each agent has its own hpc-bridge. The shared state is in the ledger, which is already safe across processes (`BEGIN IMMEDIATE`, a busy timeout: [[ledger]]). Any process may write an assignment or a lease renewal; only the owner submits, cancels and collects. One consumer per collector mailbox, for the reason S1 gave for task groups: two consumers swallow each other's messages.
 
