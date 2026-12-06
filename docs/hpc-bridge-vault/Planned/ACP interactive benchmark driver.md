@@ -46,7 +46,7 @@ for approvals.
 ## The one design decision — clarify routing
 
 hermes' ACP adapter wires approvals to the client but **does NOT wire `agent.clarify_callback`** → it's `None`,
-and `agent_init.py:2214` says *"None → the clarify tool errors."* So over ACP, if the agent calls `clarify` it
+and `agent_init.py` says *"None → the clarify tool errors."* So over ACP, if the agent calls `clarify` it
 errors. Two options:
 
 - **(A) Keep clarify disabled** (as today, `HPCB_HERMES_NO_CLARIFY`) → the agent asks in **prose**; the ACP client

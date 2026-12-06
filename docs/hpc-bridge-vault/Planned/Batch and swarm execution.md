@@ -11,7 +11,7 @@ _Design lead's draft, 2026-10-30. Code references are to `fix/perlmutter-report`
 2. **A project or scratch filesystem, named in the terms, is the result store of record.** A Globus Compute result is a small notification. This removes the 10 MB limit and the dependence on the 30-minute window.
 3. **Campaign is the main batch mode. Jobs mode is SSH-only:** today, Expanse and the facilities users bring themselves. Four of the five registry entries are MEP-only, and only Polaris renders a campaign's keys: Delta's template fixes a single block, and Anvil's renders block counts but not workers or accelerators (S7).
 4. **Each pool gets its own user endpoint (UEP)**, made distinct by a pool token in its `user_endpoint_config` (UEC). Stop acts on that UEP only. On a MEP, a campaign can only drain.
-5. **The envelope binds what hpc-bridge starts, not what an agent's code can do.** Any task can call `qsub`. On SSH facilities, any task can read the user's Compute refresh token from the seeded `storage.db` (`remote.py:656`, [[facility-remote]]). `restricted` is a convenience, not a boundary. A hard cap needs the site: an `sbank` suballocation, a Slurm `GrpTRESMins`, or a small dedicated account.
+5. **The envelope binds what hpc-bridge starts, not what an agent's code can do.** Any task can call `qsub`. On SSH facilities, any task can read the user's Compute refresh token from the seeded `storage.db` (`remote.py`, [[facility-remote]]). `restricted` is a convenience, not a boundary. A hard cap needs the site: an `sbank` suballocation, a Slurm `GrpTRESMins`, or a small dedicated account.
 
 ## 1. Goals and non-goals
 
@@ -63,11 +63,11 @@ Ids carry a type prefix (`job-`, `batch-`, `camp-`; a task is its Globus UUID), 
 
 `poll_task` stays, and accepts a Globus UUID through the ledger. Interactive tasks also write rc and their output tail to the session directory, so a result survives a gap longer than the 30-minute window (spike S2).
 
-**Rows are substituted in the server, then brace-escaped.** `ShellFunction` always runs `cmd.format(**kwargs)`, so any `{…}`, the wrapper's `${…}` included, must be doubled, as `runner.py:157` does ([[runner]]).
+**Rows are substituted in the server.** At design time `ShellFunction` ran `cmd.format(**kwargs)` on the command itself, so every `{…}` had to be doubled. Today one `ShellFunction("{script}")` is registered per runner and the command goes in as the `script` value (#271, [[runner]]), so its braces reach bash as written; doubling them now would be a bug.
 
-Batch tasks replay the session's `.cwd` and `.env` read-only and never write them back. The busy guard covers only sequential use (`warmth.py:1880-1888`, [[warmth]]).
+Batch tasks replay the session's `.cwd` and `.env` read-only and never write them back. The busy guard covers only sequential use (`_busy_session`, [[warmth]]).
 
-**Promotion.** `submit_job(command, session_id=s)` writes a frozen `job.sh` to `<scratch>/jobs/<id>/`, hash in the ledger. The script carries the header built from the terms, including `--deadline`. It `cd`s to the session's cwd, sources its env (filtered, `session_shell.py:18`, [[session_shell]]), runs the command and writes `$?` to `exit_code` (PSI/J's rule). `run_batch(…, session_id=s)` does the same for each task. Promotion never carries consent across.
+**Promotion.** `submit_job(command, session_id=s)` writes a frozen `job.sh` to `<scratch>/jobs/<id>/`, hash in the ledger. The script carries the header built from the terms, including `--deadline`. It `cd`s to the session's cwd, sources its env (filtered, `_VOLATILE_NAME_GLOBS`, [[session_shell]]), runs the command and writes `$?` to `exit_code` (PSI/J's rule). `run_batch(…, session_id=s)` does the same for each task. Promotion never carries consent across.
 
 ## 3. The budget envelope
 
@@ -100,13 +100,13 @@ Batch tasks replay the session's `.cwd` and `.env` read-only and never write the
 
 This bound holds only because nothing is retried or refilled on a presumption (§4).
 
-**Enforcement point.** The `_provision` floor (`warmth.py:616-670`), plus a new admission step. The server writes `max_blocks`, `init_blocks: 0`, `min_blocks`, `walltime`, `drain_period` and `--deadline` into the pool's UEC itself.
+**Enforcement point.** The `_provision` floor ([[warmth]]), plus a new admission step. The server writes `max_blocks`, `init_blocks: 0`, `min_blocks`, `walltime`, `drain_period` and `--deadline` into the pool's UEC itself.
 
 **The honest limit, stated in the terms.** The envelope binds what hpc-bridge starts. It cannot bind:
-- **a shell or code:** an `sbatch` inside a script, or Python's `subprocess`, passes the lexer (`scheduler_ops.py:1573-1585`, [[scheduler_ops]]);
+- **a shell or code:** an `sbatch` inside a script, or Python's `subprocess`, passes the lexer (`scheduler_ops.py`, [[scheduler_ops]]);
 - **a stolen token:** on SSH facilities, any task can read `~/.globus_compute/storage.db`, which holds the user's Compute refresh token, and submit to any endpoint the identity reaches, the Polaris MEP included.
 
-So the terms say "site backstop: none" unless the user names one. An ALCF `sbank` suballocation rejects jobs once it is exhausted. A Slurm `GrpTRESMins` leaves jobs pending (`AssocGrp…Minutes`, `scheduler_ops.py:408`).
+So the terms say "site backstop: none" unless the user names one. An ALCF `sbank` suballocation rejects jobs once it is exhausted. A Slurm `GrpTRESMins` leaves jobs pending (`AssocGrp…Minutes`, `scheduler_ops.py`).
 
 **When the envelope is exhausted:**
 - Admission stops. What is in flight finishes; it was already reserved.
@@ -117,15 +117,15 @@ So the terms say "site backstop: none" unless the user names one. An ALCF `sbank
 ## 4. The durable ledger
 
 **Storage.** SQLite at `<state_dir>/ledger.sqlite3`, mode 0600, WAL mode, with `busy_timeout`.
-- **Local filesystems only.** At open, a `statfs` check refuses nfs, lustre, gpfs, cifs and fuse, telling the user to point `HPC_BRIDGE_STATE_DIR` at a local disk. That matters on login nodes and next to loam. `SentCheckStore` (`state.py:180-336`, [[state]]) has no such check: it fails closed only when its `flock` times out or reports ENOLCK.
+- **Local filesystems only.** At open, a `statfs` check refuses nfs, lustre, gpfs, cifs and fuse, telling the user to point `HPC_BRIDGE_STATE_DIR` at a local disk. That matters on login nodes and next to loam. `SentCheckStore` ([[state]]) has no such check: it fails closed only when its `flock` times out or reports ENOLCK.
 - **It sits alongside `SentCheckStore`.** The stop logic of #24, #204 and #208 is proven against that store; migrate its rows after a release cycle.
 - **Batch scripts and rows are frozen** into `<state_dir>/batches/<id>/` (0600). Unlike `sent-checks`, this store holds command text, because a replay record must.
 
 **One owner per campaign.** A lease row (host, pid, heartbeat), taken under `BEGIN IMMEDIATE`. Only the holder admits and collects. A takeover needs a stale heartbeat **and** a dead pid; orphaned servers happen (`harness:server_orphaned`).
 
 **Every Executor, interactive ones included, gets its own task group, minted by the service.**
-- **Minting.** A client-made id is refused (`404 TASK_GROUP_NOT_FOUND`), and that failed submit shut the Executor down (S8). Each Executor starts with `task_group_id = None`, which also keeps it off the class-wide default (`:320-325`). Its first submit mints the group (`executor.py:1227-1243`), and the ledger records it.
-- **One consuming process per group.** SDK 4.18's watcher acks every message on the group's queue, matched or not (`:1660-1676`). Two processes on one group swallowed 7 of 16 results (S1).
+- **Minting.** A client-made id is refused (`404 TASK_GROUP_NOT_FOUND`), and that failed submit shut the Executor down (S8). Each Executor starts with `task_group_id = None`, which also keeps it off the class-wide default. Its first submit mints the group (`executor.py`), and the ledger records it.
+- **One consuming process per group.** SDK 4.18's watcher acks every message on the group's queue, matched or not. Two processes on one group swallowed 7 of 16 results (S1).
 - **`Executor.shutdown()` does not stop that watcher.** It lives until the process exits, and open futures keep the process alive (S5).
 
 **Entities:**
@@ -138,10 +138,10 @@ So the terms say "site backstop: none" unless the user names one. An ALCF `sbank
 
 **Submitting.** The Executor gets a wrapped `client=` with a shared token bucket, **as a courtesy**. The documented "20 requests per 10 s" was not enforced at 30 GETs in 1.9 s or 22 POSTs in 3.1 s, and responses carry no rate-limit headers (S4). A 429 counts as pressure on the whole identity.
 
-The `globus_sdk` transport retries the `batch_run` POST on network errors, 429 and 5xx with no idempotency key (`default_retry_checks.py:17-28`). **S4 saw the duplicate:** a lost response, retried, ran the batch twice while the client knew one. One error that survives the retries shuts the Executor down.
+The `globus_sdk` transport retries the `batch_run` POST on network errors, 429 and 5xx with no idempotency key (`default_retry_checks.py`). **S4 saw the duplicate:** a lost response, retried, ran the batch twice while the client knew one. One error that survives the retries shuts the Executor down.
 
 So any submit error marks its rows **`submit_unknown`**:
-- they are reconciled with `get_task_group` (`executor.py:846`) before re-admission;
+- they are reconciled with `get_task_group` (`executor.py`) before re-admission;
 - non-idempotent rows are never resubmitted automatically;
 - the wrapper's `attempt-<n>` claim turns a duplicate into an early exit.
 
@@ -157,7 +157,7 @@ So any submit error marks its rows **`submit_unknown`**:
 **`results_dir` is on project or scratch space, never `$HOME`.** The Polaris entry's `scratch_root` is `$HOME/.hpc-bridge`; its MEP mounts only `filesystems=home` by default; ALCF says to run from project directories; and a full home kills the UEP's own logs. The terms name the directory and its `filesystems=` directive.
 
 **The collector.** Results arrive pushed over AMQP for the lease holder.
-- **After a restart** it pulls with the raw `v2.get_task_batch`, in chunks. `Client.get_batch_result` silently drops failed tasks (`client.py:473-478`, S4).
+- **After a restart** it pulls with the raw `v2.get_task_batch`, in chunks. `Client.get_batch_result` silently drops failed tasks (`client.py`, S4).
 - **Crash repair is a REST pull.** An AMQP ack does not remove the REST copy, and a REST read is not destructive (S1, at +1 and +60 min). A crash between an ack and the ledger commit costs one free REST pull, on a MEP too.
 - **Unfetched results stayed readable** past the 30-minute "abandoned" mark ([limits](https://globus-compute.readthedocs.io/en/latest/limits.html); S2).
 - **`<results_dir>` stays the store of record,** for the 10 MB limit and the 2-week TTL.
@@ -165,12 +165,12 @@ So any submit error marks its rows **`submit_unknown`**:
 **Settling "pending" tasks.** A dead block fails its running tasks with `ManagerLost`, about 105 s after it dies, while its UEP lives (S8). A dead UEP settles nothing: its tasks stay `pending` at the service (S5: still `unknown` after 25 min), so orphans are settled `lost` only on evidence, never by waiting. Parsl's bad state fails every task, and the result publisher can drop those failures (#2217; the fix, globus-compute PR #2218, is still open). In order:
 1. **A result wins whenever it arrives.**
 2. **On SSH, `lost` needs evidence:** the start marker names a job that `sacct` shows ended, or the manager log shows the pool UEP's exit with nothing after it (`_settle_by_evidence`). `status` never waits for the service.
-3. **On a MEP, `presumed_lost` is a clock that starts at evidence that a block started,** such as a sibling result naming its job, never at submit. Today's clock runs from submit and warns that such a task "may be lost — or only queued" (`warmth.py:138-155`). A presumed task **keeps its window slot**, and is **never retried**. The presumption only unblocks stop and detach, as today.
+3. **On a MEP, `presumed_lost` is a clock that starts at evidence that a block started,** such as a sibling result naming its job, never at submit. Today's clock runs from submit and warns that such a task "may be lost — or only queued" ([[warmth]]). A presumed task **keeps its window slot**, and is **never retried**. The presumption only unblocks stop and detach, as today.
 4. **Retries only for `idempotent=True` batches, and only on evidence:** a `ManagerLost` or `WorkerLost` result, or SSH `lost`. Parsl's `max_retries_on_system_failure` stays 0.
 
 _Contested, in part (review finding 1): the review holds a presumed slot until a result arrives or the 2-week TTL passes. A campaign whose window is all presumed-lost would then stall for two weeks. I add a third way out: `status` reports `stalled`, and the user may release those slots through a call that carries `confirm_spend` and terms naming the tail it can add._
 
-**Recovery after a restart.** The lease holder rebuilds the in-flight set, pulls, then settles. **Admission resumes only through a call that carries `confirm_spend`**: for a phase-1 batch, because `spend_confirmed` lived in memory (`warmth.py:657`); for a campaign, because the envelope belongs to its session. A plain `status` never resumes spend. The service resumes operator envelopes by itself.
+**Recovery after a restart.** The lease holder rebuilds the in-flight set, pulls, then settles. **Admission resumes only through a call that carries `confirm_spend`**: for a phase-1 batch, because `spend_confirmed` lived in memory ([[warmth]]); for a campaign, because the envelope belongs to its session. A plain `status` never resumes spend. The service resumes operator envelopes by itself.
 
 ## 5. Ending a campaign honestly
 
@@ -182,19 +182,19 @@ Today's stop ([[Cost control]]; #24, #204, #208) assumes it can wait for every t
 
 **SSH, scoped to the campaign's UEP** (S5):
 1. **Retire the pool token** in the ledger, checked on every admission path. A stray submit with a retired config restarted its UEP and a block within 18 s.
-2. **SIGTERM the UEP,** found by its `endpoint_setup` line `hpcb_pool=<id>` (like `hpcb_block`, `remote.py:966-972`). It cancels its own blocks.
-3. **`scancel` any `uep.<eid>.<uep_id>` job left in `squeue`.** Never `uep.<eid>`, which hits every UEP of the endpoint (`scheduler_ops.py:33-61`).
+2. **SIGTERM the UEP,** found by its `endpoint_setup` line `hpcb_pool=<id>` (like `hpcb_block`, [[facility-remote]]). It cancels its own blocks.
+3. **`scancel` any `uep.<eid>.<uep_id>` job left in `squeue`.** Never `uep.<eid>`, which hits every UEP of the endpoint (`scheduler_ops._release_cmd`).
 4. **Settle in-flight tasks `lost` by evidence.** The service leaves them pending.
 
 `down` requires: no UEP job in `squeue`; the manager log shows the exit and no revival; the token retired. Otherwise the answer is `draining`. S5 saw no relaunch in 10 min in either order.
 
-**MEP: `drain` only, and `draining` is final** (`_stop_mep`, `server.py:1030-1052`, [[server]]). The SDK cannot cancel another party's task, and a block cancelling itself was rejected in #178. The answer names:
+**MEP: `drain` only, and `draining` is final** (`_stop_mep`, [[server]]). The SDK cannot cancel another party's task, and a block cancelling itself was rejected in #178. The answer names:
 - the block jobs that results reported;
 - the bound from §3;
 - how each block ends: `scancel`/`qdel` for a block with `min_blocks` 0; a `min_blocks ≥ 1` pool gets the warning in §8.
 
 **Guards that hold in every mode, phase 1 included:**
-- **The admission gate.** A task is admitted only while the block's remaining walltime ≥ `task_walltime_s` + a margin, as the canary and every result report it from inside the block (S8); `unknown` admits nothing. It is never taken from `block_since`, which on a MEP's pre-spawned block is later than the real start, and the reap presumption fires only past walltime (`warmth.py:424-432`). Without the gate, a task admitted as the block ends waits at the interchange, and parsl starts a block nobody confirmed (#204's pattern).
+- **The admission gate.** A task is admitted only while the block's remaining walltime ≥ `task_walltime_s` + a margin, as the canary and every result report it from inside the block (S8); `unknown` admits nothing. It is never taken from `block_since`, which on a MEP's pre-spawned block is later than the real start, and the reap presumption fires only past walltime ([[warmth]]). Without the gate, a task admitted as the block ends waits at the interchange, and parsl starts a block nobody confirmed (#204's pattern).
 - **`min_blocks = 0` on a MEP.** Polaris lets users set `min_blocks` and `max_idletime` (ALCF's option table).
 - **`task_walltime_s` is required.** It must be ≤ block walltime − `drain_period` − a margin.
 
@@ -206,7 +206,7 @@ Today's stop ([[Cost control]]; #24, #204, #208) assumes it can wait for every t
 
 ## 6. Sharing one pool across agents
 
-**Process model.** FastMCP enters the lifespan in each `Server.run` (`mcp/server/lowlevel/server.py:663`), once per HTTP session (`streamable_http_manager.py:367`) or per request when stateless (`:238`). Sessions also idle out after 30 minutes by default. So the shared state can't live in an MCP session. **Decided (D1, 2026-10-30): a local daemon behind thin stdio proxies.**
+**Process model.** FastMCP enters the lifespan in each `Server.run` (`mcp/server/lowlevel/server.py`), once per HTTP session (`streamable_http_manager.py`) or per request when stateless. Sessions also idle out after 30 minutes by default. So the shared state can't live in an MCP session. **Decided (D1, 2026-10-30): a local daemon behind thin stdio proxies.**
 - **One per-user `hpc-bridge` daemon** builds one `Core`: binding, pools, ledger, submitter, collector, leases. The first stdio proxy that needs it starts it, detached, and it outlives the chats, so the collector keeps fetching inside the 30-minute window with no agent connected.
 - **Every client keeps today's stdio config.** The stdio server becomes a thin proxy to the daemon over a Unix socket (mode 0600, under `~/.hpc-bridge/`). Only the user's own processes can connect, and nothing is exposed on the network.
 - **An `AgentView`** over the `Core` is keyed by the proxy's agent id, not by an MCP session.
@@ -217,11 +217,11 @@ Today's stop ([[Cost control]]; #24, #204, #208) assumes it can wait for every t
 - **HTTP later:** the `Core` can take a second front end (`serve --http`, FastMCP's bearer auth) when agents on other machines need it. Loam and Hermes speak HTTP MCP, so that path stays open.
 
 **The rules:**
-- **One submitter per Globus identity.** One `Executor` per pool UEC, owned by `Core`, so the rate budget is shared and concurrent UEP starts avoid `RESOURCE_CONFLICT`. S4 hit it in 3 of 3 two-process first-submits; the loser gets a 409 within a second. A pool's own race never counts toward three-strikes `down` (`server.py:546-556`).
+- **One submitter per Globus identity.** One `Executor` per pool UEC, owned by `Core`, so the rate budget is shared and concurrent UEP starts avoid `RESOURCE_CONFLICT`. S4 hit it in 3 of 3 two-process first-submits; the loser gets a 409 within a second. A pool's own race never counts toward three-strikes `down` ([[server]]).
 - **Fair admission.** Each campaign's window is shared round-robin across the agents submitting to it.
 - **One UEC per campaign, fixed when it opens.** A distinct UEC is a new UEP with its own blocks. The pool token makes it distinct. The service keys a UEP on the request's config (Globus docs), so any value that passes the schema works: any key on a permissive schema (Polaris, Delta), `endpoint_setup` or `worker_init` on a strict one (Anvil), our own template on SSH. **S3a confirmed it on Polaris** (2026-11-30): two values of an unrendered `hpcb_pool` gave two UEPs, each with its own PBS job, and two Executors sending one config at once got one `409 RESOURCE_CONFLICT`.
 - **Stop is scoped to the campaign** (§5).
-- **Auth.** The Unix socket (0600) admits only the user's own processes. The later HTTP front end takes FastMCP's bearer auth (`token_verifier`, `fastmcp/server.py:164`), bound to 127.0.0.1 unless opted out, with a warning.
+- **Auth.** The Unix socket (0600) admits only the user's own processes. The later HTTP front end takes FastMCP's bearer auth (`token_verifier`, `fastmcp/server.py`), bound to 127.0.0.1 unless opted out, with a warning.
 - **Isolation is not security.** Every agent of the service holds the user's full Compute identity, in effect: it runs code as the user's mapped account, can `scancel -u $USER`, can read another campaign's results, and can read the token (§3). `restricted` (`run_code` plus a bounded `read_file`) narrows the surface for the agent's convenience. It is not a boundary. Longer term: a narrower identity for the facility-side manager.
 
 ## 7. Templates and pools
@@ -258,13 +258,13 @@ This avoids multi-node launchers (the resource-requests decision gives interacti
   - Delta: one fixed block, drain-only, after a re-prove (its endpoint is now gce 4.19.0).
   - globus-labs: after its re-prove.
 
-`renders()` (`mep.py:145-151`, [[facility-mep]]) checks each key against the template text and refuses by name; it never drops a key silently. On SSH, a `takes_pools` marker line plays the part `takes_resources` plays today.
+`renders()` ([[facility-mep]]) checks each key against the template text and refuses by name; it never drops a key silently. On SSH, a `takes_pools` marker line plays the part `takes_resources` plays today.
 
-**State machine.** Pools get their own `pool.py`, not `ShapeRuntime`. `_single_block` (`warmth.py:207-211`) switches the reap and guard logic off once `max_blocks > 1`.
+**State machine.** Pools get their own `pool.py`, not `ShapeRuntime`. `_single_block` ([[warmth]]) switches the reap and guard logic off once `max_blocks > 1`.
 
 ## 8. Python API and the loam handoff
 
-**Python API (phase 4).** `hpc_bridge.api.Session` builds `AppCtx` as the lifespan does (`server.py:189-218`). It logs in through paste mode and writes the same journal and ledger events. In code, `confirm_spend=True` is the caller's own consent.
+**Python API (phase 4).** `hpc_bridge.api.Session` builds `AppCtx` as the lifespan does (`server.lifespan`). It logs in through paste mode and writes the same journal and ledger events. In code, `confirm_spend=True` is the caller's own consent.
 
 **`hpc-bridge.handoff`, version 1** (JSON), the serialised return value of the API:
 
@@ -397,7 +397,7 @@ Modules [[jobs]] and [[meter]], the [[ledger]]'s `envelope`, `job` and `meter_re
 - `agentic/harness/jobs_checks.py` with `test_jobs_scenarios.py`, and nine scenarios.
 
 `export_handoff` is phase 2b. Where §2–§3 left a choice open, or the checkpoint (and the user's decisions, 2026-11-01) settled it:
-- **One new tool, `submit_job`** (16 tools). The envelope has no tool of its own:
+- **One new tool, `submit_job`** (16 tools then; today 14 by default, 20 with `HPC_BRIDGE_REACH=1`). The envelope has no tool of its own:
   - opened by the confirming `submit_job(…, envelope={…}, confirm_spend=True)`;
   - read by `status("env-…")`;
   - closed by `cancel("env-…")`, its deadline, or a stop.
@@ -874,7 +874,7 @@ Run 2026-10-30 on a fake cluster unless noted; evidence in [[Batch spikes 2026-1
 - (b) Keep #176's advisory.
 - (c) Gate and adopt: answer `needs_confirmation`; on a yes it runs, and its id is put in the ledger, reserved, metered (on SSH) and cancelled by stop.
 
-**Decided (c), 2026-10-30.** It answers #176's "the user may have asked for exactly this job" (`notices.py:1678`, [[notices]]). It keeps `SKILL.md:87`'s in-block `sbatch` on compute-only facilities working, where a MEP-adopted job is reserved at its full requested size. And it does not teach models to hide a submit inside `bash -c`.
+**Decided (c), 2026-10-30.** It answers #176's "the user may have asked for exactly this job" ([[notices]]). It keeps `SKILL.md`'s in-block `sbatch` on compute-only facilities working, where a MEP-adopted job is reserved at its full requested size. And it does not teach models to hide a submit inside `bash -c`.
 
 **D3. Campaign on MEPs, which have no cancel channel.**
 - (a) Offer it drain-only, per facility, once `renders()` proves the keys: Polaris now; Delta and Anvil after S7; globus-labs after its re-prove.
