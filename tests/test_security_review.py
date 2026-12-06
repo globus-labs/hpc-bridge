@@ -356,8 +356,8 @@ def test_proven_commit_counts_an_endpoint_this_session_bootstrapped(monkeypatch,
     details = FacilityDetails(ssh_host="h.example.edu", interface="ib0", env_setup="true",
                               scratch_root="/s/{user}", partition="main").model_dump(mode="json")
     app = _app()
-    app.state.reused = True  # the just-started endpoint was re-found online on the next connect
-    app.bootstrapped_facilities.add("byo")  # …but THIS session started it
+    app.state.reused, app.state.endpoint_id = True, "eid-A"  # the just-started endpoint, re-found online next connect
+    app.bootstrapped_endpoints.add("eid-A")  # …but THIS session started it
     app.pending_facility_cache["byo"] = ("h.example.edu", details)
     connect._commit_proven_facility(app, "byo")
     assert store.get("h.example.edu") is not None  # proven: the canary ran on these details
@@ -372,10 +372,11 @@ def test_reuse_note_distinguishes_our_own_fresh_start_from_a_real_reuse():
     from hpc_bridge import connect
 
     app = _app()
-    assert connect._reuse_note(app, "f", True, object()).startswith("reused the already-online endpoint")
-    app.bootstrapped_facilities.add("f")
-    assert connect._reuse_note(app, "f", True, object()).startswith("reconnected to the endpoint this session started")
-    assert connect._reuse_note(app, "f", False, object()) == ""  # no cli on a bare object: no first-contact note
+    app.state.endpoint_id = "eid-A"
+    assert connect._reuse_note(app, True, object()).startswith("reused the already-online endpoint")
+    app.bootstrapped_endpoints.add("eid-A")
+    assert connect._reuse_note(app, True, object()).startswith("reconnected to the endpoint this session started")
+    assert connect._reuse_note(app, False, object()) == ""  # no cli on a bare object: no first-contact note
 
 
 async def test_proposal_notice_forbids_reprobing_and_remembered_consent(monkeypatch):

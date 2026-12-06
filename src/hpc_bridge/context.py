@@ -542,10 +542,12 @@ class AppCtx:
     # same endpoint finds no compute shape to read and names this instead. Dropped by a confirmation there (the probe
     # then lists the endpoint's pilots itself), a stop (it cancels them) and a teardown.
     ssh_left: dict[str, SshLeft] = field(default_factory=dict)
-    # Facilities THIS session bootstrapped over SSH (a fresh start, not a reattach). The very next connect
+    # The endpoint ids THIS session bootstrapped over SSH (a fresh start, not a reattach). The very next connect
     # re-finds that endpoint online and reads as `reused` — which used to (a) skip the proven-cache commit
-    # forever and (b) tell the agent it 'reused an already-online endpoint' (live, 2026-09-04).
-    bootstrapped_facilities: set[str] = field(default_factory=set)
+    # forever and (b) tell the agent it 'reused an already-online endpoint' (live, 2026-09-04). By endpoint id, not
+    # facility id (review of 2026-12-06): a later connect of the same facility may reach ANOTHER endpoint, online
+    # from an earlier session, which is a real reuse — never "the same endpoint", never a proof of this config.
+    bootstrapped_endpoints: set[str] = field(default_factory=set)
     # A broken endpoint environment met by a check (runner.broken_endpoint_env), by endpoint id: what the latest repair
     # said (warmth._repair_broken_env) — rebuilt and restarted, or why not. `env_repair_said`: the note an answer has
     # already carried, per id (a later attempt's new note is said again). `env_repaired`: the ids whose repair the

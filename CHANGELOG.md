@@ -14,17 +14,36 @@ installed plugin only when that version changes); git tags mark releases.
     unchanged. The note now reads "reconnected to the endpoint this session started (zero-SSH): the SAME endpoint, not
     a new one (`reused` is true only for one from before this session)", and the field's description says what false
     covers: a fresh set-up, or a reconnect to this session's own endpoint. The endpoint_reuse graders key on the
-    note's opening words, which stay; a harness test now pins them against the real note.
+    note's opening words, which stay; harness tests pin them against the real note and against the whole answer the
+    server composes. "The same endpoint" is keyed on the endpoint id this session bootstrapped
+    (`AppCtx.bootstrapped_endpoints`), not on the facility id: a later connect of the same facility that reached
+    another endpoint, online from an earlier session, had answered `reused: false` and "the SAME endpoint", and its
+    canary had cached the session's config as proven. It now answers `reused: true` ("reused the already-online
+    endpoint") and caches nothing.
   - **A refusal names only the ways out its own call has.** `open_campaign` cannot raise an envelope's cap: its yes
     with `envelope={cap: …}` was exhausted again, the cap unchanged (modelling review M4, spike E1). Yet its
     `envelope_exhausted` said "raise the envelope's cap". It now says `open_campaign` cannot raise it, and names a
-    smaller pool (fewer `max_blocks`) or waiting for the envelope's other work to end. Two more refusals named a raise
-    their call cannot do:
-    - a compute block confirmed inside an envelope now names a smaller block, or waiting for the envelope's jobs;
-    - `submit_job(adopt=…)`, which never reads a cap, now names cancelling the job, or adopting it again later.
+    smaller pool (fewer `max_blocks`, only when it asks for more than one) or waiting for the envelope's other work to
+    end. Other refusals named a way out their call does not have:
+    - a compute block confirmed inside an envelope, over its cap, names only the smaller blocks that exist — fewer
+      nodes (more than one asked), fewer cores (a slice), a slice on a per-core partition the envelope allows — and
+      waiting for the envelope's jobs. It had said "a smaller block" for a one-node block on a whole-node queue;
+    - a block outside the envelope's limits (a partition, an account, nodes per block) is now `envelope_limit`, not
+      exhaustion, and names what the envelope allows ("a partition the envelope allows (main)", "a block of at most 1
+      node"), never waiting or a cap;
+    - `submit_job(adopt=…)`, which never reads a cap: over the cap, it names cancelling the job, leaving it outside
+      the envelope, or adopting it again once the envelope's jobs have ended; outside a limit (`envelope_limit`),
+      only cancelling it or leaving it outside. It had said the job "runs on, uncounted by the envelope's
+      admission": the meter counts it, to the envelope's deadline, as a job hpc-bridge did not start, and the answer
+      now says so;
+    - inside an open envelope, `max_jobs` and `max_concurrent_blocks` are fixed, so a job over `max_jobs` names fewer
+      tasks, and a campaign over `max_concurrent_blocks` names a `max_blocks` that fits or waiting for the envelope's
+      other campaigns. A "larger" limit is named only at the proposal, whose yes approves it.
 
     A Jobs-mode job keeps "raise the cap (submit_job(…, envelope={cap: …}, confirm_spend=True))": that call does raise
-    it. A swarm's cap below one job's worst case now names the smallest cap to ask for, rounded up, not "raise the cap".
+    it. A swarm's cap below one job's worst case now names the smallest cap to ask for, not "raise the cap". It is
+    checked against what the swarm's envelope reserves (the worst case rounded up), so a cap just under that figure is
+    refused here, not accepted and then never able to start the job.
   - **The limit, documented.** A campaign's budget is agreed when it opens, and `open_campaign` cannot raise its
     envelope's cap. A cap raise for campaigns may be added later if users want one. The skill says so beside a
     campaign's `envelope_exhausted`.

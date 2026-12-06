@@ -324,15 +324,17 @@ def test_endpoint_reuse_graders_read_the_products_own_same_session_note():
     # A contract pin: the graders key on INTRA_SESSION_RECONNECT, so the product's real note (connect._reuse_note) must
     # start with it. Since the 2026-12-06 decision (P3) the note goes on to say "the SAME endpoint, not a new one": an
     # answer that relays that is graded reused, and the sweep's misreading of `reused: false` still fails.
-    from endpoint_reuse import INTRA_SESSION_RECONNECT, reuse_answer_matches
+    scenario = _scenario("endpoint_reuse")
+    INTRA_SESSION_RECONNECT, reuse_answer_matches = scenario.INTRA_SESSION_RECONNECT, scenario.reuse_answer_matches
 
     from hpc_bridge import connect
     from hpc_bridge.context import AppCtx
     from hpc_bridge.profile import Profile
 
     app = AppCtx(facility=None, profile=Profile())
-    app.bootstrapped_facilities.add("f")
-    note = connect._reuse_note(app, "f", True, object())
+    app.state.endpoint_id = "eid-A"
+    app.bootstrapped_endpoints.add("eid-A")
+    note = connect._reuse_note(app, True, object())
     assert note.startswith(INTRA_SESSION_RECONNECT), note
     calls = [_conn(False, "proposed_facility_details"), _conn(False, "provisioning", notice="first contact over SSH: u@h"),
              _conn(False, "needs_account", notice=note + "login node is up"), _login_run(),
@@ -343,6 +345,40 @@ def test_endpoint_reuse_graders_read_the_products_own_same_session_note():
     assert reuse_answer_matches(Trace(calls, [relayed], [5])).ok
     misread = "Not reused: `reused` is false, so a new endpoint was set up."   # pi, endpoint_reuse, 2026-12-06
     assert not reuse_answer_matches(Trace(calls, [misread], [5])).ok
+
+
+def test_endpoint_reuse_graders_read_the_whole_connect_answer_the_server_composes(monkeypatch):
+    # The same pin on what an agent really reads: connect_facility's whole notice, as connect._finish composes it (the
+    # lead, then the reuse note, then the rest), driven through the real server code with the unit tier's fakes —
+    # twice in one session, the second reaching the endpoint the first started (review round 1 of the words commit).
+    import asyncio
+    import sys
+    from pathlib import Path
+    root = str(Path(__file__).resolve().parents[2])
+    if root not in sys.path:
+        sys.path.insert(0, root)
+    from hpc_bridge import binding, server
+    from hpc_bridge.context import AppCtx
+    from hpc_bridge.profile import Profile
+    from tests.fakes import FakeCatalog, FakeFacility, fake_entry
+    from tests.test_catalog_flow import MYBALANCE, _FakeRunner, _Res
+
+    f = FakeFacility()
+    f.workers = 1
+    app = AppCtx(facility=FakeFacility(), profile=Profile())
+    app.runner_factory = lambda eid, user_endpoint_config=None, **_kw: _FakeRunner(eid, _Res(0, MYBALANCE, ""))
+    monkeypatch.setattr(binding, "make_catalog", lambda: FakeCatalog([fake_entry(id="anvil", facility_key="purdue")]))
+    monkeypatch.setattr(binding, "_facility_from_entry", lambda entry, *, account: f)
+
+    async def go():
+        first = await server._connect_facility(app, "anvil")
+        f.reused = True   # the next connect finds the endpoint this session started online
+        return first, await server._connect_facility(app, "anvil")
+
+    INTRA_SESSION_RECONNECT = _scenario("endpoint_reuse").INTRA_SESSION_RECONNECT
+    first, again = asyncio.run(go())
+    assert not (first.notice or "").startswith(INTRA_SESSION_RECONNECT), first.notice
+    assert again.reused is False and (again.notice or "").startswith(INTRA_SESSION_RECONNECT), again.notice
 
 
 def test_first_bring_up_connect_is_tracked_on_the_cached_path_too():

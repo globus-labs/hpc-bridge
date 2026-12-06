@@ -85,11 +85,12 @@ def _commit_proven_facility(app: AppCtx, facility: str) -> None:
     pending = app.pending_facility_cache.pop(facility, None)
     if pending is None:
         return
-    if app.state.reused and facility not in app.bootstrapped_facilities and not _reuse_runs(app, pending):
+    if app.state.reused and not _ours(app) and not _reuse_runs(app, pending):
         # The canary ran on an endpoint that was ALREADY online under an earlier config — it proves nothing
         # about these details (review 2: a bogus interface got committed this way). Leave the old proven
         # entry as it is. An endpoint THIS session bootstrapped and then re-found online is ours: the
-        # canary did run on these details (live 2026-09-04: a fresh BYO bring-up was never cached).
+        # canary did run on these details (live 2026-09-04: a fresh BYO bring-up was never cached). Ours by its
+        # endpoint id, never by the facility id: a later connect of the same facility may reach another endpoint.
         return
     try:
         binding._facility_store().put(*pending)
@@ -247,11 +248,18 @@ def _failed_details_lead(facility: str, failed: FailedDetails) -> str:
             "kept: this connect did not run it. ")
 
 
-def _reuse_note(app: AppCtx, facility: str, reused: bool, fac) -> str:
+def _ours(app: AppCtx) -> bool:
+    """Is the bound endpoint one THIS session bootstrapped over SSH? By its endpoint id (`bootstrapped_endpoints`):
+    a later connect of the same facility id may reach another endpoint, online from an earlier session."""
+    return app.state.endpoint_id is not None and app.state.endpoint_id in app.bootstrapped_endpoints
+
+
+def _reuse_note(app: AppCtx, reused: bool, fac) -> str:
     """How a connect's answer names the endpoint it reached. An endpoint this session stood up, found online again,
     answers `reused: false` (#78), so its note says outright that it is the same endpoint: two gpt-oss agents read the
-    false field as "a new endpoint was set up" (sweep 2026-12-06, P3; the user's decision, option b)."""
-    if reused and facility in app.bootstrapped_facilities:
+    false field as "a new endpoint was set up" (sweep 2026-12-06, P3; the user's decision, option b). Only the
+    endpoint this session started is called the same one (`_ours`)."""
+    if reused and _ours(app):
         return ("reconnected to the endpoint this session started (zero-SSH): the SAME endpoint, not a new one "
                 "(`reused` is true only for one from before this session). ")
     if reused:
@@ -744,8 +752,8 @@ async def _bring_up_login(
         app.state = EndpointState(endpoint_id=online, reused=True)  # _provision then skips the bootstrap
     try:
         block = await warmth._provision(app, "login", force_canary=True)
-        if not app.state.reused:  # a FRESH bootstrap: later calls re-find it online and read as reused
-            app.bootstrapped_facilities.add(facility)
+        if not app.state.reused and app.state.endpoint_id:  # a FRESH bootstrap: later calls re-find it online
+            app.bootstrapped_endpoints.add(app.state.endpoint_id)  # and read as reused (`_ours`)
         if (facility in app.pending_facility_cache and app.session_facilities.get(facility) is entry
                 and not app.state.reused):  # a reused endpoint ran none of this config: nothing of it started
             app.details_started.add(facility)  # past `start` on it: a later poll's failure never drops it
@@ -787,12 +795,12 @@ async def _finish(
     login, presets and directive notes, which open the reuse note. Called off the lock."""
     wi_note = getattr(fac, "worker_init_note", "")  # an edited env_setup that a reused endpoint does not run
     sel_note = getattr(fac, "select_note", "")  # select_options a reused endpoint's older template does not render
-    reuse_note = (lead + _reuse_note(app, facility, app.state.reused, fac)
+    reuse_note = (lead + _reuse_note(app, app.state.reused, fac)
                   + (wi_note if isinstance(wi_note, str) else "") + (sel_note if isinstance(sel_note, str) else "")
                   + _venv_note(fac) + _start_note(fac))
     # `reused` in the RESULT means "reattached to an endpoint from before this session" — our own
-    # just-started endpoint re-found online is not a reuse the agent should report as one
-    reused = app.state.reused and facility not in app.bootstrapped_facilities
+    # just-started endpoint re-found online is not a reuse the agent should report as one (by its endpoint id)
+    reused = app.state.reused and not _ours(app)
     if old.spend != 0 or old.left is not None:  # say what it cost, and name a block left billing, rather than lose them
         reuse_note = old.prior_note(same=False) + reuse_note
     checks_note = _left_checks_note(app, old.endpoint_id, old.queued, old.ssh_left)
