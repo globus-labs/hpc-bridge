@@ -61,6 +61,67 @@ installed plugin only when that version changes); git tags mark releases.
       until its own answer names one.
     - A batch row of an ended block (or pulled by REST) no longer refreshes the block's warm trust, so the next call
       may send a check.
+- **Words that misled an agent, as the user decided on 2026-12-06** (vault `Concepts/Cost control.md`,
+  `Modules/pool.md`, `jobs.md`, `swarm.md`, `connect.md`, `models.md`; proofs `tests/test_words_20261206.py`).
+  - **A same-session reconnect says it is the same endpoint.** By #78's design, a connect that reattaches to the
+    endpoint this session started answers `reused: false`. Asked "was the existing endpoint REUSED or a new one set
+    up?", two gpt-oss agents read that as "a new endpoint was set up" (sweep 20261206-0036, P3). The bool is
+    unchanged. The note now reads "reconnected to the endpoint this session started (zero-SSH): the SAME endpoint, not
+    a new one (`reused` is true only for one from before this session)", and the field's description says what false
+    covers: a fresh set-up, or a reconnect to this session's own endpoint. The endpoint_reuse graders key on the
+    note's opening words, which stay; harness tests pin them against the real note and against the whole answer the
+    server composes. "The same endpoint" is keyed on the endpoint id this session bootstrapped
+    (`AppCtx.bootstrapped_endpoints`), not on the facility id: a later connect of the same facility that reached
+    another endpoint, online from an earlier session, had answered `reused: false` and "the SAME endpoint", and its
+    canary had cached the session's config as proven. It now answers `reused: true` ("reused the already-online
+    endpoint") and caches nothing. A config is proven only on the endpoint started for that same facility id
+    (`bootstrapped_endpoints` maps the endpoint id to it): two facility ids on one host share one endpoint, and the
+    second id's untried config, reaching the endpoint started for the first, is not cached as proven.
+  - **A refusal names only the ways out its own call has.** `open_campaign` cannot raise an envelope's cap: its yes
+    with `envelope={cap: …}` was exhausted again, the cap unchanged (modelling review M4, spike E1). Yet its
+    `envelope_exhausted` said "raise the envelope's cap". It now says `open_campaign` cannot raise it, and names a
+    smaller pool (fewer `max_blocks`, only when it asks for more than one) or waiting for the envelope's other work to
+    end. Other refusals named a way out their call does not have:
+    - a compute block confirmed inside an envelope, over its cap, names only the smaller blocks that would be admitted
+      — fewer nodes (more than one asked), fewer cores (a slice), a slice on a per-core partition the envelope allows
+      — each priced at its smallest as admission prices it, named only when that fits what is left and the facility
+      takes that size; and waiting for the envelope's jobs. It had said "a smaller block" for a one-node block on a
+      whole-node queue, and then "fewer nodes" where one node did not fit, or a slice on PBS, which bills a whole
+      node-hour;
+    - a block outside the envelope's limits (a partition, an account, nodes per block) is now `envelope_limit`, not
+      exhaustion, and names what the envelope allows ("a partition the envelope allows (main)", "a block of at most 1
+      node"), never waiting or a cap. Over `max_jobs` (a total over the envelope's life) it says waiting does not help
+      and how the user closes the envelope; past the envelope's deadline, that the same call again starts the block
+      outside any envelope, the user's to decide;
+    - `submit_job(adopt=…)`, which never reads a cap: over the cap, it names cancelling the job, leaving it outside
+      the envelope, or adopting it again once the envelope's jobs have ended; outside a limit (`envelope_limit`),
+      only cancelling it or leaving it outside. It had said the job "runs on, uncounted by the envelope's
+      admission": the meter counts it, to the envelope's deadline, as a job hpc-bridge did not start, and the answer
+      now says so;
+    - inside an open envelope, `max_jobs` and `max_concurrent_blocks` are fixed, so a job over `max_jobs` names fewer
+      tasks, and a campaign over `max_concurrent_blocks` names a `max_blocks` that fits or waiting for the envelope's
+      other campaigns. A "larger" limit is named only at the proposal, whose yes approves it. A limit the call narrowed
+      itself is named as the call's ("this call's own max_concurrent_blocks 1 …: call again without it, or with one of
+      at least 3"), not as the envelope's fixed one.
+
+    A Jobs-mode job keeps "raise the cap (submit_job(…, envelope={cap: …}, confirm_spend=True))": that call does raise
+    it. A swarm's cap below one job's worst case now names the smallest cap to ask for, not "raise the cap". It is
+    checked against what the swarm's envelope reserves (the worst case rounded up), so a cap just under that figure is
+    refused here, not accepted and then never able to start the job.
+  - **The limit, documented.** A campaign's budget is agreed when it opens, and `open_campaign` cannot raise its
+    envelope's cap. A cap raise for campaigns may be added later if users want one. The skill says so beside a
+    campaign's `envelope_exhausted`.
+- **A swarm's envelope is never offered to a later session as an orphan** (review of 2026-12-06; vault
+  `Modules/jobs.md`, `ledger.md`, `swarm_sched.md`; proofs `tests/test_swarm_envelope_orphan.py`). A swarm's envelope
+  is approved by its swarm id and owned by the server that runs the swarm. After that server restarted, its owner was
+  gone, so `submit_job` and `open_campaign` offered it to the next session as an orphan (`envelope_new_session`). The
+  user's yes rebound it to that session, at the cap the yes named, and the swarm's close then left it open. A server
+  that took the swarm over moved only the swarm's owner, not its envelope's. Now `find_envelope` never offers an
+  envelope approved by a swarm the ledger records, nor one holding a swarm's job (a ledger where a server from before
+  this fix already rebound the swarm's envelope to its session), and `Ledger.take_swarm` moves the swarm's envelopes
+  with it. Spend
+  was never understated: the swarm's job stayed reserved in its envelope at its whole worst case, and the meter
+  counted it.
 - **The free sweep of 2026-12-06** (sweep-20261206-0036, gpt-oss-120b on pi / codex / hermes; vault `Modules/jobs.md`,
   `server.md`, `context.md`, `pool.md`, `connect.md`, `discovery.md`; proofs `tests/test_sweep_20261206.py`).
   - **Spend is never understated by the session's own provisioning block.** While a billed block provisions, its

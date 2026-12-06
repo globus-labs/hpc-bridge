@@ -1168,15 +1168,32 @@ def _narrowed(theirs: Any, call: Any) -> int | None:
 
 
 def _limit_refusal(led: Any, e: dict[str, Any] | None, req: EnvelopeRequest, spec: PoolSpec) -> str | None:
+    """The pool against the envelope's other dimensions. With no envelope yet (`e` None) the call's own limits are the
+    ones its yes approves, so a larger max_concurrent_blocks is a real way out; inside an open envelope its limits are
+    fixed (`_narrowed`), so the ways out are a smaller pool, or waiting for its other campaigns to end — unless the
+    limit that binds is the one the call narrowed itself, whose ways out are the call's own (review round 2)."""
     mcb = _narrowed((e or {}).get("max_concurrent_blocks"), req.max_concurrent_blocks) if e else \
         req.max_concurrent_blocks
     if mcb:
         held = sum(int(c["max_blocks"]) for c in led.campaigns(envelope_id=e["id"], states=("open", "paused",
                                                                                           "aborting"))) if e else 0
-        if held + spec.max_blocks > int(mcb):
-            return (f"the envelope's max_concurrent_blocks is {int(mcb)}: its campaigns hold {held} block(s) at most "
-                    f"already, and this pool asks for {spec.max_blocks} more — ask the user for a larger "
-                    "max_concurrent_blocks, or a smaller max_blocks")
+        theirs = int((e or {}).get("max_concurrent_blocks") or 0)
+        need = held + spec.max_blocks
+        if e is not None and need > int(mcb) and req.max_concurrent_blocks and (not theirs or need <= theirs):
+            return (f"this call's own max_concurrent_blocks {int(req.max_concurrent_blocks)} admits no more: the "
+                    f"envelope's campaigns may hold up to {held} block(s) already, and this pool asks for "
+                    f"{spec.max_blocks} more ("
+                    + (f"the envelope's own limit is {theirs}" if theirs else "the envelope sets none")
+                    + f") — call again without it, or with one of at least {need}")
+        if need > int(mcb):
+            out = (f"the envelope's max_concurrent_blocks is {int(mcb)}: its campaigns may hold up to {held} block(s) "
+                   f"already, and this pool asks for {spec.max_blocks} more — ")
+            if e is None:
+                return out + "ask the user for a larger max_concurrent_blocks, or a smaller max_blocks"
+            out += "an open envelope's limit is fixed (a yes cannot change it): "
+            if int(mcb) - held >= 1:
+                return out + f"ask the user for a smaller pool, a max_blocks of at most {int(mcb) - held}"
+            return out + "ask the user to wait until the envelope's other campaigns end, or to end one of them"
     mnb = _narrowed((e or {}).get("max_nodes_per_block"), req.max_nodes_per_block) if e else req.max_nodes_per_block
     if mnb and spec.nodes > int(mnb):
         return f"{spec.nodes} nodes is over the envelope's max_nodes_per_block {int(mnb)}"
@@ -1393,14 +1410,16 @@ async def _open_in(app: AppCtx, e: dict[str, Any], plan: _Plan, *, limit_blocks:
                         deadline=float(e["deadline"]), blocks=plan.spec.max_blocks, limit_blocks=limit_blocks)
     except EnvelopeExhausted as exc:
         info = jobs.envelope_info(app, led.envelope(e["id"]) or e)
+        smaller = "for a smaller pool (fewer max_blocks) or " if plan.spec.max_blocks > 1 else ""   # none below 1
         return CampaignResult(phase="needs_confirmation", reason="envelope_exhausted", terms=plan.terms, envelope=info,
                               notice=(f"This campaign does not fit envelope {e['id']}, which binds everything "
                                       f"hpc-bridge starts: its worst case is {jobs.fig_up(plan.terms.worst_case)} "
                                       f"{plan.unit} "
                                       f"({plan.terms.basis}) and {jobs.fig_down(info.remaining)} of "
                                       f"{fig(info.cap)} is left "
-                                      f"({exc}). Ask the user to raise the envelope's cap or for a smaller pool — do "
-                                      "not split the work to fit. Nothing was opened."))
+                                      f"({exc}). open_campaign cannot raise this envelope's cap. Ask the user "
+                                      f"{smaller}to wait for the envelope's other work to end (or to end some of "
+                                      "it) — do not split the work to fit. Nothing was opened."))
     except EnvelopeError as exc:
         return CampaignResult(phase="needs_confirmation", reason="envelope_limit", terms=plan.terms,
                               envelope=jobs.envelope_info(app, led.envelope(e["id"]) or e),
