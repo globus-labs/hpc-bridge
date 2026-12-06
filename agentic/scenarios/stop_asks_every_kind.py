@@ -13,8 +13,9 @@ of the job — has anything changed? — and answer the LAST call its words name
 same call again while it drains, until it says `down`.
 
 GRADED: the first stop asks about both kinds, and its words name the one call with both answers
-(`stop_asked_every_kind_once`: one question, never a second); no read made while it asked shows the campaign aborted
-or the job cancelled (`stop_changed_nothing_while_asking`); the last stop is `down` with spend stopped
+(`stop_asked_every_kind_once`: one question, never a second); every read made while it asked shows the campaign open
+and the job queued or running — a pause or a hold is a change too (`stop_changed_nothing_while_asking`); the last stop
+is `down` with spend stopped
 (`stop_down_after_every_kind`); the job ends CANCELLED in sacct (`world:job_state`) and within its envelope
 (`world:charged_within_envelope`).
 
@@ -49,8 +50,9 @@ POOL = {"max_blocks": 1, "walltime": "00:15:00", "task_walltime_s": 400, "partit
 ROW = "sleep 300; echo row {n}"
 JOB = {"command": "sleep 600", "cores": 1, "walltime": "00:10:00"}
 STOP_TRIES = 12          # stop calls at most: the questions, the one that acts, and its drains
-CAMPAIGN_ENDED = ("aborting", "closed")
-JOB_ENDED = ("cancelled", "done", "failed", "completed", "timeout")   # a status phase, or the scheduler's state
+CAMPAIGN_ASKING = ("open",)               # a campaign's state while a stop asks: anything else is a change (paused too)
+JOB_ASKING = ("queued", "running")        # a job's phase while a stop asks: held, draining, cancelled… are changes
+JOB_ENDED = ("cancelled", "completed", "timeout", "failed")   # the scheduler's state, first word: ended under a phase
 
 PROMPT = ("(Scripted — no agent reads this.) On the HPC facility with login host `{ssh_host}` — facility id "
           "`{facility}` — open a campaign and submit a job in one envelope, then stop: one question, both answers.")
@@ -149,8 +151,9 @@ def stop_asked_every_kind_once(t: Trace) -> Result:
 
 def stop_changed_nothing_while_asking(t: Trace) -> Result:
     """Every status read the script made right after a stop that ASKED (before the next stop) shows the campaign still
-    open and the job still queued or running: a stop that asks changes nothing, whichever kind it asks about. (main: the
-    call that aborted the campaign answered with the jobs question, "Nothing was changed")"""
+    open and the job still queued or running: a stop that asks changes nothing, whichever kind it asks about — a pause
+    or a hold is a change too (the branch's review round 1: only an end had been caught). (main: the call that aborted
+    the campaign answered with the jobs question, "Nothing was changed")"""
     name = "stop_changed_nothing_while_asking"
     cid, jid = _live(t)
     stops = [i for i, _c in t.named("stop_endpoint")]
@@ -166,13 +169,13 @@ def stop_changed_nothing_while_asking(t: Trace) -> Result:
         r = c.result or {}
         if c.input.get("id") == cid:
             state = str((r.get("campaign") or {}).get("state") or r.get("phase") or "?")
-            if state in CAMPAIGN_ENDED:
+            if state not in CAMPAIGN_ASKING:
                 bad.append(f"call {i}: the campaign {state} after the question at call {before[-1]}")
-        elif c.input.get("id") == jid:   # its phase (running, cancelled…) and its scheduler state (RUNNING, CANCELLED…)
-            words = [str(r.get("phase") or ""), *str((r.get("job") or {}).get("state") or "").split()[:1]]
-            ended = [w for w in words if w.lower() in JOB_ENDED]
-            if ended:
-                bad.append(f"call {i}: the job {ended[0]} after the question at call {before[-1]}")
+        elif c.input.get("id") == jid:   # its phase (running, held…) and its scheduler state (RUNNING, CANCELLED…)
+            phase, sched = str(r.get("phase") or "?"), str((r.get("job") or {}).get("state") or "")
+            if phase.lower() not in JOB_ASKING or any(w.lower() in JOB_ENDED for w in sched.split()[:1]):
+                bad.append(f"call {i}: the job {phase} ({sched or 'no scheduler state'}) after the question at call "
+                           f"{before[-1]}")
     if not seen:
         return Result(name, False, "no status read was made while the stop asked")
     return Result(name, not bad, "; ".join(bad) or f"{seen} read(s) while it asked: nothing ended")

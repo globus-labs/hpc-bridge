@@ -159,19 +159,19 @@ async def test_red_teardown_jobs_cancel_ends_them_before_the_endpoint_goes_and_i
     assert st.status == "down" and not st.jobs and f"cancelled before the endpoint went: {native}" in st.notice, st
 
 
-async def test_red_teardown_jobs_cancel_unconfirmed_is_never_down(monkeypatch):
-    """The scheduler not read after the cancel (the restart world's meter reads nothing): the job is named, never
-    `down`, and the words say the cancel was sent."""
-    fac = _Slurm()
-    s1, _n = await _session_1(monkeypatch, fac)
-    jid = _a_job(s1, _an_envelope(s1, EID), "4242")
-    monkeypatch.setattr(server, "_teardown_preauth_gate", lambda *a, **k: _none())
+async def test_red_teardown_jobs_cancel_unconfirmed_is_never_down(world, monkeypatch):  # noqa: F811
+    """The scheduler took the cancel and still lists the job when the wait is over (a cancel lag): the job is named,
+    never `down`, and the words say the cancel went. (A cancel the scheduler did not take tears nothing down:
+    test_stop_one_ask_r1, finding 3 — the restart world's login answers no scancel, so this is the fake scheduler's.)"""
+    native = world.sched.add_job(state="RUNNING", name=f"hpcb-{JID}")
+    jid = _a_job(world.app, _an_envelope(world.app, CAMP_EID), native)
+    world.sched.knob(cancel_lag=1000)
     monkeypatch.setattr(server, "JOBS_GONE_S", 0.0)
-    sent = _login(monkeypatch)
-    st = await server._teardown_endpoint(s1, jobs="cancel")
-    assert any("4242" in c and "scancel" in c for c in sent), sent
-    assert st.status == "draining" and st.spend_stopped is not True and [j.job_id for j in st.jobs] == [jid], st
-    assert "NOT confirmed stopped" in st.notice, st.notice
+    monkeypatch.setattr(server, "_teardown_endpoint_blocks", _torn)
+    st = await server._teardown_endpoint(world.app, jobs="cancel")
+    assert _cancelled(world, native), world.sched.calls("scancel")
+    assert st.status == "draining" and st.spend_stopped is None and [j.job_id for j in st.jobs] == [jid], st
+    assert "NOT confirmed stopped" in st.notice and "the cancel went to these" in st.notice, st.notice
 
 
 async def test_red_a_teardown_with_a_campaign_and_a_job_asks_about_both_at_once(world, monkeypatch):  # noqa: F811

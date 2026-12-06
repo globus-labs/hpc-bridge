@@ -2562,7 +2562,18 @@ def after_stop_facility(app: AppCtx, st: EndpointStatus, camps: list[dict[str, A
 
 def after_stop(st: EndpointStatus, camps: list[dict[str, Any]], choice: str,
                results: list[CancelResult] | None = None) -> EndpointStatus:
+    """The stop's answer with this endpoint's campaigns in it: `keep` and `cancel`, the user's answer; `late`, campaigns
+    that were not in the stop's question (one turned up after it, or its read failed) — kept as `keep` keeps them, and
+    said so: a stop that has acted never answers "Nothing was done" (the branch's review round 1, D7 again)."""
     if st.status not in ("down", "draining"):
+        return st
+    if choice == "late":
+        st.status = "draining"
+        st.spend_stopped = False
+        st.notice = (f"Not ended: campaign(s) {_named(camps)} were not in this stop's question (one turned up after "
+                     "it, or its read failed), so it kept them — each campaign's pool was spared by the release and "
+                     "runs what it has out (nothing more is admitted). stop_endpoint(campaigns=\"cancel\") or "
+                     + ", ".join(f"cancel('{c['id']}', 'abort')" for c in camps) + " ends one. " + (st.notice or ""))
         return st
     if choice == "keep":
         if st.status == "down":

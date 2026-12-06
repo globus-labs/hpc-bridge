@@ -62,7 +62,7 @@ async def test_a_teardown_that_cancels_a_swarm_waits_for_its_job_to_be_gone_befo
     w.sched.knob(cancel_lag=3)                                                 # qdel'd, still listed (E) a while
     at_delete: list[str] = []
 
-    async def delete(app, jobs=None, handoffs=None, campaigns=None):
+    async def delete(app, jobs=None, handoffs=None, campaigns=None, **kw):
         at_delete.append(_ledger().swarm(sid)["state"])
         return EndpointStatus(status="down", block_state="cold", endpoint_id=None)
 

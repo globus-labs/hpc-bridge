@@ -209,8 +209,11 @@ installed plugin only when that version changes); git tags mark releases.
     there.
   - The swarm question names `cancel("swm-…")` for a swarm the caller coordinates: that ends it too.
   - A teardown no longer answers `down` while a submit_job job bills on. It asks first (`jobs=`, under Changed: one
-    question for every kind), and once answered it names each that can still bill (`jobs`, with its scheduler id and how to end it), says `spend_stopped` false, and
-    is `draining` where it was `down`, the stop's own rule. As after a stop, this facility's envelopes admit nothing
+    question for every kind), and once answered it names each that can still bill (`jobs`, with its scheduler id and
+    how to end it), says `spend_stopped` false, and is `draining` where it was `down`, the stop's own rule. Nor while
+    an approved hand submit is still open: once the endpoint is gone nothing adopts the jobs it submits, so the
+    teardown asks first and then answers `draining` (`spend_stopped` unknown), naming it and the user's own
+    `squeue`. As after a stop, this facility's envelopes admit nothing
     more; the answer names which do not, and which (another facility's) still admit. A teardown whose jobs cannot be
     read is never `down` either, and says so. The jobs are read once the teardown has claimed its endpoint, from the
     ledger's view, never the meter. A read before the claim was a window a parallel `connect_facility` could retarget
@@ -227,7 +230,8 @@ installed plugin only when that version changes); git tags mark releases.
 - **A stop asks ONE question, then the call that carries every answer acts** (the stop-path redesign of 2026-12-06:
   the modelling review's M4, as its skeptic corrected it; vault `Modules/server.md`, `earlier.md`, `jobs.md`,
   `pool.md`, `models.md`, `Concepts/Cost control.md`, `Reference/The MCP tools.md`; proofs
-  `tests/test_stop_one_ask.py`, the fake-cluster cell `stop_asks_every_kind`).
+  `tests/test_stop_one_ask.py`, `tests/test_stop_one_ask_r1.py` (the branch's review round 1), the fake-cluster cell
+  `stop_asks_every_kind`).
   - A stop with several kinds of billing work live (Jobs-mode jobs, a handoff, a campaign, a swarm) asked about one
     kind per call and acted between its questions: with a campaign and a job live, `campaigns="cancel"` aborted the
     campaign, and the answer was the jobs question saying "Nothing was changed" (finding D7). Now `stop_endpoint`
@@ -237,18 +241,37 @@ installed plugin only when that version changes); git tags mark releases.
     some of the answers changes nothing and asks again, naming those given. An agent that does what the words say
     ends a stop in two calls, however many kinds are live. A stop with nothing bound asks it of every recorded
     endpoint, as one question with its own swarms. A stop with one kind asks in that kind's own words, unchanged.
-  - **`teardown_endpoint` takes `jobs=`** (the user's option (b)). With a Jobs-mode job of ours that can still bill it
-    asks first, as the stop does, and changes nothing. `jobs="cancel"` cancels them before the endpoint goes (the
-    cancel rides its login channel), then reads the scheduler until it lists none of them (up to 60 s): `down` only
-    then, else `draining`, "NOT confirmed stopped", saying why. `jobs="keep"` is what a teardown did before: it tears
-    down and leaves them running under their envelope, "Kept running, as asked", `spend_stopped` false, naming each
-    and how to end it.
+  - **`teardown_endpoint` takes `jobs=`** (the user's option (b)). With a Jobs-mode job of ours it can cancel — this
+    facility's, over the login channel of an endpoint hpc-bridge stood up — it asks first, as the stop does, and
+    changes nothing. `jobs="cancel"` cancels them before the endpoint goes (the cancel rides its login channel), then
+    reads the scheduler until it lists none of them (up to 60 s): `down` only then, else `draining`, "NOT confirmed
+    stopped", saying why. A cancel that did not go to every one of them — the scheduler refused it, the login call
+    failed, or nothing here reaches their scheduler — tears NOTHING down: `up`, the endpoint kept (it is the channel a
+    cancel rides), "TEARDOWN NOT DONE", each job named with why and the user's own `scancel`/`qdel`, and
+    `teardown_endpoint(jobs="keep")` to tear down anyway. `jobs="keep"` is what a teardown did before: it tears down
+    and leaves them running under their envelope, "Kept running, as asked", `spend_stopped` false, naming each and how
+    to end it. A job nothing here can cancel (another facility's, or any on a facility endpoint) is never asked about
+    nor said cancelled: it is named, left billing, `spend_stopped` false.
+  - Nothing is asked once a stop has acted. A kind that was not in the stop's question — it turned up after it, or
+    its read there failed — is kept as `"keep"` keeps it, named, `draining`, `spend_stopped` false, the answer saying
+    how to end it ("not in this stop's question"). A stop had aborted a campaign and then asked about a job that landed
+    meanwhile, saying "Nothing was changed" (D7 again). A teardown that meets one after it has acted (a swarm ended,
+    our jobs cancelled) tears nothing down — a teardown would end it unasked — and says what it did; one that meets it
+    before it acts asks, as before.
+  - A teardown that acts claims only the endpoint it asked about: a `connect_facility` that re-binds the session while
+    it cancels our jobs makes it tear nothing down. All it does before that claim (the jobs' cancel and the wait for
+    the scheduler, a swarm's end, a campaign's abort) has one deadline, 180 s, so the whole call fits a client's
+    window.
+  - Inside a question about several kinds each kind's own call is written as its answer alone (`jobs="cancel"`), and
+    the kinds come in the tools' argument order: the one call it names is the whole call (an agent that sent the
+    first call named went round forever).
   - A facility endpoint's campaigns, which a stop drains without asking, are paused only once the ask is answered: a
     stop that asked about a job had paused them first.
-  - A Jobs-mode read that fails inside the ask asks nothing: the stop's own read meets it again and answers
-    unconfirmed (`draining`), never `down`. With no ledger there is no jobs question, and none is made.
-  - A stop's answers are all checked first: a `swarms=` that is not `"cancel"` or `"keep"` is refused by name, as the
-    others are.
+  - A read that fails inside the ask asks nothing, and the stop's own reads decide: `down` only when they read nothing
+    of ours billing, what they find kept and named, never ended unasked; a read the stop itself cannot make is never
+    `down`. With no ledger there is no jobs question, and none is made.
+  - A stop's and a teardown's answers are all checked first: one that is not `"cancel"` or `"keep"` is refused by
+    name, `swarms=` included.
 - **The spend follow-ups' small cleanups** (internal; no behaviour change). A connect with details= no longer tests
   `details.ssh_host` before keeping its config for local discovery, nor falls back to the facility id for its endpoint
   name: `FacilityDetails.ssh_host` is required and validated non-empty, so neither branch could be taken. One connect

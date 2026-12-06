@@ -358,7 +358,10 @@ def test_reachs_note_says_a_handoff_ends_through_the_stop_never_by_its_id(world)
 # ---- D. the guard: every list of the kinds covers all four -----------------------------------------------------------
 
 def _answers(fn) -> set[str]:
-    return set(inspect.signature(fn).parameters) - {"app", "ctx", "agent", "t0"}
+    """The answers a call takes: its parameters but the context, the caller, and what is keyword-only (a stop's `t0`, a
+    teardown's `act`: its own bookkeeping, never an answer)."""
+    return {n for n, p in inspect.signature(fn).parameters.items()
+            if p.kind is not inspect.Parameter.KEYWORD_ONLY} - {"app", "ctx", "agent"}
 
 
 def _asks(st: EndpointStatus, given=()) -> list[str]:
@@ -405,6 +408,10 @@ def test_d_the_stop_the_teardown_and_their_tools_take_one_answer_per_kind():
     order = [p for p in inspect.signature(server.stop_endpoint).parameters if p != "ctx"]
     assert list(server._TAKES["stop"]) == list(server._TAKES["teardown"]) == order, order
     assert [p for p in inspect.signature(server.teardown_endpoint).parameters if p != "ctx"] == order
+    # the words each kind is named by in a merged question, and the answers either call refuses by name otherwise
+    # (`_bad_answer`): every kind, and every value `_TAKES` names (the branch's review round 1)
+    assert set(server._KIND_WORDS) == set(KINDS), server._KIND_WORDS
+    assert {v for t in server._TAKES.values() for vs in t.values() for v in vs} == set(server._ANSWERS)
 
 
 @pytest.mark.skipif(_BASH is None, reason="needs bash")

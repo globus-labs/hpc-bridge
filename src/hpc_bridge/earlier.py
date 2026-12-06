@@ -760,7 +760,6 @@ class _Target:
     scratch: AppCtx | None = None
     part: EndpointStatus | None = None
     failed: bool = False   # its stop raised: `part` says so
-    ask_error: str | None = None   # its ask failed: its stop still runs, answered unconfirmed (as a bound stop's)
     done: bool = False     # a read closed every record there: nothing to stop
 
 
@@ -802,8 +801,9 @@ async def stop_cold(app: AppCtx, stop: Stopper, ask: Asker | None = None,
     blocker: the block release alone had cancelled a handoff consumer's pool unasked). What any of them would ASK
     (`ask`: server._stop_question, read only, with the same answers: every kind of each in one question) is asked
     first, for all of them, as ONE question (`questions`), and then nothing is changed anywhere; an ask that fails still
-    lets that endpoint's stop run, answered unconfirmed, as a bound stop does (review round 2). A block of another
-    server that still runs, or of another machine, is named and
+    lets that endpoint's stop run (review round 2), and that stop's own reads decide, as a bound stop's do: `down` only
+    when they read nothing of ours billing, what they find kept and named, never ended unasked (the branch's review
+    round 1). A block of another server that still runs, or of another machine, is named and
     left alone — another machine's is first read against the scheduler (`login_of`: the scratch's login runner), and
     closed when gone. The session's lock is held throughout: a connect and a confirmation meanwhile cannot have their
     new block released under them. None: nothing on record, or an endpoint got bound meanwhile (the caller's bound
@@ -901,16 +901,18 @@ async def _target(app: AppCtx, eid: str, recs: list[dict], whose: dict,
 async def _guarded(t: _Target, call: Callable[[AppCtx], Awaitable[EndpointStatus | None]], *,
                    read: bool = False) -> EndpointStatus | None:
     """One endpoint's ask or stop: what its stop raised is that endpoint's `draining`, with the reason — never a tool
-    error that leaves the others unsaid (review round 1). An ask that failed (a read of what can still bill that timed
-    out) asks nothing: that endpoint's stop runs all the same and is answered unconfirmed, as a bound stop's read
-    timing out is (review round 2: it had been left unreleased while the others were released)."""
+    error that leaves the others unsaid (review round 1). An ask that failed asks nothing: that endpoint's stop runs all
+    the same (review round 2: it had been left unreleased while the others were released), and its own reads decide —
+    what they find is kept and named, what they cannot read is never `down` (`jobs.unconfirmed`,
+    `jobs.ledger_unreadable`; a stop that raises is this endpoint's `draining`)."""
     assert t.scratch is not None
     try:
         return await call(t.scratch)
     except Exception as exc:  # noqa: BLE001
         why = f"{type(exc).__name__}: {str(exc)[:160]}" if str(exc) else type(exc).__name__
         if read:
-            t.ask_error = why
+            print(f"hpc-bridge: the stop's ask could not read endpoint {t.eid} ({why}); its stop's own reads decide",
+                  file=sys.stderr)
             return None
         blocks = [_block(r, verified=False) for r in t.recs]
         t.part = _unreachable(blocks, t.recs[-1].get("facility"), t.eid, _host(t.recs),
@@ -946,10 +948,6 @@ def _cold_part(t: _Target, st: EndpointStatus | None) -> EndpointStatus | None:
     released = problem is None and not left
     reached = (st.status == "down" and st.spend_stopped is True) or st.status in ("up", "needs_confirmation") \
         or released
-    if t.ask_error is not None and out.status == "down":   # what of ours can still bill there was not read first
-        out.status, out.spend_stopped = "draining", None
-        out.notice = (f"{out.notice or ''} The stop could not first read what of ours can still bill there "
-                      f"({t.ask_error}): spend is NOT confirmed stopped — call stop_endpoint again.").strip()
     ok = out.status == "down" and out.spend_stopped is True
     out.notice = _earlier_cold_lead(blocks, t.recs[-1].get("facility"), t.eid, reached=reached
                                             ) + (out.notice or "")
