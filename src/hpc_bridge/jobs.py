@@ -1279,12 +1279,25 @@ def another_agents_envelope(e: dict[str, Any], what: str) -> str:
 
 
 def find_envelope(app: AppCtx, account: str | None) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
-    """(this session's admitting envelope for the account, another session's that is ownerless — offered again)."""
+    """(this session's admitting envelope for the account, another session's that is ownerless — offered again). A
+    swarm's envelope is never offered (`_a_swarms`): it is the swarm's own budget, not a session's."""
     envs = [e for e in _ledger(app).envelopes(facility=facility_key(app), states=ENVELOPE_ADMITTING)
             if _account_ok(e, account) and float(e["deadline"]) > _now()]
     mine = next((e for e in envs if e.get("approved_by") == app.session_token), None)
-    orphan = next((e for e in envs if e.get("approved_by") != app.session_token and not _owner_alive(app, e)), None)
+    orphan = next((e for e in envs if e.get("approved_by") != app.session_token and not _a_swarms(app, e)
+                   and not _owner_alive(app, e)), None)
     return mine, orphan
+
+
+def _a_swarms(app: AppCtx, e: dict[str, Any]) -> bool:
+    """Is envelope `e` a swarm's (approved by a swarm the ledger records: swarm_sched opens it with the swarm id)? Its
+    owner is the server that runs the swarm, and once that server restarts the owner is gone — yet the swarm's
+    lifecycle owns it (taken over with the swarm, closed with it), so no later session may take it as an orphan (review
+    of 2026-12-06: a yes had rebound it, and the swarm's close then left it open). One an older server already rebound
+    to a session carries that session's id, so it is known by what it holds: a swarm's job (`source` swarm)."""
+    led = _ledger(app)
+    return (led.swarm(str(e.get("approved_by") or "")) is not None
+            or any(j.get("source") == "swarm" for j in led.jobs(envelope_id=e["id"])))
 
 
 def _ceiling_room(app: AppCtx, accounts: list[str], unit: str, *, except_id: str | None = None
@@ -1580,14 +1593,18 @@ def wait_words(e: dict[str, Any], why: str, *, call: str, done: str, tail: str =
 
 
 def _limits_refusal(req: EnvelopeRequest | None, e: dict[str, Any] | None, spec: Spec) -> str | None:
-    """The job against the envelope's other dimensions (before anything is opened or reserved)."""
+    """The job against the envelope's other dimensions (before anything is opened or reserved). `req`: the proposal's
+    own limits, which its yes approves — a larger one is a real way out there; inside an open envelope (`e`) they are
+    fixed, so only fewer tasks is."""
     max_jobs = req.max_jobs if req is not None and req.max_jobs is not None else (e or {}).get("max_jobs")
     max_nodes = (req.max_nodes_per_block if req is not None and req.max_nodes_per_block is not None
                  else (e or {}).get("max_nodes_per_block"))
     parts = (req.partitions if req is not None and req.partitions else json.loads((e or {}).get("partitions") or "[]"))
     if max_jobs and spec.tasks > int(max_jobs):
-        return (f"the job has {spec.tasks} task(s), over the envelope's max_jobs {int(max_jobs)} (array tasks count): "
-                "ask the user for a larger max_jobs, or submit fewer tasks")
+        out = (f"the job has {spec.tasks} task(s), over the envelope's max_jobs {int(max_jobs)} (array tasks count): ")
+        if req is not None:
+            return out + "ask the user for a larger max_jobs, or submit fewer tasks"
+        return out + "submit fewer tasks (an open envelope's max_jobs is fixed: a yes cannot change it)"
     if max_nodes and spec.nodes > int(max_nodes):
         return f"{spec.nodes} nodes is over the envelope's max_nodes_per_block {int(max_nodes)}"
     if parts and spec.partition and spec.partition not in parts:
@@ -2858,6 +2875,26 @@ def _no_limit(app: AppCtx, native: str) -> JobStatus:
         "start, and hpc-bridge never cancels it."))
 
 
+def _adopt_refused(app: AppCtx, e: dict[str, Any], native: str, exc: EnvelopeError) -> JobStatus:
+    """submit_job(adopt=…) of a job the envelope does not admit: nothing adopted, the job never cancelled. It runs on,
+    and the meter counts it anyway, as a job hpc-bridge did not start. An adoption reads no cap and changes no limit,
+    so the ways out are the user's: cancel it, or leave it outside the envelope — and, for a cap it does not fit
+    (`EnvelopeExhausted`), adopt it again once the envelope's jobs have ended. A limit (partition, account, nodes,
+    max_jobs) or a closed envelope does not change by waiting, so it names no adoption later."""
+    end = f"qdel {native}" if scheduler_of(app) == "pbs" else f"scancel {native}"
+    counted = ("Nothing was adopted. It runs on: the meter still counts it, to the envelope's deadline, as a job "
+               "hpc-bridge did not start, and hpc-bridge never cancels it.")
+    if isinstance(exc, EnvelopeExhausted):
+        return JobStatus(phase="needs_confirmation", reason="envelope_exhausted", envelope=envelope_info(app, e),
+                         notice=f"Job {native} does not fit envelope {e['id']}: {exc}. {counted} An adoption cannot "
+                                f"raise the envelope's cap: ask the user whether to cancel it (`{end}`), to leave it "
+                                "outside the envelope, or to adopt it again once the envelope's jobs have ended.")
+    return JobStatus(phase="needs_confirmation", reason="envelope_limit", envelope=envelope_info(app, e),
+                     notice=f"Envelope {e['id']} does not admit job {native}: {exc}. {counted} An adoption cannot "
+                            f"change the envelope's limits: ask the user whether to cancel it (`{end}`) or to leave "
+                            "it outside the envelope.")
+
+
 async def _adopt_existing(app: AppCtx, native: str, *, req: EnvelopeRequest, confirm_spend: bool) -> JobStatus:
     """submit_job(adopt=<id>): a job already submitted by hand (before the envelope, or out of the gate's sight) is
     brought under this session's envelope — ledgered, reserved at its full request (never below the queue's minimum
@@ -2892,10 +2929,8 @@ async def _adopt_existing(app: AppCtx, native: str, *, req: EnvelopeRequest, con
     job_id = _new_id("job")
     try:
         worst = _adopt_row(app, e, job_id, native, r, session=app.session_token)
-    except EnvelopeError as exc:
-        return JobStatus(phase="needs_confirmation", reason="envelope_exhausted", envelope=envelope_info(app, e),
-                         notice=f"Job {native} does not fit envelope {e['id']}: {exc}. It runs on, uncounted by the "
-                                "envelope's admission; ask the user (raise the cap, or cancel it).")
+    except EnvelopeError as exc:   # adopt= never reads envelope.cap: no cap raise is named (decision 2026-12-06)
+        return _adopt_refused(app, e, native, exc)
     row = _ledger(app).job(job_id) or {}
     return JobStatus(phase="queued", job=job_info(row), envelope=envelope_info(app, e),
                      notice=(f"job {native} adopted as {job_id} into envelope {e['id']} "
@@ -2914,7 +2949,6 @@ async def block_admission(app: AppCtx, shape: str, *, partition: str | None, acc
     needs_confirmation naming the envelope. A confirmed block resized by a later confirmation is admitted again. None:
     no envelope here (the 0.1.18 floor alone), or it fits."""
     from . import warmth
-    from .terms import block_size
 
     if shape != "compute" or not _has_login_shape(app):
         return None
@@ -2946,16 +2980,12 @@ async def block_admission(app: AppCtx, shape: str, *, partition: str | None, acc
         wall = float(_parse_hhmmss(uec.get("walltime"))) if uec.get("walltime") else 0.0
     except (TypeError, ValueError):
         wall = 0.0
-    size, sh = block_size(app, uec)
-    got = resources.rate_of(size, sh, scheduler_of(app))
-    min_h = sh.min_charge_h if sh is not None else None
-    if got is None or not wall:
+    if (p := _priced(app, uec, wall)) is None:
         return EndpointStatus(status="needs_confirmation", block_state="cold", endpoint_id=app.state.endpoint_id,
                               notice=(f"Envelope {e['id']} is open, and this block's cost cannot be bounded (its "
                                       "partition's node size or the walltime is not known), so it cannot be admitted "
                                       "against the envelope: name cores=/nodes= and a walltime. Nothing was started."))
-    rate, unit, _per = got
-    worst = rate * max(wall / 3600, min_h or 0.0)
+    size, rate, unit, min_h, worst = p.size, p.rate, p.unit, p.min_h, p.worst
     await tick(app, envelope_ids=[e["id"]])
     e = _ledger(app).envelope(e["id"]) or e
     if (why := unit_refusal(e, unit, call=None)) is not None:   # a yes cannot fix it: refused, never asked
@@ -2968,16 +2998,112 @@ async def block_admission(app: AppCtx, shape: str, *, partition: str | None, acc
                                  nodes=size.nodes, account=uec.get("account"), partition=uec.get("partition"),
                                  source="pool_block", walltime_s=wall, rate=rate, min_charge_h=min_h,
                                  deadline=float(e["deadline"]))
-    except EnvelopeError as exc:
+    except EnvelopeExhausted as exc:
         info = envelope_info(app, _ledger(app).envelope(e["id"]) or e)
+        ways = "".join(f"{w}, " for w in _cheaper_blocks(app, e, uec, p, wall, left=exc.cap - exc.held))
         return EndpointStatus(status="needs_confirmation", block_state="cold", endpoint_id=app.state.endpoint_id,
                               notice=(f"This block does not fit envelope {e['id']}, which binds everything hpc-bridge "
                                       f"starts: it needs up to {fig_up(worst)} {unit} and "
-                                      f"{fig_down(info.remaining)} of {fig(info.cap)} is left ({exc}). Ask the user "
-                                      "to raise the envelope's cap or to wait for its jobs to end. Nothing was "
+                                      f"{fig_down(info.remaining)} of {fig(info.cap)} is left ({exc}). A block's "
+                                      f"confirmation cannot raise the envelope's cap: ask the user {ways}"
+                                      f"{'or ' if ways else ''}to wait for the envelope's jobs to end. Nothing was "
                                       "started."))
+    except EnvelopeLimit as exc:
+        allowed = " and ".join(_allowed_blocks(e, uec, size))
+        how = (f": ask the user for {allowed}. Nothing was started." if allowed else   # max_jobs: none for a block
+               f", and waiting does not help. Nothing was started.{close_words(e)}")
+        return EndpointStatus(status="needs_confirmation", reason="envelope_limit", block_state="cold",
+                              endpoint_id=app.state.endpoint_id,
+                              notice=(f"Envelope {e['id']}, which binds everything hpc-bridge starts, does not admit "
+                                      f"this block: {exc}. A block's confirmation cannot change the envelope's "
+                                      f"limits{how}"))
+    except EnvelopeError as exc:   # closed meanwhile, or past its deadline
+        now_e = _ledger(app).envelope(e["id"]) or e
+        how = (close_words(now_e) if now_e.get("state") in ENVELOPE_ADMITTING else   # past its deadline, not yet read
+               " It admits nothing more, so this block is not admitted against it: the same call again starts it "
+               "outside any envelope, on its own confirmation — ask the user whether to.")
+        return EndpointStatus(status="needs_confirmation", reason="envelope_limit", block_state="cold",
+                              endpoint_id=app.state.endpoint_id,
+                              notice=f"Envelope {e['id']} does not admit this block: {exc}. Nothing was started.{how}")
     app.block_reserved[shape] = rid   # bound to the block this confirmation stands for (server._ensure_up_once)
     return None
+
+
+@dataclass(frozen=True)
+class _Price:
+    """What a block is reserved at: its size, rate an hour and unit (resources.rate_of), the queue's minimum charge, and
+    its worst case — the rate × max(walltime, that minimum)."""
+
+    size: resources.Size
+    rate: float
+    unit: str
+    min_h: float | None
+    worst: float
+
+
+def _priced(app: AppCtx, uec: dict[str, Any], wall: float) -> _Price | None:
+    """A block of compute config `uec` for `wall` seconds, priced as `block_admission` reserves it — or None when it
+    cannot be bounded (its partition's node size or the walltime is not known)."""
+    from .terms import block_size
+
+    size, sh = block_size(app, uec)
+    got = resources.rate_of(size, sh, scheduler_of(app))
+    if got is None or not wall:
+        return None
+    rate, unit, _per = got
+    min_h = sh.min_charge_h if sh is not None else None
+    return _Price(size, rate, unit, min_h, rate * max(wall / 3600, min_h or 0.0))
+
+
+def _cheaper_blocks(app: AppCtx, e: dict[str, Any], uec: dict[str, Any], p: _Price, wall: float, *,
+                    left: float) -> list[str]:
+    """The smaller blocks to name as ways out for a block over what an envelope has `left`: fewer nodes (more than one
+    asked), fewer cores (a slice of more than one), a slice on a per-core partition the envelope allows (a whole
+    node). Each is priced at its smallest — one node, one core — as admission prices it (`_priced`), and named only
+    when that fits what is left, in the envelope's unit, and the facility takes it as ensure_endpoint_up checks a size
+    (`terms.size_refusal`): a named way out is one that admits (review round 2: "fewer nodes" had been named where one
+    node did not fit, and a slice on PBS, which bills a whole node-hour). None fits: only waiting is named."""
+    from .terms import size_refusal
+
+    size = p.size
+    tries: list[tuple[str, dict[str, Any]]] = []   # (its words, what it changes: None clears a key)
+    if size.nodes > 1:
+        tries.append(("for a block of fewer nodes", {resources.NODES: 1}))
+    elif size.whole_node is False and (size.cores or 0) > 1:
+        tries.append(("for a slice of fewer cores", {resources.CORES: 1}))
+    allowed = json.loads(e.get("partitions") or "[]")
+    here = uec.get("partition")
+    for part in getattr(app.facility, "partitions", None) or []:
+        if part.kind == "per_core" and (not allowed or part.name in allowed) and (
+                size.whole_node is not False or part.name != here):
+            tries.append((f"for a slice on per-core partition {part.name!r}",   # with its own default memory
+                          {"partition": part.name, resources.NODES: 1, resources.CORES: 1, resources.WHOLE: False,
+                           resources.MEM: None}))
+    out = []
+    for words, change in tries:
+        after = {k: v for k, v in {**uec, **change}.items() if v is not None}
+        q = _priced(app, after, wall)
+        if q is None or q.unit != p.unit or q.worst > left + 1e-9:
+            continue
+        if size_refusal(app, after, {k: v for k, v in change.items() if k != "partition"}, set(change)) is None:
+            out.append(words)
+    return out
+
+
+def _allowed_blocks(e: dict[str, Any], uec: dict[str, Any], size: resources.Size) -> list[str]:
+    """What an envelope's limits admit, for each one this block is outside: its partitions, accounts, nodes per block
+    (a block's own ways out; max_jobs, a total over the envelope's life, has none)."""
+    out: list[str] = []
+    parts = json.loads(e.get("partitions") or "[]")
+    if parts and uec.get("partition") and uec.get("partition") not in parts:
+        out.append(f"a partition the envelope allows ({', '.join(parts)})")
+    accounts = json.loads(e.get("accounts") or "[]")
+    if accounts and (uec.get("account") or "") not in accounts:
+        out.append(f"an account the envelope allows ({', '.join(accounts)})")
+    most = int(e.get("max_nodes_per_block") or 0)
+    if most and size.nodes > most:
+        out.append(f"a block of at most {most} node{'' if most == 1 else 's'}")
+    return out
 
 
 # ---- the stop --------------------------------------------------------------------------------------------------------

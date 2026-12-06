@@ -1149,8 +1149,12 @@ class ConnectFacilityResult(BaseModel):
         "failed",
     ]
     facility: str  # the id/subject that was connected (echoes connect_facility's arg)
-    # True when we attached to an already-online endpoint (find_online_endpoint / status=running)
-    # instead of SSH-bootstrapping a fresh one — a zero-SSH reconnect (#20).
+    # True only when this connect reached an endpoint from BEFORE this session with zero SSH — reattached to it
+    # (find_online_endpoint / status=running found it online, #20) or, for a proposal, probed through it — and always
+    # for a facility MEP attach. False is EITHER a fresh SSH set-up OR a reconnect to the endpoint this session itself
+    # started (#78: the same endpoint, not a new one — the same endpoint id, whatever facility id reached it); the
+    # notice says which. False alone never means "a new endpoint was set up". Another endpoint, online from an earlier
+    # session, is true even when this session started one on the same facility (it is not the one it started).
     reused: bool = False
     allocations: list[AllocationOption] = []
     # phase="needs_preauth": the exact `ssh -fN …` command the USER runs in their OWN terminal to
