@@ -55,7 +55,7 @@ async def SCRIPT(ops) -> str:
     away = await sc.as_agent(ops, COORD, "open_swarm", swarm_id=sid)      # refused: confirmed elsewhere
     await sc.listing(ops, COORD)                                          # nothing of it in the world
     await bc.reconnect(ops)                                               # the swarm's own facility again
-    back = await sc.as_agent(ops, COORD, "open_swarm", swarm_id=sid)
+    back = await sc.collect(ops, COORD, sid)                              # until its job is submitted
     end = await sc.end_swarm(ops, COORD, sid) if back.get("phase") == "open" else {}
     await sc.as_agent(ops, COORD, "status", id=sid)
     s = await bc.stop(ops)

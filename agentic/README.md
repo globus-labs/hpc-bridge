@@ -475,20 +475,29 @@ ssh from its first, Aurora's filesystems rule and `capacity` queue. They are swe
   `hpc-bridge confirm <swarm_id>` (`ops.user_confirm`) then run through `harness/signin_standin.py`, which stands in
   for Globus's signature on the id_token (HS256 under a key run.py makes per run) and nothing else. The confirm's checks,
   the ledger row, the collect's second check of the token, the digest and the deadline are all the product's own code.
+  The key reaches only those two processes' env (`run_scenario(secret_env=…)`). It is never in the run's config,
+  `record.json` or a log, and `provenance._safe_env` redacts it should it ever be in the harness's env.
+- **The collect.** While the counterparts' venv installs, `open_swarm` answers `phase: "open"` with no job and "call
+  again". `swarm_checks.collect` calls again until the job is submitted, for up to `COLLECT_S` (300 s), and else stops
+  the cell with "never got its job".
 - **Agents.** Each call names its agent in the request's own MCP `_meta` (`ops.call(…, _meta=…)`, mcp ≥ 1.10). The
   journal never records it, so the trace takes it back from the harness's record (`cli_runner._with_meta`).
 - **Phase 4's cells.** Each asserts the promise, not the wording:
   - `swarm_bound_facility`: a swarm confirmed on one facility is refused on another (`other_facility`), with nothing
-    submitted, and opens back home.
-  - `swarm_one_meter`: while the job runs, the bill never drops and equals the nodes' hours summed. Once closed, it is
-    the job's own meter reading; the envelope is charged that reading, in the same unit; and it is never less than
-    PBS's own record (`qstat -x -f -F json`: nodes × walltime).
+    submitted, and opens back home, where it gets its job.
+  - `swarm_one_meter`: while the job runs, the bill never drops and equals the nodes' hours summed (within 5 s a node).
+    Once closed, it is the job's own meter reading, and the envelope is charged that reading. The terms, the job and
+    the envelope name one unit. The bill is never less than PBS's own record (`qstat -x -f -F json`: nodes ×
+    walltime) and never more than nodes × (obittime − stime), as `aurora`'s queues have no minimum charge. PBS ran the
+    job in the terms' queue.
   - `swarm_started_after_restart`: the server is SIGKILLed while the nodes are still starting, and the job directory's
     node records are hidden. The new server learns every node from the counterparts' "started" messages on the
-    exchange.
-  - `swarm_stop_scoped`: a worker's cancel and a Jobs-mode cancel of the swarm's job are refused.
-    `stop_endpoint(swarms="cancel")` ends only the swarm's job; the user's own job, submitted from their terminal,
-    stays.
+    exchange. Only `free` and `assigned` nodes count as up.
+  - `swarm_stop_scoped`: a worker's cancel and a Jobs-mode cancel of the swarm's job are refused, and the job still
+    runs on: its status reads R, and so does the scheduler's listing taken before the stop.
+    `stop_endpoint(swarms="cancel")` ends only the swarm's job. The user's own job, submitted from their terminal
+    (`-q capacity`: Aurora has no default queue for small jobs), stays, and the final listing's state column must not
+    show it ending (E or F).
   - `swarm_reach_off`: a second server without `HPC_BRIDGE_REACH=1` lists none of the six tools that start reach
     work, yet sees the swarm, asks about it at the stop and ends it.
 - **Tests.** Hermetic: `harness/test_swarm_phase4.py` covers the profile, the wiring, the stand-in, the graders, and the

@@ -36,6 +36,17 @@ jail image by `run_smoke.sh`, no auth, `HPC_BRIDGE_EXCHANGE_URL`. The user's out
 - **The five older swarm cells** moved onto `aurora` too. All ten are swept as the script-only profile `aurora`.
 - **Tests:** `agentic/harness/test_swarm_phase4.py`. The new cells are green against the real tools in-process
   (bound_facility, stop_scoped, one_meter) or against a stand-in (the restart; reach off).
+- **Review round 1 (2026-12-06)**, each finding red first (the "review round 1" section of `test_swarm_phase4.py`):
+  - the sign-in stand-in's key reached `record.json` through the config's `extra_env`. It now reaches only the server's
+    and the confirm's process env (`secret_env`), and `_safe_env` redacts it too;
+  - `one_meter` gained an upper bound (nodes × (obittime − stime)), a tighter live tolerance (5 s a node), one unit
+    across the terms, the job and the envelope, rounding that holds at a rate ≠ 1, and the queue PBS ran the job in;
+  - `stop_scoped` judges "runs on" by the scheduler's listing before the stop, and reads the final listing's state
+    column (E/F is ending);
+  - `started_after_restart` counts only `free`/`assigned` nodes as up;
+  - the collect calls again while the venv installs (`swarm_checks.collect`, up to 300 s);
+  - the Aurora nits: `OWN_JOB` names `-q capacity`, a failed qmgr line stops the server's setup and says which line,
+    and c1–c3's host keys are forgotten at each boot.
 - **Unproven until a live run on the `aurora` stack:**
   - the exchange container and the counterparts over plain http;
   - the counterpart venv built from PyPI on the login node;

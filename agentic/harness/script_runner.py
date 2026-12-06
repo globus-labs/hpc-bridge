@@ -459,14 +459,16 @@ async def run_scenario(prompt: str, *, repo_root: Path, model: str = OPERATOR, e
                        script: Script | None = None, facility: str = "", ssh_host: str = "",
                        session_factory: SessionFactory | None = None, world: World | None = None,
                        server_cmd: list[str] | None = None, journal_kept: bool = True,
-                       confirm_cmd: list[str] | None = None):
+                       confirm_cmd: list[str] | None = None, secret_env: dict[str, str] | None = None):
     """Drive `script` against a fresh hpc-bridge server and return the RunResult run.py grades. `prompt`, `model`,
     `effort`, `user_goal` and `max_turns` mean nothing here (run.py passes every operator the same arguments).
     `world`: the harness' world channel the script's `ops.world` uses (run.py's `_ssh_run`). `server_cmd`: another
     hpc-bridge server than this checkout's (the previous release, prev_release.server_argv; or the sign-in stand-in's
     server), started behind the same stderr wrapper; `journal_kept=False` says it writes no HPC_BRIDGE_JOURNAL, so the
     steps are the record (`steps_trace`). `confirm_cmd`: the out-of-band user's command (`ops.user_confirm`: the swarm
-    id is appended), run with the server's env minus its journal."""
+    id is appended), run with the server's env minus its journal. `secret_env`: env only the server's and the confirm's
+    processes get (the sign-in stand-in's key: run._signin_cmds) — never this process's env, the run's messages or a
+    log."""
     if script is None:
         raise ValueError("the script operator needs the scenario's SCRIPT")
     if persona:   # run.py reports such a cell SKIPPED first; this keeps a direct caller honest too
@@ -498,11 +500,12 @@ async def run_scenario(prompt: str, *, repo_root: Path, model: str = OPERATOR, e
                 senv.pop(k, None)
             else:
                 senv[k] = v
-        return factory(cmd, senv, str(ws))
+        return factory(cmd, {**senv, **(secret_env or {})}, str(ws))
 
     confirm = None
     if confirm_cmd:   # the user's own terminal: the server's env (its state dir, its login), never its journal
-        confirm = (list(confirm_cmd), {k: v for k, v in env.items() if k != "HPC_BRIDGE_JOURNAL"})
+        confirm = (list(confirm_cmd), {**{k: v for k, v in env.items() if k != "HPC_BRIDGE_JOURNAL"},
+                                       **(secret_env or {})})
     ops = ScriptOps(None, facility=facility, ssh_host=ssh_host, world=world, opener=opener, journal=journal,
                     confirm=confirm)
     # MIDRUN_HOOKS (`cmd` after a tool result, polling ones too): fed from the server's journal while the script runs,

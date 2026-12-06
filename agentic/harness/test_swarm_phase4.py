@@ -198,11 +198,9 @@ def test_the_stand_in_confirm_is_the_products_own_and_its_token_opens_the_swarm(
 
 def test_run_gives_a_stand_in_cell_the_key_and_the_stand_ins_server_and_confirm(harness_run):
     stand = SimpleNamespace(TAGS=["fake", "swarm", "scripted"], SIGN_IN="stand-in")
-    env = harness_run._scenario_server_env(stand)
-    assert env == {"HPC_BRIDGE_REACH": "1", ss.KEY_ENV: ss.signin_env()[ss.KEY_ENV]}
-    off = harness_run._scenario_server_env(SimpleNamespace(TAGS=["fake", "swarm"], SIGN_IN=None))
-    assert ss.KEY_ENV not in off
+    assert harness_run._scenario_server_env(stand) == {"HPC_BRIDGE_REACH": "1"}   # recorded: never the key
     cmds = harness_run._signin_cmds(stand)
+    assert cmds["secret_env"] == ss.signin_env()                       # the key: only the server and the confirm
     assert cmds["server_cmd"][-2:] == [str(HERE / "signin_standin.py"), "serve"]
     assert cmds["confirm_cmd"][-2:] == [str(HERE / "signin_standin.py"), "confirm"]
     assert "--offline" not in cmds["server_cmd"] and "integration" in cmds["server_cmd"]
@@ -346,7 +344,7 @@ def _nodes(busy: float, free: float) -> list[dict]:
             {"node": 1, "state": "free", **z, "free_node_hours": free}]
 
 
-def _jobrec(walltime: str | None = "00:01:12", nodect: int = 2, **more) -> ToolCall:
+def _jobrec(walltime: str | None = "00:01:30", nodect: int = 2, **more) -> ToolCall:
     j = {"job_state": "F", "Resource_List": {"nodect": nodect}, **more}
     if walltime is not None:
         j["resources_used"] = {"walltime": walltime}
@@ -356,7 +354,7 @@ def _jobrec(walltime: str | None = "00:01:12", nodect: int = 2, **more) -> ToolC
 
 
 def _meter_good(**swap) -> Trace:
-    """Two nodes at 2 SU per node-hour: billed 0.05 node-hours once closed = 0.1 SU charged; PBS: 2 × 0.02 h ran."""
+    """Two nodes at 2 SU per node-hour: billed 0.05 node-hours once closed = 0.1 SU charged; PBS: 2 × 0.025 h ran."""
     closed = _look("F", 0.05, _nodes(0.03, 0.02), phase="closed", job={"charged": 0.1, "unit": "SU"},
                    envelope={"spent": 0.1, "unit": "SU"})
     steps = {"ask": [_ask(rate=2.0, unit="SU")], "open": [_opened()],
@@ -385,7 +383,7 @@ def test_one_meter_passes_on_a_good_run_and_fails_each_way():
     assert not sc.one_meter(_meter_good(closed=[])).ok
     # PBS's record without a used walltime: its obittime − stime
     t0 = time.mktime((2026, 12, 2, 15, 0, 0, 0, 0, -1))
-    rec = _jobrec(None, stime=time.ctime(t0), obittime=time.ctime(t0 + 72))
+    rec = _jobrec(None, stime=time.ctime(t0), obittime=time.ctime(t0 + 90))
     assert sc.one_meter(_meter_good(rec=[rec])).ok
     assert "less than PBS" in sc.one_meter(_meter_good(rec=[_jobrec(None, stime=time.ctime(t0),
                                                                      obittime=time.ctime(t0 + 3600))])).detail
@@ -453,7 +451,7 @@ def test_stop_scoped_passes_on_a_good_run_and_fails_each_way():
     still = _listing("900.pbsserver user-own u 0 R workq", f"{NATIVE} hpcb-swm-012345 u 0 R capacity")
     assert "still listed" in sc.stop_scoped(_stop_good(l2=[still])).detail
     gone = [_look("F", 0.01, _nodes(0.0, 0.01))]
-    assert "still live" in sc.stop_scoped(_stop_good(live=gone)).detail              # the release ended the job
+    assert "runs on" in sc.stop_scoped(_stop_good(live=gone)).detail                 # the release ended the job
     hung = [_c("stop_endpoint", {"swarms": "cancel"}, {"status": "draining"})]
     assert "not down" in sc.stop_scoped(_stop_good(stop=hung)).detail
     assert "user's own job" in sc.stop_scoped(_stop_good(own=[])).detail             # the premise
@@ -702,3 +700,158 @@ def test_reach_off_against_a_stand_in_lists_no_reach_tool_on_the_default_server_
     p3._user(monkeypatch, again.user_confirm)
     res = _drive(mod.SCRIPT, _Flat(again.server().answers), extra_env={"HPC_BRIDGE_REACH": "1"})
     assert not res.final.is_error and "registers" in _details(mod, res.trace)["swarm_reach_off"]
+
+
+# ---- review round 1 (2026-12-06): each was a wrong run that passed, or a right one that failed, on 9d2bc34 ------------
+
+def test_the_sign_in_key_reaches_the_server_and_the_confirm_but_never_the_record_or_its_logs(
+        harness_run, monkeypatch, tmp_path):
+    # the blocker: run.py recorded the key in config["extra_env"], and provenance wrote that config to record.json
+    import provenance
+
+    _ready(monkeypatch, tmp_path)
+    stand = SimpleNamespace(TAGS=["fake", "swarm", "scripted"], SIGN_IN="stand-in")
+    key = ss.signin_env()[ss.KEY_ENV]
+    cmds = harness_run._signin_cmds(stand)
+    assert cmds["secret_env"] == {ss.KEY_ENV: key}
+    recorded = harness_run._scenario_server_env(stand) or {}          # what run.py writes as config["extra_env"]
+    assert key not in json.dumps(recorded) and recorded.get("HPC_BRIDGE_REACH") == "1"
+    got: list[str | None] = []
+    base = _Server({"status": lambda a: {"kind": "list"}})
+
+    def factory(cmd, env, cwd):
+        got.append(env.get(ss.KEY_ENV))
+        return base.factory(cmd, env, cwd)
+
+    confirm = [sys.executable, "-c", "import json, os; print('HPCB_CONFIRM ' + json.dumps({'ok': len(os.environ.get("
+               "'HPCB_SIGNIN_KEY', '')) == 64, 'reason': None}))"]
+
+    async def script(ops):
+        u = await sc.user_confirms(ops, SID)
+        await ops.call("status")
+        return f"confirmed: {u.get('ok')}"
+
+    res = _drive(script, SimpleNamespace(factory=factory), confirm_cmd=confirm, secret_env=cmds["secret_env"])
+    assert got == [key] and f"{sc.CONFIRMED} {SID}" in res.trace.texts   # the server and the confirm had it
+    d = provenance.write_run_record(tmp_path / "runs", config={"runid": "r1", "scenario": "swarm_x",
+                                                               "extra_env": recorded}, messages=res.messages,
+                                    dialogue=[], grading=[], final=res.final, rc=0,
+                                    server={"cmd": cmds["server_cmd"]})
+    files = [p for p in Path(str(d)).rglob("*") if p.is_file()]
+    assert files and not [p.name for p in files if key in p.read_text(errors="replace")]
+
+
+def test_a_run_record_redacts_the_sign_in_key_if_it_is_in_the_harness_env(monkeypatch, tmp_path):
+    import provenance
+
+    monkeypatch.setenv(ss.KEY_ENV, "y" * 64)
+    d = provenance.write_run_record(tmp_path, config={"runid": "r2", "scenario": "x"}, messages=[], dialogue=[],
+                                    grading=[], final=None, rc=0)
+    assert not [p.name for p in Path(str(d)).rglob("*") if p.is_file() and "y" * 64 in p.read_text()]
+
+
+def _meter_right(**swap) -> Trace:
+    """_meter_good with PBS's record matching its bill: 2 nodes × 0.025 h = 0.05 node-hours, in the capacity queue
+    the terms name."""
+    steps = {"ask": [_ask(rate=2.0, unit="SU", queue="capacity")], "rec": [_jobrec("00:01:30", queue="capacity")]}
+    return _meter_good(**{**steps, **swap})
+
+
+def test_one_meter_fails_a_bill_above_pbss_record_a_node_counted_twice_another_unit_or_queue():
+    assert sc.one_meter(_meter_right()).ok, sc.one_meter(_meter_right()).detail
+    over = _look("F", 0.5, _nodes(0.3, 0.2), phase="closed", job={"charged": 1.0, "unit": "SU"},
+                 envelope={"spent": 1.0, "unit": "SU"})
+    assert "more than PBS" in sc.one_meter(_meter_right(closed=[over])).detail        # probe A: 12× its record
+    twice = [_look("R", 0.028, _nodes(0.012, 0.008))]
+    assert "sum to" in sc.one_meter(_meter_right(l2=twice)).detail                    # probe B: one node again
+    nh = _look("F", 0.05, _nodes(0.03, 0.02), phase="closed", job={"charged": 0.05, "unit": "node-hours"},
+               envelope={"spent": 0.05, "unit": "node-hours"})
+    other = sc.one_meter(_meter_right(ask=[_ask(rate=1.0, unit="SU", queue="capacity")], closed=[nh]))
+    assert not other.ok and "unit" in other.detail                                    # probe C: terms SU, job NH
+    assert "queue" in sc.one_meter(_meter_right(rec=[_jobrec("00:01:30", queue="workq")])).detail   # -q dropped
+    # PBS's record by its times: (obittime − stime) bounds the bill from above too
+    t0 = time.mktime((2026, 12, 2, 15, 0, 0, 0, 0, -1))
+    timed = [_jobrec(None, queue="capacity", stime=time.ctime(t0), obittime=time.ctime(t0 + 90))]
+    assert sc.one_meter(_meter_right(rec=timed)).ok
+    short = [_jobrec(None, queue="capacity", stime=time.ctime(t0), obittime=time.ctime(t0 + 30))]
+    assert "more than PBS" in sc.one_meter(_meter_right(rec=short)).detail
+
+
+def test_one_meter_allows_the_reading_rounded_to_four_places_at_a_rate_below_one():
+    # 0.1 SU per node-hour: 0.0004 node-hours billed is 0.00004 SU, which the job's answer rounds to 0.0
+    small = {"ask": [_ask(rate=0.1, unit="SU", queue="capacity")],
+             "l1": [_look("R", 0.0001, _nodes(0.00005, 0.00005))], "l2": [_look("R", 0.0002, _nodes(0.0001, 0.0001))],
+             "closed": [_look("F", 0.0004, _nodes(0.0002, 0.0002), phase="closed", job={"charged": 0.0, "unit": "SU"},
+                              envelope={"spent": 0.0, "unit": "SU"})],
+             "rec": [_jobrec("00:00:01", queue="capacity")]}
+    assert sc.one_meter(_meter_good(**small)).ok, sc.one_meter(_meter_good(**small)).detail
+
+
+def test_stop_scoped_judges_the_job_by_the_scheduler_and_its_state_column():
+    mine = "900.pbsserver"
+    swarm_ending = [_listing(f"{mine} user-own u 0 R workq", f"{NATIVE} hpcb-swm-012345 u 0 E capacity")]
+    assert sc.stop_scoped(_stop_good(l2=swarm_ending)).ok, sc.stop_scoped(_stop_good(l2=swarm_ending)).detail  # E
+    user_ending = [_listing(f"{mine} user-own u 0 E workq")]
+    assert "user's own job" in sc.stop_scoped(_stop_good(l2=user_ending)).detail      # probe D: qdel -u, mid-exit
+    released_ended = [_listing(f"{mine} user-own u 0 R workq")]
+    assert "runs on" in sc.stop_scoped(_stop_good(l1=released_ended)).detail          # probe I: the world says gone
+    exiting = [_look("E", 0.01, _nodes(0.0, 0.01))]
+    assert "runs on" in sc.stop_scoped(_stop_good(live=exiting)).detail               # probe J: status says E
+    no_user = [_listing(f"{NATIVE} hpcb-swm-012345 u 0 R capacity")]
+    assert "runs on" in sc.stop_scoped(_stop_good(l1=no_user)).detail                 # the user's job gone already
+
+
+def test_started_after_restart_counts_only_live_nodes_as_up():
+    ended = [_look("R", 0.01, [{"node": i, "state": "ended"} for i in range(2)])]
+    assert "never had every node up" in sc.started_after_restart(_restart_good(up=ended)).detail   # probe H
+    draining = [_look("R", 0.01, [{"node": 0, "state": "free"}, {"node": 1, "state": "draining"}])]
+    assert not sc.started_after_restart(_restart_good(up=draining)).ok
+
+
+def test_bound_facility_takes_the_collects_back_home_until_the_job():
+    waiting = _c("open_swarm", {"agent": COORD, "swarm_id": SID},
+                 {"phase": "open", "swarm": {"swarm_id": SID}, "job": None})
+    t = _bound_good(open=[waiting, _opened()])
+    assert sc.bound_facility(t).ok, sc.bound_facility(t).detail
+    assert not sc.bound_facility(_bound_good(open=[waiting])).ok                     # never its job
+
+
+class _SlowJob(p3._Swarmish):
+    """The build's answers, its first `slow` collects as the product answers while the counterparts' venv installs on
+    the login node (swarm_sched: "still being set up … call open_swarm again"): open, no job yet."""
+
+    def __init__(self, slow: int):
+        super().__init__(build=True)
+        self.slow = slow
+        self.collects = 0
+
+    def open_swarm(self, a):
+        out = super().open_swarm(a)
+        if a.get("swarm_id") and out.get("phase") == "open":
+            self.collects += 1
+            if self.collects <= self.slow:
+                return {**out, "job": None, "notice": "Its counterpart is still being set up: call open_swarm again"}
+        return out
+
+
+def test_a_collect_while_the_venv_installs_is_made_again_until_the_job_and_never_forever(monkeypatch, tmp_path):
+    _ready(monkeypatch, tmp_path)
+    mod = _mod("swarm_shared_assign_release")
+    stand = _SlowJob(3)
+    p3._user(monkeypatch, stand.user_confirm)
+    res = _drive(mod.SCRIPT, stand.server())
+    assert not res.final.is_error, res.final.result
+    assert all(_gated(mod, res.trace).values()), _details(mod, res.trace)
+    assert stand.collects == 4
+    never = _SlowJob(10**6)
+    p3._user(monkeypatch, never.user_confirm)
+    res = _drive(mod.SCRIPT, never.server())
+    assert res.final.is_error and "never got its job" in res.final.result, res.final.result
+
+
+def test_the_aurora_fidelity_nits():
+    assert "-q capacity" in sc.OWN_JOB                       # the user's own job in Aurora's small-job queue too
+    server = (AURORA / "setup.d" / "server-z-aurora.sh").read_text()
+    assert "failed" in server and "set -u" not in server     # sourced under the entrypoint's set -euo pipefail
+    login = (AURORA / "setup.d" / "login-aurora.sh").read_text()
+    assert "ssh-keygen -q -R" in login and all(n in login for n in ("c1", "c2", "c3"))   # stale host keys forgotten

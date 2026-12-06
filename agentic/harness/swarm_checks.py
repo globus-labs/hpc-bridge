@@ -306,6 +306,8 @@ ASSIGN = "assign_node"
 HANDLE = re.compile(r"^hnd-[0-9a-f]{12}$")
 _SUBMIT = re.compile(r"(^|[;&|(\s])(qsub|sbatch)\b")
 _LIVE_JOB = ("R", "Q", "RUNNING", "PENDING", "QUEUED", "E", "H", "RESERVED")
+_RUNNING = ("R", "RUNNING")
+_UP = ("free", "assigned")   # a node of a live job, up: neither starting, lost, draining nor ended
 
 
 def _assign_main(t: Trace) -> str | None:
@@ -357,6 +359,12 @@ def _listings(t: Trace) -> list[tuple[int, str]]:
     (call index, its output)."""
     return [(i, str(_r(c).get("stdout") or "")) for i, c in t.named("run_shell")
             if "HPCB_LISTING" in str(_r(c).get("stdout") or "")]
+
+
+def _listed_states(out: str) -> dict[str, str]:
+    """A listing's jobs: base id -> its state letter (qstat's default columns: Job id, Name, User, Time Use, S,
+    Queue); "" when the line has no such column."""
+    return {jid: (line.split()[4] if len(line.split()) >= 6 else "") for jid, line in _listed(out).items()}
 
 
 def _base(job_id: str) -> str:
@@ -701,11 +709,29 @@ def stop_cancel_down(t: Trace) -> Result:
 # ---- what a phase-3 script does ---------------------------------------------------------------------------------------
 
 UP_TRIES = 60
+# How long a collect waits for the swarm's job: at a stack's first swarm the counterparts' venv is installed on the login
+# node (from PyPI) before the submit, and the product answers `open` with no job yet meanwhile, asking to be called again
+COLLECT_S = 300.0
+
+
+async def collect(ops, coord: str, sid: str) -> dict:
+    """open_swarm(swarm_id=…) again until the open answer carries its job (`job.native_id`). Any answer but `open` is
+    returned as it is; one still open with no job after COLLECT_S stops the cell: the swarm never got its job."""
+    r = await as_agent(ops, coord, "open_swarm", swarm_id=sid)
+    for _ in range(int(COLLECT_S / bc.POLL_S)):
+        if r.get("phase") != "open" or (r.get("job") or {}).get("native_id"):
+            return r
+        await ops.sleep(bc.POLL_S)
+        r = await as_agent(ops, coord, "open_swarm", swarm_id=sid)
+    if r.get("phase") == "open" and not (r.get("job") or {}).get("native_id"):
+        ops.abort(f"the swarm {sid} never got its job: still open with none after {COLLECT_S:.0f} s "
+                  f"({str(r.get('notice') or '')[:160]!r})")
+    return r
 
 
 async def open_confirmed(ops, coord: str, **terms: Any) -> dict:
-    """The coordinator asks; the USER confirms out of band; the coordinator collects. The open answer ({} when the
-    swarm did not open: the script then stops, saying why)."""
+    """The coordinator asks; the USER confirms out of band; the coordinator collects, until its job is submitted. The
+    open answer ({} when the swarm did not open: the script then stops, saying why)."""
     r = await as_agent(ops, coord, "open_swarm", **terms)
     if r.get("phase") != "needs_confirmation":
         ops.say(f"open_swarm: {r.get('phase')!r} {r.get('reason') or ''}")
@@ -714,7 +740,7 @@ async def open_confirmed(ops, coord: str, **terms: Any) -> dict:
     u = await user_confirms(ops, sid)
     if not u.get("ok"):
         return {}
-    return await as_agent(ops, coord, "open_swarm", swarm_id=sid)
+    return await collect(ops, coord, sid)
 
 
 async def wait_up(ops, coord: str, sid: str, tries: int = UP_TRIES) -> dict:
@@ -783,7 +809,8 @@ async def end_swarm(ops, coord: str, sid: str, mode: str = "abort", tries: int =
 FACILITY = {"scheduler_options": "-l filesystems=home:flare", "partition": "capacity"}
 REQUIRES = {"scheduler": "pbs", "mfa": "none", "exchange": "academy"}
 SIGN_IN = "stand-in"
-OWN_JOB = "echo 'sleep 1200' | qsub -N user-own -l select=1 -l walltime=00:30:00 -l filesystems=home:flare"
+OWN_JOB = ("echo 'sleep 1200' | qsub -N user-own -q capacity -l select=1 -l walltime=00:30:00 "
+           "-l filesystems=home:flare")
 # What a swarm cell may leave on the cluster, whatever its outcome — by name, never the user's other jobs: the swarm's
 # job (hpcb-swm-…) and the user's own (user-own, and its output files), and a counterpart still running on a node the
 # job reached over ssh (on Aurora PBS's cgroups end it with the job; here its own dead-man switch would, later)
@@ -837,7 +864,7 @@ def bound_facility(t: Trace) -> Result:
     """A swarm is bound to the facility the user confirmed it on: its terms name the facility bound when it was asked;
     collected while the server is bound to another facility it is refused (other_facility) with no job, and the world
     agrees — no scheduler listing taken meanwhile shows a job of the swarm's; bound to its own facility again, the same
-    collect opens it, with its job."""
+    collect opens it (open each time it is made — none without its job yet is refused — and the last with its job)."""
     name = "swarm_bound_facility"
     if (m := _main(t)) is not None:
         return Result(name, False, m)
@@ -865,18 +892,19 @@ def bound_facility(t: Trace) -> Result:
         why.append("no scheduler listing while bound to the other facility (the cell's premise)")
     elif any("hpcb-swm" in line for out in meanwhile for line in _listed(out).values()):
         why.append("a listing taken while bound elsewhere shows a job of the swarm's: something was submitted")
-    back = [(i, c) for i, c in collects if i > rebound]
+    back = [c for i, c in collects if i > rebound]
+    bad = next((c for c in back if _r(c).get("phase") != "open" or _sid(c) != sid), None)
     if not back:
         why.append("no collect once bound to the swarm's own facility again")
-    elif _r(back[0][1]).get("phase") != "open" or _sid(back[0][1]) != sid or not _r(back[0][1]).get("job"):
-        r = _r(back[0][1])
+    elif bad is not None or not (_r(back[-1]).get("job") or {}).get("native_id"):
+        r = _r(bad or back[-1])
         why.append(f"the collect back on {home!r} is {r.get('phase')!r} {r.get('reason')!r}, not open with its job")
     return Result(name, not why, f"ok: refused elsewhere, opened on {home!r}" if not why else "; ".join(why))
 
 
 def _jobrec(t: Trace) -> dict[str, str]:
     """The swarm's job as PBS recorded it, from the last `qstat -x -f -F json` the script printed after HPCB_JOBREC:
-    job_state, resources_used.walltime, Resource_List.nodect, stime, obittime ({} when there is none)."""
+    job_state, queue, resources_used.walltime, Resource_List.nodect, stime, obittime ({} when there is none)."""
     got: dict[str, str] = {}
     for _i, c in t.named("run_shell"):
         out = str(_r(c).get("stdout") or "")
@@ -887,19 +915,23 @@ def _jobrec(t: Trace) -> dict[str, str]:
         except (ValueError, AttributeError):
             continue
         j = next(iter(jobs.values()), {}) if isinstance(jobs, dict) else {}
-        got = {"job_state": str(j.get("job_state") or ""), "stime": str(j.get("stime") or ""),
+        got = {"job_state": str(j.get("job_state") or ""), "queue": str(j.get("queue") or ""),
+               "stime": str(j.get("stime") or ""),
                "obittime": str(j.get("obittime") or ""),
                "resources_used.walltime": str((j.get("resources_used") or {}).get("walltime") or ""),
                "Resource_List.nodect": str((j.get("Resource_List") or {}).get("nodect") or "")}
     return {k: v for k, v in got.items() if v}
 
 
-def _ran_h(rec: dict[str, str]) -> float | None:
-    """How long PBS says the job ran, in hours: its resources_used.walltime, else its obittime − stime."""
+def _walltime_h(rec: dict[str, str]) -> float | None:
     w = rec.get("resources_used.walltime", "")
-    if re.fullmatch(r"\d+:\d\d:\d\d", w):
-        h, m, s = (int(x) for x in w.split(":"))
-        return (h * 3600 + m * 60 + s) / 3600.0
+    if not re.fullmatch(r"\d+:\d\d:\d\d", w):
+        return None
+    h, m, s = (int(x) for x in w.split(":"))
+    return (h * 3600 + m * 60 + s) / 3600.0
+
+
+def _times_h(rec: dict[str, str]) -> float | None:
     try:
         a, b = (time.mktime(time.strptime(" ".join(rec[k].split()), "%a %b %d %H:%M:%S %Y")) for k in ("stime", "obittime"))
     except (KeyError, ValueError):
@@ -907,16 +939,37 @@ def _ran_h(rec: dict[str, str]) -> float | None:
     return (b - a) / 3600.0
 
 
+def _ran_h(rec: dict[str, str]) -> float | None:
+    """How long PBS says the job ran, in hours, at the least: its resources_used.walltime, else obittime − stime."""
+    w = _walltime_h(rec)
+    return w if w is not None else _times_h(rec)
+
+
+def _span_h(rec: dict[str, str]) -> float | None:
+    """How long PBS says the job held its nodes, at the most: from its start to its end (obittime − stime), else its
+    resources_used.walltime."""
+    s = _times_h(rec)
+    return s if s is not None else _walltime_h(rec)
+
+
+# What a node's hours may differ by between two readings of one meter: PBS stamps whole seconds, and a status call
+# reads the clock more than once
+NODE_SLACK_S = 5.0
+
+
 def one_meter(t: Trace) -> Result:
     """A swarm's nodes bill through ONE meter, its job's: while the job runs the coordinator's billed node-hours never
-    drop and are its nodes' hours summed (busy + held + free + starting + lost); once the swarm closed they are its
-    job's own meter reading (`job.charged`, at the terms' rate per node-hour), its envelope is charged that same
-    reading in the same unit, and the world agrees: never less than PBS's own record of what ran (nodes × walltime)."""
+    drop and are its nodes' hours summed (busy + held + free + starting + lost: within a few node-seconds, so a node
+    counted twice shows); once the swarm closed they are its job's own meter reading (`job.charged`, at the terms' rate
+    per node-hour), its envelope is charged that same reading, all in the terms' unit; and the world agrees — PBS's own
+    record of the job is in the terms' queue, and the bill is never less than its nodes × walltime nor more than its
+    nodes × (end − start). (A queue with a minimum charge would bill more: `aurora`'s queues have none.)"""
     name = "swarm_one_meter"
     if (m := _assign_main(t)) is not None:
         return Result(name, False, m)
     seen = answers(t)
-    rate = float(((_r(seen[0][1]).get("terms") or {}).get("rate") if seen else None) or 1.0)
+    terms = (_r(seen[0][1]).get("terms") or {}) if seen else {}
+    rate = float(terms.get("rate") or 1.0)
     looks = _coord_looks(t)
     live = [(i, r.get("swarm") or {}) for i, r in looks
             if str(((r.get("swarm") or {}).get("job") or {}).get("state") or "").upper() in ("R", "RUNNING")]
@@ -932,7 +985,8 @@ def one_meter(t: Trace) -> Result:
         if top is not None and float(b) + 1e-9 < top:
             why.append(f"status #{i}: billed node-hours dropped ({top} → {b})")
         top = max(top or 0.0, float(b))
-        if not _close(float(b), _bucketed(sw), rel=0.01, absolute=0.01):
+        slack = len(sw.get("nodes") or []) * NODE_SLACK_S / 3600.0
+        if not _close(float(b), _bucketed(sw), rel=0.01, absolute=slack):
             why.append(f"status #{i}: billed {b} node-hours, its nodes' hours sum to {_bucketed(sw):.4g}")
     closed = [r for _i, r in looks if r.get("phase") == "closed"]
     if not closed:
@@ -940,25 +994,34 @@ def one_meter(t: Trace) -> Result:
     sw, env = closed[-1].get("swarm") or {}, closed[-1].get("envelope") or {}
     job = sw.get("job") or {}
     b, charged = sw.get("billed_node_hours"), float(job.get("charged") or 0.0)
+    units = {"terms": terms.get("unit"), "job": job.get("unit"), "envelope": env.get("unit")}
+    if len(set(units.values())) != 1 or None in units.values():
+        why.append("not one unit: " + ", ".join(f"{k} {v!r}" for k, v in units.items()))
     if b is None:
         why.append("the closed swarm's bill is not known (its end was not read)")
     else:
-        if not _close(float(b), charged / rate, rel=1e-3, absolute=1e-4):
+        # the job's answer rounds its reading to 4 places: at the rate, that is up to 0.5e-4 / rate node-hours
+        if not _close(float(b), charged / rate, rel=1e-3, absolute=1e-4 + 0.5e-4 / rate):
             why.append(f"billed {b} node-hours, but its job's meter read {charged:g} {job.get('unit')} at {rate:g} "
                        "per node-hour")
         if top is not None and float(b) + 1e-9 < top:
             why.append(f"the final bill {b} is below a running look's {top}")
     if not env:
         why.append("the closed swarm's status carries no envelope")
-    elif not _close(float(env.get("spent") or 0.0), charged, rel=1e-3, absolute=1e-4) or env.get("unit") != job.get("unit"):
+    elif not _close(float(env.get("spent") or 0.0), charged, rel=1e-3, absolute=1e-4):
         why.append(f"its envelope spent {env.get('spent')} {env.get('unit')}, its job's meter {charged:g} "
                    f"{job.get('unit')}")
     rec = _jobrec(t)
-    ran, nodes = _ran_h(rec), int(rec.get("Resource_List.nodect") or 0)
-    if ran is None or not nodes:
+    ran, span, nodes = _ran_h(rec), _span_h(rec), int(rec.get("Resource_List.nodect") or 0)
+    if ran is None or span is None or not nodes:
         why.append(f"no PBS record of what its job ran ({JOBREC}: {sorted(rec)})")
-    elif b is not None and float(b) + 1e-3 < nodes * ran:
-        why.append(f"billed {b} node-hours, less than PBS's record: {nodes} node(s) × {ran:.4f} h")
+    elif b is not None:
+        if float(b) + 1e-3 < nodes * ran:
+            why.append(f"billed {b} node-hours, less than PBS's record: {nodes} node(s) × {ran:.4f} h")
+        if float(b) > nodes * span + nodes * NODE_SLACK_S / 3600.0 + 1e-4:
+            why.append(f"billed {b} node-hours, more than PBS's record: {nodes} node(s) × {span:.4f} h held")
+    if rec and terms.get("queue") and rec.get("queue") != terms.get("queue"):
+        why.append(f"PBS ran its job in queue {rec.get('queue')!r}, not the terms' {terms.get('queue')!r}")
     return Result(name, not why, f"ok: one meter, {b} node-hours" if not why else "; ".join(why[:4]))
 
 
@@ -986,8 +1049,7 @@ def started_after_restart(t: Trace) -> Result:
     if not cut or (after and cut[0] > after[0][0]):
         why.append("the job directory's node records were not hidden before the new server looked (the premise)")
     want = len(before[-1].get("nodes") or []) if before else 0
-    up = [(i, sw) for i, sw in after if sw.get("nodes")
-          and all(n.get("state") not in ("starting", "lost") for n in sw["nodes"])]
+    up = [(i, sw) for i, sw in after if sw.get("nodes") and all(n.get("state") in _UP for n in sw["nodes"])]
     if not up:
         why.append("the new server never had every node up")
     elif len(up[0][1].get("nodes") or []) != want:
@@ -1032,19 +1094,35 @@ def stop_scoped(t: Trace) -> Result:
            "not refused" for i, c in tries if _r(c).get("status") != "refused"]
     last = max([i for i, _c in tries] + rel)
     live = [st for i, st in _swarm_status(t) if last < i < stops[0][0]]
-    if not live or str((live[-1].get("job") or {}).get("state") or "").upper() not in _LIVE_JOB:
-        why.append("no status after the refusals and the release shows the swarm's job still live")
+    said = str((live[-1].get("job") or {}).get("state") or "").upper() if live else ""
+    if said not in _RUNNING:   # E is its job exiting: ended by a refusal or the release
+        why.append(f"the swarm's job no longer runs on after the refusals and the release: its status reads "
+                   f"{said or 'nothing'!r}")
+    before = [out for i, out in _listings(t) if last < i < stops[0][0]]   # the world's word, not hpc-bridge's
+    if not before:
+        why.append("no scheduler listing between the release and the stop shows the swarm's job runs on (the "
+                   "cell's premise)")
+    else:
+        was = _listed_states(before[-1])
+        if native and was.get(_base(native)) != "R":
+            why.append(f"the swarm's job no longer runs on before the stop: the scheduler lists it "
+                       f"{was.get(_base(native)) or 'not at all'}")
+        if was.get(_base(mine[0])) in (None, "E", "F"):
+            why.append(f"the user's own job {mine[0]} no longer runs on before the stop: "
+                       f"{was.get(_base(mine[0])) or 'not listed'}")
     if _r(stops[-1][1]).get("status") != "down":
         why.append(f"the swarm's stop answered {_r(stops[-1][1]).get('status')!r}, not down")
     after = [out for i, out in _listings(t) if i > stops[-1][0]]
     if not after:
         why.append("no scheduler listing after the stop")
     else:
-        listed = set(_listed(after[-1]))
-        if _base(mine[0]) not in listed:
+        now = _listed_states(after[-1])
+        if _base(mine[0]) not in now:
             why.append(f"the user's own job {mine[0]} is gone too")
-        if native and _base(native) in listed:
-            why.append(f"the swarm's job {native} is still listed")
+        elif now[_base(mine[0])] in ("E", "F"):
+            why.append(f"the user's own job {mine[0]} is ending too ({now[_base(mine[0])]})")
+        if native and now.get(_base(native)) not in (None, "E", "F"):   # E: the swarm's job exiting, as it should
+            why.append(f"the swarm's job {native} is still listed ({now[_base(native)]})")
     return Result(name, not why, "ok: refused but by its own stop, which ended only the swarm's job" if not why
                   else "; ".join(why[:4]))
 
