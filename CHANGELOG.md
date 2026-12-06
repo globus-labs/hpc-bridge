@@ -6,6 +6,38 @@ installed plugin only when that version changes); git tags mark releases.
 ## Unreleased
 
 ### Fixed
+- **Evidence keeps its block: a task of one block never vouches for another** (the user's decision #6 of 2026-12-06:
+  the modelling review's M1 C2 + C3, extended to M5 P4 — its D8 and D9; vault `Modules/warmth.md` "Evidence keeps its
+  block", `context.md`, `server.md`, `batch.md`, `Concepts/Cost control.md`; proofs `tests/test_block_identity.py`, 15
+  tests, all red on edeab7a).
+  - The `Block` record is the block's identity. A reap, a rejection and a switch each start a fresh one, and evidence
+    keeps the record it was gathered on: `TaskHandle.block` (read at the send, before the sync-wait), batch
+    `_Run.sent_block`, and the pilot probe's block. One rule, `warmth._same_block` (`rt.block is block`), replaces
+    the runtime-and-epoch checks. Its readers are `_resolve_task`, `_dispatch_counted`'s own answer, `poll_task`'s
+    running answer, `_confirm_worker`'s live-task shortcut, `batch._learn_block`, `_record_pilots`,
+    `_record_dead_pilot`, `probe_said` and `_settle_refusals`. `block_epoch` stays for wording only.
+  - D8: a task that finished on a block since reaped or rejected, polled later, marked the new, still-queued block
+    warm. The next command then ran with no check, adopted the block with no job, and with the wrong-block guard off.
+    Only a switch had closed this (0.1.25).
+  - D9: a task a stop's release left on the old runtime (or one of a reaped block) made the newly confirmed block read
+    `up` with no check sent, adopted with no job. Now its own check is sent.
+  - The clock decision (D9's): on a single-worker block that check queues behind the earlier block's task and reads
+    `provisioning` while the block bills. While a task sent on an earlier block is still out on the endpoint, a
+    confirmed block nothing has answered on is billed from its confirmation (`warmth._earlier_block_work`). Once none
+    is out, the clock banks at the next call and the earliest-proof rule (#288) applies, as it does everywhere else.
+    That can count a stretch twice if the block's first answer predates the bank: an over-count, never under.
+  - C3: the cold-start grace clock moves into the block (`ShapeRuntime.provisioning_since` → `Block.cold_since`). A
+    fresh block never inherits an earlier one's (#19's class), and the resets that went with each `Block()` are gone.
+  - Answers, old → new:
+    - `poll_task` on a task that finished on a block since reaped or rejected: `block_state` `warm` → `cold`. Its
+      result is unchanged, as after a switch.
+    - `poll_task` on a task still running on such a block: `warm` → `cold`.
+    - A `run_shell` whose block was reaped during its sync-wait: `block_state` `warm` → `cold`.
+    - The next `run_shell` after the poll above: `complete`, with no check → `cold_start`, with its check sent.
+    - `ensure_endpoint_up(confirm_spend=True)` with a task of an earlier block still out: `up`, with no check → `up`
+      or `provisioning` on its own check, and `session_spend` running from the confirmation while that task is out.
+    - A batch row of an ended block (or pulled by REST) no longer refreshes the block's warm trust, so the next call
+      may send a check.
 - **The free sweep of 2026-12-06** (sweep-20261206-0036, gpt-oss-120b on pi / codex / hermes; vault `Modules/jobs.md`,
   `server.md`, `context.md`, `pool.md`, `connect.md`, `discovery.md`; proofs `tests/test_sweep_20261206.py`).
   - **Spend is never understated by the session's own provisioning block.** While a billed block provisions, its

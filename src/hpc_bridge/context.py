@@ -32,7 +32,9 @@ DEFAULT_SHAPE = "compute"
 @dataclass
 class Block:
     """The block a shape's spend clock is on, as hpc-bridge knows it (`ShapeRuntime.block`). A reap, a rejected
-    submission or a switch starts a fresh one."""
+    submission or a switch starts a fresh one. The record is the block's identity: evidence gathered on it (a task's
+    result, a batch row's, a pilot probe's reading) keeps the record it was gathered on, and is proof of life for that
+    block only (`warmth._same_block`)."""
 
     # When a worker of the block last answered (a check, a task's result): the warm trust a call skips its check on.
     # Voided alone by a failed dispatch or check, which keeps the block's identity (warmth._void_warm).
@@ -41,6 +43,10 @@ class Block:
     since: float | None = None
     # The scheduler job id the block's canary reported when it was first confirmed warm (None: unknown).
     job: str | None = None
+    # When this block first went 'provisioning' (cleared on warm, at a terminal verdict and at a new block request) —
+    # the grace clock for the #32 pilot-rejection hint, so a not-yet-visible pilot during a normal cold start isn't
+    # cried as rejected. The block's own: a fresh block never inherits an earlier one's (#19's class).
+    cold_since: float | None = None
     # The block's last proof of life when something voided warm_confirmed_at (a failed dispatch or check, a runner
     # rebuild) without finding it gone: the idle clock and the billing bound keep counting from it (warmth._void_warm).
     last_proof_at: float | None = None
@@ -125,9 +131,6 @@ class ShapeRuntime:
     runner: GlobusRunner | None = None
     # The spend clock: when the block's current warm interval began (None: not billing now; cost._bank_warm_interval).
     warm_since: float | None = None
-    # When this block first went 'provisioning' (cleared on warm) — the grace clock for the #32
-    # pilot-rejection hint, so a not-yet-visible pilot during normal cold-start isn't cried as rejected.
-    provisioning_since: float | None = None
     # Node-hours this shape's blocks were held on the spend clock (banked warm intervals); the charge factor prices
     # them when the session's spend is read (cost._total_session_spend).
     spend_accrued: float = 0.0
@@ -164,9 +167,9 @@ class ShapeRuntime:
     reap: Reap = field(default_factory=Reap)
     # What a partition, account or size switch since the last confirmation left (`Switch`). A confirmation clears it.
     switch: Switch = field(default_factory=Switch)
-    # Bumped by a switch: a task handle records the epoch it was sent in, and its result is proof of life only for a
-    # block of that epoch — a task that finished on the old block, polled later, must not vouch for the new one
-    # (warmth._resolve_task). Its end is still the old block's last activity, which every stamp of the new block passes.
+    # Bumped by a switch: the terms changed since. Read for wording only — a refused command's answer says the terms it
+    # names are another block's, a confirmation's receipt names the switch, a yes after one is a new yes. What a task's
+    # result vouches for is its `TaskHandle.block`, not this (a reap and a rejection bump no epoch).
     block_epoch: int = 0
     # A block an idle presumption may have left still up (`Presumed`).
     presumed: Presumed = field(default_factory=Presumed)
@@ -203,11 +206,11 @@ class ShapeRuntime:
     # still queued or HELD — a held pilot never starts on its own, so it runs no task and never idle-releases. The
     # block's own pilot leaves it once a worker answers on it, and again when that block is found gone (a reap).
     pilots: SeenPilots | None = None
-    # What the last pilot probe past the cold-start grace added to a still-cold block's answer, as (block_epoch, when —
-    # time.monotonic() —, the words; "" when it could not tell): run_shell's cold answer reuses it for a while rather
-    # than probing on every call (server._cold_answer). Good only for the cold spell it was taken in (after
-    # `provisioning_since`) and the terms it was taken on (`block_epoch`).
-    probe_said: tuple[int, float, str] | None = None
+    # What the last pilot probe past the cold-start grace added to a still-cold block's answer, as (the block it was
+    # about, when — time.monotonic() —, the words; "" when it could not tell): run_shell's cold answer reuses it for a
+    # while rather than probing on every call (server._cold_answer). Good only for that block (`Block`: a switch, a reap
+    # and a rejection each start another) and the cold spell it was taken in (after its `cold_since`).
+    probe_said: tuple[Block, float, str] | None = None
     # The block an earlier hpc-bridge server left running that this confirmation took over, on the same terms
     # (hpc_bridge.earlier: its block request, so the check lands on it): the answer that confirmed says so, once.
     earlier_reused: EarlierBlock | None = None
@@ -358,7 +361,11 @@ class TaskHandle:
     # unguarded. A result the guard refused is the replacement found (warmth._wrong_block_outcome), whenever it is
     # polled.
     guard: Guard | None = None
-    epoch: int = 0  # its runtime's block_epoch when it was sent: a switch since then means it ran on the old block
+    epoch: int = 0  # its runtime's block_epoch when it was sent: a refusal's answer says a switch since (wording only)
+    # The block it was sent on (its runtime's `Block` at the send): its result is proof of life for that block only
+    # (warmth._same_block) — never for a block a reap, a rejection or a switch started since. None: not known, never
+    # proof.
+    block: Block | None = field(default=None, repr=False, compare=False)
     # Its env's activation and that dispatch's nonce (block environments: (nonce, envs.Activation)); None: no env. A
     # result its env refused ran nothing: it is said as run_shell says it, however late it is polled (review S9).
     env: Any = None

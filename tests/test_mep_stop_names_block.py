@@ -457,7 +457,7 @@ async def test_a_block_that_stops_answering_is_named_after_five_minutes(monkeypa
     rt.block.warm_confirmed_at -= 60  # past the TTL
     runner._canary = CanaryResult(ok=False, error="TaskExecutionFailed: the worker was lost")  # identity kept
     assert (await _ensure_endpoint_up(app, shape="compute")).status == "provisioning"
-    rt.provisioning_since -= 400
+    rt.block.cold_since -= 400
     res = await _ensure_endpoint_up(app, shape="compute")
     assert res.status == "provisioning" and "scheduler job 1226" in res.notice and "squeue -u hpcbmep" in res.notice
 
@@ -653,7 +653,7 @@ async def test_the_allocating_notice_never_names_another_partitions_job(monkeypa
     app, runner = await _warm(monkeypatch, "100")
     runner._canary = _TIMEOUT
     await _ensure_endpoint_up(app, shape="compute", partition="other", confirm_spend=True)
-    app.shapes["compute"].provisioning_since -= 400
+    app.shapes["compute"].block.cold_since -= 400
     res = await _ensure_endpoint_up(app, shape="compute")
     assert res.status == "provisioning" and "Still allocating" in res.notice
     assert "100" not in res.notice and "scancel <job id>" in res.notice
@@ -671,7 +671,7 @@ async def test_a_presumed_gone_job_is_not_named_by_the_allocating_notice(monkeyp
     runner._canary = _TIMEOUT
     assert (await _ensure_endpoint_up(app, shape="compute", confirm_spend=True)).status == "needs_confirmation"
     assert (await _ensure_endpoint_up(app, shape="compute", confirm_spend=True)).status == "provisioning"
-    app.shapes["compute"].provisioning_since -= 400
+    app.shapes["compute"].block.cold_since -= 400
     res = await _ensure_endpoint_up(app, shape="compute")
     assert "Still allocating" in res.notice and "100" not in res.notice
 
@@ -685,7 +685,7 @@ async def test_a_block_a_stop_left_is_named_while_it_may_bill_and_never_given_a_
     left.until = time.monotonic() + (-10 if gone else 60)
     runner._canary = _TIMEOUT
     assert (await _ensure_endpoint_up(app, shape="compute", confirm_spend=True)).status == "provisioning"
-    app.shapes["compute"].provisioning_since -= 400
+    app.shapes["compute"].block.cold_since -= 400
     res = await _ensure_endpoint_up(app, shape="compute")
     assert "Still allocating" in res.notice and "scancel 100" not in res.notice
     assert ("last confirmed scheduler job 100" in res.notice) is (not gone)
@@ -740,7 +740,7 @@ async def test_a_block_only_a_check_saw_is_never_named_by_the_allocating_notice(
     assert left.job == "101" and left.verified is False and left.partition == "main"
     runner._canary = _TIMEOUT
     assert (await _ensure_endpoint_up(app, shape="compute", confirm_spend=True)).status == "provisioning"
-    app.shapes["compute"].provisioning_since -= 400
+    app.shapes["compute"].block.cold_since -= 400
     res = await _ensure_endpoint_up(app, shape="compute")
     assert "Still allocating" in res.notice and "101" not in res.notice
 

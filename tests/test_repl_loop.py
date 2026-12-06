@@ -203,7 +203,7 @@ async def test_19_a_switch_while_the_old_block_is_queued_starts_the_new_blocks_g
     app, seen = _cold_app(monkeypatch)
     st = await _ensure_endpoint_up(app, partition="A", confirm_spend=True)
     assert st.status == "provisioning", st
-    _shape_runtime(app, "compute").provisioning_since = time.monotonic() - 600
+    _shape_runtime(app, "compute").block.cold_since = time.monotonic() - 600
     st = await _ensure_endpoint_up(app, confirm_spend=True, **switch)   # a NEW block request
     assert st.status == "provisioning", st
     assert seen[-1] < 5, seen   # its own clock, not the old block's 600 s
@@ -213,7 +213,7 @@ async def test_19_the_same_terms_polled_again_keep_their_clock(monkeypatch):
     """No new request: the block still queued keeps its cold-start clock (the grace is spent once, #32)."""
     app, seen = _cold_app(monkeypatch)
     await _ensure_endpoint_up(app, partition="A", confirm_spend=True)
-    _shape_runtime(app, "compute").provisioning_since = time.monotonic() - 600
+    _shape_runtime(app, "compute").block.cold_since = time.monotonic() - 600
     await _ensure_endpoint_up(app, partition="A", confirm_spend=True)
     assert seen[-1] > 590, seen
 

@@ -43,7 +43,7 @@ from . import dispatch, row_engine, session_shell, warmth
 from . import envs as env_mod  # block environments (`envs` is a local name below: the ledger's envelopes)
 from . import sizing as sz
 from .config import _parse_hhmmss, _task_ceiling_s
-from .context import AppCtx, ShapeRuntime, _has_login_shape
+from .context import AppCtx, Block, ShapeRuntime, _has_login_shape
 from .ledger import (
     HOLDING,
     JOB_LIVE,
@@ -162,6 +162,8 @@ class _Run:
     futures: dict[tuple[int, int], Any] = field(default_factory=dict)
     guards: dict[tuple[int, int], Any] = field(default_factory=dict)
     sent_on: dict[tuple[int, int], ShapeRuntime] = field(default_factory=dict)
+    # the `Block` each row went out on: its result is proof of life for that block only (warmth._same_block)
+    sent_block: dict[tuple[int, int], Block] = field(default_factory=dict)
     block_end_at: float | None = None
     block_job: str | None = None
     block_seen_at: float | None = None
@@ -1199,6 +1201,7 @@ async def _resume(app: AppCtx, bid: str, *, ensure_up: EnsureUp, confirm_spend: 
         run = _Run(bid, rt, runner=_batch_runner(app, rt), runner_hash=uec_hash(rt))
         if old is not None:   # results of tasks sent on the old block still settle through their own futures
             run.futures, run.guards, run.sent_on = old.futures, old.guards, old.sent_on
+            run.sent_block = old.sent_block
             run.sent_job, run.old_runners = old.sent_job, old.old_runners + ([old.runner] if old.runner else [])
             run.adopted = old.adopted   # rows a dead server queued are still reconciled after the resume
             run.old_uep, run.old_uep_until, run.old_uep_hash = old.old_uep, old.old_uep_until, old.old_uep_hash
@@ -1924,6 +1927,7 @@ def _send(app: AppCtx, run: _Run, rt: ShapeRuntime, b: dict[str, Any], index: in
     run.futures[key] = fut
     run.guards[key] = guard
     run.sent_on[key] = rt
+    run.sent_block[key] = rt.block
     run.sent_job[key] = run.block_job
     rt.batch_inflight += 1
     tid = getattr(fut, "task_id", None)
@@ -2040,6 +2044,7 @@ def _drop(run: _Run, key: tuple[int, int]) -> None:
     run.futures.pop(key, None)
     run.guards.pop(key, None)
     run.sent_job.pop(key, None)
+    run.sent_block.pop(key, None)
     rt = run.sent_on.pop(key, None)
     if rt is not None and rt.batch_inflight > 0:
         rt.batch_inflight -= 1
@@ -2063,7 +2068,7 @@ def _collect(app: AppCtx, run: _Run) -> None:
                 led.set_task_id(run.batch_id, index, attempt, str(tid))
         if not fut.done():
             continue
-        guard = run.guards.get(key)
+        guard, sent_block = run.guards.get(key), run.sent_block.get(key)
         _drop(run, key)
         if fut.cancelled():
             led.settle(run.batch_id, index, attempt, "backlog", only_from=("in_flight",))
@@ -2078,7 +2083,7 @@ def _collect(app: AppCtx, run: _Run) -> None:
         if exc is not None:
             _settle_failure(app, run, index, attempt, exc, sent=bool(tid))
             continue
-        _settle_result(app, run, index, attempt, fut.result(), guard)
+        _settle_result(app, run, index, attempt, fut.result(), guard, sent_block)
 
 
 def _client_side(exc: BaseException) -> bool:
@@ -2126,7 +2131,10 @@ def event(bid: str, kind: str, index: int, attempt: int, state: str, **extra: An
     journal({"event": kind, "batch_id": bid, "index": index, "attempt": attempt, "state": state, **extra})
 
 
-def _settle_result(app: AppCtx, run: _Run, index: int, attempt: int, res: Any, guard: Any) -> None:
+def _settle_result(app: AppCtx, run: _Run, index: int, attempt: int, res: Any, guard: Any,
+                   sent_block: Block | None = None) -> None:
+    """A row's result. `sent_block`: the `Block` it went out on, from its future (None: pulled by REST, or after a
+    restart — which block it ran on is not known here, so it vouches for none)."""
     led = ledger_of(app)
     bid = run.batch_id
     rc, out, err = row_engine.shell_fields(res)
@@ -2157,7 +2165,7 @@ def _settle_result(app: AppCtx, run: _Run, index: int, attempt: int, res: Any, g
                    evidence="the task's wrapper printed no result line")
         event(bid, "batch.settle", index, attempt, "failed")
         return
-    _learn_block(app, run, rep)
+    _learn_block(app, run, rep, sent_block)
     if rep.rc == env_mod.ENV_RC and (rec := env_rec(led.batch(bid))) is not None:
         nonce = _env_nonce(bid, rec, index, attempt)
         ref = env_mod.refusal(rep.rc, rep.stderr_tail or err, nonce) or env_mod.refusal_mark(rep.env_refused, nonce)
@@ -2363,7 +2371,7 @@ def _default_memory_killed(app: AppCtx, run: _Run, index: int, b: dict[str, Any]
                  proposal=p)
 
 
-def _learn_block(app: AppCtx, run: _Run, rep: row_engine.TaskReport) -> None:
+def _learn_block(app: AppCtx, run: _Run, rep: row_engine.TaskReport, sent_block: Block | None = None) -> None:
     led = ledger_of(app)
     if rep.remaining_s is not None:
         # remaining_s held when the wrapper wrote its result (`ended`): a result delivered late (REST after the laptop
@@ -2378,9 +2386,9 @@ def _learn_block(app: AppCtx, run: _Run, rep: row_engine.TaskReport) -> None:
     if rep.workers:
         run.workers_seen = rep.workers
         _learn_workers(app, run, rep.job, rep.workers)
-    rt = run.rt
-    if rt is not None and app.shapes.get("compute") is rt:
-        rt.block.warm_confirmed_at = time.monotonic()   # a worker of the block answered: liveness, as a task result is
+    rt = app.shapes.get("compute")
+    if warmth._same_block(rt, sent_block):   # a worker of the block it went out on answered: liveness, as a task's is
+        rt.block.warm_confirmed_at = time.monotonic()
 
 
 def _maybe_done(app: AppCtx, run: _Run) -> None:

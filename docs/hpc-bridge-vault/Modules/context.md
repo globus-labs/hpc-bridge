@@ -17,9 +17,13 @@ cleared. `ShapeRuntime.switch.terms` / `switch.reap_terms` are `(partition, acco
 **ShapeRuntime's groups (code review 2026-12).** The fields that are set and cleared together are small records, so
 each is reset in one line:
 - `block` (`Block`): the current block's liveness (`warm_confirmed_at`), age (`since`), scheduler `job`,
-  `last_proof_at` and `clock_stopped_at`. A reap ([[warmth]] `_mark_reaped`), a rejected submission (`_void_rejected`)
-  and a switch (`_repoint`) set `rt.block = Block()`; `_void_warm` clears `block.warm_confirmed_at` alone, since a
-  failed dispatch or check keeps the block's identity. `warm_since` (the spend clock) stays a plain field.
+  `last_proof_at`, `clock_stopped_at` and cold-start grace clock (`cold_since`, once `ShapeRuntime.provisioning_since`).
+  A reap ([[warmth]] `_mark_reaped`), a rejected submission (`_void_rejected`) and a switch (`_repoint`) set
+  `rt.block = Block()`; `_void_warm` clears `block.warm_confirmed_at` alone, since a failed dispatch or check keeps the
+  block's identity. `warm_since` (the spend clock) stays a plain field. The record IS the block's identity (2026-12-06,
+  the modelling review's M1 C2): evidence carries the record it was gathered on (`TaskHandle.block`, a batch row's
+  `_Run.sent_block`, the probe's words in `probe_said`), and `warmth._same_block` — `rt.block is block` — is the one
+  rule for whether it is news about the shape's block. `block_epoch` (bumped by a switch) is read for wording only.
 - `reap` (`Reap`): why the block is presumed or known gone (`why`), whether the agent was `told`, and whether a check
   found it (`kicked`). `_mark_reaped` sets `Reap(why, kicked=…)`; a confirmation sets `Reap()`.
 - `switch` (`Switch`): what a switch since the last confirmation left (`terms`, `left`, `reap_terms`, `size_moved`,
