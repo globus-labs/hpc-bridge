@@ -4,7 +4,7 @@ goes to a recorded endpoint."""
 from __future__ import annotations
 
 from ..context import AppCtx, EarlierBlock
-from ..terms import _queue_word
+from ..terms import queue_word
 from .phrases import _idle_window_text, _scheduler_cmds, _skipped_end, _terms, _wall_clock
 
 
@@ -44,7 +44,7 @@ def _earlier_note(app: AppCtx, items: list[tuple[EarlierBlock, str | None]], *, 
     the scheduler (hpc_bridge.earlier.verify): connect_facility and the spend question say it, so neither says
     "Nothing is started or billed yet" while one runs. Each block as (block, why a yes to the next block's terms would
     NOT reuse it — "terms", "held", "unverified" — or None: it would). Empty: nothing."""
-    word = _queue_word(app)
+    word = queue_word(app)
     out = []
     for b, why_not in items:
         where = _terms(b.partition, b.account, word)

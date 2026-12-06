@@ -11,7 +11,7 @@ from ..lifecycle import BlockState
 from ..models import ShellOutcome, Submission
 from ..runner import CanaryResult, _no_account_failure, _submit_rejected
 from ..scheduler_ops import _submission_refused
-from ..terms import _block_terms
+from ..terms import block_terms
 from .block import (
     _dispatch_error_suffix,
     _login_expired_notice,
@@ -51,7 +51,7 @@ def _cold_outcome(block: BlockState, canary: CanaryResult | None = None, *, app:
 def _needs_account_outcome(app: AppCtx, rt: ShapeRuntime) -> ShellOutcome:
     """A billed shape on an account-required facility with no account: the command is NOT dispatched and no block
     is started. Its `block` and notice name the terms, as ensure_endpoint_up's do."""
-    terms = _block_terms(app, rt)
+    terms = block_terms(app, rt)
     return ShellOutcome(
         phase="needs_account",
         block_state="cold",
@@ -65,7 +65,7 @@ def _needs_confirmation_outcome(app: AppCtx, rt: ShapeRuntime) -> ShellOutcome:
     block is started by it. The agent must run the budget gate and confirm via ensure_endpoint_up.
     After a reap found by a check, that check may already be bringing a block up — say so in block_state. Its `block`
     and the head of its notice name the terms, in the words ensure_endpoint_up's use."""
-    terms = _block_terms(app, rt)
+    terms = block_terms(app, rt)
     return ShellOutcome(
         phase="needs_confirmation",
         block_state="provisioning" if rt.reap_kicked else "cold",

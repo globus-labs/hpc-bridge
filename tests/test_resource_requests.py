@@ -16,7 +16,7 @@ from hpc_bridge.notices.spend import _connect_terms_note
 from hpc_bridge.profile import Profile
 from hpc_bridge.resources import CORES, MEM, NODES, WHOLE
 from hpc_bridge.server import AppCtx, _ensure_endpoint_up
-from hpc_bridge.terms import _size_key
+from hpc_bridge.terms import size_key
 from tests.fakes import FakeFacility, fake_mep_entry
 from tests.test_mep_server import ANVIL_SCHEMA, DELTA_SCHEMA, _Meta, _Templated
 from tests.test_spend_terms import _mep_app, _runners
@@ -230,7 +230,7 @@ async def test_a_rejected_block_then_a_new_size_is_not_the_same_terms_again():
     await _ensure_endpoint_up(app, shape="compute", cores=2)
     rt = app.shapes["compute"]
     rt.rejected = ("sbatch: error: QOSMaxCpuPerJobLimit", "shared", "", True)
-    rt.rejected_size = _size_key(app, _compute(app))   # what the rejected block held
+    rt.rejected_size = size_key(app, _compute(app))   # what the rejected block held
     same = await _ensure_endpoint_up(app, shape="compute")
     assert "Confirming the same terms again repeats a request the scheduler refuses" in same.notice
     changed = await _ensure_endpoint_up(app, shape="compute", cores=1)

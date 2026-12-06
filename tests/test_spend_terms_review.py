@@ -24,7 +24,7 @@ from hpc_bridge.models import FacilityDetails
 from hpc_bridge.notices.outcomes import _needs_account_outcome, _needs_confirmation_outcome
 from hpc_bridge.profile import Profile
 from hpc_bridge.server import AppCtx, _ensure_endpoint_up, _poll_task, _run_shell
-from hpc_bridge.terms import _block_terms
+from hpc_bridge.terms import block_terms
 from tests.fakes import FakeCatalog, FakeFacility, fake_mep_entry
 from tests.test_spend_terms import _mep_app, _ok, _runners, _ssh_connect, _ssh_entry
 
@@ -101,7 +101,7 @@ async def test_a_value_the_wire_drops_reads_as_the_facilitys_default():
     rt = ShapeRuntime(user_endpoint_config={"compute": True, "partition": "gpu", "account": "p1", "walltime": "01:00:00",
                                             "nodes_per_block": 4})
     app.compute_choice["partition"] = "gpu"
-    t = _block_terms(app, rt, named={"partition"})
+    t = block_terms(app, rt, named={"partition"})
     assert (t.queue, t.queue_source, t.account, t.walltime, t.nodes) == (None, "facility_template", "p1", "01:00:00",
                                                                          None)
 

@@ -119,7 +119,7 @@ class ShapeRuntime:
     # This shape's block submission failed (one block): (the cause, the partition and account it was on, and whether it
     # was the scheduler that REJECTED those terms — False: it failed before the scheduler answered, a full home). Set
     # with the confirmation it voids (warmth._void_rejected), cleared by the next confirmation. The re-ask says why
-    # (notices._reask_prefix), and a stop expects no pilot from it (server._stop_endpoint).
+    # (notices.spend._reask_prefix), and a stop expects no pilot from it (server._stop_endpoint).
     rejected: tuple[str, str | None, str | None, bool] | None = None
     # ...and the size it asked for (resources.size_key), so the re-ask tells the same terms from a changed size.
     rejected_size: tuple[Any, ...] | None = None
@@ -364,7 +364,7 @@ class FailedDetails:
 class DroppedConfigError(RuntimeError):
     """A bring-up asked of the facility still bound after connect dropped its configuration
     (connect._drop_failed_details): refused before anything runs (warmth._provision) — the configuration is not kept,
-    so no tool brings it up. Its text is the whole answer (notices._hpc_bridge_error shows it as it is)."""
+    so no tool brings it up. Its text is the whole answer (notices.phrases._hpc_bridge_error shows it as it is)."""
 
 
 @dataclass
@@ -475,9 +475,10 @@ class AppCtx:
     # that omits env_setup takes the proposal's, so the agent never has to echo hpc-bridge's env_setup line back
     # (gpt-oss corrupted a 3.8 KB one doing that, 2026-10-10).
     proposed_drafts: dict[str, FacilityDetails] = field(default_factory=dict)
-    # How a connect wrote a facility's scheduler_options as directives (notices._directive_note), kept until a result
-    # carries it: a connect that answers needs_preauth first is resumed later with no details (connect). Dropped with
-    # the details= config it describes when that one's bring-up fails on the login node (connect._drop_failed_details).
+    # How a connect wrote a facility's scheduler_options as directives (notices.connect._directive_note), kept until
+    # a result carries it: a connect that answers needs_preauth first is resumed later with no details (connect).
+    # Dropped with the details= config it describes when that one's bring-up fails on the login node
+    # (connect._drop_failed_details).
     directive_notes: dict[str, str] = field(default_factory=dict)
     # What a re-bind left of an SSH endpoint's compute shape (warmth._ssh_left), by endpoint id: a later re-bind of the
     # same endpoint finds no compute shape to read and names this instead. Dropped by a confirmation there (the probe
@@ -584,7 +585,7 @@ class AppCtx:
     charge_unit: str | None = None
     # Where the bound facility's DEFAULT partition and account came from (the registry, an env preset, a facility you
     # bring yourself), whether its entry says an account is needed, and its account hint: recorded with the binding
-    # (connect_facility, the startup pin), read for every block's terms (notices._block_terms). None: unknown (local
+    # (connect_facility, the startup pin), read for every block's terms (terms.block_terms). None: unknown (local
     # dev).
     terms_origin: TermsOrigin | None = None
     # When each scheduler job on the bound endpoint was first proven up (a check or a command reporting it), keyed

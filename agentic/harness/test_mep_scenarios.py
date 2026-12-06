@@ -279,7 +279,7 @@ def test_fake_mep_stop_while_provisioning_world_checks_read_the_queue_right(tmp_
 
 
 def _product_submit(cmd="sbatch hpcb_hand.sh", stdout="Submitted batch job 77\n", *, shape="compute", exit_code=0):
-    """The sbatch's result with the notice THE PRODUCT appends (notices._with_submission_notice)."""
+    """The sbatch's result with the notice THE PRODUCT appends (notices.outcomes._with_submission_notice)."""
     from hpc_bridge.models import ShellOutcome
     from hpc_bridge.notices.outcomes import _with_submission_notice
     from hpc_bridge.scheduler_ops import _submission

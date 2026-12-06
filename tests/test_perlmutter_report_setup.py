@@ -124,7 +124,7 @@ async def test_report_5_a_list_traceback_after_startup_noise_names_the_exception
 
 # The steps that quoted the remote's WHOLE output in their message (configure, start, and list when there is no Python
 # traceback), each failing with its own decisive last line after the startup noise. FIXED: each quotes its END
-# (`_cli_said` → `base.said_end`), and the notice is cut from its middle, never its end (`notices._ends`).
+# (`_cli_said` → `base.said_end`), and the notice is cut from its middle, never its end (`notices.connect._ends`).
 _LAST_LINES = {
     "configure": f"bash: line 1: {HOME}/gce/bin/activate: No such file or directory",
     "configure-traceback": "ImportError: cannot import name 'GlobusApp' from 'globus_sdk'",

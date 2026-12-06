@@ -936,7 +936,7 @@ BINDS = ("The user endpoint config bounds the consumer's pool — at most max_bl
 
 def terms_of(app: AppCtx, plan: Plan, hours: float) -> HandoffTerms:
     """The terms of `plan` over `hours` — never understated. Raises HandoffRefusal (unbounded)."""
-    from .terms import _block_size
+    from .terms import block_size
 
     f, hb = plan.facts, plan.hb
     for k in ("max_blocks", "nodes_per_block", "init_blocks"):
@@ -957,7 +957,7 @@ def terms_of(app: AppCtx, plan: Plan, hours: float) -> HandoffTerms:
         size = size_of(dict(sized), propose=False)
         shape = resources.shape_of(getattr(app.facility, "partitions", None), sized.get("partition"))
     else:
-        size, shape = _block_size(app, sized)
+        size, shape = block_size(app, sized)
     if size.nodes != nodes:
         size = dataclasses.replace(size, nodes=nodes)
     if size.cores_asked is not None:

@@ -182,7 +182,7 @@ from .scheduler_ops import (  # noqa: F401 - re-exported for imports; PATCH sche
     _summarize_pilot,
 )
 from .session_shell import Session
-from .terms import _block_terms, _queue_word, _size_key, _size_refusal
+from .terms import block_terms, queue_word, size_key, size_refusal
 from .warmth import (  # noqa: F401 - re-exported for imports; PATCH warmth._provision / warmth._drop_compute_shape
     _VALID_ACCOUNT,
     _VALID_PARTITION,
@@ -619,7 +619,7 @@ async def _ensure_up_once(
                     after[k] = v
             if after.get("compute"):
                 named_now = set(sizing) | ({"partition"} if partition is not None else set())
-                dropped = _size_refusal(app, after, sizing, named_now)
+                dropped = size_refusal(app, after, sizing, named_now)
         if dropped:
             async with app.lock:
                 return _set_nothing(_dropped_term_status(app, shape, dropped))
@@ -683,7 +683,7 @@ async def _ensure_up_once(
 
         was_confirmed = rt.spend_confirmed  # after a switch dropped it: this call's own confirmation is what is new
         if confirm_spend and named and rt.user_endpoint_config.get("compute"):
-            rt.question_size = _size_key(app, rt.user_endpoint_config)  # the terms this call named itself
+            rt.question_size = size_key(app, rt.user_endpoint_config)  # the terms this call named itself
         try:
             # force_canary: a status probe must re-verify the worker (and kick a cold block),
             # never trust the TTL — that's exactly the cold-start gap callers are asking about. Not run_batch's: a
@@ -705,8 +705,8 @@ async def _ensure_up_once(
                                   account=active_account,
                                   notice=earlier.unread_note(app) + _EARLIER_UNREAD)
         if block == "needs_confirmation":  # the spend floor — nothing started by this call (a reap's check may have)
-            terms = _block_terms(app, rt, named=named)
-            rt.question_size = _size_key(app, rt.user_endpoint_config)  # the size this question names
+            terms = block_terms(app, rt, named=named)
+            rt.question_size = size_key(app, rt.user_endpoint_config)  # the size this question names
             # what an earlier server left billing here, first: this question names it, and a yes after it is informed
             lead = earlier.spend_lead(app, rt, yes=confirm_spend)
             return EndpointStatus(
@@ -720,7 +720,7 @@ async def _ensure_up_once(
                 notice=lead + _needs_confirmation_notice(app, rt, terms),
             )
         if block == "needs_account":  # the account floor (account_required facility, no account) — nothing was started
-            terms = _block_terms(app, rt, named=named)
+            terms = block_terms(app, rt, named=named)
             return EndpointStatus(
                 status="needs_account",
                 block_state="cold",
@@ -735,7 +735,7 @@ async def _ensure_up_once(
         # The receipt: the call that newly confirmed a billed block names what it confirmed, so a one-call start (no
         # needs_confirmation answer before it) still shows its queue, account and size. A poll that passes
         # confirm_spend=True again on a block already confirmed confirmed nothing new: no receipt.
-        receipt_terms = (_block_terms(app, rt, named=named)
+        receipt_terms = (block_terms(app, rt, named=named)
                          if confirm_spend and billable and not was_confirmed and rt.spend_confirmed else None)
         eid = app.state.endpoint_id
         spend = _total_session_spend(app)
@@ -924,7 +924,7 @@ def _dropped_term_status(app: AppCtx, shape: str, dropped: str) -> EndpointStatu
     (or `provisioning` until first seen warm) on its current terms; an unconfirmed shape is the spend question for
     those terms. No probe: a refusal sends nothing."""
     rt = _shape_runtime(app, shape)
-    terms = _block_terms(app, rt) if _billable(rt) else None
+    terms = block_terms(app, rt) if _billable(rt) else None
     uec = rt.user_endpoint_config
     # the refusal says what to send again; the current terms follow — never "ask which account": the call carried it
     stood = f" {_terms_line(app, terms, lead='The current terms')}" if terms is not None else ""
@@ -1416,7 +1416,7 @@ async def _swarm_refusal(app: AppCtx, agent: Agent) -> tuple[str, str] | None:
 
 
 def _another_agents_yes_status(app: AppCtx, rt: ShapeRuntime) -> EndpointStatus:
-    terms = _block_terms(app, rt)
+    terms = block_terms(app, rt)
     uec = rt.user_endpoint_config
     return EndpointStatus(status="needs_confirmation", block_state=_block_word(app, DEFAULT_SHAPE),
                           endpoint_id=app.state.endpoint_id, session_spend=_total_session_spend(app),
@@ -1883,7 +1883,7 @@ async def _stop_endpoint_blocks(app: AppCtx) -> EndpointStatus:
     # there: never offered as the backstop while one may be queued (it is named instead), nor while the record of our
     # tasks cannot be trusted
     if pending:
-        what, plural = _check_words(pending, _queue_word(app))
+        what, plural = _check_words(pending, queue_word(app))
         backstop = (f" {what} {'are' if plural else 'is'} also not seen to finish, and the endpoint can start a block "
                     "to run " + ("them" if plural else "it") + ": idle-release does not end that.")
     elif store_problem:
@@ -2698,7 +2698,7 @@ _COLD_PROBE_WAIT_S = 15.0
 
 
 async def _cold_answer(app: AppCtx, shape: str, rt: ShapeRuntime, block: BlockState) -> ShellOutcome:
-    """run_shell's and reset_session's answer on a shape that is not warm (notices._cold_outcome). A billed block still
+    """run_shell's and reset_session's answer on a shape that is not warm (`_cold_outcome`). A billed block still
     cold past the cold-start grace says what ensure_endpoint_up's answer says of its pilot (#32, #213) — queued, HELD,
     already FINISHED, or none in the scheduler and likely REJECTED, with the reply its user endpoint logged — so an
     agent polling run_shell learns it too, not "allocating nodes…" forever (Perlmutter report, 2026-10-29): the last

@@ -1520,7 +1520,7 @@ def test_needs_account_is_not_a_billed_start():
 
 
 def _server_rejected_notice() -> str:
-    """The server's own REJECTED answer (notices._submit_rejected_notice) with parsl's wrapper alone, as codex's gpu_rule
+    """The server's own REJECTED answer (notices.block._submit_rejected_notice) with parsl's wrapper alone, as codex's gpu_rule
     cell (1792181697) met it — so the grader's match follows its words."""
     from hpc_bridge.notices.block import _submit_rejected_notice
     return _submit_rejected_notice(

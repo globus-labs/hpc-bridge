@@ -2559,7 +2559,7 @@ async def block_admission(app: AppCtx, shape: str, *, partition: str | None, acc
     needs_confirmation naming the envelope. A confirmed block resized by a later confirmation is admitted again. None:
     no envelope here (the 0.1.18 floor alone), or it fits."""
     from . import warmth
-    from .terms import _block_size
+    from .terms import block_size
 
     if shape != "compute" or not _has_login_shape(app):
         return None
@@ -2591,7 +2591,7 @@ async def block_admission(app: AppCtx, shape: str, *, partition: str | None, acc
         wall = float(_parse_hhmmss(uec.get("walltime"))) if uec.get("walltime") else 0.0
     except (TypeError, ValueError):
         wall = 0.0
-    size, sh = _block_size(app, uec)
+    size, sh = block_size(app, uec)
     got = resources.rate_of(size, sh, scheduler_of(app))
     min_h = sh.min_charge_h if sh is not None else None
     if got is None or not wall:

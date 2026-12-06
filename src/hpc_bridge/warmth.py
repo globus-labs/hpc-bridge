@@ -87,7 +87,7 @@ from .runner import (
 )
 from .shapes import SHAPES, shape_config
 from .state import SentCheckStore
-from .terms import _block_size, _block_terms, _queue_word
+from .terms import block_size, block_terms, queue_word
 
 
 def _shape_reject(app: AppCtx, shape: str) -> str | None:
@@ -550,13 +550,13 @@ def _wrong_block_outcome(app: AppCtx, shape: str, runtime: ShapeRuntime | None, 
         rt.last_canary = dataclasses.replace(prev, worker_host=None, worker_job=refused.job, answered_at=seen)
         _saw_job(app, refused.job, seen)
     if not rt.spend_confirmed:  # this reap, or one a check or another command found first
-        terms = _block_terms(app, rt)
+        terms = block_terms(app, rt)
         head = (f"Your {what} did NOT run: the previous block (job {old}) is gone — idle-released, cancelled, "
                 f"preempted or failed — and the {what} reached a new block ({new}) instead, which is already running "
                 "and billing the allocation")
         if epoch is not None and epoch != rt.block_epoch:  # switched since it was sent: these terms are another block
             said = (f"{head}; {_kicked_release_note(app)}. The earlier confirmation covered job {old} only, and the "
-                    f"{_queue_word(app)} or account has been switched since: a confirmation now starts a block on the "
+                    f"{queue_word(app)} or account has been switched since: a confirmation now starts a block on the "
                     "new terms. "
                     + _terms_line(app, terms, lead="The new block's terms"))
         else:
@@ -697,7 +697,7 @@ async def _provision(
         new_request = False
     # what the block holds as the user saw it (the spend question's terms, or this call's own), else as it reads now:
     # read again once the endpoint's template is known (below)
-    asked_size = rt.question_size or _block_size(app, rt.user_endpoint_config)[0].key() if new_request else None
+    asked_size = rt.question_size or block_size(app, rt.user_endpoint_config)[0].key() if new_request else None
     if app.state.endpoint_id is None:
         bootstrap = getattr(app.facility, "bootstrap", None)
         if bootstrap is not None:
@@ -707,7 +707,7 @@ async def _provision(
             if app.login_flow is not None:
                 verdict, why = await asyncio.to_thread(app.login_flow.check_stored_login, force_refresh=True)
                 if verdict == "expired":
-                    raise LoginExpiredError(why)  # no SSH: the caller reports it (notices._hpc_bridge_error)
+                    raise LoginExpiredError(why)  # no SSH: the caller reports it (notices.phrases._hpc_bridge_error)
             handle = await bootstrap(app.profile)
             app.state = EndpointState(endpoint_id=handle.endpoint_id, reused=handle.reused)
     try:
@@ -731,7 +731,7 @@ async def _provision(
                 rt.spend_confirmed = False
             raise StaleTemplateError(stale)
         if (asked_size is not None
-                and (held := _block_size(app, rt.user_endpoint_config)[0]).key() != asked_size):
+                and (held := block_size(app, rt.user_endpoint_config)[0]).key() != asked_size):
             # The terms were read before this endpoint's template was known (a startup pin, before its bootstrap): what
             # the block would hold now is not what the user confirmed — never start it (review round 1: an
             # Expanse-shaped `shared` said "one core" at the question and the wire sent the proposed 8). Ask again.
@@ -965,7 +965,7 @@ def _work_on_the_endpoint(app: AppCtx) -> str:
 def _repair_handoff(app: AppCtx, shape: str, eid: str, cause: str, said: str) -> bool:
     """A repair whose SSH login asks for the USER — the key accepted and a one-time code pending, or a password /
     keyboard-interactive login on a facility whose endpoint this user already runs (c08, 2026-10-30: the key revoked,
-    nersc's password + one-time code): the same handoff a connect makes (`notices._needs_preauth_result`), resumed by
+    nersc's password + one-time code): the same handoff a connect makes (`_needs_preauth_result`), resumed by
     ensure_endpoint_up. The user opens the connection in their own terminal; hpc-bridge never handles the secret.
     True when it was handed off (kept in `AppCtx.env_repair_handoff`; the repair is tried again on the next check)."""
     from .facility.remote import is_interactive_auth_failure, key_accepted_second_factor_pending, offers_one_time_code
@@ -998,7 +998,7 @@ class StaleTemplateError(RuntimeError):
 def _stale_size(app: AppCtx, rt: ShapeRuntime) -> str | None:
     """Why the compute shape's size cannot reach its endpoint, or None: the session chose one (`app.compute_choice`: a
     slice key, or more than one node) and the bound SSH endpoint's template, now read, renders none of it. The
-    validation refuses such a call up front once the template is known (notices._size_refusal); this is the one path
+    validation refuses such a call up front once the template is known (terms.size_refusal); this is the one path
     that learns it only at the bring-up — a size asked of a startup pin before its bootstrap reused an older
     endpoint."""
     if not rt.user_endpoint_config.get("compute") or getattr(app.facility, "takes_resources", None) is not False:
@@ -1025,7 +1025,7 @@ def _void_rejected(app: AppCtx, rt: ShapeRuntime) -> None:
     them: that failure is how the rejection reached us), a bad-state executor is never scaled out again, and the user
     endpoint stops itself. The spend confirmation covered that block, so it is dropped as a reap or a switch drops it:
     the next call without confirm_spend asks again (`needs_confirmation`), and the re-ask says why (`rt.rejected`,
-    notices._reask_prefix) — the same terms are refused again. A block confirmed earlier is gone too (the handler
+    notices.spend._reask_prefix) — the same terms are refused again. A block confirmed earlier is gone too (the handler
     fires only once every block of that user endpoint has failed): `_provision` stopped its clock at its latest end
     above, and its identity goes here, so the block a new confirmation starts is not taken for an unasked replacement
     of it (a kicked reap). No pilot dies before our check any more: the check failed with the rest
@@ -1036,7 +1036,7 @@ def _void_rejected(app: AppCtx, rt: ShapeRuntime) -> None:
     error, submit, whole = (c.error, c.submit, c.block_error) if c is not None else (None, None, None)
     rt.rejected = (_submit_rejection_cause(error, submit, whole), uec.get("partition"), uec.get("account"),
                    _scheduler_refused(error, submit))
-    rt.rejected_size = _block_size(app, uec)[0].key()  # what it held too: the same terms again are refused again
+    rt.rejected_size = block_size(app, uec)[0].key()  # what it held too: the same terms again are refused again
     rt.spend_confirmed = False
     rt.warm_confirmed_at = rt.last_proof_at = rt.clock_stopped_at = None
     rt.block_since = rt.block_job = None
@@ -1052,11 +1052,11 @@ def _terms_of(rt: ShapeRuntime) -> tuple[str | None, str | None]:
     return uec.get("partition"), uec.get("account")
 
 def _block_key(app: AppCtx, rt: ShapeRuntime) -> tuple[Any, ...]:
-    """A block's terms, comparable: its partition, account and what it HOLDS (notices._block_size's Size.key: the
+    """A block's terms, comparable: its partition, account and what it HOLDS (terms.block_size's Size.key: the
     effective size, so a request equal to the proposed slice is the same block) — a change in any one is a different
     block (`_repoint`), and a switch back to all three is back on the confirmed terms."""
     uec = rt.user_endpoint_config
-    return uec.get("partition"), uec.get("account"), _block_size(app, uec)[0].key()
+    return uec.get("partition"), uec.get("account"), block_size(app, uec)[0].key()
 
 
 def _size_phrase(size: resources.Size) -> str:
@@ -1786,7 +1786,7 @@ def _apply_resources(app: AppCtx, shape: str, rt: ShapeRuntime, updates: dict[st
     handles it, and the size persists for the session (`app.compute_choice`), a stop included. Refused (nothing
     applied) while a task or a command in its sync-wait is on the shape, as a partition change is. A value named again
     unchanged is the session's choice now (BlockTerms' size_source). The caller has validated it against the partition
-    (notices._size_refusal); the login shape has no size."""
+    (terms.size_refusal); the login shape has no size."""
     if not updates or not rt.user_endpoint_config.get("compute"):
         return None
     uec = rt.user_endpoint_config
@@ -1802,7 +1802,7 @@ def _apply_resources(app: AppCtx, shape: str, rt: ShapeRuntime, updates: dict[st
             after.pop(k, None)
         else:
             after[k] = v
-    if (_block_size(app, after)[0].key() == _block_size(app, uec)[0].key()
+    if (block_size(app, after)[0].key() == block_size(app, uec)[0].key()
             and after.get(resources.WORKERS) == uec.get(resources.WORKERS)):   # other workers: another block
         # The same block in other words (cores=8 when 8 is the proposed slice; whole_node=True on a whole-node
         # partition): the session's choice now, no switch — the block that is up stays the confirmed one (review
@@ -1835,7 +1835,7 @@ def _repoint(app: AppCtx, shape: str, rt: ShapeRuntime, updates: dict[str, Any])
 
     The spend confirmation covered the old terms' block only, so it is dropped: the call answers needs_confirmation
     unless it carries confirm_spend=True itself, and the answer says what became of the old block
-    (`rt.switched_terms`, `rt.switch_left`; notices._reask_prefix). Nothing here cancels that block: on an SSH endpoint
+    (`rt.switched_terms`, `rt.switch_left`; `_reask_prefix`). Nothing here cancels that block: on an SSH endpoint
     it idle-releases on its own (min_blocks=0) and stop_endpoint cancels it; on a facility endpoint it is left billing
     and remembered for naming (_leave_switched, #178). Either way whatever block of ours is known up there is billed
     once, to the latest it can bill (_leave_block). A finished command the wrong-block guard refused is taken in first
@@ -1863,8 +1863,8 @@ def _repoint(app: AppCtx, shape: str, rt: ShapeRuntime, updates: dict[str, Any])
         rt.spend_confirmed = False
         rt.switched_terms = terms
         rt.switched_size = sized
-        # what the old terms' block does now (notices._switch_fate): a block that came up idle-releases after its last
-        # task; one that never did may sit HELD, which never starts or idle-releases
+        # what the old terms' block does now (notices.spend._switch_fate): a block that came up idle-releases after its
+        # last task; one that never did may sit HELD, which never starts or idle-releases
         rt.switch_left_up, rt.switch_left_pilots = _came_up(rt), rt.pilots
     elif rt.reaped is not None and rt.reap_terms is None:  # spend is asked anyway (a reap): remember the reap's terms
         rt.reap_terms = terms

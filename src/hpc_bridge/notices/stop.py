@@ -7,7 +7,7 @@ from __future__ import annotations
 from collections.abc import Collection
 
 from ..context import AppCtx, LeftBlock, SentCheck
-from ..terms import _queue_word
+from ..terms import queue_word
 from ..warmth import _left_state
 from .phrases import _PARSL_NAME_NOTE, _clock_time, _scheduler_cmds, _skipped_end, _terms
 
@@ -77,7 +77,7 @@ def _check_pending_notice(app: AppCtx, pending: Collection[SentCheck], *, releas
     endpoint of an earlier plugin (one compute user endpoint) a cancel never ends a queued task, and only
     teardown_endpoint does. `reason`: why the release itself was not confirmed, when it was not. `looked`: the stop also
     read the check's own user endpoint on the login node, and this is why that did not settle it."""
-    what, plural = _check_words(pending, _queue_word(app))
+    what, plural = _check_words(pending, queue_word(app))
     it, is_, its, stays = ("them", "are", "their", "stay") if plural else ("it", "is", "its", "stays")
     where = "still queued or running" if any(c.what == "command" for c in pending) else "still queued"
     if unknown:  # not read: what the service would say is not known
@@ -107,7 +107,7 @@ def _lost_checks_words(app: AppCtx, lost: Collection[tuple[SentCheck, str, str]]
     """Why a check the service still lists as queued can never start a block (server._settle_by_evidence): its own user
     endpoint received it and went into bad state, which failed it, then stopped for good — and why the service does not
     know: that endpoint's report of the failure was lost on its own side (a globus-compute-endpoint race)."""
-    what, plural = _check_words([c for c, _, _ in lost], _queue_word(app))
+    what, plural = _check_words([c for c, _, _ in lost], queue_word(app))
     they, them = ("they", "them") if plural else ("it", "it")
     ueps = list(dict.fromkeys(u for _, u, _ in lost))
     when = ", ".join(dict.fromkeys(b for _, _, b in lost))
@@ -138,7 +138,7 @@ def _stop_down_notice(app: AppCtx, detail: str, *, rejected: tuple[str, str | No
                                      by_scheduler=rejected[3])
     out = f"compute block released over AMQP ({detail})"
     if gave_up:
-        what, plural = _check_words(gave_up, _queue_word(app))
+        what, plural = _check_words(gave_up, queue_word(app))
         it = "them" if plural else "it"
         dead = next((c.dead for c in gave_up if c.dead is not None), None)
         if dead is not None:
@@ -178,7 +178,7 @@ def _no_cancel_notice(app: AppCtx, blocks: list[LeftBlock], now: float, *, curre
     binding starts it at 0): an earlier one was counted in the spend reported when it was left, and a block a queued
     check may start is never counted. `op`: "stop" (draining, final) or "detach"."""
     cancel, check, by_user = _scheduler_cmds(getattr(app.facility, "scheduler", None))
-    word = _queue_word(app)
+    word = queue_word(app)
     if app.worker_user:
         find = f"`{by_user.format(user=app.worker_user)}`"
     else:

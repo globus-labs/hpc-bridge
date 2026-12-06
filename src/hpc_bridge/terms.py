@@ -13,7 +13,7 @@ from .cost import _block_nodes
 from .models import AccountSource, BlockTerms, PartitionShape, QueueSource, SizeSource
 
 
-def _wire_keys(app: AppCtx, uec: dict) -> set[str]:
+def wire_keys(app: AppCtx, uec: dict) -> set[str]:
     """The config keys (hpc-bridge's names) the facility actually receives for `uec`: a facility endpoint renames keys
     (its `key_map`) and drops what its published schema forbids at the wire (`dispatch_uec`), so a value in the runtime
     config may never reach it. Every other facility sends the config as it is."""
@@ -27,15 +27,15 @@ def _wire_keys(app: AppCtx, uec: dict) -> set[str]:
     return {k for k, v in uec.items() if v not in (None, "") and kmap.get(k, k) in sent}
 
 
-def _block_terms(app: AppCtx, rt: ShapeRuntime, *, named: Collection[str] = ()) -> BlockTerms:
+def block_terms(app: AppCtx, rt: ShapeRuntime, *, named: Collection[str] = ()) -> BlockTerms:
     """The block `rt` would start, or did (BlockTerms): its queue and account and where each came from, its size and
-    walltime — only what the facility actually receives (`_wire_keys`): a value its schema drops is the facility's own
+    walltime — only what the facility actually receives (`wire_keys`): a value its schema drops is the facility's own
     default (None), never ours. `named`: the keys ("partition", "account") THIS call passed; a key chosen by an earlier
     call this binding is in `app.compute_choice` (a runtime seeded after a stop carries it too); anything else is the
     facility's default, whose source was recorded with the binding (`app.terms_origin`)."""
     uec = rt.user_endpoint_config
     origin = app.terms_origin
-    sent = _wire_keys(app, uec)
+    sent = wire_keys(app, uec)
 
     def chosen(key: str) -> Literal["this_call", "earlier_call"] | None:
         return "this_call" if key in named else "earlier_call" if key in app.compute_choice else None
@@ -57,7 +57,7 @@ def _block_terms(app: AppCtx, rt: ShapeRuntime, *, named: Collection[str] = ()) 
     nodes = _block_nodes(rt, app) if "nodes_per_block" in sent else None  # not sent: the facility's own size
     walltime = str(uec["walltime"]) if "walltime" in sent else None
     secs = _parse_hhmmss(walltime)
-    size, shape = _block_size(app, uec, sent)
+    size, shape = block_size(app, uec, sent)
     cost = resources.charge(size, shape, secs) if nodes is not None else None
     size_source: SizeSource
     if size.proposed:   # its cores are hpc-bridge's proposal, whatever else this call named (the node count)
@@ -108,26 +108,26 @@ def _size_why(size: resources.Size, app: AppCtx) -> str | None:
     return None
 
 
-def _block_size(app: AppCtx, uec: Mapping[str, Any],
+def block_size(app: AppCtx, uec: Mapping[str, Any],
                 sent: Collection[str] | None = None) -> tuple[resources.Size, PartitionShape | None]:
     """What a block of the compute config `uec` gets on the bound facility (resources.effective) and its partition's
     shape: hpc-bridge's own template sizes it by what discovery saw (`SlurmFacility.block_size`); a facility endpoint by
-    the keys it actually receives (`sent`, `_wire_keys`); anything else only by its node count."""
+    the keys it actually receives (`sent`, `wire_keys`); anything else only by its node count."""
     fac = app.facility
     shape = resources.shape_of(getattr(fac, "partitions", None), uec.get("partition"))
     size_of = getattr(fac, "block_size", None)
     if callable(size_of):   # SlurmFacility, MEPFacility: what their wire sends, read back in hpc-bridge's names
         return size_of(dict(uec)), shape
     if not _has_login_shape(app):
-        keys = _wire_keys(app, dict(uec)) if sent is None else set(sent)
+        keys = wire_keys(app, dict(uec)) if sent is None else set(sent)
         return resources.effective({k: v for k, v in uec.items() if k in keys}, shape, channel="mep",
                                    scheduler=getattr(fac, "scheduler", None)), shape
     return resources.effective(uec, shape, channel="other"), shape
 
 
-def _size_key(app: AppCtx, uec: Mapping[str, Any]) -> tuple[Any, ...]:
+def size_key(app: AppCtx, uec: Mapping[str, Any]) -> tuple[Any, ...]:
     """What a block of `uec` holds on the bound facility, comparable (resources.Size.key)."""
-    return _block_size(app, uec)[0].key()
+    return block_size(app, uec)[0].key()
 
 
 def _size_channel(app: AppCtx) -> resources.Channel:
@@ -136,7 +136,7 @@ def _size_channel(app: AppCtx) -> resources.Channel:
     return "ssh" if callable(getattr(app.facility, "block_size", None)) else "other"
 
 
-def _size_refusal(app: AppCtx, uec: Mapping[str, Any], updates: Mapping[str, Any],
+def size_refusal(app: AppCtx, uec: Mapping[str, Any], updates: Mapping[str, Any],
                   named: Collection[str]) -> str | None:
     """Why a resource request (resources.requested's `updates`, or a partition switch, on the compute config `uec` as it
     would be after the call) is refused — nothing is set or started then — or None:
@@ -190,23 +190,23 @@ def _size_refusal(app: AppCtx, uec: Mapping[str, Any], updates: Mapping[str, Any
                 "Nothing in this call was set or started.")
     shape = resources.shape_of(getattr(fac, "partitions", None), uec.get("partition"))
     chosen = {k for k in resources.SIZE_KEYS if k in app.compute_choice}
-    return resources.refusal(uec, shape, named=named, word=_queue_word(app),
+    return resources.refusal(uec, shape, named=named, word=queue_word(app),
                              partitions=getattr(fac, "partitions", None) or (), channel=channel, chosen=chosen)
 
 
-def _queue_word(app: AppCtx) -> str:
+def queue_word(app: AppCtx) -> str:
     """'queue' on PBS, 'partition' elsewhere — the facility's own word for it."""
     fac = app.facility
     sched = getattr(fac, "scheduler", None) or getattr(getattr(fac, "profile", None), "scheduler", None)
     return "queue" if sched == "pbs" else "partition"
 
 
-def _key(app: AppCtx | None, rt: ShapeRuntime) -> tuple[Any, ...]:
+def block_key(app: AppCtx | None, rt: ShapeRuntime) -> tuple[Any, ...]:
     """The block's terms as warmth._block_key compares them: partition, account, and what the block holds."""
     uec = rt.user_endpoint_config
-    return uec.get("partition"), uec.get("account"), (_size_key(app, uec) if app is not None else None)
+    return uec.get("partition"), uec.get("account"), (size_key(app, uec) if app is not None else None)
 
 
-def _size_moved(app: AppCtx | None, old: tuple[Any, ...], rt: ShapeRuntime) -> bool:
+def size_moved(app: AppCtx | None, old: tuple[Any, ...], rt: ShapeRuntime) -> bool:
     size = old[2] if len(old) > 2 else None
-    return app is not None and size is not None and size != _size_key(app, rt.user_endpoint_config)
+    return app is not None and size is not None and size != size_key(app, rt.user_endpoint_config)

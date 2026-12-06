@@ -12,7 +12,7 @@ from typing import Any
 from .. import config, resources
 from ..context import AppCtx, LeftBlock, SeenPilots, ShapeRuntime, _has_login_shape
 from ..models import BlockTerms
-from ..terms import _block_terms, _key, _queue_word, _size_key, _size_moved, _wire_keys
+from ..terms import block_key, block_terms, queue_word, size_key, size_moved, wire_keys
 from .phrases import _ago, _idle_window_text, _left_block_clause, _skipped_end, _terms
 
 
@@ -20,9 +20,9 @@ def _dropped_term_notice(app: AppCtx, key: str, value: str) -> str | None:
     """A partition or account the bound facility would drop at the wire (a facility endpoint whose published schema has
     no such setting): refuse to set it — the block would run on the facility's own default while hpc-bridge said
     otherwise. None when the facility takes it."""
-    if key in _wire_keys(app, {key: value, "compute": True}):
+    if key in wire_keys(app, {key: value, "compute": True}):
         return None
-    word = "account" if key == "account" else _queue_word(app)
+    word = "account" if key == "account" else queue_word(app)
     wire = (getattr(app.facility, "key_map", None) or {}).get(key, key)
     return (f"this facility's endpoint takes no {word}: its published template has no `{wire}` setting, so "
             f"{value!r} would be dropped on the way and the facility's own default used. Nothing in this call was set "
@@ -58,7 +58,7 @@ def _terms_line(app: AppCtx, t: BlockTerms, *, compute_note: bool = True, lead: 
     ensure_endpoint_up, run_shell and connect_facility, so the question to the user can name them — then, where the
     account is missing, where the user finds it (`_hint_sentence`). On a facility endpoint it adds what compute-only
     means for spend (`compute_note`; connect's own notice already says it)."""
-    word = _queue_word(app)
+    word = queue_word(app)
     where = (f"{word} '{t.queue}' ({_QUEUE_FROM.get(t.queue_source, t.queue_source)})" if t.queue
              else f"the facility's default {word} (hpc-bridge sends none)")
     profile = getattr(app.facility, "profile", None)
@@ -100,7 +100,7 @@ def _terms_line(app: AppCtx, t: BlockTerms, *, compute_note: bool = True, lead: 
 def _size_sentence(app: AppCtx, t: BlockTerms) -> str:
     """What the block's size means, after its terms: a slice hpc-bridge proposes on a per-core partition (D3: the user
     confirms or changes it), a whole node because the partition gives only those, and what N > 1 nodes is (D2)."""
-    word = _queue_word(app)
+    word = queue_word(app)
     out = ""
     if t.size_source == "proposed":
         out += (f"The size is hpc-bridge's proposal for this per-core {word}, a slice and not the whole node: ask the "
@@ -130,7 +130,7 @@ def _memory_cores_sentence(app: AppCtx, t: BlockTerms) -> str:
     and bill more cores than asked (nothing is guessed)."""
     if t.memory_gb is None or t.memory_default or t.whole_node is True:
         return ""
-    word = _queue_word(app)
+    word = queue_word(app)
     basis = t.charge_basis or ""
     if t.cores_asked is not None and t.cores_per_node and t.memory_share_mb:
         if "memory share" in basis:
@@ -165,7 +165,7 @@ def _connect_terms_note(app: AppCtx, terms: BlockTerms | None, *, listed: bool =
                 "have not said (the account to charge where one is needed, and whether the default partition is OK); "
                 "their yes is the spend confirmation: send it with their answer in one call, "
                 "ensure_endpoint_up(account=…, partition=…, confirm_spend=True).")
-    word = _queue_word(app)
+    word = queue_word(app)
     asks: list[str] = []
     args: list[str] = []
     # never ask for (or offer to send) what the facility would drop at the wire: it would only be refused
@@ -206,7 +206,7 @@ def _needs_confirmation_notice(app: AppCtx, rt: ShapeRuntime, terms: BlockTerms 
     spend is asked again if it is, then what to do. After a reap a check found (`reap_kicked`), a replacement may
     already be starting, so it does not say nothing was started. The size is the block's own (its config), not the
     never-set profile default (review 2026-09-05 #6b)."""
-    terms = terms or _block_terms(app, rt)
+    terms = terms or block_terms(app, rt)
     started = "Spend not yet confirmed. " if rt.reap_kicked else "Spend not yet confirmed: nothing was started. "
     return _terms_line(app, terms) + _reask_prefix(app, rt) + started + _spend_floor_guidance(app, terms)
 
@@ -218,7 +218,7 @@ def _reask_prefix(app: AppCtx | None, rt: ShapeRuntime | None) -> str:
     if rt is None:
         return ""
     out = ""
-    word = _queue_word(app) if app is not None else "partition"
+    word = queue_word(app) if app is not None else "partition"
     left = rt.switch_left if app is not None and _still_left(app, rt.switch_left) else None
     if rt.resized:   # warmth._provision: the size read again once the template was known is not the one confirmed
         out += f"Confirm spend again with the user: {rt.resized}; nothing was started. "
@@ -226,7 +226,7 @@ def _reask_prefix(app: AppCtx | None, rt: ShapeRuntime | None) -> str:
         cause, partition, account, by_scheduler = rt.rejected
         uec = rt.user_endpoint_config
         same = ((partition, account) == (uec.get("partition"), uec.get("account"))
-                and (app is None or rt.rejected_size in (None, _size_key(app, uec))))
+                and (app is None or rt.rejected_size in (None, size_key(app, uec))))
         if not by_scheduler:   # it failed, and not by the scheduler refusing these terms
             out = (f"Confirm spend again with the user: the last block submission failed, on "
                    f"{_terms(partition, account, word)} ({cause}), and not because the scheduler refused these terms; "
@@ -244,7 +244,7 @@ def _reask_prefix(app: AppCtx | None, rt: ShapeRuntime | None) -> str:
         out += (f"Confirm spend again with the user: {rt.reaped}. The earlier confirmation covered that block only; "
                 f"{bills}. ")
     if rt.switched_terms is not None:
-        if rt.switched_terms == _key(app, rt):
+        if rt.switched_terms == block_key(app, rt):
             return out + (f"Confirm spend again with the user: a {_changed(app, rt.switched_terms, rt, back=True)} "
                           "switch dropped the confirmation, and the terms are back to the ones it covered "
                           f"({_old_terms(app, rt.switched_terms, rt)}). Confirming "
@@ -252,7 +252,7 @@ def _reask_prefix(app: AppCtx | None, rt: ShapeRuntime | None) -> str:
         out += (f"Confirm spend again with the user: the {_changed(app, rt.switched_terms, rt)} has changed since "
                 "spend was confirmed, and that is a different block (the earlier confirmation covered only the one on "
                 f"{_old_terms(app, rt.switched_terms, rt)}). ")
-    elif rt.reap_terms is not None and rt.reap_terms != _key(app, rt):  # a switch since
+    elif rt.reap_terms is not None and rt.reap_terms != block_key(app, rt):  # a switch since
         out += (f"The {_changed(app, rt.reap_terms, rt)} was switched since, so a confirmation now starts a block on "
                 "the new terms. ")
     if app is not None and (rt.switched_terms is not None or left is not None):
@@ -314,7 +314,7 @@ def _switch_fate(app: AppCtx, left: LeftBlock | None, *, confirmed: bool, rt: Sh
                     f"endpoint, {'that one and ' if held else ''}this new one included. ")
         return (f"Nothing cancels the previous block on a switch, even one still queued: {fate}. To end it now, call "
                 "stop_endpoint before confirming the new block: it cancels this endpoint's blocks and keeps the new "
-                f"{_queue_word(app)}, account and size for the next one. ")
+                f"{queue_word(app)}, account and size for the next one. ")
     if left is None:
         return ""
     clause = _left_block_clause(left, getattr(app.facility, "scheduler", None), subject="that block")
@@ -325,7 +325,7 @@ def _switch_receipt(app: AppCtx, rt: ShapeRuntime) -> str:
     this confirmation covers, and what became of it — no needs_confirmation answer told it. Empty when there was no
     confirmed block to move from, or the terms are back to the ones it covered."""
     terms = rt.switched_terms
-    if terms is None or terms == _key(app, rt):
+    if terms is None or terms == block_key(app, rt):
         return ""
     return (f"This confirmation is for a new block: the {_changed(app, terms, rt)} changed from "
             f"{_old_terms(app, terms, rt)}. " + _switch_fate(app, rt.switch_left, confirmed=True, rt=rt))
@@ -334,7 +334,7 @@ def _rejected_switch_note(app: AppCtx, rt: ShapeRuntime, switched: tuple[Any, ..
     """For the call that switched the partition or account, confirmed and met a REJECTED submission at once: no new
     block exists, so not `_switch_receipt` ("…this new one included") — only what became of the old terms' block, which
     nothing cancels on a switch. Empty when nothing was switched, or the terms are back to the old ones."""
-    if switched is None or switched == _key(app, rt):
+    if switched is None or switched == block_key(app, rt):
         return ""
     return (f"The {_changed(app, switched, rt)} changed from {_old_terms(app, switched, rt)} in this call. "
             + _switch_fate(app, rt.switch_left, confirmed=False, rt=rt))
@@ -344,17 +344,17 @@ def _changed(app: AppCtx | None, old: tuple[Any, ...], rt: ShapeRuntime, *, back
     """What a switch moved, in the words the notices always used: "partition or account" — "…, account or size" when
     the block's size is among what changed (or, `back`, among what the switches since the confirmation moved:
     `rt.switched_size`)."""
-    word = _queue_word(app) if app is not None else "partition"
-    moved = rt.switched_size if back else _size_moved(app, old, rt)
+    word = queue_word(app) if app is not None else "partition"
+    moved = rt.switched_size if back else size_moved(app, old, rt)
     return f"{word}, account or size" if moved else f"{word} or account"
 
 
 def _old_terms(app: AppCtx | None, old: tuple[Any, ...], rt: ShapeRuntime | None = None) -> str:
     """The terms a switch moved away from: the partition and account, and the block's size where the size moved."""
-    word = _queue_word(app) if app is not None else "partition"
+    word = queue_word(app) if app is not None else "partition"
     out = _terms(old[0], old[1], word)
     size = old[2] if len(old) > 2 and old[2] is not None else None
-    if size is not None and rt is not None and (_size_moved(app, old, rt) or rt.switched_size):
+    if size is not None and rt is not None and (size_moved(app, old, rt) or rt.switched_size):
         nodes, whole, cores, mem, gpus = size
         out += ", " + resources.size_words(nodes=nodes, whole_node=whole, cores=cores, memory_gb=mem,
                                            memory_default=False, gpus=gpus)

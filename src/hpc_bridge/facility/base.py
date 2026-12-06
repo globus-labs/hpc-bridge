@@ -66,7 +66,7 @@ class ConfigStepFailed(RuntimeError):
     prefix). Raised only when ssh itself got through — never for its own exit status 255, nor a negative one (the local
     ssh killed by a signal) — so the login node ran the configuration and refused it. `said`: the step's own last
     meaningful line (`last_said`), what an explanation quotes; `tail`: its last few (`said_tail`), which
-    `notices._failure_of_the_config` reads to keep one that failed for the network, a timeout, Globus, the login node's
+    `_failure_of_the_config` (below) reads to keep one that failed for the network, a timeout, Globus, the login node's
     own state or its filesystem; connect drops a details= configuration for the rest (connect._drop_failed_details)."""
 
     def __init__(self, message: str, *, said: str | None = None, tail: str | None = None) -> None:

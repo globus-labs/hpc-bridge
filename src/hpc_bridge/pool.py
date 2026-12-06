@@ -76,7 +76,7 @@ from .models import (
 )
 from .notices.phrases import _skipped_end
 from .scheduler_ops import _GC_DIR, _release_cmd, _scope_sh
-from .terms import _block_size
+from .terms import block_size
 
 CAMP_ID = re.compile(r"^camp-[0-9a-f]{12}$")
 STATES = ("open", "paused", "aborting", "closed")
@@ -808,7 +808,7 @@ def _plan(app: AppCtx, spec: PoolSpec, deadline: float, backstop: str | None) ->
     if not _has_login_shape(app):
         return _facility_plan(app, spec, deadline, backstop)
     probe = _pool_uec(app, spec, workers=None, idle_s=POOL_IDLE_S)
-    size, shape = _block_size(app, probe)
+    size, shape = block_size(app, probe)
     sched = scheduler_of(app)
     got = resources.rate_of(size, shape, sched)
     if got is None or not got[0]:
@@ -1051,7 +1051,7 @@ def _facility_plan(app: AppCtx, spec: PoolSpec, deadline: float, backstop: str |
         raise PoolRefusal(f"gpus={spec.gpus}: a node of queue {partition!r} has {node_gpus} GPUs — ask for gpus="
                           f"{node_gpus} or fewer (one worker each)")
     fit = fit_facility_pool(app, spec, pool_token=None, min_charge_h=min_h)
-    size, _shape = _block_size(app, fit.runtime)
+    size, _shape = block_size(app, fit.runtime)
     got = resources.rate_of(size, shape, fit.scheduler)
     # none known (a whole node whose cores are not): its one node an hour — nothing meters a facility pool's blocks in
     # another unit, so the envelope opens in node-hours
