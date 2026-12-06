@@ -1176,6 +1176,8 @@ async def open_campaign(app: AppCtx, *, pool: Any = None, envelope: Any = None, 
                                      or not all(isinstance(x, str) and NATIVE_ID.fullmatch(x) for x in exclude_jobs)):
         return _refused("invalid", "Refused, nothing was opened: exclude_jobs is a list of scheduler job ids (the ones "
                                    "the notice names)")
+    if (own := jobs.own_block_refusal(app, exclude_jobs)) is not None:
+        return _refused("invalid", f"Refused, nothing was opened: {own}")
     if campaign_id is not None:
         if exclude_jobs:
             return _refused("invalid", "Refused, nothing was resumed: exclude_jobs goes with a new campaign's open, "

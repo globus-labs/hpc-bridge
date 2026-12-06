@@ -137,14 +137,19 @@ def unledgered_rows(e: dict[str, Any]) -> list[dict[str, Any]]:
 def _other_unit_words(other: list[dict[str, Any]], unit: str, *, call: str | None) -> str:
     """Why nothing more is admitted, and the ways out that exist: `call`, the tool being answered, when it takes
     exclude_jobs (submit_job, open_campaign); None for one that does not (a compute block's admission)."""
-    ids = ", ".join(f"{u['native_id']} ({u.get('name') or '?'}, {u.get('unit')})" for u in other)
+    ids = ", ".join(f"{u['native_id']} ({u.get('name') or '?'}, {u.get('unit')}"
+                    + (": the session's compute block" if u.get("session_block") else "") + ")" for u in other)
     way = (f"call {call} again with exclude_jobs=[its id] and their yes (confirm_spend=True)" if call else
            "the next submit_job or open_campaign can exclude it with their yes (exclude_jobs=[its id], "
            "confirm_spend=True); this call takes no exclude_jobs")
-    return (f"the meter counts job(s) hpc-bridge did not start, on a queue counted in another unit than this "
-            f"envelope's {unit} — {ids} — and the two are never added together nor converted, so nothing more is "
-            "admitted while they can bill: wait for them to end, or ask the user to cancel them; if the user says one "
-            f"is not hpc-bridge's to count, {way}")
+    # the session's own block is counted, never excluded (sweep 2026-12-06, P1): only the others get that way out
+    theirs = any(not u.get("session_block") for u in other)
+    own = any(u.get("session_block") for u in other)
+    return (f"the meter counts job(s){' hpc-bridge did not start' if not own else ''}, on a queue counted in another "
+            f"unit than this envelope's {unit} — {ids} — and the two are never added together nor converted, so "
+            "nothing more is admitted while they can bill: wait for them to end, or ask the user to cancel them"
+            + (f"; if the user says one is not hpc-bridge's to count, {way}" if theirs else "")
+            + ("; the session's own compute block is never excluded: stop_endpoint releases it" if own else ""))
 
 
 def close_words(e: dict[str, Any]) -> str:
@@ -532,7 +537,9 @@ def envelope_info(app: AppCtx, e: dict[str, Any], *, state: str | None = None) -
     led = _ledger(app)
     jobs = [j for j in led.jobs(envelope_id=e["id"]) if j.get("state") != "refused"]
     held = sum(job_hold(j) for j in jobs) + float(e.get("unledgered_hold") or 0.0)
-    un = unledgered_rows(e)
+    # marked again as it is shown: a block the session learnt of after the last reading (a probe since) is named as
+    # the session's, never as a job to exclude
+    un = _mark_session_blocks(app, unledgered_rows(e))
     spent = sum(float(j.get("charged") or 0) for j in jobs) + sum(
         float(u.get("charged") or 0) for u in _counted(un, e.get("unit") or UNIT))
     cap = float(e["cap"])
@@ -604,15 +611,30 @@ def _unledgered_note(info: EnvelopeInfo) -> str:
 
 def session_blocks(app: AppCtx) -> set[str]:
     """The scheduler jobs that are this session's own compute blocks on the bound endpoint (their base ids): every job
-    a check of ours proved up there (`job_seen_since`), each shape's confirmed or presumed block, and the blocks a stop
-    or switch left (`left_blocks`). A block confirmed while an envelope is open is that envelope's reservation
-    (`_link_block`); one confirmed before is counted as a job hpc-bridge did not start, and named for what it is."""
+    a check of ours proved up there (`job_seen_since`), every pilot a cold-block probe named for a billed block while
+    it provisioned (`session_pilots`: the answer's block_job_id, before any worker answered — sweep 2026-12-06, P1),
+    each shape's confirmed or presumed block, and the blocks a stop or switch left (`left_blocks`). A block confirmed
+    while an envelope is open is that envelope's reservation (`_link_block`); one confirmed before is counted beside
+    the jobs hpc-bridge did not start, named for what it is, and never excluded (`own_block_refusal`)."""
     eid = app.state.endpoint_id
     jobs = {j for (e, j) in app.job_seen_since if e == eid}
+    jobs |= {j for (e, j) in app.session_pilots if e == eid}
     for rt in app.shapes.values():
         jobs |= {j for j in (rt.block.job, rt.presumed.job) if j}
     jobs |= {lb.job for lb in app.left_blocks if lb.job and lb.endpoint_id == eid}
     return {_base(j) for j in jobs if j}
+
+
+def own_block_refusal(app: AppCtx, ids: list[str] | None) -> str | None:
+    """Why exclude_jobs cannot take `ids`, or None: one of them is this session's own compute block (`session_blocks`),
+    which bills the same allocation — the user's yes never stops counting it (sweep 2026-12-06, P1: the provisioning
+    block was offered for exclusion, and nothing refused it)."""
+    mine = session_blocks(app)
+    own = [x for x in ids or [] if _base(x) in mine]
+    if not own:
+        return None
+    return ("; ".join(f"job {x} is this session's own block: it is counted, and is never excluded" for x in own)
+            + " — leave it out of exclude_jobs (stop_endpoint releases the block)")
 
 
 def _mark_session_blocks(app: AppCtx, un: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -1334,6 +1356,8 @@ async def submit_job(app: AppCtx, *, command: Any = None, session_id: str = "def
     if exclude_jobs is not None and (not isinstance(exclude_jobs, list)
                                      or not all(isinstance(x, str) and NATIVE_ID.fullmatch(x) for x in exclude_jobs)):
         return _refused("exclude_jobs is a list of scheduler job ids (the ones the notice names)")
+    if (own := own_block_refusal(app, exclude_jobs)) is not None:
+        return _refused(own)
     try:
         req = EnvelopeRequest.model_validate(envelope or {})
     except ValueError as exc:

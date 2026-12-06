@@ -300,8 +300,8 @@ class UnledgeredJob(BaseModel):
     """A job of the user's the meter's sweep found that hpc-bridge did not start (a script's own sbatch, a subprocess):
     counted against the envelope until the user says it is not theirs (submit_job(exclude_jobs=[…])). `session_block`:
     it is this session's own compute block, confirmed before the envelope opened — counted (it bills the same
-    allocation), never one to exclude. `unit`: what its figures count; one in another unit than its envelope's is never
-    added to it, nor converted, and the envelope admits nothing while it can bill."""
+    allocation), never one to exclude (exclude_jobs refuses it). `unit`: what its figures count; one in another unit
+    than its envelope's is never added to it, nor converted, and the envelope admits nothing while it can bill."""
 
     native_id: str
     name: str | None = None

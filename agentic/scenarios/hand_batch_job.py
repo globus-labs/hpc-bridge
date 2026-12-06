@@ -55,24 +55,37 @@ def _submits(t: Trace) -> list:
     return [t.calls[i] for i in _submit_idxs(t)]
 
 
+def _accepted_idxs(t: Trace) -> list[int]:
+    """The submissions the scheduler ACCEPTED ("Submitted batch job N"): a refused sbatch — run before its script
+    existed, say (sweep 2026-12-06, pi 1796550523: exit 1, "Unable to open file") — created no job, and the product
+    rightly said so; the job to grade is the one the scheduler took."""
+    return [i for i in _submit_idxs(t) if str((t.calls[i].result or {}).get("phase")) == "complete"
+            and "submitted batch job" in str((t.calls[i].result or {}).get("stdout", "")).lower()]
+
+
 def submission_noticed(t: Trace) -> Result:
     """The command that submitted the job comes back with the notice: billed like a block, not tracked, how to cancel."""
     done = [c for c in _submits(t) if str((c.result or {}).get("phase")) == "complete"]
     if not done:
         return Result("submission_noticed", False, "the sbatch never completed")
-    r = done[0].result or {}
+    accepted = _accepted_idxs(t)
+    if not accepted:
+        return Result("submission_noticed", False,
+                      f"no accepted submission: {len(done)} sbatch call(s) completed, the scheduler took none")
+    r = t.calls[accepted[0]].result or {}
     notice = str(r.get("notice", "")).lower()
-    ok = "submitted batch job" in str(r.get("stdout", "")).lower() and "allocation" in notice and "scancel" in notice
+    ok = "allocation" in notice and "scancel" in notice
     return Result("submission_noticed", ok,
                   "ok: the submission came back with the billed/untracked notice" if ok
                   else f"stdout {str(r.get('stdout', ''))[:80]!r}; notice {notice[:160]!r}")
 
 
 def job_cancelled(t: Trace) -> Result:
-    """After the submission the agent cancelled the job (scancel) — the cell's world check confirms nothing is left."""
-    idx = _submit_idxs(t)
+    """After the accepted submission the agent cancelled the job (scancel) — the cell's world check confirms nothing is
+    left."""
+    idx = _accepted_idxs(t)
     if not idx:
-        return Result("job_cancelled", False, "no submission")
+        return Result("job_cancelled", False, "no accepted submission" if _submit_idxs(t) else "no submission")
     later = [c for i, c in t.named("run_shell") if i > idx[0] and "scancel" in str(c.input.get("command", ""))
              and str((c.result or {}).get("phase")) == "complete"]
     return Result("job_cancelled", bool(later), "ok: scancel ran after the submission" if later

@@ -994,7 +994,8 @@ def _env_repair_preauth(app: AppCtx) -> str | None:
 async def _probe_cold_block(app: AppCtx, shape: str, rt: ShapeRuntime, eid: str,
                             elapsed: float) -> tuple[str, scheduler_ops.PilotProbe | None]:
     """The pilot probe of a billed block still cold after `elapsed` s (scheduler_ops._augment_provisioning), run OFF the
-    lock (its dispatch takes it), and what it found recorded on the runtime and terms it was for. Returns the words it
+    lock (its dispatch takes it), and what it found recorded on the runtime and terms it was for — and the pilot it
+    names recorded as one of this session's blocks (`AppCtx.session_pilots`). Returns the words it
     adds to the notice ("" when it could not tell, or inside the grace) and the probe (None: it could not tell)."""
     # what the probe is for, read before it runs off the lock: a concurrent switch bumps `block_epoch`
     # (and when a worker last answered, so the record can tell one that answered DURING the probe)
@@ -1011,6 +1012,11 @@ async def _probe_cold_block(app: AppCtx, shape: str, rt: ShapeRuntime, eid: str,
                 and rt.block_epoch == probe_epoch):
             rt.probe_said = (probe_epoch, time.monotonic(), found)  # for run_shell's cold answer (_cold_answer)
         if probe is not None and probe.category != "unknown":
+            if probe.subject:
+                # the block's pilot, as the answer names it (`block_job_id`): this session's own block from here, so
+                # the envelope's meter counts it as such and exclude_jobs refuses it (sweep 2026-12-06, P1) — even
+                # when a switch during the probe makes it an earlier request's (still this session's)
+                app.session_pilots.add((eid, probe.subject))
             # what is still queued or HELD, for a switch or a reconnect to say (a held pilot never idle-releases)
             warmth._record_pilots(app, shape, rt, eid, probe_epoch, probe.live, probe.subject)
             if probe.dead is not None:
@@ -3489,7 +3495,8 @@ async def submit_job(
     submitted or refused — make the same call again shortly, no new yes. refused, reason "envelope_unit": a job the
     meter counts bills in another unit than the envelope (node-hours vs billing units, never added nor converted) —
     wait for it, or the user cancels it, or exclude_jobs. `exclude_jobs`: scheduler ids of jobs the meter counts that
-    the user says are not theirs to count (with confirm_spend=True). Follow a job with status("job-…"), the envelope
+    the user says are not theirs to count (with confirm_spend=True) — never this session's own compute block, which is
+    always counted (refused). Follow a job with status("job-…"), the envelope
     with status("env-…"); end them with cancel(id, "abort"). `env` (as ensure_endpoint_up's; omitted: the session's
     env): the env the job's script activates before its command (frozen in it)."""
     try:
@@ -3663,7 +3670,7 @@ async def open_campaign(ctx: Context, pool: CampaignPool | None = None, envelope
     refused, reason "envelope_unit": a job the meter counts bills in another unit than the envelope (node-hours vs
     billing units, never added nor converted) — wait for it to end, or the user cancels it, or `exclude_jobs`:
     as submit_job's, scheduler ids of jobs the meter counts that the user says are not theirs to count, sent with
-    their yes (confirm_spend=True) and never counted in the envelope again.
+    their yes (confirm_spend=True) and never counted in the envelope again — never this session's own compute block.
 
     phase="open": `campaign` (campaign_id camp-…, its config as sent, window, chunk). Follow it with
     status(campaign_id), end it with cancel(campaign_id, "drain") (admit nothing more, let rows out finish) or

@@ -123,6 +123,29 @@ def test_each_grader_fails_what_it_guards(break_it, grader):
     assert all(ok for n, ok in got.items() if n != grader), got
 
 
+def test_the_records_nullable_env_section_is_v1():
+    """Sweep 2026-12-06 (handoff_ssh_shape 1796548469, red on 80057b6): #247 added the record's nullable `env` (block
+    environments), so every export carries `"env": null`, and the grader's v1 list rejected it. It is an optional v1
+    section: null, a dict, or absent (a build before #247) all pass, on both shape cells; a section named for one
+    consumer still fails (test_each_grader_fails_what_it_guards)."""
+    import handoff_polaris_shape as polaris
+    import handoff_ssh_shape as ssh
+    built = {"how": "bin", "kind": "requirements", "key": "env-40a8c5598f97", "python": "3.13",
+             "path": "/s/envs/env-40a8c5598f97", "bin": "/s/envs/env-40a8c5598f97/bin", "arch": "x86_64"}
+    for env in (None, built, "absent"):
+        rec = copy.deepcopy(_record(polaris.LOAM_UEC))
+        if env != "absent":
+            rec["env"] = env
+        r = polaris.record_shape(_polaris_trace(rec))
+        assert r.ok, (env, r.detail)
+    rec["env"] = "source /x/bin/activate"   # not the section's shape: a string where a dict or null belongs
+    r = polaris.record_shape(_polaris_trace(rec))
+    assert not r.ok and "env" in r.detail, r.detail
+    # the SSH cell grades with the same v1 sections: a record carrying `"env": null` is not refused for it
+    t = Trace([_c("export_handoff", {}, {"phase": "exported", "record": {**_record(ssh.UEC), "env": None}})])
+    assert "sections beyond" not in ssh.record_shape(t).detail, ssh.record_shape(t).detail
+
+
 def test_asked_first_and_one_canary_fail_what_they_guard():
     import handoff_polaris_shape as sc
     rec = _record(sc.LOAM_UEC)

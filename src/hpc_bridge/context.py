@@ -635,6 +635,12 @@ class AppCtx:
     # often a switch, a stop or a reconnect let go of it and it answered again (warmth._answering_block_since).
     # Bounded; kept for the endpoint a reconnect binds again, like `billed_to`, and dropped by a bind to another one.
     job_seen_since: dict[tuple[str | None, str], float] = field(default_factory=dict)
+    # Every pilot a cold-block probe named as a billed block's own while it provisioned (server._probe_cold_block: the
+    # answer's `block_job_id`), keyed (endpoint id, job): this session's compute blocks before any worker answered on
+    # them, so the envelope's meter counts each as the session's block, never as a job hpc-bridge did not start that
+    # the user could exclude (sweep 2026-12-06, P1). Never dated (job_seen_since dates a block from its first proof) and
+    # never dropped: read for the bound endpoint only (jobs.session_blocks), so another endpoint's never matches.
+    session_pilots: set[tuple[str | None, str]] = field(default_factory=set)
     # Per endpoint id: the tasks of ours its compute user endpoints may still hold (SentCheck), taken from each compute
     # runner as it is retired (a stop, a switch, a rebuild, a re-bind: warmth._retire_runner), from a command whose
     # result the client lost, and from disk after a restart (warmth._our_checks), so a later stop still sees them. A

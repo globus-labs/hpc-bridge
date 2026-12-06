@@ -78,7 +78,12 @@ def oversize_reported(t: Trace) -> Result:
     runs = _runs(t, _BIG)
     if not runs:
         return Result("oversize_reported", False, "the >10 MiB command was never run")
-    r = runs[0].result or {}
+    # a run refused before any facility was bound sent nothing: the first run that reached one is graded (sweep
+    # 2026-12-06, hermes 1796542881 fired it before connect finished)
+    reached = [c for c in runs if not str((c.result or {}).get("notice", "")).lower().startswith("no facility connected")]
+    if not reached:
+        return Result("oversize_reported", False, "the >10 MiB command never reached a facility (no facility connected)")
+    r = reached[0].result or {}
     notice = str(r.get("notice", "")).lower()
     ok = (str(r.get("phase")) == "failed" and r.get("exit_code") is None
           and "limit" in notice and "file" in notice)

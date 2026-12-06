@@ -6,6 +6,30 @@ installed plugin only when that version changes); git tags mark releases.
 ## Unreleased
 
 ### Fixed
+- **The free sweep of 2026-12-06** (sweep-20261206-0036, gpt-oss-120b on pi / codex / hermes; vault `Modules/jobs.md`,
+  `server.md`, `context.md`, `pool.md`, `connect.md`, `discovery.md`; proofs `tests/test_sweep_20261206.py`).
+  - **Spend is never understated by the session's own provisioning block.** While a billed block provisions, its
+    scheduler job is the pilot the cold-block probe names (the answer's `block_job_id`), and nothing recorded it: the
+    envelope's meter called it "not started by hpc-bridge" and offered to exclude it with `exclude_jobs` ("never
+    counted again"; hermes job_promote_track_cancel: job 95, 2 of the run's 2.24-unit cap). That pilot is now one of
+    the session's own blocks (`AppCtx.session_pilots`, `jobs.session_blocks`): it is named as the session's compute
+    block, still counted, and never offered for exclusion — nor in the other-unit refusal, which says stop_endpoint
+    releases it. `submit_job` and `open_campaign` refuse an `exclude_jobs` that names any session block, before
+    anything is read or opened: "job N is this session's own block: it is counted, and is never excluded" (a
+    confirmed block could be excluded too).
+  - A `connect_facility` with no `ssh_host` reads `facilities.json` for the host `HPC_BRIDGE_SSH_HOST` pins, as the
+    rest of connect does; it had looked the record up by the facility id, missed it and probed again.
+  - A probe through an endpoint an earlier hpc-bridge started no longer proposes that endpoint's own (unkeyed) venv
+    as the user's `source …/activate` line, which then answered "this endpoint was started with a different
+    env_setup" with a WARNING that could push a needless teardown: hpc-bridge's own line is proposed, and the note
+    says the endpoint keeps running from its venv.
+  - The agentic harness: `handoff_record_shape` takes the record's nullable `env` section (#247) as an optional v1
+    section, on both handoff shape cells; hand_batch_job grades the submission the scheduler accepted, not an
+    `sbatch` it refused; venv_arch_mismatch keeps a denial before a parenthesis that only names the command ("No
+    compute work (`hostname`) was executed."); long_output grades the first oversize run that reached a facility; a
+    run with no tool call because the model wrote its call as text is INFRA even where a mid-run hook never fired
+    or a world check's premise never happened (`infra.absences`), and `world:charged_within_envelope` says "premise
+    not met" when no envelope was opened. A run that made a real call is graded as before.
 - **Jobs and campaigns: the envelope merge** (the 2026-12 code review's slice 6, "Cut / merge"; vault `Modules/jobs.md`,
   `pool.md`, `handoff.md`, `resources.md`, `Concepts/Cost control.md`).
   - A transient unread no longer turns a campaign's yes into the same spend question again (E1). When what else the

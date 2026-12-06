@@ -21,6 +21,9 @@ ENFORCED_BY = "uec-bounds-only"
 V1_SECTIONS = frozenset({"schema", "version", "handoff_id", "created_at", "expires_at", "hpc_bridge_version",
                          "facility", "endpoint", "user_endpoint_config", "template", "worker", "client_requirements",
                          "terms", "validation", "release"})
+# …and the optional ones, null or a dict: `env`, the env the consumer's commands run in (#247, block environments;
+# `HandoffRecord.env`, exported as null when there is none — absent from a record a build before it wrote)
+V1_OPTIONAL = frozenset({"env"})
 _UUID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 _PBS_JOB = re.compile(r"^\d+(?:\[\d*\])?\.[A-Za-z0-9][\w.-]*$")
 _SLURM_JOB = re.compile(r"^\d+$")
@@ -192,8 +195,12 @@ def record_shape(t: Trace, *, uec: dict | None = None, scheduler: str, access: s
         why.append(f"uep_id_seen {uep!r} (manager {ep.get('manager_id')!r})")
     if not re.fullmatch(r"3\.\d+", str((rec.get("client_requirements") or {}).get("python") or "")):
         why.append(f"client_requirements.python {(rec.get('client_requirements') or {}).get('python')!r}")
-    if set(rec) != V1_SECTIONS:   # consumer-neutral: only the v1 contract's own sections, none named for a consumer
-        why.append(f"sections beyond (or missing from) v1: {sorted(set(rec) ^ V1_SECTIONS)}")
+    off = (set(rec) - V1_OPTIONAL) ^ V1_SECTIONS
+    if off:   # consumer-neutral: only the v1 contract's own sections, none named for a consumer
+        why.append(f"sections beyond (or missing from) v1: {sorted(off)}")
+    bad = sorted(k for k in V1_OPTIONAL & set(rec) if rec[k] is not None and not isinstance(rec[k], dict))
+    if bad:
+        why.append(f"optional v1 section(s) neither null nor a section: {bad}")
     if not _UUID.match(str(ep.get("manager_id") or "")) or not isinstance(terms.get("nodes_per_block"), int):
         why.append(f"a consumer cannot map endpoint.manager_id={ep.get('manager_id')!r} / "
                    f"terms.nodes_per_block={terms.get('nodes_per_block')!r}")
