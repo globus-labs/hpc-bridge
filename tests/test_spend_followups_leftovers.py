@@ -9,8 +9,13 @@
    keeps its pending cache as before (tests/test_failed_details.py pins that).
 3. One connect wrote its scheduler_options as directives twice (`binding._directive_details`, then again inside
    `_entry_from_details`): now once, on the details= rung and on the cache rung alike.
+4. `config.py` said it read every environment variable; most are read there, and each one read elsewhere is named in
+   the vault's Reference/Configuration.md ("Where these are read"), as its docstring now says.
 """
 from __future__ import annotations
+
+import re
+from pathlib import Path
 
 import pytest
 from pydantic import ValidationError
@@ -20,6 +25,8 @@ from hpc_bridge.models import NAME, FacilityDetails
 from hpc_bridge.profile import Profile
 from hpc_bridge.server import AppCtx, _ensure_endpoint_up
 from tests.fakes import FakeFacility
+
+ROOT = Path(__file__).resolve().parents[1]
 
 # ---- 1. one name rule --------------------------------------------------------------------------------------------------
 
@@ -93,3 +100,26 @@ async def test_a_connect_served_from_the_cache_writes_its_directives_once(monkey
     assert app.session_facilities["midway3"].compute.scheduler_options == "#PBS -l x=y", res
     assert "#PBS -l x=y" in (res.notice or ""), res.notice                     # the cached bare option, said back
     assert calls == ["-l x=y"], calls
+
+
+# ---- 4. where the environment variables are read ---------------------------------------------------------------------------
+
+_READS = (r'os\.environ\.get\(\s*"([A-Z][A-Z0-9_]*)"', r'os\.environ\[\s*"([A-Z][A-Z0-9_]*)"\s*\](?!\s*=[^=])',
+          r'os\.getenv\(\s*"([A-Z][A-Z0-9_]*)"')
+
+
+def test_every_variable_read_outside_config_is_named_where_the_vault_says_so():
+    read: dict[str, str] = {}
+    for p in sorted((ROOT / "src" / "hpc_bridge").rglob("*.py")):
+        if p.name == "config.py":
+            continue
+        for pat in _READS:
+            for name in re.findall(pat, p.read_text()):
+                read.setdefault(name, p.name)
+    assert "HPC_BRIDGE_ENVELOPE_MAX" in read and "HPC_BRIDGE_STATE_DIR" in read, read      # the scan finds them
+    text = (ROOT / "docs" / "hpc-bridge-vault" / "Reference" / "Configuration.md").read_text()
+    note = text.split("Where these are read", 1)[1]
+    missing = {name: where for name, where in read.items() if f"`{name}`" not in note}
+    assert not missing, f"read outside config.py but not named in Configuration.md's note: {missing}"
+    doc = (ROOT / "src" / "hpc_bridge" / "config.py").read_text().split('"""')[1]
+    assert "every environment variable" not in doc, doc                       # it never read every one

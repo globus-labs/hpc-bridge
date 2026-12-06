@@ -129,6 +129,10 @@ installed plugin only when that version changes); git tags mark releases.
   the tool counts: 14 by default, 20 with `HPC_BRIDGE_REACH=1`); `Reference/Configuration.md` names every
   environment variable the code reads; the user docs give the right defaults for `HPC_BRIDGE_CHARGE_FACTOR` (unset:
   "not known" once a billed block has run, never 0), `HPC_BRIDGE_MAX_TASK_S` and `HPC_BRIDGE_STATE_DIR`.
+- **Two docstrings say what holds**: `envs`' env build claim (one rename keeps the path from ever holding a half-built
+  env; without `flock` one interleaving of two builds is left, as the vault's `envs` note warns; it had said
+  "correctness needs no lock") and `config`'s scope (most variables are read there, the rest named in
+  `Reference/Configuration.md`; it had said "every environment variable", and a test now holds the note to the code).
 
 ## 0.1.29 — 2026-12-05 — starting reach work is opt-in (`HPC_BRIDGE_REACH=1`; 14 tools by default); swarms bound to their facility at sign-in, one meter and a durable "started" message (live on Aurora)
 
