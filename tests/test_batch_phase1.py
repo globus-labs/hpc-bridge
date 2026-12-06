@@ -2181,7 +2181,7 @@ async def test_a_switched_left_block_of_unknown_job_is_still_named_in_blocks_lef
     app, rt, _runner = await _batch_app()
     out = await _start(app, n=2)
     run = app.batches[out.batch_id]
-    rt.block_job = None
+    rt.block.job = None
     run.block_job = None
     run.switched_left.append((None, batch._now() + 300))
     left = batch._blocks_left(app, run)

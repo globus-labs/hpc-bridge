@@ -571,7 +571,7 @@ def _session_block(world, *, state: str = "RUNNING") -> str:
                               timelimit_min=60, billing=4)
     rt = server._shape_runtime(world.app, "compute")
     rt.spend_confirmed = True
-    rt.block_job = jid
+    rt.block.job = jid
     world.app.job_seen_since[(world.app.state.endpoint_id, jid)] = time.monotonic() - 300
     return jid
 

@@ -264,7 +264,7 @@ def _note_block_from_canary(app: AppCtx, run: _Run, rt: ShapeRuntime) -> None:
     c = rt.last_canary
     if c is None or not c.ok:
         return
-    if rt.block_job is not None and c.worker_job is not None and c.worker_job != rt.block_job:
+    if rt.block.job is not None and c.worker_job is not None and c.worker_job != rt.block.job:
         return
     if rt.confirmed_at is not None and c.answered_at is not None and c.answered_at < rt.confirmed_at:
         return   # an answer from before this block's confirmation: another block's
@@ -316,7 +316,7 @@ def _measured(app: AppCtx, rt: ShapeRuntime | None, run: _Run | None) -> sz.Bloc
         m = c.block_measure
         return dataclasses.replace(m, workers=c.worker_count) if m.workers is None and c.worker_count else m
     try:
-        d = ledger_of(app).block_measure(app.state.endpoint_id, uec_hash(rt), rt.block_job)
+        d = ledger_of(app).block_measure(app.state.endpoint_id, uec_hash(rt), rt.block.job)
     except LedgerError:
         return None
     return sz.BlockMeasure.from_dict(d)
@@ -774,7 +774,7 @@ async def run_batch(app: AppCtx, *, ensure_up: EnsureUp, command: str | None = N
     if env_refusal is not None:
         return env_refusal
     pre = app.shapes.get("compute")
-    approved = pre is not None and pre.spend_confirmed and pre.reaped is None
+    approved = pre is not None and pre.spend_confirmed and pre.reap.why is None
     derived: sz.DerivedBlock | None = None
     if not approved and not pilot:
         # SIZE FIRST, the sbatch way: with no block, its size comes from the rows, before any spend question
@@ -1099,7 +1099,7 @@ async def _resume(app: AppCtx, bid: str, *, ensure_up: EnsureUp, confirm_spend: 
                                         or bool(b.get("proposal")))
     # the yes is owed when the block is not confirmed, or when the batch's own record says so (a pause while it waited
     # for its size, a restart's adoption: `needs_yes`) — this process may have confirmed its block for other work
-    unconfirmed = pre is None or not pre.spend_confirmed or pre.reaped is not None or bool(b.get("needs_yes"))
+    unconfirmed = pre is None or not pre.spend_confirmed or pre.reap.why is not None or bool(b.get("needs_yes"))
     resumes = False
     if resize is not None and b["state"] == "needs_sizing":
         # the size is in: out of needs_sizing NOW, before the block is asked for (review R2-J: a block that did not
@@ -1153,11 +1153,11 @@ async def _resume(app: AppCtx, bid: str, *, ensure_up: EnsureUp, confirm_spend: 
         out.notice = (f"{bid} is paused ({b['pause_reason']}); it resumes only on the user's yes: "
                       f"run_batch(batch_id='{bid}', confirm_spend=True).{kept} " + (out.notice or "")).strip()
         return out
-    if (confirm_spend and pre is not None and pre.reaped and b["state"] in ("needs_confirmation", "needs_sizing")
+    if (confirm_spend and pre is not None and pre.reap.why and b["state"] in ("needs_confirmation", "needs_sizing")
             and "reaped" in str(b["pause_reason"] or "")):
         # the batch's own pause already told the user the block was reaped (its reason names it): this yes is for
         # the new block, given knowing the old one is gone — the first call to find the reap was the batch's
-        pre.reap_told = True
+        pre.reap.told = True
     st = await ensure_up(app, confirm_spend, size=derived)
     if derived is not None and st.status in ("needs_confirmation", "needs_account") and not _is_derived(st.block,
                                                                                                        derived):
@@ -1424,8 +1424,8 @@ def _marker_block_why_not(app: AppCtx, run: _Run) -> str | None:
     rt = app.shapes.get("compute")
     if run.runner is None or rt is None or run.rt is not rt:
         return "no confirmed block of this batch's is bound here (a restart, a stop or a switch)"
-    if not rt.spend_confirmed or rt.reaped:
-        return "the block's spend is no longer confirmed" + (f" (reaped: {rt.reaped})" if rt.reaped else "")
+    if not rt.spend_confirmed or rt.reap.why:
+        return "the block's spend is no longer confirmed" + (f" (reaped: {rt.reap.why})" if rt.reap.why else "")
     if run.runner_hash != uec_hash(rt) or (app.state.endpoint_id is not None
                                            and ledger_of(app).retired(app.state.endpoint_id, uec_hash(rt))):
         return "the block's config was retired"
@@ -1492,7 +1492,7 @@ def _blocks_left(app: AppCtx, run: _Run) -> list[BlockLeft]:
     ssh = _has_login_shape(app)
     rt = app.shapes.get("compute")
     if rt is not None and rt.spend_confirmed:
-        job = rt.block_job or run.block_job
+        job = rt.block.job or run.block_job
         how = ("stop_endpoint() releases it" if ssh else
                "the facility idle-releases it once no work is sent (nothing here can cancel it); the user's own "
                f"scancel {job} ends it now" if job else "the facility idle-releases it once no work is sent")
@@ -1661,8 +1661,8 @@ def _admit_locked(app: AppCtx, run: _Run) -> int:
         return 0
     if run.rt is None:
         run.rt = rt
-    if rt.reaped:
-        pause(app, bid, f"the block is gone (reaped): {rt.reaped}")
+    if rt.reap.why:
+        pause(app, bid, f"the block is gone (reaped): {rt.reap.why}")
         return 0
     if not rt.spend_confirmed:
         pause(app, bid, "the block's spend is no longer confirmed")
@@ -2145,7 +2145,7 @@ def _settle_result(app: AppCtx, run: _Run, index: int, attempt: int, res: Any, g
         job = "job " + wrong_block.job if wrong_block.job else "a job hpc-bridge cannot read"
         why = (f"the confirmed block (job {run.block_job or '?'}) is gone: a task of {bid} reached another block "
                f"({job}) and refused to run there")
-        if rt is not None and rt is run.rt and rt.reaped is None:
+        if rt is not None and rt is run.rt and rt.reap.why is None:
             warmth._mark_reaped(app, rt, why, warmth._release_bound(app, "compute", rt), kicked=True)
         retire_all(app, run.rt, why)
         pause(app, bid, f"the block was reaped — {why}")
@@ -2380,7 +2380,7 @@ def _learn_block(app: AppCtx, run: _Run, rep: row_engine.TaskReport) -> None:
         _learn_workers(app, run, rep.job, rep.workers)
     rt = run.rt
     if rt is not None and app.shapes.get("compute") is rt:
-        rt.warm_confirmed_at = time.monotonic()   # a worker of the block answered: liveness, as a task result is
+        rt.block.warm_confirmed_at = time.monotonic()   # a worker of the block answered: liveness, as a task result is
 
 
 def _maybe_done(app: AppCtx, run: _Run) -> None:
@@ -2725,7 +2725,7 @@ async def _evidence_for(app: AppCtx, run: _Run, job: str, keys: list[tuple[int, 
         event(run.batch_id, "batch.settle", index, attempt, "lost", reason=why)
     full = f"the block (job {job}) ended under the batch — {why}"
     if job == run.block_job and rt is not None:
-        if app.shapes.get("compute") is rt and rt.reaped is None:
+        if app.shapes.get("compute") is rt and rt.reap.why is None:
             warmth._mark_reaped(app, rt, full, warmth._release_bound(app, "compute", rt), kicked=False)
         retire_all(app, rt, full)
     if led.batch(run.batch_id)["state"] in PAUSABLE_STATES:

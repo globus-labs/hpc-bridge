@@ -64,6 +64,12 @@ installed plugin only when that version changes); git tags mark releases.
     (`cancel('env-…', 'drain')`), as an `envelope_unit` refusal does (review round 2).
   - A campaign offered again on a dead session's envelope reads the meter before it states what remains, and names
     the envelope's own unit and what still bills (it always said "billing units").
+- **`ensure_endpoint_up`'s early refusals no longer understate spend** (code review 2026-12, longfn review). No
+  facility bound, a shape the facility does not serve, and a malformed `partition` or `account` answered
+  `session_spend` 0.0 whatever the session had billed; they now say its real spend (null: not known). A malformed
+  `partition` or `account` on a shape with a block confirmed answers that block's standing state (`up`, or
+  `provisioning` until first seen warm; the spend question while unconfirmed), never `down`, which read as the block
+  gone while it billed. With no runtime for the shape yet it is still `down`.
 
 ### Changed
 - **One envelope path for jobs and campaigns** (internal; slice 6's "Cut / merge" table). `submit_job` and
@@ -100,6 +106,16 @@ installed plugin only when that version changes); git tags mark releases.
   27.5 → 25.7 KB bare and 30.5 → 28.5 KB with guard, session and env; sized (128 CPUs, 4 GPUs) 34.6 → 26.1 KB and
   37.5 → 29.0 KB. A missing file leaves the server's other tools working: `run_batch` refuses naming the file, the
   cause and the fix (reinstall), before anything is recorded or started.
+- **Long functions split into their steps** (internal; code review 2026-12, slice 1; no behaviour change).
+  `connect._connect` (370 lines) reads as `_login_gate`, `_resolve_entry`, `_rebind`, `_bring_up_login` and `_finish`.
+  `server._ensure_up_once` (331) reads as `_checked_args`, `_apply_terms`, `warmth._provision` and `_block_answer` /
+  `_finish_answer`. Its four terminal `down` answers once the terms are applied (a bring-up that raised, the conflict
+  streak at its limit, no account, a rejected submission) share one builder, `_down_status`; the other `down` answers,
+  such as the refusals before any terms are set, build their own. The stop's nine "Spend is NOT confirmed stopped"
+  texts are one table, `server._UNCONFIRMED`, keyed on the reason, word for word as before. `ShapeRuntime`'s twenty
+  fields that are set and cleared together are five records, each reset in one line: `block`, `reap`, `switch`,
+  `presumed` and `rejection` (vault `Modules/context.md`); `warm_confirmed_at` is in `block`, so a fresh `Block()`
+  clears it with the rest. Nothing of it is persisted.
 
 ### Docs
 - **An accuracy pass over the docs** (the 2026-12 code review's docs paragraph): the vault cites functions by name,

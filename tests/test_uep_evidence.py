@@ -31,6 +31,7 @@ from typing import NamedTuple
 
 import pytest
 
+from hpc_bridge.context import Block
 from hpc_bridge.lifecycle import EndpointState
 from hpc_bridge.profile import Profile
 from hpc_bridge.runner import CanaryResult
@@ -739,12 +740,13 @@ async def test_a_check_whose_user_endpoint_failed_it_and_stopped_for_good_is_dow
 @needs_posix_shell
 async def test_a_rejected_submission_whose_check_was_lost_says_nothing_was_created_and_why_it_is_settled(
         monkeypatch, tmp_path):
+    from hpc_bridge.context import Rejection
     from hpc_bridge.server import _stop_endpoint
 
     skew = _skew(monkeypatch)
     _settle_clock(monkeypatch, skew)
     app, _runner, block = await _lost_check_app(monkeypatch)
-    app.shapes["compute"].rejected = ("sbatch: error: AssocMaxSubmitJobLimit", None, None, True)   # its REJECTED answer
+    app.shapes["compute"].rejection = Rejection("sbatch: error: AssocMaxSubmitJobLimit", None, None, True)  # REJECTED
     _put_cell(tmp_path, REJECTED, block, started=_two_minutes_ago())
     _login_node(monkeypatch, tmp_path)
     res = await _stop_endpoint(app)
@@ -949,7 +951,7 @@ async def test_a_restarted_server_reads_the_block_request_back_and_settles_the_c
     restarted = AppCtx(facility=fac, profile=Profile(), state=EndpointState(endpoint_id=REJECTED.eid))
     restarted.shapes["login"] = ShapeRuntime(user_endpoint_config={"provider_type": "LocalProvider"},
                                              runner=_FakeRunner(REJECTED.eid, _Res(0, "", "")),
-                                             warm_confirmed_at=time.monotonic())
+                                             block=Block(warm_confirmed_at=time.monotonic()))
     restarted.shapes["login"].runner.lookup = lambda tid: {"pending": True, "status": "waiting-for-nodes"}
     _put_cell(tmp_path, REJECTED, block, started=_two_minutes_ago())
     log = _login_node(monkeypatch, tmp_path)

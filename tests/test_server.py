@@ -6,6 +6,7 @@ import pytest
 from globus_compute_sdk.errors import TaskExecutionFailed
 
 from hpc_bridge import binding
+from hpc_bridge.context import Block
 from hpc_bridge.lifecycle import EndpointState
 from hpc_bridge.profile import Profile
 from hpc_bridge.runner import CanaryResult
@@ -643,7 +644,7 @@ async def test_stop_releases_block_over_login_and_keeps_endpoint(monkeypatch):
     slurm_runner = _FakeRunner("eid-1", _Res(0, "", ""))
     app.shapes["compute"] = ShapeRuntime(user_endpoint_config={"compute": True}, runner=slurm_runner)
     app.shapes["login"] = ShapeRuntime(
-        user_endpoint_config={"provider_type": "LocalProvider"}, warm_confirmed_at=1.0
+        user_endpoint_config={"provider_type": "LocalProvider"}, block=Block(warm_confirmed_at=1.0)
     )
     seen = {}
 
@@ -718,9 +719,9 @@ async def test_stop_during_provisioning_is_draining_not_down(monkeypatch):
     _queued_check(slurm_runner)
     app.shapes["compute"] = ShapeRuntime(
         user_endpoint_config={"compute": True}, runner=slurm_runner,
-        spend_confirmed=True, warm_confirmed_at=None,  # requested, never confirmed running
+        spend_confirmed=True, block=Block(),  # requested, never confirmed running
     )
-    app.shapes["login"] = ShapeRuntime(user_endpoint_config={"provider_type": "LocalProvider"}, warm_confirmed_at=1.0)
+    app.shapes["login"] = ShapeRuntime(user_endpoint_config={"provider_type": "LocalProvider"}, block=Block(warm_confirmed_at=1.0))
 
     async def released_nothing(a, command, session_id="default", shape="compute"):
         return ShellOutcome(phase="complete", exit_code=0, stdout="released none\n", block_state="warm")
@@ -739,9 +740,9 @@ async def test_stop_during_provisioning_is_draining_not_down(monkeypatch):
     runner3 = _FakeRunner("eid-3", _Res(0, "", ""))
     _queued_check(runner3)
     app3.shapes["compute"] = ShapeRuntime(
-        user_endpoint_config={"compute": True}, runner=runner3, spend_confirmed=True, warm_confirmed_at=None,
+        user_endpoint_config={"compute": True}, runner=runner3, spend_confirmed=True, block=Block(),
     )
-    app3.shapes["login"] = ShapeRuntime(user_endpoint_config={"provider_type": "LocalProvider"}, warm_confirmed_at=1.0)
+    app3.shapes["login"] = ShapeRuntime(user_endpoint_config={"provider_type": "LocalProvider"}, block=Block(warm_confirmed_at=1.0))
     seq = ["released none\n", "released none\n", "released 12345\n"]  # pilot lands on the 3rd look
     runner3.lookup = lambda tid: ({"pending": True, "status": "waiting-for-nodes"} if seq else
                                   {"pending": False, "status": "failed"})
@@ -757,9 +758,9 @@ async def test_stop_during_provisioning_is_draining_not_down(monkeypatch):
     app2 = AppCtx(facility=FakeFacility(), profile=Profile(), state=EndpointState(endpoint_id="eid-2"))
     app2.shapes["compute"] = ShapeRuntime(
         user_endpoint_config={"compute": True}, runner=_FakeRunner("eid-2", _Res(0, "", "")),
-        spend_confirmed=True, warm_confirmed_at=1.0,  # was confirmed running
+        spend_confirmed=True, block=Block(warm_confirmed_at=1.0),  # was confirmed running
     )
-    app2.shapes["login"] = ShapeRuntime(user_endpoint_config={"provider_type": "LocalProvider"}, warm_confirmed_at=1.0)
+    app2.shapes["login"] = ShapeRuntime(user_endpoint_config={"provider_type": "LocalProvider"}, block=Block(warm_confirmed_at=1.0))
     monkeypatch.setattr(server, "_run_shell", released_nothing)
     assert (await _stop_endpoint(app2)).status == "down"
 
@@ -1185,7 +1186,7 @@ async def test_a_reap_found_by_a_check_then_a_switch_and_a_rejection_keeps_the_s
     runner._canary = _job_answer("112")
     assert (await _ensure_endpoint_up(app, partition="A", confirm_spend=True)).status == "up"
     rt = app.shapes["compute"]
-    rt.warm_confirmed_at -= 100
+    rt.block.warm_confirmed_at -= 100
     runner._canary = CanaryResult(ok=False, error="timeout")
     reap = await _ensure_endpoint_up(app)
     assert reap.status == "needs_confirmation" and "did not answer a check" in reap.notice
@@ -1361,8 +1362,8 @@ async def test_a_failed_scheduler_command_is_said_as_one_not_a_cold_channel(monk
     app.state = EndpointState(endpoint_id="eid-1")
     now = time.monotonic()
     app.shapes["compute"] = ShapeRuntime(user_endpoint_config={"compute": True}, runner=_FakeRunner("eid-1", _Res(0, "", "")),
-                                         spend_confirmed=True, warm_confirmed_at=now, block_since=now, block_job="112")
-    app.shapes["login"] = ShapeRuntime(user_endpoint_config={"provider_type": "LocalProvider"}, warm_confirmed_at=1.0)
+                                         spend_confirmed=True, block=Block(warm_confirmed_at=now, since=now, job="112"))
+    app.shapes["login"] = ShapeRuntime(user_endpoint_config={"provider_type": "LocalProvider"}, block=Block(warm_confirmed_at=1.0))
     _scripted_login(monkeypatch, releases=[f"release failed: {query} could not be read\n"] * 3)
     res = await _stop_endpoint(app)
     assert res.status == "draining" and res.spend_stopped is not True
@@ -1380,8 +1381,8 @@ async def test_a_pbs_release_that_could_not_cancel_an_exiting_job_keeps_what_it_
     app.state = EndpointState(endpoint_id="eid-1")
     now = time.monotonic()
     app.shapes["compute"] = ShapeRuntime(user_endpoint_config={"compute": True}, runner=_FakeRunner("eid-1", _Res(0, "", "")),
-                                         spend_confirmed=True, warm_confirmed_at=now, block_since=now, block_job="43.pbs")
-    app.shapes["login"] = ShapeRuntime(user_endpoint_config={"provider_type": "LocalProvider"}, warm_confirmed_at=1.0)
+                                         spend_confirmed=True, block=Block(warm_confirmed_at=now, since=now, job="43.pbs"))
+    app.shapes["login"] = ShapeRuntime(user_endpoint_config={"provider_type": "LocalProvider"}, block=Block(warm_confirmed_at=1.0))
     _scripted_login(monkeypatch, releases=["release failed: qdel refused 41.pbs; cancelled: 43.pbs\n"] * 3)
     res = await _stop_endpoint(app)
     assert res.status == "draining" and "'release failed: qdel refused 41.pbs; cancelled: 43.pbs'" in res.notice
@@ -1406,7 +1407,7 @@ async def test_a_dead_pilot_after_a_check_failed_with_an_error_is_recorded_and_n
     app.runner_factory = lambda eid, user_endpoint_config=None, **_kw: r
     assert (await _ensure_endpoint_up(app, confirm_spend=True)).status == "up"
     rt = app.shapes["compute"]
-    rt.warm_confirmed_at -= 100   # past the TTL
+    rt.block.warm_confirmed_at -= 100   # past the TTL
     r._canary = CanaryResult(ok=False, error="ManagerLost: the worker's manager was lost")
     _scripted_login(monkeypatch, probes=[f"F {j112} 1 x\nF {j113} 42 Job failed\n"])
     res = await _ensure_endpoint_up(app)
@@ -1475,10 +1476,10 @@ async def test_with_several_blocks_a_rejection_stops_the_clock_and_the_stop_is_d
     _shape_runtime(app, "compute").user_endpoint_config["max_blocks"] = 2
     assert (await _ensure_endpoint_up(app, confirm_spend=True)).status == "up"
     rt = app.shapes["compute"]
-    rt.warm_confirmed_at -= 100
+    rt.block.warm_confirmed_at -= 100
     r._canary = CanaryResult(ok=False, error=_SBATCH_REFUSED)
     res = await _ensure_endpoint_up(app)
-    assert res.status == "down" and rt.warm_since is None and not rt.spend_confirmed and rt.block_since is None
+    assert res.status == "down" and rt.warm_since is None and not rt.spend_confirmed and rt.block.since is None
     log = _scripted_login(monkeypatch)
     stop = await _stop_endpoint(app)
     assert stop.status == "down" and "nothing to cancel" in stop.notice and _kinds(log) == ["release"]
@@ -1531,11 +1532,11 @@ async def test_a_confirmation_over_a_block_already_up_keeps_its_user_endpoint():
     assert (await _ensure_endpoint_up(app, confirm_spend=True)).status == "up"
     rt = app.shapes["compute"]
     block = rt.user_endpoint_config["hpcb_block"]
-    rt.warm_confirmed_at -= 100
+    rt.block.warm_confirmed_at -= 100
     runner._canary = _job_answer("113")                                  # a different job answers: a kicked reap
     assert (await _ensure_endpoint_up(app)).status == "needs_confirmation"
     assert (await _ensure_endpoint_up(app, confirm_spend=True)).status == "up"
-    assert rt.user_endpoint_config["hpcb_block"] == block and rt.block_job == "113"
+    assert rt.user_endpoint_config["hpcb_block"] == block and rt.block.job == "113"
 
 
 async def test_a_block_that_idled_out_gets_a_fresh_user_endpoint_on_the_same_endpoint():
@@ -1547,12 +1548,12 @@ async def test_a_block_that_idled_out_gets_a_fresh_user_endpoint_on_the_same_end
     assert (await _ensure_endpoint_up(app, confirm_spend=True)).status == "up"
     rt = app.shapes["compute"]
     block, eid = rt.user_endpoint_config["hpcb_block"], app.state.endpoint_id
-    rt.warm_confirmed_at -= 10_000
+    rt.block.warm_confirmed_at -= 10_000
     res = await _ensure_endpoint_up(app)
     assert res.status == "needs_confirmation" and "idle-released" in res.notice
     runner._canary = _job_answer("113")
     assert (await _ensure_endpoint_up(app, confirm_spend=True)).status == "up"
-    assert rt.user_endpoint_config["hpcb_block"] != block and app.state.endpoint_id == eid and rt.block_job == "113"
+    assert rt.user_endpoint_config["hpcb_block"] != block and app.state.endpoint_id == eid and rt.block.job == "113"
 
 
 async def test_an_endpoint_whose_template_is_older_keeps_one_compute_user_endpoint():
@@ -1770,7 +1771,7 @@ async def test_a_restarted_server_still_sees_the_check_its_predecessor_sent(monk
     # its login runner's client can look the task up by id
     app2 = AppCtx(facility=app.facility, profile=Profile(), state=EndpointState(endpoint_id=eid))
     app2.shapes["login"] = ShapeRuntime(user_endpoint_config={"provider_type": "LocalProvider"}, runner=runner,
-                                        warm_confirmed_at=time.monotonic())
+                                        block=Block(warm_confirmed_at=time.monotonic()))
     _scripted_login(monkeypatch)
     stop = await _stop_endpoint(app2)
     assert not runner.checks[0].done()
@@ -1984,9 +1985,9 @@ async def test_a_kick_met_before_a_switch_does_not_keep_the_old_user_endpoint(mo
     app.runner_factory = lambda eid, user_endpoint_config=None, **_kw: runner
     assert (await _ensure_endpoint_up(app, partition="A", confirm_spend=True)).status == "up"
     rt = app.shapes["compute"]
-    rt.warm_confirmed_at -= 100
+    rt.block.warm_confirmed_at -= 100
     runner._canary = _job_answer("113")                             # a kicked reap on A
-    assert (await _ensure_endpoint_up(app)).status == "needs_confirmation" and rt.reap_kicked
+    assert (await _ensure_endpoint_up(app)).status == "needs_confirmation" and rt.reap.kicked
     block = rt.user_endpoint_config["hpcb_block"]
     assert (await _ensure_endpoint_up(app, partition="B")).status == "needs_confirmation"
     runner._canary = CanaryResult(ok=False, error="timeout")
@@ -2253,6 +2254,40 @@ async def test_the_budget_covers_a_lock_another_operation_holds(monkeypatch):
     assert "another hpc-bridge operation holds this endpoint" in res.notice and "compute" in app.shapes
 
 
+def test_a_stop_the_lock_held_off_says_so_word_for_word():
+    from hpc_bridge.server import _lock_busy_status
+
+    app = AppCtx(facility=FakeFacility(), profile=Profile())
+    tail = ("Spend is NOT confirmed stopped: another hpc-bridge operation holds this endpoint (for example a bring-up "
+            "over SSH, or a long provisioning call), and this stop could not finish within its time. Call "
+            "stop_endpoint again in a little while. The login endpoint stays online for reuse.")
+    res = _lock_busy_status(app, "eid-1", released=None)
+    assert (res.status, res.block_state, res.endpoint_id, res.notice) == ("draining", "cold", "eid-1", tail)
+    res = _lock_busy_status(app, "eid-1", released="released 4")
+    assert res.notice == "compute block released over AMQP (released 4), but " + tail
+
+
+def test_every_unconfirmed_notice_call_passes_exactly_its_templates_words():
+    # str.format is checked by neither ruff nor mypy: a word missing from a call is a KeyError only on that stop path,
+    # and a word its template never names is dropped silently. Every call passes exactly what its template names, and
+    # every reason in the table is used.
+    import ast
+    import string
+
+    from hpc_bridge import server
+
+    tree = ast.parse(Path(server.__file__).read_text())
+    calls = [n for n in ast.walk(tree)
+             if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == "_unconfirmed_notice"]
+    assert calls
+    for call in calls:
+        reason = call.args[0]
+        assert isinstance(reason, ast.Constant) and reason.value in server._UNCONFIRMED, ast.unparse(call)
+        wanted = {field for _, field, _, _ in string.Formatter().parse(server._UNCONFIRMED[reason.value]) if field}
+        assert {k.arg for k in call.keywords} == wanted, f"line {call.lineno}: {ast.unparse(call)}"
+    assert {c.args[0].value for c in calls} == set(server._UNCONFIRMED)
+
+
 async def test_the_budget_covers_the_liveness_check(monkeypatch):
     import asyncio
 
@@ -2314,7 +2349,7 @@ async def test_a_finished_command_the_service_no_longer_answers_for_never_blocks
     SentCheckStore().save("fake-eid", [_row("cmd-old", "command")])
     app = _restarted_app(monkeypatch, "fake-eid", SimpleNamespace(get_batch_result=lambda ids: {}, get_task=get_task))
     app.shapes["compute"] = ShapeRuntime(user_endpoint_config={"compute": True}, spend_confirmed=True,
-                                         block_since=time.monotonic(), block_job="77",
+                                         block=Block(since=time.monotonic(), job="77"),
                                          runner=_FakeRunner("fake-eid", _Res(0, "", "")))
     log = _scripted_login(monkeypatch, releases=["released 77\n"])
     res = await _stop_endpoint(app)
@@ -2718,8 +2753,8 @@ async def test_a_cold_release_offers_idle_release_only_when_nothing_of_ours_is_q
     app.state = EndpointState(endpoint_id="eid-1")
     now = time.monotonic()
     app.shapes["compute"] = ShapeRuntime(user_endpoint_config={"compute": True}, runner=_FakeRunner("eid-1", _Res(0, "", "")),
-                                         spend_confirmed=True, warm_confirmed_at=now, block_since=now, block_job="112")
-    app.shapes["login"] = ShapeRuntime(user_endpoint_config={"provider_type": "LocalProvider"}, warm_confirmed_at=1.0)
+                                         spend_confirmed=True, block=Block(warm_confirmed_at=now, since=now, job="112"))
+    app.shapes["login"] = ShapeRuntime(user_endpoint_config={"provider_type": "LocalProvider"}, block=Block(warm_confirmed_at=1.0))
     _scripted_login(monkeypatch, releases=[None] * 3)
     res = await _stop_endpoint(app)
     assert res.status == "draining" and "idle-release will reclaim it" not in res.notice
@@ -2919,7 +2954,7 @@ async def test_stop_dispatches_pbs_release_cmd_when_facility_scheduler_is_pbs(mo
 
     app = AppCtx(facility=_PbsFacility(), profile=Profile(), state=EndpointState(endpoint_id="eid-1"))
     app.shapes["compute"] = ShapeRuntime(user_endpoint_config={"compute": True}, runner=_FakeRunner("eid-1", _Res(0, "", "")))
-    app.shapes["login"] = ShapeRuntime(user_endpoint_config={"provider_type": "LocalProvider"}, warm_confirmed_at=1.0)
+    app.shapes["login"] = ShapeRuntime(user_endpoint_config={"provider_type": "LocalProvider"}, block=Block(warm_confirmed_at=1.0))
     seen = {}
 
     async def fake_run_shell(a, command, session_id="default", shape="compute"):
@@ -3407,6 +3442,52 @@ async def test_ensure_endpoint_up_rejects_invalid_partition():
     assert "compute" not in app.shapes  # no shape state was mutated
 
 
+def _billing_app(facility, factor):
+    """A session that has already billed (3 node-hours banked) with a confirmed compute block up and billing now."""
+    from hpc_bridge.context import ShapeRuntime
+
+    app = AppCtx(facility=facility, profile=Profile(), charge_factor=factor)
+    now = time.monotonic()
+    rt = ShapeRuntime(user_endpoint_config={"compute": True, "provider_type": "SlurmProvider", "nodes_per_block": 2,
+                                            "partition": "debug"}, spend_confirmed=True,
+                      block=Block(warm_confirmed_at=now, since=now - 1800, job="112"))
+    rt.spend_accrued, rt.warm_since = 3.0, now - 1800
+    app.shapes["compute"] = rt
+    return app, rt
+
+
+@pytest.mark.parametrize("factor", [1.0, None])
+@pytest.mark.parametrize(("arg", "word"), [({"partition": "bad partition!"}, "invalid partition"),
+                                           ({"account": "bad acct;"}, "invalid account")])
+async def test_a_malformed_argument_never_reads_as_the_billing_block_gone(arg, word, factor):
+    # code review 2026-12 (longfn review): the refusal answered down/cold with session_spend 0.0 while a confirmed block
+    # billed — its standing state, and the session's real spend (None: not known), as every other refusal says
+    from hpc_bridge.server import _total_session_spend
+
+    app, rt = _billing_app(FakeFacility(), factor)
+    res = await _ensure_endpoint_up(app, **arg)
+    assert res.notice and word in res.notice
+    assert (res.status, res.block_state) == ("up", "warm")
+    truth = _total_session_spend(app)
+    assert (res.session_spend is None) if factor is None else res.session_spend == pytest.approx(truth, abs=0.01)
+    assert rt.spend_confirmed and rt.user_endpoint_config["partition"] == "debug"     # nothing changed
+
+
+@pytest.mark.parametrize("factor", [1.0, None])
+async def test_a_shape_the_facility_does_not_serve_says_the_sessions_real_spend(factor):
+    from hpc_bridge.server import _total_session_spend
+
+    class _ComputeOnly(FakeFacility):
+        supported_shapes = ("compute",)
+
+    app, _rt = _billing_app(_ComputeOnly(), factor)
+    res = await _ensure_endpoint_up(app, shape="login")
+    assert res.status == "down" and "isn't available on this facility" in (res.notice or "")
+    assert "login" not in app.shapes                                                  # never a login runtime
+    truth = _total_session_spend(app)
+    assert (res.session_spend is None) if factor is None else res.session_spend == pytest.approx(truth, abs=0.01)
+
+
 async def test_login_shape_ignores_partition():
     # A LocalProvider (login) shape has no partition: a supplied one is ignored (not forced onto
     # the config) and the status says so.
@@ -3676,12 +3757,12 @@ def test_note_dispatch_refreshes_on_complete_and_voids_on_timeout(monkeypatch):
     from hpc_bridge.server import ShapeRuntime
 
     rt = ShapeRuntime(user_endpoint_config={})
-    rt.warm_confirmed_at = 5.0
+    rt.block.warm_confirmed_at = 5.0
     srv._note_dispatch(rt, ShellOutcome(phase="failed", block_state="warm", exit_code=124))
-    assert rt.warm_confirmed_at is None  # a dispatch timeout forces a re-canary next call
+    assert rt.block.warm_confirmed_at is None  # a dispatch timeout forces a re-canary next call
     monkeypatch.setattr(srv.time, "monotonic", lambda: 999.0)
     srv._note_dispatch(rt, ShellOutcome(phase="complete", block_state="warm", exit_code=0))
-    assert rt.warm_confirmed_at == 999.0  # a real result refreshes liveness
+    assert rt.block.warm_confirmed_at == 999.0  # a real result refreshes liveness
 
 
 def test_note_dispatch_counts_a_result_too_big_to_return_as_the_worker_answering(monkeypatch):
@@ -3693,12 +3774,12 @@ def test_note_dispatch_counts_a_result_too_big_to_return_as_the_worker_answering
     from hpc_bridge.server import ShapeRuntime
 
     rt = ShapeRuntime(user_endpoint_config={})
-    rt.warm_confirmed_at = 5.0
+    rt.block.warm_confirmed_at = 5.0
     monkeypatch.setattr(srv.time, "monotonic", lambda: 999.0)
     srv._note_dispatch(rt, failure_outcome(TaskExecutionFailed("MaxResultSizeExceeded(12000000, 10485760)"), "warm"))
-    assert rt.warm_confirmed_at == 999.0
+    assert rt.block.warm_confirmed_at == 999.0
     srv._note_dispatch(rt, failure_outcome(TaskExecutionFailed("parsl...WorkerLost: worker died"), "warm"))
-    assert rt.warm_confirmed_at is None  # any other remote failure still forces a re-canary
+    assert rt.block.warm_confirmed_at is None  # any other remote failure still forces a re-canary
 
 
 async def test_concurrent_run_shell_serializes_runner_creation():
@@ -3924,7 +4005,7 @@ async def test_completed_exit_124_does_not_void_warmth():
     _confirm_slurm(app)
     out = await _run_shell(app, "sleep 999")
     assert out.phase == "complete" and out.exit_code == 124
-    assert _shape_runtime(app, "compute").warm_confirmed_at is not None  # alive -> warmth kept
+    assert _shape_runtime(app, "compute").block.warm_confirmed_at is not None  # alive -> warmth kept
 
 
 async def test_partition_change_rejected_while_task_running():
@@ -3955,7 +4036,7 @@ async def test_stop_endpoint_drains_task_registry(monkeypatch):
     slurm_runner = _FakeRunner("eid-1", _Res(0, "", ""))
     app.shapes["compute"] = ShapeRuntime(user_endpoint_config={"compute": True}, runner=slurm_runner)
     app.shapes["login"] = ShapeRuntime(
-        user_endpoint_config={"provider_type": "LocalProvider"}, warm_confirmed_at=1.0
+        user_endpoint_config={"provider_type": "LocalProvider"}, block=Block(warm_confirmed_at=1.0)
     )
     app.tasks["compute-1"] = TaskHandle(
         future=_PendingFuture(), shape="compute", session_id="default",
@@ -4268,7 +4349,7 @@ async def test_reaped_block_under_a_live_session_reasks_spend_then_recovers():
     assert rt.warm_since is not None and len(runner.commands) == 1
 
     # long past the idle window: the block idle-released, and the server knows it without looking
-    rt.warm_confirmed_at -= 10_000
+    rt.block.warm_confirmed_at -= 10_000
     canaries = runner.canaries
     out = await _run_shell(app, "cat marker")
     assert out.phase == "needs_confirmation" and out.block_state == "cold"
