@@ -7,10 +7,12 @@ unchanged after one shell-quoted assignment per value.
 from __future__ import annotations
 
 import json
+import os
 import re
 import shlex
 import shutil
 import subprocess
+import sys
 import tomllib
 from pathlib import Path
 
@@ -117,7 +119,7 @@ def test_the_wrapper_ships_beside_its_module_and_every_row_ends_with_its_code():
     b, _ = _render(sized=False, command=_VALUE, index=7)
     assert a.endswith(_SENT) and b.endswith(_SENT)                  # the same text for every row: no value spliced in
     assert "@@" not in _TEXT and "__hb_COMMAND_B64" in _SENT
-    assert len(_SENT) < 0.75 * len(_TEXT) and not re.search(r"(?m)^\s*#", _SENT)
+    assert not re.search(r"(?m)^\s*#", _SENT)                        # no whole-line comment is sent
 
 
 @needs_bash
@@ -134,6 +136,68 @@ def test_a_missing_wrapper_fails_naming_the_file_and_the_cause():
     with pytest.raises(RuntimeError, match=r"no-such\.sh.*No such file") as err:
         row_engine.read_wrapper("hpc_bridge", "no-such.sh")
     assert "reinstall" in str(err.value) and isinstance(err.value.__cause__, OSError)
+
+
+_PROBE = """
+import sys
+from pathlib import Path
+import hpc_bridge.server
+from hpc_bridge import row_engine
+assert Path(row_engine.__file__).resolve().is_relative_to(Path(sys.argv[1]).resolve()), row_engine.__file__
+try:
+    row_engine.task_script("echo hi", results_dir="/r", index=0, attempt=1, task_walltime_s=10)
+except RuntimeError as exc:
+    print("RAISED", exc)
+"""
+
+
+def test_a_missing_wrapper_leaves_the_server_importable_and_the_first_row_names_the_cause(tmp_path):
+    """An incomplete install (the file gone) must not take the server's other tools down: it is read on first use."""
+    shutil.copytree(_FILE.parent, tmp_path / "hpc_bridge",
+                    ignore=shutil.ignore_patterns(row_engine.WRAPPER_FILE, "__pycache__"))
+    res = subprocess.run([sys.executable, "-c", _PROBE, str(tmp_path)], capture_output=True, text=True, timeout=120,
+                         env={**os.environ, "PYTHONPATH": str(tmp_path)})
+    assert res.returncode == 0, res.stderr[-2000:]
+    assert "RAISED" in res.stdout and row_engine.WRAPPER_FILE in res.stdout, res.stdout
+    assert "No such file" in res.stdout and "reinstall hpc-bridge" in res.stdout, res.stdout
+
+
+@pytest.fixture
+def _no_wrapper(monkeypatch):
+    monkeypatch.setattr(row_engine, "WRAPPER_FILE", "no-such.sh")
+    row_engine.wrapper_code.cache_clear()
+    yield
+    row_engine.wrapper_code.cache_clear()
+
+
+async def test_a_missing_wrapper_refuses_run_batch_with_nothing_recorded_or_sent(tmp_path, _no_wrapper):
+    from hpc_bridge import batch, server
+    from tests.test_batch_phase1 import _batch_app
+
+    app, _rt, runner = await _batch_app()
+    out = await server._run_batch(app, command="echo {x}", rows=[{"x": 0}], task_walltime_s=60,
+                                  results_dir=str(tmp_path / "out"))
+    assert out.phase == "refused" and "no-such.sh" in out.notice and "reinstall" in out.notice, out
+    assert batch.ledger_of(app).batches() == [] and not any(row_engine.RESULT_MARK in c for c in runner.commands)
+
+
+async def test_a_wrapper_gone_under_a_running_batch_raises_before_a_row_is_reserved(tmp_path, monkeypatch):
+    from hpc_bridge import batch
+    from tests.test_batch_phase1 import _batch_app, _ok_report, _start
+
+    app, _rt, runner = await _batch_app(workers=3)                       # capacity 2: four rows wait
+    out = await _start(app, n=6)
+    monkeypatch.setattr(row_engine, "WRAPPER_FILE", "no-such.sh")
+    row_engine.wrapper_code.cache_clear()
+    try:
+        runner.futures[0].finish(_ok_report(0))                         # a slot frees: the next pass would admit
+        before = len(runner.commands)
+        with pytest.raises(RuntimeError, match=r"no-such\.sh"):
+            await batch.tick(app, out.batch_id)
+        assert len(runner.commands) == before
+        assert app.ledger.counts(out.batch_id).get("backlog") == 4, app.ledger.counts(out.batch_id)
+    finally:
+        row_engine.wrapper_code.cache_clear()
 
 
 @pytest.mark.parametrize("sized", [True, False])

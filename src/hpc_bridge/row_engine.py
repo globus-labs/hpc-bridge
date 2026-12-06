@@ -13,7 +13,8 @@
   duplicate — a retried POST that ran twice exits early; any other failure fails the row with its cause), caps each
   stream at the source, runs the command in its own process group under its own timeout (rc 124) and a watch for the
   batch's `CANCELLED` marker (rc 143: an abort), ends what is left of that group when the command exits, and prints ONE
-  small `HPCB_RESULT {json}` line — the output stays in files, never in the result (no 10 MB limit).
+  small `HPCB_RESULT {json}` line — the output stays in files, never in the result (no 10 MB limit). Its bash is
+  `row_wrapper.sh`, package data beside this module, read on first use (`wrapper_code`).
 - **The result** (`parse_result`, `TaskReport`): that line, parsed.
 - **Results by REST** (`collect_rest`, `group_tasks`, `shell_fields`): a task's result read by its id, and the tasks
   of a task group, for a server that holds no future for them.
@@ -22,6 +23,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import functools
 import json
 import re
 import secrets
@@ -80,8 +82,9 @@ CLAIM_WAIT_S = 60                      # how long a row waits for a free slot on
 _FIELD = re.compile(r"(?<!\$)\{([A-Za-z_][A-Za-z0-9_]*)\}")
 FIELD_VAR = "HPCB_F_"   # a row's value `name` reaches its command as the environment variable HPCB_F_<name>
 _IDENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,63}$")
-# A results directory hpc-bridge splices into the wrapper: plain path characters, optionally under $HOME / ${HOME} / ~.
-RESULTS_DIR = re.compile(r"^(\$HOME/|\$\{HOME\}/|~/|/)[A-Za-z0-9_./+-]{0,400}$")
+# A results directory hpc-bridge puts in the wrapper's header: plain path characters, optionally under $HOME, ${HOME}
+# or ~.
+RESULTS_DIR_RE = re.compile(r"^(\$HOME/|\$\{HOME\}/|~/|/)[A-Za-z0-9_./+-]{0,400}$")
 
 
 class BatchRefusal(ValueError):
@@ -510,8 +513,7 @@ WRAPPER_FILE = "row_wrapper.sh"   # the wrapper's bash, shipped beside this modu
 
 
 def read_wrapper(package: str = __package__ or "hpc_bridge", name: str = WRAPPER_FILE) -> str:
-    """The wrapper's text, from the installed package. Read once, at import: every row this process sends runs the text
-    it started with, never a file changed under it (an upgrade in place takes effect with the server's restart)."""
+    """The wrapper's text, from the installed package (`wrapper_code` reads it once)."""
     res = resources.files(package).joinpath(name)
     try:
         return res.read_text(encoding="utf-8")
@@ -527,7 +529,14 @@ def without_comment_lines(text: str) -> str:
     return "".join(line for line in text.splitlines(keepends=True) if not line.lstrip().startswith("#"))
 
 
-_WRAPPER = without_comment_lines(read_wrapper())
+@functools.cache
+def wrapper_code() -> str:
+    """The code every row sends after its header: the wrapper's file less its comment lines. Read on first use and
+    kept, so every row this process sends runs the same text, never a file changed under it (an edit takes effect
+    with the server's restart). Not at import: a missing file must not take the server's other tools down with it.
+    It raises read_wrapper's RuntimeError, naming the cause, before any row is reserved (`batch.run_batch` refuses with
+    it; the admits read it first)."""
+    return without_comment_lines(read_wrapper(name=WRAPPER_FILE))
 
 
 @dataclass(frozen=True)
@@ -622,7 +631,7 @@ def task_script(command: str, *, results_dir: str, index: int, attempt: int, tas
     # $HOME expanding on the worker); then the wrapper itself, unchanged.
     header = f"__hb_RD={quoted_dir(results_dir)}\n" + "".join(f"__hb_{name}={shlex.quote(str(value))}\n"
                                                              for name, value in values.items())
-    return session_shell.guard_prefix(guard) + header + _WRAPPER
+    return session_shell.guard_prefix(guard) + header + wrapper_code()
 
 
 # ---- the result ------------------------------------------------------------------------------------------------------

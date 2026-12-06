@@ -1474,7 +1474,7 @@ async def test_an_unwritable_results_dir_fails_the_row_with_its_cause(tmp_path, 
     the row with that cause — it is no duplicate, and an idempotent row is not sent again and again."""
     from hpc_bridge import batch, server
 
-    monkeypatch.setattr(batch, "new_id",lambda: "batch-00000000beef")
+    monkeypatch.setattr(batch, "new_id", lambda: "batch-00000000beef")
     d = tmp_path / "out" / "batch-00000000beef" / "tasks" / "0"
     d.mkdir(parents=True)
     d.chmod(0o555)                                  # mkdir attempt-1 fails: EACCES
@@ -1670,6 +1670,7 @@ async def test_submit_unknown_is_not_resent_while_its_copy_in_an_old_group_is_pe
         await batch.tick(app, out.batch_id)
     second = app.batches[out.batch_id].runner
     assert second is not first
+    assert any(_row_of(c) for c in second.commands), second.commands   # it sent rows, and their headers read
     assert _sends(second.commands, 0, attempt=2) == 0, "row 0 resent while its first copy may run"
     assert set(app.ledger.task_groups(out.batch_id)) == {first.task_group_id, second.task_group_id}
 

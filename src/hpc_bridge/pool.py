@@ -1491,6 +1491,7 @@ def _admit(app: AppCtx, camp: dict[str, Any]) -> int:
         return 0
     cid = camp["id"]
     win = _window_of(camp)
+    row_engine.wrapper_code()   # read before a chunk is reserved: a missing file raises with nothing changed
     sent = 0
     for _ in range(win):
         bs = [b for b in led.campaign_batches(cid) if b["state"] == "admitting"]
@@ -1905,7 +1906,7 @@ async def run_into(app: AppCtx, cid: str, *, command: Any, rows: Any, task_wallt
         return batch.refused(f"task_walltime_s {wall:g} is over {cid}'s own task_walltime_s "
                               f"{float(camp['task_walltime_s']):g} (its pool's drain period leaves room for that "
                               "much): split the rows' work, or open a campaign with a longer task_walltime_s")
-    if results_dir is not None and not row_engine.RESULTS_DIR.match(results_dir):
+    if results_dir is not None and not row_engine.RESULTS_DIR_RE.match(results_dir):
         return batch.refused(f"results_dir {results_dir!r} is not a plain absolute path (or one under $HOME / ~)")
     if (why := _elsewhere(app, camp)) is not None:
         return batch.refused(why)
@@ -1930,7 +1931,7 @@ async def run_into(app: AppCtx, cid: str, *, command: Any, rows: Any, task_wallt
         return env_refusal
     bid = batch.new_id()
     rd = results_dir or f"{app.scratch_root.rstrip('/')}/batches"
-    if not row_engine.RESULTS_DIR.match(row_engine.batch_dir(rd, bid)):
+    if not row_engine.RESULTS_DIR_RE.match(row_engine.batch_dir(rd, bid)):
         return batch.refused(f"the default results directory {rd!r} cannot be used; pass results_dir=")
     led.add_batch(bid, command=command, rows=rows, task_walltime_s=wall, capacity=_window_of(camp), results_dir=rd,
                   idempotent=idempotent, endpoint_id=camp.get("endpoint_id"), uec_hash=camp["uec_hash"],

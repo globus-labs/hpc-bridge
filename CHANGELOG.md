@@ -90,13 +90,16 @@ installed plugin only when that version changes); git tags mark releases.
   template and its lint, the wrapper a row runs on its worker, its result line and the reads of results by REST moved
   unchanged from `batch.py` into `row_engine.py`, which batch phase 1 and campaign pools both import. `batch.py` keeps
   phase 1's engine. The batch helpers pool calls have public names (`batch.refused`, `journal`, `event`,
-  `change_key`, `env_rec`, `batch_env`, `task_result`, `new_id`, `lookup_client`; `row_engine.RESULTS_DIR`,
+  `change_key`, `env_rec`, `batch_env`, `task_result`, `new_id`, `lookup_client`; `row_engine.RESULTS_DIR_RE`,
   `group_tasks`, `shell_fields`, `decode_b64`).
 - **The row wrapper's bash is a real file** (internal; S9). It is `src/hpc_bridge/row_wrapper.sh`, shipped in the
-  wheel and read once at import with `importlib.resources`: edit it, then restart the server. A row now sends the
-  wrong-block guard, one shell-quoted `__hb_<NAME>=` line per value, then the file's code, the same for every row.
-  No value is spliced into the code any more (the `@@NAME@@` replace chain is gone). Whole-line comments are not sent,
-  so a row's script is smaller than before (26–29 KB, was 28–38 KB). A missing file fails the import naming its path.
+  wheel and read once, on first use, with `importlib.resources`: edit it, then restart the server. A row now sends
+  the wrong-block guard, one shell-quoted `__hb_<NAME>=` line per value, then the file's code, the same for every
+  row. No value is spliced into the code any more (the `@@NAME@@` replace chain is gone). Whole-line comments are not
+  sent, so one row's script, in raw bytes (what is sent, and what its result echoes back), is smaller: unsized
+  27.5 → 25.7 KB bare and 30.5 → 28.5 KB with guard, session and env; sized (128 CPUs, 4 GPUs) 34.6 → 26.1 KB and
+  37.5 → 29.0 KB. A missing file leaves the server's other tools working: `run_batch` refuses naming the file, the
+  cause and the fix (reinstall), before anything is recorded or started.
 
 ### Docs
 - **An accuracy pass over the docs** (the 2026-12 code review's docs paragraph): the vault cites functions by name,

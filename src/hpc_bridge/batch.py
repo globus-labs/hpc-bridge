@@ -710,7 +710,7 @@ async def batch_env(app: AppCtx, env: Any) -> tuple[dict[str, Any] | None, str, 
     believes only its own rows' refusals); a built one is built on the login node now (free) — admission waits for it
     — and never changes the block. What its answer says of it is what the session's would (review S14). Returns (the
     record or None, what to say of it, a refusal or None)."""
-    env_rec: dict[str, Any] | None = None
+    record: dict[str, Any] | None = None
     env_said = ""
     env_mod.refresh(app)   # a pending env built meanwhile is the session's now (review R2-S11)
     try:
@@ -723,10 +723,10 @@ async def batch_env(app: AppCtx, env: Any) -> tuple[dict[str, Any] | None, str, 
                     return None, "", refused(f"the batch's env {k.key} is not there — "
                                               f"{env_mod.failed_words(k.info, k.fault)} Nothing was recorded")
                 env_said = env_mod.built_notice(app, env_mod.info_for(k, espec.name)).strip()
-            env_rec = {**env_mod.record(app, espec), "nonce_key": secrets.token_hex(16)}
+            record = {**env_mod.record(app, espec), "nonce_key": secrets.token_hex(16)}
     except env_mod.EnvRefusal as exc:
         return None, "", refused(str(exc))
-    return env_rec, env_said, None
+    return record, env_said, None
 
 
 async def run_batch(app: AppCtx, *, ensure_up: EnsureUp, command: str | None = None, rows: list[Any] | None = None,
@@ -740,7 +740,8 @@ async def run_batch(app: AppCtx, *, ensure_up: EnsureUp, command: str | None = N
         return refused(f"run_batch runs on the compute block (shape='compute'); shape {shape!r} is not served")
     try:
         session_shell.Session(session_id, app.scratch_root)
-    except ValueError as exc:
+        row_engine.wrapper_code()   # the row wrapper's file: missing, refused here, before a record or a block
+    except (ValueError, RuntimeError) as exc:
         return refused(str(exc))
     if (why := _sizing_args(cores, memory_gb, gpus, concurrency, True if pin is None else pin, pilot)) is not None:
         return refused(why)
@@ -767,9 +768,9 @@ async def run_batch(app: AppCtx, *, ensure_up: EnsureUp, command: str | None = N
         command, rows, wall, _names = row_engine.validate(command, rows, task_walltime_s)
     except row_engine.BatchRefusal as exc:
         return refused(str(exc))
-    if results_dir is not None and not row_engine.RESULTS_DIR.match(results_dir):
+    if results_dir is not None and not row_engine.RESULTS_DIR_RE.match(results_dir):
         return refused(f"results_dir {results_dir!r} is not a plain absolute path (or one under $HOME / ~)")
-    env_rec, env_said, env_refusal = await batch_env(app, env)
+    env_record, env_said, env_refusal = await batch_env(app, env)
     if env_refusal is not None:
         return env_refusal
     pre = app.shapes.get("compute")
@@ -888,7 +889,7 @@ async def run_batch(app: AppCtx, *, ensure_up: EnsureUp, command: str | None = N
                       f"{sized.concurrency} asked: {_would_need(sized)}.")
     bid = new_id()
     rd = results_dir or f"{app.scratch_root.rstrip('/')}/batches"
-    if not row_engine.RESULTS_DIR.match(row_engine.batch_dir(rd, bid)):
+    if not row_engine.RESULTS_DIR_RE.match(row_engine.batch_dir(rd, bid)):
         return refused(f"the default results directory {rd!r} cannot be used; pass results_dir=")
     led = ledger_of(app)
     # the block's config retired (a stop released it, a reap found it gone) is decided HERE, before anything is recorded
@@ -913,7 +914,7 @@ async def run_batch(app: AppCtx, *, ensure_up: EnsureUp, command: str | None = N
                   script_hash=hashlib.sha256(command.encode()).hexdigest()[:16], now=_now(),
                   cores=sized.cores, memory_mb=memory_mb, gpus=sized.gpus, concurrency=sized.concurrency,
                   pin=sized.pin, pilot=pilot, sized=asked is not None or bool(pilot), sizing_defaulted=defaulted,
-                  env=env_rec)
+                  env=env_record)
     if run.block_job:   # the block its first check saw, on the record (a restart's presumption counts from it)
         led.add_block_seen(bid, run.block_job)
     app.batches[bid] = run
@@ -1734,6 +1735,7 @@ def _admit_locked(app: AppCtx, run: _Run) -> int:
         cap = capacity_for(run.workers_seen or workers_of(rt))
     if cap != int(b["capacity"] or 0):
         led.update_batch(bid, capacity=cap)
+    row_engine.wrapper_code()   # read before a row is reserved: a missing file raises with nothing changed
     try:
         # on a facility endpoint a gone server's row can still be delivered late and run: it holds its slot there
         rows = led.reserve(bid, owner_of(app), cap, uec_hash=uec_hash(rt), now=_now(), block_job=run.block_job,
@@ -2129,19 +2131,20 @@ def _settle_result(app: AppCtx, run: _Run, index: int, attempt: int, res: Any, g
     bid = run.batch_id
     rc, out, err = row_engine.shell_fields(res)
     holding = list(HOLDING)
-    refused = None
+    wrong_block = None
     if guard is not None and rc is not None:
-        refused = session_shell.refusal(rc, err, guard)
+        wrong_block = session_shell.refusal(rc, err, guard)
     elif rc == session_shell.WRONG_BLOCK_EXIT and session_shell.WRONG_BLOCK_MARKER in err:
-        refused = session_shell.Refusal(None)
-    if refused is not None:   # it reached ANOTHER block than the confirmed one and ran nothing: the block is gone
+        wrong_block = session_shell.Refusal(None)
+    if wrong_block is not None:   # it reached ANOTHER block than the confirmed one and ran nothing: the block is gone
         led.settle(bid, index, attempt, "backlog", only_from=holding, evidence="refused on a replacement block")
         rt = app.shapes.get("compute")
-        if refused.job and refused.job not in run.relaunched and refused.job != run.block_job:
-            run.relaunched.append(refused.job)
-            led.add_block_seen(bid, refused.job)
+        if wrong_block.job and wrong_block.job not in run.relaunched and wrong_block.job != run.block_job:
+            run.relaunched.append(wrong_block.job)
+            led.add_block_seen(bid, wrong_block.job)
+        job = "job " + wrong_block.job if wrong_block.job else "a job hpc-bridge cannot read"
         why = (f"the confirmed block (job {run.block_job or '?'}) is gone: a task of {bid} reached another block "
-               f"({'job ' + refused.job if refused.job else 'a job hpc-bridge cannot read'}) and refused to run there")
+               f"({job}) and refused to run there")
         if rt is not None and rt is run.rt and rt.reaped is None:
             warmth._mark_reaped(app, rt, why, warmth._release_bound(app, "compute", rt), kicked=True)
         retire_all(app, run.rt, why)

@@ -103,7 +103,7 @@ _KEYS = frozenset({"activate", "requirements", "python", "root", "name"})
 # Each is matched WHOLE (`fullmatch`): `$` in `re.match` also matches before a final newline (review N10).
 _PYTHON = re.compile(r"3\.\d{1,2}(\.\d{1,3})?")
 _NAME = re.compile(r"[A-Za-z0-9_.-]{1,64}")
-_ROOT = re.compile(r"(\$HOME/|\$\{HOME\}/|~/|/)[A-Za-z0-9_./+-]{0,400}")   # row_engine.RESULTS_DIR's rule
+_ROOT = re.compile(r"(\$HOME/|\$\{HOME\}/|~/|/)[A-Za-z0-9_./+-]{0,400}")   # row_engine.RESULTS_DIR_RE's rule
 _HEX16 = re.compile(r"[0-9a-f]{16}")
 _NONCE = re.compile(r"[0-9a-f]{16,64}")
 _TOKEN = re.compile(r"[0-9a-f]{1,32}|t[0-9]{1,3}")
