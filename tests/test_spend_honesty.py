@@ -741,7 +741,7 @@ async def test_r3_1_a_cut_read_back_by_its_globus_id_says_so(monkeypatch):
     tid = str(uuid.uuid4())
     batch.ledger_of(app).record_itask(tid, endpoint_id="fake-eid", shape="compute", session_id="default",
                                       result_key="k1", state_dir="/nowhere", handle=None)
-    monkeypatch.setattr(batch, "_lookup_client", lambda app, run=None: object())
+    monkeypatch.setattr(batch, "lookup_client",lambda app, run=None: object())
     monkeypatch.setattr(row_engine, "collect_rest", lambda client, ids: {tid: row_engine.RestResult("success", result={
         "returncode": 124, "stdout": "epoch 41\n", "stderr": "HPCB_CEILING_CUT 1780\n"})})
     got = await server._poll_task(app, tid, 0)

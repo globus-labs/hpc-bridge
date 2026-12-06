@@ -255,7 +255,7 @@ def owner_of(app: AppCtx) -> Owner:
     return own
 
 
-def _journal(record: dict[str, Any]) -> None:
+def journal(record: dict[str, Any]) -> None:
     """An event row in the server's journal (HPC_BRIDGE_JOURNAL): `event`, no `tool` — what the harness grades the
     window and the gate from."""
     path = os.environ.get("HPC_BRIDGE_JOURNAL", "").strip()
@@ -430,11 +430,11 @@ def pause(app: AppCtx, bid: str, reason: str) -> None:
         if old != reason or b["state"] != "needs_sizing":
             led.update_batch(bid, state="needs_sizing", needs_yes=reason, pause_reason=base + _yes_too(reason))
             led.event(bid, "batch.pause", {"reason": reason, "sizing": True})
-            _journal({"event": "batch.pause", "batch_id": bid, "reason": reason})
+            journal({"event": "batch.pause", "batch_id": bid, "reason": reason})
     elif b["state"] != "needs_confirmation" or b["pause_reason"] != reason:
         led.update_batch(bid, state="needs_confirmation", pause_reason=reason)
         led.event(bid, "batch.pause", {"reason": reason})
-        _journal({"event": "batch.pause", "batch_id": bid, "reason": reason})
+        journal({"event": "batch.pause", "batch_id": bid, "reason": reason})
     run = app.batches.get(bid)
     if run is not None:
         run.next_block = False   # any pause withdraws the user's yes for the next block: it is asked for again
@@ -541,7 +541,7 @@ def shared_worker_note(app: AppCtx, rt: ShapeRuntime | None) -> str | None:
 EnsureUp = Callable[..., Awaitable[EndpointStatus]]
 
 
-def _refused(reason: str, *, bid: str | None = None, notice: str | None = None) -> BatchStatus:
+def refused(reason: str, *, bid: str | None = None, notice: str | None = None) -> BatchStatus:
     return BatchStatus(batch_id=bid, phase="refused", reason=reason,
                        notice=f"Nothing was recorded or started: {reason}" + (f" {notice}" if notice else ""))
 
@@ -705,7 +705,7 @@ _MULTI_NODE_NOTE = ("A batch over several nodes is phase 3's campaign pools (not
                     "block (ensure_endpoint_up(nodes=1)), or run the rows with srun from one shell on this block.")
 
 
-def _new_id() -> str:
+def new_id() -> str:
     return "batch-" + secrets.token_hex(6)
 
 
@@ -716,7 +716,7 @@ def _home_warning(results_dir: str | None) -> str:
     return ""
 
 
-async def _batch_env(app: AppCtx, env: Any) -> tuple[dict[str, Any] | None, str, BatchStatus | None]:
+async def batch_env(app: AppCtx, env: Any) -> tuple[dict[str, Any] | None, str, BatchStatus | None]:
     """Block environments: the batch's own env (given, else the session's), recorded with it — and its name the batch's
     own (review U8) — with a secret its rows' refusal nonces are made from (`_env_nonce`: a restarted server still
     believes only its own rows' refusals); a built one is built on the login node now (free) — admission waits for it
@@ -732,12 +732,12 @@ async def _batch_env(app: AppCtx, env: Any) -> tuple[dict[str, Any] | None, str,
             if espec.kind == "requirements":
                 k = await env_mod.ensure_built(app, espec)
                 if k.info.state == "failed":
-                    return None, "", _refused(f"the batch's env {k.key} is not there — "
+                    return None, "", refused(f"the batch's env {k.key} is not there — "
                                               f"{env_mod.failed_words(k.info, k.fault)} Nothing was recorded")
                 env_said = env_mod.built_notice(app, env_mod.info_for(k, espec.name)).strip()
             env_rec = {**env_mod.record(app, espec), "nonce_key": secrets.token_hex(16)}
     except env_mod.EnvRefusal as exc:
-        return None, "", _refused(str(exc))
+        return None, "", refused(str(exc))
     return env_rec, env_said, None
 
 
@@ -749,25 +749,25 @@ async def run_batch(app: AppCtx, *, ensure_up: EnsureUp, command: str | None = N
                     pilot: int = 0, env: Any = None, campaign_id: str | None = None,
                     agent_id: str = "") -> BatchStatus:
     if shape != "compute":
-        return _refused(f"run_batch runs on the compute block (shape='compute'); shape {shape!r} is not served")
+        return refused(f"run_batch runs on the compute block (shape='compute'); shape {shape!r} is not served")
     try:
         session_shell.Session(session_id, app.scratch_root)
     except ValueError as exc:
-        return _refused(str(exc))
+        return refused(str(exc))
     if (why := _sizing_args(cores, memory_gb, gpus, concurrency, True if pin is None else pin, pilot)) is not None:
-        return _refused(why)
+        return refused(why)
     if campaign_id is not None:   # batch phase 3a: the rows go to the campaign's own pool (hpc_bridge.pool)
         from . import pool
 
         if batch_id is not None:
-            return _refused("run_batch takes a new batch's rows with campaign_id=, never batch_id= with it",
+            return refused("run_batch takes a new batch's rows with campaign_id=, never batch_id= with it",
                             bid=batch_id)
         sized_ = any(v is not None for v in (cores, memory_gb, gpus, concurrency, pin)) or bool(pilot)
         return await pool.run_into(app, campaign_id, command=command, rows=rows, task_walltime_s=task_walltime_s,
                                    results_dir=results_dir, session_id=session_id, idempotent=idempotent, env=env,
                                    sized=sized_, agent_id=agent_id, confirm_spend=confirm_spend)
     if batch_id is not None and env is not None:   # never silently ignored (review U7)
-        return _refused(f"a batch's env is fixed when it starts: run_batch(batch_id={batch_id!r}, env=…) cannot change "
+        return refused(f"a batch's env is fixed when it starts: run_batch(batch_id={batch_id!r}, env=…) cannot change "
                         "it — cancel this batch and run a new one with the env", bid=batch_id)
     if batch_id is not None:   # a resize names only what it changes (review F4): the rest of the stored size stands
         named = {k: v for k, v in (("cores", cores), ("memory_gb", memory_gb), ("gpus", gpus),
@@ -778,10 +778,10 @@ async def run_batch(app: AppCtx, *, ensure_up: EnsureUp, command: str | None = N
     try:
         command, rows, wall, _names = row_engine.validate(command, rows, task_walltime_s)
     except row_engine.BatchRefusal as exc:
-        return _refused(str(exc))
-    if results_dir is not None and not row_engine._RESULTS_DIR.match(results_dir):
-        return _refused(f"results_dir {results_dir!r} is not a plain absolute path (or one under $HOME / ~)")
-    env_rec, env_said, env_refusal = await _batch_env(app, env)
+        return refused(str(exc))
+    if results_dir is not None and not row_engine.RESULTS_DIR.match(results_dir):
+        return refused(f"results_dir {results_dir!r} is not a plain absolute path (or one under $HOME / ~)")
+    env_rec, env_said, env_refusal = await batch_env(app, env)
     if env_refusal is not None:
         return env_refusal
     pre = app.shapes.get("compute")
@@ -802,7 +802,7 @@ async def run_batch(app: AppCtx, *, ensure_up: EnsureUp, command: str | None = N
         try:
             derived = sz.derive_block(asked, shape=shape_, workers_fixed=fixed)
         except sz.SizingRefusal as exc:
-            return _refused(str(exc))
+            return refused(str(exc))
     # a yes starts a block derived from the rows only when an answer of this process quoted exactly it (review round
     # 2: an agent's FIRST call, with the yes the user gave to the session's default terms, had started a derived block
     # no answer named — smaller there; 8 cores × 8 at once is 65 CPUs): otherwise this call quotes it, starting nothing.
@@ -813,7 +813,7 @@ async def run_batch(app: AppCtx, *, ensure_up: EnsureUp, command: str | None = N
             and not _is_derived(st.block, derived)):
         # the facility would not take the derived size (a partition's caps, a facility template that renders none
         # of it): its own refusal, never a spend question about another block — nor one the yes could not answer
-        return _refused("the block derived from the rows cannot be asked for here", notice=st.notice)
+        return refused("the block derived from the rows cannot be asked for here", notice=st.notice)
     if st.status in ("needs_confirmation", "needs_account"):
         out = BatchStatus(phase=st.status, tasks=len(rows), block=st.block, session_spend=st.session_spend,
                           reason="the compute block's spend is not confirmed" if st.status == "needs_confirmation"
@@ -855,16 +855,16 @@ async def run_batch(app: AppCtx, *, ensure_up: EnsureUp, command: str | None = N
         return out
     rt = app.shapes.get("compute")
     if st.status not in ("up", "provisioning") or rt is None or app.state.endpoint_id is None:
-        return _refused(f"the compute block is not available ({st.status}): {st.notice or ''}".strip())
+        return refused(f"the compute block is not available ({st.status}): {st.notice or ''}".strip())
     block_wall = _parse_hhmmss(rt.user_endpoint_config.get("walltime"))
     if block_wall and wall > block_wall - MARGIN_S:
         fits = int(block_wall - MARGIN_S)
-        return _refused(f"task_walltime_s {wall:g} s does not fit the block: its walltime is {int(block_wall)} s, and "
+        return refused(f"task_walltime_s {wall:g} s does not fit the block: its walltime is {int(block_wall)} s, and "
                         f"a task needs task_walltime_s + {MARGIN_S:g} s of it left to be admitted, so this batch would "
                         f"never start a row. Ask for a longer block, or rows of at most {fits} s.")
     measure = measure_of(app, rt)
     if (why := _multi_node(rt, measure)) is not None:
-        return _refused(why, notice=_MULTI_NODE_NOTE)
+        return refused(why, notice=_MULTI_NODE_NOTE)
     # the rows' size on an approved block: what the call gave, checked against what the block MEASURED; none given
     # on a CPU-only block: 1 CPU each, pinned, the block's share of memory, as many as fit (said so); a GPU block asks
     defaulted: list[str] = []
@@ -889,19 +889,19 @@ async def run_batch(app: AppCtx, *, ensure_up: EnsureUp, command: str | None = N
         # block with fewer GPUs sat `admitting`, silent)
         f = sz.fit(measure, dataclasses.replace(asked, concurrency=None))
         if f.why_not:
-            return _refused(f.why_not, notice=_would_need(asked))
+            return refused(f.why_not, notice=_would_need(asked))
     if measure is not None and not pilot:
         f = sz.fit(measure, sized)
         if f.why_not:
-            return _refused(f.why_not, notice=_would_need(sized))
+            return refused(f.why_not, notice=_would_need(sized))
         memory_mb = f.memory_mb
         if sized.concurrency and f.slots < sized.concurrency:
             capped = (f" At most {f.slots} at once fit this block (bound by its {f.bound_by}), not the "
                       f"{sized.concurrency} asked: {_would_need(sized)}.")
-    bid = _new_id()
+    bid = new_id()
     rd = results_dir or f"{app.scratch_root.rstrip('/')}/batches"
-    if not row_engine._RESULTS_DIR.match(row_engine.batch_dir(rd, bid)):
-        return _refused(f"the default results directory {rd!r} cannot be used; pass results_dir=")
+    if not row_engine.RESULTS_DIR.match(row_engine.batch_dir(rd, bid)):
+        return refused(f"the default results directory {rd!r} cannot be used; pass results_dir=")
     led = ledger_of(app)
     # the block's config retired (a stop released it, a reap found it gone) is decided HERE, before anything is recorded
     # (review round 3: the batch was recorded on a block this call's yes had just built, then paused to ask for a
@@ -1050,10 +1050,10 @@ def _quote_key(app: AppCtx, d: sz.DerivedBlock) -> tuple[Any, ...]:
 async def _resume(app: AppCtx, bid: str, *, ensure_up: EnsureUp, confirm_spend: bool,
                   resize: dict[str, Any] | None = None) -> BatchStatus:
     if not _ID.match(bid):
-        return _refused(f"{bid!r} is not a batch id (batch-<12 hex>)", bid=bid)
+        return refused(f"{bid!r} is not a batch id (batch-<12 hex>)", bid=bid)
     led = ledger_of(app)
     if not led.has_batch(bid):
-        return _refused(f"no batch {bid} in the ledger", bid=bid)
+        return refused(f"no batch {bid} in the ledger", bid=bid)
     if led.batch(bid).get("campaign_id"):   # batch phase 3a: a campaign's batch resumes with its campaign
         from . import pool
 
@@ -1064,22 +1064,22 @@ async def _resume(app: AppCtx, bid: str, *, ensure_up: EnsureUp, confirm_spend: 
         # first, so only the user's yes (confirm_spend) resumes it (rule 4: its spend lived in the dead process)
         if _adopt(app, bid) is None:
             lease = led.holder(bid)
-            return _refused(f"{bid} is held by another hpc-bridge server ({lease.holder}, heartbeat "
+            return refused(f"{bid} is held by another hpc-bridge server ({lease.holder}, heartbeat "
                             f"{int(_now() - lease.heartbeat)} s ago): only that server admits for it. "
                             f"status('{bid}') reads it from here.", bid=bid)
     elif not led.take_lease(bid, owner, now=_now()).ok:
         app.batches.pop(bid, None)
-        return _refused(f"{bid} is held by another hpc-bridge server now: status('{bid}') reads it from here.", bid=bid)
+        return refused(f"{bid} is held by another hpc-bridge server now: status('{bid}') reads it from here.", bid=bid)
     b = led.batch(bid)
     if b["state"] in ("done", "cancelled"):
         if resize:   # never ignored without a word (review round 3: a done pilot names "a size for the next batch")
             sizes = ", ".join(f"{k}={v}" for k, v in resize.items())
-            return _refused(f"{bid} is {b['state']}: it has no rows left to run, so a size changes nothing there — "
+            return refused(f"{bid} is {b['state']}: it has no rows left to run, so a size changes nothing there — "
                             f"start a new batch with it: run_batch(command=…, rows=…, {sizes})", bid=bid)
         return _status_of(app, bid)
-    if (rec := _env_rec(b)) is not None:
+    if (rec := env_rec(b)) is not None:
         if rec.get("unbuildable"):   # never another yes that cannot work (review S1): only another env mends it
-            return _refused(f"{bid}'s env cannot be used ({rec['unbuildable']}): a yes cannot mend it — the user must "
+            return refused(f"{bid}'s env cannot be used ({rec['unbuildable']}): a yes cannot mend it — the user must "
                             f"change the env: cancel('{bid}', 'abort'), then run the batch again with a working env",
                             bid=bid)
         if confirm_spend and env_mod.record_state(app, rec) == "failed" and env_mod.rebuild_record(app, rec):
@@ -1095,10 +1095,10 @@ async def _resume(app: AppCtx, bid: str, *, ensure_up: EnsureUp, confirm_spend: 
         m = measure_of(app, pre, app.batches.get(bid))
         if m is not None and pre is not None:
             if (why := _multi_node(pre, m)) is not None:
-                return _refused(why, bid=bid, notice=_MULTI_NODE_NOTE)
+                return refused(why, bid=bid, notice=_MULTI_NODE_NOTE)
             f = sz.fit(m, merged)
             if f.why_not:
-                return _refused(f.why_not, bid=bid, notice=_would_need(merged))
+                return refused(f.why_not, bid=bid, notice=_would_need(merged))
         led.update_batch(bid, cores=merged.cores, memory_mb=merged.memory_mb, gpus=merged.gpus,
                          concurrency=merged.concurrency, pin=int(merged.pin), sized=1, pilot=0, proposal=None,
                          pilot_saved=None, size_owed=0,
@@ -1146,7 +1146,7 @@ async def _resume(app: AppCtx, bid: str, *, ensure_up: EnsureUp, confirm_spend: 
         # nobody saw) — a yes for another, or for none shown, is answered with the terms
         st0 = await ensure_up(app, False, size=derived)
         if st0.block is None or not _is_derived(st0.block, derived):
-            return _refused("the block derived from the batch's rows cannot be asked for here", bid=bid,
+            return refused("the block derived from the batch's rows cannot be asked for here", bid=bid,
                             notice=st0.notice)
         app.batch_quoted.add(_quote_key(app, derived))
         out = _status_of(app, bid)
@@ -1172,7 +1172,7 @@ async def _resume(app: AppCtx, bid: str, *, ensure_up: EnsureUp, confirm_spend: 
     st = await ensure_up(app, confirm_spend, size=derived)
     if derived is not None and st.status in ("needs_confirmation", "needs_account") and not _is_derived(st.block,
                                                                                                        derived):
-        return _refused("the block derived from the batch's rows cannot be asked for here", bid=bid,
+        return refused("the block derived from the batch's rows cannot be asked for here", bid=bid,
                         notice=st.notice)
     if derived is not None and sized_as is not None and st.block is not None:
         st.block.derived_from = derived.words(sized_as)
@@ -1223,7 +1223,7 @@ async def _resume(app: AppCtx, bid: str, *, ensure_up: EnsureUp, confirm_spend: 
     led.update_batch(bid, state="admitting", pause_reason=None, uec_hash=h, endpoint_id=app.state.endpoint_id,
                      cancel_requested=None, needs_yes=None)
     led.event(bid, "batch.resume", {"by": str(owner)})
-    _journal({"event": "batch.resume", "batch_id": bid})
+    journal({"event": "batch.resume", "batch_id": bid})
     wall = float(led.batch(bid)["task_walltime_s"])
     if confirm_spend and run.remaining() is not None and not admit_ok(run.remaining(), wall):
         run.next_block = True   # the block in front cannot take a row: the yes is for the next one
@@ -1243,16 +1243,16 @@ async def status(app: AppCtx, bid: str, *, detail: str = "summary", offset: int 
                  wait_s: float = 0.0) -> BatchStatus:
     if not isinstance(bid, str) or not _ID.match(bid):
         kind = bid.split("-", 1)[0] if isinstance(bid, str) and "-" in bid else ""
-        return _refused(f"{bid!r} is no batch id (batch-<12 hex>)" + (f"; {kind}- ids come with a later phase"
+        return refused(f"{bid!r} is no batch id (batch-<12 hex>)" + (f"; {kind}- ids come with a later phase"
                                                                        if kind == "job" else ""), bid=None)
     if detail not in ("summary", "failed", "page"):
-        return _refused(f"detail must be summary, failed or page, not {detail!r}", bid=bid)
+        return refused(f"detail must be summary, failed or page, not {detail!r}", bid=bid)
     try:
         led = ledger_of(app)
     except LedgerError as exc:
-        return _refused(str(exc), bid=bid)
+        return refused(str(exc), bid=bid)
     if not led.has_batch(bid):
-        return _refused(f"no batch {bid} in the ledger", bid=bid)
+        return refused(f"no batch {bid} in the ledger", bid=bid)
     if led.batch(bid).get("campaign_id"):   # batch phase 3a: its campaign's pool runs it (hpc_bridge.pool)
         from . import pool
 
@@ -1266,7 +1266,7 @@ async def status(app: AppCtx, bid: str, *, detail: str = "summary", offset: int 
         busy = False
         # the baseline is the batch as the call found it: a change the call's own first pass makes (its last rows
         # collected, the batch done) ends the wait too (review round 1)
-        before = _change_key(led, bid)
+        before = change_key(led, bid)
         try:
             await tick(app, bid, deadline=deadline, lock_wait_s=min(CALL_BUDGET_S, LOCK_WAIT_S))
         except PassBusy:
@@ -1282,7 +1282,7 @@ async def status(app: AppCtx, bid: str, *, detail: str = "summary", offset: int 
     return _status_of(app, bid, detail=detail, offset=offset, limit=limit)
 
 
-def _change_key(led: Ledger, bid: str) -> tuple[Any, ...]:
+def change_key(led: Ledger, bid: str) -> tuple[Any, ...]:
     """What status(wait_s) waits to see change: the phase (a pause, a drain, the batch's end), and the rows that need
     the agent — failed, lost (or presumed so), of unknown fate. A row that completes, or one admitted, does not end
     the wait: the demo of 2026-11-03 spent one status call, and one agent turn, per row of a 20-row batch."""
@@ -1293,22 +1293,22 @@ def _change_key(led: Ledger, bid: str) -> tuple[Any, ...]:
 def _settled(led: Ledger, run: _Run) -> bool:
     """Nothing more can happen without the user: the batch admits nothing (done, cancelled, paused or drained) and
     nothing of it is out (review round 1: a drained or aborted batch's last rows settle `done` / `cancelled`, which
-    `_change_key` does not watch, so its wait slept to the end)."""
+    `change_key` does not watch, so its wait slept to the end)."""
     bid = run.batch_id
     return led.batch(bid)["state"] != "admitting" and not _out_now(led.counts(bid)) and not run.futures
 
 
 async def _wait_for_change(app: AppCtx, run: _Run, wait: float, deadline: float,
                            before: tuple[Any, ...] | None = None) -> bool:
-    """Until the phase changes or a row needs the agent (`_change_key`, against `before`: the batch as the call found
+    """Until the phase changes or a row needs the agent (`change_key`, against `before`: the batch as the call found
     it), or nothing more can happen (`_settled`), or `wait` is up — rows that complete cleanly are reported, never
     waited on. The background loop does the passes when it runs; otherwise this call does, as the loop would. Returns
     whether a pass was found busy (the answer says so)."""
     led = ledger_of(app)
     bid = run.batch_id
     if before is None:
-        before = _change_key(led, bid)
-    if _change_key(led, bid) != before or _settled(led, run):
+        before = change_key(led, bid)
+    if change_key(led, bid) != before or _settled(led, run):
         return False
     end = time.monotonic() + wait
     while (left := end - time.monotonic()) > 0 and app.batches.get(bid) is run:
@@ -1323,7 +1323,7 @@ async def _wait_for_change(app: AppCtx, run: _Run, wait: float, deadline: float,
                 await tick(app, bid, deadline=deadline)
             except PassBusy:
                 return True
-        if _change_key(led, bid) != before or _settled(led, run):
+        if change_key(led, bid) != before or _settled(led, run):
             return False
     return False
 
@@ -1419,7 +1419,7 @@ async def _apply_cancel(app: AppCtx, run: _Run, mode: str, *, deadline: float | 
     dropped = led.cancel_backlog(bid, now=_now())
     led.update_batch(bid, state="cancelled", pause_reason="aborted by cancel")
     led.event(bid, "batch.abort", {"backlog_dropped": dropped})
-    _journal({"event": "batch.pause", "batch_id": bid, "reason": "abort"})
+    journal({"event": "batch.pause", "batch_id": bid, "reason": "abort"})
     if _out_now(_counts(led, bid)) or run.futures:
         ok, why = await write_cancel_marker(app, run, row_engine.batch_dir(str(b["results_dir"]), bid),
                                             deadline=deadline)
@@ -1478,7 +1478,7 @@ async def write_cancel_marker(app: AppCtx, run: _Run, results_dir: str, *,
             return False, (f"its task was sent to the block but has not run within {int(budget)} s — no other is "
                            "sent; it lands once a worker frees")
         run.marker_future = None
-        if "HPCB_MARKED" in row_engine._shell_fields(res)[1]:
+        if "HPCB_MARKED" in row_engine.shell_fields(res)[1]:
             run.marker_written = True
             return True, ""
         return False, "its task ran but did not write it (another block answered, or the results dir is unwritable)"
@@ -1684,7 +1684,7 @@ def _admit_locked(app: AppCtx, run: _Run) -> int:
         _note_block_from_canary(app, run, rt)
     if not led.counts(bid).get("backlog", 0):
         return 0   # nothing left to admit: the gate has nothing to hold back, and asks for no block
-    if (rec := _env_rec(b)) is not None:   # block environments: rows go only once their env is there
+    if (rec := env_rec(b)) is not None:   # block environments: rows go only once their env is there
         if rec.get("unbuildable"):
             pause(app, bid, f"the batch's env {rec.get('key')} cannot be used: {rec['unbuildable']}")
             return 0
@@ -1874,7 +1874,7 @@ def pause_sizing(app: AppCtx, bid: str, reason: str, *, proposal: sz.Proposal | 
     if b["state"] != "needs_sizing" or b["pause_reason"] != fields["pause_reason"] or not b.get("size_owed"):
         led.update_batch(bid, **fields)
         led.event(bid, "batch.pause", {"reason": reason, "sizing": True})
-        _journal({"event": "batch.pause", "batch_id": bid, "reason": reason})
+        journal({"event": "batch.pause", "batch_id": bid, "reason": reason})
     run = app.batches.get(bid)
     if run is not None:
         run.next_block = False
@@ -1914,7 +1914,7 @@ def _send(app: AppCtx, run: _Run, rt: ShapeRuntime, b: dict[str, Any], index: in
     guard = warmth._new_guard(rt)
     env_sh = None
     nonce = None
-    if (rec := _env_rec(b)) is not None:   # block environments: the batch's own env, activated in the row
+    if (rec := env_rec(b)) is not None:   # block environments: the batch's own env, activated in the row
         nonce = _env_nonce(bid, rec, index, attempt)
         env_sh = env_mod.activation_sh(env_mod.activation_of(rec), nonce)
     script = row_engine.task_script(row_engine.substitute(str(b["command"]), row, index, names),
@@ -1949,7 +1949,7 @@ def _send(app: AppCtx, run: _Run, rt: ShapeRuntime, b: dict[str, Any], index: in
     except RuntimeError:
         pass
     c = _counts(led, bid)
-    _journal({"event": "batch.admit", "batch_id": bid, "index": index, "attempt": attempt, "task_id": tid,
+    journal({"event": "batch.admit", "batch_id": bid, "index": index, "attempt": attempt, "task_id": tid,
               "in_flight": _held(c), "capacity": int(led.batch(bid)["capacity"] or 1),
               "remaining_s": round(remaining, 1), "need_s": round(need, 1), "job_id": run.block_job,
               # batch row sizing: what the row holds of the block's pool (None: an unsized row, a worker)
@@ -1958,7 +1958,7 @@ def _send(app: AppCtx, run: _Run, rt: ShapeRuntime, b: dict[str, Any], index: in
     return True
 
 
-def _env_rec(b: dict[str, Any]) -> dict[str, Any] | None:
+def env_rec(b: dict[str, Any]) -> dict[str, Any] | None:
     """The batch's env as the ledger records it (block environments: envs.record), or None."""
     try:
         rec = json.loads(b.get("env") or "null")
@@ -2026,7 +2026,7 @@ async def _maybe_switch(app: AppCtx, run: _Run) -> EndpointStatus | None:
         _note_block_from_canary(app, run, new)
         led.update_batch(run.batch_id, uec_hash=uec_hash(new))
     led.event(run.batch_id, "batch.next_block", {"after": old_job})
-    _journal({"event": "batch.resume", "batch_id": run.batch_id, "reason": f"the next block, after job {old_job}"})
+    journal({"event": "batch.resume", "batch_id": run.batch_id, "reason": f"the next block, after job {old_job}"})
     return st
 
 
@@ -2114,32 +2114,32 @@ def _settle_failure(app: AppCtx, run: _Run, index: int, attempt: int, exc: BaseE
     if not sent:   # the submit itself failed: the POST may still have reached the service (S4)
         led.settle(bid, index, attempt, "submit_unknown", only_from=("in_flight",),
                    evidence=f"the submit failed: {text[:300]}", unknown_since=_now(), unheld=None)
-        _event(bid, "batch.settle", index, attempt, "submit_unknown")
+        event(bid, "batch.settle", index, attempt, "submit_unknown")
         return
     holding = list(HOLDING)
     if _LOST.search(text):
         if led.batch(bid)["idempotent"]:
             led.settle(bid, index, attempt, "backlog", only_from=holding,
                        evidence=f"retry on evidence: {text[:300]}")
-            _event(bid, "batch.settle", index, attempt, "retry")
+            event(bid, "batch.settle", index, attempt, "retry")
         else:
             led.settle(bid, index, attempt, "lost", only_from=holding, settled_by="evidence: " + text[:200],
                        evidence=text[:1000])
-            _event(bid, "batch.settle", index, attempt, "lost")
+            event(bid, "batch.settle", index, attempt, "lost")
         return
     led.settle(bid, index, attempt, "failed", only_from=holding, settled_by="result", tail=text[-4000:],
                evidence=text[:1000])
-    _event(bid, "batch.settle", index, attempt, "failed")
+    event(bid, "batch.settle", index, attempt, "failed")
 
 
-def _event(bid: str, kind: str, index: int, attempt: int, state: str, **extra: Any) -> None:
-    _journal({"event": kind, "batch_id": bid, "index": index, "attempt": attempt, "state": state, **extra})
+def event(bid: str, kind: str, index: int, attempt: int, state: str, **extra: Any) -> None:
+    journal({"event": kind, "batch_id": bid, "index": index, "attempt": attempt, "state": state, **extra})
 
 
 def _settle_result(app: AppCtx, run: _Run, index: int, attempt: int, res: Any, guard: Any) -> None:
     led = ledger_of(app)
     bid = run.batch_id
-    rc, out, err = row_engine._shell_fields(res)
+    rc, out, err = row_engine.shell_fields(res)
     holding = list(HOLDING)
     refused = None
     if guard is not None and rc is not None:
@@ -2164,10 +2164,10 @@ def _settle_result(app: AppCtx, run: _Run, index: int, attempt: int, res: Any, g
         led.settle(bid, index, attempt, "failed", only_from=holding, rc=rc, settled_by="result",
                    tail=(out or "")[-row_engine.TAIL_BYTES:], stderr_tail=(err or "")[-row_engine.STDERR_TAIL_BYTES:],
                    evidence="the task's wrapper printed no result line")
-        _event(bid, "batch.settle", index, attempt, "failed")
+        event(bid, "batch.settle", index, attempt, "failed")
         return
     _learn_block(app, run, rep)
-    if rep.rc == env_mod.ENV_RC and (rec := _env_rec(led.batch(bid))) is not None:
+    if rep.rc == env_mod.ENV_RC and (rec := env_rec(led.batch(bid))) is not None:
         nonce = _env_nonce(bid, rec, index, attempt)
         ref = env_mod.refusal(rep.rc, rep.stderr_tail or err, nonce) or env_mod.refusal_mark(rep.env_refused, nonce)
         if ref is not None:   # its env refused it on its node, before its command: it ran nothing
@@ -2219,7 +2219,7 @@ def _settle_result(app: AppCtx, run: _Run, index: int, attempt: int, res: Any, g
         state, by = "backlog", (f"retry at the size the user picks: killed at the "
                                 f"{'pilot' if pilot_kill else 'default'} memory (rc {row_engine.MEMORY_RC})")
     led.settle(bid, index, attempt, state, only_from=holding, settled_by=by, **fields)
-    _event(bid, "batch.settle", index, attempt, state, rc=rep.rc, job_id=rep.job, remaining_s=rep.remaining_s)
+    event(bid, "batch.settle", index, attempt, state, rc=rep.rc, job_id=rep.job, remaining_s=rep.remaining_s)
     if pilot_kill:
         _pilot_killed(app, run, index, b, rep)
     elif default_kill and "memory_gb" in json.loads(b.get("sizing_defaulted") or "[]"):
@@ -2236,7 +2236,7 @@ def _slot_busy(app: AppCtx, run: _Run, index: int, attempt: int) -> None:
     led.settle(bid, index, attempt, "backlog", only_from=list(HOLDING),
                evidence="no free slot on its node within the claim wait: it ran nothing",
                not_before=_now() + SLOT_BUSY_BACKOFF_S * run.busy_streak)
-    _event(bid, "batch.settle", index, attempt, "slot_busy")
+    event(bid, "batch.settle", index, attempt, "slot_busy")
     if run.busy_streak >= SLOT_BUSY_PAUSE:
         job = f" (job {run.block_job})" if run.block_job else ""
         pause(app, bid, f"{run.busy_streak} rows in a row found no free slot on the block's node{job}, though the "
@@ -2259,7 +2259,7 @@ def _env_refused(app: AppCtx, run: _Run, index: int, attempt: int, rec: dict[str
     bid = run.batch_id
     led.settle(bid, index, attempt, "backlog", only_from=list(HOLDING),
                evidence=f"its env {ref.key} refused it on its node ({ref.why}): it ran nothing")
-    _event(bid, "batch.settle", index, attempt, "env_refused")
+    event(bid, "batch.settle", index, attempt, "env_refused")
     # what the node said is believed as run_shell's refusal is (review R2-S2: one path) — a `.failed` mark makes the
     # env failed here, so the user's yes sends the build once
     env_mod.believe_refusal(app, env_mod._known_of(app, rec), ref.why)
@@ -2307,7 +2307,7 @@ def _lock_dir_refused(app: AppCtx, run: _Run, index: int, attempt: int, rep: row
     what = "its output pipes in the node's TMPDIR" if rep.why == "tmpdir" else "its node's slot lock directory"
     led.settle(bid, index, attempt, "backlog", only_from=list(HOLDING),
                evidence=f"refused by {what}, it ran nothing: {rep.error or 'no reason given'}")
-    _event(bid, "batch.settle", index, attempt, rep.why or "lock_dir")
+    event(bid, "batch.settle", index, attempt, rep.why or "lock_dir")
     on = f" on {rep.host}" if rep.host else ""
     job = f" (job {rep.job or run.block_job})" if (rep.job or run.block_job) else ""
     act = "make its output pipes" if rep.why == "tmpdir" else "claim its slot"
@@ -2404,7 +2404,7 @@ def _maybe_done(app: AppCtx, run: _Run) -> None:
             led.event(run.batch_id, "batch.done", c)
 
 
-def _lookup_client(app: AppCtx, run: _Run | None = None) -> Any:
+def lookup_client(app: AppCtx, run: _Run | None = None) -> Any:
     candidates = [run.runner] if run is not None and run.runner is not None else []
     candidates += [getattr(app.shapes.get(n), "runner", None) for n in ("login", "compute")]
     for r in candidates:
@@ -2421,7 +2421,7 @@ async def _rest_pull(app: AppCtx, run: _Run) -> None:
     rows = [t for t in led.tasks(run.batch_id, states=HOLDING) if t.get("task_id") and t["idx"] not in held]
     if not rows or (run.last_rest and _now() - run.last_rest < REST_EVERY_S):
         return
-    client = _lookup_client(app, run)
+    client = lookup_client(app, run)
     if client is None:
         return
     run.last_rest = _now()
@@ -2456,13 +2456,13 @@ async def _reconcile_unsent(app: AppCtx, run: _Run) -> None:
     unsent = [t for t in led.tasks(run.batch_id, states=("in_flight",))
               if not t.get("task_id") and (int(t["idx"]), int(t["attempt"])) not in mine]
     groups = led.task_groups(run.batch_id)
-    client = _lookup_client(app, run)
+    client = lookup_client(app, run)
     # no group on the record (the server died before the service's first answer): nothing can be reconciled — those
     # rows are presumed in time instead (`_presume`)
     if not unsent or not groups or client is None or (run.last_unsent and _now() - run.last_unsent < REST_EVERY_S):
         return
     run.last_unsent = _now()
-    ids = await row_engine._group_tasks(client, run.batch_id, groups)
+    ids = await row_engine.group_tasks(client, run.batch_id, groups)
     if ids is None:
         return
     known = {str(t["task_id"]) for t in led.tasks(run.batch_id) if t.get("task_id")}
@@ -2473,7 +2473,7 @@ async def _reconcile_unsent(app: AppCtx, run: _Run) -> None:
         if res.state == "pending":
             pending = True
             continue
-        rep = row_engine.parse_result(row_engine._shell_fields(res.result)[1]) if res.state == "success" else None
+        rep = row_engine.parse_result(row_engine.shell_fields(res.result)[1]) if res.state == "success" else None
         if rep is None or rep.duplicate:
             continue
         row = led.task(run.batch_id, rep.index)
@@ -2490,14 +2490,14 @@ async def _reconcile_unsent(app: AppCtx, run: _Run) -> None:
             led.settle(run.batch_id, int(t["idx"]), int(t["attempt"]), "backlog", only_from=("in_flight",),
                        evidence="never sent, as far as the record can tell: the server that queued it died first, and "
                                 "its recorded task groups list nothing for it; sent again (idempotent)")
-            _event(run.batch_id, "batch.settle", int(t["idx"]), int(t["attempt"]), "never_sent")
+            event(run.batch_id, "batch.settle", int(t["idx"]), int(t["attempt"]), "never_sent")
             continue
         why = ("its fate is unknown: the server that sent it died before recording its task, and the recorded task "
                "groups list nothing for it — it may have run in a group no record names. Not sent again: the batch is "
                "not idempotent")
         led.settle(run.batch_id, int(t["idx"]), int(t["attempt"]), "lost", only_from=("in_flight",),
                    settled_by=f"evidence: {why}", evidence=why)
-        _event(run.batch_id, "batch.settle", int(t["idx"]), int(t["attempt"]), "lost")
+        event(run.batch_id, "batch.settle", int(t["idx"]), int(t["attempt"]), "lost")
 
 
 async def _reconcile(app: AppCtx, run: _Run) -> None:
@@ -2510,10 +2510,10 @@ async def _reconcile(app: AppCtx, run: _Run) -> None:
     if not unknown:
         return
     groups = led.task_groups(run.batch_id)
-    client = _lookup_client(app, run)
+    client = lookup_client(app, run)
     if not groups or client is None:
         return
-    ids = await row_engine._group_tasks(client, run.batch_id, groups)
+    ids = await row_engine.group_tasks(client, run.batch_id, groups)
     if ids is None:
         return
     known = {str(t["task_id"]) for t in led.tasks(run.batch_id) if t.get("task_id")}
@@ -2527,7 +2527,7 @@ async def _reconcile(app: AppCtx, run: _Run) -> None:
                 continue
             if res.state != "success":
                 continue
-            rep = row_engine.parse_result(row_engine._shell_fields(res.result)[1])
+            rep = row_engine.parse_result(row_engine.shell_fields(res.result)[1])
             if rep is None or rep.duplicate:
                 continue
             row = led.task(run.batch_id, rep.index)
@@ -2575,7 +2575,7 @@ def _presume(app: AppCtx, run: _Run) -> None:
             led.settle(run.batch_id, int(t["idx"]), int(t["attempt"]), "presumed_lost", only_from=("in_flight",),
                        settled_by="presumption", evidence="no result past task_walltime_s + the grace since a block "
                                                           "was seen; it keeps its slot and is never retried")
-            _event(run.batch_id, "batch.settle", int(t["idx"]), int(t["attempt"]), "presumed_lost")
+            event(run.batch_id, "batch.settle", int(t["idx"]), int(t["attempt"]), "presumed_lost")
 
 
 RELEASE_OLD_UEP_S = 300.0   # how long the reaped block's user endpoint is watched for a relaunched pilot
@@ -2611,7 +2611,7 @@ async def _release_old_uep(app: AppCtx, run: _Run) -> None:
     for j in jobs:
         led.add_block_seen(run.batch_id, j)
         led.event(run.batch_id, "batch.release", {"job": j, "uep": run.old_uep})
-        _journal({"event": "batch.release", "batch_id": run.batch_id, "job_id": j, "uep": run.old_uep})
+        journal({"event": "batch.release", "batch_id": run.batch_id, "job_id": j, "uep": run.old_uep})
 
 
 async def _unknown_evidence(app: AppCtx, run: _Run) -> None:
@@ -2659,7 +2659,7 @@ async def _unknown_evidence(app: AppCtx, run: _Run) -> None:
                "that config would), so this submit can neither run nor start a block")
         for r in group:
             led.settle(run.batch_id, int(r["idx"]), int(r["attempt"]), str(r["state"]), unheld=why)
-            _event(run.batch_id, "batch.unheld", int(r["idx"]), int(r["attempt"]), str(r["state"]), reason=why)
+            event(run.batch_id, "batch.unheld", int(r["idx"]), int(r["attempt"]), str(r["state"]), reason=why)
 
 
 _ENDED = ("CANCELLED", "TIMEOUT", "FAILED", "COMPLETED", "NODE_FAIL", "PREEMPTED", "OUT_OF_MEMORY", "BOOT_FAIL",
@@ -2731,7 +2731,7 @@ async def _evidence_for(app: AppCtx, run: _Run, job: str, keys: list[tuple[int, 
         else:
             led.settle(run.batch_id, index, attempt, "lost", only_from=list(HOLDING), settled_by=f"evidence: {why}",
                        evidence=why)
-        _event(run.batch_id, "batch.settle", index, attempt, "lost", reason=why)
+        event(run.batch_id, "batch.settle", index, attempt, "lost", reason=why)
     full = f"the block (job {job}) ended under the batch — {why}"
     if job == run.block_job and rt is not None:
         if app.shapes.get("compute") is rt and rt.reaped is None:
@@ -2759,7 +2759,7 @@ def _ran_pinned(t: dict[str, Any], b: dict[str, Any]) -> bool:
     return bool(t["pinned"]) if t.get("pinned") is not None else bool(b.get("pin", 1))
 
 
-def _task_result(t: dict[str, Any], b: dict[str, Any] | None = None) -> BatchTaskResult:
+def task_result(t: dict[str, Any], b: dict[str, Any] | None = None) -> BatchTaskResult:
     pk = t.get("peak_rss_kb")
     return BatchTaskResult(
         index=int(t["idx"]), state=t["state"], attempt=int(t["attempt"] or 0), row=json.loads(t["row_json"]),
@@ -2889,7 +2889,7 @@ def _status_of(app: AppCtx, bid: str, *, detail: str = "summary", offset: int = 
         text += (" On a facility endpoint a presumed-lost row keeps its slot (a late delivery can still run it): while "
                  f"such rows fill this batch's window nothing more is admitted — cancel('{bid}') or stop_endpoint ends "
                  "the wait.")
-    rec = _env_rec(b)
+    rec = env_rec(b)
     if phase == "needs_confirmation" and rec is not None and rec.get("unbuildable") and not gone:
         # block environments: a yes cannot mend it — never ask for one that cannot work (review S1)
         text += (f" Paused: {reason}. A yes cannot mend this: the user must change the env — cancel('{bid}', 'abort'), "
@@ -2920,7 +2920,7 @@ def _status_of(app: AppCtx, bid: str, *, detail: str = "summary", offset: int = 
     return BatchStatus(
         batch_id=bid, phase=phase, tasks=total, chunk=int(b.get("chunk") or 1), capacity=int(b["capacity"] or 1),
         counts=BatchCounts(**{k: c.get(k, 0) for k in BatchCounts.model_fields}),
-        results=[_task_result(t, b) for t in rows], offset=offset, next_offset=nxt,
+        results=[task_result(t, b) for t in rows], offset=offset, next_offset=nxt,
         sizing=_sizing_of(app, run, b), proposal=_proposal_of(b),
         results_dir=row_engine.batch_dir(str(b["results_dir"]), bid) if b.get("results_dir") else None,
         blocks_seen=json.loads(b.get("blocks_seen") or "[]"), owner=owner, reason=reason, notice=text,
@@ -2976,7 +2976,7 @@ def listing(app: AppCtx, *, offset: int = 0, limit: int = 50, facility: str | No
     try:
         led = ledger_of(app)
     except LedgerError as exc:
-        return _refused(str(exc))
+        return refused(str(exc))
     now = _now()
     out: list[tuple[float, LedgerEntry]] = []
     for b in led.batches():
@@ -2990,7 +2990,7 @@ def listing(app: AppCtx, *, offset: int = 0, limit: int = 50, facility: str | No
             id=b["id"], kind="batch", facility=b.get("facility"), state=str(b["state"]), active=active,
             created_at=_iso(float(b["created_at"])) or "", tasks=sum(c.values()), counts=counts,
             command=_preview(b.get("command")), stale=_batch_stale(app, led, b, now) if active else None,
-            env=env_mod.label(_env_rec(b)))))
+            env=env_mod.label(env_rec(b)))))
     envs = {e["id"]: e for e in led.envelopes()}
     for e in envs.values():
         active = e["state"] in _ACTIVE_ENVELOPE
@@ -3025,7 +3025,7 @@ def listing(app: AppCtx, *, offset: int = 0, limit: int = 50, facility: str | No
             state=str(j.get("sched_state") or j["state"]), active=active, created_at=_iso(float(j["created_at"])) or "",
             tasks=int(j.get("tasks") or 1), counts=json.loads(j.get("array_counts") or "{}"),
             command=_preview(", ".join(what)), stale=_reading_stale(j.get("metered_at"), now) if active else None,
-            env=env_mod.label(_env_rec(j)))))
+            env=env_mod.label(env_rec(j)))))
     rows = [e for _at, e in sorted(out, key=lambda x: (not x[1].active, -x[0]))
             if (facility is None or e.facility == facility) and (e.active or not active_only)]
     limit = max(1, min(int(limit or 50), LIST_MAX))
@@ -3080,7 +3080,7 @@ async def poll_uuid(app: AppCtx, task_id: str) -> ShellOutcome | None:
     it = led.itask(task_id)
     if it is None:
         return None
-    client = _lookup_client(app)
+    client = lookup_client(app)
     got: row_engine.RestResult | None = None
     if client is not None:
         try:
@@ -3091,7 +3091,7 @@ async def poll_uuid(app: AppCtx, task_id: str) -> ShellOutcome | None:
         return ShellOutcome(phase="failed", exit_code=1, stderr_snippet=got.error[-4000:], block_state="warm",
                             notice="the task failed (its result from the service)")
     if got is not None and got.state == "success":
-        rc, out, err = row_engine._shell_fields(got.result)
+        rc, out, err = row_engine.shell_fields(got.result)
         return dispatch.complete_outcome(SimpleNamespace(returncode=rc, stdout=out, stderr=err), "warm")
     # the service cannot answer (no client yet, unreachable, or it has no result: past its window, or not yet
     # delivered) — the session dir the command wrote its rc and tail to may (session_shell.wrap(result_key=…))
@@ -3153,7 +3153,7 @@ async def _session_result(app: AppCtx, it: dict[str, Any]) -> _Kept | None:
         return None
     t = re.search(r"^HPCB_TAIL (\S*)", text, re.M)
     rc = int(m.group(1)) if m is not None and m.group(1).lstrip("-").isdigit() else None
-    return _Kept(rc=rc, tail=row_engine._b64(t.group(1)) if t else "", ended=m is not None, over=over)
+    return _Kept(rc=rc, tail=row_engine.decode_b64(t.group(1)) if t else "", ended=m is not None, over=over)
 
 
 def record_interactive(app: AppCtx, task_id: str | None, *, shape: str, session_id: str, result_key: str | None,

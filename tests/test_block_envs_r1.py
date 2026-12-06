@@ -281,7 +281,7 @@ async def test_s11_a_jobs_env_says_its_state_as_this_server_knows_it(tmp_path):
     k.info = k.info.model_copy(update={"state": "building"})
     assert jobs.job_info(j, app).env.state == "building"
     assert jobs.job_info(j).env.state == "ready"                                    # no server: the record's word
-    assert batch._env_rec(j)["key"] == _key()
+    assert batch.env_rec(j)["key"] == _key()
 
 
 # ---- what the answers say -------------------------------------------------------------------------------------------
@@ -453,7 +453,7 @@ async def test_s3_a_restarted_server_on_another_python_rebuilds_the_env_its_rows
                                   env={"requirements": REQS})
     finish_builds()
     bid, key = out.batch_id, _key()
-    rec = batch._env_rec(batch.ledger_of(app).batch(bid))
+    rec = batch.env_rec(batch.ledger_of(app).batch(bid))
     assert key == rec["key"] and rec["python_asked"] == PY                          # the Python the key was made with
     app.env_known.clear()
     monkeypatch.setattr(envs, "default_python", lambda: "3.9")

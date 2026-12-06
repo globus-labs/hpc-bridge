@@ -70,7 +70,7 @@ _FIELD = re.compile(r"(?<!\$)\{([A-Za-z_][A-Za-z0-9_]*)\}")
 FIELD_VAR = "HPCB_F_"   # a row's value `name` reaches its command as the environment variable HPCB_F_<name>
 _IDENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,63}$")
 # A results directory hpc-bridge splices into the wrapper: plain path characters, optionally under $HOME / ${HOME} / ~.
-_RESULTS_DIR = re.compile(r"^(\$HOME/|\$\{HOME\}/|~/|/)[A-Za-z0-9_./+-]{0,400}$")
+RESULTS_DIR = re.compile(r"^(\$HOME/|\$\{HOME\}/|~/|/)[A-Za-z0-9_./+-]{0,400}$")
 
 
 class BatchRefusal(ValueError):
@@ -1156,7 +1156,7 @@ class TaskReport:
     env_refused: str | None = None      # block environments: the row's env refused it (its activation's own line)
 
 
-def _b64(v: Any) -> str:
+def decode_b64(v: Any) -> str:
     try:
         return base64.b64decode(str(v or "")).decode(errors="replace")
     except (ValueError, TypeError):
@@ -1188,8 +1188,9 @@ def parse_result(stdout: str | None) -> TaskReport | None:
             workers = _num(d.get("workers"))
             return TaskReport(
                 index=int(d["index"]), attempt=int(d.get("attempt") or 0), rc=int(rc) if isinstance(rc, int) else None,
-                tail=_b64(d["tail_b64"]) if "tail_b64" in d else str(d.get("tail") or ""),
-                stderr_tail=_b64(d["stderr_tail_b64"]) if "stderr_tail_b64" in d else str(d.get("stderr_tail") or ""),
+                tail=decode_b64(d["tail_b64"]) if "tail_b64" in d else str(d.get("tail") or ""),
+                stderr_tail=(decode_b64(d["stderr_tail_b64"]) if "stderr_tail_b64" in d
+                             else str(d.get("stderr_tail") or "")),
                 stdout_path=d.get("stdout_path"), stdout_bytes=int(d["stdout_bytes"])
                 if isinstance(d.get("stdout_bytes"), int) else None, truncated=bool(d.get("truncated")),
                 job=str(d["job"]) if d.get("job") else None, host=d.get("host") or None,
@@ -1197,7 +1198,7 @@ def parse_result(stdout: str | None) -> TaskReport | None:
                 started=_num(d.get("started")), ended=_num(d.get("ended")), duplicate=bool(d.get("duplicate")),
                 cancelled=bool(d.get("cancelled")) or d.get("why") == "cancelled",
                 no_space=bool(d.get("no_space")), timed_out=d.get("why") == "timeout",
-                error=_b64(d["error_b64"]) if d.get("error_b64") else d.get("error"),
+                error=decode_b64(d["error_b64"]) if d.get("error_b64") else d.get("error"),
                 why=str(d["why"]) if d.get("why") else None, slot_busy=bool(d.get("slot_busy")),
                 peak_rss_kb=_whole(d.get("peak_rss_kb")), cpu_s=_num(d.get("cpu_s")), wall_s=_wall(d),
                 nproc=_whole(d.get("nproc")), threads=_whole(d.get("threads")), oom_kills=_whole(d.get("oom_kills")),
@@ -1206,7 +1207,7 @@ def parse_result(stdout: str | None) -> TaskReport | None:
                 r_samples=_whole(d.get("r_samples")), r_over=_whole(d.get("r_over")),
                 srun=d["srun"] if isinstance(d.get("srun"), bool) else None,
                 ran=d["ran"] if isinstance(d.get("ran"), bool) else None,
-                env_refused=_b64(d["env_refused_b64"]).strip() or None if d.get("env_refused_b64") else None)
+                env_refused=decode_b64(d["env_refused_b64"]).strip() or None if d.get("env_refused_b64") else None)
     return None
 
 
@@ -1262,14 +1263,14 @@ def collect_rest(client: Any, task_ids: list[str]) -> dict[str, RestResult]:
     return out
 
 
-def _shell_fields(res: Any) -> tuple[int | None, str, str]:
+def shell_fields(res: Any) -> tuple[int | None, str, str]:
     if isinstance(res, dict):
         return res.get("returncode"), str(res.get("stdout") or ""), str(res.get("stderr") or "")
     out, err = getattr(res, "stdout", "") or "", getattr(res, "stderr", "") or ""
     return getattr(res, "returncode", None), str(out), str(err)
 
 
-async def _group_tasks(client: Any, bid: str, groups: list[str]) -> list[str] | None:
+async def group_tasks(client: Any, bid: str, groups: list[str]) -> list[str] | None:
     """Every task in the batch's task groups (each runner's), or None when one could not be read (try again later)."""
     ids: list[str] = []
     for tg in groups:

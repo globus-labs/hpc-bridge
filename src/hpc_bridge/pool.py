@@ -692,7 +692,7 @@ def _set_state(app: AppCtx, camp: dict[str, Any], event: str, *, reason: str | N
         fields["close_reason"] = reason or event
     _led(app).update_campaign(camp["id"], **fields)
     _led(app).event(camp["id"], f"campaign.{event}", {"from": camp["state"], "to": new, "reason": reason})
-    batch._journal({"event": f"campaign.{event}", "campaign_id": camp["id"], "state": new, "reason": reason})
+    batch.journal({"event": f"campaign.{event}", "campaign_id": camp["id"], "state": new, "reason": reason})
     if new == "closed":
         _close_reservation(app, camp)
         live = app.campaigns.pop(camp["id"], None)
@@ -1386,7 +1386,7 @@ async def _open_in(app: AppCtx, e: dict[str, Any], plan: _Plan, *, limit_blocks:
     assert camp is not None
     _live(app, camp)
     _start_loop(app, cid)   # its deadline acts with no tool call (review round 1)
-    batch._journal({"event": "campaign.open", "campaign_id": cid, "max_blocks": plan.spec.max_blocks,
+    batch.journal({"event": "campaign.open", "campaign_id": cid, "max_blocks": plan.spec.max_blocks,
                     "worst_case": terms.worst_case})
     info = jobs.envelope_info(app, led.envelope(e["id"]) or e)
     ends = (f"end it with cancel('{cid}', 'drain') — drain-only here: a facility endpoint gives hpc-bridge no channel "
@@ -1522,7 +1522,7 @@ def _admit(app: AppCtx, camp: dict[str, Any]) -> int:
         script = chunk_script(str(b["command"]), [(t.index, t.attempt, t.row) for t in rows],
                               results_dir=str(b["results_dir"]), batch_id=b["id"],
                               task_walltime_s=float(b["task_walltime_s"]), session=session,
-                              names=_names_of(led, live, b["id"]), env_rec=batch._env_rec(b), chunk=chunk,
+                              names=_names_of(led, live, b["id"]), env_rec=batch.env_rec(b), chunk=chunk,
                               need_left_s=need)
         try:
             fut = live.runner.submit(script)
@@ -1539,7 +1539,7 @@ def _admit(app: AppCtx, camp: dict[str, Any]) -> int:
             if tid:
                 led.set_task_id(b["id"], t.index, t.attempt, str(tid))
                 live.ids_seen.add(chunk)
-            batch._journal({"event": "batch.admit", "batch_id": b["id"], "campaign_id": cid, "index": t.index,
+            batch.journal({"event": "batch.admit", "batch_id": b["id"], "campaign_id": cid, "index": t.index,
                             "attempt": t.attempt, "task_id": tid, "chunk": chunk, "rows": len(rows),
                             "in_flight": led.chunks_out(cid), "capacity": win})
         sent += 1
@@ -1629,7 +1629,7 @@ def _settle_chunk(app: AppCtx, camp: dict[str, Any], chunk: str, res: Any, err: 
     if rows:
         bid = rows[0]["batch_id"]
         b = led.batch(bid)
-        got = parse_chunk(row_engine._shell_fields(res)[1]) if res is not None else ChunkResult()
+        got = parse_chunk(row_engine.shell_fields(res)[1]) if res is not None else ChunkResult()
         if got.failed and not got.reports:
             err = err or f"the chunk could not run: {got.failed}"
         by = {(r["idx"], int(r["attempt"])): r for r in rows}
@@ -1652,7 +1652,7 @@ def _settle_chunk(app: AppCtx, camp: dict[str, Any], chunk: str, res: Any, err: 
                 state = "failed"
             fields = _report_fields(rep)
             led.settle(bid, rep.index, rep.attempt, state, only_from=HOLDING, settled_by="result", **fields)
-            batch._event(bid, "batch.settle", rep.index, rep.attempt, state, campaign_id=camp["id"], job_id=rep.job,
+            batch.event(bid, "batch.settle", rep.index, rep.attempt, state, campaign_id=camp["id"], job_id=rep.job,
                          rc=rep.rc)
             if rep.wall_s is not None:
                 walls.append(float(rep.wall_s))
@@ -1686,7 +1686,7 @@ def _settle_chunk(app: AppCtx, camp: dict[str, Any], chunk: str, res: Any, err: 
             else:
                 led.settle(bid, key[0], key[1], "lost", only_from=HOLDING, settled_by=f"evidence: {why}"[:400],
                            evidence=why[:400])
-            batch._event(bid, "batch.settle", key[0], key[1], "lost", campaign_id=camp["id"], why=why[:200])
+            batch.event(bid, "batch.settle", key[0], key[1], "lost", campaign_id=camp["id"], why=why[:200])
     upd: dict[str, Any] = {"walls": json.dumps(walls[-WALLS_KEPT:]), "blocks_seen": json.dumps(seen)}
     if workers:
         upd["workers_seen"] = int(workers)
@@ -1734,7 +1734,7 @@ async def _reconcile(app: AppCtx, camp: dict[str, Any], live: _Live) -> None:
     if not unsent or not groups:
         _finish_batches(app, camp["id"])
         return
-    ids = await row_engine._group_tasks(client, camp["id"], groups)
+    ids = await row_engine.group_tasks(client, camp["id"], groups)
     if ids is None:
         return
     known = {str(t["task_id"]) for b in led.campaign_batches(camp["id"]) for t in led.tasks(b["id"])
@@ -1748,7 +1748,7 @@ async def _reconcile(app: AppCtx, camp: dict[str, Any], live: _Live) -> None:
             if r.state == "pending":
                 pending = True
                 continue
-            ch = parse_chunk(row_engine._shell_fields(r.result)[1]).chunk if r.state == "success" else None
+            ch = parse_chunk(row_engine.shell_fields(r.result)[1]).chunk if r.state == "success" else None
             if not ch:
                 unplaced.append(r.error or "its task ended with no result the record can place")
                 continue
@@ -1777,11 +1777,11 @@ async def _reconcile(app: AppCtx, camp: dict[str, Any], live: _Live) -> None:
                            "idempotent")
                     led.settle(t["batch_id"], int(t["idx"]), int(t["attempt"]), "lost", only_from=HOLDING,
                                settled_by=f"evidence: {why}", evidence=why)
-                    batch._event(t["batch_id"], "batch.settle", int(t["idx"]), int(t["attempt"]), "lost",
+                    batch.event(t["batch_id"], "batch.settle", int(t["idx"]), int(t["attempt"]), "lost",
                                  campaign_id=camp["id"], why="unknown fate, not idempotent")
                     continue
                 led.unsend(t["batch_id"], int(t["idx"]), int(t["attempt"]), state=_ended_state(b))
-                batch._event(t["batch_id"], "batch.settle", int(t["idx"]), int(t["attempt"]), "never_sent",
+                batch.event(t["batch_id"], "batch.settle", int(t["idx"]), int(t["attempt"]), "never_sent",
                              campaign_id=camp["id"])
     _finish_batches(app, camp["id"])
 
@@ -1792,7 +1792,7 @@ def _rest_client(app: AppCtx, live: _Live) -> Any:
     starts (a restarted server reads a paused campaign's chunks before anything of its own was sent)."""
     client = getattr(live.runner, "task_client", lambda: None)()
     if client is None:
-        client = batch._lookup_client(app)
+        client = batch.lookup_client(app)
     if client is None and callable(getattr(live.runner, "executor", None)):
         try:
             live.runner.executor()
@@ -1888,27 +1888,27 @@ async def run_into(app: AppCtx, cid: str, *, command: Any, rows: Any, task_wallt
     question (the campaign's envelope is the approval) when that envelope's yes covers this agent (`agent_id`, swarm
     phase 2: another agent's rows need its own yes, confirm_spend=True); refused while the campaign admits nothing."""
     if not isinstance(cid, str) or not CAMP_ID.match(cid):
-        return batch._refused(f"{cid!r} is no campaign id (camp-<12 hex>)")
+        return batch.refused(f"{cid!r} is no campaign id (camp-<12 hex>)")
     led = _led(app)
     camp = led.campaign(cid)
     if camp is None:
-        return batch._refused(f"no campaign {cid} in the ledger: open one with open_campaign")
+        return batch.refused(f"no campaign {cid} in the ledger: open one with open_campaign")
     if sized:
-        return batch._refused(f"a campaign's rows take its pool's size (each block's, one worker a row): cores=, "
+        return batch.refused(f"a campaign's rows take its pool's size (each block's, one worker a row): cores=, "
                               f"memory_gb=, gpus=, concurrency=, pin= and pilot= do not apply to {cid}. Run the rows "
                               "without them, or open a campaign of another size.")
     try:
         command, rows, wall, _names = row_engine.validate(command, rows, task_walltime_s)
     except row_engine.BatchRefusal as exc:
-        return batch._refused(str(exc))
+        return batch.refused(str(exc))
     if wall > float(camp["task_walltime_s"]) + 1e-9:
-        return batch._refused(f"task_walltime_s {wall:g} is over {cid}'s own task_walltime_s "
+        return batch.refused(f"task_walltime_s {wall:g} is over {cid}'s own task_walltime_s "
                               f"{float(camp['task_walltime_s']):g} (its pool's drain period leaves room for that "
                               "much): split the rows' work, or open a campaign with a longer task_walltime_s")
-    if results_dir is not None and not row_engine._RESULTS_DIR.match(results_dir):
-        return batch._refused(f"results_dir {results_dir!r} is not a plain absolute path (or one under $HOME / ~)")
+    if results_dir is not None and not row_engine.RESULTS_DIR.match(results_dir):
+        return batch.refused(f"results_dir {results_dir!r} is not a plain absolute path (or one under $HOME / ~)")
     if (why := _elsewhere(app, camp)) is not None:
-        return batch._refused(why)
+        return batch.refused(why)
     camp = await tick(app, cid) or camp
     if camp["state"] in ("aborting", "closed"):
         return BatchStatus(phase="refused", reason=camp["state"], tasks=len(rows),
@@ -1925,13 +1925,13 @@ async def run_into(app: AppCtx, cid: str, *, command: Any, rows: Any, task_wallt
             return BatchStatus(phase="needs_confirmation", reason="envelope_other_agent", tasks=len(rows),
                                notice=jobs.another_agents_envelope(e, "rows"))
         jobs.add_agent(app, e, agent_id)
-    env_rec, env_said, env_refusal = await batch._batch_env(app, env)
+    env_rec, env_said, env_refusal = await batch.batch_env(app, env)
     if env_refusal is not None:
         return env_refusal
-    bid = batch._new_id()
+    bid = batch.new_id()
     rd = results_dir or f"{app.scratch_root.rstrip('/')}/batches"
-    if not row_engine._RESULTS_DIR.match(row_engine.batch_dir(rd, bid)):
-        return batch._refused(f"the default results directory {rd!r} cannot be used; pass results_dir=")
+    if not row_engine.RESULTS_DIR.match(row_engine.batch_dir(rd, bid)):
+        return batch.refused(f"the default results directory {rd!r} cannot be used; pass results_dir=")
     led.add_batch(bid, command=command, rows=rows, task_walltime_s=wall, capacity=_window_of(camp), results_dir=rd,
                   idempotent=idempotent, endpoint_id=camp.get("endpoint_id"), uec_hash=camp["uec_hash"],
                   session_id=session_id, owner=batch.owner_of(app), facility=app.machine,
@@ -1994,7 +1994,7 @@ def _batch_status(app: AppCtx, bid: str, *, detail: str = "summary", offset: int
         batch_id=bid, phase=phase, tasks=total, chunk=_chunk_now(led, camp) if camp else 1,
         capacity=_window_of(camp) if camp else int(b["capacity"] or 1),
         counts=BatchCounts(**{k: c.get(k, 0) for k in BatchCounts.model_fields}),
-        results=[batch._task_result(t, b) for t in rows], offset=offset, next_offset=nxt,
+        results=[batch.task_result(t, b) for t in rows], offset=offset, next_offset=nxt,
         results_dir=row_engine.batch_dir(str(b["results_dir"]), bid) if b.get("results_dir") else None,
         blocks_seen=json.loads(b.get("blocks_seen") or "[]"), reason=reason, notice=text,
         campaign=info_of(app, camp) if camp else None)
@@ -2007,9 +2007,9 @@ async def status_batch(app: AppCtx, bid: str, *, detail: str = "summary", offset
     led = _led(app)
     cid = str(led.batch(bid).get("campaign_id") or "")
     deadline = time.monotonic() + max(0.0, min(float(wait_s or 0.0), batch.MAX_WAIT_S))
-    before = batch._change_key(led, bid)
+    before = batch.change_key(led, bid)
     await tick(app, cid)
-    while time.monotonic() < deadline and batch._change_key(led, bid) == before:
+    while time.monotonic() < deadline and batch.change_key(led, bid) == before:
         await asyncio.sleep(1.0)
         await tick(app, cid)
     _start_loop(app, cid)
@@ -2025,7 +2025,7 @@ async def resume_batch(app: AppCtx, bid: str, *, confirm_spend: bool) -> BatchSt
     cid = str(b.get("campaign_id") or "")
     camp = await tick(app, cid)
     if camp is None:
-        return batch._refused(f"{bid}'s campaign {cid} is not in the ledger", bid=bid)
+        return batch.refused(f"{bid}'s campaign {cid} is not in the ledger", bid=bid)
     if camp["state"] != "open" or not _mine(app, camp):
         out = _batch_status(app, bid)
         out.notice = (f"{bid} runs in {cid}, which is {camp['state']}"
@@ -2229,11 +2229,11 @@ async def _abort_step(app: AppCtx, camp: dict[str, Any]) -> tuple[dict[str, Any]
 
 async def status_campaign(app: AppCtx, cid: str) -> BatchStatus:
     if not isinstance(cid, str) or not CAMP_ID.match(cid):
-        return batch._refused(f"{cid!r} is no campaign id (camp-<12 hex>)")
+        return batch.refused(f"{cid!r} is no campaign id (camp-<12 hex>)")
     led = _led(app)
     camp = led.campaign(cid)
     if camp is None:
-        return batch._refused(f"no campaign {cid} in the ledger")
+        return batch.refused(f"no campaign {cid} in the ledger")
     camp = await tick(app, cid) or camp
     lst: Listing | None = None
     if camp["state"] == "aborting":

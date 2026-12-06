@@ -219,14 +219,14 @@ async def test_r2_s7_a_retry_that_worked_does_not_make_the_next_failure_final(tm
     await batch.tick(app, bid)
     again = [c for c in runner.commands if row_engine.RESULT_MARK in c][-1]
     assert "HPCB_ENV_REFUSED" in again                          # row 0 sent again, in the rebuilt env
-    assert "retried" not in batch._env_rec(batch.ledger_of(app).batch(bid))   # the retry is spent
+    assert "retried" not in batch.env_rec(batch.ledger_of(app).batch(bid))   # the retry is spent
     _purge(tmp_path / "scratch" / "envs" / f"{_key()}-{ARCH}")   # a later purge…
     _refuse_row(runner, again, 0, "gone", attempt=2)
     await batch.tick(app, bid)
     finish_builds(HPCB_TEST_UV_FAIL="venv")                      # …whose rebuild fails for the first time
     await batch.tick(app, bid)
     st = await server._status(app, bid)
-    rec = batch._env_rec(batch.ledger_of(app).batch(bid))
+    rec = batch.env_rec(batch.ledger_of(app).batch(bid))
     assert not rec.get("unbuildable"), rec.get("unbuildable")
     assert "confirm_spend=True" in (st.notice or ""), st.notice  # the one retry this failure is owed
     assert sum(envs.BUILD_TAG in c for c in runner.commands) == 4
@@ -342,7 +342,7 @@ async def test_r2_s11_a_batch_started_after_the_pending_env_is_ready_runs_in_it(
     app.runners.release()                                        # the new env's build answers: it is ready
     out = await server._run_batch(app, command="echo {x}", rows=[{"x": 1}], task_walltime_s=60)
     assert out.batch_id, out
-    rec = batch._env_rec(batch.ledger_of(app).batch(out.batch_id))
+    rec = batch.env_rec(batch.ledger_of(app).batch(out.batch_id))
     assert rec is not None and rec.get("key") == _key(), (rec, app.env_spec)
 
 
@@ -466,7 +466,7 @@ async def test_ss2_a_job_its_env_refused_says_so_and_its_resubmit_checks_the_env
     app = _app(tmp_path, sched)
     out = await _confirmed(app, command="echo RAN", env={"requirements": REQS})
     job = out.job
-    rec = batch._env_rec(batch.ledger_of(app).job(job.job_id))
+    rec = batch.env_rec(batch.ledger_of(app).job(job.job_id))
     assert rec.get("nonce_key"), rec                                               # the job's own secret, kept
     _purge(Path(job.env.path))                                                     # purged before the job ran
     p = subprocess.run([_BASH, job.script_path], capture_output=True, text=True, timeout=60,
@@ -498,7 +498,7 @@ async def test_ss2_a_jobs_mark_without_its_nonce_is_never_believed(tmp_path):
     sched.set(job.native_id, state="FAILED", exit="88:0")
     st = await server._status(app, job.job_id)
     assert "its env refused it" not in f"{st.job.reason or ''} {st.notice or ''}", st.notice
-    assert batch._env_rec(batch.ledger_of(app).job(job.job_id)) is not None
+    assert batch.env_rec(batch.ledger_of(app).job(job.job_id)) is not None
 
 
 # ---- SS4 / SS5 / SS6 / SS7 ---------------------------------------------------------------------------------------------

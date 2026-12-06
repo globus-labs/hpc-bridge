@@ -525,7 +525,7 @@ def job_info(j: dict[str, Any], app: AppCtx | None = None) -> JobInfo:
                    partition=j.get("partition"), account=j.get("account"), walltime=_hms(j.get("walltime_s")),
                    deadline=iso_utc(j.get("deadline")), script_path=j.get("script_path"),
                    script_hash=j.get("script_hash"), session_id=j.get("session_id"), unheld=bool(j.get("unheld")),
-                   env=env_mod.info_of_record(app, batch._env_rec(j)))
+                   env=env_mod.info_of_record(app, batch.env_rec(j)))
 
 
 def envelope_info(app: AppCtx, e: dict[str, Any], *, state: str | None = None) -> EnvelopeInfo:
@@ -1727,7 +1727,7 @@ async def _env_refusal_of(app: AppCtx, row: dict[str, Any]) -> str:
     believed only with the job's nonce, says it ran nothing and why — never an ordinary failed job — and is believed as
     run_shell's refusal is (`envs.believe_refusal`), so a resubmit checks or rebuilds the env first, never a 24 h cache
     hit sending the same billed job to fail again. Read once: the reason is kept on the ledger."""
-    rec = batch._env_rec(row)
+    rec = batch.env_rec(row)
     if rec is None or row.get("exit_code") != env_mod.ENV_RC or not _can_reach(app):
         return ""
     said = (f" Exit {env_mod.ENV_RC} is the env's, never the command's: the job ran nothing. A resubmit checks (or "

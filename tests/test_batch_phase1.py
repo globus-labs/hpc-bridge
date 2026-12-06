@@ -1460,7 +1460,7 @@ async def test_an_unwritable_results_dir_fails_the_row_with_its_cause(tmp_path, 
     the row with that cause — it is no duplicate, and an idempotent row is not sent again and again."""
     from hpc_bridge import batch, server
 
-    monkeypatch.setattr(batch, "_new_id", lambda: "batch-00000000beef")
+    monkeypatch.setattr(batch, "new_id",lambda: "batch-00000000beef")
     d = tmp_path / "out" / "batch-00000000beef" / "tasks" / "0"
     d.mkdir(parents=True)
     d.chmod(0o555)                                  # mkdir attempt-1 fails: EACCES
