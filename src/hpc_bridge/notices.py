@@ -106,14 +106,17 @@ def _explain_provision_error(exc: BaseException, fac=None, *, host: str | None =
     ssh_line = raw.rsplit("failed: ", 1)[-1].strip() if "failed: " in raw else raw
     # ssh prefixes the verdict with warnings ("Identity file … not accessible") — quote the verdict line, else its last
     verdict = [ln for ln in ssh_line.splitlines()
-               if "permission denied" in ln.lower() or "denied" in ln.lower() or "host key" in ln.lower()]
+               if "denied" in ln.lower() or "host key" in ln.lower() or "authentication fail" in ln.lower()]
     if verdict:
         ssh_line = verdict[-1].strip()
     elif "\n" in ssh_line:  # a banner, a stale control socket or a cut mark ahead of it: ssh's verdict comes last
         ssh_line = last_said(ssh_line) or ssh_line
     if user is None:
         user = getattr(target, "user", None)
-    if _SSH_AUTH_DENIED.search(raw) or "too many authentication failures" in low:
+    # the class is the verdict line's, never the whole stderr's: a site's pre-auth banner prints first, and its words
+    # ("repeated authentication failed attempts are reported") made a filesystem refusal read NO SSH ACCESS (code review
+    # 2026-12, slice 4 C4)
+    if _SSH_AUTH_DENIED.search(ssh_line) or "too many authentication failures" in ssh_line.lower():
         who = f"as {user!r}" if user else "as your local username (no login name is configured for this host)"
         src = ("HPC_BRIDGE_SSH_USER" if (config.ssh_user() or "")
                else "~/.ssh/config" if user else "nowhere")

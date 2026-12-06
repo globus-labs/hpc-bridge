@@ -90,6 +90,26 @@ def test_remote_filesystem_denial_is_not_an_ssh_refusal():
     assert _explain_provision_error(RuntimeError("x: Permission denied, please try again."), host="h", user="a").startswith("NO SSH ACCESS")
 
 
+def test_a_banners_words_do_not_decide_the_class():
+    # code review 2026-12, slice 4 C4: a site's pre-auth banner prints ahead of everything, so words in it ("repeated
+    # authentication failed attempts…") must not turn a refusal of the remote filesystem, after a login that worked,
+    # into NO SSH ACCESS — the class is ssh's verdict line's
+    banner = "*** Authorized use only. Repeated authentication failed attempts are reported. ***\n"
+    fs = RuntimeError("seed storage.db (mkdir) failed: u@login.example: " + banner
+                      + "mkdir: cannot create directory '/home/u/.globus_compute': Permission denied")
+    said = _explain_provision_error(fs, host="login.example", user="u")
+    assert said.startswith("REMOTE FILESYSTEM refused a write on login.example: mkdir: cannot create directory"), said
+    # the same banner ahead of sshd's own denial is still that denial
+    auth = RuntimeError("seed storage.db (mkdir) failed: " + banner + "u@login.example: Permission denied (publickey).")
+    assert _explain_provision_error(auth, host="login.example", user="u").startswith("NO SSH ACCESS to login.example")
+    # ssh's verdict need not be its last line: "Disconnected from …" or "Connection closed by …" may follow it
+    many = RuntimeError("seed storage.db (mkdir) failed: Received disconnect from 10.0.0.1 port 22:2: Too many "
+                        "authentication failures\nDisconnected from 10.0.0.1 port 22")
+    assert _explain_provision_error(many, host="h", user="u").startswith("NO SSH ACCESS to h")
+    failed = RuntimeError("seed storage.db (mkdir) failed: Authentication failed.\nConnection closed by 10.0.0.1 port 22")
+    assert _explain_provision_error(failed, host="h", user="u").startswith("NO SSH ACCESS to h")
+
+
 # 5 + 6. login flow: TTL expiry is not a browser failure; an explicit mode re-arms ------------
 class _Mgr:
     def __init__(self, on_url):
