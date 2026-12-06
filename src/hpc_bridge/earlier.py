@@ -61,6 +61,7 @@ from .notices.earlier import (
     _EARLIER_ASK,
     _earlier_beside_note,
     _earlier_cold_lead,
+    _earlier_cold_leads,
     _earlier_live_stop,
     _earlier_mep_note,
     _earlier_note,
@@ -763,26 +764,55 @@ class _Target:
     done: bool = False     # a read closed every record there: nothing to stop
 
 
+def _to_stop(app: AppCtx) -> tuple[list[dict], dict, str | None]:
+    """The open records a stop with nothing bound goes to, and whose each is (`_whose`) — this server's own
+    facility-endpoint blocks aside: they are its `left_blocks` (a detach keeps them; their walltime prunes them).
+    (rows, whose, why the record could not be read)."""
+    rows, problem = _records(app)
+    whose = {(r["endpoint_id"], r["request"]): _whose(app, r) for r in rows}
+    return [r for r in rows if not (r.get("mep") and whose[(r["endpoint_id"], r["request"])] == "mine")], whose, problem
+
+
+def stop_endpoints(app: AppCtx) -> set[str]:
+    """The recorded endpoints a stop with nothing bound stops (`stop_cold`): none of whose records is held by a server
+    that still runs or by another machine. Empty when the record cannot be read. (Records past their walltime close,
+    as every read of them does.)"""
+    rows, whose, problem = _to_stop(app)
+    if problem is not None:
+        return set()
+    held = {r["endpoint_id"] for r in rows if whose[(r["endpoint_id"], r["request"])] in ("live", "elsewhere")}
+    return {r["endpoint_id"] for r in rows} - held
+
+
+def on_record(app: AppCtx) -> tuple[list[EarlierBlock], str | None]:
+    """Every block the record names that may still bill, any endpoint's and any session's, unverified — for a teardown
+    with nothing bound, which reaches none of them and names them. (blocks, why the record could not be read)."""
+    rows, _, problem = _to_stop(app)
+    return [_block(r, verified=False) for r in rows], problem
+
+
 async def stop_cold(app: AppCtx, stop: Stopper, ask: Asker | None = None,
-                    login_of: Callable[[AppCtx], LoginRunner] | None = None) -> EndpointStatus | None:
+                    login_of: Callable[[AppCtx], LoginRunner] | None = None, *,
+                    also: EndpointStatus | None = None) -> EndpointStatus | None:
     """stop_endpoint with no endpoint bound (a fresh server's first call, a startup pin before its first block): the
     blocks the record names — this server's, and earlier servers' that are gone — are reached again, each endpoint on a
     scratch context bound to it for this call alone (nothing stays bound here), and get the WHOLE stop a bound endpoint
-    gets (`stop`: server._stop_endpoint with the call's own jobs= and handoffs= — its handoff question and scope, its
-    Jobs-mode keep/cancel, its busy refusal; review round 1's blocker: the block release alone had cancelled a
-    handoff consumer's pool unasked). What any of them would ASK (`ask`, read only) is asked first, for all of them, and
+    gets (`stop`: server._stop_once with every answer the call carries — jobs=, handoffs=, campaigns=, swarms= —
+    and its caller: its swarm and handoff questions, its release scope, its campaigns, its Jobs-mode keep/cancel, its
+    busy refusal; review round 1's blocker: the block release alone had cancelled a handoff consumer's pool unasked).
+    What any of them would ASK (`ask`, read only, with the same answers) is asked first, for all of them, and
     then nothing is changed anywhere; an ask that fails still lets that endpoint's stop run, answered unconfirmed, as a
     bound stop does (review round 2). A block of another server that still runs, or of another machine, is named and
     left alone — another machine's is first read against the scheduler (`login_of`: the scratch's login runner), and
     closed when gone. The session's lock is held throughout: a connect and a confirmation meanwhile cannot have their
     new block released under them. None: nothing on record, or an endpoint got bound meanwhile (the caller's bound
-    stop). `down` with spend_stopped true only when every endpoint's stop said so."""
-    rows, problem = _records(app)
+    stop). `down` with spend_stopped true only when every endpoint's stop said so.
+
+    `also`: a question the caller asks itself, outside any one endpoint (its swarms: server._cold_swarms), asked with
+    theirs — even when none can be reached — before anything is changed anywhere."""
+    rows, whose, problem = _to_stop(app)
     if problem is not None:
         return EndpointStatus(status="draining", block_state="cold", notice=_earlier_unread_stop(problem))
-    whose = {(r["endpoint_id"], r["request"]): _whose(app, r) for r in rows}
-    # this server's own facility-endpoint blocks are its `left_blocks` (a detach keeps them; their walltime prunes them)
-    rows = [r for r in rows if not (r.get("mep") and whose[(r["endpoint_id"], r["request"])] == "mine")]
     if not rows:
         return None
     async with app.lock:
@@ -793,11 +823,12 @@ async def stop_cold(app: AppCtx, stop: Stopper, ask: Asker | None = None,
             for eid in dict.fromkeys(r["endpoint_id"] for r in rows):
                 targets.append(await _target(app, eid, [r for r in rows if r["endpoint_id"] == eid], whose, login_of))
             reach = [t for t in targets if t.scratch is not None and t.part is None]
-            if ask is not None:
-                questions = [q for q in await asyncio.gather(*(_guarded(t, ask, read=True) for t in reach))
-                             if q is not None and q.status == "needs_confirmation"]
-                if questions:
-                    return _questions(questions)
+            questions = [q for q in await asyncio.gather(*(_guarded(t, ask, read=True) for t in reach))
+                         if q is not None and q.status == "needs_confirmation"] if ask is not None else []
+            if also is not None:   # alone, it is led by what the record names where the stop goes (review round 1)
+                questions.append(also if questions or not reach else _led(reach, also))
+            if questions:
+                return _questions(questions)
             reach = [t for t in reach if not t.failed]
             done = await asyncio.gather(*(_guarded(t, stop) for t in reach))
             for t, st in zip(reach, done, strict=True):
@@ -887,10 +918,21 @@ async def _guarded(t: _Target, call: Callable[[AppCtx], Awaitable[EndpointStatus
         return t.part
 
 
+def _led(reach: list[_Target], q: EndpointStatus) -> EndpointStatus:
+    """The caller's own question (`also`) asked alone, led by what the record names where this stop goes: the blocks
+    its answer releases (as an endpoint's own question was when the swarms were asked there: review round 1)."""
+    leads = [([_block(r, verified=False) for r in t.recs], t.recs[-1].get("facility"), t.eid) for t in reach]
+    q.notice = _earlier_cold_leads(leads) + (q.notice or "")
+    q.block_job_id = q.block_job_id or next((b.job for blocks, _f, _e in leads for b in blocks if b.job), None)
+    return q
+
+
 def _cold_part(t: _Target, st: EndpointStatus | None) -> EndpointStatus | None:
     """A reached endpoint's stop, led by what the record named there; `down` with spend_stopped true only on that stop's
     own — an offline endpoint's orphaned `down` is no confirmation, nor is an unconfirmed release: `draining`, with the
-    user's own cancel of the job on record."""
+    user's own cancel of the job on record. A release that closed every record there was confirmed (`end_endpoint`):
+    an answer `draining` for the work it kept (a job, a handoff, a campaign) never says otherwise of the block (review
+    round 1: it had added "NOT confirmed stopped for the block on record" right after "released 40")."""
     if st is None or t.failed:
         return t.part
     blocks = [_block(r, verified=False) for r in t.recs]
@@ -899,7 +941,10 @@ def _cold_part(t: _Target, st: EndpointStatus | None) -> EndpointStatus | None:
             st.notice or "")
         return st
     out = st.model_copy()
-    reached = (st.status == "down" and st.spend_stopped is True) or st.status in ("up", "needs_confirmation")
+    left, problem = _records(t.scratch, t.eid) if t.scratch is not None else ([], "not reached")
+    released = problem is None and not left
+    reached = (st.status == "down" and st.spend_stopped is True) or st.status in ("up", "needs_confirmation") \
+        or released
     if t.ask_error is not None and out.status == "down":   # what of ours can still bill there was not read first
         out.status, out.spend_stopped = "draining", None
         out.notice = (f"{out.notice or ''} The stop could not first read what of ours can still bill there "
@@ -908,32 +953,44 @@ def _cold_part(t: _Target, st: EndpointStatus | None) -> EndpointStatus | None:
     out.notice = _earlier_cold_lead(blocks, t.recs[-1].get("facility"), t.eid, reached=reached
                                             ) + (out.notice or "")
     if not ok and st.status not in ("up", "needs_confirmation"):
-        out.status, out.spend_stopped = "draining", None   # not reached, or not confirmed: never `down`
-        if "NOT confirmed" not in out.notice:
-            out.notice += " Spend is NOT confirmed stopped for the block on record."
-        out.notice += _earlier_user_cancel(blocks, t.recs[-1].get("scheduler"), _host(t.recs))
+        out.status = "draining"   # not reached, not confirmed, or work kept: never `down`
+        if not released:
+            out.spend_stopped = None
+            if "NOT confirmed" not in out.notice:
+                out.notice += " Spend is NOT confirmed stopped for the block on record."
+            out.notice += _earlier_user_cancel(blocks, t.recs[-1].get("scheduler"), _host(t.recs))
     out.block_job_id = st.block_job_id or next((b.job for b in blocks if b.job), None)
     return out
 
 
 def _questions(qs: list[EndpointStatus]) -> EndpointStatus:
-    """What the cold stop asks before changing anything anywhere: every endpoint's question, its handoffs and jobs."""
+    """What the cold stop asks before changing anything anywhere: every endpoint's question, its jobs, handoffs and
+    swarms."""
     if len(qs) == 1:
         return qs[0]
     notices_ = list(dict.fromkeys((q.notice or "").strip() for q in qs))
     out = EndpointStatus(status="needs_confirmation", block_state="cold", notice=" Also: ".join(notices_))
-    out.jobs, out.handoffs = _jobs_and_handoffs(qs)
+    out.jobs, out.handoffs, out.swarms = _lists(qs)
+    out._asks = _asked(qs)
     return out
 
 
-def _jobs_and_handoffs(parts: list[EndpointStatus]) -> tuple[list[Any], list[Any]]:
-    """Every part's Jobs-mode jobs — each once, by its `job_id` (the same jobs are every endpoint's answer) — and
-    handoffs."""
+def _asked(parts: list[EndpointStatus]) -> tuple[str, ...]:
+    """The answers every part asks for, each once (the whole call is named from them: server._whole_call)."""
+    return tuple(dict.fromkeys(k for p in parts for k in p._asks))
+
+
+def _lists(parts: list[EndpointStatus]) -> tuple[list[Any], list[Any], list[Any]]:
+    """Every part's Jobs-mode jobs, handoffs and swarms. A job or a swarm once, by its id: the same jobs are every
+    endpoint's answer, and so is a swarm of the caller's own (`swarm_sched.for_stop`)."""
     jobs: dict[str, Any] = {}
+    swarms: dict[str, Any] = {}
     for p in parts:
         for j in p.jobs or []:
             jobs.setdefault(str(getattr(j, "job_id", None) or id(j)), j)
-    return list(jobs.values()), [h for p in parts for h in (p.handoffs or [])]
+        for s in p.swarms or []:
+            swarms.setdefault(str(getattr(s, "swarm_id", None) or id(s)), s)
+    return list(jobs.values()), [h for p in parts for h in (p.handoffs or [])], list(swarms.values())
 
 
 def combined(parts: list[EndpointStatus]) -> EndpointStatus:
@@ -993,7 +1050,8 @@ def _unreachable(blocks: list[EarlierBlock], facility: str | None, eid: str, hos
 
 def _combined(parts: list[EndpointStatus]) -> EndpointStatus:
     """Several stops as one answer: the worst status, spend_stopped true only when every part's was, and every part's
-    Jobs-mode jobs (each once) and handoffs (review round 2: they had been dropped)."""
+    Jobs-mode jobs, handoffs and swarms (review round 2: jobs and handoffs had been dropped; the 2026-12 modelling
+    review: swarms too)."""
     if len(parts) == 1:
         return parts[0]
     rank = {"up": 0, "draining": 1, "down": 2}
@@ -1004,5 +1062,6 @@ def _combined(parts: list[EndpointStatus]) -> EndpointStatus:
         block_job_id=next((p.block_job_id for p in parts if p.block_job_id), None),
         spend_stopped=True if all(s is True for s in stopped) else (False if False in stopped else None),
         notice=" Also: ".join((p.notice or "").strip() for p in parts))
-    out.jobs, out.handoffs = _jobs_and_handoffs(parts)
+    out.jobs, out.handoffs, out.swarms = _lists(parts)
+    out._asks = _asked(parts)
     return out

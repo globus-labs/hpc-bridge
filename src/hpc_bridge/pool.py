@@ -2492,8 +2492,9 @@ def _named(camps: list[dict[str, Any]]) -> str:
 
 
 def stop_question(app: AppCtx, camps: list[dict[str, Any]], *, op: str = "stop") -> EndpointStatus:
-    """A stop or teardown with a campaign of this endpoint that can still bill: ask first, change nothing."""
-    tool = "stop_endpoint" if op == "stop" else "teardown_endpoint"
+    """A stop or teardown with a campaign of this endpoint that can still bill: ask first, change nothing. A teardown
+    takes only campaigns="cancel" (it ends their pools with the endpoint): its words never offer it "keep"."""
+    call = "stop_endpoint(campaigns=…)" if op == "stop" else "teardown_endpoint(campaigns=\"cancel\")"
     what = ("stop_endpoint(campaigns=\"cancel\") aborts each campaign (its pool's user endpoint and blocks end) and "
             "releases the session's block; stop_endpoint(campaigns=\"keep\") releases only the session's block and "
             "leaves each campaign's pool running what it has out (it admits nothing more; draining, naming them)."
@@ -2501,9 +2502,11 @@ def stop_question(app: AppCtx, camps: list[dict[str, Any]], *, op: str = "stop")
             "A teardown stops every user endpoint of this endpoint — each campaign's pool too: "
             "teardown_endpoint(campaigns=\"cancel\") aborts them first. To keep a campaign, do not tear down: "
             "stop_endpoint(campaigns=\"keep\").")
-    return EndpointStatus(status="needs_confirmation", block_state="cold", endpoint_id=app.state.endpoint_id,
-                          notice=(f"Nothing was done: campaign(s) of this endpoint can still bill — {_named(camps)}. "
-                                  f"{what} Ask the user, then call {tool}(campaigns=…)."))
+    st = EndpointStatus(status="needs_confirmation", block_state="cold", endpoint_id=app.state.endpoint_id,
+                        notice=(f"Nothing was done: campaign(s) of this endpoint can still bill — {_named(camps)}. "
+                                f"{what} Ask the user, then call {call}."))
+    st._asks = ("campaigns",)
+    return st
 
 
 async def keep_scope(app: AppCtx, camps: list[dict[str, Any]]) -> tuple[tuple[str, ...], tuple[int, ...]]:

@@ -1295,5 +1295,6 @@ def callers(agent: Agent, row: dict[str, Any]) -> bool:
 def for_stop(app: AppCtx, agent: Agent) -> list[dict[str, Any]]:
     """The live swarms a stop or teardown asks about, and may end: those on the endpoint it stops (any session's: the
     question says whose), and the caller's own (`callers`), whatever facility is bound now. Never another session's
-    swarm elsewhere."""
-    return [r for r in live(app) if r.get("endpoint_id") == app.state.endpoint_id or callers(agent, r)]
+    swarm elsewhere. With nothing bound: the caller's own alone."""
+    eid = app.state.endpoint_id
+    return [r for r in live(app) if (eid is not None and r.get("endpoint_id") == eid) or callers(agent, r)]

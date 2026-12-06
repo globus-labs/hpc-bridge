@@ -56,10 +56,12 @@ def open_work_note(app: AppCtx) -> str:
     if not names:
         return ""
     shown = "; ".join(names[:_SHOWN]) + (f"; and {total - _SHOWN} more" if total > _SHOWN else "")
-    return (f"Reach work another session left is still open and may bill: {shown}. Tell the user. status() lists it "
-            "and status(id) reads one; cancel(id) ends one, and stop_endpoint asks about what can still bill (its "
-            "jobs=, handoffs=, campaigns= and swarms= answers). This server was started without HPC_BRIDGE_REACH=1, "
-            "which is needed only to start new batch, job, campaign, handoff or swarm work. ")
+    return (f"Reach work another session left is still open and may bill: {shown}. Tell the user. status() lists the "
+            "batches, jobs, envelopes and campaigns; status(id) reads one of those or a swarm, and cancel(id) ends "
+            "one. A handoff takes no id there: stop_endpoint asks about it, and its handoffs=\"cancel\" ends it on an "
+            "endpoint hpc-bridge stood up. stop_endpoint asks about all that can still bill (its jobs=, handoffs=, "
+            "campaigns= and swarms= answers). This server was started without HPC_BRIDGE_REACH=1, which is needed "
+            "only to start new batch, job, campaign, handoff or swarm work. ")
 
 
 def with_open_work(app: AppCtx, st: EndpointStatus) -> EndpointStatus:

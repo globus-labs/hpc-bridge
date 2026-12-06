@@ -49,6 +49,7 @@ See [[Block environments]] and [[envs]].
 - **`LedgerEntry.env`** is the listing's label.
 - **`ShellOutcome.phase`** gains `env_building`: nothing ran, because the session's own env is being rebuilt on the login node (free). A new env being built is pending instead, and the session's env serves meanwhile. `HandoffResult.phase` gains it too ([[handoff]]).
 - **`EndpointStatus._nothing_set`** (a private attribute, never on the wire; review round 2, R2-S1): the block part refused the call's arguments and set nothing, so the env asked with them is not applied either.
+- **`EndpointStatus._asks`** (private, never on the wire; 2026-12 modelling review M4): the kinds a stop or teardown question asks about (`swarms`, `handoffs`, `campaigns`, `jobs`), set by each kind's question; [[server]] `_whole_call` names the whole call from it once some answers were given.
 
 ## See also
 [[The MCP tools]] · [[server]] · [[dispatch]] · [[login]] · [[facility-mep]] · [[envs]]
