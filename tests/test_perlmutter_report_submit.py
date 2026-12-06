@@ -487,15 +487,20 @@ def test_7a_constraints_try_the_node_type_never_a_feature_every_node_carries():
 @needs_posix_shell
 def test_7a_the_tests_stop_when_their_time_is_up_and_say_so(monkeypatch, tmp_path):
     # a slow scheduler: no test starts once the probe's time for them is up (the probe keeps its own time), and the
-    # proposal says the tests did not finish rather than "refused every term"
+    # proposal says the tests did not finish rather than "refused every term".
+    # The scheduler is slow on the probe's own clock: once a `sbatch --test-only` answers, the tests' start (t0) moves
+    # back by their whole budget, as a test that long would move SECONDS on. Not a real `sleep 2` past a budget cut to
+    # 1 s: SECONDS ticks on the wall clock's whole seconds, so a tick between t0 and the first test (the terms' awk
+    # still running) read 1 and started no test at all (~1% of runs, more under load).
     from hpc_bridge import discovery
 
     monkeypatch.delenv("HPC_BRIDGE_REMOTE_VENV", raising=False)
-    slow = _SBATCH.replace('[ -n "$t" ] || exit 99', '[ -n "$t" ] || exit 99\nsleep 2')
     budget = f"[ $((SECONDS - t0)) -lt {discovery._TEST_BUDGET_S} ]"
-    assert budget in discovery._PROBE
-    monkeypatch.setattr(discovery, "_PROBE", discovery._PROBE.replace(budget, "[ $((SECONDS - t0)) -lt 1 ]"))
-    draft, notes = discovery.parse_probe(_run_probe(_pm_login_node(tmp_path, sbatch=slow)), ssh_host="pm.example.org")
+    one_test = 'hpcb_try "$p" "$c" || break'
+    assert budget in discovery._PROBE and one_test in discovery._PROBE
+    monkeypatch.setattr(discovery, "_PROBE", discovery._PROBE.replace(
+        one_test, f"{one_test}; t0=$((t0 - {discovery._TEST_BUDGET_S}))"))
+    draft, notes = discovery.parse_probe(_run_probe(_pm_login_node(tmp_path)), ssh_host="pm.example.org")
     assert len((tmp_path / "sbatch.log").read_text().splitlines()) == 1
     assert draft.partition == "system" and draft.scheduler_options is None
     assert any("took no terms tried (then a test did not answer in time)" in n for n in notes)

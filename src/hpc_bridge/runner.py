@@ -100,9 +100,11 @@ _CANARY_REMAINING = "HPCB_REMAINING"
 _CANARY_WORKERS = "HPCB_WORKERS"
 # What the canary's scheduler and GPU reads (the job's squeue or qstat -f — one qstat serves the remaining walltime and
 # the measure — and nvidia-smi) may take together. The canary's own walltime is the client's 8 s wait less one
-# (config.CANARY_TIMEOUT_S), and its answer must still travel back: one slow but healthy read (a loaded PBS server's 3 s
-# qstat) fits; reads that hang are cut at this budget plus their KILL's second (review of this branch: the 2 s
-# per-read cap of round 1 turned a healthy 3 s read into "unknown").
+# (config.CANARY_TIMEOUT_S), and its answer must still travel back; reads that hang are cut at this budget plus their
+# KILL's second. The budget counts whole seconds (`date +%s`): a second that ticks between its start and a read's start
+# takes one off, so a read is guaranteed at least CANARY_READS_S - 1 s. A read under that always fits; a slower one may
+# be cut, and then that canary reports the remaining walltime as unknown and the next canary reads it again (nothing is
+# cached from a cut read). Round 1 capped each read at 2 s, which turned a healthy 3 s qstat into "unknown" every time.
 CANARY_READS_S = 4
 _CANARY_CMD = (
     f"echo {_CANARY_SENTINEL}; "
