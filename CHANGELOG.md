@@ -64,6 +64,12 @@ installed plugin only when that version changes); git tags mark releases.
     (`cancel('env-…', 'drain')`), as an `envelope_unit` refusal does (review round 2).
   - A campaign offered again on a dead session's envelope reads the meter before it states what remains, and names
     the envelope's own unit and what still bills (it always said "billing units").
+- **`ensure_endpoint_up`'s early refusals no longer understate spend** (code review 2026-12, longfn review). No
+  facility bound, a shape the facility does not serve, and a malformed `partition` or `account` answered
+  `session_spend` 0.0 whatever the session had billed; they now say its real spend (null: not known). A malformed
+  `partition` or `account` on a shape with a block confirmed answers that block's standing state (`up`, or
+  `provisioning` until first seen warm; the spend question while unconfirmed), never `down`, which read as the block
+  gone while it billed. With no runtime for the shape yet it is still `down`.
 
 ### Changed
 - **One envelope path for jobs and campaigns** (internal; slice 6's "Cut / merge" table). `submit_job` and

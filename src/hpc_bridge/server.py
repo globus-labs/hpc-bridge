@@ -612,11 +612,9 @@ async def _checked_args(
     template can hold (`_template_refusal`), and — while this session's envelope is open — a block this call confirms
     admitted against it. The first refusal is the answer, and nothing in the call is set (`_set_nothing`)."""
     if _no_facility_bound(app):  # nothing pinned or connected: never stand up a local endpoint in its place
-        return _set_nothing(EndpointStatus(status="down", block_state="cold", endpoint_id=app.state.endpoint_id,
-                                           notice=_no_facility_notice(app)))
+        return _set_nothing(_nothing_there(app, _no_facility_notice(app)))
     if reject := _shape_reject(app, shape):  # compute-only facility: never build a login runtime
-        return _set_nothing(EndpointStatus(status="down", block_state="cold", endpoint_id=app.state.endpoint_id,
-                                           notice=reject))
+        return _set_nothing(_nothing_there(app, reject))
     if partition == "" and shape != "login":
         # the terms' empty queue sent back: a facility whose details= set partition "" sends none (the scheduler routes
         # the block, as on NERSC); that is already the session's partition, so it is kept, never refused as invalid
@@ -624,13 +622,9 @@ async def _checked_args(
         if uec.get("compute") and uec.get("partition") == "":
             partition = None
     if partition is not None and not _VALID_PARTITION.match(partition):
-        return _set_nothing(EndpointStatus(
-            status="down", block_state="cold", endpoint_id=app.state.endpoint_id,
-            notice=f"invalid partition {partition!r}: must match [A-Za-z0-9_.:-]{{1,64}}"))
+        return await _malformed(app, shape, f"invalid partition {partition!r}: must match [A-Za-z0-9_.:-]{{1,64}}")
     if account is not None and not _VALID_ACCOUNT.match(account):
-        return _set_nothing(EndpointStatus(
-            status="down", block_state="cold", endpoint_id=app.state.endpoint_id,
-            notice=f"invalid account {account!r}: must match [A-Za-z0-9_.:-]{{1,64}}"))
+        return await _malformed(app, shape, f"invalid account {account!r}: must match [A-Za-z0-9_.:-]{{1,64}}")
     # the block's size (hpc_bridge.resources): cores, memory and GPUs per node, the node count, whole nodes or not
     sizing, bad_size = resources.requested(cores, memory_gb, gpus, nodes, whole_node)
     login_only = shape == "login"  # the login shape is free and has no size: a size named for it is said ignored
@@ -663,6 +657,23 @@ async def _checked_args(
     named = [a for a, v in (("cores", cores), ("memory_gb", memory_gb), ("gpus", gpus), ("nodes", nodes),
                             ("whole_node", whole_node)) if v is not None]
     return _Asked(partition, account, sizing, named)
+
+
+def _nothing_there(app: AppCtx, notice: str) -> EndpointStatus:
+    """`down` for a call refused where the shape it asks for has nothing to bill — no facility bound, a shape the
+    facility does not serve, a malformed argument for a shape with no runtime yet — with the session's real spend
+    (None: not known), never a 0 that drops what the session already billed."""
+    return EndpointStatus(status="down", block_state="cold", endpoint_id=app.state.endpoint_id,
+                          session_spend=_total_session_spend(app), notice=notice)
+
+
+async def _malformed(app: AppCtx, shape: str, notice: str) -> EndpointStatus:
+    """A malformed partition or account, refused before anything is set. A shape with a runtime answers with its
+    standing state (`_dropped_term_status`): never a `down` that would read as its block gone while it bills."""
+    async with app.lock:
+        if shape not in app.shapes:
+            return _set_nothing(_nothing_there(app, notice))
+        return _set_nothing(_dropped_term_status(app, shape, notice))
 
 
 async def _template_refusal(app: AppCtx, shape: str, partition: str | None, account: str | None,

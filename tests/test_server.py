@@ -3423,6 +3423,52 @@ async def test_ensure_endpoint_up_rejects_invalid_partition():
     assert "compute" not in app.shapes  # no shape state was mutated
 
 
+def _billing_app(facility, factor):
+    """A session that has already billed (3 node-hours banked) with a confirmed compute block up and billing now."""
+    from hpc_bridge.context import Block, ShapeRuntime
+
+    app = AppCtx(facility=facility, profile=Profile(), charge_factor=factor)
+    now = time.monotonic()
+    rt = ShapeRuntime(user_endpoint_config={"compute": True, "provider_type": "SlurmProvider", "nodes_per_block": 2,
+                                            "partition": "debug"}, spend_confirmed=True, warm_confirmed_at=now,
+                      block=Block(since=now - 1800, job="112"))
+    rt.spend_accrued, rt.warm_since = 3.0, now - 1800
+    app.shapes["compute"] = rt
+    return app, rt
+
+
+@pytest.mark.parametrize("factor", [1.0, None])
+@pytest.mark.parametrize(("arg", "word"), [({"partition": "bad partition!"}, "invalid partition"),
+                                           ({"account": "bad acct;"}, "invalid account")])
+async def test_a_malformed_argument_never_reads_as_the_billing_block_gone(arg, word, factor):
+    # code review 2026-12 (longfn review): the refusal answered down/cold with session_spend 0.0 while a confirmed block
+    # billed — its standing state, and the session's real spend (None: not known), as every other refusal says
+    from hpc_bridge.server import _total_session_spend
+
+    app, rt = _billing_app(FakeFacility(), factor)
+    res = await _ensure_endpoint_up(app, **arg)
+    assert res.notice and word in res.notice
+    assert (res.status, res.block_state) == ("up", "warm")
+    truth = _total_session_spend(app)
+    assert (res.session_spend is None) if factor is None else res.session_spend == pytest.approx(truth, abs=0.01)
+    assert rt.spend_confirmed and rt.user_endpoint_config["partition"] == "debug"     # nothing changed
+
+
+@pytest.mark.parametrize("factor", [1.0, None])
+async def test_a_shape_the_facility_does_not_serve_says_the_sessions_real_spend(factor):
+    from hpc_bridge.server import _total_session_spend
+
+    class _ComputeOnly(FakeFacility):
+        supported_shapes = ("compute",)
+
+    app, _rt = _billing_app(_ComputeOnly(), factor)
+    res = await _ensure_endpoint_up(app, shape="login")
+    assert res.status == "down" and "isn't available on this facility" in (res.notice or "")
+    assert "login" not in app.shapes                                                  # never a login runtime
+    truth = _total_session_spend(app)
+    assert (res.session_spend is None) if factor is None else res.session_spend == pytest.approx(truth, abs=0.01)
+
+
 async def test_login_shape_ignores_partition():
     # A LocalProvider (login) shape has no partition: a supplied one is ignored (not forced onto
     # the config) and the status says so.
