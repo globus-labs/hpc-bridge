@@ -1,10 +1,14 @@
 from __future__ import annotations
 
 import time
+from typing import TypeVar
 
 from . import shapes
 from .context import AppCtx, ShapeRuntime
-from .models import ShellOutcome
+from .models import BatchStatus, EndpointStatus, ShellOutcome
+
+# The answers that carry `session_spend` (with_session_spend).
+Answer = TypeVar("Answer", bound=ShellOutcome | EndpointStatus | BatchStatus)
 
 
 def node_hours(elapsed_s: float, nodes: int) -> float:
@@ -149,6 +153,12 @@ def spend_words(spent: float | None) -> str:
         return "not known: billed blocks ran and no charge factor is configured"
     return f"≈ {spent:.2f}"
 
-def _with_spend(app: AppCtx, out: ShellOutcome) -> ShellOutcome:
-    out.session_spend = _total_session_spend(app)
+def with_session_spend(app: AppCtx, out: Answer) -> Answer:
+    """THE place an answer's `session_spend` is set, at the tool boundary (server._fills_spend): the session's real
+    total (`_total_session_spend`) — a number when it is known, None ("not known") when no charge factor is set, and 0
+    only when nothing billed. Answers do not carry it by hand: 69 of 111 had relied on the model's default, 0.0, which
+    read as free beside a billed block (the modelling review of 2026-12, M2 C1). An answer whose builder set it keeps
+    it, None included: a teardown or a detach says what the binding billed, read before the binding reset to 0."""
+    if "session_spend" not in out.model_fields_set:
+        out.session_spend = _total_session_spend(app)
     return out

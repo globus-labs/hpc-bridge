@@ -66,7 +66,7 @@ def test_1_a_billed_block_with_no_charge_factor_reads_not_known(monkeypatch):
     app = AppCtx(facility=FakeFacility(), profile=Profile(), charge_factor=config.charge_factor())
     _billed_hour(monkeypatch, app)                           # 4 nodes, warm 1 h
     assert cost._total_session_spend(app) is None
-    out = cost._with_spend(app, ShellOutcome(phase="complete", block_state="warm"))
+    out = cost.with_session_spend(app, ShellOutcome(phase="complete", block_state="warm"))
     assert out.session_spend is None and json.loads(out.model_dump_json())["session_spend"] is None
     st = EndpointStatus(status="up", block_state="warm", session_spend=cost._total_session_spend(app))
     assert json.loads(st.model_dump_json())["session_spend"] is None

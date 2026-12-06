@@ -16,10 +16,17 @@ from pydantic import (
 
 # The session's spend so far, carried by every result: its billed blocks' node-hours × the charge factor
 # (HPC_BRIDGE_CHARGE_FACTOR), an upper bound — or None, not known: a billed block ran and no charge factor is
-# configured. A billed block never reads 0 (the review of 2026-12: a 0 there read as a free tier).
+# configured. A billed block never reads 0 (the review of 2026-12: a 0 there read as a free tier). Set in ONE place, at
+# the tool boundary (server._fills_spend → cost.with_session_spend), never by the answer's builder; the default None is
+# what an answer the boundary missed would say: not known, never free (the modelling review of 2026-12, M2 C1: 69 of
+# 111 constructions had relied on a default of 0.0). It counts the session's own compute blocks (the REPL's: run_shell,
+# run_batch) only: a submit_job job, a campaign or a swarm bills on its own envelope or job, which status(id) reports —
+# beside one, this figure can read 0 while it bills (review round 1, 2026-12-06: the description now says so).
 SessionSpend = Annotated[float | None, Field(description=(
-    "This session's billed blocks so far: node-hours × the facility's charge factor (an upper bound). null = not "
-    "known: a billed block ran and no charge factor is configured — it is NOT free."))]
+    "This session's own compute blocks (run_shell, run_batch) billed so far: node-hours × the facility's charge factor "
+    "(an upper bound). null = not known: a billed block ran and no charge factor is configured — it is NOT free. "
+    "A submit_job job, a campaign or a swarm is NOT in it, and bills while this reads 0: status(id) reports its own "
+    "spend (the envelope's `spent`, the swarm's `billed_node_hours`)."))]
 
 
 @dataclass(frozen=True)
@@ -488,7 +495,7 @@ class ShellOutcome(_OmitsNullReason):
     stdout: str = ""
     stderr_snippet: str = ""
     block_state: Literal["warm", "cold", "provisioning"]
-    session_spend: SessionSpend = 0.0
+    session_spend: SessionSpend = None
     est_wait_s: int | None = None
     # phase="running": poll for this task's result with poll_task(task_id). None for every other phase.
     task_id: str | None = None
@@ -617,7 +624,7 @@ class EndpointStatus(_OmitsNullReason):
     reason: str | None = None   # omitted when None (_OmitsNullReason)
     block_state: Literal["warm", "cold", "provisioning"]
     endpoint_id: str | None = None
-    session_spend: SessionSpend = 0.0
+    session_spend: SessionSpend = None
     # Scheduler queue/partition this shape will provision onto (from the discovery selection gate,
     # or the facility default). None for the login shape.
     partition: str | None = None
@@ -788,7 +795,7 @@ class BatchStatus(BaseModel):
     # needs_confirmation / needs_account: the block the spend question is about; on the call that newly confirmed
     # spend (a run_batch with confirm_spend=True): the block it confirmed (a receipt), as ensure_endpoint_up's
     block: BlockTerms | None = None
-    session_spend: SessionSpend = 0.0
+    session_spend: SessionSpend = None
     notice: str | None = None
     job: JobInfo | None = None
     envelope: EnvelopeInfo | None = None
