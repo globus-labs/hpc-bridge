@@ -1,13 +1,14 @@
-"""The session's spend figure, `session_spend` (the 2026-12 modelling review, slice M2: C1, C2 and C3). Test-first:
-every test here ran red on main at 80057b6.
+"""The session's spend figure, `session_spend` (the 2026-12 modelling review, slice M2: C1 and C3). Test-first:
+every test here ran red on main at 80057b6, but the guards that hold C1 in place (the by-hand detector, every tool
+wrapped, the answer through FastMCP's own Tool.run).
 
 - C1: every answer that carries `session_spend` gets it in ONE place, at the tool boundary, from the session's real
   total: a number when it is known, None ("not known") when no charge factor is set, 0 only when nothing billed. It
   had been carried by hand, and 69 of 111 answer constructions relied on the model's default, 0.0: run_shell's busy,
   cold-start, error, no-facility and shape-reject answers said 0.0 beside a real total of null or 1.0 (probes P1, P2).
   Review had fixed this class twice already, one path at a time.
-- C2: the REPL spend clock counted the monotonic clock only, which stops while the machine sleeps. It now takes the
-  larger of that and the same span on the wall clock (the swarm's bill since 0.1.29), never past the block's walltime.
+- (C2, a sleep-inclusive spend clock, is not here: the REPL clock is monotonic, so a laptop sleep pauses it — a known
+  limitation; a sleep-inclusive clock for the spend clock and the presumptions alike is the planned fix.)
 - C3: the bill started at the call that read the block's proof, not at the proof (probe P3: 25 s late), and a check's
   answer older than 30 s was set aside unread. It now starts at the earliest proof of the block's job.
 """
@@ -16,13 +17,12 @@ from __future__ import annotations
 import ast
 import inspect
 import time
-from concurrent.futures import Future
 from pathlib import Path
 
 import pytest
 
 from hpc_bridge import cost, server, warmth
-from hpc_bridge.context import AppCtx, ShapeRuntime, TaskHandle
+from hpc_bridge.context import AppCtx, ShapeRuntime
 from hpc_bridge.models import BatchStatus, EndpointStatus, ShellOutcome
 from hpc_bridge.profile import Profile
 from hpc_bridge.runner import CanaryResult, GlobusRunner
@@ -375,158 +375,6 @@ def test_the_figure_says_whose_blocks_it_counts():
     for model in (ShellOutcome, EndpointStatus, BatchStatus):
         said = model.model_fields["session_spend"].description or ""
         assert "submit_job" in said and "swarm" in said and "campaign" in said, model.__name__
-
-
-# ---- C2: a wall-clock leg for the spend clock -----------------------------------------------------------------------
-
-def _clocks(monkeypatch) -> dict[str, float]:
-    t = {"mono": 1000.0, "wall": 1.8e9}
-    monkeypatch.setattr(time, "monotonic", lambda: t["mono"])
-    monkeypatch.setattr(time, "time", lambda: t["wall"])
-    return t
-
-
-def _billing(uec: dict | None = None) -> tuple[AppCtx, ShapeRuntime]:
-    app = AppCtx(facility=FakeFacility(), profile=Profile(), charge_factor=1.0)
-    rt = ShapeRuntime(user_endpoint_config={"provider_type": "SlurmProvider", **(uec or {})})   # one node
-    app.shapes["compute"] = rt
-    return app, rt
-
-
-def _task(app: AppCtx, rt: ShapeRuntime, t: dict[str, float], tid: str = "t1") -> TaskHandle:
-    """A command of ours on the block, still running (its result has not come in)."""
-    h = TaskHandle(future=Future(), shape="compute", session_id="default", command="sleep 36000",
-                   submitted_at=t["mono"], ceiling_s=36000.0, runtime=rt)
-    app.tasks[tid] = h
-    return h
-
-
-def _ended(h: TaskHandle, t: dict[str, float]) -> None:
-    """Its result came in now (what the handle's done-callback stamps)."""
-    h.done_lead, h.done_at = t["wall"] - t["mono"], t["mono"]
-
-
-_IDLE_GONE_S = 600 + warmth._RELEASE_BOUND_S   # the fakes' idle window, and the latest a release comes past it
-
-
-def test_c2_the_clock_takes_the_larger_of_its_monotonic_and_wall_clock_spans(monkeypatch):
-    t = _clocks(monkeypatch)
-    app, rt = _billing()
-    cost._settle_billing(rt, app, "warm")
-    _task(app, rt, t)                                         # a command of ours holds the block
-    t["mono"] += 60
-    t["wall"] += 5 * 3600 + 60                                # the laptop slept 5 h: its monotonic clock stopped
-    slept = (5 * 3600 + 60) / 3600
-    assert cost._total_session_spend(app) == pytest.approx(slept)          # it said 60 s
-    cost._settle_billing(rt, app, "cold")                                  # banked: the slept time stays billed
-    assert rt.spend_accrued == pytest.approx(slept)
-    cost._settle_billing(rt, app, "warm")                                  # the next interval
-    t["mono"] += 3600
-    t["wall"] -= 2 * 3600                                     # the wall clock stepped back 2 h; the block held 1 h
-    assert cost._total_session_spend(app) == pytest.approx(slept + 1.0)    # never lowered by the step
-
-
-def test_c2_an_idle_block_bills_a_sleep_only_until_its_idle_window_would_have_released_it(monkeypatch):
-    """Review round 1 (probe_c2): an idle block across a 10 h sleep billed 10 h (48 h walltime); it is released within
-    its idle window and the release bound. A proof after the sleep that the same block lived through it bills it all."""
-    t = _clocks(monkeypatch)
-    app, rt = _billing({"walltime": "48:00:00"})
-    rt.block.since = t["mono"]
-    cost._settle_billing(rt, app, "warm")
-    t["mono"] += 120
-    t["wall"] += 10 * 3600 + 120                              # asleep 10 h, nothing of ours on the block
-    assert cost._total_session_spend(app) == pytest.approx((120 + _IDLE_GONE_S) / 3600)   # said 10.03
-    warmth._note_dispatch(rt, ShellOutcome(phase="complete", block_state="warm", exit_code=0))   # it answered now
-    assert cost._total_session_spend(app) == pytest.approx((10 * 3600 + 120) / 3600)      # so it lived through it
-
-
-def test_c2_a_wall_clock_step_forward_is_capped_as_a_sleep_is(monkeypatch):
-    """Review round 1 (probe_c2): no walltime known (a facility endpoint's entry with none), the wall clock stepped 3
-    days forward (NTP), the block held 60 s: it billed 72 node-hours."""
-    t = _clocks(monkeypatch)
-    app, rt = _billing()
-    cost._settle_billing(rt, app, "warm")
-    t["mono"] += 60
-    t["wall"] += 3 * 86400
-    assert cost._total_session_spend(app) == pytest.approx((60 + _IDLE_GONE_S) / 3600)   # said 72.0
-
-
-def test_c2_a_sleep_in_a_bounded_span_counts_but_never_past_the_walltime(monkeypatch):
-    t = _clocks(monkeypatch)
-    for busy, billed in ((False, 300 + _IDLE_GONE_S), (True, 3600.0)):
-        app, rt = _billing({"walltime": "01:00:00"})
-        rt.block.since = t["mono"]
-        cost._settle_billing(rt, app, "warm")
-        if busy:
-            _task(app, rt, t)
-        start = t["mono"]
-        t["mono"] += 600
-        t["wall"] += 8 * 3600 + 600                           # asleep overnight, and the block's latest end is
-        cost._bank_warm_interval(rt, app, until=start + 300)  # 300 s in: when in those hours it slept is not known
-        # idle, the block is released within its idle window (it said the whole 1 h walltime); with our task on it,
-        # the sleep counts up to the walltime
-        assert rt.spend_accrued == pytest.approx(billed / 3600), busy
-
-
-def test_c2_the_walltime_caps_the_block_not_each_interval(monkeypatch):
-    """Review round 1: each interval of one block was capped at the walltime on its own, so a block whose clock stopped
-    and resumed across two sleeps billed two walltimes."""
-    t = _clocks(monkeypatch)
-    app, rt = _billing({"walltime": "02:00:00"})
-    rt.block.since = t["mono"]
-    cost._settle_billing(rt, app, "warm")
-    _task(app, rt, t)
-    t["mono"] += 600
-    t["wall"] += 600 + 5 * 3600                               # 5 h asleep with our task on the block
-    assert cost._total_session_spend(app) == pytest.approx(2.0)   # its walltime, from its start
-    cost._settle_billing(rt, app, "cold")                     # a check failed: the clock stops (banked)
-    cost._settle_billing(rt, app, "warm")                     # the same block answers again
-    t["mono"] += 600
-    t["wall"] += 600 + 5 * 3600                               # another 5 h asleep, the task still on it
-    assert cost._total_session_spend(app) == pytest.approx(2.0 + 600 / 3600)   # said 4.0 (the monotonic leg stays)
-
-
-def test_c2_a_task_that_ended_before_the_sleep_does_not_bill_it_and_one_that_ran_into_it_does(monkeypatch):
-    t = _clocks(monkeypatch)
-    app, rt = _billing({"walltime": "48:00:00"})
-    rt.block.since = t["mono"]
-    cost._settle_billing(rt, app, "warm")
-    early = _task(app, rt, t, "early")
-    late = _task(app, rt, t, "late")
-    t["mono"] += 60
-    _ended(early, t)                                          # its result came in before the laptop slept
-    del app.tasks["late"]                                     # (the late one: below)
-    t["mono"] += 60
-    t["wall"] += 120 + 10 * 3600                              # 10 h asleep
-    assert cost._total_session_spend(app) == pytest.approx((120 + _IDLE_GONE_S) / 3600)   # said 10.03
-    # the same, with a task still running when it slept: its result comes in after, and the sleep is billed
-    app2, rt2 = _billing({"walltime": "48:00:00"})
-    rt2.block.since = t["mono"]
-    cost._settle_billing(rt2, app2, "warm")
-    app2.tasks["late"] = late
-    late.runtime = rt2
-    t["mono"] += 60
-    t["wall"] += 60 + 10 * 3600
-    _ended(late, t)
-    full = (60 + 10 * 3600) / 3600
-    assert cost._total_session_spend(app2) == pytest.approx(full)
-    app2.tasks.clear()                                        # polled: its handle goes, and the figure stays
-    assert cost._total_session_spend(app2) == pytest.approx(full)
-
-
-async def test_c2_a_laptop_sleep_while_a_task_holds_the_block_is_billed(monkeypatch):
-    app = _app(_FakeRunner("fake-eid", _Res(0, "ok", ""), pending=True), factor=1.0)
-    assert (await _ensure_endpoint_up(app, confirm_spend=True)).status == "up"
-    first = await _run_shell(app, "sleep 36000")
-    assert first.phase == "running" and first.task_id
-    wall = time.time
-    monkeypatch.setattr(time, "time", lambda: wall() + 5 * 3600)    # 5 h asleep: only the wall clock moved
-    polled = await _poll_task(app, first.task_id)
-    assert polled.phase == "running"
-    assert polled.session_spend == pytest.approx(5.0, abs=0.01)     # it said ~0
-    app.tasks[first.task_id].future.finish(_Res(0, "done", ""))   # it ends; polled, its handle goes
-    done = await _poll_task(app, first.task_id)
-    assert done.phase == "complete" and done.session_spend >= 5.0 - 0.01   # the sleep stays billed
 
 
 # ---- C3: the bill starts at the block's proof --------------------------------------------------------------------------

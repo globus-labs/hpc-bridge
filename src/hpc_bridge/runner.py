@@ -68,9 +68,6 @@ class CanaryResult:
     # When the worker's answer actually arrived (time.monotonic) — it can predate this call when the answer came in
     # while nobody was waiting; warmth is dated from it, not from when it was read.
     answered_at: float | None = None
-    # ...and the wall clock's lead on the monotonic one then (cost._lead): whether it came in after the machine slept
-    # (cost.lived_through). None: not known.
-    answered_lead: float | None = None
     # When this same block (the same scheduler job) first answered a check, when that is earlier than `answered_at`
     # (time.monotonic): an answer set aside as too old to prove a worker is live now still proves the block was up
     # then — unless the job was requeued since, which warmth judges by `answered_at` (the modelling review of 2026-12,
@@ -390,7 +387,7 @@ def _failed_canary(exc: BaseException) -> CanaryResult:
                         block_error=block_error(whole), login_expired=login_expired(exc))
 
 
-def _canary_result(res: object, answered_at: float, answered_lead: float | None = None) -> CanaryResult:
+def _canary_result(res: object, answered_at: float) -> CanaryResult:
     """A worker's canary answer, parsed."""
     stdout = getattr(res, "stdout", "") or ""
     py, dill_v, host = _parse_canary(stdout)
@@ -398,7 +395,7 @@ def _canary_result(res: object, answered_at: float, answered_lead: float | None 
                         worker_parsl=_parse_canary_parsl(stdout),
                         worker_gce=_parse_canary_tagged(stdout, _CANARY_GCE),
                         worker_job=_parse_canary_tagged(stdout, _CANARY_JOB),
-                        worker_user=_parse_canary_user(stdout), answered_at=answered_at, answered_lead=answered_lead,
+                        worker_user=_parse_canary_user(stdout), answered_at=answered_at,
                         worker_remaining_s=_float_or_none(_parse_canary_tagged(stdout, _CANARY_REMAINING)),
                         worker_count=_int_or_none(_parse_canary_tagged(stdout, _CANARY_WORKERS)),
                         block_measure=parse_measure(stdout))
@@ -454,8 +451,6 @@ class GlobusRunner:
         self._canary_fut = None
         self._canary_done_at: float | None = None
         self._canary_submitted_at: float | None = None
-        # The wall clock's lead on the monotonic one when that canary resolved (cost._lead): CanaryResult.answered_lead.
-        self._canary_done_lead: float | None = None
         # Every canary this runner SENT that may still be queued, with when (wall clock), and the SDK Client that
         # looks a task up (`sent_checks`): a stop answers `down` only once each has resolved, since a check still
         # queued can make the endpoint start a block for it.
@@ -575,7 +570,7 @@ class GlobusRunner:
                 # check: one still queued when this call stops waiting, answered later, is dated by its own answer.
                 if fut.cancelled() or (not fresh and fut.exception() is None):
                     if not fut.cancelled() and self._canary_done_at is not None:
-                        early = _canary_result(fut.result(), self._canary_done_at, self._canary_done_lead)
+                        early = _canary_result(fut.result(), self._canary_done_at)
                     fut = self._canary_fut = None
             elif self._canary_submitted_at is not None and now - self._canary_submitted_at > _CANARY_MAX_WAIT_S:
                 fut = self._canary_fut = None  # waited long enough: the endpoint may have lost it; ask once more
@@ -598,9 +593,7 @@ class GlobusRunner:
 
             def _stamp(f, runner=self):  # runs on the SDK's thread; only for the canary still current
                 if runner._canary_fut is f:
-                    at = time.monotonic()
-                    runner._canary_done_lead = time.time() - at   # (first: a reader goes by `_canary_done_at`)
-                    runner._canary_done_at = at
+                    runner._canary_done_at = time.monotonic()
 
             fut.add_done_callback(_stamp)
         try:
@@ -622,18 +615,13 @@ class GlobusRunner:
             if self._canary_fut is fut:
                 self._canary_fut = None
             return _failed_canary(exc)
-        result = self._answered(res)
+        answered_at = self._canary_done_at or time.monotonic()
         if self._canary_fut is fut:
             self._canary_fut = None
+        result = _canary_result(res, answered_at)
         if early is not None and early.worker_job and early.worker_job == result.worker_job:
             return replace(result, up_since=early.answered_at)   # the same block answered then too
         return result
-
-    def _answered(self, res: object) -> CanaryResult:
-        """The current canary's answer, dated by when it came in (its done-callback's stamp; now, if not stamped)."""
-        if self._canary_done_at is not None:
-            return _canary_result(res, self._canary_done_at, self._canary_done_lead)
-        return _canary_result(res, time.monotonic(), time.time() - time.monotonic())
 
     def canary_answer(self) -> CanaryResult | None:
         """The answer of a canary that resolved after its caller stopped waiting (a timeout) and that nobody has read
@@ -642,7 +630,7 @@ class GlobusRunner:
         fut = self._canary_fut
         if fut is None or not fut.done() or fut.cancelled() or fut.exception() is not None:
             return None
-        return self._answered(fut.result())
+        return _canary_result(fut.result(), self._canary_done_at or time.monotonic())
 
     def task_client(self) -> Any:
         """The SDK Client that looks this runner's tasks up by id (`get_task`, `get_batch_result`) — kept from the last

@@ -6,8 +6,8 @@ installed plugin only when that version changes); git tags mark releases.
 ## Unreleased
 
 ### Fixed
-- **`session_spend` says what the session has really billed** (the 2026-12 modelling review, M2 C1–C3; vault
-  `Modules/cost.md`, `server.md`, `models.md`, `context.md`, `runner.md`, `warmth.md`,
+- **`session_spend` says what the session has really billed** (the 2026-12 modelling review, M2 C1 and C3; vault
+  `Modules/cost.md`, `server.md`, `models.md`, `runner.md`, `warmth.md`,
   `Concepts/Warmth, the canary & cold-start.md`).
   - One place sets it: the tool boundary (`server._fills_spend` → `cost.with_session_spend`), from the session's real
     total. Before, 69 of 111 answer constructions relied on the model's default `0.0`. A busy session, a command still
@@ -16,15 +16,6 @@ installed plugin only when that version changes); git tags mark releases.
     billed block. They now say the session's figure: a number, or null ("not known") when no charge factor is set.
     The fields' default is `None`, so an answer the boundary missed says "not known", never free. A teardown and a
     facility detach still say what the binding billed, read before it reset to 0.
-  - The REPL spend clock bills a sleep. `time.monotonic` stops while the laptop sleeps, and a block on the facility
-    does not, so 5 h asleep while a task held the block read as ~0. The warm interval now bills its monotonic span
-    plus the time the wall clock gained on it, as far as the block may have lived through it. All of it counts while
-    work of ours is on the block, when no idle window is known, and up to a worker's answer (or the end of our work)
-    that came after the sleep. Past that, an idle block counts only its idle window + 65 s: it was released by then. A
-    forward step of the wall clock (NTP) counts the same way. The walltime caps the block as a whole, not each
-    interval of its clock. A wall-clock step backwards never lowers the figure. (Review round 1 found the first cut
-    billed a sleep the block did not live through: 10 h beside an idle block, 72 node-hours for a 3-day NTP step, two
-    walltimes for one block whose clock stopped and resumed.)
   - The bill starts at the block's proof, not at the call that reads it. A cached canary answer can be up to 30 s old
     (25 s in the probe). A success set aside as stale still dates the block when the answer to the check sent in the
     same call comes from the same scheduler job (`CanaryResult.up_since`). A requeue is judged by the fresh answer's
@@ -33,6 +24,8 @@ installed plugin only when that version changes); git tags mark releases.
   - `session_spend` counts the session's own compute blocks (`run_shell`, `run_batch`) only, and its description now
     says so. A `submit_job` job, a campaign or a swarm bills on its own envelope or job, which `status(id)` reports
     (`envelope.spent`, the swarm's `billed_node_hours`); beside one, `session_spend` can read 0 while it bills.
+  - Known limitation: a laptop sleep pauses the REPL spend clock (monotonic); a sleep-inclusive clock is the planned
+    fix.
 - **Jobs and campaigns: the envelope merge** (the 2026-12 code review's slice 6, "Cut / merge"; vault `Modules/jobs.md`,
   `pool.md`, `handoff.md`, `resources.md`, `Concepts/Cost control.md`).
   - A transient unread no longer turns a campaign's yes into the same spend question again (E1). When what else the

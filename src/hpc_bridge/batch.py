@@ -44,7 +44,6 @@ from . import envs as env_mod  # block environments (`envs` is a local name belo
 from . import sizing as sz
 from .config import _parse_hhmmss, _task_ceiling_s
 from .context import AppCtx, ShapeRuntime, _has_login_shape
-from .cost import _lead, lived_through
 from .ledger import (
     HOLDING,
     JOB_LIVE,
@@ -2382,9 +2381,6 @@ def _learn_block(app: AppCtx, run: _Run, rep: row_engine.TaskReport) -> None:
     rt = run.rt
     if rt is not None and app.shapes.get("compute") is rt:
         rt.block.warm_confirmed_at = time.monotonic()   # a worker of the block answered: liveness, as a task result is
-        # ...and for the spend clock, a sleep before the wrapper wrote it is one the block lived through
-        written = None if rep.ended is None else rep.ended - time.monotonic()   # its wall time, as a lead
-        lived_through(rt, _lead() if written is None else min(_lead(), written))
 
 
 def _maybe_done(app: AppCtx, run: _Run) -> None:
