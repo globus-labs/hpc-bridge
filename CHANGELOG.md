@@ -86,6 +86,12 @@ installed plugin only when that version changes); git tags mark releases.
   user says are not theirs to count, sent with their yes (`confirm_spend=True`) and kept on the envelope, as
   `submit_job`'s. A malformed list, or one sent with `campaign_id` (a resume counts nothing new), is refused by name.
   The tool docstrings and the answers' reason lists name `envelope_unit`.
+- **One row's engine in its own module** (internal; the 2026-12 code review's S9; vault `Modules/row_engine.md`). The
+  template and its lint, the wrapper a row runs on its worker, its result line and the reads of results by REST moved
+  unchanged from `batch.py` into `row_engine.py`, which batch phase 1 and campaign pools both import. `batch.py` keeps
+  phase 1's engine. The batch helpers pool calls have public names (`batch.refused`, `journal`, `event`,
+  `change_key`, `env_rec`, `batch_env`, `task_result`, `new_id`, `lookup_client`; `row_engine.RESULTS_DIR`,
+  `group_tasks`, `shell_fields`, `decode_b64`).
 
 ## 0.1.29 — 2026-12-05 — starting reach work is opt-in (`HPC_BRIDGE_REACH=1`; 14 tools by default); swarms bound to their facility at sign-in, one meter and a durable "started" message (live on Aurora)
 

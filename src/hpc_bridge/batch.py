@@ -13,20 +13,8 @@ through the session's ONE confirmed compute block, instead of an agent looping r
   batch at needs_confirmation; only run_batch(batch_id=…, confirm_spend=True) resumes it. A plain status never does.
 - **The ledger** (hpc_bridge.ledger) is the record: the rows, every attempt, its Globus task id and settlement, the
   lease (one admitter and collector per batch), the retired configs.
-- **The template.** `{name}` is replaced by a REFERENCE to an environment variable holding the row's value
-  (`"$HPCB_F_name"`), never by the value: where it is a bare word of an ordinary command, the value is one word of
-  data, whatever it holds. The template itself is the agent's own code, as a run_shell command is. A short lint
-  (`_lint`) refuses the obvious mistakes: a placeholder inside quotes or a here-document, in arithmetic, `[[ ]]`,
-  `${…}`, an array subscript or assignment, backticks, as a shell's or an interpreter's code (`bash -c`, `python3
-  -Ic`, `perl -ne`…), or in a command that evaluates its arguments (`eval`, `source`, `declare`…). It is not a
-  security boundary: a template can still hand a value to code where no lint can see (`echo {x} > s.sh; bash s.sh`,
-  `echo {x} | sh`).
-- **The wrapper** around each task (`task_script`) works in the batch's own directory, `<results_dir>/<batch id>/`:
-  it checks free space, then claims `tasks/<i>/attempt-<n>/` with an atomic mkdir (only an existing attempt is a
-  duplicate — a retried POST that ran twice exits early; any other failure fails the row with its cause), caps each
-  stream at the source, runs the command in its own process group under its own timeout (rc 124) and a watch for the
-  batch's `CANCELLED` marker (rc 143: an abort), ends what is left of that group when the command exits, and prints ONE
-  small `HPCB_RESULT {json}` line — the output stays in files, never in the result (no 10 MB limit).
+- **One row** — its template, the wrapper it runs on its worker and its one result line — is `row_engine`'s, shared
+  with campaign pools (`pool`).
 - **Settling.** A result wins whenever it arrives. On an SSH endpoint `lost` needs evidence (a ManagerLost/WorkerLost
   result, or sacct saying the block's job ended); on a MEP `presumed_lost` is a clock that starts at evidence a block
   started, keeps its window slot and is never retried. Retries only for idempotent batches, and only on evidence. Any

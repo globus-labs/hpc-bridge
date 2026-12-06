@@ -61,9 +61,7 @@ def test_c1_the_probes_hostile_values_run_nothing(tmp_path):
 
 def test_c1_the_lint_says_it_is_no_security_boundary():
     """S1: the module says plainly what the lint is — the obvious mistakes, never a guarantee."""
-    from hpc_bridge import batch
-
-    doc = " ".join((batch.__doc__ or "").split())
+    doc = " ".join((row_engine.__doc__ or "").split())
     assert "not a security boundary" in doc and "own code" in doc, doc
 
 

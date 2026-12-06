@@ -1,9 +1,19 @@
 """The row engine: one row of a batch as one task, shared by batch phase 1 (`batch`) and campaign pools (`pool`).
 
-- **The template** (`validate`, `substitute`, `row_values`): `{name}` becomes a reference to the environment variable
-  that holds the row's value, never the value; a short lint refuses the obvious mistakes.
-- **The wrapper** (`task_script`): the script one attempt of a row runs on its worker — its claim, its slot, its
-  watch, its output files and its one `HPCB_RESULT` line.
+- **The template** (`validate`, `substitute`, `row_values`). `{name}` is replaced by a REFERENCE to an environment
+  variable holding the row's value (`"$HPCB_F_name"`), never by the value: where it is a bare word of an ordinary
+  command, the value is one word of data, whatever it holds. The template itself is the agent's own code, as a
+  run_shell command is. A short lint (`_lint`) refuses the obvious mistakes: a placeholder inside quotes or a
+  here-document, in arithmetic, `[[ ]]`, `${…}`, an array subscript or assignment, backticks, as a shell's or an
+  interpreter's code (`bash -c`, `python3 -Ic`, `perl -ne`…), or in a command that evaluates its arguments (`eval`,
+  `source`, `declare`…). It is not a security boundary: a template can still hand a value to code where no lint can
+  see (`echo {x} > s.sh; bash s.sh`, `echo {x} | sh`).
+- **The wrapper** around each task (`task_script`) works in the batch's own directory, `<results_dir>/<batch id>/`:
+  it checks free space, then claims `tasks/<i>/attempt-<n>/` with an atomic mkdir (only an existing attempt is a
+  duplicate — a retried POST that ran twice exits early; any other failure fails the row with its cause), caps each
+  stream at the source, runs the command in its own process group under its own timeout (rc 124) and a watch for the
+  batch's `CANCELLED` marker (rc 143: an abort), ends what is left of that group when the command exits, and prints ONE
+  small `HPCB_RESULT {json}` line — the output stays in files, never in the result (no 10 MB limit).
 - **The result** (`parse_result`, `TaskReport`): that line, parsed.
 - **Results by REST** (`collect_rest`, `group_tasks`, `shell_fields`): a task's result read by its id, and the tasks
   of a task group, for a server that holds no future for them.
