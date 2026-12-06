@@ -17,11 +17,15 @@ cleared. `ShapeRuntime.switch.terms` / `switch.reap_terms` are `(partition, acco
 **ShapeRuntime's groups (code review 2026-12).** The fields that are set and cleared together are small records, so
 each is reset in one line:
 - `block` (`Block`): the current block's liveness (`warm_confirmed_at`), age (`since`), scheduler `job`,
-  `last_proof_at` and `clock_stopped_at`. A reap ([[warmth]] `_mark_reaped`), a rejected submission (`_void_rejected`)
-  and a switch (`_repoint`) set `rt.block = Block()`; `_void_warm` clears `block.warm_confirmed_at` alone, since a
-  failed dispatch or check keeps the block's identity. `warm_since` (the spend clock) stays a plain field. Beside it,
-  `clock_lead` holds the wall clock's lead on the monotonic one from when the clock last started or stopped. The lead
-  grows by the time the machine slept, so [[cost]] `_warm_s` bills a sleep too (M2 C2).
+  `last_proof_at`, `clock_stopped_at`, and `slept_s` (what its banked intervals billed asleep: its age against its
+  walltime, so the walltime caps the block, not each interval). A reap ([[warmth]] `_mark_reaped`), a rejected
+  submission (`_void_rejected`) and a switch (`_repoint`) set `rt.block = Block()`; `_void_warm` clears
+  `block.warm_confirmed_at` alone, since a failed dispatch or check keeps the block's identity. `warm_since` (the spend
+  clock) stays a plain field. Beside it, `clock_lead` holds the wall clock's lead on the monotonic one from when the
+  clock last started or stopped. The lead grows by the time the machine slept (or a forward step of the wall clock), so
+  [[cost]] `_slept_s` bills a sleep too (M2 C2), as far as the block may have lived through it. `slept_s` is how much of
+  that gain is proven, or was held by work of ours (`cost.lived_through`; `TaskHandle.done_lead` stamps a task's end);
+  it resets with `clock_lead`.
 - `reap` (`Reap`): why the block is presumed or known gone (`why`), whether the agent was `told`, and whether a check
   found it (`kicked`). `_mark_reaped` sets `Reap(why, kicked=…)`; a confirmation sets `Reap()`.
 - `switch` (`Switch`): what a switch since the last confirmation left (`terms`, `left`, `reap_terms`, `size_moved`,

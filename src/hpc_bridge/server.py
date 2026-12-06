@@ -95,6 +95,7 @@ from .context import (  # noqa: F401 - re-exported: tools + tests import them fr
 from .cost import (  # noqa: F401 - re-exported
     _bank_warm_interval,
     _billable,
+    _lead,
     _session_spend,
     _settle_billing,
     _total_session_spend,
@@ -2919,6 +2920,7 @@ async def _dispatch_counted(
     counted: ShapeRuntime | None = rt  # the in-flight count _ready_session took, until it is handed back
     fut: Any = None  # the SDK future, once sent
     sub = submission  # the scheduler job the command submits by hand, if any (_run_shell finds it before the count)
+    sent_lead = _lead()  # the wall clock's lead as it goes out: did the machine sleep while it was out (_note_dispatch)
 
     def tracked() -> bool:
         return rt.runner is runner and runner.endpoint_id == app.state.endpoint_id
@@ -2978,7 +2980,7 @@ async def _dispatch_counted(
             if app.shapes.get(shape) is not rt:  # released under the call: say so, and don't revive the shape
                 sent = fut is not None and not fut.cancelled()
                 return _released_under_outcome(app, out, runner.walltime) if sent else out
-            _note_dispatch(rt, out)
+            _note_dispatch(rt, out, sent_lead=sent_lead)
             return out
     except asyncio.CancelledError:
         if counted is not None:  # cancelled before the count was handed back

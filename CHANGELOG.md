@@ -17,12 +17,22 @@ installed plugin only when that version changes); git tags mark releases.
     The fields' default is `None`, so an answer the boundary missed says "not known", never free. A teardown and a
     facility detach still say what the binding billed, read before it reset to 0.
   - The REPL spend clock bills a sleep. `time.monotonic` stops while the laptop sleeps, and a block on the facility
-    does not, so 5 h asleep while a task held the block read as ~0. The warm interval is now the larger of its
-    monotonic span and its wall-clock span, the swarm bill's rule since 0.1.29. A span bounded by a presumed release
-    counts the whole sleep, capped at the block's walltime. A wall-clock step backwards never lowers the figure.
+    does not, so 5 h asleep while a task held the block read as ~0. The warm interval now bills its monotonic span
+    plus the time the wall clock gained on it, as far as the block may have lived through it. All of it counts while
+    work of ours is on the block, when no idle window is known, and up to a worker's answer (or the end of our work)
+    that came after the sleep. Past that, an idle block counts only its idle window + 65 s: it was released by then. A
+    forward step of the wall clock (NTP) counts the same way. The walltime caps the block as a whole, not each
+    interval of its clock. A wall-clock step backwards never lowers the figure. (Review round 1 found the first cut
+    billed a sleep the block did not live through: 10 h beside an idle block, 72 node-hours for a 3-day NTP step, two
+    walltimes for one block whose clock stopped and resumed.)
   - The bill starts at the block's proof, not at the call that reads it. A cached canary answer can be up to 30 s old
-    (25 s in the probe). A success set aside as stale still dates the block when the fresh answer comes from the same
-    scheduler job (`CanaryResult.up_since`).
+    (25 s in the probe). A success set aside as stale still dates the block when the answer to the check sent in the
+    same call comes from the same scheduler job (`CanaryResult.up_since`). A requeue is judged by the fresh answer's
+    own time, so the old run's stamp no longer dates a requeued run past its walltime; and a set-aside answer no longer
+    lives on in the runner to date a later check.
+  - `session_spend` counts the session's own compute blocks (`run_shell`, `run_batch`) only, and its description now
+    says so. A `submit_job` job, a campaign or a swarm bills on its own envelope or job, which `status(id)` reports
+    (`envelope.spent`, the swarm's `billed_node_hours`); beside one, `session_spend` can read 0 while it bills.
 - **Jobs and campaigns: the envelope merge** (the 2026-12 code review's slice 6, "Cut / merge"; vault `Modules/jobs.md`,
   `pool.md`, `handoff.md`, `resources.md`, `Concepts/Cost control.md`).
   - A transient unread no longer turns a campaign's yes into the same spend question again (E1). When what else the

@@ -5,7 +5,7 @@ from typing import TypeVar
 
 from . import shapes
 from .config import _parse_hhmmss
-from .context import AppCtx, ShapeRuntime
+from .context import AppCtx, ShapeRuntime, TaskHandle, _idle_release_s
 from .models import BatchStatus, EndpointStatus, ShellOutcome
 
 # The answers that carry `session_spend` (with_session_spend).
@@ -104,25 +104,74 @@ def _lead() -> float:
     clock."""
     return time.time() - time.monotonic()
 
-def _warm_s(rt: ShapeRuntime, *, until: float | None = None) -> float:
-    """How long the running warm interval has held its block: to now, or to `until` (monotonic: the latest the block
-    could have lived). The larger of two legs, so it is never understated across a sleep: the monotonic span, and the
-    same span on the wall clock — the monotonic one plus what the wall clock has gained on it since the clock last
-    started or stopped (`ShapeRuntime.clock_lead`), which is time slept. When in the span the machine slept is not
-    known, so a bounded span counts all of it, never past the block's walltime (no block outlives it). A step of the
-    wall clock backwards only shortens the wall leg, and the larger leg is billed: it never lowers the figure (the
-    swarm's bill takes the same larger of the two since 0.1.29; the modelling review of 2026-12, M2 C2)."""
-    if rt.warm_since is None:
+# The latest an idle block outlives its window on any endpoint hpc-bridge has configured (two 30 s passes + their work);
+# approximate on a facility MEP, whose period is unknown. A block presumed or found gone is billed up to here (capped at
+# its walltime's end), and a sleep with no work of ours on the block counts up to here past its last proof of life: an
+# upper bound, the honest side of a spend estimate.
+_RELEASE_BOUND_S = 65.0
+
+def _idle_window(app: AppCtx) -> int | None:
+    """The idle-release window the clock may presume from: None when it is unknown, or when the facility holds its
+    block warm (local dev's min_blocks=1) and nothing idle-releases."""
+    keeps = getattr(app.facility, "keeps_block_warm", None)
+    if keeps is not None and keeps(app.profile):
+        return None
+    return _idle_release_s(app)
+
+def lived_through(rt: ShapeRuntime, lead: float | None) -> None:
+    """A worker of the block answered, or work of ours on it ended, when the wall clock's lead (`_lead`) was `lead`:
+    the block may have lived through all the clock has gained up to then, so that part of a sleep is billed in full
+    (`_slept_s`). None: not known (nothing changes)."""
+    if lead is not None and rt.clock_lead is not None:
+        rt.slept_s = max(rt.slept_s, lead - rt.clock_lead)
+
+def _ours(app: AppCtx, rt: ShapeRuntime) -> list[TaskHandle]:
+    """The poll handles of commands sent on this runtime's block."""
+    return [h for h in app.tasks.values()
+            if h.runtime is rt or (h.runtime is None and app.shapes.get(h.shape) is rt)]
+
+def _slept_s(rt: ShapeRuntime, app: AppCtx, held: float) -> float:
+    """The part of the running interval the monotonic clock missed that the block may have lived through: what the
+    wall clock has gained on it since the clock last started or stopped (`ShapeRuntime.clock_lead`) — the machine
+    asleep (time.monotonic stops then, on macOS and Linux), or the wall clock stepped forward (NTP), the same to it.
+
+    A block holding work of ours (a command still running, a dispatch in its sync-wait, a batch row) is not released
+    for being idle, so all of it counts, as when no idle window is known; and the part a worker's answer, or the end of
+    our work, came after (`ShapeRuntime.slept_s`, `TaskHandle.done_lead`) counts in full — the block lived through it,
+    or our work held it. Past that, an idle block bills only its idle window plus `_RELEASE_BOUND_S`: it was released
+    by then (a 10 h sleep beside an idle block billed 10 h: review round 1). Never past the block's walltime, counted
+    for the block as a whole (`Block.slept_s` holds what its earlier intervals billed), never for each interval alone.
+
+    What a read billed stays billed when the work that showed it ends (`ShapeRuntime.slept_s` keeps it). A step of the
+    wall clock backwards only lowers the gain, never what is kept, and the monotonic span is billed besides: it never
+    lowers the figure below that span."""
+    if rt.clock_lead is None:
         return 0.0
+    gain = _lead() - rt.clock_lead
+    ours = _ours(app, rt)
+    lived = max([rt.slept_s, *(h.done_lead - rt.clock_lead for h in ours if h.done_lead is not None)])
+    if rt.inflight or rt.batch_inflight or any(h.done_at is None for h in ours):   # work of ours on the block
+        lived = max(lived, gain)
+    rt.slept_s = lived
+    idle = _idle_window(app)
+    slept = max(0.0, lived, gain if idle is None else min(gain, lived + idle + _RELEASE_BOUND_S))
+    if wall := _parse_hhmmss(rt.user_endpoint_config.get("walltime")):
+        # the block's age when this interval began: its monotonic age, and what its earlier intervals billed asleep
+        aged = (rt.block.slept_s + max(0.0, (rt.warm_since or 0.0) - rt.block.since)
+                if rt.block.since is not None else 0.0)
+        slept = min(slept, max(0.0, wall - aged - held))
+    return slept
+
+def _warm_parts(rt: ShapeRuntime, app: AppCtx, *, until: float | None = None) -> tuple[float, float]:
+    """How long the running warm interval has held its block, in seconds: (its monotonic span, to now or to `until` —
+    monotonic, the latest the block could have lived; and the time the monotonic clock missed, `_slept_s`). Their sum
+    is billed, so a sleep is never left out: the swarm's bill takes the larger of its two clocks too (0.1.29; the
+    modelling review of 2026-12, M2 C2)."""
+    if rt.warm_since is None:
+        return 0.0, 0.0
     now = time.monotonic()
     held = max(0.0, (now if until is None else min(now, until)) - rt.warm_since)
-    slept = _lead() - rt.clock_lead if rt.clock_lead is not None else 0.0
-    if slept > 0:
-        on_wall = held + slept
-        if wall := _parse_hhmmss(rt.user_endpoint_config.get("walltime")):
-            on_wall = min(on_wall, float(wall))
-        held = max(held, on_wall)
-    return held
+    return held, _slept_s(rt, app, held)
 
 def _bank_warm_interval(rt: ShapeRuntime, app: AppCtx, *, until: float | None = None) -> None:
     """Fold the elapsed warm interval into the node-hours held and stop the clock. `until` (monotonic) ends the
@@ -130,8 +179,11 @@ def _bank_warm_interval(rt: ShapeRuntime, app: AppCtx, *, until: float | None = 
     window or walltime ran out while nobody was calling), so the gap after it is not billed."""
     if rt.warm_since is not None:
         end = time.monotonic() if until is None else min(time.monotonic(), until)
-        rt.spend_accrued += node_hours(_warm_s(rt, until=until), _block_nodes(rt, app))
-        rt.warm_since, rt.clock_lead = None, _lead()   # a sleep after this stop is the gap's, if the clock resumes
+        held, slept = _warm_parts(rt, app, until=until)
+        rt.spend_accrued += node_hours(held + slept, _block_nodes(rt, app))
+        rt.block.slept_s += slept   # the block's age, for its walltime, if its clock resumes
+        # a sleep after this stop is the gap's, if the clock resumes
+        rt.warm_since, rt.clock_lead, rt.slept_s = None, _lead(), 0.0
         if rt.block.since is not None:  # the block keeps its identity: if it answers again, its clock resumes here
             rt.block.clock_stopped_at = end
 
@@ -147,7 +199,7 @@ def _settle_billing(rt: ShapeRuntime, app: AppCtx, block: str) -> None:
     not billable, so their clock never starts and nothing accrues."""
     if block == "warm" and _billable(rt):
         if rt.warm_since is None:
-            rt.warm_since, rt.clock_lead = time.monotonic(), _lead()
+            rt.warm_since, rt.clock_lead, rt.slept_s = time.monotonic(), _lead(), 0.0
     else:
         _bank_warm_interval(rt, app)
 
@@ -155,7 +207,7 @@ def _held(rt: ShapeRuntime, app: AppCtx) -> float:
     """Node-hours this shape's blocks have held: what is banked, plus the warm interval still running."""
     held = rt.spend_accrued
     if rt.warm_since is not None:
-        held += node_hours(_warm_s(rt), _block_nodes(rt, app))
+        held += node_hours(sum(_warm_parts(rt, app)), _block_nodes(rt, app))
     return held
 
 def _priced(app: AppCtx, held: float, *, billing: bool) -> float | None:

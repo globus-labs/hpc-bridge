@@ -19,10 +19,14 @@ from pydantic import (
 # configured. A billed block never reads 0 (the review of 2026-12: a 0 there read as a free tier). Set in ONE place, at
 # the tool boundary (server._fills_spend → cost.with_session_spend), never by the answer's builder; the default None is
 # what an answer the boundary missed would say: not known, never free (the modelling review of 2026-12, M2 C1: 69 of
-# 111 constructions had relied on a default of 0.0).
+# 111 constructions had relied on a default of 0.0). It counts the session's own compute blocks (the REPL's: run_shell,
+# run_batch) only: a submit_job job, a campaign or a swarm bills on its own envelope or job, which status(id) reports —
+# beside one, this figure can read 0 while it bills (review round 1, 2026-12-06: the description now says so).
 SessionSpend = Annotated[float | None, Field(description=(
-    "This session's billed blocks so far: node-hours × the facility's charge factor (an upper bound). null = not "
-    "known: a billed block ran and no charge factor is configured — it is NOT free."))]
+    "This session's own compute blocks (run_shell, run_batch) billed so far: node-hours × the facility's charge factor "
+    "(an upper bound). null = not known: a billed block ran and no charge factor is configured — it is NOT free. "
+    "A submit_job job, a campaign or a swarm is NOT in it, and bills while this reads 0: status(id) reports its own "
+    "spend (the envelope's `spent`, the swarm's `billed_node_hours`)."))]
 
 
 @dataclass(frozen=True)

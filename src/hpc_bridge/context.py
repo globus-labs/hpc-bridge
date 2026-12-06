@@ -49,6 +49,10 @@ class Block:
     # that block answers again, its clock resumes from here, so the gap is billed (cost._bank_warm_interval records it;
     # warmth._provision resumes it).
     clock_stopped_at: float | None = None
+    # The time the monotonic clock missed (the machine asleep, a step of the wall clock) that the block's banked
+    # intervals billed: with their monotonic spans, its age against its walltime, so the walltime caps the block, not
+    # each interval (cost._slept_s).
+    slept_s: float = 0.0
 
 
 @dataclass
@@ -124,9 +128,14 @@ class ShapeRuntime:
     # The spend clock: when the block's current warm interval began (None: not billing now; cost._bank_warm_interval).
     warm_since: float | None = None
     # The wall clock's lead over the monotonic one (cost._lead) when that clock last started or stopped. What the wall
-    # clock has gained on the monotonic one since is time the machine slept, which `warm_since` alone misses: the
-    # interval bills the larger of the two spans (cost._warm_s). None: not known (a clock set by hand): monotonic only.
+    # clock has gained on the monotonic one since is time the machine slept (or a forward step of the wall clock), which
+    # `warm_since` alone misses: the interval bills it too, as far as the block may have lived through it
+    # (cost._slept_s). None: not known (a clock set by hand): monotonic only.
     clock_lead: float | None = None
+    # How much of that gain the block is known to have lived through, or work of ours held it across: a worker's answer
+    # or the end of our work after it (cost.lived_through), or work of ours on the block when a figure was read. That
+    # part is billed in full; the rest only up to the idle window past it (cost._slept_s). Reset with `clock_lead`.
+    slept_s: float = 0.0
     # When this block first went 'provisioning' (cleared on warm) — the grace clock for the #32
     # pilot-rejection hint, so a not-yet-visible pilot during normal cold-start isn't cried as rejected.
     provisioning_since: float | None = None
@@ -344,6 +353,9 @@ class TaskHandle:
     # When the future resolved (stamped by a done-callback), so a poll long after the task ended does not pass
     # for recent activity on the idle clock (0.1.18).
     done_at: float | None = None
+    # The wall clock's lead over the monotonic one at that moment (cost._lead): how much of a sleep the task held its
+    # block across (cost._slept_s). Stamped with `done_at`.
+    done_lead: float | None = None
     # The client cancelled the call that dispatched it, inside its sync-wait (Esc in Claude Code → MCP
     # notifications/cancelled). Cancelling a call does not cancel the command — it runs on the block — so it is
     # tracked like any running task; the flag only makes the notices say where a task id the agent never saw came from.

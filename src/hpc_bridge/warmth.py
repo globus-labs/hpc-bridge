@@ -60,16 +60,18 @@ from .context import (
     Switch,
     TaskHandle,
     _has_login_shape,
-    _idle_release_s,
     _supported_shapes,
 )
 from .cost import (
+    _RELEASE_BOUND_S,
     _bank_warm_interval,
     _billable,
     _block_nodes,
+    _idle_window,
     _lead,
     _settle_billing,
     _total_session_spend,
+    lived_through,
     node_hours,
 )
 from .facility.remote import BLOCK_MAX as _BLOCK_MAX  # the block-request numbers `_fresh_block` draws
@@ -312,6 +314,7 @@ async def _confirm_worker(app: AppCtx, shape: str, *, force: bool) -> BlockState
         # dated from when the worker actually answered (it can predate this call by up to the runner's freshness
         # window), so the TTL, the idle clock and the reap estimate all measure from real proof
         rt.block.warm_confirmed_at = min(now, result.answered_at) if result.answered_at else now
+        lived_through(rt, _answer_lead(result))   # the same block, after a sleep: it lived through it
         rt.transient_conflicts = 0
         rt.provisioning_since = None  # warm by any route: a later cold start must not inherit a stale clock
         return "warm"
@@ -385,14 +388,24 @@ def _drop_all_shapes(app: AppCtx, *, bank: bool) -> float | None:
     app.state = EndpointState()
     return spent
 
-def _note_dispatch(rt: ShapeRuntime, out: ShellOutcome, *, at: float | None = None) -> None:
+def _note_dispatch(rt: ShapeRuntime, out: ShellOutcome, *, at: float | None = None, lead: float | None = None,
+                   sent_lead: float | None = None) -> None:
     """A real result — or a task still running — is the strongest liveness proof, so refresh the canary
     TTL. A dispatch FAILURE (transport timeout/error) means the worker may be gone, so void the
     confirmation to force a re-canary. A completed exit-124 is the worker ENFORCING the task ceiling
     (it answered — it's alive), so it no longer voids (the old timeout==124 heuristic is obsolete now
     that a slow task returns a poll handle, not a 124 failure). A result too big to come back is the worker
-    answering too (it ran the command), so it refreshes rather than voids."""
-    if out.phase in ("complete", "running") or out._worker_answered:
+    answering too (it ran the command), so it refreshes rather than voids.
+
+    For the spend clock (cost.lived_through): a sleep before a proof is one the block lived through, and a sleep before
+    the end of a polled task — `at`, and `lead`, the wall clock's lead then — one our task held it across, whatever
+    its outcome (its reads billed it so while it ran). A synchronous dispatch that failed held it across a sleep only
+    if the machine slept while it was out: `sent_lead`, the lead when it was sent."""
+    now_lead = _lead() if lead is None else lead
+    answered = out.phase in ("complete", "running") or out._worker_answered
+    if answered or lead is not None or (sent_lead is not None and now_lead - sent_lead > 1.0):
+        lived_through(rt, now_lead)
+    if answered:
         # `at`: when a polled task actually finished — the block's last proof of life, not the poll's time
         seen = time.monotonic() if at is None else at
         last = rt.block.warm_confirmed_at
@@ -410,18 +423,7 @@ def _note_dispatch(rt: ShapeRuntime, out: ShellOutcome, *, at: float | None = No
 # template) and facility MEPs with a published idle window can be presumed while the block is still up: that costs an
 # extra spend question, and the block that answers next is dated by its scheduler job id (_answering_block_since).
 _IDLE_GRACE_S = 15.0
-# The latest an idle block outlives its window on any endpoint hpc-bridge has configured (two 30 s passes + their work);
-# approximate on a facility MEP, whose period is unknown. A block presumed or found gone is billed up to here (capped at
-# its walltime's end): an upper bound, the honest side of a spend estimate.
-_RELEASE_BOUND_S = 65.0
-
-def _idle_window(app: AppCtx) -> int | None:
-    """The idle-release window the clock may presume from: None when it is unknown, or when the facility holds its
-    block warm (local dev's min_blocks=1) and nothing idle-releases."""
-    keeps = getattr(app.facility, "keeps_block_warm", None)
-    if keeps is not None and keeps(app.profile):
-        return None
-    return _idle_release_s(app)
+# (_RELEASE_BOUND_S, the latest an idle block outlives its window, and _idle_window are the spend clock's: cost.py.)
 
 def _last_activity(app: AppCtx, shape: str, rt: ShapeRuntime) -> float | None:
     """The block's last proof of work: its last confirmation (warm_confirmed_at, and `block.last_proof_at`, the one a
@@ -609,6 +611,11 @@ def _first_proof_at(answer: CanaryResult, now: float) -> float:
     answer read from the runner's cache can predate the call reading it), or an earlier answer of the same job that the
     runner set aside unread as stale (`up_since`)."""
     return min([now, *(t for t in (answer.answered_at, answer.up_since) if t)])
+
+def _answer_lead(answer: CanaryResult | None) -> float:
+    """The wall clock's lead (cost._lead) when a check's worker answered — now, when that is not recorded (no check
+    was asked: work of ours showed the block warm)."""
+    return answer.answered_lead if answer is not None and answer.answered_lead is not None else _lead()
 
 def _saw_job(app: AppCtx, job: str | None, at: float) -> None:
     """Scheduler job `job` was proven up at `at` (a check or a command reported it): remember the first such time on
@@ -808,16 +815,20 @@ async def _provision(
         answer = rt.last_canary if rt.last_canary is not None and rt.last_canary.ok else None
         job = answer.worker_job if answer is not None else None
         now = time.monotonic()  # dated by its answer: a cached one may be older than this call
-        answered = _first_proof_at(answer, now) if answer is not None else now
-        since = _answering_block_since(app, rt, job, answered)
+        answered = min(now, answer.answered_at) if answer is not None and answer.answered_at else now
+        since = _answering_block_since(app, rt, job, answered)   # a requeue is judged by THIS answer's own time
         if clock_was_off and rt.warm_since is not None:
-            # the bill starts at that proof, not at this call that read it (the modelling review of 2026-12, M2 C3: a
-            # cached answer is up to the runner's freshness window old, and an earlier one set aside as stale older)
-            rt.warm_since = min(rt.warm_since, answered)
+            # the bill starts at the block's earliest proof, not at this call that read it (the modelling review of
+            # 2026-12, M2 C3): this answer's own time (a cached one is up to the runner's freshness window old), or an
+            # earlier answer of the same job set aside as stale — never one from before the block started (a requeue
+            # since: review round 1, the old run's stamp had dated the requeued run past its walltime at once)
+            up = answer.up_since if answer is not None else None
+            rt.warm_since = min(rt.warm_since, up if up is not None and up >= since else answered)
         if (rt.presumed.since is not None and since == rt.presumed.since
                 and rt.presumed.billed_until is not None):
-            # the presumed block lived on: its spend clock continues, a sleep in the gap included
-            rt.warm_since, rt.clock_lead = rt.presumed.billed_until, rt.presumed.billed_lead
+            # the presumed block lived on: its spend clock continues, a sleep in the gap included (it answered after)
+            rt.warm_since, rt.clock_lead, rt.slept_s = rt.presumed.billed_until, rt.presumed.billed_lead, 0.0
+            lived_through(rt, _answer_lead(answer))
         _take_left(app, rt, job)  # names only: a block a facility stop left is this one, or gone (#178)
         rt.block.since, rt.block.job = since, job
         earlier.record_up(app, rt, job, since)  # its job on the record: a later server checks it with the scheduler
@@ -2190,9 +2201,11 @@ def _register_task(app: AppCtx, shape: str, session_id: str, command: str, fut, 
         env=env,
     )
 
-    def _stamp(_f: object) -> None:  # runs on the SDK's thread when the task resolves; one float assignment
+    def _stamp(_f: object) -> None:  # runs on the SDK's thread when the task resolves; plain float assignments
         if handle.done_at is None and not fut.cancelled():  # a cancel (teardown) is not activity on the block
-            handle.done_at = time.monotonic()
+            at = time.monotonic()
+            handle.done_lead = time.time() - at   # first: a reader goes by `done_at`
+            handle.done_at = at
 
     fut.add_done_callback(_stamp)  # an already-done future calls it at once
     app.tasks[task_id] = handle
@@ -2237,7 +2250,7 @@ def _resolve_task(app: AppCtx, task_id: str) -> ShellOutcome | None:
     # (a released runtime, or a switch since it was sent: the same runtime now stands for another block)
     if (current is not None and (handle.runtime is None or handle.runtime is current)
             and handle.epoch == current.block_epoch):
-        _note_dispatch(current, out, at=handle.done_at)
+        _note_dispatch(current, out, at=handle.done_at, lead=handle.done_lead)
     else:
         out.block_state = "cold"  # its block was released, or switched away from, while it ran
     return _with_submission_notice(out, handle.submission, handle.shape)
