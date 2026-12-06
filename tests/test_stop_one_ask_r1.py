@@ -427,10 +427,13 @@ async def test_pin_7_m4_a_teardown_cancel_admits_nothing_before_it_cancels(world
 
 
 async def test_pin_7_p13_a_facility_endpoints_campaign_stays_open_while_the_stop_asks(tmp_path, monkeypatch):
+    """Review round 2: a stop no longer asks about a job nothing here can cancel (a facility endpoint's), so it asks
+    here about the caller's swarm on that endpoint — the campaign stays open while it does."""
     app = await _mep_job(tmp_path, monkeypatch)
     cid = next(c["id"] for c in batch.ledger_of(app).campaigns())
-    st = await server._stop_endpoint(app)
-    assert st.status == "needs_confirmation" and [j.job_id for j in st.jobs] == [JID], st
+    sid = _a_swarm(app, app.state.endpoint_id)
+    st = await server._stop_endpoint(app, agent=Agent(id="coord"))
+    assert st.status == "needs_confirmation" and sid in st.notice, st
     assert batch.ledger_of(app).campaign(cid)["state"] == "open"
 
 

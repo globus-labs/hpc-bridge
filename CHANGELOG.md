@@ -225,13 +225,22 @@ installed plugin only when that version changes); git tags mark releases.
     hpc-bridge's record names (`stop_endpoint()` reaches and releases them), and answers `draining`. It ends none.
   - With reach off, the note on open reach work no longer says `status(id)` and `cancel(id)` take a handoff's id; they
     do not. It says the stop asks about a handoff, and `handoffs="cancel"` ends it on an endpoint hpc-bridge stood up.
+  - A teardown no longer tears down, unasked, an endpoint bound after an earlier teardown of another one finished
+    unseen. That stale result skipped the ask, the claim cleared it, and a new teardown of what is bound now began,
+    ending its campaign's pool (the branch's review round 2). The stale result is cleared first, and the call asks; a
+    call that asks nothing never starts a teardown.
+  - One scheduler answer to a cancel of several jobs is read job by job (`scancel`'s `job id N:` lines, `qdel`'s
+    `… N.server`): one answer had been given to every id. "Access/permission denied" for one job and "Invalid job id"
+    for another read as both gone, so a teardown went ahead while both ran; real error text for one job marked every
+    job failed. An answer no job owns (the controller unreachable) still fails each job it names none of. The same
+    reading serves `cancel('job-…'|'env-…')`'s words (the branch's review round 2).
 
 ### Changed
 - **A stop asks ONE question, then the call that carries every answer acts** (the stop-path redesign of 2026-12-06:
   the modelling review's M4, as its skeptic corrected it; vault `Modules/server.md`, `earlier.md`, `jobs.md`,
   `pool.md`, `models.md`, `Concepts/Cost control.md`, `Reference/The MCP tools.md`; proofs
-  `tests/test_stop_one_ask.py`, `tests/test_stop_one_ask_r1.py` (the branch's review round 1), the fake-cluster cell
-  `stop_asks_every_kind`).
+  `tests/test_stop_one_ask.py`, `tests/test_stop_one_ask_r1.py` and `tests/test_stop_one_ask_r2.py` (the branch's
+  review rounds 1 and 2), the fake-cluster cell `stop_asks_every_kind`).
   - A stop with several kinds of billing work live (Jobs-mode jobs, a handoff, a campaign, a swarm) asked about one
     kind per call and acted between its questions: with a campaign and a job live, `campaigns="cancel"` aborted the
     campaign, and the answer was the jobs question saying "Nothing was changed" (finding D7). Now `stop_endpoint`
@@ -272,6 +281,30 @@ installed plugin only when that version changes); git tags mark releases.
     `down`. With no ledger there is no jobs question, and none is made.
   - A stop's and a teardown's answers are all checked first: one that is not `"cancel"` or `"keep"` is refused by
     name, `swarms=` included.
+  - A stop or teardown acts only on what the user was asked about, on the endpoint it asked about, and says exactly
+    what it did (the branch's review round 2):
+    - A teardown re-reads the binding after every await and before each next act — after its ask, between swarms,
+      before the jobs' cancel, before each campaign's abort, and in the claim's lock. Once re-bound it does
+      nothing more and tears nothing down, saying what it had done. A re-bind during the jobs' cancel had aborted the
+      campaign of the endpoint bound since, unasked.
+    - `handoffs="cancel"` ends the handoff only once the teardown's last check for late work passed, and a refusal
+      after it names it as ended. A refusal had said "nothing was torn down", naming no handoff, while no later stop
+      asked about the consumer's pool, which still ran.
+    - A refusal names the session's block as it is (`block_state` warm, `block_job_id`), not cold.
+    - A teardown that cancelled our jobs and then did not go says "cancelled first", never "cancelled before the
+      endpoint went".
+    - A stop offers `jobs=` only for jobs a cancel from here reaches, as the teardown does. Another facility's job, or
+      any on a facility endpoint, is named in the question and after the stop with how it ends (`connect_facility` to
+      its facility, then its `cancel`; on a facility endpoint the user's own `qdel`/`scancel`), `spend_stopped` false,
+      and "calling again does not end them". A stop there had answered "call stop_endpoint(jobs="cancel") again until
+      it says down", which no call reaches, beside "'draining' is final". A cancel the scheduler refused is named with
+      its reason and the user's own command, `spend_stopped` false; another facility's envelope is not drained by a
+      stop that was not asked about it.
+    - A stop's one budget covers its question's reads: 60 s before the release, the release's own 180 s, 40 s after —
+      at most 280 s, under a client's 300 s. The ask's reads had run outside it (a worst case near 390 s).
+    - Within a re-asked question (some answers already given, several kinds asked, or a teardown given an answer it
+      cannot take), each kind's own call reads as its answer alone and "then call" reads "then answer": the one call
+      named at the end is the whole call. Intended (round 1's fix); only those questions change.
 - **The spend follow-ups' small cleanups** (internal; no behaviour change). A connect with details= no longer tests
   `details.ssh_host` before keeping its config for local discovery, nor falls back to the facility id for its endpoint
   name: `FacilityDetails.ssh_host` is required and validated non-empty, so neither branch could be taken. One connect

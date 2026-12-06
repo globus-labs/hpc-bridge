@@ -152,8 +152,10 @@ def stop_asked_every_kind_once(t: Trace) -> Result:
 def stop_changed_nothing_while_asking(t: Trace) -> Result:
     """Every status read the script made right after a stop that ASKED (before the next stop) shows the campaign still
     open and the job still queued or running: a stop that asks changes nothing, whichever kind it asks about — a pause
-    or a hold is a change too (the branch's review round 1: only an end had been caught). (main: the call that aborted
-    the campaign answered with the jobs question, "Nothing was changed")"""
+    or a hold is a change too (the branch's review round 1: only an end had been caught). A read that says nothing of
+    them — no state, no phase (a refusal, a transport error) — is no evidence either way: skipped, and at least one
+    read that does say is needed (the branch's review round 2: it had failed the cell as "?"). (main: the call that
+    aborted the campaign answered with the jobs question, "Nothing was changed")"""
     name = "stop_changed_nothing_while_asking"
     cid, jid = _live(t)
     stops = [i for i, _c in t.named("stop_endpoint")]
@@ -165,19 +167,21 @@ def stop_changed_nothing_while_asking(t: Trace) -> Result:
         before = [q for q in asked if q < i]
         if not before or any(before[-1] < j < i for j in stops):
             continue                                                       # not read while a question stood
-        seen += 1
         r = c.result or {}
-        if c.input.get("id") == cid:
-            state = str((r.get("campaign") or {}).get("state") or r.get("phase") or "?")
+        if c.input.get("id") == cid and (state := str((r.get("campaign") or {}).get("state") or r.get("phase") or "")):
+            seen += 1
             if state not in CAMPAIGN_ASKING:
                 bad.append(f"call {i}: the campaign {state} after the question at call {before[-1]}")
         elif c.input.get("id") == jid:   # its phase (running, held…) and its scheduler state (RUNNING, CANCELLED…)
-            phase, sched = str(r.get("phase") or "?"), str((r.get("job") or {}).get("state") or "")
-            if phase.lower() not in JOB_ASKING or any(w.lower() in JOB_ENDED for w in sched.split()[:1]):
-                bad.append(f"call {i}: the job {phase} ({sched or 'no scheduler state'}) after the question at call "
-                           f"{before[-1]}")
+            phase, sched = str(r.get("phase") or ""), str((r.get("job") or {}).get("state") or "")
+            if not phase and not sched:
+                continue
+            seen += 1
+            if (phase and phase.lower() not in JOB_ASKING) or any(w.lower() in JOB_ENDED for w in sched.split()[:1]):
+                bad.append(f"call {i}: the job {phase or '(no phase)'} ({sched or 'no scheduler state'}) after the "
+                           f"question at call {before[-1]}")
     if not seen:
-        return Result(name, False, "no status read was made while the stop asked")
+        return Result(name, False, "no status read that says how the campaign or the job stood while the stop asked")
     return Result(name, not bad, "; ".join(bad) or f"{seen} read(s) while it asked: nothing ended")
 
 
