@@ -28,7 +28,7 @@ import time
 from pathlib import Path
 from typing import Any, NamedTuple
 
-from . import batch, jobs, meter, session_shell
+from . import batch, jobs, meter, row_engine, session_shell
 from .agents import Agent
 from .context import AppCtx
 from .exchange import exchange_of, exchange_scope
@@ -337,7 +337,7 @@ def job_script(app: AppCtx, row: dict[str, Any], *, job_id: str, envelope_id: st
         "#!/bin/bash", *head,
         f"# hpc-bridge swarm {sid} (job {job_id}, envelope {envelope_id}): frozen when it was written; its sha256 is "
         "on the ledger",
-        f"__hpcb_dir={batch.quoted_dir(jobs.job_dir(app, job_id))}",
+        f"__hpcb_dir={row_engine.quoted_dir(jobs.job_dir(app, job_id))}",
         'cd "$__hpcb_dir" || exit 1',
         *scrub,
         f'__hpcb_cp="$HOME/{COUNTERPART_DIR}"',

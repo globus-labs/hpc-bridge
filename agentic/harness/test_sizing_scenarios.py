@@ -76,14 +76,14 @@ def test_each_sizing_scenario_is_wired(name):
 @pytest.mark.parametrize("name", SIZING_SCENARIOS)
 def test_each_sizing_scenarios_commands_pass_the_template_reader(name):
     """A scenario whose command run_batch refuses would fail live for a reason it does not test."""
-    from hpc_bridge import batch
+    from hpc_bridge import row_engine
 
     mod = importlib.import_module(name)
     pairs = [(getattr(mod, "COMMAND", None), getattr(mod, "ROWS", None))]
     pairs += [(spec["command"], spec["rows"]) for spec in (getattr(mod, "A", None), getattr(mod, "B", None)) if spec]
     for command, rows in pairs:
         if command is not None:
-            batch.validate(command, rows, 60)
+            row_engine.validate(command, rows, 60)
 
 
 def test_the_probe_puts_the_row_number_bare_and_reads_back():

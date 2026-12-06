@@ -24,7 +24,8 @@ from pathlib import Path
 
 import pytest
 
-from tests.test_batch_phase1 import _BASH, _batch_app, _BatchRunner, _ok_report, _owner, _start
+from hpc_bridge import row_engine
+from tests.test_batch_phase1 import _BASH, _batch_app, _BatchRunner, _ok_report, _owner, _row_of, _start
 
 # ---- #15 (C1): the template lint --------------------------------------------------------------------------------------
 
@@ -35,36 +36,32 @@ _C1_TEMPLATES = ["perl -ne {x} /dev/null", "perl -le {x}", "python3 -Ic {x}", "p
 
 @pytest.mark.parametrize("template", _C1_TEMPLATES)
 def test_c1_a_value_in_an_obvious_code_slot_is_refused(template):
-    from hpc_bridge import batch
 
-    with pytest.raises(batch.BatchRefusal):
-        batch.validate(template, [{"x": "1"}], 10)
+    with pytest.raises(row_engine.BatchRefusal):
+        row_engine.validate(template, [{"x": "1"}], 10)
 
 
 @pytest.mark.skipif(_BASH is None, reason="needs bash")
 def test_c1_the_probes_hostile_values_run_nothing(tmp_path):
     """The probe's run: each C1 template with a value that touches a marker file if anything evaluates it as code —
     refused, or (where a template is allowed) the marker is never made."""
-    from hpc_bridge import batch
 
     m = tmp_path / "PWNED"
     values = [f"BEGIN {{ open(F,'>{m}') }}", f"open(F,'>{m}')", f"open({str(m)!r},'w')", f"open({str(m)!r},'w')",
               f"b[$(touch {m})]", f"b[$(touch {m})]"]
     for template, value in zip(_C1_TEMPLATES, values, strict=True):
         try:
-            cmd = batch.substitute(template, {"x": value}, 0, {"x", "index"})
-        except batch.BatchRefusal:
+            cmd = row_engine.substitute(template, {"x": value}, 0, {"x", "index"})
+        except row_engine.BatchRefusal:
             continue
-        script = batch._field_exports(batch.row_values({"x": value}, 0, {"x"})) + "\n" + cmd
+        script = row_engine._field_exports(row_engine.row_values({"x": value}, 0, {"x"})) + "\n" + cmd
         subprocess.run([_BASH, "-c", script], capture_output=True, text=True, timeout=20, cwd=tmp_path)
         assert not m.exists(), (template, value)
 
 
 def test_c1_the_lint_says_it_is_no_security_boundary():
     """S1: the module says plainly what the lint is — the obvious mistakes, never a guarantee."""
-    from hpc_bridge import batch
-
-    doc = " ".join((batch.__doc__ or "").split())
+    doc = " ".join((row_engine.__doc__ or "").split())
     assert "not a security boundary" in doc and "own code" in doc, doc
 
 
@@ -82,11 +79,10 @@ async def test_c1_the_run_batch_tool_promises_no_more_than_the_lint():
 
 def _refused(template: str) -> str | None:
     """Why the lint refuses `template` (with a row field `x`), or None when it substitutes it."""
-    from hpc_bridge import batch
 
     try:
-        batch.substitute(template, {"x": "v"}, 0, {"x", "index"})
-    except batch.BatchRefusal as e:
+        row_engine.substitute(template, {"x": "v"}, 0, {"x", "index"})
+    except row_engine.BatchRefusal as e:
         return str(e)
     return None
 
@@ -137,17 +133,16 @@ def test_r2_an_attached_code_flags_value_runs_nothing(tmp_path):
     """Probe p_lint2.py (b): `python3 -c{x}` and its kin substituted, and the value ran as code."""
     import shutil
 
-    from hpc_bridge import batch
 
     m = tmp_path / "PWNED"
     for template, value in [("python3 -c{x}", f"open({str(m)!r},'w')"), ("perl -e{x}", f"open(F,'>{m}')")]:
         if shutil.which(template.split()[0]) is None:
             continue
         try:
-            cmd = batch.substitute(template, {"x": value}, 0, {"x", "index"})
-        except batch.BatchRefusal:
+            cmd = row_engine.substitute(template, {"x": value}, 0, {"x", "index"})
+        except row_engine.BatchRefusal:
             continue
-        script = batch._field_exports(batch.row_values({"x": value}, 0, {"x"})) + "\n" + cmd
+        script = row_engine._field_exports(row_engine.row_values({"x": value}, 0, {"x"})) + "\n" + cmd
         subprocess.run([_BASH, "-c", script], capture_output=True, text=True, timeout=20, cwd=tmp_path)
         assert not m.exists(), template
 
@@ -161,12 +156,11 @@ def _node_env(tmp: Path, tmpdir: Path, path: str | None = None) -> dict[str, str
 
 def _run_row(tmp: Path, command: str, tmpdir: Path, *, prefix: str = "", path: str | None = None,
              rd: str = "rd"):
-    from hpc_bridge import batch
 
-    script = batch.task_script(command, results_dir=str(tmp / rd), index=0, attempt=1, task_walltime_s=30)
+    script = row_engine.task_script(command, results_dir=str(tmp / rd), index=0, attempt=1, task_walltime_s=30)
     p = subprocess.run([_BASH, "-c", prefix + script], capture_output=True, text=True, timeout=60,
                        env=_node_env(tmp, tmpdir, path))
-    return batch.parse_result(p.stdout), script
+    return row_engine.parse_result(p.stdout), script
 
 
 @pytest.mark.skipif(_BASH is None, reason="needs bash")
@@ -179,14 +173,13 @@ def test_c3_a_planted_path_in_the_shared_tmpdir_swallows_no_output(tmp_path):
     planted.write_text("")
     planted.chmod(0o666)
     # the old wrapper's names, with the attacker's pid guess; `rm` fails on them as on another user's file
-    from hpc_bridge import batch
 
-    script = batch.task_script("echo secret-output", results_dir=str(tmp_path / "rd"), index=0, attempt=1,
+    script = row_engine.task_script("echo secret-output", results_dir=str(tmp_path / "rd"), index=0, attempt=1,
                                task_walltime_s=30).replace("hpcb-$$-", "hpcb-4242-")
     shadow = 'rm() { case "$*" in *hpcb-4242-*) return 1;; *) command rm "$@";; esac; }\n'
     p = subprocess.run([_BASH, "-c", shadow + script], capture_output=True, text=True, timeout=60,
                        env=_node_env(tmp_path, node_tmp))
-    rep = batch.parse_result(p.stdout)
+    rep = row_engine.parse_result(p.stdout)
     assert rep is not None and rep.rc == 0 and rep.tail == "secret-output\n", rep
     assert rep.stdout_bytes == len("secret-output\n") and planted.read_text() == "", (rep, planted.read_text())
     # the FIFOs lived in a private directory of their own, gone with the row
@@ -197,10 +190,9 @@ def test_c3_a_planted_path_in_the_shared_tmpdir_swallows_no_output(tmp_path):
 def test_c3_an_unusable_tmpdir_fails_the_row_naming_why(tmp_path):
     """Probe A: TMPDIR is unusable (a per-job TMPDIR the prolog did not make). The row says so, never a bare rc 1 with
     nothing said — and that it ran nothing (round 2: `ran: false`, `why: tmpdir`, the row back to the backlog)."""
-    from hpc_bridge import batch
 
     rep, _script = _run_row(tmp_path, "echo hi", tmp_path / "no-such-dir")
-    assert rep is not None and rep.ran is False and rep.why == "tmpdir" and rep.rc == batch.NO_SPACE_RC, rep
+    assert rep is not None and rep.ran is False and rep.why == "tmpdir" and rep.rc == row_engine.NO_SPACE_RC, rep
     assert rep.error and "no-such-dir" in rep.error and "pipes" in rep.error, rep.error
 
 
@@ -223,7 +215,6 @@ async def test_r2_a_row_whose_pipes_could_not_be_made_goes_back_and_the_batch_pa
     on, sending row after row to the same broken node. As a lock-dir refusal does: back to the backlog, the batch
     paused, the cause named."""
     import base64
-    import re
 
     from hpc_bridge import batch
     from tests.test_batch_sizing_r2 import _app_with, _measure, _run
@@ -236,10 +227,9 @@ async def test_r2_a_row_whose_pipes_could_not_be_made_goes_back_and_the_batch_pa
     for _ in range(3):
         for cmd, f in list(zip(runner.commands, runner.futures, strict=True)):
             if not f.done():
-                idx = int(re.search(r"HPCB_ROW_INDEX=(\d+)", cmd).group(1))
-                att = int(re.search(r"HPCB_ATTEMPT=(\d+)", cmd).group(1))
+                idx, att = _row_of(cmd)
                 rep = {"index": idx, "attempt": att, "job": "101", "host": "c1", "workers": "5", "remaining_s": 800,
-                       "rc": batch.NO_SPACE_RC, "why": "tmpdir", "ran": False,
+                       "rc": row_engine.NO_SPACE_RC, "why": "tmpdir", "ran": False,
                        "error_b64": base64.b64encode(err.encode()).decode()}
                 f.finish(_Res(0, "HPCB_RESULT " + json.dumps(rep) + "\n", ""))
         await batch.tick(app, bid)
@@ -266,7 +256,6 @@ def test_r2_a_slot_busy_results_end_is_counted_from_when_its_time_left_was_read(
     """Probe p_wrapper.py (2), #17's other half: a row that gave way to a busy slot read the block's time left before
     the claim wait, but `ended` was the moment it wrote its result — after the wait — so `ended + remaining_s`
     overstated the block's end by the claim wait (CLAIM_WAIT_S, 60 s: twice MARGIN_S)."""
-    from hpc_bridge import batch
 
     node_tmp = tmp_path / "nodetmp"
     node_tmp.mkdir()
@@ -274,11 +263,11 @@ def test_r2_a_slot_busy_results_end_is_counted_from_when_its_time_left_was_read(
     env = {**_node_env(tmp_path, node_tmp), "SLURM_JOB_END_TIME": str(end)}
     lockdir = node_tmp / f"hpcb-slots-{os.getuid()}-101tk"
     pre = f"mkdir -p -m 700 {lockdir}/cpu-0.d; echo $$ > {lockdir}/cpu-0.d/pid\nflock() {{ return 1; }}\n"
-    slot = batch.Slot(cores=1, cpu_ids=(0,), claim_wait_s=2, token="tk")
-    script = batch.task_script("true", results_dir=str(tmp_path / "rd"), index=0, attempt=1, task_walltime_s=30,
+    slot = row_engine.Slot(cores=1, cpu_ids=(0,), claim_wait_s=2, token="tk")
+    script = row_engine.task_script("true", results_dir=str(tmp_path / "rd"), index=0, attempt=1, task_walltime_s=30,
                                slot=slot)
     p = subprocess.run([_BASH, "-c", pre + script], capture_output=True, text=True, timeout=60, env=env)
-    rep = batch.parse_result(p.stdout)
+    rep = row_engine.parse_result(p.stdout)
     assert rep is not None and rep.slot_busy and rep.remaining_s is not None and rep.ended is not None, p.stdout
     assert rep.ended + rep.remaining_s <= end, (rep.ended + rep.remaining_s - end, rep)
 
@@ -356,9 +345,8 @@ async def test_c2_a_fresh_result_still_admits_and_a_worker_clock_ahead_adds_no_t
 
 
 def test_c2_the_result_line_carries_when_it_was_written():
-    from hpc_bridge import batch
 
-    rep = batch.parse_result('HPCB_RESULT {"index": 0, "attempt": 1, "rc": 0, "remaining_s": 60, "ended": 1700000000}')
+    rep = row_engine.parse_result('HPCB_RESULT {"index": 0, "attempt": 1, "rc": 0, "remaining_s": 60, "ended": 1700000000}')
     assert rep is not None and rep.ended == 1700000000.0
 
 

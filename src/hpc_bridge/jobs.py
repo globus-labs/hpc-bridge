@@ -48,7 +48,7 @@ import time
 from dataclasses import dataclass, field, replace
 from typing import Any, Literal
 
-from . import batch, meter, resources, session_shell
+from . import batch, meter, resources, row_engine, session_shell
 from . import envs as env_mod  # block environments
 from .config import _parse_hhmmss
 from .context import AppCtx, _has_login_shape, scheduler_of
@@ -576,7 +576,7 @@ def job_info(j: dict[str, Any], app: AppCtx | None = None) -> JobInfo:
                    partition=j.get("partition"), account=j.get("account"), walltime=_hms(j.get("walltime_s")),
                    deadline=iso_utc(j.get("deadline")), script_path=j.get("script_path"),
                    script_hash=j.get("script_hash"), session_id=j.get("session_id"), unheld=bool(j.get("unheld")),
-                   env=env_mod.info_of_record(app, batch._env_rec(j)))
+                   env=env_mod.info_of_record(app, batch.env_rec(j)))
 
 
 def envelope_info(app: AppCtx, e: dict[str, Any], *, state: str | None = None) -> EnvelopeInfo:
@@ -728,8 +728,8 @@ def spec_of(app: AppCtx, *, command: Any, session_id: str, account: Any, partiti
     """submit_job's arguments, checked (rule 7: nothing here may become shell code), and the job's size and rate."""
     if not isinstance(command, str) or not command.strip():
         raise JobRefusal("command is required: the shell command the job runs")
-    if len(command) > batch.MAX_COMMAND:
-        raise JobRefusal(f"command is {len(command):,} characters; at most {batch.MAX_COMMAND:,}")
+    if len(command) > row_engine.MAX_COMMAND:
+        raise JobRefusal(f"command is {len(command):,} characters; at most {row_engine.MAX_COMMAND:,}")
     try:
         session_shell.Session(session_id, app.scratch_root)
     except ValueError as exc:
@@ -810,8 +810,8 @@ def spec_of(app: AppCtx, *, command: Any, session_id: str, account: Any, partiti
     cmd = command
     if array is not None:
         try:
-            cmd = batch.substitute(command, {"index": 0}, 0, {"index"})
-        except batch.BatchRefusal as exc:
+            cmd = row_engine.substitute(command, {"index": 0}, 0, {"index"})
+        except row_engine.BatchRefusal as exc:
             raise JobRefusal(str(exc)) from None
     return Spec(command=cmd, session_id=session_id, account=acct, partition=part, nodes=n,
                 whole_node=size.whole_node, cores=size.cores, memory_gb=size.memory_gb, gpus=size.gpus,
@@ -885,11 +885,11 @@ def job_script(app: AppCtx, *, job_id: str, envelope_id: str, spec: Spec, deadli
     b64 = shlex.quote(base64.b64encode(spec.command.encode()).decode())
     lines += [
         f"# hpc-bridge {job_id} (envelope {envelope_id}): frozen when it was written; its sha256 is on the ledger",
-        f"__hpcb_dir={batch.quoted_dir(job_dir(app, job_id))}",
+        f"__hpcb_dir={row_engine.quoted_dir(job_dir(app, job_id))}",
         '__hpcb_task="${SLURM_ARRAY_TASK_ID:-${PBS_ARRAY_INDEX:-}}"',
     ]
     if spec.array:
-        lines.append(f'{batch.FIELD_VAR}index="$__hpcb_task"; export {batch.FIELD_VAR}index')
+        lines.append(f'{row_engine.FIELD_VAR}index="$__hpcb_task"; export {row_engine.FIELD_VAR}index')
     scrub = session_shell.ENDPOINT_VENV_SCRUB.rstrip("\n").split("\n")
     lines += [
         "# hpc-bridge's own endpoint venv is never the job's (session_shell.ENDPOINT_VENV_SCRUB)",
@@ -934,7 +934,7 @@ async def write_job_script(app: AppCtx, job_id: str, text: str, *, session_id: s
     it — checked against what was meant)."""
     if not JOB_ID.match(job_id):
         raise JobRefusal(f"invalid job id {job_id!r}")
-    d = batch.quoted_dir(job_dir(app, job_id))
+    d = row_engine.quoted_dir(job_dir(app, job_id))
     b64 = shlex.quote(base64.b64encode(text.encode()).decode())
     marked = DEADLINE_MARK in text
     local = ""
@@ -993,7 +993,7 @@ def _receipts_in(sched: str, text: str) -> list[str]:
 
 def submit_cmd(app: AppCtx, job_id: str, path: str, spec: Spec) -> str:
     """The login-shape command that sbatch's / qsub's the frozen script, its exit code marked."""
-    d = batch.quoted_dir(job_dir(app, job_id))
+    d = row_engine.quoted_dir(job_dir(app, job_id))
     q = shlex.quote(path)
     if scheduler_of(app) == "pbs":
         return f"cd {d} && qsub -o {d}/pbs.out -j oe {q} 2>&1; echo \"HPCB_SUBMIT_RC=$?\""
@@ -1787,7 +1787,7 @@ async def _env_refusal_of(app: AppCtx, row: dict[str, Any]) -> str:
     believed only with the job's nonce, says it ran nothing and why — never an ordinary failed job — and is believed as
     run_shell's refusal is (`envs.believe_refusal`), so a resubmit checks or rebuilds the env first, never a 24 h cache
     hit sending the same billed job to fail again. Read once: the reason is kept on the ledger."""
-    rec = batch._env_rec(row)
+    rec = batch.env_rec(row)
     if rec is None or row.get("exit_code") != env_mod.ENV_RC or not _can_reach(app):
         return ""
     said = (f" Exit {env_mod.ENV_RC} is the env's, never the command's: the job ran nothing. A resubmit checks (or "
@@ -1796,7 +1796,7 @@ async def _env_refusal_of(app: AppCtx, row: dict[str, Any]) -> str:
         return said   # read before: its reason is on the ledger
     nonce = env_mod.nonce_for(rec, row["id"])
     try:
-        out = await _login(app, f"cat {batch.quoted_dir(job_dir(app, row['id']))}/env_refused* 2>/dev/null "
+        out = await _login(app, f"cat {row_engine.quoted_dir(job_dir(app, row['id']))}/env_refused* 2>/dev/null "
                                 "| head -c 4000")
     except Exception:  # noqa: BLE001 - a read that cannot be made: the job reads as the scheduler said
         return ""
@@ -2110,7 +2110,7 @@ def hand_command(app: AppCtx, h: dict[str, Any], command: str) -> str:
     in the command runs it from the EXIT trap, chained to the session's own). Nothing reaches the command's environment
     but two shell functions, unset after it."""
     b64 = shlex.quote(base64.b64encode(command.encode()).decode())
-    hd = batch.quoted_dir(_hand_dir(h))
+    hd = row_engine.quoted_dir(_hand_dir(h))
     return (f"{meter._bound()}\n{_snap_fn(scheduler_of(app))}"
             f"__hpcb_hd={hd}\n"
             'mkdir -p "$__hpcb_hd" 2>/dev/null\n'
@@ -2328,14 +2328,14 @@ async def reconcile_hand(app: AppCtx, h: dict[str, Any], *, final: bool, adopt: 
     res = HandResult()
     token = str(h["token"])
     e = led.envelope(str(h["envelope_id"]))
-    hd = batch.quoted_dir(_hand_dir(h))
+    hd = row_engine.quoted_dir(_hand_dir(h))
     known = sorted({_base(j["native_id"]) for j in led.jobs() if j.get("native_id")})
     excluded = set(json.loads((e or {}).get("excluded") or "[]"))
     skip = sorted(set(known) | {_base(x) for x in excluded})
     filt = ("grep -vxF " + " ".join(f"-e {shlex.quote(x)}" for x in skip)) if skip else "cat"
     diff = '{ [ -f "$hd/before.ok" ] && [ -f "$hd/after.ok" ] && comm -13 "$hd/before" "$hd/after"; } 2>/dev/null'
     old = [x for x in led.hands(facility=facility_key(app), states=("closed",)) if x["token"] != token][:20]
-    rm = "".join(f"rm -rf {batch.quoted_dir(_hand_dir(x))} 2>/dev/null; " for x in old)
+    rm = "".join(f"rm -rf {row_engine.quoted_dir(_hand_dir(x))} 2>/dev/null; " for x in old)
     reads = (f'for __j in $( {diff} | {filt} | head -n {READ_BATCH} ); do echo "HPCB_REQ $__j"; {_req_cmd(sched)}; '
              "done; " if adopt else "")
     cmd = (f"{meter._bound()}set -f; {rm if adopt else ''}hd={hd}; "
@@ -2476,7 +2476,7 @@ def _unlimited_words(e: dict[str, Any], ids: list[str]) -> str:
 async def _late_after(app: AppCtx, h: dict[str, Any]) -> None:
     """The call's outcome says the command ended, and its own after-snapshot is missing (an `exec` replaced its shell):
     taken now, the moment its outcome came back."""
-    hd = batch.quoted_dir(_hand_dir(h))
+    hd = row_engine.quoted_dir(_hand_dir(h))
     try:
         await _login(app, f"{meter._bound()}\n{_snap_fn(scheduler_of(app))}__hpcb_snap {hd}/after; "
                           f"date +%s > {hd}/ended 2>/dev/null; echo HPCB_LATE_AFTER")
