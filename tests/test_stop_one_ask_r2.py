@@ -179,17 +179,25 @@ async def test_red_n3_a_refusal_for_one_job_is_never_read_as_gone_for_both(world
     claimed = _claims(monkeypatch)
     st = await server._teardown_endpoint(app, jobs="cancel")
     assert claimed == [] and st.status == "up" and st.spend_stopped is False, (claimed, st)
-    assert [j.job_id for j in st.jobs] == [JID] and "permission denied" in st.notice, st
+    _refused_one_went_one(st, a, b)
+
+
+def _refused_one_went_one(st, a: str, b: str) -> None:
+    """a's cancel refused, named with why; b's went (round 3, G: named as not yet confirmed gone, and listed)."""
+    assert f"{a} ({JID}): scancel: error: Kill job error on job id {a}: Access/permission denied" in st.notice, st
+    assert f"The cancel went to (not yet confirmed gone): {b} ({JID2})" in st.notice, st.notice
+    assert f"{b} ({JID2}): " not in st.notice and sorted(j.job_id for j in st.jobs) == sorted([JID, JID2]), st
 
 
 async def test_red_n3b_a_refusal_for_one_job_never_fails_another(world, monkeypatch):  # noqa: F811
     app = world.app
-    a, _b = _running(world), _running(world, JID2)
+    a, b = _running(world), _running(world, JID2)
     _answers(monkeypatch, f"HPCB_CAN_RC=1\nHPCB_CAN_SAID scancel: error: Kill job error on job id {a}: Access/permission "
                           "denied\nHPCB_CANCEL_END\n")
     _claims(monkeypatch)
     st = await server._teardown_endpoint(app, jobs="cancel")
-    assert st.status == "up" and [j.job_id for j in st.jobs] == [JID], st          # b's cancel went: not refused
+    assert st.status == "up", st
+    _refused_one_went_one(st, a, b)                                                 # b's cancel went: not refused
 
 
 async def test_pin_n3c_an_answer_no_id_owns_fails_every_id(world, monkeypatch):  # noqa: F811
@@ -390,6 +398,7 @@ def test_red_budget_a_stop_fits_one_client_tool_call():
 async def test_red_budget_the_stops_ask_reads_within_its_one_budget(world, monkeypatch):  # noqa: F811
     _running(world)
     monkeypatch.setattr(server, "STOP_PRE_S", 1.0, raising=False)
+    monkeypatch.setattr(server, "STOP_JOBS_S", 1.0, raising=False)   # round 3: the Jobs-mode step's own share, too
 
     async def hung(app, **kw):
         await asyncio.sleep(60)

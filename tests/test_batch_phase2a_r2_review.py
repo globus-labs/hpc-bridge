@@ -44,9 +44,9 @@ async def test_stop_not_down_while_an_admission_during_it_submits(world, monkeyp
         go = asyncio.Event()
         real_blocks = server._stop_endpoint_blocks
 
-        async def slow_blocks(app):
+        async def slow_blocks(app, **kw):
             await go.wait()          # the release of the blocks takes a while (up to STOP_CALL_BUDGET_S)
-            return await real_blocks(app)
+            return await real_blocks(app, **kw)
 
         monkeypatch.setattr(server, "_stop_endpoint_blocks", slow_blocks)
         stop = asyncio.create_task(server._stop_endpoint(world.app))

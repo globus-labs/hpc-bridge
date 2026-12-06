@@ -300,8 +300,8 @@ installed plugin only when that version changes); git tags mark releases.
 - **A stop asks ONE question, then the call that carries every answer acts** (the stop-path redesign of 2026-12-06:
   the modelling review's M4, as its skeptic corrected it; vault `Modules/server.md`, `earlier.md`, `jobs.md`,
   `pool.md`, `models.md`, `Concepts/Cost control.md`, `Reference/The MCP tools.md`; proofs
-  `tests/test_stop_one_ask.py`, `tests/test_stop_one_ask_r1.py` and `tests/test_stop_one_ask_r2.py` (the branch's
-  review rounds 1 and 2), the fake-cluster cell `stop_asks_every_kind`).
+  `tests/test_stop_one_ask.py`, `tests/test_stop_one_ask_r1.py`, `tests/test_stop_one_ask_r2.py` and
+  `tests/test_stop_one_ask_r3.py` (the branch's review rounds 1 to 3), the fake-cluster cell `stop_asks_every_kind`).
   - A stop with several kinds of billing work live (Jobs-mode jobs, a handoff, a campaign, a swarm) asked about one
     kind per call and acted between its questions: with a campaign and a job live, `campaigns="cancel"` aborted the
     campaign, and the answer was the jobs question saying "Nothing was changed" (finding D7). Now `stop_endpoint`
@@ -361,11 +361,31 @@ installed plugin only when that version changes); git tags mark releases.
       it says down", which no call reaches, beside "'draining' is final". A cancel the scheduler refused is named with
       its reason and the user's own command, `spend_stopped` false; another facility's envelope is not drained by a
       stop that was not asked about it.
-    - A stop's one budget covers its question's reads: 60 s before the release, the release's own 180 s, 40 s after —
-      at most 280 s, under a client's 300 s. The ask's reads had run outside it (a worst case near 390 s).
+    - A stop's one budget covers its question's reads: 60 s for them, at most 280 s for the whole call, under a
+      client's 300 s. The ask's reads had run outside it (a worst case near 390 s).
     - Within a re-asked question (some answers already given, several kinds asked, or a teardown given an answer it
       cannot take), each kind's own call reads as its answer alone and "then call" reads "then answer": the one call
       named at the end is the whole call. Intended (round 1's fix); only those questions change.
+  - The same rule, and a stop within its time (the branch's review round 3):
+    - Every step of a stop takes from its one budget, and each later step keeps a share no earlier one can take: the
+      Jobs-mode step at least 40 s (at most 60 s), the block release at least 60 s (at most 180 s), the last read at
+      least 20 s. A slow campaign abort had used the Jobs-mode step's time, so a job's scancel was never sent; and the
+      swarms' ends and the campaigns' aborts had no bound, so a stop with them could pass 300 s. A swarm, a campaign
+      or a cancel not finished in time is named "Not ended" (or "Not confirmed ended"), with the call that ends it,
+      `spend_stopped` false, never `down`; a campaign not aborted in time is paused, so it admits nothing more. A stop
+      with nothing bound gives its recorded endpoints the same one budget.
+    - A cancel cut short — no exit code, or the bound killed `scancel`/`qdel` (TERM, KILL) — fails every job it gave
+      no answer for: a killed scancel had read as sent for each job it never reached, and the teardown went while
+      they ran. A scheduler's message names a job only where it puts one ("job id N", "JobId=N", "Job Id N", a qdel
+      message's last word), not any number in it ("… to 10.0.0.5:6817" had failed job 6817 and passed job 1001).
+      Each message is read on its own, and a subjob's is its array's: a refused subjob no longer reads as ended
+      beside a finished one.
+    - A refused teardown names each job its cancel did go to as "not yet confirmed gone" and lists it in `jobs`; it
+      had said "Cancelled first" of them, with no read after the cancel, and left them out. Its block is named as it
+      is on that endpoint, an earlier server's or one a re-bind left up included, not cold.
+    - A re-bind while a teardown ends its swarms names each swarm it never reached as not ended, still billing.
+    - A stop whose release refused (our work on the block) says what it did to its campaigns first: aborted, or
+      paused. It had said nothing of them.
 - **The spend follow-ups' small cleanups** (internal; no behaviour change). A connect with details= no longer tests
   `details.ssh_host` before keeping its config for local discovery, nor falls back to the facility id for its endpoint
   name: `FacilityDetails.ssh_host` is required and validated non-empty, so neither branch could be taken. One connect

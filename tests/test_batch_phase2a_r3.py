@@ -278,10 +278,10 @@ async def test_r3_4_a_stop_with_an_admission_past_move_job_rereads_before_answer
         deny.write_text("#!/bin/sh\necho 'scancel: error: Access/permission denied' >&2\nexit 1\n")
         real_blocks = server._stop_endpoint_blocks
 
-        async def blocks_after_the_submit(app):
+        async def blocks_after_the_submit(app, **kw):
             gate.set()
             await sub                                        # the job reaches the scheduler while the stop runs
-            return await real_blocks(app)
+            return await real_blocks(app, **kw)
 
         monkeypatch.setattr(server, "_stop_endpoint_blocks", blocks_after_the_submit)
         st = await server._stop_endpoint(world.app, jobs="cancel")

@@ -1576,13 +1576,27 @@ def _login_runner(app: AppCtx):
     return run
 
 
-# A stop's one budget (review r3), its ask's reads included (the branch's review round 2: they ran outside it, and with
-# the block release's own budget the worst case was ~390 s): what comes before the release — the ask's reads and the
-# Jobs-mode work — within STOP_PRE_S of its start; the release within config.STOP_CALL_BUDGET_S; the read after it
-# within STOP_AFTER_S; the whole within STOP_BUDGET_S, under the 300 s a client gives a tool call
-STOP_PRE_S = 60.0
-STOP_AFTER_S = 40.0
+# A stop's ONE budget, under the 300 s a client gives a tool call (review r3; the branch's review rounds 2 and 3). Its
+# steps run in order — the ask's reads, the swarms and campaigns it ends or keeps, our Jobs-mode jobs, the block
+# release, the read after it — each within the budget, and each later step keeps a share no earlier one can take
+# (`_stop_by`). Round 2: the ask's reads had run outside it. Round 3: a slow campaign abort had used the time the
+# Jobs-mode step read and cancelled in, so the job's scancel was never sent, and the swarms' and campaigns' ends had
+# no bound at all. What a step did not reach in time is named as not ended, with how to end it (never `down`).
 STOP_BUDGET_S = 280.0
+STOP_PRE_S = 60.0             # the ask's reads, from the stop's start
+STOP_JOBS_S = 60.0            # the Jobs-mode step, from its own start: its reads, an adoption, the cancel…
+STOP_JOBS_SHARE_S = 40.0      # …of which it keeps at least this, whatever the swarms and campaigns took before it
+STOP_RELEASE_SHARE_S = 60.0   # the block release keeps at least this (and takes at most config.STOP_CALL_BUDGET_S)
+STOP_AFTER_SHARE_S = 20.0     # the read after the release keeps at least this…
+STOP_AFTER_S = 40.0           # …and takes at most this
+_STOP_STEPS = ("ends", "jobs", "release", "after")   # after the ask, in order
+
+
+def _stop_by(t0: float, step: str) -> float:
+    """When `step` of the stop that started at `t0` must be done: the end of its one budget, less the shares that the
+    steps after it keep (`_STOP_STEPS`)."""
+    shares = {"jobs": STOP_JOBS_SHARE_S, "release": STOP_RELEASE_SHARE_S, "after": STOP_AFTER_SHARE_S}
+    return t0 + STOP_BUDGET_S - sum(shares[s] for s in _STOP_STEPS[_STOP_STEPS.index(step) + 1:])
 
 
 def _swarm_question(app: AppCtx, rows: list[dict], op: str, agent: Agent) -> EndpointStatus:
@@ -1614,52 +1628,87 @@ def _swarm_native(app: AppCtx, row: dict) -> str | None:
 
 
 async def _swarms_for_stop(app: AppCtx, swarms: str | None, op: str, agent: Agent, *, rows: list[dict] | None = None,
-                           deadline: float | None = None,
-                           act: _Act | None = None) -> tuple[EndpointStatus | None, list[dict], list[dict]]:
-    """(the question to answer, or None; the swarms kept; the swarms cancelled) for a stop or teardown: the swarms on
-    the endpoint it stops and the caller's own (`swarm_sched.for_stop`), never another session's elsewhere — or `rows`,
-    the cold stop's (`_cold_swarms`). `deadline`: a teardown's one deadline for what it does before its claim (its
-    read until each job is gone stops there: the answer says what is still listed, `_after_swarms`). `act`: a
-    teardown's, which ends no further swarm once the session was re-bound (its answer names those it ended)."""
+                           deadline: float | None = None, act: _Act | None = None
+                           ) -> tuple[EndpointStatus | None, list[dict], list[dict], list[dict]]:
+    """(the question to answer, or None; the swarms kept; the swarms cancelled; the swarms it did not reach) for a stop
+    or teardown: the swarms on the endpoint it stops and the caller's own (`swarm_sched.for_stop`), never another
+    session's elsewhere — or `rows`, the cold stop's (`_cold_swarms`). `deadline`: a stop's for its swarms (`_stop_by`:
+    one whose end is not done by then is not reached — the branch's review round 3: the ends had no bound), or a
+    teardown's one deadline for what it does before its claim (its read until each job is gone stops there: the answer
+    says what is still listed, `_after_swarms`). `act`: a teardown's, which ends no further swarm once the session was
+    re-bound — those are not reached, and its refusal names them (`_teardown_rebound`; review round 3)."""
     rows = swarm_sched.for_stop(app, agent) if rows is None else rows
     if not rows:
-        return None, [], []
+        return None, [], [], []
     if swarms not in ("cancel", "keep"):
-        return _swarm_question(app, rows, op, agent), [], []
+        return _swarm_question(app, rows, op, agent), [], [], []
     if swarms == "keep":
-        return None, rows, []
+        return None, rows, [], []
     ended: list[dict] = []
+    short: list[dict] = []
+    why = f"{op}_endpoint(swarms=\"cancel\")"
     for r in rows:   # a teardown reads until each job is gone (bounded): once deleted, its endpoint reads nothing
         if act is not None and act.moved(app):
-            break   # re-bound meanwhile: the teardown does nothing more (`_teardown_rebound`)
-        ended.append(r)
+            short.append(r)   # re-bound meanwhile: the teardown does nothing more (`_teardown_rebound`)
+            continue
         if op == "teardown":
+            ended.append(r)
             room = None if deadline is None else max(0.5, deadline - time.monotonic())
             try:
-                await asyncio.wait_for(swarm_sched.until_gone(app, r["id"], f"{op}_endpoint(swarms=\"cancel\")"), room)
+                await asyncio.wait_for(swarm_sched.until_gone(app, r["id"], why), room)
             except TimeoutError:
                 pass   # still listed: said so (`_after_swarms`)
-        else:
-            await swarm_sched.end_job(app, r["id"], f"{op}_endpoint(swarms=\"cancel\")")
-    return None, [], ended
+            continue
+        room = None if deadline is None else deadline - time.monotonic()
+        try:
+            if room is not None and room <= 0.5:
+                raise TimeoutError
+            await asyncio.wait_for(swarm_sched.end_job(app, r["id"], why), room)
+        except TimeoutError:
+            short.append(r)   # not ended in the stop's time: named so (`_after_swarms`)
+            continue
+        ended.append(r)
+    return None, [], ended, short
 
 
-def _after_swarms(app: AppCtx, st: EndpointStatus, kept: list[dict], cancelled: list[dict]) -> EndpointStatus:
+def _short_swarms(rows: list[dict], agent: Agent, why: str) -> str:
+    """The words for swarms a stop or teardown did not end (`why`), each with how it ends."""
+    ends = [f'cancel("{r["id"]}")' for r in rows if agent.id and swarm_sched._coordinator(r) == agent.id]
+    return (f"Not ended: swarm(s) {', '.join(r['id'] for r in rows)} — {why}; each can still bill: "
+            + (f"{' or '.join(ends)} (as its coordinator) or " if ends else "")
+            + 'stop_endpoint(swarms="cancel") ends it.')
+
+
+def _after_swarms(app: AppCtx, st: EndpointStatus, kept: list[dict], cancelled: list[dict],
+                  short: list[dict] | None = None, agent: Agent = IMPLICIT) -> EndpointStatus:
     led = batch.ledger_of(app)
+
+    def named(rows: list[dict]) -> list:   # these swarms, and any the answer already names (a refusal's not reached)
+        ids = {r["id"] for r in rows}
+        return [swarm_sched.info_of(r) for r in rows] + [s for s in st.swarms if s.swarm_id not in ids]
+
     if kept:
-        st.swarms = [swarm_sched.info_of(r) for r in kept]
+        st.swarms = named(kept)
         if st.status == "down":
             st.status, st.spend_stopped = "draining", None
         st.notice = (f"Kept running, as asked: swarm(s) {', '.join(r['id'] for r in kept)} — its job bills on to its "
                      "deadline; end it with cancel(\"swm-…\"). " + (st.notice or ""))
     if cancelled:
         rows = [led.swarm(r["id"]) or r for r in cancelled]
-        st.swarms = [swarm_sched.info_of(r) for r in rows]
+        st.swarms = named(rows)
         left = [r["id"] for r in rows if r["state"] != "closed"]
         if left and st.status == "down":
             st.status, st.spend_stopped = "draining", None
         st.notice = ((f"Swarm(s) {', '.join(r['id'] for r in rows)} ended (qdel of the job)"
                       + (f"; still listed: {', '.join(left)} — call again to confirm. " if left else ". "))
+                     + (st.notice or ""))
+    if short:   # not reached in the stop's time: named, never down (the branch's review round 3)
+        rows = [led.swarm(r["id"]) or r for r in short]
+        st.swarms = named(rows)
+        if st.status == "down":
+            st.status = "draining"
+        st.spend_stopped = False
+        st.notice = (_short_swarms(rows, agent, "the stop's time ran out before its end was done") + " "
                      + (st.notice or ""))
     return st
 
@@ -1832,29 +1881,30 @@ async def _stop_once(app: AppCtx, jobs: str | None = None, handoffs: str | None 
         # with theirs (`also`) even when no endpoint can be reached, ended or kept after (the branch's review round 1:
         # each endpoint's stop had ended the caller's swarm again, and one reached nowhere was never asked about)
         rows = _cold_swarms(app, agent)
-        cold = await earlier.stop_cold(
-            app, lambda s: _stop_endpoint_rest(s, jobs, handoffs, campaigns),
-            ask=lambda s: _stop_question(s, "stop", given, agent, swarms=[]), login_of=_login_runner,
-            also=_swarm_question(app, rows, "stop", agent) if rows and swarms is None else None)
+        cold = await earlier.stop_cold(   # each endpoint's stop within this one's budget (they run side by side)
+            app, lambda s: _stop_endpoint_rest(s, jobs, handoffs, campaigns, t0=t0),
+            ask=lambda s: _stop_question(s, "stop", given, agent, swarms=[], deadline=t0 + STOP_PRE_S),
+            login_of=_login_runner, also=_swarm_question(app, rows, "stop", agent) if rows and swarms is None else None)
         if cold is not None:
-            if cold.status != "needs_confirmation":
-                q, kept, cancelled = await _swarms_for_stop(app, swarms, "stop", agent, rows=rows)
+            if cold.status != "needs_confirmation":   # the swarms come last here: the rest of the budget is theirs
+                q, kept, cancelled, short = await _swarms_for_stop(app, swarms, "stop", agent, rows=rows,
+                                                                   deadline=t0 + STOP_BUDGET_S)
                 if q is not None:   # the record could not be read, so nothing was reached: asked before anything else
                     return q
-                cold = _after_swarms(app, cold, kept, cancelled) if (kept or cancelled) else cold
+                if kept or cancelled or short:
+                    cold = _after_swarms(app, cold, kept, cancelled, short, agent)
             # the session's own detached blocks, too — but never while the answer only ASKS: that stop pauses batches
             # (review round 2: a question had changed state)
             if (cold.status != "needs_confirmation" and not _has_login_shape(app) and warmth._prune_left(app)):
                 cold = earlier.combined([cold, await _stop_mep(app, None)])
             return cold   # its session_spend is the session's: the boundary fills it (`_fills_spend`), not a scratch's
-    if (ask := await _stop_question(app, "stop", given, agent,
-                                    deadline=t0 + min(STOP_PRE_S, STOP_BUDGET_S))) is not None:
+    if (ask := await _stop_question(app, "stop", given, agent, deadline=t0 + STOP_PRE_S)) is not None:
         return ask   # nothing was changed: the one call that carries every answer acts
-    q, kept, cancelled = await _swarms_for_stop(app, swarms, "stop", agent)
+    q, kept, cancelled, short = await _swarms_for_stop(app, swarms, "stop", agent, deadline=_stop_by(t0, "ends"))
     if q is not None:
         return q
     st = await _stop_endpoint_rest(app, jobs, handoffs, campaigns, t0=t0)
-    return _after_swarms(app, st, kept, cancelled) if (kept or cancelled) else st
+    return _after_swarms(app, st, kept, cancelled, short, agent) if (kept or cancelled or short) else st
 
 
 async def _stop_endpoint_rest(app: AppCtx, jobs: str | None = None, handoffs: str | None = None,
@@ -1878,7 +1928,9 @@ async def _stop_endpoint_rest(app: AppCtx, jobs: str | None = None, handoffs: st
     answer: nothing here asks. A kind with no answer here was not in that question — it turned up after it, or its
     read there failed — and is kept as "keep" keeps it, its answer saying so and how to end it (`late`): a question
     asked after the stop has acted said "Nothing was changed" of a stop that had aborted a campaign (the branch's
-    review round 1, D7 again). `t0`: when the stop started (one budget, its ask's read included)."""
+    review round 1, D7 again). `t0`: when the stop started (one budget, its ask's read included). The campaigns' aborts
+    and the reads of what a kept one spares take from the share before the Jobs-mode step (`_stop_by`): one not
+    aborted in it is paused and named as not ended (`poolmode.stop_cancel`; the branch's review round 3)."""
     # ONE budget for the whole stop, the handoff's own read included (review round 1, item 7)
     t0 = time.monotonic() if t0 is None else t0
     items = handoff.live(app)
@@ -1889,13 +1941,13 @@ async def _stop_endpoint_rest(app: AppCtx, jobs: str | None = None, handoffs: st
     camps_as = campaigns or "late"   # not in the question: kept, and said so
     aborted: list[CancelResult] = []
     if camps and camps_as == "cancel":
-        aborted = await poolmode.stop_cancel(app, camps)
+        aborted = await poolmode.stop_cancel(app, camps, deadline=_stop_by(t0, "ends"))
     elif camps:
         poolmode.stop_keep(app, camps)
     # the scope rides THIS call's context (a concurrent stop has its own): never shared state (review round 1, item 2)
     keep = handoff.scope_of(items) if ssh and items and handoffs != "cancel" else None
     if camps and camps_as != "cancel":
-        theirs = await poolmode.keep_scope(app, camps)
+        theirs = await poolmode.keep_scope(app, camps, deadline=_stop_by(t0, "ends"))
         if theirs[0] or theirs[1]:   # a campaign with no user endpoint yet has no block to spare (review round 1)
             keep = theirs if keep is None else (keep[0] + theirs[0], keep[1] + theirs[1])
     scope_set = scheduler_ops.RELEASE_KEEP.set(keep)
@@ -1986,26 +2038,35 @@ async def _stop_endpoint_jobs(app: AppCtx, jobs: str | None = None, *, t0: float
     envelope and deadline (`draining`, never `down`). The stop asked first (`_stop_question`); with no answer here they
     were not in its question — landed after it, or its read failed — and are kept, named (`jobs.after_stop`'s `late`):
     this read decides, and it never asks after the stop has acted (the branch's review round 1). Either way nothing is
-    admitted after a stop."""
+    admitted after a stop.
+
+    Its time is its own share of the stop's one budget (`_stop_by`): at most STOP_JOBS_S from its start, never into the
+    release's and the last read's shares, and — whatever the swarms and campaigns took before it — at least
+    STOP_JOBS_SHARE_S (the branch's review round 3: a slow campaign abort had left it 0.5 s floors, and the job's
+    scancel was never sent). The release then takes what is left up to the last read's share."""
     if jobs not in (None, "cancel", "keep"):
         return EndpointStatus(status="needs_confirmation", block_state="cold", endpoint_id=app.state.endpoint_id,
                               notice=f"jobs must be \"cancel\" or \"keep\", not {jobs!r}. Nothing was done.")
     t0 = time.monotonic() if t0 is None else t0   # the caller's start: one budget for the whole stop
-    pre = t0 + min(STOP_PRE_S, STOP_BUDGET_S)      # what comes before the release (its own budget after)
+    until = min(time.monotonic() + STOP_JOBS_S, _stop_by(t0, "jobs"))
 
-    def left(cap: float) -> float:   # ONE deadline for the whole stop (review r3): every phase takes from it
-        return max(0.5, min(cap, pre - time.monotonic()))
+    def left(cap: float) -> float:   # this step's share of the stop's one budget
+        return max(0.5, min(cap, until - time.monotonic()))
+
+    async def release() -> EndpointStatus:   # the release: what is left before the last read's share
+        return await _stop_endpoint_blocks(app, deadline=_stop_by(t0, "release"))
 
     # 1. read only: a stop that ASKS changes nothing — no adoption, no admission closed (review r3)
     try:
-        hands = await asyncio.wait_for(jobmode.hand_results(app, budget_s=20.0, adopt=False), left(25.0))
+        hands = await asyncio.wait_for(jobmode.hand_results(app, budget_s=min(20.0, left(20.0)), adopt=False),
+                                       left(25.0))
         live = await asyncio.wait_for(jobmode.billing_jobs(app, reconcile=False), left(40.0))
     except TimeoutError:
-        return jobmode.unconfirmed(await _stop_endpoint_blocks(app), "what of ours can still bill was not read")
+        return jobmode.unconfirmed(await release(), "what of ours can still bill was not read")
     except Exception as exc:  # noqa: BLE001 - the ledger unreadable: the blocks are released, and it is never down
         print(f"hpc-bridge: the stop could not read the Jobs-mode ledger ({type(exc).__name__}: {exc})",
               file=sys.stderr)
-        return jobmode.ledger_unreadable(await _stop_endpoint_blocks(app), exc)
+        return jobmode.ledger_unreadable(await release(), exc)
     choice = jobs or "late"   # not in the stop's question: kept, and said so
     if live and app.state.endpoint_id is None:
         return jobmode.stop_without_channel(app, live, choice)
@@ -2020,13 +2081,17 @@ async def _stop_endpoint_jobs(app: AppCtx, jobs: str | None = None, *, t0: float
         if hands:   # what appeared while approved commands ran is adopted — then read again what can bill
             notes = await asyncio.wait_for(jobmode.reconcile_pending(app, budget_s=min(20.0, left(20.0))), left(25.0))
             live = await asyncio.wait_for(jobmode.billing_jobs(app, reconcile=False), left(30.0))
-        if live and choice == "cancel":
-            cancel = await asyncio.wait_for(jobmode.cancel_for_stop(app, live), left(25.0))
-        elif live:   # kept: what the user kept, or what a cancel from here reaches (the rest is not this stop's)
-            jobmode.keep_for_stop(app, live if choice == "keep" else jobmode.cancellable(app, live))
     except TimeoutError:
-        return jobmode.unconfirmed(await _stop_endpoint_blocks(app), "the cancels of our jobs were not confirmed")
-    st = await _stop_endpoint_blocks(app)
+        return jobmode.unconfirmed(await release(), "what of ours can still bill was not read again after the "
+                                                    "approved commands' jobs were adopted")
+    if live and choice == "cancel":
+        try:
+            cancel = await asyncio.wait_for(jobmode.cancel_for_stop(app, live), left(25.0))
+        except TimeoutError:   # named, with how each ends: never down (the branch's review round 3)
+            return jobmode.cancel_cut_short(app, await release(), jobmode.cancellable(app, live) or live)
+    elif live:   # kept: what the user kept, or what a cancel from here reaches (the rest is not this stop's)
+        jobmode.keep_for_stop(app, live if choice == "keep" else jobmode.cancellable(app, live))
+    st = await release()
     try:   # the ledger is read again before the answer: an admission that raced the stop is never left out of it
         return await asyncio.wait_for(jobmode.after_stop(app, st, choice if live else None, cancel, notes),
                                       max(0.5, min(STOP_AFTER_S, t0 + STOP_BUDGET_S - time.monotonic())))
@@ -2037,12 +2102,13 @@ async def _stop_endpoint_jobs(app: AppCtx, jobs: str | None = None, *, t0: float
         return jobmode.ledger_unreadable(st, exc)
 
 
-async def _stop_endpoint_blocks(app: AppCtx) -> EndpointStatus:
+async def _stop_endpoint_blocks(app: AppCtx, *, deadline: float | None = None) -> EndpointStatus:
     """Release the compute block over the **login endpoint (AMQP)** and LEAVE the manager online for
     reuse. "Stop" means *stop spending*, not destroy the endpoint: the login-node manager is the
     whole point — it persists so the next session reuses it with **zero SSH** ([[Standing up the
     endpoint|SSH-once]], #12). Fully pulling the endpoint down (`gce stop`, the facility's
-    `teardown()`) is a separate, rarer operation, not done here."""
+    `teardown()`) is a separate, rarer operation, not done here. `deadline`: the stop's, for its release (`_stop_by`):
+    it takes at most config.STOP_CALL_BUDGET_S, and never past it."""
     eid = app.state.endpoint_id
     if eid is None and not _has_login_shape(app) and warmth._prune_left(app):
         return await _stop_mep(app, None)  # detached, but a block it left may still bill: name it again (#178)
@@ -2053,6 +2119,7 @@ async def _stop_endpoint_blocks(app: AppCtx) -> EndpointStatus:
     # The whole call is bounded (config.STOP_CALL_BUDGET_S): under the tool timeouts of the clients that drive it —
     # the waits for the lock, the releases, the lookups and the liveness check included.
     call_deadline = time.monotonic() + config.STOP_CALL_BUDGET_S
+    call_deadline = call_deadline if deadline is None else min(call_deadline, deadline)
     # Our own work on the block refuses the stop at once — before any wait on the record below (a slow home directory
     # must not let a command still in its sync-wait turn into a handle first, nor delay the answer that names it).
     if not await _acquire_within(app, call_deadline):
@@ -2585,7 +2652,8 @@ async def _teardown_once(app: AppCtx, jobs: str | None = None, handoffs: str | N
     if (late := _teardown_late(app, handoffs, campaigns)) is not None:
         return late   # it turned up during the ask's read: nothing has been done yet, so this is a question
     act.deadline = time.monotonic() + TEARDOWN_ACT_S
-    q, kept, cancelled = await _swarms_for_stop(app, swarms, "teardown", agent, deadline=act.deadline, act=act)
+    q, kept, cancelled, act.short = await _swarms_for_stop(app, swarms, "teardown", agent, deadline=act.deadline,
+                                                           act=act)
     if q is not None:
         return q   # a swarm that turned up since the ask: nothing has been done yet
     act.settled = {r["id"] for r in kept + cancelled}
@@ -2608,13 +2676,15 @@ class _Act:
     parallel connect_facility that re-binds the session meanwhile is never acted on in its place (the branch's review
     rounds 1 and 2: a re-bind during the cancel's awaits was claimed, then the new endpoint's campaign aborted) — ONE
     deadline for all it does before the claim (`left`), and what it did (`did`, said by any refusal after it).
-    `agent`: the caller (whose swarms it settles); `settled`: the swarms it kept or ended."""
+    `agent`: the caller (whose swarms it settles); `settled`: the swarms it kept or ended; `short`: those it was asked
+    to end and did not reach (a re-bind came first: its refusal names them, review round 3)."""
     eid: str
     facility: Any
     deadline: float
     agent: Agent = IMPLICIT
     settled: set[str] = dataclasses.field(default_factory=set)
     did: list[str] = dataclasses.field(default_factory=list)
+    short: list[dict] = dataclasses.field(default_factory=list)
 
     def left(self, cap: float) -> float:
         return max(0.5, min(cap, self.deadline - time.monotonic()))
@@ -2785,8 +2855,9 @@ def _teardown_rebound(app: AppCtx, act: _Act | None) -> EndpointStatus:
     """A teardown refused because what is bound now is not what it asked about: the session was re-bound while it
     acted (`act`, re-read after every await and in the claim's lock), or — a call that asked nothing (`act` None:
     nothing was bound, or a teardown was under way) — an endpoint is bound now that no question asked about. NOTHING
-    is torn down: the answer says what this call did (`act.did`; its swarms, `_after_swarms`) and how to go on (the
-    branch's review round 2)."""
+    is torn down: the answer says what this call did (`act.did`; its swarms, `_after_swarms`), what it was asked to end
+    and never reached (`act.short`: a swarm still open, review round 3), and how to go on (the branch's review round
+    2)."""
     now = app.state.endpoint_id
     if act is None:
         return EndpointStatus(status="up", endpoint_id=now, spend_stopped=False, **jobmode.session_block(app, now),
@@ -2795,10 +2866,12 @@ def _teardown_rebound(app: AppCtx, act: _Act | None) -> EndpointStatus:
             f"teardown was under way), and endpoint {now or 'nothing'} is bound now (a connect_facility meanwhile), "
             "which no question asked about. Call teardown_endpoint again: it asks first."))
     done = (" This call had already done this: " + "; ".join(act.did) + "." if act.did else "")
+    rows = [batch.ledger_of(app).swarm(r["id"]) or r for r in act.short]
+    short = (" " + _short_swarms(rows, act.agent, "the re-bind came before its end") if rows else "")
     return EndpointStatus(status="up", endpoint_id=act.eid, spend_stopped=False, **jobmode.session_block(app, act.eid),
-                          notice=(
+                          swarms=[swarm_sched.info_of(r) for r in rows], notice=(
         f"TEARDOWN NOT DONE — nothing was torn down: this teardown was asked of endpoint {act.eid}, and since then "
-        f"this session was bound to {now or 'nothing'} instead (a connect_facility meanwhile).{done} Call "
+        f"this session was bound to {now or 'nothing'} instead (a connect_facility meanwhile).{done}{short} Call "
         "teardown_endpoint again to tear down what is bound now, once the user has said so."))
 
 

@@ -132,8 +132,8 @@ async def test_red_2b_a_job_that_lands_after_the_ask_is_kept_and_named(world, mo
     real = poolmode.stop_cancel
     landed: list[str] = []
 
-    async def cancel_then_a_job_lands(app, camps):
-        out = await real(app, camps)
+    async def cancel_then_a_job_lands(app, camps, **kw):
+        out = await real(app, camps, **kw)
         landed.append(world.sched.add_job(state="RUNNING", name=f"hpcb-{JID}"))
         _a_job(app, env, landed[0])
         return out
