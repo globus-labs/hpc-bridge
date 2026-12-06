@@ -88,7 +88,10 @@ installed plugin only when that version changes); git tags mark releases.
 ### Changed
 - **The spend follow-ups' small cleanups** (internal; no behaviour change). A connect with details= no longer tests
   `details.ssh_host` before keeping its config for local discovery, nor falls back to the facility id for its endpoint
-  name: `FacilityDetails.ssh_host` is required and validated non-empty, so neither branch could be taken.
+  name: `FacilityDetails.ssh_host` is required and validated non-empty, so neither branch could be taken. One connect
+  writes its scheduler_options as directives once (`binding._directive_details`), on the details= rung and the cache
+  rung alike, and builds its entry from them (`binding._entry_from_written`); it had written them again inside
+  `_entry_from_details`.
 - **One envelope path for jobs and campaigns** (internal; slice 6's "Cut / merge" table). `submit_job` and
   `open_campaign` share the proposal (`jobs.propose`, `open_envelope`, `proposal_deadline`), the first reading
   (`first_reading`), the offer again (`offer_again`, `take_offer`, used by a campaign's resume too) and the worst

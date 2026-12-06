@@ -558,10 +558,10 @@ async def test_explicit_details_rebuild_overrides_cached_entry(monkeypatch):
     app = AppCtx(facility=FakeFacility(), profile=Profile())
     app.runner_factory = lambda eid, user_endpoint_config=None, **_kw: _FakeRunner(eid, _Res(0, MYBALANCE, ""))
     monkeypatch.setattr(binding, "_facility_from_entry", lambda entry, *, account: f)
-    real = server._entry_from_details
+    real = binding._entry_from_written   # what a connect builds its entry with (its directives written once)
     built = []
     monkeypatch.setattr(
-        binding, "_entry_from_details",
+        binding, "_entry_from_written",
         lambda facility, details: (built.append(details.scratch_root), real(facility, details))[1],
     )
 

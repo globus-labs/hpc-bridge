@@ -7,12 +7,15 @@
    `details.ssh_host or facility` fall back: `FacilityDetails.ssh_host` is required and validated non-empty
    (`validate_host`), and nothing between the model and those lines changes it. Both removed; a connect with details=
    keeps its pending cache as before (tests/test_failed_details.py pins that).
+3. One connect wrote its scheduler_options as directives twice (`binding._directive_details`, then again inside
+   `_entry_from_details`): now once, on the details= rung and on the cache rung alike.
 """
 from __future__ import annotations
 
 import pytest
 from pydantic import ValidationError
 
+from hpc_bridge import binding
 from hpc_bridge.models import NAME, FacilityDetails
 from hpc_bridge.profile import Profile
 from hpc_bridge.server import AppCtx, _ensure_endpoint_up
@@ -48,3 +51,45 @@ def test_details_without_a_usable_ssh_host_are_refused_by_the_model(host):
         FacilityDetails(**{**_DETAILS, "ssh_host": host})
     with pytest.raises(ValidationError):
         FacilityDetails(**{k: v for k, v in _DETAILS.items() if k != "ssh_host"})   # required: no default
+
+
+# ---- 3. a connect writes its scheduler_options as directives once ---------------------------------------------------------
+
+def _count_directive_passes(monkeypatch) -> list[str | None]:
+    calls: list[str | None] = []
+    real = binding._directive_details
+
+    def counted(details):
+        calls.append(details.scheduler_options)
+        return real(details)
+
+    monkeypatch.setattr(binding, "_directive_details", counted)
+    return calls
+
+
+async def test_a_connect_with_details_writes_its_directives_once(monkeypatch):
+    from hpc_bridge import server
+    from tests.test_catalog_flow import _byo_app, _details
+
+    calls = _count_directive_passes(monkeypatch)
+    app = _byo_app(monkeypatch, FakeFacility())
+    res = await server._connect_facility(app, "frontier", details=_details(scheduler="pbs", scheduler_options="-l x=y"))
+    assert res.phase == "needs_account", res
+    assert calls == ["-l x=y"], calls                                          # once, on the details as given
+    entry = app.session_facilities["frontier"]
+    assert entry.compute.scheduler_options == "#PBS -l x=y"                   # written as the submit script carries it
+    assert "#PBS -l x=y" in (res.notice or ""), res.notice                     # and the rewrite said back
+
+
+async def test_a_connect_served_from_the_cache_writes_its_directives_once(monkeypatch):
+    from hpc_bridge import server
+    from tests.test_catalog_flow import _byo_app, _details
+
+    binding._facility_store().put("midway3", _details(ssh_host="midway3", scheduler="pbs",
+                                                      scheduler_options="-l x=y").model_dump(mode="json"))
+    calls = _count_directive_passes(monkeypatch)
+    app = _byo_app(monkeypatch, FakeFacility())
+    res = await server._connect_facility(app, "midway3", ssh_host="midway3")
+    assert app.session_facilities["midway3"].compute.scheduler_options == "#PBS -l x=y", res
+    assert "#PBS -l x=y" in (res.notice or ""), res.notice                     # the cached bare option, said back
+    assert calls == ["-l x=y"], calls
