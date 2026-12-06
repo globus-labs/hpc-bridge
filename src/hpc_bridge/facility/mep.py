@@ -32,15 +32,17 @@ def _same_version(a: str, b: str) -> bool:
 
 def template_idle_s(template: object, wire: dict) -> int | None:
     """The block idle-release window a facility's published UEP template renders for the config `wire` it is sent
-    (the engine's `job_status_kwargs.max_idletime`, where parsl reads it), in seconds — None where it sets none,
-    cannot be read, or does not render for that config. Feeds the session meter's idle window and the agent-facing
-    "idle-releases after …" text, which must be the facility's number or say it is unknown (review 2026-09-05 #6a)."""
+    by hpc-bridge (so with the runtime its SDK sends: `template_render.client_runtime`) — the engine's
+    `job_status_kwargs.max_idletime`, where parsl reads it — in seconds; None where it sets none, cannot be read, or
+    does not render for that config. Feeds the session meter's idle window and the agent-facing "idle-releases after
+    …" text, which must be the facility's number or say it is unknown (review 2026-09-05 #6a)."""
     from .. import handoff, template_render
 
     if not isinstance(template, str):
         return None
     try:
-        val = handoff.read(template_render.render(template, dict(wire)), "max_idletime", None)
+        val = handoff.read(template_render.render(template, dict(wire), runtime=template_render.client_runtime()),
+                           "max_idletime", None)
     except template_render.TemplateUnread:
         return None
     return int(val) if isinstance(val, int | float) and not isinstance(val, bool) and val >= 1 else None
@@ -126,10 +128,11 @@ class MEPFacility:
         # the facility's template still decides how a block is sized (hpc_bridge.resources).
         self.partitions: tuple = ()
 
-    def block_size(self, uec: dict) -> Any:
+    def block_size(self, uec: dict, *, consumer: bool = False) -> Any:
         """What a block of the compute config `uec` holds here, read from what this facility RECEIVES (`dispatch_uec`,
-        its key_map undone): a slice only when `exclusive: false` reaches a template known to render it (`renders`),
-        on a partition the registry knows hands out slices (hpc_bridge.resources)."""
+        its key_map undone) as its template renders it (`_rendered_size`): a slice only where the template renders
+        `exclusive` false, on a partition the registry knows hands out slices (hpc_bridge.resources). `consumer`: a
+        handoff's consumer submits it, from a runtime hpc-bridge cannot see — rendered with no client runtime."""
         from .. import resources
 
         back = {dst: src for src, dst in self.key_map.items()}
@@ -137,8 +140,36 @@ class MEPFacility:
         # (resources.cores_for_memory) and says from what
         sent = {back.get(k, k): v for k, v in self._wire(dict(uec), cover=False).items()}
         shape = resources.shape_of(self.partitions, sent.get("partition"))
-        return resources.effective(sent, shape, channel="mep", takes=self.renders(resources.WHOLE),
-                                   scheduler=self.scheduler)
+        size, takes = self._rendered_size(uec, sent, consumer=consumer)
+        return resources.effective(size, shape, channel="mep", takes=takes, scheduler=self.scheduler)
+
+    def _rendered_size(self, uec: dict, sent: dict, *, consumer: bool = False) -> tuple[dict, bool]:
+        """`sent` with the block's `exclusive`, cores and memory as the template renders them for what this facility
+        receives (the same render as `idle_release_s`'s: one, kept; `consumer`, a handoff's: rendered with no client
+        runtime), and whether a slice reaches the block — only
+        where `exclusive` renders false. A value the template fixes is its own; one it renders as sent stays as sent
+        (the terms say what raised it). No template read, a render that fails, or a value only the endpoint knows:
+        no slice — the whole node is costed, never the slice."""
+        from .. import handoff, resources, template_render
+
+        if not isinstance(self.template_text, str):
+            return sent, False
+        wire = self.dispatch_uec(dict(uec))
+        runtime = None if consumer else template_render.client_runtime()
+        try:
+            cfg = template_render.render(self.template_text, wire, runtime=runtime)
+        except template_render.TemplateUnread:
+            return sent, False
+        out = dict(sent)
+        for key in (resources.WHOLE, resources.CORES, resources.MEM):
+            got = handoff.read(cfg, key, None)
+            if got is handoff._UNSET:
+                return sent, False
+            if key == resources.WHOLE:
+                out[key] = got if isinstance(got, bool) else None   # none rendered: parsl's whole node
+            elif got is not None and got != wire.get(self.key_map.get(key, key)):
+                out[key] = got
+        return out, out.get(resources.WHOLE) is False
 
     def renders(self, key: str) -> bool:
         """Whether the facility's published template (when it was read: `load_template`) looks up a block-size key,
@@ -157,10 +188,10 @@ class MEPFacility:
     @staticmethod
     def _render_ahead(text: str) -> None:
         """What the notices read from the template, rendered (and kept) before they ask: its user endpoint's idle exit
-        with no config (`handoff.uep_exit_of`)."""
-        from .. import handoff
+        with no config — exactly the request `notices._uep_exit_s` makes (`handoff.uep_exit_of`)."""
+        from .. import handoff, template_render
 
-        handoff.uep_exit_of(text, {})
+        handoff.uep_exit_of(text, {}, runtime=template_render.client_runtime())
 
     def idle_release_s(self, uec: dict) -> int | None:
         """The idle-release window of a block of the compute config `uec`: the registry's own value where it states

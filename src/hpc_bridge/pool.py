@@ -949,7 +949,7 @@ def fit_facility_pool(app: AppCtx, spec: PoolSpec, *, pool_token: int | None,
                                                "max_idletime out")
         rt["max_idletime"] = round(max(float(spec.max_idletime), float(min_charge_h or 0.0) * 3600))
     elif min_charge_h and renders("max_idletime"):   # never below the queue's minimum charge (§7)
-        held = handoff.unsent_value(text, "max_idletime")
+        held = handoff.unsent_value(text, "max_idletime", runtime=template_render.client_runtime())
         if not isinstance(held, int | float) or held < min_charge_h * 3600:
             rt["max_idletime"] = math.ceil(min_charge_h * 3600)
     if spec.gpus:   # a pinned pool: one worker per GPU, each its own device (parsl's available_accelerators; A9)
@@ -995,16 +995,21 @@ def fit_facility_pool(app: AppCtx, spec: PoolSpec, *, pool_token: int | None,
                           reason="needs_account")
     if missing_keys:
         raise PoolRefusal(f"the facility's schema requires {missing_keys}", reason="schema")
-    try:
-        cfg = template_render.render(text, wire)
+    try:   # submitted by hpc-bridge: rendered with the runtime its SDK sends
+        cfg = template_render.render(text, wire, runtime=template_render.client_runtime())
     except template_render.TemplateUnread as e:
+        if e.name is not None:
+            raise PoolRefusal(f"this facility's template cannot be read here — {e} — so what a pool there would "
+                              "render cannot be told; campaigns cannot run here; use run_batch on the session's block",
+                              reason="unbounded") from None
         raise PoolRefusal(f"this facility's template does not render for the pool's config ({e}), so its blocks, "
                           "walltime and idle release are not known — campaigns cannot run here; use run_batch on the "
                           "session's block", reason="unbounded") from None
-    if (directive := handoff.size_directive(cfg)) is not None:
-        raise PoolRefusal(f"this facility's template gives scheduler_options {directive}, which the scheduler takes "
-                          "over the provider's own walltime or node count, so the pool's blocks cannot be bounded — "
-                          "campaigns cannot run here; use run_batch on the session's block", reason="unbounded")
+    if (directive := handoff.template_directive(cfg, wire, scheduler_of(app))) is not None:
+        raise PoolRefusal(f"this facility's template adds scheduler_options {directive}, a directive outside the list "
+                          "a config may carry — the scheduler takes it over the provider's own walltime, node count, "
+                          "memory, GPUs or placement — so the pool's blocks cannot be bounded; campaigns cannot run "
+                          "here; use run_batch on the session's block", reason="unbounded")
 
     def fixed(key: str, got: Any, want: Any, fix: str) -> PoolRefusal:
         return PoolRefusal(f"this facility's template gives {key} as {template_render.said(repr(got))}, not the pool's "

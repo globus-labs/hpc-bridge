@@ -636,6 +636,21 @@ def _answering_block_since(app: AppCtx, rt: ShapeRuntime, job: str | None, now: 
         return min(ages)
     return old if old is not None and until is not None and now < until else now
 
+def _template_reads(app: AppCtx) -> None:
+    """What the session reads from a facility endpoint's template for its compute config as it stands: the block's
+    idle window and its size — one render (MEPFacility.idle_release_s and block_size make the same request)."""
+    _idle_release_s(app)
+    rt = app.shapes.get("compute")
+    _block_size(app, rt.user_endpoint_config if rt is not None else {})
+
+
+async def warm_template_reads(app: AppCtx) -> None:
+    """Render `_template_reads` off the event loop, so the reads on the loop that follow (the meter, the terms) find it
+    kept. Nothing for a facility whose template is hpc-bridge's own."""
+    if callable(getattr(app.facility, "idle_release_s", None)):
+        await asyncio.to_thread(_template_reads, app)
+
+
 async def _provision(
     app: AppCtx, shape: str, *, force_canary: bool = False, confirm_spend: bool = False
 ) -> ProvisionResult:
@@ -656,6 +671,7 @@ async def _provision(
             and app.dropped_binding[0] is app.facility):
         raise DroppedConfigError(app.dropped_binding[1])
     rt = _shape_runtime(app, shape)
+    await warm_template_reads(app)
     _check_reaped(app, shape, rt)
     if rt.reaped is not None and not rt.reap_told:
         # The call that finds the reap answers needs_confirmation even if it carried confirm_spend=True: that
@@ -2131,9 +2147,6 @@ async def _ensure_warm_runner(app: AppCtx, shape: str) -> ProvisionResult | None
     """Ensure a worker is live and the shape's runner is bound to it; returns the block state
     if NOT warm (caller returns a cold_start), else None. _provision -> _confirm_worker
     (re)creates the runner and proves a worker answered, so on 'warm' the runner is ready."""
-    window = getattr(app.facility, "idle_release_s", None)
-    if callable(window):   # a facility template's idle window for this config, rendered off the loop and kept
-        await asyncio.to_thread(window, dict(_shape_runtime(app, shape).user_endpoint_config))
     block = await _provision(app, shape, force_canary=False)
     return None if block == "warm" else block
 

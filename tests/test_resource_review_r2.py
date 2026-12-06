@@ -69,8 +69,10 @@ def _expanse():
 async def test_n1_anvils_seed_claims_no_slice_on_a_partition_it_does_not_describe(monkeypatch, part):
     app, _res = await _anvil(monkeypatch)
     r = await _ensure_endpoint_up(app, shape="compute", account="cis250223", partition=part)
-    assert r.block.whole_node is None and "1 node × 1 core" not in r.notice      # it read "1 node × 1 core"
-    assert "parsl's is the whole node" in r.block.size_why
+    # the template renders its own default, `exclusive: true` (jinja review round 2: read from the render, it had been
+    # "parsl's is the whole node")
+    assert r.block.whole_node is True and "1 node × 1 core" not in r.notice      # it read "1 node × 1 core"
+    assert "1 whole node" in r.notice
     # a slice asked there: sent (the template renders it), not claimed — the partition's own sharing decides
     c = await _ensure_endpoint_up(app, shape="compute", cores=8)
     assert (c.block.whole_node, c.block.cores_per_node) == (None, 8)
@@ -295,7 +297,7 @@ async def test_counted_as_a_whole_node_only_beside_a_count(monkeypatch):
     assert res.block.max_charge is not None and "counted as a whole node" in res.notice
     wide = await _ensure_endpoint_up(app, shape="compute", account="cis250223", partition="wide")
     assert wide.block.max_charge is None and "counted as a whole node" not in wide.notice
-    assert "it may hold — and bill — the whole node" in wide.notice
+    assert "1 whole node" in wide.notice   # the template renders `exclusive: true` (jinja review round 2)
 
 
 @pytest.mark.parametrize(("line", "cores"), [("#SBATCH --mincpus=16", None), ("#SBATCH --job-name=x-c2", None),

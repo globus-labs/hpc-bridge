@@ -1,0 +1,14 @@
+{
+ "$comment": "test fixture: NCSA Delta's facility endpoint (gce 4.19), its published user_config_schema, read-only, 2026-12-05",
+ "type": "object",
+ "$schema": "https://json-schema.org/draft/2020-12/schema",
+ "properties": {
+  "worker_init": {
+   "type": "string"
+  },
+  "endpoint_setup": {
+   "type": "string"
+  }
+ },
+ "additionalProperties": true
+}

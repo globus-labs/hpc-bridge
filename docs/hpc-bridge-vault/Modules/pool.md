@@ -43,12 +43,15 @@ Same tool, same pool keys; `gpus` there pins one worker per GPU.
   (`warmth._seed_uec`, fitted to its schema), the pool's keys, `init_blocks` 0, `min_blocks` 0, `nodes_per_block` 1 —
   maps it to the wire (`dispatch_uec`), drops every key the template does not render (and hpc-bridge's `compute` and
   `interface` markers), checks it against the schema (as the endpoint does before it renders), then renders the
-  template with it as the endpoint would (`template_render.render`, [[handoff]] step 2) and reads the figures where parsl reads
-  them (`handoff.read`): `max_blocks`, `min_blocks`, `init_blocks`, `nodes_per_block` and `walltime` must come out as
-  the pool needs (else `not_rendered`, naming the template's value and the fix; one built from what only the endpoint
-  knows, a template that does not render for the pool's config, or a template `scheduler_options` that sets the
-  walltime or node count (`handoff.size_directive`): `unbounded`, naming why; a template that does not parse,
-  includes another file, or uses what only its endpoint knows other than to print it: `mep`). The gate and the plan
+  template with it as the endpoint would (`template_render.render`, [[handoff]] step 2) — with hpc-bridge's own
+  client runtime as `user_runtime` (`template_render.client_runtime`), since hpc-bridge submits the pool — and reads
+  the figures where parsl reads them (`handoff.read`): `max_blocks`, `min_blocks`, `init_blocks`, `nodes_per_block`
+  and `walltime` must come out as the pool needs (else `not_rendered`, naming the template's value and the fix; one
+  built from what only the endpoint knows, a template that uses such a name other than to print it (named, with its
+  line), a template that does not render for the pool's config, or a template `scheduler_options` that adds a
+  directive outside the list a config may carry (`handoff.template_directive`, on the rendered value; lines the config
+  sent itself are counted by the terms and skipped): `unbounded`, naming why; a template that does not parse or
+  includes another file: `mep`). The gate and the plan
   run in a worker thread (`asyncio.to_thread`): the render is bounded ([[template_render]]) but never on the event
   loop. The idle release is the
   template's, the pool's where it renders `max_idletime`, or the engine's 120 s where it sets none (said in the terms).

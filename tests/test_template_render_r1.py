@@ -69,7 +69,8 @@ def test_1_a_template_that_decides_on_what_only_its_endpoint_knows_is_refused_na
     max_blocks 0, a stored value printed as a marker. Refused now, the name and its line said; never "its endpoint
     renders it the same way", which the endpoint would not."""
     r = _refusal(text)
-    assert r.reason == "template_unknown" and f"`{name}`" in r.notice and "line" in r.notice, r.notice
+    want = "client_runtime" if name == "user_runtime" else "template_unknown"   # its own reason since round 2
+    assert r.reason == want and f"`{name}`" in r.notice and "line" in r.notice, r.notice
     assert "same way" not in r.notice, r.notice
 
 

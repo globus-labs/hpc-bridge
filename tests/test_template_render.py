@@ -257,11 +257,13 @@ def test_a_branch_is_read_as_jinja_renders_it_for_this_config(text, wire, key, w
 ], ids=["needs_a_name_not_sent", "does_not_parse", "include", "decides_on_user_runtime", "counts_on_GC_env"])
 def test_a_template_that_does_not_render_for_its_config_is_refused_naming_why(text, cause):
     """The endpoint's manager would refuse it too (StrictUndefined, no loader for an include), or it decides on what only
-    the endpoint knows when it renders (`user_runtime`: the CLIENT's versions; `_GC`): refused, the cause named."""
+    the endpoint knows when it renders (`_GC`), or on the client's runtime (`user_runtime`: a consumer's is not
+    hpc-bridge's — its own reason, round 2): refused, the cause named."""
     plan = handoff.Plan(wire={**WIRE, "walltime": "00:10:00"}, hb={}, template=text, access="mep", scheduler="pbs")
     with pytest.raises(handoff.HandoffRefusal) as e:
         handoff._facts(plan)
-    assert e.value.reason == "template_unknown" and cause in e.value.notice, e.value.notice
+    want = "client_runtime" if cause == "user_runtime" else "template_unknown"
+    assert e.value.reason == want and cause in e.value.notice, e.value.notice
 
 
 def test_a_value_built_from_what_only_the_endpoint_knows_is_unread_and_elsewhere_ignored():
