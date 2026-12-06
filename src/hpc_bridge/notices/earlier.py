@@ -151,6 +151,30 @@ def _earlier_cold_lead(blocks: list[EarlierBlock], facility: str | None, eid: st
             + how)
 
 
+def _earlier_cold_leads(where: list[tuple[list[EarlierBlock], str | None, str]]) -> str:
+    """`_earlier_cold_lead` for a question of the stop's own (its swarms) asked before it goes to the recorded
+    endpoints (blocks, facility, endpoint): one endpoint's words as they are, several named in one lead."""
+    if len(where) == 1:
+        blocks, facility, eid = where[0]
+        return _earlier_cold_lead(blocks, facility, eid, reached=None if any(b.mep for b in blocks) else True)
+    named = "; ".join(f"{_earlier_what(blocks)} on " + (f"{facility!r} (endpoint {eid})" if facility else
+                                                         f"endpoint {eid}") for blocks, facility, eid in where)
+    return f"No endpoint was bound in this session; hpc-bridge's record names {named}, so this stop goes to each: "
+
+
+def _earlier_teardown_unbound(blocks: list[EarlierBlock]) -> str:
+    """A teardown with nothing bound reaches no endpoint: the blocks hpc-bridge's record names, which may still bill,
+    and the stop that reaches them (review round 1: it had answered `down`)."""
+    by: dict[str, list[EarlierBlock]] = {}
+    for b in blocks:
+        by.setdefault(b.endpoint_id, []).append(b)
+    named = "; ".join(f"{_earlier_what(bs)} on " + (f"{bs[0].facility!r} (endpoint {eid})" if bs[0].facility else
+                                                     f"endpoint {eid}") for eid, bs in by.items())
+    return (f"hpc-bridge's record names {named}: it may still bill, and a teardown with nothing bound reaches no "
+            "endpoint, so spend is NOT confirmed stopped. stop_endpoint() reaches each recorded endpoint over its "
+            "login endpoint (no SSH) and releases what of ours is there.")
+
+
 def _earlier_user_cancel(blocks: list[EarlierBlock], scheduler: str | None, host: str | None) -> str:
     cancel, check, _u = _scheduler_cmds(scheduler)
     jobs = [b.job for b in blocks if b.job]
