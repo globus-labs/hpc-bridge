@@ -64,8 +64,22 @@ installed plugin only when that version changes); git tags mark releases.
     (`cancel('env-…', 'drain')`), as an `envelope_unit` refusal does (review round 2).
   - A campaign offered again on a dead session's envelope reads the meter before it states what remains, and names
     the envelope's own unit and what still bills (it always said "billing units").
+- **A site banner no longer decides why a first contact failed** (code review 2026-12, slice 4 C4). The class of a
+  bootstrap failure (NO SSH ACCESS, REMOTE FILESYSTEM, …) is read from ssh's verdict lines, not the whole stderr: a
+  pre-auth banner that warned "repeated authentication failed attempts are reported" made a refused write under
+  `~/.globus_compute` read NO SSH ACCESS.
 
 ### Changed
+- **`notices.py` is split** (internal; code review 2026-12). The words are a package, one module per tool that speaks
+  them (`notices.connect`, `spend`, `block`, `earlier`, `stop`, `outcomes`, and `phrases` for what several share), and
+  re-export nothing. The computation moved out beside its data: a block's terms and size to a new `terms.py`
+  (`block_terms`, `block_size`, `size_key`, `size_refusal`, `queue_word`, …, now public), the failure classifiers to
+  `runner.py` and `facility/base.py`, the left-block states to `warmth.py`. `server` no longer re-exports the
+  notices: tests import each from its module. Builders written twice are one: a handoff's and a new block's
+  "earlier block" note, run_shell's and ensure_endpoint_up's spend question (each with its own "nothing ran" /
+  "nothing was started"), the hand-submission note and the per-scheduler command table, the wall-clock and
+  monotonic clock times, and warmth's and the notices' comparable block terms (`terms.block_key`); the unused
+  `resources.size_key` is gone. The words are unchanged.
 - **One envelope path for jobs and campaigns** (internal; slice 6's "Cut / merge" table). `submit_job` and
   `open_campaign` share the proposal (`jobs.propose`, `open_envelope`, `proposal_deadline`), the first reading
   (`first_reading`), the offer again (`offer_again`, `take_offer`, used by a campaign's resume too) and the worst
