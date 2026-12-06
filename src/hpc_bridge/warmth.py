@@ -69,7 +69,6 @@ from .cost import (
     _block_nodes,
     _settle_billing,
     _total_session_spend,
-    _with_spend,
     node_hours,
 )
 from .facility.remote import BLOCK_MAX as _BLOCK_MAX  # the block-request numbers `_fresh_block` draws
@@ -278,7 +277,7 @@ async def _confirm_worker(app: AppCtx, shape: str, *, force: bool) -> BlockState
     if result.ok and result.worker_user:  # the account the work runs as (a facility's identity mapping): for squeue -u
         app.worker_user = result.worker_user
     if result.ok:  # its job is up: the first proof dates it (for its walltime), on whatever terms it is met again
-        _saw_job(app, result.worker_job, min(now, result.answered_at) if result.answered_at else now)
+        _saw_job(app, result.worker_job, _first_proof_at(result, now))
         _check_resolved(app, rt)  # a worker ran our check: no pilot is dying before it any more, none waits to land
         # a ghost no more (a reattach's verdict: a slow cold start, or a manager the bring-up started again under the
         # same id) — a later connect may reuse it over the web again (review round 2, 2026-10-31)
@@ -537,11 +536,11 @@ def _wrong_block_outcome(app: AppCtx, shape: str, runtime: ShapeRuntime | None, 
     old = guard.job
     new = f"job {refused.job}" if refused.job is not None else "a job whose id hpc-bridge cannot read"
     if rt is None or (runtime is not None and runtime is not rt):  # released under it: nothing here to mark or ask
-        return _with_spend(app, ShellOutcome(
+        return ShellOutcome(
             phase="failed", block_state="cold", exit_code=None,
             notice=(f"Your {what} did NOT run: it reached {new}, not the block it was sent to (job {old}), and that "
                     "block was released meanwhile (a stop, teardown or re-connect). The next command starts on a new "
-                    "block, and a billed one asks for spend again.")))
+                    "block, and a billed one asks for spend again."))
     if rt.spend_confirmed and rt.block.job == old and _single_block(rt):
         _mark_reaped(app, rt, f"the previous block (job {old}) is gone — idle-released, cancelled, preempted or failed "
                      f"— and a command sent for it reached a new block ({new}), started for work sent after the old "
@@ -569,15 +568,15 @@ def _wrong_block_outcome(app: AppCtx, shape: str, runtime: ShapeRuntime | None, 
         else:
             said = (f"{head}. Confirm spend with the user before anything runs on it; {_kicked_release_note(app)}. "
                     f"The earlier confirmation covered job {old} only. " + _terms_line(app, terms))
-        return _with_spend(app, ShellOutcome(
+        return ShellOutcome(
             phase="needs_confirmation", block_state="provisioning" if rt.reap.kicked else "cold", block=terms,
-            notice=said + _spend_floor_guidance(app, terms)))
+            notice=said + _spend_floor_guidance(app, terms))
     # a late result: spend was confirmed again after this command was sent — for whichever block is up now
     now_on = f" (now for job {rt.block.job})" if rt.block.job is not None else ""
-    return _with_spend(app, ShellOutcome(
+    return ShellOutcome(
         phase="failed", block_state="warm" if rt.block.since is not None else "provisioning", exit_code=None,
         notice=(f"Your {what} did NOT run: it reached {new}, not the block it was sent to (job {old}). Spend has been "
-                f"confirmed again since it was sent{now_on}: send it again if it is still wanted.")))
+                f"confirmed again since it was sent{now_on}: send it again if it is still wanted."))
 
 def _check_reaped(app: AppCtx, shape: str, rt: ShapeRuntime) -> None:
     """Before anything voids the evidence (a provision, a partition or account switch): if the clock says the block
@@ -600,6 +599,12 @@ def _forget_presumed(rt: ShapeRuntime) -> None:
 # How many jobs `AppCtx.job_seen_since` remembers: far more than one session meets. The oldest go first, never the job
 # of a shape's confirmed or presumed block.
 _JOBS_SEEN_MAX = 256
+
+def _first_proof_at(answer: CanaryResult, now: float) -> float:
+    """The earliest a check's answer proves its job was up, never later than `now`: when the worker answered (an
+    answer read from the runner's cache can predate the call reading it), or an earlier answer of the same job that the
+    runner set aside unread as stale (`up_since`)."""
+    return min([now, *(t for t in (answer.answered_at, answer.up_since) if t)])
 
 def _saw_job(app: AppCtx, job: str | None, at: float) -> None:
     """Scheduler job `job` was proven up at `at` (a check or a command reported it): remember the first such time on
@@ -809,13 +814,21 @@ async def _provision(
             # (A different job would have been a reap; a block first confirmed now has no stop point to resume.)
             rt.warm_since = rt.block.clock_stopped_at
         rt.block.clock_stopped_at = None
+    clock_was_off = rt.warm_since is None
     _settle_billing(rt, app, billed_as)
     if block == "warm" and rt.block.since is None:  # a block first confirmed warm: its age (for its walltime) and job
         answer = rt.last_canary if rt.last_canary is not None and rt.last_canary.ok else None
         job = answer.worker_job if answer is not None else None
         now = time.monotonic()  # dated by its answer: a cached one may be older than this call
         answered = min(now, answer.answered_at) if answer is not None and answer.answered_at else now
-        since = _answering_block_since(app, rt, job, answered)
+        since = _answering_block_since(app, rt, job, answered)   # a requeue is judged by THIS answer's own time
+        if clock_was_off and rt.warm_since is not None:
+            # the bill starts at the block's earliest proof, not at this call that read it (the modelling review of
+            # 2026-12, M2 C3): this answer's own time (a cached one is up to the runner's freshness window old), or an
+            # earlier answer of the same job set aside as stale — never one from before the block started (a requeue
+            # since: review round 1, the old run's stamp had dated the requeued run past its walltime at once)
+            up = answer.up_since if answer is not None else None
+            rt.warm_since = min(rt.warm_since, up if up is not None and up >= since else answered)
         if (rt.presumed.since is not None and since == rt.presumed.since
                 and rt.presumed.billed_until is not None):
             rt.warm_since = rt.presumed.billed_until  # the presumed block lived on: its spend clock continues
@@ -2222,10 +2235,10 @@ def _resolve_task(app: AppCtx, task_id: str) -> ShellOutcome | None:
     fut = handle.future
     if fut.cancelled():
         app.tasks.pop(task_id, None)
-        return _with_spend(app, ShellOutcome(
+        return ShellOutcome(
             phase="failed", block_state="warm", exit_code=None,
             notice=f"task {task_id!r} was cancelled when its block was torn down.",
-        ))
+        )
     if not fut.done():
         return None  # still running
     app.tasks.pop(task_id, None)  # atomic claim under the lock
@@ -2251,7 +2264,7 @@ def _resolve_task(app: AppCtx, task_id: str) -> ShellOutcome | None:
         _note_dispatch(current, out, at=handle.done_at)
     else:
         out.block_state = "cold"  # its block was released, or switched away from, while it ran
-    return _with_spend(app, _with_submission_notice(out, handle.submission, handle.shape))
+    return _with_submission_notice(out, handle.submission, handle.shape)
 
 def _finished_outcome(handle: TaskHandle) -> ShellOutcome:
     """A finished handle's result, shaped exactly as execute() would shape it."""

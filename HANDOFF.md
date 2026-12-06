@@ -577,6 +577,11 @@ alias and orphan the manager.
   even while it runs). Today it is counted to the envelope's deadline and, under `at_deadline: drain`, nothing ends
   it (said at adoption, never called a bound). Build only if a real facility shows the case (user's decision,
   2026-12-05).
+- A laptop sleep pauses the REPL spend clock (monotonic): a KNOWN LIMITATION, not a planned fix (the user's decision,
+  2026-12-06). hpc-bridge assumes a host that does not sleep (a server or workstation) for production work. A
+  wall-clock leg (the modelling review's M2 C2) was tried and taken out of `fix/session-spend` on 2026-12-06: it
+  missed the sleep on a re-bind and, with no walltime, overbilled. Should it ever be wanted, the plainer design is one
+  sleep-inclusive monotonic clock for the spend clock and the idle and walltime presumptions alike.
 
 **Product questions waiting on a decision:**
 - A side-effect-free status tool: `ensure_endpoint_up` always forces the canary, which can re-kick a billed block — a

@@ -133,7 +133,7 @@ def _product_stop(job=None, kind=None):
     block = kind == "block"
     left = LeftBlock(endpoint_id="eid-mep", job=job, until=now + 600 if block else None, left_at=now, how="stop",
                      kind=kind, bound="idle" if block else None, partition="compute", account="hpcb")
-    st = server._left_blocks_status(app, "eid-mep", left, "", op="stop", spent=0.0)
+    st = server._left_blocks_status(app, "eid-mep", left, "", op="stop")
     return ToolCall.of("mcp__endpoint__stop_endpoint", {}, st.model_dump())
 
 

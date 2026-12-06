@@ -3,7 +3,7 @@ from hpc_bridge.models import EndpointStatus, ShellOutcome
 
 def test_endpoint_status_defaults_and_roundtrip():
     s = EndpointStatus(status="up", block_state="warm", endpoint_id="eid")
-    assert s.session_spend == 0.0
+    assert s.session_spend is None   # not filled at the tool boundary: not known, never free
     assert EndpointStatus.model_validate(s.model_dump()) == s
 
 

@@ -804,7 +804,7 @@ async def run_batch(app: AppCtx, *, ensure_up: EnsureUp, command: str | None = N
         # of it): its own refusal, never a spend question about another block — nor one the yes could not answer
         return refused("the block derived from the rows cannot be asked for here", notice=st.notice)
     if st.status in ("needs_confirmation", "needs_account"):
-        out = BatchStatus(phase=st.status, tasks=len(rows), block=st.block, session_spend=st.session_spend,
+        out = BatchStatus(phase=st.status, tasks=len(rows), block=st.block,
                           reason="the compute block's spend is not confirmed" if st.status == "needs_confirmation"
                           else "the facility needs an allocation account for the block",
                           notice=f"{st.notice or ''} Nothing was recorded: once the user confirms, call run_batch "
@@ -900,7 +900,7 @@ async def run_batch(app: AppCtx, *, ensure_up: EnsureUp, command: str | None = N
     if (retired := led.retired(app.state.endpoint_id, uec_hash(rt))) is not None:
         if not confirm_spend:
             return BatchStatus(phase="needs_confirmation", tasks=len(rows), block=st.block,
-                               session_spend=st.session_spend, reason="the block's config was retired",
+                               reason="the block's config was retired",
                                notice=f"The block's config was retired ({retired}): a new batch runs on it only with "
                                       "the user's yes — the same call with confirm_spend=True. Nothing was recorded.")
         led.unretire(app.state.endpoint_id, uec_hash(rt))

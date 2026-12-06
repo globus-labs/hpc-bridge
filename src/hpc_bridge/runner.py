@@ -5,7 +5,7 @@ import math
 import re
 import shlex
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, NamedTuple
 
 from . import shapes
@@ -68,6 +68,11 @@ class CanaryResult:
     # When the worker's answer actually arrived (time.monotonic) — it can predate this call when the answer came in
     # while nobody was waiting; warmth is dated from it, not from when it was read.
     answered_at: float | None = None
+    # When this same block (the same scheduler job) first answered a check, when that is earlier than `answered_at`
+    # (time.monotonic): an answer set aside as too old to prove a worker is live now still proves the block was up
+    # then — unless the job was requeued since, which warmth judges by `answered_at` (the modelling review of 2026-12,
+    # M2 C3). Only the check sent in the same call as the set-aside carries it. None: no earlier answer of this job.
+    up_since: float | None = None
     # Globus Auth refused to refresh the stored login (login.login_expired): nothing can be sent until the user logs
     # in again — not a queue wait, not the config.
     login_expired: bool = False
@@ -643,12 +648,17 @@ class GlobusRunner:
 
         now = time.monotonic()
         fut = self._canary_fut
+        early: CanaryResult | None = None   # a stale success, set aside for the check this call sends next
         if fut is not None:
             if fut.done():
                 fresh = self._canary_done_at is not None and now - self._canary_done_at <= _CANARY_FRESH_S
                 # a FAILURE is handed back once whatever its age (its text is the diagnosis — a no-account verdict
-                # is terminal); a stale SUCCESS proves nothing about now and is replaced
+                # is terminal); a stale SUCCESS proves nothing about now and is replaced — but if the check this call
+                # sends is answered by the same job, it says the block was up since then (`up_since`). Only that
+                # check: one still queued when this call stops waiting, answered later, is dated by its own answer.
                 if fut.cancelled() or (not fresh and fut.exception() is None):
+                    if not fut.cancelled() and self._canary_done_at is not None:
+                        early = _canary_result(fut.result(), self._canary_done_at)
                     fut = self._canary_fut = None
             elif self._canary_submitted_at is not None and now - self._canary_submitted_at > _CANARY_MAX_WAIT_S:
                 fut = self._canary_fut = None  # waited long enough: the endpoint may have lost it; ask once more
@@ -696,7 +706,10 @@ class GlobusRunner:
         answered_at = self._canary_done_at or time.monotonic()
         if self._canary_fut is fut:
             self._canary_fut = None
-        return _canary_result(res, answered_at)
+        result = _canary_result(res, answered_at)
+        if early is not None and early.worker_job and early.worker_job == result.worker_job:
+            return replace(result, up_since=early.answered_at)   # the same block answered then too
+        return result
 
     def canary_answer(self) -> CanaryResult | None:
         """The answer of a canary that resolved after its caller stopped waiting (a timeout) and that nobody has read
