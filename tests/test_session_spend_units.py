@@ -104,6 +104,26 @@ async def test_a_re_bind_to_another_facility_says_the_factor_prices_one():
     assert rebound.unit == "billing units"                       # nothing has billed here yet
 
 
+async def test_a_startup_pin_and_a_connect_to_the_same_machine_are_one_facility(monkeypatch):
+    """Review round 2 (N3): a startup pin (HPC_BRIDGE_MACHINE) leaves `app.machine` unset — only connect_facility sets
+    it — so the pinned block billed under the facility's own name, and a connect to the same machine then keyed it
+    `anvil`: two facilities for one. The factor was dropped and the note said another facility had billed. The key
+    falls back to the pin, as the block's terms do (terms.block_terms)."""
+    from tests.fakes import fake_entry
+    from tests.test_spend_gate_holes import _warm as _ssh_warm
+
+    monkeypatch.setenv("HPC_BRIDGE_MACHINE", "anvil")
+    app = await _ssh_warm()                                      # billed on the pinned facility
+    app.charge_factor = 2.0
+    assert app.machine is None
+    async with app.lock:
+        rebound = await connect._rebind(app, "anvil", fake_entry(id="anvil", facility_key="access"), FakeFacility())
+    note = rebound.prior_note(same=True)
+    assert not rebound.factor_ends and "another" not in note, note
+    assert rebound.unit == "billing units" and cost.spend_unit(app) == "billing units"
+    assert app.billed_on == {"anvil"}
+
+
 def test_a_charge_factor_of_0_is_the_users_word_that_it_is_free(monkeypatch):
     app = AppCtx(facility=FakeFacility(), profile=Profile(), charge_factor=0.0)
     _billed(monkeypatch, app)

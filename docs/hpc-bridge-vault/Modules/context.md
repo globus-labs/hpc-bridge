@@ -45,8 +45,10 @@ preview), and what reaches the ledger and the state files are values read from i
 **The session's spend (2026-12-06, decision #8 and its review round 1).** `AppCtx.released_spend` holds the node-hours
 of every block a binding let go, on any binding, and nothing clears it. `AppCtx.billed_block_seen` keeps a block seen
 up from ever reading 0. `AppCtx.billed_on` is the set of facilities whose blocks' clocks have started, by
-`facility_key(app)`: the machine connect bound, else the facility's name, else its endpoint id. That is the key the
-envelopes use ([[jobs]] imports it from here). [[cost]] `_factor` prices the figure only while one facility is in it.
+`facility_key(app)`: the machine connect bound, else the one the startup pin names (`config.machine()`, as a block's
+terms name it), else the facility's name, else its endpoint id. That is the key the envelopes use ([[jobs]] imports it
+from here). Review round 2 (N3): without the pin, only connect set the machine, so a pinned block and a connect to the
+same machine were two facilities, and the factor was dropped. [[cost]] `_factor` prices the figure only while one facility is in it.
 
 **Configs read from the cache (2026-10-29).** `AppCtx.from_cache` marks the facility ids whose `session_facilities`
 config the cache rung read from `facilities.json` (id → the `ssh_host` the call named, None when found under the id). It

@@ -16,6 +16,7 @@ from concurrent.futures import Future
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
+from . import config
 from .catalog.entry import CatalogEntry
 from .facility.base import Facility
 from .lifecycle import EndpointState
@@ -802,8 +803,10 @@ def scheduler_of(app: AppCtx) -> str:
 
 def facility_key(app: AppCtx) -> str:
     """The bound facility, as the envelopes (jobs) and the session's spend (cost) key it: the machine connect_facility
-    bound, else the facility's own name, else its endpoint id."""
-    return str(app.machine or getattr(app.facility, "name", None) or app.state.endpoint_id or "local")
+    bound, else the one the startup pin names (HPC_BRIDGE_MACHINE, as a block's terms name it: a pin and a connect to
+    the same machine are one facility), else the facility's own name, else its endpoint id."""
+    return str(app.machine or config.machine() or getattr(app.facility, "name", None) or app.state.endpoint_id
+               or "local")
 
 def _no_facility_bound(app: AppCtx) -> bool:
     """Nothing is bound: the facility is the server's IMPLICIT local default (no machine pinned or connected, local

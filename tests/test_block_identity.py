@@ -112,8 +112,9 @@ async def test_a_new_block_queued_behind_the_earlier_blocks_task_is_billed_from_
 
 
 async def test_the_clock_behind_earlier_work_is_dated_back_to_the_confirmation_once():
-    # a clock banked and started again while the earlier work is still out (a runner rebuild banks it) runs on from
-    # then: dated back to the confirmation a second time, the span between was billed twice
+    # a clock banked and started again while the earlier work is still out runs on from then: dated back to the
+    # confirmation a second time, the span between was billed twice. (A runner rebuild banked it; since review round 2
+    # nothing that looks at no block does — the tests below — so this one banks it by hand.)
     app, _rt, runner, _out = await _left_task_world("release")
     try:
         runner._canary = _TIMEOUT
@@ -127,6 +128,83 @@ async def test_the_clock_behind_earlier_work_is_dated_back_to_the_confirmation_o
         assert new.spend_accrued == banked
     finally:
         runner.settle()
+
+
+async def _behind_world():
+    """The D9 world: a release left the earlier block's task out, and the new block's check queues behind it. Returns
+    (app, the new runtime, the shared runner); its clock runs from the confirmation."""
+    app, _rt, runner, _out = await _left_task_world("release")
+    runner._canary = _TIMEOUT
+    assert (await _ensure_endpoint_up(app, shape="compute", confirm_spend=True)).status == "provisioning"
+    new = app.shapes["compute"]
+    assert new.warm_since == new.confirmed_at and new.spend_accrued == 0
+    return app, new, runner
+
+
+async def test_a_call_that_sends_no_check_never_stops_the_clock_behind_earlier_work():
+    # review round 2 (N1): one status read found the manager offline, sent no check, and banked the clock; the next call
+    # started it again at that call — never back to where it stopped (the date-back is once) — so the stretch between,
+    # the earlier task still out, was in no figure. A call that sends no check never starts the clock, nor stops it.
+    app, new, runner = await _behind_world()
+    try:
+        app.facility.workers, before = 0, runner.canaries          # the manager reads offline, once
+        await _ensure_endpoint_up(app, shape="compute")
+        assert runner.canaries == before
+        assert new.warm_since == new.confirmed_at and new.spend_accrued == 0
+        app.facility.workers = 1
+        assert (await _ensure_endpoint_up(app, shape="compute")).status == "provisioning"
+        assert new.warm_since == new.confirmed_at and new.spend_accrued == 0
+    finally:
+        runner.settle()
+
+
+async def test_a_call_that_sends_no_check_after_the_earlier_work_ended_keeps_its_idle_bound():
+    # …and the first call to find that work ended, sending no check, banked it then: the next call found it banked and
+    # never started it again, so the block the work ran on was billed to no idle bound
+    app, new, runner = await _behind_world()
+    try:
+        runner.settle()                                             # the earlier block's task ends
+        app.facility.workers = 0
+        await _ensure_endpoint_up(app, shape="compute")
+        assert new.warm_since == new.confirmed_at
+        until = new.block.behind_until
+        assert until is not None and until >= time.monotonic() + (warmth._idle_window(app) or 0)
+    finally:
+        runner.settle()
+
+
+async def test_a_call_that_raises_never_stops_the_clock_behind_earlier_work(monkeypatch):
+    # …nor a call whose status read raised: it banked the clock as "nothing could be checked"
+    app, new, runner = await _behind_world()
+    try:
+        async def unreachable(*_a, **_k):
+            raise ConnectionError("the web service did not answer")
+
+        monkeypatch.setattr(warmth, "ensure_warm", unreachable)
+        await _ensure_endpoint_up(app, shape="compute")
+        monkeypatch.undo()
+        assert new.warm_since == new.confirmed_at and new.spend_accrued == 0
+    finally:
+        runner.settle()
+
+
+async def test_a_runner_rebuild_never_stops_the_clock_behind_earlier_work():
+    # …nor a runner rebuild inside a call (a failed dispatch, a new login): it banked the clock, and the same call started
+    # it again at its end. (Here the earlier work is a call still in its sync-wait: a poll handle defers the rebuild.)
+    app, rt, runner = _app(timeout=5.0)
+    call = asyncio.ensure_future(_run_shell(app, "python train.py", agent_call=True))
+    try:
+        await _released_mid_wait(app, rt)
+        runner._canary = _TIMEOUT
+        assert (await _ensure_endpoint_up(app, shape="compute", confirm_spend=True)).status == "provisioning"
+        new = app.shapes["compute"]
+        assert new.warm_since == new.confirmed_at
+        new.runner_stale = True
+        assert (await _ensure_endpoint_up(app, shape="compute")).status == "provisioning"
+        assert new.warm_since == new.confirmed_at and new.spend_accrued == 0
+    finally:
+        runner.settle()
+        await call
 
 
 @pytest.mark.parametrize("ended_by", ["reap", "rejection"])
@@ -347,6 +425,61 @@ async def test_a_batch_row_still_out_on_a_gone_block_never_vouches_for_the_next(
     assert runner.canaries > before, "a check is sent for the new block"
     assert st.status == "provisioning" and rt.block.job is None and warmth._guard_job(rt) is None
     assert rt.warm_since == rt.confirmed_at                      # D9: the row is earlier work
+
+
+async def test_a_batch_row_collected_no_longer_vouches_for_its_block():
+    # review round 2 (N4): a collected row comes off its block's count too (`batch._drop`) — left up, the block would
+    # read `up` on it for good, with no check sent
+    from hpc_bridge import batch
+    from tests.test_batch_phase1 import _batch_app, _ok_report, _start
+
+    app, rt, runner = await _batch_app()
+    assert (await _ensure_endpoint_up(app, shape="compute", confirm_spend=True)).status == "up"
+    out = await _start(app, n=2)
+    for i, f in enumerate(runner.futures[:2]):
+        f.finish(_ok_report(i))
+    await batch.tick(app, out.batch_id)
+    assert rt.batch_inflight == 0 and rt.block.rows == 0
+    rt.block.warm_confirmed_at = None                            # past its freshness: the next call checks
+    runner._canary, before = _TIMEOUT, runner.canaries
+    await _ensure_endpoint_up(app, shape="compute")
+    assert runner.canaries > before, "no row is out: a check is sent"
+
+
+@pytest.mark.parametrize("lost_at", ["heartbeat", "admission", "resume"])
+async def test_a_batch_whose_lease_another_server_took_leaves_no_counts_behind(monkeypatch, lost_at):
+    # review round 2 (N2): the run was let go with its rows' counts still up, and nothing here ticks it again — after a
+    # reap they read as earlier work for good, and D9's clock never ended. Its rows still out are the ledger's, which the
+    # lease holder collects.
+    from hpc_bridge import batch, ledger
+    from tests.test_batch_phase1 import _batch_app, _start
+
+    app, rt, runner = await _batch_app()
+    assert (await _ensure_endpoint_up(app, shape="compute", confirm_spend=True)).status == "up"
+    out = await _start(app, n=6)
+    assert rt.batch_inflight > 0 and rt.block.rows == rt.batch_inflight
+    led = batch.ledger_of(app)
+    if lost_at == "heartbeat":
+        monkeypatch.setattr(type(led), "heartbeat", lambda self, *a, **k: False)
+        await batch.tick(app, out.batch_id)
+    elif lost_at == "admission":
+        def taken(self, *_a, **_k):
+            raise ledger.NotLeaseHolder(out.batch_id)
+
+        monkeypatch.setattr(type(led), "reserve", taken)
+        await batch.tick(app, out.batch_id)
+    else:
+        monkeypatch.setattr(type(led), "take_lease", lambda self, bid, owner, **_k: ledger.Lease(False, owner, 0.0))
+        await server._run_batch(app, batch_id=out.batch_id)
+    monkeypatch.undo()
+    assert out.batch_id not in app.batches
+    assert rt.batch_inflight == 0 and rt.block.rows == 0
+    async with app.lock:
+        warmth._mark_reaped(app, rt, "the block was found gone (a test's reap)", None)
+    runner._canary = _TIMEOUT
+    await _ensure_endpoint_up(app, shape="compute")              # the reap is told
+    assert (await _ensure_endpoint_up(app, shape="compute", confirm_spend=True)).status == "provisioning"
+    assert not warmth._earlier_block_work(app, "compute", rt) and rt.warm_since is None
 
 
 async def test_a_first_confirmation_takes_its_job_from_its_own_blocks_answer_only():

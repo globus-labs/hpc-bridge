@@ -196,13 +196,18 @@ def _billed_behind(app: AppCtx, shape: str, rt: ShapeRuntime, *, checked: bool, 
     it does — and read provisioning while the block bills. The clock runs from the confirmation (`_provision`) while
     that work is out, and after it ends to the latest the block it ran on could idle to: its idle window plus
     _RELEASE_BOUND_S from the first call that finds the work ended (a call that returned in its sync-wait leaves no
-    stamp of its end), or to that call when no idle window is known. Not for a call that sent no check (`checked`: the
-    manager offline), a block that answered (`answered`, or `since`: the bill starts at its proof), a terminal verdict
-    (a `down` leaves no clock), nor a block whose request went to a user endpoint of its own (`Block.own_endpoint`: no
-    earlier work waits there)."""
+    stamp of its end), or to that call when no idle window is known. Not for a block that answered (`answered`, or
+    `since`: the bill starts at its proof), a terminal verdict (a `down` leaves no clock), nor a block whose request
+    went to a user endpoint of its own (`Block.own_endpoint`: no earlier work waits there). A call that sent no check
+    (`checked`: the manager offline) never starts the clock — nothing of it can queue — but once it runs, nothing that
+    looked at no block stops it: not that call, a call that raised, nor a runner rebuild (`_provision`, `_runner_for`;
+    review round 2, N1: each banked it, and the next call started it again there, so the stretch between was in no
+    figure). It ends at its bound, or with the block."""
     blk = rt.block
-    if (not checked or answered or not _billable(rt) or not rt.spend_confirmed or blk.since is not None
+    if (answered or not _billable(rt) or not rt.spend_confirmed or blk.since is not None
             or rt.confirmed_at is None or blk.own_endpoint or _terminal_failure(rt)):
+        return False
+    if not checked and blk.behind_from is None:
         return False
     if _earlier_block_work(app, shape, rt):
         blk.behind_until = None
@@ -245,7 +250,8 @@ def _runner_for(app: AppCtx, shape: str) -> GlobusRunner:
             # block (and its tasks) is gone; drop the handles before closing so no dead future is polled.
             _drain_shape_tasks(app, shape)
             _retire_runner(app, rt)
-            _bank_warm_interval(rt, app)
+            if not _billed_behind(app, shape, rt, checked=False, answered=False):   # (D9's runs on: a rebuild
+                _bank_warm_interval(rt, app)                                         # checks no block)
         ceiling_s = _task_ceiling_s(rt.user_endpoint_config)
         sync_wait_s = max(min(SYNC_WAIT_S, ceiling_s - TASK_CEILING_MARGIN_S), 5.0)
         rt.runner = app.runner_factory(
@@ -850,7 +856,10 @@ async def _provision(
                 # said, and the done-mark set, only once it is read)
                 block = await _repair_broken_env(app, shape, rt, block)
     except Exception:
-        _bank_warm_interval(rt, app)  # nothing could be checked: the caller reports `down` / an error — clock stopped
+        # nothing could be checked: the caller reports `down` / an error — clock stopped, unless it is D9's, which a
+        # call that looked at no block never stops (`_billed_behind`)
+        if not _billed_behind(app, shape, rt, checked=False, answered=False):
+            _bank_warm_interval(rt, app)
         raise
     if block == "warm" and _billable(rt) and not rt.spend_confirmed:
         # Defensive invariant: a billed block is dated and billed only once spend is confirmed for it. Today every

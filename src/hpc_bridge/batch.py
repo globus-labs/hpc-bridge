@@ -1059,7 +1059,7 @@ async def _resume(app: AppCtx, bid: str, *, ensure_up: EnsureUp, confirm_spend: 
                             f"{int(_now() - lease.heartbeat)} s ago): only that server admits for it. "
                             f"status('{bid}') reads it from here.", bid=bid)
     elif not led.take_lease(bid, owner, now=_now()).ok:
-        app.batches.pop(bid, None)
+        _let_go(app, bid)
         return refused(f"{bid} is held by another hpc-bridge server now: status('{bid}') reads it from here.", bid=bid)
     b = led.batch(bid)
     if b["state"] in ("done", "cancelled"):
@@ -1625,7 +1625,7 @@ def _room(deadline: float | None, need_s: float) -> bool:
 async def _tick(app: AppCtx, bid: str, run: _Run, deadline: float | None = None) -> int:
     led = ledger_of(app)
     if not led.heartbeat(bid, owner_of(app)):
-        app.batches.pop(bid, None)   # another process took the lease: this one reads, never admits
+        _let_go(app, bid)   # another process took the lease: this one reads, never admits
         return 0
     b = led.batch(bid)
     if b.get("cancel_requested"):
@@ -1747,7 +1747,7 @@ def _admit_locked(app: AppCtx, run: _Run) -> int:
         pause(app, bid, f"the block's config was retired ({exc}): a new block needs the user's yes")
         return 0
     except NotLeaseHolder:
-        app.batches.pop(bid, None)
+        _let_go(app, bid)
         return 0
     # refused slots its own window had room for: name the batches holding the block's, and the remedy
     run.held_by = _held_by_note(led, rows.holders, ssh=_has_login_shape(app))
@@ -2051,6 +2051,17 @@ def _drop(run: _Run, key: tuple[int, int]) -> None:
     rt = run.sent_on.pop(key, None)
     if rt is not None and rt.batch_inflight > 0:
         rt.batch_inflight -= 1
+
+
+def _let_go(app: AppCtx, bid: str) -> None:
+    """Another server holds `bid`'s lease now: this one stops running it, and reads it only (status). Its rows still
+    out are the ledger's, which the lease holder collects; their counts come off this server's runtime and block too
+    (`_drop`) — nothing here ticks the run again, so left up they would read as work on the block for good, and as an
+    earlier block's after a reap (review round 2 of the spend clock, N2: D9's clock never ended)."""
+    run = app.batches.pop(bid, None)
+    if run is not None:
+        for key in {*run.futures, *run.sent_on, *run.sent_block}:
+            _drop(run, key)
 
 
 def _collect(app: AppCtx, run: _Run) -> None:
