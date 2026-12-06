@@ -12,10 +12,24 @@ installed plugin only when that version changes); git tags mark releases.
   one. Now every admission the ceiling governs is refused (`envelope_ceiling`) until it is fixed or unset: a job's,
   campaign's or swarm's budget opened (proposed, said yes to, collected or submitted), a cap changed, or an envelope
   rebound at a new cap. Nothing is submitted or recorded. The refusal names the variable, the value as given, why it
-  cannot be read, the accepted forms (`N`, `N billing-units`, `N node-hours`, listed from the parser's own table) and
-  the fix: set one of them, or unset it for no ceiling, then restart the server. Unset or empty still means no
-  ceiling. What the ceiling never governed is unaffected: a job admitted into an envelope already open, an envelope
-  rebound at its own cap, `ensure_endpoint_up`'s spend question, `run_shell` and `run_batch` on the session's block.
+  cannot be read, the accepted forms (`N`, `N billing-units`, `N node-hours`, where N is a finite number above 0,
+  listed from the parser's own table) and the fix: set one of them, or unset it for no ceiling, then restart the
+  server. Unset or empty still means no ceiling. Any whitespace may separate the figure from its unit
+  (`100<TAB>node-hours` reads). What the ceiling never governed is unaffected: a job admitted into an envelope already
+  open, an envelope rebound at its own cap, `ensure_endpoint_up`'s spend question, `run_shell` and `run_batch` on the
+  session's block.
+  - **Values that were read before and are now refused:** `inf`, `Infinity` and `1e400` (read as an infinite ceiling,
+    so no limit), and unit text that reduced to nothing (`100 s`, `100 -`, `100 _`, `100 --s`, read as 100 billing
+    units). Any non-empty unit text must name a listed form. Every other value that read before reads the same.
+  - **A refused cap change records nothing.** A yes that names another cap is held to the ceiling before anything is
+    written: its `exclude_jobs` and another agent's yes are no longer recorded when it is refused. This held for a
+    valid ceiling's refusal too, which had recorded both.
+  - **A rebind at the envelope's own figure is a rebind at its own cap.** A new session's yes that names the cap the
+    envelope already has is not held to the ceiling, as one naming no cap never was (it had been refused while the
+    value was unreadable, and by a valid ceiling below that cap).
+  - **An open swarm whose job is not submitted yet is refused at collect before anything is laid down** and stays
+    open: once the server has restarted, the coordinator collects it again with `open_swarm(swarm_id=…)`, and the
+    user's confirmation is not used up.
 - **`ensure_endpoint_up` checks a partition and an account by the one name rule** (`models.NAME`, whole), as
   `submit_job` does. Its own two copies of the pattern (`warmth._VALID_PARTITION`, `_VALID_ACCOUNT`) were applied with
   `match`, where `$` also matches before a final newline, so `partition="main\n"` reached the endpoint's template. It is

@@ -530,6 +530,12 @@ async def _settle(app: AppCtx, led: Ledger, row: dict[str, Any], *, collect: boo
             return SwarmResult(phase="refused", reason="envelope_ceiling", swarm=_info(row, as_requested=True),
                                notice=f"Not opened, nothing was submitted: {over}.")
         row = led.open_swarm(sid)
+    elif not row.get("job_id") and (unread := jobs.ceiling_unreadable()) is not None:
+        # open, its submit not begun: the submit opens its budget, so an unreadable ceiling refuses it here — before its
+        # claim and its lay_down — and the swarm stays open (the user's confirmation is not used up)
+        return SwarmResult(phase="refused", reason="envelope_ceiling", swarm=_info(row), notice=(
+            f"Nothing was laid down or submitted: {unread}. Swarm {sid} stays open, its submit not begun: once the "
+            f"server has restarted, collect it again with open_swarm(swarm_id=\"{sid}\"). {_ends(sid)}"))
     app.swarms[sid] = {"coordinator": _coordinator(row), "deadline_at": deadline}
     got = await swarm_sched.ensure_job(app, row, deadline)
     swarm_nodes.ensure_loop(app)

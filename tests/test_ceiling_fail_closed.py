@@ -27,8 +27,10 @@ from tests.test_batch_phase2a import pytestmark as _phase2a_marks
 pytestmark = _phase2a_marks
 
 VAR = "HPC_BRIDGE_ENVELOPE_MAX"
-# set, but not a form the parser reads: each meant no ceiling before
-UNREADABLE = ["100 SU", "100 core-hours", "abc", "0", "-5", "nan", "inf", "100node-hours", "100 node-hours extra"]
+# set, but not a form the parser reads: each meant no ceiling before — or, the unit text that reduced to nothing ("s",
+# "-", "_", "--s"; fix round 1), was read as N billing units
+UNREADABLE = ["100 SU", "100 core-hours", "abc", "0", "-5", "nan", "inf", "100node-hours", "100 node-hours extra",
+              "100 s", "100 -", "100 _", "100 --s"]
 
 
 def _forms_named(notice: str) -> list[str]:
@@ -70,6 +72,8 @@ def world(tmp_path):
     ("2.5 node-hour", 2.5, "node-hours"),
     ("2.5 Node_Hours", 2.5, "node-hours"),
     ("2.5  nodehours", 2.5, "node-hours"),
+    ("100\tnode-hours", 100.0, "node-hours"),                  # any whitespace between the figure and its unit
+    ("100\tbilling units", 100.0, "billing units"),
 ])
 def test_a_valid_ceiling_still_reads(monkeypatch, value, figure, unit):
     from hpc_bridge import jobs
@@ -150,6 +154,47 @@ async def test_jobs_an_unreadable_ceiling_refuses_a_rebind_at_a_new_cap_not_at_i
     assert app2.ledger.envelope(eid)["approved_by"] == app2.session_token
 
 
+@pytest.mark.parametrize("value", ["100 SU", "5"])     # unreadable; and a valid ceiling below the envelope's own cap
+async def test_jobs_a_rebind_naming_its_own_cap_is_its_own_cap(world, monkeypatch, value):
+    """A yes that names the envelope's own figure is a rebind at its own cap, as one that names none: the sum the
+    ceiling bounds does not change, so it is not asked — one rule with this session's own envelope (`_submit_spec`
+    asks only of a cap that differs)."""
+    from hpc_bridge import server
+
+    out = await _confirmed(world.app, command="sleep 60", partition="main", envelope={"cap": 10})
+    eid = out.envelope.envelope_id
+    monkeypatch.setenv(VAR, value)
+    app2 = _new_session(world)
+    j = await server._submit_job(app2, command="sleep 60", partition="main", walltime="01:00:00",
+                                 envelope={"cap": 10}, confirm_spend=True)
+    assert j.phase in ("queued", "running"), j
+    row = app2.ledger.envelope(eid)
+    assert row["approved_by"] == app2.session_token and row["cap"] == 10.0, row
+
+
+@pytest.mark.parametrize("value", ["100 SU", "20"])    # unreadable; and a valid ceiling the new cap would pass
+async def test_jobs_a_refused_cap_change_records_nothing(world, monkeypatch, value):
+    """The ceiling's refusal of a new cap comes before anything is written: neither the yes's exclude_jobs nor another
+    agent's yes is recorded (both were, before the cap was checked)."""
+    from hpc_bridge import jobs
+
+    first = await _confirmed(world.app, command="sleep 60", envelope={"cap": 10})    # opened with no ceiling set
+    eid = first.envelope.envelope_id
+    agents = world.app.ledger.envelope(eid)["agents"]
+    monkeypatch.setenv(VAR, value)
+    out = await _submit(world.app, command="sleep 61", envelope={"cap": 50}, confirm_spend=True,
+                        exclude_jobs=["424242"])
+    assert out.phase == "refused" and out.reason == "envelope_ceiling", out
+    assert "Nothing was submitted" in (out.notice or ""), out
+    other = await jobs.submit_job(world.app, command="sleep 62", partition="main", walltime="01:00:00",
+                                  envelope={"cap": 50}, confirm_spend=True, exclude_jobs=["434343"],
+                                  agent_id="agent-b")
+    assert other.phase == "refused" and other.reason == "envelope_ceiling", other
+    row = world.app.ledger.envelope(eid)
+    assert world.app.ledger.excluded_jobs(eid) == [] and row["agents"] == agents, row
+    assert row["cap"] == 10.0 and len(world.sched.calls("sbatch")) == 1
+
+
 # ---- the message -------------------------------------------------------------------------------------------------------
 
 async def test_the_refusal_names_every_form_the_parser_reads_and_only_those(world, monkeypatch):
@@ -170,11 +215,19 @@ async def test_the_refusal_names_every_form_the_parser_reads_and_only_those(worl
 
 
 @pytest.mark.parametrize("value,why", [("abc", "not a number"), ("0", "above 0"), ("-5", "above 0"),
-                                       ("100 core-hours", "'core-hours'")])
+                                       ("100 core-hours", "'core-hours'"), ("100 s", "'s'"), ("100 --s", "'--s'")])
 async def test_the_refusal_says_why_the_value_cannot_be_read(world, monkeypatch, value, why):
     monkeypatch.setenv(VAR, value)
     notice = _refused_for(await _submit(world.app, command="sleep 60"), value)
     assert why in notice, notice
+
+
+@pytest.mark.parametrize("value", ["inf", "Infinity", "1e400"])
+async def test_an_infinite_figure_is_refused_as_not_finite(world, monkeypatch, value):
+    """Read as no limit before; refused now — and the forms say why: N is a FINITE number above 0."""
+    monkeypatch.setenv(VAR, value)
+    notice = _refused_for(await _submit(world.app, command="sleep 60"), value)
+    assert "finite number above 0" in notice and "where N is a finite number above 0" in notice, notice
 
 
 async def test_a_long_value_is_quoted_capped(world, monkeypatch):
@@ -262,9 +315,43 @@ async def test_swarm_an_unreadable_ceiling_refuses_the_submit_of_a_swarm_already
     monkeypatch.setenv(VAR, "100 SU")
     late[0].answer()
     second = await _as(w.app, COORD, "open_swarm", swarm_id=sid)
-    _refused_for(second, "100 SU")
+    notice = _refused_for(second, "100 SU")
     assert w.sched.calls("qsub") == []
     assert [e for e in _ledger().envelopes() if e["state"] != "closed"] == []
+    # not closed: the user's confirmation is not used up; collected again once the value reads (the restart)
+    assert f'open_swarm(swarm_id="{sid}")' in notice, notice
+    assert _ledger().swarm(sid)["state"] == "open"
+    monkeypatch.delenv(VAR)
+    third = await _as(w.app, COORD, "open_swarm", swarm_id=sid)
+    assert third.phase == "open" and third.job is not None, third
+    assert len(w.sched.calls("qsub")) == 1
+
+
+async def test_swarm_an_unreadable_ceiling_lays_nothing_down_before_it_refuses(tmp_path, monkeypatch):
+    """An open swarm whose submit has not begun (the collect that opened it ended there): the unreadable value is
+    refused before the submit is claimed — nothing laid down on the login node, nothing submitted — and the swarm
+    stays open, collected again after the restart."""
+    from tests.swarm_world import pbs_world
+    from tests.test_swarm_laydown import _confirmed as _swarm_confirmed
+    from tests.test_swarm_laydown import _installs
+    from tests.test_swarm_phase2 import COORD, _fake_globus, _ledger
+    from tests.test_swarm_phase3 import _as
+
+    g = _fake_globus(monkeypatch)
+    w = pbs_world(tmp_path)
+    sid = await _swarm_confirmed(w, g)
+    _ledger().open_swarm(sid)                                                # opened; its submit never began
+    monkeypatch.setenv(VAR, "100 SU")
+    out = await _as(w.app, COORD, "open_swarm", swarm_id=sid)
+    notice = _refused_for(out, "100 SU")
+    assert _installs(w) == 0 and w.sched.calls("qsub") == [], w.login.commands
+    row = _ledger().swarm(sid)
+    assert row["state"] == "open" and not row.get("job_id"), row
+    assert f'open_swarm(swarm_id="{sid}")' in notice and "restart" in notice, notice
+    monkeypatch.delenv(VAR)
+    again = await _as(w.app, COORD, "open_swarm", swarm_id=sid)
+    assert again.phase == "open" and again.job is not None, again
+    assert _installs(w) == 1 and len(w.sched.calls("qsub")) == 1
 
 
 # ---- what the ceiling never governed ------------------------------------------------------------------------------------

@@ -269,10 +269,12 @@ def _read_ceiling() -> tuple[float, str] | None:
     node-hours (CEILING_FORMS). Anything else that is set raises CeilingUnreadable (spend follow-ups 2026-12: `100 SU`
     or `0` had meant no ceiling, and nothing warned)."""
     given = os.environ.get("HPC_BRIDGE_ENVELOPE_MAX", "")
-    num, _, rest = given.strip().partition(" ")
+    num, rest = ([*given.split(None, 1), "", ""])[:2]                    # the figure, then its unit after any space
     if not num:
         return None
-    unit = {_form_key(w): u for w, u in CEILING_FORMS}.get(_form_key(rest))
+    # no unit text is the bare form; any other text must name a form ("s" or "-" reduces to nothing, and names none)
+    named = {_form_key(w): u for w, u in CEILING_FORMS if w}
+    unit = named.get(_form_key(rest)) if rest else next(u for w, u in CEILING_FORMS if not w)
     try:
         figure: float | None = float(num)
     except ValueError:
@@ -288,7 +290,7 @@ def _read_ceiling() -> tuple[float, str] | None:
     forms = [f'"N{" " + w if w else ""}" ({u})' for w, u in CEILING_FORMS]
     raise CeilingUnreadable(
         f"HPC_BRIDGE_ENVELOPE_MAX, the operator's ceiling on open budgets, is set to {given[:60]!r}, which cannot be "
-        f"read: {why}. It accepts {', '.join(forms[:-1])} or {forms[-1]}, where N is a number above 0. While it "
+        f"read: {why}. It accepts {', '.join(forms[:-1])} or {forms[-1]}, where N is a finite number above 0. While it "
         "cannot be read, no budget it bounds is opened and no cap is changed: a ceiling that was set is never taken as "
         "none. Tell the user: set it to one of those forms, or unset it for no ceiling, where hpc-bridge's server gets "
         "its environment, then restart the server")
@@ -1460,6 +1462,14 @@ async def _submit_spec(app: AppCtx, spec: Spec, req: EnvelopeRequest, hours: flo
     if mine is None:
         return await _open_and_admit(app, spec, req, hours, confirm_spend=confirm_spend, exclude=exclude_jobs,
                                      agent_id=agent_id)
+    # a yes that names another cap is held to the ceiling before anything is written: refused, it records nothing
+    # (neither this agent's yes nor the jobs it excludes)
+    new_cap = float(req.cap) if req.cap is not None and confirm_spend else None
+    new_cap = None if new_cap == float(mine["cap"]) else new_cap
+    unit = str(mine.get("unit") or UNIT)
+    if new_cap is not None and (over := _over_ceiling(app, envelope_accounts(mine), unit, new_cap,
+                                                      except_id=mine["id"])) is not None:
+        return over
     if not covers(mine, agent_id):
         if not confirm_spend:
             return JobStatus(phase="needs_confirmation", reason="envelope_other_agent",
@@ -1474,15 +1484,11 @@ async def _submit_spec(app: AppCtx, spec: Spec, req: EnvelopeRequest, hours: flo
         return JobStatus(phase="needs_confirmation", reason="envelope_limit", envelope=envelope_info(app, mine),
                          terms=terms_of(app, spec, float(mine["deadline"]), mine.get("site_backstop")),
                          notice=f"{why}. Nothing was submitted.")
-    if req.cap is not None and confirm_spend and float(req.cap) != float(mine["cap"]):
-        unit = str(mine.get("unit") or UNIT)
-        over = _over_ceiling(app, envelope_accounts(mine), unit, float(req.cap), except_id=mine["id"])
-        if over is not None:
-            return over
+    if new_cap is not None:   # held to the ceiling above; again in the ledger's transaction (the race)
         try:
-            led.set_cap(mine["id"], float(req.cap), ceiling=ceiling(), ceiling_unit=ceiling_unit())
+            led.set_cap(mine["id"], new_cap, ceiling=ceiling(), ceiling_unit=ceiling_unit())
         except EnvelopeCeiling as exc:
-            return _ceiling_refusal(exc.ceiling, exc.open_caps, float(req.cap), unit, exc.clash)
+            return _ceiling_refusal(exc.ceiling, exc.open_caps, new_cap, unit, exc.clash)
     if req.site_backstop and confirm_spend:
         led.update_envelope(mine["id"], site_backstop=req.site_backstop)
     return await _admit(app, led.envelope(mine["id"]) or mine, spec, confirm_spend=confirm_spend)
@@ -1534,10 +1540,12 @@ def rebind_on_yes(app: AppCtx, e: dict[str, Any], cap: float | None) -> JobStatu
     had rebound past the ceiling)."""
     cap = float(cap) if cap is not None else None
     unit = str(e.get("unit") or UNIT)
+    # at its own cap — none named, or its own figure (the rule `_submit_spec` keeps) — the sum the ceiling bounds does
+    # not change: the ceiling is not read (nor refused when unreadable)
+    cap = None if cap == float(e["cap"]) else cap
     over = None if cap is None else _over_ceiling(app, envelope_accounts(e), unit, cap, except_id=e["id"])
     if over is not None:
         return over
-    # at its own cap the sum the ceiling bounds does not change: the ceiling is not read (nor refused when unreadable)
     top, top_unit = (ceiling(), ceiling_unit()) if cap is not None else (None, None)
     try:
         _ledger(app).rebind_envelope(e["id"], session=app.session_token, owner=batch.owner_of(app), cap=cap,

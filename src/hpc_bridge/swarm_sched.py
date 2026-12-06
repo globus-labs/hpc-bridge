@@ -624,9 +624,10 @@ async def _submit(app: AppCtx, led: Ledger, row: dict[str, Any], deadline_at: fl
         led.add_envelope(env_id, facility=t.facility or row.get("facility"), account=t.account, unit=t.unit,
                          cap=float(t.cap), deadline=deadline_at, approved_by=sid, owner=batch.owner_of(app),
                          endpoint_id=row.get("endpoint_id"), ceiling=jobs.ceiling(), ceiling_unit=jobs.ceiling_unit())
-    except (EnvelopeCeiling, jobs.CeilingUnreadable) as exc:   # unreadable: a swarm already open, its submit retried
+    except (EnvelopeCeiling, jobs.CeilingUnreadable) as exc:   # unreadable: `swarm._settle` refuses before the claim
         _fail_submit(led, sid, None, None, str(exc))
-        return SubmitResult(None, "envelope_ceiling", f"Nothing was submitted: {exc}. The swarm is closed.")
+        again = " Ask for the swarm again after the restart." if isinstance(exc, jobs.CeilingUnreadable) else ""
+        return SubmitResult(None, "envelope_ceiling", f"Nothing was submitted: {exc}. The swarm is closed.{again}")
     ids.env_made = True
     if baseline:
         led.exclude_jobs(env_id, baseline)
