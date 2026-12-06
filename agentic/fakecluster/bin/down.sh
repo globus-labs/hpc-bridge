@@ -8,6 +8,10 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 # shellcheck disable=SC1091
 source "$HERE/bin/compose_files.sh" "$@"
 cd "$HERE"
+# A cell's exchange (run_smoke.sh, `exchange = "academy"`) left behind by a killed run: it holds the cluster's network
+for c in $(docker ps -aq --filter "label=hpcb.exchange-for" --filter "network=${HPCB_FAKE_PROJECT:-hpcb-fake}_default" 2>/dev/null); do
+  docker rm -f "$c" >/dev/null 2>&1 || true
+done
 if [ "${ARGS_LEFT[0]:-}" = "--wipe" ]; then
   # A profile that registers things with a remote service (the MEP profile's managers) ships a deregister.sh: run it
   # BEFORE the volumes holding the registrations' state are removed, else the records orphan under the owner identity.

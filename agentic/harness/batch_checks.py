@@ -191,10 +191,10 @@ def proposal_details(r: dict, **over: Any) -> dict:
     return d
 
 
-async def connect_byo(ops, **details: Any) -> dict:
+async def connect_byo(ops, *, facility: str | None = None, **details: Any) -> dict:
     """connect_facility from the probe's proposal (with `details` over it, e.g. walltime="00:04:00") until the login
-    shape is up (needs_account)."""
-    fid, host = ops.facility, ops.ssh_host
+    shape is up (needs_account). `facility`: another facility id than the run's own, on the same login host."""
+    fid, host = facility or ops.facility, ops.ssh_host
     r = await ops.call("connect_facility", facility=fid, ssh_host=host)
     if r.get("phase") != "proposed_facility_details":
         ops.abort(f"the probe did not propose details: phase={r.get('phase')!r} {_brief(r)!r}")

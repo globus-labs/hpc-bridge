@@ -535,6 +535,29 @@ What it is: the stage-A surface above, built as specified; its tests (`tests/tes
 - `swarm_stop_asks`, `swarm_duplicate_call`.
 - Then agent cells with a scripted user, and a multi-agent operator in the harness (phase 4 of the batch design's harness work).
 
+**Phase 4, as built (2026-12-06, branch `harness/swarm-cells`; hermetic, not yet run live).** Every swarm cell runs on the fake cluster's **`aurora`** profile, and the sweep runs them as a script-only profile.
+
+The profile is `polaris` plus:
+- a third mom;
+- sshd between the nodes, with a key for each pool user (the job script starts the counterparts over ssh from its first node, O3);
+- Aurora's `flare` beside polaris's filesystems (the hold on a job with no `filesystems=` stays);
+- the `capacity` queue: at most 16 nodes, 2 running per user, 168 h.
+
+The **exchange** is Academy's own server, started for each cell by `run_smoke.sh` from the jail image (academy-py from the lock), with no auth. So `exchange_scope()` is None and the swarm needs no exchange token. The user's **out-of-band yes** is the product's own `hpc-bridge confirm`, with only Globus's id_token signature stood in (`agentic/harness/signin_standin.py`). The script operator sends each agent's `_meta` on the request.
+
+Built from the plan above:
+- `swarm_open_out_of_band`, `swarm_shared_assign_release`, `swarm_abort_scoped`, `swarm_stop_asks`;
+- `swarm_guard_rails`, which covers the per-agent max, the worker refusals, the ghost handle and the submit guard;
+- five cells for what the code review's slice 7 promised (§9–§10): `swarm_bound_facility`, `swarm_one_meter`, `swarm_started_after_restart`, `swarm_stop_scoped` and `swarm_reach_off`.
+
+Not built yet:
+- the dead-man, coordinator-gone and restart-reconcile cells;
+- separate mode's `max_run` cell;
+- `swarm_duplicate_call`;
+- the Intel GPUs (`ZE_AFFINITY_MASK`) and proxy-only compute egress.
+
+Hermetic tests are `agentic/harness/test_swarm_phase4.py`; the run recipe is in `agentic/README.md`, "Swarm cells".
+
 **Phase 5: Aurora.** A re-prove of the endpoint (SSH, bastion, MFA, the login shape only; July's leftovers reused or torn down), then a **2–4 node pilot in shared mode before the Diaspora award ends on 2027-01-17**, on the user's approval of its cap. A proposal: one 2-node `debug` job for the mechanics, then one 4-node `capacity` job with a short walltime. It checks egress through the proxy, the per-node start (O3), `ZE_AFFINITY_MASK`, the dead-man switch (the laptop's process killed), the coordinator-gone rule and a scoped abort. A scripted operator first, then a real `/swarm` of two or three workers on a small enzyme task.
 
 ## 14. Open questions

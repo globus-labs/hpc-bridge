@@ -366,10 +366,10 @@ class _Real:
         real = self
 
         class Session:
-            async def call_tool(self, name, args, read_timeout_seconds=None):
+            async def call_tool(self, name, args, read_timeout_seconds=None, meta=None):
                 started = time.time()
                 real.calls.append((name, dict(args)))
-                got = await real.answer(name, dict(args))
+                got = await real.answer(name, {**args, "_meta": meta} if meta else dict(args))
                 row = {"ts": started, "ms": 5, "seq": len(real.calls), "pid": 70_000, "tool": name, "args": args,
                        "result": got}
                 with journal.open("a") as fh:
@@ -399,8 +399,8 @@ def test_against_the_real_tools_every_gated_grader_passes(monkeypatch, tmp_path)
 
 # ---- wiring -----------------------------------------------------------------------------------------------------------
 
-def test_the_cell_runs_on_default_and_gates_only_graders_it_has():
-    caps = targets.load_profile("default")["capabilities"]
+def test_the_cell_runs_on_aurora_and_gates_only_graders_it_has():
+    caps = targets.load_profile("aurora")["capabilities"]   # swarm phase 4: every swarm cell runs on `aurora`
     mod = _mod()
     assert mod.TARGETS == ("fake",) and mod.OPERATORS == ("script",)
     assert targets.meets(mod.REQUIRES, caps)[0]

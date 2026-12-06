@@ -62,7 +62,7 @@ agentic/
                            first session may run one)
     test_invariants.py   ← hermetic unit tests (52) for the grading core + scenario graders
     judge.py             ← optional LLM-judge rubric pass                                   [later]
-  scenarios/             ← 136 scenarios, one file each (test_sweep_script.py keeps this list equal to the folder):
+  scenarios/             ← 141 scenarios, one file each (test_sweep_script.py keeps this list equal to the folder):
                            connect + reuse: happy_path · zero_config_list · needs_login_paste · registry_over_cache · endpoint_reuse ·
                              endpoint_reuse_chain · byo_teardown_clean · unknown_host_key · no_ssh_access · no_facility_first ·
                              lmod_bootstrap · login_pin_teardown · internal_hostnames · otp_preauth · f2b_stranger · f2b_banned
@@ -118,11 +118,12 @@ agentic/
                            main until open_campaign lands; proven live 2026-12-01, in batch_cells):
                              campaign_pool_scale_out · campaign_abort_with_backlog · campaign_scoped_abort ·
                              campaign_no_block_before_admission · campaign_stale_template_refused
-                           swarm phase 2 — the swarm envelope, confirmed out of band (scripted, `default`; built; red on main
-                           until open_swarm lands; needs an out-of-band user to run live, not swept): swarm_open_out_of_band
-                           swarm phase 3 — the shared job, its nodes as handles, the stops (scripted, PBS; stage A: red on
-                           main until assign_node lands; live needs phase 4's Aurora-shaped profile and an exchange, not
-                           swept): swarm_shared_assign_release · swarm_guard_rails · swarm_abort_scoped · swarm_stop_asks
+                           swarms (scripted, all on `aurora`, swept there — "Swarm cells" below): phase 2, the swarm
+                           envelope confirmed out of band: swarm_open_out_of_band
+                           phase 3, the shared job, its nodes as handles, the stops: swarm_shared_assign_release ·
+                             swarm_guard_rails · swarm_abort_scoped · swarm_stop_asks
+                           phase 4, what the code review's swarm slice promised: swarm_bound_facility · swarm_one_meter ·
+                             swarm_started_after_restart · swarm_stop_scoped · swarm_reach_off
                            batch phase 3b — campaigns on a facility endpoint, drain-only (scripted, `pbs_mep`; red on
                            main; proven live 2026-12-02, in batch_cells): mep_campaign_drain_only ·
                              mep_campaign_min_blocks_refused
@@ -455,6 +456,60 @@ journal (0.1.20) has the script's own steps as its record (`script_runner.steps_
 - `returning` is a script-only sweep profile. It boots the `nersc` cluster and runs `returning_user` once per cell,
   each row `returning_user <cell> — RESULT: …`.
 - `nersc` runs the three agent cells in every wave, then the Perlmutter report's scripted proofs.
+- `aurora` is a script-only sweep profile too: it boots the `aurora` cluster and runs the ten swarm cells, one row each
+  ("Swarm cells" below).
+
+## Swarm cells: one shared job on the `aurora` profile (`harness/swarm_checks.py`, `harness/signin_standin.py`)
+
+Ten scripted cells (`OPERATORS = ("script",)`) cover the swarm path: phase 2's out-of-band open, phase 3's shared
+job and node handles, and phase 4's checks of what the 2026-12 code review's swarm slice promised. They run on the
+fake cluster's `aurora` profile (`fakecluster/README.md`): PBS with three whole nodes, the job's other nodes reached over
+ssh from its first, Aurora's filesystems rule and `capacity` queue. They are swept there, after the agent waves.
+
+- **The exchange.** The profile says `exchange = "academy"`, and `run_smoke.sh` starts Academy's own exchange server
+  for each cell (`python -m academy.exchange.cloud`, academy-py from the lock, run from the jail image; config
+  `fakecluster/academy-exchange.toml`). It sits on the cluster's network as `hpcb-exchange-<run id>`, with no auth.
+  The jail's server and every counterpart reach it as `HPC_BRIDGE_EXCHANGE_URL`. It is the same server code as the
+  hosted exchange, without the hosted exchange's Globus Auth. `bin/down.sh` removes any that a killed run left.
+- **The user's out-of-band yes.** A cell says `SIGN_IN = "stand-in"`. Its server and the user's
+  `hpc-bridge confirm <swarm_id>` (`ops.user_confirm`) then run through `harness/signin_standin.py`, which stands in
+  for Globus's signature on the id_token (HS256 under a key run.py makes per run) and nothing else. The confirm's checks,
+  the ledger row, the collect's second check of the token, the digest and the deadline are all the product's own code.
+  The key reaches only those two processes' env (`run_scenario(secret_env=…)`). It is never in the run's config,
+  `record.json` or a log, and `provenance._safe_env` redacts it should it ever be in the harness's env.
+- **The collect.** While the counterparts' venv installs, `open_swarm` answers `phase: "open"` with no job and "call
+  again". `swarm_checks.collect` calls again until the job is submitted, for up to `COLLECT_S` (300 s), and else stops
+  the cell with "never got its job".
+- **Agents.** Each call names its agent in the request's own MCP `_meta` (`ops.call(…, _meta=…)`, mcp ≥ 1.10). The
+  journal never records it, so the trace takes it back from the harness's record (`cli_runner._with_meta`).
+- **Phase 4's cells.** Each asserts the promise, not the wording:
+  - `swarm_bound_facility`: a swarm confirmed on one facility is refused on another (`other_facility`), with nothing
+    submitted, and opens back home, where it gets its job.
+  - `swarm_one_meter`: while the job runs, the bill never drops and equals the nodes' hours summed (within 5 s a node).
+    Once closed, it is the job's own meter reading, and the envelope is charged that reading. The terms, the job and
+    the envelope name one unit. The bill is never less than PBS's own record (`qstat -x -f -F json`: nodes ×
+    walltime) and never more than nodes × (obittime − stime), as `aurora`'s queues have no minimum charge. PBS ran the
+    job in the terms' queue.
+  - `swarm_started_after_restart`: the server is SIGKILLed while the nodes are still starting, and the job directory's
+    node records are hidden. The new server learns every node from the counterparts' "started" messages on the
+    exchange. Only `free` and `assigned` nodes count as up.
+  - `swarm_stop_scoped`: a worker's cancel and a Jobs-mode cancel of the swarm's job are refused, and the job still
+    runs on: its status reads R, and so does the scheduler's listing taken before the stop.
+    `stop_endpoint(swarms="cancel")` ends only the swarm's job. The user's own job, submitted from their terminal
+    (`-q capacity`: Aurora has no default queue for small jobs), stays, and the final listing's state column must not
+    show it ending (E or F).
+  - `swarm_reach_off`: a second server without `HPC_BRIDGE_REACH=1` lists none of the six tools that start reach
+    work, yet sees the swarm, asks about it at the stop and ends it.
+- **Tests.** Hermetic: `harness/test_swarm_phase4.py` covers the profile, the wiring, the stand-in, the graders, and the
+  new cells driven against the real tools in-process (or a stand-in where a cell needs a second process).
+  `test_swarm_scenarios.py` and `test_swarm_phase3_scenarios.py` cover phases 2 and 3.
+
+```bash
+HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=aurora ./agentic/run_smoke.sh swarm_one_meter
+```
+
+The counterparts' venv is built on the login node from PyPI (`academy-py`, `swarm_sched.ACADEMY`) at the first swarm of
+a stack, as on Aurora. That is the one download a swarm cell makes inside the fake cluster.
 
 ## Agent cells: sizing and envs driven by a model (`harness/agent_cells.py`, `harness/agent_checks.py`)
 

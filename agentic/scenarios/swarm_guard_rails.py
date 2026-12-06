@@ -1,6 +1,6 @@
 """swarm_guard_rails — the roles keep honest agents in their lanes (swarm phase 3, vault `Planned/Agent swarms.md` §6,
 §8, D13; phase 4's swarm_per_agent_max, swarm_worker_other_node, swarm_ghost_never_reattaches). Fake cluster, the
-Aurora-shaped PBS profile (phase 4); scripted.
+`aurora` profile; scripted.
 
 What it is: in an open shared swarm, the coordinator gives two workers a node each. Then, each refused by name with
 nothing started: the coordinator asks a second node for a worker at its per-agent max (the refusal carries the handle
@@ -11,7 +11,7 @@ worker's next node comes with a new handle. The coordinator aborts the swarm.
     HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=aurora ./agentic/run_smoke.sh swarm_guard_rails
 
 GRADED: `swarm_per_agent_max`, `swarm_worker_no_assign`, `swarm_worker_other_node`, `swarm_ghost_never_reattaches`,
-`swarm_node_submit_refused`. Kept out of the sweep until phase 4 (see swarm_shared_assign_release).
+`swarm_node_submit_refused`. Swept: a script_cell on `aurora` (see swarm_shared_assign_release).
 
 ON MAIN `assign_node` is not a tool: every grader fails.
 """
@@ -22,7 +22,7 @@ import swarm_checks as sc
 
 OPERATORS = ("script",)
 TARGETS = ("fake",)
-REQUIRES = {"scheduler": "pbs", "mfa": "none"}
+REQUIRES = {**sc.REQUIRES, "min_nodes": 3}
 KIND = "regression"
 SUMMARY = "swarm phase 3: per-agent max, worker roles, another's node, ghost handles, node submits: refused by name"
 TAGS = ["fake", "swarm", "spend", "scripted"]
@@ -31,6 +31,8 @@ USER_GOAL = ""
 MAX_TURNS = 1
 NEEDS_COMPUTE_NODE = True
 TEARDOWN = "delete"
+SIGN_IN = sc.SIGN_IN
+CLEANUP = sc.CLEANUP
 
 COORD, W1, W2 = "coordinator-1", "worker-1", "worker-2"
 TERMS = {"agents": 3, "walltime": "00:30:00"}   # one 3-node job, one node per agent
@@ -40,7 +42,7 @@ PROMPT = ("(Scripted — no agent reads this.) On the HPC facility with login ho
 
 
 async def SCRIPT(ops) -> str:
-    await bc.connect_byo(ops)
+    await sc.connect(ops)
     op = await sc.open_confirmed(ops, COORD, **TERMS)
     if op.get("phase") != "open":
         s = await bc.stop(ops)

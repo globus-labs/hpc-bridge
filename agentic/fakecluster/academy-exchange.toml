@@ -1,0 +1,12 @@
+# Academy's own exchange server for a fake-cluster cell (`python -m academy.exchange.cloud --config <this>`): the
+# stand-in for the hosted exchange a swarm's nodes and hpc-bridge talk through. run_smoke.sh starts one per cell for a
+# profile with `exchange = "academy"` (profiles/aurora), from the jail image (academy-py is in the lock), on the
+# cluster's network as hpcb-exchange-<run id>. The same server code as the hosted one, with two differences: no Globus
+# Auth (hpc-bridge sends no token to an exchange of the user's own with no scope set: exchange.exchange_scope()), and
+# messages kept in this process's memory (the hosted one uses Redis), which lives for the whole cell, across server
+# restarts.
+host = "0.0.0.0"
+port = 8700
+
+[backend]
+kind = "python"
