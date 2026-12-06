@@ -30,13 +30,96 @@ DEFAULT_SHAPE = "compute"
 
 
 @dataclass
+class Block:
+    """The block a shape's spend clock is on, as hpc-bridge knows it (`ShapeRuntime.block`). A reap, a rejected
+    submission or a switch starts a fresh one."""
+
+    # When a worker of the block last answered (a check, a task's result): the warm trust a call skips its check on.
+    # Voided alone by a failed dispatch or check, which keeps the block's identity (warmth._void_warm).
+    warm_confirmed_at: float | None = None
+    # When the block was first confirmed warm (for its walltime).
+    since: float | None = None
+    # The scheduler job id the block's canary reported when it was first confirmed warm (None: unknown).
+    job: str | None = None
+    # The block's last proof of life when something voided warm_confirmed_at (a failed dispatch or check, a runner
+    # rebuild) without finding it gone: the idle clock and the billing bound keep counting from it (warmth._void_warm).
+    last_proof_at: float | None = None
+    # Where the spend clock stopped while the block kept its identity (not found gone): a terminal verdict, a failed
+    # check with no idle window to bound a hold, the manager offline, an orphaned task, a runner rebuild, an error. If
+    # that block answers again, its clock resumes from here, so the gap is billed (cost._bank_warm_interval records it;
+    # warmth._provision resumes it).
+    clock_stopped_at: float | None = None
+
+
+@dataclass
+class Reap:
+    """Why a shape's block is presumed or known gone (`ShapeRuntime.reap`; warmth._mark_reaped). A confirmation clears
+    it."""
+
+    # The reason (None: not reaped).
+    why: str | None = None
+    # The agent has been handed that reason once: the call that detects a reap always answers needs_confirmation, even
+    # if it carried confirm_spend=True, so the user is asked AFTER learning of the reap.
+    told: bool = False
+    # The reap was found by a check (a task), which may already have asked for a new block.
+    kicked: bool = False
+
+
+@dataclass
+class Switch:
+    """A partition, account or size switch on a block spend was confirmed for (`ShapeRuntime.switch`; warmth._repoint):
+    that confirmation covered the old terms' block only, so the switch drops it and the next start asks again. A
+    confirmation clears it. (A block the old terms asked for that may still land is not tracked here: the check that
+    asked for it is — the old runner's SentCheck, which the endpoint keeps when the switch retires that runner.)"""
+
+    # The (partition, account, size) the confirmation covered (warmth._block_key; the size is resources.size_key's).
+    terms: tuple[Any, ...] | None = None
+    # On a facility endpoint, the block or check the switch left billing, to name.
+    left: LeftBlock | None = None
+    # A switch while spend was asked anyway (a reap): the terms the reap was on. The re-ask says the terms changed since
+    # while they differ from these — back on them, the block the reap found is that confirmation's again.
+    reap_terms: tuple[Any, ...] | None = None
+    # The switches moved the block's size: the re-ask says "partition, account or size" even when the terms are back to
+    # the confirmed ones.
+    size_moved: bool = False
+    # On an SSH endpoint: whether the old terms' block had come up (a worker answered on it: then it idle-releases after
+    # its last task), and the pilots last seen for it.
+    left_up: bool | None = None
+    left_pilots: SeenPilots | None = None
+
+
+@dataclass
+class Presumed:
+    """An idle presumption can come while the block is still up (an endpoint on a slower scaling pass;
+    `ShapeRuntime.presumed`): that block's age, job id, the latest it could have lived, and where the presumption
+    stopped its spend clock — so the block that answers next is dated and billed right (warmth._provision)."""
+
+    since: float | None = None
+    job: str | None = None
+    until: float | None = None
+    billed_until: float | None = None
+
+
+@dataclass(frozen=True)
+class Rejection:
+    """A shape's block submission that failed (one block; `ShapeRuntime.rejection`, set by warmth._void_rejected). The
+    re-ask says why (notices._reask_prefix), and a stop expects no pilot from it (server._stop_endpoint)."""
+
+    cause: str
+    partition: str | None   # the terms it was on
+    account: str | None
+    by_scheduler: bool      # the scheduler REJECTED those terms (False: it failed before the scheduler answered)
+    size: tuple[Any, ...] | None = None  # what it asked for (resources.size_key): the re-ask tells a changed size
+
+
+@dataclass
 class ShapeRuntime:
     """Warm/canary/spend state for ONE resource shape (its own Executor + AMQP sub)."""
 
     user_endpoint_config: dict
     runner: GlobusRunner | None = None
+    # The spend clock: when the block's current warm interval began (None: not billing now; cost._bank_warm_interval).
     warm_since: float | None = None
-    warm_confirmed_at: float | None = None
     # When this block first went 'provisioning' (cleared on warm) — the grace clock for the #32
     # pilot-rejection hint, so a not-yet-visible pilot during normal cold-start isn't cried as rejected.
     provisioning_since: float | None = None
@@ -70,62 +153,27 @@ class ShapeRuntime:
     # yes never covers another agent's call (server._agent_not_covered). Empty with `spend_confirmed` set: the implicit
     # agent's (a yes set directly, as before agents were told apart).
     confirmed_by: set[str] = field(default_factory=set)
-    # When the current block was first confirmed warm (for its walltime), and why it is presumed or known gone.
-    # `reap_told`: the agent has been handed that reason once — the call that detects a reap always answers
-    # needs_confirmation, even if it carried confirm_spend=True, so the user is asked AFTER learning of the reap.
-    # `reap_kicked`: the reap was found by a check (a task), which may already have asked for a new block.
-    block_since: float | None = None
-    # The scheduler job id the block's canary reported when it was first confirmed warm (None: unknown).
-    block_job: str | None = None
-    # The block's last proof of life when something voided warm_confirmed_at (a failed dispatch or check, a runner
-    # rebuild) without finding it gone: the idle clock and the billing bound keep counting from it (warmth._void_warm).
-    last_proof_at: float | None = None
-    # Where the spend clock stopped while the block kept its identity (not found gone): a terminal verdict, a failed
-    # check with no idle window to bound a hold, the manager offline, an orphaned task, a runner rebuild, an error. If
-    # that block answers again, its clock resumes from here, so the gap is billed (cost._bank_warm_interval records it;
-    # warmth._provision resumes it).
-    clock_stopped_at: float | None = None
-    reaped: str | None = None
-    reap_told: bool = False
-    reap_kicked: bool = False
-    # A partition, account or size switch on a block spend was confirmed for: that confirmation covered the old terms'
-    # block only, so the switch drops it and the next start asks again (warmth._repoint). `switched_terms`: the
-    # (partition, account, size) it covered (warmth._block_key; the size is resources.size_key's); `switch_left`: on a
-    # facility endpoint, the block or check the switch left billing, to name.
-    # A confirmation clears them. (A block the old terms asked for that may still land is not tracked here: the check
-    # that asked for it is — the old runner's SentCheck, which the endpoint keeps when the switch retires that runner.)
-    switched_terms: tuple[Any, ...] | None = None
-    switch_left: LeftBlock | None = None
-    # A switch while spend was asked anyway (a reap): the terms the reap was on. The re-ask says the terms changed since
-    # while they differ from these — back on them, the block the reap found is that confirmation's again.
-    reap_terms: tuple[Any, ...] | None = None
+    # The current block: its age, job, last proof of life and stopped spend clock (`Block`).
+    block: Block = field(default_factory=Block)
+    # Why the block is presumed or known gone, and whether the agent has been told (`Reap`).
+    reap: Reap = field(default_factory=Reap)
+    # What a partition, account or size switch since the last confirmation left (`Switch`). A confirmation clears it.
+    switch: Switch = field(default_factory=Switch)
     # Bumped by a switch: a task handle records the epoch it was sent in, and its result is proof of life only for a
     # block of that epoch — a task that finished on the old block, polled later, must not vouch for the new one
     # (warmth._resolve_task). Its end is still the old block's last activity, which every stamp of the new block passes.
     block_epoch: int = 0
-    # An idle presumption can come while the block is still up (an endpoint on a slower scaling pass): that block's
-    # age, job id, the latest it could have lived, and where the presumption stopped its spend clock — so the block
-    # that answers next is dated and billed right (warmth._provision).
-    presumed_block_since: float | None = None
-    presumed_block_job: str | None = None
-    presumed_block_until: float | None = None
-    presumed_billed_until: float | None = None
+    # A block an idle presumption may have left still up (`Presumed`).
+    presumed: Presumed = field(default_factory=Presumed)
     # Synchronous dispatches in flight on this shape (run_shell / reset_session inside their sync-wait). They hold
     # no poll handle, yet they ARE the worker's work: a canary queued behind one is not evidence the block is gone.
     inflight: int = 0
     # Batch tasks of ours on this shape's block, admitted and not settled (batch phase 1, hpc_bridge.batch): work on the
     # block like a running task — warmth, the idle presumption and the stop's busy refusal count it.
     batch_inflight: int = 0
-    # This shape's block submission failed (one block): (the cause, the partition and account it was on, and whether it
-    # was the scheduler that REJECTED those terms — False: it failed before the scheduler answered, a full home). Set
-    # with the confirmation it voids (warmth._void_rejected), cleared by the next confirmation. The re-ask says why
-    # (notices._reask_prefix), and a stop expects no pilot from it (server._stop_endpoint).
-    rejected: tuple[str, str | None, str | None, bool] | None = None
-    # ...and the size it asked for (resources.size_key), so the re-ask tells the same terms from a changed size.
-    rejected_size: tuple[Any, ...] | None = None
-    # The switches since the last confirmation moved the block's size (warmth._repoint): the re-ask says "partition,
-    # account or size" even when the terms are back to the confirmed ones. Cleared with `switched_terms`.
-    switched_size: bool = False
+    # This shape's block submission failed (one block), and on what (`Rejection`). Set with the confirmation it voids
+    # (warmth._void_rejected), cleared by the next confirmation.
+    rejection: Rejection | None = None
     # Why the confirmation was dropped before anything started: the block's size read again once the endpoint's
     # template was known differs from what the spend question named (warmth._provision). Cleared by a confirmation.
     resized: str | None = None
@@ -155,11 +203,6 @@ class ShapeRuntime:
     # than probing on every call (server._cold_answer). Good only for the cold spell it was taken in (after
     # `provisioning_since`) and the terms it was taken on (`block_epoch`).
     probe_said: tuple[int, float, str] | None = None
-    # What a partition or account switch on an SSH endpoint left (warmth._repoint): whether the old terms' block had
-    # come up (a worker answered on it: then it idle-releases after its last task), and the pilots last seen for it.
-    # Cleared by a confirmation, as `switched_terms` is.
-    switch_left_up: bool | None = None
-    switch_left_pilots: SeenPilots | None = None
     # The block an earlier hpc-bridge server left running that this confirmation took over, on the same terms
     # (hpc_bridge.earlier: its block request, so the check lands on it): the answer that confirmed says so, once.
     earlier_reused: EarlierBlock | None = None

@@ -338,7 +338,7 @@ async def test_warmth_is_dated_from_when_the_worker_answered(monkeypatch):
     runner._canary_done_at = time.monotonic() - 20  # it answered 20 s before the next probe
     assert (await _ensure_endpoint_up(app)).status == "up"
     rt = _shape_runtime(app, "compute")
-    assert time.monotonic() - rt.warm_confirmed_at >= 19.9  # the real answer time, not when it was read
+    assert time.monotonic() - rt.block.warm_confirmed_at >= 19.9  # the real answer time, not when it was read
     assert len(ex.submitted) == 1                            # and the pending canary was reused, not resubmitted
 
 

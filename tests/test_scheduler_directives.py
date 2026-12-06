@@ -577,7 +577,7 @@ def test_a_reaped_blocks_pilot_is_not_named_by_a_reconnect():
     rt = ShapeRuntime(user_endpoint_config={"provider_type": "SlurmProvider", "compute": True})
     rt.pilots = SeenPilots(jobs=(("100", "R", "None", "RUNNING"), ("88", "H", "x", "H")), at=time.monotonic() - 3600,
                        subject="100")
-    rt.spend_confirmed, rt.block_since, rt.block_job = True, time.monotonic() - 3000, "100"
+    rt.spend_confirmed, rt.block.since, rt.block.job = True, time.monotonic() - 3000, "100"
     up = warmth._ssh_left(rt)
     assert up is not None and up.up and up.pilots is not None and [p[0] for p in up.pilots.jobs] == ["88"]
     app = AppCtx(facility=SimpleNamespace(supported_shapes=("login", "compute")), profile=Profile())
