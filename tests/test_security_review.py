@@ -357,7 +357,7 @@ def test_proven_commit_counts_an_endpoint_this_session_bootstrapped(monkeypatch,
                               scratch_root="/s/{user}", partition="main").model_dump(mode="json")
     app = _app()
     app.state.reused, app.state.endpoint_id = True, "eid-A"  # the just-started endpoint, re-found online next connect
-    app.bootstrapped_endpoints.add("eid-A")  # …but THIS session started it
+    app.bootstrapped_endpoints["eid-A"] = "byo"  # …but THIS session started it, for this facility
     app.pending_facility_cache["byo"] = ("h.example.edu", details)
     connect._commit_proven_facility(app, "byo")
     assert store.get("h.example.edu") is not None  # proven: the canary ran on these details
@@ -374,7 +374,7 @@ def test_reuse_note_distinguishes_our_own_fresh_start_from_a_real_reuse():
     app = _app()
     app.state.endpoint_id = "eid-A"
     assert connect._reuse_note(app, True, object()).startswith("reused the already-online endpoint")
-    app.bootstrapped_endpoints.add("eid-A")
+    app.bootstrapped_endpoints["eid-A"] = "f"
     assert connect._reuse_note(app, True, object()).startswith("reconnected to the endpoint this session started")
     assert connect._reuse_note(app, False, object()) == ""  # no cli on a bare object: no first-contact note
 

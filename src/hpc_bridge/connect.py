@@ -85,12 +85,15 @@ def _commit_proven_facility(app: AppCtx, facility: str) -> None:
     pending = app.pending_facility_cache.pop(facility, None)
     if pending is None:
         return
-    if app.state.reused and not _ours(app) and not _reuse_runs(app, pending):
+    started_for = app.bootstrapped_endpoints.get(app.state.endpoint_id or "")
+    if app.state.reused and started_for != facility and not _reuse_runs(app, pending):
         # The canary ran on an endpoint that was ALREADY online under an earlier config — it proves nothing
         # about these details (review 2: a bogus interface got committed this way). Leave the old proven
         # entry as it is. An endpoint THIS session bootstrapped and then re-found online is ours: the
         # canary did run on these details (live 2026-09-04: a fresh BYO bring-up was never cached). Ours by its
-        # endpoint id, never by the facility id: a later connect of the same facility may reach another endpoint.
+        # endpoint id AND the facility id it was started for: a later connect of the same facility may reach another
+        # endpoint, and two facility ids on one host share one endpoint (round 2 of 2026-12-06: the second id's
+        # untried config had been cached as proven).
         return
     try:
         binding._facility_store().put(*pending)
@@ -753,7 +756,7 @@ async def _bring_up_login(
     try:
         block = await warmth._provision(app, "login", force_canary=True)
         if not app.state.reused and app.state.endpoint_id:  # a FRESH bootstrap: later calls re-find it online
-            app.bootstrapped_endpoints.add(app.state.endpoint_id)  # and read as reused (`_ours`)
+            app.bootstrapped_endpoints[app.state.endpoint_id] = facility  # and read as reused (`_ours`)
         if (facility in app.pending_facility_cache and app.session_facilities.get(facility) is entry
                 and not app.state.reused):  # a reused endpoint ran none of this config: nothing of it started
             app.details_started.add(facility)  # past `start` on it: a later poll's failure never drops it

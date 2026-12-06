@@ -43,7 +43,7 @@ def test_the_same_session_reconnect_note_says_it_is_the_same_endpoint_and_why_re
 
     app = AppCtx(facility=FakeFacility(), profile=Profile())
     app.state.endpoint_id = "eid-A"
-    app.bootstrapped_endpoints.add("eid-A")
+    app.bootstrapped_endpoints["eid-A"] = "f"
     note = connect._reuse_note(app, True, object())
     assert note.startswith("reconnected to the endpoint this session started"), note   # the graders' contract string
     assert SAME in note, note
@@ -112,7 +112,7 @@ async def test_a_block_that_does_not_fit_the_envelope_names_no_cap_raise(world):
     assert st.status == "needs_confirmation" and "does not fit envelope" in (st.notice or ""), st
     assert not _names_a_raise(st.notice), st.notice
     assert "cannot raise the envelope's cap" in (st.notice or ""), st.notice
-    assert "a slice on per-core partition 'shared'" in (st.notice or ""), st.notice   # this world has one (round 1)
+    assert "slice" not in (st.notice or ""), st.notice   # round 2: a 1-core slice bills 1, over the 0.5 left
     assert "wait for the envelope's jobs to end" in (st.notice or ""), st.notice
 
 
@@ -295,7 +295,7 @@ def test_a_reuse_of_an_earlier_endpoint_is_not_committed_as_proven_by_the_facili
     app = AppCtx(facility=FakeFacility(), profile=Profile())
     app.state.reused, app.state.endpoint_id = True, "eid-B"
     app.bootstrapped_facilities = {"byo"}         # what 16a2d07 recorded: the facility id …
-    app.bootstrapped_endpoints = {"eid-A"}        # … and what this session started: endpoint A, not B
+    app.bootstrapped_endpoints = {"eid-A": "byo"}  # … and what this session started: endpoint A, not B
     app.pending_facility_cache["byo"] = ("h.example.edu", details)
     connect._commit_proven_facility(app, "byo")
     assert store.get("h.example.edu") is None
@@ -416,3 +416,141 @@ def test_a_swarm_cap_is_checked_against_the_reserved_worst_case_and_the_named_ca
         raise AssertionError("a cap below what the envelope reserves was accepted")
     named = swarm.terms_for(w.app, agents=1, walltime="00:20:00", queue="capacity", cap=float(m.group(1)))
     assert named.cap >= named.worst_case, named
+
+
+# ======================================================================================================================
+# Review round 2 of 4433b99
+# ======================================================================================================================
+
+# ---- A. a smaller block is named only when it fits what is left -------------------------------------------------------
+
+async def test_no_smaller_block_is_named_when_none_fits_what_is_left(tmp_path):
+    w = _sliced_world(tmp_path)
+    await _confirmed(w.app, command="sleep 3600", envelope={"cap": 4.5})        # 4 of 4.5 held: 0.5 left
+    st = await _block(w.app, nodes=2)                                           # 8
+    assert st.status == "needs_confirmation" and "does not fit envelope" in (st.notice or ""), st
+    assert "fewer nodes" not in (st.notice or "") and "slice" not in (st.notice or ""), st.notice
+    assert "ask the user to wait for the envelope's jobs to end" in (st.notice or ""), st.notice
+    one = await _block(w.app, nodes=1)                                          # why: 1 node is 4, a slice 1
+    sl = await _block(w.app, partition="shared", cores=1, whole_node=False)
+    assert "does not fit envelope" in (one.notice or "") and "does not fit envelope" in (sl.notice or "")
+
+
+async def test_fewer_nodes_is_not_named_when_one_node_does_not_fit_but_a_slice_that_fits_is(tmp_path, monkeypatch):
+    from tests.test_batch_phase2a_r1 import _capture_provision
+
+    w = _sliced_world(tmp_path)
+    await _confirmed(w.app, command="sleep 3600", envelope={"cap": 5.5})        # 1.5 left
+    st = await _block(w.app, nodes=2)                                           # 8; one node 4; a 1-core slice 1
+    assert "fewer nodes" not in (st.notice or ""), st.notice
+    assert "a slice on per-core partition 'shared'" in (st.notice or ""), st.notice
+    seen = await _capture_provision(monkeypatch, w.app)
+    await _block(w.app, partition="shared", cores=1, whole_node=False)          # the way out it names
+    assert seen.get("pool") == [1.0], seen
+
+
+def _pbs_node_hours(tmp_path):
+    """PBS with no charge weights (ALCF's shape): every queue counts node-hours, so a slice bills a whole node-hour."""
+    from types import SimpleNamespace
+
+    from hpc_bridge.models import PartitionShape
+    from tests.fake_sched import FakeSched
+    from tests.test_batch_phase2a import _app
+
+    queues = [PartitionShape(name="workq", kind="whole_node", cores=4),
+              PartitionShape(name="shared", kind="per_core", cores=4, memory_gb=16.0)]
+    sched = FakeSched(tmp_path / "sched", scheduler="pbs", user="u")
+    return SimpleNamespace(tmp=tmp_path, sched=sched, app=_app(tmp_path, sched, scheduler="pbs", partitions=queues))
+
+
+async def test_a_slice_billed_as_a_whole_node_hour_is_not_named(tmp_path, monkeypatch):
+    from hpc_bridge import jobs, resources, terms
+
+    w = _pbs_node_hours(tmp_path)
+    monkeypatch.setattr(terms, "size_refusal", lambda *_a, **_k: None)   # the price alone decides here
+    await _confirmed(w.app, command="sleep 3600", partition="workq", envelope={"cap": 1.5})   # 1 node-hour: 0.5 left
+    st = await _block(w.app, partition="workq")                                 # 1 node-hour
+    assert st.status == "needs_confirmation" and "does not fit envelope" in (st.notice or ""), st
+    assert "slice" not in (st.notice or ""), st.notice
+    one = {"compute": True, "partition": "shared", resources.CORES: 1, resources.WHOLE: False}
+    assert jobs._priced(w.app, one, 3600.0).worst == 1.0                      # why: a slice bills a node-hour too
+
+
+# ---- B. a config is proven only on the endpoint THIS facility id bootstrapped -----------------------------------------
+
+def test_another_facility_ids_untried_config_on_this_sessions_endpoint_is_not_proven(monkeypatch, tmp_path):
+    """Two BYO facility ids on one host share one endpoint name, so one endpoint id: the endpoint started for `byo1` is
+    reached by `byo2`'s connect, whose config never ran. Its canary proves nothing about that config; it is still the
+    SAME endpoint this session started."""
+    from hpc_bridge import connect
+    from hpc_bridge.models import FacilityDetails
+    from hpc_bridge.state import FacilityStore
+
+    store = FacilityStore(tmp_path / "facilities.json")
+    monkeypatch.setattr(binding, "_facility_store", lambda: store)
+    untried = FacilityDetails(ssh_host="h.example.edu", interface="bogus0", env_setup="true",
+                              scratch_root="/s/{user}", partition="gpu").model_dump(mode="json")
+    app = AppCtx(facility=FakeFacility(), profile=Profile())
+    app.bootstrapped_endpoints = {"eid-A": "byo1"}           # started this session for byo1
+    app.state.reused, app.state.endpoint_id = True, "eid-A"   # reached by byo2's connect
+    app.pending_facility_cache["byo2"] = ("h.example.edu", untried)
+    connect._commit_proven_facility(app, "byo2")
+    assert store.get("h.example.edu") is None
+    assert SAME in connect._reuse_note(app, True, object())
+    ran = FacilityDetails(ssh_host="h.example.edu", interface="ib0", env_setup="true",
+                          scratch_root="/s/{user}", partition="main").model_dump(mode="json")
+    app.pending_facility_cache["byo1"] = ("h.example.edu", ran)
+    connect._commit_proven_facility(app, "byo1")              # the facility it was started for: proven
+    assert (store.get("h.example.edu") or {}).get("interface") == "ib0"
+
+
+# ---- C. a limit the call narrows itself is the call's, not the envelope's ---------------------------------------------
+
+async def test_a_calls_own_max_concurrent_blocks_is_named_as_the_calls(camp_world):  # noqa: F811
+    await _opened(camp_world.app, {**POOL, "max_blocks": 2})                   # the envelope sets no block limit
+    out = await _open(camp_world.app, {**POOL, "max_blocks": 1},
+                      envelope={"deadline_hours": 24, "max_concurrent_blocks": 1})
+    assert out.reason == "envelope_limit", out
+    notice = out.notice or ""
+    assert "this call's own max_concurrent_blocks 1" in notice and "the envelope sets none" in notice, notice
+    assert "fixed" not in notice and "wait" not in notice, notice
+    assert "call again without it, or with one of at least 3" in notice, notice
+    wider = await _open(camp_world.app, {**POOL, "max_blocks": 1},
+                        envelope={"deadline_hours": 24, "max_concurrent_blocks": 3})   # a way out it names
+    assert wider.phase == "open", wider
+
+
+# ---- D. a block the envelope admits no more names how to go on --------------------------------------------------------
+
+async def test_a_block_over_the_envelopes_max_jobs_names_how_to_close_it(tmp_path, monkeypatch):
+    from hpc_bridge import server
+    from tests.test_batch_phase2a_r1 import _capture_provision
+
+    w = _sliced_world(tmp_path)
+    first = await _confirmed(w.app, command="sleep 60", envelope={"cap": 100, "max_jobs": 1})
+    eid = first.envelope.envelope_id
+    st = await _block(w.app)
+    assert st.reason == "envelope_limit", st
+    assert "waiting does not help" in (st.notice or ""), st.notice
+    assert f"cancel('{eid}', 'drain')" in (st.notice or ""), st.notice
+    await server._cancel(w.app, eid, "drain")                                   # the way out it names
+    seen = await _capture_provision(monkeypatch, w.app)
+    await _block(w.app)
+    assert seen.get("confirm") is True, seen
+
+
+async def test_a_block_past_the_envelopes_deadline_names_how_to_go_on(tmp_path, monkeypatch):
+    import time
+
+    from tests.test_batch_phase2a_r1 import _capture_provision
+
+    w = _sliced_world(tmp_path)
+    first = await _confirmed(w.app, command="sleep 3600", envelope={"cap": 100})
+    Ledger.open().update_envelope(first.envelope.envelope_id, deadline=time.time() - 1)   # its deadline passed
+    st = await _block(w.app)
+    assert st.status == "needs_confirmation" and st.reason == "envelope_limit", st
+    assert "admits nothing more" in (st.notice or ""), st.notice
+    assert "the same call again starts it outside any envelope" in (st.notice or ""), st.notice
+    seen = await _capture_provision(monkeypatch, w.app)
+    await _block(w.app)                                                         # the way out it names
+    assert seen.get("confirm") is True, seen

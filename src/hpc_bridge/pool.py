@@ -1170,13 +1170,22 @@ def _narrowed(theirs: Any, call: Any) -> int | None:
 def _limit_refusal(led: Any, e: dict[str, Any] | None, req: EnvelopeRequest, spec: PoolSpec) -> str | None:
     """The pool against the envelope's other dimensions. With no envelope yet (`e` None) the call's own limits are the
     ones its yes approves, so a larger max_concurrent_blocks is a real way out; inside an open envelope its limits are
-    fixed (`_narrowed`), so the ways out are a smaller pool, or waiting for its other campaigns to end."""
+    fixed (`_narrowed`), so the ways out are a smaller pool, or waiting for its other campaigns to end — unless the
+    limit that binds is the one the call narrowed itself, whose ways out are the call's own (review round 2)."""
     mcb = _narrowed((e or {}).get("max_concurrent_blocks"), req.max_concurrent_blocks) if e else \
         req.max_concurrent_blocks
     if mcb:
         held = sum(int(c["max_blocks"]) for c in led.campaigns(envelope_id=e["id"], states=("open", "paused",
                                                                                           "aborting"))) if e else 0
-        if held + spec.max_blocks > int(mcb):
+        theirs = int((e or {}).get("max_concurrent_blocks") or 0)
+        need = held + spec.max_blocks
+        if e is not None and need > int(mcb) and req.max_concurrent_blocks and (not theirs or need <= theirs):
+            return (f"this call's own max_concurrent_blocks {int(req.max_concurrent_blocks)} admits no more: the "
+                    f"envelope's campaigns may hold up to {held} block(s) already, and this pool asks for "
+                    f"{spec.max_blocks} more ("
+                    + (f"the envelope's own limit is {theirs}" if theirs else "the envelope sets none")
+                    + f") — call again without it, or with one of at least {need}")
+        if need > int(mcb):
             out = (f"the envelope's max_concurrent_blocks is {int(mcb)}: its campaigns may hold up to {held} block(s) "
                    f"already, and this pool asks for {spec.max_blocks} more — ")
             if e is None:

@@ -333,7 +333,7 @@ def test_endpoint_reuse_graders_read_the_products_own_same_session_note():
 
     app = AppCtx(facility=None, profile=Profile())
     app.state.endpoint_id = "eid-A"
-    app.bootstrapped_endpoints.add("eid-A")
+    app.bootstrapped_endpoints["eid-A"] = "f"
     note = connect._reuse_note(app, True, object())
     assert note.startswith(INTRA_SESSION_RECONNECT), note
     calls = [_conn(False, "proposed_facility_details"), _conn(False, "provisioning", notice="first contact over SSH: u@h"),

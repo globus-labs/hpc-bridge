@@ -1293,8 +1293,11 @@ def _a_swarms(app: AppCtx, e: dict[str, Any]) -> bool:
     """Is envelope `e` a swarm's (approved by a swarm the ledger records: swarm_sched opens it with the swarm id)? Its
     owner is the server that runs the swarm, and once that server restarts the owner is gone — yet the swarm's
     lifecycle owns it (taken over with the swarm, closed with it), so no later session may take it as an orphan (review
-    of 2026-12-06: a yes had rebound it, and the swarm's close then left it open)."""
-    return _ledger(app).swarm(str(e.get("approved_by") or "")) is not None
+    of 2026-12-06: a yes had rebound it, and the swarm's close then left it open). One an older server already rebound
+    to a session carries that session's id, so it is known by what it holds: a swarm's job (`source` swarm)."""
+    led = _ledger(app)
+    return (led.swarm(str(e.get("approved_by") or "")) is not None
+            or any(j.get("source") == "swarm" for j in led.jobs(envelope_id=e["id"])))
 
 
 def _ceiling_room(app: AppCtx, accounts: list[str], unit: str, *, except_id: str | None = None
@@ -2915,7 +2918,6 @@ async def block_admission(app: AppCtx, shape: str, *, partition: str | None, acc
     needs_confirmation naming the envelope. A confirmed block resized by a later confirmation is admitted again. None:
     no envelope here (the 0.1.18 floor alone), or it fits."""
     from . import warmth
-    from .terms import block_size
 
     if shape != "compute" or not _has_login_shape(app):
         return None
@@ -2947,16 +2949,12 @@ async def block_admission(app: AppCtx, shape: str, *, partition: str | None, acc
         wall = float(_parse_hhmmss(uec.get("walltime"))) if uec.get("walltime") else 0.0
     except (TypeError, ValueError):
         wall = 0.0
-    size, sh = block_size(app, uec)
-    got = resources.rate_of(size, sh, scheduler_of(app))
-    min_h = sh.min_charge_h if sh is not None else None
-    if got is None or not wall:
+    if (p := _priced(app, uec, wall)) is None:
         return EndpointStatus(status="needs_confirmation", block_state="cold", endpoint_id=app.state.endpoint_id,
                               notice=(f"Envelope {e['id']} is open, and this block's cost cannot be bounded (its "
                                       "partition's node size or the walltime is not known), so it cannot be admitted "
                                       "against the envelope: name cores=/nodes= and a walltime. Nothing was started."))
-    rate, unit, _per = got
-    worst = rate * max(wall / 3600, min_h or 0.0)
+    size, rate, unit, min_h, worst = p.size, p.rate, p.unit, p.min_h, p.worst
     await tick(app, envelope_ids=[e["id"]])
     e = _ledger(app).envelope(e["id"]) or e
     if (why := unit_refusal(e, unit, call=None)) is not None:   # a yes cannot fix it: refused, never asked
@@ -2971,7 +2969,7 @@ async def block_admission(app: AppCtx, shape: str, *, partition: str | None, acc
                                  deadline=float(e["deadline"]))
     except EnvelopeExhausted as exc:
         info = envelope_info(app, _ledger(app).envelope(e["id"]) or e)
-        ways = "".join(f"{w}, " for w in _cheaper_blocks(app, e, uec, size))
+        ways = "".join(f"{w}, " for w in _cheaper_blocks(app, e, uec, p, wall, left=exc.cap - exc.held))
         return EndpointStatus(status="needs_confirmation", block_state="cold", endpoint_id=app.state.endpoint_id,
                               notice=(f"This block does not fit envelope {e['id']}, which binds everything hpc-bridge "
                                       f"starts: it needs up to {fig_up(worst)} {unit} and "
@@ -2981,36 +2979,83 @@ async def block_admission(app: AppCtx, shape: str, *, partition: str | None, acc
                                       "started."))
     except EnvelopeLimit as exc:
         allowed = " and ".join(_allowed_blocks(e, uec, size))
+        how = (f": ask the user for {allowed}. Nothing was started." if allowed else   # max_jobs: none for a block
+               f", and waiting does not help. Nothing was started.{close_words(e)}")
         return EndpointStatus(status="needs_confirmation", reason="envelope_limit", block_state="cold",
                               endpoint_id=app.state.endpoint_id,
                               notice=(f"Envelope {e['id']}, which binds everything hpc-bridge starts, does not admit "
                                       f"this block: {exc}. A block's confirmation cannot change the envelope's "
-                                      "limits" + (f": ask the user for {allowed}" if allowed else "")
-                                      + ". Nothing was started."))
+                                      f"limits{how}"))
     except EnvelopeError as exc:   # closed meanwhile, or past its deadline
+        now_e = _ledger(app).envelope(e["id"]) or e
+        how = (close_words(now_e) if now_e.get("state") in ENVELOPE_ADMITTING else   # past its deadline, not yet read
+               " It admits nothing more, so this block is not admitted against it: the same call again starts it "
+               "outside any envelope, on its own confirmation — ask the user whether to.")
         return EndpointStatus(status="needs_confirmation", reason="envelope_limit", block_state="cold",
                               endpoint_id=app.state.endpoint_id,
-                              notice=f"Envelope {e['id']} does not admit this block: {exc}. Nothing was started.")
+                              notice=f"Envelope {e['id']} does not admit this block: {exc}. Nothing was started.{how}")
     app.block_reserved[shape] = rid   # bound to the block this confirmation stands for (server._ensure_up_once)
     return None
 
 
-def _cheaper_blocks(app: AppCtx, e: dict[str, Any], uec: dict[str, Any], size: resources.Size) -> list[str]:
-    """The smaller blocks that exist for a block over what an envelope has left, as ways out to name: fewer nodes
-    when it has more than one, fewer cores for a slice of more than one, a slice on a per-core partition (one the
-    envelope allows) for a whole node. None of them for a one-node block on a whole-node queue: only waiting is."""
-    out: list[str] = []
+@dataclass(frozen=True)
+class _Price:
+    """What a block is reserved at: its size, rate an hour and unit (resources.rate_of), the queue's minimum charge, and
+    its worst case — the rate × max(walltime, that minimum)."""
+
+    size: resources.Size
+    rate: float
+    unit: str
+    min_h: float | None
+    worst: float
+
+
+def _priced(app: AppCtx, uec: dict[str, Any], wall: float) -> _Price | None:
+    """A block of compute config `uec` for `wall` seconds, priced as `block_admission` reserves it — or None when it
+    cannot be bounded (its partition's node size or the walltime is not known)."""
+    from .terms import block_size
+
+    size, sh = block_size(app, uec)
+    got = resources.rate_of(size, sh, scheduler_of(app))
+    if got is None or not wall:
+        return None
+    rate, unit, _per = got
+    min_h = sh.min_charge_h if sh is not None else None
+    return _Price(size, rate, unit, min_h, rate * max(wall / 3600, min_h or 0.0))
+
+
+def _cheaper_blocks(app: AppCtx, e: dict[str, Any], uec: dict[str, Any], p: _Price, wall: float, *,
+                    left: float) -> list[str]:
+    """The smaller blocks to name as ways out for a block over what an envelope has `left`: fewer nodes (more than one
+    asked), fewer cores (a slice of more than one), a slice on a per-core partition the envelope allows (a whole
+    node). Each is priced at its smallest — one node, one core — as admission prices it (`_priced`), and named only
+    when that fits what is left, in the envelope's unit, and the facility takes it as ensure_endpoint_up checks a size
+    (`terms.size_refusal`): a named way out is one that admits (review round 2: "fewer nodes" had been named where one
+    node did not fit, and a slice on PBS, which bills a whole node-hour). None fits: only waiting is named."""
+    from .terms import size_refusal
+
+    size = p.size
+    tries: list[tuple[str, dict[str, Any]]] = []   # (its words, what it changes: None clears a key)
     if size.nodes > 1:
-        out.append("for a block of fewer nodes")
+        tries.append(("for a block of fewer nodes", {resources.NODES: 1}))
     elif size.whole_node is False and (size.cores or 0) > 1:
-        out.append("for a slice of fewer cores")
+        tries.append(("for a slice of fewer cores", {resources.CORES: 1}))
     allowed = json.loads(e.get("partitions") or "[]")
     here = uec.get("partition")
-    slices = [p.name for p in getattr(app.facility, "partitions", None) or []
-              if p.kind == "per_core" and (not allowed or p.name in allowed)
-              and (size.whole_node is not False or p.name != here)]
-    if slices:
-        out.append("for a slice on per-core partition " + " or ".join(repr(n) for n in slices))
+    for part in getattr(app.facility, "partitions", None) or []:
+        if part.kind == "per_core" and (not allowed or part.name in allowed) and (
+                size.whole_node is not False or part.name != here):
+            tries.append((f"for a slice on per-core partition {part.name!r}",   # with its own default memory
+                          {"partition": part.name, resources.NODES: 1, resources.CORES: 1, resources.WHOLE: False,
+                           resources.MEM: None}))
+    out = []
+    for words, change in tries:
+        after = {k: v for k, v in {**uec, **change}.items() if v is not None}
+        q = _priced(app, after, wall)
+        if q is None or q.unit != p.unit or q.worst > left + 1e-9:
+            continue
+        if size_refusal(app, after, {k: v for k, v in change.items() if k != "partition"}, set(change)) is None:
+            out.append(words)
     return out
 
 

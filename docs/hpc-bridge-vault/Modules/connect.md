@@ -140,12 +140,14 @@ A user came back to Perlmutter weeks after connecting it: its config PROVEN and 
 
 Three fresh-user sessions on globus1 showed: (1) the connect right after our own `bootstrap` re-finds the endpoint online
 and reads as `reused` — which skipped the proven-cache commit forever and told the agent it had "reused an already-online
-endpoint" seconds after a fresh start. `AppCtx.bootstrapped_endpoints` records the endpoint ids THIS session
-bootstrapped (`_ours`); `_commit_proven_facility` skips only a reuse of an endpoint from before the session, `_reuse_note`
-says "reconnected to the endpoint this session started", and the result's `reused` flag is False for our own start. All
-three key on the endpoint id, not the facility id (review of 2026-12-06: they had keyed on the facility, so a later
-connect of the same facility that reached another endpoint, online from an earlier session, was called "the SAME
-endpoint" with `reused: false`, and its canary cached this session's config as proven). Since 2026-12-06 the note
+endpoint" seconds after a fresh start. `AppCtx.bootstrapped_endpoints` maps each endpoint id THIS session bootstrapped
+to the facility id it was started for; `_reuse_note` says "reconnected to the endpoint this session started" and the
+result's `reused` flag is False for our own start, both by the endpoint id alone (`_ours`); `_commit_proven_facility`
+counts the canary as proof only on an endpoint started for that same facility id (else only `_reuse_runs`). Review of
+2026-12-06: all three had keyed on the facility, so a later connect of the same facility that reached another endpoint,
+online from an earlier session, was called "the SAME endpoint" with `reused: false`, and its canary cached this
+session's config as proven. Round 2: two facility ids on one host share one endpoint name, so one endpoint id — the
+endpoint started for one never ran the other's config, which an id-only check had cached as proven. Since 2026-12-06 the note
 goes on: "the SAME endpoint, not a new one (`reused` is true only for one from before this session)". Asked whether the
 endpoint was reused or a new one set up, two gpt-oss agents had read the false flag as "a new endpoint was set up" (sweep
 20261206-0036, P3). The user kept the bool (option b): #78's contract stands, and the endpoint_reuse graders still key on
