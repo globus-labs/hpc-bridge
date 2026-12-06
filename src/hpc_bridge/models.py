@@ -16,10 +16,17 @@ from pydantic import (
 
 # The session's spend so far, carried by every result: its billed blocks' node-hours × the charge factor
 # (HPC_BRIDGE_CHARGE_FACTOR), an upper bound — or None, not known: a billed block ran and no charge factor is
-# configured. A billed block never reads 0 (the review of 2026-12: a 0 there read as a free tier).
+# configured. A billed block never reads 0 (the review of 2026-12: a 0 there read as a free tier). Set in ONE place, at
+# the tool boundary (server._fills_spend → cost.with_session_spend), never by the answer's builder; the default None is
+# what an answer the boundary missed would say: not known, never free (the modelling review of 2026-12, M2 C1: 69 of
+# 111 constructions had relied on a default of 0.0). It counts the session's own compute blocks (the REPL's: run_shell,
+# run_batch) only: a submit_job job, a campaign or a swarm bills on its own envelope or job, which status(id) reports —
+# beside one, this figure can read 0 while it bills (review round 1, 2026-12-06: the description now says so).
 SessionSpend = Annotated[float | None, Field(description=(
-    "This session's billed blocks so far: node-hours × the facility's charge factor (an upper bound). null = not "
-    "known: a billed block ran and no charge factor is configured — it is NOT free."))]
+    "This session's own compute blocks (run_shell, run_batch) billed so far: node-hours × the facility's charge factor "
+    "(an upper bound). null = not known: a billed block ran and no charge factor is configured — it is NOT free. "
+    "A submit_job job, a campaign or a swarm is NOT in it, and bills while this reads 0: status(id) reports its own "
+    "spend (the envelope's `spent`, the swarm's `billed_node_hours`)."))]
 
 
 @dataclass(frozen=True)
@@ -236,7 +243,7 @@ class EnvInfo(BaseModel):
 @dataclass(frozen=True)
 class TermsOrigin:
     """Where the bound facility's DEFAULT terms came from, recorded when it is bound (connect_facility, or the startup
-    pin): read by notices._block_terms for every block of that binding."""
+    pin): read by terms.block_terms for every block of that binding."""
 
     partition: DefaultSource = "registry"   # the default partition's source (facility_template is decided per block)
     account_needed: bool | None = None      # the registry entry's account_required; None: a facility you bring yourself
@@ -298,10 +305,14 @@ class BlockTerms(BaseModel):
 
 class UnledgeredJob(BaseModel):
     """A job of the user's the meter's sweep found that hpc-bridge did not start (a script's own sbatch, a subprocess):
-    counted against the envelope until the user says it is not theirs (submit_job(exclude_jobs=[…])). `session_block`:
-    it is this session's own compute block, confirmed before the envelope opened — counted (it bills the same
-    allocation), never one to exclude. `unit`: what its figures count; one in another unit than its envelope's is never
-    added to it, nor converted, and the envelope admits nothing while it can bill."""
+    counted against the envelope until the user says it is not theirs (submit_job(exclude_jobs=[…])). Three kinds are
+    hpc-bridge's own blocks — counted (they bill the same allocation), never ones to exclude (exclude_jobs refuses
+    them): `session_block`, this session's compute block, which no reservation of the envelope stands for;
+    `taken_for_block` (with `session_block`), a Globus Compute pilot taken for it while its job is not known (it is
+    starting, or up with no worker naming its job yet) — another of the account's may be counted so, never one of the
+    session's left out; `other_session_block`, another hpc-bridge session's block on this endpoint (its block record:
+    an earlier session's, or a concurrent live one's). `unit`: what its figures count; one in another unit than its
+    envelope's is never added to it, nor converted, and the envelope admits nothing while it can bill."""
 
     native_id: str
     name: str | None = None
@@ -309,6 +320,8 @@ class UnledgeredJob(BaseModel):
     charged: float = 0.0
     committed: float = 0.0
     session_block: bool = False
+    taken_for_block: bool = False
+    other_session_block: bool = False
     unit: str | None = None
 
 
@@ -488,7 +501,7 @@ class ShellOutcome(_OmitsNullReason):
     stdout: str = ""
     stderr_snippet: str = ""
     block_state: Literal["warm", "cold", "provisioning"]
-    session_spend: SessionSpend = 0.0
+    session_spend: SessionSpend = None
     est_wait_s: int | None = None
     # phase="running": poll for this task's result with poll_task(task_id). None for every other phase.
     task_id: str | None = None
@@ -617,7 +630,7 @@ class EndpointStatus(_OmitsNullReason):
     reason: str | None = None   # omitted when None (_OmitsNullReason)
     block_state: Literal["warm", "cold", "provisioning"]
     endpoint_id: str | None = None
-    session_spend: SessionSpend = 0.0
+    session_spend: SessionSpend = None
     # Scheduler queue/partition this shape will provision onto (from the discovery selection gate,
     # or the facility default). None for the login shape.
     partition: str | None = None
@@ -646,7 +659,7 @@ class EndpointStatus(_OmitsNullReason):
     preauth_command: str | None = None
     # stop_endpoint while Jobs-mode jobs of ours can still bill (batch phase 2a): each one — its scheduler id, state and
     # what it can still bill. needs_confirmation asks stop_endpoint(jobs="cancel"|"keep"); a stop that kept them names
-    # them here (draining, never down).
+    # them here (draining, never down), and so does teardown_endpoint, which never ends one.
     jobs: list[JobInfo] = Field(default_factory=list)
     # stop_endpoint / teardown_endpoint while an endpoint handoff (export_handoff, batch phase 2b) of this endpoint is
     # unexpired, or its canary is still out: each one. On an endpoint hpc-bridge stood up, needs_confirmation asks
@@ -667,6 +680,9 @@ class EndpointStatus(_OmitsNullReason):
     # (not on the wire) the block part refused this call's arguments and set nothing — so the env asked with them is
     # not applied either (block environments, review R2-S1: never read from the notice's words)
     _nothing_set: bool = PrivateAttr(default=False)
+    # (not on the wire) a stop's or teardown's needs_confirmation: the answers it asks for (`swarms`, `handoffs`,
+    # `campaigns`, `jobs`), so the whole call can be named (server._whole_call) — never read from the notice's words
+    _asks: tuple[str, ...] = PrivateAttr(default=())
 
 
 # ---- batch phase 1 (vault `Planned/Batch and swarm execution.md`) ----------------------------------------------------
@@ -788,7 +804,7 @@ class BatchStatus(BaseModel):
     # needs_confirmation / needs_account: the block the spend question is about; on the call that newly confirmed
     # spend (a run_batch with confirm_spend=True): the block it confirmed (a receipt), as ensure_endpoint_up's
     block: BlockTerms | None = None
-    session_spend: SessionSpend = 0.0
+    session_spend: SessionSpend = None
     notice: str | None = None
     job: JobInfo | None = None
     envelope: EnvelopeInfo | None = None

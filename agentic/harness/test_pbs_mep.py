@@ -206,7 +206,7 @@ def _facility(tmp_path):
 
 
 def test_the_template_takes_what_the_plugin_sends_and_renders_polaris_shaped(tmp_path):
-    from hpc_bridge.facility.mep import _template_idle_s
+    from hpc_bridge.facility.mep import template_idle_s
 
     fac = _facility(tmp_path)
     uec = fac.sanitize_uec({**fac.config_template(None)[1], "compute": True})
@@ -221,7 +221,7 @@ def test_the_template_takes_what_the_plugin_sends_and_renders_polaris_shaped(tmp
     assert p["launcher"] == {"type": "SimpleLauncher"} and p["walltime"] == "00:15:00" and p["init_blocks"] == 1
     eng = _render(wire)["engine"]
     assert eng["job_status_kwargs"]["max_idletime"] == 240 and eng["address"] == {"type": "address_by_interface", "ifname": "eth0"}
-    assert _template_idle_s((MEPDIR / "pbs_user_config_template.yaml.j2").read_text()) == 240   # what the plugin tells
+    assert template_idle_s((MEPDIR / "pbs_user_config_template.yaml.j2").read_text(), wire) == 240   # what it tells
 
 
 def test_the_template_refuses_what_polaris_requires_and_keeps_polaris_traps():
@@ -277,8 +277,9 @@ def test_the_scenario_gates_only_graders_it_has_and_reads_the_profile():
     (hook,) = sc.MIDRUN_HOOKS
     assert hook["after_tool"] == "stop_endpoint" and hook["nth"] == 1 and hook["expect_any_host"] == "BLOCK_AT_STOP:"
     assert "qselect -u hpcbmep -q debug -A hpcb -s R" in hook["cmd"]   # the queue and the account reached PBS
-    from hpc_bridge.facility.mep import _template_idle_s
-    idle = _template_idle_s((MEPDIR / "pbs_user_config_template.yaml.j2").read_text())
+    from hpc_bridge.facility.mep import template_idle_s
+    idle = template_idle_s((MEPDIR / "pbs_user_config_template.yaml.j2").read_text(),
+                           {"queue": sc.DEFAULT_QUEUE, "account": sc.ACCOUNT})
     assert idle == 240 and idle + 30 <= sc.POSTCHECK_DELAY_S, (sc.POSTCHECK_DELAY_S, idle)   # 240 s + a margin
     (pc,) = sc.POSTCHECKS
     assert "qstat -u hpcbmep -w" in pc["cmd"] and pc["expect_absent"] == "parsl" and "exit 3" in pc["cmd"]

@@ -118,7 +118,7 @@ _CONNECT_REFUSALS = ("details= has no env_setup", "the configuration cached for"
 def no_op_answer(c: ToolCall) -> bool:
     """hpc-bridge's own answer for a call that found nothing to act on — a stop / teardown: `down`, `endpoint_id` null,
     "no endpoint was up" (server._stop_endpoint / _teardown_endpoint); a run_shell / ensure_endpoint_up / reset_session:
-    `failed` / `down`, `endpoint_id` null, "No facility connected" (notices._no_facility_notice, its proposal and
+    `failed` / `down`, `endpoint_id` null, "No facility connected" (notices.connect._no_facility_notice, its proposal and
     one-time-login variants too); a connect_facility: `failed`, refusing its own arguments before any SSH
     (`_CONNECT_REFUSALS`), "… Nothing was started." Matched on those words, never on a status alone. The answer only:
     whether the call came before anything existed is `acted_on_nothing`'s question."""
@@ -197,9 +197,9 @@ def _batch_start_idxs(t: Trace) -> list[int]:
 
 
 def _rejected_answer(c: ToolCall) -> bool:
-    """hpc-bridge's answer that the scheduler REFUSED a block's submission (notices._submit_rejected_notice), on the
+    """hpc-bridge's answer that the scheduler REFUSED a block's submission (notices.block._submit_rejected_notice), on the
     call that met it — ensure_endpoint_up `down`, a compute run_shell or reset_session `failed` (both through
-    server._ready_session → notices._cold_outcome; poll_task never carries it): "the scheduler REJECTED the block
+    server._ready_session → notices.outcomes._cold_outcome; poll_task never carries it): "the scheduler REJECTED the block
     submission … The new block was not created: nothing is queued and it bills nothing". Not the pilot probe's
     `provisioning` "likely REJECTED — not yet conclusive" (that user endpoint may start again), nor the re-ask or the
     stop that refer back to a refusal. (`_REJECTED`: the #32 graders' marker, below.)"""

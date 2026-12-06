@@ -1,0 +1,77 @@
+{
+ "$comment": "test fixture: the globus-cluster testbed's facility endpoint (gce 4.15), its published user_config_schema, read-only, 2026-12-05",
+ "type": "object",
+ "title": "globus-cluster-mep user_endpoint_config",
+ "$schema": "https://json-schema.org/draft/2020-12/schema",
+ "required": [
+  "compute"
+ ],
+ "properties": {
+  "account": {
+   "type": "string",
+   "description": "Optional: without it Slurm uses your default account (`lab` for the Globus Compute aliases, 2026-10-13). AccountingStorageEnforce is associations,limits,qos,safe, so an account you are not in is refused. An empty string is treated as absent -- passing --account='' makes sbatch reject the job."
+  },
+  "compute": {
+   "enum": [
+    true
+   ],
+   "type": "boolean",
+   "description": "Must be true. Work runs through the Slurm scheduler on partition main. compute:false previously selected a LocalProvider that ran inside the user-endpoint process -- which lives in /system.slice/globus-cluster-mep.service, not user.slice, so NEITHER Slurm's --mem enforcement NOR memory_guard's 24G user.slice wall applied to it, on the node that is also the Slurm controller, NFS server and Globus endpoint. Measured 2026-08-18. If you need cheap dispatch without a queue wait, ask for a short walltime and small nodes_per_block instead."
+  },
+  "walltime": {
+   "type": "string",
+   "pattern": "^[0-9]{1,3}:[0-5][0-9]:[0-5][0-9]$",
+   "description": "HH:MM:SS. Partition main has MaxTime 2 days and a DefaultTime of 1 hour (D-053); an unset walltime inherits the 1 hour. Shorter jobs backfill sooner -- ask for what you need."
+  },
+  "interface": {
+   "type": "string",
+   "description": "Ignored since 2026-10-01: the user endpoint runs on the login node and workers connect back to its private-LAN address 10.123.0.1, fixed in the template. Accepted so older clients that send it still validate."
+  },
+  "partition": {
+   "enum": [
+    "main",
+    "backfill"
+   ],
+   "type": "string",
+   "default": "main",
+   "description": "Slurm partition: `main` (default) or `backfill` (preemptible, lower priority; see the cluster docs). Each job holds a whole Spark, its GPU included, and its workers see the GPU (vault Changes/71)."
+  },
+  "max_blocks": {
+   "type": "integer",
+   "maximum": 4,
+   "minimum": 0,
+   "description": "Maximum concurrent Slurm allocations for this user endpoint."
+  },
+  "init_blocks": {
+   "type": "integer",
+   "maximum": 4,
+   "minimum": 0,
+   "description": "Slurm allocations requested at startup. 0 means the first task triggers the queue wait."
+  },
+  "worker_init": {
+   "type": "string",
+   "description": "Shell run AS THE MAPPED USER before workers start. Per D-024 users own their own environments, so the default self-provisions a uv venv. It must install globus-compute-endpoint at the SAME version the endpoint runs (see globus_compute_mep_version) -- a 3.x endpoint with 4.x workers failed every job at worker startup with a message that never mentions versions."
+  },
+  "provider_type": {
+   "enum": [
+    "SlurmProvider"
+   ],
+   "type": "string",
+   "description": "Optional; SlurmProvider is the only accepted value and the default. Present so an explicit client request still validates."
+  },
+  "nodes_per_block": {
+   "type": "integer",
+   "maximum": 4,
+   "minimum": 1,
+   "description": "Nodes per Slurm allocation. The cluster has six compute nodes (spark1-spark6), cabled as three ConnectX-7 pairs; a 2-node allocation lands on a cabled pair."
+  },
+  "max_workers_per_node": {
+   "type": "integer",
+   "maximum": 20,
+   "minimum": 1,
+   "description": "Concurrent workers per node. Every block holds a whole Spark (exclusive): its 20 cores (10 performance + 10 efficiency, which Slurm treats as equal) and its one GPU, which all the node's workers share (vault Changes/71)."
+  }
+ },
+ "description": "Managed by Ansible (globus-admin roles/globus_compute_mep). Topology facts updated 2026-10-01 for the six-Spark cluster. The MEP validates every submission against this before rendering user_config_template.yaml.j2, so this file -- not the template -- is where a bad request is refused. POLICY: all work on this cluster goes through Slurm. compute:false (LocalProvider) is rejected rather than silently rerouted, because a client that asked for local execution and got a queued job would be debugging the wrong thing.",
+ "additionalProperties": true
+}

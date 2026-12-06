@@ -22,14 +22,18 @@ The pieces, pure first:
   root's `envs/`, a home one said (`warning`), the user's `root` first.
 - the shell: `build_script` (a relocatable uv venv built BESIDE its path — bytecode compiled, then made READ-ONLY, so an
   install into the activated env fails loudly instead of changing it under its key — its marker, `requirements.in`,
-  `requirements.lock`, then claimed by ONE rename: of two builds exactly one claims it, so correctness needs no lock;
-  `flock`, where the node has it, only saves the second build's work; a partly purged env is moved aside only once its
-  rebuild is ready, and swept later), `check_script` (the full check: every RECORD-listed file present and the
-  installed set as built), `activation_sh` (per command: the root and the env this user's alone, the marker, then
-  VIRTUAL_ENV and PATH — or the user's line, a line that ends the shell included; anything else prints ONE
-  nonce-tagged `HPCB_ENV_REFUSED` line and exits `ENV_RC`, before the command; the shell's options and cwd as they
-  were after it, its output on stderr), `refusal` (reads that line back: the nonce is the dispatch's, so output cannot
-  forge it), `activate_check_script`, `canary_check`.
+  `requirements.lock`, then claimed by ONE rename, which a non-empty target refuses: the env's path never holds a
+  half-built env, and of two builds that reach the rename at once exactly one claims it. `flock`, where the node has
+  it, makes a second build wait for the first and find it built; without it (or once its wait runs out) one
+  interleaving is left — a build that re-checked just before the other's claim moves that fresh env aside as partly
+  purged and claims its own, and the other may answer FAILED with its mark beside a ready env (the vault's `envs`
+  note, its warning). A partly purged env is moved aside only once its rebuild is ready, and swept later),
+  `check_script` (the full check: every RECORD-listed file present and the installed set as built), `activation_sh`
+  (per command: the root and the env this user's alone, the marker, then VIRTUAL_ENV and PATH — or the user's line, a
+  line that ends the shell included; anything else prints ONE nonce-tagged `HPCB_ENV_REFUSED` line and exits
+  `ENV_RC`, before the command; the shell's options and cwd as they were after it, its output on stderr), `refusal`
+  (reads that line back: the nonce is the dispatch's, so output cannot forge it), `activate_check_script`,
+  `canary_check`.
 
 Then the state this server keeps (AppCtx.env_*): `choose` (ensure_endpoint_up's `env` — a new built env is PENDING
 until it is ready, the session's own env serving meanwhile), `ensure_built`, `recheck`, `for_command` and `refused`

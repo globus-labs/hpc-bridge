@@ -615,7 +615,7 @@ _PID_MARGIN_S = 3.0      # past the window, for the two clocks (the login node's
 _PID_TOUCH_WATCH_S = 20.0  # one touch interval of a live instance (15 s) and a margin: long enough to see it move
 _STOP_EXIT_WAIT_S = 60.0   # how long a repair waits for a stopped manager to exit before it gives the restart up
 # ssh's own verdict that a host did not answer at all — never a refused login (which keeps a pin: the host is fine, the
-# access is not). The words notices._explain_provision_error reads as CANNOT REACH.
+# access is not). The words notices.connect._explain_provision_error reads as CANNOT REACH.
 _UNREACHABLE = re.compile(r"ssh: connect to host [^\n]*(?:connection refused|no route to host|timed out|"
                           r"network is unreachable|host is down|network is down)|could not resolve hostname", re.I)
 _sleep = asyncio.sleep  # indirection so tests can run the poll loop without waiting
@@ -1086,7 +1086,8 @@ class RemoteEndpointCLI:
             own = "no output of its own" if (err or out).strip() else "no output"
             if probe is not None and probe.log:
                 own += f" (the endpoint's log: {probe.log!r})"
-        # the decisive words LAST, where a notice's cut never reaches (notices._ends): the start's own, else `list`'s
+        # the decisive words LAST, where a notice's cut never reaches (notices.connect._ends): the start's own, else
+        # `list`'s
         msg = (f"remote start failed (rc={rc}) ({listed}): {own}" if said and listed else
                f"remote start failed (rc={rc}): {own}" + (f"; {listed}" if listed else ""))
         return step_error(rc, msg, output=said)

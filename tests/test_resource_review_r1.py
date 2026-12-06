@@ -85,8 +85,12 @@ async def test_1_a_facility_endpoint_claims_a_slice_only_when_exclusive_false_re
     # …to a template not read: nothing shows it renders it, so still the whole node (review round 2)
     assert (res2.block.whole_node, res2.block.cores_per_node, res2.block.max_charge) == (None, 1, 32.0)
     monkeypatch.setattr("tests.test_spend_terms._Status", lambda: _Templated(_ANVIL, ANVIL_TEMPLATE))
-    _app3, res3 = await _mep_app(monkeypatch, entry)                                # …to one that renders it
-    assert (res3.block.whole_node, res3.block.cores_per_node, res3.block.max_charge) == (False, 1, 0.25)
+    app3, res3 = await _mep_app(monkeypatch, entry)                                 # …to one that renders it
+    # with no account yet the template does not render (`account: {{ account }}`, as its endpoint would refuse it):
+    # the whole node until the account is set (jinja review round 2: the slice is read from the render)
+    assert (res3.block.whole_node, res3.block.cores_per_node, res3.block.max_charge) == (None, 1, 32.0)
+    res4 = await _ensure_endpoint_up(app3, shape="compute", account="cis250223")
+    assert (res4.block.whole_node, res4.block.cores_per_node, res4.block.max_charge) == (False, 1, 0.25)
 
 
 # ---- 2. size directives in scheduler_options ----------------------------------------------------------------------------

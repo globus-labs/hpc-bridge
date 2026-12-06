@@ -558,10 +558,10 @@ async def test_explicit_details_rebuild_overrides_cached_entry(monkeypatch):
     app = AppCtx(facility=FakeFacility(), profile=Profile())
     app.runner_factory = lambda eid, user_endpoint_config=None, **_kw: _FakeRunner(eid, _Res(0, MYBALANCE, ""))
     monkeypatch.setattr(binding, "_facility_from_entry", lambda entry, *, account: f)
-    real = server._entry_from_details
+    real = binding._entry_from_written   # what a connect builds its entry with (its directives written once)
     built = []
     monkeypatch.setattr(
-        binding, "_entry_from_details",
+        binding, "_entry_from_written",
         lambda facility, details: (built.append(details.scratch_root), real(facility, details))[1],
     )
 
@@ -905,7 +905,7 @@ async def test_no_ssh_access_is_explained_not_dumped(monkeypatch):
 def test_explain_provision_error_classes():
     from types import SimpleNamespace
 
-    from hpc_bridge.server import _explain_provision_error
+    from hpc_bridge.notices.connect import _explain_provision_error
     fac = SimpleNamespace(alias="h.example.edu", cli=SimpleNamespace(target=SimpleNamespace(host="h.example.edu", user=None)))
     assert _explain_provision_error(RuntimeError("x failed: ssh: Could not resolve hostname h.example.edu"), fac).startswith("CANNOT REACH h.example.edu")
     assert "as your local username" in _explain_provision_error(RuntimeError("u@h: Permission denied (publickey)"), fac)

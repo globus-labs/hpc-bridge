@@ -49,6 +49,11 @@ class Block:
     # that block answers again, its clock resumes from here, so the gap is billed (cost._bank_warm_interval records it;
     # warmth._provision resumes it).
     clock_stopped_at: float | None = None
+    # The envelope's reservation made for THIS block (jobs.block_admission, bound by server._ensure_up_once once the
+    # confirmation's terms are applied): the only one its job is linked to (jobs._link_block). A reap, a rejection or a
+    # switch starts a fresh Block, so a reservation never stands for a later block (review round 3 of the 2026-12-06
+    # sweep fix: a closed envelope's was moved onto one).
+    reservation: str | None = None
 
 
 @dataclass
@@ -72,7 +77,7 @@ class Switch:
     confirmation clears it. (A block the old terms asked for that may still land is not tracked here: the check that
     asked for it is — the old runner's SentCheck, which the endpoint keeps when the switch retires that runner.)"""
 
-    # The (partition, account, size) the confirmation covered (warmth._block_key; the size is resources.size_key's).
+    # The (partition, account, size) the confirmation covered (terms.block_key; the size is terms.size_key's).
     terms: tuple[Any, ...] | None = None
     # On a facility endpoint, the block or check the switch left billing, to name.
     left: LeftBlock | None = None
@@ -103,13 +108,13 @@ class Presumed:
 @dataclass(frozen=True)
 class Rejection:
     """A shape's block submission that failed (one block; `ShapeRuntime.rejection`, set by warmth._void_rejected). The
-    re-ask says why (notices._reask_prefix), and a stop expects no pilot from it (server._stop_endpoint)."""
+    re-ask says why (notices.spend._reask_prefix), and a stop expects no pilot from it (server._stop_endpoint)."""
 
     cause: str
     partition: str | None   # the terms it was on
     account: str | None
     by_scheduler: bool      # the scheduler REJECTED those terms (False: it failed before the scheduler answered)
-    size: tuple[Any, ...] | None = None  # what it asked for (resources.size_key): the re-ask tells a changed size
+    size: tuple[Any, ...] | None = None  # what it asked for (terms.size_key): the re-ask tells a changed size
 
 
 @dataclass
@@ -277,6 +282,7 @@ class SeenPilots:
     jobs: tuple[tuple[str, str, str, str], ...]
     at: float
     subject: str | None = None  # the pilot the probe's verdict was about (its block request's newest), if listed
+    exact: bool = False  # the probe told `subject` by its user endpoint (PilotProbe.exact), not guessed it
 
     @property
     def subject_state(self) -> str | None:
@@ -308,7 +314,8 @@ class SeenPilots:
         kept = tuple(p for p in self.jobs if p[0] not in jobs)
         if not kept:
             return None
-        return SeenPilots(jobs=kept, at=self.at, subject=None if self.subject in jobs else self.subject)
+        gone = self.subject in jobs
+        return SeenPilots(jobs=kept, at=self.at, subject=None if gone else self.subject, exact=self.exact and not gone)
 
 
 @dataclass(frozen=True)
@@ -383,6 +390,14 @@ class LeftBlock:
     multi: bool = False          # the shape could run more than one block (max_blocks > 1): "at least" this one
 
 
+def _left_state(b: LeftBlock, now: float) -> str:
+    """'up': a block that may still bill (its latest end ahead, or unknown); 'released': presumed gone by its latest
+    end, not verified; 'queued': no block seen, only a check of ours queued."""
+    if b.kind == "check":
+        return "queued"
+    return "up" if b.until is None or b.until > now else "released"
+
+
 @dataclass(frozen=True)
 class DeadPilot:
     """A pilot that ran and died before it ran hpc-bridge's check: the block started and its worker exited (a failed
@@ -407,7 +422,7 @@ class FailedDetails:
 class DroppedConfigError(RuntimeError):
     """A bring-up asked of the facility still bound after connect dropped its configuration
     (connect._drop_failed_details): refused before anything runs (warmth._provision) — the configuration is not kept,
-    so no tool brings it up. Its text is the whole answer (notices._hpc_bridge_error shows it as it is)."""
+    so no tool brings it up. Its text is the whole answer (notices.phrases._hpc_bridge_error shows it as it is)."""
 
 
 @dataclass
@@ -518,9 +533,10 @@ class AppCtx:
     # that omits env_setup takes the proposal's, so the agent never has to echo hpc-bridge's env_setup line back
     # (gpt-oss corrupted a 3.8 KB one doing that, 2026-10-10).
     proposed_drafts: dict[str, FacilityDetails] = field(default_factory=dict)
-    # How a connect wrote a facility's scheduler_options as directives (notices._directive_note), kept until a result
-    # carries it: a connect that answers needs_preauth first is resumed later with no details (connect). Dropped with
-    # the details= config it describes when that one's bring-up fails on the login node (connect._drop_failed_details).
+    # How a connect wrote a facility's scheduler_options as directives (notices.connect._directive_note), kept until
+    # a result carries it: a connect that answers needs_preauth first is resumed later with no details (connect).
+    # Dropped with the details= config it describes when that one's bring-up fails on the login node
+    # (connect._drop_failed_details).
     directive_notes: dict[str, str] = field(default_factory=dict)
     # What a re-bind left of an SSH endpoint's compute shape (warmth._ssh_left), by endpoint id: a later re-bind of the
     # same endpoint finds no compute shape to read and names this instead. Dropped by a confirmation there (the probe
@@ -530,7 +546,7 @@ class AppCtx:
     # re-finds that endpoint online and reads as `reused` — which used to (a) skip the proven-cache commit
     # forever and (b) tell the agent it 'reused an already-online endpoint' (live, 2026-09-04).
     bootstrapped_facilities: set[str] = field(default_factory=set)
-    # A broken endpoint environment met by a check (notices.broken_endpoint_env), by endpoint id: what the latest repair
+    # A broken endpoint environment met by a check (runner.broken_endpoint_env), by endpoint id: what the latest repair
     # said (warmth._repair_broken_env) — rebuilt and restarted, or why not. `env_repair_said`: the note an answer has
     # already carried, per id (a later attempt's new note is said again). `env_repaired`: the ids whose repair the
     # facility verified done; `env_repair_tries`: repairs started per id (warmth._REPAIR_TRIES); `env_repair_tasks`: one
@@ -627,7 +643,7 @@ class AppCtx:
     charge_unit: str | None = None
     # Where the bound facility's DEFAULT partition and account came from (the registry, an env preset, a facility you
     # bring yourself), whether its entry says an account is needed, and its account hint: recorded with the binding
-    # (connect_facility, the startup pin), read for every block's terms (notices._block_terms). None: unknown (local
+    # (connect_facility, the startup pin), read for every block's terms (terms.block_terms). None: unknown (local
     # dev).
     terms_origin: TermsOrigin | None = None
     # When each scheduler job on the bound endpoint was first proven up (a check or a command reporting it), keyed
@@ -635,6 +651,15 @@ class AppCtx:
     # often a switch, a stop or a reconnect let go of it and it answered again (warmth._answering_block_since).
     # Bounded; kept for the endpoint a reconnect binds again, like `billed_to`, and dropped by a bind to another one.
     job_seen_since: dict[tuple[str | None, str], float] = field(default_factory=dict)
+    # Every pilot a cold-block probe named as a billed block's own while it provisioned (server._probe_cold_block: the
+    # answer's `block_job_id`), keyed (endpoint id, job): this session's compute blocks before any worker answered on
+    # them, so the envelope's meter counts each as the session's block, never as a job hpc-bridge did not start that
+    # the user could exclude (sweep 2026-12-06, P1). Never dated (job_seen_since dates a block from its first proof) and
+    # never dropped: read for the bound endpoint only (jobs.session_blocks), so another endpoint's never matches.
+    session_pilots: set[tuple[str | None, str]] = field(default_factory=set)
+    # Per shape: the reservation jobs.block_admission just made for the block this ensure_endpoint_up confirms, until
+    # server._ensure_up_once binds it to that block (`Block.reservation`) in the same call.
+    block_reserved: dict[str, str] = field(default_factory=dict)
     # Per endpoint id: the tasks of ours its compute user endpoints may still hold (SentCheck), taken from each compute
     # runner as it is retired (a stop, a switch, a rebuild, a re-bind: warmth._retire_runner), from a command whose
     # result the client lost, and from disk after a restart (warmth._our_checks), so a later stop still sees them. A
@@ -753,7 +778,13 @@ def _idle_release_s(app: AppCtx) -> int | None:
     A facility that declares the attribute (a MEP) owns the window: its template's value when hpc-bridge could read
     it, else None — never our profile's 600 s, which is what we WRITE into our own endpoints' templates, not theirs
     (review 2026-09-05 #6a). Every other facility runs the template we wrote, so the profile value is the truth.
-    One source — the warm-block bounds note and the MEP stop notice used to read different ones."""
+    One source — the warm-block bounds note and the MEP stop notice used to read different ones. A facility endpoint's
+    template is rendered for the compute config sent (`idle_release_s`): its window can hang on the queue."""
+    window = getattr(app.facility, "idle_release_s", None)
+    if callable(window):
+        rt = app.shapes.get("compute")
+        got = window(rt.user_endpoint_config if rt is not None else {})
+        return int(got) if isinstance(got, int | float) and not isinstance(got, bool) and got else None
     if hasattr(app.facility, "max_idletime_s"):
         val = app.facility.max_idletime_s
         return int(val) if val else None

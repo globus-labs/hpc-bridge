@@ -363,7 +363,7 @@ def _refused_answer(stdout: str) -> SubmitAnswer | None:
 
 def _logged_failure(stdout: str) -> str | None:
     """A block error logged with no submit command's answer — parsl's own exception (a submit script it could not
-    write, a submit command that timed out): no refusal of these terms (notices._scheduler_refused) — or None."""
+    write, a submit command that timed out): no refusal of these terms (runner._scheduler_refused) — or None."""
     rows = _refused_rows(stdout)
     return block_error(rows) if rows and submit_answer(rows, framed=False) is None else None
 
@@ -849,6 +849,9 @@ class PilotProbe(NamedTuple):
     live: tuple[tuple[str, str, str, str], ...] = ()
     # the pilot the verdict is about: the newest live one of this block request (None: none listed)
     subject: str | None = None
+    # the subject was TOLD by its user endpoint (one started for this block request), not guessed as the newest live
+    # pilot where the probe cannot tell them apart: only then is it this block's for certain (review round 2, B1)
+    exact: bool = False
 
     @property
     def dead(self) -> tuple[str, str] | None:
@@ -953,7 +956,8 @@ async def _probe_pilots_over_login(app: AppCtx, eid: str, elapsed_s: float, run_
         subject = next((p[0] for p in reversed(live) if p[0] not in other), None)
     return PilotProbe(category, suffix, frozenset(r[1] for r in rows if len(r) > 1),
                       tuple((r[1], r[2]) for r in _died(_pilot_rows(kept)) if r[1] not in other), failed=failed,
-                      live=live, subject=subject)
+                      live=live, subject=subject,
+                      exact=bool(told and ours and subject is not None and pilot_dir.get(subject) in ours))
 
 async def _pilot_status_over_login(app: AppCtx, eid: str, elapsed_s: float, run_login: LoginRunner) -> tuple[str, str] | None:  # noqa: E501
     """(category, notice-suffix) of THIS endpoint's pilot (`_probe_pilots_over_login`); None when it can't tell, so the

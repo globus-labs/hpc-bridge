@@ -20,7 +20,6 @@ import asyncio
 import dataclasses
 import inspect
 import queue
-import re
 import secrets
 import sys
 import threading
@@ -61,6 +60,7 @@ from .context import (
     TaskHandle,
     _has_login_shape,
     _idle_release_s,
+    _left_state,
     _supported_shapes,
 )
 from .cost import (
@@ -69,7 +69,6 @@ from .cost import (
     _block_nodes,
     _settle_billing,
     _total_session_spend,
-    _with_spend,
     node_hours,
 )
 from .facility.remote import BLOCK_MAX as _BLOCK_MAX  # the block-request numbers `_fresh_block` draws
@@ -77,23 +76,22 @@ from .facility.remote import block_number as _block_number
 from .lifecycle import BlockState, EndpointState, ProvisionResult, ensure_warm
 from .login import LoginExpiredError
 from .models import ShellOutcome, Submission
-from .notices import (
-    _block_size,
-    _block_terms,
+from .notices.block import _submit_rejection_cause
+from .notices.outcomes import _with_submission_notice
+from .notices.spend import _spend_floor_guidance, _terms_line
+from .runner import (
+    CanaryResult,
+    GlobusRunner,
     _no_account_failure,
-    _queue_word,
     _scheduler_refused,
-    _spend_floor_guidance,
     _submit_rejected,
-    _submit_rejection_cause,
-    _terms_line,
     _transient_dispatch_failure,
-    _with_submission_notice,
     broken_endpoint_env,
+    never_sent,
 )
-from .runner import CanaryResult, GlobusRunner, never_sent
 from .shapes import SHAPES, shape_config
 from .state import SentCheckStore
+from .terms import block_key, block_size, block_terms, queue_word, size_key
 
 
 def _shape_reject(app: AppCtx, shape: str) -> str | None:
@@ -279,7 +277,7 @@ async def _confirm_worker(app: AppCtx, shape: str, *, force: bool) -> BlockState
     if result.ok and result.worker_user:  # the account the work runs as (a facility's identity mapping): for squeue -u
         app.worker_user = result.worker_user
     if result.ok:  # its job is up: the first proof dates it (for its walltime), on whatever terms it is met again
-        _saw_job(app, result.worker_job, min(now, result.answered_at) if result.answered_at else now)
+        _saw_job(app, result.worker_job, _first_proof_at(result, now))
         _check_resolved(app, rt)  # a worker ran our check: no pilot is dying before it any more, none waits to land
         # a ghost no more (a reattach's verdict: a slow cold start, or a manager the bring-up started again under the
         # same id) — a later connect may reuse it over the web again (review round 2, 2026-10-31)
@@ -314,6 +312,8 @@ async def _confirm_worker(app: AppCtx, shape: str, *, force: bool) -> BlockState
         rt.block.warm_confirmed_at = min(now, result.answered_at) if result.answered_at else now
         rt.transient_conflicts = 0
         rt.provisioning_since = None  # warm by any route: a later cold start must not inherit a stale clock
+        if rt.block.since is not None and rt.block.job is None and result.worker_job:
+            _learn_block_job(app, rt, result.worker_job, rt.block.since)
         return "warm"
     if was_warm and result.error == "timeout" and _billable(rt) and rt.spend_confirmed:
         # A block we had confirmed warm, with no task of ours on it, no longer answers: cancelled, preempted or
@@ -538,11 +538,11 @@ def _wrong_block_outcome(app: AppCtx, shape: str, runtime: ShapeRuntime | None, 
     old = guard.job
     new = f"job {refused.job}" if refused.job is not None else "a job whose id hpc-bridge cannot read"
     if rt is None or (runtime is not None and runtime is not rt):  # released under it: nothing here to mark or ask
-        return _with_spend(app, ShellOutcome(
+        return ShellOutcome(
             phase="failed", block_state="cold", exit_code=None,
             notice=(f"Your {what} did NOT run: it reached {new}, not the block it was sent to (job {old}), and that "
                     "block was released meanwhile (a stop, teardown or re-connect). The next command starts on a new "
-                    "block, and a billed one asks for spend again.")))
+                    "block, and a billed one asks for spend again."))
     if rt.spend_confirmed and rt.block.job == old and _single_block(rt):
         _mark_reaped(app, rt, f"the previous block (job {old}) is gone — idle-released, cancelled, preempted or failed "
                      f"— and a command sent for it reached a new block ({new}), started for work sent after the old "
@@ -558,27 +558,27 @@ def _wrong_block_outcome(app: AppCtx, shape: str, runtime: ShapeRuntime | None, 
         rt.last_canary = dataclasses.replace(prev, worker_host=None, worker_job=refused.job, answered_at=seen)
         _saw_job(app, refused.job, seen)
     if not rt.spend_confirmed:  # this reap, or one a check or another command found first
-        terms = _block_terms(app, rt)
+        terms = block_terms(app, rt)
         head = (f"Your {what} did NOT run: the previous block (job {old}) is gone — idle-released, cancelled, "
                 f"preempted or failed — and the {what} reached a new block ({new}) instead, which is already running "
                 "and billing the allocation")
         if epoch is not None and epoch != rt.block_epoch:  # switched since it was sent: these terms are another block
             said = (f"{head}; {_kicked_release_note(app)}. The earlier confirmation covered job {old} only, and the "
-                    f"{_queue_word(app)} or account has been switched since: a confirmation now starts a block on the "
+                    f"{queue_word(app)} or account has been switched since: a confirmation now starts a block on the "
                     "new terms. "
                     + _terms_line(app, terms, lead="The new block's terms"))
         else:
             said = (f"{head}. Confirm spend with the user before anything runs on it; {_kicked_release_note(app)}. "
                     f"The earlier confirmation covered job {old} only. " + _terms_line(app, terms))
-        return _with_spend(app, ShellOutcome(
+        return ShellOutcome(
             phase="needs_confirmation", block_state="provisioning" if rt.reap.kicked else "cold", block=terms,
-            notice=said + _spend_floor_guidance(app, terms)))
+            notice=said + _spend_floor_guidance(app, terms))
     # a late result: spend was confirmed again after this command was sent — for whichever block is up now
     now_on = f" (now for job {rt.block.job})" if rt.block.job is not None else ""
-    return _with_spend(app, ShellOutcome(
+    return ShellOutcome(
         phase="failed", block_state="warm" if rt.block.since is not None else "provisioning", exit_code=None,
         notice=(f"Your {what} did NOT run: it reached {new}, not the block it was sent to (job {old}). Spend has been "
-                f"confirmed again since it was sent{now_on}: send it again if it is still wanted.")))
+                f"confirmed again since it was sent{now_on}: send it again if it is still wanted."))
 
 def _check_reaped(app: AppCtx, shape: str, rt: ShapeRuntime) -> None:
     """Before anything voids the evidence (a provision, a partition or account switch): if the clock says the block
@@ -598,9 +598,25 @@ def _check_reaped(app: AppCtx, shape: str, rt: ShapeRuntime) -> None:
 def _forget_presumed(rt: ShapeRuntime) -> None:
     rt.presumed = Presumed()
 
+def _learn_block_job(app: AppCtx, rt: ShapeRuntime, job: str, since: float) -> None:
+    """A block that came up with no job named (first found warm by a task of ours, so no check ran: `_provision`
+    dates it with no job) is named by the first check that answers on it since: its job, on the runtime and on its
+    record. Until then every Globus Compute pilot of the account is taken for it (jobs._block_job_unknown); after,
+    only its own job is the session's (review round 2, S-a)."""
+    rt.block.job = job
+    earlier.record_up(app, rt, job, since)
+    if rt.pilots is not None:
+        rt.pilots = rt.pilots.without({rt.pilots.subject, job})
+
 # How many jobs `AppCtx.job_seen_since` remembers: far more than one session meets. The oldest go first, never the job
 # of a shape's confirmed or presumed block.
 _JOBS_SEEN_MAX = 256
+
+def _first_proof_at(answer: CanaryResult, now: float) -> float:
+    """The earliest a check's answer proves its job was up, never later than `now`: when the worker answered (an
+    answer read from the runner's cache can predate the call reading it), or an earlier answer of the same job that the
+    runner set aside unread as stale (`up_since`)."""
+    return min([now, *(t for t in (answer.answered_at, answer.up_since) if t)])
 
 def _saw_job(app: AppCtx, job: str | None, at: float) -> None:
     """Scheduler job `job` was proven up at `at` (a check or a command reported it): remember the first such time on
@@ -642,6 +658,21 @@ def _answering_block_since(app: AppCtx, rt: ShapeRuntime, job: str | None, now: 
         return min(ages)
     return old if old is not None and until is not None and now < until else now
 
+def _template_reads(app: AppCtx) -> None:
+    """What the session reads from a facility endpoint's template for its compute config as it stands: the block's
+    idle window and its size — one render (MEPFacility.idle_release_s and block_size make the same request)."""
+    _idle_release_s(app)
+    rt = app.shapes.get("compute")
+    block_size(app, rt.user_endpoint_config if rt is not None else {})
+
+
+async def warm_template_reads(app: AppCtx) -> None:
+    """Render `_template_reads` off the event loop, so the reads on the loop that follow (the meter, the terms) find it
+    kept. Nothing for a facility whose template is hpc-bridge's own."""
+    if callable(getattr(app.facility, "idle_release_s", None)):
+        await asyncio.to_thread(_template_reads, app)
+
+
 async def _provision(
     app: AppCtx, shape: str, *, force_canary: bool = False, confirm_spend: bool = False
 ) -> ProvisionResult:
@@ -662,6 +693,7 @@ async def _provision(
             and app.dropped_binding[0] is app.facility):
         raise DroppedConfigError(app.dropped_binding[1])
     rt = _shape_runtime(app, shape)
+    await warm_template_reads(app)
     _check_reaped(app, shape, rt)
     if rt.reap.why is not None and not rt.reap.told:
         # The call that finds the reap answers needs_confirmation even if it carried confirm_spend=True: that
@@ -686,7 +718,7 @@ async def _provision(
             return "needs_confirmation"
         # a replacement already up — on these terms: a kick met before a switch is the other terms' block
         kicked_up = (rt.reap.kicked and rt.last_canary is not None and rt.last_canary.ok
-                     and (rt.switch.reap_terms is None or rt.switch.reap_terms == _block_key(app, rt)))
+                     and (rt.switch.reap_terms is None or rt.switch.reap_terms == block_key(app, rt)))
         rt.spend_confirmed = True  # ack persists for this block (cleared when it is reaped, rejected or switched)
         rt.reap, rt.switch = Reap(), Switch()
         rt.resized = None
@@ -702,7 +734,7 @@ async def _provision(
         new_request = False
     # what the block holds as the user saw it (the spend question's terms, or this call's own), else as it reads now:
     # read again once the endpoint's template is known (below)
-    asked_size = rt.question_size or _block_size(app, rt.user_endpoint_config)[0].key() if new_request else None
+    asked_size = rt.question_size or size_key(app, rt.user_endpoint_config) if new_request else None
     if app.state.endpoint_id is None:
         bootstrap = getattr(app.facility, "bootstrap", None)
         if bootstrap is not None:
@@ -712,7 +744,7 @@ async def _provision(
             if app.login_flow is not None:
                 verdict, why = await asyncio.to_thread(app.login_flow.check_stored_login, force_refresh=True)
                 if verdict == "expired":
-                    raise LoginExpiredError(why)  # no SSH: the caller reports it (notices._hpc_bridge_error)
+                    raise LoginExpiredError(why)  # no SSH: the caller reports it (notices.phrases._hpc_bridge_error)
             handle = await bootstrap(app.profile)
             app.state = EndpointState(endpoint_id=handle.endpoint_id, reused=handle.reused)
     try:
@@ -736,7 +768,7 @@ async def _provision(
                 rt.spend_confirmed = False
             raise StaleTemplateError(stale)
         if (asked_size is not None
-                and (held := _block_size(app, rt.user_endpoint_config)[0]).key() != asked_size):
+                and (held := block_size(app, rt.user_endpoint_config)[0]).key() != asked_size):
             # The terms were read before this endpoint's template was known (a startup pin, before its bootstrap): what
             # the block would hold now is not what the user confirmed — never start it (review round 1: an
             # Expanse-shaped `shared` said "one core" at the question and the wire sent the proposed 8). Ask again.
@@ -794,13 +826,21 @@ async def _provision(
             # (A different job would have been a reap; a block first confirmed now has no stop point to resume.)
             rt.warm_since = rt.block.clock_stopped_at
         rt.block.clock_stopped_at = None
+    clock_was_off = rt.warm_since is None
     _settle_billing(rt, app, billed_as)
     if block == "warm" and rt.block.since is None:  # a block first confirmed warm: its age (for its walltime) and job
         answer = rt.last_canary if rt.last_canary is not None and rt.last_canary.ok else None
         job = answer.worker_job if answer is not None else None
         now = time.monotonic()  # dated by its answer: a cached one may be older than this call
         answered = min(now, answer.answered_at) if answer is not None and answer.answered_at else now
-        since = _answering_block_since(app, rt, job, answered)
+        since = _answering_block_since(app, rt, job, answered)   # a requeue is judged by THIS answer's own time
+        if clock_was_off and rt.warm_since is not None:
+            # the bill starts at the block's earliest proof, not at this call that read it (the modelling review of
+            # 2026-12, M2 C3): this answer's own time (a cached one is up to the runner's freshness window old), or an
+            # earlier answer of the same job set aside as stale — never one from before the block started (a requeue
+            # since: review round 1, the old run's stamp had dated the requeued run past its walltime at once)
+            up = answer.up_since if answer is not None else None
+            rt.warm_since = min(rt.warm_since, up if up is not None and up >= since else answered)
         if (rt.presumed.since is not None and since == rt.presumed.since
                 and rt.presumed.billed_until is not None):
             rt.warm_since = rt.presumed.billed_until  # the presumed block lived on: its spend clock continues
@@ -970,7 +1010,7 @@ def _work_on_the_endpoint(app: AppCtx) -> str:
 def _repair_handoff(app: AppCtx, shape: str, eid: str, cause: str, said: str) -> bool:
     """A repair whose SSH login asks for the USER — the key accepted and a one-time code pending, or a password /
     keyboard-interactive login on a facility whose endpoint this user already runs (c08, 2026-10-30: the key revoked,
-    nersc's password + one-time code): the same handoff a connect makes (`notices._needs_preauth_result`), resumed by
+    nersc's password + one-time code): the same handoff a connect makes (`_needs_preauth_result`), resumed by
     ensure_endpoint_up. The user opens the connection in their own terminal; hpc-bridge never handles the secret.
     True when it was handed off (kept in `AppCtx.env_repair_handoff`; the repair is tried again on the next check)."""
     from .facility.remote import is_interactive_auth_failure, key_accepted_second_factor_pending, offers_one_time_code
@@ -1003,7 +1043,7 @@ class StaleTemplateError(RuntimeError):
 def _stale_size(app: AppCtx, rt: ShapeRuntime) -> str | None:
     """Why the compute shape's size cannot reach its endpoint, or None: the session chose one (`app.compute_choice`: a
     slice key, or more than one node) and the bound SSH endpoint's template, now read, renders none of it. The
-    validation refuses such a call up front once the template is known (notices._size_refusal); this is the one path
+    validation refuses such a call up front once the template is known (terms.size_refusal); this is the one path
     that learns it only at the bring-up — a size asked of a startup pin before its bootstrap reused an older
     endpoint."""
     if not rt.user_endpoint_config.get("compute") or getattr(app.facility, "takes_resources", None) is not False:
@@ -1030,7 +1070,7 @@ def _void_rejected(app: AppCtx, rt: ShapeRuntime) -> None:
     them: that failure is how the rejection reached us), a bad-state executor is never scaled out again, and the user
     endpoint stops itself. The spend confirmation covered that block, so it is dropped as a reap or a switch drops it:
     the next call without confirm_spend asks again (`needs_confirmation`), and the re-ask says why (`rt.rejection`,
-    notices._reask_prefix) — the same terms are refused again. A block confirmed earlier is gone too (the handler
+    notices.spend._reask_prefix) — the same terms are refused again. A block confirmed earlier is gone too (the handler
     fires only once every block of that user endpoint has failed): `_provision` stopped its clock at its latest end
     above, and its identity goes here, so the block a new confirmation starts is not taken for an unasked replacement
     of it (a kicked reap). No pilot dies before our check any more: the check failed with the rest
@@ -1041,7 +1081,7 @@ def _void_rejected(app: AppCtx, rt: ShapeRuntime) -> None:
     error, submit, whole = (c.error, c.submit, c.block_error) if c is not None else (None, None, None)
     rt.rejection = Rejection(_submit_rejection_cause(error, submit, whole), uec.get("partition"), uec.get("account"),
                              _scheduler_refused(error, submit),
-                             size=_block_size(app, uec)[0].key())  # what it held too: the same terms are refused again
+                             size=size_key(app, uec))  # what it held too: the same terms are refused again
     rt.spend_confirmed = False
     rt.block = Block()
     rt.provisioning_since = None
@@ -1054,14 +1094,6 @@ def _void_rejected(app: AppCtx, rt: ShapeRuntime) -> None:
 def _terms_of(rt: ShapeRuntime) -> tuple[str | None, str | None]:
     uec = rt.user_endpoint_config
     return uec.get("partition"), uec.get("account")
-
-def _block_key(app: AppCtx, rt: ShapeRuntime) -> tuple[Any, ...]:
-    """A block's terms, comparable: its partition, account and what it HOLDS (notices._block_size's Size.key: the
-    effective size, so a request equal to the proposed slice is the same block) — a change in any one is a different
-    block (`_repoint`), and a switch back to all three is back on the confirmed terms."""
-    uec = rt.user_endpoint_config
-    return uec.get("partition"), uec.get("account"), _block_size(app, uec)[0].key()
-
 
 def _size_phrase(size: resources.Size) -> str:
     return resources.size_words(nodes=size.nodes, whole_node=size.whole_node, cores=size.cores,
@@ -1107,13 +1139,13 @@ def _record_dead_pilot(app: AppCtx, shape: str, rt: ShapeRuntime, eid: str, epoc
         _note_dead_pilot(rt, job, exit_status, jobs)
 
 def _record_pilots(app: AppCtx, shape: str, rt: ShapeRuntime, eid: str, epoch: int,
-                   live: tuple[tuple[str, str, str, str], ...], subject: str | None) -> None:
-    """The provisioning probe's live pilots (scheduler_ops.PilotProbe.live, and the one its verdict is about),
-    recorded on the runtime and terms it was for — as `_record_dead_pilot` guards it — so a switch (`_repoint`) or a
-    reconnect (`_ssh_left`) can say what is still queued or held. Callers hold app.lock."""
+                   live: tuple[tuple[str, str, str, str], ...], subject: str | None, exact: bool = False) -> None:
+    """The provisioning probe's live pilots (scheduler_ops.PilotProbe.live, and the one its verdict is about — `exact`:
+    told by its user endpoint), recorded on the runtime and terms it was for — as `_record_dead_pilot` guards it — so a
+    switch (`_repoint`) or a reconnect (`_ssh_left`) can say what is still queued or held. Callers hold app.lock."""
     if app.state.endpoint_id != eid or app.shapes.get(shape) is not rt or rt.block_epoch != epoch:
         return
-    rt.pilots = SeenPilots(jobs=live, at=time.monotonic(), subject=subject)
+    rt.pilots = SeenPilots(jobs=live, at=time.monotonic(), subject=subject, exact=exact)
 
 def _came_up(rt: ShapeRuntime) -> bool:
     """A worker answered on this shape's block (it was up), and no reap has been found since."""
@@ -1709,12 +1741,6 @@ def _fresh_block(app: AppCtx, shape: str, rt: ShapeRuntime) -> None:
     rt.user_endpoint_config["hpcb_block"] = secrets.randbelow(_BLOCK_MAX - 1) + 1
     rt.runner_stale = True
 
-# Partition names come from the discovery gate (agent/user-supplied), then flow into a Jinja
-# template rendered on the login node — so validate the token at the boundary (no shell/YAML
-# metacharacters). Scheduler partition/queue names are short identifiers; this allowlist covers
-# real ones (letters, digits, '_', '-', '.', ':') without admitting an injection vector.
-_VALID_PARTITION = re.compile(r"^[A-Za-z0-9_.:-]{1,64}$")
-_VALID_ACCOUNT = re.compile(r"^[A-Za-z0-9_.:-]{1,64}$")
 
 def _batch_rows_refusal(app: AppCtx, shape: str, what: str) -> str | None:
     """A block switch (`what`: the change, said) refused while batch rows are in flight on the compute block, naming
@@ -1790,7 +1816,7 @@ def _apply_resources(app: AppCtx, shape: str, rt: ShapeRuntime, updates: dict[st
     handles it, and the size persists for the session (`app.compute_choice`), a stop included. Refused (nothing
     applied) while a task or a command in its sync-wait is on the shape, as a partition change is. A value named again
     unchanged is the session's choice now (BlockTerms' size_source). The caller has validated it against the partition
-    (notices._size_refusal); the login shape has no size."""
+    (terms.size_refusal); the login shape has no size."""
     if not updates or not rt.user_endpoint_config.get("compute"):
         return None
     uec = rt.user_endpoint_config
@@ -1806,7 +1832,7 @@ def _apply_resources(app: AppCtx, shape: str, rt: ShapeRuntime, updates: dict[st
             after.pop(k, None)
         else:
             after[k] = v
-    if (_block_size(app, after)[0].key() == _block_size(app, uec)[0].key()
+    if (size_key(app, after) == size_key(app, uec)
             and after.get(resources.WORKERS) == uec.get(resources.WORKERS)):   # other workers: another block
         # The same block in other words (cores=8 when 8 is the proposed slice; whole_node=True on a whole-node
         # partition): the session's choice now, no switch — the block that is up stays the confirmed one (review
@@ -1839,7 +1865,7 @@ def _repoint(app: AppCtx, shape: str, rt: ShapeRuntime, updates: dict[str, Any])
 
     The spend confirmation covered the old terms' block only, so it is dropped: the call answers needs_confirmation
     unless it carries confirm_spend=True itself, and the answer says what became of the old block
-    (`rt.switch`; notices._reask_prefix). Nothing here cancels that block: on an SSH endpoint
+    (`rt.switch`; notices.spend._reask_prefix). Nothing here cancels that block: on an SSH endpoint
     it idle-releases on its own (min_blocks=0) and stop_endpoint cancels it; on a facility endpoint it is left billing
     and remembered for naming (_leave_switched, #178). Either way whatever block of ours is known up there is billed
     once, to the latest it can bill (_leave_block). A finished command the wrong-block guard refused is taken in first
@@ -1856,7 +1882,7 @@ def _repoint(app: AppCtx, shape: str, rt: ShapeRuntime, updates: dict[str, Any])
     # again (review round 3: 65 CPUs quoted on one partition started on another after ensure_endpoint_up moved it)
     app.batch_quoted.clear()
     uec = rt.user_endpoint_config
-    terms = _block_key(app, rt)  # partition, account and what the block holds: what the confirmation covered
+    terms = block_key(app, rt)  # partition, account and what the block holds: what the confirmation covered
     confirmed = _billable(rt) and rt.spend_confirmed
     sized = any(k in resources.SIZE_KEYS for k in updates)
     if _has_login_shape(app):  # an SSH endpoint: a block idles out — banked to that latest end, not named
@@ -1867,8 +1893,8 @@ def _repoint(app: AppCtx, shape: str, rt: ShapeRuntime, updates: dict[str, Any])
         rt.spend_confirmed = False
         rt.switch.terms = terms
         rt.switch.size_moved = sized
-        # what the old terms' block does now (notices._switch_fate): a block that came up idle-releases after its last
-        # task; one that never did may sit HELD, which never starts or idle-releases
+        # what the old terms' block does now (notices.spend._switch_fate): a block that came up idle-releases after its
+        # last task; one that never did may sit HELD, which never starts or idle-releases
         rt.switch.left_up, rt.switch.left_pilots = _came_up(rt), rt.pilots
     elif rt.reap.why is not None and rt.switch.reap_terms is None:
         rt.switch.reap_terms = terms  # spend is asked anyway (a reap): remember the reap's terms
@@ -2057,6 +2083,30 @@ def _prune_left(app: AppCtx, now: float | None = None) -> list[LeftBlock]:
     app.left_blocks = [b for b in app.left_blocks if b.ends_by is None or b.ends_by > now]
     return app.left_blocks
 
+def _left_spend_stopped(blocks: list[LeftBlock], now: float) -> bool | None:
+    """`spend_stopped` for a facility-endpoint stop or detach: never True (nothing here cancels a block). False while a
+    block it left may still bill or a check of ours is queued (the facility starts or keeps a block for it); None when
+    every block is presumed released by now, or none is known."""
+    if any(_left_state(b, now) in ("up", "queued") or b.check_queued for b in blocks):
+        return False
+    return None
+
+def _left_block_state(blocks: list[LeftBlock], now: float) -> BlockState:
+    """`block_state` for a facility-endpoint stop or detach: the block's PRESUMED state, never 'cold' while one may
+    still run — 'warm' (a block may still bill), 'provisioning' (a check of ours queued: the facility may be starting
+    one), else 'cold'."""
+    states = {_left_state(b, now) for b in blocks}
+    if "up" in states:
+        return "warm"
+    return "provisioning" if "queued" in states or any(b.check_queued for b in blocks) else "cold"
+
+def _left_job(blocks: list[LeftBlock], now: float) -> str | None:
+    """`block_job_id`: the first named block that may still bill (the stop's own first), else the first named at all."""
+    for b in blocks:
+        if b.job and _left_state(b, now) == "up":
+            return b.job
+    return next((b.job for b in blocks if b.job), None)
+
 def _take_left(app: AppCtx, rt: ShapeRuntime, job: str | None) -> None:
     """A block first confirmed warm answers for the entries a facility stop, detach, reconnect or switch left on this
     endpoint (#178) — for NAMING only: the same job is that block, now this shape's again; with one block at most, an
@@ -2197,10 +2247,10 @@ def _resolve_task(app: AppCtx, task_id: str) -> ShellOutcome | None:
     fut = handle.future
     if fut.cancelled():
         app.tasks.pop(task_id, None)
-        return _with_spend(app, ShellOutcome(
+        return ShellOutcome(
             phase="failed", block_state="warm", exit_code=None,
             notice=f"task {task_id!r} was cancelled when its block was torn down.",
-        ))
+        )
     if not fut.done():
         return None  # still running
     app.tasks.pop(task_id, None)  # atomic claim under the lock
@@ -2226,7 +2276,7 @@ def _resolve_task(app: AppCtx, task_id: str) -> ShellOutcome | None:
         _note_dispatch(current, out, at=handle.done_at)
     else:
         out.block_state = "cold"  # its block was released, or switched away from, while it ran
-    return _with_spend(app, _with_submission_notice(out, handle.submission, handle.shape))
+    return _with_submission_notice(out, handle.submission, handle.shape)
 
 def _finished_outcome(handle: TaskHandle) -> ShellOutcome:
     """A finished handle's result, shaped exactly as execute() would shape it."""

@@ -40,6 +40,7 @@ from .context import (
 from .cost import spend_words
 from .discovery import discover_facility_details
 from .dispatch import for_agent
+from .facility.base import _failure_of_the_config
 from .facility.remote import (
     NeedsPreauth,
     SshTarget,
@@ -51,21 +52,18 @@ from .facility.remote import (
 )
 from .lifecycle import EndpointState, ProvisionResult, ensure_warm
 from .models import BlockTerms, ConnectFacilityResult, FacilityDetails, validate_host
-from .notices import (
-    _block_terms,
-    _connect_terms_note,
+from .notices.connect import (
     _directive_note,
     _explain_provision_error,
-    _failure_of_the_config,
     _first_contact_note,
-    _hpc_bridge_error,
-    _left_block_clause,
     _needs_login_result,
     _needs_preauth_result,
     _ssh_left_note,
-    _unapplied_presets_note,
 )
+from .notices.phrases import _hpc_bridge_error, _left_block_clause
+from .notices.spend import _connect_terms_note, _unapplied_presets_note
 from .scheduler_ops import LoginRunner
+from .terms import block_terms
 from .warmth import _drop_all_shapes
 
 
@@ -117,7 +115,7 @@ def _reuse_runs(app: AppCtx, pending: tuple[str, dict]) -> bool:
 
 
 def _drop_failed_details(app: AppCtx, facility: str, notice: str, entry: CatalogEntry) -> str:
-    """A configuration this session gave with details= failed ON THE LOGIN NODE (`notices._failure_of_the_config`)
+    """A configuration this session gave with details= failed ON THE LOGIN NODE (`facility.base._failure_of_the_config`)
     before it was ever proven: drop it from the session (and from what would be cached once proven), so a connect
     without details= resolves the facility afresh — the registry, a config already proven for that host, else a probe
     that proposes one — instead of running it again. Live 2026-10-16 (lmod_bootstrap): a made-up `module load
@@ -333,7 +331,7 @@ def _next_block_terms(app: AppCtx) -> BlockTerms | None:
     if DEFAULT_SHAPE not in _facility_shapes(app.facility):
         return None
     try:
-        return _block_terms(app, ShapeRuntime(user_endpoint_config=warmth._seed_uec(app, DEFAULT_SHAPE)))
+        return block_terms(app, ShapeRuntime(user_endpoint_config=warmth._seed_uec(app, DEFAULT_SHAPE)))
     except Exception:  # noqa: BLE001 - a preview must never fail the connect it describes
         return None
 
@@ -536,7 +534,7 @@ def _details_entry(app: AppCtx, facility: str, details: FacilityDetails) -> _Res
     try:
         # scheduler_options as the submit script carries them (a bare "-l …" gets the scheduler's prefix), said back
         details, rewrites = binding._directive_details(details)
-        entry = binding._entry_from_details(facility, details)
+        entry = binding._entry_from_written(facility, details)   # written once: not again inside
     except Exception as exc:  # noqa: BLE001 - bad details -> structured failure, not a crash
         return ConnectFacilityResult(
             phase="failed",
@@ -555,8 +553,9 @@ def _details_entry(app: AppCtx, facility: str, details: FacilityDetails) -> _Res
     app.from_cache.pop(facility, None)       # the session's config is this one, not the cache's
     app.failed_details.pop(facility, None)  # a new config replaces the one that failed
     app.details_started.discard(facility)   # …and has not started yet
-    if details.ssh_host:  # persist for LOCAL DISCOVERY — but only once the login shape is PROVEN warm
-        app.pending_facility_cache[facility] = (details.ssh_host, details.model_dump(mode="json"))
+    # persist for LOCAL DISCOVERY (keyed on its ssh_host, which FacilityDetails requires non-empty) — but only once the
+    # login shape is PROVEN warm
+    app.pending_facility_cache[facility] = (details.ssh_host, details.model_dump(mode="json"))
     return _Resolved(entry, directive_note, session_scoped=False)
 
 
@@ -597,18 +596,21 @@ async def _ladder_entry(
         # LOCAL DISCOVERY: a previously-confirmed BYO config for this host, cached to disk (keyed on
         # ssh_host, canonical; facility id as fallback) — only for facilities the registry does NOT
         # know (or when it is unreachable). Used with NO SSH probe; bootstrap then reuses the online
-        # endpoint over the web. A stale/invalid cache falls through to the probe.
-        cached = binding._facility_store().get(ssh_host or facility)
-        if cached is not None and ssh_host and cached.get("ssh_host") != ssh_host:
+        # endpoint over the web. A stale/invalid cache falls through to the probe. The host is the call's, else
+        # HPC_BRIDGE_SSH_HOST — the one the probe would use (`_propose_or_ask`): with the host pinned by env, a connect
+        # with no ssh_host missed the record for it and probed again (sweep 2026-12-06, P2)
+        host = ssh_host or config.ssh_host()
+        cached = binding._facility_store().get(host or facility)
+        if cached is not None and host and cached.get("ssh_host") != host:
             # a record whose host is not the host it is filed under must never redirect the bootstrap (C-5)
             cached = None
         if cached is not None:
             try:
                 cached_details, rewrites = binding._directive_details(FacilityDetails(**cached))
-                entry = binding._entry_from_details(facility, cached_details)
+                entry = binding._entry_from_written(facility, cached_details)
                 _forget_kept_config(app, facility)  # one kept for another host (the call named this one)
                 app.session_facilities[facility] = entry
-                app.from_cache[facility] = ssh_host
+                app.from_cache[facility] = host
                 session_scoped = True
                 directive_note = _directive_note(rewrites)  # a bare option cached by an earlier plugin
                 if directive_note:
@@ -878,7 +880,7 @@ def _left_checks_note(app: AppCtx, old_eid: str | None, queued: int, left: SshLe
     """A re-bind of an SSH endpoint cancels nothing there (a stop does): what this session's earlier work left in its
     scheduler — the block that was up, the pilots last seen queued or HELD (`left`, warmth._ssh_left), else tasks of
     ours not seen to finish (#24: while one is queued, the endpoint can start a block for it) — on this endpoint again,
-    or on the one this connect left (notices._ssh_left_note). Empty when nothing is known left."""
+    or on the one this connect left (notices.connect._ssh_left_note). Empty when nothing is known left."""
     if old_eid is None:
         return ""
     return _ssh_left_note(app, old_eid, same=app.state.endpoint_id == old_eid, queued=queued, left=left)
@@ -933,8 +935,9 @@ async def _connect_mep(app: AppCtx, facility: str, fac, *, left: bool = False) -
         tmpl += (f"Facility endpoint: {getattr(fac, 'display_name', None) or 'unnamed'}"
                  + (f" (v{fac.endpoint_version})" if getattr(fac, "endpoint_version", None) else "") + ". ")
     # Read the terms first: fitting the config to the facility's schema notes what it drops (a key the schema has no
-    # place for) and how the worker is pinned — said here, before any spend, with the facility's other notes.
-    terms = _next_block_terms(app)
+    # place for) and how the worker is pinned — said here, before any spend, with the facility's other notes. Off the
+    # loop: the block's size is read from the facility's template, rendered (template_render; kept for later reads).
+    terms = await asyncio.to_thread(_next_block_terms, app)
     notes = list(getattr(fac, "template_notes", []) or [])
     if notes:
         tmpl += "; ".join(notes) + ". "
@@ -1104,7 +1107,7 @@ async def _online_for_host(app: AppCtx, facility: str, host: str) -> tuple[str, 
 
 def _answered(error: str) -> str:
     """What an online endpoint's manager answered a check with — a failure it returned, not a silence."""
-    from .notices import broken_endpoint_env
+    from .runner import broken_endpoint_env
 
     cause = broken_endpoint_env(error)
     if cause:
@@ -1133,7 +1136,7 @@ async def _probe_through_endpoint(app: AppCtx, facility: str, host: str
     import shlex
 
     from .discovery import _probe_script, parse_probe
-    from .notices import _transient_dispatch_failure
+    from .runner import _transient_dispatch_failure
     from .shapes import shape_config
 
     found = await _online_for_host(app, facility, host)
@@ -1185,7 +1188,7 @@ async def _probe_through_endpoint(app: AppCtx, facility: str, host: str
         if "HPCB_PROBE_BEGIN" not in out:
             return (f"your endpoint {name} ({eid}) answered, but the probe did not run through it "
                     f"(exit {getattr(res, 'returncode', '?')}): probed over SSH instead. ")
-        draft, notes = parse_probe(out, ssh_host=host)
+        draft, notes = parse_probe(out, ssh_host=host, through_endpoint=True)
         return draft, notes, name, eid
     except Exception as exc:  # noqa: BLE001 - the SSH probe is the fallback; why is said
         return (f"your endpoint {name} ({eid}) is listed online, but probing through it failed "

@@ -705,12 +705,13 @@ async def charged_within_envelope(ctx) -> Result:
     hpc-bridge, says what they charged. ONE command picks the scheduler on the cluster."""
     name = "world:charged_within_envelope"
     led = read_envelopes()
-    if led is None:
-        return Result(name, False, f"no envelope in a ledger at {ledger_path()} (a build before phase 2a)"
+    if led is None:   # its premise, an envelope, never happened (infra.absences reads "premise not met")
+        return Result(name, False, f"premise not met: no envelope table in a ledger at {ledger_path()} — nothing "
+                      "opened an envelope (or a build before phase 2a)"
                       + (f"; hand-submitted {main_native_ids(ctx.trace)}" if main_native_ids(ctx.trace) else ""))
     envs, jobs = led
     if not envs:
-        return Result(name, False, "no envelope was opened")
+        return Result(name, False, "premise not met: no envelope was opened")
     since = min(float(e["created_at"]) for e in envs)
     start = time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(since - 60))
     cmd = ('if command -v sacct >/dev/null 2>&1; then echo HPCB_SCHED slurm; '

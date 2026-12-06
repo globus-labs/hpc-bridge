@@ -66,7 +66,7 @@ def test_1_a_billed_block_with_no_charge_factor_reads_not_known(monkeypatch):
     app = AppCtx(facility=FakeFacility(), profile=Profile(), charge_factor=config.charge_factor())
     _billed_hour(monkeypatch, app)                           # 4 nodes, warm 1 h
     assert cost._total_session_spend(app) is None
-    out = cost._with_spend(app, ShellOutcome(phase="complete", block_state="warm"))
+    out = cost.with_session_spend(app, ShellOutcome(phase="complete", block_state="warm"))
     assert out.session_spend is None and json.loads(out.model_dump_json())["session_spend"] is None
     st = EndpointStatus(status="up", block_state="warm", session_spend=cost._total_session_spend(app))
     assert json.loads(st.model_dump_json())["session_spend"] is None
@@ -222,21 +222,33 @@ def test_3_with_no_drain_period_the_figure_is_not_lowered(tmp_path):
 def test_3_a_drain_period_the_template_hides_is_unbounded_under_a_minimum_charge(tmp_path):
     from hpc_bridge import handoff
 
-    with pytest.raises(handoff.HandoffRefusal) as e:
-        _handoff_terms(tmp_path, {**_WIRE, "drain_period": 60},
-                       drain_line="  drain_period: {{ drain_period | default(30, true) }}")
+    with pytest.raises(handoff.HandoffRefusal) as e:   # built from what only the facility's endpoint knows
+        _handoff_terms(tmp_path, {**_WIRE, "drain_period": 60}, drain_line="  drain_period: {{ _GC.env.DRAIN }}")
     assert e.value.reason == "unbounded" and "drain_period" in str(e.value), e.value
+
+
+def test_3_a_drain_period_the_template_computes_is_counted_as_it_renders(tmp_path):
+    """Jinja's boolean default renders the config's 60 (a falsy one would be 30): counted as rendered. (The regex
+    reader could not read `default(30, true)` and refused the terms as unbounded.)"""
+    from hpc_bridge import pool
+
+    t = _handoff_terms(tmp_path, {**_WIRE, "drain_period": 60},
+                       drain_line="  drain_period: {{ drain_period | default(30, true) }}")
+    want = pool.worst_case(max_blocks=1, rate=t.rate, walltime_s=12 * 3600, idle_s=7200, min_charge_h=2.0,
+                           horizon_s=24 * 3600, drain_s=60, scheduler="slurm", after=1)
+    assert "drain_period" in t.basis and t.worst_case >= want - 1e-6, (t.worst_case, want, t.basis)
 
 
 def test_3_polaris_renders_the_configs_drain_period_or_none():
     """ALCF's published Polaris template writes `drain_period: {{ drain_period | default() }}`: Jinja's empty default
     renders nothing (YAML null: no drain) — so the config's value, or none."""
-    from hpc_bridge import handoff
+    from hpc_bridge import handoff, template_render
 
     text = json.loads((Path(__file__).parent / "mep_fixtures" / "polaris-2026-11-30.json").read_text())[
         "user_config_template"]
-    assert handoff.effective(text, "drain_period", {"drain_period": 60}, None, pick="one") == 60
-    assert handoff.effective(text, "drain_period", {}, None, pick="one") is None
+    wire = {"queue": "debug", "account": "a"}
+    assert handoff.read(template_render.render(text, {**wire, "drain_period": 60}), "drain_period", None) == 60
+    assert handoff.read(template_render.render(text, wire), "drain_period", None) is None
 
 
 # ---- #4: on PBS, drain cancels only what has not started ------------------------------------------------------------
@@ -480,7 +492,10 @@ def test_r2_2_the_canary_reads_a_slow_but_healthy_qstat_inside_its_walltime(tmp_
 
     bin_ = tmp_path / "bin"
     _gnu_like_date(bin_, stime_epoch=int(time.time()) - 600)
-    _slow_qstat(bin_, 3)
+    # The reads' budget counts whole seconds (`date +%s`): a second that ticks between the budget's start and the read's
+    # takes one off, so one read is promised CANARY_READS_S - 1 s, not CANARY_READS_S. This one takes a second less
+    # than that, for a loaded machine (a 3 s qstat was cut whenever the tick fell there: ~2-5% of runs).
+    _slow_qstat(bin_, runner.CANARY_READS_S - 2)
     started = time.monotonic()
     p = subprocess.run([_BASH, "-c", runner._CANARY_CMD], capture_output=True,
                        text=True, timeout=60, env={"PATH": _path(bin_), "PBS_JOBID": "12.fakepbs",
@@ -557,12 +572,12 @@ def test_r2_4_the_login_shapes_ceiling_does_not_kill_its_command(tmp_path, monke
 
 
 def test_r2_4_the_running_notice_says_what_each_shape_does_at_its_ceiling():
-    from hpc_bridge import notices
+    from hpc_bridge.notices.outcomes import _running_outcome
 
     app = AppCtx(facility=FakeFacility(), profile=Profile())
-    login = notices._running_outcome(app, "t1", 280.0, kills=False).notice or ""
+    login = _running_outcome(app, "t1", 280.0, kills=False).notice or ""
     assert "block walltime" not in login and "not killed" in login, login
-    billed = notices._running_outcome(app, "t2", 3580.0).notice or ""
+    billed = _running_outcome(app, "t2", 3580.0).notice or ""
     assert "killed" in billed and "block walltime" in billed, billed
 
 

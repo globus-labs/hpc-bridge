@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import concurrent.futures
 import dataclasses
+import functools
 import inspect
 import itertools
 import json
@@ -13,7 +14,7 @@ import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any, Literal, NamedTuple, TypeVar
+from typing import Any, Literal, NamedTuple, ParamSpec, TypeVar
 
 from mcp.server.fastmcp import Context, FastMCP
 from mcp.server.fastmcp.exceptions import ToolError
@@ -29,7 +30,6 @@ from . import (
     envs,
     handoff,
     login_gate,
-    notices,
     resources,
     scheduler_ops,
     session_shell,
@@ -97,7 +97,7 @@ from .cost import (  # noqa: F401 - re-exported
     _session_spend,
     _settle_billing,
     _total_session_spend,
-    _with_spend,
+    with_session_spend,
 )
 from .lifecycle import BlockState, EndpointState, ProvisionResult
 from .login import LoginFlow, LoginMode
@@ -107,6 +107,7 @@ from .login_gate import (  # noqa: F401 - re-exported for imports
     _start_login_and_wait,
 )
 from .models import (
+    NAME,
     BatchStatus,
     BlockTerms,
     CampaignPool,
@@ -126,71 +127,55 @@ from .models import (
     Submission,
     SwarmResult,
 )
-from .notices import (  # noqa: F401 - re-exported
-    _CLIENT_CANCELLED,
-    _GLOBUS_USERNAME_RE,
-    _NO_ACCOUNT_MARKERS,
-    _SSH_AUTH_DENIED,
+from .notices.block import (
     _allocating_notice,
     _billed_bounds_note,
     _block_left_s,
-    _block_terms,
-    _busy_session_outcome,
-    _check_pending_notice,
-    _check_words,
-    _cold_outcome,
     _dispatch_error_suffix,
-    _dropped_term_notice,
-    _error_outcome,
-    _explain_provision_error,
-    _failed_release_notice,
-    _hpc_bridge_error,
-    _identity_from_error,
-    _idle_window_text,
-    _left_block_state,
-    _left_job,
-    _left_spend_stopped,
-    _local_dill,
     _login_expired_notice,
-    _login_notice,
-    _needs_account_notice,
-    _needs_account_outcome,
-    _needs_confirmation_notice,
-    _needs_confirmation_outcome,
-    _needs_login_result,
-    _needs_preauth_result,
-    _never_sent_outcome,
-    _no_account_failure,
     _no_account_notice,
-    _no_cancel_notice,
-    _no_facility_notice,
+    _rejected_notice,
+    _worker_notice,
+)
+from .notices.connect import _explain_provision_error, _needs_preauth_result, _no_facility_notice
+from .notices.earlier import _EARLIER_UNREAD, _earlier_teardown_unbound, _earlier_unread_stop
+from .notices.outcomes import (
+    _CLIENT_CANCELLED,
+    _busy_session_outcome,
+    _cold_outcome,
+    _error_outcome,
+    _needs_account_outcome,
+    _needs_confirmation_outcome,
+    _never_sent_outcome,
     _no_facility_outcome,
     _orphaned_outcome,
     _past_ceiling_outcome,
-    _queue_word,
-    _rejected_notice,
-    _rejected_stop_notice,
-    _rejected_switch_note,
     _released_under_outcome,
     _reserved_session_outcome,
     _running_outcome,
     _scheduler_submit_notice,
     _shape_reject_outcome,
-    _size_refusal,
-    _spend_floor_guidance,
-    _stop_down_notice,
-    _submit_rejected,
-    _submit_rejected_notice,
+    _with_submission_notice,
+)
+from .notices.phrases import _hpc_bridge_error, _idle_window_text, _skipped_end
+from .notices.spend import (
+    _dropped_term_notice,
+    _needs_account_notice,
+    _needs_confirmation_notice,
+    _rejected_switch_note,
     _switch_receipt,
     _terms_line,
-    _transient_dispatch_failure,
-    _with_submission_notice,
-    _worker_notice,
-    broken_endpoint_env,
+)
+from .notices.stop import (
+    _check_pending_notice,
+    _check_words,
+    _failed_release_notice,
+    _no_cancel_notice,
+    _stop_down_notice,
 )
 from .profile import Profile
 from .reach import with_open_work
-from .runner import GlobusRunner, wait_result
+from .runner import GlobusRunner, _no_account_failure, _submit_rejected, broken_endpoint_env, wait_result
 from .scheduler_ops import (  # noqa: F401 - re-exported for imports; PATCH scheduler_ops.<name>
     _augment_provisioning_notice,
     _pilot_status_cmd,
@@ -200,9 +185,8 @@ from .scheduler_ops import (  # noqa: F401 - re-exported for imports; PATCH sche
     _summarize_pilot,
 )
 from .session_shell import Session
+from .terms import block_terms, queue_word, size_key, size_refusal
 from .warmth import (  # noqa: F401 - re-exported for imports; PATCH warmth._provision / warmth._drop_compute_shape
-    _VALID_ACCOUNT,
-    _VALID_PARTITION,
     _apply_account,
     _apply_partition,
     _busy_session,
@@ -213,6 +197,9 @@ from .warmth import (  # noqa: F401 - re-exported for imports; PATCH warmth._pro
     _endpoint_gone,
     _ensure_warm_runner,
     _forget_identity_verdicts,
+    _left_block_state,
+    _left_job,
+    _left_spend_stopped,
     _live_task_handles,
     _note_dispatch,
     _provision,
@@ -415,6 +402,39 @@ def _operations_guidance() -> str:
     return _guidance_text()
 
 
+_P = ParamSpec("_P")
+_R = TypeVar("_R")
+
+
+def _app_of(args: tuple[Any, ...], kwargs: dict[str, Any]) -> AppCtx | None:
+    """The session a tool call answers for: its AppCtx (the inner tools' first argument), or its MCP Context's."""
+    for a in (*args, *kwargs.values()):
+        if isinstance(a, AppCtx):
+            return a
+        try:
+            found = a.request_context.lifespan_context
+        except (AttributeError, ValueError):   # not a Context, or one outside a request
+            continue
+        if isinstance(found, AppCtx):
+            return found
+    return None
+
+
+def _fills_spend(tool: Callable[_P, Awaitable[_R]]) -> Callable[_P, Awaitable[_R]]:
+    """The tool boundary of every answer that carries `session_spend` (ShellOutcome, EndpointStatus, BatchStatus): the
+    figure is filled here, from the session's real total (cost.with_session_spend), never by the answer's builder. On
+    the tools and on the inner `_tool(app, …)` each wraps (what tests and run_batch call); the first fill stands. The
+    signature and annotations are the tool's own: FastMCP builds the tool's schema from them."""
+    @functools.wraps(tool, assigned=(*functools.WRAPPER_ASSIGNMENTS, "__annotations__"))
+    async def answered(*args: _P.args, **kwargs: _P.kwargs) -> _R:
+        out = await tool(*args, **kwargs)
+        if isinstance(out, (ShellOutcome, EndpointStatus, BatchStatus)) and (app := _app_of(args, kwargs)) is not None:
+            with_session_spend(app, out)
+        return out
+    return answered
+
+
+@_fills_spend
 async def _ensure_endpoint_up(
     app: AppCtx,
     shape: str = DEFAULT_SHAPE,
@@ -567,6 +587,7 @@ async def _ensure_up_once(
     its template renders max_workers_per_node (else its own count stands)."""
     asked = await _checked_args(app, shape, partition, account, cores, memory_gb, gpus, nodes, whole_node,
                                 confirm_spend=confirm_spend, workers=workers)
+    reserved = app.block_reserved.pop(shape, None)   # the envelope's reservation this confirmation made, if any
     if isinstance(asked, EndpointStatus):
         return asked
     if shape == DEFAULT_SHAPE and not getattr(app.shapes.get(shape), "spend_confirmed", False):
@@ -579,6 +600,10 @@ async def _ensure_up_once(
         applied = _apply_terms(app, shape, rt, asked, confirm_spend=confirm_spend)
         if isinstance(applied, EndpointStatus):
             return applied
+        if reserved is not None:
+            # it stands for the block these terms now name (a switch just started a fresh one), never a later block:
+            # a reap, a rejection or a switch starts another Block (jobs._link_block; review round 3, R3-B1)
+            rt.block.reservation = reserved
         try:
             # force_canary: a status probe must re-verify the worker (and kick a cold block),
             # never trust the TTL — that's exactly the cold-start gap callers are asking about. Not run_batch's: a
@@ -587,8 +612,7 @@ async def _ensure_up_once(
         except Exception as exc:  # noqa: BLE001 - provisioning unavailable (e.g. non-Linux host)
             # _provision stopped the clock: a down leaves none running
             return _down_status(app.state.endpoint_id, applied,
-                                _answer_notice(app, rt, applied, _hpc_bridge_error(exc)),
-                                spend=_total_session_spend(app))
+                                _answer_notice(app, rt, applied, _hpc_bridge_error(exc)))
         answer = _block_answer(app, shape, rt, state, applied, confirm_spend=confirm_spend)
         if isinstance(answer, EndpointStatus):
             return answer
@@ -622,10 +646,12 @@ async def _checked_args(
         uec = app.shapes[shape].user_endpoint_config if shape in app.shapes else warmth._seed_uec(app, shape)
         if uec.get("compute") and uec.get("partition") == "":
             partition = None
-    if partition is not None and not _VALID_PARTITION.match(partition):
-        return await _malformed(app, shape, f"invalid partition {partition!r}: must match [A-Za-z0-9_.:-]{{1,64}}")
-    if account is not None and not _VALID_ACCOUNT.match(account):
-        return await _malformed(app, shape, f"invalid account {account!r}: must match [A-Za-z0-9_.:-]{{1,64}}")
+    # a partition or account renders into the endpoint's template on the login node: checked whole by the one name rule
+    # (models.NAME, as submit_job's are) before anything is set — no shell or YAML character, no trailing newline
+    if partition is not None and not NAME.fullmatch(partition):
+        return await _malformed(app, shape, f"invalid partition {partition!r}: must match {NAME.pattern}")
+    if account is not None and not NAME.fullmatch(account):
+        return await _malformed(app, shape, f"invalid account {account!r}: must match {NAME.pattern}")
     # the block's size (hpc_bridge.resources): cores, memory and GPUs per node, the node count, whole nodes or not
     sizing, bad_size = resources.requested(cores, memory_gb, gpus, nodes, whole_node)
     login_only = shape == "login"  # the login shape is free and has no size: a size named for it is said ignored
@@ -653,7 +679,6 @@ async def _checked_args(
         refused = await jobmode.block_admission(app, shape, partition=partition, account=account,
                                                 sizing=sizing if not login_only else None)
         if refused is not None:
-            refused.session_spend = _total_session_spend(app)
             return _set_nothing(refused)
     named = [a for a, v in (("cores", cores), ("memory_gb", memory_gb), ("gpus", gpus), ("nodes", nodes),
                             ("whole_node", whole_node)) if v is not None]
@@ -662,10 +687,9 @@ async def _checked_args(
 
 def _nothing_there(app: AppCtx, notice: str) -> EndpointStatus:
     """`down` for a call refused where the shape it asks for has nothing to bill — no facility bound, a shape the
-    facility does not serve, a malformed argument for a shape with no runtime yet — with the session's real spend
-    (None: not known), never a 0 that drops what the session already billed."""
-    return EndpointStatus(status="down", block_state="cold", endpoint_id=app.state.endpoint_id,
-                          session_spend=_total_session_spend(app), notice=notice)
+    facility does not serve, a malformed argument for a shape with no runtime yet. Its session_spend is the
+    session's real one (filled at the tool boundary, `_fills_spend`), never a 0 that drops what it already billed."""
+    return EndpointStatus(status="down", block_state="cold", endpoint_id=app.state.endpoint_id, notice=notice)
 
 
 async def _malformed(app: AppCtx, shape: str, notice: str) -> EndpointStatus:
@@ -709,7 +733,7 @@ async def _template_refusal(app: AppCtx, shape: str, partition: str | None, acco
                 after[k] = v
         if after.get("compute"):
             named_now = set(sizing) | ({"partition"} if partition is not None else set())
-            dropped = _size_refusal(app, after, sizing, named_now)
+            dropped = size_refusal(app, after, sizing, named_now)
     return dropped
 
 
@@ -760,7 +784,6 @@ def _apply_terms(app: AppCtx, shape: str, rt: ShapeRuntime, asked: _Asked, *,
             status="up",
             block_state="warm",
             endpoint_id=app.state.endpoint_id,
-            session_spend=_total_session_spend(app),
             partition=rt.user_endpoint_config.get("partition"),
             account=rt.user_endpoint_config.get("account"),
             notice=reject,
@@ -773,14 +796,14 @@ def _apply_terms(app: AppCtx, shape: str, rt: ShapeRuntime, asked: _Asked, *,
         # silently dropping the user's selection.
         ignored_partition=asked.partition if not compute else None, ignored_size=[] if compute else asked.sizes_named)
     if confirm_spend and named and rt.user_endpoint_config.get("compute"):
-        rt.question_size = notices._size_key(app, rt.user_endpoint_config)  # the terms this call named itself
+        rt.question_size = size_key(app, rt.user_endpoint_config)  # the terms this call named itself
     return applied
 
 
-def _down_status(eid: str | None, applied: _Applied, notice: str | None, *, spend: float | None) -> EndpointStatus:
+def _down_status(eid: str | None, applied: _Applied, notice: str | None) -> EndpointStatus:
     """A terminal `down` for the block this call asked for — cold, nothing of it running, no clock left running — with
-    the session spend so far, the terms it was on, and the notice that names the cause, so the agent stops polling."""
-    return EndpointStatus(status="down", block_state="cold", endpoint_id=eid, session_spend=spend,
+    the terms it was on, and the notice that names the cause, so the agent stops polling."""
+    return EndpointStatus(status="down", block_state="cold", endpoint_id=eid,
                           partition=applied.partition, account=applied.account, notice=notice)
 
 
@@ -800,31 +823,28 @@ def _block_answer(app: AppCtx, shape: str, rt: ShapeRuntime, state: ProvisionRes
     still provisioning — the answer as it stands (`_Pending`). Callers hold app.lock."""
     if state == "needs_confirmation" and rt.earlier_unread:   # read off the lock, then decided again (the caller)
         return EndpointStatus(status="needs_confirmation", block_state="cold", endpoint_id=app.state.endpoint_id,
-                              session_spend=_total_session_spend(app), partition=applied.partition,
-                              account=applied.account,
-                              notice=earlier.unread_note(app) + notices._EARLIER_UNREAD)
+                              partition=applied.partition, account=applied.account,
+                              notice=earlier.unread_note(app) + _EARLIER_UNREAD)
     if state == "needs_confirmation":  # the spend floor — nothing started by this call (a reap's check may have)
-        terms = _block_terms(app, rt, named=applied.named)
-        rt.question_size = notices._size_key(app, rt.user_endpoint_config)  # the size this question names
+        terms = block_terms(app, rt, named=applied.named)
+        rt.question_size = size_key(app, rt.user_endpoint_config)  # the size this question names
         # what an earlier server left billing here, first: this question names it, and a yes after it is informed
         lead = earlier.spend_lead(app, rt, yes=confirm_spend)
         return EndpointStatus(
             status="needs_confirmation",
             block_state="provisioning" if rt.reap.kicked else "cold",
             endpoint_id=app.state.endpoint_id,
-            session_spend=_total_session_spend(app),  # a reap this call found has just banked the old block
             partition=applied.partition,
             account=applied.account,
             block=terms,
             notice=lead + _needs_confirmation_notice(app, rt, terms),
         )
     if state == "needs_account":  # the account floor (account_required facility, no account) — nothing was started
-        terms = _block_terms(app, rt, named=applied.named)
+        terms = block_terms(app, rt, named=applied.named)
         return EndpointStatus(
             status="needs_account",
             block_state="cold",
             endpoint_id=app.state.endpoint_id,
-            session_spend=_total_session_spend(app),
             partition=applied.partition,
             account=None,
             block=terms,
@@ -834,10 +854,10 @@ def _block_answer(app: AppCtx, shape: str, rt: ShapeRuntime, state: ProvisionRes
     # The receipt: the call that newly confirmed a billed block names what it confirmed, so a one-call start (no
     # needs_confirmation answer before it) still shows its queue, account and size. A poll that passes
     # confirm_spend=True again on a block already confirmed confirmed nothing new: no receipt.
-    receipt_terms = (_block_terms(app, rt, named=applied.named)
+    receipt_terms = (block_terms(app, rt, named=applied.named)
                      if confirm_spend and billable and not applied.was_confirmed and rt.spend_confirmed else None)
     eid = app.state.endpoint_id
-    spend = _total_session_spend(app)
+    spend = _total_session_spend(app)   # for the notice's words only: the answer's figure is the boundary's
     elapsed = 0.0
     status: Literal["up", "provisioning"]
     if state == "warm" and app.state.endpoint_id is not None:
@@ -864,7 +884,7 @@ def _block_answer(app: AppCtx, shape: str, rt: ShapeRuntime, state: ProvisionRes
         notice = _allocating_notice(applied.partition, elapsed, facility_mep=not _has_login_shape(app),
                                     stale=stale, job=job, job_verified=verified,
                                     scheduler=getattr(app.facility, "scheduler", None), user=app.worker_user)
-        if (verdict := _cold_verdict(app, rt, state, applied, repaired, eid=eid, spend=spend,
+        if (verdict := _cold_verdict(app, rt, state, applied, repaired, eid=eid,
                                      receipt_terms=receipt_terms)) is not None:
             return verdict
         if not _has_login_shape(app) and rt.last_canary is None:
@@ -887,7 +907,7 @@ def _block_answer(app: AppCtx, shape: str, rt: ShapeRuntime, state: ProvisionRes
         notice = (f"{notice or ''} (the login shape is the login node itself, with no block to size; ignored "
                   f"{', '.join(applied.ignored_size)})").strip()
     # the block's scheduler job: the one its check answered from, once it is up (while it provisions: _finish_answer)
-    st = EndpointStatus(status=status, block_state=state, endpoint_id=eid, session_spend=spend,
+    st = EndpointStatus(status=status, block_state=state, endpoint_id=eid,
                         partition=applied.partition, account=applied.account,
                         block_job_id=rt.block.job if status == "up" and billable else None, block=receipt_terms,
                         notice=notice)
@@ -895,7 +915,7 @@ def _block_answer(app: AppCtx, shape: str, rt: ShapeRuntime, state: ProvisionRes
 
 
 def _cold_verdict(app: AppCtx, rt: ShapeRuntime, state: BlockState, applied: _Applied, repaired: str, *,
-                  eid: str | None, spend: float | None, receipt_terms: BlockTerms | None) -> EndpointStatus | None:
+                  eid: str | None, receipt_terms: BlockTerms | None) -> EndpointStatus | None:
     """A still-cold block's verdict that ends the polling, or None: the conflict streak at its limit, a stored login
     Globus refuses to refresh, no account for this identity, or a submission the scheduler REJECTED — each said as its
     cause. `repaired`: what a repair of the endpoint's environment did, which opens every answer. Callers hold
@@ -907,14 +927,14 @@ def _cold_verdict(app: AppCtx, rt: ShapeRuntime, state: BlockState, applied: _Ap
                "another session with the SAME Globus identity is starting or holding a user endpoint here "
                "(a concurrent hpc-bridge run?), or the facility's manager is wedged. Stop retrying: end the "
                "other session or wait a few minutes, then call ensure_endpoint_up again. Nothing was started.")
-        return _down_status(eid, applied, _answer_notice(app, rt, applied, repaired + why), spend=spend)
+        return _down_status(eid, applied, _answer_notice(app, rt, applied, repaired + why))
     if rt.last_canary is not None and rt.last_canary.login_expired:
         # Globus Auth refused to refresh the stored login: nothing can be sent until the user logs in again.
         # Not "allocating nodes…", not a config fault (live 2026-10-14). The block's state is not known, so it
         # stays `provisioning`, never a `down` that could hide a block still billing.
         rt.provisioning_since = None  # the cold-start clock restarts once work can be sent again
         return EndpointStatus(
-            status="provisioning", block_state=state, endpoint_id=eid, session_spend=spend,
+            status="provisioning", block_state=state, endpoint_id=eid,
             partition=applied.partition, account=applied.account, block=receipt_terms,  # what it confirmed
             notice=_answer_notice(app, rt, applied, repaired + _login_expired_notice(rt.last_canary.error)),
         )
@@ -926,7 +946,7 @@ def _cold_verdict(app: AppCtx, rt: ShapeRuntime, state: BlockState, applied: _Ap
         identity = globus_identity_label(fetch=False)  # never a network call under app.lock
         rt.provisioning_since = None
         return _down_status(eid, applied, _answer_notice(app, rt, applied, repaired + _no_account_notice(
-            app, rt.last_canary.error, identity)), spend=spend)
+            app, rt.last_canary.error, identity)))
     if rt.last_canary is not None and _submit_rejected(rt.last_canary.error):
         # The scheduler refused the submission (bad account/partition/QOS, missing resource request): a
         # terminal `down` for THIS config, so the agent stops polling and changes it — not "allocating
@@ -935,8 +955,7 @@ def _cold_verdict(app: AppCtx, rt: ShapeRuntime, state: BlockState, applied: _Ap
         # call without confirm_spend asks again, and a stop expects no pilot from it.
         rt.provisioning_since = None
         return _down_status(eid, applied,
-                            _answer_notice(app, rt, applied, repaired + _rejected_notice(app, rt, rt.last_canary)),
-                            spend=spend)
+                            _answer_notice(app, rt, applied, repaired + _rejected_notice(app, rt, rt.last_canary)))
     return None
 
 
@@ -994,7 +1013,8 @@ def _env_repair_preauth(app: AppCtx) -> str | None:
 async def _probe_cold_block(app: AppCtx, shape: str, rt: ShapeRuntime, eid: str,
                             elapsed: float) -> tuple[str, scheduler_ops.PilotProbe | None]:
     """The pilot probe of a billed block still cold after `elapsed` s (scheduler_ops._augment_provisioning), run OFF the
-    lock (its dispatch takes it), and what it found recorded on the runtime and terms it was for. Returns the words it
+    lock (its dispatch takes it), and what it found recorded on the runtime and terms it was for — and the pilot it
+    names recorded as one of this session's blocks (`AppCtx.session_pilots`). Returns the words it
     adds to the notice ("" when it could not tell, or inside the grace) and the probe (None: it could not tell)."""
     # what the probe is for, read before it runs off the lock: a concurrent switch bumps `block_epoch`
     # (and when a worker last answered, so the record can tell one that answered DURING the probe)
@@ -1011,8 +1031,16 @@ async def _probe_cold_block(app: AppCtx, shape: str, rt: ShapeRuntime, eid: str,
                 and rt.block_epoch == probe_epoch):
             rt.probe_said = (probe_epoch, time.monotonic(), found)  # for run_shell's cold answer (_cold_answer)
         if probe is not None and probe.category != "unknown":
+            if probe.subject:
+                # the block's pilot, as the answer names it (`block_job_id`): this session's own block from here, so
+                # the envelope's meter counts it as such and exclude_jobs refuses it (sweep 2026-12-06, P1) — even
+                # when a switch during the probe makes it an earlier request's (still this session's). A guessed one
+                # (not `exact`) is a pilot of this endpoint all the same (the probe lists only those), so it is
+                # counted so too; only one told by its user endpoint stands for the block's reservation
+                # (jobs._link_block: a guess linked there hid a bigger block behind it — review round 2, B1)
+                app.session_pilots.add((eid, probe.subject))
             # what is still queued or HELD, for a switch or a reconnect to say (a held pilot never idle-releases)
-            warmth._record_pilots(app, shape, rt, eid, probe_epoch, probe.live, probe.subject)
+            warmth._record_pilots(app, shape, rt, eid, probe_epoch, probe.live, probe.subject, probe.exact)
             if probe.dead is not None:
                 # A pilot that ran and died before any worker answered: the check it was started for is still
                 # queued, and the endpoint can submit pilots for it. Recorded to NAME it (a stop says what became of
@@ -1028,18 +1056,18 @@ def _dropped_term_status(app: AppCtx, shape: str, dropped: str) -> EndpointStatu
     (or `provisioning` until first seen warm) on its current terms; an unconfirmed shape is the spend question for
     those terms. No probe: a refusal sends nothing."""
     rt = _shape_runtime(app, shape)
-    terms = _block_terms(app, rt) if _billable(rt) else None
+    terms = block_terms(app, rt) if _billable(rt) else None
     uec = rt.user_endpoint_config
     # the refusal says what to send again; the current terms follow — never "ask which account": the call carried it
     stood = f" {_terms_line(app, terms, lead='The current terms')}" if terms is not None else ""
     if rt.spend_confirmed or terms is None:
         warm = rt.block.since is not None or rt.block.warm_confirmed_at is not None
         return EndpointStatus(status="up" if warm else "provisioning", block_state="warm" if warm else "provisioning",
-                              endpoint_id=app.state.endpoint_id, session_spend=_total_session_spend(app),
+                              endpoint_id=app.state.endpoint_id,
                               partition=uec.get("partition"), account=uec.get("account"),
                               notice=(dropped + stood).strip())
     return EndpointStatus(status="needs_confirmation", block_state="provisioning" if rt.reap.kicked else "cold",
-                          endpoint_id=app.state.endpoint_id, session_spend=_total_session_spend(app),
+                          endpoint_id=app.state.endpoint_id,
                           partition=uec.get("partition"), account=uec.get("account"), block=terms,
                           notice=(dropped + stood).strip())
 
@@ -1074,6 +1102,7 @@ async def _heartbeat(ctx: Context, work: Awaitable[_T], label: str) -> _T:
         raise
 
 
+@_fills_spend
 async def ensure_endpoint_up(
     ctx: Context,
     shape: str = DEFAULT_SHAPE,
@@ -1384,8 +1413,7 @@ def _busy_block_refusal(app: AppCtx, eid: str, *, op: Literal["stop", "detach"] 
     if (held := batch.in_flight_note(app)) is not None:
         return EndpointStatus(
             status="up", block_state="warm" if rt is not None else "cold", endpoint_id=eid,
-            session_spend=_total_session_spend(app), block_job_id=rt.block.job if rt is not None else None,
-            spend_stopped=False,
+            block_job_id=rt.block.job if rt is not None else None, spend_stopped=False,
             notice=(f"can't {op} yet: {held}. Releasing the block now would not end that work"
                     + ("" if not _has_login_shape(app) else " — the endpoint would relaunch a block to run it") + "."))
     work = _block_work(app, then="stop_endpoint" if op == "stop" else "teardown_endpoint")
@@ -1397,7 +1425,7 @@ def _busy_block_refusal(app: AppCtx, eid: str, *, op: Literal["stop", "detach"] 
            "spend would continue after a false 'down'")
     return EndpointStatus(  # "cold" when the shape holding the work was already released under it
         status="up", block_state="warm" if rt is not None else "cold", endpoint_id=eid,
-        session_spend=_total_session_spend(app), block_job_id=rt.block.job if rt is not None else None,
+        block_job_id=rt.block.job if rt is not None else None,
         spend_stopped=False,  # refused: the block runs on with our work on it
         notice=f"can't {op} yet: {what}{why}. {action}",
     )
@@ -1427,7 +1455,7 @@ async def _stop_mep(app: AppCtx, eid: str | None) -> EndpointStatus:
             rt = app.shapes.get(DEFAULT_SHAPE)
             current = warmth._leave_block(app, DEFAULT_SHAPE, rt, how="stop") if rt is not None else None
             warmth._drop_compute_shape_locked(app)  # its spend stays in the session total (app.released_spend)
-        out = _left_blocks_status(app, eid, current, lost, op="stop", spent=_total_session_spend(app))
+        out = _left_blocks_status(app, eid, current, lost, op="stop")
         if (unknown_batch := batch.unknown_note(app)) is not None:  # a batch submit the service may have queued
             out.notice = f"{out.notice or ''} Also: {unknown_batch}.".strip()
         return out
@@ -1442,7 +1470,7 @@ def _left_blocks_here(app: AppCtx, eid: str | None, current: LeftBlock | None) -
 
 
 def _left_blocks_status(app: AppCtx, eid: str | None, current: LeftBlock | None, lost: str, *,
-                        op: Literal["stop", "detach"], spent: float | None) -> EndpointStatus:
+                        op: Literal["stop", "detach"]) -> EndpointStatus:
     """The answer of a facility-endpoint stop (`draining`, final) or detach (`down` — for OUR state only): no cancel was
     issued, and the notice and fields say what is left billing (#178). Callers hold app.lock."""
     now = time.monotonic()
@@ -1451,7 +1479,6 @@ def _left_blocks_status(app: AppCtx, eid: str | None, current: LeftBlock | None,
         status="draining" if op == "stop" else "down",
         block_state=_left_block_state(blocks, now),  # its presumed state: never 'cold' while it may run
         endpoint_id=eid,
-        session_spend=spent,
         block_job_id=_left_job(blocks, now),
         spend_stopped=_left_spend_stopped(blocks, now),
         notice=_no_cancel_notice(app, blocks, now, current=current, lost=lost, op=op),
@@ -1489,8 +1516,7 @@ _FOREIGN_SESSION = ("That session_id is another agent's own session (ag-…): a 
 
 
 def _foreign_session_outcome(app: AppCtx, shape: str) -> ShellOutcome:
-    return ShellOutcome(phase="failed", block_state=_block_word(app, shape), session_spend=_total_session_spend(app),
-                        notice=_FOREIGN_SESSION)
+    return ShellOutcome(phase="failed", block_state=_block_word(app, shape), notice=_FOREIGN_SESSION)
 
 
 _ANOTHER_AGENTS_YES = ("This block's spend was confirmed by another agent's yes, which covers that agent's calls only. "
@@ -1504,13 +1530,12 @@ def _block_word(app: AppCtx, shape: str) -> Literal["warm", "cold"]:
 
 
 def _refused_shell(app: AppCtx, shape: str, why: str, reason: str = "swarm_worker") -> ShellOutcome:
-    return ShellOutcome(phase="refused", reason=reason, block_state=_block_word(app, shape),
-                        session_spend=_total_session_spend(app), notice=why)
+    return ShellOutcome(phase="refused", reason=reason, block_state=_block_word(app, shape), notice=why)
 
 
 def _refused_endpoint(app: AppCtx, why: str, reason: str = "swarm_worker") -> EndpointStatus:
     return EndpointStatus(status="refused", reason=reason, block_state=_block_word(app, DEFAULT_SHAPE),
-                          endpoint_id=app.state.endpoint_id, session_spend=_total_session_spend(app), notice=why)
+                          endpoint_id=app.state.endpoint_id, notice=why)
 
 
 async def _swarm_refusal(app: AppCtx, agent: Agent) -> tuple[str, str] | None:
@@ -1520,10 +1545,10 @@ async def _swarm_refusal(app: AppCtx, agent: Agent) -> tuple[str, str] | None:
 
 
 def _another_agents_yes_status(app: AppCtx, rt: ShapeRuntime) -> EndpointStatus:
-    terms = _block_terms(app, rt)
+    terms = block_terms(app, rt)
     uec = rt.user_endpoint_config
     return EndpointStatus(status="needs_confirmation", block_state=_block_word(app, DEFAULT_SHAPE),
-                          endpoint_id=app.state.endpoint_id, session_spend=_total_session_spend(app),
+                          endpoint_id=app.state.endpoint_id,
                           partition=uec.get("partition"), account=uec.get("account"), block=terms,
                           notice=_terms_line(app, terms) + _ANOTHER_AGENTS_YES)
 
@@ -1535,7 +1560,7 @@ def _another_agents_yes_outcome(app: AppCtx, shape: str, rt: ShapeRuntime, agent
         return _refused_shell(app, shape, why)
     out = _needs_confirmation_outcome(app, rt)
     out.notice = _ANOTHER_AGENTS_YES + (out.notice or "")
-    return _with_spend(app, out)
+    return out
 _INTERNAL_SESSION = f"{_RESERVED_SESSION_PREFIX}-internal"
 
 
@@ -1562,11 +1587,16 @@ def _swarm_question(app: AppCtx, rows: list[dict], op: str, agent: Agent) -> End
     keep = ("keeps it running to its deadline (draining, never down)" if op == "stop" else
             "tears the endpoint down and leaves the swarm's job running with no lifecycle channel from here: only its "
             "counterparts' end() and their dead-man switch end it, at the latest its walltime")
-    return EndpointStatus(status="needs_confirmation", block_state="cold", endpoint_id=app.state.endpoint_id,
-                          swarms=[swarm_sched.info_of(r) for r in rows], notice=(
+    mine = [r["id"] for r in rows if agent.id and swarm_sched._coordinator(r) == agent.id]   # cancel_swarm's own gate
+    st = EndpointStatus(status="needs_confirmation", block_state="cold", endpoint_id=app.state.endpoint_id,
+                        swarms=[swarm_sched.info_of(r) for r in rows], notice=(
         f"{op}_endpoint needs the user's choice first: a swarm's job can still bill — {named}. Ask the user, then call "
         f"{op}_endpoint(swarms=\"cancel\") to end it (qdel of its job; down only once the scheduler lists it no more) "
-        f"or {op}_endpoint(swarms=\"keep\"), which {keep}. Nothing was changed."))
+        f"or {op}_endpoint(swarms=\"keep\"), which {keep}. "
+        + "".join(f"As its coordinator you can also end {s} alone: cancel(\"{s}\"). " for s in mine)
+        + "Nothing was changed."))
+    st._asks = ("swarms",)
+    return st
 
 
 def _swarm_native(app: AppCtx, row: dict) -> str | None:
@@ -1575,11 +1605,12 @@ def _swarm_native(app: AppCtx, row: dict) -> str | None:
     return str(j["native_id"]) if j and j.get("native_id") else None
 
 
-async def _swarms_for_stop(app: AppCtx, swarms: str | None, op: str, agent: Agent
+async def _swarms_for_stop(app: AppCtx, swarms: str | None, op: str, agent: Agent, *, rows: list[dict] | None = None
                            ) -> tuple[EndpointStatus | None, list[dict], list[dict]]:
     """(the question to answer, or None; the swarms kept; the swarms cancelled) for a stop or teardown: the swarms on
-    the endpoint it stops and the caller's own (`swarm_sched.for_stop`), never another session's elsewhere."""
-    rows = swarm_sched.for_stop(app, agent)
+    the endpoint it stops and the caller's own (`swarm_sched.for_stop`), never another session's elsewhere — or `rows`,
+    the cold stop's (`_cold_swarms`)."""
+    rows = swarm_sched.for_stop(app, agent) if rows is None else rows
     if not rows:
         return None, [], []
     if swarms not in ("cancel", "keep"):
@@ -1614,17 +1645,86 @@ def _after_swarms(app: AppCtx, st: EndpointStatus, kept: list[dict], cancelled: 
     return st
 
 
+# What each answer of a stop and a teardown can be: a teardown ends a handoff's pool and a campaign's with the endpoint,
+# so it takes only "cancel" for those (it asks again on anything else; stop_endpoint is what keeps them)
+_TAKES: dict[str, dict[str, tuple[str, ...]]] = {
+    "stop": {"jobs": ("cancel", "keep"), "handoffs": ("cancel", "keep"), "campaigns": ("cancel", "keep"),
+             "swarms": ("cancel", "keep")},
+    "teardown": {"handoffs": ("cancel",), "campaigns": ("cancel",), "swarms": ("cancel", "keep")},
+}
+
+
+def _whole_call(st: EndpointStatus, op: str, given: dict[str, str | None]) -> EndpointStatus:
+    """A question that comes back once some answers were given, or that asks about more than one kind, ends naming the
+    whole call, in the tool's argument order: every answer given that this call takes, filled in, and each it asks for,
+    with the values this call can take (`_TAKES`). Answers are not kept between calls, and each kind's question names
+    only its own argument: an agent that sends just that one is asked the others again, round and round (the 2026-12
+    modelling review's verify, VP); one that sends an answer the call cannot take is asked it again (review round 1)."""
+    takes = _TAKES[op]
+    asks = [k for k in st._asks if given.get(k) not in takes.get(k, ())]
+    have = {k: v for k, v in given.items() if v in takes.get(k, ()) and k not in asks}
+    if st.status != "needs_confirmation" or not asks:
+        return st
+    if not (have or len(asks) > 1 or any(given.get(k) is not None for k in asks)):
+        return st   # the question as it is names the one answer it needs
+    args = [f'{k}="{have[k]}"' if k in have else f"{k}=…" if len(takes[k]) > 1 else f'{k}="{takes[k][0]}"'
+            for k in takes if k in have or k in asks]
+    each = ', each … "cancel" or "keep"' if any(len(takes[k]) > 1 for k in asks) else ""
+    only = [k for k in asks if len(takes[k]) == 1]
+    why = (f" A teardown takes only \"cancel\" for {' and '.join(only)}: it ends them with the endpoint (to keep them, "
+           "stop_endpoint instead)." if only else "")
+    st.notice = (f"{st.notice or ''} Answers are not kept between calls: once the user has chosen, send every answer "
+                 f"in one call — {op}_endpoint({', '.join(args)}){each}.{why}").strip()
+    return st
+
+
+@_fills_spend
 async def _stop_endpoint(app: AppCtx, jobs: str | None = None, handoffs: str | None = None,
                          campaigns: str | None = None, swarms: str | None = None,
                          agent: Agent = IMPLICIT) -> EndpointStatus:
-    if (app.state.endpoint_id is not None and swarms is None and swarm_sched.for_stop(app, agent)):
-        q, _k, _c = await _swarms_for_stop(app, None, "stop", agent)
-        if q is not None:
-            return q
-    kept: list[dict] = []
-    cancelled: list[dict] = []
-    if app.state.endpoint_id is not None and swarms in ("cancel", "keep"):
-        _q, kept, cancelled = await _swarms_for_stop(app, swarms, "stop", agent)
+    """stop_endpoint (`_stop_once`); a question it comes back with names the whole call (`_whole_call`)."""
+    st = await _stop_once(app, jobs, handoffs, campaigns, swarms, agent=agent)
+    return _whole_call(st, "stop", {"jobs": jobs, "handoffs": handoffs, "campaigns": campaigns, "swarms": swarms})
+
+
+async def _stop_once(app: AppCtx, jobs: str | None = None, handoffs: str | None = None,
+                     campaigns: str | None = None, swarms: str | None = None,
+                     agent: Agent = IMPLICIT) -> EndpointStatus:
+    """One stop: its answers checked; with nothing bound, the recorded endpoints' stop (hpc_bridge.earlier) and its own
+    swarms (`_cold_swarms`); then the swarms (`swarm_sched.for_stop`: the bound endpoint's and the caller's own,
+    wherever they run — with nothing bound and nothing on record, its own alone, so never `down` while one of them
+    bills); then the rest (`_stop_endpoint_rest`)."""
+    for kind, answer in (("campaigns", campaigns), ("handoffs", handoffs), ("jobs", jobs)):
+        if answer not in (None, "cancel", "keep"):
+            return EndpointStatus(status="needs_confirmation", block_state="cold", endpoint_id=app.state.endpoint_id,
+                                  notice=f"{kind} must be \"cancel\" or \"keep\", not {answer!r}. Nothing was done.")
+    if app.state.endpoint_id is None:
+        # Nothing bound (a fresh server's first call, a startup pin before its first block): the blocks the record names
+        # — an earlier server's, or this one's left by a re-bind — get THIS stop on a context bound to their endpoint
+        # for this call alone (hpc_bridge.earlier): its handoff question and scope, its campaigns, its Jobs-mode choice,
+        # its busy refusal; what any would ask is asked first, and nothing changes (review round 1: the block release
+        # alone had cancelled a handoff consumer's pool unasked). The swarms are this stop's own, settled once: asked
+        # with theirs (`also`) even when no endpoint can be reached, ended or kept after (the branch's review round 1:
+        # each endpoint's stop had ended the caller's swarm again, and one reached nowhere was never asked about)
+        rows = _cold_swarms(app, agent)
+        cold = await earlier.stop_cold(
+            app, lambda s: _stop_endpoint_rest(s, jobs, handoffs, campaigns),
+            ask=lambda s: _stop_question(s, jobs, handoffs, campaigns), login_of=_login_runner,
+            also=_swarm_question(app, rows, "stop", agent) if rows and swarms is None else None)
+        if cold is not None:
+            if cold.status != "needs_confirmation":
+                q, kept, cancelled = await _swarms_for_stop(app, swarms, "stop", agent, rows=rows)
+                if q is not None:   # the record could not be read, so nothing was reached: asked before anything else
+                    return q
+                cold = _after_swarms(app, cold, kept, cancelled) if (kept or cancelled) else cold
+            # the session's own detached blocks, too — but never while the answer only ASKS: that stop pauses batches
+            # (review round 2: a question had changed state)
+            if (cold.status != "needs_confirmation" and not _has_login_shape(app) and warmth._prune_left(app)):
+                cold = earlier.combined([cold, await _stop_mep(app, None)])
+            return cold   # its session_spend is the session's: the boundary fills it (`_fills_spend`), not a scratch's
+    q, kept, cancelled = await _swarms_for_stop(app, swarms, "stop", agent)
+    if q is not None:
+        return q
     st = await _stop_endpoint_rest(app, jobs, handoffs, campaigns)
     return _after_swarms(app, st, kept, cancelled) if (kept or cancelled) else st
 
@@ -1645,31 +1745,6 @@ async def _stop_endpoint_rest(app: AppCtx, jobs: str | None = None, handoffs: st
     after the handoff question: `campaigns="cancel"` aborts each (its pool's user endpoint and blocks, only its own)
     before the usual stop; `campaigns="keep"` pauses each (nothing more is admitted after a stop) and the release spares
     its pool's blocks, so what it has out runs on (`draining`, naming it)."""
-    if campaigns not in (None, "cancel", "keep"):
-        return EndpointStatus(status="needs_confirmation", block_state="cold", endpoint_id=app.state.endpoint_id,
-                              notice=f"campaigns must be \"cancel\" or \"keep\", not {campaigns!r}. Nothing was done.")
-    if handoffs not in (None, "cancel", "keep"):
-        return EndpointStatus(status="needs_confirmation", block_state="cold", endpoint_id=app.state.endpoint_id,
-                              notice=f"handoffs must be \"cancel\" or \"keep\", not {handoffs!r}. Nothing was done.")
-    if jobs not in (None, "cancel", "keep"):
-        return EndpointStatus(status="needs_confirmation", block_state="cold", endpoint_id=app.state.endpoint_id,
-                              notice=f"jobs must be \"cancel\" or \"keep\", not {jobs!r}. Nothing was done.")
-    if app.state.endpoint_id is None:
-        # Nothing bound (a fresh server's first call, a startup pin before its first block): the blocks the record names
-        # — an earlier server's, or this one's left by a re-bind — get THIS stop, whole, on a context bound to their
-        # endpoint for this call alone (hpc_bridge.earlier): its handoff question and scope, its Jobs-mode choice, its
-        # busy refusal; what any would ask is asked first, and nothing changes (review round 1: the block release alone
-        # had cancelled a handoff consumer's pool unasked)
-        cold = await earlier.stop_cold(app, lambda s: _stop_endpoint(s, jobs, handoffs, campaigns),
-                                       ask=lambda s: _stop_question(s, jobs, handoffs, campaigns),
-                                       login_of=_login_runner)
-        if cold is not None:
-            # the session's own detached blocks, too — but never while the answer only ASKS: that stop pauses batches
-            # (review round 2: a question had changed state)
-            if (cold.status != "needs_confirmation" and not _has_login_shape(app) and warmth._prune_left(app)):
-                cold = earlier.combined([cold, await _stop_mep(app, None)])
-            cold.session_spend = _total_session_spend(app)
-            return cold
     t0 = time.monotonic()   # ONE budget for the whole stop, the handoff's own read included (review round 1, item 7)
     items = handoff.live(app)
     ssh = _has_login_shape(app) and app.state.endpoint_id is not None
@@ -1709,11 +1784,21 @@ async def _stop_endpoint_rest(app: AppCtx, jobs: str | None = None, handoffs: st
     return await _handoff_after_stop(app, st, items, handoffs or "keep", deadline=t0 + STOP_BUDGET_S)
 
 
+def _cold_swarms(app: AppCtx, agent: Agent) -> list[dict]:
+    """The swarms a stop with nothing bound settles itself, once: the caller's own, wherever they run, and any
+    session's on an endpoint whose blocks it stops (`earlier.stop_endpoints`; the question says whose) — as a bound stop
+    settles its endpoint's and the caller's own, never per recorded endpoint (the branch's review round 1: two
+    endpoints' stops each ended the caller's swarm)."""
+    eids = earlier.stop_endpoints(app)
+    return [r for r in swarm_sched.live(app) if r.get("endpoint_id") in eids or swarm_sched.callers(agent, r)]
+
+
 async def _stop_question(app: AppCtx, jobs: str | None, handoffs: str | None,
                          campaigns: str | None = None) -> EndpointStatus | None:
-    """What a stop of `app` would ASK before it changes anything, read only — the handoff question of an endpoint
-    hpc-bridge stood up, then the Jobs-mode one — or None. A stop with nothing bound asks it of every recorded endpoint
-    first (hpc_bridge.earlier.stop_cold), so a question about one never follows a release of another."""
+    """What a stop of `app` would ASK before it changes anything, read only, in the bound stop's order — the handoff
+    question of an endpoint hpc-bridge stood up, a campaign's, then the Jobs-mode one — or None. A stop with nothing
+    bound asks it of every recorded endpoint first (hpc_bridge.earlier.stop_cold), so a question about one never follows
+    a release of another; its swarms it asks about itself, once (`_cold_swarms`)."""
     if (handoffs is None and _has_login_shape(app) and app.state.endpoint_id is not None
             and (items := handoff.live(app))):
         return handoff.question(app, items, op="stop")
@@ -1954,7 +2039,6 @@ async def _stop_endpoint_blocks(app: AppCtx) -> EndpointStatus:
             status="down",  # the cancel CONFIRMED, and no task of ours is left that could start a block
             block_state="cold",
             endpoint_id=eid,
-            session_spend=_total_session_spend(app),
             spend_stopped=True,  # the one result that may say so
             notice=_stop_down_notice(app, detail, rejected=rejected, gave_up=gave_up, ran=ran, lost=lost) + theirs,
         )
@@ -2039,8 +2123,7 @@ def _unconfirmed_notice(reason: str, **words: object) -> str:
 
 def _draining(app: AppCtx, eid: str, notice: str) -> EndpointStatus:
     """A stop's `draining` answer: spend is NOT confirmed stopped, and `notice` says why and what to do."""
-    return EndpointStatus(status="draining", block_state="cold", endpoint_id=eid,
-                          session_spend=_total_session_spend(app), notice=notice)
+    return EndpointStatus(status="draining", block_state="cold", endpoint_id=eid, notice=notice)
 
 
 def _backstop(app: AppCtx, pending: list[SentCheck], store_problem: str | None) -> str:
@@ -2049,13 +2132,13 @@ def _backstop(app: AppCtx, pending: list[SentCheck], store_problem: str | None) 
     latest its walltime — ONLY while no task of ours is outstanding there: never offered as the backstop while one may
     be queued (it is named instead), nor while the record of our tasks cannot be trusted."""
     if pending:
-        what, plural = _check_words(pending, _queue_word(app))
+        what, plural = _check_words(pending, queue_word(app))
         return (f" {what} {'are' if plural else 'is'} also not seen to finish, and the endpoint can start a block "
                 "to run " + ("them" if plural else "it") + ": idle-release does not end that.")
     if store_problem:
         return _store_problem_note(store_problem)
     return (" No task of hpc-bridge's is queued there, so idle-release (min_blocks=0) ends the block "
-            f"{notices._idle_window_text(app)} after its last task{notices._skipped_end(app)}.")
+            f"{_idle_window_text(app)} after its last task{_skipped_end(app)}.")
 
 
 def _answered_since(rt: ShapeRuntime | None, since: float | None) -> bool:
@@ -2141,8 +2224,7 @@ async def _lost_command_refusal(app: AppCtx, eid: str, checks: list[SentCheck], 
     rt = app.shapes.get(DEFAULT_SHAPE)
     return EndpointStatus(
         status="up", block_state="warm" if rt is not None else "cold", endpoint_id=eid,
-        session_spend=_total_session_spend(app), block_job_id=rt.block.job if rt is not None else None,
-        spend_stopped=False,
+        block_job_id=rt.block.job if rt is not None else None, spend_stopped=False,
         notice=(f"can't stop yet: hpc-bridge's command whose result the client lost (task {ids}) may still be "
                 f"running on the block{read}. Releasing the block now would not end it — the endpoint would start "
                 "another block to run it and spend would continue after a false 'down'. Its result cannot be fetched "
@@ -2292,7 +2374,6 @@ async def _orphaned_stop(app: AppCtx, eid: str, *, queued: bool = False) -> Endp
             if queued else "")
     return EndpointStatus(
         status="down", block_state="cold", endpoint_id=eid,
-        session_spend=_total_session_spend(app),
         notice=("the login endpoint is OFFLINE — the cancel cannot be dispatched through it (ORPHANED). "
                 "A block without its manager exits on its own; nothing is spending through hpc-bridge." + note
                 + " Do not call stop_endpoint again while it is offline; connect_facility stands the endpoint up "
@@ -2300,6 +2381,7 @@ async def _orphaned_stop(app: AppCtx, eid: str, *, queued: bool = False) -> Endp
     )
 
 
+@_fills_spend
 async def stop_endpoint(ctx: Context, jobs: Literal["cancel", "keep"] | None = None,
                         handoffs: Literal["cancel", "keep"] | None = None,
                         campaigns: Literal["cancel", "keep"] | None = None,
@@ -2342,9 +2424,20 @@ async def stop_endpoint(ctx: Context, jobs: Literal["cancel", "keep"] | None = N
                                                                     agent=resolve_agent(ctx)), "stop_endpoint"))
 
 
+@_fills_spend
 async def _teardown_endpoint(app: AppCtx, handoffs: str | None = None,
                              campaigns: str | None = None, swarms: str | None = None,
                              agent: Agent = IMPLICIT) -> EndpointStatus:
+    """teardown_endpoint (`_teardown_once`); a question it comes back with names the whole call (`_whole_call`)."""
+    st = await _teardown_once(app, handoffs, campaigns, swarms, agent=agent)
+    return _whole_call(st, "teardown", {"handoffs": handoffs, "campaigns": campaigns, "swarms": swarms})
+
+
+async def _teardown_once(app: AppCtx, handoffs: str | None = None,
+                         campaigns: str | None = None, swarms: str | None = None,
+                         agent: Agent = IMPLICIT) -> EndpointStatus:
+    if app.teardown_task is None and app.state.endpoint_id is None:   # nothing to tear down: what can still bill, named
+        return _teardown_unbound(app, await _teardown_endpoint_rest(app, handoffs, campaigns), agent)
     if app.teardown_task is None and app.state.endpoint_id is not None and swarm_sched.for_stop(app, agent):
         q, kept, cancelled = await _swarms_for_stop(app, swarms, "teardown", agent)
         if q is not None:
@@ -2354,12 +2447,46 @@ async def _teardown_endpoint(app: AppCtx, handoffs: str | None = None,
     return await _teardown_endpoint_rest(app, handoffs, campaigns)
 
 
+def _teardown_unbound(app: AppCtx, st: EndpointStatus, agent: Agent) -> EndpointStatus:
+    """A teardown with nothing bound tears nothing down ("no endpoint was up"), but is never `down` while work of ours
+    can still bill (the branch's review round 1): the caller's own swarms, wherever they run, and every block
+    hpc-bridge's record names (`earlier.on_record`: an earlier session's, unverified) are named with the call that ends
+    them — stop_endpoint, which reaches recorded endpoints with nothing bound, or the coordinator's cancel("swm-…"). It
+    ends none of them. (Its Jobs-mode jobs: `jobs.after_teardown`.)"""
+    if st.status != "down" and st.status != "draining":
+        return st
+    rows = swarm_sched.for_stop(app, agent)   # nothing bound: the caller's own
+    blocks, problem = earlier.on_record(app)
+    words: list[str] = []
+    if rows:
+        st.swarms = [swarm_sched.info_of(r) for r in rows]
+        named = ", ".join(f"{r['id']} (job {_swarm_native(app, r) or 'being submitted'} on {r.get('facility')})"
+                          for r in rows)
+        ends = [f'cancel("{r["id"]}")' for r in rows if agent.id and swarm_sched._coordinator(r) == agent.id]
+        words.append(f"A swarm of yours can still bill: {named}. A teardown with nothing bound ends none: "
+                     + (f"{' or '.join(ends)} ends it, or " if ends else "") + 'stop_endpoint(swarms="cancel").')
+    if blocks:
+        words.append(_earlier_teardown_unbound(blocks))
+        st.block_job_id = st.block_job_id or next((b.job for b in blocks if b.job), None)
+    if problem is not None:
+        words.append(_earlier_unread_stop(problem))
+    if not words:
+        return st
+    st.status = "draining"
+    st.spend_stopped = False if rows or st.spend_stopped is False else None   # a swarm's job bills; a record: unread
+    lead = (st.notice or "").strip()
+    st.notice = " ".join([lead + ("" if not lead or lead.endswith(".") else ".")] + words).strip()
+    return st
+
+
 async def _teardown_endpoint_rest(app: AppCtx, handoffs: str | None = None,
                                   campaigns: str | None = None) -> EndpointStatus:
     """A teardown, endpoint handoffs first (batch phase 2b): on an endpoint hpc-bridge stood up, an unexpired handoff of
     it makes the first call ASK (a teardown ends the consumer's user endpoint with the manager) and change nothing;
     handoffs="cancel" tears down and ends the handoff; "keep" cannot be honoured by a teardown, and is answered with
-    the stop that can (stop_endpoint(handoffs="keep")). A teardown already under way is never asked about again."""
+    the stop that can (stop_endpoint(handoffs="keep")). A teardown already under way is never asked about again.
+    Jobs-mode jobs are never asked about, and never ended: they outlive the endpoint, and the answer names each that
+    can still bill (`_teardown_jobs`, `jobs.after_teardown`; never `down` while one does)."""
     if handoffs not in (None, "cancel", "keep"):
         return EndpointStatus(status="needs_confirmation", block_state="cold", endpoint_id=app.state.endpoint_id,
                               notice=f"handoffs must be \"cancel\" or \"keep\", not {handoffs!r}. Nothing was done.")
@@ -2375,8 +2502,55 @@ async def _teardown_endpoint_rest(app: AppCtx, handoffs: str | None = None,
     # a facility endpoint's campaigns: drained before the detach, and named in its answer (phase 3b, fix round 1)
     fac_camps = poolmode.live(app) if app.teardown_task is None and not _has_login_shape(app) else []
     poolmode.stop_keep(app, fac_camps)
+    jobs_ledger = _teardown_admission(app)   # no await between here and the claim (`_teardown_endpoint_blocks`)
     st = await _teardown_endpoint_blocks(app)
-    return poolmode.after_stop_facility(app, st, fac_camps, campaigns) if fac_camps else st
+    billing, unread = await _teardown_jobs(app, jobs_ledger)
+    st = poolmode.after_stop_facility(app, st, fac_camps, campaigns) if fac_camps else st
+    return jobmode.after_teardown(app, st, billing, unread)
+
+
+def _teardown_admission(app: AppCtx) -> tuple[bool, str | None]:
+    """A teardown and our Jobs-mode jobs (submit_job's, adopted hand submits): it never ends one — they are the
+    scheduler's, under their envelope, and outlive the endpoint (stop_endpoint(jobs=…) asks about them) — but as after
+    a stop nothing more is admitted into this facility's envelopes (`close_admission`), with no await: nothing runs
+    before the teardown claims its endpoint. (is there a ledger to read them from; why it could not be opened). No
+    ledger means none — there is no ledger file, or none can be kept on this state dir (a network filesystem) — and a
+    single agent's teardown never makes one; a ledger that is there but will not open is never taken for none."""
+    from .ledger import NetworkFilesystemError
+    from .state import _state_dir
+
+    if app.ledger is None and not (_state_dir() / "ledger.sqlite3").exists():
+        return False, None
+    try:
+        batch.ledger_of(app)   # opened here: a ledger that will not open is a read that failed, never "none"
+        jobmode.close_admission(app)
+    except NetworkFilesystemError:
+        return False, None
+    except Exception as exc:  # noqa: BLE001 - said in the answer, which is then never `down`
+        print(f"hpc-bridge: the teardown could not open the Jobs-mode ledger ({type(exc).__name__}: {exc})",
+              file=sys.stderr)
+        return True, f"{type(exc).__name__}: {exc}"
+    return True, None
+
+
+async def _teardown_jobs(app: AppCtx, ledger_: tuple[bool, str | None]) -> tuple[list[dict], str | None]:
+    """What of our Jobs-mode jobs can still bill, read once the teardown has claimed its endpoint (review round 1: a
+    read before the claim was a window a parallel connect_facility could retarget it in): the ledger's view, never the
+    meter — the teardown's login-node ops own the login channel, and once they ran there is none. It can name a job
+    that ended since the last tick, never leave out one that bills. (the jobs, or why they were not read: None when
+    they were.)"""
+    there, why = ledger_
+    if not there or why is not None:
+        return [], why
+    try:
+        live = await asyncio.wait_for(jobmode.billing_jobs(app, reconcile=False, fresh=False), 40.0)
+    except TimeoutError:
+        return [], "the read did not finish in time"
+    except Exception as exc:  # noqa: BLE001 - said in the answer, which is then never `down`
+        print(f"hpc-bridge: the teardown could not read the Jobs-mode ledger ({type(exc).__name__}: {exc})",
+              file=sys.stderr)
+        return [], f"{type(exc).__name__}: {exc}"
+    return live, None
 
 
 async def _teardown_endpoint_blocks(app: AppCtx) -> EndpointStatus:
@@ -2399,7 +2573,7 @@ async def _teardown_endpoint_blocks(app: AppCtx) -> EndpointStatus:
             task = app.teardown_task = None  # a stale result (another endpoint, or a code gate since answered)
         if task is None and eid is None and not _has_login_shape(app) and warmth._prune_left(app):
             # already detached, but a block it left may still bill: say so again, never a bare 'down' (#178)
-            return _left_blocks_status(app, None, None, "", op="detach", spent=_total_session_spend(app))
+            return _left_blocks_status(app, None, None, "", op="detach")
         if task is None and eid is None:
             return EndpointStatus(status="down", block_state="cold", notice="no endpoint was up")
         if task is None and not _has_login_shape(app):
@@ -2415,7 +2589,9 @@ async def _teardown_endpoint_blocks(app: AppCtx) -> EndpointStatus:
             current = warmth._leave_block(app, DEFAULT_SHAPE, rt, how="detach") if rt is not None else None
             spent = _drop_all_shapes(app, bank=True)  # banks the compute shape too; app.tasks cleared
             # `down`: OUR state is fully cleared; the facility's endpoint is untouched — and so is its block
-            return _left_blocks_status(app, eid, current, lost, op="detach", spent=spent)
+            out = _left_blocks_status(app, eid, current, lost, op="detach")
+            out.session_spend = spent   # what the binding billed, read before the drop reset it (the boundary keeps it)
+            return out
         if task is None:
             assert eid is not None  # the no-endpoint case returned above
             app.teardown_eid, app.teardown_release, app.teardown_asked_code = eid, None, False
@@ -2498,7 +2674,6 @@ async def _await_teardown(app: AppCtx, task: asyncio.Task) -> EndpointStatus:
         status="tearing_down",
         block_state="cold",
         endpoint_id=app.state.endpoint_id,
-        session_spend=_total_session_spend(app),
         notice=(f"teardown is still running — {_release_words(app)}; the login-node manager's stop + delete take a "
                 "few minutes on a slow filesystem. Call teardown_endpoint again in about a minute to confirm 'down'. "
                 "Do NOT call run_shell or connect_facility meanwhile."),
@@ -2603,7 +2778,7 @@ def _teardown_failed(app: AppCtx, eid: str, why: str, *, ssh_denial: bool = Fals
     else:
         detail = why + ". "
     return EndpointStatus(
-        status="up", block_state="cold", endpoint_id=eid, session_spend=_total_session_spend(app),
+        status="up", block_state="cold", endpoint_id=eid,
         notice=head + detail + "Then call teardown_endpoint again to finish.",
     )
 
@@ -2661,7 +2836,6 @@ async def _teardown_preauth_gate(app: AppCtx, eid: str, *, fac=None, machine: st
         status="up",  # the login-node manager is still running — nothing has been torn down yet
         block_state="cold",
         endpoint_id=eid,
-        session_spend=_total_session_spend(app),
         notice=(f"{_release_words(app, sentence=True)}; the login-node manager is STILL RUNNING — tearing it down "
                 "needs an SSH "
                 f"connection to the login node, which is not open. {handoff.notice} Then call teardown_endpoint "
@@ -2669,6 +2843,7 @@ async def _teardown_preauth_gate(app: AppCtx, eid: str, *, fac=None, machine: st
     )
 
 
+@_fills_spend
 async def teardown_endpoint(ctx: Context, handoffs: Literal["cancel", "keep"] | None = None,
                             campaigns: Literal["cancel", "keep"] | None = None,
                             swarms: Literal["cancel", "keep"] | None = None) -> EndpointStatus:
@@ -2684,7 +2859,10 @@ async def teardown_endpoint(ctx: Context, handoffs: Literal["cancel", "keep"] | 
     the consumer's user endpoint too: teardown_endpoint(handoffs="cancel") once the user agrees (to keep that pool,
     stop_endpoint(handoffs="keep") instead). A campaign of this endpoint (open_campaign) that can still bill makes it
     ask the same way: teardown_endpoint(campaigns="cancel") aborts each first (to keep one,
-    stop_endpoint(campaigns="keep") instead). A swarm whose job can still bill makes it ask the same way (swarms=)."""
+    stop_endpoint(campaigns="keep") instead). A swarm whose job can still bill makes it ask the same way (swarms=).
+    A Jobs-mode job (submit_job's) is never ended by a teardown: it runs on, and the answer names each that can still
+    bill (`jobs`, `spend_stopped` false, never `down` while one bills) and admits nothing more into its envelope. To
+    end them first, stop_endpoint(jobs="cancel")."""
     app = ctx.request_context.lifespan_context
     # with the reach tools off, reach work another session left open is named after the answer (hpc_bridge.reach)
     return with_open_work(app, await _heartbeat(ctx, _teardown_endpoint(app, handoffs, campaigns, swarms,
@@ -2784,14 +2962,12 @@ async def _ready_session(
                 guard = warmth._new_guard(rt)
             else:
                 busy_cancelled = app.tasks[busy].client_cancelled
-    # The spend floors report the session spend, as ensure_endpoint_up's do: a reap this call found has just banked the
-    # old block.
     if not_warm == "needs_confirmation":  # billed shape, spend not acknowledged (or its block reaped) -> don't dispatch
         out = _needs_confirmation_outcome(app, rt)
         out.notice = earlier.spend_lead(app, rt) + (out.notice or "")   # an earlier server's block still billing here
-        return _with_spend(app, out)
+        return out
     if not_warm == "needs_account":  # account-required facility, no account -> don't dispatch, nothing started
-        return _with_spend(app, _needs_account_outcome(app, rt))
+        return _needs_account_outcome(app, rt)
     if not_warm is not None:
         return await _cold_answer(app, shape, rt, not_warm)
     if busy is not None:  # a live task owns this session's cwd/env -> don't dispatch a second command
@@ -2812,7 +2988,7 @@ _COLD_PROBE_WAIT_S = 15.0
 
 
 async def _cold_answer(app: AppCtx, shape: str, rt: ShapeRuntime, block: BlockState) -> ShellOutcome:
-    """run_shell's and reset_session's answer on a shape that is not warm (notices._cold_outcome). A billed block still
+    """run_shell's and reset_session's answer on a shape that is not warm (`_cold_outcome`). A billed block still
     cold past the cold-start grace says what ensure_endpoint_up's answer says of its pilot (#32, #213) — queued, HELD,
     already FINISHED, or none in the scheduler and likely REJECTED, with the reply its user endpoint logged — so an
     agent polling run_shell learns it too, not "allocating nodes…" forever (Perlmutter report, 2026-10-29): the last
@@ -2954,9 +3130,9 @@ async def _dispatch_counted(
             out = _with_submission_notice(out, sub, shape)  # the command ran (or may have): its job is spend
             if app.shapes.get(shape) is not rt:  # released under the call: say so, and don't revive the shape
                 sent = fut is not None and not fut.cancelled()
-                return _released_under_outcome(app, out, runner.walltime) if sent else _with_spend(app, out)
+                return _released_under_outcome(app, out, runner.walltime) if sent else out
             _note_dispatch(rt, out)
-            return _with_spend(app, out)
+            return out
     except asyncio.CancelledError:
         if counted is not None:  # cancelled before the count was handed back
             rt.inflight -= 1
@@ -2982,6 +3158,7 @@ def _uncount(app: AppCtx, rt: ShapeRuntime, session_id: str, *, agent_call: bool
         app.sessions_waiting.discard(session_id)
 
 
+@_fills_spend
 async def _run_shell(
     app: AppCtx, command: str, session_id: str = "default", shape: str = DEFAULT_SHAPE, *, agent_call: bool = False,
     confirm_spend: bool = False, agent: Agent = IMPLICIT,
@@ -3047,9 +3224,9 @@ def _env_outcome(app: AppCtx, shape: str, use: envs.ForCommand) -> ShellOutcome:
     warm = rt is not None and rt.block.warm_confirmed_at is not None
     if use.building:
         return ShellOutcome(phase="env_building", block_state="warm" if warm else "cold",
-                            session_spend=_total_session_spend(app), notice=envs.building_words(use.info))
+                            notice=envs.building_words(use.info))
     key = use.info.key if use.info is not None else "?"
-    return ShellOutcome(phase="failed", block_state="warm" if warm else "cold", session_spend=_total_session_spend(app),
+    return ShellOutcome(phase="failed", block_state="warm" if warm else "cold",
                         notice=(f"Nothing ran: the session's env {key} is not there — {use.failed} Ask for it again "
                                 "with ensure_endpoint_up(env=…), choose another, or none with env={}."))
 
@@ -3085,6 +3262,7 @@ async def _run_held(app: AppCtx, command: str, session_id: str, shape: str, enve
     return out
 
 
+@_fills_spend
 async def _reset_session(
     app: AppCtx, session_id: str = "default", shape: str = DEFAULT_SHAPE, *, agent_call: bool = False,
     agent: Agent = IMPLICIT,
@@ -3104,6 +3282,7 @@ async def _reset_session(
                                    agent_call=agent_call, reset=True, guard=guard)
 
 
+@_fills_spend
 async def _poll_task(app: AppCtx, task_id: str, wait: float = 0.0) -> ShellOutcome:
     """Retrieve a running task's result (or report it still running). Optionally block up to `wait`
     seconds for it OFF the lock, then re-check under the lock.
@@ -3172,6 +3351,7 @@ async def _poll_task(app: AppCtx, task_id: str, wait: float = 0.0) -> ShellOutco
                             kills=handle.shape != "login")
 
 
+@_fills_spend
 async def run_shell(command: str, ctx: Context, session_id: str = "default", shape: str = DEFAULT_SHAPE
                     ) -> ShellOutcome:
     """Run a shell command on the warm HPC compute block.
@@ -3205,6 +3385,7 @@ _RUN_SHELL_REACH_DOC = """
     poll_task("hnd-….n"). The node is your own: give it back with cancel("hnd-…")."""
 
 
+@_fills_spend
 async def run_shell_reach(
     command: str, ctx: Context, session_id: str = "default", shape: str = DEFAULT_SHAPE, confirm_spend: bool = False,
     node: str | None = None,
@@ -3224,6 +3405,7 @@ async def run_shell_reach(
         return _error_outcome(exc)
 
 
+@_fills_spend
 async def poll_task(task_id: str, ctx: Context, wait: float = 0.0) -> ShellOutcome:
     """Retrieve the result of a long task that run_shell returned as phase="running" (with a task_id).
 
@@ -3244,6 +3426,7 @@ async def poll_task(task_id: str, ctx: Context, wait: float = 0.0) -> ShellOutco
         return _error_outcome(exc)
 
 
+@_fills_spend
 async def reset_session(
     ctx: Context, session_id: str = "default", shape: str = DEFAULT_SHAPE
 ) -> ShellOutcome:
@@ -3306,6 +3489,7 @@ def _say_env(app: AppCtx, out: Any) -> Any:
     return out
 
 
+@_fills_spend
 async def _run_batch(
     app: AppCtx, command: str | None = None, rows: list[Any] | None = None, task_walltime_s: float | None = None,
     results_dir: str | None = None, session_id: str = "default", shape: str = DEFAULT_SHAPE, idempotent: bool = False,
@@ -3338,6 +3522,7 @@ async def _run_batch(
     return out
 
 
+@_fills_spend
 async def _status(app: AppCtx, id: str | None = None, detail: str = "summary", offset: int = 0,  # noqa: A002
                   limit: int = 50, wait_s: float = 0.0, facility: str | None = None,
                   active_only: bool = False, *, agent: Agent = IMPLICIT) -> BatchStatus:
@@ -3380,6 +3565,10 @@ async def _submit_job(
         if st.status not in ("up", "provisioning") or app.state.endpoint_id is None:
             down = f"The login shape is not up ({st.status}): {st.notice or ''}".strip()
             return _say_env(app, JobStatus(phase="refused", reason="login shape", notice=down))
+    if app.state.endpoint_id is not None and _has_login_shape(app):
+        # an earlier server's blocks, read before the meter names what it counts (as open_campaign does): each is
+        # hpc-bridge's own, never "not started by hpc-bridge" (review round 1, S2); a ledger read when none is open
+        await earlier.refresh(app, app.state.endpoint_id, _login_runner(app))
     out = await jobmode.submit_job(
         app, command=command, session_id=session_id, account=account, partition=partition, nodes=nodes, cores=cores,
         memory_gb=memory_gb, gpus=gpus, whole_node=whole_node, walltime=walltime, array=array,
@@ -3390,6 +3579,7 @@ async def _submit_job(
     return out
 
 
+@_fills_spend
 async def run_batch(
     ctx: Context, command: str | None = None, rows: list[Any] | None = None, task_walltime_s: float | None = None,
     results_dir: str | None = None, session_id: str = "default", shape: str = DEFAULT_SHAPE, idempotent: bool = False,
@@ -3489,7 +3679,12 @@ async def submit_job(
     submitted or refused — make the same call again shortly, no new yes. refused, reason "envelope_unit": a job the
     meter counts bills in another unit than the envelope (node-hours vs billing units, never added nor converted) —
     wait for it, or the user cancels it, or exclude_jobs. `exclude_jobs`: scheduler ids of jobs the meter counts that
-    the user says are not theirs to count (with confirm_spend=True). Follow a job with status("job-…"), the envelope
+    the user says are not theirs to count (with confirm_spend=True) — never one of hpc-bridge's own blocks (this
+    session's, a pilot taken for it while its job is not known, another session's), which is always counted
+    (refused); inside an open envelope while the session's block's job is not known, never a job the envelope's last
+    reading did not list (refused: read it with status first; one the reading does not list is not counted — call
+    again without it). Follow a job with
+    status("job-…"), the envelope
     with status("env-…"); end them with cancel(id, "abort"). `env` (as ensure_endpoint_up's; omitted: the session's
     env): the env the job's script activates before its command (frozen in it)."""
     try:
@@ -3508,6 +3703,7 @@ async def submit_job(
                          notice=f"submit_job failed: {type(exc).__name__}: {exc}"[:400])
 
 
+@_fills_spend
 async def status_tool(ctx: Context, id: str | None = None, detail: str = "summary",  # noqa: A002
                       offset: int = 0, limit: int = 50, wait_s: float = 0.0, facility: str | None = None,
                       active_only: bool = False) -> BatchStatus:
@@ -3663,7 +3859,7 @@ async def open_campaign(ctx: Context, pool: CampaignPool | None = None, envelope
     refused, reason "envelope_unit": a job the meter counts bills in another unit than the envelope (node-hours vs
     billing units, never added nor converted) — wait for it to end, or the user cancels it, or `exclude_jobs`:
     as submit_job's, scheduler ids of jobs the meter counts that the user says are not theirs to count, sent with
-    their yes (confirm_spend=True) and never counted in the envelope again.
+    their yes (confirm_spend=True) and never counted in the envelope again — never one of hpc-bridge's own blocks.
 
     phase="open": `campaign` (campaign_id camp-…, its config as sent, window, chunk). Follow it with
     status(campaign_id), end it with cancel(campaign_id, "drain") (admit nothing more, let rows out finish) or

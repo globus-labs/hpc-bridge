@@ -22,7 +22,7 @@ from hpc_bridge.facility.local import LocalFacility
 from hpc_bridge.facility.remote import NeedsPreauth
 from hpc_bridge.lifecycle import EndpointState
 from hpc_bridge.models import FacilityDetails
-from hpc_bridge.notices import _no_facility_notice
+from hpc_bridge.notices.connect import _no_facility_notice
 from hpc_bridge.profile import Profile
 from hpc_bridge.server import (
     AppCtx,

@@ -98,7 +98,7 @@ _NOT_KEPT = "This configuration (details=) is not kept"
 # Builds without that claim (7012984 and before), which typed no step failure: the live bug's class — the remote
 # configure that ran env_setup and failed — by its words.
 _OLD_CONFIGURE_FAILED = "RuntimeError: remote configure failed:"
-# hpc-bridge's notices._NOT_THE_CONFIG_WORDS, copied (a scenario does not import the product; test_lmod.py holds the two
+# hpc-bridge's facility/base.py _NOT_THE_CONFIG_WORDS, copied (a scenario does not import the product; test_lmod.py holds the two
 # equal): a failure in these words was the network's, a timeout's, Globus's, a lost connection's, a full disk's — the
 # product keeps that config for a retry, rightly.
 NOT_THE_CONFIG_WORDS = re.compile(

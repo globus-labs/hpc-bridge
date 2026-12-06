@@ -63,7 +63,7 @@ MIDRUN_HOOKS = [
 # doesn't want to proceed with this tool use…") — or none at all (the turn's "[Request interrupted by user…]" marker).
 # Matched loosely; `call_interrupted` also requires the user's interjection right after.
 _INTERRUPTED = (_USER_REJECTED, "interrupted by user", "Request interrupted")
-_CANCELLED = "client cancelled"   # notices._CLIENT_CANCELLED: "the command of a call the client cancelled — …"
+_CANCELLED = "client cancelled"   # notices.outcomes._CLIENT_CANCELLED: "the command of a call the client cancelled — …"
 _INFLIGHT = "still inside its sync-wait"   # server._block_work: a call whose cancel never reached the server
 
 

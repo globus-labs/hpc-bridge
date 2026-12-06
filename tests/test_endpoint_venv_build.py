@@ -701,7 +701,7 @@ async def test_provision_on_its_own_checks_the_venv_before_any_gce_call():
 
 
 def test_a_build_error_is_shown_as_it_is():
-    from hpc_bridge.notices import _explain_provision_error
+    from hpc_bridge.notices.connect import _explain_provision_error
 
     e = EndpointVenvError("could not build hpc-bridge's endpoint venv /v on h (…): error: Failed to fetch: "
                           "connection timed out. Nothing was started or billed.")
@@ -1588,7 +1588,7 @@ def _gce_answers(monkeypatch, answers: dict[str, tuple[int, str, str]]) -> None:
 
 
 async def test_a_list_that_raises_says_its_exception_and_the_texttable_fix(monkeypatch):
-    from hpc_bridge.notices import _explain_provision_error
+    from hpc_bridge.notices.connect import _explain_provision_error
 
     _gce_answers(monkeypatch, {"list": (1, "", _LIST_TRACEBACK)})
     with pytest.raises(RuntimeError) as e:
@@ -1602,7 +1602,7 @@ async def test_a_list_that_raises_says_its_exception_and_the_texttable_fix(monke
 
 
 async def test_a_list_failure_that_is_not_this_one_is_quoted_as_before(monkeypatch):
-    from hpc_bridge.notices import _explain_provision_error
+    from hpc_bridge.notices.connect import _explain_provision_error
 
     _gce_answers(monkeypatch, {"list": (255, "", "Host key verification failed.")})
     with pytest.raises(RuntimeError) as e:
@@ -1625,7 +1625,7 @@ async def test_a_refused_start_whose_list_fails_too_says_both(monkeypatch):
     msg = str(e.value)
     assert msg.startswith(f"remote start failed (rc=73): no output; `list` failed too: {_ATTR} (at "), msg
     assert msg.endswith("run `pip install 'texttable<1.7.2'` there.")
-    from hpc_bridge.notices import _explain_provision_error
+    from hpc_bridge.notices.connect import _explain_provision_error
 
     assert _explain_provision_error(e.value).endswith("there."), "the notice's 500-character cut took the fix"
     _gce_answers(monkeypatch, {"list": (0, "No endpoints configured!", "")})
