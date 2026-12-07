@@ -901,7 +901,7 @@ wheels = [
 
 [[package]]
 name = "hpc-bridge"
-version = "0.1.29"
+version = "0.1.30"
 source = { editable = "." }
 dependencies = [
     { name = "academy-py" },

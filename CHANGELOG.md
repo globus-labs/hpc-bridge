@@ -5,6 +5,8 @@ installed plugin only when that version changes); git tags mark releases.
 
 ## Unreleased
 
+## 0.1.30 — 2026-12-07 — `session_spend` in node-hours with its unit, evidence kept per block, a command that may still run counted alike everywhere; a stop asks one question before it acts, and `teardown_endpoint(jobs=)`; one envelope for jobs and campaigns
+
 ### Fixed
 - **Evidence keeps its block: a task of one block never vouches for another** (the user's decision #6 of 2026-12-06:
   the modelling review's M1 C2 + C3, extended to M5 P4 — its D8 and D9; vault `Modules/warmth.md` "Evidence keeps its
