@@ -966,9 +966,8 @@ async def test_where_a_stop_would_end_the_clock_the_note_names_the_stop():
 async def test_a_task_whose_result_the_client_lost_is_never_named_for_a_poll():
     # F1 (R5B): its future failed on the client's side alone (the SDK's result watcher quit), so the task runs on and
     # stays earlier work — and the note said poll_task says when it ends, while a poll answers `failed` at once. It is
-    # named for what it is, with a way that ends it: a stop while it holds none; once a poll has kept it as a command
-    # whose result was lost, a stop asks the service first and refuses while it runs, so a teardown (review round 6,
-    # N1: the next test).
+    # named for what it is, with a way that ends it: as a command whose result was lost, polled or not, a stop asks the
+    # service first and refuses while it runs, so a teardown (review round 6, N1, and its follow-up: the tests below).
     app, _rt, runner, out = await _left_task_world("reap")
     ctx = _ToolCtx(app)
     try:
@@ -977,9 +976,9 @@ async def test_a_task_whose_result_the_client_lost_is_never_named_for_a_poll():
         h.future.set_exception(RuntimeError("SDK thread quit unexpectedly."))
         runner._canary = _TIMEOUT
         assert (await _ensure_endpoint_up(app, shape="compute", confirm_spend=True)).status == "provisioning"
-        for way in ("stop_endpoint ends it", "stop_endpoint refuses"):   # before a poll, and after one
+        for _ in range(2):   # before a poll, and after one: a stop asks the service first, and refuses while it runs
             said = (await server.ensure_endpoint_up(ctx, shape="compute")).notice or ""
-            assert "counted from its confirmation" in said and way in said, said
+            assert "counted from its confirmation" in said and "stop_endpoint refuses" in said, said
             assert "poll_task(" not in said, said
             await server.poll_task(out.task_id, ctx)
     finally:
@@ -1010,6 +1009,99 @@ async def test_where_a_stop_refuses_on_a_lost_command_the_note_never_says_the_st
         assert "stop_endpoint ends it" not in said, said
         st = await server.stop_endpoint(ctx)
         assert st.status == "up" and "can't stop yet" in (st.notice or "") and "uuid-1" in (st.notice or ""), st
+    finally:
+        runner.settle()
+
+
+# ---- review round 6's follow-up (written failing first on 5e165d5) ---------------------------------------------------
+
+async def _lost_unpolled(monkeypatch):
+    """The D9 world, its earlier task's future failed on the client's side alone and never polled: its handle is as the
+    failure left it, and the command is on the record of commands sent (`AppCtx.commands_sent`) alone."""
+    monkeypatch.setenv("HPC_BRIDGE_RELEASE_BACKOFF_S", "0")
+    app, _rt, runner, out = await _left_task_world("reap")
+    h = app.tasks[out.task_id]
+    h.future.task_id = "uuid-1"
+    h.future.set_exception(RuntimeError("SDK thread quit unexpectedly."))
+    runner._canary = _TIMEOUT
+    assert (await _ensure_endpoint_up(app, shape="compute", confirm_spend=True)).status == "provisioning"
+    assert not app.sent_checks.get(app.state.endpoint_id)         # never polled: nothing kept it
+    return app, runner, out, h
+
+
+async def test_a_lost_command_never_polled_holds_the_stop_and_its_poll_is_unchanged(monkeypatch):
+    # A command whose result the client lost and that nobody polled was invisible to the stop: it released the block
+    # while the command may still run, and the endpoint can start a block for it — billing on after the stop. The stop
+    # refuses on it as on a polled one, the note says so, and the poll after says what it says today.
+    from tests.test_server import _sdk_get_task
+
+    app, runner, out, h = await _lost_unpolled(monkeypatch)
+    ctx = _ToolCtx(app)
+    try:
+        runner.lookup = _sdk_get_task()                               # the service: it still runs
+        said = (await server.ensure_endpoint_up(ctx, shape="compute")).notice or ""
+        assert "stop_endpoint refuses" in said and "stop_endpoint ends it" not in said, said
+        st = await server.stop_endpoint(ctx)
+        assert st.status == "up" and "can't stop yet" in (st.notice or "") and "uuid-1" in (st.notice or ""), st
+        assert "whose result the client lost" in (st.notice or ""), st.notice   # named as a polled one is
+        assert app.tasks.get(out.task_id) is h and not app.sent_checks.get(app.state.endpoint_id)   # nothing taken
+        polled = await server.poll_task(out.task_id, ctx)
+        assert polled.phase == "failed" and "SDK thread quit unexpectedly" in (polled.stderr_snippet or ""), polled
+        assert "Dispatch error: RuntimeError" in (polled.notice or ""), polled.notice
+    finally:
+        runner.settle()
+
+
+@pytest.mark.usefixtures("released")
+async def test_a_lost_command_never_polled_keeps_a_stop_from_down_while_it_cannot_be_read(monkeypatch):
+    # The evidence a `down` needs (`warmth._our_checks`): a lost command the service cannot be asked about never holds
+    # the stop, which releases, but the endpoint may still start a block for it — it was not in that evidence, so the
+    # stop said `down`, spend stopped.
+    app, runner, _out, _h = await _lost_unpolled(monkeypatch)
+    ctx = _ToolCtx(app)
+    try:
+        def unreadable(_tid):
+            raise RuntimeError("the service could not be reached")
+
+        runner.lookup = unreadable
+        st = await server.stop_endpoint(ctx)
+        assert st.status == "draining" and st.spend_stopped is not True, st
+    finally:
+        runner.settle()
+
+
+async def test_a_lost_command_that_appears_while_a_stop_releases_keeps_it_from_down(monkeypatch):
+    # The stop's last look under its lock (`late`: what appeared while the release ran) read the kept checks alone, so a
+    # command on the record of commands sent whose result the client lost meanwhile, never polled, was in no list.
+    from concurrent.futures import Future
+
+    from tests.test_cancel_stop_honesty import _app as _plain_app
+
+    app, rt, runner = _plain_app(timeout=0.3)
+    try:
+        assert (await _ensure_endpoint_up(app, shape="compute", confirm_spend=True)).status == "up"
+
+        async def release(_app, _eid, *_rest, **_kw):
+            fut: Future = Future()
+            fut.task_id = "uuid-2"                                    # type: ignore[attr-defined]
+            fut.set_exception(RuntimeError("SDK thread quit unexpectedly."))
+            async with app.lock:                                      # (as a dispatch notes its command)
+                warmth._note_command_sent(app, "compute", rt, fut, None, 60.0)
+            return True, "released 1 block"
+
+        monkeypatch.setattr(scheduler_ops, "_release_blocks_over_login", release)
+        st = await server._stop_endpoint(app)
+        assert st.status == "draining" and st.spend_stopped is not True, st
+    finally:
+        runner.settle()
+
+
+async def test_a_lost_command_never_polled_is_counted_as_left_on_its_endpoint(monkeypatch):
+    # A bind elsewhere names the tasks of ours the old endpoint may still hold (`warmth._unresolved_count`): read from
+    # what this process holds as well as the record on disk, a lost command nobody polled was in neither in memory.
+    app, runner, _out, _h = await _lost_unpolled(monkeypatch)
+    try:
+        assert warmth._unresolved_count(app, app.state.endpoint_id, ([], None)) == 1
     finally:
         runner.settle()
 

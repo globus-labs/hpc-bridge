@@ -1748,6 +1748,14 @@ def _note_command_sent(app: AppCtx, shape: str, rt: ShapeRuntime, fut: Any, clie
     _persist_checks(app, eid)
     _watch_ids(app, eid)
 
+def _lost_unpolled(app: AppCtx, eid: str | None) -> list[SentCheck]:
+    """The commands of ours on endpoint `eid` whose result the client lost and that no poll has taken in yet
+    (`_keep_lost_command` does, at the poll): still on the record of commands sent (`AppCtx.commands_sent`), their
+    handle untouched, so a poll answers as it would. Evidence like a polled one — the task may run on, and the endpoint
+    start a block for it — for the stop, its note and a bind elsewhere (`_our_checks`, server._stop_would_refuse,
+    `_unresolved_count`)."""
+    return [c for c in app.commands_sent.get(eid or "", []) if c.future is not None and _lives_on(c.future)]
+
 def _note_command_done(app: AppCtx, fut: Any) -> None:
     """A command's result arrived (or was given up): off the record."""
     eid = app.state.endpoint_id
@@ -1781,11 +1789,13 @@ async def _watch_ids_loop(app: AppCtx, eid: str) -> None:
 def _our_checks(app: AppCtx, eid: str, rt: ShapeRuntime | None,
                 disk: tuple[list[dict], str | None]) -> tuple[list[SentCheck], str | None]:
     """Every task of ours a stop must see resolve before `down`: the ones the endpoint kept (from retired runners, lost
-    commands, and — after a restart or from another process — read back from disk by task id), and the ones the current
-    compute runner sent; and why the record on disk cannot be trusted to list them all, if it cannot (it could not be
-    read: fail closed). `disk`: the record as `_read_checks` read it (off the loop). Callers hold app.lock."""
+    commands, and — after a restart or from another process — read back from disk by task id), the ones the current
+    compute runner sent, and the lost commands no poll has taken in yet (`_lost_unpolled`: a row this process wrote is
+    skipped below, so it was in none of them); and why the record on disk cannot be trusted to list them all, if it
+    cannot (it could not be read: fail closed). `disk`: the record as `_read_checks` read it (off the loop). Callers
+    hold app.lock."""
     kept = app.sent_checks.setdefault(eid, [])
-    current = _current_checks(app, rt)
+    current = [*_current_checks(app, rt), *_lost_unpolled(app, eid)]
     known = {_check_key(c) for c in [*kept, *current]}
     rows, problem = disk
     wrote = app.persisted_checks.get(eid, (frozenset(), frozenset()))[0]
@@ -1816,7 +1826,7 @@ def _unresolved_count(app: AppCtx, eid: str | None, disk: tuple[list[dict], str 
     cannot be trusted. Callers hold app.lock."""
     if eid is None:
         return 0
-    kept = app.sent_checks.get(eid, [])
+    kept = [*app.sent_checks.get(eid, []), *_lost_unpolled(app, eid)]   # (a lost command no poll took in, too)
     known = {_check_key(c) for c in kept}
     rows, problem = disk
     return (sum(1 for c in kept if not _locally_resolved(c)) + (1 if problem else 0)

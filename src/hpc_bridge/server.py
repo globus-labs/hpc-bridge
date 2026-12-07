@@ -448,12 +448,13 @@ def _fills_spend(tool: Callable[_P, Awaitable[_R]]) -> Callable[_P, Awaitable[_R
 def _stop_would_refuse(app: AppCtx) -> bool:
     """Could stop_endpoint refuse now: for work of ours on the compute block (`_busy_block_refusal`), or for a command
     of ours whose result the client lost (`_lost_commands`, the stop's own list: it refuses while the service says one
-    still runs, which only the stop asks — review round 6, N1)? Read from what this process holds. A ledger that cannot
-    be read here says it may: the note then names no stop it cannot promise."""
+    still runs, which only the stop asks — review round 6, N1): those kept, and those no poll has taken in yet
+    (`warmth._lost_unpolled`)? Read from what this process holds. A ledger that cannot be read here says it may: the
+    note then names no stop it cannot promise."""
     eid = app.state.endpoint_id or ""
     try:
-        return (_busy_block_refusal(app, eid, op="stop") is not None
-                or bool(_lost_commands(app, app.sent_checks.get(eid, []))))
+        lost = [*app.sent_checks.get(eid, []), *warmth._lost_unpolled(app, eid)]
+        return _busy_block_refusal(app, eid, op="stop") is not None or bool(_lost_commands(app, lost))
     except Exception:  # noqa: BLE001 - only the wording of a note rides on it
         return True
 
@@ -2040,10 +2041,12 @@ async def _stop_endpoint_blocks(app: AppCtx) -> EndpointStatus:
             app.ssh_left.pop(eid, None)  # a cold channel, a refused qdel, out of time — may have left a held one)
             warmth._end_left_behind(app, eid)   # …and a block left there behind earlier work ended with them
         warmth._settle_checks(app, eid, checks, states)
-        # a check sent while the release ran (a concurrent ensure_endpoint_up) was not looked at: what its own future
-        # says, else queued
+        # a check sent while the release ran (a concurrent ensure_endpoint_up), or a command whose result the client
+        # lost meanwhile and no poll took in (`warmth._lost_unpolled`), was not looked at: what its own future says,
+        # else queued
         seen = {warmth._check_key(c) for c in checks}
-        late = [c for c in app.sent_checks.get(eid, []) if warmth._check_key(c) not in seen
+        late = [c for c in [*app.sent_checks.get(eid, []), *warmth._lost_unpolled(app, eid)]
+                if warmth._check_key(c) not in seen
                 and warmth._local_state(c, time.time(), drop_no_id=fresh) not in ("ok", "failed", "unsent")]
     finally:
         app.lock.release()

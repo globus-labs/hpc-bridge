@@ -8,11 +8,12 @@ installed plugin only when that version changes); git tags mark releases.
 ### Fixed
 - **Evidence keeps its block: a task of one block never vouches for another** (the user's decision #6 of 2026-12-06:
   the modelling review's M1 C2 + C3, extended to M5 P4 — its D8 and D9; vault `Modules/warmth.md` "Evidence keeps its
-  block", `context.md`, `server.md`, `batch.md`, `Concepts/Cost control.md`; proofs `tests/test_block_identity.py`, 55
+  block", `context.md`, `server.md`, `batch.md`, `Concepts/Cost control.md`; proofs `tests/test_block_identity.py`, 59
   tests: the first 15 red on edeab7a, review round 1's 9 red on 91973c9, with 7 guards that kill its mutants, review
   round 2's 7 red on 8087ab3, with 1 guard, review round 3's 4 red on 25d2c22, review round 4's 11 red on
   186c876, three of them round 3's tests turned round, with 1 guard, review round 5's 5 red on 1f341b7, one of
-  them a new case of that guard, and review round 6's 3 red on 4666bee, one of them round 5's test turned round).
+  them a new case of that guard, review round 6's 3 red on 4666bee, one of them round 5's test turned round, and
+  its follow-up's 5 red on 5e165d5, that test turned round again among them).
   - The `Block` record is the block's identity. A reap, a rejection and a switch each start a fresh one, and evidence
     keeps the record it was gathered on: `TaskHandle.block` (read at the send, before the sync-wait), batch
     `_Run.sent_block`, and the pilot probe's block. One rule, `warmth._same_block` (`rt.block is block`), replaces
@@ -93,9 +94,17 @@ installed plugin only when that version changes); git tags mark releases.
     confirmed (`LeftBehind.no_stop`, set by the teardown; review round 6: it still named a stop or a teardown there).
     With the work ended, it is banked to its bound at once. Then the earliest-proof rule (#288) applies, as it does
     everywhere else. That can count a stretch twice if the block's first answer predates the bank: an over-count,
-    never under. It never applies to a block that answered (its own proof dates it, even with earlier work still out; review round 1: it was dated back to the confirmation),
-    a terminal verdict, or a block whose request went to a compute user endpoint of its own (`Block.own_endpoint`,
-    `_fresh_block`: nothing earlier waits there), and never starts on a call that sent no check.
+    never under. It never applies to a block that answered (its own proof dates it, even with earlier work still out;
+    review round 1: it was dated back to the confirmation), a terminal verdict, or a block whose request went to a
+    compute user endpoint of its own (`Block.own_endpoint`, `_fresh_block`: nothing earlier waits there), and never
+    starts on a call that sent no check.
+  - A command whose result the client lost holds the stop before any poll (review round 6's follow-up). Until a poll
+    took it in (`warmth._keep_lost_command`), it was in none of the stop's lists, so the stop released the block while
+    it may run on, and the endpoint can start a block for it: `down`, spend stopped, while billing went on. It is read
+    from the record of commands sent (`warmth._lost_unpolled`, `AppCtx.commands_sent`), with its handle untouched, so
+    a later poll answers as before. The stop refuses on it as on a polled one (`server._lost_commands`), the D9 note
+    agrees (`_stop_would_refuse`), a `down` needs it resolved (`warmth._our_checks`, and the stop's last look for what
+    appeared while its release ran), and a bind elsewhere counts it as left there (`_unresolved_count`).
   - C3: the cold-start grace clock moves into the block (`ShapeRuntime.provisioning_since` → `Block.cold_since`). A
     fresh block never inherits an earlier one's (#19's class), and the resets that went with each `Block()` are gone.
   - Answers, old → new:
