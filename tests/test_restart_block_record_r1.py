@@ -419,7 +419,7 @@ async def test_nit_the_cold_stop_holds_the_sessions_lock():
          up_at=time.time())
     held = []
 
-    async def stopper(s):
+    async def stopper(s, _t0):
         held.append((app.lock.locked(), s.state.endpoint_id))
         return EndpointStatus(status="down", block_state="cold", spend_stopped=True, notice="released 40")
 

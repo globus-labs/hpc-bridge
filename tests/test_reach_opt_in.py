@@ -185,18 +185,20 @@ def _released(w) -> bool:
 
 
 async def test_reach_off_stop_keeps_another_facilitys_job_and_releases_this_sessions_block(world):  # noqa: F811
-    """The review's wedge: the stop asks about a job it can never end from here — and the agent CAN answer it."""
+    """The review's wedge: a stop with a job it can never end from here. It asks nothing about it — there is nothing to
+    choose (the stop-path branch's review round 2: it had offered jobs="cancel", which no call here can send) — and
+    releases this session's block, naming the job and how it ends; jobs="keep" is still taken."""
     app = world.app
     assert app.reach is False
     jid = _stale_pbs_job_elsewhere(app)
     async with create_connected_server_and_client_session(_mcp(app, False)._mcp_server) as client:
-        asked = await client.call_tool("stop_endpoint", {})
-        assert asked.structuredContent["status"] == "needs_confirmation" and not _released(world), asked
-        assert jid in asked.structuredContent["notice"] and 'jobs="keep"' in asked.structuredContent["notice"]
+        first = await client.call_tool("stop_endpoint", {})
         kept = await client.call_tool("stop_endpoint", {"jobs": "keep"})
-    st = kept.structuredContent
-    assert not kept.isError and _released(world), st                  # this session's block: released
-    assert st["status"] == "draining" and jid in st["notice"], st     # the job: named, still billing
+    for out in (first, kept):
+        st = out.structuredContent
+        assert not out.isError and _released(world), st                  # this session's block: released
+        assert st["status"] == "draining" and st["spend_stopped"] is False, st   # the job: named, still billing
+        assert jid in st["notice"] and "connect_facility to polaris" in st["notice"], st
 
 
 async def test_reach_off_stop_names_open_reach_work_with_the_tools_that_manage_it(world):  # noqa: F811

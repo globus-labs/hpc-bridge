@@ -276,7 +276,7 @@ def test_d_combined_and_questions_keep_each_job_once_by_its_id():
 
     out = earlier.combined([part("down", "job-1"), part("draining", "job-1", "job-2")])
     assert [j.job_id for j in out.jobs] == ["job-1", "job-2"] and len(out.handoffs) == 2
-    q = earlier._questions([part("needs_confirmation", "job-1"), part("needs_confirmation", "job-1", "job-2")])
+    q = earlier.questions([part("needs_confirmation", "job-1"), part("needs_confirmation", "job-1", "job-2")])
     assert [j.job_id for j in q.jobs] == ["job-1", "job-2"]
 
 

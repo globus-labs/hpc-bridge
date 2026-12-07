@@ -615,8 +615,9 @@ async def test_a_later_sessions_stop_asks_about_an_earlier_servers_jobs(world):
     assert st.status == "needs_confirmation" and out.job.native_id in (st.notice or ""), st
     unbound = _new_session(world)
     unbound.state.endpoint_id = None                                   # a chat that has not connected yet
-    blind = await server._stop_endpoint(unbound)
-    assert blind.status == "needs_confirmation" and out.job.native_id in (blind.notice or ""), blind
+    blind = await server._stop_endpoint(unbound)   # nothing here can cancel it: named with its way out, never a choice
+    assert blind.status == "draining" and blind.spend_stopped is False, blind   # (the branch's review round 2)
+    assert out.job.native_id in (blind.notice or "") and "connect_facility" in (blind.notice or ""), blind
     kept = await server._stop_endpoint(unbound, jobs="cancel")         # no channel: nothing can be cancelled from here
     assert kept.status == "draining" and "connect_facility" in (kept.notice or ""), kept
     done = await server._stop_endpoint(app2, jobs="cancel")

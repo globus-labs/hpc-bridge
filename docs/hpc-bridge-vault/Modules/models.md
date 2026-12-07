@@ -49,7 +49,8 @@ See [[Block environments]] and [[envs]].
 - **`LedgerEntry.env`** is the listing's label.
 - **`ShellOutcome.phase`** gains `env_building`: nothing ran, because the session's own env is being rebuilt on the login node (free). A new env being built is pending instead, and the session's env serves meanwhile. `HandoffResult.phase` gains it too ([[handoff]]).
 - **`EndpointStatus._nothing_set`** (a private attribute, never on the wire; review round 2, R2-S1): the block part refused the call's arguments and set nothing, so the env asked with them is not applied either.
-- **`EndpointStatus._asks`** (private, never on the wire; 2026-12 modelling review M4): the kinds a stop or teardown question asks about (`swarms`, `handoffs`, `campaigns`, `jobs`), set by each kind's question; [[server]] `_whole_call` names the whole call from it once some answers were given.
+- **`EndpointStatus._asks`** (private, never on the wire; 2026-12 modelling review M4): the kinds a stop or teardown question asks about (`jobs`, `handoffs`, `campaigns`, `swarms`), set by each kind's question and joined by the one ask's merge ([[earlier]] `questions`: a question can ask about several); [[server]] `_whole_call` names the whole call from it once some answers were given or several kinds are asked. `jobs` is filled by a teardown too: it asks `jobs=` (2026-12-06), and names the jobs it kept or could not confirm cancelled.
+- **`EndpointStatus._released`** (private, never on the wire; the stop branch's review round 4): the stop's release the scheduler confirmed — its own `released …` line ([[server]] `_stop_endpoint_blocks`), else None. A kept pool or handoff is "spared by the release", and a cancelled handoff's blocks "cancelled", only on it ([[pool]] `after_stop`, [[server]] `_handoff_after_stop`): they had been said so of a release that never went.
 
 ## See also
 [[The MCP tools]] · [[server]] · [[dispatch]] · [[login]] · [[facility-mep]] · [[envs]]

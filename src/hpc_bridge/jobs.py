@@ -48,7 +48,7 @@ import time
 from dataclasses import dataclass, field, replace
 from typing import Any, Literal
 
-from . import batch, meter, resources, row_engine, session_shell
+from . import batch, earlier, meter, resources, row_engine, session_shell
 from . import envs as env_mod  # block environments
 from .config import _parse_hhmmss
 from .context import AppCtx, _has_login_shape, facility_key, scheduler_of
@@ -2068,10 +2068,12 @@ async def _env_refusal_of(app: AppCtx, row: dict[str, Any]) -> str:
 @dataclass
 class Cancelled:
     """What the scheduler said to a cancel. What the cancel DID is read from each job's state after it (`_cancel_words`)
-    — scancel answers rc 0 for a job that had already ended (probe r1). `failed`: what it said, for each id it was sent,
-    when it answered non-zero."""
+    — scancel answers rc 0 for a job that had already ended (probe r1). `failed`: what it said of each id it was sent
+    and did not cancel, when it answered non-zero (`_said_by_id`: an id it said nothing of went, as did one it said had
+    already ended). `error`: the login call itself failed — nothing was sent, a cancel by name neither."""
     failed: dict[str, str] = field(default_factory=dict)
     text: str = ""
+    error: str | None = None
 
     def why(self, native: str) -> str:
         return self.failed.get(native, "no answer")
@@ -2113,19 +2115,68 @@ async def _scancel(app: AppCtx, natives: list[str], *, pending_only: bool = Fals
             cmd += f"__r=$(__hb_bound {verb} {words} 2>&1); echo \"HPCB_CAN_RC=$?\"; "
         for n in by_name:
             cmd += f"__hb_bound {verb} --name=hpcb-{n} --user={_USER} >/dev/null 2>&1; "
-    cmd += 'printf "HPCB_CAN_SAID %s\\n" "$(printf %s "${__r:-}" | tr "\\n" " " | cut -c1-300)"; echo HPCB_CANCEL_END'
+    # each line the scheduler said, on its own (one per job it answered for: `_said_by_id` reads them id by id)
+    cmd += 'printf "%s\\n" "${__r:-}" | cut -c1-300 | sed "s/^/HPCB_CAN_SAID /"; echo HPCB_CANCEL_END'
     try:
         out = await _login(app, cmd)
     except Exception as exc:  # noqa: BLE001 - nothing is said cancelled
-        return Cancelled(failed={i: f"{type(exc).__name__}: {exc}" for i in ids}, text=str(exc))
+        why = f"{type(exc).__name__}: {exc}"
+        return Cancelled(failed=dict.fromkeys(ids, why), text=str(exc), error=why)
     raw = _text(out)
     said = Cancelled(text=raw)
     rc = re.search(r"HPCB_CAN_RC=(\d+)", raw)
-    m_said = re.search(r"HPCB_CAN_SAID (.*)", raw)
-    words_said = m_said.group(1) if m_said else ""
     if ids and (rc is None or rc.group(1) != "0"):
-        said.failed = {i: words_said.strip() or f"rc {rc.group(1) if rc else '?'}" for i in ids}
+        said.failed = _said_by_id(ids, re.findall(r"HPCB_CAN_SAID (.*)", raw), rc.group(1) if rc else None)
     return said
+
+
+_SAID_SPLIT = re.compile(r"\s+(?=(?:scancel|qdel|qselect):)")
+# Where a scheduler's message puts the job it speaks of: Slurm's "… on job id 1001: …" and "JobId=1001", PBS's "Unknown
+# Job Id 1001.pbs", and any qdel/qselect message's last word ("qdel: Unauthorized Request  1001.pbs") — never any other
+# number in it (the branch's review round 3: "… to 10.0.0.5:6817" had been job 6817's answer)
+_SAID_JOB = re.compile(r"(?i)\bjob\s*id[\s=:]\s*([0-9][\w\[\].-]*)")
+_SAID_LAST = re.compile(r"^q\w+:.*\s([0-9][\w\[\].-]*)\s*$")
+# The exit codes of a scheduler command killed for its time: TERM, which the bound sends (meter._BOUND), and KILL. Not
+# "any rc ≥ 128": PBS's qdel exits with its error number mod 256 (Unknown Job Id 153, Unauthorized Request 159)
+_KILLED = frozenset({"137", "143"})
+
+
+def _said_ids(msg: str) -> set[str]:
+    """The jobs a scheduler message names (`_SAID_JOB`, `_SAID_LAST`), each by its id's head (before the first dot) —
+    a subjob's (`4242[1]`) as its own and as its array's (`4242[]`): qdel of an array answers for its subjobs."""
+    found = _SAID_JOB.findall(msg) + [m.group(1) for m in [_SAID_LAST.match(msg)] if m is not None]
+    heads = {f.split(".")[0] for f in found}
+    return heads | {re.sub(r"\[\d+\]$", "[]", h) for h in heads}
+
+
+def _said_by_id(ids: list[str], lines: list[str], rc: str | None) -> dict[str, str]:
+    """What a cancel that answered non-zero said of EACH id it was sent that it did NOT cancel (absent: it went). The
+    branch's review round 2: one answer had been given to every id, so a refusal for one job and "Invalid job id" for
+    another read as both gone. Each message — `scancel: error: Kill job error on job id 1001: …`, `qdel: Unknown Job Id
+    1002.pbs` — is the answer of the id it names where a scheduler puts one (`_said_ids`), and is read on its own
+    (review round 3: an array's refused subjob had been joined with a finished one's and read as ended): an id whose
+    every message says its job had already ended (`_BENIGN`) went; one with any other answer failed, with that answer.
+    A message no id owns ("Unable to contact slurm controller"), or none at all, is every unnamed id's answer; an id no
+    message names, while each is another's, went (scancel says nothing of one it cancelled) — unless the answer was cut
+    short: no exit code, or the bound killed the scheduler's command (`_KILLED`, review round 3: TERM's 143 had read as
+    sent for every job it never reached), and then every unnamed id failed."""
+    msgs = [m.strip() for line in lines for m in _SAID_SPLIT.split(line) if m.strip()]
+    heads = {i: i.split(".")[0] for i in ids}
+    named = [(m, _said_ids(m)) for m in msgs]
+    stray = [m for m, said in named if not said & set(heads.values())]
+    cut = rc is None or rc in _KILLED
+    out: dict[str, str] = {}
+    for i in ids:
+        own = [m for m, said in named if heads[i] in said]
+        if own:
+            if refused := [m for m in own if not any(b in m for b in _BENIGN)]:
+                out[i] = " ".join(refused)
+        elif cut:
+            out[i] = (f"the cancel was cut short (rc {rc or '?'}) before the scheduler answered for it"
+                      + (f": {' '.join(stray)}" if stray else ""))
+        elif stray or not msgs:
+            out[i] = " ".join(stray) or f"rc {rc}"
+    return out
 
 
 def _left(rows: list[dict[str, Any]]) -> list[BlockLeft]:
@@ -2148,7 +2199,7 @@ def _cancel_words(said: Cancelled, after: list[dict[str, Any]], *, drain: bool =
     ended = [f"{nid(j)} ({j.get('sched_state') or j.get('state')})" for j in after if j.get("state") in ("done",
                                                                                                          "failed")]
     live = [j for j in after if j.get("state") in JOB_LIVE]
-    refused = [j for j in live if nid(j) in said.failed and not any(b in said.failed[nid(j)] for b in _BENIGN)]
+    refused = [j for j in live if nid(j) in said.failed]   # each message read on its own (`_said_by_id`)
     going = [nid(j) for j in live if j not in refused]
     parts = []
     if done:
@@ -3144,45 +3195,181 @@ def hand_words(results: list[tuple[dict[str, Any], HandResult]]) -> str:
     return "; ".join(parts)
 
 
+def session_block(app: AppCtx, eid: str | None) -> dict[str, Any]:
+    """A refusal's block fields for endpoint `eid`, by the busy refusal's rule (server._busy_block_refusal): the
+    session's compute block, warm with its job while there is one (the branch's review round 2: refusals had said
+    cold while it ran) — else a block that may still bill there (review round 3: an earlier server's, or one a re-bind
+    left, had read cold): what a re-bind left up (`app.ssh_left`), a block a stop or switch left (`left_blocks`), or a
+    block record not known to have ended — this session's or a gone server's, never another live session's (round 4:
+    its block is its own). Cold when none is known."""
+    rt = app.shapes.get("compute") if eid is not None and app.state.endpoint_id == eid else None
+    if rt is not None:
+        return {"block_state": "warm", "block_job_id": rt.block.job}
+    job = _block_left(app, eid) if eid is not None else None
+    return {"block_state": "warm" if job else "cold", "block_job_id": job}
+
+
+def _block_left(app: AppCtx, eid: str) -> str | None:
+    """The scheduler job of a block that may still bill on endpoint `eid` with no compute shape of this session there
+    (`session_block`), or None. Of several records, the latest confirmed (then the highest request: the same pick
+    whatever order they were written in)."""
+    left = app.ssh_left.get(eid)
+    if left is not None and left.up and left.job:
+        return left.job
+    now = time.monotonic()
+    if lb := [b for b in app.left_blocks if b.endpoint_id == eid and b.kind == "block" and b.job
+              and (b.ends_by is None or b.ends_by > now)]:
+        return lb[-1].job
+    led = batch.ledger_if_any(app)
+    try:
+        recs = [r for r in led.open_blocks(eid) if r.get("job") and earlier._whose(app, r) in ("mine", "earlier")
+                ] if led is not None else []
+    except Exception:  # noqa: BLE001 - a record that cannot be read names nothing here
+        recs = []
+    if not recs:
+        return None
+    return str(max(recs, key=lambda r: (float(r.get("confirmed_at") or 0.0), str(r.get("request") or "")))["job"])
+
+
+def reachable(app: AppCtx) -> bool:
+    """Whether a cancel can reach this facility's scheduler from here: the login channel of an endpoint hpc-bridge
+    stood up. A facility endpoint has none, and nothing is bound with nothing bound."""
+    return _can_reach(app)
+
+
+def open_hands(app: AppCtx) -> int:
+    """How many approved hand submits of this facility are still open (a command still running, or not read since),
+    from the ledger alone — no read of the login node, no await. 0 with no ledger, or one that cannot be read."""
+    led = batch.ledger_if_any(app)
+    if led is None:
+        return 0
+    try:
+        return len(led.hands(facility=facility_key(app)))
+    except LedgerError:
+        return 0
+
+
+def cancellable(app: AppCtx, rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The jobs of `rows` a cancel from here can reach: this facility's, while its login channel is bound."""
+    if not _can_reach(app):
+        return []
+    led, fac = _ledger(app), facility_key(app)
+    cache: dict[str, str | None] = {}
+    return [j for j in rows if _facility_of(led, j, cache) == fac]
+
+
+def user_cancel(rows: list[dict[str, Any]], sched: str = "slurm") -> str:
+    """The user's own cancel of `rows` on the login node: `scancel 1 2` / `qdel 3.pbs` (by name for one not yet given
+    its scheduler id) — each by its row's scheduler, else `sched`."""
+    out = []
+    for word in ("scancel", "qdel"):
+        mine = [j for j in rows if ((j.get("scheduler") or sched) == "pbs") == (word == "qdel")]
+        ids = [str(j["native_id"]) for j in mine if j.get("native_id")]
+        if ids:
+            out.append(f"`{word} {' '.join(ids)}`")
+        out += [f"`scancel --name=hpcb-{j['id']}`" if word == "scancel" else f"`qdel $(qselect -N hpcb-{j['id']})`"
+                for j in mine if not j.get("native_id")]
+    return " and ".join(out)
+
+
 def stop_question(app: AppCtx, rows: list[dict[str, Any]],
-                  hands: list[tuple[dict[str, Any], HandResult]] | None = None) -> EndpointStatus:
+                  hands: list[tuple[dict[str, Any], HandResult]] | None = None, *,
+                  op: Literal["stop", "teardown"] = "stop", open_hands: int = 0) -> EndpointStatus:
+    """A stop or a teardown while Jobs-mode jobs of ours can still bill: ask first, change nothing. A teardown asks it
+    too (the user's choice of 2026-12-06, option b): its cancel rides the endpoint it removes, so it ends them first.
+    `hands`: the stop's read of the open hand submits; `open_hands`: the teardown's count of them, from the ledger
+    (it reads nothing before it claims its endpoint) — what they submit is adopted and cancelled by jobs="cancel"."""
     unread = hand_words(hands or [])
+    if open_hands:
+        unread += (("; " if unread else "") + f"{open_hands} approved hand-submit command(s) not read since they ran: "
+                   "the jobs they submit are not adopted yet (jobs=\"cancel\" adopts and cancels them)")
     what = (f"{len(rows)} Jobs-mode job(s) of ours can still bill — {_jobs_words(app, rows)}" if rows else "")
     what += ("; " if what and unread else "") + unread
+    # the choice is offered for what a cancel from here reaches; the rest is named with how it ends (review round 2)
+    here = cancellable(app, rows)
+    beyond = [j for j in rows if j not in here]
+    them = "them" if not beyond else " ".join(str(j.get("native_id") or j["id"]) for j in here) or "what it adopts"
+    cannot = (f"Nothing here can cancel {', '.join(j['id'] for j in beyond)} ({_no_cancel_here(app, beyond)}): either "
+              f"answer leaves {'it' if len(beyond) == 1 else 'them'} billing. " if beyond else "")
+    ends = (f"stop_endpoint(jobs=\"cancel\") to cancel {them} and close their envelope (down only once nothing of ours "
+            "can bill), or stop_endpoint(jobs=\"keep\") to release only the endpoint's blocks and leave them running "
+            "under their envelope. Nothing was changed: nothing cancelled, released or adopted." if op == "stop" else
+            f"teardown_endpoint(jobs=\"cancel\") to cancel {them} before the endpoint goes (a cancel rides this "
+            "endpoint; down only once the scheduler lists none of them), or teardown_endpoint(jobs=\"keep\") to tear "
+            "it down and leave them running under their envelope (ending one later needs connect_facility first). "
+            "Nothing was changed: nothing cancelled, torn down or adopted.")
     st = EndpointStatus(
         status="needs_confirmation", block_state="cold", endpoint_id=app.state.endpoint_id,
         jobs=[job_info(j) for j in rows],
-        notice=(f"stop_endpoint needs the user's choice first: {what}. Ask the user, then call "
-                "stop_endpoint(jobs=\"cancel\") to cancel them and close their envelope (down only once nothing of "
-                "ours can bill), or stop_endpoint(jobs=\"keep\") to release only the endpoint's blocks and leave them "
-                "running under their envelope. Nothing was changed: nothing cancelled, released or adopted."))
+        notice=f"{op}_endpoint needs the user's choice first: {what}. {cannot}Ask the user, then call {ends}")
     st._asks = ("jobs",)
     return st
 
 
-async def cancel_for_stop(app: AppCtx, rows: list[dict[str, Any]]) -> str:
+@dataclass
+class StopCancel:
+    """What jobs="cancel" did (`cancel_for_stop`), job by job — the teardown tears down only once the cancel went to
+    every job of ours this facility runs (server._teardown_cancel_jobs; the branch's review round 1: it had said "the
+    cancel went before the endpoint did" when none went, and torn down anyway). `rows`: the jobs it was asked to end;
+    `sent`: the ids the scheduler took the cancel for (or answered that the job had already ended); `failed`: id → why
+    no cancel went to it (no channel here, the scheduler's refusal, the login call failing); `elsewhere`: another
+    facility's, which no cancel from here reaches. Set by the teardown: `error`, the cancel or its read failing as a
+    whole; `unconfirmed`, why the scheduler was not read again after it."""
+    rows: list[dict[str, Any]] = field(default_factory=list)
+    sent: list[str] = field(default_factory=list)
+    failed: dict[str, str] = field(default_factory=dict)
+    elsewhere: list[str] = field(default_factory=list)
+    error: str | None = None
+    unconfirmed: str | None = None
+
+    @property
+    def ids(self) -> str:
+        """The job ids a cancel went to, space-separated (what `after_stop` reads the state of)."""
+        return " ".join(self.sent)
+
+
+NO_CHANNEL = "no login channel here reaches its scheduler (a facility endpoint's, or nothing bound)"
+
+
+async def cancel_for_stop(app: AppCtx, rows: list[dict[str, Any]]) -> StopCancel:
     """jobs="cancel" — the user's choice: this facility's jobs of ours are cancelled, an adopted one too (a submit of
     unknown fate by its name; an admission in flight asked to give up) in ONE scheduler call; another facility's cannot
-    be reached from here and stays listed, so the stop is not down while it bills."""
+    be reached from here and stays listed, so the stop is not down while it bills. What went, and what did not and why,
+    job by job (`StopCancel`): what became of each that went is read after it (`after_stop`), never from scancel's rc
+    alone — it answers non-zero for a job that had already ended (`_BENIGN`)."""
     led = _ledger(app)
     fac = facility_key(app)
     cache: dict[str, str | None] = {}
     mine = [j for j in rows if _facility_of(led, j, cache) == fac]
+    out = StopCancel(rows=list(rows), elsewhere=[j["id"] for j in rows if j not in mine])
     for eid in {j["envelope_id"] for j in mine}:
         e = led.envelope(eid)
         if e is not None and e["state"] not in ("closed",):
             led.update_envelope(eid, state="draining", close_reason="stop_endpoint(jobs='cancel')")
-    targets = mine
-    natives = [str(j["native_id"]) for j in targets if j.get("native_id")]
-    unsent = [j for j in targets if not j.get("native_id")]
+    natives = [str(j["native_id"]) for j in mine if j.get("native_id")]
+    unsent = [j for j in mine if not j.get("native_id")]
     for j in unsent:
         led.update_job(j["id"], cancel_requested=1)
     names = [j["id"] for j in unsent if j.get("state") == "submit_unknown"
              or (j.get("state") == "reserved" and j["id"] not in app.jobs_admitting)]
-    if natives or names:
-        await _scancel(app, natives, names=names)
-    # the job ids a cancel went to: what became of each is read after it (`after_stop`), never from scancel's rc
-    return " ".join(j["id"] for j in targets if j.get("native_id"))
+    if not _can_reach(app):
+        out.failed = {j["id"]: NO_CHANNEL for j in mine if j.get("native_id") or j["id"] in names}
+        return out
+    said = await _scancel(app, natives, names=names) if natives or names else Cancelled()
+    for j in mine:
+        native = str(j.get("native_id") or "")
+        if not native:   # by its name (a submit of unknown fate), or an admission in flight that gives up
+            if j["id"] in names and said.error:
+                out.failed[j["id"]] = said.error
+            continue
+        why = said.failed.get(native) or (said.error if said.error else None)
+        if not NATIVE_ID.fullmatch(native):
+            out.failed[j["id"]] = f"its scheduler id {native!r} is not one a cancel can name"
+        elif why is not None:   # an answer that its job had already ended is no failure (`_said_by_id`)
+            out.failed[j["id"]] = why
+        else:
+            out.sent.append(j["id"])
+    return out
 
 
 def keep_for_stop(app: AppCtx, rows: list[dict[str, Any]]) -> None:
@@ -3219,11 +3406,19 @@ def close_admission(app: AppCtx) -> None:
         pass
 
 
-async def after_stop(app: AppCtx, st: EndpointStatus, choice: str | None, cancelled: str,
+async def after_stop(app: AppCtx, st: EndpointStatus, choice: str | None, cancel: StopCancel | None,
                      notes: list[str] | None = None) -> EndpointStatus:
-    """The stop's answer, honest about our jobs: `cancel` — draining while any of ours can still bill or an approved
-    hand submit is unaccounted for (a command still running, jobs not yet adopted); `keep` — draining, never down,
-    naming them and how to end them. `notes`: what the adoptions said — never thrown away."""
+    """The stop's answer, honest about our jobs, each that can still bill named by what became of it (the branch's
+    review round 2: a stop had said "call stop_endpoint(jobs="cancel") again until it says down" of a job no cancel
+    from here can reach, which no call ever ends). `cancel`: what jobs="cancel" did (`cancel_for_stop`). One the cancel
+    went to and the scheduler still lists — draining, NOT confirmed stopped (`spend_stopped` null), and again until
+    down; one the scheduler refused — named with why and the user's own scancel/qdel (`spend_stopped` false); one
+    nothing here can cancel — another facility's, or any on a facility endpoint — named with how it ends
+    (`_no_cancel_here`: `spend_stopped` false, `draining` final: calling again does not end it). `keep` — kept, named
+    with how to end them; `late` — not in the stop's question (they turned up after it, or its read of them failed):
+    kept as `keep` keeps them, and said so — never "Nothing was changed" from a stop that has acted (the branch's
+    review round 1, D7 again). Never down while one bills, or while an approved hand submit is unaccounted for.
+    `notes`: what the adoptions said — never thrown away."""
     still = await billing_jobs(app)   # always read again: a job admitted while the stop ran is one that can bill
     close_admission(app)
     led = _ledger(app)
@@ -3240,39 +3435,78 @@ async def after_stop(app: AppCtx, st: EndpointStatus, choice: str | None, cancel
         if st.status == "down":
             st.status = "draining"
             st.spend_stopped = None
-    sent = [r for r in (led.job(i) for i in cancelled.split()) if r is not None]
+    sent_ids = list(cancel.sent) if cancel is not None else []
+    failed = cancel.failed if cancel is not None else {}
+    sent = [r for r in (led.job(i) for i in sent_ids) if r is not None]
     done = [str(r["native_id"]) for r in sent if r.get("state") == "cancelled"]
     ended = [f"{r['native_id']} ({r.get('sched_state') or r.get('state')})" for r in sent
              if r.get("state") in ("done", "failed")]
     prefix = ((f"Jobs-mode job(s) cancelled: {' '.join(done)}. " if done else "")
               + (f"Already ended, not cancelled: {', '.join(ended)}. " if ended else ""))
-    if choice == "keep" and still:
-        envs = sorted({j["envelope_id"] for j in still})
-        st.jobs = [job_info(j) for j in still]
-        st.status = "draining" if st.status in ("down", "draining") else st.status
-        st.spend_stopped = False
-        st.notice = (f"{st.notice or ''} Kept running, as asked: {_jobs_words(app, still)} — they bill until they end "
-                     "or their envelope's deadline; end them with " + ", ".join(f"cancel('{j['id']}', 'abort')"
-                                                                                for j in still)
-                     + " or " + ", ".join(f"cancel('{x}', 'abort')" for x in envs) + ". Their envelope admits nothing "
-                     "more (status reads it).").strip()
+    if not still:
+        if prefix:
+            st.notice = f"{prefix}{st.notice or ''}".strip()
         return st
-    if still:
-        st.jobs = [job_info(j) for j in still]
-        if st.status == "down":
-            st.status = "draining"
-            st.spend_stopped = None
-        st.notice = (f"{prefix}{st.notice or ''} Spend is NOT confirmed stopped: these can still bill — "
-                     f"{_jobs_words(app, still)} — call stop_endpoint(jobs=\"cancel\") again until it says down."
-                     ).strip()
-        return st
-    if prefix:
-        st.notice = f"{prefix}{st.notice or ''}".strip()
+    st.jobs = [job_info(j) for j in still]
+    if st.status == "down":
+        st.status = "draining"
+    here = cancellable(app, still)
+    beyond = [j for j in still if j not in here]                       # no cancel from here reaches them
+    refused = [j for j in here if j["id"] in failed]                   # the cancel went out, and was refused
+    kept = [j for j in here if j["id"] not in failed and choice in ("keep", "late")]
+    lag = [j for j in here if j not in refused and j not in kept]      # sent and still listed, or landed since
+    words: list[str] = []
+    if kept:
+        envs = sorted({j["envelope_id"] for j in kept})
+        lead = ("Kept running, as asked" if choice == "keep" else
+                "Not ended: these Jobs-mode jobs of ours were not in this stop's question (they turned up after it, or "
+                "its read of them failed), so it kept them running")
+        words.append(f"{lead}: {_jobs_words(app, kept)} — they bill until they end or their envelope's deadline; end "
+                     "them with " + ", ".join(f"cancel('{j['id']}', 'abort')" for j in kept)
+                     + " or " + ", ".join(f"cancel('{x}', 'abort')" for x in envs)
+                     + (" (or stop_endpoint(jobs=\"cancel\"))" if choice == "late" else "")
+                     + ". Their envelope admits nothing more (status reads it).")
+    if refused:
+        theirs = user_cancel(refused, scheduler_of(app))
+        words.append("The cancel did not go to these, which can still bill — "
+                     + "; ".join(f"{j.get('native_id') or 'not yet submitted'} ({j['id']}): {failed[j['id']][:200]}"
+                                 for j in refused)
+                     + (f" — the user can end them on the login node ({theirs})" if theirs else "")
+                     + "; stop_endpoint(jobs=\"cancel\") again sends the cancel again.")
+    if lag:
+        words.append(f"Spend is NOT confirmed stopped: these can still bill — {_jobs_words(app, lag)} — call "
+                     "stop_endpoint(jobs=\"cancel\") again until it says down.")
+    if beyond:
+        words.append(f"Nothing here can cancel these Jobs-mode jobs of ours, which can still bill — "
+                     f"{_jobs_words(app, beyond)}: {_no_cancel_here(app, beyond)}. Calling stop_endpoint again does "
+                     "not end them.")
+    st.spend_stopped = False if (kept or refused or beyond) else None
+    st.notice = f"{prefix}{st.notice or ''} {' '.join(words)}".strip()
     return st
 
 
+def _no_cancel_here(app: AppCtx, rows: list[dict[str, Any]]) -> str:
+    """How each of `rows` — jobs of ours no cancel from here reaches — is ended: another facility's through it
+    (connect_facility, then its cancel), one on a facility endpoint (no login channel) by the user on its login node."""
+    led, fac = _ledger(app), facility_key(app)
+    cache: dict[str, str | None] = {}
+    there = [j for j in rows if (_facility_of(led, j, cache) or fac) != fac]
+    parts = []
+    for where in sorted({str(_facility_of(led, j, cache)) for j in there}):
+        mine = [j for j in there if _facility_of(led, j, cache) == where]
+        parts.append(f"connect_facility to {where}, then "
+                     + " and ".join(f"cancel('{j['id']}', 'abort')" for j in mine))
+    if (home := [j for j in rows if j not in there]) and (theirs := user_cancel(home, scheduler_of(app))):
+        parts.append("no login channel here reaches their scheduler, so the user ends them on the login node — "
+                     + theirs)
+    return "; ".join(parts)
+
+
 def stop_without_channel(app: AppCtx, rows: list[dict[str, Any]], choice: str) -> EndpointStatus:
-    """A stop with no facility bound (nothing to release, no login channel) while ledger jobs can still bill."""
+    """A stop with no facility bound (nothing to release, no login channel) while ledger jobs can still bill. Nothing
+    here can cancel them, so its question offered no choice about them (`cancellable`; the branch's review round 2):
+    they are named with how they end. `choice`: the user's answer — "keep" drains their envelopes, as a stop that keeps
+    them does — or "late", none (nothing is changed of them)."""
     if choice == "keep":
         keep_for_stop(app, rows)
     return EndpointStatus(
@@ -3281,7 +3515,8 @@ def stop_without_channel(app: AppCtx, rows: list[dict[str, Any]], choice: str) -
                 f"{_jobs_words(app, rows)} can still bill. "
                 + ("connect_facility to their facility, then stop_endpoint(jobs=\"cancel\") again."
                    if choice == "cancel" else "They keep running under their envelope and deadline; end them with "
-                   + ", ".join(f"cancel('{j['id']}', 'abort')" for j in rows) + " once connected.")))
+                   + ", ".join(f"cancel('{j['id']}', 'abort')" for j in rows)
+                   + " once connected (connect_facility to their facility first).")))
 
 
 def unconfirmed(st: EndpointStatus, what: str) -> EndpointStatus:
@@ -3292,6 +3527,30 @@ def unconfirmed(st: EndpointStatus, what: str) -> EndpointStatus:
     st.notice = (f"{st.notice or ''} The stop could not confirm, within its time budget, that nothing of ours bills: "
                  f"{what}. Spend is NOT confirmed stopped — call stop_endpoint again (status('env-…') reads the "
                  "envelope).").strip()
+    return st
+
+
+def cancel_cut_short(app: AppCtx, st: EndpointStatus, rows: list[dict[str, Any]]) -> EndpointStatus:
+    """jobs="cancel" whose cancel did not finish within the stop's share of its budget (server._stop_endpoint_jobs):
+    never `down` — `rows`, every job of ours that can still bill, each named with how it ends: one the cancel was for
+    as not confirmed ended (the branch's review round 3), one no cancel from here reaches as `after_stop` names it
+    (`_no_cancel_here`; round 4: those had gone unnamed)."""
+    if st.status == "down":
+        st.status = "draining"
+    st.spend_stopped = False
+    st.jobs = [job_info(j) for j in rows]
+    here = cancellable(app, rows)
+    beyond = [j for j in rows if j not in here]
+    words = []
+    if here:
+        words.append(f"Not confirmed ended: the cancel of {_jobs_words(app, here)} did not finish in this stop's time, "
+                     "so they can still bill — stop_endpoint(jobs=\"cancel\") again, or "
+                     + ", ".join(f"cancel('{j['id']}', 'abort')" for j in here) + ", ends them.")
+    if beyond:
+        words.append(f"Nothing here can cancel these Jobs-mode jobs of ours, which can still bill — "
+                     f"{_jobs_words(app, beyond)}: {_no_cancel_here(app, beyond)}. Calling stop_endpoint again does "
+                     "not end them.")
+    st.notice = f"{st.notice or ''} {' '.join(words)}".strip()
     return st
 
 
@@ -3307,31 +3566,126 @@ def ledger_unreadable(st: EndpointStatus, exc: BaseException) -> EndpointStatus:
     return st
 
 
-def after_teardown(app: AppCtx, st: EndpointStatus, rows: list[dict[str, Any]], unread: str | None) -> EndpointStatus:
-    """A teardown's answer, honest about our Jobs-mode jobs (`rows`, read before it by server._teardown_jobs; `unread`:
-    why they could not be). A teardown never ends one, so each that can still bill is named (`jobs`) with how to end
-    it, and `spend_stopped` is False. The answer is never `down` while one bills, nor when they could not be read: the
-    stop's own rule (`after_stop`)."""
+def cancel_refused(app: AppCtx, c: StopCancel, *, eid: str | None) -> EndpointStatus:
+    """teardown_endpoint(jobs="cancel") whose cancel did not go to every job of ours here — no channel reaches their
+    scheduler, the scheduler refused, the login call or the read failed (`c`): NOTHING is torn down. The endpoint is
+    the channel a cancel rides, and the user asked for them ended, not left billing with no way to end them from here
+    (the branch's review round 1). Each job not cancelled is named with why, and how the user can end it; each the
+    cancel went to is named as that, not yet confirmed gone — no read waits on this path, and one the scheduler said
+    had already ended is not read again either (the branch's review round 3: "Cancelled first" had been said of them,
+    and they were left out of `jobs`)."""
+    led = _ledger(app)
+    by_id = {j["id"]: j for j in c.rows}
+    left = [by_id.get(i) or led.job(i) or {"id": i} for i in c.failed]
+    went = [by_id.get(i) or led.job(i) or {"id": i} for i in c.sent if i not in c.failed]
+    named = "; ".join(f"{j.get('native_id') or 'not yet submitted'} ({j['id']}): {c.failed[j['id']][:200]}"
+                      for j in left)
+    if not named:
+        named = f"what of ours can still bill was not read, or not cancelled ({c.error})"
+    elif c.error and not any(c.error in w for w in c.failed.values()):
+        named += f" ({c.error})"
+    reach = _can_reach(app) and all(w != NO_CHANNEL for w in c.failed.values())
+    theirs = user_cancel([j for j in left if j.get("id")], scheduler_of(app))
+    again = ([f"cancel('{j['id']}', 'abort')" for j in left] + ['teardown_endpoint(jobs="cancel") again']
+             if reach else [])
+    return EndpointStatus(
+        status="up", endpoint_id=eid, spend_stopped=False, **session_block(app, eid),
+        jobs=[job_info(j) for j in left + went if j.get("envelope_id")],
+        notice=("TEARDOWN NOT DONE — nothing was torn down: the cancel did not go to these Jobs-mode jobs of ours, "
+                f"which can still bill — {named}. "
+                + ("The cancel went to (not yet confirmed gone): "
+                   + ", ".join(f"{j.get('native_id') or 'by its name'} ({j['id']})" for j in went) + ". "
+                   if went else "")
+                + ("The endpoint stays: it is the channel a cancel from here rides. " if reach else
+                   "Nothing here can cancel them, and they were asked ended, not left billing. ")
+                + "Ask the user, then: "
+                + (f"{' or '.join(again)} once the scheduler answers; " if again else "")
+                + (f"the user can end them on the login node ({theirs}); " if theirs else "")
+                + "or teardown_endpoint(jobs=\"keep\") tears down and leaves them running under their envelope."))
+
+
+def after_teardown(app: AppCtx, st: EndpointStatus, rows: list[dict[str, Any]], unread: str | None, *,
+                   choice: str | None = None, cancel: StopCancel | None = None, no_cancel: str = "",
+                   open_hands: int = 0, reach: bool = True, sched: str = "slurm") -> EndpointStatus:
+    """A teardown's answer, honest about our Jobs-mode jobs (`rows`: what can still bill, read once it claimed its
+    endpoint by server._teardown_jobs; `unread`: why they could not be read). `choice`, the user's jobs= answer:
+    "cancel" sent ONE cancel of this facility's before the endpoint went (`cancel`: what it did, job by job —
+    server._teardown_cancel_jobs; None: none was sent, `no_cancel` saying why), "keep" left them running. Each that can
+    still bill is named (`jobs`) with how to end it; the answer is never `down` while one bills, nor when they could
+    not be read, nor while an approved hand submit is still open (`open_hands`, counted before the claim: the jobs it
+    submits are adopted by nothing now) — the stop's own rule (`after_stop`). `spend_stopped`: False for jobs known to
+    bill on (kept, or never cancelled), None for a cancel the scheduler had not confirmed, or an open hand submit.
+    `reach`, `sched`: whether a cancel could reach their scheduler before the teardown (a facility endpoint's cannot),
+    and which scheduler it is — both read before the claim, which clears what says so."""
+    sent = set(cancel.sent) if cancel is not None else set()
+    done: list[str] = []
+    if sent:
+        try:
+            led = _ledger(app)
+            done = [str(r["native_id"]) for r in (led.job(i) for i in sorted(sent))
+                    if r is not None and r.get("state") == "cancelled"]
+        except LedgerError:
+            done = []
+    # "before the endpoint went" only when it went (review round 2: said of a teardown the claim refused)
+    when = " before the endpoint went" if st.status in ("down", "draining") else " first"
+    prefix = f"Jobs-mode job(s) cancelled{when}: {' '.join(done)}. " if done else ""
+    st = _open_hands_words(st, open_hands)
     if unread is not None:
         if st.status == "down":
             st.status = "draining"
         st.spend_stopped = None
-        st.notice = (f"{st.notice or ''} What Jobs-mode jobs of ours can still bill was not read ({unread}): spend is "
-                     "NOT confirmed stopped. status() lists them; the scheduler (squeue -u $USER / qstat -u $USER) "
-                     "shows any still running.").strip()
+        st.notice = (f"{prefix}{st.notice or ''} What Jobs-mode jobs of ours can still bill was not read ({unread}): "
+                     "spend is NOT confirmed stopped. status() lists them; the scheduler (squeue -u $USER / qstat -u "
+                     "$USER) shows any still running.").strip()
         return st
     if not rows:
+        st.notice = f"{prefix}{st.notice or ''}".strip()
+        if choice == "cancel" and cancel is None and no_cancel:
+            st.notice += f" No cancel was sent: {no_cancel}."
         return st
     envs = sorted({j["envelope_id"] for j in rows})
     st.jobs = [job_info(j) for j in rows]
     if st.status == "down":
         st.status = "draining"
-    st.spend_stopped = False
-    st.notice = (f"{st.notice or ''} A teardown never ends a Jobs-mode job, and these of ours can still bill: "
-                 f"{_jobs_words(app, rows)} — each until it ends or its envelope's deadline.{_admitting(app, envs)} "
-                 "End them with " + ", ".join(f"cancel('{j['id']}', 'abort')" for j in rows)
-                 + " or " + ", ".join(f"cancel('{x}', 'abort')" for x in envs) + ": a cancel goes through their "
-                 "facility's endpoint, so once it is torn down, connect_facility to the facility first.").strip()
+    lag = [j for j in rows if j["id"] in sent]          # a cancel went: the scheduler had not confirmed them gone
+    never = [j for j in rows if j["id"] not in sent]    # no cancel went: kept, another facility's, or none was sent
+    st.spend_stopped = False if never else None
+    ends = ("End them with " + ", ".join(f"cancel('{j['id']}', 'abort')" for j in rows) + " or "
+            + ", ".join(f"cancel('{x}', 'abort')" for x in envs) + ": a cancel goes through their facility's endpoint, "
+            "so once it is torn down, connect_facility to the facility first.")
+    if not reach and (theirs := user_cancel(rows, sched)):
+        ends = ("No channel from here reaches their scheduler (a facility endpoint's): the user ends them on the "
+                f"login node — {theirs}.")
+    words = []
+    if lag:
+        words.append(f"Spend is NOT confirmed stopped: the cancel went to these before the endpoint went, and the "
+                     f"scheduler had not confirmed them gone — {_jobs_words(app, lag)}"
+                     + (f" ({cancel.unconfirmed})" if cancel is not None and cancel.unconfirmed else "") + ".")
+    if never and choice == "cancel":
+        words.append(f"No cancel was sent ({no_cancel}): these of ours can still bill — {_jobs_words(app, never)}."
+                     if cancel is None else
+                     f"These of ours were not cancelled and can still bill — {_jobs_words(app, never)}.")
+    elif never:
+        lead = ("Kept running, as asked: these Jobs-mode jobs of ours can still bill" if choice == "keep" else
+                "This teardown did not end these Jobs-mode jobs of ours, which can still bill")
+        words.append(f"{lead}: {_jobs_words(app, never)} — each until it ends or its envelope's deadline.")
+    st.notice = f"{prefix}{st.notice or ''} {' '.join(words)}{_admitting(app, envs)} {ends}".strip()
+    return st
+
+
+def _open_hands_words(st: EndpointStatus, n: int) -> EndpointStatus:
+    """A teardown with approved hand submits still open: the jobs they submit are adopted by nothing now (adoption
+    reads the login node, which the teardown removed) — never `down`; the user's own read of the scheduler finds them
+    (the branch's review round 1: a teardown had answered `down` with one open)."""
+    if not n:
+        return st
+    if st.status == "down":
+        st.status = "draining"
+    if st.spend_stopped is not False:
+        st.spend_stopped = None
+    st.notice = (f"{st.notice or ''} {n} approved hand-submit command(s) were still open: the jobs they submit are "
+                 "not adopted, and nothing here reads them now — spend is NOT confirmed stopped. The scheduler shows "
+                 "any (squeue -u $USER / qstat -u $USER); end one with scancel / qdel.").strip()
     return st
 
 

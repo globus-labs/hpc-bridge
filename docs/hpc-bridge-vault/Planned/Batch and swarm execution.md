@@ -665,8 +665,9 @@ stage-A tests changed: the yes now asks first, and the minimum-charge worst case
 - **An envelope's cancel reaches its campaigns** (`jobs.cancel("env-…")`): drain or abort each, never "nothing can
   bill" while a pool can; `reserve_chunk` admits only while the envelope is open, and an open campaign whose envelope
   is not is drained.
-- **`campaigns="keep"`** leaves out of the release's keep scope a campaign whose user endpoint never started, so the
-  session's own block is still stopped.
+- **`campaigns="keep"`** never makes the release refuse: a keep scope whose block requests name no user endpoint spares
+  nothing (`scheduler_ops._scoped_release_cmd`), so the session's own block is still stopped. (Until the stop branch's
+  review round 4 the stop read each kept campaign first, and one not read in time made the release refuse.)
 - **A resume** sends only to the campaign's recorded endpoint (bound elsewhere: refused by name), never rebinds a live
   session's envelope, and first reconciles what the dead server left out: task ids the SDK set late are recorded as
   they appear; after a restart, recorded ids are pulled by REST, unrecorded chunks found through the task groups by
