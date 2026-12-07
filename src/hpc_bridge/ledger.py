@@ -1514,21 +1514,6 @@ class Ledger:
             args += st
         return [dict(r) for r in self._con.execute(q + " order by created_at", args)]
 
-    def rekey_facility(self, old_keys: Iterable[str], new_key: str) -> int:
-        """Move what is recorded under another spelling of one facility — its envelopes, hand submits, campaigns and
-        swarms — to `new_key`, in one transaction: the lookups and the envelope ceiling read one key per facility
-        (context.facility_key). Returns how many rows moved."""
-        olds = sorted({k for k in old_keys if k and k != new_key})
-        if not olds:
-            return 0
-        marks = ",".join("?" * len(olds))
-        moved = 0
-        with self._tx(immediate=True) as c:
-            for table in ("envelope", "hand", "campaign", "swarm"):
-                moved += c.execute(f"update {table} set facility = ? where facility in ({marks})",
-                                   (new_key, *olds)).rowcount
-        return moved
-
     def update_envelope(self, envelope_id: str, **fields: Any) -> None:
         if not fields:
             return

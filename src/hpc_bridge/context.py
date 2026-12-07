@@ -107,13 +107,17 @@ class LeftBehind:
     is out where its check went, so it may bill on there: its clock runs on here — from `since`, over `nodes` — until
     that work has ended (`work`: what `Block.behind_held` held, each read by its own evidence), when it is banked into
     the session's spend to `idle` and the release margin after that end, as a block left is banked to its latest end
-    (warmth._settle_left_behind; review round 4 of the spend clock, N9: it was banked at the leave)."""
+    (warmth._settle_left_behind; review round 4 of the spend clock, N9: it was banked at the leave). `job`, `scheduler`
+    and `mep` say how the user can end it themselves where nothing here can (a facility endpoint: no cancel channel)."""
 
     since: float
     nodes: int
     work: list[Any] = field(repr=False, compare=False)
     idle: float | None = None
     endpoint_id: str | None = None
+    job: str | None = None       # the block's scheduler job, when known
+    scheduler: str = "slurm"
+    mep: bool = False            # let go of on a facility endpoint: no stop of ours ends it
 
 
 @dataclass
@@ -853,8 +857,9 @@ def facility_key(app: AppCtx) -> str:
     """The bound facility, as the envelopes (jobs) and the session's spend (cost) key it: the catalog id of the entry
     connect_facility bound (`bound_entry`), else the catalog id the startup pin resolved to (`pinned_machine`), else
     the facility's own name, else its endpoint id. A pin and a connect to one machine are one facility, however either
-    spelled it — its id, its subject or an alias (review rounds 2 to 4, N3, N6 and the connect's own case); what was
-    recorded under an older key is moved to this one as it binds (jobs.adopt_facility_key). An SSH pin's key is the
+    spelled it — its id, its subject or an alias (review rounds 2 to 4, N3, N6 and the connect's own case). Records an
+    older version keyed by another spelling (a facility endpoint's name, a connect's typed alias) are not read, and
+    nothing rewrites them (review round 5: a rewrite stranded a live older server's records). An SSH pin's key is the
     one it always had: its facility's name is that id."""
     connected = app.bound_entry.id if app.bound_entry is not None else app.machine
     return str(connected or app.pinned_machine or getattr(app.facility, "name", None) or app.state.endpoint_id

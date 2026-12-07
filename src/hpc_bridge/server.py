@@ -242,8 +242,6 @@ async def lifespan(server: FastMCP) -> AsyncIterator[AppCtx]:
         pinned_machine=binding.pinned_id(),   # its facility key, however HPC_BRIDGE_MACHINE spelled it
         reach=REACH,
     )
-    if app.pinned_machine is not None:   # what earlier versions recorded under the facility's own name or the pin's
-        jobmode.adopt_facility_key(app, (getattr(facility, "name", None), config.machine()))
     try:
         yield app
     finally:
@@ -430,18 +428,30 @@ def _fills_spend(tool: Callable[_P, Awaitable[_R]]) -> Callable[_P, Awaitable[_R
     figure is filled here, from the session's real total (cost.with_session_spend), never by the answer's builder. On
     the tools and on the inner `_tool(app, …)` each wraps (what tests and run_batch call); the first fill stands. The
     signature and annotations are the tool's own: FastMCP builds the tool's schema from them. The clocks of blocks let
-    go of while D9's ran on them are settled first (warmth._settle_left_behind), and while D9's clock runs with its
-    earlier work out the answer says why the block is counted (warmth._behind_note)."""
+    go of while D9's ran on them are settled first (warmth._settle_left_behind). While D9's clock runs with its earlier
+    work out, the MCP tool's own answer — never an inner helper's, which the login runner and the stops read and quote
+    (review round 5, F1) — says why the block is counted and what would end it (warmth._behind_note)."""
     @functools.wraps(tool, assigned=(*functools.WRAPPER_ASSIGNMENTS, "__annotations__"))
     async def answered(*args: _P.args, **kwargs: _P.kwargs) -> _R:
         out = await tool(*args, **kwargs)
         if isinstance(out, (ShellOutcome, EndpointStatus, BatchStatus)) and (app := _app_of(args, kwargs)) is not None:
             warmth._settle_left_behind(app)
             with_session_spend(app, out)
-            if (note := warmth._behind_note(app)) is not None and note not in (out.notice or ""):
+            outer = not any(isinstance(a, AppCtx) for a in (*args, *kwargs.values()))   # called with an MCP Context
+            if (outer and (note := warmth._behind_note(app, stop_refused=lambda: _stop_would_refuse(app))) is not None
+                    and note not in (out.notice or "")):
                 out.notice = f"{out.notice} {note}" if out.notice else note
         return out
     return answered
+
+
+def _stop_would_refuse(app: AppCtx) -> bool:
+    """Would stop_endpoint refuse now, for work of ours on the compute block (`_busy_block_refusal`)? A ledger that
+    cannot be read here says it may: the note then names no stop it cannot promise."""
+    try:
+        return _busy_block_refusal(app, app.state.endpoint_id or "", op="stop") is not None
+    except Exception:  # noqa: BLE001 - only the wording of a note rides on it
+        return True
 
 
 @_fills_spend

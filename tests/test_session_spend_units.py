@@ -199,50 +199,84 @@ async def test_the_envelope_ceiling_holds_across_two_spellings_of_one_pin(world,
     assert context.facility_key(second) == context.facility_key(first) == "anvil"
 
 
-async def test_what_a_pin_recorded_under_its_endpoint_name_is_still_its_own(monkeypatch):
-    """Review round 4 (N11): round 3 keyed a pinned facility endpoint by its catalog id, not its endpoint's name, so the
-    envelopes and hand submits an earlier server recorded under the old key were found no more, and the envelope
-    ceiling summed them apart. The stored key moves to the catalog id once, as the pin binds."""
-    from hpc_bridge import binding, context, jobs, ledger
+def _globus1_pin(monkeypatch):
+    """HPC_BRIDGE_MACHINE pins globus1 by its subject: a facility endpoint whose entry names its endpoint glabs-gc."""
+    from hpc_bridge import binding
     from tests.fakes import FakeCatalog, fake_mep_entry
+
+    entry = fake_mep_entry(id="globus1", facility_key="globus")
+    entry = entry.model_copy(update={"compute": entry.compute.model_copy(update={"endpoint_name": "glabs-gc"})})
+    monkeypatch.setenv("HPC_BRIDGE_MACHINE", "globus:globus1")
+    monkeypatch.delenv("HPC_BRIDGE_ENDPOINT_ID", raising=False)
+    monkeypatch.setattr(binding, "make_catalog", lambda: FakeCatalog([entry]))
+
+
+async def test_a_pin_rewrites_nothing_another_server_recorded(monkeypatch):
+    """Review round 5 (F2): round 4 moved what the state dir held under a pin's older spelling (the facility endpoint's
+    name, which 0.1.29 keyed it by) to the catalog id as the pin bound. A server still running that version, on the
+    same state dir, then found its own envelope no more, and its ceiling summed past HPC_BRIDGE_ENVELOPE_MAX. Nothing is
+    rewritten: new records are keyed by the catalog id, and read by it alone (the user's word: older records under
+    another spelling are not this version's concern)."""
+    from hpc_bridge import context, jobs, ledger
 
     led = ledger.Ledger.open()
     led.add_envelope("env-old", facility="glabs-gc", account="hpcb", unit="node-hours", cap=6.0,
                      deadline=time.time() + 3600, approved_by="user", owner=ledger.Owner.here())
     led.add_hand("tok-old", envelope_id="env-old", facility="glabs-gc", session="s", mark_path="/m")
     led.close()
-    entry = fake_mep_entry(id="globus1", facility_key="globus")
-    entry = entry.model_copy(update={"compute": entry.compute.model_copy(update={"endpoint_name": "glabs-gc"})})
-    monkeypatch.setenv("HPC_BRIDGE_MACHINE", "globus:globus1")
-    monkeypatch.delenv("HPC_BRIDGE_ENDPOINT_ID", raising=False)
-    monkeypatch.setattr(binding, "make_catalog", lambda: FakeCatalog([entry]))
+    _globus1_pin(monkeypatch)
     async with server.lifespan(server.mcp) as app:
-        key = context.facility_key(app)
         led = jobs._ledger(app)
-        assert key == "globus1" and [e["id"] for e in led.envelopes(facility=key)] == ["env-old"]
-        assert [h["token"] for h in led.hands(facility=key)] == ["tok-old"]
-        with pytest.raises(ledger.EnvelopeCeiling):              # one facility: 6 open + 8 asked > 10
-            led.add_envelope("env-new", facility=key, account="hpcb", unit="node-hours", cap=8.0,
-                             deadline=time.time() + 3600, approved_by="user", owner=ledger.Owner.here(),
-                             ceiling=10.0, ceiling_unit="node-hours")
+        assert context.facility_key(app) == "globus1"
+        assert [e["id"] for e in led.envelopes(facility="glabs-gc")] == ["env-old"]        # still the older server's
+        assert [h["token"] for h in led.hands(facility="glabs-gc")] == ["tok-old"]
+        assert not led.envelopes(facility="globus1")
+
+
+async def test_a_pinned_server_whose_ledger_is_locked_still_boots(monkeypatch):
+    """Review round 5 (F3): the rewrite opened the ledger at boot, outside any try: a ledger locked by another server
+    (sqlite's `database is locked`) crashed the startup, and an agent sees no tools at all. Booting opens no ledger."""
+    import sqlite3
+
+    from hpc_bridge import batch, context, ledger
+
+    ledger.Ledger.open().close()                                   # a ledger exists in the state dir
+
+    def locked(_app):
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(batch, "ledger_of", locked)
+    _globus1_pin(monkeypatch)
+    async with server.lifespan(server.mcp) as app:
+        assert context.facility_key(app) == "globus1"
 
 
 @pytest.mark.parametrize("spelling", ["access:anvil", "purdue-anvil"])
-async def test_a_connect_by_any_spelling_is_keyed_by_its_catalog_id(spelling):
+async def test_a_connect_by_any_spelling_is_keyed_by_its_catalog_id(spelling, monkeypatch):
     """Review round 4 (N6's root, for a connect): connect_facility keyed the binding by the name as typed, so a connect
-    by its subject or an alias split HPC_BRIDGE_ENVELOPE_MAX from one by its id. Keyed by the entry it resolved to —
-    and what an earlier connect by that spelling recorded moves to that key with it."""
-    from hpc_bridge import context, jobs, ledger
+    by its subject or an alias split HPC_BRIDGE_ENVELOPE_MAX from one by its id. Keyed by the entry it resolved to.
+    Review round 5 (F2, F3): round 4 also moved what the state dir held under the typed spelling to that key, in the
+    middle of the binding — a locked ledger there raised and left the facility half bound, and the move stranded
+    another live server's records. A connect rewrites nothing, and opens no ledger."""
+    import sqlite3
+
+    from hpc_bridge import batch, context, ledger
     from tests.fakes import fake_entry
 
     app = AppCtx(facility=FakeFacility(), profile=Profile())
-    led = jobs._ledger(app)
+    led = ledger.Ledger.open()
     led.add_envelope("env-typed", facility=spelling, account="hpcb", unit="node-hours", cap=6.0,
                      deadline=time.time() + 3600, approved_by="user", owner=ledger.Owner.here())
+
+    def locked(_app):
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(batch, "ledger_of", locked)
     async with app.lock:
         await connect._rebind(app, spelling, fake_entry(id="anvil", facility_key="access"), FakeFacility())
-    assert context.facility_key(app) == "anvil"
-    assert [e["id"] for e in led.envelopes(facility="anvil")] == ["env-typed"]
+    assert context.facility_key(app) == "anvil" and app.terms_origin is not None   # bound whole
+    assert [e["id"] for e in led.envelopes(facility=spelling)] == ["env-typed"]       # left where it was
+    led.close()
 
 
 def test_a_charge_factor_of_0_is_the_users_word_that_it_is_free(monkeypatch):

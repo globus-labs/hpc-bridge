@@ -36,7 +36,9 @@ each is reset in one line:
   future, its endpoint, and the ledger row it is (batch, index, attempt). It ends on evidence only (its future, or the
   ledger row moved on; review round 4 of the spend clock, N8). `LeftBehind` / `AppCtx.left_behind`: a block let go
   of while D9's clock ran on it with that work still out — from when, how many nodes, the work, the idle window, the
-  endpoint — counted to now by [[cost]] until the work ends ([[warmth]] `_carry_behind`, `_settle_left_behind`).
+  endpoint, and the block's job, scheduler and whether it was a facility endpoint's (`mep`: no stop of ours ends it
+  there, so the note names the user's own cancel) — counted to now by [[cost]] until the work ends ([[warmth]]
+  `_carry_behind`, `_settle_left_behind`).
 - `reap` (`Reap`): why the block is presumed or known gone (`why`), whether the agent was `told`, and whether a check
   found it (`kicked`). `_mark_reaped` sets `Reap(why, kicked=…)`; a confirmation sets `Reap()`.
 - `switch` (`Switch`): what a switch since the last confirmation left (`terms`, `left`, `reap_terms`, `size_moved`,
@@ -60,10 +62,10 @@ names its endpoint (`compute.endpoint_name`, the facility's name) and a connect 
 facilities, and the factor was dropped. Round 2 keyed the pin by its spelling, which split one machine into two keys
 (round 3, N6): `HPC_BRIDGE_ENVELOPE_MAX` sums per key, so two servers pinned by two spellings went past it, and the
 envelopes an SSH pin had recorded (its facility's name is its catalog id) were stranded. The resolved id moves no SSH
-pin's key. Round 4 keyed a connect by its entry's id too (a connect by an alias was a key of its own), and moves what
-older keys recorded — a facility pin's endpoint name, a connect's typed spelling — to the catalog id once, as the
-binding binds ([[jobs]] `adopt_facility_key`, [[ledger]] `rekey_facility`; N11), so nothing is stranded. [[cost]]
-`_factor` prices the figure only while one facility is in it.
+pin's key. Round 4 keyed a connect by its entry's id too (a connect by an alias was a key of its own). The keys
+changed with it: what an older version recorded under another spelling (a facility pin's endpoint name, a connect's
+typed spelling) is not read, and nothing rewrites it (round 5 dropped round 4's move of those records: it stranded a
+live older server's). [[cost]] `_factor` prices the figure only while one facility is in it.
 
 **Configs read from the cache (2026-10-29).** `AppCtx.from_cache` marks the facility ids whose `session_facilities`
 config the cache rung read from `facilities.json` (id → the `ssh_host` the call named, None when found under the id). It

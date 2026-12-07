@@ -64,6 +64,7 @@ from .context import (
     _idle_release_s,
     _left_state,
     _supported_shapes,
+    scheduler_of,
 )
 from .cost import (
     _bank_warm_interval,
@@ -318,7 +319,8 @@ def _carry_behind(app: AppCtx, shape: str, rt: ShapeRuntime) -> None:
     else:
         app.left_behind.append(LeftBehind(since=rt.warm_since, nodes=_block_nodes(rt, app),
                                           work=list(blk.behind_held), idle=_idle_window(app),
-                                          endpoint_id=app.state.endpoint_id))
+                                          endpoint_id=app.state.endpoint_id, job=blk.job, scheduler=scheduler_of(app),
+                                          mep=not _has_login_shape(app)))
     rt.warm_since = None
 
 def _settle_left_behind(app: AppCtx) -> None:
@@ -350,13 +352,19 @@ def _end_left_behind(app: AppCtx, eid: str | None) -> None:
     app.left_behind = kept
 
 def _work_words(app: AppCtx, work: list[EarlierWork]) -> tuple[str, str]:
-    """(what, what ends it) for D9's earlier work, as `_behind_note` says them."""
+    """(what, what says when it ends) for D9's earlier work, as `_behind_note` says them. `poll_task` is named only for
+    a task the agent can still poll for its end: its handle is here and its result has not come back (review round 5,
+    F1: a result the client lost reads `failed` to a poll while its task runs on)."""
     names = {id(h): tid for tid, h in app.tasks.items()}
     what, ends = [], []
     for w in work:
-        if isinstance(w, TaskHandle) and (tid := names.get(id(w))) is not None:
+        tid = names.get(id(w)) if isinstance(w, TaskHandle) else None
+        if isinstance(w, TaskHandle) and tid is not None and not w.future.done():
             what.append(f"task {tid!r}")
             ends.append(f"poll_task({tid!r}) says when")
+        elif isinstance(w, TaskHandle) and tid is not None:
+            what.append(f"task {tid!r} (its result was lost on the way back here, and it runs on: no poll can say "
+                        "when it ends)")
         elif isinstance(w, TaskHandle):
             what.append(f"the task running {w.command[:60]!r} (let go of here: its result can no longer be polled)")
         elif isinstance(w, LetGoRow):
@@ -366,31 +374,56 @@ def _work_words(app: AppCtx, work: list[EarlierWork]) -> tuple[str, str]:
             what.append("a command still inside its sync-wait, or a batch row")
     return ", ".join(dict.fromkeys(what)), "; ".join(dict.fromkeys(ends))
 
-def _behind_note(app: AppCtx) -> str | None:
+def _cancel_words(job: str | None, scheduler: str) -> str:
+    """The user's own way to end a block of ours where hpc-bridge has none (a facility endpoint): its job's cancel, run
+    in their own terminal on the facility."""
+    cancel, listing = ("qdel", "qstat -u $USER") if scheduler == "pbs" else ("scancel", "squeue -u $USER")
+    if job:
+        return f"`{cancel} {job}` in their own terminal on the facility"
+    return f"`{cancel} <job>` in their own terminal on the facility (its job is not known here: `{listing}` lists it)"
+
+def _behind_note(app: AppCtx, *, stop_refused: Callable[[], bool]) -> str | None:
     """While D9's clock runs with its earlier work out — on the bound compute block, or on one let go of
-    (`AppCtx.left_behind`) — what every answer carrying session_spend says (server._fills_spend): the block is counted
-    from its confirmation though nothing has answered on it, because that work (named) is still out where its check
-    went, and what ends that (review round 4, N8: the figure grew on a block that read provisioning, and no answer said
-    why). None otherwise."""
+    (`AppCtx.left_behind`) — what every MCP answer carrying session_spend says (server._fills_spend, at the tool
+    boundary only): the block is counted from its confirmation though nothing has answered on it, because that work
+    (named) is still out where its check went, and what ends it — a way that would (review round 4, N8: the figure
+    grew on a block that read provisioning, and no answer said why; review round 5, F1). On an SSH endpoint a stop
+    releases the block, unless the stop would refuse (`stop_refused`: server._busy_block_refusal), when a teardown is
+    the way; on a facility endpoint nothing here can end it, and the user can, with the block's cancel. None
+    otherwise."""
     parts = []
     rt = app.shapes.get(DEFAULT_SHAPE)
     if (rt is not None and rt.warm_since is not None and rt.block.behind_from is not None and rt.block.since is None
             and (work := _earlier_block_work(app, DEFAULT_SHAPE, rt))):
         what, ends = _work_words(app, work)
-        how = (" — teardown_endpoint ends it all (stop_endpoint refuses while a task of ours still runs)"
-               if _has_login_shape(app)
-               else " — nothing here can cancel it on a facility endpoint")
+        if not _has_login_shape(app):
+            way = (f"hpc-bridge cannot end it on a facility endpoint (a stop lets the block go, still counted): the "
+                   f"user can, with {_cancel_words(rt.block.job, scheduler_of(app))}, though this figure counts it "
+                   "until that work ends")
+        elif stop_refused():
+            way = ("stop_endpoint refuses while a task, call or batch row of ours runs on the block, and "
+                   "teardown_endpoint ends it at once (it deletes the endpoint)")
+        else:
+            way = "stop_endpoint ends it: it releases the block"
         parts.append(f"The compute block is counted from its confirmation in session_spend, though nothing has "
                      f"answered on it yet: {what}, sent on an earlier block, is still out on this endpoint, and the "
-                     f"block's check can queue behind it while the block bills. That ends when that work does"
-                     f"{f' ({ends})' if ends else ''} or the block answers{how}.")
+                     f"block's check can queue behind it while the block bills. It is counted until that work ends"
+                     f"{f' ({ends})' if ends else ''} or the block answers; {way}.")
     for b in app.left_behind:
-        if out := [w for w in b.work if _still_out(app, w)]:
-            what, ends = _work_words(app, out)
-            parts.append(f"A block let go of on endpoint {b.endpoint_id} is counted from its confirmation in "
-                         f"session_spend too: {what}, sent on an earlier block, is still out there, and its check can "
-                         f"queue behind it — counted until that work ends{f' ({ends})' if ends else ''}, then to its "
-                         "idle window after.")
+        if not (out := [w for w in b.work if _still_out(app, w)]):
+            continue
+        what, ends = _work_words(app, out)
+        until = f"until that work ends{f' ({ends})' if ends else ''}, then to its idle window after"
+        if b.mep:   # no stop of ours ends it there (no cancel channel), and the user's own cancel is not seen here
+            blind = "end that block from here" if ends else "end that block, nor see that work end, from here"
+            way = (f"hpc-bridge cannot {blind}, so it is counted on {until} — an over-count once the block has gone: "
+                   f"the user can end it with {_cancel_words(b.job, b.scheduler)}, which this figure does not see")
+        else:
+            back = "" if b.endpoint_id == app.state.endpoint_id else " (connect_facility back to it first)"
+            way = f"it is counted {until}, or until a stop_endpoint or teardown_endpoint there releases it{back}"
+        parts.append(f"A block let go of on endpoint {b.endpoint_id} is counted from its confirmation in "
+                     f"session_spend too: {what}, sent on an earlier block, is still out there, and its check can "
+                     f"queue behind it; {way}.")
     return " ".join(parts) or None
 
 def _drain_shape_tasks(app: AppCtx, shape: str) -> None:

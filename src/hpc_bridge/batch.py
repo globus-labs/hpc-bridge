@@ -2772,7 +2772,7 @@ async def _evidence_for(app: AppCtx, run: _Run, job: str, keys: list[tuple[int, 
     full = f"the block (job {job}) ended under the batch — {why}"
     if not on_bound:
         return
-    if job == run.block_job and rt is not None:
+    if rt is not None and job in (run.block_job, rt.block.job):   # (`run.block_job` may still name the earlier block)
         if app.shapes.get("compute") is rt and rt.reap.why is None:
             warmth._mark_reaped(app, rt, full, warmth._release_bound(app, "compute", rt), kicked=False)
         retire_all(app, rt, full)

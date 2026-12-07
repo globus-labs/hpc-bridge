@@ -23,6 +23,7 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import time
+from types import SimpleNamespace
 
 import pytest
 
@@ -39,11 +40,19 @@ _REJECTED = CanaryResult(ok=False, error="Failed to start block 0: sbatch: error
                                           "Invalid account or account/partition combination specified")
 
 
-async def _left_task_world(ended_by: str):
+class _ToolCtx(_Ctx):
+    """An MCP Context as the tools themselves get one (the boundary, `server._fills_spend`): its session's AppCtx."""
+
+    def __init__(self, app):
+        self.request_context = SimpleNamespace(lifespan_context=app)
+
+
+async def _left_task_world(ended_by: str, *, mep: bool = False):
     """A confirmed block runs `python train.py` past the sync-wait, and that block ends while it runs: a stop's release
     step drops the shape (the P4 scenario: a teardown's release while the call waits), or a reap replaces the block. The
-    task is still out on the endpoint. Returns (app, the runtime it was sent on, the shared runner, its answer)."""
-    app, rt, runner = _app(timeout=0.3)
+    task is still out on the endpoint (`mep`: a facility endpoint's). Returns (app, the runtime it was sent on, the
+    shared runner, its answer)."""
+    app, rt, runner = _app(mep=mep, timeout=0.3)
     call = asyncio.ensure_future(server._heartbeat(_Ctx(), _run_shell(app, "python train.py", agent_call=True),
                                                    "run_shell"))
     await _until(lambda: rt.inflight == 1)
@@ -251,7 +260,7 @@ async def test_the_clock_behind_a_task_that_never_resolves_runs_on_and_says_so()
         for owner, name in ((new, "warm_since"), (new, "confirmed_at"), (new.block, "behind_from"), (h, "submitted_at")):
             setattr(owner, name, getattr(owner, name) - shift)
         assert warmth._overdue(h)
-        up = await _ensure_endpoint_up(app, shape="compute")
+        up = await server.ensure_endpoint_up(_ToolCtx(app), shape="compute")   # the MCP tool's answer
         assert up.status == "provisioning" and new.warm_since == new.confirmed_at and new.block.behind_until is None
         assert up.session_spend is not None and up.session_spend >= 10 * warmth._block_nodes(new, app)
         assert tid in (up.notice or "") and "poll_task" in (up.notice or "")
@@ -749,14 +758,17 @@ async def test_while_the_clock_runs_behind_earlier_work_each_answer_says_why_and
     # N8: the figure grew on a block that read provisioning, and no answer said why. Each answer that carries
     # session_spend names the earlier block's task still out and what ends that — while it is out, and only then.
     app, _new, runner = await _behind_world()
+    ctx = _ToolCtx(app)
     try:
         ((tid, _h),) = [(t, h) for t, h in app.tasks.items() if not h.future.done()]
-        for answer in (await _ensure_endpoint_up(app, shape="compute"), await _poll_task(app, tid)):
+        for answer in (await server.ensure_endpoint_up(ctx, shape="compute"), await server.poll_task(tid, ctx)):
             said = answer.notice or ""
             assert "counted from its confirmation" in said and f"poll_task({tid!r})" in said, said
-            assert "teardown_endpoint" in said, said     # what ends it on SSH (a stop refuses while it runs)
+            # its handle is live here, so a stop would refuse (round 5, F1: the way named is one that would end it)
+            assert "stop_endpoint refuses" in said and "teardown_endpoint ends it" in said, said
+            assert (await server.stop_endpoint(ctx)).status == "up"
         runner.settle()
-        done = await _poll_task(app, tid)
+        done = await server.poll_task(tid, ctx)
         assert done.phase == "complete" and "counted from its confirmation" not in (done.notice or "")
     finally:
         runner.settle()
@@ -885,12 +897,13 @@ async def test_word_that_an_earlier_blocks_job_ended_leaves_the_confirmed_block_
     assert not app.ledger.retired(app.state.endpoint_id, batch.uec_hash(rt))   # the confirmed block's config stays
 
 
-async def test_word_that_the_confirmed_blocks_own_job_ended_still_reaps_it(monkeypatch):
+@pytest.mark.parametrize("stale", [False, True])
+async def test_word_that_the_confirmed_blocks_own_job_ended_still_reaps_it(monkeypatch, stale):
     # The other side of N10's rule: rows this process never sent (a dead server's: no block record of theirs here) on
     # the confirmed block's own job (`Block.job`) — that job ending IS the block's end: it is reaped and the batch
-    # pauses, as before. (A guard on round 4's own gate: it passes on 186c876.)
-    from types import SimpleNamespace
-
+    # pauses, as before. (A guard on round 4's own gate: it passes on 186c876.) Review round 5: with the run's own note
+    # of its block job stale (`stale`: it still names an earlier block until the next admission), the block was not
+    # reaped there — only the batch paused, until a later check found it gone. Reaped at once (red on 1f341b7).
     from hpc_bridge import batch
     from tests.test_batch_phase1 import _batch_app, _start
 
@@ -909,6 +922,8 @@ async def test_word_that_the_confirmed_blocks_own_job_ended_still_reaps_it(monke
     run = app.batches[out.batch_id]
     run.sent_block.clear()   # as a dead server's rows: no block record of theirs in this process…
     run.sent_job.clear()     # …and their job read from the ledger's record
+    if stale:
+        run.block_job = "099"
     app.ledger._con.execute("update task set sent_job = '101', admitted_at = admitted_at - 600 where batch_id = ? "
                             "and state = 'in_flight'", (out.batch_id,))
     await batch.tick(app, out.batch_id)
@@ -916,3 +931,93 @@ async def test_word_that_the_confirmed_blocks_own_job_ended_still_reaps_it(monke
     b = app.ledger.batch(out.batch_id)
     assert b["state"] == "needs_confirmation" and "reaped" in b["pause_reason"]   # paused: the user's yes is owed
     assert app.ledger.retired(app.state.endpoint_id, batch.uec_hash(rt))
+
+
+# ---- review round 5 (written failing first on 1f341b7) ---------------------------------------------------------------
+
+@pytest.mark.usefixtures("released")
+async def test_where_a_stop_would_end_the_clock_the_note_names_the_stop():
+    # F1 (R5A): a poll that found the manager offline let the earlier task's handle go (`Block.behind_held` keeps it).
+    # A stop refuses only for work it sees — a live handle, a call in its sync-wait, a batch row — so here a stop
+    # releases the block and ends the clock. The note said the stop refuses and named a teardown, which deletes the
+    # endpoint.
+    from hpc_bridge import cost
+
+    app, _rt, runner, out = await _left_task_world("reap")
+    ctx = _ToolCtx(app)
+    try:
+        runner._canary = _TIMEOUT
+        assert (await _ensure_endpoint_up(app, shape="compute", confirm_spend=True)).status == "provisioning"
+        app.facility.workers = 0
+        await _poll_task(app, out.task_id)                            # orphaned: its handle let go of here
+        app.facility.workers = 1
+        said = (await server.ensure_endpoint_up(ctx, shape="compute")).notice or ""
+        assert "counted from its confirmation" in said and "stop_endpoint ends it" in said, said
+        assert "teardown_endpoint" not in said and "poll_task(" not in said, said
+        st = await server.stop_endpoint(ctx)
+        assert st.status == "down", st
+        first = cost._total_session_spend(app)
+        await asyncio.sleep(0.05)
+        assert cost._total_session_spend(app) == first                # the stop ended it, as the note said
+    finally:
+        runner.settle()
+
+
+async def test_a_task_whose_result_the_client_lost_is_never_named_for_a_poll():
+    # F1 (R5B): its future failed on the client's side alone (the SDK's result watcher quit), so the task runs on and
+    # stays earlier work — and the note said poll_task says when it ends, while a poll answers `failed` at once. It is
+    # named for what it is, with a way that ends it: a stop (it holds none).
+    app, _rt, runner, out = await _left_task_world("reap")
+    ctx = _ToolCtx(app)
+    try:
+        h = app.tasks[out.task_id]
+        h.future.task_id = out.task_id
+        h.future.set_exception(RuntimeError("SDK thread quit unexpectedly."))
+        runner._canary = _TIMEOUT
+        assert (await _ensure_endpoint_up(app, shape="compute", confirm_spend=True)).status == "provisioning"
+        for _ in range(2):                                            # before a poll, and after one
+            said = (await server.ensure_endpoint_up(ctx, shape="compute")).notice or ""
+            assert "counted from its confirmation" in said and "stop_endpoint ends it" in said, said
+            assert "poll_task(" not in said, said
+            await server.poll_task(out.task_id, ctx)
+    finally:
+        runner.settle()
+
+
+async def test_the_note_rides_the_mcp_answer_alone():
+    # F1 (b): `_fills_spend` wraps the inner `_tool(app, …)` helpers too — among them the login runner's `_run_shell`,
+    # whose outcome a stop reads and quotes — so internal outcomes carried the note, and a stop's answer quoted it. Only
+    # the MCP tool's own answer says it, once.
+    app, _new, runner = await _behind_world()
+    try:
+        ((tid, _h),) = [(t, h) for t, h in app.tasks.items() if not h.future.done()]
+        for inner in (await _ensure_endpoint_up(app, shape="compute"), await _poll_task(app, tid)):
+            assert "counted from its confirmation" not in (inner.notice or ""), inner.notice
+        outer = await server.ensure_endpoint_up(_ToolCtx(app), shape="compute")
+        assert (outer.notice or "").count("counted from its confirmation") == 1, outer.notice
+    finally:
+        runner.settle()
+
+
+async def test_a_block_left_on_a_facility_endpoint_says_it_counts_on_and_how_the_user_ends_it():
+    # F1 (c): a block a facility endpoint's re-bind, stop or detach let go of while D9's clock ran on it has nothing to
+    # end it here if its earlier work never resolves (no cancel channel there, no stop of ours ends it), while the note
+    # said it was counted "until that work ends". It says what is true — hpc-bridge can neither end the block nor see
+    # that work end, so it is counted on — and the user's own way: the block job's cancel on the facility.
+    from hpc_bridge import connect
+    from tests.fakes import FakeFacility, fake_entry
+
+    app, _rt, runner, _out = await _left_task_world("reap", mep=True)
+    try:
+        runner._canary = _TIMEOUT
+        assert (await _ensure_endpoint_up(app, shape="compute", confirm_spend=True)).status == "provisioning"
+        said = (await server.status_tool(_ToolCtx(app))).notice or ""   # bound to it: no stop of ours ends it either
+        assert "cannot end it on a facility endpoint" in said and "scancel <job>" in said, said
+        async with app.lock:
+            await connect._rebind(app, "polaris", fake_entry(id="polaris", facility_key="alcf"), FakeFacility())
+        said = (await server.status_tool(_ToolCtx(app))).notice or ""
+        assert "cannot end that block, nor see that work end" in said and "counted on" in said, said
+        assert "scancel <job>" in said and "squeue -u $USER" in said, said
+        assert len(app.left_behind) == 1                              # (counted on its own record, as round 4 has it)
+    finally:
+        runner.settle()

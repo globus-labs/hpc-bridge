@@ -24,7 +24,7 @@ import sys
 import time
 from dataclasses import dataclass
 
-from . import binding, config, earlier, jobs, login_gate, reach, warmth
+from . import binding, config, earlier, login_gate, reach, warmth
 from .catalog.entry import CatalogEntry
 from .catalog.parsers import PARSERS
 from .context import (
@@ -732,10 +732,7 @@ async def _rebind(app: AppCtx, facility: str, entry: CatalogEntry, fac) -> _Rebo
     app.facility = fac
     app.bound_entry = entry   # what this binding was built from: only its pending config may be committed as proven
     app.dropped_binding = None  # a new facility object: what a dropped config's bring-up refused is behind it
-    app.machine = facility
-    # keyed by the entry's catalog id (facility_key), whichever spelling was typed: what this state dir recorded under
-    # that spelling, the entry's subject, or its facility's own name (an earlier version's key) moves to it
-    jobs.adopt_facility_key(app, (facility, entry.subject, getattr(fac, "name", None)))
+    app.machine = facility   # (the records are keyed by the entry's catalog id, whichever spelling was typed)
     # where this binding's default partition and account come from, for every block's terms (BlockTerms)
     app.terms_origin = binding._terms_origin(entry, discovered=_discovered_partition(app, facility, entry))
     # The session-shell root follows the bound facility — else run_shell would use the local
