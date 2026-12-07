@@ -21,7 +21,7 @@ import time
 
 import pytest
 
-from hpc_bridge import connect, cost, server, warmth
+from hpc_bridge import connect, cost, scheduler_ops, server, warmth
 from hpc_bridge.context import AppCtx, ShapeRuntime
 from hpc_bridge.models import BatchStatus, EndpointStatus, ShellOutcome
 from hpc_bridge.profile import Profile
@@ -441,6 +441,33 @@ async def test_an_ssh_re_bind_banks_the_block_it_leaves_to_its_release_bound():
         await connect._rebind(app, "polaris", fake_entry(id="polaris", facility_key="alcf"), FakeFacility())
     banked = cost._total_session_spend(app) * 3600 / warmth._block_nodes(rt, app)
     assert banked >= bound - started - 1, banked                 # it said ≈ 300 s
+
+
+@pytest.mark.parametrize("confirmed", [False, True], ids=["unconfirmed", "confirmed"])
+async def test_an_ssh_stop_whose_release_is_not_confirmed_banks_the_block_to_its_release_bound(monkeypatch, confirmed):
+    """Review round 6: an SSH stop whose release is not confirmed (`draining`: a cold channel, a refused cancel, out of
+    time) may leave the block idling on to its idle bound — it was banked to the stop's instant, so every later answer
+    carried less than the block can bill. Banked to its latest end, as a re-bind banks the block it leaves; a confirmed
+    release still banks to the stop."""
+    from tests.test_spend_gate_holes import _warm as _ssh_warm
+
+    async def release(_app, _eid, *_rest, **_kw):
+        return (True, "released 1 block") if confirmed else (False, "login channel cold")
+
+    monkeypatch.setattr(scheduler_ops, "_release_blocks_over_login", release)
+    app = await _ssh_warm()
+    rt = app.shapes["compute"]
+    _age(rt, 300)                                                # 300 s billed, inside its 600 s idle window
+    started, bound = rt.warm_since, warmth._release_bound(app, "compute", rt)
+    assert started is not None and bound is not None and bound > time.monotonic()
+    st = await server._stop_endpoint(app)
+    assert (st.status == "draining") is not confirmed, st.notice
+    banked = cost._total_session_spend(app) * 3600 / warmth._block_nodes(rt, app)
+    if confirmed:
+        assert banked == pytest.approx(time.monotonic() - started, abs=2), banked   # the block is gone: to the stop
+    else:
+        assert banked >= bound - started - 1, banked             # it said ≈ 300 s
+    assert (await server._status(app)).session_spend == pytest.approx(cost._total_session_spend(app), abs=1e-6)
 
 
 @_FACTORS

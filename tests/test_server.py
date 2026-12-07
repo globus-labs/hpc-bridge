@@ -1945,9 +1945,14 @@ async def test_a_block_that_answered_a_check_after_the_last_cancel_is_not_down(m
         return ShellOutcome(phase="complete", exit_code=0, stdout="released none\n", block_state="warm")
 
     monkeypatch.setattr(server, "_run_shell", run)
+    rt = app.shapes["compute"]
     res = await _stop_endpoint(app)
     assert calls["release"] == 2 and res.status == "draining" and res.spend_stopped is not True
     assert "a block came up and answered a check of hpc-bridge's after this stop's last cancel began" in res.notice
+    # …and that block, up now, may idle on to its idle bound: counted there, not to the stop's instant (review round 6)
+    from hpc_bridge import cost, warmth
+    idle = warmth._idle_window(app)
+    assert idle and cost._total_session_spend(app) * 3600 / warmth._block_nodes(rt, app) >= idle
 
 
 async def test_a_connect_away_from_an_endpoint_with_a_check_queued_says_so(monkeypatch):

@@ -2422,10 +2422,15 @@ async def _drop_compute_shape(app: AppCtx) -> float:
     async with app.lock:
         return _drop_compute_shape_locked(app)
 
-def _drop_compute_shape_locked(app: AppCtx) -> float:
+def _drop_compute_shape_locked(app: AppCtx, *, released: bool = True) -> float:
     """_drop_compute_shape for a caller that already holds app.lock — a stop that must check what holds the block and
-    drop it in ONE locked step, so no dispatch can be counted in between."""
+    drop it in ONE locked step, so no dispatch can be counted in between. `released` False: an SSH stop that could
+    not confirm the block gone (a cold channel, a refused cancel, out of time, or a block that came up after its last
+    cancel), so the block may idle on — banked to its latest end, beyond now when that is still ahead, as a re-bind
+    banks the block it leaves (`_leave_block`; review round 6: it was banked to the stop's instant)."""
     compute = app.shapes.get(DEFAULT_SHAPE)
+    if compute is not None and not released:
+        _leave_block(app, DEFAULT_SHAPE, compute, how="stop", remember=False)
     until = _presumed_release_at(app, DEFAULT_SHAPE, compute) if compute is not None else None
     _drain_shape_tasks(app, DEFAULT_SHAPE)  # the released block's poll handles are now dead
     compute = app.shapes.pop(DEFAULT_SHAPE, None)

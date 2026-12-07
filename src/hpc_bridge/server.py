@@ -2029,7 +2029,9 @@ async def _stop_endpoint_blocks(app: AppCtx) -> EndpointStatus:
             return _draining(app, eid, _unconfirmed_notice("reached_block", detail=detail, what=what, action=action))
         # A worker answered a check of another call AFTER this stop's last cancel began: that block is up now.
         up_late = _answered_since(app.shapes.get(DEFAULT_SHAPE), settled.released_at)
-        warmth._drop_compute_shape_locked(app)  # its spend stays in the session total, its checks with the endpoint
+        # its spend stays in the session total (to its latest end where the block may still be up), its checks with
+        # the endpoint
+        warmth._drop_compute_shape_locked(app, released=confirmed and not up_late)
         if confirmed:  # the release cancelled every pilot of this endpoint: a re-bind names none (an unconfirmed one —
             app.ssh_left.pop(eid, None)  # a cold channel, a refused qdel, out of time — may have left a held one)
             warmth._end_left_behind(app, eid)   # …and a block left there behind earlier work ended with them

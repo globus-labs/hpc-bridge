@@ -394,10 +394,11 @@ installed plugin only when that version changes); git tags mark releases.
 - **`session_spend` is in node-hours by default, names its unit, and is the whole session's** (the user's decision
   #8 of 2026-12-06: the modelling review's M2 D1 and D2; vault `Modules/cost.md`, `models.md`, `server.md`,
   `warmth.md`, `connect.md`, `context.md`, `Concepts/Cost control.md`, `Reference/Configuration.md`; proofs
-  `tests/test_session_spend_units.py`, 34 tests: the first 19 red on edeab7a, review round 1's 5 red on 91973c9,
+  `tests/test_session_spend_units.py`, 36 tests: the first 19 red on edeab7a, review round 1's 5 red on 91973c9,
   with one of the first 19 extended and red there too, review round 2's 1 red on 8087ab3, review round 3's 5 red
-  on 25d2c22, review round 4's 3 red on 186c876 — round 5 replaced one and turned the other two round — and review
-  round 5's 4 red on 1f341b7).
+  on 25d2c22, review round 4's 3 red on 186c876 — round 5 replaced one and turned the other two round — review
+  round 5's 4 red on 1f341b7, and review round 6's 1 red on 1ebeaa6, with 1 guard, and one stop test of
+  `tests/test_server.py` extended and red there too).
   - No registry facility sets `HPC_BRIDGE_CHARGE_FACTOR`, so on every real facility the figure was null ("not known")
     once a billed block had run: the whole spend clock told the agent one bit. With no factor it is now the session's
     node-hours: each block's nodes × the hours it was held, counted from the first proof it was up (a worker
@@ -441,7 +442,11 @@ installed plugin only when that version changes); git tags mark releases.
     detach keep the binding's blocks in `AppCtx.released_spend` (`warmth._drop_all_shapes`), which nothing clears now.
     The block a re-bind leaves on an SSH endpoint is banked to its latest end, its idle window plus 65 s, as a
     facility endpoint's is (`warmth._leave_block(remember=False)`). A re-bind cancels nothing there either, and it
-    had been banked to the re-bind's instant (review round 1).
+    had been banked to the re-bind's instant (review round 1). So is the block an SSH stop drops when it cannot
+    confirm the block gone (review round 6): its release not confirmed (a cold channel, a refused cancel, out of
+    time), or a block that came up after its last cancel. Both answer `draining`, and the block may idle on; it had
+    been banked to the stop's instant (`warmth._drop_compute_shape_locked(released=False)`). A confirmed release still
+    banks to the stop.
     So a teardown and a detach no longer carry a figure of their own read before the reset (`_BY_HAND` is the
     boundary alone). A block of one endpoint confirmed again after a bind elsewhere and back can count its earlier
     tail twice (`billed_to` is dropped on a bind elsewhere): over, never under.
@@ -456,7 +461,8 @@ installed plugin only when that version changes); git tags mark releases.
     billed yet, + "HPC_BRIDGE_CHARGE_FACTOR prices a node-hour of one facility, and this session has billed on
     another: once a block bills here, session_spend counts the whole session in node-hours." A factor set, after a
     second facility's block has billed: `session_spend` × the factor in `"billing units"` → node-hours in
-    `"node-hours"`. After an SSH re-bind: the left block's bank to now → to its idle bound. The stop notice's "A block
+    `"node-hours"`. After an SSH re-bind, or an SSH stop that cannot confirm the block gone: the left block's bank to
+    now → to its idle bound. The stop notice's "A block
     left earlier was counted in the spend reported when it was left." → "A block left earlier is still in
     session_spend, counted to the end named when it was left."
 - **The spend follow-ups' small cleanups** (internal; no behaviour change). A connect with details= no longer tests
