@@ -814,10 +814,12 @@ async def stop_cold(app: AppCtx, stop: Stopper, ask: Asker | None = None,
     theirs — even when none can be reached — before anything is changed anywhere.
 
     `stop` and `ask` get the scratch and when this stop's budget starts: once its setup is done — the session's lock,
-    then each endpoint's facility, login and read of another machine's records (`_target`) — which takes at most
-    `setup_s` (the branch's review round 4: the budget had started before it, so a slow setup left the ask's and the
-    Jobs-mode step's reads no time, and nothing bounded the setup). An endpoint whose setup did not finish in it, or
-    every one while the lock is held past it, is named as not reached (never stopped blind, never `down`)."""
+    then each endpoint's facility, login and read of another machine's records (`_target`), all of them side by side —
+    which takes at most `setup_s` from the call's start (the branch's review round 4: the budget had started before it,
+    so a slow setup left the ask's and the Jobs-mode step's reads no time, and nothing bounded the setup; round 5: one
+    after another, one slow endpoint's setup had left every later one no time). An endpoint whose setup did not finish
+    in it (or raised), or every one while the lock is held past it, is named as `_target` names it (`_not_reached`):
+    another server's block as that server's, the rest as not reached — never stopped blind, never `down`."""
     until = None if setup_s is None else time.monotonic() + setup_s
     rows, whose, problem = _to_stop(app)
     if problem is not None:
@@ -828,25 +830,16 @@ async def stop_cold(app: AppCtx, stop: Stopper, ask: Asker | None = None,
     try:   # (a free lock is taken at once, whatever is left: no wait to bound)
         await (asyncio.wait_for(app.lock.acquire(), _setup_left(until)) if app.lock.locked() else app.lock.acquire())
     except TimeoutError:
-        return _combined([_unreachable([_block(r, verified=False) for r in recs], recs[-1].get("facility"), eid,
-                                       _host(recs), _LOCK_HELD) for eid, recs in by_eid.items()])
-    targets: list[_Target] = []
+        return _combined([_not_reached(eid, recs, whose, _LOCK_HELD) for eid, recs in by_eid.items()])
+    targets = [_Target(eid, recs) for eid, recs in by_eid.items()]
     try:
         if app.state.endpoint_id is not None:
             return None
-        for eid, recs in by_eid.items():
-            t = _Target(eid, recs)
-            targets.append(t)
-            try:
-                await asyncio.wait_for(_target(app, t, whose, login_of), _setup_left(until))
-            except TimeoutError:
-                if t.scratch is not None:
-                    await _close(t.scratch)
-                    t.scratch = None
-                t.part = _unreachable([_block(r, verified=False) for r in t.recs], recs[-1].get("facility"), eid,
-                                      _host(recs), _SETUP_OUT)
+        # side by side, each within what is left of the setup's time: one endpoint's slow setup never takes another's
+        # (the branch's review round 5: one after another, a slow one had left every later one none, on every call)
+        await asyncio.gather(*(_set_up(app, t, whose, login_of, until) for t in targets))
         t0 = time.monotonic()   # this stop's budget starts here
-        reach = [t for t in targets if t.scratch is not None and t.part is None]
+        reach = [t for t in targets if t.scratch is not None and t.part is None and not t.done]
         asked = [q for q in await asyncio.gather(*(_guarded(t, ask, t0, read=True) for t in reach))
                  if q is not None and q.status == "needs_confirmation"] if ask is not None else []
         if also is not None:   # alone, it is led by what the record names where the stop goes (review round 1)
@@ -877,6 +870,50 @@ _SETUP_OUT = ("this stop's time to reach it ran out (its facility, its Globus lo
 def _setup_left(until: float | None) -> float | None:
     """What is left of the setup's time (`stop_cold`), or None: no bound."""
     return None if until is None else max(0.0, until - time.monotonic())
+
+
+async def _set_up(app: AppCtx, t: _Target, whose: dict, login_of: Callable[[AppCtx], LoginRunner] | None,
+                  until: float | None) -> None:
+    """One recorded endpoint's setup (`_target`) within what is left of the setup's time; past it, or raised, named as
+    not reached (`_not_reached`) — never a tool error that leaves the others unsaid, as a stop that raises is not
+    (`_guarded`). A scratch it had bound is closed with the others, once the stop is done."""
+    try:
+        await asyncio.wait_for(_target(app, t, whose, login_of), _setup_left(until))
+        return
+    except TimeoutError:
+        why = _SETUP_OUT
+    except Exception as exc:  # noqa: BLE001 - said: the endpoint is named
+        why = f"reaching it failed ({type(exc).__name__}: {str(exc)[:160]})"
+    if t.recs:
+        t.part = _not_reached(t.eid, t.recs, whose, why)
+    else:   # its read had closed every record there: nothing of it is left to stop
+        t.done = True
+
+
+def _not_reached(eid: str, recs: list[dict], whose: dict, why: str) -> EndpointStatus:
+    """A recorded endpoint a cold stop's setup did not reach in its time (the session's lock held past it, or its own
+    setup slow), named as `_target` names it: what another server holds — one of this machine that still runs, or
+    another machine's — as that server's, left alone (`_held_part`); else not reachable from here, and why (the
+    branch's review round 5: every record had been named an earlier session's, with how to release it)."""
+    if held := [r for r in recs if whose[(eid, r["request"])] in ("live", "elsewhere")]:
+        return _held_part(eid, recs, held, whose)
+    return _unreachable([_block(r, verified=False) for r in recs], recs[-1].get("facility"), eid, _host(recs), why)
+
+
+def _held_part(eid: str, recs: list[dict], held: list[dict], whose: dict,
+               problem: str | None = None) -> EndpointStatus:
+    """An endpoint's records that another server holds (`held`, of its records `recs`), named and left alone: one of
+    this machine that still runs — its own stop releases them; another machine's — the user can end them by their id.
+    `problem`: why the record could not be read again."""
+    here = all(whose[(eid, r["request"])] == "live" for r in held)
+    blocks = [_block(r, verified=False) for r in held]
+    notice = _earlier_live_stop(blocks, here=here)
+    if not here:   # another machine's: the user can still end it by its id
+        notice += _earlier_user_cancel(blocks, recs[-1].get("scheduler"), _host(recs))
+    if problem is not None:
+        notice += f" The record of billed blocks could not be read again ({problem})."
+    return EndpointStatus(status="draining", block_state="warm", endpoint_id=eid,
+                          block_job_id=next((b.job for b in blocks if b.job), None), notice=notice)
 
 
 async def _target(app: AppCtx, t: _Target, whose: dict,
@@ -912,15 +949,7 @@ async def _target(app: AppCtx, t: _Target, whose: dict,
             held = [r for r in held if r["request"] in still]
             t.recs = [r for r in recs if r["request"] in still]
     if held:
-        here = all(whose[(eid, r["request"])] == "live" for r in held)
-        blocks = [_block(r, verified=False) for r in held]
-        notice = _earlier_live_stop(blocks, here=here)
-        if not here:   # another machine's: the user can still end it by its id
-            notice += _earlier_user_cancel(blocks, recs[-1].get("scheduler"), host)
-        if problem is not None:
-            notice += f" The record of billed blocks could not be read again ({problem})."
-        t.part = EndpointStatus(status="draining", block_state="warm", endpoint_id=eid,
-                                block_job_id=next((b.job for b in blocks if b.job), None), notice=notice)
+        t.part = _held_part(eid, recs, held, whose, problem)
         return t
     if not t.recs:   # every record there was closed by the read: nothing of it is left to stop
         t.part = None

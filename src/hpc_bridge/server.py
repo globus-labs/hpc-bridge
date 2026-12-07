@@ -1592,8 +1592,9 @@ STOP_RELEASE_SHARE_S = 60.0   # the block release keeps at least this (and takes
 STOP_AFTER_SHARE_S = 20.0     # the read after the release keeps at least this…
 STOP_AFTER_S = 40.0           # …and takes at most this
 STOP_HANDOFF_SHARE_S = 20.0   # a handoff's own release (handoffs="cancel"), last, keeps at least this
-# A stop with nothing bound: the session's lock and each recorded endpoint's setup (its facility, its login, a read of
-# another machine's records), at most this — its budget starts after it (earlier.stop_cold)
+# A stop with nothing bound: the session's lock, then every recorded endpoint's setup (its facility, its login, a read
+# of another machine's records) side by side, at most this from its start — its budget starts after it
+# (earlier.stop_cold), so the call ends within this plus STOP_BUDGET_S, under the client's 300 s
 STOP_COLD_SETUP_S = 15.0
 _STOP_STEPS = ("ends", "jobs", "release", "after", "handoff")   # after the ask, in order
 
@@ -1890,7 +1891,8 @@ async def _stop_once(app: AppCtx, jobs: str | None = None, handoffs: str | None 
         rows = _cold_swarms(app, agent)
         # each endpoint's stop within one budget that starts once the setup is done — the setup itself at most
         # STOP_COLD_SETUP_S (the branch's review round 4: the budget had started before it, so a slow setup left the
-        # ask's and the Jobs-mode step's reads no time); they run side by side
+        # ask's and the Jobs-mode step's reads no time); the setups run side by side (round 5: one after another, a
+        # slow one had left the rest none), and so do the stops
         cold = await earlier.stop_cold(
             app, lambda s, t: _stop_endpoint_rest(s, jobs, handoffs, campaigns, t0=t),
             ask=lambda s, t: _stop_question(s, "stop", given, agent, swarms=[], deadline=t + STOP_PRE_S),

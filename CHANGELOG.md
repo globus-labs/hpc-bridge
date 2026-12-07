@@ -300,8 +300,8 @@ installed plugin only when that version changes); git tags mark releases.
 - **A stop asks ONE question, then the call that carries every answer acts** (the stop-path redesign of 2026-12-06:
   the modelling review's M4, as its skeptic corrected it; vault `Modules/server.md`, `earlier.md`, `jobs.md`,
   `pool.md`, `models.md`, `Concepts/Cost control.md`, `Reference/The MCP tools.md`; proofs
-  `tests/test_stop_one_ask.py`, `tests/test_stop_one_ask_r1.py` to `tests/test_stop_one_ask_r4.py` (the branch's
-  review rounds 1 to 4), the fake-cluster cell `stop_asks_every_kind`).
+  `tests/test_stop_one_ask.py`, `tests/test_stop_one_ask_r1.py` to `tests/test_stop_one_ask_r5.py` (the branch's
+  review rounds 1 to 5), the fake-cluster cell `stop_asks_every_kind`).
   - A stop with several kinds of billing work live (Jobs-mode jobs, a handoff, a campaign, a swarm) asked about one
     kind per call and acted between its questions: with a campaign and a job live, `campaigns="cancel"` aborted the
     campaign, and the answer was the jobs question saying "Nothing was changed" (finding D7). Now `stop_endpoint`
@@ -411,6 +411,14 @@ installed plugin only when that version changes); git tags mark releases.
       names the latest confirmed.
     - A refused stop says "Paused first" only of the campaigns it paused; one already paused or aborting is named as
       it was.
+  - The same rule (the branch's review round 5), in a stop with nothing bound:
+    - The recorded endpoints' setups run side by side, within the same 15 s. One after another, one slow endpoint —
+      another machine's record whose scheduler read was slow — used up the time, and every later one got none, so
+      this machine's earlier block was never released, on any call. A setup that raises is named, as a stop that
+      raises is; it had been a tool error that left the other endpoints unsaid.
+    - Past the setup's time (the session's lock held, or an endpoint's setup slow), a block another session still
+      running holds, or another machine's, is named as that session's and left alone, as it is when the setup
+      finishes. It had been named an earlier session's block, with how to release it.
 - **The spend follow-ups' small cleanups** (internal; no behaviour change). A connect with details= no longer tests
   `details.ssh_host` before keeping its config for local discovery, nor falls back to the facility id for its endpoint
   name: `FacilityDetails.ssh_host` is required and validated non-empty, so neither branch could be taken. One connect
