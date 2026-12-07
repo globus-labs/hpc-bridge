@@ -273,7 +273,8 @@ async def test_cancel_stays_within_the_stops_one_budget(tmp_path, monkeypatch):
     t0 = time.monotonic()
     st = await server._stop_endpoint(app, handoffs="cancel")
     assert time.monotonic() - t0 < 4.0 + 2.0, time.monotonic() - t0
-    assert st.status == "draining" and "not confirmed" in (st.notice or ""), st
+    # neither release confirmed in that time: never said ended (feat/stop-one-ask review round 4)
+    assert st.status == "draining" and "NOT confirmed cancelled" in (st.notice or ""), st
 
 
 # ---- worker_init is shell, by design: the terms say so --------------------------------------------------------------

@@ -1581,7 +1581,9 @@ def _login_runner(app: AppCtx):
 # release, the read after it — each within the budget, and each later step keeps a share no earlier one can take
 # (`_stop_by`). Round 2: the ask's reads had run outside it. Round 3: a slow campaign abort had used the time the
 # Jobs-mode step read and cancelled in, so the job's scancel was never sent, and the swarms' and campaigns' ends had
-# no bound at all. What a step did not reach in time is named as not ended, with how to end it (never `down`).
+# no bound at all. Round 4: the handoff's own release, last, had no share; and a stop with nothing bound counted its
+# budget from before its setup (STOP_COLD_SETUP_S). What a step did not reach in time is named as not ended, with how
+# to end it (never `down`).
 STOP_BUDGET_S = 280.0
 STOP_PRE_S = 60.0             # the ask's reads, from the stop's start
 STOP_JOBS_S = 60.0            # the Jobs-mode step, from its own start: its reads, an adoption, the cancel…
@@ -1589,13 +1591,18 @@ STOP_JOBS_SHARE_S = 40.0      # …of which it keeps at least this, whatever the
 STOP_RELEASE_SHARE_S = 60.0   # the block release keeps at least this (and takes at most config.STOP_CALL_BUDGET_S)
 STOP_AFTER_SHARE_S = 20.0     # the read after the release keeps at least this…
 STOP_AFTER_S = 40.0           # …and takes at most this
-_STOP_STEPS = ("ends", "jobs", "release", "after")   # after the ask, in order
+STOP_HANDOFF_SHARE_S = 20.0   # a handoff's own release (handoffs="cancel"), last, keeps at least this
+# A stop with nothing bound: the session's lock and each recorded endpoint's setup (its facility, its login, a read of
+# another machine's records), at most this — its budget starts after it (earlier.stop_cold)
+STOP_COLD_SETUP_S = 15.0
+_STOP_STEPS = ("ends", "jobs", "release", "after", "handoff")   # after the ask, in order
 
 
 def _stop_by(t0: float, step: str) -> float:
     """When `step` of the stop that started at `t0` must be done: the end of its one budget, less the shares that the
     steps after it keep (`_STOP_STEPS`)."""
-    shares = {"jobs": STOP_JOBS_SHARE_S, "release": STOP_RELEASE_SHARE_S, "after": STOP_AFTER_SHARE_S}
+    shares = {"jobs": STOP_JOBS_SHARE_S, "release": STOP_RELEASE_SHARE_S, "after": STOP_AFTER_SHARE_S,
+              "handoff": STOP_HANDOFF_SHARE_S}
     return t0 + STOP_BUDGET_S - sum(shares[s] for s in _STOP_STEPS[_STOP_STEPS.index(step) + 1:])
 
 
@@ -1881,14 +1888,18 @@ async def _stop_once(app: AppCtx, jobs: str | None = None, handoffs: str | None 
         # with theirs (`also`) even when no endpoint can be reached, ended or kept after (the branch's review round 1:
         # each endpoint's stop had ended the caller's swarm again, and one reached nowhere was never asked about)
         rows = _cold_swarms(app, agent)
-        cold = await earlier.stop_cold(   # each endpoint's stop within this one's budget (they run side by side)
-            app, lambda s: _stop_endpoint_rest(s, jobs, handoffs, campaigns, t0=t0),
-            ask=lambda s: _stop_question(s, "stop", given, agent, swarms=[], deadline=t0 + STOP_PRE_S),
-            login_of=_login_runner, also=_swarm_question(app, rows, "stop", agent) if rows and swarms is None else None)
+        # each endpoint's stop within one budget that starts once the setup is done — the setup itself at most
+        # STOP_COLD_SETUP_S (the branch's review round 4: the budget had started before it, so a slow setup left the
+        # ask's and the Jobs-mode step's reads no time); they run side by side
+        cold = await earlier.stop_cold(
+            app, lambda s, t: _stop_endpoint_rest(s, jobs, handoffs, campaigns, t0=t),
+            ask=lambda s, t: _stop_question(s, "stop", given, agent, swarms=[], deadline=t + STOP_PRE_S),
+            login_of=_login_runner, also=_swarm_question(app, rows, "stop", agent) if rows and swarms is None else None,
+            setup_s=STOP_COLD_SETUP_S)
         if cold is not None:
             if cold.status != "needs_confirmation":   # the swarms come last here: the rest of the budget is theirs
                 q, kept, cancelled, short = await _swarms_for_stop(app, swarms, "stop", agent, rows=rows,
-                                                                   deadline=t0 + STOP_BUDGET_S)
+                                                                   deadline=t0 + STOP_COLD_SETUP_S + STOP_BUDGET_S)
                 if q is not None:   # the record could not be read, so nothing was reached: asked before anything else
                     return q
                 if kept or cancelled or short:
@@ -1929,8 +1940,9 @@ async def _stop_endpoint_rest(app: AppCtx, jobs: str | None = None, handoffs: st
     read there failed — and is kept as "keep" keeps it, its answer saying so and how to end it (`late`): a question
     asked after the stop has acted said "Nothing was changed" of a stop that had aborted a campaign (the branch's
     review round 1, D7 again). `t0`: when the stop started (one budget, its ask's read included). The campaigns' aborts
-    and the reads of what a kept one spares take from the share before the Jobs-mode step (`_stop_by`): one not
-    aborted in it is paused and named as not ended (`poolmode.stop_cancel`; the branch's review round 3)."""
+    take from the share before the Jobs-mode step (`_stop_by`): one not aborted in it is paused and named as not ended
+    (`poolmode.stop_cancel`; the branch's review round 3). What a kept one spares costs no read here
+    (`poolmode.keep_scope`; round 4). A handoff's own release keeps the last share."""
     # ONE budget for the whole stop, the handoff's own read included (review round 1, item 7)
     t0 = time.monotonic() if t0 is None else t0
     items = handoff.live(app)
@@ -1946,10 +1958,9 @@ async def _stop_endpoint_rest(app: AppCtx, jobs: str | None = None, handoffs: st
         poolmode.stop_keep(app, camps)
     # the scope rides THIS call's context (a concurrent stop has its own): never shared state (review round 1, item 2)
     keep = handoff.scope_of(items) if ssh and items and handoffs != "cancel" else None
-    if camps and camps_as != "cancel":
-        theirs = await poolmode.keep_scope(app, camps, deadline=_stop_by(t0, "ends"))
-        if theirs[0] or theirs[1]:   # a campaign with no user endpoint yet has no block to spare (review round 1)
-            keep = theirs if keep is None else (keep[0] + theirs[0], keep[1] + theirs[1])
+    if camps and camps_as != "cancel":   # one with no user endpoint yet spares nothing (scheduler_ops: review round 1)
+        theirs = poolmode.keep_scope(camps)
+        keep = theirs if keep is None else (keep[0] + theirs[0], keep[1] + theirs[1])
     scope_set = scheduler_ops.RELEASE_KEEP.set(keep)
     try:
         st = await _stop_endpoint_jobs(app, jobs, t0=t0)
@@ -1965,7 +1976,7 @@ async def _stop_endpoint_rest(app: AppCtx, jobs: str | None = None, handoffs: st
         st.handoffs = [it.ref for it in items]
         st.notice = f"{st.notice or ''} {handoff.mep_note(items)}".strip()
         return st
-    return await _handoff_after_stop(app, st, items, handoffs or "late", deadline=t0 + STOP_BUDGET_S)
+    return await _handoff_after_stop(app, st, items, handoffs or "late", deadline=_stop_by(t0, "handoff"))
 
 
 def _cold_swarms(app: AppCtx, agent: Agent) -> list[dict]:
@@ -1981,8 +1992,14 @@ async def _handoff_after_stop(app: AppCtx, st: EndpointStatus, items: list, choi
                               deadline: float) -> EndpointStatus:
     """The stop's answer with the endpoint's handoff(s) in it. Nothing to add while the stop itself only asked or
     refused. `choice`: the user's answer, or `late` — not in the stop's question (it turned up after it, or its read
-    failed): kept as "keep" keeps it, and said so. The read of what is left of the consumer's pool runs within what is
-    left of the stop's one budget; past it, the answer is `draining`, saying what was not confirmed."""
+    failed): kept as "keep" keeps it, and said so. The read of what is left of the consumer's pool runs within the
+    stop's last share (`_stop_by`); past it, the answer is `draining`, saying what was not confirmed.
+
+    The consumer's blocks are said cancelled, and the handoff ended (no later stop asks about it), only on a release
+    the scheduler confirmed: the stop's own (`st._released` — it spared nothing of the consumer's) or this one, of the
+    consumer's user endpoint alone. Neither confirmed: NOT confirmed cancelled, and the handoff stays live, so the
+    next stop asks again (the branch's review round 4: it had said "cancelled" and ended the record whatever the
+    releases said)."""
     if st.status not in ("down", "draining"):
         return st
     st.handoffs = [it.ref for it in items]
@@ -1994,8 +2011,10 @@ async def _handoff_after_stop(app: AppCtx, st: EndpointStatus, items: list, choi
         lead = ("Kept running, as asked: " if choice == "keep" else
                 "Not ended: this handoff was not in this stop's question (it turned up after it, or its read failed), "
                 "so it was kept — ")
-        st.notice = (f"{lead}{handoff._named(items)} — the consumer's user endpoint was spared by the release and "
-                     "keeps running under its record (hpc-bridge does not police it)"
+        spared = ("the consumer's user endpoint was spared by the release and keeps running" if st._released else
+                  "the consumer's user endpoint keeps running (this stop's release was not confirmed — below — and it "
+                  "never cancels its blocks)")
+        st.notice = (f"{lead}{handoff._named(items)} — {spared} under its record (hpc-bridge does not police it)"
                      + ("; stop_endpoint(handoffs=\"cancel\") ends it" if choice == "late" else "") + ". "
                      + (st.notice or ""))
         return st
@@ -2003,7 +2022,6 @@ async def _handoff_after_stop(app: AppCtx, st: EndpointStatus, items: list, choi
     assert eid is not None
     pending = [it for it in items if it.pending is not None]
     handoff.drop_pending(app, items)
-    handoff.end(items, "stop_endpoint(handoffs=\"cancel\")")
     cmd = scheduler_ops._release_cmd(jobmode.scheduler_of(app), eid, only=handoff.scope_of(items))
     last, why = "", "the stop's time ran out first"
     if (room := deadline - time.monotonic()) > 0.5:
@@ -2013,6 +2031,19 @@ async def _handoff_after_stop(app: AppCtx, st: EndpointStatus, items: list, choi
             why = last or out.phase
         except TimeoutError:
             pass
+    if not (st._released or last.startswith("released ")):
+        if st.status == "down":
+            st.status, st.spend_stopped = "draining", None
+        recorded = any(it.record is not None for it in items)
+        st.notice = (f"NOT confirmed cancelled: {handoff._named(items)} — neither this stop's release nor its cancel "
+                     f"of the consumer's user endpoint was confirmed ({why}), so the consumer's blocks can still bill. "
+                     + ("Its record stays live, so the next stop asks about it again: "
+                        "stop_endpoint(handoffs=\"cancel\") again ends it. " if recorded else "")
+                     + ("A handoff still validating is dropped (no record will be exported), but its canary task may "
+                        "still be queued, and its user endpoint starts a block to run it once. " if pending else "")
+                     + (st.notice or ""))
+        return st
+    handoff.end(items, "stop_endpoint(handoffs=\"cancel\")")
     left: list[str] = []
     if not last.startswith("released "):
         left.append(f"whether anything of its user endpoint is still listed was not confirmed ({why})")
@@ -2043,7 +2074,8 @@ async def _stop_endpoint_jobs(app: AppCtx, jobs: str | None = None, *, t0: float
     Its time is its own share of the stop's one budget (`_stop_by`): at most STOP_JOBS_S from its start, never into the
     release's and the last read's shares, and — whatever the swarms and campaigns took before it — at least
     STOP_JOBS_SHARE_S (the branch's review round 3: a slow campaign abort had left it 0.5 s floors, and the job's
-    scancel was never sent). The release then takes what is left up to the last read's share."""
+    scancel was never sent). The release then takes what is left up to the last read's share, and that read what is
+    left up to a handoff's own release's (round 4)."""
     if jobs not in (None, "cancel", "keep"):
         return EndpointStatus(status="needs_confirmation", block_state="cold", endpoint_id=app.state.endpoint_id,
                               notice=f"jobs must be \"cancel\" or \"keep\", not {jobs!r}. Nothing was done.")
@@ -2087,14 +2119,14 @@ async def _stop_endpoint_jobs(app: AppCtx, jobs: str | None = None, *, t0: float
     if live and choice == "cancel":
         try:
             cancel = await asyncio.wait_for(jobmode.cancel_for_stop(app, live), left(25.0))
-        except TimeoutError:   # named, with how each ends: never down (the branch's review round 3)
-            return jobmode.cancel_cut_short(app, await release(), jobmode.cancellable(app, live) or live)
+        except TimeoutError:   # each named, with how it ends: never down (the branch's review rounds 3 and 4)
+            return jobmode.cancel_cut_short(app, await release(), live)
     elif live:   # kept: what the user kept, or what a cancel from here reaches (the rest is not this stop's)
         jobmode.keep_for_stop(app, live if choice == "keep" else jobmode.cancellable(app, live))
     st = await release()
     try:   # the ledger is read again before the answer: an admission that raced the stop is never left out of it
         return await asyncio.wait_for(jobmode.after_stop(app, st, choice if live else None, cancel, notes),
-                                      max(0.5, min(STOP_AFTER_S, t0 + STOP_BUDGET_S - time.monotonic())))
+                                      max(0.5, min(STOP_AFTER_S, _stop_by(t0, "after") - time.monotonic())))
     except TimeoutError:
         return jobmode.unconfirmed(st, "what of ours can still bill was not read again after the release")
     except Exception as exc:  # noqa: BLE001
@@ -2108,7 +2140,17 @@ async def _stop_endpoint_blocks(app: AppCtx, *, deadline: float | None = None) -
     whole point — it persists so the next session reuses it with **zero SSH** ([[Standing up the
     endpoint|SSH-once]], #12). Fully pulling the endpoint down (`gce stop`, the facility's
     `teardown()`) is a separate, rarer operation, not done here. `deadline`: the stop's, for its release (`_stop_by`):
-    it takes at most config.STOP_CALL_BUDGET_S, and never past it."""
+    it takes at most config.STOP_CALL_BUDGET_S, and never past it. The answer carries the release's own `released …`
+    line when the scheduler confirmed it (`_released`), whatever else it says — what a kept pool's and a handoff's
+    words rest on (the branch's review round 4)."""
+    said: list[str] = []
+    st = await _release_blocks(app, said, deadline=deadline)
+    st._released = said[0] if said else None
+    return st
+
+
+async def _release_blocks(app: AppCtx, said: list[str], *, deadline: float | None) -> EndpointStatus:
+    """`_stop_endpoint_blocks`: `said` gets the release's line when the scheduler confirmed it."""
     eid = app.state.endpoint_id
     if eid is None and not _has_login_shape(app) and warmth._prune_left(app):
         return await _stop_mep(app, None)  # detached, but a block it left may still bill: name it again (#178)
@@ -2168,6 +2210,8 @@ async def _stop_endpoint_blocks(app: AppCtx, *, deadline: float | None = None) -
     started = time.monotonic()
     settled = await _release_until_settled(app, eid, checks, wait, call_deadline, fresh=fresh)
     confirmed, detail, states, ran = settled.confirmed, settled.detail, settled.states, settled.ran
+    if confirmed:
+        said.append(detail)
     waited = time.monotonic() - started
     # A check the service still lists as queued after that wait may be one whose failure its own user endpoint never
     # reported (the globus-compute-endpoint race, scheduler_ops): read that user endpoint's fate on the login node —
@@ -2246,6 +2290,8 @@ async def _stop_endpoint_blocks(app: AppCtx, *, deadline: float | None = None) -
         notice = _unconfirmed_notice("channel_busy", task=internal, backstop=backstop)
     elif detail == _OUT_OF_TIME:
         notice = _unconfirmed_notice("out_of_time", backstop=backstop)
+    elif scheduler_ops.SCOPE_UNTOLD in detail:   # not a scheduler that failed (the branch's review round 4)
+        notice = _unconfirmed_notice("scope_untold", backstop=backstop)
     elif (failure := scheduler_ops._release_failure(detail)) is not None:
         # a scheduler command itself failed (unreachable, or a cancel refused): not a cold channel, quoted as it is
         notice = _failed_release_notice(failure, queued=bool(pending))
@@ -2296,6 +2342,12 @@ _UNCONFIRMED: dict[str, str] = {
     "out_of_time": ("Spend is NOT confirmed stopped: the cancel did not finish within this call — the login node or "
                     "the scheduler is slow. Call stop_endpoint again in a little while to confirm.{backstop} The login "
                     "endpoint stays online for reuse."),
+    # the stop keeps a handoff's user endpoint it has no id or block request for: nothing was released
+    "scope_untold": ("Spend is NOT confirmed stopped: nothing was released — this stop keeps a handoff's user endpoint "
+                     "running that it has neither an id nor a block request for, so it cannot tell that user "
+                     "endpoint's blocks from the session's own, and a release could cancel the very pool it keeps. "
+                     "stop_endpoint(handoffs=\"cancel\") releases them all.{backstop} The login endpoint stays online "
+                     "for reuse."),
     # the release could not look: the login release channel was cold (it is warming)
     "channel_cold": ("{detail}. Spend is NOT confirmed stopped — the login release channel was cold. Call "
                      "stop_endpoint again in a few seconds (the channel is warming) to confirm the cancel.{backstop} "

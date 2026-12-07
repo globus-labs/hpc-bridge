@@ -53,6 +53,10 @@ def _scope_sh(eid: str, scope: Scope) -> str:
     return out
 
 
+# A keep scope with no user endpoint id and no block request to find one by (`_scoped_release_cmd`): nothing is released
+SCOPE_UNTOLD = "release failed: nothing tells the blocks it keeps from the session's"
+
+
 def _release_cmd(scheduler: str, eid: str, *, keep: Scope | None = None, only: Scope | None = None) -> str:
     """Login-shape shell one-liner that cancels THIS endpoint's scheduler block(s), matched
     precisely by the `uep.<eid>` StdOut marker Parsl writes under the UEP dir. Scheduler-specific:
@@ -60,8 +64,9 @@ def _release_cmd(scheduler: str, eid: str, *, keep: Scope | None = None, only: S
     wrapped Output_Path can't split the marker) and qdel.
 
     Scoped (batch phase 2b, an endpoint handoff on this endpoint): `keep` spares the blocks of the user endpoints it
-    names (`_scope_sh`) — a stop that leaves the consumer's pool running; `only` cancels just theirs — and says it
-    could not find them, never "released none", when it names none it can find."""
+    names (`_scope_sh`) — a stop that leaves the consumer's pool running, or a campaign's; none of them found, it
+    spares nothing — `only` cancels just theirs — and says it could not find them, never "released none", when it
+    names none it can find."""
     if keep is not None or only is not None:
         return _scoped_release_cmd(scheduler, eid, keep=keep, only=only)
     m = shlex.quote(f"uep.{eid}")
@@ -112,10 +117,16 @@ def _scoped_release_cmd(scheduler: str, eid: str, *, keep: Scope | None, only: S
            'if [ -z "$bad" ]; then echo "released$ok"; '
            f'else echo "release failed: {cancel} refused$bad; cancelled:${{ok:- none}}"; fi; fi; '
            f'else echo "release failed: {query.split()[0]} could not be read"; fi')
-    # neither scope may act blind: an `only` that finds none would read "released none" (nothing of it listed), a `keep`
-    # that finds none would cancel the very pool it keeps
-    return (_scope_sh(eid, scope) + 'if [ -z "$(printf %s "$x" | tr -d " ")" ]; then '
-            'echo "release failed: the handoff\'s user endpoint could not be found"; else ' + run + "; fi")
+    # neither scope may act blind: an `only` that finds none would read "released none" (nothing of it listed). A `keep`
+    # that finds none spares nothing: no user endpoint here names those block requests, so none of them has a block — as
+    # a pool's own listing reads it (pool.listing_cmd; the branch's review round 4: it refused the whole release, and
+    # the session's own block billed on). One that names nothing to look for cannot tell theirs from the session's.
+    if only is not None:
+        return (_scope_sh(eid, scope) + 'if [ -z "$(printf %s "$x" | tr -d " ")" ]; then '
+                'echo "release failed: the handoff\'s user endpoint could not be found"; else ' + run + "; fi")
+    looks = any(UUID.fullmatch(u or "") for u in scope[0]) or (
+        UUID.fullmatch(eid or "") is not None and any(block_number(b) is not None for b in scope[1]))
+    return _scope_sh(eid, scope) + run if looks else f'echo "{SCOPE_UNTOLD}"'
 
 
 def _release_cmd_for(app: AppCtx, eid: str) -> str:

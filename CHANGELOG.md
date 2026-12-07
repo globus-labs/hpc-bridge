@@ -300,8 +300,8 @@ installed plugin only when that version changes); git tags mark releases.
 - **A stop asks ONE question, then the call that carries every answer acts** (the stop-path redesign of 2026-12-06:
   the modelling review's M4, as its skeptic corrected it; vault `Modules/server.md`, `earlier.md`, `jobs.md`,
   `pool.md`, `models.md`, `Concepts/Cost control.md`, `Reference/The MCP tools.md`; proofs
-  `tests/test_stop_one_ask.py`, `tests/test_stop_one_ask_r1.py`, `tests/test_stop_one_ask_r2.py` and
-  `tests/test_stop_one_ask_r3.py` (the branch's review rounds 1 to 3), the fake-cluster cell `stop_asks_every_kind`).
+  `tests/test_stop_one_ask.py`, `tests/test_stop_one_ask_r1.py` to `tests/test_stop_one_ask_r4.py` (the branch's
+  review rounds 1 to 4), the fake-cluster cell `stop_asks_every_kind`).
   - A stop with several kinds of billing work live (Jobs-mode jobs, a handoff, a campaign, a swarm) asked about one
     kind per call and acted between its questions: with a campaign and a job live, `campaigns="cancel"` aborted the
     campaign, and the answer was the jobs question saying "Nothing was changed" (finding D7). Now `stop_endpoint`
@@ -386,6 +386,31 @@ installed plugin only when that version changes); git tags mark releases.
     - A re-bind while a teardown ends its swarms names each swarm it never reached as not ended, still billing.
     - A stop whose release refused (our work on the block) says what it did to its campaigns first: aborted, or
       paused. It had said nothing of them.
+  - The same rule (the branch's review round 4):
+    - `campaigns="keep"` never makes the release refuse. The stop read each kept campaign first, in the time the
+      swarms' ends share; one not read in time — a hung swarm `qdel` did it on every call — was kept by its block
+      request, the release found no user endpoint of it and refused, and the session's own block billed on. Now the
+      stop reads nothing for it: the release finds each kept pool in the same command that cancels, and a pool that
+      never started spares nothing. A pool that did start is still spared, read or not.
+    - A kept pool or handoff is "spared by the release" only when the scheduler confirmed the release. The words had
+      said so of a release that never went, beside its failure, which they blamed on the scheduler even when the
+      release had refused by itself.
+    - `handoffs="cancel"` says the consumer's blocks are cancelled, and ends the handoff, only on a release the
+      scheduler confirmed: the stop's own, or its cancel of the consumer's user endpoint alone. With neither, the
+      answer is "NOT confirmed cancelled" and the handoff stays live, so the next stop asks about it again. It had
+      said "cancelled" and ended the record whatever the releases said, while the consumer's pool could run on. That
+      last step keeps 20 s of the stop's budget; it had none.
+    - A stop with nothing bound starts its budget once its setup is done (the session's lock, each recorded endpoint's
+      facility, login and reads), and the setup takes at most 15 s: the whole call stays under 300 s. A slow setup had
+      left the ask's and the Jobs-mode step's reads no time, so a job was kept as "not in this stop's question", or
+      its scancel never sent. An endpoint the setup did not reach in time, or every one while another operation holds
+      the session past it, is named as not reached, with the user's own cancel.
+    - A cancel cut short names every job of ours that can still bill: one no cancel from here reaches (another
+      facility's) with how it ends. Those had gone unnamed.
+    - A refusal no longer names another live session's block as this session's, and of several block records it
+      names the latest confirmed.
+    - A refused stop says "Paused first" only of the campaigns it paused; one already paused or aborting is named as
+      it was.
 - **The spend follow-ups' small cleanups** (internal; no behaviour change). A connect with details= no longer tests
   `details.ssh_host` before keeping its config for local discovery, nor falls back to the facility id for its endpoint
   name: `FacilityDetails.ssh_host` is required and validated non-empty, so neither branch could be taken. One connect

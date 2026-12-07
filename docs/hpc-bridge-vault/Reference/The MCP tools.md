@@ -48,7 +48,7 @@
 **A stop or teardown with an unexpired handoff:**
 - **On an endpoint hpc-bridge stood up,** it asks first (`needs_confirmation`, `handoffs` naming each one and its expiry) and changes nothing.
   - `stop_endpoint(handoffs="keep")` releases only the session's blocks: the release spares the consumer's user endpoint, and the answer is `draining`, naming it.
-  - `"cancel"` ends the handoff, and is `down` only once the scheduler lists nothing of its user endpoint.
+  - `"cancel"` ends the handoff, and is `down` only once the scheduler lists nothing of its user endpoint. The handoff ends only on a release the scheduler confirmed (the stop's own, or its cancel of the consumer's user endpoint alone): with neither confirmed, the answer is "NOT confirmed cancelled" and the handoff stays live, so the next stop asks about it again.
   - `teardown_endpoint(handoffs="cancel")` tears down and ends it. `"keep"` cannot be honoured by a teardown, so the answer points to the stop.
   - **Why a separate argument from `jobs`:** two consents, about two owners' work.
 - **On a facility endpoint,** the stop names the handoff and its `release`, nothing more.

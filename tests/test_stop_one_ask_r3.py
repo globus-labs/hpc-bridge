@@ -133,9 +133,10 @@ async def test_red_d_a_slow_campaign_abort_leaves_the_jobs_cancel_its_own_time(w
 
 
 def _small_budget(monkeypatch) -> float:
-    """The stop's one budget, scaled down: 8 s, of which the steps after the swarms and campaigns keep 5.5 s."""
+    """The stop's one budget, scaled down: 8 s, of which the steps after the swarms and campaigns keep 6.5 s (round 4:
+    a handoff's own release keeps the last share)."""
     for name, value in (("STOP_BUDGET_S", 8.0), ("STOP_JOBS_SHARE_S", 2.5), ("STOP_RELEASE_SHARE_S", 2.0),
-                        ("STOP_AFTER_SHARE_S", 1.0)):
+                        ("STOP_AFTER_SHARE_S", 1.0), ("STOP_HANDOFF_SHARE_S", 1.0)):
         monkeypatch.setattr(server, name, value, raising=False)
     return 8.0
 
@@ -213,7 +214,8 @@ async def test_red_d7_a_cancel_that_did_not_finish_in_its_share_is_named_and_nev
 
 
 def test_red_d4_the_shares_fit_one_client_tool_call():
-    later = server.STOP_JOBS_SHARE_S + server.STOP_RELEASE_SHARE_S + server.STOP_AFTER_SHARE_S
+    later = (server.STOP_JOBS_SHARE_S + server.STOP_RELEASE_SHARE_S + server.STOP_AFTER_SHARE_S
+             + server.STOP_HANDOFF_SHARE_S)   # round 4's share, last
     assert server.STOP_PRE_S + later < server.STOP_BUDGET_S < 300.0, later
 
 

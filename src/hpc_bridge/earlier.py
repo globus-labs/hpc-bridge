@@ -746,8 +746,9 @@ def mep_left(app: AppCtx, eid: str | None) -> str:
 # --- a stop with no endpoint bound ------------------------------------------------------------------------------------
 
 
-Stopper = Callable[[AppCtx], Awaitable[EndpointStatus]]
-Asker = Callable[[AppCtx], Awaitable[EndpointStatus | None]]
+# an endpoint's stop and its ask: its scratch context, and when the stop's budget started (after its setup)
+Stopper = Callable[[AppCtx, float], Awaitable[EndpointStatus]]
+Asker = Callable[[AppCtx, float], Awaitable[EndpointStatus | None]]
 
 
 @dataclass
@@ -792,7 +793,7 @@ def on_record(app: AppCtx) -> tuple[list[EarlierBlock], str | None]:
 
 async def stop_cold(app: AppCtx, stop: Stopper, ask: Asker | None = None,
                     login_of: Callable[[AppCtx], LoginRunner] | None = None, *,
-                    also: EndpointStatus | None = None) -> EndpointStatus | None:
+                    also: EndpointStatus | None = None, setup_s: float | None = None) -> EndpointStatus | None:
     """stop_endpoint with no endpoint bound (a fresh server's first call, a startup pin before its first block): the
     blocks the record names — this server's, and earlier servers' that are gone — are reached again, each endpoint on a
     scratch context bound to it for this call alone (nothing stays bound here), and get the WHOLE stop a bound endpoint
@@ -810,44 +811,80 @@ async def stop_cold(app: AppCtx, stop: Stopper, ask: Asker | None = None,
     stop). `down` with spend_stopped true only when every endpoint's stop said so.
 
     `also`: a question the caller asks itself, outside any one endpoint (its swarms: server._cold_swarms), asked with
-    theirs — even when none can be reached — before anything is changed anywhere."""
+    theirs — even when none can be reached — before anything is changed anywhere.
+
+    `stop` and `ask` get the scratch and when this stop's budget starts: once its setup is done — the session's lock,
+    then each endpoint's facility, login and read of another machine's records (`_target`) — which takes at most
+    `setup_s` (the branch's review round 4: the budget had started before it, so a slow setup left the ask's and the
+    Jobs-mode step's reads no time, and nothing bounded the setup). An endpoint whose setup did not finish in it, or
+    every one while the lock is held past it, is named as not reached (never stopped blind, never `down`)."""
+    until = None if setup_s is None else time.monotonic() + setup_s
     rows, whose, problem = _to_stop(app)
     if problem is not None:
         return EndpointStatus(status="draining", block_state="cold", notice=_earlier_unread_stop(problem))
     if not rows:
         return None
-    async with app.lock:
+    by_eid = {e: [r for r in rows if r["endpoint_id"] == e] for e in dict.fromkeys(r["endpoint_id"] for r in rows)}
+    try:   # (a free lock is taken at once, whatever is left: no wait to bound)
+        await (asyncio.wait_for(app.lock.acquire(), _setup_left(until)) if app.lock.locked() else app.lock.acquire())
+    except TimeoutError:
+        return _combined([_unreachable([_block(r, verified=False) for r in recs], recs[-1].get("facility"), eid,
+                                       _host(recs), _LOCK_HELD) for eid, recs in by_eid.items()])
+    targets: list[_Target] = []
+    try:
         if app.state.endpoint_id is not None:
             return None
-        targets: list[_Target] = []
+        for eid, recs in by_eid.items():
+            t = _Target(eid, recs)
+            targets.append(t)
+            try:
+                await asyncio.wait_for(_target(app, t, whose, login_of), _setup_left(until))
+            except TimeoutError:
+                if t.scratch is not None:
+                    await _close(t.scratch)
+                    t.scratch = None
+                t.part = _unreachable([_block(r, verified=False) for r in t.recs], recs[-1].get("facility"), eid,
+                                      _host(recs), _SETUP_OUT)
+        t0 = time.monotonic()   # this stop's budget starts here
+        reach = [t for t in targets if t.scratch is not None and t.part is None]
+        asked = [q for q in await asyncio.gather(*(_guarded(t, ask, t0, read=True) for t in reach))
+                 if q is not None and q.status == "needs_confirmation"] if ask is not None else []
+        if also is not None:   # alone, it is led by what the record names where the stop goes (review round 1)
+            asked.append(also if asked or not reach else _led(reach, also))
+        if asked:
+            return questions(asked)
+        reach = [t for t in reach if not t.failed]
+        done = await asyncio.gather(*(_guarded(t, stop, t0) for t in reach))
+        for t, st in zip(reach, done, strict=True):
+            t.part = _cold_part(t, st)
+        parts = [t.part for t in targets if t.part is not None]
+        return _combined(parts) if parts else None   # every record closed by its read: nothing was on record
+    finally:
         try:
-            for eid in dict.fromkeys(r["endpoint_id"] for r in rows):
-                targets.append(await _target(app, eid, [r for r in rows if r["endpoint_id"] == eid], whose, login_of))
-            reach = [t for t in targets if t.scratch is not None and t.part is None]
-            asked = [q for q in await asyncio.gather(*(_guarded(t, ask, read=True) for t in reach))
-                     if q is not None and q.status == "needs_confirmation"] if ask is not None else []
-            if also is not None:   # alone, it is led by what the record names where the stop goes (review round 1)
-                asked.append(also if asked or not reach else _led(reach, also))
-            if asked:
-                return questions(asked)
-            reach = [t for t in reach if not t.failed]
-            done = await asyncio.gather(*(_guarded(t, stop) for t in reach))
-            for t, st in zip(reach, done, strict=True):
-                t.part = _cold_part(t, st)
-            parts = [t.part for t in targets if t.part is not None]
-            return _combined(parts) if parts else None   # every record closed by its read: nothing was on record
-        finally:
             for t in targets:
                 if t.scratch is not None:
                     await _close(t.scratch)
+        finally:
+            app.lock.release()
 
 
-async def _target(app: AppCtx, eid: str, recs: list[dict], whose: dict,
+_LOCK_HELD = ("another hpc-bridge operation of this session (a connect, a bring-up) held it past the time this stop "
+              "has to start — call stop_endpoint again in a little while")
+_SETUP_OUT = ("this stop's time to reach it ran out (its facility, its Globus login or a read of the scheduler was "
+              "slow) — call stop_endpoint again")
+
+
+def _setup_left(until: float | None) -> float | None:
+    """What is left of the setup's time (`stop_cold`), or None: no bound."""
+    return None if until is None else max(0.0, until - time.monotonic())
+
+
+async def _target(app: AppCtx, t: _Target, whose: dict,
                   login_of: Callable[[AppCtx], LoginRunner] | None) -> _Target:
-    """A recorded endpoint: reachable — a scratch context bound to it; held by a server that still runs, or of another
-    machine (read first against the scheduler where it can be, and closed when gone) — named, left alone; else why it
-    cannot be reached from here (`part`)."""
-    t = _Target(eid, recs)
+    """A recorded endpoint (`t`, its records): reachable — a scratch context bound to it; held by a server that still
+    runs, or of another machine (read first against the scheduler where it can be, and closed when gone) — named, left
+    alone; else why it cannot be reached from here (`part`)."""
+    eid, recs = t.eid, t.recs
     facility, host = recs[-1].get("facility"), _host(recs)
     try:
         fac, why = await _facility(app, recs)
@@ -898,7 +935,7 @@ async def _target(app: AppCtx, eid: str, recs: list[dict], whose: dict,
     return t
 
 
-async def _guarded(t: _Target, call: Callable[[AppCtx], Awaitable[EndpointStatus | None]], *,
+async def _guarded(t: _Target, call: Callable[[AppCtx, float], Awaitable[EndpointStatus | None]], t0: float, *,
                    read: bool = False) -> EndpointStatus | None:
     """One endpoint's ask or stop: what its stop raised is that endpoint's `draining`, with the reason — never a tool
     error that leaves the others unsaid (review round 1). An ask that failed asks nothing: that endpoint's stop runs all
@@ -907,7 +944,7 @@ async def _guarded(t: _Target, call: Callable[[AppCtx], Awaitable[EndpointStatus
     `jobs.ledger_unreadable`; a stop that raises is this endpoint's `draining`)."""
     assert t.scratch is not None
     try:
-        return await call(t.scratch)
+        return await call(t.scratch, t0)
     except Exception as exc:  # noqa: BLE001
         why = f"{type(exc).__name__}: {str(exc)[:160]}" if str(exc) else type(exc).__name__
         if read:

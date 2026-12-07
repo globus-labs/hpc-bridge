@@ -2541,28 +2541,14 @@ def _room(deadline: float | None) -> float | None:
     return room if room > 0.5 else 0.0
 
 
-async def keep_scope(app: AppCtx, camps: list[dict[str, Any]], *,
-                     deadline: float | None = None) -> tuple[tuple[str, ...], tuple[int, ...]]:
-    """What a stop that keeps the campaigns must spare: each one's user endpoint (by its block request). A campaign none
-    of whose user endpoints ever started has no block to spare and is left out — a keep scope that finds nothing
-    refuses the whole release, and the session's own block would bill on (review round 1). `deadline`: the stop's for
-    these reads (the branch's review round 3: they had no bound); one not read by then is spared, as one whose read
-    failed is."""
-    ueps: list[str] = []
-    toks: list[int] = []
-    for c in camps:
-        lst: Listing | None = None
-        if (room := _room(deadline)) != 0.0:
-            try:
-                lst = await asyncio.wait_for(_listing(app, c), room)
-            except TimeoutError:
-                lst = None
-        if lst is not None and lst.ok and lst.no_uep:
-            continue
-        toks.append(int(c["token"]))
-        if c.get("uep_id"):
-            ueps.append(str(c["uep_id"]))
-    return tuple(ueps), tuple(toks)
+def keep_scope(camps: list[dict[str, Any]]) -> tuple[tuple[str, ...], tuple[int, ...]]:
+    """What a stop that keeps the campaigns must spare: each one's user endpoint, by its block request (and by its id,
+    once an abort recorded one). Nothing is read here: the release finds them in the very command that cancels
+    (scheduler_ops._scope_sh), and one that never started a user endpoint has no block there and spares nothing — so
+    the session's own block is released all the same (review round 1). The branch's review round 4: a read here, of
+    whether each had started one, shared the swarms' and aborts' time, and one not read in time made the release
+    refuse while the session's block billed on."""
+    return (tuple(str(c["uep_id"]) for c in camps if c.get("uep_id")), tuple(int(c["token"]) for c in camps))
 
 
 async def stop_cancel(app: AppCtx, camps: list[dict[str, Any]], *,
@@ -2614,26 +2600,35 @@ def after_stop(st: EndpointStatus, camps: list[dict[str, Any]], choice: str,
     that were not in the stop's question (one turned up after it, or its read failed) — kept as `keep` keeps them, and
     said so: a stop that has acted never answers "Nothing was done" (the branch's review round 1, D7 again). One whose
     release refused after this (our work on the block) says what it had done to them all the same, its status kept
-    (the branch's review round 3: a refusal had said nothing of the campaigns it aborted or paused first)."""
+    (the branch's review round 3: a refusal had said nothing of the campaigns it aborted or paused first) — one it
+    paused, and one already paused or aborting as it was. A kept pool is "spared by the release" only when the
+    scheduler confirmed that release (`st._released`; the branch's review round 4: said of a release that never
+    went)."""
     if st.status not in ("down", "draining"):
         if choice != "cancel":
-            st.notice = (f"Paused first (nothing more is admitted): campaign(s) {', '.join(c['id'] for c in camps)} — "
-                         "open_campaign(campaign_id=…, confirm_spend=True) resumes one. " + (st.notice or ""))
+            paused = [c for c in camps if c["state"] == "open"]   # read before the stop paused them
+            rest = [c for c in camps if c not in paused]
+            st.notice = ((f"Paused first (nothing more is admitted): campaign(s) {', '.join(c['id'] for c in paused)}"
+                          " — open_campaign(campaign_id=…, confirm_spend=True) resumes one. " if paused else "")
+                         + (f"Left as they were (nothing more is admitted): {_named(rest)}. " if rest else "")
+                         + (st.notice or ""))
             return st
-    elif choice == "late":
-        st.status = "draining"
-        st.spend_stopped = False
-        st.notice = (f"Not ended: campaign(s) {_named(camps)} were not in this stop's question (one turned up after "
-                     "it, or its read failed), so it kept them — each campaign's pool was spared by the release and "
-                     "runs what it has out (nothing more is admitted). stop_endpoint(campaigns=\"cancel\") or "
-                     + ", ".join(f"cancel('{c['id']}', 'abort')" for c in camps) + " ends one. " + (st.notice or ""))
-        return st
-    elif choice == "keep":
+    elif choice in ("late", "keep"):
+        spared = ("each campaign's pool was spared by the release and runs what it has out" if st._released else
+                  "each campaign's pool runs what it has out — this stop's release was not confirmed (below), and it "
+                  "never cancels their blocks")
+        if choice == "late":
+            st.status, st.spend_stopped = "draining", False
+            st.notice = (f"Not ended: campaign(s) {_named(camps)} were not in this stop's question (one turned up "
+                         f"after it, or its read failed), so it kept them — {spared} (nothing more is admitted). "
+                         "stop_endpoint(campaigns=\"cancel\") or "
+                         + ", ".join(f"cancel('{c['id']}', 'abort')" for c in camps) + " ends one. "
+                         + (st.notice or ""))
+            return st
         if st.status == "down":
             st.status, st.spend_stopped = "draining", None
-        st.notice = (f"Kept running, as asked: {_named(camps)} — each campaign's pool was spared by the release and "
-                     "runs what it has out (nothing more is admitted; open_campaign(campaign_id=…, confirm_spend=True) "
-                     "resumes one). " + (st.notice or ""))
+        st.notice = (f"Kept running, as asked: {_named(camps)} — {spared} (nothing more is admitted; "
+                     "open_campaign(campaign_id=…, confirm_spend=True) resumes one). " + (st.notice or ""))
         return st
     got = {r.id for r in results or []}
     short = [c for c in camps if c["id"] not in got] if results is not None else []

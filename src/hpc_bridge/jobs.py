@@ -48,7 +48,7 @@ import time
 from dataclasses import dataclass, field, replace
 from typing import Any, Literal
 
-from . import batch, meter, resources, row_engine, session_shell
+from . import batch, earlier, meter, resources, row_engine, session_shell
 from . import envs as env_mod  # block environments
 from .config import _parse_hhmmss
 from .context import AppCtx, _has_login_shape, scheduler_of
@@ -3204,7 +3204,8 @@ def session_block(app: AppCtx, eid: str | None) -> dict[str, Any]:
     session's compute block, warm with its job while there is one (the branch's review round 2: refusals had said
     cold while it ran) — else a block that may still bill there (review round 3: an earlier server's, or one a re-bind
     left, had read cold): what a re-bind left up (`app.ssh_left`), a block a stop or switch left (`left_blocks`), or a
-    block record not known to have ended (any session's). Cold when none is known."""
+    block record not known to have ended — this session's or a gone server's, never another live session's (round 4:
+    its block is its own). Cold when none is known."""
     rt = app.shapes.get("compute") if eid is not None and app.state.endpoint_id == eid else None
     if rt is not None:
         return {"block_state": "warm", "block_job_id": rt.block.job}
@@ -3214,7 +3215,8 @@ def session_block(app: AppCtx, eid: str | None) -> dict[str, Any]:
 
 def _block_left(app: AppCtx, eid: str) -> str | None:
     """The scheduler job of a block that may still bill on endpoint `eid` with no compute shape of this session there
-    (`session_block`), or None."""
+    (`session_block`), or None. Of several records, the latest confirmed (then the highest request: the same pick
+    whatever order they were written in)."""
     left = app.ssh_left.get(eid)
     if left is not None and left.up and left.job:
         return left.job
@@ -3224,10 +3226,13 @@ def _block_left(app: AppCtx, eid: str) -> str | None:
         return lb[-1].job
     led = batch.ledger_if_any(app)
     try:
-        recs = [r for r in led.open_blocks(eid) if r.get("job")] if led is not None else []
+        recs = [r for r in led.open_blocks(eid) if r.get("job") and earlier._whose(app, r) in ("mine", "earlier")
+                ] if led is not None else []
     except Exception:  # noqa: BLE001 - a record that cannot be read names nothing here
         recs = []
-    return str(recs[-1]["job"]) if recs else None
+    if not recs:
+        return None
+    return str(max(recs, key=lambda r: (float(r.get("confirmed_at") or 0.0), str(r.get("request") or "")))["job"])
 
 
 def reachable(app: AppCtx) -> bool:
@@ -3531,15 +3536,25 @@ def unconfirmed(st: EndpointStatus, what: str) -> EndpointStatus:
 
 def cancel_cut_short(app: AppCtx, st: EndpointStatus, rows: list[dict[str, Any]]) -> EndpointStatus:
     """jobs="cancel" whose cancel did not finish within the stop's share of its budget (server._stop_endpoint_jobs):
-    never `down` — the jobs it was for are named as not confirmed ended, with how each ends (the branch's review
-    round 3)."""
+    never `down` — `rows`, every job of ours that can still bill, each named with how it ends: one the cancel was for
+    as not confirmed ended (the branch's review round 3), one no cancel from here reaches as `after_stop` names it
+    (`_no_cancel_here`; round 4: those had gone unnamed)."""
     if st.status == "down":
         st.status = "draining"
     st.spend_stopped = False
     st.jobs = [job_info(j) for j in rows]
-    st.notice = (f"{st.notice or ''} Not confirmed ended: the cancel of {_jobs_words(app, rows)} did not finish in "
-                 "this stop's time, so they can still bill — stop_endpoint(jobs=\"cancel\") again, or "
-                 + ", ".join(f"cancel('{j['id']}', 'abort')" for j in rows) + ", ends them.").strip()
+    here = cancellable(app, rows)
+    beyond = [j for j in rows if j not in here]
+    words = []
+    if here:
+        words.append(f"Not confirmed ended: the cancel of {_jobs_words(app, here)} did not finish in this stop's time, "
+                     "so they can still bill — stop_endpoint(jobs=\"cancel\") again, or "
+                     + ", ".join(f"cancel('{j['id']}', 'abort')" for j in here) + ", ends them.")
+    if beyond:
+        words.append(f"Nothing here can cancel these Jobs-mode jobs of ours, which can still bill — "
+                     f"{_jobs_words(app, beyond)}: {_no_cancel_here(app, beyond)}. Calling stop_endpoint again does "
+                     "not end them.")
+    st.notice = f"{st.notice or ''} {' '.join(words)}".strip()
     return st
 
 

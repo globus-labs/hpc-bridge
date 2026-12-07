@@ -684,6 +684,11 @@ class EndpointStatus(_OmitsNullReason):
     # `campaigns`, `swarms`; several, from the one ask's merge, earlier.questions), so the whole call can be named
     # (server._whole_call) — never read from the notice's words
     _asks: tuple[str, ...] = PrivateAttr(default=())
+    # (not on the wire) a stop's release the scheduler confirmed: its own `released …` line — nothing of the
+    # endpoint's blocks is listed but what its keep scope spared (server._stop_endpoint_blocks). What a kept pool's and
+    # a handoff's words rest on (the branch's review round 4: they said "spared by the release" of a release that never
+    # went, and "cancelled" of blocks no release had reached) — never read from the notice's words
+    _released: str | None = PrivateAttr(default=None)
 
 
 # ---- batch phase 1 (vault `Planned/Batch and swarm execution.md`) ----------------------------------------------------
