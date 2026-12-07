@@ -105,7 +105,7 @@ async def test_a_stop_with_one_kind_asks_in_its_own_words_unchanged(world):  # n
     await _with_rows(world, 4)
     st = await server._stop_endpoint(world.app)
     own = poolmode.stop_question(world.app, poolmode.live(world.app), op="stop")
-    spend = {"session_spend"}   # filled at the tool's boundary (`server._fills_spend`), not by the question
+    spend = {"session_spend", "session_spend_unit"}   # both filled at the tool's boundary (`server._fills_spend`)
     assert st.model_dump(exclude=spend) == own.model_dump(exclude=spend), (st.notice, own.notice)
 
 

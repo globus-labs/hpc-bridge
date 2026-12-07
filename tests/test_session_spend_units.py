@@ -549,7 +549,8 @@ async def test_a_cold_stop_reaches_this_versions_records_by_the_catalog_id(monke
     recs = led.open_blocks(eid)
     assert recs and {r.get("facility") for r in recs} == {"anvil"}, [r.get("facility") for r in recs]
     monkeypatch.setattr(binding, "_facility_from_entry", lambda entry, *, account: app.facility)
-    t = await earlier._target(app, eid, recs, {(eid, r["request"]): "earlier" for r in recs}, None)
+    t = await earlier._target(app, earlier._Target(eid=eid, recs=recs), {(eid, r["request"]): "earlier" for r in recs},
+                              None)
     try:
         assert t.scratch is not None and context.facility_key(t.scratch) == context.facility_key(app) == "anvil"
         env = led.add_envelope("env-n3", facility=context.facility_key(app), account="hpcb", unit="node-hours",
