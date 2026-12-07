@@ -3,10 +3,11 @@ every test here ran red on main at 80057b6, but the guards that hold C1 in place
 wrapped, the answer through FastMCP's own Tool.run).
 
 - C1: every answer that carries `session_spend` gets it in ONE place, at the tool boundary, from the session's real
-  total: a number when it is known, None ("not known") when no charge factor is set, 0 only when nothing billed. It
-  had been carried by hand, and 69 of 111 answer constructions relied on the model's default, 0.0: run_shell's busy,
-  cold-start, error, no-facility and shape-reject answers said 0.0 beside a real total of null or 1.0 (probes P1, P2).
-  Review had fixed this class twice already, one path at a time.
+  total (since the user's decision of 2026-12-06: its node-hours, or billing units with a charge factor, with
+  `session_spend_unit` beside it — tests/test_session_spend_units.py), 0 only when nothing billed. It had been carried
+  by hand, and 69 of 111 answer constructions relied on the model's default, 0.0: run_shell's busy, cold-start, error,
+  no-facility and shape-reject answers said 0.0 beside a real total of null or 1.0 (probes P1, P2). Review had fixed
+  this class twice already, one path at a time.
 - (C2, a sleep-inclusive spend clock, is not here: the REPL clock is monotonic, so a laptop sleep pauses it — a known
   limitation; a sleep-inclusive clock for the spend clock and the presumptions alike is the planned fix.)
 - C3: the bill started at the call that read the block's proof, not at the proof (probe P3: 25 s late), and a check's
@@ -71,7 +72,7 @@ async def test_p1_a_busy_session_says_the_spend_its_block_is_billing(factor):
     busy = await _run_shell(app, "pwd")                                # the same session: refused, nothing ran
     assert busy.phase == "failed" and "still has a task running" in (busy.notice or "")
     real = cost._total_session_spend(app)
-    assert real is None if factor is None else real == pytest.approx(1.0, abs=1e-3)
+    assert real == pytest.approx(1.0, abs=1e-3)                        # 1 node-hour (× factor 1)
     assert _same(busy.session_spend, real)                             # it said 0.0
 
 
@@ -228,8 +229,8 @@ _EARLY = [_reserved, _no_facility, _shape_not_served, _spend_not_confirmed, _col
 
 async def test_every_early_answer_says_the_sessions_real_spend(monkeypatch, tmp_path):
     """run_shell's, reset_session's, poll_task's, ensure_endpoint_up's, status's, stop's and teardown's answers that
-    return before (or instead of) any work: each says the session's real total — not known (None) beside a billed
-    block with no charge factor, the number with one, and 0 only when nothing billed (never None there)."""
+    return before (or instead of) any work: each says the session's real total — its node-hours with no charge
+    factor, priced with one — and 0 only when nothing billed (never None there)."""
     wrong = []
     for factor, billed in ((None, 1.0), (1.0, 1.0), (1.0, 0.0), (None, 0.0)):
         for i, path in enumerate(_EARLY):
@@ -255,53 +256,54 @@ def test_an_answer_nobody_filled_says_not_known_never_free():
         assert out.session_spend is None, type(out).__name__
 
 
-async def test_the_boundary_keeps_a_figure_read_before_the_binding_reset():
-    """A stop or teardown that resets the binding reads its figure first and sets it; the boundary never replaces it
-    (not with the new binding's 0, nor with None), and fills only what no builder set."""
-    app = _app(factor=None, billed=1.0)                      # the real total now: not known
-    kept = cost.with_session_spend(app, EndpointStatus(status="down", block_state="cold", session_spend=1.5))
+async def test_the_boundary_fills_only_what_no_builder_set_and_a_detach_keeps_the_sessions_total():
+    """The boundary fills the figure and its unit together, only where no builder set them (the first fill stands: the
+    tools and their inner functions each wrap). A facility endpoint's detach drops every shape, and the session's
+    total survives it (the user's decision of 2026-12-06: it had started again from 0, so a teardown and a detach had
+    to read their figure before the reset and carry it by hand)."""
+    app = _app(factor=None, billed=1.0)
+    kept = cost.with_session_spend(app, EndpointStatus(status="down", block_state="cold", session_spend=1.5,
+                                                       session_spend_unit="node-hours"))
     assert kept.session_spend == 1.5
-    unknown = cost.with_session_spend(_app(factor=1.0), EndpointStatus(status="down", block_state="cold",
-                                                                       session_spend=None))
-    assert unknown.session_spend is None                    # an explicit "not known" stays not known
     filled = cost.with_session_spend(app, ShellOutcome(phase="failed", block_state="cold"))
-    assert filled.session_spend is None and "session_spend" in filled.model_fields_set
-    # end to end: a facility endpoint's detach drops every shape (the binding starts again from 0)
+    assert filled.session_spend == pytest.approx(1.0) and filled.session_spend_unit == "node-hours"
+    assert {"session_spend", "session_spend_unit"} <= filled.model_fields_set
+    # end to end: a facility endpoint's detach drops every shape; the session keeps what its block billed
     mep = _app(factor=1.0, supported_shapes=("compute",))
     assert (await _ensure_endpoint_up(mep, confirm_spend=True)).status == "up"
     mep.shapes["compute"].warm_since -= 3600
     st = await _teardown_endpoint(mep)
     assert st.status == "down" and st.session_spend is not None and st.session_spend >= 1.0 - 1e-3
-    assert cost._total_session_spend(mep) == 0.0             # the new binding's, which the answer does not say
+    assert st.session_spend_unit == "billing units"
+    assert cost._total_session_spend(mep) == pytest.approx(st.session_spend)   # it read 0.0: "a new binding's"
 
 
-# The functions that may set `session_spend` themselves: the boundary, and the two answers whose figure is read before
-# the binding resets (a teardown's, and a facility endpoint's detach), which the boundary would otherwise read as 0.
-_BY_HAND = {("cost.py", "with_session_spend"), ("server.py", "_finish_teardown"),
-            ("server.py", "_teardown_endpoint_blocks")}
+# The functions that may set `session_spend` (and its unit) themselves: the boundary alone. A teardown and a facility
+# detach had carried their own, read before the binding reset to 0; the reset keeps the session's total now.
+_BY_HAND = {("cost.py", "with_session_spend")}
 
 
 def _sets_session_spend(node: ast.AST) -> bool:
-    """Any way the product could set the figure itself: a keyword (a constructor, `model_copy`, `dict(…)`), a store to
-    the attribute (an assignment, `+=`, a tuple unpacking), a dict key (`model_copy(update=…)`, a `**{…}` mapping), a
-    store by subscript (`__dict__["session_spend"]`, a kwargs dict), or a call that names the field (`setattr`,
-    `object.__setattr__`, `__dict__.update`)."""
-    name = "session_spend"
+    """Any way the product could set the figure or its unit itself: a keyword (a constructor, `model_copy`, `dict(…)`),
+    a store to the attribute (an assignment, `+=`, a tuple unpacking), a dict key (`model_copy(update=…)`, a `**{…}`
+    mapping), a store by subscript (`__dict__["session_spend"]`, a kwargs dict), or a call that names the field
+    (`setattr`, `object.__setattr__`, `__dict__.update`)."""
+    names = ("session_spend", "session_spend_unit")
     if isinstance(node, ast.keyword):
-        return node.arg == name
+        return node.arg in names
     if isinstance(node, ast.Attribute):
-        return node.attr == name and isinstance(node.ctx, ast.Store)
+        return node.attr in names and isinstance(node.ctx, ast.Store)
     if isinstance(node, ast.Subscript):
         return (isinstance(node.ctx, ast.Store) and isinstance(node.slice, ast.Constant)
-                and node.slice.value == name)
+                and node.slice.value in names)
     if isinstance(node, ast.Dict):
-        return any(isinstance(k, ast.Constant) and k.value == name for k in node.keys)
+        return any(isinstance(k, ast.Constant) and k.value in names for k in node.keys)
     if not isinstance(node, ast.Call):
         return False
     f = node.func
     setter = ((isinstance(f, ast.Name) and f.id == "setattr")
               or (isinstance(f, ast.Attribute) and f.attr in ("__setattr__", "setdefault")))
-    return setter and any(isinstance(a, ast.Constant) and a.value == name for a in node.args)
+    return setter and any(isinstance(a, ast.Constant) and a.value in names for a in node.args)
 
 
 def test_the_by_hand_guard_sees_every_way_to_set_it():
@@ -312,6 +314,7 @@ def test_the_by_hand_guard_sees_every_way_to_set_it():
             "ShellOutcome(phase='x', session_spend=1.0)", "ShellOutcome(**{'session_spend': 1.0})",
             "ShellOutcome(**dict(session_spend=1.0))", "out.model_copy(update={'session_spend': 1.0})",
             "out.__dict__.update(session_spend=1.0)"]
+    ways += ["out.session_spend_unit = 'node-hours'", "ShellOutcome(phase='x', session_spend_unit='node-hours')"]
     missed = [code for code in ways if not any(_sets_session_spend(n) for n in ast.walk(ast.parse(code)))]
     assert not missed
     assert not any(_sets_session_spend(n) for n in ast.walk(ast.parse("x = out.session_spend")))   # a read

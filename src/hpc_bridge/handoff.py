@@ -48,7 +48,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from . import envs, resources, runner, template_render
 from .config import _parse_hhmmss
-from .context import AppCtx, _has_login_shape, _no_facility_bound, scheduler_of
+from .context import AppCtx, _has_login_shape, _no_facility_bound, facility_key, scheduler_of
 from .models import NAME, NATIVE_ID, UUID, WALLTIME, EndpointStatus, HandoffRef
 from .state import write_private
 
@@ -1144,8 +1144,9 @@ async def _metadata(app: AppCtx, eid: str) -> dict[str, Any]:
 
 def _key(app: AppCtx, eid: str, caller: dict[str, Any]) -> str:
     """What one handoff is: the caller's OWN config (never the facility's or the session's defaults under it, which may
-    move — review round 1, item 3), on this facility and endpoint."""
-    who = {"facility": app.machine or getattr(app.facility, "name", None), "eid": eid, "uec": caller}
+    move — review round 1, item 3), on this facility (its catalog id, however it was named: review round 6 of the spend
+    clock, N3) and endpoint."""
+    who = {"facility": facility_key(app), "eid": eid, "uec": caller}
     return hashlib.sha256(json.dumps(who, sort_keys=True, default=str).encode()).hexdigest()
 
 

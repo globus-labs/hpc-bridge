@@ -1987,7 +1987,7 @@ async def run_into(app: AppCtx, cid: str, *, command: Any, rows: Any, task_wallt
         return batch.refused(f"the default results directory {rd!r} cannot be used; pass results_dir=")
     led.add_batch(bid, command=command, rows=rows, task_walltime_s=wall, capacity=_window_of(camp), results_dir=rd,
                   idempotent=idempotent, endpoint_id=camp.get("endpoint_id"), uec_hash=camp["uec_hash"],
-                  session_id=session_id, owner=batch.owner_of(app), facility=app.machine,
+                  session_id=session_id, owner=batch.owner_of(app), facility=jobs.facility_key(app),
                   script_hash=hashlib.sha256(command.encode()).hexdigest()[:16], sized=False, env=env_rec,
                   campaign_id=cid)
     async with app.lock:

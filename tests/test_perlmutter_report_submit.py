@@ -33,6 +33,7 @@ The facility text here is SYNTHETIC, shaped like the report (no real account, us
 """
 from __future__ import annotations
 
+import dataclasses
 import json
 import subprocess
 import time
@@ -102,7 +103,7 @@ async def _lost_refusal(monkeypatch, tmp_path):
         return ShellOutcome(phase="complete", exit_code=0, stdout=out, block_state="warm")
 
     monkeypatch.setattr(server, "_run_shell", login)              # the login channel the scheduler ops ride
-    server._shape_runtime(app, "compute").provisioning_since = time.monotonic() - 600
+    server._shape_runtime(app, "compute").block.cold_since = time.monotonic() - 600
     return app, await _ensure_endpoint_up(app, shape="compute")
 
 
@@ -143,7 +144,7 @@ async def test_6_run_shell_alone_reads_the_refusal_past_the_grace_and_reuses_it_
     rt = server._shape_runtime(app, "compute")
     out = await _run_shell(app, "hostname", shape="compute")          # inside the grace: the plain cold start
     assert out.phase == "cold_start" and "REJECTED" not in (out.notice or "") and probes == []
-    rt.provisioning_since = time.monotonic() - 600
+    rt.block.cold_since = time.monotonic() - 600
     out = await _run_shell(app, "hostname", shape="compute")
     assert out.phase == "cold_start" and len(probes) == 1 and out.notice.startswith("allocating nodes…")
     assert (f"this block's user endpoint logged the scheduler's reply to its submission, {_QUOTED}: {PM!r}. {_LIKELY} "
@@ -151,12 +152,15 @@ async def test_6_run_shell_alone_reads_the_refusal_past_the_grace_and_reuses_it_
     assert rt.spend_confirmed is True and rt.rejection is None         # a log read voids nothing (#213)
     again = await _run_shell(app, "hostname", shape="compute")        # the next poll: the same words, no second probe
     assert again.notice == out.notice and len(probes) == 1
-    epoch, at, words = rt.probe_said
-    rt.probe_said = (epoch, at - server._COLD_PROBE_REUSE_S, words)   # a minute on: it looks again
+    block, at, words = rt.probe_said
+    assert block is rt.block                                          # the words are about this block
+    rt.probe_said = (block, at - server._COLD_PROBE_REUSE_S, words)   # a minute on: it looks again
     await _run_shell(app, "hostname", shape="compute")
     assert len(probes) == 2
-    rt.block_epoch += 1                                               # other terms (a switch): never another's words
-    rt.probe_said = (epoch, time.monotonic(), "— stale words")
+    # another block (a switch, a reap, a rejection: a fresh record) — here with the same cold spell, so only the
+    # record tells them apart: never another block's words
+    rt.block = dataclasses.replace(rt.block)
+    rt.probe_said = (block, time.monotonic(), "— stale words")
     assert "stale" not in ((await _run_shell(app, "hostname", shape="compute")).notice or "")
 
 
@@ -550,7 +554,7 @@ async def test_6_run_shell_never_waits_on_a_busy_or_slow_login_worker_for_its_pr
 
     monkeypatch.setattr(server, "_run_shell", stuck)
     monkeypatch.setattr(server, "_COLD_PROBE_WAIT_S", 0.2)
-    rt.provisioning_since = time.monotonic() - 600
+    rt.block.cold_since = time.monotonic() - 600
     login = server._shape_runtime(app, "login")
     login.inflight = 1                                                # the agent's command on the login shape
     out = await _run_shell(app, "hostname", shape="compute")

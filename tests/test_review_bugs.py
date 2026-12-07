@@ -68,9 +68,9 @@ async def test_provisioning_clock_resets_when_warm_by_any_route():
     app = _warm_app()
     app.runner_factory = lambda eid, user_endpoint_config=None, **_kw: _FakeRunner(eid, _Res(0, "", ""))
     rt = _shape_runtime(app, "compute")
-    rt.provisioning_since = time.monotonic() - 9999
+    rt.block.cold_since = time.monotonic() - 9999
     assert await _confirm_worker(app, "compute", force=True) == "warm"
-    assert rt.provisioning_since is None
+    assert rt.block.cold_since is None
 
 
 # 3. Slurm's day-format walltime --------------------------------------------------------------

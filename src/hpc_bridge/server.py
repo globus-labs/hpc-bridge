@@ -82,6 +82,7 @@ from .connect import (  # noqa: F401 - re-exported for imports; PATCH connect.di
 from .context import (  # noqa: F401 - re-exported: tools + tests import them from here
     DEFAULT_SHAPE,
     AppCtx,
+    Block,
     LeftBlock,
     SentCheck,
     ShapeRuntime,
@@ -97,6 +98,7 @@ from .cost import (  # noqa: F401 - re-exported
     _session_spend,
     _settle_billing,
     _total_session_spend,
+    spend_unit,
     with_session_spend,
 )
 from .lifecycle import BlockState, EndpointState, ProvisionResult
@@ -237,6 +239,7 @@ async def lifespan(server: FastMCP) -> AsyncIterator[AppCtx]:
         login_flow=LoginFlow(),
         # the startup pin's default terms (registry or preset; recorded only by a pin that succeeded); None unpinned
         terms_origin=binding._PINNED_ORIGIN.get(config.machine() or ""),
+        pinned_machine=binding.pinned_id(),   # its facility key, however HPC_BRIDGE_MACHINE spelled it
         reach=REACH,
     )
     try:
@@ -424,14 +427,36 @@ def _fills_spend(tool: Callable[_P, Awaitable[_R]]) -> Callable[_P, Awaitable[_R
     """The tool boundary of every answer that carries `session_spend` (ShellOutcome, EndpointStatus, BatchStatus): the
     figure is filled here, from the session's real total (cost.with_session_spend), never by the answer's builder. On
     the tools and on the inner `_tool(app, …)` each wraps (what tests and run_batch call); the first fill stands. The
-    signature and annotations are the tool's own: FastMCP builds the tool's schema from them."""
+    signature and annotations are the tool's own: FastMCP builds the tool's schema from them. The clocks of blocks let
+    go of while D9's ran on them are settled first (warmth._settle_left_behind). While D9's clock runs with its earlier
+    work out, the MCP tool's own answer — never an inner helper's, which the login runner and the stops read and quote
+    (review round 5, F1) — says why the block is counted and what would end it (warmth._behind_note)."""
     @functools.wraps(tool, assigned=(*functools.WRAPPER_ASSIGNMENTS, "__annotations__"))
     async def answered(*args: _P.args, **kwargs: _P.kwargs) -> _R:
         out = await tool(*args, **kwargs)
         if isinstance(out, (ShellOutcome, EndpointStatus, BatchStatus)) and (app := _app_of(args, kwargs)) is not None:
+            warmth._settle_left_behind(app)
             with_session_spend(app, out)
+            outer = not any(isinstance(a, AppCtx) for a in (*args, *kwargs.values()))   # called with an MCP Context
+            if (outer and (note := warmth._behind_note(app, stop_refused=lambda: _stop_would_refuse(app))) is not None
+                    and note not in (out.notice or "")):
+                out.notice = f"{out.notice} {note}" if out.notice else note
         return out
     return answered
+
+
+def _stop_would_refuse(app: AppCtx) -> bool:
+    """Could stop_endpoint refuse now: for work of ours on the compute block (`_busy_block_refusal`), or for a command
+    of ours whose result the client lost (`_lost_commands`, the stop's own list: it refuses while the service says one
+    still runs, which only the stop asks — review round 6, N1): those kept, and those no poll has taken in yet
+    (`warmth._lost_unpolled`)? Read from what this process holds. A ledger that cannot be read here says it may: the
+    note then names no stop it cannot promise."""
+    eid = app.state.endpoint_id or ""
+    try:
+        lost = [*app.sent_checks.get(eid, []), *warmth._lost_unpolled(app, eid)]
+        return _busy_block_refusal(app, eid, op="stop") is not None or bool(_lost_commands(app, lost))
+    except Exception:  # noqa: BLE001 - only the wording of a note rides on it
+        return True
 
 
 @_fills_spend
@@ -857,7 +882,6 @@ def _block_answer(app: AppCtx, shape: str, rt: ShapeRuntime, state: ProvisionRes
     receipt_terms = (block_terms(app, rt, named=applied.named)
                      if confirm_spend and billable and not applied.was_confirmed and rt.spend_confirmed else None)
     eid = app.state.endpoint_id
-    spend = _total_session_spend(app)   # for the notice's words only: the answer's figure is the boundary's
     elapsed = 0.0
     status: Literal["up", "provisioning"]
     if state == "warm" and app.state.endpoint_id is not None:
@@ -865,20 +889,22 @@ def _block_answer(app: AppCtx, shape: str, rt: ShapeRuntime, state: ProvisionRes
     repaired = _env_repair_note(app)
     if state == "warm":
         status, notice = "up", repaired + (_worker_notice(rt.last_canary) or "worker live")
-        rt.provisioning_since = None  # warm -> the cold-start grace clock resets (#32)
+        rt.block.cold_since = None  # warm -> the cold-start grace clock resets (#32)
         if shape == "login" and app.machine:  # the login shape is PROVEN here too, not only inside connect
             connect._commit_proven_facility(app, app.machine)
         if billable:  # #21: name the block's bounds so a caller runs long work as a task
             bounds = _billed_bounds_note(app, rt)
             notice = f"{notice}. {bounds}" if notice else bounds
-            if spend is None:  # walk finding: "session_spend: 0" on a billed block read as a free tier
-                notice += (" (session_spend is null — not known — because no charge factor is configured for "
-                           "this facility: the block is still a billed allocation, not a free tier)")
+            if spend_unit(app) == "node-hours":   # walk finding: a 0, then a null, on a billed block read as free
+                why = ("no charge factor is configured for this facility" if app.charge_factor is None else
+                       "HPC_BRIDGE_CHARGE_FACTOR prices one facility, and this session has billed on more")
+                notice += (f" (session_spend counts node-hours: {why}, so it is not in the allocation's own units — "
+                           "the block is a billed allocation, not a free tier)")
     else:
         status = "provisioning"
-        if rt.provisioning_since is None:  # start the grace clock on the first cold poll
-            rt.provisioning_since = time.monotonic()
-        elapsed = time.monotonic() - rt.provisioning_since
+        if rt.block.cold_since is None:  # start the grace clock on the first cold poll
+            rt.block.cold_since = time.monotonic()
+        elapsed = time.monotonic() - rt.block.cold_since
         stale = getattr(app.facility, "stale_worker_note", lambda: None)()
         job, verified = warmth._known_block_job(app, rt)
         notice = _allocating_notice(applied.partition, elapsed, facility_mep=not _has_login_shape(app),
@@ -921,7 +947,7 @@ def _cold_verdict(app: AppCtx, rt: ShapeRuntime, state: BlockState, applied: _Ap
     cause. `repaired`: what a repair of the endpoint's environment did, which opens every answer. Callers hold
     app.lock."""
     if rt.transient_conflicts >= TRANSIENT_CONFLICT_LIMIT:
-        rt.provisioning_since = None
+        rt.block.cold_since = None
         why = (f"the endpoint refused to start for this identity {rt.transient_conflicts} times in a row "
                f"(RESOURCE_CONFLICT: 'already in use … concurrent requests'). This is NO LONGER transient: "
                "another session with the SAME Globus identity is starting or holding a user endpoint here "
@@ -932,7 +958,7 @@ def _cold_verdict(app: AppCtx, rt: ShapeRuntime, state: BlockState, applied: _Ap
         # Globus Auth refused to refresh the stored login: nothing can be sent until the user logs in again.
         # Not "allocating nodes…", not a config fault (live 2026-10-14). The block's state is not known, so it
         # stays `provisioning`, never a `down` that could hide a block still billing.
-        rt.provisioning_since = None  # the cold-start clock restarts once work can be sent again
+        rt.block.cold_since = None  # the cold-start clock restarts once work can be sent again
         return EndpointStatus(
             status="provisioning", block_state=state, endpoint_id=eid,
             partition=applied.partition, account=applied.account, block=receipt_terms,  # what it confirmed
@@ -944,7 +970,7 @@ def _cold_verdict(app: AppCtx, rt: ShapeRuntime, state: BlockState, applied: _Ap
         from .login import globus_identity_label
 
         identity = globus_identity_label(fetch=False)  # never a network call under app.lock
-        rt.provisioning_since = None
+        rt.block.cold_since = None
         return _down_status(eid, applied, _answer_notice(app, rt, applied, repaired + _no_account_notice(
             app, rt.last_canary.error, identity)))
     if rt.last_canary is not None and _submit_rejected(rt.last_canary.error):
@@ -953,7 +979,7 @@ def _cold_verdict(app: AppCtx, rt: ShapeRuntime, state: BlockState, applied: _Ap
         # nodes…" with the cause buried in a suffix (live 2026-09-09: five polls before anyone read it).
         # With one block, _provision has voided the spend confirmation (warmth._void_rejected): the next
         # call without confirm_spend asks again, and a stop expects no pilot from it.
-        rt.provisioning_since = None
+        rt.block.cold_since = None
         return _down_status(eid, applied,
                             _answer_notice(app, rt, applied, repaired + _rejected_notice(app, rt, rt.last_canary)))
     return None
@@ -1016,9 +1042,10 @@ async def _probe_cold_block(app: AppCtx, shape: str, rt: ShapeRuntime, eid: str,
     lock (its dispatch takes it), and what it found recorded on the runtime and terms it was for — and the pilot it
     names recorded as one of this session's blocks (`AppCtx.session_pilots`). Returns the words it
     adds to the notice ("" when it could not tell, or inside the grace) and the probe (None: it could not tell)."""
-    # what the probe is for, read before it runs off the lock: a concurrent switch bumps `block_epoch`
-    # (and when a worker last answered, so the record can tell one that answered DURING the probe)
-    probe_epoch, answered = rt.block_epoch, rt.block.warm_confirmed_at
+    # what the probe is for, read before it runs off the lock: the block (a concurrent switch, reap or rejection starts
+    # another, which its reading is no news about — warmth._same_block) and when a worker last answered on it, so the
+    # record can tell one that answered DURING the probe
+    probe_block, answered = rt.block, rt.block.warm_confirmed_at
     # the block request names its user endpoint's log, where the probe may read a refusal's own words (quoted only:
     # a log read is not conclusive, so nothing is voided on it — the block stays `provisioning`)
     found, probe = await scheduler_ops._augment_provisioning(app, eid, "", elapsed, _login_runner(app),
@@ -1028,8 +1055,8 @@ async def _probe_cold_block(app: AppCtx, shape: str, rt: ShapeRuntime, eid: str,
     found = found.strip()
     async with app.lock:
         if (elapsed >= PROVISION_GRACE_S and app.state.endpoint_id == eid and app.shapes.get(shape) is rt
-                and rt.block_epoch == probe_epoch):
-            rt.probe_said = (probe_epoch, time.monotonic(), found)  # for run_shell's cold answer (_cold_answer)
+                and warmth._same_block(rt, probe_block)):
+            rt.probe_said = (probe_block, time.monotonic(), found)  # for run_shell's cold answer (_cold_answer)
         if probe is not None and probe.category != "unknown":
             if probe.subject:
                 # the block's pilot, as the answer names it (`block_job_id`): this session's own block from here, so
@@ -1040,13 +1067,13 @@ async def _probe_cold_block(app: AppCtx, shape: str, rt: ShapeRuntime, eid: str,
                 # (jobs._link_block: a guess linked there hid a bigger block behind it — review round 2, B1)
                 app.session_pilots.add((eid, probe.subject))
             # what is still queued or HELD, for a switch or a reconnect to say (a held pilot never idle-releases)
-            warmth._record_pilots(app, shape, rt, eid, probe_epoch, probe.live, probe.subject, probe.exact)
+            warmth._record_pilots(app, shape, rt, eid, probe_block, probe.live, probe.subject, probe.exact)
             if probe.dead is not None:
                 # A pilot that ran and died before any worker answered: the check it was started for is still
                 # queued, and the endpoint can submit pilots for it. Recorded to NAME it (a stop says what became of
                 # that check, which its own state decides) — on the runtime and terms the probe was for (live
                 # 2026-10-15, slurm_worker_died).
-                warmth._record_dead_pilot(app, shape, rt, eid, probe_epoch, answered, *probe.dead, probe.jobs)
+                warmth._record_dead_pilot(app, shape, rt, eid, probe_block, answered, *probe.dead, probe.jobs)
     return found, probe
 
 
@@ -2007,14 +2034,19 @@ async def _stop_endpoint_blocks(app: AppCtx) -> EndpointStatus:
             return _draining(app, eid, _unconfirmed_notice("reached_block", detail=detail, what=what, action=action))
         # A worker answered a check of another call AFTER this stop's last cancel began: that block is up now.
         up_late = _answered_since(app.shapes.get(DEFAULT_SHAPE), settled.released_at)
-        warmth._drop_compute_shape_locked(app)  # its spend stays in the session total, its checks with the endpoint
+        # its spend stays in the session total (to its latest end where the block may still be up), its checks with
+        # the endpoint
+        warmth._drop_compute_shape_locked(app, released=confirmed and not up_late)
         if confirmed:  # the release cancelled every pilot of this endpoint: a re-bind names none (an unconfirmed one —
             app.ssh_left.pop(eid, None)  # a cold channel, a refused qdel, out of time — may have left a held one)
+            warmth._end_left_behind(app, eid)   # …and a block left there behind earlier work ended with them
         warmth._settle_checks(app, eid, checks, states)
-        # a check sent while the release ran (a concurrent ensure_endpoint_up) was not looked at: what its own future
-        # says, else queued
+        # a check sent while the release ran (a concurrent ensure_endpoint_up), or a command whose result the client
+        # lost meanwhile and no poll took in (`warmth._lost_unpolled`), was not looked at: what its own future says,
+        # else queued
         seen = {warmth._check_key(c) for c in checks}
-        late = [c for c in app.sent_checks.get(eid, []) if warmth._check_key(c) not in seen
+        late = [c for c in [*app.sent_checks.get(eid, []), *warmth._lost_unpolled(app, eid)]
+                if warmth._check_key(c) not in seen
                 and warmth._local_state(c, time.time(), drop_no_id=fresh) not in ("ok", "failed", "unsent")]
     finally:
         app.lock.release()
@@ -2200,6 +2232,15 @@ async def _gone_within(app: AppCtx, deadline: float) -> bool:
         return False
 
 
+def _lost_commands(app: AppCtx, checks: list[SentCheck]) -> list[SentCheck]:
+    """The commands of ours whose result the client lost that a stop looks up before it releases
+    (`_lost_command_refusal`): inside their ceiling, and not known resolved. The D9 note reads the same list
+    (`_stop_would_refuse`), so the two never disagree on whether a stop may refuse."""
+    now = time.time()
+    return [c for c in checks if c.what == "command" and (c.ceiling_at is None or now < c.ceiling_at)
+            and (c.tid is None or c.tid not in app.resolved_checks)]
+
+
 async def _lost_command_refusal(app: AppCtx, eid: str, checks: list[SentCheck], fresh: bool,
                                 deadline: float) -> EndpointStatus | None:
     """A command of ours whose result the client lost (its future failed on the client's side alone) that the SERVICE
@@ -2209,8 +2250,7 @@ async def _lost_command_refusal(app: AppCtx, eid: str, checks: list[SentCheck], 
     looks it up —, or a record the service no longer returns) never blocks a stop: the stop releases, and names it in
     its `draining` while it cannot be read. Nor does one past its ceiling (`SentCheck.ceiling_at`: killed at its
     walltime once running, plus the grace a queued one gets). None: nothing holds the stop."""
-    now = time.time()
-    cmds = [c for c in checks if c.what == "command" and (c.ceiling_at is None or now < c.ceiling_at)]
+    cmds = _lost_commands(app, checks)
     if not cmds:
         return None
     states = await warmth._check_states(cmds, _lookup_client(app),
@@ -2587,11 +2627,10 @@ async def _teardown_endpoint_blocks(app: AppCtx) -> EndpointStatus:
             # the block it leaves, resolved before the shapes go, banked to its latest end and remembered (#178)
             rt = app.shapes.get(DEFAULT_SHAPE)
             current = warmth._leave_block(app, DEFAULT_SHAPE, rt, how="detach") if rt is not None else None
-            spent = _drop_all_shapes(app, bank=True)  # banks the compute shape too; app.tasks cleared
+            # banks the compute shape too (its hours stay in the session's spend: the boundary says it); tasks cleared
+            _drop_all_shapes(app, bank=True)
             # `down`: OUR state is fully cleared; the facility's endpoint is untouched — and so is its block
-            out = _left_blocks_status(app, eid, current, lost, op="detach")
-            out.session_spend = spent   # what the binding billed, read before the drop reset it (the boundary keeps it)
-            return out
+            return _left_blocks_status(app, eid, current, lost, op="detach")
         if task is None:
             assert eid is not None  # the no-endpoint case returned above
             app.teardown_eid, app.teardown_release, app.teardown_asked_code = eid, None, False
@@ -2639,8 +2678,9 @@ async def _run_teardown(app: AppCtx, fac, machine: str | None, eid: str) -> Endp
         app.teardown_release = bool(confirmed)
         # The block is being released: stop its spend clock NOW, as stop_endpoint does — not after the login-node
         # ops (minutes on Expanse), and not never on the one-time-code path (review 2026-09-05 #6c). The spend
-        # stays in the session total (app.released_spend).
-        await warmth._drop_compute_shape(app)
+        # stays in the session total (app.released_spend) — to the block's latest end when the release is not
+        # confirmed: it may run on to its idle-release or its walltime (review round 6)
+        await warmth._drop_compute_shape(app, released=bool(confirmed))
         gate = await _teardown_preauth_gate(app, eid, fac=fac, machine=machine)
         if gate is not None:
             return gate
@@ -2737,17 +2777,22 @@ async def _finish_teardown(app: AppCtx, eid: str, *, fac=None) -> EndpointStatus
                     notice += f". But {report['record_error']}"
     async with app.lock:  # clear everything so a stray run_shell can't silently revive a stale endpoint
         # — unless a connect meanwhile bound a NEW endpoint: that state is its, not this teardown's to clear
-        ours = app.state.endpoint_id in (eid, None)
-        spent = _drop_all_shapes(app, bank=True) if ours else _total_session_spend(app)
+        if app.state.endpoint_id in (eid, None):   # its blocks' hours stay in the session's spend (the boundary's)
+            _drop_all_shapes(app, bank=True)
         warmth._forget_checks(app, eid)  # the endpoint is deleted, and its user endpoints with our checks with it
         app.ssh_left.pop(eid, None)
+        if app.teardown_release is not False:   # its blocks were released with it: a block left behind earlier work too
+            warmth._end_left_behind(app, eid)
+        else:   # a block left there behind earlier work runs on, and no stop of ours reaches it now: the user's cancel
+            for b in app.left_behind:
+                if b.endpoint_id == eid:
+                    b.no_stop = True
         earlier.end_endpoint(app, eid, "teardown")   # its blocks were released with it: their records close
     await warmth._flush_all(app, timeout=5.0)  # its record goes before the answer says it is gone
     return EndpointStatus(
         status="down",
         block_state="cold",
         endpoint_id=eid,
-        session_spend=spent,
         notice=notice + ". It will NOT be reused — a fresh connect_facility re-bootstraps over SSH. "
         "Do NOT call run_shell now (it would provision a new endpoint).",
     )
@@ -2956,7 +3001,10 @@ async def _ready_session(
             if busy is None:
                 if agent_call:
                     app.sessions_waiting.add(session_id)   # handed back with the count
-                rt.inflight += 1  # the worker is about to be busy with this: a canary meanwhile is not a reap probe
+                # the worker is about to be busy with this: a canary meanwhile is not a reap probe — on this block only
+                # (`Block.waiting`: a reap during the wait starts another, which this call is no news about)
+                rt.inflight += 1
+                rt.block.waiting += 1
                 # The confirmed block's job: the command runs only there. Within CANARY_TTL_S no check ran first, so
                 # this guard is what keeps it off a replacement the user never confirmed (session_shell).
                 guard = warmth._new_guard(rt)
@@ -3004,14 +3052,14 @@ async def _cold_answer(app: AppCtx, shape: str, rt: ShapeRuntime, block: BlockSt
         if app.shapes.get(shape) is not rt or app.state.endpoint_id != eid:
             return out
         now = time.monotonic()
-        if rt.provisioning_since is None:
-            rt.provisioning_since = now
-        since, elapsed, seen = rt.provisioning_since, now - rt.provisioning_since, rt.probe_said
+        if rt.block.cold_since is None:
+            rt.block.cold_since = now
+        since, elapsed, seen = rt.block.cold_since, now - rt.block.cold_since, rt.probe_said
         login = app.shapes.get("login")
         busy = login is not None and (login.inflight > 0 or bool(_live_task_handles(app, "login")))
     if elapsed < PROVISION_GRACE_S:
         return out
-    if seen is not None and seen[0] == rt.block_epoch and seen[1] >= since and now - seen[1] < _COLD_PROBE_REUSE_S:
+    if seen is not None and seen[0] is rt.block and seen[1] >= since and now - seen[1] < _COLD_PROBE_REUSE_S:
         found = seen[2]
     elif busy:  # its one worker is running a command: a probe would wait behind it
         found = ""
@@ -3072,6 +3120,9 @@ async def _dispatch_counted(
     counted: ShapeRuntime | None = rt  # the in-flight count _ready_session took, until it is handed back
     fut: Any = None  # the SDK future, once sent
     sub = submission  # the scheduler job the command submits by hand, if any (_run_shell finds it before the count)
+    # the block it goes out on: its answer is proof of life for that block only — a reap or a rejection during the
+    # sync-wait starts another, which it is no news about (warmth._same_block)
+    sent_block = rt.block
 
     def tracked() -> bool:
         return rt.runner is runner and runner.endpoint_id == app.state.endpoint_id
@@ -3092,17 +3143,18 @@ async def _dispatch_counted(
                 out = dispatch.failure_outcome(exc, "warm")
             else:  # still running past the sync-wait -> a poll handle, NOT a kill
                 async with app.lock:
-                    rt.inflight -= 1  # the handle takes over as the liveness signal, in the same locked step
+                    _hand_back(rt, sent_block)  # the handle takes over as the liveness signal, in the same locked step
                     counted = None
                     if not tracked():
                         return _released_under_outcome(app, None, runner.walltime)
                     task_id = _register_task(app, shape, session_id, command, fut, runner.walltime, runtime=rt,
-                                             reset=reset, submission=sub, guard=guard, env=env)
+                                             reset=reset, submission=sub, guard=guard, env=env, block=sent_block)
                     released = app.shapes.get(shape) is not rt
+                    ended = released or not warmth._same_block(rt, sent_block)   # (ended while it waited)
                     out = _with_submission_notice(
                         _running_outcome(app, task_id, runner.walltime, reset=reset,
-                                         block_state="cold" if released else "warm",
-                                         block_left_s=None if released else _block_left_s(rt),
+                                         block_state="cold" if ended else "warm",
+                                         block_left_s=None if ended else _block_left_s(rt),
                                          kills=getattr(runner, "kills_at_ceiling", True)), sub, shape)
                     gid = getattr(fut, "task_id", None)
                     if isinstance(gid, str) and batch.is_task_uuid(gid):
@@ -3111,14 +3163,15 @@ async def _dispatch_counted(
                                                  result_key=result_key, handle=task_id)
                     if released:  # released under the call: tracked, but don't revive the shape
                         return _released_under_outcome(app, out, runner.walltime)
-                    _note_dispatch(rt, out)  # the worker took our task -> it's alive
+                    if not ended:
+                        _note_dispatch(rt, out)  # the worker took our task -> it's alive
                     return out
         except Exception as exc:  # noqa: BLE001 - the submit or the task failed: a structured outcome, never a raise
             out = dispatch.failure_outcome(exc, "warm")
         else:
             out = dispatch.complete_outcome(res, "warm")
         async with app.lock:
-            rt.inflight -= 1
+            _hand_back(rt, sent_block)
             counted = None
             if fut is not None:  # a future that failed on the client's side alone: the task may live on — evidence
                 warmth._keep_lost_command(app, shape, rt, fut, getattr(runner, "task_client", lambda: None)(),
@@ -3131,19 +3184,22 @@ async def _dispatch_counted(
             if app.shapes.get(shape) is not rt:  # released under the call: say so, and don't revive the shape
                 sent = fut is not None and not fut.cancelled()
                 return _released_under_outcome(app, out, runner.walltime) if sent else out
-            _note_dispatch(rt, out)
+            if warmth._same_block(rt, sent_block):
+                _note_dispatch(rt, out)
+            else:
+                out.block_state = "cold"  # its block ended while it waited: its answer, but no news about the next
             return out
     except asyncio.CancelledError:
         if counted is not None:  # cancelled before the count was handed back
-            rt.inflight -= 1
+            _hand_back(rt, sent_block)
             counted = None
             if agent_call and fut is not None and not fut.done() and tracked():  # still running and reachable
                 _register_task(app, shape, session_id, command, fut, runner.walltime, client_cancelled=True,
-                               runtime=rt, reset=reset, submission=sub, guard=guard, env=env)
+                               runtime=rt, reset=reset, submission=sub, guard=guard, env=env, block=sent_block)
         raise
     finally:
         if counted is not None:  # an exception escaped before the count was handed back
-            counted.inflight -= 1
+            _hand_back(counted, sent_block)
         # the session is free for its next command: this one has returned, or is a poll handle that holds it now
         if agent_call:
             app.sessions_waiting.discard(session_id)
@@ -3152,10 +3208,17 @@ async def _dispatch_counted(
 def _uncount(app: AppCtx, rt: ShapeRuntime, session_id: str, *, agent_call: bool) -> None:
     """Hand back what `_ready_session` counted for a dispatch that never reached `_dispatch_counted`: something between
     them raised (a ledger write, an env's activation). Left, the session read as still waiting for good, with no task
-    to poll, and the shape's in-flight count leaked (review round 2)."""
-    rt.inflight -= 1
+    to poll, and the shape's in-flight count leaked (review round 2). Nothing awaits between the count and here, so the
+    block counted is still the shape's."""
+    _hand_back(rt, rt.block)
     if agent_call:
         app.sessions_waiting.discard(session_id)
+
+
+def _hand_back(rt: ShapeRuntime, block: Block) -> None:
+    """Hand back one dispatch's count (`_ready_session`): the runtime's, and the block's it went out on."""
+    rt.inflight -= 1
+    block.waiting = max(0, block.waiting - 1)
 
 
 @_fills_spend
@@ -3333,14 +3396,15 @@ async def _poll_task(app: AppCtx, task_id: str, wait: float = 0.0) -> ShellOutco
             if orphan is not None:
                 rt = app.shapes.get(orphan.shape)
                 if rt is not None and (orphan.runtime is None or orphan.runtime is rt):
-                    _bank_warm_interval(rt, app)  # its endpoint is gone: the block's clock stops with the verdict
+                    # its endpoint is gone: the block's clock stops with the verdict — but D9's, which one status read
+                    # never stops (review round 3, N5: after a reap the earlier block's task shares the runtime)
+                    warmth._bank_unless_behind(app, orphan.shape, rt)
                 return _orphaned_outcome(app, task_id)
     still = app.tasks.get(task_id)
-    # its block was released under it (its runtime is no longer the shape's): what it ran on reads cold, as in the
-    # call's own result
+    # its block was released under it (its runtime is no longer the shape's) or ended since it was sent (a reap, a
+    # rejection, a switch: another `Block`): what it runs on reads cold, as in the call's own result
     current = app.shapes.get(handle.shape)
-    block: Literal["warm", "cold"] = (
-        "warm" if current is not None and (handle.runtime is None or handle.runtime is current) else "cold")
+    block: Literal["warm", "cold"] = "warm" if warmth._same_block(current, handle.block) else "cold"
     if still is not None and warmth._past_ceiling(still):
         return _past_ceiling_outcome(app, task_id, ceiling_s, shape=still.shape, session_id=still.session_id,
                                      facility_mep=not _has_login_shape(app), block_state=block,

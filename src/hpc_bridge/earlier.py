@@ -52,6 +52,7 @@ from .context import (
     ShapeRuntime,
     _has_login_shape,
     _no_facility_bound,
+    facility_key,
 )
 from .facility.remote import block_number
 from .ledger import Ledger, NetworkFilesystemError, Owner
@@ -214,9 +215,12 @@ def record_request(app: AppCtx, rt: ShapeRuntime) -> None:
         binding._PINNED_ENTRY.get(pin) if app.machine is None else None)
     entry = bound.model_dump_json() if bound is not None else None
     me, request = _me(), _request(app, uec)
+    # the facility by its catalog id, as the envelopes, hand submits and jobs key it — never the spelling typed (review
+    # round 6, N3: a cold stop keyed by a pin's subject missed this session's hand submits and jobs)
+    named = app.bound_entry is not None or bool(app.machine) or bool(pin)
     try:
         _ledger(app).record_block(
-            eid, request, facility=app.machine or pin or None, entry=entry,
+            eid, request, facility=facility_key(app) if named else None, entry=entry,
             mep=not _has_login_shape(app), scheduler=_scheduler(app), uec_hash=wire_hash(app, uec),
             partition=uec.get("partition"), account=uec.get("account"),
             walltime_s=config._parse_hhmmss(uec.get("walltime")) or None, session=app.session_token,
@@ -848,16 +852,16 @@ async def _target(app: AppCtx, eid: str, recs: list[dict], whose: dict,
     cannot be reached from here (`part`)."""
     t = _Target(eid, recs)
     facility, host = recs[-1].get("facility"), _host(recs)
+    entry: CatalogEntry | None = None
     try:
-        fac, why = await _facility(app, recs)
+        fac, entry, why = await _facility(app, recs)
         if fac is not None and app.login_flow is not None and await asyncio.to_thread(app.login_flow.login_required):
             fac, why = None, "this session has no Globus login to reach it"
     except Exception as exc:  # noqa: BLE001 - said: the endpoint is named, never a tool error
         fac, why = None, f"checking how to reach it failed ({type(exc).__name__}: {str(exc)[:160]})"
     if fac is not None:
-        mep = any(r.get("mep") for r in recs)
-        t.scratch = _scratch(app, fac, eid, facility, left_blocks=[_left(_block(r, verified=False)) for r in recs
-                                                                   if r.get("mep")] if mep else [])
+        mep_left = [_left(_block(r, verified=False)) for r in recs if r.get("mep")]
+        t.scratch = _scratch(app, fac, eid, facility, bound_entry=entry, left_blocks=mep_left)
     held = [r for r in recs if whose[(eid, r["request"])] in ("live", "elsewhere")]
     problem: str | None = None
     if (held and t.scratch is not None and login_of is not None and _has_login_shape(t.scratch)
@@ -998,25 +1002,28 @@ def combined(parts: list[EndpointStatus]) -> EndpointStatus:
     return _combined(parts)
 
 
-async def _facility(app: AppCtx, recs: list[dict]) -> tuple[Any, str | None]:
+async def _facility(app: AppCtx, recs: list[dict]) -> tuple[Any, CatalogEntry | None, str | None]:
     """The facility to reach a recorded endpoint through: built from the catalog entry it was bound from (no SSH: an SSH
     facility's build reads ~/.ssh/config and the login-node pin), else the bound one when it is that facility (a
-    startup pin). (facility, why not)."""
+    startup pin; the record keys it as the session does, `facility_key`). (facility, the entry, why not)."""
     raw = next((r["entry"] for r in reversed(recs) if r.get("entry")), None)
     if raw:
         try:
             entry = CatalogEntry.model_validate_json(raw)
-            return await asyncio.to_thread(binding._facility_from_entry, entry, account=""), None
+            return await asyncio.to_thread(binding._facility_from_entry, entry, account=""), entry, None
         except Exception as exc:  # noqa: BLE001 - said: the endpoint is then named, not reached
-            return None, f"its facility could not be built from the record ({type(exc).__name__}: {str(exc)[:160]})"
+            return (None, None,
+                    f"its facility could not be built from the record ({type(exc).__name__}: {str(exc)[:160]})")
     facility = recs[-1].get("facility")
-    if not _no_facility_bound(app) and facility and (app.machine or config.machine()) == facility:
-        return app.facility, None
-    return None, "the record does not say how to reach it"
+    if not _no_facility_bound(app) and facility and facility_key(app) == facility:
+        return app.facility, None, None
+    return None, None, "the record does not say how to reach it"
 
 
 def _scratch(app: AppCtx, fac: Any, eid: str | None, facility: str | None, **kw: Any) -> AppCtx:
-    """A context bound to one recorded endpoint for this stop alone (the session stays as it was)."""
+    """A context bound to one recorded endpoint for this stop alone (the session stays as it was). Pass the recorded
+    entry as `bound_entry`: the scratch is then keyed by its catalog id (`facility_key`), as the session's envelopes,
+    hand submits and jobs are (review round 6, N3)."""
     return AppCtx(facility=fac, profile=app.profile, machine=facility,
                   state=EndpointState(endpoint_id=eid, reused=eid is not None),
                   scratch_root=binding._resolve_scratch_root(fac), charge_factor=app.charge_factor,

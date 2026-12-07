@@ -32,7 +32,9 @@ DEFAULT_SHAPE = "compute"
 @dataclass
 class Block:
     """The block a shape's spend clock is on, as hpc-bridge knows it (`ShapeRuntime.block`). A reap, a rejected
-    submission or a switch starts a fresh one."""
+    submission or a switch starts a fresh one. The record is the block's identity: evidence gathered on it (a task's
+    result, a batch row's, a pilot probe's reading) keeps the record it was gathered on, and is proof of life for that
+    block only (`warmth._same_block`)."""
 
     # When a worker of the block last answered (a check, a task's result): the warm trust a call skips its check on.
     # Voided alone by a failed dispatch or check, which keeps the block's identity (warmth._void_warm).
@@ -41,6 +43,10 @@ class Block:
     since: float | None = None
     # The scheduler job id the block's canary reported when it was first confirmed warm (None: unknown).
     job: str | None = None
+    # When this block first went 'provisioning' (cleared on warm, at a terminal verdict and at a new block request) —
+    # the grace clock for the #32 pilot-rejection hint, so a not-yet-visible pilot during a normal cold start isn't
+    # cried as rejected. The block's own: a fresh block never inherits an earlier one's (#19's class).
+    cold_since: float | None = None
     # The block's last proof of life when something voided warm_confirmed_at (a failed dispatch or check, a runner
     # rebuild) without finding it gone: the idle clock and the billing bound keep counting from it (warmth._void_warm).
     last_proof_at: float | None = None
@@ -54,6 +60,66 @@ class Block:
     # switch starts a fresh Block, so a reservation never stands for a later block (review round 3 of the 2026-12-06
     # sweep fix: a closed envelope's was moved onto one).
     reservation: str | None = None
+    # Our work out on THIS block: calls still inside their sync-wait (`waiting`, counted with ShapeRuntime.inflight)
+    # and batch rows (`rows`, with ShapeRuntime.batch_inflight). Only these vouch for it without a check
+    # (warmth._confirm_worker); the runtime's counts beyond them went out on an earlier block
+    # (warmth._earlier_block_work).
+    waiting: int = 0
+    rows: int = 0
+    # The last check a worker of THIS block answered: what a first confirmation dates the block by and takes its job
+    # from (warmth._provision) — never a check another block answered (the runtime's `last_canary` may be one).
+    answer: CanaryResult | None = None
+    # The block's request went to a compute user endpoint of its own (warmth._fresh_block): no work of an earlier block
+    # waits there, so its check never queues behind any (warmth._billed_behind).
+    own_endpoint: bool = False
+    # D9's clock (warmth._billed_behind): where it was started, at the confirmation (set once: a clock banked and
+    # started again meanwhile is never dated back twice), and — once the earlier work it ran for has ended — the
+    # latest the block that work ran on could idle to, where it is banked. `behind_held`: that work as the last call
+    # found it out (warmth._earlier_block_work: poll handles, let-go rows, and runtimes whose calls or rows were out),
+    # which says how late it can have ended (warmth._work_ended_by). A poll handle in it stays out until its own end,
+    # whatever lets go of it meanwhile (a poll that found the endpoint offline).
+    behind_from: float | None = None
+    behind_until: float | None = None
+    behind_held: list[Any] = field(default_factory=list, repr=False, compare=False)
+
+
+@dataclass
+class LetGoRow:
+    """A batch row of ours still out on the endpoint when another server took its batch's lease (batch._let_go): the
+    lease holder collects it, and it still runs on the block it went out on — so it is work on that block, an earlier
+    block's after a reap (warmth._earlier_block_work), and holds off the block's idle presumption
+    (warmth._no_idle_block) until it ends: its own future resolves, or the ledger's row for its attempt is settled
+    (warmth._let_go_ended). No time ends it: a row queued behind a relaunched block runs past any bound guessed for it
+    (review round 4 of the spend clock, N8)."""
+
+    block: Block = field(repr=False, compare=False)
+    future: Future[Any] = field(repr=False, compare=False)
+    endpoint_id: str | None = None
+    batch_id: str = ""
+    index: int = 0
+    attempt: int = 0
+
+
+@dataclass
+class LeftBehind:
+    """A block D9's clock was running on (warmth._billed_behind) when a re-bind, a switch or a facility endpoint's stop
+    or detach let go of it (warmth._leave_block), its earlier work still out. Nothing has answered on it, and that work
+    is out where its check went, so it may bill on there: its clock runs on here — from `since`, over `nodes` — until
+    that work has ended (`work`: what `Block.behind_held` held, each read by its own evidence), when it is banked into
+    the session's spend to `idle` and the release margin after that end, as a block left is banked to its latest end
+    (warmth._settle_left_behind; review round 4 of the spend clock, N9: it was banked at the leave). `job`, `scheduler`
+    and `no_stop` say how the user can end it themselves where nothing here can."""
+
+    since: float
+    nodes: int
+    work: list[Any] = field(repr=False, compare=False)
+    idle: float | None = None
+    endpoint_id: str | None = None
+    job: str | None = None       # the block's scheduler job, when known
+    scheduler: str = "slurm"
+    # no stop of ours ends it: let go of on a facility endpoint (no cancel channel), or its endpoint torn down since
+    # with the release not confirmed (server._finish_teardown; review round 6)
+    no_stop: bool = False
 
 
 @dataclass
@@ -125,9 +191,6 @@ class ShapeRuntime:
     runner: GlobusRunner | None = None
     # The spend clock: when the block's current warm interval began (None: not billing now; cost._bank_warm_interval).
     warm_since: float | None = None
-    # When this block first went 'provisioning' (cleared on warm) — the grace clock for the #32
-    # pilot-rejection hint, so a not-yet-visible pilot during normal cold-start isn't cried as rejected.
-    provisioning_since: float | None = None
     # Node-hours this shape's blocks were held on the spend clock (banked warm intervals); the charge factor prices
     # them when the session's spend is read (cost._total_session_spend).
     spend_accrued: float = 0.0
@@ -164,9 +227,9 @@ class ShapeRuntime:
     reap: Reap = field(default_factory=Reap)
     # What a partition, account or size switch since the last confirmation left (`Switch`). A confirmation clears it.
     switch: Switch = field(default_factory=Switch)
-    # Bumped by a switch: a task handle records the epoch it was sent in, and its result is proof of life only for a
-    # block of that epoch — a task that finished on the old block, polled later, must not vouch for the new one
-    # (warmth._resolve_task). Its end is still the old block's last activity, which every stamp of the new block passes.
+    # Bumped by a switch: the terms changed since. Read for wording only — a refused command's answer says the terms it
+    # names are another block's, a confirmation's receipt names the switch, a yes after one is a new yes. What a task's
+    # result vouches for is its `TaskHandle.block`, not this (a reap and a rejection bump no epoch).
     block_epoch: int = 0
     # A block an idle presumption may have left still up (`Presumed`).
     presumed: Presumed = field(default_factory=Presumed)
@@ -203,11 +266,11 @@ class ShapeRuntime:
     # still queued or HELD — a held pilot never starts on its own, so it runs no task and never idle-releases. The
     # block's own pilot leaves it once a worker answers on it, and again when that block is found gone (a reap).
     pilots: SeenPilots | None = None
-    # What the last pilot probe past the cold-start grace added to a still-cold block's answer, as (block_epoch, when —
-    # time.monotonic() —, the words; "" when it could not tell): run_shell's cold answer reuses it for a while rather
-    # than probing on every call (server._cold_answer). Good only for the cold spell it was taken in (after
-    # `provisioning_since`) and the terms it was taken on (`block_epoch`).
-    probe_said: tuple[int, float, str] | None = None
+    # What the last pilot probe past the cold-start grace added to a still-cold block's answer, as (the block it was
+    # about, when — time.monotonic() —, the words; "" when it could not tell): run_shell's cold answer reuses it for a
+    # while rather than probing on every call (server._cold_answer). Good only for that block (`Block`: a switch, a reap
+    # and a rejection each start another) and the cold spell it was taken in (after its `cold_since`).
+    probe_said: tuple[Block, float, str] | None = None
     # The block an earlier hpc-bridge server left running that this confirmation took over, on the same terms
     # (hpc_bridge.earlier: its block request, so the check lands on it): the answer that confirmed says so, once.
     earlier_reused: EarlierBlock | None = None
@@ -358,7 +421,11 @@ class TaskHandle:
     # unguarded. A result the guard refused is the replacement found (warmth._wrong_block_outcome), whenever it is
     # polled.
     guard: Guard | None = None
-    epoch: int = 0  # its runtime's block_epoch when it was sent: a switch since then means it ran on the old block
+    epoch: int = 0  # its runtime's block_epoch when it was sent: a refusal's answer says a switch since (wording only)
+    # The block it was sent on (its runtime's `Block` at the send): its result is proof of life for that block only
+    # (warmth._same_block) — never for a block a reap, a rejection or a switch started since. None: not known, never
+    # proof.
+    block: Block | None = field(default=None, repr=False, compare=False)
     # Its env's activation and that dispatch's nonce (block environments: (nonce, envs.Activation)); None: no env. A
     # result its env refused ran nothing: it is said as run_shell says it, however late it is polled (review S9).
     env: Any = None
@@ -476,7 +543,8 @@ class AppCtx:
     machine: str | None = None
     state: EndpointState = field(default_factory=EndpointState)
     scratch_root: str = "~/.hpc-bridge"
-    # What one node-hour costs (HPC_BRIDGE_CHARGE_FACTOR); None: not known, so a billed session's spend reads null.
+    # What one node-hour costs (HPC_BRIDGE_CHARGE_FACTOR); None: not known, so the session's spend counts node-hours
+    # (cost.spend_unit) — set, node-hours × it, in billing units.
     charge_factor: float | None = None
     shapes: dict[str, ShapeRuntime] = field(default_factory=dict)
     # Live long-task handles (phase="running") keyed by task_id. The future lives on the shape's
@@ -525,6 +593,9 @@ class AppCtx:
     # the session's config for the machine is still this one (review round 4: one another connect's details= put in its
     # place, while this binding came up, was cached as PROVEN without ever running).
     bound_entry: CatalogEntry | None = None
+    # The catalog id the startup pin resolved to (HPC_BRIDGE_MACHINE by its id, its subject or an alias; set by lifespan
+    # from binding.pinned_id), the facility key of a pinned binding (`facility_key`). None: no pin, or one that failed.
+    pinned_machine: str | None = None
     # The facility id the LAST connect_facility answered with proposed_facility_details (a draft config, nothing bound).
     # While no facility is bound, the "No facility connected" notice tells the agent to FINISH that connect with
     # details=… rather than start over. Every connect_facility clears it first; only a new proposal sets it again.
@@ -597,14 +668,27 @@ class AppCtx:
     # The finished teardown asked for a one-time code (its gate, or a denial that offered a second factor): never
     # replayed to a later call, since the code may have been entered since (server._replayable_teardown).
     teardown_asked_code: bool = False
-    # Node-hours of blocks already RELEASED on this binding: their shapes are gone from `shapes`, so without this every
-    # later result (a teardown resumed after its one-time code, a retry) under-reported the session. Cleared with
-    # the binding (`warmth._drop_all_shapes`).
+    # Node-hours of blocks this session has already RELEASED, on any binding: their shapes are gone from `shapes`, so
+    # without this every later result (a teardown resumed after its one-time code, a retry) under-reported the session.
+    # A re-bind, a teardown or a detach adds the binding's blocks here (`warmth._drop_all_shapes`) and never clears it:
+    # the session's spend survives a re-bind (the user's decision of 2026-12-06; it had started each binding at 0).
     released_spend: float = 0.0
+    # A billed block's spend clock has started in this session (cost._settle_billing): from then on its figure is
+    # never 0 (cost._MIN_BILLED_S), which read as free. Never cleared, as `released_spend` is not.
+    billed_block_seen: bool = False
+    # The facilities (`facility_key`) whose blocks' spend clocks have started in this session (cost._settle_billing):
+    # HPC_BRIDGE_CHARGE_FACTOR prices a node-hour of ONE facility, so once a second one's blocks have billed, the
+    # session's figure is node-hours (cost.spend_unit). Never cleared, as `released_spend` is not.
+    billed_on: set[str] = field(default_factory=set)
     # Compute runtimes dropped (a teardown's release step, a re-bind) while a dispatch was still inside its sync-wait on
     # them: the dispatch's command is on the endpoint, so a stop must still see it — while that endpoint is the bound
     # one (warmth._retain_inflight; server._block_work).
     released_inflight: list[ShapeRuntime] = field(default_factory=list)
+    # Rows of batches another server took over, still out (batch._let_go; pruned once ended: warmth._let_go_out).
+    let_go_rows: list[LetGoRow] = field(default_factory=list)
+    # Blocks let go of while D9's clock ran on them, still counted (warmth._leave_block, _settle_left_behind): in the
+    # session's spend (cost._total_session_spend) until their earlier work ends and their idle bound after it passes.
+    left_behind: list[LeftBehind] = field(default_factory=list)
     # Billed blocks a facility-endpoint stop, detach or switch left running (no cancel channel there; #178), so a
     # second stop or a stop after a reconnect still names them. Kept across a detach and a reconnect to the same
     # endpoint, dropped by a bind to another one (connect) and when a block on the same endpoint takes one over
@@ -770,6 +854,18 @@ def scheduler_of(app: AppCtx) -> str:
     own (a facility endpoint's registry entry: `MEPFacility.scheduler`, Polaris is PBS), else Slurm."""
     return str(getattr(getattr(app.facility, "profile", None), "scheduler", None)
                or getattr(app.facility, "scheduler", None) or "slurm")
+
+def facility_key(app: AppCtx) -> str:
+    """The bound facility, as the envelopes (jobs) and the session's spend (cost) key it: the catalog id of the entry
+    connect_facility bound (`bound_entry`), else the catalog id the startup pin resolved to (`pinned_machine`), else
+    the facility's own name, else its endpoint id. A pin and a connect to one machine are one facility, however either
+    spelled it — its id, its subject or an alias (review rounds 2 to 4, N3, N6 and the connect's own case). Records an
+    older version keyed by another spelling (a facility endpoint's name, a connect's typed alias) are not read, and
+    nothing rewrites them (review round 5: a rewrite stranded a live older server's records). An SSH pin's key is the
+    one it always had: its facility's name is that id."""
+    connected = app.bound_entry.id if app.bound_entry is not None else app.machine
+    return str(connected or app.pinned_machine or getattr(app.facility, "name", None) or app.state.endpoint_id
+               or "local")
 
 def _no_facility_bound(app: AppCtx) -> bool:
     """Nothing is bound: the facility is the server's IMPLICIT local default (no machine pinned or connected, local

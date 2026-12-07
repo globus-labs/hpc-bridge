@@ -43,7 +43,7 @@ from . import dispatch, row_engine, session_shell, warmth
 from . import envs as env_mod  # block environments (`envs` is a local name below: the ledger's envelopes)
 from . import sizing as sz
 from .config import _parse_hhmmss, _task_ceiling_s
-from .context import AppCtx, ShapeRuntime, _has_login_shape
+from .context import AppCtx, Block, LetGoRow, ShapeRuntime, _has_login_shape, facility_key
 from .ledger import (
     HOLDING,
     JOB_LIVE,
@@ -162,6 +162,8 @@ class _Run:
     futures: dict[tuple[int, int], Any] = field(default_factory=dict)
     guards: dict[tuple[int, int], Any] = field(default_factory=dict)
     sent_on: dict[tuple[int, int], ShapeRuntime] = field(default_factory=dict)
+    # the `Block` each row went out on: its result is proof of life for that block only (warmth._same_block)
+    sent_block: dict[tuple[int, int], Block] = field(default_factory=dict)
     block_end_at: float | None = None
     block_job: str | None = None
     block_seen_at: float | None = None
@@ -910,7 +912,7 @@ async def run_batch(app: AppCtx, *, ensure_up: EnsureUp, command: str | None = N
     cap = capacity_for(run.workers_seen or workers_of(rt))
     led.add_batch(bid, command=command, rows=rows, task_walltime_s=wall, capacity=cap, results_dir=rd,
                   idempotent=idempotent, endpoint_id=app.state.endpoint_id, uec_hash=uec_hash(rt),
-                  session_id=session_id, owner=owner, facility=app.machine,
+                  session_id=session_id, owner=owner, facility=facility_key(app),   # (the envelopes' key)
                   script_hash=hashlib.sha256(command.encode()).hexdigest()[:16], now=_now(),
                   cores=sized.cores, memory_mb=memory_mb, gpus=sized.gpus, concurrency=sized.concurrency,
                   pin=sized.pin, pilot=pilot, sized=asked is not None or bool(pilot), sizing_defaulted=defaulted,
@@ -1057,7 +1059,7 @@ async def _resume(app: AppCtx, bid: str, *, ensure_up: EnsureUp, confirm_spend: 
                             f"{int(_now() - lease.heartbeat)} s ago): only that server admits for it. "
                             f"status('{bid}') reads it from here.", bid=bid)
     elif not led.take_lease(bid, owner, now=_now()).ok:
-        app.batches.pop(bid, None)
+        _let_go(app, bid)
         return refused(f"{bid} is held by another hpc-bridge server now: status('{bid}') reads it from here.", bid=bid)
     b = led.batch(bid)
     if b["state"] in ("done", "cancelled"):
@@ -1199,6 +1201,7 @@ async def _resume(app: AppCtx, bid: str, *, ensure_up: EnsureUp, confirm_spend: 
         run = _Run(bid, rt, runner=_batch_runner(app, rt), runner_hash=uec_hash(rt))
         if old is not None:   # results of tasks sent on the old block still settle through their own futures
             run.futures, run.guards, run.sent_on = old.futures, old.guards, old.sent_on
+            run.sent_block = old.sent_block
             run.sent_job, run.old_runners = old.sent_job, old.old_runners + ([old.runner] if old.runner else [])
             run.adopted = old.adopted   # rows a dead server queued are still reconciled after the resume
             run.old_uep, run.old_uep_until, run.old_uep_hash = old.old_uep, old.old_uep_until, old.old_uep_hash
@@ -1622,7 +1625,7 @@ def _room(deadline: float | None, need_s: float) -> bool:
 async def _tick(app: AppCtx, bid: str, run: _Run, deadline: float | None = None) -> int:
     led = ledger_of(app)
     if not led.heartbeat(bid, owner_of(app)):
-        app.batches.pop(bid, None)   # another process took the lease: this one reads, never admits
+        _let_go(app, bid)   # another process took the lease: this one reads, never admits
         return 0
     b = led.batch(bid)
     if b.get("cancel_requested"):
@@ -1744,7 +1747,7 @@ def _admit_locked(app: AppCtx, run: _Run) -> int:
         pause(app, bid, f"the block's config was retired ({exc}): a new block needs the user's yes")
         return 0
     except NotLeaseHolder:
-        app.batches.pop(bid, None)
+        _let_go(app, bid)
         return 0
     # refused slots its own window had room for: name the batches holding the block's, and the remedy
     run.held_by = _held_by_note(led, rows.holders, ssh=_has_login_shape(app))
@@ -1924,8 +1927,10 @@ def _send(app: AppCtx, run: _Run, rt: ShapeRuntime, b: dict[str, Any], index: in
     run.futures[key] = fut
     run.guards[key] = guard
     run.sent_on[key] = rt
+    run.sent_block[key] = rt.block
     run.sent_job[key] = run.block_job
     rt.batch_inflight += 1
+    rt.block.rows += 1   # our work on THIS block: it vouches for no other (warmth._confirm_worker)
     tid = getattr(fut, "task_id", None)
     if tid:
         led.settle(bid, index, attempt, "in_flight", only_from=("in_flight",), sent_job=run.block_job,
@@ -2040,9 +2045,34 @@ def _drop(run: _Run, key: tuple[int, int]) -> None:
     run.futures.pop(key, None)
     run.guards.pop(key, None)
     run.sent_job.pop(key, None)
+    block = run.sent_block.pop(key, None)
+    if block is not None and block.rows > 0:
+        block.rows -= 1
     rt = run.sent_on.pop(key, None)
     if rt is not None and rt.batch_inflight > 0:
         rt.batch_inflight -= 1
+
+
+def _let_go(app: AppCtx, bid: str) -> None:
+    """Another server holds `bid`'s lease now: this one stops running it, and reads it only (status). Its rows still
+    out are the ledger's, which the lease holder collects; their counts come off this server's runtime and block too
+    (`_drop`) — nothing here ticks the run again, so left up they would read as work on the block for good, and as an
+    earlier block's after a reap (review round 2 of the spend clock, N2: D9's clock never ended). Still running on
+    the block they went out on, they are kept as `AppCtx.let_go_rows` until they end — their own future, or the
+    ledger's row for their attempt settled by the lease holder (warmth._let_go_ended): work on that block, an earlier
+    block's after a reap, and no idle presumption while they run (review round 3, N7: they were counted nowhere). No
+    time bound ends them (review round 4, N8: one queued behind a relaunched block ran past it)."""
+    run = app.batches.pop(bid, None)
+    if run is None:
+        return
+    kept = [r for r in app.let_go_rows if not warmth._let_go_ended(app, r)]
+    for key in {*run.futures, *run.sent_on, *run.sent_block}:
+        fut, block = run.futures.get(key), run.sent_block.get(key)
+        if fut is not None and block is not None and not fut.done():
+            kept.append(LetGoRow(block=block, future=fut, endpoint_id=app.state.endpoint_id, batch_id=bid,
+                                 index=key[0], attempt=key[1]))
+        _drop(run, key)
+    app.let_go_rows = kept
 
 
 def _collect(app: AppCtx, run: _Run) -> None:
@@ -2063,7 +2093,7 @@ def _collect(app: AppCtx, run: _Run) -> None:
                 led.set_task_id(run.batch_id, index, attempt, str(tid))
         if not fut.done():
             continue
-        guard = run.guards.get(key)
+        guard, sent_block = run.guards.get(key), run.sent_block.get(key)
         _drop(run, key)
         if fut.cancelled():
             led.settle(run.batch_id, index, attempt, "backlog", only_from=("in_flight",))
@@ -2078,7 +2108,7 @@ def _collect(app: AppCtx, run: _Run) -> None:
         if exc is not None:
             _settle_failure(app, run, index, attempt, exc, sent=bool(tid))
             continue
-        _settle_result(app, run, index, attempt, fut.result(), guard)
+        _settle_result(app, run, index, attempt, fut.result(), guard, sent_block)
 
 
 def _client_side(exc: BaseException) -> bool:
@@ -2126,7 +2156,10 @@ def event(bid: str, kind: str, index: int, attempt: int, state: str, **extra: An
     journal({"event": kind, "batch_id": bid, "index": index, "attempt": attempt, "state": state, **extra})
 
 
-def _settle_result(app: AppCtx, run: _Run, index: int, attempt: int, res: Any, guard: Any) -> None:
+def _settle_result(app: AppCtx, run: _Run, index: int, attempt: int, res: Any, guard: Any,
+                   sent_block: Block | None = None) -> None:
+    """A row's result. `sent_block`: the `Block` it went out on, from its future (None: pulled by REST, or after a
+    restart — which block it ran on is not known here, so it vouches for none)."""
     led = ledger_of(app)
     bid = run.batch_id
     rc, out, err = row_engine.shell_fields(res)
@@ -2136,16 +2169,23 @@ def _settle_result(app: AppCtx, run: _Run, index: int, attempt: int, res: Any, g
         wrong_block = session_shell.refusal(rc, err, guard)
     elif rc == session_shell.WRONG_BLOCK_EXIT and session_shell.WRONG_BLOCK_MARKER in err:
         wrong_block = session_shell.Refusal(None)
-    if wrong_block is not None:   # it reached ANOTHER block than the confirmed one and ran nothing: the block is gone
+    if wrong_block is not None:   # it reached ANOTHER block than the one it went out on and ran nothing
         led.settle(bid, index, attempt, "backlog", only_from=holding, evidence="refused on a replacement block")
         rt = app.shapes.get("compute")
         if wrong_block.job and wrong_block.job not in run.relaunched and wrong_block.job != run.block_job:
             run.relaunched.append(wrong_block.job)
             led.add_block_seen(bid, wrong_block.job)
+        if not warmth._same_block(rt, sent_block):
+            # it went out on an earlier block — one a reap, a rejection or a switch has replaced since — or on one not
+            # known here (pulled by REST after a restart): that block's end is known already, or is not this block's
+            # to say. The block confirmed now is not the one it was sent to: it is left alone (review round 4 of the
+            # spend clock, N10: it was reaped, the user's yes withdrawn and D9's clock banked)
+            event(bid, "batch.settle", index, attempt, "backlog", reason="refused on a block it was not sent to")
+            return
         job = "job " + wrong_block.job if wrong_block.job else "a job hpc-bridge cannot read"
         why = (f"the confirmed block (job {run.block_job or '?'}) is gone: a task of {bid} reached another block "
                f"({job}) and refused to run there")
-        if rt is not None and rt is run.rt and rt.reap.why is None:
+        if rt is run.rt and rt.reap.why is None:
             warmth._mark_reaped(app, rt, why, warmth._release_bound(app, "compute", rt), kicked=True)
         retire_all(app, run.rt, why)
         pause(app, bid, f"the block was reaped — {why}")
@@ -2157,7 +2197,7 @@ def _settle_result(app: AppCtx, run: _Run, index: int, attempt: int, res: Any, g
                    evidence="the task's wrapper printed no result line")
         event(bid, "batch.settle", index, attempt, "failed")
         return
-    _learn_block(app, run, rep)
+    _learn_block(app, run, rep, sent_block)
     if rep.rc == env_mod.ENV_RC and (rec := env_rec(led.batch(bid))) is not None:
         nonce = _env_nonce(bid, rec, index, attempt)
         ref = env_mod.refusal(rep.rc, rep.stderr_tail or err, nonce) or env_mod.refusal_mark(rep.env_refused, nonce)
@@ -2363,7 +2403,7 @@ def _default_memory_killed(app: AppCtx, run: _Run, index: int, b: dict[str, Any]
                  proposal=p)
 
 
-def _learn_block(app: AppCtx, run: _Run, rep: row_engine.TaskReport) -> None:
+def _learn_block(app: AppCtx, run: _Run, rep: row_engine.TaskReport, sent_block: Block | None = None) -> None:
     led = ledger_of(app)
     if rep.remaining_s is not None:
         # remaining_s held when the wrapper wrote its result (`ended`): a result delivered late (REST after the laptop
@@ -2378,9 +2418,9 @@ def _learn_block(app: AppCtx, run: _Run, rep: row_engine.TaskReport) -> None:
     if rep.workers:
         run.workers_seen = rep.workers
         _learn_workers(app, run, rep.job, rep.workers)
-    rt = run.rt
-    if rt is not None and app.shapes.get("compute") is rt:
-        rt.block.warm_confirmed_at = time.monotonic()   # a worker of the block answered: liveness, as a task result is
+    rt = app.shapes.get("compute")
+    if warmth._same_block(rt, sent_block):   # a worker of the block it went out on answered: liveness, as a task's is
+        rt.block.warm_confirmed_at = time.monotonic()
 
 
 def _maybe_done(app: AppCtx, run: _Run) -> None:
@@ -2710,6 +2750,12 @@ async def _evidence_for(app: AppCtx, run: _Run, job: str, keys: list[tuple[int, 
         return
     why = f"sacct says the block's job {job} is {state}" if state != "F" else f"PBS says the block's job {job} finished"
     rt = run.rt
+    # the block confirmed now is the one that ended only if these rows went out on it, or the job is its own (a dead
+    # server's rows, which this process never sent): rows of an earlier block (a check found it gone, and the user
+    # confirmed the next) say nothing of it (review round 4 of the spend clock, N10). `run.block_job` is no ground: it
+    # still names the earlier block until the pass after a confirmation (`_sync_block` runs after this one)
+    on_bound = rt is not None and (any(warmth._same_block(rt, run.sent_block.get(k)) for k in keys)
+                                   or (rt.block.job is not None and job == rt.block.job))
     if re.fullmatch(r"uep\.[0-9a-f-]{36}\.[0-9a-f-]{36}", m.group(4) or "") and job == run.block_job:
         run.old_uep, run.old_uep_until = m.group(4), now + RELEASE_OLD_UEP_S
         run.old_uep_hash = run.runner_hash or (uec_hash(rt) if rt is not None else None)
@@ -2724,7 +2770,9 @@ async def _evidence_for(app: AppCtx, run: _Run, job: str, keys: list[tuple[int, 
                        evidence=why)
         event(run.batch_id, "batch.settle", index, attempt, "lost", reason=why)
     full = f"the block (job {job}) ended under the batch — {why}"
-    if job == run.block_job and rt is not None:
+    if not on_bound:
+        return
+    if rt is not None and job in (run.block_job, rt.block.job):   # (`run.block_job` may still name the earlier block)
         if app.shapes.get("compute") is rt and rt.reap.why is None:
             warmth._mark_reaped(app, rt, full, warmth._release_bound(app, "compute", rt), kicked=False)
         retire_all(app, rt, full)

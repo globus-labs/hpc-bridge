@@ -260,7 +260,7 @@ async def test_a_facility_endpoint_quotes_the_reply_and_claims_no_log_it_cannot_
         app = _acct_app()
         await _connect_mep(app, monkeypatch, entry=fake_mep_entry(account_required=True))
         _refusing(app, exc)
-        server._shape_runtime(app, "compute").provisioning_since = time.monotonic() - 5
+        server._shape_runtime(app, "compute").block.cold_since = time.monotonic() - 5
         res = await _ensure_endpoint_up(app, shape="compute", partition="compute", account="hpcbmep",
                                         confirm_spend=True)
         assert res.status == "down" and "user endpoint log" not in res.notice
@@ -545,7 +545,7 @@ async def test_a_refusal_only_the_log_saw_keeps_the_block_provisioning_and_the_s
         _login(monkeypatch, root, tmp_path)
         rt = app.shapes["compute"]
         if probed:
-            rt.provisioning_since = time.monotonic() - 60
+            rt.block.cold_since = time.monotonic() - 60
             res = await _ensure_endpoint_up(app)
             assert res.status == "provisioning" and res.notice.startswith("allocating nodes") and (
                 f"this block's user endpoint logged the scheduler's reply to its submission, {_QUOTED}: \"{WORDS}\". "

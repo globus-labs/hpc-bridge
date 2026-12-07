@@ -51,7 +51,7 @@ from typing import Any, Literal
 from . import batch, meter, resources, row_engine, session_shell
 from . import envs as env_mod  # block environments
 from .config import _parse_hhmmss
-from .context import AppCtx, _has_login_shape, scheduler_of
+from .context import AppCtx, _has_login_shape, facility_key, scheduler_of
 from .ledger import (
     ENVELOPE_ADMITTING,
     JOB_LIVE,
@@ -336,10 +336,6 @@ def ceiling_unit() -> str:
     (`_ceiling_room`). Set but unreadable, it raises CeilingUnreadable."""
     got = _read_ceiling()
     return UNIT if got is None else got[1]
-
-
-def facility_key(app: AppCtx) -> str:
-    return str(app.machine or getattr(app.facility, "name", None) or app.state.endpoint_id or "local")
 
 
 def _ledger(app: AppCtx) -> Ledger:
