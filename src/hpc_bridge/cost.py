@@ -1,11 +1,12 @@
 from __future__ import annotations
 
+import math
 import time
 from typing import TypeVar
 
 from . import shapes
-from .context import AppCtx, ShapeRuntime
-from .models import BatchStatus, EndpointStatus, ShellOutcome
+from .context import AppCtx, ShapeRuntime, facility_key
+from .models import BatchStatus, EndpointStatus, ShellOutcome, SpendUnit
 
 # The answers that carry `session_spend` (with_session_spend).
 Answer = TypeVar("Answer", bound=ShellOutcome | EndpointStatus | BatchStatus)
@@ -97,6 +98,12 @@ def _block_nodes(rt: ShapeRuntime, app: AppCtx) -> int:
     except (TypeError, ValueError):
         return max(1, int(app.profile.nodes_per_block or 1))
 
+# A billed block a worker answered on has run at least this long (on one node at least). Once the session has seen one
+# (`AppCtx.billed_block_seen`), its figure is never below this: a billed block never reads 0, which an agent took for a
+# free tier (code review 2026-12, #1) — not even when its clock is read, or banked, in the tick it started (a coarse
+# clock, a stop at once). The free login shape never starts a clock, so a session that used only it reads 0.
+_MIN_BILLED_S = 1.0
+
 def _bank_warm_interval(rt: ShapeRuntime, app: AppCtx, *, until: float | None = None) -> None:
     """Fold the elapsed warm interval into the node-hours held and stop the clock. `until` (monotonic) ends the
     interval earlier than now — when the block is known to have been released at an estimated time (its idle
@@ -121,6 +128,8 @@ def _settle_billing(rt: ShapeRuntime, app: AppCtx, block: str) -> None:
     if block == "warm" and _billable(rt):
         if rt.warm_since is None:
             rt.warm_since = time.monotonic()
+        app.billed_block_seen = True
+        app.billed_on.add(facility_key(app))   # (a runtime is one binding's: the facility bound now is its own)
     else:
         _bank_warm_interval(rt, app)
 
@@ -131,34 +140,60 @@ def _held(rt: ShapeRuntime, app: AppCtx) -> float:
         held += node_hours(max(0.0, time.monotonic() - rt.warm_since), _block_nodes(rt, app))
     return held
 
-def _priced(app: AppCtx, held: float, *, billing: bool) -> float | None:
-    """`held` node-hours at the charge factor — or None ("not known") when no factor is configured and anything
-    billed was held (`billing`: a billed block's clock is running): a 0 there would read as a free tier."""
-    if app.charge_factor is None:
-        return None if held > 0 or billing else 0.0
-    return held * app.charge_factor
+def _factor(app: AppCtx) -> float | None:
+    """The charge factor the session's figure is priced at: HPC_BRIDGE_CHARGE_FACTOR, what a node-hour costs in ONE
+    allocation's units — so only while the session's blocks have billed on one facility at most (`AppCtx.billed_on`).
+    Once a second facility's have, None: a node-hour there is not priced as one here (review round 1, 2026-12-06: one
+    factor had priced every facility's hours and called the sum one allocation's billing units)."""
+    return app.charge_factor if len(app.billed_on) <= 1 else None
 
-def _session_spend(rt: ShapeRuntime, app: AppCtx) -> float | None:
-    return _priced(app, _held(rt, app), billing=rt.warm_since is not None)
+def spend_unit(app: AppCtx) -> SpendUnit:
+    """What `session_spend` counts: node-hours — or billing units, where HPC_BRIDGE_CHARGE_FACTOR says what one
+    node-hour costs in the allocation's units and the session has billed on that one facility only (`_factor`). The
+    envelope's two units (resources.NODE_HOURS, BILLING_UNITS), never mixed: the whole session's figure is in one."""
+    return "node-hours" if _factor(app) is None else "billing units"
 
-def _total_session_spend(app: AppCtx) -> float | None:
-    """Total spend across every shape, plus the blocks already released on this binding — the cost the agent sees
-    on outcomes/status. None: not known (see `_priced`)."""
-    held = sum(_held(rt, app) for rt in app.shapes.values()) + app.released_spend
-    return _priced(app, held, billing=any(rt.warm_since is not None for rt in app.shapes.values()))
+def _priced(app: AppCtx, held: float) -> float:
+    """`held` node-hours in the session's unit (`spend_unit`): as they are, or × the charge factor while it applies
+    (`_factor`; 0: the user's word that the machine does not meter its blocks)."""
+    factor = _factor(app)
+    return held if factor is None else held * factor
 
-def spend_words(spent: float | None) -> str:
-    """The session's spend as a sentence says it: "≈ 1.23", or that it is not known."""
-    if spent is None:
-        return "not known: billed blocks ran and no charge factor is configured"
-    return f"≈ {spent:.2f}"
+def _session_spend(rt: ShapeRuntime, app: AppCtx) -> float:
+    return _priced(app, _held(rt, app))
+
+def _total_session_spend(app: AppCtx) -> float:
+    """The session's spend, in `spend_unit`: every shape's blocks, plus the blocks this session has released — on any
+    binding, so a re-bind (a connect, a teardown, a facility detach) never drops what an earlier binding billed (the
+    user's decision of 2026-12-06; `AppCtx.released_spend`). The cost the agent sees on every outcome and status. Once
+    a billed block has run, above 0 (`_MIN_BILLED_S`); 0 only where none has, or the factor is 0. A block let go of
+    while D9's clock ran on it, its earlier work still out, is counted to now on its own record
+    (`AppCtx.left_behind`)."""
+    now = time.monotonic()
+    held = sum(_held(rt, app) for rt in app.shapes.values()) + app.released_spend + sum(
+        node_hours(max(0.0, now - b.since), b.nodes) for b in app.left_behind)
+    if app.billed_block_seen:
+        held = max(held, node_hours(_MIN_BILLED_S, 1))
+    return _priced(app, held)
+
+def spend_words(spent: float, unit: str) -> str:
+    """The session's spend as a sentence says it, with its unit: "≈ 1.24 node-hours" — rounded up, and to 4 decimals
+    below 0.01, so a billed block's figure never reads 0."""
+    if spent <= 0:
+        return f"0 {unit}"
+    places = 2 if spent >= 0.01 else 4
+    scale = 10 ** places
+    return f"≈ {math.ceil(spent * scale - 1e-9) / scale:.{places}f} {unit}"
 
 def with_session_spend(app: AppCtx, out: Answer) -> Answer:
-    """THE place an answer's `session_spend` is set, at the tool boundary (server._fills_spend): the session's real
-    total (`_total_session_spend`) — a number when it is known, None ("not known") when no charge factor is set, and 0
-    only when nothing billed. Answers do not carry it by hand: 69 of 111 had relied on the model's default, 0.0, which
-    read as free beside a billed block (the modelling review of 2026-12, M2 C1). An answer whose builder set it keeps
-    it, None included: a teardown or a detach says what the binding billed, read before the binding reset to 0."""
+    """THE place an answer's `session_spend` and `session_spend_unit` are set, at the tool boundary
+    (server._fills_spend): the session's spend (`_total_session_spend`) and what it counts (`spend_unit`), together.
+    Answers do not carry them by hand: 69 of 111 had relied on the model's default, 0.0, which read as free beside a
+    billed block (the modelling review of 2026-12, M2 C1); the default is now None, "not known", with no unit claimed.
+    Nothing needs a figure of its own any more: a teardown's or a detach's binding reset keeps the session's total
+    (the user's decision of 2026-12-06), so the boundary's read after it says what the session billed. The first fill
+    stands (the tools and the inner functions each wrap)."""
     if "session_spend" not in out.model_fields_set:
         out.session_spend = _total_session_spend(app)
+        out.session_spend_unit = spend_unit(app)
     return out

@@ -14,19 +14,42 @@ from pydantic import (
     model_serializer,
 )
 
-# The session's spend so far, carried by every result: its billed blocks' node-hours × the charge factor
-# (HPC_BRIDGE_CHARGE_FACTOR), an upper bound — or None, not known: a billed block ran and no charge factor is
-# configured. A billed block never reads 0 (the review of 2026-12: a 0 there read as a free tier). Set in ONE place, at
-# the tool boundary (server._fills_spend → cost.with_session_spend), never by the answer's builder; the default None is
-# what an answer the boundary missed would say: not known, never free (the modelling review of 2026-12, M2 C1: 69 of
-# 111 constructions had relied on a default of 0.0). It counts the session's own compute blocks (the REPL's: run_shell,
-# run_batch) only: a submit_job job, a campaign or a swarm bills on its own envelope or job, which status(id) reports —
-# beside one, this figure can read 0 while it bills (review round 1, 2026-12-06: the description now says so).
+# The session's spend so far, carried by every result with its unit beside it (`session_spend_unit`): its billed
+# blocks' node-hours, each counted from its first proof (a worker answering) to the latest it can bill — or, where
+# HPC_BRIDGE_CHARGE_FACTOR says what a node-hour costs and the session has billed on one facility only, those
+# node-hours × the factor, in billing units (the user's decision of 2026-12-06, #8: no registry facility sets a factor,
+# so the figure had been null — "not known" — on every real one). The unit words are the envelope's two
+# (resources.NODE_HOURS, BILLING_UNITS), never mixed: once a second facility's blocks have billed, node-hours
+# (cost._factor; review round 1 of #8). A block seen up never reads 0 (the review of 2026-12: a 0 there read as a free
+# tier; cost._MIN_BILLED_S); one still starting is not counted yet, so a 0 is never "nothing billed" (review round 1:
+# a pilot of ours RUNNING, its worker still starting, read 0 beside those words). It is the SESSION's, on every
+# facility it was bound to: a re-bind, a teardown or a detach keeps it (it had started a new binding at 0). Set in ONE
+# place, at the tool boundary (server._fills_spend → cost.with_session_spend), never by the answer's builder; the
+# default None is what an answer the boundary missed would say: not known, never free (the modelling review of
+# 2026-12, M2 C1: 69 of 111 constructions had relied on a default of 0.0). It counts the session's own compute blocks
+# (the REPL's: run_shell, run_batch) only: a submit_job job, a campaign or a swarm bills on its own envelope or job,
+# which status(id) reports — beside one, this figure can read 0 while it bills (review round 1, 2026-12-06: the
+# description now says so).
 SessionSpend = Annotated[float | None, Field(description=(
-    "This session's own compute blocks (run_shell, run_batch) billed so far: node-hours × the facility's charge factor "
-    "(an upper bound). null = not known: a billed block ran and no charge factor is configured — it is NOT free. "
-    "A submit_job job, a campaign or a swarm is NOT in it, and bills while this reads 0: status(id) reports its own "
-    "spend (the envelope's `spent`, the swarm's `billed_node_hours`)."))]
+    "This session's own compute blocks (run_shell, run_batch) billed so far, on every facility it has been bound to, "
+    "in `session_spend_unit`: node-hours (each block's nodes × the hours it was held, counted from the first sign it "
+    "was up — a worker answering), or billing units where HPC_BRIDGE_CHARGE_FACTOR prices a node-hour. Above 0 once a "
+    "block of ours has been seen up; 0 = no block of ours has been seen up yet — one still starting may already bill. "
+    "null = not known (with no unit) — it is NOT free. A submit_job job, a campaign or a swarm is NOT in it, and "
+    "bills while this reads 0: status(id) reports its own spend (the envelope's `spent`, the swarm's "
+    "`billed_node_hours`)."))]
+
+# What `session_spend` counts: "node-hours" (no charge factor is configured: every registry facility; or the session
+# has billed on two facilities), or "billing units" (HPC_BRIDGE_CHARGE_FACTOR set, one facility billed: node-hours ×
+# it). The envelope's own two unit words (resources.NODE_HOURS, BILLING_UNITS); a figure is never converted from one to
+# the other. Filled beside the figure, at the same boundary.
+SpendUnit = Literal["node-hours", "billing units"]
+SessionSpendUnit = Annotated[SpendUnit | None, Field(description=(
+    "What session_spend counts: \"node-hours\" (no HPC_BRIDGE_CHARGE_FACTOR is configured — the allocation may bill "
+    "in other units, such as core-hours or SUs, so say node-hours when you report it), or \"billing units\" "
+    "(node-hours × HPC_BRIDGE_CHARGE_FACTOR, the allocation's units as the user priced them). The factor prices one "
+    "facility: once blocks of a second facility have billed in this session, it is node-hours. null only with a null "
+    "session_spend."))]
 
 
 @dataclass(frozen=True)
@@ -502,6 +525,7 @@ class ShellOutcome(_OmitsNullReason):
     stderr_snippet: str = ""
     block_state: Literal["warm", "cold", "provisioning"]
     session_spend: SessionSpend = None
+    session_spend_unit: SessionSpendUnit = None
     est_wait_s: int | None = None
     # phase="running": poll for this task's result with poll_task(task_id). None for every other phase.
     task_id: str | None = None
@@ -631,6 +655,7 @@ class EndpointStatus(_OmitsNullReason):
     block_state: Literal["warm", "cold", "provisioning"]
     endpoint_id: str | None = None
     session_spend: SessionSpend = None
+    session_spend_unit: SessionSpendUnit = None
     # Scheduler queue/partition this shape will provision onto (from the discovery selection gate,
     # or the facility default). None for the login shape.
     partition: str | None = None
@@ -811,6 +836,7 @@ class BatchStatus(BaseModel):
     # spend (a run_batch with confirm_spend=True): the block it confirmed (a receipt), as ensure_endpoint_up's
     block: BlockTerms | None = None
     session_spend: SessionSpend = None
+    session_spend_unit: SessionSpendUnit = None
     notice: str | None = None
     job: JobInfo | None = None
     envelope: EnvelopeInfo | None = None

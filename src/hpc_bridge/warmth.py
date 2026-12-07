@@ -28,7 +28,7 @@ from collections.abc import Callable
 from concurrent.futures import Future
 from dataclasses import replace
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, TypeGuard
 
 from globus_compute_sdk.errors import SerdeError, TaskExecutionFailed
 
@@ -48,7 +48,9 @@ from .context import (
     Block,
     DeadPilot,
     DroppedConfigError,
+    LeftBehind,
     LeftBlock,
+    LetGoRow,
     Presumed,
     Reap,
     Rejection,
@@ -62,6 +64,7 @@ from .context import (
     _idle_release_s,
     _left_state,
     _supported_shapes,
+    scheduler_of,
 )
 from .cost import (
     _bank_warm_interval,
@@ -73,6 +76,7 @@ from .cost import (
 )
 from .facility.remote import BLOCK_MAX as _BLOCK_MAX  # the block-request numbers `_fresh_block` draws
 from .facility.remote import block_number as _block_number
+from .ledger import HOLDING as _ROW_HOLDING
 from .lifecycle import BlockState, EndpointState, ProvisionResult, ensure_warm
 from .login import LoginExpiredError
 from .models import ShellOutcome, Submission
@@ -169,6 +173,260 @@ def _live_task_handles(app: AppCtx, shape: str) -> list[tuple[str, TaskHandle]]:
     holding the block. The warmth signal and the stop/swap/session-busy guards all key off this."""
     return [(tid, h) for tid, h in app.tasks.items() if h.shape == shape and not h.future.done()]
 
+def _same_block(rt: ShapeRuntime | None, block: Block | None) -> TypeGuard[ShapeRuntime]:
+    """Is evidence gathered on `block` (a task's result, a batch row's, a pilot probe's reading) about `rt`'s block? The
+    one rule (the modelling review's M1 C2): only the very record it was gathered on. A reap, a rejection and a switch
+    each start a fresh `Block`, so a task of the block before them never vouches for the one after — nor does a task of
+    a runtime a release dropped (its record is that runtime's)."""
+    return rt is not None and block is not None and rt.block is block
+
+def _let_go_ended(app: AppCtx, r: LetGoRow) -> bool:
+    """A let-go row has ended, on evidence: its own future resolved, or the ledger's row for its attempt was settled by
+    the server that holds the batch now (a later attempt, or a state that no longer holds the block). A ledger that
+    cannot be read, or that knows no such row, says nothing: the row is still out."""
+    if r.future.done():
+        return True
+    led = app.ledger
+    if led is None:
+        return False
+    try:
+        t = led.task(r.batch_id, r.index)
+    except Exception:  # noqa: BLE001 - no evidence from this read
+        return False
+    return t is not None and (int(t.get("attempt") or 0) != r.attempt or t.get("state") not in _ROW_HOLDING)
+
+def _let_go_out(app: AppCtx) -> list[LetGoRow]:
+    """Rows of batches another server took over still out on the bound endpoint (batch._let_go), each until it ends on
+    evidence (`_let_go_ended`): no time bound ends one (review round 4, N8: a row queued behind a relaunched block ran
+    past the one round 3 guessed). Those that ended are dropped from `AppCtx.let_go_rows`."""
+    app.let_go_rows = [r for r in app.let_go_rows if not _let_go_ended(app, r)]
+    return [r for r in app.let_go_rows if r.endpoint_id == app.state.endpoint_id]
+
+def _lives_on(fut: Any) -> bool:
+    """A future that FAILED on the client's side alone — not the service's verdict (TaskExecutionFailed) — on a task the
+    web service registered (a task id): e.g. "SDK thread quit unexpectedly.", which fails every open future while the
+    tasks live on. Its end says nothing of the task's."""
+    if not fut.done() or fut.cancelled() or getattr(fut, "task_id", None) is None:
+        return False
+    exc = fut.exception()
+    return exc is not None and not isinstance(exc, TaskExecutionFailed)
+
+EarlierWork = TaskHandle | LetGoRow | ShapeRuntime
+
+def _still_out(app: AppCtx, w: EarlierWork) -> bool:
+    """Is this work still out, on its own evidence? A poll handle until its future resolves (one whose future failed on
+    the client's side alone never resolves here: `_lives_on`); a let-go row until it ends (`_let_go_ended`); a runtime
+    while a call of it is inside its sync-wait or a batch row of it is out."""
+    if isinstance(w, TaskHandle):
+        return not w.future.done() or _lives_on(w.future)
+    if isinstance(w, LetGoRow):
+        return not _let_go_ended(app, w)
+    return bool(w.inflight or w.batch_inflight)
+
+def _earlier_block_work(app: AppCtx, shape: str, rt: ShapeRuntime) -> list[EarlierWork]:
+    """Work of ours sent on an EARLIER block of this shape still out on the bound endpoint — empty when none is: a poll
+    handle whose block is not the current one (a reap, a rejection or a switch since it was sent) — also once something
+    let go of it while its task runs on (a poll that found the endpoint offline: `Block.behind_held` keeps it) — the
+    runtime itself while a call inside its sync-wait or a batch row went out on one (its counts beyond the block's own:
+    `Block.waiting`, `Block.rows`), a runtime a release retired under a call still in its sync-wait
+    (`_released_waiting`), or a row of a batch another server took over (`_let_go_out`). The new block's check can
+    queue behind it — on a single-worker block it does — so the new block may bill while it reads provisioning
+    (`_billed_behind`). Each is out until evidence says it ended (`_still_out`), never until a guess at its end: a
+    task's ceiling runs from its start on a worker, so one pending past its ceiling and the grace from its submit may
+    only be queued — behind the very block confirmed now (review round 4, N8: round 3 took it for lost)."""
+    out: list[EarlierWork] = [h for h in app.tasks.values()
+                              if h.shape == shape and not _same_block(rt, h.block) and _still_out(app, h)]
+    seen = {id(h) for h in out}
+    out += [w for w in rt.block.behind_held if isinstance(w, TaskHandle) and id(w) not in seen and _still_out(app, w)]
+    if rt.inflight > rt.block.waiting or rt.batch_inflight > rt.block.rows:
+        out.append(rt)
+    if shape == DEFAULT_SHAPE:
+        out.extend(_released_waiting(app))
+        out.extend(r for r in _let_go_out(app) if not _same_block(rt, r.block))
+    return out
+
+def _work_ended_by(held: list[EarlierWork], now: float) -> float:
+    """The latest the earlier work in `held` — what the last call found out (`Block.behind_held`), none of it out any
+    more (`_still_out`) — can have run: a poll handle to its own end (`done_at`); a let-go row, a runtime's call or
+    row, and a handle whose end is not stamped (a cancel) leave no date of their end, so to now — the first call that
+    finds them ended."""
+    ends = []
+    for w in held:
+        if not isinstance(w, TaskHandle) or w.done_at is None:
+            return now
+        ends.append(w.done_at)
+    return min(now, max(ends, default=now))
+
+def _billed_behind(app: AppCtx, shape: str, rt: ShapeRuntime, *, checked: bool, answered: bool) -> bool:
+    """D9 (the user's clock decision of 2026-12-06; the modelling review's M5 P4): is this confirmed block, which
+    nothing has answered on, billed as warm all the same? Work we sent on an earlier block (`_earlier_block_work`) is
+    still out on the user endpoint its check went to: the check can queue behind that work — on a single-worker block
+    it does — and read provisioning while the block bills. The clock runs from the confirmation (`_provision`) while
+    that work is out — for as long as it is: only evidence ends it (review round 4, N8), and the answers say why it
+    runs (`_behind_note`) — and after it ends to the latest the block it ran on could idle to: its idle window plus
+    _RELEASE_BOUND_S from the latest that work can have run (`_work_ended_by`: a poll handle's own end; work that
+    leaves no date of its end, the first call that finds it ended), or to that point when no idle window is known. Not
+    for a block that answered (`answered`, or `since`: the bill starts at its proof), a terminal verdict (a `down`
+    leaves no clock), nor a block whose request went to a user endpoint of its own (`Block.own_endpoint`: no earlier
+    work waits there). A call that sent no check (`checked`: the manager offline) never starts the clock — nothing of
+    it can queue — but once it runs, nothing that looked at no block stops it (`_bank_unless_behind`, the one way
+    those sites stop a clock). It ends at its bound, or with the block (a stop, a release, a reap, a terminal verdict);
+    a block let go of while it runs is counted on (`_carry_behind`). The accepted cost: work that never resolves (a
+    truly lost task) holds it until one of those."""
+    blk = rt.block
+    if (answered or not _billable(rt) or not rt.spend_confirmed or blk.since is not None
+            or rt.confirmed_at is None or blk.own_endpoint or _terminal_failure(rt)):
+        return False
+    if not checked and blk.behind_from is None:
+        return False
+    held = _earlier_block_work(app, shape, rt)
+    if held:
+        blk.behind_until, blk.behind_held = None, held
+        return True
+    if rt.warm_since is None:   # it never started, or has been banked
+        return False
+    now = time.monotonic()
+    if blk.behind_until is None:   # the work has ended since the last call: the block it ran on idles on from its end
+        ended, idle = _work_ended_by(blk.behind_held, now), _idle_window(app)
+        blk.behind_until = ended + idle + _RELEASE_BOUND_S if idle else ended
+    if now < blk.behind_until:
+        return True
+    _bank_warm_interval(rt, app, until=blk.behind_until)
+    return False
+
+def _bank_unless_behind(app: AppCtx, shape: str, rt: ShapeRuntime) -> None:
+    """Stop `rt`'s spend clock where nothing was learnt about its block — a call that raised before its check
+    (`_provision`), a runner rebuild (`_runner_for`), a poll that found the manager offline (server `_poll_task`) —
+    except D9's (`_billed_behind`), which only its bound or the block's end stops (a stop, a release, a reap, a
+    switch). The one way those sites stop a clock: each banked D9's on its own, and nothing started it again where it
+    stopped, so the stretch after was in no figure (review rounds 2 and 3, N1 and N5)."""
+    if not _billed_behind(app, shape, rt, checked=False, answered=False):
+        _bank_warm_interval(rt, app)
+
+def _carry_behind(app: AppCtx, shape: str, rt: ShapeRuntime) -> None:
+    """A block let go of (`_leave_block`: a re-bind, a switch, a facility endpoint's stop or detach) while D9's clock
+    runs on it (`_billed_behind`): nothing has answered on it, and the earlier work its check may queue behind is
+    still out there — or has ended, the idle bound after it not yet passed — so it may bill on (review round 4, N9: it
+    was banked at the leave, with no tail). Work ended: banked at once to that bound (`Block.behind_until`), beyond now
+    when that is still ahead, as a block left is banked to its latest end. Work still out: its clock moves to a record
+    of its own (`AppCtx.left_behind`), counted in the session's spend until the same evidence ends it
+    (`_settle_left_behind`). Either way the runtime's clock stops, so nothing counts it twice. Callers hold app.lock."""
+    if rt.warm_since is None or not _billed_behind(app, shape, rt, checked=False, answered=False):
+        return
+    blk = rt.block
+    if blk.behind_until is not None:
+        rt.spend_accrued += node_hours(max(0.0, blk.behind_until - rt.warm_since), _block_nodes(rt, app))
+    else:
+        app.left_behind.append(LeftBehind(since=rt.warm_since, nodes=_block_nodes(rt, app),
+                                          work=list(blk.behind_held), idle=_idle_window(app),
+                                          endpoint_id=app.state.endpoint_id, job=blk.job, scheduler=scheduler_of(app),
+                                          no_stop=not _has_login_shape(app)))
+    rt.warm_since = None
+
+def _settle_left_behind(app: AppCtx) -> None:
+    """End the clocks of the blocks let go of while D9's ran on them (`AppCtx.left_behind`), on the same evidence D9
+    reads: once none of a block's earlier work is out (`_still_out`), it is banked into the session's spend
+    (`AppCtx.released_spend`) to its idle window and the release margin after the latest that work can have run
+    (`_work_ended_by`) — to that end, with no idle window known — beyond now when that is still ahead. Read by every
+    answer that carries the figure (server._fills_spend). Nothing here awaits."""
+    now, kept = time.monotonic(), []
+    for b in app.left_behind:
+        if any(_still_out(app, w) for w in b.work):
+            kept.append(b)
+            continue
+        ended = _work_ended_by(b.work, now)
+        until = ended + b.idle + _RELEASE_BOUND_S if b.idle else ended
+        app.released_spend += node_hours(max(0.0, until - b.since), b.nodes)
+    app.left_behind = kept
+
+def _end_left_behind(app: AppCtx, eid: str | None) -> None:
+    """Every block of endpoint `eid` has ended — a stop's release confirmed there, or its teardown — and with them the
+    blocks let go of there while D9's clock ran on them (`AppCtx.left_behind`), and the work they ran: banked to now,
+    after the release."""
+    now, kept = time.monotonic(), []
+    for b in app.left_behind:
+        if b.endpoint_id == eid:
+            app.released_spend += node_hours(max(0.0, now - b.since), b.nodes)
+        else:
+            kept.append(b)
+    app.left_behind = kept
+
+def _work_words(app: AppCtx, work: list[EarlierWork]) -> tuple[str, str]:
+    """(what, what says when it ends) for D9's earlier work, as `_behind_note` says them. `poll_task` is named only for
+    a task the agent can still poll for its end: its handle is here and its result has not come back (review round 5,
+    F1: a result the client lost reads `failed` to a poll while its task runs on)."""
+    names = {id(h): tid for tid, h in app.tasks.items()}
+    what, ends = [], []
+    for w in work:
+        tid = names.get(id(w)) if isinstance(w, TaskHandle) else None
+        if isinstance(w, TaskHandle) and tid is not None and not w.future.done():
+            what.append(f"task {tid!r}")
+            ends.append(f"poll_task({tid!r}) says when")
+        elif isinstance(w, TaskHandle) and tid is not None:
+            what.append(f"task {tid!r} (its result was lost on the way back here, and it runs on: no poll can say "
+                        "when it ends)")
+        elif isinstance(w, TaskHandle):
+            what.append(f"the task running {w.command[:60]!r} (let go of here: its result can no longer be polled)")
+        elif isinstance(w, LetGoRow):
+            what.append(f"a row of {w.batch_id} (another hpc-bridge server holds that batch now)")
+            ends.append(f"status({w.batch_id!r}) says when it settles")
+        else:
+            what.append("a command still inside its sync-wait, or a batch row")
+    return ", ".join(dict.fromkeys(what)), "; ".join(dict.fromkeys(ends))
+
+def _cancel_words(job: str | None, scheduler: str) -> str:
+    """The user's own way to end a block of ours where hpc-bridge has none (a facility endpoint): its job's cancel, run
+    in their own terminal on the facility."""
+    cancel, listing = ("qdel", "qstat -u $USER") if scheduler == "pbs" else ("scancel", "squeue -u $USER")
+    if job:
+        return f"`{cancel} {job}` in their own terminal on the facility"
+    return f"`{cancel} <job>` in their own terminal on the facility (its job is not known here: `{listing}` lists it)"
+
+def _behind_note(app: AppCtx, *, stop_refused: Callable[[], bool]) -> str | None:
+    """While D9's clock runs with its earlier work out — on the bound compute block, or on one let go of
+    (`AppCtx.left_behind`) — what every MCP answer carrying session_spend says (server._fills_spend, at the tool
+    boundary only): the block is counted from its confirmation though nothing has answered on it, because that work
+    (named) is still out where its check went, and what ends it — a way that would (review round 4, N8: the figure
+    grew on a block that read provisioning, and no answer said why; review round 5, F1). On an SSH endpoint a stop
+    releases the block, unless the stop could refuse (`stop_refused`: server._stop_would_refuse), when a teardown is
+    the way; on a facility endpoint, or one torn down since, nothing here can end it, and the user can, with the
+    block's cancel. None otherwise."""
+    parts = []
+    rt = app.shapes.get(DEFAULT_SHAPE)
+    if (rt is not None and rt.warm_since is not None and rt.block.behind_from is not None and rt.block.since is None
+            and (work := _earlier_block_work(app, DEFAULT_SHAPE, rt))):
+        what, ends = _work_words(app, work)
+        if not _has_login_shape(app):
+            way = (f"hpc-bridge cannot end it on a facility endpoint (a stop lets the block go, still counted): the "
+                   f"user can, with {_cancel_words(rt.block.job, scheduler_of(app))}, though this figure counts it "
+                   "until that work ends")
+        elif stop_refused():
+            way = ("stop_endpoint refuses while a task, call or batch row of ours runs on the block, and "
+                   "teardown_endpoint ends it at once (it deletes the endpoint)")
+        else:
+            way = "stop_endpoint ends it: it releases the block"
+        parts.append(f"The compute block is counted from its confirmation in session_spend, though nothing has "
+                     f"answered on it yet: {what}, sent on an earlier block, is still out on this endpoint, and the "
+                     f"block's check can queue behind it while the block bills. It is counted until that work ends"
+                     f"{f' ({ends})' if ends else ''} or the block answers; {way}.")
+    for b in app.left_behind:
+        if not (out := [w for w in b.work if _still_out(app, w)]):
+            continue
+        what, ends = _work_words(app, out)
+        until = f"until that work ends{f' ({ends})' if ends else ''}, then to its idle window after"
+        if b.no_stop:   # no stop of ours ends it (a facility endpoint, or one torn down since); the user's cancel
+            # is not seen here
+            blind = "end that block from here" if ends else "end that block, nor see that work end, from here"
+            way = (f"hpc-bridge cannot {blind}, so it is counted on {until} — an over-count once the block has gone: "
+                   f"the user can end it with {_cancel_words(b.job, b.scheduler)}, which this figure does not see")
+        else:
+            back = "" if b.endpoint_id == app.state.endpoint_id else " (connect_facility back to it first)"
+            way = f"it is counted {until}, or until a stop_endpoint or teardown_endpoint there releases it{back}"
+        parts.append(f"A block let go of on endpoint {b.endpoint_id} is counted from its confirmation in "
+                     f"session_spend too: {what}, sent on an earlier block, is still out there, and its check can "
+                     f"queue behind it; {way}.")
+    return " ".join(parts) or None
+
 def _drain_shape_tasks(app: AppCtx, shape: str) -> None:
     """Drop a shape's still-RUNNING task handles — its block is going away (endpoint swap/stop/
     connect/teardown), so those futures are moot; poll_task on a drained id reports it ended rather
@@ -196,7 +454,7 @@ def _runner_for(app: AppCtx, shape: str) -> GlobusRunner:
             # block (and its tasks) is gone; drop the handles before closing so no dead future is polled.
             _drain_shape_tasks(app, shape)
             _retire_runner(app, rt)
-            _bank_warm_interval(rt, app)
+            _bank_unless_behind(app, shape, rt)   # (a rebuild checks no block: D9's clock runs on)
         ceiling_s = _task_ceiling_s(rt.user_endpoint_config)
         sync_wait_s = max(min(SYNC_WAIT_S, ceiling_s - TASK_CEILING_MARGIN_S), 5.0)
         rt.runner = app.runner_factory(
@@ -253,16 +511,19 @@ async def _confirm_worker(app: AppCtx, shape: str, *, force: bool) -> BlockState
     was_warm = rt.block.since is not None
     runner = _runner_for(app, shape)
     now = time.monotonic()
-    # A task still running on this shape IS liveness — the worker is demonstrably executing our work.
+    # A task still running on this block IS liveness — the worker is demonstrably executing our work.
     # Trust it and skip the canary, which would otherwise queue behind the sole worker and (on timeout)
     # flip us to 'not warm', banking the spend clock while the block is still burning (#21). A synchronous
-    # dispatch still inside its sync-wait holds no handle but counts the same (rt.inflight).
-    if _live_task_handles(app, shape) or rt.inflight or rt.batch_inflight:   # a batch task is our work there too
+    # dispatch still inside its sync-wait holds no handle but counts the same (`Block.waiting`), as does a batch row
+    # (`Block.rows`). Work sent on an EARLIER block (one a release dropped, a reap, a rejection or a switch ended) is no
+    # news about this one, whichever kind it is: the check runs (M5 P4; review round 1 of it, P1/P2).
+    on_block = any(_same_block(rt, h.block) for _, h in _live_task_handles(app, shape))
+    if on_block or rt.block.waiting or rt.block.rows:
         rt.block.warm_confirmed_at = now
-        rt.provisioning_since = None
+        rt.block.cold_since = None
         return "warm"
     if not force and rt.block.warm_confirmed_at is not None and now - rt.block.warm_confirmed_at < CANARY_TTL_S:
-        rt.provisioning_since = None
+        rt.block.cold_since = None
         return "warm"
     timeout = canary_timeout_s()
     # On the record as soon as it is submitted (before the wait), and again when the wait ends — cancelled too (Esc, a
@@ -310,8 +571,9 @@ async def _confirm_worker(app: AppCtx, shape: str, *, force: bool) -> BlockState
         # dated from when the worker actually answered (it can predate this call by up to the runner's freshness
         # window), so the TTL, the idle clock and the reap estimate all measure from real proof
         rt.block.warm_confirmed_at = min(now, result.answered_at) if result.answered_at else now
+        rt.block.answer = result  # this block's own answer: what a first confirmation dates it by and names it from
         rt.transient_conflicts = 0
-        rt.provisioning_since = None  # warm by any route: a later cold start must not inherit a stale clock
+        rt.block.cold_since = None  # warm by any route: a later cold start of this block must not inherit a stale clock
         if rt.block.since is not None and rt.block.job is None and result.worker_job:
             _learn_block_job(app, rt, result.worker_job, rt.block.since)
         return "warm"
@@ -357,12 +619,13 @@ def _retain_inflight(app: AppCtx, rt: ShapeRuntime | None) -> None:
     app.released_inflight = [r for r in app.released_inflight if r.inflight] + (
         [rt] if rt is not None and rt.inflight else [])
 
-def _drop_all_shapes(app: AppCtx, *, bank: bool) -> float | None:
+def _drop_all_shapes(app: AppCtx, *, bank: bool) -> float:
     """Forget every task handle, close every shape's runner, and unbind the endpoint. With `bank`, fold
-    each shape's running warm interval into the spend FIRST and return the session total as it stood —
-    the four inline copies of this block disagreed, and the connect re-bind's copy silently dropped a
-    warm block's interval (found in review). A block the clock presumes released is banked to that time, not to
-    now. Callers hold app.lock."""
+    each shape's running warm interval into the spend FIRST — the four inline copies of this block disagreed, and the
+    connect re-bind's copy silently dropped a warm block's interval (found in review). A block the clock presumes
+    released is banked to that time, not to now. The binding's blocks stay in the session's spend
+    (`app.released_spend`): a re-bind, a teardown or a detach never starts it again at 0 (the user's decision of
+    2026-12-06). Returns the session's spend (`_total_session_spend`). Callers hold app.lock."""
     untils = {name: _presumed_release_at(app, name, rt) for name, rt in app.shapes.items()} if bank else {}
     _abandon_env_repairs(app)   # the binding ends: a repair of its endpoint never starts a manager after it
     app.tasks.clear()
@@ -371,7 +634,7 @@ def _drop_all_shapes(app: AppCtx, *, bank: bool) -> float | None:
         if bank:
             _bank_warm_interval(rt, app, until=untils.get(name))
         _retire_runner(app, rt)  # its checks stay with the endpoint: a re-bind to it keeps them
-    spent = _total_session_spend(app) if bank else 0.0
+        app.released_spend += rt.spend_accrued   # still the session's: _total_session_spend counts it
     app.shapes.clear()
     app.compute_choice.clear()  # chosen for this binding: a stop keeps them, a new binding or a teardown does not
     app.batch_quoted.clear()  # so are the derived blocks its answers quoted (review round 3: a yes after a re-bind)
@@ -381,9 +644,8 @@ def _drop_all_shapes(app: AppCtx, *, bank: bool) -> float | None:
     app.env_known.clear()
     envs.drop_runner(app)
     app.charge_unit = None  # the binding's allocation listing said it
-    app.released_spend = 0.0  # the binding's released blocks are in `spent`; a new binding starts from zero
     app.state = EndpointState()
-    return spent
+    return _total_session_spend(app)
 
 def _note_dispatch(rt: ShapeRuntime, out: ShellOutcome, *, at: float | None = None) -> None:
     """A real result — or a task still running — is the strongest liveness proof, so refresh the canary
@@ -428,16 +690,28 @@ def _last_activity(app: AppCtx, shape: str, rt: ShapeRuntime) -> float | None:
     failed dispatch or check or a rebuild voided — a late poll of an older task can set an older confirmation after it)
     or the end of a task nobody has polled yet (`done_at`), whichever is latest. One source for the presumption and the
     billing bound — the bound used to read the confirmation alone, and billed a block short after a long task; and a
-    voided confirmation used to stop the idle presumption for good."""
+    voided confirmation used to stop the idle presumption for good. A check that answered after its caller stopped
+    waiting is proof too (`_late_answer`; review round 6, N2: a block it showed up during a stop was banked from the
+    old last activity, short by up to the idle window)."""
     ends = [h.done_at for h in app.tasks.values() if h.shape == shape]
-    stamps = [t for t in (rt.block.warm_confirmed_at, rt.block.last_proof_at, *ends) if t is not None]
+    late = _late_answer(rt)
+    stamps = [t for t in (rt.block.warm_confirmed_at, rt.block.last_proof_at, *ends,
+                          late.answered_at if late is not None else None) if t is not None]
     return max(stamps) if stamps else None
+
+def _late_answer(rt: ShapeRuntime) -> CanaryResult | None:
+    """An ok answer, dated, of a check that answered after its caller stopped waiting (the runner's `canary_answer`:
+    read, never waited on): the block it ran on was up then. None when there is none."""
+    late = getattr(rt.runner, "canary_answer", lambda: None)() if rt.runner is not None else None
+    return late if isinstance(late, CanaryResult) and late.ok and late.answered_at is not None else None
 
 def _no_idle_block(app: AppCtx, shape: str, rt: ShapeRuntime) -> bool:
     """No confirmed block to presume about, or work may be on it: a task still running (or its end not yet stamped),
-    or a synchronous dispatch in flight."""
+    a synchronous dispatch in flight, a batch row — ours, or one of a batch another server took over (`_let_go_out`:
+    review round 3, N7)."""
     return (rt.block.since is None or bool(rt.inflight) or bool(rt.batch_inflight)
-            or any(h.done_at is None for h in app.tasks.values() if h.shape == shape))
+            or any(h.done_at is None for h in app.tasks.values() if h.shape == shape)
+            or (shape == DEFAULT_SHAPE and bool(_let_go_out(app))))
 
 def _presumed_idle_released(app: AppCtx, shape: str, rt: ShapeRuntime) -> tuple[str, float] | None:
     """(why, billed_until) when the block has had no task for its idle window plus _IDLE_GRACE_S. Until the latest it
@@ -472,13 +746,19 @@ def _presumed_reaped(app: AppCtx, shape: str, rt: ShapeRuntime) -> tuple[str, fl
 def _release_bound(app: AppCtx, shape: str, rt: ShapeRuntime) -> float | None:
     """The latest a block with no task of ours could have lived: its last activity, plus its idle window, plus
     _RELEASE_BOUND_S — and never past its walltime's end. An upper bound, the honest side of a spend estimate. None
-    when either is unknown (bill to now)."""
+    when either is unknown (bill to now). A late answer from another job than the block's (`_late_answer`) is another
+    block, which started before it answered: its walltime ends no later than that answer plus the walltime."""
     idle, last = _idle_window(app), _last_activity(app, shape, rt)
     if not idle or last is None:
         return None
     bound = last + idle + _RELEASE_BOUND_S
     wall = _parse_hhmmss(rt.user_endpoint_config.get("walltime"))
-    return min(bound, rt.block.since + wall) if wall and rt.block.since is not None else bound
+    if not wall or rt.block.since is None:
+        return bound
+    start = rt.block.since
+    if (late := _late_answer(rt)) is not None and late.answered_at is not None and late.worker_job != rt.block.job:
+        start = max(start, late.answered_at)
+    return min(bound, start + wall)
 
 def _presumed_release_at(app: AppCtx, shape: str, rt: ShapeRuntime) -> float | None:
     """The latest the clock says the shape's block lived (the bill's end), for banking on a stop/teardown that never
@@ -493,8 +773,7 @@ def _mark_reaped(app: AppCtx, rt: ShapeRuntime, why: str, released_at: float | N
     _bank_warm_interval(rt, app, until=released_at)
     if rt.pilots is not None:  # that block's pilot is gone with it: never named as still in the queue
         rt.pilots = rt.pilots.without({rt.pilots.subject, rt.block.job})
-    rt.block = Block()
-    rt.provisioning_since = None
+    rt.block = Block()   # with no cold clock of its own yet: never the gone block's
     rt.spend_confirmed = False
     rt.reap = Reap(why, kicked=kicked)
 
@@ -550,9 +829,9 @@ def _wrong_block_outcome(app: AppCtx, shape: str, runtime: ShapeRuntime | None, 
                      f"{_kicked_release_note(app)}", _release_bound(app, shape, rt), kicked=True)
         rt.reap.told = True  # this result tells it
         rt.transient_conflicts = 0
-        # The last worker to answer is the replacement's. A confirm that skips its canary (a task of ours still holds
-        # the block) dates the block by the last answer's job (_provision): make that this job, not the old block's,
-        # or the next guard would expect the block that is gone.
+        # The last worker to answer is the replacement's: the confirmation reads it as a block already answering
+        # (`kicked_up`), never as the old block's. (It names no block: a first confirmation takes its job from its own
+        # block's answer only, `Block.answer`.)
         prev = rt.last_canary if rt.last_canary is not None and rt.last_canary.ok else CanaryResult(ok=True)
         seen = at if at is not None else time.monotonic()  # when it refused (a polled handle's end), not when read
         rt.last_canary = dataclasses.replace(prev, worker_host=None, worker_job=refused.job, answered_at=seen)
@@ -724,7 +1003,7 @@ async def _provision(
         rt.resized = None
         new_request = not kicked_up  # this confirmation asks for a block (not one already answering)
         if new_request:  # its cold-start grace (#32) starts now, never on an earlier request's clock
-            rt.provisioning_since = None
+            rt.block.cold_since = None
         rt.rejection = None  # a new request: the rejection it follows is history (re-ask answered)
         rt.confirmed_at = time.monotonic()  # a pilot that died before this is an earlier session's, not this block's
         rt.confirmed_wall = time.time()     # the same on the wall clock (the monotonic one stops while asleep)
@@ -798,7 +1077,8 @@ async def _provision(
                 # said, and the done-mark set, only once it is read)
                 block = await _repair_broken_env(app, shape, rt, block)
     except Exception:
-        _bank_warm_interval(rt, app)  # nothing could be checked: the caller reports `down` / an error — clock stopped
+        # nothing could be checked: the caller reports `down` / an error — clock stopped (but D9's)
+        _bank_unless_behind(app, shape, rt)
         raise
     if block == "warm" and _billable(rt) and not rt.spend_confirmed:
         # Defensive invariant: a billed block is dated and billed only once spend is confirmed for it. Today every
@@ -819,6 +1099,11 @@ async def _provision(
             billed_as = "warm"
         else:
             _bank_warm_interval(rt, app, until=bound)
+    # D9: a confirmed block nothing has answered on, billed as warm while its check may queue behind work of an earlier
+    # block (`_billed_behind`). Everywhere else the bill starts at the block's earliest proof (below).
+    behind = _billed_behind(app, shape, rt, checked=checked, answered=block == "warm")
+    if behind:
+        billed_as = "warm"
     if billed_as == "warm":
         if rt.block.since is not None and rt.warm_since is None and rt.block.clock_stopped_at is not None:
             # the block that kept its identity is up (or held) again after its clock was stopped without it being found
@@ -828,8 +1113,14 @@ async def _provision(
         rt.block.clock_stopped_at = None
     clock_was_off = rt.warm_since is None
     _settle_billing(rt, app, billed_as)
+    if (behind and clock_was_off and rt.block.behind_from is None and rt.warm_since is not None
+            and rt.confirmed_at is not None):
+        # D9's clock starts at the confirmation, once: a clock banked and started again meanwhile (a runner rebuild)
+        # runs on from then, never from the confirmation a second time
+        rt.warm_since = rt.block.behind_from = min(rt.warm_since, rt.confirmed_at)
     if block == "warm" and rt.block.since is None:  # a block first confirmed warm: its age (for its walltime) and job
-        answer = rt.last_canary if rt.last_canary is not None and rt.last_canary.ok else None
+        # its own answer only: the runtime's last check may be another block's (one a reap or a refusal found gone)
+        answer = rt.block.answer
         job = answer.worker_job if answer is not None else None
         now = time.monotonic()  # dated by its answer: a cached one may be older than this call
         answered = min(now, answer.answered_at) if answer is not None and answer.answered_at else now
@@ -1084,7 +1375,6 @@ def _void_rejected(app: AppCtx, rt: ShapeRuntime) -> None:
                              size=size_key(app, uec))  # what it held too: the same terms are refused again
     rt.spend_confirmed = False
     rt.block = Block()
-    rt.provisioning_since = None
     _forget_presumed(rt)
     _check_resolved(app, rt)
     earlier.end_request(app, rt, "rejected")  # no job was issued: nothing of it for a later server to name or release
@@ -1125,25 +1415,25 @@ def _note_dead_pilot(rt: ShapeRuntime, job: str, exit_status: str, jobs: frozens
     known = jobs | (rt.dead_pilot.known if rt.dead_pilot is not None else frozenset())
     rt.dead_pilot = DeadPilot(job=job, exit_status=exit_status, known=known | {job})
 
-def _record_dead_pilot(app: AppCtx, shape: str, rt: ShapeRuntime, eid: str, epoch: int,
+def _record_dead_pilot(app: AppCtx, shape: str, rt: ShapeRuntime, eid: str, block: Block,
                        answered: float | None, job: str, exit_status: str, jobs: frozenset[str]) -> None:
-    """The provisioning probe — run off the lock — found pilot `job` dead: record it, to name, on the runtime and terms
-    the probe was for (the same shape, `block_epoch` unchanged) — whether or not the shape kept a block's identity (a
-    check that failed with an error keeps it: review r2, S2) — unless a worker answered DURING the probe
-    (`warm_confirmed_at` past `answered`, read before it): our check ran, so that pilot is history. After a switch or a
-    drop meanwhile it belongs to the old terms' runner, whose checks the endpoint already keeps: nothing to record on
-    this shape (it names a pilot; the checks are the evidence). Callers hold app.lock."""
-    if app.state.endpoint_id != eid or app.shapes.get(shape) is not rt or rt.block_epoch != epoch:
+    """The provisioning probe — run off the lock — found pilot `job` dead: record it, to name, on the block the probe
+    was for (`block`, read before it: `_same_block`) — whether or not that block was seen up (a check that failed with
+    an error keeps its record: review r2, S2) — unless a worker answered DURING the probe (`warm_confirmed_at` past
+    `answered`, read before it): our check ran, so that pilot is history. After a switch, a reap, a rejection or a drop
+    meanwhile it belongs to the block before, whose checks the endpoint already keeps: nothing to record on this shape
+    (it names a pilot; the checks are the evidence). Callers hold app.lock."""
+    if app.state.endpoint_id != eid or app.shapes.get(shape) is not rt or not _same_block(rt, block):
         return
     if rt.block.warm_confirmed_at is None or (answered is not None and rt.block.warm_confirmed_at <= answered):
         _note_dead_pilot(rt, job, exit_status, jobs)
 
-def _record_pilots(app: AppCtx, shape: str, rt: ShapeRuntime, eid: str, epoch: int,
+def _record_pilots(app: AppCtx, shape: str, rt: ShapeRuntime, eid: str, block: Block,
                    live: tuple[tuple[str, str, str, str], ...], subject: str | None, exact: bool = False) -> None:
     """The provisioning probe's live pilots (scheduler_ops.PilotProbe.live, and the one its verdict is about — `exact`:
-    told by its user endpoint), recorded on the runtime and terms it was for — as `_record_dead_pilot` guards it — so a
-    switch (`_repoint`) or a reconnect (`_ssh_left`) can say what is still queued or held. Callers hold app.lock."""
-    if app.state.endpoint_id != eid or app.shapes.get(shape) is not rt or rt.block_epoch != epoch:
+    told by its user endpoint), recorded on the block it was for — as `_record_dead_pilot` guards it — so a switch
+    (`_repoint`) or a reconnect (`_ssh_left`) can say what is still queued or held. Callers hold app.lock."""
+    if app.state.endpoint_id != eid or app.shapes.get(shape) is not rt or not _same_block(rt, block):
         return
     rt.pilots = SeenPilots(jobs=live, at=time.monotonic(), subject=subject, exact=exact)
 
@@ -1458,6 +1748,14 @@ def _note_command_sent(app: AppCtx, shape: str, rt: ShapeRuntime, fut: Any, clie
     _persist_checks(app, eid)
     _watch_ids(app, eid)
 
+def _lost_unpolled(app: AppCtx, eid: str | None) -> list[SentCheck]:
+    """The commands of ours on endpoint `eid` whose result the client lost and that no poll has taken in yet
+    (`_keep_lost_command` does, at the poll): still on the record of commands sent (`AppCtx.commands_sent`), their
+    handle untouched, so a poll answers as it would. Evidence like a polled one — the task may run on, and the endpoint
+    start a block for it — for the stop, its note and a bind elsewhere (`_our_checks`, server._stop_would_refuse,
+    `_unresolved_count`)."""
+    return [c for c in app.commands_sent.get(eid or "", []) if c.future is not None and _lives_on(c.future)]
+
 def _note_command_done(app: AppCtx, fut: Any) -> None:
     """A command's result arrived (or was given up): off the record."""
     eid = app.state.endpoint_id
@@ -1491,11 +1789,13 @@ async def _watch_ids_loop(app: AppCtx, eid: str) -> None:
 def _our_checks(app: AppCtx, eid: str, rt: ShapeRuntime | None,
                 disk: tuple[list[dict], str | None]) -> tuple[list[SentCheck], str | None]:
     """Every task of ours a stop must see resolve before `down`: the ones the endpoint kept (from retired runners, lost
-    commands, and — after a restart or from another process — read back from disk by task id), and the ones the current
-    compute runner sent; and why the record on disk cannot be trusted to list them all, if it cannot (it could not be
-    read: fail closed). `disk`: the record as `_read_checks` read it (off the loop). Callers hold app.lock."""
+    commands, and — after a restart or from another process — read back from disk by task id), the ones the current
+    compute runner sent, and the lost commands no poll has taken in yet (`_lost_unpolled`: a row this process wrote is
+    skipped below, so it was in none of them); and why the record on disk cannot be trusted to list them all, if it
+    cannot (it could not be read: fail closed). `disk`: the record as `_read_checks` read it (off the loop). Callers
+    hold app.lock."""
     kept = app.sent_checks.setdefault(eid, [])
-    current = _current_checks(app, rt)
+    current = [*_current_checks(app, rt), *_lost_unpolled(app, eid)]
     known = {_check_key(c) for c in [*kept, *current]}
     rows, problem = disk
     wrote = app.persisted_checks.get(eid, (frozenset(), frozenset()))[0]
@@ -1526,7 +1826,7 @@ def _unresolved_count(app: AppCtx, eid: str | None, disk: tuple[list[dict], str 
     cannot be trusted. Callers hold app.lock."""
     if eid is None:
         return 0
-    kept = app.sent_checks.get(eid, [])
+    kept = [*app.sent_checks.get(eid, []), *_lost_unpolled(app, eid)]   # (a lost command no poll took in, too)
     known = {_check_key(c) for c in kept}
     rows, problem = disk
     return (sum(1 for c in kept if not _locally_resolved(c)) + (1 if problem else 0)
@@ -1541,10 +1841,7 @@ def _keep_lost_command(app: AppCtx, shape: str, rt: ShapeRuntime | None, fut: An
     eid = app.state.endpoint_id
     if eid is None or rt is None or not _billable(rt) or not _has_login_shape(app) or shape != DEFAULT_SHAPE:
         return
-    if not fut.done() or fut.cancelled() or getattr(fut, "task_id", None) is None:
-        return
-    exc = fut.exception()
-    if exc is None or isinstance(exc, TaskExecutionFailed):
+    if not _lives_on(fut):
         return
     at = sent_at if sent_at is not None else time.time()
     # past its ceiling (it is killed at its walltime once running) plus the grace a queued one gets, it can no longer
@@ -1740,6 +2037,7 @@ def _fresh_block(app: AppCtx, shape: str, rt: ShapeRuntime) -> None:
     # own log names it from its start (the template's endpoint_setup line), which is how a stop finds that endpoint
     rt.user_endpoint_config["hpcb_block"] = secrets.randbelow(_BLOCK_MAX - 1) + 1
     rt.runner_stale = True
+    rt.block.own_endpoint = True   # its check queues behind no earlier block's work (_billed_behind)
 
 
 def _batch_rows_refusal(app: AppCtx, shape: str, what: str) -> str | None:
@@ -1871,8 +2169,8 @@ def _repoint(app: AppCtx, shape: str, rt: ShapeRuntime, updates: dict[str, Any])
     once, to the latest it can bill (_leave_block). A finished command the wrong-block guard refused is taken in first
     (`_settle_refusals`): the replacement it found is such a block. If the old job is met again later, it keeps its age
     (dated by its job) and bills afresh from that confirmation: switching back and forth over-counts, never under.
-    Task handles from before the switch stop vouching for this shape's block (`block_epoch`). The new value is the
-    session's choice (`app.compute_choice`)."""
+    Task handles from before the switch stop vouching for this shape's block (a fresh `Block`; `block_epoch` names the
+    switch in later wording). The new value is the session's choice (`app.compute_choice`)."""
     _settle_refusals(app, shape, rt)
     _check_reaped(app, shape, rt)  # a reap that already happened must not hide behind the switch
     # a re-ask's "the size was read again … the block would hold X" names a block this change replaces: the terms
@@ -1920,8 +2218,9 @@ def _repoint(app: AppCtx, shape: str, rt: ShapeRuntime, updates: dict[str, Any])
         if key != resources.WORKERS:   # a derived block's workers are that block's alone, never the session's
             app.compute_choice[key] = value
     rt.runner_stale = True
-    rt.block = Block()  # a different partition or account is a different block: not the old one's age
-    rt.provisioning_since = None  # ...nor the old one's cold-start clock: its grace starts with its own request (#32)
+    # a different partition or account is a different block: not the old one's age, nor its cold-start clock (its grace
+    # starts with its own request, #32), and the old one's tasks are no news about it
+    rt.block = Block()
     rt.pilots = None  # the new terms' block request gets a probe of its own
     _forget_presumed(rt)
     rt.block_epoch += 1
@@ -1934,7 +2233,7 @@ def _settle_refusals(app: AppCtx, shape: str, rt: ShapeRuntime) -> None:
     needs_confirmation with it (`reap.told` left False), as any call that finds a reap does."""
     for h in list(app.tasks.values()):
         if (h.shape == shape and h.guard is not None and h.future.done() and not h.future.cancelled()
-                and (h.runtime is None or h.runtime is rt)
+                and _same_block(rt, h.block)
                 and (refused := _guard_refusal(_finished_outcome(h), h.guard)) is not None):
             was = rt.reap.why
             _wrong_block_outcome(app, shape, rt, h.guard, refused, reset=h.reset, at=h.done_at, epoch=h.epoch)
@@ -2023,9 +2322,10 @@ def _leave_block(app: AppCtx, shape: str, rt: ShapeRuntime, *, how: str, remembe
     cancel channel there, #178): resolve it (`_resolve_left`), stop its spend clock and bank it ONCE to its latest end —
     the honest upper bound, beyond now when that is still ahead — and remember it in `app.left_blocks`, where it is
     only ever NAMED again (a later stop, a teardown, a re-bind note), never billed or dated. A refused command not yet
-    polled is taken in first (`_settle_refusals`): the block left is then the replacement it found. Callers hold
-    app.lock."""
+    polled is taken in first (`_settle_refusals`): the block left is then the replacement it found. A block D9's clock
+    runs on is counted on, from its own record (`_carry_behind`). Callers hold app.lock."""
     _settle_refusals(app, shape, rt)
+    _carry_behind(app, shape, rt)
     now = time.monotonic()
     _prune_left(app, now)
     found = _resolve_left(app, shape, rt, now, how)
@@ -2139,20 +2439,26 @@ def _known_block_job(app: AppCtx, rt: ShapeRuntime | None) -> tuple[str | None, 
             return b.job, False
     return None, False
 
-async def _drop_compute_shape(app: AppCtx) -> float:
+async def _drop_compute_shape(app: AppCtx, *, released: bool = True) -> float:
     """Drop the billed (compute) shape so a later run re-provisions a FRESH block (its runner now
     points at the released block) and stop its spend clock. Keep the login shape (if any), the
     manager, the endpoint_id, and the login-node pin — the endpoint stays online and reusable. Done
-    regardless of cancel confirmation: the runner is dead either way, and banking must stop now.
+    regardless of cancel confirmation: the runner is dead either way — with the release not confirmed
+    (`released` False: a teardown's), banked to the block's latest end, not to now.
     Returns the spend the dropped shape had accrued; it is ALSO folded into `app.released_spend`, which
     _total_session_spend() counts — so callers must not add the return value again (0.1.18)."""
     async with app.lock:
-        return _drop_compute_shape_locked(app)
+        return _drop_compute_shape_locked(app, released=released)
 
-def _drop_compute_shape_locked(app: AppCtx) -> float:
+def _drop_compute_shape_locked(app: AppCtx, *, released: bool = True) -> float:
     """_drop_compute_shape for a caller that already holds app.lock — a stop that must check what holds the block and
-    drop it in ONE locked step, so no dispatch can be counted in between."""
+    drop it in ONE locked step, so no dispatch can be counted in between. `released` False: an SSH stop or teardown
+    that could not confirm the block gone (a cold channel, a refused cancel, out of time, or a block that came up
+    after the stop's last cancel), so the block may idle on — banked to its latest end, beyond now when that is still
+    ahead, as a re-bind banks the block it leaves (`_leave_block`; review round 6: it was banked to that instant)."""
     compute = app.shapes.get(DEFAULT_SHAPE)
+    if compute is not None and not released:
+        _leave_block(app, DEFAULT_SHAPE, compute, how="stop", remember=False)
     until = _presumed_release_at(app, DEFAULT_SHAPE, compute) if compute is not None else None
     _drain_shape_tasks(app, DEFAULT_SHAPE)  # the released block's poll handles are now dead
     compute = app.shapes.pop(DEFAULT_SHAPE, None)
@@ -2199,17 +2505,20 @@ def _busy_session(app: AppCtx, shape: str, session_id: str) -> str | None:
 def _register_task(app: AppCtx, shape: str, session_id: str, command: str, fut, ceiling_s: float, *,
                    client_cancelled: bool = False, runtime: ShapeRuntime | None = None, reset: bool = False,
                    submission: Submission | None = None, guard: session_shell.Guard | None = None,
-                   env: Any = None) -> str:
+                   env: Any = None, block: Block | None = None) -> str:
     """Register a still-running task as a poll handle and return its id. Caller holds app.lock — or calls it in one
     synchronous step with no await around it (a cancelled call, which must not wait for the lock), which nothing can
-    interleave with either. `runtime`: the shape runtime it was dispatched on (its result is noted there only while
-    that runtime is still the shape's — a released block's runtime is never rebuilt for it). `guard`: its wrong-block
-    guard (the job and nonce), so a refusal found when it is polled is still the replacement found. `env`: its env's
-    (nonce, activation) — block environments — so a refusal found when it is polled is still a command that never
-    ran (review S9)."""
+    interleave with either. `runtime`: the shape runtime it was dispatched on (a released block's runtime is never
+    rebuilt for it). `block`: the `Block` that runtime held when the command went out (default: the one it holds now)
+    — its result is proof of life for that block only (`_same_block`), so a block a reap or a rejection started during
+    the sync-wait is never vouched for. `guard`: its wrong-block guard (the job and nonce), so a refusal found when it
+    is polled is still the replacement found. `env`: its env's (nonce, activation) — block environments — so a refusal
+    found when it is polled is still a command that never ran (review S9)."""
     app.task_seq += 1
     task_id = f"{shape}-{app.task_seq}"
     sent_on = runtime if runtime is not None else app.shapes.get(shape)
+    if block is None and sent_on is not None:
+        block = sent_on.block
     handle = TaskHandle(
         future=fut,
         shape=shape,
@@ -2224,6 +2533,7 @@ def _register_task(app: AppCtx, shape: str, session_id: str, command: str, fut, 
         guard=guard,
         epoch=sent_on.block_epoch if sent_on is not None else 0,
         env=env,
+        block=block,
     )
 
     def _stamp(_f: object) -> None:  # runs on the SDK's thread when the task resolves; one float assignment
@@ -2270,12 +2580,11 @@ def _resolve_task(app: AppCtx, task_id: str) -> ShellOutcome | None:
             out.phase, out.notice = envs.refused(app, ref, act, out.stderr_snippet or "")
     current = app.shapes.get(handle.shape)
     # proof of life for the block it ran on — not a reason to rebuild a released shape, nor news about a newer block
-    # (a released runtime, or a switch since it was sent: the same runtime now stands for another block)
-    if (current is not None and (handle.runtime is None or handle.runtime is current)
-            and handle.epoch == current.block_epoch):
+    # (a released runtime, or a switch, a reap or a rejection since it was sent: another `Block`)
+    if _same_block(current, handle.block):
         _note_dispatch(current, out, at=handle.done_at)
     else:
-        out.block_state = "cold"  # its block was released, or switched away from, while it ran
+        out.block_state = "cold"  # its block was released, switched away from, or ended while it ran
     return _with_submission_notice(out, handle.submission, handle.shape)
 
 def _finished_outcome(handle: TaskHandle) -> ShellOutcome:

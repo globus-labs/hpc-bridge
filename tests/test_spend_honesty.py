@@ -3,7 +3,8 @@ beats a wrong 0. One section per finding (the review's SUMMARY.md Tier 1, #1–#
 hermetic probe and run red on main at d10391c first.
 
 - #1 (slice 3 C1): `session_spend` read 0.0 on every billed result unless HPC_BRIDGE_CHARGE_FACTOR was set, and no
-  facility sets it. Now: null ("not known") once a billable block has run and no factor is configured.
+  facility sets it. It read null ("not known") from here; since the user's decision of 2026-12-06, its node-hours,
+  with `session_spend_unit` beside it (tests/test_session_spend_units.py) — never a 0 that reads as free.
 - #2 (slice 6 C2): submit_job(adopt=…) of a job with no time limit reserved 0, freeing envelope room while it ran.
 - #3 (slice 6 C3): the handoff's worst case ignored drain_period (the pool's formula had the fix).
 - #4 (slice 6 C1): on PBS, cancel('job-…', 'drain') ran qdel and killed a running job.
@@ -61,23 +62,23 @@ def test_1_charge_factor_is_not_known_unless_configured(monkeypatch):
     assert config.charge_factor() is None
 
 
-def test_1_a_billed_block_with_no_charge_factor_reads_not_known(monkeypatch):
+def test_1_a_billed_block_with_no_charge_factor_reads_its_node_hours_never_0(monkeypatch):
+    # (it read null — not known — from 0.1.28; node-hours since the user's decision of 2026-12-06: test_session_spend_units)
     monkeypatch.delenv("HPC_BRIDGE_CHARGE_FACTOR", raising=False)
     app = AppCtx(facility=FakeFacility(), profile=Profile(), charge_factor=config.charge_factor())
     _billed_hour(monkeypatch, app)                           # 4 nodes, warm 1 h
-    assert cost._total_session_spend(app) is None
-    out = cost.with_session_spend(app, ShellOutcome(phase="complete", block_state="warm"))
-    assert out.session_spend is None and json.loads(out.model_dump_json())["session_spend"] is None
-    st = EndpointStatus(status="up", block_state="warm", session_spend=cost._total_session_spend(app))
-    assert json.loads(st.model_dump_json())["session_spend"] is None
+    assert cost._total_session_spend(app) == pytest.approx(4.0)
+    said = json.loads(cost.with_session_spend(app, ShellOutcome(phase="complete", block_state="warm")).model_dump_json())
+    assert said["session_spend"] == pytest.approx(4.0) and said["session_spend_unit"] == "node-hours"
+    assert json.loads(EndpointStatus(status="up", block_state="warm").model_dump_json())["session_spend"] is None
 
 
-def test_1_it_stays_not_known_after_the_block_is_released(monkeypatch):
+def test_1_it_stays_its_node_hours_after_the_block_is_released(monkeypatch):
     monkeypatch.delenv("HPC_BRIDGE_CHARGE_FACTOR", raising=False)
     app = AppCtx(facility=FakeFacility(), profile=Profile(), charge_factor=config.charge_factor())
     rt = _billed_hour(monkeypatch, app)
     cost._settle_billing(rt, app, "cold")                    # banked: the clock stops, the hour stays held
-    assert rt.warm_since is None and cost._total_session_spend(app) is None
+    assert rt.warm_since is None and cost._total_session_spend(app) == pytest.approx(4.0)
 
 
 def test_1_a_configured_factor_prices_the_node_hours(monkeypatch):
@@ -95,15 +96,15 @@ def test_1_nothing_billed_is_a_known_zero(monkeypatch):
     assert cost._total_session_spend(app) == 0.0
 
 
-async def test_1_a_warm_billed_block_says_its_spend_is_not_known(monkeypatch):
+async def test_1_a_warm_billed_block_says_its_spend_is_node_hours_not_a_free_tier(monkeypatch):
     from tests.test_mep_server import _app as _mep_app
     from tests.test_mep_server import _connect, _ensure_endpoint_up
 
     app = _mep_app()
     await _connect(app, monkeypatch)
     res = await _ensure_endpoint_up(app, shape="compute", confirm_spend=True)
-    assert res.status == "up" and res.session_spend is None, res
-    assert "not known" in (res.notice or "") and "not a free tier" in (res.notice or ""), res.notice
+    assert res.status == "up" and res.session_spend and res.session_spend_unit == "node-hours", res
+    assert "counts node-hours" in (res.notice or "") and "not a free tier" in (res.notice or ""), res.notice
 
 
 # ---- #2 and #6: submit_job(adopt=…) — a job with no time limit, and no envelope deadline ----------------------------

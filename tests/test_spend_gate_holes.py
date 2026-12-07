@@ -708,7 +708,7 @@ def test_a_reconnect_and_a_switch_name_a_left_block_in_the_same_words(kind):
     fac.scheduler = "pbs"
     app = AppCtx(facility=fac, profile=Profile())
     clause = _left_block_clause(left, "pbs")
-    assert clause in connect._prior_note(0.0, left, "pbs", same=True, old_mep=True)
+    assert clause in connect._prior_note(0.0, "node-hours", left, "pbs", same=True, old_mep=True)
     switch = _left_block_clause(left, "pbs", subject="that block")
     assert switch[1:] in _switch_fate(app, left, confirmed=False)       # (capitalised there)
     assert clause.split("was not cancelled")[1] == switch.split("was not cancelled")[1]

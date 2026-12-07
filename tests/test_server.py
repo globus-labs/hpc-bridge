@@ -340,7 +340,7 @@ async def test_provisioning_billed_block_surfaces_pilot_rejection():
     app = AppCtx(facility=f, profile=Profile())
     app.runner_factory = _split_shape_factory(_Res(0, "", ""))  # empty pilot query -> no pilot
     await _ensure_endpoint_up(app, shape="compute", confirm_spend=True)   # the request: its grace starts here
-    _shape_runtime(app, "compute").provisioning_since = _time.monotonic() - (PROVISION_GRACE_S + 10)
+    _shape_runtime(app, "compute").block.cold_since = _time.monotonic() - (PROVISION_GRACE_S + 10)
     res = await _ensure_endpoint_up(app, shape="compute")   # polled again past it
     assert res.status == "provisioning"
     assert "REJECTED" in (res.notice or ""), f"expected a rejection hint past grace; got {res.notice!r}"
@@ -1945,9 +1945,14 @@ async def test_a_block_that_answered_a_check_after_the_last_cancel_is_not_down(m
         return ShellOutcome(phase="complete", exit_code=0, stdout="released none\n", block_state="warm")
 
     monkeypatch.setattr(server, "_run_shell", run)
+    rt = app.shapes["compute"]
     res = await _stop_endpoint(app)
     assert calls["release"] == 2 and res.status == "draining" and res.spend_stopped is not True
     assert "a block came up and answered a check of hpc-bridge's after this stop's last cancel began" in res.notice
+    # …and that block, up now, may idle on to its idle bound: counted there, not to the stop's instant (review round 6)
+    from hpc_bridge import cost, warmth
+    idle = warmth._idle_window(app)
+    assert idle and cost._total_session_spend(app) * 3600 / warmth._block_nodes(rt, app) >= idle
 
 
 async def test_a_connect_away_from_an_endpoint_with_a_check_queued_says_so(monkeypatch):
@@ -3461,7 +3466,7 @@ def _billing_app(facility, factor):
                                            ({"account": "bad acct;"}, "invalid account")])
 async def test_a_malformed_argument_never_reads_as_the_billing_block_gone(arg, word, factor):
     # code review 2026-12 (longfn review): the refusal answered down/cold with session_spend 0.0 while a confirmed block
-    # billed — its standing state, and the session's real spend (None: not known), as every other refusal says
+    # billed — its standing state, and the session's real spend (node-hours with no factor), as every other refusal says
     from hpc_bridge.server import _total_session_spend
 
     app, rt = _billing_app(FakeFacility(), factor)
@@ -3469,7 +3474,7 @@ async def test_a_malformed_argument_never_reads_as_the_billing_block_gone(arg, w
     assert res.notice and word in res.notice
     assert (res.status, res.block_state) == ("up", "warm")
     truth = _total_session_spend(app)
-    assert (res.session_spend is None) if factor is None else res.session_spend == pytest.approx(truth, abs=0.01)
+    assert truth > 0 and res.session_spend == pytest.approx(truth, abs=0.01)
     assert rt.spend_confirmed and rt.user_endpoint_config["partition"] == "debug"     # nothing changed
 
 
@@ -3485,7 +3490,7 @@ async def test_a_shape_the_facility_does_not_serve_says_the_sessions_real_spend(
     assert res.status == "down" and "isn't available on this facility" in (res.notice or "")
     assert "login" not in app.shapes                                                  # never a login runtime
     truth = _total_session_spend(app)
-    assert (res.session_spend is None) if factor is None else res.session_spend == pytest.approx(truth, abs=0.01)
+    assert truth > 0 and res.session_spend == pytest.approx(truth, abs=0.01)
 
 
 async def test_login_shape_ignores_partition():

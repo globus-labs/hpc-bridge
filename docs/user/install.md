@@ -117,7 +117,7 @@ The defaults are right for almost everyone. Set a variable where hpc-bridge's se
 |---|---|
 | `HPC_BRIDGE_REACH` | `1` turns on the tools that start [batches, jobs, campaigns, endpoint handoffs and swarms](batches-jobs-envs.md) (off by default; the tools that list and end them are always there) |
 | `HPC_BRIDGE_SSH_USER`, `HPC_BRIDGE_SSH_KEY` | SSH login name and key when `~/.ssh/config` can't provide them |
-| `HPC_BRIDGE_CHARGE_FACTOR` | your allocation's service-unit rate per node-hour, so the spend estimate is a number (unset by default: hpc-bridge does not know your facility's rate, and once a billed block has run the estimate says "not known", never 0; set `0` for a machine that does not meter) |
+| `HPC_BRIDGE_CHARGE_FACTOR` | your allocation's service-unit rate per node-hour, so the spend estimate is in your allocation's billing units, for one facility: a session that also runs blocks on another facility reads node-hours (unset by default: hpc-bridge does not know your facility's rate, and the estimate is in node-hours, never 0 once a block has been seen up; set `0` for a machine that does not meter) |
 | `HPC_BRIDGE_SYNC_WAIT_S` | how long a command blocks before it becomes a background task you can poll (default `120`) |
 | `HPC_BRIDGE_MAX_TASK_S` | a cap on one task's runtime, in seconds: on a billed block the task is killed there; on the free login node hpc-bridge only stops waiting for it (default: the block's walltime, less 20 seconds) |
 | `HPC_BRIDGE_LOGIN_WAIT_S` | how long the login step waits for your browser before handing you the link (default `90`) |

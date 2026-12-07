@@ -17,9 +17,28 @@ cleared. `ShapeRuntime.switch.terms` / `switch.reap_terms` are `(partition, acco
 **ShapeRuntime's groups (code review 2026-12).** The fields that are set and cleared together are small records, so
 each is reset in one line:
 - `block` (`Block`): the current block's liveness (`warm_confirmed_at`), age (`since`), scheduler `job`,
-  `last_proof_at` and `clock_stopped_at`. A reap ([[warmth]] `_mark_reaped`), a rejected submission (`_void_rejected`)
-  and a switch (`_repoint`) set `rt.block = Block()`; `_void_warm` clears `block.warm_confirmed_at` alone, since a
-  failed dispatch or check keeps the block's identity. `warm_since` (the spend clock) stays a plain field.
+  `last_proof_at`, `clock_stopped_at` and cold-start grace clock (`cold_since`, once `ShapeRuntime.provisioning_since`).
+  A reap ([[warmth]] `_mark_reaped`), a rejected submission (`_void_rejected`) and a switch (`_repoint`) set
+  `rt.block = Block()`; `_void_warm` clears `block.warm_confirmed_at` alone, since a failed dispatch or check keeps the
+  block's identity. `warm_since` (the spend clock) stays a plain field. The record IS the block's identity (2026-12-06,
+  the modelling review's M1 C2): evidence carries the record it was gathered on (`TaskHandle.block`, a batch row's
+  `_Run.sent_block`, the probe's words in `probe_said`), and `warmth._same_block` — `rt.block is block` — is the one
+  rule for whether it is news about the shape's block. `block_epoch` (bumped by a switch) is read for wording only.
+  The block also keeps what is out on it and what it answered (review round 1, 2026-12-06): `waiting` (calls in their
+  sync-wait, beside the runtime's `inflight`) and `rows` (batch rows, beside `batch_inflight`). The runtime's counts
+  beyond them went out on an earlier block. `answer` is the last check a worker of it answered, which a first
+  confirmation dates it by and names it from. `own_endpoint` is set when its request went to a compute user endpoint
+  of its own (`warmth._fresh_block`). `behind_from` / `behind_until` are D9's clock: where it started, and the latest
+  it bills to once the earlier work has ended (`warmth._billed_behind`). `behind_held` is the earlier work the last
+  call found out: poll handles (one popped by an orphan poll stays out until its own end), let-go rows, and the
+  runtime itself for calls and rows beyond the block's counts.
+- `LetGoRow` / `AppCtx.let_go_rows`: a batch row another server's lease took over while it ran — its `Block`, its
+  future, its endpoint, and the ledger row it is (batch, index, attempt). It ends on evidence only (its future, or the
+  ledger row moved on; review round 4 of the spend clock, N8). `LeftBehind` / `AppCtx.left_behind`: a block let go
+  of while D9's clock ran on it with that work still out — from when, how many nodes, the work, the idle window, the
+  endpoint, and the block's job, scheduler and whether a stop of ours can still end it (`no_stop`: a facility
+  endpoint's, or one whose endpoint a teardown deleted with its release not confirmed — the note then names the user's
+  own cancel) — counted to now by [[cost]] until the work ends ([[warmth]] `_carry_behind`, `_settle_left_behind`).
 - `reap` (`Reap`): why the block is presumed or known gone (`why`), whether the agent was `told`, and whether a check
   found it (`kicked`). `_mark_reaped` sets `Reap(why, kicked=…)`; a confirmation sets `Reap()`.
 - `switch` (`Switch`): what a switch since the last confirmation left (`terms`, `left`, `reap_terms`, `size_moved`,
@@ -31,6 +50,22 @@ each is reset in one line:
 
 None of it is written to disk: `ShapeRuntime` is built only in memory (`warmth._shape_runtime`, `connect`'s terms
 preview), and what reaches the ledger and the state files are values read from it (a job id, a time), not the record.
+
+**The session's spend (2026-12-06, decision #8 and its review round 1).** `AppCtx.released_spend` holds the node-hours
+of every block a binding let go, on any binding, and nothing clears it. `AppCtx.billed_block_seen` keeps a block seen
+up from ever reading 0. `AppCtx.billed_on` is the set of facilities whose blocks' clocks have started, by
+`facility_key(app)`: the catalog id of the entry connect bound (`AppCtx.bound_entry`; else the machine as typed), else the catalog id the startup pin resolved to
+(`AppCtx.pinned_machine`, set by [[server]] lifespan from [[binding]] `pinned_id`: HPC_BRIDGE_MACHINE by its id, its
+subject or an alias), else the facility's name, else its endpoint id. That is the key the envelopes use ([[jobs]]
+imports it from here). Review round 2 (N3): only connect set the machine, so a pin of a facility endpoint whose entry
+names its endpoint (`compute.endpoint_name`, the facility's name) and a connect to the same machine were two
+facilities, and the factor was dropped. Round 2 keyed the pin by its spelling, which split one machine into two keys
+(round 3, N6): `HPC_BRIDGE_ENVELOPE_MAX` sums per key, so two servers pinned by two spellings went past it, and the
+envelopes an SSH pin had recorded (its facility's name is its catalog id) were stranded. The resolved id moves no SSH
+pin's key. Round 4 keyed a connect by its entry's id too (a connect by an alias was a key of its own). The keys
+changed with it: what an older version recorded under another spelling (a facility pin's endpoint name, a connect's
+typed spelling) is not read, and nothing rewrites it (round 5 dropped round 4's move of those records: it stranded a
+live older server's). [[cost]] `_factor` prices the figure only while one facility is in it.
 
 **Configs read from the cache (2026-10-29).** `AppCtx.from_cache` marks the facility ids whose `session_facilities`
 config the cache rung read from `facilities.json` (id → the `ssh_host` the call named, None when found under the id). It

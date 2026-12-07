@@ -232,7 +232,7 @@ async def test_a_canary_queued_behind_synchronous_work_is_not_a_reap():
     # a run_shell inside its sync-wait holds no handle; a concurrent forced canary on a one-worker block queues
     # behind it and times out — the block is busy with our work, not gone
     app, rt, runner = await _warm_app()
-    rt.inflight = 1
+    rt.inflight = rt.block.waiting = 1   # (as _ready_session counts it: the runtime's, and the block's it went out on)
     rt.block.warm_confirmed_at -= 10_000
     runner._canary = _TIMEOUT
     assert _presumed_reaped(app, "compute", rt) is None

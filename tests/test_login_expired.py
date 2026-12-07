@@ -144,7 +144,7 @@ async def test_ensure_endpoint_up_on_a_dead_login_says_log_in_again():
     assert res.status == "provisioning"  # never a `down` that could hide a block still billing
     assert DEAD in res.notice and "authenticate(force=True)" in res.notice
     assert "fix the config" not in res.notice and "allocating" not in res.notice
-    assert _shape_runtime(app, "compute").provisioning_since is None
+    assert _shape_runtime(app, "compute").block.cold_since is None
 
 
 async def test_run_shell_on_a_dead_login_says_log_in_again():

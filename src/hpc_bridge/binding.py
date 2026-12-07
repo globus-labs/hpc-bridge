@@ -51,6 +51,13 @@ _PINNED_ORIGIN: dict[str, TermsOrigin] = {}
 _PINNED_ENTRY: dict[str, CatalogEntry] = {}
 
 
+def pinned_id() -> str | None:
+    """The catalog id the startup pin resolved to, whichever way HPC_BRIDGE_MACHINE named it (its id, its subject or an
+    alias); None unpinned, or a pin that failed. The facility key of a pinned binding (context.facility_key)."""
+    entry = _PINNED_ENTRY.get(config.machine() or "")
+    return entry.id if entry is not None else None
+
+
 def _names_machine(entry) -> bool:
     """Whether HPC_BRIDGE_MACHINE names `entry` — by id or subject, or by the alias the startup pin resolved to it: the
     one facility the env presets apply to."""

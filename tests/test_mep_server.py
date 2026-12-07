@@ -135,7 +135,7 @@ async def test_cold_compute_block_skips_the_login_pilot_query(monkeypatch):
     await _connect(app, monkeypatch)
     app.runner_factory = lambda eid, user_endpoint_config=None, **_kw: _FakeRunner(
         eid, _Res(0, "", ""), canary_result=CanaryResult(ok=False, error="timeout"))
-    server._shape_runtime(app, "compute").provisioning_since = _time.monotonic() - (server.PROVISION_GRACE_S + 10)
+    server._shape_runtime(app, "compute").block.cold_since = _time.monotonic() - (server.PROVISION_GRACE_S + 10)
     res = await _ensure_endpoint_up(app, shape="compute", confirm_spend=True)
     assert res.status == "provisioning"
     assert "login" not in app.shapes
@@ -149,7 +149,7 @@ async def test_unmapped_identity_is_a_terminal_down_not_allocating(monkeypatch):
     await _connect(app, monkeypatch)
     app.runner_factory = lambda eid, user_endpoint_config=None, **_kw: _FakeRunner(
         eid, _Res(0, "", ""), canary_result=CanaryResult(ok=False, error="TaskExecutionFailed: Identity failed to map to a local user name.  (LookupError) "))
-    server._shape_runtime(app, "compute").provisioning_since = _time.monotonic() - (server.PROVISION_GRACE_S + 10)
+    server._shape_runtime(app, "compute").block.cold_since = _time.monotonic() - (server.PROVISION_GRACE_S + 10)
     monkeypatch.setattr("hpc_bridge.login.globus_identity_label", lambda fetch=True: "someone@example.org")
     res = await _ensure_endpoint_up(app, shape="compute", confirm_spend=True)
     assert res.status == "down" and res.block_state == "cold"
@@ -303,7 +303,7 @@ async def test_documented_422_through_the_canary_is_terminal_down(monkeypatch):
     await _connect(app, monkeypatch)
     app.runner_factory = lambda eid, user_endpoint_config=None, **_kw: _FakeRunner(
         eid, _Res(0, "", ""), canary_result=CanaryResult(ok=False, error="ComputeAPIError[SEMANTICALLY_INVALID]: " + " ".join(_DOCUMENTED_422.split())))
-    server._shape_runtime(app, "compute").provisioning_since = _time.monotonic() - (server.PROVISION_GRACE_S + 10)
+    server._shape_runtime(app, "compute").block.cold_since = _time.monotonic() - (server.PROVISION_GRACE_S + 10)
     monkeypatch.setattr("hpc_bridge.login.globus_identity_label", lambda fetch=True: None)  # no lookup needed
     res = await _ensure_endpoint_up(app, shape="compute", confirm_spend=True)
     assert res.status == "down" and "NO ACCOUNT" in res.notice and "(alice@example.edu)" in res.notice
@@ -668,7 +668,7 @@ async def test_rejected_submission_is_a_terminal_down_naming_the_cause(monkeypat
     await _connect(app, monkeypatch, entry=fake_mep_entry(account_required=True))
     app.runner_factory = lambda eid, user_endpoint_config=None, **_kw: _FakeRunner(
         eid, _Res(0, "", ""), canary_result=CanaryResult(ok=False, error=_PARSL_SUBMIT_FAILED))
-    server._shape_runtime(app, "compute").provisioning_since = _time.monotonic() - 5
+    server._shape_runtime(app, "compute").block.cold_since = _time.monotonic() - 5
     res = await _ensure_endpoint_up(app, shape="compute", partition="compute", account="hpcbmep", confirm_spend=True)
     assert res.status == "down" and res.block_state == "cold"
     assert "REJECTED" in res.notice and "'hpcbmep'" in res.notice and "'compute'" in res.notice

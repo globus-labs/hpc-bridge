@@ -169,9 +169,9 @@ def _no_cancel_notice(app: AppCtx, blocks: list[LeftBlock], now: float, *, curre
     `current` — first, then the ones an earlier stop, detach, reconnect or switch left): its scheduler job, the latest
     it can bill until as a clock time (possibly sooner, not verified), the user's own commands to end it and check on
     it there — and never a check from here: run_shell or a confirmed ensure_endpoint_up after a stop is a task, which
-    can keep the block alive or start a new one. Only this call's own block is said to be in `session_spend` now (a new
-    binding starts it at 0): an earlier one was counted in the spend reported when it was left, and a block a queued
-    check may start is never counted. `op`: "stop" (draining, final) or "detach"."""
+    can keep the block alive or start a new one. This call's own block is said to be in `session_spend` to its latest
+    end; an earlier one is still in it, as it was counted when it was left (a re-bind keeps the session's spend), and a
+    block a queued check may start is never counted. `op`: "stop" (draining, final) or "detach"."""
     cancel, check, by_user = _scheduler_cmds(getattr(app.facility, "scheduler", None))
     word = queue_word(app)
     if app.worker_user:
@@ -249,7 +249,7 @@ def _no_cancel_notice(app: AppCtx, blocks: list[LeftBlock], now: float, *, curre
     if spend:
         out.append(spend)
     if earlier_named:
-        out.append("A block left earlier was counted in the spend reported when it was left.")
+        out.append("A block left earlier is still in session_spend, counted to the end named when it was left.")
     if op == "stop":
         out.append("The endpoint stays available.")
     return " ".join(out)

@@ -45,10 +45,15 @@ needs 9 cores' memory share on partition 'shared' (1896 MB each): 9 cores are bi
 8". Where it does not know the cap, it guesses nothing, and the terms say the scheduler may give, and bill, more cores
 than asked. On PBS, it raises the cores only where the registry's entry for the facility states the share.
 
-The agent reports a session spend estimate; it is a number only if you have set `HPC_BRIDGE_CHARGE_FACTOR` to
-your allocation's service-unit rate per node-hour (hpc-bridge does not know your facility's rates). Otherwise, once
-a billed block has run, the estimate says it is not known, never a zero that reads as free. Set the variable to `0`
-for a machine that does not meter its blocks.
+The agent reports a session spend estimate with its unit. By default it is in node-hours (each block's nodes × the
+hours it was held, counted from the first time a worker on it answered), since hpc-bridge does not know your
+facility's rates; a node-hour is not your allocation's unit on most Slurm sites, where a service unit is often a
+core-hour. Set `HPC_BRIDGE_CHARGE_FACTOR` to your allocation's service-unit rate per node-hour and it is in those
+billing units instead. The rate is for one facility: if the session also runs blocks on a second facility, the
+estimate goes back to node-hours. A block that has been seen up never reads zero; set the variable to `0` for a
+machine that does not meter its blocks. A zero means no block of yours has been seen up yet, but one still starting
+may already be billing. The estimate covers the whole session: connecting to another facility, or tearing an endpoint
+down, keeps what earlier blocks billed.
 
 ## Warm between commands
 
@@ -146,7 +151,8 @@ instead.
   billing the same way and says the same. The session spend counts the block up to that latest time,
   an upper bound. If you use the block again after the stop, it counts from that new confirmation, so
   that stretch can count twice; a later stop never counts the same tail again. A block an earlier stop
-  left was counted in the spend reported then, and a block a still-queued check starts is not counted.
+  left is still in the session spend, counted to the end named then, and a block a still-queued check
+  starts is not counted.
 - **Jobs:** while jobs hpc-bridge started can still bill, a stop asks first and names each one, with nothing
   cancelled yet. *Cancel* ends them too and closes their budget; the stop says `down` only once the scheduler lists
   none of them. *Keep* releases only the blocks and leaves the jobs running under their budget and deadline; the

@@ -457,7 +457,7 @@ async def test_a_block_that_stops_answering_is_named_after_five_minutes(monkeypa
     rt.block.warm_confirmed_at -= 60  # past the TTL
     runner._canary = CanaryResult(ok=False, error="TaskExecutionFailed: the worker was lost")  # identity kept
     assert (await _ensure_endpoint_up(app, shape="compute")).status == "provisioning"
-    rt.provisioning_since -= 400
+    rt.block.cold_since -= 400
     res = await _ensure_endpoint_up(app, shape="compute")
     assert res.status == "provisioning" and "scheduler job 1226" in res.notice and "squeue -u hpcbmep" in res.notice
 
@@ -556,7 +556,7 @@ async def test_a_reconnect_under_a_running_task_bounds_the_block_by_its_walltime
     await _reconnect(app)
     left = app.left_blocks[-1]
     assert left.how == "reconnect" and left.bound == "busy" and left.until == pytest.approx(since + 7200)
-    assert _billed_s(app) == pytest.approx(0, abs=0.01)  # this binding: the reconnect reported the old one's spend
+    assert _billed_s(app) == pytest.approx(7200, abs=0.01)  # banked to its walltime bound, kept by the session
     clock[0] = t0 + 1200  # well past the idle bound, still inside the walltime: the task may be running
     res = await _stop_endpoint(app)
     assert res.spend_stopped is False and res.block_state == "warm" and "presumed released" not in res.notice
@@ -585,7 +585,7 @@ async def test_a_second_teardown_after_a_detach_still_names_the_block(monkeypatc
     again = await _teardown_endpoint(app)
     assert again.status == "down" and again.notice.startswith(_HEAD) and "no endpoint was up" not in again.notice
     assert again.block_job_id == "100" and again.spend_stopped is False and "by an earlier detach" in again.notice
-    assert again.session_spend == pytest.approx(0)  # the detach reported the binding's spend; nothing billed twice
+    assert again.session_spend == pytest.approx(first.session_spend)  # the session's, kept; nothing billed twice
     for res in (first, again, await _stop_endpoint(app)):
         assert not spend_released(res.model_dump())
 
@@ -653,7 +653,7 @@ async def test_the_allocating_notice_never_names_another_partitions_job(monkeypa
     app, runner = await _warm(monkeypatch, "100")
     runner._canary = _TIMEOUT
     await _ensure_endpoint_up(app, shape="compute", partition="other", confirm_spend=True)
-    app.shapes["compute"].provisioning_since -= 400
+    app.shapes["compute"].block.cold_since -= 400
     res = await _ensure_endpoint_up(app, shape="compute")
     assert res.status == "provisioning" and "Still allocating" in res.notice
     assert "100" not in res.notice and "scancel <job id>" in res.notice
@@ -671,7 +671,7 @@ async def test_a_presumed_gone_job_is_not_named_by_the_allocating_notice(monkeyp
     runner._canary = _TIMEOUT
     assert (await _ensure_endpoint_up(app, shape="compute", confirm_spend=True)).status == "needs_confirmation"
     assert (await _ensure_endpoint_up(app, shape="compute", confirm_spend=True)).status == "provisioning"
-    app.shapes["compute"].provisioning_since -= 400
+    app.shapes["compute"].block.cold_since -= 400
     res = await _ensure_endpoint_up(app, shape="compute")
     assert "Still allocating" in res.notice and "100" not in res.notice
 
@@ -685,7 +685,7 @@ async def test_a_block_a_stop_left_is_named_while_it_may_bill_and_never_given_a_
     left.until = time.monotonic() + (-10 if gone else 60)
     runner._canary = _TIMEOUT
     assert (await _ensure_endpoint_up(app, shape="compute", confirm_spend=True)).status == "provisioning"
-    app.shapes["compute"].provisioning_since -= 400
+    app.shapes["compute"].block.cold_since -= 400
     res = await _ensure_endpoint_up(app, shape="compute")
     assert "Still allocating" in res.notice and "scancel 100" not in res.notice
     assert ("last confirmed scheduler job 100" in res.notice) is (not gone)
@@ -740,7 +740,7 @@ async def test_a_block_only_a_check_saw_is_never_named_by_the_allocating_notice(
     assert left.job == "101" and left.verified is False and left.partition == "main"
     runner._canary = _TIMEOUT
     assert (await _ensure_endpoint_up(app, shape="compute", confirm_spend=True)).status == "provisioning"
-    app.shapes["compute"].provisioning_since -= 400
+    app.shapes["compute"].block.cold_since -= 400
     res = await _ensure_endpoint_up(app, shape="compute")
     assert "Still allocating" in res.notice and "101" not in res.notice
 
@@ -789,9 +789,10 @@ async def test_the_real_results_grade_as_the_scenario_and_the_revocation_grader_
 # --- review of 241188b: what session_spend holds, the per-job mark, queued checks per partition ---------------------
 
 
-async def test_only_this_calls_own_block_is_said_to_be_in_session_spend(monkeypatch, clock):
-    # review MUST-FIX 1: a new binding starts session_spend at 0, so a block an EARLIER stop or detach left is not in
-    # it any more — the notice said "session_spend counts it to …" beside a 0.0
+async def test_only_this_calls_own_block_is_said_to_be_counted_to_now_and_an_earlier_one_stays_in(monkeypatch, clock):
+    # review MUST-FIX 1: the notice said "session_spend counts it to …" of a block an EARLIER stop or detach left,
+    # beside a figure a new binding had started at 0. The session's spend survives a re-bind now (the user's decision of
+    # 2026-12-06): the earlier block stays in it as it was counted when it was left, and nothing counts it again.
     app, _r = await _attached(monkeypatch, canary=_now_ok(clock))
     app.charge_factor = 1.0
     await _ensure_endpoint_up(app, shape="compute", confirm_spend=True)
@@ -801,18 +802,18 @@ async def test_only_this_calls_own_block_is_said_to_be_in_session_spend(monkeypa
     assert detach.session_spend > 0 and "session_spend counts it to" in detach.notice
     clock[0] += 10
     for res in (await _stop_endpoint(app), await _teardown_endpoint(app)):
-        assert res.session_spend == 0 and "session_spend counts it" not in res.notice
-        assert "A block left earlier was counted in the spend reported when it was left." in res.notice
+        assert res.session_spend == pytest.approx(detach.session_spend) and "session_spend counts it" not in res.notice
+        assert "A block left earlier is still in session_spend, counted to the end named when it was left." in res.notice
     # ...and after a reconnect to the same endpoint
     app2, _r2 = await _attached(monkeypatch, canary=_now_ok(clock))
     app2.charge_factor = 1.0
     await _ensure_endpoint_up(app2, shape="compute", confirm_spend=True)
     await _run_shell(app2, "true")
-    await _stop_endpoint(app2)
+    stop = await _stop_endpoint(app2)
     await _reconnect(app2)
     res = await _stop_endpoint(app2)
-    assert res.session_spend == 0 and "session_spend counts it" not in res.notice
-    assert "counted in the spend reported when it was left" in res.notice
+    assert res.session_spend == pytest.approx(stop.session_spend) and "session_spend counts it" not in res.notice
+    assert "still in session_spend, counted to the end named when it was left" in res.notice
 
 
 async def _cycles(monkeypatch, clock, *, idle, stops):

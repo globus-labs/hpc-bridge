@@ -440,8 +440,9 @@ async def test_a_late_refusal_after_the_user_confirmed_the_replacement_is_not_a_
         runner.land(-2)                                 # A (submit 1) lands on 113, refused; nobody polls it yet
     canaries = runner.canaries
     assert (await _ensure_endpoint_up(app, confirm_spend=True)).status == "up"
-    # with A still running the confirm skips its canary and dates the block by the last answer: 113's, the guard's
-    assert runner.canaries == canaries + (0 if held_at_confirm else 1)
+    # A went out on the block that is gone (job 112): still running or not, it is no news about this one, so the
+    # confirm sends its own check (it used to skip it while A ran: evidence keeps its block, 2026-12-06), and 113 answers
+    assert runner.canaries == canaries + 1
     assert rt.block.job == "113" and rt.spend_confirmed and rt.reap.why is None
     if held_at_confirm:
         runner.land(-2)
