@@ -669,7 +669,8 @@ class EndpointStatus(_OmitsNullReason):
     block_job_id: str | None = None
     # stop_endpoint / teardown_endpoint: is the spend stopped? True ONLY when an SSH stop's cancel was confirmed
     # (`down`). False: a block may still bill — a facility endpoint left one running or a check of ours queued there
-    # (never True on a facility endpoint: nothing here can cancel its block), or the stop was refused. None: not known
+    # (never True on a facility endpoint: nothing here can cancel its block), the stop was refused, or an offline
+    # endpoint's `down` names a command of ours that may still run on a block already submitted. None: not known
     # either way (an unconfirmed SSH cancel, an offline manager, a facility block presumed released by now, no block
     # known), and on every other result.
     spend_stopped: bool | None = None

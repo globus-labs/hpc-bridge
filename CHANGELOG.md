@@ -101,8 +101,8 @@ installed plugin only when that version changes); git tags mark releases.
   - A command whose result the client lost holds the stop before any poll (review round 6's follow-up). Until a poll
     took it in (`warmth._keep_lost_command`), it was in none of the stop's lists, so the stop released the block while
     it may run on, and the endpoint can start a block for it: `down`, spend stopped, while billing went on. It is read
-    from the record of commands sent (`warmth._lost_unpolled`, `AppCtx.commands_sent`), with its handle untouched, so
-    a later poll answers as before. The stop refuses on it as on a polled one (`server._lost_commands`), the D9 note
+    from the record of commands sent (`warmth._unheld_commands`, `AppCtx.commands_sent`), with its handle untouched, so
+    a later poll answers as before. The stop refuses on it as on a polled one (`warmth._lost_commands`), the D9 note
     agrees (`_stop_would_refuse`), a `down` needs it resolved (`warmth._our_checks`, and the stop's last look for what
     appeared while its release ran), and a bind elsewhere counts it as left there (`_unresolved_count`).
   - C3: the cold-start grace clock moves into the block (`ShapeRuntime.provisioning_since` → `Block.cold_since`). A
@@ -125,6 +125,49 @@ installed plugin only when that version changes); git tags mark releases.
       naming the work and a way that would end it (it said nothing). An inner helper's answer never carries it.
     - A batch row of an earlier block refused on the block confirmed since (or its job read ended): that block reaped,
       the batch paused → the row back in the backlog, the block and the batch left as they were.
+- **A command of ours that may still run is counted the same everywhere** (the spend clock's review round 7, found on
+  main, fixed in a follow-up; vault `Modules/warmth.md` "Our tasks, kept per endpoint", `server.md`, `notices.md`,
+  `Concepts/Cost control.md`; proofs `tests/test_block_identity.py`: round 7's 5 red on 6bc7323, the follow-up's 2 red
+  on 0c56d27, and 3 earlier tests turned round).
+  - The commands whose result this process cannot fetch are ONE list (`warmth._commands_out`): those a poll kept, and
+    those on the record of commands sent that no live handle holds (`_unheld_commands`). That record had been read for
+    a command whose future failed on the client's side alone, before any poll. It now also yields one whose handle a
+    poll dropped as ORPHANED while the task stayed queued (the manager came back), and one whose handle a re-bind
+    dropped while it ran (F2). The stop skipped its own rows on disk, so neither was in any list, and the stop said
+    `down` with spend stopped. The stop's lookup, its D9 note (`server._stop_would_refuse`) and the block's clock all
+    read this list. Inside a command's ceiling the stop refuses while the service says it runs (`_lost_commands`).
+    Past the ceiling nothing holds the stop.
+  - A lost command inside its ceiling is work on its block (`_lost_work`, in `_work_on_block` and `_no_idle_block`;
+    F1). Its handle had carried the failure's stamp, so the block read idle from the failure on. The bound chosen is
+    the walltime's end ("busy"), as for a running task: a lost command may still be queued behind other work, so its
+    ceiling + the idle window + 65 s could understate. Past its ceiling, the ceiling is the block's last activity
+    (`_lost_ceilings`), so the idle bound counts from it and never falls back to the failure.
+  - Counted per endpoint, not per block: after a partition switch, a command sent on the block before it counts as
+    work on the block after it too. That errs high, never low.
+  - A lookup that found a command ended (`AppCtx.resolved_checks`) is final: `_unresolved_count` skips it, and a
+    later poll no longer keeps it again (N1). The note reads memory only: rows another process left on disk need file
+    I/O it cannot do on every answer, so there a stop can refuse though the note named it (N2, in the docstring).
+  - On an endpoint whose manager reports offline, a lost command no longer holds the stop until its ceiling. Nothing
+    goes through that endpoint, and calling again only loops. The stop goes on and ends the orphaned way, naming the
+    command, with spend NOT confirmed stopped. A status that cannot be read is not offline: there the stop refuses.
+  - A teardown drops the endpoint's record of commands sent with its other checks (`warmth._forget_checks`).
+  - Answers, old → new:
+    - `stop_endpoint` after a poll answered ORPHANED (the manager since back), or after a re-bind away and back, with
+      the command still running at the service: `down`, `spend_stopped` true → `up`, "can't stop yet", naming it
+      (`spend_stopped` false). Past its ceiling: `down` → `draining`.
+    - `teardown_endpoint` whose release is not confirmed, with a lost command on the block: `session_spend` banked to
+      the failure + the idle window + 65 s → to the block's walltime end, as with the command running.
+    - Any call past the idle window with a lost command on the block: the block presumed idle-released (the next
+      `ensure_endpoint_up` asked `needs_confirmation`, and `session_spend` fell to the failure + 665 s) → still `up`
+      until the command's ceiling. After the ceiling it is presumed released from the ceiling + the idle window +
+      65 s.
+    - `stop_endpoint` on an endpoint whose manager reports offline, with a lost command the service says runs:
+      `up`, "can't stop yet", until the ceiling → `down` (ORPHANED), naming the command. It no longer says "nothing is
+      spending through hpc-bridge": that block may still bill (`spend_stopped` None → false).
+    - A stop naming a lost command with no task id yet: "(task unknown id)" → "(sent at 21:35, its task id not known
+      yet)". Its `draining` named nothing; it now says the same.
+    - A poll after a stop whose lookup found the command ended: kept again, and counted as left on the endpoint →
+      neither. The poll's own answer is unchanged.
 - **Words that misled an agent, as the user decided on 2026-12-06** (vault `Concepts/Cost control.md`,
   `Modules/pool.md`, `jobs.md`, `swarm.md`, `connect.md`, `models.md`; proofs `tests/test_words_20261206.py`).
   - **A same-session reconnect says it is the same endpoint.** By #78's design, a connect that reattaches to the

@@ -8,7 +8,7 @@ from collections.abc import Collection
 
 from ..context import AppCtx, LeftBlock, Rejection, SentCheck, _left_state
 from ..terms import queue_word
-from .phrases import _PARSL_NAME_NOTE, _clock_time, _partition_account, _scheduler_cmds, _skipped_end
+from .phrases import _PARSL_NAME_NOTE, _clock_time, _partition_account, _scheduler_cmds, _skipped_end, _wall_clock
 
 
 def _failed_release_notice(failure: str, *, queued: bool) -> str:
@@ -52,9 +52,26 @@ def _task_ids(items: Collection[SentCheck]) -> str:
     return f" (task {', '.join(ids[:_MAX_TASK_IDS])}{more})"
 
 
+def _command_ids(cmds: Collection[SentCheck]) -> str:
+    """" (task a, b)" for a notice about commands of ours, the ones with no task id yet named by when they were sent to
+    the compute block — never an id it does not have (a command whose handle was dropped before the SDK had its id read
+    "(task unknown id)"); "" when nothing is known of them."""
+    ids = [t for c in cmds if (t := c.tid)]
+    more = f" +{len(ids) - _MAX_TASK_IDS} more" if len(ids) > _MAX_TASK_IDS else ""
+    parts = [f"task {', '.join(ids[:_MAX_TASK_IDS])}{more}"] if ids else []
+    unnamed = [c.sent_at for c in cmds if not c.tid]
+    if unnamed:
+        first = min(unnamed)
+        when = "" if first <= 0 else (   # (a row read back from disk may not say when it was sent)
+            f" at {_wall_clock(first)}" if len(unnamed) == 1 else f" from {_wall_clock(first)} on")
+        parts.append(f"sent{when}, its task id not known yet" if len(unnamed) == 1 else
+                     f"{len(unnamed)} sent{when}, their task ids not known yet")
+    return f" ({'; '.join(parts)})" if parts else ""
+
+
 def _check_words(items: Collection[SentCheck], word: str) -> tuple[str, bool]:
     """(what, plural) for a stop's notice: "hpc-bridge's check for the block on partition 'x' (task …)", and/or
-    "hpc-bridge's command whose result the client lost (task …)"."""
+    "hpc-bridge's command whose result the client lost (task …)" (`_command_ids`)."""
     checks = [c for c in items if c.what == "check"]
     cmds = [c for c in items if c.what == "command"]
     parts = []
@@ -63,7 +80,7 @@ def _check_words(items: Collection[SentCheck], word: str) -> tuple[str, bool]:
         parts.append(f"hpc-bridge's check{'' if len(checks) == 1 else 's'} for the block on {on}{_task_ids(checks)}")
     if cmds:
         parts.append(f"hpc-bridge's command{'' if len(cmds) == 1 else 's'} whose result the client lost"
-                     f"{_task_ids(cmds)}")
+                     f"{_command_ids(cmds)}")
     return " and ".join(parts), len(items) != 1
 
 

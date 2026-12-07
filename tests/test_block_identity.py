@@ -47,6 +47,13 @@ class _ToolCtx(_Ctx):
         self.request_context = SimpleNamespace(lifespan_context=app)
 
 
+def _past_their_ceilings(app) -> None:
+    """Every command on the bound endpoint's record of commands sent is past its ceiling: none holds a stop, nor the
+    block's idle presumption (warmth._lost_commands)."""
+    for c in app.commands_sent.get(app.state.endpoint_id or "", []):
+        c.ceiling_at = time.time() - 1
+
+
 async def _left_task_world(ended_by: str, *, mep: bool = False):
     """A confirmed block runs `python train.py` past the sync-wait, and that block ends while it runs: a stop's release
     step drops the shape (the P4 scenario: a teardown's release while the call waits), or a reap replaces the block. The
@@ -812,20 +819,30 @@ async def test_a_block_left_while_its_clock_runs_behind_earlier_work_is_counted_
 async def test_a_block_left_behind_earlier_work_ends_with_its_endpoints_blocks(ends):
     # N9: …and once every block of that endpoint has ended — an SSH stop's confirmed release there, after a re-bind
     # back to it, or its teardown — the block left there has ended with them: its clock stops, though the earlier task
-    # it queued behind never resolved here (its handle went with the re-bind)
+    # it queued behind never resolved here (its handle went with the re-bind; its own future never resolves). While the
+    # service says that task still runs, a stop refuses on it, as on any command whose handle was dropped (review round
+    # 7, F2); once the service says it ended, the stop's confirmed release ends the block left there.
     from hpc_bridge import connect, cost
     from hpc_bridge.lifecycle import EndpointState
     from tests.fakes import FakeFacility, fake_entry
+    from tests.test_server import _sdk_get_task
 
-    app, _rt, runner, _out = await _left_task_world("reap")
+    app, _rt, runner, out = await _left_task_world("reap")
     try:
+        app.tasks[out.task_id].future.task_id = "uuid-1"
+        runner.lookup = _sdk_get_task()                               # the service: it still runs
         runner._canary = _TIMEOUT
         assert (await _ensure_endpoint_up(app, shape="compute", confirm_spend=True)).status == "provisioning"
         async with app.lock:
             await connect._rebind(app, "polaris", fake_entry(id="polaris", facility_key="alcf"), FakeFacility())
             await connect._rebind(app, "fake", fake_entry(id="fake", facility_key="test"), FakeFacility())
         app.state = EndpointState(endpoint_id="fake-eid")         # the endpoint it was left on, bound again
+        app.facility.workers = 1                                      # (online: an offline one is never refused on)
         assert [b.endpoint_id for b in app.left_behind] == ["fake-eid"]
+        if ends == "stop":
+            refused = await server._stop_endpoint(app)
+            assert refused.status == "up" and "uuid-1" in (refused.notice or "") and app.left_behind, refused
+            runner.lookup = _sdk_get_task(ok_ids=("uuid-1",))         # the service: it ended (its future never says)
         st = await (server._stop_endpoint(app) if ends == "stop" else server._teardown_endpoint(app))
         assert st.status == "down" and not app.left_behind, st
         first = cost._total_session_spend(app)
@@ -938,9 +955,10 @@ async def test_word_that_the_confirmed_blocks_own_job_ended_still_reaps_it(monke
 @pytest.mark.usefixtures("released")
 async def test_where_a_stop_would_end_the_clock_the_note_names_the_stop():
     # F1 (R5A): a poll that found the manager offline let the earlier task's handle go (`Block.behind_held` keeps it).
-    # A stop refuses only for work it sees — a live handle, a call in its sync-wait, a batch row — so here a stop
-    # releases the block and ends the clock. The note said the stop refuses and named a teardown, which deletes the
-    # endpoint.
+    # Where a stop releases the block and ends the clock, the note must name the stop: it said the stop refuses and
+    # named a teardown, which deletes the endpoint. Since review round 7 (F2) a stop refuses on that command inside its
+    # ceiling — the note says so, and the stop does — and releases past it: then the note names the stop, which ends
+    # the clock (`draining`, not `down`: the command's own future still says it may be queued).
     from hpc_bridge import cost
 
     app, _rt, runner, out = await _left_task_world("reap")
@@ -952,10 +970,15 @@ async def test_where_a_stop_would_end_the_clock_the_note_names_the_stop():
         await _poll_task(app, out.task_id)                            # orphaned: its handle let go of here
         app.facility.workers = 1
         said = (await server.ensure_endpoint_up(ctx, shape="compute")).notice or ""
+        assert "stop_endpoint refuses" in said and "stop_endpoint ends it" not in said, said
+        refused = await server.stop_endpoint(ctx)
+        assert refused.status == "up" and "can't stop yet" in (refused.notice or "") and "compute" in app.shapes
+        _past_their_ceilings(app)
+        said = (await server.ensure_endpoint_up(ctx, shape="compute")).notice or ""
         assert "counted from its confirmation" in said and "stop_endpoint ends it" in said, said
         assert "teardown_endpoint" not in said and "poll_task(" not in said, said
         st = await server.stop_endpoint(ctx)
-        assert st.status == "down", st
+        assert st.status == "draining" and "compute" not in app.shapes, st   # released
         first = cost._total_session_spend(app)
         await asyncio.sleep(0.05)
         assert cost._total_session_spend(app) == first                # the stop ended it, as the note said
@@ -1015,7 +1038,7 @@ async def test_where_a_stop_refuses_on_a_lost_command_the_note_never_says_the_st
 
 # ---- review round 6's follow-up (written failing first on 5e165d5) ---------------------------------------------------
 
-async def _lost_unpolled(monkeypatch):
+async def _lost_never_polled(monkeypatch):
     """The D9 world, its earlier task's future failed on the client's side alone and never polled: its handle is as the
     failure left it, and the command is on the record of commands sent (`AppCtx.commands_sent`) alone."""
     monkeypatch.setenv("HPC_BRIDGE_RELEASE_BACKOFF_S", "0")
@@ -1035,7 +1058,7 @@ async def test_a_lost_command_never_polled_holds_the_stop_and_its_poll_is_unchan
     # refuses on it as on a polled one, the note says so, and the poll after says what it says today.
     from tests.test_server import _sdk_get_task
 
-    app, runner, out, h = await _lost_unpolled(monkeypatch)
+    app, runner, out, h = await _lost_never_polled(monkeypatch)
     ctx = _ToolCtx(app)
     try:
         runner.lookup = _sdk_get_task()                               # the service: it still runs
@@ -1057,7 +1080,7 @@ async def test_a_lost_command_never_polled_keeps_a_stop_from_down_while_it_canno
     # The evidence a `down` needs (`warmth._our_checks`): a lost command the service cannot be asked about never holds
     # the stop, which releases, but the endpoint may still start a block for it — it was not in that evidence, so the
     # stop said `down`, spend stopped.
-    app, runner, _out, _h = await _lost_unpolled(monkeypatch)
+    app, runner, _out, _h = await _lost_never_polled(monkeypatch)
     ctx = _ToolCtx(app)
     try:
         def unreadable(_tid):
@@ -1099,7 +1122,7 @@ async def test_a_lost_command_that_appears_while_a_stop_releases_keeps_it_from_d
 async def test_a_lost_command_never_polled_is_counted_as_left_on_its_endpoint(monkeypatch):
     # A bind elsewhere names the tasks of ours the old endpoint may still hold (`warmth._unresolved_count`): read from
     # what this process holds as well as the record on disk, a lost command nobody polled was in neither in memory.
-    app, runner, _out, _h = await _lost_unpolled(monkeypatch)
+    app, runner, _out, _h = await _lost_never_polled(monkeypatch)
     try:
         assert warmth._unresolved_count(app, app.state.endpoint_id, ([], None)) == 1
     finally:
@@ -1124,6 +1147,9 @@ async def test_a_block_left_on_an_endpoint_torn_down_since_names_the_users_cance
         app.facility.workers = 0
         await _poll_task(app, out.task_id)                            # orphaned: its handle let go of here
         app.facility.workers = 1
+        # past its ceiling the command no longer holds the stop (inside it the stop refuses while it may run: review
+        # round 7, F2), so the stop goes on and lets the block go
+        _past_their_ceilings(app)
         assert (await server.stop_endpoint(ctx)).status == "draining"  # not confirmed: the block is let go of
         assert len(app.left_behind) == 1
         assert (await server.teardown_endpoint(ctx)).status == "down"   # the endpoint is deleted, the release cold
@@ -1172,3 +1198,214 @@ async def test_a_block_left_on_a_facility_endpoint_says_it_counts_on_and_how_the
         assert len(app.left_behind) == 1                              # (counted on its own record, as round 4 has it)
     finally:
         runner.settle()
+
+
+# ---- review round 7 (written failing first on 6bc7323) ---------------------------------------------------------------
+
+async def _command_out(monkeypatch, *, lost: bool = False, task_id: str | None = "cmd-1"):
+    """An SSH endpoint's confirmed block runs `sleep 3000` past the sync-wait: task cmd-1, on the record of commands
+    sent (`AppCtx.commands_sent`) and on disk. `lost`: its future then failed on the client's side alone (the SDK's
+    result watcher quit), never polled — the task lives on. `task_id` None: the SDK has no id for it yet. The service
+    says it is still pending. Returns (app, runner, the call's answer)."""
+    from tests.test_server import _job_answer, _sdk_get_task, _ssh_app
+
+    monkeypatch.setenv("HPC_BRIDGE_RELEASE_BACKOFF_S", "0")
+    app = _ssh_app()
+    runner = _FakeRunner("fake-eid", _Res(0, "", ""), canary_result=_job_answer("112"), pending=True)
+    app.runner_factory = lambda eid, user_endpoint_config=None, **_kw: runner
+    assert (await _ensure_endpoint_up(app, confirm_spend=True)).status == "up"
+    out = await _run_shell(app, "sleep 3000", agent_call=True)
+    assert out.phase == "running", out
+    fut = runner.futures[-1]
+    fut.task_id = task_id
+    await asyncio.sleep(0.3)                                          # the id watcher writes its task id, as live
+    await warmth._flush_all(app, timeout=5.0)
+    if lost:
+        fut.fail(RuntimeError("SDK thread quit unexpectedly."))
+    runner.lookup = _sdk_get_task()
+    return app, runner, out
+
+
+async def test_a_command_whose_handle_a_poll_orphaned_holds_the_stop_while_it_runs(monkeypatch):
+    # F2 (R7C): a poll found the manager offline and dropped the handle (ORPHANED) while the task stayed queued at the
+    # service; the manager came back. The command was still on the record of commands sent, and on disk — but the stop
+    # skips the rows this process wrote there, and read only the lost futures from the record: it released the block
+    # and said `down`, spend stopped, while the endpoint could start a block to run it. It refuses while the service
+    # says the command runs; past its ceiling it holds nothing, and the stop releases (never a hold for good).
+    from tests.test_server import _scripted_login
+
+    app, _runner, out = await _command_out(monkeypatch)
+    app.facility.manager_up = False
+    assert "ORPHANED" in ((await _poll_task(app, out.task_id)).notice or "")
+    app.facility.manager_up = True
+    assert out.task_id not in app.tasks                               # its handle is gone
+    log = _scripted_login(monkeypatch, releases=["released 112\n", "released none\n"])
+    st = await server._stop_endpoint(app)
+    assert st.status == "up" and "can't stop yet" in (st.notice or "") and "cmd-1" in (st.notice or ""), st
+    assert not log                                                    # nothing released under it
+    assert server._stop_would_refuse(app)                             # the note reads the same list
+    for c in app.commands_sent[app.state.endpoint_id]:
+        c.ceiling_at = time.time() - 1                                # past its ceiling
+    assert not server._stop_would_refuse(app)
+    st = await server._stop_endpoint(app)
+    assert st.status == "draining" and st.spend_stopped is not True, st   # released; the service still lists it
+    assert log                                                        # (the release ran)
+
+
+async def test_a_command_a_rebind_dropped_holds_the_stop_once_the_endpoint_is_bound_again(monkeypatch):
+    # F2 (R7D): a re-bind drops every handle (`_drop_all_shapes`) while the command runs, with no refusal there; the
+    # session is bound to the endpoint again (the fake facilities share one endpoint id). The record still listed the
+    # command, and the stop said `down`, spend stopped.
+    from hpc_bridge import connect
+    from tests.fakes import FakeFacility, fake_entry
+    from tests.test_server import _scripted_login
+
+    app, _runner, out = await _command_out(monkeypatch)
+    eid = app.state.endpoint_id
+    away = FakeFacility()
+    away.workers = 1
+    async with app.lock:
+        await connect._rebind(app, "polaris", fake_entry(id="polaris", facility_key="alcf"), away)
+    assert out.task_id not in app.tasks                               # its handle went with the old binding
+    assert (await _ensure_endpoint_up(app, confirm_spend=True)).status == "up" and app.state.endpoint_id == eid
+    log = _scripted_login(monkeypatch, releases=["released 112\n"])
+    st = await server._stop_endpoint(app)
+    assert st.status == "up" and "can't stop yet" in (st.notice or "") and "cmd-1" in (st.notice or ""), st
+    assert not log
+
+
+async def test_an_unconfirmed_teardown_banks_a_block_with_a_lost_command_as_one_with_it_running(monkeypatch):
+    # F1 (R7E): the same block with the same work on it — the command running, or its result lost while the service
+    # says it is pending — was banked to its walltime's end (7200 s) in the one case and to the failure + its idle
+    # window + 65 s (965 s) in the other: the lost command's handle carried the failure's stamp (`done_at`), so the
+    # block read idle from then on. A lost command inside its ceiling is work on its block, as a running one is.
+    from hpc_bridge import cost
+    from tests.test_mep_stop_names_block import _age
+
+    async def cold(_app, _eid, *_rest, **_kw):
+        return False, "login channel cold"
+
+    monkeypatch.setattr(scheduler_ops, "_release_blocks_over_login", cold)
+    banked = {}
+    for lost in (False, True):
+        app, _runner, _out = await _command_out(monkeypatch, lost=lost)
+        rt = app.shapes["compute"]
+        rt.user_endpoint_config["walltime"] = "02:00:00"
+        _age(rt, 300)                                                 # the block came up 300 s ago
+        assert warmth._work_on_block(app, "compute", rt)
+        assert (await server._teardown_endpoint(app)).status == "down"
+        banked[lost] = cost._total_session_spend(app) * 3600 / warmth._block_nodes(rt, app)
+    assert banked[False] == pytest.approx(7200, abs=2), banked       # to its walltime's end: "busy"
+    assert banked[True] == pytest.approx(banked[False], abs=2), banked
+
+
+async def test_a_lost_command_holds_off_the_idle_presumption_until_its_ceiling(monkeypatch):
+    # F1 (R7F): with the command running, the block is never presumed idle-released; with it lost — the same block, the
+    # same work — it was presumed gone 600 s after the failure, the next ensure_endpoint_up asked for a new
+    # confirmation, and session_spend fell to 665 node-seconds and stayed there. Inside its ceiling a lost command holds
+    # off the presumption as a running one does. Past it, it holds nothing — the block is presumed gone after its idle
+    # window — and its ceiling is the last the block may have been busy: the bill never falls back to before it.
+    from hpc_bridge import cost
+    from tests.test_server import _skew
+
+    skew = _skew(monkeypatch)
+    app, _runner, _out = await _command_out(monkeypatch, lost=True)
+    rt = app.shapes["compute"]
+    rt.user_endpoint_config["walltime"] = "02:00:00"
+    skew[0] += 1200                                                   # past the 600 s idle window
+    assert warmth._presumed_reaped(app, "compute", rt) is None
+    up = await _ensure_endpoint_up(app)
+    assert up.status == "up", up
+    before = cost._total_session_spend(app) * 3600
+    assert before >= 1200, before
+    skew[0] += 600
+    assert cost._total_session_spend(app) * 3600 >= before + 599
+    skew[0] += 1400
+    (c,) = app.commands_sent[app.state.endpoint_id]
+    c.ceiling_at = time.time() - 700                                  # its ceiling passed 700 s ago
+    at = cost._total_session_spend(app) * 3600
+    gone = await _ensure_endpoint_up(app)
+    assert gone.status == "needs_confirmation", gone                  # presumed idle-released: no hold for good
+    after = cost._total_session_spend(app) * 3600
+    # banked to its ceiling + the idle window + 65 s (35 s ago) — not to the last confirmation + them (1335 s ago)
+    assert after >= at - 100, (at, after)
+
+
+async def test_a_lost_command_a_stops_lookup_found_ended_is_counted_nowhere_after(monkeypatch):
+    # N1 (R7A): the stop's lookup found the command ran (`AppCtx.resolved_checks`) and the stop said `down`; yet the
+    # count of what the endpoint may still hold said 1, and a later poll kept the command again as lost. A poll after
+    # the stop answers as one without it.
+    from tests.test_server import _scripted_login, _sdk_get_task
+
+    app, runner, out = await _command_out(monkeypatch, lost=True)
+    eid = app.state.endpoint_id
+    runner.lookup = _sdk_get_task(ok_ids=("cmd-1",))
+    _scripted_login(monkeypatch, releases=["released 112\n"])
+    st = await server._stop_endpoint(app)
+    assert st.status == "down" and st.spend_stopped is True, st
+    assert warmth._unresolved_count(app, eid, ([], None)) == 0
+    polled = await _poll_task(app, out.task_id)
+    assert not [c for c in app.sent_checks.get(eid, []) if c.tid == "cmd-1"], app.sent_checks
+    assert warmth._unresolved_count(app, eid, ([], None)) == 0
+    assert not server._stop_would_refuse(app)
+    control, _r, out2 = await _command_out(monkeypatch, lost=True)
+    alone = await _poll_task(control, out2.task_id)
+    assert (polled.phase, polled.exit_code, polled.stderr_snippet) == (alone.phase, alone.exit_code,
+                                                                        alone.stderr_snippet), (polled, alone)
+    assert polled.phase == "failed" and "Dispatch error: RuntimeError" in (polled.notice or ""), polled
+
+
+# ---- the lost-command follow-up (written failing first on 0c56d27) ---------------------------------------------------
+
+async def test_on_an_offline_endpoint_a_stop_never_waits_out_a_lost_commands_ceiling(monkeypatch):
+    # A stop refused on a command whose result the client lost while the service said it ran — on an endpoint whose
+    # manager is offline too, where nothing can be cancelled through it and "call stop_endpoint again" looped until the
+    # command's ceiling (up to the block's walltime). There the stop answers the orphaned way, as it does with nothing
+    # of ours left — but it names the command, and never says spend stopped: the command may still run on a block
+    # already submitted. Where the endpoint may still be up (its status cannot be read), it still refuses.
+    from tests.test_server import _scripted_login
+
+    app, _runner, _out = await _command_out(monkeypatch, lost=True)
+    eid = app.state.endpoint_id
+
+    async def unreadable(_eid):
+        raise RuntimeError("the web service could not be reached")
+
+    async def offline(_eid):
+        return False
+
+    monkeypatch.setattr(app.facility, "manager_online", unreadable)
+    log = _scripted_login(monkeypatch, releases=[None] * 3)            # (nothing goes through an offline endpoint)
+    st = await server._stop_endpoint(app)
+    assert st.status == "up" and "can't stop yet" in (st.notice or "") and not log, st   # may be up: it refuses
+    monkeypatch.setattr(app.facility, "manager_online", offline)
+    st = await server._stop_endpoint(app)
+    notice = st.notice or ""
+    assert st.status == "down" and "ORPHANED" in notice and st.spend_stopped is False, st
+    assert "(task cmd-1) may still be running on a block already submitted" in notice, notice
+    assert "nothing is spending" not in notice, notice
+    assert "compute" not in app.shapes                                # the shape is let go of, its clock banked
+    assert [c.tid for c in warmth._lost_commands_on(app, eid)] == ["cmd-1"]   # kept for a later stop to look up
+
+
+async def test_a_lost_command_with_no_task_id_yet_is_named_by_when_it_was_sent(monkeypatch):
+    # A command whose handle a poll dropped (ORPHANED) before the SDK had its task id was named "(task unknown id)" by
+    # the stop's refusal, and not at all by its `draining`. It is named from what is known: when it was sent to the
+    # compute block, and that its task id is not known yet — never an id it does not have.
+    from hpc_bridge.notices.phrases import _wall_clock
+    from tests.test_server import _scripted_login
+
+    app, _runner, out = await _command_out(monkeypatch, task_id=None)
+    (c,) = app.commands_sent[app.state.endpoint_id]
+    sent = f"(sent at {_wall_clock(c.sent_at)}, its task id not known yet)"
+    app.facility.manager_up = False
+    assert "ORPHANED" in ((await _poll_task(app, out.task_id)).notice or "")
+    app.facility.manager_up = True
+    st = await server._stop_endpoint(app)
+    assert st.status == "up" and "unknown id" not in (st.notice or ""), st
+    assert f"can't stop yet: hpc-bridge's command whose result the client lost {sent} may still be running" in (
+        st.notice or ""), st.notice
+    _past_their_ceilings(app)                                         # the stop releases; the command is still out
+    _scripted_login(monkeypatch, releases=["released 112\n"])
+    st = await server._stop_endpoint(app)
+    assert st.status == "draining" and f"whose result the client lost {sent}" in (st.notice or ""), st

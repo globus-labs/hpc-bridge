@@ -692,10 +692,11 @@ def _last_activity(app: AppCtx, shape: str, rt: ShapeRuntime) -> float | None:
     billing bound — the bound used to read the confirmation alone, and billed a block short after a long task; and a
     voided confirmation used to stop the idle presumption for good. A check that answered after its caller stopped
     waiting is proof too (`_late_answer`; review round 6, N2: a block it showed up during a stop was banked from the
-    old last activity, short by up to the idle window)."""
+    old last activity, short by up to the idle window). So is the ceiling of a command whose result this process cannot
+    fetch (`_lost_ceilings`: past it, the last that command may have run — review round 7, F1)."""
     ends = [h.done_at for h in app.tasks.values() if h.shape == shape]
     late = _late_answer(rt)
-    stamps = [t for t in (rt.block.warm_confirmed_at, rt.block.last_proof_at, *ends,
+    stamps = [t for t in (rt.block.warm_confirmed_at, rt.block.last_proof_at, *ends, *_lost_ceilings(app, shape),
                           late.answered_at if late is not None else None) if t is not None]
     return max(stamps) if stamps else None
 
@@ -708,10 +709,11 @@ def _late_answer(rt: ShapeRuntime) -> CanaryResult | None:
 def _no_idle_block(app: AppCtx, shape: str, rt: ShapeRuntime) -> bool:
     """No confirmed block to presume about, or work may be on it: a task still running (or its end not yet stamped),
     a synchronous dispatch in flight, a batch row — ours, or one of a batch another server took over (`_let_go_out`:
-    review round 3, N7)."""
+    review round 3, N7) — or a command whose result this process cannot fetch, inside its ceiling (`_lost_work`:
+    review round 7, F1)."""
     return (rt.block.since is None or bool(rt.inflight) or bool(rt.batch_inflight)
             or any(h.done_at is None for h in app.tasks.values() if h.shape == shape)
-            or (shape == DEFAULT_SHAPE and bool(_let_go_out(app))))
+            or (shape == DEFAULT_SHAPE and bool(_let_go_out(app))) or _lost_work(app, shape))
 
 def _presumed_idle_released(app: AppCtx, shape: str, rt: ShapeRuntime) -> tuple[str, float] | None:
     """(why, billed_until) when the block has had no task for its idle window plus _IDLE_GRACE_S. Until the latest it
@@ -1697,8 +1699,9 @@ def _trim_resolved(app: AppCtx) -> None:
 
 def _forget_checks(app: AppCtx, eid: str) -> None:
     """The endpoint is gone (a teardown): nothing of it can start a block any more — its record goes too (written off
-    the loop, like every write). Callers hold app.lock."""
+    the loop, like every write), the commands sent there with it. Callers hold app.lock."""
     app.sent_checks.pop(eid, None)
+    app.commands_sent.pop(eid, None)
     app.persisted_checks.pop(eid, None)
     app.checks_pending[eid] = _RecordJob(None, frozenset(), SentCheckStore().root)
     _schedule_flush(app, eid)
@@ -1748,13 +1751,59 @@ def _note_command_sent(app: AppCtx, shape: str, rt: ShapeRuntime, fut: Any, clie
     _persist_checks(app, eid)
     _watch_ids(app, eid)
 
-def _lost_unpolled(app: AppCtx, eid: str | None) -> list[SentCheck]:
-    """The commands of ours on endpoint `eid` whose result the client lost and that no poll has taken in yet
-    (`_keep_lost_command` does, at the poll): still on the record of commands sent (`AppCtx.commands_sent`), their
-    handle untouched, so a poll answers as it would. Evidence like a polled one — the task may run on, and the endpoint
-    start a block for it — for the stop, its note and a bind elsewhere (`_our_checks`, server._stop_would_refuse,
-    `_unresolved_count`)."""
-    return [c for c in app.commands_sent.get(eid or "", []) if c.future is not None and _lives_on(c.future)]
+def _unheld_commands(app: AppCtx, eid: str | None) -> list[SentCheck]:
+    """The commands of ours on endpoint `eid` still on the record of commands sent (`AppCtx.commands_sent`) that no
+    live poll handle holds (matched by future: a handle whose future is still pending is the busy refusal's,
+    server._block_work) and that are not known resolved (`_locally_resolved`, `AppCtx.resolved_checks`). One whose
+    result the client lost and that no poll has taken in yet (`_lives_on`; a poll keeps it in `AppCtx.sent_checks`,
+    `_keep_lost_command`), its handle untouched so the poll answers as it would; one whose handle a poll dropped as
+    orphaned while the task stayed queued at the service, the manager back since; one whose handle a re-bind dropped
+    while it ran (`_drop_all_shapes`). Review round 7, F2: those last two were in no list, and a stop said `down`.
+    Evidence like a kept one — the task may run on, and the endpoint start a block for it — for the stop, its note, a
+    bind elsewhere and the block's clock (`_our_checks`, `_commands_out`, `_unresolved_count`)."""
+    held = {id(h.future) for h in app.tasks.values() if not h.future.done()}
+    return [c for c in app.commands_sent.get(eid or "", [])
+            if c.future is not None and id(c.future) not in held and not _locally_resolved(c)
+            and _check_key(c) not in app.resolved_checks]
+
+def _commands_out(app: AppCtx, eid: str | None) -> list[SentCheck]:
+    """THE commands of ours on endpoint `eid` that may still run though this process cannot fetch their result: kept
+    (`AppCtx.sent_checks`: a lost one a poll took in, or a row read back from disk) or on the record of commands sent
+    with no live handle (`_unheld_commands`), not known resolved. One list for the stop (its lookup:
+    server._lost_command_refusal), its note (server._stop_would_refuse) and the block's clock (`_lost_work`,
+    `_lost_ceilings`), so none of them can disagree with another (review round 7, F1 and F2)."""
+    return [c for c in [*app.sent_checks.get(eid or "", []), *_unheld_commands(app, eid)]
+            if c.what == "command" and _check_key(c) not in app.resolved_checks]
+
+def _lost_commands(app: AppCtx, checks: list[SentCheck]) -> list[SentCheck]:
+    """The commands among `checks` that still hold a stop (server._lost_command_refusal, which looks each up and
+    refuses while the service says one runs): inside their ceiling (`SentCheck.ceiling_at`), not known resolved. Past
+    its ceiling one no longer holds anything — something must let a stop release in the end — but a `down` still waits
+    for it to resolve."""
+    now = time.time()
+    return [c for c in checks if c.what == "command" and (c.ceiling_at is None or now < c.ceiling_at)
+            and _check_key(c) not in app.resolved_checks]
+
+def _lost_commands_on(app: AppCtx, eid: str | None) -> list[SentCheck]:
+    """`_commands_out` inside their ceiling (`_lost_commands`): what makes the stop look up, its note say it may refuse,
+    and the block's clock count work on the block."""
+    return _lost_commands(app, _commands_out(app, eid))
+
+def _lost_work(app: AppCtx, shape: str) -> bool:
+    """A command of ours on the bound endpoint may still run though no handle waits on it (`_lost_commands_on`): work on
+    its compute block, as a running task is (review round 7, F1: its handle carried the failure's stamp, `done_at`, so
+    the block read idle from the failure on). Counted per endpoint, not per block: after a partition switch, a command
+    sent on the block before it counts as work on the block after it too, which errs high — never low."""
+    return shape == DEFAULT_SHAPE and bool(_lost_commands_on(app, app.state.endpoint_id))
+
+def _lost_ceilings(app: AppCtx, shape: str) -> list[float]:
+    """The ceilings (monotonic) of `_commands_out` on the bound endpoint, inside them or past: the latest each command
+    may have run on its block. Past its ceiling one is no longer work there (`_lost_work`), but its ceiling is its last
+    activity, so the idle bound counts from it — never from the failure before it."""
+    if shape != DEFAULT_SHAPE:
+        return []
+    shift = time.monotonic() - time.time()
+    return [c.ceiling_at + shift for c in _commands_out(app, app.state.endpoint_id) if c.ceiling_at is not None]
 
 def _note_command_done(app: AppCtx, fut: Any) -> None:
     """A command's result arrived (or was given up): off the record."""
@@ -1790,12 +1839,12 @@ def _our_checks(app: AppCtx, eid: str, rt: ShapeRuntime | None,
                 disk: tuple[list[dict], str | None]) -> tuple[list[SentCheck], str | None]:
     """Every task of ours a stop must see resolve before `down`: the ones the endpoint kept (from retired runners, lost
     commands, and — after a restart or from another process — read back from disk by task id), the ones the current
-    compute runner sent, and the lost commands no poll has taken in yet (`_lost_unpolled`: a row this process wrote is
-    skipped below, so it was in none of them); and why the record on disk cannot be trusted to list them all, if it
-    cannot (it could not be read: fail closed). `disk`: the record as `_read_checks` read it (off the loop). Callers
-    hold app.lock."""
+    compute runner sent, and the commands on the record that no live handle holds (`_unheld_commands`: a row this
+    process wrote is skipped below, so they were in none of them); and why the record on disk cannot be trusted to list
+    them all, if it cannot (it could not be read: fail closed). `disk`: the record as `_read_checks` read it (off the
+    loop). Callers hold app.lock."""
     kept = app.sent_checks.setdefault(eid, [])
-    current = [*_current_checks(app, rt), *_lost_unpolled(app, eid)]
+    current = [*_current_checks(app, rt), *_unheld_commands(app, eid)]
     known = {_check_key(c) for c in [*kept, *current]}
     rows, problem = disk
     wrote = app.persisted_checks.get(eid, (frozenset(), frozenset()))[0]
@@ -1823,13 +1872,15 @@ def _our_checks(app: AppCtx, eid: str, rt: ShapeRuntime | None,
 def _unresolved_count(app: AppCtx, eid: str | None, disk: tuple[list[dict], str | None]) -> int:
     """How many tasks of ours an endpoint may still hold, without asking the service: the ones kept in memory not known
     resolved, plus those on disk (`disk`, as `_read_checks` read it) not among them — and one more when the record
-    cannot be trusted. Callers hold app.lock."""
+    cannot be trusted. Known resolved: by its own future, or by a lookup of this session (`AppCtx.resolved_checks`:
+    review round 7, N1 — a stop's lookup found one ended, and it was still counted). Callers hold app.lock."""
     if eid is None:
         return 0
-    kept = [*app.sent_checks.get(eid, []), *_lost_unpolled(app, eid)]   # (a lost command no poll took in, too)
+    kept = [*app.sent_checks.get(eid, []), *_unheld_commands(app, eid)]   # (a command no handle holds, too)
     known = {_check_key(c) for c in kept}
     rows, problem = disk
-    return (sum(1 for c in kept if not _locally_resolved(c)) + (1 if problem else 0)
+    return (sum(1 for c in kept if not _locally_resolved(c) and _check_key(c) not in app.resolved_checks)
+            + (1 if problem else 0)
             + sum(1 for row in rows if row["task_id"] not in known and row["task_id"] not in app.resolved_checks))
 
 def _keep_lost_command(app: AppCtx, shape: str, rt: ShapeRuntime | None, fut: Any, client: Any, *,
@@ -1837,11 +1888,13 @@ def _keep_lost_command(app: AppCtx, shape: str, rt: ShapeRuntime | None, fut: An
     """A command whose future FAILED on the client's side alone — not the service's verdict (TaskExecutionFailed), on
     a task the web service registered (a task id): e.g. "SDK thread quit unexpectedly.", which fails every open future
     while the tasks live on. Its handle is gone, but the endpoint may still run it — or start a block for it after a
-    stop — so it is kept as evidence like a check. Only for a billed shape on an SSH endpoint. Callers hold app.lock."""
+    stop — so it is kept as evidence like a check. Not once a lookup of this session found it ended
+    (`AppCtx.resolved_checks`: review round 7, N1 — a poll after the stop that found it kept it again). Only for a
+    billed shape on an SSH endpoint. Callers hold app.lock."""
     eid = app.state.endpoint_id
     if eid is None or rt is None or not _billable(rt) or not _has_login_shape(app) or shape != DEFAULT_SHAPE:
         return
-    if not _lives_on(fut):
+    if not _lives_on(fut) or str(fut.task_id) in app.resolved_checks:
         return
     at = sent_at if sent_at is not None else time.time()
     # past its ceiling (it is killed at its walltime once running) plus the grace a queued one gets, it can no longer
@@ -2251,9 +2304,12 @@ def _check_queued(rt: ShapeRuntime) -> bool:
 
 def _work_on_block(app: AppCtx, shape: str, rt: ShapeRuntime) -> bool:
     """Work of ours may still be on the block: a task whose end is not stamped yet (running, or presumed lost but never
-    resolved), or a call still inside its sync-wait. Its idle window cannot have started, so the idle bound says
-    nothing about when it ends."""
-    return bool(rt.inflight) or any(h.done_at is None for h in app.tasks.values() if h.shape == shape)
+    resolved), a call still inside its sync-wait, or a command whose result this process cannot fetch, inside its
+    ceiling (`_lost_work`: review round 7, F1). Its idle window cannot have started, so the idle bound says nothing
+    about when it ends: the block is banked to its walltime's end ("busy"), as with a running task — a lost command
+    may still be queued behind other work there, so its ceiling is no bound while it lasts."""
+    return (bool(rt.inflight) or any(h.done_at is None for h in app.tasks.values() if h.shape == shape)
+            or _lost_work(app, shape))
 
 def _resolve_left(app: AppCtx, shape: str, rt: ShapeRuntime, now: float,
                   how: str) -> tuple[LeftBlock, float | None] | None:
