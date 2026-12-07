@@ -43,7 +43,7 @@ from . import dispatch, row_engine, session_shell, warmth
 from . import envs as env_mod  # block environments (`envs` is a local name below: the ledger's envelopes)
 from . import sizing as sz
 from .config import _parse_hhmmss, _task_ceiling_s
-from .context import AppCtx, Block, LetGoRow, ShapeRuntime, _has_login_shape
+from .context import AppCtx, Block, LetGoRow, ShapeRuntime, _has_login_shape, facility_key
 from .ledger import (
     HOLDING,
     JOB_LIVE,
@@ -912,7 +912,7 @@ async def run_batch(app: AppCtx, *, ensure_up: EnsureUp, command: str | None = N
     cap = capacity_for(run.workers_seen or workers_of(rt))
     led.add_batch(bid, command=command, rows=rows, task_walltime_s=wall, capacity=cap, results_dir=rd,
                   idempotent=idempotent, endpoint_id=app.state.endpoint_id, uec_hash=uec_hash(rt),
-                  session_id=session_id, owner=owner, facility=app.machine,
+                  session_id=session_id, owner=owner, facility=facility_key(app),   # (the envelopes' key)
                   script_hash=hashlib.sha256(command.encode()).hexdigest()[:16], now=_now(),
                   cores=sized.cores, memory_mb=memory_mb, gpus=sized.gpus, concurrency=sized.concurrency,
                   pin=sized.pin, pilot=pilot, sized=asked is not None or bool(pilot), sizing_defaulted=defaulted,

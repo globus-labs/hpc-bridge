@@ -446,10 +446,14 @@ def _fills_spend(tool: Callable[_P, Awaitable[_R]]) -> Callable[_P, Awaitable[_R
 
 
 def _stop_would_refuse(app: AppCtx) -> bool:
-    """Would stop_endpoint refuse now, for work of ours on the compute block (`_busy_block_refusal`)? A ledger that
-    cannot be read here says it may: the note then names no stop it cannot promise."""
+    """Could stop_endpoint refuse now: for work of ours on the compute block (`_busy_block_refusal`), or for a command
+    of ours whose result the client lost (`_lost_commands`, the stop's own list: it refuses while the service says one
+    still runs, which only the stop asks — review round 6, N1)? Read from what this process holds. A ledger that cannot
+    be read here says it may: the note then names no stop it cannot promise."""
+    eid = app.state.endpoint_id or ""
     try:
-        return _busy_block_refusal(app, app.state.endpoint_id or "", op="stop") is not None
+        return (_busy_block_refusal(app, eid, op="stop") is not None
+                or bool(_lost_commands(app, app.sent_checks.get(eid, []))))
     except Exception:  # noqa: BLE001 - only the wording of a note rides on it
         return True
 
@@ -2225,6 +2229,15 @@ async def _gone_within(app: AppCtx, deadline: float) -> bool:
         return False
 
 
+def _lost_commands(app: AppCtx, checks: list[SentCheck]) -> list[SentCheck]:
+    """The commands of ours whose result the client lost that a stop looks up before it releases
+    (`_lost_command_refusal`): inside their ceiling, and not known resolved. The D9 note reads the same list
+    (`_stop_would_refuse`), so the two never disagree on whether a stop may refuse."""
+    now = time.time()
+    return [c for c in checks if c.what == "command" and (c.ceiling_at is None or now < c.ceiling_at)
+            and (c.tid is None or c.tid not in app.resolved_checks)]
+
+
 async def _lost_command_refusal(app: AppCtx, eid: str, checks: list[SentCheck], fresh: bool,
                                 deadline: float) -> EndpointStatus | None:
     """A command of ours whose result the client lost (its future failed on the client's side alone) that the SERVICE
@@ -2234,8 +2247,7 @@ async def _lost_command_refusal(app: AppCtx, eid: str, checks: list[SentCheck], 
     looks it up —, or a record the service no longer returns) never blocks a stop: the stop releases, and names it in
     its `draining` while it cannot be read. Nor does one past its ceiling (`SentCheck.ceiling_at`: killed at its
     walltime once running, plus the grace a queued one gets). None: nothing holds the stop."""
-    now = time.time()
-    cmds = [c for c in checks if c.what == "command" and (c.ceiling_at is None or now < c.ceiling_at)]
+    cmds = _lost_commands(app, checks)
     if not cmds:
         return None
     states = await warmth._check_states(cmds, _lookup_client(app),
@@ -2663,8 +2675,9 @@ async def _run_teardown(app: AppCtx, fac, machine: str | None, eid: str) -> Endp
         app.teardown_release = bool(confirmed)
         # The block is being released: stop its spend clock NOW, as stop_endpoint does — not after the login-node
         # ops (minutes on Expanse), and not never on the one-time-code path (review 2026-09-05 #6c). The spend
-        # stays in the session total (app.released_spend).
-        await warmth._drop_compute_shape(app)
+        # stays in the session total (app.released_spend) — to the block's latest end when the release is not
+        # confirmed: it may run on to its idle-release or its walltime (review round 6)
+        await warmth._drop_compute_shape(app, released=bool(confirmed))
         gate = await _teardown_preauth_gate(app, eid, fac=fac, machine=machine)
         if gate is not None:
             return gate
@@ -2767,6 +2780,10 @@ async def _finish_teardown(app: AppCtx, eid: str, *, fac=None) -> EndpointStatus
         app.ssh_left.pop(eid, None)
         if app.teardown_release is not False:   # its blocks were released with it: a block left behind earlier work too
             warmth._end_left_behind(app, eid)
+        else:   # a block left there behind earlier work runs on, and no stop of ours reaches it now: the user's cancel
+            for b in app.left_behind:
+                if b.endpoint_id == eid:
+                    b.no_stop = True
         earlier.end_endpoint(app, eid, "teardown")   # its blocks were released with it: their records close
     await warmth._flush_all(app, timeout=5.0)  # its record goes before the answer says it is gone
     return EndpointStatus(

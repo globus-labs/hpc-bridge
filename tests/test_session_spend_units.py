@@ -13,6 +13,7 @@
 """
 from __future__ import annotations
 
+import asyncio
 import importlib
 import json
 import pathlib
@@ -468,6 +469,142 @@ async def test_an_ssh_stop_whose_release_is_not_confirmed_banks_the_block_to_its
     else:
         assert banked >= bound - started - 1, banked             # it said ≈ 300 s
     assert (await server._status(app)).session_spend == pytest.approx(cost._total_session_spend(app), abs=1e-6)
+
+
+# ---- review round 6 (written failing first on 4666bee) ---------------------------------------------------------------
+
+@pytest.mark.parametrize("walltime", [None, "00:10:00"], ids=["idle_bound", "walltime_cap"])
+async def test_a_block_a_late_check_answer_shows_up_during_a_stop_is_banked_from_that_answer(monkeypatch, walltime):
+    """N2 (R6D): a check that answered after its caller stopped waiting (`canary_answer`) during a stop's release shows a
+    block up then (`came_up`). It was banked from the old block's last activity, and capped at the old block's
+    walltime: counted short by up to the gap to that answer. Its answer is proof of life: the bound runs from it, and
+    another job's walltime from it too."""
+    from hpc_bridge.runner import CanaryResult
+    from tests.test_spend_gate_holes import _warm as _ssh_warm
+
+    app = await _ssh_warm()
+    rt = app.shapes["compute"]
+    if walltime is not None:
+        rt.user_endpoint_config["walltime"] = walltime
+    _age(rt, 300)                                                # 300 s billed, 300 s of a 600 s walltime left
+    started, idle = rt.warm_since, warmth._idle_window(app)
+    seen = {}
+
+    async def release(_app, _eid, *_rest, **_kw):
+        seen["at"] = at = time.monotonic() + 0.05
+        rt.runner.canary_answer = lambda: CanaryResult(ok=True, worker_job="113", worker_host="b9", answered_at=at)
+        await asyncio.sleep(0.1)
+        return True, "released 1 block"
+
+    monkeypatch.setattr(scheduler_ops, "_release_blocks_over_login", release)
+    st = await server._stop_endpoint(app)
+    assert st.status == "draining" and "came up" in (st.notice or ""), st.notice
+    wall = warmth._parse_hhmmss(rt.user_endpoint_config.get("walltime"))
+    assert idle and started is not None
+    bound = seen["at"] + idle + warmth._RELEASE_BOUND_S
+    need = (min(bound, seen["at"] + wall) if wall else bound) - started
+    banked = cost._total_session_spend(app) * 3600 / warmth._block_nodes(rt, app)
+    assert banked >= need - 1, (banked, need)
+
+
+@pytest.mark.parametrize("confirmed", [False, True], ids=["unconfirmed", "confirmed"])
+async def test_a_teardown_whose_release_is_not_confirmed_banks_the_block_to_its_release_bound(monkeypatch, confirmed):
+    """Round 6: a teardown's release that is not confirmed may leave the block to its idle-release or its walltime (its
+    own words say so), and it was banked to the teardown's instant. Banked to its latest end, as the stop's is; a
+    confirmed release still banks to the teardown."""
+    from tests.test_spend_gate_holes import _warm as _ssh_warm
+
+    async def release(_app, _eid, *_rest, **_kw):
+        return (True, "released 1 block") if confirmed else (False, "login channel cold")
+
+    monkeypatch.setattr(scheduler_ops, "_release_blocks_over_login", release)
+    app = await _ssh_warm()
+    rt = app.shapes["compute"]
+    _age(rt, 300)
+    started, bound = rt.warm_since, warmth._release_bound(app, "compute", rt)
+    assert started is not None and bound is not None and bound > time.monotonic()
+    st = await server._teardown_endpoint(app)
+    assert st.status == "down", st.notice
+    banked = cost._total_session_spend(app) * 3600 / warmth._block_nodes(rt, app)
+    if confirmed:
+        assert banked == pytest.approx(time.monotonic() - started, abs=2), banked
+    else:
+        assert banked >= bound - started - 1, banked             # it said ≈ 300 s
+
+
+@pytest.mark.parametrize("spelling", ["access:anvil"])
+async def test_a_cold_stop_reaches_this_versions_records_by_the_catalog_id(monkeypatch, spelling):
+    """N3 (R6F, R6F2): the block record named the pin's spelling (`app.machine or pin`) and the cold stop's context was
+    keyed by it, while envelopes, hand submits and jobs are keyed by the catalog id: that stop missed the session's
+    open hand submits, told the agent to connect to the facility it was reaching, and jobs="cancel" cancelled none."""
+    from hpc_bridge import binding, context, earlier, jobs
+    from hpc_bridge.ledger import Owner
+    from tests.fakes import fake_entry
+
+    monkeypatch.setitem(binding._PINNED_ENTRY, spelling, fake_entry(id="anvil", facility_key="access"))
+    app = await _pinned_warm(monkeypatch, spelling)
+    eid = app.state.endpoint_id
+    assert eid is not None
+    led = earlier._ledger(app)
+    recs = led.open_blocks(eid)
+    assert recs and {r.get("facility") for r in recs} == {"anvil"}, [r.get("facility") for r in recs]
+    monkeypatch.setattr(binding, "_facility_from_entry", lambda entry, *, account: app.facility)
+    t = await earlier._target(app, eid, recs, {(eid, r["request"]): "earlier" for r in recs}, None)
+    try:
+        assert t.scratch is not None and context.facility_key(t.scratch) == context.facility_key(app) == "anvil"
+        env = led.add_envelope("env-n3", facility=context.facility_key(app), account="hpcb", unit="node-hours",
+                               cap=10.0, deadline=time.time() + 3600, approved_by="user", owner=Owner.here())
+        led.reserve_job(env, "job-n3", session=app.session_token, worst_case=1.0, native_id="777", state="running",
+                        ignore_owner=True)
+        words = jobs._jobs_words(t.scratch, [led.job("job-n3")])
+        assert "777" in words and "connect_facility to it" not in words, words
+    finally:
+        if t.scratch is not None:
+            await earlier._close(t.scratch)
+
+
+@pytest.mark.parametrize("how", ["pin", "connect"])
+async def test_a_batch_is_recorded_under_the_facilitys_catalog_id(monkeypatch, how):
+    """N3's sibling writers: a batch row recorded `app.machine` — None under a pin, the typed spelling under a connect —
+    so `status(facility=…)`, which lists envelopes by the catalog id, split one facility's records."""
+    from hpc_bridge import batch
+    from tests.fakes import fake_entry
+    from tests.test_batch_phase1 import _batch_app, _start
+
+    app, _rt, _runner = await _batch_app()
+    if how == "pin":
+        monkeypatch.setenv("HPC_BRIDGE_MACHINE", "access:anvil")
+        app.pinned_machine = "anvil"
+    else:
+        app.machine, app.bound_entry = "access:anvil", fake_entry(id="anvil", facility_key="access")
+    out = await _start(app)
+    assert batch.ledger_of(app).batch(out.batch_id)["facility"] == "anvil"
+
+
+async def test_a_campaigns_batch_is_recorded_under_the_facilitys_catalog_id(tmp_path):
+    from hpc_bridge import batch
+    from tests.fakes import fake_entry
+    from tests.test_campaign_phase3a import _opened, _rows, _world
+
+    w = _world(tmp_path)
+    w.app.machine, w.app.bound_entry = "access:anvil", fake_entry(id="anvil", facility_key="access")
+    c = (await _opened(w.app)).campaign
+    assert c is not None
+    b = await _rows(w.app, c.campaign_id, 4)
+    assert b.batch_id and batch.ledger_of(w.app).batch(b.batch_id)["facility"] == "anvil"
+
+
+def test_a_handoffs_key_is_one_under_any_spelling_of_one_facility():
+    """N3's sibling: a handoff is collected by its key (on disk too, by another life of the server), which hashed the
+    facility as typed: a server pinned by its subject never collected one a connect by its id sent."""
+    from hpc_bridge import handoff
+    from tests.fakes import fake_entry
+
+    pinned = AppCtx(facility=FakeFacility(), profile=Profile(), pinned_machine="anvil")
+    connected = AppCtx(facility=FakeFacility(), profile=Profile(), machine="access:anvil",
+                       bound_entry=fake_entry(id="anvil", facility_key="access"))
+    caller = {"partition": "debug", "account": "hpcb"}
+    assert handoff._key(pinned, "eid-1", caller) == handoff._key(connected, "eid-1", caller)
 
 
 @_FACTORS

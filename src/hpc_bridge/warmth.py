@@ -320,7 +320,7 @@ def _carry_behind(app: AppCtx, shape: str, rt: ShapeRuntime) -> None:
         app.left_behind.append(LeftBehind(since=rt.warm_since, nodes=_block_nodes(rt, app),
                                           work=list(blk.behind_held), idle=_idle_window(app),
                                           endpoint_id=app.state.endpoint_id, job=blk.job, scheduler=scheduler_of(app),
-                                          mep=not _has_login_shape(app)))
+                                          no_stop=not _has_login_shape(app)))
     rt.warm_since = None
 
 def _settle_left_behind(app: AppCtx) -> None:
@@ -388,9 +388,9 @@ def _behind_note(app: AppCtx, *, stop_refused: Callable[[], bool]) -> str | None
     boundary only): the block is counted from its confirmation though nothing has answered on it, because that work
     (named) is still out where its check went, and what ends it — a way that would (review round 4, N8: the figure
     grew on a block that read provisioning, and no answer said why; review round 5, F1). On an SSH endpoint a stop
-    releases the block, unless the stop would refuse (`stop_refused`: server._busy_block_refusal), when a teardown is
-    the way; on a facility endpoint nothing here can end it, and the user can, with the block's cancel. None
-    otherwise."""
+    releases the block, unless the stop could refuse (`stop_refused`: server._stop_would_refuse), when a teardown is
+    the way; on a facility endpoint, or one torn down since, nothing here can end it, and the user can, with the
+    block's cancel. None otherwise."""
     parts = []
     rt = app.shapes.get(DEFAULT_SHAPE)
     if (rt is not None and rt.warm_since is not None and rt.block.behind_from is not None and rt.block.since is None
@@ -414,7 +414,8 @@ def _behind_note(app: AppCtx, *, stop_refused: Callable[[], bool]) -> str | None
             continue
         what, ends = _work_words(app, out)
         until = f"until that work ends{f' ({ends})' if ends else ''}, then to its idle window after"
-        if b.mep:   # no stop of ours ends it there (no cancel channel), and the user's own cancel is not seen here
+        if b.no_stop:   # no stop of ours ends it (a facility endpoint, or one torn down since); the user's cancel
+            # is not seen here
             blind = "end that block from here" if ends else "end that block, nor see that work end, from here"
             way = (f"hpc-bridge cannot {blind}, so it is counted on {until} — an over-count once the block has gone: "
                    f"the user can end it with {_cancel_words(b.job, b.scheduler)}, which this figure does not see")
@@ -689,10 +690,20 @@ def _last_activity(app: AppCtx, shape: str, rt: ShapeRuntime) -> float | None:
     failed dispatch or check or a rebuild voided — a late poll of an older task can set an older confirmation after it)
     or the end of a task nobody has polled yet (`done_at`), whichever is latest. One source for the presumption and the
     billing bound — the bound used to read the confirmation alone, and billed a block short after a long task; and a
-    voided confirmation used to stop the idle presumption for good."""
+    voided confirmation used to stop the idle presumption for good. A check that answered after its caller stopped
+    waiting is proof too (`_late_answer`; review round 6, N2: a block it showed up during a stop was banked from the
+    old last activity, short by up to the idle window)."""
     ends = [h.done_at for h in app.tasks.values() if h.shape == shape]
-    stamps = [t for t in (rt.block.warm_confirmed_at, rt.block.last_proof_at, *ends) if t is not None]
+    late = _late_answer(rt)
+    stamps = [t for t in (rt.block.warm_confirmed_at, rt.block.last_proof_at, *ends,
+                          late.answered_at if late is not None else None) if t is not None]
     return max(stamps) if stamps else None
+
+def _late_answer(rt: ShapeRuntime) -> CanaryResult | None:
+    """An ok answer, dated, of a check that answered after its caller stopped waiting (the runner's `canary_answer`:
+    read, never waited on): the block it ran on was up then. None when there is none."""
+    late = getattr(rt.runner, "canary_answer", lambda: None)() if rt.runner is not None else None
+    return late if isinstance(late, CanaryResult) and late.ok and late.answered_at is not None else None
 
 def _no_idle_block(app: AppCtx, shape: str, rt: ShapeRuntime) -> bool:
     """No confirmed block to presume about, or work may be on it: a task still running (or its end not yet stamped),
@@ -735,13 +746,19 @@ def _presumed_reaped(app: AppCtx, shape: str, rt: ShapeRuntime) -> tuple[str, fl
 def _release_bound(app: AppCtx, shape: str, rt: ShapeRuntime) -> float | None:
     """The latest a block with no task of ours could have lived: its last activity, plus its idle window, plus
     _RELEASE_BOUND_S — and never past its walltime's end. An upper bound, the honest side of a spend estimate. None
-    when either is unknown (bill to now)."""
+    when either is unknown (bill to now). A late answer from another job than the block's (`_late_answer`) is another
+    block, which started before it answered: its walltime ends no later than that answer plus the walltime."""
     idle, last = _idle_window(app), _last_activity(app, shape, rt)
     if not idle or last is None:
         return None
     bound = last + idle + _RELEASE_BOUND_S
     wall = _parse_hhmmss(rt.user_endpoint_config.get("walltime"))
-    return min(bound, rt.block.since + wall) if wall and rt.block.since is not None else bound
+    if not wall or rt.block.since is None:
+        return bound
+    start = rt.block.since
+    if (late := _late_answer(rt)) is not None and late.answered_at is not None and late.worker_job != rt.block.job:
+        start = max(start, late.answered_at)
+    return min(bound, start + wall)
 
 def _presumed_release_at(app: AppCtx, shape: str, rt: ShapeRuntime) -> float | None:
     """The latest the clock says the shape's block lived (the bill's end), for banking on a stop/teardown that never
@@ -2412,22 +2429,23 @@ def _known_block_job(app: AppCtx, rt: ShapeRuntime | None) -> tuple[str | None, 
             return b.job, False
     return None, False
 
-async def _drop_compute_shape(app: AppCtx) -> float:
+async def _drop_compute_shape(app: AppCtx, *, released: bool = True) -> float:
     """Drop the billed (compute) shape so a later run re-provisions a FRESH block (its runner now
     points at the released block) and stop its spend clock. Keep the login shape (if any), the
     manager, the endpoint_id, and the login-node pin — the endpoint stays online and reusable. Done
-    regardless of cancel confirmation: the runner is dead either way, and banking must stop now.
+    regardless of cancel confirmation: the runner is dead either way — with the release not confirmed
+    (`released` False: a teardown's), banked to the block's latest end, not to now.
     Returns the spend the dropped shape had accrued; it is ALSO folded into `app.released_spend`, which
     _total_session_spend() counts — so callers must not add the return value again (0.1.18)."""
     async with app.lock:
-        return _drop_compute_shape_locked(app)
+        return _drop_compute_shape_locked(app, released=released)
 
 def _drop_compute_shape_locked(app: AppCtx, *, released: bool = True) -> float:
     """_drop_compute_shape for a caller that already holds app.lock — a stop that must check what holds the block and
-    drop it in ONE locked step, so no dispatch can be counted in between. `released` False: an SSH stop that could
-    not confirm the block gone (a cold channel, a refused cancel, out of time, or a block that came up after its last
-    cancel), so the block may idle on — banked to its latest end, beyond now when that is still ahead, as a re-bind
-    banks the block it leaves (`_leave_block`; review round 6: it was banked to the stop's instant)."""
+    drop it in ONE locked step, so no dispatch can be counted in between. `released` False: an SSH stop or teardown
+    that could not confirm the block gone (a cold channel, a refused cancel, out of time, or a block that came up
+    after the stop's last cancel), so the block may idle on — banked to its latest end, beyond now when that is still
+    ahead, as a re-bind banks the block it leaves (`_leave_block`; review round 6: it was banked to that instant)."""
     compute = app.shapes.get(DEFAULT_SHAPE)
     if compute is not None and not released:
         _leave_block(app, DEFAULT_SHAPE, compute, how="stop", remember=False)

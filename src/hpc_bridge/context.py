@@ -108,7 +108,7 @@ class LeftBehind:
     that work has ended (`work`: what `Block.behind_held` held, each read by its own evidence), when it is banked into
     the session's spend to `idle` and the release margin after that end, as a block left is banked to its latest end
     (warmth._settle_left_behind; review round 4 of the spend clock, N9: it was banked at the leave). `job`, `scheduler`
-    and `mep` say how the user can end it themselves where nothing here can (a facility endpoint: no cancel channel)."""
+    and `no_stop` say how the user can end it themselves where nothing here can."""
 
     since: float
     nodes: int
@@ -117,7 +117,9 @@ class LeftBehind:
     endpoint_id: str | None = None
     job: str | None = None       # the block's scheduler job, when known
     scheduler: str = "slurm"
-    mep: bool = False            # let go of on a facility endpoint: no stop of ours ends it
+    # no stop of ours ends it: let go of on a facility endpoint (no cancel channel), or its endpoint torn down since
+    # with the release not confirmed (server._finish_teardown; review round 6)
+    no_stop: bool = False
 
 
 @dataclass

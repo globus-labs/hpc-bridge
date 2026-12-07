@@ -214,6 +214,7 @@ async def test_2_a_pinned_sessions_record_carries_its_entry_so_a_later_cold_stop
     monkeypatch.setenv("HPC_BRIDGE_MACHINE", "pinned")
     monkeypatch.setitem(binding._PINNED_ENTRY, "pinned", entry)
     s1 = _server(monkeypatch, fac, earlier_dead=False)
+    s1.pinned_machine = binding.pinned_id()   # as lifespan records a pin: the record keys it by its catalog id
     s1.state.endpoint_id = EID
     assert (await _ensure_endpoint_up(s1, confirm_spend=True)).status == "up"
     (row,) = _open(EID)

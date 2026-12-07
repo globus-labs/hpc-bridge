@@ -36,9 +36,9 @@ each is reset in one line:
   future, its endpoint, and the ledger row it is (batch, index, attempt). It ends on evidence only (its future, or the
   ledger row moved on; review round 4 of the spend clock, N8). `LeftBehind` / `AppCtx.left_behind`: a block let go
   of while D9's clock ran on it with that work still out — from when, how many nodes, the work, the idle window, the
-  endpoint, and the block's job, scheduler and whether it was a facility endpoint's (`mep`: no stop of ours ends it
-  there, so the note names the user's own cancel) — counted to now by [[cost]] until the work ends ([[warmth]]
-  `_carry_behind`, `_settle_left_behind`).
+  endpoint, and the block's job, scheduler and whether a stop of ours can still end it (`no_stop`: a facility
+  endpoint's, or one whose endpoint a teardown deleted with its release not confirmed — the note then names the user's
+  own cancel) — counted to now by [[cost]] until the work ends ([[warmth]] `_carry_behind`, `_settle_left_behind`).
 - `reap` (`Reap`): why the block is presumed or known gone (`why`), whether the agent was `told`, and whether a check
   found it (`kicked`). `_mark_reaped` sets `Reap(why, kicked=…)`; a confirmation sets `Reap()`.
 - `switch` (`Switch`): what a switch since the last confirmation left (`terms`, `left`, `reap_terms`, `size_moved`,

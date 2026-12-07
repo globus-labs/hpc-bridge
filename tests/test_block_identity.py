@@ -966,7 +966,9 @@ async def test_where_a_stop_would_end_the_clock_the_note_names_the_stop():
 async def test_a_task_whose_result_the_client_lost_is_never_named_for_a_poll():
     # F1 (R5B): its future failed on the client's side alone (the SDK's result watcher quit), so the task runs on and
     # stays earlier work — and the note said poll_task says when it ends, while a poll answers `failed` at once. It is
-    # named for what it is, with a way that ends it: a stop (it holds none).
+    # named for what it is, with a way that ends it: a stop while it holds none; once a poll has kept it as a command
+    # whose result was lost, a stop asks the service first and refuses while it runs, so a teardown (review round 6,
+    # N1: the next test).
     app, _rt, runner, out = await _left_task_world("reap")
     ctx = _ToolCtx(app)
     try:
@@ -975,12 +977,69 @@ async def test_a_task_whose_result_the_client_lost_is_never_named_for_a_poll():
         h.future.set_exception(RuntimeError("SDK thread quit unexpectedly."))
         runner._canary = _TIMEOUT
         assert (await _ensure_endpoint_up(app, shape="compute", confirm_spend=True)).status == "provisioning"
-        for _ in range(2):                                            # before a poll, and after one
+        for way in ("stop_endpoint ends it", "stop_endpoint refuses"):   # before a poll, and after one
             said = (await server.ensure_endpoint_up(ctx, shape="compute")).notice or ""
-            assert "counted from its confirmation" in said and "stop_endpoint ends it" in said, said
+            assert "counted from its confirmation" in said and way in said, said
             assert "poll_task(" not in said, said
             await server.poll_task(out.task_id, ctx)
     finally:
+        runner.settle()
+
+
+# ---- review round 6 (written failing first on 4666bee) ---------------------------------------------------------------
+
+async def test_where_a_stop_refuses_on_a_lost_command_the_note_never_says_the_stop_ends_it(monkeypatch):
+    # N1 (R6G): the earlier task's future failed on the client's side alone, and a poll kept it as a command whose
+    # result was lost: a stop looks it up and refuses while the service says it still runs (`_lost_command_refusal`).
+    # The note read the busy refusal alone, and said a stop ends it. Both read one predicate now (`_lost_commands`).
+    from tests.test_server import _sdk_get_task
+
+    monkeypatch.setenv("HPC_BRIDGE_RELEASE_BACKOFF_S", "0")
+    app, _rt, runner, out = await _left_task_world("reap")
+    ctx = _ToolCtx(app)
+    try:
+        h = app.tasks[out.task_id]
+        h.future.task_id = "uuid-1"
+        h.future.set_exception(RuntimeError("SDK thread quit unexpectedly."))
+        runner._canary = _TIMEOUT
+        assert (await _ensure_endpoint_up(app, shape="compute", confirm_spend=True)).status == "provisioning"
+        await _poll_task(app, out.task_id)                            # kept: a command whose result was lost
+        runner.lookup = _sdk_get_task()                               # the service: it still runs
+        said = (await server.ensure_endpoint_up(ctx, shape="compute")).notice or ""
+        assert "counted from its confirmation" in said and "stop_endpoint refuses" in said, said
+        assert "stop_endpoint ends it" not in said, said
+        st = await server.stop_endpoint(ctx)
+        assert st.status == "up" and "can't stop yet" in (st.notice or "") and "uuid-1" in (st.notice or ""), st
+    finally:
+        runner.settle()
+
+
+async def test_a_block_left_on_an_endpoint_torn_down_since_names_the_users_cancel():
+    # Round 6's nit: after a teardown whose release was not confirmed, a block let go of there while D9's clock ran on
+    # it still read "until a stop_endpoint or teardown_endpoint there releases it (connect_facility back to it first)",
+    # though the endpoint is deleted: no stop of ours can end it now. It names the user's own cancel, as on a facility
+    # endpoint.
+    async def cold(_app, _eid, *_rest, **_kw):
+        return False, "login channel cold"
+
+    app, _rt, runner, out = await _left_task_world("reap")
+    ctx = _ToolCtx(app)
+    mp = pytest.MonkeyPatch()
+    try:
+        mp.setattr(scheduler_ops, "_release_blocks_over_login", cold)
+        runner._canary = _TIMEOUT
+        assert (await _ensure_endpoint_up(app, shape="compute", confirm_spend=True)).status == "provisioning"
+        app.facility.workers = 0
+        await _poll_task(app, out.task_id)                            # orphaned: its handle let go of here
+        app.facility.workers = 1
+        assert (await server.stop_endpoint(ctx)).status == "draining"  # not confirmed: the block is let go of
+        assert len(app.left_behind) == 1
+        assert (await server.teardown_endpoint(ctx)).status == "down"   # the endpoint is deleted, the release cold
+        said = (await server.status_tool(ctx)).notice or ""
+        assert "cannot end that block" in said and "scancel" in said and "counted on" in said, said
+        assert "stop_endpoint or teardown_endpoint there" not in said, said
+    finally:
+        mp.undo()
         runner.settle()
 
 

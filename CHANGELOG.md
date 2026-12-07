@@ -8,11 +8,11 @@ installed plugin only when that version changes); git tags mark releases.
 ### Fixed
 - **Evidence keeps its block: a task of one block never vouches for another** (the user's decision #6 of 2026-12-06:
   the modelling review's M1 C2 + C3, extended to M5 P4 — its D8 and D9; vault `Modules/warmth.md` "Evidence keeps its
-  block", `context.md`, `server.md`, `batch.md`, `Concepts/Cost control.md`; proofs `tests/test_block_identity.py`, 53
+  block", `context.md`, `server.md`, `batch.md`, `Concepts/Cost control.md`; proofs `tests/test_block_identity.py`, 55
   tests: the first 15 red on edeab7a, review round 1's 9 red on 91973c9, with 7 guards that kill its mutants, review
   round 2's 7 red on 8087ab3, with 1 guard, review round 3's 4 red on 25d2c22, review round 4's 11 red on
-  186c876, three of them round 3's tests turned round, with 1 guard, and review round 5's 5 red on 1f341b7, one of
-  them a new case of that guard).
+  186c876, three of them round 3's tests turned round, with 1 guard, review round 5's 5 red on 1f341b7, one of
+  them a new case of that guard, and review round 6's 3 red on 4666bee, one of them round 5's test turned round).
   - The `Block` record is the block's identity. A reap, a rejection and a switch each start a fresh one, and evidence
     keeps the record it was gathered on: `TaskHandle.block` (read at the send, before the sync-wait), batch
     `_Run.sent_block`, and the pilot probe's block. One rule, `warmth._same_block` (`rt.block is block`), replaces
@@ -70,9 +70,11 @@ installed plugin only when that version changes); git tags mark releases.
     runs, every MCP answer that carries `session_spend` says why (`warmth._behind_note`, `server._fills_spend`): the
     block is counted from its confirmation because that work is out, named, and what would end it. That is
     `poll_task('…')` only for a task the agent can still poll (not one whose result the client lost, nor one let go of
-    here). On an SSH endpoint, `stop_endpoint` releases the block unless the stop would refuse
-    (`server._stop_would_refuse`: the stop's own `_busy_block_refusal`), and then `teardown_endpoint`. On a facility
-    endpoint nothing here ends it, and the note names the user's own cancel of the block's job (`scancel` / `qdel`).
+    here). On an SSH endpoint, `stop_endpoint` releases the block unless the stop could refuse
+    (`server._stop_would_refuse`: the stop's own `_busy_block_refusal`, and its own list of commands whose result the
+    client lost, `_lost_commands`, which the stop looks up and refuses on while one still runs — review round 6, N1:
+    the note said a stop ends it there, and the stop refused), and then `teardown_endpoint`. On a facility endpoint
+    nothing here ends it, and the note names the user's own cancel of the block's job (`scancel` / `qdel`).
     Review round 5 (F1): the note always named a teardown on SSH, which deletes the endpoint, where a stop would have
     ended the clock, and it named a poll for a task whose poll answers `failed`. It also rode the inner helpers'
     answers, which the login runner and the stops read, so a stop's answer quoted it: it is now added at the MCP
@@ -87,9 +89,11 @@ installed plugin only when that version changes); git tags mark releases.
     cancel channel), so if that work never resolves here it is counted for the rest of the session, an over-count. The
     note says so plainly (review round 5, F1: it said "counted until that work ends"), and names the user's own way
     to end the block: `scancel <job>` or `qdel <job>` in their own terminal there (`LeftBehind.job`, `scheduler`),
-    which this figure does not see. With the work ended, it is banked to its bound at once. Then the earliest-proof rule (#288) applies, as it does everywhere else. That can count a stretch twice if
-    the block's first answer predates the bank: an over-count, never under. It never applies to a block that answered
-    (its own proof dates it, even with earlier work still out; review round 1: it was dated back to the confirmation),
+    which this figure does not see. So does a block left on an SSH endpoint torn down since with its release not
+    confirmed (`LeftBehind.no_stop`, set by the teardown; review round 6: it still named a stop or a teardown there).
+    With the work ended, it is banked to its bound at once. Then the earliest-proof rule (#288) applies, as it does
+    everywhere else. That can count a stretch twice if the block's first answer predates the bank: an over-count,
+    never under. It never applies to a block that answered (its own proof dates it, even with earlier work still out; review round 1: it was dated back to the confirmation),
     a terminal verdict, or a block whose request went to a compute user endpoint of its own (`Block.own_endpoint`,
     `_fresh_block`: nothing earlier waits there), and never starts on a call that sent no check.
   - C3: the cold-start grace clock moves into the block (`ShapeRuntime.provisioning_since` → `Block.cold_since`). A
@@ -394,11 +398,11 @@ installed plugin only when that version changes); git tags mark releases.
 - **`session_spend` is in node-hours by default, names its unit, and is the whole session's** (the user's decision
   #8 of 2026-12-06: the modelling review's M2 D1 and D2; vault `Modules/cost.md`, `models.md`, `server.md`,
   `warmth.md`, `connect.md`, `context.md`, `Concepts/Cost control.md`, `Reference/Configuration.md`; proofs
-  `tests/test_session_spend_units.py`, 36 tests: the first 19 red on edeab7a, review round 1's 5 red on 91973c9,
+  `tests/test_session_spend_units.py`, 45 tests: the first 19 red on edeab7a, review round 1's 5 red on 91973c9,
   with one of the first 19 extended and red there too, review round 2's 1 red on 8087ab3, review round 3's 5 red
   on 25d2c22, review round 4's 3 red on 186c876 — round 5 replaced one and turned the other two round — review
   round 5's 4 red on 1f341b7, and review round 6's 1 red on 1ebeaa6, with 1 guard, and one stop test of
-  `tests/test_server.py` extended and red there too).
+  `tests/test_server.py` extended and red there too, then its 8 red on 4666bee, with 1 guard).
   - No registry facility sets `HPC_BRIDGE_CHARGE_FACTOR`, so on every real facility the figure was null ("not known")
     once a billed block had run: the whole spend clock told the agent one bit. With no factor it is now the session's
     node-hours: each block's nodes × the hours it was held, counted from the first proof it was up (a worker
@@ -446,10 +450,20 @@ installed plugin only when that version changes); git tags mark releases.
     confirm the block gone (review round 6): its release not confirmed (a cold channel, a refused cancel, out of
     time), or a block that came up after its last cancel. Both answer `draining`, and the block may idle on; it had
     been banked to the stop's instant (`warmth._drop_compute_shape_locked(released=False)`). A confirmed release still
-    banks to the stop.
+    banks to the stop. So is a teardown's, its release not confirmed: it said the block may run to its idle-release
+    or its walltime, and banked it to the teardown's instant (`warmth._drop_compute_shape(released=False)`). A check
+    that answered after its caller stopped waiting is proof of life (`warmth._late_answer`, read by `_last_activity`):
+    a block it showed up during a stop was banked from the old block's last activity, short by up to the idle window
+    (review round 6, N2), and the walltime cap of another job's block runs from that answer.
     So a teardown and a detach no longer carry a figure of their own read before the reset (`_BY_HAND` is the
     boundary alone). A block of one endpoint confirmed again after a bind elsewhere and back can count its earlier
     tail twice (`billed_to` is dropped on a bind elsewhere): over, never under.
+  - One key for this version's own records (review round 6, N3). The block record named the facility as typed (a
+    pin's subject or alias), and a cold stop's context was keyed by that spelling, while envelopes, hand submits and
+    jobs are keyed by the catalog id: that stop missed the session's open hand submits, told the agent to connect to
+    the facility it was reaching, and `jobs="cancel"` cancelled none of its jobs. The block record, a batch's and a
+    campaign batch's record, and a handoff's key now name `context.facility_key`, and the cold stop's context carries
+    the recorded entry (`bound_entry`), so it is keyed the same way.
   - Answers, old → new. `session_spend` on a billed session with no factor: `null` → its node-hours (`4.0` for 4
     nodes × 1 h). Every answer: + `session_spend_unit`. After a re-bind, a teardown or a detach: `0.0` (the new
     binding's) → the session's total. A warm billed block's `up` notice with no factor: "(session_spend is null — not
@@ -461,9 +475,9 @@ installed plugin only when that version changes); git tags mark releases.
     billed yet, + "HPC_BRIDGE_CHARGE_FACTOR prices a node-hour of one facility, and this session has billed on
     another: once a block bills here, session_spend counts the whole session in node-hours." A factor set, after a
     second facility's block has billed: `session_spend` × the factor in `"billing units"` → node-hours in
-    `"node-hours"`. After an SSH re-bind, or an SSH stop that cannot confirm the block gone: the left block's bank to
-    now → to its idle bound. The stop notice's "A block
-    left earlier was counted in the spend reported when it was left." → "A block left earlier is still in
+    `"node-hours"`. After an SSH re-bind, or an SSH stop or teardown that cannot confirm the block gone: the left
+    block's bank to now → to its idle bound. The stop notice's "A block left earlier was counted in the spend reported
+    when it was left." → "A block left earlier is still in
     session_spend, counted to the end named when it was left."
 - **The spend follow-ups' small cleanups** (internal; no behaviour change). A connect with details= no longer tests
   `details.ssh_host` before keeping its config for local discovery, nor falls back to the facility id for its endpoint
