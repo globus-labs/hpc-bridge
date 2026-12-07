@@ -128,7 +128,7 @@ installed plugin only when that version changes); git tags mark releases.
 - **A command of ours that may still run is counted the same everywhere** (the spend clock's review round 7, found on
   main, fixed in a follow-up; vault `Modules/warmth.md` "Our tasks, kept per endpoint", `server.md`, `notices.md`,
   `Concepts/Cost control.md`; proofs `tests/test_block_identity.py`: round 7's 5 red on 6bc7323, the follow-up's 2 red
-  on 0c56d27, and 3 earlier tests turned round).
+  on 0c56d27, its review round 1's 2 red on 6583ca2, and 3 earlier tests turned round).
   - The commands whose result this process cannot fetch are ONE list (`warmth._commands_out`): those a poll kept, and
     those on the record of commands sent that no live handle holds (`_unheld_commands`). That record had been read for
     a command whose future failed on the client's side alone, before any poll. It now also yields one whose handle a
@@ -147,9 +147,15 @@ installed plugin only when that version changes); git tags mark releases.
   - A lookup that found a command ended (`AppCtx.resolved_checks`) is final: `_unresolved_count` skips it, and a
     later poll no longer keeps it again (N1). The note reads memory only: rows another process left on disk need file
     I/O it cannot do on every answer, so there a stop can refuse though the note named it (N2, in the docstring).
-  - On an endpoint whose manager reports offline, a lost command no longer holds the stop until its ceiling. Nothing
-    goes through that endpoint, and calling again only loops. The stop goes on and ends the orphaned way, naming the
-    command, with spend NOT confirmed stopped. A status that cannot be read is not offline: there the stop refuses.
+  - On an endpoint whose manager reports offline, a command of ours still out (not seen ended, inside its ceiling or
+    past it) no longer holds the stop until its ceiling, and the stop releases nothing. A cancel sent to an offline
+    endpoint queues there and runs once it is back, maybe under the command; calling again only loops. The stop
+    answers `draining`, spend NOT stopped (`spend_stopped` false), naming the command, that the endpoint reads
+    offline, and what ends it: the command's own end, or the user's own cancel of the block's job where the record
+    names one. The block's shape and its clock stay as they were. A status that cannot be read is not offline: there
+    the stop refuses. Review round 1 of the follow-up found its first cut stepping aside for the orphaned stop: one
+    offline read let it release under a running command and bank the block's clock to now (LC1A), and offline
+    throughout it sent 3 releases and answered `down` with spend not stopped (LC1B).
   - A teardown drops the endpoint's record of commands sent with its other checks (`warmth._forget_checks`).
   - Answers, old → new:
     - `stop_endpoint` after a poll answered ORPHANED (the manager since back), or after a re-bind away and back, with
@@ -161,9 +167,10 @@ installed plugin only when that version changes); git tags mark releases.
       `ensure_endpoint_up` asked `needs_confirmation`, and `session_spend` fell to the failure + 665 s) → still `up`
       until the command's ceiling. After the ceiling it is presumed released from the ceiling + the idle window +
       65 s.
-    - `stop_endpoint` on an endpoint whose manager reports offline, with a lost command the service says runs:
-      `up`, "can't stop yet", until the ceiling → `down` (ORPHANED), naming the command. It no longer says "nothing is
-      spending through hpc-bridge": that block may still bill (`spend_stopped` None → false).
+    - `stop_endpoint` on an endpoint whose manager reports offline, with a command of ours still out: `up`, "can't
+      stop yet", until the ceiling while the service said it runs, then (or at once, its state unreadable) a release
+      and `down` (ORPHANED, "nothing is spending through hpc-bridge", `spend_stopped` None) → `draining` with nothing
+      released, naming the command and the user's own cancel of the block's job (`spend_stopped` false).
     - A stop naming a lost command with no task id yet: "(task unknown id)" → "(sent at 21:35, its task id not known
       yet)". Its `draining` named nothing; it now says the same.
     - A poll after a stop whose lookup found the command ended: kept again, and counted as left on the endpoint →

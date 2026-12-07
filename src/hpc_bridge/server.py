@@ -2314,7 +2314,7 @@ async def _release_blocks(app: AppCtx, said: list[str], *, deadline: float | Non
                                                          waited_s=waited, fresh=fresh, looked=looked)
                          + _store_problem_note(store_problem))
     if await _gone_within(app, call_deadline):
-        return _orphaned_stop(app, eid, pending=pending)
+        return await _orphaned_stop(app, eid, queued=bool(pending))
     # HONEST unconfirmed release (#24): NEVER "down" here — the agent must know spend may still be running.
     backstop = _backstop(app, pending, store_problem)
     internal = _busy_session(app, "login", _INTERNAL_SESSION)
@@ -2383,6 +2383,12 @@ _UNCONFIRMED: dict[str, str] = {
                      "endpoint's blocks from the session's own, and a release could cancel the very pool it keeps. "
                      "stop_endpoint(handoffs=\"cancel\") releases them all.{backstop} The login endpoint stays online "
                      "for reuse."),
+    # a command of ours still out on an endpoint that reads offline: nothing was released (`_offline_with_commands`)
+    "offline_commands": ("Spend is NOT confirmed stopped, and nothing was released: the login endpoint reads OFFLINE, "
+                         "so no cancel can be dispatched through it, and {what} may still be running on a block "
+                         "already submitted, which bills until {it} {ends} — at the latest at the block's walltime."
+                         "{cancel} Do not call stop_endpoint again while it is offline: once it is back online, a stop "
+                         "asks the service about {them} again. connect_facility stands the endpoint up afresh."),
     # the release could not look: the login release channel was cold (it is warming)
     "channel_cold": ("{detail}. Spend is NOT confirmed stopped — the login release channel was cold. Call "
                      "stop_endpoint again in a few seconds (the channel is warming) to confirm the cancel.{backstop} "
@@ -2482,19 +2488,29 @@ async def _lost_command_refusal(app: AppCtx, eid: str, checks: list[SentCheck], 
     answer: one whose state cannot be read (no client yet after a restart — the release builds the login runner that
     looks it up —, or a record the service no longer returns) never blocks a stop: the stop releases, and names it in
     its `draining` while it cannot be read. Nor does one past its ceiling (`SentCheck.ceiling_at`: killed at its
-    walltime once running, plus the grace a queued one gets). Nor on an endpoint whose manager reports offline
-    (`_gone_within`): nothing can be cancelled through it, and calling again would loop until the ceiling — the stop
-    goes on, and answers the orphaned way, naming the command (`_orphaned_stop`); a status that cannot be read is not
-    offline. The commands it looks up (`warmth._lost_commands`) are the ones the D9 note and the block's clock read too
-    (`warmth._lost_commands_on`), with the record's rows another process left. None: nothing holds the stop."""
-    cmds = warmth._lost_commands(app, checks)
+    walltime once running, plus the grace a queued one gets). The ones that hold it (`warmth._lost_commands`) are the
+    ones the D9 note and the block's clock read too (`warmth._lost_commands_on`), with the record's rows another
+    process left. None: nothing holds the stop.
+
+    With any command of ours still out — not seen ended, inside its ceiling or past it — on an endpoint whose manager
+    reads offline (`_gone_within`; a status that cannot be read is not offline), nothing is released either: no cancel
+    can be dispatched through it (a release queued there runs once it is back, maybe under the command), and refusing
+    until the ceiling only loops. It answers `draining`, spend NOT stopped, naming the command and what ends it
+    (`_offline_with_commands`), the shape and its clock left as a refusal leaves them (review round 1 of the
+    lost-command follow-up: one offline read had let the stop release under a running command and bank the block to
+    now; offline throughout, it answered `down` with spend not stopped)."""
+    cmds = [c for c in checks if c.what == "command" and warmth._check_key(c) not in app.resolved_checks]
     if not cmds:
         return None
     states = await warmth._check_states(cmds, _lookup_client(app),
                                         min(warmth._LOOKUP_TIMEOUT_S, deadline - time.monotonic()),
                                         known=app.resolved_checks, drop_no_id=fresh)
-    live = [c for c, st in zip(cmds, states, strict=True) if st == "pending"]
-    if not live or await _gone_within(app, deadline):
+    out = [c for c, st in zip(cmds, states, strict=True) if st not in ("ok", "failed", "unsent")]
+    if out and await _gone_within(app, deadline):
+        return _offline_with_commands(app, eid, out)
+    holding = {id(c) for c in warmth._lost_commands(app, out)}       # inside their ceiling
+    live = [c for c, st in zip(cmds, states, strict=True) if st == "pending" and id(c) in holding]
+    if not live:
         return None
     what, plural = _check_words(live, queue_word(app))
     it = "them" if plural else "it"
@@ -2508,6 +2524,23 @@ async def _lost_command_refusal(app: AppCtx, eid: str, checks: list[SentCheck], 
                 f"{it}): call stop_endpoint again once {'they have' if plural else 'it has'} had time to finish, or "
                 f"teardown_endpoint ends {it} now (the user's call)."),
     )
+
+
+def _offline_with_commands(app: AppCtx, eid: str, cmds: list[SentCheck]) -> EndpointStatus:
+    """The stop's answer with commands of ours still out on an endpoint that reads offline (`_lost_command_refusal`):
+    `draining`, spend NOT stopped, nothing released. What ends it is the commands' own end, or the user's cancel of the
+    block's job where the record names one; the block stays as it was (its shape, and its clock running)."""
+    rt = app.shapes.get(DEFAULT_SHAPE)
+    job = rt.block.job if rt is not None else None
+    what, plural = _check_words(cmds, queue_word(app))
+    cancel = (f" The user can end that block now with {warmth._cancel_words(job, jobmode.scheduler_of(app))}."
+              if job else "")
+    st = _draining(app, eid, _unconfirmed_notice(
+        "offline_commands", what=what, it="they" if plural else "it", ends="end" if plural else "ends",
+        them="them" if plural else "it", cancel=cancel))
+    st.block_state = "warm" if rt is not None else "cold"
+    st.block_job_id, st.spend_stopped = job, False
+    return st
 
 
 def _store_problem_note(problem: str | None) -> str:
@@ -2640,30 +2673,19 @@ async def _settle_by_evidence(app: AppCtx, eid: str, checks: list[SentCheck], st
     return new, found, why
 
 
-def _orphaned_stop(app: AppCtx, eid: str, *, pending: list[SentCheck]) -> EndpointStatus:
+async def _orphaned_stop(app: AppCtx, eid: str, *, queued: bool = False) -> EndpointStatus:
     """The login endpoint is OFFLINE/gone (the #44 liveness check poll_task got, applied here — found in review): "call
     again in a few seconds" would loop forever. A block whose manager is gone exits on its own (workers lose their
-    manager). Our tasks are KEPT (in memory and on disk): an OFFLINE status can be transient, and a task still queued
-    there can start a block once the endpoint is back — a later stop sees it. `pending`: those not known resolved. A
-    command among them (one whose result the client lost, which the service may still list as running) may be running
-    on a block already submitted, which bills until that block ends: the answer names it and never says spend stopped
-    (`spend_stopped` False); with none, nothing spends through hpc-bridge now (`spend_stopped` None: not confirmed)."""
-    cmds = [c for c in pending if c.what == "command"]
-    if cmds:
-        what = _check_words(cmds, queue_word(app))[0]
-        spend = (f"{what} may still be running on a block already submitted, which bills until that block ends — its "
-                 "workers exit once they lose their manager, at the latest at its walltime — so spend is NOT "
-                 "confirmed stopped.")
-        then = "a stop_endpoint then refuses while the service says it still runs, and teardown_endpoint ends it"
-    else:
-        spend = "nothing is spending through hpc-bridge."
-        then = "a stop_endpoint then cancels it, and teardown_endpoint ends it"
+    manager), so nothing spends through hpc-bridge now. Our tasks are KEPT (in memory and on disk): an OFFLINE status
+    can be transient, and a task still queued there can start a block once the endpoint is back — a later stop sees it.
+    `queued`: one was not known resolved."""
     note = (" hpc-bridge's last check (or command) there was not seen to finish: if the endpoint comes back online it "
-            f"can start a block for it — {then}." if pending else "")
+            "can start a block for it — a stop_endpoint then cancels it, and teardown_endpoint ends it."
+            if queued else "")
     return EndpointStatus(
-        status="down", block_state="cold", endpoint_id=eid, spend_stopped=False if cmds else None,
+        status="down", block_state="cold", endpoint_id=eid,
         notice=("the login endpoint is OFFLINE — the cancel cannot be dispatched through it (ORPHANED). "
-                f"A block without its manager exits on its own; {spend}" + note
+                "A block without its manager exits on its own; nothing is spending through hpc-bridge." + note
                 + " Do not call stop_endpoint again while it is offline; connect_facility stands the endpoint up "
                 "afresh."),
     )

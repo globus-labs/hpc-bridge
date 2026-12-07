@@ -1360,13 +1360,16 @@ async def test_a_lost_command_a_stops_lookup_found_ended_is_counted_nowhere_afte
 async def test_on_an_offline_endpoint_a_stop_never_waits_out_a_lost_commands_ceiling(monkeypatch):
     # A stop refused on a command whose result the client lost while the service said it ran — on an endpoint whose
     # manager is offline too, where nothing can be cancelled through it and "call stop_endpoint again" looped until the
-    # command's ceiling (up to the block's walltime). There the stop answers the orphaned way, as it does with nothing
-    # of ours left — but it names the command, and never says spend stopped: the command may still run on a block
-    # already submitted. Where the endpoint may still be up (its status cannot be read), it still refuses.
-    from tests.test_server import _scripted_login
+    # command's ceiling (up to the block's walltime). There it answers at once: `draining`, spend NOT stopped, the
+    # command named, and what ends it — its own end, or the user's cancel of the block's job. Review round 1 of
+    # 6583ca2 (LC1B): it answered `down` with `spend_stopped` false, and sent three releases to the offline endpoint,
+    # which queue there and run once it is back, maybe under the command. Nothing is released, and the shape and its
+    # clock stay as a refusal leaves them. Where the endpoint may still be up (its status cannot be read), it refuses.
+    # Once the service says the command ended, the stop goes on as it does with nothing of ours out.
+    from tests.test_server import _scripted_login, _sdk_get_task
 
-    app, _runner, _out = await _command_out(monkeypatch, lost=True)
-    eid = app.state.endpoint_id
+    app, runner, _out = await _command_out(monkeypatch, lost=True)
+    rt = app.shapes["compute"]
 
     async def unreadable(_eid):
         raise RuntimeError("the web service could not be reached")
@@ -1381,11 +1384,39 @@ async def test_on_an_offline_endpoint_a_stop_never_waits_out_a_lost_commands_cei
     monkeypatch.setattr(app.facility, "manager_online", offline)
     st = await server._stop_endpoint(app)
     notice = st.notice or ""
-    assert st.status == "down" and "ORPHANED" in notice and st.spend_stopped is False, st
-    assert "(task cmd-1) may still be running on a block already submitted" in notice, notice
-    assert "nothing is spending" not in notice, notice
-    assert "compute" not in app.shapes                                # the shape is let go of, its clock banked
-    assert [c.tid for c in warmth._lost_commands_on(app, eid)] == ["cmd-1"]   # kept for a later stop to look up
+    assert st.status == "draining" and st.spend_stopped is False and not log, (st, log)   # nothing released
+    assert "reads OFFLINE" in notice and "(task cmd-1) may still be running on a block already submitted" in notice
+    assert "`scancel 112` in their own terminal" in notice, notice     # the block's job, from the record
+    assert "Do not call stop_endpoint again while it is offline" in notice, notice
+    assert app.shapes.get("compute") is rt and rt.warm_since is not None   # its clock runs on: never banked to now
+    runner.lookup = _sdk_get_task(ok_ids=("cmd-1",))                  # the service: it ended
+    st = await server._stop_endpoint(app)
+    assert st.status == "down" and "ORPHANED" in (st.notice or "") and st.spend_stopped is not False, st
+
+
+async def test_one_offline_read_never_lets_a_stop_release_under_a_command_that_runs(monkeypatch):
+    # Review round 1 of 6583ca2 (LC1A): the manager read offline once — the stop's one look — and online after. The
+    # stop stepped aside for the command the service says still runs, sent a release that confirmed, dropped the shape
+    # as released and banked its clock to now, not to the walltime's end: a block the endpoint relaunches for the
+    # command is then counted nowhere. One offline read releases nothing; the shape and its clock stay.
+    from tests.test_server import _scripted_login
+
+    app, _runner, _out = await _command_out(monkeypatch, lost=True)
+    rt = app.shapes["compute"]
+    reads = []
+
+    async def blip(_eid):
+        reads.append(1)
+        return len(reads) > 1                                         # offline on the first read only
+
+    monkeypatch.setattr(app.facility, "manager_online", blip)
+    log = _scripted_login(monkeypatch, releases=["released 112\n"])
+    st = await server._stop_endpoint(app)
+    assert not log, (st, log)                                         # no release under it
+    assert st.status == "draining" and st.spend_stopped is False, st
+    assert app.shapes.get("compute") is rt and rt.warm_since is not None and warmth._work_on_block(app, "compute", rt)
+    st = await server._stop_endpoint(app)                             # online again: it refuses, as before
+    assert st.status == "up" and "can't stop yet" in (st.notice or "") and not log, st
 
 
 async def test_a_lost_command_with_no_task_id_yet_is_named_by_when_it_was_sent(monkeypatch):
