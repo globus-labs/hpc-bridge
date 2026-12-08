@@ -158,12 +158,21 @@ def unit_clash(envs: Iterable[dict[str, Any]], *, accounts: Iterable[str], unit:
     return None
 
 
+def _cap_not_finite(envelope_id: str) -> str:
+    """Why an envelope whose stored cap is not a finite number admits nothing and is not taken over at it: on main a
+    yes raising an open envelope's cap to inf stored it, and it then admitted every job (review round 1 of 2816d9c)."""
+    return (f"envelope {envelope_id}'s cap is not a finite number (an earlier version could store one), so it admits "
+            f"nothing: close it with cancel('{envelope_id}', 'drain') — what it holds runs on — and approve a new "
+            "envelope")
+
+
 def _ceiling_check(c: sqlite3.Connection, *, facility: str | None, accounts: Iterable[str], cap: float, unit: str,
                    ceiling: float | None, ceiling_unit: str | None = None, except_id: str | None = None) -> None:
     """Inside the caller's transaction: the new cap plus the caps of every other envelope still open on the facility
     that admits one of `accounts` stays within the ceiling (review B7: every account an envelope admits counts) — and
     every one of them counts the same unit (`unit_clash`). A cap that is not a finite number is never written, ceiling
-    or not (ValueError): NaN compares False with anything (and SQLite keeps it as NULL), so it had passed this sum."""
+    or not (ValueError): NaN compares False with anything, so it passed this sum, and SQLite refused it only as a NULL
+    in a NOT NULL column; inf passed and was written (main's cap-raise yes)."""
     if not math.isfinite(float(cap)):
         raise ValueError(f"an envelope's cap must be a finite number, not {cap!r}: nothing was opened or changed")
     if ceiling is None:
@@ -1546,6 +1555,10 @@ class Ledger:
         when the yes named one, within the ceiling)."""
         at = time.time() if now is None else now
         with self._tx(immediate=True) as c:
+            if cap is None:   # taken over at its own cap: never at one that is not a finite number
+                r = c.execute("select cap from envelope where id = ?", (envelope_id,)).fetchone()
+                if r is not None and not math.isfinite(float(r[0])):
+                    raise EnvelopeClosed(_cap_not_finite(envelope_id))
             if cap is not None:
                 r = c.execute("select * from envelope where id = ?", (envelope_id,)).fetchone()
                 if r is not None:
@@ -1610,6 +1623,8 @@ class Ledger:
                     raise EnvelopeNotOwned(f"envelope {envelope_id} was approved by another session")
                 if float(e["deadline"]) <= at:
                     raise EnvelopeClosed(f"envelope {envelope_id} is past its deadline")
+                if not math.isfinite(float(e["cap"])):   # main's cap-raise yes could store inf: it bounds nothing
+                    raise EnvelopeClosed(_cap_not_finite(envelope_id))
             accounts = json.loads(e.get("accounts") or "[]")
             partitions = json.loads(e.get("partitions") or "[]")
             if accounts and (account or "") not in accounts and not ignore_owner:

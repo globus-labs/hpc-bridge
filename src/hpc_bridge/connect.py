@@ -525,11 +525,14 @@ def _name_refused(facility: str, outage: str | None = None) -> ConnectFacilityRe
     why = facility_id_problem(facility)
     if why is None:
         return None
-    lead = (f"The facility registry is unavailable ({outage}), so it was not asked for this name; as a name for a "
-            "facility of your own, " if outage else "")
-    return ConnectFacilityResult(phase="failed", facility=facility, notice=(
-        f"{lead}{why}. Call connect_facility again with such a name (a catalogued facility: its id from "
-        "list_facilities). Nothing was started."))
+    if outage:   # main's advice for an outage stands: list_facilities needs the same registry (review round 1)
+        notice = (f"The facility registry (a Globus Search index) is unavailable — {outage}. That is the registry: if "
+                  "this is a catalogued facility, connect_facility again once the registry is back (a maintenance "
+                  f"window is usually short). As your own facility's name it is refused — {why}. Nothing was started.")
+    else:
+        notice = (f"{why}. Call connect_facility again with such a name (a catalogued facility: its id from "
+                  "list_facilities). Nothing was started.")
+    return ConnectFacilityResult(phase="failed", facility=facility, notice=notice)
 
 
 def _details_entry(app: AppCtx, facility: str, details: FacilityDetails) -> _Resolved | ConnectFacilityResult:

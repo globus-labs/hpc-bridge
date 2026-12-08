@@ -101,8 +101,9 @@ name to the catalog's id rule (`catalog.entry.facility_id_problem`: letters, dig
 letter or digit, at most 64) and refuses anything else, `phase="failed"`, in plain words ("'my cluster' cannot name a
 facility: a facility's name is … Nothing was started."): in `_details_entry` first thing, and in `_ladder_entry` once
 the registry has no such facility, before the local cache is read or the login node probed. When the registry could
-not be read, the refusal says so first: the name was not looked up, and may be a subject (`purdue:anvil`, with its
-colon), which the rule never meets otherwise. A registry id, alias or subject resolves before the rule is asked; every
+not be read, the refusal says so first, with main's advice for an outage — connect_facility again once the registry is
+back — and never points at list_facilities, which needs the same registry (review round 1): the name was not looked
+up, and may be a subject (`purdue:anvil`, with its colon), which the rule never meets otherwise. A registry id, alias or subject resolves before the rule is asked; every
 id and alias passes it anyway (`tests/test_validate_agent_inputs.py` reads the catalog). Before: a `details=` with such
 a name was refused only by `CatalogEntry`'s own check, in pydantic's words with the whole name echoed; without details=
 the login node was probed and a config proposed under the name; and `name\n` passed (`$` with `match`).

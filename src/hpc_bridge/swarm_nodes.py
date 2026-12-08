@@ -374,10 +374,13 @@ async def poll(app: AppCtx, agent: Agent, task_id: str, wait: float) -> ShellOut
     if not node.get("counterpart"):
         return _cold(row, _led(app))
     led = _led(app)
-    bound = float(wait or 0) + CALL_TIMEOUT_S
+    # bounded as poll_task's own wait is: at most 600 s, NaN 0 (`max(0, min(nan, …))` is 0) — never a NaN or infinite
+    # timeout for the exchange call (review round 1 of 2816d9c)
+    waited = max(0.0, min(float(wait or 0), 600.0))
+    bound = waited + CALL_TIMEOUT_S
     try:
         got = await exchange_of(app).call(str(node["counterpart"]), "poll",
-                                          {"ticket": ticket, "wait_s": max(0.0, min(float(wait or 0), 60.0))},
+                                          {"ticket": ticket, "wait_s": min(waited, 60.0)},
                                           timeout=bound)
     except Exception as exc:  # noqa: BLE001 - no answer, whatever the reason
         return _no_answer(led, row, node, handle, bound, exc, ticket=ticket)

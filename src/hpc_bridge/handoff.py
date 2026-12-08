@@ -861,7 +861,9 @@ def _facts(plan: Plan) -> None:
 # ---- the terms -------------------------------------------------------------------------------------------------------
 
 def _up(x: float) -> float:
-    return math.ceil(x * 10_000 - 1e-6) / 10_000
+    """`x` rounded up to 4 decimals; total, as `jobs._up`: a figure that cannot be scaled is answered unrounded."""
+    scaled = x * 10_000
+    return math.ceil(scaled - 1e-6) / 10_000 if math.isfinite(scaled) else x
 
 
 def _iso(t: float) -> str:

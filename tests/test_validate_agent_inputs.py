@@ -5,20 +5,29 @@ against cd3a33d; the tests that pin a check main already made say so in their ow
    deadline_hours and dead_man_minutes; open_campaign's envelope and pool; submit_job's envelope and size; run_batch's
    task_walltime_s and size; ensure_endpoint_up's size; export_handoff's hours and config; a bring-your-own facility's
    partition figures. `float("nan") < x` is False, so a NaN cap passed both the swarm's cap check and the operator's
-   ceiling (HPC_BRIDGE_ENVELOPE_MAX) and the user's screen said `cap nan node-hours`; an envelope opened with a NaN or
-   infinite cap admitted everything. Where caps are compared (the swarm's ceiling check, the ledger's ceiling check and
-   its admission point) a non-finite figure that slipped in fails closed. Each refusal names the argument and what is
-   allowed.
-2. A bring-your-own facility's name becomes its catalog id and the terms' `facility`: it follows the name rule
-   (letters, digits, `_ . : -`, at most 64), checked at connect before anything is probed or started, so a name padded
-   with spaces can no longer fold into fake "worst case" / "cap" rows on the confirm screen. Every registry id, alias
-   and subject passes. The screen shows the facility in printable ASCII with its whitespace collapsed, so a row recorded
-   before the rule cannot either.
+   ceiling (HPC_BRIDGE_ENVELOPE_MAX) and the user's screen said `cap nan node-hours`. On main a first yes with an
+   envelope cap of NaN or inf raised and stored nothing (`envelope.cap` is NOT NULL), but a yes that raised an open
+   envelope's cap to inf stored it, and that envelope then admitted every job. Where caps are compared (the swarm's
+   ceiling check, the ledger's ceiling check and its admission point) a non-finite figure that slipped in fails closed.
+   Each refusal names the argument and what is allowed.
+2. A bring-your-own facility's name becomes its catalog id and the terms' `facility`: it follows the catalog's id rule
+   (letters, digits, `. _ -`, starting with a letter or digit, at most 64), checked at connect before anything is
+   probed or started, so a name padded with spaces can no longer fold into fake "worst case" / "cap" rows on the confirm
+   screen. Every registry id and alias passes (a subject resolves through the registry first). The screen shows the
+   facility in printable ASCII with its runs of spaces collapsed, so a row recorded before the rule cannot either.
 3. The agent is told the same figures the user approves: open_swarm's notices, a handoff's proposal and the envelope a
    job or campaign proposes say each cost rounded UP to 2 decimals, never in exponent notation (`jobs.fig_up`), as the
    confirm screen does.
 4. On a terminal whose encoding cannot print … ✔ ✘ or the box drawing, the confirm screen degrades to ASCII instead of
    crashing.
+
+Review round 1 (red on 2816d9c, its own section at the end): a figure too large for any allocation (a cap of 1e307, a
+billing weight of 1e300, a task walltime of 1e300 s) is refused or dropped where it enters, with the bound said, and
+no figure — huge, infinite or NaN — makes a display raise (`jobs._up`, `_down`, `fig`, `fig_up` are total); an
+envelope left with an infinite cap (a cap-raise yes on main) admits nothing, and says how to close it; a hold the
+ledger cannot read as a figure answers `envelope_exhausted` in words; a ceiling summed with such an envelope refuses in
+words; the reopened envelope's question rounds its cap up; the swarm's ceiling refusal never writes exponents; with
+the registry down, a name outside the rule is told to connect again once it is back; a node task's wait is bounded.
 """
 from __future__ import annotations
 
@@ -139,8 +148,9 @@ def _owner():
 @pytest.mark.parametrize("ceiling", [1.0, None])
 @pytest.mark.parametrize("cap", NON_FINITE, ids=NON_FINITE_IDS)
 def test_the_ledger_never_opens_an_envelope_or_sets_a_cap_that_is_not_finite(tmp_path, cap, ceiling):
-    """`Ledger.add_envelope`'s ceiling check compared `open + nan > ceiling` (False: admitted) and wrote it (SQLite
-    keeps a NaN as NULL). Red on main: nothing raised and the envelope was opened."""
+    """`Ledger.add_envelope`'s ceiling check compared `open + nan > ceiling` (False: passed). Red on main: an infinite
+    cap was written (opened, or set), and a NaN one reached SQLite, which refused it only as NULL in a NOT NULL column
+    (IntegrityError, in SQLite's words)."""
     import time
 
     led = _ledger(tmp_path)
@@ -214,7 +224,8 @@ def _envelopes(app) -> list[dict]:
 @pytest.mark.parametrize("confirm", [False, True])
 @pytest.mark.parametrize("cap", NON_FINITE, ids=NON_FINITE_IDS)
 async def test_submit_job_refuses_an_envelope_cap_that_is_not_a_finite_number(jobs_world, cap, confirm):
-    """Red on main: the yes opened an envelope at cap NaN (stored NULL) or inf, admitting every job; -inf crashed."""
+    """Red on main: the call raised (ValueError or OverflowError while its figures were said) and wrote no envelope —
+    no refusal in words. Only a yes raising an envelope's cap could store inf there (round 1, below)."""
     from tests.test_batch_phase2a import _submit
 
     out = await _submit(jobs_world.app, command="sleep 60", envelope={"cap": cap}, confirm_spend=confirm)
@@ -251,7 +262,7 @@ async def test_submit_job_refuses_a_size_that_is_not_a_finite_number(jobs_world,
 @pytest.mark.parametrize("confirm", [False, True])
 @pytest.mark.parametrize("cap", NON_FINITE, ids=NON_FINITE_IDS)
 async def test_open_campaign_refuses_an_envelope_cap_that_is_not_a_finite_number(tmp_path, cap, confirm):
-    """Red on main: its yes opened the campaign's envelope at cap NaN or inf; -inf crashed."""
+    """Red on main: the call raised while its figures were said — no refusal in words."""
     from hpc_bridge import batch
     from tests.test_campaign_phase3a import _open, _world
 
@@ -457,7 +468,8 @@ async def test_with_the_registry_down_a_name_outside_the_rule_is_not_probed_and_
     monkeypatch.setattr(binding, "make_catalog", lambda: _Down())
     res = await server._connect_facility(app, "purdue:anvil", ssh_host=HOST)
     assert res.phase == "failed", res
-    assert res.notice.startswith("The facility registry is unavailable (OSError: Search is down for maintenance)")
+    assert res.notice.startswith("The facility registry (a Globus Search index) is unavailable — OSError: Search is "
+                                 "down for maintenance"), res.notice
     assert "letters, digits" in res.notice and "Nothing was started" in res.notice, res.notice
     assert w.probed == [] and w.built == []
 
@@ -606,3 +618,316 @@ def test_the_confirm_screen_degrades_on_a_terminal_that_cannot_print_its_charact
     assert res.ok, res
     shown = raw.getvalue().decode("latin-1")
     assert "Confirmed:" in shown and "worst case" in shown, shown
+
+
+# ================================================================================================================
+# Review round 1 (each red on 2816d9c)
+# ================================================================================================================
+
+BOUND = "at most 1000000000"   # jobs.MAX_CAP as said: no allocation reaches a billion node-hours or billing units
+WALL_BOUND = "at most 10000000"   # row_engine.MAX_TASK_WALLTIME_S as said, in seconds: about 116 days
+
+
+@pytest.mark.parametrize("v", [1e306, 1e307, 1.7e308, INF, -INF, NAN],
+                         ids=["1e306", "1e307", "1.7e308", "inf", "-inf", "nan"])
+def test_no_figure_makes_a_display_raise(v):
+    """`math.ceil(x * 100)` overflowed above about 1.8e306 (and raised on inf and NaN), and every amount an agent or
+    the user is shown goes through it: `jobs._up`, `_down`, `fig`, `fig_up`, `fig_down` and `swarm.amount` never raise,
+    and never write an exponent. Red on 2816d9c for the huge and the non-finite ones."""
+    from hpc_bridge import jobs, swarm
+
+    for f in (jobs._up, jobs._down):
+        assert isinstance(f(v), float)
+    for g in (jobs.fig, jobs.fig_up, jobs.fig_down):
+        said = g(v)
+        assert isinstance(said, str) and "e+" not in said, (g, said)
+    assert "e+" not in swarm.amount(v, "node-hours")
+
+
+@pytest.mark.parametrize("cap", [1e307, "1e307", 1.7e308, 1e10], ids=["1e307", "'1e307'", "1.7e308", "1e10"])
+async def test_open_swarm_refuses_a_cap_beyond_any_allocation(tmp_path, monkeypatch, cap):
+    """Red on 2816d9c: from 1e307 the answer was `refused`, reason OverflowError, AFTER the swarm was recorded as
+    requested; 1e10 was asked for."""
+    from tests.test_swarm_phase2 import _ask, _fake_globus, _rows, _world
+
+    _fake_globus(monkeypatch)
+    out = await _ask(_world(tmp_path), cap=cap)
+    assert out.phase == "refused" and out.reason == "invalid", out
+    assert "cap" in out.notice and BOUND in out.notice and "Nothing was recorded" in out.notice, out.notice
+    assert _rows("swarm") == []
+
+
+async def test_open_swarm_a_huge_cap_with_a_ceiling_is_refused_in_words(tmp_path, monkeypatch):
+    """HPC_BRIDGE_ENVELOPE_MAX=100 and cap 1e307: main refused it as over the ceiling; 2816d9c raised OverflowError."""
+    from tests.test_swarm_phase2 import _ask, _fake_globus, _rows, _world
+
+    _fake_globus(monkeypatch)
+    monkeypatch.setenv("HPC_BRIDGE_ENVELOPE_MAX", "100")
+    out = await _ask(_world(tmp_path), cap=1e307)
+    assert out.phase == "refused" and out.reason in ("invalid", "envelope_ceiling"), out
+    assert "OverflowError" not in (out.notice or "") and _rows("swarm") == []
+
+
+@pytest.mark.parametrize("ceiling", ["100", None])
+def test_the_swarms_ceiling_check_refuses_a_huge_cap_recorded_before_in_words(tmp_path, monkeypatch, ceiling):
+    """A swarm row an earlier build recorded with cap 1e307 (2816d9c recorded it before raising; main asked for it):
+    its collect is refused in words, ceiling or not. Red on 2816d9c (OverflowError with a ceiling, taken without)."""
+    from hpc_bridge import swarm_sched
+    from tests.fake_sched import FakeSched
+    from tests.test_batch_phase2a import _app
+
+    app = _app(tmp_path, FakeSched(tmp_path / "sched", user="u"))
+    if ceiling is None:
+        monkeypatch.delenv("HPC_BRIDGE_ENVELOPE_MAX", raising=False)
+    else:
+        monkeypatch.setenv("HPC_BRIDGE_ENVELOPE_MAX", ceiling)
+    why = swarm_sched.ceiling_refusal(app, _swarm_terms(1e307))
+    assert why is not None and "cap" in why and BOUND in why, why
+
+
+def test_the_swarms_ceiling_refusal_never_writes_exponents(tmp_path, monkeypatch):
+    """`{open_caps:g}` and `{top:g}` wrote 2e+06 and 3e+06. Red on 2816d9c."""
+    import time
+
+    from hpc_bridge import batch, jobs, swarm_sched
+    from hpc_bridge.ledger import Owner
+    from tests.fake_sched import FakeSched
+    from tests.test_batch_phase2a import _app
+
+    app = _app(tmp_path, FakeSched(tmp_path / "sched", user="u"))
+    batch.ledger_of(app).add_envelope("env-0000000000aa", facility=jobs.facility_key(app), account=None,
+                                      unit="billing units", cap=2000000.25, deadline=time.time() + 3600,
+                                      approved_by="s", owner=Owner.here())
+    monkeypatch.setenv("HPC_BRIDGE_ENVELOPE_MAX", "3000000")
+    why = swarm_sched.ceiling_refusal(app, _swarm_terms(1500000.5))
+    assert why is not None and "e+" not in why, why
+    assert "2000000.25" in why and "3000000" in why and "1500000.5" in why, why
+
+
+@pytest.mark.parametrize("confirm", [False, True])
+@pytest.mark.parametrize("cap", [1e307, 1e300, 1e10], ids=["1e307", "1e300", "1e10"])
+async def test_submit_job_refuses_an_envelope_cap_beyond_any_allocation(jobs_world, cap, confirm):
+    """Red on 2816d9c: 1e307 overflowed in the proposal (`_down`); 1e300 and 1e10 were proposed, and opened on the
+    yes."""
+    from tests.test_batch_phase2a import _submit
+
+    out = await _submit(jobs_world.app, command="sleep 60", envelope={"cap": cap}, confirm_spend=confirm)
+    assert out.phase == "refused" and out.reason == "invalid", out
+    assert "cap" in out.notice and BOUND in out.notice, out.notice
+    assert jobs_world.sched.calls("sbatch") == [] and _envelopes(jobs_world.app) == []
+
+
+@pytest.mark.parametrize("cap", [1e307, 1e10], ids=["1e307", "1e10"])
+async def test_open_campaign_refuses_an_envelope_cap_beyond_any_allocation(tmp_path, cap):
+    from hpc_bridge import batch
+    from tests.test_campaign_phase3a import _open, _world
+
+    w = _world(tmp_path)
+    out = await _open(w.app, envelope={"deadline_hours": 24, "cap": cap}, confirm_spend=True)
+    assert out.phase == "refused" and out.reason == "invalid" and BOUND in out.notice, out
+    assert _envelopes(w.app) == [] and batch.ledger_of(w.app).campaigns() == [] and w.compute == []
+
+
+def _infinite_cap(app, eid: str, **more) -> None:
+    import math
+
+    from hpc_bridge import batch
+
+    batch.ledger_of(app).update_envelope(eid, cap=math.inf, **more)   # as main's cap-raise yes stored it
+
+
+@pytest.mark.parametrize("ceiling", [None, "1000"])
+async def test_an_envelope_left_with_an_infinite_cap_admits_nothing_and_says_how_to_close_it(jobs_world, monkeypatch,
+                                                                                              ceiling):
+    """On main a yes raising an open envelope's cap to inf stored it; from then on each submit_job was sbatch'd and
+    THEN raised OverflowError, so an agent that retried submitted again (two extra jobs in the review's probe). Red on
+    2816d9c, which still admitted against inf."""
+    from hpc_bridge import batch
+    from tests.test_batch_phase2a import _confirmed, _submit
+
+    if ceiling is None:
+        monkeypatch.delenv("HPC_BRIDGE_ENVELOPE_MAX", raising=False)
+    else:
+        monkeypatch.setenv("HPC_BRIDGE_ENVELOPE_MAX", ceiling)
+    first = await _confirmed(jobs_world.app, command="sleep 60", envelope={"cap": 10})
+    eid = first.envelope.envelope_id
+    _infinite_cap(jobs_world.app, eid)
+    for i in range(2):
+        out = await _submit(jobs_world.app, command=f"sleep {61 + i}", confirm_spend=True)
+        assert out.phase in ("needs_confirmation", "refused"), out
+        assert "not a finite number" in out.notice and f"cancel('{eid}'" in out.notice, out.notice
+    assert len(jobs_world.sched.calls("sbatch")) == 1 and len(batch.ledger_of(jobs_world.app).jobs()) == 1
+
+
+async def test_a_ceiling_summed_with_an_envelope_of_infinite_cap_refuses_in_words(jobs_world, monkeypatch):
+    """Another session's envelope at cap inf counts inf against HPC_BRIDGE_ENVELOPE_MAX: a new proposal here is refused
+    in words, naming how to close it. Red on 2816d9c (`fig(inf)` raised)."""
+    from tests.test_batch_phase2a import _confirmed, _submit
+
+    monkeypatch.setenv("HPC_BRIDGE_ENVELOPE_MAX", "1000")
+    first = await _confirmed(jobs_world.app, command="sleep 60", envelope={"cap": 10})
+    _infinite_cap(jobs_world.app, first.envelope.envelope_id, approved_by="another-session")
+    out = await _submit(jobs_world.app, command="sleep 70")
+    assert out.phase == "refused" and out.reason == "envelope_ceiling", out
+    assert "not a finite number" in out.notice and "cancel(" in out.notice, out.notice
+    assert len(jobs_world.sched.calls("sbatch")) == 1
+
+
+async def test_an_envelope_of_infinite_cap_offered_again_is_never_taken_at_it(jobs_world):
+    """An earlier session's envelope at cap inf, met by a new session: its question says the cap is not a finite
+    number, a yes at its own cap is refused with how to close it, and a yes naming a cap takes it over at that cap.
+    Red on 2816d9c (the question raised in `envelope_info`)."""
+    from hpc_bridge import batch
+    from tests.test_batch_phase2a import _confirmed, _new_session, _submit
+
+    first = await _confirmed(jobs_world.app, command="sleep 60", envelope={"cap": 10})
+    eid = first.envelope.envelope_id
+    _infinite_cap(jobs_world.app, eid)
+    app2 = _new_session(jobs_world)
+    ask = await _submit(app2, command="sleep 70")
+    assert ask.phase == "needs_confirmation" and ask.reason == "envelope_new_session", ask
+    assert "not a finite number" in ask.notice and "envelope={cap: …}" in ask.notice, ask.notice
+    yes = await _submit(app2, command="sleep 70", confirm_spend=True)
+    assert yes.phase == "refused" and "not a finite number" in yes.notice and f"cancel('{eid}'" in yes.notice, yes
+    assert len(jobs_world.sched.calls("sbatch")) == 1
+    capped = await _submit(app2, command="sleep 70", envelope={"cap": 50}, confirm_spend=True)
+    assert capped.phase in ("queued", "running"), capped
+    assert batch.ledger_of(app2).envelope(eid)["cap"] == 50.0
+
+
+async def test_the_question_for_an_envelope_offered_again_rounds_its_cap_up(jobs_world):
+    """`offer_again` said `fig(info.cap)`, rounded to the nearest: 133.3349 read 133.33. Red on 2816d9c."""
+    from tests.test_batch_phase2a import _confirmed, _new_session, _submit
+
+    await _confirmed(jobs_world.app, command="sleep 60", envelope={"cap": 133.3349})
+    ask = await _submit(_new_session(jobs_world), command="sleep 70")
+    assert ask.reason == "envelope_new_session" and " of 133.34 " in ask.notice and "133.33" not in ask.notice, ask
+
+
+def _unreadable_hold(monkeypatch) -> None:
+    """The ledger's own answer for a hold that is not finite (a job row an earlier version left), at the admission
+    point only."""
+    import math
+
+    from hpc_bridge import ledger
+
+    real = ledger.envelope_hold
+    monkeypatch.setattr(ledger, "envelope_hold", lambda c, eid: (math.inf, real(c, eid)[1]))
+
+
+async def test_a_hold_the_ledger_cannot_read_answers_envelope_exhausted_in_words(jobs_world, monkeypatch):
+    """The ledger fails closed (EnvelopeExhausted, held inf), and the answer says so in words — never a raise from
+    `fig_up(inf)`. Red on 2816d9c (OverflowError)."""
+    from tests.test_batch_phase2a import _confirmed, _submit
+
+    first = await _confirmed(jobs_world.app, command="sleep 60", envelope={"cap": 10})
+    _unreadable_hold(monkeypatch)
+    out = await _submit(jobs_world.app, command="sleep 61", confirm_spend=True)
+    assert out.phase == "needs_confirmation" and out.reason == "envelope_exhausted", out
+    assert "cannot be read as a figure" in out.notice and f"cancel('{first.envelope.envelope_id}'" in out.notice
+    assert "Nothing was submitted" in out.notice and len(jobs_world.sched.calls("sbatch")) == 1
+
+
+async def test_a_block_against_a_hold_the_ledger_cannot_read_is_answered_in_words(jobs_world, monkeypatch):
+    """Block admission's answer: it had said "inf of 10 is held". Red on 2816d9c (the words)."""
+    from hpc_bridge import server
+    from tests.test_batch_phase2a import _confirmed
+
+    await _confirmed(jobs_world.app, command="sleep 3600", envelope={"cap": 100})
+    server._shape_runtime(jobs_world.app, "compute").user_endpoint_config["walltime"] = "01:00:00"   # a bounded cost
+    _unreadable_hold(monkeypatch)
+    st = await server._ensure_endpoint_up(jobs_world.app, "compute", confirm_spend=True, partition="main")
+    assert st.status == "needs_confirmation" and "cannot be read as a figure" in (st.notice or ""), st
+    assert "inf of" not in st.notice
+
+
+async def test_a_campaign_against_a_hold_the_ledger_cannot_read_is_answered_in_words(tmp_path, monkeypatch):
+    """open_campaign's answer: it had said "inf of 1000 is held". Red on 2816d9c (the words)."""
+    from tests.test_campaign_phase3a import _open, _opened, _world
+
+    w = _world(tmp_path)
+    await _opened(w.app, envelope={"deadline_hours": 24, "cap": 1000})
+    _unreadable_hold(monkeypatch)
+    out = await _open(w.app)
+    assert out.phase == "needs_confirmation" and out.reason == "envelope_exhausted", out
+    assert "cannot be read as a figure" in out.notice and "inf of" not in out.notice, out.notice
+
+
+@pytest.mark.parametrize("v", [1e300, 1e10, "1e300"], ids=["1e300", "1e10", "'1e300'"])
+def test_a_partition_figure_beyond_any_machine_is_dropped(v):
+    """A billing weight of 1e300 priced a block at inf (`rate_of`), and cores or memory of 1e10 are no node's: read
+    leniently, such a figure is dropped like any that is not usable (models._positive, above a billion). Red on
+    2816d9c."""
+    from hpc_bridge.models import PartitionShape
+
+    p = PartitionShape(name="p", cores=v, memory_gb=v, min_charge_h=v, max_cores_per_job=v,
+                       billing={"cpu": v, "node": 1.0})
+    assert (p.cores, p.memory_gb, p.min_charge_h, p.max_cores_per_job) == (None,) * 4, p
+    assert p.billing == {"node": 1.0}, p
+
+
+@pytest.mark.parametrize("v", [1e300, 1e8], ids=["1e300", "1e8"])
+async def test_run_batch_refuses_a_task_walltime_beyond_any_block(v):
+    """A row's kill time goes into its wrapper as a whole number of seconds: 1e300 is no walltime. Red on 2816d9c."""
+    from hpc_bridge import batch, server
+    from tests.test_batch_phase1 import _batch_app
+
+    app, _rt, runner = await _batch_app()
+    out = await server._run_batch(app, command="echo {x}", rows=[{"x": 1}], task_walltime_s=v)
+    assert out.phase == "refused" and "task_walltime_s" in (out.notice or "") and WALL_BOUND in out.notice, out
+    assert runner.commands == [] and batch.ledger_of(app).batches() == []
+
+
+async def test_open_campaign_refuses_a_task_walltime_beyond_any_block(tmp_path):
+    from tests.test_campaign_phase3a import POOL, _open, _world
+
+    w = _world(tmp_path)
+    out = await _open(w.app, {**POOL, "task_walltime_s": 1e300}, envelope={"deadline_hours": 24, "cap": 1000},
+                      confirm_spend=True)
+    assert out.phase == "refused" and "task_walltime_s" in out.notice and WALL_BOUND in out.notice, out
+
+
+async def test_with_the_registry_down_a_subject_is_told_to_connect_again_once_it_is_back(monkeypatch):
+    """`purdue:anvil` may be a catalogued subject: the advice is main's — connect again once the registry is back —
+    never list_facilities, which needs the same registry. Red on 2816d9c."""
+    from hpc_bridge import binding, server
+    from tests.test_failed_details import HOST, World, _app
+
+    class _Down:
+        async def get(self, machine_id):
+            raise OSError("Search is down for maintenance")
+
+    w, app = World(monkeypatch), _app()
+    monkeypatch.setattr(binding, "make_catalog", lambda: _Down())
+    res = await server._connect_facility(app, "purdue:anvil", ssh_host=HOST)
+    assert res.phase == "failed" and "once the registry is back" in res.notice, res.notice
+    assert "list_facilities" not in res.notice and w.probed == [] and w.built == []
+
+
+@pytest.mark.parametrize("wait", [NAN, INF, 1e300, -INF], ids=["nan", "inf", "1e300", "-inf"])
+async def test_a_node_tasks_poll_waits_a_bounded_time(monkeypatch, wait):
+    """poll_task("hnd-….n"): `bound = float(wait or 0) + CALL_TIMEOUT_S` took NaN or inf as the exchange call's
+    timeout; it is clamped as poll_task's own wait is (at most 600 s, NaN 0). Red on 2816d9c."""
+    import math
+
+    from hpc_bridge import swarm_nodes, swarm_sched
+    from hpc_bridge.agents import Agent
+    from hpc_bridge.profile import Profile
+    from hpc_bridge.server import AppCtx
+    from tests.fakes import FakeFacility
+
+    seen: dict = {}
+
+    class _Exchange:
+        async def call(self, counterpart, op, args, *, timeout):
+            seen.update(timeout=timeout, wait_s=args["wait_s"])
+            return {"refused": "no such ticket"}
+
+    monkeypatch.setattr(swarm_nodes, "exchange_of", lambda app: _Exchange())
+    monkeypatch.setattr(swarm_nodes, "ensure_loop", lambda app: None)
+    monkeypatch.setattr(swarm_nodes, "_check_handle",
+                        lambda app, agent, h: ({}, {"id": "swm-0123456789ab"}, {"counterpart": "cp"}))
+    app = AppCtx(facility=FakeFacility(), profile=Profile())
+    await swarm_nodes.poll(app, Agent(id="conv-1"), "hnd-0123456789ab.1", wait)
+    assert math.isfinite(seen["timeout"]) and 0 < seen["timeout"] <= 600 + swarm_sched.CALL_TIMEOUT_S, seen
+    assert 0 <= seen["wait_s"] <= 60, seen

@@ -91,6 +91,9 @@ ENV_ID = re.compile(r"^env-[0-9a-f]{12}$")
 DEFAULT_DEADLINE_H = 24.0
 MAX_DEADLINE_H = 168.0
 MAX_TASKS = 10_000
+# The most an agent may ask a budget to hold — an envelope's cap, a swarm's — in node-hours or billing units: no
+# allocation reaches a billion, and a figure past it is no budget (1e307 overflowed every display: review round 1)
+MAX_CAP = 1e9
 UNIT = resources.BILLING_UNITS
 NODE_HOURS = resources.NODE_HOURS
 
@@ -171,6 +174,15 @@ def close_words(e: dict[str, Any]) -> str:
             "and what it holds runs on.")
 
 
+def unreadable_hold(e: dict[str, Any]) -> str:
+    """Why envelope `e` admits nothing when the ledger cannot read what it holds as a figure (a job record that is not
+    a finite number, which an earlier version could leave): `Ledger.reserve_job` fails closed, and the answer says so
+    — never `inf of 10 is held` (review round 1 of 2816d9c)."""
+    return (f"Envelope {e['id']} admits nothing more: what it holds cannot be read as a figure (a job record that is "
+            f"not a finite number, which an earlier version could leave). Ask the user to close it — "
+            f"cancel('{e['id']}', 'drain'): what it holds runs on — and to approve a new envelope for this work.")
+
+
 def unit_mismatch(e: dict[str, Any], unit: str) -> str | None:
     """Why a cost in `unit` cannot be counted in envelope `e`, or None: node-hours and billing units are not one count,
     so neither is ever added to an envelope of the other, nor converted (review 2026-12: one rate rule)."""
@@ -233,20 +245,28 @@ def iso_utc(t: float | None) -> str | None:
 
 
 def fig(x: float) -> str:
-    """A figure as an answer says it: at most 2 decimals, a whole number without any."""
+    """A figure as an answer says it: at most 2 decimals, a whole number without any, never an exponent. Total: a
+    figure that is not finite is said as it is (`inf`, `nan`), never a raise."""
+    x = float(x)
+    if not math.isfinite(x):
+        return str(x)
     return f"{x:.2f}".rstrip("0").rstrip(".") if abs(x - round(x)) > 1e-9 else f"{round(x):d}"
 
 
 def _up(x: float, nd: int = 4) -> float:
-    """`x` rounded UP to `nd` decimals: what a job needs, a cap proposed for it — never shown below what it is."""
+    """`x` rounded UP to `nd` decimals: what a job needs, a cap proposed for it — never shown below what it is. Total:
+    a figure that cannot be scaled (not finite, or too large: above about 1.8e306 at 2 decimals) is answered as it is,
+    unrounded, never a raise — a display reads `inf` or the whole figure (review round 1 of 2816d9c)."""
     q = 10 ** nd
-    return math.ceil(float(x) * q - 1e-6) / q
+    scaled = float(x) * q
+    return math.ceil(scaled - 1e-6) / q if math.isfinite(scaled) else float(x)
 
 
 def _down(x: float, nd: int = 4) -> float:
-    """`x` rounded DOWN to `nd` decimals: what remains — never shown above what it is."""
+    """`x` rounded DOWN to `nd` decimals: what remains — never shown above what it is. Total, as `_up`."""
     q = 10 ** nd
-    return math.floor(float(x) * q + 1e-6) / q
+    scaled = float(x) * q
+    return math.floor(scaled + 1e-6) / q if math.isfinite(scaled) else float(x)
 
 
 def fig_up(x: float) -> str:
@@ -1325,12 +1345,20 @@ def _over_ceiling(app: AppCtx, accounts: list[str], unit: str, cap: float, *,
     return _ceiling_refusal(top, open_caps, cap, unit, clash)
 
 
+OPEN_NOT_FINITE = ("an envelope open on this facility and account counts a cap or a hold that is not a finite number "
+                   "(an earlier version could store one), so nothing fits under the ceiling until it is closed: "
+                   "status() lists the envelopes, and cancel('env-…', 'drain') closes one")
+
+
 def _ceiling_refusal(top: float, open_caps: float, cap: float, unit: str, clash: str | None = None) -> JobStatus:
     head = (f"Refused: the operator's ceiling HPC_BRIDGE_ENVELOPE_MAX is {fig(top)} {ceiling_unit()} for the SUM of "
             "open envelopes on this facility and account")
     if clash is not None:
         return JobStatus(phase="refused", reason="envelope_ceiling",
                          notice=f"{head}; {clash}. Nothing was submitted.")
+    if not math.isfinite(open_caps):   # a leftover envelope at cap inf (main's cap-raise yes): no figure fits, said so
+        return JobStatus(phase="refused", reason="envelope_ceiling",
+                         notice=f"{head}; {OPEN_NOT_FINITE}. Nothing was submitted.")
     left = max(0.0, top - open_caps)
     return JobStatus(phase="refused", reason="envelope_ceiling",
                      notice=(f"{head}; {fig(open_caps)} is open already, so {fig_down(left)} is left under it and an "
@@ -1340,13 +1368,17 @@ def _ceiling_refusal(top: float, open_caps: float, cap: float, unit: str, clash:
 
 def check_envelope(req: EnvelopeRequest) -> None:
     """An envelope's figures as the agent sent them (submit_job's and open_campaign's): a cap or deadline_hours that is
-    not a finite number is refused by name (JobRefusal), before anything is read or proposed. NaN compares False with
-    anything, so a NaN cap had opened an envelope that admitted every job; an infinite one bounded nothing."""
+    not a finite number, or a cap past any allocation (MAX_CAP), is refused by name (JobRefusal), before anything is
+    read or proposed. On main a NaN or infinite cap raised while its figures were said, and a yes raising an open
+    envelope's cap to inf stored it — an envelope that then admitted every job; 1e307 overflowed every display."""
+    cap_words = f"the most the envelope may hold, in the facility's unit (the terms name it), at most {fig(MAX_CAP)}"
     for name, v, allowed in (
-            ("cap", req.cap, "the most the envelope may hold, in the facility's unit (the terms name it)"),
+            ("cap", req.cap, cap_words),
             ("deadline_hours", req.deadline_hours, f"hours, more than 0 and at most {int(MAX_DEADLINE_H)}")):
         if v is not None and not math.isfinite(float(v)):
             raise JobRefusal(f"{name} {v!r} is not a finite number: {allowed}")
+    if req.cap is not None and float(req.cap) > MAX_CAP:
+        raise JobRefusal(f"cap {req.cap!r} is more than any allocation holds: {cap_words}")
 
 
 def _deadline_hours(req: EnvelopeRequest) -> float:
@@ -1805,6 +1837,8 @@ def rebind_on_yes(app: AppCtx, e: dict[str, Any], cap: float | None) -> JobStatu
                                      ceiling=top, ceiling_unit=top_unit)
     except EnvelopeCeiling as exc:
         return _ceiling_refusal(exc.ceiling, exc.open_caps, cap or 0.0, unit, exc.clash)
+    except EnvelopeClosed as exc:   # the ledger's backstop: a cap that is not a finite number is never taken over
+        return JobStatus(phase="refused", reason="invalid", notice=f"Refused: {exc}.")
     return None
 
 
@@ -1815,13 +1849,19 @@ async def offer_again(app: AppCtx, e: dict[str, Any], *, need: float, basis: str
     await tick(app, envelope_ids=[e["id"]])
     e = _ledger(app).envelope(e["id"]) or e
     info = envelope_info(app, e)
+    if math.isfinite(float(e["cap"])):
+        left = (f"It has {fig_down(info.remaining)} of {fig_up(info.cap)} {info.unit} left (spent {fig(info.spent)}, "
+                f"committed {fig(info.committed)})")
+        yes = f"On the user's yes call {call} again with confirm_spend=True."
+    else:   # a cap-raise yes on main could store inf: never taken over at it (review round 1 of 2816d9c)
+        left = (f"Its cap is not a finite number (an earlier version could store one), so it is never taken over at "
+                f"it (spent {fig(info.spent)}, committed {fig(info.committed)} {info.unit})")
+        yes = (f"On the user's yes call {call} again with confirm_spend=True and the cap they name "
+               f"(envelope={{cap: …}}, at most {fig(MAX_CAP)}), or the user closes it: cancel('{e['id']}', 'drain').")
     return e, info, (f"Envelope {e['id']} was approved in an earlier session (a server that is gone): this session "
-                     f"must ask the user again before it admits anything. It has {fig_down(info.remaining)} of "
-                     f"{fig(info.cap)} {info.unit} left (spent {fig(info.spent)}, committed {fig(info.committed)}), "
+                     f"must ask the user again before it admits anything. {left}, "
                      f"deadline {info.deadline}; what still bills: {_bills_note(info, inside=_holds_block(app, e))}. "
-                     f"This {what} needs "
-                     f"{fig_up(need)} ({basis}). On the user's yes call {call} again with confirm_spend=True. "
-                     f"{nothing}")
+                     f"This {what} needs {fig_up(need)} ({basis}). {yes} {nothing}")
 
 
 def take_offer(app: AppCtx, e: dict[str, Any], cap: float | None, agent_id: str,
@@ -1832,6 +1872,12 @@ def take_offer(app: AppCtx, e: dict[str, Any], cap: float | None, agent_id: str,
     changes."""
     if (why := exclusion_refusal(app, e, exclude)) is not None:
         return JobStatus(phase="refused", reason="invalid", notice=f"Refused: {why}. {nothing}")
+    if cap is None and not math.isfinite(float(e["cap"])):   # never taken over at a cap that bounds nothing
+        return JobStatus(phase="refused", reason="invalid", notice=(
+            f"Refused: envelope {e['id']}'s cap is not a finite number (an earlier version could store one), so it is "
+            "not taken over at it. The user's yes names a cap (envelope={cap: …}, at most "
+            f"{fig(MAX_CAP)}), or the user closes it: cancel('{e['id']}', 'drain'), and what it holds runs on. "
+            f"{nothing}"))
     if (refused := rebind_on_yes(app, e, cap)) is not None:
         return refused
     if exclude:
@@ -1891,6 +1937,9 @@ async def _admit(app: AppCtx, e: dict[str, Any], spec: Spec, *, confirm_spend: b
     except EnvelopeExhausted as exc:
         led.update_envelope(e["id"], state="exhausted")
         info = envelope_info(app, led.envelope(e["id"]) or e)
+        if not math.isfinite(exc.held):   # the ledger failed closed on a hold it cannot read: said, never a figure
+            return JobStatus(phase="needs_confirmation", reason="envelope_exhausted", terms=terms, envelope=info,
+                             notice=f"{unreadable_hold(e)} Nothing was submitted.")
         return JobStatus(phase="needs_confirmation", reason="envelope_exhausted", terms=terms, envelope=info,
                          notice=(f"Envelope {e['id']} is exhausted for this job: {fig_up(exc.held)} of {fig(exc.cap)} "
                                  f"{info.unit} is held and this job needs {fig_up(exc.need)} ({spec.basis}); "
@@ -3027,6 +3076,9 @@ async def block_admission(app: AppCtx, shape: str, *, partition: str | None, acc
                                  source="pool_block", walltime_s=wall, rate=rate, min_charge_h=min_h,
                                  deadline=float(e["deadline"]))
     except EnvelopeExhausted as exc:
+        if not math.isfinite(exc.held):   # the ledger failed closed on a hold it cannot read: said, never a figure
+            return EndpointStatus(status="needs_confirmation", block_state="cold", endpoint_id=app.state.endpoint_id,
+                                  notice=f"This block is not admitted: {unreadable_hold(e)} Nothing was started.")
         info = envelope_info(app, _ledger(app).envelope(e["id"]) or e)
         ways = "".join(f"{w}, " for w in _cheaper_blocks(app, e, uec, p, wall, left=exc.cap - exc.held))
         return EndpointStatus(status="needs_confirmation", block_state="cold", endpoint_id=app.state.endpoint_id,

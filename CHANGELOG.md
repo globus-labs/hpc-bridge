@@ -41,34 +41,56 @@ installed plugin only when that version changes); git tags mark releases.
     `│ ✔  this request   Globus echoed this swarm's nonce │`, then `✔ Confirmed: swarm swm-… on the terms above. …`.
 
 ### Fixed
-- **A number that is not finite (NaN, inf, -inf) is refused wherever an agent's number enters** (proofs
-  `tests/test_validate_agent_inputs.py`, 72 of its 146 tests red on cd3a33d; vault `Concepts/Cost control.md`). NaN
-  compares False with anything, so `cap="nan"` passed open_swarm's cap check and the operator's ceiling: with
-  `HPC_BRIDGE_ENVELOPE_MAX=1`, `open_swarm(cap="nan")` answered `needs_confirmation` and the user's screen said
-  `cap nan node-hours`.
+- **A number that is not finite (NaN, inf, -inf), or past any allocation, is refused wherever an agent's number
+  enters** (proofs `tests/test_validate_agent_inputs.py`, 72 of its 146 first tests red on cd3a33d, and review round
+  1's 41 red on 2816d9c; vault `Concepts/Cost control.md`). NaN compares False with anything, so `cap="nan"` passed
+  open_swarm's cap check and the operator's ceiling: with `HPC_BRIDGE_ENVELOPE_MAX=1`, `open_swarm(cap="nan")`
+  answered `needs_confirmation` and the user's screen said `cap nan node-hours`.
   - `open_swarm(cap=nan|inf|-inf)`: was `needs_confirmation` for nan (and for inf with no ceiling set; -inf was refused
     as below the worst case). Now `refused`, reason `invalid`: "cap nan is not a finite number: the most the swarm may
-    bill, in node-hours, at least … (one job's worst case). Nothing was recorded." `deadline_hours` says "is not a
-    finite number" too (it was refused as out of range).
-  - `submit_job` and `open_campaign` with `envelope={"cap": nan|inf|-inf}`: the yes opened the envelope at cap NaN
-    (SQLite keeps it as NULL) or inf, and it admitted every job; -inf raised `OverflowError`. Now `refused`, `invalid`:
-    "envelope: cap nan is not a finite number: the most the envelope may hold, in the facility's unit (the terms name
-    it)", before anything is read or proposed (`jobs.check_envelope`; `deadline_hours` likewise).
+    bill, in node-hours, at least … (one job's worst case) and at most 1000000000. Nothing was recorded."
+    `deadline_hours` says "is not a finite number" too (it was refused as out of range).
+  - `submit_job` and `open_campaign` with `envelope={"cap": nan|inf|-inf}`: the call raised (`ValueError` or
+    `OverflowError` while its figures were said) and wrote nothing — `envelope.cap` is NOT NULL, so a first yes never
+    stored one. A yes RAISING an open envelope's cap to inf did store it, and that envelope then admitted every job
+    (each sbatch'd, then the answer raised `OverflowError`, so an agent that retried submitted again). Now `refused`,
+    `invalid`: "envelope: cap nan is not a finite number: the most the envelope may hold, in the facility's unit (the
+    terms name it), at most 1000000000", before anything is read or proposed (`jobs.check_envelope`;
+    `deadline_hours` likewise).
+  - **The bounds** (review round 1): a cap — an envelope's or a swarm's — is at most 1,000,000,000 node-hours or
+    billing units (`jobs.MAX_CAP`): `cap=1e307` had made `open_swarm` answer `OverflowError` after recording the swarm,
+    and `submit_job` overflow in its proposal; `1e10` was taken. A task walltime (`run_batch`'s and a campaign pool's
+    `task_walltime_s`) is at most 10,000,000 s, about 116 days (`row_engine.MAX_TASK_WALLTIME_S`). A facility's
+    partition figures — cores, GB, GPUs, nodes, hours, a billing weight — are read up to 1,000,000,000
+    (`models.READ_MAX`); past it, as for an infinity (`inf`, `"1e999"`), the figure is dropped like any that is not
+    usable: a billing weight of 1e300 had priced a block at inf, and an infinite count raised `OverflowError`.
   - `open_campaign(pool={"task_walltime_s": inf})` raised `OverflowError`; now "invalid task_walltime_s inf: a finite
-    number of seconds, more than 0". `run_batch(task_walltime_s=inf)` recorded rows no kill would end where the block's
-    walltime was not known; now "task_walltime_s inf is not allowed: a finite number of seconds, more than 0" (nan and
-    -inf were refused as "must be more than 0 seconds").
-  - A facility's partition figures (details=, discovery): an infinity (`inf`, `"1e999"`) is dropped like any figure
-    that is not usable (`models._positive`). Kept, it priced a block at inf, and a count raised `OverflowError`.
+    number of seconds, more than 0 and at most 10000000 (about 116 days)". `run_batch(task_walltime_s=inf)` recorded
+    rows no kill would end where the block's walltime was not known; now refused the same way (nan and -inf were
+    refused as "must be more than 0 seconds").
+  - **No figure makes a display raise** (review round 1): `jobs._up`, `_down`, `fig`, `fig_up` and `fig_down` (and
+    the handoff's `_up`) are total — a figure too large to scale (above about 1.8e306) or not finite is said unrounded
+    (`inf`, or the whole number), never an exponent, never a raise.
   - Already refused on main, and now pinned by tests: ensure_endpoint_up's, submit_job's and run_batch's sizes,
     open_swarm's `dead_man_minutes`, a pool's `max_idletime` and `memory_gb`, export_handoff's `expires_hours` and
     config figures, and `HPC_BRIDGE_ENVELOPE_MAX=nan|inf|-inf` (fails closed, #284). status's `wait_s` and poll_task's
     `wait` clamp NaN to 0.
-  - Where caps are compared, a figure that slipped in (a row recorded before) fails closed:
-    `swarm_sched.ceiling_refusal` refuses a cap that is not finite, ceiling or not, and compares as `not open + cap <=
-    ceiling`. `Ledger.add_envelope`, `set_cap` and `rebind_envelope` raise `ValueError` on such a cap. `reserve_job`
-    raises on such a worst case (a -inf one had made the hold -inf, room for everything after it). An envelope whose
-    hold is not finite holds everything (`envelope_hold` answers inf).
+  - Where caps are compared, a figure that slipped in (a row recorded before) fails closed, and the answer says so in
+    words:
+    - `swarm_sched.ceiling_refusal` refuses a cap that is not finite or past `MAX_CAP`, ceiling or not, compares as
+      `not open + cap <= ceiling`, and says its figures as the screen does (`{open_caps:g}` had read `2e+06`).
+    - `Ledger.add_envelope`, `set_cap` and `rebind_envelope` raise `ValueError` on a new cap that is not finite.
+    - An envelope whose stored cap is not finite (main's cap-raise yes) admits nothing (`reserve_job`:
+      `EnvelopeClosed`, "its cap is not a finite number …: close it with cancel('env-…', 'drain')"), and is never taken
+      over at it: offered again, its question says so, a yes at its own cap is refused, and a yes naming a cap takes
+      it over at that cap. With a ceiling set, its inf share makes another proposal `envelope_ceiling` in words (it had
+      raised in `fig(inf)`).
+    - `reserve_job` raises on a worst case that is not finite (a -inf one had made the hold -inf, room for everything
+      after it). An envelope whose hold is not finite holds everything (`envelope_hold` answers inf), and submit_job,
+      a block's admission and open_campaign answer `envelope_exhausted` saying what it holds cannot be read as a
+      figure and how to close it (submit_job's had raised in `fig_up(inf)`; the others had said "inf of 10 is held").
+  - A node task's `poll_task` wait (`swarm_nodes.poll`) is clamped as poll_task's own is, at most 600 s, NaN 0: the
+    exchange call's timeout had been `wait + 10 s` as given.
 - **A facility name of your own follows the catalog id rule, checked at connect** (vault `Modules/connect.md`). A
   bring-your-own facility's name becomes its catalog id and a swarm's terms' `facility`. A name padded with spaces
   folds on the confirm screen into lines that read as extra "worst case …" / "cap …" rows.
@@ -80,8 +102,8 @@ installed plugin only when that version changes); git tags mark releases.
     letter or a digit, at most 64 characters (e.g. my-cluster). Call connect_facility again with such a name (a
     catalogued facility: its id from list_facilities). Nothing was started."
   - Every registry id and alias passes; a subject (`purdue:anvil`) resolves through the registry before the rule is
-    asked. With the registry unreadable, the refusal says that first (the name was not looked up), and nothing is
-    probed. `CatalogEntry`'s id check uses `fullmatch`.
+    asked. With the registry unreadable, the refusal says so first with main's advice — connect_facility again once
+    the registry is back — and nothing is probed. `CatalogEntry`'s id check uses `fullmatch`.
   - Records: a facility proven under a name outside the rule (only a trailing newline could have been) is reached
     under a new name; its cached config is keyed by its SSH host, so a connect with that host finds it. Envelopes,
     jobs, swarms and block records kept under the old name are not read under the new one.
@@ -91,8 +113,8 @@ installed plugin only when that version changes); git tags mark releases.
   133.333` and `1.23456e+06` where the screen said `133.34` and `1234564`. It now says `worst case 133.34 node-hours,
   cap 133.34 node-hours` (`swarm.amount`, which the screen uses too), and so does its open answer (`cap …`). A
   handoff's question said its canary's and its pool's costs with `:g` (`1.23456e+06`). The envelope a job or a
-  campaign proposes said its cap rounded to the nearest cent (an agent's own 133.3349 read 133.33). Both now round
-  UP to 2 decimals.
+  campaign proposes, and the one an earlier session's envelope is offered again with, said its cap rounded to the
+  nearest cent (an agent's own 133.3349 read 133.33). All now round UP to 2 decimals.
 - **The confirm screen on a terminal that cannot print its characters.** On latin-1 with `FORCE_COLOR` it raised
   `UnicodeEncodeError` on "…". Its marks now have ASCII stand-ins where the encoding cannot print them: ✔ `OK`, ✘
   `X`, … `...`, the rule and the dash `-`, and × · where even latin-1 is not the encoding. Rich draws the boxes in

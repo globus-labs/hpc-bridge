@@ -55,6 +55,11 @@ WATCH_GROW_SHARE = 10
 # thousands of threads), and the runnable counts reach the results directory every this many looks and at the end
 WATCH_THREAD_CAP = 256
 WATCH_FLUSH_LOOKS = 30
+# The most seconds one row may run (run_batch's and a campaign's task_walltime_s): about 116 days, past any block's
+# walltime. The wrapper's kill time is a whole number of seconds in its script: 1e300 is none (review round 1).
+MAX_TASK_WALLTIME_S = 10_000_000
+TASK_WALLTIME_WORDS = (f"a finite number of seconds, more than 0 and at most {MAX_TASK_WALLTIME_S} (about 116 days): "
+                       "the most one row may run")
 # The longest the wrapper holds its worker past task_walltime_s, by its own arithmetic: the watcher sees the deadline
 # within one poll, TERMs the group and waits the kill grace before KILL; the cleanup then waits the kill grace again,
 # KILLs, and gives the stream readers the reader grace twice (review round 2: 7 s had been assumed, 14 s measured).
@@ -483,9 +488,8 @@ def validate(command: Any, rows: Any, task_walltime_s: Any) -> tuple[str, list[A
         wall = float(task_walltime_s)
     except (TypeError, ValueError):
         raise BatchRefusal("task_walltime_s is required: the most seconds one row may run") from None
-    if not math.isfinite(wall) or not wall > 0:   # inf: no row's kill would ever come
-        raise BatchRefusal(f"task_walltime_s {task_walltime_s!r} is not allowed: a finite number of seconds, more "
-                           "than 0 (the most one row may run)")
+    if not math.isfinite(wall) or not 0 < wall <= MAX_TASK_WALLTIME_S:   # inf: no row's kill would ever come
+        raise BatchRefusal(f"task_walltime_s {task_walltime_s!r} is not allowed: {TASK_WALLTIME_WORDS}")
     for i, r in enumerate(rows):
         substitute(command, r, i, names)   # a field some rows lack is refused here, before anything is recorded
     return command, rows, wall, names

@@ -527,8 +527,8 @@ def parse_pool(raw: Any) -> PoolSpec:
         raise PoolRefusal("task_walltime_s is required: the most seconds one row of the campaign may run (it fixes the "
                           "pool's drain_period)")
     tws = _num(tw)
-    if tws is None or not tws > 0:
-        raise PoolRefusal(f"invalid task_walltime_s {tw!r}: a finite number of seconds, more than 0")
+    if tws is None or not 0 < tws <= row_engine.MAX_TASK_WALLTIME_S:
+        raise PoolRefusal(f"invalid task_walltime_s {tw!r}: {row_engine.TASK_WALLTIME_WORDS}")
     nodes = raw.get("nodes", 1)
     if nodes is None:
         nodes = 1
@@ -1412,6 +1412,9 @@ async def _open_in(app: AppCtx, e: dict[str, Any], plan: _Plan, *, limit_blocks:
                         deadline=float(e["deadline"]), blocks=plan.spec.max_blocks, limit_blocks=limit_blocks)
     except EnvelopeExhausted as exc:
         info = jobs.envelope_info(app, led.envelope(e["id"]) or e)
+        if not math.isfinite(exc.held):   # the ledger failed closed on a hold it cannot read: said, never a figure
+            return CampaignResult(phase="needs_confirmation", reason="envelope_exhausted", terms=plan.terms,
+                                  envelope=info, notice=f"{jobs.unreadable_hold(e)} Nothing was opened.")
         smaller = "for a smaller pool (fewer max_blocks) or " if plan.spec.max_blocks > 1 else ""   # none below 1
         return CampaignResult(phase="needs_confirmation", reason="envelope_exhausted", terms=plan.terms, envelope=info,
                               notice=(f"This campaign does not fit envelope {e['id']}, which binds everything "

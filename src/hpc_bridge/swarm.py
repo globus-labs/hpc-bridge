@@ -217,9 +217,12 @@ def terms_for(app: AppCtx, *, agents: Any, walltime: Any, nodes_per_agent: Any =
         except (TypeError, ValueError):
             raise SwarmRefusal("invalid", f"cap {cap!r} must be a number in {unit}") from None
         one = worst / n_jobs   # what the envelope reserves for one job, rounded up (swarm_sched: worst_case / jobs)
+        allowed = (f"the most the swarm may bill, in {unit}, at least {jobs.fig_up(one)} (one job's worst case) and at "
+                   f"most {jobs.fig(jobs.MAX_CAP)}")
         if not math.isfinite(cap_v):   # NaN compares False with anything, so it passed the check below and the ceiling
-            raise SwarmRefusal("invalid", f"cap {cap!r} is not a finite number: the most the swarm may bill, in "
-                               f"{unit}, at least {jobs.fig_up(one)} (one job's worst case)")
+            raise SwarmRefusal("invalid", f"cap {cap!r} is not a finite number: {allowed}")
+        if cap_v > jobs.MAX_CAP:   # no allocation is that large (1e307 overflowed every display: review round 1)
+            raise SwarmRefusal("invalid", f"cap {cap!r} is more than any allocation holds: {allowed}")
         if cap_v < one - 1e-9:
             raise SwarmRefusal("invalid", f"cap {cap_v:g} is below one job's worst case ({jobs.fig_up(one)} {unit}, "
                                "what the swarm's envelope reserves for it): no job could ever start under it — ask "
