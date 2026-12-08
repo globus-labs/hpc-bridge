@@ -413,7 +413,10 @@ async def test_at_its_deadline_a_running_swarm_drains_and_never_qdels_at_once(tm
     try:
         await _on(w, W1, h, f"trap 'echo TERM >> {m}; exit 0' TERM; while :; do sleep 0.1; done")
         if path == "in_process":
-            w.app.swarms[sid]["deadline_at"] = time.time() - 1                    # its verified time is up
+            # its verified time is up: on the real clock (swarm._held reads it) and on the world's, which counts the
+            # drain's grace (the world's lags the real one by the setup: under load, a real-clock deadline left the
+            # grace unpassed after GRACE_S + 1)
+            w.app.swarms[sid]["deadline_at"] = min(time.time(), w.clock.t) - 1
             await _as(w.app, W1, "ensure_endpoint_up", shape="compute", confirm_spend=True)
         else:
             con = sqlite3.connect(_ledger().path)

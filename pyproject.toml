@@ -11,7 +11,7 @@ dependencies = ["mcp>=1.28.1,<2", "pydantic>=2", "pyyaml>=6", "globus-sdk>=4.4,<
                 "psutil>=5.9,<8"]  # psutil: process liveness and start time, and the state dir's filesystem type (the ledger's lease and local-disk check; the user's ruling, 2026-12-03); <8 because `uvx --from git+…` ignores uv.lock, so a new major would reach users untested (globus-compute-endpoint caps it at <8 too)  # academy-py: the exchange a swarm's nodes are reached through (the user's ruling, 2026-12-02: required, not an extra); pinned to the version the counterpart's venv installs on the nodes (swarm_sched.ACADEMY) — bump both, then `uv lock`  # the SDK is imported at module load (credentials/remote): core, not optional; pinned to the version the registry facilities were proven with — `uvx --from git+…` ignores uv.lock, so an uncapped SDK reached every such user untested (4.18 vs a 4.16 lock, 2026-10-09); hpc-bridge-registry-health flags the gap  # mcp<2: 2.x renames FastMCP/MCPServer + the import path (planned migration); >=1.28.1 = the WebSocket advisory fix
 
 [project.optional-dependencies]
-dev = ["pytest>=8.4", "pytest-asyncio>=0.23", "ruff>=0.16",
+dev = ["pytest>=8.4", "pytest-asyncio>=0.23", "ruff>=0.16", "pytest-xdist>=3.6",
        "agent-client-protocol==0.9.0"]   # the ACP client the agentic harness drives hermes/Claude Code with — real-schema tests; SAME pin as agentic/Dockerfile  # pytest-asyncio 1.4 needs pytest>=8.4
 integration = [
     # The endpoint daemon (local provisioning) is Unix-only — it pulls pyprctl +
@@ -55,7 +55,8 @@ asyncio_default_fixture_loop_scope = "function"  # unset -> a PytestDeprecationW
 testpaths = ["tests"]
 markers = ["real_catalog: the test may build the real catalog (the hermetic tier forbids the live registry by default)",
            "real_gap: the stop's login-node evidence keeps its real gap between its two samples (3 s)",
-           "client_view: the test models the client's ssh config (`ssh -G`) and TCP reachability itself"]
+           "client_view: the test models the client's ssh config (`ssh -G`) and TCP reachability itself",
+           "real_control_budget: the SSH control dir keeps the real path-length budget (its short-path fallback)"]
 
 [tool.ruff]
 line-length = 120

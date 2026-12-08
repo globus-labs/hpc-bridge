@@ -23,9 +23,23 @@ _REAL_GC = {str(Path.home() / ".globus_compute"), os.path.realpath(Path.home() /
 _GC_EVENTS = frozenset({"open", "sqlite3.connect", "os.mkdir", "os.rmdir", "os.listdir", "os.scandir", "os.remove",
                         "os.rename", "os.chmod", "os.utime", "os.truncate", "shutil.rmtree", "shutil.copyfile"})
 _GC_TOUCHED: list[tuple[str, str]] = []
+# ...and the fixed SSH control dirs the product falls back to when a state dir's path is too long for a socket
+# (config._short_control_dir: ~/.hpc-bridge/cm, else /tmp/hpcb-cm-<uid>): the developer's own, which a live server's
+# ControlMaster sockets use and every pytest-xdist worker would share. PREVENTED: `_isolate_hpc_bridge_state` keeps
+# each test's control dir in its own state dir. DETECTED: the same audit hook, failing the session at its end
+# (`_never_the_real_control_dir`; found 2026-12-08: 38 tests made and chmod-ed the real ~/.hpc-bridge/cm).
+_REAL_CM = {str(Path.home() / ".hpc-bridge" / "cm"), os.path.realpath(Path.home() / ".hpc-bridge" / "cm")}
+if hasattr(os, "getuid"):
+    _REAL_CM |= {f"/tmp/hpcb-cm-{os.getuid()}", os.path.realpath(f"/tmp/hpcb-cm-{os.getuid()}")}
+_CM_TOUCHED: list[tuple[str, str]] = []
 
 os.environ["HPC_BRIDGE_TEST_GUARD"] = "1"
 os.environ.setdefault("HPC_BRIDGE_STATE_DIR", tempfile.mkdtemp(prefix="hpcb-test-state-"))
+# Under pytest-xdist (`-n auto`) every worker inherits the same HPC_BRIDGE_STATE_DIR: each takes a subdirectory of its
+# own (gw0, gw1, ...), set here before anything opens the state dir, so no two workers share a file, a lock or a ledger.
+if _worker := os.environ.get("PYTEST_XDIST_WORKER"):
+    os.environ["HPC_BRIDGE_STATE_DIR"] = os.path.join(os.environ["HPC_BRIDGE_STATE_DIR"], _worker)
+    os.makedirs(os.environ["HPC_BRIDGE_STATE_DIR"], mode=0o700, exist_ok=True)
 # The reach tools are opt-in (config.reach, read once as hpc_bridge.server is imported): the unit tier's `server.mcp`
 # registers every tool, since many tests call the reach tools through it. tests/test_reach_opt_in.py builds servers of
 # its own to test the default, reach off. An AppCtx a test builds is reach off (its default) unless the test says so.
@@ -36,8 +50,9 @@ os.environ["HPC_BRIDGE_USER_DIR"] = _SCRATCH_GC
 atexit.register(shutil.rmtree, _SCRATCH_GC, True)
 
 
-def _gc_hit(event: str, args: tuple) -> str | None:
-    """The path under the real Globus Compute dir that this audit event touches, or None (pure: records nothing)."""
+def _gc_hit(event: str, args: tuple, roots: set[str] = _REAL_GC) -> str | None:
+    """The path under one of `roots` (the real Globus Compute dir unless told) that this audit event touches, or None
+    (pure: records nothing)."""
     if event not in _GC_EVENTS or not args or not isinstance(args[0], str | bytes | os.PathLike):
         return None
     try:
@@ -45,12 +60,14 @@ def _gc_hit(event: str, args: tuple) -> str | None:
         p = p if os.path.isabs(p) else os.path.abspath(p)
     except (TypeError, ValueError, OSError):
         return None
-    return p if any(p == r or p.startswith(r + os.sep) for r in _REAL_GC) else None
+    return p if any(p == r or p.startswith(r + os.sep) for r in roots) else None
 
 
 def _gc_audit(event: str, args: tuple) -> None:
     if event in _GC_EVENTS and (p := _gc_hit(event, args)) is not None:
         _GC_TOUCHED.append((event, p))
+    if event in _GC_EVENTS and (p := _gc_hit(event, args, _REAL_CM)) is not None:
+        _CM_TOUCHED.append((event, p))
 
 
 sys.addaudithook(_gc_audit)
@@ -62,8 +79,14 @@ def _never_the_real_globus_compute_store():
     assert not _GC_TOUCHED, f"tests touched the real Globus Compute dir: {sorted(set(_GC_TOUCHED))[:10]}"
 
 
+@pytest.fixture(autouse=True, scope="session")
+def _never_the_real_control_dir():
+    yield
+    assert not _CM_TOUCHED, f"tests touched the real SSH control dir: {sorted(set(_CM_TOUCHED))[:10]}"
+
+
 @pytest.fixture(autouse=True)
-def _isolate_hpc_bridge_state(monkeypatch, tmp_path):
+def _isolate_hpc_bridge_state(monkeypatch, tmp_path, request):
     """Point ALL of hpc-bridge's local state — the whole ~/.hpc-bridge tree: `endpoints.json`
     (login-node pins), `facilities.json` (the local-discovery cache), the record of sent checks and the SSH
     control-socket dir — at a per-test tmp dir. So no test reads stale entries or WRITES into the developer's real
@@ -78,6 +101,13 @@ def _isolate_hpc_bridge_state(monkeypatch, tmp_path):
     gc = str(tmp_path / "globus-compute")
     monkeypatch.setenv("GLOBUS_COMPUTE_USER_DIR", gc)
     monkeypatch.setenv("HPC_BRIDGE_USER_DIR", gc)
+    # ...and the SSH control dir with the state: every tmp_path is too long for a socket's path, so the product would
+    # take its fixed fallback (~/.hpc-bridge/cm, else /tmp/hpcb-cm-<uid>; `_REAL_CM` above). With the length budget
+    # lifted the control dir stays this test's own; a test of the fallback itself is marked `real_control_budget`.
+    if not request.node.get_closest_marker("real_control_budget"):
+        from hpc_bridge import config
+
+        monkeypatch.setattr(config, "_CONTROL_PATH_BUDGET", 10_000)
     yield
     from hpc_bridge import warmth
 
