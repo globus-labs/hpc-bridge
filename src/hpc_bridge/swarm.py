@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import re
 import secrets
@@ -187,6 +188,9 @@ def terms_for(app: AppCtx, *, agents: Any, walltime: Any, nodes_per_agent: Any =
         deadline = wall_h if deadline_hours is None else float(deadline_hours)
     except (TypeError, ValueError):
         raise SwarmRefusal("invalid", f"deadline_hours {deadline_hours!r} must be a number of hours") from None
+    if not math.isfinite(deadline):
+        raise SwarmRefusal("invalid", f"deadline_hours {deadline_hours!r} is not a finite number: hours, more than 0 "
+                           f"and at most {MAX_DEADLINE_H:g}")
     if not 0 < deadline <= MAX_DEADLINE_H:
         raise SwarmRefusal("invalid", f"deadline_hours {deadline:g} is outside what a swarm may run: more than 0, at "
                            f"most {MAX_DEADLINE_H:g} h (the life of the exchange token its nodes use)")
@@ -213,6 +217,9 @@ def terms_for(app: AppCtx, *, agents: Any, walltime: Any, nodes_per_agent: Any =
         except (TypeError, ValueError):
             raise SwarmRefusal("invalid", f"cap {cap!r} must be a number in {unit}") from None
         one = worst / n_jobs   # what the envelope reserves for one job, rounded up (swarm_sched: worst_case / jobs)
+        if not math.isfinite(cap_v):   # NaN compares False with anything, so it passed the check below and the ceiling
+            raise SwarmRefusal("invalid", f"cap {cap!r} is not a finite number: the most the swarm may bill, in "
+                               f"{unit}, at least {jobs.fig_up(one)} (one job's worst case)")
         if cap_v < one - 1e-9:
             raise SwarmRefusal("invalid", f"cap {cap_v:g} is below one job's worst case ({jobs.fig_up(one)} {unit}, "
                                "what the swarm's envelope reserves for it): no job could ever start under it — ask "
@@ -441,14 +448,25 @@ def _open_answer(row: dict[str, Any], deadline_at: float, job: JobInfo | None, e
     return SwarmResult(phase="open", swarm=_info(row, deadline_at=deadline_at), terms=terms, digest=row["digest"],
                        job=job, notice=(
                            f"Swarm {sid} is open on the terms the user confirmed (on {terms.facility}: "
-                           f"{terms.request}; cap {terms.cap:g} "
-                           f"{terms.unit}; until {_when(deadline_at)}; dead-man {terms.dead_man_minutes} min). {what}. "
+                           f"{terms.request}; cap {amount(terms.cap, terms.unit)}; "
+                           f"until {_when(deadline_at)}; dead-man {terms.dead_man_minutes} min). {what}. "
                            "While it is open your other billed paths are refused and other agents may not start "
                            f"spend. End it with cancel(\"{sid}\")."))
 
 
 def _when(t: float) -> str:
     return time.strftime("%Y-%m-%d %H:%M %Z", time.localtime(t))
+
+
+def amount(value: float, unit: str) -> str:
+    """`1 node-hour`, `2.5 node-hours`, `3 SU`: a cost as the user approves it on the confirm screen and as the agent is
+    told it — the same figure in both — never below what it is: rounded UP to 2 decimals, never in exponent notation
+    (`jobs.fig_up`). A unit written as a plural (node-hours, billing units) is singular when the figure is 1. A figure
+    that is not finite is written as it is (`terms_for` refuses one; a row recorded before it did may hold one)."""
+    figure = jobs.fig_up(value) if math.isfinite(value) else str(value)
+    if figure == "1" and unit.endswith(("-hours", " units")):
+        unit = unit[:-1]
+    return f"{figure} {unit}"
 
 
 def _question(row: dict[str, Any], *, reason: str = "out_of_band", why: str = "") -> SwarmResult:
@@ -464,7 +482,8 @@ def _question(row: dict[str, Any], *, reason: str = "out_of_band", why: str = ""
                        digest=row["digest"], confirm_command=cmd, notice=(
         f"{lead}Nothing is open or started. Show the user these terms — on {terms.facility}: {terms.request}, "
         f"{terms.jobs} job{'' if terms.jobs == 1 else 's'}, worst "
-        f"case {terms.worst_case:g} {terms.unit}, cap {terms.cap:g}, deadline {terms.deadline_hours:g} h (a swarm "
+        f"case {amount(terms.worst_case, terms.unit)}, cap {amount(terms.cap, terms.unit)}, deadline "
+        f"{terms.deadline_hours:g} h (a swarm "
         f"lasts {MAX_DEADLINE_H:g} h at most) — and ask "
         f"THEM to run, in their own terminal: {cmd}{alt}. It shows the terms and opens a Globus sign-in in their "
         "browser; a yes in this chat (confirm_spend) does not open a swarm. Then call open_swarm(swarm_id="

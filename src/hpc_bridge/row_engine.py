@@ -25,6 +25,7 @@ import asyncio
 import base64
 import functools
 import json
+import math
 import re
 import secrets
 import shlex
@@ -482,8 +483,9 @@ def validate(command: Any, rows: Any, task_walltime_s: Any) -> tuple[str, list[A
         wall = float(task_walltime_s)
     except (TypeError, ValueError):
         raise BatchRefusal("task_walltime_s is required: the most seconds one row may run") from None
-    if not wall > 0:
-        raise BatchRefusal("task_walltime_s must be more than 0 seconds")
+    if not math.isfinite(wall) or not wall > 0:   # inf: no row's kill would ever come
+        raise BatchRefusal(f"task_walltime_s {task_walltime_s!r} is not allowed: a finite number of seconds, more "
+                           "than 0 (the most one row may run)")
     for i, r in enumerate(rows):
         substitute(command, r, i, names)   # a field some rows lack is refused here, before anything is recorded
     return command, rows, wall, names

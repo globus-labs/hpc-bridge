@@ -21,7 +21,9 @@ The `needs_confirmation` phase/status is the [[Resource shapes & the spend floor
 registry entry knows of one partition or queue — `kind` (`per_core` / `whole_node` / None) with its evidence (`why`),
 the node's cores, memory and GPUs, `mem_per_core_mb` (DefMemPerCPU), `max_mem_per_core_mb` (MaxMemPerCPU, the enforced
 share) with `max_mem_per_core_known` (read or stated — with no value, there is none; 2026-11-10), per-job caps, Slurm
-billing weights, a PBS slice's `place` — read leniently. `BlockTerms` carries a memory's raised cores
+billing weights, a PBS slice's `place` — read leniently (`_positive`: a figure that is not a finite non-negative number
+is dropped, never the entry; an infinity, from a site's text or a facility's details=, is dropped too since 2026-12-08
+— kept, it priced a block at inf, and a count raised `OverflowError`). `BlockTerms` carries a memory's raised cores
 (`cores_asked`, `memory_share_mb`, `memory_share_known`: [[resources]], "The per-core memory share"). `FacilityDetails.partitions` carries the probe's in a proposal (kept server-side like
 env_setup). `BlockTerms` gains the block's size: `whole_node`, `cores_per_node`, `memory_gb`
 (`memory_default`: the partition's default per core, not sent), `gpus_per_node`, `size_source` (`SizeSource`:

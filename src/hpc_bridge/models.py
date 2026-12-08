@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 import re
 from dataclasses import dataclass
 from typing import Annotated, Any, Literal, cast
@@ -103,15 +104,16 @@ UUID = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-
 
 
 def _positive(v: Any, *, zero: bool = False) -> float | None:
-    """A count or amount discovery or a registry entry gives: a non-negative number (0 only where `zero`), else None —
-    read leniently, never failing the facility (a probe reads whatever a site prints)."""
+    """A count or amount discovery, a registry entry or a facility's details= give: a finite non-negative number (0
+    only where `zero`), else None — read leniently, never failing the facility (a probe reads whatever a site prints).
+    An infinity is dropped like any figure that is not usable: kept, it priced a block at inf (a count: it raised)."""
     if isinstance(v, bool) or not isinstance(v, (int, float, str)):
         return None
     try:
         f = float(v)
     except ValueError:
         return None
-    return f if f > 0 or (zero and f == 0) else None
+    return f if math.isfinite(f) and (f > 0 or (zero and f == 0)) else None
 
 
 class PartitionShape(BaseModel):

@@ -47,7 +47,7 @@
 
        So `worst_case` adds `min_blocks × rate × max(walltime, min_charge)`: each held block a full block after the last result. The canary counts `max(1, init_blocks, min_blocks)` blocks, each a full block already. The basis says both ends: it "usually ends about 6 min later, when the user endpoint exits … but at the latest at its block's walltime".
      - A minimum charge with an unreadable idle window or `drain_period` is refused as `unbounded`.
-  5. **No `confirm_spend`:** the answer is `needs_confirmation` with the terms and the wire config; nothing is sent.
+  5. **No `confirm_spend`:** the answer is `needs_confirmation` with the terms and the wire config; nothing is sent. Its notice (`_ask_notice`) says the canary's and the pool's costs rounded UP to 2 decimals (`jobs.fig_up`, as the confirm screen does); `:g` had said 1234563.21 as `1.23456e+06` (2026-12-08). `expires_hours` and every config figure were already refused when not a finite number (`_hours`, `_check_value`).
   6. **The yes:** a runner for exactly that config, and one `submit(CANARY_CMD)` (never `runner.canary()`, which resubmits after 300 s). A `Pending` is kept in `app.handoffs` under the config's digest. A later call with the same config collects it and never sends another; `validating` means it is still out.
   7. **The canary's answer (`_exported`):**
      - Validated before use: the job id, the host, the device pin (`HPCB_PIN`), and the user endpoint from its working directory (`HPCB_WHERE`, `…/uep.<manager>.<uep>/…`). Where that directory is not seen, `uep_id_seen` is null and `uep_id_note` says why.

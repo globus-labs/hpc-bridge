@@ -495,7 +495,8 @@ class PoolSpec:
 
 
 def _num(v: Any) -> float | None:
-    if isinstance(v, bool) or not isinstance(v, int | float) or v != v:
+    """A number the pool takes: finite (an infinity had reached the drain period's int() and raised), else None."""
+    if isinstance(v, bool) or not isinstance(v, int | float) or not math.isfinite(v):
         return None
     return float(v)
 
@@ -527,7 +528,7 @@ def parse_pool(raw: Any) -> PoolSpec:
                           "pool's drain_period)")
     tws = _num(tw)
     if tws is None or not tws > 0:
-        raise PoolRefusal(f"invalid task_walltime_s {tw!r}: seconds, more than 0")
+        raise PoolRefusal(f"invalid task_walltime_s {tw!r}: a finite number of seconds, more than 0")
     nodes = raw.get("nodes", 1)
     if nodes is None:
         nodes = 1
@@ -1263,6 +1264,7 @@ async def open_campaign(app: AppCtx, *, pool: Any = None, envelope: Any = None, 
             "connect_facility, to configure it again."))
     try:
         req = EnvelopeRequest(**(envelope or {})) if not isinstance(envelope, EnvelopeRequest) else envelope
+        jobs.check_envelope(req)
         hours = jobs._deadline_hours(req)
     except (TypeError, ValueError, jobs.JobRefusal) as exc:
         return _refused("invalid", f"Refused, nothing was opened: the envelope: {exc}")
@@ -1321,7 +1323,7 @@ async def open_campaign(app: AppCtx, *, pool: Any = None, envelope: Any = None, 
                                   f"{jobs.fig_up(plan.terms.worst_case)} {plan.unit}; init_blocks 0 (no block starts "
                                   f"before a row is admitted), min_blocks 0, up to {spec.max_blocks} block(s) of "
                                   f"{spec.walltime}; {_pool_life(app, plan)}. It would send {_shown(plan.shown)}, "
-                                  f"and {_token_words(plan)} on the yes. The envelope: a cap of {fig(p.cap)} "
+                                  f"and {_token_words(plan)} on the yes. The envelope: a cap of {jobs.fig_up(p.cap)} "
                                   f"{plan.unit}, deadline {p.info.deadline}, site backstop "
                                   f"{req.site_backstop or 'none'}.{p.note} "
                                   f"{_binds(plan)} Ask the user; on their yes call open_campaign again with the same "

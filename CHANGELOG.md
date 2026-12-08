@@ -40,6 +40,64 @@ installed plugin only when that version changes); git tags mark releases.
     terms above. …`. After: `│  agents        3, 1 node each, sharing one job; 1 node-hour per agent  │`,
     `│ ✔  this request   Globus echoed this swarm's nonce │`, then `✔ Confirmed: swarm swm-… on the terms above. …`.
 
+### Fixed
+- **A number that is not finite (NaN, inf, -inf) is refused wherever an agent's number enters** (proofs
+  `tests/test_validate_agent_inputs.py`, 72 of its 146 tests red on cd3a33d; vault `Concepts/Cost control.md`). NaN
+  compares False with anything, so `cap="nan"` passed open_swarm's cap check and the operator's ceiling: with
+  `HPC_BRIDGE_ENVELOPE_MAX=1`, `open_swarm(cap="nan")` answered `needs_confirmation` and the user's screen said
+  `cap nan node-hours`.
+  - `open_swarm(cap=nan|inf|-inf)`: was `needs_confirmation` for nan (and for inf with no ceiling set; -inf was refused
+    as below the worst case). Now `refused`, reason `invalid`: "cap nan is not a finite number: the most the swarm may
+    bill, in node-hours, at least … (one job's worst case). Nothing was recorded." `deadline_hours` says "is not a
+    finite number" too (it was refused as out of range).
+  - `submit_job` and `open_campaign` with `envelope={"cap": nan|inf|-inf}`: the yes opened the envelope at cap NaN
+    (SQLite keeps it as NULL) or inf, and it admitted every job; -inf raised `OverflowError`. Now `refused`, `invalid`:
+    "envelope: cap nan is not a finite number: the most the envelope may hold, in the facility's unit (the terms name
+    it)", before anything is read or proposed (`jobs.check_envelope`; `deadline_hours` likewise).
+  - `open_campaign(pool={"task_walltime_s": inf})` raised `OverflowError`; now "invalid task_walltime_s inf: a finite
+    number of seconds, more than 0". `run_batch(task_walltime_s=inf)` recorded rows no kill would end where the block's
+    walltime was not known; now "task_walltime_s inf is not allowed: a finite number of seconds, more than 0" (nan and
+    -inf were refused as "must be more than 0 seconds").
+  - A facility's partition figures (details=, discovery): an infinity (`inf`, `"1e999"`) is dropped like any figure
+    that is not usable (`models._positive`). Kept, it priced a block at inf, and a count raised `OverflowError`.
+  - Already refused on main, and now pinned by tests: ensure_endpoint_up's, submit_job's and run_batch's sizes,
+    open_swarm's `dead_man_minutes`, a pool's `max_idletime` and `memory_gb`, export_handoff's `expires_hours` and
+    config figures, and `HPC_BRIDGE_ENVELOPE_MAX=nan|inf|-inf` (fails closed, #284). status's `wait_s` and poll_task's
+    `wait` clamp NaN to 0.
+  - Where caps are compared, a figure that slipped in (a row recorded before) fails closed:
+    `swarm_sched.ceiling_refusal` refuses a cap that is not finite, ceiling or not, and compares as `not open + cap <=
+    ceiling`. `Ledger.add_envelope`, `set_cap` and `rebind_envelope` raise `ValueError` on such a cap. `reserve_job`
+    raises on such a worst case (a -inf one had made the hold -inf, room for everything after it). An envelope whose
+    hold is not finite holds everything (`envelope_hold` answers inf).
+- **A facility name of your own follows the catalog id rule, checked at connect** (vault `Modules/connect.md`). A
+  bring-your-own facility's name becomes its catalog id and a swarm's terms' `facility`. A name padded with spaces
+  folds on the confirm screen into lines that read as extra "worst case …" / "cap …" rows.
+  - Before: a `details=` with such a name was refused only by the catalog entry's own check, in pydantic's words with
+    the whole name echoed. Without details=, the login node was probed and a config proposed under the name. And
+    `mycluster\n` passed (`$` with `match`).
+  - Now `connect_facility` refuses a new name outside the rule before anything is probed, built or started:
+    "'my cluster' cannot name a facility: a facility's name is letters, digits, '.', '_' and '-', starting with a
+    letter or a digit, at most 64 characters (e.g. my-cluster). Call connect_facility again with such a name (a
+    catalogued facility: its id from list_facilities). Nothing was started."
+  - Every registry id and alias passes; a subject (`purdue:anvil`) resolves through the registry before the rule is
+    asked. With the registry unreadable, the refusal says that first (the name was not looked up), and nothing is
+    probed. `CatalogEntry`'s id check uses `fullmatch`.
+  - Records: a facility proven under a name outside the rule (only a trailing newline could have been) is reached
+    under a new name; its cached config is keyed by its SSH host, so a connect with that host finds it. Envelopes,
+    jobs, swarms and block records kept under the old name are not read under the new one.
+  - The confirm screen, and the sign-in page's message, show the facility in printable ASCII with its runs of spaces
+    collapsed (any other whitespace written out as its escape), so a row recorded before cannot fake rows either.
+- **The agent is told the figures the user approves.** open_swarm's question said `worst case 133.333 node-hours, cap
+  133.333` and `1.23456e+06` where the screen said `133.34` and `1234564`. It now says `worst case 133.34 node-hours,
+  cap 133.34 node-hours` (`swarm.amount`, which the screen uses too), and so does its open answer (`cap …`). A
+  handoff's question said its canary's and its pool's costs with `:g` (`1.23456e+06`). The envelope a job or a
+  campaign proposes said its cap rounded to the nearest cent (an agent's own 133.3349 read 133.33). Both now round
+  UP to 2 decimals.
+- **The confirm screen on a terminal that cannot print its characters.** On latin-1 with `FORCE_COLOR` it raised
+  `UnicodeEncodeError` on "…". Its marks now have ASCII stand-ins where the encoding cannot print them: ✔ `OK`, ✘
+  `X`, … `...`, the rule and the dash `-`, and × · where even latin-1 is not the encoding. Rich draws the boxes in
+  ASCII there itself. Anything else the terminal cannot print gets the plain text, that character as `?`.
+
 ### Testing
 - **The tests run in parallel: `python -m pytest -q -n auto`** (pytest-xdist, in the `dev` extra: `uv sync --extra
   dev`). CI's two pytest steps, the unit tier and the agentic grading core, pass `-n logical`: with psutil installed,

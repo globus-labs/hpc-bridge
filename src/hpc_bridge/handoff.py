@@ -1170,12 +1170,15 @@ def _block_words(t: HandoffTerms) -> str:
 
 
 def _ask_notice(terms: HandoffTerms, plan: Plan) -> str:
+    """The proposal's words. Each cost is rounded UP to 2 decimals, never in exponent notation (`jobs.fig_up`): `:g`
+    had said 1234563.21 as 1.23456e+06, below what the terms carry."""
+    from .jobs import fig_up
+
     return (f"Nothing was sent. {_block_words(terms)} Exporting this handoff runs ONE billed canary with exactly "
-            f"this config (the `user_endpoint_config` above) — up to {terms.canary_worst_case:g} {terms.unit} — and "
-            f"then hands the endpoint to its consumer: until the record expires ({terms.expires_hours:g} h after the "
-            f"yes) its pool "
-            f"can bill up to {terms.worst_case:g} {terms.unit} ({terms.basis}). {terms.binds} Ask the user; on their "
-            "yes call export_handoff again with the same config and confirm_spend=True.")
+            f"this config (the `user_endpoint_config` above) — up to {fig_up(terms.canary_worst_case)} {terms.unit} — "
+            f"and then hands the endpoint to its consumer: until the record expires ({terms.expires_hours:g} h after "
+            f"the yes) its pool can bill up to {fig_up(terms.worst_case)} {terms.unit} ({terms.basis}). {terms.binds} "
+            "Ask the user; on their yes call export_handoff again with the same config and confirm_spend=True.")
 
 
 async def export(app: AppCtx, user_endpoint_config: Any = None, expires_hours: Any = DEFAULT_EXPIRES_H,

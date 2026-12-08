@@ -1338,6 +1338,17 @@ def _ceiling_refusal(top: float, open_caps: float, cap: float, unit: str, clash:
                              f"{fig_down(left)}, or close another envelope first. Nothing was submitted."))
 
 
+def check_envelope(req: EnvelopeRequest) -> None:
+    """An envelope's figures as the agent sent them (submit_job's and open_campaign's): a cap or deadline_hours that is
+    not a finite number is refused by name (JobRefusal), before anything is read or proposed. NaN compares False with
+    anything, so a NaN cap had opened an envelope that admitted every job; an infinite one bounded nothing."""
+    for name, v, allowed in (
+            ("cap", req.cap, "the most the envelope may hold, in the facility's unit (the terms name it)"),
+            ("deadline_hours", req.deadline_hours, f"hours, more than 0 and at most {int(MAX_DEADLINE_H)}")):
+        if v is not None and not math.isfinite(float(v)):
+            raise JobRefusal(f"{name} {v!r} is not a finite number: {allowed}")
+
+
 def _deadline_hours(req: EnvelopeRequest) -> float:
     h = DEFAULT_DEADLINE_H if req.deadline_hours is None else float(req.deadline_hours)
     if not 0 < h <= MAX_DEADLINE_H:
@@ -1635,7 +1646,8 @@ async def submit_job(app: AppCtx, *, command: Any = None, session_id: str = "def
         return _refused(own)
     try:
         req = EnvelopeRequest.model_validate(envelope or {})
-    except ValueError as exc:
+        check_envelope(req)
+    except ValueError as exc:   # a JobRefusal too
         return _refused(f"envelope: {exc}"[:300])
     if req.site_backstop is not None:
         req.site_backstop = " ".join("".join(ch for ch in req.site_backstop if ch.isprintable()).split())[:160] or None
@@ -1763,7 +1775,7 @@ async def _open_and_admit(app: AppCtx, spec: Spec, req: EnvelopeRequest, hours: 
                          notice=(f"{p.words}This job needs the user's yes to a budget envelope first — nothing was "
                                  f"submitted. The job: {spec.basis} = at most {fig_up(spec.worst_case)} {spec.unit} "
                                  f"({spec.partition or 'the default partition'}, account {spec.account or 'none'}). "
-                                 f"The envelope: a cap of {fig(p.cap)} {spec.unit}, deadline {p.info.deadline} "
+                                 f"The envelope: a cap of {fig_up(p.cap)} {spec.unit}, deadline {p.info.deadline} "
                                  f"({fig((deadline - now) / 3600)} h; every job carries it), {backstop}.{p.note} "
                                  f"{BINDS} Ask the user; "
                                  "on their yes call submit_job again with the same arguments and confirm_spend=True. "

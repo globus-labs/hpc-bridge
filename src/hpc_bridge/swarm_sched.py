@@ -21,6 +21,7 @@ import base64
 import hashlib
 import inspect
 import json
+import math
 import re
 import secrets
 import shlex
@@ -516,7 +517,12 @@ def info_of(row: dict[str, Any], deadline_at: float | None = None) -> SwarmInfo:
 
 def ceiling_refusal(app: AppCtx, terms: SwarmTerms) -> str | None:
     """HPC_BRIDGE_ENVELOPE_MAX: the swarm's cap with the open envelopes' on its facility and account must fit — never
-    added across units (node-hours to billing units). Set but unreadable, it refuses (`jobs.ceiling_unreadable`)."""
+    added across units (node-hours to billing units). Set but unreadable, it refuses (`jobs.ceiling_unreadable`). A
+    cap that is not a finite number — a row recorded before `swarm.terms_for` refused one — is refused whatever the
+    ceiling (fails closed: NaN compares False with anything, so it had passed the sum)."""
+    if not math.isfinite(float(terms.cap)):
+        return (f"the swarm's cap {terms.cap!r} is not a finite number: a swarm's cap is a finite number of "
+                f"{terms.unit} — ask for the swarm again with one")
     if (why := jobs.ceiling_unreadable()) is not None:
         return why
     top, open_caps, clash = jobs._ceiling_room(app, [terms.account or ""], terms.unit)
@@ -525,10 +531,10 @@ def ceiling_refusal(app: AppCtx, terms: SwarmTerms) -> str | None:
     if clash is not None:
         return (f"HPC_BRIDGE_ENVELOPE_MAX, the operator's ceiling on open budgets, is {top:g} {jobs.ceiling_unit()}; "
                 f"the swarm's budget is its envelope: {clash}")
-    if open_caps + float(terms.cap) > top + 1e-9:
-        return (f"the swarm's cap {terms.cap:g} {terms.unit} with the {open_caps:g} already open on this facility and "
-                f"account would pass HPC_BRIDGE_ENVELOPE_MAX ({top:g} {terms.unit}, the operator's ceiling on open "
-                "budgets): ask for a smaller swarm, or close another budget first")
+    if not open_caps + float(terms.cap) <= top + 1e-9:   # fails closed: a sum that does not compare is over
+        return (f"the swarm's cap {jobs.fig_up(terms.cap)} {terms.unit} with the {open_caps:g} already open on this "
+                f"facility and account would pass HPC_BRIDGE_ENVELOPE_MAX ({top:g} {terms.unit}, the operator's "
+                "ceiling on open budgets): ask for a smaller swarm, or close another budget first")
     return None
 
 

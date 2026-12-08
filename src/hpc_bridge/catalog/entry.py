@@ -766,9 +766,25 @@ class CatalogSummary(BaseModel):
     scheduler: str
 
 
-_SAFE_SLUG = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")  # the derived endpoint name is hpc-bridge-<id>
+# A catalog id (and facility_key): the derived endpoint name is hpc-bridge-<id>. Applied with `fullmatch` (`$` with
+# `match` let a trailing newline through). A bring-your-own facility's name becomes its id, so connect_facility holds
+# a new name to this rule before anything is probed or started (`facility_id_problem`).
+_SAFE_SLUG = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
+FACILITY_ID_WORDS = ("letters, digits, '.', '_' and '-', starting with a letter or a digit, at most 64 characters "
+                     "(e.g. my-cluster)")
 ACCOUNT_HINT_MAX = 200  # an account hint is one short line of agent-facing text
 _SHA256 = re.compile(r"^[0-9a-f]{64}$")
+
+
+def facility_id_problem(name: Any) -> str | None:
+    """Why `name` cannot be a facility's id (a bring-your-own facility's name, as connect_facility takes it), in plain
+    words, or None. Every registry id and alias passes (tests/test_validate_agent_inputs.py reads the catalog)."""
+    if isinstance(name, str) and _SAFE_SLUG.fullmatch(name):
+        return None
+    shown = repr(name)
+    if len(shown) > 60:
+        shown = shown[:59] + "…"
+    return f"{shown} cannot name a facility: a facility's name is {FACILITY_ID_WORDS}"
 
 
 def facility_fingerprint(metadata: dict) -> dict[str, str | None]:
@@ -888,7 +904,7 @@ class CatalogEntry(BaseModel):
     @field_validator("id", "facility_key")
     @classmethod
     def _safe_slug(cls, v: str) -> str:
-        if not _SAFE_SLUG.match(v or ""):
+        if not _SAFE_SLUG.fullmatch(v or ""):
             raise ValueError(f"invalid id/facility_key {v!r}: letters, digits, '.', '_', '-' only "
                              "(it names the endpoint)")
         return v
