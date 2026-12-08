@@ -1,5 +1,6 @@
 """Long tool calls report MCP progress while they run (Pi restarts its 60 s per-request timer on each one)."""
 import asyncio
+from types import SimpleNamespace
 
 import pytest
 
@@ -80,7 +81,8 @@ async def test_run_shell_goes_through_the_heartbeat(monkeypatch):
         return server.ShellOutcome(phase="complete", block_state="warm", exit_code=0, stdout=command)
 
     class _Req:
-        lifespan_context = object()
+        # what the swarm roles read at a billed call's door (the Aurora pilot, 2026-12-08): no swarm, no ledger
+        lifespan_context = SimpleNamespace(swarms={}, ledger=None)
 
     class _C:
         request_context = _Req()
