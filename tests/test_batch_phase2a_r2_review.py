@@ -112,8 +112,8 @@ def test_unledgered_array_counts_its_pending_tasks():
 
     raw = "\n".join([
         meter.SACCT_MARK,
-        "3_0|wrap|RUNNING|5|2|billing=1,cpu=1,node=1|billing=1,cpu=1,mem=4000M,node=1|main|hpcb|0:0|None",
-        "3_1|wrap|RUNNING|5|2|billing=1,cpu=1,node=1|billing=1,cpu=1,mem=4000M,node=1|main|hpcb|0:0|None",
+        "3_0|wrap|RUNNING|5|2|billing=1,cpu=1,node=1|billing=1,cpu=1,mem=4000M,node=1|main|hpcb|0:0|None|Unknown",
+        "3_1|wrap|RUNNING|5|2|billing=1,cpu=1,node=1|billing=1,cpu=1,mem=4000M,node=1|main|hpcb|0:0|None|Unknown",
         "HPCB_SACCT_RC=0", meter.SQUEUE_MARK,
         "3_[2-5%2]|PENDING|0:00|2:00|wrap", "3_0|RUNNING|0:05|2:00|wrap", "3_1|RUNNING|0:05|2:00|wrap",
         "HPCB_SQUEUE_RC=0", meter.END_MARK])
@@ -128,7 +128,7 @@ def test_unlimited_running_job_is_held_for_the_whole_horizon():
 
     raw = "\n".join([
         meter.SACCT_MARK,
-        "9|prod|RUNNING|3600|UNLIMITED|billing=4,cpu=4,node=1|billing=4,cpu=4,node=1|main|hpcb|0:0|None",
+        "9|prod|RUNNING|3600|UNLIMITED|billing=4,cpu=4,node=1|billing=4,cpu=4,node=1|main|hpcb|0:0|None|Unknown",
         "HPCB_SACCT_RC=0", meter.SQUEUE_MARK, "9|RUNNING|1:00:00|UNLIMITED|prod", "HPCB_SQUEUE_RC=0", meter.END_MARK])
     un = meter.unledgered(meter.parse_slurm(raw), set(), set(), horizon_s=7200)
     assert un[0]["committed"] >= 4 * 2 - 1e-6, un      # it bills 4/h for the 2 h left to the deadline

@@ -86,7 +86,7 @@ def _row(**over) -> dict:
 def test_the_meter_bills_a_slurm_job_cancelled_before_it_ran_nothing_and_one_that_ran_its_minimum():
     from hpc_bridge import meter
 
-    fields = "77|hpcb-x|{state}|{elapsed}|60|billing=4,cpu=4,node=1|billing=4|minq|acct|0:0|None"
+    fields = "77|hpcb-x|{state}|{elapsed}|60|billing=4,cpu=4,node=1|billing=4|minq|acct|0:0|None|Unknown"
     never = meter.job_reading(_row(), meter.parse_slurm(_sacct(fields.format(state="CANCELLED", elapsed=0))))
     assert never.charged == 0.0 and never.committed == 0.0, never
     ran = meter.job_reading(_row(), meter.parse_slurm(_sacct(fields.format(state="CANCELLED", elapsed=30))))

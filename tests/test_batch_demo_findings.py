@@ -616,7 +616,7 @@ def _sacct(*rows: str, squeue: tuple[str, ...] = ()) -> str:
 def test_D_the_meter_reads_an_exit_code_only_from_an_ended_job_that_carries_one(state, code, want):
     from hpc_bridge import meter
 
-    row = f"42|wrap|{state}|60|5|billing=1,cpu=1,node=1|billing=1,cpu=1,node=1|main|hpcb|{code}|None"
+    row = f"42|wrap|{state}|60|5|billing=1,cpu=1,node=1|billing=1,cpu=1,node=1|main|hpcb|{code}|None|Unknown"
     live = (f"42|{state}|0:01|5:00|1|main|None|wrap",) if state in ("RUNNING", "PENDING") else ()
     job = {"native_id": "42", "rate": 1.0, "walltime_s": 300, "worst_case": 300 / 3600, "tasks": 1,
            "state": "running"}
@@ -657,7 +657,7 @@ _ARRAY_JOB = {"native_id": "7", "rate": 1.0, "walltime_s": 300, "worst_case": 10
 
 
 def _task_row(i: int, state: str) -> str:
-    return f"7_{i}|hpcb-job|{state}|30|5|billing=1,cpu=1,node=1|billing=1,cpu=1,node=1|main||0:0|None"
+    return f"7_{i}|hpcb-job|{state}|30|5|billing=1,cpu=1,node=1|billing=1,cpu=1,node=1|main||0:0|None|Unknown"
 
 
 @pytest.mark.parametrize("squeue_lists_the_pending_task", [False, True], ids=["in_neither", "squeue_pending"])
@@ -677,8 +677,8 @@ def test_E_a_mid_run_arrays_counts_sum_to_its_tasks(squeue_lists_the_pending_tas
 def test_E_a_requeued_jobs_earlier_run_is_no_task_of_its_own():
     from hpc_bridge import meter
 
-    rows = ["9|hpcb-job|REQUEUED|1800|60|billing=4,cpu=4,node=1|billing=4,cpu=4,node=1|main||0:0|None",
-            "9|hpcb-job|RUNNING|600|60|billing=4,cpu=4,node=1|billing=4,cpu=4,node=1|main||0:0|None"]
+    rows = ["9|hpcb-job|REQUEUED|1800|60|billing=4,cpu=4,node=1|billing=4,cpu=4,node=1|main||0:0|None|Unknown",
+            "9|hpcb-job|RUNNING|600|60|billing=4,cpu=4,node=1|billing=4,cpu=4,node=1|main||0:0|None|Unknown"]
     job = {"native_id": "9", "rate": 4.0, "walltime_s": 3600, "worst_case": 4.0, "tasks": 1, "state": "running"}
     r = meter.job_reading(job, meter.parse_slurm(_sacct(*rows, squeue=("9|RUNNING|10:00|1:00:00|4|main|None|x",))))
     assert r.counts == {"RUNNING": 1}, r.counts

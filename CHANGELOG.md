@@ -6,6 +6,61 @@ installed plugin only when that version changes); git tags mark releases.
 ## Unreleased
 
 ### Fixed
+- **An envelope counts only what may have run while it was open** (the Aurora swarm pilot of 2026-12-08; vault
+  `Modules/meter.md` "The window", `jobs.md`, `swarm_sched.md`; proofs `tests/test_envelope_sweep_20261208.py`, 9
+  red on aa1782e). PBS's `qstat -x` keeps days of history and the meter's read had no window, so every ended job in it
+  was counted as a job hpc-bridge did not start; Slurm's `sacct -S` starts at the earliest envelope a reading covers,
+  so a later envelope counted every job since an earlier one's open. Now one rule, on both: a job the scheduler says
+  ended before the envelope opened (less 120 s for the two clocks) charges it nothing — `obittime` on PBS, `End` on
+  Slurm (added to the meter's sacct fields) —; one that ran across the open counts whole, the part before the open
+  included (as sacct's window lists it and as the proposal priced it); one whose end cannot be read counts.
+  - A swarm's envelope opened at 08:40 with three FAILED jobs of Dec 2–5 still in `qstat -x`: before, `spent 0.8861`
+    of `cap 0.6667`, `remaining -0.3028`, those three listed in `unledgered` (0.445 node-hours); now `spent` is its job's
+    own bill (0.4411) and they are not listed.
+  - A Jobs-mode proposal on PBS: before, its cap held the charge of the user's ended jobs ("Already held …"); now
+    the job's worst case alone when nothing the user runs can bill.
+  - Slurm, two envelopes read together: before, a job that ended between their opens was counted in both; now only in
+    the one open while it ran.
+  - The cut is made on the scheduler's clock (review round 1; proofs `tests/test_envelope_sweep_20261208_r1.py`, 9 red
+    on 6480e89 — two of them only by what they read, `SchedView.clock` and `jobs._skip_filter` — and 2 guards). Each
+    read measures the two clocks' difference (the login node's `date +%s` on Slurm, qstat's `timestamp` on PBS), and
+    sacct's own `-S` is `now-<seconds>`, counted on the scheduler's clock. With this machine's clock 5 minutes fast, a
+    job that ran just after the open: before the round, dropped (a 64-node minute, 1.07 node-hours); now counted.
+  - No time zone stands between the meter and a job's end: sacct prints `End` as an epoch (`SLURM_TIME_FORMAT=%s`),
+    and a PBS read whose times do not read as UTC against qstat's own clock (an end or a running start after it, a
+    running job whose start plus used walltime is far from it) cuts nothing: everything counts on that read.
+  - A job squeue lists as live is never dropped with its ended runs: before the round, a requeued job whose only sacct
+    row was its earlier run, ended before the open, was not listed; now its next run holds a full walltime. This also
+    commits a requeued job's next run, which had counted nowhere before this release (committed 0, now its walltime).
+  - A PBS job that ended with no `obittime` is dated by its `mtime`: before the round it counted in every envelope.
+  - **The rule on PBS, and its cost: a read cuts only while a job of the user's runs** (review rounds 2 and 3; proofs
+    `tests/test_envelope_sweep_20261208_r2.py`: 5 red on d973b68, 2 more on 0aee8f5, 1 guard). A qstat that prints its
+    own zone whatever `TZ` says reads every time hours early west of UTC; with nothing running, the round-1 check
+    trusted such a read, and before, a 64-node-hour job that ran inside the window was cut. Now only a running job
+    whose start plus used walltime agrees with qstat's own clock shows a PBS read's zone, and only then does the window
+    cut. A job of hpc-bridge's own proves nothing: round 2 let its `ctime` vouch for the read, and a late qsub or a
+    recycled PBS id passed a misread off as UTC (the user's decision of 2026-12-08: dropped). **The cost:** a PBS read
+    with nothing of the user's running counts every job still in qstat's history — over, never under — so a proposal,
+    an admission, or an envelope's last reading after its jobs ended can name the user's ended jobs again, as before
+    this release. The user's way to leave them out is `exclude_jobs` on submit_job or open_campaign. Slurm is
+    unchanged: its `End` is an epoch, and every read with its clock cuts.
+  - The Slurm read's clock is its own last line: before, a job named `HPCB_CLOCK=9999999999` was taken for it and
+    every ended job was cut; now it is never read.
+  - A task on its way out (COMPLETING in squeue) is not held as a run squeue shows: before, beside a RUNNING task
+    sacct had not recorded, an array read 8.0 committed; now 4.0.
+- **Excluded ids match by base id, however written.** The swarm's baseline keeps the user's jobs as qselect prints
+  them (`9180854.aurora-pbs-0001.hostmgmt.cm.aurora.alcf.anl.gov`) and the meter's rows carry `9180854`, so the
+  excluded, held decoy was counted (0.0833 committed); a user's `exclude_jobs` of the id `qstat -f` prints never took on
+  PBS either. Before: the job listed in `unledgered` and its walltime in `committed`; now: not counted. A hand submit's
+  adoption also matches by base id: a job excluded as `4242.pbs-0001` while qselect printed `4242.pbs-0001.example.org`
+  was adopted, and on PBS the login node's exact-match filter never skipped a job already adopted, so past `READ_BATCH`
+  jobs the next call read the same ones again and never adopted the rest (before: 2 of 3 adopted with a batch of 2;
+  now 3).
+- The envelope's stored `spent` / `committed` are the last meter reading, as before (a swarm's envelope, read only
+  when Jobs mode reads its facility, can store 0 / 0 while its job has billed): no decision reads them — the ceiling
+  and admission read each job's own row — and only the ledger listing (`status()` with no id) shows them. Unchanged;
+  stated in the vault.
+
 - **Five small swarm items the Aurora pilot of 2026-12-08 found** (vault `Planned/Agent swarms.md` §13 "Phase 5, the
   pilot's small findings", `Modules/swarm_nodes.md`, `swarm_sched.md`, `swarm.md`, `server.md`, `ledger.md`; proofs
   `tests/test_swarm_pilot.py`, 50 tests: 17 red on aa1782e with 13 guards green before and after; review round 1's
