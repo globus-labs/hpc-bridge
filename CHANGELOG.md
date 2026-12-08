@@ -5,6 +5,33 @@ installed plugin only when that version changes); git tags mark releases.
 
 ## Unreleased
 
+### Changed
+- **`hpc-bridge confirm swm-…` is a styled screen** (the user's mockup of 2026-12-08; vault `Modules/confirm.md`;
+  proofs `tests/test_confirm_screen.py`, 19 tests red on aa1782e). Rich is a direct dependency (`rich>=14,<15`: it
+  was already installed with globus-compute-sdk, 14.3.4 in the lock).
+  - The terms are one panel, "hpc-bridge · confirm swarm swm-…", headed What runs (the facility and endpoint, the
+    job line, the agents), What it can cost (the worst case with its basis, the cap) and When it ends (the deadline,
+    the dead-man time), then what the cap cannot bind and the exchange note, dimmed. Its subtitle: the terms' digest,
+    who asked and when (the digest first, so a narrow terminal cuts the end, never the digest). The cost is bold
+    yellow, the job line cyan. The answer is still a typed yes.
+  - After the sign-in, the claim lines become a "Globus sign-in checked" panel: ✔ identity, ✔ this request (the
+    nonce), ✔ fresh sign-in. A failed check is a red ✘ row naming the claim and the value found (another identity
+    and which; the nonce MISSING or DIFFERENT; the `iat` or `last_authentication` with its time, or MISSING; a token
+    that does not verify, with its error type). `auth_time` is no longer mentioned (it was "not needed").
+  - The result is one line: `✔ Confirmed: …` in green, `✘ Not confirmed — …` in red for every refusal. The reasons
+    (`ConfirmResult.reason`), the ledger writes and the Globus flow are unchanged. `hpc-bridge close swm-…` marks its
+    line ✔ or ✘ the same way.
+  - Off a terminal (a pipe, a capture, a caller's `say`) it is the same screen as plain text with no colour codes:
+    `ConfirmResult.text` is exactly what a pipe gets. Every value from the swarm's row or terms is shown as written:
+    never parsed as Rich markup, its control and invisible characters (an escape sequence, a newline, a right-to-left
+    override) written out as escapes.
+  - Counts are words: `1 node each`, `1 node-hour per agent`, `cap 1 node-hour` (the sign-in page's message too), and
+    the swarm's basis reads `1 job × 2 nodes × …` (it read `1 job(s) × 2 node(s)`; the digest covers the new words).
+  - Before: `  agents: 3, 1 node(s) each (one job they share); 1 node-hours per agent` and the claim lines
+    `  nonce: echoed, matches` / `  auth_time: not sent by Globus (not needed)`, then `Confirmed: swarm swm-… on the
+    terms above. …`. After: `│  agents        3, 1 node each, sharing one job; 1 node-hour per agent  │`,
+    `│ ✔  this request   Globus echoed this swarm's nonce │`, then `✔ Confirmed: swarm swm-… on the terms above. …`.
+
 ## 0.1.30 — 2026-12-07 — `session_spend` in node-hours with its unit, evidence kept per block, a command that may still run counted alike everywhere; a stop asks one question before it acts, and `teardown_endpoint(jobs=)`; one envelope for jobs and campaigns
 
 ### Fixed

@@ -221,7 +221,8 @@ def terms_for(app: AppCtx, *, agents: Any, walltime: Any, nodes_per_agent: Any =
     rate = spec.rate / per_job
     hours = f"{wall_h:g} h" + (f" (at least the queue's minimum charge of {spec.min_charge_h:g} h)"
                               if spec.min_charge_h and spec.min_charge_h > wall_h else "")
-    basis = f"{n_jobs} job(s) × {per_job} node(s) × {rate:g} per node-hour × {hours}"
+    basis = (f"{n_jobs} job{'' if n_jobs == 1 else 's'} × {per_job} node{'' if per_job == 1 else 's'} × {rate:g} per "
+             f"node-hour × {hours}")
     return SwarmTerms(facility=jobs.facility_key(app), scheduler=jobs.scheduler_of(app), coordinator=coordinator,
                       agents=n_agents, nodes_per_agent=per_agent, jobs=n_jobs,
                       nodes_per_job=per_job, walltime=wt, queue=spec.partition, account=spec.account,

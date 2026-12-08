@@ -10,8 +10,13 @@ Globus's clock may differ from this machine's by up to `swarm.SKEW_S`), it write
 the token, which the server verifies every time it takes the swarm to be open; the token is deleted when the swarm
 closes. The coordinator's next `open_swarm(swarm_id=…)` opens the swarm. Globus's id_tokens carry no `auth_time` (the
 live check of 2026-12-02): that the identity provider asked for the credentials again is Globus's guarantee for
-`prompt=login` (observed), not something this command can check. It prints which claims Globus sent (never the
-token), so a check of the flow can see them.
+`prompt=login` (observed), not something this command can check. After the sign-in it shows each check of Globus's
+answer — ✔, or ✘ with the claim and the value found — never the token.
+
+The screen (the user's mockup of 2026-12-08): on a terminal, Rich panels — the terms in one, headed What runs, What it
+can cost and When it ends; the checks in another — and a ✔ or ✘ result line. Off a terminal (a pipe, a capture) it is
+the same screen as plain text, no colour codes: what `ConfirmResult.text` keeps. Every value from the swarm's row or
+its terms is shown as written (`_shown`): never parsed as markup, its control characters written out.
 
 `hpc-bridge close <swarm_id>`: the user ends a swarm (its coordinator gone, or one opened by mistake).
 
@@ -21,6 +26,7 @@ From the plugin: the `confirm_command` open_swarm answers (the plugin venv's own
 from __future__ import annotations
 
 import argparse
+import io
 import json
 import os
 import sys
@@ -30,6 +36,13 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+
+from rich import box
+from rich.console import Console, Group, RenderableType
+from rich.panel import Panel
+from rich.rule import Rule
+from rich.table import Table
+from rich.text import Text
 
 from . import swarm
 from .ledger import Ledger, SwarmTermsChanged
@@ -53,7 +66,7 @@ class SignedIn:
 class ConfirmResult:
     """`ok`: the confirmation was written. `reason` (when not): stale_sign_in | other_identity | other_terms |
     terms_changed | not_requested | declined | unknown_swarm | unverified | sign_in_failed | no_last_authentication.
-    `text`: what the command said."""
+    `text`: what the command said, as plain text (no colour codes); its last line is the result."""
 
     ok: bool
     reason: str | None
@@ -80,12 +93,14 @@ def sign_in(*, nonce: str, identity: str | None, message: str) -> SignedIn:
     if identity:
         kw["session_required_identities"] = [identity]
     url = client.oauth2_get_authorize_url(**kw)
-    print(f"\nSign in to Globus in your browser (it opens now; if not, open this link):\n  {url}\n", flush=True)
+    con = _console()
+    con.print(Text("\nSign in to Globus in your browser (it opens now; if not, open this link):", style="dim"))
+    con.print(Text(f"  {url}\n"), soft_wrap=True)     # never wrapped by us: the link copies as one line
     try:
         webbrowser.open(url)
     except Exception:  # noqa: BLE001 - the link is printed
         pass
-    code = input("Paste the code Globus shows after you sign in: ").strip()
+    code = con.input(Text("Paste the code Globus shows after you sign in: ", style="bold")).strip()
     tokens = client.oauth2_exchange_code_for_tokens(code)
     x = (getattr(tokens, "by_resource_server", None) or {}).get(xscope[0]) if xscope else None
     return SignedIn(id_token=str(tokens["id_token"]),
@@ -93,28 +108,179 @@ def sign_in(*, nonce: str, identity: str | None, message: str) -> SignedIn:
                     exchange_expires_at=float(x["expires_at_seconds"]) if x and x.get("expires_at_seconds") else None)
 
 
-def _when(t: Any) -> str:
+def _when(t: Any, fmt: str = "%Y-%m-%d %H:%M:%S %Z") -> str:
     try:
-        return time.strftime("%Y-%m-%d %H:%M:%S %Z", time.localtime(float(t)))
+        return time.strftime(fmt, time.localtime(float(t)))
     except (TypeError, ValueError):
         return "?"
 
 
-def _terms_text(sid: str, row: dict[str, Any], terms: dict[str, Any]) -> str:
-    return "\n".join([
-        f"hpc-bridge: confirm swarm {sid}",
-        f"  asked for by agent {terms.get('coordinator') or '(the one agent)'} at {_when(row['requested_at'])}",
-        f"  on: {terms.get('facility')} (endpoint {row.get('endpoint_id')}): its job is submitted there, nowhere else",
-        f"  job{'s' if terms['jobs'] > 1 else ''}: {terms['jobs']} × `{terms['request']}`",
-        f"  agents: {terms['agents']}, {terms['nodes_per_agent']} node(s) each (one job they share); "
-        f"{terms['hours_per_agent']:g} node-hours per agent",
-        f"  worst case: {terms['worst_case']:g} {terms['unit']} ({terms['basis']}); cap {terms['cap']:g}",
-        f"  deadline: {terms['deadline_hours']:g} h from your sign-in; dead-man time "
-        f"{terms.get('dead_man_minutes', 60)} min (with no word from hpc-bridge that long, the job ends itself)",
-        f"  {terms['binds']}",
-        "  the sign-in also lets this swarm's nodes reach the Academy exchange (its token kept until the swarm ends)",
-        f"  terms digest: {row['digest'][:12]}…",
-    ])
+# ---- the screen: Rich on a terminal, the same as plain text everywhere else ------------------------------------------
+# Every value from the swarm's row or its terms — the agent's request: its job line, queue and account, the facility,
+# the agent's id — goes on the screen as a Rich `Text` (never parsed as markup), with its control and invisible
+# characters written out (`_shown`): a crafted value can neither restyle, hide nor reorder what the user approves.
+
+TERMS_WIDTH = 100   # the terms panel's width, unless its job line needs more (a narrower terminal wraps it)
+_LABEL_WIDTH = 12   # the terms' label column
+_INSET = 2 + 2 * 2 + 2   # around the job line in its panel: the borders, the padding either side, the label's gap
+_PLAIN_WIDTH = 1000  # the plain text's page: wider than any panel here, so each keeps its own width
+
+
+def _console() -> Console:
+    """This terminal: styled when it is one (Rich honours NO_COLOR, FORCE_COLOR and TERM=dumb). Nothing is read as
+    markup or emoji codes, and nothing is highlighted that is not styled here."""
+    return Console(highlight=False, markup=False, emoji=False)
+
+
+def _shown(value: Any) -> str:
+    """A value as the user reads it: every control or invisible character in it (an escape sequence, a newline, a
+    right-to-left override) written out as its escape."""
+    return "".join(c if c.isprintable() else c.encode("unicode_escape").decode("ascii") for c in str(value))
+
+
+def _plain(screen: RenderableType) -> str:
+    """`screen` as plain text, no colour codes: what `ConfirmResult.text` keeps, a `say` given gets and a stdout that
+    is not a terminal shows. A line of text stays one line."""
+    if isinstance(screen, Text):
+        return screen.plain
+    page = io.StringIO()
+    Console(file=page, width=_PLAIN_WIDTH, color_system=None, force_terminal=False, legacy_windows=False,
+            highlight=False, markup=False, emoji=False).print(screen)
+    return page.getvalue().rstrip("\n")
+
+
+def _put(screen: RenderableType, say: Callable[[str], None] | None) -> str:
+    """Show `screen`, and return its plain text: to `say` when one is given; else on this terminal, styled when it is
+    one, or as the plain text when it is not (a pipe, a capture)."""
+    plain = _plain(screen)
+    if say is not None:
+        say(plain)
+        return plain
+    con = _console()
+    if con.is_terminal:
+        con.print(screen)
+    else:   # a pipe in a code page without the box or ✔ characters gets `?` for them, never a crash
+        enc = getattr(sys.stdout, "encoding", None) or "utf-8"
+        print(plain.encode(enc, "replace").decode(enc), flush=True)
+    return plain
+
+
+def _answer(question: Text, ask: Callable[[str], str], say: Callable[[str], None] | None) -> str:
+    """The user's answer to `question`: asked styled on this terminal, else `ask` gets it as plain text."""
+    if say is None and (con := _console()).is_terminal:
+        con.print()
+        con.print(question, end="")
+        return ask("")
+    return ask("\n" + question.plain)
+
+
+def _n(count: Any, word: str) -> str:
+    """`1 node`, `2 nodes`."""
+    return f"{_shown(count)} {word}" + ("" if count == 1 else "s")
+
+
+def _amount(value: float, unit: str) -> str:
+    """`1 node-hour`, `2.5 node-hours`, `3 SU`: a unit written as a plural (node-hours, billing units) is singular at
+    exactly 1."""
+    unit = _shown(unit)
+    if value == 1 and unit.endswith(("-hours", " units")):
+        unit = unit[:-1]
+    return f"{value:g} {unit}"
+
+
+def _section(title: str, rows: list[tuple[str, Text]]) -> Group:
+    """A heading, then its label/value rows (the labels dim)."""
+    grid = Table.grid(padding=(0, 2))
+    grid.add_column(style="dim", no_wrap=True, min_width=_LABEL_WIDTH)
+    grid.add_column()
+    for label, value in rows:
+        grid.add_row(Text(label), value)
+    return Group(Text(title, style="bold"), grid)
+
+
+def _terms_screen(sid: str, row: dict[str, Any], terms: dict[str, Any]) -> Panel:
+    """The terms the user approves: what runs, what it can cost, when it ends, then what the cap cannot bind. The
+    subtitle: the terms' digest (the sign-in page shows it too), who asked and when — the digest first, so a narrow
+    terminal, or an agent id of any length, cuts the end of the line (marked …), never the digest."""
+    jobs = terms["jobs"]
+    job = Text(_shown(terms["request"]), style="cyan")
+    if jobs != 1:
+        job = Text.assemble(f"{_shown(jobs)} × ", job)
+    where = Text.assemble((_shown(terms.get("facility") or "unknown"), "bold"))
+    if row.get("endpoint_id"):
+        where.append(f"  endpoint {_shown(row['endpoint_id'])}", style="dim")
+    sharing = "one job" if jobs == 1 else f"{_shown(jobs)} jobs"
+    agents = Text(f"{_shown(terms['agents'])}, {_n(terms['nodes_per_agent'], 'node')} each, sharing {sharing}; "
+                  f"{_amount(terms['hours_per_agent'], 'node-hours')} per agent")
+    worst = Text.assemble((_amount(terms["worst_case"], terms["unit"]), "bold yellow"),
+                          (f"  ({_shown(terms['basis'])})", "dim"))
+    dead_man = _shown(terms.get("dead_man_minutes", 60))
+    body = Group(
+        _section("What runs", [("facility", where), ("job" if jobs == 1 else "jobs", job), ("agents", agents)]),
+        Text(),
+        _section("What it can cost", [("worst case", worst),
+                                      ("cap", Text(_amount(terms["cap"], terms["unit"]), style="bold yellow"))]),
+        Text(),
+        _section("When it ends", [
+            ("deadline", Text(f"{terms['deadline_hours']:g} h from your sign-in")),
+            ("dead-man", Text(f"{dead_man} min: with no word from hpc-bridge that long, the job ends itself"))]),
+        Text(),
+        Rule(style="dim"),
+        Text(_shown(terms["binds"]), style="italic dim"),
+        Text("Your sign-in also lets the swarm's nodes reach the Academy exchange, until the swarm ends.", style="dim"),
+    )
+    title = Text.assemble(("hpc-bridge", "bold"), " · confirm swarm ", (_shown(sid), "bold"))
+    who = _shown(terms.get("coordinator") or "the one agent")
+    subtitle = Text(f"terms {_shown(row['digest'])[:12]} · asked by {who} at "
+                    f"{_when(row['requested_at'], '%Y-%m-%d %H:%M %Z')}", style="dim", overflow="ellipsis")
+    return Panel(body, title=title, subtitle=subtitle, box=box.ROUNDED, border_style="blue", padding=(1, 2),
+                 width=max(TERMS_WIDTH, _LABEL_WIDTH + job.cell_len + _INSET))
+
+
+def _checks(claims: dict[str, Any], *, identity: str, nonce: str, asked: float) -> list[tuple[bool, str, str]]:
+    """Each check of Globus's verified answer, as (passed, the check, what was found) — the checks `confirm` refuses
+    on, in the screen's order; a failed one names the claim and its value."""
+    sub, got = claims.get("sub"), claims.get("nonce")
+    iat, last = swarm._seconds(claims.get("iat")), swarm._seconds(claims.get("last_authentication"))
+    stale = []
+    if not swarm.fresh(iat, asked):
+        stale.append("Globus sent no time it issued the token (iat MISSING)" if iat is None else
+                     f"token issued {_when(iat)} (iat), not between the request at {_when(asked)} and now")
+    if last is None:
+        stale.append("Globus sent no time of your last sign-in (last_authentication MISSING)")
+    elif not swarm.fresh(last, asked):
+        stale.append(f"your last sign-in {_when(last)} (last_authentication), not between the request at "
+                     f"{_when(asked)} and now")
+    if got == nonce:
+        echoed = "Globus echoed this swarm's nonce"
+    elif got is None:
+        echoed = "nonce MISSING: Globus echoed none"
+    else:
+        echoed = f"nonce DIFFERENT: Globus echoed {str(got)[:12]}…, this swarm's is {nonce[:12]}…"
+    return [
+        (sub == identity, "identity", "the same as your hpc-bridge login" if sub == identity else
+         f"ANOTHER identity: {sub} (hpc-bridge's login holds {identity})"),
+        (got == nonce, "this request", echoed),
+        (not stale, "fresh sign-in", "; ".join(stale) or f"{_when(last)}, after the request"),
+    ]
+
+
+def _checks_screen(checks: list[tuple[bool, str, str]]) -> Panel:
+    """'Globus sign-in checked': a row per check, ✔ when it passed, ✘ in red with what was found when it failed."""
+    grid = Table.grid(padding=(0, 2))
+    grid.add_column(no_wrap=True)
+    grid.add_column(style="dim", no_wrap=True)
+    grid.add_column()
+    for ok, label, found in checks:
+        grid.add_row(Text("✔", style="bold green") if ok else Text("✘", style="bold red"), Text(label),
+                     Text(_shown(found), style="" if ok else "red"))
+    return Panel(grid, title=Text("Globus sign-in checked"), box=box.ROUNDED, expand=False,
+                 border_style="green" if all(ok for ok, _, _ in checks) else "red")
+
+
+def _result(ok: bool, lead: str, rest: str = "") -> Text:
+    """A result line: `✔ lead` in bold green, or `✘ lead` in bold red, then the rest as written."""
+    return Text.assemble((f"{'✔' if ok else '✘'} {lead}", "bold green" if ok else "bold red"), _shown(rest))
 
 
 # Globus Auth shows `session_message` on its sign-in page. Neither the SDK nor its docs (as installed) state a length
@@ -128,7 +294,7 @@ def sign_in_message(swarm_id: str, digest: str, terms: dict[str, Any]) -> str:
     — at most SESSION_MESSAGE_MAX characters in every case: the job line is shortened first, then anything else but
     the digest."""
     end = f"; terms {digest[:12]}"
-    tail = f"; cap {terms['cap']:g} {terms['unit']}; deadline {terms['deadline_hours']:g} h"
+    tail = f"; cap {_amount(terms['cap'], terms['unit'])}; deadline {terms['deadline_hours']:g} h"
     head = f"hpc-bridge: confirm swarm {swarm_id} on {terms.get('facility')}: {terms['jobs']} × "
     line = str(terms["request"])
     room = SESSION_MESSAGE_MAX - len(head) - len(tail) - len(end)
@@ -141,36 +307,37 @@ def sign_in_message(swarm_id: str, digest: str, terms: dict[str, Any]) -> str:
 
 
 def confirm(swarm_id: str, *, sign_in: Callable[..., SignedIn], ask: Callable[[str], str],
-            state_dir: str | Path | None = None, say: Callable[[str], None] = print) -> ConfirmResult:
-    """Show the terms, ask, sign in afresh, check, write the confirmation (see the module doc)."""
+            state_dir: str | Path | None = None, say: Callable[[str], None] | None = None) -> ConfirmResult:
+    """Show the terms, ask, sign in afresh, check, write the confirmation (see the module doc). `say`: where each part
+    goes, as plain text (a log, a test); None, this terminal."""
     said: list[str] = []
 
-    def out(text: str) -> None:
-        said.append(text)
-        say(text)
+    def out(screen: RenderableType) -> None:
+        said.append(_put(screen, say))
 
-    def done(ok: bool, reason: str | None, digest: str | None, text: str) -> ConfirmResult:
-        out(text)
+    def done(ok: bool, reason: str | None, digest: str | None, why: str) -> ConfirmResult:
+        out(_result(True, "Confirmed:", f" {why}") if ok else _result(False, "Not confirmed", f" — {why}"))
         return ConfirmResult(ok=ok, reason=reason, swarm_id=swarm_id, digest=digest, text="\n".join(said))
 
     led = Ledger.open(state_dir)
     try:
         row = led.swarm(swarm_id)
         if row is None:
-            return done(False, "unknown_swarm", None, f"No swarm {swarm_id!r} in {led.path}: check the id (and "
+            return done(False, "unknown_swarm", None, f"no swarm {swarm_id!r} in {led.path}: check the id (and "
                         "--state-dir, if the server uses HPC_BRIDGE_STATE_DIR).")
         digest = str(row["digest"])
         if row["state"] != "requested":
-            return done(False, "not_requested", digest, f"Swarm {swarm_id} is {row['state']}: there is nothing to "
+            return done(False, "not_requested", digest, f"swarm {swarm_id} is {row['state']}: there is nothing to "
                         "confirm. A new swarm is asked for with open_swarm.")
         terms = json.loads(row["terms"])
         if swarm.terms_digest(terms) != digest:
-            return done(False, "terms_changed", digest, "The swarm's recorded terms do not match their digest: "
-                        "nothing was confirmed. Ask the agent to ask for the swarm again.")
-        out(_terms_text(swarm_id, row, terms))
-        answer = ask("\nConfirm these terms with a fresh Globus sign-in in your browser? Type yes to go on: ")
+            return done(False, "terms_changed", digest, "the swarm's recorded terms do not match their digest. Ask "
+                        "the agent to ask for the swarm again.")
+        out(_terms_screen(swarm_id, row, terms))
+        answer = _answer(Text.assemble(("Confirm these terms with a fresh Globus sign-in in your browser?", "bold"),
+                                       " Type ", ("yes", "bold green"), " to go on: "), ask, say)
         if answer.strip().lower() not in ("yes", "y"):
-            return done(False, "declined", digest, "Not confirmed: nothing was written.")
+            return done(False, "declined", digest, "nothing was written.")
         nonce = swarm.confirm_nonce(swarm_id, digest)
         try:
             got = sign_in(nonce=nonce, identity=row["identity"], message=sign_in_message(swarm_id, digest, terms))
@@ -181,55 +348,41 @@ def confirm(swarm_id: str, *, sign_in: Callable[..., SignedIn], ask: Callable[[s
                 why = "no input"
             else:
                 why = f"{type(exc).__name__}: {' '.join(str(exc).split())}"[:160]
-            return done(False, "sign_in_failed", digest, f"The Globus sign-in did not complete ({why}): nothing was "
-                        "confirmed. Run the command again to retry.")
+            return done(False, "sign_in_failed", digest, f"the Globus sign-in did not complete ({why}). Run the "
+                        "command again to retry.")
         try:
             claims = swarm.verify_id_token(got.id_token)
         except Exception as exc:  # noqa: BLE001 - any failure to verify is no confirmation
-            return done(False, "unverified", digest, f"Globus's answer could not be verified ({type(exc).__name__}): "
-                        "nothing was confirmed.")
+            out(_checks_screen([(False, "signed by Globus", f"could not be verified: {type(exc).__name__}")]))
+            return done(False, "unverified", digest, f"Globus's answer could not be verified ({type(exc).__name__}).")
         sub, got_nonce, iat = claims.get("sub"), claims.get("nonce"), claims.get("iat")
-        if got_nonce is None:
-            nonce_word = "MISSING"
-        else:
-            nonce_word = "echoed, matches" if got_nonce == nonce else "echoed, DIFFERENT"
         asked = float(row["requested_at"])
         last = swarm._seconds(claims.get("last_authentication"))
-        last_word = ("MISSING" if last is None else
-                     f"{_when(last)} (after the request: {'yes' if swarm.fresh(last, asked) else 'NO'})")
-        auth_word = "not sent by Globus (not needed)" if claims.get("auth_time") is None else "sent (not needed)"
-        out("Globus sign-in, the claims it sent:\n"
-            f"  identity (sub): {'the same as hpc-bridge login' if sub == row['identity'] else 'ANOTHER identity'}\n"
-            f"  nonce: {nonce_word}\n"
-            f"  iat {_when(iat)}, exp {_when(claims.get('exp'))}\n"
-            f"  last_authentication: {last_word}\n"
-            f"  auth_time: {auth_word}")
+        out(_checks_screen(_checks(claims, identity=row["identity"], nonce=nonce, asked=asked)))
         if sub != row["identity"]:
-            return done(False, "other_identity", digest, "Not confirmed: that sign-in is another Globus identity than "
-                        "the one hpc-bridge's login holds. Run the command again and sign in as that identity.")
+            return done(False, "other_identity", digest, "that sign-in is another Globus identity than the one "
+                        "hpc-bridge's login holds. Run the command again and sign in as that identity.")
         if not swarm.fresh(swarm._seconds(iat), asked):
-            return done(False, "stale_sign_in", digest, "Not confirmed: Globus's token was not issued between the "
-                        f"swarm's request and now (its iat; Globus's clock may differ from this machine's by up to "
+            return done(False, "stale_sign_in", digest, "Globus's token was not issued between the swarm's request "
+                        "and now (its iat; Globus's clock may differ from this machine's by up to "
                         f"{swarm.SKEW_S / 60:g} minutes). Run the command again.")
         if last is None:
-            return done(False, "no_last_authentication", digest, "Not confirmed: Globus's token carries no "
-                        "last_authentication (its time of your last sign-in), so a fresh sign-in is not shown. Run the "
-                        "command again.")
+            return done(False, "no_last_authentication", digest, "Globus's token carries no last_authentication (its "
+                        "time of your last sign-in), so a fresh sign-in is not shown. Run the command again.")
         if not swarm.fresh(last, asked):
-            return done(False, "stale_sign_in", digest, "Not confirmed: your last sign-in (last_authentication) was "
-                        "not made after the swarm was asked for — Globus reused an earlier session. Run the command "
-                        "again and enter your credentials.")
+            return done(False, "stale_sign_in", digest, "your last sign-in (last_authentication) was not made after "
+                        "the swarm was asked for: Globus reused an earlier session. Run the command again and enter "
+                        "your credentials.")
         if got_nonce != nonce:
-            return done(False, "other_terms", digest, "Not confirmed: that sign-in was not made for these terms (its "
-                        "nonce). Run the command again.")
+            return done(False, "other_terms", digest, "that sign-in was not made for these terms (its nonce). Run the "
+                        "command again.")
         try:
             led.add_swarm_confirm(swarm_id, digest=digest, identity=str(sub), nonce=str(got_nonce), iat=iat,
                                   exp=claims.get("exp"), id_token=got.id_token,
                                   exchange_token=got.exchange_token, exchange_expires=got.exchange_expires_at)
         except SwarmTermsChanged as exc:
-            return done(False, "terms_changed", digest, f"Not confirmed: {exc}. Ask the agent to show you the new "
-                        "terms.")
-        return done(True, None, digest, f"Confirmed: swarm {swarm_id} on the terms above. Tell the agent; its next "
+            return done(False, "terms_changed", digest, f"{exc}. Ask the agent to show you the new terms.")
+        return done(True, None, digest, f"swarm {swarm_id} on the terms above. Tell the agent; its next "
                     f"open_swarm(swarm_id=\"{swarm_id}\") opens it.")
     finally:
         led.close()
@@ -249,33 +402,35 @@ def _login_runner_for(row: dict[str, Any]) -> Callable[[str], str]:   # pragma: 
     return run
 
 
-def close(swarm_id: str, *, state_dir: str | Path | None = None, say: Callable[[str], None] = print,
+def close(swarm_id: str, *, state_dir: str | Path | None = None, say: Callable[[str], None] | None = None,
           run_login: Callable[[str], str] | None = None) -> bool:
     """`hpc-bridge close <swarm_id>`: the user ends a swarm (its coordinator gone, or a swarm opened by mistake): its
     confirmations' tokens deleted, every server's roles for it lift, and its job — if it has one — is ended the way
     every close path ends it (swarm_sched.begin_end/after_end): `qdel <its id>` over its endpoint's login shape,
     printed. When that cannot run (the endpoint offline), the swarm stays `closing` and the command prints the qdel for
-    the user to run, and the dead-man bound. True once it is closed or its qdel was sent (the listing came back)."""
+    the user to run, and the dead-man bound. True once it is closed or its qdel was sent (the listing came back): its
+    one line starts ✔, else ✘. `say`: where that line goes, as plain text; None, this terminal."""
     from . import swarm_sched
+
+    def done(ok: bool, message: str) -> bool:
+        _put(_result(ok, "", message), say)
+        return ok
 
     led = Ledger.open(state_dir)
     try:
         row = led.swarm(swarm_id)
         if row is None:
-            say(f"No swarm {swarm_id!r} in {led.path}: check the id (and --state-dir).")
-            return False
+            return done(False, f"No swarm {swarm_id!r} in {led.path}: check the id (and --state-dir).")
         if row["state"] == "closed":
-            say(f"Swarm {swarm_id} was already closed ({row.get('close_reason') or 'ended'}).")
-            return True
+            return done(True, f"Swarm {swarm_id} was already closed ({row.get('close_reason') or 'ended'}).")
         if not row.get("job_id"):
             led.close_swarm(swarm_id, reason="closed by the user (hpc-bridge close)")
-            say(f"Closed swarm {swarm_id}: nothing of it was submitted, and its other agents are no longer refused.")
-            return True
+            return done(True, f"Closed swarm {swarm_id}: nothing of it was submitted, and its other agents are no "
+                        "longer refused.")
         cmd, native, sent = swarm_sched.begin_end(led, swarm_id, "closed by the user (hpc-bridge close)")
         if cmd is None:
-            say(f"Swarm {swarm_id} is closing: its job is still being submitted, and the server that submits it ends "
-                "it. Run `hpc-bridge close` again shortly.")
-            return False
+            return done(False, f"Swarm {swarm_id} is closing: its job is still being submitted, and the server that "
+                        "submits it ends it. Run `hpc-bridge close` again shortly.")
         word = "qdel" if json.loads(row["terms"]).get("scheduler") == "pbs" else "scancel"
         dead_man = int(json.loads(row["terms"]).get("dead_man_minutes") or 60)
         yourself = (f"End its job yourself on the facility: {word} {native}. Otherwise hpc-bridge sends it on its next "
@@ -284,18 +439,15 @@ def close(swarm_id: str, *, state_dir: str | Path | None = None, say: Callable[[
         try:
             out = (run_login or _login_runner_for(row))(cmd)
         except Exception as exc:  # noqa: BLE001 - the user is told what to run instead
-            say(f"Swarm {swarm_id} is closing, but its endpoint could not be reached ({type(exc).__name__}: {exc}). "
-                + yourself)
-            return False
+            return done(False, f"Swarm {swarm_id} is closing, but its endpoint could not be reached "
+                        f"({type(exc).__name__}: {exc}). " + yourself)
         gone = swarm_sched.after_end(led, swarm_id, out, sent=sent)
         if gone is None:      # no listing came back: no evidence the qdel ran
-            say(f"Swarm {swarm_id} is closing, but `{word} {native}` could not be sent yet: its endpoint's login "
-                "shape gave no answer. " + yourself)
-            return False
-        say((f"Sent `{word} {native}` for swarm {swarm_id}: " if sent else f"Swarm {swarm_id}: ")
-            + ("the scheduler lists its job no more; the swarm is closed." if gone else
-               "the scheduler still lists its job (ending); the swarm is closing until it is gone."))
-        return True
+            return done(False, f"Swarm {swarm_id} is closing, but `{word} {native}` could not be sent yet: its "
+                        "endpoint's login shape gave no answer. " + yourself)
+        return done(True, (f"Sent `{word} {native}` for swarm {swarm_id}: " if sent else f"Swarm {swarm_id}: ")
+                    + ("the scheduler lists its job no more; the swarm is closed." if gone else
+                       "the scheduler still lists its job (ending); the swarm is closing until it is gone."))
     finally:
         led.close()
 
