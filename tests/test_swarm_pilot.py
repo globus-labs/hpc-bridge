@@ -494,8 +494,10 @@ async def test_a_second_give_back_in_an_open_swarm_says_it_was_already_given_bac
 
 
 async def test_a_draining_give_back_sets_the_nodes_count_with_the_handles_retirement(tmp_path, monkeypatch):
-    """No gap for another process's close: the node's `running` is written in the give-back's own transaction, so a
-    finish_swarm that runs right after it leaves the ended node with nothing running."""
+    """No gap for another process's close: the node's `running` is written in one transaction with its return to the
+    pool (`return_swarm_node`; since the reviews of 2026-12-08 that is after the node was signalled, the handle claimed
+    before), so a finish_swarm that runs right after it leaves the ended node with nothing running. (A finish_swarm
+    between the claim and the return: test_a_give_back_in_flight_as_the_job_ends_leaves_nothing_running.)"""
     g = _fake_globus(monkeypatch)
     w = pbs_world(tmp_path)
     sid = (await _running(w, g, monkeypatch)).swarm.swarm_id
@@ -507,17 +509,19 @@ async def test_a_draining_give_back_sets_the_nodes_count_with_the_handles_retire
 
     monkeypatch.setattr(w.exchange, "call", call)
     led = w.app.ledger
-    retire = led.release_swarm_handle
+    give_back = led.return_swarm_node
+    returned: list[tuple] = []
 
     def then_the_job_ends(handle, **kw):
-        done = retire(handle, **kw)
+        give_back(handle, **kw)
+        returned.append((kw["node_state"], kw["running"]))
         other = _ledger()                              # another process closes the swarm right after
         other.finish_swarm(sid, reason="its job ended on its own (exit 0)")
         other.close()
-        return done
 
-    monkeypatch.setattr(led, "release_swarm_handle", then_the_job_ends)
+    monkeypatch.setattr(led, "return_swarm_node", then_the_job_ends)
     await _as(w.app, W1, "cancel", id=h)
+    assert returned == [("draining", 1)], returned     # the premise: a draining return, its count 1
     nodes = [(n["state"], n["running"]) for n in _ledger().swarm_nodes(sid)]
     assert nodes == [("ended", 0)] * len(nodes), nodes
     _reset_all(w)
