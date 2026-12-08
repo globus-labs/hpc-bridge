@@ -376,35 +376,75 @@ def _member(app: AppCtx, agent: Agent, row: dict[str, Any]) -> bool:
                                   for h in batch.ledger_of(app).swarm_handles(row["id"], live=True))
 
 
-def spend_refusal(app: AppCtx, agent: Agent) -> tuple[str, str] | None:
-    """Whether this call may start spend while a swarm is open: ("swarm_open", why) — this agent coordinates an open
-    swarm, whose budget is the only one the user confirmed (the user's ruling, 2026-12-02: its other billed paths are
-    refused; a relayed yes proves nothing) —, ("swarm_worker", why) — a worker of an open swarm: in this process every
-    agent but its coordinator (phase 2), in any process an agent of its conversation or bound to one of its nodes —,
-    or None."""
+def _role(app: AppCtx, agent: Agent) -> tuple[str, str] | None:
+    """This agent's role in an open swarm: ("swarm_open", the swarm it coordinates), ("swarm_worker", the swarm it is a
+    worker of — in this process every agent but its coordinator (phase 2), in any process an agent of its conversation
+    or bound to one of its nodes), or None."""
     live = _held(app)
     rows = _open_rows(app)
     for r in rows:
         if agent.id and _coordinator(r) == agent.id:
-            sid = r["id"]
-            # the way on names only the tools this server has: reach off, no assign_node and no node= (hpc_bridge.reach)
-            way = (f"Put the work on a node of the swarm (assign_node, then run_shell(node=…)), or end the swarm first "
-                   f"with cancel(\"{sid}\")." if app.reach else
-                   f"End the swarm first with cancel(\"{sid}\"), or the user ends it with `hpc-bridge close {sid}` in "
-                   "their own terminal; putting work on its nodes needs HPC_BRIDGE_REACH=1, which this server was "
-                   "started without.")
-            return "swarm_open", (
-                f"Refused, nothing was started: your swarm {sid} is open, and its budget is the one the user "
-                f"confirmed — a yes in this chat proves nothing about the user. {way} Free login-shape commands still "
-                "run.")
+            return "swarm_open", r["id"]
     worker_of = next(iter(live), None) if live and not any(s["coordinator"] == agent.id for s in live.values()) \
         else next((r["id"] for r in rows if _coordinator(r) != agent.id and _member(app, agent, r)), None)
-    if worker_of is None:
+    return None if worker_of is None else ("swarm_worker", worker_of)
+
+
+def _way_on(app: AppCtx, sid: str) -> str:
+    """The coordinator's way on, naming only the tools this server has: reach off, no assign_node and no node=
+    (hpc_bridge.reach)."""
+    if app.reach:
+        return (f"Put the work on a node of the swarm (assign_node, then run_shell(node=…)), or end the swarm first "
+                f"with cancel(\"{sid}\").")
+    return (f"End the swarm first with cancel(\"{sid}\"), or the user ends it with `hpc-bridge close {sid}` in their "
+            "own terminal; putting work on its nodes needs HPC_BRIDGE_REACH=1, which this server was started without.")
+
+
+def spend_refusal(app: AppCtx, agent: Agent) -> tuple[str, str] | None:
+    """Whether this call may start spend while a swarm is open: ("swarm_open", why) — this agent coordinates an open
+    swarm, whose budget is the only one the user confirmed (the user's ruling, 2026-12-02: its other billed paths are
+    refused; a relayed yes proves nothing) —, ("swarm_worker", why) — a worker of an open swarm (`_role`) —, or
+    None."""
+    role = _role(app, agent)
+    if role is None:
         return None
-    return "swarm_worker", (
-        f"Refused, nothing was started: swarm {worker_of} is open, and while it is open only its coordinator — the "
-        "agent that asked for it — may start spend (a billed block, a job, a batch, a campaign, a handoff, another "
-        f"swarm). Ask the coordinator. {_ends(worker_of)}")
+    reason, sid = role
+    if reason == "swarm_open":
+        return reason, (
+            f"Refused, nothing was started: your swarm {sid} is open, and its budget is the one the user confirmed — a "
+            f"yes in this chat proves nothing about the user. {_way_on(app, sid)} Free login-shape commands still run.")
+    return reason, (
+        f"Refused, nothing was started: swarm {sid} is open, and while it is open only its coordinator — the agent "
+        "that asked for it — may start spend (a billed block, a job, a batch, a campaign, a handoff, another swarm). "
+        f"Ask the coordinator. {_ends(sid)}")
+
+
+def submit_refusal(app: AppCtx, agent: Agent, submit: str | None, *, unread: str = "") -> tuple[str, str] | None:
+    """A scheduler job a command submits by hand (`submit`: sbatch, qsub, …) while a swarm is open: refused for every
+    agent of it, its coordinator too — the job would bill outside the swarm's budget, the one the user confirmed. With
+    `submit` None the command could not be read for one (`unread`: why), and is refused all the same: a swarm's door
+    fails closed (swarm_nodes.hand_submit). (the reason, a notice naming the submit), or None (no swarm open for this
+    agent)."""
+    role = _role(app, agent)
+    if role is None:
+        return None
+    reason, sid = role
+    if submit is not None:
+        why = (f"Refused, nothing ran: the command runs `{submit}`, a scheduler job submitted by hand, and while swarm "
+               f"{sid} is open no agent of it submits one — its coordinator neither: the job would bill outside the "
+               "swarm's budget, the one the user confirmed.")
+    else:
+        why = (f"Refused, nothing ran: hpc-bridge could not read the command to check it for a scheduler job "
+               f"submitted by hand ({unread}). While swarm {sid} is open a command is run only once it is read: a job "
+               "submitted from it would bill outside the swarm's budget, the one the user confirmed. Send it again; "
+               "if this goes on, restart hpc-bridge.")
+    if reason == "swarm_open":
+        return reason, f"{why} {_way_on(app, sid)} Free login-shape commands still run."
+    nodes = ("Put the work on a node of the swarm: run_shell(node=…) on your own node, which the coordinator gives "
+             "with assign_node." if app.reach else
+             "Its nodes take work through a server started with HPC_BRIDGE_REACH=1, which this one was started "
+             "without.")
+    return reason, f"{why} {nodes} Free login-shape commands still run. {_ends(sid)}"
 
 
 # ---- open_swarm, and its close --------------------------------------------------------------------------------------

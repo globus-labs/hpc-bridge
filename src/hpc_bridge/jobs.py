@@ -137,9 +137,11 @@ def _own(u: dict[str, Any]) -> bool:
 
 def _less_excluded(un: list[dict[str, Any]], excluded: set[str]) -> list[dict[str, Any]]:
     """The meter's rows less the jobs the user excluded — never hpc-bridge's own block, whatever was excluded before it
-    was known to be one (review round 1: a yes no reading came before, a block a restart had forgotten)."""
-    return [u for u in un if _own(u) or (u.get("native_id") not in excluded
-                                         and _base(u.get("native_id")) not in excluded)]
+    was known to be one (review round 1: a yes no reading came before, a block a restart had forgotten). Matched by
+    base id on both sides: a swarm's baseline keeps PBS's full id (`9180854.aurora-pbs-0001…`) and the row carries
+    `9180854` (the Aurora pilot of 2026-12-08: the excluded decoy was counted)."""
+    gone = {_base(x) for x in excluded}
+    return [u for u in un if _own(u) or _base(u.get("native_id")) not in gone]
 
 
 def unledgered_rows(e: dict[str, Any]) -> list[dict[str, Any]]:
@@ -280,7 +282,7 @@ def fig_down(x: float) -> str:
 
 
 def _base(native: Any) -> str:
-    return str(native or "").split(".")[0].split("[")[0].split("_")[0]
+    return meter.base_id(native)
 
 
 # HPC_BRIDGE_ENVELOPE_MAX's forms: what may follow the figure, and the unit the ceiling then counts. The parser reads
@@ -512,10 +514,11 @@ async def tick(app: AppCtx, *, envelope_ids: list[str] | None = None, also_known
     jobs = led.jobs(envelope_ids=[e["id"] for e in all_envs])
     env_ids = {e["id"] for e in envs}
     sched = scheduler_of(app)
-    since = min([float(e["created_at"]) for e in envs] + [float(j["created_at"]) for j in jobs
-                                                         if j["envelope_id"] in env_ids]) - 120
-    cmd = meter.pbs_cmd() if sched == "pbs" else meter.slurm_cmd(time.strftime("%Y-%m-%dT%H:%M:%S",
-                                                                                time.gmtime(since)))
+    # Slurm's read starts before the earliest envelope's open, on the scheduler's clock; each envelope then counts only
+    # what may have run since ITS open (`meter.window`)
+    earliest = min([float(e["created_at"]) for e in envs] + [float(j["created_at"]) for j in jobs
+                                                            if j["envelope_id"] in env_ids])
+    cmd = meter.pbs_cmd() if sched == "pbs" else meter.slurm_cmd(meter.sacct_since(earliest, _now()))
     if wait_s > 0 and (held := await _login_free(app, wait_s)) is not None:
         return Tick(False, error=_busy_words(held, wait_s), busy=True)
     try:
@@ -574,7 +577,8 @@ async def tick(app: AppCtx, *, envelope_ids: list[str] | None = None, also_known
             # every row marked before the exclusions apply: hpc-bridge's own block is never excluded (review round 1)
             un = _less_excluded(_mark_session_blocks(app, meter.unledgered(
                 view, known_e, set(), accounts=accts or None, rate_of=_held_rate_of(app),
-                horizon_s=max(0.0, float(e["deadline"]) - now))), excluded)
+                horizon_s=max(0.0, float(e["deadline"]) - now),
+                since=meter.window(view, float(e["created_at"]), now))), excluded)
         else:   # not read: the jobs it did not start keep their last count, never nothing (review B3)
             un = _less_excluded(_mark_session_blocks(app, [u for u in json.loads(e.get("unledgered") or "[]")
                                                            if _base(u.get("native_id")) not in known_e]), excluded)
@@ -829,12 +833,13 @@ def _mark_session_blocks(app: AppCtx, un: list[dict[str, Any]]) -> list[dict[str
 
 
 def _not_own(app: AppCtx, ids: set[str]) -> set[str]:
-    """Of excluded `ids`, those no reading needs to price: none while the session's block's job is not known (any may
-    be it), and never one of hpc-bridge's own blocks (it is counted whatever was excluded)."""
+    """Of excluded `ids`, those no reading needs to price, by base id (as the readings key them): none while the
+    session's block's job is not known (any may be it), and never one of hpc-bridge's own blocks (it is counted
+    whatever was excluded)."""
     if _block_job_unknown(app):
         return set()
     own = session_blocks(app) | earlier_blocks(app)
-    return {x for x in ids if _base(x) not in own}
+    return {_base(x) for x in ids} - own
 
 
 def _releasable(app: AppCtx) -> set[str]:
@@ -1434,8 +1439,7 @@ async def _held_now(app: AppCtx, accounts: list[str], exclude: list[str], horizo
     # (an ended envelope's block is no new envelope's to leave out: `_ended_blocks`)
     known = ({_base(j["native_id"]) for j in ledgered if j.get("native_id")}
              - set(_ended_blocks(ledgered, envs, _now())))
-    cmd = meter.pbs_cmd() if sched == "pbs" else meter.slurm_cmd(time.strftime("%Y-%m-%dT%H:%M:%S",
-                                                                                time.gmtime(_now() - 120)))
+    cmd = meter.pbs_cmd() if sched == "pbs" else meter.slurm_cmd(meter.sacct_since(_now(), _now()))
     try:
         out = await _login(app, cmd)
     except Exception as exc:  # noqa: BLE001 - not read: the proposal says so
@@ -1444,6 +1448,8 @@ async def _held_now(app: AppCtx, accounts: list[str], exclude: list[str], horizo
     if meter.END_MARK not in raw:
         return False, [], raw.strip()[-200:] or "the login shape did not answer"
     view = meter.parse_pbs(raw) if sched == "pbs" else meter.parse_slurm(raw)
+    read_at = _now()
+    since = meter.window(view, read_at, read_at)   # the envelope opens now at the earliest: nothing ended before counts
     meter.journal_tick(envelope_id=None, jobs=0, sacct_calls=view.calls, source=view.source)
     if not view.ok:
         return False, [], view.error or "the accounting did not answer"
@@ -1451,7 +1457,7 @@ async def _held_now(app: AppCtx, accounts: list[str], exclude: list[str], horizo
     accts = {a for a in accounts if a}
     # every row marked before the exclusions apply: hpc-bridge's own block is never excluded (review round 1)
     return True, _less_excluded(_mark_session_blocks(app, meter.unledgered(
-        view, known, set(), accounts=accts or None, rate_of=_held_rate_of(app), horizon_s=horizon_s)),
+        view, known, set(), accounts=accts or None, rate_of=_held_rate_of(app), horizon_s=horizon_s, since=since)),
         set(exclude)), ""
 
 
@@ -2704,6 +2710,15 @@ class HandResult:
     running: bool = False   # the command has not ended (no `after` snapshot yet)
 
 
+def _skip_filter(skip: list[str]) -> str:
+    """The login node's filter that leaves out the lines of jobs whose base id is in `skip`, as the scheduler prints
+    them: PBS `123.server`, `123[].server`, `123[4].server`; Slurm `123`, `123_4` — never `1234`. (An exact match never
+    took a PBS line, so the next call read the same jobs again, never the rest.)"""
+    if not skip:
+        return "cat"
+    return "grep -vE " + " ".join("-e " + shlex.quote(f"^{re.escape(x)}([._[]|$)") for x in skip)
+
+
 async def reconcile_hand(app: AppCtx, h: dict[str, Any], *, final: bool, adopt: bool = True) -> HandResult:
     """D2 after the user's yes (round 3, the user's decision): the jobs of the user's that appeared between the
     command's two snapshots — before it, and when it ENDED (in the session dir: never at this later call, so a job the
@@ -2721,7 +2736,7 @@ async def reconcile_hand(app: AppCtx, h: dict[str, Any], *, final: bool, adopt: 
     known = sorted({_base(j["native_id"]) for j in led.jobs() if j.get("native_id")})
     excluded = set(json.loads((e or {}).get("excluded") or "[]"))
     skip = sorted(set(known) | {_base(x) for x in excluded})
-    filt = ("grep -vxF " + " ".join(f"-e {shlex.quote(x)}" for x in skip)) if skip else "cat"
+    filt = _skip_filter(skip)
     diff = '{ [ -f "$hd/before.ok" ] && [ -f "$hd/after.ok" ] && comm -13 "$hd/before" "$hd/after"; } 2>/dev/null'
     old = [x for x in led.hands(facility=facility_key(app), states=("closed",)) if x["token"] != token][:20]
     rm = "".join(f"rm -rf {row_engine.quoted_dir(_hand_dir(x))} 2>/dev/null; " for x in old)
@@ -2759,7 +2774,8 @@ async def _adopt_from(app: AppCtx, h: dict[str, Any], e: dict[str, Any] | None, 
     ended = "HPCB_CMD_ENDED" in raw
     body = raw.split("HPCB_NEW_BEGIN", 1)[-1].split("HPCB_NEW_END", 1)[0]
     new = [x.strip() for x in body.splitlines() if NATIVE_ID.fullmatch(x.strip())]
-    fresh = [x for x in new if _base(x) not in known and x not in excluded and _base(x) not in excluded]
+    skip = known | {_base(y) for y in excluded}   # by base id: the user's spelling of an id need not be qselect's
+    fresh = [x for x in new if _base(x) not in skip]
     res.found = bool(new)
     now = _now()
     # a command still running keeps its hand open whatever became of its envelope; only a day, or no envelope, ends it

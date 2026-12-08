@@ -23,7 +23,10 @@ down), `sacct_hang` (sacct blocks that many seconds first), `hide_sacct` / `hide
 list), `cancel_lag` (a scancel'd job stays listed COMPLETING for that many squeue reads), `refuse` (the next
 sbatch/qsub is refused), `no_receipt` (the next sbatch or qsub exits 0 printing no job id; the job exists),
 `lost_submit` (the next qsub exits 0 printing nothing and makes no job), `qsub_hang` (every qsub waits that many seconds
-before it reads the state: a submit in flight), `qselect_fail` (qselect cannot reach the server, rc 1, while set). PBS: `cancel_lag` keeps a qdel'd running job listed as exiting (`E`)
+before it reads the state: a submit in flight), `qselect_fail` (qselect cannot reach the server, rc 1, while set),
+`qstat_tz` (qstat prints its times in that zone whatever TZ says, as a site's qstat might). sacct honours `-S` (a
+`now-<seconds>` or a time: a job that ended before it is not listed) and prints `End` as an epoch under
+SLURM_TIME_FORMAT=%s; a PBS job shows its `ctime` (its submit) and, with `mtime` (epoch), that. PBS: `cancel_lag` keeps a qdel'd running job listed as exiting (`E`)
 for that many qstat reads; a job with `start_time` (epoch) shows it as `stime`, as qstat -f does, and its used walltime
 runs from it to its `end_time` (set when it is cancelled here, or by the test that ends it), else to now — the world's
 clock when the command's environment carries it (`HPCB_TEST_NOW`), else this machine's.
@@ -333,6 +336,10 @@ _SACCT = {
     "Submit": lambda j, t: time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(j["submit"])),
     "Start": lambda j, t: "Unknown" if _task_state(j, t) == "PENDING" else time.strftime(
         "%Y-%m-%dT%H:%M:%S", time.localtime(j["submit"])),
+    # when an ended job ended (its `end_time`): an epoch under SLURM_TIME_FORMAT=%s, else in the reader's zone; a live
+    # one, or one with no end set, is Unknown
+    "End": lambda j, t: _slurm_time(float(j["end_time"]))
+    if j.get("end_time") and _task_state(j, t) not in _LIVE else "Unknown",
     "SubmitLine": lambda j, t: " ".join(j.get("argv") or []),
     "Comment": lambda j, t: j.get("comment") or "",
 }
@@ -345,6 +352,24 @@ def _rows(j: dict[str, Any]) -> list[Any]:
     return [i for i in j["tasks"]["indices"] if j["tasks"]["state"][str(i)] != "PENDING"]
 
 
+def _slurm_time(t: float) -> str:
+    """A time as sacct prints it: an epoch under SLURM_TIME_FORMAT=%s, else `YYYY-MM-DDTHH:MM:SS` in the reader's zone."""
+    if os.environ.get("SLURM_TIME_FORMAT") == "%s":
+        return str(int(t))
+    return time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(t))
+
+
+def _since_epoch(spec: str) -> float | None:
+    """sacct's -S: `now-<seconds>` (on the scheduler's own clock), or `YYYY-MM-DDTHH:MM:SS` in the reader's zone;
+    anything else is no window here."""
+    if m := re.fullmatch(r"now-(\d+)", spec):
+        return _now() - int(m.group(1))
+    try:
+        return time.mktime(time.strptime(spec, "%Y-%m-%dT%H:%M:%S"))
+    except ValueError:
+        return None
+
+
 def sacct(argv: list[str], st: dict[str, Any]) -> int:
     knobs = st["knobs"]
     if knobs.get("sacct_hang"):
@@ -352,7 +377,7 @@ def sacct(argv: list[str], st: dict[str, Any]) -> int:
     if knobs.get("sacct_down"):
         print("sacct: error: Problem talking to the database: Connection refused", file=sys.stderr)
         return 1
-    fields, ids, sep = ["JobID", "State"], None, "|"
+    fields, ids, sep, since = ["JobID", "State"], None, "|", None
     i = 0
     while i < len(argv):
         a = argv[i]
@@ -366,12 +391,19 @@ def sacct(argv: list[str], st: dict[str, Any]) -> int:
             i += 1
         elif a.startswith("--jobs="):
             ids = a.split("=", 1)[1].split(",")
-        elif a in ("-S", "-E", "-u", "-s", "--starttime", "--endtime", "--user", "--state"):
+        elif a in ("-S", "--starttime"):
+            since = _since_epoch(argv[i + 1])
+            i += 1
+        elif a in ("-E", "-u", "-s", "--endtime", "--user", "--state"):
             i += 1
         i += 1
     hidden = set(knobs.get("hide_sacct") or [])
     for jid, j in sorted(st["jobs"].items(), key=lambda kv: int(kv[0])):
         if jid in hidden or (ids is not None and jid not in [x.split("_")[0] for x in ids]):
+            continue
+        # sacct's -S window (no -s): a job that ended before the window's start is not listed (sacct(1): "eligible
+        # jobs during the specified period"); one with no end set is
+        if ids is None and since is not None and j.get("end_time") and float(j["end_time"]) < since:
             continue
         for run in j.get("runs") or []:   # a requeued job's earlier runs (shown with -D / --duplicates)
             if "-D" in argv or "--duplicates" in argv:
@@ -635,6 +667,7 @@ def _pbs_job(j: dict[str, Any], task: Any = None) -> dict[str, Any]:
         # `no_used`: PBS lists it with no used walltime (a force-deleted job, say)
         "resources_used": {"walltime": _hms(used / 60)} if raw != "PENDING" and not j.get("no_used") else {},
         "comment": j.get("reason") or "",
+        "ctime": time.ctime(float(j["submit"])),   # when the server created it (its qsub), in the reader's zone
     }
     if j.get("start_time"):
         out["stime"] = time.ctime(float(j["start_time"]))   # as PBS prints it: `Wed Dec  2 15:31:25 2026`
@@ -644,6 +677,8 @@ def _pbs_job(j: dict[str, Any], task: Any = None) -> dict[str, Any]:
         out["Exit_status"] = 0 if raw == "COMPLETED" else 271 if raw == "CANCELLED" else 1
         if j.get("end_time"):   # when PBS recorded its end (qstat -x keeps it), in the reader's zone like stime
             out["obittime"] = time.ctime(float(j["end_time"]))
+    if j.get("mtime"):   # when the server last changed the job (never before its end)
+        out["mtime"] = time.ctime(float(j["mtime"]))
     if j.get("array") and task is None:
         out["array"] = True
         out["array_indices_submitted"] = j["array"]
@@ -651,6 +686,9 @@ def _pbs_job(j: dict[str, Any], task: Any = None) -> dict[str, Any]:
 
 
 def qstat(argv: list[str], st: dict[str, Any]) -> int:
+    if st["knobs"].get("qstat_tz"):   # a site's qstat that prints its times in a zone of its own, whatever TZ says
+        os.environ["TZ"] = str(st["knobs"]["qstat_tz"])
+        time.tzset()
     ids = [a for a in argv if a[:1].isdigit()]
     want = [x.split(".")[0].split("[")[0] for x in ids]
     if "-F" in argv and "json" in argv:

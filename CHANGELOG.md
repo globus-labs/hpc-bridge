@@ -5,6 +5,113 @@ installed plugin only when that version changes); git tags mark releases.
 
 ## Unreleased
 
+### Fixed
+- **An envelope counts only what may have run while it was open** (the Aurora swarm pilot of 2026-12-08; vault
+  `Modules/meter.md` "The window", `jobs.md`, `swarm_sched.md`; proofs `tests/test_envelope_sweep_20261208.py`, 9
+  red on aa1782e). PBS's `qstat -x` keeps days of history and the meter's read had no window, so every ended job in it
+  was counted as a job hpc-bridge did not start; Slurm's `sacct -S` starts at the earliest envelope a reading covers,
+  so a later envelope counted every job since an earlier one's open. Now one rule, on both: a job the scheduler says
+  ended before the envelope opened (less 120 s for the two clocks) charges it nothing — `obittime` on PBS, `End` on
+  Slurm (added to the meter's sacct fields) —; one that ran across the open counts whole, the part before the open
+  included (as sacct's window lists it and as the proposal priced it); one whose end cannot be read counts.
+  - A swarm's envelope opened at 08:40 with three FAILED jobs of Dec 2–5 still in `qstat -x`: before, `spent 0.8861`
+    of `cap 0.6667`, `remaining -0.3028`, those three listed in `unledgered` (0.445 node-hours); now `spent` is its job's
+    own bill (0.4411) and they are not listed.
+  - A Jobs-mode proposal on PBS: before, its cap held the charge of the user's ended jobs ("Already held …"); now
+    the job's worst case alone when nothing the user runs can bill.
+  - Slurm, two envelopes read together: before, a job that ended between their opens was counted in both; now only in
+    the one open while it ran.
+  - The cut is made on the scheduler's clock (review round 1; proofs `tests/test_envelope_sweep_20261208_r1.py`, 9 red
+    on 6480e89 — two of them only by what they read, `SchedView.clock` and `jobs._skip_filter` — and 2 guards). Each
+    read measures the two clocks' difference (the login node's `date +%s` on Slurm, qstat's `timestamp` on PBS), and
+    sacct's own `-S` is `now-<seconds>`, counted on the scheduler's clock. With this machine's clock 5 minutes fast, a
+    job that ran just after the open: before the round, dropped (a 64-node minute, 1.07 node-hours); now counted.
+  - No time zone stands between the meter and a job's end: sacct prints `End` as an epoch (`SLURM_TIME_FORMAT=%s`),
+    and a PBS read whose times do not read as UTC against qstat's own clock (an end or a running start after it, a
+    running job whose start plus used walltime is far from it) cuts nothing: everything counts on that read.
+  - A job squeue lists as live is never dropped with its ended runs: before the round, a requeued job whose only sacct
+    row was its earlier run, ended before the open, was not listed; now its next run holds a full walltime. This also
+    commits a requeued job's next run, which had counted nowhere before this release (committed 0, now its walltime).
+  - A PBS job that ended with no `obittime` is dated by its `mtime`: before the round it counted in every envelope.
+  - **The rule on PBS, and its cost: a read cuts only while a job of the user's runs** (review rounds 2 and 3; proofs
+    `tests/test_envelope_sweep_20261208_r2.py`: 5 red on d973b68, 2 more on 0aee8f5, 1 guard). A qstat that prints its
+    own zone whatever `TZ` says reads every time hours early west of UTC; with nothing running, the round-1 check
+    trusted such a read, and before, a 64-node-hour job that ran inside the window was cut. Now only a running job
+    whose start plus used walltime agrees with qstat's own clock shows a PBS read's zone, and only then does the window
+    cut. A job of hpc-bridge's own proves nothing: round 2 let its `ctime` vouch for the read, and a late qsub or a
+    recycled PBS id passed a misread off as UTC (the user's decision of 2026-12-08: dropped). **The cost:** a PBS read
+    with nothing of the user's running counts every job still in qstat's history — over, never under — so a proposal,
+    an admission, or an envelope's last reading after its jobs ended can name the user's ended jobs again, as before
+    this release. The user's way to leave them out is `exclude_jobs` on submit_job or open_campaign. Slurm is
+    unchanged: its `End` is an epoch, and every read with its clock cuts.
+  - The Slurm read's clock is its own last line: before, a job named `HPCB_CLOCK=9999999999` was taken for it and
+    every ended job was cut; now it is never read.
+  - A task on its way out (COMPLETING in squeue) is not held as a run squeue shows: before, beside a RUNNING task
+    sacct had not recorded, an array read 8.0 committed; now 4.0.
+- **Excluded ids match by base id, however written.** The swarm's baseline keeps the user's jobs as qselect prints
+  them (`9180854.aurora-pbs-0001.hostmgmt.cm.aurora.alcf.anl.gov`) and the meter's rows carry `9180854`, so the
+  excluded, held decoy was counted (0.0833 committed); a user's `exclude_jobs` of the id `qstat -f` prints never took on
+  PBS either. Before: the job listed in `unledgered` and its walltime in `committed`; now: not counted. A hand submit's
+  adoption also matches by base id: a job excluded as `4242.pbs-0001` while qselect printed `4242.pbs-0001.example.org`
+  was adopted, and on PBS the login node's exact-match filter never skipped a job already adopted, so past `READ_BATCH`
+  jobs the next call read the same ones again and never adopted the rest (before: 2 of 3 adopted with a batch of 2;
+  now 3).
+- The envelope's stored `spent` / `committed` are the last meter reading, as before (a swarm's envelope, read only
+  when Jobs mode reads its facility, can store 0 / 0 while its job has billed): no decision reads them — the ceiling
+  and admission read each job's own row — and only the ledger listing (`status()` with no id) shows them. Unchanged;
+  stated in the vault.
+
+- **Five small swarm items the Aurora pilot of 2026-12-08 found** (vault `Planned/Agent swarms.md` §13 "Phase 5, the
+  pilot's small findings", `Modules/swarm_nodes.md`, `swarm_sched.md`, `swarm.md`, `server.md`, `ledger.md`; proofs
+  `tests/test_swarm_pilot.py`, 50 tests: 17 red on aa1782e with 13 guards green before and after; review round 1's
+  10 red on 0f10c86, with 4 guards; review round 2's 5 red on 912e155, with 1 guard).
+  - **G6, a billed call in a swarm is refused at once, never asked first.** While a swarm was open, `run_shell` with no
+    node answered the block's spend question and the refusal came only at the yes, so an agent could ask the user to
+    approve a block that would then be refused. Old → new, for the coordinator (`swarm_open`) and every agent of the
+    swarm (`swarm_worker`):
+    - `run_shell(command=…)` (compute shape, no node) and `reset_session()` on the compute shape: `needs_confirmation`
+      → `refused`. Also on a block confirmed and warm before the swarm opened, where a command, or a reset, ran →
+      `refused`: the swarm's budget is the only one while it is open.
+    - A scheduler job submitted by hand (sbatch, qsub, salloc; srun from the login node), read as the swarm's node
+      guard reads it — in command position, the bodies of the functions the command defines too
+      (`swarm_nodes.hand_submit`; review round 1: a submit inside a function slipped a weaker reading): over
+      `run_shell(…, shape="login")` with no envelope open, ran with #176's advisory → `refused`; over `login_shell`,
+      ran with the advisory → refused (exit code 1, nothing run over the fresh SSH). The refusal names the submit it
+      found, and says the coordinator is refused it too (a worker's said "Ask the coordinator") and that work goes on
+      a node of the swarm.
+    - Each is refused at the tool's door (`server._swarm_door`), as `ensure_endpoint_up`, `submit_job`, `run_batch`,
+      `open_campaign` and `export_handoff` already were. A free login-shape command still runs, one that only names a
+      scheduler command (`grep qsub log`) included, and with no swarm open a hand submit keeps #176's advisory
+      unchanged.
+    - The swarm's doors fail closed (review round 2): a command whose reading fails (the executor shutting down, a
+      lexer surprise) is refused there, saying it could not be read — at the login door and by a node's guard
+      (`node_submit`) — never run unread. Outside a swarm, #176's reading stands as it was.
+  - **`swarm.close` is written exactly once, on every close path**, when the close is decided (the swarm leaves
+    `requested` or `open`: `Ledger._closes`). Old → new: the coordinator-gone drain (D14), two events in one second →
+    one; a job that ended on its own (the dead-man), and a failed submit, none → one; the user's `hpc-bridge close` of
+    a draining swarm, a second event → none; the coordinator's abort, one (unchanged).
+  - **A new event, `swarm.release`** (`{handle, node, worker, why}`), whenever a handle retires: its worker's or the
+    coordinator's `cancel("hnd-…")`, and each live handle a close retires. A node given back and given again now
+    reads assign, release, assign — it read as two assigns of one worker to one node. A handle given back twice is
+    logged once. A give-back whose handle a close or the job's end retired on its way (review round 1) records nothing
+    more: old → new, the node `ended` with `running 1` and "draining … can be given again with assign_node" → the node
+    untouched (`running 0`) and "retired meanwhile, ended with the swarm's job: swarm … is closed"
+    (`Ledger.release_swarm_handle` says whether it retired the handle). Two give-backs of one node at once in an open
+    swarm (its worker's and the coordinator's; review round 2): the later answers `down`, "already given back (given
+    back by the coordinator)" — never that the swarm's job is being ended. A give-back of an already retired handle
+    names what retired it ("already given back" → "already given back (…)"). A draining node's `running` is written
+    in the give-back's own transaction, so another process's close never leaves it `ended` with `running 1`.
+  - **A command still recorded when the swarm's job ends is settled with the job** (`Ledger.finish_swarm`). Old → new:
+    the job's nodes read `ended` with `running 1` (a command the dead-man killed with the job) → `running 0`; the
+    command's record gains `swarm_request.ended_at` (a new column, added on open); `poll_task("hnd-….n")` on it,
+    `refused` (`swarm_closed`, "its nodes take no more commands") → `failed`, no exit code and no output, naming the
+    swarm, its job and why it ended, with nothing asked of the gone node. A result that reached its agent as the job
+    ended is never reported lost afterwards (review round 1).
+  - **A retired handle says what retired it.** `swarm_handle.released_why`, and the `node_released` refusal that
+    quotes it: "given back (drain)" / "given back (abort)" → "given back by its worker" or "given back by the
+    coordinator"; "the swarm closed" → "drained with the swarm", "ended with the swarm" (ended at once) or "ended with
+    the swarm's job" (the job ended with the swarm open).
+
 ### Changed
 - **`hpc-bridge confirm swm-…` is a styled screen** (the user's mockup of 2026-12-08; vault `Modules/confirm.md`;
   proofs `tests/test_confirm_screen.py`, 19 tests red on aa1782e and review round 1's 10 red on 5615fb1). Rich is a
