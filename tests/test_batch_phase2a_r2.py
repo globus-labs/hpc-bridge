@@ -58,7 +58,7 @@ def test_r2_1_the_pending_reason_is_read_from_squeue_not_sacct():
     from hpc_bridge import meter
 
     assert "%r" in meter.slurm_cmd("2026-11-01T00:00:00")
-    raw = ("HPCB_SACCT_BEGIN\n7|hpcb-job-x|PENDING|0|60||billing=4,cpu=4,node=1|main|hpcb|0:0|None\nHPCB_SACCT_RC=0\n"
+    raw = ("HPCB_SACCT_BEGIN\n7|hpcb-job-x|PENDING|0|60||billing=4,cpu=4,node=1|main|hpcb|0:0|None|Unknown\nHPCB_SACCT_RC=0\n"
            "HPCB_SQUEUE_BEGIN\n7|PENDING|0:00|1:00:00|4|main|AssocGrpCPUMinutesLimit|hpcb-job-x\nHPCB_SQUEUE_RC=0\n"
            "HPCB_METER_END\n")
     view = meter.parse_slurm(raw)

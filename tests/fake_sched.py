@@ -333,6 +333,9 @@ _SACCT = {
     "Submit": lambda j, t: time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(j["submit"])),
     "Start": lambda j, t: "Unknown" if _task_state(j, t) == "PENDING" else time.strftime(
         "%Y-%m-%dT%H:%M:%S", time.localtime(j["submit"])),
+    # when an ended job ended (its `end_time`), in the reader's zone; a live one, or one with no end set, is Unknown
+    "End": lambda j, t: time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(float(j["end_time"])))
+    if j.get("end_time") and _task_state(j, t) not in _LIVE else "Unknown",
     "SubmitLine": lambda j, t: " ".join(j.get("argv") or []),
     "Comment": lambda j, t: j.get("comment") or "",
 }
@@ -345,6 +348,15 @@ def _rows(j: dict[str, Any]) -> list[Any]:
     return [i for i in j["tasks"]["indices"] if j["tasks"]["state"][str(i)] != "PENDING"]
 
 
+def _since_epoch(spec: str) -> float | None:
+    """sacct's -S as the meter sends it: `YYYY-MM-DDTHH:MM:SS` in the reader's zone (the meter runs sacct under
+    TZ=UTC0); anything else is no window here."""
+    try:
+        return time.mktime(time.strptime(spec, "%Y-%m-%dT%H:%M:%S"))
+    except ValueError:
+        return None
+
+
 def sacct(argv: list[str], st: dict[str, Any]) -> int:
     knobs = st["knobs"]
     if knobs.get("sacct_hang"):
@@ -352,7 +364,7 @@ def sacct(argv: list[str], st: dict[str, Any]) -> int:
     if knobs.get("sacct_down"):
         print("sacct: error: Problem talking to the database: Connection refused", file=sys.stderr)
         return 1
-    fields, ids, sep = ["JobID", "State"], None, "|"
+    fields, ids, sep, since = ["JobID", "State"], None, "|", None
     i = 0
     while i < len(argv):
         a = argv[i]
@@ -366,12 +378,19 @@ def sacct(argv: list[str], st: dict[str, Any]) -> int:
             i += 1
         elif a.startswith("--jobs="):
             ids = a.split("=", 1)[1].split(",")
-        elif a in ("-S", "-E", "-u", "-s", "--starttime", "--endtime", "--user", "--state"):
+        elif a in ("-S", "--starttime"):
+            since = _since_epoch(argv[i + 1])
+            i += 1
+        elif a in ("-E", "-u", "-s", "--endtime", "--user", "--state"):
             i += 1
         i += 1
     hidden = set(knobs.get("hide_sacct") or [])
     for jid, j in sorted(st["jobs"].items(), key=lambda kv: int(kv[0])):
         if jid in hidden or (ids is not None and jid not in [x.split("_")[0] for x in ids]):
+            continue
+        # sacct's -S window (no -s): a job that ended before the window's start is not listed (sacct(1): "eligible
+        # jobs during the specified period"); one with no end set is
+        if ids is None and since is not None and j.get("end_time") and float(j["end_time"]) < since:
             continue
         for run in j.get("runs") or []:   # a requeued job's earlier runs (shown with -D / --duplicates)
             if "-D" in argv or "--duplicates" in argv:

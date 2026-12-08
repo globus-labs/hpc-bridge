@@ -3,10 +3,10 @@
 One login-shape call per tick reads what the scheduler says every job of ours charged and can still charge:
 
 - **Slurm**: `sacct -X -D -n -P -u "$USER" -S <earliest> -o JobID,JobName,State,ElapsedRaw,TimelimitRaw,AllocTRES,
-  ReqTRES,Partition,Account,ExitCode,Reason` (under TZ=UTC0: -S is UTC; `-D`: a requeued job's earlier runs too), then,
-  in the same call, `squeue -h -u "$USER" -o "%i|%T|%M|%l|%j"` — what is still live (a cancelled job on its way out),
-  the pending tasks of an array (sacct has no row for them: the fake cluster's probe, 2026-11-01), and the fallback for
-  a job sacct does not list.
+  ReqTRES,Partition,Account,ExitCode,Reason,End` (under TZ=UTC0: -S and End are UTC; `-D`: a requeued job's earlier
+  runs too), then, in the same call, `squeue -h -u "$USER" -o "%i|%T|%M|%l|%j"` — what is still live (a cancelled
+  job on its way out), the pending tasks of an array (sacct has no row for them: the fake cluster's probe, 2026-11-01),
+  and the fallback for a job sacct does not list.
 - **PBS**: `qstat -x -f -F json -t $(qselect -x -u "$USER")` (`-t`: an array's subjobs), under TZ=UTC0. An ended job
   ran the larger of its used walltime and its stime→obittime (`_pbs_ran_s`).
 
@@ -19,8 +19,10 @@ partition weights) × elapsed; where the scheduler reports no billing, the rate 
 cores × the weights, never a whole node for a slice). Never below the queue's minimum charge (`min_charge_h`, a catalog
 fact) once the job started. **committed** = a running job's remaining walltime, a queued one's full walltime (and every
 pending array task's). **A ledger job sacct does not list** holds its full walltime: squeue says only whether it is
-still live. **Unledgered** jobs — every other job of the user in the same output — count, and are named, until the user
-says they are not theirs (`exclude_jobs`); one with no time limit (UNLIMITED) is held to the envelope's deadline.
+still live. **Unledgered** jobs — every other job of the user in the same output that may have run while the envelope
+was open (one the scheduler says ended before it opened charges it nothing) — count, and are named, until the user says
+they are not theirs (`exclude_jobs`); one with no time limit (UNLIMITED) is held to the envelope's deadline. Ids meet by
+their base (`base_id`), however each was written.
 """
 from __future__ import annotations
 
@@ -36,7 +38,10 @@ from typing import Any
 from .resources import BILLING_UNITS
 
 SACCT_FIELDS = ("JobID", "JobName", "State", "ElapsedRaw", "TimelimitRaw", "AllocTRES", "ReqTRES", "Partition",
-                "Account", "ExitCode", "Reason")
+                "Account", "ExitCode", "Reason", "End")
+# How far before an envelope opened the meter still looks: the scheduler's clock and this machine's can differ, so a job
+# that ended just before the open by one clock is counted, never left out (sacct's -S, and `unledgered`'s `since`)
+WINDOW_MARGIN_S = 120.0
 # %r: a pending job's reason — sacct's Reason says `None` for a job a site limit holds (live 2026-11-01:
 # AssocGrpCPUMinutesLimit under GrpTRESMins + `safe`); the name last, so a `|` in it cannot shift a column
 # %l and %C: an array no task of which has started has NO sacct row (probe 3b): squeue's limit and CPUs are all there
@@ -123,6 +128,16 @@ class Row:
     cpus: float | None = None
     nodes: float | None = None   # PBS: Resource_List.nodect
     started: bool | None = None  # PBS: it has an stime or used walltime (None: the reader cannot say; see `_started`)
+    # when an ended job (or task) ended, as the scheduler says it (PBS's obittime, sacct's End); None while it is live,
+    # or when no end can be read
+    ended_at: float | None = None
+
+
+def base_id(native: Any) -> str:
+    """A scheduler job id's base: `9180854.aurora-pbs-0001…` (PBS's full id), `4242[].pbs` (an array), `123_4` (a Slurm
+    array task) → `9180854`, `4242`, `123`. Ids meet only by their base, so an id written one way (as qselect prints it,
+    as the user typed it) and the meter's row of the same job are one job."""
+    return str(native or "").split(".")[0].split("[")[0].split("_")[0]
 
 
 @dataclass
@@ -236,7 +251,9 @@ def parse_slurm(out: str) -> SchedView:
                 limit_s=_limit(d["TimelimitRaw"]), billing=bill, partition=d.get("Partition") or None,
                 account=d.get("Account") or None, exit_code=int(em.group(1)) if em else None,
                 reason=(d.get("Reason") or None) if d.get("Reason") not in ("None", "") else None,
-                pending_tasks=pending, cpus=cpus))
+                pending_tasks=pending, cpus=cpus,
+                # sacct runs under TZ=UTC0: its End is UTC; `Unknown` (still live), or a form not read, is no end
+                ended_at=utc_epoch(d.get("End"), SLURM_TIME) if state in _ENDED else None))
     sq = _between(out, SQUEUE_MARK, "HPCB_SQUEUE_RC=") or ""
     for line in sq.splitlines():
         cols = line.split("|")
@@ -272,6 +289,7 @@ def _pbs_secs(hms: Any) -> float | None:
 
 
 PBS_TIME = "%a %b %d %H:%M:%S %Y"   # how qstat -f prints stime and obittime
+SLURM_TIME = "%Y-%m-%dT%H:%M:%S"     # how sacct prints Start and End (its default SLURM_TIME_FORMAT)
 
 
 def utc_epoch(text: Any, fmt: str = PBS_TIME) -> float | None:
@@ -339,9 +357,11 @@ def parse_pbs(out: str) -> SchedView:
         st = str(j.get("job_state") or "")
         rl, used = j.get("Resource_List") or {}, j.get("resources_used") or {}
         elapsed = _pbs_secs(used.get("walltime")) or 0.0
+        ended_at = None
         if st in ("F", "X"):
             state = pbs_ended_state(j.get("Exit_status"))
             elapsed = _pbs_ran_s(j, elapsed, _pbs_secs(rl.get("walltime")), data.get("timestamp"))
+            ended_at = utc_epoch(j.get("obittime"))
         else:
             state = _PBS_STATE.get(st, "PENDING")
             v.live[base] = state
@@ -359,7 +379,7 @@ def parse_pbs(out: str) -> SchedView:
             reason=("held" if st == "H" else (str(j.get("comment") or "") or None)),
             cpus=float(ncpus) if isinstance(ncpus, int | float) else None,
             nodes=float(rl["nodect"]) if isinstance(rl.get("nodect"), int | float) else None,
-            started=bool(j.get("stime")) or elapsed > 0))
+            started=bool(j.get("stime")) or elapsed > 0, ended_at=ended_at))
     return v
 
 
@@ -481,23 +501,35 @@ def _cpus(r: Row) -> tuple[float, str]:
 
 
 def unledgered(view: SchedView, known: set[str], excluded: set[str], *, accounts: set[str] | None = None,
-               horizon_s: float = 0.0, rate_of: Callable[[Row], tuple[float, str]] = _cpus) -> list[dict]:
-    """Every job in the tick that is not a ledger job's and not one the user excluded (on one of the envelope's
-    accounts when the row says one): what it charged and can still charge per hour, and in what `unit` — its own
-    billing where the scheduler states one, else `rate_of` (jobs.held_rate: the one rate rule; PBS states none).
-    A job with no time limit (UNLIMITED) holds the whole time left to `horizon_s` (the envelope's deadline), never
-    nothing; an array's pending tasks — in squeue only — count too, and an array no task of which has started (no sacct
-    row at all) is counted from squeue's limit and CPUs (review r2)."""
+               horizon_s: float = 0.0, rate_of: Callable[[Row], tuple[float, str]] = _cpus,
+               since: float | None = None) -> list[dict]:
+    """Every job in the tick that is not a ledger job's and not one the user excluded (both matched by base id, however
+    the id was written: `base_id`), on one of the envelope's accounts when the row says one: what it charged and can
+    still charge per hour, and in what `unit` — its own billing where the scheduler states one, else `rate_of`
+    (jobs.held_rate: the one rate rule; PBS states none). A job with no time limit (UNLIMITED) holds the whole time left
+    to `horizon_s` (the envelope's deadline), never nothing; an array's pending tasks — in squeue only — count too, and
+    an array no task of which has started (no sacct row at all) is counted from squeue's limit and CPUs (review r2).
+
+    `since`: when the envelope opened, less WINDOW_MARGIN_S. Only what may have run while it was open counts: a job (a
+    task, a requeued run) the scheduler says ended before `since` charges it nothing — PBS's `qstat -x` keeps days of
+    history, and a reading of several envelopes reads sacct from the earliest one's open (the Aurora pilot of
+    2026-12-08: a swarm's envelope was charged for three jobs of days before). One that ran across the open counts
+    whole, the part before the open too, as sacct's window lists it: over by that part, never under. One whose end
+    cannot be read counts."""
+    skip = {base_id(x) for x in (*known, *excluded)}
     out = []
     for base, rows in view.rows.items():
-        if base in known or base in excluded:
+        if base in skip:
             continue
         if accounts and any(r.account and r.account not in accounts for r in rows):
             continue
+        ran = [r for r in rows if since is None or r.ended_at is None or r.ended_at >= since]
+        if not ran and not view.pending.get(base):
+            continue   # every run of it ended before the envelope opened
         ch = co = 0.0
         states = []
         unit = BILLING_UNITS
-        for r in rows:
+        for r in ran:
             rate, unit = (r.billing, BILLING_UNITS) if r.billing is not None else rate_of(r)
             n = r.pending_tasks or 1
             states.append(r.state)
@@ -523,7 +555,7 @@ def unledgered(view: SchedView, known: set[str], excluded: set[str], *, accounts
         out.append({"native_id": base, "name": first.name, "state": _phase_state(states), "charged": round(ch, 6),
                     "committed": round(co, 6), "rate": rate0, "unit": unit})
     for base in view.squeue_only():   # squeue lists it, sacct does not: an unstarted array, one not recorded yet
-        if base in known or base in excluded:
+        if base in skip:
             continue
         x = view.extra.get(base) or {}
         limit_s, cpus = view.queued.get(base, (None, None))

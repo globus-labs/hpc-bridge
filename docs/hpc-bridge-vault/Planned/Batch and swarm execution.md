@@ -91,7 +91,7 @@ Batch tasks replay the session's `.cwd` and `.env` read-only and never write the
 - **A ledger job missing from `sacct` counts at its full walltime.** Fall back to `squeue`.
 - **Committed** is the worst case still possible: a running job's remaining walltime, plus a queued job's full walltime.
 - **Reserve before you admit.** A new job, or work that may start a block, needs *spent + committed + its worst case ≤ cap*. The check and the reservation happen in one `BEGIN IMMEDIATE` transaction.
-- **Unledgered jobs count.** A sweep of `sacct -u $USER -S <opened>` finds them; they count, and the notice names them so the user can say "not mine".
+- **Unledgered jobs count.** A sweep of `sacct -u $USER -S <opened>` finds them; they count, and the notice names them so the user can say "not mine". As built, the window is each envelope's own open, on PBS too (`qstat -x` has none: the meter drops what ended before it, [[meter]] "The window"; the Aurora pilot of 2026-12-08 was charged for days of PBS history before that).
 
 **A MEP has no free meter.** The cap is checked against a bound:
 - Before the deadline: `max_blocks × nodes × (deadline − open)`.

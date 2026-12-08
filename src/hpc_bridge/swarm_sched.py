@@ -441,7 +441,7 @@ def _job_row(led: Ledger, row: dict[str, Any]) -> dict[str, Any] | None:
 def _since(led: Ledger, row: dict[str, Any]) -> float | None:
     """Where the meter's Slurm accounting read starts for the swarm's job: shortly before its row was made."""
     j = _job_row(led, row)
-    return float(j["created_at"]) - 120 if j else None
+    return float(j["created_at"]) - meter.WINDOW_MARGIN_S if j else None
 
 
 def _meter(led: Ledger, row: dict[str, Any], out: str) -> None:

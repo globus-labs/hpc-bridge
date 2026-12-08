@@ -5,6 +5,35 @@ installed plugin only when that version changes); git tags mark releases.
 
 ## Unreleased
 
+### Fixed
+- **An envelope counts only what may have run while it was open** (the Aurora swarm pilot of 2026-12-08; vault
+  `Modules/meter.md` "The window", `jobs.md`, `swarm_sched.md`; proofs `tests/test_envelope_sweep_20261208.py`, 9
+  red on aa1782e). PBS's `qstat -x` keeps days of history and the meter's read had no window, so every ended job in it
+  was counted as a job hpc-bridge did not start; Slurm's `sacct -S` starts at the earliest envelope a reading covers,
+  so a later envelope counted every job since an earlier one's open. Now one rule, on both: a job the scheduler says
+  ended before the envelope opened (less 120 s for the two clocks) charges it nothing — `obittime` on PBS, `End` on
+  Slurm (added to the meter's sacct fields) —; one that ran across the open counts whole, the part before the open
+  included (as sacct's window lists it and as the proposal priced it); one whose end cannot be read counts.
+  - A swarm's envelope opened at 08:40 with three FAILED jobs of Dec 2–5 still in `qstat -x`: before, `spent 0.8861`
+    of `cap 0.6667`, `remaining -0.3028`, those three listed in `unledgered` (0.445 node-hours); now `spent` is its job's
+    own bill (0.4411) and they are not listed.
+  - A Jobs-mode proposal on PBS: before, its cap held the charge of the user's ended jobs ("Already held …"); now
+    the job's worst case alone when nothing the user runs can bill.
+  - Slurm, two envelopes read together: before, a job that ended between their opens was counted in both; now only in
+    the one open while it ran.
+- **Excluded ids match by base id, however written.** The swarm's baseline keeps the user's jobs as qselect prints
+  them (`9180854.aurora-pbs-0001.hostmgmt.cm.aurora.alcf.anl.gov`) and the meter's rows carry `9180854`, so the
+  excluded, held decoy was counted (0.0833 committed); a user's `exclude_jobs` of the id `qstat -f` prints never took on
+  PBS either. Before: the job listed in `unledgered` and its walltime in `committed`; now: not counted. A hand submit's
+  adoption also matches by base id: a job excluded as `4242.pbs-0001` while qselect printed `4242.pbs-0001.example.org`
+  was adopted, and on PBS the login node's exact-match filter never skipped a job already adopted, so past `READ_BATCH`
+  jobs the next call read the same ones again and never adopted the rest (before: 2 of 3 adopted with a batch of 2;
+  now 3).
+- The envelope's stored `spent` / `committed` are the last meter reading, as before (a swarm's envelope, read only
+  when Jobs mode reads its facility, can store 0 / 0 while its job has billed): no decision reads them — the ceiling
+  and admission read each job's own row — and only the ledger listing (`status()` with no id) shows them. Unchanged;
+  stated in the vault.
+
 ## 0.1.30 — 2026-12-07 — `session_spend` in node-hours with its unit, evidence kept per block, a command that may still run counted alike everywhere; a stop asks one question before it acts, and `teardown_endpoint(jobs=)`; one envelope for jobs and campaigns
 
 ### Fixed
