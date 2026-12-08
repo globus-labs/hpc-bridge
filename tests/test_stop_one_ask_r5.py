@@ -203,6 +203,7 @@ async def test_pin_c_the_stops_confirmed_release_ends_a_handoff_whose_own_cancel
 async def test_pin_c_a_keep_that_tells_nothing_apart_releases_nothing(world, monkeypatch):  # noqa: F811
     """Holds on d991a88; fails if a kept handoff the stop has neither a user endpoint id nor a block request for let
     the release go unscoped (M28): it would cancel the very pool it keeps."""
+    monkeypatch.setenv("HPC_BRIDGE_RELEASE_BACKOFF_S", "0")  # no real sleeps in the retry loop
     app = world.app
     sess_job, sproc = _session_block(world)
     _a_handoff(CAMP_EID)

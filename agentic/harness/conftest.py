@@ -15,7 +15,7 @@ HERE = Path(__file__).resolve().parent
 
 
 @pytest.fixture(autouse=True)
-def _isolate_hpc_bridge_state(monkeypatch, tmp_path):
+def _isolate_hpc_bridge_state(monkeypatch, tmp_path, request):
     """Some of these tests drive the server's real code in-process (a teardown, a stop): its local state — the record
     of checks sent included — goes to a tmp dir, never the developer's real ~/.hpc-bridge (found 2026-10-16: the
     teardown scenarios left an empty ~/.hpc-bridge/sent-checks/). As in tests/conftest.py."""
@@ -24,6 +24,11 @@ def _isolate_hpc_bridge_state(monkeypatch, tmp_path):
     gc = str(tmp_path / "globus-compute")   # the SDK's token store too (as tests/conftest.py)
     monkeypatch.setenv("GLOBUS_COMPUTE_USER_DIR", gc)
     monkeypatch.setenv("HPC_BRIDGE_USER_DIR", gc)
+    # the SSH control dir stays in that state dir: the path-length budget lifted, never the fixed fallback (`_REAL_CM`)
+    if not request.node.get_closest_marker("real_control_budget"):
+        from hpc_bridge import config
+
+        monkeypatch.setattr(config, "_CONTROL_PATH_BUDGET", 10_000)
 
 
 # The developer's own Globus Compute dir (its storage.db holds their tokens), as it is before any test moves HOME: from
@@ -34,9 +39,22 @@ _REAL_GC = {str(Path.home() / ".globus_compute"), os.path.realpath(Path.home() /
 _GC_EVENTS = frozenset({"open", "sqlite3.connect", "os.mkdir", "os.rmdir", "os.listdir", "os.scandir", "os.remove",
                         "os.rename", "os.chmod", "os.utime", "os.truncate", "shutil.rmtree", "shutil.copyfile"})
 _GC_TOUCHED: list[tuple[str, str]] = []
+# ...and the fixed SSH control dirs the product falls back to when a state dir's path is too long for a socket
+# (~/.hpc-bridge/cm, else /tmp/hpcb-cm-<uid>): kept out by `_isolate_hpc_bridge_state`, detected by the same hook
+# (`_never_the_real_control_dir`). As tests/conftest.py.
+_REAL_CM = {str(Path.home() / ".hpc-bridge" / "cm"), os.path.realpath(Path.home() / ".hpc-bridge" / "cm")}
+if hasattr(os, "getuid"):
+    _TMP_CM = f"/tmp/hpcb-cm-{os.getuid()}"  # noqa: S108 - the product's own path, watched, never used
+    _REAL_CM |= {_TMP_CM, os.path.realpath(_TMP_CM)}
+_CM_TOUCHED: list[tuple[str, str]] = []
 
 os.environ["HPC_BRIDGE_TEST_GUARD"] = "1"
 os.environ.setdefault("HPC_BRIDGE_STATE_DIR", tempfile.mkdtemp(prefix="hpcb-harness-state-"))
+# Under pytest-xdist each worker takes a subdirectory of its own (gw0, gw1, ...), before anything opens the state dir.
+# As tests/conftest.py.
+if _worker := os.environ.get("PYTEST_XDIST_WORKER"):
+    os.environ["HPC_BRIDGE_STATE_DIR"] = os.path.join(os.environ["HPC_BRIDGE_STATE_DIR"], _worker)
+    os.makedirs(os.environ["HPC_BRIDGE_STATE_DIR"], mode=0o700, exist_ok=True)
 # The reach tools are opt-in (config.reach, read once as hpc_bridge.server is imported): these tests drive the reach
 # tools through the in-process `server.mcp`, so it registers every tool. As tests/conftest.py.
 os.environ["HPC_BRIDGE_REACH"] = "1"
@@ -46,7 +64,7 @@ os.environ["HPC_BRIDGE_USER_DIR"] = _SCRATCH_GC
 atexit.register(shutil.rmtree, _SCRATCH_GC, True)
 
 
-def _gc_hit(event: str, args: tuple) -> str | None:
+def _gc_hit(event: str, args: tuple, roots: set[str] = _REAL_GC) -> str | None:
     if event not in _GC_EVENTS or not args or not isinstance(args[0], str | bytes | os.PathLike):
         return None
     try:
@@ -54,12 +72,14 @@ def _gc_hit(event: str, args: tuple) -> str | None:
         p = p if os.path.isabs(p) else os.path.abspath(p)
     except (TypeError, ValueError, OSError):
         return None
-    return p if any(p == r or p.startswith(r + os.sep) for r in _REAL_GC) else None
+    return p if any(p == r or p.startswith(r + os.sep) for r in roots) else None
 
 
 def _gc_audit(event: str, args: tuple) -> None:
     if event in _GC_EVENTS and (p := _gc_hit(event, args)) is not None:
         _GC_TOUCHED.append((event, p))
+    if event in _GC_EVENTS and (p := _gc_hit(event, args, _REAL_CM)) is not None:
+        _CM_TOUCHED.append((event, p))
 
 
 sys.addaudithook(_gc_audit)
@@ -69,6 +89,12 @@ sys.addaudithook(_gc_audit)
 def _never_the_real_globus_compute_store():
     yield
     assert not _GC_TOUCHED, f"harness tests touched the real Globus Compute dir: {sorted(set(_GC_TOUCHED))[:10]}"
+
+
+@pytest.fixture(autouse=True, scope="session")
+def _never_the_real_control_dir():
+    yield
+    assert not _CM_TOUCHED, f"harness tests touched the real SSH control dir: {sorted(set(_CM_TOUCHED))[:10]}"
 
 
 @pytest.fixture(autouse=True, scope="session")

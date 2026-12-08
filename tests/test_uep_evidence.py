@@ -481,8 +481,11 @@ def test_the_command_survives_the_real_dispatch_path(tmp_path):
 _EID = REJECTED.eid
 
 
+# Named ids: `_EID` is this process's own (random, `_own`), and pytest-xdist needs every worker to collect the same names.
 @pytest.mark.parametrize("eid", ["fake-eid", "", f"{_EID}; rm -rf ~", f"$(touch pwned){_EID[11:]}", _EID + "\n",
-                                 "../../../etc/passwd" + _EID[20:], f"{_EID}*", " " + _EID])
+                                 "../../../etc/passwd" + _EID[20:], f"{_EID}*", " " + _EID],
+                         ids=["not-a-uuid", "empty", "a-command-after", "a-command-substitution", "a-newline",
+                              "a-path", "a-glob", "a-leading-space"])
 def test_the_command_is_never_built_from_an_endpoint_id_that_is_not_a_uuid(eid):
     from hpc_bridge import scheduler_ops
 

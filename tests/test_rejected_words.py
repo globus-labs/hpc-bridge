@@ -39,6 +39,15 @@ from tests.test_uep_evidence import REJECTED, _lost_check_app, _put_cell, _run, 
 
 needs_posix_shell = pytest.mark.skipif(sys.platform == "win32", reason="the login node's shell: sh, awk")
 
+
+@pytest.fixture(autouse=True)
+def _short_gap(monkeypatch, request):
+    """The stop's login-node evidence: its two samples 0.3 s apart here (3 s in production); a test marked `real_gap`
+    keeps the real one. As in tests/test_uep_evidence.py, whose cells these tests read."""
+    if not request.node.get_closest_marker("real_gap"):
+        monkeypatch.setattr(scheduler_ops, "_EVIDENCE_GAP_S", 0.3)
+
+
 EID = REJECTED.eid
 LINE1 = "sbatch: error: AssocMaxSubmitJobLimit"
 LINE2 = ("sbatch: error: Batch job submission failed: Job violates accounting/QOS policy (job submit limit, user's size "

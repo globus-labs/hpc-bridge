@@ -4037,6 +4037,7 @@ async def test_stop_endpoint_drains_task_registry(monkeypatch):
     from hpc_bridge.models import ShellOutcome
     from hpc_bridge.server import ShapeRuntime, TaskHandle, _poll_task, _stop_endpoint
 
+    monkeypatch.setenv("HPC_BRIDGE_RELEASE_BACKOFF_S", "0")  # no real sleeps in the retry loop
     app = AppCtx(facility=FakeFacility(), profile=Profile(), state=EndpointState(endpoint_id="eid-1"))
     slurm_runner = _FakeRunner("eid-1", _Res(0, "", ""))
     app.shapes["compute"] = ShapeRuntime(user_endpoint_config={"compute": True}, runner=slurm_runner)
@@ -4118,9 +4119,7 @@ async def test_poll_with_wait_times_out_to_running():
     assert running.task_id in app.tasks
 
 
-def test_parse_hhmmss_and_task_ceiling():
-    import os
-
+def test_parse_hhmmss_and_task_ceiling(monkeypatch):
     from hpc_bridge.server import _parse_hhmmss, _task_ceiling_s
 
     assert _parse_hhmmss("00:30:00") == 1800
@@ -4129,11 +4128,8 @@ def test_parse_hhmmss_and_task_ceiling():
     assert _parse_hhmmss("") == 0 and _parse_hhmmss(None) == 0 and _parse_hhmmss("abc") == 0
     assert _task_ceiling_s({"walltime": "00:30:00"}) == 1780.0  # block walltime - margin
     assert _task_ceiling_s({}) >= 300.0  # missing walltime -> safe non-zero fallback, not 0/crash
-    os.environ["HPC_BRIDGE_MAX_TASK_S"] = "600"  # opt-in cap clamps a long-walltime facility
-    try:
-        assert _task_ceiling_s({"walltime": "48:00:00"}) == 600.0
-    finally:
-        del os.environ["HPC_BRIDGE_MAX_TASK_S"]
+    monkeypatch.setenv("HPC_BRIDGE_MAX_TASK_S", "600")  # opt-in cap clamps a long-walltime facility
+    assert _task_ceiling_s({"walltime": "48:00:00"}) == 600.0
 
 
 async def test_runner_gets_ceiling_walltime_and_sync_wait_below_it():
