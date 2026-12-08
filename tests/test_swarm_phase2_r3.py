@@ -4,7 +4,8 @@
 What it covers: a Globus-shaped token (sub, nonce, iat, exp, iss; no auth_time) confirms a swarm and opens it; freshness
 is the swarm-bound nonce plus `iat` within [the request − SKEW_S, now + SKEW_S] (Globus enforcing prompt=login was
 observed live); the deadline counts from the verified `iat`; the command says auth_time was not sent and is not needed,
-and its refusals no longer name it.
+and its refusals no longer name it. (Since the styled screen of 2026-12-08: auth_time is named nowhere; the screen's
+three checks pass, and a stale `iat` is the failed check named.)
 """
 from __future__ import annotations
 
@@ -13,6 +14,7 @@ import time
 
 import pytest
 
+from tests.test_confirm_screen import claim_row
 from tests.test_swarm_phase2 import COORD, USER, _ask, _call, _fake_globus, _ledger, _rows, _world
 
 
@@ -27,7 +29,9 @@ async def test_a_globus_shaped_token_with_no_auth_time_confirms_and_opens(tmp_pa
     done = confirm.confirm(sid, sign_in=g.sign_in(), ask=lambda q: "yes")
     assert done.ok, done
     shown = capsys.readouterr().out
-    assert "auth_time: not sent by Globus (not needed)" in shown
+    for check in ("identity", "this request", "fresh sign-in"):     # every check passed; none of them is auth_time
+        assert "✔" in claim_row(shown, check), (check, shown)
+    assert "auth_time" not in shown, shown
     out = await _call(w.app, "open_swarm", agent=COORD, swarm_id=sid)
     assert out.phase == "open", out
     (conf,) = _rows("swarm_confirm", swarm_id=sid)
@@ -47,8 +51,9 @@ async def test_a_token_issued_outside_the_window_confirms_nothing(tmp_path, monk
     sid = ask.swarm.swarm_id
     iat = int(ask.swarm.requested_at) - 3600 if when == "before" else int(time.time()) + 3600
     done = confirm.confirm(sid, sign_in=g.sign_in(iat=iat), ask=lambda q: "yes")
-    assert not done.ok and done.reason == "stale_sign_in" and "auth_time" not in done.text.split("claims it sent")[0] \
-        and "auth_time" not in done.text.splitlines()[-1], done
+    assert not done.ok and done.reason == "stale_sign_in" and "auth_time" not in done.text, done
+    fresh = claim_row(done.text, "fresh sign-in")                  # the failed check, named: the token's iat
+    assert "✘" in fresh and f"token issued {confirm._when(iat)} (iat), not between the request" in fresh, done.text
     assert _rows("swarm_confirm") == []
     # …and a row written around the command with such a token opens nothing either
     con = sqlite3.connect(_ledger().path)

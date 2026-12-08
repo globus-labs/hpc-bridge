@@ -822,10 +822,11 @@ async def test_a_registry_facility_or_a_registry_outage_never_takes_the_reattach
 
 # ---- review round 2 (2026-10-31) ---------------------------------------------------------------------------------------
 
-async def test_a_repair_left_running_by_a_cancelled_call_is_settled_before_a_teardown_and_starts_nothing():
+async def test_a_repair_left_running_by_a_cancelled_call_is_settled_before_a_teardown_and_starts_nothing(monkeypatch):
     # a shielded repair outlived the call the client cancelled, and the teardown that followed: the teardown answered
     # `down`, then the repair reached its start and registered and started the endpoint again, recorded for nobody
     from hpc_bridge import server
+    monkeypatch.setenv("HPC_BRIDGE_RELEASE_BACKOFF_S", "0")  # no real sleeps in the retry loop
     gate = asyncio.Event()
     events = []
 

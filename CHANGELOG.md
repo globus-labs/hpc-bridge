@@ -57,6 +57,82 @@ installed plugin only when that version changes); git tags mark releases.
     coordinator"; "the swarm closed" → "drained with the swarm", "ended with the swarm" (ended at once) or "ended with
     the swarm's job" (the job ended with the swarm open).
 
+### Changed
+- **`hpc-bridge confirm swm-…` is a styled screen** (the user's mockup of 2026-12-08; vault `Modules/confirm.md`;
+  proofs `tests/test_confirm_screen.py`, 19 tests red on aa1782e and review round 1's 10 red on 5615fb1). Rich is a
+  direct dependency (`rich>=14,<15`: it was already installed with globus-compute-sdk, 14.3.4 in the lock).
+  - The terms are one panel, "hpc-bridge · confirm swarm swm-…", headed What runs (the facility and endpoint — the
+    job is submitted there, nowhere else —, the job line, the agents), What it can cost (the worst case with its
+    basis, the cap) and When it ends (the deadline, the dead-man time), then what the cap cannot bind and the
+    exchange note, dimmed. Its subtitle: the terms' digest, when they were asked for, then by which agent (its id
+    last, at most 40 characters, so it never pushes the digest or the time out). The cost is bold yellow, the job line
+    cyan. The answer is still a typed yes.
+  - Nothing on the screen is cut short: a value too long for its line (a long account in the job line, a long
+    facility, the endpoint or an identity on a narrow terminal) folds onto the next. A cost is rounded UP to 2
+    decimals, never shown below what it is nor in exponent notation (`133.3334` reads `133.34`, `1234564` reads
+    `1234564`).
+  - After the sign-in, the claim lines become a "Globus sign-in checked" panel: ✔ identity, ✔ this request (the
+    nonce), ✔ fresh sign-in. A failed check is a red ✘ row naming the claim and the value found (another identity
+    and which; the nonce MISSING or DIFFERENT; the `iat` or `last_authentication` with its time, or MISSING; a token
+    that does not verify, with its error type). `auth_time` is no longer mentioned (it was "not needed").
+  - The result is one line: `✔ Confirmed: …` in green, `✘ Not confirmed — …` in red for every refusal. The reasons
+    (`ConfirmResult.reason`), the ledger writes and the Globus flow are unchanged. `hpc-bridge close swm-…` marks its
+    line ✔ or ✘ the same way.
+  - Off a terminal (a pipe, a capture, a caller's `say`) it is the same screen as plain text with no colour codes:
+    `ConfirmResult.text` is exactly what a pipe gets. Every value from the swarm's row or terms is shown as written:
+    never parsed as Rich markup, and every character that does not draw as itself — a control or format character
+    (an escape sequence, a newline, a right-to-left override), a separator other than the space, a combining mark
+    (U+034F and the variation selectors among them), a blank letter (the Hangul fillers, the blank braille pattern)
+    — written out as its escape. The agent's id, free-form, is shown in printable ASCII only, anything else escaped.
+  - Counts are words: `1 node each`, `1 node-hour per agent`, `cap 1 node-hour` (the sign-in page's message too), and
+    the swarm's basis reads `1 job × 2 nodes × …` (it read `1 job(s) × 2 node(s)`; the digest covers the new words), as
+    do open_swarm's own notices to the agent (`1 job, worst case …`; `(3 nodes, queue …)`).
+  - Before: `  agents: 3, 1 node(s) each (one job they share); 1 node-hours per agent` and the claim lines
+    `  nonce: echoed, matches` / `  auth_time: not sent by Globus (not needed)`, then `Confirmed: swarm swm-… on the
+    terms above. …`. After: `│  agents        3, 1 node each, sharing one job; 1 node-hour per agent  │`,
+    `│ ✔  this request   Globus echoed this swarm's nonce │`, then `✔ Confirmed: swarm swm-… on the terms above. …`.
+
+### Testing
+- **The tests run in parallel: `python -m pytest -q -n auto`** (pytest-xdist, in the `dev` extra: `uv sync --extra
+  dev`). CI's two pytest steps, the unit tier and the agentic grading core, pass `-n logical`: with psutil installed,
+  `auto` counts physical cores, which may be 2 on a 4-vCPU runner (on Apple silicon the two are the same). Each worker
+  takes a subdirectory of its own of the
+  exported `HPC_BRIDGE_STATE_DIR` (`gw0`, `gw1`, …), set in `tests/conftest.py` and `agentic/harness/conftest.py`
+  before anything opens it. `-n auto` is explicit, not in `addopts`: one small file runs faster serially (about 2 s
+  of worker start-up otherwise), and `-s` and `--pdb` work there. On an 18-core Mac under other load (provisional), the
+  unit tier takes 22 min serially and 2–3 min with `-n auto` (29 min serially before the slow tests below), and the
+  harness 128 s and 31 s.
+- **What parallel runs found, fixed in the tests.**
+  - `tests/test_uep_evidence.py` gives each process endpoint ids of its own, so the ids of one parametrized test
+    differed from worker to worker and xdist refused to start: the cases have names now.
+  - `agentic/harness/test_mep_uep_pidfiles.py` (review round 1): one test starts stand-in user endpoints named
+    `uep.<id>.<hash>`, and the others ask this machine's `pgrep -f` for the same fixed names, so on two workers at once
+    they saw each other's stand-ins as live and kept pid files they should remove. Each test now has ids of its own.
+  - Two swarm tests mixed the real clock with the world's `FakeClock`, with 1–2 s to spare, and failed on a loaded
+    machine. A claimant's heartbeat was written on the real clock and judged stale on the fake one
+    (`test_swarm_phase3_r5.py`). A deadline set on the real clock was drained on the fake one
+    (`test_swarm_phase3_r1.py`). The heartbeat is now on the world's clock from the start, and the deadline is past
+    on both clocks; both tests pass with every tick made 2.5 s late.
+  - Three spend tests compared the figure a call read on a running clock with one read after it, within
+    `pytest.approx`'s 1e-6 (a few ms of a node-hour), and failed when a loaded machine took longer. The figure now lies
+    between a read before the call and one after (`test_session_spend.py`, `test_session_spend_units.py`).
+- **Slow tests that waited out real time, shortened with their meaning kept.**
+  - A stop's wait for a canary the test keeps queued, 1 s instead of 90 (`HPC_BRIDGE_STOP_CHECK_WAIT_S`;
+    `test_handoff_phase2b_r1.py` F5: 91 s to 2 s).
+  - A block release's retries with no real backoff (`HPC_BRIDGE_RELEASE_BACKOFF_S=0`, as many tests already set it):
+    four tests, five cases, 12 s each to under 0.2 s.
+  - The login-node evidence's two samples 0.3 s apart, as in `test_uep_evidence.py`, whose cells
+    `test_rejected_words.py` reads (7 s to 2 s).
+  - A call to a silent swarm node times out at 0.05 s instead of 0.5 (`test_swarm_phase3.py`, billed in full: 20 s
+    to 5 s).
+- **No test touches the developer's SSH control dir any more** (review round 1). Every tmp_path is too long for a
+  socket's path, so 38 unit tests and one harness test took the product's fixed fallback (`config._short_control_dir`)
+  and made, and chmod-ed, the developer's real `~/.hpc-bridge/cm`, which a live server's ControlMaster sockets use and
+  every worker shared. Both conftests now lift the path-length budget, so each test's control dir stays in its own
+  state dir; `test_control_dir_falls_back_to_a_short_path`, marked `real_control_budget`, keeps the real budget and a
+  home of its own. The conftests' audit hook now also watches `~/.hpc-bridge/cm` and `/tmp/hpcb-cm-<uid>`, and fails
+  the session if a test touches either (`_never_the_real_control_dir`).
+
 ## 0.1.30 — 2026-12-07 — `session_spend` in node-hours with its unit, evidence kept per block, a command that may still run counted alike everywhere; a stop asks one question before it acts, and `teardown_endpoint(jobs=)`; one envelope for jobs and campaigns
 
 ### Fixed

@@ -221,7 +221,8 @@ def terms_for(app: AppCtx, *, agents: Any, walltime: Any, nodes_per_agent: Any =
     rate = spec.rate / per_job
     hours = f"{wall_h:g} h" + (f" (at least the queue's minimum charge of {spec.min_charge_h:g} h)"
                               if spec.min_charge_h and spec.min_charge_h > wall_h else "")
-    basis = f"{n_jobs} job(s) × {per_job} node(s) × {rate:g} per node-hour × {hours}"
+    basis = (f"{n_jobs} job{'' if n_jobs == 1 else 's'} × {per_job} node{'' if per_job == 1 else 's'} × {rate:g} per "
+             f"node-hour × {hours}")
     return SwarmTerms(facility=jobs.facility_key(app), scheduler=jobs.scheduler_of(app), coordinator=coordinator,
                       agents=n_agents, nodes_per_agent=per_agent, jobs=n_jobs,
                       nodes_per_job=per_job, walltime=wt, queue=spec.partition, account=spec.account,
@@ -473,7 +474,8 @@ def _info(row: dict[str, Any], *, as_requested: bool = False, deadline_at: float
 def _open_answer(row: dict[str, Any], deadline_at: float, job: JobInfo | None, extra: str = "") -> SwarmResult:
     terms = SwarmTerms.model_validate(json.loads(row["terms"]))
     sid = row["id"]
-    what = (f"Its job {job.native_id} is {job.state.lower()} ({terms.nodes_per_job} node(s), queue {terms.queue}); "
+    nodes = f"{terms.nodes_per_job} node{'' if terms.nodes_per_job == 1 else 's'}"
+    what = (f"Its job {job.native_id} is {job.state.lower()} ({nodes}, queue {terms.queue}); "
             f"give its nodes to workers with assign_node(swarm_id=\"{sid}\", worker=…)" if job is not None and
             job.native_id else (extra or "Its job is being submitted: call open_swarm(swarm_id=…) again shortly"))
     return SwarmResult(phase="open", swarm=_info(row, deadline_at=deadline_at), terms=terms, digest=row["digest"],
@@ -501,7 +503,7 @@ def _question(row: dict[str, Any], *, reason: str = "out_of_band", why: str = ""
     return SwarmResult(phase="needs_confirmation", reason=reason, swarm=_info(row, as_requested=True), terms=terms,
                        digest=row["digest"], confirm_command=cmd, notice=(
         f"{lead}Nothing is open or started. Show the user these terms — on {terms.facility}: {terms.request}, "
-        f"{terms.jobs} job(s), worst "
+        f"{terms.jobs} job{'' if terms.jobs == 1 else 's'}, worst "
         f"case {terms.worst_case:g} {terms.unit}, cap {terms.cap:g}, deadline {terms.deadline_hours:g} h (a swarm "
         f"lasts {MAX_DEADLINE_H:g} h at most) — and ask "
         f"THEM to run, in their own terminal: {cmd}{alt}. It shows the terms and opens a Globus sign-in in their "
