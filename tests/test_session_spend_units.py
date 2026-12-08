@@ -30,7 +30,7 @@ from tests.fakes import FakeFacility
 from tests.test_batch_phase2a import world  # noqa: F401  (a fixture: the envelope ceiling's world)
 from tests.test_mep_stop_names_block import _age, _reconnect, _warm
 from tests.test_server import _Ctx, _FakeRunner, _Res
-from tests.test_session_spend import _EARLY, _app, _same
+from tests.test_session_spend import _EARLY, _app, _filled_read, _read_at_the_boundary, _same
 
 
 def _billed(monkeypatch, app: AppCtx, *, nodes: int = 4, hours: float = 1.0) -> tuple[ShapeRuntime, dict]:
@@ -326,10 +326,12 @@ async def test_every_early_answer_names_the_unit_beside_the_figure(monkeypatch, 
             with monkeypatch.context() as mp:
                 mp.setenv("HPC_BRIDGE_STATE_DIR", str(tmp_path / f"state-{factor}-{billed}-{i}"))
                 app = _app(_FakeRunner("fake-eid", _Res(0, "ok", "")), factor=factor, billed=billed)
+                reads = _read_at_the_boundary(mp)
                 out = await path(app, mp)
                 real, unit = cost._total_session_spend(app), cost.spend_unit(app)
             said = json.loads(out.model_dump_json())
-            if not _same(said.get("session_spend"), real) or said.get("session_spend_unit") != unit:
+            if (not _same(said.get("session_spend"), real, _filled_read(reads, out))
+                    or said.get("session_spend_unit") != unit):
                 wrong.append(f"{path.__name__} (factor {factor}, billed {billed}): said "
                              f"{said.get('session_spend')} {said.get('session_spend_unit')}, the session's is {real} "
                              f"{unit}")

@@ -8,13 +8,17 @@ from hpc_bridge import server
 
 
 class _Ctx:
-    def __init__(self, boom=False):
+    def __init__(self, boom=False, enough: int | None = None):
         self.reports, self.boom = [], boom
+        self.enough, self.seen_enough, self.tried = enough, asyncio.Event(), asyncio.Event()
 
     async def report_progress(self, progress, total=None, message=None):
+        self.tried.set()
         if self.boom:
             raise RuntimeError("transport closed")
         self.reports.append((progress, message))
+        if self.enough is not None and len(self.reports) >= self.enough:
+            self.seen_enough.set()
 
 
 @pytest.fixture(autouse=True)
@@ -23,11 +27,14 @@ def _fast(monkeypatch):
 
 
 async def test_a_slow_call_reports_progress_and_returns_its_result():
+    # The call is slow until its third report has arrived, so a loaded machine (one timer tick in a fixed 0.11 s,
+    # 2026-12-08) stretches the call instead of thinning the reports; 30 s is a ceiling only, never waited out.
+    ctx = _Ctx(enough=3)
+
     async def slow():
-        await asyncio.sleep(0.11)
+        await asyncio.wait_for(ctx.seen_enough.wait(), timeout=30)
         return "done"
 
-    ctx = _Ctx()
     assert await server._heartbeat(ctx, slow(), "run_shell") == "done"
     assert len(ctx.reports) >= 3 and all("run_shell: still working" in m for _, m in ctx.reports)
     assert [p for p, _ in ctx.reports] == list(range(1, len(ctx.reports) + 1))  # monotonic, as the spec requires
@@ -42,12 +49,15 @@ async def test_a_fast_call_reports_nothing():
 
 
 async def test_errors_pass_through_and_a_failing_progress_send_is_ignored():
+    ctx = _Ctx(boom=True)
+
     async def fails():
-        await asyncio.sleep(0.05)
+        # fails only once a progress send has failed (a fixed sleep could end before a loaded machine's first tick)
+        await asyncio.wait_for(ctx.tried.wait(), timeout=30)
         raise ValueError("bad partition")
 
     with pytest.raises(ValueError, match="bad partition"):
-        await server._heartbeat(_Ctx(boom=True), fails(), "x")
+        await server._heartbeat(ctx, fails(), "x")
 
 
 async def test_cancelling_the_call_cancels_the_work():

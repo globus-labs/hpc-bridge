@@ -91,7 +91,7 @@ if [ "${SLURM_OVERLAP:-}" != 1 ]; then
   echo "srun: Job 101 step creation temporarily disabled, retrying (Requested nodes are busy)" >&2; exit 1
 fi
 while [ $# -gt 0 ]; do case "$1" in -*) shift;; *) break;; esac; done
-"$(dirname "$0")/libexec/srun" -c 'sleep "$0"; :' 2 &
+"$(dirname "$0")/libexec/srun" -c 'i=0; while [ ! -e "$HPCB_TASK_DIR/.srun" ] && [ $i -lt 600 ]; do sleep 0.1; i=$((i + 1)); done; :' &
 "$@"
 rc=$?
 wait
@@ -101,7 +101,9 @@ exit $rc"""
 def _fake_srun(tmp: Path) -> None:
     _fake_tool(tmp, "srun", _FAKE_SRUN)
     (tmp / "bin" / "libexec").mkdir(exist_ok=True)
-    # the step's client, as ps shows it: bash under the name srun, sleeping (`:` last, so bash never execs the sleep).
+    # the step's client, as ps shows it: bash under the name srun, sleeping (`:` last, so bash never execs the sleep) —
+    # until the row's watcher has seen it (its `.srun` mark; 60 s of sleeps at most), not for 2 s of wall, which a
+    # loaded machine's watcher had looked past (2026-12-08).
     # Not `sleep` itself under that name: Ubuntu 26.04's is uutils coreutils' multicall binary, which refuses to run
     # under a name not its own. Not a script: macOS's ps names a script's process by its interpreter.
     link = tmp / "bin" / "libexec" / "srun"

@@ -380,21 +380,48 @@ def _hung(bin_dir: Path, name: str) -> None:
     p.chmod(0o755)
 
 
-def _canary_with_hung(tmp_path: Path, *names: str) -> tuple[float, str]:
-    """The canary as a PBS GPU worker runs it (no GPU variable set: nvidia-smi is asked), with `names` hanging."""
+def _canary_beside_a_control(tmp_path: Path, tools: Path, **env: str) -> tuple[float, str]:
+    """The canary with `tools` first on PATH, and, started with it, a control: the same canary without them. Returns
+    how much longer the first took than the control — what `tools` cost it, on the same machine at the same moment —
+    and its output. Measured on a fixed wall instead, a loaded machine's own slowness had failed these tests (r2_3's
+    7 s at a load of 60, 2026-12-08: a quick canary took 2.2 s there). Both take `python` from a stub that answers at
+    once: the canary's interpreter reads are not what these tests are about, and on a loaded machine they were the
+    slowest part of it."""
+    import concurrent.futures
+
     from hpc_bridge import runner
 
+    stub = tmp_path / "stub"
+    stub.mkdir()
+    (stub / "python").write_text("#!/bin/sh\nexit 0\n")
+    (stub / "python").chmod(0o755)
+    base = {k: v for k, v in os.environ.items() if not k.startswith(("CUDA_", "ROCR_", "ZE_", "SLURM_", "PBS_"))}
+
+    def run(name: str, path: str) -> tuple[float, str]:
+        (tmp_path / name).mkdir()
+        started = time.monotonic()
+        p = subprocess.run([_BASH, "-c", runner._CANARY_CMD], capture_output=True, text=True, timeout=60,
+                           env={**base, **env, "PATH": f"{path}:{base['PATH']}", "TMPDIR": str(tmp_path / name),
+                                "HOME": str(tmp_path / name)})
+        assert "HPCB_M nproc" in p.stdout, p.stdout
+        return time.monotonic() - started, p.stdout
+
+    with concurrent.futures.ThreadPoolExecutor(2) as pool:
+        tried, control = pool.submit(run, "tried", f"{tools}:{stub}"), pool.submit(run, "control", str(stub))
+        (took, out), (took_control, _) = tried.result(), control.result()
+    return took - took_control, out
+
+
+def _canary_with_hung(tmp_path: Path, *names: str) -> tuple[float, str]:
+    """The canary as a PBS GPU worker runs it (no GPU variable set: nvidia-smi is asked), with `names` hanging: how
+    much longer it took than the same canary with nothing hanging (`_canary_beside_a_control`)."""
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     for name in names:
         _hung(bin_dir, name)
-    env = {k: v for k, v in os.environ.items() if not k.startswith(("CUDA_", "ROCR_", "ZE_", "SLURM_"))}
-    env.update(PATH=f"{bin_dir}:{env['PATH']}", PBS_JOBID="4242.pbsserver", TMPDIR=str(tmp_path))
-    started = time.monotonic()
-    p = subprocess.run([_BASH, "-c", runner._CANARY_CMD], capture_output=True,
-                       text=True, env=env, timeout=15)
-    assert "HPCB_JOB 4242.pbsserver" in p.stdout and "HPCB_M nproc" in p.stdout, p.stdout
-    return time.monotonic() - started, p.stdout
+    took, out = _canary_beside_a_control(tmp_path, bin_dir, PBS_JOBID="4242.pbsserver")
+    assert "HPCB_JOB 4242.pbsserver" in out, out
+    return took, out
 
 
 @pytest.mark.skipif(shutil.which("timeout") is None, reason="needs coreutils timeout (the reads' cap)")
@@ -403,7 +430,7 @@ def test_9_a_hung_nvidia_smi_cannot_hold_the_canary(tmp_path):
 
     took, _out = _canary_with_hung(tmp_path, "nvidia-smi")
     # the canary's walltime is the client's 8 s wait less one, and its answer still has to travel back: its reads share
-    # CANARY_READS_S (round 2: round 1 capped each read at 2 s)
+    # CANARY_READS_S (round 2: round 1 capped each read at 2 s) — the most a hung read adds to the canary's own time
     assert took < runner.CANARY_READS_S + 2.5, took
 
 
@@ -497,33 +524,20 @@ def test_r2_2_the_canary_reads_a_slow_but_healthy_qstat_inside_its_walltime(tmp_
     # takes one off, so one read is promised CANARY_READS_S - 1 s, not CANARY_READS_S. This one takes a second less
     # than that, for a loaded machine (a 3 s qstat was cut whenever the tick fell there: ~2-5% of runs).
     _slow_qstat(bin_, runner.CANARY_READS_S - 2)
-    started = time.monotonic()
-    p = subprocess.run([_BASH, "-c", runner._CANARY_CMD], capture_output=True,
-                       text=True, timeout=60, env={"PATH": _path(bin_), "PBS_JOBID": "12.fakepbs",
-                                                   "TMPDIR": str(tmp_path), "HOME": str(tmp_path)})
-    took = time.monotonic() - started
-    assert took < config.CANARY_TIMEOUT_S - 1, took                     # inside the canary's own walltime
-    line = next(ln for ln in p.stdout.splitlines() if ln.startswith("HPCB_REMAINING"))
-    assert 2985 <= int(line.split()[1]) <= 3001, p.stdout
+    # inside the canary's own walltime: what the slow read adds to the canary's time beside one with none
+    # (`_canary_beside_a_control`) is inside the reads' budget — a whole canary held to 7 s was the machine's speed
+    took, out = _canary_beside_a_control(tmp_path, bin_, PBS_JOBID="12.fakepbs")
+    assert took < runner.CANARY_READS_S, took
+    line = next(ln for ln in out.splitlines() if ln.startswith("HPCB_REMAINING"))
+    assert 2985 <= int(line.split()[1]) <= 3001, out
 
 
 # ---- item 3: a reader that outlives its kill cannot hold the canary ---------------------------------------------------
 
-def _canary_took(tmp_path: Path, bin_: Path) -> tuple[float, str]:
-    from hpc_bridge import runner
-
-    env = {k: v for k, v in os.environ.items() if not k.startswith(("CUDA_", "ROCR_", "ZE_", "SLURM_", "PBS_"))}
-    env.update(PATH=f"{bin_}:{env['PATH']}", TMPDIR=str(tmp_path))
-    started = time.monotonic()
-    p = subprocess.run([_BASH, "-c", runner._CANARY_CMD], capture_output=True,
-                       text=True, env=env, timeout=60)
-    assert "HPCB_M nproc" in p.stdout, p.stdout
-    return time.monotonic() - started, p.stdout
-
-
 def test_r2_3_a_reader_whose_helper_keeps_its_output_open_cannot_hold_the_canary(tmp_path):
     """The review's probe: nvidia-smi's helper leaves the process group and keeps stdout open, so a kill of the group
-    never closes it (as a reader stuck in the driver keeps it)."""
+    never closes it (as a reader stuck in the driver keeps it). What the hung reader adds to the canary's own time
+    (`_canary_beside_a_control`) is bounded as a whole canary's 7 s had been."""
     import sys
 
     bin_ = tmp_path / "bin"
@@ -531,7 +545,7 @@ def test_r2_3_a_reader_whose_helper_keeps_its_output_open_cannot_hold_the_canary
     (bin_ / "nvidia-smi").write_text(
         f"#!/bin/sh\n{sys.executable} -c 'import os, time; os.setsid(); time.sleep(15)' &\nexec sleep 30\n")
     (bin_ / "nvidia-smi").chmod(0o755)
-    took, _out = _canary_took(tmp_path, bin_)
+    took, _out = _canary_beside_a_control(tmp_path, bin_)
     assert took < 7, took                                                 # was 15.3 s
 
 
@@ -542,7 +556,7 @@ def test_r2_3_a_kill_that_never_returns_cannot_hold_the_canary(tmp_path):
     bin_.mkdir()
     for name in ("nvidia-smi", "timeout"):
         _hung(bin_, name)
-    took, _out = _canary_took(tmp_path, bin_)
+    took, _out = _canary_beside_a_control(tmp_path, bin_)
     assert took < 7, took
 
 
@@ -793,8 +807,12 @@ def _pbs_canary(tmp_path: Path, bin_: Path) -> tuple[float, str]:
 
 
 def test_r3_2_the_canary_reads_qstat_once_and_keeps_every_fact_of_a_slow_one(tmp_path):
-    took, out = _pbs_canary(tmp_path, _gpu_pbs_bin(tmp_path, qstat_s=2))
-    assert took < config.CANARY_TIMEOUT_S - 1, took
+    from hpc_bridge import runner
+
+    # what the slow qstat adds to the canary's own time, beside one with none (`_canary_beside_a_control`): inside the
+    # reads' budget. A whole canary held to 7 s had been the machine's own speed under load (2026-12-08).
+    took, out = _canary_beside_a_control(tmp_path, _gpu_pbs_bin(tmp_path, qstat_s=2), PBS_JOBID="12.fakepbs")
+    assert took < runner.CANARY_READS_S, took
     assert len((tmp_path / "qstat.calls").read_text().split()) == 1, "qstat -f was read more than once"
     rem = next(ln for ln in out.splitlines() if ln.startswith("HPCB_REMAINING")).split()
     assert len(rem) == 2 and 2985 <= int(rem[1]) <= 3001, out
