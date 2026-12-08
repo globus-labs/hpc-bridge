@@ -865,13 +865,25 @@ async def test_registry_unreachable_and_nothing_cached_asks_for_a_host(monkeypat
 def test_control_dir_falls_back_to_a_short_path(monkeypatch, tmp_path):
     # ssh expands %C to 40 hex chars and caps the whole socket path (~104 bytes): a deep state dir made
     # every SSH fail with "ControlPath too long" before auth (stranger's walk, 2026-09-03).
+    import shutil
+    import tempfile
+    from pathlib import Path
+
     from hpc_bridge import server
     deep = tmp_path / ("d" * 60) / ("e" * 30)
     monkeypatch.setenv("HPC_BRIDGE_STATE_DIR", str(deep))
     monkeypatch.setenv("HPC_BRIDGE_SSH_CONTROL_PERSIST", "60")
-    cd, _persist = server._control_settings()
-    assert cd is not None and len(cd) + 1 + 40 <= 100 and str(deep) not in cd
-    assert server._short_control_dir("/short/cm") == "/short/cm"
+    # The fallback is ~/.hpc-bridge/cm: a home of this test's own, short enough for it, so the developer's real
+    # ~/.hpc-bridge (shared by every pytest-xdist worker, and by a live server) is never made or chmod-ed here.
+    home = Path(tempfile.mkdtemp(prefix="hpcb-h-", dir="/tmp"))
+    try:
+        monkeypatch.setattr(config.Path, "home", staticmethod(lambda: home))
+        cd, _persist = server._control_settings()
+        assert cd is not None and len(cd) + 1 + 40 <= 100 and str(deep) not in cd
+        assert cd == str(home / ".hpc-bridge" / "cm")
+        assert server._short_control_dir("/short/cm") == "/short/cm"
+    finally:
+        shutil.rmtree(home, ignore_errors=True)
 
 
 async def test_no_ssh_access_is_explained_not_dumped(monkeypatch):

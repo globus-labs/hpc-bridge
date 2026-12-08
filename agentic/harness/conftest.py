@@ -37,6 +37,11 @@ _GC_TOUCHED: list[tuple[str, str]] = []
 
 os.environ["HPC_BRIDGE_TEST_GUARD"] = "1"
 os.environ.setdefault("HPC_BRIDGE_STATE_DIR", tempfile.mkdtemp(prefix="hpcb-harness-state-"))
+# Under pytest-xdist each worker takes a subdirectory of its own (gw0, gw1, ...), before anything opens the state dir.
+# As tests/conftest.py.
+if _worker := os.environ.get("PYTEST_XDIST_WORKER"):
+    os.environ["HPC_BRIDGE_STATE_DIR"] = os.path.join(os.environ["HPC_BRIDGE_STATE_DIR"], _worker)
+    os.makedirs(os.environ["HPC_BRIDGE_STATE_DIR"], mode=0o700, exist_ok=True)
 # The reach tools are opt-in (config.reach, read once as hpc_bridge.server is imported): these tests drive the reach
 # tools through the in-process `server.mcp`, so it registers every tool. As tests/conftest.py.
 os.environ["HPC_BRIDGE_REACH"] = "1"

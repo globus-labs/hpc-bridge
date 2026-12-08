@@ -103,11 +103,13 @@ async def test_another_process_decides_the_claim_by_polling_its_task_id(tmp_path
 
     g = _fake_globus(monkeypatch)
     w = pbs_world(tmp_path)
+    # The world's clock from the start: the claimant's heartbeat is on it too, so STALE_S + 1 below is stale whatever
+    # the real time the setup took (on the real clock, a setup over 1 s, under load, left the claim fresh).
+    _clocked(w, monkeypatch)
     sid, late = await _collect_held(w, g)
     late[0].task_id = UUID
     await swarm_nodes.tick(w.app)                                              # recorded while the claimant lives
-    w2 = new_server(w)                                                         # then it dies
-    _clocked(w2, monkeypatch)
+    w2 = new_server(w)                                                         # then it dies (the same clock)
     w2.clock.advance(swarm_nodes.STALE_S + 1)
     polled: list[str] = []
 

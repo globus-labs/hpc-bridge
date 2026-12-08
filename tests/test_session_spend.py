@@ -371,8 +371,12 @@ async def test_a_busy_answer_carries_the_figure_through_fastmcps_own_tool_run():
     assert (await tm.get_tool("ensure_endpoint_up").run({"confirm_spend": True}, context=ctx)).status == "up"
     assert (await tm.get_tool("run_shell").run({"command": "sleep 3600"}, context=ctx)).phase == "running"
     app.shapes["compute"].warm_since -= 3600
+    before = cost._total_session_spend(app)
     busy = await tm.get_tool("run_shell").run({"command": "pwd"}, context=ctx, convert_result=True)
-    assert busy[1]["session_spend"] == pytest.approx(cost._total_session_spend(app)) and busy[1]["session_spend"] >= 1.0
+    after = cost._total_session_spend(app)
+    # the session's total as the call read it: its clock runs, so it lies between a read before and one after (an
+    # equality with a read after the call failed when a loaded machine took more than the few ms pytest.approx allows)
+    assert before <= busy[1]["session_spend"] <= after and busy[1]["session_spend"] >= 1.0, (before, busy[1], after)
 
 
 def test_the_figure_says_whose_blocks_it_counts():

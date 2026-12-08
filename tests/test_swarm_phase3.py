@@ -1856,11 +1856,13 @@ async def test_every_billed_node_hour_is_busy_held_or_free_per_node_and_per_work
 
 
 async def test_a_node_whose_counterpart_never_came_up_or_went_silent_is_still_billed_in_full(tmp_path, monkeypatch):
-    from hpc_bridge import swarm_nodes
+    from hpc_bridge import swarm_nodes, swarm_sched
 
     g = _fake_globus(monkeypatch)
     w = pbs_world(tmp_path)
     _clocked(w, monkeypatch)
+    for mod in (swarm_sched, swarm_nodes):   # each call to the silent node waits out its timeout in real time (30 ticks)
+        monkeypatch.setattr(mod, "CALL_TIMEOUT_S", 0.05)
     _node_env(w, monkeypatch)
     out = await _open(w, g)
     sid = out.swarm.swarm_id

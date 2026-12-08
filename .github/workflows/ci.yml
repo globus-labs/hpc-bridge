@@ -54,11 +54,12 @@ jobs:
       # (sshd's `$SHELL -c`), and skips a shell that is not installed.
       - name: login shells for the remote-shell tests
         run: sudo apt-get update -q && sudo apt-get install -y -q tcsh csh
+      # -n auto: pytest-xdist, one worker per CPU core (tests/conftest.py gives each worker its own state dir)
       - name: unit tier (hermetic)
-        run: uv run python -m pytest -q -W error::DeprecationWarning
+        run: uv run python -m pytest -q -n auto -W error::DeprecationWarning
       - name: agentic grading core (hermetic)
         working-directory: agentic/harness
-        run: uv run --project ../.. python -m pytest -q -W error::DeprecationWarning
+        run: uv run --project ../.. python -m pytest -q -n auto -W error::DeprecationWarning
 
   audit:
     name: advisories in the lock

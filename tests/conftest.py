@@ -26,6 +26,11 @@ _GC_TOUCHED: list[tuple[str, str]] = []
 
 os.environ["HPC_BRIDGE_TEST_GUARD"] = "1"
 os.environ.setdefault("HPC_BRIDGE_STATE_DIR", tempfile.mkdtemp(prefix="hpcb-test-state-"))
+# Under pytest-xdist (`-n auto`) every worker inherits the same HPC_BRIDGE_STATE_DIR: each takes a subdirectory of its
+# own (gw0, gw1, ...), set here before anything opens the state dir, so no two workers share a file, a lock or a ledger.
+if _worker := os.environ.get("PYTEST_XDIST_WORKER"):
+    os.environ["HPC_BRIDGE_STATE_DIR"] = os.path.join(os.environ["HPC_BRIDGE_STATE_DIR"], _worker)
+    os.makedirs(os.environ["HPC_BRIDGE_STATE_DIR"], mode=0o700, exist_ok=True)
 # The reach tools are opt-in (config.reach, read once as hpc_bridge.server is imported): the unit tier's `server.mcp`
 # registers every tool, since many tests call the reach tools through it. tests/test_reach_opt_in.py builds servers of
 # its own to test the default, reach off. An AppCtx a test builds is reach off (its default) unless the test says so.
