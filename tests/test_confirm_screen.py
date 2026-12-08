@@ -10,6 +10,14 @@ What it covers:
 - each check of Globus's answer is a row: ✔ when it passes, ✘ naming the check and the value when it fails, so nothing
   the old claim lines said is lost; every refusal is one `✘ Not confirmed — …` line, the reason unchanged;
 - `hpc-bridge close` says its result with the same marks.
+
+Review round 1 (red on 5615fb1, green after): no value on the screen is ever cut — a narrow terminal folds a long
+account, facility, endpoint or identity onto the next line, never ends it with "…"; the subtitle names the time asked
+before the agent's id, which is capped, so a long id cannot push the time or the digest out; combining marks, variation
+selectors and blank letters are written out like the other invisible characters, and the agent's id is shown in
+printable ASCII; the screen keeps every part of the terms (the endpoint "and nowhere else", the deadline, the dead-man
+time, what binds, the exchange note); a cost is never shown below what it is, nor in exponent notation; open_swarm's
+own notices count in words as the basis does.
 """
 from __future__ import annotations
 
@@ -186,7 +194,8 @@ def test_a_say_given_gets_the_plain_text_and_the_terminal_gets_nothing(tmp_path,
 
 
 def test_a_narrow_terminal_or_a_long_agent_id_never_cuts_the_terms_digest(tmp_path, monkeypatch, capsys):
-    """The digest leads the subtitle: an 80-column terminal and a 60-character agent id cut the line's end, marked."""
+    """The digest leads the subtitle, then the time asked: an 80-column terminal and a 60-character agent id cut the
+    line's end (the agent's id), marked."""
     from hpc_bridge import confirm
 
     _a_terminal(monkeypatch)
@@ -195,7 +204,8 @@ def test_a_narrow_terminal_or_a_long_agent_id_never_cuts_the_terms_digest(tmp_pa
     g = _Globus(monkeypatch)
     confirm.confirm(SID, sign_in=g.sign_in(), ask=lambda q: "no", state_dir=tmp_path)
     out = ANSI.sub("", capsys.readouterr().out)
-    assert f"terms {row['digest'][:12]} · asked by ccc" in out and "c" * 60 not in out and "…" in out, out
+    asked = confirm._when(row["requested_at"], "%Y-%m-%d %H:%M %Z")
+    assert f"terms {row['digest'][:12]} · asked {asked} by ccc" in out and "c" * 60 not in out and "…" in out, out
 
 
 # ---- 3. counts are words ----------------------------------------------------------------------------------------------
@@ -319,3 +329,134 @@ def test_the_close_command_says_its_result_with_a_mark(tmp_path):
     assert said[-1].startswith(f"✔ Closed swarm {SID}: nothing of it was submitted"), said
     assert confirm.close("swm-ffffffffffff", state_dir=tmp_path, say=said.append) is False
     assert said[-1].startswith("✘ No swarm 'swm-ffffffffffff'"), said
+
+
+# ---- review round 1 (red on 5615fb1) ----------------------------------------------------------------------------------
+
+BOX = re.compile(r"[\s│╭╮╰╯─]")
+
+
+def _squashed(screen: str) -> str:
+    """The screen with its borders and all white space gone: a value folded over lines reads whole again."""
+    return BOX.sub("", ANSI.sub("", screen))
+
+
+def _words(screen: str) -> str:
+    """The screen's words in order, its borders gone: a paragraph wrapped in a panel reads as one line."""
+    return " ".join(re.sub(r"[│╭╮╰╯─]", " ", ANSI.sub("", screen)).split())
+
+
+def test_a_narrow_terminal_folds_a_long_value_and_never_cuts_it(tmp_path, monkeypatch, capsys):
+    """At 60 columns a 60-character account (as jobs' name check allows), a long facility and the endpoint go onto
+    as many lines as they need: each is whole on the screen, and no row of the terms ends in "…"."""
+    from hpc_bridge import confirm
+
+    _a_terminal(monkeypatch)
+    monkeypatch.setenv("COLUMNS", "60")
+    acct = "CIS250223-" + "a" * 40 + "-OTHERPROJ"
+    facility = "facility-" + "f" * 70 + "-END"
+    req = f"sbatch --nodes=3 --exclusive --time=01:00:00 --no-requeue --partition=compute --account={acct}"
+    _asked(tmp_path, request=req, account=acct, scheduler="slurm", facility=facility)
+    g = _Globus(monkeypatch)
+    confirm.confirm(SID, sign_in=g.sign_in(), ask=lambda q: "no", state_dir=tmp_path)
+    out = ANSI.sub("", capsys.readouterr().out)
+    for value in (f"--account={acct}", facility, ENDPOINT):
+        assert value in _squashed(out), (value, out)
+    rows = [ln for ln in out.splitlines() if ln.startswith("│")]
+    assert rows and not any("…" in ln for ln in rows), out
+
+
+def test_a_narrow_terminal_folds_a_failed_checks_value_and_never_cuts_it(tmp_path, monkeypatch, capsys):
+    from hpc_bridge import confirm
+
+    _a_terminal(monkeypatch)
+    monkeypatch.setenv("COLUMNS", "40")
+    _asked(tmp_path)
+    g = _Globus(monkeypatch)
+    res = confirm.confirm(SID, sign_in=g.sign_in(sub=OTHER), ask=lambda q: "yes", state_dir=tmp_path)
+    assert res.reason == "other_identity", res
+    out = ANSI.sub("", capsys.readouterr().out)
+    checks = out[out.index("Globus sign-in checked"):]
+    assert OTHER in _squashed(checks) and USER in _squashed(checks), out
+    assert not any("…" in ln for ln in checks.splitlines() if ln.startswith("│")), out
+
+
+@pytest.mark.parametrize("terminal", [False, True])
+def test_a_long_agent_id_never_pushes_out_when_it_asked_or_the_digest(tmp_path, monkeypatch, capsys, terminal):
+    """The time asked comes before the agent's id, which is shown to 40 characters: a 400-character id that names a
+    time of its own cannot hide the real one, on the screen or in `text`."""
+    from hpc_bridge import confirm
+
+    (_a_terminal if terminal else _plain_stdout)(monkeypatch)
+    if terminal:
+        monkeypatch.setenv("COLUMNS", "100")
+    row = _asked(tmp_path, coordinator="agent-at-2026-01-01-00:00-UTC " + "x" * 400)
+    g = _Globus(monkeypatch)
+    res = confirm.confirm(SID, sign_in=g.sign_in(), ask=lambda q: "no", state_dir=tmp_path)
+    out = ANSI.sub("", capsys.readouterr().out)
+    asked = confirm._when(row["requested_at"], "%Y-%m-%d %H:%M %Z")
+    for screen in (out, res.text):
+        assert f"terms {row['digest'][:12]} · asked {asked} by agent-at-2026-01-01-00:00-UTC x" in screen, screen
+        assert "x" * 41 not in screen, screen
+
+
+def test_combining_marks_and_blank_letters_are_written_out_and_the_agent_id_is_ascii(tmp_path, monkeypatch, capsys):
+    from hpc_bridge import confirm
+
+    _plain_stdout(monkeypatch)
+    strike, cgj, vs16, filler, braille = chr(0x336), chr(0x34F), chr(0xFE0F), chr(0x3164), chr(0x2800)
+    _asked(tmp_path, facility=f"aurora{strike * 3}", request=f"qsub{vs16} -r n{filler} -q x{braille}",
+           coordinator=f"al{cgj}ice-{chr(0x430)}")                     # U+0430: a Cyrillic a
+    g = _Globus(monkeypatch)
+    res = confirm.confirm(SID, sign_in=g.sign_in(), ask=lambda q: "no", state_dir=tmp_path)
+    out = capsys.readouterr().out
+    for raw in (strike, cgj, vs16, filler, braille, chr(0x430)):
+        assert raw not in out and raw not in res.text, (hex(ord(raw)), out)
+    for written in ("aurora\\u0336\\u0336\\u0336", "qsub\\ufe0f -r n\\u3164 -q x\\u2800", "al\\u034fice-\\u0430"):
+        assert written in out and written in res.text, (written, out)
+
+
+def test_the_screen_keeps_every_part_of_the_terms(tmp_path, monkeypatch):
+    """Nothing the terms say is dropped: where the job is submitted (that endpoint, nowhere else), the job line, the
+    agents, the worst case and its basis, the cap, the deadline, the dead-man time, what binds, the exchange note."""
+    from hpc_bridge import confirm, swarm
+
+    _asked(tmp_path)
+    g = _Globus(monkeypatch)
+    res = confirm.confirm(SID, sign_in=g.sign_in(), ask=lambda q: "no", state_dir=tmp_path, say=lambda s: None)
+    words = _words(res.text)
+    for part in (f"endpoint {ENDPOINT}, nowhere else", AURORA, "3, 1 node each, sharing one job",
+                 "3 node-hours (1 job × 3 nodes × 1 per node-hour × 1 h)", "cap 3 node-hours",
+                 "deadline 1 h from your sign-in",
+                 "dead-man 15 min: with no word from hpc-bridge that long, the job ends itself",
+                 " ".join(swarm.BINDS.split()),
+                 "Your sign-in also lets the swarm's nodes reach the Academy exchange, until the swarm ends."):
+        assert part in words, (part, words)
+
+
+def test_a_cost_is_never_shown_below_what_it_is_nor_in_exponent_notation(tmp_path, monkeypatch):
+    from hpc_bridge import confirm
+
+    row = _asked(tmp_path, worst_case=133.3334, cap=1234564.0, hours_per_agent=1 / 3)
+    g = _Globus(monkeypatch)
+    res = confirm.confirm(SID, sign_in=g.sign_in(), ask=lambda q: "no", state_dir=tmp_path, say=lambda s: None)
+    words = _words(res.text)
+    assert "worst case 133.34 node-hours" in words and "cap 1234564 node-hours" in words, words
+    assert "0.34 node-hours per agent" in words and "e+" not in words, words
+    msg = confirm.sign_in_message(SID, row["digest"], json.loads(row["terms"]))
+    assert "cap 1234564 node-hours;" in msg, msg
+
+
+@pytest.mark.parametrize("nodes", [1, 3])
+def test_open_swarms_own_notices_count_in_words(tmp_path, nodes):
+    """The agent is told what the user is shown: `1 job`, `3 nodes`, never `job(s)` or `node(s)`."""
+    from hpc_bridge import swarm
+    from hpc_bridge.models import JobInfo
+
+    row = _asked(tmp_path, nodes_per_job=nodes)
+    asked = swarm._question(row)
+    assert "job(s)" not in (asked.notice or "") and ", 1 job, worst case" in (asked.notice or ""), asked.notice
+    job = JobInfo(job_id="j-1", native_id="123.pbs", source="swarm", state="RUNNING")
+    opened = swarm._open_answer(row, time.time() + 3600, job)
+    want = "(1 node, queue capacity)" if nodes == 1 else "(3 nodes, queue capacity)"
+    assert "node(s)" not in (opened.notice or "") and want in (opened.notice or ""), opened.notice

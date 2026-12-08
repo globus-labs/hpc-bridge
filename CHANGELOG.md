@@ -7,13 +7,18 @@ installed plugin only when that version changes); git tags mark releases.
 
 ### Changed
 - **`hpc-bridge confirm swm-…` is a styled screen** (the user's mockup of 2026-12-08; vault `Modules/confirm.md`;
-  proofs `tests/test_confirm_screen.py`, 19 tests red on aa1782e). Rich is a direct dependency (`rich>=14,<15`: it
-  was already installed with globus-compute-sdk, 14.3.4 in the lock).
-  - The terms are one panel, "hpc-bridge · confirm swarm swm-…", headed What runs (the facility and endpoint, the
-    job line, the agents), What it can cost (the worst case with its basis, the cap) and When it ends (the deadline,
-    the dead-man time), then what the cap cannot bind and the exchange note, dimmed. Its subtitle: the terms' digest,
-    who asked and when (the digest first, so a narrow terminal cuts the end, never the digest). The cost is bold
-    yellow, the job line cyan. The answer is still a typed yes.
+  proofs `tests/test_confirm_screen.py`, 19 tests red on aa1782e and review round 1's 10 red on 5615fb1). Rich is a
+  direct dependency (`rich>=14,<15`: it was already installed with globus-compute-sdk, 14.3.4 in the lock).
+  - The terms are one panel, "hpc-bridge · confirm swarm swm-…", headed What runs (the facility and endpoint — the
+    job is submitted there, nowhere else —, the job line, the agents), What it can cost (the worst case with its
+    basis, the cap) and When it ends (the deadline, the dead-man time), then what the cap cannot bind and the
+    exchange note, dimmed. Its subtitle: the terms' digest, when they were asked for, then by which agent (its id
+    last, at most 40 characters, so it never pushes the digest or the time out). The cost is bold yellow, the job line
+    cyan. The answer is still a typed yes.
+  - Nothing on the screen is cut short: a value too long for its line (a long account in the job line, a long
+    facility, the endpoint or an identity on a narrow terminal) folds onto the next. A cost is rounded UP to 2
+    decimals, never shown below what it is nor in exponent notation (`133.3334` reads `133.34`, `1234564` reads
+    `1234564`).
   - After the sign-in, the claim lines become a "Globus sign-in checked" panel: ✔ identity, ✔ this request (the
     nonce), ✔ fresh sign-in. A failed check is a red ✘ row naming the claim and the value found (another identity
     and which; the nonce MISSING or DIFFERENT; the `iat` or `last_authentication` with its time, or MISSING; a token
@@ -23,10 +28,13 @@ installed plugin only when that version changes); git tags mark releases.
     line ✔ or ✘ the same way.
   - Off a terminal (a pipe, a capture, a caller's `say`) it is the same screen as plain text with no colour codes:
     `ConfirmResult.text` is exactly what a pipe gets. Every value from the swarm's row or terms is shown as written:
-    never parsed as Rich markup, its control and invisible characters (an escape sequence, a newline, a right-to-left
-    override) written out as escapes.
+    never parsed as Rich markup, and every character that does not draw as itself — a control or format character
+    (an escape sequence, a newline, a right-to-left override), a separator other than the space, a combining mark
+    (U+034F and the variation selectors among them), a blank letter (the Hangul fillers, the blank braille pattern)
+    — written out as its escape. The agent's id, free-form, is shown in printable ASCII only, anything else escaped.
   - Counts are words: `1 node each`, `1 node-hour per agent`, `cap 1 node-hour` (the sign-in page's message too), and
-    the swarm's basis reads `1 job × 2 nodes × …` (it read `1 job(s) × 2 node(s)`; the digest covers the new words).
+    the swarm's basis reads `1 job × 2 nodes × …` (it read `1 job(s) × 2 node(s)`; the digest covers the new words), as
+    do open_swarm's own notices to the agent (`1 job, worst case …`; `(3 nodes, queue …)`).
   - Before: `  agents: 3, 1 node(s) each (one job they share); 1 node-hours per agent` and the claim lines
     `  nonce: echoed, matches` / `  auth_time: not sent by Globus (not needed)`, then `Confirmed: swarm swm-… on the
     terms above. …`. After: `│  agents        3, 1 node each, sharing one job; 1 node-hour per agent  │`,

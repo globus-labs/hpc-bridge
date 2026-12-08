@@ -28,9 +28,11 @@ from __future__ import annotations
 import argparse
 import io
 import json
+import math
 import os
 import sys
 import time
+import unicodedata
 import webbrowser
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -44,7 +46,7 @@ from rich.rule import Rule
 from rich.table import Table
 from rich.text import Text
 
-from . import swarm
+from . import jobs, swarm
 from .ledger import Ledger, SwarmTermsChanged
 
 # what the sign-in asks Globus for: the identity (the id_token) and — stage B round 3 — the exchange's scope, so the
@@ -118,12 +120,16 @@ def _when(t: Any, fmt: str = "%Y-%m-%d %H:%M:%S %Z") -> str:
 # ---- the screen: Rich on a terminal, the same as plain text everywhere else ------------------------------------------
 # Every value from the swarm's row or its terms — the agent's request: its job line, queue and account, the facility,
 # the agent's id — goes on the screen as a Rich `Text` (never parsed as markup), with its control and invisible
-# characters written out (`_shown`): a crafted value can neither restyle, hide nor reorder what the user approves.
+# characters written out (`_shown`): a crafted value can neither restyle, hide nor reorder what the user approves. A
+# value too long for its line folds onto the next (`overflow="fold"`): nothing on this screen is ever cut short.
 
 TERMS_WIDTH = 100   # the terms panel's width, unless its job line needs more (a narrower terminal wraps it)
 _LABEL_WIDTH = 12   # the terms' label column
 _INSET = 2 + 2 * 2 + 2   # around the job line in its panel: the borders, the padding either side, the label's gap
 _PLAIN_WIDTH = 1000  # the plain text's page: wider than any panel here, so each keeps its own width
+_AGENT_SHOWN = 40   # the most of the agent's own id the subtitle shows (it names the agent; it binds nothing)
+# letters and symbols that draw nothing (Hangul fillers, the blank braille pattern): written out as the invisible are
+_BLANK = frozenset(map(chr, (0x115F, 0x1160, 0x3164, 0xFFA0, 0x2800)))
 
 
 def _console() -> Console:
@@ -132,10 +138,18 @@ def _console() -> Console:
     return Console(highlight=False, markup=False, emoji=False)
 
 
-def _shown(value: Any) -> str:
-    """A value as the user reads it: every control or invisible character in it (an escape sequence, a newline, a
-    right-to-left override) written out as its escape."""
-    return "".join(c if c.isprintable() else c.encode("unicode_escape").decode("ascii") for c in str(value))
+def _visible(c: str) -> bool:
+    """Does `c` draw as itself? Not a control or format character, a separator other than the space, a combining mark
+    (one stacks on its neighbour; a variation selector or U+034F draws nothing), or a blank letter."""
+    return c.isprintable() and unicodedata.category(c) not in ("Mn", "Me") and c not in _BLANK
+
+
+def _shown(value: Any, *, ascii_only: bool = False) -> str:
+    """A value as the user reads it: every character that does not draw as itself (an escape sequence, a newline, a
+    right-to-left override, a combining mark, a blank letter) written out as its escape — with `ascii_only` (the agent's
+    own id, free-form), every character but printable ASCII."""
+    return "".join(c if (" " <= c <= "~" if ascii_only else _visible(c)) else c.encode("unicode_escape").decode("ascii")
+                   for c in str(value))
 
 
 def _plain(screen: RenderableType) -> str:
@@ -180,19 +194,21 @@ def _n(count: Any, word: str) -> str:
 
 
 def _amount(value: float, unit: str) -> str:
-    """`1 node-hour`, `2.5 node-hours`, `3 SU`: a unit written as a plural (node-hours, billing units) is singular at
-    exactly 1."""
+    """`1 node-hour`, `2.5 node-hours`, `3 SU`: a cost as the user approves it, never below what it is — rounded UP to
+    2 decimals, never in exponent notation (`jobs.fig_up`). A unit written as a plural (node-hours, billing units) is
+    singular when the figure is 1."""
     unit = _shown(unit)
-    if value == 1 and unit.endswith(("-hours", " units")):
+    figure = jobs.fig_up(value) if math.isfinite(value) else _shown(value)
+    if figure == "1" and unit.endswith(("-hours", " units")):
         unit = unit[:-1]
-    return f"{value:g} {unit}"
+    return f"{figure} {unit}"
 
 
 def _section(title: str, rows: list[tuple[str, Text]]) -> Group:
     """A heading, then its label/value rows (the labels dim)."""
     grid = Table.grid(padding=(0, 2))
     grid.add_column(style="dim", no_wrap=True, min_width=_LABEL_WIDTH)
-    grid.add_column()
+    grid.add_column(overflow="fold")
     for label, value in rows:
         grid.add_row(Text(label), value)
     return Group(Text(title, style="bold"), grid)
@@ -200,23 +216,24 @@ def _section(title: str, rows: list[tuple[str, Text]]) -> Group:
 
 def _terms_screen(sid: str, row: dict[str, Any], terms: dict[str, Any]) -> Panel:
     """The terms the user approves: what runs, what it can cost, when it ends, then what the cap cannot bind. The
-    subtitle: the terms' digest (the sign-in page shows it too), who asked and when — the digest first, so a narrow
-    terminal, or an agent id of any length, cuts the end of the line (marked …), never the digest."""
-    jobs = terms["jobs"]
+    subtitle: the terms' digest (the sign-in page shows it too), when they were asked for, and by which agent — its id
+    last and at most _AGENT_SHOWN characters, so it never pushes the digest or the time out (a narrow terminal cuts
+    the end of the line, marked …)."""
+    n_jobs = terms["jobs"]
     job = Text(_shown(terms["request"]), style="cyan")
-    if jobs != 1:
-        job = Text.assemble(f"{_shown(jobs)} × ", job)
+    if n_jobs != 1:
+        job = Text.assemble(f"{_shown(n_jobs)} × ", job)
     where = Text.assemble((_shown(terms.get("facility") or "unknown"), "bold"))
-    if row.get("endpoint_id"):
-        where.append(f"  endpoint {_shown(row['endpoint_id'])}", style="dim")
-    sharing = "one job" if jobs == 1 else f"{_shown(jobs)} jobs"
+    where.append((f"  endpoint {_shown(row['endpoint_id'])}" if row.get("endpoint_id") else "") + ", nowhere else",
+                 style="dim")
+    sharing = "one job" if n_jobs == 1 else f"{_shown(n_jobs)} jobs"
     agents = Text(f"{_shown(terms['agents'])}, {_n(terms['nodes_per_agent'], 'node')} each, sharing {sharing}; "
                   f"{_amount(terms['hours_per_agent'], 'node-hours')} per agent")
     worst = Text.assemble((_amount(terms["worst_case"], terms["unit"]), "bold yellow"),
                           (f"  ({_shown(terms['basis'])})", "dim"))
     dead_man = _shown(terms.get("dead_man_minutes", 60))
     body = Group(
-        _section("What runs", [("facility", where), ("job" if jobs == 1 else "jobs", job), ("agents", agents)]),
+        _section("What runs", [("facility", where), ("job" if n_jobs == 1 else "jobs", job), ("agents", agents)]),
         Text(),
         _section("What it can cost", [("worst case", worst),
                                       ("cap", Text(_amount(terms["cap"], terms["unit"]), style="bold yellow"))]),
@@ -230,9 +247,11 @@ def _terms_screen(sid: str, row: dict[str, Any], terms: dict[str, Any]) -> Panel
         Text("Your sign-in also lets the swarm's nodes reach the Academy exchange, until the swarm ends.", style="dim"),
     )
     title = Text.assemble(("hpc-bridge", "bold"), " · confirm swarm ", (_shown(sid), "bold"))
-    who = _shown(terms.get("coordinator") or "the one agent")
-    subtitle = Text(f"terms {_shown(row['digest'])[:12]} · asked by {who} at "
-                    f"{_when(row['requested_at'], '%Y-%m-%d %H:%M %Z')}", style="dim", overflow="ellipsis")
+    who = _shown(terms.get("coordinator") or "the one agent", ascii_only=True)
+    if len(who) > _AGENT_SHOWN:
+        who = who[: _AGENT_SHOWN - 1] + "…"
+    subtitle = Text(f"terms {_shown(row['digest'])[:12]} · asked {_when(row['requested_at'], '%Y-%m-%d %H:%M %Z')} "
+                    f"by {who}", style="dim", overflow="ellipsis")
     return Panel(body, title=title, subtitle=subtitle, box=box.ROUNDED, border_style="blue", padding=(1, 2),
                  width=max(TERMS_WIDTH, _LABEL_WIDTH + job.cell_len + _INSET))
 
@@ -270,7 +289,7 @@ def _checks_screen(checks: list[tuple[bool, str, str]]) -> Panel:
     grid = Table.grid(padding=(0, 2))
     grid.add_column(no_wrap=True)
     grid.add_column(style="dim", no_wrap=True)
-    grid.add_column()
+    grid.add_column(overflow="fold")
     for ok, label, found in checks:
         grid.add_row(Text("✔", style="bold green") if ok else Text("✘", style="bold red"), Text(label),
                      Text(_shown(found), style="" if ok else "red"))
