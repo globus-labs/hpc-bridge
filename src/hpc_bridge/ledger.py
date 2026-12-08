@@ -2237,24 +2237,33 @@ class Ledger:
                 c.execute(f"update swarm_handle set {', '.join(f'{k} = ?' for k in fields)} where handle = ?",
                           (*fields.values(), handle))
 
-    def release_swarm_handle(self, handle: str, *, why: str, now: float, node_state: str = "free",
-                             running: int = 0) -> bool:
-        """A handle given back (`why`: by whom): retired (a later call with it is refused), its node back to the pool
-        with its `node_state` and `running` count (a draining node's commands still run until the grace) — in ONE
-        transaction, so another process's close never finds the count half-written (review round 2) —, logged
-        (`swarm.release`). True when this call retired it; False for one already retired — by a close, the swarm's job
-        ending, or another give-back, while this one was on its way — which is left as it is."""
+    def release_swarm_handle(self, handle: str, *, why: str, now: float) -> bool:
+        """A give-back's claim on its handle (`why`: by whom), in ONE transaction: retired (a later call with it is
+        refused), its commands settled, logged (`swarm.release`). Its node keeps the handle meanwhile, so it stays out
+        of the pool (`assign_swarm_node` takes only a node with none) until this give-back has signalled it and
+        returns it (`return_swarm_node`): no other worker's command is there to be signalled (review of 2026-12-08).
+        True when this call retired it; False for one already retired — by a close, the swarm's job ending, or another
+        give-back — which is left as it is."""
         with self._tx(immediate=True) as c:
             h = c.execute("select * from swarm_handle where handle = ?", (handle,)).fetchone()
             if h is None or h["released_at"] is not None:
                 return False
             c.execute("update swarm_handle set released_at = ?, released_why = ? where handle = ?", (now, why, handle))
-            c.execute("update swarm_node set handle = null, worker = null, running = ?, state = case when state in "
-                      "('assigned', 'draining') then ? else state end where swarm_id = ? and idx = ? and handle = ?",
-                      (running, node_state, h["swarm_id"], h["idx"], handle))
             c.execute("update swarm_request set returned = 1 where handle = ?", (handle,))
             self._release_event(c, h, why, now)
             return True
+
+    def return_swarm_node(self, handle: str, *, node_state: str, running: int) -> None:
+        """The node a give-back claimed (`release_swarm_handle`), back in the pool once its commands were signalled:
+        its handle cleared, its `node_state` (free; draining while its commands still run until the grace) and its
+        `running` count — in ONE transaction, so another process's close never finds them half-written (review round
+        2). A node the swarm's end marked `ended` meanwhile is left as it is: never `ended` with `running 1`."""
+        with self._tx(immediate=True) as c:
+            h = c.execute("select swarm_id, idx from swarm_handle where handle = ?", (handle,)).fetchone()
+            if h is not None:
+                c.execute("update swarm_node set handle = null, worker = null, running = ?, state = case when state in "
+                          "('assigned', 'draining') then ? else state end where swarm_id = ? and idx = ? and "
+                          "handle = ? and state != 'ended'", (running, node_state, h["swarm_id"], h["idx"], handle))
 
     def pending_request(self, handle: str, session: str, command: str) -> dict[str, Any] | None:
         """The command's request still waiting for its outcome to reach the agent (the dedup window)."""

@@ -112,6 +112,35 @@ installed plugin only when that version changes); git tags mark releases.
     coordinator"; "the swarm closed" → "drained with the swarm", "ended with the swarm" (ended at once) or "ended with
     the swarm's job" (the job ended with the swarm open).
 
+- **A node's give-back and a closing swarm's polls** (the reviews of 2026-12-08; vault `Modules/swarm_nodes.md`,
+  `ledger.md`, `Planned/Agent swarms.md` §13; proofs `tests/test_swarm_give_back_20261208.py`, 12 tests: 9 red on
+  379d9c8, 3 guards green before and after).
+  - **A give-back claims its handle before it signals the node.** W1's slow give-back waited on its node's `status`;
+    meanwhile the coordinator gave the node back and assigned it to W2, and W2 started a command. W1's `status` then
+    saw it running and sent it TERM. Old → new: W2's command killed → untouched. The handle is now retired first
+    (`Ledger.release_swarm_handle`), and the node keeps it, out of the pool, until that give-back has signalled it and
+    returns it (`Ledger.return_swarm_node`). A give-back that finds the handle retired signals nothing. Two give-backs
+    at once: the first to start now retires the handle and the second answers "already given back" (before, the
+    later to finish did). A give-back cut short after its claim (cancelled, its process gone) leaves the node out of
+    the pool until the owner's tick returns it after the grace (`_drained_nodes`).
+  - **A give-back of a retired handle answers by the swarm's state** (`swarm_nodes._retired_answer`, one switch for
+    every such case). Closing (the coordinator's drain, its job still billing): `down`, `blocks_left=[]`, "already
+    given back (drained with the swarm)" → `draining`, the job in `blocks_left`, "is retired (drained with the swarm):
+    swarm … is closing (…), and its job is being ended". A close that lands during the give-back answers the same.
+    Closed: `down` (unchanged), "already given back (ended with the swarm)" → "is retired (…): swarm … is closed (…),
+    and nothing of it bills".
+  - **In an open swarm, the already-given-back answer says the node is still billed**, as a fresh give-back's does.
+    Old → new: "Node handle … was already given back (given back by its worker).", `blocks_left=[]` → "… Its node
+    stays in swarm …, still billed as part of its job … until the swarm ends.", the job in `blocks_left`.
+  - **A closing swarm's commands already sent can be polled** (D15: checkpoint, then end). Old → new: a poll while the
+    swarm drains, `refused` (`swarm_closed`) → the command's outcome, for the agent whose command it is, while its
+    outcome has not reached it (`swarm_nodes._sent_while_closing`). A command that traps TERM, checkpoints and exits
+    in the grace now reads `complete`, exit 0, with its output. A new command stays refused, and another agent's poll
+    too. Once the job has ended, the poll answers as before: ended with the job, no result.
+  - **The "could not read" refusal** (a swarm's doors, `CommandUnread`): "Send it again; if this goes on, restart
+    hpc-bridge." → "Send it again, or write it more simply; if this goes on, restart hpc-bridge." It never suggests a
+    script, which the guard does not read.
+
 ### Changed
 - **`hpc-bridge confirm swm-…` is a styled screen** (the user's mockup of 2026-12-08; vault `Modules/confirm.md`;
   proofs `tests/test_confirm_screen.py`, 19 tests red on aa1782e and review round 1's 10 red on 5615fb1). Rich is a
