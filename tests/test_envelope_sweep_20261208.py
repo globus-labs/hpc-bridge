@@ -23,7 +23,7 @@ import time
 
 import pytest
 
-from tests.swarm_world import pbs_world
+from tests.swarm_world import pbs_world, swarm_job
 from tests.test_batch_phase2a import _submit, pbs, world  # noqa: F401 - `pbs`, `world`: the fixtures
 from tests.test_swarm_phase2 import COORD, _fake_globus, _ledger
 from tests.test_swarm_phase3 import _as, _open
@@ -49,6 +49,12 @@ def _history(w, *, days: float = 4.0) -> list[str]:
 def _decoy(w) -> str:
     """The user's own job, held: queued before the swarm opens, so its baseline excludes it."""
     return w.sched.add_job(name="hpcb-decoy", state="PENDING", held=True, nodes=1, queue="capacity", timelimit_min=5)
+
+
+def _swarm_job_runs(w) -> None:
+    """The swarm's own job starts, as job 1's had when the pilot's one reading of its envelope was taken (08:46): a
+    running job is what shows a PBS read's time zone (review round 3), so that reading cuts the history."""
+    w.sched.set(str(swarm_job(w)["id"]), state="RUNNING", start_time=w.clock.t)
 
 
 def _swarm_envelope(sid: str) -> dict:
@@ -77,6 +83,7 @@ async def test_a_swarms_envelope_is_not_charged_for_the_users_pbs_history(tmp_pa
     w = pbs_world(tmp_path)
     _history(w)
     sid = (await _open(w, g, agents=2)).swarm.swarm_id
+    _swarm_job_runs(w)
     await _stop_ask(w)
     e = _swarm_envelope(sid)
     assert e["metered_at"], e                                                  # the ask did read the meter
@@ -180,6 +187,7 @@ async def test_the_pilots_swarm_envelope_reads_the_same_with_or_without_a_meter_
     _history(w)
     _decoy(w)
     sid = (await _open(w, g, agents=2)).swarm.swarm_id
+    _swarm_job_runs(w)
     before = (await _as(w.app, COORD, "status", id=sid)).envelope
     await _stop_ask(w)
     after = (await _as(w.app, COORD, "status", id=sid)).envelope

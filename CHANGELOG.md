@@ -33,14 +33,17 @@ installed plugin only when that version changes); git tags mark releases.
     row was its earlier run, ended before the open, was not listed; now its next run holds a full walltime. This also
     commits a requeued job's next run, which had counted nowhere before this release (committed 0, now its walltime).
   - A PBS job that ended with no `obittime` is dated by its `mtime`: before the round it counted in every envelope.
-  - **A PBS read cuts only where it shows its times are UTC** (review round 2; proofs
-    `tests/test_envelope_sweep_20261208_r2.py`, 5 red on d973b68 and 2 guards). A qstat that prints its own zone
-    whatever `TZ` says reads every time hours early west of UTC. With nothing running, the round-1 check trusted such
-    a read: before, a 64-node-hour job that ran inside the window was cut; now nothing is cut on it. The read shows its
-    zone by a running job whose start plus used walltime agrees with qstat's clock, or by a job hpc-bridge submitted
-    itself (submit_job's, a swarm's) whose `ctime` is not earlier than the ledger's record of it. With neither, no
-    window, and the user's ended jobs in qstat's history count (over, never under): a first proposal on PBS with
-    nothing running and no job of hpc-bridge's in that history holds them again, as before this release.
+  - **The rule on PBS, and its cost: a read cuts only while a job of the user's runs** (review rounds 2 and 3; proofs
+    `tests/test_envelope_sweep_20261208_r2.py`: 5 red on d973b68, 2 more on 0aee8f5, 1 guard). A qstat that prints its
+    own zone whatever `TZ` says reads every time hours early west of UTC; with nothing running, the round-1 check
+    trusted such a read, and before, a 64-node-hour job that ran inside the window was cut. Now only a running job
+    whose start plus used walltime agrees with qstat's own clock shows a PBS read's zone, and only then does the window
+    cut. A job of hpc-bridge's own proves nothing: round 2 let its `ctime` vouch for the read, and a late qsub or a
+    recycled PBS id passed a misread off as UTC (the user's decision of 2026-12-08: dropped). **The cost:** a PBS read
+    with nothing of the user's running counts every job still in qstat's history — over, never under — so a proposal,
+    an admission, or an envelope's last reading after its jobs ended can name the user's ended jobs again, as before
+    this release. The user's way to leave them out is `exclude_jobs` on submit_job or open_campaign. Slurm is
+    unchanged: its `End` is an epoch, and every read with its clock cuts.
   - The Slurm read's clock is its own last line: before, a job named `HPCB_CLOCK=9999999999` was taken for it and
     every ended job was cut; now it is never read.
   - A task on its way out (COMPLETING in squeue) is not held as a run squeue shows: before, beside a RUNNING task

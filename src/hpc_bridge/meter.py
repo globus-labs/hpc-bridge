@@ -53,9 +53,6 @@ CLOCK_TOLERANCE_S = 60.0
 # A running PBS job's start plus its used walltime lies near qstat's clock (PBS counts the walltime in steps); further
 # off, its times did not read as UTC (a qstat printing its own zone, whatever TZ says)
 USED_LAG_S = 1800.0
-# A job of hpc-bridge's own is created by its qsub, after the ledger recorded it: a `ctime` that reads more than this
-# before that record (on the scheduler's clock) did not read as UTC — every zone west of UTC is hours off (`vouch`)
-VOUCH_TOLERANCE_S = 600.0
 # squeue's states of a job on its way out: its run has ended
 _LEAVING = frozenset({"COMPLETING", "STAGE_OUT"})
 # %r: a pending job's reason — sacct's Reason says `None` for a job a site limit holds (live 2026-11-01:
@@ -156,7 +153,6 @@ class Row:
     # when an ended job (or task) ended, as the scheduler says it (PBS's obittime, sacct's End); None while it is live,
     # or when no end can be read
     ended_at: float | None = None
-    created: float | None = None   # PBS: its ctime, when the server created it (`vouch`)
 
 
 def base_id(native: Any) -> str:
@@ -196,7 +192,7 @@ class SchedView:
     # when the read's times did not read true against it (`_trust_clock`): then `window` cuts nothing on this read
     clock: float | None = None
     # the read's times are SHOWN to read true against `clock`: Slurm's always (epochs, no zone); PBS's only where a
-    # running job (`_trust_clock`) or a job of hpc-bridge's own (`vouch`) shows it on this read. `window` needs it
+    # running job shows it on this read (`_trust_clock`). `window` needs it
     verified: bool = False
 
 
@@ -332,7 +328,7 @@ def _trust_clock(v: SchedView, running: list[tuple[float, float]]) -> None:
     (beyond CLOCK_TOLERANCE_S), and no running job (`running`: start, used walltime — PBS's) whose start plus its used
     walltime lies more than USED_LAG_S from it. A PBS time printed in another zone than UTC reads hours early (west)
     or late (east): an early end would drop a job that ran after the open, so that read cuts nothing (`window`). This
-    only ever takes trust away; what SHOWS a PBS read's zone is a running job that passes it, or `vouch`."""
+    only ever takes trust away; what SHOWS a PBS read's zone is a running job that passes it (`parse_pbs`)."""
     if v.clock is None:
         return
     late = v.clock + CLOCK_TOLERANCE_S
@@ -346,24 +342,11 @@ def window(view: SchedView, opened_at: float, read_at: float) -> float | None:
     clock, less WINDOW_MARGIN_S. The two clocks' difference is this read's: `read_at` (this machine's clock once the
     read came back) less the scheduler side's clock during it — the larger of what it can be, so the cut is never
     later than the open. None — no window, everything counts — unless the read has a clock it trusts AND shows its
-    times read true against it (`verified`: on PBS, a running job or a job of hpc-bridge's own; review round 2: a
-    qstat printing its own zone with nothing running had cut a 64-node job that ran inside the window)."""
+    times read true against it (`verified`: on PBS, only a running job shows it; review round 2: a qstat printing its
+    own zone with nothing running had cut a 64-node job that ran inside the window)."""
     if view.clock is None or not view.verified:
         return None
     return opened_at - (read_at - view.clock) - WINDOW_MARGIN_S
-
-
-def vouch(view: SchedView, recorded: dict[str, float], read_at: float) -> None:
-    """Show a PBS read's zone by a job of hpc-bridge's own in it: `recorded` maps its base id to when the ledger
-    recorded it (this machine's clock), which was before its qsub created it. So its `ctime`, on the scheduler's clock,
-    is never earlier than that record (`read_at` less the read's clock: the larger difference the read allows); one
-    that reads no more than VOUCH_TOLERANCE_S earlier shows the read's times read as UTC. West of UTC every time reads
-    hours early, and nothing is shown; east of UTC every time reads late, which only makes the window cut less."""
-    if view.clock is None or view.verified:
-        return
-    skew = read_at - view.clock
-    view.verified = any(r.created is not None and r.created >= t - skew - VOUCH_TOLERANCE_S
-                        for base, t in recorded.items() for r in view.rows.get(base, []))
 
 
 def _pbs_secs(hms: Any) -> float | None:
@@ -467,11 +450,12 @@ def parse_pbs(out: str) -> SchedView:
             reason=("held" if st == "H" else (str(j.get("comment") or "") or None)),
             cpus=float(ncpus) if isinstance(ncpus, int | float) else None,
             nodes=float(rl["nodect"]) if isinstance(rl.get("nodect"), int | float) else None,
-            started=bool(j.get("stime")) or elapsed > 0, ended_at=ended_at, created=utc_epoch(j.get("ctime"))))
+            started=bool(j.get("stime")) or elapsed > 0, ended_at=ended_at))
     if isinstance(data.get("timestamp"), int | float):   # qstat's own clock (an epoch: no zone in it)
         v.clock = float(data["timestamp"])
         _trust_clock(v, running)
-        # its times are shown to read as UTC only by a running job that passed (else, maybe, by `vouch`)
+        # its times are shown to read as UTC only by a running job that passed: with none running, no window (a job of
+        # hpc-bridge's own proves nothing: a late qsub or a recycled id passes a misread off — review round 3)
         v.verified = v.clock is not None and bool(running)
     return v
 
