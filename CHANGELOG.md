@@ -5,6 +5,8 @@ installed plugin only when that version changes); git tags mark releases.
 
 ## Unreleased
 
+## 0.1.31 — 2026-12-08 — the Aurora swarm pilot's fixes: an envelope counts only what ran while it was open; billed paths refuse at once while a swarm is open; agent-supplied values checked where they enter; a styled confirm screen; the suite in parallel
+
 ### Fixed
 - **An envelope counts only what may have run while it was open** (the Aurora swarm pilot of 2026-12-08; vault
   `Modules/meter.md` "The window", `jobs.md`, `swarm_sched.md`; proofs `tests/test_envelope_sweep_20261208.py`, 9
