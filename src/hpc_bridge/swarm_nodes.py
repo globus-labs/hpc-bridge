@@ -27,7 +27,7 @@ from . import batch, jobs, meter, scheduler_ops
 from .agents import Agent
 from .context import AppCtx
 from .exchange import exchange_of
-from .ledger import Ledger, Owner
+from .ledger import Ledger
 from .models import (
     BatchStatus,
     BlockLeft,
@@ -481,16 +481,12 @@ def _left(led: Ledger, row: dict[str, Any]) -> list[BlockLeft]:
 
 
 async def release(app: AppCtx, agent: Agent, handle: str, mode: str) -> CancelResult:
-    """cancel("hnd-…"): a node given back — its handle claimed first (retired: `Ledger.release_swarm_handle`; the node
-    stays out of the pool meanwhile), then its commands ended (drain: TERM, the grace, kill; abort: kill now), then
-    the node free (`Ledger.return_swarm_node`; still billed: a node cannot leave its job). Only the call that retired
-    the handle signals the node: one that finds it retired — another give-back, a close, the job's end — signals
-    nothing, as the node may be another worker's by then (review of 2026-12-08: a slow give-back's TERM hit the next
-    worker's command), and answers by the swarm's state (`_retired_answer`), as does one whose swarm closed
-    meanwhile. The node is read again just before it is signalled (`_end_its_commands`). The claim names this
-    process: the owner's loop takes the node over only once it is gone, or once this call is cut short (cancelled:
-    its claim's owner cleared) — never while it may still signal the node, however slow (review round 1 of
-    5147aae)."""
+    """cancel("hnd-…"): a node given back — its commands ended (drain: TERM, the grace, kill; abort: kill now), its
+    handle retired, the node free (still billed: a node cannot leave its job). The node is read again just before it
+    is signalled, and nothing is sent once another give-back has taken the handle off it (`_end_its_commands`; the
+    reviews of 2026-12-08: a slow give-back's TERM hit the command of the worker the node went to next). A give-back
+    that finds its handle retired — before it starts, or on its way: another give-back, a close, the job's end —
+    answers by the swarm's state (`_retired_answer`)."""
     ensure_loop(app)
     led = _led(app)
     h = led.swarm_handle(handle) if HANDLE.match(handle or "") else None
@@ -507,28 +503,18 @@ async def release(app: AppCtx, agent: Agent, handle: str, mode: str) -> CancelRe
         return _retired_answer(led, handle, m)
     touch(app, agent, row)
     accrue(led, h["swarm_id"], _now())
-    by = "the coordinator" if agent.id == _coordinator(row) and h.get("agent_id") != agent.id else "its worker"
-    if not led.release_swarm_handle(handle, why=f"given back by {by}", now=_now(), owner=batch.owner_of(app)):
-        return _retired_answer(led, handle, m)
     node = next((n for n in led.swarm_nodes(h["swarm_id"]) if n["idx"] == h["idx"]), {})
-    try:
-        draining, left_us = await _end_its_commands(app, led, h, node, m)
-    except BaseException:   # cut short (cancelled): the owner's loop takes the node over — TERM, the grace, free
-        led.update_swarm_handle(handle, claim_host=None, claim_pid=None, claim_start=None)
-        raise
-    if not left_us:
-        led.return_swarm_node(handle, node_state="draining" if draining else "free", running=1 if draining else 0,
-                              now=_now())
-    row = led.swarm(h["swarm_id"]) or row
-    if row.get("state") != "open":   # a close, or the job's end, landed while the node was asked
-        return _retired_answer(led, handle, m)
+    draining, unsent = await _end_its_commands(app, led, h, node, m)
+    by = "the coordinator" if agent.id == _coordinator(row) and h.get("agent_id") != agent.id else "its worker"
+    if unsent or not led.release_swarm_handle(handle, why=f"given back by {by}", now=_now(),
+                                              node_state="draining" if draining else "free",
+                                              running=1 if draining else 0):
+        out = _retired_answer(led, handle, m)
+        if unsent:
+            out.notice = (f"Nothing was sent to node {h['idx']}: its handle was taken off it while this give-back "
+                          f"waited, and it may be another worker's now. {out.notice}")
+        return out
     left = _left(led, row)
-    if left_us:
-        return CancelResult(id=handle, status="down", mode=m, blocks_left=left, notice=(
-            f"Node {h['idx']} is given back: its handle {handle} is retired. Nothing was sent to the node: "
-            f"hpc-bridge's loop had already taken it back into swarm {h['swarm_id']} while this give-back waited (its "
-            f"commands got TERM then), and it may be another worker's now. It stays in the swarm, "
-            f"{_still_billed(left)}."))
     return CancelResult(id=handle, status="draining" if draining else "down", mode=m, blocks_left=left, notice=(
         f"Node {h['idx']} is given back: its handle {handle} is retired"
         + (", and its commands got TERM: they are killed after the grace" if draining else "")
@@ -540,9 +526,10 @@ async def _end_its_commands(app: AppCtx, led: Ledger, h: dict[str, Any], node: d
                             mode: Literal["drain", "abort"]) -> tuple[bool, bool]:
     """A give-back's one signal to its node: abort — `reset` (its commands killed now); drain — TERM when something
     runs (killed after the grace), else `reset`. The node is read again just before it is sent, and nothing is sent
-    once it holds the handle no more (review round 1 of 5147aae: a give-back slower than the grace had signalled the
-    next worker's command). (draining: its commands may still run — TERM sent, or no answer; left: the node left this
-    give-back meanwhile, and nothing was sent to it.)"""
+    once it holds the handle no more — another give-back took it off, and the node may be the next worker's (the
+    reviews of 2026-12-08). A narrow window remains, from that read to the signal's arrival at the node; the full fix
+    is the node's: it checks a signal's handle itself (a follow-up). (draining: its commands may still run — TERM
+    sent, or no answer; unsent: the node left this give-back meanwhile, and nothing was sent to it.)"""
     if not node.get("counterpart") or node.get("state") in ("starting", "ended"):
         return False, False
     ex, cp = exchange_of(app), str(node["counterpart"])
@@ -561,17 +548,9 @@ async def _end_its_commands(app: AppCtx, led: Ledger, h: dict[str, Any], node: d
 
 
 def _holds(led: Ledger, h: dict[str, Any]) -> bool:
-    """Whether handle `h`'s node still holds it (its give-back's claim keeps it there until the node is returned)."""
+    """Whether handle `h`'s node still holds it (a give-back takes it off with the handle's retirement)."""
     node = next((n for n in led.swarm_nodes(h["swarm_id"]) if n["idx"] == h["idx"]), {})
     return bool(node.get("handle") == h["handle"])
-
-
-def _given_up(led: Ledger, h: dict[str, Any]) -> bool:
-    """A give-back that claimed handle `h` and will send its node nothing more: its call was cut short (its claim's
-    owner cleared, `release`) or its process is gone (`Ledger.holder_alive`)."""
-    if not h.get("claim_pid"):
-        return True
-    return not led.holder_alive(Owner(str(h.get("claim_host") or ""), int(h["claim_pid"]), h.get("claim_start")))
 
 
 def _still_billed(left: list[BlockLeft]) -> str:
@@ -579,9 +558,9 @@ def _still_billed(left: list[BlockLeft]) -> str:
 
 
 def _retired_answer(led: Ledger, handle: str, mode: Literal["drain", "abort"]) -> CancelResult:
-    """A give-back's answer when the node is not this call's to report free: its handle already retired (by another
-    give-back, a close, the job's end), or its swarm closing while the node was asked. One switch on the swarm's state
-    (review of 2026-12-08: a give-back in a closing swarm answered `down` with nothing left while its job billed).
+    """A give-back's answer when its handle is already retired — by another give-back, a close, the job's end; before
+    it started, or while the node was asked. One switch on the swarm's state (the reviews of 2026-12-08: a give-back
+    in a closing swarm answered `down` with nothing left while its job billed).
     Nothing more is recorded here. open: already given back, the node still billed as part of the job — as a fresh
     give-back says —, and never that the swarm's job is being ended (review round 2); closing: `draining`, the job in
     `blocks_left`, being ended; closed: `down`, nothing of it bills. Never that the node can be given again."""
@@ -1026,30 +1005,17 @@ async def _adopt(app: AppCtx, row: dict[str, Any], said: list[Any], now: float) 
 
 
 async def _drained_nodes(app: AppCtx, row: dict[str, Any], now: float) -> None:
-    """The nodes given back whose commands may still run. A draining node (its give-back sent TERM, or had no answer):
-    once the grace from that TERM is over (`drain_at`), its commands are killed and it is free. In an open swarm, a
-    node whose give-back claimed its handle and will send nothing more (`_given_up`: its call cut short, or its
-    process gone), so it still holds that retired handle: its commands get TERM now, and it drains as any other (D15:
-    checkpoint, then end). Never a node whose give-back still runs, however slow, and each write only while the node
-    is as it was read (`Ledger.return_swarm_node`, `Ledger.free_drained_node`): an assignment made meanwhile stands
-    (review round 1 of 5147aae: a give-back slower than the grace had its node freed under it and given out, and a
-    free here could undo a fresh assignment)."""
+    """A node given back with its commands running (TERM sent): after the grace, its commands killed, the node
+    free — only while it is still draining (`Ledger.free_drained_node`: a close that ended it while it was reset
+    stands)."""
     led = _led(app)
-    ex = exchange_of(app)
     for n in led.swarm_nodes(row["id"]):
-        if not n.get("counterpart"):
+        if n["state"] != "draining" or not n.get("counterpart"):
             continue
-        held = led.swarm_handle(n["handle"]) if n.get("handle") else None
-        if row["state"] == "open" and held is not None and held.get("released_at") is not None and \
-                _given_up(led, held):
+        gone = [h for h in led.swarm_handles(row["id"]) if h["idx"] == n["idx"] and h.get("released_at")]
+        if gone and now - float(gone[-1]["released_at"]) >= _grace():
             try:
-                await ex.call(str(n["counterpart"]), "signal", {"sig": "TERM"}, timeout=CALL_TIMEOUT_S)
-            except Exception:  # noqa: BLE001 - no answer: it drains all the same, killed after the grace
-                pass
-            led.return_swarm_node(str(held["handle"]), node_state="draining", running=1, now=now)
-        elif n["state"] == "draining" and not n.get("handle") and now - float(n.get("drain_at") or 0.0) >= _grace():
-            try:
-                await ex.call(str(n["counterpart"]), "reset", {}, timeout=CALL_TIMEOUT_S)
+                await exchange_of(app).call(str(n["counterpart"]), "reset", {}, timeout=CALL_TIMEOUT_S)
                 led.free_drained_node(row["id"], int(n["idx"]))
             except Exception:  # noqa: BLE001 - the next tick tries again
                 pass

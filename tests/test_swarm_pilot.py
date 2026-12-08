@@ -418,9 +418,7 @@ async def test_a_give_back_in_flight_as_the_job_ends_leaves_nothing_running(tmp_
         nodes = [(n["state"], n["running"]) for n in _ledger().swarm_nodes(sid)]
         assert nodes == [("ended", 0)] * len(nodes), nodes
         assert out.status == "down" and "assign_node" not in (out.notice or ""), out
-        # (the give-back claims the handle before it asks the node — the reviews of 2026-12-08 — so it is its
-        # worker's retirement; the answer says the swarm closed with its job)
-        assert "is closed (its job ended on its own" in (out.notice or ""), out.notice
+        assert "ended with the swarm's job" in (out.notice or ""), out.notice
         assert len(_releases(sid)) == 1, _releases(sid)
     finally:
         _reset_all(w)
@@ -458,10 +456,8 @@ async def test_a_result_delivered_as_the_job_ended_is_never_reported_lost(tmp_pa
 # ================================================================================================================
 
 async def test_a_second_give_back_in_an_open_swarm_says_it_was_already_given_back(tmp_path, monkeypatch):
-    """W1 and the coordinator give the same node back at once: the coordinator's, while W1's waits on its counterpart,
-    finds the handle retired by W1's — the swarm still open, the node free once W1's is done. Never "its job is being
-    ended". (Since the reviews of 2026-12-08 a give-back claims the handle before it asks the node, so the first one
-    retires it and the second finds it retired: before, the later to finish found it so.)"""
+    """W1 and the coordinator give the same node back at once: W1's, waiting on its counterpart, finds the handle
+    retired by the coordinator's — the swarm still open, the node free. Never "its job is being ended"."""
     import asyncio
 
     g = _fake_globus(monkeypatch)
@@ -484,20 +480,18 @@ async def test_a_second_give_back_in_an_open_swarm_says_it_was_already_given_bac
     second = await _as(w.app, COORD, "cancel", id=h)                           # …while the coordinator's completes
     gate.set()
     first = await first
-    assert first.status == "down" and "already given back" not in (first.notice or ""), first
-    assert second.status == "down" and "already given back" in (second.notice or ""), second
-    assert "given back by its worker" in (second.notice or ""), second.notice
-    assert "being ended" not in (second.notice or "") and _ledger().swarm(sid)["state"] == "open", second.notice
+    assert second.status == "down", second
+    assert first.status == "down" and "already given back" in (first.notice or ""), first
+    assert "given back by the coordinator" in (first.notice or ""), first.notice
+    assert "being ended" not in (first.notice or "") and _ledger().swarm(sid)["state"] == "open", first.notice
     assert next(n for n in _ledger().swarm_nodes(sid) if n["idx"] == 0)["state"] == "free"
     assert len(_releases(sid)) == 1, _releases(sid)
     _reset_all(w)
 
 
 async def test_a_draining_give_back_sets_the_nodes_count_with_the_handles_retirement(tmp_path, monkeypatch):
-    """No gap for another process's close: the node's `running` is written in one transaction with its return to the
-    pool (`return_swarm_node`; since the reviews of 2026-12-08 that is after the node was signalled, the handle claimed
-    before), so a finish_swarm that runs right after it leaves the ended node with nothing running. (A finish_swarm
-    between the claim and the return: test_a_give_back_in_flight_as_the_job_ends_leaves_nothing_running.)"""
+    """No gap for another process's close: the node's `running` is written in the give-back's own transaction, so a
+    finish_swarm that runs right after it leaves the ended node with nothing running."""
     g = _fake_globus(monkeypatch)
     w = pbs_world(tmp_path)
     sid = (await _running(w, g, monkeypatch)).swarm.swarm_id
@@ -509,19 +503,20 @@ async def test_a_draining_give_back_sets_the_nodes_count_with_the_handles_retire
 
     monkeypatch.setattr(w.exchange, "call", call)
     led = w.app.ledger
-    give_back = led.return_swarm_node
+    retire = led.release_swarm_handle
     returned: list[tuple] = []
 
     def then_the_job_ends(handle, **kw):
-        give_back(handle, **kw)
+        done = retire(handle, **kw)
         returned.append((kw["node_state"], kw["running"]))
         other = _ledger()                              # another process closes the swarm right after
         other.finish_swarm(sid, reason="its job ended on its own (exit 0)")
         other.close()
+        return done
 
-    monkeypatch.setattr(led, "return_swarm_node", then_the_job_ends)
+    monkeypatch.setattr(led, "release_swarm_handle", then_the_job_ends)
     await _as(w.app, W1, "cancel", id=h)
-    assert returned == [("draining", 1)], returned     # the premise: a draining return, its count 1
+    assert returned == [("draining", 1)], returned     # the premise: a draining give-back, its count 1
     nodes = [(n["state"], n["running"]) for n in _ledger().swarm_nodes(sid)]
     assert nodes == [("ended", 0)] * len(nodes), nodes
     _reset_all(w)

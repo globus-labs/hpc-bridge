@@ -113,27 +113,17 @@ installed plugin only when that version changes); git tags mark releases.
     the swarm's job" (the job ended with the swarm open).
 
 - **A node's give-back and a closing swarm's polls** (the reviews of 2026-12-08; vault `Modules/swarm_nodes.md`,
-  `ledger.md`, `Planned/Agent swarms.md` §13; proofs `tests/test_swarm_give_back_20261208.py`, 17 tests: 9 red on
-  379d9c8, 3 guards green before and after; review round 1's 5 red on 5147aae, and its cut-short test reworked, red
-  on 5147aae too).
-  - **A give-back claims its handle before it signals the node.** W1's slow give-back waited on its node's `status`;
-    meanwhile the coordinator gave the node back and assigned it to W2, and W2 started a command. W1's `status` then
-    saw it running and sent it TERM. Old → new: W2's command killed → untouched. The handle is now retired first
-    (`Ledger.release_swarm_handle`), and the node keeps it, out of the pool, until that give-back has signalled it and
-    returns it (`Ledger.return_swarm_node`). A give-back that finds the handle retired signals nothing. Two give-backs
-    at once: the first to start now retires the handle and the second answers "already given back" (before, the
-    later to finish did). The node is read again just before it is signalled, and nothing is sent to a node that left
-    the give-back meanwhile (the answer says so).
-  - **Only a give-back that is gone loses its node** (review round 1 of 5147aae). The claim records the process giving
-    the node back (`swarm_handle.claim_host`, `claim_pid`, `claim_start`, added columns). The owner's tick takes over
-    a node that still holds a retired handle only once that process is gone, or the give-back was cut short
-    (cancelled: it clears its owner). Old → new, at 5147aae: a give-back slower than the 120 s grace (a slow exchange
-    client, a suspended laptop) had its node freed by the tick and given to W2, and its late TERM killed W2's command
-    (`complete`, exit -15) → it keeps its node, and W2 gets another. The takeover sends the commands TERM and drains
-    the node (before: killed, no TERM); the drain's grace counts from the TERM (`swarm_node.drain_at`; it had counted
-    from the claim, so a give-back that waited 100 s left its commands 20 s). Each of the tick's writes is conditional
-    (`Ledger.return_swarm_node`, `free_drained_node`): before, a free that landed after the node was returned and
-    given to W2 cleared W2's handle, and W3 was given the same node.
+  `ledger.md`, `Planned/Agent swarms.md` §13; proofs `tests/test_swarm_give_back_20261208.py`, 13 tests: 10 red on
+  379d9c8, 3 guards green before and after).
+  - **A slow give-back no longer signals the next worker's command, as observed.** W1's give-back waited on its node's
+    `status`; meanwhile the coordinator gave the node back and assigned it to W2, and W2 started a command. W1's
+    `status` then saw it running and sent it TERM. Old → new: W2's command killed → untouched. The give-back reads the
+    node again just before its `signal` or `reset` and sends nothing once the node no longer holds its handle
+    (`swarm_nodes._end_its_commands`); it answers "Nothing was sent to node …: its handle was taken off it while this
+    give-back waited, and it may be another worker's now", then what retired the handle. **A narrow window remains**,
+    from that read to the signal's arrival at the node. The full fix, a follow-up in its own change: the node checks
+    the handle a signal names, itself. (A claim-first design with a ledger fallback was tried in review and taken out:
+    its fallback brought bugs of its own.)
   - **A give-back of a retired handle answers by the swarm's state** (`swarm_nodes._retired_answer`, one switch for
     every such case). Closing (the coordinator's drain, its job still billing): `down`, `blocks_left=[]`, "already
     given back (drained with the swarm)" → `draining`, the job in `blocks_left`, "is retired (drained with the swarm):
@@ -147,9 +137,11 @@ installed plugin only when that version changes); git tags mark releases.
     swarm drains, `refused` (`swarm_closed`) → the command's outcome, for the agent whose command it is, while its
     outcome has not reached it (`swarm_nodes._sent_while_closing`). A command that traps TERM, checkpoints and exits
     in the grace now reads `complete`, exit 0, with its output. A new command stays refused, and another agent's poll
-    too. Once the job has ended, the poll answers as before: ended with the job, no result. A poll's answer that lands
-    just after another process ended the job no longer writes the node's count (`Ledger.note_swarm_running`; review
-    round 1: the node read `ended` with `running 1`).
+    too. Once the job has ended, the poll answers as before: ended with the job, no result.
+  - **A write that lands after another process ended the swarm's job never touches its `ended` node.** A command's
+    answer (a closing swarm's poll landing as `finish_swarm` commits) no longer writes the node's count: old → new,
+    `ended` with `running 1` → `running 0` (`Ledger.note_swarm_running`). A drained node's free after its reset no
+    longer reopens it: `ended` → `free` → stays `ended` (`Ledger.free_drained_node`).
   - **The "could not read" refusal** (a swarm's doors, `CommandUnread`): "Send it again; if this goes on, restart
     hpc-bridge." → "Send it again, or write it more simply; if this goes on, restart hpc-bridge." It never suggests a
     script, which the guard does not read.
