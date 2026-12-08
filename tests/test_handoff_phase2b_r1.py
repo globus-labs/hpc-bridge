@@ -206,7 +206,9 @@ async def test_a_client_side_failure_keeps_the_canary_and_collects_it_by_id(tmp_
 
 # ---- F5 (review item 4): a queued canary is seen by every later stop -------------------------------------------------
 
-async def test_f5_the_stop_after_cancel_is_not_down_while_the_canary_is_still_queued(tmp_path):
+async def test_f5_the_stop_after_cancel_is_not_down_while_the_canary_is_still_queued(tmp_path, monkeypatch):
+    # the stop's wait for our queued checks, 1 s instead of 90: the canary is queued past either (the test holds it)
+    monkeypatch.setenv("HPC_BRIDGE_STOP_CHECK_WAIT_S", "1")
     app = _ssh_app(tmp_path)
     app.runners.pending = True
     _ask, out = await asyncio.wait_for(_yes(app, SSH_UEC), 90)

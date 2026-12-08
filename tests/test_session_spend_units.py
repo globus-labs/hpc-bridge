@@ -344,8 +344,12 @@ async def test_the_unit_reaches_the_agent_through_fastmcps_own_tool_run():
     tm = server.mcp._tool_manager
     assert (await tm.get_tool("ensure_endpoint_up").run({"confirm_spend": True}, context=ctx)).status == "up"
     app.shapes["compute"].warm_since -= 3600
+    before = cost._total_session_spend(app)
     st = await tm.get_tool("status").run({}, context=ctx, convert_result=True)
-    assert st[1]["session_spend"] == pytest.approx(cost._total_session_spend(app)) and st[1]["session_spend"] >= 1.0
+    after = cost._total_session_spend(app)
+    # the session's total as the call read it: its clock runs (an equality with a read after the call failed when a
+    # loaded machine took more than the few ms pytest.approx allows), so it lies between a read before and one after
+    assert before <= st[1]["session_spend"] <= after and st[1]["session_spend"] >= 1.0, (before, st[1], after)
     assert st[1]["session_spend_unit"] == "node-hours"
 
 
@@ -468,7 +472,9 @@ async def test_an_ssh_stop_whose_release_is_not_confirmed_banks_the_block_to_its
         assert banked == pytest.approx(time.monotonic() - started, abs=2), banked   # the block is gone: to the stop
     else:
         assert banked >= bound - started - 1, banked             # it said ≈ 300 s
-    assert (await server._status(app)).session_spend == pytest.approx(cost._total_session_spend(app), abs=1e-6)
+    before = cost._total_session_spend(app)
+    said = (await server._status(app)).session_spend
+    assert before <= said <= cost._total_session_spend(app), (before, said)   # read during the call (a running clock)
 
 
 # ---- review round 6 (written failing first on 4666bee) ---------------------------------------------------------------
@@ -624,6 +630,7 @@ async def test_a_detach_says_the_sessions_total_and_so_does_every_answer_after_i
 @_FACTORS
 async def test_a_teardown_says_the_sessions_total_and_so_does_the_next_answer(monkeypatch, tmp_path, factor, unit):
     monkeypatch.setenv("HPC_BRIDGE_STATE_DIR", str(tmp_path / "state"))
+    monkeypatch.setenv("HPC_BRIDGE_RELEASE_BACKOFF_S", "0")  # no real sleeps in the retry loop
     app = _app(_FakeRunner("fake-eid", _Res(0, "ok", "")), factor=factor)
     assert (await server._ensure_endpoint_up(app, confirm_spend=True)).status == "up"
     app.shapes["compute"].warm_since -= 3600
