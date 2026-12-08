@@ -200,8 +200,7 @@ def _check_handle(app: AppCtx, agent: Agent, handle: str
         return _shell_refusal("swarm_closed", f"Swarm {h['swarm_id']} is {row.get('state')}: its nodes take no more "
                                               "commands.")
     if h.get("released_at") is not None:
-        return _shell_refusal("node_released", f"Node handle {handle} is retired: {h.get('released_why')}. It is "
-                                                "no one's now. Ask the coordinator for a node (assign_node).")
+        return _retired(h)
     if agent.implicit:
         return _shell_refusal("not_your_node", f"Node handle {handle} is a named agent's: this call names none. Ask "
                                                 "the coordinator.")
@@ -214,12 +213,20 @@ def _check_handle(app: AppCtx, agent: Agent, handle: str
         return _shell_refusal("per_agent_max", f"You already hold {t.nodes_per_agent} node(s) of {h['swarm_id']} "
                                                 "(the per-agent max): this handle stays free for another worker. Ask "
                                                 "the coordinator.")
-    if bound == "released":
-        return _shell_refusal("node_released", f"Node handle {handle} was given back. Ask the coordinator.")
+    if bound == "released":   # retired since it was read above
+        return _retired(led.swarm_handle(handle) or h)
     led.update_swarm_handle(handle, last_call=_now())
     touch(app, agent, row)
     node = next((n for n in led.swarm_nodes(h["swarm_id"]) if n["idx"] == h["idx"]), {})
     return h, row, node
+
+
+def _retired(h: dict[str, Any]) -> ShellOutcome:
+    """A retired handle's refusal, saying what retired it (`released_why`: given back by its worker or the coordinator,
+    or drained or ended with the swarm)."""
+    why = h.get("released_why") or "given back"
+    return _shell_refusal("node_released", f"Node handle {h['handle']} is retired: {why}. It is no one's now. Ask the "
+                                           "coordinator for a node (assign_node).")
 
 
 def _cold(row: dict[str, Any], led: Ledger) -> ShellOutcome:
@@ -367,6 +374,8 @@ async def poll(app: AppCtx, agent: Agent, task_id: str, wait: float) -> ShellOut
     if m is None:
         return _shell_refusal("unknown_node", f"{task_id!r} is no node task.")
     handle, ticket = m.group(1), m.group(2)
+    if (ended := _ended_with_its_job(_led(app), handle, ticket, task_id)) is not None:
+        return ended
     checked = _check_handle(app, agent, handle)
     if isinstance(checked, ShellOutcome):
         return checked
@@ -389,6 +398,24 @@ async def poll(app: AppCtx, agent: Agent, task_id: str, wait: float) -> ShellOut
         led.update_request(req["request"], returned=1)
     _note_running(led, row, node, got, out)
     return out
+
+
+def _ended_with_its_job(led: Ledger, handle: str, ticket: str, task_id: str) -> ShellOutcome | None:
+    """A command whose swarm's job ended before its outcome reached its agent (settled with the job:
+    `Ledger.finish_swarm`): its poll says so — failed, no result, and none to come (its node went with the job). Nothing
+    is asked of the node. None for any other command."""
+    req = led.request_by_ticket(handle, ticket)
+    if req is None or req.get("ended_at") is None:
+        return None
+    h = led.swarm_handle(handle) or {}
+    row = led.swarm(str(h.get("swarm_id") or "")) or {}
+    j = led.job(row["job_id"]) if row.get("job_id") and row["job_id"] != "submitting" else None
+    job = f"job {j['native_id']}" if j and j.get("native_id") else "job"
+    return ShellOutcome(phase="failed", block_state="cold", notice=(
+        f"Task {task_id} ended with swarm {row.get('id') or '?'}'s {job}: the job ended "
+        f"({row.get('close_reason') or 'it is listed no more'}) before this command's outcome was read, so there is "
+        "no result, and none can be read now (its node went with the job). What the command wrote to files is where "
+        "it wrote it."))
 
 
 # ---- giving a node back, and ending the swarm ------------------------------------------------------------------------
@@ -436,7 +463,8 @@ async def release(app: AppCtx, agent: Agent, handle: str, mode: str) -> CancelRe
                     await ex.call(str(node["counterpart"]), "reset", {}, timeout=CALL_TIMEOUT_S)
         except Exception:  # noqa: BLE001 - no answer, whatever the reason
             draining = True
-    led.release_swarm_handle(handle, why=f"given back ({mode})", now=_now(),
+    by = "the coordinator" if agent.id == _coordinator(row) and h.get("agent_id") != agent.id else "its worker"
+    led.release_swarm_handle(handle, why=f"given back by {by}", now=_now(),
                              node_state="draining" if draining else "free")
     if draining:
         led.update_swarm_node(h["swarm_id"], int(h["idx"]), running=1)

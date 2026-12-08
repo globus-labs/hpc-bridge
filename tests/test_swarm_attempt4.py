@@ -59,8 +59,9 @@ async def test_a_retired_handles_refusal_says_why_once(tmp_path, monkeypatch):
     assert (await _as(w.app, COORD, "cancel", id=h, mode="drain")).status == "down"
     got = await _on(w, W1, h, "pwd")
     notice = got.notice or ""
-    assert got.reason == "node_released" and "given back (drain)" in notice, notice
-    assert "given back (given back" not in notice, notice
+    # (the Aurora pilot, 2026-12-08: it says who gave it back, never "given back (drain)" — tests/test_swarm_pilot.py)
+    assert got.reason == "node_released" and "given back by the coordinator" in notice, notice
+    assert "given back (given back" not in notice and "(drain)" not in notice, notice
 
 
 async def test_a_node_sessions_cwd_outlives_a_server_restart(tmp_path, monkeypatch):

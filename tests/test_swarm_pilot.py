@@ -1,0 +1,301 @@
+"""The Aurora swarm pilot of 2026-12-08 (vault `Planned/Agent swarms.md` §13 "Phase 5"): five small findings, each
+written failing first against aa1782e (the 0.1.30 release).
+
+1. G6, ask then refuse. While a swarm was open, run_shell with no node and no confirm_spend answered the block's spend
+   question (needs_confirmation), for the coordinator and for a worker; the refusal (`swarm_open`, `swarm_worker`)
+   came only at confirm_spend=True. Nothing was billed, but an agent could ask the user to approve a block that would
+   then be refused. Every billed path now refuses at once, as ensure_endpoint_up does: the block's shape, a reset of
+   the block's session, a scheduler job started by hand from the login shape. A free login-shape command still runs.
+2. The close event. The coordinator-gone drain (D14) logged `swarm.close` twice in one second; a job that ended on its
+   own (the dead-man) logged none; the coordinator's abort logged one. One rule now: exactly once, when the swarm's
+   close is decided, on every path.
+3. No release event. The log had `swarm.assign` and no give-back, so a node given back and given again read as two
+   assigns of one worker to one node. A handle retired — by its worker's cancel, the coordinator's, or a close — now
+   logs `swarm.release` (handle, node, worker, why).
+4. A stale running count. A command still running when the dead-man ended the job (`sleep 1500`) stayed recorded:
+   its node read `ended` with running 1. When a swarm's job ends, the commands still recorded on its nodes are settled
+   as ended with the job; a later poll answers that, with no result.
+5. Wording. A handle its worker gave back was refused as "given back (drain)", and the ledger's handles said the same.
+   They now say who gave it back, or what retired it with the swarm.
+"""
+from __future__ import annotations
+
+import json
+
+import pytest
+
+from tests.swarm_world import pbs_world
+from tests.test_swarm_phase2 import COORD, W1, _call, _fake_globus, _ledger, _opened, _rows, _world
+from tests.test_swarm_phase3 import (
+    _as,
+    _assign,
+    _idle_workers,
+    _job_ended,
+    _on,
+    _running,
+    _settle,
+)
+from tests.test_swarm_phase3 import pytestmark as _phase3_marks
+
+pytestmark = _phase3_marks
+
+
+def _events(sid: str, *kinds: str) -> list[tuple[str, dict]]:
+    """The swarm's events of these kinds, in the order they were written: (kind, data)."""
+    rows = sorted((r for r in _rows("event", batch_id=sid) if r["kind"] in kinds), key=lambda r: r["seq"])
+    return [(r["kind"], json.loads(r["data"])) for r in rows]
+
+
+def _closes(sid: str) -> list[dict]:
+    return [d for _k, d in _events(sid, "swarm.close")]
+
+
+def _releases(sid: str) -> list[dict]:
+    return [d for _k, d in _events(sid, "swarm.release")]
+
+
+def _reset_all(w) -> None:
+    for n in w.exchange.nodes.values():
+        n.act("reset", {})
+
+
+# ================================================================================================================
+# 1. G6: while a swarm is open, a billed call is refused at once — never asked first, then refused at the yes
+# ================================================================================================================
+
+_ASKED_THEN_REFUSED = [
+    ("run_shell", {"command": "hostname"}),                                   # the block's shape, no node, no yes
+    ("reset_session", {}),                                                    # the block's session: needs the block
+    ("run_shell", {"command": "sbatch job.sh", "shape": "login"}),            # a scheduler job by hand, no yes
+]
+
+
+@pytest.mark.parametrize("agent", [COORD, W1], ids=["coordinator", "worker"])
+@pytest.mark.parametrize("tool,args", _ASKED_THEN_REFUSED, ids=["run_shell", "reset_session", "hand_submit"])
+async def test_a_billed_call_in_an_open_swarm_is_refused_at_once_never_asked(tmp_path, monkeypatch, agent, tool, args):
+    g = _fake_globus(monkeypatch)
+    w = _world(tmp_path)
+    await _opened(w, g)
+    sent = len(w.login.commands)
+    out = await _call(w.app, tool, agent=agent, **args)
+    want = "swarm_open" if agent == COORD else "swarm_worker"
+    assert out.phase == "refused" and out.reason == want, out                 # not needs_confirmation: no ask
+    assert "Refused, nothing was started" in (out.notice or ""), out.notice
+    assert w.compute == [] and len(w.login.commands) == sent                  # nothing sent anywhere
+
+
+_ALREADY_AT_ONCE = [
+    ("ensure_endpoint_up", {"shape": "compute"}),
+    ("submit_job", {"command": "echo hi", "walltime": "00:10:00"}),
+    ("run_batch", {"command": "echo {n}", "rows": [{"n": 1}], "task_walltime_s": 60}),
+    ("open_campaign", {"pool": {"max_blocks": 1, "walltime": "01:00:00", "task_walltime_s": 300, "partition": "main",
+                                "whole_node": True}}),
+    ("export_handoff", {"user_endpoint_config": {"partition": "main"}}),
+]
+
+
+@pytest.mark.parametrize("agent", [COORD, W1], ids=["coordinator", "worker"])
+@pytest.mark.parametrize("tool,args", _ALREADY_AT_ONCE, ids=[t for t, _ in _ALREADY_AT_ONCE])
+async def test_the_other_billed_tools_refuse_at_once_too(tmp_path, monkeypatch, agent, tool, args):
+    """A guard (green before and after): the reach tools and ensure_endpoint_up refuse at their door, with no yes."""
+    g = _fake_globus(monkeypatch)
+    w = _world(tmp_path)
+    await _opened(w, g)
+    out = await _call(w.app, tool, agent=agent, **args)
+    phase = getattr(out, "phase", None) or getattr(out, "status", None)
+    assert phase == "refused" and out.reason == ("swarm_open" if agent == COORD else "swarm_worker"), out
+
+
+@pytest.mark.parametrize("agent", [COORD, W1], ids=["coordinator", "worker"])
+async def test_a_free_login_shape_command_still_runs_in_an_open_swarm(tmp_path, monkeypatch, agent):
+    g = _fake_globus(monkeypatch)
+    w = _world(tmp_path)
+    await _opened(w, g)
+    out = await _call(w.app, "run_shell", agent=agent, command="echo free", shape="login")
+    assert out.phase == "complete" and "free" in out.stdout, out
+
+
+# ================================================================================================================
+# 2. The close event: exactly once, on every close path
+# ================================================================================================================
+
+async def _closed_by_d14(w, g, monkeypatch) -> str:
+    """The coordinator gone and no worker active: the drain (nothing runs, so its job ends at once), then closed."""
+    from hpc_bridge import counterpart, swarm_nodes
+
+    sid, _hs = await _idle_workers(w, g, monkeypatch)
+    w.clock.advance(swarm_nodes.COORDINATOR_LAPSE_S + swarm_nodes.ACTIVE_GRACE_S + 1)
+    await swarm_nodes.tick(w.app)
+    w.clock.advance(counterpart.GRACE_S + 1)
+    await swarm_nodes.tick(w.app)
+    w.exchange.tick()
+    assert _settle(lambda: _job_ended(w))
+    await swarm_nodes.tick(w.app)
+    return sid
+
+
+async def _dead_man(w, g, monkeypatch, *, command: str | None = None) -> tuple[str, str, str | None]:
+    """The laptop gone past the dead-man time: the counterparts wind down and end the job themselves; then a look
+    (the laptop back) reads the job gone and closes the swarm — "its job ended on its own". `command`: run on w1's
+    node first, still running when the job ends. Returns (swarm, w1's handle, the command's task id)."""
+    from hpc_bridge import counterpart, swarm_nodes
+
+    sid = (await _running(w, g, monkeypatch)).swarm.swarm_id
+    h = (await _assign(w, sid, "w1")).handle
+    task = None
+    if command is not None:
+        out = await _on(w, W1, h, command)
+        assert out.phase == "running", out
+        task = out.task_id
+    w.clock.advance(3600 + 1)                                                  # no tick, no renewal: T passes
+    w.exchange.tick()
+    w.clock.advance(counterpart.GRACE_S + 1)
+    w.exchange.tick()
+    assert _settle(lambda: _job_ended(w))
+    w.exchange.dead |= set(w.exchange.nodes)                                   # the job's processes went with it
+    await swarm_nodes.tick(w.app)
+    s = _ledger().swarm(sid)
+    assert s["state"] == "closed" and "on its own" in (s["close_reason"] or ""), s
+    return sid, h, task
+
+
+async def _closed_by_abort(w, g, monkeypatch) -> str:
+    from hpc_bridge import swarm_nodes
+
+    sid, _hs = await _idle_workers(w, g, monkeypatch)
+    await _as(w.app, COORD, "cancel", id=sid, mode="abort")
+    for _ in range(3):
+        if _ledger().swarm(sid)["state"] == "closed":
+            break
+        await swarm_nodes.tick(w.app)
+    return sid
+
+
+async def _drained_then_closed_by_the_user(w, g, monkeypatch) -> str:
+    """The coordinator drains while a command runs (TERM, the grace); the user then closes it in their own terminal:
+    a second close path on a swarm already closing."""
+    from hpc_bridge import confirm, swarm_nodes
+
+    sid = (await _running(w, g, monkeypatch)).swarm.swarm_id
+    h = (await _assign(w, sid, "w1")).handle
+    assert (await _on(w, W1, h, "sleep 600")).phase == "running"
+    assert (await _as(w.app, COORD, "cancel", id=sid, mode="drain")).status == "draining"
+    assert confirm.close(sid, say=lambda s: None, run_login=lambda cmd: w.login.submit(cmd).result().stdout)
+    for _ in range(3):
+        if _ledger().swarm(sid)["state"] == "closed":
+            break
+        await swarm_nodes.tick(w.app)
+    _reset_all(w)
+    return sid
+
+
+async def _closed_on_its_own(w, g, monkeypatch) -> str:
+    return (await _dead_man(w, g, monkeypatch))[0]
+
+
+_CLOSE_PATHS = {"d14": _closed_by_d14, "on_its_own": _closed_on_its_own, "abort": _closed_by_abort,
+                "drain_then_user_close": _drained_then_closed_by_the_user}
+
+
+@pytest.mark.parametrize("path", list(_CLOSE_PATHS))
+async def test_a_swarm_logs_its_close_exactly_once_on_every_path(tmp_path, monkeypatch, path):
+    g = _fake_globus(monkeypatch)
+    w = pbs_world(tmp_path)
+    sid = await _CLOSE_PATHS[path](w, g, monkeypatch)
+    assert _ledger().swarm(sid)["state"] == "closed"
+    closes = _closes(sid)
+    assert len(closes) == 1, closes
+    assert closes[0]["reason"] == _ledger().swarm(sid)["close_reason"].split("; closed unconfirmed")[0], closes
+
+
+# ================================================================================================================
+# 3. The release event: a handle retired is logged, whoever retired it
+# ================================================================================================================
+
+async def test_a_node_given_back_and_given_again_reads_as_assign_release_assign(tmp_path, monkeypatch):
+    g = _fake_globus(monkeypatch)
+    w = pbs_world(tmp_path)
+    sid = (await _running(w, g, monkeypatch)).swarm.swarm_id
+    h1 = (await _assign(w, sid, "w1")).handle
+    assert (await _on(w, W1, h1, "echo hi")).phase == "complete"
+    assert (await _as(w.app, W1, "cancel", id=h1)).status == "down"           # its worker gives it back
+    h2 = (await _assign(w, sid, "w1")).handle                                  # and gets a node again: node 0
+    got = _events(sid, "swarm.assign", "swarm.release")
+    assert got == [("swarm.assign", {"handle": h1, "node": 0, "worker": "w1"}),
+                   ("swarm.release", {"handle": h1, "node": 0, "worker": "w1", "why": "given back by its worker"}),
+                   ("swarm.assign", {"handle": h2, "node": 0, "worker": "w1"})], got
+    assert (await _as(w.app, W1, "cancel", id=h1)).status == "down"           # given back twice: logged once
+    assert len(_releases(sid)) == 1, _releases(sid)
+
+
+async def test_a_node_the_coordinator_gives_back_is_logged_as_the_coordinators(tmp_path, monkeypatch):
+    g = _fake_globus(monkeypatch)
+    w = pbs_world(tmp_path)
+    sid = (await _running(w, g, monkeypatch)).swarm.swarm_id
+    h = (await _assign(w, sid, "w2")).handle
+    assert (await _as(w.app, COORD, "cancel", id=h)).status == "down"
+    assert _releases(sid) == [{"handle": h, "node": 0, "worker": "w2", "why": "given back by the coordinator"}]
+
+
+@pytest.mark.parametrize("path,why", [("abort", "ended with the swarm"), ("d14", "drained with the swarm"),
+                                      ("on_its_own", "ended with the swarm's job")])
+async def test_a_close_logs_a_release_for_every_handle_it_retires(tmp_path, monkeypatch, path, why):
+    g = _fake_globus(monkeypatch)
+    w = pbs_world(tmp_path)
+    sid = await _CLOSE_PATHS[path](w, g, monkeypatch)
+    handles = _ledger().swarm_handles(sid)
+    assert handles and all(h["released_at"] is not None for h in handles), handles
+    got = _releases(sid)
+    assert sorted(d["handle"] for d in got) == sorted(h["handle"] for h in handles), got   # each once
+    assert {d["why"] for d in got} == {why}, got
+    assert {h["released_why"] for h in handles} == {why}, handles
+
+
+# ================================================================================================================
+# 4. A command still recorded when the swarm's job ends is settled with the job
+# ================================================================================================================
+
+async def test_a_command_running_when_the_dead_man_ended_the_job_is_settled_with_it(tmp_path, monkeypatch):
+    g = _fake_globus(monkeypatch)
+    w = pbs_world(tmp_path)
+    try:
+        sid, h, _task = await _dead_man(w, g, monkeypatch, command="sleep 600")
+        nodes = _ledger().swarm_nodes(sid)
+        assert [(n["state"], n["running"]) for n in nodes] == [("ended", 0)] * len(nodes), nodes
+        req = next(r for r in _rows("swarm_request", handle=h) if r["command"] == "sleep 600")
+        assert req["ended_at"] is not None and req["returned"] == 0, req      # settled; its outcome never came
+    finally:
+        _reset_all(w)
+
+
+async def test_a_poll_of_a_command_that_ended_with_its_swarms_job_says_so_with_no_result(tmp_path, monkeypatch):
+    g = _fake_globus(monkeypatch)
+    w = pbs_world(tmp_path)
+    try:
+        sid, _h, task = await _dead_man(w, g, monkeypatch, command="sleep 600")
+        calls = len(w.exchange.calls)
+        out = await _as(w.app, W1, "poll_task", task_id=task)
+        notice = out.notice or ""
+        assert out.phase == "failed" and out.exit_code is None and out.stdout == "", out   # no result, none to come
+        assert "ended with" in notice and sid in notice and "no result" in notice, notice
+        assert len(w.exchange.calls) == calls                                  # nothing asked of a gone node
+    finally:
+        _reset_all(w)
+
+
+# ================================================================================================================
+# 5. Wording: a retired handle says what retired it
+# ================================================================================================================
+
+async def test_a_handle_its_worker_gave_back_says_so(tmp_path, monkeypatch):
+    g = _fake_globus(monkeypatch)
+    w = pbs_world(tmp_path)
+    sid = (await _running(w, g, monkeypatch)).swarm.swarm_id
+    h = (await _assign(w, sid, "w1")).handle
+    assert (await _on(w, W1, h, "echo hi")).phase == "complete"
+    assert (await _as(w.app, W1, "cancel", id=h)).status == "down"
+    got = await _on(w, W1, h, "pwd")
+    notice = got.notice or ""
+    assert got.reason == "node_released" and "given back by its worker" in notice, notice
+    assert "(drain)" not in notice and "(abort)" not in notice, notice
+    assert _ledger().swarm_handle(h)["released_why"] == "given back by its worker"

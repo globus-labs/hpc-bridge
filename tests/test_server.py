@@ -454,7 +454,11 @@ async def test_poll_task_and_reset_session_tools_hand_the_agent_the_marked_end(m
         return server.ShellOutcome(phase="complete", exit_code=0, stdout=long, block_state="warm")
 
     monkeypatch.setattr(server, impl, fake)
-    out = await getattr(server, tool)(*args, ctx=_Ctx(object()))
+    from types import SimpleNamespace
+
+    # what the swarm roles read at reset_session's door on the block's shape (the Aurora pilot, 2026-12-08): no swarm
+    app = SimpleNamespace(swarms={}, ledger=None)
+    out = await getattr(server, tool)(*args, ctx=_Ctx(app))
     assert out.stdout.startswith("[hpc-bridge: stdout too long") and out.stdout.endswith("row 5000\n")
     assert out.notice and out.notice.startswith("stdout too long for one result")
 

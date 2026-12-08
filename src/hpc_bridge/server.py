@@ -1570,8 +1570,16 @@ def _refused_endpoint(app: AppCtx, why: str, reason: str = "swarm_worker") -> En
 
 async def _swarm_refusal(app: AppCtx, agent: Agent) -> tuple[str, str] | None:
     """Whether a spend path is refused while a swarm is open (swarm_worker | swarm_open). A swarm's owed end is the
-    loop's (swarm_sched.run_stops), never this call's to wait on."""
+    loop's (swarm_sched.run_stops), never this call's to wait on. A billed path asks this at its door, before any spend
+    question: it is refused at once, never asked first and refused at the yes (the Aurora pilot, 2026-12-08)."""
     return swarm.spend_refusal(app, agent)
+
+
+async def _billed_shell(command: str, shape: str, confirm_spend: bool) -> bool:
+    """Whether a run_shell call (no node) is a billed path: a yes to a hand submit (confirm_spend), the billed block's
+    shape, or a scheduler job the command starts by hand (sbatch, qsub, salloc; srun from the login node). Anything
+    else on the login shape is free."""
+    return confirm_spend or shape == DEFAULT_SHAPE or await _detect_submission(command, shape) is not None
 
 
 def _another_agents_yes_status(app: AppCtx, rt: ShapeRuntime) -> EndpointStatus:
@@ -3965,8 +3973,9 @@ async def run_shell_reach(
         app, agent = ctx.request_context.lifespan_context, resolve_agent(ctx)
         if node is not None:
             return await swarm_nodes.node_shell(app, agent, node, command, session_id, shape, confirm_spend)
-        if confirm_spend and (got := await _swarm_refusal(app, agent)) is not None:
-            return _refused_shell(app, shape, got[1], got[0])   # a hand submit's yes is spend: refused in a swarm
+        got = await _swarm_refusal(app, agent)
+        if got is not None and await _billed_shell(command, shape, confirm_spend):
+            return _refused_shell(app, shape, got[1], got[0])   # a billed path in a swarm: refused at once
         if agent.foreign(session_id):
             return _foreign_session_outcome(app, shape)
         return dispatch.for_agent(await _heartbeat(ctx, _run_shell(
@@ -4004,12 +4013,13 @@ async def reset_session(
     """Clear a session's persisted working directory and environment (fresh slate). Like run_shell, a reset still
     waiting past the sync-wait (queued behind other work on the block) comes back phase="running" with a task_id."""
     try:
-        agent = resolve_agent(ctx)
+        app, agent = ctx.request_context.lifespan_context, resolve_agent(ctx)
+        if shape == DEFAULT_SHAPE and (got := await _swarm_refusal(app, agent)) is not None:
+            return _refused_shell(app, shape, got[1], got[0])   # the block's session needs the block: refused at once
         if agent.foreign(session_id):
-            return _foreign_session_outcome(ctx.request_context.lifespan_context, shape)
+            return _foreign_session_outcome(app, shape)
         return dispatch.for_agent(await _heartbeat(ctx, _reset_session(
-            ctx.request_context.lifespan_context, _agent_session(agent, session_id), shape, agent_call=True,
-            agent=agent), "reset_session"))
+            app, _agent_session(agent, session_id), shape, agent_call=True, agent=agent), "reset_session"))
     except Exception as exc:  # noqa: BLE001 - never crash the tool; return a structured failure
         return _error_outcome(exc)
 

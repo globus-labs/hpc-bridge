@@ -5,6 +5,36 @@ installed plugin only when that version changes); git tags mark releases.
 
 ## Unreleased
 
+### Fixed
+- **Five small swarm items the Aurora pilot of 2026-12-08 found** (vault `Planned/Agent swarms.md` §13 "Phase 5, the
+  pilot's small findings", `Modules/swarm_nodes.md`, `swarm_sched.md`, `swarm.md`, `server.md`, `ledger.md`; proofs
+  `tests/test_swarm_pilot.py`, 30 tests: 17 red on aa1782e, 13 guards green before and after).
+  - **G6, a billed call in a swarm is refused at once, never asked first.** While a swarm was open, `run_shell` with no
+    node answered the block's spend question and the refusal came only at the yes, so an agent could ask the user to
+    approve a block that would then be refused. Old → new: `run_shell(command=…)` (compute shape, no node) by the
+    coordinator or a worker, `needs_confirmation` → `refused`, `swarm_open` / `swarm_worker`; `reset_session()` on the
+    compute shape, `needs_confirmation` → `refused`; a scheduler job started by hand on the login shape
+    (`run_shell("sbatch job.sh", shape="login")`) with no envelope open, ran with #176's advisory → `refused`. Each is
+    refused at the tool's door, as `ensure_endpoint_up`, `submit_job`, `run_batch`, `open_campaign` and
+    `export_handoff` already were (`server._billed_shell`). A free login-shape command still runs.
+  - **`swarm.close` is written exactly once, on every close path**, when the close is decided (the swarm leaves
+    `requested` or `open`: `Ledger._closes`). Old → new: the coordinator-gone drain (D14), two events in one second →
+    one; a job that ended on its own (the dead-man), and a failed submit, none → one; the user's `hpc-bridge close` of
+    a draining swarm, a second event → none; the coordinator's abort, one (unchanged).
+  - **A new event, `swarm.release`** (`{handle, node, worker, why}`), whenever a handle retires: its worker's or the
+    coordinator's `cancel("hnd-…")`, and each live handle a close retires. A node given back and given again now
+    reads assign, release, assign — it read as two assigns of one worker to one node. A handle given back twice is
+    logged once.
+  - **A command still recorded when the swarm's job ends is settled with the job** (`Ledger.finish_swarm`). Old → new:
+    the job's nodes read `ended` with `running 1` (a command the dead-man killed with the job) → `running 0`; the
+    command's record gains `swarm_request.ended_at` (a new column, added on open); `poll_task("hnd-….n")` on it,
+    `refused` (`swarm_closed`, "its nodes take no more commands") → `failed`, no exit code and no output, naming the
+    swarm, its job and why it ended, with nothing asked of the gone node.
+  - **A retired handle says what retired it.** `swarm_handle.released_why`, and the `node_released` refusal that
+    quotes it: "given back (drain)" / "given back (abort)" → "given back by its worker" or "given back by the
+    coordinator"; "the swarm closed" → "drained with the swarm", "ended with the swarm" (ended at once) or "ended with
+    the swarm's job" (the job ended with the swarm open).
+
 ## 0.1.30 — 2026-12-07 — `session_spend` in node-hours with its unit, evidence kept per block, a command that may still run counted alike everywhere; a stop asks one question before it acts, and `teardown_endpoint(jobs=)`; one envelope for jobs and campaigns
 
 ### Fixed
