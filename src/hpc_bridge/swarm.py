@@ -408,17 +408,25 @@ def spend_refusal(app: AppCtx, agent: Agent) -> tuple[str, str] | None:
         f"Ask the coordinator. {_ends(sid)}")
 
 
-def submit_refusal(app: AppCtx, agent: Agent, submit: str) -> tuple[str, str] | None:
+def submit_refusal(app: AppCtx, agent: Agent, submit: str | None, *, unread: str = "") -> tuple[str, str] | None:
     """A scheduler job a command submits by hand (`submit`: sbatch, qsub, …) while a swarm is open: refused for every
-    agent of it, its coordinator too — the job would bill outside the swarm's budget, the one the user confirmed. (the
-    reason, a notice naming the submit), or None (no swarm open for this agent)."""
+    agent of it, its coordinator too — the job would bill outside the swarm's budget, the one the user confirmed. With
+    `submit` None the command could not be read for one (`unread`: why), and is refused all the same: a swarm's door
+    fails closed (swarm_nodes.hand_submit). (the reason, a notice naming the submit), or None (no swarm open for this
+    agent)."""
     role = _role(app, agent)
     if role is None:
         return None
     reason, sid = role
-    why = (f"Refused, nothing ran: the command runs `{submit}`, a scheduler job submitted by hand, and while swarm "
-           f"{sid} is open no agent of it submits one — its coordinator neither: the job would bill outside the "
-           "swarm's budget, the one the user confirmed.")
+    if submit is not None:
+        why = (f"Refused, nothing ran: the command runs `{submit}`, a scheduler job submitted by hand, and while swarm "
+               f"{sid} is open no agent of it submits one — its coordinator neither: the job would bill outside the "
+               "swarm's budget, the one the user confirmed.")
+    else:
+        why = (f"Refused, nothing ran: hpc-bridge could not read the command to check it for a scheduler job "
+               f"submitted by hand ({unread}). While swarm {sid} is open a command is run only once it is read: a job "
+               "submitted from it would bill outside the swarm's budget, the one the user confirmed. Send it again; "
+               "if this goes on, restart hpc-bridge.")
     if reason == "swarm_open":
         return reason, f"{why} {_way_on(app, sid)} Free login-shape commands still run."
     nodes = ("Put the work on a node of the swarm: run_shell(node=…) on your own node, which the coordinator gives "

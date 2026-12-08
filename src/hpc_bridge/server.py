@@ -1580,12 +1580,17 @@ async def _swarm_door(app: AppCtx, agent: Agent, command: str, shape: str,
     """A shell call's door while a swarm is open (run_shell with no node; login_shell, as the login shape): its billed
     paths are refused at once, before any spend question — the block's shape, a yes (confirm_spend), and a scheduler
     job the command submits by hand, read as the swarm's node guard reads it (`swarm_nodes.hand_submit`: the bodies of
-    the functions it defines too), the refusal naming it (`swarm.submit_refusal`). (reason, notice), or None: no swarm
-    open for this agent — a hand submit then keeps #176's advisory —, or a free login-shape command."""
+    the functions it defines too), the refusal naming it (`swarm.submit_refusal`). A command that reading fails on is
+    refused too, saying it could not be read: the door fails closed (review round 2). (reason, notice), or None: no
+    swarm open for this agent — a hand submit then keeps #176's advisory —, or a free login-shape command."""
     got = await _swarm_refusal(app, agent)
     if got is None or shape == DEFAULT_SHAPE:
         return got
-    if (sub := await swarm_nodes.hand_submit(command, inside_job=shape != "login")) is not None:
+    try:
+        sub = await swarm_nodes.hand_submit(command, inside_job=shape != "login")
+    except swarm_nodes.CommandUnread as exc:
+        return swarm.submit_refusal(app, agent, None, unread=str(exc)) or got
+    if sub is not None:
         return swarm.submit_refusal(app, agent, sub) or got
     return got if confirm_spend else None
 

@@ -2212,18 +2212,21 @@ class Ledger:
                 c.execute(f"update swarm_handle set {', '.join(f'{k} = ?' for k in fields)} where handle = ?",
                           (*fields.values(), handle))
 
-    def release_swarm_handle(self, handle: str, *, why: str, now: float, node_state: str = "free") -> bool:
-        """A handle given back (`why`: by whom): retired (a later call with it is refused), its node back to the pool,
-        logged (`swarm.release`). True when this call retired it; False for one already retired — by a close, or the
-        swarm's job ending, while the give-back was on its way — which is left as it is."""
+    def release_swarm_handle(self, handle: str, *, why: str, now: float, node_state: str = "free",
+                             running: int = 0) -> bool:
+        """A handle given back (`why`: by whom): retired (a later call with it is refused), its node back to the pool
+        with its `node_state` and `running` count (a draining node's commands still run until the grace) — in ONE
+        transaction, so another process's close never finds the count half-written (review round 2) —, logged
+        (`swarm.release`). True when this call retired it; False for one already retired — by a close, the swarm's job
+        ending, or another give-back, while this one was on its way — which is left as it is."""
         with self._tx(immediate=True) as c:
             h = c.execute("select * from swarm_handle where handle = ?", (handle,)).fetchone()
             if h is None or h["released_at"] is not None:
                 return False
             c.execute("update swarm_handle set released_at = ?, released_why = ? where handle = ?", (now, why, handle))
-            c.execute("update swarm_node set handle = null, worker = null, running = 0, state = case when state in "
+            c.execute("update swarm_node set handle = null, worker = null, running = ?, state = case when state in "
                       "('assigned', 'draining') then ? else state end where swarm_id = ? and idx = ? and handle = ?",
-                      (node_state, h["swarm_id"], h["idx"], handle))
+                      (running, node_state, h["swarm_id"], h["idx"], handle))
             c.execute("update swarm_request set returned = 1 where handle = ?", (handle,))
             self._release_event(c, h, why, now)
             return True

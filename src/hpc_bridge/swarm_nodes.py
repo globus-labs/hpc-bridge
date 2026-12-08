@@ -294,15 +294,27 @@ def _node_submit(command: str, *, inside_job: bool = True) -> str | None:
     return sub.command if sub is not None else None
 
 
+class CommandUnread(Exception):
+    """A command the swarm's guard could not read for a scheduler submit: refused at a swarm's door, never run unread
+    (`hand_submit`)."""
+
+
 async def hand_submit(command: str, *, inside_job: bool) -> str | None:
     """The scheduler submit a command runs by hand, read as the node guard reads it (`_node_submit`): one reading for
     a node's command (`inside_job`) and for a login-node command at a billed call's door while a swarm is open
-    (run_shell's login shape, login_shell: `server._swarm_door`). Off the event loop; never raising — a lexer
-    surprise reads as no submit, as run_shell's own reading of a submit does (`server._detect_submission`)."""
+    (run_shell's login shape, login_shell: `server._swarm_door`). Off the event loop. Only a swarm's doors read it, so
+    a reading that fails — the executor shutting down, a lexer surprise — fails closed: it raises `CommandUnread`, and
+    the door refuses the command, saying it could not be read (review round 2). Outside a swarm run_shell's own
+    reading stands (`server._detect_submission`, #176), where a surprise reads as no submit."""
     try:
         return await asyncio.to_thread(_node_submit, command or "", inside_job=inside_job)
-    except Exception:  # noqa: BLE001 - a lexer surprise: no submit seen
-        return None
+    except Exception as exc:   # whatever failed, the command was not read
+        raise CommandUnread(f"{type(exc).__name__}: {exc}"[:200]) from exc
+
+
+def _unread_words(exc: CommandUnread) -> str:
+    return (f"hpc-bridge could not read the command to check it for a scheduler job submitted by hand ({exc}). A "
+            "swarm's node runs a command only once it is read. Send it again; if this goes on, restart hpc-bridge.")
 
 
 async def node_shell(app: AppCtx, agent: Agent, handle: str, command: str, session_id: str, shape: str,
@@ -323,7 +335,11 @@ async def node_shell(app: AppCtx, agent: Agent, handle: str, command: str, sessi
         return checked
     _h, row, node = checked
     led = _led(app)
-    if (sub := await hand_submit(command, inside_job=True)) is not None:
+    try:
+        sub = await hand_submit(command, inside_job=True)
+    except CommandUnread as exc:   # fails closed: a node runs a command only once it is read
+        return _shell_refusal("node_submit", f"Refused, nothing was sent: {_unread_words(exc)}")
+    if sub is not None:
         return _shell_refusal("node_submit", f"Refused, nothing was sent: the command runs `{sub}`, and a job "
                                              "submitted from a swarm's node is billed outside the swarm's budget. Ask "
                                              "the coordinator.")
@@ -455,9 +471,9 @@ async def release(app: AppCtx, agent: Agent, handle: str, mode: str) -> CancelRe
     if agent.id != _coordinator(row) and not mine:
         return CancelResult(id=handle, status="refused", notice=(
             f"Refused: node handle {handle} is another agent's; only its holder or the coordinator gives it back."))
+    m: Literal["drain", "abort"] = "abort" if mode == "abort" else "drain"
     if h.get("released_at") is not None:
-        return CancelResult(id=handle, status="down", mode="abort" if mode == "abort" else "drain",
-                            notice=f"Node handle {handle} was already given back.")
+        return _already_given_back(h, m)
     touch(app, agent, row)
     accrue(led, h["swarm_id"], _now())
     node = next((n for n in led.swarm_nodes(h["swarm_id"]) if n["idx"] == h["idx"]), {})
@@ -477,12 +493,9 @@ async def release(app: AppCtx, agent: Agent, handle: str, mode: str) -> CancelRe
         except Exception:  # noqa: BLE001 - no answer, whatever the reason
             draining = True
     by = "the coordinator" if agent.id == _coordinator(row) and h.get("agent_id") != agent.id else "its worker"
-    m: Literal["drain", "abort"] = "abort" if mode == "abort" else "drain"
     if not led.release_swarm_handle(handle, why=f"given back by {by}", now=_now(),
-                                    node_state="draining" if draining else "free"):
+                                    node_state="draining" if draining else "free", running=1 if draining else 0):
         return _retired_meanwhile(led, handle, m)
-    if draining:
-        led.update_swarm_node(h["swarm_id"], int(h["idx"]), running=1)
     left = _left(led, row)
     return CancelResult(id=handle, status="draining" if draining else "down", mode=m, blocks_left=left, notice=(
         f"Node {h['idx']} is given back: its handle {handle} is retired"
@@ -491,13 +504,23 @@ async def release(app: AppCtx, agent: Agent, handle: str, mode: str) -> CancelRe
           f"{left[0].job_id if left else ''} until the swarm ends — and can be given again with assign_node."))
 
 
+def _already_given_back(h: dict[str, Any], mode: Literal["drain", "abort"]) -> CancelResult:
+    """A give-back of a handle already retired while its swarm is open: down, saying what retired it."""
+    return CancelResult(id=h["handle"], status="down", mode=mode, notice=(
+        f"Node handle {h['handle']} was already given back ({h.get('released_why') or 'retired'})."))
+
+
 def _retired_meanwhile(led: Ledger, handle: str, mode: Literal["drain", "abort"]) -> CancelResult:
-    """A give-back that found its handle retired on the way — its swarm closed, or its job ended, while the node was
-    asked: nothing of the give-back is recorded (the close's own retirement stands, its node's count untouched), and
-    the answer says what retired it, never that the node can be given again."""
+    """A give-back that found its handle retired on the way, while the node was asked: nothing of it is recorded (the
+    other retirement stands, the node's count untouched), and the answer says what retired it. Another give-back, the
+    swarm still open (the coordinator's and the worker's at once): as a give-back of a retired handle answers
+    (review round 2: it had said the swarm's job was being ended). A close, or the job's end: what became of the swarm,
+    never that the node can be given again."""
     h = led.swarm_handle(handle) or {}
     row = led.swarm(str(h.get("swarm_id") or "")) or {}
     sid, state = row.get("id") or "?", row.get("state") or "closed"
+    if state == "open" and h:
+        return _already_given_back(h, mode)
     if state == "closed":
         return CancelResult(id=handle, status="down", mode=mode, notice=(
             f"Node handle {handle} was retired meanwhile, {h.get('released_why') or 'with its swarm'}: swarm {sid} is "

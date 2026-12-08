@@ -449,3 +449,117 @@ async def test_a_result_delivered_as_the_job_ended_is_never_reported_lost(tmp_pa
         assert "no result" not in (again.notice or ""), again                   # never said lost afterwards
     finally:
         _reset_all(w)
+
+
+# ================================================================================================================
+# Review round 2 (of 912e155), each written failing first against it — but the guard marked so
+# ================================================================================================================
+
+async def test_a_second_give_back_in_an_open_swarm_says_it_was_already_given_back(tmp_path, monkeypatch):
+    """W1 and the coordinator give the same node back at once: W1's, waiting on its counterpart, finds the handle
+    retired by the coordinator's — the swarm still open, the node free. Never "its job is being ended"."""
+    import asyncio
+
+    g = _fake_globus(monkeypatch)
+    w = pbs_world(tmp_path)
+    sid = (await _running(w, g, monkeypatch)).swarm.swarm_id
+    h = (await _assign(w, sid, "w1")).handle
+    assert (await _on(w, W1, h, "echo hi")).phase == "complete"
+    real, gate, asked = w.exchange.call, asyncio.Event(), []
+
+    async def call(cp, action, args, *, timeout=10.0):
+        if action == "status":
+            asked.append(cp)
+            if len(asked) == 1:
+                await gate.wait()                      # the first give-back waits on its counterpart…
+        return await real(cp, action, args, timeout=timeout)
+
+    monkeypatch.setattr(w.exchange, "call", call)
+    first = asyncio.create_task(_as(w.app, W1, "cancel", id=h))
+    await asyncio.sleep(0.05)
+    second = await _as(w.app, COORD, "cancel", id=h)                           # …while the coordinator's completes
+    gate.set()
+    first = await first
+    assert second.status == "down", second
+    assert first.status == "down" and "already given back" in (first.notice or ""), first
+    assert "given back by the coordinator" in (first.notice or ""), first.notice
+    assert "being ended" not in (first.notice or "") and _ledger().swarm(sid)["state"] == "open", first.notice
+    assert next(n for n in _ledger().swarm_nodes(sid) if n["idx"] == 0)["state"] == "free"
+    assert len(_releases(sid)) == 1, _releases(sid)
+    _reset_all(w)
+
+
+async def test_a_draining_give_back_sets_the_nodes_count_with_the_handles_retirement(tmp_path, monkeypatch):
+    """No gap for another process's close: the node's `running` is written in the give-back's own transaction, so a
+    finish_swarm that runs right after it leaves the ended node with nothing running."""
+    g = _fake_globus(monkeypatch)
+    w = pbs_world(tmp_path)
+    sid = (await _running(w, g, monkeypatch)).swarm.swarm_id
+    h = (await _assign(w, sid, "w1")).handle
+    assert (await _on(w, W1, h, "echo hi")).phase == "complete"
+
+    async def call(cp, action, args, *, timeout=10.0):
+        raise TimeoutError()                           # no answer: the give-back drains
+
+    monkeypatch.setattr(w.exchange, "call", call)
+    led = w.app.ledger
+    retire = led.release_swarm_handle
+
+    def then_the_job_ends(handle, **kw):
+        done = retire(handle, **kw)
+        other = _ledger()                              # another process closes the swarm right after
+        other.finish_swarm(sid, reason="its job ended on its own (exit 0)")
+        other.close()
+        return done
+
+    monkeypatch.setattr(led, "release_swarm_handle", then_the_job_ends)
+    await _as(w.app, W1, "cancel", id=h)
+    nodes = [(n["state"], n["running"]) for n in _ledger().swarm_nodes(sid)]
+    assert nodes == [("ended", 0)] * len(nodes), nodes
+    _reset_all(w)
+
+
+def _unreadable(monkeypatch) -> None:
+    """The swarm guard's reading fails (an executor shutting down, a lexer surprise)."""
+    from hpc_bridge import swarm_nodes
+
+    def fails(command, *, inside_job=True):
+        raise RuntimeError("cannot schedule new futures after shutdown")
+
+    monkeypatch.setattr(swarm_nodes, "_node_submit", fails)
+
+
+@pytest.mark.parametrize("agent", [COORD, W1], ids=["coordinator", "worker"])
+async def test_a_login_command_the_swarm_door_cannot_read_is_refused_never_run(tmp_path, monkeypatch, agent):
+    g = _fake_globus(monkeypatch)
+    w = _world(tmp_path)
+    await _opened(w, g)
+    _unreadable(monkeypatch)
+    ran = _login_exec(w)
+    sent = len(w.login.commands)
+    out = await _call(w.app, "run_shell", agent=agent, command="echo free", shape="login")
+    assert out.phase == "refused" and "could not read" in (out.notice or ""), out
+    assert len(w.login.commands) == sent
+    over_ssh = await _call(w.app, "login_shell", agent=agent, command="echo free")
+    assert over_ssh.exit_code != 0 and "could not read" in (over_ssh.notice or "") and ran == [], (over_ssh, ran)
+
+
+async def test_a_node_command_the_guard_cannot_read_is_refused_never_sent(tmp_path, monkeypatch):
+    g = _fake_globus(monkeypatch)
+    w = pbs_world(tmp_path)
+    sid = (await _running(w, g, monkeypatch)).swarm.swarm_id
+    h = (await _assign(w, sid, "w1")).handle
+    _unreadable(monkeypatch)
+    calls = len(w.exchange.calls)
+    out = await _on(w, W1, h, "echo hi")
+    assert out.phase == "refused" and out.reason == "node_submit" and "could not read" in (out.notice or ""), out
+    assert not [c for c in w.exchange.calls[calls:] if c[1] == "run"], w.exchange.calls[calls:]
+
+
+async def test_with_no_swarm_open_an_unreadable_guard_changes_nothing(tmp_path, monkeypatch):
+    """A guard (green before and after): outside a swarm the swarm's reading is never consulted — #176 as it is."""
+    _fake_globus(monkeypatch)
+    w = _world(tmp_path)
+    _unreadable(monkeypatch)
+    out = await _call(w.app, "run_shell", agent=W1, command="echo free", shape="login")
+    assert out.phase == "complete" and "free" in out.stdout, out

@@ -8,8 +8,8 @@ installed plugin only when that version changes); git tags mark releases.
 ### Fixed
 - **Five small swarm items the Aurora pilot of 2026-12-08 found** (vault `Planned/Agent swarms.md` §13 "Phase 5, the
   pilot's small findings", `Modules/swarm_nodes.md`, `swarm_sched.md`, `swarm.md`, `server.md`, `ledger.md`; proofs
-  `tests/test_swarm_pilot.py`, 44 tests: 17 red on aa1782e with 13 guards green before and after; review round 1's
-  10 red on 0f10c86, with 4 guards).
+  `tests/test_swarm_pilot.py`, 50 tests: 17 red on aa1782e with 13 guards green before and after; review round 1's
+  10 red on 0f10c86, with 4 guards; review round 2's 5 red on 912e155, with 1 guard).
   - **G6, a billed call in a swarm is refused at once, never asked first.** While a swarm was open, `run_shell` with no
     node answered the block's spend question and the refusal came only at the yes, so an agent could ask the user to
     approve a block that would then be refused. Old → new, for the coordinator (`swarm_open`) and every agent of the
@@ -28,6 +28,9 @@ installed plugin only when that version changes); git tags mark releases.
       `open_campaign` and `export_handoff` already were. A free login-shape command still runs, one that only names a
       scheduler command (`grep qsub log`) included, and with no swarm open a hand submit keeps #176's advisory
       unchanged.
+    - The swarm's doors fail closed (review round 2): a command whose reading fails (the executor shutting down, a
+      lexer surprise) is refused there, saying it could not be read — at the login door and by a node's guard
+      (`node_submit`) — never run unread. Outside a swarm, #176's reading stands as it was.
   - **`swarm.close` is written exactly once, on every close path**, when the close is decided (the swarm leaves
     `requested` or `open`: `Ledger._closes`). Old → new: the coordinator-gone drain (D14), two events in one second →
     one; a job that ended on its own (the dead-man), and a failed submit, none → one; the user's `hpc-bridge close` of
@@ -38,7 +41,11 @@ installed plugin only when that version changes); git tags mark releases.
     logged once. A give-back whose handle a close or the job's end retired on its way (review round 1) records nothing
     more: old → new, the node `ended` with `running 1` and "draining … can be given again with assign_node" → the node
     untouched (`running 0`) and "retired meanwhile, ended with the swarm's job: swarm … is closed"
-    (`Ledger.release_swarm_handle` says whether it retired the handle).
+    (`Ledger.release_swarm_handle` says whether it retired the handle). Two give-backs of one node at once in an open
+    swarm (its worker's and the coordinator's; review round 2): the later answers `down`, "already given back (given
+    back by the coordinator)" — never that the swarm's job is being ended. A give-back of an already retired handle
+    names what retired it ("already given back" → "already given back (…)"). A draining node's `running` is written
+    in the give-back's own transaction, so another process's close never leaves it `ended` with `running 1`.
   - **A command still recorded when the swarm's job ends is settled with the job** (`Ledger.finish_swarm`). Old → new:
     the job's nodes read `ended` with `running 1` (a command the dead-man killed with the job) → `running 0`; the
     command's record gains `swarm_request.ended_at` (a new column, added on open); `poll_task("hnd-….n")` on it,
