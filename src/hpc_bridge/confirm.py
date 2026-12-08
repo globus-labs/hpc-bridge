@@ -28,7 +28,6 @@ from __future__ import annotations
 import argparse
 import io
 import json
-import math
 import os
 import sys
 import time
@@ -46,7 +45,7 @@ from rich.rule import Rule
 from rich.table import Table
 from rich.text import Text
 
-from . import jobs, swarm
+from . import swarm
 from .ledger import Ledger, SwarmTermsChanged
 
 # what the sign-in asks Globus for: the identity (the id_token) and — stage B round 3 — the exchange's scope, so the
@@ -165,18 +164,41 @@ def _plain(screen: RenderableType) -> str:
 
 def _put(screen: RenderableType, say: Callable[[str], None] | None) -> str:
     """Show `screen`, and return its plain text: to `say` when one is given; else on this terminal, styled when it is
-    one, or as the plain text when it is not (a pipe, a capture)."""
+    one, or as the plain text when it is not (a pipe, a capture). Never a crash on a terminal whose encoding cannot
+    print a character: the screen's own marks are already in its ASCII (`_mark`), and Rich draws its boxes in ASCII
+    there; anything else it cannot print (Rich's own … on a narrow terminal, a value's letter) gets the plain text,
+    that character as `?`."""
     plain = _plain(screen)
     if say is not None:
         say(plain)
         return plain
     con = _console()
     if con.is_terminal:
-        con.print(screen)
-    else:   # a pipe in a code page without the box or ✔ characters gets `?` for them, never a crash
-        enc = getattr(sys.stdout, "encoding", None) or "utf-8"
-        print(plain.encode(enc, "replace").decode(enc), flush=True)
+        try:
+            con.print(screen)
+            return plain
+        except UnicodeEncodeError:   # nothing was written: Rich encodes the whole screen before it writes
+            pass
+    enc = getattr(sys.stdout, "encoding", None) or "utf-8"
+    print(plain.encode(enc, "replace").decode(enc), flush=True)
     return plain
+
+
+# The screen's own marks, and what stands in for each on a terminal whose encoding cannot print it (latin-1, a C
+# locale's ascii), chosen before anything is drawn (`_mark`) so the layout is Rich's own.
+_MARKS = {"ok": ("✔", "OK"), "no": ("✘", "X"), "more": ("…", "..."), "rule": ("─", "-"), "dash": ("—", "-"),
+          "times": ("×", "x"), "dot": ("·", "-")}
+
+
+def _mark(name: str) -> str:
+    """One of the screen's marks as this terminal prints it: its own, or its ASCII stand-in where the terminal's
+    encoding cannot print it (on a pipe or a capture, stdout's)."""
+    mark, ascii_mark = _MARKS[name]
+    try:
+        mark.encode(_console().encoding)
+    except (UnicodeEncodeError, LookupError):
+        return ascii_mark
+    return mark
 
 
 def _answer(question: Text, ask: Callable[[str], str], say: Callable[[str], None] | None) -> str:
@@ -194,14 +216,17 @@ def _n(count: Any, word: str) -> str:
 
 
 def _amount(value: float, unit: str) -> str:
-    """`1 node-hour`, `2.5 node-hours`, `3 SU`: a cost as the user approves it, never below what it is — rounded UP to
-    2 decimals, never in exponent notation (`jobs.fig_up`). A unit written as a plural (node-hours, billing units) is
-    singular when the figure is 1."""
-    unit = _shown(unit)
-    figure = jobs.fig_up(value) if math.isfinite(value) else _shown(value)
-    if figure == "1" and unit.endswith(("-hours", " units")):
-        unit = unit[:-1]
-    return f"{figure} {unit}"
+    """`1 node-hour`, `2.5 node-hours`, `3 SU`: a cost as the user approves it — `swarm.amount`, the figure the agent's
+    own notices say too: rounded UP to 2 decimals, never in exponent notation, the unit singular for 1."""
+    return swarm.amount(value, _shown(unit))
+
+
+def _one_line(value: Any) -> str:
+    """A free-form name (the facility) as the user reads it: printable ASCII only, as the agent's id is — any other
+    character, a tab or a newline included, written out as its escape — and its whitespace collapsed: a run of spaces
+    is one space, none at either end. So no padding can fold it into lines that read as rows of their own
+    (connect_facility refuses such a name; a row recorded before it did may hold one)."""
+    return _shown(" ".join(w for w in str(value).split(" ") if w), ascii_only=True)
 
 
 def _section(title: str, rows: list[tuple[str, Text]]) -> Group:
@@ -222,8 +247,8 @@ def _terms_screen(sid: str, row: dict[str, Any], terms: dict[str, Any]) -> Panel
     n_jobs = terms["jobs"]
     job = Text(_shown(terms["request"]), style="cyan")
     if n_jobs != 1:
-        job = Text.assemble(f"{_shown(n_jobs)} × ", job)
-    where = Text.assemble((_shown(terms.get("facility") or "unknown"), "bold"))
+        job = Text.assemble(f"{_shown(n_jobs)} {_mark('times')} ", job)
+    where = Text.assemble((_one_line(terms.get("facility") or "unknown"), "bold"))
     where.append((f"  endpoint {_shown(row['endpoint_id'])}" if row.get("endpoint_id") else "") + ", nowhere else",
                  style="dim")
     sharing = "one job" if n_jobs == 1 else f"{_shown(n_jobs)} jobs"
@@ -242,16 +267,17 @@ def _terms_screen(sid: str, row: dict[str, Any], terms: dict[str, Any]) -> Panel
             ("deadline", Text(f"{terms['deadline_hours']:g} h from your sign-in")),
             ("dead-man", Text(f"{dead_man} min: with no word from hpc-bridge that long, the job ends itself"))]),
         Text(),
-        Rule(style="dim"),
+        Rule(characters=_mark("rule"), style="dim"),
         Text(_shown(terms["binds"]), style="italic dim"),
         Text("Your sign-in also lets the swarm's nodes reach the Academy exchange, until the swarm ends.", style="dim"),
     )
-    title = Text.assemble(("hpc-bridge", "bold"), " · confirm swarm ", (_shown(sid), "bold"))
+    dot = _mark("dot")
+    title = Text.assemble(("hpc-bridge", "bold"), f" {dot} confirm swarm ", (_shown(sid), "bold"))
     who = _shown(terms.get("coordinator") or "the one agent", ascii_only=True)
     if len(who) > _AGENT_SHOWN:
-        who = who[: _AGENT_SHOWN - 1] + "…"
-    subtitle = Text(f"terms {_shown(row['digest'])[:12]} · asked {_when(row['requested_at'], '%Y-%m-%d %H:%M %Z')} "
-                    f"by {who}", style="dim", overflow="ellipsis")
+        who = who[: _AGENT_SHOWN - 1] + _mark("more")
+    subtitle = Text(f"terms {_shown(row['digest'])[:12]} {dot} asked "
+                    f"{_when(row['requested_at'], '%Y-%m-%d %H:%M %Z')} by {who}", style="dim", overflow="ellipsis")
     return Panel(body, title=title, subtitle=subtitle, box=box.ROUNDED, border_style="blue", padding=(1, 2),
                  width=max(TERMS_WIDTH, _LABEL_WIDTH + job.cell_len + _INSET))
 
@@ -275,7 +301,8 @@ def _checks(claims: dict[str, Any], *, identity: str, nonce: str, asked: float) 
     elif got is None:
         echoed = "nonce MISSING: Globus echoed none"
     else:
-        echoed = f"nonce DIFFERENT: Globus echoed {str(got)[:12]}…, this swarm's is {nonce[:12]}…"
+        more = _mark("more")
+        echoed = f"nonce DIFFERENT: Globus echoed {str(got)[:12]}{more}, this swarm's is {nonce[:12]}{more}"
     return [
         (sub == identity, "identity", "the same as your hpc-bridge login" if sub == identity else
          f"ANOTHER identity: {sub} (hpc-bridge's login holds {identity})"),
@@ -291,15 +318,15 @@ def _checks_screen(checks: list[tuple[bool, str, str]]) -> Panel:
     grid.add_column(style="dim", no_wrap=True)
     grid.add_column(overflow="fold")
     for ok, label, found in checks:
-        grid.add_row(Text("✔", style="bold green") if ok else Text("✘", style="bold red"), Text(label),
-                     Text(_shown(found), style="" if ok else "red"))
+        grid.add_row(Text(_mark("ok"), style="bold green") if ok else Text(_mark("no"), style="bold red"),
+                     Text(label), Text(_shown(found), style="" if ok else "red"))
     return Panel(grid, title=Text("Globus sign-in checked"), box=box.ROUNDED, expand=False,
                  border_style="green" if all(ok for ok, _, _ in checks) else "red")
 
 
 def _result(ok: bool, lead: str, rest: str = "") -> Text:
     """A result line: `✔ lead` in bold green, or `✘ lead` in bold red, then the rest as written."""
-    return Text.assemble((f"{'✔' if ok else '✘'} {lead}", "bold green" if ok else "bold red"), _shown(rest))
+    return Text.assemble((f"{_mark('ok' if ok else 'no')} {lead}", "bold green" if ok else "bold red"), _shown(rest))
 
 
 # Globus Auth shows `session_message` on its sign-in page. Neither the SDK nor its docs (as installed) state a length
@@ -314,7 +341,7 @@ def sign_in_message(swarm_id: str, digest: str, terms: dict[str, Any]) -> str:
     the digest."""
     end = f"; terms {digest[:12]}"
     tail = f"; cap {_amount(terms['cap'], terms['unit'])}; deadline {terms['deadline_hours']:g} h"
-    head = f"hpc-bridge: confirm swarm {swarm_id} on {terms.get('facility')}: {terms['jobs']} × "
+    head = f"hpc-bridge: confirm swarm {swarm_id} on {_one_line(terms.get('facility'))}: {terms['jobs']} × "
     line = str(terms["request"])
     room = SESSION_MESSAGE_MAX - len(head) - len(tail) - len(end)
     if len(line) > room:
@@ -335,7 +362,8 @@ def confirm(swarm_id: str, *, sign_in: Callable[..., SignedIn], ask: Callable[[s
         said.append(_put(screen, say))
 
     def done(ok: bool, reason: str | None, digest: str | None, why: str) -> ConfirmResult:
-        out(_result(True, "Confirmed:", f" {why}") if ok else _result(False, "Not confirmed", f" — {why}"))
+        out(_result(True, "Confirmed:", f" {why}") if ok else
+            _result(False, "Not confirmed", f" {_mark('dash')} {why}"))
         return ConfirmResult(ok=ok, reason=reason, swarm_id=swarm_id, digest=digest, text="\n".join(said))
 
     led = Ledger.open(state_dir)

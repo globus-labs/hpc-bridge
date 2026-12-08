@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 import re
 from dataclasses import dataclass
 from typing import Annotated, Any, Literal, cast
@@ -102,16 +103,23 @@ NATIVE_ID = re.compile(r"[0-9]{1,12}(\[\])?(\.[A-Za-z0-9][A-Za-z0-9.-]{0,63})?")
 UUID = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
 
 
+# The largest figure a partition's shape is read with — cores, GB, GPUs, nodes, hours, a billing weight: no machine or
+# site comes near a billion, and a figure past it (a billing weight of 1e300) priced a block at inf (review round 1)
+READ_MAX = 1e9
+
+
 def _positive(v: Any, *, zero: bool = False) -> float | None:
-    """A count or amount discovery or a registry entry gives: a non-negative number (0 only where `zero`), else None —
-    read leniently, never failing the facility (a probe reads whatever a site prints)."""
+    """A count or amount discovery, a registry entry or a facility's details= give: a finite non-negative number (0
+    only where `zero`) of at most READ_MAX, else None — read leniently, never failing the facility (a probe reads
+    whatever a site prints). An infinity or a figure past READ_MAX is dropped like any figure that is not usable: kept,
+    it priced a block at inf (a count: it raised)."""
     if isinstance(v, bool) or not isinstance(v, (int, float, str)):
         return None
     try:
         f = float(v)
     except ValueError:
         return None
-    return f if f > 0 or (zero and f == 0) else None
+    return f if math.isfinite(f) and f <= READ_MAX and (f > 0 or (zero and f == 0)) else None
 
 
 class PartitionShape(BaseModel):

@@ -495,7 +495,8 @@ class PoolSpec:
 
 
 def _num(v: Any) -> float | None:
-    if isinstance(v, bool) or not isinstance(v, int | float) or v != v:
+    """A number the pool takes: finite (an infinity had reached the drain period's int() and raised), else None."""
+    if isinstance(v, bool) or not isinstance(v, int | float) or not math.isfinite(v):
         return None
     return float(v)
 
@@ -526,8 +527,8 @@ def parse_pool(raw: Any) -> PoolSpec:
         raise PoolRefusal("task_walltime_s is required: the most seconds one row of the campaign may run (it fixes the "
                           "pool's drain_period)")
     tws = _num(tw)
-    if tws is None or not tws > 0:
-        raise PoolRefusal(f"invalid task_walltime_s {tw!r}: seconds, more than 0")
+    if tws is None or not 0 < tws <= row_engine.MAX_TASK_WALLTIME_S:
+        raise PoolRefusal(f"invalid task_walltime_s {tw!r}: {row_engine.TASK_WALLTIME_WORDS}")
     nodes = raw.get("nodes", 1)
     if nodes is None:
         nodes = 1
@@ -1263,6 +1264,7 @@ async def open_campaign(app: AppCtx, *, pool: Any = None, envelope: Any = None, 
             "connect_facility, to configure it again."))
     try:
         req = EnvelopeRequest(**(envelope or {})) if not isinstance(envelope, EnvelopeRequest) else envelope
+        jobs.check_envelope(req)
         hours = jobs._deadline_hours(req)
     except (TypeError, ValueError, jobs.JobRefusal) as exc:
         return _refused("invalid", f"Refused, nothing was opened: the envelope: {exc}")
@@ -1321,7 +1323,7 @@ async def open_campaign(app: AppCtx, *, pool: Any = None, envelope: Any = None, 
                                   f"{jobs.fig_up(plan.terms.worst_case)} {plan.unit}; init_blocks 0 (no block starts "
                                   f"before a row is admitted), min_blocks 0, up to {spec.max_blocks} block(s) of "
                                   f"{spec.walltime}; {_pool_life(app, plan)}. It would send {_shown(plan.shown)}, "
-                                  f"and {_token_words(plan)} on the yes. The envelope: a cap of {fig(p.cap)} "
+                                  f"and {_token_words(plan)} on the yes. The envelope: a cap of {jobs.fig_up(p.cap)} "
                                   f"{plan.unit}, deadline {p.info.deadline}, site backstop "
                                   f"{req.site_backstop or 'none'}.{p.note} "
                                   f"{_binds(plan)} Ask the user; on their yes call open_campaign again with the same "
@@ -1410,6 +1412,9 @@ async def _open_in(app: AppCtx, e: dict[str, Any], plan: _Plan, *, limit_blocks:
                         deadline=float(e["deadline"]), blocks=plan.spec.max_blocks, limit_blocks=limit_blocks)
     except EnvelopeExhausted as exc:
         info = jobs.envelope_info(app, led.envelope(e["id"]) or e)
+        if not math.isfinite(exc.held):   # the ledger failed closed on a hold it cannot read: said, never a figure
+            return CampaignResult(phase="needs_confirmation", reason="envelope_exhausted", terms=plan.terms,
+                                  envelope=info, notice=f"{jobs.unreadable_hold(e)} Nothing was opened.")
         smaller = "for a smaller pool (fewer max_blocks) or " if plan.spec.max_blocks > 1 else ""   # none below 1
         return CampaignResult(phase="needs_confirmation", reason="envelope_exhausted", terms=plan.terms, envelope=info,
                               notice=(f"This campaign does not fit envelope {e['id']}, which binds everything "

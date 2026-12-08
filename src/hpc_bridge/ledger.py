@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import math
 import os
 import secrets
 import socket
@@ -157,11 +158,23 @@ def unit_clash(envs: Iterable[dict[str, Any]], *, accounts: Iterable[str], unit:
     return None
 
 
+def _cap_not_finite(envelope_id: str) -> str:
+    """Why an envelope whose stored cap is not a finite number admits nothing and is not taken over at it: on main a
+    yes raising an open envelope's cap to inf stored it, and it then admitted every job (review round 1 of 2816d9c)."""
+    return (f"envelope {envelope_id}'s cap is not a finite number (an earlier version could store one), so it admits "
+            f"nothing: close it with cancel('{envelope_id}', 'drain') — what it holds runs on — and approve a new "
+            "envelope")
+
+
 def _ceiling_check(c: sqlite3.Connection, *, facility: str | None, accounts: Iterable[str], cap: float, unit: str,
                    ceiling: float | None, ceiling_unit: str | None = None, except_id: str | None = None) -> None:
     """Inside the caller's transaction: the new cap plus the caps of every other envelope still open on the facility
     that admits one of `accounts` stays within the ceiling (review B7: every account an envelope admits counts) — and
-    every one of them counts the same unit (`unit_clash`)."""
+    every one of them counts the same unit (`unit_clash`). A cap that is not a finite number is never written, ceiling
+    or not (ValueError): NaN compares False with anything, so it passed this sum, and SQLite refused it only as a NULL
+    in a NOT NULL column; inf passed and was written (main's cap-raise yes)."""
+    if not math.isfinite(float(cap)):
+        raise ValueError(f"an envelope's cap must be a finite number, not {cap!r}: nothing was opened or changed")
     if ceiling is None:
         return
     rows = [dict(r) for r in c.execute("select * from envelope where facility is ? and state in "
@@ -174,7 +187,7 @@ def _ceiling_check(c: sqlite3.Connection, *, facility: str | None, accounts: Ite
                               account=None, clash=clash)
     for acct in accounts:
         open_caps = sum(ceiling_share(c, e) for e in rows if e["id"] != except_id and acct in envelope_accounts(e))
-        if open_caps + float(cap) > float(ceiling) + 1e-9:
+        if not open_caps + float(cap) <= float(ceiling) + 1e-9:   # fails closed: a sum that does not compare is over
             raise EnvelopeCeiling(f"{open_caps:g} is open on account {acct or '(none)'} of a ceiling of {ceiling:g}",
                                   open_caps=open_caps, ceiling=float(ceiling), account=acct or None)
 
@@ -189,7 +202,9 @@ def ceiling_share(c: sqlite3.Connection, e: dict[str, Any]) -> float:
 
 def envelope_hold(c: sqlite3.Connection, envelope_id: str) -> tuple[float, int]:
     """(what the envelope holds now — every job's `job_hold` plus the unledgered jobs the meter counted —, the array
-    tasks admitted), read on connection `c` (inside a transaction, where the caller has one)."""
+    tasks admitted), read on connection `c` (inside a transaction, where the caller has one). A hold that is not a
+    finite number (an infinity either way, or the NaN two of them make) fails closed: the envelope holds everything,
+    so nothing more fits — never a -inf or NaN that compares as room."""
     e = c.execute("select unledgered_hold from envelope where id = ?", (envelope_id,)).fetchone()
     held = float((e[0] if e else 0.0) or 0.0)
     tasks = 0
@@ -198,7 +213,7 @@ def envelope_hold(c: sqlite3.Connection, envelope_id: str) -> tuple[float, int]:
         held += job_hold(j)
         if j.get("state") != "refused":
             tasks += int(j.get("tasks") or 1)
-    return held, tasks
+    return (held if math.isfinite(held) else math.inf), tasks
 
 
 def job_hold(j: dict[str, Any]) -> float:
@@ -1543,6 +1558,10 @@ class Ledger:
         when the yes named one, within the ceiling)."""
         at = time.time() if now is None else now
         with self._tx(immediate=True) as c:
+            if cap is None:   # taken over at its own cap: never at one that is not a finite number
+                r = c.execute("select cap from envelope where id = ?", (envelope_id,)).fetchone()
+                if r is not None and not math.isfinite(float(r[0])):
+                    raise EnvelopeClosed(_cap_not_finite(envelope_id))
             if cap is not None:
                 r = c.execute("select * from envelope where id = ?", (envelope_id,)).fetchone()
                 if r is not None:
@@ -1589,7 +1608,11 @@ class Ledger:
         job's worst case stays within the cap — then insert the job, holding its worst case. `ignore_owner`: an adopted
         job the user already said yes to in a session that is gone (the held-job repair). `blocks` (batch phase 3a, a
         campaign's reservation): its pool's max_blocks, which with the envelope's other live campaign reservations stays
-        within the envelope's max_concurrent_blocks — lowered by the call's `limit_blocks`, never raised."""
+        within the envelope's max_concurrent_blocks — lowered by the call's `limit_blocks`, never raised. A worst case
+        that is not a finite number is never reserved (ValueError): a -inf would make the envelope's hold -inf, room
+        for everything after it."""
+        if not math.isfinite(float(worst_case)):
+            raise ValueError(f"a job's worst case must be a finite number, not {worst_case!r}: nothing was reserved")
         at = time.time() if now is None else now
         with self._tx(immediate=True) as c:
             r = c.execute("select * from envelope where id = ?", (envelope_id,)).fetchone()
@@ -1603,6 +1626,8 @@ class Ledger:
                     raise EnvelopeNotOwned(f"envelope {envelope_id} was approved by another session")
                 if float(e["deadline"]) <= at:
                     raise EnvelopeClosed(f"envelope {envelope_id} is past its deadline")
+                if not math.isfinite(float(e["cap"])):   # main's cap-raise yes could store inf: it bounds nothing
+                    raise EnvelopeClosed(_cap_not_finite(envelope_id))
             accounts = json.loads(e.get("accounts") or "[]")
             partitions = json.loads(e.get("partitions") or "[]")
             if accounts and (account or "") not in accounts and not ignore_owner:
@@ -1626,7 +1651,7 @@ class Ledger:
                 raise EnvelopeLimit(f"{tasks} task(s) would make {admitted + tasks}, over the envelope's max_jobs "
                                     f"{int(e['max_jobs'])}")
             cap = float(e["cap"])
-            if held + float(worst_case) > cap + 1e-9 and not ignore_owner:
+            if not held + float(worst_case) <= cap + 1e-9 and not ignore_owner:   # fails closed: NaN does not fit
                 raise EnvelopeExhausted(f"{held:g} of {cap:g} is held; this job needs {float(worst_case):g}",
                                         held=held, need=float(worst_case), cap=cap)
             if e["state"] == "exhausted" and not ignore_owner:

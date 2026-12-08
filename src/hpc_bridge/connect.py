@@ -25,7 +25,7 @@ import time
 from dataclasses import dataclass
 
 from . import binding, config, earlier, login_gate, reach, warmth
-from .catalog.entry import CatalogEntry
+from .catalog.entry import CatalogEntry, facility_id_problem
 from .catalog.parsers import PARSERS
 from .context import (
     DEFAULT_SHAPE,
@@ -518,12 +518,32 @@ async def _resolve_entry(
     return await _ladder_entry(app, facility, ssh_host, failed)
 
 
+def _name_refused(facility: str, outage: str | None = None) -> ConnectFacilityResult | None:
+    """A name for a facility of the user's own that cannot be its catalog id (`facility_id_problem`) — refused before
+    anything is probed, built or started: the name becomes the terms' `facility`, which the user's confirm screen
+    shows. `outage`: the registry could not be read, so the name may still be a catalogued facility's subject."""
+    why = facility_id_problem(facility)
+    if why is None:
+        return None
+    if outage:   # main's advice for an outage stands: list_facilities needs the same registry (review round 1)
+        notice = (f"The facility registry (a Globus Search index) is unavailable — {outage}. That is the registry: if "
+                  "this is a catalogued facility, connect_facility again once the registry is back (a maintenance "
+                  f"window is usually short). As your own facility's name it is refused — {why}. Nothing was started.")
+    else:
+        notice = (f"{why}. Call connect_facility again with such a name (a catalogued facility: its id from "
+                  "list_facilities). Nothing was started.")
+    return ConnectFacilityResult(phase="failed", facility=facility, notice=notice)
+
+
 def _details_entry(app: AppCtx, facility: str, details: FacilityDetails) -> _Resolved | ConnectFacilityResult:
     """The configuration given with details=, kept by this session from here on — or why it is refused. It OVERRIDES
     any cached session entry or catalog match, so a correction after discovery actually takes effect. Previously the
     cached entry (frozen on the FIRST call — even one that later failed) silently won, so a wrong field could never be
     fixed and stranded the whole session (seen live on Midway). What it leaves out of a proposal (env_setup, the
-    partitions seen) comes from that proposal."""
+    partitions seen) comes from that proposal. The facility's name becomes its id: one outside the rule is refused
+    first (`_name_refused`)."""
+    if (refused := _name_refused(facility)) is not None:
+        return refused
     if details.env_setup is None:
         # env_setup is optional after a proposal: the proposal's line is used, never an agent's copy of it
         draft = app.proposed_drafts.get(facility)
@@ -608,6 +628,11 @@ async def _ladder_entry(
             entry = await binding.make_catalog().get(facility)
         except Exception as exc:  # noqa: BLE001 - registry unreachable -> the cache may still serve
             registry_error = exc
+    if entry is None and (refused := _name_refused(
+            facility, binding.registry_outage(registry_error) if registry_error is not None else None)) is not None:
+        # not the registry's, so the name would become a config's id: one outside the rule is refused before the cache
+        # is read or the login node probed
+        return refused
     if entry is None:
         # LOCAL DISCOVERY: a previously-confirmed BYO config for this host, cached to disk (keyed on
         # ssh_host, canonical; facility id as fallback) — only for facilities the registry does NOT

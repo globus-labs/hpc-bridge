@@ -94,6 +94,20 @@ probed again through the endpoint, and on an endpoint an earlier plugin started 
 "different" (hermes endpoint_upgrade_reuse 1796543843; pi and codex had passed `ssh_host` and saw nothing of it).
 Proofs: `tests/test_sweep_20261206.py`.
 
+## A facility name of your own follows the catalog id rule (2026-12-08)
+A bring-your-own facility's name becomes its catalog id ([[binding]] `_entry_from_written`), so the session's facility
+key and a swarm's terms' `facility`, which the user's confirm screen shows ([[confirm]]). `_name_refused` holds a NEW
+name to the catalog's id rule (`catalog.entry.facility_id_problem`: letters, digits, `.`, `_` and `-`, starting with a
+letter or digit, at most 64) and refuses anything else, `phase="failed"`, in plain words ("'my cluster' cannot name a
+facility: a facility's name is … Nothing was started."): in `_details_entry` first thing, and in `_ladder_entry` once
+the registry has no such facility, before the local cache is read or the login node probed. When the registry could
+not be read, the refusal says so first, with main's advice for an outage — connect_facility again once the registry is
+back — and never points at list_facilities, which needs the same registry (review round 1): the name was not looked
+up, and may be a subject (`purdue:anvil`, with its colon), which the rule never meets otherwise. A registry id, alias or subject resolves before the rule is asked; every
+id and alias passes it anyway (`tests/test_validate_agent_inputs.py` reads the catalog). Before: a `details=` with such
+a name was refused only by `CatalogEntry`'s own check, in pydantic's words with the whole name echoed; without details=
+the login node was probed and a config proposed under the name; and `name\n` passed (`$` with `match`).
+
 ## See also
 [[server]] · [[binding]] · [[warmth]] · [[login_gate]] · [[notices]]
 
