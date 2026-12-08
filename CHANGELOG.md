@@ -6,8 +6,10 @@ installed plugin only when that version changes); git tags mark releases.
 ## Unreleased
 
 ### Testing
-- **The tests run in parallel: `python -m pytest -q -n auto`** (pytest-xdist, in the `dev` extra). CI's two pytest
-  steps, the unit tier and the agentic grading core, pass `-n auto`. Each worker takes a subdirectory of its own of the
+- **The tests run in parallel: `python -m pytest -q -n auto`** (pytest-xdist, in the `dev` extra: `uv sync --extra
+  dev`). CI's two pytest steps, the unit tier and the agentic grading core, pass `-n logical`: with psutil installed,
+  `auto` counts physical cores, which may be 2 on a 4-vCPU runner (on Apple silicon the two are the same). Each worker
+  takes a subdirectory of its own of the
   exported `HPC_BRIDGE_STATE_DIR` (`gw0`, `gw1`, …), set in `tests/conftest.py` and `agentic/harness/conftest.py`
   before anything opens it. `-n auto` is explicit, not in `addopts`: one small file runs faster serially (about 2 s
   of worker start-up otherwise), and `-s` and `--pdb` work there. On an 18-core Mac under other load (provisional), the
@@ -16,6 +18,9 @@ installed plugin only when that version changes); git tags mark releases.
 - **What parallel runs found, fixed in the tests.**
   - `tests/test_uep_evidence.py` gives each process endpoint ids of its own, so the ids of one parametrized test
     differed from worker to worker and xdist refused to start: the cases have names now.
+  - `agentic/harness/test_mep_uep_pidfiles.py` (review round 1): one test starts stand-in user endpoints named
+    `uep.<id>.<hash>`, and the others ask this machine's `pgrep -f` for the same fixed names, so on two workers at once
+    they saw each other's stand-ins as live and kept pid files they should remove. Each test now has ids of its own.
   - Two swarm tests mixed the real clock with the world's `FakeClock`, with 1–2 s to spare, and failed on a loaded
     machine. A claimant's heartbeat was written on the real clock and judged stale on the fake one
     (`test_swarm_phase3_r5.py`). A deadline set on the real clock was drained on the fake one
@@ -27,14 +32,19 @@ installed plugin only when that version changes); git tags mark releases.
 - **Slow tests that waited out real time, shortened with their meaning kept.**
   - A stop's wait for a canary the test keeps queued, 1 s instead of 90 (`HPC_BRIDGE_STOP_CHECK_WAIT_S`;
     `test_handoff_phase2b_r1.py` F5: 91 s to 2 s).
-  - A block release's retries with no real backoff, as 44 tests already ran them (`HPC_BRIDGE_RELEASE_BACKOFF_S=0`):
+  - A block release's retries with no real backoff (`HPC_BRIDGE_RELEASE_BACKOFF_S=0`, as many tests already set it):
     four tests, five cases, 12 s each to under 0.2 s.
   - The login-node evidence's two samples 0.3 s apart, as in `test_uep_evidence.py`, whose cells
     `test_rejected_words.py` reads (7 s to 2 s).
   - A call to a silent swarm node times out at 0.05 s instead of 0.5 (`test_swarm_phase3.py`, billed in full: 20 s
     to 5 s).
-- `test_control_dir_falls_back_to_a_short_path` falls back into a home of its own. It had made, and chmod-ed, the
-  developer's real `~/.hpc-bridge/cm`.
+- **No test touches the developer's SSH control dir any more** (review round 1). Every tmp_path is too long for a
+  socket's path, so 38 unit tests and one harness test took the product's fixed fallback (`config._short_control_dir`)
+  and made, and chmod-ed, the developer's real `~/.hpc-bridge/cm`, which a live server's ControlMaster sockets use and
+  every worker shared. Both conftests now lift the path-length budget, so each test's control dir stays in its own
+  state dir; `test_control_dir_falls_back_to_a_short_path`, marked `real_control_budget`, keeps the real budget and a
+  home of its own. The conftests' audit hook now also watches `~/.hpc-bridge/cm` and `/tmp/hpcb-cm-<uid>`, and fails
+  the session if a test touches either (`_never_the_real_control_dir`).
 
 ## 0.1.30 — 2026-12-07 — `session_spend` in node-hours with its unit, evidence kept per block, a command that may still run counted alike everywhere; a stop asks one question before it acts, and `teardown_endpoint(jobs=)`; one envelope for jobs and campaigns
 

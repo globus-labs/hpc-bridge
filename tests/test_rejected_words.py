@@ -41,10 +41,11 @@ needs_posix_shell = pytest.mark.skipif(sys.platform == "win32", reason="the logi
 
 
 @pytest.fixture(autouse=True)
-def _short_gap(monkeypatch):
-    """The stop's login-node evidence: its two samples 0.3 s apart here (3 s in production), as in
-    tests/test_uep_evidence.py, whose cells these tests read."""
-    monkeypatch.setattr(scheduler_ops, "_EVIDENCE_GAP_S", 0.3)
+def _short_gap(monkeypatch, request):
+    """The stop's login-node evidence: its two samples 0.3 s apart here (3 s in production); a test marked `real_gap`
+    keeps the real one. As in tests/test_uep_evidence.py, whose cells these tests read."""
+    if not request.node.get_closest_marker("real_gap"):
+        monkeypatch.setattr(scheduler_ops, "_EVIDENCE_GAP_S", 0.3)
 
 
 EID = REJECTED.eid

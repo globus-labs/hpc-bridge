@@ -12,6 +12,7 @@ The vault holds the *why*; `HANDOFF.md` holds the *now*. Read both before making
 ## Running tests
 
 ```bash
+uv sync --extra dev                                    # the test tools, pytest-xdist (`-n`) among them
 python -m pytest -q -n auto                            # unit tier (hermetic, fast) — the default gate
 python -m pytest agentic/harness/test_invariants.py -q # the agentic grading core (also hermetic)
 uv run ruff check .                                    # lint — CI-enforced
