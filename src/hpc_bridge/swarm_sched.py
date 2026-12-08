@@ -515,12 +515,22 @@ def info_of(row: dict[str, Any], deadline_at: float | None = None) -> SwarmInfo:
 
 # ---- the submit ------------------------------------------------------------------------------------------------------
 
+def _limit(value: float, unit: str) -> str:
+    """A limit as said in words: rounded DOWN to 2 decimals (never shown above what it is), as `jobs._ceiling_refusal`
+    says the ceiling; the plural rule of `swarm.amount`. A cost is said rounded up (`swarm.amount`)."""
+    figure = jobs.fig_down(value) if math.isfinite(value) else str(value)
+    if figure == "1" and unit.endswith(("-hours", " units")):
+        unit = unit[:-1]
+    return f"{figure} {unit}"
+
+
 def ceiling_refusal(app: AppCtx, terms: SwarmTerms) -> str | None:
     """HPC_BRIDGE_ENVELOPE_MAX: the swarm's cap with the open envelopes' on its facility and account must fit — never
     added across units (node-hours to billing units). Set but unreadable, it refuses (`jobs.ceiling_unreadable`). A
     cap that is not a finite number, or past any allocation (`jobs.MAX_CAP`) — a row recorded before `swarm.terms_for`
     refused one — is refused whatever the ceiling (fails closed: NaN compares False with anything, so it had passed the
-    sum). Figures are said as the confirm screen says them (`swarm.amount`): rounded up, never an exponent."""
+    sum). The cap and what is already open are said as the confirm screen says a cost (`swarm.amount`: rounded up);
+    the ceiling, a limit, rounded down (`_limit`) — never an exponent either way."""
     from .swarm import amount
 
     if not math.isfinite(float(terms.cap)) or float(terms.cap) > jobs.MAX_CAP:
@@ -531,14 +541,14 @@ def ceiling_refusal(app: AppCtx, terms: SwarmTerms) -> str | None:
     top, open_caps, clash = jobs._ceiling_room(app, [terms.account or ""], terms.unit)
     if top is None:
         return None
-    ceiling = f"HPC_BRIDGE_ENVELOPE_MAX, the operator's ceiling on open budgets, is {amount(top, jobs.ceiling_unit())}"
+    ceiling = f"HPC_BRIDGE_ENVELOPE_MAX, the operator's ceiling on open budgets, is {_limit(top, jobs.ceiling_unit())}"
     if clash is not None:
         return f"{ceiling}; the swarm's budget is its envelope: {clash}"
     if not math.isfinite(open_caps):   # a leftover envelope at cap inf (main's cap-raise yes)
         return f"{ceiling}; {jobs.OPEN_NOT_FINITE}"
     if not open_caps + float(terms.cap) <= top + 1e-9:   # fails closed: a sum that does not compare is over
         return (f"the swarm's cap {amount(terms.cap, terms.unit)} with the {amount(open_caps, terms.unit)} already "
-                f"open on this facility and account would pass HPC_BRIDGE_ENVELOPE_MAX ({amount(top, terms.unit)}, "
+                f"open on this facility and account would pass HPC_BRIDGE_ENVELOPE_MAX ({_limit(top, terms.unit)}, "
                 "the operator's ceiling on open budgets): ask for a smaller swarm, or close another budget first")
     return None
 

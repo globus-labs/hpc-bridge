@@ -704,6 +704,22 @@ def test_the_swarms_ceiling_refusal_never_writes_exponents(tmp_path, monkeypatch
     assert "2000000.25" in why and "3000000" in why and "1500000.5" in why, why
 
 
+def test_the_swarms_ceiling_refusal_never_shows_the_ceiling_above_what_it_is(tmp_path, monkeypatch):
+    """A limit is rounded DOWN, a cost UP (review round 2 of 904d1bf, nit 1): with HPC_BRIDGE_ENVELOPE_MAX=8.001 and
+    a cap of 8.002 the refusal read "the swarm's cap 8.01 … would pass HPC_BRIDGE_ENVELOPE_MAX (8.01 …)" — a cap
+    shown equal to the ceiling it passes. Red on 904d1bf."""
+    from hpc_bridge import swarm_sched
+    from tests.fake_sched import FakeSched
+    from tests.test_batch_phase2a import _app
+
+    app = _app(tmp_path, FakeSched(tmp_path / "sched", user="u"))
+    monkeypatch.setenv("HPC_BRIDGE_ENVELOPE_MAX", "8.001")
+    why = swarm_sched.ceiling_refusal(app, _swarm_terms(8.002))
+    assert why is not None, why
+    assert "cap 8.01 " in why, why                                     # the cost: rounded up
+    assert "HPC_BRIDGE_ENVELOPE_MAX (8 " in why, why                   # the limit: rounded down, never 8.01
+
+
 @pytest.mark.parametrize("confirm", [False, True])
 @pytest.mark.parametrize("cap", [1e307, 1e300, 1e10], ids=["1e307", "1e300", "1e10"])
 async def test_submit_job_refuses_an_envelope_cap_beyond_any_allocation(jobs_world, cap, confirm):

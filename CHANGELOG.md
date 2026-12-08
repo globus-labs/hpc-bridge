@@ -78,7 +78,9 @@ installed plugin only when that version changes); git tags mark releases.
   - Where caps are compared, a figure that slipped in (a row recorded before) fails closed, and the answer says so in
     words:
     - `swarm_sched.ceiling_refusal` refuses a cap that is not finite or past `MAX_CAP`, ceiling or not, compares as
-      `not open + cap <= ceiling`, and says its figures as the screen does (`{open_caps:g}` had read `2e+06`).
+      `not open + cap <= ceiling`, and says its figures as the screen does (`{open_caps:g}` had read `2e+06`): the
+      cap and what is already open rounded up, the ceiling — a limit — rounded down (`swarm_sched._limit`), so a cap
+      of 8.002 against a ceiling of 8.001 never reads "cap 8.01 would pass the ceiling (8.01)" (review round 2).
     - `Ledger.add_envelope`, `set_cap` and `rebind_envelope` raise `ValueError` on a new cap that is not finite.
     - An envelope whose stored cap is not finite (main's cap-raise yes) admits nothing (`reserve_job`:
       `EnvelopeClosed`, "its cap is not a finite number …: close it with cancel('env-…', 'drain')"), and is never taken
