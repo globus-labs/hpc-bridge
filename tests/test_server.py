@@ -4393,12 +4393,15 @@ def test_scheduler_submission_matches_the_shared_corpus():
 def test_scheduler_submission_is_linear_and_bounded():
     import time
 
-    from hpc_bridge.scheduler_ops import _scheduler_submission
+    from hpc_bridge.scheduler_ops import Unanalysable, _scheduler_submission
 
     for cmd in ("echo " + "A" * 1_000_000 + " | base64 -d > f", 'echo "' + "A" * 1_000_000 + '" > f',
                 'echo "' + "$(" * 20_000, 'echo "' + "`a" * 20_000 + '"', '"$(' * 2_000 + "sbatch x" + ')"' * 2_000):
         t0 = time.perf_counter()
-        _scheduler_submission(cmd)  # nesting past the depth cap is not analysed; nothing raises
+        try:
+            _scheduler_submission(cmd)
+        except Unanalysable:   # nesting past the depth cap is not read, and the reading says so (2026-12-08)
+            assert "sbatch" in cmd, cmd[:40]
         assert time.perf_counter() - t0 < 1.0, cmd[:40]
 
 

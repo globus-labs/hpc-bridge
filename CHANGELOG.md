@@ -6,6 +6,29 @@ installed plugin only when that version changes); git tags mark releases.
 ## Unreleased
 
 ### Fixed
+- **A swarm's doors no longer miss a scheduler submit written four ways** (the swarm review of 2026-12-08; vault
+  `Modules/scheduler_ops.md`, `swarm_nodes.md`, `server.md`; proofs `tests/test_submit_lexer_gaps.py`, 36 red on
+  379d9c8, 29 guards). While a swarm is open, run_shell's login shape, login_shell and a node's guard refuse a job
+  submitted by hand, which bills outside the swarm's budget. Their reading (`scheduler_ops._submission`) answered "no
+  submit", with no error, for four forms that bash 5.2 ran — so each ran:
+  - Nested past the reading's limit, 7 levels of `$(…)` or `bash -c` around `qsub a.sh`: before, no submit, and it
+    ran; now the reading says it could not finish (`scheduler_ops.Unanalysable`), and the doors refuse the command:
+    "hpc-bridge could not read the command to check it for a scheduler job submitted by hand (it nests $(…),
+    backticks, `bash -c`, `eval` or `find -exec` more than 6 levels deep, past what hpc-bridge reads safely) … Write it
+    more simply, with fewer levels of $(…), `bash -c` or `eval` inside one another." Such a command is refused even
+    with no submit in it: it is not known to start none. A part with no letter or digit in it names no command and is
+    passed. Outside a swarm nothing changes: it reads as no submit, with no advisory, and runs.
+  - `cat <<EOF` with `$(qsub a.sh)` or a backtick in its body: before, no submit; now `qsub` — bash runs the
+    substitutions in an UNQUOTED here-document's body. A quoted delimiter (`<<'EOF'`, `<<"EOF"`, `<<\EOF`, `<<E"OF"`)
+    and an escaped `\$(` still read as nothing.
+  - `$'qsub' a.sh`, `$'\x71sub' a.sh`, `$'\161sub' a.sh`, `q$'s'ub a.sh`, and `$"qsub" a.sh`: before, no submit; now
+    `qsub` (`$'…'` decoded as bash decodes it). `echo $'qsub'` is still an argument.
+  - `coproc qsub a.sh`, `coproc NAME { qsub a.sh; }` (bash 4+): before, no submit; now `qsub`.
+  The same reading gives #176's advisory and Jobs mode's gate outside a swarm, so these three forms now get them too.
+  Apart from a command nested past the limit, no harmless command is refused that was not before: the review's 35
+  hard-but-harmless commands still read as no submit, and of its 30,000 fuzzed inputs none raises and the 8 whose
+  answer moved are ones bash rejects as syntax errors; on 8,000 generated commands run in bash 5.2 the reading now agrees with bash on 7,993 (6,891 before), the
+  other 7 refusing a command bash did not run (5 of them bash 5.2's `coproc` inside `$(…)`, which runs nothing).
 - **An envelope counts only what may have run while it was open** (the Aurora swarm pilot of 2026-12-08; vault
   `Modules/meter.md` "The window", `jobs.md`, `swarm_sched.md`; proofs `tests/test_envelope_sweep_20261208.py`, 9
   red on aa1782e). PBS's `qstat -x` keeps days of history and the meter's read had no window, so every ended job in it

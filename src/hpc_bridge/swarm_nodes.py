@@ -296,25 +296,34 @@ def _node_submit(command: str, *, inside_job: bool = True) -> str | None:
 
 class CommandUnread(Exception):
     """A command the swarm's guard could not read for a scheduler submit: refused at a swarm's door, never run unread
-    (`hand_submit`)."""
+    (`hand_submit`). `advice`: what the agent can do — send it again after a reading that failed, or write it more
+    simply when the reading cannot analyse it (sent again, it reads the same)."""
+
+    def __init__(self, why: str, advice: str = "Send it again; if this goes on, restart hpc-bridge.") -> None:
+        super().__init__(why)
+        self.advice = advice
 
 
 async def hand_submit(command: str, *, inside_job: bool) -> str | None:
     """The scheduler submit a command runs by hand, read as the node guard reads it (`_node_submit`): one reading for
     a node's command (`inside_job`) and for a login-node command at a billed call's door while a swarm is open
     (run_shell's login shape, login_shell: `server._swarm_door`). Off the event loop. Only a swarm's doors read it, so
-    a reading that fails — the executor shutting down, a lexer surprise — fails closed: it raises `CommandUnread`, and
-    the door refuses the command, saying it could not be read (review round 2). Outside a swarm run_shell's own
-    reading stands (`server._detect_submission`, #176), where a surprise reads as no submit."""
+    a reading that fails — the executor shutting down, a lexer surprise — or cannot finish (`scheduler_ops.
+    Unanalysable`: nested too deep to read) fails closed: it raises `CommandUnread`, and the door refuses the command,
+    saying it could not be read (review round 2). Outside a swarm run_shell's own reading stands
+    (`server._detect_submission`, #176), where either reads as no submit."""
     try:
         return await asyncio.to_thread(_node_submit, command or "", inside_job=inside_job)
+    except scheduler_ops.Unanalysable as exc:   # sent again it reads the same: the agent writes it more simply
+        raise CommandUnread(str(exc), "Write it more simply, with fewer levels of $(…), `bash -c` or `eval` inside "
+                                      "one another.") from exc
     except Exception as exc:   # whatever failed, the command was not read
         raise CommandUnread(f"{type(exc).__name__}: {exc}"[:200]) from exc
 
 
 def _unread_words(exc: CommandUnread) -> str:
     return (f"hpc-bridge could not read the command to check it for a scheduler job submitted by hand ({exc}). A "
-            "swarm's node runs a command only once it is read. Send it again; if this goes on, restart hpc-bridge.")
+            f"swarm's node runs a command only once it is read. {exc.advice}")
 
 
 async def node_shell(app: AppCtx, agent: Agent, handle: str, command: str, session_id: str, shape: str,

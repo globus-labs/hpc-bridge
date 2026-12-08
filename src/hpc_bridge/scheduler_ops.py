@@ -1361,11 +1361,37 @@ _ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
 # A redirection word (`2>/dev/null`, `>log`, `2>&1`, `<in`); group 1 is its target when attached.
 _REDIRECT = re.compile(r"\d*(?:&>>?|>>?&?|<&?|<>|>\|)(.*)", re.S)
 _DASH_C = re.compile(r"-[A-Za-z]*c[A-Za-z]*")
-_HEREDOC_OP = re.compile(r"<<(-?)[ \t]*\\?(['\"]?)([A-Za-z_][\w.-]*)\2")
+# A here-document operator and its delimiter word (`<<EOF`, `<<-'EOF'`, `<<"EOF"`, `<<\EOF`, `<<E"OF"`). Any quote or
+# backslash in the word means its body is taken as written; with none, bash expands $(…) and backticks in the body.
+_HEREDOC_OP = re.compile(r"<<(-?)[ \t]*(?=\\?['\"]?[A-Za-z_])((?:[^\s;|&<>()'\"\\]|'[^']*'|\"[^\"]*\"|\\.)+)")
+_QUOTING = re.compile(r"['\"\\]")
+# In an unquoted here-document body: an escaped character (`\$(…)` is literal), or a command substitution. Quotes
+# are plain characters there: `don't $(x)` runs x.
+_BODY_EXPANDS = re.compile(r"\\.|\$\(|`", re.S)
+# A `$'…'` string (bash's ANSI-C quoting), to its closing quote; and its escapes, decoded as bash decodes them.
+_ANSI_C_TEXT = re.compile(r"[^'\\]*(?:\\.[^'\\]*)*", re.S)
+_ANSI_C_ESCAPE = re.compile(
+    r"\\(?:([0-7]{1,3})|x([0-9A-Fa-f]{1,2})|u([0-9A-Fa-f]{1,4})|U([0-9A-Fa-f]{1,8})|c(.)|(.))", re.S)
+_ANSI_C_CHARS = {"a": "\a", "b": "\b", "e": "\x1b", "E": "\x1b", "f": "\f", "n": "\n", "r": "\r", "t": "\t",
+                 "v": "\v", "\\": "\\", "'": "'", '"': '"', "?": "?"}
 _PLAIN = re.compile(r"[^\\'\"`$<>;|()&\s#]+")   # a run of ordinary word characters: the lexer's fast path
 _DQ_PLAIN = re.compile(r"[^\"\\$`]+")
-_MAX_DEPTH = 6   # nested substitutions / `bash -c` levels read; anything deeper is not analysed
+# Nested substitutions / `bash -c` / `eval` / `find -exec` levels read. A part nested deeper is not read, and the
+# reading says so (`Unanalysable`) rather than answer "no submit" — unless that part has no letter or digit in it
+# (`_NAMES_NOTHING`), so that no command name, and no submit the reading could see, can come of it.
+_MAX_DEPTH = 6
+_NAMES_NOTHING = re.compile(r"[^A-Za-z0-9]*")
 _Token = tuple[bool, str]   # (is an operator, text): a word with its quotes removed, or ; & | ( ) or a newline
+
+
+class Unanalysable(Exception):
+    """The reading could not finish: a part of the command is nested past `_MAX_DEPTH`, and the rest starts no job. It
+    is not known whether the command submits one. A swarm's doors refuse such a command (`swarm_nodes.hand_submit`);
+    elsewhere it reads as no submit, as it always has (`server._detect_submission`)."""
+
+
+_TOO_DEEP = (f"it nests $(…), backticks, `bash -c`, `eval` or `find -exec` more than {_MAX_DEPTH} levels deep, past "
+             "what hpc-bridge reads safely")
 
 
 def _subst_end(text: str, j: int) -> int:
@@ -1401,13 +1427,43 @@ def _subst_end(text: str, j: int) -> int:
     return n
 
 
+def _ansi_c(text: str) -> str:
+    """The value of `$'text'`, as bash decodes it: `\\n`, `\\x71`, `\\161`, `\\u0071`, `\\cX`, … decoded, any other
+    escape kept as written, and a NUL ends it (`$'qsub\\0x'` is `qsub`)."""
+    def one(m: re.Match[str]) -> str:
+        octal, hex2, hex4, hex8, ctl, other = m.groups()
+        if octal:
+            return chr(int(octal, 8) & 0xFF)
+        if code := hex2 or hex4 or hex8:
+            return chr(int(code, 16)) if int(code, 16) <= 0x10FFFF else m.group(0)
+        if ctl is not None:
+            return chr(ord(ctl) & 0x1F)
+        return _ANSI_C_CHARS.get(other, m.group(0))
+
+    return _ANSI_C_ESCAPE.sub(one, text).split("\0", 1)[0]
+
+
+def _body_substs(body: str, subs: list[str]) -> None:
+    """The command substitutions an UNQUOTED here-document body runs, added to `subs`: bash expands `$(…)` and
+    backticks in it (`cat <<EOF` … `$(qsub a.sh)` submits as the body is read)."""
+    i = 0
+    while m := _BODY_EXPANDS.search(body, i):
+        if m.group(0).startswith("\\"):
+            i = m.end()
+            continue
+        k = _subst_end(body, m.start())
+        subs.append(body[m.end() : k])
+        i = k + 1
+
+
 def _lex(text: str, subs: list[str]) -> list[_Token]:
     """Tokens of a command line, in one linear pass. Comments and here-document bodies (a job script being WRITTEN)
     are dropped — a `<<EOF` inside quotes or a comment is not one; command substitutions ($(…) and backticks, quoted
-    or not) are cut out into `subs`, leaving an inert `_` in the word."""
+    or not, and those in an unquoted here-document's body) are cut out into `subs`, leaving an inert `_` in the
+    word. A `$'…'` string is decoded (`$'\\x71sub'` is `qsub`); `$"…"` reads as `"…"`."""
     toks: list[_Token] = []
     word: list[str] | None = None
-    heredocs: list[tuple[str, bool]] = []   # (delimiter, strip leading tabs) — bodies start after this line
+    heredocs: list[tuple[str, bool, bool]] = []   # (delimiter, strip leading tabs, quoted) — bodies start next line
     i, n = 0, len(text)
 
     def add(part: str) -> None:
@@ -1460,13 +1516,21 @@ def _lex(text: str, subs: list[str]) -> list[_Token]:
             i += 1
         elif text.startswith("$(", i) or c == "`":
             i = subst(i)
+        elif text.startswith("$'", i):  # ANSI-C quoting: `$'qsub' a.sh` runs qsub
+            m = _ANSI_C_TEXT.match(text, i + 2)
+            k = m.end() if m else n   # it always matches, if only the empty string
+            add(_ansi_c(text[i + 2 : k]))
+            i = k + 1
+        elif text.startswith('$"', i):  # locale quoting: `$"qsub"` is "qsub"
+            i += 1
         elif c == "#" and word is None:  # a comment runs to the end of its line
             k = text.find("\n", i)
             i = n if k < 0 else k
         elif text.startswith("<<", i) and not text.startswith("<<<", i) and text[i - 1 : i] != "<":
             if m := _HEREDOC_OP.match(text, i):
                 end_word()
-                heredocs.append((m.group(3), m.group(1) == "-"))
+                quoted = _QUOTING.search(m.group(2)) is not None
+                heredocs.append((_QUOTING.sub("", m.group(2)), m.group(1) == "-", quoted))
                 i = m.end()
             else:
                 add("<<")
@@ -1475,13 +1539,18 @@ def _lex(text: str, subs: list[str]) -> list[_Token]:
             end_word()
             toks.append((True, "\n"))
             i += 1
-            for delim, tabs in heredocs:  # skip each body, through its delimiter line
+            for delim, tabs, quoted in heredocs:  # each body, through its delimiter line (or to the end)
+                start, end = i, n
                 while i < n:
                     k = text.find("\n", i)
                     k = n if k < 0 else k
-                    line, i = text[i:k], k + 1
+                    line = text[i:k]
                     if (line.lstrip("\t") if tabs else line) == delim:
+                        end, i = i, k + 1
                         break
+                    i = k + 1
+                if not quoted:
+                    _body_substs(text[start:end], subs)
             heredocs = []
         elif c in " \t\r":
             end_word()
@@ -1543,16 +1612,20 @@ def _group(toks: list[_Token], bodies: bool = False) -> list[list[str]]:
     return cmds
 
 
-def _simple_commands(command: str, depth: int = 0, bodies: bool = False) -> list[list[str]]:
+def _simple_commands(command: str, depth: int = 0, bodies: bool = False) -> tuple[list[list[str]], bool]:
     """Each simple command `command` runs, as words with the quotes removed — command substitutions included (and
-    the bodies of the functions it defines, with `bodies`)."""
+    the bodies of the functions it defines, with `bodies`) — and whether a part of it was nested too deep to read
+    (past `_MAX_DEPTH`, with a letter or digit in it)."""
     if depth > _MAX_DEPTH:
-        return []
+        return [], not _NAMES_NOTHING.fullmatch(command)
     subs: list[str] = []
     cmds = _group(_lex(command, subs), bodies)
+    cut = False
     for sub in subs:
-        cmds += _simple_commands(sub, depth + 1, bodies)
-    return cmds
+        more, deeper = _simple_commands(sub, depth + 1, bodies)
+        cmds += more
+        cut = cut or deeper
+    return cmds, cut
 
 
 def _past_wrapper(words: list[str], k: int, wrapper: str) -> int:
@@ -1603,23 +1676,28 @@ def _starts_job(command: str, args: list[str], inside_job: bool) -> bool:
 
 
 class _Call(NamedTuple):
-    name: str          # sbatch / qsub / salloc / srun
+    name: str          # sbatch / qsub / salloc / srun ("" for _UNREAD)
     args: list[str]
     direct: bool       # its exit code is the line's: not under `timeout`/`xargs`, not inside `bash -c`/`eval`/`find`
 
 
+# A part of the command nested past _MAX_DEPTH: not read, so not known to start no job (`Unanalysable`).
+_UNREAD = _Call("", [], False)
 # Wrappers whose exit code is not the wrapped command's: `timeout` (124 on a timeout), `xargs` (123 for any failure).
 _OWN_EXIT_HIDDEN = frozenset({"timeout", "xargs"})
 
 
 def _submit_call(words: list[str], depth: int, inside_job: bool, bodies: bool = False) -> _Call | None:
-    """The submit command one simple command runs, with its arguments — past keywords, VAR=value, redirections and
-    wrappers; into `bash -c '…'`, `eval` and `find -exec` (`bodies`: as `_group`)."""
+    """The submit command one simple command runs, with its arguments — past keywords, VAR=value, redirections,
+    `coproc` and wrappers; into `bash -c '…'`, `eval` and `find -exec` (`bodies`: as `_group`). _UNREAD when what
+    it runs is nested too deep to read."""
     k, direct = 0, True
     while k < len(words):
         w, base = words[k], words[k].rsplit("/", 1)[-1]
         if w in _LEADING_KEYWORDS or _ASSIGNMENT.match(w):
             k += 1
+        elif w == "coproc":  # bash 4+: `coproc qsub a.sh`; `coproc NAME { qsub a.sh; }` (a NAME only before a compound)
+            k += 2 if k + 2 < len(words) and words[k + 2] in _LEADING_KEYWORDS else 1
         elif (r := _REDIRECT.fullmatch(w)) is not None:
             k += 1 if r.group(1) else 2
         elif base in _WRAPPERS:
@@ -1635,8 +1713,6 @@ def _submit_call(words: list[str], depth: int, inside_job: bool, bodies: bool = 
     name, args = words[k].rsplit("/", 1)[-1], words[k + 1 :]
     if name in _SUBMIT_COMMANDS:
         return _Call(name, args, direct) if _starts_job(name, args, inside_job) else None
-    if depth >= _MAX_DEPTH:
-        return None
     if name in _SHELLS:  # `bash -lc 'module load slurm; sbatch job.sh'`
         script = next((args[j + 1] for j, a in enumerate(args[:-1]) if _DASH_C.fullmatch(a)), None)
         inner = _first_call(script, depth + 1, inside_job, bodies) if script else None
@@ -1647,6 +1723,8 @@ def _submit_call(words: list[str], depth: int, inside_job: bool, bodies: bool = 
     if name == "find":  # `find . -name '*.sh' -exec sbatch {} \;`
         for j, a in enumerate(args):
             if a in _FIND_EXEC:
+                if depth >= _MAX_DEPTH:
+                    return _UNREAD
                 end = next((e for e in range(j + 1, len(args)) if args[e] in (";", "+")), len(args))
                 if found := _submit_call(args[j + 1 : end], depth + 1, inside_job, bodies):
                     return found._replace(direct=False)
@@ -1654,21 +1732,29 @@ def _submit_call(words: list[str], depth: int, inside_job: bool, bodies: bool = 
 
 
 def _first_call(command: str, depth: int, inside_job: bool, bodies: bool = False) -> _Call | None:
-    for words in _simple_commands(command, depth, bodies):
-        if found := _submit_call(words, depth, inside_job, bodies):
+    """The first submit call `command` makes; else _UNREAD when a part of it was too deep to read; else None."""
+    cmds, unread = _simple_commands(command, depth, bodies)
+    for words in cmds:
+        found = _submit_call(words, depth, inside_job, bodies)
+        if found == _UNREAD:
+            unread = True
+        elif found is not None:
             return found
-    return None
+    return _UNREAD if unread else None
 
 
 def _scheduler_submission(command: str, *, inside_job: bool = False, depth: int = 0) -> str | None:
     """The scheduler command — sbatch, srun, salloc or qsub — with which `command` STARTS a new job, or None.
     `inside_job`: the command runs inside a compute block, where `srun` is a step of the block's own job. Read only at
-    a command position, never in a comment, a quoted string, a here-document body or a function body defined here,
-    and not for a help/version/--test-only query of the scheduler's own. Linear in the command's length. Precision
-    first: a submission hidden in a script the command runs, behind a variable (`$SB job.sh`), in another language
-    (`python -c`) or over `ssh` is missed; a mention (`man sbatch`, `grep sbatch`, `command -v sbatch`) never counts."""
+    a command position, never in a comment, a quoted string, a quoted here-document's body or a function body defined
+    here, and not for a help/version/--test-only query of the scheduler's own. Linear in the command's length.
+    Precision first: a submission hidden in a script the command runs, behind a variable (`$SB job.sh`), in another
+    language (`python -c`) or over `ssh` is missed; a mention (`man sbatch`, `grep sbatch`, `command -v sbatch`)
+    never counts. Raises `Unanalysable` when no submit is found and a part was nested too deep to read."""
     found = _first_call(command, depth, inside_job)
-    return found[0] if found else None
+    if found == _UNREAD:
+        raise Unanalysable(_TOO_DEEP)
+    return found.name if found else None
 
 
 def _waits(command: str, args: list[str]) -> bool:
@@ -1683,10 +1769,15 @@ def _submission(command: str, *, inside_job: bool = False, bodies: bool = False)
     """The scheduler job `command` starts by hand (see `_scheduler_submission`), how many submit calls the line makes,
     and whether the line's exit code is that one submission's own answer: the line's LAST command, its only submit,
     run directly (not under `timeout`/`xargs`/`bash -c`), not waiting for the job (then the exit code is the job's).
-    `bodies`: the bodies of the functions the line defines are read too (a swarm node's guard)."""
-    calls = [c for words in _simple_commands(command, bodies=bodies)
-             if (c := _submit_call(words, 0, inside_job, bodies)) is not None]
+    `bodies`: the bodies of the functions the line defines are read too (a swarm node's guard). Raises `Unanalysable`
+    when no submit is found and a part of the line was nested too deep to read: not known to start no job. A submit
+    found elsewhere on the line is the answer all the same."""
+    cmds, unread = _simple_commands(command, bodies=bodies)
+    found = [c for words in cmds if (c := _submit_call(words, 0, inside_job, bodies)) is not None]
+    calls = [c for c in found if c != _UNREAD]
     if not calls:
+        if unread or found:
+            raise Unanalysable(_TOO_DEEP)
         return None
     top = _group(_lex(command, []))
     last = _submit_call(top[-1], 0, inside_job) if top else None
