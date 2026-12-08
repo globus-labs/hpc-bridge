@@ -16,6 +16,15 @@ bash ran the submit (each checked in bash 5.2 with a fake qsub on PATH: `_BASH_S
 
 No false refusals: a name in an argument, a quoted here-document's body, a `$'…'` argument, and the review's 35
 hard-but-harmless commands still read as no submit, and run.
+
+Review round 1 (of b168888), each written failing first against it, every form judged in bash 5.2 (`_BASH_SAYS_R1`):
+a here-document's delimiter unquoted as bash unquotes it (`<<'E\\OF'` ends at `E\\OF`); an unquoted body's
+backslash-newlines joined before its lines are read; a `$(…)` read to the `)` that closes it — past a here-document,
+a comment, a `case` pattern or `$'\\''` inside it; a shell, `source` or `eval` reading its commands on stdin (a
+here-document or here-string read; a pipe, not known here, refused at the doors as unreadable); the wrappers and
+prefixes `builtin`, `env -S`, `flock`, `taskset`, `ionice`, `chrt`, `runuser`, `su -c`, `script -c` and `trap`; and,
+the other way, `$$(`, an arithmetic `$(( … ))`, `"q\\sub"` and `coproc`/`!` where bash reads no keyword now read as
+no submit.
 """
 from __future__ import annotations
 
@@ -241,3 +250,143 @@ async def test_harmless_commands_that_mention_a_submit_still_run_at_the_login_do
         out = await _as(w.app, COORD, "run_shell", command=command, shape="login")
         assert out.phase == "complete" and says in out.stdout, (command, out)
     assert len(_qsubs(w)) == qsubs
+
+
+# ================================================================================================================
+# Review round 1 (of b168888): each form as bash 5.2 ran it, and as the reading reads it now
+# ================================================================================================================
+
+# (command, bash 5.2 ran qsub, the reading): "qsub"; None (no submit); "unread" (`Unanalysable`: refused at a swarm's
+# doors, no advisory elsewhere). Judged in Debian bookworm's bash 5.2 with fake qsub/sbatch/salloc/srun first on PATH
+# (`/tmp/fk`), each as `eval` and as `bash -c`. Bash ran it ⇒ never None; bash did not ⇒ never "qsub". 57 rows read
+# otherwise on b168888.
+_BASH_SAYS_R1: list[tuple[str, bool, str | None]] = [
+    # a here-document's delimiter, its quotes removed as bash removes them
+    ("cat <<'E\\OF'\nx\nE\\OF\nqsub a.sh", True, 'qsub'),
+    ('cat <<"E\\OF"\nx\nE\\OF\nqsub a.sh', True, 'qsub'),
+    ('cat <<E\\\\OF\nx\nE\\OF\nqsub a.sh', True, 'qsub'),
+    ('cat <<"a\\"b"\nx\na"b\nqsub a.sh', True, 'qsub'),
+    ('cat <<"a\\\\b"\nx\na\\b\nqsub a.sh', True, 'qsub'),
+    ("cat <<'E\\OF'\n$(qsub a.sh)\nE\\OF", False, None),
+    ('cat <<E\\\nOF\n$(qsub a.sh)\nEOF', True, 'qsub'),
+    # an unquoted body's backslash-newlines are joined before its lines are read
+    ('cat <<EOF\n$\\\n(qsub a.sh)\nEOF', True, 'qsub'),
+    ('cat <<EOF\nE\\\nOF\nqsub a.sh', True, 'qsub'),
+    ("cat <<'EOF'\nE\\\nOF\nqsub a.sh", False, None),
+    ("cat <<'EOF'\n$\\\n(qsub a.sh)\nEOF", False, None),
+    ('cat <<EOF\nx\\\\\nEOF\nqsub a.sh', True, 'qsub'),
+    # a $(…) read to the ) that closes it: past a here-document, a comment, a case pattern, $'\''
+    ("cat <<EOF\n$(cat <<'X'\n)\nX\nqsub a.sh)\nEOF", True, 'qsub'),
+    ('cat <<EOF\n$(echo hi #)\nqsub a.sh)\nEOF', True, 'qsub'),
+    ('cat <<EOF\n$(case x in x) qsub a.sh;; esac)\nEOF', True, 'qsub'),
+    ('echo $(echo $\'\\\')\' ; qsub a.sh) "\'"', True, 'qsub'),
+    ('echo $(case x in x) qsub a.sh;; esac)', True, 'qsub'),
+    ('x=$(case $s in slurm) echo sbatch;; *) echo qsub;; esac); echo $x', False, None),
+    ('msg=$(cat <<\'EOF\'\n1) first\n2) second\nEOF\n); echo "$msg"', False, None),
+    ('echo $(echo hi # a comment (with parens\n)', False, None),
+    # a shell, source or eval reading its commands on stdin: a here-document or here-string read; a pipe unread
+    ("bash <<'EOF'\nqsub a.sh\nEOF", True, 'qsub'),
+    ("sh -s -- arg <<'EOF'\nqsub a.sh\nEOF", True, 'qsub'),
+    ("bash <<<'qsub a.sh'", True, 'qsub'),
+    ('echo qsub a.sh | bash', True, 'unread'),
+    ('echo qsub a.sh |\nbash', True, 'unread'),
+    ("cat <<'EOF' | bash\nqsub a.sh\nEOF", True, 'qsub'),
+    ("source /dev/stdin <<'EOF'\nqsub a.sh\nEOF", True, 'qsub'),
+    (". /dev/stdin <<<'qsub a.sh'", True, 'qsub'),
+    ('echo qsub a.sh | source /dev/stdin', True, 'unread'),
+    ('bash -c "$(cat <<\'EOF\'\nqsub a.sh\nEOF\n)"', True, 'qsub'),
+    ('eval "$(cat <<\'EOF\'\nqsub a.sh\nEOF\n)"', True, 'qsub'),
+    ('echo qsub a.sh | eval "$(cat)"', True, 'unread'),
+    ("bash <<'EOF'\necho qsub a.sh\nEOF", False, None),
+    ("bash script.sh <<'EOF'\nqsub a.sh\nEOF", False, None),
+    ("cat <<'EOF' | grep qsub\nqsub a.sh\nEOF", False, None),
+    ("echo hi | bash -c 'cat'", False, None),
+    ('eval "$(ssh-agent -s)" >/dev/null 2>&1; true', False, None),
+    ('echo hi | bash', False, 'unread'),   # what a pipe gives a shell is not known here: refused at the doors
+    ('x=$(cat <<\'EOF\'\nqsub a.sh\nEOF\n); echo "$x"', False, None),
+    # wrappers, prefixes and the command lines some commands run
+    ('builtin command qsub a.sh', True, 'qsub'),
+    ('builtin exec qsub a.sh', True, 'qsub'),
+    ('builtin eval qsub a.sh', True, 'qsub'),
+    ('builtin echo qsub a.sh', False, None),
+    ("env -S 'qsub a.sh'", True, 'qsub'),
+    ("env -S'qsub a.sh'", True, 'qsub'),
+    ("env --split-string='qsub a.sh'", True, 'qsub'),
+    ("env -S 'X=1 qsub a.sh'", True, 'qsub'),
+    ('flock /tmp/l qsub a.sh', True, 'qsub'),
+    ('flock -w 5 /tmp/l qsub a.sh', True, 'qsub'),
+    ("flock /tmp/l -c 'qsub a.sh'", True, 'qsub'),
+    ('flock /tmp/l echo qsub', False, None),
+    ('taskset 0x1 qsub a.sh', True, 'qsub'),
+    ('taskset -c 0 qsub a.sh', True, 'qsub'),
+    ('taskset -p 1', False, None),
+    ('ionice -c3 qsub a.sh', True, 'qsub'),
+    ('ionice -c 3 qsub a.sh', True, 'qsub'),
+    ('chrt -o 0 qsub a.sh', True, 'qsub'),
+    ("su -c 'qsub a.sh'", True, 'qsub'),
+    ('runuser -u root -- /tmp/fk/qsub a.sh', True, 'qsub'),
+    ("runuser root -c '/tmp/fk/qsub a.sh'", True, 'qsub'),
+    ("script -qc 'qsub a.sh' /dev/null", True, 'qsub'),
+    ("script -qc 'echo hi' /dev/null", False, None),
+    ("trap 'qsub a.sh' EXIT", True, 'qsub'),
+    ('trap - EXIT', False, None),
+    ("trap 'echo qsub' EXIT", False, None),
+    ("flock /tmp/l eval 'qsub a.sh'", False, None),   # a program wrapper cannot run a builtin
+    ("nohup source /dev/stdin <<<'qsub a.sh'", False, None),
+    # the other way: no submit where bash runs none
+    ('cat <<EOF\n$$(qsub a.sh)\nEOF', False, None),
+    ('cat <<EOF\n$(( qsub + 1 ))\nEOF', False, None),
+    ('echo $(( qsub + 1 ))', False, None),
+    ('echo $(( $(qsub a.sh) + 1 ))', True, 'qsub'),
+    ('echo $((qsub a.sh) )', True, 'qsub'),
+    ('$"q\\sub" a.sh', False, None),
+    ('"q\\sub" a.sh', False, None),
+    ('"qs\\\nub" a.sh', True, 'qsub'),
+    ('coproc ! qsub a.sh; wait', False, None),
+    ('coproc coproc qsub a.sh; wait', False, None),
+    ('nohup coproc qsub a.sh', False, None),
+    ('X=1 coproc qsub a.sh; wait', False, None),
+    ('coproc NAME ! qsub a.sh; wait', False, None),
+    ('! coproc qsub a.sh; wait', True, 'qsub'),
+    ('coproc X=1 qsub a.sh; wait', True, 'qsub'),
+    ('time coproc qsub a.sh; wait', True, 'qsub'),
+    ('X=1 { qsub a.sh; }', False, None),
+]
+
+
+def _reading(command: str, bodies: bool) -> str | None:
+    from hpc_bridge import scheduler_ops
+
+    try:
+        sub = scheduler_ops._submission(command, bodies=bodies)
+    except getattr(scheduler_ops, "Unanalysable", ()):
+        return "unread"
+    return sub.command if sub else None
+
+
+@pytest.mark.parametrize("command,ran,reading", _BASH_SAYS_R1, ids=[repr(c)[:40] for c, _r, _w in _BASH_SAYS_R1])
+def test_r1_the_reading_agrees_with_bash(command, ran, reading):
+    assert (reading is not None) if ran else (reading != "qsub"), "the table's own rule"
+    for bodies in (False, True):
+        assert _reading(command, bodies) == reading, (command, bodies)
+
+
+async def test_r1_a_shell_fed_its_commands_is_refused_at_every_door(tmp_path, monkeypatch):
+    """A here-document or here-string is read as the shell's commands; a pipe is not known here, so the command is
+    refused as unreadable, with words to write it more simply — never "no submit"."""
+    w, h = await _swarm(tmp_path, monkeypatch)
+    for command in ("bash <<'EOF'\nqsub a.sh\nEOF", "sh -s <<<'qsub a.sh'", "cat <<'EOF' | bash\nqsub a.sh\nEOF",
+                    "eval \"$(cat <<'EOF'\nqsub a.sh\nEOF\n)\""):
+        await _refused_at_every_door(w, h, command, "`qsub`")
+    for command in ("echo qsub a.sh | bash", "printf 'qsub a.sh\\n' | sh -s"):
+        await _refused_at_every_door(w, h, command, "could not read", "reads its commands from a pipe",
+                                     "Write it more simply", "not piped into a shell")
+
+
+async def test_r1_with_no_swarm_open_a_shell_fed_from_a_pipe_runs_as_before_with_no_advisory(tmp_path, monkeypatch):
+    """A guard (green before and after): outside a swarm a command the reading cannot finish runs, with no advisory."""
+    _fake_globus(monkeypatch)
+    w = _world(tmp_path)
+    out = await _call(w.app, "run_shell", agent=W1, command="echo 'echo piped' | bash", shape="login")
+    assert out.phase == "complete" and "piped" in out.stdout, out
+    assert "submitted a scheduler job" not in (out.notice or ""), out.notice

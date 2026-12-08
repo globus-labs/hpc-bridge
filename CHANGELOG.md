@@ -24,11 +24,42 @@ installed plugin only when that version changes); git tags mark releases.
   - `$'qsub' a.sh`, `$'\x71sub' a.sh`, `$'\161sub' a.sh`, `q$'s'ub a.sh`, and `$"qsub" a.sh`: before, no submit; now
     `qsub` (`$'…'` decoded as bash decodes it). `echo $'qsub'` is still an argument.
   - `coproc qsub a.sh`, `coproc NAME { qsub a.sh; }` (bash 4+): before, no submit; now `qsub`.
-  The same reading gives #176's advisory and Jobs mode's gate outside a swarm, so these three forms now get them too.
-  Apart from a command nested past the limit, no harmless command is refused that was not before: the review's 35
-  hard-but-harmless commands still read as no submit, and of its 30,000 fuzzed inputs none raises and the 8 whose
-  answer moved are ones bash rejects as syntax errors; on 8,000 generated commands run in bash 5.2 the reading now agrees with bash on 7,993 (6,891 before), the
-  other 7 refusing a command bash did not run (5 of them bash 5.2's `coproc` inside `$(…)`, which runs nothing).
+  - Review round 1 (proofs in the same file, 59 red on b168888: 57 forms of `_BASH_SAYS_R1`, each as bash 5.2 ran
+    it, the stdin door test and the shared corpus's `ionice` row). Before → now:
+    - A here-document delimiter with a backslash inside quotes (`<<'E\OF'`, `<<"E\OF"`, `<<"a\"b"`): no submit after
+      its body, which bash ends at `E\OF` → `qsub` (quotes removed as bash removes them). An unquoted body's
+      backslash-newlines: `$\` newline `(qsub a.sh)`, and `E\` newline `OF` ending the body → `qsub` (lines joined
+      first, as bash joins them).
+    - Inside a `$(…)`, a here-document, a comment or a `case` pattern holding a `)`, or `$'\''`: no submit → `qsub`. A
+      `$(…)` is now lexed to the `)` that closes it — not one of a subshell, a group or a `case` pattern opened inside
+      it, nor one in quotes, a comment or a here-document body — and once, so the reading stays linear.
+    - A shell, `source` or `eval` reading its commands on stdin: `bash <<'EOF'` … `qsub a.sh`, `sh -s -- arg <<'EOF'`,
+      `bash <<<'qsub a.sh'`, `cat <<'EOF' | bash`, `source /dev/stdin <<'EOF'`, `bash -c "$(cat <<'EOF' … )"` and
+      `eval "$(cat <<'EOF' … )"`: no submit → `qsub`, the text read as their commands. Fed from a pipe
+      (`echo qsub a.sh | bash`, `… | source /dev/stdin`, `… | eval "$(cat)"`): no submit → could not be read, refused
+      at the doors ("a shell, `source` or `eval` in it reads its commands from a pipe, which hpc-bridge cannot read …
+      Write it more simply: run those commands themselves, not piped into a shell."); outside a swarm no advisory, as
+      before. So an installer piped into a shell (`curl … | bash`) is refused while a swarm is open.
+    - Wrappers and prefixes: `builtin command|exec|eval`, `env -S '…'` / `-S'…'` / `--split-string=…`, `flock FILE
+      cmd` and `flock FILE -c '…'`, `taskset MASK cmd`, `ionice -cN cmd`, `chrt N cmd`, `runuser -u U -- cmd`,
+      `su -c '…'`, `runuser U -c '…'`, `script -qc '…'`, `trap '…' EXIT`: no submit → `qsub`. A wrapper that starts a
+      program runs no shell builtin: `flock F eval 'qsub a.sh'` reads as no submit, as bash runs none.
+    - The other way, no submit where bash runs none: `$$(qsub a.sh)` in a body, an arithmetic `$(( qsub + 1 ))`
+      anywhere (only the `$(…)` inside one runs), `"q\sub"` and `$"q\sub"` (a backslash in double quotes is kept
+      before any character but `$`, a backtick, `"`, `\` and a newline), and `coproc ! qsub`, `coproc coproc qsub`,
+      `nohup coproc qsub`, `X=1 coproc qsub`, `X=1 { qsub a.sh; }` (bash reads no keyword there): `qsub` → none.
+  The same reading gives #176's advisory and Jobs mode's gate outside a swarm, so the forms above that submit now get
+  them too. Not every refusal is of a submit: a command nested past the limit or piped into a shell is refused at the
+  doors with nothing known to submit, and some forms are read as bash reads them where `/bin/sh` may not (a
+  `$'…'` in a `su -c` / `script -c` / `flock -c` line, which dash runs as written) or where the program may fail first
+  (`chrt 0 qsub`); a `case` or `$(…)` whose branch never runs is read all the same. Against bash 5.2: the review's 35
+  hard-but-harmless commands still read as no submit; of its 30,000 fuzzed inputs none raises, and the answers that
+  moved since b168888 are 84 false positives gone, 1 miss caught and 9 junk inputs bash rejects as syntax errors; on
+  8,000 generated commands the reading agrees with bash on 7,993 (6,891 on 379d9c8), the other 7 being bash 5.2's
+  `coproc` inside `$(…)`, which runs nothing; on 4,000 more built from this round's forms it agrees on 3,799 (2,618 on
+  b168888), misses 2 (each a here-document nested in another with the same delimiter), and every other difference is
+  a pipe into a shell (refused by design), a line dash runs, `/usr/bin/time` missing from the test image, or a
+  generated syntax error.
 - **An envelope counts only what may have run while it was open** (the Aurora swarm pilot of 2026-12-08; vault
   `Modules/meter.md` "The window", `jobs.md`, `swarm_sched.md`; proofs `tests/test_envelope_sweep_20261208.py`, 9
   red on aa1782e). PBS's `qstat -x` keeps days of history and the meter's read had no window, so every ended job in it
