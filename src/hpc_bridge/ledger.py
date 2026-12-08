@@ -2212,19 +2212,21 @@ class Ledger:
                 c.execute(f"update swarm_handle set {', '.join(f'{k} = ?' for k in fields)} where handle = ?",
                           (*fields.values(), handle))
 
-    def release_swarm_handle(self, handle: str, *, why: str, now: float, node_state: str = "free") -> None:
+    def release_swarm_handle(self, handle: str, *, why: str, now: float, node_state: str = "free") -> bool:
         """A handle given back (`why`: by whom): retired (a later call with it is refused), its node back to the pool,
-        logged (`swarm.release`). One already retired is left as it is."""
+        logged (`swarm.release`). True when this call retired it; False for one already retired — by a close, or the
+        swarm's job ending, while the give-back was on its way — which is left as it is."""
         with self._tx(immediate=True) as c:
             h = c.execute("select * from swarm_handle where handle = ?", (handle,)).fetchone()
             if h is None or h["released_at"] is not None:
-                return
+                return False
             c.execute("update swarm_handle set released_at = ?, released_why = ? where handle = ?", (now, why, handle))
             c.execute("update swarm_node set handle = null, worker = null, running = 0, state = case when state in "
                       "('assigned', 'draining') then ? else state end where swarm_id = ? and idx = ? and handle = ?",
                       (node_state, h["swarm_id"], h["idx"], handle))
             c.execute("update swarm_request set returned = 1 where handle = ?", (handle,))
             self._release_event(c, h, why, now)
+            return True
 
     def pending_request(self, handle: str, session: str, command: str) -> dict[str, Any] | None:
         """The command's request still waiting for its outcome to reach the agent (the dedup window)."""

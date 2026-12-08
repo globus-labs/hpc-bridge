@@ -80,7 +80,7 @@ async def test_a_billed_call_in_an_open_swarm_is_refused_at_once_never_asked(tmp
     out = await _call(w.app, tool, agent=agent, **args)
     want = "swarm_open" if agent == COORD else "swarm_worker"
     assert out.phase == "refused" and out.reason == want, out                 # not needs_confirmation: no ask
-    assert "Refused, nothing was started" in (out.notice or ""), out.notice
+    assert (out.notice or "").startswith("Refused, nothing "), out.notice      # was started / ran (a hand submit)
     assert w.compute == [] and len(w.login.commands) == sent                  # nothing sent anywhere
 
 
@@ -299,3 +299,153 @@ async def test_a_handle_its_worker_gave_back_says_so(tmp_path, monkeypatch):
     assert got.reason == "node_released" and "given back by its worker" in notice, notice
     assert "(drain)" not in notice and "(abort)" not in notice, notice
     assert _ledger().swarm_handle(h)["released_why"] == "given back by its worker"
+
+
+# ================================================================================================================
+# Review round 1 (of 0f10c86), each written failing first against it — but the guards marked so
+# ================================================================================================================
+
+def _login_exec(w) -> list[str]:
+    """The facility's fresh-SSH channel (login_shell), recording what it was asked to run."""
+    ran: list[str] = []
+
+    async def login_exec(cmd):
+        ran.append(cmd)
+        return 0, "Submitted batch job 4242\n", ""
+
+    w.app.facility.login_exec = login_exec
+    return ran
+
+
+@pytest.mark.parametrize("agent", [COORD, W1], ids=["coordinator", "worker"])
+async def test_a_hand_submit_inside_a_function_is_refused_at_the_login_door(tmp_path, monkeypatch, agent):
+    """The login door reads a command as the node guard does: the bodies of the functions it defines too."""
+    g = _fake_globus(monkeypatch)
+    w = _world(tmp_path)
+    await _opened(w, g)
+    sent = len(w.login.commands)
+    out = await _call(w.app, "run_shell", agent=agent, command="f(){ sbatch job.sh; }; f", shape="login")
+    assert out.phase == "refused" and out.reason == ("swarm_open" if agent == COORD else "swarm_worker"), out
+    assert "`sbatch`" in (out.notice or ""), out.notice
+    assert len(w.login.commands) == sent
+
+
+@pytest.mark.parametrize("command", ["sbatch job.sh", "f(){ sbatch job.sh; }; f"], ids=["direct", "in_a_function"])
+@pytest.mark.parametrize("agent", [COORD, W1], ids=["coordinator", "worker"])
+async def test_a_hand_submit_over_login_shell_is_refused_while_a_swarm_is_open(tmp_path, monkeypatch, agent, command):
+    g = _fake_globus(monkeypatch)
+    w = _world(tmp_path)
+    await _opened(w, g)
+    ran = _login_exec(w)
+    out = await _call(w.app, "login_shell", agent=agent, command=command)
+    assert out.exit_code != 0 and ran == [], (out, ran)                        # nothing ran over the fresh SSH
+    assert "Refused" in (out.notice or "") and "`sbatch`" in (out.notice or ""), out.notice
+
+
+async def test_with_no_swarm_open_login_shells_hand_submit_keeps_its_advisory(tmp_path, monkeypatch):
+    """A guard (green before and after): #176 unchanged where no swarm is open."""
+    _fake_globus(monkeypatch)
+    w = _world(tmp_path)
+    ran = _login_exec(w)
+    out = await _call(w.app, "login_shell", agent=W1, command="sbatch job.sh")
+    assert out.exit_code == 0 and ran == ["sbatch job.sh"], (out, ran)
+    assert "`sbatch` here submitted a scheduler job" in (out.notice or ""), out.notice
+
+
+async def test_with_no_swarm_open_run_shells_hand_submit_keeps_its_advisory(tmp_path, monkeypatch):
+    """A guard (green before and after), through the tool and its door: #176 unchanged where no swarm is open."""
+    _fake_globus(monkeypatch)
+    w = _world(tmp_path)
+    (tmp_path / "job.sh").write_text("#!/bin/bash\nhostname\n")
+    for agent in (COORD, None):
+        out = await _call(w.app, "run_shell", agent=agent, command=f"sbatch {tmp_path}/job.sh", shape="login")
+        assert out.phase == "complete" and "Submitted batch job" in out.stdout, out
+        assert "`sbatch` here submitted a scheduler job" in (out.notice or ""), out.notice
+
+
+@pytest.mark.parametrize("agent", [COORD, W1], ids=["coordinator", "worker"])
+async def test_a_free_login_command_that_names_a_submit_command_runs_in_a_swarm(tmp_path, monkeypatch, agent):
+    """A guard (green before and after): a name in an argument is not a submit."""
+    g = _fake_globus(monkeypatch)
+    w = _world(tmp_path)
+    await _opened(w, g)
+    (tmp_path / "log").write_text("qsub ran here\n")
+    out = await _call(w.app, "run_shell", agent=agent, command=f"grep qsub {tmp_path}/log", shape="login")
+    assert out.phase == "complete" and "qsub ran here" in out.stdout, out
+
+
+async def test_the_coordinators_hand_submit_refusal_names_it_and_the_way_on(tmp_path, monkeypatch):
+    g = _fake_globus(monkeypatch)
+    w = _world(tmp_path)
+    w.app.reach = True                                                         # a server started with the reach tools
+    sid = (await _opened(w, g)).swarm.swarm_id
+    out = await _call(w.app, "run_shell", agent=COORD, command="qsub job.sh", shape="login")
+    notice = out.notice or ""
+    assert out.reason == "swarm_open" and "`qsub`" in notice and sid in notice, notice
+    assert "assign_node" in notice and f'cancel("{sid}")' in notice, notice
+
+
+async def test_a_workers_hand_submit_refusal_never_sends_it_to_the_coordinator(tmp_path, monkeypatch):
+    """The coordinator is refused the same submit: the refusal says so, and that work goes on a node of the swarm."""
+    g = _fake_globus(monkeypatch)
+    w = _world(tmp_path)
+    w.app.reach = True
+    sid = (await _opened(w, g)).swarm.swarm_id
+    out = await _call(w.app, "run_shell", agent=W1, command="sbatch job.sh", shape="login")
+    notice = out.notice or ""
+    assert out.reason == "swarm_worker" and "`sbatch`" in notice and sid in notice, notice
+    assert "Ask the coordinator" not in notice and "coordinator" in notice and "node" in notice, notice
+
+
+async def test_a_give_back_in_flight_as_the_job_ends_leaves_nothing_running(tmp_path, monkeypatch):
+    g = _fake_globus(monkeypatch)
+    w = pbs_world(tmp_path)
+    try:
+        sid = (await _running(w, g, monkeypatch)).swarm.swarm_id
+        h = (await _assign(w, sid, "w1")).handle
+        assert (await _on(w, W1, h, "echo hi")).phase == "complete"
+
+        async def call(cp, action, args, *, timeout=10.0):
+            if action == "status":                     # the job ends meanwhile; the loop closes the swarm
+                other = _ledger()
+                other.finish_swarm(sid, reason="its job ended on its own (exit 0)")
+                other.close()
+                raise TimeoutError()
+            raise AssertionError(action)
+
+        monkeypatch.setattr(w.exchange, "call", call)
+        out = await _as(w.app, W1, "cancel", id=h)
+        nodes = [(n["state"], n["running"]) for n in _ledger().swarm_nodes(sid)]
+        assert nodes == [("ended", 0)] * len(nodes), nodes
+        assert out.status == "down" and "assign_node" not in (out.notice or ""), out
+        assert "ended with the swarm's job" in (out.notice or ""), out.notice
+        assert len(_releases(sid)) == 1, _releases(sid)
+    finally:
+        _reset_all(w)
+
+
+async def test_a_result_delivered_as_the_job_ended_is_never_reported_lost(tmp_path, monkeypatch):
+    g = _fake_globus(monkeypatch)
+    w = pbs_world(tmp_path)
+    try:
+        sid = (await _running(w, g, monkeypatch)).swarm.swarm_id
+        h = (await _assign(w, sid, "w1")).handle
+        out = await _on(w, W1, h, "sleep 2; echo done")
+        assert out.phase == "running", out
+        real = w.exchange.call
+
+        async def call(cp, action, args, *, timeout=10.0):
+            got = await real(cp, action, args, timeout=timeout)
+            if action == "poll":                       # the job ends just as the poll's answer comes back
+                other = _ledger()
+                other.finish_swarm(sid, reason="its job ended on its own (exit 0)")
+                other.close()
+            return got
+
+        monkeypatch.setattr(w.exchange, "call", call)
+        first = await _as(w.app, W1, "poll_task", task_id=out.task_id, wait=10)
+        assert first.phase == "complete" and first.stdout == "done\n", first   # delivered
+        again = await _as(w.app, W1, "poll_task", task_id=out.task_id)
+        assert "no result" not in (again.notice or ""), again                   # never said lost afterwards
+    finally:
+        _reset_all(w)

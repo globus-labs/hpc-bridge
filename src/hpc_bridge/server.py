@@ -1575,11 +1575,19 @@ async def _swarm_refusal(app: AppCtx, agent: Agent) -> tuple[str, str] | None:
     return swarm.spend_refusal(app, agent)
 
 
-async def _billed_shell(command: str, shape: str, confirm_spend: bool) -> bool:
-    """Whether a run_shell call (no node) is a billed path: a yes to a hand submit (confirm_spend), the billed block's
-    shape, or a scheduler job the command starts by hand (sbatch, qsub, salloc; srun from the login node). Anything
-    else on the login shape is free."""
-    return confirm_spend or shape == DEFAULT_SHAPE or await _detect_submission(command, shape) is not None
+async def _swarm_door(app: AppCtx, agent: Agent, command: str, shape: str,
+                      confirm_spend: bool = False) -> tuple[str, str] | None:
+    """A shell call's door while a swarm is open (run_shell with no node; login_shell, as the login shape): its billed
+    paths are refused at once, before any spend question — the block's shape, a yes (confirm_spend), and a scheduler
+    job the command submits by hand, read as the swarm's node guard reads it (`swarm_nodes.hand_submit`: the bodies of
+    the functions it defines too), the refusal naming it (`swarm.submit_refusal`). (reason, notice), or None: no swarm
+    open for this agent — a hand submit then keeps #176's advisory —, or a free login-shape command."""
+    got = await _swarm_refusal(app, agent)
+    if got is None or shape == DEFAULT_SHAPE:
+        return got
+    if (sub := await swarm_nodes.hand_submit(command, inside_job=shape != "login")) is not None:
+        return swarm.submit_refusal(app, agent, sub) or got
+    return got if confirm_spend else None
 
 
 def _another_agents_yes_status(app: AppCtx, rt: ShapeRuntime) -> EndpointStatus:
@@ -3430,7 +3438,7 @@ async def teardown_endpoint(ctx: Context, jobs: Literal["cancel", "keep"] | None
                                                 "teardown_endpoint"))
 
 
-async def _login_shell(app: AppCtx, command: str) -> LoginShellResult:
+async def _login_shell(app: AppCtx, command: str, agent: Agent = IMPLICIT) -> LoginShellResult:
     # No lock: read-only login-node command, independent of the provision/runner state machine.
     login_exec = getattr(app.facility, "login_exec", None)
     if login_exec is None and not _has_login_shape(app):
@@ -3442,6 +3450,8 @@ async def _login_shell(app: AppCtx, command: str) -> LoginShellResult:
         )
     if login_exec is None:
         return LoginShellResult(exit_code=1, notice=_no_facility_notice(app))
+    if (refused := await _swarm_door(app, agent, command, "login")) is not None:   # a hand submit in a swarm: never run
+        return LoginShellResult(exit_code=1, notice=refused[1])
     sub = await _detect_submission(command, "login")  # the same login node, over SSH: a job submitted here is billed
     gate = jobmode.gate_envelope(app, sub)
     if gate is not None:   # review A6: a fresh SSH runs outside the hold — the envelope's jobs go through run_shell
@@ -3475,7 +3485,8 @@ async def login_shell(command: str, ctx: Context) -> LoginShellResult:
     on an MFA facility can force a re-auth. SSH is meant to be a one-time bootstrap, not a
     channel. Only available for an SSH facility (a catalog machine via HPC_BRIDGE_MACHINE or
     connect_facility), not local dev."""
-    res = await _heartbeat(ctx, _login_shell(ctx.request_context.lifespan_context, command), "login_shell")
+    res = await _heartbeat(ctx, _login_shell(ctx.request_context.lifespan_context, command, resolve_agent(ctx)),
+                           "login_shell")
     return dispatch.for_agent(res)  # the agent gets each stream's marked end
 
 
@@ -3973,8 +3984,7 @@ async def run_shell_reach(
         app, agent = ctx.request_context.lifespan_context, resolve_agent(ctx)
         if node is not None:
             return await swarm_nodes.node_shell(app, agent, node, command, session_id, shape, confirm_spend)
-        got = await _swarm_refusal(app, agent)
-        if got is not None and await _billed_shell(command, shape, confirm_spend):
+        if (got := await _swarm_door(app, agent, command, shape, confirm_spend)) is not None:
             return _refused_shell(app, shape, got[1], got[0])   # a billed path in a swarm: refused at once
         if agent.foreign(session_id):
             return _foreign_session_outcome(app, shape)
