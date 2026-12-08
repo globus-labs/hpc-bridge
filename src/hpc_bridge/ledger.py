@@ -768,6 +768,9 @@ _ADDED_COLUMNS = {"batch": [("owner_start", "text"), ("want_at", "real"),
                   # confirmed (JSON [{counterpart, host, began, read_at}]): a read takes a message off the exchange, so
                   # what it read is kept here until its counterpart answers (`swarm_nodes._adopt`)
                   "swarm_node": [("said", "text")],
+                  # (the Aurora pilot, 2026-12-08) when a command still recorded on a node — its outcome never reached
+                  # its agent — was settled as ended with its swarm's job (`finish_swarm`): its poll says so, no result
+                  "swarm_request": [("ended_at", "real")],
                   # the asking server's pid namespace (Linux: /proc/self/ns/pid) — a pid of another namespace sharing
                   # the state dir is never read here as gone (the restart block review's liveness nit) — and its
                   # machine's stable identity (review round 2: never the hostname, which a laptop's network changes)
@@ -1866,13 +1869,17 @@ class Ledger:
         """Close a swarm — or, while a job of it may still bill (its job id, or a submit in flight), mark it `closing`
         with its stop owed: `qdel_due` (swarm_sched.end_job ends the job and closes the swarm once the scheduler lists
         the job no more), or with `drain_at` (its deadline, D15) `drain_due` from then — TERM, the grace, then the job
-        ends (swarm_sched.run_stops). Either way its tokens are deleted and its handles retired."""
+        ends (swarm_sched.run_stops). Either way its tokens are deleted and its handles retired. Its `swarm.close`
+        event is written once, when its close is decided (`_closes`): a later path that ends what was decided (a drain's
+        end, the user's close of a closing swarm, a qdel sent again) writes none."""
         r = c.execute("select job_id, state from swarm where id = ?", (swarm_id,)).fetchone()
         if r is None or r["state"] == "closed":
             return
+        drains = False
         if r["job_id"] and r["state"] != "closing" and drain_at is not None and r["job_id"] != "submitting":
             c.execute("update swarm set state = 'closing', close_reason = coalesce(close_reason, ?), "
                       "stop = 'drain_due', stop_at = ?, stop_step_at = null where id = ?", (reason, drain_at, swarm_id))
+            drains = True
         elif r["job_id"] and r["state"] != "closing":   # its stop's time too, as a drain's (an abort's job reads by it)
             c.execute("update swarm set state = 'closing', close_reason = coalesce(close_reason, ?), "
                       "stop = 'qdel_due', stop_at = ? where id = ?", (reason, at, swarm_id))
@@ -1882,10 +1889,33 @@ class Ledger:
             c.execute("update swarm_confirm set exchange_token = null where swarm_id = ?", (swarm_id,))
             self._close_swarm_envelopes(c, swarm_id, at)
         c.execute("update swarm_confirm set id_token = null where swarm_id = ?", (swarm_id,))
-        c.execute("update swarm_handle set released_at = ?, released_why = ? where swarm_id = ? and released_at "
-                  "is null", (at, "the swarm closed", swarm_id))
+        self._retire_handles(c, swarm_id, "drained with the swarm" if drains else "ended with the swarm", at)
+        self._closes(c, swarm_id, r["state"], reason, at)
+
+    @staticmethod
+    def _closes(c: sqlite3.Connection, swarm_id: str, was: str | None, reason: str, at: float) -> None:
+        """The swarm's one `swarm.close` event: written only as it leaves `requested` or `open` — the moment its close
+        is decided, whichever path decides it (the pilot of 2026-12-08: a drain wrote it twice, a job that ended on its
+        own none)."""
+        if was in ("requested", "open"):
+            c.execute("insert into event (at, batch_id, kind, data) values (?,?,?,?)",
+                      (at, swarm_id, "swarm.close", json.dumps({"reason": reason})))
+
+    @staticmethod
+    def _release_event(c: sqlite3.Connection, h: sqlite3.Row, why: str, at: float) -> None:
+        """A handle retired: `swarm.release`, beside its `swarm.assign` (a node given back and given again reads as
+        assign, release, assign)."""
         c.execute("insert into event (at, batch_id, kind, data) values (?,?,?,?)",
-                  (at, swarm_id, "swarm.close", json.dumps({"reason": reason})))
+                  (at, h["swarm_id"], "swarm.release",
+                   json.dumps({"handle": h["handle"], "node": h["idx"], "worker": h["worker"], "why": why})))
+
+    def _retire_handles(self, c: sqlite3.Connection, swarm_id: str, why: str, at: float) -> None:
+        """Every handle of the swarm still live, retired with it (`why`: what retired it), each logged."""
+        for h in c.execute("select * from swarm_handle where swarm_id = ? and released_at is null",
+                           (swarm_id,)).fetchall():
+            c.execute("update swarm_handle set released_at = ?, released_why = ? where handle = ?",
+                      (at, why, h["handle"]))
+            self._release_event(c, h, why, at)
 
     def _close_lapsed(self, c: sqlite3.Connection, at: float) -> None:
         """Close every open swarm whose time is up (and delete its token), whichever server opened it: a swarm's time
@@ -2050,18 +2080,25 @@ class Ledger:
             return True
 
     def finish_swarm(self, swarm_id: str, *, reason: str, now: float | None = None) -> None:
-        """A closing swarm whose job the scheduler lists no more (or that never had one): closed."""
+        """A swarm whose job the scheduler lists no more (or that never had one): closed. Its job has ended, so what was
+        still recorded on its nodes ended with it: each node `ended` with nothing running, and each command whose
+        outcome never reached its agent settled as ended with the job (`swarm_request.ended_at`: a later poll says so,
+        with no result). A swarm closed here straight from `open` — its job ended on its own, its submit failed — has
+        its close decided here, so its `swarm.close` event is written here (`_closes`)."""
         at = time.time() if now is None else now
         with self._tx(immediate=True) as c:
+            r = c.execute("select state from swarm where id = ?", (swarm_id,)).fetchone()
             c.execute("update swarm set state = 'closed', closed_at = ?, "
                       "close_reason = coalesce(close_reason, ?) where id = ? and state != 'closed'",
                       (at, reason, swarm_id))
             c.execute("update swarm_confirm set id_token = null, exchange_token = null where swarm_id = ?",
                       (swarm_id,))
-            c.execute("update swarm_handle set released_at = ?, released_why = ? where swarm_id = ? and "
-                      "released_at is null", (at, "the swarm closed", swarm_id))
-            c.execute("update swarm_node set state = 'ended' where swarm_id = ?", (swarm_id,))
+            self._retire_handles(c, swarm_id, "ended with the swarm's job", at)
+            c.execute("update swarm_node set state = 'ended', running = 0 where swarm_id = ?", (swarm_id,))
+            c.execute("update swarm_request set ended_at = ? where returned = 0 and ended_at is null and handle in "
+                      "(select handle from swarm_handle where swarm_id = ?)", (at, swarm_id))
             self._close_swarm_envelopes(c, swarm_id, at)
+            self._closes(c, swarm_id, None if r is None else r["state"], reason, at)
 
     @staticmethod
     def _close_swarm_envelopes(c: sqlite3.Connection, swarm_id: str, at: float) -> None:
@@ -2175,18 +2212,24 @@ class Ledger:
                 c.execute(f"update swarm_handle set {', '.join(f'{k} = ?' for k in fields)} where handle = ?",
                           (*fields.values(), handle))
 
-    def release_swarm_handle(self, handle: str, *, why: str, now: float, node_state: str = "free") -> None:
-        """A handle given back: retired (a later call with it is refused), its node back to the pool."""
+    def release_swarm_handle(self, handle: str, *, why: str, now: float, node_state: str = "free",
+                             running: int = 0) -> bool:
+        """A handle given back (`why`: by whom): retired (a later call with it is refused), its node back to the pool
+        with its `node_state` and `running` count (a draining node's commands still run until the grace) — in ONE
+        transaction, so another process's close never finds the count half-written (review round 2) —, logged
+        (`swarm.release`). True when this call retired it; False for one already retired — by a close, the swarm's job
+        ending, or another give-back, while this one was on its way — which is left as it is."""
         with self._tx(immediate=True) as c:
             h = c.execute("select * from swarm_handle where handle = ?", (handle,)).fetchone()
-            if h is None:
-                return
-            c.execute("update swarm_handle set released_at = coalesce(released_at, ?), released_why = "
-                      "coalesce(released_why, ?) where handle = ?", (now, why, handle))
-            c.execute("update swarm_node set handle = null, worker = null, running = 0, state = case when state in "
+            if h is None or h["released_at"] is not None:
+                return False
+            c.execute("update swarm_handle set released_at = ?, released_why = ? where handle = ?", (now, why, handle))
+            c.execute("update swarm_node set handle = null, worker = null, running = ?, state = case when state in "
                       "('assigned', 'draining') then ? else state end where swarm_id = ? and idx = ? and handle = ?",
-                      (node_state, h["swarm_id"], h["idx"], handle))
+                      (running, node_state, h["swarm_id"], h["idx"], handle))
             c.execute("update swarm_request set returned = 1 where handle = ?", (handle,))
+            self._release_event(c, h, why, now)
+            return True
 
     def pending_request(self, handle: str, session: str, command: str) -> dict[str, Any] | None:
         """The command's request still waiting for its outcome to reach the agent (the dedup window)."""

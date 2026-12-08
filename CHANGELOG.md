@@ -61,6 +61,57 @@ installed plugin only when that version changes); git tags mark releases.
   and admission read each job's own row — and only the ledger listing (`status()` with no id) shows them. Unchanged;
   stated in the vault.
 
+- **Five small swarm items the Aurora pilot of 2026-12-08 found** (vault `Planned/Agent swarms.md` §13 "Phase 5, the
+  pilot's small findings", `Modules/swarm_nodes.md`, `swarm_sched.md`, `swarm.md`, `server.md`, `ledger.md`; proofs
+  `tests/test_swarm_pilot.py`, 50 tests: 17 red on aa1782e with 13 guards green before and after; review round 1's
+  10 red on 0f10c86, with 4 guards; review round 2's 5 red on 912e155, with 1 guard).
+  - **G6, a billed call in a swarm is refused at once, never asked first.** While a swarm was open, `run_shell` with no
+    node answered the block's spend question and the refusal came only at the yes, so an agent could ask the user to
+    approve a block that would then be refused. Old → new, for the coordinator (`swarm_open`) and every agent of the
+    swarm (`swarm_worker`):
+    - `run_shell(command=…)` (compute shape, no node) and `reset_session()` on the compute shape: `needs_confirmation`
+      → `refused`. Also on a block confirmed and warm before the swarm opened, where a command, or a reset, ran →
+      `refused`: the swarm's budget is the only one while it is open.
+    - A scheduler job submitted by hand (sbatch, qsub, salloc; srun from the login node), read as the swarm's node
+      guard reads it — in command position, the bodies of the functions the command defines too
+      (`swarm_nodes.hand_submit`; review round 1: a submit inside a function slipped a weaker reading): over
+      `run_shell(…, shape="login")` with no envelope open, ran with #176's advisory → `refused`; over `login_shell`,
+      ran with the advisory → refused (exit code 1, nothing run over the fresh SSH). The refusal names the submit it
+      found, and says the coordinator is refused it too (a worker's said "Ask the coordinator") and that work goes on
+      a node of the swarm.
+    - Each is refused at the tool's door (`server._swarm_door`), as `ensure_endpoint_up`, `submit_job`, `run_batch`,
+      `open_campaign` and `export_handoff` already were. A free login-shape command still runs, one that only names a
+      scheduler command (`grep qsub log`) included, and with no swarm open a hand submit keeps #176's advisory
+      unchanged.
+    - The swarm's doors fail closed (review round 2): a command whose reading fails (the executor shutting down, a
+      lexer surprise) is refused there, saying it could not be read — at the login door and by a node's guard
+      (`node_submit`) — never run unread. Outside a swarm, #176's reading stands as it was.
+  - **`swarm.close` is written exactly once, on every close path**, when the close is decided (the swarm leaves
+    `requested` or `open`: `Ledger._closes`). Old → new: the coordinator-gone drain (D14), two events in one second →
+    one; a job that ended on its own (the dead-man), and a failed submit, none → one; the user's `hpc-bridge close` of
+    a draining swarm, a second event → none; the coordinator's abort, one (unchanged).
+  - **A new event, `swarm.release`** (`{handle, node, worker, why}`), whenever a handle retires: its worker's or the
+    coordinator's `cancel("hnd-…")`, and each live handle a close retires. A node given back and given again now
+    reads assign, release, assign — it read as two assigns of one worker to one node. A handle given back twice is
+    logged once. A give-back whose handle a close or the job's end retired on its way (review round 1) records nothing
+    more: old → new, the node `ended` with `running 1` and "draining … can be given again with assign_node" → the node
+    untouched (`running 0`) and "retired meanwhile, ended with the swarm's job: swarm … is closed"
+    (`Ledger.release_swarm_handle` says whether it retired the handle). Two give-backs of one node at once in an open
+    swarm (its worker's and the coordinator's; review round 2): the later answers `down`, "already given back (given
+    back by the coordinator)" — never that the swarm's job is being ended. A give-back of an already retired handle
+    names what retired it ("already given back" → "already given back (…)"). A draining node's `running` is written
+    in the give-back's own transaction, so another process's close never leaves it `ended` with `running 1`.
+  - **A command still recorded when the swarm's job ends is settled with the job** (`Ledger.finish_swarm`). Old → new:
+    the job's nodes read `ended` with `running 1` (a command the dead-man killed with the job) → `running 0`; the
+    command's record gains `swarm_request.ended_at` (a new column, added on open); `poll_task("hnd-….n")` on it,
+    `refused` (`swarm_closed`, "its nodes take no more commands") → `failed`, no exit code and no output, naming the
+    swarm, its job and why it ended, with nothing asked of the gone node. A result that reached its agent as the job
+    ended is never reported lost afterwards (review round 1).
+  - **A retired handle says what retired it.** `swarm_handle.released_why`, and the `node_released` refusal that
+    quotes it: "given back (drain)" / "given back (abort)" → "given back by its worker" or "given back by the
+    coordinator"; "the swarm closed" → "drained with the swarm", "ended with the swarm" (ended at once) or "ended with
+    the swarm's job" (the job ended with the swarm open).
+
 ### Changed
 - **`hpc-bridge confirm swm-…` is a styled screen** (the user's mockup of 2026-12-08; vault `Modules/confirm.md`;
   proofs `tests/test_confirm_screen.py`, 19 tests red on aa1782e and review round 1's 10 red on 5615fb1). Rich is a
