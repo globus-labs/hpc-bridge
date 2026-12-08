@@ -33,6 +33,18 @@ installed plugin only when that version changes); git tags mark releases.
     row was its earlier run, ended before the open, was not listed; now its next run holds a full walltime. This also
     commits a requeued job's next run, which had counted nowhere before this release (committed 0, now its walltime).
   - A PBS job that ended with no `obittime` is dated by its `mtime`: before the round it counted in every envelope.
+  - **A PBS read cuts only where it shows its times are UTC** (review round 2; proofs
+    `tests/test_envelope_sweep_20261208_r2.py`, 5 red on d973b68 and 2 guards). A qstat that prints its own zone
+    whatever `TZ` says reads every time hours early west of UTC. With nothing running, the round-1 check trusted such
+    a read: before, a 64-node-hour job that ran inside the window was cut; now nothing is cut on it. The read shows its
+    zone by a running job whose start plus used walltime agrees with qstat's clock, or by a job hpc-bridge submitted
+    itself (submit_job's, a swarm's) whose `ctime` is not earlier than the ledger's record of it. With neither, no
+    window, and the user's ended jobs in qstat's history count (over, never under): a first proposal on PBS with
+    nothing running and no job of hpc-bridge's in that history holds them again, as before this release.
+  - The Slurm read's clock is its own last line: before, a job named `HPCB_CLOCK=9999999999` was taken for it and
+    every ended job was cut; now it is never read.
+  - A task on its way out (COMPLETING in squeue) is not held as a run squeue shows: before, beside a RUNNING task
+    sacct had not recorded, an array read 8.0 committed; now 4.0.
 - **Excluded ids match by base id, however written.** The swarm's baseline keeps the user's jobs as qselect prints
   them (`9180854.aurora-pbs-0001.hostmgmt.cm.aurora.alcf.anl.gov`) and the meter's rows carry `9180854`, so the
   excluded, held decoy was counted (0.0833 committed); a user's `exclude_jobs` of the id `qstat -f` prints never took on

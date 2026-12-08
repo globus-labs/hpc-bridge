@@ -476,6 +476,14 @@ def _ended_blocks(jobs: list[dict[str, Any]], envs: list[dict[str, Any]], now: f
             if j.get("source") == "pool_block" and j.get("native_id") and j["envelope_id"] not in admitting}
 
 
+def _recorded(jobs: list[dict[str, Any]]) -> dict[str, float]:
+    """The jobs hpc-bridge submitted itself (submit_job's, a swarm's), by base id, to when the ledger recorded each —
+    before its qsub: what `meter.vouch` checks a PBS read's zone by. (An adopted job is recorded after its submit, and a
+    block's reservation before a pilot the endpoint submits when it will: neither is one.)"""
+    return {_base(j["native_id"]): float(j["created_at"]) for j in jobs
+            if j.get("native_id") and (j.get("source") or "submit_job") in ("submit_job", "swarm")}
+
+
 async def tick(app: AppCtx, *, envelope_ids: list[str] | None = None, also_known: set[str] | None = None,
                wait_s: float = 0.0) -> Tick:
     """One meter reading of this facility's envelopes (or `envelope_ids`): ONE login-shape call, then every ledger job
@@ -514,6 +522,7 @@ async def tick(app: AppCtx, *, envelope_ids: list[str] | None = None, also_known
                                   or "the login shape did not answer"), busy=busy)
     view = meter.parse_pbs(raw) if sched == "pbs" else meter.parse_slurm(raw)
     now = _now()
+    meter.vouch(view, _recorded(jobs), now)   # a PBS read's zone, shown by a job of ours (`meter.window` needs it)
     t = Tick(True)
     _link_block(app, led, jobs)
     if view.ok:
@@ -1406,6 +1415,7 @@ async def _held_now(app: AppCtx, accounts: list[str], exclude: list[str], horizo
         return False, [], raw.strip()[-200:] or "the login shape did not answer"
     view = meter.parse_pbs(raw) if sched == "pbs" else meter.parse_slurm(raw)
     read_at = _now()
+    meter.vouch(view, _recorded(ledgered), read_at)
     since = meter.window(view, read_at, read_at)   # the envelope opens now at the earliest: nothing ended before counts
     meter.journal_tick(envelope_id=None, jobs=0, sacct_calls=view.calls, source=view.source)
     if not view.ok:

@@ -106,9 +106,12 @@ async def test_a_fast_laptop_drops_nothing_that_ran_after_the_open_on_pbs(pbs, m
                               end_time=opened + 90)
     pbs.sched.add_job(name="old", state="FAILED", queue="workq", timelimit_min=60, start_time=opened - 7200,
                       end_time=opened - 3600)
+    # a job running shows the read's zone (review round 2: a PBS read with nothing to show it cuts nothing)
+    running = pbs.sched.add_job(name="running", state="RUNNING", queue="workq", timelimit_min=120,
+                                start_time=real - 1800)
     t = await jobs.tick(pbs.app, envelope_ids=[EID])
     assert t.ok, t.error
-    assert _listed(led) == [quick], _listed(led)                              # the old one is still left out
+    assert sorted(_listed(led)) == sorted([quick, running]), _listed(led)    # the old one is still left out
 
 
 async def test_a_fast_laptop_drops_nothing_that_ran_after_the_open_on_slurm(world, monkeypatch):  # noqa: F811

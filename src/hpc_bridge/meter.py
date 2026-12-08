@@ -53,6 +53,9 @@ CLOCK_TOLERANCE_S = 60.0
 # A running PBS job's start plus its used walltime lies near qstat's clock (PBS counts the walltime in steps); further
 # off, its times did not read as UTC (a qstat printing its own zone, whatever TZ says)
 USED_LAG_S = 1800.0
+# A job of hpc-bridge's own is created by its qsub, after the ledger recorded it: a `ctime` that reads more than this
+# before that record (on the scheduler's clock) did not read as UTC — every zone west of UTC is hours off (`vouch`)
+VOUCH_TOLERANCE_S = 600.0
 # squeue's states of a job on its way out: its run has ended
 _LEAVING = frozenset({"COMPLETING", "STAGE_OUT"})
 # %r: a pending job's reason — sacct's Reason says `None` for a job a site limit holds (live 2026-11-01:
@@ -153,6 +156,7 @@ class Row:
     # when an ended job (or task) ended, as the scheduler says it (PBS's obittime, sacct's End); None while it is live,
     # or when no end can be read
     ended_at: float | None = None
+    created: float | None = None   # PBS: its ctime, when the server created it (`vouch`)
 
 
 def base_id(native: Any) -> str:
@@ -175,6 +179,7 @@ class SchedView:
     reasons: dict[str, str] = field(default_factory=dict)
     queued: dict[str, tuple[float | None, float | None]] = field(default_factory=dict)   # base -> squeue (limit, cpus)
     units: dict[str, int] = field(default_factory=dict)          # base -> squeue lines that are one job or one task
+    leaving: dict[str, int] = field(default_factory=dict)        # base -> those of them on their way out (_LEAVING)
     partitions: dict[str, str] = field(default_factory=dict)     # base -> squeue %P
     # base -> what a caller read for a job squeue lists and sacct does not (an array none of whose tasks has started;
     # one slurmdbd has not recorded yet): {"rate": billing per task, "limit_s": …, "name": …} — its billing, never
@@ -190,6 +195,9 @@ class SchedView:
     # the scheduler side's clock at this read (CLOCK_MARK; PBS: qstat's `timestamp`) — None when it was not read, or
     # when the read's times did not read true against it (`_trust_clock`): then `window` cuts nothing on this read
     clock: float | None = None
+    # the read's times are SHOWN to read true against `clock`: Slurm's always (epochs, no zone); PBS's only where a
+    # running job (`_trust_clock`) or a job of hpc-bridge's own (`vouch`) shows it on this read. `window` needs it
+    verified: bool = False
 
 
 def tres(spec: str, key: str) -> float | None:
@@ -289,6 +297,8 @@ def parse_slurm(out: str) -> SchedView:
             v.pending[base] = v.pending.get(base, 0) + range_count(task)
         else:
             v.units[base] = v.units.get(base, 0) + 1
+            if cols[1] in _LEAVING:
+                v.leaving[base] = v.leaving.get(base, 0) + 1
         if len(cols) > 4 and base not in v.queued:
             try:
                 sq_cpus: float | None = float(cols[4])
@@ -303,9 +313,12 @@ def parse_slurm(out: str) -> SchedView:
             v.names.setdefault(base, "|".join(cols[7:]))
         prev = v.live.get(base)
         v.live[base] = cols[1] if prev is None or cols[1] == "RUNNING" else prev
-    if v.ok and (m := re.search(rf"{CLOCK_MARK}(\d+)", out)):
-        v.clock = float(m.group(1))
+    # the clock is the command's own line, the last of its kind: a job's name may carry the mark too (review round 2)
+    clocks = re.findall(rf"^{CLOCK_MARK}(\d+)$", out, re.M)
+    if v.ok and clocks:
+        v.clock = float(clocks[-1])
         _trust_clock(v, [])
+        v.verified = v.clock is not None   # its ends are epochs: no time zone to show
     return v
 
 
@@ -318,7 +331,8 @@ def _trust_clock(v: SchedView, running: list[tuple[float, float]]) -> None:
     """Keep the read's clock only while its times read true against it: no end, and no running job's start, after it
     (beyond CLOCK_TOLERANCE_S), and no running job (`running`: start, used walltime — PBS's) whose start plus its used
     walltime lies more than USED_LAG_S from it. A PBS time printed in another zone than UTC reads hours early (west)
-    or late (east): an early end would drop a job that ran after the open, so that read cuts nothing (`window`)."""
+    or late (east): an early end would drop a job that ran after the open, so that read cuts nothing (`window`). This
+    only ever takes trust away; what SHOWS a PBS read's zone is a running job that passes it, or `vouch`."""
     if v.clock is None:
         return
     late = v.clock + CLOCK_TOLERANCE_S
@@ -331,10 +345,25 @@ def window(view: SchedView, opened_at: float, read_at: float) -> float | None:
     """`unledgered`'s `since` for an envelope opened at `opened_at` (this machine's clock): its open on the scheduler's
     clock, less WINDOW_MARGIN_S. The two clocks' difference is this read's: `read_at` (this machine's clock once the
     read came back) less the scheduler side's clock during it — the larger of what it can be, so the cut is never
-    later than the open. None — no window, everything counts — when the read has no clock it trusts."""
-    if view.clock is None:
+    later than the open. None — no window, everything counts — unless the read has a clock it trusts AND shows its
+    times read true against it (`verified`: on PBS, a running job or a job of hpc-bridge's own; review round 2: a
+    qstat printing its own zone with nothing running had cut a 64-node job that ran inside the window)."""
+    if view.clock is None or not view.verified:
         return None
     return opened_at - (read_at - view.clock) - WINDOW_MARGIN_S
+
+
+def vouch(view: SchedView, recorded: dict[str, float], read_at: float) -> None:
+    """Show a PBS read's zone by a job of hpc-bridge's own in it: `recorded` maps its base id to when the ledger
+    recorded it (this machine's clock), which was before its qsub created it. So its `ctime`, on the scheduler's clock,
+    is never earlier than that record (`read_at` less the read's clock: the larger difference the read allows); one
+    that reads no more than VOUCH_TOLERANCE_S earlier shows the read's times read as UTC. West of UTC every time reads
+    hours early, and nothing is shown; east of UTC every time reads late, which only makes the window cut less."""
+    if view.clock is None or view.verified:
+        return
+    skew = read_at - view.clock
+    view.verified = any(r.created is not None and r.created >= t - skew - VOUCH_TOLERANCE_S
+                        for base, t in recorded.items() for r in view.rows.get(base, []))
 
 
 def _pbs_secs(hms: Any) -> float | None:
@@ -438,10 +467,12 @@ def parse_pbs(out: str) -> SchedView:
             reason=("held" if st == "H" else (str(j.get("comment") or "") or None)),
             cpus=float(ncpus) if isinstance(ncpus, int | float) else None,
             nodes=float(rl["nodect"]) if isinstance(rl.get("nodect"), int | float) else None,
-            started=bool(j.get("stime")) or elapsed > 0, ended_at=ended_at))
+            started=bool(j.get("stime")) or elapsed > 0, ended_at=ended_at, created=utc_epoch(j.get("ctime"))))
     if isinstance(data.get("timestamp"), int | float):   # qstat's own clock (an epoch: no zone in it)
         v.clock = float(data["timestamp"])
         _trust_clock(v, running)
+        # its times are shown to read as UTC only by a running job that passed (else, maybe, by `vouch`)
+        v.verified = v.clock is not None and bool(running)
     return v
 
 
@@ -588,8 +619,8 @@ def unledgered(view: SchedView, known: set[str], excluded: set[str], *, accounts
         if accounts and any(r.account and r.account not in accounts for r in rows):
             continue
         ran = [r for r in rows if since is None or r.ended_at is None or r.ended_at >= since]
-        unseen = (view.units.get(base, 0) if view.live.get(base) not in (None, *_LEAVING)
-                  and all(r.state in _ENDED for r in ran) else 0)   # squeue's runs of it that no sacct row shows live
+        # squeue's runs of it, not on their way out, that no sacct row shows live
+        unseen = (view.units.get(base, 0) - view.leaving.get(base, 0)) if all(r.state in _ENDED for r in ran) else 0
         if not ran and not unseen and not view.pending.get(base):
             continue   # every run of it ended before the envelope opened, and squeue lists nothing more of it
         ch = co = 0.0

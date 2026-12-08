@@ -87,14 +87,18 @@ async def test_a_swarms_envelope_is_not_charged_for_the_users_pbs_history(tmp_pa
 
 
 async def test_a_jobs_proposal_on_pbs_counts_none_of_the_users_history(pbs):  # noqa: F811
-    """Red on aa1782e: the proposal's cap held a job that had ended two days before (4 billing units), besides the job."""
+    """Red on aa1782e: the proposal's cap held a job that had ended two days before (4 billing units), besides the job.
+    (Review round 2: a PBS read cuts only where it shows its time zone — here a job of the user's runs and does; with
+    nothing to show it, the history is held: tests/test_envelope_sweep_20261208_r2.py.)"""
     now = time.time()
-    pbs.sched.add_job(name="old", state="COMPLETED", nodes=1, queue="workq", timelimit_min=60,
-                      start_time=now - 2 * 86400 - 3600, end_time=now - 2 * 86400)
+    old = pbs.sched.add_job(name="old", state="COMPLETED", nodes=1, queue="workq", timelimit_min=60,
+                            start_time=now - 2 * 86400 - 3600, end_time=now - 2 * 86400)
+    running = pbs.sched.add_job(name="running", state="RUNNING", nodes=1, queue="workq", timelimit_min=60,
+                                start_time=now - 1800)
     out = await _submit(pbs.app, command="sleep 60", partition="workq")
     assert out.phase == "needs_confirmation" and out.reason == "envelope_needed", out
-    assert out.envelope.cap == pytest.approx(out.terms.worst_case), (out.envelope, out.terms)
-    assert "Already held" not in (out.notice or ""), out.notice
+    assert running in (out.notice or "") and old not in (out.notice or ""), out.notice
+    assert out.envelope.cap == pytest.approx(out.terms.worst_case + 4 + 0.07, abs=0.011), (out.envelope, out.terms)
 
 
 async def test_on_slurm_a_later_envelope_is_not_charged_for_a_job_that_ended_before_it_opened(world):  # noqa: F811

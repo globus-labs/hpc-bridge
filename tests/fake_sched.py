@@ -26,7 +26,7 @@ sbatch/qsub is refused), `no_receipt` (the next sbatch or qsub exits 0 printing 
 before it reads the state: a submit in flight), `qselect_fail` (qselect cannot reach the server, rc 1, while set),
 `qstat_tz` (qstat prints its times in that zone whatever TZ says, as a site's qstat might). sacct honours `-S` (a
 `now-<seconds>` or a time: a job that ended before it is not listed) and prints `End` as an epoch under
-SLURM_TIME_FORMAT=%s; a PBS job with `mtime` (epoch) shows it. PBS: `cancel_lag` keeps a qdel'd running job listed as exiting (`E`)
+SLURM_TIME_FORMAT=%s; a PBS job shows its `ctime` (its submit) and, with `mtime` (epoch), that. PBS: `cancel_lag` keeps a qdel'd running job listed as exiting (`E`)
 for that many qstat reads; a job with `start_time` (epoch) shows it as `stime`, as qstat -f does, and its used walltime
 runs from it to its `end_time` (set when it is cancelled here, or by the test that ends it), else to now — the world's
 clock when the command's environment carries it (`HPCB_TEST_NOW`), else this machine's.
@@ -667,6 +667,7 @@ def _pbs_job(j: dict[str, Any], task: Any = None) -> dict[str, Any]:
         # `no_used`: PBS lists it with no used walltime (a force-deleted job, say)
         "resources_used": {"walltime": _hms(used / 60)} if raw != "PENDING" and not j.get("no_used") else {},
         "comment": j.get("reason") or "",
+        "ctime": time.ctime(float(j["submit"])),   # when the server created it (its qsub), in the reader's zone
     }
     if j.get("start_time"):
         out["stime"] = time.ctime(float(j["start_time"]))   # as PBS prints it: `Wed Dec  2 15:31:25 2026`
