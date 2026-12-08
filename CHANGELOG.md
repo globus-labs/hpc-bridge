@@ -21,6 +21,18 @@ installed plugin only when that version changes); git tags mark releases.
     the job's worst case alone when nothing the user runs can bill.
   - Slurm, two envelopes read together: before, a job that ended between their opens was counted in both; now only in
     the one open while it ran.
+  - The cut is made on the scheduler's clock (review round 1; proofs `tests/test_envelope_sweep_20261208_r1.py`, 9 red
+    on 6480e89 — two of them only by what they read, `SchedView.clock` and `jobs._skip_filter` — and 2 guards). Each
+    read measures the two clocks' difference (the login node's `date +%s` on Slurm, qstat's `timestamp` on PBS), and
+    sacct's own `-S` is `now-<seconds>`, counted on the scheduler's clock. With this machine's clock 5 minutes fast, a
+    job that ran just after the open: before the round, dropped (a 64-node minute, 1.07 node-hours); now counted.
+  - No time zone stands between the meter and a job's end: sacct prints `End` as an epoch (`SLURM_TIME_FORMAT=%s`),
+    and a PBS read whose times do not read as UTC against qstat's own clock (an end or a running start after it, a
+    running job whose start plus used walltime is far from it) cuts nothing: everything counts on that read.
+  - A job squeue lists as live is never dropped with its ended runs: before the round, a requeued job whose only sacct
+    row was its earlier run, ended before the open, was not listed; now its next run holds a full walltime. This also
+    commits a requeued job's next run, which had counted nowhere before this release (committed 0, now its walltime).
+  - A PBS job that ended with no `obittime` is dated by its `mtime`: before the round it counted in every envelope.
 - **Excluded ids match by base id, however written.** The swarm's baseline keeps the user's jobs as qselect prints
   them (`9180854.aurora-pbs-0001.hostmgmt.cm.aurora.alcf.anl.gov`) and the meter's rows carry `9180854`, so the
   excluded, held decoy was counted (0.0833 committed); a user's `exclude_jobs` of the id `qstat -f` prints never took on

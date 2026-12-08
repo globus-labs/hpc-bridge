@@ -494,12 +494,11 @@ async def tick(app: AppCtx, *, envelope_ids: list[str] | None = None, also_known
     jobs = led.jobs(envelope_ids=[e["id"] for e in all_envs])
     env_ids = {e["id"] for e in envs}
     sched = scheduler_of(app)
-    # Slurm's read starts at the earliest envelope's open; each envelope then counts only what may have run since ITS
-    # open (`meter.unledgered`'s `since`)
-    since = min([float(e["created_at"]) for e in envs] + [float(j["created_at"]) for j in jobs
-                                                         if j["envelope_id"] in env_ids]) - meter.WINDOW_MARGIN_S
-    cmd = meter.pbs_cmd() if sched == "pbs" else meter.slurm_cmd(time.strftime("%Y-%m-%dT%H:%M:%S",
-                                                                                time.gmtime(since)))
+    # Slurm's read starts before the earliest envelope's open, on the scheduler's clock; each envelope then counts only
+    # what may have run since ITS open (`meter.window`)
+    earliest = min([float(e["created_at"]) for e in envs] + [float(j["created_at"]) for j in jobs
+                                                            if j["envelope_id"] in env_ids])
+    cmd = meter.pbs_cmd() if sched == "pbs" else meter.slurm_cmd(meter.sacct_since(earliest, _now()))
     if wait_s > 0 and (held := await _login_free(app, wait_s)) is not None:
         return Tick(False, error=_busy_words(held, wait_s), busy=True)
     try:
@@ -559,7 +558,7 @@ async def tick(app: AppCtx, *, envelope_ids: list[str] | None = None, also_known
             un = _less_excluded(_mark_session_blocks(app, meter.unledgered(
                 view, known_e, set(), accounts=accts or None, rate_of=_held_rate_of(app),
                 horizon_s=max(0.0, float(e["deadline"]) - now),
-                since=float(e["created_at"]) - meter.WINDOW_MARGIN_S)), excluded)
+                since=meter.window(view, float(e["created_at"]), now))), excluded)
         else:   # not read: the jobs it did not start keep their last count, never nothing (review B3)
             un = _less_excluded(_mark_session_blocks(app, [u for u in json.loads(e.get("unledgered") or "[]")
                                                            if _base(u.get("native_id")) not in known_e]), excluded)
@@ -1397,9 +1396,7 @@ async def _held_now(app: AppCtx, accounts: list[str], exclude: list[str], horizo
     # (an ended envelope's block is no new envelope's to leave out: `_ended_blocks`)
     known = ({_base(j["native_id"]) for j in ledgered if j.get("native_id")}
              - set(_ended_blocks(ledgered, envs, _now())))
-    since = _now() - meter.WINDOW_MARGIN_S   # the envelope opens now at the earliest: nothing ended before counts
-    cmd = meter.pbs_cmd() if sched == "pbs" else meter.slurm_cmd(time.strftime("%Y-%m-%dT%H:%M:%S",
-                                                                                time.gmtime(since)))
+    cmd = meter.pbs_cmd() if sched == "pbs" else meter.slurm_cmd(meter.sacct_since(_now(), _now()))
     try:
         out = await _login(app, cmd)
     except Exception as exc:  # noqa: BLE001 - not read: the proposal says so
@@ -1408,6 +1405,8 @@ async def _held_now(app: AppCtx, accounts: list[str], exclude: list[str], horizo
     if meter.END_MARK not in raw:
         return False, [], raw.strip()[-200:] or "the login shape did not answer"
     view = meter.parse_pbs(raw) if sched == "pbs" else meter.parse_slurm(raw)
+    read_at = _now()
+    since = meter.window(view, read_at, read_at)   # the envelope opens now at the earliest: nothing ended before counts
     meter.journal_tick(envelope_id=None, jobs=0, sacct_calls=view.calls, source=view.source)
     if not view.ok:
         return False, [], view.error or "the accounting did not answer"
@@ -2650,6 +2649,15 @@ class HandResult:
     running: bool = False   # the command has not ended (no `after` snapshot yet)
 
 
+def _skip_filter(skip: list[str]) -> str:
+    """The login node's filter that leaves out the lines of jobs whose base id is in `skip`, as the scheduler prints
+    them: PBS `123.server`, `123[].server`, `123[4].server`; Slurm `123`, `123_4` — never `1234`. (An exact match never
+    took a PBS line, so the next call read the same jobs again, never the rest.)"""
+    if not skip:
+        return "cat"
+    return "grep -vE " + " ".join("-e " + shlex.quote(f"^{re.escape(x)}([._[]|$)") for x in skip)
+
+
 async def reconcile_hand(app: AppCtx, h: dict[str, Any], *, final: bool, adopt: bool = True) -> HandResult:
     """D2 after the user's yes (round 3, the user's decision): the jobs of the user's that appeared between the
     command's two snapshots — before it, and when it ENDED (in the session dir: never at this later call, so a job the
@@ -2667,9 +2675,7 @@ async def reconcile_hand(app: AppCtx, h: dict[str, Any], *, final: bool, adopt: 
     known = sorted({_base(j["native_id"]) for j in led.jobs() if j.get("native_id")})
     excluded = set(json.loads((e or {}).get("excluded") or "[]"))
     skip = sorted(set(known) | {_base(x) for x in excluded})
-    # by base id, as the scheduler prints the line: PBS `123.server` or `123[].server`, Slurm `123` or `123_4` (an exact
-    # match never took a PBS line, so the next call read the same jobs again, never the rest)
-    filt = ("grep -vE " + " ".join("-e " + shlex.quote(f"^{re.escape(x)}([._[]|$)") for x in skip)) if skip else "cat"
+    filt = _skip_filter(skip)
     diff = '{ [ -f "$hd/before.ok" ] && [ -f "$hd/after.ok" ] && comm -13 "$hd/before" "$hd/after"; } 2>/dev/null'
     old = [x for x in led.hands(facility=facility_key(app), states=("closed",)) if x["token"] != token][:20]
     rm = "".join(f"rm -rf {row_engine.quoted_dir(_hand_dir(x))} 2>/dev/null; " for x in old)
