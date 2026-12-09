@@ -436,8 +436,8 @@ def submit_refusal(app: AppCtx, agent: Agent, submit: str | None, *, unread: str
     else:
         why = (f"Refused, nothing ran: hpc-bridge could not read the command to check it for a scheduler job "
                f"submitted by hand ({unread}). While swarm {sid} is open a command is run only once it is read: a job "
-               "submitted from it would bill outside the swarm's budget, the one the user confirmed. Send it again; "
-               "if this goes on, restart hpc-bridge.")
+               "submitted from it would bill outside the swarm's budget, the one the user confirmed. Send it again, "
+               "or write it more simply; if this goes on, restart hpc-bridge.")
     if reason == "swarm_open":
         return reason, f"{why} {_way_on(app, sid)} Free login-shape commands still run."
     nodes = ("Put the work on a node of the swarm: run_shell(node=…) on your own node, which the coordinator gives "

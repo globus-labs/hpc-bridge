@@ -2256,6 +2256,22 @@ class Ledger:
             self._release_event(c, h, why, now)
             return True
 
+    def free_drained_node(self, swarm_id: str, idx: int) -> None:
+        """A draining node free (its grace over, its commands killed) — only while it is still draining, in ONE
+        statement: never over a close (`finish_swarm`: `ended`) that landed while it was reset (the reviews of
+        2026-12-08)."""
+        with self._tx(immediate=True) as c:
+            c.execute("update swarm_node set state = 'free', running = 0 where swarm_id = ? and idx = ? and "
+                      "state = 'draining'", (swarm_id, idx))
+
+    def note_swarm_running(self, swarm_id: str, idx: int, running: int) -> None:
+        """A node's `running` count as its counterpart said — never on a node the swarm's end marked `ended` (its
+        commands ended with the job): a poll's answer can land just after another process's `finish_swarm` (the
+        reviews of 2026-12-08)."""
+        with self._tx(immediate=True) as c:
+            c.execute("update swarm_node set running = ? where swarm_id = ? and idx = ? and state != 'ended'",
+                      (running, swarm_id, idx))
+
     def pending_request(self, handle: str, session: str, command: str) -> dict[str, Any] | None:
         """The command's request still waiting for its outcome to reach the agent (the dedup window)."""
         r = self._con.execute("select * from swarm_request where handle = ? and session = ? and command = ? and "
