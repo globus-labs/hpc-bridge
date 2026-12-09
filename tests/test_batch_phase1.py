@@ -342,19 +342,28 @@ def test_remaining_walltime_end_time_cached(tmp_path):
     calls = tmp_path / "squeue-calls"
     _fake_tool(tmp_path, "squeue", f'echo "$@" >> {calls}; echo 4:00')
     end = int(time.time()) + 500
-    s1 = row_engine.task_script("true", results_dir=str(tmp_path / "rd"), index=0, attempt=1, task_walltime_s=30)
-    r1 = row_engine.parse_result(_run_wrapper(s1, {"SLURM_JOB_ID": "77", "SLURM_JOB_END_TIME": str(end)}, tmp_path).stdout)
-    assert r1 is not None and r1.job == "77" and abs(r1.remaining_s - 500) <= 3
+
+    def run(index: int, env: dict[str, str]):
+        """The wrapper's result, and the block's end it implies: its remaining walltime from its own `now` (`ended`, in
+        whole seconds by `date +%s`, read inside the run — so bracketed by the clock around the run). A loaded machine
+        can take seconds to start the wrapper: compared with the test's own clock it read 4 s short (2026-12-08)."""
+        t0 = int(time.time())
+        r = row_engine.parse_result(_run_wrapper(row_engine.task_script(
+            "true", results_dir=str(tmp_path / "rd"), index=index, attempt=1, task_walltime_s=30), env, tmp_path).stdout)
+        assert r is not None and r.remaining_s is not None and r.ended is not None, r
+        assert t0 <= r.ended <= time.time(), (t0, r)
+        return r, t0, r.ended + r.remaining_s
+
+    r1, _t0, implied = run(0, {"SLURM_JOB_ID": "77", "SLURM_JOB_END_TIME": str(end)})
+    assert r1.job == "77" and implied == end, r1
     assert not calls.exists()                                      # exact, no RPC
     # the next task on the same block reads the cache (here its env lacks the end time: the cache still answers)
-    s2 = row_engine.task_script("true", results_dir=str(tmp_path / "rd"), index=1, attempt=1, task_walltime_s=30)
-    r2 = row_engine.parse_result(_run_wrapper(s2, {"SLURM_JOB_ID": "77"}, tmp_path).stdout)
-    assert r2 is not None and abs(r2.remaining_s - 500) <= 3 and not calls.exists()
-    # another block with no end time in its env: the %L fallback (+1 s)
-    r3 = row_engine.parse_result(_run_wrapper(
-        row_engine.task_script("true", results_dir=str(tmp_path / "rd"), index=2, attempt=1, task_walltime_s=30),
-        {"SLURM_JOB_ID": "78"}, tmp_path).stdout)
-    assert r3 is not None and abs(r3.remaining_s - 241) <= 3 and "-j 78" in calls.read_text()
+    r2, _t0, implied = run(1, {"SLURM_JOB_ID": "77"})
+    assert implied == end and not calls.exists(), r2
+    # another block with no end time in its env: the %L fallback (+1 s) from the wrapper's first read of the time, at
+    # its start (`ended` is its second, as it reports: the first answer's end, cached, less that `now`)
+    r3, t0, implied = run(2, {"SLURM_JOB_ID": "78"})
+    assert t0 + 241 <= implied <= r3.ended + 241 and "-j 78" in calls.read_text(), r3
     # no job id (the login shape): unknown, and squeue is not asked about an empty job
     before = calls.read_text()
     r4 = row_engine.parse_result(_run_wrapper(

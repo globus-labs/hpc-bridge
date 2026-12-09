@@ -238,14 +238,20 @@ def _rendered(request: str) -> str:
 
 def _resident(pid: int) -> int:
     """The child's resident memory with its own children's (on Windows a venv's python.exe is a launcher whose child
-    runs the render); 0 once it is gone."""
+    runs the render); 0 once it is gone. Its children are found through the whole process table, which psutil can fail
+    to read on macOS while processes come and go fast (RuntimeError, "sysctl() buffer allocation retry limit
+    exceeded": a loaded machine, 2026-12-08): that look counts the child alone, and the next one reads them again."""
     import psutil
 
     try:
         proc = psutil.Process(pid)
-        return int(proc.memory_info().rss + sum(c.memory_info().rss for c in proc.children(recursive=True)))
+        rss = int(proc.memory_info().rss)
     except psutil.Error:
         return 0
+    try:
+        return rss + int(sum(c.memory_info().rss for c in proc.children(recursive=True)))
+    except (psutil.Error, RuntimeError):
+        return rss
 
 
 def _kill(proc: subprocess.Popen[bytes]) -> None:
@@ -254,7 +260,7 @@ def _kill(proc: subprocess.Popen[bytes]) -> None:
     try:
         for c in psutil.Process(proc.pid).children(recursive=True):
             c.kill()
-    except psutil.Error:
+    except (psutil.Error, RuntimeError):   # (the process table unread: `_resident`) the child itself is killed below
         pass
     proc.kill()
     proc.communicate()

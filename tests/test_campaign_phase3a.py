@@ -624,20 +624,31 @@ def test_a_chunk_starts_no_row_past_its_span_and_says_which_rows_it_never_starte
     batch that is not idempotent)."""
     from hpc_bridge import pool
 
-    rows = [(i, 1, {"x": i}) for i in range(6)]
-    script = pool.chunk_script("sleep 1; echo row {x}", rows, results_dir=str(tmp_path / "res"),
-                               batch_id="batch-0123456789ab", task_walltime_s=30, span_s=2.5)
-    env = {"PATH": os.environ["PATH"], "HOME": str(tmp_path), "TMPDIR": str(tmp_path), "SLURM_JOB_ID": "101",
-           "SLURM_JOB_END_TIME": str(int(time.time()) + 900)}
-    p = subprocess.run([_BASH, "-c", script], capture_output=True, text=True, env=env, timeout=60)
-    got = pool.parse_chunk(p.stdout)
-    ran = [r.index for r in got.reports]
-    # rows start at about 0, 1 and 2 s (each runs 1 s); the 4th would start past the 2.5 s span
-    assert ran in ([0, 1], [0, 1, 2]), (ran, p.stdout[-400:], p.stderr[-400:])
+    def chunk(where: Path, command: str, span_s: float, n: int):
+        rows = [(i, 1, {"x": i}) for i in range(n)]
+        script = pool.chunk_script(command, rows, results_dir=str(where / "res"), batch_id="batch-0123456789ab",
+                                   task_walltime_s=30, span_s=span_s)
+        where.mkdir()
+        env = {"PATH": os.environ["PATH"], "HOME": str(where), "TMPDIR": str(where), "SLURM_JOB_ID": "101",
+               "SLURM_JOB_END_TIME": str(int(time.time()) + 900)}
+        p = subprocess.run([_BASH, "-c", script], capture_output=True, text=True, env=env, timeout=150)
+        got = pool.parse_chunk(p.stdout)
+        return got, [r.index for r in got.reports], (p.stdout[-400:], p.stderr[-400:])
+
+    # While the task is younger than its span, the next row starts, in order: three quick rows inside a 120 s span (a
+    # ceiling, never the rows' pace).
+    got, ran, said = chunk(tmp_path / "young", "echo row {x}", 120, 3)
+    assert ran == [0, 1, 2] and not got.unstarted and all(r.rc == 0 for r in got.reports), (ran, said)
+    # Past it, none, the span counted from the TASK's start: rows of 1 s each against 2.5 s. How many start depends on
+    # how fast a loaded machine runs them (one row alone ran at a load of 70, 2026-12-08), but never a 4th: by then
+    # three rows of at least 1 s have run, and the task is at least 3 s old by its whole-second clock. A span counted
+    # per row instead would start all six.
+    got, ran, said = chunk(tmp_path / "old", "sleep 1; echo row {x}", 2.5, 6)
+    assert ran in ([0], [0, 1], [0, 1, 2]), (ran, said)
     assert got.unstarted == list(range(len(ran), 6))
     assert all(r.rc == 0 for r in got.reports)
     for i in got.unstarted:   # never claimed: no attempt directory
-        assert not list((tmp_path / "res").glob(f"**/tasks/{i}/attempt-*"))
+        assert not list((tmp_path / "old" / "res").glob(f"**/tasks/{i}/attempt-*"))
 
 
 # ---- 7. the stop scoped to the campaign ------------------------------------------------------------------------------------
