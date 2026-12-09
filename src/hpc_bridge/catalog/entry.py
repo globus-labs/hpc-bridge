@@ -898,7 +898,7 @@ class CatalogEntry(BaseModel):
     # hunting for an allocation; it may confirm spend and proceed without one.
     account_required: bool = True
     # Where a user finds the account to charge (the facility's own words or tool), e.g. "your ACCESS project id,
-    # lowercased (e.g. cis250223)". Agent-facing: the spend question and connect_facility carry it. Optional, and read
+    # lowercased (e.g. abc123456)". Agent-facing: the spend question and connect_facility carry it. Optional, and read
     # LENIENTLY (a malformed one is dropped, never the entry); a plugin before it ignores the key.
     account_hint: str | None = None
     compute: Compute

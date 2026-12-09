@@ -59,7 +59,7 @@ def _raw(**over) -> dict:
         "id": "anvil", "facility_key": "purdue", "facility": "Purdue / ACCESS",
         "description": "Anvil: its multi-user endpoint, or your own endpoint over SSH",
         "display_name": "Purdue Anvil", "compute_mep_uuid": MEP_UUID, "ssh_host": None,
-        "account_required": True, "account_hint": "your ACCESS project id, lowercased (e.g. cis250223)",
+        "account_required": True, "account_hint": "your ACCESS project id, lowercased (e.g. abc123456)",
         "compute": {"scheduler": "slurm", "interface": "ib0", "env_setup": "uv pip install -q globus-compute-endpoint",
                     "scratch_root": "$HOME/.hpc-bridge", "endpoint_name": "anvil-mep"},
         "defaults": {"partition": "shared", "walltime": "00:15:00", "max_workers_per_node": 1, "init_blocks": 1,
