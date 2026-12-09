@@ -66,6 +66,24 @@ installed plugin only when that version changes); git tags mark releases.
   the largest, as before (Slurm, a registry entry). A queue of CPU and GPU nodes had its CPU nodes read as having the
   GPU nodes' GPUs, and its cores as the smallest node's. `nodes` still counts every node. Which Polaris nodes showed 3
   and 7 is not known: the probe keeps no raw `pbsnodes` output.
+- **A PBS node that can't run a job no longer shapes a queue: Polaris's bill bound no longer reads 7 GPUs from a down
+  login node** (the live Polaris read of 2026-12-09; vault `Modules/resources.md` "A node's shape" and "Two GPU counts,
+  two jobs", `Modules/discovery.md`, `Modules/models.md`, `Planned/Resource requests.md`; proofs
+  `test_a_few_odd_nodes_do_not_set_a_pbs_queues_gpus` and `test_a_pbs_listing_with_every_node_down_shapes_no_queue` in
+  `tests/test_discovery.py` — the probe's own awk over a stub `pbsnodes -a` — and
+  `test_a_pbs_node_that_cant_run_a_job_shapes_no_queue` in `tests/test_resources.py`, all red on b145f2c). The
+  probe counted every node `pbsnodes -a` lists, whatever its state. On Polaris the 7 GPUs came from
+  `polaris-login-03`, a login node PBS lists as `state-unknown,down`, and the 3s from two compute nodes that are
+  `offline` with GPU faults. Old → new on Polaris: `max_gpus_per_node` (what a whole node's bill counts) 7 → 4, and
+  the queue's `nodes` counts every listed node → only those that can run a job (561 → 558 in the test's stand-in).
+  The probe's awk reads each node's `state` and carries it as the `PNODE` row's last column when it holds `down`,
+  `offline`, `state-unknown`, `stale`, `unresolvable`, `maintenance` (the states PBS starts no job in) or `unknown`
+  (older PBS, Torque), alone or combined (`state-unknown,down`, `job-busy, offline`). `classify_pbs` leaves those
+  nodes out of a queue's cores, memory, GPUs, largest GPU count, kind and size. `free`, `job-busy`, `job-exclusive`,
+  `resv-exclusive`, `busy`, `sleep`, `provisioning` and any state not listed still count. A queue whose own tied nodes
+  are all out borrows no shape from the untied ones. When no listed node can run a job, every queue's shape and size
+  are unknown (they had been read from the down nodes), and the proposal says so: "nodes: none of the N nodes
+  `pbsnodes -a` listed can run a job now …".
 
 ## 0.1.32 — 2026-12-09 — facility routes: the facility's own endpoint or your own over SSH, and the limits said up front; the submit reading catches what bash runs; a swarm's give-back reads its node again; the unit tier holds under load
 
