@@ -18,7 +18,8 @@ red on fc34f00.
 5. On a facility endpoint the limit is said up front, with one pointer (notices.phrases.personal_route_pointer): its
    personal route where the registry offers one, else the cluster brought as your own — in the connect notice, a
    campaign's terms and abort refusals, submit_job's and open_swarm's refusals, login_shell and a refused shape.
-6. The seeds: Anvil offers both routes (its personal route from the retired SSH entry, not yet proven live).
+6. The seeds: Anvil offers both routes (its personal route from the retired SSH entry, proven live on 2026-12-08), and
+   so does Polaris (its personal route from the bring-your-own probe, proven live on 2026-12-09; red on f8cd233).
 """
 from __future__ import annotations
 
@@ -730,8 +731,51 @@ async def test_the_anvil_seed_offers_both_routes_its_personal_one_from_the_retir
     assert p.defaults.partitions and {s.name for s in p.defaults.partitions} >= {"debug", "shared"}
 
 
+async def test_the_polaris_seed_offers_both_routes_its_personal_one_proven_live_on_2026_12_09():
+    """Polaris's personal route (red on f8cd233), from the free live check of 2026-12-09: hpc-bridge's bring-your-own
+    probe of the login node, the config it proposed as confirmed (`hsn0`, a scratch on the shared /home), the bring-up,
+    `qstat -Q` and `pbsnodes -a` through the login shape, a teardown to `down`; nothing billed. Every ALCF login takes a
+    MobilePASS+ passcode, so the route is the curated one-time-code login (`mfa-otp`: the handoff comes before any SSH).
+    Its env_setup is hpc-bridge's own venv line, which the bring-up builds over SSH; its blocks name the filesystem
+    they use, as Polaris's queues require (the facility template's default, `filesystems=home`)."""
+    from hpc_bridge.catalog.bundled import BundledCatalog
+    from hpc_bridge.catalog.ingest import ingest
+    from hpc_bridge.facility import endpoint_venv
+    from hpc_bridge.facility.remote import profile_from_catalog_entry
+
+    polaris = await BundledCatalog().get("polaris")
+    assert polaris is not None and polaris.routes() == ("facility", "personal")
+    assert polaris.compute_mep_uuid == "9a947ba5-f537-4681-acf3-cc66485aadec" and polaris.ssh_host is None
+    p = polaris.route("personal")
+    assert p.id == "polaris-personal" and p.subject == "alcf:polaris-personal" and p.compute_mep_uuid is None
+    assert p.ssh_host == "polaris.alcf.anl.gov" and p.auth_method == "mfa-otp" and p.allocation is None
+    assert (p.compute.scheduler, p.compute.interface) == ("pbs", "hsn0")
+    assert p.compute.scratch_root == "/home/{user}/.hpc-bridge"
+    assert endpoint_venv.is_line(p.compute.env_setup), p.compute.env_setup      # hpc-bridge's own venv line
+    assert p.compute.scheduler_options == "#PBS -l filesystems=home"
+    assert (p.defaults.partition, p.defaults.walltime, p.defaults.nodes_per_block, p.defaults.max_blocks) == (
+        "debug", "00:30:00", 1, 1)
+    debug = next(s for s in p.defaults.partitions or () if s.name == "debug")   # the entry's, inherited: whole nodes
+    assert debug.kind == "whole_node" and debug.gpus == 4 and p.defaults.extra is None
+    assert "MyProject" in (p.account_hint or "") and p.account_required            # the facility's placeholder hint
+    # the endpoint and its venv: its own name, never the facility route's; {user} and {venv} resolved at the bootstrap
+    prof = profile_from_catalog_entry(p, user="x-u", account="")
+    assert prof.endpoint_name == "hpc-bridge-polaris-personal" and prof.name == "polaris-personal"
+    assert prof.scratch_root == "/home/x-u/.hpc-bridge"
+    assert endpoint_venv.managed_venv(prof.env_setup) is not None, prof.env_setup  # one the bring-up builds
+    # proven per route: the facility endpoint by its re-prove, the personal route by the free check
+    assert polaris.personal is not None and str(polaris.personal.verified_on) == "2026-12-09"
+    assert {r.route: r.proven for r in polaris.route_summaries()} == {
+        "facility": "proven live on 2026-10-13", "personal": "proven live on 2026-12-09"}
+    # the curator's ingest takes the seed as it stands (a fake index client: nothing is published)
+    docs: list = []
+    client = type("_Client", (), {"ingest": lambda self, index_id, doc: docs.append(doc)})()
+    assert ingest("idx", SEED_DIR / "alcf-polaris.yaml", client) == 1
+    assert docs[0]["ingest_data"]["gmeta"][0]["content"]["personal"]["ssh_host"] == "polaris.alcf.anl.gov"
+
+
 @pytest.mark.parametrize(("fid", "routes"), [("expanse", ("personal",)), ("delta", ("facility",)),
-                                              ("polaris", ("facility",)), ("globus-labs", ("facility",))])
+                                              ("globus-labs", ("facility",))])
 async def test_the_other_seeds_keep_their_one_route(fid, routes):
     from hpc_bridge.catalog.bundled import BundledCatalog
 

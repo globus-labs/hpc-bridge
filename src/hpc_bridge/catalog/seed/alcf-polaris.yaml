@@ -1,4 +1,10 @@
 # src/hpc_bridge/catalog/seed/alcf-polaris.yaml
+# Curated ALCF Polaris — two routes into one facility (Planned/Facility routes, decided 2026-12-08):
+#   - facility: its facility-run multi-user endpoint, the top-level fields below (zero SSH, compute only);
+#   - personal: an endpoint hpc-bridge stands up over SSH, the `personal:` block (everything works), from hpc-bridge's
+#     bring-your-own probe of the login node, proven by the free live check of 2026-12-09 (bring-up on a login node;
+#     qstat -Q, pbsnodes -a; teardown; nothing billed).
+
 # ALCF Polaris via its facility-run MULTI-USER endpoint (documented, GA): zero SSH; the facility maps the user's
 # Globus identity (an ALCF identity, MobilePASS+, linked to their Globus login) to their ALCF account through PAM.
 # The facility owns the template (PBSProProvider on the `hsn0` address; `queue` and `account` required;
@@ -52,3 +58,33 @@
     template_sha256: "568137d34da581b47aa361e70102f5e20a1d8eb752d151f65a9aa224f7e9a438"
     config_sha256: "136353d3d0973c9f209320db1924181bb2a814aa36b201686c7ff4b7bc285460"
     worker: "py3.13.11 dill0.3.9 parsl2026.2.23 gce4.9.0 on x3206c0s31b1n0"
+  # The PERSONAL route: an endpoint hpc-bridge stands up over SSH on a Polaris login node, its own id
+  # `polaris-personal` (endpoint `hpc-bridge-polaris-personal`), so its ledger records, envelopes and spend never mix
+  # with the facility route's. From hpc-bridge's bring-your-own probe of the login node (2026-12-09), as confirmed:
+  # `hsn0` is the high-speed network (the login node's own hostname resolves to its hsn0 address); no $SCRATCH/$WORK is
+  # set, so the scratch is under the shared /home (Lustre). env_setup is hpc-bridge's own venv line as the probe
+  # proposed it: it only activates `{venv}-endpoint-<gce>-py<X.Y>`, which the bring-up builds over SSH with uv, and it
+  # is re-keyed to the client's endpoint version and Python when read (facility/endpoint_venv.py). Every ALCF login
+  # takes a MobilePASS+ passcode: `mfa-otp`, so with no shared connection open a connect hands the login to the user
+  # before any SSH, as on Expanse. No allocation listing: `sbank` has no parser yet. scheduler_options: Polaris holds a
+  # job that names no filesystems, and the facility template's default is `filesystems=home` (the venv and the scratch
+  # are on /home); no billed block has run on this route yet. `defaults` are merged over the entry's (its whole-node
+  # partitions inherited). `verified_on`: the free live check of 2026-12-09 — the bring-up on a login node, qstat -Q
+  # and pbsnodes -a through the login shape, a teardown to `down`; no block started, nothing billed.
+  personal:
+    ssh_host: polaris.alcf.anl.gov
+    auth_method: mfa-otp
+    allocation: null
+    compute:
+      scheduler: pbs
+      interface: hsn0
+      env_setup: '__hb_b="{venv}"; __hb_v="$__hb_b-endpoint-4.18.0-py3.13"; unset PYTHONHOME; [ -e "$__hb_v" ] || [ ! -e "$__hb_b" ] || __hb_v=$__hb_b; [ -z "${SLURM_JOB_ID:-}${PBS_JOBID:-}" ] || "$__hb_v/bin/globus-compute-endpoint" version >/dev/null || { echo "hpc-bridge: endpoint venv $__hb_v (built on $(cat "$__hb_v/.hpcb-arch" 2>/dev/null || echo unknown)) does not run on $(hostname) ($(uname -m))" >&2; exit 1; }; export VIRTUAL_ENV="$__hb_v" PATH="$__hb_v/bin:$PATH"'
+      scratch_root: "/home/{user}/.hpc-bridge"
+      scheduler_options: "#PBS -l filesystems=home"
+    defaults:
+      partition: debug              # → the PBS queue; whole nodes, 4 A100s (the entry's partitions)
+      walltime: "00:30:00"
+      max_workers_per_node: 4       # one per GPU, as on the facility route
+      nodes_per_block: 1
+      max_blocks: 1
+    verified_on: 2026-12-09

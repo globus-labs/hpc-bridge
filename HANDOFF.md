@@ -34,11 +34,13 @@ the session's choice and the one route the env presets belong to. `list_faciliti
 `needs`, `proven`) in place of `access`/`access_note`, and the summary no longer carries `last_validated` (it never
 covered a personal route: `proven` is per route). Every limit a facility endpoint meets names its personal route
 (`notices.phrases.personal_route_pointer`). The Anvil seed's personal route (from the retired SSH entry) was proven by
-the free live check of 2026-12-08 (`verified_on`). **Pending:** Delta's and Polaris's personal routes (probes under a
-name of your own, since a registry id reaches the registry's entry; Polaris needs the maintainer's second
-MobilePASS+ passcode, Delta's NCSA Duo is paused); the ingest of Anvil's personal route once 0.1.32 is tagged (the
-maintainer's OK, 2026-12-09). Design, as-built and the live record: vault `Planned/Facility routes.md`; proofs
-`tests/test_facility_routes.py`.
+the free live check of 2026-12-08, and Polaris's (branch `feat/polaris-personal-route`: from the bring-your-own probe,
+`auth_method: mfa-otp`, `hsn0`, a `/home` scratch, hpc-bridge's own venv line, `#PBS -l filesystems=home`) by that of
+2026-12-09 (`verified_on`). **Pending:** Delta's personal route (a probe under a name of your own, since a registry id
+reaches the registry's entry; Delta's NCSA Duo is paused); the ingest of Anvil's personal route once 0.1.32 is tagged
+(the maintainer's OK, 2026-12-09), and of Polaris's once its branch merges (the maintainer's OK); a billed check on
+either route (Polaris's `filesystems=home` is not yet exercised by a block). Design, as-built and the live record:
+vault `Planned/Facility routes.md`; proofs `tests/test_facility_routes.py`.
 
 ## Swarm phase 4: the swarm cells in the fake-cluster sweep (2026-12-06, branch `harness/swarm-cells`) — all ten OK live on the `aurora` stack
 

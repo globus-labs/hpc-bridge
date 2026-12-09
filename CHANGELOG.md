@@ -5,6 +5,24 @@ installed plugin only when that version changes); git tags mark releases.
 
 ## Unreleased
 
+### Added
+- **Polaris offers a personal route: your own endpoint over SSH, beside the facility's** (vault
+  `Planned/Facility routes.md`, its 2026-12-09 live record; `Concepts/Facility catalog.md`; proof
+  `test_the_polaris_seed_offers_both_routes_its_personal_one_proven_live_on_2026_12_09` in
+  `tests/test_facility_routes.py`, red on f8cd233). Old → new: `list_facilities` showed Polaris with one route, its
+  multi-user endpoint, and `connect_facility('polaris')` attached it → two routes, so the connect answers
+  `choose_route` first; `route='personal'` stands up `hpc-bridge-polaris-personal` (id `polaris-personal`) on a login
+  node of `polaris.alcf.anl.gov`. The `personal:` block in `alcf-polaris.yaml` is the bring-your-own probe's config, as
+  confirmed: interface `hsn0` (the high-speed network), scratch `/home/{user}/.hpc-bridge` on the shared `/home`, and
+  hpc-bridge's own venv line, built over SSH at the bring-up. Its sign-in is `auth_method: mfa-otp`, as on Expanse:
+  every ALCF login takes a MobilePASS+ passcode, so with no shared connection open the connect hands the login to the
+  user before any SSH. Its blocks default to queue `debug`, one whole node, for up to `00:30:00`, the entry's partitions
+  inherited, with `#PBS -l filesystems=home` (the facility template's default: Polaris holds a job that names no
+  filesystems). No allocation listing (`sbank` has no parser yet). Proven by the free live check of 2026-12-09
+  (`verified_on`; its summary says "proven live on 2026-12-09"): the bring-up, `qstat -Q` and `pbsnodes -a` through the
+  login shape, a teardown to `down`, nothing billed. A billed block has not run on it yet. Not ingested yet: it goes
+  out after merge and release.
+
 ### Fixed
 - **A PBS queue's node is its typical node: a few odd nodes no longer set its GPUs** (the live Polaris probe of
   2026-12-08; vault `Modules/resources.md` "A node's shape" and "Two GPU counts, two jobs", `Modules/models.md`,
