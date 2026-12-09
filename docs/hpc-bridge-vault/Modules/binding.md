@@ -29,9 +29,14 @@ routes the pin also keeps (registry id, route) in `_PINNED_ROUTE`: `pinned_choic
 session's choice (`AppCtx.route_chosen`), so a connect of that facility naming no route takes the pinned one, never
 `choose_route` (review round 1). The presets (`_names_machine`) belong to the pinned route ALONE: with `_PINNED_ROUTE`
 set, only the subject `_PINNED` records is named — under a personal pin the facility route is not, though its id is
-the machine's — and unpinned, a personal route's own id (`anvil-personal`) is never the machine's. A connect to the
-other route goes without the presets, and its notice says so, naming `HPC_BRIDGE_ROUTE` where it is set
-(`notices.spend._unapplied_presets_note`). A facility endpoint never takes the partition preset either way.
+the machine's. With no pin recorded (it failed at boot, the registry down) and `HPC_BRIDGE_ROUTE` set, the presets
+belong to that route of the machine: an entry is named only when its route (`CatalogEntry.route_name`) is that one and
+the facility it belongs to (`CatalogEntry.facility_names`: a derived personal route keeps its facility's id and subject
+in a private attribute, never stored) is the machine (review round 2). Otherwise, unpinned, a personal route's own id
+(`anvil-personal`) is never the machine's: the presets reach the facility route alone, the default. A connect to the
+other route goes without the presets, and its notice says whose they are — "applies only to the personal route of
+HPC_BRIDGE_MACHINE=anvil" (`presets_route`, `notices.spend._unapplied_presets_note`). A facility endpoint never takes
+the partition preset either way.
 
 ## See also
 [[server]] · [[Facility catalog]] · [[facility-remote]] · [[facility-mep]] · [[state]] · [[config]]

@@ -1337,11 +1337,13 @@ async def connect_facility(
     walltime) — nothing is billed here.
 
     **A facility may offer two routes** (list_facilities' `routes`): `route="facility"`, its own multi-user endpoint
-    (zero SSH, compute only: campaigns drain-only, no Jobs, swarms or free login commands), or `route="personal"`, an
-    endpoint hpc-bridge stands up over SSH (everything). With two routes and no `route`, it answers
-    phase="choose_route" and does nothing else: propose one from what the user wants (campaigns, Jobs, swarms →
-    personal; quick compute → facility), ask once, then call again with route=. The session keeps the answer. A facility
-    with one route needs none.
+    (zero SSH, compute only: every command on a billed block, no free login-node commands, a stop drains and never
+    cancels; with the reach tools on, campaigns drain-only and no Jobs or swarms), or `route="personal"`, an endpoint
+    hpc-bridge stands up over SSH (free login-node commands, a stop that cancels; with the reach tools on, Jobs,
+    campaigns and swarms too). With two routes and no `route`, it answers phase="choose_route" and does nothing else:
+    propose one from what the user wants (login-node commands or a stop that cancels — and, with the reach tools on,
+    campaigns, Jobs or swarms → personal; quick compute → facility), ask once, then call again with route=. The session
+    keeps the answer (a startup pin's route too). A facility with one route needs none.
 
     **This is the ENTRY POINT for reaching any facility — ALWAYS call it first** (before login_shell,
     and before reasoning about SSH/Duo yourself): it decides whether SSH is even needed. Don't

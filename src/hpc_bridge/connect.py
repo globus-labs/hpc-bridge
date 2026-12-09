@@ -379,7 +379,7 @@ async def _connect_facility(
         res = await _connect(app, facility, ssh_host, details, run_login=run_login, failed=failed, carried=carried,
                              step=step)
         if isinstance(res, _Again):
-            carried = res.login_note
+            carried, step = res.login_note, res.step or step
             continue
         if failed is not None and res.phase not in ("needs_login", "proposed_facility_details"):
             res.notice = _failed_details_lead(facility, failed) + (res.notice or "")
@@ -394,9 +394,11 @@ async def _connect_facility(
 @dataclass(frozen=True)
 class _Again:
     """`_connect`'s answer when the session's config it resolved changed while it waited for the lock: resolve again,
-    carrying the login note this pass made (a login that landed in it would otherwise go unnamed)."""
+    carrying the login note this pass made (a login that landed in it would otherwise go unnamed) and the route step as
+    this pass left it (a failed registry read it made again after a login is not taken from before that login)."""
 
     login_note: str
+    step: _Route | None = None
 
 
 @dataclass(frozen=True)
@@ -405,8 +407,9 @@ class _Route:
     facility, or its one route — settled again on the resolved entry, `_settle_route`), and what the registry read to
     settle it gave — `read`: the registry answered, `entry` being its entry or None for no such facility; `error`: the
     read failed — which the ladder takes instead of reading the registry again: one read per connect, an outage
-    included (its SDK retries take 11–22 s; review round 1). Only a login that landed during the connect has a failed
-    read made again (`_connect`): it may have failed on the stored login the gate replaced."""
+    included (its SDK retries take 11–22 s; review round 1). Only a login that lands in a pass of the connect has a
+    failed read made again, in that pass (`_connect`): it may have failed on the stored login the gate replaced. A
+    later pass (`_Again`) takes the step as that pass left it."""
 
     route: str | None
     entry: CatalogEntry | None = None
@@ -494,9 +497,10 @@ async def _connect(
     login_note = await _login_gate(app, facility, carried)
     if isinstance(login_note, ConnectFacilityResult):
         return login_note
-    if step.error is not None and login_note:
-        # a login landed during this connect (the gate's note names it): the read before it may have failed on the
-        # stored login it replaced, so it is made again — the one second read a connect makes
+    if step.error is not None and login_note != carried:
+        # a login landed in THIS pass (the gate added its note to what an earlier pass carried): the read before it may
+        # have failed on the stored login it replaced, so it is made again — the one second read a connect makes. The
+        # step goes on with the pass (`_Again.step`), so a later pass never re-reads, nor takes the stale failure.
         step = _Route(step.route)
     resolved = await _resolve_entry(app, facility, ssh_host, details, failed, step)
     if isinstance(resolved, ConnectFacilityResult):
@@ -520,7 +524,8 @@ async def _connect(
     named = binding._names_machine(entry)
     preset = config.account() if named else None
     presets_note = _unapplied_presets_note(named=named, facility_endpoint=entry.compute_mep_uuid is not None,
-                                           own_partition=entry.facility_key == binding.SESSION_KEY)
+                                           own_partition=entry.facility_key == binding.SESSION_KEY,
+                                           route=binding.presets_route(entry))
     try:
         # off the loop: it may run `ssh -G` (a subprocess with a 10 s timeout) to read ~/.ssh/config
         fac = await asyncio.to_thread(binding._facility_from_entry, entry, account=(preset or ""))
@@ -536,7 +541,7 @@ async def _connect(
         if resolved.session_scoped and app.session_facilities.get(facility) is not entry:
             # another connect changed this session's config for the facility while this one waited for the lock (it
             # dropped a failed one, or a details= replaced it): nothing is touched, and the connect resolves again
-            return _Again(login_note)
+            return _Again(login_note, step)
         if app.teardown_task is not None and not app.teardown_task.done():
             # The teardown runs on the facility it snapshotted, but re-binding under it would drop the shapes its
             # spend report and state-clearing read — finish it first (review 2026-09-05 #3).
@@ -568,8 +573,8 @@ async def _connect(
 async def _login_gate(app: AppCtx, facility: str, carried: str) -> str | ConnectFacilityResult:
     """The Globus login gate — after the route step's one anonymous registry read (`_route_step`), before every other
     step and before any SSH: the login note that opens the answer (`carried`, and the identity a login that landed
-    while this call waited landed as), or the needs_login answer. The note is empty unless a login landed during this
-    connect (`_connect` reads the registry again then, where the read before the gate failed).
+    while this call waited landed as), or the needs_login answer. The note grows past `carried` only when a login
+    lands in this pass (`_connect` reads the registry again then, where the read before the gate failed).
 
     Every non-`unsupported` outcome needs Globus (the SSH path seeds the endpoint's credential from our token storage;
     the MEP path dispatches with it). Found in review (2026-09): constructing the Compute SDK Client for the catalog on

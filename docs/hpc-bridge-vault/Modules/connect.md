@@ -129,9 +129,10 @@ one; everything after the pick sees one route's plain entry (`CatalogEntry.route
   (`AppCtx.proposed_facility`), so even a `choose_route` or a refused route does, as every connect does.
 - **Read once, success or failure.** What the registry read gave rides `_Route` into `_ladder_entry` — its entry, no
   such facility, or its failure (`_Route.error`) — which takes it instead of reading again: an outage is said after
-  one read, not two (each 11–22 s of SDK retries; review round 1). Only a login that lands during the connect (the
-  gate's note is then non-empty) has a failed read made again in `_connect`, since it may have failed on the stored
-  login the gate replaced. This moved the one anonymous registry read ahead of the login gate; the gate still comes
+  one read, not two (each 11–22 s of SDK retries; review round 1). Only a login that lands in a pass of the connect
+  (the gate's note grows past what an earlier pass carried) has a failed read made again in that pass, since it may
+  have failed on the stored login the gate replaced; a later pass (`_Again`) takes the step as that pass left it
+  (`_Again.step`; review round 2). This moved the one anonymous registry read ahead of the login gate; the gate still comes
   before every other step (`tests/test_login.py`, `tests/test_login_expired.py`).
 - **The route's own entry from there.** `_connect` binds `resolved.entry.route(chosen)`; a personal route's entry has
   its own id (`<id>-personal`), so `bound_entry`, `facility_key`, the ledger's record of a block and the endpoint name

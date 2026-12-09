@@ -49,9 +49,10 @@ installed plugin only when that version changes); git tags mark releases.
   - **Per route.** The session's spend, its unit and `HPC_BRIDGE_CHARGE_FACTOR` are keyed by the bound route's id, so
     a session that bills on both routes of one facility counts two facilities (node-hours, the factor no longer
     applied), though both bill the same allocation.
-  - **The seed.** `anvil.yaml` offers a personal route built from the retired SSH entry, not yet `verified_on` (a free
-    live check fills it; until then its summary says "not yet proven live"); its display name "Purdue Anvil (MEP)" →
-    "Purdue Anvil". Not ingested yet.
+  - **The seed.** `anvil.yaml` offers a personal route built from the retired SSH entry, proven by the free live check
+    of 2026-12-08 (`verified_on`: over SSH to login04, `sinfo` and `mybalance` through the login shape, a full teardown,
+    nothing billed; its summary says "proven live on 2026-12-08"); its display name "Purdue Anvil (MEP)" → "Purdue
+    Anvil". Not ingested yet: it goes out after merge and release.
 
 ### Changed
 - **`list_facilities`: `routes` replaces `access`, `access_note` and `last_validated`** (a format change, no backward
@@ -61,6 +62,9 @@ installed plugin only when that version changes); git tags mark releases.
   true with the reach tools off (Jobs, campaigns and swarms are named as theirs); `needs` is the old note's text;
   `proven` is per route ("not yet proven live" for a personal route with no `verified_on`), so the entry's own date no
   longer reads as covering both. The agentic grader `listing_relayed` reads the route kinds.
+- **The registry's account hints use placeholder examples**, not real project ids: Anvil's "e.g. abc123456",
+  Delta's "abcd-delta-gpu", Polaris's "MyProject", Expanse's "abc123" (old: real ACCESS, NCSA, ALCF and SDSC project
+  ids). Published to the index on 2026-12-08.
 - **The skill** (`skills/driving-hpc/SKILL.md`) gains "Choosing a route"; its campaign section no longer says a facility
   multi-user endpoint refuses `open_campaign` (it runs there drain-only, since 3b). `/hpc-connect` step 2 matches.
 

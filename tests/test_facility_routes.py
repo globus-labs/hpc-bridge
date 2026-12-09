@@ -892,7 +892,8 @@ async def test_the_presets_belong_to_the_pinned_route_alone(monkeypatch):
     monkeypatch.setattr(binding, "_facility_from_entry", build)
     res = await connect._connect_facility(_routes_app(), "anvil", route="facility", run_login=_run_login)
     assert res.phase == "needs_account" and accounts == [""], res
-    assert "HPC_BRIDGE_ACCOUNT" in (res.notice or "") and "HPC_BRIDGE_ROUTE=personal" in (res.notice or ""), res.notice
+    assert ("HPC_BRIDGE_ACCOUNT applies only to the personal route of HPC_BRIDGE_MACHINE=anvil, so it was not used here"
+            in (res.notice or "")), res.notice
 
 
 async def test_the_presets_never_reach_a_personal_route_that_is_not_pinned(monkeypatch):
@@ -1034,3 +1035,136 @@ def test_the_personal_block_gets_the_ssh_raw_checks():
     raw["personal"]["defaults"]["partitions"] = [{"name": "debug", "kind": "per-core"}]
     assert any(p.startswith("personal: defaults.partitions[0]") for p in personal_raw_problems(raw)), \
         personal_raw_problems(raw)
+
+
+# ================================================================================================================
+# 8. Review round 2 (681bdba..070f18b). Red on b86990a unless a test says it is a guard (one killing a mutation the
+#    review's mutate2.py showed no test held).
+# ================================================================================================================
+
+async def test_a_failed_pin_under_hpc_bridge_route_keeps_the_presets_on_that_route(monkeypatch):
+    """Should-fix 1: the registry unreachable at boot, the pin of anvil (HPC_BRIDGE_ROUTE=personal) failed, so no
+    route was recorded. HPC_BRIDGE_ROUTE still names the route the presets belong to: a connect of the personal route
+    takes HPC_BRIDGE_ACCOUNT, one of the facility route does not, and says whose it is."""
+    _pin(monkeypatch, route="personal")
+    cat = _CountingCatalog([_two()], fail=1)            # the boot read fails; every later read answers
+    monkeypatch.setattr(binding, "make_catalog", lambda: cat)
+    with pytest.raises(RuntimeError):
+        await binding.make_facility()
+    assert binding.pinned_id() is None and binding.pinned_choice() == {}
+    accounts: list = []
+
+    def build(entry, *, account):
+        accounts.append((entry.id, account))
+        return _builder([])(entry, account=account)
+
+    monkeypatch.setattr(binding, "_facility_from_entry", build)
+    app = _routes_app()
+    res = await connect._connect_facility(app, "anvil", route="personal", run_login=_run_login)
+    assert accounts == [("anvil-personal", "cis250223")] and "HPC_BRIDGE_ACCOUNT" not in (res.notice or ""), res
+    res = await connect._connect_facility(app, "anvil", route="facility", run_login=_run_login)
+    assert accounts[1] == ("anvil", ""), accounts
+    assert ("HPC_BRIDGE_ACCOUNT applies only to the personal route of HPC_BRIDGE_MACHINE=anvil, so it was not used here"
+            in (res.notice or "")), res.notice
+
+
+async def test_a_default_pin_says_its_presets_are_the_facility_routes(monkeypatch):
+    """Nit 3: HPC_BRIDGE_MACHINE=anvil pins its facility route by default; a connect of the personal route says the
+    presets were the facility route's, not merely the machine's (which it also is)."""
+    _pin(monkeypatch)
+    await binding.make_facility()
+    res, _ = await _connect(_routes_app(), monkeypatch, route="personal")
+    assert ("HPC_BRIDGE_ACCOUNT applies only to the facility route of HPC_BRIDGE_MACHINE=anvil, so it was not used here"
+            in (res.notice or "")), res.notice
+
+
+async def test_a_pass_with_no_login_of_its_own_reads_a_failed_registry_no_more(monkeypatch):
+    """Nit 4: the `_Again` pass carries the note of a login an earlier pass saw land; with none landing in this pass, a
+    read that failed before is not made again."""
+    from hpc_bridge.models import ConnectFacilityResult
+
+    cat = _CountingCatalog([fake_mep_entry()])
+    monkeypatch.setattr(binding, "make_catalog", lambda: cat)
+    monkeypatch.setattr(binding, "_facility_from_entry", _builder([]))
+
+    async def asked(*a, **k):
+        return ConnectFacilityResult(phase="needs_facility_details", facility="globus1", notice="asked")
+
+    monkeypatch.setattr(connect, "_propose_or_ask", asked)
+    step = connect._Route(None, error=RuntimeError("503 Unavailable.ServiceMaintenance"))
+    await connect._connect(_routes_app(), "globus1", None, None, run_login=_run_login, failed=None,
+                           carried="Globus login landed as someone. ", step=step)
+    assert cat.reads == 0, cat.reads
+
+
+async def test_an_abort_refusal_points_only_at_the_campaigns_own_facility(tmp_path, monkeypatch):
+    """Nit 5: a facility campaign on polaris, then a connect of anvil's facility route: the refusal says the campaign
+    stays drain-only and never points at anvil's personal route — which cannot reach polaris' campaign."""
+    from tests.test_campaign_phase3b import _opened
+
+    app = await _routes_mep_world(tmp_path, monkeypatch)
+    _ask, out = await _opened(app)
+    cid = out.campaign.campaign_id
+    anvil = _two().route("facility")
+    async with app.lock:
+        await connect._rebind(app, "anvil", anvil, MEPFacility.from_entry(anvil, client_factory=_Status),
+                              offer="anvil")
+    r = await server._cancel(app, cid, "abort")
+    notice = r.notice or ""
+    assert r.status == "refused" and "stays on the endpoint it started on" in notice, r
+    assert "anvil" not in notice and "lifts these limits" not in notice, notice
+
+
+def test_extra_in_the_personal_defaults_is_refused_at_ingest():
+    """Nit 6: `extra` is the facility template's own keys; a personal route runs hpc-bridge's template, which never
+    reads it."""
+    from hpc_bridge.catalog.entry import personal_raw_problems
+
+    raw = _raw()
+    raw["personal"]["defaults"]["extra"] = {"qos": "standby"}
+    problems = personal_raw_problems(raw)
+    assert any("personal.defaults.extra" in p and "facility template" in p for p in problems), problems
+    assert personal_raw_problems(_raw()) == []
+
+
+@pytest.mark.parametrize(("machine", "aliases"), [("purdue:anvil", None), ("anv", {"anvil": ["anv"]})],
+                         ids=["subject", "alias"])
+async def test_a_pin_by_subject_or_alias_is_the_facilitys_choice(monkeypatch, machine, aliases):
+    """Guard (kills P8): the session's choice is keyed by the registry id, whichever name HPC_BRIDGE_MACHINE gave."""
+    _pin(monkeypatch, machine=machine, route="personal")
+    monkeypatch.setattr(binding, "make_catalog", lambda: FakeCatalog([_two()], aliases=aliases))
+    await binding.make_facility()
+    assert binding.pinned_choice() == {"anvil": "personal"}
+    e = _two()
+    assert binding._names_machine(e.route("personal")) and not binding._names_machine(e.route("facility"))
+
+
+async def test_a_refused_facility_route_says_nothing_of_bringing_your_own(monkeypatch):
+    """Guard (kills O3): only a refused personal route is told how to bring the cluster as your own."""
+    res, _ = await _connect(_routes_app(), monkeypatch, entries=[fake_entry(id="expanse", facility_key="sdsc")],
+                            facility="expanse", route="facility")
+    notice = res.notice or ""
+    assert res.phase == "failed" and "one route is 'personal'" in notice and "as your own" not in notice, notice
+
+
+async def test_a_refused_personal_route_names_the_registry_id_whatever_was_typed(monkeypatch):
+    """Guard (kills O4): typed by its subject, the name to avoid is still the registry's id."""
+    res, _ = await _connect(_routes_app(), monkeypatch, entries=[fake_mep_entry()], facility="globus:globus1",
+                            route="personal")
+    notice = res.notice or ""
+    assert "under a name other than 'globus1'" in notice and "globus:globus1'" not in notice, notice
+
+
+@pytest.mark.skipif(__import__("shutil").which("bash") is None, reason="needs bash")
+async def test_an_ssh_campaigns_abort_refusal_off_its_endpoint_says_nothing_of_facility_campaigns(tmp_path):
+    """Guard (kills A1): an SSH campaign refused an abort because another endpoint is bound is no facility campaign —
+    the refusal says nothing of staying drain-only on a facility endpoint, nor points at a route."""
+    from tests.test_campaign_phase3a import _opened, _world
+
+    w = _world(tmp_path)
+    out = await _opened(w.app)
+    w.app.state.endpoint_id = "22222222-3333-4444-5555-666666666666"   # another endpoint: no channel to its pool here
+    r = await server._cancel(w.app, out.campaign.campaign_id, "abort")
+    notice = r.notice or ""
+    assert r.status == "refused" and "drain-only" in notice, r
+    assert "stays on the endpoint it started on" not in notice and "lifts these limits" not in notice, notice

@@ -89,14 +89,33 @@ def offer_of(entry: CatalogEntry, route: str) -> str | None:
 def _names_machine(entry) -> bool:
     """Whether HPC_BRIDGE_MACHINE names `entry` — by id or subject, or by the alias the startup pin resolved to it: the
     one facility the env presets apply to. A facility with two routes pinned to one: that route alone, never the other
-    — though its facility route's id is the machine's own (review round 1 of facility routes). A personal route's own
-    id (`<id>-personal`) is never the machine's, so unpinned the presets reach the facility route alone."""
+    — though its facility route's id is the machine's own (review round 1 of facility routes). No pin recorded (it
+    failed at boot, the registry down) and HPC_BRIDGE_ROUTE set: that route of the machine alone, by the facility its
+    entry belongs to (`CatalogEntry.facility_names`; review round 2). Otherwise a personal route's own id
+    (`<id>-personal`) is never the machine's, so the presets reach the facility route alone — the default route."""
     machine = config.machine()
     if machine is not None and machine in _PINNED_ROUTE:
         return _PINNED.get(machine) == entry.subject
+    route = config.route()
+    if machine is not None and route is not None and machine not in _PINNED:
+        return entry.route_name() == route and config.names_machine(*entry.facility_names())
     if config.names_machine(entry.id, entry.subject):
         return True
     return machine is not None and _PINNED.get(machine) == entry.subject
+
+
+def presets_route(entry) -> str | None:
+    """The route of `entry`'s facility that the env presets belong to, when HPC_BRIDGE_MACHINE names that facility but
+    not this route of it — so a connect of the other route is told whose they are (notices.spend
+    `_unapplied_presets_note`): the pinned route, else HPC_BRIDGE_ROUTE's, else the facility route. None otherwise."""
+    machine = config.machine()
+    if machine is None or _names_machine(entry):
+        return None
+    fid, subject = entry.facility_names()
+    pinned = _PINNED_ROUTE.get(machine)
+    if pinned is not None:
+        return pinned[1] if pinned[0] == fid else None
+    return (config.route() or "facility") if config.names_machine(fid, subject) else None
 
 
 def _ssh_config_user(host: str) -> str:

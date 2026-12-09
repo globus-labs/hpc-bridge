@@ -2390,10 +2390,13 @@ async def cancel_campaign(app: AppCtx, cid: str, mode: str = "drain") -> CancelR
     if mode == "abort" and camp["state"] in ("open", "paused") and channel_for(app, camp) is None:
         # a facility endpoint's pool can never be aborted, whatever the session connects next: it stays on the endpoint
         # it started on (review round 1: following the pointer left it billing, still drain-only). A campaign opened on
-        # your own endpoint can be: the pointer is for that one, while a facility endpoint is bound
+        # your own endpoint can be: the pointer is for that one — and only while that same facility's endpoint is bound,
+        # since the pointer names the bound facility (review round 2: a polaris campaign was pointed at anvil's route)
         stays = (" It stays drain-only wherever this session connects next: a campaign stays on the endpoint it "
                  "started on. A campaign opened on your own endpoint can be aborted." if _facility_pool(camp) else "")
-        lifted = " " + personal_route_pointer(app) if _facility_pool(camp) and not _has_login_shape(app) else ""
+        here = camp.get("facility") == jobs.facility_key(app)
+        lifted = (" " + personal_route_pointer(app)
+                  if _facility_pool(camp) and not _has_login_shape(app) and here else "")
         return CancelResult(id=cid, status="refused", mode=mode,  # type: ignore[arg-type]
                             notice=(f"Refused, nothing was changed: {cid} is drain-only here — {_NO_CHANNEL}. "
                                     f"cancel('{cid}', 'drain') admits nothing more.{stays}{lifted}"))

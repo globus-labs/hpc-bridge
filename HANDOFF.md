@@ -37,12 +37,16 @@ cluster is the real-hardware check.
 A registry entry offers up to two routes into one facility: `facility` (its multi-user endpoint, the top level) and
 `personal` (an endpoint hpc-bridge stands up over SSH, a `personal:` block; its own id `<id>-personal`). A two-route
 facility's `connect_facility` with no `route` answers `choose_route` before anything else (one anonymous registry read
-before the login gate); `HPC_BRIDGE_ROUTE` picks a pin's route (default: facility). `list_facilities` answers `routes`
-in place of `access`/`access_note`. Every limit a facility endpoint meets names its personal route
-(`notices.phrases.personal_route_pointer`). The Anvil seed carries a personal route from the retired SSH entry, with
-no `verified_on`. **Pending (maintainer's OK):** the free live checks (Anvil, then Delta and Polaris probes — under a
-name of your own, since a registry id reaches the registry's entry), then the seeds' ingest. Design and as-built:
-vault `Planned/Facility routes.md`; proofs `tests/test_facility_routes.py`.
+before the login gate, read once per connect); `HPC_BRIDGE_ROUTE` picks a pin's route (default: facility), which is
+the session's choice and the one route the env presets belong to. `list_facilities` answers `routes` (`route`, `can`,
+`needs`, `proven`) in place of `access`/`access_note`, and the summary no longer carries `last_validated` (it never
+covered a personal route: `proven` is per route). Every limit a facility endpoint meets names its personal route
+(`notices.phrases.personal_route_pointer`). The Anvil seed's personal route (from the retired SSH entry) was proven by
+the free live check of 2026-12-08 (`verified_on`). **Pending:** Delta's and Polaris's personal routes (probes under a
+name of your own, since a registry id reaches the registry's entry; Polaris needs the maintainer's second
+MobilePASS+ passcode, Delta's NCSA Duo is paused); the ingest of Anvil's personal route after merge and release (the
+maintainer's OK). Design, as-built and the live record: vault `Planned/Facility routes.md`; proofs
+`tests/test_facility_routes.py`.
 
 ## Swarm phase 4: the swarm cells in the fake-cluster sweep (2026-12-06, branch `harness/swarm-cells`) — all ten OK live on the `aurora` stack
 

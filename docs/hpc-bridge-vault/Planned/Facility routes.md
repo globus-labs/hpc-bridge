@@ -91,7 +91,13 @@ One helper, in [[notices]], gives the pointer on a facility endpoint. When the b
 - **Allocation listings stay where a parser exists:** Anvil's `mybalance`. Polaris's `sbank` and Delta's listing are follow-ups.
 - **Publishing the index is outward-facing.** The seeds are ingested after merge, with the maintainer's OK.
 - **Follow-up for the billed check (review round 1):** Anvil's personal `defaults` set no `exclusive`, so a block on its per-core `debug` partition is parsl's default whole node unless a request sizes it; whether the block should carry `exclusive: false` is data for the billed check, not the free one.
-- **Status (2026-12-08):** Anvil's `personal:` block is in the seed, from the retired entry, with no `verified_on` — its free check is pending; until then its route summary says "not yet proven live". Delta's and Polaris's wait for their probes. A probe of a registry facility runs under a name of your own (`connect_facility('delta-probe', ssh_host=…)`): a connect naming the registry's id reaches the registry's entry, whatever `ssh_host` it gives.
+- **Status (2026-12-08):** Anvil's `personal:` block is in the seed, from the retired entry, proven by tonight's free check (`verified_on: 2026-12-08`; its route summary says "proven live on 2026-12-08"). Delta's and Polaris's wait (below). A probe of a registry facility runs under a name of your own (`connect_facility('delta-probe', ssh_host=…)`): a connect naming the registry's id reaches the registry's entry, whatever `ssh_host` it gives.
+- **Tonight's live checks (2026-12-08, free: nothing billed):**
+  - **Anvil and Polaris, facility route:** attach — pass.
+  - **Anvil, personal route:** pass — over SSH by key to login04, the endpoint up, `sinfo` and `mybalance` through the login shape, then a full teardown; nothing started or billed.
+  - **Polaris, personal route:** a probe only. It proposed `hsn0`, PBS whole-node queues and a `/home` scratch. The bring-up needs the maintainer's second MobilePASS+ passcode: the pin to a named login node is a new connection. Follow-up for discovery: the probe read 3 GPUs per node, where Polaris has 4.
+  - **Delta:** paused (NCSA Duo on a new phone). Not republished: its registry health check FAILs on the endpoint version (4.19.0 live, proven on 4.16.0).
+  - **Publishing:** only main's seeds and the placeholder account hints were published tonight. Anvil's personal route goes out after merge and release.
 
 ## As built (2026-12-08)
 

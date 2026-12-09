@@ -9,7 +9,7 @@ import unicodedata
 import uuid
 from typing import Any, Literal, NamedTuple
 
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import BaseModel, Field, PrivateAttr, field_validator, model_validator
 
 from ..models import PartitionShape, RouteName, RouteSummary, validate_host, validate_node_proxy
 from ..shapes import FACILITY_ENDPOINT_SHAPES, SHAPES
@@ -927,6 +927,9 @@ class CatalogEntry(BaseModel):
     # block this client cannot read, or whose route breaks a rule, costs the facility that route, never the entry — the
     # facility route stays (`_personal_route_holds`). `personal_raw_problems` is the strict check, run at ingest.
     personal: PersonalRoute | None = None
+    # The facility a route derived by `route("personal")` belongs to — its registry (id, subject) — so the env presets
+    # can name it by the machine's id (binding._names_machine). Private: never stored, published or recorded.
+    _facility: tuple[str, str] | None = PrivateAttr(default=None)
 
     @field_validator("verification", mode="wrap")
     @classmethod
@@ -1082,6 +1085,15 @@ class CatalogEntry(BaseModel):
     def subject(self) -> str:
         return f"{self.facility_key}:{self.id}"
 
+    def route_name(self) -> RouteName:
+        """The route this single-route entry is: a facility's own multi-user endpoint, or an endpoint over SSH."""
+        return "facility" if self.compute_mep_uuid else "personal"
+
+    def facility_names(self) -> tuple[str, str]:
+        """The registry id and subject of the facility this route belongs to: for a personal route derived from a
+        two-route entry, that entry's (`route`); else its own."""
+        return self._facility or (self.id, self.subject)
+
     def routes(self) -> tuple[RouteName, ...]:
         """The routes into this facility, the facility's own endpoint first: ("facility", "personal") with a personal
         block, ("facility",) for its multi-user endpoint alone, ("personal",) for an entry reached only over SSH
@@ -1125,7 +1137,9 @@ class CatalogEntry(BaseModel):
             # the endpoint's own title, as a bring-your-own entry's: its name (the facility's is its endpoint's)
             display_name=p.compute.endpoint_name or f"hpc-bridge-{rid}",
         )
-        return CatalogEntry.model_validate(raw)
+        derived = CatalogEntry.model_validate(raw)
+        derived._facility = (self.id, self.subject)
+        return derived
 
     def _needs(self) -> str:
         """What a user must have to use this (single-route) entry's route."""
@@ -1218,8 +1232,9 @@ def personal_raw_problems(row: Any) -> list[str]:
     PersonalRoute's own keys, on an entry whose top level is a facility endpoint, that builds a route every rule of an
     SSH entry holds for — and the raw checks an SSH entry's own fields get (its scheduler_options written as directives,
     its select_options, its partitions) run on the block. A key its `defaults` or `compute` do not have is refused too:
-    a misspelt `partiton` would otherwise be dropped and the route silently take the facility's value. A block the
-    client would drop, and the route with it, is refused at ingest rather than published."""
+    a misspelt `partiton` would otherwise be dropped and the route silently take the facility's value. So is
+    `defaults.extra`: the facility template's own keys, which hpc-bridge's own template never reads. A block the client
+    would drop, and the route with it, is refused at ingest rather than published."""
     raw = row.get("personal") if isinstance(row, dict) else None
     if raw is None:
         return []
@@ -1231,6 +1246,9 @@ def personal_raw_problems(row: Any) -> list[str]:
         block = raw.get(part)
         if isinstance(block, dict) and (typos := sorted(str(k) for k in set(block) - set(model.model_fields))):
             problems.append(f"personal.{part} has unknown key(s) {typos}")
+    if isinstance(raw.get("defaults"), dict) and "extra" in raw["defaults"]:
+        problems.append("personal.defaults.extra is the facility template's own keys: a personal route runs "
+                        "hpc-bridge's own template, which never reads them — take it out")
     if not row.get("compute_mep_uuid"):
         return problems + ["personal is the SSH route beside a facility endpoint: this entry has no compute_mep_uuid "
                            "(an entry reached only over SSH keeps ssh_host at its top level)"]

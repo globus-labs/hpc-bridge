@@ -1183,9 +1183,10 @@ class RouteSummary(BaseModel):
     route: RouteName
     can: str
     needs: str
-    # Whether a live check has proven the route, and when: "proven live on <date>" (a personal route's `verified_on`, a
-    # facility endpoint's re-prove), "last validated <date>" (the curator's date of a one-route entry with no proof
-    # recorded), or "not yet proven live" (a personal route with no `verified_on`).
+    # Whether a live check has proven the route, and when (CatalogEntry._proven): "proven live on <date>" (a personal
+    # block's `verified_on`; the entry's top level by its re-prove, `verification.verified_on`), "last validated <date>"
+    # (the entry's top level with no re-prove date recorded: the curator's `last_validated`, a one-route entry's or a
+    # facility route's alike), or "not yet proven live" (a personal block with no `verified_on`).
     proven: str
 
 

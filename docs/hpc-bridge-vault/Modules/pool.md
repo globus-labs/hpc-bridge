@@ -92,8 +92,10 @@ Same tool, same pool keys; `gpus` there pins one worker per GPU.
   at_deadline-abort refusal end with [[notices]] `personal_route_pointer`: the facility's personal route, where the
   registry offers one, else the cluster brought as your own. A campaign stays on the endpoint it started on, so
   `cancel_campaign`'s abort refusal of a facility pool first says it stays drain-only wherever the session connects
-  next, and that a campaign opened on your own endpoint can be aborted; the pointer follows only while a facility
-  endpoint is bound (review round 1: following it had left the campaign's block billing, still drain-only).
+  next, and that a campaign opened on your own endpoint can be aborted; the pointer follows only while that campaign's
+  own facility endpoint is bound (`camp["facility"]` is the session's `facility_key`), since it names the bound
+  facility (review round 1: following it had left the campaign's block billing, still drain-only; round 2: a polaris
+  campaign had been pointed at anvil's route).
 
 ## Not here (later)
 - The live proof of the facility cells (`mep_campaign_drain_only`, `mep_campaign_min_blocks_refused`) and of per-GPU

@@ -3,8 +3,8 @@
 # supersedes the 2026-09-04 decision that kept the multi-user endpoint only):
 #   - facility: its facility-run multi-user endpoint, the top-level fields below (zero SSH, compute only);
 #   - personal: an endpoint hpc-bridge stands up over SSH, the `personal:` block (everything works), built from the
-#     entry retired on 2026-09-04 (tests/catalog_fixtures/anvil-ssh.yaml, validated live 2026-06-03). It has no
-#     `verified_on` yet: the live free check (bootstrap; sinfo, mybalance; teardown) fills it in.
+#     entry retired on 2026-09-04 (tests/catalog_fixtures/anvil-ssh.yaml, validated live 2026-06-03), and proven by
+#     the free live check of 2026-12-08 (bootstrap to login04; sinfo, mybalance; teardown; nothing billed).
 
 # Anvil's facility-run MULTI-USER endpoint (deployed; described in Purdue's GlobusWorld 2025 talk, not in the
 # RCAC user docs). Zero SSH: the facility maps the user's ACCESS identity to their x-… account. Its schema is
