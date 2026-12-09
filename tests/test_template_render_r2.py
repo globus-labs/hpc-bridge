@@ -400,27 +400,39 @@ def test_sf5_a_render_child_whose_server_died_ends_by_itself():
     import psutil
 
     src = str(Path(template_render.__file__).resolve().parents[1])
+    # The server's own clock stands still, so it never kills its render child at its bound: only this test's kill of
+    # the server ends it, and only the child's own CPU limit (3 s, from the 2 s bound) then ends the child. With the
+    # server's clock running, a loaded machine let the server's 1 s bound end the child (or the server, with no child
+    # left to find) before this test had found it (2026-12-08). The waits below are ceilings, never the pace.
     code = textwrap.dedent("""
+        import time, types
         from hpc_bridge import template_render as t
-        t.RENDER_TIMEOUT_S = 1.0
+        t.RENDER_TIMEOUT_S = 2.0
+        t.time = types.SimpleNamespace(**{**vars(time), "monotonic": lambda: 0.0})
         t.render("{% for i in range(100000) %}{% for j in range(100000) %}{% endfor %}{% endfor %}x: 1\\n", {})
     """)
     parent = subprocess.Popen([sys.executable, "-c", code], env={**os.environ, "PYTHONPATH": src})
     child = None
     try:
-        for _ in range(200):
-            kids = psutil.Process(parent.pid).children()
-            if kids:
-                child = kids[0]
-                break
+        deadline = time.monotonic() + 120
+        while child is None and time.monotonic() < deadline and parent.poll() is None:
+            try:
+                kids = psutil.Process(parent.pid).children()
+            except RuntimeError:   # macOS: the process table changed under psutil's read of it (template_render._resident)
+                kids = []
+            child = kids[0] if kids else None
             time.sleep(0.05)
         assert child is not None, "no render child started"
         parent.kill()
         parent.wait()
         ended = False
-        for _ in range(80):
-            if not child.is_running() or child.status() == psutil.STATUS_ZOMBIE:
+        deadline = time.monotonic() + 120
+        while time.monotonic() < deadline:
+            try:
+                ended = not child.is_running() or child.status() == psutil.STATUS_ZOMBIE
+            except psutil.NoSuchProcess:   # gone between the two looks
                 ended = True
+            if ended:
                 break
             time.sleep(0.1)
         assert ended, "the orphaned render child is still running"
@@ -492,8 +504,15 @@ def test_n10_a_render_stopped_by_its_bound_is_tried_again_after_a_while(monkeypa
     """Red on 0ff4260 (probe P2b c): a slow moment kept the template refused for the server's life."""
     text = _tmpl(top="# n10 slow\n")
     monkeypatch.setattr(template_render, "RENDER_TIMEOUT_S", 0.001)
+    # The bound is looked at after each poll that times out: with polls of 0 s none can end in an answer (the request is
+    # not even sent in one), so the bound stops this render. With 0.02 s polls, a server paused between starting the
+    # child and its first poll (a loaded machine) let the child answer in that poll: rendered past a 0.001 s bound
+    # (review round 1, 1 run in 8).
+    poll = template_render._POLL_S
+    monkeypatch.setattr(template_render, "_POLL_S", 0.0)
     with pytest.raises(template_render.TemplateUnread):
         template_render.render(text, WIRE)
+    monkeypatch.setattr(template_render, "_POLL_S", poll)
     monkeypatch.setattr(template_render, "RENDER_TIMEOUT_S", 10.0)
     with pytest.raises(template_render.TemplateUnread):    # within RETRY_S: not tried again yet
         template_render.render(text, WIRE)

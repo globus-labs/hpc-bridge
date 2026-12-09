@@ -54,11 +54,34 @@ def _app(runner=None, *, factor: float | None = None, billed: float = 0.0, **fac
     return app
 
 
-def _same(said: float | None, real: float | None) -> bool:
-    """The answer says the session's real total: both not known, or the same number."""
+def _same(said: float | None, real: float | None, filled: float | None = None) -> bool:
+    """The answer says the session's real total: both not known, or the same number — or, where a block's clock runs,
+    a number between `filled` (the total read as the answer reached the tool boundary: `_read_at_the_boundary`) and
+    `real`, read after the call. An equality within 1e-6 of a read after the call failed when a loaded machine paused
+    between the two reads (2026-12-08): 1e-6 of a node-hour is 3.6 ms of one node's clock."""
     if said is None or real is None:
         return said is None and real is None
-    return abs(said - real) < 1e-6
+    return (real if filled is None else filled) <= said <= real
+
+
+def _read_at_the_boundary(mp) -> list[tuple[object, float]]:
+    """The session's total read as each answer reaches the tool boundary (server.with_session_spend, the one place the
+    figure is filled), with the answer itself (`_filled_read` finds it by identity): the lower bound of what the
+    answer can say while a block's clock runs."""
+    reads: list[tuple[object, float]] = []
+    fill = server.with_session_spend
+
+    def reading(app, out):
+        if not any(seen is out for seen, _ in reads):
+            reads.append((out, cost._total_session_spend(app)))
+        return fill(app, out)
+
+    mp.setattr(server, "with_session_spend", reading)
+    return reads
+
+
+def _filled_read(reads: list[tuple[object, float]], out: object) -> float | None:
+    return next((v for seen, v in reads if seen is out), None)
 
 
 # ---- C1: P1 and P2, the probes ---------------------------------------------------------------------------------------
@@ -69,11 +92,14 @@ async def test_p1_a_busy_session_says_the_spend_its_block_is_billing(factor):
     assert (await _ensure_endpoint_up(app, confirm_spend=True)).status == "up"
     assert (await _run_shell(app, "sleep 3600")).phase == "running"   # it outlives the sync-wait: a poll handle
     app.shapes["compute"].warm_since -= 3600                           # the block has billed an hour
+    before = cost._total_session_spend(app)
     busy = await _run_shell(app, "pwd")                                # the same session: refused, nothing ran
+    after = cost._total_session_spend(app)
     assert busy.phase == "failed" and "still has a task running" in (busy.notice or "")
-    real = cost._total_session_spend(app)
-    assert real == pytest.approx(1.0, abs=1e-3)                        # 1 node-hour (× factor 1)
-    assert _same(busy.session_spend, real)                             # it said 0.0
+    assert after == pytest.approx(1.0, abs=1e-3)                       # 1 node-hour (× factor 1)
+    # it said 0.0. The session's total as the call read it: its clock runs, so it lies between a read before the call
+    # and one after (an equality within 1e-6 of a read after it failed on a loaded machine: 3.6 ms of one node's clock)
+    assert busy.session_spend is not None and before <= busy.session_spend <= after, (before, busy.session_spend, after)
 
 
 async def test_p2_a_cold_start_after_a_stop_says_what_the_stop_banked():
@@ -239,9 +265,10 @@ async def test_every_early_answer_says_the_sessions_real_spend(monkeypatch, tmp_
                 # nothing up, a block on record that may still bill, which it answers `draining` for (#287)
                 mp.setenv("HPC_BRIDGE_STATE_DIR", str(tmp_path / f"state-{factor}-{billed}-{i}"))
                 app = _app(_FakeRunner("fake-eid", _Res(0, "ok", "")), factor=factor, billed=billed)
+                reads = _read_at_the_boundary(mp)
                 out = await path(app, mp)
                 real = cost._total_session_spend(app)
-            if not _same(out.session_spend, real):
+            if not _same(out.session_spend, real, _filled_read(reads, out)):
                 wrong.append(f"{path.__name__} (factor {factor}, billed {billed}): said {out.session_spend}, "
                              f"the session's total is {real}")
             if billed == 0.0 and real == 0.0 and out.session_spend is None:
@@ -440,9 +467,12 @@ async def test_c3_an_answer_set_aside_as_stale_still_dates_the_bill(monkeypatch)
 
 
 async def test_c3_a_stale_answer_of_another_job_does_not_date_this_block(monkeypatch):
+    began = time.monotonic()
     rt = await _confirmed_after_a_stale_answer(monkeypatch, "111", "112")
     assert rt.last_canary is not None and rt.last_canary.up_since is None   # job 111's answer is about job 111
-    assert time.monotonic() - rt.warm_since < 5.0 and rt.block.job == "112"
+    # dated inside the call, never from the stale answer 100 s before it (a bound of 5 s of wall since was the clock's
+    # to break on a loaded machine)
+    assert rt.warm_since is not None and rt.warm_since >= began and rt.block.job == "112"
 
 
 async def test_c3_an_answer_from_before_a_requeue_does_not_hide_it(monkeypatch):

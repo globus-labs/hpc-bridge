@@ -319,6 +319,11 @@ __hb_t1=$!
 tee "$__hb_f.u" < "$__hb_f.e" > "$__hb_f.q" 3>&- 4>&- &
 __hb_t2=$!
 times > "$__hb_a/.times0"
+# The launch's own stderr is set aside (`launch.err`), and only bash's own diagnostics there are folded into the
+# wrapper's (below) — never its job-control chatter, such as `child setpgid (<pid> to <pid>): Operation not permitted`:
+# the command's shell, forked, could not put itself in the group the wrapper's own setpgid had made for it (macOS under
+# load: about 1 launch in 20, 2026-12-08). Expected noise, never a failure of the row's: the group was made.
+exec 5>&2 2> "$__hb_td/launch.err"
 set -m
 (
   export HPCB_ROW_INDEX="$__hb_INDEX" HPCB_ATTEMPT="$__hb_ATTEMPT" HPCB_TASK_DIR="$__hb_a" HPCB_ROW_TOKEN="$__hb_tok"
@@ -371,9 +376,10 @@ set -m
     > "$__hb_a/.nproc"
   : > "$__hb_f.go" 2>/dev/null   # the user's command starts now: its young window counts from here (node-local)
   eval "$(printf %s "$__hb_COMMAND_B64" | base64 --decode)"
-) > "$__hb_f.o" 2> "$__hb_f.e" < /dev/null 3>&- 4>&- &
+) > "$__hb_f.o" 2> "$__hb_f.e" < /dev/null 3>&- 4>&- 5>&- &
 __hb_c=$!
 set +m
+exec 2>&5 5>&-
 if [ -n "$__hb_SLOT" ]; then
   # Once the command runs, the claim is ITS too: a directory claim names the wrapper and the command (stale only when
   # both are gone: a killed wrapper leaves its command holding the slot), and the wrapper lets go of its own copies of
@@ -470,6 +476,10 @@ wait "$__hb_w"   # the watcher's TERM wrote its counts (`.rq`): at once, or afte
                  # watcher killing the row ignores the TERM and ends by itself: that second, then its last kill)
 [ -s "$__hb_a/.stdout.tail" ] || tail -c "$__hb_TAIL_BYTES" "$__hb_a/stdout" > "$__hb_a/.stdout.tail"
 [ -s "$__hb_a/.stderr.tail" ] || tail -c "$__hb_STDERR_TAIL_BYTES" "$__hb_a/stderr" > "$__hb_a/.stderr.tail"
+# the launch's words: bash's own (`$0: …`: a fork, or a stream of the command's, that failed), never its job-control
+# chatter — the `child setpgid` complaint (above), and the notice of a job that ended while job control was on
+# (`[7] Exit 3 ( …the command's shell, as written… )`), which a loaded machine's late wrapper printed too
+awk -v p="$0: " 'index($0, p) == 1 && index($0, "child setpgid (") == 0' "$__hb_td/launch.err" >&2
 rm -rf "$__hb_td"
 __hb_why=$(cat "$__hb_a/.why" 2>/dev/null)
 case "$__hb_why" in

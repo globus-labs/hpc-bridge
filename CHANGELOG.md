@@ -39,6 +39,23 @@ installed plugin only when that version changes); git tags mark releases.
   - **The "could not read" refusal** (a swarm's doors, `CommandUnread`): "Send it again; if this goes on, restart
     hpc-bridge." → "Send it again, or write it more simply; if this goes on, restart hpc-bridge." It never suggests a
     script, which the guard does not read.
+- **A row's failure no longer quotes bash's job-control noise** (vault `Modules/row_engine.md`; proofs
+  `test_e6_a_quiet_failing_row_carries_no_wrapper_noise` and `test_r2_a_quiet_failing_row_on_a_node_with_no_ps_…`,
+  red under load). The wrapper starts the row's command in its own process group (`set -m`). On macOS under load the
+  forked shell's own `setpgid` can fail with EPERM after the wrapper's has already made the group, and bash printed
+  `child setpgid (<pid> to <pid>): Operation not permitted` into `.wrapper.err` — about 1 launch in 20 with 16 rows at
+  once at a load of 60; and a command that ended before job control was off again could leave bash's notice of it
+  (`[7] Exit 3 ( …the command's shell, as written… )`). A quiet failing row then read "no output and no reason; the
+  wrapper said: …" with that noise, instead of saying nothing beyond its rc. The launch's stderr now goes to
+  `launch.err` in the row's private directory and only bash's own diagnostics (`$0: …`: a fork, or a stream of the
+  command's, that failed) are folded into `.wrapper.err`, the `child setpgid` line not among them (0 in 192 launches
+  after). The group is still the wrapper's, as before.
+- **A render's memory watch no longer fails on a busy Mac** (seen in `test_n10_a_render_stopped_by_its_bound_is_tried_
+  again_after_a_while` under load). psutil reads a process's children through the whole process table, and on macOS
+  that read can fail while processes come and go fast (`RuntimeError: sysctl() buffer allocation retry limit
+  exceeded`); it escaped `template_render._resident` and failed the render. That look now counts the render's child
+  alone and the next look reads its children again; the kill past a bound kills the child itself the same way. (n10
+  flaked by a second route too, the test's own: under Testing.)
 - **A swarm's doors no longer miss a scheduler submit written four ways** (the swarm review of 2026-12-08; vault
   `Modules/scheduler_ops.md`, `swarm_nodes.md`, `server.md`; proofs `tests/test_submit_lexer_gaps.py`, 36 red on
   379d9c8, 29 guards). While a swarm is open, run_shell's login shape, login_shell and a node's guard refuse a job
@@ -131,6 +148,73 @@ installed plugin only when that version changes); git tags mark releases.
   b168888), misses 2 (each a here-document nested in another with the same delimiter), and every other difference is
   a pipe into a shell (refused by design), a line dash runs, `/usr/bin/time` missing from the test image, or a
   generated syntax error.
+
+### Testing
+- **Tests that leaned on the wall clock, made to hold under heavy load** (seen 2026-12-08 at load averages of 18–80
+  with three full gates and CPU hogs running at once; each passed alone). Two were the product's, under Fixed: the
+  wrapper's launch noise (E6, with a test of its fold-in path: `test_e6_bashs_own_words_at_the_launch_still_reach_the_
+  result`) and the render watch's psutil error. No tolerance was widened except where its reference moved with it: the
+  memory kill's bound, timed from the hog's taking its memory; the canary's, against an unhung canary started beside
+  it; R2's wall bound, now twice its arithmetic beside an exact ledger of the waits the wrapper made. Mutants checked
+  in review: a span restarted per row and a 12 s `perl` wait fail the chunk-span and R2 tests; the launch's words
+  dropped fails the new E6 test. A reads' budget 2 s longer is caught only by the kill test, and not every time (3 of
+  4 runs); the bounds before this change didn't catch it reliably either.
+  - The spend figure on a running clock, now bracketed like the three above: P1's busy answer
+    (`test_p1_a_busy_session_says_the_spend_its_block_is_billing`, 1e-6 of a read after the call: 3.6 ms of one
+    node) and the two early-answer guards (`test_every_early_answer_says_the_sessions_real_spend`,
+    `test_every_early_answer_names_the_unit_beside_the_figure`), whose busy paths run a block's clock: the figure lies
+    between the total read as the answer reached the tool boundary and a read after. C3's stale-answer test
+    (`test_c3_a_stale_answer_of_another_job_does_not_date_this_block`) checks the clock started inside the call, not
+    within 5 s of wall.
+  - The remaining walltime (`test_remaining_walltime_end_time_cached`, 4 s off): the wrapper's result names its own
+    `now` (`ended`), so the end it implies is checked exactly, with `now` bracketed by the clock around the run; the
+    `%L` fallback is counted from the wrapper's first read of the time, not from the test's.
+  - The heartbeat (`test_a_slow_call_reports_progress_and_returns_its_result`: one tick in a fixed 0.11 s): the call
+    is slow until its third report arrives, 30 s only a ceiling; the failing-send test fails only after a send failed.
+  - W11's exec'd row (`test_w11_a_row_that_execs_its_program_still_reports_its_cpu_seconds`: 0.111 CPU-s against
+    0.25) is busy until it has used 0.6 CPU-s by its own count, not for 1–2 s of wall.
+  - The memory kill (`test_the_memory_kill_ends_the_row_at_its_limit_and_spares_its_neighbour`: never over 100 MB):
+    400 MB of one byte, idle, was squeezed by macOS's memory compressor, so its RSS read 7–99 MB (6 of 16 at a load
+    of 55). The hog now holds random bytes and writes each page again until it is killed (90 s at most), and marks the
+    moment it starts to take its memory: the kill is held to 20 s from there (about 2 s), not from the row's start,
+    whose pace is the machine's (one short of memory stalled a whole row past 30 s).
+  - A chunk's span (`test_a_chunk_starts_no_row_past_its_span_and_says_which_rows_it_never_started`: one row ran,
+    not two or three): three quick rows inside a 120 s span all start, in order; six rows of 1 s against 2.5 s start
+    one, two or three — a 4th never can, the task being 3 s old by then — and name the rest unstarted (a span counted
+    per row would start all six).
+  - n10's bound (`test_n10_a_render_stopped_by_its_bound_is_tried_again_after_a_while`: rendered past a 0.001 s bound,
+    1 run in 8 loaded): the bound is looked at after each poll that times out, and a server paused between starting
+    the child and its first 0.02 s poll let the child answer inside it. The first render polls 0 s, in which no answer
+    can come (the request is not even sent): the bound always stops it.
+  - The orphaned render child (`test_sf5_a_render_child_whose_server_died_ends_by_itself`: "no render child
+    started"): the test's server keeps a clock that stands still, so only the test's kill of it and then the child's
+    own CPU limit (3 s) can end the child — a loaded machine had let the server's 1 s bound end it first. The waits
+    to find it and to see it end are 120 s ceilings.
+  - U10 (`test_u10_the_session_wrapper_takes_no_process_per_variable`: 0.8 s a run against 0.5): a process per
+    variable is CPU spent, so a run's CPU-seconds with every process it waited for (its parent shell's `times`) are
+    held under 0.5 — 0.05 now, about 1.5 for the old per-variable pipeline — not its wall.
+  - Three swarm node tests (`test_swarm_review_s7.py`: an `echo` or a `man qsub` still `running` after a 0.3–1 s
+    wait): what must finish is waited for until it ends (`NODE_WAIT_S` 60 s, a ceiling); the first command of C4 runs
+    until the test lets it end (60 s at most), not for 2 s of wall.
+  - R2's worker hold (`test_r2_the_wrapper_holds_its_worker_no_longer_than_its_own_arithmetic_says`: 17.5 s and 20.3 s
+    against 17, at loads of 75 and 83): the wrapper's arithmetic is read as it ran — every wait it makes is a `sleep`,
+    each written down by a stub before it runs: the watcher's poll, its TERM→KILL grace a second at a time, the
+    cleanup's kill grace and the reader grace twice, and no other (`WRAPPER_TAIL_S`); and the wrapper's code has no
+    other way to wait (no `sleep` by its path, `timeout`, `read -t`, `perl`, `python`, `select`). On the wall, the slow
+    path is still at least `task_walltime_s` + both kill graces, and the worker is freed inside twice the arithmetic
+    (32 s). Timing `WRAPPER_TAIL_S`'s sleeps beside the row had not been enough: the wrapper's own work between its
+    waits is what a loaded machine stretched (15.6 s of sleeps, 20.3 s held).
+  - The canary's hung reads (`test_r2_3_*`, and `test_9_*` of the same shape: 7 s and 6.5 s of a whole canary, which
+    took 2.2 s with nothing hung at a load of 60): what the hung read adds to the canary's own time, beside an unhung
+    one started with it, is held to `CANARY_READS_S` + 2.5 s (about 4.1–5.0 s measured, idle or loaded); both take `python`
+    from a stub that answers at once. Its slow but
+    healthy reads (`test_r3_2_the_canary_reads_qstat_once_and_keeps_every_fact_of_a_slow_one`, and
+    `test_r2_2_the_canary_reads_a_slow_but_healthy_qstat_inside_its_walltime` of the same shape): what the slow
+    `qstat` adds is inside the reads' budget (`CANARY_READS_S`), where a whole canary had been held to 7 s.
+  - F3's srun step (`test_f3_the_result_says_when_a_row_ran_srun_steps[multicall]`: not seen): the fake step's client
+    runs until the row's watcher has seen it (its `.srun` mark), not for 2 s that a loaded watcher looked past.
+  - One more swarm node read (`test_a_function_with_a_parameter_expansion_never_submits_from_the_node`): waited for
+    until it ends, as the three in `test_swarm_review_s7.py`.
 
 ## 0.1.31 — 2026-12-08 — the Aurora swarm pilot's fixes: an envelope counts only what ran while it was open; billed paths refuse at once while a swarm is open; agent-supplied values checked where they enter; a styled confirm screen; the suite in parallel
 

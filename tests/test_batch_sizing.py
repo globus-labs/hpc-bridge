@@ -624,13 +624,26 @@ def test_the_memory_kill_ends_the_row_at_its_limit_and_spares_its_neighbour(tmp_
 
     _fake_tool(tmp_path, "taskset", "true")
     env = _wrapper_env(tmp_path)
-    hog = "python3 -c \"b = b'x' * (400 << 20); import time; time.sleep(30)\""
-    t0 = time.monotonic()
+    # 400 MB the row keeps resident until it is killed (90 s at most): random bytes, each page written again and again.
+    # 400 MB of one byte, left idle, was squeezed by macOS's memory compressor on a loaded machine, so its RSS never
+    # read over the 100 MB limit (2026-12-08: 6 of 16 at a load of 55, peaks of 7 and 99 MB). It marks `taking` as it
+    # starts to take its memory, under the limit (so before any kill): the kill is timed from there, not from the
+    # row's start — a loaded machine's start-up is its own pace (one short of memory stalled a whole row past 30 s).
+    taking = tmp_path / "taking"
+    hog = ('python3 -c "import os, time\n'
+           f"open('{taking}', 'w').close()\n"
+           'b = bytearray(400 << 20)\n'
+           'for o in range(0, len(b), 1 << 20): b[o:o + (1 << 20)] = os.urandom(1 << 20)\n'
+           'end = time.time() + 90\n'
+           'while time.time() < end:\n'
+           '    for i in range(0, len(b), 4096): b[i] ^= 1"')
     p0 = _spawn(_script(hog, tmp_path / "rd", 0, _slot(memory_mb=100, pin=False)), env)
     p1 = _spawn(_script("sleep 4; echo fine", tmp_path / "rd", 1, _slot(memory_mb=100, pin=False)), env)
-    r0, r1 = _result(p0), _result(p1)
+    r0 = _result(p0, timeout=150)
     assert r0.rc == row_engine.MEMORY_RC and r0.why == "memory" and r0.peak_rss_kb >= 100 * 1024, r0
-    assert time.monotonic() - t0 < 20
+    # killed at its limit, long before the hog's own end: within 20 s of its starting to take its memory (about 2 s)
+    assert taking.exists() and time.time() - taking.stat().st_mtime < 20, taking.exists()
+    r1 = _result(p1, timeout=150)
     assert r1.rc == 0 and r1.tail.strip() == "fine" and r1.why in ("", None)
 
 

@@ -1131,11 +1131,18 @@ def test_u10_the_session_wrapper_takes_no_process_per_variable(tmp_path):
     env = {"PATH": os.environ["PATH"], "HOME": str(tmp_path / "home"), "LANG": "C",
            **{f"HPCB_BENCH_{i:03d}": f"value-{i}-" + "x" * 40 for i in range(120)}}
     (tmp_path / "home").mkdir(exist_ok=True)
-    t = time.perf_counter()
-    for _ in range(3):
-        p = subprocess.run([_BASH, "-c", script], capture_output=True, text=True, env=env, cwd=tmp_path)
+
+    def cpu_s() -> float:
+        """One run's CPU-seconds, user and system, with every process it waited for: its parent shell's `times`. A
+        process per variable is CPU spent (the old snapshot: about 1.5 CPU-s a run, 120 variables); the wall it took
+        also counts waiting for a CPU, which a loaded machine stretches (0.8 s a run at a load of 80, 2026-12-08)."""
+        p = subprocess.run([_BASH, "-c", '"$0" -c "$1" > /dev/null || exit; times', _BASH, script],
+                           capture_output=True, text=True, env=env, cwd=tmp_path)
         assert p.returncode == 0, p.stderr
-    assert (time.perf_counter() - t) / 3 < 0.5
+        kids = p.stdout.strip().splitlines()[-1]        # `times`' second line: its children's user and system time
+        return sum(int(m) * 60 + float(s) for m, s in re.findall(r"(\d+)m([\d.]+)s", kids))
+
+    assert sum(cpu_s() for _ in range(3)) / 3 < 0.5
 
 
 # (L1 — the live grader bug in env_ssh_switch — is fixed and tested hermetically in agentic/harness/

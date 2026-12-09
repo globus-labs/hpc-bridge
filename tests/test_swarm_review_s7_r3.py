@@ -261,6 +261,7 @@ def test_a_submit_named_by_a_variable_is_not_seen_and_the_docs_say_so():
 
 
 async def test_a_function_with_a_parameter_expansion_never_submits_from_the_node(tmp_path, monkeypatch):
+    from hpc_bridge import swarm_nodes
     from tests.test_swarm_phase2 import W1
     from tests.test_swarm_phase3 import _assign, _on, _running
 
@@ -274,6 +275,9 @@ async def test_a_function_with_a_parameter_expansion_never_submits_from_the_node
     assert out.phase == "refused" and out.reason == "node_submit", out
     assert w.sched.calls("qsub")[before:] == []
     assert "would bill" not in (out.notice or "") and "qsub" in (out.notice or ""), out.notice
+    # waited for until it ends (a ceiling, never its pace): it had not answered inside the tests' 1 s wait on a loaded
+    # machine (2026-12-08)
+    monkeypatch.setattr(swarm_nodes, "NODE_WAIT_S", 60.0)
     read = await _on(w, W1, h, 'echo "$(grep -c qsub /dev/null)"')
     assert read.phase == "complete", read
 

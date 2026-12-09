@@ -477,16 +477,29 @@ def test_r2_the_wrapper_holds_its_worker_no_longer_than_its_own_arithmetic_says(
     been short of it; and it had depended on the configurable admission margin). A child of the row's own shell no
     longer is: the watcher lists the row before it signals the group, so it is killed with the shell."""
     import os
+    import re
+    import shlex
+    import shutil
     import signal
+    from collections import Counter
 
     from hpc_bridge import batch
     from tests.test_batch_phase1 import _run_wrapper
 
     rd = tmp_path / "rd"
     pidf = tmp_path / "esc.pid"
-    wall = 1
-    cmd = f"trap '' TERM; set -m; ( env -u HPCB_ROW_TOKEN sleep 40 & echo $! > {pidf} ); sleep 40"
+    wall, life = 1, 300                                       # the escaped child's own life: far past the bound here
+    cmd = f"trap '' TERM; set -m; ( env -u HPCB_ROW_TOKEN sleep {life} & echo $! > {pidf} ); sleep {life}"
     script = row_engine.task_script(cmd, results_dir=str(rd), index=0, attempt=1, task_walltime_s=wall)
+    # Every wait the wrapper makes is a `sleep`: each one is written down (then run as itself), so its arithmetic is
+    # read as the wrapper did it. Measured on the wall instead (≤ WRAPPER_TAIL_S + 2 s), a loaded machine's slower
+    # sleeps and process starts held the worker 17.5 s and 20.3 s against 17 (loads of 75 and 83, 2026-12-08) — even
+    # against the tail's sleeps timed beside it (15.6 s there): the wrapper's own work between them is what stretched.
+    waits = tmp_path / "sleeps"
+    (tmp_path / "bin").mkdir(exist_ok=True)
+    (tmp_path / "bin" / "sleep").write_text(f'#!/bin/sh\necho "$*" >> {shlex.quote(str(waits))}\n'
+                                            f'exec {shlex.quote(shutil.which("sleep") or "/bin/sleep")} "$@"\n')
+    (tmp_path / "bin" / "sleep").chmod(0o755)
     try:
         _run_wrapper(script, {}, tmp_path)
         ended = time.time()
@@ -497,9 +510,24 @@ def test_r2_the_wrapper_holds_its_worker_no_longer_than_its_own_arithmetic_says(
             pass
     start = json.loads((rd / "tasks" / "0" / "attempt-1" / "meta.json").read_text())["start"]
     held = ended - start
-    allowed = wall + row_engine.WRAPPER_TAIL_S + 1      # + 1: meta's start is stamped in whole seconds
     assert held >= wall + 2 * row_engine.KILL_GRACE_S, held      # the slow path was really taken
-    assert held <= allowed, f"the worker was held {held:.1f} s past the task's start; the bound is {allowed:g} s"
+    # its waits are the arithmetic's, and no others: the watcher's poll that saw the deadline, its TERM->KILL grace a
+    # second at a time, the cleanup's kill grace and the reader grace twice (the last may be cut short, its readers
+    # already gone) — WRAPPER_TAIL_S
+    made = Counter(float(w) for w in waits.read_text().split() if float(w) != life)
+    tail = Counter([float(row_engine.WATCH_POLL_S)] + [1.0] * row_engine.KILL_GRACE_S
+                   + [float(row_engine.KILL_GRACE_S)] + [float(row_engine.READER_GRACE_S)] * 2)
+    assert sum(tail.elements()) == row_engine.WRAPPER_TAIL_S
+    assert not made - tail, f"waits the arithmetic does not count: {sorted((made - tail).elements())}"
+    assert made[1.0] >= row_engine.KILL_GRACE_S and made[float(row_engine.KILL_GRACE_S)] == 1, made   # both graces
+    # ...and the wrapper has no way to wait that the ledger cannot see: no `sleep` by its path, no `timeout`, no
+    # `read -t`, no interpreter's sleep (review round 1: a 12 s `perl select` before the last wait passed the ledger)
+    hidden = [w for w in (r"/sleep\b", r"\btimeout\s+[-0-9\"$]", r"\bread\s+-[A-Za-z]*t", r"\bperl\b", r"\bpython",
+                          r"\bselect\b", r"\busleep\b") if re.search(w, row_engine.wrapper_code())]
+    assert not hidden, f"the wrapper waits by other means than `sleep`: {hidden}"
+    # On the wall: freed well inside twice its arithmetic (the 300 s child never held it). Twice, since a loaded
+    # machine stretches the wrapper's own work between its waits (20.3 s at a load of 83 against 16).
+    assert held < 2 * (wall + row_engine.WRAPPER_TAIL_S), f"the worker was held {held:.1f} s past the task's start"
     assert batch.HOLD_MARGIN_S >= row_engine.WRAPPER_TAIL_S + batch.DELIVERY_S
 
 

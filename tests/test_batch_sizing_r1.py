@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
 import shutil
 import signal
 import sys
@@ -363,9 +364,12 @@ def test_w11_a_row_that_execs_its_program_still_reports_its_cpu_seconds(tmp_path
     from hpc_bridge import sizing
 
     _fake_tool(tmp_path, "taskset", "true")
-    busy = "exec sh -c 'end=$(( $(date +%s) + 2 )); while [ $(date +%s) -lt $end ]; do :; done'"
+    # The exec'd program is busy until it has used 0.6 CPU-s by its own count, so a loaded machine stretches its wall
+    # instead of shrinking what there is to measure (a loop of 1-2 s of wall got 0.111 CPU-s, 2026-12-08)
+    burn = "import time\nwhile time.process_time() < 0.6:\n    pass\n"
+    busy = f"exec {shlex.quote(sys.executable)} -c {shlex.quote(burn)}"
     rep = _result(_spawn(_script(busy, tmp_path / "rd", 0, _slot(pin=False)), _wrapper_env(tmp_path)))
-    # the loop runs 1-2 s of whole seconds; 0.25 still tells it from the near-zero an exec lost (0.747 seen loaded)
+    # 0.25 still tells it from the near-zero an exec lost, with room for the clocks' rounding
     assert rep.rc == 0 and rep.cpu_s is not None and rep.cpu_s >= 0.25, rep
     m = _measure(cpus=4, workers=5)
     assert sizing.pilot_proposal([{"cpu_s": None, "wall_s": 2.0, "peak_rss_kb": 1024}], m).cores is None

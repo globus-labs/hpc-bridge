@@ -124,7 +124,11 @@ async def test_a_node_session_runs_one_command_at_a_time(tmp_path, monkeypatch):
     h = (await _assign(w, sid, "w1")).handle
     d1 = tmp_path / "d1"
     d1.mkdir()
-    slow = f"cd {d1}; export HPCB_A=1; sleep 2"
+    # The first command runs until the test lets it end (`go`), not for 2 s of wall: a loaded machine could have ended
+    # it before the next call. What must finish is waited for (NODE_WAIT_S, poll_task's wait: ceilings, never the
+    # pace): an `echo` had not answered inside a 0.5 s wait on a loaded machine (2026-12-08).
+    go = tmp_path / "go"   # (60 s of sleeps at most: a test that fails before letting it end leaves no poller behind)
+    slow = f"cd {d1}; export HPCB_A=1; i=0; while [ ! -e {go} ] && [ $i -lt 1200 ]; do sleep 0.05; i=$((i + 1)); done"
     first = await _on(w, W1, h, slow)                                       # configure, say: still running
     assert first.phase == "running", first
     second = await _on(w, W1, h, "pwd; export HPCB_B=2")                    # the agent's next step, same session
@@ -132,9 +136,11 @@ async def test_a_node_session_runs_one_command_at_a_time(tmp_path, monkeypatch):
     assert first.task_id in (second.notice or ""), second.notice            # the poll handle of the one running
     again = await _on(w, W1, h, slow)                                       # a retry of the first: the same request
     assert again.phase == "running" and again.task_id == first.task_id, again
+    monkeypatch.setattr(swarm_nodes, "NODE_WAIT_S", 60.0)
     other = await _on(w, W1, h, "echo other", session_id="b")               # another session runs at once
     assert other.phase == "complete" and "other" in other.stdout, other
-    done = await _as(w.app, W1, "poll_task", task_id=first.task_id, wait=5)
+    go.touch()
+    done = await _as(w.app, W1, "poll_task", task_id=first.task_id, wait=60)
     assert done.phase == "complete", done
     after = await _on(w, W1, h, "pwd; echo A=${HPCB_A:-unset} B=${HPCB_B:-unset}")
     assert str(d1) in after.stdout and "A=1 B=unset" in after.stdout, after   # the refused one never ran
@@ -155,6 +161,9 @@ async def test_one_sessions_quick_look_never_reads_its_node_as_idle_and_a_drain_
     h = (await _assign(w, sid, "w1")).handle
     long = await _on(w, W1, h, "sleep 30", session_id="sim")                 # the simulation: still running
     assert long.phase == "running", long
+    # the quick look is waited for until it ends (a ceiling, never its pace): an `echo` had not answered inside a 0.3 s
+    # wait on a loaded machine (2026-12-08)
+    monkeypatch.setattr(swarm_nodes, "NODE_WAIT_S", 60.0)
     quick = await _on(w, W1, h, "echo checked", session_id="watch")          # a quick look in another session
     assert quick.phase == "complete", quick
     led = Ledger.open()
@@ -187,6 +196,8 @@ async def test_the_swarms_job_is_never_requeued_past_its_confirmed_worst_case(tm
 async def test_a_node_refuses_a_submit_by_its_command_word_never_a_mention(tmp_path, monkeypatch):
     import shutil
 
+    from hpc_bridge import swarm_nodes
+
     g = _fake_globus(monkeypatch)
     w = pbs_world(tmp_path)
     sid = (await _running(w, g, monkeypatch, agents=1)).swarm.swarm_id
@@ -197,6 +208,9 @@ async def test_a_node_refuses_a_submit_by_its_command_word_never_a_mention(tmp_p
         out = await _on(w, W1, h, cmd)
         assert out.phase == "refused" and out.reason == "node_submit", (cmd, out)
     assert len(w.sched.submitted()) == before                               # nothing reached the scheduler
+    # each runs, waited for until it ends (a ceiling, never its pace: `man qsub` had not answered inside the tests'
+    # 1 s wait on a loaded machine, 2026-12-08)
+    monkeypatch.setattr(swarm_nodes, "NODE_WAIT_S", 60.0)
     for cmd in ("grep -c sbatch run.log || true", "echo qsub", "man qsub 2>/dev/null | head -1; true"):
         out = await _on(w, W1, h, cmd)
         assert out.phase == "complete", (cmd, out)
