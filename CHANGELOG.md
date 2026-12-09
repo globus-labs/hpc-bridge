@@ -5,6 +5,8 @@ installed plugin only when that version changes); git tags mark releases.
 
 ## Unreleased
 
+## 0.1.31 — 2026-12-08 — the Aurora swarm pilot's fixes: an envelope counts only what ran while it was open; billed paths refuse at once while a swarm is open; agent-supplied values checked where they enter; a styled confirm screen; the suite in parallel
+
 ### Fixed
 - **A swarm's doors no longer miss a scheduler submit written four ways** (the swarm review of 2026-12-08; vault
   `Modules/scheduler_ops.md`, `swarm_nodes.md`, `server.md`; proofs `tests/test_submit_lexer_gaps.py`, 36 red on
