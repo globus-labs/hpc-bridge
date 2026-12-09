@@ -2727,8 +2727,9 @@ def _orphaned_stop(app: AppCtx, eid: str, pending: list[SentCheck], *, unknown: 
     So `down` only as a confirmed release's is: no task of ours `pending` (not known resolved; `unknown`: one's state
     could not be read), the record of them trusted (`store_problem`) and no batch submit of unknown fate
     (`batch.unknown_note`). Otherwise `draining` (`offline_queued`), naming what may still start a block and how the
-    user finds it in the scheduler's queue and ends it by its job id; `spend_stopped` false while one is known queued.
-    Follow-ups 2026-12-06: it answered `down` with a check of ours queued on the offline endpoint."""
+    user finds it in the scheduler's queue and ends it by its job id; `spend_stopped` false while a task of ours is
+    pending there (its state unread included: the side that errs high), else None (the record or a batch submit leaves
+    it unknown). Follow-ups 2026-12-06: it answered `down` with a check of ours queued on the offline endpoint."""
     queued: list[str] = []
     plural = False
     if pending:
