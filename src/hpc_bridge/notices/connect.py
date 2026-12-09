@@ -248,10 +248,14 @@ def _ssh_left_note(app: AppCtx, old_eid: str, *, same: bool, queued: int, left: 
 
 
 def _login_notice(start: LoginStart, flow_error: str | None, *, facility: str | None = None,
-                  waited_s: float | None = None, why: str | None = None) -> str:
+                  waited_s: float | None = None, why: str | None = None,
+                  resume: str | None = "connect_facility") -> str:
     """The agent-facing instructions for a login, by mode. Same discipline as needs_preauth: relay
     the link, never ask for a password, never handle a token; in paste mode only a one-time code
-    (not a token) passes through the chat. `why`: the reason a login is needed, when it is known."""
+    (not a token) passes through the chat. `why`: the reason a login is needed, when it is known. `resume`: the tool
+    that carries on once the login landed; None — the call that asked (the startup gate's ensure_endpoint_up, run_shell,
+    or a reach tool through them) — says "this call"."""
+    again, fresh = (f"call {resume} again", f"a new {resume}") if resume else ("make this call again", "the next call")
     for_what = f" before {facility!r} can be reached" if facility else ""
     why = why or "first use, or a stored credential missing a scope an endpoint needs"
     head = f"A Globus login is needed{for_what} ({why}). "
@@ -262,11 +266,11 @@ def _login_notice(start: LoginStart, flow_error: str | None, *, facility: str | 
         waited = (f"A browser window opened to Globus and I waited {waited_s:.0f}s for the login to land; it "
                   "hasn't yet. ") if waited_s else "A browser window should have opened to Globus. "
         return prefix + head + waited + (
-            "If the browser already shows the login finished ('you may close this window'), just call "
-            "connect_facility again — nothing to paste. If no browser opened, give the USER this link to "
+            f"If the browser already shows the login finished ('you may close this window'), just {again} — "
+            "nothing to paste. If no browser opened, give the USER this link to "
             f"open: {start.login_url}\nThe link is SINGLE-USE: once the page says they can return, do not "
-            "reopen it (it will fail — that is not an error). It is valid for ~10 minutes; a new "
-            "connect_facility issues a fresh one and waits again."
+            f"reopen it (it will fail — that is not an error). It is valid for ~10 minutes; {fresh} issues a fresh "
+            "one and waits again."
         ) + tail
     return prefix + head + (
         f"Give the USER this link to open: {start.login_url}\nAfter they log in and approve, Globus shows "

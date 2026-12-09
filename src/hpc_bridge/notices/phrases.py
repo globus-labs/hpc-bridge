@@ -7,7 +7,7 @@ import math
 import time
 
 from ..context import AppCtx, DroppedConfigError, LeftBlock, _has_login_shape, _idle_release_s
-from ..login import LOGIN_EXPIRED, LoginExpiredError, login_expired
+from ..login import LOGIN_EXPIRED, LoginExpiredError, LoginNeededError, login_expired
 
 
 def _idle_window_text(app: AppCtx) -> str:
@@ -158,7 +158,7 @@ def own_cluster(named: str | None) -> str:
 def _hpc_bridge_error(exc: BaseException) -> str:
     """'hpc-bridge error: <type>: <text>' for a failure no notice explains — but a stored Globus login Globus refuses to
     renew (`login_expired`) gets its remedy instead of the raw token-endpoint tuple."""
-    if isinstance(exc, DroppedConfigError):  # its text is the whole answer: the dropped config, and what to do instead
+    if isinstance(exc, DroppedConfigError | LoginNeededError):  # its text is the whole answer, and what to do instead
         return str(exc)
     if login_expired(exc):
         # the gate before a bootstrap raised it: no SSH was made and nothing was copied or started

@@ -458,6 +458,16 @@ def record_reading(led: Ledger, j: dict[str, Any], r: meter.Reading, now: float)
     return True
 
 
+def drop_block_reservation(app: AppCtx, rid: str, why: str) -> None:
+    """A block reservation (`pool_block`) whose confirmation was not recorded, so no block stands behind it: refused,
+    `why` said, so its envelope holds no worst case for a block never asked for (server._ensure_up_pass: the
+    confirmation met no stored Globus login; a pass made again reserves once more)."""
+    try:
+        _ledger(app).update_job(rid, state="refused", reason=why)
+    except LedgerError:
+        pass
+
+
 def _link_block(app: AppCtx, led: Ledger, jobs: list[dict[str, Any]]) -> None:
     """A confirmed block's reservation stands for ONE block, the one it was made for (`Block.reservation`, bound by
     the confirmation that made it): that block's own scheduler job, once known, is linked to it (it is the reservation,

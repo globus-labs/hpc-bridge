@@ -69,6 +69,12 @@ class LocalFacility:
         # a dispatch-time concern.
         from globus_compute_sdk import Client
 
+        from ..login import require_stored_login
+
+        def read() -> dict:
+            require_stored_login()   # no login stored: refused in words — the SDK's own login would read stdin
+            return Client().get_endpoint_status(endpoint_id)
+
         # the whole call off the loop: Client()'s constructor makes an HTTPS call (its version check)
-        status = await asyncio.to_thread(lambda: Client().get_endpoint_status(endpoint_id))
+        status = await asyncio.to_thread(read)
         return status.get("status") == "online"

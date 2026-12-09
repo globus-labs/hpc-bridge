@@ -103,7 +103,9 @@ def _dispatch_error_suffix(canary: CanaryResult | None) -> str:
     if _transient_dispatch_failure(canary.error):
         return (f" — last dispatch was refused as TRANSIENT: {canary.error}. The endpoint is still processing "
                 "a previous start request — wait ~10 s and call again (not a config problem)")
-    return f" — last dispatch failed: {canary.error}. Not a queue wait: fix the config/partition and retry"
+    # (no stored login never gets here: runner.canary lets LoginNeededError out, and the caller asks for a login)
+    return (f" — last dispatch failed: {canary.error.rstrip().removesuffix('.')}. Not a queue wait: fix the "
+            "config/partition and retry")
 
 def _login_expired_notice(error: str | None) -> str:
     """The stored Globus login failed under a dispatch (CanaryResult.login_expired): Globus Auth refused to refresh it.
