@@ -607,3 +607,72 @@ async def test_a_block_confirmed_in_an_envelope_is_reserved_once(world, monkeypa
         assert [j["state"] for j in rows] == ["refused"]
     else:
         assert len(live) == 1 and rt.block.reservation == live[0]["id"] and rt.spend_confirmed, rows
+
+
+# ==== review round 3 ===============================================================================================
+
+async def test_a_template_read_that_fails_for_another_reason_once_logged_in_never_says_no_login(monkeypatch):
+    """`unread_for_login` is this read's verdict only: a sized call with no login stored sets it; once the login is
+    stored, a read that fails otherwise (a 503) must not answer "No Globus login is stored … call authenticate()" — the
+    agent would loop, authenticate() saying a login is present (review round 3)."""
+    from hpc_bridge import login_gate
+    from hpc_bridge.facility.mep import MEPFacility
+    from hpc_bridge.login import LoginStart
+
+    store = _Store(present=False)
+    service = {"login": False}
+
+    def client():
+        if not service["login"]:
+            raise login.LoginNeededError(login.NO_LOGIN)
+        raise RuntimeError("503 Service Unavailable (the metadata read)")
+
+    async def not_yet(flow, mode=None):   # the user has not logged in yet
+        return LoginStart(login_url="https://auth.globus.org/x", mode="paste", expires_at=1e18), "waiting"
+
+    monkeypatch.setattr(login_gate, "_start_login_and_wait", not_yet)
+    fac = MEPFacility.from_entry(fake_mep_entry(), client_factory=client)
+    app = AppCtx(facility=fac, profile=Profile())
+    app.login_flow = _flow(store)
+    st = await server._ensure_endpoint_up(app, shape="compute", cores=2, partition="main")
+    assert "https://auth.globus.org/x" in st.notice and fac.unread_for_login, st
+    store.present = service["login"] = True   # the login is stored now; the metadata read fails for another reason
+    st = await server._ensure_endpoint_up(app, shape="compute", cores=2, partition="main")
+    assert not fac.unread_for_login, st
+    assert "No Globus login is stored" not in st.notice and "Globus login is needed" not in st.notice, st.notice
+
+
+def _idle_presumed(rt, window):
+    from hpc_bridge.warmth import _IDLE_GRACE_S
+    from tests.test_mep_stop_names_block import _age
+
+    _age(rt, window + _IDLE_GRACE_S + 10)
+
+
+async def test_a_block_presumed_released_that_may_still_be_up_is_named_by_a_no_login_stop():
+    store = _Store()
+    app = _fake_session(_flow(store))
+    assert (await server._ensure_endpoint_up(app, shape="compute", confirm_spend=True)).status == "up"
+    rt = app.shapes["compute"]
+    rt.block.job = "77"
+    _idle_presumed(rt, 600)
+    await server._run_shell(app, "true", shape="compute")   # the idle presumption: released, but up until its end
+    assert rt.presumed.job == "77" and rt.block.since is None and not rt.spend_confirmed
+    store.present = False   # the login leaves
+    st = await server._stop_endpoint(app)
+    assert st.status == "draining" and st.block_state == "warm" and st.block_job_id == "77", st
+    assert st.spend_stopped is False and "scheduler job 77" in st.notice
+
+
+async def test_a_facility_block_presumed_released_that_may_still_be_up_is_never_said_down_with_no_login(monkeypatch):
+    from tests.test_mep_stop_names_block import IDLE, _warm
+
+    app, _r = await _warm(monkeypatch, "100")
+    rt = app.shapes["compute"]
+    _idle_presumed(rt, IDLE)
+    await server._run_shell(app, "true")   # the idle presumption
+    assert rt.presumed.job == "100" and not rt.spend_confirmed
+    app.login_flow = _flow(_StoredApp(required=True))   # the login leaves
+    st = await server._ensure_endpoint_up(app, shape="compute", confirm_spend=True)
+    assert st.status != "down" and st.block_state == "warm" and st.block_job_id == "100", st
+    assert LINK in st.notice

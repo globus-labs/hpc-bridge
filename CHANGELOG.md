@@ -237,7 +237,8 @@ installed plugin only when that version changes); git tags mark releases.
   gate, red on b145f2c; the review round's — a login that leaves mid-process, a spend question on each route and tool,
   the stop and the teardown, the words, a landed login said by run_batch — red on cb22100; the second round's — a
   facility endpoint's stop and teardown, an SSH stop's pause, a billing block's state, a size on an unread template,
-  the background batch tick, one reservation per block — red on 314d394). Old: with
+  the background batch tick, one reservation per block — red on 314d394; the third's — a template read failing
+  otherwise once logged in, a block presumed released that may still be up — red on e92edd0). Old: with
   `HPC_BRIDGE_MACHINE` (or `HPC_BRIDGE_ENDPOINT_ID`) set and no stored login, the first `ensure_endpoint_up` or
   `run_shell` that reached Globus ran no login gate — only `connect_facility` had one — and built a Compute `Client()`
   (a facility endpoint's status read, an SSH bootstrap's reuse check after `check_stored_login` read the missing login
@@ -251,25 +252,26 @@ installed plugin only when that version changes); git tags mark releases.
   sent or started."). The store is read at each such call, never cached, so a login that leaves mid-process is asked
   for again — before, a facility endpoint then read "provisioning … last dispatch failed: LoginNeededError … fix the
   config/partition and retry". Where the link is all a call can give, the answer stands on the shape as last known: a
-  block that may still bill keeps its state and job, never `down`/`cold`. A size named on a facility endpoint whose
-  template could not be read for want of a login is never refused on what that template would say ("its published
-  template has no `cores_per_node` setting"): the call asks for the login. A confirmation that meets no login gives
-  back its envelope reservation, so one landing in the wait leaves one reservation per block, not two. On an endpoint
-  whose blocks are released over Globus Compute (SSH, local dev), `stop_endpoint` with no login stored stops admission
-  first, as ever, and answers `draining` with the block and its job ("The stop could not release anything: no Globus
-  login is stored …"); `teardown_endpoint` pauses admission and answers "TEARDOWN FAILED — nothing was removed …". A
-  local-dev stop had raised an MCP error. A facility endpoint's stop and teardown need no Globus and run as with a
-  login. The batch engine's background tick, with no login stored, pauses the batch ("… call authenticate() and give
-  the user its link, then resume the batch") instead of arming a login with nobody asking (a browser opened
-  unprompted) or failing every tick. Below the tools, every Compute Client the server builds, and a
-  bootstrap, is refused in words when no login is stored: "No Globus login is stored on this machine …: call
-  authenticate() and give the user its link, then retry." `complete_login` says to make again the call that asked for
-  the login, and `authenticate`'s browser wait to call `authenticate` again, not always `connect_facility`. A failed
-  dispatch or teardown step whose error ends its own sentence is no longer ended twice (".."). **Behaviour change:**
-  holding every scope hpc-bridge asks for is the bar, as at connect — so a pinned or local-dev session whose store
-  holds only the Compute SDK's own scopes (no `manage_projects`: a plain `Client()` login), or that runs as a client
-  identity (`GLOBUS_COMPUTE_CLIENT_ID` / `GLOBUS_COMPUTE_CLIENT_SECRET`), is now asked for a login where it used to
-  dispatch.
+  block that may still bill — confirmed, seen up, or presumed released while it may still be up — keeps its state and
+  job, never `down`/`cold`. A size named on a facility endpoint whose template could not be read for want of a login
+  is never refused on what that template would say ("its published template has no `cores_per_node` setting"): the
+  call asks for the login. Once a login is stored, a read that fails for another reason is not taken for "no login". A
+  confirmation that meets no login gives back its envelope reservation, so one landing in the wait leaves one
+  reservation per block, not two. On an endpoint whose blocks are released over Globus Compute (SSH, local dev),
+  `stop_endpoint` with no login stored stops admission first, as ever, and answers `draining` with the block and its
+  job ("The stop could not release anything: no Globus login is stored …"); `teardown_endpoint` pauses admission and
+  answers "TEARDOWN FAILED — nothing was removed …". A local-dev stop had raised an MCP error. A facility endpoint's
+  stop and teardown need no Globus and run as with a login. The batch engine's background tick, with no login stored,
+  pauses the batch ("… call authenticate() and give the user its link, then resume the batch") instead of arming a
+  login with nobody asking (a browser opened unprompted) or failing every tick. Below the tools, every Compute Client
+  the server builds, and a bootstrap, is refused in words when no login is stored: "No Globus login is stored on this
+  machine …: call authenticate() and give the user its link, then retry." `complete_login` says to make again the call
+  that asked for the login, and `authenticate`'s browser wait to call `authenticate` again, not always
+  `connect_facility`. A failed dispatch or teardown step whose error ends its own sentence is no longer ended twice
+  (".."). **Behaviour change:** holding every scope hpc-bridge asks for is the bar, as at connect — so a pinned or
+  local-dev session whose store holds only the Compute SDK's own scopes (no `manage_projects`: a plain `Client()`
+  login), or that runs as a client identity (`GLOBUS_COMPUTE_CLIENT_ID` / `GLOBUS_COMPUTE_CLIENT_SECRET`), is now
+  asked for a login where it used to dispatch.
 
 ### Testing
 - **Harness tests that passed only after another test, and one that raced a timer** (seen 2026-12-09 under

@@ -664,10 +664,13 @@ async def _login_status(app: AppCtx, shape: str, stopped: _NeedsLogin, needs: st
     rt = stopped.rt if stopped.rt is not None else app.shapes.get(shape)
     notice = (_answer_notice(app, stopped.rt, stopped.applied, needs) if stopped.rt is not None
               and stopped.applied is not None else needs)
-    if rt is not None and (rt.spend_confirmed or rt.block.since is not None or rt.block.warm_confirmed_at is not None):
+    if rt is not None and (rt.spend_confirmed or rt.block.since is not None or rt.block.warm_confirmed_at is not None
+                           or _presumed_up(rt)):
         async with app.lock:
             st = _dropped_term_status(app, shape, notice or "")
-        st.block_job_id = rt.block.job
+        # (a block presumed released that may still be up: its standing state is the spend question, said with the
+        # block that may bill — `warm`, its job — never `cold`)
+        st.block_state, st.block_job_id = _standing_block(app, shape), _standing_job(rt)
         return _set_nothing(st)
     if stopped.applied is None:
         return _set_nothing(_nothing_there(app, notice or needs))
@@ -2035,9 +2038,23 @@ def _standing_block(app: AppCtx, shape: str) -> Literal["warm", "cold", "provisi
     rt = app.shapes.get(shape)
     if rt is None:
         return "cold"
-    if rt.block.warm_confirmed_at is not None or rt.block.since is not None:
+    if rt.block.warm_confirmed_at is not None or rt.block.since is not None or _presumed_up(rt):
         return "warm"
     return "provisioning" if rt.spend_confirmed and _billable(rt) else "cold"
+
+
+def _presumed_up(rt: ShapeRuntime) -> bool:
+    """The idle presumption took the shape's block for released, but it may still be up until its latest end
+    (`Presumed.until`): a block that may still bill (review round 3 of the login gate)."""
+    return rt.presumed.until is not None and rt.presumed.until > time.monotonic()
+
+
+def _standing_job(rt: ShapeRuntime | None) -> str | None:
+    """The scheduler job of the block that may still bill: the confirmed block's, else the one the idle presumption
+    took for released while it may still be up."""
+    if rt is None:
+        return None
+    return rt.block.job or (rt.presumed.job if _presumed_up(rt) else None)
 
 
 async def _stop_without_login(app: AppCtx, eid: str | None) -> EndpointStatus:
@@ -2056,7 +2073,7 @@ async def _stop_without_login(app: AppCtx, eid: str | None) -> EndpointStatus:
         rt = app.shapes.get(DEFAULT_SHAPE)
         batch.retire_all(app, rt, "stop_endpoint was called; the block's release waits for a Globus login")
         state = _standing_block(app, DEFAULT_SHAPE)
-        job = rt.block.job if rt is not None else None
+        job = _standing_job(rt)
     where = f"endpoint {eid}" if eid else "this endpoint"
     held = (f"its block{f' (scheduler job {job})' if job else ''} may still be up and billing" if state != "cold"
             else "a block of it may still be up")
@@ -3005,7 +3022,7 @@ async def _teardown_once(app: AppCtx, jobs: str | None = None, handoffs: str | N
             state = _standing_block(app, DEFAULT_SHAPE)
             rt = app.shapes.get(DEFAULT_SHAPE)
         st = _teardown_failed(app, app.state.endpoint_id, NO_LOGIN)
-        st.block_state, st.block_job_id = state, rt.block.job if rt is not None else None
+        st.block_state, st.block_job_id = state, _standing_job(rt)
         return st
     act = _Act(eid=app.state.endpoint_id, facility=app.facility, deadline=0.0, agent=agent)   # what it asks about
     if (ask := await _stop_question(app, "teardown", given, agent)) is not None:

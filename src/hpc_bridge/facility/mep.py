@@ -345,6 +345,10 @@ class MEPFacility:
         its manager validates against, its endpoint version, its display name."""
         if self.schema is not None or self.endpoint_version is not None:
             return
+        # only THIS read's verdict counts: one that met no login sets it below; any other outcome — a read, or a
+        # failure of another kind (a 503) once a login is stored — is not "no login" (review round 3: a stale flag
+        # answered "no Globus login is stored" while authenticate() said one was)
+        self.unread_for_login = False
         try:
             md = await endpoint_metadata(self._client_factory, self.endpoint_id)
         except LoginNeededError:
@@ -362,7 +366,6 @@ class MEPFacility:
             self.template_notes.append(
                 f"facility template not readable ({type(exc).__name__}): sending the entry's config as-is")
             return
-        self.unread_for_login = False
         self.schema = md.get("user_config_schema") or None
         tmpl = md.get("user_config_template")
         self.template_text = tmpl if isinstance(tmpl, str) else None  # what it renders: a block-size key's evidence
