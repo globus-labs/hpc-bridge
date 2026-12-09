@@ -1,16 +1,20 @@
 # hpc-bridge — handoff (state of the repo)
 
-_Snapshot: 2026-12-07. `main` carries **plugin 0.1.30**. In it:
-- `session_spend` in node-hours with its unit named (`session_spend_unit`). Evidence is kept per block, so a task of one block never vouches for another (#291).
-- One list of the commands that may still run, read alike by the stop, its note and the block's clock. A stop on an offline endpoint releases nothing (#293).
-- A stop asks ONE read-only question naming every live kind before it acts, and `teardown_endpoint(jobs=)` (#292).
-- Never `down` while our work bills: teardown names live jobs and what it can't end (#287). `session_spend` bills from the block's proof (#288).
-- One envelope for jobs and campaigns (#278). `HPC_BRIDGE_ENVELOPE_MAX` fails closed (#284).
-- Words that misled an agent (#290), and the free sweep's fixes (#289).
-- The swarm cells in the fake-cluster sweep, on an Aurora-shaped profile (#285).
-- Splits and refactors (#280–#282, #286: a facility's template rendered with jinja2 as its endpoint does), a deflaked test (#283), and a docs accuracy pass (#279).
+_Snapshot: 2026-12-08. `main` carries **plugin 0.1.31**: the fixes from the Aurora swarm pilot of 2026-12-08 (Phase 5: three jobs, 2.2 NH; mailbox takeover, the dead-man switch and an Antigravity `/swarm` proven live). In it:
+- An envelope counts only what may have run while it was open, cut on the scheduler's own clock. On PBS the window applies only when a running job proves the timezone. Excluded and known ids are compared by base id (#298).
+- The swarm pilot's findings (#297):
+  - every billed path refuses at once while a swarm is open, a hand submit included;
+  - `swarm.close` is logged once and `swarm.release` per handle;
+  - commands end with their job;
+  - give-backs are worded truthfully.
+- Values an agent supplies are checked where they enter (#300):
+  - no NaN, infinite or absurd cap gets past the cap check or `HPC_BRIDGE_ENVELOPE_MAX`;
+  - a facility name can't fake rows on the approval screen;
+  - costs are told rounded up.
+- `hpc-bridge confirm` is a styled Rich screen: the terms in a panel, the Globus checks as ✔/✘ rows, nothing from the agent able to restyle or hide it (#295).
+- The test suite runs in parallel with pytest-xdist: locally about 18 min → about 2 min, CI about 33 → about 12 min. Tests never touch the real `~/.hpc-bridge/cm` (#296).
 
-The move to Academy's next release, which drops the listen stopgap, is issue #274. Releases are tagged (annotated, on each release commit): **`v0.1.21`–`v0.1.29`**, and **`v0.1.30`** on this release's commit once it merges; before them, `v0.1.20-beta.1`. 0.1.29 carried: starting reach work is opt-in — `HPC_BRIDGE_REACH=1` registers `run_batch`, `submit_job`, `export_handoff`, `open_campaign`, `open_swarm` and `assign_node`; by default a session has 14 tools, the twelve REPL tools plus `status` and `cancel`, and the stop's reach answers (#273, which also pins Claude Code 2.1.336 in the Windows CI); the 2026-12 code review's swarm slice — the facility bound at sign-in, one meter shared with Jobs mode, a durable "started" message through the exchange, scoped cancels, and Jobs-mode `cancel` refusing a job on another facility (#275, proven live on Aurora, attempt 5, 2026-12-05); and `swarm_nodes.py` split into `swarm_sched.py` (the job) and `swarm_nodes.py` (the nodes), move only (#276). The repository is **`globus-labs/hpc-bridge`**. Design rationale
+The move to Academy's next release, which drops the listen stopgap, is issue #274. Releases are tagged (annotated, on each release commit): **`v0.1.21`–`v0.1.30`**, and **`v0.1.31`** on this release's commit once it merges; before them, `v0.1.20-beta.1`. 0.1.30 carried: `session_spend` in node-hours with its unit named, and evidence kept per block (#291); one list of the commands that may still run, with a stop on an offline endpoint releasing nothing (#293); a stop that asks ONE read-only question before it acts, and `teardown_endpoint(jobs=)` (#292); never `down` while our work bills (#287, #288); one envelope for jobs and campaigns, and `HPC_BRIDGE_ENVELOPE_MAX` failing closed (#278, #284); the free sweep's and wording fixes (#289, #290); the swarm cells in the fake-cluster sweep (#285); and refactors (#279–#283, #286). The repository is **`globus-labs/hpc-bridge`**. Design rationale
 lives in `docs/hpc-bridge-vault/`; this file is the live state + how-to-run + gotchas on top._
 
 ## TL;DR
