@@ -1389,6 +1389,8 @@ _HEREDOC_OP = re.compile(
 _EXPANDS = re.compile(r"\\.|\$\$|\$\(|`", re.S)
 # The characters a backslash escapes inside double quotes (a backslash-newline is removed); before any other, it stays.
 _DQ_ESCAPED = frozenset("$`\"\\\n")
+_DQ_TEXT = re.compile(r'[^"\\]*(?:\\.[^"\\]*)*', re.S)   # a double-quoted string's text, to its closing quote
+_COUNTED = re.compile(r"[()\\'\"#]")   # what bash's count of parentheses looks at (`_count_close`)
 # A `$'…'` string (bash's ANSI-C quoting), to its closing quote; and its escapes, decoded as bash decodes them.
 _ANSI_C_TEXT = re.compile(r"[^'\\]*(?:\\.[^'\\]*)*", re.S)
 _ANSI_C_ESCAPE = re.compile(
@@ -1405,6 +1407,7 @@ _NAMES_NOTHING = re.compile(r"[^A-Za-z0-9]*")
 # (is an operator, text): a word with its quotes removed; or ; & | ( ) or a newline; or `<<` and the text a
 # here-document or here-string gives its command on stdin.
 _Token = tuple[bool, str]
+_Pairs = dict[tuple[int, bool], int | None]   # one text's counted parentheses: (its `(`, comments) → its `)`
 
 
 class Unanalysable(Exception):
@@ -1425,38 +1428,48 @@ _ADVICE = {_TOO_DEEP: "Write it more simply, with fewer levels of $(…), `bash 
            _FROM_PIPE: "Write it more simply: run those commands themselves, not piped into a shell."}
 
 
-def _subst_end(text: str, j: int, end: int | None = None) -> int:
-    """Index of the character that closes the command substitution opening at `j` (`$(` or a backtick), or `end`
-    (default len) when none does before it, by counting parentheses: a quick reckoning, used only where the lexer does
-    not read on (past `_MAX_DEPTH`) and, bounded by the end the lexer found, to tell an arithmetic `$(( … ))`. A
-    parenthesis inside quotes or escaped does not count: `$(echo ")")`."""
-    n = len(text) if end is None else end
-    if text[j] == "`":
-        k = j + 1
-        while k < n and text[k] != "`":
-            k += 2 if text[k] == "\\" else 1
-        return min(k, n)
-    depth, k = 0, j + 1
-    while k < n:
-        c = text[k]
-        if c == "\\":
-            k += 2
-            continue
-        if c == "'":
+def _count_close(text: str, i: int, comments: bool, pairs: _Pairs) -> int:
+    """Where the `(` at `i` closes, or len, by bash's parse-time count of parentheses: quoted or escaped ones do not
+    count (`$(echo ")")`), nor, where `comments`, ones in a comment — bash's count knows comments inside double quotes
+    and here-document bodies, not unquoted. Every pair it closes is kept in `pairs` (by its `(`, an unclosed one as
+    None) and stepped over when met again, so all the counts on one text take linear time together: sibling `$((`s
+    that each count far (review round 2) count it once."""
+    n = len(text)
+    opened: list[int] = []
+    k = i
+    while (m := _COUNTED.search(text, k)) is not None:
+        k, c = m.start(), m.group()
+        if c == "(":
+            if (k, comments) not in pairs:
+                opened.append(k)
+                k += 1
+                continue
+            close = pairs[k, comments]
+            if close is None:   # unclosed to the end: so is every `(` still open
+                break
+            if k == i:
+                return close
+            k = close + 1
+        elif c == ")":
+            if opened:
+                start = opened.pop()
+                pairs[start, comments] = k
+                if start == i:
+                    return k
+            k += 1
+        elif c == "'":
             q = text.find("'", k + 1)
             k = n if q < 0 else q + 1
-            continue
-        if c == '"':
-            k += 1
-            while k < n and text[k] != '"':
-                k += 2 if text[k] == "\\" else 1
-            k += 1
-            continue
-        if c in "()":
-            depth += 1 if c == "(" else -1
-            if depth == 0:
-                return k
-        k += 1
+        elif c == '"':
+            dq = _DQ_TEXT.match(text, k + 1)
+            k = (dq.end() if dq else n) + 1
+        elif c == "#" and comments and text[k - 1 : k] in ("", " ", "\t", "\n", ";", "&", "|", "(", ")"):
+            q = text.find("\n", k)
+            k = n if q < 0 else q
+        else:   # an escape (`\\(` is no parenthesis), or a `#` inside a word
+            k += 2 if c == "\\" else 1
+    for start in opened:
+        pairs[start, comments] = None
     return n
 
 
@@ -1526,19 +1539,17 @@ def _continues(line: str) -> bool:
     return (len(line) - len(line.rstrip("\\"))) % 2 == 1
 
 
-def _heredoc_body(text: str, i: int, delim: str, tabs: bool, quoted: bool, in_subst: bool,
-                  limit: int | None = None) -> tuple[str, int, bool]:
+def _heredoc_body(text: str, i: int, delim: str, tabs: bool, quoted: bool, in_subst: bool) -> tuple[str, int, bool]:
     """A here-document's body, from `i` through its delimiter line (or to the end): (the body, where reading goes on,
     whether that is mid-line). An UNQUOTED body's backslash-newlines are removed first, as bash removes them, so a
     joined line may be the delimiter (`E\\` then `OF`); `<<-` strips each line's leading tabs. Inside a `$(…)`
     (`in_subst`), bash 5.2 also ends the body at a line that starts with the delimiter and has a `)` after it, and reads
     the rest of that line as commands (`EOF)` closes the `$(`; `EOFX)` runs X first) — unless the rest starts with
     `;`, `&` or `|`, a syntax error that runs nothing (`EOF;)`): then the line is body, as bash reads it. Lines joined
-    by a backslash-newline count as the one line (`E\\` then `OF)`). With `limit`, reading stops past it
-    (`_double_paren`)."""
+    by a backslash-newline count as the one line (`E\\` then `OF)`)."""
     n = len(text)
     lines: list[str] = []
-    while i < n and (limit is None or i <= limit):
+    while i < n:
         starts: list[int] = []   # where each of the joined lines starts in `text`
         parts: list[str] = []
         while True:
@@ -1622,65 +1633,28 @@ class _Closer:
         return False
 
 
-class _Unfinished(Exception):
-    """A reading given a `limit` went past it (`_double_paren`'s budget)."""
-
-
-def _substitution(text: str, j: int, depth: int, limit: int | None = None) -> tuple[int, _Lexed, str]:
-    """The command substitution (or arithmetic expansion) opening at `j` — `$(`, `$((` or a backtick — in text read at
+def _substitution(text: str, j: int, depth: int, comments: bool, pairs: _Pairs) -> tuple[int, _Lexed, str]:
+    """The command substitution or arithmetic expansion opening at `j` — `$(`, `$((` or a backtick — in text read at
     `depth`: (the index of its closing character, or len; what it runs, lexed one level deeper; what it puts in its
-    word as far as the reading knows, `_cat_output`'s). Past `_MAX_DEPTH` it is not lexed (`_too_deep`). With
-    `limit`, a reading that would go past it raises `_Unfinished`."""
-    stop = len(text) if limit is None else min(len(text), limit + 1)
+    word as far as the reading knows, `_cat_output`'s). A `$((` is bash's arithmetic when bash's count of parentheses
+    (`_count_close`; `comments` inside double quotes and here-document bodies) closes its inner `(` right before a `)`:
+    then only the substitutions in it run, read as in double-quoted text (`$(( '$(qsub a.sh)' ))` runs qsub; `<<` there
+    is a shift, never a here-document). Else it is a `$(` holding a subshell. Past `_MAX_DEPTH` nothing is lexed."""
     if text[j] == "`":
         k = j + 1
-        while k < stop and text[k] != "`":
+        while k < len(text) and text[k] != "`":
             k += 2 if text[k] == "\\" else 1
-        if k >= stop and stop < len(text):
-            raise _Unfinished
         k = min(k, len(text))
         inner = text[j + 1 : k]
         return k, (_lex(inner, depth + 1) if depth < _MAX_DEPTH else _too_deep(inner)), "_"
     if depth >= _MAX_DEPTH:
-        k = _subst_end(text, j, stop)
-        if k >= stop and stop < len(text):
-            raise _Unfinished
+        k = _count_close(text, j + 1, comments, pairs)
         return k, _too_deep(text[j + 2 : k]), "_"
     if text.startswith("$((", j):
-        return _double_paren(text, j, depth, limit)
-    sub, k = _lex_from(text, j + 2, depth + 1, nested=True, limit=limit)
-    return k, sub, _cat_output(sub)
-
-
-def _double_paren(text: str, j: int, depth: int, limit: int | None) -> tuple[int, _Lexed, str]:
-    """`$((` at `j`: bash's arithmetic `$(( … ))` when, counting parentheses as in double-quoted text, its inner `(`
-    closes right before a `)`; else a `$(` holding a subshell. Arithmetic runs only the substitutions in it, read with
-    quotes as plain characters (`$(( '$(qsub a.sh)' ))` runs qsub; `<<` there is a shift, never a here-document).
-
-    The count and the `$(` reading can each run far where the other does not — a comment or a here-document body full
-    of `(` fools the count, a `1 << n` and a newline the lexer — so they run side by side, each to a budget that
-    doubles, and the first to finish decides: the count by bash's rule, the lexer by closing the `$(` (a subshell, as
-    the count has not closed by then). Work stays within twice the shorter of the two: linear."""
-    end = len(text) if limit is None else min(len(text), limit + 1)
-    budget = 64
-    while True:
-        stop = min(j + budget, end)
-        close = _subst_end(text, j + 1, stop)   # the inner `(`'s `)`, or `stop`
-        if close < stop:
-            if text[close + 1 : close + 2] != ")":
-                break   # a subshell: the lexer reads it whole below
-            expr = text[j + 3 : close]
-            return close + 1, _lexed([], _expansions(expr, depth + 1)), "_"
-        if stop >= len(text):
-            break
-        if stop >= end:
-            raise _Unfinished
-        try:
-            sub, k = _lex_from(text, j + 2, depth + 1, nested=True, limit=stop)
-            return k, sub, _cat_output(sub)
-        except _Unfinished:
-            budget *= 2
-    sub, k = _lex_from(text, j + 2, depth + 1, nested=True, limit=limit)
+        close = _count_close(text, j + 2, comments, pairs)
+        if text[close + 1 : close + 2] == ")":
+            return close + 1, _lexed([], _expansions(text[j + 3 : close], depth + 1)), "_"
+    sub, k = _lex_from(text, j + 2, depth + 1, True, pairs)
     return k, sub, _cat_output(sub)
 
 
@@ -1689,12 +1663,13 @@ def _expansions(text: str, depth: int) -> list[_Lexed]:
     body (`cat <<EOF` … `$(qsub a.sh)` submits as the body is read), an arithmetic expression — lexed one level
     deeper than `depth`."""
     subs: list[_Lexed] = []
+    pairs: _Pairs = {}
     i = 0
     while m := _EXPANDS.search(text, i):
         if m.group(0).startswith("\\") or m.group(0) == "$$":
             i = m.end()
             continue
-        k, sub, _put = _substitution(text, m.start(), depth)
+        k, sub, _put = _substitution(text, m.start(), depth, True, pairs)
         subs.append(sub)
         i = k + 1
     return subs
@@ -1716,19 +1691,19 @@ def _lex(text: str, depth: int = 0) -> _Lexed:
     but for their text as the command's stdin (`(True, "<<" + text)`, a here-string's too) and what bash runs in an
     unquoted one; a `<<EOF` inside quotes or a comment is not one. A substitution leaves `_` in its word
     (`_cat_output`). A `$'…'` string is decoded (`$'\\x71sub'` is `qsub`); `$"…"` reads as `"…"`."""
-    return _lex_from(text, 0, depth, nested=False)[0]
+    return _lex_from(text, 0, depth, False, {})[0]
 
 
-def _lex_from(text: str, i: int, depth: int, nested: bool, limit: int | None = None) -> tuple[_Lexed, int]:
+def _lex_from(text: str, i: int, depth: int, nested: bool, pairs: _Pairs) -> tuple[_Lexed, int]:
     """`text` lexed from `i` (`_lex`); `nested`: the inside of a `$(`, which ends at the `)` that closes it (`_Closer`).
-    (the lexing, the index of that `)` or len). With `limit`, lexing past it raises `_Unfinished`."""
+    (the lexing, the index of that `)` or len). `pairs`: the text's counted parentheses (`_count_close`)."""
     toks: list[_Token] = []
     subs: list[_Lexed] = []
     word: list[str] | None = None
     heredocs: list[tuple[str, bool, bool, int]] = []   # (delimiter, strip tabs, quoted, its token) — bodies next line
     herestring = False   # the next word is a here-string: its command's stdin
     closer = _Closer() if nested else None
-    n = len(text) if limit is None else min(len(text), limit + 1)   # every scan below stops here
+    n = len(text)
 
     def add(part: str) -> None:
         nonlocal word
@@ -1748,15 +1723,15 @@ def _lex_from(text: str, i: int, depth: int, nested: bool, limit: int | None = N
                 if closer is not None:
                     closer.closes((False, w))
 
-    def subst(j: int) -> int:
-        k, sub, put = _substitution(text, j, depth, limit)
+    def subst(j: int, in_quotes: bool) -> int:
+        k, sub, put = _substitution(text, j, depth, in_quotes, pairs)
         subs.append(sub)
         add(put)
         return k + 1
 
     while i < n:
         c = text[i]
-        if m := _PLAIN.match(text, i, n):
+        if m := _PLAIN.match(text, i):
             add(m.group(0))
             i = m.end()
         elif c == "\\":
@@ -1764,7 +1739,7 @@ def _lex_from(text: str, i: int, depth: int, nested: bool, limit: int | None = N
                 add(text[i + 1 : i + 2])
             i += 2
         elif c == "'":
-            k = text.find("'", i + 1, n)
+            k = text.find("'", i + 1)
             k = n if k < 0 else k
             add(text[i + 1 : k])
             i = k + 1
@@ -1772,7 +1747,7 @@ def _lex_from(text: str, i: int, depth: int, nested: bool, limit: int | None = N
             add("")
             i += 1
             while i < n and text[i] != '"':
-                if m := _DQ_PLAIN.match(text, i, n):
+                if m := _DQ_PLAIN.match(text, i):
                     add(m.group(0))
                     i = m.end()
                 elif text[i] == "\\":
@@ -1782,7 +1757,7 @@ def _lex_from(text: str, i: int, depth: int, nested: bool, limit: int | None = N
                     add("$$")
                     i += 2
                 elif text.startswith("$(", i) or text[i] == "`":
-                    i = subst(i)
+                    i = subst(i, True)
                 else:
                     add(text[i])
                     i += 1
@@ -1791,23 +1766,23 @@ def _lex_from(text: str, i: int, depth: int, nested: bool, limit: int | None = N
             add("$$")
             i += 2
         elif text.startswith("$(", i) or c == "`":
-            i = subst(i)
+            i = subst(i, False)
         elif text.startswith("$'", i):  # ANSI-C quoting: `$'qsub' a.sh` runs qsub
-            m = _ANSI_C_TEXT.match(text, i + 2, n)
+            m = _ANSI_C_TEXT.match(text, i + 2)
             k = m.end() if m else n   # it always matches, if only the empty string
             add(_ansi_c(text[i + 2 : k]))
             i = k + 1
         elif text.startswith('$"', i):  # locale quoting: `$"qsub"` is "qsub"
             i += 1
         elif c == "#" and word is None:  # a comment runs to the end of its line
-            k = text.find("\n", i, n)
+            k = text.find("\n", i)
             i = n if k < 0 else k
         elif text.startswith("<<<", i):   # a here-string: the next word is its command's stdin
             end_word()
             herestring = True
             i += 3
         elif text.startswith("<<", i) and text[i - 1 : i] != "<":
-            if m := _HEREDOC_OP.match(text, i, n):
+            if m := _HEREDOC_OP.match(text, i):
                 end_word()
                 delim, quoted = _unquote_delimiter(m.group(2))
                 heredocs.append((delim, m.group(1) == "-", quoted, len(toks)))
@@ -1825,7 +1800,7 @@ def _lex_from(text: str, i: int, depth: int, nested: bool, limit: int | None = N
             i += 1
             for n_doc, (delim, tabs, quoted, at) in enumerate(heredocs, 1):  # each body, through its delimiter line
                 last = n_doc == len(heredocs)   # `EOF)` ends only the last: with another still to read, bash errs
-                body, i, mid_line = _heredoc_body(text, i, delim, tabs, quoted, nested and last, limit)
+                body, i, mid_line = _heredoc_body(text, i, delim, tabs, quoted, nested and last)
                 toks[at] = (True, "<<" + body)
                 if not quoted:
                     subs += _expansions(body, depth)
@@ -1845,8 +1820,6 @@ def _lex_from(text: str, i: int, depth: int, nested: bool, limit: int | None = N
         else:
             add(c)
             i += 1
-    if n < len(text):   # stopped at `limit`, not at the end
-        raise _Unfinished
     end_word()
     return _lexed(toks, subs), n
 

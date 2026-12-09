@@ -75,6 +75,17 @@ installed plugin only when that version changes); git tags mark releases.
       the first xargs's pipe).
     - Read now and not run by bash: `$(( 1 # $(qsub a.sh) ))`, which bash takes as a comment and an unclosed `$((`
       (a syntax error) — read as a submit, the safe way.
+  - Review round 4 (proofs in the same file, 8 red on 3ef5842: 7 forms of `_BASH_SAYS_R4` and the nested linearity
+    test). Before → now:
+    - Inside double quotes and in an unquoted here-document body, a `#` in a `$((` hid its `))` from bash, whose count
+      knows comments there, so bash ran the `$(` holding a subshell: `x="$(( echo hi # ))` newline `qsub a.sh` newline
+      `) )"`, `echo "$(( : #((` …, the same in a `cat <<EOF` body: no submit → `qsub`. The count now knows comments
+      where bash's does, and only there (unquoted, bash's count does not, and nothing runs).
+    - `$((cat<<A` … nested in each other's here-document bodies: 29–38 s for 6 levels around 5 KB, 53 s for 4 levels
+      around 100 KB → under a millisecond. Round 3's race between the count and the `$(` reading is gone: a `$((` is
+      decided by bash's count alone, as bash decides it, and every pair the count closes is kept for its text, so
+      sibling `$((`s never count the same stretch twice and nothing is read again at a deeper level.
+    - Still read the safe way: `x=$(( : #((` … `' $(qsub a.sh) ' ))`, which bash rejects, reads as a submit.
   The same reading gives #176's advisory and Jobs mode's gate outside a swarm, so the forms above that submit now get
   them too. Not every refusal is of a submit: a command nested past the limit or piped into a shell is refused at the
   doors with nothing known to submit, and some forms are read as bash reads them where `/bin/sh` may not (a

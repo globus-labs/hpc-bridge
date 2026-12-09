@@ -532,3 +532,60 @@ def test_r3_the_reading_agrees_with_bash(command, ran, reading):
     assert (reading is not None) if ran else (reading != "qsub"), "the table's own rule"
     for bodies in (False, True):
         assert _reading(command, bodies) == reading, (command, bodies)
+
+
+# ================================================================================================================
+# Review round 4 (of 3ef5842): each written failing first against it
+# ================================================================================================================
+
+_PAD = "x" * 200   # past 3ef5842's first race budgets
+# As `_BASH_SAYS_R1`, judged alike. Inside double quotes and in an unquoted here-document's body, bash's count of a
+# `$((`'s parentheses knows comments: a `#` hides the `))` there, and the `$((` is a `$(` holding a subshell, whose
+# commands run. Unquoted, its count does not (arithmetic, then a bad substitution). 7 rows read otherwise on 3ef5842.
+_BASH_SAYS_R4: list[tuple[str, bool, str | None]] = [
+    ('echo "$(( : #((\nqsub a.sh\n) ) ))"', True, 'qsub'),
+    ('x="$(( echo hi # ))\nqsub a.sh\n) )"', True, 'qsub'),
+    ('x="$(( : # comment ))\nqsub a.sh\n) )"', True, 'qsub'),
+    ('x="$(( : #\nqsub a.sh\n) )"', True, 'qsub'),
+    ('cat <<EOF\n$(( : # ))\nqsub a.sh\n) )\nEOF', True, 'qsub'),
+    ('cat <<EOF\n$(( echo hi # ))\nqsub a.sh\n) )\nEOF', True, 'qsub'),
+    ('x="$(( echo ' + _PAD + ' # ))\nqsub a.sh\n) )"', True, 'qsub'),
+    ('cat <<EOF\n$(( echo ' + _PAD + ' # ))\nqsub a.sh\n) )\nEOF', True, 'qsub'),
+    ('x=$(( echo hi # ))\nqsub a.sh\n) )', True, 'qsub'),   # unquoted: arithmetic, then the next line runs
+    ('echo "$(( 1 + 2 ))"; qsub a.sh', True, 'qsub'),
+    ('cat <<EOF\n$(( 16#ff ))\nEOF\nqsub a.sh', True, 'qsub'),
+    ('echo "$(( $# + 1 ))"; qsub a.sh', True, 'qsub'),
+    ('echo "$(( \'$(qsub a.sh)\' ))"', True, 'qsub'),
+    ('mask=$(( (1 << bits)\n - 1 ))\nqsub a.sh', True, 'qsub'),
+    ('echo $((cat<<A\n$((cat<<B\n' + 'a' * 300 + '\nB\n) )\nA\n) ); qsub a.sh', True, 'qsub'),
+    ('echo $((cat<<A\n$((cat<<B\nqsub a.sh\nB\n) )\nA\n) )', False, None),
+]
+
+
+@pytest.mark.parametrize("command,ran,reading", _BASH_SAYS_R4, ids=[repr(c)[:40] for c, _r, _w in _BASH_SAYS_R4])
+def test_r4_the_reading_agrees_with_bash(command, ran, reading):
+    assert (reading is not None) if ran else (reading != "qsub"), "the table's own rule"
+    for bodies in (False, True):
+        assert _reading(command, bodies) == reading, (command, bodies)
+
+
+def _nested_heredocs(levels: int, core: str) -> str:
+    for k in range(levels):
+        d = chr(ord("A") + k)
+        core = f"$((cat<<{d}\n{core}\n{d}\n) )"
+    return "echo " + core
+
+
+def test_r4_nested_double_paren_here_documents_are_read_in_linear_time():
+    """`$((cat<<A` … nested in each other's bodies to the depth limit, around one long line or many short ones: each
+    `$((` is decided once, by bash's count (whose pairs are kept), so nesting adds, never multiplies. On 3ef5842 the
+    race re-ran inner races in every outer attempt: 29–38 s for 6 levels around 5 KB."""
+    import time
+
+    from hpc_bridge.scheduler_ops import _submission
+
+    for core in ("a" * 5_000, "\n".join(["a" * 49] * 100), "a" * 100_000):
+        for levels in (4, 6):
+            t0 = time.perf_counter()
+            _submission(_nested_heredocs(levels, core), bodies=True)
+            assert time.perf_counter() - t0 < 2.0, (levels, len(core))
