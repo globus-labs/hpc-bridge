@@ -504,9 +504,11 @@ async def test_a_draining_give_back_sets_the_nodes_count_with_the_handles_retire
     monkeypatch.setattr(w.exchange, "call", call)
     led = w.app.ledger
     retire = led.release_swarm_handle
+    returned: list[tuple] = []
 
     def then_the_job_ends(handle, **kw):
         done = retire(handle, **kw)
+        returned.append((kw["node_state"], kw["running"]))
         other = _ledger()                              # another process closes the swarm right after
         other.finish_swarm(sid, reason="its job ended on its own (exit 0)")
         other.close()
@@ -514,6 +516,7 @@ async def test_a_draining_give_back_sets_the_nodes_count_with_the_handles_retire
 
     monkeypatch.setattr(led, "release_swarm_handle", then_the_job_ends)
     await _as(w.app, W1, "cancel", id=h)
+    assert returned == [("draining", 1)], returned     # the premise: a draining give-back, its count 1
     nodes = [(n["state"], n["running"]) for n in _ledger().swarm_nodes(sid)]
     assert nodes == [("ended", 0)] * len(nodes), nodes
     _reset_all(w)
