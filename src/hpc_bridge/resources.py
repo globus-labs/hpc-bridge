@@ -1122,12 +1122,25 @@ def _pbs_mem_gb(v: str | None) -> float | None:
                       "p": 1024.0 ** 2}[m.group(2)], 1)
 
 
+def _most_nodes(pairs: Iterable[tuple[int, Any]], *, tie_larger: bool = False) -> Any:
+    """The value the most nodes have, from (node count, value) pairs: a tie goes to the smaller value (the larger with
+    `tie_larger`). None: no pair has a value."""
+    tally: dict[Any, int] = {}
+    for n, v in pairs:
+        if v is not None:
+            tally[v] = tally.get(v, 0) + n
+    return max(tally, key=lambda v: (tally[v], v if tie_larger else -v)) if tally else None
+
+
 def classify_pbs(*, queues: Iterable[str], nodes: Iterable[str], queue_attrs: Iterable[str],
                  server_attrs: Iterable[str]) -> list[PartitionShape]:
     """Each PBS queue the probe saw, as a PartitionShape:
     - `nodes`: `pbsnodes -a` summarised as `count|ncpus|mem|ngpus|sharing|queue` rows, one per node shape
-      (resources_available.*, the node's `sharing` and the queue it is tied to, if any) — the smallest node serving a
-      queue is its shape, and the count of those nodes its size;
+      (resources_available.*, the node's `sharing` and the queue it is tied to, if any) — the queue's node is its
+      typical node: the cores, memory and GPUs most of the nodes serving it have (a node with no ngpus has none), so a
+      few odd nodes never set it (the live Polaris probe of 2026-12-08: every queue read 3 GPUs, at most 7, from the
+      smallest and largest of any node, on 4-GPU nodes); `max_gpus_per_node` is what most of its GPU nodes have (a
+      queue of CPU and GPU nodes still names its GPU nodes'); the count of all of them is its size;
     - `queue_attrs`: `qstat -Qf` rows as `queue|attribute|value` (resources_default.place, resources_max.ncpus/nodect/
       ngpus); `server_attrs`: `qstat -Bf` rows as `attribute|value` (the server's resources_default.place).
     Whole-node: every node serving the queue is `force_excl` / `force_exclhost`. Per-core otherwise — and where the
@@ -1167,15 +1180,14 @@ def classify_pbs(*, queues: Iterable[str], nodes: Iterable[str], queue_attrs: It
                 if "excl" in place or sharing & {"default_excl", "default_exclhost"}:
                     need_place = "free:shared"
                     why += f", default place={place or 'excl (by the nodes)'}: a slice asks place=shared"
-        ncpus = [n for r in serving if (n := _lead_int(r[1])) is not None]
-        mems = [g for r in serving if (g := _pbs_mem_gb(r[2])) is not None]
-        gpus = [n for r in serving if (n := _lead_int(r[3])) is not None]
+        counted = [(int(r[0]), r) for r in serving]
+        gpus = [(n, _lead_int(r[3]) or 0) for n, r in counted]
         try:
             out.append(PartitionShape(
-                name=q, kind=kind, why=why, cores=min(ncpus) if ncpus else None,
-                memory_gb=min(mems) if mems else None, gpus=min(gpus) if gpus else (0 if serving else None),
-                max_gpus_per_node=max(gpus) if gpus else (0 if serving else None),
-                nodes=sum(int(r[0]) for r in serving) or None,
+                name=q, kind=kind, why=why, cores=_most_nodes((n, _lead_int(r[1])) for n, r in counted),
+                memory_gb=_most_nodes((n, _pbs_mem_gb(r[2])) for n, r in counted), gpus=_most_nodes(gpus),
+                max_gpus_per_node=_most_nodes(((n, g) for n, g in gpus if g), tie_larger=True) or _most_nodes(gpus),
+                nodes=sum(n for n, _r in counted) or None,
                 max_cores_per_job=_lead_int(attrs.get("resources_max.ncpus")),
                 max_nodes_per_job=_lead_int(attrs.get("resources_max.nodect")),
                 max_gpus_per_job=_lead_int(attrs.get("resources_max.ngpus")),

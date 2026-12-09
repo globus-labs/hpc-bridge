@@ -69,6 +69,18 @@ installed plugin only when that version changes); git tags mark releases.
   multi-user endpoint refuses `open_campaign` (it runs there drain-only, since 3b). `/hpc-connect` step 2 matches.
 
 ### Fixed
+- **A PBS queue's node is its typical node: a few odd nodes no longer set its GPUs** (the live Polaris probe of
+  2026-12-08; vault `Modules/resources.md` "A node's shape", `Modules/discovery.md`; proofs
+  `test_a_few_odd_nodes_do_not_set_a_pbs_queues_gpus` in `tests/test_discovery.py` — the probe's own awk over a
+  561-node Polaris-shaped `pbsnodes -a` — and `test_a_pbs_queues_node_is_its_typical_node_and_its_gpu_nodes_still_count`
+  in `tests/test_resources.py`, both red on 440fcd6). `classify_pbs` took a queue's cores, memory and GPUs from the
+  smallest of ANY node serving it, and `max_gpus_per_node` from the largest. Old → new on Polaris (4 A100s a node):
+  every queue `gpus=3`, `max_gpus_per_node=7` → 4 and 4; a request of up to 7 GPUs a node was accepted → `gpus=5`
+  refused, "more than a node of queue 'prod' has (4 GPUs)". Each figure is now the value most of the queue's nodes
+  have (by the probe's per-shape counts; a node with no `ngpus` has none), and `max_gpus_per_node` the GPUs most of its
+  GPU nodes have, so a queue of CPU and GPU nodes still names its GPU nodes' (it had read the CPU nodes as having the
+  GPU nodes' GPUs, and the smallest node's cores). `nodes` still counts every node. Which Polaris nodes showed 3 and 7
+  is not known: the probe keeps no raw `pbsnodes` output.
 - **A node's give-back and a closing swarm's polls** (the reviews of 2026-12-08; vault `Modules/swarm_nodes.md`,
   `ledger.md`, `Planned/Agent swarms.md` §13; proofs `tests/test_swarm_give_back_20261208.py`, 13 tests: 10 red on
   379d9c8, 3 guards green before and after).

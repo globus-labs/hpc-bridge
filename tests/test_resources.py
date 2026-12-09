@@ -118,6 +118,23 @@ def test_pbs_queues_are_classified_by_node_sharing_and_default_place():
     assert resources.classify_pbs(queues=["q"], nodes=[], queue_attrs=[], server_attrs=[])[0].kind is None
 
 
+def test_a_pbs_queues_node_is_its_typical_node_and_its_gpu_nodes_still_count():
+    # The live Polaris probe of 2026-12-08 read the smallest and the largest of ANY node (3 GPUs, at most 7, on 4-GPU
+    # nodes). A queue of CPU and GPU nodes (Derecho's `main`-like: CPU nodes print no ngpus) reads as its typical node,
+    # and max_gpus_per_node as its typical GPU node; two GPU counts as common as each other: the larger is the most.
+    parts = resources.classify_pbs(
+        queues=["main", "two"],
+        nodes=["2488|128|256gb||default_shared|", "80|64|512gb|4|default_shared|", "1|64|512gb|3|default_shared|",
+               "1|32|512gb|8|default_shared|", "1|64|256gb|4|default_shared|two", "1|64|256gb|8|default_shared|two"],
+        queue_attrs=[], server_attrs=[])
+    p = {x.name: x for x in parts}
+    assert (p["main"].cores, p["main"].memory_gb, p["main"].gpus, p["main"].max_gpus_per_node) == (128, 256.0, 0, 4)
+    assert p["main"].nodes == 2570
+    assert resources.refusal({resources.GPUS: 4}, p["main"], named=[resources.GPUS], word="queue") is None
+    assert "(4 GPUs)" in resources.refusal({resources.GPUS: 5}, p["main"], named=[resources.GPUS], word="queue")
+    assert (p["two"].gpus, p["two"].max_gpus_per_node) == (4, 8)
+
+
 def test_a_pbs_probe_reaches_the_proposal():
     text = "\n".join([
         "HPCB_PROBE_BEGIN", "USER=u", "HOME=/home/u", "SCHED=pbs", "QUEUE=debug", "QUEUE=prod",

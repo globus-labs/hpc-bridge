@@ -133,10 +133,12 @@ class PartitionShape(BaseModel):
     # shared by default). whole_node: only whole nodes are ever allocated. None: not known.
     kind: Literal["per_core", "whole_node"] | None = None
     why: str | None = None                # the evidence for `kind`, in the scheduler's words
-    cores: int | None = None              # per node (the smallest node of the partition)
+    # per node: Slurm, the smallest node of the partition; PBS, the queue's typical node (what most of its nodes have)
+    cores: int | None = None
     memory_gb: float | None = None        # per node
     gpus: int | None = None               # per node (0: none)
-    max_gpus_per_node: int | None = None  # the LARGEST node's GPUs (a mixed CPU/GPU partition's smallest has none)
+    # the LARGEST node's GPUs (a mixed CPU/GPU partition's smallest has none); PBS: what most of its GPU nodes have
+    max_gpus_per_node: int | None = None
     mem_per_core_mb: int | None = None    # Slurm DefMemPerCPU: what a slice gets per core when it asks for no memory
     # Slurm MaxMemPerCPU: memory above it per CPU raises the job's CPUs (and the charge) — the ENFORCED per-core memory
     # share, the only one that raises a block's cores (hpc_bridge.resources.enforced_share_mb; DefMemPerCPU never does:
