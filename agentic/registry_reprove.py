@@ -11,7 +11,8 @@ parsl, node) — and `last_validated` becomes today; `worker_env.verified_with` 
 in the seed are kept (a targeted text edit, not a YAML round-trip). Commit + ingest the seed afterwards.
 
 The free tier, `hpc-bridge-registry-health`, compares the facility against that block every run; this tool is what
-catches what no published field shows (the endpoint's parsl, a QOS rule). Charges: one block, at most the entry's
+catches what no published field shows (the endpoint's parsl — which a `worker_env.strategy: match` worker reads on the
+node, so the parsl the worker reports is the proof it matched — a QOS rule). Charges: one block, at most the entry's
 walltime, on the given account (the user's allocation). Facility endpoints only — an SSH entry needs the user's
 credentials (Expanse: a one-time code) and is re-proven by hand.
 

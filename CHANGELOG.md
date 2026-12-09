@@ -49,6 +49,48 @@ installed plugin only when that version changes); git tags mark releases.
   those profiles map the identity it reads, without printing the variable.
 
 ### Fixed
+- **A facility block's worker runs the parsl its own user endpoint runs, or does not start** (vault
+  `Concepts/Facility catalog.md` `worker_env`, `Concepts/Registry health.md` "The worker's parsl",
+  `Modules/facility-mep.md`; proofs `tests/test_worker_parsl_match.py`, 28 tests: 16 red on 440fcd6, then 18 red on
+  the first version of this fix after review round 1, then 7 red on the second after round 2). A worker on another
+  parsl than the interchange of the user
+  endpoint that started its block runs and bills while every result is dropped, and the facility endpoint relaunches
+  blocks for the queued task for up to 48 h (Delta, 2026-10-06, about 1.7 GPU-h).
+  - **A new `worker_env.strategy`, `match`.** The entry's `env_setup` is plain shell written into the seed
+    (`catalog.entry.match_env_setup(<compute_mep_uuid>)`; YAML `>-`, one command a line), starting with a reader
+    (`facility_parsl_reader`). It finds the block's OWN user endpoint, the one whose `submit_scripts/` holds this job's
+    script (parsl names the job after it: `$SLURM_JOB_NAME`, or `$PBS_JOBNAME`), under
+    `${GLOBUS_COMPUTE_USER_DIR:-$HOME/.globus_compute}/uep.<facility endpoint uuid>.*`, and reads the parsl that user
+    endpoint's newest readable `*/interchange.log` names (both are its own where a facility relabelled its engine
+    between two of its lives; its last `Platform info: {'parsl_v': …}` line, either form; only digits, letters, `.`, `+`
+    and `-`). The install, last, takes exactly that,
+    `"parsl==$__hb_parsl"`, beside `globus-compute-endpoint=={gce_version}`, into a venv keyed by it
+    (`gce-venv-<gce>-py<X.Y>-parsl<ver>`). Not the newest log: two user endpoints of one facility can run different
+    parsl (Anvil builds each one's venv at its start), and the newest named the other one's.
+  - **A worker it cannot match refuses to start.** Old → new: no job name, the job's script in no user endpoint of the
+    facility endpoint (or in two), no readable `interchange.log` there, a log with no version line, or a failed install
+    → the worker started on whatever parsl its venv held → one line on stderr and `exit 1`, printed before any command
+    that could end the job first under `set -e -o pipefail`, so the block's job ends at once ("hpc-bridge: 0 user
+    endpoints of facility endpoint … hold the submit script of job …, not one, so the parsl it runs is unknown: this
+    worker will not start"; "hpc-bridge: … names no parsl version, …"; "hpc-bridge: could not install
+    parsl==2026.11.30, the version this facility endpoint runs, with globus-compute-endpoint==4.19.0: this worker will
+    not start"). On a facility endpoint a first pilot that dies before it connects puts its user endpoint in bad state:
+    the check fails and the facility relaunches nothing, though each later check hpc-bridge sends starts one more
+    short block; on a user endpoint that already had a block, parsl relaunches one for the still-queued check each time,
+    each billing only the seconds the refusal takes (vault `Registry health`).
+  - **Never the facility's floating default under `match`.** Old → new: with no globus-compute-endpoint version to pin,
+    `MEPFacility.sanitize_uec` dropped the entry's worker_init and the facility's default ran (it floats parsl) → on a
+    `match` entry it sends a worker_init that refuses ("hpc-bridge: the globus-compute-endpoint version this facility
+    endpoint runs is unknown, …").
+  - **Delta and Anvil match, older plugins too.** Old → new: Delta `pin` (`"parsl==2026.8.10"`, stale since NCSA moved
+    to gce 4.19.0) → `match`; Anvil `float` (`--upgrade`, right only until the next weekly parsl release) → `match`.
+    The reader is no placeholder, so a plugin from before `match` (0.1.32, checked through the real Anvil and Delta
+    templates) sends it unchanged and its blocks match as well. `verified_with` and `verification` are unchanged until
+    a re-prove.
+  - **The curator's check.** `worker_env_problems(compute, compute_mep_uuid)`: a `match` `env_setup` must be exactly
+    `match_env_setup(<its own compute_mep_uuid>)` — the reader for its own facility endpoint, then the one install of
+    `"parsl==$__hb_parsl"`, last, with its own `|| { echo "hpc-bridge: …" >&2; exit 1; }` — so nothing else in it can
+    install, upgrade (`-U`) or redirect (`--python`, `--target`, `--prefix`) parsl.
 - **A whole node on a facility endpoint gives its worker the node's cores** (the Anvil field report of 2026-12-09: a
   campaign on `wholenode` ran two exclusive 128-core blocks, 340.9 core-hours, with every row on CPU 0; vault
   `Modules/facility-mep.md`, `pool.md`, `ledger.md`, `handoff.md`, `resources.md`, `terms.md`, `models.md`,

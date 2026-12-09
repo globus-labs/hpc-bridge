@@ -19,6 +19,10 @@ PYTHON_VERSION_TOKEN = "{python_version}"
 # Keys the SERVER reads from a shape's user_endpoint_config (shape discriminators): never dropped from the
 # runtime dict by a facility's schema filter; stripped only at dispatch (`dispatch_uec`).
 INTERNAL_KEYS = frozenset({"compute"})
+# The worker_init a `match` entry (worker_env) sends when there is no globus-compute-endpoint version to pin: the
+# facility's own default worker_init would float parsl, so the worker refuses to start instead
+_NO_GCE_REFUSAL = ('echo "hpc-bridge: the globus-compute-endpoint version this facility endpoint runs is unknown, so '
+                   'its worker cannot be matched: this worker will not start" >&2; exit 1')
 
 
 def _same_version(a: str, b: str) -> bool:
@@ -385,14 +389,20 @@ class MEPFacility:
 
     def sanitize_uec(self, uec: dict) -> dict:
         """The final user_endpoint_config for a submit, made to fit the FACILITY's contract:
-        - `{gce_version}` / `{python_version}` in worker_init resolved (the version skew fix);
+        - `{gce_version}` / `{python_version}` in worker_init resolved (the version skew fix); with no version to pin,
+          the facility's default worker_init runs — except on a `match` entry, whose worker then refuses to start;
         - when the published schema forbids unknown keys, everything not in it is dropped (Anvil rejects
           `interface`, `compute`, `max_workers_per_node`; Delta ignores extras) and the drop is noted."""
         out = dict(uec)
         wi = out.get("worker_init")
         if isinstance(wi, str) and (GCE_VERSION_TOKEN in wi or PYTHON_VERSION_TOKEN in wi):
             gce = self._pinned_gce_version()
-            if GCE_VERSION_TOKEN in wi and not gce:
+            if GCE_VERSION_TOKEN in wi and not gce and getattr(self.worker_env, "strategy", None) == "match":
+                # never the facility's default here: it floats parsl, the skew `match` exists to prevent
+                out["worker_init"] = _NO_GCE_REFUSAL
+                self._note("worker version unknown: this facility's worker will not start (its default worker_init "
+                           "would float parsl)")
+            elif GCE_VERSION_TOKEN in wi and not gce:
                 # no version to pin to: the facility's own default worker_init is the safer fallback
                 out.pop("worker_init", None)
                 self._note("worker version unknown: using the facility's default worker_init")

@@ -3,6 +3,7 @@ in step with the facility's user endpoint (`compute.worker_env`), and an attach 
 moved since the entry was proven says so. parsl's interchange<->worker protocol changes between releases, and a
 skew lets a block run and bill while every result is dropped (Anvil floated ahead of our worker; Delta's fixed
 install sat behind a fresh worker venv)."""
+import re
 from pathlib import Path
 
 import pytest
@@ -22,6 +23,11 @@ def _compute(env_setup, **over):
 def _seed(name, entry_id):
     rows = yaml.safe_load((SEEDS / name).read_text())
     return CatalogEntry.model_validate(next(r for r in rows if r["id"] == entry_id))
+
+
+# the version Delta's entry was last proven with (a re-prove moves it), and one it was never proven with
+DELTA_VERIFIED = _seed("ncsa-delta.yaml", "delta").compute.worker_env.verified_with
+UPGRADED = "9.99.0"
 
 
 class _Client:
@@ -84,34 +90,34 @@ def test_ingest_refuses_an_entry_whose_worker_env_does_not_check(tmp_path):
 def test_the_registry_entries_carry_their_worker_rules():
     delta, anvil, lab = (_seed("ncsa-delta.yaml", "delta"), _seed("anvil.yaml", "anvil"),
                          _seed("globus-cluster.yaml", "globus-labs"))
-    assert delta.compute.worker_env.strategy == "pin" and '"parsl==2026.8.10"' in delta.compute.env_setup
-    assert anvil.compute.worker_env.strategy == "float" and "--upgrade" in anvil.compute.env_setup
+    for e in (delta, anvil):   # each reads its own user endpoint's parsl on the node (test_worker_parsl_match)
+        assert e.compute.worker_env.strategy == "match" and '"parsl==$__hb_parsl"' in e.compute.env_setup
     assert lab.compute.worker_env.strategy == "pin" and lab.compute.worker_env.verified_with == "4.15.0"
     assert "parsl==2026.4.20" in lab.compute.env_setup  # gce 4.15.0's own exact pin, stated
     from hpc_bridge.catalog.entry import worker_env_problems
-    assert [worker_env_problems(e.compute) for e in (delta, anvil, lab)] == [[], [], []]
-    # the install stays self-contained: no placeholder an older plugin would pass through unresolved
+    assert [worker_env_problems(e.compute, e.compute_mep_uuid) for e in (delta, anvil, lab)] == [[], [], []]
+    # the install stays self-contained: no placeholder an older plugin would pass through unresolved (only `{name}`
+    # tokens: a shell's `${…}` and `{ …; }` are the line's own)
     for e in (delta, anvil, lab):
-        leftover = e.compute.env_setup.replace("{gce_version}", "").replace("{python_version}", "")
-        assert "{" not in leftover.replace("${", "")
+        assert set(re.findall(r"(?<!\$)\{(\w+)\}", e.compute.env_setup)) <= {"gce_version", "python_version"}
 
 
-def test_the_worker_init_sent_to_delta_pins_its_parsl():
+def test_the_worker_init_sent_to_delta_matches_its_parsl():
     fac = MEPFacility.from_entry(_seed("ncsa-delta.yaml", "delta"), account="abcd-delta-gpu")
     fac.endpoint_version = "4.16.0"
     uec = fac.sanitize_uec(fac.config_template(None)[1])
-    assert '"globus-compute-endpoint==4.16.0" "parsl==2026.8.10"' in uec["worker_init"]
+    assert '"globus-compute-endpoint==4.16.0" "parsl==$__hb_parsl"' in uec["worker_init"]
     assert "--upgrade" not in uec["worker_init"]
 
 
 async def test_an_upgraded_facility_is_flagged_at_attach():
     entry = _seed("ncsa-delta.yaml", "delta")
-    fac = MEPFacility.from_entry(entry, client_factory=lambda: _Client("4.17.0"))
+    fac = MEPFacility.from_entry(entry, client_factory=lambda: _Client(UPGRADED))
     await fac.load_template()
     note = fac.stale_worker_note()
-    assert note and "v4.17.0" in note and "v4.16.0" in note and note in fac.template_notes
+    assert note and f"v{UPGRADED}" in note and f"v{DELTA_VERIFIED}" in note and note in fac.template_notes
 
-    same = MEPFacility.from_entry(entry, client_factory=lambda: _Client("4.16.0"))
+    same = MEPFacility.from_entry(entry, client_factory=lambda: _Client(DELTA_VERIFIED))
     await same.load_template()
     assert same.stale_worker_note() is None and not any("STALE" in n for n in same.template_notes)
 
@@ -136,13 +142,14 @@ def test_a_long_allocation_on_a_facility_endpoint_names_the_silent_block_and_the
     assert "RUNNING" not in _allocating_notice("main", 480, facility_mep=False)    # our own endpoints can stop
 
 
-def test_the_worker_init_sent_to_anvil_floats_at_the_client_version():
+def test_the_worker_init_sent_to_anvil_matches_its_parsl_at_the_client_version():
     from importlib.metadata import version
 
     fac = MEPFacility.from_entry(_seed("anvil.yaml", "anvil"), account="abc123456")
     fac.endpoint_version = "4.16.0"
     wi = fac.sanitize_uec(fac.config_template(None)[1])["worker_init"]
-    assert f'--upgrade "globus-compute-endpoint=={version("globus-compute-sdk")}"' in wi
+    assert '"globus-compute-endpoint==' + version("globus-compute-sdk") + '" "parsl==$__hb_parsl"' in wi
+    assert "--upgrade" not in wi
 
 
 async def test_a_failed_status_call_still_reads_the_template_and_keeps_the_pin():
@@ -155,7 +162,8 @@ async def test_a_failed_status_call_still_reads_the_template_and_keeps_the_pin()
     fac = MEPFacility.from_entry(_seed("ncsa-delta.yaml", "delta"), client_factory=lambda: _NoStatus("4.16.0"))
     assert await fac.manager_online(fac.endpoint_id) is True
     assert fac.endpoint_version == "4.16.0"
-    assert '"parsl==2026.8.10"' in fac.sanitize_uec(fac.config_template(None)[1])["worker_init"]
+    wi = fac.sanitize_uec(fac.config_template(None)[1])["worker_init"]
+    assert '"globus-compute-endpoint==4.16.0" "parsl==$__hb_parsl"' in wi
 
 
 async def test_an_unreadable_facility_version_falls_back_to_the_verified_one():
@@ -166,12 +174,13 @@ async def test_an_unreadable_facility_version_falls_back_to_the_verified_one():
     fac = MEPFacility.from_entry(_seed("ncsa-delta.yaml", "delta"), client_factory=lambda: _NoMetadata("x"))
     await fac.load_template()
     wi = fac.sanitize_uec(fac.config_template(None)[1])["worker_init"]
-    assert '"globus-compute-endpoint==4.16.0" "parsl==2026.8.10"' in wi
+    assert f'"globus-compute-endpoint=={DELTA_VERIFIED}" "parsl==$__hb_parsl"' in wi
 
 
 async def test_versions_compare_by_value_not_spelling():
     entry = _seed("ncsa-delta.yaml", "delta")
-    for live in ("4.16", "v4.16.0", " 4.16.0 "):
+    assert DELTA_VERIFIED.endswith(".0")   # the short spelling below drops a zero patch
+    for live in (DELTA_VERIFIED[:-2], f"v{DELTA_VERIFIED}", f" {DELTA_VERIFIED} "):
         fac = MEPFacility.from_entry(entry, client_factory=lambda live=live: _Client(live))
         await fac.load_template()
         assert fac.stale_worker_note() is None, live
@@ -184,12 +193,12 @@ async def test_the_stale_note_reaches_the_connect_notice(monkeypatch):
     from tests.fakes import FakeCatalog
 
     entry = _seed("ncsa-delta.yaml", "delta")
-    fac = MEPFacility.from_entry(entry, client_factory=lambda: _Client("4.17.0"))
+    fac = MEPFacility.from_entry(entry, client_factory=lambda: _Client(UPGRADED))
     app = AppCtx(facility=fac, profile=Profile())
     monkeypatch.setattr(binding, "make_catalog", lambda: FakeCatalog([entry]))
     monkeypatch.setattr(binding, "_facility_from_entry", lambda e, *, account: fac)
     res = await server._connect_facility(app, "delta")
-    assert "STALE ENTRY" in res.notice and "v4.17.0" in res.notice
+    assert "STALE ENTRY" in res.notice and f"v{UPGRADED}" in res.notice
 
 
 def test_ingest_refuses_a_worker_env_the_client_would_quietly_drop(tmp_path):
@@ -238,7 +247,7 @@ def test_ingest_takes_a_seed_directory(tmp_path):
 async def test_the_stale_note_names_a_python_or_template_change_too():
     from hpc_bridge.catalog.entry import CatalogEntry, facility_fingerprint
 
-    md = {"endpoint_version": "4.16.0", "python_version": "3.13.13", "user_config_template": "engine: {}\n",
+    md = {"endpoint_version": DELTA_VERIFIED, "python_version": "3.13.13", "user_config_template": "engine: {}\n",
           "user_config_schema": {"type": "object"}, "display_name": "Delta"}
 
     class _MD:
