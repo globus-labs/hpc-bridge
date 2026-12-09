@@ -100,14 +100,14 @@
       - {name: wholenode, kind: whole_node, why: "Anvil's whole-node partition", cores: 128, memory_gb: 251.4,
          billing: {cpu: 1.0}}
   provenance: curated
-  last_validated: 2026-10-09
+  last_validated: 2026-12-09
   verification:                    # written by agentic/registry_reprove.py — what the live run met
-    verified_on: 2026-10-09
+    verified_on: 2026-12-09
     endpoint_version: "4.16.0"
     python_version: "3.13.15"
     template_sha256: "465bc5f8dd3b2ee0c3468c622577aeccedecd434349236bc598433e6a99c41e3"
-    config_sha256: "78d03993c6455975f8ef4f705cde1b3a5c16019575794cbef69e6396c7b85eaa"
-    worker: "py3.13.12 dill0.3.9 parsl2026.10.5 on a007.anvil.rcac.purdue.edu"
+    config_sha256: "ef0a5132beec699611687dfff5f8831b8ec6e47f445af2346debf5e804052bc8"
+    worker: "py3.13.12 dill0.3.9 parsl2026.11.30 gce4.18.0 on a014.anvil.rcac.purdue.edu"
   # The PERSONAL route: an endpoint hpc-bridge stands up over SSH on Anvil's login node, its own id `anvil-personal`
   # (endpoint `hpc-bridge-anvil-personal`), so its ledger records, envelopes and spend never mix with the facility
   # route's. From the retired SSH entry (tests/catalog_fixtures/anvil-ssh.yaml); client-side {venv}/{user} resolve at
