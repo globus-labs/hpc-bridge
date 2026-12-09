@@ -69,32 +69,44 @@ installed plugin only when that version changes); git tags mark releases.
   multi-user endpoint refuses `open_campaign` (it runs there drain-only, since 3b). `/hpc-connect` step 2 matches.
 
 ### Fixed
-- **A facility block's worker runs the parsl the facility's own endpoint runs, or does not start** (vault
+- **A facility block's worker runs the parsl its own user endpoint runs, or does not start** (vault
   `Concepts/Facility catalog.md` `worker_env`, `Concepts/Registry health.md` "The worker's parsl",
-  `Modules/facility-mep.md`; proofs `tests/test_worker_parsl_match.py`, 16 tests, all red on 440fcd6). A worker on
-  another parsl than the facility endpoint's interchange runs and bills while every result is dropped, and the facility
-  endpoint relaunches blocks for the queued task for up to 48 h (Delta, 2026-10-06, about 1.7 GPU-h).
-  - **A new `worker_env.strategy`, `match`.** The block's worker_init reads the parsl from the newest
-    `~/.globus_compute/uep.<facility endpoint uuid>.*/GlobusComputeEngine-HighThroughputExecutor/interchange.log`
-    (its last `Platform info: {'parsl_v': …}` line, in either the globus-compute-endpoint or the parsl form) and
-    installs exactly that beside `globus-compute-endpoint=={gce_version}`: the entry's install names
-    `"parsl=={facility_parsl}"`, which `MEPFacility.sanitize_uec` resolves (`match_facility_parsl`). The uuid is the
-    entry's `compute_mep_uuid`, made canonical; only digits, letters, `.`, `+` and `-` are read as the version.
-  - **A worker it cannot match refuses to start.** Old → new: no log, a log with no version line, or a failed install
-    → the worker started on whatever parsl its venv held → one line on stderr and `exit 1`, so the block's job ends at
-    once ("hpc-bridge: no interchange.log of facility endpoint … in ~/.globus_compute, so the parsl it runs is unknown:
-    this worker will not start"; "hpc-bridge: … names no parsl version, …"; "hpc-bridge: could not install
+  `Modules/facility-mep.md`; proofs `tests/test_worker_parsl_match.py`, 25 tests: 16 red on 440fcd6, then 18 red on
+  the first version of this fix after review round 1). A worker on another parsl than the interchange of the user
+  endpoint that started its block runs and bills while every result is dropped, and the facility endpoint relaunches
+  blocks for the queued task for up to 48 h (Delta, 2026-10-06, about 1.7 GPU-h).
+  - **A new `worker_env.strategy`, `match`.** The entry's `env_setup` starts with a reader, plain shell written into
+    the seed (`catalog.entry.facility_parsl_reader(<compute_mep_uuid>)`; YAML `>-`, one command a line). It finds the
+    block's OWN user endpoint, the one whose `submit_scripts/` holds this job's script (parsl names the job after it:
+    `$SLURM_JOB_NAME`, or `$PBS_JOBNAME`), under `${GLOBUS_COMPUTE_USER_DIR:-$HOME/.globus_compute}/uep.<facility
+    endpoint uuid>.*`, and reads the parsl that user endpoint's `*/interchange.log` names (its last `Platform info:
+    {'parsl_v': …}` line, either form; only digits, letters, `.`, `+` and `-`). The install takes exactly that,
+    `"parsl==$__hb_parsl"`, beside `globus-compute-endpoint=={gce_version}`, into a venv keyed by it
+    (`gce-venv-<gce>-py<X.Y>-parsl<ver>`). Not the newest log: two user endpoints of one facility can run different
+    parsl (Anvil builds each one's venv at its start), and the newest named the other one's.
+  - **A worker it cannot match refuses to start.** Old → new: no job name, the job's script in no user endpoint of the
+    facility endpoint (or in two), no `interchange.log` there (or two), a log with no version line, or a failed install
+    → the worker started on whatever parsl its venv held → one line on stderr and `exit 1`, printed before any command
+    that could end the job first under `set -e -o pipefail`, so the block's job ends at once ("hpc-bridge: 0 user
+    endpoints of facility endpoint … hold the submit script of job …, not one, so the parsl it runs is unknown: this
+    worker will not start"; "hpc-bridge: … names no parsl version, …"; "hpc-bridge: could not install
     parsl==2026.11.30, the version this facility endpoint runs, with globus-compute-endpoint==4.19.0: this worker will
     not start"). On a facility endpoint a first pilot that dies before it connects puts its user endpoint in bad state:
-    the check fails and nothing relaunches; on a user endpoint that already had a block, parsl relaunches one for the
-    still-queued check each time, each billing only the seconds the refusal takes (vault `Registry health`).
-  - **Delta and Anvil match.** Old → new: Delta `pin` (`"parsl==2026.8.10"`, stale since NCSA moved to gce 4.19.0) →
-    `match`; Anvil `float` (`--upgrade`, right only until the next weekly parsl release) → `match`. `verified_with` and
-    `verification` are unchanged until a re-prove.
-  - **The curator's check.** `worker_env_problems`: a `match` install must carry `"parsl=={facility_parsl}"` and end
-    `|| { echo "hpc-bridge: …" >&2; exit 1; }`; `{facility_parsl}` is refused under any other strategy. An older plugin
-    reading the new entries passes the token through unresolved: uv refuses it (`Couldn't parse requirement`) and that
-    refusal ends the block at once — it loses the facility, it never gets a worker on the wrong parsl.
+    the check fails and the facility relaunches nothing, though each later check hpc-bridge sends starts one more
+    short block; on a user endpoint that already had a block, parsl relaunches one for the still-queued check each time,
+    each billing only the seconds the refusal takes (vault `Registry health`).
+  - **Never the facility's floating default under `match`.** Old → new: with no globus-compute-endpoint version to pin,
+    `MEPFacility.sanitize_uec` dropped the entry's worker_init and the facility's default ran (it floats parsl) → on a
+    `match` entry it sends a worker_init that refuses ("hpc-bridge: the globus-compute-endpoint version this facility
+    endpoint runs is unknown, …").
+  - **Delta and Anvil match, older plugins too.** Old → new: Delta `pin` (`"parsl==2026.8.10"`, stale since NCSA moved
+    to gce 4.19.0) → `match`; Anvil `float` (`--upgrade`, right only until the next weekly parsl release) → `match`.
+    The reader is no placeholder, so a plugin from before `match` (0.1.32, checked through the real Anvil and Delta
+    templates) sends it unchanged and its blocks match as well. `verified_with` and `verification` are unchanged until
+    a re-prove.
+  - **The curator's check.** `worker_env_problems(compute, compute_mep_uuid)`: a `match` `env_setup` must start with
+    the reader for its own facility endpoint exactly as `facility_parsl_reader` writes it, and end with the install of
+    `"parsl==$__hb_parsl"` and its own `|| { echo "hpc-bridge: …" >&2; exit 1; }`.
 - **A node's give-back and a closing swarm's polls** (the reviews of 2026-12-08; vault `Modules/swarm_nodes.md`,
   `ledger.md`, `Planned/Agent swarms.md` §13; proofs `tests/test_swarm_give_back_20261208.py`, 13 tests: 10 red on
   379d9c8, 3 guards green before and after).

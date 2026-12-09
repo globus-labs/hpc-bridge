@@ -180,8 +180,9 @@ knobs (qos, cores_per_node, scheduler_options…). Driver: `agentic/mep_live_che
   temporary `~/.config/uv/uv.toml` `constraint-dependencies = ["parsl==2026.8.10"]` on Delta pinned the worker venv, the
   queued tasks completed (21 success, 3 failed on cancelled blocks), and the endpoints released their blocks.
   Fix (0.1.19): Delta's entry pins `"parsl==2026.8.10"` in its install, `worker_env.strategy: pin`. Superseded
-  2026-12-09 for both Delta and Anvil by `worker_env.strategy: match` (the block reads the endpoint's parsl from its
-  own log): Delta's pin went stale with gce 4.19.0, Anvil's float at each parsl release ([[Registry health]]).
+  2026-12-09 for both Delta and Anvil by `worker_env.strategy: match` (the block reads the parsl its own user endpoint
+  runs from that endpoint's log): Delta's pin went stale with gce 4.19.0, Anvil's float at each parsl release
+  ([[Registry health]]).
 - **Expanse** (SSH, one-time code) — the login shape and the scheduler-rejection path worked (a wrong account, `CIS250223` instead of the project `chi152`, came back as a terminal REJECTED, nothing billed). With `chi152` the block PENDED forever: `QOSMaxCpuPerJobLimit`, because Parsl's SlurmProvider defaults to `--exclusive` (a whole 128-core node) and `shared` caps a job at 127 CPUs. Fix 0.1.20: `defaults.exclusive: false` in the entry. A running endpoint keeps its old template until torn down and re-bootstrapped. **PASS on 0.1.20** after a teardown + fresh bootstrap: worker on exp-1-15 (1 CPU, job 54706201, 12 s), stop `down`. All four registry facilities proven 2026-10-06.
 - **ALCF Polaris** (MEP `9a947ba5-…aadec`, PBS Pro), added to the registry 2026-10-13 as `polaris`. The endpoint
   (`polaris-esn-02-ep`, gce 4.9.0, Python 3.13.11) is not high-assurance and maps identities through PAM. Its template

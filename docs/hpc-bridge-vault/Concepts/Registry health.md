@@ -41,11 +41,15 @@ its login prompt.
 
 ## The worker's parsl — `match` (2026-12-09)
 Delta's `pin` went stale when NCSA moved to gce 4.19.0, and Anvil's `float` matched only until the next weekly parsl
-release. Under `match` ([[Facility catalog]] `worker_env`) the block's worker_init reads the parsl the facility's
-endpoint runs from the newest `interchange.log` of that endpoint's user endpoints in the user's home, installs exactly
-that, and **refuses** a worker it cannot match: one `hpc-bridge: … this worker will not start` line on stderr and
-`exit 1` (no log, no version line, a failed install). parsl writes the job's stderr into its block error, so the line
-reaches the check's failure text. Proofs: `tests/test_worker_parsl_match.py` (the real seeds' worker_init under bash).
+release. Under `match` ([[Facility catalog]] `worker_env`) the seed's `env_setup` starts with a reader, plain shell
+(`facility_parsl_reader`), that finds the block's OWN user endpoint — the one whose `submit_scripts/` holds this job's
+script — reads the parsl its `interchange.log` names, installs exactly that into a venv keyed by it, and **refuses** a
+worker it cannot match: one `hpc-bridge: … this worker will not start` line on stderr and `exit 1` (no job name, not
+exactly one such user endpoint or log, no version line, a failed install). Not the newest log: two user endpoints of
+one facility can run different parsl (Anvil builds each one's venv at its start). Every plugin version runs the
+reader, since it is no placeholder. parsl writes the job's stderr into its block error, so the line reaches the
+check's failure text. Proofs: `tests/test_worker_parsl_match.py` (the real seeds' worker_init under bash, and as a
+0.1.32 plugin sends it).
 
 What a pilot that exits at once does next on a **facility** endpoint (parsl 2026.10: HTEX reads a terminal job that
 never connected as MISSING; `simple_error_handler` sets bad state when every block that executor ever had is FAILED or
@@ -53,11 +57,16 @@ MISSING, threshold `max(1, init_blocks)`). hpc-bridge never gives a facility end
 request ([[warmth]] `_fresh_block`, SSH only), so it depends on the user endpoint the config lands on:
 - **A user endpoint with no block before it** (the usual case: Delta's and Anvil's user endpoints exit five idle
   minutes after their last task, `idle_heartbeats_soft: 10`): its first pilot dies → bad state → the check fails,
-  parsl's strategy skips an executor in bad state, and the user endpoint stops. Nothing relaunches. hpc-bridge reads the failure as no terminal verdict
-  (`_terminal_failure` takes only a refused submit, no account or a conflict streak), so the next `ensure_endpoint_up`
-  or `run_shell` sends a new check, and the facility starts the user endpoint again: one more short block per call.
-  Where gce 4.18's publisher loses that failure (it stops right after bad state), the service lists the check as
-  queued for good and hpc-bridge waits on it rather than resubmit ([[runner]]): no further block.
+  parsl's strategy skips an executor in bad state, and the user endpoint stops. The facility relaunches nothing. But
+  hpc-bridge reads the failure as no terminal verdict (`_terminal_failure` takes only a refused submit, no account or
+  a conflict streak), so the next `ensure_endpoint_up` or `run_shell` sends a new check, and the facility starts the
+  user endpoint again: one more short block per call that follows a failure. Where gce 4.18's publisher loses that
+  failure (it stops right after bad state), the service lists the check as queued; hpc-bridge waits on it, but only
+  for `_CANARY_MAX_WAIT_S` (300 s, [[runner]] `canary`), then sends a new check, and the stopped user endpoint starts
+  again: about one more block per 300 s while calls continue. Worst case for a refusing facility under
+  `agentic/registry_reprove.py` (a call every ~38 s — the 8 s check and a 30 s pause — for its 900 s): about 11 short
+  blocks, one per failure cycle (parsl's status poll, ≤ 60 s, then the next pass), each billing only the seconds the
+  refusal takes; about 3 where the failures are lost.
 - **A user endpoint that already had a block connect** (the same config again inside its idle window): a dead pilot
   is not every block failed, so no bad state — parsl relaunches a block for the still-queued check each time one dies,
   for as long as the check waits: up to the facility template's `idle_heartbeats_hard` (5,760 × 30 s = 48 h on Delta
