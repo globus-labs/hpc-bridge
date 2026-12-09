@@ -725,7 +725,8 @@ async def test_the_anvil_seed_offers_both_routes_its_personal_one_from_the_retir
         assert getattr(p.compute, key) == old["compute"][key], key
     for key in ("partition", "walltime", "max_workers_per_node", "nodes_per_block", "max_blocks"):
         assert getattr(p.defaults, key) == old["defaults"][key], key
-    assert anvil.personal is not None and anvil.personal.verified_on is None   # a live free check fills it later
+    # The live free check of 2026-12-08 (bootstrap over SSH, the login shape, teardown) proved it.
+    assert anvil.personal is not None and str(anvil.personal.verified_on) == "2026-12-08"
     assert p.defaults.partitions and {s.name for s in p.defaults.partitions} >= {"debug", "shared"}
 
 

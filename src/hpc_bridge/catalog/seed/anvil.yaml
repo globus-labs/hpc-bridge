@@ -80,7 +80,8 @@
   # (endpoint `hpc-bridge-anvil-personal`), so its ledger records, envelopes and spend never mix with the facility
   # route's. From the retired SSH entry (tests/catalog_fixtures/anvil-ssh.yaml); client-side {venv}/{user} resolve at
   # the bootstrap. `defaults` are merged over the entry's above (the partitions there inherited; `extra`, the facility
-  # template's own keys, left with the facility route). No `verified_on` until the live free check has run.
+  # template's own keys, left with the facility route). `verified_on`: the free live check of 2026-12-08 — over SSH
+  # (key) to login04, the endpoint up, sinfo and mybalance through the login shape, a full teardown; no block started.
   personal:
     ssh_host: anvil.rcac.purdue.edu
     auth_method: ssh-key
@@ -96,4 +97,5 @@
       max_workers_per_node: 2
       nodes_per_block: 1
       max_blocks: 1
+    verified_on: 2026-12-08
 
