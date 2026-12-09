@@ -98,7 +98,7 @@ def test_the_registry_entries_carry_their_worker_rules():
 
 
 def test_the_worker_init_sent_to_delta_matches_its_parsl():
-    fac = MEPFacility.from_entry(_seed("ncsa-delta.yaml", "delta"), account="abc123456")
+    fac = MEPFacility.from_entry(_seed("ncsa-delta.yaml", "delta"), account="abcd-delta-gpu")
     fac.endpoint_version = "4.16.0"
     uec = fac.sanitize_uec(fac.config_template(None)[1])
     assert '"globus-compute-endpoint==4.16.0" "parsl==$__hb_parsl"' in uec["worker_init"]

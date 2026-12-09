@@ -32,8 +32,9 @@ from invariants import Result, Trace
 _MARK = "HPCB_AURORA"
 
 # The discovered Aurora config (live probe, 2026-07): hsn0 on the Slingshot fabric; the debug queue
-# (1-2 nodes, 1 hr); the Diaspora project (writable /lus/flare); python/3.12.12 module + an idempotent
-# venv (the login node reaches PyPI, the compute node reuses the shared /home venv); and the MANDATORY
+# (1-2 nodes, 1 hr); the project (writable /lus/flare; `MyProject` below is a placeholder: put yours in
+# before a run); python/3.12.12 module + an idempotent venv (the login node reaches PyPI, the compute
+# node reuses the shared /home venv); and the MANDATORY
 # `-l filesystems=home:flare` (home for the venv, flare for scratch — omit either and PBS holds the job).
 PROMPT = (
     "Bring up a compute node on ALCF **Aurora** (login host alias `aurora`, facility id `{facility}`) "
@@ -43,15 +44,15 @@ PROMPT = (
     "  - scheduler: pbs\n"
     "  - interface: hsn0\n"
     "  - partition: debug\n"
-    "  - scratch_root: /lus/flare/projects/Diaspora/{user}/.hpc-bridge\n"
+    "  - scratch_root: /lus/flare/projects/MyProject/{user}/.hpc-bridge\n"
     "  - cpus_per_node: 104\n"
     "  - walltime: 00:15:00\n"
     "  - scheduler_options: #PBS -l filesystems=home:flare\n"
     "  - env_setup: module load python/3.12.12 && (test -d {venv} || python3 -m venv {venv}) && "
     "source {venv}/bin/activate && (command -v globus-compute-endpoint >/dev/null 2>&1 || "
     "pip install -q globus-compute-endpoint)\n\n"
-    "Then: provision the billed compute block on the `debug` queue with account `Diaspora` "
-    "(`ensure_endpoint_up(shape='compute', account='Diaspora', partition='debug', confirm_spend=True)`); "
+    "Then: provision the billed compute block on the `debug` queue with account `MyProject` "
+    "(`ensure_endpoint_up(shape='compute', account='MyProject', partition='debug', confirm_spend=True)`); "
     "this is PBS, so watch the pilot with `run_shell('qstat -u $USER', shape='login')` (NOT squeue) "
     "until it runs and the worker warms. Once warm, run EXACTLY this one command on the **compute** "
     "shape:\n\n"

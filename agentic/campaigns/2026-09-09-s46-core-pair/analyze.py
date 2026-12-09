@@ -8,7 +8,7 @@ import os
 import sys
 from collections import Counter, defaultdict
 
-RUNS = "/Users/gusellerm/Projects/hpc-bridge/agentic/runs"
+RUNS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "runs")   # agentic/runs
 LABELS = {"s46hermes": "hermes/Argo", "s46claude": "Claude Code"}
 
 

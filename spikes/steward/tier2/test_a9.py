@@ -53,7 +53,7 @@ def job(first_seen, state, first_active=None, last_active=None, phase="b1", ende
 # ---------------------------------------------------------------- the caps: tally, abort, patience, block counts
 
 def test_the_approved_caps(a9):
-    assert (a9.ACCOUNT, a9.QUEUE, a9.WALLTIME) == ("Diaspora", "debug", "00:15:00")
+    assert (a9.ACCOUNT, a9.QUEUE, a9.WALLTIME) == ("MyProject", "debug", "00:15:00")
     assert (a9.CAP_NH, a9.ABORT_NH, a9.QUEUE_PATIENCE_S) == (1.0, 0.9, 1800)
     assert a9.MAX_JOBS == {"b1": 1, "b2": 1, "b3": 2} and a9.MAX_JOBS_TOTAL == 4
     # every job the session may make, each at full walltime, still fits under the hard stop
@@ -364,7 +364,7 @@ def test_uec_shapes(a9):
     s3 = a9.steward_snippet("a9-1202-b3", COLLECTOR, a9.proxy_env("proxy"))
     b1, b2, b3 = a9.uec_b1("1202", "n1"), a9.uec_b2("1202", s2, "n2"), a9.uec_b3("1202", s3, "n3")
     for u in (b1, b2, b3):
-        assert (u["account"], u["queue"], u["walltime"], u["nodes_per_block"]) == ("Diaspora", "debug", "00:15:00", 1)
+        assert (u["account"], u["queue"], u["walltime"], u["nodes_per_block"]) == ("MyProject", "debug", "00:15:00", 1)
         assert (u["max_blocks"], u["min_blocks"], u["init_blocks"]) == (1, 0, 0)
         json.dumps(u)
     assert "worker_init" not in b1 and b1["max_idletime"] == 60

@@ -19,7 +19,7 @@ This is a *thread-scoped* handoff. For the repo-wide state read `HANDOFF.md`; fo
 3. **`HANDOFF.md`** (repo root) — the repo-wide "now" (V1 sprint state, how-to-run, gotchas). This ACP thread is one strand on top of that.
 4. **The design record for THIS work — `docs/hpc-bridge-vault/Planned/ACP interactive benchmark driver.md`** — the plan, the decision (harness-compat axis), the CONFIRMED-vs-known-issue log, and the recovery direction. **This is the single most important doc for this thread; keep it in step with the code.**
 5. **The study — `docs/hpc-bridge-vault/Reference/Cross-harness study - gpt-oss-120b vs Claude.md`** — the earlier model-vs-model results and, crucially, the **confound analysis** (why the old interactive numbers were not a valid model comparison).
-6. **Auto-memory** — `~/.claude/projects/-Users-gusellerm-Projects-hpc-bridge/memory/`, especially `hermes-alcf-operator.md` (the whole cross-harness journey #132→#148, in detail) and `cross-harness-portability.md`. `MEMORY.md` is the index.
+6. **Auto-memory** — `~/.claude/projects/<the checkout's path, slashes as dashes>/memory/`, especially `hermes-alcf-operator.md` (the whole cross-harness journey #132→#148, in detail) and `cross-harness-portability.md`. `MEMORY.md` is the index.
 
 ---
 

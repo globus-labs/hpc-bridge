@@ -5,6 +5,38 @@ installed plugin only when that version changes); git tags mark releases.
 
 ## Unreleased
 
+### Changed
+- **Sample project ids are placeholders everywhere else too**: tests, scenarios, spikes, the vault, `HANDOFF.md` and
+  this changelog use the same placeholders (`abc123456`/`abc123456-gpu`, `abcd-delta-gpu`, `abc123`, `MyProject`,
+  `m0000`) instead of the maintainer's real ACCESS, NCSA, SDSC, ALCF and NERSC project ids. No behaviour changes;
+  `agentic/scenarios/aurora_pbs_bringup.py` and `spikes/steward/tier2/a9.py` (live runs) now need the real project
+  put in before they are run again. Emails, usernames and absolute home paths are placeholders too
+  (`user@example.com`/`user@example.org`, `user`/`user1`/`x-user`, repo-relative paths or `/path/to/hpc-bridge`).
+  The fake cluster's `mep` and `pbs_mep` profiles map `HPCB_MEP_IDENTITY`, else `HPCB_MEP_EMAIL` (old: a hard-coded
+  default identity); without `HPCB_MEP_EMAIL` they still refuse to start. `agentic/whoami_globus.py` says whether
+  those profiles map the identity it reads, without printing the variable.
+
+### Fixed
+- **A PBS queue's node is its typical node: a few odd nodes no longer set its GPUs** (the live Polaris probe of
+  2026-12-08; vault `Modules/resources.md` "A node's shape" and "Two GPU counts, two jobs", `Modules/models.md`,
+  `Modules/discovery.md`; proofs `test_a_few_odd_nodes_do_not_set_a_pbs_queues_gpus` in `tests/test_discovery.py` —
+  the probe's own awk over a 561-node Polaris-shaped `pbsnodes -a` — and
+  `test_a_pbs_queues_node_is_its_typical_node_and_its_gpu_nodes_still_count` in `tests/test_resources.py`, both red on
+  440fcd6; `test_a_whole_pbs_node_bills_the_largest_nodes_gpus_never_the_typical_ones`, red on the fix's first cut).
+  `classify_pbs` took a queue's cores, memory and GPUs from the smallest of ANY node serving it, and a request was
+  checked against the largest. Old → new on Polaris (4 A100s a node): every queue `gpus=3` → 4; a request of up to 7
+  GPUs a node was accepted → `gpus=5` refused, "more than a node of queue 'prod' has (4 GPUs)". Each figure is now
+  the value most of the queue's nodes have (by the probe's per-shape counts; a node with no `ngpus` has none). The two
+  jobs of the largest GPU count are kept apart: `max_gpus_per_node` stays the largest of any node (7 on Polaris) and
+  only the bill reads it — a whole node's terms count its GPUs as at least that, since a block may land there — while
+  the request check, the batch row fit, BlockFacts and a facility pool's refusal read `PartitionShape.node_gpus`: a
+  PBS queue's typical GPU node (`gpu_node_gpus`, new; a queue of CPU and GPU nodes still names its GPU nodes'), else
+  the largest, as before (Slurm, a registry entry). A queue of CPU and GPU nodes had its CPU nodes read as having the
+  GPU nodes' GPUs, and its cores as the smallest node's. `nodes` still counts every node. Which Polaris nodes showed 3
+  and 7 is not known: the probe keeps no raw `pbsnodes` output.
+
+## 0.1.32 — 2026-12-09 — facility routes: the facility's own endpoint or your own over SSH, and the limits said up front; the submit reading catches what bash runs; a swarm's give-back reads its node again; the unit tier holds under load
+
 ### Added
 - **Facility routes: one registry entry offers the facility's own endpoint and a personal one** (decided 2026-12-08;
   vault `Planned/Facility routes.md`, `Concepts/Facility catalog.md` "Routes", `Modules/connect.md`; proofs
@@ -3043,7 +3075,7 @@ tool output and fixed test-first (`tests/test_batch_demo_findings.py`):
   its first call refuses too. On a PBS facility every one of these texts says "queue".
 - **Each registry facility says where to find your account.** A registry entry can now carry an `account_hint`, and
   the spend question and `connect_facility` pass it on, as the registry's own words: Polaris, your ALCF project name
-  as the ALCF portal lists it (e.g. `Diaspora`); Anvil, your ACCESS project id in lower case (e.g. `cis250223`);
+  as the ALCF portal lists it (e.g. `MyProject`); Anvil, your ACCESS project id in lower case (e.g. `abc123456`);
   Expanse, `expanse-client user -r expanse`, which the agent can run itself on the free login node; Delta, `accounts`
   in your own SSH session on a Delta login node. `globus-labs` needs no account. A plugin before this one ignores the
   field. A hint is one line of plain text: control, format and bidirectional characters are dropped on read, double

@@ -155,7 +155,7 @@ async def test_a_startup_pin_by_any_spelling_keys_its_facility_by_its_catalog_id
 
     entry = _ssh_entry()                                         # expanse, of sdsc
     monkeypatch.setenv("HPC_BRIDGE_MACHINE", spelling)
-    monkeypatch.setenv("HPC_BRIDGE_ACCOUNT", "chi152")
+    monkeypatch.setenv("HPC_BRIDGE_ACCOUNT", "abc123")
     monkeypatch.setenv("HPC_BRIDGE_SSH_USER", "u")
     monkeypatch.setattr(binding, "make_catalog", lambda: FakeCatalog([entry], aliases={"expanse": ["comet-next"]}))
     async with server.lifespan(server.mcp) as app:

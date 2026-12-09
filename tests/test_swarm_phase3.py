@@ -754,14 +754,14 @@ def _directives(text: str, prefix: str = "#PBS") -> list[str]:
 async def test_the_job_script_asks_exactly_what_the_user_confirmed(tmp_path, monkeypatch):
     g = _fake_globus(monkeypatch)
     w = pbs_world(tmp_path, scheduler_options="#PBS -l filesystems=home:flare")
-    out = await _open(w, g, account="Diaspora")
+    out = await _open(w, g, account="MyProject")
     job = swarm_job(w)
     text = Path(job["script_path"]).read_text()
     got = _directives(text)
     request = out.terms.request.split()[1:]                                    # after `qsub`
     asked = [" ".join(request[i:i + 2]) for i in range(0, len(request), 2)]
     assert asked == ["-l select=4", "-l place=scatter:excl", "-l walltime=02:00:00", "-r n", "-q capacity",
-                     "-A Diaspora"]
+                     "-A MyProject"]
     extra = [d for d in got if d not in asked]
     assert all(d in asked or d.startswith("-N hpcb-swm-") or d == "-l filesystems=home:flare" for d in got), extra
     assert set(asked) <= set(got) and "-l filesystems=home:flare" in got     # Aurora's mandatory filesystems

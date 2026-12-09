@@ -14,7 +14,7 @@ from pathlib import Path
 from google.antigravity import Agent, LocalAgentConfig
 from google.antigravity.types import McpStdioServer
 
-PY = "/Users/gusellerm/Projects/hpc-bridge/.venv/bin/python"
+PY = str(Path(__file__).resolve().parents[2] / ".venv" / "bin" / "python")   # the repo's venv
 PROBE = str(Path(__file__).resolve().parent / "plugin" / "scripts" / "probe.py")
 
 

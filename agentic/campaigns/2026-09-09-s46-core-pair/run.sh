@@ -2,7 +2,7 @@
 # Core pair: claude-sonnet-4.6 via hermes/Argo vs claude-sonnet-4.6 via Claude Code (adapter default), 3 scenarios × n=5,
 # one cell at a time, harnesses interleaved per repeat. Summary row per cell; stops at the Argo spend cap.
 set -u
-REPO=/Users/gusellerm/Projects/hpc-bridge
+REPO=$(cd "$(dirname "$0")/../../.." && pwd)   # the repo root
 OUT=${HPCB_CAMPAIGN_OUT:-$(dirname "$0")/out}
 SUMMARY=$OUT/summary.tsv
 CAP=45
