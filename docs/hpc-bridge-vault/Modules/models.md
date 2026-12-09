@@ -34,6 +34,11 @@ env_setup). `BlockTerms` gains the block's size: `whole_node`, `cores_per_node`,
 (`memory_default`: the partition's default per core, not sent), `gpus_per_node`, `size_source` (`SizeSource`:
 `this_call` / `earlier_call` / `proposed` — D3's slice — / `partition` — whole nodes because the partition gives only
 those — / `facility`), and where the billing weights are known `max_charge` + `charge_basis` ("8 cores × 0.5 h").
+`BlockTerms.usable_cpus` and `CampaignTerms.usable_cpus` (2026-12-09, the Anvil field report): the CPUs a command or
+row on the block can use — what `nproc` shows at its start, shared by everything running at once — where a facility's
+template sets them (parsl's `cores_per_node`: the worker step's `--cpus-per-task`); below `cores_per_node` where the
+template gives the worker less than the block holds and bills. `CampaignTerms.workers_per_node` on a facility endpoint
+is the workers parsl runs, at most one per such CPU.
 
 ## `EndpointStatus.preauth_command` (2026-10-30)
 Set while a block is `provisioning` and a repair of the endpoint's broken environment needs an SSH login the user

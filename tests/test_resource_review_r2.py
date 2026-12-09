@@ -289,7 +289,9 @@ async def test_a_facilitys_whole_node_partition_is_sent_exclusive_and_no_slices_
                                   confirm_spend=True)
     assert w.block.whole_node is True
     sent = app.built[-1]
-    assert sent["exclusive"] is True and "cores_per_node" not in sent and "mem_per_node" not in sent
+    # the node's cores, never the entry's slice of 1 (and none at all left its worker on the template's default of 1:
+    # the Anvil field report of 2026-12-09, tests/test_facility_cores.py)
+    assert sent["exclusive"] is True and sent["cores_per_node"] == 128 and "mem_per_node" not in sent
 
 
 async def test_counted_as_a_whole_node_only_beside_a_count(monkeypatch):
