@@ -20,7 +20,7 @@ def parse_mybalance(stdout: str) -> list[AllocationOption]:
         Allocation     Type    SU Limit    SU Usage   SU Usage  SU Balance
         Account                           (account)     (user)
         =============  ====  ==========  ========== ==========  ==========
-        cis250223       CPU     10001.0      1014.9      214.4      8986.1
+        abc123456       CPU     10001.0      1014.9      214.4      8986.1
 
     Account = first column, Type = second, balance = last (SU Balance) column.
     """

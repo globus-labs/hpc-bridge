@@ -512,7 +512,7 @@ def _pin(monkeypatch, *, machine="anvil", route=None, entries=None):
     monkeypatch.setattr(binding, "make_catalog", lambda: FakeCatalog(entries if entries is not None else [_two()]))
     monkeypatch.setenv("HPC_BRIDGE_MACHINE", machine)
     monkeypatch.setenv("HPC_BRIDGE_SSH_USER", "x-u")
-    monkeypatch.setenv("HPC_BRIDGE_ACCOUNT", "cis250223")
+    monkeypatch.setenv("HPC_BRIDGE_ACCOUNT", "abc123456")
     for v in ("HPC_BRIDGE_SSH_HOST", "HPC_BRIDGE_PARTITION", "HPC_BRIDGE_ENDPOINT_ID"):
         monkeypatch.delenv(v, raising=False)
     if route is None:
@@ -533,7 +533,7 @@ async def test_hpc_bridge_route_pins_the_personal_route(monkeypatch):
     _pin(monkeypatch, route="personal")
     fac = await binding.make_facility()
     assert isinstance(fac, SlurmFacility) and fac.profile.endpoint_name == "hpc-bridge-anvil-personal"
-    assert fac.profile.account == "cis250223"
+    assert fac.profile.account == "abc123456"
     assert binding.pinned_id() == "anvil-personal" and binding.pinned_offer() is None
 
 
@@ -1140,7 +1140,7 @@ async def test_a_failed_pin_under_hpc_bridge_route_keeps_the_presets_on_that_rou
     monkeypatch.setattr(binding, "_facility_from_entry", build)
     app = _routes_app()
     res = await connect._connect_facility(app, "anvil", route="personal", run_login=_run_login)
-    assert accounts == [("anvil-personal", "cis250223")] and "HPC_BRIDGE_ACCOUNT" not in (res.notice or ""), res
+    assert accounts == [("anvil-personal", "abc123456")] and "HPC_BRIDGE_ACCOUNT" not in (res.notice or ""), res
     res = await connect._connect_facility(app, "anvil", route="facility", run_login=_run_login)
     assert accounts[1] == ("anvil", ""), accounts
     assert ("HPC_BRIDGE_ACCOUNT applies only to the personal route of HPC_BRIDGE_MACHINE=anvil, so it was not used here"

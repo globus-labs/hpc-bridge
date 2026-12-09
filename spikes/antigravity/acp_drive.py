@@ -22,7 +22,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent / "plugin" / "scripts"))
 import probelog
 
-PY = "/Users/gusellerm/Projects/hpc-bridge/.venv/bin/python"
+PY = str(Path(__file__).resolve().parents[2] / ".venv" / "bin" / "python")   # the repo's venv
 PROBE = str(Path(__file__).resolve().parent / "plugin" / "scripts" / "probe.py")
 
 

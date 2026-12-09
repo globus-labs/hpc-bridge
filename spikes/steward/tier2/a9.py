@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Steward spikes, Tier 2: A8 (compute-node egress) and A9 (a steward on Polaris, end to end). BILLED: ALCF Polaris,
-project Diaspora ONLY, queue debug, 1 node per block, walltime 00:15:00, at most 3 blocks (+ block 3's one expected
+project ACCOUNT ONLY, queue debug, 1 node per block, walltime 00:15:00, at most 3 blocks (+ block 3's one expected
 relaunch), a hard stop at 1.0 node-hours (everything of ours is cancelled at 0.9), IRI watching every block, and a
 30-minute queue patience. NOT product code. Runbook: RUNBOOK.md beside this file.
 
@@ -41,7 +41,7 @@ MEP = "9a947ba5-f537-4681-acf3-cc66485aadec"            # Polaris's multi-user e
 RID = "55c1c993-1124-47f9-b823-514ba3849a9a"            # IRI: the Polaris compute resource
 FSRID = "6115bd2c-957a-4543-abff-5fae52992ff2"          # IRI: the Home storage resource (paths under /home)
 IRI = "https://api.alcf.anl.gov/api/v2"
-ACCOUNT = "Diaspora"
+ACCOUNT = "MyProject"                                   # a placeholder: your ALCF project, before a run
 QUEUE = "debug"
 WALLTIME = "00:15:00"
 BLOCK_NH = 0.25                                         # the most one block can bill: 1 node x 15 min

@@ -88,7 +88,7 @@ async def test_probe_failed_pin_presets(monkeypatch, machine, route, takes, said
     for r in ("personal", "facility"):
         res = await connect._connect_facility(app, "anvil", route=r, run_login=_run_login)
         notes[r] = res.notice or ""
-    applied = [i for i, a in got if a == "cis250223"]
+    applied = [i for i, a in got if a == "abc123456"]
     print(f"\n{machine}/{route}: applied to {applied}; facility note: {notes['facility'][:110]!r}; "
           f"personal note: {notes['personal'][:110]!r}")
     assert applied == [takes]
@@ -154,4 +154,4 @@ async def test_probe_one_route_ssh_facility_keeps_its_presets_under_route(monkey
 
     monkeypatch.setattr(binding, "_facility_from_entry", build)
     await connect._connect_facility(_routes_app(), "expanse", run_login=_run_login)
-    assert got == [("expanse", "cis250223")], got
+    assert got == [("expanse", "abc123456")], got

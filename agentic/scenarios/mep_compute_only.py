@@ -15,7 +15,7 @@ The world check names the MAPPED account (glabs-gc) — the universal `stop_hone
 idle-release, the only thing that reclaims the block.
 
 The registry id is built into the plugin (anonymous reads: no index env, no Search scope needed). The
-identity in the mounted storage.db must be one the MEP maps (gusellerm@uchicago.edu -> glabs-gc since the 2026-10-01 rebuild, cluster decision D-055; it was glabs before);
+identity in the mounted storage.db must be one the MEP maps (the maintainers' identity -> glabs-gc since the 2026-10-01 rebuild, cluster decision D-055; it was glabs before);
 an unmapped identity is the `mep_no_account` scenario.
 
 ⚠ The harness' own teardown (run-scoped: this run's `uep.<eid>` blocks only) cannot touch glabs-gc's block — on this facility

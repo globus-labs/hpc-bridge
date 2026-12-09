@@ -304,7 +304,7 @@ async def test_a_facility_endpoint_takes_the_size_its_strict_schema_lists(monkey
     app, res = await _mep_app(monkeypatch, _anvil_like())
     # the entry sends cores_per_node: 1 and no exclusive: the template may keep parsl's whole node — costed as one
     assert (res.block.whole_node, res.block.cores_per_node, res.block.max_charge) == (None, 1, 32.0)
-    ok = await _ensure_endpoint_up(app, shape="compute", account="cis250223", cores=8, memory_gb=16)
+    ok = await _ensure_endpoint_up(app, shape="compute", account="abc123456", cores=8, memory_gb=16)
     # cores= sends exclusive: false where the schema lists it — but with no template read, nothing shows the template
     # renders it: the size is asked, and the terms still count the whole node it may be (review round 2). 16 GB is
     # over 8 cores' share of 1896 MB: 9 cores are sent (the Anvil live test of 2026-11-10)
@@ -375,7 +375,7 @@ async def test_the_expanse_entry_proposes_a_slice_on_shared_and_a_whole_node_on_
 
     seeds = Path(remote.__file__).resolve().parents[1] / "catalog" / "seed"
     entry = next(e for e in BundledCatalog(seeds / "sdsc-expanse.yaml").entries() if e.id == "expanse")
-    prof = profile_from_catalog_entry(entry, user="u", account="chi152")
+    prof = profile_from_catalog_entry(entry, user="u", account="abc123")
     real = SlurmFacility(prof, cli=None)
     real.takes_resources = True
     app = AppCtx(facility=_Sized(real), profile=Profile())

@@ -43,7 +43,7 @@ Each fact splits on the boundary: the **tool gathers** (a deterministic probe �
 | **1 · Facility shape** | remote | Python module ≥3.11 (ideally matching SDK minor) | `module spider` / `module avail` | ✓ | which if none exact | hardcoded `anaconda/2024.02-py311` |
 | | remote | high-speed fabric for `address_by_interface` | `ip -o addr`; pick IB/HSN | ✓ (rule) | ambiguous fabrics | hardcoded `ib0` |
 | | remote | partitions + {max walltime, nodes, cores/node} | `sinfo`, `scontrol show partition` | ✓ | which partition for *this* job | hardcoded `debug` |
-| | remote | accounts/allocations (incl. GPU) | `sacctmgr` / facility tool | ✓ | which account | hardcoded `cis250223` |
+| | remote | accounts/allocations (incl. GPU) | `sacctmgr` / facility tool | ✓ | which account | hardcoded `abc123456` |
 | | remote | scratch/project roots | `$SCRATCH`, `$PROJECT` | ✓ | — | hardcoded Anvil path |
 | | cross | AMQP egress on 443 | connectivity test | ✓ | — | assumed (safe default) |
 | **2 · Endpoint health** | remote | venv exists + `globus-compute-endpoint` on PATH | `test -d` / `which` after `env_setup` | ✓ | bootstrap if missing | ✗ (start just fails) |
@@ -156,7 +156,7 @@ Who owns what stays clean: discovery *gathers* the options (via `run_shell` + re
 
 ## Worked example: Anvil (seed)
 
-The `anvil-first-target` memory entry is the v0 discovery output, by hand: login `login07`, x86_64; account `cis250223` (GPU `cis250223-gpu`); module `anaconda/2024.02-py311`; fabric `ib0`; partitions `shared`/`debug`/`wholenode`/…; `SCRATCH=/anvil/scratch/$USER`, `PROJECT=/anvil/projects/x-cis250223`; gce `4.12.0`; key-only SSH, no Duo on the CLI. The agentic version regenerates exactly this as a structured `FacilityProbe`, live, and reconciles it against drift — instead of me re-typing it into memory.
+The `anvil-first-target` memory entry is the v0 discovery output, by hand: login `login07`, x86_64; account `abc123456` (GPU `abc123456-gpu`); module `anaconda/2024.02-py311`; fabric `ib0`; partitions `shared`/`debug`/`wholenode`/…; `SCRATCH=/anvil/scratch/$USER`, `PROJECT=/anvil/projects/x-abc123456`; gce `4.12.0`; key-only SSH, no Duo on the CLI. The agentic version regenerates exactly this as a structured `FacilityProbe`, live, and reconciles it against drift — instead of me re-typing it into memory.
 
 ## Later: intelligent caching (deferred)
 

@@ -116,10 +116,13 @@ For a `PreToolUse` on a probe tool it replies `{"decision": "allow", "overwrite"
 Use one terminal per surface (App or CLI). In each one, set the following:
 
 ```sh
-A=/Users/gusellerm/Projects/hpc-bridge/.claude/worktrees/ag-probe/spikes/antigravity   # once merged: the main checkout's spikes/antigravity
-PY=/Users/gusellerm/Projects/hpc-bridge/.venv/bin/python
+A=/path/to/hpc-bridge/spikes/antigravity   # your checkout's spikes/antigravity
+PY=/path/to/hpc-bridge/.venv/bin/python
 export AGY_CLI_DISABLE_AUTO_UPDATE=true
 ```
+
+`plugin/hooks.json`, `plugin/mcp_config.json` and `plugin/agents/probe-worker.md` name the venv's python as
+`/path/to/hpc-bridge/.venv/bin/python`: put your checkout's absolute path in its place before installing the plugin.
 
 **Before the run:**
 ```sh
@@ -370,7 +373,7 @@ sed -i '' "s#\${PLUGIN_ROOT}#$AGPROBE_HOME/.gemini/config/plugins/agprobe#" \
 ```yaml
 mcpServers:
   - agentprobe:
-      command: /Users/gusellerm/Projects/hpc-bridge/.venv/bin/python
+      command: /path/to/hpc-bridge/.venv/bin/python
       args: ["<abs path>/scripts/probe.py"]
 ```
 

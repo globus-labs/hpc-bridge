@@ -23,7 +23,6 @@ install -m 755 "$PROFILE_DIR/mep/hpcb-pbs-mep-catalog" /usr/local/bin/hpcb-pbs-m
   || echo "[pbs_mep] WARNING: could not install hpcb-pbs-mep-catalog"
 
 VER="${HPCB_MEP_GCE_VERSION:-4.16.0}"
-IDENTITY="${HPCB_MEP_IDENTITY:-gusellerm@uchicago.edu}"
 EMAIL="${HPCB_MEP_EMAIL:-}"   # the manager's contact address: REQUIRED by 4.16+ and registered with Globus — a real one, from agentic/.env
 # shellcheck disable=SC1091
 source "$PROFILE_DIR/mep/tools.sh"
@@ -38,6 +37,8 @@ if [ -z "$EMAIL" ]; then
   echo "[pbs_mep] WARNING: HPCB_MEP_EMAIL is unset — NOT starting the manager (a Globus registration needs a real contact address; set it in agentic/.env)"
   return 0
 fi
+# The Globus identity mapped to $MEPUSER (the one in the owner's storage.db): HPCB_MEP_IDENTITY, else the contact address.
+IDENTITY="${HPCB_MEP_IDENTITY:-$EMAIL}"
 name=hpcb-mep-pbs; d="/root/.globus_compute/$name"
 if mkdir -p "$d" && chmod 700 "$d" \
    && sed -e "s/@@EMAIL@@/$EMAIL/g" "$PROFILE_DIR/mep/pbs_config.yaml" > "$d/config.yaml" \

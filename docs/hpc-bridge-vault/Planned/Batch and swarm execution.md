@@ -306,7 +306,7 @@ loam's restricted surface stays. Later, its agents move into a campaign pool (op
 | **Polaris** (MEP, PBS) | Yes | No; IRI deferred (D4, after S6) | Yes: every pool key renders (S3b). Debug and `capacity`: 1 block; `preemptable`: up to 20, idempotent tasks only | **The first target**; `min_blocks ≥ 1` allowed, since the template fixes the UEP's idle exit (S3c) | Endpoint gce 4.9.0; client Python 3.13; results on `/lus/…` project space, not home |
 | **Expanse** (SSH, Slurm) | Yes | Yes (`compute`: 32 running and 64 submitted per group) | Yes | Yes | **Login-node policy**; "ask SDSC before mass submission" |
 | **Perlmutter** (bring-your-own SSH, OTP, Slurm) | Yes (#236) | Yes (5,000 submitted; arrays) | Yes | Yes | `preempt` has a 2 h minimum charge; login caps; workflow QOS by request |
-| **Aurora** (SSH plus bastion and MFA, PBS) | Proven (2026-07); Diaspora allocation to 2027-01-17 | Few jobs at a time = Campaign (`debug`/`debug-scaling` 1 running per user, `capacity` 2 running and 5 queued, ≤16 nodes, 168 h; read 2026-12-02) | One node (`capacity`, 168 h); swarms use one N-node job ([[Agent swarms]]) | Yes | No MEP; `sbank` suballocation as backstop |
+| **Aurora** (SSH plus bastion and MFA, PBS) | Proven (2026-07); the project's allocation to 2027-01-17 | Few jobs at a time = Campaign (`debug`/`debug-scaling` 1 running per user, `capacity` 2 running and 5 queued, ≤16 nodes, 168 h; read 2026-12-02) | One node (`capacity`, 168 h); swarms use one N-node job ([[Agent swarms]]) | Yes | No MEP; `sbank` suballocation as backstop |
 
 **Login-node policy is a current-product issue.** Our SSH bootstrap leaves a persistent endpoint manager on the login node, and every UEP's interchange runs there too. Expanse, the registry's only SSH entry, says login nodes are not to be used "as hosts for running workflow management tools". NERSC's sanctioned home for a long-lived coordinator is the workflow QOS (by request); Anvil forbids anything beyond a small test; ALCF wants "explicit user awareness". A campaign makes this worse, because the interchange's load scales with the task rate (D5).
 
@@ -362,7 +362,7 @@ Modules [[batch]] and [[ledger]]; tools in [[The MCP tools]]. Built test-first: 
 
 #### Phase 1, live (2026-11-01, Anvil's facility endpoint)
 
-One run of `main` at 15929b5 through hpc-bridge's own functions, with no agent: the registry seed `anvil` (zero SSH), account `cis250223`, partition `shared`, a 4-core slice for up to 15 min. The terms said at most 1 billing unit, and that was the bound.
+One run of `main` at 15929b5 through hpc-bridge's own functions, with no agent: the registry seed `anvil` (zero SSH), account `abc123456`, partition `shared`, a 4-core slice for up to 15 min. The terms said at most 1 billing unit, and that was the bound.
 - **Block:** up after 155 s on `a072` (py 3.13.12, dill 0.3.9, parsl 2026.10.26; the facility's endpoint is 4.16.0, the pinned worker pool 4.18.0). Job 21861642.
 - **Fan-out:** 6 rows (`echo`, then `sleep 5`) all `done`, rc 0, in about 20 s on that one job. The window was 3 (4 workers less one), and no more than 3 were ever out.
 - **Abort:** 2 rows of `sleep 240`, cancelled once in flight. The marker went out on the spare worker, and both rows settled `cancelled`, rc 143, by the marker's evidence, within about 1 s of the answer.
