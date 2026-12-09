@@ -420,7 +420,8 @@ def spend_refusal(app: AppCtx, agent: Agent) -> tuple[str, str] | None:
 
 
 def submit_refusal(app: AppCtx, agent: Agent, submit: str | None, *, unread: str = "",
-                   advice: str = "Send it again; if this goes on, restart hpc-bridge.") -> tuple[str, str] | None:
+                   advice: str = "Send it again, or write it more simply; if this goes on, restart hpc-bridge.",
+                   ) -> tuple[str, str] | None:
     """A scheduler job a command submits by hand (`submit`: sbatch, qsub, …) while a swarm is open: refused for every
     agent of it, its coordinator too — the job would bill outside the swarm's budget, the one the user confirmed. With
     `submit` None the command could not be read for one (`unread`: why; `advice`: what to do, swarm_nodes.
