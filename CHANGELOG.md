@@ -5,6 +5,8 @@ installed plugin only when that version changes); git tags mark releases.
 
 ## Unreleased
 
+## 0.1.32 — 2026-12-09 — facility routes: the facility's own endpoint or your own over SSH, and the limits said up front; the submit reading catches what bash runs; a swarm's give-back reads its node again; the unit tier holds under load
+
 ### Added
 - **Facility routes: one registry entry offers the facility's own endpoint and a personal one** (decided 2026-12-08;
   vault `Planned/Facility routes.md`, `Concepts/Facility catalog.md` "Routes", `Modules/connect.md`; proofs
