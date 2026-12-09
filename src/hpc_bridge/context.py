@@ -660,11 +660,8 @@ class AppCtx:
     # The in-terminal Globus login (login.py). None ⇒ no login gating (hermetic tests / unbound dev);
     # lifespan installs the real one, which rides the Compute SDK's own client id + token storage.
     login_flow: LoginFlow | None = None
-    # The startup gate (login_gate._startup_gate: the first ensure_endpoint_up / run_shell of a session no connect
-    # gated) found a stored login, or saw one land: it reads the store no more in this process. And what a login that
-    # landed while such a call waited says — who it landed as — on the next answer that reaches the agent ("" once
-    # said).
-    login_present: bool = False
+    # What a Globus login that landed while a call waited for it (login_gate._login_for) says — who it landed as — on
+    # that call's answer (login_gate.take_landed; "" once said).
     login_landed: str = ""
     # The SSH target a connect_facility just refused with needs_preauth (facility id, target): what
     # complete_preauth(code) opens the shared connection for. Cleared once opened.

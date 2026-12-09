@@ -1273,7 +1273,12 @@ async def _online_for_host(app: AppCtx, facility: str, host: str) -> tuple[str, 
     if app.login_flow is None:
         return None
     name = (config.endpoint_name() or "") or binding._session_endpoint_name(host)
-    eid, error = await online_endpoint_named(name, _endpoint_client)
+    from .login import LoginNeededError
+
+    try:
+        eid, error = await online_endpoint_named(name, _endpoint_client)
+    except LoginNeededError as exc:   # the login left since this connect's gate: the probe over SSH needs none
+        eid, error = None, str(exc)
     if error is not None:
         return name, None, (f"the Globus web service could not say whether your endpoint {name} is online ({error}): "
                             "probed over SSH instead. ")

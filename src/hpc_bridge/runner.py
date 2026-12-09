@@ -9,7 +9,7 @@ from dataclasses import dataclass, replace
 from typing import Any, NamedTuple
 
 from . import shapes
-from .login import login_expired
+from .login import LoginNeededError, login_expired
 from .session_shell import JOB_ID_EXPR, REMAINING_SH
 from .sizing import MEASURE_SH, BlockMeasure, parse_measure
 
@@ -668,6 +668,8 @@ class GlobusRunner:
         if fut is None:
             try:
                 fut = self.executor().submit(self._shell(max(timeout - 1.0, 2.0)), script=_CANARY_CMD)
+            except LoginNeededError:
+                raise   # no login stored (require_stored_login): not a check that failed — the caller asks for a login
             except Exception as exc:  # noqa: BLE001 - shutdown Executor / broken dispatch path, not a crash
                 return _failed_canary(exc)
             self._canary_fut, self._canary_done_at, self._canary_submitted_at = fut, None, now

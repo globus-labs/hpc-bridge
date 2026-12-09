@@ -162,16 +162,25 @@ def _fake_session(flow):
     return app
 
 
-async def test_a_login_that_lands_while_the_call_waits_carries_on_and_names_the_identity(sdk_login, monkeypatch):
+def _lands(monkeypatch):
+    """No login stored, and the browser login the gate arms lands while the call waits (as alice@uni.edu)."""
     from hpc_bridge import login_gate
-    from tests.test_server import _FakeRunner, _Res
+
+    store = _Store(present=False)
 
     async def landed(flow, mode=None):
+        store.present = True
         return object(), "done"
 
     monkeypatch.setattr(login_gate, "_start_login_and_wait", landed)
     monkeypatch.setattr(login_gate, "globus_identity_label", lambda: "alice@uni.edu")
-    app = _fake_session(_no_login_flow())
+    return _flow(store)
+
+
+async def test_a_login_that_lands_while_the_call_waits_carries_on_and_names_the_identity(sdk_login, monkeypatch):
+    from tests.test_server import _FakeRunner, _Res
+
+    app = _fake_session(_lands(monkeypatch))
     rt = warmth._shape_runtime(app, "login")
     old = rt.runner = _FakeRunner("fake-eid", _Res(0, "", ""))   # built on a token from before the login
     rt.runner_stale = False
@@ -186,35 +195,199 @@ async def test_a_login_that_lands_while_the_call_waits_carries_on_and_names_the_
 
 
 async def test_run_shell_says_a_login_that_landed_in_its_own_wait(sdk_login, monkeypatch):
-    from hpc_bridge import login_gate
-
-    async def landed(flow, mode=None):
-        return object(), "done"
-
-    monkeypatch.setattr(login_gate, "_start_login_and_wait", landed)
-    monkeypatch.setattr(login_gate, "globus_identity_label", lambda: "alice@uni.edu")
-    app = _fake_session(_no_login_flow())
+    app = _fake_session(_lands(monkeypatch))
     out = await server.run_shell("echo hi", _ToolCtx(app), shape="login")
     assert out.phase == "complete" and out.notice.startswith("Globus login landed as alice@uni.edu. "), out
     assert sdk_login == []
 
 
-async def test_a_login_already_stored_is_read_once_and_the_calls_go_on(sdk_login):
-    reads = []
+class _Store(_StoredApp):
+    """The non-prompting app over a store whose login can leave (a logout mid-process): `present` is read each time."""
 
-    class _Stored(_StoredApp):
-        def login_required(self):
-            reads.append(1)
-            return False
+    def __init__(self, present=True):
+        super().__init__()
+        self.present, self.reads = present, 0
 
-    app = _fake_session(_flow(_Stored()))
+    def login_required(self):
+        self.reads += 1
+        return not self.present
+
+
+async def test_a_stored_login_is_read_at_each_call_that_reaches_globus_and_the_calls_go_on(sdk_login):
+    store = _Store()
+    app = _fake_session(_flow(store))
     for _ in range(3):
         st = await server._ensure_endpoint_up(app, shape="login")
         assert st.status == "up" and "Globus login" not in (st.notice or ""), st
         out = await server.run_shell("echo hi", _ToolCtx(app), shape="login")
         assert out.phase == "complete" and "Globus login" not in (out.notice or ""), out
-    assert reads == [1]   # a local SQLite read, once per process: never on the REPL's every call
+    assert store.reads == 6   # never cached: a local SQLite read (under a millisecond) at each call
     assert app.login_flow.status() == "idle" and sdk_login == []
+
+
+# ---- the login leaves mid-process (review round 1, item 1: a cached "present" went stale) ------------------------
+
+async def test_a_login_that_leaves_mid_process_is_asked_for_again_at_the_next_call(sdk_login):
+    store = _Store()
+    app = _fake_session(_flow(store))
+    assert (await server._ensure_endpoint_up(app, shape="login")).status == "up"
+    store.present = False   # a logout (or the store replaced) while the server runs
+    st = await server._ensure_endpoint_up(app, shape="login")
+    assert st.status == "down" and LINK in st.notice and "Nothing was sent or started" in st.notice, st
+    out = await server.run_shell("echo hi", _ToolCtx(app), shape="login")
+    assert out.phase == "failed" and LINK in out.notice and "fix the config" not in out.notice, out
+    assert app.login_flow.status() == "waiting" and sdk_login == []
+
+
+class _LoginGoneRunner:
+    """A runner whose Executor cannot be built: the login left between the gate's read and the Client's
+    (login.require_stored_login raised in GlobusRunner._default_factory)."""
+
+    def __init__(self, eid, user_endpoint_config=None, **_kw):
+        self.endpoint_id, self.walltime, self.timeout = eid, 1780.0, 1.0
+
+    async def canary(self, timeout=8.0):
+        raise login.LoginNeededError(login.NO_LOGIN)
+
+
+@pytest.mark.parametrize("tool", ["ensure_endpoint_up", "run_shell"])
+async def test_a_client_builder_that_finds_no_login_is_answered_with_the_link_never_provisioning(sdk_login, tool):
+    store = _Store()
+    app = _fake_session(_flow(store))
+    app.runner_factory = _LoginGoneRunner
+
+    async def gone(*a, **k):   # the gate passed; then the store emptied before the Client was built
+        store.present = False
+        return True
+
+    app.facility.manager_online = gone
+    if tool == "ensure_endpoint_up":
+        st = await server._ensure_endpoint_up(app, shape="login")
+        assert st.status == "down" and LINK in st.notice, st
+    else:
+        st = await server.run_shell("echo hi", _ToolCtx(app), shape="login")
+        assert st.phase == "failed" and LINK in st.notice and "provisioning" not in st.notice, st
+    assert "LoginNeededError" not in st.notice and "fix the config" not in st.notice
+    assert sdk_login == []
+
+
+async def test_the_sdk_facing_reads_let_a_missing_login_out():
+    """Below the gate, a Client builder's LoginNeededError is not a status hiccup (MEPFacility.manager_online read
+    any error as "online"), a failed check (GlobusRunner.canary) or a web error to probe past over SSH
+    (online_endpoint_named): each lets it out, for the caller to ask for a login."""
+    from hpc_bridge.facility.mep import MEPFacility
+    from hpc_bridge.facility.remote import online_endpoint_named
+    from hpc_bridge.runner import GlobusRunner
+    from tests.fakes import fake_mep_entry as _entry
+
+    def refuse():
+        raise login.LoginNeededError(login.NO_LOGIN)
+
+    with pytest.raises(login.LoginNeededError):
+        await MEPFacility.from_entry(_entry(), client_factory=refuse).manager_online("eid")
+    with pytest.raises(login.LoginNeededError):
+        await GlobusRunner("eid", executor_factory=refuse).canary()
+    with pytest.raises(login.LoginNeededError):
+        await online_endpoint_named("hpc-bridge-x", refuse)
+
+
+# ---- the price comes first (review round 1, item 2: the maintainer's call) ---------------------------------------
+
+@pytest.mark.parametrize("tool", ["ensure_endpoint_up", "run_shell", "reset_session"])
+@pytest.mark.parametrize("route", ROUTES)
+async def test_a_spend_question_needs_no_login(sdk_login, monkeypatch, route, tool):
+    """With no login stored, a billed block's first call without confirm_spend answers needs_confirmation with the
+    block's terms, as it always did: it starts nothing and reaches no Globus, so no login is armed or waited for."""
+    _start(monkeypatch, route)
+    async with server.lifespan(server.mcp) as app:
+        ctx = _ToolCtx(app)
+        if tool == "ensure_endpoint_up":
+            st = await server.ensure_endpoint_up(ctx, shape="compute")
+            phase = st.status
+        elif tool == "run_shell":
+            st = await server.run_shell("echo hi", ctx, shape="compute")
+            phase = st.phase
+        else:
+            st = await server.reset_session(ctx, shape="compute")
+            phase = st.phase
+        assert phase == "needs_confirmation" and st.block is not None and "Globus login" not in (st.notice or ""), st
+        assert app.login_flow.status() == "idle"   # no login armed, no browser opened, no wait
+    assert sdk_login == []
+
+
+# ---- stop_endpoint with no login (review round 1, item 3) --------------------------------------------------------
+
+async def test_a_stop_with_no_login_answers_in_structure(sdk_login, monkeypatch):
+    _start(monkeypatch, "local-dev")
+    async with server.lifespan(server.mcp) as app:
+        st = await server.stop_endpoint(_ToolCtx(app))
+    assert st.status == "draining" and st.spend_stopped is not True, st
+    assert st.notice.startswith("The stop could not run: no Globus login is stored") and "authenticate()" in st.notice
+    assert "nothing on endpoint " in st.notice and "call stop_endpoint again" in st.notice
+    assert sdk_login == []
+
+
+async def test_a_stop_whose_step_meets_no_login_answers_in_structure(sdk_login, monkeypatch):
+    app = _fake_session(_flow(_Store()))
+    assert (await server._ensure_endpoint_up(app, shape="login")).status == "up"
+
+    async def step(*a, **k):   # the stop's own check passed; the login left before one of its steps reached Globus
+        raise login.LoginNeededError(login.NO_LOGIN)
+
+    monkeypatch.setattr(server, "_stop_once", step)
+    st = await server._stop_endpoint(app)
+    assert st.status == "draining" and st.notice.startswith("The stop could not run"), st
+    assert st.endpoint_id == app.state.endpoint_id and sdk_login == []
+
+
+# ---- the words (review round 1, item 4) ----------------------------------------------------------------------------
+
+async def test_a_teardown_with_no_login_says_it_once_with_no_double_stop(sdk_login, monkeypatch):
+    _start(monkeypatch, "local-dev")
+    async with server.lifespan(server.mcp) as app:
+        st = await server.teardown_endpoint(_ToolCtx(app))
+    assert st.notice.count("No Globus login is stored") == 1 and ".." not in st.notice, st.notice
+    assert "LoginNeededError" not in st.notice and "Then call teardown_endpoint again" in st.notice
+    assert sdk_login == []
+
+
+def test_a_failed_dispatch_that_ends_its_own_sentence_is_not_ended_twice():
+    from hpc_bridge.notices.block import _dispatch_error_suffix
+    from hpc_bridge.runner import CanaryResult
+
+    suffix = _dispatch_error_suffix(CanaryResult(ok=False, error="RuntimeError: the endpoint said no."))
+    assert "said no. Not a queue wait" in suffix and ".." not in suffix
+
+
+async def test_authenticates_browser_wait_says_to_call_authenticate_again(monkeypatch):
+    from hpc_bridge import login_gate
+    from hpc_bridge.login import LoginStart
+
+    async def waiting(flow, mode=None):
+        return LoginStart(login_url="https://auth.globus.org/x", mode="browser", expires_at=0.0), "waiting"
+
+    monkeypatch.setattr(login_gate, "_start_login_and_wait", waiting)
+    app = AppCtx(facility=None, profile=Profile())
+    app.login_flow = _no_login_flow()
+    st = await login_gate._authenticate(app)
+    assert st.phase == "needs_login" and "just call authenticate again" in st.notice, st.notice
+    assert "connect_facility" not in st.notice   # a pinned or local-dev session never had a connect
+
+
+# ---- a landed login is said by the call that waited (review round 1, item 5) ---------------------------------------
+
+async def test_a_login_that_lands_in_run_batchs_ensure_is_said_by_run_batch(sdk_login, monkeypatch):
+    """run_batch's and submit_job's own ensure-ups (say_env=False) leave the landed login's words for their tools'
+    answers, which `_say_env` closes: said by the call that waited, not by some later answer."""
+    from hpc_bridge.models import BatchStatus, JobStatus
+
+    app = _fake_session(_lands(monkeypatch))
+    st = await server._ensure_endpoint_up(app, shape="login", say_env=False)   # as run_batch's ensure_up calls it
+    assert st.status == "up" and "Globus login landed" not in (st.notice or "")
+    out = server._say_env(app, BatchStatus(phase="admitting", notice="Admitted 1 row."))
+    assert out.notice == "Globus login landed as alice@uni.edu. Admitted 1 row."
+    assert server._say_env(app, JobStatus(phase="queued")).notice in (None, "")   # once
+    assert sdk_login == []
 
 
 async def test_an_unbound_session_is_told_to_connect_not_to_log_in(sdk_login):

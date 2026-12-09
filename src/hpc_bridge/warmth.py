@@ -955,6 +955,15 @@ async def warm_template_reads(app: AppCtx) -> None:
         await asyncio.to_thread(_template_reads, app)
 
 
+async def _require_login(app: AppCtx) -> None:
+    """Raise LoginNeededError unless a Globus login is stored (`login_flow.login_required`: a local SQLite read, under
+    a millisecond; never a prompt). Asked at `_provision`'s one boundary, each time a call is about to reach the Globus
+    Compute service — never cached, so a login that leaves mid-process is met at the next call. No login flow (hermetic
+    tests): no gating. The callers answer it with the login's link (server `_ensure_up_once`, `_ready_session`)."""
+    if app.login_flow is not None and await asyncio.to_thread(app.login_flow.login_required):
+        raise LoginNeededError(NO_LOGIN)
+
+
 async def _provision(
     app: AppCtx, shape: str, *, force_canary: bool = False, confirm_spend: bool = False
 ) -> ProvisionResult:
@@ -970,7 +979,10 @@ async def _provision(
 
     A bound facility whose configuration connect dropped (`AppCtx.dropped_binding`) is never bootstrapped: refused
     first, before any spend or state changes — ensure_endpoint_up and run_shell would otherwise run that config
-    again."""
+    again.
+
+    The answers that only state terms (needs_confirmation, needs_account) need no Globus login; past them, with none
+    stored, it raises LoginNeededError (`_require_login`) before anything reaches Globus or a yes is recorded."""
     if (app.state.endpoint_id is None and app.dropped_binding is not None
             and app.dropped_binding[0] is app.facility):
         raise DroppedConfigError(app.dropped_binding[1])
@@ -998,6 +1010,11 @@ async def _provision(
             # a block an EARLIER server left bills on this endpoint, this yes would not reuse it, and no spend question
             # of this process named it: ask first — a second block is never started unasked (hpc_bridge.earlier)
             return "needs_confirmation"
+    # Every answer above only states terms: nothing reached Globus and nothing started, so none needs a login (the
+    # price comes first). Below, the call reaches the Globus Compute service — a status read, a bootstrap's reuse
+    # check, a check — and records a yes: a login must be stored first, or the SDK runs its own login on stdin.
+    await _require_login(app)
+    if _billable(rt) and not rt.spend_confirmed:
         # a replacement already up — on these terms: a kick met before a switch is the other terms' block
         kicked_up = (rt.reap.kicked and rt.last_canary is not None and rt.last_canary.ok
                      and (rt.switch.reap_terms is None or rt.switch.reap_terms == block_key(app, rt)))
@@ -1022,12 +1039,9 @@ async def _provision(
         if bootstrap is not None:
             # A bootstrap may copy the stored login to the login node: never one Globus refuses to renew (a startup
             # pin or a call after a teardown reaches here without connect's gate). Forced, so a refresh token revoked
-            # while its access token is still valid is caught too; a check that cannot reach Globus carries on. Nor a
-            # MISSING one, which that check reads as "unchecked": its reuse check would build a Compute Client, whose
-            # own login reads stdin (the MCP transport), and the copy would carry nothing.
+            # while its access token is still valid is caught too; a check that cannot reach Globus carries on. (A
+            # MISSING one, which this check reads as "unchecked", was stopped above: `_require_login`.)
             if app.login_flow is not None:
-                if await asyncio.to_thread(app.login_flow.login_required):
-                    raise LoginNeededError(NO_LOGIN)   # no SSH, no Client: the caller says it (_hpc_bridge_error)
                 verdict, why = await asyncio.to_thread(app.login_flow.check_stored_login, force_refresh=True)
                 if verdict == "expired":
                     raise LoginExpiredError(why)  # no SSH: the caller reports it (notices.phrases._hpc_bridge_error)

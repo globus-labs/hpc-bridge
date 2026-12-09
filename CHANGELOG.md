@@ -179,23 +179,36 @@ installed plugin only when that version changes); git tags mark releases.
   are unknown (they had been read from the down nodes), and the proposal says so: "nodes: none of the N nodes
   `pbsnodes -a` listed can run a job now …".
 - **A startup pin with no Globus login asks for the login; it never reaches the SDK's interactive login on stdin**
-  (found in the facility-routes review, 2026-12-08; vault `Modules/server.md` "The startup login gate",
-  `Modules/login_gate.md`, `Modules/login.md` `require_stored_login`, `Modules/warmth.md`, `Modules/runner.md`; proofs
-  in `tests/test_startup_login_gate.py`, all red on b145f2c: one per route and tool — a facility endpoint pinned, an
-  SSH facility pinned, local dev, each through `ensure_endpoint_up` and `run_shell` — on the real lifespan with no
-  login stored and every way into the SDK's login trapped; one per Compute Client builder; the bootstrap gate). Old:
-  with `HPC_BRIDGE_MACHINE` (or `HPC_BRIDGE_ENDPOINT_ID`) set and no stored login, the first `ensure_endpoint_up` or
-  `run_shell` ran no login gate — only `connect_facility` had one — and built a Compute `Client()` (a facility
-  endpoint's status read, an SSH bootstrap's reuse check after `check_stored_login` read the missing login as
-  "unchecked", the local endpoint's status read, a runner's Executor). The SDK then ran its own command-line login,
-  whose `input()` reads stdin: in an MCP server, the protocol channel. New: those calls ask hpc-bridge's own gate first,
-  as `connect_facility` does. No login stored: a login is armed and, in browser mode, waited for. One that lands
-  carries the call on, and its answer opens "Globus login landed as …". Otherwise `ensure_endpoint_up` answers `down`
-  and `run_shell` `failed`, each notice carrying the link ("A Globus login is needed before 'globus1' can be reached
-  (first use, …) … Nothing was sent or started."). A stored login is read once per process. Below the tools, every
-  Compute Client the server builds, and a bootstrap, is refused in words when no login is stored: "No Globus login is
-  stored on this machine …: call authenticate() and give the user its link, then retry." `complete_login` now says to
-  make again the call that asked for the login, not always `connect_facility`.
+  (found in the facility-routes review, 2026-12-08; vault `Modules/server.md` "The login gate of a call that reaches
+  Globus", `Modules/login_gate.md`, `Modules/login.md` `require_stored_login`, `Modules/warmth.md`,
+  `Modules/runner.md`; proofs in `tests/test_startup_login_gate.py`: one per route and tool — a facility endpoint
+  pinned, an SSH facility pinned, local dev, each through `ensure_endpoint_up` and `run_shell` — on the real lifespan
+  with no login stored and every way into the SDK's login trapped, one per Compute Client builder, and the bootstrap
+  gate, red on b145f2c; the review round's — a login that leaves mid-process, a spend question on each route and tool,
+  the stop and the teardown, the words, a landed login said by run_batch — red on cb22100). Old: with
+  `HPC_BRIDGE_MACHINE` (or `HPC_BRIDGE_ENDPOINT_ID`) set and no stored login, the first `ensure_endpoint_up` or
+  `run_shell` that reached Globus ran no login gate — only `connect_facility` had one — and built a Compute `Client()`
+  (a facility endpoint's status read, an SSH bootstrap's reuse check after `check_stored_login` read the missing login
+  as "unchecked", the local endpoint's status read, a runner's Executor). The SDK then ran its own command-line login,
+  whose `input()` reads stdin: in an MCP server, the protocol channel. New: the price comes first — a call that only
+  states terms (`needs_confirmation`, `needs_account`) is answered as before, with no login. A call that would reach
+  Globus asks hpc-bridge's own gate first, as `connect_facility` does: a login is armed and, in browser mode, waited
+  for. One that lands carries the call on, and that call's answer opens "Globus login landed as …" (run_batch's and
+  submit_job's too). Otherwise `ensure_endpoint_up` answers `down` and `run_shell` / `reset_session` `failed`, each
+  notice carrying the link ("A Globus login is needed before 'globus1' can be reached (first use, …) … Nothing was
+  sent or started."). The store is read at each such call, never cached, so a login that leaves mid-process is asked
+  for again — before, a facility endpoint then read "provisioning … last dispatch failed: LoginNeededError … fix the
+  config/partition and retry". `stop_endpoint` and `teardown_endpoint` with no login stored do nothing and say so
+  (`draining`: "The stop could not run: no Globus login is stored …"; "TEARDOWN FAILED — nothing was removed …"),
+  where a local-dev stop raised an MCP error. Below the tools, every Compute Client the server builds, and a
+  bootstrap, is refused in words when no login is stored: "No Globus login is stored on this machine …: call
+  authenticate() and give the user its link, then retry." `complete_login` says to make again the call that asked for
+  the login, and `authenticate`'s browser wait to call `authenticate` again, not always `connect_facility`. A failed
+  dispatch or teardown step whose error ends its own sentence is no longer ended twice (".."). **Behaviour change:**
+  holding every scope hpc-bridge asks for is the bar, as at connect — so a pinned or local-dev session whose store
+  holds only the Compute SDK's own scopes (no `manage_projects`: a plain `Client()` login), or that runs as a client
+  identity (`GLOBUS_COMPUTE_CLIENT_ID` / `GLOBUS_COMPUTE_CLIENT_SECRET`), is now asked for a login where it used to
+  dispatch.
 
 ### Testing
 - **Harness tests that passed only after another test, and one that raced a timer** (seen 2026-12-09 under

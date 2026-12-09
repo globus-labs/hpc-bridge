@@ -68,7 +68,8 @@ def require_stored_login() -> None:
     """Raise LoginNeededError unless a stored login holds every scope hpc-bridge needs (`LoginFlow.login_required`: a
     local SQLite read, never a prompt). Called right before every Globus Compute SDK Client the server builds — the
     facilities' status and template reads, connect's reuse check, a runner's Executor (which builds one) — so a path
-    that no tool's login gate covers (login_gate._startup_gate) is refused in words, never prompted on stdin."""
+    that the tools' own login gate (warmth._require_login, login_gate._login_for) does not cover is refused in words,
+    never prompted on stdin."""
     if LoginFlow().login_required():
         raise LoginNeededError(NO_LOGIN)
 

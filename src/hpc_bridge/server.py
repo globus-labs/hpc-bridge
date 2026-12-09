@@ -104,7 +104,7 @@ from .cost import (  # noqa: F401 - re-exported
     with_session_spend,
 )
 from .lifecycle import BlockState, EndpointState, ProvisionResult
-from .login import LoginFlow, LoginMode
+from .login import NO_LOGIN, LoginFlow, LoginMode, LoginNeededError
 from .login_gate import (  # noqa: F401 - re-exported for imports
     _authenticate,
     _complete_login,
@@ -411,6 +411,7 @@ def _operations_guidance() -> str:
 
 _P = ParamSpec("_P")
 _R = TypeVar("_R")
+_Noticed = TypeVar("_Noticed", EndpointStatus, ShellOutcome, BatchStatus, JobStatus)   # an answer with a notice
 
 
 def _app_of(args: tuple[Any, ...], kwargs: dict[str, Any]) -> AppCtx | None:
@@ -581,10 +582,19 @@ async def _ensure_endpoint_up(
         st.notice = f"{st.notice or ''}{not_looked}".strip()
     if st.block is not None:
         st.block.env = session
-    if say_env and (landed := login_gate.take_landed(app)):   # who a login the gate waited for landed as: said once
-        st.notice = landed + (st.notice or "")
+    if say_env:
+        _said_landed(app, st)
     envs.mark_said(app, st.notice)
     return st
+
+
+def _said_landed(app: AppCtx, out: _Noticed) -> _Noticed:
+    """The answer of a call that waited for a Globus login (login_gate._login_for) opens with who it landed as, once
+    (security review B-02: a foreign identity completing the link is seen at once). run_batch's and submit_job's own
+    ensure-ups leave it for their answers (`_say_env`)."""
+    if landed := login_gate.take_landed(app):
+        out.notice = landed + (out.notice or "")
+    return out
 
 
 def _set_nothing(st: EndpointStatus) -> EndpointStatus:
@@ -618,12 +628,44 @@ async def _ensure_up_once(
     block runs exactly that many workers — on our own template (resources.WORKERS), on a facility endpoint only where
     its template renders max_workers_per_node (else its own count stands).
 
-    Before all of them, on a session no connect_facility gated (a startup pin, a local-dev endpoint), the Globus login
-    gate (`login_gate._startup_gate`): with none stored, the login's link is the answer and nothing is set — a Compute
-    Client built then would run the SDK's own login on stdin. A shape the facility does not serve, or no facility, is
-    answered first (`_checked_args`)."""
-    if not _shape_reject(app, shape) and (needs := await login_gate._startup_gate(app)) is not None:
-        return await _malformed(app, shape, needs)
+    With no Globus login stored, a call that only states terms (needs_confirmation, needs_account) is answered as ever;
+    one that would reach the Globus Compute service stops at `warmth._provision`'s boundary (LoginNeededError), and
+    the login gate runs off the lock (`login_gate._login_for`): a login stored now, or one that landed while this call
+    waited, makes the call once more; otherwise the answer is `down`, its notice the login's link, nothing sent or
+    started — a Compute Client built then would run the SDK's own login on stdin (facility-routes review,
+    2026-12-08)."""
+    async def one_pass() -> EndpointStatus | _NeedsLogin:
+        return await _ensure_up_pass(app, shape, partition=partition, confirm_spend=confirm_spend, account=account,
+                                     cores=cores, memory_gb=memory_gb, gpus=gpus, nodes=nodes, whole_node=whole_node,
+                                     recheck=recheck, workers=workers)
+
+    st = await one_pass()
+    if not isinstance(st, _NeedsLogin):
+        return st
+    if (needs := await login_gate._login_for(app)) is None:   # stored now, or landed while this call waited
+        st = await one_pass()
+        if not isinstance(st, _NeedsLogin):
+            return st
+        needs = NO_LOGIN
+    return _set_nothing(_down_status(app.state.endpoint_id, st.applied,
+                                     _answer_notice(app, st.rt, st.applied, needs)))
+
+
+class _NeedsLogin(NamedTuple):
+    """An ensure_endpoint_up pass that stopped at the Globus boundary with no login stored (LoginNeededError): the
+    shape and the terms it applied, for the answer that gives the login's link."""
+
+    rt: ShapeRuntime
+    applied: _Applied
+
+
+async def _ensure_up_pass(
+    app: AppCtx, shape: str, *, partition: str | None, confirm_spend: bool, account: str | None, cores: int | None,
+    memory_gb: float | None, gpus: int | None, nodes: int | None, whole_node: bool | None, recheck: bool,
+    workers: int | None,
+) -> EndpointStatus | _NeedsLogin:
+    """One pass of `_ensure_up_once`: its four steps, or `_NeedsLogin` when the block step would reach Globus with no
+    login stored."""
     asked = await _checked_args(app, shape, partition, account, cores, memory_gb, gpus, nodes, whole_node,
                                 confirm_spend=confirm_spend, workers=workers)
     reserved = app.block_reserved.pop(shape, None)   # the envelope's reservation this confirmation made, if any
@@ -648,6 +690,8 @@ async def _ensure_up_once(
             # never trust the TTL — that's exactly the cold-start gap callers are asking about. Not run_batch's: a
             # second check right after one passed, slow under load, read a live block as reaped (sweep 2026-11-02).
             state = await warmth._provision(app, shape, force_canary=recheck, confirm_spend=confirm_spend)
+        except LoginNeededError:
+            return _NeedsLogin(rt, applied)   # nothing reached Globus: the gate runs off the lock (_ensure_up_once)
         except Exception as exc:  # noqa: BLE001 - provisioning unavailable (e.g. non-Linux host)
             # _provision stopped the clock: a down leaves none running
             return _down_status(app.state.endpoint_id, applied,
@@ -1934,9 +1978,26 @@ async def _jobs_question(app: AppCtx, op: Literal["stop", "teardown"], *,
 async def _stop_endpoint(app: AppCtx, jobs: str | None = None, handoffs: str | None = None,
                          campaigns: str | None = None, swarms: str | None = None,
                          agent: Agent = IMPLICIT) -> EndpointStatus:
-    """stop_endpoint (`_stop_once`); a question it comes back with names the whole call (`_whole_call`)."""
-    st = await _stop_once(app, jobs, handoffs, campaigns, swarms, agent=agent)
+    """stop_endpoint (`_stop_once`); a question it comes back with names the whole call (`_whole_call`). A step that
+    reached Globus with no login stored (one that left during the stop) is answered as the stop's own check is."""
+    try:
+        st = await _stop_once(app, jobs, handoffs, campaigns, swarms, agent=agent)
+    except LoginNeededError:
+        return _stop_without_login(app, app.state.endpoint_id)
     return _whole_call(st, "stop", {"jobs": jobs, "handoffs": handoffs, "campaigns": campaigns, "swarms": swarms})
+
+
+def _stop_without_login(app: AppCtx, eid: str | None) -> EndpointStatus:
+    """A stop of a bound endpoint with no Globus login stored: every step of a stop rides Globus Compute (the release
+    over the login shape, the reads, a facility endpoint's status), so nothing was released or cancelled, and the
+    answer says so in structure — `draining`, spend not known to have stopped — never an MCP error (review round 1 of
+    the login gate, 2026-12-09: a local-dev stop raised the Client builder's LoginNeededError out of the tool)."""
+    where = f"endpoint {eid}" if eid else "this endpoint"
+    return _draining(app, eid or "", (
+        "The stop could not run: no Globus login is stored on this machine (first use, or a stored one missing a "
+        "scope an endpoint needs), and every step of a stop reaches Globus Compute — so nothing on "
+        f"{where} was released or cancelled, and a block of it may still be up. Call authenticate() and give the user "
+        "its link; once they have logged in, call stop_endpoint again."))
 
 
 async def _stop_once(app: AppCtx, jobs: str | None = None, handoffs: str | None = None,
@@ -1952,6 +2013,9 @@ async def _stop_once(app: AppCtx, jobs: str | None = None, handoffs: str | None 
     given = {"jobs": jobs, "handoffs": handoffs, "campaigns": campaigns, "swarms": swarms}
     if (bad := _bad_answer(app, "stop", given)) is not None:
         return bad
+    if (app.state.endpoint_id is not None and app.login_flow is not None
+            and await asyncio.to_thread(app.login_flow.login_required)):
+        return _stop_without_login(app, app.state.endpoint_id)   # (nothing bound: the cold stop names it per record)
     t0 = time.monotonic()   # ONE budget for the whole stop, its ask's read included (review r3)
     if app.state.endpoint_id is None:
         # Nothing bound (a fresh server's first call, a startup pin before its first block): the blocks the record names
@@ -2812,6 +2876,10 @@ async def _teardown_once(app: AppCtx, jobs: str | None = None, handoffs: str | N
         return await _teardown_endpoint_rest(app, jobs, handoffs, campaigns)   # awaits it, and starts nothing new
     if app.state.endpoint_id is None:   # nothing to tear down: what can still bill, named
         return _teardown_unbound(app, await _teardown_endpoint_rest(app, jobs, handoffs, campaigns), agent)
+    if app.login_flow is not None and await asyncio.to_thread(app.login_flow.login_required):
+        # no Globus login stored: its ask, its release and its reads ride Globus Compute — so nothing is done (never
+        # a manager stopped and deleted behind a block release that could not be sent), as the stop answers
+        return _teardown_failed(app, app.state.endpoint_id, NO_LOGIN)
     act = _Act(eid=app.state.endpoint_id, facility=app.facility, deadline=0.0, agent=agent)   # what it asks about
     if (ask := await _stop_question(app, "teardown", given, agent)) is not None:
         return ask   # nothing was changed: the one call that carries every answer tears down
@@ -3234,7 +3302,7 @@ async def _run_teardown(app: AppCtx, fac, machine: str | None, eid: str) -> Endp
             return gate
         return await _finish_teardown(app, eid, fac=fac)
     except Exception as exc:  # noqa: BLE001 - a waiting call must get a structured answer, never an exception
-        return _teardown_failed(app, eid, f"teardown raised {type(exc).__name__}: {exc}"[:300], fac=fac)
+        return _teardown_failed(app, eid, _raised("teardown", exc), fac=fac)
 
 
 def _release_words(app: AppCtx, *, sentence: bool = False) -> str:
@@ -3282,8 +3350,7 @@ async def _finish_teardown(app: AppCtx, eid: str, *, fac=None) -> EndpointStatus
             # the seeded token store leaves with the endpoint (B-03)
             report = await teardown(eid, wipe_credentials=True)
         except Exception as exc:  # noqa: BLE001 - report, don't crash the tool
-            return _teardown_failed(app, eid, f"the login-node teardown raised {type(exc).__name__}: {exc}"[:300],
-                                    fac=fac)
+            return _teardown_failed(app, eid, _raised("the login-node teardown", exc), fac=fac)
         else:
             if isinstance(report, dict):  # say what actually happened, not what was intended (live 2026-09-04)
                 if report.get("ssh_failed"):
@@ -3369,11 +3436,19 @@ def _teardown_failed(app: AppCtx, eid: str, why: str, *, ssh_denial: bool = Fals
     elif ssh_denial:
         detail = _explain_provision_error(RuntimeError(why), fac) + " "
     else:
-        detail = why + ". "
+        detail = why.rstrip().removesuffix(".") + ". "   # a cause that ends its own sentence is not ended twice
     return EndpointStatus(
         status="up", block_state="cold", endpoint_id=eid,
         notice=head + detail + "Then call teardown_endpoint again to finish.",
     )
+
+
+def _raised(what: str, exc: BaseException) -> str:
+    """Why a teardown step failed with `exc`, for `_teardown_failed`: a missing Globus login in its own words (NO_LOGIN:
+    nothing was sent, and how to log in), any other error as '<what> raised <type>: <text>'."""
+    if isinstance(exc, LoginNeededError):
+        return str(exc)
+    return f"{what} raised {type(exc).__name__}: {exc}"[:300]
 
 
 async def _probe_login_node(target) -> tuple[int, str]:
@@ -3530,8 +3605,9 @@ async def _ready_session(
     MUST undo when its sync-wait ends (`_dispatch_counted`, or `_uncount` if something raises before it) — and the
     dispatch's wrong-block guard (the block job it must run in, read in the same locked step, and a fresh nonce; None:
     unguarded), or the outcome to hand back. With no facility bound it refuses first: the implicit local default must
-    never be provisioned in place of the facility the agent forgot to connect. Then, for an agent's call on a session
-    no connect_facility gated (a startup pin, a local-dev endpoint), the Globus login gate (`login_gate._startup_gate`).
+    never be provisioned in place of the facility the agent forgot to connect. With no Globus login stored, an answer
+    that only states terms (needs_confirmation) is given as ever; a call that would reach Globus gets the login gate
+    (`login_gate._login_for`, an agent's call) or the words (hpc-bridge's own).
 
     `agent_call`: the agent's own command. Its session is marked as waiting (`AppCtx.sessions_waiting`, by session id:
     a session's files are the same for every shape) and a second agent command there meanwhile is refused (code review
@@ -3542,11 +3618,25 @@ async def _ready_session(
     if reject := _shape_reject(app, shape):
         return _shape_reject_outcome(reject)
     session = Session(session_id, app.scratch_root)  # validates session_id before provisioning
-    if agent_call and (needs := await login_gate._startup_gate(app)) is not None:
-        # a session no connect gated, with no Globus login stored: the login's link, before anything that would build
-        # a Compute Client (whose own login reads stdin). hpc-bridge's own calls are not asked to wait for a browser:
-        # the gate before a bootstrap and the Client builders refuse them in words (login.require_stored_login)
-        return ShellOutcome(phase="failed", block_state="cold", notice=needs)
+    for again in (False, True):
+        try:
+            return await _ready_locked(app, shape, session, session_id, agent, agent_call=agent_call)
+        except LoginNeededError:
+            # no Globus login stored, met at warmth._provision's boundary: nothing reached Globus, nothing was counted.
+            # The agent's call gets the login's link (and, once it is stored or lands, is made once more); hpc-bridge's
+            # own calls are not made to wait for a browser — they get the words, as the Client builders give them
+            if not agent_call or again:
+                return ShellOutcome(phase="failed", block_state="cold", notice=NO_LOGIN)
+            if (needs := await login_gate._login_for(app)) is not None:
+                return ShellOutcome(phase="failed", block_state="cold", notice=needs)
+    raise AssertionError("unreachable")  # pragma: no cover - the second pass returns
+
+
+async def _ready_locked(
+    app: AppCtx, shape: str, session: Session, session_id: str, agent: Agent, *, agent_call: bool
+) -> tuple[GlobusRunner, Session, ShapeRuntime, session_shell.Guard | None] | ShellOutcome:
+    """`_ready_session`'s locked step and its answer: provision + bind the runner, count the dispatch, or say why not.
+    Raises LoginNeededError (from `warmth._provision`) before anything is counted."""
     busy = None
     busy_cancelled = False
     guard: session_shell.Guard | None = None
@@ -3805,7 +3895,7 @@ async def _run_shell(
     if gate is not None and not confirm_spend:
         return jobmode.gated_outcome(app, gate, sub)  # type: ignore[arg-type]
     if gate is not None:
-        return await _run_held(app, command, session_id, shape, gate, agent=agent)
+        return _said_landed(app, await _run_held(app, command, session_id, shape, gate, agent=agent))
     # block environments: the session's env, for the agent's own commands only (never hpc-bridge's internal session).
     # One still being built on the login node runs nothing yet — answered before anything is counted or sent.
     use = envs.for_command(app) if agent_call else envs.ForCommand()
@@ -3813,7 +3903,7 @@ async def _run_shell(
         return _env_outcome(app, shape, use)
     ready = await _ready_session(app, shape, session_id, agent, agent_call=agent_call)
     if isinstance(ready, ShellOutcome):
-        return ready
+        return _said_landed(app, ready) if agent_call else ready
     runner, session, rt, guard = ready
     try:
         # an agent's command also leaves its rc and output tail in the session dir (poll_task by Globus task id
@@ -3840,9 +3930,7 @@ async def _run_shell(
         out.env_failed = envs.take_failed(app)   # …and a failed one in its own field too (review G1)
     if shared:
         out.notice = f"{out.notice} {shared}" if out.notice else shared
-    if agent_call and (landed := login_gate.take_landed(app)):   # who a login the gate waited for landed as: said once
-        out.notice = landed + (out.notice or "")
-    return out
+    return _said_landed(app, out) if agent_call else out
 
 
 def _env_outcome(app: AppCtx, shape: str, use: envs.ForCommand) -> ShellOutcome:
@@ -3900,15 +3988,16 @@ async def _reset_session(
         return _reserved_session_outcome(session_id)
     ready = await _ready_session(app, shape, session_id, agent, agent_call=agent_call)
     if isinstance(ready, ShellOutcome):
-        return ready
+        return _said_landed(app, ready) if agent_call else ready
     runner, session, rt, guard = ready
     # A reset is a task like any other: queued behind work on the worker it can outlive the sync-wait (a poll handle)
     # or be cancelled mid-wait (tracked) — untracked, it would keep the endpoint asking for a block after a stop. It is
     # guarded like a command: on a replacement block it would be work there unasked, and a reset that "succeeded" there
     # would refresh the trust window and hide the replacement from the next check.
-    return await _dispatch_counted(app, rt, runner, shape, session_id, "reset_session",
-                                   lambda: session_shell.reset_command(session, guard=guard),
-                                   agent_call=agent_call, reset=True, guard=guard)
+    out = await _dispatch_counted(app, rt, runner, shape, session_id, "reset_session",
+                                  lambda: session_shell.reset_command(session, guard=guard),
+                                  agent_call=agent_call, reset=True, guard=guard)
+    return _said_landed(app, out) if agent_call else out
 
 
 @_fills_spend
@@ -4110,14 +4199,15 @@ async def _batch_ensure_up(app: AppCtx, confirm_spend: bool, size: Any = None, *
 def _say_env(app: AppCtx, out: Any) -> Any:
     """A tool's answer that is not ensure_endpoint_up's or run_shell's (run_batch, submit_job): what became of a
     pending env since the last answer, said in its notice, and a failed one in its `env_failed` (review round 1: the
-    tools' own ensure-ups had taken them, and their answers dropped them)."""
+    tools' own ensure-ups had taken them, and their answers dropped them). And who a Globus login their ensure-up
+    waited for landed as (`_said_landed`)."""
     note = envs.take_note(app)
     failed = envs.take_failed(app)
     if note:
         out.notice = f"{out.notice} {note}" if out.notice else note
     if failed is not None:
         out.env_failed = failed
-    return out
+    return _said_landed(app, out)
 
 
 @_fills_spend

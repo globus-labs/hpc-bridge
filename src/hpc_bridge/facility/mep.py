@@ -5,7 +5,7 @@ import dataclasses
 import sys
 from typing import Any
 
-from ..login import LOGIN_EXPIRED, login_expired
+from ..login import LOGIN_EXPIRED, LoginNeededError, login_expired
 from ..profile import Profile
 from ..shapes import FACILITY_ENDPOINT_SHAPES
 from .base import EndpointHandle, endpoint_metadata
@@ -326,6 +326,8 @@ class MEPFacility:
             status = await asyncio.to_thread(
                 lambda: self._client_factory().get_endpoint_status(endpoint_id)
             )
+        except LoginNeededError:
+            raise   # no login stored (require_stored_login): not a status hiccup — the caller asks for a login
         except Exception:  # noqa: BLE001 - the canary is the real signal; a status hiccup must not read as offline
             # Best-effort: the MEP is administered infrastructure and the dispatch canary is the real
             # liveness check — a status-API error (or a foreign-endpoint read we can't see) must not
