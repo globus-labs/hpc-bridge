@@ -19,6 +19,10 @@ PYTHON_VERSION_TOKEN = "{python_version}"
 # Keys the SERVER reads from a shape's user_endpoint_config (shape discriminators): never dropped from the
 # runtime dict by a facility's schema filter; stripped only at dispatch (`dispatch_uec`).
 INTERNAL_KEYS = frozenset({"compute"})
+# The worker_init a `match` entry (worker_env) sends when there is no globus-compute-endpoint version to pin: the
+# facility's own default worker_init would float parsl, so the worker refuses to start instead
+_NO_GCE_REFUSAL = ('echo "hpc-bridge: the globus-compute-endpoint version this facility endpoint runs is unknown, so '
+                   'its worker cannot be matched: this worker will not start" >&2; exit 1')
 
 
 def _same_version(a: str, b: str) -> bool:
@@ -144,15 +148,18 @@ class MEPFacility:
         # (resources.cores_for_memory) and says from what
         sent = {back.get(k, k): v for k, v in self._wire(dict(uec), cover=False).items()}
         shape = resources.shape_of(self.partitions, sent.get("partition"))
-        size, takes, why = self._rendered_size(uec, sent, consumer=consumer)
+        size, takes, why, cpus = self._rendered_size(uec, sent, consumer=consumer)
         got = resources.effective(size, shape, channel="mep", takes=takes, scheduler=self.scheduler)
+        got = dataclasses.replace(got, usable_cpus=cpus)
         return dataclasses.replace(got, why_whole=why) if why and got.whole_node is None else got
 
-    def _rendered_size(self, uec: dict, sent: dict, *, consumer: bool = False) -> tuple[dict, bool, str | None]:
+    def _rendered_size(self, uec: dict, sent: dict, *,
+                       consumer: bool = False) -> tuple[dict, bool, str | None, int | None]:
         """`sent` with the block's `exclusive`, cores, memory and scheduler directives as the template renders them for
         what this facility receives (the same render as `idle_release_s`'s: one, kept; `consumer`, a handoff's:
         rendered with no client runtime); whether a slice reaches the block — only where `exclusive` renders false;
-        and why it is the whole node where the template could not tell (`why_whole`). A value the template fixes is
+        why it is the whole node where the template could not tell (`why_whole`); and the CPUs the block's worker gets
+        where the render sets them (`handoff.usable_cpus`: parsl's cores_per_node). A value the template fixes is
         its own; one it renders as sent stays as sent (the terms say what raised it); its `scheduler_options` and
         `select_options` are the ones the block runs with (resources.options_size counts a whole node, GPUs, a node
         count and a walltime there). A `--mem` line of its own is the block's memory where it renders no
@@ -163,7 +170,7 @@ class MEPFacility:
         from .. import handoff, resources, template_render
 
         if not isinstance(self.template_text, str):
-            return sent, False, None
+            return sent, False, None, None
         wire = self.dispatch_uec(dict(uec))
         runtime = None if consumer else template_render.client_runtime()
         try:
@@ -172,12 +179,13 @@ class MEPFacility:
         except template_render.TemplateUnread as e:
             first = (self.account_required and not sent.get("account")
                      and e.missing == self.key_map.get("account", "account"))
-            return sent, False, "account_first" if first else None
+            return sent, False, "account_first" if first else None, None
+        cpus = handoff.usable_cpus(cfg, self.scheduler)
         out = dict(sent)
         for key in (resources.WHOLE, resources.CORES, resources.MEM, "scheduler_options", "select_options"):
             got = handoff.read(cfg, key, None)
             if got is handoff._UNSET:
-                return sent, False, None
+                return sent, False, None, None
             if key == resources.WHOLE:
                 out[key] = got if isinstance(got, bool) else None   # none rendered: parsl's whole node
             elif key in ("scheduler_options", "select_options"):
@@ -188,10 +196,10 @@ class MEPFacility:
         own = handoff.read(cfg, "scheduler_options", None)
         lines = resources.options_size(own if isinstance(own, str) else None)
         if lines.unsized:
-            return out, False, "unsized"
+            return out, False, "unsized", cpus
         if lines.mem_gb and handoff.read(cfg, resources.MEM, None) is None:
             out[resources.MEM] = lines.mem_gb
-        return out, out.get(resources.WHOLE) is False, None
+        return out, out.get(resources.WHOLE) is False, None, cpus
 
     def renders(self, key: str) -> bool:
         """Whether the facility's published template (when it was read: `load_template`) looks up a block-size key,
@@ -384,14 +392,20 @@ class MEPFacility:
 
     def sanitize_uec(self, uec: dict) -> dict:
         """The final user_endpoint_config for a submit, made to fit the FACILITY's contract:
-        - `{gce_version}` / `{python_version}` in worker_init resolved (the version skew fix);
+        - `{gce_version}` / `{python_version}` in worker_init resolved (the version skew fix); with no version to pin,
+          the facility's default worker_init runs — except on a `match` entry, whose worker then refuses to start;
         - when the published schema forbids unknown keys, everything not in it is dropped (Anvil rejects
           `interface`, `compute`, `max_workers_per_node`; Delta ignores extras) and the drop is noted."""
         out = dict(uec)
         wi = out.get("worker_init")
         if isinstance(wi, str) and (GCE_VERSION_TOKEN in wi or PYTHON_VERSION_TOKEN in wi):
             gce = self._pinned_gce_version()
-            if GCE_VERSION_TOKEN in wi and not gce:
+            if GCE_VERSION_TOKEN in wi and not gce and getattr(self.worker_env, "strategy", None) == "match":
+                # never the facility's default here: it floats parsl, the skew `match` exists to prevent
+                out["worker_init"] = _NO_GCE_REFUSAL
+                self._note("worker version unknown: this facility's worker will not start (its default worker_init "
+                           "would float parsl)")
+            elif GCE_VERSION_TOKEN in wi and not gce:
                 # no version to pin to: the facility's own default worker_init is the safer fallback
                 out.pop("worker_init", None)
                 self._note("worker version unknown: using the facility's default worker_init")
@@ -434,16 +448,26 @@ class MEPFacility:
             from .. import resources
 
             shape = resources.shape_of(self.partitions, uec.get("partition"))
-            if shape is not None and shape.kind == "whole_node":
+            by_partition = shape is not None and shape.kind == "whole_node"
+            if by_partition:
                 # a partition the registry knows hands out whole nodes: the block IS one, so it says so where the
-                # template takes it, and sends no slice's cores or memory (review round 2: Anvil's `wholenode` was sent
-                # the entry's cores_per_node: 1 and exclusive: false)
-                uec.pop(resources.CORES, None)
+                # template takes it, and sends no slice's memory (review round 2: Anvil's `wholenode` was sent the
+                # entry's cores_per_node: 1 and exclusive: false)
                 uec.pop(resources.MEM, None)
                 if self.takes_size_key(resources.WHOLE):
                     uec[resources.WHOLE] = True
                 else:
                     uec.pop(resources.WHOLE, None)
+            if by_partition or uec.get(resources.WHOLE) is True:
+                # a whole node: its worker gets the node's cores. parsl's cores_per_node is the job's --cpus-per-task,
+                # which SrunLauncher's step (the worker pool) is bound to, so a template's own default (Anvil's and
+                # Delta's: 1) put every command and row on one CPU of a node billed whole (the Anvil field report of
+                # 2026-12-09). At most a partition's MaxCPUsPerNode (more pends forever; the node still bills whole).
+                # Never a slice's cores; none where the node's count is not known (the terms then say what the worker
+                # gets: `block_size`'s usable_cpus).
+                uec.pop(resources.CORES, None)
+                if shape is not None and shape.cores and self.takes_size_key(resources.CORES):
+                    uec[resources.CORES] = min(shape.cores, shape.max_cores_per_node or shape.cores)
             # the template's memory key takes whole GB (parsl's mem_per_node): rounded UP by the one rule the terms use
             # too (resources.whole_gb; resources.effective, channel "mep"; review G4 and its round 1)
             mem = uec.get(resources.MEM)

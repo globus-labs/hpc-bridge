@@ -49,6 +49,100 @@ installed plugin only when that version changes); git tags mark releases.
   those profiles map the identity it reads, without printing the variable.
 
 ### Fixed
+- **A facility block's worker runs the parsl its own user endpoint runs, or does not start** (vault
+  `Concepts/Facility catalog.md` `worker_env`, `Concepts/Registry health.md` "The worker's parsl",
+  `Modules/facility-mep.md`; proofs `tests/test_worker_parsl_match.py`, 28 tests: 16 red on 440fcd6, then 18 red on
+  the first version of this fix after review round 1, then 7 red on the second after round 2). A worker on another
+  parsl than the interchange of the user
+  endpoint that started its block runs and bills while every result is dropped, and the facility endpoint relaunches
+  blocks for the queued task for up to 48 h (Delta, 2026-10-06, about 1.7 GPU-h).
+  - **A new `worker_env.strategy`, `match`.** The entry's `env_setup` is plain shell written into the seed
+    (`catalog.entry.match_env_setup(<compute_mep_uuid>)`; YAML `>-`, one command a line), starting with a reader
+    (`facility_parsl_reader`). It finds the block's OWN user endpoint, the one whose `submit_scripts/` holds this job's
+    script (parsl names the job after it: `$SLURM_JOB_NAME`, or `$PBS_JOBNAME`), under
+    `${GLOBUS_COMPUTE_USER_DIR:-$HOME/.globus_compute}/uep.<facility endpoint uuid>.*`, and reads the parsl that user
+    endpoint's newest readable `*/interchange.log` names (both are its own where a facility relabelled its engine
+    between two of its lives; its last `Platform info: {'parsl_v': …}` line, either form; only digits, letters, `.`, `+`
+    and `-`). The install, last, takes exactly that,
+    `"parsl==$__hb_parsl"`, beside `globus-compute-endpoint=={gce_version}`, into a venv keyed by it
+    (`gce-venv-<gce>-py<X.Y>-parsl<ver>`). Not the newest log: two user endpoints of one facility can run different
+    parsl (Anvil builds each one's venv at its start), and the newest named the other one's.
+  - **A worker it cannot match refuses to start.** Old → new: no job name, the job's script in no user endpoint of the
+    facility endpoint (or in two), no readable `interchange.log` there, a log with no version line, or a failed install
+    → the worker started on whatever parsl its venv held → one line on stderr and `exit 1`, printed before any command
+    that could end the job first under `set -e -o pipefail`, so the block's job ends at once ("hpc-bridge: 0 user
+    endpoints of facility endpoint … hold the submit script of job …, not one, so the parsl it runs is unknown: this
+    worker will not start"; "hpc-bridge: … names no parsl version, …"; "hpc-bridge: could not install
+    parsl==2026.11.30, the version this facility endpoint runs, with globus-compute-endpoint==4.19.0: this worker will
+    not start"). On a facility endpoint a first pilot that dies before it connects puts its user endpoint in bad state:
+    the check fails and the facility relaunches nothing, though each later check hpc-bridge sends starts one more
+    short block; on a user endpoint that already had a block, parsl relaunches one for the still-queued check each time,
+    each billing only the seconds the refusal takes (vault `Registry health`).
+  - **Never the facility's floating default under `match`.** Old → new: with no globus-compute-endpoint version to pin,
+    `MEPFacility.sanitize_uec` dropped the entry's worker_init and the facility's default ran (it floats parsl) → on a
+    `match` entry it sends a worker_init that refuses ("hpc-bridge: the globus-compute-endpoint version this facility
+    endpoint runs is unknown, …").
+  - **Delta and Anvil match, older plugins too.** Old → new: Delta `pin` (`"parsl==2026.8.10"`, stale since NCSA moved
+    to gce 4.19.0) → `match`; Anvil `float` (`--upgrade`, right only until the next weekly parsl release) → `match`.
+    The reader is no placeholder, so a plugin from before `match` (0.1.32, checked through the real Anvil and Delta
+    templates) sends it unchanged and its blocks match as well. `verified_with` and `verification` are unchanged until
+    a re-prove.
+  - **The curator's check.** `worker_env_problems(compute, compute_mep_uuid)`: a `match` `env_setup` must be exactly
+    `match_env_setup(<its own compute_mep_uuid>)` — the reader for its own facility endpoint, then the one install of
+    `"parsl==$__hb_parsl"`, last, with its own `|| { echo "hpc-bridge: …" >&2; exit 1; }` — so nothing else in it can
+    install, upgrade (`-U`) or redirect (`--python`, `--target`, `--prefix`) parsl.
+- **A whole node on a facility endpoint gives its worker the node's cores** (the Anvil field report of 2026-12-09: a
+  campaign on `wholenode` ran two exclusive 128-core blocks, 340.9 core-hours, with every row on CPU 0; vault
+  `Modules/facility-mep.md`, `pool.md`, `ledger.md`, `handoff.md`, `resources.md`, `terms.md`, `models.md`,
+  `notices.md`; proofs `tests/test_facility_cores.py`, 32 tests on the facilities' published templates and the
+  registry's own entries: the first 16 — 13 red on 440fcd6, 3 guards —, review round 1's 12 — 8 red on the first fix
+  (6f41d67), 2 red on 440fcd6 alone (the SSH refusals the first fix brought), 2 guards — and review round 2's 4, all red
+  on 735cfa4).
+  - **The wire.** parsl's `cores_per_node` is the job's `--cpus-per-task` and `PARSL_CORES`, and SrunLauncher's step
+    (the worker pool) is bound to it. Old → new: a whole node — a partition that hands out only whole nodes, or
+    `whole_node=True` — was sent `exclusive: true` and no core count, so Anvil's template rendered its
+    `cores_per_node: {{ cores_per_node | default(1) }}` (`--cpus-per-task=1`: one worker, every command and row on
+    one CPU of a node billed whole) → `cores_per_node` = the node's cores from the registry's partition data (128 on
+    Anvil), where the template takes the key (`MEPFacility._wire`), at most a partition's MaxCPUsPerNode (more pends
+    forever; the node still bills whole). Every path that sends a facility block goes through it: the session's block
+    (ensure_endpoint_up), a batch's, a campaign's pool. A pool's `cores: 128` beside `whole_node: true`, echoed in the
+    terms and dropped at the wire → sent. Anvil's default session block on `shared` keeps its 1-core slice.
+    hpc-bridge's own SSH template is unchanged: a whole node sends no core count, and the worker's step gets the job's
+    CPUs.
+  - **A pool size its partition cannot give is refused by name**, as the session's is (`pool._size_refusal`, the
+    session's `resources.refusal`; the SSH plan too, its `gpus` included, named as the call's own). Old → new:
+    `cores: 8` on `wholenode` accepted, the 8 dropped at the wire → refused ("partition 'wholenode' hands out whole
+    nodes only … cores=8 asks for a slice …"); `cores: 200` on 128-core nodes sent → refused ("more than a node of
+    partition 'shared' has"); over SSH, `gpus: 8` on 4-GPU nodes sent as `--gpus-per-node=8` → refused ("gpus=8 is
+    more than a node of partition 'gpu' has (4 GPUs)").
+  - **The terms say what a row can use** where the block's worker gets fewer CPUs than the block may bill — a
+    template's own core count, a MaxCPUsPerNode, or a node the registry does not size (Delta's partitions, Anvil's
+    `wide`, whose default block is sent 1 core and may bill the whole node): `usable_cpus`, new on `BlockTerms` and
+    `CampaignTerms` (a format change; `handoff.usable_cpus`, the rendered `cores_per_node` on Slurm), said in the terms
+    line with the way to more ("A command or row on this block can use 1 CPU of the whole node it bills: its worker
+    gets cores_per_node 1 (Slurm --cpus-per-task=1) … For more, ask for cores=N (the CPUs the work needs) without
+    whole_node, or a partition the registry sizes (shared, debug, wholenode)."; for GPU work only sized partitions with
+    GPUs, none named where there are none) and in a facility campaign's basis (not for a size the pool asked where the
+    partition decides — `cores`, `memory_gb` or `whole_node: false` — as the session's terms say nothing there). A
+    facility campaign's `workers_per_node` is the workers parsl runs, at most one per such CPU (`handoff.workers_of`):
+    old 128 (the template's max_workers_per_node) → new 1 where its worker gets 1 CPU.
+  - **At run time:** a campaign's status and its batch's name a block that reports fewer workers
+    (`PARSL_WORKER_COUNT`) than its terms said, or where a row saw fewer CPUs at its start (`nproc`) than its share of
+    the terms' CPUs, ⌊CPUs ÷ its block's workers⌋ — a template that pins each worker to its own CPUs (Polaris's
+    `cpu_affinity`) gives a row only its share (`pool._short_words`, one aggregate per call by the task table's key:
+    `Ledger.nproc_by_block`, never the rows nor the ledger's whole history), and only while the block may still run (a
+    row of it started less than the pool's walltime ago).
+    Old → new: nothing said (the field report took the idle node for slow Lustre reads) → "Its blocks report 1 worker
+    (PARSL_WORKER_COUNT), not the 128 its terms said …" and "Rows on block(s) 22614993 can use fewer CPUs than their
+    terms said: a row saw 1 CPU at its start (nproc), where its share of the 128 the terms said is 128 …", with
+    `cancel('camp-…', 'drain')`. Not named: workers sharing a step bound below its `--cpus-per-task` (a launcher
+    override).
+  - **The docs:** the skill's campaign section and `open_campaign`'s description say what a row's processes can use
+    (the block's worker's CPUs: on Slurm its step, bound to its `--cpus-per-task` where one is set, shared by every row
+    running at once), that a whole node is sent the node's cores on a facility endpoint whose template renders a core
+    count (not on hpc-bridge's own SSH template), and that `nproc` at a row's start shows it.
+    `tests/test_resource_review_r2.py`'s whole-node nit, which asserted that no core count reaches a whole node, now
+    asserts the node's 128.
 - **A PBS queue's node is its typical node: a few odd nodes no longer set its GPUs** (the live Polaris probe of
   2026-12-08; vault `Modules/resources.md` "A node's shape" and "Two GPU counts, two jobs", `Modules/models.md`,
   `Modules/discovery.md`; proofs `test_a_few_odd_nodes_do_not_set_a_pbs_queues_gpus` in `tests/test_discovery.py` —
@@ -66,6 +160,24 @@ installed plugin only when that version changes); git tags mark releases.
   the largest, as before (Slurm, a registry entry). A queue of CPU and GPU nodes had its CPU nodes read as having the
   GPU nodes' GPUs, and its cores as the smallest node's. `nodes` still counts every node. Which Polaris nodes showed 3
   and 7 is not known: the probe keeps no raw `pbsnodes` output.
+- **A PBS node that can't run a job no longer shapes a queue: Polaris's bill bound no longer reads 7 GPUs from a down
+  login node** (the live Polaris read of 2026-12-09; vault `Modules/resources.md` "A node's shape" and "Two GPU counts,
+  two jobs", `Modules/discovery.md`, `Modules/models.md`, `Planned/Resource requests.md`; proofs
+  `test_a_few_odd_nodes_do_not_set_a_pbs_queues_gpus` and `test_a_pbs_listing_with_every_node_down_shapes_no_queue` in
+  `tests/test_discovery.py` — the probe's own awk over a stub `pbsnodes -a` — and
+  `test_a_pbs_node_that_cant_run_a_job_shapes_no_queue` in `tests/test_resources.py`, all red on b145f2c). The
+  probe counted every node `pbsnodes -a` lists, whatever its state. On Polaris the 7 GPUs came from
+  `polaris-login-03`, a login node PBS lists as `state-unknown,down`, and the 3s from two compute nodes that are
+  `offline` with GPU faults. Old → new on Polaris: `max_gpus_per_node` (what a whole node's bill counts) 7 → 4, and
+  the queue's `nodes` counts every listed node → only those that can run a job (561 → 558 in the test's stand-in).
+  The probe's awk reads each node's `state` and carries it as the `PNODE` row's last column when it holds `down`,
+  `offline`, `state-unknown`, `stale`, `unresolvable`, `maintenance` (the states PBS starts no job in) or `unknown`
+  (older PBS, Torque), alone or combined (`state-unknown,down`, `job-busy, offline`). `classify_pbs` leaves those
+  nodes out of a queue's cores, memory, GPUs, largest GPU count, kind and size. `free`, `job-busy`, `job-exclusive`,
+  `resv-exclusive`, `busy`, `sleep`, `provisioning` and any state not listed still count. A queue whose own tied nodes
+  are all out borrows no shape from the untied ones. When no listed node can run a job, every queue's shape and size
+  are unknown (they had been read from the down nodes), and the proposal says so: "nodes: none of the N nodes
+  `pbsnodes -a` listed can run a job now …".
 - **A startup pin with no Globus login asks for the login; it never reaches the SDK's interactive login on stdin**
   (found in the facility-routes review, 2026-12-08; vault `Modules/server.md` "The startup login gate",
   `Modules/login_gate.md`, `Modules/login.md` `require_stored_login`, `Modules/warmth.md`, `Modules/runner.md`; proofs
