@@ -465,6 +465,23 @@ def test_r2_a_dollar_double_paren_that_is_not_arithmetic_is_read_once():
         assert time.perf_counter() - t0 < 2.0, cmd[:40]
 
 
+def test_r3_the_reading_stays_linear_on_arithmetic_and_nested_double_parens():
+    """A guard (green on ba91c3c too): `$((` is told apart by the count and the `$(` reading run side by side, each to
+    a doubling budget — linear on shifts and newlines in arithmetic and on nested `$((` ladders."""
+    import time
+
+    from hpc_bridge import scheduler_ops
+
+    for cmd in ("echo " + "$(( 1 <<y\n ))\n" * 10_000, "echo " + "$(( 1 + " * 5_000 + "1" + " ))" * 5_000,
+                "echo " + "$((echo " * 5_000 + "x" + ") )" * 5_000, "echo " + "$(( (a+b) * c )) " * 10_000):
+        t0 = time.perf_counter()
+        try:
+            scheduler_ops._submission(cmd, bodies=True)
+        except getattr(scheduler_ops, "Unanalysable", ()):   # the ladders nest past the limit: said, not raced
+            pass
+        assert time.perf_counter() - t0 < 2.0, cmd[:40]
+
+
 async def test_r2_a_script_run_through_xargs_runs_at_the_login_door_in_a_swarm(tmp_path, monkeypatch):
     """`ls run_*.sh | xargs -n1 bash`: the piped lines are xargs's arguments; the shell reads a script file, never
     the pipe. Not refused (it was, as unreadable, on 9fd6d72)."""
@@ -472,3 +489,46 @@ async def test_r2_a_script_run_through_xargs_runs_at_the_login_door_in_a_swarm(t
     (tmp_path / "run_a.sh").write_text("echo ran-a\n")
     out = await _as(w.app, COORD, "run_shell", command=f"ls {tmp_path}/run_*.sh | xargs -n1 bash", shape="login")
     assert out.phase == "complete" and "ran-a" in out.stdout, out
+
+
+# ================================================================================================================
+# Review round 3 (of ba91c3c): each written failing first against it
+# ================================================================================================================
+
+# As `_BASH_SAYS_R1`, judged alike. Arithmetic text is read as bash reads it, like double-quoted text: `<<` there is a
+# shift (with a newline after it, no here-document), and `'…'` hides no `$(…)`. 12 rows read otherwise on ba91c3c.
+_BASH_SAYS_R3: list[tuple[str, bool, str | None]] = [
+    # arithmetic, told apart before it is lexed as commands
+    ('mask=$(( (1 << bits)\n - 1 ))\nqsub a.sh', True, 'qsub'),
+    ('echo $(( 1 <<y\n ))\nqsub a.sh', True, 'qsub'),
+    ('echo $((\n1 <<n\n))\nqsub a.sh', True, 'qsub'),
+    ("echo $(( '$(qsub a.sh)' ))", True, 'qsub'),
+    ("echo $(( 1 + '$(qsub a.sh)' ))", True, 'qsub'),
+    ('echo "$(( \'$(qsub a.sh)\' ))"', True, 'qsub'),
+    ("cat <<EOF\n$(( '$(qsub a.sh)' ))\nEOF", True, 'qsub'),
+    ("echo $(( 1 <<'E'\n$(qsub a.sh)\nE\n ))", True, 'qsub'),
+    ('x="$(( cat <<\'EOF\'\n$(qsub a.sh)\nEOF\n ))"', True, 'qsub'),
+    ('echo $(( 1 << 2 )); qsub a.sh', True, 'qsub'),
+    ('echo $(( (1+2) * 3 ))', False, None),
+    ('echo $(( qsub + 1 ))', False, None),
+    ("echo $(( '1' ))", False, None),
+    # a $( holding a subshell, as before
+    ('echo $((echo hi) ) ; qsub a.sh', True, 'qsub'),
+    ('echo $((qsub a.sh) )', True, 'qsub'),
+    # the `EOF)` rule on lines a backslash-newline joins
+    ('x=$(cat <<EOF\nhi\nE\\\nOF)\nqsub a.sh', True, 'qsub'),
+    ('x=$(cat <<EOF\nhi\nEO\\\nF )\nqsub a.sh', True, 'qsub'),
+    ('x=$(cat <<EOF\nhi\nE\\\nOF;)\nqsub a.sh', False, None),
+    # an xargs run by an xargs: the command line still comes from the first one's pipe
+    ("echo 'qsub a.sh' | xargs -0 xargs bash -c", True, 'unread'),
+    ("echo 'qsub a.sh' | xargs -0 bash -c", True, 'unread'),
+    ('echo a.sh | xargs xargs qsub', True, 'qsub'),
+    ('ls *.sh | xargs xargs -n1 bash', False, None),
+]
+
+
+@pytest.mark.parametrize("command,ran,reading", _BASH_SAYS_R3, ids=[repr(c)[:40] for c, _r, _w in _BASH_SAYS_R3])
+def test_r3_the_reading_agrees_with_bash(command, ran, reading):
+    assert (reading is not None) if ran else (reading != "qsub"), "the table's own rule"
+    for bodies in (False, True):
+        assert _reading(command, bodies) == reading, (command, bodies)

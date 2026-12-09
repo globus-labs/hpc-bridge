@@ -1526,21 +1526,25 @@ def _continues(line: str) -> bool:
     return (len(line) - len(line.rstrip("\\"))) % 2 == 1
 
 
-def _heredoc_body(text: str, i: int, delim: str, tabs: bool, quoted: bool, in_subst: bool) -> tuple[str, int, bool]:
+def _heredoc_body(text: str, i: int, delim: str, tabs: bool, quoted: bool, in_subst: bool,
+                  limit: int | None = None) -> tuple[str, int, bool]:
     """A here-document's body, from `i` through its delimiter line (or to the end): (the body, where reading goes on,
     whether that is mid-line). An UNQUOTED body's backslash-newlines are removed first, as bash removes them, so a
     joined line may be the delimiter (`E\\` then `OF`); `<<-` strips each line's leading tabs. Inside a `$(…)`
     (`in_subst`), bash 5.2 also ends the body at a line that starts with the delimiter and has a `)` after it, and reads
     the rest of that line as commands (`EOF)` closes the `$(`; `EOFX)` runs X first) — unless the rest starts with
-    `;`, `&` or `|`, a syntax error that runs nothing (`EOF;)`): then the line is body, as bash reads it."""
+    `;`, `&` or `|`, a syntax error that runs nothing (`EOF;)`): then the line is body, as bash reads it. Lines joined
+    by a backslash-newline count as the one line (`E\\` then `OF)`). With `limit`, reading stops past it
+    (`_double_paren`)."""
     n = len(text)
     lines: list[str] = []
-    while i < n:
-        start = i
+    while i < n and (limit is None or i <= limit):
+        starts: list[int] = []   # where each of the joined lines starts in `text`
         parts: list[str] = []
         while True:
             k = text.find("\n", i)
             k = n if k < 0 else k
+            starts.append(i)
             line, i = text[i:k], k + 1
             if quoted or i > n or not _continues(line):
                 parts.append(line)
@@ -1551,9 +1555,13 @@ def _heredoc_body(text: str, i: int, delim: str, tabs: bool, quoted: bool, in_su
         if line[lead:] == delim:
             break
         rest = line[lead + len(delim) :]
-        if (in_subst and len(parts) == 1 and line.startswith(delim, lead) and ")" in rest
+        if (in_subst and line.startswith(delim, lead) and ")" in rest
                 and not rest.lstrip(" \t").startswith((";", "&", "|"))):
-            return "\n".join(lines), start + lead + len(delim), True
+            at = lead + len(delim)   # where the rest begins, in the joined line: found back in `text`
+            for start, part in zip(starts, parts, strict=True):
+                if at < len(part):
+                    return "\n".join(lines), start + at, True
+                at -= len(part)
         lines.append(line)
     return "\n".join(lines), i, False
 
@@ -1614,26 +1622,65 @@ class _Closer:
         return False
 
 
-def _substitution(text: str, j: int, depth: int) -> tuple[int, _Lexed, str]:
+class _Unfinished(Exception):
+    """A reading given a `limit` went past it (`_double_paren`'s budget)."""
+
+
+def _substitution(text: str, j: int, depth: int, limit: int | None = None) -> tuple[int, _Lexed, str]:
     """The command substitution (or arithmetic expansion) opening at `j` — `$(`, `$((` or a backtick — in text read at
     `depth`: (the index of its closing character, or len; what it runs, lexed one level deeper; what it puts in its
-    word as far as the reading knows, `_cat_output`'s). Past `_MAX_DEPTH` it is not lexed (`_too_deep`)."""
-    n = len(text)
+    word as far as the reading knows, `_cat_output`'s). Past `_MAX_DEPTH` it is not lexed (`_too_deep`). With
+    `limit`, a reading that would go past it raises `_Unfinished`."""
+    stop = len(text) if limit is None else min(len(text), limit + 1)
     if text[j] == "`":
         k = j + 1
-        while k < n and text[k] != "`":
+        while k < stop and text[k] != "`":
             k += 2 if text[k] == "\\" else 1
-        k = min(k, n)
+        if k >= stop and stop < len(text):
+            raise _Unfinished
+        k = min(k, len(text))
         inner = text[j + 1 : k]
         return k, (_lex(inner, depth + 1) if depth < _MAX_DEPTH else _too_deep(inner)), "_"
     if depth >= _MAX_DEPTH:
-        k = _subst_end(text, j)
+        k = _subst_end(text, j, stop)
+        if k >= stop and stop < len(text):
+            raise _Unfinished
         return k, _too_deep(text[j + 2 : k]), "_"
-    sub, k = _lex_from(text, j + 2, depth + 1, nested=True)
-    # `$(( … ))` whose inner `(` closes right before the `)` that ends it: arithmetic — its words run nothing, only the
-    # substitutions inside it. The count stops where the lexer ended: a character is counted once per level it is in.
-    if text.startswith("$((", j) and _subst_end(text, j + 1, k) == k - 1:
-        return k, _Lexed([], sub.subs, sub.cut), "_"
+    if text.startswith("$((", j):
+        return _double_paren(text, j, depth, limit)
+    sub, k = _lex_from(text, j + 2, depth + 1, nested=True, limit=limit)
+    return k, sub, _cat_output(sub)
+
+
+def _double_paren(text: str, j: int, depth: int, limit: int | None) -> tuple[int, _Lexed, str]:
+    """`$((` at `j`: bash's arithmetic `$(( … ))` when, counting parentheses as in double-quoted text, its inner `(`
+    closes right before a `)`; else a `$(` holding a subshell. Arithmetic runs only the substitutions in it, read with
+    quotes as plain characters (`$(( '$(qsub a.sh)' ))` runs qsub; `<<` there is a shift, never a here-document).
+
+    The count and the `$(` reading can each run far where the other does not — a comment or a here-document body full
+    of `(` fools the count, a `1 << n` and a newline the lexer — so they run side by side, each to a budget that
+    doubles, and the first to finish decides: the count by bash's rule, the lexer by closing the `$(` (a subshell, as
+    the count has not closed by then). Work stays within twice the shorter of the two: linear."""
+    end = len(text) if limit is None else min(len(text), limit + 1)
+    budget = 64
+    while True:
+        stop = min(j + budget, end)
+        close = _subst_end(text, j + 1, stop)   # the inner `(`'s `)`, or `stop`
+        if close < stop:
+            if text[close + 1 : close + 2] != ")":
+                break   # a subshell: the lexer reads it whole below
+            expr = text[j + 3 : close]
+            return close + 1, _lexed([], _expansions(expr, depth + 1)), "_"
+        if stop >= len(text):
+            break
+        if stop >= end:
+            raise _Unfinished
+        try:
+            sub, k = _lex_from(text, j + 2, depth + 1, nested=True, limit=stop)
+            return k, sub, _cat_output(sub)
+        except _Unfinished:
+            budget *= 2
+    sub, k = _lex_from(text, j + 2, depth + 1, nested=True, limit=limit)
     return k, sub, _cat_output(sub)
 
 
@@ -1672,16 +1719,16 @@ def _lex(text: str, depth: int = 0) -> _Lexed:
     return _lex_from(text, 0, depth, nested=False)[0]
 
 
-def _lex_from(text: str, i: int, depth: int, nested: bool) -> tuple[_Lexed, int]:
+def _lex_from(text: str, i: int, depth: int, nested: bool, limit: int | None = None) -> tuple[_Lexed, int]:
     """`text` lexed from `i` (`_lex`); `nested`: the inside of a `$(`, which ends at the `)` that closes it (`_Closer`).
-    (the lexing, the index of that `)` or len)."""
+    (the lexing, the index of that `)` or len). With `limit`, lexing past it raises `_Unfinished`."""
     toks: list[_Token] = []
     subs: list[_Lexed] = []
     word: list[str] | None = None
     heredocs: list[tuple[str, bool, bool, int]] = []   # (delimiter, strip tabs, quoted, its token) — bodies next line
     herestring = False   # the next word is a here-string: its command's stdin
     closer = _Closer() if nested else None
-    n = len(text)
+    n = len(text) if limit is None else min(len(text), limit + 1)   # every scan below stops here
 
     def add(part: str) -> None:
         nonlocal word
@@ -1702,14 +1749,14 @@ def _lex_from(text: str, i: int, depth: int, nested: bool) -> tuple[_Lexed, int]
                     closer.closes((False, w))
 
     def subst(j: int) -> int:
-        k, sub, put = _substitution(text, j, depth)
+        k, sub, put = _substitution(text, j, depth, limit)
         subs.append(sub)
         add(put)
         return k + 1
 
     while i < n:
         c = text[i]
-        if m := _PLAIN.match(text, i):
+        if m := _PLAIN.match(text, i, n):
             add(m.group(0))
             i = m.end()
         elif c == "\\":
@@ -1717,7 +1764,7 @@ def _lex_from(text: str, i: int, depth: int, nested: bool) -> tuple[_Lexed, int]
                 add(text[i + 1 : i + 2])
             i += 2
         elif c == "'":
-            k = text.find("'", i + 1)
+            k = text.find("'", i + 1, n)
             k = n if k < 0 else k
             add(text[i + 1 : k])
             i = k + 1
@@ -1725,7 +1772,7 @@ def _lex_from(text: str, i: int, depth: int, nested: bool) -> tuple[_Lexed, int]
             add("")
             i += 1
             while i < n and text[i] != '"':
-                if m := _DQ_PLAIN.match(text, i):
+                if m := _DQ_PLAIN.match(text, i, n):
                     add(m.group(0))
                     i = m.end()
                 elif text[i] == "\\":
@@ -1746,21 +1793,21 @@ def _lex_from(text: str, i: int, depth: int, nested: bool) -> tuple[_Lexed, int]
         elif text.startswith("$(", i) or c == "`":
             i = subst(i)
         elif text.startswith("$'", i):  # ANSI-C quoting: `$'qsub' a.sh` runs qsub
-            m = _ANSI_C_TEXT.match(text, i + 2)
+            m = _ANSI_C_TEXT.match(text, i + 2, n)
             k = m.end() if m else n   # it always matches, if only the empty string
             add(_ansi_c(text[i + 2 : k]))
             i = k + 1
         elif text.startswith('$"', i):  # locale quoting: `$"qsub"` is "qsub"
             i += 1
         elif c == "#" and word is None:  # a comment runs to the end of its line
-            k = text.find("\n", i)
+            k = text.find("\n", i, n)
             i = n if k < 0 else k
         elif text.startswith("<<<", i):   # a here-string: the next word is its command's stdin
             end_word()
             herestring = True
             i += 3
         elif text.startswith("<<", i) and text[i - 1 : i] != "<":
-            if m := _HEREDOC_OP.match(text, i):
+            if m := _HEREDOC_OP.match(text, i, n):
                 end_word()
                 delim, quoted = _unquote_delimiter(m.group(2))
                 heredocs.append((delim, m.group(1) == "-", quoted, len(toks)))
@@ -1778,7 +1825,7 @@ def _lex_from(text: str, i: int, depth: int, nested: bool) -> tuple[_Lexed, int]
             i += 1
             for n_doc, (delim, tabs, quoted, at) in enumerate(heredocs, 1):  # each body, through its delimiter line
                 last = n_doc == len(heredocs)   # `EOF)` ends only the last: with another still to read, bash errs
-                body, i, mid_line = _heredoc_body(text, i, delim, tabs, quoted, nested and last)
+                body, i, mid_line = _heredoc_body(text, i, delim, tabs, quoted, nested and last, limit)
                 toks[at] = (True, "<<" + body)
                 if not quoted:
                     subs += _expansions(body, depth)
@@ -1798,6 +1845,8 @@ def _lex_from(text: str, i: int, depth: int, nested: bool) -> tuple[_Lexed, int]
         else:
             add(c)
             i += 1
+    if n < len(text):   # stopped at `limit`, not at the end
+        raise _Unfinished
     end_word()
     return _lexed(toks, subs), n
 
@@ -2067,7 +2116,8 @@ def _submit_call(cmd: _Simple, depth: int, inside_job: bool, bodies: bool = Fals
             if base == "env":
                 words = words[: k + 1] + _env_split(words[k + 1 :])
             if base == "xargs" and not any(a.startswith(("-a", "--arg-file")) for a in own):
-                xargs_input, cmd = cmd, _Simple(cmd.words)   # its stdin is its arguments: the command reads no pipe
+                # its stdin is its arguments: the command reads no pipe (an inner xargs's input is the outer's)
+                xargs_input, cmd = xargs_input or cmd, _Simple(cmd.words)
             direct = direct and base not in _OWN_EXIT_HIDDEN
             builtins = builtins and base in _RUN_BUILTINS
             k, keywords = _past_wrapper(words, k + 1, base), base == "time"

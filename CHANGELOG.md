@@ -61,6 +61,20 @@ installed plugin only when that version changes); git tags mark releases.
     - `ls *.sh | xargs -n1 bash`, `find … -print0 | xargs -0 -n1 sh`: refused at the doors as unreadable (a shell fed
       a pipe) → run: xargs turns the piped lines into arguments, and the command it runs reads no pipe. A `-c` left
       last for xargs to fill (`… | xargs -0 bash -c`) still takes its command line from the pipe: refused as before.
+  - Review round 3 (proofs in the same file, 12 red on ba91c3c: forms of `_BASH_SAYS_R3`). Before → now:
+    - Arithmetic read as a command line: `mask=$(( (1 << bits)` newline `- 1 ))` then `qsub a.sh`,
+      `$(( 1 <<y` newline `))`: no submit (`<< y` and the newline read as a here-document that swallowed the rest)
+      → `qsub`; `$(( '$(qsub a.sh)' ))`, `$(( 1 + '$(qsub a.sh)' ))` (also in `"…"` and in an unquoted body),
+      `$(( 1 <<'E'` … `$(qsub a.sh)` … `))`: no submit → `qsub`. Arithmetic text is read like double-quoted text
+      again; a `$((` is told from a `$(` holding a subshell by bash's parenthesis count and by the `$(` reading run
+      side by side, each to a budget that doubles, the first to finish deciding — linear on every shape of rounds 2
+      and 3.
+    - A here-document ending `E\` newline `OF)` inside a `$(…)`: no submit → `qsub` (the joined line ends it, as bash
+      reads it).
+    - `… | xargs -0 xargs bash -c`: no submit → could not be read, refused at the doors (the command line comes from
+      the first xargs's pipe).
+    - Read now and not run by bash: `$(( 1 # $(qsub a.sh) ))`, which bash takes as a comment and an unclosed `$((`
+      (a syntax error) — read as a submit, the safe way.
   The same reading gives #176's advisory and Jobs mode's gate outside a swarm, so the forms above that submit now get
   them too. Not every refusal is of a submit: a command nested past the limit or piped into a shell is refused at the
   doors with nothing known to submit, and some forms are read as bash reads them where `/bin/sh` may not (a
