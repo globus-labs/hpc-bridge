@@ -24,6 +24,18 @@
 > [!warning] Worker version pin is the client's job
 > The MEP's endpoint and our workers must match; the seed's `env_setup` → `worker_init` pins `globus-compute-endpoint==4.15.0` **unconditionally** (a `command -v … ||` guard silently keeps a wrong-version venv → cryptic `process_worker_pool.py: -P/--port` failures). Client-side templating (`{user}`/`{venv}`) is refused on a MEP entry by `CatalogEntry._reachable` — nothing client-side can resolve it.
 
+> [!note] The worker's parsl, read on the node — `{facility_parsl}` (2026-12-09)
+> `sanitize_uec` resolves `{gce_version}`/`{python_version}` first, then, where the worker_init carries
+> `{facility_parsl}` (an entry whose `worker_env.strategy` is `match`: Delta, Anvil), `match_facility_parsl(worker_init,
+> endpoint_id)`: the shell that reads the parsl this facility endpoint runs from the newest
+> `~/.globus_compute/uep.<endpoint_id>.*/GlobusComputeEngine-HighThroughputExecutor/interchange.log` (its last
+> `Platform info: {'parsl_v': …}` line) into `$__hb_parsl`, placed before the entry's line, whose token becomes
+> `${__hb_parsl}`. No log, or no version → one `hpc-bridge: … this worker will not start` line on stderr and `exit 1`,
+> so the block's job ends before anything is built. `endpoint_id` is the entry's `compute_mep_uuid`, made canonical
+> (`uuid.UUID`: only hex and dashes reach the shell; anything else raises); the version read is digits, letters, `.`,
+> `+`, `-` only. A worker_init dropped for an unknown gce version (above) carries no token. Why and what a dying pilot
+> does next: [[Facility catalog]] `worker_env`, [[Registry health]] "The worker's parsl".
+
 > [!note] One fixed config shape — a known model gap
 > `from_entry` builds one `user_endpoint_config` shape (`partition`/`account`/`walltime`/…). Real MEP templates disagree and are case-sensitive (`queue` at ALCF, `ACCOUNT_ID` at NeSI, `qos` on Anvil) — see [[MEP facilities survey]]. A per-facility key map is needed before any of those enters the registry.
 

@@ -20,13 +20,15 @@
   compute:
     scheduler: slurm
     interface: eth1                 # informational: the facility template pins its own address
-    # Delta's user endpoint runs the MEP's own FIXED install (gce 4.16.0, parsl 2026.08.10, py3.13.13 — its log,
-    # 2026-10-06). The worker must run the same parsl: a fresh venv resolves the newest (2026.10.05 that day), and
-    # the endpoint then dropped every result while the block billed and relaunched. Re-pin when Delta upgrades
-    # (the attach warns when its endpoint version leaves `verified_with`).
-    env_setup: 'export PATH="$HOME/.local/bin:$PATH"; command -v uv >/dev/null 2>&1 || curl -LsSf https://astral.sh/uv/install.sh | sh; V=$HOME/hpc-bridge/gce-venv-{gce_version}-py{python_version}; [ -d $V ] || uv venv $V --python {python_version}; . $V/bin/activate; uv pip install -q "globus-compute-endpoint=={gce_version}" "parsl==2026.8.10"'
+    # Delta's user endpoints run the MEP's own install, which moves when NCSA upgrades it (gce 4.16.0 with parsl
+    # 2026.08.10, py3.13.13, on 2026-10-06 — its log; gce 4.19.0 since, its parsl unknown). The worker must run the
+    # same parsl: on 2026-10-06 a fresh venv resolved the newest (2026.10.05 that day), and the endpoint dropped every
+    # result while the block billed and relaunched (about 1.7 GPU-h). The pin that fixed it (parsl==2026.8.10) went
+    # stale with the 4.19.0 upgrade. So the block reads the parsl the endpoint runs from its own interchange.log on the
+    # node and installs exactly that (worker_env `match`, 2026-12-09); a worker it cannot match exits at once.
+    env_setup: 'export PATH="$HOME/.local/bin:$PATH"; command -v uv >/dev/null 2>&1 || curl -LsSf https://astral.sh/uv/install.sh | sh; V=$HOME/hpc-bridge/gce-venv-{gce_version}-py{python_version}; [ -d $V ] || uv venv $V --python {python_version}; . $V/bin/activate; uv pip install -q "globus-compute-endpoint=={gce_version}" "parsl=={facility_parsl}" || { echo "hpc-bridge: could not install parsl=={facility_parsl}, the version this facility endpoint runs, with globus-compute-endpoint=={gce_version}: this worker will not start" >&2; exit 1; }'
     worker_env:
-      strategy: pin
+      strategy: match
       verified_with: "4.16.0"
     scratch_root: "$HOME/.hpc-bridge"
     endpoint_name: ncsa-delta-mep

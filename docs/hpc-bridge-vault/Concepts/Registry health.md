@@ -32,11 +32,39 @@ build via `uvx --refresh`, alerting on new findings) if that is ever wanted.
 | `index` | every seed vs the live index, field for field (as the client parses it); subjects with no seed | a forgotten re-ingest, a retired entry still listed |
 | `facility` | a facility endpoint's status and published metadata vs the entry's `verification` block: endpoint version, Python, template+schema digest, manager-config digest | an upgrade, a redeploy, a template change, an outage |
 | `ssh` | the login host answers TCP :22 | a renamed or retired login host (a login needs the user) |
-| `releases` | the latest parsl vs the parsl the worker reported when a `float` entry was proven (by date if none recorded) | the window where a floating endpoint and our worker disagree |
+| `releases` | the latest parsl vs the parsl the worker reported when a `float` entry was proven (by date if none recorded); none floats since 2026-12-09 (Delta and Anvil `match`) | the window where a floating endpoint and our worker disagree |
 | `install` | what `uv pip compile` resolves from main's pyproject today (py3.13, py3.12) vs main's `uv.lock` | an SDK or dill a fresh install would get untested |
 
 What it cannot see: the facility endpoint's **parsl** (not published — only a live block shows it; the canary now
-reports the worker's), a partition's QOS rules, an SSH facility past its login prompt.
+reports the worker's, and a `match` worker reads it on the node, below), a partition's QOS rules, an SSH facility past
+its login prompt.
+
+## The worker's parsl — `match` (2026-12-09)
+Delta's `pin` went stale when NCSA moved to gce 4.19.0, and Anvil's `float` matched only until the next weekly parsl
+release. Under `match` ([[Facility catalog]] `worker_env`) the block's worker_init reads the parsl the facility's
+endpoint runs from the newest `interchange.log` of that endpoint's user endpoints in the user's home, installs exactly
+that, and **refuses** a worker it cannot match: one `hpc-bridge: … this worker will not start` line on stderr and
+`exit 1` (no log, no version line, a failed install). parsl writes the job's stderr into its block error, so the line
+reaches the check's failure text. Proofs: `tests/test_worker_parsl_match.py` (the real seeds' worker_init under bash).
+
+What a pilot that exits at once does next on a **facility** endpoint (parsl 2026.10: HTEX reads a terminal job that
+never connected as MISSING; `simple_error_handler` sets bad state when every block that executor ever had is FAILED or
+MISSING, threshold `max(1, init_blocks)`). hpc-bridge never gives a facility endpoint a fresh user endpoint per block
+request ([[warmth]] `_fresh_block`, SSH only), so it depends on the user endpoint the config lands on:
+- **A user endpoint with no block before it** (the usual case: Delta's and Anvil's user endpoints exit five idle
+  minutes after their last task, `idle_heartbeats_soft: 10`): its first pilot dies → bad state → the check fails,
+  parsl's strategy skips an executor in bad state, and the user endpoint stops. Nothing relaunches. hpc-bridge reads the failure as no terminal verdict
+  (`_terminal_failure` takes only a refused submit, no account or a conflict streak), so the next `ensure_endpoint_up`
+  or `run_shell` sends a new check, and the facility starts the user endpoint again: one more short block per call.
+  Where gce 4.18's publisher loses that failure (it stops right after bad state), the service lists the check as
+  queued for good and hpc-bridge waits on it rather than resubmit ([[runner]]): no further block.
+- **A user endpoint that already had a block connect** (the same config again inside its idle window): a dead pilot
+  is not every block failed, so no bad state — parsl relaunches a block for the still-queued check each time one dies,
+  for as long as the check waits: up to the facility template's `idle_heartbeats_hard` (5,760 × 30 s = 48 h on Delta
+  and Anvil). No client cancel exists there; a stop drains. Each such block bills only the seconds its worker_init
+  takes to refuse (or a failed install's). Since the same config reads the same log, this arises from what changed
+  between blocks — most likely a transient install failure, which a later relaunch can clear. What stops it otherwise:
+  the user's `scancel` of each pilot until that user endpoint's hard limit, or the facility.
 
 ## The paid tier — `agentic/registry_reprove.py ENTRY [--account A] --record`
 One real block through hpc-bridge's real functions (connect → confirm spend → worker answers → `hostname` → stop).
@@ -61,15 +89,16 @@ Cost per run: one block for a few minutes (≈0.05 GPU-h on Delta, ≈0.05 SU on
 ## Event runbook (a hackathon, a demo)
 1. **T−1 day:** re-prove every facility (`--record`), commit, ingest; `hpc-bridge-registry-health` all ok.
 2. **During:** run the drift check at the start of each session block and whenever a participant hits something
-   odd. If a Monday falls inside the event, re-prove the `float` facilities (Anvil) after Monday's parsl release
-   (~22:45 UTC).
+   odd. A `match` facility (Delta, Anvil) follows its endpoint's parsl by itself; a `float` one (none today) needs a
+   re-prove after Monday's parsl release (~22:45 UTC).
 3. **A facility goes red:** read the finding. Version/Python/template moved → re-prove it; if the worker no longer
    answers, fix its `worker_env`/`env_setup` in the seed, re-prove, ingest — users get it on their next connect. Tell
    anyone mid-session to `connect_facility` again. A facility you cannot fix in time: say so to participants (the
    plugin's STALE ENTRY note will too) and steer them to another.
 4. **A stuck billed block on a facility endpoint** (the Delta failure): the user's `squeue` shows it RUNNING;
    `scancel` it and stop the session; if blocks keep reappearing, the facility's endpoint is relaunching for a queued
-   check — fix the worker so the queued task can finish, or ask the facility.
+   check — fix the worker so the queued task can finish, or ask the facility. A `match` worker that refused says so
+   in the job's `.stderr` (`hpc-bridge: … this worker will not start`) and in the check's failure.
 
 ## Who can use what
 A registry entry is necessary, not sufficient: a facility endpoint maps only identities with an account there (Delta,

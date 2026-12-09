@@ -84,23 +84,25 @@ def test_ingest_refuses_an_entry_whose_worker_env_does_not_check(tmp_path):
 def test_the_registry_entries_carry_their_worker_rules():
     delta, anvil, lab = (_seed("ncsa-delta.yaml", "delta"), _seed("anvil.yaml", "anvil"),
                          _seed("globus-cluster.yaml", "globus-labs"))
-    assert delta.compute.worker_env.strategy == "pin" and '"parsl==2026.8.10"' in delta.compute.env_setup
-    assert anvil.compute.worker_env.strategy == "float" and "--upgrade" in anvil.compute.env_setup
+    for e in (delta, anvil):   # each reads its facility endpoint's parsl on the node (test_worker_parsl_match)
+        assert e.compute.worker_env.strategy == "match" and '"parsl=={facility_parsl}"' in e.compute.env_setup
     assert lab.compute.worker_env.strategy == "pin" and lab.compute.worker_env.verified_with == "4.15.0"
     assert "parsl==2026.4.20" in lab.compute.env_setup  # gce 4.15.0's own exact pin, stated
     from hpc_bridge.catalog.entry import worker_env_problems
     assert [worker_env_problems(e.compute) for e in (delta, anvil, lab)] == [[], [], []]
-    # the install stays self-contained: no placeholder an older plugin would pass through unresolved
+    # the install stays self-contained: beyond the versions, its one placeholder is match's, whose install refuses
+    # when an older plugin passes it through unresolved (uv cannot parse it) — no worker starts on the wrong parsl
     for e in (delta, anvil, lab):
-        leftover = e.compute.env_setup.replace("{gce_version}", "").replace("{python_version}", "")
+        leftover = (e.compute.env_setup.replace("{gce_version}", "").replace("{python_version}", "")
+                    .replace("{facility_parsl}", "").replace("|| { echo", ""))
         assert "{" not in leftover.replace("${", "")
 
 
-def test_the_worker_init_sent_to_delta_pins_its_parsl():
-    fac = MEPFacility.from_entry(_seed("ncsa-delta.yaml", "delta"), account="bgta-delta-gpu")
+def test_the_worker_init_sent_to_delta_matches_its_parsl():
+    fac = MEPFacility.from_entry(_seed("ncsa-delta.yaml", "delta"), account="abc123456")
     fac.endpoint_version = "4.16.0"
     uec = fac.sanitize_uec(fac.config_template(None)[1])
-    assert '"globus-compute-endpoint==4.16.0" "parsl==2026.8.10"' in uec["worker_init"]
+    assert '"globus-compute-endpoint==4.16.0" "parsl==${__hb_parsl}"' in uec["worker_init"]
     assert "--upgrade" not in uec["worker_init"]
 
 
@@ -136,13 +138,14 @@ def test_a_long_allocation_on_a_facility_endpoint_names_the_silent_block_and_the
     assert "RUNNING" not in _allocating_notice("main", 480, facility_mep=False)    # our own endpoints can stop
 
 
-def test_the_worker_init_sent_to_anvil_floats_at_the_client_version():
+def test_the_worker_init_sent_to_anvil_matches_its_parsl_at_the_client_version():
     from importlib.metadata import version
 
-    fac = MEPFacility.from_entry(_seed("anvil.yaml", "anvil"), account="cis250223")
+    fac = MEPFacility.from_entry(_seed("anvil.yaml", "anvil"), account="abc123456")
     fac.endpoint_version = "4.16.0"
     wi = fac.sanitize_uec(fac.config_template(None)[1])["worker_init"]
-    assert f'--upgrade "globus-compute-endpoint=={version("globus-compute-sdk")}"' in wi
+    assert '"globus-compute-endpoint==' + version("globus-compute-sdk") + '" "parsl==${__hb_parsl}"' in wi
+    assert "--upgrade" not in wi
 
 
 async def test_a_failed_status_call_still_reads_the_template_and_keeps_the_pin():
@@ -155,7 +158,8 @@ async def test_a_failed_status_call_still_reads_the_template_and_keeps_the_pin()
     fac = MEPFacility.from_entry(_seed("ncsa-delta.yaml", "delta"), client_factory=lambda: _NoStatus("4.16.0"))
     assert await fac.manager_online(fac.endpoint_id) is True
     assert fac.endpoint_version == "4.16.0"
-    assert '"parsl==2026.8.10"' in fac.sanitize_uec(fac.config_template(None)[1])["worker_init"]
+    wi = fac.sanitize_uec(fac.config_template(None)[1])["worker_init"]
+    assert '"globus-compute-endpoint==4.16.0" "parsl==${__hb_parsl}"' in wi
 
 
 async def test_an_unreadable_facility_version_falls_back_to_the_verified_one():
@@ -166,7 +170,7 @@ async def test_an_unreadable_facility_version_falls_back_to_the_verified_one():
     fac = MEPFacility.from_entry(_seed("ncsa-delta.yaml", "delta"), client_factory=lambda: _NoMetadata("x"))
     await fac.load_template()
     wi = fac.sanitize_uec(fac.config_template(None)[1])["worker_init"]
-    assert '"globus-compute-endpoint==4.16.0" "parsl==2026.8.10"' in wi
+    assert '"globus-compute-endpoint==4.16.0" "parsl==${__hb_parsl}"' in wi
 
 
 async def test_versions_compare_by_value_not_spelling():

@@ -41,7 +41,12 @@ MEP_RENAMEABLE_KEYS = frozenset({
 
 
 _VERSION = re.compile(r"^v?[0-9][0-9A-Za-z.+-]{0,31}$")
-WORKER_STRATEGIES = ("pin", "float")
+WORKER_STRATEGIES = ("pin", "float", "match")
+# The parsl a `match` worker installs, read on the node from the facility endpoint's own log (facility.mep)
+FACILITY_PARSL = "{facility_parsl}"
+# A `match` install's own refusal: a worker whose install failed — or an older plugin's, which hands uv the token
+# unresolved — must not start on whatever parsl its venv holds
+_REFUSES = re.compile(r'"parsl==\{facility_parsl\}" \|\| \{ echo "hpc-bridge: [^"]+" >&2; exit 1; \}')
 
 
 class WorkerEnv(BaseModel):
@@ -52,16 +57,20 @@ class WorkerEnv(BaseModel):
     Anvil's UEP floated to a newer parsl than our worker; Delta's fixed install sat on an older one than a fresh
     worker venv picks).
 
-    The install itself stays in `env_setup` (literal pins / `--upgrade`), so EVERY plugin version reading the
-    registry gets a working worker — a new placeholder there would reach older plugins unresolved. This records
-    the strategy and what the entry was proven against.
+    The install itself stays in `env_setup` (literal pins / `--upgrade` / `{facility_parsl}`). Its one placeholder
+    beyond the versions, `match`'s `{facility_parsl}`, reaches older plugins unresolved: uv refuses it, and the
+    install's own `|| { echo …; exit 1; }` ends that block at once — an older plugin loses the facility, it never gets
+    a worker on the wrong parsl. This records the strategy and what the entry was proven against.
 
     Read LENIENTLY: every installed plugin parses registry entries, so a strategy a later curator adds must not
     make this version drop the facility. `worker_env_problems` is the strict check, run at ingest."""
 
-    # "pin": the facility runs a FIXED install; env_setup pins the worker's packages to it (explicit parsl==…).
+    # "pin": the facility runs a FIXED install; env_setup pins the worker's packages to it (explicit parsl==…) — stale
+    # as soon as the facility upgrades.
     # "float": the facility rebuilds the UEP's environment at the latest versions at every start; env_setup
     # installs with --upgrade so the worker resolves the same (racy across a parsl release while a UEP lives).
+    # "match": the block reads the parsl the facility's endpoint runs from its own log on the node and installs exactly
+    # that (`"parsl=={facility_parsl}"`); a worker it cannot match does not start (2026-12-09: Delta's, Anvil's).
     strategy: str
     # The facility endpoint version (`endpoint_version` in its metadata) the entry was last proven against. At
     # attach, a different live version means the facility upgraded since — its packages may have moved. Also the
@@ -165,7 +174,7 @@ def worker_env_raw_problems(raw: Any) -> list[str]:
         return [f"worker_env must be a mapping, got {type(raw).__name__}"]
     problems = []
     if not isinstance(raw.get("strategy"), str):
-        problems.append("worker_env.strategy must be a string (pin | float)")
+        problems.append("worker_env.strategy must be a string (pin | float | match)")
     vw = raw.get("verified_with")
     if not isinstance(vw, str) or not _VERSION.match(vw.strip()):
         problems.append(f"worker_env.verified_with must be a quoted version string like \"4.16.0\", got {vw!r}")
@@ -620,6 +629,15 @@ def worker_env_problems(compute: Compute) -> list[str]:
         if not any(re.search(r"parsl==[0-9]", s) for s in segs):
             problems.append("worker_env.strategy 'pin' needs an explicit parsl==… on the install "
                             "(gce sets only a floor)")
+    elif we.strategy == "match":
+        if not any(f'"parsl=={FACILITY_PARSL}"' in s for s in segs):
+            problems.append(f'worker_env.strategy \'match\' needs "parsl=={FACILITY_PARSL}" on the '
+                            "globus-compute-endpoint install (the parsl the facility endpoint runs, read on the node)")
+        elif not _REFUSES.search(compute.env_setup):
+            problems.append(f'worker_env.strategy \'match\' needs the install to end "parsl=={FACILITY_PARSL}" || '
+                            '{ echo "hpc-bridge: …" >&2; exit 1; }: a worker whose install failed must not start')
+    if we.strategy != "match" and FACILITY_PARSL in compute.env_setup:
+        problems.append(f"env_setup's {FACILITY_PARSL} is read only under worker_env.strategy 'match'")
     return problems
 
 

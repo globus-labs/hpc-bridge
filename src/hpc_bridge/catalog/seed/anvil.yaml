@@ -28,15 +28,18 @@
     scheduler: slurm
     interface: ib0                  # informational: the facility template pins its own address
     # Anvil's template rebuilds the user endpoint's venv at the LATEST compatible versions at every start (it moved
-    # to parsl 2026.10.05 the day it was released): the worker installs with --upgrade to resolve the same. A worker
-    # venv only re-checked for gce kept parsl 2026.08.10, and the endpoint dropped every result (2026-10-06).
-    env_setup: 'export PATH="$HOME/.local/bin:$PATH"; command -v uv >/dev/null 2>&1 || curl -LsSf https://astral.sh/uv/install.sh | sh; V=$HOME/hpc-bridge/gce-venv-{gce_version}-py{python_version}; [ -d $V ] || uv venv $V --python {python_version}; . $V/bin/activate; uv pip install -q --upgrade "globus-compute-endpoint=={gce_version}"'
+    # to parsl 2026.10.05 the day it was released; 2026.11.30 on 2026-12-09). A worker venv only re-checked for gce
+    # kept parsl 2026.08.10, and the endpoint dropped every result (2026-10-06); installing with --upgrade (`float`)
+    # matched only until the next weekly parsl release. So the block reads the parsl the endpoint runs from its own
+    # interchange.log on the node and installs exactly that (worker_env `match`, 2026-12-09); a worker it cannot match
+    # exits at once.
+    env_setup: 'export PATH="$HOME/.local/bin:$PATH"; command -v uv >/dev/null 2>&1 || curl -LsSf https://astral.sh/uv/install.sh | sh; V=$HOME/hpc-bridge/gce-venv-{gce_version}-py{python_version}; [ -d $V ] || uv venv $V --python {python_version}; . $V/bin/activate; uv pip install -q "globus-compute-endpoint=={gce_version}" "parsl=={facility_parsl}" || { echo "hpc-bridge: could not install parsl=={facility_parsl}, the version this facility endpoint runs, with globus-compute-endpoint=={gce_version}: this worker will not start" >&2; exit 1; }'
     # Anvil's template builds the USER endpoint's environment at the CLIENT's SDK version (2026-09-04 its UEP logged
     # 4.16.0 while the manager said 4.12.0; by 2026-10-06 the manager reports 4.16.0 too): the worker pool must
     # match the UEP, i.e. the client.
     worker_version: client
     worker_env:
-      strategy: float
+      strategy: match
       verified_with: "4.16.0"
     scratch_root: "$HOME/.hpc-bridge"
     endpoint_name: anvil-mep
