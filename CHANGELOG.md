@@ -5,6 +5,17 @@ installed plugin only when that version changes); git tags mark releases.
 
 ## Unreleased
 
+### Changed
+- **Sample project ids are placeholders everywhere else too**: tests, scenarios, spikes, the vault, `HANDOFF.md` and
+  this changelog use the same placeholders (`abc123456`/`abc123456-gpu`, `abcd-delta-gpu`, `abc123`, `MyProject`,
+  `m0000`) instead of the maintainer's real ACCESS, NCSA, SDSC, ALCF and NERSC project ids. No behaviour changes;
+  `agentic/scenarios/aurora_pbs_bringup.py` and `spikes/steward/tier2/a9.py` (live runs) now need the real project
+  put in before they are run again. Emails, usernames and absolute home paths are placeholders too
+  (`user@example.com`/`user@example.org`, `user`/`user1`/`x-user`, repo-relative paths or `/path/to/hpc-bridge`).
+  The fake cluster's `mep` and `pbs_mep` profiles map `HPCB_MEP_IDENTITY`, else `HPCB_MEP_EMAIL` (old: a hard-coded
+  default identity); without `HPCB_MEP_EMAIL` they still refuse to start. `agentic/whoami_globus.py` says whether
+  those profiles map the identity it reads, without printing the variable.
+
 ## 0.1.32 — 2026-12-09 — facility routes: the facility's own endpoint or your own over SSH, and the limits said up front; the submit reading catches what bash runs; a swarm's give-back reads its node again; the unit tier holds under load
 
 ### Added
@@ -67,15 +78,6 @@ installed plugin only when that version changes); git tags mark releases.
 - **The registry's account hints use placeholder examples**, not real project ids: Anvil's "e.g. abc123456",
   Delta's "abcd-delta-gpu", Polaris's "MyProject", Expanse's "abc123" (old: real ACCESS, NCSA, ALCF and SDSC project
   ids). Published to the index on 2026-12-08.
-- **Sample project ids are placeholders everywhere else too**: tests, scenarios, spikes, the vault, `HANDOFF.md` and
-  this changelog use the same placeholders (`abc123456`/`abc123456-gpu`, `abcd-delta-gpu`, `abc123`, `MyProject`,
-  `m0000`) instead of the maintainer's real ACCESS, NCSA, SDSC, ALCF and NERSC project ids. No behaviour changes;
-  `agentic/scenarios/aurora_pbs_bringup.py` and `spikes/steward/tier2/a9.py` (live runs) now need the real project
-  put in before they are run again. Emails, usernames and absolute home paths are placeholders too
-  (`user@example.com`/`user@example.org`, `user`/`user1`/`x-user`, repo-relative paths or `/path/to/hpc-bridge`).
-  The fake cluster's `mep` and `pbs_mep` profiles map `HPCB_MEP_IDENTITY`, else `HPCB_MEP_EMAIL` (old: a hard-coded
-  default identity); without `HPCB_MEP_EMAIL` they still refuse to start. `agentic/whoami_globus.py` says whether
-  those profiles map the identity it reads, without printing the variable.
 - **The skill** (`skills/driving-hpc/SKILL.md`) gains "Choosing a route"; its campaign section no longer says a facility
   multi-user endpoint refuses `open_campaign` (it runs there drain-only, since 3b). `/hpc-connect` step 2 matches.
 
