@@ -614,7 +614,7 @@ def facts_of(measure: sz.BlockMeasure | None, shape: Any = None, *, workers_fixe
     if shape is None:
         return BlockFacts(source="unknown", workers=workers_fixed, workers_fixed=workers_fixed is not None,
                           limits={"rows_per_node": sz.WIDTH_CAP})
-    gpus = shape.max_gpus_per_node if shape.max_gpus_per_node is not None else shape.gpus
+    gpus = shape.node_gpus
     limits = {k: v for k, v in (("partition", shape.name), ("kind", shape.kind),
                                 ("max_cores_per_job", shape.max_cores_per_job),
                                 ("max_cores_per_node", shape.max_cores_per_node),

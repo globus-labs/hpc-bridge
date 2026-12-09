@@ -19,7 +19,10 @@ The `needs_confirmation` phase/status is the [[Resource shapes & the spend floor
 
 **Resource requests (2026-10-24, [[Resource requests]]).** `PartitionShape` is what discovery or a
 registry entry knows of one partition or queue — `kind` (`per_core` / `whole_node` / None) with its evidence (`why`),
-the node's cores, memory and GPUs, `mem_per_core_mb` (DefMemPerCPU), `max_mem_per_core_mb` (MaxMemPerCPU, the enforced
+the node's cores, memory and GPUs — with two more GPU counts, kept apart since 2026-12-09: `max_gpus_per_node`, the
+largest node's (odd nodes included), which only the bill reads (a whole node bills all its GPUs: [[resources]]
+`charge`), and `gpu_node_gpus`, a PBS queue's typical GPU node's; `node_gpus` (a property: that, else the largest, else
+the node's) is what a request is checked and rows are fitted against —, `mem_per_core_mb` (DefMemPerCPU), `max_mem_per_core_mb` (MaxMemPerCPU, the enforced
 share) with `max_mem_per_core_known` (read or stated — with no value, there is none; 2026-11-10), per-job caps, Slurm
 billing weights, a PBS slice's `place` — read leniently (`_positive`: a figure that is not a finite non-negative number
 is dropped, never the entry; an infinity, or a figure past `READ_MAX` — a billion: cores, GB, GPUs, nodes, hours, a
