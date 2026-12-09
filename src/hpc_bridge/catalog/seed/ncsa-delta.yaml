@@ -1,4 +1,10 @@
 # src/hpc_bridge/catalog/seed/ncsa-delta.yaml
+# Curated NCSA Delta — two routes into one facility (Planned/Facility routes, decided 2026-12-08):
+#   - facility: its facility-run multi-user endpoint, the top-level fields below (zero SSH, compute only);
+#   - personal: an endpoint hpc-bridge stands up over SSH, the `personal:` block (everything works), from hpc-bridge's
+#     bring-your-own probe of the login node, proven by the free live check of 2026-12-09 (bring-up on a login node; a
+#     login shell; teardown; nothing billed).
+
 # NCSA Delta via its facility-run MULTI-USER endpoint (documented, GA): zero SSH; the facility maps the user's
 # Globus identity to their Delta account. The facility owns the template (SlurmProvider; consumes account,
 # partition, qos, walltime, cores_per_node, exclusive, mem_per_node, scheduler_options, worker_init;
@@ -8,7 +14,7 @@
 - id: delta
   facility_key: ncsa
   facility: "NCSA / ACCESS"
-  description: "NCSA Delta (Slurm; CPU + A40/A100 GPU partitions) via its multi-user endpoint — zero SSH; an account is required"
+  description: "NCSA Delta (Slurm; CPU + A40/A100/H200 GPU partitions) — its multi-user endpoint (zero SSH, compute only) or your own endpoint over SSH; an account is required"
   display_name: "NCSA Delta (MEP)"
   aliases: [ncsa-delta, delta-mep]
   compute_mep_uuid: 4a266c83-3c68-4a75-99b3-9c7459f2f7ef
@@ -68,9 +74,76 @@
     nodes_per_block: 1
     init_blocks: 1
     max_blocks: 1
+    # What a block can be on each partition (hpc_bridge.resources), read live 2026-12-09 (free, read-only: scontrol
+    # show partition, sinfo, the CPUs per node of the jobs running there, and hpc-bridge's login-node probe that day).
+    # Each hands out slices of a node: SelectTypeParameters=CR_CORE_MEMORY, DefMemPerCPU=1000, and few running jobs
+    # held whole nodes (7 of 253 on gpuA40x4, 41 of 172 on gpuA100x4, 15 of 601 on cpu); OverSubscribe=NO on all.
+    # No per-core memory cap, so memory never raises a job's cores (`max_mem_per_core_known: true`, no value):
+    # `scontrol show partition` gives MaxMemPerNode=UNLIMITED and no MaxMemPerCPU on all five, read live 2026-12-09
+    # on a login node; a partition with no cap of its own falls back to the cluster's (slurm.conf), which hpc-bridge's
+    # login-node probe that day read as none too. Billing: Delta sets PriorityFlags=MAX_TRES — a job bills the LARGEST
+    # of its weighted TRES on a node, not their sum — so each row says `max_tres: true`, and the terms cost a block at
+    # the largest (resources.charge); summed, a whole node would read three times its bill. The weights are Slurm's own
+    # billing units (the ones squeue's billing TRES counts): an A40 GPU-hour is 500, an A100's 1000 (1500 on
+    # gpuA100x8), an H200's 3000; on `cpu` a core-hour is 1000. Each partition's weights make a node's cores, memory and
+    # GPUs bill about alike, so a GPU slice bills its GPUs until it holds more than their share of the node's cores or
+    # memory (on gpuA40x4: 16 cores or 62.5 GB a GPU), which then bill instead. MaxNodes=1 on gpuH200x8. Not described:
+    # gpuMI100x8 (no job seen running), and the -interactive and -preempt variants (double and half the weights).
+    partitions:
+      - {name: cpu, kind: per_core, why: "DefMemPerCPU=1000 (CR_CORE_MEMORY); 15 of 601 running jobs whole-node",
+         cores: 128, memory_gb: 251.6, gpus: 0, mem_per_core_mb: 1000, max_mem_per_core_known: true,
+         billing: {cpu: 1000, mem_gb: 512}, max_tres: true}
+      - {name: gpuA40x4, kind: per_core, why: "DefMemPerCPU=1000 (CR_CORE_MEMORY); 7 of 253 running jobs whole-node",
+         cores: 64, memory_gb: 251.6, gpus: 4, mem_per_core_mb: 1000, max_mem_per_core_known: true,
+         billing: {cpu: 31.25, mem_gb: 8, gpu: 500}, max_tres: true}
+      - {name: gpuA100x4, kind: per_core, why: "DefMemPerCPU=1000 (CR_CORE_MEMORY); 41 of 172 running jobs whole-node",
+         cores: 64, memory_gb: 251.6, gpus: 4, mem_per_core_mb: 1000, max_mem_per_core_known: true,
+         billing: {cpu: 62.5, mem_gb: 16, gpu: 1000}, max_tres: true}
+      - {name: gpuA100x8, kind: per_core, why: "DefMemPerCPU=1000 (CR_CORE_MEMORY); 0 of 15 running jobs whole-node",
+         cores: 128, memory_gb: 2015.6, gpus: 8, mem_per_core_mb: 1000, max_mem_per_core_known: true,
+         billing: {cpu: 93.75, mem_gb: 6, gpu: 1500}, max_tres: true}
+      - {name: gpuH200x8, kind: per_core, why: "DefMemPerCPU=1000 (CR_CORE_MEMORY); 0 of 24 running jobs whole-node",
+         cores: 96, memory_gb: 2015.5, gpus: 8, mem_per_core_mb: 1000, max_mem_per_core_known: true,
+         max_nodes_per_job: 1, billing: {cpu: 250, mem_gb: 12, gpu: 3000}, max_tres: true}
     extra:
       cores_per_node: 1
       scheduler_options: "#SBATCH --gpus-per-node=1"   # Delta's GPU partitions require a GPU request
+  # The PERSONAL route: an endpoint hpc-bridge stands up over SSH on a Delta login node, its own id `delta-personal`
+  # (endpoint `hpc-bridge-delta-personal`), so its ledger records, envelopes and spend never mix with the facility
+  # route's. From hpc-bridge's bring-your-own probe of the login node (2026-12-09), as confirmed: no $SCRATCH/$WORK is
+  # set, so the scratch is under the shared NFS home (/u/<user>). env_setup is hpc-bridge's own venv line as the probe
+  # proposed it: it only activates `{venv}-endpoint-<gce>-py<X.Y>`, which the bring-up builds over SSH with uv, and it
+  # is re-keyed to the client's endpoint version and Python when read (facility/endpoint_venv.py). Every NCSA login
+  # takes the NCSA password and Duo (a push, or a passcode): `mfa-otp`, so with no shared connection open a connect
+  # hands the login to the user before any SSH. No allocation listing: `accounts` has no parser yet, but the login
+  # shape runs it (the route's own account_hint says so). `defaults` are merged over the entry's: its partitions
+  # inherited, its `extra` (the facility template's 1 core and GPU request) left with the facility route. A GPU
+  # partition refuses a job that asks no GPU, so every block here — the session's, a campaign's, a Job's, a swarm's —
+  # asks 1 by default (`gpus_per_node`: hpc-bridge's own `#SBATCH --gpus-per-node`, as gpus= sends it, counted in the
+  # terms) on a partition not known to have none; on `cpu` none; gpus=0 asks none.
+  # `verified_on`: the free live check of 2026-12-09 — the bring-up on a login node, a login shell (hostname, sinfo)
+  # through the login shape, a teardown to `down`; no block started, nothing billed.
+  personal:
+    ssh_host: login.delta.ncsa.illinois.edu
+    auth_method: mfa-otp
+    allocation: null
+    account_hint: "your NCSA project code for a GPU allocation (e.g. abcd-delta-gpu); 'accounts', run on the login node (run_shell with shape='login'), lists yours"
+    compute:
+      scheduler: slurm
+      # hsn0.561, a VLAN of the high-speed network, not the probe's proposal `hsn0`: compute nodes route via hsn0.561,
+      # read live 2026-12-09, and none via `hsn0`. Workers dial back to the address of this interface: a wrong one,
+      # and the block bills while its workers never register.
+      interface: hsn0.561
+      env_setup: '__hb_b="{venv}"; __hb_v="$__hb_b-endpoint-4.18.0-py3.13"; unset PYTHONHOME; [ -e "$__hb_v" ] || [ ! -e "$__hb_b" ] || __hb_v=$__hb_b; [ -z "${SLURM_JOB_ID:-}${PBS_JOBID:-}" ] || "$__hb_v/bin/globus-compute-endpoint" version >/dev/null || { echo "hpc-bridge: endpoint venv $__hb_v (built on $(cat "$__hb_v/.hpcb-arch" 2>/dev/null || echo unknown)) does not run on $(hostname) ($(uname -m))" >&2; exit 1; }; export VIRTUAL_ENV="$__hb_v" PATH="$__hb_v/bin:$PATH"'
+      scratch_root: "/u/{user}/.hpc-bridge"
+    defaults:
+      partition: gpuA40x4           # as the facility route: the cheapest GPU partition; slices of 64-core, 4-GPU nodes
+      gpus_per_node: 1              # Delta's GPU partitions refuse a job that asks none; none on `cpu`, nor gpus=0
+      walltime: "00:30:00"
+      max_workers_per_node: 2
+      nodes_per_block: 1
+      max_blocks: 1
+    verified_on: 2026-12-09
   provenance: curated
   last_validated: 2026-12-09
   verification:                    # written by agentic/registry_reprove.py — what the live run met

@@ -44,6 +44,10 @@ DELTA_SCHEMA = json.loads((LIVE / "ncsa-delta.schema.json").read_text())
 FIXED_TEMPLATE = ANVIL_TEMPLATE.replace("cores_per_node: {{ cores_per_node | default(1) }}", "cores_per_node: 1")
 SEEDS = Path(server.__file__).resolve().parent / "catalog" / "seed"
 ACCOUNT = "abc123456"
+# A partition the registry does not describe: its node's cores are not known, so a whole node there is sent none. (Anvil's
+# `wide` and every Delta partition were such until the registry described them on 2026-12-09:
+# tests/test_partition_shapes_delta_route.py.)
+UNSIZED = "unsized"
 # the field report's pool
 FIELD_POOL = {"max_blocks": 1, "walltime": "06:00:00", "task_walltime_s": 18000, "partition": "wholenode",
               "account": ACCOUNT, "whole_node": True}
@@ -214,21 +218,22 @@ async def test_the_terms_say_the_cpus_a_row_can_use_where_the_template_fixes_the
 
 
 async def test_a_session_whole_node_of_unknown_cores_says_its_worker_gets_one_cpu(monkeypatch):
-    """Red on 440fcd6: whole_node=True on a partition the registry does not describe (Anvil's `wide`) sends no core
-    count — hpc-bridge does not know the node's — and the template's default 1 binds the worker to one CPU; the terms
-    said nothing of it."""
+    """Red on 440fcd6: whole_node=True on a partition the registry does not describe (then Anvil's `wide`; now a
+    synthetic one, `UNSIZED`) sends no core count — hpc-bridge does not know the node's — and the template's default 1
+    binds the worker to one CPU; the terms said nothing of it."""
     app = await _session(monkeypatch)
-    r = await _ensure_endpoint_up(app, shape="compute", account=ACCOUNT, partition="wide", whole_node=True)
+    r = await _ensure_endpoint_up(app, shape="compute", account=ACCOUNT, partition=UNSIZED, whole_node=True)
     assert r.status == "needs_confirmation", r
     assert r.block.usable_cpus == 1
     assert "can use 1 CPU" in (r.notice or ""), r.notice
 
 
 async def test_delta_a_whole_node_says_its_worker_gets_one_cpu(monkeypatch):
-    """Red on 440fcd6. Delta's template renders `cores_per_node | default(1)` as Anvil's does, and its registry entry
-    describes no partition, so hpc-bridge cannot send a node's cores there: the terms say what a row can use."""
+    """Red on 440fcd6. Delta's template renders `cores_per_node | default(1)` as Anvil's does, so on a partition its
+    registry entry does not describe (then every one; now a synthetic one) hpc-bridge cannot send a node's cores: the
+    terms say what a row can use."""
     app = await _session(monkeypatch, template=DELTA_TEMPLATE, schema=DELTA_SCHEMA, eid="delta", version="4.19.0")
-    r = await _ensure_endpoint_up(app, shape="compute", account="abcd-delta-gpu", whole_node=True)
+    r = await _ensure_endpoint_up(app, shape="compute", account="abcd-delta-gpu", partition=UNSIZED, whole_node=True)
     assert r.status == "needs_confirmation", r
     assert r.block.whole_node is True and r.block.usable_cpus == 1
     assert "can use 1 CPU" in (r.notice or ""), r.notice
@@ -424,26 +429,29 @@ async def test_r5_a_whole_node_under_max_cpus_per_node_sends_the_cap_and_bills_t
 
 
 async def test_r6_a_whole_node_of_unknown_size_says_how_to_get_more(monkeypatch):
-    """Red on 6f41d67: the sentence said what a row can use, not how to get more."""
+    """Red on 6f41d67: the sentence said what a row can use, not how to get more. (CPU work is offered the sized
+    partitions without GPUs: Anvil's `gpu` is sized since 2026-12-09.)"""
     app = await _session(monkeypatch)
-    r = await _ensure_endpoint_up(app, shape="compute", account=ACCOUNT, partition="wide", whole_node=True)
+    r = await _ensure_endpoint_up(app, shape="compute", account=ACCOUNT, partition=UNSIZED, whole_node=True)
     text = r.notice or ""
     assert "can use 1 CPU of the whole node it bills" in text, text
     more = ("For more, ask for cores=N (the CPUs the work needs) without whole_node, or a partition the registry "
-            "sizes (shared, debug, wholenode)")
+            "sizes (shared, debug, wholenode, wide, standard, highmem)")
     assert more in text, text
 
 
 async def test_r6_a_default_block_of_unknown_size_says_what_a_row_can_use(monkeypatch):
-    """Red on 6f41d67: Delta's default block (and Anvil's on `wide`) is sent 1 core and may bill the whole node, but
-    usable 1 = cores 1, so the terms said nothing of it."""
+    """Red on 6f41d67: Delta's default block (and Anvil's on `wide`) — then on partitions the registry did not
+    describe; now a synthetic one — is sent 1 core and may bill the whole node, but usable 1 = cores 1, so the terms said
+    nothing of it. (Delta's block asks a GPU: it is offered Delta's sized GPU partitions.)"""
     delta = await _session(monkeypatch, template=DELTA_TEMPLATE, schema=DELTA_SCHEMA, eid="delta", version="4.19.0")
-    r = await _ensure_endpoint_up(delta, shape="compute", account="abcd-delta-gpu")
+    r = await _ensure_endpoint_up(delta, shape="compute", account="abcd-delta-gpu", partition=UNSIZED)
     text = r.notice or ""
     assert "can use 1 CPU, though the block may hold — and bill — the whole node" in text, text
-    assert "For more, ask for cores=N (the CPUs the work needs)." in text, text
+    assert ("For more, ask for cores=N (the CPUs the work needs), or a partition the registry sizes (gpuA40x4, "
+            "gpuA100x4, gpuA100x8, gpuH200x8).") in text, text
     anvil = await _session(monkeypatch)
-    r = await _ensure_endpoint_up(anvil, shape="compute", account=ACCOUNT, partition="wide")
+    r = await _ensure_endpoint_up(anvil, shape="compute", account=ACCOUNT, partition=UNSIZED)
     assert "can use 1 CPU, though the block may hold — and bill — the whole node" in (r.notice or ""), r.notice
 
 
@@ -460,7 +468,7 @@ async def test_r6_a_slice_and_a_size_the_user_asked_say_nothing_more(monkeypatch
     app = await _session(monkeypatch)
     r = await _ensure_endpoint_up(app, shape="compute", account=ACCOUNT)
     assert r.block.whole_node is False and "A command or row on this block can use" not in (r.notice or ""), r
-    r = await _ensure_endpoint_up(app, shape="compute", partition="wide", cores=64)
+    r = await _ensure_endpoint_up(app, shape="compute", partition=UNSIZED, cores=64)
     assert r.block.usable_cpus == 64 and "A command or row on this block can use" not in (r.notice or ""), r
 
 
@@ -541,15 +549,16 @@ async def test_s2_a_block_named_short_stops_being_named_once_it_has_ended(tmp_pa
 
 
 async def test_s3_a_pools_explicit_whole_node_false_says_nothing_more_as_the_sessions(tmp_path, monkeypatch):
-    """Red on 735cfa4: on Anvil's unsized `wide`, a pool's `whole_node: false` was told "a row's processes can use 1 CPU,
-    though a block may hold — and bill — the whole node …", while ensure_endpoint_up(whole_node=False) said nothing."""
+    """Red on 735cfa4: on a partition the registry does not describe (then Anvil's `wide`), a pool's `whole_node:
+    false` was told "a row's processes can use 1 CPU, though a block may hold — and bill — the whole node …", while
+    ensure_endpoint_up(whole_node=False) said nothing."""
     base = {k: v for k, v in FIELD_POOL.items() if k != "whole_node"}
     app = await _campaign_world(tmp_path, monkeypatch)
-    ask = await _ask(app, {**base, "partition": "wide", "whole_node": False})
+    ask = await _ask(app, {**base, "partition": UNSIZED, "whole_node": False})
     assert ask.phase == "needs_confirmation", ask
     assert "a row's processes" not in ask.terms.basis, ask.terms.basis
     session = await _session(monkeypatch)
-    r = await _ensure_endpoint_up(session, shape="compute", account=ACCOUNT, partition="wide", whole_node=False)
+    r = await _ensure_endpoint_up(session, shape="compute", account=ACCOUNT, partition=UNSIZED, whole_node=False)
     assert "A command or row on this block can use" not in (r.notice or ""), r.notice
 
 
@@ -558,16 +567,18 @@ async def test_s4_gpu_work_is_offered_only_sized_partitions_with_gpus(monkeypatc
     wholenode)" — none with a GPU. Now only sized partitions with GPUs, and no list where there are none."""
     from hpc_bridge.models import PartitionShape
 
-    unsized_gpu = {"name": "gpu", "kind": "per_core", "why": "x", "gpus": 4}      # its cores not known to the registry
+    unsized_gpu = {"name": "gpu-x", "kind": "per_core", "why": "x", "gpus": 4}    # its cores not known to the registry
     sized_gpu = {"name": "ai", "kind": "per_core", "why": "x", "cores": 96, "memory_gb": 512, "gpus": 4,
                  "billing": {"cpu": 1.0}}
     for extra, said in (([unsized_gpu, sized_gpu], ", or a partition the registry sizes (ai)."),
                         ([unsized_gpu], " without whole_node. ")):
         entry = _seed("anvil")
+        # the seed's partitions without GPUs: its own sized `gpu` (described since 2026-12-09) would be offered too
+        cpu_only = [p for p in entry.defaults.partitions or [] if not p.node_gpus]
         entry = entry.model_copy(update={"defaults": entry.defaults.model_copy(update={
-            "partitions": [*(entry.defaults.partitions or []), *(PartitionShape(**p) for p in extra)]})})
+            "partitions": [*cpu_only, *(PartitionShape(**p) for p in extra)]})})
         app = await _session(monkeypatch, entry=entry)
-        r = await _ensure_endpoint_up(app, shape="compute", account=ACCOUNT, partition="gpu", whole_node=True)
+        r = await _ensure_endpoint_up(app, shape="compute", account=ACCOUNT, partition="gpu-x", whole_node=True)
         text = r.notice or ""
         assert "can use 1 CPU of the whole node it bills" in text, text
         assert said in text and "shared" not in text.split("For more", 1)[1], text

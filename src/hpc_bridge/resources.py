@@ -610,24 +610,33 @@ def _per_core_names(partitions: Iterable[PartitionShape], exclude: str | None) -
 
 def refusal(uec: Mapping[str, Any], shape: PartitionShape | None, *, named: Iterable[str], word: str = "partition",
             partitions: Iterable[PartitionShape] = (), channel: Channel = "ssh",
-            chosen: Iterable[str] | None = None) -> str | None:
+            chosen: Iterable[str] | None = None, defaulted: Iterable[str] = ()) -> str | None:
     """Why the block `uec` asks for cannot be what the call means, or None — read against what discovery or the registry
     saw (`shape`): a slice on a partition that hands out whole nodes only (on every channel: a facility's template
     cannot slice it either), whole_node=True with fewer cores than a node, more cores, memory or GPUs than a node has
     (GPUs: than its largest node has), more cores than MaxCPUsPerNode, more nodes than the partition has or lets a job
     have, over a QOS per-job cap (Expanse's `shared`: 127 cores per job on 128-core nodes — such a block pends forever),
     memory that counts as more cores than a node has. `named`: the size keys (and "partition") this call passed, so
-    the refusal names what to change; a value nothing named is the session's earlier choice. `chosen`: the size keys the
-    session chose (this call or an earlier one; default `named`) — a registry's `exclusive: false` default is no request
-    for a slice, so a whole-node partition is not refused for it (the partition decides: whole nodes)."""
+    the refusal names what to change; a value nothing named is the session's earlier choice, or — `defaulted` — the
+    route's own default, which the session never chose (Delta's personal route asks 1 GPU: "gpus=1 (this route's
+    default …: gpus=0 clears it)"). `chosen`: the size keys the session chose (this call or an earlier one; default
+    `named`) — a registry's `exclusive: false` default is no request for a slice, so a whole-node partition is not
+    refused for it (the partition decides: whole nodes)."""
     named = set(named)
     chosen = named | set(chosen or ())
+    defaulted = set(defaulted) - named
     nodes = _int(uec.get(NODES)) or 1
     cores, mem, gpus, whole = _int(uec.get(CORES)), _mem(uec.get(MEM)), _int(uec.get(GPUS)), uec.get(WHOLE)
     where = f"{word} {shape.name!r}" if shape is not None else f"this {word}"
 
     def arg(key: str) -> str:
-        return f"{KEY_ARGS[key]}={uec.get(key)!r}" + ("" if key in named else " (chosen earlier this session)")
+        said = f"{KEY_ARGS[key]}={uec.get(key)!r}"
+        if key in named:
+            return said
+        if key in defaulted:
+            return said + (" (this route's default, not a choice made this session: gpus=0 clears it)" if key == GPUS
+                           else " (this route's default, not a choice made this session)")
+        return said + " (chosen earlier this session)"
 
     if whole is True and cores is not None:
         if shape is None or shape.cores is None:
@@ -665,7 +674,7 @@ def refusal(uec: Mapping[str, Any], shape: PartitionShape | None, *, named: Iter
     if shape.nodes and nodes > shape.nodes:
         return f"{arg(NODES)} is more nodes than {where} has ({shape.nodes})."
     if shape.max_nodes_per_job and nodes > shape.max_nodes_per_job:
-        return f"{arg(NODES)} is over the cap of {where}: at most {shape.max_nodes_per_job} nodes per job."
+        return f"{arg(NODES)} is over the cap of {where}: at most {_n(shape.max_nodes_per_job, 'node')} per job."
     # the cores the block asks for: a memory above their per-core share raises them (`cores_for_memory`, as `effective`
     # does), the memory read as the wire sends it (a facility template's whole GB) — a memory asked alone, the
     # proposed slice's cores raised (the Anvil live test of 2026-11-10)
@@ -772,21 +781,23 @@ def _hours(walltime_s: float) -> str:
 
 def charge(size: Size, shape: PartitionShape | None, walltime_s: float) -> tuple[float, str] | None:
     """The most the block can be charged and how (`8 cores × 0.5 h`), where the partition's billing weights are known
-    (Slurm's TRESBillingWeights, summed — its default; a site that bills the max of them charges less), else None. Never
-    less than it can bill: a whole node — or a size its facility decides (None), costed as a whole node — counts every
-    core, the node's memory and all its GPUs; a slice counts memory beyond the per-core share as cores
-    (`billed_cores`), and says when no share is known that memory may bill too. None too where a weight's amount is not
-    known (review round 2): a whole node of unknown cores, memory or GPU count is never costed as the cores asked, nor
-    without its GPUs."""
+    (Slurm's TRESBillingWeights), else None: summed — Slurm's default, and what a partition not known to bill otherwise
+    is costed at — or, where the partition bills by PriorityFlags=MAX_TRES (`max_tres`: NCSA Delta), the largest of
+    them (`max(64 cores × 31.25, 251.6 GB × 8, 4 GPUs × 500) × 1 h`). A `node` weight is added on top either way: Slurm
+    counts the node-tied TRES in its MAX, so adding it never reads less. Never less than it can bill: a whole node — or
+    a size its facility decides (None), costed as a whole node — counts every core, the node's memory and all its GPUs;
+    a slice counts memory beyond the per-core share as cores (`billed_cores`), and says when no share is known that
+    memory may bill too. None too where a weight's amount is not known (review round 2): a whole node of unknown cores,
+    memory or GPU count is never costed as the cores asked, nor without its GPUs. The figure is rounded UP to the cent
+    (review round 1 of the Delta shapes: 17 cores on gpuA40x4 for 15 minutes bill 132.8125; half-to-even quoted
+    132.81)."""
     if shape is None or not shape.billing or walltime_s <= 0:
         return None
     w = shape.billing
     whole = size.whole_node is not False
     cores, why_cores = billed_cores(size, shape)
     mem = shape.memory_gb if whole else size.memory_gb
-    # a whole node bills all its GPUs: the largest node's, not the typical one's (`node_gpus`) — a block may land there
-    largest = shape.max_gpus_per_node if shape.max_gpus_per_node is not None else shape.gpus
-    gpus: int | None = (None if largest is None else max(size.gpus or 0, largest)) if whole else (size.gpus or 0)
+    gpus = gpus_held(size, shape) if whole else (size.gpus or 0)
     terms: list[tuple[float, float, str]] = []   # (amount, weight, unit)
     if w.get("cpu"):
         if not cores:
@@ -804,13 +815,19 @@ def charge(size: Size, shape: PartitionShape | None, walltime_s: float) -> tuple
     node_w = w.get("node") or 0.0
     if not terms and not node_w:
         return None
-    per_node = sum(a * x for a, x, _u in terms) + node_w
+    by_max = shape.max_tres and len(terms) > 1   # MAX_TRES: the largest of them bills (one term is its own largest)
+    weighed = [a * x for a, x, _u in terms]
+    per_node = (max(weighed) if by_max else sum(weighed)) + node_w
     total = per_node * size.nodes * walltime_s / 3600
-    parts = [_n(a, u) + ("" if x == 1 else f" × {x:g}") for a, x, u in terms] + ([f"{node_w:g} per node"] if node_w
-                                                                                   else [])
+    said = [_n(a, u) + ("" if x == 1 else f" × {x:g}") for a, x, u in terms]
+    if by_max:
+        said = [f"max({', '.join(said)})"]
+    parts = said + ([f"{node_w:g} per node"] if node_w else [])
     inner = parts[0] if len(parts) == 1 else "(" + " + ".join(parts) + ")"
     nodes = f"{size.nodes} nodes × " if size.nodes > 1 else ""
     basis = f"{nodes}{inner} × {_hours(walltime_s)}"
+    if by_max:
+        basis += " (Slurm's MAX_TRES: the largest of them bills)"
     if size.whole_node is None:
         basis = f"a whole node's worth, the most it can be: {basis}"
     if why_cores:
@@ -820,7 +837,24 @@ def charge(size: Size, shape: PartitionShape | None, walltime_s: float) -> tuple
     elif (size.whole_node is False and size.memory_gb and not size.memory_default and not w.get("mem_gb")
           and share_unknown(shape)):   # case (c): a cap may add cores; (b), none, adds nothing to say
         basis += " (memory beyond the cores' share may bill too: no per-core memory share is known)"
-    return round(total, 2), basis
+    return cents_up(total), basis
+
+
+def cents_up(x: float) -> float:
+    """`x` rounded UP to the cent — a cost, or node-hours, as the terms say it: never under the bill (review round 1 of
+    the Delta shapes: half-to-even quoted 132.81 for 132.8125). A float's own noise, under 1e-9, is not rounded up
+    (1.1 × 3 h is 3.30, not 3.31)."""
+    return math.ceil(x * 100 - 1e-9) / 100
+
+
+def gpus_held(size: Size, shape: PartitionShape | None) -> int | None:
+    """The GPUs a whole node — or a size its facility decides, which may be one — holds and bills: all of the largest
+    node's, never the typical one's (`node_gpus`: a block may land there), at least those asked; None where the
+    partition's GPU count is not known. A slice holds what it asks."""
+    if size.whole_node is False:
+        return size.gpus
+    most = None if shape is None else (shape.max_gpus_per_node if shape.max_gpus_per_node is not None else shape.gpus)
+    return None if most is None else max(size.gpus or 0, most)
 
 
 BILLING_UNITS = "billing units"
@@ -837,7 +871,10 @@ def rate_of(size: Size, shape: PartitionShape | None, scheduler: str) -> tuple[f
     """THE rate rule — a job's task, a pool's block and a handoff's block are each costed by it, and the meter counts
     by it (jobs.node_hours): (the billing an hour, its unit, how it is reached).
     1. The partition's charge weights, where they are known (`charge`), in billing units — read exactly: `charge`
-       rounds its own figure to cents, which on a rate could read below the bill.
+       rounds its own figure to cents, which on a rate could read below the bill. Where the weights are known but an
+       amount one weighs is not (a slice's memory on a partition that bills memory), the most it can be: a whole
+       node's (review round 2 of the Delta shapes: a Job's slice on Delta's `cpu` was costed 8 an hour, "its CPUs, the
+       default billing", where Slurm bills 8000); None where even that is not known.
     2. Else, on PBS, its nodes in node-hours (`node_hours`).
     3. Else Slurm's default billing: the CPUs the job holds (`billed_cores`: a memory above the per-core share counts
        as cores) × its nodes, in billing units.
@@ -846,6 +883,12 @@ def rate_of(size: Size, shape: PartitionShape | None, scheduler: str) -> tuple[f
     exact = charge(size, shape, 3600.0 * 1_000_000)
     if per is not None and exact is not None:
         return exact[0] / 1_000_000, BILLING_UNITS, per[1]
+    if shape is not None and shape.billing:   # the weights are known: never the default billing's CPUs
+        whole = _whole(size.nodes, shape, size.gpus)
+        per, exact = charge(whole, shape, 3600.0), charge(whole, shape, 3600.0 * 1_000_000)
+        if per is None or exact is None:
+            return None
+        return exact[0] / 1_000_000, BILLING_UNITS, f"a whole node's worth, the most it can be: {per[1]}"
     nodes = f"{size.nodes} node{'s' if size.nodes > 1 else ''}"
     if node_hours(shape, scheduler):
         return float(size.nodes), NODE_HOURS, f"{nodes}, in node-hours (the queue states no charge weights)"

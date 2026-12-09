@@ -248,12 +248,17 @@ def iso_utc(t: float | None) -> str | None:
 
 
 def fig(x: float) -> str:
-    """A figure as an answer says it: at most 2 decimals, a whole number without any, never an exponent. Total: a
-    figure that is not finite is said as it is (`inf`, `nan`), never a raise."""
+    """A figure as an answer says it: at most 2 decimals, rounded UP — a cost or a worst case is never shown below
+    what it is (review round 2 of the Delta shapes: 132.8125 read 132.81); what remains is said by `fig_down` — a whole
+    number without any, never an exponent. A float's own noise is not rounded up (3.3000000000000003 reads 3.3).
+    Total: a figure that is not finite is said as it is (`inf`, `nan`), never a raise."""
     x = float(x)
     if not math.isfinite(x):
         return str(x)
-    return f"{x:.2f}".rstrip("0").rstrip(".") if abs(x - round(x)) > 1e-9 else f"{round(x):d}"
+    if abs(x - round(x)) <= 1e-9:
+        return f"{round(x):d}"
+    up = _up(x, 2)
+    return f"{up:.2f}".rstrip("0").rstrip(".") if abs(up - round(up)) > 1e-9 else f"{round(up):d}"
 
 
 def _up(x: float, nd: int = 4) -> float:
@@ -1025,6 +1030,11 @@ def spec_of(app: AppCtx, *, command: Any, session_id: str, account: Any, partiti
             depends.append(str(row["native_id"]).split(".")[0])
     shape = resources.shape_of(getattr(app.facility, "partitions", None), part)
     n = int(nodes or 1)
+    # the GPUs asked; none asked: the route's default for this partition (Delta's personal route asks 1 on a GPU
+    # partition, which refuses a job that asks none; gpus=0 asks none — review round 2 of the Delta shapes)
+    from .terms import default_gpus
+
+    g = int(gpus) if gpus else (default_gpus(app, part) if gpus is None else None)
     slice_ask = whole_node is False or (whole_node is None and (cores is not None or memory_gb is not None))
     if slice_ask and shape is not None and shape.kind == "whole_node":
         raise JobRefusal(f"partition {part!r} hands out whole nodes only: leave cores/memory_gb unset, or pick a "
@@ -1036,8 +1046,14 @@ def spec_of(app: AppCtx, *, command: Any, session_id: str, account: Any, partiti
         # Slurm would raise it to — so a `srun` in it passes Slurm's own check — and is billed for them (the Anvil
         # live test of 2026-11-10)
         held = resources.cores_for_memory(c, mem, shape) or c
-        size = resources.Size(nodes=n, whole_node=False, cores=held, memory_gb=mem, gpus=int(gpus) if gpus else None,
-                              send_mem=mem, cores_asked=c if held > c else None,
+        # no memory asked: the job gets the partition's default per core (DefMemPerCPU, never sent), and a partition
+        # that bills memory bills that — costed so, not left unknown (review round 2 of the Delta shapes: a slice on
+        # Delta's `cpu` was costed at its 8 CPUs, "the default billing", where Slurm bills 8 × 1000)
+        costed, by_default = mem, False
+        if mem is None and shape is not None and shape.mem_per_core_mb:
+            costed, by_default = held * shape.mem_per_core_mb / 1024, True
+        size = resources.Size(nodes=n, whole_node=False, cores=held, memory_gb=costed, memory_default=by_default,
+                              gpus=g, send_mem=mem, cores_asked=c if held > c else None,
                               share_mb=resources.enforced_share_mb(shape) if held > c else None)
         # every cap, on the cores the job asks for (review round of #253: only a node's cores were checked, raised or
         # not — a job over MaxCPUsPerNode or its QOS's per-job cap pends and never starts)
@@ -1049,7 +1065,7 @@ def spec_of(app: AppCtx, *, command: Any, session_id: str, account: Any, partiti
             raise JobRefusal(f"cores={c!r} on partition {part!r} is {over}: such a job pends and never starts — ask "
                              "for fewer cores or another partition")
     else:
-        size = resources._whole(n, shape, int(gpus) if gpus else None)
+        size = resources._whole(n, shape, g)
     got = resources.rate_of(size, shape, scheduler_of(app))
     if got is None:
         raise JobRefusal("the job's cost cannot be bounded (the partition's cores per node are not known): name "
@@ -1066,8 +1082,10 @@ def spec_of(app: AppCtx, *, command: Any, session_id: str, account: Any, partiti
             cmd = row_engine.substitute(command, {"index": 0}, 0, {"index"})
         except row_engine.BatchRefusal as exc:
             raise JobRefusal(str(exc)) from None
+    # the memory the job's header asks: what was asked (a slice's default per core is costed, never sent)
     return Spec(command=cmd, session_id=session_id, account=acct, partition=part, nodes=n,
-                whole_node=size.whole_node, cores=size.cores, memory_gb=size.memory_gb, gpus=size.gpus,
+                whole_node=size.whole_node, cores=size.cores,
+                memory_gb=None if size.memory_default else size.memory_gb, gpus=size.gpus,
                 walltime_s=wall, tasks=tasks, throttle=throttle, array=array, depends=depends, rate=rate,
                 per_task=per_task, worst_case=round(tasks * per_task, 9), basis=basis, min_charge_h=min_h,
                 shape=shape, unit=unit)

@@ -96,7 +96,7 @@ from .runner import (
 )
 from .shapes import SHAPES, shape_config
 from .state import SentCheckStore
-from .terms import block_key, block_size, block_terms, queue_word, size_key
+from .terms import block_key, block_size, block_terms, queue_word, size_key, with_default_gpus
 
 
 def _shape_reject(app: AppCtx, shape: str) -> str | None:
@@ -138,6 +138,8 @@ def _seed_uec(app: AppCtx, shape: str, *, session_size: bool = True) -> dict:
                 uec.pop(key, None)
             else:
                 uec[key] = value
+        # the route's default GPUs, by the block's partition, unless the session chose its GPUs (gpus=0 included)
+        with_default_gpus(app, uec, asked=session_size and resources.GPUS in app.compute_choice)
     return uec
 
 def _shape_runtime(app: AppCtx, shape: str) -> ShapeRuntime:
@@ -2291,6 +2293,8 @@ def _repoint(app: AppCtx, shape: str, rt: ShapeRuntime, updates: dict[str, Any])
             uec[key] = value
         if key != resources.WORKERS:   # a derived block's workers are that block's alone, never the session's
             app.compute_choice[key] = value
+    if uec.get("compute"):   # the route's default GPUs follow the partition, unless the session chose its own
+        with_default_gpus(app, uec, asked=resources.GPUS in app.compute_choice)
     rt.runner_stale = True
     # a different partition or account is a different block: not the old one's age, nor its cold-start clock (its grace
     # starts with its own request, #32), and the old one's tasks are no news about it

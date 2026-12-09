@@ -255,11 +255,13 @@ def test_a_summary_lists_each_route_with_what_it_can_do_and_what_it_needs():
 _KEY_NEEDS = ("SSH bootstrap on {host}: you need an account and key-based SSH there (login name and key from "
               "~/.ssh/config, or HPC_BRIDGE_SSH_USER / HPC_BRIDGE_SSH_KEY); hpc-bridge stands up a personal endpoint "
               "once, then reuses it with no further SSH")
-_CODE_NEEDS = ("SSH bootstrap on {host}: you need an account there, and its SSH login asks for a one-time passcode "
-               "(from an authenticator app or token) every time. You type the passcode in your own terminal, which "
-               "opens a shared connection hpc-bridge then reuses (login name, and key if you use one, from "
-               "~/.ssh/config, or HPC_BRIDGE_SSH_USER / HPC_BRIDGE_SSH_KEY); hpc-bridge stands up a personal endpoint "
-               "once, then reconnects to it with no further SSH, though taking it down may ask for a passcode again")
+# a second factor, a passcode or a push (NCSA's Duo): tests/test_partition_shapes_delta_route.py, 2026-12-09
+_CODE_NEEDS = ("SSH bootstrap on {host}: you need an account there, and its SSH login asks for a second factor every "
+               "time (a one-time passcode from an authenticator app or token, or a push you approve). You sign in from "
+               "your own terminal, which opens a shared connection hpc-bridge then reuses (login name, and key if you "
+               "use one, from ~/.ssh/config, or HPC_BRIDGE_SSH_USER / HPC_BRIDGE_SSH_KEY); hpc-bridge stands up a "
+               "personal endpoint once, then reconnects to it with no further SSH, though taking it down may ask for "
+               "the second factor again")
 
 
 async def test_a_routes_needs_follow_how_its_login_signs_in():
@@ -809,8 +811,8 @@ async def test_the_polaris_seed_offers_both_routes_its_personal_one_proven_live_
     assert docs[0]["ingest_data"]["gmeta"][0]["content"]["personal"]["ssh_host"] == "polaris.alcf.anl.gov"
 
 
-@pytest.mark.parametrize(("fid", "routes"), [("expanse", ("personal",)), ("delta", ("facility",)),
-                                              ("globus-labs", ("facility",))])
+# (Delta offers both since 2026-12-09: tests/test_partition_shapes_delta_route.py)
+@pytest.mark.parametrize(("fid", "routes"), [("expanse", ("personal",)), ("globus-labs", ("facility",))])
 async def test_the_other_seeds_keep_their_one_route(fid, routes):
     from hpc_bridge.catalog.bundled import BundledCatalog
 

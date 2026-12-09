@@ -215,7 +215,10 @@ def partitions_raw_problems(row: Any) -> list[str]:
             problems.append(f"defaults.partitions[{i}] does not parse: {exc}"[:200])
             continue
         for k in sorted(known & set(r)):
-            if r[k] is not None and getattr(parsed, k) is None:
+            # a flag (max_mem_per_core_known, max_tres) reads anything but a plain true as false: said otherwise, it
+            # would be published as not meant
+            flag = isinstance(PartitionShape.model_fields[k].default, bool)
+            if r[k] is not None and (getattr(parsed, k) is None or (flag and not isinstance(r[k], bool))):
                 problems.append(f"defaults.partitions[{i}].{k} = {r[k]!r} is not usable")
     return problems
 
@@ -638,6 +641,12 @@ def defaults_extra_raw_problems(row: Any) -> list[str]:
         problems.append("defaults.select_options is for an SSH entry on PBS (hpc-bridge's own PBS template writes it "
                         "into the block's select): a Slurm entry's resources are #SBATCH lines in "
                         "compute.scheduler_options, and a facility endpoint's template is its own")
+    gpus = (row.get("defaults") or {}).get("gpus_per_node") if isinstance(row.get("defaults"), dict) else None
+    if gpus is not None and (compute.get("scheduler") != "slurm" or row.get("compute_mep_uuid")):
+        # only hpc-bridge's own Slurm template sends it (terms.with_default_gpus): anywhere else, ignored
+        problems.append("defaults.gpus_per_node is for an SSH entry on Slurm (hpc-bridge's own Slurm template asks it "
+                        "as --gpus-per-node): a facility endpoint's template is its own (its GPU line goes in "
+                        "defaults.extra's scheduler_options), and a PBS entry's GPUs are select_options' ngpus")
     extra_opts = extra.get("scheduler_options") if isinstance(extra, dict) else None
     opts = compute.get("scheduler_options")
     if isinstance(opts, str) and not row.get("compute_mep_uuid"):
@@ -800,6 +809,10 @@ class Defaults(BaseModel):
     # partition that is a node's worth of cores, which a per-job CPU cap can refuse forever — Expanse `shared`
     # (QOS max 127 CPUs/job, 128-core nodes): PENDING QOSMaxCpuPerJobLimit, 2026-10-06. None = Parsl's default.
     exclusive: bool | None = None
+    # A Slurm SSH route's GPUs per node when the session asks none (hpc-bridge's own `#SBATCH --gpus-per-node`, as
+    # gpus= sends it): a partition that refuses a job asking no GPU (Delta's GPU partitions) gets one by default, and
+    # the terms count it. gpus=0 clears it; a refusal names it as the route's default. None: no GPU unless asked.
+    gpus_per_node: int | None = Field(default=None, ge=1)
     init_blocks: int = 0  # blocks to pre-spawn; 0 = lazy (block on first task). A MEP entry sets 1 for a warm, low-latency block (its login-shape replacement)  # noqa: E501
     max_blocks: int = 1
     available_accelerators: int | list[str] | None = None
@@ -831,13 +844,16 @@ class PersonalRoute(BaseModel):
     """An entry's personal route (Planned/Facility routes, 2026-12-08): an endpoint hpc-bridge stands up over SSH,
     beside the facility's own multi-user endpoint that the entry's top-level fields describe.
     `CatalogEntry.route("personal")` puts these fields in place of the entry's: `compute` whole (client-side
-    `{venv}`/`{user}` forms allowed, as on any SSH entry), `defaults` merged over the entry's (its `partitions`
-    inherited; `extra`, the facility template's own keys, is not carried). `verified_on`: when a live free check
-    (bootstrap, a scheduler read, teardown) last proved the route; None until one has."""
+    `{venv}`/`{user}` forms allowed, as on any SSH entry), `account_hint` where it sets one, `defaults` merged over the
+    entry's (its `partitions` inherited; `extra`, the facility template's own keys, is not carried). `verified_on`:
+    when a live free check (bootstrap, a scheduler read, teardown) last proved the route; None until one has."""
 
     ssh_host: str
     auth_method: Literal["ssh-key", "mfa-otp", "sfapi"] = "ssh-key"
     allocation: Allocation | None = None
+    # where a user finds the account to charge on this route, when it differs from the facility route's (the login
+    # shape can run a listing the facility route sends the user to their own SSH session for); None: the entry's
+    account_hint: str | None = None
     compute: Compute
     defaults: dict[str, Any] = Field(default_factory=dict)
     verified_on: datetime.date | None = None
@@ -891,8 +907,8 @@ class CatalogSummary(BaseModel):
     # into the facility, with what it can do (from its shapes), what it needs, and whether it has been proven live
     # (`proven`, per route: the entry's own `last_validated` is not shown, since it does not cover a personal route).
     # Derived, never stored. `facility`: the facility runs the endpoint (zero SSH, but its identity mapping must
-    # include you); `personal`: you need an account + SSH to the login host — key-based, or with a one-time passcode at
-    # every login where the route's `auth_method` is `mfa-otp`.
+    # include you); `personal`: you need an account + SSH to the login host — key-based, or with a second factor at
+    # every login (a passcode, or a push you approve) where the route's `auth_method` is `mfa-otp`.
     routes: list[RouteSummary]
     scheduler: str
 
@@ -1212,6 +1228,7 @@ class CatalogEntry(BaseModel):
         raw.update(
             id=rid, compute_mep_uuid=None, ssh_host=p.ssh_host, auth_method=p.auth_method,
             allocation=p.allocation.model_dump(mode="json") if p.allocation is not None else None,
+            account_hint=p.account_hint if p.account_hint is not None else self.account_hint,
             compute=p.compute.model_dump(mode="json"),
             defaults={**self.defaults.model_dump(mode="json", exclude={"extra"}), **p.defaults},
             # the endpoint's own title, as a bring-your-own entry's: its name (the facility's is its endpoint's)
@@ -1222,8 +1239,9 @@ class CatalogEntry(BaseModel):
         return derived
 
     def _needs(self) -> str:
-        """What a user must have to use this (single-route) entry's route. Over SSH it follows `auth_method`: a
-        one-time-code login (`mfa-otp`) needs a passcode at every login, typed in the user's own terminal; a key login
+        """What a user must have to use this (single-route) entry's route. Over SSH it follows `auth_method`: an
+        interactive login (`mfa-otp`) needs a second factor at every login — a one-time passcode (Expanse's TOTP,
+        ALCF's MobilePASS+) or a push the user approves (NCSA's Duo) — answered in the user's own terminal; a key login
         (`ssh-key`), key-based SSH. `sfapi` is reserved — nothing reads it, so such a route is bootstrapped over SSH as
         `ssh-key`'s is — and says what `ssh-key` says."""
         if self.compute_mep_uuid:
@@ -1236,12 +1254,12 @@ class CatalogEntry(BaseModel):
             )
         if self.auth_method == "mfa-otp":
             return (
-                f"SSH bootstrap on {self.ssh_host}: you need an account there, and its SSH login asks for a one-time "
-                "passcode (from an authenticator app or token) every time. You type the passcode in your own "
-                "terminal, which opens a shared connection hpc-bridge then reuses (login name, and key if you use "
-                "one, from ~/.ssh/config, or HPC_BRIDGE_SSH_USER / HPC_BRIDGE_SSH_KEY); hpc-bridge stands up a "
-                "personal endpoint once, then reconnects to it with no further SSH, though taking it down may ask for "
-                "a passcode again"
+                f"SSH bootstrap on {self.ssh_host}: you need an account there, and its SSH login asks for a second "
+                "factor every time (a one-time passcode from an authenticator app or token, or a push you approve). "
+                "You sign in from your own terminal, which opens a shared connection hpc-bridge then reuses (login "
+                "name, and key if you use one, from ~/.ssh/config, or HPC_BRIDGE_SSH_USER / HPC_BRIDGE_SSH_KEY); "
+                "hpc-bridge stands up a personal endpoint once, then reconnects to it with no further SSH, though "
+                "taking it down may ask for the second factor again"
             )
         return (
             f"SSH bootstrap on {self.ssh_host}: you need an account and key-based SSH there (login name and "
@@ -1314,6 +1332,7 @@ class CatalogEntry(BaseModel):
             "cpus_per_node": self.defaults.cpus_per_node,
             "select_options": self.defaults.select_options,
             "exclusive": self.defaults.exclusive,
+            "gpus_per_node": self.defaults.gpus_per_node,
             "account_required": self.account_required,
             "partitions": tuple(self.defaults.partitions or ()),
         }
@@ -1350,4 +1369,5 @@ def personal_raw_problems(row: Any) -> list[str]:
     except (ValueError, TypeError) as exc:
         return problems + [f"personal does not make a route: {exc}"[:400]]
     own = {"compute": raw.get("compute"), "defaults": raw.get("defaults") or {}}   # an SSH entry's row: no MEP uuid
-    return problems + [f"personal: {p}" for p in defaults_extra_raw_problems(own) + partitions_raw_problems(own)]
+    return problems + [f"personal: {p}" for p in (defaults_extra_raw_problems(own) + partitions_raw_problems(own)
+                                                  + account_hint_raw_problems(raw.get("account_hint")))]

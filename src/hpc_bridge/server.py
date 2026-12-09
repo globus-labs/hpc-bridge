@@ -195,7 +195,7 @@ from .scheduler_ops import (  # noqa: F401 - re-exported for imports; PATCH sche
     _summarize_pilot,
 )
 from .session_shell import Session
-from .terms import block_terms, queue_word, size_key, size_refusal
+from .terms import block_terms, queue_word, size_key, size_refusal, with_default_gpus
 from .warmth import (  # noqa: F401 - re-exported for imports; PATCH warmth._provision / warmth._drop_compute_shape
     _apply_account,
     _apply_partition,
@@ -859,6 +859,8 @@ async def _template_refusal(app: AppCtx, shape: str, partition: str | None, acco
             else:
                 after[k] = v
         if after.get("compute"):
+            # the route's default GPUs follow the partition this call names, unless the session or this call chose them
+            with_default_gpus(app, after, asked=resources.GPUS in sizing or resources.GPUS in app.compute_choice)
             named_now = set(sizing) | ({"partition"} if partition is not None else set())
             dropped = size_refusal(app, after, sizing, named_now)
     return dropped

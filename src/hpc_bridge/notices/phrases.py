@@ -127,7 +127,8 @@ def more_cpus_clause(app: AppCtx, n: int, partition: str | None, *, whole: bool,
     count and the template's default applies — ask for `arg` (cores=N, a pool's cores: N), or a partition the
     registry sizes. `whole`: whole_node was asked (the way out drops it). Where the block asks for GPUs (`gpus`) or
     the partition has them, only sized partitions with GPUs are offered, and none is named if there are none (review
-    round 2: a GPU partition was offered `shared, debug, wholenode`)."""
+    round 2: a GPU partition was offered `shared, debug, wholenode`); CPU work, only sized partitions without GPUs
+    (Anvil's `gpu`, sized on 2026-12-09, bills GPUs alone and takes no job that asks for none)."""
     from .. import resources
     from ..terms import queue_word
 
@@ -141,7 +142,7 @@ def more_cpus_clause(app: AppCtx, n: int, partition: str | None, *, whole: bool,
     if callable(takes) and not takes(resources.CORES):
         return "the facility's template sets that count itself, and hpc-bridge cannot send another"
     gpu_work = gpus or (shape is not None and bool(shape.node_gpus))
-    sized = [p.name for p in parts if p.cores and p.name != partition and (bool(p.node_gpus) or not gpu_work)]
+    sized = [p.name for p in parts if p.cores and p.name != partition and bool(p.node_gpus) == gpu_work]
     return (f"for more, ask for {arg} (the CPUs the work needs){' without whole_node' if whole else ''}"
             + (f", or a {word} the registry sizes ({', '.join(sized[:6])})" if sized else ""))
 

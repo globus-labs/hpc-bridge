@@ -76,7 +76,7 @@ from .models import (
 )
 from .notices.phrases import _skipped_end, more_cpus_clause, personal_route_pointer
 from .scheduler_ops import _GC_DIR, _release_cmd, _scope_sh
-from .terms import block_size, queue_word
+from .terms import block_size, gpu_line_refusal, queue_word, with_default_gpus
 
 CAMP_ID = re.compile(r"^camp-[0-9a-f]{12}$")
 STATES = ("open", "paused", "aborting", "closed")
@@ -797,6 +797,9 @@ def _pool_uec(app: AppCtx, spec: PoolSpec, *, workers: int | None, idle_s: float
             uec.pop(k, None)
         else:
             uec[k] = v
+    # the route's default GPUs, by the pool's partition, unless the pool asked its own (gpus: 0 included): a pool block
+    # on Delta's personal `gpuA40x4` asked none, which sbatch refuses (review round 2 of the Delta shapes)
+    with_default_gpus(app, uec, asked=spec.gpus is not None)
     uec.update({"compute": True, "nodes_per_block": 1, "max_blocks": spec.max_blocks, "init_blocks": 0,
                 "walltime": spec.walltime, "drain_period": spec.drain_period_s, "max_idletime": float(idle_s)})
     if workers:
@@ -1089,8 +1092,11 @@ def _facility_plan(app: AppCtx, spec: PoolSpec, deadline: float, backstop: str |
     from . import handoff
 
     fac = app.facility
-    partition = spec.partition or warmth._seed_uec(app, "compute", session_size=False).get("partition")
+    seed = warmth._seed_uec(app, "compute", session_size=False)
+    partition = spec.partition or seed.get("partition")
     shape = resources.shape_of(getattr(fac, "partitions", None), partition)
+    if (why := gpu_line_refusal(app, seed, shape)) is not None:   # the entry's own GPU line, on a GPU-less partition
+        raise PoolRefusal(why)
     min_h = shape.min_charge_h if shape is not None else None
     node_gpus = None if shape is None else shape.node_gpus
     if spec.gpus and node_gpus == 0:

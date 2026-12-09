@@ -318,13 +318,13 @@ def _needs_preauth_result(facility: str, target, *, otp_ok: bool = False,
                   "command. ")
     if otp_ok:
         notice = pinned + (
-            f"{target.host} needs a one-time login step: its SSH login asks for a one-time passcode (an authenticator "
-            "app, a token or Duo). Ask the USER to run this in THEIR OWN terminal — they type the passcode there, "
-            f"directly into ssh:\n    {cmd}\nIt opens a reusable connection. When they confirm it's connected, call "
-            f"{resume} again — the session then rides that connection with no further auth. Only if the user "
-            "cannot run it: ask for the CURRENT passcode and call complete_preauth(code) instead (single-use, it "
-            "expires in seconds). That is refused where the login prompt says 'Password' (ALCF's passcode prompt "
-            "does): there the terminal is the only way. NEVER ask for a password."
+            f"{target.host} needs a one-time login step: its SSH login asks for a second factor — a one-time passcode "
+            "(an authenticator app, a token or Duo) or a push to approve (Duo). Ask the USER to run this in THEIR OWN "
+            f"terminal — they answer it there, directly in ssh:\n    {cmd}\nIt opens a reusable connection. When they "
+            f"confirm it's connected, call {resume} again — the session then rides that connection with no further "
+            "auth. Only if the user cannot run it: ask for the CURRENT passcode and call complete_preauth(code) "
+            "instead (a passcode only, single-use; it expires in seconds). That is refused where the login prompt says "
+            "'Password' (ALCF's passcode prompt does): there the terminal is the only way. NEVER ask for a password."
         )
     else:
         notice = pinned + (

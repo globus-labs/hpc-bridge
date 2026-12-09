@@ -25,7 +25,8 @@ largest node's (odd nodes included), which only the bill reads (a whole node bil
 the node's) is what a request is checked and rows are fitted against —, `nodes` (on PBS, like every PBS figure, only
 nodes that can run a job: not down, offline, `state-unknown`…, since 2026-12-09), `mem_per_core_mb` (DefMemPerCPU), `max_mem_per_core_mb` (MaxMemPerCPU, the enforced
 share) with `max_mem_per_core_known` (read or stated — with no value, there is none; 2026-11-10), per-job caps, Slurm
-billing weights, a PBS slice's `place` — read leniently (`_positive`: a figure that is not a finite non-negative number
+billing weights and `max_tres` (2026-12-09: the partition bills the largest of them, Slurm's PriorityFlags=MAX_TRES —
+a catalog fact, false unless a plain true: [[resources]] `charge`), a PBS slice's `place` — read leniently (`_positive`: a figure that is not a finite non-negative number
 is dropped, never the entry; an infinity, or a figure past `READ_MAX` — a billion: cores, GB, GPUs, nodes, hours, a
 billing weight —, from a site's text or a facility's details=, is dropped too since 2026-12-08 — kept, it priced a
 block at inf, and a count raised `OverflowError`). `BlockTerms` carries a memory's raised cores
