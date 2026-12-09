@@ -504,8 +504,15 @@ def test_n10_a_render_stopped_by_its_bound_is_tried_again_after_a_while(monkeypa
     """Red on 0ff4260 (probe P2b c): a slow moment kept the template refused for the server's life."""
     text = _tmpl(top="# n10 slow\n")
     monkeypatch.setattr(template_render, "RENDER_TIMEOUT_S", 0.001)
+    # The bound is looked at after each poll that times out: with polls of 0 s none can end in an answer (the request is
+    # not even sent in one), so the bound stops this render. With 0.02 s polls, a server paused between starting the
+    # child and its first poll (a loaded machine) let the child answer in that poll: rendered past a 0.001 s bound
+    # (review round 1, 1 run in 8).
+    poll = template_render._POLL_S
+    monkeypatch.setattr(template_render, "_POLL_S", 0.0)
     with pytest.raises(template_render.TemplateUnread):
         template_render.render(text, WIRE)
+    monkeypatch.setattr(template_render, "_POLL_S", poll)
     monkeypatch.setattr(template_render, "RENDER_TIMEOUT_S", 10.0)
     with pytest.raises(template_render.TemplateUnread):    # within RETRY_S: not tried again yet
         template_render.render(text, WIRE)

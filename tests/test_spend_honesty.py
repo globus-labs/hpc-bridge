@@ -537,8 +537,11 @@ def test_r2_2_the_canary_reads_a_slow_but_healthy_qstat_inside_its_walltime(tmp_
 def test_r2_3_a_reader_whose_helper_keeps_its_output_open_cannot_hold_the_canary(tmp_path):
     """The review's probe: nvidia-smi's helper leaves the process group and keeps stdout open, so a kill of the group
     never closes it (as a reader stuck in the driver keeps it). What the hung reader adds to the canary's own time
-    (`_canary_beside_a_control`) is bounded as a whole canary's 7 s had been."""
+    (`_canary_beside_a_control`) is its reads' budget at most, as test_9's: a whole canary's 7 s had counted the
+    canary's own time too (review round 1: about 4.1 s added, idle or loaded)."""
     import sys
+
+    from hpc_bridge import runner
 
     bin_ = tmp_path / "bin"
     bin_.mkdir()
@@ -546,18 +549,20 @@ def test_r2_3_a_reader_whose_helper_keeps_its_output_open_cannot_hold_the_canary
         f"#!/bin/sh\n{sys.executable} -c 'import os, time; os.setsid(); time.sleep(15)' &\nexec sleep 30\n")
     (bin_ / "nvidia-smi").chmod(0o755)
     took, _out = _canary_beside_a_control(tmp_path, bin_)
-    assert took < 7, took                                                 # was 15.3 s
+    assert took < runner.CANARY_READS_S + 2.5, took                       # was 15.3 s
 
 
 def test_r2_3_a_kill_that_never_returns_cannot_hold_the_canary(tmp_path):
     """A `timeout` that never returns: what it does while it waits on a reader stuck in the driver (D state), which
-    even KILL cannot end."""
+    even KILL cannot end. What it adds to the canary's own time is its reads' budget at most (about 4.8 s)."""
+    from hpc_bridge import runner
+
     bin_ = tmp_path / "bin"
     bin_.mkdir()
     for name in ("nvidia-smi", "timeout"):
         _hung(bin_, name)
     took, _out = _canary_beside_a_control(tmp_path, bin_)
-    assert took < 7, took
+    assert took < runner.CANARY_READS_S + 2.5, took
 
 
 # ---- item 4: the free login shape is never killed at its ceiling ------------------------------------------------------

@@ -302,6 +302,20 @@ def test_e6_a_quiet_failing_row_carries_no_wrapper_noise(tmp_path, command):
     assert err.read_text() == "", err.read_text()
 
 
+@pytest.mark.skipif(_BASH is None, reason="needs bash")
+def test_e6_bashs_own_words_at_the_launch_still_reach_the_result(tmp_path):
+    """The launch's stderr is set aside for bash's job-control chatter (E6's noise, kept out), but bash's own words
+    there (`$0: …`) are the wrapper's and reach the result: here the command's stdout stream cannot be opened (a
+    directory where its FIFO should be, by a `mkfifo` shadowed for the test), so its error ends with bash's line."""
+    node_tmp = tmp_path / "nodetmp"
+    node_tmp.mkdir()
+    shadow = ('mkfifo() { for __x in "$@"; do case "$__x" in *.o) mkdir "$__x";; '
+              '*) command mkfifo "$__x" || return;; esac; done; }\n')
+    rep, _script = _run_row(tmp_path, "exit 3", node_tmp, prefix=shadow)
+    assert rep is not None and rep.rc == 1, rep
+    assert rep.error and rep.error.rstrip().endswith("/s.o: Is a directory"), rep.error
+
+
 # ---- #17 (C2): a late result ----------------------------------------------------------------------------------------
 
 async def test_c2_a_late_result_never_overstates_the_blocks_remaining_walltime():

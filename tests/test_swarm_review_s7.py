@@ -127,8 +127,8 @@ async def test_a_node_session_runs_one_command_at_a_time(tmp_path, monkeypatch):
     # The first command runs until the test lets it end (`go`), not for 2 s of wall: a loaded machine could have ended
     # it before the next call. What must finish is waited for (NODE_WAIT_S, poll_task's wait: ceilings, never the
     # pace): an `echo` had not answered inside a 0.5 s wait on a loaded machine (2026-12-08).
-    go = tmp_path / "go"
-    slow = f"cd {d1}; export HPCB_A=1; while [ ! -e {go} ]; do sleep 0.05; done"
+    go = tmp_path / "go"   # (60 s of sleeps at most: a test that fails before letting it end leaves no poller behind)
+    slow = f"cd {d1}; export HPCB_A=1; i=0; while [ ! -e {go} ] && [ $i -lt 1200 ]; do sleep 0.05; i=$((i + 1)); done"
     first = await _on(w, W1, h, slow)                                       # configure, say: still running
     assert first.phase == "running", first
     second = await _on(w, W1, h, "pwd; export HPCB_B=2")                    # the agent's next step, same session

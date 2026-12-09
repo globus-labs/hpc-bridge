@@ -122,11 +122,12 @@ installed plugin only when that version changes); git tags mark releases.
   `launch.err` in the row's private directory and only bash's own diagnostics (`$0: …`: a fork, or a stream of the
   command's, that failed) are folded into `.wrapper.err`, the `child setpgid` line not among them (0 in 192 launches
   after). The group is still the wrapper's, as before.
-- **A render's memory watch no longer fails on a busy Mac** (proof `test_n10_a_render_stopped_by_its_bound_is_tried_
-  again_after_a_while`, red under load). psutil reads a process's children through the whole process table, and on
-  macOS that read can fail while processes come and go fast (`RuntimeError: sysctl() buffer allocation retry limit
+- **A render's memory watch no longer fails on a busy Mac** (seen in `test_n10_a_render_stopped_by_its_bound_is_tried_
+  again_after_a_while` under load). psutil reads a process's children through the whole process table, and on macOS
+  that read can fail while processes come and go fast (`RuntimeError: sysctl() buffer allocation retry limit
   exceeded`); it escaped `template_render._resident` and failed the render. That look now counts the render's child
-  alone and the next look reads its children again; the kill past a bound kills the child itself the same way.
+  alone and the next look reads its children again; the kill past a bound kills the child itself the same way. (n10
+  flaked by a second route too, the test's own: under Testing.)
 
 ### Changed
 - **`hpc-bridge confirm swm-…` is a styled screen** (the user's mockup of 2026-12-08; vault `Modules/confirm.md`;
@@ -271,9 +272,12 @@ installed plugin only when that version changes); git tags mark releases.
     between a read before the call and one after (`test_session_spend.py`, `test_session_spend_units.py`).
 - **Tests that leaned on the wall clock, made to hold under heavy load** (seen 2026-12-08 at load averages of 18–80
   with three full gates and CPU hogs running at once; each passed alone). Two were the product's, under Fixed: the
-  wrapper's launch noise (E6) and the render watch's psutil error. No tolerance was widened except where its reference
-  moved with it: the memory kill's bound with its hog's own end; the canary's against an unhung canary timed beside
-  it; R2's wall bound, replaced by the waits the wrapper made and a ceiling far below the child it must not wait for.
+  wrapper's launch noise (E6, with a test of its fold-in path: `test_e6_bashs_own_words_at_the_launch_still_reach_the_
+  result`) and the render watch's psutil error. No tolerance was widened except where its reference moved with it: the
+  memory kill's bound, timed from the hog's taking its memory; the canary's, against an unhung canary started beside
+  it; R2's wall bound, now twice its arithmetic beside an exact ledger of the waits the wrapper made. Review round 1
+  mutated the code each rewrite claims (a span restarted per row, a 12 s `perl` wait, a reads' budget 2 s longer, the
+  launch's words dropped): each restored test fails on its mutant.
   - The spend figure on a running clock, now bracketed like the three above: P1's busy answer
     (`test_p1_a_busy_session_says_the_spend_its_block_is_billing`, 1e-6 of a read after the call: 3.6 ms of one
     node) and the two early-answer guards (`test_every_early_answer_says_the_sessions_real_spend`,
@@ -290,11 +294,17 @@ installed plugin only when that version changes); git tags mark releases.
     0.25) is busy until it has used 0.6 CPU-s by its own count, not for 1–2 s of wall.
   - The memory kill (`test_the_memory_kill_ends_the_row_at_its_limit_and_spares_its_neighbour`: never over 100 MB):
     400 MB of one byte, idle, was squeezed by macOS's memory compressor, so its RSS read 7–99 MB (6 of 16 at a load
-    of 55). The hog now holds random bytes and writes each page again until it is killed (90 s at most); the bound on
-    the kill, 60 s, still shows the kill ended it (about 5 s; a machine out of memory stalled one past 30 s).
+    of 55). The hog now holds random bytes and writes each page again until it is killed (90 s at most), and marks the
+    moment it starts to take its memory: the kill is held to 20 s from there (about 2 s), not from the row's start,
+    whose pace is the machine's (one short of memory stalled a whole row past 30 s).
   - A chunk's span (`test_a_chunk_starts_no_row_past_its_span_and_says_which_rows_it_never_started`: one row ran,
-    not two or three): its two halves apart — three quick rows inside a 120 s span all start, in order; after a 1 s
-    row, the whole-second clock is at least 1 s on, so a 1 s span starts no other row and names the five unstarted.
+    not two or three): three quick rows inside a 120 s span all start, in order; six rows of 1 s against 2.5 s start
+    one, two or three — a 4th never can, the task being 3 s old by then — and name the rest unstarted (a span counted
+    per row would start all six).
+  - n10's bound (`test_n10_a_render_stopped_by_its_bound_is_tried_again_after_a_while`: rendered past a 0.001 s bound,
+    1 run in 8 loaded): the bound is looked at after each poll that times out, and a server paused between starting
+    the child and its first 0.02 s poll let the child answer inside it. The first render polls 0 s, in which no answer
+    can come (the request is not even sent): the bound always stops it.
   - The orphaned render child (`test_sf5_a_render_child_whose_server_died_ends_by_itself`: "no render child
     started"): the test's server keeps a clock that stands still, so only the test's kill of it and then the child's
     own CPU limit (3 s) can end the child — a loaded machine had let the server's 1 s bound end it first. The waits
@@ -304,17 +314,19 @@ installed plugin only when that version changes); git tags mark releases.
     held under 0.5 — 0.05 now, about 1.5 for the old per-variable pipeline — not its wall.
   - Three swarm node tests (`test_swarm_review_s7.py`: an `echo` or a `man qsub` still `running` after a 0.3–1 s
     wait): what must finish is waited for until it ends (`NODE_WAIT_S` 60 s, a ceiling); the first command of C4 runs
-    until the test lets it end, not for 2 s of wall.
+    until the test lets it end (60 s at most), not for 2 s of wall.
   - R2's worker hold (`test_r2_the_wrapper_holds_its_worker_no_longer_than_its_own_arithmetic_says`: 17.5 s and 20.3 s
     against 17, at loads of 75 and 83): the wrapper's arithmetic is read as it ran — every wait it makes is a `sleep`,
     each written down by a stub before it runs: the watcher's poll, its TERM→KILL grace a second at a time, the
-    cleanup's kill grace and the reader grace twice, and no other (`WRAPPER_TAIL_S`). On the wall, the slow path is
-    still at least `task_walltime_s` + both kill graces, and the worker is freed long before the escaped child's own
-    end (300 s; a 150 s ceiling). Timing `WRAPPER_TAIL_S`'s sleeps beside the row had not been enough: the wrapper's
-    own work between its waits is what a loaded machine stretched (15.6 s of sleeps, 20.3 s held).
+    cleanup's kill grace and the reader grace twice, and no other (`WRAPPER_TAIL_S`); and the wrapper's code has no
+    other way to wait (no `sleep` by its path, `timeout`, `read -t`, `perl`, `python`, `select`). On the wall, the slow
+    path is still at least `task_walltime_s` + both kill graces, and the worker is freed inside twice the arithmetic
+    (32 s). Timing `WRAPPER_TAIL_S`'s sleeps beside the row had not been enough: the wrapper's own work between its
+    waits is what a loaded machine stretched (15.6 s of sleeps, 20.3 s held).
   - The canary's hung reads (`test_r2_3_*`, and `test_9_*` of the same shape: 7 s and 6.5 s of a whole canary, which
-    took 2.2 s with nothing hung at a load of 60): the bound is on what the hung read adds to the canary's own time
-    beside an unhung one started with it, and both take `python` from a stub that answers at once. Its slow but
+    took 2.2 s with nothing hung at a load of 60): what the hung read adds to the canary's own time, beside an unhung
+    one started with it, is held to `CANARY_READS_S` + 2.5 s (about 4.1–4.8 s, idle or loaded); both take `python`
+    from a stub that answers at once. Its slow but
     healthy reads (`test_r3_2_the_canary_reads_qstat_once_and_keeps_every_fact_of_a_slow_one`, and
     `test_r2_2_the_canary_reads_a_slow_but_healthy_qstat_inside_its_walltime` of the same shape): what the slow
     `qstat` adds is inside the reads' budget (`CANARY_READS_S`), where a whole canary had been held to 7 s.

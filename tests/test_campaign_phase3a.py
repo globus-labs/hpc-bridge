@@ -635,16 +635,17 @@ def test_a_chunk_starts_no_row_past_its_span_and_says_which_rows_it_never_starte
         got = pool.parse_chunk(p.stdout)
         return got, [r.index for r in got.reports], (p.stdout[-400:], p.stderr[-400:])
 
-    # Each half on its own, so neither leans on how fast a loaded machine runs a row (rows at about 0, 1 and 2 s against
-    # a 2.5 s span had: one row alone ran at a load of 70, 2026-12-08). While the task is younger than its span, the
-    # next row starts, in order: three quick rows, inside a 120 s span (a ceiling, never the rows' pace).
+    # While the task is younger than its span, the next row starts, in order: three quick rows inside a 120 s span (a
+    # ceiling, never the rows' pace).
     got, ran, said = chunk(tmp_path / "young", "echo row {x}", 120, 3)
     assert ran == [0, 1, 2] and not got.unstarted and all(r.rc == 0 for r in got.reports), (ran, said)
-    # Past it, none: the first row always starts and runs 1 s, so when the next would start the task is at least 1 s
-    # old by its whole-second clock — past a 1 s span, however loaded the machine.
-    got, ran, said = chunk(tmp_path / "old", "sleep 1; echo row {x}", 1, 6)
-    assert ran == [0], (ran, said)
-    assert got.unstarted == list(range(1, 6))
+    # Past it, none, the span counted from the TASK's start: rows of 1 s each against 2.5 s. How many start depends on
+    # how fast a loaded machine runs them (one row alone ran at a load of 70, 2026-12-08), but never a 4th: by then
+    # three rows of at least 1 s have run, and the task is at least 3 s old by its whole-second clock. A span counted
+    # per row instead would start all six.
+    got, ran, said = chunk(tmp_path / "old", "sleep 1; echo row {x}", 2.5, 6)
+    assert ran in ([0], [0, 1], [0, 1, 2]), (ran, said)
+    assert got.unstarted == list(range(len(ran), 6))
     assert all(r.rc == 0 for r in got.reports)
     for i in got.unstarted:   # never claimed: no attempt directory
         assert not list((tmp_path / "old" / "res").glob(f"**/tasks/{i}/attempt-*"))
