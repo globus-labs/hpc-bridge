@@ -5,7 +5,39 @@ installed plugin only when that version changes); git tags mark releases.
 
 ## Unreleased
 
+### Added
+- **Polaris offers a personal route: your own endpoint over SSH, beside the facility's** (vault
+  `Planned/Facility routes.md`, its 2026-12-09 live record; `Concepts/Facility catalog.md`; proof
+  `test_the_polaris_seed_offers_both_routes_its_personal_one_proven_live_on_2026_12_09` in
+  `tests/test_facility_routes.py`, red on f8cd233). Old → new: `list_facilities` showed Polaris with one route, its
+  multi-user endpoint, and `connect_facility('polaris')` attached it → two routes, so the connect answers
+  `choose_route` first; `route='personal'` stands up `hpc-bridge-polaris-personal` (id `polaris-personal`) on a login
+  node of `polaris.alcf.anl.gov`. The `personal:` block in `alcf-polaris.yaml` is the bring-your-own probe's config, as
+  confirmed: interface `hsn0` (the high-speed network), scratch `/home/{user}/.hpc-bridge` on the shared `/home`, and
+  hpc-bridge's own venv line, built over SSH at the bring-up. Its sign-in is `auth_method: mfa-otp`, as on Expanse:
+  every ALCF login takes a MobilePASS+ passcode, so with no shared connection open the connect hands the login to the
+  user before any SSH, and the route's `needs` says a passcode, not a key (Changed, below). Its blocks default to queue
+  `debug`, one whole node, for up to `00:30:00`, the entry's partitions inherited, with `#PBS -l filesystems=home` (the
+  facility template's default: Polaris holds a job that names no filesystems). No allocation listing (`sbank` has no
+  parser yet). Proven by the free live check of 2026-12-09 (`verified_on`; its summary says "proven live on
+  2026-12-09"): the bring-up, `qstat -Q` and `pbsnodes -a` through the login shape, a teardown to `down`, nothing
+  billed. A billed block has not run on it yet. Not ingested yet: it goes out after merge and release.
+
 ### Changed
+- **What an SSH route needs follows how its login signs in** (`CatalogEntry._needs`; vault `Concepts/Facility
+  catalog.md`, `Happy path.md`, `Reference/The MCP tools.md`; `commands/hpc-connect.md`; proof
+  `test_a_routes_needs_follow_how_its_login_signs_in` in `tests/test_facility_routes.py`, red on fe4b65b). The `needs`
+  that `list_facilities` and `choose_route` show for a route over SSH said "key-based SSH" whatever the route's
+  `auth_method`, though ALCF takes no keys. A one-time-code login (`mfa-otp`: Expanse, and Polaris's personal route)
+  now says so. Old → new, on Expanse: "SSH bootstrap on login.expanse.sdsc.edu: you need an account and key-based SSH
+  there (login name and key from ~/.ssh/config, or HPC_BRIDGE_SSH_USER / HPC_BRIDGE_SSH_KEY); hpc-bridge stands up a
+  personal endpoint once, then reuses it with no further SSH" → "SSH bootstrap on login.expanse.sdsc.edu: you need an
+  account there, and its SSH login asks for a one-time passcode (from an authenticator app or token) every time. You
+  type the passcode in your own terminal, which opens a shared connection hpc-bridge then reuses (login name, and key
+  if you use one, from ~/.ssh/config, or HPC_BRIDGE_SSH_USER / HPC_BRIDGE_SSH_KEY); hpc-bridge stands up a personal
+  endpoint once, then reconnects to it with no further SSH, though taking it down may ask for a passcode again". A key
+  login (`ssh-key`: Anvil's personal route, a cluster you bring) says what it said; so does `sfapi`, which is reserved:
+  nothing reads it, and such a route is bootstrapped over SSH as `ssh-key`'s is.
 - **Sample project ids are placeholders everywhere else too**: tests, scenarios, spikes, the vault, `HANDOFF.md` and
   this changelog use the same placeholders (`abc123456`/`abc123456-gpu`, `abcd-delta-gpu`, `abc123`, `MyProject`,
   `m0000`) instead of the maintainer's real ACCESS, NCSA, SDSC, ALCF and NERSC project ids. No behaviour changes;
