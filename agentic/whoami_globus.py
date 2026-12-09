@@ -76,7 +76,16 @@ def main(argv: list[str]) -> int:
             print(f"    {s}")
     has_search = any("search" in rs for rs in held)
     print(f"\ncatalog (Search scope): {'yes' if has_search else 'NO - run hpc-bridge-catalog once'}")
-    print("MEP mapping: the facility must map the identity above (globus-cluster-mep maps gusellerm@uchicago.edu -> glabs-gc)")
+    print("MEP mapping: the facility must map the identity above (globus-cluster-mep maps the maintainers' identity -> glabs-gc)")
+    # The fake cluster's `mep`/`pbs_mep` profiles map HPCB_MEP_IDENTITY, else HPCB_MEP_EMAIL: say whether that is the
+    # identity above. Never print the value.
+    mapped = (os.environ.get("HPCB_MEP_IDENTITY") or os.environ.get("HPCB_MEP_EMAIL") or "").strip()
+    if not mapped:
+        print("fake MEP profiles: HPCB_MEP_EMAIL is unset (set it in agentic/.env; they map it unless HPCB_MEP_IDENTITY is set)")
+    else:
+        same = mapped.lower() == str(info.get("preferred_username") or "").strip().lower()
+        print(f"fake MEP profiles: they map {'the identity above' if same else 'a DIFFERENT identity'}"
+              " (HPCB_MEP_IDENTITY, else HPCB_MEP_EMAIL)")
     return 0
 
 

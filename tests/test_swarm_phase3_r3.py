@@ -82,7 +82,7 @@ def test_node_proxy_is_a_facility_details_field_that_reaches_the_machine_profile
                         scratch_root="$HOME/hpc-bridge", env_setup="module load frameworks", node_proxy=PROXY)
     entry = _entry_from_details("aurora", d)
     assert entry.compute.node_proxy == PROXY
-    prof = profile_from_catalog_entry(entry, user="u", account="Diaspora")
+    prof = profile_from_catalog_entry(entry, user="u", account="MyProject")
     assert prof.node_proxy == PROXY
     for bad in ("proxy.alcf.anl.gov:3128", "http://x:3128; rm -rf ~", "ftp://x:21", "http://x y:1"):
         with pytest.raises(ValueError):

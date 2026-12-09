@@ -200,7 +200,7 @@ async def test_r1_anvils_facility_endpoint_sends_the_raised_cores_beside_its_who
 
     app, _res = await _anvil(monkeypatch)
     # 15.5 GB goes to the template's whole-GB key as 16 GB: 16384 MB needs 9 cores' share of 1896 MB
-    r = await _ensure_endpoint_up(app, shape="compute", account="cis250223", cores=8, memory_gb=15.5)
+    r = await _ensure_endpoint_up(app, shape="compute", account="abc123456", cores=8, memory_gb=15.5)
     assert (r.block.whole_node, r.block.cores_per_node, r.block.memory_gb) == (False, 9, 16.0), r.block
     assert "16 GB needs 9 cores' memory share on partition 'shared' (1896 MB each)" in r.notice, r.notice
     await _ensure_endpoint_up(app, shape="compute", confirm_spend=True)
@@ -218,7 +218,7 @@ async def test_r1_a_facility_endpoint_whose_share_is_unknown_says_more_cores_may
                                           "why": "OverSubscribe=YES", "billing": None})
     app, _res = await _anvil(monkeypatch)
     app.facility.partitions = (noshare,)
-    r = await _ensure_endpoint_up(app, shape="compute", account="cis250223", memory_gb=4)
+    r = await _ensure_endpoint_up(app, shape="compute", account="abc123456", memory_gb=4)
     assert r.block.cores_per_node == 1 and r.block.memory_gb == 4, r.block     # the registry's 1 core: not guessed
     assert "may give — and bill — more cores than asked" in r.notice, r.notice
 
@@ -487,7 +487,7 @@ async def test_round2_anvils_registry_entry_states_shareds_cap_and_leaves_debug_
     assert parts["shared"].max_mem_per_core_mb == 1896                  # read live 2026-11-10
     assert parts["debug"].max_mem_per_core_mb is None and not parts["debug"].max_mem_per_core_known
     app, _res = await _anvil(monkeypatch)
-    r = await _ensure_endpoint_up(app, shape="compute", account="cis250223", partition="debug", cores=1,
+    r = await _ensure_endpoint_up(app, shape="compute", account="abc123456", partition="debug", cores=1,
                                   memory_gb=4)
     assert r.block.cores_per_node == 1, r.block                          # (c): not raised …
     said = r.notice.count("more cores than asked") + r.notice.count("may bill too")

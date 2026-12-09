@@ -346,7 +346,7 @@ def _resolve_scratch_root(facility) -> str:
 
     `~` is expanded CLIENT-side only for a LocalFacility, whose worker IS this machine. A remote
     facility's root is kept verbatim: expanding `~/.hpc-bridge` here would bake the CLIENT's home
-    (e.g. /Users/me/.hpc-bridge) into a command that runs as a different user on a different host —
+    (e.g. a Mac laptop's home path) into a command that runs as a different user on a different host —
     the exact bug a bound facility's scratch is meant to avoid. A `~/`/`$HOME/` root is instead
     expanded on the WORKER by `Session.quoted_state_dir()`, which is also what lets a multi-user
     endpoint (whose local username we can't know client-side) use a `$HOME`-relative scratch."""

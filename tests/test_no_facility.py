@@ -381,7 +381,7 @@ async def test_finishing_the_proposal_binds_and_the_tools_work(unbound, monkeypa
     assert app.facility is f and app.proposed_facility is None  # bound: the proposal is finished
     out = await _run_shell(app, "hostname", shape="login")
     assert out.phase == "complete" and out.exit_code == 0
-    assert (await _ensure_endpoint_up(app, account="cis250223", confirm_spend=True)).status == "up"
+    assert (await _ensure_endpoint_up(app, account="abc123456", confirm_spend=True)).status == "up"
     assert cli.calls == [] and provisions == []  # the implicit local default was never stood up along the way
 
 

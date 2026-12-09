@@ -4,7 +4,7 @@
       {
         "matcher": "call_mcp_tool|mcp_.*",
         "hooks": [
-          {"type": "command", "command": "/Users/gusellerm/Projects/hpc-bridge/.venv/bin/python ./scripts/hook.py", "timeout": 10}
+          {"type": "command", "command": "/path/to/hpc-bridge/.venv/bin/python ./scripts/hook.py", "timeout": 10}
         ]
       }
     ],
@@ -12,15 +12,15 @@
       {
         "matcher": "call_mcp_tool|mcp_.*",
         "hooks": [
-          {"type": "command", "command": "/Users/gusellerm/Projects/hpc-bridge/.venv/bin/python ./scripts/hook.py", "timeout": 10}
+          {"type": "command", "command": "/path/to/hpc-bridge/.venv/bin/python ./scripts/hook.py", "timeout": 10}
         ]
       }
     ],
     "SessionStart": [
-      {"type": "command", "command": "/Users/gusellerm/Projects/hpc-bridge/.venv/bin/python ./scripts/hook.py", "timeout": 10}
+      {"type": "command", "command": "/path/to/hpc-bridge/.venv/bin/python ./scripts/hook.py", "timeout": 10}
     ],
     "Stop": [
-      {"type": "command", "command": "/Users/gusellerm/Projects/hpc-bridge/.venv/bin/python ./scripts/hook.py", "timeout": 10}
+      {"type": "command", "command": "/path/to/hpc-bridge/.venv/bin/python ./scripts/hook.py", "timeout": 10}
     ]
   }
 }

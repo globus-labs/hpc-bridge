@@ -15,7 +15,7 @@
 - Do NOT `| tojson` a string value in the template (worker_init, scheduler_options): the sanitizer already quotes strings; a second encode embeds literal quotes and breaks the worker.
 - Never rename the scheduler *value* `scheduler="slurm"` (e.g. `test_discovery.py`, `test_catalog_profile_bridge.py`, `catalog/seed/anvil.yaml`) — only the *shape* name `"slurm"`→`"compute"`.
 - Facility-specific PBS directives (Polaris `#PBS -l filesystems=home:eagle`, `-l place=scatter`) live in the facility's `scheduler_options`, NOT the template.
-- Tests split `unit`/`integration`; these tasks are all unit-level except Task 8 (live). Run `cd /Users/ryan/Work/Projects/Compute/hpc-bridge` first; all paths below are repo-relative.
+- Tests split `unit`/`integration`; these tasks are all unit-level except Task 8 (live). Run `cd /path/to/hpc-bridge` first; all paths below are repo-relative.
 - Branch: `feat/pbs-scheduler-support` (already created). Commit after each task.
 
 ---
@@ -75,7 +75,7 @@ def test_profile_carries_scheduler_and_cpus_per_node():
 
 - [ ] **Step 2: Run test to verify it fails**
 
-Run: `cd /Users/ryan/Work/Projects/Compute/hpc-bridge && python -m pytest tests/test_profile.py::test_profile_carries_scheduler_and_cpus_per_node -v`
+Run: `cd /path/to/hpc-bridge && python -m pytest tests/test_profile.py::test_profile_carries_scheduler_and_cpus_per_node -v`
 Expected: FAIL — `TypeError: Defaults() got an unexpected keyword argument 'cpus_per_node'` (or `MachineProfile` has no `scheduler`).
 
 - [ ] **Step 3: Add the fields.** In `src/hpc_bridge/facility/remote.py`, add to `MachineProfile` (after `scratch_root`, keeping the dataclass field order valid — these have defaults so they go among the defaulted fields):

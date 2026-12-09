@@ -31,7 +31,7 @@ USER = "b6f1c2d4-1111-4a2b-8c3d-000000000001"     # the identity hpc-bridge's lo
 OTHER = "b6f1c2d4-1111-4a2b-8c3d-000000000002"
 SID = "swm-0123456789ab"
 ENDPOINT = "7e0f6c1a-2b3d-4e5f-8a9b-0c1d2e3f4a5b"
-AURORA = "qsub -l select=3 -l place=scatter:excl -l walltime=01:00:00 -r n -q capacity -A Diaspora"
+AURORA = "qsub -l select=3 -l place=scatter:excl -l walltime=01:00:00 -r n -q capacity -A MyProject"
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
 MISSING = object()
 
@@ -43,7 +43,7 @@ def _terms(**over) -> dict:
 
     t = SwarmTerms(facility="aurora", scheduler="pbs", coordinator="conv-coordinator-0001", agents=3,
                    nodes_per_agent=1, jobs=1, nodes_per_job=3, walltime="01:00:00", queue="capacity",
-                   account="Diaspora", request=AURORA, hours_per_agent=1.0, deadline_hours=1.0, cap=3.0,
+                   account="MyProject", request=AURORA, hours_per_agent=1.0, deadline_hours=1.0, cap=3.0,
                    unit="node-hours", rate=1.0, worst_case=3.0, basis="1 job × 3 nodes × 1 per node-hour × 1 h",
                    binds=swarm.BINDS, dead_man_minutes=15)
     return {**t.model_dump(mode="json"), **over}
@@ -353,7 +353,7 @@ def test_a_narrow_terminal_folds_a_long_value_and_never_cuts_it(tmp_path, monkey
 
     _a_terminal(monkeypatch)
     monkeypatch.setenv("COLUMNS", "60")
-    acct = "CIS250223-" + "a" * 40 + "-OTHERPROJ"
+    acct = "ABC123456-" + "a" * 40 + "-OTHERPROJ"
     facility = "facility-" + "f" * 70 + "-END"
     req = f"sbatch --nodes=3 --exclusive --time=01:00:00 --no-requeue --partition=compute --account={acct}"
     _asked(tmp_path, request=req, account=acct, scheduler="slurm", facility=facility)

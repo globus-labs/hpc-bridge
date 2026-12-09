@@ -1,7 +1,7 @@
 {
   "mcpServers": {
     "probe": {
-      "command": "/Users/gusellerm/Projects/hpc-bridge/.venv/bin/python",
+      "command": "/path/to/hpc-bridge/.venv/bin/python",
       "args": ["${PLUGIN_ROOT}/scripts/probe.py"],
       "env": {"PROBE_SERVER_KEY": "probe"},
       "tools": {
@@ -9,7 +9,7 @@
       }
     },
     "eager": {
-      "command": "/Users/gusellerm/Projects/hpc-bridge/.venv/bin/python",
+      "command": "/path/to/hpc-bridge/.venv/bin/python",
       "args": ["${PLUGIN_ROOT}/scripts/probe.py"],
       "env": {"PROBE_SERVER_KEY": "eager"},
       "disabledTools": ["sleep_bg"],

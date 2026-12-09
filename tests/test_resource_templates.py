@@ -22,7 +22,7 @@ WORKQ = PartitionShape(name="workq", kind="per_core", cores=64, memory_gb=256.0,
 
 def _slurm(**kw) -> SlurmFacility:
     prof = remote.MachineProfile(name="t", endpoint_name="hpc-bridge-t", env_setup="true", interface="ib0",
-                                 partition="shared", account="cis250223", worker_init="true", partitions=(SHARED,))
+                                 partition="shared", account="abc123456", worker_init="true", partitions=(SHARED,))
     f = SlurmFacility(dataclasses.replace(prof, **kw), cli=None)
     f.takes_resources = True
     return f
@@ -178,4 +178,4 @@ def test_parsl_writes_the_pbs_select_and_place(tmp_path, monkeypatch):
     cmd, script, launcher = _parsl_script(_pbs(), tmp_path, monkeypatch, cores_per_node=4, mem_per_node=16, gpus_per_node=1)
     assert "#PBS -l select=1:ncpus=4:mem=16gb:ngpus=1" in script and "#PBS -l place=free:shared" in script
     assert "#PBS -l filesystems=home:eagle" in script and launcher == "SingleNodeLauncher"
-    assert "-q workq" in cmd and "-A cis250223" in cmd
+    assert "-q workq" in cmd and "-A abc123456" in cmd

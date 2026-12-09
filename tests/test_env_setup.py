@@ -376,7 +376,7 @@ def test_the_expanse_seed_keeps_its_text_and_is_read_as_the_short_line():
         "{venv}", python="3.13", gce="4.18.0")
     from hpc_bridge.facility.remote import profile_from_catalog_entry
 
-    prof = profile_from_catalog_entry(entry, user="alice", account="chi152")
+    prof = profile_from_catalog_entry(entry, user="alice", account="abc123")
     mv = ev.managed_venv(prof.env_setup)
     # the default venv is `$HOME/…`, expanded on the login node (Perlmutter report 4: a home is not always /home/<user>)
     assert mv is not None and mv.base == "$HOME/hpc-bridge/gce-venv" and prof.worker_init == prof.env_setup
