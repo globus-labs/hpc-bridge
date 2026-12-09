@@ -501,12 +501,12 @@ def test_is_interactive_auth_failure_detects_interactive_offer():
 
 
 def test_preauth_command_opens_a_shareable_master_without_batchmode():
-    cmd = SshTarget(host="midway", user="gus", control_dir="/tmp/cm").preauth_command()
+    cmd = SshTarget(host="midway", user="user", control_dir="/tmp/cm").preauth_command()
     assert cmd.startswith("ssh -fN ")
     assert "ControlMaster=yes" in cmd
     assert "ControlPath=/tmp/cm/%C" in cmd  # the SAME %C path argv() uses -> ControlMaster=auto joins it
     assert "BatchMode" not in cmd            # must prompt interactively (the USER types the secret)
-    assert cmd.endswith("gus@midway")
+    assert cmd.endswith("user@midway")
 
 
 async def test_discover_raises_needs_preauth_on_interactive_auth_failure(monkeypatch):

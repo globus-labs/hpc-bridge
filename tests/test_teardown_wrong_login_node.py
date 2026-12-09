@@ -190,11 +190,11 @@ def _world(tmp_path, monkeypatch, *, mfa: bool = True, masters: dict[str, str], 
         return None
 
     monkeypatch.setattr(remote, "_sleep", _no_wait)
-    cli = _Cli(pool, SshTarget(ALIAS, "gusellm", control_dir=str(tmp_path / "cm") if multiplex else None))
+    cli = _Cli(pool, SshTarget(ALIAS, "user", control_dir=str(tmp_path / "cm") if multiplex else None))
     cli.rebind(PIN, remote.SshRoute(hostname="perlmutter.nersc.gov"))   # the pin, as provision set it
     cli.login_node = node            # the node the bootstrap's start reported (binding loads it from the record)
     store = LoginNodeStore(tmp_path / "endpoints.json")
-    store.put(EndpointRecord(endpoint_id=EID, login_host=PIN, alias=ALIAS, user="gusellm", key_path=None, name=NAME,
+    store.put(EndpointRecord(endpoint_id=EID, login_host=PIN, alias=ALIAS, user="user", key_path=None, name=NAME,
                              provisioned_at="2026-12-02T00:00:00+00:00", seeded_credentials=True))
     fac = SlurmFacility(_profile(), cli, store=store, alias=ALIAS)
     return pool, fac
@@ -284,7 +284,7 @@ async def test_start_records_the_login_nodes_hostname_from_the_same_connection(t
         return 0, f"noise\nHPCB_HOST=login36.chn.perlmutter.nersc.gov\nHPCB_ADDR={PIN}\nHPCB_NODE={NODE}\n", ""
 
     monkeypatch.setattr(remote, "ssh_exec", fake)
-    cli = RemoteEndpointCLI(SshTarget(ALIAS, "gusellm"), "true")
+    cli = RemoteEndpointCLI(SshTarget(ALIAS, "user"), "true")
 
     async def eid(name):
         return EID
@@ -313,7 +313,7 @@ async def test_the_login_node_is_recorded_with_the_endpoint_and_read_back_at_the
     await fac.bootstrap(Profile(mode="interactive"))
     rec = store.get(alias=ALIAS, name=NAME)
     assert rec is not None and getattr(rec, "login_node", None) == NODE
-    again = binding._slurm_facility(_profile(), alias=ALIAS, user="gusellm")
+    again = binding._slurm_facility(_profile(), alias=ALIAS, user="user")
     assert getattr(again.cli, "login_node", None) == NODE
 
 
@@ -351,7 +351,7 @@ async def test_a_failure_that_finished_with_no_call_waiting_is_the_next_calls_an
                         "ssh_failed": False, "error": f"psutil.NoSuchProcess: process PID not found (pid={PID})"}
             # what a fresh start met live: the master was gone, and a new login needs a second factor
             return {"stopped": False, "deleted": False, "credentials_wiped": False, "ssh_closed": False,
-                    "ssh_failed": True, "error": "gusellm@128.55.126.1: Permission denied (publickey,keyboard-interactive)."}
+                    "ssh_failed": True, "error": "user@128.55.126.1: Permission denied (publickey,keyboard-interactive)."}
 
     app = _app(_F(), monkeypatch)
     monkeypatch.setenv("HPC_BRIDGE_TEARDOWN_WAIT_S", "0.05")
@@ -432,7 +432,7 @@ async def test_node_over_master_never_logs_in_without_an_open_master(tmp_path, m
     fake.chmod(fake.stat().st_mode | stat.S_IXUSR)
     monkeypatch.setenv("PATH", f"{fake.parent}{os.pathsep}{os.environ.get('PATH', '')}")
     monkeypatch.setenv("SSH_LOG", str(log))
-    cli = RemoteEndpointCLI(SshTarget(ALIAS, "gusellm", control_dir=str(tmp_path / "cm")), "true")
+    cli = RemoteEndpointCLI(SshTarget(ALIAS, "user", control_dir=str(tmp_path / "cm")), "true")
     monkeypatch.setenv("CHECK_RC", "255")
     assert await cli.node_over_master(cli.target) is None
     assert [ln for ln in log.read_text().splitlines()] == [ln for ln in log.read_text().splitlines() if "-O check" in ln]
@@ -463,6 +463,6 @@ async def test_on_a_pool_with_no_master_each_step_checks_in_the_same_command(tmp
 
 
 def test_a_node_name_that_is_not_a_hostname_is_never_put_in_a_command():
-    cli = RemoteEndpointCLI(SshTarget(ALIAS, "gusellm"), "true")
+    cli = RemoteEndpointCLI(SshTarget(ALIAS, "user"), "true")
     cli.login_node = "login36\n"
     assert cli._node_check() == ""

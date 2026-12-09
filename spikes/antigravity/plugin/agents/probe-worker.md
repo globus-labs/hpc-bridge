@@ -9,7 +9,7 @@ subagent: true
 inheritMcp: false
 mcpServers:
   - name: agentprobe
-    command: /Users/gusellerm/Projects/hpc-bridge/.venv/bin/python
+    command: /path/to/hpc-bridge/.venv/bin/python
     args:
       - "${PLUGIN_ROOT}/scripts/probe.py"
     env:

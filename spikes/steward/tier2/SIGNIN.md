@@ -5,7 +5,7 @@ Run by the USER, in their own terminal (never by an agent). Globus auth, academy
 ```bash
 (umask 077; env -u ACADEMY_GLOBUS_CLIENT_ID -u ACADEMY_GLOBUS_CLIENT_SECRET -u ACADEMY_EXCHANGE_CLIENT_ID \
   -u ACADEMY_GLOBUS_SCOPE_ID -u GLOBUS_SDK_ENVIRONMENT \
-  ACADEMY_HOME=/Users/gusellerm/Projects/hpc-bridge/.claude/worktrees/_live/steward/academy-home \
+  ACADEMY_HOME=/path/to/hpc-bridge/.claude/worktrees/_live/steward/academy-home \
   uv run -q --offline --no-project --with academy-py==1.0.0 python -I -c \
   "from academy.exchange.cloud.login import get_auth_headers as g; g('globus'); print('signed in')")
 ```

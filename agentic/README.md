@@ -151,7 +151,10 @@ One-time setup:
    the pool `hpcbridge-test-00..09` (same key). Never the admin identity — the whole point.
 3. **Secrets:** `cp agentic/.env.example agentic/.env && chmod 600 agentic/.env`, then fill in
    `CLAUDE_CODE_OAUTH_TOKEN` (from `claude setup-token`, Pro/Max — or set `ANTHROPIC_API_KEY`
-   instead) and `HPCB_TEST_GLOBUS_DB` (a logged-in Globus Compute `storage.db`).
+   instead) and `HPCB_TEST_GLOBUS_DB` (a logged-in Globus Compute `storage.db`). The fake cluster's `mep`
+   and `pbs_mep` profiles also need `HPCB_MEP_EMAIL` (a real contact address, registered with Globus; it is also
+   the identity they map to `hpcbmep`, unless `HPCB_MEP_IDENTITY` names another): without it `up.sh` refuses
+   them and the sweep skips them.
 
 Run:
 ```bash

@@ -311,7 +311,7 @@ async def test_documented_422_through_the_canary_is_terminal_down(monkeypatch):
 
 _LIVE_422 = ("ComputeAPIError[SEMANTICALLY_INVALID]: Request payload failed validation: Identity failed to map to a "
              "local user name. (LookupError) Globus effective identity: a4ef1d60-542a-49b3-a800-9a9b73a63b63 "
-             "Globus username: ellermaugustus@gmail.com")
+             "Globus username: user@example.com")
 _LIVE_409 = ("ComputeAPIError[RESOURCE_CONFLICT]: Endpoint da3df250-4013-4d69-942c-eef1568f860c is already in use: "
              "possibly due to concurrent requests -- please try again")
 
@@ -330,7 +330,7 @@ async def test_no_account_verdict_is_sticky_and_stops_submitting(monkeypatch):
     app.runner_factory = factory
     monkeypatch.setattr("hpc_bridge.login.globus_identity_label", lambda fetch=True: None)
     first = await _ensure_endpoint_up(app, shape="compute", confirm_spend=True)
-    assert first.status == "down" and "(ellermaugustus@gmail.com)" in first.notice
+    assert first.status == "down" and "(user@example.com)" in first.notice
     holder["err"] = _LIVE_409  # what a re-submit would have got
     second = await _ensure_endpoint_up(app, shape="compute", confirm_spend=True)
     assert second.status == "down" and "NO ACCOUNT" in second.notice and "allocating" not in second.notice

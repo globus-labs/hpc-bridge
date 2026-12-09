@@ -351,9 +351,9 @@ async def test_list_facilities_says_the_registry_is_down_rather_than_empty(monke
 
 
 async def test_connect_facility_moves_scratch_root_to_the_facility(monkeypatch):
-    # Live-test bug: the server boots LocalFacility (scratch ~/.hpc-bridge -> /Users/...), and
+    # Live-test bug: the server boots LocalFacility (scratch ~/.hpc-bridge -> the laptop's home), and
     # connect_facility late-binds the remote facility but must ALSO move the session-shell root,
-    # else run_shell uses the local path ON the remote node (`mkdir /Users/...: Permission denied`).
+    # else run_shell uses the local path ON the remote node (`mkdir <laptop home>/...: Permission denied`).
     from hpc_bridge import server
 
     f = FakeFacility()
@@ -371,7 +371,7 @@ async def test_connect_facility_moves_scratch_root_to_the_facility(monkeypatch):
 
 def test_resolve_scratch_root_expands_home_only_for_local(monkeypatch):
     # A remote facility's `~/…` root must stay VERBATIM — expanding it client-side would bake this
-    # machine's home (/Users/…) into a command that runs as another user on another host. The worker
+    # machine's home (a Mac's home path) into a command that runs as another user on another host. The worker
     # expands it (Session.quoted_state_dir). A LocalFacility's worker IS this machine, so expand.
     from pathlib import Path
 

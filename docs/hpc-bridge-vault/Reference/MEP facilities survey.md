@@ -156,11 +156,11 @@ knobs (qos, cores_per_node, scheduler_options…). Driver: `agentic/mep_live_che
 
 | facility | result | detail |
 |---|---|---|
-| **NCSA Delta** (`4a266c83…`, v4.15.0) | **PASS** | account `abcd-delta-gpu`, partition `gpuA40x4` + `#SBATCH --gpus-per-node=1`; block up in ~80 s; worker on gpub082 (py3.13.15, gce 4.15.0 pinned); `hostname; whoami` → `amcsweeneyellerm`; stop → draining. Facility stderr: "Task sandboxing will not work due to endpoint misconfiguration" (their template). Seed `ncsa-delta.yaml`. |
-| **Purdue Anvil MEP** (`5aafb4c1…`, manager v4.12.0, UEP v4.16.0; registry id `anvil` since 2026-09-04 — the SSH entry was retired) | **PASS** (after `worker_version: client`) | `gusellerm@uchicago.edu` mapped to `x-amcsweeneyel` (UEP started by the facility); strict schema satisfied after the drop; `shared` never scheduled in 15 min; `debug` block up in ~160 s, worker a006 (py3.13.12, gce 4.16.0 pinned to the CLIENT version — the UEP runs the client's SDK version, not the manager's 4.12.0; pinning 4.12 failed `--logconf`). `abc123456-gpu` on gpu-debug was REJECTED by QOS (GPU partitions need a GPU request) — proof the account reaches Slurm. Seed `anvil-mep` in `anvil.yaml`, ingested 2026-09-04. |
+| **NCSA Delta** (`4a266c83…`, v4.15.0) | **PASS** | account `abcd-delta-gpu`, partition `gpuA40x4` + `#SBATCH --gpus-per-node=1`; block up in ~80 s; worker on gpub082 (py3.13.15, gce 4.15.0 pinned); `hostname; whoami` → `user1`; stop → draining. Facility stderr: "Task sandboxing will not work due to endpoint misconfiguration" (their template). Seed `ncsa-delta.yaml`. |
+| **Purdue Anvil MEP** (`5aafb4c1…`, manager v4.12.0, UEP v4.16.0; registry id `anvil` since 2026-09-04 — the SSH entry was retired) | **PASS** (after `worker_version: client`) | `user@example.org` mapped to `x-user` (UEP started by the facility); strict schema satisfied after the drop; `shared` never scheduled in 15 min; `debug` block up in ~160 s, worker a006 (py3.13.12, gce 4.16.0 pinned to the CLIENT version — the UEP runs the client's SDK version, not the manager's 4.12.0; pinning 4.12 failed `--logconf`). `abc123456-gpu` on gpu-debug was REJECTED by QOS (GPU partitions need a GPU request) — proof the account reaches Slurm. Seed `anvil-mep` in `anvil.yaml`, ingested 2026-09-04. |
 | **SDSC Expanse** (SSH, TOTP at every login) | **PASS** (login shape) | the pre-auth handoff exercised for real: probe refused under BatchMode → NeedsPreauth → the user opened the ControlMaster with the plugin's command (one code) → probe over it proposed ib0/debug → bootstrap self-provisioned uv + gce 4.16.0 at py3.13 (system python 3.6; first install >120 s → the 900 s bootstrap timeout) → login shape up in ~55 s (login02) → teardown (delete had to wait for stop to land). Seed `sdsc-expanse.yaml` (mfa-otp), ingested 2026-09-04. No compute block run yet. |
 
-**Re-prove on 0.1.18 (2026-10-06)**, `agentic/mep_live_check.py`, identity `gusellerm@uchicago.edu`:
+**Re-prove on 0.1.18 (2026-10-06)**, `agentic/mep_live_check.py`, identity `user@example.org`:
 - **globus-labs** (lab MEP, rebuilt 2026-10-01) — **PASS**: worker on spark2 as `glabs-gc` in ~80 s. The client is
   Python 3.13.12 and the workers 3.12.3: the SDK only warns, and the shell function crosses fine.
 - **Anvil** — **FAIL, then PASS after a seed fix.** The block ran (job 21135790, a004) and the canary EXECUTED (its
@@ -168,7 +168,7 @@ knobs (qos, cores_per_node, scheduler_options…). Driver: `agentic/mep_live_che
   … too many values to unpack (expected 2)`. The facility rebuilds the user endpoint's venv at every start and had
   pulled parsl **2026.10.05** (released the day before); our worker venv, built earlier and only re-checked for gce,
   still had parsl **2026.08.10**. `--upgrade` in the entry's worker_init makes the worker resolve the same latest
-  dependencies (`worker_env.strategy: float`, 0.1.19); re-run: worker on a000 as `x-amcsweeneyel` in ~180 s. Lesson: on a MEP whose UEP env floats, the
+  dependencies (`worker_env.strategy: float`, 0.1.19); re-run: worker on a000 as `x-user` in ~180 s. Lesson: on a MEP whose UEP env floats, the
   worker must float the same way (or pin parsl to the UEP's) — pinning gce alone is not enough.
 - **Delta** — **FAIL, the same skew in the OTHER direction** (first misread as facility-side: the web service showed
   every task `waiting-for-ep`, but on Delta the user endpoint HAD started, run the canaries, and its blocks had
@@ -188,6 +188,6 @@ knobs (qos, cores_per_node, scheduler_options…). Driver: `agentic/mep_live_che
   `scheduler_options` to `#PBS -l filesystems=home`, and idle-releases after 240 s. So the entry sends no
   `worker_init`: the worker runs the facility's install, matching the user endpoint by construction, with no
   `worker_env` pin. **PASS** with `registry_reprove.py polaris --account MyProject`: the identity mapped
-  (`gusellerm@uchicago.edu` → `gusellerm`); a `debug` worker was live in 39 s on x3206c0s31b1n0 (py3.13.11, dill
+  (`user@example.org` → `user`); a `debug` worker was live in 39 s on x3206c0s31b1n0 (py3.13.11, dill
   0.3.9, parsl 2026.2.23); `hostname` returned exit 0; the stop came back `draining`. The client was Python 3.13.12;
   the SDK warns about the patch-level difference only. Not yet run through an agent.

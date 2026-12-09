@@ -114,7 +114,7 @@ def test_parse_probe_shared_scratch_base_gets_per_user_subdir_and_note():
     # Midway-shaped: $SCRATCH is a SHARED base (no login name in it) -> append a per-user subdir AND
     # flag it (a shared base ⇒ Permission denied on every session cd; this stranded a live run).
     stdout = "\n".join([
-        "HPCB_PROBE_BEGIN", "USER=gusellerm", "HOME=/home/gusellerm", "SCRATCH=/scratch/midway3",
+        "HPCB_PROBE_BEGIN", "USER=user", "HOME=/home/user", "SCRATCH=/scratch/midway3",
         "SCHED=slurm", "UV=/usr/bin/uv", "NIC=bond0|10.0.0.5/24", "HPCB_PROBE_END",
     ])
     draft, notes = parse_probe(stdout, ssh_host="midway")

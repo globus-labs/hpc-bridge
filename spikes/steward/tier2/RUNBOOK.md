@@ -23,8 +23,8 @@
 3. **Python 3.13**, the MEP workers' version: Python tasks ship as code objects (DillCode). `uv run` here gives 3.13.
 
 ```bash
-cd /Users/gusellerm/Projects/hpc-bridge/.claude/worktrees/steward-tier2
-export ACADEMY_HOME=/Users/gusellerm/Projects/hpc-bridge/.claude/worktrees/_live/steward/academy-home
+cd /path/to/hpc-bridge   # the checkout (the run used a worktree, .claude/worktrees/steward-tier2)
+export ACADEMY_HOME=/path/to/hpc-bridge/.claude/worktrees/_live/steward/academy-home   # the sign-in store (SIGNIN.md)
 A9="uv run -q --offline --with academy-py==1.0.0 python spikes/steward/tier2/a9.py"
 ```
 

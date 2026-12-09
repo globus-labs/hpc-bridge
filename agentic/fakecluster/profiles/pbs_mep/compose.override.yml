@@ -7,7 +7,7 @@
 services:
   login:
     environment:
-      HPCB_MEP_IDENTITY: ${HPCB_MEP_IDENTITY:-gusellerm@uchicago.edu}
+      HPCB_MEP_IDENTITY: ${HPCB_MEP_IDENTITY-}   # the Globus identity mapped to hpcbmep; empty = HPCB_MEP_EMAIL's (setup.d)
       HPCB_MEP_GCE_VERSION: ${HPCB_MEP_GCE_VERSION:-4.16.0}
       HPCB_MEP_EMAIL: ${HPCB_MEP_EMAIL-}     # REQUIRED to start the manager (a real contact address — it is registered with Globus)
     volumes:

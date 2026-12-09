@@ -69,7 +69,11 @@ installed plugin only when that version changes); git tags mark releases.
   this changelog use the same placeholders (`abc123456`/`abc123456-gpu`, `abcd-delta-gpu`, `abc123`, `MyProject`,
   `m0000`) instead of the maintainer's real ACCESS, NCSA, SDSC, ALCF and NERSC project ids. No behaviour changes;
   `agentic/scenarios/aurora_pbs_bringup.py` and `spikes/steward/tier2/a9.py` (live runs) now need the real project
-  put in before they are run again.
+  put in before they are run again. Emails, usernames and absolute home paths are placeholders too
+  (`user@example.com`/`user@example.org`, `user`/`user1`/`x-user`, repo-relative paths or `/path/to/hpc-bridge`).
+  The fake cluster's `mep` and `pbs_mep` profiles map `HPCB_MEP_IDENTITY`, else `HPCB_MEP_EMAIL` (old: a hard-coded
+  default identity); without `HPCB_MEP_EMAIL` they still refuse to start. `agentic/whoami_globus.py` says whether
+  those profiles map the identity it reads, without printing the variable.
 - **The skill** (`skills/driving-hpc/SKILL.md`) gains "Choosing a route"; its campaign section no longer says a facility
   multi-user endpoint refuses `open_campaign` (it runs there drain-only, since 3b). `/hpc-connect` step 2 matches.
 
