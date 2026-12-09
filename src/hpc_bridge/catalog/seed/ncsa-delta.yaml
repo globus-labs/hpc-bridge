@@ -26,9 +26,9 @@
     # result while the block billed and relaunched (about 1.7 GPU-h). The pin that fixed it (parsl==2026.8.10) went
     # stale with the 4.19.0 upgrade. So the block reads, on the node, the parsl its own user endpoint runs — the one
     # whose submit_scripts/ holds this job's script; its interchange.log names the version — and installs exactly that
-    # into a venv of its own (worker_env `match`, 2026-12-09); a worker it cannot match exits at once. The reader is
-    # catalog.entry.facility_parsl_reader(<this compute_mep_uuid>), written out here as plain shell (one command a
-    # line; YAML folds each line break into one space), so every plugin version runs it; ingest checks it is exactly so.
+    # into a venv of its own (worker_env `match`, 2026-12-09); a worker it cannot match exits at once. This env_setup is
+    # catalog.entry.match_env_setup(<this compute_mep_uuid>), written out here as plain shell (one command a line;
+    # YAML folds each line break into one space), so every plugin version runs it; ingest checks it is exactly so.
     env_setup: >-
       __hb_gc=${GLOBUS_COMPUTE_USER_DIR:-$HOME/.globus_compute};
       __hb_job=${SLURM_JOB_NAME:-${PBS_JOBNAME:-}};
@@ -40,10 +40,10 @@
       [ "$__hb_n" = 1 ] || { echo "hpc-bridge: $__hb_n user endpoints of facility endpoint
       4a266c83-3c68-4a75-99b3-9c7459f2f7ef in $__hb_gc hold the submit script of job $__hb_job, not one, so the parsl
       it runs is unknown: this worker will not start" >&2; exit 1; };
-      __hb_log=; __hb_n=0;
-      for __hb_f in "$__hb_uep"/*/interchange.log; do
-      [ ! -f "$__hb_f" ] || { __hb_log=$__hb_f; __hb_n=$((__hb_n + 1)); }; done;
-      [ "$__hb_n" = 1 ] || { echo "hpc-bridge: user endpoint $__hb_uep holds $__hb_n interchange.log, not one, so the
+      __hb_log=;
+      for __hb_f in "$__hb_uep"/*/interchange.log; do [ -r "$__hb_f" ] || continue;
+      [ -z "$__hb_log" ] || [ "$__hb_f" -nt "$__hb_log" ] || continue; __hb_log=$__hb_f; done;
+      [ -n "$__hb_log" ] || { echo "hpc-bridge: user endpoint $__hb_uep holds no readable interchange.log, so the
       parsl it runs is unknown: this worker will not start" >&2; exit 1; };
       __hb_parsl=$(sed -n "/Platform info/s/.*'parsl_v': '\([0-9][0-9A-Za-z.+-]*\)'.*/\1/p" "$__hb_log" | tail -n 1);
       [ -n "$__hb_parsl" ] || { echo "hpc-bridge: $__hb_log names no parsl version, so the parsl its user endpoint

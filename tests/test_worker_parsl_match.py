@@ -90,15 +90,21 @@ def _uep(home, facility_uuid, uep, lines=None, *, age_s=0, job=None, engine=ENGI
     d = (gc or home / ".globus_compute") / f"uep.{facility_uuid}.{uep}"
     d.mkdir(parents=True)
     if lines is not None:
-        (d / engine).mkdir()
-        f = d / engine / "interchange.log"
-        f.write_text("".join(lines))
-        t = time.time() - age_s
-        os.utime(f, (t, t))
+        _log_in(d, engine, lines, age_s=age_s)
     if job is not None:
         (d / "submit_scripts").mkdir()
         (d / "submit_scripts" / job).write_text("#!/bin/bash\n")
     return d
+
+
+def _log_in(uep_dir, engine, lines, *, age_s=0):
+    """An interchange.log in a user endpoint's `engine` folder, last written `age_s` seconds ago."""
+    (uep_dir / engine).mkdir()
+    f = uep_dir / engine / "interchange.log"
+    f.write_text("".join(lines))
+    t = time.time() - age_s
+    os.utime(f, (t, t))
+    return f
 
 
 def _line(form, v):
@@ -152,12 +158,14 @@ def _refused(rc, err, started, says):
 
 @pytest.mark.parametrize("name", sorted(FACILITIES))
 def test_delta_and_anvil_start_with_the_reader_for_their_own_facility_endpoint(name):
-    from hpc_bridge.catalog.entry import facility_parsl_reader, worker_env_problems
+    from hpc_bridge.catalog.entry import facility_parsl_reader, match_env_setup, worker_env_problems
 
     seed, eid, uuid, _gce = FACILITIES[name]
     e = _seed(seed, eid)
     assert e.compute_mep_uuid == uuid and e.compute.worker_env.strategy == "match"
-    # the seed carries the reader as plain shell, exactly as the one function writes it: the two cannot drift
+    # the seed carries the reader and the install as plain shell, exactly as the one function writes them: the two
+    # cannot drift
+    assert e.compute.env_setup == match_env_setup(uuid)
     assert e.compute.env_setup.startswith(facility_parsl_reader(uuid) + "; ")
     assert '"parsl==$__hb_parsl"' in e.compute.env_setup and "--upgrade" not in e.compute.env_setup
     assert worker_env_problems(e.compute, e.compute_mep_uuid) == []
@@ -171,23 +179,56 @@ def _compute(env_setup, strategy="match"):
 
 
 def test_the_curator_check_reads_a_match_entry_against_its_own_facility_endpoint():
-    from hpc_bridge.catalog.entry import facility_parsl_reader, worker_env_problems
+    from hpc_bridge.catalog.entry import facility_parsl_reader, match_env_setup, worker_env_problems
 
-    install = ('uv pip install -q "globus-compute-endpoint=={gce_version}" "parsl==$__hb_parsl" || '
-               '{ echo "hpc-bridge: could not install it: this worker will not start" >&2; exit 1; }')
-    good = facility_parsl_reader(DELTA_UUID) + "; " + install
+    good = match_env_setup(DELTA_UUID)
+    assert good.startswith(facility_parsl_reader(DELTA_UUID) + "; ")
     assert worker_env_problems(_compute(good), DELTA_UUID) == []
     # the reader of ANOTHER facility endpoint reads another facility's user endpoints
     assert any("reader" in p for p in worker_env_problems(_compute(good), ANVIL_UUID))
-    assert any("reader" in p for p in worker_env_problems(_compute(install), DELTA_UUID))       # no reader at all
+    no_reader = good.removeprefix(facility_parsl_reader(DELTA_UUID) + "; ")
+    assert any("reader" in p for p in worker_env_problems(_compute(no_reader), DELTA_UUID))
     assert any("compute_mep_uuid" in p for p in worker_env_problems(_compute(good)))            # not a facility's
     # an install that fails must end the worker, and the install must take the parsl the reader read
-    no_refusal = facility_parsl_reader(DELTA_UUID) + '; uv pip install -q "globus-compute-endpoint==4.19.0" "parsl==$__hb_parsl"'
-    assert any("exit 1" in p for p in worker_env_problems(_compute(no_refusal), DELTA_UUID))
+    no_refusal = good[:good.index(" || { echo \"hpc-bridge: could")]
+    assert worker_env_problems(_compute(no_refusal), DELTA_UUID)
     other_parsl = good.replace('"parsl==$__hb_parsl" ||', '"parsl==2026.8.10" ||')
-    assert any("exit 1" in p for p in worker_env_problems(_compute(other_parsl), DELTA_UUID))
+    assert worker_env_problems(_compute(other_parsl), DELTA_UUID)
     with pytest.raises(ValueError):   # only a uuid ever reaches the shell there
         facility_parsl_reader('$(touch PWNED)')
+
+
+def test_the_curator_check_refuses_a_match_entry_that_could_float_parsl():
+    # review round 2: an env_setup that installs parsl some other way, or pins it somewhere the worker does not run,
+    # must not pass as `match` — only the one install, last, into the activated venv
+    from hpc_bridge.catalog.entry import facility_parsl_reader, worker_env_problems
+
+    seed = _seed("ncsa-delta.yaml", "delta").compute.env_setup
+    reader = facility_parsl_reader(DELTA_UUID)
+    refuse = ' || { echo "hpc-bridge: could not install: this worker will not start" >&2; exit 1; }'
+    install = 'uv pip install -q "globus-compute-endpoint=={gce_version}" "parsl==$__hb_parsl"'
+    floating = {
+        # the reviewer's two cases
+        "floats, then only echoes the pin": reader + '; V=$HOME/v; . $V/bin/activate; uv pip install -q -U '
+                                            '"globus-compute-endpoint=={gce_version}" parsl; echo "parsl==$__hb_parsl"'
+                                            + refuse,
+        "pins into another env": reader + '; V=$HOME/v; . $V/bin/activate; uv pip install -q -U '
+                                 '"globus-compute-endpoint=={gce_version}"; uv pip install --python '
+                                 '/elsewhere/bin/python "parsl==$__hb_parsl"' + refuse,
+        # the seed's own install, changed one way each
+        "-U": seed.replace(install, install.replace("-q ", "-q -U ")),
+        "--upgrade": seed.replace(install, install.replace("-q ", "-q --upgrade ")),
+        "--python": seed.replace(install, install.replace("-q ", "-q --python /elsewhere/bin/python ")),
+        "--target": seed.replace(install, install.replace("-q ", "-q --target /elsewhere ")),
+        "--prefix": seed.replace(install, install.replace("-q ", "-q --prefix /elsewhere ")),
+        "another parsl first": seed.replace(". $V/bin/activate;", '. $V/bin/activate; uv pip install "parsl>=2026.1";'),
+        "another parsl beside": seed.replace(install, install + ' "parsl>=2026.1"'),
+        "a command after it": seed + "; true",
+    }
+    assert worker_env_problems(_compute(seed), DELTA_UUID) == []
+    for name, env_setup in floating.items():
+        assert env_setup != seed, name   # each case changes the seed
+        assert worker_env_problems(_compute(env_setup), DELTA_UUID), name
 
 
 # ---- the worker_init, run ----------------------------------------------------------------------------------------
@@ -276,8 +317,39 @@ def test_its_user_endpoint_with_no_log_refuses_the_worker(tmp_path):
     _uep(home, DELTA_UUID, "aaaa", None, job=JOB)
     _uep(home, DELTA_UUID, "bbbb", [_line(GCE_FORM, "2026.11.30")], job="parsl.other.1")
     rc, err, recorded, started = _run(tmp_path, home, _sent_worker_init("delta"))
-    _refused(rc, err, started, "0 interchange.log")
+    _refused(rc, err, started, "no readable interchange.log")
     assert recorded == []
+
+
+def test_an_unreadable_log_refuses_with_its_line_under_set_e_and_pipefail(tmp_path):
+    # review round 2, probe D: a log that is there but cannot be read ended the job with sed's own error, no line
+    home = _home(tmp_path)
+    d = _uep(home, DELTA_UUID, "aaaa", [_line(GCE_FORM, "2026.11.30")], job=JOB)
+    log = d / ENGINE / "interchange.log"
+    log.chmod(0)
+    try:
+        if os.access(log, os.R_OK):
+            pytest.skip("this user reads a mode-000 file (root)")
+        for prelude in ("set -euo pipefail", ""):
+            rc, err, recorded, started = _run(tmp_path, home, _sent_worker_init("delta"), prelude=prelude)
+            _refused(rc, err, started, "no readable interchange.log")
+            assert recorded == [], prelude
+    finally:
+        log.chmod(0o644)
+
+
+def test_its_user_endpoint_with_two_engine_logs_reads_the_newer(tmp_path):
+    # review round 2: a facility that changed its engine's label between two lives of the same user endpoint leaves
+    # two engine folders there, both that user endpoint's own: the newer log is its current life
+    for newer, version_read in (("GlobusComputeEngine-HighThroughputExecutor", "2026.11.30"),
+                                ("AnOldEngineLabel", "2026.10.05")):
+        home = _home(tmp_path / newer)
+        d = _uep(home, DELTA_UUID, "aaaa", None, job=JOB)
+        _log_in(d, ENGINE, [_line(GCE_FORM, "2026.11.30")], age_s=0 if newer == ENGINE else 3000)
+        _log_in(d, "AnOldEngineLabel", [_line(GCE_FORM, "2026.10.05")], age_s=3000 if newer == ENGINE else 0)
+        rc, err, recorded, started = _run(tmp_path / newer, home, _sent_worker_init("delta"))
+        assert rc == 0 and started, err
+        assert _installs(recorded) == [f"pip install -q globus-compute-endpoint==4.19.0 parsl=={version_read}"], newer
 
 
 def test_a_log_with_no_version_line_refuses_the_worker(tmp_path):

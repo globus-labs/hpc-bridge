@@ -27,7 +27,7 @@
 > [!note] The worker's parsl under `match` (2026-12-09)
 > Nothing here rewrites it: a `match` entry's `env_setup` (Delta, Anvil) already starts with the reader, plain shell
 > that finds the block's own user endpoint by its job's submit script and installs the parsl that endpoint runs
-> ([[Facility catalog]] `worker_env`, `catalog.entry.facility_parsl_reader`), so `sanitize_uec` resolves only
+> ([[Facility catalog]] `worker_env`, `catalog.entry.match_env_setup`), so `sanitize_uec` resolves only
 > `{gce_version}`/`{python_version}`, as every plugin version does. One difference: with no globus-compute-endpoint
 > version to pin, `sanitize_uec` normally drops our worker_init so the facility's default runs; on a `match` entry it
 > sends `_NO_GCE_REFUSAL` instead (one `hpc-bridge: …` line, `exit 1`), because the default floats parsl. What a dying
