@@ -120,6 +120,8 @@ class MEPFacility:
         # our `interface`/`compute` would fail every submit), its endpoint version, its display name.
         self.schema: dict | None = None
         self.template_text: str | None = None  # the published UEP template (load_template), when it was read
+        # The last read found no Globus login stored: the template is unread, not unreadable (`takes_size_key`).
+        self.unread_for_login = False
         self.endpoint_version: str | None = None
         self.display_name: str | None = None
         self.template_notes: list[str] = []
@@ -345,6 +347,12 @@ class MEPFacility:
             return
         try:
             md = await endpoint_metadata(self._client_factory, self.endpoint_id)
+        except LoginNeededError:
+            # no Globus login stored (require_stored_login): not "not readable" — unread, and read once one is stored.
+            # Until then no call is refused on what the template would say: a call that names a size asks for the
+            # login instead (server._template_refusal), and the pass after it reads the template and checks the size
+            self.unread_for_login = True
+            return
         except Exception as exc:  # noqa: BLE001 - metadata is a courtesy; the canary still decides
             if login_expired(exc):  # not the facility: no block can start either until the user logs in again
                 self._note(f"facility template not readable: {LOGIN_EXPIRED} — Globus refused to refresh it. The "
@@ -354,6 +362,7 @@ class MEPFacility:
             self.template_notes.append(
                 f"facility template not readable ({type(exc).__name__}): sending the entry's config as-is")
             return
+        self.unread_for_login = False
         self.schema = md.get("user_config_schema") or None
         tmpl = md.get("user_config_template")
         self.template_text = tmpl if isinstance(tmpl, str) else None  # what it renders: a block-size key's evidence

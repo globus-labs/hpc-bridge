@@ -1622,6 +1622,11 @@ def _room(deadline: float | None, need_s: float) -> bool:
     return deadline is None or deadline - time.monotonic() >= need_s
 
 
+async def _no_login(app: AppCtx) -> bool:
+    """No Globus login is stored (`login_flow.login_required`, a local read; no flow: no gating)."""
+    return app.login_flow is not None and await asyncio.to_thread(app.login_flow.login_required)
+
+
 async def _tick(app: AppCtx, bid: str, run: _Run, deadline: float | None = None) -> int:
     led = ledger_of(app)
     if not led.heartbeat(bid, owner_of(app)):
@@ -1640,7 +1645,14 @@ async def _tick(app: AppCtx, bid: str, run: _Run, deadline: float | None = None)
         await _evidence(app, run)
         await _release_old_uep(app, run)
         await _unknown_evidence(app, run)
-    if deadline is None:   # the background loop's alone: a switch confirms a block and may take minutes
+    if deadline is None and await _no_login(app):
+        # the background loop's, with no Globus login stored (it left while the batch ran): its next block and its
+        # block check would reach Globus, and a login armed from here would open a browser with nobody asking — the
+        # batch pauses instead, saying how to go on (what is out is still collected above)
+        if led.batch(bid)["state"] == "admitting":
+            pause(app, bid, "no Globus login is stored on this machine (it left while the batch ran): call "
+                            "authenticate() and give the user its link, then resume the batch")
+    elif deadline is None:   # the background loop's alone: a switch confirms a block and may take minutes
         await _maybe_switch(app, run)
         await _maybe_warm(app, run)
     async with app.lock:
