@@ -1292,21 +1292,72 @@ async def test_a_teardown_stopped_at_its_code_gate_keeps_our_check_and_a_finishe
     assert (await _teardown_endpoint(app)).status == "down" and eid not in app.sent_checks
 
 
-async def test_a_cold_release_with_a_queued_check_stays_draining_and_an_offline_endpoint_ends_it(monkeypatch):
+@pytest.mark.parametrize("pbs", [False, True])
+async def test_a_queued_check_keeps_the_stop_draining_on_an_offline_endpoint_too(monkeypatch, pbs):
+    # Follow-ups 2026-12-06 (lost-command follow-up review round 1): with the endpoint OFFLINE the orphaned stop answered
+    # `down` while our check was still queued there — and that check can start a billed block once the endpoint is
+    # back. `draining` now, spend NOT stopped, naming the check, what may still start, and how the user looks for it in
+    # the scheduler's queue and ends it by its job id. Nothing is sent through the offline endpoint again.
     from hpc_bridge.server import _stop_endpoint
 
-    app, _runner = await _dead_pilot_app(monkeypatch)
+    app, _runner = await _dead_pilot_app(monkeypatch, pbs=pbs)
     eid = app.state.endpoint_id
     _scripted_login(monkeypatch, releases=[None] * 3)   # a cold channel: the release could not look
     cold = await _stop_endpoint(app)
     assert cold.status == "draining" and "the login release channel was cold, and hpc-bridge's check" in cold.notice
     assert "this stop cancelled" not in cold.notice and eid in app.sent_checks   # R7: never a cancel it did not make
-    app.facility.manager_up = False   # the endpoint went offline: nothing of it can start a block any more
+    app.facility.manager_up = False   # the endpoint went offline; the check stays queued at the service
     _scripted_login(monkeypatch, releases=[None] * 3)
     gone = await _stop_endpoint(app)
-    assert gone.status == "down" and "ORPHANED" in gone.notice and gone.spend_stopped is not True
+    notice = gone.notice or ""
+    assert gone.status == "draining" and gone.spend_stopped is False, gone
+    assert "Spend is NOT confirmed stopped" in notice and "reads OFFLINE" in notice and "ORPHANED" in notice, notice
+    assert "hpc-bridge's check for the block on" in notice and "(task check-1) is still queued there" in notice, notice
+    assert "If the endpoint comes back online it can start a block to run it, which bills" in notice, notice
+    cancel, listing = ("qdel", "qstat") if pbs else ("scancel", "squeue")
+    assert f"in the scheduler's queue and end it by its job id with `{cancel} <job>`" in notice, notice
+    assert f"`{listing} -u $USER` lists it" in notice, notice
+    assert "Do not call stop_endpoint again while it is offline" in notice and "nothing is spending" not in notice
     # kept: an OFFLINE status can be transient, and the check can start a block once the endpoint is back
-    assert eid in app.sent_checks and "if the endpoint comes back online it can start a block for it" in gone.notice
+    assert eid in app.sent_checks
+
+
+async def test_an_offline_stop_with_our_record_unreadable_is_not_down(monkeypatch):
+    # The same lie on the same path: a confirmed release with the record of our checks unreadable fails closed (a check
+    # of an earlier session may still be queued), but the orphaned stop said `down`.
+    from hpc_bridge.server import _stop_endpoint
+    from hpc_bridge.state import SentCheckStore
+
+    app = _restarted_app(monkeypatch, "fake-eid", None)
+    root = SentCheckStore().root
+    root.mkdir(parents=True, exist_ok=True)
+    (root / "fake-eid.json").write_text("{half a record")
+    app.facility.manager_up = False
+    _scripted_login(monkeypatch, releases=[None] * 3)
+    st = await _stop_endpoint(app)
+    notice = st.notice or ""
+    assert st.status == "draining" and st.spend_stopped is not True and "reads OFFLINE" in notice, st
+    assert "record of the checks it sent to this endpoint cannot be trusted" in notice, notice
+    assert "a check of an earlier session may still be queued there" in notice, notice
+
+
+async def test_an_offline_stop_with_a_batch_submit_of_unknown_fate_is_not_down(monkeypatch):
+    # …and a batch submit of unknown fate, which the service may have queued: never `down` while one holds a stop
+    # (batch.unknown_note), the confirmed release's rule, now on the offline endpoint too.
+    from hpc_bridge import batch
+    from hpc_bridge.server import _stop_endpoint
+
+    app = _restarted_app(monkeypatch, "fake-eid", None)
+    monkeypatch.setattr(batch, "unknown_note", lambda _app: "batch-1 has 1 submit(s) of unknown fate (row(s) 0)")
+    app.facility.manager_up = False
+    _scripted_login(monkeypatch, releases=[None] * 3)
+    st = await _stop_endpoint(app)
+    assert st.status == "draining" and st.spend_stopped is not True, st
+    assert "reads OFFLINE" in (st.notice or "") and "batch-1 has 1 submit(s) of unknown fate" in (st.notice or "")
+    monkeypatch.setattr(batch, "unknown_note", lambda _app: None)      # nothing of ours queued: `down`, as before
+    _scripted_login(monkeypatch, releases=[None] * 3)
+    st = await _stop_endpoint(app)
+    assert st.status == "down" and "ORPHANED" in (st.notice or "") and st.spend_stopped is not False, st
 
 
 async def test_a_switch_away_from_a_dead_pilot_then_a_rejection_still_names_the_dead_pilot(monkeypatch):

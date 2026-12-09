@@ -296,7 +296,10 @@ def _needs_preauth_result(facility: str, target, *, otp_ok: bool = False) -> Con
     """Surface a one-time interactive-auth handoff (password / MFA / Duo). The user opens a
     ControlMaster in THEIR OWN terminal (entering the secret there); hpc-bridge then multiplexes
     over it. The agent relays the command and NEVER handles the secret — see the credential-handling
-    policy in the vault (`Planned/MFA and interactive SSH auth`)."""
+    policy in the vault (`Planned/MFA and interactive SSH auth`). The user's own terminal LEADS every handoff; where
+    the login takes a one-time code (`otp_ok`), the in-chat `complete_preauth(code)` follows it as the fallback only,
+    since its askpass helper refuses any prompt that says "Password" — ALCF's MobilePASS+ passcode prompt does, so
+    leading with it there cost a refused round trip every time (follow-ups 2026-12-09, the Polaris personal route)."""
     if not getattr(target, "control_dir", None):  # multiplexing off -> a pre-opened master can't be shared
         return ConnectFacilityResult(phase="needs_preauth", facility=facility,
                                      notice=_multiplexing_off_notice(target.host))
@@ -304,16 +307,18 @@ def _needs_preauth_result(facility: str, target, *, otp_ok: bool = False) -> Con
     pinned = ""
     alias = getattr(target, "ssh_alias", None) or getattr(target, "host_key_alias", None)  # the name the user gave
     if alias and alias != target.host:
-        pinned = (f"The endpoint runs on login node {target.host} (the facility placed it there); the code opens a "
-                  f"shared connection to that node itself, not to {alias} — one code per session, not per command. ")
+        pinned = (f"The endpoint runs on login node {target.host} (the facility placed it there); the login below "
+                  f"opens a shared connection to that node itself, not to {alias} — one code per session, not per "
+                  "command. ")
     if otp_ok:
         notice = pinned + (
-            f"{target.host} needs a one-time login step: the facility accepts a ONE-TIME CODE (TOTP / Duo "
-            "passcode). Ask the USER for the CURRENT code from their authenticator and call "
-            "complete_preauth(code) — the code is single-use and expires in seconds. NEVER ask for a password; if the "
-            "facility asks for one, complete_preauth refuses and the user runs this in THEIR OWN terminal instead:\n"
-            f"    {cmd}\nOnce the connection is open, call connect_facility again — the session rides it with no "
-            "further auth."
+            f"{target.host} needs a one-time login step: its SSH login asks for a one-time passcode (an authenticator "
+            "app, a token or Duo). Ask the USER to run this in THEIR OWN terminal — they type the passcode there, "
+            f"directly into ssh:\n    {cmd}\nIt opens a reusable connection. When they confirm it's connected, call "
+            "connect_facility again — the session then rides that connection with no further auth. Only if the user "
+            "cannot run it: ask for the CURRENT passcode and call complete_preauth(code) instead (single-use, it "
+            "expires in seconds). That is refused where the login prompt says 'Password' (ALCF's passcode prompt "
+            "does): there the terminal is the only way. NEVER ask for a password."
         )
     else:
         notice = pinned + (
@@ -352,7 +357,8 @@ def _no_facility_notice(app: AppCtx) -> str:
     """No facility is bound (context._no_facility_bound): the ONE wording for every tool that needs one — login_shell,
     run_shell, reset_session, ensure_endpoint_up. Where the last connect_facility stopped short of a bind it is named,
     so the agent finishes THAT step: a PROPOSED config (the probe's draft) is finished with details=…; a pending
-    one-time login (needs_preauth) with complete_preauth or the user's own terminal (the exact command is given) — a
+    one-time login (needs_preauth) in the user's own terminal (the exact command is given), complete_preauth only its
+    fallback — a
     fresh connect_facility would try the SSH login again, and repeated failed logins can get the address banned
     (fail2ban). With SSH multiplexing off neither works; the notice then says what the connect result says."""
     if app.proposed_facility:
@@ -367,9 +373,10 @@ def _no_facility_notice(app: AppCtx) -> str:
                 "(needs_preauth). ")
         if not getattr(target, "control_dir", None):  # multiplexing off: no master to share — no code, no command
             return head + _multiplexing_off_notice(target.host, resume) + " Nothing was started."
-        return head + ("Finish that step, not a new connect: a one-time code goes to complete_preauth(code) — ask the "
-                       "USER for the current code from their authenticator, never a password — otherwise the user "
-                       f"runs this in THEIR OWN terminal:\n    {target.preauth_command()}\nThen call {resume} again. "
+        return head + ("Finish that step, not a new connect: the USER runs this in THEIR OWN terminal, typing the "
+                       f"login's secret there:\n    {target.preauth_command()}\nThen call {resume} again. (Only if "
+                       "they cannot run it and the login takes a one-time code: the CURRENT code goes to "
+                       "complete_preauth(code) — never a password; a login prompt that says 'Password' refuses it.) "
                        "Calling connect_facility before that tries the SSH login again, and repeated failed logins "
                        "can get the address banned. Nothing was started.")
     return ("No facility connected. Call connect_facility(facility, ssh_host=…) FIRST — it's "

@@ -1256,10 +1256,11 @@ async def complete_login(code: str, ctx: Context) -> LoginStatus:
 
 async def complete_preauth(code: str, ctx: Context) -> PreauthStatus:
     """Open the shared SSH connection to a facility that asked for a ONE-TIME CODE (TOTP / Duo passcode) — the
-    step after connect_facility returned needs_preauth with preauth_code_ok=true. Ask the USER for the current
-    code from their authenticator and pass it here; it is single-use and expires in seconds. NEVER pass a
-    password: this tool refuses password prompts and then the user opens the session in their own terminal
-    with the preauth_command. On success, call connect_facility again."""
+    FALLBACK after connect_facility returned needs_preauth with preauth_code_ok=true: the user's own terminal comes
+    first (the preauth_command); use this only if they cannot run it. Ask the USER for the current code from their
+    authenticator and pass it here; it is single-use and expires in seconds. NEVER pass a password: this tool
+    refuses any login prompt that says "Password" (some passcode prompts do, ALCF's among them), and then the user
+    opens the session in their own terminal with the preauth_command. On success, call connect_facility again."""
     return await _heartbeat(ctx, _complete_preauth(ctx.request_context.lifespan_context, code), "complete_preauth")
 
 
@@ -2348,8 +2349,8 @@ async def _release_blocks(app: AppCtx, said: list[str], *, deadline: float | Non
         return _draining(app, eid, _check_pending_notice(app, pending, released=released, unknown=unknown,
                                                          waited_s=waited, fresh=fresh, looked=looked)
                          + _store_problem_note(store_problem))
-    if await _gone_within(app, call_deadline):
-        return await _orphaned_stop(app, eid, queued=bool(pending))
+    if await _gone_within(app, call_deadline):   # never `down` while a task of ours may be queued there
+        return _orphaned_stop(app, eid, pending, unknown=unknown, store_problem=store_problem)
     # HONEST unconfirmed release (#24): NEVER "down" here — the agent must know spend may still be running.
     backstop = _backstop(app, pending, store_problem)
     internal = _busy_session(app, "login", _INTERNAL_SESSION)
@@ -2424,6 +2425,14 @@ _UNCONFIRMED: dict[str, str] = {
                          "already submitted, which bills until {it} {ends} — at the latest at the block's walltime."
                          "{cancel} Do not call stop_endpoint again while it is offline: once it is back online, a stop "
                          "asks the service about {them} again. connect_facility stands the endpoint up afresh."),
+    # the release could not be sent (the endpoint reads offline: ORPHANED), and a task of ours may still be queued there
+    # (`_orphaned_stop`): it can start a block once the endpoint is back
+    "offline_queued": ("Spend is NOT confirmed stopped: the login endpoint reads OFFLINE, so the cancel cannot be "
+                       "dispatched through it (ORPHANED), and {what}. If the endpoint comes back online it can start a "
+                       "block to run {it}, which bills. The user can look for such a block in the scheduler's queue "
+                       "and end it by its job id with {cancel}. Do not call stop_endpoint again while it is offline: "
+                       "once it is back online, a stop cancels what it finds and looks again, and teardown_endpoint "
+                       "ends what stays queued (the user's call). connect_facility stands the endpoint up afresh."),
     # the release could not look: the login release channel was cold (it is warming)
     "channel_cold": ("{detail}. Spend is NOT confirmed stopped — the login release channel was cold. Call "
                      "stop_endpoint again in a few seconds (the channel is warming) to confirm the cancel.{backstop} "
@@ -2708,22 +2717,44 @@ async def _settle_by_evidence(app: AppCtx, eid: str, checks: list[SentCheck], st
     return new, found, why
 
 
-async def _orphaned_stop(app: AppCtx, eid: str, *, queued: bool = False) -> EndpointStatus:
+def _orphaned_stop(app: AppCtx, eid: str, pending: list[SentCheck], *, unknown: bool = False,
+                   store_problem: str | None = None) -> EndpointStatus:
     """The login endpoint is OFFLINE/gone (the #44 liveness check poll_task got, applied here — found in review): "call
     again in a few seconds" would loop forever. A block whose manager is gone exits on its own (workers lose their
-    manager), so nothing spends through hpc-bridge now. Our tasks are KEPT (in memory and on disk): an OFFLINE status
-    can be transient, and a task still queued there can start a block once the endpoint is back — a later stop sees it.
-    `queued`: one was not known resolved."""
-    note = (" hpc-bridge's last check (or command) there was not seen to finish: if the endpoint comes back online it "
-            "can start a block for it — a stop_endpoint then cancels it, and teardown_endpoint ends it."
-            if queued else "")
-    return EndpointStatus(
-        status="down", block_state="cold", endpoint_id=eid,
-        notice=("the login endpoint is OFFLINE — the cancel cannot be dispatched through it (ORPHANED). "
-                "A block without its manager exits on its own; nothing is spending through hpc-bridge." + note
-                + " Do not call stop_endpoint again while it is offline; connect_facility stands the endpoint up "
-                "afresh."),
-    )
+    manager). Our tasks are KEPT (in memory and on disk): an OFFLINE status can be transient, and a task of ours still
+    queued there can start a block once the endpoint is back — a later stop sees it.
+
+    So `down` only as a confirmed release's is: no task of ours `pending` (not known resolved; `unknown`: one's state
+    could not be read), the record of them trusted (`store_problem`) and no batch submit of unknown fate
+    (`batch.unknown_note`). Otherwise `draining` (`offline_queued`), naming what may still start a block and how the
+    user finds it in the scheduler's queue and ends it by its job id; `spend_stopped` false while one is known queued.
+    Follow-ups 2026-12-06: it answered `down` with a check of ours queued on the offline endpoint."""
+    queued: list[str] = []
+    plural = False
+    if pending:
+        what, plural = _check_words(pending, queue_word(app))
+        where = "queued or running" if any(c.what == "command" for c in pending) else "queued"
+        is_ = "may still be" if unknown else ("are still" if plural else "is still")
+        read = f" ({'their' if plural else 'its'} state could not be read from the service)" if unknown else ""
+        queued.append(f"{what} {is_} {where} there{read}")
+    if store_problem:
+        queued.append(f"hpc-bridge's record of the checks it sent to this endpoint cannot be trusted — {store_problem} "
+                      "— so a check of an earlier session may still be queued there")
+    if (unknown_batch := batch.unknown_note(app)) is not None:
+        queued.append(unknown_batch)
+    if not queued:
+        return EndpointStatus(
+            status="down", block_state="cold", endpoint_id=eid,
+            notice=("the login endpoint is OFFLINE — the cancel cannot be dispatched through it (ORPHANED). "
+                    "A block without its manager exits on its own; nothing is spending through hpc-bridge, and no "
+                    "task of ours is queued there. Do not call stop_endpoint again while it is offline; "
+                    "connect_facility stands the endpoint up afresh."),
+        )
+    st = _draining(app, eid, _unconfirmed_notice(
+        "offline_queued", what="; and ".join(queued), it="them" if plural or len(queued) > 1 else "it",
+        cancel=warmth._cancel_words(None, jobmode.scheduler_of(app))))
+    st.spend_stopped = False if pending else None
+    return st
 
 
 @_fills_spend

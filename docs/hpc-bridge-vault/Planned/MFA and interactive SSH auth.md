@@ -97,3 +97,18 @@ reporting "DELETE FAILED" about a manager that is in fact still running. `AppCtx
 repeat, so `complete_preauth` says "call teardown_endpoint() again" when teardown asked. Facilities carry their
 `auth_method` (`SlurmFacility.auth_method`, from the catalog entry) so the gate needs no probe. Login-node pinning
 is unaffected: it exists for teardown, and costs nothing on reuse now that reuse asks for no code.
+
+## Update 2026-12-09 — the user's own terminal leads every handoff
+
+The in-chat code had led the `needs_preauth` handoff wherever the login takes a code (`preauth_code_ok`). On ALCF
+(Polaris's personal route, `mfa-otp`) it never works: the MobilePASS+ passcode prompt literally says `Password:`, and
+the askpass helper refuses any prompt that mentions a password — rightly, since it cannot tell a passcode prompt that
+says "Password" from a real password prompt. So every ALCF connect cost a refused `complete_preauth` and a second
+round trip before the user reached their own terminal. Now `_needs_preauth_result` ([[notices]]) leads with the
+`preauth_command` in every case, the user's own terminal being the standing rule for SSH secrets; where the login
+takes a code, `complete_preauth(code)` follows as the fallback only ("only if the user cannot run it"), saying it is
+refused where the prompt says "Password". `preauth_code_ok` keeps its meaning (the login takes a code). The pending
+login's reminder (`_no_facility_notice`) and the environment repair's handoff ([[warmth]] `_repair_handoff`) lead the
+same way. Kept rather than dropped: the code path works where the prompt asks for a code (Expanse, proven
+2026-09-04; the fake cluster's `totp` profile), and nothing tells the two prompts apart before the first try — a
+per-entry flag would be a schema field for one facility.

@@ -329,6 +329,7 @@ async def test_a_pending_one_time_login_points_at_complete_preauth(unbound, monk
         assert out.notice == _no_facility_notice(app)
         assert "complete_preauth(code)" in out.notice and f"{_RESUME} again" in out.notice
         assert command in out.notice  # the exact command to hand the user, not "its preauth_command"
+        assert out.notice.index(command) < out.notice.index("complete_preauth(code)")  # the user's terminal first
         assert "FIRST" not in out.notice  # a fresh connect would retry the SSH login (a fail2ban strike)
         assert "never a password" in out.notice and "Nothing was started" in out.notice
     _assert_nothing_started(app, cli, provisions)

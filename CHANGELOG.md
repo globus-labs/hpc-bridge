@@ -38,6 +38,19 @@ installed plugin only when that version changes); git tags mark releases.
   endpoint once, then reconnects to it with no further SSH, though taking it down may ask for a passcode again". A key
   login (`ssh-key`: Anvil's personal route, a cluster you bring) says what it said; so does `sfapi`, which is reserved:
   nothing reads it, and such a route is bootstrapped over SSH as `ssh-key`'s is.
+- **A passcode login leads with the user's own terminal** (`notices.connect._needs_preauth_result`, and the same order
+  in `_no_facility_notice` and `warmth._repair_handoff`; `complete_preauth`'s description; SKILL.md;
+  `commands/hpc-connect.md`; `docs/user/facilities.md`, `login.md`, `troubleshooting.md`; the Expanse seed's
+  description; vault `Planned/MFA and interactive SSH auth.md` "Update 2026-12-09", `Reference/The MCP tools.md`,
+  `Modules/server.md`; proof `test_an_mfa_otp_handoff_leads_with_the_users_own_terminal` in `tests/test_preauth.py`,
+  red on b145f2c, with the order checked in `test_needs_preauth_result_offers_the_code_path_only_when_keyboard_interactive`
+  and `test_a_pending_one_time_login_points_at_complete_preauth`). Old → new: a `needs_preauth` handoff where the login
+  takes a one-time code (`preauth_code_ok`: an `mfa-otp` route such as Expanse or Polaris's personal one) opened "Ask
+  the USER for the CURRENT code from their authenticator and call complete_preauth(code)", the user's own terminal
+  only after a refusal → it opens with the `preauth_command` for the user's own terminal, where they type the passcode,
+  and names `complete_preauth(code)` after it as the fallback "only if the user cannot run it", refused where the login
+  prompt says 'Password'. On ALCF the in-chat path never works (the MobilePASS+ prompt says `Password:`, which the
+  askpass helper refuses), so every Polaris connect had cost a refused round trip. `preauth_code_ok` keeps its meaning.
 - **Sample project ids are placeholders everywhere else too**: tests, scenarios, spikes, the vault, `HANDOFF.md` and
   this changelog use the same placeholders (`abc123456`/`abc123456-gpu`, `abcd-delta-gpu`, `abc123`, `MyProject`,
   `m0000`) instead of the maintainer's real ACCESS, NCSA, SDSC, ALCF and NERSC project ids. No behaviour changes;
@@ -49,6 +62,22 @@ installed plugin only when that version changes); git tags mark releases.
   those profiles map the identity it reads, without printing the variable.
 
 ### Fixed
+- **A stop on an offline endpoint is no longer `down` while a task of ours may be queued there** (`server._orphaned_stop`,
+  the new `offline_queued` row of `_UNCONFIRMED`; vault `Concepts/Cost control.md`, `Modules/server.md`,
+  `Modules/earlier.md`; proofs `test_a_queued_check_keeps_the_stop_draining_on_an_offline_endpoint_too` (Slurm and
+  PBS), `test_an_offline_stop_with_our_record_unreadable_is_not_down` and
+  `test_an_offline_stop_with_a_batch_submit_of_unknown_fate_is_not_down` in `tests/test_server.py`, all red on
+  b145f2c). When the release could not be sent because the endpoint reads offline (ORPHANED), the stop answered `down`
+  with our check still queued there ("…nothing is spending through hpc-bridge. hpc-bridge's last check (or command)
+  there was not seen to finish: if the endpoint comes back online it can start a block for it…"), though that check
+  starts a billed block once the endpoint is back. → `draining`, `spend_stopped` false: "Spend is NOT confirmed
+  stopped: the login endpoint reads OFFLINE, so the cancel cannot be dispatched through it (ORPHANED), and
+  hpc-bridge's check for the block on … is still queued there. If the endpoint comes back online it can start a block
+  to run it, which bills. The user can look for such a block in the scheduler's queue and end it by its job id with
+  `scancel <job>` in their own terminal on the facility (its job is not known here: `squeue -u $USER` lists it)…"
+  (`qdel`/`qstat` on PBS). The same path's two other forms of the lie are fixed with it: a record of our checks that
+  cannot be read, and a batch submit of unknown fate, which a confirmed release already treats as `draining`. With
+  nothing of ours queued it is `down`, as before.
 - **A PBS queue's node is its typical node: a few odd nodes no longer set its GPUs** (the live Polaris probe of
   2026-12-08; vault `Modules/resources.md` "A node's shape" and "Two GPU counts, two jobs", `Modules/models.md`,
   `Modules/discovery.md`; proofs `test_a_few_odd_nodes_do_not_set_a_pbs_queues_gpus` in `tests/test_discovery.py` —
