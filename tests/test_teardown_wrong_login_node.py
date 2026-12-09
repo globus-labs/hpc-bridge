@@ -173,7 +173,7 @@ class _Cli(RemoteEndpointCLI):
 
 def _profile() -> MachineProfile:
     return MachineProfile(name="perlmutter", endpoint_name=NAME, env_setup="true", interface="hsn0",
-                          partition="regular", account="m5074", worker_init="true")
+                          partition="regular", account="m0000", worker_init="true")
 
 
 def _world(tmp_path, monkeypatch, *, mfa: bool = True, masters: dict[str, str], node: str | None = NODE,

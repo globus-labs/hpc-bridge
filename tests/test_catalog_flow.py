@@ -71,9 +71,9 @@ async def test_ensure_endpoint_up_provisions_with_selected_account():
     f.workers = 1
     app = AppCtx(facility=f, profile=Profile())
     app.runner_factory = lambda eid, user_endpoint_config=None, **_kw: _FakeRunner(eid, _Res(0, "", ""))
-    res = await _ensure_endpoint_up(app, account="cis250223", confirm_spend=True)
-    assert res.account == "cis250223"
-    assert app.shapes["compute"].user_endpoint_config["account"] == "cis250223"
+    res = await _ensure_endpoint_up(app, account="abc123456", confirm_spend=True)
+    assert res.account == "abc123456"
+    assert app.shapes["compute"].user_endpoint_config["account"] == "abc123456"
 
 
 async def test_account_change_invalidates_runner():
@@ -83,7 +83,7 @@ async def test_account_change_invalidates_runner():
     f.workers = 1
     app = AppCtx(facility=f, profile=Profile())
     app.runner_factory = lambda eid, user_endpoint_config=None, **_kw: _FakeRunner(eid, _Res(0, "", ""))
-    await _ensure_endpoint_up(app, account="cis250223", confirm_spend=True)
+    await _ensure_endpoint_up(app, account="abc123456", confirm_spend=True)
     r1 = app.shapes["compute"].runner
     await _ensure_endpoint_up(app, account="cis999999", confirm_spend=True)
     assert app.shapes["compute"].runner is not r1
@@ -107,7 +107,7 @@ async def test_login_shape_ignores_account():
     f.workers = 1
     app = AppCtx(facility=f, profile=Profile())
     app.runner_factory = lambda eid, user_endpoint_config=None, **_kw: _FakeRunner(eid, _Res(0, "", ""))
-    res = await _ensure_endpoint_up(app, shape="login", account="cis250223")
+    res = await _ensure_endpoint_up(app, shape="login", account="abc123456")
     assert "account" not in app.shapes["login"].user_endpoint_config
     assert res.account is None
 
@@ -148,8 +148,8 @@ MYBALANCE = """
 Allocation     Type    SU Limit    SU Usage   SU Usage  SU Balance
 Account                           (account)     (user)
 =============  ====  ==========  ========== ==========  ==========
-cis250223       CPU     10001.0      1014.9      214.4      8986.1
-cis250223-gpu   GPU      1000.0         0.0        0.0      1000.0
+abc123456       CPU     10001.0      1014.9      214.4      8986.1
+abc123456-gpu   GPU      1000.0         0.0        0.0      1000.0
 """
 
 
@@ -167,7 +167,7 @@ async def test_connect_facility_brings_up_login_and_lists_allocations(monkeypatc
     res = await server._connect_facility(app, "anvil")
     assert res.phase == "needs_account"
     assert res.facility == "anvil"
-    assert [a.account for a in res.allocations] == ["cis250223", "cis250223-gpu"]
+    assert [a.account for a in res.allocations] == ["abc123456", "abc123456-gpu"]
     assert app.facility is f and app.machine == "anvil"  # late-bound the chosen facility
     assert res.reused is False  # fresh bootstrap by default
 
@@ -194,7 +194,7 @@ async def test_connect_facility_parses_a_long_allocation_listing_whole(monkeypat
     assert len(listing) > MAX_OUTPUT_CHARS
     res = await _connect_with_login_result(monkeypatch, _Res(0, listing, ""))
     assert res.phase == "needs_account" and len(res.allocations) == 302
-    assert res.allocations[0].account == "cis250223" and res.allocations[-1].balance == 299.5
+    assert res.allocations[0].account == "abc123456" and res.allocations[-1].balance == 299.5
 
 
 async def test_connect_facility_allocation_failure_shows_the_end_of_a_long_stderr(monkeypatch):
@@ -425,7 +425,7 @@ async def test_connect_with_details_builds_session_entry_and_reaches_needs_accou
     app = _byo_app(monkeypatch, FakeFacility())
     res = await server._connect_facility(app, "frontier", details=_details())
     assert res.phase == "needs_account"
-    assert [a.account for a in res.allocations] == ["cis250223", "cis250223-gpu"]
+    assert [a.account for a in res.allocations] == ["abc123456", "abc123456-gpu"]
     # remembered as a session-local entry so the provisioning loop doesn't re-elicit
     assert "frontier" in app.session_facilities
     assert app.session_facilities["frontier"].provenance == "session"

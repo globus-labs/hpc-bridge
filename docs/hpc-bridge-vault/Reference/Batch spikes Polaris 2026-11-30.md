@@ -8,7 +8,7 @@ _Run by a scripted runner against the Polaris MEP `9a947ba5-f537-4681-acf3-cc664
 ## Method
 
 **Caps (approved by the user before the run):**
-- project Diaspora only, the `debug` queue;
+- the user's one ALCF project only, the `debug` queue;
 - 1 node per block, 10-minute walltime, `init_blocks: 0`, `max_idletime: 60`;
 - a hard stop at 1.5 node-hours for the whole session.
 
@@ -35,7 +35,7 @@ _Run by a scripted runner against the Polaris MEP `9a947ba5-f537-4681-acf3-cc664
 
 ## Spend
 
-Five PBS jobs, all on Diaspora, `debug`, 1 node, 10-minute walltime. Times are from the 20-second polls.
+Five PBS jobs, all on that project, `debug`, 1 node, 10-minute walltime. Times are from the 20-second polls.
 
 | Job (`<id>.polaris-pbs-01…`) | Spike | Queued | Active | How it ended |
 |---|---|---|---|---|

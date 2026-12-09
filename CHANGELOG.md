@@ -65,6 +65,11 @@ installed plugin only when that version changes); git tags mark releases.
 - **The registry's account hints use placeholder examples**, not real project ids: Anvil's "e.g. abc123456",
   Delta's "abcd-delta-gpu", Polaris's "MyProject", Expanse's "abc123" (old: real ACCESS, NCSA, ALCF and SDSC project
   ids). Published to the index on 2026-12-08.
+- **Sample project ids are placeholders everywhere else too**: tests, scenarios, spikes, the vault, `HANDOFF.md` and
+  this changelog use the same placeholders (`abc123456`/`abc123456-gpu`, `abcd-delta-gpu`, `abc123`, `MyProject`,
+  `m0000`) instead of the maintainer's real ACCESS, NCSA, SDSC, ALCF and NERSC project ids. No behaviour changes;
+  `agentic/scenarios/aurora_pbs_bringup.py` and `spikes/steward/tier2/a9.py` (live runs) now need the real project
+  put in before they are run again.
 - **The skill** (`skills/driving-hpc/SKILL.md`) gains "Choosing a route"; its campaign section no longer says a facility
   multi-user endpoint refuses `open_campaign` (it runs there drain-only, since 3b). `/hpc-connect` step 2 matches.
 
@@ -3001,7 +3006,7 @@ tool output and fixed test-first (`tests/test_batch_demo_findings.py`):
   its first call refuses too. On a PBS facility every one of these texts says "queue".
 - **Each registry facility says where to find your account.** A registry entry can now carry an `account_hint`, and
   the spend question and `connect_facility` pass it on, as the registry's own words: Polaris, your ALCF project name
-  as the ALCF portal lists it (e.g. `Diaspora`); Anvil, your ACCESS project id in lower case (e.g. `cis250223`);
+  as the ALCF portal lists it (e.g. `MyProject`); Anvil, your ACCESS project id in lower case (e.g. `abc123456`);
   Expanse, `expanse-client user -r expanse`, which the agent can run itself on the free login node; Delta, `accounts`
   in your own SSH session on a Delta login node. `globus-labs` needs no account. A plugin before this one ignores the
   field. A hint is one line of plain text: control, format and bidirectional characters are dropped on read, double

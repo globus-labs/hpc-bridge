@@ -1371,9 +1371,9 @@ def test_pbs_template_omits_an_empty_account():
     script path as the account name (an empty STDIN job, exit 127 — fake OpenPBS 2026-09-06). No account ⇒ no key."""
     assert "account" not in _render_pbs('""')                                   # no facility account
     assert "account" not in _render_pbs('""', account='""')                     # the manager's sanitizer quotes "" as '""'
-    assert _render_pbs('"cis250223"')["account"] == "cis250223"                # the facility default
+    assert _render_pbs('"abc123456"')["account"] == "abc123456"                # the facility default
     assert _render_pbs('""', account='"proj"')["account"] == "proj"             # the agent's choice
-    assert _render_pbs('"cis250223"')["queue"] == "debug"
+    assert _render_pbs('"abc123456"')["queue"] == "debug"
 
 
 def test_a_shared_partition_entry_can_ask_for_a_non_exclusive_block():
@@ -1402,4 +1402,4 @@ def test_the_expanse_entry_asks_for_a_non_exclusive_block():
     seeds = Path(remote.__file__).resolve().parents[1] / "catalog" / "seed"
     entry = next(e for e in BundledCatalog(seeds / "sdsc-expanse.yaml").entries() if e.id == "expanse")
     assert entry.defaults.exclusive is False
-    assert profile_from_catalog_entry(entry, user="u", account="chi152").exclusive is False
+    assert profile_from_catalog_entry(entry, user="u", account="abc123").exclusive is False

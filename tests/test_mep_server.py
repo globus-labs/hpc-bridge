@@ -555,9 +555,9 @@ async def test_strict_schema_keeps_the_internal_compute_marker_until_dispatch():
     await fac.load_template()
     runtime = fac.sanitize_uec(shape_config("compute", **fac.config_template(None)[1]))
     assert runtime.get("compute") is True  # the server's _apply_account/_apply_partition key on it
-    runtime["account"] = "cis250223"       # what _apply_account does after the user confirms
+    runtime["account"] = "abc123456"       # what _apply_account does after the user confirms
     wire = fac.dispatch_uec(runtime)
-    assert "compute" not in wire and wire["account"] == "cis250223" and wire["partition"]  # Anvil accepts this
+    assert "compute" not in wire and wire["account"] == "abc123456" and wire["partition"]  # Anvil accepts this
 
 
 async def test_permissive_schema_dispatches_the_runtime_dict_unchanged():
@@ -579,8 +579,8 @@ async def test_account_is_applied_on_a_strict_schema_mep(monkeypatch):
     app = AppCtx(facility=fac, profile=Profile(), state=EndpointState(endpoint_id=fac.endpoint_id))
     rt = warmth._shape_runtime(app, "compute")
     assert rt.user_endpoint_config.get("compute") is True
-    assert warmth._apply_account(app, "compute", rt, "cis250223-gpu") is None
-    assert rt.user_endpoint_config["account"] == "cis250223-gpu"
+    assert warmth._apply_account(app, "compute", rt, "abc123456-gpu") is None
+    assert rt.user_endpoint_config["account"] == "abc123456-gpu"
     assert "compute" not in fac.dispatch_uec(rt.user_endpoint_config)
 
 

@@ -259,12 +259,12 @@ async def test_no_account_needed_only_where_the_registry_says_so(monkeypatch):
 async def test_env_presets_are_named_as_presets(monkeypatch):
     monkeypatch.setenv("HPC_BRIDGE_MACHINE", "expanse")
     monkeypatch.setenv("HPC_BRIDGE_PARTITION", "debug")
-    monkeypatch.setenv("HPC_BRIDGE_ACCOUNT", "chi152")
+    monkeypatch.setenv("HPC_BRIDGE_ACCOUNT", "abc123")
     app, res = await _ssh_connect(monkeypatch, _ssh_entry())
     assert res.phase == "needs_account" and res.block is not None
     assert (res.block.queue, res.block.queue_source, res.block.account, res.block.account_source) == (
-        "debug", "env", "chi152", "env")
-    assert ("partition 'debug' (the HPC_BRIDGE_PARTITION preset); account 'chi152' (the HPC_BRIDGE_ACCOUNT preset)"
+        "debug", "env", "abc123", "env")
+    assert ("partition 'debug' (the HPC_BRIDGE_PARTITION preset); account 'abc123' (the HPC_BRIDGE_ACCOUNT preset)"
             in res.notice)
     # both presets count as the user's answer: no question, the terms are stated and the block started
     assert "The HPC_BRIDGE_PARTITION and the HPC_BRIDGE_ACCOUNT presets count as the user's own answer." in res.notice
@@ -325,7 +325,7 @@ async def test_a_details_connect_records_the_discovered_partition(monkeypatch):
 async def test_the_startup_pin_records_its_terms_origin(monkeypatch):
     entry = _ssh_entry(hint="your Expanse project id")
     monkeypatch.setenv("HPC_BRIDGE_MACHINE", "expanse")
-    monkeypatch.setenv("HPC_BRIDGE_ACCOUNT", "chi152")
+    monkeypatch.setenv("HPC_BRIDGE_ACCOUNT", "abc123")
     monkeypatch.setenv("HPC_BRIDGE_PARTITION", "debug")
     monkeypatch.setenv("HPC_BRIDGE_SSH_USER", "u")
     monkeypatch.setattr(binding, "make_catalog", lambda: FakeCatalog([entry]))
@@ -442,7 +442,7 @@ async def test_a_facility_endpoint_connect_states_the_defaults(monkeypatch, requ
 @pytest.mark.parametrize("allocation", [False, True])
 async def test_an_ssh_connect_states_the_defaults(monkeypatch, allocation):
     balance = ("Allocation Type SU Limit SU Usage SU Usage SU Balance\n=====  ====  ===  ===  ===  ===\n"
-               "chi152 CPU 10.0 1.0 1.0 9.0\n")
+               "abc123 CPU 10.0 1.0 1.0 9.0\n")
     app, res = await _ssh_connect(monkeypatch, _ssh_entry(allocation=allocation), balance=balance)
     assert res.phase == "needs_account" and res.block is not None
     assert (res.block.queue, res.block.nodes, res.block.walltime, res.block.max_node_hours) == (
