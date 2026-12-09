@@ -397,9 +397,13 @@ async def online_endpoint_named(name: str, client_factory, skip: Collection[str]
     never swallowed: the caller says why it probes over SSH (review round 1) — but only when no registration of the name
     is online: one whose status could not be read does not hide the next (review round 2). The SDK Client is built in a
     worker thread: its constructor opens the token store and checks the service's version over HTTPS."""
+    from ..login import LoginNeededError
+
     try:
         client = await asyncio.to_thread(client_factory)
         endpoints = await asyncio.to_thread(client.get_endpoints, "owner")
+    except LoginNeededError:
+        raise   # no login stored: never an SSH bootstrap or probe in its place — the caller asks for a login
     except Exception as exc:  # noqa: BLE001 - web/auth failure -> said by the caller, which probes over SSH
         return None, f"{type(exc).__name__}: {' '.join(str(exc).split())[:200]}"
     error = None
@@ -2457,4 +2461,7 @@ class SlurmFacility:
     def _default_client(self):
         from globus_compute_sdk import Client
 
+        from ..login import require_stored_login
+
+        require_stored_login()   # no login stored: refused in words — the SDK's own login would read stdin
         return Client()

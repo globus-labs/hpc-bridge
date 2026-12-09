@@ -5,7 +5,7 @@ import dataclasses
 import sys
 from typing import Any
 
-from ..login import LOGIN_EXPIRED, login_expired
+from ..login import LOGIN_EXPIRED, LoginNeededError, login_expired
 from ..profile import Profile
 from ..shapes import FACILITY_ENDPOINT_SHAPES
 from .base import EndpointHandle, endpoint_metadata
@@ -120,6 +120,8 @@ class MEPFacility:
         # our `interface`/`compute` would fail every submit), its endpoint version, its display name.
         self.schema: dict | None = None
         self.template_text: str | None = None  # the published UEP template (load_template), when it was read
+        # The last read found no Globus login stored: the template is unread, not unreadable (`takes_size_key`).
+        self.unread_for_login = False
         self.endpoint_version: str | None = None
         self.display_name: str | None = None
         self.template_notes: list[str] = []
@@ -310,6 +312,9 @@ class MEPFacility:
     def _default_client():
         from globus_compute_sdk import Client
 
+        from ..login import require_stored_login
+
+        require_stored_login()   # no login stored: refused in words — the SDK's own login would read stdin
         return Client()
 
     async def provision(self, profile: Profile) -> EndpointHandle:
@@ -323,6 +328,8 @@ class MEPFacility:
             status = await asyncio.to_thread(
                 lambda: self._client_factory().get_endpoint_status(endpoint_id)
             )
+        except LoginNeededError:
+            raise   # no login stored (require_stored_login): not a status hiccup — the caller asks for a login
         except Exception:  # noqa: BLE001 - the canary is the real signal; a status hiccup must not read as offline
             # Best-effort: the MEP is administered infrastructure and the dispatch canary is the real
             # liveness check — a status-API error (or a foreign-endpoint read we can't see) must not
@@ -338,8 +345,18 @@ class MEPFacility:
         its manager validates against, its endpoint version, its display name."""
         if self.schema is not None or self.endpoint_version is not None:
             return
+        # only THIS read's verdict counts: one that met no login sets it below; any other outcome — a read, or a
+        # failure of another kind (a 503) once a login is stored — is not "no login" (review round 3: a stale flag
+        # answered "no Globus login is stored" while authenticate() said one was)
+        self.unread_for_login = False
         try:
             md = await endpoint_metadata(self._client_factory, self.endpoint_id)
+        except LoginNeededError:
+            # no Globus login stored (require_stored_login): not "not readable" — unread, and read once one is stored.
+            # Until then no call is refused on what the template would say: a call that names a size asks for the
+            # login instead (server._template_refusal), and the pass after it reads the template and checks the size
+            self.unread_for_login = True
+            return
         except Exception as exc:  # noqa: BLE001 - metadata is a courtesy; the canary still decides
             if login_expired(exc):  # not the facility: no block can start either until the user logs in again
                 self._note(f"facility template not readable: {LOGIN_EXPIRED} — Globus refused to refresh it. The "

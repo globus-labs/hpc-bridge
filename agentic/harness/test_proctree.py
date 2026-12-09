@@ -14,12 +14,18 @@ sys.path.insert(0, str(HERE))
 
 import proctree  # noqa: E402
 
-# an "operator" that spawns an "MCP server"; the server writes a marker — the re-provisioning tool call — after a delay
+# an "operator" that spawns an "MCP server"; the server writes a marker — the re-provisioning tool call — after a delay,
+# or, given a `go` file, as soon as that file appears (the teardown ran): a test then waits on the event, not a timer
+_SERVER = (
+    "import os, sys, time\n"
+    "marker, delay, go, t0 = sys.argv[1], float(sys.argv[2]), sys.argv[3], time.monotonic()\n"
+    "while not (os.path.exists(go) if go else time.monotonic() - t0 >= delay):\n"
+    "    time.sleep(0.05)\n"
+    "open(marker, 'w').write('reprovisioned')\n"
+)
 _OPERATOR = (
     "import subprocess, sys, time\n"
-    "server = subprocess.Popen([sys.executable, '-c', "
-    "'import sys, time; time.sleep(float(sys.argv[2])); open(sys.argv[1], \"w\").write(\"reprovisioned\")', "
-    "sys.argv[1], sys.argv[2]])\n"
+    "server = subprocess.Popen([sys.executable, '-c', sys.argv[4], sys.argv[1], sys.argv[2], sys.argv[5]])\n"
     "open(sys.argv[3], 'w').write(str(server.pid))\n"
     "time.sleep(60)\n"
 )
@@ -39,9 +45,11 @@ def _alive(pid: int) -> bool:
     return bool(st) and not st.startswith("Z")
 
 
-def _spawn_operator(tmp_path: Path, delay_s: float = 2.5) -> tuple[subprocess.Popen, int, Path]:
+def _spawn_operator(tmp_path: Path, delay_s: float = 2.5, go: Path | None = None
+                    ) -> tuple[subprocess.Popen, int, Path]:
     marker, pidfile = tmp_path / "reprovisioned", tmp_path / "server.pid"
-    op = subprocess.Popen([sys.executable, "-c", _OPERATOR, str(marker), str(delay_s), str(pidfile)])
+    op = subprocess.Popen([sys.executable, "-c", _OPERATOR, str(marker), str(delay_s), str(pidfile), _SERVER,
+                           str(go or "")])
     t0 = time.monotonic()
     while not (pidfile.exists() and pidfile.read_text().strip()) and time.monotonic() - t0 < 10:
         time.sleep(0.05)
