@@ -499,8 +499,9 @@ async def _connect(
         return login_note
     if step.error is not None and login_note != carried:
         # a login landed in THIS pass (the gate added its note to what an earlier pass carried): the read before it may
-        # have failed on the stored login it replaced, so it is made again — the one second read a connect makes. The
-        # step goes on with the pass (`_Again.step`), so a later pass never re-reads, nor takes the stale failure.
+        # have failed on the stored login it replaced, so it is made again. The step goes on with the pass
+        # (`_Again.step`), so a later pass never takes the stale failure; in a rare race (a login, then another
+        # pass) that pass may read the registry once more.
         step = _Route(step.route)
     resolved = await _resolve_entry(app, facility, ssh_host, details, failed, step)
     if isinstance(resolved, ConnectFacilityResult):
