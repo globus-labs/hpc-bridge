@@ -60,7 +60,7 @@ async def _mep_app(monkeypatch, entry: CatalogEntry | None = None, *, canary: Ca
                         lambda e, *, account: MEPFacility.from_entry(e, account=account or None, client_factory=_Status))
     app = AppCtx(facility=FakeFacility(), profile=Profile())
     _runners(app, canary)
-    res = await server._connect_facility(app, entry.id)
+    res = await server._connect_facility(app, entry.id, route="facility")   # Anvil's seed offers a personal one too
     assert res.phase == "needs_account", res
     return app, res
 

@@ -85,6 +85,7 @@ from .models import (
     Submission,
     UnledgeredJob,
 )
+from .notices.phrases import personal_route_pointer
 
 JOB_ID = re.compile(r"^job-[0-9a-f]{12}$")
 ENV_ID = re.compile(r"^env-[0-9a-f]{12}$")
@@ -1674,9 +1675,9 @@ async def submit_job(app: AppCtx, *, command: Any = None, session_id: str = "def
                      exclude_jobs: Any = None, env: Any = None, agent_id: str = "") -> JobStatus:
     if not _has_login_shape(app):
         return _refused("Jobs mode is SSH-only: a facility multi-user endpoint has no free status or cancel channel "
-                        "for a scheduler job, so hpc-bridge could neither meter nor cancel it. On ALCF, Jobs mode "
-                        "collapses into Campaign (a pilot block with fan-out inside it): use run_batch on the "
-                        "confirmed block.", "mep")
+                        "for a scheduler job, so hpc-bridge could neither meter nor cancel it. Here, many tasks run "
+                        "with run_batch on the confirmed block, or in a drain-only campaign (open_campaign). "
+                        + personal_route_pointer(app), "mep")
     if exclude_jobs is not None and (not isinstance(exclude_jobs, list)
                                      or not all(isinstance(x, str) and NATIVE_ID.fullmatch(x) for x in exclude_jobs)):
         return _refused("exclude_jobs is a list of scheduler job ids (the ones the notice names)")

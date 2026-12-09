@@ -645,7 +645,7 @@ def test_compute_only_wording_names_the_channel_not_the_facility():
     app = _acct_app()
     text = _spend_floor_guidance(app)
     assert "login nodes are outside this channel" in text and "no login node" not in text
-    note = _e(account_required=True).summary().access_note
+    note = _e(account_required=True).summary().routes[0].needs
     assert "no login shape through this channel" in note and "no login node" not in note
 
 

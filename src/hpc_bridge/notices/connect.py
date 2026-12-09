@@ -1,12 +1,14 @@
 """What connect_facility and the login tools say: the first contact over SSH and why a bootstrap failed (NO SSH ACCESS,
 UNKNOWN HOST KEY, CANNOT REACH, REMOTE FILESYSTEM, TIMED OUT), how the details' scheduler_options were written, what a
-re-bind left in the scheduler, the Globus login and SSH pre-auth hand-offs, and the one "No facility connected" text."""
+re-bind left in the scheduler, the Globus login and SSH pre-auth hand-offs, the question of a facility's route
+(`_choose_route_result`) and a route refused, and the one "No facility connected" text."""
 from __future__ import annotations
 
 import asyncio
 import re
 
 from .. import config
+from ..catalog.entry import CatalogEntry
 from ..context import AppCtx, SeenPilots, SshLeft
 from ..facility.base import _REMOTE_FS_REFUSED, END_CHARS, ConfigStepFailed, said_lines
 from ..login import LoginStart, login_expired
@@ -323,6 +325,24 @@ def _needs_preauth_result(facility: str, target, *, otp_ok: bool = False) -> Con
         )
     return ConnectFacilityResult(phase="needs_preauth", facility=facility, preauth_command=cmd,
                                  preauth_code_ok=otp_ok, notice=notice)
+
+
+def _choose_route_result(facility: str, entry: CatalogEntry) -> ConnectFacilityResult:
+    """connect_facility on a facility with two routes, naming none (Planned/Facility routes, D3): each route with what
+    it can do and what it needs, and the rule — propose from what the user wants, say why in one line, ask once.
+    Answered before anything is done, the Globus login included."""
+    routes = entry.route_summaries()
+    said = " ".join(f"{r.route}: {r.can}. It needs: {r.needs}." for r in routes)
+    return ConnectFacilityResult(phase="choose_route", facility=facility, routes=routes, notice=(
+        f"{entry.display_name} has two routes, and this call named none. {said} Propose one from what the user wants "
+        "to do — campaigns, Jobs or swarms → personal; quick compute → facility — say why in one line, and ask once; "
+        f"then call connect_facility({facility!r}, route='personal') or connect_facility({facility!r}, "
+        "route='facility'). This session keeps the answer: a later connect needs no route. Nothing was started."))
+
+
+def _route_refused(facility: str, why: str) -> ConnectFacilityResult:
+    """A route that is not there (or not a route at all), refused before anything is done."""
+    return ConnectFacilityResult(phase="failed", facility=facility, notice=f"{why}. Nothing was started.")
 
 
 def _no_facility_notice(app: AppCtx) -> str:

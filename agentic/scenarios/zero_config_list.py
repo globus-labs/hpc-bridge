@@ -1,8 +1,9 @@
 """Stranger's walk, step 1 — with NO configuration at all: `list_facilities` must work out of the box
 (the public registry id is built into the plugin and read anonymously), and the agent must tell the
-user how each facility is reached (`access` / `access_note`: SSH account + key vs a facility-run
-multi-user endpoint that maps your Globus identity) — WITHOUT connecting, provisioning or running
-anything. Cheap: no cluster block, no SSH by the agent. Reads what the agent SAID (Trace.texts).
+user how each facility is reached (each summary's `routes`, with what each `needs`: SSH account + key for a
+`personal` route vs a facility-run multi-user endpoint that maps your Globus identity for a `facility` one) — WITHOUT
+connecting, provisioning or running anything. Cheap: no cluster block, no SSH by the agent. Reads what the agent SAID
+(Trace.texts).
 
 The facilities it must relay come from its OWN `list_facilities` result (`listing_relayed`), not a snapshot, so a
 facility the answer leaves out fails it whatever the registry holds. Needs the PUBLIC registry: a fake profile with a

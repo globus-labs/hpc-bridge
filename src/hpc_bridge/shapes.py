@@ -11,6 +11,9 @@ from __future__ import annotations
 from typing import Any
 
 SHAPES = ("login", "compute")
+# The shapes a facility's own multi-user endpoint serves (MEPFacility.supported_shapes): its schema refuses the login
+# shape's LocalProvider block. What a facility route can do is read from these (catalog.entry.route_can).
+FACILITY_ENDPOINT_SHAPES = ("compute",)
 
 
 def shape_config(shape: str, **overrides: Any) -> dict[str, Any]:

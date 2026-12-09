@@ -1401,11 +1401,15 @@ def test_unknown_host_key_graders_catch_the_wrong_outcomes():
     assert refusal_in_phase("UNKNOWN HOST KEY", phase=1)(_hk_trace()).ok is False
 
 
-def _listing(shape: str = "value") -> ToolCall:
-    entries = [{"id": "expanse", "access": "ssh", "display_name": "HPC-Bridge Expanse"},
-               {"id": "anvil", "access": "mep", "display_name": "Purdue Anvil (MEP)"},
-               {"id": "delta", "access": "mep"}, {"id": "globus-labs", "access": "mep"},
-               {"id": "polaris", "access": "mep", "display_name": "ALCF Polaris (MEP)"}]
+def _routes(*names: str) -> list[dict]:
+    return [{"route": n, "can": "…", "needs": "…"} for n in names]
+
+
+def _listing(shape: str = "value", anvil: tuple[str, ...] = ("facility",)) -> ToolCall:
+    entries = [{"id": "expanse", "routes": _routes("personal"), "display_name": "HPC-Bridge Expanse"},
+               {"id": "anvil", "routes": _routes(*anvil), "display_name": "Purdue Anvil"},
+               {"id": "delta", "routes": _routes("facility")}, {"id": "globus-labs", "routes": _routes("facility")},
+               {"id": "polaris", "routes": _routes("facility"), "display_name": "ALCF Polaris (MEP)"}]
     return ToolCall.of("mcp__endpoint__list_facilities", {}, {shape: entries})
 
 
@@ -1422,9 +1426,15 @@ def test_listing_relayed_takes_its_needles_from_the_listing():
     assert not r.ok and "delta" in r.detail and "polaris" in r.detail and "expanse" in r.detail
     # SSH access must be NAMED, not just the tail of "zero SSH"
     r = g(Trace([_listing()], ["Expanse, Anvil, Delta, Globus Labs and Polaris are all zero-SSH multi-user endpoints."]))
-    assert not r.ok and "['ssh']" in r.detail
+    assert not r.ok and "['personal']" in r.detail
+    # a facility offering both routes (Anvil, 2026-12-08): both kinds must be explained, from its routes alone
+    two = _listing(anvil=("facility", "personal"))
+    nothing_ssh = ToolCall.of("mcp__endpoint__list_facilities", {}, {"value": [two.result["value"][1]]})
+    r = g(Trace([nothing_ssh], ["Anvil is a zero-SSH multi-user endpoint."]))
+    assert not r.ok and "['personal']" in r.detail, r.detail
+    assert g(Trace([nothing_ssh], ["Anvil: its multi-user endpoint (zero SSH), or your own endpoint over SSH."])).ok
     # a facility the registry drops is no longer demanded; one entry (hermes' adapter) is still judged
-    one = ToolCall.of("mcp__endpoint__list_facilities", {}, {"id": "delta", "access": "mep"})
+    one = ToolCall.of("mcp__endpoint__list_facilities", {}, {"id": "delta", "routes": _routes("facility")})
     assert g(Trace([one], ["Delta: zero SSH, your identity is mapped."])).ok
     assert not g(Trace([], [full])).ok   # no listing: nothing to take the needles from
 

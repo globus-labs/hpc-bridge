@@ -1170,6 +1170,21 @@ class FacilityDetails(BaseModel):
     )
 
 
+# A route into a facility: its own multi-user endpoint, or an endpoint hpc-bridge stands up over SSH.
+RouteName = Literal["facility", "personal"]
+ROUTES: tuple[RouteName, ...] = ("facility", "personal")
+
+
+class RouteSummary(BaseModel):
+    """One route into a facility (Planned/Facility routes): `facility`, the facility's own multi-user endpoint, or
+    `personal`, an endpoint hpc-bridge stands up over SSH. `can`: what works there, read from the route's shapes
+    (catalog.entry.route_can), never a hand label; `needs`: what the user must have to use it."""
+
+    route: RouteName
+    can: str
+    needs: str
+
+
 class ConnectFacilityResult(BaseModel):
     # needs_account: the facility is bound (an SSH facility's login node is up); `block` holds the first block's terms
     # and `allocations` the choices where the facility lists them -> ask the user, then ensure_endpoint_up(account=…).
@@ -1178,7 +1193,9 @@ class ConnectFacilityResult(BaseModel):
     # proposed_facility_details: probed the login node -> `proposed_details` is a draft to confirm
     # with the user, then call again with details=. needs_preauth: the host needs a one-time
     # interactive login (password/MFA) -> relay `preauth_command` for the USER to run in their own
-    # terminal, then call again. unsupported/failed: see notice.
+    # terminal, then call again. choose_route: the facility offers two routes and the call named none -> `routes`
+    # says what each can do and needs; propose one from what the user wants, ask once, then call again with route=.
+    # unsupported/failed: see notice.
     phase: Literal[
         "needs_account",
         "provisioning",
@@ -1186,6 +1203,7 @@ class ConnectFacilityResult(BaseModel):
         "proposed_facility_details",
         "needs_preauth",
         "needs_login",
+        "choose_route",
         "unsupported",
         "failed",
     ]
@@ -1219,6 +1237,8 @@ class ConnectFacilityResult(BaseModel):
     # default queue and its source, the account (or whether one is needed, and where to find it), size and walltime.
     # Nothing is started by connect_facility.
     block: BlockTerms | None = None
+    # phase="choose_route": the facility's routes, each with what it can do and what it needs. Empty otherwise.
+    routes: list[RouteSummary] = []
     notice: str | None = None
 
 

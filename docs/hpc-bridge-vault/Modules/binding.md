@@ -1,7 +1,7 @@
 # binding
 
 > [!abstract] Role
-> How a machine is REACHED: build the `Facility` for a catalog entry (`_facility_from_entry` → an SSH `SlurmFacility` with login name from `~/.ssh/config`, key, ControlMaster, login-node pin and the endpoint's login node by hostname — `login_node`, which the teardown's steps check, [[facility-remote]] — or a `MEPFacility`), the runtime catalog (`make_catalog` → the public registry, read anonymously unless a Search-scoped login exists), the startup-pin path (`make_facility`, `_catalog_facility`), the no-facility default (`_default_local_facility`), the session/BYO helpers (`_entry_from_details` — its scheduler_options written as directives first — and `_entry_from_written`, which [[connect]] calls on details it has written once itself and said back, `_session_endpoint_name`, `_facility_store`, `_resolve_scratch_root`).
+> How a machine is REACHED: build the `Facility` for one route's catalog entry (`_facility_from_entry` → an SSH `SlurmFacility` with login name from `~/.ssh/config`, key, ControlMaster, login-node pin and the endpoint's login node by hostname — `login_node`, which the teardown's steps check, [[facility-remote]] — or a `MEPFacility`), the runtime catalog (`make_catalog` → the public registry, read anonymously unless a Search-scoped login exists), the startup-pin path (`make_facility`, `_catalog_facility`, which picks a route: `HPC_BRIDGE_ROUTE`), the no-facility default (`_default_local_facility`), the session/BYO helpers (`_entry_from_details` — its scheduler_options written as directives first — and `_entry_from_written`, which [[connect]] calls on details it has written once itself and said back, `_session_endpoint_name`, `_facility_store`, `_resolve_scratch_root`).
 
 Split step 5 (2026-09-03). **The patch-target rule:** every caller — in [[server]] and in this module — goes through the owning module's attribute (`binding.make_catalog()`, `binding._facility_from_entry(…)`, `config._control_settings()`), and tests patch `binding.<name>` / `config._control_settings`, never `server.<name>`. Re-exports from `server` remain for imports only. This is the trap the code-quality review warned about: a name re-exported from `server` but patched there does not reach a caller that resolved it elsewhere.
 
@@ -13,6 +13,22 @@ Split step 5 (2026-09-03). **The patch-target rule:** every caller — in [[serv
 
 `_entry_from_details` carries `FacilityDetails.partitions` into the session entry's `Defaults.partitions`, so a
 bring-your-own facility's profile knows what each partition hands out ([[Resource requests]]).
+
+**One route per facility built (2026-12-08, [[Facility routes]]).** `_facility_from_entry` takes one route's entry
+(`CatalogEntry.route`): every caller passes one — [[connect]]'s chosen route, the startup pin's, and [[earlier]]'s
+`_facility`, which rebuilds from the entry a block's record carries (the bound route's, so a personal route's record
+rebuilds its SSH facility and a facility route's its `MEPFacility`). A top-level `ssh_host` beside `compute_mep_uuid`
+is refused by the schema now, so "MEP wins" no longer arises. **The startup pin picks a route:** `_catalog_facility`
+resolves `HPC_BRIDGE_MACHINE`, then takes `full.route(config.route() or full.routes()[0])` — `HPC_BRIDGE_ROUTE` (`facility` |
+`personal`), unset the facility route where the entry offers one (as a pin of Anvil always was), else its one route; a
+route the entry does not offer fails the pin, naming the routes it has. `_PINNED_ENTRY` holds the route's entry, so
+`pinned_id()` is the route's id (`anvil-personal` for a personal pin) and `context.facility_key` follows it.
+`offer_of(full, route)` is the facility id a facility route points at for its personal route; the pin keeps it in
+`_PINNED_OFFER` and `pinned_offer()` hands it to `lifespan` (`AppCtx.personal_route`). The presets
+(`_names_machine`): the facility route's id is the machine's, so it is always named (and a facility endpoint never
+takes the partition preset); the personal route (`anvil-personal`) is named only when it is the pinned route, through
+the subject `_PINNED` records — a connect to it under a facility-route pin goes without the presets, and its notice
+says so (`_unapplied_presets_note`).
 
 ## See also
 [[server]] · [[Facility catalog]] · [[facility-remote]] · [[facility-mep]] · [[state]] · [[config]]

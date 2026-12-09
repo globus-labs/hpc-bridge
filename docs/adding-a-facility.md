@@ -4,12 +4,17 @@ The facility registry is public, curated data: a Globus Search index the plugin 
 fresh install can list facilities with no login. The plugin never writes to it. Executable configuration
 (the `env_setup` shell line, endpoint UUIDs) is an injection vector, so new machines arrive by review.
 
-1. Copy a seed under `src/hpc_bridge/catalog/seed/`: `anvil.yaml` for an **SSH-bootstrap** facility
-   (hpc-bridge stands up a personal endpoint on the login node), or `globus-cluster.yaml` for a
-   **facility-run multi-user endpoint** (zero SSH: `compute_mep_uuid`, no `ssh_host`, `$HOME`-relative
-   scratch, a version-pinned `env_setup`).
+1. Copy a seed under `src/hpc_bridge/catalog/seed/`: `sdsc-expanse.yaml` for an **SSH-bootstrap** facility
+   (hpc-bridge stands up a personal endpoint on the login node: `ssh_host` at the top level), or
+   `globus-cluster.yaml` for a **facility-run multi-user endpoint** (zero SSH: `compute_mep_uuid`, no `ssh_host`,
+   `$HOME`-relative scratch, a version-pinned `env_setup`). A facility reached **both ways** offers two routes in
+   one entry, as `anvil.yaml` does: the multi-user endpoint at the top level and the SSH side in a `personal:`
+   block (`ssh_host`, `auth_method`, `allocation`, `compute`, `defaults` merged over the entry's, and `verified_on`
+   once a live free check has proved it). A top-level `ssh_host` beside `compute_mep_uuid` is refused.
 2. Fill in the scheduler, network interface, `env_setup`, scratch root, defaults and `last_validated`,
-   then run `python -m pytest tests/test_catalog_bundled.py -q`; the schema validates the seed. For an
+   then run `python -m pytest tests/test_catalog_bundled.py tests/test_facility_routes.py -q`; the schema
+   validates the seed, each route on its own (the client drops a `personal:` block it cannot read, and the ingest
+   refuses one). For an
    SSH facility with no endpoint installed, use the line hpc-bridge itself proposes:
    `python -c "from hpc_bridge.facility.endpoint_venv import short_env_setup; print(short_env_setup())"`,
    with any site `module load …; ` in front. It only activates hpc-bridge's own environment; hpc-bridge builds and

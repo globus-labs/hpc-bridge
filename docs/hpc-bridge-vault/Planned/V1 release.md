@@ -48,6 +48,9 @@ Live state, gotchas, and how-to-run: `HANDOFF.md` (repo root). M1 design: [[Endp
 CHANGELOG.md written; plugin/project version 0.1.1 (0.1.0 was what the marketplace served during development — Claude Code only updates an installed plugin when the manifest version changes); README status 'Public beta'; tag `v0.1.1-beta.1`. **0.1.2 / `v0.1.2-beta.1`** followed the same day: the in-session one-time code ([[MFA and interactive SSH auth]], update section) and the three facilities from the ACCESS campaign ([[MEP facilities survey]]). Remaining for V1 proper: the org transfer and the production registry index (one coordinated release), the beta feedback round, then a third review round on what test users hit.
 
 ## Registry shape (2026-09-04)
+> [!note] Superseded 2026-12-08 by [[Facility routes]]
+> An entry now offers up to two routes into one facility: the facility's multi-user endpoint and a personal endpoint over SSH (a `personal:` block). Anvil's SSH side comes back as its personal route (from `tests/catalog_fixtures/anvil-ssh.yaml`), the agent proposes a route by what the user wants to do, and the user confirms. The ids and the subject renames below stand.
+
 Decision: the registry encourages facility multi-user endpoints over SSH. Anvil is ONE entry, `anvil`, backed by its MEP (the SSH entry left the index; the known-good SSH config survives as `tests/catalog_fixtures/anvil-ssh.yaml`, and Anvil over SSH remains a bring-your-own path). The Globus Labs cluster's id is `globus-labs` (was `globus1`: the id names the facility, not the machine's hostname). Only ids resolve in the index — seed `aliases` are honoured by the bundled loader alone — so the old subjects `globus:globus1` and `purdue:anvil-mep` were deleted with the new `hpc-bridge-catalog --delete-subject`. `expanse`, `delta`, `globus-labs`, `anvil`: four entries.
 
 ## Post-review actions (2026-09-05)

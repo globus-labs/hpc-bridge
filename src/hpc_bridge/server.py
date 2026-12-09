@@ -161,7 +161,7 @@ from .notices.outcomes import (
     _shape_reject_outcome,
     _with_submission_notice,
 )
-from .notices.phrases import _hpc_bridge_error, _idle_window_text, _skipped_end
+from .notices.phrases import _hpc_bridge_error, _idle_window_text, _skipped_end, personal_route_pointer
 from .notices.spend import (
     _dropped_term_notice,
     _needs_account_notice,
@@ -242,6 +242,7 @@ async def lifespan(server: FastMCP) -> AsyncIterator[AppCtx]:
         # the startup pin's default terms (registry or preset; recorded only by a pin that succeeded); None unpinned
         terms_origin=binding._PINNED_ORIGIN.get(config.machine() or ""),
         pinned_machine=binding.pinned_id(),   # its facility key, however HPC_BRIDGE_MACHINE spelled it
+        personal_route=binding.pinned_offer(),   # a pinned facility endpoint's personal route, where it has one
         reach=REACH,
     )
     try:
@@ -1315,22 +1316,31 @@ async def list_facilities(query: str = "") -> list[CatalogSummary]:
 
 
 async def _connect_facility(
-    app: AppCtx, facility: str, ssh_host: str | None = None, details: FacilityDetails | None = None
+    app: AppCtx, facility: str, ssh_host: str | None = None, details: FacilityDetails | None = None,
+    route: str | None = None,
 ) -> ConnectFacilityResult:
     """The connect flow lives in connect.py; this wrapper injects the login-shape runner (resolved from
     this module at call time, so a test that patches server._run_shell reaches the allocation listing). At bind, the
     swarms' loop starts (swarm_nodes.ensure_loop: it reconciles every swarm an earlier process left, any facility)."""
-    res = await connect._connect_facility(app, facility, ssh_host, details, run_login=_login_runner(app))
+    res = await connect._connect_facility(app, facility, ssh_host, details, route=route, run_login=_login_runner(app))
     swarm_nodes.ensure_loop(app)
     return res
 
 
 async def connect_facility(
-    facility: str, ctx: Context, ssh_host: str | None = None, details: FacilityDetails | None = None
+    facility: str, ctx: Context, ssh_host: str | None = None, details: FacilityDetails | None = None,
+    route: Literal["facility", "personal"] | None = None,
 ) -> ConnectFacilityResult:
     """Select an HPC facility and bring up its (free) login node, and state the terms its first billed block would
     start on (`block`: the default queue and its source, whether an account is needed and where to find it, size and
     walltime) — nothing is billed here.
+
+    **A facility may offer two routes** (list_facilities' `routes`): `route="facility"`, its own multi-user endpoint
+    (zero SSH, compute only: campaigns drain-only, no Jobs, swarms or free login commands), or `route="personal"`, an
+    endpoint hpc-bridge stands up over SSH (everything). With two routes and no `route`, it answers
+    phase="choose_route" and does nothing else: propose one from what the user wants (campaigns, Jobs, swarms →
+    personal; quick compute → facility), ask once, then call again with route=. The session keeps the answer. A facility
+    with one route needs none.
 
     **This is the ENTRY POINT for reaching any facility — ALWAYS call it first** (before login_shell,
     and before reasoning about SSH/Duo yourself): it decides whether SSH is even needed. Don't
@@ -1358,7 +1368,7 @@ async def connect_facility(
     interactive login (password/MFA) — relay its `preauth_command` for the user to run in THEIR OWN
     terminal; never handle the secret. neither ssh_host nor details ⇒ needs_facility_details."""
     app = ctx.request_context.lifespan_context
-    return await _heartbeat(ctx, _connect_facility(app, facility, ssh_host=ssh_host, details=details),
+    return await _heartbeat(ctx, _connect_facility(app, facility, ssh_host=ssh_host, details=details, route=route),
                             "connect_facility")
 
 
@@ -3452,7 +3462,8 @@ async def _login_shell(app: AppCtx, command: str, agent: Agent = IMPLICIT) -> Lo
             exit_code=1,
             notice="This facility is a compute-only multi-user endpoint: there is no SSH and no login "
             "node to shell into (the facility maps your Globus identity to a local account over "
-            "AMQP). Use run_shell(shape='compute') — the block stays warm between calls.",
+            "AMQP). Use run_shell(shape='compute') — the block stays warm between calls. "
+            + personal_route_pointer(app),
         )
     if login_exec is None:
         return LoginShellResult(exit_code=1, notice=_no_facility_notice(app))

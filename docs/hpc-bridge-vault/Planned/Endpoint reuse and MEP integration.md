@@ -5,13 +5,16 @@
 
 ## The reuse ladder
 
-Three ways to reach a warm compute channel, best-first — each removes more SSH:
+Three ways to reach a warm compute channel — each removes more SSH:
 
 | Tier | Mechanism | SSH cost | Status |
 |---|---|---|---|
 | 1. **Facility MEP** | submit a UEP config to a facility's multi-user (identity-mapped) manager UUID | **none, ever** | **Phase 2 M1 — SHIPPED** ([#41](https://github.com/globus-labs/hpc-bridge/issues/41)): `MEPFacility`, catalog-driven; globus1 live |
-| 2. **Our online endpoint** | reattach to an already-running `hpc-bridge-<ssh_host>` by name (`hpc-bridge-<id>` for a curated seed) | none after the first bootstrap | **Phase 1 — SHIPPED** ([#20](https://github.com/globus-labs/hpc-bridge/issues/20)): signal surfaced + inter-agent chain test |
+| 2. **Our online endpoint** | reattach to an already-running `hpc-bridge-<ssh_host>` by name (`hpc-bridge-<id>` for a curated seed; `hpc-bridge-<id>-personal` for a facility's personal route) | none after the first bootstrap | **Phase 1 — SHIPPED** ([#20](https://github.com/globus-labs/hpc-bridge/issues/20)): signal surfaced + inter-agent chain test |
 | 3. **SSH bootstrap** | SSH in once, start our own personal manager | one bootstrap (~2 auths) | built — the current default |
+
+> [!note] Tier 1 is a route the user picks, not a rung above the others (2026-12-08, [[Facility routes]])
+> A facility's multi-user endpoint is compute only (no login shape: campaigns drain-only, no Jobs or swarms, a stop that never cancels), so "best-first" no longer holds across the board. A registry entry offers up to two **routes**: `facility` (tier 1) and `personal` (tiers 2–3: our online endpoint before any SSH, then the bootstrap — unchanged). `connect_facility` asks which (`choose_route`) when the facility offers both; the agent proposes one from what the user wants to do (campaigns, Jobs, swarms → personal; quick compute → facility) and the user confirms. Within the personal route the ladder runs as before.
 
 ## Two senses of "MEP" — don't conflate them
 

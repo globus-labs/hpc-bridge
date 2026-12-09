@@ -1,7 +1,10 @@
 # src/hpc_bridge/catalog/seed/anvil.yaml
-# Curated Anvil (Purdue/ACCESS) — reached through its facility-run multi-user endpoint ONLY (decision 2026-09-04:
-# the registry encourages the MEP over SSH; the retired SSH-bootstrap entry lives on as the known-good BYO
-# reference in tests/catalog_fixtures/anvil-ssh.yaml). Anvil over SSH is still possible as bring-your-own.
+# Curated Anvil (Purdue/ACCESS) — two routes into one facility (Planned/Facility routes, decided 2026-12-08; this
+# supersedes the 2026-09-04 decision that kept the multi-user endpoint only):
+#   - facility: its facility-run multi-user endpoint, the top-level fields below (zero SSH, compute only);
+#   - personal: an endpoint hpc-bridge stands up over SSH, the `personal:` block (everything works), built from the
+#     entry retired on 2026-09-04 (tests/catalog_fixtures/anvil-ssh.yaml, validated live 2026-06-03). It has no
+#     `verified_on` yet: the live free check (bootstrap; sinfo, mybalance; teardown) fills it in.
 
 # Anvil's facility-run MULTI-USER endpoint (deployed; described in Purdue's GlobusWorld 2025 talk, not in the
 # RCAC user docs). Zero SSH: the facility maps the user's ACCESS identity to their x-… account. Its schema is
@@ -9,11 +12,11 @@
 # constraint, exclusive, min/max/init_blocks, nodes_per_block, scheduler_options, resource_specification,
 # worker_init, endpoint_setup, venvs_dir, requirements — everything else is dropped at attach. Its default
 # worker_init installs the worker at the CLIENT's SDK version; we pin the facility's ({gce_version}).
-- id: anvil                       # the registry's ONE Anvil entry: the multi-user endpoint (the SSH entry was retired 2026-09-04)
+- id: anvil                       # the registry's ONE Anvil entry: its facility route here, its personal route below
   facility_key: purdue
   facility: "Purdue / ACCESS"
-  description: "Anvil via its multi-user endpoint — zero SSH; the Slurm account is your ACCESS project id (e.g. cis250223; -gpu for GPU)"
-  display_name: "Purdue Anvil (MEP)"
+  description: "Anvil — its multi-user endpoint (zero SSH, compute only) or your own endpoint over SSH; the Slurm account is your ACCESS project id (e.g. cis250223; -gpu for GPU)"
+  display_name: "Purdue Anvil"
   aliases: [anvil-mep, anvil-multi-user, anvil.rcac.purdue.edu]
   compute_mep_uuid: 5aafb4c1-27b2-40d8-a038-a0277611868f
   ssh_host: null
@@ -73,4 +76,24 @@
     template_sha256: "465bc5f8dd3b2ee0c3468c622577aeccedecd434349236bc598433e6a99c41e3"
     config_sha256: "78d03993c6455975f8ef4f705cde1b3a5c16019575794cbef69e6396c7b85eaa"
     worker: "py3.13.12 dill0.3.9 parsl2026.10.5 on a007.anvil.rcac.purdue.edu"
+  # The PERSONAL route: an endpoint hpc-bridge stands up over SSH on Anvil's login node, its own id `anvil-personal`
+  # (endpoint `hpc-bridge-anvil-personal`), so its ledger records, envelopes and spend never mix with the facility
+  # route's. From the retired SSH entry (tests/catalog_fixtures/anvil-ssh.yaml); client-side {venv}/{user} resolve at
+  # the bootstrap. `defaults` are merged over the entry's above (the partitions there inherited; `extra`, the facility
+  # template's own keys, left with the facility route). No `verified_on` until the live free check has run.
+  personal:
+    ssh_host: anvil.rcac.purdue.edu
+    auth_method: ssh-key
+    allocation: {command: mybalance, parser: mybalance}
+    compute:
+      scheduler: slurm
+      interface: ib0
+      env_setup: "module load anaconda/2024.02-py311 && source {venv}/bin/activate"
+      scratch_root: "/anvil/scratch/{user}/.hpc-bridge"
+    defaults:
+      partition: debug
+      walltime: "00:30:00"
+      max_workers_per_node: 2
+      nodes_per_block: 1
+      max_blocks: 1
 

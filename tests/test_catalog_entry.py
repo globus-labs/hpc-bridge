@@ -56,16 +56,18 @@ def test_summary_is_agent_safe_subset():
     assert not hasattr(s, "env_setup")
     assert set(CatalogSummary.model_fields) == {
         "subject", "id", "facility", "description", "display_name",
-        "provenance", "last_validated", "access", "access_note", "scheduler",
+        "provenance", "last_validated", "routes", "scheduler",
     }
-    assert s.access == "ssh" and "anvil.rcac.purdue.edu" in s.access_note and s.scheduler == "slurm"
+    assert [r.route for r in s.routes] == ["personal"] and s.scheduler == "slurm"
+    assert "anvil.rcac.purdue.edu" in s.routes[0].needs
 
 
 def test_summary_says_how_a_mep_facility_is_reached():
     from tests.fakes import fake_mep_entry
     s = fake_mep_entry().summary()
-    assert s.access == "mep" and "identity mapped" in s.access_note and "NO ACCOUNT" in s.access_note
-    assert "only attaches" in s.access_note  # walk finding: the agent promised a login node + allocation list
+    (r,) = s.routes
+    assert r.route == "facility" and "identity mapped" in r.needs and "NO ACCOUNT" in r.needs
+    assert "only attaches" in r.needs  # walk finding: the agent promised a login node + allocation list
     assert "da3df250" not in s.model_dump_json()  # still no raw UUIDs
 
 
@@ -92,11 +94,12 @@ def test_mep_only_entry_rejects_client_side_templating():
             CatalogEntry.model_validate(_entry(
                 ssh_host=None, compute_mep_uuid=VALID_UUID, compute={**_MEP_COMPUTE, field: bad},
             ))
-    # an entry that ALSO has ssh_host is still CONSUMED as a MEP (MEP wins in _facility_from_entry), so
-    # client-side templating is rejected there too (review 2026-09-03: it shipped literally to the worker)
-    with pytest.raises(ValidationError, match="client-side templating"):
-        CatalogEntry.model_validate(_entry(compute_mep_uuid=VALID_UUID))  # default fixture uses {user}/{venv}
-    CatalogEntry.model_validate(_entry(compute_mep_uuid=VALID_UUID, compute=_MEP_COMPUTE))  # worker-side forms: fine
+    # an entry with a top-level ssh_host AS WELL is refused since facility routes (2026-12-08): nothing ever reached its
+    # SSH side, and client-side templating had shipped literally to the worker from one (review 2026-09-03). The SSH
+    # route goes in a `personal:` block (tests/test_facility_routes.py).
+    for compute in (_entry()["compute"], _MEP_COMPUTE):
+        with pytest.raises(ValidationError, match="personal"):
+            CatalogEntry.model_validate(_entry(compute_mep_uuid=VALID_UUID, compute=compute))
 
 
 def test_entry_without_reach_rejected():

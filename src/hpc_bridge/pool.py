@@ -74,7 +74,7 @@ from .models import (
     EnvelopeInfo,
     EnvelopeRequest,
 )
-from .notices.phrases import _skipped_end
+from .notices.phrases import _skipped_end, personal_route_pointer
 from .scheduler_ops import _GC_DIR, _release_cmd, _scope_sh
 from .terms import block_size
 
@@ -1102,7 +1102,7 @@ def _facility_plan(app: AppCtx, spec: PoolSpec, deadline: float, backstop: str |
              + (f", each charged at least the queue's {min_h:g} h minimum" if min_h else "") + f"; {ends}{pinned}")
     binds = (FACILITY_BINDS + " Drain-only: a facility endpoint gives hpc-bridge no channel to its scheduler, so it "
              "cannot read or end this pool's blocks — a drain stops admission and each block ends by itself; "
-             + _drain_words(fit.drain_s) + ".")
+             + _drain_words(fit.drain_s) + ". " + personal_route_pointer(app))
     account = fit.runtime.get("account") or None
     terms = CampaignTerms(
         facility=jobs.facility_key(app), scheduler=fit.scheduler, account=account, partition=partition,
@@ -1271,7 +1271,8 @@ async def open_campaign(app: AppCtx, *, pool: Any = None, envelope: Any = None, 
     if facility and req.at_deadline == "abort":
         return _refused("invalid", "Refused, nothing was opened: at_deadline 'abort' cannot be done on a facility "
                                    "endpoint (hpc-bridge has no channel to its scheduler, so nothing here can end the "
-                                   "pool): send at_deadline 'drain' — the campaign stops admitting at its deadline.")
+                                   "pool): send at_deadline 'drain' — the campaign stops admitting at its deadline. "
+                                   + personal_route_pointer(app))
     led = _led(app)
     account = spec.account or warmth._seed_uec(app, "compute", session_size=False).get("account") or None
     mine, orphan = jobs.find_envelope(app, account)
@@ -2387,9 +2388,12 @@ async def cancel_campaign(app: AppCtx, cid: str, mode: str = "drain") -> CancelR
         return CancelResult(id=cid, status="refused", mode=mode,  # type: ignore[arg-type]
                             notice=f"no campaign {cid} in the ledger")
     if mode == "abort" and camp["state"] in ("open", "paused") and channel_for(app, camp) is None:
+        # a facility endpoint's pool can never be aborted: where one can, said, while a facility endpoint is bound (a
+        # campaign stays on the endpoint it started on)
+        lifted = " " + personal_route_pointer(app) if _facility_pool(camp) and not _has_login_shape(app) else ""
         return CancelResult(id=cid, status="refused", mode=mode,  # type: ignore[arg-type]
                             notice=(f"Refused, nothing was changed: {cid} is drain-only here — {_NO_CHANNEL}. "
-                                    f"cancel('{cid}', 'drain') admits nothing more."))
+                                    f"cancel('{cid}', 'drain') admits nothing more.{lifted}"))
     dropped = 0
     async with app.lock:   # admission stops FIRST, under the lock, before anything is released (§5)
         camp = led.campaign(cid) or camp

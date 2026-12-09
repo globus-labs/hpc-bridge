@@ -592,10 +592,19 @@ class AppCtx:
     # warm login shape proves THIS config only: connect._commit_proven_facility commits a pending details= only while
     # the session's config for the machine is still this one (review round 4: one another connect's details= put in its
     # place, while this binding came up, was cached as PROVEN without ever running).
+    # Always ONE route's entry (CatalogEntry.route): a personal route's carries its own id (`<id>-personal`).
     bound_entry: CatalogEntry | None = None
     # The catalog id the startup pin resolved to (HPC_BRIDGE_MACHINE by its id, its subject or an alias; set by lifespan
     # from binding.pinned_id), the facility key of a pinned binding (`facility_key`). None: no pin, or one that failed.
     pinned_machine: str | None = None
+    # The facility id whose personal route the bound facility endpoint points at (connect's bind, or lifespan's from
+    # binding.pinned_offer): the bound route is that facility's own multi-user endpoint and the registry offers an
+    # endpoint over SSH beside it. The limit a facility endpoint states names it
+    # (notices.phrases.personal_route_pointer). None: no such route, or another binding.
+    personal_route: str | None = None
+    # The route the user chose for a facility this session (registry id -> "facility" | "personal"): a later connect
+    # that names none takes it instead of asking again (connect._route_step); an explicit route replaces it.
+    route_chosen: dict[str, str] = field(default_factory=dict)
     # The facility id the LAST connect_facility answered with proposed_facility_details (a draft config, nothing bound).
     # While no facility is bound, the "No facility connected" notice tells the agent to FINISH that connect with
     # details=… rather than start over. Every connect_facility clears it first; only a new proposal sets it again.

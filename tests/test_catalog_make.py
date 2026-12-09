@@ -112,5 +112,6 @@ def test_make_catalog_local_file_seam_replaces_the_registry(monkeypatch, tmp_pat
     assert isinstance(cat, BundledCatalog)
     import asyncio
     e = asyncio.run(cat.get("fake-mep"))
-    assert e is not None and e.compute_mep_uuid == "11111111-2222-3333-4444-555555555555" and e.summary().access == "mep"
+    assert e is not None and e.compute_mep_uuid == "11111111-2222-3333-4444-555555555555"
+    assert [r.route for r in e.summary().routes] == ["facility"]
     monkeypatch.delenv("HPC_BRIDGE_CATALOG_FILE")

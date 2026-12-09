@@ -91,15 +91,19 @@ async def test_bundled_missing_path_is_empty_not_crash(tmp_path):
 
 
 async def test_default_bundled_catalog_has_anvil_as_its_multi_user_endpoint():
-    # decision 2026-09-04: ONE Anvil entry, the facility MEP (the registry encourages the MEP over SSH)
+    # ONE Anvil entry. Its top level is the facility MEP (decision 2026-09-04); since 2026-12-08 (Planned/Facility
+    # routes, superseding the MEP-only registry shape) it offers a personal route beside it, in a `personal:` block
     c = BundledCatalog()  # default packaged seed dir
     anvil = await c.get("purdue:anvil")
     assert anvil is not None and anvil.id == "anvil"
     assert anvil.compute_mep_uuid == "5aafb4c1-27b2-40d8-a038-a0277611868f"
     assert anvil.ssh_host is None and anvil.allocation is None and anvil.account_required is True
     assert anvil.compute.worker_version == "client"
+    assert anvil.routes() == ("facility", "personal")
+    assert anvil.route("facility").personal is None and anvil.route("personal").id == "anvil-personal"
     assert (await c.get("anvil-mep")).id == "anvil"  # the retired id still resolves in the bundled loader
     assert await c.get("purdue:anvil-mep") is None  # but is no entry of its own
+    assert await c.get("anvil-personal") is None    # nor is a route: connect_facility('anvil', route='personal')
 
 
 # --- the real globus1 MEP seed: must keep producing the admin-verified UEC ----------------------

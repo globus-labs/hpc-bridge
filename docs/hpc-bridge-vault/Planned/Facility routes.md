@@ -1,7 +1,7 @@
 # Facility routes: the facility's endpoint, or your own
 
 > [!abstract] In one line
-> A registry entry can offer two routes into one facility: the facility's own multi-user endpoint (no SSH, compute only) and a personal endpoint hpc-bridge stands up over SSH (everything works). The agent proposes a route from what the user wants to do, and the user confirms. Decided 2026-12-08 (maintainer); being built on branch `feat/facility-routes`.
+> A registry entry can offer two routes into one facility: the facility's own multi-user endpoint (no SSH, compute only) and a personal endpoint hpc-bridge stands up over SSH (everything works). The agent proposes a route from what the user wants to do, and the user confirms. Decided 2026-12-08 (maintainer); **built** on branch `feat/facility-routes` (below, "As built"). **Pending:** the live free checks (D6) and the seed's ingest, both with the maintainer's OK.
 
 ## Why
 
@@ -90,6 +90,22 @@ One helper, in [[notices]], gives the pointer on a facility endpoint. When the b
 - **The check is run by hand.** `agentic/registry_reprove.py` refuses SSH entries, since it needs the user's credentials. The check's date goes in `personal.verified_on`.
 - **Allocation listings stay where a parser exists:** Anvil's `mybalance`. Polaris's `sbank` and Delta's listing are follow-ups.
 - **Publishing the index is outward-facing.** The seeds are ingested after merge, with the maintainer's OK.
+- **Status (2026-12-08):** Anvil's `personal:` block is in the seed, from the retired entry, with no `verified_on` — its free check is pending. Delta's and Polaris's wait for their probes. A probe of a registry facility runs under a name of your own (`connect_facility('delta-probe', ssh_host=…)`): a connect naming the registry's id reaches the registry's entry, whatever `ssh_host` it gives.
+
+## As built (2026-12-08)
+
+The design above is built as written; `tests/test_facility_routes.py` proves it (62 tests, red on fc34f00), and the implemented notes are ground truth: [[Facility catalog]] ("Routes"), [[connect]] ("Which route into a facility"), [[binding]], [[earlier]], [[notices]] (`personal_route_pointer`). What the design left open, and how it was settled:
+
+- **A top-level `ssh_host` beside `compute_mep_uuid` is refused** (`_reachable`): the SSH side of a facility endpoint's entry goes in `personal:`. No published entry had both. A `personal:` block on an entry reached only over SSH is refused too.
+- **The `personal:` block is read leniently**, as `worker_env` and `verification` are: a block this client cannot read, or whose route breaks a rule, costs the facility that route, never the entry (`_personal_route_holds`); the ingest refuses it (`personal_raw_problems`). Older plugins ignore the key and keep the facility route.
+- **The personal route's `defaults`** are the entry's, minus `extra` (the facility template's own keys), with the block's over them; `partitions` inherited. Its `display_name` is its endpoint name (`hpc-bridge-<id>-personal`), as a bring-your-own entry's is; its `verification` (the facility endpoint's) is not carried.
+- **Ids:** the personal route is `<id>-personal` (subject `<key>:<id>-personal`); the facility route keeps the entry's id. `facility_key`, the ledger's recorded entry, envelopes, spend and the endpoint name follow the bound route's entry. `earlier._of_session` matches the bound or pinned route's subject exactly, so a personal pin never claims the facility route's records (whose id is the machine's).
+- **The startup pin:** `HPC_BRIDGE_ROUTE` (`facility` | `personal`); unset, the facility route where there is one (what a pin of Anvil always was). A route not offered fails the pin, naming the routes. The presets belong to the pinned route.
+- **choose_route reads the registry before the login gate** — anonymously, as `list_facilities` does (`_make_search_client` never prompts) — and hands its answer to the ladder, so it is read once. This changed the invariant "no registry read before the gate" (the review MERGE-BLOCKER it came from was the SDK's own login on `Client()`, gone since `do_version_check=False`); the gate still precedes every other step.
+- **The session keeps the user's choice** (`AppCtx.route_chosen`, by registry id), so a later connect without `route` — after a `needs_login`, a pre-auth, a reconnect — is not asked again; an explicit route replaces it.
+- **The pointer with no personal route** says to bring the cluster as your own *under a name of your own*: a connect naming the registry's id reaches the registry's entry whatever `ssh_host` it gives (the design's `connect_facility(ssh_host=…)` alone would have attached the facility endpoint again).
+- **`can`** is `route_can(shapes)`: `MEPFacility.supported_shapes` is `shapes.FACILITY_ENDPOINT_SHAPES`, which a facility route's `can` reads; a login shape reads as everything.
+- `agentic/registry_reprove.py` and `mep_live_check.py` prove a seed's facility route (`entry.route("facility")`); `catalog/health.py` checks each route on its own.
 
 ## Out of scope
 
@@ -99,6 +115,8 @@ One helper, in [[notices]], gives the pointer on a facility endpoint. When the b
 - Personal routes for Expanse (already one) and globus-labs (a testbed).
 
 ## Docs to update when built
+
+Done on the branch (2026-12-08), with the skill's "Choosing a route", `commands/hpc-connect.md`, the module notes touched and the CHANGELOG.
 
 - [[Facility catalog]], including its stale index box (`purdue:anvil ← anvil.yaml (SSH-bootstrap…)`).
 - [[MEP & templated endpoints]] and [[Discovery today]].

@@ -1,11 +1,13 @@
 """The connect flow (split step 10, 2026-09-03): bind a facility and bring up its free login shape.
 
-`_connect_facility` is the entry point the agent drives (`_connect`, one function per step): the Globus login gate
-FIRST (`_login_gate`, before the registry read and any SSH), then the resolution ladder (`_resolve_entry`) — explicit
-details this session → the registry → the local BYO cache → the SSH probe (`_propose_or_ask`, which proposes a config
-for the user to confirm) — then the switch of shapes/state to the bound facility (`_rebind`), the attach
-(`_connect_mep`, identity-blind) or the bootstrap (`_bring_up_login`), and the allocation listing over the login shape
-(`_finish`). `_commit_proven_facility` writes a BYO
+`_connect_facility` is the entry point the agent drives (`_connect`, one function per step): the facility's route
+FIRST (`_route_step`: a facility with two routes and none named answers choose_route — read from the registry
+anonymously, as list_facilities reads it, before the login and any SSH; Planned/Facility routes), then the Globus login
+gate (`_login_gate`, before any other registry read and any SSH), then the resolution ladder (`_resolve_entry`) —
+explicit details this session → the registry → the local BYO cache → the SSH probe (`_propose_or_ask`, which proposes
+a config for the user to confirm) — then the route's own entry (`_settle_route`, `CatalogEntry.route`), the switch of
+shapes/state to the bound facility (`_rebind`), the attach (`_connect_mep`, identity-blind) or the bootstrap
+(`_bring_up_login`), and the allocation listing over the login shape (`_finish`). `_commit_proven_facility` writes a BYO
 config to the local cache only once the login-shape canary has answered; `_drop_failed_details` drops one whose
 bring-up failed on the login node before that, so a connect without details resolves the facility afresh instead of
 running it again; `_drop_cached_config` drops a config read from the cache whose bring-up failed or handed off, so the
@@ -25,7 +27,7 @@ import time
 from dataclasses import dataclass
 
 from . import binding, config, earlier, login_gate, reach, warmth
-from .catalog.entry import CatalogEntry, facility_id_problem
+from .catalog.entry import CatalogEntry, facility_id_problem, route_can
 from .catalog.parsers import PARSERS
 from .context import (
     DEFAULT_SHAPE,
@@ -36,6 +38,7 @@ from .context import (
     SshLeft,
     _facility_shapes,
     _has_login_shape,
+    _supported_shapes,
     facility_key,
 )
 from .cost import spend_unit, spend_words
@@ -52,16 +55,18 @@ from .facility.remote import (
     offers_one_time_code,
 )
 from .lifecycle import EndpointState, ProvisionResult, ensure_warm
-from .models import BlockTerms, ConnectFacilityResult, FacilityDetails, SpendUnit, validate_host
+from .models import ROUTES, BlockTerms, ConnectFacilityResult, FacilityDetails, SpendUnit, validate_host
 from .notices.connect import (
+    _choose_route_result,
     _directive_note,
     _explain_provision_error,
     _first_contact_note,
     _needs_login_result,
     _needs_preauth_result,
+    _route_refused,
     _ssh_left_note,
 )
-from .notices.phrases import _hpc_bridge_error, _left_block_clause
+from .notices.phrases import _hpc_bridge_error, _left_block_clause, personal_route_pointer
 from .notices.spend import _connect_terms_note, _unapplied_presets_note
 from .scheduler_ops import LoginRunner
 from .terms import block_terms
@@ -353,21 +358,25 @@ def _next_block_terms(app: AppCtx) -> BlockTerms | None:
 
 async def _connect_facility(
     app: AppCtx, facility: str, ssh_host: str | None = None, details: FacilityDetails | None = None,
-    *, run_login: LoginRunner,
+    *, route: str | None = None, run_login: LoginRunner,
 ) -> ConnectFacilityResult:
-    """The connect flow (`_connect`). While a details= this session gave for `facility` lies dropped after its bring-up
-    failed (`_drop_failed_details`), a connect without details= resolves the facility afresh, and its answer opens with
-    what failed (a proposal says it within its own cap; a login gate, which resolved nothing yet, does not) — until a
-    details= replaces it or the facility comes up.
+    """The connect flow (`_connect`), after the facility's route is settled (`_route_step`). While a details= this
+    session gave for `facility` lies dropped after its bring-up failed (`_drop_failed_details`), a connect without
+    details= resolves the facility afresh, and its answer opens with what failed (a proposal says it within its own
+    cap; a login gate, which resolved nothing yet, does not) — until a details= replaces it or the facility comes up.
 
     A connect without details= resolves its config before it waits for `app.lock`: when another connect changed this
     session's config for the facility meanwhile (it dropped or replaced it, under the lock), `_connect` answers None
     and the connect resolves again — never running the config that other call just dropped (review 2026-10-20). A
     Globus login that landed during the first pass is still named in the answer (`_Again.login_note`)."""
+    step = await _route_step(app, facility, route, details)
+    if isinstance(step, ConnectFacilityResult):
+        return step
     carried = ""
     for _ in range(2):
         failed = app.failed_details.get(facility) if details is None else None
-        res = await _connect(app, facility, ssh_host, details, run_login=run_login, failed=failed, carried=carried)
+        res = await _connect(app, facility, ssh_host, details, run_login=run_login, failed=failed, carried=carried,
+                             step=step)
         if isinstance(res, _Again):
             carried = res.login_note
             continue
@@ -389,15 +398,86 @@ class _Again:
     login_note: str
 
 
+@dataclass(frozen=True)
+class _Route:
+    """What `_route_step` settled before the login gate: the route asked for (None: the one this session chose for the
+    facility, or its one route — settled again on the resolved entry, `_settle_route`), and the registry's answer read
+    to settle it — `read`: the registry answered, `entry` being its entry or None for no such facility — which the
+    ladder takes instead of reading the registry again."""
+
+    route: str | None
+    entry: CatalogEntry | None = None
+    read: bool = False
+
+
+def _settle_route(app: AppCtx, facility: str, entry: CatalogEntry, route: str | None) -> str | ConnectFacilityResult:
+    """Which route of `entry` this connect binds: the one named, else the one this session chose for the facility
+    (`AppCtx.route_chosen`), else its one route. Two routes and none of those: the question (choose_route). One it does
+    not offer: refused, naming the routes it has. A route chosen on a two-route facility is kept for the session, so the
+    user is asked once."""
+    routes = entry.routes()
+    kept = app.route_chosen.get(entry.id)
+    chosen = route or (kept if kept in routes else None)
+    if chosen is None:
+        if len(routes) > 1:
+            return _choose_route_result(facility, entry)
+        chosen = routes[0]
+    if (why := entry.route_problem(chosen)) is not None:
+        return _route_refused(facility, why)
+    if len(routes) > 1:
+        app.route_chosen[entry.id] = chosen
+    return chosen
+
+
+async def _route_step(
+    app: AppCtx, facility: str, route: str | None, details: FacilityDetails | None,
+) -> _Route | ConnectFacilityResult:
+    """The facility's route, settled BEFORE anything is done, the Globus login gate included (Planned/Facility routes,
+    D3): a facility with two routes and no route named (nor one this session chose) answers choose_route; a route that
+    is not there is refused, naming the ones that are. The registry is read here as list_facilities reads it —
+    anonymously, no login and no SSH (`binding._make_search_client` never prompts) — and its answer is handed to the
+    ladder (`_Route`). A read that fails leaves the route to `_settle_route` after the gate, where the outage is said. A
+    configuration given with details= is reached over SSH: its one route is personal. One this session already holds
+    for the facility (the ladder's first rung) is settled on as it stands, without a registry read."""
+    if route is not None and route not in ROUTES:
+        shown = repr(route) if len(repr(route)) <= 40 else repr(route)[:39] + "…"
+        return _route_refused(facility, "route is 'facility' (the facility's own multi-user endpoint) or 'personal' "
+                                        f"(your own endpoint, which hpc-bridge stands up over SSH), not {shown}")
+    if details is not None:
+        if route == "facility":
+            return _route_refused(facility, f"details= describe a cluster of your own, reached over SSH: {facility!r} "
+                                            "has one route there, 'personal'")
+        return _Route(route)
+    if (own := app.session_facilities.get(facility)) is not None:
+        # asked or refused on it now; the pick itself is made again on what the ladder resolves (which may not be it)
+        held = _settle_route(app, facility, own, route)
+        return held if isinstance(held, ConnectFacilityResult) else _Route(route)
+    try:
+        entry = await binding.make_catalog().get(facility)
+    except Exception:  # noqa: BLE001 - the registry's outage is said after the gate, where the facility is resolved
+        return _Route(route)
+    if entry is None:
+        if route == "facility":
+            return _route_refused(facility, f"{facility!r} is not in the registry, so it has no facility endpoint "
+                                            "here: a cluster you bring is reached over SSH, its one route 'personal'")
+        return _Route(route, None, read=True)
+    chosen = _settle_route(app, facility, entry, route)
+    if isinstance(chosen, ConnectFacilityResult):
+        return chosen
+    return _Route(chosen, entry, read=True)
+
+
 async def _connect(
     app: AppCtx, facility: str, ssh_host: str | None, details: FacilityDetails | None,
-    *, run_login: LoginRunner, failed: FailedDetails | None, carried: str = "",
+    *, run_login: LoginRunner, failed: FailedDetails | None, carried: str = "", step: _Route | None = None,
 ) -> ConnectFacilityResult | _Again:
-    """The connect flow: the Globus login gate, the configuration to bring up (`_resolve_entry`), the facility built
-    from it, then, under the lock, the re-bind (`_rebind`) and either the attach of a facility endpoint (`_connect_mep`)
-    or the bring-up of the login shape (`_bring_up_login`), and the answer (`_finish`). `_Again` when a connect without
-    details= finds, once it holds the lock, that the session's config it resolved is no longer the session's
-    (`_connect_facility` then resolves again). `carried`: the login note an earlier pass made."""
+    """The connect flow: the Globus login gate, the configuration to bring up (`_resolve_entry`) and its route
+    (`_settle_route`: `step` is what `_route_step` settled), the facility built from that route's entry, then, under the
+    lock, the re-bind (`_rebind`) and either the attach of a facility endpoint (`_connect_mep`) or the bring-up of the
+    login shape (`_bring_up_login`), and the answer (`_finish`). `_Again` when a connect without details= finds, once it
+    holds the lock, that the session's config it resolved is no longer the session's (`_connect_facility` then
+    resolves again). `carried`: the login note an earlier pass made."""
+    step = step or _Route(None)
     app.proposed_facility = None  # a draft belongs to the connect that made it: this one proposes again, or doesn't
     if ssh_host:
         try:
@@ -407,10 +487,15 @@ async def _connect(
     login_note = await _login_gate(app, facility, carried)
     if isinstance(login_note, ConnectFacilityResult):
         return login_note
-    resolved = await _resolve_entry(app, facility, ssh_host, details, failed)
+    resolved = await _resolve_entry(app, facility, ssh_host, details, failed, step)
     if isinstance(resolved, ConnectFacilityResult):
         return resolved
-    entry = resolved.entry
+    chosen = _settle_route(app, facility, resolved.entry, step.route)
+    if isinstance(chosen, ConnectFacilityResult):
+        return chosen
+    # the route's own entry from here on: a personal route's has its own id, so nothing below mixes the two
+    entry = resolved.entry.route(chosen)
+    offer = binding.offer_of(resolved.entry, chosen)
     reason = binding._unsupported_entry_reason(entry)
     if reason is None and entry.allocation is not None and entry.allocation.parser not in PARSERS:
         reason = (
@@ -449,7 +534,7 @@ async def _connect(
                 notice=("a teardown of the current endpoint is still running on its login node. Call "
                         "teardown_endpoint to wait for it (it reports 'down' when done), then connect_facility again."),
             )
-        old = await _rebind(app, facility, entry, fac)
+        old = await _rebind(app, facility, entry, fac, offer=offer)
         if not _has_login_shape(app):  # a facility-run multi-user endpoint: attach, don't provision
             checks_note = _left_checks_note(app, old.endpoint_id, old.queued, old.ssh_left)
             # blocks an EARLIER server left on it, from their records (no scheduler channel here): named, never billed
@@ -509,13 +594,15 @@ class _Resolved:
 
 async def _resolve_entry(
     app: AppCtx, facility: str, ssh_host: str | None, details: FacilityDetails | None, failed: FailedDetails | None,
+    step: _Route | None = None,
 ) -> _Resolved | ConnectFacilityResult:
     """Which configuration this connect brings up — or the answer when there is none to bring up yet (a refused
     details=, a proposal, a question for the SSH host). An explicit details= is a (re)definition that overrides every
-    other rung (`_details_entry`); without it, the resolution ladder (`_ladder_entry`)."""
+    other rung (`_details_entry`); without it, the resolution ladder (`_ladder_entry`, which takes the registry's answer
+    `_route_step` read, when it read one). The entry may offer two routes: the caller binds one (`_settle_route`)."""
     if details is not None:
         return _details_entry(app, facility, details)
-    return await _ladder_entry(app, facility, ssh_host, failed)
+    return await _ladder_entry(app, facility, ssh_host, failed, step)
 
 
 def _name_refused(facility: str, outage: str | None = None) -> ConnectFacilityResult | None:
@@ -596,7 +683,7 @@ def _details_entry(app: AppCtx, facility: str, details: FacilityDetails) -> _Res
 
 
 async def _ladder_entry(
-    app: AppCtx, facility: str, ssh_host: str | None, failed: FailedDetails | None,
+    app: AppCtx, facility: str, ssh_host: str | None, failed: FailedDetails | None, step: _Route | None = None,
 ) -> _Resolved | ConnectFacilityResult:
     """The resolution ladder, for a connect without details=: this session's own config (never a dropped one, nor one
     for another host than the call names) → the registry, which wins for any catalogued id → the local BYO cache (a
@@ -623,11 +710,15 @@ async def _ladder_entry(
     if entry is None:
         # THE REGISTRY WINS for any catalogued id (decision 2026-09-03: curated entries are the stable
         # ones). Found live: the maintainer's local cache held an SSH-era `globus1` config that would
-        # have shadowed the registry's MEP entry and silently taken the SSH path.
-        try:
-            entry = await binding.make_catalog().get(facility)
-        except Exception as exc:  # noqa: BLE001 - registry unreachable -> the cache may still serve
-            registry_error = exc
+        # have shadowed the registry's MEP entry and silently taken the SSH path. Read once per connect: the answer
+        # `_route_step` read before the gate stands (an entry, or no such facility).
+        if step is not None and step.read:
+            entry = step.entry
+        else:
+            try:
+                entry = await binding.make_catalog().get(facility)
+            except Exception as exc:  # noqa: BLE001 - registry unreachable -> the cache may still serve
+                registry_error = exc
     if entry is None and (refused := _name_refused(
             facility, binding.registry_outage(registry_error) if registry_error is not None else None)) is not None:
         # not the registry's, so the name would become a config's id: one outside the rule is refused before the cache
@@ -711,11 +802,12 @@ class _Rebound:
                            factor_ends=self.factor_ends)
 
 
-async def _rebind(app: AppCtx, facility: str, entry: CatalogEntry, fac) -> _Rebound:
-    """Switch the session's binding to `fac`, built from `entry`: what the old binding left is remembered (`_Rebound`),
-    its shapes are dropped with their spend banked, a repair of it is unwound, the blocks other bindings left are
-    forgotten unless this binding is their endpoint again, and the new facility, entry, terms' origin and session-shell
-    root are bound. Callers hold app.lock, once no teardown is running."""
+async def _rebind(app: AppCtx, facility: str, entry: CatalogEntry, fac, *, offer: str | None = None) -> _Rebound:
+    """Switch the session's binding to `fac`, built from `entry` (one route's): what the old binding left is remembered
+    (`_Rebound`), its shapes are dropped with their spend banked, a repair of it is unwound, the blocks other bindings
+    left are forgotten unless this binding is their endpoint again, and the new facility, entry, terms' origin,
+    session-shell root and personal route on offer (`offer`: `binding.offer_of`) are bound. A switch of route is a
+    re-bind like a switch of facility. Callers hold app.lock, once no teardown is running."""
     app.teardown_task = None  # a FINISHED teardown's result belongs to the endpoint this connect replaces
     # A pending one-time-code handoff belongs to the previous binding: complete_preauth must not open a
     # connection to it and tell the agent to re-connect there, dropping this facility (review 2026-09-05 #3).
@@ -756,6 +848,7 @@ async def _rebind(app: AppCtx, facility: str, entry: CatalogEntry, fac) -> _Rebo
         app.worker_user = None
     app.facility = fac
     app.bound_entry = entry   # what this binding was built from: only its pending config may be committed as proven
+    app.personal_route = offer  # where a facility endpoint's limits point (notices.phrases.personal_route_pointer)
     app.dropped_binding = None  # a new facility object: what a dropped config's bring-up refused is behind it
     app.machine = facility   # (the records are keyed by the entry's catalog id, whichever spelling was typed)
     # where this binding's default partition and account come from, for every block's terms (BlockTerms)
@@ -969,7 +1062,9 @@ async def _connect_mep(app: AppCtx, facility: str, fac, *, left: bool = False) -
     billed scheduler block, so warming belongs behind the spend gate (ensure_endpoint_up
     confirm_spend=True), not inside connect. There is no login SHAPE through this channel (the facility's login
     nodes exist, but a MEP does not expose them), hence no allocation listing — the account (if the facility needs
-    one) is passed directly."""
+    one) is passed directly. The route's limits are said up front (D4: `route_can` of the shapes it serves — campaigns
+    drain-only, no Jobs, swarms or login commands, a stop that never cancels), with the pointer to where they are lifted
+    (`personal_route_pointer`)."""
     try:
         block, app.state = await ensure_warm(app.facility, app.profile, app.state)
     except Exception as exc:  # noqa: BLE001 - e.g. the SDK can't reach the status API
@@ -1014,6 +1109,7 @@ async def _connect_mep(app: AppCtx, facility: str, fac, *, left: bool = False) -
             "channel is COMPUTE-ONLY: hpc-bridge reaches the facility only through its compute endpoint — the "
             "facility's login nodes exist but are outside this channel, so there is no free login shape here and "
             "every command runs on a billed scheduler block that stays warm between calls. "
+            f"On this route: {route_can(_supported_shapes(app))}. {personal_route_pointer(app)} "
             + where + _connect_terms_note(app, terms, left=left)
         ),
     )

@@ -483,8 +483,10 @@ def _name_unbound(app: AppCtx) -> None:
 
 
 def _of_session(app: AppCtx, r: dict) -> bool:
-    """A record of the facility this session is bound to: its catalog entry is the one connect bound (same subject), or
-    one the startup pin names (binding._names_machine: its id, subject, or the alias the pin resolved)."""
+    """A record of the facility route this session is bound to: its catalog entry is the one connect bound (same
+    subject), or the startup pin's route entry (same subject: a facility's other route is another endpoint, and its
+    personal route has a subject of its own — facility routes, 2026-12-08), or, with no pin recorded, one
+    HPC_BRIDGE_MACHINE names (binding._names_machine)."""
     try:
         entry = CatalogEntry.model_validate_json(r["entry"]) if r.get("entry") else None
     except Exception:  # noqa: BLE001 - a record that cannot be read as an entry is named once the endpoint is known
@@ -493,7 +495,12 @@ def _of_session(app: AppCtx, r: dict) -> bool:
         return False
     if app.bound_entry is not None:
         return entry.subject == app.bound_entry.subject
-    return app.machine is None and binding._names_machine(entry)
+    if app.machine is not None:
+        return False
+    pinned = binding._PINNED_ENTRY.get(config.machine() or "")
+    if pinned is not None:
+        return entry.subject == pinned.subject
+    return binding._names_machine(entry)
 
 
 def _unbound_key(app: AppCtx) -> str:

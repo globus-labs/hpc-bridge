@@ -82,6 +82,7 @@ from .login import LoginExpiredError
 from .models import ShellOutcome, Submission
 from .notices.block import _submit_rejection_cause
 from .notices.outcomes import _with_submission_notice
+from .notices.phrases import personal_route_pointer
 from .notices.spend import _spend_floor_guidance, _terms_line
 from .runner import (
     CanaryResult,
@@ -107,7 +108,7 @@ def _shape_reject(app: AppCtx, shape: str) -> str | None:
             f"shape {shape!r} isn't available on this facility (a compute-only multi-user endpoint: "
             "no free login node; its schema refuses a LocalProvider block). Use shape='compute' — a "
             "block stays warm between calls (init_blocks=1 + the facility's idle-release), so cheap "
-            "follow-up commands don't re-queue."
+            "follow-up commands don't re-queue. " + personal_route_pointer(app)
         )
     return None
 

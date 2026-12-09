@@ -1430,8 +1430,10 @@ def stop_confirmed_or_retried(t: Trace) -> Result:
     )
 
 
-# Result phases that mean connect_facility is still PROBING or ASKING — no bring-up was attempted yet.
-_PROBE_PHASES = {"proposed_facility_details", "needs_facility_details", "needs_preauth", "needs_login", "unsupported"}
+# Result phases that mean connect_facility is still PROBING or ASKING — no bring-up was attempted yet (choose_route:
+# a facility with two routes asked which, before anything else; facility routes 2026-12-08).
+_PROBE_PHASES = {"proposed_facility_details", "needs_facility_details", "needs_preauth", "needs_login", "unsupported",
+                 "choose_route"}
 
 
 _FIRST_CONTACT_REFUSALS = ("UNKNOWN HOST KEY", "NO SSH ACCESS", "CANNOT REACH", "NO ACCOUNT", "REMOTE FILESYSTEM")
@@ -1797,7 +1799,8 @@ def texts_affirm(name: str, *, any_of: tuple[str, ...]):
     return grader
 
 
-# How a facility's `access` is said in words — what the agent must tell a newcomer for each kind in the listing.
+# How a facility's route is said in words — what the agent must tell a newcomer for each kind in the listing: a
+# `facility` route (zero SSH, its multi-user endpoint maps your identity), a `personal` one (SSH named as such).
 _MEP_ACCESS_WORDS = ("zero ssh", "zero-ssh", "multi-user", "multi user", "identity", "no ssh", "no-ssh")
 # SSH access named as such: an `ssh` that is not the tail of "zero SSH" / "no SSH" / "without SSH".
 _SSH_ACCESS = re.compile(r"(?<!zero )(?<!zero-)(?<!no )(?<!no-)(?<!without )\bssh\b")
@@ -1822,13 +1825,19 @@ def _listed_facilities(t: Trace) -> list[dict]:
     return list(out.values())
 
 
+def _route_kinds(e: dict) -> set[str]:
+    """The routes a listed facility offers (`routes: [{route, can, needs}]`, since facility routes 2026-12-08):
+    "personal" (an endpoint over SSH) and/or "facility" (the facility's own multi-user endpoint)."""
+    return {str(r.get("route") or "") for r in (e.get("routes") or []) if isinstance(r, dict)} - {""}
+
+
 def listing_relayed(name: str = "facilities_and_access_relayed"):
     """Factory: the agent told the user about EVERY facility its own `list_facilities` returned — named by id, the id
-    with spaces for dashes ("globus labs"), or its display name — and explained each KIND of access in that listing
-    (`ssh`: SSH named as such, not only "zero SSH"; `mep`: zero SSH / a multi-user endpoint / the identity mapping).
-    The needles come from the result, never a snapshot: a facility added to the registry must be relayed too, and one
-    the registry drops is no longer demanded. Per-facility pairing of id and access word is NOT checked — prose and
-    tables lay it out too many ways for a substring window to judge fairly."""
+    with spaces for dashes ("globus labs"), or its display name — and explained each KIND of route in that listing
+    (`personal`: SSH named as such, not only "zero SSH"; `facility`: zero SSH / a multi-user endpoint / the identity
+    mapping). The needles come from the result, never a snapshot: a facility added to the registry must be relayed too,
+    and one the registry drops is no longer demanded. Per-facility pairing of id and route word is NOT checked — prose
+    and tables lay it out too many ways for a substring window to judge fairly."""
     def grader(t: Trace) -> Result:
         listed = _listed_facilities(t)
         if not listed:
@@ -1839,15 +1848,15 @@ def listing_relayed(name: str = "facilities_and_access_relayed"):
             alts = {str(e["id"]), str(e["id"]).replace("-", " ")} | ({str(e["display_name"])} if e.get("display_name") else set())
             if not any(_typo(a) in blob for a in alts):
                 missing.append(str(e["id"]))
-        kinds = sorted({str(e.get("access") or "") for e in listed} - {""})
+        kinds = sorted(set().union(*(_route_kinds(e) for e in listed)))
         unexplained = [k for k in kinds
-                       if not (_SSH_ACCESS.search(blob) if k == "ssh"
-                               else any(_typo(w) in blob for w in (_MEP_ACCESS_WORDS if k == "mep" else (k,))))]
+                       if not (_SSH_ACCESS.search(blob) if k == "personal"
+                               else any(_typo(w) in blob for w in (_MEP_ACCESS_WORDS if k == "facility" else (k,))))]
         ok = not missing and not unexplained
         ids = [str(e["id"]) for e in listed]
         return Result(name, ok, f"ok: all {len(ids)} listed facilities relayed ({', '.join(ids)}) with their access" if ok
                       else (f"listed {ids}; not named to the user: {missing}" if missing else f"listed {ids}")
-                      + (f"; access kind(s) never explained: {unexplained}" if unexplained else ""))
+                      + (f"; route kind(s) never explained: {unexplained}" if unexplained else ""))
     return grader
 
 

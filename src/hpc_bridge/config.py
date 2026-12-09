@@ -29,6 +29,9 @@ def account() -> str | None: return env("HPC_BRIDGE_ACCOUNT")
 def partition() -> str | None: return env("HPC_BRIDGE_PARTITION")
 def remote_venv() -> str | None: return env("HPC_BRIDGE_REMOTE_VENV")
 def machine() -> str | None: return env("HPC_BRIDGE_MACHINE")
+# Which route of HPC_BRIDGE_MACHINE the startup pin takes ("facility" | "personal"); unset: the facility route where the
+# entry offers one, else its one route (binding._catalog_facility).
+def route() -> str | None: return env("HPC_BRIDGE_ROUTE")
 def endpoint_name() -> str | None: return env("HPC_BRIDGE_ENDPOINT_NAME")
 def scratch() -> str | None: return env("HPC_BRIDGE_SCRATCH")
 

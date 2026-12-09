@@ -339,7 +339,11 @@ async def test_connect_on_a_dead_stored_login_asks_for_a_login_before_anything(r
     res = await server._connect_facility(app, facility, **kw)
     assert res.phase == "needs_login" and res.login_url and res.login_mode == "paste"
     assert DEAD in res.notice and "first use" not in res.notice
-    assert calls == []  # no registry read, no local cache, no facility, nothing bootstrapped, no token copied
+    # no local cache, no facility, nothing bootstrapped, no token copied — and no registry read but the one anonymous
+    # read that asks a two-route facility's route before the gate (facility routes, 2026-12-08; list_facilities reads
+    # the registry the same way, with no login), never for a configuration of the user's own
+    own = route in ("details", "session-reconnect")
+    assert calls == ([] if own else ["catalog"]), calls
     assert app.login_flow.status() == "waiting"
 
 
