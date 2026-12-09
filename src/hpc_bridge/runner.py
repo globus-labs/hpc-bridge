@@ -563,6 +563,9 @@ class GlobusRunner:
     def _default_factory(self):
         from globus_compute_sdk import Executor
 
+        from .login import require_stored_login
+
+        require_stored_login()   # the Executor builds a Client: with no login stored, the SDK's own login on stdin
         ex = Executor(
             endpoint_id=self.endpoint_id,
             user_endpoint_config=self.user_endpoint_config,

@@ -581,6 +581,8 @@ async def _ensure_endpoint_up(
         st.notice = f"{st.notice or ''}{not_looked}".strip()
     if st.block is not None:
         st.block.env = session
+    if say_env and (landed := login_gate.take_landed(app)):   # who a login the gate waited for landed as: said once
+        st.notice = landed + (st.notice or "")
     envs.mark_said(app, st.notice)
     return st
 
@@ -614,7 +616,14 @@ async def _ensure_up_once(
     worker. A caller about to send work there (run_batch) passes False: a check that passed within the canary TTL is
     trusted, as run_shell trusts it — its work carries the wrong-block guard. `workers` (run_batch's derived block): the
     block runs exactly that many workers — on our own template (resources.WORKERS), on a facility endpoint only where
-    its template renders max_workers_per_node (else its own count stands)."""
+    its template renders max_workers_per_node (else its own count stands).
+
+    Before all of them, on a session no connect_facility gated (a startup pin, a local-dev endpoint), the Globus login
+    gate (`login_gate._startup_gate`): with none stored, the login's link is the answer and nothing is set — a Compute
+    Client built then would run the SDK's own login on stdin. A shape the facility does not serve, or no facility, is
+    answered first (`_checked_args`)."""
+    if not _shape_reject(app, shape) and (needs := await login_gate._startup_gate(app)) is not None:
+        return await _malformed(app, shape, needs)
     asked = await _checked_args(app, shape, partition, account, cores, memory_gb, gpus, nodes, whole_node,
                                 confirm_spend=confirm_spend, workers=workers)
     reserved = app.block_reserved.pop(shape, None)   # the envelope's reservation this confirmation made, if any
@@ -723,8 +732,9 @@ def _nothing_there(app: AppCtx, notice: str) -> EndpointStatus:
 
 
 async def _malformed(app: AppCtx, shape: str, notice: str) -> EndpointStatus:
-    """A malformed partition or account, refused before anything is set. A shape with a runtime answers with its
-    standing state (`_dropped_term_status`): never a `down` that would read as its block gone while it bills."""
+    """A call refused before anything is set — a malformed partition or account, or a Globus login still needed (the
+    startup gate). A shape with a runtime answers with its standing state (`_dropped_term_status`): never a `down` that
+    would read as its block gone while it bills."""
     async with app.lock:
         if shape not in app.shapes:
             return _set_nothing(_nothing_there(app, notice))
@@ -3520,7 +3530,8 @@ async def _ready_session(
     MUST undo when its sync-wait ends (`_dispatch_counted`, or `_uncount` if something raises before it) — and the
     dispatch's wrong-block guard (the block job it must run in, read in the same locked step, and a fresh nonce; None:
     unguarded), or the outcome to hand back. With no facility bound it refuses first: the implicit local default must
-    never be provisioned in place of the facility the agent forgot to connect.
+    never be provisioned in place of the facility the agent forgot to connect. Then, for an agent's call on a session
+    no connect_facility gated (a startup pin, a local-dev endpoint), the Globus login gate (`login_gate._startup_gate`).
 
     `agent_call`: the agent's own command. Its session is marked as waiting (`AppCtx.sessions_waiting`, by session id:
     a session's files are the same for every shape) and a second agent command there meanwhile is refused (code review
@@ -3531,6 +3542,11 @@ async def _ready_session(
     if reject := _shape_reject(app, shape):
         return _shape_reject_outcome(reject)
     session = Session(session_id, app.scratch_root)  # validates session_id before provisioning
+    if agent_call and (needs := await login_gate._startup_gate(app)) is not None:
+        # a session no connect gated, with no Globus login stored: the login's link, before anything that would build
+        # a Compute Client (whose own login reads stdin). hpc-bridge's own calls are not asked to wait for a browser:
+        # the gate before a bootstrap and the Client builders refuse them in words (login.require_stored_login)
+        return ShellOutcome(phase="failed", block_state="cold", notice=needs)
     busy = None
     busy_cancelled = False
     guard: session_shell.Guard | None = None
@@ -3824,6 +3840,8 @@ async def _run_shell(
         out.env_failed = envs.take_failed(app)   # …and a failed one in its own field too (review G1)
     if shared:
         out.notice = f"{out.notice} {shared}" if out.notice else shared
+    if agent_call and (landed := login_gate.take_landed(app)):   # who a login the gate waited for landed as: said once
+        out.notice = landed + (out.notice or "")
     return out
 
 

@@ -488,10 +488,9 @@ def test_postchecks_on_each_login_judge_raw_output_per_host(runner, monkeypatch)
     assert not r.ok and "[l2] 12345" in r.detail  # the leaking node is named
 
 
-def test_teardown_deregisters_the_runs_records_by_uuid_best_effort():
+def test_teardown_deregisters_the_runs_records_by_uuid_best_effort(harness_run):
     """The service record must go too: `gce delete` on the login node deregisters only while the pool user still holds
     the credentials; the jail always does. A 404 is 'already gone'; a client that cannot be built never fails the run."""
-    import run as harness_run
 
     class _Client:
         def __init__(self):
@@ -516,10 +515,9 @@ def test_teardown_deregisters_the_runs_records_by_uuid_best_effort():
     assert "could not build" in harness_run._deregister_endpoints(["x"], client_factory=lambda: (_ for _ in ()).throw(ImportError("no sdk")))
 
 
-def test_plain_host_key_entries_are_seeded_from_the_harness_port(tmp_path):
+def test_plain_host_key_entries_are_seeded_from_the_harness_port(harness_run, tmp_path):
     """An MFA profile's harness sshd lives on :2200: accept-new wrote `[login]:2200 …`, which the plugin's :22 ssh never
     matches. The same keys get plain-host lines; duplicates and comments are skipped."""
-    import run as harness_run
 
     def scan(host, port):
         return f"# {host}:{port} SSH-2.0\n[{host}]:{port} ssh-ed25519 AAAAkey{host}\n[{host}]:{port} ssh-rsa AAAArsa{host}\n"
@@ -533,11 +531,7 @@ def test_plain_host_key_entries_are_seeded_from_the_harness_port(tmp_path):
     assert harness_run._seed_plain_host_keys(["login"], "2200", known_hosts=kh, keyscan=scan) == 0   # idempotent
 
 
-def test_world_channel_scheduler_comes_from_the_target_then_the_scenario(monkeypatch):
-    import json
-
-    import run as harness_run
-
+def test_world_channel_scheduler_comes_from_the_target_then_the_scenario(harness_run, monkeypatch):
     class Scen:
         SCHEDULER = "pbs"
 
@@ -1393,7 +1387,6 @@ def test_the_exit_path_stops_a_still_running_operator_before_the_teardown(runner
     # tree and wait BEFORE the teardown — so at teardown time nothing of it runs, and nothing re-provisions afterwards.
     import asyncio
     import os
-    import time
 
     import pytest
     from test_proctree import _alive, _spawn_operator
@@ -1410,13 +1403,18 @@ def test_the_exit_path_stops_a_still_running_operator_before_the_teardown(runner
     procs = {}
     at_teardown = {}
 
+    torn_down = tmp_path / "torn-down"
+
     async def interrupted_operator(prompt, **kw):
-        op, server, marker = _spawn_operator(tmp_path, delay_s=2.0)   # still running when the interrupt lands
+        # still running when the interrupt lands; its server re-provisions only once the teardown has run (the go
+        # file): an event, not a timer the exit path had to beat (a 2 s delay lost that race under load, 2026-12-09)
+        op, server, marker = _spawn_operator(tmp_path, go=torn_down)
         procs.update(op=op, server=server, marker=marker)
         raise asyncio.CancelledError()
 
     def teardown(scen, res=None, *, budget_s=None):
         at_teardown.update(op=_alive(procs["op"].pid), server=_alive(procs["server"]), budget_s=budget_s)
+        torn_down.write_text("")   # a server still running from here on re-provisions at once
         return "", ([], [])
 
     monkeypatch.setattr(run_mod, "run_scenario", interrupted_operator)
@@ -1428,7 +1426,7 @@ def test_the_exit_path_stops_a_still_running_operator_before_the_teardown(runner
             asyncio.run(run_mod._run("scen_exit", "m", None, None, False))
         assert at_teardown == {"op": False, "server": False, "budget_s": run_mod.EXIT_TEARDOWN_BUDGET_S}
         assert recorded["result"] == "INTERRUPTED"
-        time.sleep(2.5)
+        assert torn_down.exists() and not _alive(procs["server"])   # the only writer, gone before the go file came
         assert not procs["marker"].exists()                     # nothing re-provisioned after the teardown
     finally:
         for p in (procs.get("op") and procs["op"].pid, procs.get("server")):
@@ -1493,9 +1491,8 @@ def test_a_record_that_cannot_be_read_is_not_deleted():
     assert c.deleted == []
 
 
-def test_the_verdict_does_not_count_a_facility_endpoint_left_alone():
-    import run as run_mod
-
+def test_the_verdict_does_not_count_a_facility_endpoint_left_alone(harness_run):
+    run_mod = harness_run
     v = run_mod._registration_verdict(
         None, ["own00000-1", "mep00000-1"],
         "own00000 deleted; mep00000 NOT deleted (not this run's endpoint: a multi-user endpoint 'hpcb-mep-open')")

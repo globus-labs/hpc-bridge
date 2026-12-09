@@ -294,13 +294,18 @@ async def test_23_the_sdk_client_is_built_off_the_event_loop(monkeypatch):
         def get_endpoint_status(self, eid):
             return {"status": "online"}
 
+    from hpc_bridge import login
+
+    checked_on: list[int] = []   # the stored-login check before the SDK's Client (a token-store read): off the loop too
     fac = _slurm(Client)
     await fac.manager_online("eid")
     await fac.find_online_endpoint(_NAME)
     await remote.online_endpoint_named(_NAME, Client)
     monkeypatch.setattr(globus_compute_sdk, "Client", Client)
+    monkeypatch.setattr(login, "require_stored_login", lambda: checked_on.append(threading.get_ident()))
     await LocalFacility(cli=None).manager_online("eid")
     assert len(built_on) == 4 and loop_thread not in built_on, built_on
+    assert len(checked_on) == 1 and loop_thread not in checked_on, checked_on
 
 
 # ---- #18: one command at a time per session, counting a call still in its sync-wait ----------------------------------

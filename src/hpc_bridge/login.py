@@ -52,6 +52,27 @@ class LoginExpiredError(RuntimeError):
     bootstrap, which would otherwise copy it to the login node. `login_expired` recognises it."""
 
 
+# What a refusal says when no login is stored (`require_stored_login`, the gate before a bootstrap): its whole answer.
+NO_LOGIN = ("No Globus login is stored on this machine (first use, or a stored one missing a scope an endpoint needs), "
+            "so nothing was sent to Globus Compute or started: call authenticate() and give the user its link, then "
+            "retry.")
+
+
+class LoginNeededError(RuntimeError):
+    """No Globus login is stored, or none with every scope hpc-bridge needs: nothing that would build a Globus Compute
+    SDK Client goes on. The SDK's own answer to a missing login is its command-line login, whose input() would read
+    stdin — the MCP transport (facility-routes review, 2026-12-08). Its text is the whole notice (`NO_LOGIN`)."""
+
+
+def require_stored_login() -> None:
+    """Raise LoginNeededError unless a stored login holds every scope hpc-bridge needs (`LoginFlow.login_required`: a
+    local SQLite read, never a prompt). Called right before every Globus Compute SDK Client the server builds — the
+    facilities' status and template reads, connect's reuse check, a runner's Executor (which builds one) — so a path
+    that no tool's login gate covers (login_gate._startup_gate) is refused in words, never prompted on stdin."""
+    if LoginFlow().login_required():
+        raise LoginNeededError(NO_LOGIN)
+
+
 def login_expired(exc: BaseException | None) -> bool:
     """Is `exc` Globus Auth refusing to refresh the stored login, so that only a new login helps? That is the SDK's
     AuthAPIError, HTTP 400 or 401, from the token endpoint (POST …/v2/oauth2/token) or with the `invalid_grant` code:

@@ -302,6 +302,9 @@ class MEPFacility:
     def _default_client():
         from globus_compute_sdk import Client
 
+        from ..login import require_stored_login
+
+        require_stored_login()   # no login stored: refused in words — the SDK's own login would read stdin
         return Client()
 
     async def provision(self, profile: Profile) -> EndpointHandle:

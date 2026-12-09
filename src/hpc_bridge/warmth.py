@@ -78,7 +78,7 @@ from .facility.remote import BLOCK_MAX as _BLOCK_MAX  # the block-request number
 from .facility.remote import block_number as _block_number
 from .ledger import HOLDING as _ROW_HOLDING
 from .lifecycle import BlockState, EndpointState, ProvisionResult, ensure_warm
-from .login import LoginExpiredError
+from .login import NO_LOGIN, LoginExpiredError, LoginNeededError
 from .models import ShellOutcome, Submission
 from .notices.block import _submit_rejection_cause
 from .notices.outcomes import _with_submission_notice
@@ -1022,8 +1022,12 @@ async def _provision(
         if bootstrap is not None:
             # A bootstrap may copy the stored login to the login node: never one Globus refuses to renew (a startup
             # pin or a call after a teardown reaches here without connect's gate). Forced, so a refresh token revoked
-            # while its access token is still valid is caught too; a check that cannot reach Globus carries on.
+            # while its access token is still valid is caught too; a check that cannot reach Globus carries on. Nor a
+            # MISSING one, which that check reads as "unchecked": its reuse check would build a Compute Client, whose
+            # own login reads stdin (the MCP transport), and the copy would carry nothing.
             if app.login_flow is not None:
+                if await asyncio.to_thread(app.login_flow.login_required):
+                    raise LoginNeededError(NO_LOGIN)   # no SSH, no Client: the caller says it (_hpc_bridge_error)
                 verdict, why = await asyncio.to_thread(app.login_flow.check_stored_login, force_refresh=True)
                 if verdict == "expired":
                     raise LoginExpiredError(why)  # no SSH: the caller reports it (notices.phrases._hpc_bridge_error)

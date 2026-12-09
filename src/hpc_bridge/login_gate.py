@@ -1,8 +1,9 @@
 """The Globus login GATE as the tools see it (split step 9, 2026-09-03): arm a login and wait for it
 (`_start_login_and_wait`: browser mode waits up to HPC_BRIDGE_LOGIN_WAIT_S and continues in the same call;
-a browser attempt that fails during the wait is re-armed in paste mode), and the two tool bodies
-`_authenticate` / `_complete_login`. A new login may be a different identity, so both forget the sticky
-no-account verdicts and mark the runners stale (warmth._forget_identity_verdicts).
+a browser attempt that fails during the wait is re-armed in paste mode), the two tool bodies
+`_authenticate` / `_complete_login`, and the startup gate (`_startup_gate`: the first ensure_endpoint_up / run_shell
+of a session no connect_facility gated). A new login may be a different identity, so each forgets the sticky
+no-account verdicts and marks the runners stale (warmth._forget_identity_verdicts).
 
 The flow itself — loopback listener, paste-back, the SDK's own client id and token store — is `login.py`,
 kept free of any import of the server or the runtime; this module is the seam between the two.
@@ -13,7 +14,7 @@ import asyncio
 from typing import Literal
 
 from . import config
-from .context import AppCtx
+from .context import AppCtx, _no_facility_bound
 from .login import LOGIN_EXPIRED, LoginFlow, LoginMode, LoginStart, globus_identity_label
 from .models import LoginStatus
 from .notices.connect import _login_notice
@@ -46,6 +47,40 @@ async def _stored_login(flow: LoginFlow) -> tuple[Literal["missing", "works", "e
     if await asyncio.to_thread(flow.login_required):
         return "missing", None
     return await asyncio.to_thread(flow.check_stored_login)
+
+
+async def _startup_gate(app: AppCtx) -> str | None:
+    """The Globus login gate of a session no connect_facility gated — a startup pin (HPC_BRIDGE_MACHINE) or a local-dev
+    endpoint (HPC_BRIDGE_ENDPOINT_ID) — at its first ensure_endpoint_up or run_shell, before anything that would build a
+    Globus Compute SDK Client: with no stored login the SDK runs its own command-line login, whose input() reads stdin,
+    the MCP transport (facility-routes review, 2026-12-08). As connect's gate: a login is armed and, in browser mode,
+    waited for; one that lands carries the call on, and the next answer says who it landed as (`take_landed`).
+
+    None: carry on — no gating (no login flow: hermetic tests), nothing bound (the tool says "no facility connected"),
+    or a login stored or landed. A stored one is found once per process (`AppCtx.login_present`): a local SQLite read,
+    never on the REPL's every call. A stored login that no longer works is not this gate's: the gate before a bootstrap
+    and the canary's notices name it. Else the needs-login notice, with the link: nothing was sent or started."""
+    flow = app.login_flow
+    if flow is None or app.login_present or _no_facility_bound(app):
+        return None
+    if not await asyncio.to_thread(flow.login_required):
+        app.login_present = True
+        return None
+    start, status = await _start_login_and_wait(flow)
+    if status == "done":
+        _forget_identity_verdicts(app)
+        app.login_present = True
+        app.login_landed = "Globus login landed" + await _as_identity() + ". "
+        return None
+    return _login_notice(start, flow.error, facility=app.pinned_machine, resume=None,
+                         waited_s=config.login_wait_s() if status == "waiting" else None) + (
+        " Nothing was sent or started.")
+
+
+def take_landed(app: AppCtx) -> str:
+    """What a login that landed in the startup gate's wait says ("Globus login landed as …. "), once: "" after."""
+    said, app.login_landed = app.login_landed, ""
+    return said
 
 
 async def _authenticate(app: AppCtx, force: bool = False, mode: LoginMode | None = None) -> LoginStatus:
@@ -84,7 +119,9 @@ async def _complete_login(app: AppCtx, code: str) -> LoginStatus:
                            + " — call authenticate() for a fresh link.")
     _forget_identity_verdicts(app)
     return LoginStatus(phase="logged_in",
-                       notice="Globus login complete" + await _as_identity() + ". Continue: connect_facility again.")
+                       notice="Globus login complete" + await _as_identity() + (
+                           ". Continue: make again the call that asked for the login (connect_facility, or the "
+                           "ensure_endpoint_up / run_shell whose notice carried the link)."))
 
 
 async def _as_identity() -> str:

@@ -559,8 +559,10 @@ def test_task_group_service_minted_per_executor(monkeypatch):
     default the first one's adopted group wrote (`Executor._default_task_group_id`)."""
     import globus_compute_sdk.sdk.executor as sdk_ex
 
+    from hpc_bridge import login
     from hpc_bridge.runner import GlobusRunner
 
+    monkeypatch.setattr(login, "require_stored_login", lambda: None)   # a machine with a stored Globus login
     monkeypatch.setattr(sdk_ex, "Client", lambda *a, **k: SimpleNamespace())
     monkeypatch.setattr(sdk_ex.Executor, "_default_task_group_id", None)
     first = GlobusRunner(str(uuid.uuid4())).executor()
