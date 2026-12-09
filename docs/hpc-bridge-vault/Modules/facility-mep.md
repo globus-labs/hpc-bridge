@@ -24,6 +24,15 @@
 > [!warning] Worker version pin is the client's job
 > The MEP's endpoint and our workers must match; the seed's `env_setup` → `worker_init` pins `globus-compute-endpoint==4.15.0` **unconditionally** (a `command -v … ||` guard silently keeps a wrong-version venv → cryptic `process_worker_pool.py: -P/--port` failures). Client-side templating (`{user}`/`{venv}`) is refused on a MEP entry by `CatalogEntry._reachable` — nothing client-side can resolve it.
 
+> [!note] The worker's parsl under `match` (2026-12-09)
+> Nothing here rewrites it: a `match` entry's `env_setup` (Delta, Anvil) already starts with the reader, plain shell
+> that finds the block's own user endpoint by its job's submit script and installs the parsl that endpoint runs
+> ([[Facility catalog]] `worker_env`, `catalog.entry.match_env_setup`), so `sanitize_uec` resolves only
+> `{gce_version}`/`{python_version}`, as every plugin version does. One difference: with no globus-compute-endpoint
+> version to pin, `sanitize_uec` normally drops our worker_init so the facility's default runs; on a `match` entry it
+> sends `_NO_GCE_REFUSAL` instead (one `hpc-bridge: …` line, `exit 1`), because the default floats parsl. What a dying
+> pilot does next: [[Registry health]] "The worker's parsl".
+
 > [!note] One fixed config shape — a known model gap
 > `from_entry` builds one `user_endpoint_config` shape (`partition`/`account`/`walltime`/…). Real MEP templates disagree and are case-sensitive (`queue` at ALCF, `ACCOUNT_ID` at NeSI, `qos` on Anvil) — see [[MEP facilities survey]]. A per-facility key map is needed before any of those enters the registry.
 
