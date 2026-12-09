@@ -81,10 +81,10 @@
     max_blocks: 1
     extra:
       cores_per_node: 1
-    # No `exclusive` here (review round 2, 2026-10-24): sent on every partition, it read as a slice on `wide`, `gpu`
-    # and `highmem` too, which the registry does not describe. A slice is asked per request (cores=, memory_gb=: the
-    # server adds `exclusive: false` where the template takes it), and claimed only on a per-core partition below,
-    # once the facility's published template is seen to render it — else the terms count a whole node.
+    # No `exclusive` here (review round 2, 2026-10-24): sent on every partition, it read as a slice everywhere, the
+    # whole-node `wide` and `standard` too. A slice is asked per request (cores=, memory_gb=: the server adds
+    # `exclusive: false` where the template takes it), and claimed only on a per-core partition below, once the
+    # facility's published template is seen to render it — else the terms count a whole node.
     # What a block can be on each (hpc_bridge.resources, 2026-10-24), from the live probe of 2026-10-24 over the
     # login shape (sinfo, scontrol show partition: per core, DefMemPerCPU=1896, TRESBillingWeights=CPU=1.0): a request
     # (cores=, memory_gb=, whole_node=) is checked against it and the terms carry its cost. The template's schema lists
@@ -92,6 +92,13 @@
     # `shared` ENFORCES 1896 MB per core (MaxMemPerCPU=1896, read live 2026-11-10): a memory above its cores' share
     # makes Slurm add CPUs, so a block asks for — and bills — them (hpc_bridge.resources.cores_for_memory). `debug`'s
     # MaxMemPerCPU was never read: left unknown (the terms say more cores may bill).
+    # `wide`, `standard`, `gpu` and `highmem`, read live 2026-12-09 (free, read-only: scontrol show partition, sinfo,
+    # and the CPUs per node of the jobs running there — every partition says OverSubscribe=NO, so that alone does not
+    # say which hand out whole nodes; MaxCPUsPerNode=128 on all). `wide` and `standard` ran only whole-node jobs, so a
+    # block there is the whole node, and gets its 128 cores (facility/mep.py). `gpu` ran slices of 1–4 GPUs and 4–64
+    # CPUs, gives DefMemPerCPU=3750 with no MaxMemPerCPU (memory adds no CPUs), and bills its GPUs alone
+    # (GRES/gpu=1.0: a GPU-hour for each GPU an hour). `highmem` ran slices too, enforces 7950 MB per core
+    # (DefMemPerCPU=MaxMemPerCPU=7950: more memory adds CPUs) and bills CPU=4.0.
     partitions:
       - {name: shared, kind: per_core, why: "SelectType=select/cons_tres, OverSubscribe=NO", cores: 128,
          memory_gb: 251.4, mem_per_core_mb: 1896, max_mem_per_core_mb: 1896, billing: {cpu: 1.0}}
@@ -99,6 +106,15 @@
          memory_gb: 251.4, mem_per_core_mb: 1896, billing: {cpu: 1.0}}
       - {name: wholenode, kind: whole_node, why: "Anvil's whole-node partition", cores: 128, memory_gb: 251.4,
          billing: {cpu: 1.0}}
+      - {name: wide, kind: whole_node, why: "every running job whole-node (4 of 4, 2026-12-09); OverSubscribe=NO",
+         cores: 128, memory_gb: 251.4, billing: {cpu: 1.0}}
+      - {name: standard, kind: whole_node, why: "every running job whole-node (60 of 60, 2026-12-09); OverSubscribe=NO",
+         cores: 128, memory_gb: 251.4, billing: {cpu: 1.0}}
+      - {name: gpu, kind: per_core, why: "all 47 running jobs slices of 1-4 GPUs (2026-12-09); DefMemPerCPU=3750",
+         cores: 128, memory_gb: 503.3, gpus: 4, mem_per_core_mb: 3750, max_mem_per_core_known: true,
+         billing: {gpu: 1.0}}
+      - {name: highmem, kind: per_core, why: "11 of 21 running jobs slices (2026-12-09); DefMemPerCPU=7950",
+         cores: 128, memory_gb: 1007.2, mem_per_core_mb: 7950, max_mem_per_core_mb: 7950, billing: {cpu: 4.0}}
   provenance: curated
   last_validated: 2026-12-09
   verification:                    # written by agentic/registry_reprove.py — what the live run met

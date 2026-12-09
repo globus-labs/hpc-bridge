@@ -84,10 +84,14 @@ def block_terms(app: AppCtx, rt: ShapeRuntime, *, named: Collection[str] = ()) -
         account_required=bool(getattr(app.facility, "account_required", False)),
         account_hint=origin.account_hint if origin is not None else None,
         nodes=nodes, walltime=walltime,
-        max_node_hours=round(nodes * secs / 3600, 2) if nodes is not None and secs > 0 else None,
+        # node-hours (the session spend's unit) up to the cent, never under the hours a block can hold
+        max_node_hours=resources.cents_up(nodes * secs / 3600) if nodes is not None and secs > 0 else None,
         compute_only=not _has_login_shape(app),
         whole_node=size.whole_node, cores_per_node=size.cores, memory_gb=size.memory_gb,
-        memory_default=size.memory_default, gpus_per_node=size.gpus, usable_cpus=size.usable_cpus,
+        memory_default=size.memory_default,
+        # a whole node's: the GPUs it holds and bills (all its node's, where known), not only those asked
+        gpus_per_node=(resources.gpus_held(size, shape) or size.gpus) if size.whole_node is True else size.gpus,
+        usable_cpus=size.usable_cpus,
         size_source=size_source,
         cores_asked=size.cores_asked, memory_share_mb=resources.enforced_share_mb(shape),
         memory_share_known=not resources.share_unknown(shape),
@@ -203,9 +207,66 @@ def size_refusal(app: AppCtx, uec: Mapping[str, Any], updates: Mapping[str, Any]
         return ("this facility runs no scheduler block (a local endpoint): there is no slice of a node to ask for. "
                 "Nothing in this call was set or started.")
     shape = resources.shape_of(getattr(fac, "partitions", None), uec.get("partition"))
+    if channel == "mep" and (gpu_line := gpu_line_refusal(app, uec, shape)) is not None:
+        return gpu_line
     chosen = {k for k in resources.SIZE_KEYS if k in app.compute_choice}
+    # a size in the config that neither this call nor the session chose: the route's own default (the registry's)
+    defaulted = {k for k in resources.SIZE_KEYS if uec.get(k) is not None and k not in app.compute_choice}
     return resources.refusal(uec, shape, named=named, word=queue_word(app),
-                             partitions=getattr(fac, "partitions", None) or (), channel=channel, chosen=chosen)
+                             partitions=getattr(fac, "partitions", None) or (), channel=channel, chosen=chosen,
+                             defaulted=defaulted)
+
+
+def gpu_line_refusal(app: AppCtx, uec: Mapping[str, Any], shape: PartitionShape | None) -> str | None:
+    """Why a facility endpoint's block on `shape` cannot be what it asks, or None: its registry entry asks every block
+    for a GPU in its template's own scheduler_options (Delta's `#SBATCH --gpus-per-node=1`, `uec`'s), which hpc-bridge
+    cannot take out of the block, and the partition's nodes have none — the scheduler refuses the job, and the terms
+    would count a GPU it cannot have. The session's request (`size_refusal`) and a campaign's pool
+    (pool._facility_plan) are refused alike."""
+    own = resources.options_size(uec.get("scheduler_options"))
+    if shape is None or shape.node_gpus != 0 or not own.gpus:
+        return None
+    from .notices.phrases import personal_route_pointer
+
+    word = queue_word(app)
+    gpu_parts = [p.name for p in getattr(app.facility, "partitions", None) or () if p.node_gpus]
+    return (f"{word} {shape.name!r} has no GPUs, but this facility's registry entry asks every block for one "
+            f"({own.line!r}), which the scheduler refuses there; hpc-bridge cannot take that line out of a facility "
+            f"endpoint's block. Nothing in this call was set or started: choose a {word} with GPUs"
+            + (f" ({', '.join(gpu_parts[:6])})" if gpu_parts else "") + ". " + personal_route_pointer(app))
+
+
+def default_gpus(app: AppCtx, partition: Any) -> int | None:
+    """The GPUs per node the bound route asks for a block on `partition` that asks none (catalog
+    `Defaults.gpus_per_node`: Delta's personal route, whose GPU partitions refuse a job that asks no GPU), or None: none
+    set, or a partition whose nodes the registry knows to have none (Delta's `cpu`: a switch there needs no gpus=0). A
+    partition it does not describe keeps the route's default. hpc-bridge's own Slurm template sends it as gpus= is."""
+    n = _route_gpus(app)
+    shape = resources.shape_of(getattr(app.facility, "partitions", None), partition)
+    return None if not n or (shape is not None and shape.node_gpus == 0) else n
+
+
+def _route_gpus(app: AppCtx) -> int | None:
+    """The bound route's own default GPUs per node (a Slurm SSH route's `MachineProfile.gpus_per_node`), or None."""
+    prof = getattr(app.facility, "profile", None)
+    n = getattr(prof, "gpus_per_node", None)
+    ok = isinstance(n, int) and not isinstance(n, bool) and n > 0 and getattr(prof, "scheduler", None) == "slurm"
+    return n if ok else None
+
+
+def with_default_gpus(app: AppCtx, uec: dict[str, Any], *, asked: bool) -> dict[str, Any]:
+    """`uec` (a compute config) with the route's default GPUs for its partition (`default_gpus`) where nothing asked
+    for GPUs (`asked` False: the session's `gpus=`, a pool's, a Job's), in place: set, or taken out where the partition
+    has none. Unchanged where something asked, or the route sets no default. Every block of the route takes it: the
+    session's (warmth._seed_uec, warmth._repoint, the size check's config), a campaign's pool, a Job's, a swarm's."""
+    if asked or not _route_gpus(app):
+        return uec
+    n = default_gpus(app, uec.get("partition"))
+    if n:
+        uec[resources.GPUS] = n
+    else:
+        uec.pop(resources.GPUS, None)
+    return uec
 
 
 def queue_word(app: AppCtx) -> str:

@@ -149,9 +149,12 @@ def _count(name: str, v: Any, *, what: str) -> int:
     return v
 
 
-def _request_line(scheduler: str, nodes: int, walltime: str, queue: str | None, account: str | None) -> str:
+def _request_line(scheduler: str, nodes: int, walltime: str, queue: str | None, account: str | None,
+                  gpus: int | None = None) -> str:
     """The job as a user would submit it (whole nodes: an agent's node is its own), never requeued (`-r n`,
-    `--no-requeue`): a rerun would bill a second walltime past the worst case the user confirmed."""
+    `--no-requeue`): a rerun would bill a second walltime past the worst case the user confirmed. `gpus`: the route's
+    default GPUs per node on Slurm (`spec_of`'s: Delta's personal route, whose GPU partitions refuse a job asking
+    none)."""
     if scheduler == "pbs":   # one whole node per chunk (scatter:excl), as Aurora's own examples ask
         parts = ["qsub", f"-l select={nodes}", "-l place=scatter:excl", f"-l walltime={walltime}", "-r n"]
         parts += [f"-q {queue}"] if queue else []
@@ -160,6 +163,7 @@ def _request_line(scheduler: str, nodes: int, walltime: str, queue: str | None, 
         parts = ["sbatch", f"--nodes={nodes}", "--exclusive", f"--time={walltime}", "--no-requeue"]
         parts += [f"--partition={queue}"] if queue else []
         parts += [f"--account={account}"] if account else []
+        parts += [f"--gpus-per-node={int(gpus)}"] if gpus else []
     return " ".join(parts)
 
 
@@ -237,7 +241,8 @@ def terms_for(app: AppCtx, *, agents: Any, walltime: Any, nodes_per_agent: Any =
     return SwarmTerms(facility=jobs.facility_key(app), scheduler=jobs.scheduler_of(app), coordinator=coordinator,
                       agents=n_agents, nodes_per_agent=per_agent, jobs=n_jobs,
                       nodes_per_job=per_job, walltime=wt, queue=spec.partition, account=spec.account,
-                      request=_request_line(jobs.scheduler_of(app), per_job, wt, spec.partition, spec.account),
+                      request=_request_line(jobs.scheduler_of(app), per_job, wt, spec.partition, spec.account,
+                                            gpus=spec.gpus),
                       hours_per_agent=per_agent * wall_h, deadline_hours=deadline, cap=cap_v,
                       unit=unit, rate=rate, worst_case=worst, basis=basis, binds=BINDS,
                       dead_man_minutes=int(dead_man_minutes))

@@ -36,11 +36,22 @@ covered a personal route: `proven` is per route). Every limit a facility endpoin
 (`notices.phrases.personal_route_pointer`). The Anvil seed's personal route (from the retired SSH entry) was proven by
 the free live check of 2026-12-08, and Polaris's (branch `feat/polaris-personal-route`: from the bring-your-own probe,
 `auth_method: mfa-otp`, `hsn0`, a `/home` scratch, hpc-bridge's own venv line, `#PBS -l filesystems=home`) by that of
-2026-12-09 (`verified_on`). **Pending:** Delta's personal route (a probe under a name of your own, since a registry id
-reaches the registry's entry; Delta's NCSA Duo is paused); the ingest of Anvil's personal route once 0.1.32 is tagged
-(the maintainer's OK, 2026-12-09), and of Polaris's once its branch merges (the maintainer's OK); a billed check on
-either route (Polaris's `filesystems=home` is not yet exercised by a block). Design, as-built and the live record:
-vault `Planned/Facility routes.md`; proofs `tests/test_facility_routes.py`.
+2026-12-09 (`verified_on`). So was Delta's (branch `feat/partition-shapes-delta-route`: from the bring-your-own
+probe under a name of its own, on `login.delta.ncsa.illinois.edu`, `auth_method: mfa-otp` — the NCSA password and Duo,
+whose `needs` now says "a second factor … a passcode, or a push you approve" —, a `/u/{user}` scratch, hpc-bridge's
+own venv line, default partition `gpuA40x4` with 1 GPU — the new `defaults.gpus_per_node`, since Delta's GPU
+partitions refuse a job that asks none, which every block of the route takes (session, campaign, Job, swarm) on a
+partition not known to have none (`terms.with_default_gpus`)), by the free check of 2026-12-09: the bring-up on a login
+node, a login shell, a teardown to `down`, nothing billed. Its interface is `hsn0.561`, not the probe's `hsn0`: compute
+nodes route via hsn0.561, read live 2026-12-09. The same branch sizes Anvil's `wide`, `standard`, `gpu` and `highmem`
+and Delta's `cpu`, `gpuA40x4`, `gpuA100x4`, `gpuA100x8` and `gpuH200x8` (read live 2026-12-09), so a whole node there
+gets its cores (#310), and costs Delta's blocks by Slurm's MAX_TRES (`PartitionShape.max_tres`: the largest weighted
+TRES, not their sum), every cost figure rounded up to the cent; a Job's slice is costed with the memory it gets.
+**Pending:** the ingest of Anvil's personal route once 0.1.32 is tagged (the maintainer's OK,
+2026-12-09), and of Polaris's and Delta's once their branches merge (the maintainer's OK); a billed check on any route
+(Polaris's `filesystems=home` and Delta's `hsn0.561` and GPU default are not yet exercised by a block). Design,
+as-built and the live record: vault `Planned/Facility routes.md`; proofs `tests/test_facility_routes.py`,
+`tests/test_partition_shapes_delta_route.py`.
 
 ## Swarm phase 4: the swarm cells in the fake-cluster sweep (2026-12-06, branch `harness/swarm-cells`) — all ten OK live on the `aurora` stack
 

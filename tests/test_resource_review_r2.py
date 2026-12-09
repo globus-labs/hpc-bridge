@@ -1,9 +1,10 @@
 """Resource requests, review round 2 (2026-10-24): the terms still never understate what a block can bill. Each test is a
 reviewer's probe (scratchpad rv-resources-r2/probes) turned into an assertion — red on 7fda1f7, green after:
 
-N1. `exclusive: false` is a slice only on a partition known to hand one out (per core): elsewhere — Anvil's `wide`,
-    `gpu`, `highmem`, `standard`, Expanse's `gpu`, `debug`, `large-shared` — the partition's own default, costed as a
-    whole node where its shape is known; so is a slice asked there (cores=), which the wire still asks for;
+N1. `exclusive: false` is a slice only on a partition known to hand one out (per core): elsewhere — a partition Anvil's
+    seed does not describe (then `wide`, `gpu`, `highmem`, `standard`, described since 2026-12-09), Expanse's `gpu`,
+    `debug`, `large-shared` — the partition's own default, costed as a whole node where its shape is known; so is a
+    slice asked there (cores=), which the wire still asks for;
 N2. a facility endpoint claims a slice only where its published template renders `exclusive` (a schema listing the key
     is not enough; with no template read, the terms keep the whole node), and Anvil's seed sends no `exclusive: false`;
 N3. `--exclude=<nodes>` and `--mem-bind=` are no size directives (and every seed still loads as written);
@@ -41,6 +42,7 @@ ANVIL = {"type": "object", "additionalProperties": False, "properties": {k: {"ty
     "min_blocks", "max_blocks", "init_blocks", "nodes_per_block", "scheduler_options", "resource_specification",
     "worker_init", "endpoint_setup", "venvs_dir", "requirements")}}
 CORES, NODES = resources.CORES, resources.NODES
+UNSIZED = "unsized"   # a partition the Anvil seed does not describe
 
 
 def _seed(fname: str, eid: str) -> CatalogEntry:
@@ -65,10 +67,11 @@ def _expanse():
 
 # ---- N1. exclusive: false is a slice only on a per-core partition ------------------------------------------------------
 
-@pytest.mark.parametrize("part", ["wide", "standard", "gpu", "highmem"])
-async def test_n1_anvils_seed_claims_no_slice_on_a_partition_it_does_not_describe(monkeypatch, part):
+async def test_n1_anvils_seed_claims_no_slice_on_a_partition_it_does_not_describe(monkeypatch):
+    # then Anvil's `wide`, `standard`, `gpu` and `highmem`; the seed describes them since 2026-12-09
+    # (tests/test_partition_shapes_delta_route.py), so a partition it does not describe stands in
     app, _res = await _anvil(monkeypatch)
-    r = await _ensure_endpoint_up(app, shape="compute", account="abc123456", partition=part)
+    r = await _ensure_endpoint_up(app, shape="compute", account="abc123456", partition=UNSIZED)
     # the template renders its own default, `exclusive: true` (jinja review round 2: read from the render, it had been
     # "parsl's is the whole node")
     assert r.block.whole_node is True and "1 node × 1 core" not in r.notice      # it read "1 node × 1 core"
@@ -297,9 +300,10 @@ async def test_a_facilitys_whole_node_partition_is_sent_exclusive_and_no_slices_
 async def test_counted_as_a_whole_node_only_beside_a_count(monkeypatch):
     app, res = await _anvil(monkeypatch)
     assert res.block.max_charge is not None and "counted as a whole node" in res.notice
-    wide = await _ensure_endpoint_up(app, shape="compute", account="abc123456", partition="wide")
-    assert wide.block.max_charge is None and "counted as a whole node" not in wide.notice
-    assert "1 whole node" in wide.notice   # the template renders `exclusive: true` (jinja review round 2)
+    # a partition the seed does not describe (then Anvil's `wide`, described since 2026-12-09): no cost to count
+    unsized = await _ensure_endpoint_up(app, shape="compute", account="abc123456", partition=UNSIZED)
+    assert unsized.block.max_charge is None and "counted as a whole node" not in unsized.notice
+    assert "1 whole node" in unsized.notice   # the template renders `exclusive: true` (jinja review round 2)
 
 
 @pytest.mark.parametrize(("line", "cores"), [("#SBATCH --mincpus=16", None), ("#SBATCH --job-name=x-c2", None),

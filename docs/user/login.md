@@ -51,7 +51,9 @@ cannot run it does the agent ask for the *current* code and open that connection
 single-use and expires in seconds, which is why it may pass through the chat, exactly like the Globus one-time
 code above. That does not work where the login prompt says "Password" (ALCF's passcode prompt does): there
 your own terminal is the only way. A **password** never goes through the chat: hpc-bridge refuses it, and
-the `ssh` command in your own terminal is the way.
+the `ssh` command in your own terminal is the way. NCSA Delta (its personal route) asks for your NCSA
+password and then Duo, a push you approve or a passcode: that login is always the `ssh` command in your own
+terminal.
 
 ## Where the login lives, and logging out
 

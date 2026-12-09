@@ -164,6 +164,10 @@ class PartitionShape(BaseModel):
     # TRESBillingWeights, per unit: "cpu" (per core), "mem_gb" (per GB), "gpu" (per GPU), "node" — what one hour of a
     # block is charged (Slurm sums them by default). None: not known, so no cost estimate.
     billing: dict[str, float] | None = None
+    # Slurm's PriorityFlags=MAX_TRES (NCSA Delta, 2026-12-09): a node bills the LARGEST of its weighted cpu, memory and
+    # GPUs, not their sum (resources.charge). A catalog fact (a registry entry or a facility's details=); False: summed,
+    # Slurm's default — which on a MAX_TRES site reads more than it bills, never less.
+    max_tres: bool = False
     # PBS: the `place` a slice must ask for where the queue's or server's default place is exclusive but the nodes may
     # be shared ("free:shared"); None: the default place shares, or not known. A slice never asks for place=excl.
     place: str | None = None
@@ -231,6 +235,11 @@ class PartitionShape(BaseModel):
     @classmethod
     def _known(cls, v: Any) -> bool:
         return v is True   # anything but a plain true is "not known" (the honest side: the terms say more may bill)
+
+    @field_validator("max_tres", mode="before")
+    @classmethod
+    def _largest(cls, v: Any) -> bool:
+        return v is True   # anything but a plain true is the sum (the honest side: never less than the bill)
 
     @field_validator("billing", mode="before")
     @classmethod

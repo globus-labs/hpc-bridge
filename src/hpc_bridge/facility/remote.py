@@ -533,6 +533,10 @@ class MachineProfile:
     # (`ngpus=4`): the node count stays the block's. Validated where it enters (catalog.entry.select_options_problem).
     select_options: str | None = None
     exclusive: bool | None = None  # Slurm: SlurmProvider.exclusive (None = Parsl's default, True — a whole node)
+    # Slurm: the GPUs a compute block asks per node when nothing asks any (catalog Defaults.gpus_per_node), on a
+    # partition not known to have none (terms.with_default_gpus), sent as gpus= is: hpc-bridge's own
+    # `#SBATCH --gpus-per-node` (resources.slurm_wire). None: no GPU unless asked.
+    gpus_per_node: int | None = None
     account_required: bool = False  # the entry's: warmth._provision starts no block without an account (False: BYO)
     # What discovery or the registry knows of each partition (models.PartitionShape): per-core or whole-node, the
     # node's shape, per-job caps, billing weights — the block's default slice, its terms and the request's validation.
@@ -1882,6 +1886,8 @@ class SlurmFacility:
             defaults["select_options"] = p.select_options
         if p.exclusive is not None and p.scheduler == "slurm":
             defaults["exclusive"] = p.exclusive
+        # `gpus_per_node` (the route's default GPUs) is no default of every shape's: the compute blocks take it by their
+        # partition (terms.with_default_gpus), the login shape never
         return template, defaults
 
     async def bootstrap(self, hpc: Profile) -> EndpointHandle:

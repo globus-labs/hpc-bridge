@@ -22,22 +22,60 @@ installed plugin only when that version changes); git tags mark releases.
   parser yet). Proven by the free live check of 2026-12-09 (`verified_on`; its summary says "proven live on
   2026-12-09"): the bring-up, `qstat -Q` and `pbsnodes -a` through the login shape, a teardown to `down`, nothing
   billed. A billed block has not run on it yet. Not ingested yet: it goes out after merge and release.
+- **Delta offers a personal route too: your own endpoint over SSH, beside the facility's** (vault `Planned/Facility
+  routes.md`, its 2026-12-09 live record; proof
+  `test_the_delta_seed_offers_both_routes_its_personal_one_proven_live_on_2026_12_09` in
+  `tests/test_partition_shapes_delta_route.py`, red on b02e142). Old → new: `list_facilities` showed Delta with one
+  route, its multi-user endpoint → two, so `connect_facility('delta')` answers `choose_route` first; `route='personal'`
+  stands up `hpc-bridge-delta-personal` (id `delta-personal`) on a login node of `login.delta.ncsa.illinois.edu`. The
+  `personal:` block in `ncsa-delta.yaml` is the bring-your-own probe's config, as confirmed: scratch
+  `/u/{user}/.hpc-bridge` on the shared NFS home (no `$SCRATCH` or `$WORK` is set) and hpc-bridge's own venv line
+  (built over SSH at the bring-up). Its interface is `hsn0.561`, a VLAN of the high-speed network, not the probe's
+  proposal `hsn0`: compute nodes route via hsn0.561, read live 2026-12-09, and none via `hsn0`, so workers dialling
+  back to it would never register while their block billed (proof
+  `test_r2_delta_personal_route_binds_workers_to_the_vlan_its_compute_nodes_route_through`: the name, with its dot,
+  renders into `address_by_interface` as written). Its sign-in is `auth_method: mfa-otp`: every NCSA login takes the
+  NCSA password and Duo, so with no shared connection open the connect hands the login to the user before any SSH
+  (Changed, below: its `needs` says a second factor, a passcode or a push). Its blocks default to partition
+  `gpuA40x4`, as the facility route's, for up to `00:30:00`, the entry's partitions inherited, with 1 GPU: Delta's GPU
+  partitions refuse a job that asks none, so the route sets a new default, `defaults.gpus_per_node` (Slurm SSH routes
+  only: the curator refuses it on a facility entry or a PBS route). Every block of the route takes it —
+  the session's, a campaign's pool, a Job's, a swarm's (`terms.with_default_gpus`, `default_gpus`) — sent as `gpus=` is
+  (hpc-bridge's own `#SBATCH --gpus-per-node`; a Job's `--gres=gpu:1`; a swarm's request line) and counted in the terms
+  ("max(8 cores × 31.25, 7.8 GB × 8, 1 GPU × 500) × 0.5 h", 250), on a partition not known to have none: on `cpu` none,
+  so a switch there needs no `gpus=0`; `gpus=0` asks none; the login shape never carries it. Where the default is more
+  than the partition's nodes have, the refusal names it as the route's, not the session's choice ("gpus=8 (this
+  route's default, not a choice made this session: gpus=0 clears it) is more than a node of partition 'gpuA40x4' has (4
+  GPUs)."). Its own `account_hint` sends the user to run `accounts` through the login shape (`personal.account_hint`,
+  new, checked at ingest: the facility route's sends them to their own SSH session). No allocation listing (`accounts`
+  has no parser). Proven by the free
+  live check of 2026-12-09 (`verified_on`): the bring-up on a login node, a login shell (hostname, `sinfo`), a
+  teardown to `down`, nothing billed. A billed block has not run on it yet. Not ingested yet.
 
 ### Changed
 - **What an SSH route needs follows how its login signs in** (`CatalogEntry._needs`; vault `Concepts/Facility
   catalog.md`, `Happy path.md`, `Reference/The MCP tools.md`; `commands/hpc-connect.md`; proof
   `test_a_routes_needs_follow_how_its_login_signs_in` in `tests/test_facility_routes.py`, red on fe4b65b). The `needs`
   that `list_facilities` and `choose_route` show for a route over SSH said "key-based SSH" whatever the route's
-  `auth_method`, though ALCF takes no keys. A one-time-code login (`mfa-otp`: Expanse, and Polaris's personal route)
-  now says so. Old → new, on Expanse: "SSH bootstrap on login.expanse.sdsc.edu: you need an account and key-based SSH
-  there (login name and key from ~/.ssh/config, or HPC_BRIDGE_SSH_USER / HPC_BRIDGE_SSH_KEY); hpc-bridge stands up a
-  personal endpoint once, then reuses it with no further SSH" → "SSH bootstrap on login.expanse.sdsc.edu: you need an
-  account there, and its SSH login asks for a one-time passcode (from an authenticator app or token) every time. You
-  type the passcode in your own terminal, which opens a shared connection hpc-bridge then reuses (login name, and key
-  if you use one, from ~/.ssh/config, or HPC_BRIDGE_SSH_USER / HPC_BRIDGE_SSH_KEY); hpc-bridge stands up a personal
-  endpoint once, then reconnects to it with no further SSH, though taking it down may ask for a passcode again". A key
-  login (`ssh-key`: Anvil's personal route, a cluster you bring) says what it said; so does `sfapi`, which is reserved:
-  nothing reads it, and such a route is bootstrapped over SSH as `ssh-key`'s is.
+  `auth_method`, though ALCF takes no keys. An interactive login (`mfa-otp`: Expanse, and the personal routes of
+  Polaris and Delta) now says so, in words true of a passcode (Expanse's TOTP, ALCF's MobilePASS+) and of a Duo push
+  (NCSA; proof `test_an_interactive_login_needs_a_second_factor_a_passcode_or_a_push` in
+  `tests/test_partition_shapes_delta_route.py`, red on b02e142, whose first wording said only "a one-time passcode").
+  Old → new, on Expanse: "SSH bootstrap on login.expanse.sdsc.edu: you need an account and key-based SSH there (login
+  name and key from ~/.ssh/config, or HPC_BRIDGE_SSH_USER / HPC_BRIDGE_SSH_KEY); hpc-bridge stands up a personal
+  endpoint once, then reuses it with no further SSH" → "SSH bootstrap on login.expanse.sdsc.edu: you need an account
+  there, and its SSH login asks for a second factor every time (a one-time passcode from an authenticator app or token,
+  or a push you approve). You sign in from your own terminal, which opens a shared connection hpc-bridge then reuses
+  (login name, and key if you use one, from ~/.ssh/config, or HPC_BRIDGE_SSH_USER / HPC_BRIDGE_SSH_KEY); hpc-bridge
+  stands up a personal endpoint once, then reconnects to it with no further SSH, though taking it down may ask for the
+  second factor again". A key login (`ssh-key`: Anvil's personal route, a cluster you bring) says what it said; so
+  does `sfapi`, which is reserved: nothing reads it, and such a route is bootstrapped over SSH as `ssh-key`'s is. The
+  terminal-first handoff (below) says the same (proof
+  `test_r6_a_second_factor_handoff_names_a_push_as_well_as_a_passcode`, red on 9c33c7e): "its SSH login asks for a
+  one-time passcode (an authenticator app, a token or Duo) … they type the passcode there" → "asks for a second factor
+  — a one-time passcode (an authenticator app, a token or Duo) or a push to approve (Duo) … they answer it there"; the
+  in-chat fallback stays a passcode's alone. `docs/user/login.md` names Delta's login (the NCSA password, then Duo) as
+  one for the user's own terminal.
 - **A passcode login leads with the user's own terminal** (`notices.connect._needs_preauth_result`, and the same order
   in `_no_facility_notice` and `warmth._repair_handoff`; `complete_preauth`'s description; SKILL.md;
   `commands/hpc-connect.md`; `docs/user/facilities.md`, `login.md`, `troubleshooting.md`; the Expanse seed's
@@ -141,6 +179,61 @@ installed plugin only when that version changes); git tags mark releases.
     `match_env_setup(<its own compute_mep_uuid>)` — the reader for its own facility endpoint, then the one install of
     `"parsl==$__hb_parsl"`, last, with its own `|| { echo "hpc-bridge: …" >&2; exit 1; }` — so nothing else in it can
     install, upgrade (`-U`) or redirect (`--python`, `--target`, `--prefix`) parsl.
+- **The registry sizes the partitions Anvil and Delta lacked, and costs Delta's blocks as Delta bills them** (read live
+  2026-12-09, free and read-only; vault `Modules/resources.md`, `Modules/models.md`; proofs
+  `tests/test_partition_shapes_delta_route.py`, 39 tests, all red on 9c33c7e: the first cut's 22, red on b02e142
+  too, then two review rounds' 6 and 10, each red on the cut before it). The
+  fix below gives a whole node on a
+  facility endpoint the node's cores only where the registry describes the partition, and Anvil's `wide`, `standard`,
+  `gpu` and `highmem`, and every Delta partition, had no shape: a whole node there still bound its worker to one CPU,
+  and their blocks had no cost.
+  - **Anvil** (`anvil.yaml`): `wide` and `standard` hand out whole nodes (every job running there held one), 128
+    cores, 251.4 GB, CPU=1.0; `gpu` slices of 128-core, 503.3 GB, 4-GPU nodes, DefMemPerCPU=3750 with no
+    MaxMemPerCPU, billed by its GPUs alone (GRES/gpu=1.0); `highmem` slices of 1007.2 GB nodes, 7950 MB a core
+    enforced, CPU=4.0. Old → new: a block on `wide` was sent no core count (rendered 1) at no known cost → sent
+    `cores_per_node: 128`, "at most 32 billing units: 128 cores × 0.25 h"; a 1-GPU slice of `gpu` bills 1 an hour, a
+    whole node 4; 16 GB on one core of `highmem` holds and bills 3 cores.
+  - **Delta** (`ncsa-delta.yaml`): `cpu`, `gpuA40x4`, `gpuA100x4`, `gpuA100x8` and `gpuH200x8`, each a slice of a node
+    (CR_CORE_MEMORY, DefMemPerCPU=1000; no per-core memory cap: MaxMemPerNode=UNLIMITED and no MaxMemPerCPU, read live
+    2026-12-09), with its cores, memory, GPUs and TRESBillingWeights, and MaxNodes=1 on `gpuH200x8` ("at most 1 node
+    per job": the refusal had said "1 nodes"). Old → new: the facility route's default block read "the facility
+    template's own default", may hold and bill the whole node, at no known cost → a 1-core, 1-GPU slice of `gpuA40x4`
+    (its template renders `exclusive` false), "at most 125 billing units: max(1 core × 31.25, 0.9 GB × 8, 1 GPU × 500)
+    × 0.25 h"; `whole_node=True` sends the node's 64 cores.
+  - **Delta's facility route refuses a partition with no GPUs** (`terms.size_refusal`): its entry asks every block for
+    a GPU in its template's own scheduler_options (`#SBATCH --gpus-per-node=1`), which hpc-bridge cannot take out of a
+    facility endpoint's block. Old → new: `partition='cpu'` was taken, its terms saying 1 GPU on a partition with none,
+    and sbatch would refuse the job → refused, nothing set ("partition 'cpu' has no GPUs, but this facility's registry
+    entry asks every block for one ('#SBATCH --gpus-per-node=1'), which the scheduler refuses there; …"), naming the
+    GPU partitions and the personal route. A campaign's pool there is refused in the same words
+    (`terms.gpu_line_refusal`, from `pool._facility_plan`, which had checked only the pool's own `gpus`).
+  - **A cost is never shown below the bill** (review rounds 1 and 2 of these shapes): `resources.charge` rounds UP to
+    the cent (`resources.cents_up`; Delta's fractional weights made half-to-even rounding routine), and so do
+    `jobs.fig` — a pool's, a Job's and a swarm's worst case — and `BlockTerms.max_node_hours`. Old → new: 17 cores on
+    `gpuA40x4` for 15 minutes, a bill of 132.8125, quoted 132.81 → 132.82; a 20-minute block "at most 0.33
+    node-hours" → 0.34. A float's own noise is not rounded up (1.1 × 3 h reads 3.3). `jobs.fig_down` still says what
+    remains, rounded down.
+  - **A Job's slice is costed with the memory it gets, and known weights never fall back to the default billing**
+    (`jobs.spec_of`, `resources.rate_of`). Delta is the registry's first entry whose partitions bill memory, and a
+    Job's slice that asked none had no memory to cost: `rate_of` fell back to "its CPUs, the default billing". Old →
+    new on Delta's personal route: 8 cores on `cpu`, "8/h (1 node × 8 cores (its CPUs, the default billing))", where
+    Slurm bills 8 × 1000 → 8000/h, the memory it gets (DefMemPerCPU × its cores, costed and never sent) counted; a
+    slice on `gpuA40x4`, 8/h → 500/h (its GPU, the route's default). Where an amount a known weight needs is still not
+    known, the cost is the most it can be, a whole node's ("a whole node's worth, the most it can be: …"), never the
+    CPUs.
+  - **A whole node's terms say the GPUs it holds** (`resources.gpus_held`): "1 whole node (64 cores), 1 GPU" (the
+    route's default), costed at all 4 → "1 whole node (64 cores), 4 GPUs".
+  - **MAX_TRES.** Delta sets PriorityFlags=MAX_TRES: a job bills the LARGEST of its weighted TRES on a node, not their
+    sum, which is what `resources.charge` added up. A new catalog fact says so, `max_tres` on `PartitionShape` (a
+    format change: a registry entry's partition row may carry it; read as false unless a plain `true`, and the curator's
+    check refuses any other value), and the terms then cost a block at the largest: "max(8 cores × 31.25, 7.8 GB × 8,
+    1 GPU × 500) × 0.5 h (Slurm's MAX_TRES: the largest of them bills)". A node weight is added on top either way, which
+    never reads less. Summed, the terms would never have understated, but read a whole `gpuA40x4` node at 6012.8 an
+    hour against the 2012.8 Slurm bills. Discovery does not read PriorityFlags yet: a probed partition is summed.
+  - **The way to more CPUs** offers CPU work only sized partitions without GPUs (`notices.phrases.more_cpus_clause`).
+    Old → new on a CPU partition the registry does not size: "… or a partition the registry sizes (shared, debug,
+    wholenode)" → "(shared, debug, wholenode, wide, standard, highmem)", never `gpu`, which bills GPUs alone and takes
+    no job that asks for none.
 - **A whole node on a facility endpoint gives its worker the node's cores** (the Anvil field report of 2026-12-09: a
   campaign on `wholenode` ran two exclusive 128-core blocks, 340.9 core-hours, with every row on CPU 0; vault
   `Modules/facility-mep.md`, `pool.md`, `ledger.md`, `handoff.md`, `resources.md`, `terms.md`, `models.md`,
