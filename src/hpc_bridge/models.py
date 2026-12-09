@@ -321,6 +321,11 @@ class BlockTerms(BaseModel):
     memory_gb: float | None = None          # per node
     memory_default: bool = False            # the partition's default memory per core (DefMemPerCPU): not sent
     gpus_per_node: int | None = None
+    # The CPUs a command or row on the block can use — what `nproc` shows at its start; every one running at once
+    # shares them — where a facility's template sets them: parsl's cores_per_node, Slurm's --cpus-per-task for the
+    # worker's step. Below `cores_per_node` where the template gives the worker less than the block holds (and bills).
+    # None: not set there — the worker gets the block's own CPUs.
+    usable_cpus: int | None = None
     # A memory above the cores' ENFORCED per-core memory share (hpc_bridge.resources.cores_for_memory, the Anvil live
     # test of 2026-11-10): `cores_per_node` is the raised count the block asks for and bills, `cores_asked` the count
     # asked (None: not raised); `memory_share_mb` the partition's enforced share, MaxMemPerCPU, in MB per core (None:
@@ -948,7 +953,10 @@ class CampaignTerms(BaseModel):
     cores_per_node: int | None = None
     memory_gb: float | None = None
     gpus_per_node: int | None = None
+    # the workers a block runs (parsl's worker pool: max_workers_per_node, at most one per CPU its worker gets), and
+    # the CPUs a row's processes can use — BlockTerms.usable_cpus: set where a facility's template sets them
     workers_per_node: int | None = None
+    usable_cpus: int | None = None
     walltime: str
     task_walltime_s: float
     drain_period_s: int

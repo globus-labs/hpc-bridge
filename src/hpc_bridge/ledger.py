@@ -1879,6 +1879,20 @@ class Ledger:
             "select t.* from task t join batch b on b.id = t.batch_id where b.campaign_id = ? and "
             f"t.state in ({holding}) order by t.batch_id, t.idx", (campaign_id,))]
 
+    def nproc_by_block(self, *, campaign_id: str | None = None,
+                       batch_id: str | None = None) -> list[tuple[str | None, int | None, int, float | None]]:
+        """The fewest CPUs a row saw at its start (`nproc`), per block (its job) and the workers its block ran
+        (PARSL_WORKER_COUNT), over one batch's rows, else a campaign's: (job_id, workers, min nproc, the latest start of
+        a row there). One aggregate, never the rows: a campaign's status reads it on every call (pool._short_words).
+        By the task table's own key (batch_id) — a campaign's batches as a subquery — so it searches the campaign's
+        rows, never scans the ledger's whole history (review round 2: `batch.campaign_id` has no index, and a join on
+        it scanned every task row ever held)."""
+        where, arg = (("t.batch_id = ?", batch_id) if batch_id is not None else
+                      ("t.batch_id in (select id from batch where campaign_id = ?)", campaign_id))
+        return [(r[0], r[1], int(r[2]), r[3]) for r in self._con.execute(
+            "select t.job_id, t.workers, min(t.nproc), max(t.started_at) from task t "
+            f"where {where} and t.nproc > 0 group by t.job_id, t.workers", (arg,))]
+
     def event(self, batch_id: str | None, kind: str, data: dict[str, Any], *, now: float | None = None) -> None:
         with self._tx() as c:
             c.execute("insert into event (at, batch_id, kind, data) values (?,?,?,?)",
