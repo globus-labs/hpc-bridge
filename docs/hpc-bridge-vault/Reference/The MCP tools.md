@@ -94,7 +94,10 @@ While a swarm is open in this server only its coordinator may start spend: every
 **`ensure_endpoint_up`'s size (2026-10-24, [[Resource requests]]).** `cores`, `memory_gb`, `gpus` (per node),
 `nodes` and `whole_node` ask for a slice of a node or whole nodes; they persist for the session and a change re-asks
 spend. With none on a per-core partition the terms propose a slice; `nodes` > 1 is one shell on the first node. A size
-the partition cannot give or the facility's template does not take is refused before any submit, saying why.
+the partition cannot give or the facility's template does not take is refused before any submit, saying why (an
+`open_campaign` pool's size too, since 2026-12-09). On a facility endpoint a whole node sends the node's cores as the
+template's `cores_per_node`, and where the template gives the block's worker fewer CPUs than the block holds the terms
+say what a command or row can use (`usable_cpus`; [[facility-mep]], the Anvil field report of 2026-12-09).
 
 ## See also
 [[server]] · [[models]] · [[login]] · [[facility-mep]] · [[Facility catalog]] · [[Resource shapes & the spend floor]] · [[Discovery today]]
