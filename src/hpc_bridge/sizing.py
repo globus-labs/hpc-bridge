@@ -504,7 +504,7 @@ def derive_block(sizing: Sizing, *, shape: PartitionShape | None = None, workers
         fits = min((shape.cores - 1) // k, WIDTH_CAP)
         if shape.memory_gb:
             fits = min(fits, int((shape.memory_gb * 1024 - pool_mb(fits + 1)) // m))
-        node_gpus = shape.max_gpus_per_node if shape.max_gpus_per_node is not None else shape.gpus
+        node_gpus = shape.node_gpus
         if g and node_gpus is not None:
             fits = min(fits, node_gpus // g)
         if fits < 1:
@@ -547,7 +547,7 @@ def derive_block(sizing: Sizing, *, shape: PartitionShape | None = None, workers
             fits = int((shape.memory_gb * 1024 - pool_mb(n + 1)) // m)
             raise SizingRefusal(f"{n} rows × {_gb(m)} + the pool's own = {memory_gb} GB; a node of {shape.name!r} "
                                 f"has {shape.memory_gb:g} GB: at most {max(0, fits)} rows at once. {multi}")
-        node_gpus = shape.max_gpus_per_node if shape.max_gpus_per_node is not None else shape.gpus
+        node_gpus = shape.node_gpus
         if gpus and node_gpus is not None and gpus > node_gpus:
             raise SizingRefusal(f"{n} rows × {g} GPU(s) = {gpus} GPUs; a node of {shape.name!r} has {node_gpus}: "
                                 f"at most {node_gpus // g} rows at once. {multi}")
