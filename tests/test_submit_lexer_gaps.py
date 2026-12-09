@@ -390,3 +390,85 @@ async def test_r1_with_no_swarm_open_a_shell_fed_from_a_pipe_runs_as_before_with
     out = await _call(w.app, "run_shell", agent=W1, command="echo 'echo piped' | bash", shape="login")
     assert out.phase == "complete" and "piped" in out.stdout, out
     assert "submitted a scheduler job" not in (out.notice or ""), out.notice
+
+
+# ================================================================================================================
+# Review round 2 (of 9fd6d72): each written failing first against it
+# ================================================================================================================
+
+# As `_BASH_SAYS_R1`, judged alike. Inside a `$(…)` bash 5.2 ends a here-document's body at a line that starts with
+# its delimiter and has a `)` after it, and reads the rest of the line as commands — unless that rest starts with `;`,
+# `&` or `|` (a syntax error: nothing runs), and only for the last here-document still to read. 14 rows read otherwise
+# on 9fd6d72.
+_BASH_SAYS_R2: list[tuple[str, bool, str | None]] = [
+    # a here-document ending `EOF)` inside $(…): the body ends, the $( closes, the commands after it are read
+    ('x=$(cat <<EOF\nhi\nEOF)\nqsub a.sh', True, 'qsub'),
+    ('x=$(cat <<EOF\nhi\nEOF); qsub a.sh', True, 'qsub'),
+    ('x=$(cat <<EOF\nhi\nEOF) && qsub a.sh', True, 'qsub'),
+    ("x=$(cat <<'EOF'\nhi\nEOF)\nqsub a.sh", True, 'qsub'),
+    ('x=$(cat <<-EOF\n\thi\n\tEOF)\nqsub a.sh', True, 'qsub'),
+    ('x="$(cat <<EOF\nhi\nEOF)"\nqsub a.sh', True, 'qsub'),
+    ('x=$(cat <<EOF\nhi\nEOF )\nqsub a.sh', True, 'qsub'),
+    ('echo $(echo $(cat <<EOF\nhi\nEOF))\nqsub a.sh', True, 'qsub'),
+    ('x=$(cat <<EOF\nhi\nEOFX)\nqsub a.sh', True, 'qsub'),
+    ('x=$(cat <<EOF\nhi\nEOFqsub a.sh)', True, 'qsub'),
+    ('x=$( (cat <<EOF\nhi\nEOF) )\nqsub a.sh', True, 'qsub'),
+    ('x=$(cat <<EOF\nhi\nEOF #)\n)\nqsub a.sh', True, 'qsub'),
+    ('x=$(cat <<EOF\nhi\nEOF;)\nqsub a.sh', False, None),
+    ('x=$(cat <<EOF\nhi\nEOF ;)\nqsub a.sh', False, None),
+    ('x=$(cat <<EOF\nhi\nEOF && qsub a.sh)', False, None),
+    ('x=$(cat <<EOF\nhi\nEOFX\nqsub a.sh\n)', False, None),
+    ('x=$(cat <<A <<B\nhi\nA)\nqsub a.sh', False, None),
+    ('cat <<EOF\nhi\nEOF)\nqsub a.sh', False, None),
+    ('x=$(cat <<EOF\nhi\nEOF)\necho done', False, None),
+    # `$((`: arithmetic only when its inner ( closes right before the ) that ends it
+    ('echo $((echo hi) ) ; qsub a.sh', True, 'qsub'),
+    ('echo $((1+2)) ; qsub a.sh', True, 'qsub'),
+    ('echo $(( qsub + 1 ))', False, None),
+    ('echo $(( $(qsub a.sh) + 1 ))', True, 'qsub'),
+    ('echo $(( x<<2 )); qsub a.sh', True, 'qsub'),
+    ('echo $((cd /tmp; qsub a.sh))', False, None),
+    ('echo $((16#ff)) ; qsub a.sh', True, 'qsub'),
+    # xargs: the lines piped to it are arguments, and the command it runs reads no pipe — but a `-c` it leaves open
+    # takes its command line from them
+    ('ls *.sh | xargs -n1 bash', False, None),
+    ("find . -name 'run_*.sh' -print0 | xargs -0 -n1 sh", False, None),
+    ('echo a.sh | xargs qsub', True, 'qsub'),
+    ('echo qsub a.sh | xargs -0 bash -c', True, 'unread'),
+    ("xargs -0 bash -c <<<'qsub a.sh'", True, 'qsub'),
+    ('echo qsub a.sh | bash', True, 'unread'),
+]
+
+
+@pytest.mark.parametrize("command,ran,reading", _BASH_SAYS_R2, ids=[repr(c)[:40] for c, _r, _w in _BASH_SAYS_R2])
+def test_r2_the_reading_agrees_with_bash(command, ran, reading):
+    assert (reading is not None) if ran else (reading != "qsub"), "the table's own rule"
+    for bodies in (False, True):
+        assert _reading(command, bodies) == reading, (command, bodies)
+
+
+def test_r2_a_dollar_double_paren_that_is_not_arithmetic_is_read_once():
+    """Linear on `$((` that is a subshell, not arithmetic: the parenthesis count that tells them apart stops where the
+    lexer found the end. Before, each `$((` counted on past comments and here-document bodies to the end of the text,
+    and the next did it again: ~10 s for each of the first two shapes on 9fd6d72."""
+    import time
+
+    from hpc_bridge import scheduler_ops
+
+    for cmd in ("echo " + "$((#((\n) ) " * 5_000, "echo " + "$((cat <<X\n((\nX\n) ) " * 5_000,
+                "cat <<EOF\n" + "$((#((\n) ) " * 5_000 + "\nEOF", "echo " + "$((case x in x) :;; esac;(( ) ) " * 5_000):
+        t0 = time.perf_counter()
+        try:
+            scheduler_ops._submission(cmd, bodies=True)
+        except getattr(scheduler_ops, "Unanalysable", ()):   # the last shape nests past the limit: said, not raced
+            pass
+        assert time.perf_counter() - t0 < 2.0, cmd[:40]
+
+
+async def test_r2_a_script_run_through_xargs_runs_at_the_login_door_in_a_swarm(tmp_path, monkeypatch):
+    """`ls run_*.sh | xargs -n1 bash`: the piped lines are xargs's arguments; the shell reads a script file, never
+    the pipe. Not refused (it was, as unreadable, on 9fd6d72)."""
+    w, _h = await _swarm(tmp_path, monkeypatch)
+    (tmp_path / "run_a.sh").write_text("echo ran-a\n")
+    out = await _as(w.app, COORD, "run_shell", command=f"ls {tmp_path}/run_*.sh | xargs -n1 bash", shape="login")
+    assert out.phase == "complete" and "ran-a" in out.stdout, out

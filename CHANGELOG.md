@@ -48,6 +48,19 @@ installed plugin only when that version changes); git tags mark releases.
       anywhere (only the `$(…)` inside one runs), `"q\sub"` and `$"q\sub"` (a backslash in double quotes is kept
       before any character but `$`, a backtick, `"`, `\` and a newline), and `coproc ! qsub`, `coproc coproc qsub`,
       `nohup coproc qsub`, `X=1 coproc qsub`, `X=1 { qsub a.sh; }` (bash reads no keyword there): `qsub` → none.
+  - Review round 2 (proofs in the same file, 16 red on 9fd6d72: 14 forms of `_BASH_SAYS_R2`, the linearity test and
+    the xargs door test). Before → now:
+    - A here-document ending `EOF)` inside a `$(…)` — `x=$(cat <<EOF` … `EOF)` then `qsub a.sh`, and with `; qsub`,
+      `&& qsub`, `<<'EOF'`, `<<-EOF`, `"$(…)"`, `EOF )`, `$(echo $(cat <<EOF … EOF))`: no submit (the body never
+      ended, swallowing the rest) → `qsub`. Bash 5.2 ends the body at a line that starts with the delimiter and has a
+      `)` after it, and reads the rest of that line as commands (`EOFX)` runs X); not when that rest starts with `;`,
+      `&` or `|` (`EOF;)`: a syntax error, nothing runs), nor while another here-document is still to be read.
+    - `$((` that is a subshell, not arithmetic (`$((#((` … `) )`, `$((cat <<X` … `) )`): read in time quadratic in
+      the command (25 s for 88 KB) → linear (0.03 s for 55 KB): the parenthesis count that tells arithmetic apart
+      stops where the lexer found the end of the `$(`.
+    - `ls *.sh | xargs -n1 bash`, `find … -print0 | xargs -0 -n1 sh`: refused at the doors as unreadable (a shell fed
+      a pipe) → run: xargs turns the piped lines into arguments, and the command it runs reads no pipe. A `-c` left
+      last for xargs to fill (`… | xargs -0 bash -c`) still takes its command line from the pipe: refused as before.
   The same reading gives #176's advisory and Jobs mode's gate outside a swarm, so the forms above that submit now get
   them too. Not every refusal is of a submit: a command nested past the limit or piped into a shell is refused at the
   doors with nothing known to submit, and some forms are read as bash reads them where `/bin/sh` may not (a

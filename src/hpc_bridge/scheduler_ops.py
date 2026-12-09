@@ -1425,11 +1425,12 @@ _ADVICE = {_TOO_DEEP: "Write it more simply, with fewer levels of $(…), `bash 
            _FROM_PIPE: "Write it more simply: run those commands themselves, not piped into a shell."}
 
 
-def _subst_end(text: str, j: int) -> int:
-    """Index of the character that closes the command substitution opening at `j` (`$(` or a backtick), or len, by
-    counting parentheses: a quick reckoning, used only where the lexer does not read on (past `_MAX_DEPTH`) and to tell
-    an arithmetic `$(( … ))`. A parenthesis inside quotes or escaped does not count: `$(echo ")")`."""
-    n = len(text)
+def _subst_end(text: str, j: int, end: int | None = None) -> int:
+    """Index of the character that closes the command substitution opening at `j` (`$(` or a backtick), or `end`
+    (default len) when none does before it, by counting parentheses: a quick reckoning, used only where the lexer does
+    not read on (past `_MAX_DEPTH`) and, bounded by the end the lexer found, to tell an arithmetic `$(( … ))`. A
+    parenthesis inside quotes or escaped does not count: `$(echo ")")`."""
+    n = len(text) if end is None else end
     if text[j] == "`":
         k = j + 1
         while k < n and text[k] != "`":
@@ -1525,13 +1526,17 @@ def _continues(line: str) -> bool:
     return (len(line) - len(line.rstrip("\\"))) % 2 == 1
 
 
-def _heredoc_body(text: str, i: int, delim: str, tabs: bool, quoted: bool) -> tuple[str, int]:
-    """A here-document's body, from `i` through its delimiter line (or to the end): (the body, where the next line
-    starts). An UNQUOTED body's backslash-newlines are removed first, as bash removes them, so a joined line may be the
-    delimiter (`E\\` then `OF`); `<<-` strips each line's leading tabs."""
+def _heredoc_body(text: str, i: int, delim: str, tabs: bool, quoted: bool, in_subst: bool) -> tuple[str, int, bool]:
+    """A here-document's body, from `i` through its delimiter line (or to the end): (the body, where reading goes on,
+    whether that is mid-line). An UNQUOTED body's backslash-newlines are removed first, as bash removes them, so a
+    joined line may be the delimiter (`E\\` then `OF`); `<<-` strips each line's leading tabs. Inside a `$(…)`
+    (`in_subst`), bash 5.2 also ends the body at a line that starts with the delimiter and has a `)` after it, and reads
+    the rest of that line as commands (`EOF)` closes the `$(`; `EOFX)` runs X first) — unless the rest starts with
+    `;`, `&` or `|`, a syntax error that runs nothing (`EOF;)`): then the line is body, as bash reads it."""
     n = len(text)
     lines: list[str] = []
     while i < n:
+        start = i
         parts: list[str] = []
         while True:
             k = text.find("\n", i)
@@ -1542,10 +1547,15 @@ def _heredoc_body(text: str, i: int, delim: str, tabs: bool, quoted: bool) -> tu
                 break
             parts.append(line[:-1])
         line = "".join(parts)
-        if (line.lstrip("\t") if tabs else line) == delim:
+        lead = len(line) - len(line.lstrip("\t")) if tabs else 0
+        if line[lead:] == delim:
             break
+        rest = line[lead + len(delim) :]
+        if (in_subst and len(parts) == 1 and line.startswith(delim, lead) and ")" in rest
+                and not rest.lstrip(" \t").startswith((";", "&", "|"))):
+            return "\n".join(lines), start + lead + len(delim), True
         lines.append(line)
-    return "\n".join(lines), i
+    return "\n".join(lines), i, False
 
 
 class _Lexed(NamedTuple):
@@ -1616,15 +1626,14 @@ def _substitution(text: str, j: int, depth: int) -> tuple[int, _Lexed, str]:
         k = min(k, n)
         inner = text[j + 1 : k]
         return k, (_lex(inner, depth + 1) if depth < _MAX_DEPTH else _too_deep(inner)), "_"
-    if text.startswith("$((", j):
-        m = _subst_end(text, j + 1)
-        if text[m + 1 : m + 2] == ")":   # `$(( … ))`: arithmetic — only the substitutions inside it run
-            expr = text[j + 3 : m]
-            return m + 1, (_lexed([], _expansions(expr, depth + 1)) if depth < _MAX_DEPTH else _too_deep(expr)), "_"
     if depth >= _MAX_DEPTH:
         k = _subst_end(text, j)
         return k, _too_deep(text[j + 2 : k]), "_"
     sub, k = _lex_from(text, j + 2, depth + 1, nested=True)
+    # `$(( … ))` whose inner `(` closes right before the `)` that ends it: arithmetic — its words run nothing, only the
+    # substitutions inside it. The count stops where the lexer ended: a character is counted once per level it is in.
+    if text.startswith("$((", j) and _subst_end(text, j + 1, k) == k - 1:
+        return k, _Lexed([], sub.subs, sub.cut), "_"
     return k, sub, _cat_output(sub)
 
 
@@ -1767,11 +1776,14 @@ def _lex_from(text: str, i: int, depth: int, nested: bool) -> tuple[_Lexed, int]
                 closer.closes((True, "\n"))
             toks.append((True, "\n"))
             i += 1
-            for delim, tabs, quoted, at in heredocs:  # each body, through its delimiter line (or to the end)
-                body, i = _heredoc_body(text, i, delim, tabs, quoted)
+            for n_doc, (delim, tabs, quoted, at) in enumerate(heredocs, 1):  # each body, through its delimiter line
+                last = n_doc == len(heredocs)   # `EOF)` ends only the last: with another still to read, bash errs
+                body, i, mid_line = _heredoc_body(text, i, delim, tabs, quoted, nested and last)
                 toks[at] = (True, "<<" + body)
                 if not quoted:
                     subs += _expansions(body, depth)
+                if mid_line:   # `EOF)` inside a $(…): the rest of the line is read as commands
+                    break
             heredocs = []
         elif c in " \t\r":
             end_word()
@@ -2030,6 +2042,7 @@ def _submit_call(cmd: _Simple, depth: int, inside_job: bool, bodies: bool = Fals
     program, `eval`, `source`, `.`, `trap` and `builtin` are no command at all."""
     words = cmd.words
     k, direct, keywords, builtins = 0, True, True, True
+    xargs_input: _Simple | None = None   # under xargs: what xargs reads, which becomes the command's last arguments
     while k < len(words):
         w, base = words[k], words[k].rsplit("/", 1)[-1]
         if keywords and w in _LEADING_KEYWORDS:
@@ -2048,11 +2061,13 @@ def _submit_call(cmd: _Simple, depth: int, inside_job: bool, bodies: bool = Fals
         elif base in _COMMAND_OPTION and (line := _command_option(words[k + 1 :])) is not None:
             return _script_call(line, cmd, depth, inside_job, bodies)   # `su -c '…'`, `script -qc '…'`
         elif base in _WRAPPERS:
-            own = itertools.takewhile(lambda a: a.startswith("-"), words[k + 1 :])
+            own = list(itertools.takewhile(lambda a: a.startswith("-"), words[k + 1 :]))
             if base == "command" and {"-v", "-V"} & set(own):
                 return None  # `command -v sbatch` looks the name up; it runs nothing
             if base == "env":
                 words = words[: k + 1] + _env_split(words[k + 1 :])
+            if base == "xargs" and not any(a.startswith(("-a", "--arg-file")) for a in own):
+                xargs_input, cmd = cmd, _Simple(cmd.words)   # its stdin is its arguments: the command reads no pipe
             direct = direct and base not in _OWN_EXIT_HIDDEN
             builtins = builtins and base in _RUN_BUILTINS
             k, keywords = _past_wrapper(words, k + 1, base), base == "time"
@@ -2069,6 +2084,8 @@ def _submit_call(cmd: _Simple, depth: int, inside_job: bool, bodies: bool = Fals
         return None
     if name in _SHELLS:  # `bash -lc 'module load slurm; sbatch job.sh'`; `bash <<EOF`, `… | bash`: stdin
         script = next((args[j + 1] for j, a in enumerate(args[:-1]) if _DASH_C.fullmatch(a)), None)
+        if script is None and xargs_input is not None and args and _DASH_C.fullmatch(args[-1]):
+            return _script_call(_STDIN, xargs_input, depth, inside_job, bodies)   # `… | xargs bash -c`: its line
         if script is None and _reads_stdin(args):
             script = _STDIN
         return _script_call(script, cmd, depth, inside_job, bodies) if script else None
