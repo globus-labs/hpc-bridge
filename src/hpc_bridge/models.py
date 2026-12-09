@@ -138,7 +138,8 @@ class PartitionShape(BaseModel):
     memory_gb: float | None = None        # per node
     gpus: int | None = None               # per node (0: none)
     # the LARGEST node's GPUs, odd nodes included (a mixed CPU/GPU partition's smallest has none): what a whole node may
-    # bill, so the terms never count fewer GPUs than the node a block lands on (resources.charge)
+    # bill, so the terms never count fewer GPUs than the node a block lands on (resources.charge). PBS: of the nodes
+    # that can run a job, as `nodes` — a node no block can land on bills nothing
     max_gpus_per_node: int | None = None
     # PBS: the GPUs most of its GPU nodes have (its typical GPU node; the queue's typical node when none has a GPU), so
     # a few odd nodes never set what a request is checked and rows are fitted against (`node_gpus`). None: not known
@@ -154,7 +155,9 @@ class PartitionShape(BaseModel):
     # added for memory); False: not known (the terms say the scheduler may give and bill more cores than asked).
     max_mem_per_core_known: bool = False
     max_cores_per_node: int | None = None  # Slurm MaxCPUsPerNode: a job's cores on one node of this partition
-    nodes: int | None = None               # the nodes the partition has (TotalNodes / the nodes serving the queue)
+    # the nodes the partition has: Slurm, TotalNodes; PBS, the nodes serving the queue that can run a job — none that is
+    # down, offline, state-unknown… (Polaris lists a login node, `state-unknown,down`); None: not known
+    nodes: int | None = None
     max_cores_per_job: int | None = None  # the QOS per-job (or per-user) cap: Expanse `shared` is 127
     max_nodes_per_job: int | None = None   # the QOS's, or the partition's MaxNodes
     max_gpus_per_job: int | None = None
@@ -321,6 +324,11 @@ class BlockTerms(BaseModel):
     memory_gb: float | None = None          # per node
     memory_default: bool = False            # the partition's default memory per core (DefMemPerCPU): not sent
     gpus_per_node: int | None = None
+    # The CPUs a command or row on the block can use — what `nproc` shows at its start; every one running at once
+    # shares them — where a facility's template sets them: parsl's cores_per_node, Slurm's --cpus-per-task for the
+    # worker's step. Below `cores_per_node` where the template gives the worker less than the block holds (and bills).
+    # None: not set there — the worker gets the block's own CPUs.
+    usable_cpus: int | None = None
     # A memory above the cores' ENFORCED per-core memory share (hpc_bridge.resources.cores_for_memory, the Anvil live
     # test of 2026-11-10): `cores_per_node` is the raised count the block asks for and bills, `cores_asked` the count
     # asked (None: not raised); `memory_share_mb` the partition's enforced share, MaxMemPerCPU, in MB per core (None:
@@ -950,7 +958,10 @@ class CampaignTerms(BaseModel):
     cores_per_node: int | None = None
     memory_gb: float | None = None
     gpus_per_node: int | None = None
+    # the workers a block runs (parsl's worker pool: max_workers_per_node, at most one per CPU its worker gets), and
+    # the CPUs a row's processes can use — BlockTerms.usable_cpus: set where a facility's template sets them
     workers_per_node: int | None = None
+    usable_cpus: int | None = None
     walltime: str
     task_walltime_s: float
     drain_period_s: int

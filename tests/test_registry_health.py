@@ -20,7 +20,9 @@ def _entry(eid):
     return next(e for e in _seeds() if e.id == eid)
 
 
-_MD = {"endpoint_version": "4.16.0", "python_version": "3.13.13", "user_config_template": "engine: {}\n",
+# Delta's published metadata as its entry was last proven against (the endpoint version follows the seed's re-prove)
+_MD = {"endpoint_version": _entry("delta").compute.worker_env.verified_with, "python_version": "3.13.13",
+       "user_config_template": "engine: {}\n",
        "user_config_schema": {"type": "object"}, "endpoint_config": "display_name: x\n"}
 
 
@@ -94,8 +96,16 @@ def _unbaselined(eid):
     return CatalogEntry.model_validate({**_entry(eid).model_dump(mode="json"), "verification": None})
 
 
+def _floating(entry, **over):
+    """`entry` as a `float` one: no seed floats since 2026-12-09 (Delta and Anvil match their endpoint's parsl)."""
+    data = {**entry.model_dump(mode="json"), **over}
+    data["compute"]["worker_env"]["strategy"] = "float"
+    return CatalogEntry.model_validate(data)
+
+
 def test_an_unbaselined_facility_warns_and_an_ssh_entry_has_no_facility_check():
-    findings = health.check_facility(_unbaselined("anvil"), _Compute())
+    anvil_md = dict(_MD, endpoint_version=_entry("anvil").compute.worker_env.verified_with)
+    findings = health.check_facility(_unbaselined("anvil"), _Compute(anvil_md))
     assert [f.level for f in findings] == ["warn"] and "unbaselined" in findings[0].detail
     assert health.check_facility(_entry("expanse"), _Compute()) == []
 
@@ -121,9 +131,9 @@ def test_ssh_reachability():
 def test_a_parsl_release_after_a_float_entry_was_proven_warns():
     pypi = {"releases": {"2026.10.5": [{"upload_time_iso_8601": "2026-10-05T22:45:00Z"}],
                          "2026.10.12": [{"upload_time_iso_8601": "2026-10-12T22:45:00Z"}]}}
-    anvil = CatalogEntry.model_validate({**_unbaselined("anvil").model_dump(mode="json"), "last_validated": "2026-10-06"})
-    findings = health.check_releases([anvil, _entry("delta")], pypi=lambda pkg: pypi)
-    assert [f.entry for f in findings] == ["anvil"]  # delta pins parsl: a release does not move its worker
+    anvil = _floating(_unbaselined("anvil"), last_validated="2026-10-06")
+    findings = health.check_releases([anvil, _entry("delta"), _entry("anvil")], pypi=lambda pkg: pypi)
+    assert [f.entry for f in findings] == ["anvil"]  # a match worker reads its endpoint's parsl: a release moves neither
     assert findings[0].level == "warn" and "2026.10.12" in findings[0].detail
     later = CatalogEntry.model_validate({**anvil.model_dump(mode="json"), "last_validated": "2026-10-13"})
     assert health.check_releases([later], pypi=lambda pkg: pypi)[0].level == "ok"
@@ -263,7 +273,7 @@ def test_a_missing_field_is_reported_never_read_as_a_match():
 
 
 def test_a_parsl_release_the_same_day_as_the_proof_is_caught():
-    anvil = _verified(_entry("anvil"), worker="py3.13.12 dill0.3.9 parsl2026.10.5 on a007")
+    anvil = _floating(_verified(_entry("anvil"), worker="py3.13.12 dill0.3.9 parsl2026.10.5 on a007"))
     same_day = {"info": {"version": "2026.10.12"},
                 "releases": {"2026.10.12": [{"upload_time_iso_8601": f"{anvil.verification.verified_on}T22:45:00Z"}]}}
     findings = health.check_releases([anvil], pypi=lambda pkg: same_day)

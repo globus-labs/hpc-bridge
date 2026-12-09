@@ -40,7 +40,8 @@ def ingest(index_id: str, seed_path: str | Path, client) -> int:
                 + personal_raw_problems(row))   # the personal route, which the client reads leniently
 
     bad = {e.id: probs for e in catalog.entries()
-           if (probs := raw_problems(e.id) + worker_env_problems(e.compute) + verification_problems(e))}
+           if (probs := raw_problems(e.id) + worker_env_problems(e.compute, e.compute_mep_uuid)
+               + verification_problems(e))}
     if bad:
         raise ValueError("refusing to ingest — entry problems (worker_env / verification / account_hint / "
                          "defaults.extra / defaults.partitions / personal): "

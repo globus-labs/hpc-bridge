@@ -150,6 +150,21 @@ def test_a_whole_pbs_node_bills_the_largest_nodes_gpus_never_the_typical_ones():
     assert "(4 GPUs)" in resources.refusal({resources.GPUS: 8}, q, named=[resources.GPUS], word="queue")
 
 
+def test_a_pbs_node_that_cant_run_a_job_shapes_no_queue():
+    # The probe's 7th column is the state that keeps nodes from running a job (empty: they can). Those nodes set no
+    # figure and no size; a queue whose own nodes all can't run borrows no shape from the nodes no queue is tied to.
+    parts = resources.classify_pbs(
+        queues=["gpu", "main"],
+        nodes=["4|64|512gb|8|force_excl|gpu|offline", "10|64|256gb|4|default_shared||",
+               "1|32|128gb|7|default_shared||state-unknown,down", "3|64|256gb|3|default_shared||offline"],
+        queue_attrs=[], server_attrs=[])
+    p = {x.name: x for x in parts}
+    assert (p["main"].cores, p["main"].gpus, p["main"].max_gpus_per_node, p["main"].nodes) == (64, 4, 4, 10)
+    assert (p["gpu"].kind, p["gpu"].cores, p["gpu"].gpus, p["gpu"].nodes) == (None, None, None, None)
+    assert resources.pbs_node_counts(["4|64|512gb|8|force_excl|gpu|offline", "10|64|256gb|4|default_shared||"]) == (
+        10, 14)
+
+
 def test_a_pbs_probe_reaches_the_proposal():
     text = "\n".join([
         "HPCB_PROBE_BEGIN", "USER=u", "HOME=/home/u", "SCHED=pbs", "QUEUE=debug", "QUEUE=prod",

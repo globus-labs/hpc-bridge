@@ -4506,6 +4506,14 @@ async def open_campaign(ctx: Context, pool: CampaignPool | None = None, envelope
     each block job and the user's own qdel/scancel. The pool takes what the facility's template renders: keys it fixes
     otherwise are refused by name (not_rendered), and gpus=N there pins one worker per GPU (available_accelerators).
 
+    What a row's processes can use is the CPUs of the block's worker: on Slurm one job step, bound to its
+    --cpus-per-task where one is set, shared by every row running on the block at once. On a facility endpoint whose
+    template renders a core count (cores_per_node), a whole node sends the node's cores; where the worker gets fewer,
+    the terms say so (`usable_cpus`, and `workers_per_node`). hpc-bridge's own endpoint over SSH sends none for a whole
+    node, and the worker's step gets the job's CPUs. `nproc` at a row's start shows what it can use (each result
+    carries it), and status names a block whose rows saw fewer CPUs, or that runs fewer workers, than the terms
+    said.
+
     `pool`: max_blocks, walltime (HH:MM:SS, each block) and task_walltime_s (the most seconds one row may run; it fixes
     the pool's drain period — or, where a facility's template renders none, each row starts only while its block has
     that much walltime left) are required; partition, account,
