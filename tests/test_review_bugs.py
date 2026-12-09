@@ -291,13 +291,19 @@ def test_transient_conflict_needs_the_endpoint_shape():
     assert _transient_dispatch_failure("Endpoint da3d is already in use: possibly due to concurrent requests -- please try again")
 
 
-# 13. a dual-reach entry is consumed as a MEP: no client-side templating ----------------------
+# 13. a dual-reach entry was consumed as a MEP, shipping client-side templating to the worker -------------------
+# Since facility routes (2026-12-08) a top-level ssh_host beside compute_mep_uuid is refused outright: the SSH route
+# goes in a `personal:` block, where {user}/{venv} are its own and the facility route's top level keeps the rule.
 def test_dual_reach_entry_rejects_client_side_templating():
     from pydantic import ValidationError
+    templated = {"scheduler": "slurm", "interface": "ib0", "env_setup": "x", "scratch_root": "/s/{user}"}
+    for over in ({"ssh_host": "h.example.edu", "compute": templated}, {"ssh_host": "h.example.edu"}):
+        with pytest.raises(ValidationError, match="personal"):
+            fake_mep_entry(**over)
     with pytest.raises(ValidationError, match="client-side templating"):
-        fake_mep_entry(ssh_host="h.example.edu", compute={"scheduler": "slurm", "interface": "ib0", "env_setup": "x", "scratch_root": "/s/{user}"})
-    ok = fake_mep_entry(ssh_host="h.example.edu")
-    assert ok.compute_mep_uuid and ok.ssh_host
+        fake_mep_entry(compute=templated)                      # the facility route's top level: still refused
+    two = fake_mep_entry(personal={"ssh_host": "h.example.edu", "compute": templated})
+    assert two.routes() == ("facility", "personal") and two.route("personal").compute.scratch_root == "/s/{user}"
 
 
 # 14. a BYO config is cached only once the bootstrap accepted it ------------------------------

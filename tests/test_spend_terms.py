@@ -60,7 +60,7 @@ async def _mep_app(monkeypatch, entry: CatalogEntry | None = None, *, canary: Ca
                         lambda e, *, account: MEPFacility.from_entry(e, account=account or None, client_factory=_Status))
     app = AppCtx(facility=FakeFacility(), profile=Profile())
     _runners(app, canary)
-    res = await server._connect_facility(app, entry.id)
+    res = await server._connect_facility(app, entry.id, route="facility")   # Anvil's seed offers a personal one too
     assert res.phase == "needs_account", res
     return app, res
 
@@ -130,7 +130,7 @@ async def test_ensure_endpoint_up_needs_confirmation_names_the_block(monkeypatch
 
 
 async def test_needs_account_names_the_block_and_the_hint_on_both_tools(monkeypatch):
-    hint = "your ALCF project name, as listed in the ALCF portal (e.g. Diaspora)"
+    hint = "your ALCF project name, as listed in the ALCF portal (e.g. MyProject)"
     app, _ = await _mep_app(monkeypatch, fake_mep_entry(account_required=True, account_hint=hint))
     res = await _ensure_endpoint_up(app, shape="compute", confirm_spend=True)
     assert res.status == "needs_account" and res.block is not None
@@ -365,8 +365,8 @@ async def test_a_pbs_facility_endpoint_says_queue(monkeypatch):
 
 def test_the_seeds_carry_their_account_hints():
     entries = {e.id: e for e in BundledCatalog(SEEDS).entries()}
-    assert entries["polaris"].account_hint == "your ALCF project name, as listed in the ALCF portal (e.g. Diaspora)"
-    assert "lowercased (e.g. cis250223)" in entries["anvil"].account_hint
+    assert entries["polaris"].account_hint == "your ALCF project name, as listed in the ALCF portal (e.g. MyProject)"
+    assert "lowercased (e.g. abc123456)" in entries["anvil"].account_hint
     assert "expanse-client user -r expanse" in entries["expanse"].account_hint
     assert "'accounts'" in entries["delta"].account_hint
     assert entries["globus-labs"].account_hint is None and entries["globus-labs"].account_required is False

@@ -385,10 +385,12 @@ def _spend_floor_guidance(app: AppCtx | None, terms: BlockTerms | None = None) -
             "shape='login'). Login-node work (shape='login') needs no confirmation.")
 
 
-def _unapplied_presets_note(*, named: bool, facility_endpoint: bool, own_partition: bool) -> str:
+def _unapplied_presets_note(*, named: bool, facility_endpoint: bool, own_partition: bool,
+                            route: str | None = None) -> str:
     """One clause for a connect when an env preset (HPC_BRIDGE_ACCOUNT, HPC_BRIDGE_PARTITION) is set but not used here,
-    so the user is not surprised: this facility is not the one HPC_BRIDGE_MACHINE names (`named`); or it is, but the
-    partition preset never applies to a facility endpoint (whose entry sets it), nor over a partition given in
+    so the user is not surprised: this facility is not the one HPC_BRIDGE_MACHINE names (`named`) — or this is the
+    other route of that facility, and `route` names the one the presets belong to (binding.presets_route); or it is,
+    but the partition preset never applies to a facility endpoint (whose entry sets it), nor over a partition given in
     details= (`own_partition`). Names the variables, never their values; empty when every preset set is used."""
     account, partition = config.account() is not None, config.partition() is not None
     if not named:
@@ -396,7 +398,7 @@ def _unapplied_presets_note(*, named: bool, facility_endpoint: bool, own_partiti
         if not unused:
             return ""
         machine = config.machine()
-        target = (f"HPC_BRIDGE_MACHINE={machine}" if machine else
+        target = ((f"the {route} route of " if route else "") + f"HPC_BRIDGE_MACHINE={machine}" if machine else
                   "the facility HPC_BRIDGE_MACHINE names, and HPC_BRIDGE_MACHINE is unset")
         one = len(unused) == 1
         return (f"({' and '.join(unused)} {'applies' if one else 'apply'} only to {target}, so "

@@ -67,6 +67,10 @@ def main(argv: list[str]) -> int:
     if entry is None:
         print(f"no entry {a.entry_id!r} in {a.seed}")
         return 2
+    if "facility" not in entry.routes():
+        print(f"{a.entry_id!r} has no facility endpoint (its route: {', '.join(entry.routes())})")
+        return 2
+    entry = entry.route("facility")   # the facility's multi-user endpoint: a personal route beside it is not checked here
     if a.partition:
         entry.defaults.partition = a.partition
     if a.walltime:

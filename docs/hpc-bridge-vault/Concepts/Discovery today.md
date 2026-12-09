@@ -31,12 +31,15 @@ The remaining discovery-channel machinery — per-channel **ablation flags** and
 Moved here from the README (2026-09-04) when the front page was rewritten for new users. `connect_facility`
 resolves a machine server-side, first hit wins; rungs ①–③ cost no SSH, only a brand-new un-indexed machine
 falls to the probe. The registry wins for any catalogued id; a cluster you discovered yourself hits ③ and
-reconnects zero-SSH from the local cache; a facility MEP is attached at ② with no login node at all.
+reconnects zero-SSH from the local cache; a facility MEP is attached at ② with no login node at all. A registry
+facility that offers two routes (its multi-user endpoint and a personal endpoint over SSH, [[Facility routes]]) is
+asked about first — `choose_route`, before the login and the ladder — unless the call names `route=`; its personal
+route then comes up over SSH like any SSH entry, its facility route attaches.
 
 ```mermaid
 flowchart TB
   subgraph agent["you / the agent — the only calls"]
-    LF["list_facilities()"] -.->|"pick one"| CF["connect_facility(facility, ssh_host?)"]
+    LF["list_facilities()"] -.->|"pick one"| CF["connect_facility(facility, ssh_host?, route?)"]
   end
   subgraph server["inside connect_facility — resolved server-side · first hit wins"]
     direction LR

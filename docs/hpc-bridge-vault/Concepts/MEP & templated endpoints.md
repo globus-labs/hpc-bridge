@@ -5,7 +5,7 @@
 
 ## What it is
 
-The endpoint hpc-bridge *stands up* is a Globus Compute **v4 Multi-User Endpoint (MEP)** run in *personal / single-user* mode. "Multi-user" here names the **manager + templated-UEP** architecture — *not* identity mapping. (The *other* sense — a manager the **facility** runs in true multi-user mode with identity mapping, which hpc-bridge *consumes* with zero SSH — is [[facility-mep]]; the architecture below is the same, only who owns the manager and the template differs.)
+The endpoint hpc-bridge *stands up* is a Globus Compute **v4 Multi-User Endpoint (MEP)** run in *personal / single-user* mode. "Multi-user" here names the **manager + templated-UEP** architecture — *not* identity mapping. (The *other* sense — a manager the **facility** runs in true multi-user mode with identity mapping, which hpc-bridge *consumes* with zero SSH — is [[facility-mep]]; the architecture below is the same, only who owns the manager and the template differs. One registry entry can offer both, as two **routes** into the same facility: `facility`, the facility's endpoint, and `personal`, the endpoint below stood up over SSH — [[Facility routes]].)
 
 - **Manager** — a detached daemon on one login node. Its `config.yaml` is **engine-free** (just `display_name`, `amqp_port`). It registers with Globus and listens on AMQP.
 - **UEP (User Endpoint Process)** — forked by the manager *per task*. Its engine + provider come from `user_config_template.yaml.j2`, rendered from the `user_endpoint_config` dict the task carries.
@@ -25,7 +25,7 @@ flowchart TD
 
 ## Shapes: one endpoint, many configs
 
-`user_endpoint_config` is a named bag of template vars — a **shape** ([[shapes]]). `shape="compute"` renders a scheduler block (billed compute); `shape="login"` renders a `LocalProvider` (a free process on the login node — also the no-SSH discovery channel). `compute` is **scheduler-neutral**: the facility's `profile.scheduler` (`SlurmFacility.config_template`, [[facility-remote]]) selects `_SLURM_TEMPLATE`/`_PBS_TEMPLATE`, and thus the provider (`SlurmProvider` / `PBSProProvider`) and launcher. A facility MEP serves **only** `compute` (its schema rejects the `LocalProvider` login shape) — see [[Resource shapes & the spend floor]].
+`user_endpoint_config` is a named bag of template vars — a **shape** ([[shapes]]). `shape="compute"` renders a scheduler block (billed compute); `shape="login"` renders a `LocalProvider` (a free process on the login node — also the no-SSH discovery channel). `compute` is **scheduler-neutral**: the facility's `profile.scheduler` (`SlurmFacility.config_template`, [[facility-remote]]) selects `_SLURM_TEMPLATE`/`_PBS_TEMPLATE`, and thus the provider (`SlurmProvider` / `PBSProProvider`) and launcher. A facility MEP serves **only** `compute` (its schema rejects the `LocalProvider` login shape) — see [[Resource shapes & the spend floor]]. That is why a facility route is compute only (no Jobs, swarms or free login commands; campaigns drain-only), what `list_facilities` says it `can` do is read from these shapes, and every limit it meets names the facility's personal route, where it has one.
 
 ## How it shows up in the code
 

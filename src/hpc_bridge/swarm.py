@@ -44,9 +44,10 @@ from typing import Any
 from . import batch, jobs
 from .agents import Agent
 from .config import _parse_hhmmss
-from .context import AppCtx, _no_facility_bound
+from .context import AppCtx, _has_login_shape, _no_facility_bound
 from .ledger import SWARM_MAX_HOURS, Ledger
 from .models import JobInfo, SwarmInfo, SwarmResult, SwarmTerms
+from .notices.phrases import personal_route_pointer
 
 MAX_DEADLINE_H = SWARM_MAX_HOURS   # 47 h: inside the 48 h life of the exchange token minted at its submit
 DEAD_MAN_MINUTES = (15, 24 * 60)    # D19: from 15 minutes to 24 hours (a laptop asleep overnight)
@@ -646,11 +647,12 @@ async def open_swarm(app: AppCtx, agent: Agent, *, agents: Any = None, walltime:
         return SwarmResult(phase="refused", reason="no_facility", notice=(
             "No facility is connected: connect_facility first, then ask for the swarm again. Nothing was recorded."))
     if not jobs._can_reach(app):   # its counterpart is laid down, and its job submitted and read, over the login shape
+        why, then = (("a facility's multi-user endpoint has none", personal_route_pointer(app))
+                     if not _has_login_shape(app) else
+                     ("this endpoint's is not up yet", "Or bring it up (connect_facility) and ask again."))
         return SwarmResult(phase="refused", reason="no_login_shape", notice=(
             "A swarm needs the endpoint's free login shape — its counterpart is laid down, and its job submitted and "
-            "read, through it — and this one has none (a facility's multi-user endpoint) or is not up yet. Use "
-            "run_batch on a confirmed block instead, or ask on an endpoint hpc-bridge stood up over SSH. Nothing was "
-            "recorded."))
+            f"read, through it — and {why}. Use run_batch on a confirmed block instead. {then} Nothing was recorded."))
     if agent.implicit:
         return SwarmResult(phase="refused", reason="one_agent", notice=(
             "A swarm is for a harness that names each of its agents (in its requests' MCP _meta); this client names "

@@ -1,6 +1,6 @@
 """Phrases several notices share: the idle-release window and its skipped end, clock times, a block's partition and
-account, the user's own scheduler commands, what a facility endpoint did not do to a block it let go of, and the bare
-`hpc-bridge error: …` for a failure no notice explains."""
+account, the user's own scheduler commands, what a facility endpoint did not do to a block it let go of, where its
+limits are lifted (`personal_route_pointer`), and the bare `hpc-bridge error: …` for a failure no notice explains."""
 from __future__ import annotations
 
 import math
@@ -103,6 +103,30 @@ def _left_block_clause(left: LeftBlock, scheduler: str | None, *, subject: str =
     end = f" (`{_scheduler_cmds(scheduler)[0].format(job=left.job)}` on that facility ends it)" if left.job else ""
     return (f"{which} was not cancelled — no cancel channel on a facility endpoint: it bills until that facility's "
             f"idle-release{end}")
+
+
+def personal_route_pointer(app: AppCtx) -> str:
+    """The one pointer a facility endpoint's limits carry (Planned/Facility routes, D4): what reaches the same facility
+    with everything working. Its personal route where the registry offers one (`AppCtx.personal_route`:
+    `connect_facility('<id>', route='personal')`), else the cluster brought as the user's own — under a name of their
+    own, since a connect naming the registry's id reaches the registry's entry whatever ssh_host it gives. A switch is a
+    new connect, which the user confirms. Consumer-neutral: one wording at every place a facility endpoint refuses or
+    limits something (the connect notice, a campaign's terms and abort refusals, submit_job, open_swarm, login_shell, a
+    refused shape)."""
+    if app.personal_route:
+        how = f"connect_facility('{app.personal_route}', route='personal')"
+    else:
+        how = own_cluster(app.bound_entry.id if app.bound_entry is not None else app.pinned_machine)
+    return f"Your own endpoint over SSH lifts these limits: {how} — a switch the user confirms first."
+
+
+def own_cluster(named: str | None) -> str:
+    """How to reach a registry facility over SSH where the registry offers no personal route: bring the cluster as your
+    own, under a name of your own — a connect naming the registry's id (`named`) reaches the registry's entry, whatever
+    ssh_host it gives. Said by `personal_route_pointer` and by a refused `route='personal'` (connect)."""
+    return ("bring the cluster as your own with connect_facility('<a name of your own>', ssh_host='<its login host>')"
+            + (f", under a name other than '{named}' (that name reaches the registry's facility endpoint)"
+               if named else ""))
 
 
 def _hpc_bridge_error(exc: BaseException) -> str:

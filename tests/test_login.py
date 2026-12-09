@@ -309,19 +309,28 @@ def test_complete_with_code_after_expiry_is_refused(monkeypatch):
 
 async def test_connect_gate_runs_before_the_catalog_read(monkeypatch):
     # review MERGE-BLOCKER: the gate used to sit after make_catalog(), whose Client() would run the
-    # SDK's command-line login on the MCP transport (stdout URL + stdin input()) on a fresh install.
+    # SDK's command-line login on the MCP transport (stdout URL + stdin input()) on a fresh install. The registry
+    # client no longer prompts (binding._make_search_client: do_version_check=False, anonymous unless a login already
+    # holds the scope — list_facilities reads it with no login at all). Since facility routes (2026-12-08) that one
+    # anonymous read comes BEFORE the gate, so a two-route facility's question is asked first; nothing else does — no
+    # second read, no probe, no SSH. A registry that fails there is left to the connect after the gate.
     from hpc_bridge import server
 
-    app = AppCtx(facility=FakeFacility(), profile=Profile())
-    app.login_flow = _StubFlow(required=True)
+    for catalog in (FakeCatalog([]), None):
+        app = AppCtx(facility=FakeFacility(), profile=Profile())
+        app.login_flow = _StubFlow(required=True)
+        reads = []
 
-    def no_catalog():
-        raise AssertionError("catalog must not be touched before the login gate")
+        def read(catalog=catalog, reads=reads):
+            reads.append(1)
+            if catalog is None:
+                raise RuntimeError("the registry is down")
+            return catalog
 
-    monkeypatch.setattr(binding, "make_catalog", no_catalog)
-    monkeypatch.setattr(connect, "_propose_or_ask", lambda *a, **k: (_ for _ in ()).throw(AssertionError("no SSH probe before login")))
-    res = await server._connect_facility(app, "anything", ssh_host="login.example.edu")
-    assert res.phase == "needs_login"
+        monkeypatch.setattr(binding, "make_catalog", read)
+        monkeypatch.setattr(connect, "_propose_or_ask", lambda *a, **k: (_ for _ in ()).throw(AssertionError("no SSH probe before login")))
+        res = await server._connect_facility(app, "anything", ssh_host="login.example.edu")
+        assert res.phase == "needs_login" and reads == [1], res
 
 
 async def test_authenticate_mode_override_forces_paste():

@@ -32,6 +32,22 @@ internal hostile pbs_mep slices nersc aurora`) and **4 network topologies** (`in
 `HPCB_FAKE_TOPOLOGY`: where the client sits; `topology_roundtrip`) that is now the main regression backbone; the lab
 cluster is the real-hardware check.
 
+## Facility routes (2026-12-08, branch `feat/facility-routes`) — built, hermetic gate green; live checks pending
+
+A registry entry offers up to two routes into one facility: `facility` (its multi-user endpoint, the top level) and
+`personal` (an endpoint hpc-bridge stands up over SSH, a `personal:` block; its own id `<id>-personal`). A two-route
+facility's `connect_facility` with no `route` answers `choose_route` before anything else (one anonymous registry read
+before the login gate, read once per connect); `HPC_BRIDGE_ROUTE` picks a pin's route (default: facility), which is
+the session's choice and the one route the env presets belong to. `list_facilities` answers `routes` (`route`, `can`,
+`needs`, `proven`) in place of `access`/`access_note`, and the summary no longer carries `last_validated` (it never
+covered a personal route: `proven` is per route). Every limit a facility endpoint meets names its personal route
+(`notices.phrases.personal_route_pointer`). The Anvil seed's personal route (from the retired SSH entry) was proven by
+the free live check of 2026-12-08 (`verified_on`). **Pending:** Delta's and Polaris's personal routes (probes under a
+name of your own, since a registry id reaches the registry's entry; Polaris needs the maintainer's second
+MobilePASS+ passcode, Delta's NCSA Duo is paused); the ingest of Anvil's personal route after merge and release (the
+maintainer's OK). Design, as-built and the live record: vault `Planned/Facility routes.md`; proofs
+`tests/test_facility_routes.py`.
+
 ## Swarm phase 4: the swarm cells in the fake-cluster sweep (2026-12-06, branch `harness/swarm-cells`) — all ten OK live on the `aurora` stack
 
 Harness only; no product code. Every swarm cell now runs on a new fake-cluster profile, **`aurora`**: `polaris` plus a
@@ -755,7 +771,7 @@ This repo ships a **live-agent regression harness** — its own test tier, separ
 - `src/hpc_bridge/server.py` — the FastMCP tools, lifespan and orchestration seams (`_connect_facility`, `_ensure_endpoint_up`, `_run_shell`/`_poll_task`, `_stop_endpoint`/`_stop_mep`, teardown). Since the split the rest lives beside it: `connect.py` (the connect flow, `_connect_mep`, `_drop_dead_pin`), `warmth.py` (the warmth state machine, `_shape_reject`, `_provision`), `notices/` (every agent-facing text, one module per tool that speaks it: `connect`, `spend`, `block`, `earlier`, `stop`, `outcomes`, `phrases`), `terms.py` (a block's terms and size, worked out), `cost.py`, `binding.py`, `scheduler_ops.py`, `login_gate.py`, `context.py`, `config.py`.
 - `src/hpc_bridge/login.py` + `login_flow_manager.py` — the in-terminal Globus login (`LoginFlow`; the quiet loopback manager + paste-back).
 - `src/hpc_bridge/facility/` — `remote.py` (SSH `SlurmFacility`, Slurm + PBS), `local.py`, **`mep.py`** (`MEPFacility`, zero SSH), `base.py` (the `Facility` protocol + `EndpointHandle`).
-- `src/hpc_bridge/catalog/` — `entry.py` (the `CatalogEntry` model + `CatalogSummary.access`), `search.py` (the registry client + `PUBLIC_REGISTRY_INDEX`), `seed/*.yaml` (curator ingest sources), `ingest.py` (`hpc-bridge-catalog` CLI).
+- `src/hpc_bridge/catalog/` — `entry.py` (the `CatalogEntry` model, its routes — `route`, `PersonalRoute` — and `CatalogSummary.routes`), `search.py` (the registry client + `PUBLIC_REGISTRY_INDEX`), `seed/*.yaml` (curator ingest sources), `ingest.py` (`hpc-bridge-catalog` CLI).
 - `scripts/fresh_user_session.sh` — the fresh-user launcher; `agentic/clean-session.sh` — the pristine-Claude launcher (keeps your Globus login).
 - `docs/hpc-bridge-vault/` — the design record (Obsidian). `docs/user/` — end-user docs (install, quickstart, facilities, login, costs, other MCP hosts, troubleshooting).
 - `agentic/` — the live-agent regression harness (`harness/`, `scenarios/`, `run_smoke.sh`, `run_suite.py`, `fakecluster/`, `README.md`).

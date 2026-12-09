@@ -273,7 +273,7 @@ _BATCH_PHASES = ("admitting", "waiting", "needs_confirmation", "needs_account", 
 ANSWER_PHASES: dict[str, tuple[str, ...]] = {
     "run_shell": _SHELL_PHASES, "poll_task": _SHELL_PHASES, "reset_session": _SHELL_PHASES,
     "connect_facility": ("needs_account", "provisioning", "needs_facility_details", "proposed_facility_details",
-                         "needs_preauth", "needs_login", "unsupported", "failed"),
+                         "needs_preauth", "needs_login", "choose_route", "unsupported", "failed"),   # + facility routes
     "authenticate": _LOGIN_PHASES, "complete_login": _LOGIN_PHASES,
     "complete_preauth": ("opened", "failed", "needs_terminal"),
     # batch phase 1: run_batch's and status's BatchStatus

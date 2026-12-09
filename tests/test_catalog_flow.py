@@ -131,8 +131,9 @@ async def test_list_facilities_summaries_are_agent_safe(monkeypatch):
     monkeypatch.setattr(binding, "make_catalog", lambda: FakeCatalog([fake_entry(id="anvil", facility_key="purdue")])
     )
     fields = set(type((await _list_facilities(""))[0]).model_fields)
-    # identity/provenance only — never executable config or raw UUIDs.
-    assert {"subject", "id", "facility", "provenance", "last_validated"} <= fields
+    # identity/provenance only — never executable config or raw UUIDs. (How each route was proven is per route since
+    # facility routes: `routes[].proven`, not the entry's `last_validated`.)
+    assert {"subject", "id", "facility", "provenance", "routes"} <= fields
     assert not ({"env_setup", "compute", "transfer_endpoint_uuid", "ssh_host"} & fields)
 
 
@@ -774,14 +775,22 @@ def test_facility_from_mep_entry_builds_mepfacility_with_no_ssh(monkeypatch):
     assert "account" not in uec and "compute" not in uec  # shape_config('compute') adds compute=True
 
 
-def test_mep_wins_when_an_entry_carries_both_reaches(monkeypatch):
+def test_an_entry_with_both_reaches_builds_the_route_asked_for(monkeypatch):
+    # Before facility routes (2026-12-08) an entry with both reaches was built as its MEP, its SSH side unreachable.
+    # Now a top-level ssh_host beside compute_mep_uuid is refused, and the SSH side is a `personal:` route
+    import pytest
+    from pydantic import ValidationError
+
     from hpc_bridge.facility.mep import MEPFacility
+    from hpc_bridge.facility.remote import SlurmFacility
     from hpc_bridge.server import _facility_from_entry
     monkeypatch.setenv("HPC_BRIDGE_SSH_USER", "u")
-    both = fake_mep_entry(ssh_host="globus1.example.edu", compute={
-        "scheduler": "slurm", "interface": "enP7s7", "env_setup": "x", "scratch_root": "$HOME/.hpc-bridge",
-    })
-    assert isinstance(_facility_from_entry(both, account=""), MEPFacility)
+    compute = {"scheduler": "slurm", "interface": "enP7s7", "env_setup": "x", "scratch_root": "$HOME/.hpc-bridge"}
+    with pytest.raises(ValidationError, match="personal"):
+        fake_mep_entry(ssh_host="globus1.example.edu", compute=compute)
+    both = fake_mep_entry(compute=compute, personal={"ssh_host": "globus1.example.edu", "compute": compute})
+    assert isinstance(_facility_from_entry(both.route("facility"), account=""), MEPFacility)
+    assert isinstance(_facility_from_entry(both.route("personal"), account=""), SlurmFacility)
 
 
 async def test_startup_pin_on_a_mep_entry(monkeypatch):

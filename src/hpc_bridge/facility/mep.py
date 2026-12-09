@@ -7,6 +7,7 @@ from typing import Any
 
 from ..login import LOGIN_EXPIRED, login_expired
 from ..profile import Profile
+from ..shapes import FACILITY_ENDPOINT_SHAPES
 from .base import EndpointHandle, endpoint_metadata
 
 # Tokens a MEP entry's env_setup (→ worker_init) may carry; resolved at attach from the facility's
@@ -76,8 +77,9 @@ class MEPFacility:
     # Capabilities the server reads via getattr (the same style as `bootstrap`/`teardown`/
     # `scratch_root` on other facilities). No login shape exists on a MEP, and the server DERIVES the
     # rest from that one fact: no login shape ⇒ no scancel-over-login release channel ⇒ stop is
-    # draining-only, teardown is a no-op, and every shape is billed.
-    supported_shapes: tuple[str, ...] = ("compute",)
+    # draining-only, teardown is a no-op, and every shape is billed. What a facility route can do (list_facilities'
+    # `can`) is read from the same shapes (catalog.entry.route_can).
+    supported_shapes: tuple[str, ...] = FACILITY_ENDPOINT_SHAPES
 
     def __init__(
         self,

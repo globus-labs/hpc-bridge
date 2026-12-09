@@ -337,7 +337,9 @@ def run_checks(seeds: list[CatalogEntry], *, index_id: str, search=None, compute
     out: list[Finding] = []
     if "index" not in skip and search is not None:
         out += check_index(seeds, search, index_id)
-    for e in seeds:
+    # each route on its own (CatalogEntry.route): a facility endpoint's checks on its facility route, the SSH host's on
+    # its personal route, whose findings carry the route's own id (`<id>-personal`)
+    for e in (seed.route(name) for seed in seeds for name in seed.routes()):
         if "facility" not in skip and compute is not None:
             out += check_facility(e, compute)
         if "ssh" not in skip:

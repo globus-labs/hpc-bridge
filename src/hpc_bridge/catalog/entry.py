@@ -9,9 +9,10 @@ import unicodedata
 import uuid
 from typing import Any, Literal, NamedTuple
 
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import BaseModel, Field, PrivateAttr, field_validator, model_validator
 
-from ..models import PartitionShape, validate_host, validate_node_proxy
+from ..models import PartitionShape, RouteName, RouteSummary, validate_host, validate_node_proxy
+from ..shapes import FACILITY_ENDPOINT_SHAPES, SHAPES
 
 
 class Allocation(BaseModel):
@@ -748,6 +749,57 @@ class Defaults(BaseModel):
         return out or None
 
 
+class PersonalRoute(BaseModel):
+    """An entry's personal route (Planned/Facility routes, 2026-12-08): an endpoint hpc-bridge stands up over SSH,
+    beside the facility's own multi-user endpoint that the entry's top-level fields describe.
+    `CatalogEntry.route("personal")` puts these fields in place of the entry's: `compute` whole (client-side
+    `{venv}`/`{user}` forms allowed, as on any SSH entry), `defaults` merged over the entry's (its `partitions`
+    inherited; `extra`, the facility template's own keys, is not carried). `verified_on`: when a live free check
+    (bootstrap, a scheduler read, teardown) last proved the route; None until one has."""
+
+    ssh_host: str
+    auth_method: Literal["ssh-key", "mfa-otp", "sfapi"] = "ssh-key"
+    allocation: Allocation | None = None
+    compute: Compute
+    defaults: dict[str, Any] = Field(default_factory=dict)
+    verified_on: datetime.date | None = None
+
+
+# What each route is, in the words a refusal names it by.
+_ROUTE_WORDS = {"facility": "the facility's own multi-user endpoint",
+                "personal": "your own endpoint, which hpc-bridge stands up over SSH"}
+
+
+def route_can(shapes: tuple[str, ...]) -> str:
+    """What a route can do, read from the shapes its endpoint serves (list_facilities' `can`): with a free login shape,
+    everything hpc-bridge does; with the compute shape alone (a facility's multi-user endpoint: `MEPFacility`'s
+    `supported_shapes`), compute only, and `route_limits`. Never a hand label (D2): a facility endpoint that ever serves
+    a login shape reads as a full route. True whether the reach tools are on or off (HPC_BRIDGE_REACH, default off): the
+    tools only they register — Jobs, campaigns, swarms — are named as theirs."""
+    if "login" in shapes:
+        return ("everything: free login-node commands (scheduler reads, balances), billed compute blocks, and a stop "
+                "that cancels what hpc-bridge started; with the reach tools on (HPC_BRIDGE_REACH=1), also Jobs, "
+                "campaigns that can abort, and swarms")
+    return ("compute only: every command runs on a billed block, with no free login-node commands; "
+            + route_limits(shapes))
+
+
+def route_limits(shapes: tuple[str, ...]) -> str:
+    """What a route with no login shape cannot do beyond running every command on a billed block — the limits a facility
+    endpoint states up front (connect._connect_mep): its stop never cancels, and, with the reach tools on, campaigns
+    only drain and Jobs and swarms are refused. "" where there is a login shape."""
+    if "login" in shapes:
+        return ""
+    return ("a stop drains and never cancels; with the reach tools on (HPC_BRIDGE_REACH=1), campaigns run drain-only "
+            "and Jobs and swarms are refused")
+
+
+def shown(value: Any, cap: int = 40) -> str:
+    """`value` as an agent-facing refusal quotes it: its repr, cut to `cap` characters and marked."""
+    text = repr(value)
+    return text if len(text) <= cap else text[:cap - 1] + "…"
+
+
 class CatalogSummary(BaseModel):
     """The agent-safe view of an entry — identity only, no executable config or raw UUIDs."""
 
@@ -757,12 +809,12 @@ class CatalogSummary(BaseModel):
     description: str
     display_name: str
     provenance: Literal["curated", "community", "scraped", "plugin-validated", "session"]
-    last_validated: datetime.date
-    # How a user gets in — the one thing a stranger must know before choosing (stranger's walk, 2026-09-03).
-    # Derived, never stored: mep = the facility runs the endpoint (zero SSH, but their identity mapping
-    # must include you); ssh = you need an account + key-based SSH on the login host.
-    access: Literal["mep", "ssh"]
-    access_note: str
+    # How a user gets in — the one thing a stranger must know before choosing (stranger's walk, 2026-09-03): each route
+    # into the facility, with what it can do (from its shapes), what it needs, and whether it has been proven live
+    # (`proven`, per route: the entry's own `last_validated` is not shown, since it does not cover a personal route).
+    # Derived, never stored. `facility`: the facility runs the endpoint (zero SSH, but its identity mapping must
+    # include you); `personal`: you need an account + key-based SSH on the login host.
+    routes: list[RouteSummary]
     scheduler: str
 
 
@@ -781,10 +833,7 @@ def facility_id_problem(name: Any) -> str | None:
     words, or None. Every registry id and alias passes (tests/test_validate_agent_inputs.py reads the catalog)."""
     if isinstance(name, str) and _SAFE_SLUG.fullmatch(name):
         return None
-    shown = repr(name)
-    if len(shown) > 60:
-        shown = shown[:59] + "…"
-    return f"{shown} cannot name a facility: a facility's name is {FACILITY_ID_WORDS}"
+    return f"{shown(name, 60)} cannot name a facility: a facility's name is {FACILITY_ID_WORDS}"
 
 
 def facility_fingerprint(metadata: dict) -> dict[str, str | None]:
@@ -864,7 +913,7 @@ class CatalogEntry(BaseModel):
     # hunting for an allocation; it may confirm spend and proceed without one.
     account_required: bool = True
     # Where a user finds the account to charge (the facility's own words or tool), e.g. "your ACCESS project id,
-    # lowercased (e.g. cis250223)". Agent-facing: the spend question and connect_facility carry it. Optional, and read
+    # lowercased (e.g. abc123456)". Agent-facing: the spend question and connect_facility carry it. Optional, and read
     # LENIENTLY (a malformed one is dropped, never the entry); a plugin before it ignores the key.
     account_hint: str | None = None
     compute: Compute
@@ -874,11 +923,26 @@ class CatalogEntry(BaseModel):
     provenance: Literal["curated", "community", "scraped", "plugin-validated", "session"] = "curated"
     last_validated: datetime.date
     verification: Verification | None = None  # facility-MEP entries: see Verification
+    # The personal route beside a facility endpoint (see PersonalRoute; `route`). Read LENIENTLY, like WorkerEnv: a
+    # block this client cannot read, or whose route breaks a rule, costs the facility that route, never the entry — the
+    # facility route stays (`_personal_route_holds`). `personal_raw_problems` is the strict check, run at ingest.
+    personal: PersonalRoute | None = None
+    # The facility a route derived by `route("personal")` belongs to — its registry (id, subject) — so the env presets
+    # can name it by the machine's id (binding._names_machine). Private: never stored, published or recorded.
+    _facility: tuple[str, str] | None = PrivateAttr(default=None)
 
     @field_validator("verification", mode="wrap")
     @classmethod
     def _lenient_verification(cls, v: Any, handler: Any) -> Verification | None:
         # A malformed block costs this facility its drift check, never the whole entry (every plugin reads these).
+        try:
+            return handler(v)
+        except (ValueError, TypeError):
+            return None
+
+    @field_validator("personal", mode="wrap")
+    @classmethod
+    def _lenient_personal(cls, v: Any, handler: Any) -> PersonalRoute | None:
         try:
             return handler(v)
         except (ValueError, TypeError):
@@ -949,22 +1013,34 @@ class CatalogEntry(BaseModel):
 
     @model_validator(mode="after")
     def _reachable(self) -> CatalogEntry:
-        """An entry must be reachable: a facility MEP to dispatch to, or an SSH host to bootstrap.
+        """An entry must be reachable, by exactly one reach at its top level: a facility MEP to dispatch to, or an SSH
+        host to bootstrap.
 
-        `ssh_host` is optional now (MEP entries have none), so this guards the failure mode that
-        optionality opens — a non-MEP entry that silently omits `ssh_host` and only fails, opaquely,
-        at connect time. A future facility could carry both (MEP + SSH fallback); we require *at
-        least* one, not exactly one.
+        `ssh_host` is optional (MEP entries have none), so this guards the failure mode that optionality opens — a
+        non-MEP entry that silently omits `ssh_host` and only fails, opaquely, at connect time. A facility reached both
+        ways keeps its facility endpoint at the top level and its SSH route in a `personal:` block (Planned/Facility
+        routes, 2026-12-08): a top-level `ssh_host` beside `compute_mep_uuid` is refused — nothing ever reached it
+        (`binding._facility_from_entry` builds the facility endpoint from such an entry) — and so is a `personal:` block
+        on an entry reached only over SSH, whose top level already is its one personal route.
         """
         if self.compute_mep_uuid is None and self.ssh_host is None:
             raise ValueError(
                 "a catalog entry needs a reach: set compute_mep_uuid (facility MEP) "
                 "or ssh_host (SSH bootstrap)"
             )
+        if self.compute_mep_uuid is not None and self.ssh_host is not None:
+            raise ValueError(
+                "a catalog entry with compute_mep_uuid (the facility's own endpoint) takes its SSH route in a "
+                "`personal:` block (ssh_host, auth_method, allocation, compute, defaults), not a top-level ssh_host"
+            )
+        if self.compute_mep_uuid is None and self.personal is not None:
+            raise ValueError(
+                "a `personal:` block is the SSH route beside a facility endpoint (compute_mep_uuid): an entry reached "
+                "only over SSH keeps its ssh_host at the top level, which is its one personal route"
+            )
         if self.compute_mep_uuid is not None:
-            # Any entry with a MEP is CONSUMED as a MEP (MEP wins over ssh_host in _facility_from_entry),
-            # so this guard must not be gated on ssh_host being absent (found in review: a dual-reach
-            # entry shipped literal templates to the worker).
+            # The top level of an entry with a MEP is its facility route, consumed with NO SSH (found in review: a
+            # dual-reach entry shipped literal templates to the worker; its SSH side lives in `personal:` now).
             # A MEP entry is consumed with NO SSH, so there is no login name to resolve `{user}`
             # and no client-managed venv for `{venv}` — the facility maps our identity to a local
             # account we never learn. Those tokens would reach the worker LITERALLY. Such an entry
@@ -973,9 +1049,10 @@ class CatalogEntry(BaseModel):
                 val = getattr(self.compute, field)
                 if "{user}" in val or "{venv}" in val:
                     raise ValueError(
-                        f"compute.{field} uses client-side templating ({{user}}/{{venv}}) but this is a "
-                        "MEP-only entry (no ssh_host): nothing can resolve it — use worker-side forms "
-                        "($HOME for scratch_root; $HOME/$USER in env_setup)"
+                        f"compute.{field} uses client-side templating ({{user}}/{{venv}}) but the top level is a "
+                        "facility endpoint (compute_mep_uuid), reached with no SSH: nothing can resolve it — use "
+                        "worker-side forms ($HOME for scratch_root; $HOME/$USER in env_setup); an SSH route's own "
+                        "forms belong in its `personal:` block"
                     )
             # scratch_root is spliced into the session-shell wrapper by `Session.quoted_state_dir`,
             # which expands ONLY a leading $HOME/ (or ${HOME}/, ~/); any other `$VAR` — `$USER`
@@ -992,26 +1069,115 @@ class CatalogEntry(BaseModel):
                 )
         return self
 
+    @model_validator(mode="after")
+    def _personal_route_holds(self) -> CatalogEntry:
+        """Every rule of an SSH entry holds for the personal route: it is built (`route`) and validated as one. A block
+        whose route breaks a rule is dropped here — read leniently, the facility route stays — and refused at ingest
+        (`personal_raw_problems`)."""
+        if self.personal is not None:
+            try:
+                self.route("personal")
+            except (ValueError, TypeError):
+                self.personal = None
+        return self
+
     @property
     def subject(self) -> str:
         return f"{self.facility_key}:{self.id}"
 
-    def summary(self) -> CatalogSummary:
-        access: Literal["mep", "ssh"]
+    def route_name(self) -> RouteName:
+        """The route this single-route entry is: a facility's own multi-user endpoint, or an endpoint over SSH."""
+        return "facility" if self.compute_mep_uuid else "personal"
+
+    def facility_names(self) -> tuple[str, str]:
+        """The registry id and subject of the facility this route belongs to: for a personal route derived from a
+        two-route entry, that entry's (`route`); else its own."""
+        return self._facility or (self.id, self.subject)
+
+    def routes(self) -> tuple[RouteName, ...]:
+        """The routes into this facility, the facility's own endpoint first: ("facility", "personal") with a personal
+        block, ("facility",) for its multi-user endpoint alone, ("personal",) for an entry reached only over SSH
+        (Expanse, a cluster you bring)."""
+        if self.compute_mep_uuid is None:
+            return ("personal",)
+        return ("facility", "personal") if self.personal is not None else ("facility",)
+
+    def route_problem(self, name: Any) -> str | None:
+        """Why `name` is not one of this facility's routes, naming the ones it has; None when it is."""
+        routes = self.routes()
+        if name in routes:
+            return None
+        offered = " and ".join(f"'{r}' ({_ROUTE_WORDS[r]})" for r in routes)
+        return (f"{self.id!r} has no {shown(name)} route: its "
+                + ("routes are " if len(routes) > 1 else "one route is ") + offered)
+
+    def route(self, name: str) -> CatalogEntry:
+        """One route into this facility, as a plain single-route entry that everything downstream reads as before
+        (`binding._facility_from_entry`, `profile_from_catalog_entry`, the ledger's record of a block, the health
+        check). An entry with one route is its own route. `facility`: the entry without its `personal` block.
+        `personal`: the block's fields in place of the entry's, `compute_mep_uuid` empty, `defaults` merged over the
+        entry's (`partitions` inherited; `extra`, the facility template's own keys, left behind), no `verification`
+        (the facility endpoint's), and an id of its own — `<id>-personal` — so ledgers, envelopes, the session's spend
+        and the endpoint name (`hpc-bridge-<id>-personal`) never mix the two routes. Raises ValueError (`route_problem`)
+        for a route the facility does not offer; validated as any entry is, so every rule holds per route."""
+        if (why := self.route_problem(name)) is not None:
+            raise ValueError(why)
+        if self.personal is None:
+            return self
+        if name == "facility":
+            return self.model_copy(update={"personal": None}, deep=True)
+        p = self.personal
+        rid = f"{self.id}-personal"
+        raw = self.model_dump(mode="json", exclude={"personal", "verification"})
+        raw.update(
+            id=rid, compute_mep_uuid=None, ssh_host=p.ssh_host, auth_method=p.auth_method,
+            allocation=p.allocation.model_dump(mode="json") if p.allocation is not None else None,
+            compute=p.compute.model_dump(mode="json"),
+            defaults={**self.defaults.model_dump(mode="json", exclude={"extra"}), **p.defaults},
+            # the endpoint's own title, as a bring-your-own entry's: its name (the facility's is its endpoint's)
+            display_name=p.compute.endpoint_name or f"hpc-bridge-{rid}",
+        )
+        derived = CatalogEntry.model_validate(raw)
+        derived._facility = (self.id, self.subject)
+        return derived
+
+    def _needs(self) -> str:
+        """What a user must have to use this (single-route) entry's route."""
         if self.compute_mep_uuid:
-            access, note = "mep", (
+            return (
                 "zero SSH — the facility runs the endpoint; you need an account there with your Globus "
                 "identity mapped to it (no account ⇒ a terminal NO ACCOUNT on first use, nothing billed). "
                 "connect_facility only attaches: hpc-bridge has no login shape through this channel (the facility's "
                 "login nodes are outside it), so no allocation list — the first billed block is where your access is "
                 "actually tested"
             )
-        else:
-            access, note = "ssh", (
-                f"SSH bootstrap on {self.ssh_host}: you need an account and key-based SSH there (login name and "
-                "key from ~/.ssh/config, or HPC_BRIDGE_SSH_USER / HPC_BRIDGE_SSH_KEY); hpc-bridge stands up a "
-                "personal endpoint once, then reuses it with no further SSH"
-            )
+        return (
+            f"SSH bootstrap on {self.ssh_host}: you need an account and key-based SSH there (login name and "
+            "key from ~/.ssh/config, or HPC_BRIDGE_SSH_USER / HPC_BRIDGE_SSH_KEY); hpc-bridge stands up a "
+            "personal endpoint once, then reuses it with no further SSH"
+        )
+
+    def _proven(self, name: str) -> str:
+        """Whether route `name` has been proven live (RouteSummary.proven): a personal route by its own `verified_on`
+        alone — never by the entry's dates, which are the facility endpoint's — the entry's top level by its re-prove
+        (`verification.verified_on`), else by the curator's `last_validated`."""
+        if name == "personal" and self.personal is not None:
+            on = self.personal.verified_on
+            return f"proven live on {on.isoformat()}" if on else "not yet proven live"
+        on = self.verification.verified_on if self.verification is not None else None
+        return f"proven live on {on.isoformat()}" if on else f"last validated {self.last_validated.isoformat()}"
+
+    def route_summaries(self) -> list[RouteSummary]:
+        """Each route with what it can do (read from the shapes its endpoint serves: `route_can`), what it needs, and
+        whether it has been proven live (`_proven`)."""
+        out = []
+        for name in self.routes():
+            r = self.route(name)
+            shapes = FACILITY_ENDPOINT_SHAPES if r.compute_mep_uuid else SHAPES
+            out.append(RouteSummary(route=name, can=route_can(shapes), needs=r._needs(), proven=self._proven(name)))
+        return out
+
+    def summary(self) -> CatalogSummary:
         return CatalogSummary(
             subject=self.subject,
             id=self.id,
@@ -1019,9 +1185,7 @@ class CatalogEntry(BaseModel):
             description=self.description,
             display_name=self.display_name,
             provenance=self.provenance,
-            last_validated=self.last_validated,
-            access=access,
-            access_note=note,
+            routes=self.route_summaries(),
             scheduler=self.compute.scheduler,
         )
 
@@ -1061,3 +1225,37 @@ class CatalogEntry(BaseModel):
             "account_required": self.account_required,
             "partitions": tuple(self.defaults.partitions or ()),
         }
+
+
+def personal_raw_problems(row: Any) -> list[str]:
+    """The curator's check of a seed row's RAW `personal` block, before the lenient read can forgive it: a mapping of
+    PersonalRoute's own keys, on an entry whose top level is a facility endpoint, that builds a route every rule of an
+    SSH entry holds for — and the raw checks an SSH entry's own fields get (its scheduler_options written as directives,
+    its select_options, its partitions) run on the block. A key its `defaults` or `compute` do not have is refused too:
+    a misspelt `partiton` would otherwise be dropped and the route silently take the facility's value. So is
+    `defaults.extra`: the facility template's own keys, which hpc-bridge's own template never reads. A block the client
+    would drop, and the route with it, is refused at ingest rather than published."""
+    raw = row.get("personal") if isinstance(row, dict) else None
+    if raw is None:
+        return []
+    if not isinstance(raw, dict):
+        return [f"personal must be a mapping, got {type(raw).__name__}"]
+    unknown = sorted(str(k) for k in set(raw) - set(PersonalRoute.model_fields))
+    problems = [f"personal has unknown key(s) {unknown}"] if unknown else []
+    for part, model in (("defaults", Defaults), ("compute", Compute)):
+        block = raw.get(part)
+        if isinstance(block, dict) and (typos := sorted(str(k) for k in set(block) - set(model.model_fields))):
+            problems.append(f"personal.{part} has unknown key(s) {typos}")
+    if isinstance(raw.get("defaults"), dict) and "extra" in raw["defaults"]:
+        problems.append("personal.defaults.extra is the facility template's own keys: a personal route runs "
+                        "hpc-bridge's own template, which never reads them — take it out")
+    if not row.get("compute_mep_uuid"):
+        return problems + ["personal is the SSH route beside a facility endpoint: this entry has no compute_mep_uuid "
+                           "(an entry reached only over SSH keeps ssh_host at its top level)"]
+    try:
+        top = CatalogEntry.model_validate({k: v for k, v in row.items() if k not in ("personal", "aliases")})
+        top.model_copy(update={"personal": PersonalRoute.model_validate(raw)}).route("personal")
+    except (ValueError, TypeError) as exc:
+        return problems + [f"personal does not make a route: {exc}"[:400]]
+    own = {"compute": raw.get("compute"), "defaults": raw.get("defaults") or {}}   # an SSH entry's row: no MEP uuid
+    return problems + [f"personal: {p}" for p in defaults_extra_raw_problems(own) + partitions_raw_problems(own)]

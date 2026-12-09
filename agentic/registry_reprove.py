@@ -136,7 +136,9 @@ def main(argv: list[str]) -> int:
 
         before = facility_fingerprint(await asyncio.to_thread(Client().get_endpoint_metadata, entry.compute_mep_uuid))
         app = AppCtx(facility=LocalFacility(EndpointCLI()), profile=Profile())
-        app.session_facilities[entry.id] = entry  # prove the SEED as written, not whatever the index serves
+        # prove the SEED as written, not whatever the index serves — its facility route (a personal one beside it is
+        # re-proved by hand: it needs the user's credentials)
+        app.session_facilities[entry.id] = entry.route("facility")
         res = await _connect_facility(app, entry.id)
         print(f"connect: {res.phase} — {(res.notice or '')[:240]}", flush=True)
         result = {"entry": entry.id, "pass": False, "worker": None, "fingerprint": before, "recorded": False}
