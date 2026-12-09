@@ -76,7 +76,7 @@ from .models import (
 )
 from .notices.phrases import _skipped_end, personal_route_pointer
 from .scheduler_ops import _GC_DIR, _release_cmd, _scope_sh
-from .terms import block_size
+from .terms import block_size, queue_word
 
 CAMP_ID = re.compile(r"^camp-[0-9a-f]{12}$")
 STATES = ("open", "paused", "aborting", "closed")
@@ -761,6 +761,21 @@ async def _deadline_local(app: AppCtx, deadline: float) -> tuple[str | None, tup
     return None, ("deadline_unread", "the login node did not say the deadline in its own local time just now")
 
 
+def _size_refusal(app: AppCtx, spec: PoolSpec, uec: dict[str, Any]) -> None:
+    """A pool size its partition cannot give — a slice of a whole-node partition, more cores or memory than a node has,
+    whole_node with fewer cores than a node — refused by name, as ensure_endpoint_up's is (resources.refusal on the
+    pool's runtime config `uec`): never sent as another size (the Anvil field report of 2026-12-09: `cores: 8` on
+    `wholenode` was accepted, and the 8 dropped at the wire). Raises PoolRefusal."""
+    named = {resources.ARG_KEYS[w] for w in ("cores", "memory_gb", "whole_node") if getattr(spec, w) is not None}
+    if not named:
+        return
+    parts = getattr(app.facility, "partitions", None) or ()
+    why = resources.refusal(uec, resources.shape_of(parts, uec.get("partition")), named=named, word=queue_word(app),
+                            partitions=parts, channel="ssh" if _has_login_shape(app) else "mep")
+    if why is not None:
+        raise PoolRefusal(why)
+
+
 def _pool_uec(app: AppCtx, spec: PoolSpec, *, workers: int | None, idle_s: float) -> dict[str, Any]:
     """The pool's runtime config (hpc-bridge's names; `dispatch_uec` maps it to the wire): the facility's compute
     defaults with the session's partition and account, never the session's block size."""
@@ -810,6 +825,7 @@ def _plan(app: AppCtx, spec: PoolSpec, deadline: float, backstop: str | None) ->
     if not _has_login_shape(app):
         return _facility_plan(app, spec, deadline, backstop)
     probe = _pool_uec(app, spec, workers=None, idle_s=POOL_IDLE_S)
+    _size_refusal(app, spec, probe)
     size, shape = block_size(app, probe)
     sched = scheduler_of(app)
     got = resources.rate_of(size, shape, sched)
@@ -889,6 +905,7 @@ class _Fitted:
     workers: int | None
     uep_exit_s: int | None
     scheduler: str
+    usable_cpus: int | None = None   # the CPUs the template gives a block's worker (handoff.usable_cpus), where set
 
 
 def _facility_pool(camp: dict[str, Any]) -> bool:
@@ -943,6 +960,7 @@ def fit_facility_pool(app: AppCtx, spec: PoolSpec, *, pool_token: int | None,
         rt["account"] = spec.account
     upd, _why = resources.requested(cores=spec.cores, memory_gb=spec.memory_gb, whole_node=spec.whole_node)
     rt.update({k: v for k, v in upd.items() if v is not None})
+    _size_refusal(app, spec, rt)
     rt.update({"compute": True, "nodes_per_block": 1, "max_blocks": spec.max_blocks, "init_blocks": 0,
                "min_blocks": 0, "walltime": spec.walltime})
     if renders("drain_period"):
@@ -1052,11 +1070,12 @@ def fit_facility_pool(app: AppCtx, spec: PoolSpec, *, pool_token: int | None,
         raise unread("drain_period")
     if wk("drain_period") in wire and int(drain or 0) != rt["drain_period"]:
         raise fixed("drain_period", drain, rt["drain_period"], "campaigns cannot run here")
-    workers = handoff.read(cfg, "max_workers_per_node", None)
     got_exit = handoff.uep_exit(cfg)
+    # the workers parsl runs: the template's max_workers_per_node, at most one per CPU its worker gets (PARSL_CORES —
+    # the field report's block ran 1 worker where the terms had said the template's 128)
     return _Fitted(runtime=rt, wire=wire, idle_s=idle_s, idle_said=said, drain_s=int(drain or 0),
-                   workers=workers if isinstance(workers, int) and not isinstance(workers, bool) else None,
-                   uep_exit_s=got_exit[2] if got_exit else None, scheduler=sched)
+                   workers=handoff.workers_of(cfg, sched), uep_exit_s=got_exit[2] if got_exit else None,
+                   scheduler=sched, usable_cpus=handoff.usable_cpus(cfg, sched))
 
 
 def _facility_plan(app: AppCtx, spec: PoolSpec, deadline: float, backstop: str | None) -> _Plan:
@@ -1099,7 +1118,8 @@ def _facility_plan(app: AppCtx, spec: PoolSpec, deadline: float, backstop: str |
                   f"; pinned: {spec.gpus} workers, one GPU each (the node's GPU count is not known here)")
     basis = (f"{blocks}, back to back for the {horizon / 3600:.4g} h to the deadline, plus two more of {spec.walltime} "
              "past it (no --deadline reaches a facility's blocks)"
-             + (f", each charged at least the queue's {min_h:g} h minimum" if min_h else "") + f"; {ends}{pinned}")
+             + (f", each charged at least the queue's {min_h:g} h minimum" if min_h else "") + f"; {ends}{pinned}"
+             + _usable_words(fit.usable_cpus, size.cores, fit.workers))
     binds = (FACILITY_BINDS + " Drain-only: a facility endpoint gives hpc-bridge no channel to its scheduler, so it "
              "cannot read or end this pool's blocks — a drain stops admission and each block ends by itself; "
              + _drain_words(fit.drain_s) + ". " + personal_route_pointer(app))
@@ -1108,11 +1128,23 @@ def _facility_plan(app: AppCtx, spec: PoolSpec, deadline: float, backstop: str |
         facility=jobs.facility_key(app), scheduler=fit.scheduler, account=account, partition=partition,
         nodes_per_block=1, max_blocks=spec.max_blocks, init_blocks=0, min_blocks=0, cores_per_node=size.cores,
         memory_gb=size.memory_gb, gpus_per_node=node_gpus or spec.gpus or size.gpus, workers_per_node=fit.workers,
-        walltime=spec.walltime, task_walltime_s=spec.task_walltime_s, drain_period_s=fit.drain_s,
+        usable_cpus=fit.usable_cpus, walltime=spec.walltime, task_walltime_s=spec.task_walltime_s,
+        drain_period_s=fit.drain_s,
         row_walltime_check=fit.drain_s == 0, max_idletime_s=fit.idle_s, rate=rate, unit=unit, min_charge_h=min_h,
         worst_case=worst, basis=basis, deadline=iso_utc(deadline) or "", binds=binds, site_backstop=backstop or "none")
     return _Plan(spec, fit.runtime, terms, rate, min_h, fit.idle_s, fit.workers, account, partition, deadline,
                  unit=unit, shown=fit.wire, facility=True)
+
+
+def _usable_words(cpus: int | None, cores: int | None, workers: int | None) -> str:
+    """Where a facility's template gives a block's worker fewer CPUs than the block holds, the CPUs a row's processes
+    can use, said in the terms' basis — never the node's count alone (the Anvil field report of 2026-12-09)."""
+    if cpus is None or (cores is not None and cpus >= cores):
+        return ""
+    held = f"of the {cores} a block holds" if cores is not None else "of a block"
+    ran = f", shared by its {workers} worker{'' if workers == 1 else 's'}" if workers is not None else ""
+    return (f"; a row's processes can use {cpus} CPU{'' if cpus == 1 else 's'} {held}: the facility's template gives "
+            f"the block's worker cores_per_node {cpus} (Slurm --cpus-per-task={cpus}){ran}")
 
 
 def _plan_refused(exc: PoolRefusal) -> CampaignResult:
@@ -2049,6 +2081,8 @@ def _batch_status(app: AppCtx, bid: str, *, detail: str = "summary", offset: int
                  "confirm_spend=True), on the user's yes.")
     if c.get("failed") and detail == "summary":
         text += f" status('{bid}', detail='failed') lists the failed rows with their exit codes."
+    if camp:
+        text += _short_words(app, camp, bid)
     return BatchStatus(
         batch_id=bid, phase=phase, tasks=total, chunk=_chunk_now(led, camp) if camp else 1,
         capacity=_window_of(camp) if camp else int(b["capacity"] or 1),
@@ -2345,6 +2379,40 @@ def _row_check_words(app: AppCtx, camp: dict[str, Any]) -> str:
     return out
 
 
+def _short_words(app: AppCtx, camp: dict[str, Any], bid: str | None = None) -> str:
+    """What a block gave the campaign's rows below what its terms said, from what the rows reported — the rows of
+    batch `bid`, else of every batch of the campaign: the workers a block runs (PARSL_WORKER_COUNT), and the CPUs its
+    rows can reach, at most a row's `nproc` (the CPUs it saw at its start) × its block's workers — a template that pins
+    each worker to its own CPUs (Polaris's cpu_affinity) gives each row its share, never a block's worth. The Anvil
+    field report of 2026-12-09: terms of 128 workers and 128 cores, a block of 1 worker on 1 CPU, nothing said while
+    two blocks billed."""
+    t = _terms_of(camp)
+    if t is None:
+        return ""
+    out = ""
+    seen = camp.get("workers_seen")
+    if seen and t.workers_per_node and int(seen) < int(t.workers_per_node):
+        out += (f" Its blocks report {int(seen)} worker{'' if int(seen) == 1 else 's'} (PARSL_WORKER_COUNT), not the "
+                f"{t.workers_per_node} its terms said: fewer rows run at once than the terms counted.")
+    want = t.usable_cpus or t.cores_per_node
+    if not want:
+        return out
+    led = _led(app)
+    low: dict[str, tuple[int, int]] = {}   # block (its job) -> (a row's nproc, its workers) whose CPUs fall short
+    for b_id in [bid] if bid else [b["id"] for b in led.campaign_batches(camp["id"])]:
+        for row in led.tasks(b_id):
+            n, w = row.get("nproc"), row.get("workers") or seen or 1
+            if isinstance(n, int) and n > 0 and n * int(w) < int(want):
+                low.setdefault(str(row.get("job_id") or "unknown"), (n, int(w)))
+    if low:
+        n, w = min(low.values())
+        out += (f" Rows on block(s) {', '.join(sorted(low))} can use fewer CPUs than the {want} its terms said: a row "
+                f"saw {n} CPU{'' if n == 1 else 's'} at its start (nproc), with {w} worker{'' if w == 1 else 's'} on "
+                "its block. The block bills what its terms said. Tell the user; cancel('" + camp["id"] + "', 'drain') "
+                "admits nothing more.")
+    return out
+
+
 def _campaign_status(app: AppCtx, camp: dict[str, Any], lst: Listing | None = None) -> BatchStatus:
     led = _led(app)
     info = info_of(app, camp)
@@ -2364,7 +2432,7 @@ def _campaign_status(app: AppCtx, camp: dict[str, Any], lst: Listing | None = No
             text += " " + _facility_ends(app, camp)
     if lst is not None and lst.jobs:
         text += f" Still listed by the scheduler: {' '.join(lst.jobs)}."
-    text += _row_check_words(app, camp)
+    text += _row_check_words(app, camp) + _short_words(app, camp)
     return BatchStatus(kind="campaign", phase=PHASE[camp["state"]], tasks=sum(c.values()),  # type: ignore[arg-type]
                        chunk=info.chunk, capacity=info.window,
                        counts=BatchCounts(**{k: c.get(k, 0) for k in BatchCounts.model_fields}),

@@ -69,6 +69,42 @@ installed plugin only when that version changes); git tags mark releases.
   multi-user endpoint refuses `open_campaign` (it runs there drain-only, since 3b). `/hpc-connect` step 2 matches.
 
 ### Fixed
+- **A whole node on a facility endpoint gives its worker the node's cores** (the Anvil field report of 2026-12-09: a
+  campaign on `wholenode` ran two exclusive 128-core blocks, 340.9 core-hours, with every row on CPU 0; vault
+  `Modules/facility-mep.md`, `pool.md`, `handoff.md`, `resources.md`, `terms.md`, `models.md`, `notices.md`; proofs
+  `tests/test_facility_cores.py`, 16 tests: 13 red on 440fcd6, 3 guards green before and after, on the facilities'
+  published templates and the registry's own entries).
+  - **The wire.** parsl's `cores_per_node` is the job's `--cpus-per-task` and `PARSL_CORES`, and SrunLauncher's step
+    (the worker pool) is bound to it. Old → new: a whole node — a partition that hands out only whole nodes, or
+    `whole_node=True` — was sent `exclusive: true` and no core count, so Anvil's template rendered its
+    `cores_per_node: {{ cores_per_node | default(1) }}` (`--cpus-per-task=1`: one worker, every command and row on
+    one CPU of a node billed whole) → `cores_per_node` = the node's cores from the registry's partition data (128 on
+    Anvil), where the template takes the key (`MEPFacility._wire`). Every path that sends a facility block goes through
+    it: the session's block (ensure_endpoint_up), a batch's, a campaign's pool. A pool's `cores: 128` beside
+    `whole_node: true`, echoed in the terms and dropped at the wire → sent. Anvil's default session block on `shared`
+    keeps its 1-core slice.
+  - **A pool size its partition cannot give is refused by name**, as the session's is (`pool._size_refusal`, the
+    session's `resources.refusal`; the SSH plan too). Old → new: `cores: 8` on `wholenode` accepted, the 8 dropped at
+    the wire → refused ("partition 'wholenode' hands out whole nodes only … cores=8 asks for a slice …"); `cores: 200`
+    on 128-core nodes sent → refused ("more than a node of partition 'shared' has").
+  - **The terms say what a row can use** where a facility's template gives the block's worker fewer CPUs than the
+    block holds — a core count of its own, or a node the registry does not size (Delta's partitions, Anvil's `wide`):
+    `usable_cpus`, new on `BlockTerms` and `CampaignTerms` (a format change; `handoff.usable_cpus`, the rendered
+    `cores_per_node` on Slurm), said in the terms line ("A command or row on this block can use 1 CPU of the node — the
+    facility's template gives the block's worker cores_per_node 1 (Slurm --cpus-per-task=1) …") and in a facility
+    campaign's basis. A facility campaign's `workers_per_node` is the workers parsl runs, at most one per such CPU
+    (`handoff.workers_of`): old 128 (the template's max_workers_per_node) → new 1 where its worker gets 1 CPU.
+  - **At run time:** a campaign's status and its batch's name a block that reports fewer workers
+    (`PARSL_WORKER_COUNT`) than its terms said, or whose rows can reach fewer CPUs — a row's `nproc` at its start ×
+    its block's workers, since a template that pins each worker to its own CPUs (Polaris's `cpu_affinity`) gives a
+    row only its share (`pool._short_words`). Old → new: nothing said (the field report took the idle node for slow
+    Lustre reads) → "Its blocks report 1 worker (PARSL_WORKER_COUNT), not the 128 its terms said …" and "Rows on
+    block(s) 22614993 can use fewer CPUs than the 128 its terms said: a row saw 1 CPU at its start (nproc), with 1
+    worker on its block …", with `cancel('camp-…', 'drain')`.
+  - **The docs:** the skill's campaign section and `open_campaign`'s description say what a row's processes can use
+    (the block's worker's CPUs: on Slurm its step's `--cpus-per-task`, shared by every row running at once) and that
+    `nproc` at a row's start shows it. `tests/test_resource_review_r2.py`'s whole-node nit, which asserted that no core
+    count reaches a whole node, now asserts the node's 128.
 - **A node's give-back and a closing swarm's polls** (the reviews of 2026-12-08; vault `Modules/swarm_nodes.md`,
   `ledger.md`, `Planned/Agent swarms.md` §13; proofs `tests/test_swarm_give_back_20261208.py`, 13 tests: 10 red on
   379d9c8, 3 guards green before and after).

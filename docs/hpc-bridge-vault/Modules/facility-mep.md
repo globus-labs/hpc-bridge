@@ -60,13 +60,30 @@
 > A handoff's terms read it with no client runtime (`block_size(consumer=True)`, in a worker thread): the consumer
 > submits from its own.
 > A slice also needs a partition the entry calls per-core (review round 2); a curated whole-node partition is whole, and is sent
-> `exclusive: true` (where the template takes it) and none of the entry's `cores_per_node`/`mem_per_node`; else the
-> template's own default, costed as a whole node (review round 1). Several nodes are not offered. The Anvil entry
+> `exclusive: true` (where the template takes it) and none of the entry's slice (`cores_per_node: 1`, `mem_per_node`);
+> else the template's own default, costed as a whole node (review round 1). A whole node's cores: see the next note. Several nodes are not offered. The Anvil entry
 > sends no `exclusive` (round 2: on every partition it read as a slice, `wide` and `gpu` too). A memory above the
 > cores' per-core share, on a partition the entry knows that share for, raises the `cores_per_node` sent beside the
 > whole-GB memory (`_wire(cover=True)`; [[resources]] `cores_for_memory`, the Anvil live test of 2026-11-10): Anvil's
 > 8 cores with 15.5 GB go as 9 cores and 16 GB, 1 core with 1.9 GB as 2 cores and 2 GB. `block_size` reads the keys
 > before that raise (`cover=False`) and `effective` makes it by the same rule, so the terms say from what.
+
+> [!warning] A whole node sends the node's cores (the Anvil field report, 2026-12-09)
+> parsl's `cores_per_node` is the job's `--cpus-per-task` and `PARSL_CORES`, and SrunLauncher's step — the worker
+> pool — is bound to those CPUs however many the job holds. Anvil's and Delta's templates render
+> `cores_per_node: {{ cores_per_node | default(1) }}`, so a whole node sent with no core count (as `_wire` did until
+> then) ran every command and row on CPU 0, with one worker (`PARSL_CORES=1`), of a 128-core node billed whole: a
+> campaign on `wholenode` lost two blocks, 340.9 core-hours at about 1/128. Now `_wire` sends a whole node — a
+> whole-node partition, or `exclusive: true` asked (`whole_node=True`) — the node's cores from the registry's partition
+> data (`shape.cores`) as `cores_per_node`, where the template takes the key; never a slice's cores, and none where
+> the node's count is not known. One rule for every path that sends a facility block, since all of them go through
+> `dispatch_uec`: the session's block, a batch's, a campaign's pool (`pool.fit_facility_pool`), an env build.
+> `block_size` reads what the worker then gets from the same render (`_rendered_size` → [[handoff]] `usable_cpus`:
+> the rendered `cores_per_node` on Slurm; `Size.usable_cpus`) for the terms ([[terms]] `block_terms`,
+> `BlockTerms.usable_cpus`). Where it is below the block's cores — a template with a core count of its own, or a node
+> the registry does not size (Delta's partitions, Anvil's `wide`) — the terms say what a command or row can use
+> ([[notices]] `_usable_cpus_sentence`). PBS: not read (whether a chunk's `ncpus` binds is the site's cgroup setup).
+> Proofs: `tests/test_facility_cores.py`.
 
 ## See also
 [[facility-base]] · [[facility-remote]] · [[server]] · [[Facility catalog]] · [[MEP & templated endpoints]] · [[Endpoint reuse and MEP integration]] · [[MEP facilities survey]] · [[Cost control]] · [[shapes]]

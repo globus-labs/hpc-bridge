@@ -172,6 +172,11 @@ class Size:
     # in seconds: parsl's job script writes the config's own before them, so the terms count the longer of the two; 0,
     # one is set that cannot be read (`UNLIMITED`), so the most the block can bill is not known
     walltime_s: int | None = None
+    # the CPUs the block's worker gets — every command and row on the block shares them — where a facility's template
+    # sets them (facility/mep.py `block_size`: parsl's cores_per_node, Slurm's --cpus-per-task for the worker's step);
+    # fewer than `cores` where the template binds the worker to less than the block holds (the Anvil field report of
+    # 2026-12-09). None: not set there — the worker gets the block's own CPUs.
+    usable_cpus: int | None = None
 
     def key(self) -> tuple[Any, ...]:
         """What the block holds, comparable: the same key is the same block whatever the config says."""

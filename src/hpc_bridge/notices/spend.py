@@ -123,7 +123,22 @@ def _size_sentence(app: AppCtx, t: BlockTerms) -> str:
         out += ("Until an account is set, " + ("the most it can bill is counted as a whole node. "
                                                if t.max_charge is not None else
                                                "it may hold — and bill — the whole node. "))
-    return out + _memory_cores_sentence(app, t) + resources.multinode_note(t.nodes, t.compute_only)
+    return (out + _usable_cpus_sentence(t) + _memory_cores_sentence(app, t)
+            + resources.multinode_note(t.nodes, t.compute_only))
+
+
+def _usable_cpus_sentence(t: BlockTerms) -> str:
+    """Where the facility's template gives the block's worker fewer CPUs than the block holds (BlockTerms.usable_cpus:
+    its cores_per_node, the worker step's --cpus-per-task), what a command or row can use — never the node's count
+    alone (the Anvil field report of 2026-12-09: 128 cores billed, every row on CPU 0)."""
+    n = t.usable_cpus
+    if n is None or (t.cores_per_node is not None and n >= t.cores_per_node):
+        return ""
+    held = (f"of the {t.cores_per_node} the block holds" if t.cores_per_node is not None
+            else "of the node" if t.whole_node else "of the block")
+    return (f"A command or row on this block can use {n} CPU{'' if n == 1 else 's'} {held} — the facility's template "
+            f"gives the block's worker cores_per_node {n} (Slurm --cpus-per-task={n}), and everything running at once "
+            f"shares {'it' if n == 1 else 'them'}; `nproc` at a row's start shows it. ")
 
 
 def _memory_cores_sentence(app: AppCtx, t: BlockTerms) -> str:

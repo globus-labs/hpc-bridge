@@ -301,7 +301,7 @@ _UNSET = object()   # a figure built from what the facility's endpoint fills in 
 _WHERE: dict[str, tuple[str, ...]] = {
     "idle_heartbeats_soft": (), "heartbeat_period": (),
     "max_workers_per_node": ("engine",), "drain_period": ("engine",), "available_accelerators": ("engine",),
-    "max_idletime": ("engine", "job_status_kwargs"),
+    "cores_per_worker": ("engine",), "max_idletime": ("engine", "job_status_kwargs"),
 }
 
 
@@ -396,6 +396,32 @@ def walltime_of(cfg: dict[str, Any], scheduler: str, absent: str) -> Any:
     if scheduler != "pbs" or v <= 0:
         return _UNSET
     return f"{v // 3600:02d}:{v % 3600 // 60:02d}:{v % 60:02d}"
+
+
+def usable_cpus(cfg: dict[str, Any], scheduler: str) -> int | None:
+    """The CPUs a block's worker gets — the CPUs every command and row on the block shares — where the rendered config
+    sets them: on Slurm parsl's `cores_per_node` C is the job's `--cpus-per-task=C` (and PARSL_CORES), and
+    SrunLauncher's step, the worker pool, is bound to those C CPUs however many the job holds — an exclusive whole node
+    too (the Anvil field report of 2026-12-09: 128 cores billed, every row on CPU 0). None where nothing sets them: no
+    cores_per_node (the worker gets the job's CPUs), or PBS (whether a chunk's ncpus binds is the site's)."""
+    if scheduler == "pbs":
+        return None
+    c = read(cfg, "cores_per_node", None)
+    return c if isinstance(c, int) and not isinstance(c, bool) and c >= 1 else None
+
+
+def workers_of(cfg: dict[str, Any], scheduler: str) -> int | None:
+    """The workers a block of the rendered config runs on its node, as parsl's worker pool counts them:
+    max_workers_per_node, at most ⌊`usable_cpus` ÷ cores_per_worker⌋ where the config sets the CPUs (PARSL_CORES: a
+    template's `cores_per_node: 1` runs ONE worker whatever max_workers_per_node says). None where it is not read."""
+    w = read(cfg, "max_workers_per_node", None)
+    if not isinstance(w, int) or isinstance(w, bool):
+        return None
+    cpus = usable_cpus(cfg, scheduler)
+    per = read(cfg, "cores_per_worker", 1.0)
+    if cpus is None or isinstance(per, bool) or not isinstance(per, int | float) or not per > 0:
+        return w
+    return min(w, math.floor(cpus / per))
 
 
 def unsent_value(text: str, key: str, *, runtime: dict[str, Any] | None = None,
