@@ -384,6 +384,24 @@ async def test_a_repair_that_needs_the_users_login_hands_it_to_their_terminal_th
     assert fac.repaired == 2 and again.status == "up" and not again.preauth_command, again.notice
 
 
+async def test_a_repair_that_needs_a_one_time_code_leads_with_the_users_terminal():
+    # The key accepted and a one-time code pending (Expanse's denial): the repair's handoff offered the code in the chat
+    # first, as the connect's did. The user's own terminal leads; the code in the chat is only the fallback, said
+    # refused where the login prompt says 'Password' (review round 1 of the passcode change).
+    from types import SimpleNamespace
+    fac = _VenvGoneFacility(repair_fails="u@login: Permission denied (gssapi-with-mic,keyboard-interactive,hostbased).")
+    fac.cli = SimpleNamespace(target=SshTarget("login", "u", "k", control_dir="/tmp/hpcb-cm"))
+    app = _venv_gone_app(fac)
+    app.machine = "f"
+    res = await _ensure_endpoint_up(app, shape="compute", confirm_spend=True)
+    notice = res.notice or ""
+    assert res.status == "provisioning" and res.preauth_command and res.preauth_command in notice, res
+    first = notice.index(res.preauth_command)
+    assert "THEIR OWN terminal" in notice[:first] and "complete_preauth" not in notice[:first], notice
+    fallback = notice.index("complete_preauth(code)")
+    assert fallback > first and "'Password'" in notice[fallback:], notice
+
+
 async def test_a_repair_waits_while_work_runs_on_the_endpoint_it_would_restart():
     # review round 1 (2026-10-31): the repair restarts the manager, which ends every user endpoint it runs — a login-
     # shape check that met the broken venv while a compute task ran would have killed the user's job

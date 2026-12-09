@@ -161,7 +161,13 @@ from .notices.outcomes import (
     _shape_reject_outcome,
     _with_submission_notice,
 )
-from .notices.phrases import _hpc_bridge_error, _idle_window_text, _skipped_end, personal_route_pointer
+from .notices.phrases import (
+    _hpc_bridge_error,
+    _idle_window_text,
+    _scheduler_cmds,
+    _skipped_end,
+    personal_route_pointer,
+)
 from .notices.spend import (
     _dropped_term_notice,
     _needs_account_notice,
@@ -2304,6 +2310,9 @@ async def _release_blocks(app: AppCtx, said: list[str], *, deadline: float | Non
             return _draining(app, eid, _unconfirmed_notice("reached_block", detail=detail, what=what, action=action))
         # A worker answered a check of another call AFTER this stop's last cancel began: that block is up now.
         up_late = _answered_since(app.shapes.get(DEFAULT_SHAPE), settled.released_at)
+        # the block's scheduler job, read before its shape goes: an offline endpoint's answer names it
+        rt_now = app.shapes.get(DEFAULT_SHAPE)
+        job_before = rt_now.block.job if rt_now is not None else None
         # its spend stays in the session total (to its latest end where the block may still be up), its checks with
         # the endpoint
         warmth._drop_compute_shape_locked(app, released=confirmed and not up_late)
@@ -2350,7 +2359,7 @@ async def _release_blocks(app: AppCtx, said: list[str], *, deadline: float | Non
                                                          waited_s=waited, fresh=fresh, looked=looked)
                          + _store_problem_note(store_problem))
     if await _gone_within(app, call_deadline):   # never `down` while a task of ours may be queued there
-        return _orphaned_stop(app, eid, pending, unknown=unknown, store_problem=store_problem)
+        return _orphaned_stop(app, eid, pending, unknown=unknown, store_problem=store_problem, job=job_before)
     # HONEST unconfirmed release (#24): NEVER "down" here — the agent must know spend may still be running.
     backstop = _backstop(app, pending, store_problem)
     internal = _busy_session(app, "login", _INTERNAL_SESSION)
@@ -2426,13 +2435,17 @@ _UNCONFIRMED: dict[str, str] = {
                          "{cancel} Do not call stop_endpoint again while it is offline: once it is back online, a stop "
                          "asks the service about {them} again. connect_facility stands the endpoint up afresh."),
     # the release could not be sent (the endpoint reads offline: ORPHANED), and a task of ours may still be queued there
-    # (`_orphaned_stop`): it can start a block once the endpoint is back
+    # (`_orphaned_stop`): it starts no block while the endpoint is offline, and can once this same endpoint runs again.
+    # What to do NOW (teardown_endpoint, over SSH), what would let it bill (a restart), then what to do after a restart
     "offline_queued": ("Spend is NOT confirmed stopped: the login endpoint reads OFFLINE, so the cancel cannot be "
-                       "dispatched through it (ORPHANED), and {what}. If the endpoint comes back online it can start a "
-                       "block to run {it}, which bills. The user can look for such a block in the scheduler's queue "
-                       "and end it by its job id with {cancel}. Do not call stop_endpoint again while it is offline: "
-                       "once it is back online, a stop cancels what it finds and looks again, and teardown_endpoint "
-                       "ends what stays queued (the user's call). connect_facility stands the endpoint up afresh."),
+                       "dispatched through it (ORPHANED), and {what}. While the endpoint is offline nothing starts a "
+                       "block for {it}, so the scheduler's queue holds none for {it} yet; once this same endpoint runs "
+                       "again it can start a billed block to run {it}, and connect_facility to this facility restarts "
+                       "it.{job} To end {it} now, teardown_endpoint works over SSH while the endpoint is offline: it "
+                       "deletes the endpoint, which ends {it} (the user's call). Do not call stop_endpoint again while "
+                       "it is offline. If the endpoint comes back first, a stop cancels what it finds and looks "
+                       "again, and the user can find such a block with `{listing}` and end it by its job id with "
+                       "`{cancel}`, in their own terminal on the facility."),
     # the release could not look: the login release channel was cold (it is warming)
     "channel_cold": ("{detail}. Spend is NOT confirmed stopped — the login release channel was cold. Call "
                      "stop_endpoint again in a few seconds (the channel is warming) to confirm the cancel.{backstop} "
@@ -2718,7 +2731,7 @@ async def _settle_by_evidence(app: AppCtx, eid: str, checks: list[SentCheck], st
 
 
 def _orphaned_stop(app: AppCtx, eid: str, pending: list[SentCheck], *, unknown: bool = False,
-                   store_problem: str | None = None) -> EndpointStatus:
+                   store_problem: str | None = None, job: str | None = None) -> EndpointStatus:
     """The login endpoint is OFFLINE/gone (the #44 liveness check poll_task got, applied here — found in review): "call
     again in a few seconds" would loop forever. A block whose manager is gone exits on its own (workers lose their
     manager). Our tasks are KEPT (in memory and on disk): an OFFLINE status can be transient, and a task of ours still
@@ -2726,10 +2739,13 @@ def _orphaned_stop(app: AppCtx, eid: str, pending: list[SentCheck], *, unknown: 
 
     So `down` only as a confirmed release's is: no task of ours `pending` (not known resolved; `unknown`: one's state
     could not be read), the record of them trusted (`store_problem`) and no batch submit of unknown fate
-    (`batch.unknown_note`). Otherwise `draining` (`offline_queued`), naming what may still start a block and how the
-    user finds it in the scheduler's queue and ends it by its job id; `spend_stopped` false while a task of ours is
-    pending there (its state unread included: the side that errs high), else None (the record or a batch submit leaves
-    it unknown). Follow-ups 2026-12-06: it answered `down` with a check of ours queued on the offline endpoint."""
+    (`batch.unknown_note`). Otherwise `draining` (`offline_queued`): what may still start a block, that nothing starts
+    one while the endpoint is offline and a restart of it (connect_facility) is what would, that teardown_endpoint ends
+    it now (over SSH), and how the user finds such a block and ends it by its job id once the endpoint is back. `job`:
+    the bound block's scheduler job, read before the release dropped its shape — named once, with the user's own check
+    and cancel of it, as `_offline_with_commands` names it. `spend_stopped` false while a task of ours is pending there
+    (its state unread included: the side that errs high), else None (the record or a batch submit leaves it unknown).
+    Follow-ups 2026-12-06: it answered `down` with a check of ours queued on the offline endpoint."""
     queued: list[str] = []
     plural = False
     if pending:
@@ -2751,9 +2767,15 @@ def _orphaned_stop(app: AppCtx, eid: str, pending: list[SentCheck], *, unknown: 
                     "task of ours is queued there. Do not call stop_endpoint again while it is offline; "
                     "connect_facility stands the endpoint up afresh."),
         )
+    cancel, check, by_user = _scheduler_cmds(jobmode.scheduler_of(app))
+    on_record = (f" The block hpc-bridge started there before, job {job}, may still be listed: the user checks it with "
+                 f"`{check.format(job=job)}` and ends it with `{cancel.format(job=job)}` in their own terminal on the "
+                 "facility." if job else "")
     st = _draining(app, eid, _unconfirmed_notice(
-        "offline_queued", what="; and ".join(queued), it="them" if plural or len(queued) > 1 else "it",
-        cancel=warmth._cancel_words(None, jobmode.scheduler_of(app))))
+        "offline_queued", what="; and ".join(queued),
+        it="them" if plural or len(queued) > 1 or unknown_batch is not None else "it", job=on_record,
+        listing=by_user.format(user="$USER"), cancel=cancel.format(job="<job>")))
+    st.block_job_id = job
     st.spend_stopped = False if pending else None
     return st
 
@@ -3386,12 +3408,11 @@ def _teardown_failed(app: AppCtx, eid: str, why: str, *, ssh_denial: bool = Fals
         app.pending_preauth = (facility, target)
         app.preauth_resume = "teardown_endpoint()"
         app.teardown_asked_code = True
-        handoff = _needs_preauth_result(facility, target, otp_ok=True)
-        detail = f"The SSH connection to the login node needs its one-time code again. {handoff.notice} "
-    elif ssh_denial:
-        detail = _explain_provision_error(RuntimeError(why), fac) + " "
-    else:
-        detail = why + ". "
+        handoff = _needs_preauth_result(facility, target, otp_ok=True, resume="teardown_endpoint")
+        # the handoff itself says to call teardown_endpoint again once the user's own connection is open
+        return EndpointStatus(status="up", block_state="cold", endpoint_id=eid, notice=(
+            head + f"The SSH connection to the login node needs its one-time code again. {handoff.notice}"))
+    detail = _explain_provision_error(RuntimeError(why), fac) + " " if ssh_denial else why + ". "
     return EndpointStatus(
         status="up", block_state="cold", endpoint_id=eid,
         notice=head + detail + "Then call teardown_endpoint again to finish.",
@@ -3446,15 +3467,15 @@ async def _teardown_preauth_gate(app: AppCtx, eid: str, *, fac=None, machine: st
     app.pending_preauth = (facility, target)
     app.preauth_resume = "teardown_endpoint()"
     app.teardown_asked_code = True
-    handoff = _needs_preauth_result(facility, target, otp_ok=True)
+    handoff = _needs_preauth_result(facility, target, otp_ok=True, resume="teardown_endpoint")
     return EndpointStatus(
         status="up",  # the login-node manager is still running — nothing has been torn down yet
         block_state="cold",
         endpoint_id=eid,
         notice=(f"{_release_words(app, sentence=True)}; the login-node manager is STILL RUNNING — tearing it down "
                 "needs an SSH "
-                f"connection to the login node, which is not open. {handoff.notice} Then call teardown_endpoint "
-                "again to finish (it may answer 'tearing_down' first: the login-node ops take a few minutes)."),
+                f"connection to the login node, which is not open. {handoff.notice} (That teardown_endpoint may "
+                "answer 'tearing_down' first: the login-node ops take a few minutes.)"),
     )
 
 
@@ -3470,7 +3491,9 @@ async def teardown_endpoint(ctx: Context, jobs: Literal["cancel", "keep"] | None
     insists on removing the endpoint entirely. Afterwards, do not call run_shell (it re-provisions).
     The login-node ops can take a few minutes on a slow filesystem: a `tearing_down` status means they are
     still running — call teardown_endpoint again in about a minute to confirm `down`; call nothing else
-    meanwhile. On a one-time-code facility the first call may instead ask for a code (`complete_preauth`).
+    meanwhile. Where the login node's SSH asks for the user's own login (a one-time code, a password) and no shared
+    connection is open, the first call instead hands that login to the user's own terminal (`preauth_command`;
+    `complete_preauth` only as its fallback for a one-time code); once it is open, call teardown_endpoint again.
     With an unexpired handoff (export_handoff) of this endpoint the first call asks and does nothing — a teardown ends
     the consumer's user endpoint too: teardown_endpoint(handoffs="cancel") once the user agrees (to keep that pool,
     stop_endpoint(handoffs="keep") instead). A campaign of this endpoint (open_campaign) that can still bill makes it

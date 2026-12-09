@@ -292,14 +292,16 @@ def _multiplexing_off_notice(host: str, resume: str = "connect_facility") -> str
             "off. Set HPC_BRIDGE_SSH_CONTROL_PERSIST (e.g. 3600) so a pre-opened master is reusable, "
             f"then call {resume} again.")
 
-def _needs_preauth_result(facility: str, target, *, otp_ok: bool = False) -> ConnectFacilityResult:
+def _needs_preauth_result(facility: str, target, *, otp_ok: bool = False,
+                          resume: str = "connect_facility") -> ConnectFacilityResult:
     """Surface a one-time interactive-auth handoff (password / MFA / Duo). The user opens a
     ControlMaster in THEIR OWN terminal (entering the secret there); hpc-bridge then multiplexes
     over it. The agent relays the command and NEVER handles the secret — see the credential-handling
     policy in the vault (`Planned/MFA and interactive SSH auth`). The user's own terminal LEADS every handoff; where
     the login takes a one-time code (`otp_ok`), the in-chat `complete_preauth(code)` follows it as the fallback only,
     since its askpass helper refuses any prompt that says "Password" — ALCF's MobilePASS+ passcode prompt does, so
-    leading with it there cost a refused round trip every time (follow-ups 2026-12-09, the Polaris personal route)."""
+    leading with it there cost a refused round trip every time (follow-ups 2026-12-09, the Polaris personal route).
+    `resume`: the call to make again once the connection is open (teardown_endpoint, from its gate)."""
     if not getattr(target, "control_dir", None):  # multiplexing off -> a pre-opened master can't be shared
         return ConnectFacilityResult(phase="needs_preauth", facility=facility,
                                      notice=_multiplexing_off_notice(target.host))
@@ -315,7 +317,7 @@ def _needs_preauth_result(facility: str, target, *, otp_ok: bool = False) -> Con
             f"{target.host} needs a one-time login step: its SSH login asks for a one-time passcode (an authenticator "
             "app, a token or Duo). Ask the USER to run this in THEIR OWN terminal — they type the passcode there, "
             f"directly into ssh:\n    {cmd}\nIt opens a reusable connection. When they confirm it's connected, call "
-            "connect_facility again — the session then rides that connection with no further auth. Only if the user "
+            f"{resume} again — the session then rides that connection with no further auth. Only if the user "
             "cannot run it: ask for the CURRENT passcode and call complete_preauth(code) instead (single-use, it "
             "expires in seconds). That is refused where the login prompt says 'Password' (ALCF's passcode prompt "
             "does): there the terminal is the only way. NEVER ask for a password."
@@ -326,7 +328,7 @@ def _needs_preauth_result(facility: str, target, *, otp_ok: bool = False) -> Con
             "USER to run this in THEIR OWN terminal — they enter the secret directly; never ask for, "
             f"type, or run it with their password yourself:\n    {cmd}\n"
             "It authenticates once and opens a reusable connection. When they confirm it's connected, "
-            "call connect_facility again — the session then rides that connection with no further auth."
+            f"call {resume} again — the session then rides that connection with no further auth."
         )
     return ConnectFacilityResult(phase="needs_preauth", facility=facility, preauth_command=cmd,
                                  preauth_code_ok=otp_ok, notice=notice)
