@@ -5,6 +5,25 @@ installed plugin only when that version changes); git tags mark releases.
 
 ## Unreleased
 
+### Fixed
+- **A PBS queue's node is its typical node: a few odd nodes no longer set its GPUs** (the live Polaris probe of
+  2026-12-08; vault `Modules/resources.md` "A node's shape" and "Two GPU counts, two jobs", `Modules/models.md`,
+  `Modules/discovery.md`; proofs `test_a_few_odd_nodes_do_not_set_a_pbs_queues_gpus` in `tests/test_discovery.py` —
+  the probe's own awk over a 561-node Polaris-shaped `pbsnodes -a` — and
+  `test_a_pbs_queues_node_is_its_typical_node_and_its_gpu_nodes_still_count` in `tests/test_resources.py`, both red on
+  440fcd6; `test_a_whole_pbs_node_bills_the_largest_nodes_gpus_never_the_typical_ones`, red on the fix's first cut).
+  `classify_pbs` took a queue's cores, memory and GPUs from the smallest of ANY node serving it, and a request was
+  checked against the largest. Old → new on Polaris (4 A100s a node): every queue `gpus=3` → 4; a request of up to 7
+  GPUs a node was accepted → `gpus=5` refused, "more than a node of queue 'prod' has (4 GPUs)". Each figure is now
+  the value most of the queue's nodes have (by the probe's per-shape counts; a node with no `ngpus` has none). The two
+  jobs of the largest GPU count are kept apart: `max_gpus_per_node` stays the largest of any node (7 on Polaris) and
+  only the bill reads it — a whole node's terms count its GPUs as at least that, since a block may land there — while
+  the request check, the batch row fit, BlockFacts and a facility pool's refusal read `PartitionShape.node_gpus`: a
+  PBS queue's typical GPU node (`gpu_node_gpus`, new; a queue of CPU and GPU nodes still names its GPU nodes'), else
+  the largest, as before (Slurm, a registry entry). A queue of CPU and GPU nodes had its CPU nodes read as having the
+  GPU nodes' GPUs, and its cores as the smallest node's. `nodes` still counts every node. Which Polaris nodes showed 3
+  and 7 is not known: the probe keeps no raw `pbsnodes` output.
+
 ## 0.1.32 — 2026-12-09 — facility routes: the facility's own endpoint or your own over SSH, and the limits said up front; the submit reading catches what bash runs; a swarm's give-back reads its node again; the unit tier holds under load
 
 ### Added
@@ -71,23 +90,6 @@ installed plugin only when that version changes); git tags mark releases.
   multi-user endpoint refuses `open_campaign` (it runs there drain-only, since 3b). `/hpc-connect` step 2 matches.
 
 ### Fixed
-- **A PBS queue's node is its typical node: a few odd nodes no longer set its GPUs** (the live Polaris probe of
-  2026-12-08; vault `Modules/resources.md` "A node's shape" and "Two GPU counts, two jobs", `Modules/models.md`,
-  `Modules/discovery.md`; proofs `test_a_few_odd_nodes_do_not_set_a_pbs_queues_gpus` in `tests/test_discovery.py` —
-  the probe's own awk over a 561-node Polaris-shaped `pbsnodes -a` — and
-  `test_a_pbs_queues_node_is_its_typical_node_and_its_gpu_nodes_still_count` in `tests/test_resources.py`, both red on
-  440fcd6; `test_a_whole_pbs_node_bills_the_largest_nodes_gpus_never_the_typical_ones`, red on the fix's first cut).
-  `classify_pbs` took a queue's cores, memory and GPUs from the smallest of ANY node serving it, and a request was
-  checked against the largest. Old → new on Polaris (4 A100s a node): every queue `gpus=3` → 4; a request of up to 7
-  GPUs a node was accepted → `gpus=5` refused, "more than a node of queue 'prod' has (4 GPUs)". Each figure is now
-  the value most of the queue's nodes have (by the probe's per-shape counts; a node with no `ngpus` has none). The two
-  jobs of the largest GPU count are kept apart: `max_gpus_per_node` stays the largest of any node (7 on Polaris) and
-  only the bill reads it — a whole node's terms count its GPUs as at least that, since a block may land there — while
-  the request check, the batch row fit, BlockFacts and a facility pool's refusal read `PartitionShape.node_gpus`: a
-  PBS queue's typical GPU node (`gpu_node_gpus`, new; a queue of CPU and GPU nodes still names its GPU nodes'), else
-  the largest, as before (Slurm, a registry entry). A queue of CPU and GPU nodes had its CPU nodes read as having the
-  GPU nodes' GPUs, and its cores as the smallest node's. `nodes` still counts every node. Which Polaris nodes showed 3
-  and 7 is not known: the probe keeps no raw `pbsnodes` output.
 - **A node's give-back and a closing swarm's polls** (the reviews of 2026-12-08; vault `Modules/swarm_nodes.md`,
   `ledger.md`, `Planned/Agent swarms.md` §13; proofs `tests/test_swarm_give_back_20261208.py`, 13 tests: 10 red on
   379d9c8, 3 guards green before and after).
