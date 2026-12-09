@@ -117,24 +117,32 @@ one; everything after the pick sees one route's plain entry (`CatalogEntry.route
   `route="facility"` is refused there; a configuration this session already holds is settled on as it stands; else
   the registry is read, anonymously as `list_facilities` reads it (`binding._make_search_client` never prompts), and
   `_settle_route` decides: the route named, else the one this session chose for the facility (`AppCtx.route_chosen`,
-  by registry id), else its one route. Two routes and none of those: `phase="choose_route"`
-  (`notices.connect._choose_route_result`: each route's `can` and `needs`, the rule — campaigns, Jobs, swarms →
-  personal; quick compute → facility; say why in one line, ask once — and nothing done). A route the facility does not
-  offer, or `route="facility"` on a name the registry does not know: refused, naming the routes there are
-  (`CatalogEntry.route_problem`, `notices.connect._route_refused`), before any probe. A read that fails leaves the
-  route to the same `_settle_route` after the gate, where the outage is said.
-- **Read once.** The registry's answer rides `_Route` into `_ladder_entry`, which takes it instead of reading again.
-  This moved the one anonymous registry read ahead of the login gate; the gate still comes before every other step
-  (`tests/test_login.py`, `tests/test_login_expired.py`).
+  by registry id; a startup pin's route is seeded there by `server.lifespan` from `binding.pinned_choice`), else its
+  one route. Two routes and none of those: `phase="choose_route"` (`notices.connect._choose_route_result`: each
+  route's `can`, `needs` and `proven`, the rule — free login-node commands or a stop that cancels, and with the reach
+  tools on (`AppCtx.reach`) campaigns, Jobs or swarms → personal; quick compute → facility; say why in one line, ask
+  once — and nothing done). A route the facility does not offer, or `route="facility"` on a name the registry does not
+  know: refused, naming the routes there are (`CatalogEntry.route_problem`, `notices.connect._route_refused`), before
+  any probe; a refused `route="personal"` adds how to reach the facility over SSH anyway, as a cluster of your own
+  under a name of your own (`notices.phrases.own_cluster`). A read that fails leaves the route to the same
+  `_settle_route` after the gate, where the outage is said. `_connect_facility` clears a pending proposal first
+  (`AppCtx.proposed_facility`), so even a `choose_route` or a refused route does, as every connect does.
+- **Read once, success or failure.** What the registry read gave rides `_Route` into `_ladder_entry` — its entry, no
+  such facility, or its failure (`_Route.error`) — which takes it instead of reading again: an outage is said after
+  one read, not two (each 11–22 s of SDK retries; review round 1). Only a login that lands during the connect (the
+  gate's note is then non-empty) has a failed read made again in `_connect`, since it may have failed on the stored
+  login the gate replaced. This moved the one anonymous registry read ahead of the login gate; the gate still comes
+  before every other step (`tests/test_login.py`, `tests/test_login_expired.py`).
 - **The route's own entry from there.** `_connect` binds `resolved.entry.route(chosen)`; a personal route's entry has
   its own id (`<id>-personal`), so `bound_entry`, `facility_key`, the ledger's record of a block and the endpoint name
   never mix the two routes. A one-route entry is its own route, so a session's own config keeps its identity (the
   `_Again` check). `binding.offer_of` names the facility whose personal route a facility route points at, and
   `_rebind(offer=…)` keeps it on `AppCtx.personal_route`.
-- **The limit up front (D4).** `_connect_mep`'s notice says what the route can do (`route_can` of the shapes it
-  serves) and carries the one pointer, `notices.phrases.personal_route_pointer`.
+- **The limit up front (D4).** `_connect_mep`'s notice says compute-only once, then the route's other limits
+  (`catalog.entry.route_limits` of the shapes it serves), and carries the one pointer,
+  `notices.phrases.personal_route_pointer` ("Your own endpoint over SSH lifts these limits: …").
 - **Switching routes is a re-bind**, as switching facility is: `connect_facility(…, route=…)` again. A campaign stays
-  on the endpoint it started on.
+  on the endpoint it started on, so a facility campaign stays drain-only after a switch ([[pool]]).
 
 ## See also
 [[server]] · [[binding]] · [[warmth]] · [[login_gate]] · [[notices]] · [[Facility routes]]

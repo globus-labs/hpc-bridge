@@ -88,10 +88,12 @@ Same tool, same pool keys; `gpus` there pins one worker per GPU.
   by the clock, once nothing of it is out. `stop_endpoint` and `teardown_endpoint` there drain every live campaign
   with no question (`stop_keep`, `after_stop_facility`, which names them as they are after the pause, with their blocks);
   an envelope's cancel drains them too (`jobs.cancel`), `draining` final there. `at_deadline: "abort"` is refused at the open.
-- **Where it is lifted, said (2026-12-08, D4 of [[Facility routes]]).** The terms' `binds` (`_facility_plan`), the
-  at_deadline-abort refusal and `cancel_campaign`'s abort refusal of a facility pool (while a facility endpoint is
-  bound) end with [[notices]] `personal_route_pointer`: the facility's personal route, where the registry offers one,
-  else the cluster brought as your own. A campaign stays on the endpoint it started on; the pointer is for the next.
+- **Where it is lifted, said (2026-12-08, D4 of [[Facility routes]]).** The terms' `binds` (`_facility_plan`) and the
+  at_deadline-abort refusal end with [[notices]] `personal_route_pointer`: the facility's personal route, where the
+  registry offers one, else the cluster brought as your own. A campaign stays on the endpoint it started on, so
+  `cancel_campaign`'s abort refusal of a facility pool first says it stays drain-only wherever the session connects
+  next, and that a campaign opened on your own endpoint can be aborted; the pointer follows only while a facility
+  endpoint is bound (review round 1: following it had left the campaign's block billing, still drain-only).
 
 ## Not here (later)
 - The live proof of the facility cells (`mep_campaign_drain_only`, `mep_campaign_min_blocks_refused`) and of per-GPU

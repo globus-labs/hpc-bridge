@@ -131,8 +131,9 @@ async def test_list_facilities_summaries_are_agent_safe(monkeypatch):
     monkeypatch.setattr(binding, "make_catalog", lambda: FakeCatalog([fake_entry(id="anvil", facility_key="purdue")])
     )
     fields = set(type((await _list_facilities(""))[0]).model_fields)
-    # identity/provenance only — never executable config or raw UUIDs.
-    assert {"subject", "id", "facility", "provenance", "last_validated"} <= fields
+    # identity/provenance only — never executable config or raw UUIDs. (How each route was proven is per route since
+    # facility routes: `routes[].proven`, not the entry's `last_validated`.)
+    assert {"subject", "id", "facility", "provenance", "routes"} <= fields
     assert not ({"env_setup", "compute", "transfer_endpoint_uuid", "ssh_host"} & fields)
 
 

@@ -27,7 +27,7 @@ import time
 from dataclasses import dataclass
 
 from . import binding, config, earlier, login_gate, reach, warmth
-from .catalog.entry import CatalogEntry, facility_id_problem, route_can
+from .catalog.entry import CatalogEntry, facility_id_problem, route_limits, shown
 from .catalog.parsers import PARSERS
 from .context import (
     DEFAULT_SHAPE,
@@ -66,7 +66,7 @@ from .notices.connect import (
     _route_refused,
     _ssh_left_note,
 )
-from .notices.phrases import _hpc_bridge_error, _left_block_clause, personal_route_pointer
+from .notices.phrases import _hpc_bridge_error, _left_block_clause, own_cluster, personal_route_pointer
 from .notices.spend import _connect_terms_note, _unapplied_presets_note
 from .scheduler_ops import LoginRunner
 from .terms import block_terms
@@ -369,6 +369,7 @@ async def _connect_facility(
     session's config for the facility meanwhile (it dropped or replaced it, under the lock), `_connect` answers None
     and the connect resolves again — never running the config that other call just dropped (review 2026-10-20). A
     Globus login that landed during the first pass is still named in the answer (`_Again.login_note`)."""
+    app.proposed_facility = None  # a draft belongs to the connect that made it: even a route's question clears it
     step = await _route_step(app, facility, route, details)
     if isinstance(step, ConnectFacilityResult):
         return step
@@ -401,28 +402,34 @@ class _Again:
 @dataclass(frozen=True)
 class _Route:
     """What `_route_step` settled before the login gate: the route asked for (None: the one this session chose for the
-    facility, or its one route — settled again on the resolved entry, `_settle_route`), and the registry's answer read
-    to settle it — `read`: the registry answered, `entry` being its entry or None for no such facility — which the
-    ladder takes instead of reading the registry again."""
+    facility, or its one route — settled again on the resolved entry, `_settle_route`), and what the registry read to
+    settle it gave — `read`: the registry answered, `entry` being its entry or None for no such facility; `error`: the
+    read failed — which the ladder takes instead of reading the registry again: one read per connect, an outage
+    included (its SDK retries take 11–22 s; review round 1). Only a login that landed during the connect has a failed
+    read made again (`_connect`): it may have failed on the stored login the gate replaced."""
 
     route: str | None
     entry: CatalogEntry | None = None
     read: bool = False
+    error: Exception | None = None
 
 
 def _settle_route(app: AppCtx, facility: str, entry: CatalogEntry, route: str | None) -> str | ConnectFacilityResult:
     """Which route of `entry` this connect binds: the one named, else the one this session chose for the facility
     (`AppCtx.route_chosen`), else its one route. Two routes and none of those: the question (choose_route). One it does
     not offer: refused, naming the routes it has. A route chosen on a two-route facility is kept for the session, so the
-    user is asked once."""
+    user is asked once. A personal route asked of a facility the registry offers none for is told how to reach it over
+    SSH anyway: as a cluster of your own, under a name of your own (`notices.phrases.own_cluster`)."""
     routes = entry.routes()
     kept = app.route_chosen.get(entry.id)
     chosen = route or (kept if kept in routes else None)
     if chosen is None:
         if len(routes) > 1:
-            return _choose_route_result(facility, entry)
+            return _choose_route_result(facility, entry, reach=app.reach)
         chosen = routes[0]
     if (why := entry.route_problem(chosen)) is not None:
+        if chosen == "personal":
+            why += f". To reach it over SSH, {own_cluster(entry.id)}"
         return _route_refused(facility, why)
     if len(routes) > 1:
         app.route_chosen[entry.id] = chosen
@@ -435,14 +442,14 @@ async def _route_step(
     """The facility's route, settled BEFORE anything is done, the Globus login gate included (Planned/Facility routes,
     D3): a facility with two routes and no route named (nor one this session chose) answers choose_route; a route that
     is not there is refused, naming the ones that are. The registry is read here as list_facilities reads it —
-    anonymously, no login and no SSH (`binding._make_search_client` never prompts) — and its answer is handed to the
-    ladder (`_Route`). A read that fails leaves the route to `_settle_route` after the gate, where the outage is said. A
-    configuration given with details= is reached over SSH: its one route is personal. One this session already holds
-    for the facility (the ladder's first rung) is settled on as it stands, without a registry read."""
+    anonymously, no login and no SSH (`binding._make_search_client` never prompts) — and its answer, or its failure, is
+    handed to the ladder (`_Route`). A read that fails leaves the route to `_settle_route` after the gate, where the
+    outage is said. A configuration given with details= is reached over SSH: its one route is personal. One this
+    session already holds for the facility (the ladder's first rung) is settled on as it stands, without a registry
+    read."""
     if route is not None and route not in ROUTES:
-        shown = repr(route) if len(repr(route)) <= 40 else repr(route)[:39] + "…"
         return _route_refused(facility, "route is 'facility' (the facility's own multi-user endpoint) or 'personal' "
-                                        f"(your own endpoint, which hpc-bridge stands up over SSH), not {shown}")
+                                        f"(your own endpoint, which hpc-bridge stands up over SSH), not {shown(route)}")
     if details is not None:
         if route == "facility":
             return _route_refused(facility, f"details= describe a cluster of your own, reached over SSH: {facility!r} "
@@ -454,8 +461,8 @@ async def _route_step(
         return held if isinstance(held, ConnectFacilityResult) else _Route(route)
     try:
         entry = await binding.make_catalog().get(facility)
-    except Exception:  # noqa: BLE001 - the registry's outage is said after the gate, where the facility is resolved
-        return _Route(route)
+    except Exception as exc:  # noqa: BLE001 - an outage is said after the gate, where the facility is resolved
+        return _Route(route, error=exc)
     if entry is None:
         if route == "facility":
             return _route_refused(facility, f"{facility!r} is not in the registry, so it has no facility endpoint "
@@ -487,6 +494,10 @@ async def _connect(
     login_note = await _login_gate(app, facility, carried)
     if isinstance(login_note, ConnectFacilityResult):
         return login_note
+    if step.error is not None and login_note:
+        # a login landed during this connect (the gate's note names it): the read before it may have failed on the
+        # stored login it replaced, so it is made again — the one second read a connect makes
+        step = _Route(step.route)
     resolved = await _resolve_entry(app, facility, ssh_host, details, failed, step)
     if isinstance(resolved, ConnectFacilityResult):
         return resolved
@@ -555,15 +566,19 @@ async def _connect(
 
 
 async def _login_gate(app: AppCtx, facility: str, carried: str) -> str | ConnectFacilityResult:
-    """The Globus login gate — FIRST, before the catalog read and before any SSH: the login note that opens the answer
-    (`carried`, and the identity a login that landed while this call waited landed as), or the needs_login answer.
+    """The Globus login gate — after the route step's one anonymous registry read (`_route_step`), before every other
+    step and before any SSH: the login note that opens the answer (`carried`, and the identity a login that landed
+    while this call waited landed as), or the needs_login answer. The note is empty unless a login landed during this
+    connect (`_connect` reads the registry again then, where the read before the gate failed).
 
     Every non-`unsupported` outcome needs Globus (the SSH path seeds the endpoint's credential from our token storage;
-    the MEP path dispatches with it) — and, found in review, constructing the Compute SDK Client for the catalog on a
-    fresh install would run the SDK's OWN command-line login: a URL on stdout and input() on stdin — i.e. the MCP
-    transport. A phase, not a prompt: the agent shows the link, the user's browser completes it, the next call
-    proceeds. (login_required() is a local SQLite read; the check that the stored login still works adds a token
-    refresh only for an access token past its expiry.)"""
+    the MEP path dispatches with it). Found in review (2026-09): constructing the Compute SDK Client for the catalog on
+    a fresh install ran the SDK's OWN command-line login — a URL on stdout and input() on stdin, i.e. the MCP transport
+    — which is why the gate once preceded every registry read; `binding._make_search_client` builds it with
+    do_version_check=False and never prompts (anonymous with no login, as list_facilities reads), so the route step's
+    read may come first (review round 1 of facility routes verified it). A phase, not a prompt: the agent shows the
+    link, the user's browser completes it, the next call proceeds. (login_required() is a local SQLite read; the check
+    that the stored login still works adds a token refresh only for an access token past its expiry.)"""
     # A stored login Globus refuses to renew is gated like a missing one (live 2026-10-14: it passed, the MEP attach
     # said only "template not readable", and an SSH bootstrap would copy the dead token to the login node); a check
     # that cannot reach Globus carries on as before.
@@ -710,10 +725,12 @@ async def _ladder_entry(
     if entry is None:
         # THE REGISTRY WINS for any catalogued id (decision 2026-09-03: curated entries are the stable
         # ones). Found live: the maintainer's local cache held an SSH-era `globus1` config that would
-        # have shadowed the registry's MEP entry and silently taken the SSH path. Read once per connect: the answer
-        # `_route_step` read before the gate stands (an entry, or no such facility).
+        # have shadowed the registry's MEP entry and silently taken the SSH path. Read once per connect: what
+        # `_route_step` read before the gate stands — an entry, no such facility, or the registry's failure.
         if step is not None and step.read:
             entry = step.entry
+        elif step is not None and step.error is not None:
+            registry_error = step.error
         else:
             try:
                 entry = await binding.make_catalog().get(facility)
@@ -1062,9 +1079,9 @@ async def _connect_mep(app: AppCtx, facility: str, fac, *, left: bool = False) -
     billed scheduler block, so warming belongs behind the spend gate (ensure_endpoint_up
     confirm_spend=True), not inside connect. There is no login SHAPE through this channel (the facility's login
     nodes exist, but a MEP does not expose them), hence no allocation listing — the account (if the facility needs
-    one) is passed directly. The route's limits are said up front (D4: `route_can` of the shapes it serves — campaigns
-    drain-only, no Jobs, swarms or login commands, a stop that never cancels), with the pointer to where they are lifted
-    (`personal_route_pointer`)."""
+    one) is passed directly. The route's limits are said up front, once (D4: compute only, then `route_limits` of the
+    shapes it serves — a stop that never cancels; with the reach tools on, campaigns drain-only and no Jobs or swarms),
+    with the pointer to where they are lifted (`personal_route_pointer`)."""
     try:
         block, app.state = await ensure_warm(app.facility, app.profile, app.state)
     except Exception as exc:  # noqa: BLE001 - e.g. the SDK can't reach the status API
@@ -1109,7 +1126,7 @@ async def _connect_mep(app: AppCtx, facility: str, fac, *, left: bool = False) -
             "channel is COMPUTE-ONLY: hpc-bridge reaches the facility only through its compute endpoint — the "
             "facility's login nodes exist but are outside this channel, so there is no free login shape here and "
             "every command runs on a billed scheduler block that stays warm between calls. "
-            f"On this route: {route_can(_supported_shapes(app))}. {personal_route_pointer(app)} "
+            f"Its other limits: {route_limits(_supported_shapes(app))}. {personal_route_pointer(app)} "
             + where + _connect_terms_note(app, terms, left=left)
         ),
     )

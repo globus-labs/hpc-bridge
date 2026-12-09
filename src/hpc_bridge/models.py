@@ -1183,6 +1183,10 @@ class RouteSummary(BaseModel):
     route: RouteName
     can: str
     needs: str
+    # Whether a live check has proven the route, and when: "proven live on <date>" (a personal route's `verified_on`, a
+    # facility endpoint's re-prove), "last validated <date>" (the curator's date of a one-route entry with no proof
+    # recorded), or "not yet proven live" (a personal route with no `verified_on`).
+    proven: str
 
 
 class ConnectFacilityResult(BaseModel):

@@ -327,17 +327,20 @@ def _needs_preauth_result(facility: str, target, *, otp_ok: bool = False) -> Con
                                  preauth_code_ok=otp_ok, notice=notice)
 
 
-def _choose_route_result(facility: str, entry: CatalogEntry) -> ConnectFacilityResult:
+def _choose_route_result(facility: str, entry: CatalogEntry, *, reach: bool = False) -> ConnectFacilityResult:
     """connect_facility on a facility with two routes, naming none (Planned/Facility routes, D3): each route with what
-    it can do and what it needs, and the rule — propose from what the user wants, say why in one line, ask once.
-    Answered before anything is done, the Globus login included."""
+    it can do, what it needs and whether it has been proven live, and the rule — propose from what the user wants, say
+    why in one line, ask once. The rule names campaigns, Jobs and swarms only where this server has the reach tools
+    that start them (`reach`: AppCtx.reach). Answered before anything is done, the Globus login included."""
     routes = entry.route_summaries()
-    said = " ".join(f"{r.route}: {r.can}. It needs: {r.needs}." for r in routes)
+    said = " ".join(f"{r.route} ({r.proven}): {r.can}. It needs: {r.needs}." for r in routes)
+    personal = ("campaigns, Jobs or swarms, free login-node commands or a stop that cancels → personal" if reach else
+                "free login-node commands or a stop that cancels → personal")
     return ConnectFacilityResult(phase="choose_route", facility=facility, routes=routes, notice=(
         f"{entry.display_name} has two routes, and this call named none. {said} Propose one from what the user wants "
-        "to do — campaigns, Jobs or swarms → personal; quick compute → facility — say why in one line, and ask once; "
-        f"then call connect_facility({facility!r}, route='personal') or connect_facility({facility!r}, "
-        "route='facility'). This session keeps the answer: a later connect needs no route. Nothing was started."))
+        f"to do — {personal}; quick compute → facility — say why in one line, and ask once; then call "
+        f"connect_facility({facility!r}, route='personal') or connect_facility({facility!r}, route='facility'). This "
+        "session keeps the answer: a later connect needs no route. Nothing was started."))
 
 
 def _route_refused(facility: str, why: str) -> ConnectFacilityResult:

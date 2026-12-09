@@ -395,8 +395,9 @@ def _unapplied_presets_note(*, named: bool, facility_endpoint: bool, own_partiti
         unused = [n for n, is_set in (("HPC_BRIDGE_ACCOUNT", account), ("HPC_BRIDGE_PARTITION", partition)) if is_set]
         if not unused:
             return ""
-        machine = config.machine()
-        target = (f"HPC_BRIDGE_MACHINE={machine}" if machine else
+        machine, route = config.machine(), config.route()
+        # a facility's route pinned by HPC_BRIDGE_ROUTE: the presets are that route's, not the other's (facility routes)
+        target = (f"HPC_BRIDGE_MACHINE={machine}" + (f" with HPC_BRIDGE_ROUTE={route}" if route else "") if machine else
                   "the facility HPC_BRIDGE_MACHINE names, and HPC_BRIDGE_MACHINE is unset")
         one = len(unused) == 1
         return (f"({' and '.join(unused)} {'applies' if one else 'apply'} only to {target}, so "

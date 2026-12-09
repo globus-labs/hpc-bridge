@@ -19,10 +19,12 @@ an unknown host key is refused with **"UNKNOWN HOST KEY"** until you have connec
 
 **Two routes into one facility.** A registry entry can offer both: the facility-run endpoint (the *facility*
 route) and SSH bootstrap (the *personal* route, an endpoint of your own). The listing shows each route with what it
-can do and what it needs. A facility-run endpoint is compute only: every command runs on a billed block, campaigns
-there can only drain, and there are no Jobs, swarms or free login-node commands. Your own endpoint over SSH does all
-of these. The agent proposes a route from what you want to do (campaigns, Jobs or swarms: personal; quick compute:
-facility), says why, and asks you; it keeps your answer for the session.
+can do, what it needs, and whether it has been proven live yet. A facility-run endpoint is compute only: every
+command runs on a billed block, there are no free login-node commands, and a stop drains the block rather than
+cancelling it; with the reach tools on (`HPC_BRIDGE_REACH=1`), campaigns there can only drain and there are no Jobs or
+swarms. Your own endpoint over SSH does all of these. The agent proposes a route from what you want to do
+(login-node commands, a stop that cancels, or campaigns, Jobs and swarms: personal; quick compute: facility), says why,
+and asks you; it keeps your answer for the session.
 
 ## Registered facilities
 

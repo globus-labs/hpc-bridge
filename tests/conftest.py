@@ -183,6 +183,7 @@ def _no_startup_pin_leaks(monkeypatch):
     monkeypatch.setattr(binding, "_PINNED_ORIGIN", {})
     monkeypatch.setattr(binding, "_PINNED_ENTRY", {})
     monkeypatch.setattr(binding, "_PINNED_OFFER", {})
+    monkeypatch.setattr(binding, "_PINNED_ROUTE", {})
 
 
 @pytest.fixture(autouse=True)

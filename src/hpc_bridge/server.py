@@ -243,6 +243,7 @@ async def lifespan(server: FastMCP) -> AsyncIterator[AppCtx]:
         terms_origin=binding._PINNED_ORIGIN.get(config.machine() or ""),
         pinned_machine=binding.pinned_id(),   # its facility key, however HPC_BRIDGE_MACHINE spelled it
         personal_route=binding.pinned_offer(),   # a pinned facility endpoint's personal route, where it has one
+        route_chosen=binding.pinned_choice(),    # the pinned route is the session's choice: a connect is not asked
         reach=REACH,
     )
     try:

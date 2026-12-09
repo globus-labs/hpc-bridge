@@ -20,31 +20,47 @@ installed plugin only when that version changes); git tags mark releases.
     `personal:` block").
   - **`connect_facility(route=…)`.** Old → new: `connect_facility('anvil')` attached Anvil's multi-user endpoint →
     on a facility with two routes and no route, `phase="choose_route"` before anything is done, the Globus login
-    included: each route's `can` and `needs` (`routes`) and the rule (campaigns, Jobs, swarms → personal; quick compute
-    → facility; propose, say why in one line, ask once). `route='facility'` attaches as before; `route='personal'`
-    stands up the endpoint over SSH. The session keeps the choice. A facility with one route connects as before; a
-    route that is not there is refused, naming the routes there are, before any probe. The registry is now read once
-    before the login gate, anonymously as `list_facilities` reads it, and that answer serves the whole connect.
+    included: each route's `can`, `needs` and `proven` (`routes`) and the rule (free login-node commands or a stop
+    that cancels → personal — with the reach tools on, campaigns, Jobs or swarms too; quick compute → facility;
+    propose, say why in one line, ask once). `route='facility'` attaches as before; `route='personal'` stands up the
+    endpoint over SSH. The session keeps the choice (a pinned route is its choice too). A facility with one route
+    connects as before; a route that is not there is refused, naming the routes there are, before any probe — a
+    personal route asked of a facility with none is told to bring the cluster as your own, under a name of your own.
+    The registry is read once per connect, before the login gate (anonymously, as `list_facilities` reads it), and
+    that answer — or that failure: an outage is no longer read twice, 11–22 s of retries each — serves the connect;
+    only a login that lands during the connect has a failed read made again.
   - **The startup pin.** `HPC_BRIDGE_ROUTE` (`facility` | `personal`) picks the route of `HPC_BRIDGE_MACHINE`; unset,
-    the facility route (what a pin of Anvil was). A route the entry does not offer fails the pin. The presets belong to
-    the pinned route; a cold stop's records of a pinned session match its route exactly.
-  - **The limit up front.** On a facility endpoint the connect notice says what the route can do ("compute only: every
-    command runs on a billed block; campaigns drain-only; no Jobs, swarms or free login commands; a stop drains and
-    never cancels") and one pointer: "Your own endpoint over SSH does this: connect_facility('anvil',
-    route='personal') — a switch the user confirms first", or, with no personal route, bring the cluster as your own
-    under a name of your own. The same pointer ends a facility campaign's `binds`, its at_deadline-abort and abort
-    refusals, `open_swarm`'s `no_login_shape` refusal, `login_shell`'s and a refused shape's. `submit_job`'s `mep`
+    the facility route (what a pin of Anvil was). A route the entry does not offer fails the pin. The pinned route is
+    the session's choice, so a connect of that facility naming no route is not asked. The presets belong to the pinned
+    route alone (under a personal pin, `HPC_BRIDGE_ACCOUNT` never reaches the facility route, and the connect says
+    the preset was not used); a cold stop's records of a pinned session match its route exactly.
+  - **The limit up front.** On a facility endpoint the connect notice says, once, that the route is compute only, then
+    its other limits ("a stop drains and never cancels; with the reach tools on (HPC_BRIDGE_REACH=1), campaigns run
+    drain-only and Jobs and swarms are refused") and one pointer: "Your own endpoint over SSH lifts these limits:
+    connect_facility('anvil', route='personal') — a switch the user confirms first", or, with no personal route,
+    "…lifts these limits: bring the cluster as your own with connect_facility('<a name of your own>', ssh_host='<its
+    login host>'), under a name other than 'polaris' …". The same pointer ends a facility campaign's `binds`, its
+    at_deadline-abort refusal, `open_swarm`'s `no_login_shape` refusal, `login_shell`'s and a refused shape's. A
+    facility campaign's abort refusal says it stays drain-only wherever the session connects next (a campaign stays on
+    the endpoint it started on) and that a campaign opened on your own endpoint can be aborted. `submit_job`'s `mep`
     refusal: old "On ALCF, Jobs mode collapses into Campaign (a pilot block with fan-out inside it): use run_batch on
     the confirmed block." → new "Here, many tasks run with run_batch on the confirmed block, or in a drain-only campaign
     (open_campaign)." and the pointer.
+  - **Per route.** The session's spend, its unit and `HPC_BRIDGE_CHARGE_FACTOR` are keyed by the bound route's id, so
+    a session that bills on both routes of one facility counts two facilities (node-hours, the factor no longer
+    applied), though both bill the same allocation.
   - **The seed.** `anvil.yaml` offers a personal route built from the retired SSH entry, not yet `verified_on` (a free
-    live check fills it); its display name "Purdue Anvil (MEP)" → "Purdue Anvil". Not ingested yet.
+    live check fills it; until then its summary says "not yet proven live"); its display name "Purdue Anvil (MEP)" →
+    "Purdue Anvil". Not ingested yet.
 
 ### Changed
-- **`list_facilities`: `routes` replaces `access` and `access_note`** (a format change, no backward compatibility).
-  Old → new: `{"access": "mep", "access_note": "zero SSH — …"}` → `{"routes": [{"route": "facility", "can": "compute
-  only: …", "needs": "zero SSH — …"}]}`; `"access": "ssh"` → a `personal` route. `can` is read from the route's shapes
-  (`route_can`); `needs` is the old note's text. The agentic grader `listing_relayed` reads the route kinds.
+- **`list_facilities`: `routes` replaces `access`, `access_note` and `last_validated`** (a format change, no backward
+  compatibility). Old → new: `{"access": "mep", "access_note": "zero SSH — …", "last_validated": "2026-10-09"}` →
+  `{"routes": [{"route": "facility", "can": "compute only: …", "needs": "zero SSH — …", "proven": "proven live on
+  2026-10-09"}]}`; `"access": "ssh"` → a `personal` route. `can` is read from the route's shapes (`route_can`) and is
+  true with the reach tools off (Jobs, campaigns and swarms are named as theirs); `needs` is the old note's text;
+  `proven` is per route ("not yet proven live" for a personal route with no `verified_on`), so the entry's own date no
+  longer reads as covering both. The agentic grader `listing_relayed` reads the route kinds.
 - **The skill** (`skills/driving-hpc/SKILL.md`) gains "Choosing a route"; its campaign section no longer says a facility
   multi-user endpoint refuses `open_campaign` (it runs there drain-only, since 3b). `/hpc-connect` step 2 matches.
 

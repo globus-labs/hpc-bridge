@@ -56,7 +56,7 @@ def test_summary_is_agent_safe_subset():
     assert not hasattr(s, "env_setup")
     assert set(CatalogSummary.model_fields) == {
         "subject", "id", "facility", "description", "display_name",
-        "provenance", "last_validated", "routes", "scheduler",
+        "provenance", "routes", "scheduler",
     }
     assert [r.route for r in s.routes] == ["personal"] and s.scheduler == "slurm"
     assert "anvil.rcac.purdue.edu" in s.routes[0].needs

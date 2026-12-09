@@ -773,13 +773,31 @@ _ROUTE_WORDS = {"facility": "the facility's own multi-user endpoint",
 def route_can(shapes: tuple[str, ...]) -> str:
     """What a route can do, read from the shapes its endpoint serves (list_facilities' `can`): with a free login shape,
     everything hpc-bridge does; with the compute shape alone (a facility's multi-user endpoint: `MEPFacility`'s
-    `supported_shapes`), compute only. Never a hand label (D2): a facility endpoint that ever serves a login shape reads
-    as a full route."""
+    `supported_shapes`), compute only, and `route_limits`. Never a hand label (D2): a facility endpoint that ever serves
+    a login shape reads as a full route. True whether the reach tools are on or off (HPC_BRIDGE_REACH, default off): the
+    tools only they register — Jobs, campaigns, swarms — are named as theirs."""
     if "login" in shapes:
-        return ("everything: free login commands (scheduler reads, balances), billed compute blocks, Jobs, campaigns "
-                "that can drain or abort, swarms; a stop cancels what hpc-bridge started")
-    return ("compute only: every command runs on a billed block; campaigns drain-only; no Jobs, swarms or free login "
-            "commands; a stop drains and never cancels")
+        return ("everything: free login-node commands (scheduler reads, balances), billed compute blocks, and a stop "
+                "that cancels what hpc-bridge started; with the reach tools on (HPC_BRIDGE_REACH=1), also Jobs, "
+                "campaigns that can abort, and swarms")
+    return ("compute only: every command runs on a billed block, with no free login-node commands; "
+            + route_limits(shapes))
+
+
+def route_limits(shapes: tuple[str, ...]) -> str:
+    """What a route with no login shape cannot do beyond running every command on a billed block — the limits a facility
+    endpoint states up front (connect._connect_mep): its stop never cancels, and, with the reach tools on, campaigns
+    only drain and Jobs and swarms are refused. "" where there is a login shape."""
+    if "login" in shapes:
+        return ""
+    return ("a stop drains and never cancels; with the reach tools on (HPC_BRIDGE_REACH=1), campaigns run drain-only "
+            "and Jobs and swarms are refused")
+
+
+def shown(value: Any, cap: int = 40) -> str:
+    """`value` as an agent-facing refusal quotes it: its repr, cut to `cap` characters and marked."""
+    text = repr(value)
+    return text if len(text) <= cap else text[:cap - 1] + "…"
 
 
 class CatalogSummary(BaseModel):
@@ -791,11 +809,11 @@ class CatalogSummary(BaseModel):
     description: str
     display_name: str
     provenance: Literal["curated", "community", "scraped", "plugin-validated", "session"]
-    last_validated: datetime.date
     # How a user gets in — the one thing a stranger must know before choosing (stranger's walk, 2026-09-03): each route
-    # into the facility, with what it can do (from its shapes) and what it needs. Derived, never stored. `facility`:
-    # the facility runs the endpoint (zero SSH, but its identity mapping must include you); `personal`: you need an
-    # account + key-based SSH on the login host.
+    # into the facility, with what it can do (from its shapes), what it needs, and whether it has been proven live
+    # (`proven`, per route: the entry's own `last_validated` is not shown, since it does not cover a personal route).
+    # Derived, never stored. `facility`: the facility runs the endpoint (zero SSH, but its identity mapping must
+    # include you); `personal`: you need an account + key-based SSH on the login host.
     routes: list[RouteSummary]
     scheduler: str
 
@@ -815,10 +833,7 @@ def facility_id_problem(name: Any) -> str | None:
     words, or None. Every registry id and alias passes (tests/test_validate_agent_inputs.py reads the catalog)."""
     if isinstance(name, str) and _SAFE_SLUG.fullmatch(name):
         return None
-    shown = repr(name)
-    if len(shown) > 60:
-        shown = shown[:59] + "…"
-    return f"{shown} cannot name a facility: a facility's name is {FACILITY_ID_WORDS}"
+    return f"{shown(name, 60)} cannot name a facility: a facility's name is {FACILITY_ID_WORDS}"
 
 
 def facility_fingerprint(metadata: dict) -> dict[str, str | None]:
@@ -1081,9 +1096,8 @@ class CatalogEntry(BaseModel):
         if name in routes:
             return None
         offered = " and ".join(f"'{r}' ({_ROUTE_WORDS[r]})" for r in routes)
-        shown = repr(name) if len(repr(name)) <= 40 else repr(name)[:39] + "…"
-        return (f"{self.id!r} has no {shown} route: its " + ("routes are " if len(routes) > 1 else "one route is ")
-                + offered)
+        return (f"{self.id!r} has no {shown(name)} route: its "
+                + ("routes are " if len(routes) > 1 else "one route is ") + offered)
 
     def route(self, name: str) -> CatalogEntry:
         """One route into this facility, as a plain single-route entry that everything downstream reads as before
@@ -1129,13 +1143,24 @@ class CatalogEntry(BaseModel):
             "personal endpoint once, then reuses it with no further SSH"
         )
 
+    def _proven(self, name: str) -> str:
+        """Whether route `name` has been proven live (RouteSummary.proven): a personal route by its own `verified_on`
+        alone — never by the entry's dates, which are the facility endpoint's — the entry's top level by its re-prove
+        (`verification.verified_on`), else by the curator's `last_validated`."""
+        if name == "personal" and self.personal is not None:
+            on = self.personal.verified_on
+            return f"proven live on {on.isoformat()}" if on else "not yet proven live"
+        on = self.verification.verified_on if self.verification is not None else None
+        return f"proven live on {on.isoformat()}" if on else f"last validated {self.last_validated.isoformat()}"
+
     def route_summaries(self) -> list[RouteSummary]:
-        """Each route with what it can do (read from the shapes its endpoint serves: `route_can`) and what it needs."""
+        """Each route with what it can do (read from the shapes its endpoint serves: `route_can`), what it needs, and
+        whether it has been proven live (`_proven`)."""
         out = []
         for name in self.routes():
             r = self.route(name)
             shapes = FACILITY_ENDPOINT_SHAPES if r.compute_mep_uuid else SHAPES
-            out.append(RouteSummary(route=name, can=route_can(shapes), needs=r._needs()))
+            out.append(RouteSummary(route=name, can=route_can(shapes), needs=r._needs(), proven=self._proven(name)))
         return out
 
     def summary(self) -> CatalogSummary:
@@ -1146,7 +1171,6 @@ class CatalogEntry(BaseModel):
             description=self.description,
             display_name=self.display_name,
             provenance=self.provenance,
-            last_validated=self.last_validated,
             routes=self.route_summaries(),
             scheduler=self.compute.scheduler,
         )
@@ -1193,8 +1217,9 @@ def personal_raw_problems(row: Any) -> list[str]:
     """The curator's check of a seed row's RAW `personal` block, before the lenient read can forgive it: a mapping of
     PersonalRoute's own keys, on an entry whose top level is a facility endpoint, that builds a route every rule of an
     SSH entry holds for — and the raw checks an SSH entry's own fields get (its scheduler_options written as directives,
-    its select_options, its partitions) run on the block. A block the client would drop, and the route with it, is
-    refused at ingest rather than published."""
+    its select_options, its partitions) run on the block. A key its `defaults` or `compute` do not have is refused too:
+    a misspelt `partiton` would otherwise be dropped and the route silently take the facility's value. A block the
+    client would drop, and the route with it, is refused at ingest rather than published."""
     raw = row.get("personal") if isinstance(row, dict) else None
     if raw is None:
         return []
@@ -1202,6 +1227,10 @@ def personal_raw_problems(row: Any) -> list[str]:
         return [f"personal must be a mapping, got {type(raw).__name__}"]
     unknown = sorted(str(k) for k in set(raw) - set(PersonalRoute.model_fields))
     problems = [f"personal has unknown key(s) {unknown}"] if unknown else []
+    for part, model in (("defaults", Defaults), ("compute", Compute)):
+        block = raw.get(part)
+        if isinstance(block, dict) and (typos := sorted(str(k) for k in set(block) - set(model.model_fields))):
+            problems.append(f"personal.{part} has unknown key(s) {typos}")
     if not row.get("compute_mep_uuid"):
         return problems + ["personal is the SSH route beside a facility endpoint: this entry has no compute_mep_uuid "
                            "(an entry reached only over SSH keeps ssh_host at its top level)"]

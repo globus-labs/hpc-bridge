@@ -2388,12 +2388,15 @@ async def cancel_campaign(app: AppCtx, cid: str, mode: str = "drain") -> CancelR
         return CancelResult(id=cid, status="refused", mode=mode,  # type: ignore[arg-type]
                             notice=f"no campaign {cid} in the ledger")
     if mode == "abort" and camp["state"] in ("open", "paused") and channel_for(app, camp) is None:
-        # a facility endpoint's pool can never be aborted: where one can, said, while a facility endpoint is bound (a
-        # campaign stays on the endpoint it started on)
+        # a facility endpoint's pool can never be aborted, whatever the session connects next: it stays on the endpoint
+        # it started on (review round 1: following the pointer left it billing, still drain-only). A campaign opened on
+        # your own endpoint can be: the pointer is for that one, while a facility endpoint is bound
+        stays = (" It stays drain-only wherever this session connects next: a campaign stays on the endpoint it "
+                 "started on. A campaign opened on your own endpoint can be aborted." if _facility_pool(camp) else "")
         lifted = " " + personal_route_pointer(app) if _facility_pool(camp) and not _has_login_shape(app) else ""
         return CancelResult(id=cid, status="refused", mode=mode,  # type: ignore[arg-type]
                             notice=(f"Refused, nothing was changed: {cid} is drain-only here — {_NO_CHANNEL}. "
-                                    f"cancel('{cid}', 'drain') admits nothing more.{lifted}"))
+                                    f"cancel('{cid}', 'drain') admits nothing more.{stays}{lifted}"))
     dropped = 0
     async with app.lock:   # admission stops FIRST, under the lock, before anything is released (§5)
         camp = led.campaign(cid) or camp

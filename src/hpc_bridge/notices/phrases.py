@@ -116,10 +116,17 @@ def personal_route_pointer(app: AppCtx) -> str:
     if app.personal_route:
         how = f"connect_facility('{app.personal_route}', route='personal')"
     else:
-        named = app.bound_entry.id if app.bound_entry is not None else app.pinned_machine
-        how = ("bring the cluster as your own: connect_facility('<a name of your own>', ssh_host='<its login host>')"
-               + (f", a name other than '{named}' (that name reaches this facility endpoint)" if named else ""))
-    return f"Your own endpoint over SSH does this: {how} — a switch the user confirms first."
+        how = own_cluster(app.bound_entry.id if app.bound_entry is not None else app.pinned_machine)
+    return f"Your own endpoint over SSH lifts these limits: {how} — a switch the user confirms first."
+
+
+def own_cluster(named: str | None) -> str:
+    """How to reach a registry facility over SSH where the registry offers no personal route: bring the cluster as your
+    own, under a name of your own — a connect naming the registry's id (`named`) reaches the registry's entry, whatever
+    ssh_host it gives. Said by `personal_route_pointer` and by a refused `route='personal'` (connect)."""
+    return ("bring the cluster as your own with connect_facility('<a name of your own>', ssh_host='<its login host>')"
+            + (f", under a name other than '{named}' (that name reaches the registry's facility endpoint)"
+               if named else ""))
 
 
 def _hpc_bridge_error(exc: BaseException) -> str:

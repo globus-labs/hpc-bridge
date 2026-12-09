@@ -68,6 +68,8 @@ def _raw(**over) -> dict:
                                     {"name": "debug", "kind": "per_core", "cores": 128}]},
         "personal": copy.deepcopy(PERSONAL),
         "last_validated": "2026-12-08",
+        # what the facility endpoint was last proven against (the re-prove tool writes it): the facility route's alone
+        "verification": {"verified_on": "2026-10-09", "endpoint_version": "4.16.0"},
     }
     raw.update(over)
     return raw
@@ -470,6 +472,7 @@ def _pin(monkeypatch, *, machine="anvil", route=None, entries=None):
     monkeypatch.setattr(binding, "_PINNED_ORIGIN", {})
     monkeypatch.setattr(binding, "_PINNED_ENTRY", {})
     monkeypatch.setattr(binding, "_PINNED_OFFER", {}, raising=False)
+    monkeypatch.setattr(binding, "_PINNED_ROUTE", {}, raising=False)
     monkeypatch.setattr(binding, "make_catalog", lambda: FakeCatalog(entries if entries is not None else [_two()]))
     monkeypatch.setenv("HPC_BRIDGE_MACHINE", machine)
     monkeypatch.setenv("HPC_BRIDGE_SSH_USER", "x-u")
@@ -564,13 +567,15 @@ def _mep_app(personal: str | None) -> AppCtx:
 
 
 def _points_at_personal(text: str | None, fid: str = "globus1") -> None:
-    assert f"Your own endpoint over SSH does this: connect_facility('{fid}', route='personal')" in (text or ""), text
+    assert (f"Your own endpoint over SSH lifts these limits: connect_facility('{fid}', route='personal')"
+            in (text or "")), text
 
 
 def _points_at_your_own(text: str | None, fid: str = "globus1") -> None:
     t = text or ""
-    assert "Your own endpoint over SSH does this" in t and "ssh_host=" in t and f"other than '{fid}'" in t, t
-    assert "route='personal'" not in t, t
+    assert "Your own endpoint over SSH lifts these limits: bring the cluster as your own with connect_facility(" in t, t
+    assert "ssh_host=" in t and f"under a name other than '{fid}'" in t, t
+    assert "route='personal'" not in t and "as your own:" not in t, t      # one colon (review round 1, N5)
 
 
 def test_the_pointer_names_the_personal_route_or_the_cluster_as_your_own():
@@ -684,12 +689,19 @@ async def test_an_at_deadline_abort_refusal_names_the_personal_route(tmp_path, m
 
 
 async def test_a_facility_campaigns_abort_refusal_names_the_personal_route(tmp_path, monkeypatch):
+    """Review round 1, should-fix 1: the refusal says THIS campaign stays drain-only — it stays on the endpoint it
+    started on, so a connect to the personal route never makes it abortable — and that a campaign opened on your own
+    endpoint can be aborted; the pointer is for that next campaign."""
     from tests.test_campaign_phase3b import _opened
 
     app = await _routes_mep_world(tmp_path, monkeypatch)
     _ask, out = await _opened(app)
     r = await server._cancel(app, out.campaign.campaign_id, "abort")
-    assert r.status == "refused" and "drain" in (r.notice or ""), r
+    notice = r.notice or ""
+    assert r.status == "refused" and "drain" in notice, r
+    assert "stays on the endpoint it started on" in notice, notice
+    assert "A campaign opened on your own endpoint can be aborted" in notice, notice
+    assert notice.index("stays on the endpoint it started on") < notice.index("lifts these limits"), notice
     _points_at_personal(r.notice, "polaris")
 
 
@@ -741,3 +753,283 @@ def test_a_personal_routes_verified_on_is_a_date():
     raw["personal"]["verified_on"] = "2026-12-09"
     e = CatalogEntry.model_validate(raw)
     assert e.personal is not None and e.personal.verified_on == datetime.date(2026, 12, 9)
+
+
+# ================================================================================================================
+# 7. Review round 1 (fc34f00..6640d74). Red on 681bdba unless a test says it is a guard: a guard pins what the review's
+#    mutation runner (mutate.py) showed no test held, and passes before and after.
+# ================================================================================================================
+
+# --- should-fix 1: a facility campaign stays drain-only wherever the session connects next ----------------------------
+
+async def test_after_a_switch_to_the_personal_route_a_facility_campaigns_abort_points_nowhere(tmp_path, monkeypatch):
+    """Following the pointer to the personal route never makes the facility campaign abortable (it stays on the
+    endpoint it started on): the refusal says so, and points at no connect, since the session is on its own endpoint
+    already (kills M45: the pointer said on every drain-only refusal)."""
+    from hpc_bridge.lifecycle import EndpointState
+    from tests.test_campaign_phase3b import _opened
+
+    app = await _routes_mep_world(tmp_path, monkeypatch)
+    _ask, out = await _opened(app)
+    cid = out.campaign.campaign_id
+    full = await binding.make_catalog().get("polaris")
+    async with app.lock:
+        await connect._rebind(app, "polaris", full.route("personal"), FakeFacility(), offer=None)
+    app.state = EndpointState(endpoint_id="11111111-2222-3333-4444-555555555555", reused=False)
+    r = await server._cancel(app, cid, "abort")
+    notice = r.notice or ""
+    assert r.status == "refused" and "stays on the endpoint it started on" in notice, r
+    assert "lifts these limits" not in notice and "connect_facility(" not in notice, notice
+
+
+# --- should-fix 2: a pinned route is the session's choice -------------------------------------------------------------
+
+@pytest.mark.parametrize("route", ["personal", None])
+async def test_a_pinned_route_is_the_sessions_choice(monkeypatch, route):
+    """HPC_BRIDGE_MACHINE=anvil (HPC_BRIDGE_ROUTE=personal, or the facility route by default): a connect of anvil that
+    names no route takes the pinned one, not choose_route (the review's probe_a)."""
+    from hpc_bridge.server import lifespan, mcp
+
+    _pin(monkeypatch, route=route)
+    async with lifespan(mcp) as app:
+        assert app.route_chosen == {"anvil": route or "facility"}
+        step = await connect._route_step(app, "anvil", None, None)
+        assert not hasattr(step, "phase") and step.route == (route or "facility"), step
+
+
+# --- should-fix 3: a typo inside the personal block is refused at ingest --------------------------------------------
+
+@pytest.mark.parametrize(("where", "typo"), [("defaults", {"partiton": "debug"}), ("compute", {"scratch_rot": "/x"})])
+def test_a_typo_inside_the_personal_block_is_refused_at_ingest(where, typo):
+    from hpc_bridge.catalog.entry import personal_raw_problems
+
+    raw = _raw()
+    raw["personal"][where] = {**raw["personal"][where], **typo}
+    key = next(iter(typo))
+    problems = personal_raw_problems(raw)
+    assert any(f"personal.{where}" in p and key in p for p in problems), problems
+
+
+# --- N1 / N10: one registry read per connect, success or failure ---------------------------------------------------
+
+class _CountingCatalog(FakeCatalog):
+    def __init__(self, entries, *, fail: int = 0):
+        super().__init__(entries)
+        self.reads, self.fail = 0, fail
+
+    async def get(self, machine_id):
+        self.reads += 1
+        if self.reads <= self.fail:
+            raise RuntimeError("503 Unavailable.ServiceMaintenance: Globus Search is down for maintenance")
+        return await super().get(machine_id)
+
+
+@pytest.mark.parametrize("case", ["two-routes", "one-route", "miss", "outage"])
+async def test_a_connect_reads_the_registry_once(monkeypatch, case):
+    """Red for an outage on 681bdba (the ladder read again: 11–22 s of SDK retries each); a guard for the rest (kills
+    M21: the ladder reading again after the route step's read)."""
+    from hpc_bridge.models import ConnectFacilityResult
+
+    entries = {"two-routes": [_two()], "one-route": [fake_mep_entry()]}.get(case, [])
+    cat = _CountingCatalog(entries, fail=99 if case == "outage" else 0)
+    monkeypatch.setattr(binding, "make_catalog", lambda: cat)
+    monkeypatch.setattr(binding, "_facility_from_entry", _builder([]))
+
+    async def asked(*a, **k):
+        return ConnectFacilityResult(phase="needs_facility_details", facility="my-cluster", notice="asked")
+
+    monkeypatch.setattr(connect, "_propose_or_ask", asked)
+    facility = {"two-routes": "anvil", "one-route": "globus1"}.get(case, "my-cluster")
+    kw = {"route": "personal"} if case == "two-routes" else {}
+    await connect._connect_facility(_routes_app(), facility, run_login=_run_login, **kw)
+    assert cat.reads == 1, (case, cat.reads)
+
+
+async def test_a_read_that_failed_before_a_login_landed_is_read_again(monkeypatch):
+    """Guard: a read that failed on a stored login Globus no longer renews is no outage once the login has landed in
+    the same call — read again (the one case with a second read)."""
+    from tests.test_login import _StubFlow
+
+    cat = _CountingCatalog([fake_mep_entry()], fail=1)
+    monkeypatch.setattr(binding, "make_catalog", lambda: cat)
+    seen: list = []
+    monkeypatch.setattr(binding, "_facility_from_entry", _builder(seen))
+    app = _routes_app()
+    app.login_flow = _StubFlow(required=True, wait_result="done")
+    res = await connect._connect_facility(app, "globus1", run_login=_run_login)
+    assert res.phase == "needs_account" and cat.reads == 2 and [e.id for e in seen] == ["globus1"], res
+
+
+# --- N2: an early answer clears a proposal, as every connect does -----------------------------------------------------
+
+async def test_an_early_answer_clears_a_proposal_as_every_connect_does(monkeypatch):
+    app = _routes_app()
+    app.proposed_facility = "mycluster"
+    res, _ = await _connect(app, monkeypatch)
+    assert res.phase == "choose_route" and app.proposed_facility is None, res
+    app.proposed_facility = "mycluster"
+    res, _ = await _connect(app, monkeypatch, route="ssh")
+    assert res.phase == "failed" and app.proposed_facility is None, res
+
+
+# --- N3: the presets belong to the pinned route alone ---------------------------------------------------------------
+
+async def test_the_presets_belong_to_the_pinned_route_alone(monkeypatch):
+    """Under HPC_BRIDGE_ROUTE=personal, HPC_BRIDGE_ACCOUNT never reaches a connect of the facility route (whose id is
+    the machine's), and the connect says the preset was not used, naming the route it belongs to."""
+    _pin(monkeypatch, route="personal")
+    await binding.make_facility()
+    e = _two()
+    assert binding._names_machine(e.route("personal")) is True
+    assert binding._names_machine(e.route("facility")) is False
+    accounts: list = []
+
+    def build(entry, *, account):
+        accounts.append(account)
+        return _builder([])(entry, account=account)
+
+    monkeypatch.setattr(binding, "_facility_from_entry", build)
+    res = await connect._connect_facility(_routes_app(), "anvil", route="facility", run_login=_run_login)
+    assert res.phase == "needs_account" and accounts == [""], res
+    assert "HPC_BRIDGE_ACCOUNT" in (res.notice or "") and "HPC_BRIDGE_ROUTE=personal" in (res.notice or ""), res.notice
+
+
+async def test_the_presets_never_reach_a_personal_route_that_is_not_pinned(monkeypatch):
+    """Guard (kills M64): HPC_BRIDGE_MACHINE=anvil names the facility route — pinned by default, or not pinned at all
+    (a pin that failed) — never anvil-personal."""
+    e = _two()
+    monkeypatch.setenv("HPC_BRIDGE_MACHINE", "anvil")
+    assert binding._names_machine(e.route("facility")) is True and binding._names_machine(e.route("personal")) is False
+    _pin(monkeypatch)
+    await binding.make_facility()
+    assert binding._names_machine(e.route("facility")) is True and binding._names_machine(e.route("personal")) is False
+
+
+# --- N4: a personal route asked of a facility that has none ---------------------------------------------------------
+
+async def test_a_personal_route_asked_of_a_facility_without_one_says_bring_it_as_your_own(monkeypatch):
+    res, seen = await _connect(_routes_app(), monkeypatch, entries=[fake_mep_entry()], facility="globus1",
+                               route="personal")
+    notice = res.notice or ""
+    assert res.phase == "failed" and seen == [] and "one route is 'facility'" in notice, res
+    assert "bring the cluster as your own with connect_facility('<a name of your own>'" in notice, notice
+    assert "under a name other than 'globus1'" in notice, notice
+
+
+# --- N5: the facility route's connect notice, said once ----------------------------------------------------------------
+
+async def test_the_facility_routes_connect_notice_says_compute_only_once(monkeypatch):
+    res, _ = await _connect(_routes_app(), monkeypatch, route="facility")
+    n = res.notice or ""
+    assert n.lower().count("compute-only") + n.lower().count("compute only") == 1, n
+    assert n.count("every command runs on a billed") == 1, n
+    assert "does this" not in n and "lifts these limits" in n, n
+
+
+# --- N6: what a route can do, and the rule, true with the reach tools off --------------------------------------------
+
+def test_what_a_route_can_do_is_true_with_the_reach_tools_off():
+    fac, own = _two().summary().routes
+    assert "free login-node commands" in own.can and "a stop that cancels" in own.can, own.can
+    for r in (fac, own):
+        assert "with the reach tools on (HPC_BRIDGE_REACH=1)" in r.can, r.can
+        # Jobs, campaigns and swarms exist only with the reach tools on: named only after that clause
+        assert r.can.index("Jobs") > r.can.index("with the reach tools on"), r.can
+        assert r.can.index("swarms") > r.can.index("with the reach tools on"), r.can
+
+
+@pytest.mark.parametrize("reach", [False, True])
+async def test_the_route_rule_is_true_with_the_reach_tools_off(monkeypatch, reach):
+    app = _routes_app()
+    app.reach = reach
+    res, _ = await _connect(app, monkeypatch)
+    assert res.phase == "choose_route", res
+    rule = (res.notice or "").split("Propose one", 1)[1]
+    assert "free login-node commands or a stop that cancels → personal" in rule, rule
+    assert "quick compute → facility" in rule, rule
+    assert ("campaigns, Jobs or swarms" in rule) is reach, rule
+
+
+# --- N7: each route says whether it has been proven live ---------------------------------------------------------------
+
+async def test_each_route_says_whether_it_has_been_proven_live(monkeypatch):
+    from hpc_bridge.catalog.entry import CatalogSummary
+
+    assert "last_validated" not in CatalogSummary.model_fields     # never read as covering both routes
+    fac, own = _two().summary().routes
+    assert fac.proven == "proven live on 2026-10-09" and own.proven == "not yet proven live", (fac, own)
+    raw = _raw()
+    raw["personal"]["verified_on"] = "2026-12-09"
+    assert CatalogEntry.model_validate(raw).summary().routes[1].proven == "proven live on 2026-12-09"
+    (ssh,) = fake_entry(id="expanse", facility_key="sdsc").summary().routes
+    assert ssh.proven == "last validated 2026-06-03", ssh
+    res, _ = await _connect(_routes_app(), monkeypatch)
+    assert "personal (not yet proven live)" in (res.notice or ""), res.notice
+
+
+# --- the review's surviving mutations: guards ------------------------------------------------------------------------
+
+async def test_a_binding_without_an_offer_drops_the_last_ones(monkeypatch):
+    """Guard (kills M16): a binding that offers no personal route forgets the last binding's offer."""
+    app = _routes_app()
+    await _connect(app, monkeypatch, route="facility")
+    assert app.personal_route == "anvil"
+    await _connect(app, monkeypatch, route="personal")
+    assert app.personal_route is None
+    await _connect(app, monkeypatch, route="facility")
+    res, _ = await _connect(app, monkeypatch, entries=[fake_mep_entry()], facility="globus1")
+    assert res.phase == "needs_account" and app.personal_route is None, res
+    _points_at_your_own(res.notice)
+
+
+def test_an_unknown_key_in_the_personal_block_is_refused_at_ingest():
+    """Guard (kills M29): a key PersonalRoute does not have (endpoint_name belongs in its compute) — read leniently, the
+    route still builds — is refused at ingest."""
+    from hpc_bridge.catalog.entry import personal_raw_problems
+
+    raw = _raw()
+    raw["personal"]["endpoint_name"] = "hpc-bridge-anvil-own"
+    assert CatalogEntry.model_validate(raw).routes() == ("facility", "personal")
+    problems = personal_raw_problems(raw)
+    assert any("unknown key" in p and "endpoint_name" in p for p in problems), problems
+
+
+async def test_a_route_chosen_under_one_name_holds_under_another(monkeypatch):
+    """Guard (kills M44): the choice is the facility's (its registry id), whichever name the connect typed."""
+    app = _routes_app()
+    res, _ = await _connect(app, monkeypatch, facility="purdue:anvil", route="personal")
+    assert res.phase == "needs_account", res
+    again, seen = await _connect(app, monkeypatch, facility="anvil")
+    assert again.phase == "needs_account" and [e.id for e in seen] == ["anvil-personal"], again
+
+
+def test_the_personal_routes_display_name_is_its_endpoints_and_it_carries_no_verification():
+    """Guard (kills M47, M51): the personal route never takes the facility endpoint's title or proof."""
+    p = _two().route("personal")
+    assert p.display_name == "hpc-bridge-anvil-personal" and p.verification is None
+    assert _two().route("facility").verification is not None
+
+
+async def test_a_later_pin_of_the_personal_route_carries_no_offer(monkeypatch):
+    """Guard (kills M48): the same process pinning again, now the personal route, drops the facility route's offer."""
+    _pin(monkeypatch)
+    await binding.make_facility()
+    assert binding.pinned_offer() == "anvil"
+    monkeypatch.setenv("HPC_BRIDGE_ROUTE", "personal")
+    await binding.make_facility()
+    assert binding.pinned_offer() is None
+
+
+def test_the_personal_block_gets_the_ssh_raw_checks():
+    """Guard (kills M49, M50): its scheduler_options are an SSH entry's (written as directives), its partitions read
+    whole."""
+    from hpc_bridge.catalog.entry import personal_raw_problems
+
+    raw = _raw()
+    raw["personal"]["compute"]["scheduler_options"] = "-C cpu"     # a bare option: the client prefixes it
+    assert any(p.startswith("personal: compute.scheduler_options has a bare option") for p in
+               personal_raw_problems(raw)), personal_raw_problems(raw)
+    raw = _raw()
+    raw["personal"]["defaults"]["partitions"] = [{"name": "debug", "kind": "per-core"}]
+    assert any(p.startswith("personal: defaults.partitions[0]") for p in personal_raw_problems(raw)), \
+        personal_raw_problems(raw)

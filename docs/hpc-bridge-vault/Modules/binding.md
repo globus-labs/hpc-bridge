@@ -24,11 +24,14 @@ resolves `HPC_BRIDGE_MACHINE`, then takes `full.route(config.route() or full.rou
 route the entry does not offer fails the pin, naming the routes it has. `_PINNED_ENTRY` holds the route's entry, so
 `pinned_id()` is the route's id (`anvil-personal` for a personal pin) and `context.facility_key` follows it.
 `offer_of(full, route)` is the facility id a facility route points at for its personal route; the pin keeps it in
-`_PINNED_OFFER` and `pinned_offer()` hands it to `lifespan` (`AppCtx.personal_route`). The presets
-(`_names_machine`): the facility route's id is the machine's, so it is always named (and a facility endpoint never
-takes the partition preset); the personal route (`anvil-personal`) is named only when it is the pinned route, through
-the subject `_PINNED` records — a connect to it under a facility-route pin goes without the presets, and its notice
-says so (`_unapplied_presets_note`).
+`_PINNED_OFFER` and `pinned_offer()` hands it to `lifespan` (`AppCtx.personal_route`). For a facility with two
+routes the pin also keeps (registry id, route) in `_PINNED_ROUTE`: `pinned_choice()` hands it to `lifespan` as the
+session's choice (`AppCtx.route_chosen`), so a connect of that facility naming no route takes the pinned one, never
+`choose_route` (review round 1). The presets (`_names_machine`) belong to the pinned route ALONE: with `_PINNED_ROUTE`
+set, only the subject `_PINNED` records is named — under a personal pin the facility route is not, though its id is
+the machine's — and unpinned, a personal route's own id (`anvil-personal`) is never the machine's. A connect to the
+other route goes without the presets, and its notice says so, naming `HPC_BRIDGE_ROUTE` where it is set
+(`notices.spend._unapplied_presets_note`). A facility endpoint never takes the partition preset either way.
 
 ## See also
 [[server]] · [[Facility catalog]] · [[facility-remote]] · [[facility-mep]] · [[state]] · [[config]]
