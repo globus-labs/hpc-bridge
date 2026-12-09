@@ -5,8 +5,6 @@ installed plugin only when that version changes); git tags mark releases.
 
 ## Unreleased
 
-## 0.1.31 — 2026-12-08 — the Aurora swarm pilot's fixes: an envelope counts only what ran while it was open; billed paths refuse at once while a swarm is open; agent-supplied values checked where they enter; a styled confirm screen; the suite in parallel
-
 ### Fixed
 - **A swarm's doors no longer miss a scheduler submit written four ways** (the swarm review of 2026-12-08; vault
   `Modules/scheduler_ops.md`, `swarm_nodes.md`, `server.md`; proofs `tests/test_submit_lexer_gaps.py`, 36 red on
@@ -100,6 +98,10 @@ installed plugin only when that version changes); git tags mark releases.
   b168888), misses 2 (each a here-document nested in another with the same delimiter), and every other difference is
   a pipe into a shell (refused by design), a line dash runs, `/usr/bin/time` missing from the test image, or a
   generated syntax error.
+
+## 0.1.31 — 2026-12-08 — the Aurora swarm pilot's fixes: an envelope counts only what ran while it was open; billed paths refuse at once while a swarm is open; agent-supplied values checked where they enter; a styled confirm screen; the suite in parallel
+
+### Fixed
 - **An envelope counts only what may have run while it was open** (the Aurora swarm pilot of 2026-12-08; vault
   `Modules/meter.md` "The window", `jobs.md`, `swarm_sched.md`; proofs `tests/test_envelope_sweep_20261208.py`, 9
   red on aa1782e). PBS's `qstat -x` keeps days of history and the meter's read had no window, so every ended job in it
