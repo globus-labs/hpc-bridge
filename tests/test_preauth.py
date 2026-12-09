@@ -77,6 +77,7 @@ def test_needs_preauth_result_offers_the_code_path_only_when_keyboard_interactiv
     t = SshTarget(host="h", user="u", control_dir="/tmp/cm")
     res = _needs_preauth_result("f", t, otp_ok=True)
     assert res.preauth_code_ok and "complete_preauth(code)" in res.notice and "NEVER ask for a password" in res.notice
+    assert res.notice.index(t.preauth_command()) < res.notice.index("complete_preauth(code)")   # the terminal first
     res2 = _needs_preauth_result("f", t)
     assert not res2.preauth_code_ok and "complete_preauth" not in res2.notice and "THEIR OWN terminal" in res2.notice
 
@@ -210,6 +211,22 @@ async def test_registry_entry_denied_publickey_only_is_still_no_ssh_access(monke
 async def test_mfa_otp_entry_hands_off_before_any_ssh_when_no_master_is_open(monkeypatch):
     res, _app, calls = await _registry_connect(monkeypatch, "irrelevant", auth_method="mfa-otp", master_alive=False)
     assert res.phase == "needs_preauth" and res.preauth_code_ok and calls == []  # no failing bootstrap attempt
+
+
+async def test_an_mfa_otp_handoff_leads_with_the_users_own_terminal(monkeypatch):
+    # A passcode login (`mfa-otp`: Expanse, Polaris's personal route) offered the code in the chat FIRST. But the
+    # askpass helper refuses any prompt that mentions a password, and ALCF's MobilePASS+ prompt says "Password:", so
+    # there the in-chat path always failed and sent the user to their own terminal one round trip later. Secrets go
+    # through the user's own terminal: the handoff leads with its command; the in-chat code is only the fallback, and
+    # says where it is refused.
+    res, _app, _calls = await _registry_connect(monkeypatch, "irrelevant", auth_method="mfa-otp", master_alive=False)
+    notice, cmd = res.notice or "", res.preauth_command or ""
+    assert res.phase == "needs_preauth" and cmd and cmd in notice, res
+    first = notice.index(cmd)
+    assert "THEIR OWN terminal" in notice[:first] and "complete_preauth" not in notice[:first], notice
+    assert "CURRENT" not in notice[:first], notice                       # no code asked for before the command
+    fallback = notice.index("complete_preauth(code)")
+    assert fallback > first and "Password" in notice[fallback:], notice  # where the in-chat code is refused
 
 
 # ---- reuse needs no SSH, so it is checked BEFORE a code is requested (live 2026-09-04: a code was typed, then

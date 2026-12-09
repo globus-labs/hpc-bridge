@@ -1336,14 +1336,16 @@ def _repair_handoff(app: AppCtx, shape: str, eid: str, cause: str, said: str) ->
     app.pending_preauth = (facility, target)
     app.preauth_resume = resume
     cmd = target.preauth_command()
-    code = ("If the facility takes a ONE-TIME CODE, ask the user for the current one and call complete_preauth(code); "
-            "otherwise the USER runs" if offers_one_time_code(said) else "The USER runs")
+    # the user's own terminal leads, as in every login handoff (`_needs_preauth_result`); the code in chat: a fallback
+    code = (" (Only if they cannot run it and the facility takes a ONE-TIME CODE: the CURRENT code goes to "
+            "complete_preauth(code) — refused where the login prompt says 'Password'.)"
+            if offers_one_time_code(said) else "")
     app.env_repair_handoff[eid] = (cmd, (
         f"the endpoint could not start a user endpoint ({cause}): its environment is broken, and repairing it needs an "
         f"SSH login to {target.host} that asks for the user's own login (a password and/or a one-time code) — "
-        f"hpc-bridge never handles that secret. {code} this in THEIR OWN terminal:\n    {cmd}\n"
-        f"Once that connection is open, call {resume} again: the repair rides it. Nothing was started or billed for "
-        "the block yet. "), cause)
+        f"hpc-bridge never handles that secret. The USER runs this in THEIR OWN terminal:\n    {cmd}\n"
+        f"Once that connection is open, call {resume} again: the repair rides it.{code} Nothing was started or billed "
+        "for the block yet. "), cause)
     return True
 
 

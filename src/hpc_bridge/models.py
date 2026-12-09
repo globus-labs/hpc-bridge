@@ -701,11 +701,13 @@ class EndpointStatus(_OmitsNullReason):
     block_job_id: str | None = None
     # stop_endpoint / teardown_endpoint: is the spend stopped? True ONLY when an SSH stop's cancel was confirmed
     # (`down`). False: a block may still bill — a facility endpoint left one running or a check of ours queued there
-    # (never True on a facility endpoint: nothing here can cancel its block), the stop was refused, or a command of
+    # (never True on a facility endpoint: nothing here can cancel its block), the stop was refused, a command of
     # ours is still out on an endpoint that reads offline (`draining`, nothing released: it may still run on a block
-    # already submitted). None: not known
-    # either way (an unconfirmed SSH cancel, an offline manager, a facility block presumed released by now, no block
-    # known), and on every other result.
+    # already submitted), or a check or command of ours is still pending on an endpoint that reads offline (its state
+    # unread included: it can start a block once that endpoint runs again). None: not known either way (an unconfirmed
+    # SSH cancel, an offline endpoint whose record of our checks cannot be read or with a batch submit of unknown fate,
+    # a facility block presumed released by now, no block known), and on every other result. An offline endpoint with
+    # nothing of ours pending there answers `down` with None (its block exits without its manager; nothing confirmed).
     spend_stopped: bool | None = None
     # needs_confirmation / needs_account: the block the spend question is about. On the call that newly confirmed spend
     # (up / provisioning): the block it confirmed (a receipt — a one-call start still shows what it started); a poll
@@ -1252,8 +1254,9 @@ class ConnectFacilityResult(BaseModel):
     # open a reusable master (entering the password/MFA there). The agent relays it — never runs or
     # fills it, and never handles the secret.
     preauth_command: str | None = None
-    # phase="needs_preauth": True when the facility accepts a ONE-TIME CODE (TOTP / Duo passcode) at the prompt —
-    # the agent may ask the user for the CURRENT code and call complete_preauth(code). Never a password.
+    # phase="needs_preauth": True when the facility accepts a ONE-TIME CODE (TOTP / Duo passcode) at the prompt.
+    # The user's own terminal (preauth_command) still comes first; only if they cannot run it may the agent ask for
+    # the CURRENT code and call complete_preauth(code), which a prompt that says "Password" refuses. Never a password.
     preauth_code_ok: bool = False
     # phase="needs_login": Globus credentials are missing/under-scoped. `login_url` is the Globus
     # authorize link for the USER to open; `login_mode` says how it completes — "browser": a loopback

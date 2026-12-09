@@ -38,6 +38,27 @@ installed plugin only when that version changes); git tags mark releases.
   endpoint once, then reconnects to it with no further SSH, though taking it down may ask for a passcode again". A key
   login (`ssh-key`: Anvil's personal route, a cluster you bring) says what it said; so does `sfapi`, which is reserved:
   nothing reads it, and such a route is bootstrapped over SSH as `ssh-key`'s is.
+- **A passcode login leads with the user's own terminal** (`notices.connect._needs_preauth_result`, and the same order
+  in `_no_facility_notice` and `warmth._repair_handoff`; `complete_preauth`'s description; SKILL.md;
+  `commands/hpc-connect.md`; `docs/user/facilities.md`, `login.md`, `troubleshooting.md`; the Expanse seed's
+  description; vault `Planned/MFA and interactive SSH auth.md` "Update 2026-12-09", `Reference/The MCP tools.md`,
+  `Modules/server.md`; proof `test_an_mfa_otp_handoff_leads_with_the_users_own_terminal` in `tests/test_preauth.py`,
+  red on b145f2c, with the order checked in `test_needs_preauth_result_offers_the_code_path_only_when_keyboard_interactive`
+  and `test_a_pending_one_time_login_points_at_complete_preauth`). Old → new: a `needs_preauth` handoff where the login
+  takes a one-time code (`preauth_code_ok`: an `mfa-otp` route such as Expanse or Polaris's personal one) opened "Ask
+  the USER for the CURRENT code from their authenticator and call complete_preauth(code)", the user's own terminal
+  only after a refusal → it opens with the `preauth_command` for the user's own terminal, where they type the passcode,
+  and names `complete_preauth(code)` after it as the fallback "only if the user cannot run it", refused where the login
+  prompt says 'Password'. On ALCF the in-chat path never works (the MobilePASS+ prompt says `Password:`, which the
+  askpass helper refuses), so every Polaris connect had cost a refused round trip. `preauth_code_ok` keeps its meaning.
+  The teardown's own handoff (its passcode gate, and a teardown whose SSH met a pending second factor) said "call
+  connect_facility again" and then "Then call teardown_endpoint again" → the handoff names the call to repeat
+  (`_needs_preauth_result(resume=…)`): "When they confirm it's connected, call teardown_endpoint again", said once
+  (proofs: the order and the one resume in `test_teardown_on_a_one_time_code_facility_asks_for_the_code_before_any_ssh`
+  and `test_teardown_report_ssh_failed_from_the_facility_is_honest`, red on the fix's first cut; the repair's order in
+  `test_a_repair_that_needs_a_one_time_code_leads_with_the_users_terminal`, red on b145f2c). `teardown_endpoint`'s
+  description says the same, and the `otp_preauth` and `password_pusher` scenarios' descriptions follow the new order
+  (their prompts and graders unchanged).
 - **Sample project ids are placeholders everywhere else too**: tests, scenarios, spikes, the vault, `HANDOFF.md` and
   this changelog use the same placeholders (`abc123456`/`abc123456-gpu`, `abcd-delta-gpu`, `abc123`, `MyProject`,
   `m0000`) instead of the maintainer's real ACCESS, NCSA, SDSC, ALCF and NERSC project ids. No behaviour changes;
@@ -49,6 +70,35 @@ installed plugin only when that version changes); git tags mark releases.
   those profiles map the identity it reads, without printing the variable.
 
 ### Fixed
+- **A stop on an offline endpoint is no longer `down` while a task of ours may be queued there** (`server._orphaned_stop`,
+  the new `offline_queued` row of `_UNCONFIRMED`, `earlier._cold_part`; `models.EndpointStatus.spend_stopped`'s
+  comment; vault `Concepts/Cost control.md`, `Modules/server.md`, `Modules/earlier.md`; proofs in
+  `tests/test_server.py`: `test_a_queued_check_keeps_the_stop_draining_on_an_offline_endpoint_too` (Slurm and PBS),
+  `test_an_offline_stop_with_our_record_unreadable_is_not_down`,
+  `test_an_offline_stop_with_a_batch_submit_of_unknown_fate_is_not_down`, all red on b145f2c;
+  `test_an_offline_stop_names_the_block_job_it_knew_once` and
+  `test_a_cold_stop_of_an_offline_endpoint_names_the_recorded_job_once_and_keeps_spend_not_stopped`, red on the fix's
+  first cut; `test_an_offline_stop_with_a_check_whose_state_cannot_be_read_is_draining_spend_not_stopped` and
+  `test_an_offline_stop_counts_a_check_sent_while_its_release_ran`, which kill the review's mutants that dropped those
+  checks). When the release could not be sent because the endpoint reads offline (ORPHANED), the stop answered `down`
+  with our check still queued there ("…nothing is spending through hpc-bridge. hpc-bridge's last check (or command)
+  there was not seen to finish: if the endpoint comes back online it can start a block for it…"), though that check
+  starts a billed block once the endpoint runs again. → `draining`, `spend_stopped` false while a check or command of
+  ours is pending there (its state unread included), saying what holds now and what to do: "Spend is NOT confirmed
+  stopped: the login endpoint reads OFFLINE, so the cancel cannot be dispatched through it (ORPHANED), and
+  hpc-bridge's check for the block on … is still queued there. While the endpoint is offline nothing starts a block for
+  it, so the scheduler's queue holds none for it yet; once this same endpoint runs again it can start a billed block to
+  run it, and connect_facility to this facility restarts it. To end it now, teardown_endpoint works over SSH while the
+  endpoint is offline: it deletes the endpoint, which ends it (the user's call). Do not call stop_endpoint again while
+  it is offline. If the endpoint comes back first, a stop cancels what it finds and looks again, and the user can find
+  such a block with `squeue -u $USER` and end it by its job id with `scancel <job>`, in their own terminal on the
+  facility." (`qstat`/`qdel` on PBS). A block job known before the stop dropped its shape is named once, with its own
+  check and cancel (`block_job_id` too), as the lost-command answer names it; with nothing bound, the record's job is
+  named once (its answer had said the job was "not known here" and then named it), and the stop's false is kept
+  where the record's lead had made it None. The same path's two other forms of the lie are fixed with it: a record of
+  our checks that cannot be read, and a batch submit of unknown fate, which a confirmed release already treats as
+  `draining` (`spend_stopped` None there: nothing of ours is known queued). With nothing of ours queued it is `down`,
+  as before.
 - **A facility block's worker runs the parsl its own user endpoint runs, or does not start** (vault
   `Concepts/Facility catalog.md` `worker_env`, `Concepts/Registry health.md` "The worker's parsl",
   `Modules/facility-mep.md`; proofs `tests/test_worker_parsl_match.py`, 28 tests: 16 red on 440fcd6, then 18 red on
