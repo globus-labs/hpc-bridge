@@ -3,10 +3,8 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import sys
-import uuid
 from typing import Any
 
-from ..catalog.entry import FACILITY_PARSL
 from ..login import LOGIN_EXPIRED, login_expired
 from ..profile import Profile
 from ..shapes import FACILITY_ENDPOINT_SHAPES
@@ -21,34 +19,10 @@ PYTHON_VERSION_TOKEN = "{python_version}"
 # Keys the SERVER reads from a shape's user_endpoint_config (shape discriminators): never dropped from the
 # runtime dict by a facility's schema filter; stripped only at dispatch (`dispatch_uec`).
 INTERNAL_KEYS = frozenset({"compute"})
-
-# `{facility_parsl}` (FACILITY_PARSL, worker_env strategy `match`): the parsl the facility's own endpoint runs, which
-# only the node can read. Every user endpoint a facility endpoint starts runs that facility's one install, and its
-# interchange logs `Platform info: {'parsl_v': '…', …}` at its start, before any block (globus-compute-endpoint's line
-# and parsl's own, both in `interchange.log`). So the block's worker_init first reads the version from the NEWEST such
-# log in the user's home (`match_facility_parsl`), then the entry's own line installs it in place of the token. A
-# worker that cannot match never starts: one line on stderr and `exit 1`, so the block's job ends at once (the entry's
-# install line refuses the same way when the install fails — the curator's check, catalog.entry.worker_env_problems).
-_READ_FACILITY_PARSL = (
-    '__hb_log=$(ls -t "$HOME"/.globus_compute/uep.@EID@.*/GlobusComputeEngine-HighThroughputExecutor/interchange.log '
-    '2>/dev/null | head -n 1); '
-    '[ -n "$__hb_log" ] || { echo "hpc-bridge: no interchange.log of facility endpoint @EID@ in ~/.globus_compute, so '
-    'the parsl it runs is unknown: this worker will not start" >&2; exit 1; }; '
-    # only digits, letters, '.', '+' and '-' are ever read as the version; the last start's line wins
-    r"""__hb_parsl=$(sed -n "/Platform info/s/.*'parsl_v': '\([0-9][0-9A-Za-z.+-]*\)'.*/\1/p" "$__hb_log" """
-    "| tail -n 1); "
-    '[ -n "$__hb_parsl" ] || { echo "hpc-bridge: $__hb_log names no parsl version, so the parsl facility endpoint '
-    '@EID@ runs is unknown: this worker will not start" >&2; exit 1; }; '
-)
-
-
-def match_facility_parsl(worker_init: str, endpoint_id: str) -> str:
-    """`worker_init` with `{facility_parsl}` resolved on the node: first the shell that reads the parsl facility
-    endpoint `endpoint_id` runs into `$__hb_parsl` (or refuses the worker), then the entry's own line with the token as
-    `${__hb_parsl}`. `endpoint_id` is the registry entry's (`compute_mep_uuid`), made canonical here, so only hex
-    digits and dashes reach the shell (anything else raises ValueError)."""
-    eid = str(uuid.UUID(endpoint_id))
-    return _READ_FACILITY_PARSL.replace("@EID@", eid) + worker_init.replace(FACILITY_PARSL, "${__hb_parsl}")
+# The worker_init a `match` entry (worker_env) sends when there is no globus-compute-endpoint version to pin: the
+# facility's own default worker_init would float parsl, so the worker refuses to start instead
+_NO_GCE_REFUSAL = ('echo "hpc-bridge: the globus-compute-endpoint version this facility endpoint runs is unknown, so '
+                   'its worker cannot be matched: this worker will not start" >&2; exit 1')
 
 
 def _same_version(a: str, b: str) -> bool:
@@ -411,15 +385,20 @@ class MEPFacility:
 
     def sanitize_uec(self, uec: dict) -> dict:
         """The final user_endpoint_config for a submit, made to fit the FACILITY's contract:
-        - `{gce_version}` / `{python_version}` in worker_init resolved (the version skew fix), and `{facility_parsl}`
-          read on the node from this facility endpoint's own log (`match_facility_parsl`);
+        - `{gce_version}` / `{python_version}` in worker_init resolved (the version skew fix); with no version to pin,
+          the facility's default worker_init runs — except on a `match` entry, whose worker then refuses to start;
         - when the published schema forbids unknown keys, everything not in it is dropped (Anvil rejects
           `interface`, `compute`, `max_workers_per_node`; Delta ignores extras) and the drop is noted."""
         out = dict(uec)
         wi = out.get("worker_init")
         if isinstance(wi, str) and (GCE_VERSION_TOKEN in wi or PYTHON_VERSION_TOKEN in wi):
             gce = self._pinned_gce_version()
-            if GCE_VERSION_TOKEN in wi and not gce:
+            if GCE_VERSION_TOKEN in wi and not gce and getattr(self.worker_env, "strategy", None) == "match":
+                # never the facility's default here: it floats parsl, the skew `match` exists to prevent
+                out["worker_init"] = _NO_GCE_REFUSAL
+                self._note("worker version unknown: this facility's worker will not start (its default worker_init "
+                           "would float parsl)")
+            elif GCE_VERSION_TOKEN in wi and not gce:
                 # no version to pin to: the facility's own default worker_init is the safer fallback
                 out.pop("worker_init", None)
                 self._note("worker version unknown: using the facility's default worker_init")
@@ -433,9 +412,6 @@ class MEPFacility:
                                "was not read")
                 self._note(f"worker pool pinned to globus-compute-endpoint {gce} ({source}), "
                            f"python {py}")
-        wi = out.get("worker_init")
-        if isinstance(wi, str) and FACILITY_PARSL in wi:
-            out["worker_init"] = match_facility_parsl(wi, self.endpoint_id)
         sc = self.schema or {}
         if sc.get("additionalProperties") is False:
             props = set((sc.get("properties") or {}).keys())

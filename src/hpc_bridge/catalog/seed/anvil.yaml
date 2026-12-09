@@ -30,10 +30,39 @@
     # Anvil's template rebuilds the user endpoint's venv at the LATEST compatible versions at every start (it moved
     # to parsl 2026.10.05 the day it was released; 2026.11.30 on 2026-12-09). A worker venv only re-checked for gce
     # kept parsl 2026.08.10, and the endpoint dropped every result (2026-10-06); installing with --upgrade (`float`)
-    # matched only until the next weekly parsl release. So the block reads the parsl the endpoint runs from its own
-    # interchange.log on the node and installs exactly that (worker_env `match`, 2026-12-09); a worker it cannot match
-    # exits at once.
-    env_setup: 'export PATH="$HOME/.local/bin:$PATH"; command -v uv >/dev/null 2>&1 || curl -LsSf https://astral.sh/uv/install.sh | sh; V=$HOME/hpc-bridge/gce-venv-{gce_version}-py{python_version}; [ -d $V ] || uv venv $V --python {python_version}; . $V/bin/activate; uv pip install -q "globus-compute-endpoint=={gce_version}" "parsl=={facility_parsl}" || { echo "hpc-bridge: could not install parsl=={facility_parsl}, the version this facility endpoint runs, with globus-compute-endpoint=={gce_version}: this worker will not start" >&2; exit 1; }'
+    # matched only until the next weekly parsl release — and two of the user's user endpoints, started either side of
+    # a release, run different parsl. So the block reads, on the node, the parsl its own user endpoint runs — the one
+    # whose submit_scripts/ holds this job's script; its interchange.log names the version — and installs exactly that
+    # into a venv of its own (worker_env `match`, 2026-12-09); a worker it cannot match exits at once. The reader is
+    # catalog.entry.facility_parsl_reader(<this compute_mep_uuid>), written out here as plain shell (one command a
+    # line; YAML folds each line break into one space), so every plugin version runs it; ingest checks it is exactly so.
+    env_setup: >-
+      __hb_gc=${GLOBUS_COMPUTE_USER_DIR:-$HOME/.globus_compute};
+      __hb_job=${SLURM_JOB_NAME:-${PBS_JOBNAME:-}};
+      [ -n "$__hb_job" ] || { echo "hpc-bridge: neither SLURM_JOB_NAME nor PBS_JOBNAME is set, so the user endpoint
+      of this block is unknown: this worker will not start" >&2; exit 1; };
+      __hb_uep=; __hb_n=0;
+      for __hb_f in "$__hb_gc"/uep.5aafb4c1-27b2-40d8-a038-a0277611868f.*/submit_scripts/"$__hb_job"; do
+      [ ! -e "$__hb_f" ] || { __hb_uep=${__hb_f%/submit_scripts/*}; __hb_n=$((__hb_n + 1)); }; done;
+      [ "$__hb_n" = 1 ] || { echo "hpc-bridge: $__hb_n user endpoints of facility endpoint
+      5aafb4c1-27b2-40d8-a038-a0277611868f in $__hb_gc hold the submit script of job $__hb_job, not one, so the parsl
+      it runs is unknown: this worker will not start" >&2; exit 1; };
+      __hb_log=; __hb_n=0;
+      for __hb_f in "$__hb_uep"/*/interchange.log; do
+      [ ! -f "$__hb_f" ] || { __hb_log=$__hb_f; __hb_n=$((__hb_n + 1)); }; done;
+      [ "$__hb_n" = 1 ] || { echo "hpc-bridge: user endpoint $__hb_uep holds $__hb_n interchange.log, not one, so the
+      parsl it runs is unknown: this worker will not start" >&2; exit 1; };
+      __hb_parsl=$(sed -n "/Platform info/s/.*'parsl_v': '\([0-9][0-9A-Za-z.+-]*\)'.*/\1/p" "$__hb_log" | tail -n 1);
+      [ -n "$__hb_parsl" ] || { echo "hpc-bridge: $__hb_log names no parsl version, so the parsl its user endpoint
+      runs is unknown: this worker will not start" >&2; exit 1; };
+      export PATH="$HOME/.local/bin:$PATH";
+      command -v uv >/dev/null 2>&1 || curl -LsSf https://astral.sh/uv/install.sh | sh;
+      V=$HOME/hpc-bridge/gce-venv-{gce_version}-py{python_version}-parsl$__hb_parsl;
+      [ -d $V ] || uv venv $V --python {python_version};
+      . $V/bin/activate;
+      uv pip install -q "globus-compute-endpoint=={gce_version}" "parsl==$__hb_parsl" || { echo "hpc-bridge: could
+      not install parsl==$__hb_parsl, the version this facility endpoint runs, with
+      globus-compute-endpoint=={gce_version}: this worker will not start" >&2; exit 1; }
     # Anvil's template builds the USER endpoint's environment at the CLIENT's SDK version (2026-09-04 its UEP logged
     # 4.16.0 while the manager said 4.12.0; by 2026-10-06 the manager reports 4.16.0 too): the worker pool must
     # match the UEP, i.e. the client.

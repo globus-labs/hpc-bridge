@@ -42,11 +42,50 @@ MEP_RENAMEABLE_KEYS = frozenset({
 
 _VERSION = re.compile(r"^v?[0-9][0-9A-Za-z.+-]{0,31}$")
 WORKER_STRATEGIES = ("pin", "float", "match")
-# The parsl a `match` worker installs, read on the node from the facility endpoint's own log (facility.mep)
-FACILITY_PARSL = "{facility_parsl}"
-# A `match` install's own refusal: a worker whose install failed — or an older plugin's, which hands uv the token
-# unresolved — must not start on whatever parsl its venv holds
-_REFUSES = re.compile(r'"parsl==\{facility_parsl\}" \|\| \{ echo "hpc-bridge: [^"]+" >&2; exit 1; \}')
+
+# The reader a `match` entry's env_setup starts with (`facility_parsl_reader`), as plain shell. It finds the block's
+# OWN user endpoint: the one whose submit_scripts/ holds this job's script, which parsl names after the job
+# (`#SBATCH --job-name` / `#PBS -N`: SLURM_JOB_NAME / PBS_JOBNAME). Two user endpoints of one facility can run
+# different parsl (Anvil builds each one's venv at its start), so the newest log is not the answer. Then it reads the
+# parsl that user endpoint's interchange logged at its last start (`Platform info: {'parsl_v': '…', …}`:
+# globus-compute-endpoint's line and parsl's own) into $__hb_parsl — only digits, letters, '.', '+' and '-'. Anything it
+# cannot find exactly once ends the job: one `hpc-bridge: …` line on stderr, then `exit 1`, printed before any command
+# that could end the job first under `set -e -o pipefail` (sed runs only on a file that exists). `@EID@` is the facility
+# endpoint's uuid.
+_PARSL_READER = "; ".join((
+    "__hb_gc=${GLOBUS_COMPUTE_USER_DIR:-$HOME/.globus_compute}",
+    "__hb_job=${SLURM_JOB_NAME:-${PBS_JOBNAME:-}}",
+    '[ -n "$__hb_job" ] || { echo "hpc-bridge: neither SLURM_JOB_NAME nor PBS_JOBNAME is set, so the user endpoint'
+    ' of this block is unknown: this worker will not start" >&2; exit 1; }',
+    "__hb_uep=",
+    "__hb_n=0",
+    'for __hb_f in "$__hb_gc"/uep.@EID@.*/submit_scripts/"$__hb_job"; do [ ! -e "$__hb_f" ] ||'
+    ' { __hb_uep=${__hb_f%/submit_scripts/*}; __hb_n=$((__hb_n + 1)); }; done',
+    '[ "$__hb_n" = 1 ] || { echo "hpc-bridge: $__hb_n user endpoints of facility endpoint @EID@ in $__hb_gc hold the'
+    ' submit script of job $__hb_job, not one, so the parsl it runs is unknown: this worker will not start" >&2;'
+    " exit 1; }",
+    "__hb_log=",
+    "__hb_n=0",
+    'for __hb_f in "$__hb_uep"/*/interchange.log; do [ ! -f "$__hb_f" ] || { __hb_log=$__hb_f;'
+    " __hb_n=$((__hb_n + 1)); }; done",
+    '[ "$__hb_n" = 1 ] || { echo "hpc-bridge: user endpoint $__hb_uep holds $__hb_n interchange.log, not one, so the'
+    ' parsl it runs is unknown: this worker will not start" >&2; exit 1; }',
+    r"""__hb_parsl=$(sed -n "/Platform info/s/.*'parsl_v': '\([0-9][0-9A-Za-z.+-]*\)'.*/\1/p" "$__hb_log" """
+    "| tail -n 1)",
+    '[ -n "$__hb_parsl" ] || { echo "hpc-bridge: $__hb_log names no parsl version, so the parsl its user endpoint'
+    ' runs is unknown: this worker will not start" >&2; exit 1; }',
+))
+# How a `match` env_setup ends: the install takes the parsl the reader read, and refuses the worker when it fails
+_MATCH_INSTALL = re.compile(r'"parsl==\$__hb_parsl" \|\| \{ echo "hpc-bridge: [^"]+" >&2; exit 1; \}\Z')
+
+
+def facility_parsl_reader(mep_uuid: str) -> str:
+    """The shell a `match` entry's env_setup starts with, for its facility endpoint `mep_uuid` (`_PARSL_READER`): it
+    sets `$__hb_parsl` to the parsl the block's own user endpoint runs, or ends the job. Written into the seed as it is
+    (plain shell, which every plugin version passes through: no placeholder to resolve), and checked against it at
+    ingest (`worker_env_problems`). The uuid is made canonical: only hex digits and dashes reach the shell (anything
+    else raises ValueError)."""
+    return _PARSL_READER.replace("@EID@", str(uuid.UUID(mep_uuid)))
 
 
 class WorkerEnv(BaseModel):
@@ -57,10 +96,9 @@ class WorkerEnv(BaseModel):
     Anvil's UEP floated to a newer parsl than our worker; Delta's fixed install sat on an older one than a fresh
     worker venv picks).
 
-    The install itself stays in `env_setup` (literal pins / `--upgrade` / `{facility_parsl}`). Its one placeholder
-    beyond the versions, `match`'s `{facility_parsl}`, reaches older plugins unresolved: uv refuses it, and the
-    install's own `|| { echo …; exit 1; }` ends that block at once — an older plugin loses the facility, it never gets
-    a worker on the wrong parsl. This records the strategy and what the entry was proven against.
+    The install itself stays in `env_setup` as plain shell (literal pins / `--upgrade` / `match`'s reader), so EVERY
+    plugin version reading the registry gets a working worker — a new placeholder there would reach older plugins
+    unresolved. This records the strategy and what the entry was proven against.
 
     Read LENIENTLY: every installed plugin parses registry entries, so a strategy a later curator adds must not
     make this version drop the facility. `worker_env_problems` is the strict check, run at ingest."""
@@ -69,8 +107,9 @@ class WorkerEnv(BaseModel):
     # as soon as the facility upgrades.
     # "float": the facility rebuilds the UEP's environment at the latest versions at every start; env_setup
     # installs with --upgrade so the worker resolves the same (racy across a parsl release while a UEP lives).
-    # "match": the block reads the parsl the facility's endpoint runs from its own log on the node and installs exactly
-    # that (`"parsl=={facility_parsl}"`); a worker it cannot match does not start (2026-12-09: Delta's, Anvil's).
+    # "match": env_setup starts with `facility_parsl_reader(compute_mep_uuid)`, which reads on the node the parsl the
+    # block's own user endpoint runs, and installs exactly that (`"parsl==$__hb_parsl"`); a worker it cannot match does
+    # not start (2026-12-09: Delta's, Anvil's).
     strategy: str
     # The facility endpoint version (`endpoint_version` in its metadata) the entry was last proven against. At
     # attach, a different live version means the facility upgraded since — its packages may have moved. Also the
@@ -608,8 +647,9 @@ def defaults_extra_raw_problems(row: Any) -> list[str]:
     return problems
 
 
-def worker_env_problems(compute: Compute) -> list[str]:
-    """The curator's strict check of `worker_env` against env_setup (run at ingest; clients read leniently)."""
+def worker_env_problems(compute: Compute, mep_uuid: str | None = None) -> list[str]:
+    """The curator's strict check of `worker_env` against env_setup (run at ingest; clients read leniently). `mep_uuid`:
+    the entry's `compute_mep_uuid`, whose reader a `match` env_setup must start with."""
     we = compute.worker_env
     if we is None:
         return []
@@ -630,14 +670,16 @@ def worker_env_problems(compute: Compute) -> list[str]:
             problems.append("worker_env.strategy 'pin' needs an explicit parsl==… on the install "
                             "(gce sets only a floor)")
     elif we.strategy == "match":
-        if not any(f'"parsl=={FACILITY_PARSL}"' in s for s in segs):
-            problems.append(f'worker_env.strategy \'match\' needs "parsl=={FACILITY_PARSL}" on the '
-                            "globus-compute-endpoint install (the parsl the facility endpoint runs, read on the node)")
-        elif not _REFUSES.search(compute.env_setup):
-            problems.append(f'worker_env.strategy \'match\' needs the install to end "parsl=={FACILITY_PARSL}" || '
-                            '{ echo "hpc-bridge: …" >&2; exit 1; }: a worker whose install failed must not start')
-    if we.strategy != "match" and FACILITY_PARSL in compute.env_setup:
-        problems.append(f"env_setup's {FACILITY_PARSL} is read only under worker_env.strategy 'match'")
+        if not mep_uuid:
+            problems.append("worker_env.strategy 'match' reads a facility endpoint's user endpoints: the entry needs "
+                            "its compute_mep_uuid")
+        elif not compute.env_setup.startswith(facility_parsl_reader(mep_uuid) + "; "):
+            problems.append("worker_env.strategy 'match' needs env_setup to start with the reader for its own "
+                            f"facility endpoint, as facility_parsl_reader({mep_uuid!r}) writes it, then '; '")
+        if not _MATCH_INSTALL.search(compute.env_setup):
+            problems.append('worker_env.strategy \'match\' needs env_setup to end with the install of '
+                            '"parsl==$__hb_parsl" || { echo "hpc-bridge: …" >&2; exit 1; }: a worker whose install '
+                            "failed must not start")
     return problems
 
 
