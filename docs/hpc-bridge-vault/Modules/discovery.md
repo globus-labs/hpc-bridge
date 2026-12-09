@@ -35,7 +35,8 @@ config`: a partition with no cap of its own falls back to it — review round of
 about 130 nodes of a 560-node cluster, and a 200-node request was refused; `PNODES_RC=` is `pbsnodes`'s own exit, and
 one that did not finish leaves each queue's `nodes` unknown, with a note, rather than a partial count that looks whole;
 the counts make a queue's node its typical node, so a few odd nodes never set its cores, memory or GPUs — the Polaris
-probe of 2026-12-08 read 3 GPUs, at most 7, on 4-GPU nodes before that fix, [[resources]] "A node's shape"),
+probe of 2026-12-08 read 3 GPUs, at most 7, on 4-GPU nodes before that fix; the largest of any node stays, for the
+bill only: [[resources]] "A node's shape", "Two GPU counts, two jobs"),
 `PQUEUE=` (`qstat -Qf`
 resources_default/max) and `PSERVER=` (`qstat -Bf`). `parse_probe` classifies them with [[resources]] `classify_slurm` / `classify_pbs` into the draft's
 `partitions` and adds `resources.summary` to the notes. The live Anvil probe is the fixture

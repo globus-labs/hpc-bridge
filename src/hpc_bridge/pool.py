@@ -1069,8 +1069,7 @@ def _facility_plan(app: AppCtx, spec: PoolSpec, deadline: float, backstop: str |
     partition = spec.partition or warmth._seed_uec(app, "compute", session_size=False).get("partition")
     shape = resources.shape_of(getattr(fac, "partitions", None), partition)
     min_h = shape.min_charge_h if shape is not None else None
-    node_gpus = None if shape is None else (shape.max_gpus_per_node if shape.max_gpus_per_node is not None
-                                            else shape.gpus)
+    node_gpus = None if shape is None else shape.node_gpus
     if spec.gpus and node_gpus == 0:
         raise PoolRefusal(f"gpus={spec.gpus}: queue {partition!r} has no GPUs (its nodes, as the registry knows "
                           "them) — leave gpus out, or name a GPU queue")

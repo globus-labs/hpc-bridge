@@ -137,8 +137,13 @@ class PartitionShape(BaseModel):
     cores: int | None = None
     memory_gb: float | None = None        # per node
     gpus: int | None = None               # per node (0: none)
-    # the LARGEST node's GPUs (a mixed CPU/GPU partition's smallest has none); PBS: what most of its GPU nodes have
+    # the LARGEST node's GPUs, odd nodes included (a mixed CPU/GPU partition's smallest has none): what a whole node may
+    # bill, so the terms never count fewer GPUs than the node a block lands on (resources.charge)
     max_gpus_per_node: int | None = None
+    # PBS: the GPUs most of its GPU nodes have (its typical GPU node; the queue's typical node when none has a GPU), so
+    # a few odd nodes never set what a request is checked and rows are fitted against (`node_gpus`). None: not known
+    # (Slurm: sinfo's rows carry no node counts), and the largest stands in.
+    gpu_node_gpus: int | None = None
     mem_per_core_mb: int | None = None    # Slurm DefMemPerCPU: what a slice gets per core when it asks for no memory
     # Slurm MaxMemPerCPU: memory above it per CPU raises the job's CPUs (and the charge) — the ENFORCED per-core memory
     # share, the only one that raises a block's cores (hpc_bridge.resources.enforced_share_mb; DefMemPerCPU never does:
@@ -193,7 +198,16 @@ class PartitionShape(BaseModel):
         f = _positive(v)
         return int(f) if f is not None else None
 
-    @field_validator("gpus", "max_gpus_per_node", mode="before")
+    @property
+    def node_gpus(self) -> int | None:
+        """The GPUs a request may ask for and rows are fitted against on one node: the typical GPU node's where known,
+        else the largest node's, else the node's. The bill reads `max_gpus_per_node` instead."""
+        for v in (self.gpu_node_gpus, self.max_gpus_per_node, self.gpus):
+            if v is not None:
+                return v
+        return None
+
+    @field_validator("gpus", "max_gpus_per_node", "gpu_node_gpus", mode="before")
     @classmethod
     def _gpus(cls, v: Any) -> int | None:
         f = _positive(v, zero=True)

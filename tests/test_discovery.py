@@ -417,9 +417,10 @@ def test_the_pbs_probe_counts_every_node_of_a_large_cluster(tmp_path):
 
 def test_a_few_odd_nodes_do_not_set_a_pbs_queues_gpus(tmp_path):
     # The live Polaris probe of 2026-12-08: every queue came back gpus=3, max_gpus_per_node=7 on 4-GPU nodes — the
-    # smallest and the largest ngpus of ANY node serving it. The odd nodes here stand in for whatever Polaris had (its
-    # pbsnodes listing was not kept): two showing 3 GPUs, one showing 7, among 558 ordinary ones. The queue's node is
-    # its typical node: what most of its nodes have.
+    # smallest and the largest ngpus of ANY node serving it — and a request was checked against 7. The odd nodes here
+    # stand in for whatever Polaris had (its pbsnodes listing was not kept): two showing 3 GPUs, one showing 7, among
+    # 558 ordinary ones. The queue's node is its typical node, and a request is checked against its typical GPU node;
+    # the largest of any node (7) stays only for what a whole node may bill.
     node = _PBS_NODE.replace("sharing = default_excl", "sharing = force_exclhost")
     odd = {7: node.replace("ngpus = 4", "ngpus = 3").replace("state = free", "state = offline"),
            300: node.replace("ngpus = 4", "ngpus = 3"), 452: node.replace("ngpus = 4", "ngpus = 7")}
@@ -427,7 +428,7 @@ def test_a_few_odd_nodes_do_not_set_a_pbs_queues_gpus(tmp_path):
     out = _probe_with(tmp_path, {"qsub": "true", "pbsnodes": f'cat "{tmp_path}/nodes.txt"', "qstat": _QSTAT_Q})
     draft, _ = parse_probe(out, ssh_host="polaris")
     prod = {p.name: p for p in draft.partitions or []}["prod"]
-    assert (prod.gpus, prod.max_gpus_per_node) == (4, 4)
+    assert (prod.gpus, prod.node_gpus, prod.max_gpus_per_node) == (4, 4, 7)
     assert (prod.nodes, prod.cores, prod.memory_gb, prod.kind) == (561, 64, 503.2, "whole_node")   # all still counted
     gpus = {resources.GPUS: 5}
     assert "more than a node of queue 'prod' has (4 GPUs)" in resources.refusal(gpus, prod, named=[resources.GPUS],
