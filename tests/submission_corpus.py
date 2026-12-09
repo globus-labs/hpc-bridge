@@ -85,6 +85,7 @@ CORPUS: list[tuple[str, bool, str | None]] = [
     ('sh -c "sbatch $J"', False, "sbatch"),
     ("eval 'sbatch job.sh'", False, "sbatch"),
     ("find . -name '*.sh' -exec sbatch {} \\;", False, "sbatch"),
+    ("ionice -c3 sbatch job.sh", False, "sbatch"),                # a wrapper the product reads (2026-12-08)
     # --- the program's own options are not the scheduler's: options are read only before the first positional
     ("srun -N1 python -V", False, "srun"),
     ("srun -N1 python --version", False, "srun"),
@@ -169,9 +170,11 @@ KNOWN_LIMITS: list[tuple[str, bool]] = [
     ("f() { sbatch job.sh; }; f", False),
     ("bash run_all.sh", False),                                    # a script that submits inside
     ("watch -n 60 sbatch job.sh", False),                          # wrappers neither detector knows
-    ("ionice -c3 sbatch job.sh", False),
     ("parallel sbatch ::: a.sh b.sh", False),
 ]
 
-# Commands on which the two detectors are allowed to disagree, and why. Empty: they agree on the whole corpus.
-KNOWN_DIFFERENCES: dict[str, str] = {}
+# Commands on which the two detectors are allowed to disagree, and why.
+KNOWN_DIFFERENCES: dict[str, str] = {
+    "ionice -c3 sbatch job.sh": "the product reads ionice (and flock, taskset, chrt) as wrappers since 2026-12-08; "
+                                "the grader does not yet",
+}

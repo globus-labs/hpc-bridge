@@ -56,6 +56,98 @@ installed plugin only when that version changes); git tags mark releases.
   exceeded`); it escaped `template_render._resident` and failed the render. That look now counts the render's child
   alone and the next look reads its children again; the kill past a bound kills the child itself the same way. (n10
   flaked by a second route too, the test's own: under Testing.)
+- **A swarm's doors no longer miss a scheduler submit written four ways** (the swarm review of 2026-12-08; vault
+  `Modules/scheduler_ops.md`, `swarm_nodes.md`, `server.md`; proofs `tests/test_submit_lexer_gaps.py`, 36 red on
+  379d9c8, 29 guards). While a swarm is open, run_shell's login shape, login_shell and a node's guard refuse a job
+  submitted by hand, which bills outside the swarm's budget. Their reading (`scheduler_ops._submission`) answered "no
+  submit", with no error, for four forms that bash 5.2 ran — so each ran:
+  - Nested past the reading's limit, 7 levels of `$(…)` or `bash -c` around `qsub a.sh`: before, no submit, and it
+    ran; now the reading says it could not finish (`scheduler_ops.Unanalysable`), and the doors refuse the command:
+    "hpc-bridge could not read the command to check it for a scheduler job submitted by hand (it nests $(…),
+    backticks, `bash -c`, `eval` or `find -exec` more than 6 levels deep, past what hpc-bridge reads safely) … Write it
+    more simply, with fewer levels of $(…), `bash -c` or `eval` inside one another." Such a command is refused even
+    with no submit in it: it is not known to start none. A part with no letter or digit in it names no command and is
+    passed. Outside a swarm nothing changes: it reads as no submit, with no advisory, and runs.
+  - `cat <<EOF` with `$(qsub a.sh)` or a backtick in its body: before, no submit; now `qsub` — bash runs the
+    substitutions in an UNQUOTED here-document's body. A quoted delimiter (`<<'EOF'`, `<<"EOF"`, `<<\EOF`, `<<E"OF"`)
+    and an escaped `\$(` still read as nothing.
+  - `$'qsub' a.sh`, `$'\x71sub' a.sh`, `$'\161sub' a.sh`, `q$'s'ub a.sh`, and `$"qsub" a.sh`: before, no submit; now
+    `qsub` (`$'…'` decoded as bash decodes it). `echo $'qsub'` is still an argument.
+  - `coproc qsub a.sh`, `coproc NAME { qsub a.sh; }` (bash 4+): before, no submit; now `qsub`.
+  - Review round 1 (proofs in the same file, 59 red on b168888: 57 forms of `_BASH_SAYS_R1`, each as bash 5.2 ran
+    it, the stdin door test and the shared corpus's `ionice` row). Before → now:
+    - A here-document delimiter with a backslash inside quotes (`<<'E\OF'`, `<<"E\OF"`, `<<"a\"b"`): no submit after
+      its body, which bash ends at `E\OF` → `qsub` (quotes removed as bash removes them). An unquoted body's
+      backslash-newlines: `$\` newline `(qsub a.sh)`, and `E\` newline `OF` ending the body → `qsub` (lines joined
+      first, as bash joins them).
+    - Inside a `$(…)`, a here-document, a comment or a `case` pattern holding a `)`, or `$'\''`: no submit → `qsub`. A
+      `$(…)` is now lexed to the `)` that closes it — not one of a subshell, a group or a `case` pattern opened inside
+      it, nor one in quotes, a comment or a here-document body — and once, so the reading stays linear.
+    - A shell, `source` or `eval` reading its commands on stdin: `bash <<'EOF'` … `qsub a.sh`, `sh -s -- arg <<'EOF'`,
+      `bash <<<'qsub a.sh'`, `cat <<'EOF' | bash`, `source /dev/stdin <<'EOF'`, `bash -c "$(cat <<'EOF' … )"` and
+      `eval "$(cat <<'EOF' … )"`: no submit → `qsub`, the text read as their commands. Fed from a pipe
+      (`echo qsub a.sh | bash`, `… | source /dev/stdin`, `… | eval "$(cat)"`): no submit → could not be read, refused
+      at the doors ("a shell, `source` or `eval` in it reads its commands from a pipe, which hpc-bridge cannot read …
+      Write it more simply: run those commands themselves, not piped into a shell."); outside a swarm no advisory, as
+      before. So an installer piped into a shell (`curl … | bash`) is refused while a swarm is open.
+    - Wrappers and prefixes: `builtin command|exec|eval`, `env -S '…'` / `-S'…'` / `--split-string=…`, `flock FILE
+      cmd` and `flock FILE -c '…'`, `taskset MASK cmd`, `ionice -cN cmd`, `chrt N cmd`, `runuser -u U -- cmd`,
+      `su -c '…'`, `runuser U -c '…'`, `script -qc '…'`, `trap '…' EXIT`: no submit → `qsub`. A wrapper that starts a
+      program runs no shell builtin: `flock F eval 'qsub a.sh'` reads as no submit, as bash runs none.
+    - The other way, no submit where bash runs none: `$$(qsub a.sh)` in a body, an arithmetic `$(( qsub + 1 ))`
+      anywhere (only the `$(…)` inside one runs), `"q\sub"` and `$"q\sub"` (a backslash in double quotes is kept
+      before any character but `$`, a backtick, `"`, `\` and a newline), and `coproc ! qsub`, `coproc coproc qsub`,
+      `nohup coproc qsub`, `X=1 coproc qsub`, `X=1 { qsub a.sh; }` (bash reads no keyword there): `qsub` → none.
+  - Review round 2 (proofs in the same file, 16 red on 9fd6d72: 14 forms of `_BASH_SAYS_R2`, the linearity test and
+    the xargs door test). Before → now:
+    - A here-document ending `EOF)` inside a `$(…)` — `x=$(cat <<EOF` … `EOF)` then `qsub a.sh`, and with `; qsub`,
+      `&& qsub`, `<<'EOF'`, `<<-EOF`, `"$(…)"`, `EOF )`, `$(echo $(cat <<EOF … EOF))`: no submit (the body never
+      ended, swallowing the rest) → `qsub`. Bash 5.2 ends the body at a line that starts with the delimiter and has a
+      `)` after it, and reads the rest of that line as commands (`EOFX)` runs X); not when that rest starts with `;`,
+      `&` or `|` (`EOF;)`: a syntax error, nothing runs), nor while another here-document is still to be read.
+    - `$((` that is a subshell, not arithmetic (`$((#((` … `) )`, `$((cat <<X` … `) )`): read in time quadratic in
+      the command (25 s for 88 KB) → linear (0.03 s for 55 KB): the parenthesis count that tells arithmetic apart
+      stops where the lexer found the end of the `$(`.
+    - `ls *.sh | xargs -n1 bash`, `find … -print0 | xargs -0 -n1 sh`: refused at the doors as unreadable (a shell fed
+      a pipe) → run: xargs turns the piped lines into arguments, and the command it runs reads no pipe. A `-c` left
+      last for xargs to fill (`… | xargs -0 bash -c`) still takes its command line from the pipe: refused as before.
+  - Review round 3 (proofs in the same file, 12 red on ba91c3c: forms of `_BASH_SAYS_R3`). Before → now:
+    - Arithmetic read as a command line: `mask=$(( (1 << bits)` newline `- 1 ))` then `qsub a.sh`,
+      `$(( 1 <<y` newline `))`: no submit (`<< y` and the newline read as a here-document that swallowed the rest)
+      → `qsub`; `$(( '$(qsub a.sh)' ))`, `$(( 1 + '$(qsub a.sh)' ))` (also in `"…"` and in an unquoted body),
+      `$(( 1 <<'E'` … `$(qsub a.sh)` … `))`: no submit → `qsub`. Arithmetic text is read like double-quoted text
+      again; a `$((` is told from a `$(` holding a subshell by bash's parenthesis count and by the `$(` reading run
+      side by side, each to a budget that doubles, the first to finish deciding — linear on every shape of rounds 2
+      and 3.
+    - A here-document ending `E\` newline `OF)` inside a `$(…)`: no submit → `qsub` (the joined line ends it, as bash
+      reads it).
+    - `… | xargs -0 xargs bash -c`: no submit → could not be read, refused at the doors (the command line comes from
+      the first xargs's pipe).
+    - Read now and not run by bash: `$(( 1 # $(qsub a.sh) ))`, which bash takes as a comment and an unclosed `$((`
+      (a syntax error) — read as a submit, the safe way.
+  - Review round 4 (proofs in the same file, 8 red on 3ef5842: 7 forms of `_BASH_SAYS_R4` and the nested linearity
+    test). Before → now:
+    - Inside double quotes and in an unquoted here-document body, a `#` in a `$((` hid its `))` from bash, whose count
+      knows comments there, so bash ran the `$(` holding a subshell: `x="$(( echo hi # ))` newline `qsub a.sh` newline
+      `) )"`, `echo "$(( : #((` …, the same in a `cat <<EOF` body: no submit → `qsub`. The count now knows comments
+      where bash's does, and only there (unquoted, bash's count does not, and nothing runs).
+    - `$((cat<<A` … nested in each other's here-document bodies: 29–38 s for 6 levels around 5 KB, 53 s for 4 levels
+      around 100 KB → under a millisecond. Round 3's race between the count and the `$(` reading is gone: a `$((` is
+      decided by bash's count alone, as bash decides it, and every pair the count closes is kept for its text, so
+      sibling `$((`s never count the same stretch twice and nothing is read again at a deeper level.
+    - Still read the safe way: `x=$(( : #((` … `' $(qsub a.sh) ' ))`, which bash rejects, reads as a submit.
+  The same reading gives #176's advisory and Jobs mode's gate outside a swarm, so the forms above that submit now get
+  them too. Not every refusal is of a submit: a command nested past the limit or piped into a shell is refused at the
+  doors with nothing known to submit, and some forms are read as bash reads them where `/bin/sh` may not (a
+  `$'…'` in a `su -c` / `script -c` / `flock -c` line, which dash runs as written) or where the program may fail first
+  (`chrt 0 qsub`); a `case` or `$(…)` whose branch never runs is read all the same. Against bash 5.2: the review's 35
+  hard-but-harmless commands still read as no submit; of its 30,000 fuzzed inputs none raises, and the answers that
+  moved since b168888 are 84 false positives gone, 1 miss caught and 9 junk inputs bash rejects as syntax errors; on
+  8,000 generated commands the reading agrees with bash on 7,993 (6,891 on 379d9c8), the other 7 being bash 5.2's
+  `coproc` inside `$(…)`, which runs nothing; on 4,000 more built from this round's forms it agrees on 3,799 (2,618 on
+  b168888), misses 2 (each a here-document nested in another with the same delimiter), and every other difference is
+  a pipe into a shell (refused by design), a line dash runs, `/usr/bin/time` missing from the test image, or a
+  generated syntax error.
 
 ### Testing
 - **Tests that leaned on the wall clock, made to hold under heavy load** (seen 2026-12-08 at load averages of 18–80

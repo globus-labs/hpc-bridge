@@ -1580,16 +1580,17 @@ async def _swarm_door(app: AppCtx, agent: Agent, command: str, shape: str,
     """A shell call's door while a swarm is open (run_shell with no node; login_shell, as the login shape): its billed
     paths are refused at once, before any spend question — the block's shape, a yes (confirm_spend), and a scheduler
     job the command submits by hand, read as the swarm's node guard reads it (`swarm_nodes.hand_submit`: the bodies of
-    the functions it defines too), the refusal naming it (`swarm.submit_refusal`). A command that reading fails on is
-    refused too, saying it could not be read: the door fails closed (review round 2). (reason, notice), or None: no
-    swarm open for this agent — a hand submit then keeps #176's advisory —, or a free login-shape command."""
+    the functions it defines too), the refusal naming it (`swarm.submit_refusal`). A command that reading fails on, or
+    cannot finish (nested too deep to read), is refused too, saying it could not be read and what to do: the door
+    fails closed (review round 2). (reason, notice), or None: no swarm open for this agent — a hand submit then keeps
+    #176's advisory —, or a free login-shape command."""
     got = await _swarm_refusal(app, agent)
     if got is None or shape == DEFAULT_SHAPE:
         return got
     try:
         sub = await swarm_nodes.hand_submit(command, inside_job=shape != "login")
     except swarm_nodes.CommandUnread as exc:
-        return swarm.submit_refusal(app, agent, None, unread=str(exc)) or got
+        return swarm.submit_refusal(app, agent, None, unread=str(exc), advice=exc.advice) or got
     if sub is not None:
         return swarm.submit_refusal(app, agent, sub) or got
     return got if confirm_spend else None
@@ -3608,10 +3609,12 @@ async def _detect_submission(command: str, shape: str) -> Submission | None:
     """The scheduler job `command` starts by hand (sbatch/qsub/salloc, or srun outside a block), or None. The spend
     floor never sees one: the login shape is free, and from inside a block it is a new job beside the block. Worked
     out BEFORE the dispatch is counted (never between the count and the submit), off the event loop and outside
-    app.lock, and never raising — recognising a submission must not fail or stall the command."""
+    app.lock, and never raising — recognising a submission must not fail or stall the command. A command the reading
+    cannot finish (`scheduler_ops.Unanalysable`: nested too deep to read) reads as no submit here: no advisory, as
+    before. Only a swarm's doors refuse it (`_swarm_door`)."""
     try:
         return await asyncio.to_thread(scheduler_ops._submission, command, inside_job=shape != "login")
-    except Exception:  # noqa: BLE001 - advisory: a lexer surprise leaves the outcome as it was
+    except Exception:  # noqa: BLE001 - advisory: a lexer surprise, or a command too deep to read, leaves it as it was
         return None
 
 
