@@ -13,9 +13,9 @@
   compute_mep_uuid: null
   ssh_host: login.expanse.sdsc.edu
   auth_method: mfa-otp
-  allocation: null                  # `expanse-client user` lists balances; no parser yet — pass account= (your project id, e.g. chi152)
+  allocation: null                  # `expanse-client user` lists balances; no parser yet — pass account= (your project id, e.g. abc123)
   account_required: true
-  account_hint: "your Expanse project id (e.g. chi152): 'expanse-client user -r expanse' on the login shape lists yours"
+  account_hint: "your Expanse project id (e.g. abc123): 'expanse-client user -r expanse' on the login shape lists yours"
   compute:
     scheduler: slurm
     interface: ib0
