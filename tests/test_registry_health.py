@@ -20,7 +20,9 @@ def _entry(eid):
     return next(e for e in _seeds() if e.id == eid)
 
 
-_MD = {"endpoint_version": "4.16.0", "python_version": "3.13.13", "user_config_template": "engine: {}\n",
+# Delta's published metadata as its entry was last proven against (the endpoint version follows the seed's re-prove)
+_MD = {"endpoint_version": _entry("delta").compute.worker_env.verified_with, "python_version": "3.13.13",
+       "user_config_template": "engine: {}\n",
        "user_config_schema": {"type": "object"}, "endpoint_config": "display_name: x\n"}
 
 
@@ -102,7 +104,8 @@ def _floating(entry, **over):
 
 
 def test_an_unbaselined_facility_warns_and_an_ssh_entry_has_no_facility_check():
-    findings = health.check_facility(_unbaselined("anvil"), _Compute())
+    anvil_md = dict(_MD, endpoint_version=_entry("anvil").compute.worker_env.verified_with)
+    findings = health.check_facility(_unbaselined("anvil"), _Compute(anvil_md))
     assert [f.level for f in findings] == ["warn"] and "unbaselined" in findings[0].detail
     assert health.check_facility(_entry("expanse"), _Compute()) == []
 

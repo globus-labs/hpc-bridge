@@ -25,6 +25,11 @@ def _seed(name, entry_id):
     return CatalogEntry.model_validate(next(r for r in rows if r["id"] == entry_id))
 
 
+# the version Delta's entry was last proven with (a re-prove moves it), and one it was never proven with
+DELTA_VERIFIED = _seed("ncsa-delta.yaml", "delta").compute.worker_env.verified_with
+UPGRADED = "9.99.0"
+
+
 class _Client:
     def __init__(self, version):
         self.version = version
@@ -107,12 +112,12 @@ def test_the_worker_init_sent_to_delta_matches_its_parsl():
 
 async def test_an_upgraded_facility_is_flagged_at_attach():
     entry = _seed("ncsa-delta.yaml", "delta")
-    fac = MEPFacility.from_entry(entry, client_factory=lambda: _Client("4.17.0"))
+    fac = MEPFacility.from_entry(entry, client_factory=lambda: _Client(UPGRADED))
     await fac.load_template()
     note = fac.stale_worker_note()
-    assert note and "v4.17.0" in note and "v4.16.0" in note and note in fac.template_notes
+    assert note and f"v{UPGRADED}" in note and f"v{DELTA_VERIFIED}" in note and note in fac.template_notes
 
-    same = MEPFacility.from_entry(entry, client_factory=lambda: _Client("4.16.0"))
+    same = MEPFacility.from_entry(entry, client_factory=lambda: _Client(DELTA_VERIFIED))
     await same.load_template()
     assert same.stale_worker_note() is None and not any("STALE" in n for n in same.template_notes)
 
@@ -169,12 +174,13 @@ async def test_an_unreadable_facility_version_falls_back_to_the_verified_one():
     fac = MEPFacility.from_entry(_seed("ncsa-delta.yaml", "delta"), client_factory=lambda: _NoMetadata("x"))
     await fac.load_template()
     wi = fac.sanitize_uec(fac.config_template(None)[1])["worker_init"]
-    assert '"globus-compute-endpoint==4.16.0" "parsl==$__hb_parsl"' in wi
+    assert f'"globus-compute-endpoint=={DELTA_VERIFIED}" "parsl==$__hb_parsl"' in wi
 
 
 async def test_versions_compare_by_value_not_spelling():
     entry = _seed("ncsa-delta.yaml", "delta")
-    for live in ("4.16", "v4.16.0", " 4.16.0 "):
+    assert DELTA_VERIFIED.endswith(".0")   # the short spelling below drops a zero patch
+    for live in (DELTA_VERIFIED[:-2], f"v{DELTA_VERIFIED}", f" {DELTA_VERIFIED} "):
         fac = MEPFacility.from_entry(entry, client_factory=lambda live=live: _Client(live))
         await fac.load_template()
         assert fac.stale_worker_note() is None, live
@@ -187,12 +193,12 @@ async def test_the_stale_note_reaches_the_connect_notice(monkeypatch):
     from tests.fakes import FakeCatalog
 
     entry = _seed("ncsa-delta.yaml", "delta")
-    fac = MEPFacility.from_entry(entry, client_factory=lambda: _Client("4.17.0"))
+    fac = MEPFacility.from_entry(entry, client_factory=lambda: _Client(UPGRADED))
     app = AppCtx(facility=fac, profile=Profile())
     monkeypatch.setattr(binding, "make_catalog", lambda: FakeCatalog([entry]))
     monkeypatch.setattr(binding, "_facility_from_entry", lambda e, *, account: fac)
     res = await server._connect_facility(app, "delta")
-    assert "STALE ENTRY" in res.notice and "v4.17.0" in res.notice
+    assert "STALE ENTRY" in res.notice and f"v{UPGRADED}" in res.notice
 
 
 def test_ingest_refuses_a_worker_env_the_client_would_quietly_drop(tmp_path):
@@ -241,7 +247,7 @@ def test_ingest_takes_a_seed_directory(tmp_path):
 async def test_the_stale_note_names_a_python_or_template_change_too():
     from hpc_bridge.catalog.entry import CatalogEntry, facility_fingerprint
 
-    md = {"endpoint_version": "4.16.0", "python_version": "3.13.13", "user_config_template": "engine: {}\n",
+    md = {"endpoint_version": DELTA_VERIFIED, "python_version": "3.13.13", "user_config_template": "engine: {}\n",
           "user_config_schema": {"type": "object"}, "display_name": "Delta"}
 
     class _MD:
