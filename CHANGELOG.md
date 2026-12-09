@@ -5,6 +5,8 @@ installed plugin only when that version changes); git tags mark releases.
 
 ## Unreleased
 
+## 0.1.33 — 2026-12-09 — a facility block's worker matches its endpoint's parsl, or refuses; a whole node gets its cores; Delta back, costed by MAX_TRES, with a personal route; Polaris's personal route; a stop never says 'down' while something of ours can start a block; a passcode login leads with your own terminal; no SDK prompt without a login
+
 ### Added
 - **Polaris offers a personal route: your own endpoint over SSH, beside the facility's** (vault
   `Planned/Facility routes.md`, its 2026-12-09 live record; `Concepts/Facility catalog.md`; proof

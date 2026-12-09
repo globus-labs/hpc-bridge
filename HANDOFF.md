@@ -1,12 +1,16 @@
 # hpc-bridge — handoff (state of the repo)
 
-_Snapshot: 2026-12-09. `main` carries **plugin 0.1.32**. In it:
-- **Facility routes** (#305): one registry entry offers the facility's own endpoint and, where curated, a personal one over SSH. `connect_facility` asks which (`choose_route`), proposing by intent. A facility endpoint says its limits up front (compute only; a stop drains; campaigns drain-only; Jobs and swarms refused) and names the personal route. `list_facilities` answers `routes` in place of `access`/`last_validated`. Anvil's personal route was proven live on 2026-12-08.
-- The submit reading catches what bash runs: unquoted here-document bodies, `$'…'`, coproc, shells fed on stdin, more wrappers, `$(…)` to its real close, and arithmetic as bash counts it. The swarm doors refuse what can't be read (#304).
-- A swarm's give-back reads its node again before it signals; a retired handle answers by the swarm's state; a closing swarm's sent commands can be polled (#302).
-- The unit tier holds under heavy load: wall-clock tests made deterministic (#303).
+_Snapshot: 2026-12-09. `main` carries **plugin 0.1.33**. In it:
+- **A facility block's worker matches its endpoint's parsl, or refuses** (`worker_env.strategy: match`, #311): the block reads the parsl its own user endpoint runs from that endpoint's `interchange.log` and installs exactly that, or exits at once. Anvil and Delta re-proven live on it (Delta on gce 4.19.0, parsl 2026.10.19; its old pin would have repeated the 2026-10-06 runaway).
+- **A whole node on a facility endpoint gets its cores** (#310, a field report: Anvil bound every row to one CPU of a billed 128-core node). The terms say what a row can use.
+- **Partitions sized; Delta costed by MAX_TRES; Delta's personal route** (#315). Anvil's wide/standard/gpu/highmem and Delta's partitions are described; `max_tres` prices Delta the way Slurm bills it; a route's default GPUs reach every block; costs round up to the cent.
+- **Polaris's personal route** (#309), proven live; an SSH route's `needs` follows how its login signs in.
+- **PBS queues sized from their typical node and only from nodes that can run a job** (#308, #312): Polaris read 3 GPUs (a down login node set the bill's bound to 7).
+- **A stop never says `down` while something of ours can start a block on an offline endpoint; a passcode login leads with the user's own terminal** (#313).
+- **A pinned session with no Globus login asks for the login, never the SDK's stdin prompt** (#314); the price of a block still needs no login.
+- Sample project ids, emails, usernames and home paths are placeholders in the repo (#307).
 
-The move to Academy's next release, which drops the listen stopgap, is issue #274. Releases are tagged (annotated, on each release commit): **`v0.1.21`–`v0.1.31`**, and **`v0.1.32`** on this release's commit once it merges; before them, `v0.1.20-beta.1`. 0.1.31 carried the Aurora swarm pilot's fixes (2026-12-08): an envelope counts only what may have run while it was open (#298); every billed path refuses at once while a swarm is open, and the pilot's other findings (#297); values an agent supplies checked where they enter (#300); a styled `hpc-bridge confirm` screen (#295); and the suite in parallel with pytest-xdist (#296). The repository is **`globus-labs/hpc-bridge`**. Design rationale
+The move to Academy's next release, which drops the listen stopgap, is issue #274. Releases are tagged (annotated, on each release commit): **`v0.1.21`–`v0.1.32`**, and **`v0.1.33`** on this release's commit once it merges; before them, `v0.1.20-beta.1`. 0.1.32 carried facility routes (#305), the submit reading's fixes (#304), the swarm give-back (#302) and the deflaked unit tier (#303). The repository is **`globus-labs/hpc-bridge`**. Design rationale
 lives in `docs/hpc-bridge-vault/`; this file is the live state + how-to-run + gotchas on top._
 
 ## TL;DR
