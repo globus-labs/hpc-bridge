@@ -5,14 +5,14 @@ MYBALANCE = """
 Allocation     Type    SU Limit    SU Usage   SU Usage  SU Balance
 Account                           (account)     (user)
 =============  ====  ==========  ========== ==========  ==========
-cis250223       CPU     10001.0      1014.9      214.4      8986.1
-cis250223-gpu   GPU      1000.0         0.0        0.0      1000.0
+abc123456       CPU     10001.0      1014.9      214.4      8986.1
+abc123456-gpu   GPU      1000.0         0.0        0.0      1000.0
 """
 
 
 def test_parse_mybalance_extracts_accounts_and_balances():
     allocs = parse_mybalance(MYBALANCE)
-    assert [a.account for a in allocs] == ["cis250223", "cis250223-gpu"]
+    assert [a.account for a in allocs] == ["abc123456", "abc123456-gpu"]
     a0, a1 = allocs
     assert a0.type == "CPU" and a0.balance == 8986.1 and a0.units == "SU"
     assert a1.type == "GPU" and a1.balance == 1000.0

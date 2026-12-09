@@ -311,7 +311,7 @@ async def test_documented_422_through_the_canary_is_terminal_down(monkeypatch):
 
 _LIVE_422 = ("ComputeAPIError[SEMANTICALLY_INVALID]: Request payload failed validation: Identity failed to map to a "
              "local user name. (LookupError) Globus effective identity: a4ef1d60-542a-49b3-a800-9a9b73a63b63 "
-             "Globus username: ellermaugustus@gmail.com")
+             "Globus username: user@example.com")
 _LIVE_409 = ("ComputeAPIError[RESOURCE_CONFLICT]: Endpoint da3df250-4013-4d69-942c-eef1568f860c is already in use: "
              "possibly due to concurrent requests -- please try again")
 
@@ -330,7 +330,7 @@ async def test_no_account_verdict_is_sticky_and_stops_submitting(monkeypatch):
     app.runner_factory = factory
     monkeypatch.setattr("hpc_bridge.login.globus_identity_label", lambda fetch=True: None)
     first = await _ensure_endpoint_up(app, shape="compute", confirm_spend=True)
-    assert first.status == "down" and "(ellermaugustus@gmail.com)" in first.notice
+    assert first.status == "down" and "(user@example.com)" in first.notice
     holder["err"] = _LIVE_409  # what a re-submit would have got
     second = await _ensure_endpoint_up(app, shape="compute", confirm_spend=True)
     assert second.status == "down" and "NO ACCOUNT" in second.notice and "allocating" not in second.notice
@@ -555,9 +555,9 @@ async def test_strict_schema_keeps_the_internal_compute_marker_until_dispatch():
     await fac.load_template()
     runtime = fac.sanitize_uec(shape_config("compute", **fac.config_template(None)[1]))
     assert runtime.get("compute") is True  # the server's _apply_account/_apply_partition key on it
-    runtime["account"] = "cis250223"       # what _apply_account does after the user confirms
+    runtime["account"] = "abc123456"       # what _apply_account does after the user confirms
     wire = fac.dispatch_uec(runtime)
-    assert "compute" not in wire and wire["account"] == "cis250223" and wire["partition"]  # Anvil accepts this
+    assert "compute" not in wire and wire["account"] == "abc123456" and wire["partition"]  # Anvil accepts this
 
 
 async def test_permissive_schema_dispatches_the_runtime_dict_unchanged():
@@ -579,8 +579,8 @@ async def test_account_is_applied_on_a_strict_schema_mep(monkeypatch):
     app = AppCtx(facility=fac, profile=Profile(), state=EndpointState(endpoint_id=fac.endpoint_id))
     rt = warmth._shape_runtime(app, "compute")
     assert rt.user_endpoint_config.get("compute") is True
-    assert warmth._apply_account(app, "compute", rt, "cis250223-gpu") is None
-    assert rt.user_endpoint_config["account"] == "cis250223-gpu"
+    assert warmth._apply_account(app, "compute", rt, "abc123456-gpu") is None
+    assert rt.user_endpoint_config["account"] == "abc123456-gpu"
     assert "compute" not in fac.dispatch_uec(rt.user_endpoint_config)
 
 

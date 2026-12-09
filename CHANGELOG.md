@@ -5,6 +5,17 @@ installed plugin only when that version changes); git tags mark releases.
 
 ## Unreleased
 
+### Changed
+- **Sample project ids are placeholders everywhere else too**: tests, scenarios, spikes, the vault, `HANDOFF.md` and
+  this changelog use the same placeholders (`abc123456`/`abc123456-gpu`, `abcd-delta-gpu`, `abc123`, `MyProject`,
+  `m0000`) instead of the maintainer's real ACCESS, NCSA, SDSC, ALCF and NERSC project ids. No behaviour changes;
+  `agentic/scenarios/aurora_pbs_bringup.py` and `spikes/steward/tier2/a9.py` (live runs) now need the real project
+  put in before they are run again. Emails, usernames and absolute home paths are placeholders too
+  (`user@example.com`/`user@example.org`, `user`/`user1`/`x-user`, repo-relative paths or `/path/to/hpc-bridge`).
+  The fake cluster's `mep` and `pbs_mep` profiles map `HPCB_MEP_IDENTITY`, else `HPCB_MEP_EMAIL` (old: a hard-coded
+  default identity); without `HPCB_MEP_EMAIL` they still refuse to start. `agentic/whoami_globus.py` says whether
+  those profiles map the identity it reads, without printing the variable.
+
 ### Fixed
 - **A whole node on a facility endpoint gives its worker the node's cores** (the Anvil field report of 2026-12-09: a
   campaign on `wholenode` ran two exclusive 128-core blocks, 340.9 core-hours, with every row on CPU 0; vault
@@ -3074,7 +3085,7 @@ tool output and fixed test-first (`tests/test_batch_demo_findings.py`):
   its first call refuses too. On a PBS facility every one of these texts says "queue".
 - **Each registry facility says where to find your account.** A registry entry can now carry an `account_hint`, and
   the spend question and `connect_facility` pass it on, as the registry's own words: Polaris, your ALCF project name
-  as the ALCF portal lists it (e.g. `Diaspora`); Anvil, your ACCESS project id in lower case (e.g. `cis250223`);
+  as the ALCF portal lists it (e.g. `MyProject`); Anvil, your ACCESS project id in lower case (e.g. `abc123456`);
   Expanse, `expanse-client user -r expanse`, which the agent can run itself on the free login node; Delta, `accounts`
   in your own SSH session on a Delta login node. `globus-labs` needs no account. A plugin before this one ignores the
   field. A hint is one line of plain text: control, format and bidirectional characters are dropped on read, double

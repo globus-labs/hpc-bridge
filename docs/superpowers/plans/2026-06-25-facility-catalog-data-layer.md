@@ -139,7 +139,7 @@ def test_profile_kwargs_maps_every_machineprofile_field():
 
 - [ ] **Step 2: Run tests to verify they fail**
 
-Run: `cd /Users/ryan/Work/Projects/Compute/hpc-bridge && python -m pytest tests/test_catalog_entry.py -q`
+Run: `cd /path/to/hpc-bridge && python -m pytest tests/test_catalog_entry.py -q`
 Expected: FAIL — `ModuleNotFoundError: No module named 'hpc_bridge.catalog'`
 
 - [ ] **Step 3: Create the package and schema**
@@ -289,13 +289,13 @@ class CatalogEntry(BaseModel):
 
 - [ ] **Step 4: Run tests to verify they pass**
 
-Run: `cd /Users/ryan/Work/Projects/Compute/hpc-bridge && python -m pytest tests/test_catalog_entry.py -q`
+Run: `cd /path/to/hpc-bridge && python -m pytest tests/test_catalog_entry.py -q`
 Expected: PASS (6 passed)
 
 - [ ] **Step 5: Commit**
 
 ```bash
-cd /Users/ryan/Work/Projects/Compute/hpc-bridge
+cd /path/to/hpc-bridge
 git add src/hpc_bridge/catalog/__init__.py src/hpc_bridge/catalog/entry.py tests/test_catalog_entry.py
 git commit -m "feat(catalog): CatalogEntry schema (compute/defaults split, profile_kwargs seam)"
 ```

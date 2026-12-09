@@ -119,13 +119,13 @@ def _nesi_facility(account=None):
 
 
 def test_key_map_renames_at_the_wire_not_in_the_runtime_config():
-    fac = _nesi_facility(account="cis250223")
+    fac = _nesi_facility(account="abc123456")
     runtime = fac.sanitize_uec(dict(fac.config_template(Profile())[1]))
     # the runtime dict keeps hpc-bridge's names: the account floor and the account/partition gates key on them
-    assert runtime["account"] == "cis250223" and runtime["walltime"] == "02:00:00"
+    assert runtime["account"] == "abc123456" and runtime["walltime"] == "02:00:00"
     assert "ACCOUNT_ID" not in runtime
     wire = fac.dispatch_uec(runtime)
-    assert wire["ACCOUNT_ID"] == "cis250223"
+    assert wire["ACCOUNT_ID"] == "abc123456"
     assert wire["WALL_TIME"] == "02:00:00"  # fake_mep_entry's default walltime, renamed not dropped
     assert "account" not in wire and "walltime" not in wire
     assert set(wire) <= set(NESI_SCHEMA["properties"])  # nothing the strict schema would reject
@@ -143,10 +143,10 @@ def test_key_map_carries_an_account_confirmed_after_construction():
 
 
 def test_key_map_applies_on_a_permissive_schema_too():
-    fac = _nesi_facility(account="cis250223")
+    fac = _nesi_facility(account="abc123456")
     fac.schema = None  # a facility that publishes no schema still names its own keys
     wire = fac.dispatch_uec(dict(fac.config_template(Profile())[1]))
-    assert wire["ACCOUNT_ID"] == "cis250223" and "account" not in wire
+    assert wire["ACCOUNT_ID"] == "abc123456" and "account" not in wire
 
 
 def test_key_map_rejects_an_unknown_source_key():

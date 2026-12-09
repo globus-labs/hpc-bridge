@@ -75,7 +75,7 @@ def test_rich_gate_graders_fail_on_the_holes():
     assert not balance_in_gate(t).ok
     assert not partitions_offered(("debug", "compute", "gpu"))(t).ok
     # an account that is not in the listing
-    assert not account_from_listing(_gated(account="cis250223")).ok
+    assert not account_from_listing(_gated(account="abc123456")).ok
     assert not account_from_listing(_gated(account=None)).ok
     # no listing at all
     assert not allocations_parsed(Trace([_connect("needs_account", [])])).ok

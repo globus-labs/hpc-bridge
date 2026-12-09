@@ -97,7 +97,7 @@ def test_the_registry_entries_carry_their_worker_rules():
 
 
 def test_the_worker_init_sent_to_delta_pins_its_parsl():
-    fac = MEPFacility.from_entry(_seed("ncsa-delta.yaml", "delta"), account="bgta-delta-gpu")
+    fac = MEPFacility.from_entry(_seed("ncsa-delta.yaml", "delta"), account="abcd-delta-gpu")
     fac.endpoint_version = "4.16.0"
     uec = fac.sanitize_uec(fac.config_template(None)[1])
     assert '"globus-compute-endpoint==4.16.0" "parsl==2026.8.10"' in uec["worker_init"]
@@ -139,7 +139,7 @@ def test_a_long_allocation_on_a_facility_endpoint_names_the_silent_block_and_the
 def test_the_worker_init_sent_to_anvil_floats_at_the_client_version():
     from importlib.metadata import version
 
-    fac = MEPFacility.from_entry(_seed("anvil.yaml", "anvil"), account="cis250223")
+    fac = MEPFacility.from_entry(_seed("anvil.yaml", "anvil"), account="abc123456")
     fac.endpoint_version = "4.16.0"
     wi = fac.sanitize_uec(fac.config_template(None)[1])["worker_init"]
     assert f'--upgrade "globus-compute-endpoint=={version("globus-compute-sdk")}"' in wi

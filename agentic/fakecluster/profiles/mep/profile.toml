@@ -9,8 +9,8 @@
 # new ones), so the catalog is generated per cell from the live cluster ([catalog] cmd) rather than checked in.
 # The MEP owner's Globus login is the harness test identity's storage.db (HPCB_MEP_GLOBUS_DB, defaulting to
 # HPCB_TEST_GLOBUS_DB from agentic/.env) staged into root's GLOBUS_COMPUTE_USER_DIR; the mapped identity is
-# HPCB_MEP_IDENTITY (default gusellerm@uchicago.edu — the identity in that db). A SECOND identity (the
-# mep_no_account db) is unmapped by construction → the terminal NO ACCOUNT path.
+# HPCB_MEP_IDENTITY, else HPCB_MEP_EMAIL (the managers' contact address, required) — it must be the identity in that
+# db. A SECOND identity (the mep_no_account db) is unmapped by construction → the terminal NO ACCOUNT path.
 name = "mep"
 description = "site + a facility multi-user endpoint (two MEPs in login01: strict + open schema) — the zero-SSH path"
 base = "site"

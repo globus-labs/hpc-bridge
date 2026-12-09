@@ -88,16 +88,16 @@ async def test_an_account_required_ssh_entry_starts_nothing_without_an_account(m
     # run_shell takes the same floor before any dispatch
     out = await _run_shell(app, "hostname")
     assert out.phase in ("needs_confirmation", "needs_account") and app.built == []
-    res = await _ensure_endpoint_up(app, shape="compute", account="chi152", confirm_spend=True)
-    assert res.status == "up" and app.built[-1]["account"] == "chi152"
+    res = await _ensure_endpoint_up(app, shape="compute", account="abc123", confirm_spend=True)
+    assert res.status == "up" and app.built[-1]["account"] == "abc123"
 
 
 async def test_the_floor_takes_the_facilitys_own_configured_account(monkeypatch):
     # the startup pin's HPC_BRIDGE_ACCOUNT (or a preset for the machine it names) is the facility's default account:
     # it is what the block is charged to, so the floor must not ask for another
-    app = _ssh_app(monkeypatch, account="chi152")
+    app = _ssh_app(monkeypatch, account="abc123")
     res = await _ensure_endpoint_up(app, shape="compute", confirm_spend=True)
-    assert res.status == "up" and app.built[-1]["account"] == "chi152"
+    assert res.status == "up" and app.built[-1]["account"] == "abc123"
 
 
 async def test_an_ssh_entry_that_needs_no_account_is_unchanged(monkeypatch):
@@ -1136,7 +1136,7 @@ async def test_the_bound_on_remembered_jobs_never_drops_the_confirmed_blocks(clo
 
 async def test_a_pin_with_a_bad_ssh_host_names_no_machine(monkeypatch):
     monkeypatch.setattr(binding, "make_catalog", lambda: FakeCatalog([_ssh_entry()]))
-    monkeypatch.setenv("HPC_BRIDGE_ACCOUNT", "chi152")
+    monkeypatch.setenv("HPC_BRIDGE_ACCOUNT", "abc123")
     monkeypatch.setenv("HPC_BRIDGE_SSH_USER", "u")
     monkeypatch.setenv("HPC_BRIDGE_SSH_HOST", "-oProxyCommand=evil")
     with pytest.raises(ValueError):

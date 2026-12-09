@@ -260,7 +260,7 @@ async def test_a_kicked_reap_does_not_say_nothing_was_started(tmp_path):
 
 
 async def test_an_account_preset_is_said_not_asked(monkeypatch):
-    monkeypatch.setenv("HPC_BRIDGE_ACCOUNT", "Diaspora")
+    monkeypatch.setenv("HPC_BRIDGE_ACCOUNT", "MyProject")
     monkeypatch.setenv("HPC_BRIDGE_MACHINE", "globus1")
     _app, res = await _mep_app(monkeypatch, fake_mep_entry(account_required=True))
     assert "The HPC_BRIDGE_ACCOUNT preset counts as the user's own answer." in res.notice

@@ -63,7 +63,7 @@ _ANVIL = {**ANVIL_SCHEMA, "properties": {**ANVIL_SCHEMA["properties"], "mem_per_
 async def test_1_a_facility_endpoints_whole_node_partition_is_a_whole_node_and_a_slice_there_is_refused(monkeypatch):
     monkeypatch.setattr("tests.test_spend_terms._Status", lambda: _Meta(_ANVIL))
     app, _res = await _mep_app(monkeypatch, _anvil_mep_entry())
-    r = await _ensure_endpoint_up(app, shape="compute", account="cis250223", partition="wholenode")
+    r = await _ensure_endpoint_up(app, shape="compute", account="abc123456", partition="wholenode")
     b = r.block
     assert (b.whole_node, b.cores_per_node, b.size_source, b.max_charge) == (True, 128, "partition", 32.0)
     assert "1 whole node (128 cores)" in r.notice and "1 core" not in r.notice     # it read "1 core … 0.25 SU"
@@ -89,7 +89,7 @@ async def test_1_a_facility_endpoint_claims_a_slice_only_when_exclusive_false_re
     # with no account yet the template does not render (`account: {{ account }}`, as its endpoint would refuse it):
     # the whole node until the account is set (jinja review round 2: the slice is read from the render)
     assert (res3.block.whole_node, res3.block.cores_per_node, res3.block.max_charge) == (None, 1, 32.0)
-    res4 = await _ensure_endpoint_up(app3, shape="compute", account="cis250223")
+    res4 = await _ensure_endpoint_up(app3, shape="compute", account="abc123456")
     assert (res4.block.whole_node, res4.block.cores_per_node, res4.block.max_charge) == (False, 1, 0.25)
 
 
@@ -165,7 +165,7 @@ async def test_2_probe_delta_its_own_gpu_line_is_named_in_the_terms(monkeypatch)
         "partition": "gpuA40x4", "walltime": "00:15:00", "init_blocks": 1, "nodes_per_block": 1,
         "extra": {"cores_per_node": 1, "scheduler_options": "#SBATCH --gpus-per-node=1"}})
     app, _res = await _mep_app(monkeypatch, e)
-    r = await _ensure_endpoint_up(app, shape="compute", account="bgta-delta-gpu")
+    r = await _ensure_endpoint_up(app, shape="compute", account="abcd-delta-gpu")
     assert r.block.gpus_per_node == 1 and "1 GPU" in r.notice
     # 11: several nodes are not offered on a facility endpoint (its launcher places its own workers)
     n = await _ensure_endpoint_up(app, shape="compute", nodes=2)

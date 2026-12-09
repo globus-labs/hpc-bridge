@@ -4,7 +4,7 @@
 
 # hpc-bridge security review — Surface B: credentials, tokens, what leaves the machine / lands in logs
 
-Repo: `/Users/gusellerm/Projects/hpc-bridge` @ `feat/mep-m1` (b311b90). globus-sdk 4.9.0, globus-compute-sdk 4.16.0 (the installed versions the code runs against).
+Repo: the main checkout of `hpc-bridge` @ `feat/mep-m1` (b311b90). globus-sdk 4.9.0, globus-compute-sdk 4.16.0 (the installed versions the code runs against).
 Method: code-path tracing plus hermetic checks in `scratchpad/secB/` (`probe_loopback.py`; a scratch `GLOBUS_COMPUTE_USER_DIR`). Nothing touched Globus, a cluster, or `~/.globus_compute`.
 
 ## Findings table

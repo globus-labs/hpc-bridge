@@ -8,7 +8,7 @@
 Scope: the server split (#58–#66), the proven-cache / dead-pin feature (#57), the review-fix PR (#54), the six
 new-user scenarios + graders (#51), CI (#56). Every CONFIRMED item below has a runnable reproduction in this
 directory (`repro_product.py`, `repro_product2.py`, `repro_harness.py`; run with
-`uv run --project /Users/gusellerm/Projects/hpc-bridge python -m pytest <file> -q -p no:cacheprovider -s`,
+`uv run --project /path/to/hpc-bridge python -m pytest <file> -q -p no:cacheprovider -s`,
 the harness one from `agentic/harness`). Baseline: `pytest -q` 415 passed; CI harness step 70 passed.
 
 **Split verification (no bugs found):** an AST diff of every moved function against `62337f0:server.py`

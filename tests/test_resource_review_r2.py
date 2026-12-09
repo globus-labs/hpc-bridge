@@ -55,7 +55,7 @@ def _anvil(monkeypatch, template: str | None = ANVIL_TEMPLATE):
 
 
 def _expanse():
-    prof = profile_from_catalog_entry(_seed("sdsc-expanse.yaml", "expanse"), user="u", account="chi152")
+    prof = profile_from_catalog_entry(_seed("sdsc-expanse.yaml", "expanse"), user="u", account="abc123")
     real = SlurmFacility(prof, cli=None)
     real.takes_resources = True
     app = AppCtx(facility=_Sized(real), profile=Profile())
@@ -68,7 +68,7 @@ def _expanse():
 @pytest.mark.parametrize("part", ["wide", "standard", "gpu", "highmem"])
 async def test_n1_anvils_seed_claims_no_slice_on_a_partition_it_does_not_describe(monkeypatch, part):
     app, _res = await _anvil(monkeypatch)
-    r = await _ensure_endpoint_up(app, shape="compute", account="cis250223", partition=part)
+    r = await _ensure_endpoint_up(app, shape="compute", account="abc123456", partition=part)
     # the template renders its own default, `exclusive: true` (jinja review round 2: read from the render, it had been
     # "parsl's is the whole node")
     assert r.block.whole_node is True and "1 node × 1 core" not in r.notice      # it read "1 node × 1 core"
@@ -85,7 +85,7 @@ async def test_n1_a_slice_of_anvils_per_core_partition_is_claimed_where_the_temp
     app, res = await _anvil(monkeypatch)
     # nothing asked: no exclusive is sent, and the template's own default may be parsl's whole node — costed as one
     assert (res.block.queue, res.block.whole_node, res.block.max_charge) == ("shared", None, 32.0)
-    ok = await _ensure_endpoint_up(app, shape="compute", account="cis250223", cores=8, memory_gb=16)
+    ok = await _ensure_endpoint_up(app, shape="compute", account="abc123456", cores=8, memory_gb=16)
     # 16 GB is over 8 cores' share: the block asks for — and bills — 9 (the Anvil live test of 2026-11-10)
     assert (ok.block.whole_node, ok.block.cores_per_node, ok.block.max_charge) == (False, 9, 2.25)
     assert "16 GB needs 9 cores' memory share" in ok.notice
@@ -131,7 +131,7 @@ def test_n2_anvils_seed_sends_no_exclusive():
 
 async def test_n2_a_schema_listing_exclusive_is_no_slice_without_its_template(monkeypatch):
     app, _res = await _anvil(monkeypatch, template=None)
-    ok = await _ensure_endpoint_up(app, shape="compute", account="cis250223", cores=8)
+    ok = await _ensure_endpoint_up(app, shape="compute", account="abc123456", cores=8)
     assert (ok.block.whole_node, ok.block.max_charge) == (None, 32.0)          # it read a slice at 2 SU
     await _ensure_endpoint_up(app, shape="compute", confirm_spend=True)
     assert (app.built[-1]["cores_per_node"], app.built[-1]["exclusive"]) == (8, False)   # asked all the same
@@ -141,7 +141,7 @@ async def test_n2_a_template_that_renders_no_exclusive_is_never_sent_one(monkeyp
     tmpl = "provider:\n  cores_per_node: {{ cores_per_node|default(1) }}\n  exclusive: true\n"
     monkeypatch.setattr("tests.test_spend_terms._Status", lambda: _Templated(ANVIL, tmpl, version="4.16.0"))
     app, _res = await _mep_app(monkeypatch, _seed("anvil.yaml", "anvil"))
-    c = await _ensure_endpoint_up(app, shape="compute", account="cis250223", cores=8)
+    c = await _ensure_endpoint_up(app, shape="compute", account="abc123456", cores=8)
     assert c.block.whole_node is None and c.block.max_charge == 32.0
     assert "no `exclusive` setting" in (await _ensure_endpoint_up(app, shape="compute", whole_node=True)).notice
     assert "no `mem_per_node` setting" in (await _ensure_endpoint_up(app, shape="compute", memory_gb=8)).notice
@@ -285,7 +285,7 @@ async def test_n6_a_change_after_a_re_ask_drops_its_read_again_note():
 
 async def test_a_facilitys_whole_node_partition_is_sent_exclusive_and_no_slices_cores(monkeypatch):
     app, _res = await _anvil(monkeypatch)
-    w = await _ensure_endpoint_up(app, shape="compute", account="cis250223", partition="wholenode",
+    w = await _ensure_endpoint_up(app, shape="compute", account="abc123456", partition="wholenode",
                                   confirm_spend=True)
     assert w.block.whole_node is True
     sent = app.built[-1]
@@ -297,7 +297,7 @@ async def test_a_facilitys_whole_node_partition_is_sent_exclusive_and_no_slices_
 async def test_counted_as_a_whole_node_only_beside_a_count(monkeypatch):
     app, res = await _anvil(monkeypatch)
     assert res.block.max_charge is not None and "counted as a whole node" in res.notice
-    wide = await _ensure_endpoint_up(app, shape="compute", account="cis250223", partition="wide")
+    wide = await _ensure_endpoint_up(app, shape="compute", account="abc123456", partition="wide")
     assert wide.block.max_charge is None and "counted as a whole node" not in wide.notice
     assert "1 whole node" in wide.notice   # the template renders `exclusive: true` (jinja review round 2)
 

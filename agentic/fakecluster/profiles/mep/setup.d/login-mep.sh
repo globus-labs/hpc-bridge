@@ -16,7 +16,6 @@ install -m 755 "$PROFILE_DIR/mep/hpcb-mep-catalog" /usr/local/bin/hpcb-mep-catal
 
 if [ "$(hostname -s)" = login01 ]; then
   VER="${HPCB_MEP_GCE_VERSION:-4.16.0}"
-  IDENTITY="${HPCB_MEP_IDENTITY:-gusellerm@uchicago.edu}"
   EMAIL="${HPCB_MEP_EMAIL:-}"   # the manager's contact address: REQUIRED by 4.16 and registered with Globus — a real one, from agentic/.env
   # The endpoint venv + its python live on the `mep-tools` volume (/opt/hpcb-mep): readable by the MAPPED user (the
   # manager forks each user endpoint as that account and execs the same globus-compute-endpoint — uv's default python
@@ -33,6 +32,8 @@ if [ "$(hostname -s)" = login01 ]; then
     echo "[mep] WARNING: HPCB_MEP_EMAIL is unset — NOT starting the managers (a Globus registration needs a real contact address; set it in agentic/.env)"
     return 0
   fi
+  # The Globus identity mapped to $MEPUSER (the one in the owner's storage.db): HPCB_MEP_IDENTITY, else the contact address.
+  IDENTITY="${HPCB_MEP_IDENTITY:-$EMAIL}"
   # The user endpoints both managers forked died with this container, but their pid files stayed on the shared /home
   # and would refuse the next cell's user endpoint (rc 73). Here, on login01 only (login02 shares /home but runs no
   # manager; a pid file removed under a LIVE user endpoint stops it), and before either manager starts.

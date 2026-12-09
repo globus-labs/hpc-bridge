@@ -183,7 +183,7 @@ async def _registry_connect(monkeypatch, denial: str, *, auth_method="ssh-key", 
         calls.append(shape)
         if provision_ok:
             return "warm"
-        raise RuntimeError(f"remote whoami failed: amcsweeneyellerm@login.expanse.sdsc.edu: {denial}")
+        raise RuntimeError(f"remote whoami failed: user1@login.expanse.sdsc.edu: {denial}")
 
     monkeypatch.setattr(warmth, "_provision", provision)
     app = AppCtx(facility=FakeFacility(), profile=Profile())

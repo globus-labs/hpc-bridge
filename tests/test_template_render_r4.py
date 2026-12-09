@@ -201,7 +201,7 @@ async def _anvil_terms(monkeypatch, line: str) -> Any:
         "extra": {"cores_per_node": 1, "exclusive": False}, "partitions": [SHARED.model_dump(), WHOLE.model_dump()]})
     monkeypatch.setattr("tests.test_spend_terms._Status", lambda: _Templated(_ANVIL, template, version="4.16.0"))
     app, _res = await _mep_app(monkeypatch, entry)
-    return (await _ensure_endpoint_up(app, shape="compute", account="cis250223")).block
+    return (await _ensure_endpoint_up(app, shape="compute", account="abc123456")).block
 
 
 async def test_sf2_the_session_terms_count_a_longer_walltime_of_the_templates_own(monkeypatch):

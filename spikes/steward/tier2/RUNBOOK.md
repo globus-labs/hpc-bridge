@@ -8,13 +8,13 @@
 
 | What | Limit |
 |---|---|
-| Project, queue | `Diaspora`, `debug` only (the UEC builder refuses anything else) |
+| Project, queue | `MyProject` (put your ALCF project in `a9.py`'s `ACCOUNT`), `debug` only (the UEC builder refuses anything else) |
 | A block | 1 node, walltime `00:15:00`, `min_blocks 0`, `max_blocks 1`, `init_blocks 0`: at most 0.25 node-hours |
 | Blocks | b1: 1, b2: 1, b3: 2 (block 3's second is A4's expected relaunch); 4 in the session. One more → cancel all, stop |
 | Hard stop | 1.0 node-hours. Every poll (≤ 20 s, 5 s after an `end()`) the IRI-observed tally is checked: at **0.9** everything of ours is cancelled and the command stops |
 | Preflight | a block command refuses to start unless the tally plus its worst case (every job it may make at full walltime) fits under 1.0, and nothing of ours is live. So the bill stays under the hard stop even if the runner dies mid-block |
 | Queue patience | a job of ours queued over 30 min → cancel all, stop |
-| "Ours" | a job on the user's Diaspora list that is not in `check`'s baseline snapshot and not in another queue. **Submit nothing else to Diaspora's debug queue during the session** |
+| "Ours" | a job on the user's project list that is not in `check`'s baseline snapshot and not in another queue. **Submit nothing else to the project's debug queue during the session** |
 
 ## Before you start
 
@@ -23,8 +23,8 @@
 3. **Python 3.13**, the MEP workers' version: Python tasks ship as code objects (DillCode). `uv run` here gives 3.13.
 
 ```bash
-cd /Users/gusellerm/Projects/hpc-bridge/.claude/worktrees/steward-tier2
-export ACADEMY_HOME=/Users/gusellerm/Projects/hpc-bridge/.claude/worktrees/_live/steward/academy-home
+cd /path/to/hpc-bridge   # the checkout (the run used a worktree, .claude/worktrees/steward-tier2)
+export ACADEMY_HOME=/path/to/hpc-bridge/.claude/worktrees/_live/steward/academy-home   # the sign-in store (SIGNIN.md)
 A9="uv run -q --offline --with academy-py==1.0.0 python spikes/steward/tier2/a9.py"
 ```
 
