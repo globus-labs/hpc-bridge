@@ -165,8 +165,9 @@ def test_the_catalog_entry_has_the_polaris_seeds_shape(tmp_path):
     assert e is not None and asyncio.run(cat.get("hpcb-mep-pbs")) is e   # the manager's name is an alias
     polaris = yaml.safe_load((HERE.parents[1] / "src/hpc_bridge/catalog/seed/alcf-polaris.yaml").read_text())[0]
     raw = yaml.safe_load(path.read_text())[0]
-    # the same contract fields as the real entry (no verification: a fake is never proven against the registry)
-    assert set(polaris) - {"verification"} == set(raw) and set(polaris["compute"]) == set(raw["compute"])
+    # the same contract fields as the real entry's facility route (no verification: a fake is never proven against the
+    # registry; no `personal:` block: the fake is Polaris's multi-user endpoint, not its route over SSH)
+    assert set(polaris) - {"verification", "personal"} == set(raw) and set(polaris["compute"]) == set(raw["compute"])
     assert raw["compute"]["key_map"] == polaris["compute"]["key_map"] == {"partition": "queue"}
     assert raw["compute"]["env_setup"] == polaris["compute"]["env_setup"] == ""       # the template's venv, no pin
     assert e.compute.scheduler == "pbs" and e.compute_mep_uuid == EID and e.ssh_host is None and e.account_required

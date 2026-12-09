@@ -891,7 +891,8 @@ class CatalogSummary(BaseModel):
     # into the facility, with what it can do (from its shapes), what it needs, and whether it has been proven live
     # (`proven`, per route: the entry's own `last_validated` is not shown, since it does not cover a personal route).
     # Derived, never stored. `facility`: the facility runs the endpoint (zero SSH, but its identity mapping must
-    # include you); `personal`: you need an account + key-based SSH on the login host.
+    # include you); `personal`: you need an account + SSH to the login host — key-based, or with a one-time passcode at
+    # every login where the route's `auth_method` is `mfa-otp`.
     routes: list[RouteSummary]
     scheduler: str
 
@@ -983,7 +984,8 @@ class CatalogEntry(BaseModel):
 
     # access
     ssh_host: str | None = None  # None ⇒ a MEP entry (dispatch-only, no SSH); an SSH-bootstrap entry MUST set it
-    auth_method: Literal["ssh-key", "mfa-otp", "sfapi"] = "ssh-key"  # only ssh-key wired in v1
+    # ssh-key and mfa-otp are read (connect's code handoff, the teardown gate, what a route needs); sfapi is reserved
+    auth_method: Literal["ssh-key", "mfa-otp", "sfapi"] = "ssh-key"
 
     allocation: Allocation | None = None  # a facility may have no auto-listable allocation tool
     # Whether a scheduler block needs an --account to charge. False for an unmetered machine whose
@@ -1220,7 +1222,10 @@ class CatalogEntry(BaseModel):
         return derived
 
     def _needs(self) -> str:
-        """What a user must have to use this (single-route) entry's route."""
+        """What a user must have to use this (single-route) entry's route. Over SSH it follows `auth_method`: a
+        one-time-code login (`mfa-otp`) needs a passcode at every login, typed in the user's own terminal; a key login
+        (`ssh-key`), key-based SSH. `sfapi` is reserved — nothing reads it, so such a route is bootstrapped over SSH as
+        `ssh-key`'s is — and says what `ssh-key` says."""
         if self.compute_mep_uuid:
             return (
                 "zero SSH — the facility runs the endpoint; you need an account there with your Globus "
@@ -1228,6 +1233,15 @@ class CatalogEntry(BaseModel):
                 "connect_facility only attaches: hpc-bridge has no login shape through this channel (the facility's "
                 "login nodes are outside it), so no allocation list — the first billed block is where your access is "
                 "actually tested"
+            )
+        if self.auth_method == "mfa-otp":
+            return (
+                f"SSH bootstrap on {self.ssh_host}: you need an account there, and its SSH login asks for a one-time "
+                "passcode (from an authenticator app or token) every time. You type the passcode in your own "
+                "terminal, which opens a shared connection hpc-bridge then reuses (login name, and key if you use "
+                "one, from ~/.ssh/config, or HPC_BRIDGE_SSH_USER / HPC_BRIDGE_SSH_KEY); hpc-bridge stands up a "
+                "personal endpoint once, then reconnects to it with no further SSH, though taking it down may ask for "
+                "a passcode again"
             )
         return (
             f"SSH bootstrap on {self.ssh_host}: you need an account and key-based SSH there (login name and "
@@ -1277,8 +1291,8 @@ class CatalogEntry(BaseModel):
         eager start from the run mode (`@@EAGER@@`), and the MEP UEC builder reads
         `defaults.init_blocks` directly. `scheduler` IS passed through to the profile (the
         template dispatches on it), and so is `account_required` (the server's account floor reads it
-        on an SSH facility as on a MEP). `auth_method` is reserved (only ssh-key is wired; nothing
-        reads it yet).
+        on an SSH facility as on a MEP). `auth_method` is absent too — the facility reads it
+        (`binding._slurm_facility`), not the profile.
         """
         return {
             "name": self.id,
