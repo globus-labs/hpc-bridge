@@ -13,7 +13,7 @@ from .. import config, resources
 from ..context import AppCtx, LeftBlock, SeenPilots, ShapeRuntime, _has_login_shape
 from ..models import BlockTerms
 from ..terms import block_key, block_terms, queue_word, size_key, size_moved, wire_keys
-from .phrases import _ago, _idle_window_text, _left_block_clause, _partition_account, _skipped_end
+from .phrases import _ago, _idle_window_text, _left_block_clause, _partition_account, _skipped_end, more_cpus_clause
 
 
 def _dropped_term_notice(app: AppCtx, key: str, value: str) -> str | None:
@@ -123,22 +123,34 @@ def _size_sentence(app: AppCtx, t: BlockTerms) -> str:
         out += ("Until an account is set, " + ("the most it can bill is counted as a whole node. "
                                                if t.max_charge is not None else
                                                "it may hold — and bill — the whole node. "))
-    return (out + _usable_cpus_sentence(t) + _memory_cores_sentence(app, t)
+    return (out + _usable_cpus_sentence(app, t) + _memory_cores_sentence(app, t)
             + resources.multinode_note(t.nodes, t.compute_only))
 
 
-def _usable_cpus_sentence(t: BlockTerms) -> str:
-    """Where the facility's template gives the block's worker fewer CPUs than the block holds (BlockTerms.usable_cpus:
-    its cores_per_node, the worker step's --cpus-per-task), what a command or row can use — never the node's count
-    alone (the Anvil field report of 2026-12-09: 128 cores billed, every row on CPU 0)."""
+def _usable_cpus_sentence(app: AppCtx, t: BlockTerms) -> str:
+    """What a command or row can use where the block's worker gets fewer CPUs than the block may hold and bill
+    (BlockTerms.usable_cpus: the cores_per_node the facility's template renders, the worker step's --cpus-per-task),
+    and how to get more (`more_cpus_clause`) — never the node's count alone (the Anvil field report of 2026-12-09: 128
+    cores billed, every row on CPU 0). Said for a whole node that gives its worker fewer than its cores, and for a
+    block the facility's template sizes that may be a whole node (Delta's default, Anvil's `wide`: 1 core sent, the
+    whole node billable); not for a slice, nor a size the user asked where the partition decides (its size_why says
+    so)."""
     n = t.usable_cpus
-    if n is None or (t.cores_per_node is not None and n >= t.cores_per_node):
+    if n is None or t.whole_node is False or (t.whole_node and t.cores_per_node is not None
+                                              and n >= t.cores_per_node):
         return ""
-    held = (f"of the {t.cores_per_node} the block holds" if t.cores_per_node is not None
-            else "of the node" if t.whole_node else "of the block")
-    return (f"A command or row on this block can use {n} CPU{'' if n == 1 else 's'} {held} — the facility's template "
-            f"gives the block's worker cores_per_node {n} (Slurm --cpus-per-task={n}), and everything running at once "
-            f"shares {'it' if n == 1 else 'them'}; `nproc` at a row's start shows it. ")
+    if t.whole_node is None and t.size_source in ("this_call", "earlier_call"):
+        return ""
+    if t.whole_node and t.cores_per_node is not None:
+        held = f" of the {t.cores_per_node} the block holds and bills"
+    elif t.whole_node:
+        held = " of the whole node it bills"
+    else:
+        held = ", though the block may hold — and bill — the whole node"
+    more = more_cpus_clause(app, n, t.queue, whole=bool(t.whole_node), arg="cores=N")
+    return (f"A command or row on this block can use {n} CPU{'' if n == 1 else 's'}{held}: its worker gets "
+            f"cores_per_node {n} (Slurm --cpus-per-task={n}), shared by everything running at once; `nproc` at a row's "
+            f"start shows it. {more[:1].upper()}{more[1:]}. ")
 
 
 def _memory_cores_sentence(app: AppCtx, t: BlockTerms) -> str:

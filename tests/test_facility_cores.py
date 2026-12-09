@@ -67,11 +67,11 @@ def _cpus_per_task(wire: dict, template: str = ANVIL_TEMPLATE, version: str = "4
 
 
 async def _session(monkeypatch, template: str = ANVIL_TEMPLATE, schema: dict | None = None, eid: str = "anvil",
-                   version: str = "4.16.0"):
+                   version: str = "4.16.0", entry: CatalogEntry | None = None):
     """connect_facility to the facility's endpoint through the real connect path, its published template read."""
     schema = ANVIL_SCHEMA if schema is None else schema
     monkeypatch.setattr("tests.test_spend_terms._Status", lambda: _Templated(schema, template, version=version))
-    app, _res = await _mep_app(monkeypatch, _seed(eid))
+    app, _res = await _mep_app(monkeypatch, entry or _seed(eid))
     return app
 
 
@@ -290,3 +290,188 @@ def test_the_skill_and_the_tool_say_what_a_rows_processes_can_use():
     doc = tools["open_campaign"].description or ""
     for text in (skill, doc):
         assert "a row's processes" in text and "`nproc`" in text, text[-600:]
+
+
+# ==== review round 1 (on 6f41d67) =======================================================================================
+# R1. an SSH pool's GPUs are its own size: checked whenever asked, and named as this call's;
+# R2. the SSH pool's size refusal, proven (deleting it left every test green);
+# R3. the run-time CPU rule: a row's nproc against its share, ⌊the terms' CPUs ÷ its block's workers⌋;
+# R4. the run-time rule reads one aggregate, never the rows;
+# R5. a whole node on a partition with a MaxCPUsPerNode below its cores sends the cap (the bill stays the whole node);
+# R6. the wording: how to get more CPUs; a default block of unknown size says what a row can use; the docs narrowed to
+#     facility templates that render a core count.
+
+def _ssh(tmp_path, partitions=None):
+    """hpc-bridge's own endpoint over SSH (tests/test_campaign_phase3a's world: a 4-core, 16 GB whole-node `main`)."""
+    from tests.test_campaign_phase3a import _world as _ssh_world
+
+    return _ssh_world(tmp_path) if partitions is None else _ssh_world(tmp_path, partitions=partitions)
+
+
+async def _ssh_ask(app, pool):
+    from tests.test_campaign_phase3a import _open
+
+    return await _open(app, pool)
+
+
+SSH_POOL = {"max_blocks": 1, "walltime": "01:00:00", "task_walltime_s": 300, "partition": "main"}
+
+
+async def test_r2_an_ssh_pool_slice_of_a_whole_node_partition_is_refused(tmp_path):
+    """Red on 440fcd6: `cores: 2` on the whole-node `main` was accepted (the whole node ran, the 2 unsaid)."""
+    out = await _ssh_ask(_ssh(tmp_path).app, {**SSH_POOL, "cores": 2})
+    assert out.phase == "refused" and "hands out whole nodes only" in (out.notice or ""), out
+    assert "cores=2" in (out.notice or "") and "chosen earlier" not in (out.notice or "")
+
+
+async def test_r2_an_ssh_pool_memory_above_a_node_is_refused(tmp_path):
+    """Red on 440fcd6: `memory_gb: 32` on 16 GB nodes was accepted."""
+    out = await _ssh_ask(_ssh(tmp_path).app, {**SSH_POOL, "whole_node": True, "memory_gb": 32})
+    assert out.phase == "refused" and "more than a node of partition 'main' has (16 GB)" in (out.notice or ""), out
+
+
+async def test_r1_an_ssh_pools_gpus_are_checked_and_named_as_its_own(tmp_path):
+    """Red on 6f41d67: beside cores, gpus=8 on 4-GPU nodes was refused as "(chosen earlier this session)"; alone, it
+    was accepted and would have sent `--gpus-per-node=8` (red on 440fcd6 too: both accepted)."""
+    from hpc_bridge.models import PartitionShape
+
+    gpu = PartitionShape(name="gpu", kind="per_core", cores=64, memory_gb=256.0, gpus=4, billing={"cpu": 1.0})
+    for pool in ({**SSH_POOL, "partition": "gpu", "cores": 8, "gpus": 8}, {**SSH_POOL, "partition": "gpu", "gpus": 8}):
+        out = await _ssh_ask(_ssh(tmp_path, partitions=(gpu,)).app, pool)
+        assert out.phase == "refused", (pool, out)
+        assert "gpus=8 is more than a node of partition 'gpu' has (4 GPUs)" in (out.notice or ""), out.notice
+        assert "chosen earlier" not in (out.notice or ""), out.notice
+
+
+async def _ran_one_row(app, pool):
+    await _ask(app, pool)
+    out = await _ask(app, pool, confirm_spend=True)
+    cid = out.campaign.campaign_id
+    b = await server._run_batch(app, command="echo row {x}", rows=[{"x": 0}], task_walltime_s=60.0, campaign_id=cid)
+    s = None
+    for _ in range(12):
+        s = await server._status(app, b.batch_id, detail="page")
+        if s.phase == "done":
+            break
+    assert s is not None and s.phase == "done", s
+    return cid, s
+
+
+async def test_r3_a_rows_share_of_cpus_under_block_affinity_is_no_shortfall(tmp_path, monkeypatch):
+    """Red on 6f41d67 (green on 440fcd6, which named nothing): 3 workers pinned in blocks on 128 CPUs see ⌊128/3⌋ = 42
+    each; nproc × workers (126 < 128) named a shortfall that is none."""
+    app = await _campaign_world(tmp_path, monkeypatch, workers=3, nproc=42)
+    cid, s = await _ran_one_row(app, {**FIELD_POOL, "walltime": "00:15:00", "task_walltime_s": 60})
+    assert s.results[0].nproc == 42
+    for text in (s.notice or "", (await server._status(app, cid)).notice or ""):
+        assert "fewer CPUs" not in text, text
+
+
+async def test_r3_a_shortfall_beside_several_workers_is_named(tmp_path, monkeypatch):
+    """Green on 6f41d67 and after (the rule moved, the case holds; 440fcd6 named nothing): 4 workers each seeing 1 CPU
+    of the terms' 128 — a share of 32 — is named."""
+    app = await _campaign_world(tmp_path, monkeypatch, workers=4, nproc=1)
+    cid, _s = await _ran_one_row(app, {**FIELD_POOL, "walltime": "00:15:00", "task_walltime_s": 60})
+    text = (await server._status(app, cid)).notice or ""
+    assert "fewer CPUs" in text and "22614993" in text, text
+
+
+async def test_r4_the_run_time_rule_reads_one_aggregate_never_the_rows(tmp_path, monkeypatch):
+    """Red on 6f41d67: `_short_words` loaded every row of every batch (`select *`, tails included) on each status call.
+    Now one aggregate per call (`Ledger.nproc_by_block`): the field report's shortfall is still named with
+    `Ledger.tasks` unusable."""
+    from hpc_bridge import batch, pool
+    from hpc_bridge.ledger import Ledger
+
+    app = await _campaign_world(tmp_path, monkeypatch, workers=1, nproc=1)
+    cid, s = await _ran_one_row(app, {**FIELD_POOL, "walltime": "00:15:00", "task_walltime_s": 60})
+    led = batch.ledger_of(app)
+    assert led.nproc_by_block(campaign_id=cid) == [("22614993", 1, 1)]
+    assert led.nproc_by_block(batch_id=s.batch_id) == [("22614993", 1, 1)]
+
+    def no_rows(*_a, **_k):
+        raise AssertionError("loaded the rows")
+
+    monkeypatch.setattr(Ledger, "tasks", no_rows)
+    camp = led.campaign(cid)
+    for text in (pool._short_words(app, camp), pool._short_words(app, camp, s.batch_id)):
+        assert "fewer CPUs" in text and "1 worker" in text, text
+
+
+CAPPED = {"name": "capped", "kind": "per_core", "why": "MaxCPUsPerNode=64", "cores": 128, "memory_gb": 251.4,
+          "max_cores_per_node": 64, "billing": {"cpu": 1.0}}
+
+
+async def test_r5_a_whole_node_under_max_cpus_per_node_sends_the_cap_and_bills_the_node(monkeypatch):
+    """Red on 6f41d67: a whole node of a partition whose MaxCPUsPerNode (64) is below its cores (128) was sent
+    cores_per_node 128 — a block that pends and never starts. Now the cap; the terms bill the whole node and say a row
+    can use 64."""
+    from hpc_bridge.models import PartitionShape
+
+    entry = _seed("anvil")
+    entry = entry.model_copy(update={"defaults": entry.defaults.model_copy(update={
+        "partitions": [*(entry.defaults.partitions or []), PartitionShape(**CAPPED)]})})
+    app = await _session(monkeypatch, entry=entry)
+    r = await _ensure_endpoint_up(app, shape="compute", account=ACCOUNT, partition="capped", whole_node=True)
+    assert r.status == "needs_confirmation", r
+    assert "can use 64 CPUs of the 128 the block holds and bills" in (r.notice or ""), r.notice
+    assert "Partition 'capped' lets a job use at most 64 CPUs of a node (MaxCPUsPerNode)" in (r.notice or "")
+    up = await _ensure_endpoint_up(app, shape="compute", confirm_spend=True)
+    sent = app.built[-1]
+    assert sent["exclusive"] is True and sent["cores_per_node"] == 64, sent
+    b = up.block
+    assert (b.whole_node, b.cores_per_node, b.usable_cpus, b.max_charge) == (True, 128, 64, 32.0)
+
+
+async def test_r6_a_whole_node_of_unknown_size_says_how_to_get_more(monkeypatch):
+    """Red on 6f41d67: the sentence said what a row can use, not how to get more."""
+    app = await _session(monkeypatch)
+    r = await _ensure_endpoint_up(app, shape="compute", account=ACCOUNT, partition="wide", whole_node=True)
+    text = r.notice or ""
+    assert "can use 1 CPU of the whole node it bills" in text, text
+    more = ("For more, ask for cores=N (the CPUs the work needs) without whole_node, or a partition the registry "
+            "sizes (shared, debug, wholenode)")
+    assert more in text, text
+
+
+async def test_r6_a_default_block_of_unknown_size_says_what_a_row_can_use(monkeypatch):
+    """Red on 6f41d67: Delta's default block (and Anvil's on `wide`) is sent 1 core and may bill the whole node, but
+    usable 1 = cores 1, so the terms said nothing of it."""
+    delta = await _session(monkeypatch, template=DELTA_TEMPLATE, schema=DELTA_SCHEMA, eid="delta", version="4.19.0")
+    r = await _ensure_endpoint_up(delta, shape="compute", account="abcd-delta-gpu")
+    text = r.notice or ""
+    assert "can use 1 CPU, though the block may hold — and bill — the whole node" in text, text
+    assert "For more, ask for cores=N (the CPUs the work needs)." in text, text
+    anvil = await _session(monkeypatch)
+    r = await _ensure_endpoint_up(anvil, shape="compute", account=ACCOUNT, partition="wide")
+    assert "can use 1 CPU, though the block may hold — and bill — the whole node" in (r.notice or ""), r.notice
+
+
+async def test_r6_a_template_with_its_own_count_says_so(tmp_path, monkeypatch):
+    """Red on 6f41d67: where the template sets its own core count, no way to more was said (cores= is refused there)."""
+    app = await _campaign_world(tmp_path, monkeypatch, template=FIXED_TEMPLATE)
+    ask = await _ask(app, FIELD_POOL)
+    assert "the facility's template sets that count itself, and hpc-bridge cannot send another" in ask.terms.basis
+
+
+async def test_r6_a_slice_and_a_size_the_user_asked_say_nothing_more(monkeypatch):
+    """Green on 6f41d67 and after (`usable_cpus` is new there): a slice (Anvil's `shared` default) and cores= asked on a
+    partition that decides (its size_why says so) carry no usable-CPUs sentence."""
+    app = await _session(monkeypatch)
+    r = await _ensure_endpoint_up(app, shape="compute", account=ACCOUNT)
+    assert r.block.whole_node is False and "A command or row on this block can use" not in (r.notice or ""), r
+    r = await _ensure_endpoint_up(app, shape="compute", partition="wide", cores=64)
+    assert r.block.usable_cpus == 64 and "A command or row on this block can use" not in (r.notice or ""), r
+
+
+def test_r6_the_docs_say_a_whole_node_sends_cores_only_where_a_template_renders_them():
+    """Red on 6f41d67: "a whole node sends the node's cores" read as true everywhere; hpc-bridge's own SSH template
+    sends none, and its worker's step gets the job's CPUs."""
+    import asyncio
+
+    skill = (Path(server.__file__).resolve().parents[2] / "skills" / "driving-hpc" / "SKILL.md").read_text()
+    doc = {t.name: t for t in asyncio.run(server.mcp.list_tools())}["open_campaign"].description or ""
+    skill, doc = " ".join(skill.split()), " ".join(doc.split())
+    assert "whose template renders a core count" in skill and "whose template renders a core count" in doc
+    assert "On your own endpoint over SSH a whole node sets none" in skill, skill
+    assert "hpc-bridge's own endpoint over SSH sends none" in doc, doc

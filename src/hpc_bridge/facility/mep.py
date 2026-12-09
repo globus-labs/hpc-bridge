@@ -449,11 +449,12 @@ class MEPFacility:
                 # a whole node: its worker gets the node's cores. parsl's cores_per_node is the job's --cpus-per-task,
                 # which SrunLauncher's step (the worker pool) is bound to, so a template's own default (Anvil's and
                 # Delta's: 1) put every command and row on one CPU of a node billed whole (the Anvil field report of
-                # 2026-12-09). Never a slice's cores; none where the node's count is not known (the terms then say what
-                # the worker gets: `block_size`'s usable_cpus).
+                # 2026-12-09). At most a partition's MaxCPUsPerNode (more pends forever; the node still bills whole).
+                # Never a slice's cores; none where the node's count is not known (the terms then say what the worker
+                # gets: `block_size`'s usable_cpus).
                 uec.pop(resources.CORES, None)
                 if shape is not None and shape.cores and self.takes_size_key(resources.CORES):
-                    uec[resources.CORES] = shape.cores
+                    uec[resources.CORES] = min(shape.cores, shape.max_cores_per_node or shape.cores)
             # the template's memory key takes whole GB (parsl's mem_per_node): rounded UP by the one rule the terms use
             # too (resources.whole_gb; resources.effective, channel "mep"; review G4 and its round 1)
             mem = uec.get(resources.MEM)

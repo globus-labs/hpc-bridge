@@ -120,6 +120,29 @@ def personal_route_pointer(app: AppCtx) -> str:
     return f"Your own endpoint over SSH lifts these limits: {how} — a switch the user confirms first."
 
 
+def more_cpus_clause(app: AppCtx, n: int, partition: str | None, *, whole: bool, arg: str) -> str:
+    """Why a block's worker gets only `n` CPUs (`usable_cpus` below what the block holds) and how to get more, as a
+    clause (no capital, no full stop): the partition's MaxCPUsPerNode; a facility template that sets its own core count
+    (no cores_per_node hpc-bridge can send); else a node the registry does not size, where a whole node is sent no core
+    count and the template's default applies — ask for `arg` (cores=N, a pool's cores: N), or a partition the
+    registry sizes. `whole`: whole_node was asked (the way out drops it)."""
+    from .. import resources
+    from ..terms import queue_word
+
+    fac = app.facility
+    parts = getattr(fac, "partitions", None) or ()
+    shape = resources.shape_of(parts, partition)
+    word = queue_word(app)
+    if shape is not None and shape.max_cores_per_node == n:
+        return f"{word} '{partition}' lets a job use at most {n} CPUs of a node (MaxCPUsPerNode)"
+    takes = getattr(fac, "takes_size_key", None)
+    if callable(takes) and not takes(resources.CORES):
+        return "the facility's template sets that count itself, and hpc-bridge cannot send another"
+    sized = [p.name for p in parts if p.cores and p.name != partition]
+    return (f"for more, ask for {arg} (the CPUs the work needs){' without whole_node' if whole else ''}"
+            + (f", or a {word} the registry sizes ({', '.join(sized[:6])})" if sized else ""))
+
+
 def own_cluster(named: str | None) -> str:
     """How to reach a registry facility over SSH where the registry offers no personal route: bring the cluster as your
     own, under a name of your own — a connect naming the registry's id (`named`) reaches the registry's entry, whatever

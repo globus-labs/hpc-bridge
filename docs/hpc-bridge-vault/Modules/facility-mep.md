@@ -75,13 +75,15 @@
 > then) ran every command and row on CPU 0, with one worker (`PARSL_CORES=1`), of a 128-core node billed whole: a
 > campaign on `wholenode` lost two blocks, 340.9 core-hours at about 1/128. Now `_wire` sends a whole node — a
 > whole-node partition, or `exclusive: true` asked (`whole_node=True`) — the node's cores from the registry's partition
-> data (`shape.cores`) as `cores_per_node`, where the template takes the key; never a slice's cores, and none where
-> the node's count is not known. One rule for every path that sends a facility block, since all of them go through
+> data (`shape.cores`) as `cores_per_node`, where the template takes the key; at most a partition's MaxCPUsPerNode
+> (`shape.max_cores_per_node`; more pends forever — review round 1: the node still bills whole, and `usable_cpus` is
+> the capped count); never a slice's cores, and none where the node's count is not known. One rule for every path that sends a facility block, since all of them go through
 > `dispatch_uec`: the session's block, a batch's, a campaign's pool (`pool.fit_facility_pool`), an env build.
 > `block_size` reads what the worker then gets from the same render (`_rendered_size` → [[handoff]] `usable_cpus`:
 > the rendered `cores_per_node` on Slurm; `Size.usable_cpus`) for the terms ([[terms]] `block_terms`,
-> `BlockTerms.usable_cpus`). Where it is below the block's cores — a template with a core count of its own, or a node
-> the registry does not size (Delta's partitions, Anvil's `wide`) — the terms say what a command or row can use
+> `BlockTerms.usable_cpus`). Where it is below what the block may bill — a template with a core count of its own, a
+> MaxCPUsPerNode, or a node the registry does not size (Delta's partitions, Anvil's `wide`, whose default block is
+> sent 1 core and may bill the whole node) — the terms say what a command or row can use and how to get more
 > ([[notices]] `_usable_cpus_sentence`). PBS: not read (whether a chunk's `ncpus` binds is the site's cgroup setup).
 > Proofs: `tests/test_facility_cores.py`.
 

@@ -71,8 +71,9 @@ Same tool, same pool keys; `gpus` there pins one worker per GPU.
   `max_workers_per_node` rendered; `workers_per_node` needs `max_workers_per_node`; cores / memory_gb / whole_node only
   where the facility takes them (`takes_size_key`), and only a size the partition can give (`_size_refusal`, the
   session's [[resources]] `refusal`: a slice of a whole-node partition, more than a node has — the SSH plan asks it
-  too; the Anvil field report of 2026-12-09, where `cores: 8` on `wholenode` had been accepted and the 8 dropped at the
-  wire). A whole node sends the node's cores as `cores_per_node` ([[facility-mep]] `_wire`). The schema bounds every
+  too, with `gpus` there, which on hpc-bridge's own template is a size, `--gpus-per-node`, checked whenever asked and
+  named as the call's own (review round 1); the Anvil field report of 2026-12-09, where `cores: 8` on `wholenode` had
+  been accepted and the 8 dropped at the wire). A whole node sends the node's cores as `cores_per_node` ([[facility-mep]] `_wire`). The schema bounds every
   value (`schema`); a missing account is `needs_account`.
 - **The pool token (`hpcb_pool`)** (spike S3a): the service keys a user endpoint on the config it is sent, so the pool
   token rides as an unrendered key on an open schema (Polaris), or at the start of `worker_init` (`true hpcb_pool=<n>;
@@ -88,13 +89,18 @@ Same tool, same pool keys; `gpus` there pins one worker per GPU.
   processes can use where the template sets them (`handoff.usable_cpus`); below the block's cores, the basis says so
   (`_usable_words`).
 - **Fewer than the terms said, at run time** (`_short_words`, in the campaign's status and its batches'): a block that
-  reports fewer workers (`PARSL_WORKER_COUNT`, `workers_seen`) than `workers_per_node`, and the blocks whose rows can
-  reach fewer CPUs than `usable_cpus` (else `cores_per_node`), named with their jobs and `cancel(…, 'drain')`. What
-  a block's rows reach is at most a row's `nproc` at its start (the row wrapper's `.nproc`) × its block's workers
-  (the row's own `workers`): a template that pins each worker to its own CPUs (Polaris's `cpu_affinity: alternating`)
-  gives a row 1 CPU of a node its 64 workers cover, which is no shortfall. So a step bound to fewer CPUs than the
-  block, shared by several unpinned workers, can go unnamed there; the terms' own `usable_cpus` is the first line of
-  defence. Any campaign, SSH ones included.
+  reports fewer workers (`PARSL_WORKER_COUNT`, `workers_seen`) than `workers_per_node`, and the blocks where a row saw
+  fewer CPUs at its start (`nproc`, the row wrapper's `.nproc`) than its share of the terms' CPUs — ⌊`usable_cpus`
+  (else `cores_per_node`) ÷ its block's workers (the row's own `workers`)⌋ — named with their jobs and
+  `cancel(…, 'drain')`. The share, because a template that pins each worker to its own CPUs gives a row only its
+  share: Polaris's `cpu_affinity: alternating`, 64 workers on 64 CPUs, `nproc` 1 = ⌊64/64⌋; block affinity with 3
+  workers on 128 CPUs, `nproc` 42 = ⌊128/3⌋ (review round 1: `nproc` × workers had called that a shortfall). The
+  field report's block, 1 worker with `nproc` 1 against 128, is named. **Not named:** workers sharing a step bound
+  below its `--cpus-per-task` (a launcher override, `srun --cpu-bind` or `-c` of a template's own): each sees more
+  than its share, so the rule cannot tell; there the terms' own `usable_cpus` is the only defence. It reads one
+  aggregate per call (`Ledger.nproc_by_block`: the fewest `nproc` per block and worker count), never the rows (review
+  round 1: `select *`, tails included, on every status call — 1.1–2.1 s at 200,000 rows against 0.3–0.4 s). Any
+  campaign, SSH ones included.
 - **The stop:** no channel (`channel_for` → None). `cancel(…, "abort")` is refused by name; `cancel(…, "drain")`
   (`_drained_facility`) pauses admission and answers `draining`, never `down`, with `blocks_left` from the rows' own
   reports (`_left_facility`: each job's latest end is its first row's start + the walltime; the user's own

@@ -74,7 +74,7 @@ from .models import (
     EnvelopeInfo,
     EnvelopeRequest,
 )
-from .notices.phrases import _skipped_end, personal_route_pointer
+from .notices.phrases import _skipped_end, more_cpus_clause, personal_route_pointer
 from .scheduler_ops import _GC_DIR, _release_cmd, _scope_sh
 from .terms import block_size, queue_word
 
@@ -762,16 +762,20 @@ async def _deadline_local(app: AppCtx, deadline: float) -> tuple[str | None, tup
 
 
 def _size_refusal(app: AppCtx, spec: PoolSpec, uec: dict[str, Any]) -> None:
-    """A pool size its partition cannot give — a slice of a whole-node partition, more cores or memory than a node has,
-    whole_node with fewer cores than a node — refused by name, as ensure_endpoint_up's is (resources.refusal on the
-    pool's runtime config `uec`): never sent as another size (the Anvil field report of 2026-12-09: `cores: 8` on
-    `wholenode` was accepted, and the 8 dropped at the wire). Raises PoolRefusal."""
-    named = {resources.ARG_KEYS[w] for w in ("cores", "memory_gb", "whole_node") if getattr(spec, w) is not None}
+    """A pool size its partition cannot give — a slice of a whole-node partition, more cores, memory or GPUs than a node
+    has, whole_node with fewer cores than a node — refused by name, as ensure_endpoint_up's is (resources.refusal on
+    the pool's runtime config `uec`): never sent as another size (the Anvil field report of 2026-12-09: `cores: 8` on
+    `wholenode` was accepted, and the 8 dropped at the wire). `gpus` is a size on hpc-bridge's own SSH template only
+    (its `--gpus-per-node`); on a facility endpoint it pins workers, and `_facility_plan` checks it against the node's
+    GPUs. Raises PoolRefusal."""
+    ssh = _has_login_shape(app)
+    words = ("cores", "memory_gb", "whole_node", "gpus") if ssh else ("cores", "memory_gb", "whole_node")
+    named = {resources.ARG_KEYS[w] for w in words if getattr(spec, w) is not None}
     if not named:
         return
     parts = getattr(app.facility, "partitions", None) or ()
     why = resources.refusal(uec, resources.shape_of(parts, uec.get("partition")), named=named, word=queue_word(app),
-                            partitions=parts, channel="ssh" if _has_login_shape(app) else "mep")
+                            partitions=parts, channel="ssh" if ssh else "mep")
     if why is not None:
         raise PoolRefusal(why)
 
@@ -1119,7 +1123,7 @@ def _facility_plan(app: AppCtx, spec: PoolSpec, deadline: float, backstop: str |
     basis = (f"{blocks}, back to back for the {horizon / 3600:.4g} h to the deadline, plus two more of {spec.walltime} "
              "past it (no --deadline reaches a facility's blocks)"
              + (f", each charged at least the queue's {min_h:g} h minimum" if min_h else "") + f"; {ends}{pinned}"
-             + _usable_words(fit.usable_cpus, size.cores, fit.workers))
+             + _usable_words(app, spec, size, partition, fit.usable_cpus, fit.workers))
     binds = (FACILITY_BINDS + " Drain-only: a facility endpoint gives hpc-bridge no channel to its scheduler, so it "
              "cannot read or end this pool's blocks — a drain stops admission and each block ends by itself; "
              + _drain_words(fit.drain_s) + ". " + personal_route_pointer(app))
@@ -1136,15 +1140,24 @@ def _facility_plan(app: AppCtx, spec: PoolSpec, deadline: float, backstop: str |
                  unit=unit, shown=fit.wire, facility=True)
 
 
-def _usable_words(cpus: int | None, cores: int | None, workers: int | None) -> str:
-    """Where a facility's template gives a block's worker fewer CPUs than the block holds, the CPUs a row's processes
-    can use, said in the terms' basis — never the node's count alone (the Anvil field report of 2026-12-09)."""
-    if cpus is None or (cores is not None and cpus >= cores):
+def _usable_words(app: AppCtx, spec: PoolSpec, size: resources.Size, partition: str | None, cpus: int | None,
+                  workers: int | None) -> str:
+    """Where a block's worker gets fewer CPUs than the block may hold and bill, the CPUs a row's processes can use and
+    how to get more (`more_cpus_clause`), said in the terms' basis — never the node's count alone (the Anvil field
+    report of 2026-12-09). The session's rule (notices.spend `_usable_cpus_sentence`): a whole node that gives its
+    worker fewer than its cores, or a block the template sizes that may be a whole node; not a slice, nor a size the
+    pool asked where the partition decides."""
+    cores, whole = size.cores, size.whole_node
+    if cpus is None or whole is False or (whole and cores is not None and cpus >= cores):
         return ""
-    held = f"of the {cores} a block holds" if cores is not None else "of a block"
+    if whole is None and (spec.cores is not None or spec.memory_gb is not None):
+        return ""
+    held = (f" of the {cores} a block holds and bills" if whole and cores is not None else
+            " of the whole node a block bills" if whole else ", though a block may hold — and bill — the whole node")
     ran = f", shared by its {workers} worker{'' if workers == 1 else 's'}" if workers is not None else ""
-    return (f"; a row's processes can use {cpus} CPU{'' if cpus == 1 else 's'} {held}: the facility's template gives "
-            f"the block's worker cores_per_node {cpus} (Slurm --cpus-per-task={cpus}){ran}")
+    return (f"; a row's processes can use {cpus} CPU{'' if cpus == 1 else 's'}{held}: the block's worker gets "
+            f"cores_per_node {cpus} (Slurm --cpus-per-task={cpus}){ran} — "
+            + more_cpus_clause(app, cpus, partition, whole=bool(spec.whole_node), arg="pool cores: N"))
 
 
 def _plan_refused(exc: PoolRefusal) -> CampaignResult:
@@ -2381,11 +2394,13 @@ def _row_check_words(app: AppCtx, camp: dict[str, Any]) -> str:
 
 def _short_words(app: AppCtx, camp: dict[str, Any], bid: str | None = None) -> str:
     """What a block gave the campaign's rows below what its terms said, from what the rows reported — the rows of
-    batch `bid`, else of every batch of the campaign: the workers a block runs (PARSL_WORKER_COUNT), and the CPUs its
-    rows can reach, at most a row's `nproc` (the CPUs it saw at its start) × its block's workers — a template that pins
-    each worker to its own CPUs (Polaris's cpu_affinity) gives each row its share, never a block's worth. The Anvil
-    field report of 2026-12-09: terms of 128 workers and 128 cores, a block of 1 worker on 1 CPU, nothing said while
-    two blocks billed."""
+    batch `bid`, else of every batch of the campaign: the workers a block runs (PARSL_WORKER_COUNT), and the CPUs a row
+    saw at its start (`nproc`) against its share of the terms' CPUs, ⌊CPUs ÷ its block's workers⌋ — a template that
+    pins each worker to its own CPUs (Polaris's cpu_affinity) gives a row only its share, which is no shortfall. Read
+    as one aggregate per call (`Ledger.nproc_by_block`), never the rows. Not named: workers sharing a step bound below
+    its --cpus-per-task (a launcher override), each of which sees more than its share. The Anvil field report of
+    2026-12-09: terms of 128 workers and 128 cores, a block of 1 worker on 1 CPU, nothing said while two blocks
+    billed."""
     t = _terms_of(camp)
     if t is None:
         return ""
@@ -2397,18 +2412,16 @@ def _short_words(app: AppCtx, camp: dict[str, Any], bid: str | None = None) -> s
     want = t.usable_cpus or t.cores_per_node
     if not want:
         return out
-    led = _led(app)
-    low: dict[str, tuple[int, int]] = {}   # block (its job) -> (a row's nproc, its workers) whose CPUs fall short
-    for b_id in [bid] if bid else [b["id"] for b in led.campaign_batches(camp["id"])]:
-        for row in led.tasks(b_id):
-            n, w = row.get("nproc"), row.get("workers") or seen or 1
-            if isinstance(n, int) and n > 0 and n * int(w) < int(want):
-                low.setdefault(str(row.get("job_id") or "unknown"), (n, int(w)))
+    low: dict[str, tuple[int, int]] = {}   # block (its job) -> (the fewest CPUs a row saw, its share)
+    for job, workers, nproc in _led(app).nproc_by_block(campaign_id=camp["id"], batch_id=bid):
+        share = int(want) // max(1, int(workers or seen or 1))
+        if nproc < share:
+            low.setdefault(str(job or "unknown"), (nproc, share))
     if low:
-        n, w = min(low.values())
-        out += (f" Rows on block(s) {', '.join(sorted(low))} can use fewer CPUs than the {want} its terms said: a row "
-                f"saw {n} CPU{'' if n == 1 else 's'} at its start (nproc), with {w} worker{'' if w == 1 else 's'} on "
-                "its block. The block bills what its terms said. Tell the user; cancel('" + camp["id"] + "', 'drain') "
+        n, share = min(low.values())
+        out += (f" Rows on block(s) {', '.join(sorted(low))} can use fewer CPUs than their terms said: a row saw {n} "
+                f"CPU{'' if n == 1 else 's'} at its start (nproc), where its share of the {want} the terms said is "
+                f"{share}. The block bills what its terms said. Tell the user; cancel('" + camp["id"] + "', 'drain') "
                 "admits nothing more.")
     return out
 
