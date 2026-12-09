@@ -1012,7 +1012,9 @@ def _cold_part(t: _Target, st: EndpointStatus | None) -> EndpointStatus | None:
     own — an offline endpoint's orphaned `down` is no confirmation, nor is an unconfirmed release: `draining`, with the
     user's own cancel of the job on record. A release that closed every record there was confirmed (`end_endpoint`):
     an answer `draining` for the work it kept (a job, a handoff, a campaign) never says otherwise of the block (review
-    round 1: it had added "NOT confirmed stopped for the block on record" right after "released 40")."""
+    round 1: it had added "NOT confirmed stopped for the block on record" right after "released 40"). Its
+    `spend_stopped` is then unknown (None), unless the stop said false: a task of ours still pending there (an offline
+    endpoint's `draining`, server._orphaned_stop) keeps it false."""
     if st is None or t.failed:
         return t.part
     blocks = [_block(r, verified=False) for r in t.recs]
@@ -1031,7 +1033,8 @@ def _cold_part(t: _Target, st: EndpointStatus | None) -> EndpointStatus | None:
     if not ok and st.status not in ("up", "needs_confirmation"):
         out.status = "draining"   # not reached, not confirmed, or work kept: never `down`
         if not released:
-            out.spend_stopped = None
+            if out.spend_stopped is not False:   # unknown — but a task of ours pending there keeps it false
+                out.spend_stopped = None
             if "NOT confirmed" not in out.notice:
                 out.notice += " Spend is NOT confirmed stopped for the block on record."
             out.notice += _earlier_user_cancel(blocks, t.recs[-1].get("scheduler"), _host(t.recs))

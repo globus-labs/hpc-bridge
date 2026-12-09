@@ -1292,21 +1292,168 @@ async def test_a_teardown_stopped_at_its_code_gate_keeps_our_check_and_a_finishe
     assert (await _teardown_endpoint(app)).status == "down" and eid not in app.sent_checks
 
 
-async def test_a_cold_release_with_a_queued_check_stays_draining_and_an_offline_endpoint_ends_it(monkeypatch):
+@pytest.mark.parametrize("pbs", [False, True])
+async def test_a_queued_check_keeps_the_stop_draining_on_an_offline_endpoint_too(monkeypatch, pbs):
+    # Follow-ups 2026-12-06 (lost-command follow-up review round 1): with the endpoint OFFLINE the orphaned stop answered
+    # `down` while our check was still queued there — and that check can start a billed block once the endpoint is
+    # back. `draining` now, spend NOT stopped, naming the check, what may still start, and how the user looks for it in
+    # the scheduler's queue and ends it by its job id. Nothing is sent through the offline endpoint again.
     from hpc_bridge.server import _stop_endpoint
 
-    app, _runner = await _dead_pilot_app(monkeypatch)
+    app, _runner = await _dead_pilot_app(monkeypatch, pbs=pbs)
     eid = app.state.endpoint_id
     _scripted_login(monkeypatch, releases=[None] * 3)   # a cold channel: the release could not look
     cold = await _stop_endpoint(app)
     assert cold.status == "draining" and "the login release channel was cold, and hpc-bridge's check" in cold.notice
     assert "this stop cancelled" not in cold.notice and eid in app.sent_checks   # R7: never a cancel it did not make
-    app.facility.manager_up = False   # the endpoint went offline: nothing of it can start a block any more
+    app.facility.manager_up = False   # the endpoint went offline; the check stays queued at the service
     _scripted_login(monkeypatch, releases=[None] * 3)
     gone = await _stop_endpoint(app)
-    assert gone.status == "down" and "ORPHANED" in gone.notice and gone.spend_stopped is not True
+    notice = gone.notice or ""
+    assert gone.status == "draining" and gone.spend_stopped is False, gone
+    assert "Spend is NOT confirmed stopped" in notice and "reads OFFLINE" in notice and "ORPHANED" in notice, notice
+    assert "hpc-bridge's check for the block on" in notice and "(task check-1) is still queued there" in notice, notice
+    # what holds NOW: no block for it while the endpoint is offline; a restart of this same endpoint is what bills
+    assert "While the endpoint is offline nothing starts a block for it, so the scheduler's queue holds none" in notice
+    assert ("once this same endpoint runs again it can start a billed block to run it, and connect_facility to this "
+            "facility restarts it") in notice, notice
+    # …what ends it now (teardown over SSH works while it is offline), then what to do if it comes back first
+    assert ("To end it now, teardown_endpoint works over SSH while the endpoint is offline: it deletes the endpoint, "
+            "which ends it") in notice, notice
+    assert notice.index("To end it now") < notice.index("If the endpoint comes back first"), notice
+    cancel, listing = ("qdel", "qstat") if pbs else ("scancel", "squeue")
+    assert f"find such a block with `{listing} -u $USER` and end it by its job id with `{cancel} <job>`" in notice
+    assert "not known here" not in notice and "job 1" not in notice and gone.block_job_id is None, notice
+    assert "Do not call stop_endpoint again while it is offline" in notice and "nothing is spending" not in notice
     # kept: an OFFLINE status can be transient, and the check can start a block once the endpoint is back
-    assert eid in app.sent_checks and "if the endpoint comes back online it can start a block for it" in gone.notice
+    assert eid in app.sent_checks
+
+
+async def test_an_offline_stop_names_the_block_job_it_knew_once(monkeypatch):
+    # Review round 1: the bound block's job, known before the stop dropped its shape, was not named (`job=None`) where
+    # the lost-command answer on an offline endpoint names it. Named once, with the user's own check and cancel of it.
+    from hpc_bridge.server import _stop_endpoint
+
+    app, _runner = await _dead_pilot_app(monkeypatch)
+    app.shapes["compute"].block.job = "112"
+    app.facility.manager_up = False
+    _scripted_login(monkeypatch, releases=[None] * 3)
+    st = await _stop_endpoint(app)
+    notice = st.notice or ""
+    assert st.status == "draining" and st.spend_stopped is False and st.block_job_id == "112", st
+    assert ("The block hpc-bridge started there before, job 112, may still be listed: the user checks it with "
+            "`squeue -j 112` and ends it with `scancel 112` in their own terminal on the facility.") in notice, notice
+    assert notice.count("112") == 3 and "not known here" not in notice, notice
+
+
+async def test_a_cold_stop_of_an_offline_endpoint_names_the_recorded_job_once_and_keeps_spend_not_stopped(monkeypatch):
+    # Review round 1: a stop with nothing bound reaches an earlier session's endpoint, offline, with our check still
+    # queued. Its answer said "(its job is not known here: `squeue -u $USER` lists it)" and then "The record names job
+    # 40: … `scancel 40`"; and the record's lead (earlier._cold_part) turned the stop's spend_stopped false into None.
+    from hpc_bridge.state import SentCheckStore
+    from tests.test_restart_block_record import EID, _server, _session_1, _Slurm
+
+    fac = _Slurm()
+    await _session_1(monkeypatch, fac)
+    monkeypatch.setenv("HPC_BRIDGE_RELEASE_BACKOFF_S", "0")
+    SentCheckStore().save(EID, [{"task_id": "chk-9", "partition": None, "account": None, "sent_at": 0.0,
+                                 "what": "check"}])
+    fac.manager_up = False
+    later = _server(monkeypatch, fac, bound=False)
+    _scripted_login(monkeypatch, releases=[None] * 3)
+    from hpc_bridge.server import _stop_endpoint
+
+    st = await _stop_endpoint(later)
+    notice = st.notice or ""
+    assert st.status == "draining" and st.spend_stopped is False and st.block_job_id == "40", st
+    assert "(task chk-9) may still be queued there" in notice and "not known here" not in notice, notice
+    assert notice.count("scancel 40") == 1, notice
+
+
+async def test_an_offline_stop_with_a_check_whose_state_cannot_be_read_is_draining_spend_not_stopped(monkeypatch):
+    # Review round 1 (mutant M5 passed every stop test): a check the service could not be asked about after a restart
+    # counts as pending — `draining`, spend_stopped false, and said so.
+    from types import SimpleNamespace
+
+    from hpc_bridge.server import _stop_endpoint
+    from hpc_bridge.state import SentCheckStore
+
+    SentCheckStore().save("fake-eid", [{"task_id": "t1", "partition": None, "account": None, "sent_at": 0.0,
+                                        "what": "check"}])
+
+    def get_task(_tid):
+        raise RuntimeError("the web service could not be reached")
+
+    app = _restarted_app(monkeypatch, "fake-eid", SimpleNamespace(get_task=get_task))
+    app.facility.manager_up = False
+    _scripted_login(monkeypatch, releases=[None] * 3)
+    st = await _stop_endpoint(app)
+    notice = st.notice or ""
+    assert st.status == "draining" and st.spend_stopped is False, st
+    assert ("(task t1) may still be queued there (its state could not be read from the service)") in notice, notice
+
+
+async def test_an_offline_stop_counts_a_check_sent_while_its_release_ran(monkeypatch):
+    # Review round 1 (mutant M6 passed every stop test): a check another call sent while the release ran (`late`) was
+    # not looked at, and is pending: never `down`.
+    from hpc_bridge import server
+    from hpc_bridge.context import SentCheck
+    from hpc_bridge.models import ShellOutcome
+    from hpc_bridge.server import _stop_endpoint
+
+    app = _restarted_app(monkeypatch, "fake-eid", None)
+    app.facility.manager_up = False
+
+    async def run(a, command, session_id="default", shape="compute"):   # a cold channel; a check sent meanwhile
+        if not a.sent_checks.get("fake-eid"):
+            a.sent_checks["fake-eid"] = [SentCheck(future=None, task_id="late-1", sent_at=time.time())]
+        return ShellOutcome(phase="cold_start", block_state="cold", notice="allocating nodes…")
+
+    monkeypatch.setattr(server, "_run_shell", run)
+    st = await _stop_endpoint(app)
+    notice = st.notice or ""
+    assert st.status == "draining" and st.spend_stopped is False, st
+    assert "(task late-1) is still queued there" in notice, notice
+
+
+async def test_an_offline_stop_with_our_record_unreadable_is_not_down(monkeypatch):
+    # The same lie on the same path: a confirmed release with the record of our checks unreadable fails closed (a check
+    # of an earlier session may still be queued), but the orphaned stop said `down`.
+    from hpc_bridge.server import _stop_endpoint
+    from hpc_bridge.state import SentCheckStore
+
+    app = _restarted_app(monkeypatch, "fake-eid", None)
+    root = SentCheckStore().root
+    root.mkdir(parents=True, exist_ok=True)
+    (root / "fake-eid.json").write_text("{half a record")
+    app.facility.manager_up = False
+    _scripted_login(monkeypatch, releases=[None] * 3)
+    st = await _stop_endpoint(app)
+    notice = st.notice or ""
+    # unknown, not false: nothing of ours is known queued (review round 1: mutant M3, always false, passed)
+    assert st.status == "draining" and st.spend_stopped is None and "reads OFFLINE" in notice, st
+    assert "record of the checks it sent to this endpoint cannot be trusted" in notice, notice
+    assert "a check of an earlier session may still be queued there" in notice, notice
+
+
+async def test_an_offline_stop_with_a_batch_submit_of_unknown_fate_is_not_down(monkeypatch):
+    # …and a batch submit of unknown fate, which the service may have queued: never `down` while one holds a stop
+    # (batch.unknown_note), the confirmed release's rule, now on the offline endpoint too.
+    from hpc_bridge import batch
+    from hpc_bridge.server import _stop_endpoint
+
+    app = _restarted_app(monkeypatch, "fake-eid", None)
+    monkeypatch.setattr(batch, "unknown_note", lambda _app: "batch-1 has 3 submit(s) of unknown fate (row(s) 0, 1, 2)")
+    app.facility.manager_up = False
+    _scripted_login(monkeypatch, releases=[None] * 3)
+    st = await _stop_endpoint(app)
+    assert st.status == "draining" and st.spend_stopped is None, st   # may have queued: unknown, not false
+    assert "reads OFFLINE" in (st.notice or "") and "batch-1 has 3 submit(s) of unknown fate" in (st.notice or "")
+    assert "nothing starts a block for them" in (st.notice or "") and "for it," not in (st.notice or ""), st.notice
+    monkeypatch.setattr(batch, "unknown_note", lambda _app: None)      # nothing of ours queued: `down`, as before
+    _scripted_login(monkeypatch, releases=[None] * 3)
+    st = await _stop_endpoint(app)
+    assert st.status == "down" and "ORPHANED" in (st.notice or "") and st.spend_stopped is not False, st
 
 
 async def test_a_switch_away_from_a_dead_pilot_then_a_rejection_still_names_the_dead_pilot(monkeypatch):
@@ -3065,6 +3212,11 @@ async def test_teardown_on_a_one_time_code_facility_asks_for_the_code_before_any
     assert torn == []  # no SSH op was attempted
     assert res.status == "up" and res.endpoint_id == "eid-1" and "STILL RUNNING" in res.notice
     assert "complete_preauth" in res.notice and "teardown_endpoint again" in res.notice
+    # the user's own terminal first, and the call to make again is the teardown — never "call connect_facility again"
+    # then "Then call teardown_endpoint again" (review round 1)
+    notice = res.notice
+    assert notice.index(target.preauth_command()) < notice.index("complete_preauth(code)"), notice
+    assert "connect_facility again" not in notice and notice.count("call teardown_endpoint again") == 1, notice
     assert app.pending_preauth == ("expanse", target) and app.preauth_resume == "teardown_endpoint()"
     assert app.state.endpoint_id == "eid-1" and "login" in app.shapes  # nothing cleared: the endpoint is still up
     # with the connection open (the code went through) the same call finishes the job
@@ -3346,6 +3498,10 @@ async def test_teardown_report_ssh_failed_from_the_facility_is_honest(monkeypatc
     assert res.status == "up" and res.notice.startswith("TEARDOWN FAILED") and "still in place" in res.notice
     assert app.state.endpoint_id == "eid-1" and "login" in app.shapes  # bound: a retry can finish it
     assert app.pending_preauth is not None  # the denial offered a second factor -> the handoff is armed
+    # the handoff leads with the user's own terminal and says to call the teardown again, once (review round 1)
+    notice = res.notice
+    assert notice.index(_target.preauth_command()) < notice.index("complete_preauth(code)"), notice
+    assert "connect_facility again" not in notice and notice.count("teardown_endpoint again") == 1, notice
 
 
 async def test_teardown_stop_failure_is_not_reported_as_down(monkeypatch):
