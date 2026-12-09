@@ -14,7 +14,7 @@ an unknown host key is refused with **"UNKNOWN HOST KEY"** until you have connec
 | Access | You need | hpc-bridge does |
 |---|---|---|
 | **Facility-run endpoint** (a Globus Compute *multi-user endpoint*, "MEP", run by the facility; zero SSH) | an account at the facility with your Globus identity mapped to it | attaches to the facility's endpoint; the first block start tests your mapping |
-| **SSH bootstrap** | an account and key-based SSH to the login node (`~/.ssh/config` with `User` and `IdentityFile`) | one SSH to stand up a personal endpoint in your home directory, then reuses it with no further SSH |
+| **SSH bootstrap** | an account and SSH to the login node (`~/.ssh/config` with `User`, and `IdentityFile` for a key); where the facility asks for a one-time passcode at every login (Expanse, Polaris), that passcode as well: the listing's `needs` says which | one SSH to stand up a personal endpoint in your home directory, then reuses it with no further SSH |
 | **Bring your own cluster** | the same as SSH bootstrap, plus a minute to confirm the discovered configuration | probes the login node, proposes a configuration, caches it once you confirm |
 
 **Two routes into one facility.** A registry entry can offer both: the facility-run endpoint (the *facility*

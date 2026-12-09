@@ -252,6 +252,41 @@ def test_a_summary_lists_each_route_with_what_it_can_do_and_what_it_needs():
     assert MEP_UUID not in s.model_dump_json()                      # still no raw UUIDs
 
 
+_KEY_NEEDS = ("SSH bootstrap on {host}: you need an account and key-based SSH there (login name and key from "
+              "~/.ssh/config, or HPC_BRIDGE_SSH_USER / HPC_BRIDGE_SSH_KEY); hpc-bridge stands up a personal endpoint "
+              "once, then reuses it with no further SSH")
+_CODE_NEEDS = ("SSH bootstrap on {host}: you need an account there, and its SSH login asks for a one-time passcode "
+               "(from an authenticator app or token) every time. You type the passcode in your own terminal, which "
+               "opens a shared connection hpc-bridge then reuses (login name, and key if you use one, from "
+               "~/.ssh/config, or HPC_BRIDGE_SSH_USER / HPC_BRIDGE_SSH_KEY); hpc-bridge stands up a personal endpoint "
+               "once, then reconnects to it with no further SSH, though taking it down may ask for a passcode again")
+
+
+async def test_a_routes_needs_follow_how_its_login_signs_in():
+    """What a personal route needs follows its `auth_method` (red on fe4b65b): a one-time-code login (`mfa-otp`:
+    Polaris's MobilePASS+, Expanse's TOTP) was told to bring "key-based SSH … key from ~/.ssh/config", which ALCF does
+    not take. `ssh-key` says what it said. `sfapi` is reserved — nothing reads it, so such a route is bootstrapped over
+    SSH exactly as `ssh-key` is — and says what `ssh-key` says."""
+    from hpc_bridge.catalog.bundled import BundledCatalog
+
+    def needs(auth_method: str) -> str:
+        raw = _raw()
+        raw["personal"]["auth_method"] = auth_method
+        return CatalogEntry.model_validate(raw).summary().routes[1].needs
+
+    host = "anvil.rcac.purdue.edu"
+    assert needs("ssh-key") == _KEY_NEEDS.format(host=host)
+    assert needs("mfa-otp") == _CODE_NEEDS.format(host=host)
+    assert needs("sfapi") == _KEY_NEEDS.format(host=host)
+    # the seeds: Polaris's personal route and Expanse take a one-time code; Anvil's personal route takes a key
+    cat = BundledCatalog()
+    polaris, expanse, anvil = [await cat.get(fid) for fid in ("polaris", "expanse", "anvil")]
+    assert polaris is not None and expanse is not None and anvil is not None
+    assert polaris.route_summaries()[1].needs == _CODE_NEEDS.format(host="polaris.alcf.anl.gov")
+    assert expanse.route_summaries()[0].needs == _CODE_NEEDS.format(host="login.expanse.sdsc.edu")
+    assert anvil.route_summaries()[1].needs == _KEY_NEEDS.format(host=host)
+
+
 def test_one_route_facilities_list_their_one_route():
     ssh = fake_entry(id="expanse", facility_key="sdsc").summary()
     mep = fake_mep_entry().summary()
