@@ -1149,14 +1149,15 @@ def _usable_words(app: AppCtx, spec: PoolSpec, size: resources.Size, partition: 
     cores, whole = size.cores, size.whole_node
     if cpus is None or whole is False or (whole and cores is not None and cpus >= cores):
         return ""
-    if whole is None and (spec.cores is not None or spec.memory_gb is not None):
-        return ""
+    if whole is None and (spec.cores is not None or spec.memory_gb is not None or spec.whole_node is False):
+        return ""   # a size the pool asked (a slice), where the partition decides: as the session's (review round 2)
     held = (f" of the {cores} a block holds and bills" if whole and cores is not None else
             " of the whole node a block bills" if whole else ", though a block may hold — and bill — the whole node")
     ran = f", shared by its {workers} worker{'' if workers == 1 else 's'}" if workers is not None else ""
     return (f"; a row's processes can use {cpus} CPU{'' if cpus == 1 else 's'}{held}: the block's worker gets "
             f"cores_per_node {cpus} (Slurm --cpus-per-task={cpus}){ran} — "
-            + more_cpus_clause(app, cpus, partition, whole=bool(spec.whole_node), arg="pool cores: N"))
+            + more_cpus_clause(app, cpus, partition, whole=bool(spec.whole_node), arg="pool cores: N",
+                               gpus=bool(spec.gpus or size.gpus)))
 
 
 def _plan_refused(exc: PoolRefusal) -> CampaignResult:
@@ -2396,10 +2397,12 @@ def _short_words(app: AppCtx, camp: dict[str, Any], bid: str | None = None) -> s
     batch `bid`, else of every batch of the campaign: the workers a block runs (PARSL_WORKER_COUNT), and the CPUs a row
     saw at its start (`nproc`) against its share of the terms' CPUs, ⌊CPUs ÷ its block's workers⌋ — a template that
     pins each worker to its own CPUs (Polaris's cpu_affinity) gives a row only its share, which is no shortfall. Read
-    as one aggregate per call (`Ledger.nproc_by_block`), never the rows. Not named: workers sharing a step bound below
-    its --cpus-per-task (a launcher override), each of which sees more than its share. The Anvil field report of
-    2026-12-09: terms of 128 workers and 128 cores, a block of 1 worker on 1 CPU, nothing said while two blocks
-    billed."""
+    as one aggregate per call (`Ledger.nproc_by_block`), never the rows. A block is named only while it may still run —
+    a row of it started less than the pool's walltime ago, as `_held_until` counts a healthy block; one with no start
+    on record is named — so a block that has ended stops being named (review round 2). Not named: workers sharing a
+    step bound below its --cpus-per-task (a launcher override), each of which sees more than its share. The Anvil field
+    report of 2026-12-09: terms of 128 workers and 128 cores, a block of 1 worker on 1 CPU, nothing said while two
+    blocks billed."""
     t = _terms_of(camp)
     if t is None:
         return ""
@@ -2411,10 +2414,12 @@ def _short_words(app: AppCtx, camp: dict[str, Any], bid: str | None = None) -> s
     want = t.usable_cpus or t.cores_per_node
     if not want:
         return out
+    wall = float(camp.get("walltime_s") or 0.0)
     low: dict[str, tuple[int, int]] = {}   # block (its job) -> (the fewest CPUs a row saw, its share)
-    for job, workers, nproc in _led(app).nproc_by_block(campaign_id=camp["id"], batch_id=bid):
+    for job, workers, nproc, started in _led(app).nproc_by_block(campaign_id=camp["id"], batch_id=bid):
         share = int(want) // max(1, int(workers or seen or 1))
-        if nproc < share:
+        ended = isinstance(started, int | float) and wall > 0 and float(started) + wall <= _now()
+        if nproc < share and not ended:
             low.setdefault(str(job or "unknown"), (nproc, share))
     if low:
         n, share = min(low.values())

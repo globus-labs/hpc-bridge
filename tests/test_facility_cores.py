@@ -386,8 +386,8 @@ async def test_r4_the_run_time_rule_reads_one_aggregate_never_the_rows(tmp_path,
     app = await _campaign_world(tmp_path, monkeypatch, workers=1, nproc=1)
     cid, s = await _ran_one_row(app, {**FIELD_POOL, "walltime": "00:15:00", "task_walltime_s": 60})
     led = batch.ledger_of(app)
-    assert led.nproc_by_block(campaign_id=cid) == [("22614993", 1, 1)]
-    assert led.nproc_by_block(batch_id=s.batch_id) == [("22614993", 1, 1)]
+    assert [g[:3] for g in led.nproc_by_block(campaign_id=cid)] == [("22614993", 1, 1)]
+    assert [g[:3] for g in led.nproc_by_block(batch_id=s.batch_id)] == [("22614993", 1, 1)]
 
     def no_rows(*_a, **_k):
         raise AssertionError("loaded the rows")
@@ -475,3 +475,99 @@ def test_r6_the_docs_say_a_whole_node_sends_cores_only_where_a_template_renders_
     assert "whose template renders a core count" in skill and "whose template renders a core count" in doc
     assert "On your own endpoint over SSH a whole node sets none" in skill, skill
     assert "hpc-bridge's own endpoint over SSH sends none" in doc, doc
+
+
+# ==== review round 2 (on 5acd8b7 / 735cfa4) ==============================================================================
+# S1. the campaign aggregate searches the campaign's rows by the task table's key, never scans the ledger's history;
+# S2. a block named short stops being named once it has ended;
+# S3. a pool's explicit whole_node: false says nothing more, as the session's does;
+# S4. GPU work is offered only sized partitions with GPUs (none named where there are none).
+
+class _SeenSql:
+    """A ledger connection that records each statement it runs (the statement the code really sends)."""
+
+    def __init__(self, con):
+        self.con, self.seen = con, []
+
+    def execute(self, sql, args=()):
+        self.seen.append((sql, args))
+        return self.con.execute(sql, args)
+
+    def __getattr__(self, name):
+        return getattr(self.con, name)
+
+
+def test_s1_the_campaign_aggregate_searches_by_the_task_key(tmp_path):
+    """Red on 735cfa4: the campaign scope joined on `batch.campaign_id`, which has no index, so SQLite ran `SCAN t`
+    over every task row the ledger ever held on each status('camp-…') — 0.17 s at a 200k-row history, growing with it."""
+    from hpc_bridge.ledger import Ledger
+
+    led = Ledger.open(tmp_path / "state")
+    con = led._con
+    con.execute("begin")
+    for b, camp in (("batch-old", None), ("batch-camp", "camp-x")):
+        con.execute("insert into batch (id, created_at, command, task_walltime_s, state, campaign_id) "
+                    "values (?,?,?,?,?,?)", (b, 1.0, "echo", 60.0, "done", camp))
+        con.executemany("insert into task (batch_id, idx, row_json, state, job_id, workers, nproc) values (?,?,?,?,?,?,?)",
+                        [(b, i, "{}", "done", "77", 1, 1) for i in range(5)])
+    con.execute("commit")
+    led._con = _SeenSql(con)
+    try:
+        assert [g[:3] for g in led.nproc_by_block(campaign_id="camp-x")] == [("77", 1, 1)]
+        sql, args = led._con.seen[-1]
+    finally:
+        led._con = con
+    plan = [str(r[3]) for r in con.execute("explain query plan " + sql, args)]
+    assert not any(d.startswith(("SCAN t", "SCAN task")) for d in plan), plan
+    assert any(d.startswith("SEARCH t") and "INDEX" in d for d in plan), plan
+
+
+async def test_s2_a_block_named_short_stops_being_named_once_it_has_ended(tmp_path, monkeypatch):
+    """Red on 735cfa4: the aggregate covers every row the campaign ever ran, so after one short block every later status
+    repeated "Rows on block(s) X …" long after X had ended. Now named while it may still run (a row of it started less
+    than the pool's walltime ago, as `_held_until` counts a healthy block)."""
+    import time as _time
+
+    from hpc_bridge import batch, pool
+
+    app = await _campaign_world(tmp_path, monkeypatch, workers=1, nproc=1)
+    cid, s = await _ran_one_row(app, {**FIELD_POOL, "walltime": "00:15:00", "task_walltime_s": 60})
+    camp = batch.ledger_of(app).campaign(cid)
+    assert "Rows on block(s) 22614993" in pool._short_words(app, camp)
+    later = _time.time() + float(camp["walltime_s"]) + 1
+    monkeypatch.setattr(pool, "_now", lambda: later)
+    for text in (pool._short_words(app, camp), pool._short_words(app, camp, s.batch_id)):
+        assert "Rows on block(s)" not in text and "22614993" not in text, text
+
+
+async def test_s3_a_pools_explicit_whole_node_false_says_nothing_more_as_the_sessions(tmp_path, monkeypatch):
+    """Red on 735cfa4: on Anvil's unsized `wide`, a pool's `whole_node: false` was told "a row's processes can use 1 CPU,
+    though a block may hold — and bill — the whole node …", while ensure_endpoint_up(whole_node=False) said nothing."""
+    base = {k: v for k, v in FIELD_POOL.items() if k != "whole_node"}
+    app = await _campaign_world(tmp_path, monkeypatch)
+    ask = await _ask(app, {**base, "partition": "wide", "whole_node": False})
+    assert ask.phase == "needs_confirmation", ask
+    assert "a row's processes" not in ask.terms.basis, ask.terms.basis
+    session = await _session(monkeypatch)
+    r = await _ensure_endpoint_up(session, shape="compute", account=ACCOUNT, partition="wide", whole_node=False)
+    assert "A command or row on this block can use" not in (r.notice or ""), r.notice
+
+
+async def test_s4_gpu_work_is_offered_only_sized_partitions_with_gpus(monkeypatch):
+    """Red on 735cfa4: on a GPU partition the way to more CPUs offered "a partition the registry sizes (shared, debug,
+    wholenode)" — none with a GPU. Now only sized partitions with GPUs, and no list where there are none."""
+    from hpc_bridge.models import PartitionShape
+
+    unsized_gpu = {"name": "gpu", "kind": "per_core", "why": "x", "gpus": 4}      # its cores not known to the registry
+    sized_gpu = {"name": "ai", "kind": "per_core", "why": "x", "cores": 96, "memory_gb": 512, "gpus": 4,
+                 "billing": {"cpu": 1.0}}
+    for extra, said in (([unsized_gpu, sized_gpu], ", or a partition the registry sizes (ai)."),
+                        ([unsized_gpu], " without whole_node. ")):
+        entry = _seed("anvil")
+        entry = entry.model_copy(update={"defaults": entry.defaults.model_copy(update={
+            "partitions": [*(entry.defaults.partitions or []), *(PartitionShape(**p) for p in extra)]})})
+        app = await _session(monkeypatch, entry=entry)
+        r = await _ensure_endpoint_up(app, shape="compute", account=ACCOUNT, partition="gpu", whole_node=True)
+        text = r.notice or ""
+        assert "can use 1 CPU of the whole node it bills" in text, text
+        assert said in text and "shared" not in text.split("For more", 1)[1], text

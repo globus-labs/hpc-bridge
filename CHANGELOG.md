@@ -9,9 +9,10 @@ installed plugin only when that version changes); git tags mark releases.
 - **A whole node on a facility endpoint gives its worker the node's cores** (the Anvil field report of 2026-12-09: a
   campaign on `wholenode` ran two exclusive 128-core blocks, 340.9 core-hours, with every row on CPU 0; vault
   `Modules/facility-mep.md`, `pool.md`, `ledger.md`, `handoff.md`, `resources.md`, `terms.md`, `models.md`,
-  `notices.md`; proofs `tests/test_facility_cores.py`, 28 tests on the facilities' published templates and the
-  registry's own entries: the first 16 — 13 red on 440fcd6, 3 guards — and review round 1's 12 — 8 red on the first fix
-  (6f41d67), 2 red on 440fcd6 alone (the SSH refusals the first fix brought), 2 guards).
+  `notices.md`; proofs `tests/test_facility_cores.py`, 32 tests on the facilities' published templates and the
+  registry's own entries: the first 16 — 13 red on 440fcd6, 3 guards —, review round 1's 12 — 8 red on the first fix
+  (6f41d67), 2 red on 440fcd6 alone (the SSH refusals the first fix brought), 2 guards — and review round 2's 4, all red
+  on 735cfa4).
   - **The wire.** parsl's `cores_per_node` is the job's `--cpus-per-task` and `PARSL_CORES`, and SrunLauncher's step
     (the worker pool) is bound to it. Old → new: a whole node — a partition that hands out only whole nodes, or
     `whole_node=True` — was sent `exclusive: true` and no core count, so Anvil's template rendered its
@@ -35,13 +36,17 @@ installed plugin only when that version changes); git tags mark releases.
     `CampaignTerms` (a format change; `handoff.usable_cpus`, the rendered `cores_per_node` on Slurm), said in the terms
     line with the way to more ("A command or row on this block can use 1 CPU of the whole node it bills: its worker
     gets cores_per_node 1 (Slurm --cpus-per-task=1) … For more, ask for cores=N (the CPUs the work needs) without
-    whole_node, or a partition the registry sizes (shared, debug, wholenode).") and in a facility campaign's basis. A
+    whole_node, or a partition the registry sizes (shared, debug, wholenode)."; for GPU work only sized partitions with
+    GPUs, none named where there are none) and in a facility campaign's basis (not for a size the pool asked where the
+    partition decides — `cores`, `memory_gb` or `whole_node: false` — as the session's terms say nothing there). A
     facility campaign's `workers_per_node` is the workers parsl runs, at most one per such CPU (`handoff.workers_of`):
     old 128 (the template's max_workers_per_node) → new 1 where its worker gets 1 CPU.
   - **At run time:** a campaign's status and its batch's name a block that reports fewer workers
     (`PARSL_WORKER_COUNT`) than its terms said, or where a row saw fewer CPUs at its start (`nproc`) than its share of
     the terms' CPUs, ⌊CPUs ÷ its block's workers⌋ — a template that pins each worker to its own CPUs (Polaris's
-    `cpu_affinity`) gives a row only its share (`pool._short_words`, one aggregate per call: `Ledger.nproc_by_block`).
+    `cpu_affinity`) gives a row only its share (`pool._short_words`, one aggregate per call by the task table's key:
+    `Ledger.nproc_by_block`, never the rows nor the ledger's whole history), and only while the block may still run (a
+    row of it started less than the pool's walltime ago).
     Old → new: nothing said (the field report took the idle node for slow Lustre reads) → "Its blocks report 1 worker
     (PARSL_WORKER_COUNT), not the 128 its terms said …" and "Rows on block(s) 22614993 can use fewer CPUs than their
     terms said: a row saw 1 CPU at its start (nproc), where its share of the 128 the terms said is 128 …", with

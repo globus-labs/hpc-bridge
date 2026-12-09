@@ -97,10 +97,16 @@ Same tool, same pool keys; `gpus` there pins one worker per GPU.
   workers on 128 CPUs, `nproc` 42 = ⌊128/3⌋ (review round 1: `nproc` × workers had called that a shortfall). The
   field report's block, 1 worker with `nproc` 1 against 128, is named. **Not named:** workers sharing a step bound
   below its `--cpus-per-task` (a launcher override, `srun --cpu-bind` or `-c` of a template's own): each sees more
-  than its share, so the rule cannot tell; there the terms' own `usable_cpus` is the only defence. It reads one
-  aggregate per call (`Ledger.nproc_by_block`: the fewest `nproc` per block and worker count), never the rows (review
-  round 1: `select *`, tails included, on every status call — 1.1–2.1 s at 200,000 rows against 0.3–0.4 s). Any
-  campaign, SSH ones included.
+  than its share, so the rule cannot tell; there the terms' own `usable_cpus` is the only defence. A block is named
+  only while it may still run — a row of it started less than the pool's walltime ago, the notion `_held_until` uses
+  for a healthy block (review round 2: one short block was named on every later status, long after it had ended). It
+  reads one aggregate per call (`Ledger.nproc_by_block`: the fewest `nproc` and the latest start per block and worker
+  count), never the rows (review round 1: `select *`, tails included, on every status call — 1.1–2.1 s at 200,000 rows
+  against 0.3–0.4 s). Any campaign, SSH ones included.
+- **The basis's usable CPUs** (`_usable_words`) follow the session's rule ([[notices]] `_usable_cpus_sentence`): said
+  for a whole node whose worker gets fewer than its cores, or a block the template sizes that may be a whole node;
+  not for a slice, nor a size the pool asked where the partition decides — `cores`, `memory_gb`, or an explicit
+  `whole_node: false` (review round 2: that one had been said in the pool's basis and not in the session's terms).
 - **The stop:** no channel (`channel_for` → None). `cancel(…, "abort")` is refused by name; `cancel(…, "drain")`
   (`_drained_facility`) pauses admission and answers `draining`, never `down`, with `blocks_left` from the rows' own
   reports (`_left_facility`: each job's latest end is its first row's start + the walltime; the user's own

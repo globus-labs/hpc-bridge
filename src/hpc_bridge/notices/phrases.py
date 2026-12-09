@@ -120,12 +120,14 @@ def personal_route_pointer(app: AppCtx) -> str:
     return f"Your own endpoint over SSH lifts these limits: {how} — a switch the user confirms first."
 
 
-def more_cpus_clause(app: AppCtx, n: int, partition: str | None, *, whole: bool, arg: str) -> str:
+def more_cpus_clause(app: AppCtx, n: int, partition: str | None, *, whole: bool, arg: str, gpus: bool = False) -> str:
     """Why a block's worker gets only `n` CPUs (`usable_cpus` below what the block holds) and how to get more, as a
     clause (no capital, no full stop): the partition's MaxCPUsPerNode; a facility template that sets its own core count
     (no cores_per_node hpc-bridge can send); else a node the registry does not size, where a whole node is sent no core
     count and the template's default applies — ask for `arg` (cores=N, a pool's cores: N), or a partition the
-    registry sizes. `whole`: whole_node was asked (the way out drops it)."""
+    registry sizes. `whole`: whole_node was asked (the way out drops it). Where the block asks for GPUs (`gpus`) or
+    the partition has them, only sized partitions with GPUs are offered, and none is named if there are none (review
+    round 2: a GPU partition was offered `shared, debug, wholenode`)."""
     from .. import resources
     from ..terms import queue_word
 
@@ -138,7 +140,8 @@ def more_cpus_clause(app: AppCtx, n: int, partition: str | None, *, whole: bool,
     takes = getattr(fac, "takes_size_key", None)
     if callable(takes) and not takes(resources.CORES):
         return "the facility's template sets that count itself, and hpc-bridge cannot send another"
-    sized = [p.name for p in parts if p.cores and p.name != partition]
+    gpu_work = gpus or (shape is not None and bool(shape.node_gpus))
+    sized = [p.name for p in parts if p.cores and p.name != partition and (bool(p.node_gpus) or not gpu_work)]
     return (f"for more, ask for {arg} (the CPUs the work needs){' without whole_node' if whole else ''}"
             + (f", or a {word} the registry sizes ({', '.join(sized[:6])})" if sized else ""))
 

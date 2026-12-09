@@ -147,7 +147,7 @@ def _usable_cpus_sentence(app: AppCtx, t: BlockTerms) -> str:
         held = " of the whole node it bills"
     else:
         held = ", though the block may hold — and bill — the whole node"
-    more = more_cpus_clause(app, n, t.queue, whole=bool(t.whole_node), arg="cores=N")
+    more = more_cpus_clause(app, n, t.queue, whole=bool(t.whole_node), arg="cores=N", gpus=bool(t.gpus_per_node))
     return (f"A command or row on this block can use {n} CPU{'' if n == 1 else 's'}{held}: its worker gets "
             f"cores_per_node {n} (Slurm --cpus-per-task={n}), shared by everything running at once; `nproc` at a row's "
             f"start shows it. {more[:1].upper()}{more[1:]}. ")
