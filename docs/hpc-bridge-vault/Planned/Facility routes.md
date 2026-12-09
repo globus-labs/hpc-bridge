@@ -1,0 +1,112 @@
+# Facility routes: the facility's endpoint, or your own
+
+> [!abstract] In one line
+> A registry entry can offer two routes into one facility: the facility's own multi-user endpoint (no SSH, compute only) and a personal endpoint hpc-bridge stands up over SSH (everything works). The agent proposes a route from what the user wants to do, and the user confirms. Decided 2026-12-08 (maintainer); being built on branch `feat/facility-routes`.
+
+## Why
+
+A campaign on Anvil's multi-user endpoint (2026-12-08) could not be managed. It could not list or cancel its pool's blocks. The cause is the route, not the campaign:
+
+- **Every facility multi-user endpoint we know is compute-only, by design.** The facility's schema refuses a `LocalProvider` block, because its user endpoints run on the login node with no memory limit ([[facility-mep]]: `supported_shapes = ("compute",)`). With no login shape ([[context]] `_has_login_shape`):
+  - Jobs mode is refused (`jobs.submit_job`, reason `mep`).
+  - A campaign's pool is drain-only: nothing can read or end its blocks (`pool._facility_plan`, `pool.channel_for`).
+  - A swarm can't start (`swarm.open_swarm`, `no_login_shape`).
+  - Discovery that is free elsewhere (`sinfo`, balances) runs on a billed block.
+  - A stop drains and never cancels (`server._stop_mep`).
+- **Four of the five registry entries are multi-user endpoints only:** Polaris, Anvil, Delta and globus-labs. Only Expanse is reached over SSH. On 2026-09-04 the registry was set to prefer the facility endpoint ([[V1 release]], "Registry shape"), and Anvil's SSH entry was retired. It is kept as `tests/catalog_fixtures/anvil-ssh.yaml`.
+- **What a facility endpoint gives:** no SSH (no keys, no MFA), a template the facility maintains, and identity mapping. That is the right route for quick compute.
+
+## Decisions (maintainer, 2026-12-08)
+
+- **D1. Keep the registry.** Removing it was considered. Its curated facts (partitions and billing, template key maps, worker pins, account hints) are costly to find again, and it already acts as a cache in front of discovery ([[Discovery channel model]]).
+- **D2. Up to two routes per facility:** `facility` (its multi-user endpoint) and `personal` (an endpoint hpc-bridge stands up over SSH). What a route can do comes from its shapes, never from a hand label. There is no "good" or "badly configured" endpoint list. A facility endpoint that ever offers a login shape is a full route with no registry change ([[Facility self-description via Compute]]).
+- **D3. Propose by intent.** The agent proposes a route from what the user asked to do: campaigns, jobs or swarms → personal; quick compute → facility. It says why in one line, and the user confirms.
+- **D4. On a facility endpoint, say the limit up front.** Campaigns still run, drain-only, with the limit in their terms and the personal route named. Jobs and swarms are refused with the same pointer.
+- **D5. No login-node policy field.** Recording each facility's login-node rules (Expanse forbids workflow tools there) was proposed and declined: it stays the user's responsibility.
+- **D6. First personal routes: Anvil, Delta and Polaris,** proven live with free checks only. A billed compute check comes later, with the maintainer's OK.
+
+## Design
+
+### The entry
+
+Today an entry may set both `compute_mep_uuid` and `ssh_host` (`catalog/entry.py` `_reachable` allows it), but `binding._facility_from_entry` always builds the facility endpoint from it. Nothing reaches its SSH side.
+
+The change: an entry whose top-level fields describe the facility endpoint may also carry a `personal:` block, the SSH route:
+
+```yaml
+- id: anvil
+  compute_mep_uuid: 5aafb4c1-…           # the facility route, as today
+  compute: {scheduler: slurm, env_setup: '… worker-side …', endpoint_name: anvil-mep}
+  defaults: {partition: shared, walltime: "00:15:00", partitions: [...]}
+  personal:                               # the personal route: an endpoint hpc-bridge stands up over SSH
+    ssh_host: anvil.rcac.purdue.edu
+    auth_method: ssh-key
+    allocation: {command: mybalance, parser: mybalance}
+    compute: {scheduler: slurm, interface: ib0, env_setup: '… source {venv}/bin/activate', scratch_root: '/anvil/scratch/{user}/.hpc-bridge'}
+    defaults: {partition: debug, walltime: "00:30:00"}   # merged over the entry's; partitions inherited
+    verified_on: 2026-12-…                # the free check's date
+```
+
+- `CatalogEntry.route("personal")` returns a plain single-route entry: `compute_mep_uuid` empty, the block's fields in place, and `defaults` merged over the entry's.
+- Everything downstream sees one route, exactly as today: `_facility_from_entry`, the validators, `profile_from_catalog_entry`, `catalog/health.py`, and `earlier._facility` (which rebuilds from the recorded entry).
+- The personal route's entry has an id of its own (`anvil-personal`). Ledgers, envelopes, spend and the endpoint name (`hpc-bridge-anvil-personal`) never mix the two routes, just as when they were separate entries.
+- An entry reached only over SSH (Expanse) keeps its top-level `ssh_host` and is a single personal route.
+
+### Choosing a route
+
+- **`connect_facility(facility=…, route="facility" | "personal")`.**
+  - On a facility with two routes and no `route`, it answers `choose_route` before anything is done, login gate included. The answer lists both routes with what each can do and what it needs, plus the rule (D3): propose from what the user wants, and ask once.
+  - A facility with one route connects as today.
+  - A route that isn't there is refused, naming the ones that are.
+- **Within the personal route, the reuse ladder is unchanged:** our online endpoint before any SSH, then the bootstrap ([[Endpoint reuse and MEP integration]] tiers 2–3). Tier 1 (the facility's endpoint) is now a route the user picks, not a rung above the others.
+- **Switching routes is a rebind,** as switching facility is. A campaign stays on the endpoint it started on.
+
+### What `list_facilities` shows
+
+Each summary has `routes`: one item per route, with `route`, `can` (what works there, from its shapes) and `needs` (today's `access_note`). This replaces `access` and `access_note` (no backward compatibility; the format change goes in the CHANGELOG).
+
+### The limit up front (D4)
+
+One helper, in [[notices]], gives the pointer on a facility endpoint. When the bound facility has a personal route, it names it: "your own endpoint over SSH does this: `connect_facility('anvil', route='personal')`". When it has none, it says to bring the cluster as your own (`connect_facility(ssh_host=…)`). It is used by:
+- the facility route's connect notice;
+- a campaign's terms there (`pool._facility_plan`) and its abort refusals;
+- `submit_job`'s `mep` refusal, replacing its ALCF line;
+- `open_swarm`'s `no_login_shape` refusal;
+- `login_shell` and `warmth._shape_reject`.
+
+### What the agent is taught
+
+`skills/driving-hpc/SKILL.md` gets a short "Choosing a route" section (D3), and its stale campaign line ("a facility multi-user endpoint refuses it") is corrected. `commands/hpc-connect.md` step 2 is updated to match.
+
+## Registry data and the live checks (D6)
+
+| Facility | Personal route from | Sign-in | Free check |
+|---|---|---|---|
+| Anvil | the retired entry `tests/catalog_fixtures/anvil-ssh.yaml`, refreshed by the probe | SSH key | bootstrap; `sinfo`, `mybalance`; teardown |
+| Delta | nothing on file: discovered by the login-node probe (`connect_facility(ssh_host=…)`) | Duo, in the user's terminal (ControlMaster) | bootstrap; `sinfo`; teardown |
+| Polaris | the probe; the PBS fixtures in `tests/` are test doubles, not known-good | MobilePASS+, in the user's terminal; needs a `polaris` SSH alias like Aurora's | bootstrap; `qstat -Q`; teardown |
+
+- **Nothing is billed:** no block starts.
+- **The check is run by hand.** `agentic/registry_reprove.py` refuses SSH entries, since it needs the user's credentials. The check's date goes in `personal.verified_on`.
+- **Allocation listings stay where a parser exists:** Anvil's `mybalance`. Polaris's `sbank` and Delta's listing are follow-ups.
+- **Publishing the index is outward-facing.** The seeds are ingested after merge, with the maintainer's OK.
+
+## Out of scope
+
+- Login-node policy (D5).
+- A billed compute check on the personal routes.
+- Moving a running campaign between routes.
+- Personal routes for Expanse (already one) and globus-labs (a testbed).
+
+## Docs to update when built
+
+- [[Facility catalog]], including its stale index box (`purdue:anvil ← anvil.yaml (SSH-bootstrap…)`).
+- [[MEP & templated endpoints]] and [[Discovery today]].
+- [[V1 release]]: the 2026-09-04 "Registry shape" decision is superseded.
+- [[Endpoint reuse and MEP integration]]: the ladder.
+- [[Discovery channel model]]: "a MEP entry … carries no `ssh_host`".
+- `docs/adding-a-facility.md`: it calls `anvil.yaml` an SSH entry.
+- The `anvil.yaml` header comment, and `tests/test_catalog_bundled.py::test_default_bundled_catalog_has_anvil_as_its_multi_user_endpoint`.
+
+## See also
+[[Facility catalog]] · [[facility-mep]] · [[connect]] · [[binding]] · [[Endpoint reuse and MEP integration]] · [[V1 release]] · [[Discovery channel model]] · [[Batch and swarm execution]] · [[Agent swarms]]
