@@ -1,20 +1,12 @@
 # hpc-bridge — handoff (state of the repo)
 
-_Snapshot: 2026-12-08. `main` carries **plugin 0.1.31**: the fixes from the Aurora swarm pilot of 2026-12-08 (Phase 5: three jobs, 2.2 NH; mailbox takeover, the dead-man switch and an Antigravity `/swarm` proven live). In it:
-- An envelope counts only what may have run while it was open, cut on the scheduler's own clock. On PBS the window applies only when a running job proves the timezone. Excluded and known ids are compared by base id (#298).
-- The swarm pilot's findings (#297):
-  - every billed path refuses at once while a swarm is open, a hand submit included;
-  - `swarm.close` is logged once and `swarm.release` per handle;
-  - commands end with their job;
-  - give-backs are worded truthfully.
-- Values an agent supplies are checked where they enter (#300):
-  - no NaN, infinite or absurd cap gets past the cap check or `HPC_BRIDGE_ENVELOPE_MAX`;
-  - a facility name can't fake rows on the approval screen;
-  - costs are told rounded up.
-- `hpc-bridge confirm` is a styled Rich screen: the terms in a panel, the Globus checks as ✔/✘ rows, nothing from the agent able to restyle or hide it (#295).
-- The test suite runs in parallel with pytest-xdist: locally about 18 min → about 2 min, CI about 33 → about 12 min. Tests never touch the real `~/.hpc-bridge/cm` (#296).
+_Snapshot: 2026-12-09. `main` carries **plugin 0.1.32**. In it:
+- **Facility routes** (#305): one registry entry offers the facility's own endpoint and, where curated, a personal one over SSH. `connect_facility` asks which (`choose_route`), proposing by intent. A facility endpoint says its limits up front (compute only; a stop drains; campaigns drain-only; Jobs and swarms refused) and names the personal route. `list_facilities` answers `routes` in place of `access`/`last_validated`. Anvil's personal route was proven live on 2026-12-08.
+- The submit reading catches what bash runs: unquoted here-document bodies, `$'…'`, coproc, shells fed on stdin, more wrappers, `$(…)` to its real close, and arithmetic as bash counts it. The swarm doors refuse what can't be read (#304).
+- A swarm's give-back reads its node again before it signals; a retired handle answers by the swarm's state; a closing swarm's sent commands can be polled (#302).
+- The unit tier holds under heavy load: wall-clock tests made deterministic (#303).
 
-The move to Academy's next release, which drops the listen stopgap, is issue #274. Releases are tagged (annotated, on each release commit): **`v0.1.21`–`v0.1.30`**, and **`v0.1.31`** on this release's commit once it merges; before them, `v0.1.20-beta.1`. 0.1.30 carried: `session_spend` in node-hours with its unit named, and evidence kept per block (#291); one list of the commands that may still run, with a stop on an offline endpoint releasing nothing (#293); a stop that asks ONE read-only question before it acts, and `teardown_endpoint(jobs=)` (#292); never `down` while our work bills (#287, #288); one envelope for jobs and campaigns, and `HPC_BRIDGE_ENVELOPE_MAX` failing closed (#278, #284); the free sweep's and wording fixes (#289, #290); the swarm cells in the fake-cluster sweep (#285); and refactors (#279–#283, #286). The repository is **`globus-labs/hpc-bridge`**. Design rationale
+The move to Academy's next release, which drops the listen stopgap, is issue #274. Releases are tagged (annotated, on each release commit): **`v0.1.21`–`v0.1.31`**, and **`v0.1.32`** on this release's commit once it merges; before them, `v0.1.20-beta.1`. 0.1.31 carried the Aurora swarm pilot's fixes (2026-12-08): an envelope counts only what may have run while it was open (#298); every billed path refuses at once while a swarm is open, and the pilot's other findings (#297); values an agent supplies checked where they enter (#300); a styled `hpc-bridge confirm` screen (#295); and the suite in parallel with pytest-xdist (#296). The repository is **`globus-labs/hpc-bridge`**. Design rationale
 lives in `docs/hpc-bridge-vault/`; this file is the live state + how-to-run + gotchas on top._
 
 ## TL;DR
@@ -44,8 +36,8 @@ covered a personal route: `proven` is per route). Every limit a facility endpoin
 (`notices.phrases.personal_route_pointer`). The Anvil seed's personal route (from the retired SSH entry) was proven by
 the free live check of 2026-12-08 (`verified_on`). **Pending:** Delta's and Polaris's personal routes (probes under a
 name of your own, since a registry id reaches the registry's entry; Polaris needs the maintainer's second
-MobilePASS+ passcode, Delta's NCSA Duo is paused); the ingest of Anvil's personal route after merge and release (the
-maintainer's OK). Design, as-built and the live record: vault `Planned/Facility routes.md`; proofs
+MobilePASS+ passcode, Delta's NCSA Duo is paused); the ingest of Anvil's personal route once 0.1.32 is tagged (the
+maintainer's OK, 2026-12-09). Design, as-built and the live record: vault `Planned/Facility routes.md`; proofs
 `tests/test_facility_routes.py`.
 
 ## Swarm phase 4: the swarm cells in the fake-cluster sweep (2026-12-06, branch `harness/swarm-cells`) — all ten OK live on the `aurora` stack

@@ -118,6 +118,38 @@ def test_pbs_queues_are_classified_by_node_sharing_and_default_place():
     assert resources.classify_pbs(queues=["q"], nodes=[], queue_attrs=[], server_attrs=[])[0].kind is None
 
 
+def test_a_pbs_queues_node_is_its_typical_node_and_its_gpu_nodes_still_count():
+    # The live Polaris probe of 2026-12-08 read the smallest of ANY node (3 GPUs on 4-GPU nodes) and checked a request
+    # against the largest (7). A queue of CPU and GPU nodes (Derecho's `main`-like: CPU nodes print no ngpus) reads as
+    # its typical node; a request is checked against its typical GPU node; the largest of any node stays for the bill.
+    # Two counts as common as each other: the smaller is the typical one.
+    parts = resources.classify_pbs(
+        queues=["main", "two"],
+        nodes=["2488|128|256gb||default_shared|", "80|64|512gb|4|default_shared|", "1|64|512gb|3|default_shared|",
+               "1|32|512gb|8|default_shared|", "1|64|256gb|4|default_shared|two", "1|64|256gb|8|default_shared|two"],
+        queue_attrs=[], server_attrs=[])
+    p = {x.name: x for x in parts}
+    main = p["main"]
+    assert (main.cores, main.memory_gb, main.gpus, main.node_gpus, main.max_gpus_per_node) == (128, 256.0, 0, 4, 8)
+    assert main.nodes == 2570
+    assert resources.refusal({resources.GPUS: 4}, main, named=[resources.GPUS], word="queue") is None
+    assert "(4 GPUs)" in resources.refusal({resources.GPUS: 5}, main, named=[resources.GPUS], word="queue")
+    assert (p["two"].gpus, p["two"].node_gpus, p["two"].max_gpus_per_node) == (4, 4, 8)
+
+
+def test_a_whole_pbs_node_bills_the_largest_nodes_gpus_never_the_typical_ones():
+    # Review round 1 of the typical-node fix: a whole node bills all its GPUs, so on a queue of 76 four-GPU nodes and 4
+    # eight-GPU nodes a whole-node block's terms count 8 (it may land on one), while a request and the row fit read the
+    # typical GPU node, 4 (2451210 counted 4 in the bill: the terms understated it).
+    q = resources.classify_pbs(queues=["mix"], nodes=["76|64|512gb|4|force_exclhost|", "4|64|512gb|8|force_exclhost|"],
+                               queue_attrs=[], server_attrs=[])[0].model_copy(update={"billing": {"gpu": 1.0}})
+    block = resources.effective({NODES: 1}, q, channel="ssh")
+    assert block.whole_node is True
+    assert resources.charge(block, q, 3600) == (8.0, "8 GPUs × 1 h")
+    assert (q.gpus, q.node_gpus, q.max_gpus_per_node) == (4, 4, 8)
+    assert "(4 GPUs)" in resources.refusal({resources.GPUS: 8}, q, named=[resources.GPUS], word="queue")
+
+
 def test_a_pbs_probe_reaches_the_proposal():
     text = "\n".join([
         "HPCB_PROBE_BEGIN", "USER=u", "HOME=/home/u", "SCHED=pbs", "QUEUE=debug", "QUEUE=prod",
