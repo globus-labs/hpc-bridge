@@ -275,9 +275,10 @@ installed plugin only when that version changes); git tags mark releases.
   wrapper's launch noise (E6, with a test of its fold-in path: `test_e6_bashs_own_words_at_the_launch_still_reach_the_
   result`) and the render watch's psutil error. No tolerance was widened except where its reference moved with it: the
   memory kill's bound, timed from the hog's taking its memory; the canary's, against an unhung canary started beside
-  it; R2's wall bound, now twice its arithmetic beside an exact ledger of the waits the wrapper made. Review round 1
-  mutated the code each rewrite claims (a span restarted per row, a 12 s `perl` wait, a reads' budget 2 s longer, the
-  launch's words dropped): each restored test fails on its mutant.
+  it; R2's wall bound, now twice its arithmetic beside an exact ledger of the waits the wrapper made. Mutants checked
+  in review: a span restarted per row and a 12 s `perl` wait fail the chunk-span and R2 tests; the launch's words
+  dropped fails the new E6 test. A reads' budget 2 s longer is caught only by the kill test, and not every time (3 of
+  4 runs); the bounds before this change didn't catch it reliably either.
   - The spend figure on a running clock, now bracketed like the three above: P1's busy answer
     (`test_p1_a_busy_session_says_the_spend_its_block_is_billing`, 1e-6 of a read after the call: 3.6 ms of one
     node) and the two early-answer guards (`test_every_early_answer_says_the_sessions_real_spend`,
@@ -325,7 +326,7 @@ installed plugin only when that version changes); git tags mark releases.
     waits is what a loaded machine stretched (15.6 s of sleeps, 20.3 s held).
   - The canary's hung reads (`test_r2_3_*`, and `test_9_*` of the same shape: 7 s and 6.5 s of a whole canary, which
     took 2.2 s with nothing hung at a load of 60): what the hung read adds to the canary's own time, beside an unhung
-    one started with it, is held to `CANARY_READS_S` + 2.5 s (about 4.1–4.8 s, idle or loaded); both take `python`
+    one started with it, is held to `CANARY_READS_S` + 2.5 s (about 4.1–5.0 s measured, idle or loaded); both take `python`
     from a stub that answers at once. Its slow but
     healthy reads (`test_r3_2_the_canary_reads_qstat_once_and_keeps_every_fact_of_a_slow_one`, and
     `test_r2_2_the_canary_reads_a_slow_but_healthy_qstat_inside_its_walltime` of the same shape): what the slow
