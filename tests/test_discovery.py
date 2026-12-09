@@ -417,22 +417,50 @@ def test_the_pbs_probe_counts_every_node_of_a_large_cluster(tmp_path):
 
 def test_a_few_odd_nodes_do_not_set_a_pbs_queues_gpus(tmp_path):
     # The live Polaris probe of 2026-12-08: every queue came back gpus=3, max_gpus_per_node=7 on 4-GPU nodes — the
-    # smallest and the largest ngpus of ANY node serving it — and a request was checked against 7. The odd nodes here
-    # stand in for whatever Polaris had (its pbsnodes listing was not kept): two showing 3 GPUs, one showing 7, among
-    # 558 ordinary ones. The queue's node is its typical node, and a request is checked against its typical GPU node;
-    # the largest of any node (7) stays only for what a whole node may bill.
+    # smallest and the largest ngpus of ANY node serving it — and a request was checked against 7. The queue's node is
+    # its typical node, and a request is checked against its typical GPU node (#308). The live read of 2026-12-09 named
+    # the odd nodes: two compute nodes showing 3 GPUs are `offline` (GPU faults), and the 7 is a LOGIN node PBS lists,
+    # `state-unknown,down`. A node that can't run a job shapes no queue — not even the bill's largest GPU count — and
+    # is not counted in its size; a busy node still is.
     node = _PBS_NODE.replace("sharing = default_excl", "sharing = force_exclhost")
-    odd = {7: node.replace("ngpus = 4", "ngpus = 3").replace("state = free", "state = offline"),
-           300: node.replace("ngpus = 4", "ngpus = 3"), 452: node.replace("ngpus = 4", "ngpus = 7")}
-    (tmp_path / "nodes.txt").write_text("".join(odd.get(i, node).format(n=f"x{3000 + i}c0s1b0n0") for i in range(561)))
+    offline = node.replace("ngpus = 4", "ngpus = 3").replace("state = free", "state = offline")
+    odd = {7: offline, 300: offline, 10: node.replace("state = free", "state = job-busy"),
+           11: node.replace("state = free", "state = job-exclusive"),
+           12: node.replace("state = free", "state = resv-exclusive")}
+    login = (node.replace("ngpus = 4", "ngpus = 7").replace("state = free", "state = state-unknown,down")
+             .replace("     sharing = force_exclhost\n", "").format(n="login-03"))
+    nodes = "".join(odd.get(i, node).format(n=f"x{3000 + i}c0s1b0n0") for i in range(560))
+    (tmp_path / "nodes.txt").write_text(nodes[:len(nodes) // 2] + login + nodes[len(nodes) // 2:])
     out = _probe_with(tmp_path, {"qsub": "true", "pbsnodes": f'cat "{tmp_path}/nodes.txt"', "qstat": _QSTAT_Q})
-    draft, _ = parse_probe(out, ssh_host="polaris")
+    draft, notes = parse_probe(out, ssh_host="polaris")
     prod = {p.name: p for p in draft.partitions or []}["prod"]
-    assert (prod.gpus, prod.node_gpus, prod.max_gpus_per_node) == (4, 4, 7)
-    assert (prod.nodes, prod.cores, prod.memory_gb, prod.kind) == (561, 64, 503.2, "whole_node")   # all still counted
+    assert (prod.gpus, prod.node_gpus, prod.max_gpus_per_node) == (4, 4, 4)
+    assert (prod.nodes, prod.cores, prod.memory_gb, prod.kind) == (558, 64, 503.2, "whole_node")   # 561 listed, 3 out
     gpus = {resources.GPUS: 5}
     assert "more than a node of queue 'prod' has (4 GPUs)" in resources.refusal(gpus, prod, named=[resources.GPUS],
                                                                                   word="queue")
+    billed = prod.model_copy(update={"billing": {"gpu": 1.0}})   # a whole node bills its GPUs: 4, never the login's 7
+    assert resources.charge(resources.effective({resources.NODES: 1}, billed, channel="ssh"), billed, 3600) == (
+        4.0, "4 GPUs × 1 h")
+    assert not any("`pbsnodes -a`" in n for n in notes), notes   # some nodes out is the usual day: no note
+
+
+def test_a_pbs_listing_with_every_node_down_shapes_no_queue(tmp_path):
+    # An outage or a maintenance window: no node PBS lists can run a job. No queue takes a shape or a size from them,
+    # nothing is refused against a node that isn't there, and the proposal says why. Each state the probe leaves out,
+    # the documented `<state>, <state>` spelling of a combination too.
+    states = ["down", "offline", "state-unknown,down", "job-busy, offline", "stale", "unresolvable", "maintenance",
+              "unknown"]
+    (tmp_path / "nodes.txt").write_text("".join(_PBS_NODE.replace("state = free", f"state = {s}").format(
+        n=f"x{3000 + i}c0s1b0n0") for i, s in enumerate(states)))
+    out = _probe_with(tmp_path, {"qsub": "true", "pbsnodes": f'cat "{tmp_path}/nodes.txt"', "qstat": _QSTAT_Q})
+    draft, notes = parse_probe(out, ssh_host="polaris")
+    prod = {p.name: p for p in draft.partitions or []}["prod"]
+    assert (prod.kind, prod.nodes, prod.cores, prod.memory_gb, prod.gpus, prod.max_gpus_per_node) == (None,) * 6
+    assert resources.refusal({resources.GPUS: 4, resources.NODES: 2}, prod, named=[resources.GPUS, resources.NODES],
+                             word="queue") is None
+    said = [n for n in notes if "`pbsnodes -a`" in n]
+    assert len(said) == 1 and "none of the 8 nodes" in said[0] and "can run a job" in said[0], notes
 
 
 def test_a_pbsnodes_listing_cut_short_is_not_read_as_the_whole_cluster(tmp_path):

@@ -1138,27 +1138,43 @@ def _most_nodes(pairs: Iterable[tuple[int, Any]]) -> Any:
     return max(tally, key=lambda v: (tally[v], -v)) if tally else None
 
 
+def _pbs_node_rows(nodes: Iterable[str]) -> list[list[str]]:
+    """The probe's `count|ncpus|mem|ngpus|sharing|queue|out` rows as columns, a missing one empty."""
+    rows = []
+    for line in nodes:
+        cols = [c.strip() for c in line.split("|")]
+        if len(cols) >= 5 and cols[0].isdigit() and int(cols[0]) > 0:
+            rows.append(cols + [""] * (7 - len(cols)))
+    return rows
+
+
+def pbs_node_counts(nodes: Iterable[str]) -> tuple[int, int]:
+    """Of the nodes `pbsnodes -a` listed (the probe's rows, as `classify_pbs` takes them): how many can run a job, and
+    how many it listed."""
+    rows = _pbs_node_rows(nodes)
+    return sum(int(r[0]) for r in rows if not r[6]), sum(int(r[0]) for r in rows)
+
+
 def classify_pbs(*, queues: Iterable[str], nodes: Iterable[str], queue_attrs: Iterable[str],
                  server_attrs: Iterable[str]) -> list[PartitionShape]:
     """Each PBS queue the probe saw, as a PartitionShape:
-    - `nodes`: `pbsnodes -a` summarised as `count|ncpus|mem|ngpus|sharing|queue` rows, one per node shape
-      (resources_available.*, the node's `sharing` and the queue it is tied to, if any) — the queue's node is its
-      typical node: the cores, memory and GPUs most of the nodes serving it have (a node with no ngpus has none), so a
-      few odd nodes never set it (the live Polaris probe of 2026-12-08: every queue read 3 GPUs from the smallest of
-      any node, on 4-GPU nodes, and a request was checked against 7, the largest); `gpu_node_gpus` is what most of its
-      GPU nodes have — what a request is checked and rows are fitted against (a queue of CPU and GPU nodes still names
-      its GPU nodes') — and `max_gpus_per_node` the largest of any node, what a whole node may bill; the count of all
-      of them is its size;
+    - `nodes`: `pbsnodes -a` summarised as `count|ncpus|mem|ngpus|sharing|queue|out` rows, one per node shape
+      (resources_available.*, the node's `sharing`, the queue it is tied to, if any, and `out`: the state that keeps
+      those nodes from running a job — down, offline, `state-unknown,down`… — empty for nodes that can; the probe's
+      awk decides it). Only the nodes serving the queue that can run a job shape it: a queue whose own nodes all can't
+      borrows nothing from the untied ones (the live Polaris read of 2026-12-09: a login node PBS lists as down showed
+      7 GPUs, and two offline compute nodes 3). The queue's node is its typical node: the cores, memory
+      and GPUs most of those nodes have (a node with no ngpus has none), so a few odd nodes never set it (the live
+      Polaris probe of 2026-12-08: every queue read 3 GPUs from the smallest of any node, on 4-GPU nodes, and a request
+      was checked against 7, the largest); `gpu_node_gpus` is what most of its GPU nodes have — what a request is
+      checked and rows are fitted against (a queue of CPU and GPU nodes still names its GPU nodes') — and
+      `max_gpus_per_node` the largest of any of them, what a whole node may bill; their count is its size;
     - `queue_attrs`: `qstat -Qf` rows as `queue|attribute|value` (resources_default.place, resources_max.ncpus/nodect/
       ngpus); `server_attrs`: `qstat -Bf` rows as `attribute|value` (the server's resources_default.place).
     Whole-node: every node serving the queue is `force_excl` / `force_exclhost`. Per-core otherwise — and where the
     queue's (or server's) default place is exclusive, or the nodes are `default_excl`, a slice must ask to share
-    (`place`: free:shared). Not known without node rows."""
-    node_rows = []
-    for line in nodes:
-        cols = [c.strip() for c in line.split("|")]
-        if len(cols) >= 5 and cols[0].isdigit() and int(cols[0]) > 0:
-            node_rows.append(cols + [""] * (6 - len(cols)))
+    (`place`: free:shared). Not known without a node that can run a job."""
+    node_rows = _pbs_node_rows(nodes)
     qattrs: dict[str, dict[str, str]] = {}
     for line in queue_attrs:
         cols = [c.strip() for c in line.split("|", 2)]
@@ -1171,8 +1187,8 @@ def classify_pbs(*, queues: Iterable[str], nodes: Iterable[str], queue_attrs: It
             sattrs[cols[0]] = cols[1]
     out: list[PartitionShape] = []
     for q in dict.fromkeys(x.strip() for x in queues if x.strip()):
-        tied = [r for r in node_rows if r[5] == q]
-        serving = tied or [r for r in node_rows if not r[5]]
+        listed = [r for r in node_rows if r[5] == q] or [r for r in node_rows if not r[5]]   # tied to it, else untied
+        serving = [r for r in listed if not r[6]]   # of those, the nodes that can run a job
         attrs = qattrs.get(q, {})
         place = (attrs.get("resources_default.place") or sattrs.get("resources_default.place") or "").lower()
         kind: Literal["per_core", "whole_node"] | None = None

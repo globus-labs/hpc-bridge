@@ -76,7 +76,11 @@ def _skipped_note(steps: list[str]) -> str | None:
 
 # One batched probe. Each command is guarded so one failure can't abort the sweep; output is framed by
 # sentinels so a login banner can't pollute the parse. Multi-valued facts (PART/NIC) repeat their key. `pbsnodes -a`
-# comes back summarised: one PNODE row per node shape with its count.
+# comes back summarised: one PNODE row per node shape with its count, and, last, the state that keeps those nodes from
+# running a job — empty for nodes that can. The scheduler starts no job on a node whose `state` (a comma-separated list:
+# Polaris's login node read `state-unknown,down`) holds down, offline, state-unknown, stale, unresolvable or
+# maintenance (pbs_node_attributes(7B), qsig(1B)), or `unknown` (older PBS, Torque); any other state — free, job-busy,
+# job-exclusive, resv-exclusive, busy, sleep, provisioning, or one not known here — runs jobs, as before.
 _PROBE = r"""
 echo HPCB_PROBE_BEGIN
 exec 3>&1  # the probe's own stdout, for a step to say it was skipped from inside a pipe or a $(…)
@@ -159,10 +163,12 @@ if [ "$HPCB_S" = pbs ]; then  # not on Slurm: its slurm-torque wrappers answer t
 qstat -Q 2>/dev/null | awk 'NR>2 && $1!="" {print "QUEUE="$1}' || true
 { hpcb_capped pbsnodes -a 2>/dev/null; echo "PNODES_RC=$?" >&3; } | awk '
   function flush() {
-    if (n != "") count[c "|" m "|" g "|" sh "|" q]++
-    n = ""; c = ""; m = ""; g = ""; sh = ""; q = ""
+    if (n != "") count[c "|" m "|" g "|" sh "|" q "|" out]++
+    n = ""; c = ""; m = ""; g = ""; sh = ""; q = ""; out = ""
   }
   /^[^ \t]/ { flush(); n = $1; next }
+  $1 == "state" { s = tolower($0); sub(/^[^=]*=[ \t]*/, "", s); gsub(/[ \t\r]/, "", s)
+    if (s ~ /(^|,)(down|offline|state-unknown|unknown|stale|unresolvable|maintenance)(,|$)/) out = s }
   $1 == "resources_available.ncpus" { c = $3 }
   $1 == "resources_available.mem" { m = $3 }
   $1 == "resources_available.ngpus" { g = $3 }
@@ -393,6 +399,11 @@ def parse_probe(stdout: str, *, ssh_host: str, through_endpoint: bool = False) -
             partitions = [p.model_copy(update={"nodes": None}) for p in partitions]
             notes.append(f"nodes: `pbsnodes -a` did not finish (exit {rc}), so each queue's node count would be "
                          "partial: it is left unknown, and the node shapes are from the nodes it listed.")
+        up, listed = resources.pbs_node_counts(f.get("PNODE", []))
+        if listed and not up:   # an outage or a maintenance window: no queue's shape is known, rather than a guess
+            notes.append(f"nodes: none of the {listed} nodes `pbsnodes -a` listed can run a job now (each is down, "
+                         "offline or otherwise out of service), so no queue's node shape or size is known. Confirm the "
+                         "node size with the user, or call connect_facility again later to probe afresh.")
     else:
         # the cluster's own memory cap (slurm.conf): Slurm falls back to it on a partition that sets none of its own
         partitions = resources.classify_slurm(select_type=f.get("SELECT_TYPE"), select_params=f.get("SELECT_PARAMS"),
