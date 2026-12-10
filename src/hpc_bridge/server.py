@@ -1316,9 +1316,9 @@ async def ensure_endpoint_up(
     anything is submitted, saying why. Ignored for shape="login".
 
     `walltime` ("HH:MM:SS", whole minutes; hours may pass 24, "48:00:00") is how long the block may run — the
-    terms' default is the facility's. Like `partition`, it persists for the session, and a change is a different block (spend is asked
-    again). A facility endpoint whose template fixes the walltime refuses it. hpc-bridge does not know a queue's limit:
-    the scheduler refuses an over-long block (`down`, REJECTED). Ignored for shape="login".
+    terms' default is the facility's. Like `partition`, it persists for the session, and a change is a different
+    block (spend is asked again). A facility endpoint whose template fixes the walltime refuses it. hpc-bridge does not
+    know a queue's limit: the scheduler refuses an over-long block (`down`, REJECTED). Ignored for shape="login".
 
     `env` points the session's commands (both shapes), batch rows and jobs at a software environment, from now on:
     {"activate": "<shell line>"} for an existing one (`module load pytorch/2.4; conda activate ml`: run before each
