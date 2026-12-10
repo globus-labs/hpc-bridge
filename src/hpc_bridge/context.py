@@ -138,12 +138,13 @@ class Reap:
 
 @dataclass
 class Switch:
-    """A partition, account or size switch on a block spend was confirmed for (`ShapeRuntime.switch`; warmth._repoint):
+    """A partition, account, size or walltime switch on a block spend was confirmed for (`ShapeRuntime.switch`;
+    warmth._repoint):
     that confirmation covered the old terms' block only, so the switch drops it and the next start asks again. A
     confirmation clears it. (A block the old terms asked for that may still land is not tracked here: the check that
     asked for it is — the old runner's SentCheck, which the endpoint keeps when the switch retires that runner.)"""
 
-    # The (partition, account, size) the confirmation covered (terms.block_key; the size is terms.size_key's).
+    # The (partition, account, size, walltime) the confirmation covered (terms.block_key; the size is terms.size_key's).
     terms: tuple[Any, ...] | None = None
     # On a facility endpoint, the block or check the switch left billing, to name.
     left: LeftBlock | None = None
@@ -153,6 +154,8 @@ class Switch:
     # The switches moved the block's size: the re-ask says "partition, account or size" even when the terms are back to
     # the confirmed ones.
     size_moved: bool = False
+    # The same for the block's walltime: "…, account or walltime".
+    walltime_moved: bool = False
     # On an SSH endpoint: whether the old terms' block had come up (a worker answered on it: then it idle-releases after
     # its last task), and the pilots last seen for it.
     left_up: bool | None = None
@@ -181,6 +184,7 @@ class Rejection:
     account: str | None
     by_scheduler: bool      # the scheduler REJECTED those terms (False: it failed before the scheduler answered)
     size: tuple[Any, ...] | None = None  # what it asked for (terms.size_key): the re-ask tells a changed size
+    walltime: str | None = None          # its walltime (an over-long one is refused too; None: not recorded)
 
 
 @dataclass

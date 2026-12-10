@@ -195,7 +195,15 @@ from .scheduler_ops import (  # noqa: F401 - re-exported for imports; PATCH sche
     _summarize_pilot,
 )
 from .session_shell import Session
-from .terms import block_terms, queue_word, size_key, size_refusal, with_default_gpus
+from .terms import (
+    block_terms,
+    queue_word,
+    size_key,
+    size_refusal,
+    walltime_arg,
+    walltime_refusal,
+    with_default_gpus,
+)
 from .warmth import (  # noqa: F401 - re-exported for imports; PATCH warmth._provision / warmth._drop_compute_shape
     _apply_account,
     _apply_partition,
@@ -489,6 +497,7 @@ async def _ensure_endpoint_up(
     env: Any = None,
     say_env: bool = True,
     agent: Agent = IMPLICIT,
+    walltime: str | None = None,
 ) -> EndpointStatus:
     """ensure_endpoint_up, with the block as its check measured it from inside once it is up (`measured`, batch row
     sizing), and the session's env (`env`, block environments: hpc_bridge.envs). The env never changes the block's
@@ -526,7 +535,7 @@ async def _ensure_endpoint_up(
     rt0 = app.shapes.get(shape)
     before = (rt0, rt0.spend_confirmed, rt0.block_epoch) if rt0 is not None else None
     st = await _ensure_up_once(app, shape, partition, confirm_spend, account, cores, memory_gb, gpus, nodes,
-                               whole_node, recheck=recheck, workers=workers)
+                               whole_node, recheck=recheck, workers=workers, walltime=walltime)
     if (unread := app.shapes.get(shape)) is not None and unread.earlier_unread:
         # the bring-up learnt an endpoint whose record no read of this process covers: read now (off the lock), and
         # this yes decided again — reused, asked about, or a fresh block (hpc_bridge.earlier.unread)
@@ -534,7 +543,7 @@ async def _ensure_endpoint_up(
         await earlier.refresh(app, app.state.endpoint_id, _login_runner(app) if _has_login_shape(app) else None,
                               force=True)
         st = await _ensure_up_once(app, shape, partition, confirm_spend, account, cores, memory_gb, gpus, nodes,
-                                   whole_node, recheck=recheck, workers=workers)
+                                   whole_node, recheck=recheck, workers=workers, walltime=walltime)
         if (again := app.shapes.get(shape)) is not None:
             again.earlier_unread = False   # (once: a second miss answers as it stands — nothing started)
     chosen: envs.Chosen | None = None
@@ -624,6 +633,7 @@ async def _ensure_up_once(
     *,
     recheck: bool = True,
     workers: int | None = None,
+    walltime: str | None = None,
 ) -> EndpointStatus:
     """ensure_endpoint_up, in four steps: the call's arguments checked (`_checked_args`: nothing is set unless all of
     them hold), the terms applied to the shape (`_apply_terms`), the block provisioned behind the spend and account
@@ -643,7 +653,7 @@ async def _ensure_up_once(
     async def one_pass() -> EndpointStatus | _NeedsLogin:
         return await _ensure_up_pass(app, shape, partition=partition, confirm_spend=confirm_spend, account=account,
                                      cores=cores, memory_gb=memory_gb, gpus=gpus, nodes=nodes, whole_node=whole_node,
-                                     recheck=recheck, workers=workers)
+                                     recheck=recheck, workers=workers, walltime=walltime)
 
     st = await one_pass()
     if not isinstance(st, _NeedsLogin):
@@ -689,13 +699,14 @@ class _NeedsLogin(NamedTuple):
 async def _ensure_up_pass(
     app: AppCtx, shape: str, *, partition: str | None, confirm_spend: bool, account: str | None, cores: int | None,
     memory_gb: float | None, gpus: int | None, nodes: int | None, whole_node: bool | None, recheck: bool,
-    workers: int | None,
+    workers: int | None, walltime: str | None = None,
 ) -> EndpointStatus | _NeedsLogin:
     """One pass of `_ensure_up_once`: its four steps, or `_NeedsLogin` when the block step would reach Globus with no
-    login stored — or the size it names needs a facility template unread for want of one (`_template_refusal`)."""
+    login stored — or the size or walltime it names needs a facility template unread for want of one
+    (`_template_refusal`)."""
     try:
         asked = await _checked_args(app, shape, partition, account, cores, memory_gb, gpus, nodes, whole_node,
-                                    confirm_spend=confirm_spend, workers=workers)
+                                    confirm_spend=confirm_spend, workers=workers, walltime=walltime)
     except LoginNeededError:   # (raised before an envelope's admission: no reservation was made)
         return _NeedsLogin(None, None)
     reserved = app.block_reserved.pop(shape, None)   # the envelope's reservation this confirmation made, if any
@@ -747,16 +758,18 @@ class _Asked(NamedTuple):
     account: str | None
     sizing: dict[str, Any]  # resources.requested's, with a derived block's workers ({} on the login shape)
     sizes_named: list[str]  # the size arguments the call gave, by name: a login shape says them ignored
+    walltime: str | None    # HH:MM:SS (terms.walltime_arg)
 
 
 async def _checked_args(
     app: AppCtx, shape: str, partition: str | None, account: str | None, cores: int | None, memory_gb: float | None,
     gpus: int | None, nodes: int | None, whole_node: bool | None, *, confirm_spend: bool, workers: int | None,
+    walltime: str | None = None,
 ) -> _Asked | EndpointStatus:
     """An ensure_endpoint_up's arguments, checked before anything is set: a facility bound and a shape it serves, a
-    well-formed partition and account, a well-formed size, terms the facility sends and a size the partition and its
-    template can hold (`_template_refusal`), and — while this session's envelope is open — a block this call confirms
-    admitted against it. The first refusal is the answer, and nothing in the call is set (`_set_nothing`)."""
+    well-formed partition, account and walltime, a well-formed size, terms the facility sends and a size the partition
+    and its template can hold (`_template_refusal`), and — while this session's envelope is open — a block this call
+    confirms admitted against it. The first refusal is the answer, and nothing in the call is set (`_set_nothing`)."""
     if _no_facility_bound(app):  # nothing pinned or connected: never stand up a local endpoint in its place
         return _set_nothing(_nothing_there(app, _no_facility_notice(app)))
     if reject := _shape_reject(app, shape):  # compute-only facility: never build a login runtime
@@ -773,6 +786,12 @@ async def _checked_args(
         return await _malformed(app, shape, f"invalid partition {partition!r}: must match {NAME.pattern}")
     if account is not None and not NAME.fullmatch(account):
         return await _malformed(app, shape, f"invalid account {account!r}: must match {NAME.pattern}")
+    if walltime is not None:
+        if (checked := walltime_arg(walltime)) is None:
+            return await _malformed(app, shape, (
+                f"invalid walltime {walltime!r}: give how long the block runs as HH:MM:SS in whole minutes, at least "
+                "00:01:00 — hours may pass 24 (48:00:00 is two days). Nothing in this call was set or started."))
+        walltime = checked
     # the block's size (hpc_bridge.resources): cores, memory and GPUs per node, the node count, whole nodes or not
     sizing, bad_size = resources.requested(cores, memory_gb, gpus, nodes, whole_node)
     login_only = shape == "login"  # the login shape is free and has no size: a size named for it is said ignored
@@ -790,20 +809,21 @@ async def _checked_args(
             sizing["max_workers_per_node"] = workers
     # (a size asked alone keeps a derived block's worker count only while it IS that block — its own size restated, the
     # same block (review R2-H); any real switch drops it: warmth._repoint, review F1 / R2-E)
-    if ((partition is not None or account is not None or sizing)
-            and (dropped := await _template_refusal(app, shape, partition, account, sizing, login_only=login_only))):
+    if ((partition is not None or account is not None or sizing or walltime is not None)
+            and (dropped := await _template_refusal(app, shape, partition, account, sizing, login_only=login_only,
+                                                    walltime=walltime))):
         async with app.lock:
             return _set_nothing(_dropped_term_status(app, shape, dropped))
     if confirm_spend and shape == DEFAULT_SHAPE:
         # batch phase 2a: while this session's envelope is open, a block it confirms is admitted against it (read off
         # the lock: the meter rides the login shape)
         refused = await jobmode.block_admission(app, shape, partition=partition, account=account,
-                                                sizing=sizing if not login_only else None)
+                                                sizing=sizing if not login_only else None, walltime=walltime)
         if refused is not None:
             return _set_nothing(refused)
     named = [a for a, v in (("cores", cores), ("memory_gb", memory_gb), ("gpus", gpus), ("nodes", nodes),
                             ("whole_node", whole_node)) if v is not None]
-    return _Asked(partition, account, sizing, named)
+    return _Asked(partition, account, sizing, named, walltime)
 
 
 def _nothing_there(app: AppCtx, notice: str) -> EndpointStatus:
@@ -824,20 +844,21 @@ async def _malformed(app: AppCtx, shape: str, notice: str) -> EndpointStatus:
 
 
 async def _template_refusal(app: AppCtx, shape: str, partition: str | None, account: str | None,
-                            sizing: dict[str, Any], *, login_only: bool) -> str | None:
-    """Why the partition, account or size a call names cannot be set — all or nothing — or None. A facility endpoint
-    whose schema has no such setting drops it at the wire: never set what is not sent. A size is checked on the
+                            sizing: dict[str, Any], *, login_only: bool, walltime: str | None = None) -> str | None:
+    """Why the partition, account, size or walltime a call names cannot be set — all or nothing — or None. A facility
+    endpoint whose schema has no such setting drops it at the wire: never set what is not sent. A size is checked on the
     partition the call names (or the session's) against what discovery or the registry saw of it and what the
-    facility's template renders. On a facility endpoint whose template takes it, a slice gets `exclusive: false` in
+    facility's template renders; a walltime against what the facility's template takes and its own scheduler_options
+    (`terms.walltime_refusal`). On a facility endpoint whose template takes it, a slice gets `exclusive: false` in
     `sizing` here (parsl's default is the whole node)."""
     # A startup-pinned facility endpoint has not read its template yet (that happens at its first block): read it first.
     load = getattr(app.facility, "load_template", None)
     if inspect.iscoroutinefunction(load):
         await load()
-    if sizing and not login_only and getattr(app.facility, "unread_for_login", False):
-        # a size is checked against what the facility's template renders, which could not be read for want of a Globus
-        # login: never refused on facts no one could read — the call asks for the login instead (its link), and the
-        # pass after it reads the template (review round 2 of the login gate). A call naming no size needs neither.
+    if (sizing or walltime is not None) and not login_only and getattr(app.facility, "unread_for_login", False):
+        # a size or walltime is checked against what the facility's template renders, which could not be read for want
+        # of a Globus login: never refused on facts no one could read — the call asks for the login instead (its link),
+        # and the pass after it reads the template (review round 2 of the login gate). A call naming neither needs it.
         raise LoginNeededError(NO_LOGIN)
     dropped = next((n for k, v in (("partition", partition), ("account", account))
                     if v is not None and (n := _dropped_term_notice(app, k, v))), None)  # all or nothing
@@ -847,7 +868,7 @@ async def _template_refusal(app: AppCtx, shape: str, partition: str | None, acco
         # on a facility endpoint a slice is only a slice when `exclusive: false` reaches its template (parsl's
         # default is the whole node): cores= / memory_gb= send it where the template takes the key
         sizing[resources.WHOLE] = False
-    if not dropped and (sizing or partition is not None) and not login_only:
+    if not dropped and (sizing or partition is not None or walltime is not None) and not login_only:
         # the size this call asks for, on the partition it names (or the session's), checked against what
         # discovery or the registry saw of it — a slice of a whole-node partition, more than a node has, over a QOS
         # per-job cap — and against what the facility's template renders; nothing is set unless all of it holds
@@ -861,8 +882,11 @@ async def _template_refusal(app: AppCtx, shape: str, partition: str | None, acco
         if after.get("compute"):
             # the route's default GPUs follow the partition this call names, unless the session or this call chose them
             with_default_gpus(app, after, asked=resources.GPUS in sizing or resources.GPUS in app.compute_choice)
-            named_now = set(sizing) | ({"partition"} if partition is not None else set())
-            dropped = size_refusal(app, after, sizing, named_now)
+            if sizing or partition is not None:
+                named_now = set(sizing) | ({"partition"} if partition is not None else set())
+                dropped = size_refusal(app, after, sizing, named_now)
+            if not dropped and walltime is not None:
+                dropped = walltime_refusal(app, {**after, "walltime": walltime}, walltime)
     return dropped
 
 
@@ -878,6 +902,7 @@ class _Applied:
     was_confirmed: bool        # after a switch dropped it: this call's own confirmation is what is new
     ignored_partition: str | None  # a partition named for a login shape, which has none: said ignored
     ignored_size: list[str]    # a size named for a login shape, which has no block: said ignored
+    ignored_walltime: str | None = None  # a walltime named for a login shape, which has no block: said ignored
 
 
 def _answer_notice(app: AppCtx, rt: ShapeRuntime, applied: _Applied, notice: str | None) -> str | None:
@@ -897,17 +922,19 @@ def _answer_notice(app: AppCtx, rt: ShapeRuntime, applied: _Applied, notice: str
 
 def _apply_terms(app: AppCtx, shape: str, rt: ShapeRuntime, asked: _Asked, *,
                  confirm_spend: bool) -> _Applied | EndpointStatus:
-    """The call's partition, account and size applied to the shape (a real change is a different block:
+    """The call's partition, account, size and walltime applied to the shape (a real change is a different block:
     warmth._repoint) — or, while a live task holds the block (the swap would cancel it), nothing changed, and the answer
     says why. Callers hold app.lock."""
     compute = rt.user_endpoint_config.get("compute")
-    # what THIS call named for the block (BlockTerms' "this_call"); the login shape has neither
-    named = {k for k, v in (("partition", asked.partition), ("account", asked.account)) if v is not None and compute}
+    # what THIS call named for the block (BlockTerms' "this_call"); the login shape has none of them
+    named = {k for k, v in (("partition", asked.partition), ("account", asked.account), ("walltime", asked.walltime))
+             if v is not None and compute}
     if compute:
         named |= set(asked.sizing)
     epoch = rt.block_epoch
     reject = (_apply_partition(app, shape, rt, asked.partition) or _apply_account(app, shape, rt, asked.account)
-              or warmth._apply_resources(app, shape, rt, asked.sizing))
+              or warmth._apply_resources(app, shape, rt, asked.sizing)
+              or warmth._apply_walltime(app, shape, rt, asked.walltime))
     if reject:  # a live task blocks repointing the block (the swap would cancel it) — change nothing
         return _set_nothing(EndpointStatus(
             status="up",
@@ -923,7 +950,8 @@ def _apply_terms(app: AppCtx, shape: str, rt: ShapeRuntime, asked: _Asked, *,
         switched_from=rt.switch.terms, was_confirmed=rt.spend_confirmed,
         # A login shape has no partition; surface that we ignored a supplied one rather than
         # silently dropping the user's selection.
-        ignored_partition=asked.partition if not compute else None, ignored_size=[] if compute else asked.sizes_named)
+        ignored_partition=asked.partition if not compute else None, ignored_size=[] if compute else asked.sizes_named,
+        ignored_walltime=asked.walltime if not compute else None)
     if confirm_spend and named and rt.user_endpoint_config.get("compute"):
         rt.question_size = size_key(app, rt.user_endpoint_config)  # the terms this call named itself
     return applied
@@ -1036,6 +1064,9 @@ def _block_answer(app: AppCtx, shape: str, rt: ShapeRuntime, state: ProvisionRes
     if applied.ignored_size:
         notice = (f"{notice or ''} (the login shape is the login node itself, with no block to size; ignored "
                   f"{', '.join(applied.ignored_size)})").strip()
+    if applied.ignored_walltime is not None:
+        notice = (f"{notice or ''} (the login shape is the login node itself, with no block walltime; ignored "
+                  f"walltime={applied.ignored_walltime!r})").strip()
     # the block's scheduler job: the one its check answered from, once it is up (while it provisions: _finish_answer)
     st = EndpointStatus(status=status, block_state=state, endpoint_id=eid,
                         partition=applied.partition, account=applied.account,
@@ -1245,6 +1276,7 @@ async def ensure_endpoint_up(
     gpus: int | None = None,
     nodes: int | None = None,
     whole_node: bool | None = None,
+    walltime: str | None = None,
     env: EnvRequest | None = None,
 ) -> EndpointStatus:
     """Ensure the personal HPC endpoint is up; report whether its pilot block is warm.
@@ -1283,6 +1315,11 @@ async def ensure_endpoint_up(
     too) or that the facility's template does not take, and several nodes on a facility's endpoint, are refused before
     anything is submitted, saying why. Ignored for shape="login".
 
+    `walltime` ("HH:MM:SS", whole minutes; hours may pass 24, "48:00:00") is how long the block may run — the
+    terms' default is the facility's. Like `partition`, it persists for the session, and a change is a different
+    block (spend is asked again). A facility endpoint whose template fixes the walltime refuses it. hpc-bridge does not
+    know a queue's limit: the scheduler refuses an over-long block (`down`, REJECTED). Ignored for shape="login".
+
     `env` points the session's commands (both shapes), batch rows and jobs at a software environment, from now on:
     {"activate": "<shell line>"} for an existing one (`module load pytorch/2.4; conda activate ml`: run before each
     command, on any facility), or {"requirements": "<requirements.txt text>", "python": "3.12"?, "root": "<dir>"?}
@@ -1298,6 +1335,7 @@ async def ensure_endpoint_up(
         return _refused_endpoint(app, got[1], got[0])   # a swarm is open: a billed block is not this agent's to start
     return await _heartbeat(ctx, _ensure_endpoint_up(
         app, shape, partition, confirm_spend, account, cores, memory_gb, gpus, nodes, whole_node, env=env, agent=agent,
+        walltime=walltime,
     ), "ensure_endpoint_up")
 
 
@@ -4534,7 +4572,8 @@ async def submit_job(
     """Run `command` as a SCHEDULER JOB that outlives any endpoint (long walltime, arrays, dependencies) — SSH
     facilities only. The job carries the session's cwd and env (`session_id`); hpc-bridge writes it a frozen job.sh
     and tracks it in its ledger. Size as for ensure_endpoint_up (`partition`, `account`, `nodes`, `cores`,
-    `memory_gb`, `gpus`, `whole_node`) plus `walltime` (HH:MM:SS). `array`: task indices, e.g. "0-19" or "0-19%4"
+    `memory_gb`, `gpus`, `whole_node`) plus `walltime` (HH:MM:SS; omitted: the session's block walltime, as
+    ensure_endpoint_up's — name the job's own). `array`: task indices, e.g. "0-19" or "0-19%4"
     (at most 4 at once); `{index}` in the command is each task's index, written BARE (as run_batch's placeholders).
     `depends_on`: job- ids that must finish first. `adopt`: a scheduler job id submitted by hand, to bring under the
     envelope.

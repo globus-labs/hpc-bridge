@@ -14,18 +14,19 @@ partition set with `HPC_BRIDGE_ACCOUNT` or `HPC_BRIDGE_PARTITION` counts as name
 it is the preset; an account it remembers from an earlier session is only suggested, never used
 without asking. Jobs have a budget of their own, approved once: see [Jobs and their budget](#jobs-and-their-budget).
 
-Changing the partition, the account or the size later means a new block, so it asks again, and the switch does not
-cancel the old block. On an SSH-bootstrap facility it idles out on its own, and a stop before you confirm the new
-block ends it at once. On a facility-run endpoint nothing can cancel it: the agent gives you its job id, when
-hpc-bridge knows it, and the command that ends it. The partition, account and size you chose are kept for the
-session, after a stop too. On a facility-run, compute-only endpoint there is no free tier at all, so the question
+Changing the partition, the account, the size or the walltime later means a new block, so it asks again, and the
+switch does not cancel the old block. On an SSH-bootstrap facility it idles out on its own, and a stop before you
+confirm the new block ends it at once. On a facility-run endpoint nothing can cancel it: the agent gives you its job id, when
+hpc-bridge knows it, and the command that ends it. The partition, account, size and walltime you chose are kept for
+the session, after a stop too. On a facility-run, compute-only endpoint there is no free tier at all, so the question
 comes at the first command.
 
 ## What a block costs
 
 A block is a scheduler job sized to the work, held for as long as you are active plus the facility's idle timeout
 (the agent quotes it when the facility publishes it, and says so when it does not). Its walltime is the facility's
-default unless you ask for another.
+default unless you ask for another (as `HH:MM:SS`, within the queue's limit: the scheduler refuses a longer one; a
+facility-run endpoint whose template fixes the walltime refuses the request).
 
 - **On a partition that shares nodes** (billed per core), the spend question proposes a slice of one node: 8 cores,
   never more than half a node or a per-job cap allows, with the partition's default memory per core. Confirm it, or
@@ -73,9 +74,9 @@ A task cannot outlive its block (the block's walltime is 30 minutes on Expanse b
 endpoint). Each task's limit is the block's walltime less 20 seconds, counted from when the task starts. A task that
 reaches it is killed with exit code 124 (137 if it ignores the polite stop) and you get the output it produced up to
 then. A task started later in the block reaches the block's end first: the scheduler ends it with the block, and its
-output may not come back. hpc-bridge does not resubmit either. For work longer than a block, either have it checkpoint and resume
-on the next block, or ask the agent to run it as a [job](batches-jobs-envs.md#jobs), which has its own walltime and
-outlives the session.
+output may not come back. hpc-bridge does not resubmit either. For work longer than a block, ask for a longer block,
+have it checkpoint and resume on the next block, or ask the agent to run it as a [job](batches-jobs-envs.md#jobs),
+which has its own walltime and outlives the session.
 
 ## Jobs and their budget
 

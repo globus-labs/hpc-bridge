@@ -235,7 +235,8 @@ class MEPFacility:
 
     def takes_size_key(self, key: str) -> bool:
         """Whether this facility's own template takes a block-size key (hpc-bridge's name: cores_per_node, mem_per_node,
-        gpus_per_node, exclusive, nodes_per_block), under the facility's name for it (`key_map`). A STRICT schema
+        gpus_per_node, exclusive, nodes_per_block) — or the block's walltime (terms.walltime_refusal) — under the
+        facility's name for it (`key_map`). A STRICT schema
         (additionalProperties: false, Anvil's) must list it — anything else is dropped at the wire — and where the
         published template was read, it must render it (`renders`: review round 2 — a schema listing is no evidence
         the template uses a key, nor is the registry entry sending it). With no template read, the schema listing it

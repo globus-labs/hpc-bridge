@@ -133,7 +133,7 @@ async def test_a_size_change_is_a_term_switch_and_the_terms_can_come_back():
     assert switched.status == "needs_confirmation" and not app.shapes["compute"].spend_confirmed
     assert "the partition, account or size has changed since spend was confirmed" in switched.notice
     assert "the one on partition 'shared', 1 node × 2 cores, 3.7 GB)" in switched.notice
-    assert app.shapes["compute"].switch.terms == ("shared", "", (1, False, 2, 3.7, None))   # what the block held
+    assert app.shapes["compute"].switch.terms == ("shared", "", (1, False, 2, 3.7, None), "00:30:00")   # what it held
     back = await _ensure_endpoint_up(app, shape="compute", cores=2)
     assert ("a partition, account or size switch dropped the confirmation, and the terms are back to the ones it "
             "covered (partition 'shared', 1 node × 2 cores, 3.7 GB)") in back.notice

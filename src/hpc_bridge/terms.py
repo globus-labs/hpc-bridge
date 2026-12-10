@@ -10,7 +10,15 @@ from . import config, resources
 from .config import _parse_hhmmss
 from .context import AppCtx, ShapeRuntime, _has_login_shape
 from .cost import _block_nodes
-from .models import AccountSource, BlockTerms, PartitionShape, QueueSource, SizeSource
+from .models import (
+    BLOCK_WALLTIME,
+    AccountSource,
+    BlockTerms,
+    PartitionShape,
+    QueueSource,
+    SizeSource,
+    WalltimeSource,
+)
 
 
 def wire_keys(app: AppCtx, uec: dict) -> set[str]:
@@ -27,12 +35,61 @@ def wire_keys(app: AppCtx, uec: dict) -> set[str]:
     return {k for k, v in uec.items() if v not in (None, "") and kmap.get(k, k) in sent}
 
 
+def _hhmmss(secs: int) -> str:
+    return f"{secs // 3600:02d}:{secs % 3600 // 60:02d}:{secs % 60:02d}"
+
+
+def walltime_arg(value: object) -> str | None:
+    """ensure_endpoint_up's `walltime=` as the block's config carries it (HH:MM:SS), or None where it is not one:
+    H:MM:SS or HH:MM:SS — hours may pass 24 (48:00:00 is two days), minutes under 60 — in whole minutes, at least one.
+    parsl writes Slurm's --time in whole minutes, rounded down (`wtime_to_minutes`): seconds would be lost, and under a
+    minute is --time=0, which Slurm reads as NO limit while the terms counted seconds (review of #319). Never Slurm's
+    D-HH:MM:SS, which PBS does not read: one form on every scheduler. No queue's limit is known here: the facility's
+    scheduler refuses a block over it (a REJECTED submission)."""
+    m = BLOCK_WALLTIME.fullmatch(value) if isinstance(value, str) else None
+    if m is None or int(m.group(3)) != 0:
+        return None
+    secs = int(m.group(1)) * 3600 + int(m.group(2)) * 60
+    return _hhmmss(secs) if secs >= 60 else None
+
+
+def walltime_refusal(app: AppCtx, uec: Mapping[str, Any], walltime: str) -> str | None:
+    """Why the block cannot take `walltime` (ensure_endpoint_up's, checked: `walltime_arg`) — nothing is set or started
+    then — or None. `uec`: the compute config as it would be with it.
+    - a facility endpoint that does not take one: its strict schema has no such setting, or its published template
+      does not render it (`takes_size_key`, under the facility's own name for it, `key_map`) — it would be dropped on
+      the way;
+    - a walltime the facility's own scheduler_options set (`Size.walltime_s`, resources.options_size): parsl writes the
+      config's first, so that line stands over it."""
+    from .notices.phrases import personal_route_pointer
+
+    fac = app.facility
+    if not _has_login_shape(app):
+        takes = getattr(fac, "takes_size_key", None)
+        if not (takes("walltime") if callable(takes) else "walltime" in wire_keys(app, dict(uec))):
+            wire = (getattr(fac, "key_map", None) or {}).get("walltime", "walltime")
+            return (f"this facility's endpoint fixes the block's walltime: its published template has no `{wire}` "
+                    f"setting, so walltime={walltime!r} would be dropped on the way and the facility's own walltime "
+                    "used. Nothing in this call was set or started: leave walltime= out and send the rest of it again, "
+                    "telling the user the facility's template fixes how long a block runs. "
+                    + personal_route_pointer(app))
+    own = block_size(app, uec)[0].walltime_s
+    if own is not None and own != _parse_hhmmss(walltime):
+        said = _hhmmss(own) if own else "one hpc-bridge cannot read"
+        return (f"walltime={walltime!r}: this facility's own scheduler_options set the block's walltime ({said}), and "
+                "that line stands over the one hpc-bridge sends. Nothing in this call was set or started: leave "
+                "walltime= out and send the rest of it again, telling the user the facility's configuration fixes how "
+                "long a block runs.")
+    return None
+
+
 def block_terms(app: AppCtx, rt: ShapeRuntime, *, named: Collection[str] = ()) -> BlockTerms:
     """The block `rt` would start, or did (BlockTerms): its queue and account and where each came from, its size and
-    walltime — only what the facility actually receives (`wire_keys`): a value its schema drops is the facility's own
-    default (None), never ours. `named`: the keys ("partition", "account") THIS call passed; a key chosen by an earlier
-    call this binding is in `app.compute_choice` (a runtime seeded after a stop carries it too); anything else is the
-    facility's default, whose source was recorded with the binding (`app.terms_origin`)."""
+    walltime (and where it came from) — only what the facility actually receives (`wire_keys`): a value its schema drops
+    is the facility's own default (None), never ours. `named`: the keys ("partition", "account", "walltime") THIS call
+    passed; a key chosen by an earlier call this binding is in `app.compute_choice` (a runtime seeded after a stop
+    carries it too); anything else is the facility's default, whose source was recorded with the binding
+    (`app.terms_origin`)."""
     uec = rt.user_endpoint_config
     origin = app.terms_origin
     sent = wire_keys(app, uec)
@@ -56,6 +113,7 @@ def block_terms(app: AppCtx, rt: ShapeRuntime, *, named: Collection[str] = ()) -
         account_source = "none_set"
     nodes = _block_nodes(rt, app) if "nodes_per_block" in sent else None  # not sent: the facility's own size
     walltime = str(uec["walltime"]) if "walltime" in sent else None
+    walltime_source: WalltimeSource | None = (chosen("walltime") or "default") if walltime is not None else None
     secs = _parse_hhmmss(walltime)
     size, shape = block_size(app, uec, sent)
     # a node count or walltime the facility's own scheduler_options set stands over the config's (parsl writes its own
@@ -65,7 +123,8 @@ def block_terms(app: AppCtx, rt: ShapeRuntime, *, named: Collection[str] = ()) -
         nodes = max(nodes, size.nodes)
     if size.walltime_s is not None and (size.walltime_s == 0 or size.walltime_s > secs):
         secs = size.walltime_s
-        walltime = f"{secs // 3600:02d}:{secs % 3600 // 60:02d}:{secs % 60:02d}" if secs else None
+        walltime = _hhmmss(secs) if secs else None
+        walltime_source = "default" if secs else None   # the facility's own line (walltime= is refused over it)
     cost = resources.charge(size, shape, secs) if nodes is not None else None
     size_source: SizeSource
     if size.proposed:   # its cores are hpc-bridge's proposal, whatever else this call named (the node count)
@@ -83,7 +142,7 @@ def block_terms(app: AppCtx, rt: ShapeRuntime, *, named: Collection[str] = ()) -
         queue=queue, queue_source=queue_source, account=account, account_source=account_source,
         account_required=bool(getattr(app.facility, "account_required", False)),
         account_hint=origin.account_hint if origin is not None else None,
-        nodes=nodes, walltime=walltime,
+        nodes=nodes, walltime=walltime, walltime_source=walltime_source,
         # node-hours (the session spend's unit) up to the cent, never under the hours a block can hold
         max_node_hours=resources.cents_up(nodes * secs / 3600) if nodes is not None and secs > 0 else None,
         compute_only=not _has_login_shape(app),
@@ -277,14 +336,20 @@ def queue_word(app: AppCtx) -> str:
 
 
 def block_key(app: AppCtx | None, rt: ShapeRuntime) -> tuple[Any, ...]:
-    """A block's terms, comparable: its partition, account and what it HOLDS (`size_key`: the effective size, so a
-    request equal to the proposed slice is the same block) — a change in any one is a different block (warmth's
-    `_repoint`), and a switch back to all three is back on the confirmed terms. With no app (a notice that has none),
-    the size is None."""
+    """A block's terms, comparable: its partition, account, what it HOLDS (`size_key`: the effective size, so a
+    request equal to the proposed slice is the same block) and its walltime — a change in any one is a different block
+    (warmth's `_repoint`), and a switch back to all four is back on the confirmed terms. With no app (a notice that has
+    none), the size is None."""
     uec = rt.user_endpoint_config
-    return uec.get("partition"), uec.get("account"), (size_key(app, uec) if app is not None else None)
+    return (uec.get("partition"), uec.get("account"), (size_key(app, uec) if app is not None else None),
+            uec.get("walltime"))
 
 
 def size_moved(app: AppCtx | None, old: tuple[Any, ...], rt: ShapeRuntime) -> bool:
     size = old[2] if len(old) > 2 else None
     return app is not None and size is not None and size != size_key(app, rt.user_endpoint_config)
+
+
+def walltime_moved(old: tuple[Any, ...], rt: ShapeRuntime) -> bool:
+    """The block's walltime is not the one `old` (a `block_key`) was on."""
+    return len(old) > 3 and old[3] != rt.user_endpoint_config.get("walltime")
