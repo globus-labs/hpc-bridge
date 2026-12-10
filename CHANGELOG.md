@@ -5,6 +5,8 @@ installed plugin only when that version changes); git tags mark releases.
 
 ## Unreleased
 
+## 0.1.35 — 2026-12-10 — a block as long as the work needs; a job carries the facility's own directives
+
 ### Added
 - **`ensure_endpoint_up(walltime="HH:MM:SS")`: ask for a block as long as the work needs** (vault `Planned/Next
   priorities 2026-10.md` item 4, `Modules/warmth.md`, `Modules/terms.md`; proof

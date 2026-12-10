@@ -1,6 +1,6 @@
 # hpc-bridge — handoff (state of the repo)
 
-_Snapshot: 2026-12-10. `main` carries **plugin 0.1.34**: **ALCF Crux joins the registry with both routes** — its facility endpoint, re-proven on one billed debug block (the worker saw all 256 CPUs of its whole node), and a personal route over SSH proven by a free bring-up; Crux's general queues hand out whole nodes. Before it, 0.1.33 (2026-12-09). In 0.1.33:
+_Snapshot: 2026-12-10. `main` carries **plugin 0.1.35**: **`ensure_endpoint_up(walltime="HH:MM:SS")`** — the agent asks for a block as long as the work needs (a change re-asks spend; whole minutes, at least one) — and **a scheduler job carries the facility's own directives, as its block does** (Crux's and Polaris's `filesystems=home`: qsub had refused every submit_job there). Both came from the user's first Crux session. Before it, 0.1.34 (2026-12-10): **ALCF Crux joins the registry with both routes** — its facility endpoint, re-proven on one billed debug block (the worker saw all 256 CPUs of its whole node), and a personal route over SSH proven by a free bring-up; Crux's general queues hand out whole nodes. Before it, 0.1.33 (2026-12-09). In 0.1.33:
 - **A facility block's worker matches its endpoint's parsl, or refuses** (`worker_env.strategy: match`, #311): the block reads the parsl its own user endpoint runs from that endpoint's `interchange.log` and installs exactly that, or exits at once. Anvil and Delta re-proven live on it (Delta on gce 4.19.0, parsl 2026.10.19; its old pin would have repeated the 2026-10-06 runaway).
 - **A whole node on a facility endpoint gets its cores** (#310, a field report: Anvil bound every row to one CPU of a billed 128-core node). The terms say what a row can use.
 - **Partitions sized; Delta costed by MAX_TRES; Delta's personal route** (#315). Anvil's wide/standard/gpu/highmem and Delta's partitions are described; `max_tres` prices Delta the way Slurm bills it; a route's default GPUs reach every block; costs round up to the cent.
@@ -10,7 +10,7 @@ _Snapshot: 2026-12-10. `main` carries **plugin 0.1.34**: **ALCF Crux joins the r
 - **A pinned session with no Globus login asks for the login, never the SDK's stdin prompt** (#314); the price of a block still needs no login.
 - Sample project ids, emails, usernames and home paths are placeholders in the repo (#307).
 
-The move to Academy's next release, which drops the listen stopgap, is issue #274. Releases are tagged (annotated, on each release commit): **`v0.1.21`–`v0.1.33`**, and **`v0.1.34`** on this release's commit once it merges; before them, `v0.1.20-beta.1`. 0.1.32 carried facility routes (#305), the submit reading's fixes (#304), the swarm give-back (#302) and the deflaked unit tier (#303). The repository is **`globus-labs/hpc-bridge`**. Design rationale
+The move to Academy's next release, which drops the listen stopgap, is issue #274. Releases are tagged (annotated, on each release commit): **`v0.1.21`–`v0.1.34`**, and **`v0.1.35`** on this release's commit once it merges; before them, `v0.1.20-beta.1`. 0.1.32 carried facility routes (#305), the submit reading's fixes (#304), the swarm give-back (#302) and the deflaked unit tier (#303). The repository is **`globus-labs/hpc-bridge`**. Design rationale
 lives in `docs/hpc-bridge-vault/`; this file is the live state + how-to-run + gotchas on top._
 
 ## TL;DR
