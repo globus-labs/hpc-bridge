@@ -261,7 +261,10 @@ def _reask_prefix(app: AppCtx | None, rt: ShapeRuntime | None) -> str:
     if (rej := rt.rejection) is not None:  # warmth._void_rejected: the confirmation covered a block never created
         uec = rt.user_endpoint_config
         wall = rej.walltime if rej.walltime is not None else uec.get("walltime")   # None: not recorded, as a size
-        same = ((rej.partition, rej.account, wall) == (uec.get("partition"), uec.get("account"), uec.get("walltime"))
+        # the scheduler refuses a length, not a spelling (a details= "1:00:00" is 01:00:00): compared in seconds
+        same = ((rej.partition, rej.account) == (uec.get("partition"), uec.get("account"))
+                and (wall == uec.get("walltime")
+                     or config._parse_hhmmss(wall) == config._parse_hhmmss(uec.get("walltime")) > 0)
                 and (app is None or rej.size in (None, size_key(app, uec))))
         on = _partition_account(rej.partition, rej.account, word)
         if not rej.by_scheduler:   # it failed, and not by the scheduler refusing these terms

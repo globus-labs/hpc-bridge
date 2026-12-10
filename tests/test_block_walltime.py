@@ -264,3 +264,18 @@ async def test_a_walltime_the_scheduler_refuses_is_named_in_the_rejection_and_it
     shorter = await _ensure_endpoint_up(app, walltime="01:00:00")
     assert shorter.status == "needs_confirmation" and "repeats a request the scheduler refuses" not in shorter.notice
     assert "The partition, account or walltime has changed since." in shorter.notice
+
+
+async def test_back_on_a_rejected_walltime_spelled_otherwise_the_re_ask_says_it_repeats_the_refusal(monkeypatch):
+    """Review of #319, round 2: whether the scheduler would refuse the same request again is a question of length, not
+    spelling — a details= default "1:00:00", REJECTED, then 02:00:00 and back as 01:00:00, had said "changed since"."""
+    monkeypatch.setenv("HPC_BRIDGE_RELEASE_BACKOFF_S", "0")
+    app = _ssh_app()
+    _refusing(app, TOO_LONG)
+    server._shape_runtime(app, "compute").user_endpoint_config["walltime"] = "1:00:00"   # a details= default's text
+    first = await _ensure_endpoint_up(app, partition="debug", confirm_spend=True)
+    assert first.status == "down" and "REJECTED" in first.notice
+    await _ensure_endpoint_up(app, walltime="02:00:00")
+    back = await _ensure_endpoint_up(app, walltime="01:00:00")
+    assert "Confirming the same terms again repeats a request the scheduler refuses" in back.notice, back.notice
+    assert "has changed since" not in back.notice
