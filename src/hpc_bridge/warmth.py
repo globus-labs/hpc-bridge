@@ -2,8 +2,9 @@
 
 Per resource shape: build/reuse the Executor (`_runner_for`), prove a worker is live with the canary
 (`_confirm_worker`), gate a billed block behind the spend floor (`_provision`, `_apply_partition`,
-`_apply_account`), record the sticky no-account verdict and the transient-conflict count, and drop
-shapes (`_drop_compute_shape`, `_drop_all_shapes`, `_forget_identity_verdicts`). Task handles — a command
+`_apply_account`, `_apply_resources`, `_apply_walltime`), record the sticky no-account verdict and the
+transient-conflict count, and drop shapes (`_drop_compute_shape`, `_drop_all_shapes`,
+`_forget_identity_verdicts`). Task handles — a command
 still running past the sync-wait — are registered, resolved and drained here too, because the runner
 rebuild and the canary consult them (a live task IS warmth), which is why steps 7 and 8 ship together.
 
@@ -115,9 +116,9 @@ def _shape_reject(app: AppCtx, shape: str) -> str | None:
 def _seed_uec(app: AppCtx, shape: str, *, session_size: bool = True) -> dict:
     """The user_endpoint_config a NEW runtime of `shape` starts with: the facility's defaults (SlurmFacility) merged
     with the shape's template vars, fitted to a facility MEP's schema, and — on the compute shape — the session's
-    partition/account choice and, unless `session_size` is False, its block size (an export_handoff's config is not the
-    session's block: the demo of 2026-11-03 sent the session's cores_per_node with one). Builds nothing:
-    connect_facility reads the next block's terms from it too."""
+    partition, account and walltime choice and, unless `session_size` is False, its block size (an export_handoff's
+    config is not the session's block: the demo of 2026-11-03 sent the session's cores_per_node with one). Builds
+    nothing: connect_facility reads the next block's terms from it too."""
     defaults: dict = {}
     ct = getattr(app.facility, "config_template", None)
     if ct is not None:
@@ -130,7 +131,7 @@ def _seed_uec(app: AppCtx, shape: str, *, session_size: bool = True) -> dict:
     uec = {**defaults, **shape_config(shape)}
     # a facility MEP fits the config to ITS published schema (drops keys it rejects, pins worker versions)
     uec = getattr(app.facility, "sanitize_uec", lambda d: d)(uec)
-    if uec.get("compute"):  # the session's partition/account/size outlive a stop, written as _repoint writes them
+    if uec.get("compute"):  # the session's partition/account/size/walltime outlive a stop, as _repoint writes them
         for key, value in app.compute_choice.items():
             if not session_size and key in resources.SIZE_KEYS:
                 continue
@@ -1397,7 +1398,8 @@ def _void_rejected(app: AppCtx, rt: ShapeRuntime) -> None:
     error, submit, whole = (c.error, c.submit, c.block_error) if c is not None else (None, None, None)
     rt.rejection = Rejection(_submit_rejection_cause(error, submit, whole), uec.get("partition"), uec.get("account"),
                              _scheduler_refused(error, submit),
-                             size=size_key(app, uec))  # what it held too: the same terms are refused again
+                             size=size_key(app, uec),  # what it held too: the same terms are refused again
+                             walltime=uec.get("walltime"))
     rt.spend_confirmed = False
     rt.block = Block()
     _forget_presumed(rt)
@@ -2183,6 +2185,30 @@ def _apply_account(app: AppCtx, shape: str, rt: ShapeRuntime, account: str | Non
     _repoint(app, shape, rt, {"account": account})
     return None
 
+def _apply_walltime(app: AppCtx, shape: str, rt: ShapeRuntime, walltime: str | None) -> str | None:
+    """Point this shape's next block at `walltime` (HH:MM:SS, checked: terms.walltime_arg) — the walltime analogue of
+    _apply_partition, refused (nothing applied) while work of ours holds the block. compute-shape only (the login node
+    has no block walltime). A change is a different block (_repoint: spend is asked again); the walltime persists for
+    the session, a stop included, and every bound read from the shape's config — the task ceiling of the runner rebuilt
+    for it, the walltime presumption, the billing bound — reads the new block's."""
+    if walltime is None or not rt.user_endpoint_config.get("compute"):
+        return None
+    if rt.user_endpoint_config.get("walltime") == walltime:
+        app.compute_choice["walltime"] = walltime  # named, though unchanged: the session's choice now (its source)
+        return None
+    live = _live_task_handles(app, shape)
+    if live:
+        return (f"can't change walltime to {walltime!r}: a task is still running "
+                f"(task_id={live[0][0]!r}) on shape {shape!r}. poll_task it to completion first (stop_endpoint "
+                "refuses while it runs).")
+    if rt.inflight:
+        return (f"can't change walltime to {walltime!r}: a command is still running on shape {shape!r} "
+                "(inside run_shell's wait). Let it return, then change it.")
+    if (held := _batch_rows_refusal(app, shape, f"walltime to {walltime!r}")) is not None:
+        return held
+    _repoint(app, shape, rt, {"walltime": walltime})
+    return None
+
 def _apply_resources(app: AppCtx, shape: str, rt: ShapeRuntime, updates: dict[str, Any]) -> str | None:
     """Point this shape's next block at a size (resources.requested's updates: cores, memory, GPUs per node, nodes,
     whole node; None clears a key) — the analogue of _apply_partition and _apply_account. A real change is a different
@@ -2234,8 +2260,8 @@ def _apply_resources(app: AppCtx, shape: str, rt: ShapeRuntime, updates: dict[st
     return None
 
 def _repoint(app: AppCtx, shape: str, rt: ShapeRuntime, updates: dict[str, Any]) -> None:
-    """A real partition, account or size change (`updates`: config key -> value; None clears the key), once nothing of
-    ours holds the block: a different block.
+    """A real partition, account, size or walltime change (`updates`: config key -> value; None clears the key), once
+    nothing of ours holds the block: a different block.
 
     The spend confirmation covered the old terms' block only, so it is dropped: the call answers needs_confirmation
     unless it carries confirm_spend=True itself, and the answer says what became of the old block
@@ -2256,9 +2282,10 @@ def _repoint(app: AppCtx, shape: str, rt: ShapeRuntime, updates: dict[str, Any])
     # again (review round 3: 65 CPUs quoted on one partition started on another after ensure_endpoint_up moved it)
     app.batch_quoted.clear()
     uec = rt.user_endpoint_config
-    terms = block_key(app, rt)  # partition, account and what the block holds: what the confirmation covered
+    terms = block_key(app, rt)  # partition, account, what the block holds, walltime: what the confirmation covered
     confirmed = _billable(rt) and rt.spend_confirmed
     sized = any(k in resources.SIZE_KEYS for k in updates)
+    timed = "walltime" in updates
     if _has_login_shape(app):  # an SSH endpoint: a block idles out — banked to that latest end, not named
         _leave_block(app, shape, rt, how="switch", remember=False)
     elif (left := _leave_switched(app, shape, rt)) is not None:  # a facility endpoint: it bills on, and is named
@@ -2266,14 +2293,15 @@ def _repoint(app: AppCtx, shape: str, rt: ShapeRuntime, updates: dict[str, Any])
     if confirmed:
         rt.spend_confirmed = False
         rt.switch.terms = terms
-        rt.switch.size_moved = sized
+        rt.switch.size_moved, rt.switch.walltime_moved = sized, timed
         # what the old terms' block does now (notices.spend._switch_fate): a block that came up idle-releases after its
         # last task; one that never did may sit HELD, which never starts or idle-releases
         rt.switch.left_up, rt.switch.left_pilots = _came_up(rt), rt.pilots
     elif rt.reap.why is not None and rt.switch.reap_terms is None:
         rt.switch.reap_terms = terms  # spend is asked anyway (a reap): remember the reap's terms
-    elif rt.switch.terms is not None and sized:  # a later switch of an already-switched shape moved the size
-        rt.switch.size_moved = True
+    elif rt.switch.terms is not None:  # a later switch of an already-switched shape: what it moved too
+        rt.switch.size_moved = rt.switch.size_moved or sized
+        rt.switch.walltime_moved = rt.switch.walltime_moved or timed
     # A check of the old terms still queued may have asked their user endpoint for a block that can still land: the
     # old runner is retired NOW, before the terms change, and the endpoint keeps its checks (`_retire_runner`) — with
     # the old terms and the pilot that died there, if one did — so a stop still sees, cancels and names them. (A switch

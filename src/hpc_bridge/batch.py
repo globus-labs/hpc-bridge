@@ -852,7 +852,8 @@ async def run_batch(app: AppCtx, *, ensure_up: EnsureUp, command: str | None = N
         fits = int(block_wall - MARGIN_S)
         return refused(f"task_walltime_s {wall:g} s does not fit the block: its walltime is {int(block_wall)} s, and "
                         f"a task needs task_walltime_s + {MARGIN_S:g} s of it left to be admitted, so this batch would "
-                        f"never start a row. Ask for a longer block, or rows of at most {fits} s.")
+                        f"never start a row. Ask the user for a longer block (ensure_endpoint_up's walltime=), or rows "
+                        f"of at most {fits} s.")
     measure = measure_of(app, rt)
     if (why := _multi_node(rt, measure)) is not None:
         return refused(why, notice=_MULTI_NODE_NOTE)

@@ -92,6 +92,9 @@ AccountSource = Literal["this_call", "earlier_call", "env", "none_set", "none_ne
 #   facility     nothing asked and nothing known of the partition: the facility's own default (a registry entry's
 #                `exclusive`, parsl's whole node, or a facility endpoint's template)
 SizeSource = Literal["this_call", "earlier_call", "proposed", "partition", "facility"]
+# Where a block's walltime comes from (BlockTerms): ensure_endpoint_up(walltime=…) this call or an earlier one this
+# binding, or the route's default (the registry entry's, the facility details', or a facility endpoint's own).
+WalltimeSource = Literal["this_call", "earlier_call", "default"]
 
 # The value checks of what reaches a scheduler's command line or a shell, in one place (jobs, pool, handoff and
 # scheduler_ops read them; review 2026-12): none of these lets a value become code.
@@ -99,6 +102,7 @@ SizeSource = Literal["this_call", "earlier_call", "proposed", "partition", "faci
 # `match` let '01:00:00\n' through: review 2026-12, round 1).
 NAME = re.compile(r"[A-Za-z0-9_.:-]{1,64}")                                     # a partition, account, queue
 WALLTIME = re.compile(r"(\d{1,3}-)?\d{1,3}:\d{2}:\d{2}")                        # HH:MM:SS or D-HH:MM:SS
+BLOCK_WALLTIME = re.compile(r"(\d{1,3}):([0-5]\d):([0-5]\d)")   # ensure_endpoint_up's: [H]H:MM:SS, hours past 24
 NATIVE_ID = re.compile(r"[0-9]{1,12}(\[\])?(\.[A-Za-z0-9][A-Za-z0-9.-]{0,63})?")  # a Slurm or PBS job id
 UUID = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
 
@@ -324,6 +328,7 @@ class BlockTerms(BaseModel):
     account_hint: str | None = None         # the registry entry's: where a user finds the account to charge
     nodes: int | None = 1                   # None: not sent — the facility's own default size
     walltime: str | None = None             # HH:MM:SS (Slurm's D-HH:MM:SS too); None: the facility's own default
+    walltime_source: WalltimeSource | None = None   # where it came from; None with no walltime sent
     max_node_hours: float | None = None     # nodes × walltime in hours: what this one block can bill at most
     compute_only: bool = False              # a facility endpoint: no free login shape, every command bills
     # The block's slice of each node (hpc_bridge.resources): whole nodes (True), a slice (False), or not known (None:

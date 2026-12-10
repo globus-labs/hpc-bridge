@@ -5,6 +5,29 @@ installed plugin only when that version changes); git tags mark releases.
 
 ## Unreleased
 
+### Added
+- **`ensure_endpoint_up(walltime="HH:MM:SS")`: ask for a block as long as the work needs** (vault `Planned/Next
+  priorities 2026-10.md` item 4, `Modules/warmth.md`, `Modules/terms.md`; proof
+  `test_walltime_is_the_ssh_blocks_walltime_in_its_terms_its_provider_config_and_its_task_ceiling` and the rest of
+  `tests/test_block_walltime.py`, red on 381ef5a). Old → new: every block got its route's default walltime (Crux's and
+  Polaris's personal routes 30 minutes, the Anvil and Delta facility blocks 15) and the agent had no way to ask for
+  more — a Crux user (2026-12-10) needed longer blocks → `walltime=` takes `HH:MM:SS` (`H:MM:SS` too; hours may pass
+  24, `48:00:00`), more than zero, and refuses anything else with the format. It is a term like the partition: the
+  terms show it with where it came from (`block.walltime_source`: `this_call`, `earlier_call`, `default`) and count the
+  most the block can bill from it; it persists for the session, a stop included (connect_facility's next-block terms
+  read it too); a change on a confirmed block is a different block, so spend is asked again ("the partition, account or
+  walltime has changed") unless the call carries `confirm_spend=True`, and it is refused while a task, a command or
+  batch rows hold the block. The task ceiling, the walltime presumption and the billing bound read the new block's
+  walltime; a block derived by `run_batch` keeps the session's, and a block confirmed inside a budget envelope is
+  reserved for the walltime the call names. The personal route writes it into hpc-bridge's own provider config; a
+  facility endpoint receives it under its template's name for it (`key_map`), and one whose template takes no walltime
+  refuses it, saying the facility's template fixes how long a block runs (never dropped silently); so does a facility
+  whose own `scheduler_options` set a walltime (that line stands over parsl's). hpc-bridge knows no queue's limit: an
+  over-long block is the scheduler's REJECTED submission, whose answer now names the walltime it was submitted with,
+  and whose re-ask tells a shorter walltime from the same terms. `submit_job` with no `walltime`, and an
+  `export_handoff` config that names none, take the session block's, as they take its partition and account — now the
+  chosen one.
+
 ### Fixed
 - **A scheduler job carries the facility's own directives, as its block does** (`jobs.facility_directives`; proof
   `test_a_crux_job_carries_the_facility_filesystems_directive_before_its_own` in `tests/test_facility_routes.py`, red

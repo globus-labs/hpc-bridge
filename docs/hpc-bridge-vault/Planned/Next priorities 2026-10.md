@@ -23,7 +23,8 @@ this up again in the week of 2026-10-12.
 | 2 output truncation | #174 | open, ready |
 | 3 Esc/stop honesty | #175 | open, ready |
 | 5 sbatch spend hole | #176 | open, ready |
-| 4 walltime, 6 switch/reconnect, 10 long-poll | — | **deferred until #173 and #175 merge** (they rewrite the same functions in warmth/server/connect) |
+| 4 walltime | — | **done 2026-12-10** (`feat/block-walltime`: `ensure_endpoint_up(walltime=…)`) |
+| 6 switch/reconnect, 10 long-poll | — | **deferred until #173 and #175 merge** (they rewrite the same functions in warmth/server/connect) |
 | 7 actionable NO ACCOUNT | — | **not started**: its implementer was cut off by the account's weekly usage limit before committing anything |
 | 15 parsl check at attach | — | not started |
 | 3b quick commands unseen by parsl | — | design question; item 1's shelved redesign is on branch `wip/3b-option-c-jobid` |
@@ -277,7 +278,13 @@ old spend clock running; and (pre-existing) a failed dispatch clears `warm_confi
 off. Proofs: the round-3 throwaway tests and parsl `Strategy` simulations (kept with the branch's notes). Order:
 make activity visible to parsl (or measure what it sees) → then the ask-before-sending rule and the job id.
 
-**4. Walltime (verified).** The only agent knobs are `partition`/`account` (`server.py:309-334`); walltime is already
+**4. Walltime (verified).** **DONE 2026-12-10** (branch `feat/block-walltime`; [[warmth]] `_apply_walltime`, [[terms]]
+`walltime_arg` / `walltime_refusal`, [[The MCP tools]]): `ensure_endpoint_up(walltime="HH:MM:SS")` is a term like the
+partition — it persists for the session, a change re-asks spend, the terms show it with its source and count the worst
+case from it; a facility endpoint whose template takes none refuses it. Not "validated against a cap": hpc-bridge
+knows no queue's walltime limit, so an over-long block is the scheduler's REJECTED submission, which names the
+walltime it was sent with. Asked for by a Crux user (2026-12-10) whose personal-route blocks were 30 minutes. The
+original note: the only agent knobs are `partition`/`account` (`server.py:309-334`); walltime is already
 a per-submit template variable, so `walltime=` validated against a cap (an `_apply_walltime` beside
 `_apply_partition`, `warmth.py:337`) is a day's work and works on SSH and MEP. Anvil and Delta blocks are 15 minutes —
 a task there is cut at ~880 s with no recourse.

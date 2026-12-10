@@ -62,6 +62,18 @@ session's choice with no switch. `_provision` reads the size again after `adopt_
 and, when it differs, drops the confirmation before anything starts (`ShapeRuntime.resized`, said by the re-ask).
 `_repoint` records whether a switch moved the size (`switch.size_moved`) for the re-ask's words.
 
+**A block's walltime is a term too (2026-12-10, [[Next priorities 2026-10]] #4).** `_apply_walltime` is the analogue
+of `_apply_partition` for ensure_endpoint_up's `walltime=` (HH:MM:SS, checked by [[terms]] `walltime_arg`; compute
+shape only): refused while a task, a sync-wait command or batch rows hold the shape, a real change handed to
+`_repoint`, which records whether a switch moved it (`switch.walltime_moved`) for the re-ask's words ("partition,
+account or walltime"). `block_key` carries the walltime as its fourth term, and `_void_rejected` keeps it
+(`Rejection.walltime`), so the re-ask after an over-long block the scheduler REJECTED tells a shorter one from the same
+terms. The value persists in `AppCtx.compute_choice` like the partition, so `_seed_uec` seeds it after a stop and
+[[connect]]'s next-block terms read it. Every bound reads the walltime from the shape's config, which the switch
+rewrote: the runner rebuilt for it (`runner_stale`) gets its task ceiling (`config._task_ceiling_s`), and
+`_presumed_past_walltime`, `_release_bound` and `_resolve_left` read the new block's — the old block is left
+(`_leave_block`) on its own walltime before the config changes.
+
 **A block an earlier server left (2026-11-06, [[earlier]]).** `_provision` writes every NEW billed block request to the ledger (`earlier.record_request`) once its block request number is drawn and before its check is sent, and its scheduler job where the block is first confirmed warm (`earlier.record_up`) — or, for a block first found warm by a task of ours (no check ran, so no job was named), where the next check answers on it (`_learn_block_job`, from `_confirm_worker`: until then [[jobs]] takes every Globus Compute pilot of the account for it; review round 2 of the 2026-12-06 sweep fix, S-a); `_void_rejected` closes the record of a rejected one. At the spend floor, a yes that would start a block while an earlier server's block bills on this endpoint, that this yes would not reuse and no spend question of this process named, answers `needs_confirmation` (`earlier.must_ask`). In place of `_fresh_block`, under the same guard (no block of ours up, no work on it), a block an earlier server left on exactly these terms — the config it would send, with that block's request in it, hashes to the recorded one — is taken over (`earlier.reuse_for` / `adopt`: its `hpcb_block`, its age through `AppCtx.job_seen_since`), so the check lands on it and no second block starts. Before either, once the bring-up knows the endpoint id (and after `adopt_endpoint`), the ONE check every path to a billed block passes (review round 3): a record of another server open on that endpoint that this process has not read (`earlier.unread`) stops the yes — spend unconfirmed again, `rt.earlier_unread` set, nothing requested — and [[server]] `_ensure_endpoint_up` reads it off the lock and runs the call once more.
 
 ## A broken endpoint environment (2026-10-30, the returning-user cells)

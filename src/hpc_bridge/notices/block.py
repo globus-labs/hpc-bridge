@@ -182,8 +182,8 @@ def _submit_rejected_notice(error: str | None, *, submit: SubmitAnswer | None = 
                "retries it. " + _ask_terms("the reply") + ". Do not retry unchanged.")
         return out + (f" The scheduler's full output is in {where}." if where else "")
     out = (f"{head}: {_submit_rejection_cause(error, submit)}. " + created + "Not a queue wait: the scheduler refused "
-           "these terms — commonly an account, partition or QOS this facility will not take, or a missing resource "
-           f"request. {_ask_terms()}. Do not retry unchanged.")
+           "these terms — commonly an account, partition or QOS this facility will not take, a walltime over the "
+           f"queue's limit, or a missing resource request. {_ask_terms()}. Do not retry unchanged.")
     if submit is not None:
         return out  # the submit command's answer is all there is: its log holds no more of it
     if where:
@@ -235,12 +235,15 @@ def _not_submitted_notice(cause: str, *, submit: SubmitAnswer | None = None, ter
 def _submitted_terms(app: AppCtx, rt: ShapeRuntime) -> str:
     """What a refused submission went out on, as terms: the ones the rejection voided (`ShapeRuntime.rejection`), else
     the shape's own — `_partition_account`, in the facility's word for a partition, with "no account named" when none
-    was sent."""
+    was sent, and the walltime where the session chose it (ensure_endpoint_up's walltime=: one over the queue's limit
+    is refused too)."""
     rej = rt.rejection
-    partition, account = ((rej.partition, rej.account) if rej is not None else
-                          (rt.user_endpoint_config.get("partition"), rt.user_endpoint_config.get("account")))
+    uec = rt.user_endpoint_config
+    partition, account, walltime = ((rej.partition, rej.account, rej.walltime) if rej is not None else
+                                    (uec.get("partition"), uec.get("account"), uec.get("walltime")))
     return (f"submitted on {_partition_account(partition, account, queue_word(app))}"
-            + ("" if account else ", no account named"))
+            + ("" if account else ", no account named")
+            + (f", walltime {walltime}" if walltime and "walltime" in app.compute_choice else ""))
 
 
 def _rejected_notice(app: AppCtx, rt: ShapeRuntime, canary: CanaryResult) -> str:

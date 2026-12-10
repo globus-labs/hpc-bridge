@@ -3077,18 +3077,18 @@ async def _adopt_existing(app: AppCtx, native: str, *, req: EnvelopeRequest, con
 # ---- the compute block, admitted against the envelope ----------------------------------------------------------------
 
 async def block_admission(app: AppCtx, shape: str, *, partition: str | None, account: str | None = None,
-                          sizing: dict[str, Any] | None = None) -> EndpointStatus | None:
+                          sizing: dict[str, Any] | None = None, walltime: str | None = None) -> EndpointStatus | None:
     """A compute block confirmed while this session's envelope is open is admitted against it: its worst case — the
     size THIS call confirms (its nodes, cores, partition, account: review B1), at the partition's billing, for its
-    walltime and never below the queue's minimum charge — is reserved, or the confirmation is answered
-    needs_confirmation naming the envelope. A confirmed block resized by a later confirmation is admitted again. None:
-    no envelope here (the 0.1.18 floor alone), or it fits."""
+    walltime (the one this call names, else the block's) and never below the queue's minimum charge — is reserved, or
+    the confirmation is answered needs_confirmation naming the envelope. A confirmed block resized by a later
+    confirmation is admitted again. None: no envelope here (the 0.1.18 floor alone), or it fits."""
     from . import warmth
 
     if shape != "compute" or not _has_login_shape(app):
         return None
     rt = app.shapes.get(shape)
-    named = partition is not None or account is not None or bool(sizing)
+    named = partition is not None or account is not None or bool(sizing) or walltime is not None
     if rt is not None and rt.spend_confirmed and not named:
         return None
     uec = dict(rt.user_endpoint_config) if rt is not None else warmth._seed_uec(app, shape)
@@ -3098,6 +3098,8 @@ async def block_admission(app: AppCtx, shape: str, *, partition: str | None, acc
         uec["partition"] = partition
     if account:
         uec["account"] = account
+    if walltime:
+        uec["walltime"] = walltime
     for k, v in (sizing or {}).items():
         if v is None:
             uec.pop(k, None)
@@ -3119,7 +3121,7 @@ async def block_admission(app: AppCtx, shape: str, *, partition: str | None, acc
         return EndpointStatus(status="needs_confirmation", block_state="cold", endpoint_id=app.state.endpoint_id,
                               notice=(f"Envelope {e['id']} is open, and this block's cost cannot be bounded (its "
                                       "partition's node size or the walltime is not known), so it cannot be admitted "
-                                      "against the envelope: name cores=/nodes= and a walltime. Nothing was started."))
+                                      "against the envelope: name cores=/nodes= and walltime=. Nothing was started."))
     size, rate, unit, min_h, worst = p.size, p.rate, p.unit, p.min_h, p.worst
     await tick(app, envelope_ids=[e["id"]])
     e = _ledger(app).envelope(e["id"]) or e

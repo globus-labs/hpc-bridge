@@ -1,7 +1,7 @@
 """The block's terms and the spend question: the one line that states a block's terms (queue and account with where
 each came from, its size, walltime and most it can bill), connect_facility's question, ensure_endpoint_up's and
-run_shell's "not confirmed" and account floor, why spend is asked again, what a partition, account or size switch does
-to the block it moved away from, a term the facility would drop, and a preset not used here."""
+run_shell's "not confirmed" and account floor, why spend is asked again, what a partition, account, size or walltime
+switch does to the block it moved away from, a term the facility would drop, and a preset not used here."""
 from __future__ import annotations
 
 import math
@@ -12,7 +12,7 @@ from typing import Any
 from .. import config, resources
 from ..context import AppCtx, LeftBlock, SeenPilots, ShapeRuntime, _has_login_shape
 from ..models import BlockTerms
-from ..terms import block_key, block_terms, queue_word, size_key, size_moved, wire_keys
+from ..terms import block_key, block_terms, queue_word, size_key, size_moved, walltime_moved, wire_keys
 from .phrases import _ago, _idle_window_text, _left_block_clause, _partition_account, _skipped_end, more_cpus_clause
 
 
@@ -41,6 +41,7 @@ _QUEUE_FROM = {
 }
 _ACCOUNT_FROM = {"this_call": "set by this call", "earlier_call": "chosen earlier this session",
                  "env": "the HPC_BRIDGE_ACCOUNT preset"}
+_WALLTIME_FROM = {"this_call": "set by this call", "earlier_call": "chosen earlier this session"}   # a default: unsaid
 
 def _needs_an_account(t: BlockTerms) -> bool:
     """The block cannot start without an account, and none is set: the user must name one."""
@@ -87,8 +88,9 @@ def _terms_line(app: AppCtx, t: BlockTerms, *, compute_note: bool = True, lead: 
                if t.max_charge is not None and t.charge_basis else "")
     if t.walltime:
         nh = t.max_node_hours
-        size += f" for up to {t.walltime}" + (f" (at most {nh:g} node-hour{'' if nh == 1 else 's'}{charged})" if nh
-                                              else "")
+        said = [w for w in (_WALLTIME_FROM.get(t.walltime_source or ""),
+                            f"at most {nh:g} node-hour{'' if nh == 1 else 's'}{charged}" if nh else None) if w]
+        size += f" for up to {t.walltime}" + (f" ({'; '.join(said)})" if said else "")
     else:
         size += " for the facility's default walltime"
     line = f"{lead}: {where}; {acct}; {size}. " + _hint_sentence(t) + _size_sentence(app, t)
@@ -258,7 +260,8 @@ def _reask_prefix(app: AppCtx | None, rt: ShapeRuntime | None) -> str:
         out += f"Confirm spend again with the user: {rt.resized}; nothing was started. "
     if (rej := rt.rejection) is not None:  # warmth._void_rejected: the confirmation covered a block never created
         uec = rt.user_endpoint_config
-        same = ((rej.partition, rej.account) == (uec.get("partition"), uec.get("account"))
+        wall = rej.walltime if rej.walltime is not None else uec.get("walltime")   # None: not recorded, as a size
+        same = ((rej.partition, rej.account, wall) == (uec.get("partition"), uec.get("account"), uec.get("walltime"))
                 and (app is None or rej.size in (None, size_key(app, uec))))
         on = _partition_account(rej.partition, rej.account, word)
         if not rej.by_scheduler:   # it failed, and not by the scheduler refusing these terms
@@ -270,7 +273,7 @@ def _reask_prefix(app: AppCtx | None, rt: ShapeRuntime | None) -> str:
                    f"{on} ({rej.cause}), so no block was created and the earlier "
                    "confirmation covered nothing that runs. "
                    + ("Confirming the same terms again repeats a request the scheduler refuses. " if same else
-                      f"The {_changed(app, (rej.partition, rej.account, rej.size), rt)} has changed since. "))
+                      f"The {_changed(app, (rej.partition, rej.account, rej.size, wall), rt)} has changed since. "))
     if rt.reap.why is not None:
         # Found by a check (kicked): a replacement may already be running, and billing from when it started.
         bills = ("a replacement bills from the moment it starts, confirmed or not" if rt.reap.kicked else
@@ -376,15 +379,19 @@ def _rejected_switch_note(app: AppCtx, rt: ShapeRuntime, switched: tuple[Any, ..
 
 def _changed(app: AppCtx | None, old: tuple[Any, ...], rt: ShapeRuntime, *, back: bool = False) -> str:
     """What a switch moved, in the words the notices always used: "partition or account" — "…, account or size" when
-    the block's size is among what changed (or, `back`, among what the switches since the confirmation moved:
-    `rt.switch.size_moved`)."""
+    the block's size is among what changed, "…, account or walltime" its walltime, "…, account, size or walltime"
+    both (or, `back`, among what the switches since the confirmation moved: `rt.switch.size_moved`,
+    `rt.switch.walltime_moved`)."""
     word = queue_word(app) if app is not None else "partition"
     moved = rt.switch.size_moved if back else size_moved(app, old, rt)
-    return f"{word}, account or size" if moved else f"{word} or account"
+    timed = rt.switch.walltime_moved if back else walltime_moved(old, rt)
+    parts = [word, "account", *(["size"] if moved else []), *(["walltime"] if timed else [])]
+    return ", ".join(parts[:-1]) + " or " + parts[-1]
 
 
 def _old_terms(app: AppCtx | None, old: tuple[Any, ...], rt: ShapeRuntime | None = None) -> str:
-    """The terms a switch moved away from: the partition and account, and the block's size where the size moved."""
+    """The terms a switch moved away from: the partition and account, and the block's size and walltime where each
+    moved."""
     word = queue_word(app) if app is not None else "partition"
     out = _partition_account(old[0], old[1], word)
     size = old[2] if len(old) > 2 and old[2] is not None else None
@@ -392,6 +399,9 @@ def _old_terms(app: AppCtx | None, old: tuple[Any, ...], rt: ShapeRuntime | None
         nodes, whole, cores, mem, gpus = size
         out += ", " + resources.size_words(nodes=nodes, whole_node=whole, cores=cores, memory_gb=mem,
                                            memory_default=False, gpus=gpus)
+    wall = old[3] if len(old) > 3 else None
+    if wall and rt is not None and (walltime_moved(old, rt) or rt.switch.walltime_moved):
+        out += f", walltime {wall}"
     return out
 
 def _spend_floor_guidance(app: AppCtx | None, terms: BlockTerms | None = None) -> str:
