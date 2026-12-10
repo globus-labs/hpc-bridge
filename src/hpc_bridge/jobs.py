@@ -1108,13 +1108,26 @@ def job_dir(app: AppCtx, job_id: str) -> str:
     return f"{app.scratch_root.rstrip('/')}/jobs/{job_id}"
 
 
+def facility_directives(app: AppCtx, sched: str) -> list[str]:
+    """The facility's own scheduler_options lines that `sched` reads as directives, as its blocks carry them — ALCF's
+    `#PBS -l filesystems=home`, without which Polaris's, Aurora's and Crux's qsub refuse every job ("Resource:
+    filesystems is required to be set": a Crux submit_job, 2026-12-10). A job's and a swarm's script carry them first,
+    so the script's own directives, after them, win any option both set (sbatch and qsub take the last). They never set
+    the terms anyway: an SSH entry's lines that would are dropped at read (`CatalogEntry._no_terms_in_extra`), and
+    details= that would are refused (`binding._directive_details`)."""
+    prefix = "#PBS" if sched == "pbs" else "#SBATCH"
+    opts = getattr(getattr(app.facility, "profile", None), "scheduler_options", None) or ""
+    return [ln.strip() for ln in str(opts).splitlines() if ln.strip().startswith(prefix + " ")]
+
+
 def job_script(app: AppCtx, *, job_id: str, envelope_id: str, spec: Spec, deadline: float) -> str:
-    """The job's frozen script: the header from the terms (every value checked: none can become code), the session's
-    cwd and env as they were at submit (copied beside the script by the call that writes it), the command (base64),
-    its exit code written beside the script. A Slurm job's `--deadline` is DEADLINE_MARK here: the writing call says
-    the deadline in the cluster's own local time (sbatch reads it so, and no TZ is forced on sbatch)."""
+    """The job's frozen script: the facility's own directives (`facility_directives`), the header from the terms (every
+    value checked: none can become code), the session's cwd and env as they were at submit (copied beside the script
+    by the call that writes it), the command (base64), its exit code written beside the script. A Slurm job's
+    `--deadline` is DEADLINE_MARK here: the writing call says the deadline in the cluster's own local time (sbatch
+    reads it so, and no TZ is forced on sbatch)."""
     sched = scheduler_of(app)
-    lines = ["#!/bin/bash"]
+    lines = ["#!/bin/bash", *facility_directives(app, sched)]
     if sched == "pbs":
         sel = f"{spec.nodes}:ncpus={spec.cores or 1}"
         if spec.memory_gb and spec.whole_node is False:   # a fraction as the MB it is (review G4)

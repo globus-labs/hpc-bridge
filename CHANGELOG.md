@@ -5,6 +5,15 @@ installed plugin only when that version changes); git tags mark releases.
 
 ## Unreleased
 
+### Fixed
+- **A scheduler job carries the facility's own directives, as its block does** (`jobs.facility_directives`; proof
+  `test_a_crux_job_carries_the_facility_filesystems_directive_before_its_own` in `tests/test_facility_routes.py`, red
+  on 381ef5a). Old → new: `submit_job` wrote its script's header from the job's terms alone, so on Crux's personal
+  route qsub refused every job ("Resource: filesystems is required to be set": found in the user's own session on
+  2026-12-10; Polaris's personal route and a details= cluster with `scheduler_options` the same) → the script starts
+  with the facility's `scheduler_options` directive lines (`#PBS -l filesystems=home`), then the job's own, which win
+  any option both set. A swarm's script takes the same lines from the same helper, now before its request's.
+
 ## 0.1.34 — 2026-12-10 — ALCF Crux joins the registry, with both routes
 
 ### Added
