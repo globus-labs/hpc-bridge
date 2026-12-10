@@ -305,17 +305,15 @@ def _directives(sched: str, request: str) -> list[str]:
 
 def job_script(app: AppCtx, row: dict[str, Any], *, job_id: str, envelope_id: str, mailbox: str,
                deadline_at: float) -> str:
-    """The swarm's frozen job script: its directives exactly the confirmed request's (plus the facility's own
-    scheduler_options lines), the job's hosts in order, one counterpart per other host (the launch line), the lead's in
-    the foreground — when it exits, the job ends."""
+    """The swarm's frozen job script: its directives exactly the confirmed request's (after the facility's own
+    scheduler_options lines: `jobs.facility_directives`), the job's hosts in order, one counterpart per other host (the
+    launch line), the lead's in the foreground — when it exits, the job ends."""
     t = _terms(row)
     sched = t.scheduler
     sid = row["id"]
-    prefix = "#PBS" if sched == "pbs" else "#SBATCH"
-    head = [f"#PBS -N hpcb-{sid}"] if sched == "pbs" else [f"#SBATCH --job-name=hpcb-{sid}"]
+    head = jobs.facility_directives(app, sched)
+    head += [f"#PBS -N hpcb-{sid}"] if sched == "pbs" else [f"#SBATCH --job-name=hpcb-{sid}"]
     head += _directives(sched, t.request)
-    opts = getattr(getattr(app.facility, "profile", None), "scheduler_options", None) or ""
-    head += [ln.strip() for ln in str(opts).splitlines() if ln.strip().startswith(prefix + " ")]
     how = getattr(app.facility, "swarm_launch", None) or DEFAULT_LAUNCH.get(sched, "ssh")
     hosts = ('awk \'!seen[$0]++\' "$PBS_NODEFILE" > nodes' if sched == "pbs"
              else 'scontrol show hostnames "$SLURM_JOB_NODELIST" > nodes')

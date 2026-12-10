@@ -26,6 +26,7 @@ from __future__ import annotations
 import copy
 import datetime
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from pydantic import ValidationError
@@ -853,6 +854,34 @@ async def test_the_crux_seed_offers_both_routes_proven_live_on_2026_12_10():
     assert ingest("idx", SEED_DIR / "alcf-crux.yaml", client) == 1
     assert docs[0]["ingest_data"]["gmeta"][0]["subject"] == "alcf:crux"
     assert docs[0]["ingest_data"]["gmeta"][0]["content"]["personal"]["ssh_host"] == "crux.alcf.anl.gov"
+
+
+async def test_a_crux_job_carries_the_facility_filesystems_directive_before_its_own():
+    """Crux (2026-12-10, the user's own session): submit_job's script named no filesystems, and Crux's qsub refused it
+    ("Resource: filesystems is required to be set") — a block on the same route carries `#PBS -l filesystems=home`,
+    and so must every job and swarm script. The facility's lines come first, so the job's own directives win."""
+    from hpc_bridge import jobs
+    from hpc_bridge.catalog.bundled import BundledCatalog
+    from hpc_bridge.facility.remote import profile_from_catalog_entry
+
+    p = (await BundledCatalog().get("crux")).route("personal")
+    fac = FakeFacility()
+    fac.profile = profile_from_catalog_entry(p, user="x-u", account="")
+    app = AppCtx(facility=fac, profile=Profile())
+    spec = jobs.Spec(command="true", session_id="default", account="MyProject", partition="debug", nodes=1,
+                     whole_node=True, cores=128, memory_gb=None, gpus=None, walltime_s=7200, tasks=1, throttle=None,
+                     array=None, depends=[], rate=1.0, per_task=2.0, worst_case=2.0, basis="", min_charge_h=None,
+                     shape=None)
+    script = jobs.job_script(app, job_id="job-0123456789ab", envelope_id="env-0123456789ab", spec=spec, deadline=0.0)
+    head = [ln for ln in script.splitlines() if ln.startswith("#PBS ")]
+    assert head[0] == "#PBS -l filesystems=home", head
+    assert {"#PBS -l select=1:ncpus=128", "#PBS -l place=excl", "#PBS -q debug", "#PBS -A MyProject",
+            "#PBS -l walltime=02:00:00"} <= set(head[1:]), head
+    # a Slurm facility's own lines too (a details= cluster's constraint), never a shell line among them
+    fac.profile = SimpleNamespace(scheduler="slurm", scheduler_options="#SBATCH --constraint=cpu\n# a comment")
+    script = jobs.job_script(app, job_id="job-0123456789ab", envelope_id="env-0123456789ab", spec=spec, deadline=0.0)
+    head = [ln for ln in script.splitlines() if ln.startswith("#SBATCH ")]
+    assert head[0] == "#SBATCH --constraint=cpu" and "# a comment" not in script.split("#SBATCH --job-name")[0], head
 
 
 # (Delta offers both since 2026-12-09: tests/test_partition_shapes_delta_route.py)
