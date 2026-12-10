@@ -5,6 +5,31 @@ installed plugin only when that version changes); git tags mark releases.
 
 ## Unreleased
 
+## 0.1.34 — 2026-12-10 — ALCF Crux joins the registry, with both routes
+
+### Added
+- **ALCF Crux joins the registry, with both routes** (`src/hpc_bridge/catalog/seed/alcf-crux.yaml`; proof
+  `test_the_crux_seed_offers_both_routes_proven_live_on_2026_12_10` in `tests/test_facility_routes.py`, red on
+  5dcfbdc). Old → new: `list_facilities` had no Crux, and `connect_facility('crux')` fell to a bring-your-own probe →
+  the entry `crux` (subject `alcf:crux`), whose connect answers `choose_route`. The **facility route** is ALCF's
+  multi-user endpoint `fd8b54bb-…` (`crux-esn-0001-ep`): Polaris's template with `system=crux`, queue and account
+  required, the facility's own Python 3.13 install on the workers. It was re-proven live on 2026-12-10 on one billed
+  `debug` block (about 0.01 node-hours): the worker saw all 256 CPUs of its node, although the template asks PBS for
+  one. The **personal route** (`crux-personal`, on `crux.alcf.anl.gov`) is the bring-your-own probe's config, as on
+  Polaris (`hsn0`, a scratch on the shared `/home`, MobilePASS+ at login, `-l filesystems=home`), proven by a free
+  check the same day: the bring-up on a login node, the queues and nodes read through the login shape, a teardown;
+  no block has run on it yet. Every general queue hands out whole nodes (pbsnodes `sharing=force_exclhost`), so a
+  block's terms say "1 whole node (128 cores)". Users' own queues and nodes on Crux are left out. Published to the
+  registry with this release; it needs no new plugin code (0.1.32 and later read both routes).
+- **The registry re-prove reports what the block can use**: `agentic/registry_reprove.py` prints the job id on
+  Slurm or PBS (to cancel it by id afterwards), `nproc`, and the CPU model, beside the host and user.
+
+### Docs
+- `docs/user/facilities.md`: Anvil's, Delta's and Polaris's personal routes are in the published entries (since
+  0.1.32 and 0.1.33), no longer "with a later release"; `docs/adding-a-facility.md` says how to add a facility
+  multi-user endpoint (read its template, `key_map`, the re-prove), replacing a paragraph that still listed Polaris,
+  Crux and Delta as not in the registry.
+
 ## 0.1.33 — 2026-12-09 — a facility block's worker matches its endpoint's parsl, or refuses; a whole node gets its cores; Delta back, costed by MAX_TRES, with a personal route; Polaris's personal route; a stop never says 'down' while something of ours can start a block; a passcode login leads with your own terminal; no SDK prompt without a login
 
 ### Added

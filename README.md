@@ -139,9 +139,10 @@ its own endpoint, goes through Globus.</sub></p>
 
 ## Facilities
 
-The public registry includes **ALCF Polaris** (PBS), **Purdue Anvil** and **NCSA Delta**, each through the
-facility's own endpoint with zero SSH, and **SDSC Expanse** (Slurm), over SSH with a one-time code, though SDSC asks
-that workflow tools not run on its login nodes ([what that means here](docs/user/facilities.md#sdsc-expanse-and-its-login-nodes)).
+The public registry includes **ALCF Polaris** and **ALCF Crux** (PBS), **Purdue Anvil** and **NCSA Delta**, each
+through the facility's own endpoint with zero SSH or through your own endpoint over SSH, and **SDSC Expanse**
+(Slurm), over SSH with a one-time code, though SDSC asks that workflow tools not run on its login nodes
+([what that means here](docs/user/facilities.md#sdsc-expanse-and-its-login-nodes)).
 Any other Slurm or PBS cluster you reach with an SSH key works too: the agent probes its login node and proposes the
 settings for you to confirm. [Facilities](docs/user/facilities.md) says what each one needs from you, and
 [Adding a facility](docs/adding-a-facility.md) how a cluster joins the registry.

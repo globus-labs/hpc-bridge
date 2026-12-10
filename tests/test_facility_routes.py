@@ -811,6 +811,50 @@ async def test_the_polaris_seed_offers_both_routes_its_personal_one_proven_live_
     assert docs[0]["ingest_data"]["gmeta"][0]["content"]["personal"]["ssh_host"] == "polaris.alcf.anl.gov"
 
 
+async def test_the_crux_seed_offers_both_routes_proven_live_on_2026_12_10():
+    """ALCF Crux (added 2026-12-10), Polaris's CPU-only sibling: its facility endpoint (the template Polaris's with
+    `system=crux`), re-proven on a billed debug block, and a personal route from the free bring-up on a login node
+    (`hsn0`, a scratch on the shared /home, MobilePASS+). Crux hands out whole nodes on its general queues (pbsnodes:
+    sharing=force_exclhost); the probe read them as per-core (12 single users' nodes, shared, tied to their own queues by
+    a resource it does not read), so the curated partitions say whole_node, and the personal route inherits them."""
+    from hpc_bridge.catalog.bundled import BundledCatalog
+    from hpc_bridge.catalog.ingest import ingest
+    from hpc_bridge.facility import endpoint_venv
+    from hpc_bridge.facility.remote import profile_from_catalog_entry
+
+    crux = await BundledCatalog().get("crux")
+    assert crux is not None and crux.routes() == ("facility", "personal")
+    assert (await BundledCatalog().get("alcf-crux")).id == "crux"                       # the bundled alias
+    # the facility route: the facility's own install (no worker_init), its queue under the template's name
+    assert crux.compute_mep_uuid == "fd8b54bb-9452-411d-8e3a-09408156a886" and crux.ssh_host is None
+    assert crux.facility_key == "alcf" and crux.account_required and "MyProject" in (crux.account_hint or "")
+    assert crux.compute.scheduler == "pbs" and crux.compute.env_setup == "" and crux.compute.worker_env is None
+    assert crux.compute.key_map == {"partition": "queue"}
+    assert crux.defaults.partition == "debug" and crux.defaults.walltime == "00:15:00"
+    shapes = {s.name: s for s in crux.defaults.partitions or ()}
+    assert set(shapes) == {"debug", "workq-route", "workq", "preemptable", "demand"}  # no single user's own queue
+    assert all(s.kind == "whole_node" and s.cores == 128 and not s.gpus for s in shapes.values())
+    assert shapes["debug"].max_nodes_per_job == 4
+    assert crux.verification is not None and crux.verification.endpoint_version == "4.20.0"
+    # the personal route
+    p = crux.route("personal")
+    assert p.id == "crux-personal" and p.subject == "alcf:crux-personal" and p.compute_mep_uuid is None
+    assert p.ssh_host == "crux.alcf.anl.gov" and p.auth_method == "mfa-otp" and p.allocation is None
+    assert (p.compute.scheduler, p.compute.interface) == ("pbs", "hsn0")
+    assert endpoint_venv.is_line(p.compute.env_setup), p.compute.env_setup
+    assert p.compute.scheduler_options == "#PBS -l filesystems=home"
+    assert {s.name: s.kind for s in p.defaults.partitions or ()}["debug"] == "whole_node"   # inherited
+    prof = profile_from_catalog_entry(p, user="x-u", account="")
+    assert prof.endpoint_name == "hpc-bridge-crux-personal" and prof.scratch_root == "/home/x-u/.hpc-bridge"
+    assert {r.route: r.proven for r in crux.route_summaries()} == {
+        "facility": "proven live on 2026-12-10", "personal": "proven live on 2026-12-10"}
+    docs: list = []
+    client = type("_Client", (), {"ingest": lambda self, index_id, doc: docs.append(doc)})()
+    assert ingest("idx", SEED_DIR / "alcf-crux.yaml", client) == 1
+    assert docs[0]["ingest_data"]["gmeta"][0]["subject"] == "alcf:crux"
+    assert docs[0]["ingest_data"]["gmeta"][0]["content"]["personal"]["ssh_host"] == "crux.alcf.anl.gov"
+
+
 # (Delta offers both since 2026-12-09: tests/test_partition_shapes_delta_route.py)
 @pytest.mark.parametrize(("fid", "routes"), [("expanse", ("personal",)), ("globus-labs", ("facility",))])
 async def test_the_other_seeds_keep_their_one_route(fid, routes):
