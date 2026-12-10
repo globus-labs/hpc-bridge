@@ -12,7 +12,9 @@ installed plugin only when that version changes); git tags mark releases.
   `tests/test_block_walltime.py`, red on 381ef5a). Old → new: every block got its route's default walltime (Crux's and
   Polaris's personal routes 30 minutes, the Anvil and Delta facility blocks 15) and the agent had no way to ask for
   more — a Crux user (2026-12-10) needed longer blocks → `walltime=` takes `HH:MM:SS` (`H:MM:SS` too; hours may pass
-  24, `48:00:00`), more than zero, and refuses anything else with the format. It is a term like the partition: the
+  24, `48:00:00`) in whole minutes, at least `00:01:00` (parsl writes Slurm's `--time` in whole minutes, rounded
+  down: under a minute was `--time=0`, no limit at all), and refuses anything else with the format. Naming the
+  block's own walltime spelled otherwise (`24:00:00` for a `1-00:00:00` default) is no switch. It is a term like the partition: the
   terms show it with where it came from (`block.walltime_source`: `this_call`, `earlier_call`, `default`) and count the
   most the block can bill from it; it persists for the session, a stop included (connect_facility's next-block terms
   read it too); a change on a confirmed block is a different block, so spend is asked again ("the partition, account or

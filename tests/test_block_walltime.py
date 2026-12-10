@@ -87,8 +87,24 @@ async def test_h_mm_ss_is_taken_as_hh_mm_ss_and_naming_the_same_walltime_again_i
     assert same.status == "up" and app.shapes["compute"].spend_confirmed and len(app.built) == 1
 
 
+async def test_the_same_walltime_spelled_otherwise_than_the_facilitys_default_is_no_switch():
+    """Review of #319, item 2: a facility's default walltime is its own text (details=: "1:00:00", Slurm's
+    "1-00:00:00"); naming the same length as HH:MM:SS on a confirmed block had dropped the confirmation and asked for
+    a new block. The same length is the same block: no switch, and the session keeps the config's own spelling."""
+    for default, named in (("1:00:00", "01:00:00"), ("1-00:00:00", "24:00:00")):
+        app = _app(walltime=default)
+        up = await _ensure_endpoint_up(app, shape="compute", confirm_spend=True)
+        assert up.status == "up" and app.shapes["compute"].spend_confirmed, up.notice
+        same = await _ensure_endpoint_up(app, shape="compute", walltime=named)
+        assert same.status == "up" and app.shapes["compute"].spend_confirmed and len(app.built) == 1, same.notice
+        assert _compute(app)["walltime"] == default and app.compute_choice["walltime"] == default
+
+
 @pytest.mark.parametrize("bad", ["2h", "120", "1:30", "00:60:00", "01:00:60", "1:2:3", "00:00:00", "-1:00:00",
-                                 "1-00:00:00", " 01:00:00", "01:00:00\n", "01:00:00:00", ""])
+                                 "1-00:00:00", " 01:00:00", "01:00:00\n", "01:00:00:00", "",
+                                 # review of #319, item 1: parsl writes Slurm's --time in whole minutes, rounded
+                                 # down — under a minute is --time=0, which Slurm reads as NO limit; seconds are lost
+                                 "00:00:30", "00:00:59", "01:30:45"])
 async def test_a_walltime_not_in_hh_mm_ss_is_refused_with_the_format_and_nothing_set(bad):
     app = _app()
     await _ensure_endpoint_up(app, shape="compute")

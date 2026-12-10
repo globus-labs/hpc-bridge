@@ -2193,8 +2193,11 @@ def _apply_walltime(app: AppCtx, shape: str, rt: ShapeRuntime, walltime: str | N
     for it, the walltime presumption, the billing bound — reads the new block's."""
     if walltime is None or not rt.user_endpoint_config.get("compute"):
         return None
-    if rt.user_endpoint_config.get("walltime") == walltime:
-        app.compute_choice["walltime"] = walltime  # named, though unchanged: the session's choice now (its source)
+    now = rt.user_endpoint_config.get("walltime")
+    # the same length is the same block, however the config spells it (a details= "1:00:00", Slurm's "1-00:00:00"):
+    # no switch, and the session keeps the config's own text, so the block's key and its config hash stay as they are
+    if now == walltime or (now and _parse_hhmmss(now) == _parse_hhmmss(walltime)):
+        app.compute_choice["walltime"] = now  # named, though unchanged: the session's choice now (its source)
         return None
     live = _live_task_handles(app, shape)
     if live:

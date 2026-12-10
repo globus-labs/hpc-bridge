@@ -64,7 +64,9 @@ and, when it differs, drops the confirmation before anything starts (`ShapeRunti
 
 **A block's walltime is a term too (2026-12-10, [[Next priorities 2026-10]] #4).** `_apply_walltime` is the analogue
 of `_apply_partition` for ensure_endpoint_up's `walltime=` (HH:MM:SS, checked by [[terms]] `walltime_arg`; compute
-shape only): refused while a task, a sync-wait command or batch rows hold the shape, a real change handed to
+shape only): the same length however the config spells it (a details= `1:00:00`, Slurm's `1-00:00:00`) is no
+switch, and the session keeps the config's own text (review of #319); refused while a task, a sync-wait command or
+batch rows hold the shape, a real change handed to
 `_repoint`, which records whether a switch moved it (`switch.walltime_moved`) for the re-ask's words ("partition,
 account or walltime"). `block_key` carries the walltime as its fourth term, and `_void_rejected` keeps it
 (`Rejection.walltime`), so the re-ask after an over-long block the scheduler REJECTED tells a shorter one from the same

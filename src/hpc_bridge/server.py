@@ -789,8 +789,8 @@ async def _checked_args(
     if walltime is not None:
         if (checked := walltime_arg(walltime)) is None:
             return await _malformed(app, shape, (
-                f"invalid walltime {walltime!r}: give how long the block runs as HH:MM:SS, more than zero — hours may "
-                "pass 24 (48:00:00 is two days). Nothing in this call was set or started."))
+                f"invalid walltime {walltime!r}: give how long the block runs as HH:MM:SS in whole minutes, at least "
+                "00:01:00 — hours may pass 24 (48:00:00 is two days). Nothing in this call was set or started."))
         walltime = checked
     # the block's size (hpc_bridge.resources): cores, memory and GPUs per node, the node count, whole nodes or not
     sizing, bad_size = resources.requested(cores, memory_gb, gpus, nodes, whole_node)
@@ -1315,8 +1315,8 @@ async def ensure_endpoint_up(
     too) or that the facility's template does not take, and several nodes on a facility's endpoint, are refused before
     anything is submitted, saying why. Ignored for shape="login".
 
-    `walltime` ("HH:MM:SS"; hours may pass 24, "48:00:00") is how long the block may run — the terms' default is the
-    facility's. Like `partition`, it persists for the session, and a change is a different block (spend is asked
+    `walltime` ("HH:MM:SS", whole minutes; hours may pass 24, "48:00:00") is how long the block may run — the
+    terms' default is the facility's. Like `partition`, it persists for the session, and a change is a different block (spend is asked
     again). A facility endpoint whose template fixes the walltime refuses it. hpc-bridge does not know a queue's limit:
     the scheduler refuses an over-long block (`down`, REJECTED). Ignored for shape="login".
 
@@ -4572,7 +4572,8 @@ async def submit_job(
     """Run `command` as a SCHEDULER JOB that outlives any endpoint (long walltime, arrays, dependencies) — SSH
     facilities only. The job carries the session's cwd and env (`session_id`); hpc-bridge writes it a frozen job.sh
     and tracks it in its ledger. Size as for ensure_endpoint_up (`partition`, `account`, `nodes`, `cores`,
-    `memory_gb`, `gpus`, `whole_node`) plus `walltime` (HH:MM:SS). `array`: task indices, e.g. "0-19" or "0-19%4"
+    `memory_gb`, `gpus`, `whole_node`) plus `walltime` (HH:MM:SS; omitted: the session's block walltime, as
+    ensure_endpoint_up's — name the job's own). `array`: task indices, e.g. "0-19" or "0-19%4"
     (at most 4 at once); `{index}` in the command is each task's index, written BARE (as run_batch's placeholders).
     `depends_on`: job- ids that must finish first. `adopt`: a scheduler job id submitted by hand, to bring under the
     envelope.

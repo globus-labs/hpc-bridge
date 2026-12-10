@@ -41,14 +41,16 @@ def _hhmmss(secs: int) -> str:
 
 def walltime_arg(value: object) -> str | None:
     """ensure_endpoint_up's `walltime=` as the block's config carries it (HH:MM:SS), or None where it is not one:
-    H:MM:SS or HH:MM:SS — hours may pass 24 (48:00:00 is two days), minutes and seconds under 60 — and more than zero.
-    Never Slurm's D-HH:MM:SS, which PBS does not read: one form on every scheduler. No queue's limit is known here: the
-    facility's scheduler refuses a block over it (a REJECTED submission)."""
+    H:MM:SS or HH:MM:SS — hours may pass 24 (48:00:00 is two days), minutes under 60 — in whole minutes, at least one.
+    parsl writes Slurm's --time in whole minutes, rounded down (`wtime_to_minutes`): seconds would be lost, and under a
+    minute is --time=0, which Slurm reads as NO limit while the terms counted seconds (review of #319). Never Slurm's
+    D-HH:MM:SS, which PBS does not read: one form on every scheduler. No queue's limit is known here: the facility's
+    scheduler refuses a block over it (a REJECTED submission)."""
     m = BLOCK_WALLTIME.fullmatch(value) if isinstance(value, str) else None
-    if m is None:
+    if m is None or int(m.group(3)) != 0:
         return None
-    secs = int(m.group(1)) * 3600 + int(m.group(2)) * 60 + int(m.group(3))
-    return _hhmmss(secs) if secs > 0 else None
+    secs = int(m.group(1)) * 3600 + int(m.group(2)) * 60
+    return _hhmmss(secs) if secs >= 60 else None
 
 
 def walltime_refusal(app: AppCtx, uec: Mapping[str, Any], walltime: str) -> str | None:
