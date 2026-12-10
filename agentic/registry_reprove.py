@@ -159,7 +159,11 @@ def main(argv: list[str]) -> int:
                 await asyncio.sleep(30)
             canary = _shape_runtime(app, "compute").last_canary
             if st.status == "up":
-                out = await _run_shell(app, "hostname; whoami; echo SLURM_JOB_ID=$SLURM_JOB_ID", shape="compute")
+                # the job's id on either scheduler (to cancel it by id afterwards) and the CPUs the worker can use (a
+                # block that bills a whole node must not run on one CPU: the Anvil field report of 2026-12-09)
+                out = await _run_shell(app, "hostname; whoami; echo JOB_ID=${SLURM_JOB_ID:-${PBS_JOBID:-}}; "
+                                            "echo NPROC=$(nproc); lscpu 2>/dev/null | grep -E "
+                                            "'^(Model name|Socket|Core|Thread)'", shape="compute")
                 print(f"  run_shell: {out.phase} exit={out.exit_code} stdout={out.stdout!r}", flush=True)
                 result["pass"] = out.phase == "complete" and out.exit_code == 0
             if canary is not None and canary.ok:

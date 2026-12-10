@@ -1,0 +1,100 @@
+# src/hpc_bridge/catalog/seed/alcf-crux.yaml
+# Curated ALCF Crux, ALCF's CPU-only system — the facility-run multi-user endpoint (zero SSH, compute only).
+
+# ALCF Crux via its facility-run MULTI-USER endpoint (documented, GA, beside Polaris's): zero SSH; the facility maps the
+# user's Globus identity (an ALCF identity, MobilePASS+, linked to their Globus login) to their ALCF account through
+# PAM. The facility owns the template, read from the endpoint on 2026-12-10: Polaris's with `system=crux`
+# (PBSProProvider on the `hsn0` address; `queue` and `account` required; select_options `system=crux`;
+# scheduler_options default `#PBS -l filesystems=home` — a full override replaces it, so re-include `filesystems=`;
+# max_idletime 240 s; nodes_per_block at most 176; additionalProperties: true, so a misspelt key is silently ignored,
+# not rejected). Workers run the facility's own install: its template appends /opt/globus-compute-agent/venv-py313/bin
+# to PATH after any worker_init, so the entry sends none and the worker matches the user endpoint by construction (no
+# worker_env pin). The client must run Python 3.13 like the workers. ALCF material from mid-2026 gives an older Crux
+# id (d01d0c83-…, the same host's earlier registration, offline); this one is current.
+# The template sends no CPU count, so a block asks PBS for `ncpus=1`; on Crux that does not confine it: the re-prove's
+# block (2026-12-10) saw all 256 CPUs (`nproc`; 2× AMD EPYC 7742, 64 cores each, 2 threads per core).
+# Source: https://docs.alcf.anl.gov/services/globus-compute/ and the endpoint's published template (2026-12-10).
+- id: crux
+  facility_key: alcf
+  facility: "ALCF / Argonne"
+  description: "ALCF Crux (PBS Pro; CPU-only nodes) via its multi-user endpoint — zero SSH; your ALCF identity must be linked to your Globus login, and a project (account) is required"
+  display_name: "ALCF Crux (MEP)"
+  aliases: [alcf-crux, crux-mep]
+  compute_mep_uuid: fd8b54bb-9452-411d-8e3a-09408156a886
+  ssh_host: null
+  auth_method: ssh-key
+  allocation: null
+  account_required: true            # the template requires `account`: the ALCF project to charge
+  account_hint: "your ALCF project name, as listed in the ALCF portal (e.g. MyProject)"
+  compute:
+    scheduler: pbs
+    interface: hsn0                 # informational: the facility template pins its own address
+    env_setup: ""                   # none: the template's default worker_init puts the facility's own venv on PATH
+    key_map:
+      partition: queue              # PBS: hpc-bridge's partition is the template's `queue`
+    scratch_root: "$HOME/.hpc-bridge"
+    endpoint_name: alcf-crux-mep
+  defaults:
+    partition: debug                # → queue; Crux's debug queue: small, short jobs, quick to start
+    walltime: "00:15:00"
+    max_workers_per_node: 1
+    nodes_per_block: 1
+    init_blocks: 1
+    max_blocks: 1
+    # Crux's queues, read live 2026-12-10 (free, read-only: qstat -Q, qstat -Qf, pbsnodes -a). 256 nodes alike: 256
+    # CPUs as PBS counts them (ncpus: 2× AMD EPYC 7742, 128 cores, 2 threads each, lscpu on a block) and 251 GiB. The 244 general nodes are `force_exclhost`
+    # (a job gets whole nodes, whatever it asks for); the other 12 are single users' own nodes behind their own queues,
+    # left out here. Limits per job: debug 1–4 nodes, 5 min–2 h, one running job per user; workq-route (routes to
+    # workq) up to 184 nodes (workq 176), 5 min–24 h; preemptable up to 10 nodes, 72 h; demand up to 64 nodes, 1 h,
+    # its group's members only.
+    partitions:
+      - {name: debug, kind: whole_node, cores: 128, memory_gb: 251.2, max_nodes_per_job: 4,
+         why: "ALCF Crux: pbsnodes sharing=force_exclhost (whole nodes); 1-4 nodes, up to 2 h"}
+      - {name: workq-route, kind: whole_node, cores: 128, memory_gb: 251.2, max_nodes_per_job: 184,
+         why: "ALCF Crux: whole nodes; routes to workq; up to 24 h"}
+      - {name: workq, kind: whole_node, cores: 128, memory_gb: 251.2, max_nodes_per_job: 176,
+         why: "ALCF Crux: whole nodes; up to 24 h"}
+      - {name: preemptable, kind: whole_node, cores: 128, memory_gb: 251.2, max_nodes_per_job: 10,
+         why: "ALCF Crux: whole nodes; up to 72 h, may be preempted"}
+      - {name: demand, kind: whole_node, cores: 128, memory_gb: 251.2, max_nodes_per_job: 64,
+         why: "ALCF Crux: whole nodes; up to 1 h; its group's members only"}
+  provenance: curated
+  last_validated: 2026-12-10
+  verification:                    # written by agentic/registry_reprove.py — what the live run met
+    verified_on: 2026-12-10
+    endpoint_version: "4.20.0"
+    python_version: "3.13.13"
+    template_sha256: "4eff30c72982fe4e384a6a7778e314c61ce2828ff249413a6eabcd183e96940f"
+    config_sha256: "4148c97a58000d517ef081968c0731a3a44a8ee03b911d49e86eef8784b3396d"
+    worker: "py3.13.13 dill0.3.9 parsl2026.11.2 gce4.20.0 on x1000c0s5b0n1"
+  # The PERSONAL route: an endpoint hpc-bridge stands up over SSH on a Crux login node, its own id `crux-personal`
+  # (endpoint `hpc-bridge-crux-personal`), so its ledger records, envelopes and spend never mix with the facility
+  # route's. From hpc-bridge's bring-your-own probe of the login node (2026-12-10), as on Polaris: `hsn0` is the
+  # high-speed network (the facility template's interface too); no $SCRATCH/$WORK is set, so the scratch is under the
+  # shared /home, which ALCF's Polaris and Crux mount alike. env_setup is hpc-bridge's own venv line as the probe
+  # proposed it (Polaris's, byte for byte): it only activates `{venv}-endpoint-<gce>-py<X.Y>`, which the bring-up builds
+  # over SSH with uv, re-keyed to the client's endpoint version and Python when read (facility/endpoint_venv.py). Every
+  # ALCF login takes a MobilePASS+ passcode: `mfa-otp`. No allocation listing: `sbank` has no parser yet.
+  # scheduler_options: the facility template's default, `filesystems=home` (the venv and the scratch are on /home). The
+  # probe read every queue as per-core: 12 of Crux's nodes are single users' own (sharing=default_shared, tied to their
+  # queues by a custom `queue_tags` resource the probe does not read), so the entry's whole-node partitions stand.
+  # `defaults` are merged over the entry's. `verified_on`: the free live check of 2026-12-10 — the bring-up on a login
+  # node, qstat -Q, qstat -Qf and pbsnodes -a through the login shape, a teardown to `down`; no block started, nothing
+  # billed.
+  personal:
+    ssh_host: crux.alcf.anl.gov
+    auth_method: mfa-otp
+    allocation: null
+    compute:
+      scheduler: pbs
+      interface: hsn0
+      env_setup: '__hb_b="{venv}"; __hb_v="$__hb_b-endpoint-4.18.0-py3.13"; unset PYTHONHOME; [ -e "$__hb_v" ] || [ ! -e "$__hb_b" ] || __hb_v=$__hb_b; [ -z "${SLURM_JOB_ID:-}${PBS_JOBID:-}" ] || "$__hb_v/bin/globus-compute-endpoint" version >/dev/null || { echo "hpc-bridge: endpoint venv $__hb_v (built on $(cat "$__hb_v/.hpcb-arch" 2>/dev/null || echo unknown)) does not run on $(hostname) ($(uname -m))" >&2; exit 1; }; export VIRTUAL_ENV="$__hb_v" PATH="$__hb_v/bin:$PATH"'
+      scratch_root: "/home/{user}/.hpc-bridge"
+      scheduler_options: "#PBS -l filesystems=home"
+    defaults:
+      partition: debug              # → the PBS queue; whole nodes (the entry's partitions)
+      walltime: "00:30:00"
+      max_workers_per_node: 2
+      nodes_per_block: 1
+      max_blocks: 1
+    verified_on: 2026-12-10

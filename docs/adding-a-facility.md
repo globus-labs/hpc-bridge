@@ -33,6 +33,9 @@ An un-catalogued cluster works today without any of this: give the agent an SSH 
 discovers the configuration and caches it locally. For a catalogued id the registry always wins over that
 local cache, so curated entries are the stable ones.
 
-Facilities that run a multi-user endpoint but are not yet in the registry (ALCF Polaris and Crux, NCSA
-Delta, NeSI) need per-facility template settings hpc-bridge does not model yet; the vault's
-[MEP facilities survey](hpc-bridge-vault/Reference/MEP%20facilities%20survey.md) tracks them.
+For a facility multi-user endpoint, read its published template and schema first (they are public: the
+endpoint's metadata), map hpc-bridge's keys onto the template's names with `compute.key_map` (ALCF's PBS template
+calls the partition `queue`), and prove it with `python agentic/registry_reprove.py <id> --account <acct> --record`,
+which runs one billed block and records what it met. `alcf-crux.yaml` (added 2026-12-10) is a recent example of both
+routes. Facilities that run one but are not yet in the registry (NeSI's, in early access) are tracked in the vault's
+[MEP facilities survey](hpc-bridge-vault/Reference/MEP%20facilities%20survey.md).
