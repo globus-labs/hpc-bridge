@@ -188,12 +188,34 @@ def _control_settings() -> tuple[str | None, int]:
         persist = 60
     if persist <= 0:
         return None, 60
-    from .state import _state_dir
+    named = os.environ.get("HPC_BRIDGE_SSH_CONTROL_DIR", "").strip()
+    if named:
+        cd = _named_control_dir(named)
+    else:
+        from .state import _state_dir
 
-    cd = _short_control_dir(str(_state_dir() / "cm"))
+        cd = _short_control_dir(str(_state_dir() / "cm"))
     os.makedirs(cd, mode=0o700, exist_ok=True)
     os.chmod(cd, 0o700)  # the socket lets commands run on the master without re-auth
     return cd, persist
+
+def _named_control_dir(value: str) -> str:
+    """HPC_BRIDGE_SSH_CONTROL_DIR: the socket dir a process with a state dir of its own shares with the user (the live
+    facility runner, at `~/.hpc-bridge/cm`, where the user's ssh config keeps their MFA facilities' masters). A teardown
+    never closes a shared connection (#321). A value that cannot serve is refused — never silently replaced by another
+    dir, as the default's `_short_control_dir` may be: relative, too long for a socket path, or a symlink, a file or
+    someone else's dir at that name."""
+    cd = os.path.expanduser(value)
+    why = ("is not an absolute path" if not os.path.isabs(cd) else
+           f"is too long for an SSH socket path (at most {_CONTROL_PATH_BUDGET} characters)"
+           if len(cd) > _CONTROL_PATH_BUDGET else None)
+    if why is None and os.path.lexists(cd):
+        st = os.lstat(cd)   # lstat: a planted symlink must not pass as the dir
+        why = ("is a symlink" if stat.S_ISLNK(st.st_mode) else "is not a directory" if not stat.S_ISDIR(st.st_mode)
+               else "belongs to another user" if hasattr(os, "getuid") and st.st_uid != os.getuid() else None)
+    if why is not None:
+        raise ValueError(f"HPC_BRIDGE_SSH_CONTROL_DIR={value!r} {why}: unset it, or name a short directory of yours")
+    return cd
 
 def _short_control_dir(preferred: str) -> str:
     if len(preferred) <= _CONTROL_PATH_BUDGET:

@@ -5,6 +5,15 @@ installed plugin only when that version changes); git tags mark releases.
 
 ## Unreleased
 
+### Added
+- **`HPC_BRIDGE_SSH_CONTROL_DIR`: the SSH sockets apart from the state** (`config._named_control_dir`; proof
+  `tests/test_ssh_control_dir.py`, red on 9f17e81). Old → new: the ControlMaster sockets always lived in
+  `<state dir>/cm`, so a process with a state dir of its own (the live facility runner) could not ride the user's
+  open sign-ins → `HPC_BRIDGE_SSH_CONTROL_DIR` names the socket dir; the runner sets it to `~/.hpc-bridge/cm`, where
+  the user's ssh config keeps their MFA facilities' masters. A value that cannot serve (relative, too long for a socket
+  path, a symlink, a file, another user's dir) is refused — never silently replaced, as the default's too-long
+  fallback is.
+
 ### Fixed
 - **A teardown never closes the shared SSH connection** (`facility/remote.py`; proof
   `test_teardown_never_closes_the_shared_ssh_master_and_says_how_to` in `tests/test_remote_facility.py` and

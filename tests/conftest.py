@@ -96,6 +96,8 @@ def _isolate_hpc_bridge_state(monkeypatch, tmp_path, request):
     test lands while the next one runs."""
     monkeypatch.setenv("HPC_BRIDGE_STATE_DIR", str(tmp_path / "hpc-bridge-state"))
     monkeypatch.setenv("HPC_BRIDGE_TEST_GUARD", "1")  # state._state_dir refuses the real one while it is set
+    # a developer's shared socket dir (the live runner's ~/.hpc-bridge/cm) never reaches a test: the state's own
+    monkeypatch.delenv("HPC_BRIDGE_SSH_CONTROL_DIR", raising=False)
     # ...and the Globus Compute SDK's own dir (its token store, storage.db): globus-compute-sdk 4.18 reads
     # GLOBUS_COMPUTE_USER_DIR at every call (sdk/compute_dir.py); hpc-bridge's endpoint CLI dir follows it
     gc = str(tmp_path / "globus-compute")
