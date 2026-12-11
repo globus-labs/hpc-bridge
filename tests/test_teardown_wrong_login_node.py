@@ -347,10 +347,10 @@ async def test_a_failure_that_finished_with_no_call_waiting_is_the_next_calls_an
             runs.append(eid)
             if len(runs) == 1:
                 await hold.wait()
-                return {"stopped": False, "deleted": False, "credentials_wiped": False, "ssh_closed": False,
+                return {"stopped": False, "deleted": False, "credentials_wiped": False, "ssh_kept": "",
                         "ssh_failed": False, "error": f"psutil.NoSuchProcess: process PID not found (pid={PID})"}
             # what a fresh start met live: the master was gone, and a new login needs a second factor
-            return {"stopped": False, "deleted": False, "credentials_wiped": False, "ssh_closed": False,
+            return {"stopped": False, "deleted": False, "credentials_wiped": False, "ssh_kept": "",
                     "ssh_failed": True, "error": "user@128.55.126.1: Permission denied (publickey,keyboard-interactive)."}
 
     app = _app(_F(), monkeypatch)
@@ -413,13 +413,15 @@ async def test_riding_the_alias_master_keeps_the_pin_for_the_rest_of_the_session
     assert fac.store.get(alias=ALIAS, name=NAME).login_host == PIN
 
 
-async def test_after_down_the_notice_names_only_the_connection_it_closed(tmp_path, monkeypatch):
-    # the user's master to the pin (on login12) is still open: "nothing of this session stays open" would be false
+async def test_after_down_every_shared_connection_stays_open_and_the_notice_says_how_to_close_it(tmp_path, monkeypatch):
+    # the user's masters stay as they were: their terminal, another session or a sweep may ride them (2026-12-11 —
+    # a teardown had closed the master the user signed in with, and the next contact needed a fresh passcode)
     pool, fac = _world(tmp_path, monkeypatch, masters={ALIAS: NODE, PIN: OTHER})
     res = await server._teardown_endpoint(_app(fac, monkeypatch))
-    assert res.status == "down" and PIN in pool.masters
+    assert res.status == "down" and PIN in pool.masters and ALIAS in pool.masters and fac.cli.closed == []
     assert "nothing of this session stays open" not in res.notice, res.notice
-    assert f"SSH connection to the login node was closed too ({ALIAS}" in res.notice, res.notice
+    assert "shared SSH connection was left open" in res.notice and "-O exit" in res.notice, res.notice
+    assert "was closed" not in res.notice, res.notice
 
 
 async def test_node_over_master_never_logs_in_without_an_open_master(tmp_path, monkeypatch):

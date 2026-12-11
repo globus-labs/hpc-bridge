@@ -3543,9 +3543,8 @@ async def _finish_teardown(app: AppCtx, eid: str, *, fac=None) -> EndpointStatus
                     return _teardown_failed(app, eid, report.get("error") or "ssh reached another login node", fac=fac)
                 unconfirmed = "stopped" in report and report["stopped"] is None  # measured (absent = not reported)
                 if unconfirmed and not report.get("deleted"):
-                    done = [w for k, w in (("credentials_wiped", "the Globus token copy hpc-bridge placed there was "
-                                            "removed"), ("ssh_closed", "the shared SSH connection was closed"))
-                            if report.get(k)]
+                    done = ["the Globus token copy hpc-bridge placed there was removed"] \
+                        if report.get("credentials_wiped") else []
                     return _teardown_failed(
                         app, eid, "the manager's stop could not be confirmed — the login node did not answer in time"
                         + (f" ({report.get('error')})" if report.get("error") else "")
@@ -3565,12 +3564,13 @@ async def _finish_teardown(app: AppCtx, eid: str, *, fac=None) -> EndpointStatus
                          "whether hpc-bridge placed the Globus token copy on the login node is not known (its local "
                          "record could not be read), so none was removed — it may be the user's own"
                          if report.get("credentials_unknown") else "no token store of ours was removed")
-                # the connection it closed, by name: another one (a master to a pin that reached another node, the
-                # user's own) may still be open
-                to = f"{report.get('ssh_closed_to')}, the one the teardown used; any other stays as it was" \
-                    if report.get("ssh_closed_to") else "the one the teardown used"
-                ssh = (f"; the shared SSH connection to the login node was closed too ({to})"
-                       if report.get("ssh_closed") else "")
+                # never closed (hpc-bridge borrows it: the user's terminal or another session may ride it), and said
+                # so — an agent left to guess told the user something false about their machine (live 2026-09-04)
+                # the command is the USER's: an agent that ran it would end the user's sign-in itself (review)
+                ssh = (f"; the shared SSH connection was left open for anything still using it (the user's terminal, "
+                       f"another session) — never close it yourself; if the user wants it closed now, they run "
+                       f"`{report['ssh_kept']}` in their own terminal"
+                       if report.get("ssh_kept") else "")
                 notice = f"endpoint fully torn down ({released}; {deleted}; {creds}{ssh})"
                 if report.get("record_error"):   # the login node's work is done; only the local record is stale
                     notice += f". But {report['record_error']}"

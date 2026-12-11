@@ -584,10 +584,7 @@ async def test_a_teardown_whose_search_times_out_still_tries_the_stop(monkeypatc
     async def deleted(name):
         return True
 
-    async def closed():
-        return True
-
-    cli.stop, cli.cancel_blocks, cli.delete, cli.remove_uep_dirs, cli.close = stop, other, deleted, other, closed
+    cli.stop, cli.cancel_blocks, cli.delete, cli.remove_uep_dirs = stop, other, deleted, other
     prof = MachineProfile(name="m", endpoint_name="hpc-bridge-m", env_setup=line, interface="ib0", partition="p",
                           account="", worker_init=line)
     res = await SlurmFacility(prof, cli).teardown("eid-1")
@@ -1148,10 +1145,7 @@ def _reconnected(tmp_path: Path, monkeypatch, *, current: str, started: str | No
     async def none(*a, **k):
         return []
 
-    async def closed():
-        return True
-
-    cli.cancel_blocks, cli.remove_uep_dirs, cli.close = none, none, closed
+    cli.cancel_blocks, cli.remove_uep_dirs = none, none
     return SlurmFacility(prof(current), cli, client_factory=_Client), home
 
 

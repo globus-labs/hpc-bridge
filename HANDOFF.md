@@ -223,13 +223,15 @@ started over and answered with an unrelated ssh denial (F-P4). Now:
   and the teardown answers TEARDOWN FAILED naming both nodes and how to open a connection that lands on the right one;
 - before the teardown's gate, a ControlMaster already open on the endpoint's node is ridden (the pinned route's, else
   the alias's: live, the user's alias master was on login36); a pin seen reaching another node is dropped;
-- the ssh master is closed only after a teardown that finished (`down`);
+- the ssh master is never closed by a teardown (2026-12-11: hpc-bridge borrows it — the user's terminal or another
+  session may ride the same socket; the `down` notice gives the user the command that closes it);
 - a failure no call has seen yet is the next teardown_endpoint's answer, once (a code request still never replays).
 Round 2 (review of 02799b9): a stop that failed with the manager still running removes nothing after it (the guard
 for endpoints started before this, which have no recorded node — the answer says so); the wrong-node answer still
 cancels the blocks and says a new login may take several tries; delete/rm proceed from any node once the manager's
 `daemon.pid` is gone (gce's own stop removes it); a ridden alias master serves that teardown only (a pin not seen
-elsewhere comes back); the `down` notice names the connection it closed. Follow-ups, not done: hopping between login
+elsewhere comes back); the `down` notice named the connection it closed (since 2026-12-11 none is closed: it says the
+connection was left open). Follow-ups, not done: hopping between login
 nodes by a site's own per-node names (site-specific); endpoint_venv's build cleanup (`pgrep`/`kill`, then `rm -rf "$b"`)
 can remove a build dir another node of a load-balanced pool is still building. Tests:
 `tests/test_teardown_wrong_login_node.py`; scripted cell `lb_login_teardown` (fake `site` + `vip`: haproxy already

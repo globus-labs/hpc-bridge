@@ -421,7 +421,8 @@ async def test_a_teardown_that_did_its_work_never_fails_over_the_local_record(tm
     cli = _FakeRemoteCLI(status="running")
     fac = SlurmFacility(_remote_profile(), cli=cli, store=store, alias=ALIAS, client_factory=_no_endpoints)
     report = await fac.teardown("eid-1", wipe_credentials=True)
-    assert report["deleted"] and "close" in _kinds(cli) and "wipe" not in _kinds(cli)
+    # the shared SSH connection is never closed (2026-12-11: hpc-bridge borrows it)
+    assert report["deleted"] and "close" not in _kinds(cli) and "wipe" not in _kinds(cli)
     assert report.get("credentials_unknown") is True
     assert "endpoints.json" in report.get("record_error", "") and "could not be read" in report["record_error"]
 
@@ -447,7 +448,7 @@ async def test_a_teardown_that_did_its_work_never_fails_over_the_local_record(tm
     cli2 = _FakeRemoteCLI(status="running")
     fac2 = SlurmFacility(_remote_profile(), cli=cli2, store=store2, alias=ALIAS, client_factory=_no_endpoints)
     report2 = await fac2.teardown("eid-1")
-    assert report2["deleted"] and "close" in _kinds(cli2)
+    assert report2["deleted"] and "close" not in _kinds(cli2)
     assert "lock is held" in report2["record_error"]
 
 

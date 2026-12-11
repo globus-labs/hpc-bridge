@@ -109,10 +109,15 @@ address pin (or any pin) is a ROUTE to a node; it does not say which node a conn
   -n')`: over the master already open, else a new one left open; `ssh -O exit …` to try again) — each new login lands
   on one of the pool's nodes, so it may take several tries. A pinned route is dropped and the alias used from there.
   The tool answers `up` + TEARDOWN FAILED ([[server]]).
-- **After `down` the notice names the connection it closed** (`ssh_closed_to`): another may still be open (a master to
-  a pin that reached another node, the user's own).
-- **The ssh master is closed only after a teardown that finished** (the tool's `down`: stopped, or a delete with the
-  stop unconfirmed). After a failure the retry rides it; on Perlmutter a closed master needed a fresh MFA login.
+- **A teardown never closes a shared SSH connection** (2026-12-11; the CLI has no `close`). hpc-bridge borrows the
+  ControlMaster: the user's own terminal, another session or a sweep may ride the same socket — an ALCF alias's
+  `ControlPath` is hpc-bridge's `cm` dir on purpose, so the user's `ssh crux` IS hpc-bridge's connection — and a
+  teardown that closed it ended the user's MFA sign-in (Crux, 2026-12-10; on Perlmutter a closed master had needed a
+  fresh MFA login, 2026-12-02). Its own `ControlPersist` ends it: 60 s idle for one hpc-bridge's ssh opened
+  (`HPC_BRIDGE_SSH_CONTROL_PERSIST`), an hour for one the sign-in command opened (`preauth_argv`), the user's own
+  config's for theirs. The report's
+  `ssh_kept` is the command that closes it now (`ssh -O exit …`, "" with multiplexing off), and the `down` notice
+  says the connection was left open and gives it as the user's to run (an agent that ran it would end the sign-in).
 
 Tests: `tests/test_teardown_wrong_login_node.py` (a hermetic two-node pool on one shared home: each ssh runs as a local
 shell on the node its connection lands on). Live tier: the scripted cell `lb_login_teardown` (fake `site` under the
@@ -229,8 +234,9 @@ connect re-adopted it, while the tool claimed 'deleted'. The endpoint record is 
 so the seeded-credentials flag survives connect rebuilding the facility object. **0.1.18:** that write keeps the previously stored `login_host` when the handle has none (an adopted, already-running endpoint), and `seed_storage_db` refuses on the node itself when a `storage.db` is already there (`RemoteTokenStoreExists`, quoting the failed `whoami`) — `whoami` failing does not mean there is no store, and a store we did not create is never replaced or wiped.
 
 ## Teardown reports what was measured (2026-09-05)
-`SlurmFacility.teardown()` returns `{stopped, deleted, credentials_wiped, ssh_closed, ssh_failed, error}` — every
-key from the remote op's own result (`stop` → `(rc, stderr)`, `wipe_storage_db` → bool, `close` → bool). An rc 255
+`SlurmFacility.teardown()` returns `{stopped, deleted, credentials_wiped, ssh_kept, ssh_failed, error}` — every
+key from the remote op's own result (`stop` → `(rc, stderr)`, `wipe_storage_db` → bool); `ssh_kept` is the command
+that closes the shared connection, which the teardown leaves open (above). An rc 255
 from the first op (ssh itself failed: no connection, or a one-time-code facility whose master expired) aborts the
 rest with `ssh_failed`; the `LoginNodeStore` record survives unless the delete happened. The tool (`server._finish_teardown`)
 answers `up` + "TEARDOWN FAILED …" for `ssh_failed`/not-stopped/raised, keeps the endpoint bound so a retry can

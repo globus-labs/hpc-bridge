@@ -3250,7 +3250,7 @@ async def test_teardown_hands_back_tearing_down_when_the_login_node_ops_outlive_
         async def teardown(self, eid, *, wipe_credentials=False):
             await release.wait()
             torn.append(eid)
-            return {"deleted": True, "credentials_wiped": True, "ssh_closed": True}
+            return {"deleted": True, "credentials_wiped": True, "ssh_kept": "ssh -O exit -- h.example.edu"}
 
     app = AppCtx(facility=_F(), profile=Profile(), state=EndpointState(endpoint_id="eid-1"))
     app.shapes["login"] = ShapeRuntime(user_endpoint_config={"provider_type": "LocalProvider"})
@@ -3269,7 +3269,7 @@ async def test_teardown_hands_back_tearing_down_when_the_login_node_ops_outlive_
     _wait_for_the_ops(monkeypatch)
     res = await _teardown_endpoint(app)
     assert res.status == "down" and torn == ["eid-1"] and app.teardown_task is None
-    assert "SSH connection to the login node was closed" in res.notice
+    assert "shared SSH connection was left open" in res.notice and "was closed" not in res.notice
     assert app.shapes == {} and app.state.endpoint_id is None  # cleared once the ops finished
 
 
@@ -3389,7 +3389,7 @@ async def test_a_short_teardown_wait_hands_back_tearing_down_and_the_next_call_t
         async def teardown(self, eid, *, wipe_credentials=False):
             await release.wait()
             torn.append(eid)
-            return {"deleted": True, "credentials_wiped": True, "ssh_closed": True}
+            return {"deleted": True, "credentials_wiped": True, "ssh_kept": "ssh -O exit -- h.example.edu"}
 
     app = AppCtx(facility=_F(), profile=Profile(), state=EndpointState(endpoint_id="eid-1"))
     app.shapes["login"] = ShapeRuntime(user_endpoint_config={"provider_type": "LocalProvider"})
@@ -3453,7 +3453,8 @@ async def test_teardown_ssh_failure_is_reported_as_failed_and_keeps_the_endpoint
 
     torn = []
     fac, target = _ssh_fake_facility({"stopped": True, "deleted": True, "credentials_wiped": True,
-                                      "ssh_closed": True, "ssh_failed": False, "error": ""}, torn=torn)
+                                      "ssh_kept": "ssh -O exit -- h.example.edu", "ssh_failed": False,
+                                      "error": ""}, torn=torn)
     app = await _teardown_app(monkeypatch, fac)
     monkeypatch.setattr(connect, "_master_alive", lambda t: False)
 
@@ -3481,7 +3482,7 @@ async def test_teardown_ssh_failure_is_reported_as_failed_and_keeps_the_endpoint
 
     monkeypatch.setattr(server, "_probe_login_node", ok)
     res = await _teardown_endpoint(app)
-    assert torn == ["eid-1"] and res.status == "down" and "SSH connection to the login node was closed" in res.notice
+    assert torn == ["eid-1"] and res.status == "down" and "shared SSH connection was left open" in res.notice
 
 
 async def test_teardown_report_ssh_failed_from_the_facility_is_honest(monkeypatch):
@@ -3490,7 +3491,7 @@ async def test_teardown_report_ssh_failed_from_the_facility_is_honest(monkeypatc
     from hpc_bridge.server import _teardown_endpoint
 
     fac, _target = _ssh_fake_facility({"stopped": False, "deleted": False, "credentials_wiped": False,
-                                      "ssh_closed": False, "ssh_failed": True,
+                                      "ssh_kept": "", "ssh_failed": True,
                                       "error": "Permission denied (keyboard-interactive)."})
     app = await _teardown_app(monkeypatch, fac)
     monkeypatch.setattr(connect, "_master_alive", lambda t: True)
@@ -3509,7 +3510,7 @@ async def test_teardown_stop_failure_is_not_reported_as_down(monkeypatch):
     from hpc_bridge.server import _teardown_endpoint
 
     fac, _t = _ssh_fake_facility({"stopped": False, "deleted": False, "credentials_wiped": False,
-                                  "ssh_closed": True, "ssh_failed": False, "error": "psutil traceback"})
+                                  "ssh_kept": "", "ssh_failed": False, "error": "psutil traceback"})
     app = await _teardown_app(monkeypatch, fac)
     monkeypatch.setattr(connect, "_master_alive", lambda t: True)
     res = await _teardown_endpoint(app)

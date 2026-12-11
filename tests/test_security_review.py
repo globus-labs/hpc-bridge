@@ -450,8 +450,10 @@ async def test_teardown_deletes_the_endpoint_and_its_worker_dirs_and_reports(tmp
     kinds = _kinds(cli)
     assert kinds.index("stop") < kinds.index("delete") and ("delete", "hpc-bridge") in cli.calls
     assert ("remove_uep_dirs", "eid-1") in cli.calls and ("wipe", "hpc-bridge") in cli.calls
-    assert report == {"stopped": True, "deleted": True, "credentials_wiped": True, "ssh_closed": True,
-                      "ssh_closed_to": "", "ssh_failed": False, "error": "", "delete_error": ""}  # every word measured (fake: stop rc 0, wipe ok, close ok)
+    assert report == {"stopped": True, "deleted": True, "credentials_wiped": True, "ssh_kept": "",
+                      "ssh_failed": False, "error": "", "delete_error": ""}  # every word measured (fake: stop rc 0, wipe ok)
+    # the shared SSH connection is never closed: the user's terminal, another session or a sweep may ride it (2026-12-11)
+    assert ("close",) not in cli.calls
     assert store.get(alias="a", name="hpc-bridge") is None  # the record goes with the endpoint
 
 
@@ -495,10 +497,12 @@ async def test_teardown_tool_notice_reflects_the_report(monkeypatch):
 
     for report, expect in (({"deleted": True, "credentials_wiped": True}, ("deleted", "removed")),
                            ({"deleted": False, "credentials_wiped": False}, ("DELETE FAILED", "no token store of ours")),
-                           # the agent told the user the SSH connection was "still open" after teardown (live
-                           # 2026-09-04) — it had been closed; the notice now says so
-                           ({"deleted": True, "credentials_wiped": True, "ssh_closed": True},
-                            ("deleted", "SSH connection to the login node was closed"))):
+                           # the connection the teardown used is left open, never closed (2026-12-11): the notice
+                           # says so, with how to close it now
+                           ({"deleted": True, "credentials_wiped": True, "ssh_kept": "ssh -O exit -- h.example.edu"},
+                            # the command is the user's: an agent that ran it would end the user's sign-in (review)
+                            ("deleted", "shared SSH connection was left open", "never close it yourself",
+                             "they run `ssh -O exit -- h.example.edu` in their own terminal"))):
         class _F(FakeFacility):
             async def teardown(self, eid, *, wipe_credentials=False, _r=report):
                 return _r
@@ -507,8 +511,9 @@ async def test_teardown_tool_notice_reflects_the_report(monkeypatch):
         app.shapes["login"] = ShapeRuntime(user_endpoint_config={"provider_type": "LocalProvider"})
         res = await server._teardown_endpoint(app)
         assert all(e in (res.notice or "") for e in expect), res.notice
-        if not report.get("ssh_closed"):
-            assert "SSH connection" not in (res.notice or "")  # never claim a close that did not happen
+        assert "was closed" not in (res.notice or "")   # never claim a close: there is none
+        if not report.get("ssh_kept"):
+            assert "SSH connection" not in (res.notice or "")  # no shared connection (multiplexing off): nothing said
 
 
 def test_bootstrap_timeout_is_explained_not_bare():

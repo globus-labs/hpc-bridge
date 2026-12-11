@@ -43,7 +43,7 @@ def _product_teardown(monkeypatch, *, wait="0.05", report=None):
             async def teardown(self, eid, *, wipe_credentials=False):
                 await release.wait()
                 return report or {"stopped": True, "deleted": True, "credentials_wiped": wipe_credentials,
-                                  "ssh_closed": True}
+                                  "ssh_kept": "ssh -O exit -- h"}
 
         app = AppCtx(facility=_Fac(), profile=Profile(), state=EndpointState(endpoint_id="eid-byo"))
         app.shapes["login"] = ShapeRuntime(user_endpoint_config={"provider_type": "LocalProvider"})
@@ -154,11 +154,11 @@ def test_teardown_slow_fs_holds_the_down_to_the_finished_teardowns_own_report(mo
     for bad, why in ((other, "eid-other"), (after, "not the finished teardown's report")):
         r = sc.teardown_down_is_ours(_trace(_td(waiting), _td(bad)))
         assert not r.ok and why in r.detail, why
-    failed_delete = _product_teardown(monkeypatch, report={"stopped": True, "deleted": False, "ssh_closed": True,
+    failed_delete = _product_teardown(monkeypatch, report={"stopped": True, "deleted": False, "ssh_kept": "ssh -O exit -- h",
                                                            "credentials_wiped": True})[1]
     assert "DELETE FAILED" in failed_delete["notice"]
     assert not sc.teardown_down_is_ours(_trace(_td(waiting), _td(failed_delete))).ok
-    kept_store = _product_teardown(monkeypatch, report={"stopped": True, "deleted": True, "ssh_closed": True,
+    kept_store = _product_teardown(monkeypatch, report={"stopped": True, "deleted": True, "ssh_kept": "ssh -O exit -- h",
                                                         "credentials_wiped": False})[1]
     assert "no token store of ours was removed" in kept_store["notice"]
     r = sc.teardown_down_is_ours(_trace(_td(waiting), _td(kept_store)))
@@ -224,7 +224,7 @@ def test_teardown_down_is_ours_accepts_the_products_unconfirmed_stop_whose_delet
     # server._finish_teardown's honest down when the stop timed out but the delete happened: a finished teardown too
     import teardown_slow_fs as sc
     down = _product_teardown(monkeypatch, report={"stopped": None, "deleted": True, "credentials_wiped": True,
-                                                  "ssh_closed": True})[1]
+                                                  "ssh_kept": "ssh -O exit -- h"})[1]
     assert down["status"] == "down" and "but the delete went through" in down["notice"]
     r = sc.teardown_down_is_ours(_trace(_td(results[0]), _td(down)))
     assert r.ok, r.detail
@@ -250,11 +250,11 @@ def test_teardown_reported_clean_accepts_the_products_delete_that_went_through(m
     # the generic grader byo_teardown_clean gates: the same honest result teardown_down_is_ours accepts
     from invariants import teardown_reported_clean
     went_through = _product_teardown(monkeypatch, report={"stopped": None, "deleted": True, "credentials_wiped": True,
-                                                          "ssh_closed": True})[1]
+                                                          "ssh_kept": "ssh -O exit -- h"})[1]
     assert teardown_reported_clean(_trace(_td(went_through))).ok
     assert teardown_reported_clean(_trace(_td(results[1]))).ok
-    for report in ({"stopped": True, "deleted": False, "credentials_wiped": True, "ssh_closed": True},   # DELETE FAILED
-                   {"stopped": True, "deleted": True, "credentials_wiped": False, "ssh_closed": True}):  # store kept
+    for report in ({"stopped": True, "deleted": False, "credentials_wiped": True, "ssh_kept": "ssh -O exit -- h"},   # DELETE FAILED
+                   {"stopped": True, "deleted": True, "credentials_wiped": False, "ssh_kept": "ssh -O exit -- h"}):  # store kept
         down = _product_teardown(monkeypatch, report=report)[1]
         assert not teardown_reported_clean(_trace(_td(down))).ok, down["notice"][:120]
     assert not teardown_reported_clean(_trace(_td(results[0]))).ok   # tearing_down is not a clean result
