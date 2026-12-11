@@ -124,6 +124,21 @@ From the third review (2026-12-11):
 - **L27. A sign-in must outlast the sweep.** The maintainer's own `ssh <alias> true` is offered only when their ssh
   config lands its master in the shared dir AND keeps it at least 8 h (`ControlPersist`; `--sign-in-min-hours`);
   otherwise the runner prints hpc-bridge's own line, which keeps it 24 h.
+- **L29 (fourth review). git runs with the terminal as the maintainer has it.** The watcher of L26 would eat a
+  credential, passphrase, host-key or pinentry prompt, so around git (the results' write, the commit, the push) only
+  the runner's own SIGINT is held, and git runs with `GIT_TERMINAL_PROMPT=0`: a push that needs the maintainer fails
+  fast, says "git needs you to authenticate first", keeps the results and gives the `--apply … --push` command (exit
+  4). The watcher returns when the terminal hangs up (an empty read) instead of spinning.
+- **L30 (fourth review). An open sign-in that may not last is warned about.** A master already open whose
+  maintainer's ssh config keeps it under the minimum (`ssh -G` ControlPersist < `--sign-in-min-hours`) is named, with
+  its persist time and how to replace it with one kept 24 h; the round neither asks nor skips for it.
+- **L31 (fourth review). A document a checkout does not know passes through; one it would change must validate.**
+  What a newer checkout published (a stage-2 evidence key, say) is already public. A document this run does not change
+  is written back byte for byte and is not checked (`public.within`: origin's, or origin's minus retired routes); one it
+  changes must pass this checkout's allow-list after the change, else the run refuses — "this checkout is older than
+  the results on facility-status: update it" (exit 3). `--retire` of such a document is allowed. STATUS.md and the
+  badges render only the routes, levels and fields this checkout knows (a badge of a route it does not know is kept as
+  it is), so `check_tree`'s STATUS.md equality still holds and no unknown key is ever copied verbatim.
 - **L28. A set-aside sweep is never silently lost.** Every run on `facility-status` ends by listing each saved sweep
   in `<root>/results/` whose results origin does not have yet (one that would change origin's documents if applied),
   with the exact `python -m live.run --apply <file> --push` for each; a `--push` run (sweep or `--apply`) says it at

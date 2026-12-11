@@ -17,8 +17,8 @@ installed plugin only when that version changes); git tags mark releases.
 
 ### Added
 - **Live facility testing, stage 1: a runner and a README badge per facility route** (vault `Planned/Live facility
-  testing.md`, decisions L1–L28; `live/`; proof `tests/test_live_runner.py`, red on dd6f6c3 and, for the reviews'
-  fixes, on e671dd7 and 6bb9ad2). Old → new: nothing
+  testing.md`, decisions L1–L31; `live/`; proof `tests/test_live_runner.py`, red on dd6f6c3 and, for the reviews'
+  fixes, on e671dd7, 6bb9ad2 and 95a4f98). Old → new: nothing
   re-checked a facility after a release, and a reader could not tell what worked where → `python -m live.run` checks
   the `connects` level (free) on every route of the twelve facilities in `live/facilities.yaml`: a facility route
   attaches and detaches; a personal route, or a cluster brought as your own, brings up the login node, runs the
@@ -39,8 +39,10 @@ installed plugin only when that version changes); git tags mark releases.
   is the one way one leaves), committed as a fast-forward, and pushed only with `--push`, never forced; every run ends
   by listing the saved sweeps origin does not have yet, with the command for each; `--dry-run` touches nothing
   remote, `--apply` and `--retire` included. Ctrl-C stops the sweep after the route in flight, whose teardown still
-  runs (the runner reads the terminal meanwhile, so its ssh is not killed with it; a backgrounded run leaves the
-  terminal alone); what finished is written. A badge names the level and
+  runs (the runner reads the terminal meanwhile, so its ssh is not killed with it; a backgrounded run, and git, leave
+  the terminal alone, and git never prompts); what finished is written. A document a newer checkout published passes
+  through untouched unless the run changes it, and then must pass this checkout's allow-list. A badge names the level
+  and
   its date, green within 30 days, yellow within 90, grey when older, red when the last run failed; a skipped run never
   changes it. A daily workflow (`.github/workflows/facility-status.yml`, `live/recolour.py`, stdlib only) re-colours
   them by age. The runner's state is its own (`HPC_BRIDGE_STATE_DIR` and `CLAUDE_PLUGIN_DATA` under its dir, never

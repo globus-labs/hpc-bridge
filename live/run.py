@@ -320,14 +320,22 @@ def publish(out_dir: Path, *, worktree: bool, facilities: Sequence[Facility], re
             _synced(out_dir, results_dir, out)
         base = status.load_docs(out_dir)
         docs = build_docs(facilities, base, records)
-        problems = [x for d in docs for x in public.doc_problems(d, f"facilities/{d['id']}.json")]
+        # Only what this run changes is checked here: a document it leaves as origin has it passes through (a newer
+        # checkout wrote and checked it; review round 4). One it changes must validate after the change.
+        theirs = {d["id"]: d for d in base}
+        changed = [d for d in docs if d != theirs.get(d["id"])]
+        problems = [x for d in changed for x in public.doc_problems(d, f"facilities/{d['id']}.json")]
         if problems:
-            out(f"The allow-list refused the results ({'; '.join(problems[:5])}). Nothing was written.{kept}")
+            if any(d["id"] in theirs and public.doc_problems(theirs[d["id"]], d["id"]) for d in changed):
+                out("this checkout is older than the results on facility-status: update it (they hold what its "
+                    f"allow-list does not know: {'; '.join(problems[:3])}). Nothing was written.{kept}")
+            else:
+                out(f"The allow-list refused the results ({'; '.join(problems[:5])}). Nothing was written.{kept}")
             return EXIT_PUBLIC
         if worktree:
             status.write_text(out_dir / "README.md", status.BRANCH_README)
-        status.rebuild(out_dir, today, docs=docs)
-        problems = public.check_tree(out_dir)
+        status.rebuild(out_dir, today, docs=docs, write={d["id"] for d in changed})
+        problems = public.check_tree(out_dir, origin=base)
         if problems:
             out(f"The allow-list refused the public files ({'; '.join(problems[:5])}). Nothing was committed.{kept}")
             return EXIT_PUBLIC
@@ -341,9 +349,25 @@ def publish(out_dir: Path, *, worktree: bool, facilities: Sequence[Facility], re
             + (", pushed" if push and committed else "" if push else "; not pushed (--push pushes)"))
         return EXIT_OK
     except branch.BranchError as exc:
-        out(f"facility-status: {exc}.{kept} Publish them with `python -m live.run --apply <that file> [--push]` "
-            "once git is sorted out.")
+        how = (f"`python -m live.run --apply {shlex.quote(str(saved))} --push`" if saved else
+               "`python -m live.run --apply <that file> --push`")
+        if needs_auth(str(exc)):
+            out(f"facility-status: git needs you to authenticate first ({exc}).{kept} Sign in to the remote in your "
+                f"own terminal, then publish with {how}.")
+        else:
+            out(f"facility-status: {exc}.{kept} Publish them with {how} once git is sorted out.")
         return EXIT_GIT
+
+
+_AUTH = re.compile(r"terminal prompts disabled|could not read (username|password)|authentication failed|"
+                   r"permission denied \(publickey|host key verification failed|passphrase|"
+                   r"invalid username or password|\berror: 40[13]\b|returned error: 40[13]\b", re.IGNORECASE)
+
+
+def needs_auth(error: str) -> bool:
+    """Whether a git failure is the remote wanting the maintainer (git runs with GIT_TERMINAL_PROMPT=0, so it fails
+    fast rather than asks)."""
+    return bool(_AUTH.search(error))
 
 
 def _synced(out_dir: Path, results_dir: Path | None, out: Callable[[str], None] = print) -> None:
@@ -453,14 +477,19 @@ def retire(a: argparse.Namespace, root: Path, clock: Callable[[], dt.datetime]) 
             return EXIT_GIT
     else:
         out_dir = a.results
-    docs, missing = _retire_in(status.load_docs(out_dir), targets)
+    base = status.load_docs(out_dir)
+    docs, missing = _retire_in(base, targets)
     if missing:
         print(f"--retire: not on facility-status: {', '.join(missing)}. Nothing was changed.")
         return EXIT_REFUSED
     if a.results is None:
         status.write_text(out_dir / "README.md", status.BRANCH_README)
-    status.rebuild(out_dir, clock().astimezone(dt.UTC).date(), docs=docs)
-    problems = public.check_tree(out_dir)
+    # a document losing a route is origin's minus that route: it passes through (a removal cannot leak), whatever
+    # this checkout knows of the rest of it (review round 4)
+    theirs = {d["id"]: d for d in base}
+    status.rebuild(out_dir, clock().astimezone(dt.UTC).date(), docs=docs,
+                   write={d["id"] for d in docs if d != theirs.get(d["id"])})
+    problems = public.check_tree(out_dir, origin=base)
     if problems:
         print(f"The allow-list refused the public files ({'; '.join(problems[:5])}). Nothing was committed.")
         return EXIT_PUBLIC
@@ -621,7 +650,9 @@ def main(argv: list[str] | None = None, *, ask: Callable[[str], str] = input,
                                                    warnings=warn, interrupted=True)))
             for w in warn:
                 print(f"WARNING: {w}")
-    with connects.hold_interrupts("writing the sweep's results"):
+    # the runner's own SIGINT held while the results are written; the terminal left as the maintainer has it, since
+    # git runs here and may need it (a passphrase, a host key, pinentry: review round 4)
+    with connects.hold_interrupts("writing the sweep's results", terminal=False):
         for _p, o in progress.done:
             scrubber.add(accounts=o.accounts)
         log = write_log(root, sweep_id, progress.done, scrubber)

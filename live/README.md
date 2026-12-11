@@ -23,7 +23,8 @@ python -m live.recolour STATUS_DIR           # re-colour a checkout of facility-
 **The branch is public, so what is published is an allow-list** (`public.py`): a result's reason is a step and a
 failure kind from a fixed vocabulary, its evidence strict values only (versions, counts, hpc-bridge's own phases), and
 every file on the branch is checked against it before a commit. Nothing hpc-bridge or a facility printed is copied in;
-that stays in the local log.
+that stays in the local log. A document a newer checkout published passes through untouched unless this run changes
+it; if it would, and this checkout does not know all of it, the run stops: update the checkout.
 
 **Origin's `facility-status` is the source of truth.** A sweep resets its worktree to it and puts only its own results
 on top (the later sweep wins), so a result removed there by hand stays removed, and the commit always fast-forwards.
@@ -48,12 +49,14 @@ way a facility or a route leaves, and the files on the branch are always exactly
 config keeps your MFA facilities' masters (`HPC_BRIDGE_SSH_CONTROL_DIR`; `--ssh-control-dir` names another dir), so a
 connection you already opened is used, and for one that is not open the runner prints your own `ssh <alias> true` when
 your ssh config keeps that master there at least 8 h (`--sign-in-min-hours`), else hpc-bridge's pre-auth line for the
-same dir, kept 24 h, so no sign-in expires mid-sweep. A teardown never closes a shared master. hpc-bridge from before PR #322 ignores the setting and keeps its sockets in the runner's state dir:
+same dir, kept 24 h, so no sign-in expires mid-sweep; one already open that your config keeps less is pointed out,
+with how to open a longer one. A teardown never closes a shared master. hpc-bridge from before PR #322 ignores the setting and keeps its sockets in the runner's state dir:
 the runner says so, and its sign-in lines then open masters there.
 
 Ctrl-C stops a sweep after the route in flight, whose teardown still runs: while a teardown runs, the runner reads
 the terminal itself, so its ssh is not killed with it, and a Ctrl-C typed then stops the sweep once the teardown is
-done (Ctrl-\ still quits at once). A run in the background leaves the terminal alone. What finished is written. Everything else the runner keeps is under `<root>` (`hpcb-live` in your user cache, or `--root` /
+done (Ctrl-\ still quits at once). A run in the background leaves the terminal alone, and so does git (which never
+prompts: a push that needs you to authenticate fails fast and says how to publish later). What finished is written. Everything else the runner keeps is under `<root>` (`hpcb-live` in your user cache, or `--root` /
 `HPC_BRIDGE_LIVE_DIR`; never inside `~/.hpc-bridge`): hpc-bridge's state and plugin data (`HPC_BRIDGE_STATE_DIR`,
 `CLAUDE_PLUGIN_DATA`), the `facility-status` worktree, each sweep's results and its raw log (local only).
 

@@ -669,6 +669,25 @@ def test_the_line_to_run_is_the_maintainers_own_ssh_where_it_lands_in_the_shared
 
 
 @pytest.mark.client_view
+def test_an_open_sign_in_that_may_not_last_the_sweep_is_warned_about_not_blocked(tmp_path, monkeypatch, capsys):
+    """Review round 4, item 2: a master already open from the maintainer's own config, kept less than the minimum,
+    may close mid-sweep: the round names the host and its persist time, and how to open one kept 24 h. It asks
+    nothing and skips nothing."""
+    cd = str(tmp_path / "cm")
+    here = {"controlmaster": "auto", "controlpath": f"{cd}/%C"}
+    conf = {"short-open": {**here, "controlpersist": "3600"}, "long-open": {**here, "controlpersist": "28800"}}
+    monkeypatch.setattr(subprocess, "run", _FakeSsh({"short-open", "long-open"}, conf=conf))
+    closed = signin.sign_in_round({"short-open": ["a (personal)"], "long-open": ["b (personal)"]}, control_dir=cd,
+                                  ask=lambda p: pytest.fail("asked"))
+    assert closed == set()
+    printed = capsys.readouterr().out
+    warn = [ln for ln in printed.splitlines() if "short-open" in ln or "a (personal)" in ln]
+    assert warn and "1h" in printed and "short-open" in printed
+    assert f"ControlPath={cd}/%C" in printed and "ControlPersist=24h" in printed
+    assert "long-open" not in printed and "b (personal)" not in printed
+
+
+@pytest.mark.client_view
 def test_the_shared_dir_is_the_maintainers_unless_told_and_a_bad_one_is_refused(tmp_path, monkeypatch, capsys):
     """The default is ~/.hpc-bridge/cm, expanded (its own --ssh-control-dir or HPC_BRIDGE_SSH_CONTROL_DIR otherwise),
     set for hpc-bridge as HPC_BRIDGE_SSH_CONTROL_DIR; a relative path, a symlink or a file there is refused before
@@ -1089,6 +1108,42 @@ def test_no_globus_login_stops_before_anything(sweep_world, monkeypatch, capsys)
 
 
 @SWEEP
+def test_a_kept_document_this_checkout_does_not_know_passes_through_unless_changed(sweep_world, capsys):
+    """Review round 4, item 3: a document a newer checkout published (here, stage 2's evidence key `reconciled`) is
+    already public. One this run does not change passes through as origin has it, and STATUS.md and the badges render
+    only what this checkout knows; one this run would change must validate after the change, or the run refuses
+    (this checkout is older); retiring one is allowed (a removal cannot leak)."""
+    w = sweep_world
+    out = w["tmp"] / "results"
+    login = "login node up; login commands answered; torn down"
+    aurora = status.merge(status.facility_doc("aurora", "ALCF Aurora", ["personal"], ["connects", "runs"], 8),
+                          "personal", "runs", _res("pass", "2026-12-10", reason=login, evidence={"reconciled": 1}))
+    status.rebuild(out, TODAY, docs=[aurora])
+    before = (out / "facilities" / "aurora.json").read_bytes()
+    assert run.main(w["args"] + ["--only", "anvil"], ask=lambda p: "", clock=lambda: NOW) == 0
+    assert (out / "facilities" / "aurora.json").read_bytes() == before        # as origin had it
+    assert "reconciled" not in (out / "STATUS.md").read_text()
+    assert not any("reconciled" in p.read_text() for p in (out / "badges").glob("*.json"))
+    assert json.loads((out / "badges" / "aurora-personal.json").read_text())["message"] == "runs · 2026-12-10"
+    assert _public().check_tree(out, origin=[aurora]) == []
+    assert _public().check_tree(out)   # strict without the origin it came from
+    # a newer document this run WOULD change: bee's personal route has stage 2's key on its `runs` result
+    docs = status.load_docs(out)
+    bee = next(d for d in docs if d["id"] == "bee")
+    bee["routes"]["personal"]["runs"] = _res("pass", "2026-12-10", reason=login, evidence={"reconciled": 1})
+    status.rebuild(out, TODAY, docs=docs)
+    kept = (out / "facilities" / "bee.json").read_bytes()
+    capsys.readouterr()
+    assert run.main(w["args"] + ["--only", "bee"], ask=lambda p: "", clock=lambda: NOW + dt.timedelta(days=1)) == 3
+    assert "this checkout is older than the results on facility-status: update it" in capsys.readouterr().out
+    assert (out / "facilities" / "bee.json").read_bytes() == kept
+    # ...and retiring the newer one is allowed
+    assert run.main(w["args"][:-2] + ["--results", str(out), "--retire", "aurora"], ask=lambda p: "",
+                    clock=lambda: NOW) == 0
+    assert not (out / "facilities" / "aurora.json").exists() and not (out / "badges" / "aurora-personal.json").exists()
+
+
+@SWEEP
 def test_a_result_the_allow_list_refuses_is_never_published_and_kept_locally(sweep_world, monkeypatch, capsys):
     """Whatever builds a result, the public check is the gate: a reason outside the vocabulary stops the commit
     (exit 3); the sweep's results stay in the runner's root."""
@@ -1265,6 +1320,33 @@ def test_a_ctrl_backslash_during_the_hold_still_quits_hard(monkeypatch):
         assert lflag & termios.ISIG   # the terminal was given back before the quit
     finally:
         os.close(leader)
+        os.close(follower)
+
+
+def test_a_terminal_that_hangs_up_during_the_hold_stops_the_watcher(monkeypatch):
+    """Review round 4, item 4: on a hangup the terminal reads empty for ever; the watcher returns instead of spinning,
+    and the hold still ends cleanly."""
+    import select
+    import time
+
+    leader, follower = _held_pty(monkeypatch)
+    calls = {"n": 0}
+    real_select = select.select
+
+    def counting(*a, **kw):
+        calls["n"] += 1
+        return real_select(*a, **kw)
+
+    monkeypatch.setattr(connects.select, "select", counting)
+    try:
+        with connects.hold_interrupts("a teardown", out=lambda s: None):
+            os.close(leader)
+            leader = -1
+            time.sleep(0.3)
+        assert calls["n"] < 50, calls["n"]   # a spin is hundreds of thousands
+    finally:
+        if leader >= 0:
+            os.close(leader)
         os.close(follower)
 
 
@@ -1510,6 +1592,54 @@ def test_apply_with_dry_run_prints_what_it_would_commit_and_touches_nothing(git_
     assert "anvil" in printed and "pass" in printed and "nothing" in printed.lower()
     assert not (w["tmp"] / "root" / "facility-status").exists()
     assert subprocess.run(["git", "rev-parse", "--verify", "--quiet", "facility-status"], cwd=w["repo"]).returncode
+
+
+@SWEEP
+def test_git_never_runs_inside_the_terminal_watcher_and_never_prompts(git_world, monkeypatch):
+    """Review round 4, item 1: a credential, passphrase, host-key or pinentry prompt could never be answered while the
+    watcher reads the terminal. git runs with only the Python-level hold around it, the terminal as the maintainer has
+    it, and GIT_TERMINAL_PROMPT=0."""
+    import pty
+    import termios
+    import threading
+
+    w = git_world
+    leader, follower = pty.openpty()
+    monkeypatch.setattr(connects, "_terminal_fd", lambda: follower)
+    monkeypatch.setattr(connects, "_is_foreground", lambda fd: True)
+    seen = []
+    inner = subprocess.run
+
+    def spy(argv, *a, **kw):
+        if argv[:1] == ["git"] and str(w["tmp"]) in str(kw.get("cwd", "")):
+            seen.append(((kw.get("env") or {}).get("GIT_TERMINAL_PROMPT"),
+                         any(t.name == "hpcb-live-ctrl-c" for t in threading.enumerate()),
+                         bool(termios.tcgetattr(follower)[3] & termios.ISIG)))
+        return inner(argv, *a, **kw)
+
+    monkeypatch.setattr(subprocess, "run", spy)
+    try:
+        assert run.main(w["args"] + ["--only", "anvil", "--push"], ask=lambda p: "", clock=lambda: NOW) == 0
+    finally:
+        os.close(leader)
+        os.close(follower)
+    assert seen and all(s == ("0", False, True) for s in seen), set(seen)
+
+
+@SWEEP
+def test_a_push_that_needs_authentication_fails_fast_and_says_how_to_publish_later(git_world, monkeypatch, capsys):
+    w = git_world
+
+    def needs_you(wt):
+        raise branch.BranchError("git push --quiet origin facility-status:facility-status failed: fatal: could not "
+                                 "read Username for 'https://github.com': terminal prompts disabled")
+
+    monkeypatch.setattr(branch, "push", needs_you)
+    assert run.main(w["args"] + ["--only", "anvil", "--push"], ask=lambda p: "", clock=lambda: NOW) == 4
+    printed = capsys.readouterr().out
+    saved = w["tmp"] / "root" / "results" / "2026-12-11T09-30-00Z.json"
+    assert "git needs you to authenticate first" in printed
+    assert f"python -m live.run --apply {saved} --push" in printed
 
 
 @SWEEP

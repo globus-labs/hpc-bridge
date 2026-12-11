@@ -142,6 +142,12 @@ def _applies(doc: dict[str, Any], route: str, level: str) -> bool:
     return level in doc.get("levels", LEVELS) and not (level == "full" and route == "facility")
 
 
+def _known_routes(doc: dict[str, Any]) -> list[tuple[str, dict[str, Any]]]:
+    """A document's routes this checkout knows, in its order (a newer checkout's other routes are not rendered)."""
+    routes = doc.get("routes", {})
+    return [(r, routes[r]) for r in ROUTES if isinstance(routes.get(r), dict)]
+
+
 def _md(text: str) -> str:
     """One line of a reason, safe in a Markdown table cell or list item."""
     return " ".join(str(text).split()).replace("|", "\\|")
@@ -171,13 +177,15 @@ def render_status(docs: list[dict[str, Any]]) -> str:
         "| Facility | Route | " + " | ".join(LEVELS) + " |",
         "|---|---|" + "---|" * len(LEVELS),
     ]
+    # only what this checkout knows is rendered — its routes, its levels, its fields of an entry — so a document a newer
+    # checkout wrote never has an unknown key copied into the matrix (review round 4)
     for d in docs:
-        for route, levels in d.get("routes", {}).items():
+        for route, levels in _known_routes(d):
             cells = [_cell(levels.get(lv)) if _applies(d, route, lv) else "—" for lv in LEVELS]
             lines.append(f"| {_md(d['name'])} | {route} | " + " | ".join(cells) + " |")
     lines += ["", "## Details", ""]
     for d in docs:
-        for route, levels in d.get("routes", {}).items():
+        for route, levels in _known_routes(d):
             said = [(lv, levels[lv]) for lv in LEVELS if levels.get(lv)]
             if not said:
                 continue
@@ -214,12 +222,14 @@ def load_docs(status_dir: Path) -> list[dict[str, Any]]:
     return sorted(docs, key=lambda doc: (doc.get("order", 0), doc["id"]))
 
 
-def rebuild(status_dir: Path, today: dt.date, docs: list[dict[str, Any]] | None = None) -> list[str]:
+def rebuild(status_dir: Path, today: dt.date, docs: list[dict[str, Any]] | None = None,
+            write: set[str] | None = None) -> list[str]:
     """Make the generated files under `status_dir` exactly what the facility documents imply, as seen `today` (round
     2: the file set derives from the documents): with `docs`, those documents (every other one under `facilities/`
-    deleted); without, the documents already there. Then one badge per route of each (every other badge deleted:
-    a route the manifest dropped leaves none behind) and STATUS.md. Returns what changed (paths relative to
-    `status_dir`); none when nothing did, or when there are no results yet."""
+    deleted; of `write`, when given, only those ids are written — the others pass through as they are on disk, byte
+    for byte); without, the documents already there. Then one badge per route of each that this checkout knows (a
+    route it does not know keeps the badge it has, untouched), every other badge deleted, and STATUS.md. Returns what
+    changed (paths relative to `status_dir`); none when nothing did, or when there are no results yet."""
     changed: list[str] = []
     if docs is None:
         docs = load_docs(status_dir)
@@ -228,6 +238,8 @@ def rebuild(status_dir: Path, today: dt.date, docs: list[dict[str, Any]] | None 
     else:
         keep = {f"{FACILITIES_DIR}/{d['id']}.json" for d in docs}
         for d in docs:
+            if write is not None and d["id"] not in write:
+                continue
             if write_text(status_dir / FACILITIES_DIR / f"{d['id']}.json", dumps(d)):
                 changed.append(f"{FACILITIES_DIR}/{d['id']}.json")
         changed += _delete_others(status_dir, FACILITIES_DIR, keep)
@@ -239,9 +251,10 @@ def rebuild(status_dir: Path, today: dt.date, docs: list[dict[str, Any]] | None 
         return changed
     badges = set()
     for doc in docs:
-        for route, levels in doc.get("routes", {}).items():
+        for route in doc.get("routes", {}):
+            badges.add(f"{BADGES_DIR}/{badge_file(doc['id'], route)}")   # an unknown route's: kept as it is
+        for route, levels in _known_routes(doc):
             rel = f"{BADGES_DIR}/{badge_file(doc['id'], route)}"
-            badges.add(rel)
             if write_text(status_dir / rel, dumps(route_badge(levels, route, today))):
                 changed.append(rel)
     changed += _delete_others(status_dir, BADGES_DIR, badges)

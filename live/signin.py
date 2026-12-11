@@ -90,19 +90,37 @@ def persist_seconds(value: str) -> float:
     return float(sum(int(n) * _UNIT_S[u] for n, u in parts))
 
 
-def lands_plain(host: str, cd: str, min_persist_h: float = MIN_PERSIST_H) -> bool:
-    """Whether the maintainer's own `ssh <host> true` leaves a master in `cd` that hpc-bridge's `<cd>/%C` finds and
-    that lasts the sweep: their ssh config (`ssh -G`, local) turns ControlMaster on, keeps it at least
-    `min_persist_h` hours (ControlPersist) and names it `<cd>/%C`."""
+def configured_persist(host: str, cd: str) -> float | None:
+    """How long (seconds) the maintainer's own ssh config keeps a master it puts in `cd` under hpc-bridge's `%C` name
+    (`ssh -G`, local: ControlMaster on, ControlPath `<cd>/%C`); None when their config puts none there."""
     from hpc_bridge.facility.remote import _ssh_config
 
     conf = _ssh_config(host)
     path = os.path.expanduser(conf.get("controlpath", ""))
     name = os.path.basename(path)
-    return (conf.get("controlmaster", "no").lower() in ("auto", "autoask", "yes", "ask")
-            and persist_seconds(conf.get("controlpersist", "no")) >= min_persist_h * 3600
-            and bool(path) and os.path.normpath(os.path.dirname(path)) == os.path.normpath(cd)
-            and (name == "%C" or bool(re.fullmatch(r"[0-9a-f]{40}", name))))
+    lands = (conf.get("controlmaster", "no").lower() in ("auto", "autoask", "yes", "ask") and bool(path)
+             and os.path.normpath(os.path.dirname(path)) == os.path.normpath(cd)
+             and (name == "%C" or bool(re.fullmatch(r"[0-9a-f]{40}", name))))
+    return persist_seconds(conf.get("controlpersist", "no")) if lands else None
+
+
+def lands_plain(host: str, cd: str, min_persist_h: float = MIN_PERSIST_H) -> bool:
+    """Whether the maintainer's own `ssh <host> true` leaves a master in `cd` that hpc-bridge's `<cd>/%C` finds and
+    that lasts the sweep (kept at least `min_persist_h` hours)."""
+    persist = configured_persist(host, cd)
+    return persist is not None and persist >= min_persist_h * 3600
+
+
+def _human(seconds: float) -> str:
+    if seconds == float("inf"):
+        return "until it is closed"
+    s = int(seconds)
+    h, m = divmod(s // 60, 60)
+    return (f"{h}h" if h else "") + (f"{m}m" if m else "") + (f"{s % 60}s" if s % 60 or s < 60 else "")
+
+
+def _longer_line(host: str, cd: str) -> str:
+    return f"{shlex.join(_target(host, cd).control_argv('exit'))}; then {open_line(host, cd, float('inf'))}"
 
 
 def open_line(host: str, cd: str, min_persist_h: float = MIN_PERSIST_H) -> str:
@@ -120,6 +138,11 @@ def sign_in_round(hosts: Mapping[str, list[str]], *, control_dir: str, ask: Call
     with the line to run, asks once, checks again. Returns the hosts still closed: what uses them is skipped. Asks
     nothing when every connection is open; an answer of `skip` goes without the closed ones."""
     closed = [h for h in hosts if not is_open(h, control_dir)]
+    for h in hosts:   # open, but from a config that may close it mid-sweep (review round 4): said, never blocking
+        persist = configured_persist(h, control_dir) if h not in closed else None
+        if persist is not None and persist < min_persist_h * 3600:
+            out(f"  {', '.join(hosts[h])}: open on {h}, but your ssh config keeps it only {_human(persist)} (under "
+                f"{min_persist_h:g}h): it may close mid-sweep. For one kept 24 h: {_longer_line(h, control_dir)}")
     if not closed:
         if hosts:
             out(f"Sign-in round: all {len(hosts)} MFA connection(s) are open.")

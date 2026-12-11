@@ -231,9 +231,12 @@ def _terminal_held(out: Callable[[str], None], press: Callable[[int], None]) -> 
     def watch() -> None:
         while not stop.is_set():
             try:
-                ready = select.select([fd], [], [], 0.05)[0]
-                data = os.read(fd, 64) if ready else b""
+                if not select.select([fd], [], [], 0.05)[0]:
+                    continue
+                data = os.read(fd, 64)
             except OSError:
+                return
+            if not data:   # readable and empty: the terminal hung up (review round 4) — nothing more will come
                 return
             if CTRL_BACKSLASH in data:
                 termios.tcsetattr(fd, termios.TCSANOW, before)
@@ -249,16 +252,21 @@ def _terminal_held(out: Callable[[str], None], press: Callable[[int], None]) -> 
     finally:
         stop.set()
         reader.join(1.0)
-        termios.tcsetattr(fd, termios.TCSANOW, before)
-        termios.tcflush(fd, termios.TCIFLUSH)
+        try:
+            termios.tcsetattr(fd, termios.TCSANOW, before)
+            termios.tcflush(fd, termios.TCIFLUSH)
+        except termios.error:   # the terminal hung up: nothing left to restore
+            pass
 
 
 @contextlib.contextmanager
-def hold_interrupts(what: str, out: Callable[[str], None] = print) -> Iterator[list[int]]:
+def hold_interrupts(what: str, out: Callable[[str], None] = print, *, terminal: bool = True) -> Iterator[list[int]]:
     """Ctrl-C held off while `what` runs (a teardown, the results' write): at the terminal (`_terminal_held`) and for
     the runner's own SIGINT, where it can be set (the main thread). Each press is counted (the list yielded: the caller
     marks the route interrupted and stops the sweep after it) and said once. Ctrl-\\ still quits at once; so does
-    `kill <pid>` from another terminal."""
+    `kill <pid>` from another terminal. `terminal=False`: the runner's own SIGINT only, the terminal left as the
+    maintainer has it — around git, whose prompts (credentials, a passphrase, a host key, pinentry) need it (review
+    round 4)."""
     pressed: list[int] = []
     said: list[bool] = []
 
@@ -268,7 +276,7 @@ def hold_interrupts(what: str, out: Callable[[str], None] = print) -> Iterator[l
             said.append(True)
             out(f"Ctrl-C: {what} finishes first, then the sweep stops (Ctrl-\\ quits at once, leaving it as it is).")
 
-    with _terminal_held(out, press):
+    with _terminal_held(out, press) if terminal else contextlib.nullcontext():
         if threading.current_thread() is not threading.main_thread():
             yield pressed
             return

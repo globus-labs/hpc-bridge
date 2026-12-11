@@ -14,6 +14,7 @@ a worktree of its own that the runner creates and reuses — never the checkout 
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 from pathlib import Path
 from typing import Any
@@ -29,7 +30,11 @@ class BranchError(RuntimeError):
 
 
 def _git(cwd: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
-    out = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, check=False)
+    """git, never prompting on the terminal for credentials (GIT_TERMINAL_PROMPT=0): a push that needs the maintainer
+    fails fast, and the runner says how to publish later (review round 4). It runs with the terminal as the
+    maintainer has it (never inside the runner's Ctrl-C watcher), so an ssh passphrase or a pinentry still asks."""
+    env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
+    out = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, check=False, env=env)
     if check and out.returncode != 0:
         raise BranchError(f"git {' '.join(args)} failed in {cwd}: {(out.stderr or out.stdout).strip()[-400:]}")
     return out

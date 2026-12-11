@@ -260,27 +260,48 @@ def badge_problems(b: Any, where: str) -> list[str]:
     return [] if ok else [f"{where}: a field is outside the badge's schema"]
 
 
-def check_tree(d: Path) -> list[str]:
+def within(doc: Any, origin: Any) -> bool:
+    """Whether `doc` is `origin`'s document, or it with routes removed and nothing else: already public as it is (a
+    newer checkout wrote and validated it), so it passes through unchecked — a removal cannot leak (review round 4)."""
+    if not (isinstance(doc, dict) and isinstance(origin, dict) and set(doc) == set(origin)):
+        return False
+    if any(doc[k] != origin[k] for k in doc if k != "routes"):
+        return False
+    routes, theirs = doc.get("routes"), origin.get("routes")
+    return (isinstance(routes, dict) and isinstance(theirs, dict)
+            and all(r in theirs and routes[r] == theirs[r] for r in routes))
+
+
+def check_tree(d: Path, origin: list[dict[str, Any]] | None = None) -> list[str]:
     """Every problem with the public files under `d` (a checkout of facility-status, or a results folder): any file
     that is not a valid facility document, a badge of one of their routes, or the STATUS.md / README.md drawn from
-    them. Empty when all of it may be published."""
+    them. A document that is `origin`'s as it is (or with routes removed: `within`) passes through unchecked, as does
+    the badge of a route of it this checkout does not know (never written here); everything this checkout writes is
+    checked. Empty when all of it may be published."""
     out: list[str] = []
     docs = []
+    by = {o["id"]: o for o in origin or [] if isinstance(o, dict) and "id" in o}
+    passed_through: set[str] = set()
     for p in sorted((d / status.FACILITIES_DIR).glob("*")) if (d / status.FACILITIES_DIR).is_dir() else []:
         try:
             doc = json.loads(p.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             out.append(f"{p.name}: not JSON")
             continue
-        probs = doc_problems(doc, f"facilities/{p.name}")
+        trusted = isinstance(doc, dict) and within(doc, by.get(doc.get("id")))
+        probs = [] if trusted else doc_problems(doc, f"facilities/{p.name}")
         if not probs and p.name != f"{doc['id']}.json":
             probs = [f"facilities/{p.name}: named for another id"]
         out += probs
         if not probs:
             docs.append(doc)
-    expected = {f"{status.BADGES_DIR}/{status.badge_file(doc['id'], r)}" for doc in docs for r in doc["routes"]}
-    allowed = {f"{status.FACILITIES_DIR}/{doc['id']}.json" for doc in docs} | expected | {status.STATUS_FILE,
-                                                                                         "README.md"}
+            if trusted:
+                passed_through |= {f"{status.BADGES_DIR}/{status.badge_file(doc['id'], r)}" for r in doc["routes"]
+                                   if r not in status.ROUTES}
+    expected = {f"{status.BADGES_DIR}/{status.badge_file(doc['id'], r)}" for doc in docs for r in doc["routes"]
+                if r in status.ROUTES}
+    allowed = ({f"{status.FACILITIES_DIR}/{doc['id']}.json" for doc in docs} | expected | passed_through
+               | {status.STATUS_FILE, "README.md"})
     for p in sorted(x for x in d.rglob("*") if x.is_file() and ".git" not in x.relative_to(d).parts):
         rel = p.relative_to(d).as_posix()
         if rel.startswith(f"{status.FACILITIES_DIR}/"):
