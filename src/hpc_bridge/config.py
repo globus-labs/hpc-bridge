@@ -197,6 +197,8 @@ def _control_settings() -> tuple[str | None, int]:
 
         cd = _short_control_dir(str(_state_dir() / "cm"))
     _private_makedirs(cd)
+    if named:   # judged again once the dirs exist: one a neighbour made in the gap is not taken as ours (review)
+        _named_control_dir(named)
     os.chmod(cd, 0o700)  # the socket lets commands run on the master without re-auth
     return cd, persist
 
@@ -216,7 +218,7 @@ def _private_makedirs(path: str) -> None:
         try:
             os.mkdir(d, 0o700)
         except FileExistsError:
-            pass   # made meanwhile (another process): the checks judge it
+            pass   # made meanwhile (another process): `_control_settings` judges the named dir again after this
 
 def _named_control_dir(value: str) -> str:
     """HPC_BRIDGE_SSH_CONTROL_DIR: the socket dir a process with a state dir of its own shares with the user (the live
@@ -243,17 +245,18 @@ def _named_control_dir(value: str) -> str:
     return cd
 
 def _unsafe_parent(path: str) -> str | None:
-    """Why someone else could replace `path`, or None. POSIX only. Judged where the path LEADS (review of #323: a
-    symlinked ancestor, `~/proj -> /project/<group>/…`, had been judged by the link's own dir): every existing ancestor
-    of its real path must belong to us or root and not be writable by group or others without the sticky bit (/tmp's
-    kind is fine); and a symlink on the way as written must be ours or root's (its owner could re-point it)."""
+    """Why someone else could replace `path`, or None. POSIX only. Every existing ancestor — of the path as written
+    AND of where it really leads (review of #323: a symlinked ancestor, `~/proj -> /project/<group>/…`, had been judged
+    by the link's own dir; a link in a dir others can write can be swapped, whoever owns it) — must belong to us or
+    root and not be writable by group or others without the sticky bit (/tmp's kind is fine); and a symlink on the
+    way as written must be ours or root's (its owner could re-point it)."""
     if not hasattr(os, "getuid"):
         return None
     uid = os.getuid()
     for p in _ancestors(path):
         if os.path.islink(p) and os.lstat(p).st_uid not in (uid, 0):
             return f"goes through {p}, a symlink another user owns"
-    for p in _ancestors(os.path.realpath(path)):
+    for p in (*_ancestors(path), *_ancestors(os.path.realpath(path))):
         if os.path.exists(p):
             st = os.stat(p)
             if st.st_uid not in (uid, 0):

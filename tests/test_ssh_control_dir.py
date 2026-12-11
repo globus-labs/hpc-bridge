@@ -84,6 +84,33 @@ def test_a_symlinked_ancestor_is_judged_by_where_it_leads(tmp_path, monkeypatch)
         config._control_settings()
 
 
+def test_a_symlink_in_a_dir_others_can_write_is_refused(tmp_path, monkeypatch):
+    # review of #323 round 3: our own link in an open dir passed — anyone who writes that dir can swap the link
+    (tmp_path / "safe" / "real").mkdir(parents=True)
+    (tmp_path / "open").mkdir()
+    os.chmod(tmp_path / "open", 0o777)
+    os.symlink(tmp_path / "safe" / "real", tmp_path / "open" / "link")
+    monkeypatch.setenv(VAR, str(tmp_path / "open" / "link" / "cm"))
+    with pytest.raises(ValueError, match="writable by others"):
+        config._control_settings()
+
+
+def test_a_parent_a_neighbour_makes_in_the_gap_is_judged_after_it_is_made(tmp_path, monkeypatch):
+    # review of #323 round 3: the checks ran before the dirs were made; one a neighbour made in between (0777) was
+    # taken as ours. The checks run again once the dirs exist.
+    monkeypatch.setenv(VAR, str(tmp_path / "race" / "cm"))
+    real = config._private_makedirs
+
+    def neighbour_first(path):
+        os.mkdir(tmp_path / "race")
+        os.chmod(tmp_path / "race", 0o777)
+        real(path)
+
+    monkeypatch.setattr(config, "_private_makedirs", neighbour_first)
+    with pytest.raises(ValueError, match="writable by others"):
+        config._control_settings()
+
+
 @pytest.mark.parametrize(("name", "why"), [("a b", "space"), ("a%hb", "%"), ("a\tb", "space"), ('a"b', "quote"),
                                            ("a'b", "quote")])
 def test_a_value_ssh_cannot_take_as_a_control_path_is_refused(tmp_path, monkeypatch, name, why):
