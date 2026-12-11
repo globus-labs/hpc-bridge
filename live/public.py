@@ -53,8 +53,9 @@ NOT_UP = "connect: not up within 15 min"
 UNREACHABLE = "ssh: cannot reach"
 TIMED_OUT = "ssh: timed out"
 OFFLINE = "connect: endpoint offline"
+LOGIN_NO_ANSWER = "login: no answer in time"   # a login-node check that never returned (connects.LOGIN_CALL_S)
 FIXED = frozenset({PASS_FACILITY, PASS_LOGIN, PAUSED, NO_HOST, NOT_SIGNED_IN, NEEDS_SIGN_IN, NO_GLOBUS, SSH_REFUSED,
-                   INTERRUPTED, NOT_UP, UNREACHABLE, TIMED_OUT, OFFLINE})
+                   INTERRUPTED, NOT_UP, UNREACHABLE, TIMED_OUT, OFFLINE, LOGIN_NO_ANSWER})
 _ANSWERED = re.compile(r"^connect: answered (?P<p>[a-z_]+)$")
 _CMD_FAILED = re.compile(r"^(versions|scheduler|allocations): command failed \(rc -?\d{1,5}\)$")
 _CMD_ANSWERED = re.compile(r"^(versions|scheduler|allocations): answered (?P<p>[a-z_]+)$")

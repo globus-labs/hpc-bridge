@@ -139,6 +139,13 @@ From the third review (2026-12-11):
   the results on facility-status: update it" (exit 3). `--retire` of such a document is allowed. STATUS.md and the
   badges render only the routes, levels and fields this checkout knows (a badge of a route it does not know is kept as
   it is), so `check_tree`'s STATUS.md equality still holds and no unknown key is ever copied verbatim.
+- **L32 (the first live sweep, 2026-12-11). Every call into hpc-bridge has a budget.** Midway3's probe hung over SSH
+  for 16 minutes, and the sweep with it: the 15-minute wait had been checked only between calls. Each call now runs
+  under `asyncio.wait_for` (`connects._within`): the connect phase, the probe included, within `CONNECT_WAIT_S` (one
+  deadline per route), each login check within `LOGIN_CALL_S`, each teardown call within `TEARDOWN_CALL_S`. A call that
+  never answers is `connect: not up within 15 min` or `login: no answer in time`; the teardown runs either way, and one
+  that never answers is "not confirmed", with the endpoint named for a teardown by hand. hpc-bridge's SSH helper kills
+  its ssh child when cancelled.
 - **L28. A set-aside sweep is never silently lost.** Every run on `facility-status` ends by listing each saved sweep
   in `<root>/results/` whose results origin does not have yet (one that would change origin's documents if applied),
   with the exact `python -m live.run --apply <file> --push` for each; a `--push` run (sweep or `--apply`) says it at

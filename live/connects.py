@@ -45,6 +45,8 @@ from typing import Any
 from live import public
 
 CONNECT_WAIT_S = 900   # the login node's first bring-up (a venv to build on a slow home filesystem)
+LOGIN_CALL_S = 300     # one login-node check, a cold worker's warm-up included
+TEARDOWN_CALL_S = 600  # one teardown call (its own SSH steps are bounded at 30 s each)
 POLL_S = 20
 COLD_WAIT_S = 180      # a login worker still warming: `cold_start`
 COLD_POLL_S = 15
@@ -319,11 +321,30 @@ def _classify(res: Any) -> Outcome | None:
     return Outcome("failed", public.answered(phase), "connect", ev, notice)
 
 
+class NoAnswer(Exception):
+    """A call into hpc-bridge that did not return in its budget (the first live sweep, 2026-12-11: Midway3's probe hung
+    over SSH for 16 minutes, and the sweep with it — the wait had been checked only between calls)."""
+
+
+async def _within(aw: Awaitable[Any], deadline: float) -> Any:
+    """`aw`, cancelled once the real clock passes `deadline` (hpc-bridge's SSH helper kills its ssh child when
+    cancelled): NoAnswer then."""
+    left = deadline - time.monotonic()
+    if left <= 0:
+        if asyncio.iscoroutine(aw):
+            aw.close()
+        raise NoAnswer
+    try:
+        return await asyncio.wait_for(aw, left)
+    except TimeoutError:
+        raise NoAnswer from None
+
+
 async def _until_up(connect: Callable[[], Awaitable[Any]], sleep: Callable[[float], Awaitable[Any]],
-                    clock: Callable[[], float]) -> Any:
+                    clock: Callable[[], float], deadline: float) -> Any:
     t0 = clock()
     while True:
-        res = await connect()
+        res = await _within(connect(), deadline)
         if res.phase != "provisioning" or clock() - t0 > CONNECT_WAIT_S:
             return res
         await sleep(POLL_S)
@@ -331,10 +352,11 @@ async def _until_up(connect: Callable[[], Awaitable[Any]], sleep: Callable[[floa
 
 async def _login(api: Any, app: Any, command: str, sleep: Callable[[float], Awaitable[Any]],
                  clock: Callable[[], float]) -> Any:
-    """One login-shape command; a login worker still warming (`cold_start`) is waited for."""
+    """One login-shape command; a login worker still warming (`cold_start`) is waited for. Each call runs under
+    LOGIN_CALL_S: one that never returns is NoAnswer."""
     t0 = clock()
     while True:
-        out = await api.run_shell(app, command)
+        out = await _within(api.run_shell(app, command), time.monotonic() + LOGIN_CALL_S)
         if out.phase != "cold_start" or clock() - t0 > COLD_WAIT_S:
             return out
         await sleep(COLD_POLL_S)
@@ -398,7 +420,10 @@ async def _login_checks(api: Any, app: Any, t: Target, ev: dict[str, Any], raw: 
 async def _teardown(api: Any, app: Any, sleep: Callable[[float], Awaitable[Any]]) -> Any:
     st = None
     for i in range(TEARDOWN_TRIES):
-        st = await api.teardown(app)
+        try:
+            st = await _within(api.teardown(app), time.monotonic() + TEARDOWN_CALL_S)
+        except NoAnswer:
+            return None   # not confirmed: said, with the endpoint to tear down by hand (`_left_running`)
         if st.status != "tearing_down":
             return st
         if i + 1 < TEARDOWN_TRIES:
@@ -427,22 +452,23 @@ async def run_connects(api: Any, t: Target, *, sleep: Callable[[float], Awaitabl
     step = "connect"
     outcome: Outcome
     interrupted = False
+    deadline = time.monotonic() + CONNECT_WAIT_S   # every connect call, the probe included, within it (NoAnswer)
     with _endpoint_name(t.endpoint_name if t.kind == "brought" else None):
         try:
             if t.kind == "facility":
                 app.session_facilities[t.connect_as] = t.entry
-                res = await api.connect(app, t.connect_as)
+                res = await _within(api.connect(app, t.connect_as), deadline)
                 raw["connect"] = {"phase": res.phase, "notice": res.notice}
                 outcome = _classify(res) or Outcome("pass", public.PASS_FACILITY, "connect")
             else:
                 if t.kind == "personal":
                     app.session_facilities[t.connect_as] = t.entry
-                    res = await _until_up(lambda: api.connect(app, t.connect_as), sleep, clock)
+                    res = await _until_up(lambda: api.connect(app, t.connect_as), sleep, clock, deadline)
                 else:
                     # every sweep probes afresh: the config a sweep before proved is forgotten (the runner's own
                     # state only), so the cache never stands in for the probe
                     api.forget_config(t.host)
-                    res = await api.connect(app, t.connect_as, ssh_host=t.host)
+                    res = await _within(api.connect(app, t.connect_as, ssh_host=t.host), deadline)
                     raw["probe"] = {"phase": res.phase, "notice": res.notice}
                     proposal = getattr(res, "proposed_details", None)
                     if res.phase == "proposed_facility_details" and proposal is not None:
@@ -452,9 +478,11 @@ async def run_connects(api: Any, t: Target, *, sleep: Callable[[float], Awaitabl
                         details = proposal.model_copy(update={"env_setup": None, **t.details,
                                                               "display_name": t.endpoint_name})
                         t.scheduler = details.scheduler
-                        res = await _until_up(lambda: api.connect(app, t.connect_as, details=details), sleep, clock)
+                        res = await _until_up(lambda: api.connect(app, t.connect_as, details=details), sleep, clock,
+                                              deadline)
                     elif res.phase == "provisioning":
-                        res = await _until_up(lambda: api.connect(app, t.connect_as, ssh_host=t.host), sleep, clock)
+                        res = await _until_up(lambda: api.connect(app, t.connect_as, ssh_host=t.host), sleep, clock,
+                                              deadline)
                 raw["connect"] = {"phase": res.phase, "notice": res.notice}
                 ev["phase"] = res.phase if res.phase in public.CONNECT_PHASES else public.OTHER
                 classified = _classify(res)
@@ -470,6 +498,11 @@ async def run_connects(api: Any, t: Target, *, sleep: Callable[[float], Awaitabl
             if isinstance(exc, asyncio.CancelledError) and task is not None:
                 task.uncancel()
             outcome = Outcome("skipped", public.INTERRUPTED, "interrupted", {}, f"interrupted during {step}")
+        except NoAnswer:   # a call that never returned in its budget: the route fails, its teardown still runs
+            outcome = (Outcome("failed", public.NOT_UP, "connect", {}, f"no answer from hpc-bridge's connect within "
+                               f"{CONNECT_WAIT_S:g} s (the probe or the bring-up hung)") if step == "connect" else
+                       Outcome("failed", public.LOGIN_NO_ANSWER, "login", {}, f"a login-node check gave no answer "
+                               f"within {LOGIN_CALL_S:g} s"))
         except Exception as exc:  # noqa: BLE001 - a failure is a result: its kind published, its text kept local
             outcome = Outcome("failed", public.error(exc), step, {"error": public.class_name(exc)},
                               f"{step}: {type(exc).__name__}: {_short(exc)}")

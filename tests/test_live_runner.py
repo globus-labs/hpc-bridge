@@ -1166,6 +1166,59 @@ def test_a_result_the_allow_list_refuses_is_never_published_and_kept_locally(swe
 # --------------------------------------------------------------------------------------------- interrupted
 
 
+def test_a_call_that_never_answers_fails_the_route_in_its_budget_and_still_tears_down(monkeypatch):
+    """The first live sweep (2026-12-11): Midway3's probe hung over SSH for 16 minutes and the sweep with it — the
+    15-minute wait was checked only BETWEEN calls, so a call that never returned was never timed. Every call into
+    hpc-bridge now runs under the route's budget (`asyncio.wait_for`): a hung probe or bring-up is `not up within 15
+    min`, a hung login check its own kind, and the teardown runs either way."""
+    from live import public
+
+    monkeypatch.setattr(connects, "CONNECT_WAIT_S", 0.2)
+    monkeypatch.setattr(connects, "LOGIN_CALL_S", 0.2)
+    calls = []
+
+    def api(hang):
+        class Api(connects.HpcBridge):
+            def new_app(self):
+                return types.SimpleNamespace(session_facilities={}, shapes={})
+
+            def forget_config(self, host):
+                pass
+
+            async def connect(self, app, facility, **kw):
+                calls.append("connect")
+                if hang == "connect":
+                    await asyncio.Event().wait()          # an SSH that never answers
+                return types.SimpleNamespace(phase="needs_account", notice="up")
+
+            async def run_shell(self, app, command):
+                calls.append("run_shell")
+                await asyncio.Event().wait()           # a login-node check that never answers
+
+            async def teardown(self, app):
+                calls.append("teardown")
+                return types.SimpleNamespace(status="down", notice="")
+
+            def canary(self, app):
+                return None
+
+        return Api()
+
+    for kind in ("personal", "brought"):
+        calls.clear()
+        t = connects.Target("midway3", "personal", kind, connect_as="midway3", entry=object(), host="h",
+                            endpoint_name="hpc-bridge-live-midway3-personal", scheduler="slurm")
+        o = asyncio.run(asyncio.wait_for(connects.run_connects(api("connect"), t, out=lambda s: None), 5))
+        assert (o.result, o.reason, o.step) == ("failed", public.NOT_UP, "connect"), (kind, o)
+        assert calls[-1] == "teardown" and not o.interrupted
+    calls.clear()
+    t = connects.Target("midway3", "personal", "personal", connect_as="midway3", entry=object(), host="h",
+                        endpoint_name="hpc-bridge-live-midway3-personal", scheduler="slurm")
+    o = asyncio.run(asyncio.wait_for(connects.run_connects(api("login"), t, out=lambda s: None), 5))
+    assert (o.result, o.reason, o.step) == ("failed", public.LOGIN_NO_ANSWER, "login"), o
+    assert calls[-1] == "teardown" and public.reason_ok(o.reason)
+
+
 def test_a_cancelled_check_still_tears_down_and_says_what_may_be_left(capsys):
     """The first Ctrl-C cancels the sweep's task: the route's teardown still runs, the result is `interrupted`
     (never a pass), and a teardown that does not finish names the endpoint and how to tear it down by hand."""
