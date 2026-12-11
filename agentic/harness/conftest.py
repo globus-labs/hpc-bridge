@@ -21,6 +21,8 @@ def _isolate_hpc_bridge_state(monkeypatch, tmp_path, request):
     teardown scenarios left an empty ~/.hpc-bridge/sent-checks/). As in tests/conftest.py."""
     monkeypatch.setenv("HPC_BRIDGE_STATE_DIR", str(tmp_path / "hpc-bridge-state"))
     monkeypatch.setenv("HPC_BRIDGE_TEST_GUARD", "1")
+    # a developer's shared socket dir (the live runner's ~/.hpc-bridge/cm) never reaches a test (as tests/conftest.py)
+    monkeypatch.delenv("HPC_BRIDGE_SSH_CONTROL_DIR", raising=False)
     gc = str(tmp_path / "globus-compute")   # the SDK's token store too (as tests/conftest.py)
     monkeypatch.setenv("GLOBUS_COMPUTE_USER_DIR", gc)
     monkeypatch.setenv("HPC_BRIDGE_USER_DIR", gc)

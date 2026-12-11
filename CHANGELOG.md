@@ -5,6 +5,14 @@ installed plugin only when that version changes); git tags mark releases.
 
 ## Unreleased
 
+### Fixed
+- **`HPC_BRIDGE_SSH_CONTROL_DIR` refuses what ssh or a neighbour could turn against it** (`config._named_control_dir`,
+  `_unsafe_parent`; proof `tests/test_ssh_control_dir.py`, red on 0ec1ed1 — review of #322). Old → new: a path with
+  whitespace or `%` passed (ssh then split it, or expanded `%h`… into another dir), the length was counted in
+  characters, a dir under a parent others could write passed (they could swap ours for their own), and the agentic
+  harness's tests inherited the setting → each is refused with the reason, the length is in bytes, and both conftests
+  drop it.
+
 ### Added
 - **`HPC_BRIDGE_SSH_CONTROL_DIR`: the SSH sockets apart from the state** (`config._named_control_dir`; proof
   `tests/test_ssh_control_dir.py`, red on 9f17e81). Old → new: the ControlMaster sockets always lived in

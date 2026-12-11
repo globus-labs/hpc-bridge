@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import math
 import os
+import re
 import stat
 import sys
 from pathlib import Path
@@ -204,18 +205,41 @@ def _named_control_dir(value: str) -> str:
     facility runner, at `~/.hpc-bridge/cm`, where the user's ssh config keeps their MFA facilities' masters). A teardown
     never closes a shared connection (#321). A value that cannot serve is refused — never silently replaced by another
     dir, as the default's `_short_control_dir` may be: relative, too long for a socket path, or a symlink, a file or
-    someone else's dir at that name."""
+    someone else's dir at that name; a path ssh cannot take as a ControlPath (whitespace splits it, `%` is expanded);
+    or a dir under a parent someone else can write (they could rename ours away after this check and plant their own:
+    an ssh mux client does not check who owns the master, and ours carries seeded credentials)."""
     cd = os.path.expanduser(value)
     why = ("is not an absolute path" if not os.path.isabs(cd) else
-           f"is too long for an SSH socket path (at most {_CONTROL_PATH_BUDGET} characters)"
-           if len(cd) > _CONTROL_PATH_BUDGET else None)
+           "has whitespace or a `%`, which ssh cannot take in a ControlPath" if re.search(r"[\s%]", cd) else
+           f"is too long for an SSH socket path (at most {_CONTROL_PATH_BUDGET} bytes)"
+           if len(os.fsencode(cd)) > _CONTROL_PATH_BUDGET else None)
     if why is None and os.path.lexists(cd):
         st = os.lstat(cd)   # lstat: a planted symlink must not pass as the dir
         why = ("is a symlink" if stat.S_ISLNK(st.st_mode) else "is not a directory" if not stat.S_ISDIR(st.st_mode)
                else "belongs to another user" if hasattr(os, "getuid") and st.st_uid != os.getuid() else None)
+    if why is None:
+        why = _unsafe_parent(cd)
     if why is not None:
         raise ValueError(f"HPC_BRIDGE_SSH_CONTROL_DIR={value!r} {why}: unset it, or name a short directory of yours")
     return cd
+
+def _unsafe_parent(path: str) -> str | None:
+    """Why someone else could replace `path` (each existing ancestor: owned by another user than us or root, or
+    writable by group or others without the sticky bit — /tmp's kind is fine), or None. POSIX only."""
+    if not hasattr(os, "getuid"):
+        return None
+    uid, p = os.getuid(), os.path.dirname(path)
+    while True:
+        if os.path.exists(p):
+            st = os.stat(p)
+            if st.st_uid not in (uid, 0):
+                return f"is under {p}, which belongs to another user"
+            if st.st_mode & (stat.S_IWGRP | stat.S_IWOTH) and not st.st_mode & stat.S_ISVTX:
+                return f"is under {p}, which is writable by others"
+        parent = os.path.dirname(p)
+        if parent == p:
+            return None
+        p = parent
 
 def _short_control_dir(preferred: str) -> str:
     if len(preferred) <= _CONTROL_PATH_BUDGET:
