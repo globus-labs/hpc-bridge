@@ -546,11 +546,12 @@ def test_the_local_file_refuses_what_it_does_not_know():
 
 
 class _FakeSsh:
-    """`subprocess.run` for `ssh -O check` (which masters are open, by host) and `ssh -G` (the login name and a
-    ProxyJump); anything else runs for real (git)."""
+    """`subprocess.run` for `ssh -O check` (which masters are open, by host) and `ssh -G` (the login name, a ProxyJump,
+    and per host the ControlMaster settings of the maintainer's ssh config, `conf`: values or callables); anything else
+    runs for real (git)."""
 
-    def __init__(self, open_hosts: set[str], user: str = "zqremote") -> None:
-        self.open, self.user, self.calls = set(open_hosts), user, []
+    def __init__(self, open_hosts: set[str], user: str = "zqremote", conf: dict | None = None) -> None:
+        self.open, self.user, self.calls, self.conf = set(open_hosts), user, [], conf or {}
         self._real = subprocess.run
 
     def __call__(self, argv, *a, **kw):
@@ -559,17 +560,26 @@ class _FakeSsh:
             if "-O" in argv:
                 return subprocess.CompletedProcess(argv, 0 if argv[-1] in self.open else 255, "", "")
             if argv[1:2] == ["-G"]:
+                extra = "".join(f"{k} {v() if callable(v) else v}\n" for k, v in self.conf.get(argv[-1], {}).items())
                 return subprocess.CompletedProcess(argv, 0, f"user {self.user}\nhostname {argv[-1]}.example\n"
-                                                   f"proxyjump {self.user}@jumpbox.example.org\n", "")
+                                                   f"proxyjump {self.user}@jumpbox.example.org\n{extra}", "")
             raise AssertionError(f"a real ssh would have run: {argv}")
         return self._real(argv, *a, **kw)
 
 
-def test_the_sign_in_round_checks_the_runners_own_master_and_waits_for_go(tmp_path, monkeypatch, capsys):
-    monkeypatch.setenv("HPC_BRIDGE_STATE_DIR", str(tmp_path / "state"))
+def _hpcb_cm() -> str:
+    """The SSH control dir hpc-bridge uses in this process (with HPC_BRIDGE_SSH_CONTROL_DIR, once PR #322 is in the
+    code under test; before it, the state dir's `cm`): what the sign-in round must check, whichever it is."""
+    from hpc_bridge import config
+
+    return config._control_settings()[0]
+
+
+def test_the_sign_in_round_checks_the_shared_masters_and_waits_for_go(tmp_path, monkeypatch, capsys):
+    cd = str(tmp_path / "cm")
+    os.makedirs(cd, mode=0o700)
     fake = _FakeSsh({"open-host"})
     monkeypatch.setattr(subprocess, "run", fake)
-    cd = signin.control_dir(tmp_path / "state")
     asked = []
 
     def ask(prompt):
@@ -591,22 +601,66 @@ def test_the_sign_in_round_checks_the_runners_own_master_and_waits_for_go(tmp_pa
 
 
 def test_the_sign_in_round_can_go_without_them_and_asks_nothing_when_all_are_open(tmp_path, monkeypatch):
-    monkeypatch.setenv("HPC_BRIDGE_STATE_DIR", str(tmp_path / "state"))
+    cd = str(tmp_path / "cm")
     monkeypatch.setattr(subprocess, "run", _FakeSsh({"a"}))
-    cd = signin.control_dir(tmp_path / "state")
     assert signin.sign_in_round({"a": ["x"], "b": ["y"]}, control_dir=cd, ask=lambda p: "skip") == {"b"}
     assert signin.sign_in_round({"a": ["x"]}, control_dir=cd, ask=lambda p: pytest.fail("asked")) == set()
 
 
-def test_the_runner_refuses_a_state_dir_too_long_for_its_ssh_sockets(tmp_path, monkeypatch, capsys):
-    """hpc-bridge would fall back to ~/.hpc-bridge/cm, the maintainer's own masters, which a teardown closes."""
-    from hpc_bridge import config
+@pytest.mark.client_view
+def test_the_line_to_run_is_the_maintainers_own_ssh_where_it_lands_in_the_shared_dir(tmp_path, monkeypatch, capsys):
+    """The maintainer's ssh config keeps their MFA facilities' masters in the shared dir (`ControlPath <dir>/%C`,
+    ControlMaster auto, ControlPersist): for such a host the line is their own plain `ssh <alias> true`. For any other
+    it is hpc-bridge's pre-auth line, which lands there whatever their config says."""
+    cd = str(tmp_path / "cm")
+    conf = {"cfg-host": {"controlmaster": "auto", "controlpath": f"{cd}/%C", "controlpersist": "3600"},
+            "no-persist": {"controlmaster": "auto", "controlpath": f"{cd}/%C", "controlpersist": "no"},
+            "elsewhere": {"controlmaster": "auto", "controlpath": str(tmp_path / "other" / "%C"),
+                          "controlpersist": "3600"}}
+    monkeypatch.setattr(subprocess, "run", _FakeSsh(set(), conf=conf))
+    signin.sign_in_round({h: [h] for h in ("cfg-host", "no-persist", "elsewhere", "plain-host")}, control_dir=cd,
+                         ask=lambda p: "skip")
+    lines = {ln.split(":")[0].strip(): ln.split(": ", 1)[1] for ln in capsys.readouterr().out.splitlines()
+             if ": ssh " in ln}
+    assert lines["cfg-host"] == "ssh cfg-host true"
+    for h in ("no-persist", "elsewhere", "plain-host"):
+        assert f"ControlPath={cd}/%C" in lines[h] and "ControlPersist=24h" in lines[h], h
 
-    monkeypatch.setenv("HPC_BRIDGE_STATE_DIR", str(tmp_path / "unused"))   # restored after the test
-    monkeypatch.setattr(config, "_CONTROL_PATH_BUDGET", 20)
-    rc = run.main(["--dry-run", "--root", str(tmp_path / "a-root-whose-socket-path-is-long")], ask=lambda p: "")
-    assert rc == 2
-    assert "too long" in capsys.readouterr().out
+
+@pytest.mark.client_view
+def test_the_shared_dir_is_the_maintainers_unless_told_and_a_bad_one_is_refused(tmp_path, monkeypatch, capsys):
+    """The default is ~/.hpc-bridge/cm, expanded (its own --ssh-control-dir or HPC_BRIDGE_SSH_CONTROL_DIR otherwise),
+    set for hpc-bridge as HPC_BRIDGE_SSH_CONTROL_DIR; a relative path, a symlink or a file there is refused before
+    anything is done. A test never touches the real one: HOME is a scratch dir here."""
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    for k in ("HPC_BRIDGE_STATE_DIR", "CLAUDE_PLUGIN_DATA", "HPC_BRIDGE_SSH_CONTROL_DIR"):
+        monkeypatch.setenv(k, "")   # the runner sets them: restored after the test
+    monkeypatch.setattr(subprocess, "run", _FakeSsh(set()))
+    root = str(tmp_path / "root")
+    assert run.main(["--dry-run", "--root", root], ask=lambda p: "") == 0
+    assert os.environ["HPC_BRIDGE_SSH_CONTROL_DIR"] == str(home / ".hpc-bridge" / "cm")
+    capsys.readouterr()
+    (tmp_path / "a-file").write_text("x")
+    (tmp_path / "a-link").symlink_to(tmp_path)
+    for bad in ("relative/cm", str(tmp_path / "a-file"), str(tmp_path / "a-link")):
+        assert run.main(["--dry-run", "--root", root, "--ssh-control-dir", bad], ask=lambda p: "") == 2, bad
+        assert "--ssh-control-dir" in capsys.readouterr().out
+
+
+def test_the_runner_refuses_a_root_inside_the_maintainers_own_state(tmp_path, monkeypatch, capsys):
+    """Its state is its own: never ~/.hpc-bridge, nor anything under it."""
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    for k in ("HPC_BRIDGE_STATE_DIR", "CLAUDE_PLUGIN_DATA", "HPC_BRIDGE_SSH_CONTROL_DIR"):
+        monkeypatch.setenv(k, "")
+    for root in (home / ".hpc-bridge", home / ".hpc-bridge" / "live"):
+        assert run.main(["--dry-run", "--root", str(root), "--ssh-control-dir", str(tmp_path / "cm")],
+                        ask=lambda p: "") == 2
+        assert "~/.hpc-bridge" in capsys.readouterr().out
+    assert not any(home.rglob("*"))
 
 
 # --------------------------------------------------------------------------------------------- never bills (static)
@@ -801,8 +855,8 @@ def sweep_world(tmp_path, monkeypatch):
     monkeypatch.setattr("getpass.getuser", lambda: "zqlocal")
     monkeypatch.setenv("USER", "zqlocal")
     monkeypatch.setenv("LOGNAME", "zqlocal")
-    for k in ("HPC_BRIDGE_STATE_DIR", "CLAUDE_PLUGIN_DATA"):   # the runner sets them: restored after the test
-        monkeypatch.setenv(k, str(tmp_path / "unused"))
+    for k in ("HPC_BRIDGE_STATE_DIR", "CLAUDE_PLUGIN_DATA", "HPC_BRIDGE_SSH_CONTROL_DIR"):   # the runner sets them:
+        monkeypatch.setenv(k, str(tmp_path / "unused"))                                    # restored after the test
     for k in run.OVERRIDES:   # the runner pops them: each is restored after the test
         monkeypatch.delenv(k, raising=False)
     for k, v in JUNK_ENV.items():
@@ -828,8 +882,10 @@ def sweep_world(tmp_path, monkeypatch):
     for knob in ("POLL_S", "COLD_POLL_S", "TEARDOWN_POLL_S"):
         monkeypatch.setattr(connects, knob, 0)
     events: list[str] = []
+    # the shared sign-ins: a scratch dir standing in for the maintainer's ~/.hpc-bridge/cm (never the real one)
     args = ["--manifest", str(tmp_path / "facilities.yaml"), "--local", str(tmp_path / "facilities.local.yaml"),
-            "--root", str(tmp_path / "root"), "--results", str(tmp_path / "results")]
+            "--root", str(tmp_path / "root"), "--ssh-control-dir", str(tmp_path / "cm"),
+            "--results", str(tmp_path / "results")]
     return {"tmp": tmp_path, "hpcb": hpcb, "ssh": fake_ssh, "args": args, "violations": violations, "home": home,
             "events": events, "clock": lambda: events.append("clock") or NOW,
             "ask": lambda p: events.append("ask") or ""}
@@ -857,7 +913,7 @@ def test_one_sweep_end_to_end(sweep_world, capsys):
     # clock reading, after the round, for every result's date and the sweep's id
     assert w["events"] == ["ask", "clock"]
     line = next(ln for ln in printed.splitlines() if "midalias" in ln and "ControlPath" in ln)
-    assert f"ControlPath={root}/state/cm/%C" in line
+    assert f"ControlPath={_hpcb_cm()}/%C" in line   # where hpc-bridge will look for it
     assert not any(c[0] == "connect" and c[1] == "mid-live" for c in hpcb.calls)   # still closed: never connected
     assert not any(c[0] == "connect" and c[1].startswith("gone") for c in hpcb.calls)   # paused
 
@@ -866,6 +922,7 @@ def test_one_sweep_end_to_end(sweep_world, capsys):
     connects_ = [c for c in hpcb.calls if c[0] == "connect"]
     assert {c[5]["HPC_BRIDGE_STATE_DIR"] for c in connects_} == {str(root / "state")}
     assert {c[5]["CLAUDE_PLUGIN_DATA"] for c in connects_} == {str(root / "plugin-data")}
+    assert {c[5]["HPC_BRIDGE_SSH_CONTROL_DIR"] for c in connects_} == {str(w["tmp"] / "cm")}   # the shared sign-ins
     assert (root / "plugin-data" / "catalog-cache" / "index.json").is_file()
     assert not any(w["home"].rglob("*")), sorted(w["home"].rglob("*"))
     for c in connects_:

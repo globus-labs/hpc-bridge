@@ -5,8 +5,9 @@
 
 1. The plan, from `live/facilities.yaml` (public) and `live/facilities.local.yaml` (yours, gitignored).
 2. The Globus login, checked once; the `facility-status` worktree made ready (a git problem stops here, before any
-   connect); then the sign-in round: each MFA facility's SSH connection not yet open is listed with the line to run in
-   your own terminal, and the runner waits for you. One still closed is `skipped`.
+   connect); then the sign-in round, on your own open SSH sign-ins (shared: live/signin.py): each MFA facility's
+   connection not yet open is listed with the line to run in your own terminal, and the runner waits for you. One
+   still closed is `skipped`.
 3. One clock reading (UTC): the sweep's id and every result's date.
 4. Each route: `connects` through hpc-bridge's own functions (live/connects.py), ending in a teardown. Ctrl-C stops the
    sweep after the route in flight, whose teardown still runs (further Ctrl-C held off until it ends).
@@ -17,9 +18,11 @@
    (never forced).
 
 `--dry-run` prints the plan and the sign-in list and touches nothing remote. Everything the runner keeps is under
-`<root>` (default: your user cache's `hpcb-live`; HPC_BRIDGE_LIVE_DIR or --root): hpc-bridge's state for the sweep
-(HPC_BRIDGE_STATE_DIR=<root>/state, never ~/.hpc-bridge) and plugin data (CLAUDE_PLUGIN_DATA=<root>/plugin-data: the
-registry's cache), the branch's worktree, each sweep's results and its raw log (local only, scrubbed, 0600).
+`<root>` (default: your user cache's `hpcb-live`; HPC_BRIDGE_LIVE_DIR or --root; never inside ~/.hpc-bridge):
+hpc-bridge's state for the sweep (HPC_BRIDGE_STATE_DIR=<root>/state) and plugin data (CLAUDE_PLUGIN_DATA=
+<root>/plugin-data: the registry's cache), the branch's worktree, each sweep's results and its raw log (local only,
+scrubbed, 0600). Its SSH sockets alone are yours: HPC_BRIDGE_SSH_CONTROL_DIR=~/.hpc-bridge/cm (--ssh-control-dir),
+the masters your ssh config keeps for your MFA facilities, shared (hpc-bridge from before PR #322 ignores the setting).
 Nothing here bills: `runs` and `full` are stage 2.
 
 Exit: 0 all passed or skipped; 1 a failure among the results; 2 nothing run (a refusal); 3 the allow-list refused the
@@ -65,17 +68,26 @@ def default_root() -> Path:
     return base / "hpcb-live"
 
 
-def isolate(root: Path) -> None:
+def isolate(root: Path, shared: str) -> None:
     """The runner's own hpc-bridge state and plugin data, always, under `root`: HPC_BRIDGE_STATE_DIR (with
     HPC_BRIDGE_TEST_GUARD=1 hpc-bridge refuses its default, ~/.hpc-bridge, outright should anything unset it) and
-    CLAUDE_PLUGIN_DATA (the registry's cache: a brought cluster's probe reads the registry first). The overrides go."""
+    CLAUDE_PLUGIN_DATA (the registry's cache: a brought cluster's probe reads the registry first) — but the
+    maintainer's SSH sign-ins shared: HPC_BRIDGE_SSH_CONTROL_DIR=`shared` (PR #322; older code ignores it). The
+    overrides go."""
     state = root / "state"
     state.mkdir(parents=True, exist_ok=True, mode=0o700)
     os.environ["HPC_BRIDGE_STATE_DIR"] = str(state)
     os.environ["CLAUDE_PLUGIN_DATA"] = str(root / "plugin-data")
+    os.environ["HPC_BRIDGE_SSH_CONTROL_DIR"] = shared
     os.environ["HPC_BRIDGE_TEST_GUARD"] = "1"
     for k in OVERRIDES:
         os.environ.pop(k, None)
+
+
+def inside_own_state(root: Path) -> bool:
+    """Whether `root` is the maintainer's own hpc-bridge state (~/.hpc-bridge) or inside it: never the runner's."""
+    mine = (Path.home() / ".hpc-bridge").resolve()
+    return root == mine or mine in root.parents
 
 
 def globus_login_required() -> bool:
@@ -362,6 +374,9 @@ def _parser() -> argparse.ArgumentParser:
                     help="publish a sweep's kept results (<root>/results/<sweep>.json) instead of sweeping")
     ap.add_argument("--root", type=Path, default=None,
                     help="the runner's own dir (default: HPC_BRIDGE_LIVE_DIR, else hpcb-live in your user cache)")
+    ap.add_argument("--ssh-control-dir", default=None, metavar="DIR",
+                    help="the SSH sign-ins to share: where your ssh config keeps your MFA facilities' masters "
+                         f"(default: HPC_BRIDGE_SSH_CONTROL_DIR, else {signin.DEFAULT_SHARED})")
     ap.add_argument("--manifest", type=Path, default=manifest.MANIFEST, help=argparse.SUPPRESS)
     ap.add_argument("--local", type=Path, default=manifest.LOCAL, help=argparse.SUPPRESS)
     return ap
@@ -379,13 +394,17 @@ def main(argv: list[str] | None = None, *, ask: Callable[[str], str] = input,
               "come with stage 2.")
         return EXIT_REFUSED
     root = (a.root or default_root()).expanduser().resolve()
-    state = root / "state"
+    if inside_own_state(root):
+        print(f"--root {root} is inside ~/.hpc-bridge, your own hpc-bridge state: the runner's state is never yours. "
+              "Name another dir (the default is hpcb-live in your user cache).")
+        return EXIT_REFUSED
     try:
-        signin.check_state_dir(state)
-    except signin.StateDirError as exc:
+        shared = signin.shared_dir(a.ssh_control_dir or os.environ.get("HPC_BRIDGE_SSH_CONTROL_DIR", "").strip()
+                                   or signin.DEFAULT_SHARED)
+    except signin.ControlDirError as exc:
         print(exc)
         return EXIT_REFUSED
-    isolate(root)
+    isolate(root, shared)
     try:
         entries = manifest.seed_entries()
         facilities = manifest.load_manifest(a.manifest, registry={k: tuple(e.routes()) for k, e in entries.items()})
@@ -405,11 +424,19 @@ def main(argv: list[str] | None = None, *, ask: Callable[[str], str] = input,
     print(f"hpc-bridge live sweep: level {a.level}; the runner's dir {root}")
     for p in plan:
         print(describe(p))
-    cd = signin.control_dir(state)
+    try:
+        cd = signin.hpcb_control_dir()
+    except ValueError as exc:   # hpc-bridge's own check of HPC_BRIDGE_SSH_CONTROL_DIR (#322)
+        print(f"--ssh-control-dir: hpc-bridge refused it: {exc}")
+        return EXIT_REFUSED
+    if os.path.realpath(cd) != os.path.realpath(shared):
+        print(f"Note: this hpc-bridge predates HPC_BRIDGE_SSH_CONTROL_DIR (PR #322): it keeps its SSH sockets in {cd}, "
+              f"not in {shared}, so it cannot share your open sign-ins. The sign-in lines below open masters where it "
+              "looks.")
     hosts = mfa_hosts(plan)
     if a.dry_run:
         if hosts:
-            print("Sign-in round (MFA), on the runner's own SSH connections:")
+            print(f"Sign-in round (MFA), on the SSH sign-ins in {cd}:")
         for h, labels in hosts.items():
             print(f"  {', '.join(labels)}: open" if signin.is_open(h, cd) else
                   f"  {', '.join(labels)}: not open; to open it: {signin.open_line(h, cd)}")

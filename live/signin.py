@@ -1,52 +1,62 @@
 """The sign-in round (L4): before a sweep, every MFA facility's SSH connection is opened once, by the maintainer, in
 their own terminal; then the sweep runs without them. The runner never handles a password or a one-time code.
 
-The connection that counts is the one hpc-bridge will ride: its ControlMaster on its own `%C` ControlPath under the
-runner's state dir (`<state>/cm`). hpc-bridge passes that ControlPath on the command line, which wins over any
-`ControlPath` in the maintainer's ~/.ssh/config, so a master opened with a plain `ssh <alias> true` is NOT ridden
-(only a ProxyJump hop reads the config's). So the check is `ssh -O check` on hpc-bridge's ControlPath, and the line to
-run is hpc-bridge's own `preauth_command` (`ssh -o ControlMaster=auto … <host> true`), its master kept 24 h. The
-runner never rides or closes the maintainer's own connections.
+The runner SHARES the maintainer's open sign-ins (decided 2026-12-11): its state is its own, but its SSH sockets are
+the maintainer's `~/.hpc-bridge/cm` — where their ssh config keeps their MFA facilities' masters (`ControlPath
+~/.hpc-bridge/cm/%C`) — set for hpc-bridge as `HPC_BRIDGE_SSH_CONTROL_DIR` (PR #322). A teardown never closes a shared
+master (#321), so sharing is safe. Code from before #322 ignores the setting and keeps its sockets in the state dir:
+the round always checks the dir hpc-bridge will actually use (`hpcb_control_dir`), and the runner says when that is
+not the shared one.
+
+For a master not open, the line to run is the maintainer's own plain `ssh <alias> true` when their ssh config lands its
+master in that dir (`ssh -G`: ControlMaster on, ControlPersist set, ControlPath `<dir>/%C`), else hpc-bridge's own
+pre-auth line (`preauth_argv("true")`, its master kept 24 h), which lands there whatever the config says.
 """
 from __future__ import annotations
 
+import os
+import re
 import shlex
+import stat
 from collections.abc import Callable, Mapping
-from pathlib import Path
 
+DEFAULT_SHARED = "~/.hpc-bridge/cm"
 PERSIST = "24h"   # the design's 24 h connections: hpc-bridge's own pre-auth line keeps a master 1 h
 
 
-class StateDirError(RuntimeError):
+class ControlDirError(ValueError):
     pass
 
 
-def check_state_dir(state: Path) -> str:
-    """The SSH control dir hpc-bridge will use under `state` (`<state>/cm`), refused when its socket path would be
-    too long: hpc-bridge would then fall back to ~/.hpc-bridge/cm — the maintainer's own masters, which a teardown
-    closes (config._short_control_dir)."""
+def shared_dir(value: str) -> str:
+    """The shared socket dir `value` names, expanded; ControlDirError when it cannot serve (the same rules as
+    hpc-bridge's own check of HPC_BRIDGE_SSH_CONTROL_DIR, so a bad value is refused before anything is done, whatever
+    the code under test): relative, too long for a socket path, or a symlink, a file or another user's dir there. A
+    dir that does not exist yet is fine (hpc-bridge makes it, 0700)."""
     from hpc_bridge import config
 
-    cm = str(state / "cm")
-    if len(cm) > config._CONTROL_PATH_BUDGET:
-        raise StateDirError(f"the runner's state dir is too long for an SSH control socket: {cm} is {len(cm)} "
-                            f"characters, at most {config._CONTROL_PATH_BUDGET} (ssh caps a socket's path). Use a "
-                            "shorter --root or HPC_BRIDGE_LIVE_DIR.")
-    return cm
+    cd = os.path.expanduser(value)
+    budget = config._CONTROL_PATH_BUDGET
+    why = ("is not an absolute path" if not os.path.isabs(cd) else
+           f"is too long for an SSH socket path (at most {budget} characters)" if len(cd) > budget else None)
+    if why is None and os.path.lexists(cd):
+        st = os.lstat(cd)
+        why = ("is a symlink" if stat.S_ISLNK(st.st_mode) else "is not a directory" if not stat.S_ISDIR(st.st_mode)
+               else "belongs to another user" if hasattr(os, "getuid") and st.st_uid != os.getuid() else None)
+    if why is not None:
+        raise ControlDirError(f"--ssh-control-dir {value!r} {why}: name a short directory of yours")
+    return os.path.normpath(cd)
 
 
-def control_dir(state: Path) -> str:
-    """hpc-bridge's own SSH control dir for the runner (it creates it, 0700), checked to be `<state>/cm`. Needs
-    HPC_BRIDGE_STATE_DIR set to `state` (the runner sets it before anything else)."""
+def hpcb_control_dir() -> str:
+    """The SSH control dir hpc-bridge will use in this process (made 0700 if missing): the shared one where the code
+    honours HPC_BRIDGE_SSH_CONTROL_DIR, else its state dir's. ValueError when hpc-bridge refuses the setting."""
     from hpc_bridge import config
 
-    cm = check_state_dir(state)
     got, _persist = config._control_settings()
-    if got != cm:
-        raise StateDirError(f"hpc-bridge's SSH control dir is {got!r}, not the runner's {cm} (is "
-                            "HPC_BRIDGE_STATE_DIR set to the runner's state dir, and HPC_BRIDGE_SSH_CONTROL_PERSIST "
-                            "unset?)")
-    return cm
+    if got is None:
+        raise ControlDirError("SSH multiplexing is off (HPC_BRIDGE_SSH_CONTROL_PERSIST): no sign-in can be shared")
+    return got
 
 
 def _target(host: str, cd: str):
@@ -56,13 +66,29 @@ def _target(host: str, cd: str):
 
 
 def is_open(host: str, cd: str) -> bool:
-    """`ssh -O check` on hpc-bridge's ControlPath for `host`: never a new login."""
+    """`ssh -O check` on `<cd>/%C` for `host`: never a new login."""
     return _target(host, cd).master_alive()
 
 
+def lands_plain(host: str, cd: str) -> bool:
+    """Whether the maintainer's own `ssh <host> true` leaves a master in `cd` that hpc-bridge's `<cd>/%C` finds: their
+    ssh config (`ssh -G`, local) turns ControlMaster on, keeps it (ControlPersist) and names it `<cd>/%C`."""
+    from hpc_bridge.facility.remote import _ssh_config
+
+    conf = _ssh_config(host)
+    path = os.path.expanduser(conf.get("controlpath", ""))
+    name = os.path.basename(path)
+    return (conf.get("controlmaster", "no").lower() in ("auto", "autoask", "yes", "ask")
+            and conf.get("controlpersist", "no").lower() not in ("no", "false", "0", "")
+            and bool(path) and os.path.normpath(os.path.dirname(path)) == os.path.normpath(cd)
+            and (name == "%C" or bool(re.fullmatch(r"[0-9a-f]{40}", name))))
+
+
 def open_line(host: str, cd: str) -> str:
-    """The line the maintainer runs in their own terminal: hpc-bridge's pre-auth command for `host` with `true`, its
-    master kept 24 h."""
+    """The line the maintainer runs in their own terminal: their own plain ssh where it lands in `cd`, else
+    hpc-bridge's pre-auth line for `host` with `true`, its master kept 24 h."""
+    if lands_plain(host, cd):
+        return shlex.join(["ssh", host, "true"])
     argv = _target(host, cd).preauth_argv("true")
     return shlex.join(f"ControlPersist={PERSIST}" if a.startswith("ControlPersist=") else a for a in argv)
 

@@ -82,6 +82,18 @@ From the second review (2026-12-11):
   teardown's ssh included, whatever Python does with its own SIGINT: during a teardown (and the results' write) the
   runner turns the terminal's ISIG off and restores it after, an error included. With no terminal it says so and holds
   off its own SIGINT. A cancel that reaches the shielded teardown waits for it; it is never abandoned.
+- **L23. The runner shares the maintainer's open SSH sign-ins** (maintainer, 2026-12-11). Its state stays its own,
+  but its hpc-bridge keeps its SSH sockets in `~/.hpc-bridge/cm` (`HPC_BRIDGE_SSH_CONTROL_DIR`, PR #322;
+  `--ssh-control-dir` names another), where the maintainer's ssh config keeps their MFA facilities' masters, so a
+  connection already open is used. The sign-in round checks the masters where hpc-bridge will look, and for one not
+  open prints the maintainer's own `ssh <alias> true` when their config lands it there (`ssh -G`: ControlMaster on,
+  ControlPersist, ControlPath `<dir>/%C`), else hpc-bridge's pre-auth line for that dir. Safe since a teardown never
+  closes a shared master (#321). A bad dir (relative, too long, a symlink, a file, another user's) is refused before
+  anything is done; a `--root` inside `~/.hpc-bridge` is refused (the runner's state is never the maintainer's), and
+  hpc-bridge still refuses its default state dir outright (`HPC_BRIDGE_TEST_GUARD`). The refusal of a root too long
+  for a socket path, which only kept hpc-bridge off the maintainer's masters, is gone. **Before PR #322** hpc-bridge
+  ignores the setting (an unknown env var) and keeps its sockets in the runner's state dir: the runner says so, and
+  its sign-in lines then open masters there.
 - **Smaller rulings:** `--dry-run` wins everywhere (with `--apply` it prints what would be committed and touches
   nothing); an `--apply` colours the badges as of today, UTC, and its commit message names the sweep by the id the
   file holds, never the file's name; the runner removes its own worktree registration when its folder is gone and
@@ -196,22 +208,19 @@ in `live/` names a billed call (`shape="compute"`, `confirm_spend`, `ensure_endp
 - **The order of a sweep:** the plan; the Globus login; the `facility-status` worktree (L16: a git problem stops here,
   before any connect); the sign-in round; the one clock reading (L17); the routes; then the log and the results are
   written under `<root>` and published with Ctrl-C held off.
-- **Findings that shaped it** (none needs a product change for stage 1):
-  - *The sign-in must open hpc-bridge's master, not the maintainer's.* hpc-bridge passes its own
-    `-o ControlPath=<state>/cm/%C`, which wins over the maintainer's `~/.ssh/config`. With the runner's own state dir,
-    a master opened by a plain `ssh <alias> true` (on the config's ControlPath — even one pointed at hpc-bridge's
-    default, `~/.hpc-bridge/cm/%C`) is never ridden, except through a ProxyJump hop. So the round checks
-    `ssh -O check` on hpc-bridge's ControlPath under `<root>/state/cm` and prints hpc-bridge's own pre-auth line
-    (`preauth_argv("true")`) with `ControlPersist=24h`. The maintainer's own masters are neither ridden nor closed.
-  - *A state dir too long for a socket is refused:* hpc-bridge would fall back to `~/.hpc-bridge/cm`
-    (`config._short_control_dir`), the maintainer's own masters.
+- **Findings that shaped it:**
+  - *Where hpc-bridge looks for a sign-in.* hpc-bridge passes its own `-o ControlPath=<control dir>/%C`, which wins
+    over the maintainer's `~/.ssh/config`; its control dir was its state dir's `cm`. With a state dir of the runner's
+    own, the maintainer's open masters (their config keeps them at `~/.hpc-bridge/cm/%C`) were never ridden, and a
+    teardown closed whatever master it used. The first build therefore opened masters of its own; the product changes
+    #321 (a teardown never closes a shared master) and #322 (`HPC_BRIDGE_SSH_CONTROL_DIR`) made sharing the
+    maintainer's the better answer (L23).
   - *The runner's endpoints have names of their own* (`hpc-bridge-live-<route id>`; a brought cluster's through
     `HPC_BRIDGE_ENDPOINT_NAME`), and titles the same (L19): under the maintainer's Globus identity the default names
     (`hpc-bridge-<host>`, `hpc-bridge-<id>-personal`) are their own endpoints', which a connect would reattach to and
     a teardown delete.
   - *Stop or teardown:* `stop_endpoint` leaves the manager running on the login node (by design); `teardown_endpoint`
-    stops and deletes it. Until L13 lands, a teardown also closes hpc-bridge's master for the host — under the runner's
-    state dir, the runner's own sign-in, after its last use (a facility's personal route is its last SSH step).
+    stops and deletes it, and (since #321) never closes the shared master it borrowed.
 - **Privacy (L14):** the public files are built from the allow-list alone and checked against it, file by file, before
   every commit: a facility document's every field, each badge's, and STATUS.md and README.md as drawn from them; any
   other file is refused. The first build scrubbed raw text into the reasons, and the review found what a scrub misses
@@ -223,9 +232,11 @@ in `live/` names a billed call (`shape="compute"`, `confirm_spend`, `ensure_endp
 ### How to run a sweep
 
 1. Once: copy `live/facilities.local.example.yaml` to `live/facilities.local.yaml` and fill in your hosts.
-2. `python -m live.run --dry-run` prints the plan and which MFA connections are open. Nothing remote.
+2. `python -m live.run --dry-run` prints the plan and which MFA connections are open (your own, in
+   `~/.hpc-bridge/cm`: L23). Nothing remote.
 3. `python -m live.run [--only crux,anvil]`: the Globus login is checked; the runner lists each MFA connection not
-   open with the line to run in your own terminal and waits for Enter (`skip` goes without them); then it runs.
+   open with the line to run in your own terminal (usually your own `ssh <alias> true`) and waits for Enter (`skip`
+   goes without them); then it runs.
 4. It keeps the results in `<root>/results/<sweep>.json`, commits to `facility-status` in its worktree
    (`<root>/facility-status`) and says what it did. Add `--push` to push at the end (a fast-forward); `--results DIR`
    writes to a plain folder instead (no git). A commit or push that failed, or a sweep set aside (L20): `python -m
@@ -235,10 +246,12 @@ in `live/` names a billed call (`shape="compute"`, `confirm_spend`, `ensure_endp
 `<root>` is `hpcb-live` in the user cache (`~/Library/Caches` on macOS, `$XDG_CACHE_HOME` or `~/.cache` elsewhere), or
 `--root` / `HPC_BRIDGE_LIVE_DIR`. hpc-bridge's state for the sweep is `<root>/state` (`HPC_BRIDGE_STATE_DIR`, with
 `HPC_BRIDGE_TEST_GUARD=1` so the default `~/.hpc-bridge` is refused outright) and its plugin data `<root>/plugin-data`
-(`CLAUDE_PLUGIN_DATA`). The first sweep on a facility may build hpc-bridge's endpoint venv on its login node (free,
-minutes), as any first connect does. Exit: 0, all passed or skipped; 1, a failure among the results; 2, nothing run (a
-refusal: no Globus login, a bad manifest, `--level runs`, git refusing the worktree); 3, the allow-list refused the
-public files (nothing committed); 4, git failed after the sweep (the results kept); 130, interrupted.
+(`CLAUDE_PLUGIN_DATA`); its SSH sockets are the maintainer's (`HPC_BRIDGE_SSH_CONTROL_DIR=~/.hpc-bridge/cm`, L23; on
+hpc-bridge from before PR #322, `<root>/state/cm`). The first sweep on a facility may build hpc-bridge's endpoint venv
+on its login node (free, minutes), as any first connect does. Exit: 0, all passed or skipped; 1, a failure among the
+results; 2, nothing run (a refusal: no Globus login, a bad manifest or SSH control dir, a root inside `~/.hpc-bridge`,
+`--level runs`, git refusing the worktree); 3, the allow-list refused the public files (nothing committed); 4, git
+failed after the sweep (the results kept); 130, interrupted.
 
 ## Open (to settle in the build)
 - ~~Where the runner lives~~: a top-level `live/` (L9, 2026-12-11).

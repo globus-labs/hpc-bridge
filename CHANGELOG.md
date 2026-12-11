@@ -17,14 +17,16 @@ installed plugin only when that version changes); git tags mark releases.
 
 ### Added
 - **Live facility testing, stage 1: a runner and a README badge per facility route** (vault `Planned/Live facility
-  testing.md`, decisions L1–L22; `live/`; proof `tests/test_live_runner.py`, red on dd6f6c3 and, for the second
+  testing.md`, decisions L1–L23; `live/`; proof `tests/test_live_runner.py`, red on dd6f6c3 and, for the second
   review's fixes, on e671dd7). Old → new: nothing
   re-checked a facility after a release, and a reader could not tell what worked where → `python -m live.run` checks
   the `connects` level (free) on every route of the twelve facilities in `live/facilities.yaml`: a facility route
   attaches and detaches; a personal route, or a cluster brought as your own, brings up the login node, runs the
   version, scheduler and allocation listings there on the login shape, and tears the endpoint down. One sign-in round
-  first: the MFA connections not open are listed with the line to run in your own terminal (it opens hpc-bridge's
-  master on the runner's own ControlPath), and the runner never sees a password or a code. The results go to the
+  first: the runner shares your open SSH sign-ins (its sockets are your `~/.hpc-bridge/cm`, through
+  `HPC_BRIDGE_SSH_CONTROL_DIR`, #322; ignored by hpc-bridge from before it), and lists the MFA connections not open
+  with the line to run in your own terminal, usually your own `ssh <alias> true`; it never sees a password or a code.
+  The results go to the
   orphan `facility-status` branch in its own worktree (`facilities/<id>.json`, shields.io `badges/<id>-<route>.json`,
   `STATUS.md`), built from an allow-list (`live/public.py`: a reason is a step and a failure kind from a fixed
   vocabulary, the evidence strict versions and counts, never text hpc-bridge or a facility printed) and checked

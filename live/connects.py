@@ -10,11 +10,9 @@ agentic/registry_reprove.py and the free checks of 2026-12-08..10 did.
 
 Why a full teardown at the end (2026-12-11): `stop_endpoint` releases blocks and leaves the endpoint's manager running
 on the login node (by design: it stays online for zero-SSH reuse); `teardown_endpoint` stops and deletes it over SSH and
-removes the token copy hpc-bridge placed, so nothing of the runner's is left running there. The maintainer decided the
-same day that a teardown will never close the shared ControlMaster (a separate product change; ControlPersist reaps an
-idle master). Until that lands, a teardown here closes hpc-bridge's master for the host on ITS ControlPath, which under
-the runner's own state dir is the one the sign-in round opened for this sweep, never the maintainer's own (their
-~/.ssh/config's ControlPath); a facility's personal route is its last SSH step in a sweep either way.
+removes the token copy hpc-bridge placed, so nothing of the runner's is left running there. A teardown never closes a
+shared ControlMaster (#321: hpc-bridge borrows it; ControlPersist reaps an idle one), so the runner can share the
+maintainer's open sign-ins (live/signin.py) and still end every route with a full teardown.
 
 The runner's endpoints have names and titles of their own (`hpc-bridge-live-…`), so a connect never reattaches to the
 maintainer's own endpoint for the same host, a teardown never removes it, and the Globus web app tells them apart.

@@ -36,18 +36,23 @@ nothing behind.
 | `facilities.local.yaml` | yours, gitignored: `ssh_host`, `accounts`, `gpu` per facility; `scrub` |
 | `run.py` | the CLI: plan, sign-in round, sweep, results |
 | `connects.py` | the `connects` level over hpc-bridge's functions |
-| `signin.py` | the sign-in round, on hpc-bridge's own SSH connections |
+| `signin.py` | the sign-in round, on your shared SSH sign-ins |
 | `public.py` | the allow-list the public files are built from and checked against |
 | `scrub.py` | the scrub of the local log and the terminal |
 | `status.py`, `recolour.py` | the results, badges and STATUS.md (stdlib only) |
 | `branch.py` | the orphan `facility-status` branch, in its own worktree |
 
-The sign-in line the runner prints opens hpc-bridge's ControlMaster under the runner's own state dir: a plain
-`ssh <alias> true` opens yours, which hpc-bridge (with its own ControlPath) does not ride. Ctrl-C stops a sweep after
-the route in flight, whose teardown still runs: while a teardown runs, the terminal's Ctrl-C is off (so its ssh is
-not killed with the runner; `kill <pid>` from another terminal still stops it). What finished is written. The runner keeps everything under `<root>`
-(`hpcb-live` in your user cache, or `--root` / `HPC_BRIDGE_LIVE_DIR`): hpc-bridge's state and plugin data
-(`HPC_BRIDGE_STATE_DIR`, `CLAUDE_PLUGIN_DATA`; never `~/.hpc-bridge`), the `facility-status` worktree, each sweep's
-results and its raw log (local only).
+**The runner shares your open SSH sign-ins.** Its hpc-bridge keeps its sockets in `~/.hpc-bridge/cm`, where your ssh
+config keeps your MFA facilities' masters (`HPC_BRIDGE_SSH_CONTROL_DIR`; `--ssh-control-dir` names another dir), so a
+connection you already opened is used, and for one that is not open the runner prints your own `ssh <alias> true` (or,
+where your ssh config puts that master elsewhere, hpc-bridge's pre-auth line for the same dir). A teardown never closes
+a shared master. hpc-bridge from before PR #322 ignores the setting and keeps its sockets in the runner's state dir:
+the runner says so, and its sign-in lines then open masters there.
+
+Ctrl-C stops a sweep after the route in flight, whose teardown still runs: while a teardown runs, the terminal's Ctrl-C
+is off (so its ssh is not killed with the runner; `kill <pid>` from another terminal still stops it). What finished is
+written. Everything else the runner keeps is under `<root>` (`hpcb-live` in your user cache, or `--root` /
+`HPC_BRIDGE_LIVE_DIR`; never inside `~/.hpc-bridge`): hpc-bridge's state and plugin data (`HPC_BRIDGE_STATE_DIR`,
+`CLAUDE_PLUGIN_DATA`), the `facility-status` worktree, each sweep's results and its raw log (local only).
 
 The live-agent tier, which drives a model and costs money, is `agentic/`; it stays separate.
