@@ -1373,26 +1373,6 @@ class RemoteEndpointCLI:
         trusted = self.target.host_key_alias or (route or _ssh_route(alias)).known_hosts_name
         self.target = replace(self.target, host=host, ssh_alias=alias, host_key_alias=trusted)
 
-    async def close(self) -> bool:
-        """Close the SSH ControlMaster for this target (best-effort, bounded). True when a master was
-        there and took the exit request — the teardown notice's "connection closed" is spoken from this.
-
-        `ControlPersist` self-reaps an idle master, so this is just a prompt, explicit teardown of
-        the shared connection at endpoint end — not load-bearing. False when multiplexing is off."""
-        if self.target.control_dir is None:
-            return False
-        try:
-            proc = await asyncio.create_subprocess_exec(
-                *self.target.control_argv("exit"),
-                stdin=asyncio.subprocess.DEVNULL,
-                stdout=asyncio.subprocess.DEVNULL,
-                stderr=asyncio.subprocess.DEVNULL,
-            )
-            await asyncio.wait_for(proc.communicate(), _TEARDOWN_SSH_S)
-            return proc.returncode == 0
-        except Exception:  # noqa: BLE001 - no master / already gone / slow sshd: ControlPersist reaps it
-            return False
-
 
 # The COMPUTE user endpoint (both templates) exits once idle (`idle_heartbeats_soft`, Profile.uep_idle_heartbeats;
 # its hard idle limit then applies too), and its config carries `hpcb_block`: a number hpc-bridge changes per block
@@ -2249,11 +2229,11 @@ class SlurmFacility:
         account the facility's own endpoint uses, say) is never ours to delete.
 
         Returns what was MEASURED, so the tool's notice can tell the truth (review 2026-09-05: every word
-        used to come from an intention): {"stopped", "deleted", "credentials_wiped", "ssh_closed",
-        "ssh_failed": bool, "error": str}. If the very first SSH op fails at the transport/auth layer
-        (rc 255 — no connection, or a one-time-code facility whose shared connection expired), NOTHING
-        else is attempted and `ssh_failed` is set: the manager is still running, the record (pin +
-        seeded-flag) is kept so a later teardown can still do the job. The record is dropped only
+        used to come from an intention): {"stopped", "deleted", "credentials_wiped", "ssh_failed": bool, "error": str,
+        "ssh_kept": the command that closes the shared SSH connection now — never closed here}. If the very first SSH
+        op fails at the transport/auth layer (rc 255 — no connection, or a one-time-code facility whose shared
+        connection expired), NOTHING else is attempted and `ssh_failed` is set: the manager is still running, the
+        record (pin + seeded-flag) is kept so a later teardown can still do the job. The record is dropped only
         when the delete actually happened."""
         name = self.profile.endpoint_name
         # stop/delete/list never build, and run the CLI where the endpoint was STARTED: its own worker_init when this
@@ -2274,13 +2254,13 @@ class SlurmFacility:
         find = getattr(self.cli, "use_working_venv", None)  # a CLI without an endpoint venv of ours has nothing to find
         usable, why = await find(started) if find is not None else (True, "")
         if not usable and why.startswith("ssh:"):
-            return {"stopped": False, "deleted": False, "credentials_wiped": False, "ssh_closed": False,
+            return {"stopped": False, "deleted": False, "credentials_wiped": False, "ssh_kept": "",
                     "ssh_failed": True, "error": why[4:].strip()}
         if not usable:
             # blocks are released without the CLI (squeue/scancel); the manager needs one
             await self.cli.cancel_blocks(endpoint_id, self.profile.scheduler)
             node = getattr(self.cli, "login_node", None)
-            return {"stopped": False, "deleted": False, "credentials_wiped": False, "ssh_closed": False,
+            return {"stopped": False, "deleted": False, "credentials_wiped": False, "ssh_kept": "",
                     "ssh_failed": False, "delete_error": "",
                     "error": (why + ". Its blocks were cancelled. Stop the endpoint's globus-compute-endpoint process "
                               f"on {f'login node {node}' if node else 'the login node'} yourself; the next "
@@ -2294,7 +2274,7 @@ class SlurmFacility:
             # backstop when the release over the login channel was not confirmed
             return self._on_another_node(wrong, await self.cli.cancel_blocks(endpoint_id, self.profile.scheduler))
         if rc == 255:  # ssh itself failed: nothing ran on the login node
-            return {"stopped": False, "deleted": False, "credentials_wiped": False, "ssh_closed": False,
+            return {"stopped": False, "deleted": False, "credentials_wiped": False, "ssh_kept": "",
                     "ssh_failed": True, "error": said_end(err)}
         # a non-zero gce rc can be a psutil traceback on the way out with the daemon in fact gone: re-check. A
         # re-check that TIMES OUT proves nothing either way — report "unconfirmed" (None), never "still running".
@@ -2357,20 +2337,21 @@ class SlurmFacility:
             record_error = f"hpc-bridge's local record of this endpoint was not updated: {unread}"
         if wiped:
             self._seeded_credentials = False
-        # `ssh_closed`: the tool's notice says so, else the agent infers the connection is "still open" (it did,
-        # live 2026-09-04) and tells the user something false about what is left on their machine.
-        # Closed only after a teardown that FINISHED (the tool's `down`): after a failure the retry it asks for rides
-        # the same connection — on Perlmutter a closed master needed a fresh MFA login (2026-12-02, twice).
-        finished = stopped is True or (stopped is None and deleted)
-        closed_to = getattr(getattr(self.cli, "target", None), "host", "")
-        ssh_closed = bool(await self.cli.close()) if finished else False
+        # The shared SSH connection (ControlMaster) is never closed here: hpc-bridge borrows it. The user's own
+        # terminal, another session or a sweep may ride the same socket (an ALCF alias's ControlPath is hpc-bridge's
+        # cm dir on purpose), and closing it ended the user's MFA sign-in (Crux, 2026-12-10). ssh's ControlPersist
+        # closes it once nothing has used it for its idle time (60 s for one hpc-bridge opened). `ssh_kept`: the
+        # command that closes it now, for the notice ("" with multiplexing off: there is no shared connection).
+        target = getattr(self.cli, "target", None)
+        ssh_kept = (shlex.join(target.control_argv("exit"))
+                    if target is not None and getattr(target, "control_dir", None) else "")
         error = "" if stopped else said_end(err or "")
         if stopped is False and not getattr(self.cli, "login_node", None):
             error += (" — no login node is recorded for this endpoint (it was started before hpc-bridge recorded "
                       "one), so hpc-bridge cannot tell whether this ssh reached the node its manager runs on; on a "
                       "login pool behind a load balancer a stop sent to another node fails this way")
-        return {"stopped": stopped, "deleted": deleted, "credentials_wiped": wiped, "ssh_closed": ssh_closed,
-                "ssh_closed_to": closed_to if ssh_closed else "", "ssh_failed": False, "error": error,
+        return {"stopped": stopped, "deleted": deleted, "credentials_wiped": wiped, "ssh_kept": ssh_kept,
+                "ssh_failed": False, "error": error,
                 "delete_error": delete_error, **({"record_error": record_error} if record_error else {}),
                 **({"credentials_unknown": True} if seed_unknown else {})}
 
@@ -2419,7 +2400,7 @@ class SlurmFacility:
                    f"another node, close it (`{shlex.join(target.control_argv('exit'))}`) and run it again")
         blocks = (f"its scheduler blocks were cancelled ({', '.join(cancelled)})" if cancelled else
                   "no scheduler block of it was found to cancel")
-        return {"stopped": False, "deleted": False, "credentials_wiped": False, "ssh_closed": False,
+        return {"stopped": False, "deleted": False, "credentials_wiped": False, "ssh_kept": "",
                 "ssh_failed": False, "wrong_node": wrong.reached,
                 "error": (f"{wrong}, and each step that changes a login node checks that first: nothing was stopped or "
                           f"removed; {blocks}. {self.alias or target.host} spreads new connections over its login "

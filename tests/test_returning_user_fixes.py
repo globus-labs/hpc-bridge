@@ -859,7 +859,7 @@ async def test_a_repair_left_running_by_a_cancelled_call_is_settled_before_a_tea
 
         async def teardown(self, endpoint_id, *, wipe_credentials=False):
             events.append("teardown")
-            return {"stopped": True, "deleted": True, "credentials_wiped": False, "ssh_closed": False}
+            return {"stopped": True, "deleted": True, "credentials_wiped": False, "ssh_kept": ""}
 
     fac = _Slow()
     app = _venv_gone_app(fac)

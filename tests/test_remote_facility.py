@@ -1080,40 +1080,18 @@ def test_control_argv_builds_exit_request():
     assert argv == ["ssh", "-O", "exit", "-o", "ControlPath=/cm/%C", "--", "u@h"]
 
 
-async def test_close_sends_ssh_o_exit_when_multiplexed(monkeypatch):
-    captured = {}
-
-    class _FakeProc:
-        returncode = 0
-
-        async def communicate(self, payload=None):
-            return (b"", b"")
-
-    async def fake_create(*argv, **kw):
-        captured["argv"] = argv
-        return _FakeProc()
-
-    monkeypatch.setattr(remote.asyncio, "create_subprocess_exec", fake_create)
-    await RemoteEndpointCLI(SshTarget("h", "u", "k", control_dir="/cm"), "true").close()
-    assert captured["argv"][:3] == ("ssh", "-O", "exit")
-    assert "ControlPath=/cm/%C" in captured["argv"] and "u@h" in captured["argv"]
-
-
-async def test_close_is_noop_without_control_dir(monkeypatch):
-    called = {"n": 0}
-
-    async def fake_create(*a, **k):
-        called["n"] += 1
-
-    monkeypatch.setattr(remote.asyncio, "create_subprocess_exec", fake_create)
-    await RemoteEndpointCLI(SshTarget("h", "u", "k"), "true").close()
-    assert called["n"] == 0  # no master configured -> nothing to close
-
-
-async def test_teardown_closes_the_ssh_master():
+async def test_teardown_never_closes_the_shared_ssh_master_and_says_how_to():
+    # hpc-bridge borrows the ControlMaster: the user's terminal, another session or a sweep may ride the same socket
+    # (an ALCF alias's ControlPath is hpc-bridge's cm dir on purpose). Closing it ended the user's MFA sign-in (Crux,
+    # 2026-12-10); ControlPersist closes it once idle. The CLI has no close at all; the report carries the command.
+    assert not hasattr(RemoteEndpointCLI, "close")
     cli = _FakeRemoteCLI()
-    await SlurmFacility(_profile(), cli=cli).teardown("fake-eid")
-    assert ("close",) in cli.calls  # shared SSH master dropped on full teardown
+    report = await SlurmFacility(_profile(), cli=cli).teardown("fake-eid")
+    assert ("close",) not in cli.calls and report["stopped"] is True
+    assert report["ssh_kept"] == ""   # the fake has no shared connection (no control dir): nothing to say
+    cli.target = SshTarget("h", "u", "k", control_dir="/cm")   # multiplexed: the notice gets the command to close it
+    report = await SlurmFacility(_profile(), cli=cli).teardown("fake-eid")
+    assert ("close",) not in cli.calls and report["ssh_kept"] == "ssh -O exit -o ControlPath=/cm/%C -- u@h"
 
 
 def test_rebind_preserves_control_settings():

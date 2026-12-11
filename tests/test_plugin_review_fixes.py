@@ -351,7 +351,7 @@ class _MfaFac(FakeFacility):
 
     async def teardown(self, eid, *, wipe_credentials=False):
         self.torn.append(eid)
-        return {"stopped": True, "deleted": True, "credentials_wiped": True, "ssh_closed": True}
+        return {"stopped": True, "deleted": True, "credentials_wiped": True, "ssh_kept": ""}
 
 
 async def test_ssh_teardown_stops_the_compute_clock_before_the_login_node_ops(monkeypatch):
@@ -634,7 +634,7 @@ def test_a_revoked_host_key_is_refused_outright(tmp_path):
 # --- round 3 (verification of the second round, 2026-10-05) ---------------------------------------------------------
 
 async def test_an_unconfirmed_stop_whose_delete_went_through_is_down():
-    report = {"stopped": None, "deleted": True, "credentials_wiped": True, "ssh_closed": True,
+    report = {"stopped": None, "deleted": True, "credentials_wiped": True, "ssh_kept": "ssh -O exit -- h",
               "error": "the stop timed out on the login node", "delete_error": ""}
 
     class _Reports(FakeFacility):
@@ -647,7 +647,7 @@ async def test_an_unconfirmed_stop_whose_delete_went_through_is_down():
 
 
 async def test_an_unconfirmed_stop_reports_what_was_done():
-    report = {"stopped": None, "deleted": False, "credentials_wiped": True, "ssh_closed": True,
+    report = {"stopped": None, "deleted": False, "credentials_wiped": True, "ssh_kept": "",
               "error": "the stop timed out on the login node", "delete_error": "the delete timed out"}
 
     class _Reports(FakeFacility):
@@ -657,7 +657,7 @@ async def test_an_unconfirmed_stop_reports_what_was_done():
     res = await server._finish_teardown(_ssh_app(_Reports()), "eid-1")
     assert res.status == "up" and res.notice.startswith("TEARDOWN NOT CONFIRMED")
     assert "nothing else was removed" not in res.notice
-    assert "token copy hpc-bridge placed there was removed" in res.notice and "SSH connection was closed" in res.notice
+    assert "token copy hpc-bridge placed there was removed" in res.notice and "was closed" not in res.notice
 
 
 async def test_a_stop_that_times_out_is_re_checked_not_reported_running(tmp_path):

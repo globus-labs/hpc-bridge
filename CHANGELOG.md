@@ -5,6 +5,18 @@ installed plugin only when that version changes); git tags mark releases.
 
 ## Unreleased
 
+### Fixed
+- **A teardown never closes the shared SSH connection** (`facility/remote.py`; proof
+  `test_teardown_never_closes_the_shared_ssh_master_and_says_how_to` in `tests/test_remote_facility.py` and
+  `test_after_down_every_shared_connection_stays_open_and_the_notice_says_how_to_close_it` in
+  `tests/test_teardown_wrong_login_node.py`, red on dd6f6c3). Old → new: `teardown_endpoint` ended with `ssh -O exit`
+  on hpc-bridge's ControlMaster, assuming the connection was its own; but the user's terminal, another session or a
+  sweep may ride the same socket (an ALCF alias's `ControlPath` is hpc-bridge's `cm` dir on purpose), so a teardown on
+  Crux ended the user's MFA sign-in and the next contact needed a fresh passcode (2026-12-10) → hpc-bridge borrows
+  the connection and never closes it: ssh's `ControlPersist` closes it once idle (60 s for one hpc-bridge opened),
+  and the `down` notice says it was left open, with the command that closes it now. The teardown report's
+  `ssh_closed` / `ssh_closed_to` became `ssh_kept`.
+
 ## 0.1.35 — 2026-12-10 — a block as long as the work needs; a job carries the facility's own directives
 
 ### Added
