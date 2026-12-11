@@ -1,0 +1,33 @@
+{
+  "id": "expanse",
+  "levels": [
+    "connects",
+    "runs",
+    "full"
+  ],
+  "name": "SDSC Expanse",
+  "order": 3,
+  "routes": {
+    "personal": {
+      "connects": {
+        "commit": "5b1d76d",
+        "date": "2026-12-11",
+        "evidence": {
+          "endpoint": "4.18.0",
+          "phase": "needs_account",
+          "python": "3.13.15",
+          "queues": 16,
+          "scheduler": "slurm",
+          "step": "teardown",
+          "teardown": "up"
+        },
+        "reason": "teardown: not confirmed (up)",
+        "result": "failed",
+        "spend": 0,
+        "sweep": "2026-12-11T19:43:58Z",
+        "version": "0.1.35"
+      }
+    }
+  },
+  "schema": 1
+}

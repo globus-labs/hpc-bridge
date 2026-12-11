@@ -1,0 +1,14 @@
+{
+  "id": "aces",
+  "levels": [
+    "connects",
+    "runs",
+    "full"
+  ],
+  "name": "TAMU ACES",
+  "order": 4,
+  "routes": {
+    "personal": {}
+  },
+  "schema": 1
+}

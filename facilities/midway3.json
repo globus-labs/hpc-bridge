@@ -1,0 +1,14 @@
+{
+  "id": "midway3",
+  "levels": [
+    "connects",
+    "runs",
+    "full"
+  ],
+  "name": "UChicago Midway3",
+  "order": 11,
+  "routes": {
+    "personal": {}
+  },
+  "schema": 1
+}

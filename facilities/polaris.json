@@ -1,0 +1,37 @@
+{
+  "id": "polaris",
+  "levels": [
+    "connects",
+    "runs",
+    "full"
+  ],
+  "name": "ALCF Polaris",
+  "order": 7,
+  "routes": {
+    "facility": {
+      "connects": {
+        "commit": "5b1d76d",
+        "date": "2026-12-11",
+        "evidence": {
+          "detach": "down",
+          "step": "connect"
+        },
+        "reason": "attached; detached",
+        "result": "pass",
+        "spend": 0,
+        "sweep": "2026-12-11T19:43:58Z",
+        "version": "0.1.35"
+      }
+    },
+    "personal": {
+      "connects": {
+        "skipped": {
+          "date": "2026-12-11",
+          "reason": "connect: needs sign-in",
+          "sweep": "2026-12-11T19:43:58Z"
+        }
+      }
+    }
+  },
+  "schema": 1
+}

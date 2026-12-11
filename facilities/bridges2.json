@@ -1,0 +1,12 @@
+{
+  "id": "bridges2",
+  "levels": [
+    "connects"
+  ],
+  "name": "PSC Bridges-2 RM",
+  "order": 5,
+  "routes": {
+    "personal": {}
+  },
+  "schema": 1
+}

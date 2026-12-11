@@ -1,0 +1,22 @@
+{
+  "id": "aurora",
+  "levels": [
+    "connects",
+    "runs",
+    "full"
+  ],
+  "name": "ALCF Aurora",
+  "order": 8,
+  "routes": {
+    "personal": {
+      "connects": {
+        "skipped": {
+          "date": "2026-12-11",
+          "reason": "connect: needs sign-in",
+          "sweep": "2026-12-11T19:43:58Z"
+        }
+      }
+    }
+  },
+  "schema": 1
+}
