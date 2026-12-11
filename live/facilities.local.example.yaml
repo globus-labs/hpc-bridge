@@ -1,0 +1,21 @@
+# Your own settings for the live runner. Copy this file to live/facilities.local.yaml (gitignored) and fill it in;
+# never commit the copy: it names you. Every value below is a placeholder.
+#
+# facilities: by id, as live/facilities.yaml lists them. Leave a facility out to take its defaults.
+#   ssh_host  the host or alias YOUR ~/.ssh/config knows for it (its User, ProxyJump and key come from there).
+#             Required for a cluster brought as your own (registry: null) — without it, it is skipped. For a
+#             registry facility's personal route, leave it out to use the registry's login host.
+#   accounts  route -> the one allocation that route may charge (stage 2: runs and full). connects never charges.
+#   gpu       true to opt in to GPU blocks (stage 2)
+# scrub: more strings never to publish. Your local login name and the login names your ~/.ssh/config gives each host
+#   are scrubbed already, as are these accounts and hosts.
+facilities:
+  anvil:
+    accounts: {facility: abc123456, personal: abc123456}
+  crux:
+    ssh_host: my-crux-alias
+    accounts: {facility: MyProject, personal: MyProject}
+  midway3:
+    ssh_host: my-midway3-alias
+    accounts: {personal: pi-placeholder}
+scrub: []

@@ -43,3 +43,6 @@ docs/paper-drafting/
 # The previous hpc-bridge release's tree, exported from its tag before each jail build (agentic/harness/prev_release.py)
 agentic/.prev-release/*
 !agentic/.prev-release/.keep
+
+# The live runner's per-user file (SSH hosts, accounts): never committed — the repository is public
+live/facilities.local.yaml

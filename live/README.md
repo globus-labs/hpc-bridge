@@ -1,0 +1,46 @@
+# live/ — the live facility runner
+
+A script, no model, that checks hpc-bridge on every facility the maintainer can reach through hpc-bridge's own
+functions, and records each result by date on the `facility-status` branch, which the README's
+[Where it runs](../README.md#where-it-runs) badges read. Design and decisions: the vault's
+`Planned/Live facility testing.md`.
+
+**Stage 1 is free:** the `connects` level only. A facility route attaches to the facility's endpoint and detaches; a
+personal route (or a cluster brought as your own) brings up the login node, runs the version, scheduler and
+allocation listings there with `run_shell(shape="login")`, and tears the endpoint down. Nothing here can start a billed
+block (`tests/test_live_runner.py` guards it at run time and in the source). `runs` and `full` are stage 2.
+
+```sh
+cp live/facilities.local.example.yaml live/facilities.local.yaml   # once: your SSH hosts (gitignored)
+python -m live.run --dry-run                 # the plan, and which MFA connections are open; nothing remote
+python -m live.run [--only crux,anvil]       # sign in where asked, in your own terminal; then it runs and commits
+python -m live.run --push                    # ... and pushes facility-status at the end (a fast-forward)
+python -m live.run --apply <root>/results/<sweep>.json [--push]    # publish a sweep whose commit or push failed
+python -m live.recolour STATUS_DIR           # re-colour a checkout of facility-status by date (the daily workflow)
+```
+
+**The branch is public, so what is published is an allow-list** (`public.py`): a result's reason is a step and a
+failure kind from a fixed vocabulary, its evidence strict values only (versions, counts, hpc-bridge's own phases), and
+every file on the branch is checked against it before a commit. Nothing hpc-bridge or a facility printed is copied in;
+that stays in the local log.
+
+| File | What it is |
+|---|---|
+| `facilities.yaml` | the facilities, committed: public facts only (registry id, routes and sign-in kinds, levels) |
+| `facilities.local.yaml` | yours, gitignored: `ssh_host`, `accounts`, `gpu` per facility; `scrub` |
+| `run.py` | the CLI: plan, sign-in round, sweep, results |
+| `connects.py` | the `connects` level over hpc-bridge's functions |
+| `signin.py` | the sign-in round, on hpc-bridge's own SSH connections |
+| `public.py` | the allow-list the public files are built from and checked against |
+| `scrub.py` | the scrub of the local log and the terminal |
+| `status.py`, `recolour.py` | the results, badges and STATUS.md (stdlib only) |
+| `branch.py` | the orphan `facility-status` branch, in its own worktree |
+
+The sign-in line the runner prints opens hpc-bridge's ControlMaster under the runner's own state dir: a plain
+`ssh <alias> true` opens yours, which hpc-bridge (with its own ControlPath) does not ride. Ctrl-C stops a sweep after
+the route in flight, whose teardown still runs; what finished is written. The runner keeps everything under `<root>`
+(`hpcb-live` in your user cache, or `--root` / `HPC_BRIDGE_LIVE_DIR`): hpc-bridge's state and plugin data
+(`HPC_BRIDGE_STATE_DIR`, `CLAUDE_PLUGIN_DATA`; never `~/.hpc-bridge`), the `facility-status` worktree, each sweep's
+results and its raw log (local only).
+
+The live-agent tier, which drives a model and costs money, is `agentic/`; it stays separate.
