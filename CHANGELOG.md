@@ -17,8 +17,8 @@ installed plugin only when that version changes); git tags mark releases.
 
 ### Added
 - **Live facility testing, stage 1: a runner and a README badge per facility route** (vault `Planned/Live facility
-  testing.md`, decisions L1–L19; `live/`; proof `tests/test_live_runner.py`, red on b8f5ab5 and, for the first
-  review's fixes, on 0805af5). Old → new: nothing
+  testing.md`, decisions L1–L22; `live/`; proof `tests/test_live_runner.py`, red on dd6f6c3 and, for the second
+  review's fixes, on e671dd7). Old → new: nothing
   re-checked a facility after a release, and a reader could not tell what worked where → `python -m live.run` checks
   the `connects` level (free) on every route of the twelve facilities in `live/facilities.yaml`: a facility route
   attaches and detaches; a personal route, or a cluster brought as your own, brings up the login node, runs the
@@ -29,9 +29,12 @@ installed plugin only when that version changes); git tags mark releases.
   `STATUS.md`), built from an allow-list (`live/public.py`: a reason is a step and a failure kind from a fixed
   vocabulary, the evidence strict versions and counts, never text hpc-bridge or a facility printed) and checked
   against it file by file before every commit; the raw transcript stays in a local log. They are kept in the runner's
-  dir before git is touched (`--apply` publishes them later), merged with whatever origin's branch holds, committed as
-  a fast-forward, and pushed only with `--push`, never forced; `--dry-run` touches nothing remote. Ctrl-C stops the
-  sweep after the route in flight, whose teardown still runs; what finished is written. A badge names the level and
+  dir before git is touched (`--apply` publishes them later), put on top of origin's branch (the source of truth: a
+  result removed there stays removed, the later sweep wins, and every generated file is rebuilt from the documents, so
+  a route the manifest dropped leaves no stale badge), committed as a fast-forward, and pushed only with `--push`,
+  never forced; `--dry-run` touches nothing remote, `--apply` included. Ctrl-C stops the sweep after the route in
+  flight, whose teardown still runs (the terminal's Ctrl-C held off meanwhile, so its ssh is not killed with the
+  runner); what finished is written. A badge names the level and
   its date, green within 30 days, yellow within 90, grey when older, red when the last run failed; a skipped run never
   changes it. A daily workflow (`.github/workflows/facility-status.yml`, `live/recolour.py`, stdlib only) re-colours
   them by age. The runner's state is its own (`HPC_BRIDGE_STATE_DIR` and `CLAUDE_PLUGIN_DATA` under its dir, never

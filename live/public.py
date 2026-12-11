@@ -1,7 +1,7 @@
 """What may be published. The `facility-status` branch is public, so its files are built from an ALLOW-LIST, never from
 scrubbed raw text (review round 1, 2026-12-11): a result's `reason` is a failure KIND from the fixed vocabulary below,
 its evidence holds only the keys below with values that match each one's strict pattern (versions
-`^\\d+(\\.\\d+){0,3}$`, counts as ints, phases and statuses from hpc-bridge's own literals), and nothing hpc-bridge or
+`^\\d+(\\.\\d+){0,2}$`, counts as ints, phases and statuses from hpc-bridge's own literals), and nothing hpc-bridge or
 a facility printed is ever copied in. What it said stays in the runner's local logs.
 
 `check_tree` is the gate before any commit: every file on the branch is checked (a facility document, a badge, the
@@ -18,7 +18,7 @@ from live import status
 
 DATE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 SWEEP = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
-VERSION = re.compile(r"^\d+(\.\d+){0,3}$")
+VERSION = re.compile(r"^\d+(\.\d+){0,2}$")   # three parts at most: a whole IPv4 is never a version
 COMMIT = re.compile(r"^[0-9a-f]{7,40}$")
 CLASSNAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,63}$")
 ID = re.compile(r"^[a-z0-9][a-z0-9-]{0,39}$")
@@ -86,7 +86,7 @@ def not_confirmed(word: str, st: Any) -> str:
 
 def class_name(exc: BaseException) -> str:
     name = type(exc).__name__
-    return name if CLASSNAME.match(name) else "Exception"
+    return name if CLASSNAME.fullmatch(name) else "Exception"
 
 
 def error(exc: BaseException) -> str:
@@ -103,7 +103,7 @@ def then(first: str, second: str) -> str:
 
 def version(v: Any) -> str | None:
     """`v` when it is a strict version string, else None (not written)."""
-    return v if isinstance(v, str) and VERSION.match(v) else None
+    return v if isinstance(v, str) and VERSION.fullmatch(v) else None
 
 
 def count(v: Any) -> int | None:
@@ -113,16 +113,16 @@ def count(v: Any) -> int | None:
 def _kind_ok(s: str) -> bool:
     if s in FIXED:
         return True
-    m = _ANSWERED.match(s)
+    m = _ANSWERED.fullmatch(s)
     if m:
         return m["p"] in CONNECT_PHASES
-    m = _CMD_ANSWERED.match(s)
+    m = _CMD_ANSWERED.fullmatch(s)
     if m:
         return m["p"] in SHELL_PHASES
-    m = _NOT_CONFIRMED.match(s)
+    m = _NOT_CONFIRMED.fullmatch(s)
     if m:
         return m["s"] in STATUSES
-    return bool(_CMD_FAILED.match(s) or _TD_ERROR.match(s) or _ERROR.match(s))
+    return bool(_CMD_FAILED.fullmatch(s) or _TD_ERROR.fullmatch(s) or _ERROR.fullmatch(s))
 
 
 def reason_ok(s: Any) -> bool:
@@ -150,7 +150,7 @@ EVIDENCE: dict[str, Any] = {
     "detach": lambda v: v in STATUSES,
     "exit": lambda v: _int(v) and -99999 <= v <= 99999,
     "shell": lambda v: v in SHELL_PHASES,
-    "error": lambda v: isinstance(v, str) and bool(CLASSNAME.match(v)),
+    "error": lambda v: isinstance(v, str) and bool(CLASSNAME.fullmatch(v)),
 }
 _RESULT_KEYS = {"result", "date", "sweep", "version", "commit", "spend", "reason", "evidence"}
 
@@ -159,9 +159,9 @@ def _note_problems(note: Any, where: str) -> list[str]:
     if not isinstance(note, dict) or set(note) != {"date", "sweep", "reason"}:
         return [f"{where}: a skip's note holds date, sweep and reason only"]
     out = []
-    if not (isinstance(note["date"], str) and DATE.match(note["date"])):
+    if not (isinstance(note["date"], str) and DATE.fullmatch(note["date"])):
         out.append(f"{where}: date")
-    if not (isinstance(note["sweep"], str) and SWEEP.match(note["sweep"])):
+    if not (isinstance(note["sweep"], str) and SWEEP.fullmatch(note["sweep"])):
         out.append(f"{where}: sweep")
     if not reason_ok(note["reason"]):
         out.append(f"{where}: reason is not in the vocabulary")
@@ -184,11 +184,11 @@ def entry_problems(e: Any, where: str) -> list[str]:
     if rest.get("result") not in ("pass", "failed"):
         out.append(f"{where}: result must be pass or failed")
     for key, pat in (("date", DATE), ("sweep", SWEEP)):
-        if not (isinstance(rest.get(key), str) and pat.match(rest[key])):
+        if not (isinstance(rest.get(key), str) and pat.fullmatch(rest[key])):
             out.append(f"{where}: {key}")
     if "version" in rest and version(rest["version"]) is None:
         out.append(f"{where}: version")
-    if "commit" in rest and not (isinstance(rest["commit"], str) and COMMIT.match(rest["commit"])):
+    if "commit" in rest and not (isinstance(rest["commit"], str) and COMMIT.fullmatch(rest["commit"])):
         out.append(f"{where}: commit")
     if "spend" in rest and not (isinstance(rest["spend"], int | float) and not isinstance(rest["spend"], bool)
                                 and rest["spend"] >= 0):
@@ -211,7 +211,7 @@ def record_problems(r: Any, where: str) -> list[str]:
     if not isinstance(r, dict) or set(r) != {"facility", "route", "level", "result"}:
         return [f"{where}: a record holds facility, route, level and result only"]
     out = []
-    if not (isinstance(r["facility"], str) and ID.match(r["facility"])):
+    if not (isinstance(r["facility"], str) and ID.fullmatch(r["facility"])):
         out.append(f"{where}: facility")
     if r["route"] not in status.ROUTES or r["level"] not in status.LEVELS:
         out.append(f"{where}: route or level")
@@ -229,9 +229,9 @@ def doc_problems(doc: Any, where: str) -> list[str]:
     out = []
     if doc["schema"] != status.SCHEMA:
         out.append(f"{where}: schema")
-    if not (isinstance(doc["id"], str) and ID.match(doc["id"])):
+    if not (isinstance(doc["id"], str) and ID.fullmatch(doc["id"])):
         out.append(f"{where}: id")
-    if not (isinstance(doc["name"], str) and NAME.match(doc["name"])):
+    if not (isinstance(doc["name"], str) and NAME.fullmatch(doc["name"])):
         out.append(f"{where}: name")
     if not _int(doc["order"]):
         out.append(f"{where}: order")
@@ -256,7 +256,7 @@ def badge_problems(b: Any, where: str) -> list[str]:
     if not isinstance(b, dict) or set(b) != {"schemaVersion", "label", "message", "color", "cacheSeconds"}:
         return [f"{where}: a badge holds schemaVersion, label, message, color and cacheSeconds only"]
     ok = (b["schemaVersion"] == 1 and b["label"] in status.ROUTES and isinstance(b["message"], str)
-          and bool(_MESSAGE.match(b["message"])) and b["color"] in {"brightgreen", "yellow", "lightgrey", "red"}
+          and bool(_MESSAGE.fullmatch(b["message"])) and b["color"] in {"brightgreen", "yellow", "lightgrey", "red"}
           and b["cacheSeconds"] == status.CACHE_SECONDS)
     return [] if ok else [f"{where}: a field is outside the badge's schema"]
 

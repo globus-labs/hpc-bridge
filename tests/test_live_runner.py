@@ -179,21 +179,26 @@ def test_merge_does_not_change_its_input_and_refuses_what_it_does_not_know():
             status.merge(doc, route, level, _res(result))
 
 
-def test_two_branches_results_merge_entry_by_entry_newest_first():
-    """The worktree's own (unpushed) results and origin's: per facility, route and level the later sweep wins; a
-    skip's note stands only over an older decisive result."""
-    mine = status.merge(_doc(), "personal", "connects", _res("pass", "2026-12-10", "2026-12-10T09:00:00Z"))
-    mine = status.merge(mine, "facility", "connects", _res("skipped", "2026-12-12", "2026-12-12T09:00:00Z"))
-    theirs = status.merge(_doc(), "personal", "connects", _res("failed", "2026-12-09", "2026-12-09T09:00:00Z"))
-    theirs = status.merge(theirs, "facility", "connects", _res("pass", "2026-12-11", "2026-12-11T09:00:00Z"))
-    crux = _doc({"personal": {}}, fid="crux", order=1)
-    merged = status.merge_docs([mine], [theirs, crux])
-    assert [d["id"] for d in merged] == ["anvil", "crux"]
-    anvil = merged[0]["routes"]
-    assert anvil["personal"]["connects"]["result"] == "pass"                       # 12-10 over 12-09
-    assert anvil["facility"]["connects"]["result"] == "pass"                       # origin's decisive result...
-    assert anvil["facility"]["connects"]["skipped"]["date"] == "2026-12-12"        # ...with my later skip beside it
-    assert status.merge_docs([theirs], [mine]) == status.merge_docs([mine], [theirs])
+def test_an_older_result_never_replaces_a_newer_one():
+    """Later sweep wins wherever results combine (round 2): an --apply of an older sweep's kept results, or a skip
+    older than the standing result, changes nothing."""
+    doc = status.merge(_doc(), "facility", "connects", _res("pass", "2026-12-12", "2026-12-12T09:00:00Z"))
+    older = status.merge(doc, "facility", "connects", _res("failed", "2026-12-11", "2026-12-11T09:00:00Z",
+                                                           reason="connect: endpoint offline"))
+    assert older == doc
+    assert status.merge(doc, "facility", "connects", _res("skipped", "2026-12-11", "2026-12-11T10:00:00Z")) == doc
+    newer_skip = status.merge(doc, "facility", "connects", _res("skipped", "2026-12-13", "2026-12-13T09:00:00Z"))
+    assert newer_skip["routes"]["facility"]["connects"]["skipped"]["date"] == "2026-12-13"
+    assert status.merge(newer_skip, "facility", "connects", _res("pass", "2026-12-14", "2026-12-14T09:00:00Z")) \
+        ["routes"]["facility"]["connects"].get("skipped") is None   # a later decisive result clears it
+    # ...and the same through the runner's own rebuild (the review's probe, item 3)
+    from live.manifest import Facility, Route
+
+    fac = Facility("anvil", "Purdue Anvil", "anvil", (Route("facility", "globus"),), ("connects",), 0)
+    record = {"facility": "anvil", "route": "facility", "level": "connects",
+              "result": _res("failed", "2026-12-11", "2026-12-11T09:00:00Z", reason="connect: endpoint offline")}
+    e = run.build_docs([fac], [doc], [record])[0]["routes"]["facility"]["connects"]
+    assert (e["result"], e["sweep"]) == ("pass", "2026-12-12T09:00:00Z")
 
 
 def test_a_facility_doc_keeps_its_results_and_takes_the_manifest_facts():
@@ -250,6 +255,24 @@ def test_recolour_rewrites_badges_by_date_and_is_idempotent(tmp_path):
     assert {p: p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()} == snap
 
 
+def test_the_branch_files_are_exactly_what_the_documents_imply(tmp_path):
+    """A route or a facility the manifest dropped leaves no stale file behind (round 2, item 2): a rebuild writes what
+    the documents imply and deletes every other generated file, and check_tree, strict, then passes."""
+    delta = status.facility_doc("delta", "NCSA Delta", ["personal"], ["connects"], 0)
+    gone = status.facility_doc("gone", "Gone Cluster", ["personal"], ["connects"], 1)
+    status.write_text(tmp_path / "facilities" / "delta.json", status.dumps(delta))
+    status.write_text(tmp_path / "facilities" / "gone.json", status.dumps(gone))
+    status.write_text(tmp_path / "badges" / "delta-facility.json", status.dumps(
+        status.route_badge({}, "facility", TODAY)))   # the route the manifest dropped
+    status.recolour(tmp_path, TODAY)
+    assert not (tmp_path / "badges" / "delta-facility.json").exists()
+    assert _public().check_tree(tmp_path) == []
+    status.rebuild(tmp_path, TODAY, docs=[delta])    # `gone` left the manifest
+    assert sorted(p.relative_to(tmp_path).as_posix() for p in tmp_path.rglob("*") if p.is_file()) == [
+        "STATUS.md", "badges/delta-personal.json", "facilities/delta.json"]
+    assert _public().check_tree(tmp_path) == []
+
+
 def test_recolour_exits_zero_when_there_is_nothing_yet(tmp_path, capsys):
     assert recolour.main([str(tmp_path / "no-such-branch")]) == 0
     assert recolour.main([str(tmp_path)]) == 0
@@ -297,6 +320,58 @@ def test_a_public_result_holds_only_allow_listed_text():
     }
     for what, entry in bad.items():
         assert p.entry_problems(entry, "x"), what
+
+
+def test_a_version_has_three_parts_at_most_so_no_full_address_passes():
+    """The shape alone cannot tell `10.201.3` from a version: what keeps an address out is where a version is read
+    (the anchored lines, below). The cap keeps a whole IPv4 out of the gate."""
+    p = _public()
+    assert p.version("3.11.5") == "3.11.5" and p.version("0.1.35") == "0.1.35" and p.version("4") == "4"
+    for v in ("198.51.100.12", "3.11.5.1", "3.11.5rc1", " 3.11.5", "3.11.5\n", "v3.11.5"):
+        assert p.version(v) is None, v
+
+
+def _shell_api(stdout: str, exit_code: int = 0):
+    class Api(connects.HpcBridge):
+        def new_app(self):
+            return types.SimpleNamespace(session_facilities={}, shapes={})
+
+        async def connect(self, app, facility, **kw):
+            return types.SimpleNamespace(phase="needs_account", notice="up")
+
+        async def run_shell(self, app, command):
+            return types.SimpleNamespace(phase="complete", exit_code=exit_code, notice=None, stderr_snippet="",
+                                         stdout=stdout)
+
+        async def teardown(self, app):
+            return types.SimpleNamespace(status="down", notice="")
+
+        def canary(self, app):
+            return types.SimpleNamespace(worker_gce="10.201.3")   # whatever the canary says is never used
+
+    return Api()
+
+
+def test_a_warning_with_an_address_publishes_no_version():
+    """The review's case (round 2, item 4): an address in the output is never read as a version. The versions come
+    only from the two anchored lines the check prints itself, from the endpoint venv's Python, with no pipe (its exit
+    status is its own)."""
+    t = connects.Target("anvil", "personal", "personal", connect_as="anvil-personal", entry=object(), host="h",
+                        endpoint_name="hpc-bridge-live-anvil-personal")
+    api = _shell_api("Python 3.11.5\nWARNING: proxy 10.201.3.4 refused; using 198.51.100.12\n")
+    o = asyncio.run(connects.run_connects(api, t, sleep=lambda s: asyncio.sleep(0), out=lambda s: None))
+    assert "python" not in o.evidence and "endpoint" not in o.evidence
+    assert (o.result, o.reason) == ("failed", "versions: no Python version read")
+    assert "|" not in connects.VERSIONS_CMD and "HPCB_PYTHON" in connects.VERSIONS_CMD
+    ok = _shell_api("WARNING: proxy 10.201.3.4 refused\nHPCB_PYTHON=3.11.5\nHPCB_ENDPOINT=4.18.0\n")
+    o = asyncio.run(connects.run_connects(ok, t, sleep=lambda s: asyncio.sleep(0), out=lambda s: None))
+    assert (o.result, o.evidence["python"], o.evidence["endpoint"]) == ("pass", "3.11.5", "4.18.0")
+    odd = _shell_api("HPCB_PYTHON=3.11.5\nHPCB_ENDPOINT=10.201.3.4\n")
+    o = asyncio.run(connects.run_connects(odd, t, sleep=lambda s: asyncio.sleep(0), out=lambda s: None))
+    assert o.result == "pass" and "endpoint" not in o.evidence   # not a version: not written
+    failed = _shell_api("HPCB_PYTHON=3.11.5\nTraceback: PackageNotFoundError\n", exit_code=1)
+    o = asyncio.run(connects.run_connects(failed, t, sleep=lambda s: asyncio.sleep(0), out=lambda s: None))
+    assert (o.result, o.reason) == ("failed", "versions: command failed (rc 1)")
 
 
 def test_the_public_check_refuses_any_file_it_does_not_know(tmp_path):
@@ -640,8 +715,8 @@ class _Hpcb:
         from hpc_bridge.models import ShellOutcome
 
         self.calls.append(("run_shell", command, shape, kw))
-        if "python3 -V" in command:
-            out = "Python 3.11.5\nGlobus Compute endpoint version: 4.18.0\n"
+        if "HPCB_PYTHON" in command:
+            out = "Lmod: a login banner\nHPCB_PYTHON=3.11.5\nHPCB_ENDPOINT=4.18.0\n"
         elif "sinfo" in command:
             out = "debug up 2:00:00 0/1/0/1 a[1]\nwholenode up 4-00:00:00 1/2/0/3 a[2-4]\nwide up 1:00 0/1/0/1 b1\n"
         elif "mybalance" in command:
@@ -964,6 +1039,67 @@ def test_a_cancelled_check_still_tears_down_and_says_what_may_be_left(capsys):
     assert any("hpc-bridge-live-anvil-personal" in w and "globus-compute-endpoint stop" in w for w in o.warnings)
 
 
+def test_a_second_cancel_during_the_teardown_never_abandons_it():
+    """Round 2, item 6: a cancel at the shielded teardown waits for it to finish, and its answer is the route's."""
+    state = {"teardowns": 0}
+
+    class Api(connects.HpcBridge):
+        def new_app(self):
+            return types.SimpleNamespace(session_facilities={}, shapes={})
+
+        async def connect(self, app, facility, **kw):
+            await asyncio.sleep(10)
+
+        async def teardown(self, app):
+            state["teardowns"] += 1
+            await asyncio.sleep(0.2)   # the login-node ops
+            state["finished"] = True
+            return types.SimpleNamespace(status="down", notice="")
+
+    async def go():
+        t = connects.Target("anvil", "personal", "personal", connect_as="anvil-personal", entry=object(), host="h",
+                            endpoint_name="hpc-bridge-live-anvil-personal")
+        task = asyncio.create_task(connects.run_connects(Api(), t, sleep=lambda s: asyncio.sleep(0)))
+        await asyncio.sleep(0.05)
+        task.cancel()          # the first: during the connect
+        await asyncio.sleep(0.05)
+        task.cancel()          # the second: during the teardown
+        return await task
+
+    o = asyncio.run(go())
+    assert state == {"teardowns": 1, "finished": True}
+    assert (o.result, o.reason, o.evidence["teardown"]) == ("skipped", "interrupted", "down") and not o.warnings
+
+
+def test_the_hold_turns_off_the_terminals_interrupt_key_and_restores_it(monkeypatch, capsys):
+    """Round 2, item 5: Ctrl-C at the terminal signals the whole foreground process group, the teardown's ssh
+    included, so during a hold the terminal's ISIG is off (restored after, an error included); with no terminal the
+    hold says so and keeps the Python-level one."""
+    import pty
+    import termios
+
+    leader, follower = pty.openpty()
+    try:
+        monkeypatch.setattr(connects, "_terminal_fd", lambda: follower)
+        assert termios.tcgetattr(follower)[3] & termios.ISIG
+        with connects.hold_interrupts("a teardown", out=lambda s: None):
+            assert not termios.tcgetattr(follower)[3] & termios.ISIG
+        assert termios.tcgetattr(follower)[3] & termios.ISIG
+        with pytest.raises(RuntimeError), connects.hold_interrupts("a teardown", out=lambda s: None):
+            assert not termios.tcgetattr(follower)[3] & termios.ISIG
+            raise RuntimeError("the teardown raised")
+        assert termios.tcgetattr(follower)[3] & termios.ISIG
+    finally:
+        os.close(leader)
+        os.close(follower)
+    said = []
+    monkeypatch.setattr(connects, "_terminal_fd", lambda: None)
+    monkeypatch.setattr(connects, "_SAID_NO_TERMINAL", False)
+    with connects.hold_interrupts("a teardown", out=said.append):
+        pass
+    assert said and "not a terminal" in said[0]
+
+
 def test_a_keyboard_interrupt_in_a_check_is_an_interruption_too():
     class Api(connects.HpcBridge):
         def new_app(self):
@@ -1036,7 +1172,8 @@ def test_a_brought_cluster_is_probed_afresh_each_sweep_and_its_bring_up_waited_f
             return ConnectFacilityResult(phase=next(answers), facility=facility)
 
         async def run_shell(self, app, command):
-            return ShellOutcome(phase="complete", exit_code=0, stdout="Python 3.12.1\n4.18.0\n", block_state="warm")
+            return ShellOutcome(phase="complete", exit_code=0, stdout="HPCB_PYTHON=3.12.1\nHPCB_ENDPOINT=4.18.0\n",
+                                block_state="warm")
 
         async def teardown(self, app):
             return EndpointStatus(status="down", block_state="cold")
@@ -1151,18 +1288,53 @@ def test_a_commit_that_fails_keeps_the_results_and_apply_publishes_them_later(gi
     assert saved.is_file() and str(saved) in capsys.readouterr().out
     monkeypatch.setattr(branch, "commit", real_commit)
     calls_before = len(w["hpcb"].calls)
-    assert run.main(w["args"] + ["--apply", str(saved), "--push"], ask=lambda p: pytest.fail("asked"),
-                    clock=lambda: pytest.fail("a clock")) == 0
+    # the maintainer renamed it: a name of their own never reaches a commit message
+    mine = w["tmp"] / "zqlocal-notes.json"
+    mine.write_text(saved.read_text())
+    later = NOW + dt.timedelta(days=45)   # published 45 days on: the badges are coloured by TODAY, not the sweep's day
+    assert run.main(w["args"] + ["--apply", str(mine), "--push"], ask=lambda p: pytest.fail("asked"),
+                    clock=lambda: later) == 0
     assert len(w["hpcb"].calls) == calls_before   # nothing run: only published
     pushed = json.loads(_git(w["repo"], "show", "origin/facility-status:facilities/anvil.json"))
     assert pushed["routes"]["personal"]["connects"]["result"] == "pass"
+    badge = json.loads(_git(w["repo"], "show", "origin/facility-status:badges/anvil-personal.json"))
+    assert (badge["message"], badge["color"]) == ("connects · 2026-12-11", "yellow")
+    subject = _git(w["repo"], "log", "-1", "--format=%s", "origin/facility-status")
+    assert "2026-12-11T09:30:00Z" in subject and "zqlocal" not in subject and ".json" not in subject
 
 
 @SWEEP
-def test_a_sweep_commits_on_top_of_whatever_origin_has_and_never_forces(git_world, tmp_path):
-    """The daily re-colour (or another sweep) pushed meanwhile, and this machine has a sweep it never pushed: the
-    next sweep fetches, resets to origin's branch, rebuilds from both sides' results and its own, and pushes a
-    fast-forward."""
+def test_apply_with_dry_run_prints_what_it_would_commit_and_touches_nothing(git_world, capsys):
+    w = git_world
+    assert run.main(w["args"] + ["--only", "anvil", "--results", str(w["tmp"] / "kept")], ask=lambda p: "",
+                    clock=lambda: NOW) == 0
+    saved = w["tmp"] / "root" / "results" / "2026-12-11T09-30-00Z.json"
+    capsys.readouterr()
+    assert run.main(w["args"] + ["--apply", str(saved), "--dry-run"], ask=lambda p: pytest.fail("asked"),
+                    clock=lambda: NOW) == 0
+    printed = capsys.readouterr().out
+    assert "anvil" in printed and "pass" in printed and "nothing" in printed.lower()
+    assert not (w["tmp"] / "root" / "facility-status").exists()
+    assert subprocess.run(["git", "rev-parse", "--verify", "--quiet", "facility-status"], cwd=w["repo"]).returncode
+
+
+@SWEEP
+def test_an_older_sweep_applied_after_a_newer_one_changes_nothing(git_world):
+    w = git_world
+    assert run.main(w["args"] + ["--only", "anvil", "--push"], ask=lambda p: "", clock=lambda: NOW) == 0
+    older = w["tmp"] / "root" / "results" / "2026-12-11T09-30-00Z.json"
+    newer = NOW + dt.timedelta(hours=2)
+    assert run.main(w["args"] + ["--only", "anvil", "--push"], ask=lambda p: "", clock=lambda: newer) == 0
+    assert run.main(w["args"] + ["--apply", str(older), "--push"], ask=lambda p: "", clock=lambda: newer) == 0
+    pushed = json.loads(_git(w["repo"], "show", "origin/facility-status:facilities/anvil.json"))
+    assert pushed["routes"]["facility"]["connects"]["sweep"] == "2026-12-11T11:30:00Z"
+
+
+@SWEEP
+def test_a_sweep_commits_on_top_of_whatever_origin_has_and_never_forces(git_world, tmp_path, capsys):
+    """Origin is the source of truth (round 2, item 3): the daily re-colour (or another sweep) pushed meanwhile, and
+    this machine has a sweep it never pushed. The next sweep resets to origin's branch and puts only ITS results on
+    top, a fast-forward; the unpushed sweep is set aside, said, and comes back only by an explicit --apply."""
     w = git_world
     t1, t2, t3 = NOW, NOW + dt.timedelta(hours=1), NOW + dt.timedelta(hours=2)
     assert run.main(w["args"] + ["--only", "anvil", "--push"], ask=lambda p: "", clock=lambda: t1) == 0
@@ -1183,17 +1355,63 @@ def test_a_sweep_commits_on_top_of_whatever_origin_has_and_never_forces(git_worl
     _git(w["repo"], "fetch", "-q", "origin")
     assert subprocess.run(["git", "merge-base", "--is-ancestor", theirs, mine], cwd=w["repo"]).returncode == 1
     # here: the next sweep, pushed
+    capsys.readouterr()
     assert run.main(w["args"] + ["--only", "anvil", "--push"], ask=lambda p: "", clock=lambda: t3) == 0
+    assert "set aside" in capsys.readouterr().out
     head = _git(w["repo"], "rev-parse", "origin/facility-status")
     assert head == _git(w["tmp"] / "root" / "facility-status", "rev-parse", "HEAD")   # pushed
     subprocess.run(["git", "merge-base", "--is-ancestor", theirs, head], cwd=w["repo"], check=True)   # a fast-forward
-    def show(f):
-        return json.loads(_git(w["repo"], "show", f"{head}:facilities/{f}.json"))
+
+    def show(f, at=None):
+        return json.loads(_git(w["repo"], "show", f"{at or head}:facilities/{f}.json"))
 
     assert show("crux")["routes"]["facility"]["connects"]["sweep"] == "2026-12-11T10:00:00Z"   # origin's
-    assert show("bee")["routes"]["personal"]["connects"]["sweep"] == "2026-12-11T10:30:00Z"    # the unpushed one
+    assert show("bee")["routes"]["personal"] == {}                                              # not pushed: aside
     assert show("anvil")["routes"]["personal"]["connects"]["sweep"] == "2026-12-11T11:30:00Z"  # this one
     assert _public().check_tree(w["tmp"] / "root" / "facility-status") == []
+    # the set-aside sweep, back by an explicit --apply of its kept results
+    kept = w["tmp"] / "root" / "results" / "2026-12-11T10-30-00Z.json"
+    assert run.main(w["args"] + ["--apply", str(kept), "--push"], ask=lambda p: "", clock=lambda: t3) == 0
+    assert show("bee", "origin/facility-status")["routes"]["personal"]["connects"]["sweep"] == "2026-12-11T10:30:00Z"
+
+
+@SWEEP
+def test_a_result_removed_on_origin_stays_removed(git_world, tmp_path):
+    """The maintainer clears a bogus red on origin by hand: the next sweep (of another facility) neither restores it
+    from this worktree's copy nor from anywhere else."""
+    w = git_world
+    assert run.main(w["args"] + ["--only", "bee", "--push"], ask=lambda p: "", clock=lambda: NOW) == 1   # bee red
+    other = tmp_path / "other"
+    subprocess.run(["git", "clone", "-q", "-b", "facility-status", str(tmp_path / "origin.git"), str(other)],
+                   check=True)
+    bee = json.loads((other / "facilities" / "bee.json").read_text())
+    bee["routes"]["personal"] = {}
+    (other / "facilities" / "bee.json").write_text(status.dumps(bee))
+    status.recolour(other, TODAY)
+    _git(other, "commit", "-qam", "clear a bogus red by hand")
+    _git(other, "push", "-q", "origin", "facility-status")
+    assert run.main(w["args"] + ["--only", "anvil", "--push"], ask=lambda p: "",
+                    clock=lambda: NOW + dt.timedelta(hours=1)) == 0
+    pushed = json.loads(_git(w["repo"], "show", "origin/facility-status:facilities/bee.json"))
+    assert pushed["routes"]["personal"] == {}
+    badge = json.loads(_git(w["repo"], "show", "origin/facility-status:badges/bee-personal.json"))
+    assert badge["message"] == "not yet run"
+
+
+def test_only_the_runners_own_worktree_registration_is_touched(git_repo, tmp_path):
+    """Round 2, item 8: no repo-wide `git worktree prune`. Another worktree whose folder is gone stays registered;
+    the runner's own, registered but missing, is the one removed."""
+    import shutil
+
+    elsewhere = tmp_path / "someone-elses-worktree"
+    _git(git_repo, "worktree", "add", "-q", "-b", "theirs", str(elsewhere))
+    shutil.rmtree(elsewhere)
+    wt = branch.prepare(git_repo, tmp_path / "root" / "facility-status", fetch=False)
+    shutil.rmtree(tmp_path / "root")
+    branch.prepare(git_repo, wt, fetch=False)
+    listed = _git(git_repo, "worktree", "list", "--porcelain")
+    assert str(elsewhere.resolve()) in listed or str(elsewhere) in listed   # left alone, even though it is prunable
+    assert wt.is_dir()
 
 
 # --------------------------------------------------------------------------------------------- workflow and README

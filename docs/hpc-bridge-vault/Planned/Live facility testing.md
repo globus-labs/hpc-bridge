@@ -48,16 +48,17 @@ From the first review of the build (2026-12-11):
 - **L14. Privacy by allow-list.** The public results are built from an allow-list, never from scrubbed raw text. A
   reason is a step and a failure kind from a fixed vocabulary (`live/public.py`: `connect: not up within 15 min`,
   `ssh: cannot reach`, `versions: command failed (rc 2)`, `teardown: not confirmed (up)`, `error: RuntimeError` …);
-  evidence holds allow-listed keys with strict values (versions `^\d+(\.\d+){0,3}$`, counts as ints, phases and statuses
-  from hpc-bridge's own literals). A schema check of every file on the branch gates every commit (exit 3). What
-  hpc-bridge or a facility printed stays in the local log (scrubbed, 0600).
+  evidence holds allow-listed keys with strict values (versions `^\d+(\.\d+){0,2}$`, three parts at most since the
+  second review, counts as ints, phases and statuses from hpc-bridge's own literals), every pattern matched whole. A
+  schema check of every file on the branch gates every commit (exit 3). What hpc-bridge or a facility printed stays in
+  the local log (scrubbed, 0600).
 - **L15. Ctrl-C loses nothing and leaves nothing unsaid.** The route in flight is `interrupted` (skipped, never a
-  pass); its teardown still runs, with further Ctrl-C held off until it ends; one that does not finish names the
+  pass); its teardown still runs, with further Ctrl-C held off until it ends (L21); one that does not finish names the
   endpoint and how to tear it down. The log and the results so far are always written (exit 130).
-- **L16. Git can neither lose a result nor force anything.** The worktree is pruned and cleaned before any connect; a
-  sweep's results are saved under `<root>/results/` before git is touched (`--apply` publishes them later); before a
-  commit the worktree is reset to origin's branch and rebuilt from both sides' results and the sweep's, so the commit
-  fast-forwards whatever the daily re-colour pushed. Never a force-push.
+- **L16. Git can neither lose a result nor force anything.** The worktree is prepared and cleaned before any connect;
+  a sweep's results are saved under `<root>/results/` before git is touched (`--apply` publishes them later); before
+  a commit the worktree is reset to origin's branch (L20), so the commit fast-forwards whatever the daily re-colour
+  pushed. Never a force-push.
 - **L17. One clock reading**, after the sign-in round: the sweep's id and every result's date, UTC.
 - **L18. The never-bills rail is tested at run time.** The end-to-end test runs behind guards on every server entry
   point the runner can reach, bound by their real signatures (a shape or a spend confirmation by position counts); the
@@ -67,6 +68,25 @@ From the first review of the build (2026-12-11):
   `_CATALOG_FILE`) dropped. The remote endpoint venv stays shared with the maintainer's own: hpc-bridge keys it per
   endpoint version and Python, side by side (`{venv}-endpoint-<gce>-py<X.Y>`), so a different pin builds its own. A live
   endpoint's title in the Globus web app is its name too.
+
+From the second review (2026-12-11):
+- **L20. Origin is the source of truth.** A sweep (or an `--apply`) resets the worktree to `origin/facility-status`
+  and puts only its own results on top; it never unions the worktree's own documents. A result removed on origin by
+  hand stays removed. A sweep run without `--push` leaves a local commit that the next sweep sets aside, and says so:
+  its results come back only by an explicit `--apply` of its kept file. Wherever results combine, the later sweep
+  wins: an `--apply` of an older sweep changes nothing it has since been superseded on.
+- **L21. The file set derives from the documents.** A publish (and the daily re-colour) writes exactly the files the
+  facility documents imply and deletes every other generated one: a route or a facility the manifest dropped leaves
+  no stale badge or document behind. The documents are the manifest's facilities. `check_tree` stays strict.
+- **L22. Ctrl-C at the terminal is held off too.** A terminal Ctrl-C signals the whole foreground process group, the
+  teardown's ssh included, whatever Python does with its own SIGINT: during a teardown (and the results' write) the
+  runner turns the terminal's ISIG off and restores it after, an error included. With no terminal it says so and holds
+  off its own SIGINT. A cancel that reaches the shielded teardown waits for it; it is never abandoned.
+- **Smaller rulings:** `--dry-run` wins everywhere (with `--apply` it prints what would be committed and touches
+  nothing); an `--apply` colours the badges as of today, UTC, and its commit message names the sweep by the id the
+  file holds, never the file's name; the runner removes its own worktree registration when its folder is gone and
+  never runs a repo-wide `git worktree prune`; the versions are read only from two anchored lines the check prints
+  itself (`HPCB_PYTHON=`, `HPCB_ENDPOINT=`, from the endpoint venv's Python, no pipe), never from other output.
 
 ## The facilities
 
@@ -163,9 +183,10 @@ in `live/` names a billed call (`shape="compute"`, `confirm_spend`, `ensure_endp
 - **`connects`, personal route and brought cluster:** `connect_facility` until the login node is up (`provisioning`
   polled for up to 15 minutes; a brought cluster is probed afresh every sweep — the config a sweep before proved is
   dropped from hpc-bridge's cache in the runner's state first — and the proposal is confirmed as it stands, `env_setup`
-  left to the server, the manifest's `details` applied); then `run_shell(shape="login")` for the Python and endpoint versions, the
-  scheduler's listing (`sinfo -h -s` / `qstat -Q`, counted) and, where hpc-bridge has a parser, the allocation listing
-  (parsed, counted); then a full `teardown_endpoint` (L13), retried while it answers `tearing_down`. A teardown that
+  left to the server, the manifest's `details` applied); then `run_shell(shape="login")` for the Python and endpoint
+  versions (two anchored lines from the endpoint venv's Python), the scheduler's listing (`sinfo -h -s` / `qstat -Q`,
+  stdout counted, no pipe) and, where hpc-bridge has a parser, the allocation listing (parsed, counted); then a full
+  `teardown_endpoint` (L13), retried while it answers `tearing_down`. A teardown that
   does not reach `down` fails the level and is printed as a warning naming the endpoint and how to tear it down.
 - **What counts as skipped:** a host still closed after the sign-in round, `needs_preauth`, `needs_login`, and a
   connect refused with NO SSH ACCESS (a sign-in matter, never red); `paused`; a brought cluster with no `ssh_host` in
@@ -207,8 +228,9 @@ in `live/` names a billed call (`shape="compute"`, `confirm_spend`, `ensure_endp
    open with the line to run in your own terminal and waits for Enter (`skip` goes without them); then it runs.
 4. It keeps the results in `<root>/results/<sweep>.json`, commits to `facility-status` in its worktree
    (`<root>/facility-status`) and says what it did. Add `--push` to push at the end (a fast-forward); `--results DIR`
-   writes to a plain folder instead (no git). A commit or push that failed: `python -m live.run --apply
-   <root>/results/<sweep>.json [--push]` publishes the kept results once git is sorted out.
+   writes to a plain folder instead (no git). A commit or push that failed, or a sweep set aside (L20): `python -m
+   live.run --apply <root>/results/<sweep>.json [--push]` publishes the kept results; with `--dry-run` it only says
+   what it would commit.
 
 `<root>` is `hpcb-live` in the user cache (`~/Library/Caches` on macOS, `$XDG_CACHE_HOME` or `~/.cache` elsewhere), or
 `--root` / `HPC_BRIDGE_LIVE_DIR`. hpc-bridge's state for the sweep is `<root>/state` (`HPC_BRIDGE_STATE_DIR`, with

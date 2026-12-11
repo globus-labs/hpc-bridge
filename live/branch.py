@@ -1,18 +1,20 @@
 """The `facility-status` branch: an ORPHAN branch (no code history, never merged) that holds the results, worked on in
 a worktree of its own that the runner creates and reuses — never the checkout the runner runs from.
 
-- `prepare` (before the sweep, so a git problem stops it before any connect): `git worktree prune` first (a worktree
-  whose folder was removed is still registered), then the worktree, made or reused, cleaned of anything uncommitted.
-- `sync` (before the commit): this worktree's own documents are read (an unpushed sweep's included), then the worktree
-  is reset to origin's branch. The runner rebuilds every public file from both sides' results and its own, so its
-  commit always fast-forwards origin's — the daily re-colour may have pushed meanwhile. Never a force-push.
+- `prepare` (before the sweep, so a git problem stops it before any connect): the runner's own worktree registration,
+  if its folder was removed, is dropped (that one alone: never a repo-wide prune, which would touch the maintainer's
+  other worktrees); then the worktree, made or reused, cleaned of anything uncommitted.
+- `sync` (before the commit): ORIGIN IS THE SOURCE OF TRUTH (review round 2). The worktree is reset to origin's
+  branch and the runner puts only this sweep's results on top, so the commit always fast-forwards origin's (the daily
+  re-colour may have pushed meanwhile) and a result removed there by hand stays removed. Local commits origin does not
+  have (sweeps run without `--push`) are set aside, and said: their results come back only by an explicit `--apply`
+  of their kept file. Never a force-push.
 - `commit`, and `push` only with `--push`.
 """
 from __future__ import annotations
 
 import subprocess
 from pathlib import Path
-from typing import Any
 
 from live import status
 
@@ -41,10 +43,18 @@ def _fetch(repo: Path) -> bool:
     return _has(repo, REMOTE_REF)
 
 
+def _registered(repo: Path, wt: Path) -> bool:
+    """Whether git still registers a worktree at `wt` (the runner's own path)."""
+    listed = _git(repo, "worktree", "list", "--porcelain").stdout.splitlines()
+    want = wt.resolve()
+    return any(ln.startswith("worktree ") and Path(ln[len("worktree "):]).resolve() == want for ln in listed)
+
+
 def prepare(repo: Path, wt: Path, *, fetch: bool = True) -> Path:
     """The branch's worktree at `wt`, clean (nothing uncommitted). Made the first time: from origin's branch when there
     is one, else as an orphan holding only its README. BranchError for anything git refuses."""
-    _git(repo, "worktree", "prune")
+    if not wt.exists() and _registered(repo, wt):   # its folder removed (a reset of the runner's dir): this one only
+        _git(repo, "worktree", "remove", "--force", str(wt))
     remote = _fetch(repo) if fetch else False
     if wt.exists():
         head = _git(wt, "symbolic-ref", "--quiet", "--short", "HEAD", check=False).stdout.strip()   # unborn too
@@ -67,14 +77,19 @@ def prepare(repo: Path, wt: Path, *, fetch: bool = True) -> Path:
     return wt
 
 
-def sync(repo: Path, wt: Path, *, fetch: bool = True) -> list[dict[str, Any]]:
-    """This worktree's own facility documents (unpushed sweeps included), read before the worktree is reset to
-    origin's branch, when origin has one. The caller merges them with origin's (`status.merge_docs`)."""
-    mine = status.load_docs(wt)
-    if fetch and _fetch(repo):
-        _git(wt, "reset", "--quiet", "--hard", REMOTE_REF)
-        _git(wt, "clean", "-f", "-d", "-q")
-    return mine
+def sync(repo: Path, wt: Path, *, fetch: bool = True) -> int:
+    """The worktree reset to origin's branch, when origin has one: the base the runner puts this sweep's results on.
+    Returns how many local commits origin does not have were set aside (0 when none, or when origin has no branch
+    yet: then the local branch, the only copy, is the base)."""
+    if not (fetch and _fetch(repo)):
+        return 0
+    ahead = 0
+    if _has(wt, "HEAD"):
+        out = _git(wt, "rev-list", "--count", f"{REMOTE_REF}..HEAD", check=False)
+        ahead = int(out.stdout.strip() or 0) if out.returncode == 0 else 0
+    _git(wt, "reset", "--quiet", "--hard", REMOTE_REF)
+    _git(wt, "clean", "-f", "-d", "-q")
+    return ahead
 
 
 def commit(wt: Path, message: str) -> bool:

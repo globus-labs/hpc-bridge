@@ -98,25 +98,26 @@ def facility_doc(fid: str, name: str, routes: list[str] | tuple[str, ...], level
 
 
 def merge(doc: dict[str, Any], route: str, level: str, result: dict[str, Any]) -> dict[str, Any]:
-    """`doc` with one more result (a new document; `doc` is not changed). `pass` / `failed` replaces the level's
-    standing result and clears an earlier skip's note; `skipped` is noted beside the standing result and never
-    replaces it."""
+    """`doc` with one more result (a new document; `doc` is not changed), the later sweep winning (`merge_entry`):
+    `pass` / `failed` replaces an older standing result and clears an older skip's note; `skipped` is noted beside
+    the standing result and never replaces it; anything older than what stands changes nothing — an --apply of an
+    older sweep's kept results included."""
     if route not in ROUTES or level not in LEVELS or result.get("result") not in RESULTS:
         raise ValueError(f"unknown route/level/result: {route!r} {level!r} {result.get('result')!r}")
     out = copy.deepcopy(doc)
     routes = out.setdefault("routes", {})
     entry = routes.setdefault(route, {}).get(level, {})
     if result["result"] == "skipped":
-        entry = {**entry, "skipped": {k: result[k] for k in ("date", "sweep", "reason") if k in result}}
+        new = {"skipped": {k: result[k] for k in ("date", "sweep", "reason") if k in result}}
     else:
-        entry = {k: copy.deepcopy(v) for k, v in result.items() if k != "skipped"}
-    routes[route][level] = entry
+        new = {k: copy.deepcopy(v) for k, v in result.items() if k != "skipped"}
+    routes[route][level] = merge_entry(entry, new)
     return out
 
 
 def merge_entry(a: dict[str, Any], b: dict[str, Any]) -> dict[str, Any]:
-    """One level's entry from two copies of the results: the later decisive result (by sweep), and the later skip's
-    note only when it is later than that result (as `merge` would have left it)."""
+    """One level's entry from two (the standing one and a new one): the later decisive result by sweep (a tie keeps
+    the standing one), and the later skip's note only when it is later than that result."""
     decided = [e for e in (a, b) if e.get("result") in ("pass", "failed")]
     notes = [e["skipped"] for e in (a, b) if e.get("skipped")]
     out = copy.deepcopy(max(decided, key=lambda e: e.get("sweep", ""))) if decided else {}
@@ -125,24 +126,6 @@ def merge_entry(a: dict[str, Any], b: dict[str, Any]) -> dict[str, Any]:
     if note is not None and (not out or note.get("sweep", "") > out.get("sweep", "")):
         out["skipped"] = copy.deepcopy(note)
     return out
-
-
-def merge_docs(mine: list[dict[str, Any]], theirs: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Two copies of the branch's facility documents as one (this worktree's, unpushed sweeps included, and
-    origin's): per facility, route and level, `merge_entry`. A facility's own facts (name, order, levels) are
-    `theirs` where both have it; the manifest refreshes them at the next write anyway."""
-    by: dict[str, dict[str, Any]] = {d["id"]: copy.deepcopy(d) for d in mine}
-    for t in theirs:
-        m = by.get(t["id"])
-        if m is None:
-            by[t["id"]] = copy.deepcopy(t)
-            continue
-        routes: dict[str, Any] = {}
-        for r in list(t.get("routes", {})) + [r for r in m.get("routes", {}) if r not in t.get("routes", {})]:
-            a, b = m.get("routes", {}).get(r, {}), t.get("routes", {}).get(r, {})
-            routes[r] = {lv: merge_entry(a.get(lv, {}), b.get(lv, {})) for lv in LEVELS if lv in a or lv in b}
-        by[t["id"]] = {**copy.deepcopy(t), "routes": routes}
-    return sorted(by.values(), key=lambda doc: (doc.get("order", 0), doc["id"]))
 
 
 def _cell(entry: dict[str, Any] | None) -> str:
@@ -229,18 +212,48 @@ def load_docs(status_dir: Path) -> list[dict[str, Any]]:
     return sorted(docs, key=lambda doc: (doc.get("order", 0), doc["id"]))
 
 
-def recolour(status_dir: Path, today: dt.date) -> list[str]:
-    """Rewrite every badge and STATUS.md from the facility documents under `status_dir`, as seen `today`. Returns the
-    files that changed (paths relative to `status_dir`); none when nothing did, or when there are no results yet."""
-    docs = load_docs(status_dir)
+def rebuild(status_dir: Path, today: dt.date, docs: list[dict[str, Any]] | None = None) -> list[str]:
+    """Make the generated files under `status_dir` exactly what the facility documents imply, as seen `today` (round
+    2: the file set derives from the documents): with `docs`, those documents (every other one under `facilities/`
+    deleted); without, the documents already there. Then one badge per route of each (every other badge deleted:
+    a route the manifest dropped leaves none behind) and STATUS.md. Returns what changed (paths relative to
+    `status_dir`); none when nothing did, or when there are no results yet."""
+    changed: list[str] = []
+    if docs is None:
+        docs = load_docs(status_dir)
+    else:
+        keep = {f"{FACILITIES_DIR}/{d['id']}.json" for d in docs}
+        for d in docs:
+            if write_text(status_dir / FACILITIES_DIR / f"{d['id']}.json", dumps(d)):
+                changed.append(f"{FACILITIES_DIR}/{d['id']}.json")
+        changed += _delete_others(status_dir, FACILITIES_DIR, keep)
     if not docs:
-        return []
-    changed = []
+        return changed
+    badges = set()
     for doc in docs:
         for route, levels in doc.get("routes", {}).items():
             rel = f"{BADGES_DIR}/{badge_file(doc['id'], route)}"
+            badges.add(rel)
             if write_text(status_dir / rel, dumps(route_badge(levels, route, today))):
                 changed.append(rel)
+    changed += _delete_others(status_dir, BADGES_DIR, badges)
     if write_text(status_dir / STATUS_FILE, render_status(docs)):
         changed.append(STATUS_FILE)
     return changed
+
+
+def _delete_others(status_dir: Path, sub: str, keep: set[str]) -> list[str]:
+    d = status_dir / sub
+    gone = []
+    for p in sorted(d.iterdir()) if d.is_dir() else []:
+        rel = f"{sub}/{p.name}"
+        if p.is_file() and rel not in keep:
+            p.unlink()
+            gone.append(rel)
+    return gone
+
+
+def recolour(status_dir: Path, today: dt.date) -> list[str]:
+    """Rewrite every badge and STATUS.md from the facility documents under `status_dir`, as seen `today` (`rebuild`
+    with the documents as they are: a stale badge goes too)."""
+    return rebuild(status_dir, today)

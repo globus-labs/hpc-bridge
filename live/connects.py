@@ -36,6 +36,7 @@ import contextlib
 import os
 import re
 import signal
+import sys
 import threading
 import time
 from collections.abc import Awaitable, Callable, Iterator
@@ -52,9 +53,14 @@ TEARDOWN_TRIES = 6     # each call waits up to ~60 s for the login-node ops (`te
 TEARDOWN_POLL_S = 30
 UP = ("needs_account",)
 ENDPOINT_PREFIX = "hpc-bridge-live-"
-VERSIONS_CMD = "python3 -V 2>&1; globus-compute-endpoint version 2>&1 | tail -n 1"
-SCHEDULER_CMDS = {"slurm": "sinfo -h -s 2>&1", "pbs": "qstat -Q 2>&1"}
-_VERSION = re.compile(r"(\d+\.\d+(?:\.\d+)?)")
+# The versions, from the endpoint venv's own Python (on the login worker its bin leads PATH): two lines this check
+# prints itself, read only by their anchored names. No pipe, so the exit status is Python's: a venv without the endpoint
+# is a failed check, not a `tail` that succeeded (review round 2). Nothing else the shell prints is ever read as one.
+VERSIONS_CMD = ("python3 -c \"import importlib.metadata as m, platform; print('HPCB_PYTHON=' + "
+                "platform.python_version()); print('HPCB_ENDPOINT=' + m.version('globus-compute-endpoint'))\"")
+_PYTHON_LINE = re.compile(r"^HPCB_PYTHON=(\S+)$", re.MULTILINE)
+_ENDPOINT_LINE = re.compile(r"^HPCB_ENDPOINT=(\S+)$", re.MULTILINE)
+SCHEDULER_CMDS = {"slurm": "sinfo -h -s", "pbs": "qstat -Q"}   # stdout alone is counted; no pipe
 
 
 @dataclass
@@ -160,29 +166,75 @@ def _endpoint_name(name: str | None) -> Iterator[None]:
             os.environ["HPC_BRIDGE_ENDPOINT_NAME"] = before
 
 
+_SAID_NO_TERMINAL = False   # the no-terminal note, once a process
+
+
+def _terminal_fd() -> int | None:
+    """The controlling terminal the runner reads from (stdin), or None when stdin is not one."""
+    try:
+        fd = sys.stdin.fileno()
+    except (AttributeError, OSError, ValueError):
+        return None
+    return fd if os.isatty(fd) else None
+
+
+@contextlib.contextmanager
+def _terminal_interrupts_off(out: Callable[[str], None]) -> Iterator[None]:
+    """The terminal's ISIG off while held: a Ctrl-C at the terminal signals the whole foreground process group, so
+    the teardown's ssh children would die with it, whatever Python does with its own SIGINT (review round 2). Restored
+    after, an error included. With no terminal, said once: only the runner's own SIGINT is held."""
+    global _SAID_NO_TERMINAL
+    fd = _terminal_fd()
+    try:
+        import termios
+    except ImportError:   # not POSIX: no terminal settings to hold
+        fd = None
+    if fd is None:
+        if not _SAID_NO_TERMINAL:
+            _SAID_NO_TERMINAL = True
+            out("stdin is not a terminal: Ctrl-C cannot be held off for the teardowns' ssh processes; the runner "
+                "holds off its own.")
+        yield
+        return
+    try:
+        before = termios.tcgetattr(fd)
+        held = termios.tcgetattr(fd)
+        held[3] &= ~termios.ISIG
+        termios.tcsetattr(fd, termios.TCSANOW, held)
+    except termios.error:
+        yield
+        return
+    try:
+        yield
+    finally:
+        termios.tcsetattr(fd, termios.TCSANOW, before)
+
+
 @contextlib.contextmanager
 def hold_interrupts(what: str, out: Callable[[str], None] = print) -> Iterator[list[int]]:
-    """Ctrl-C held off while `what` runs (a teardown, the results' write): each press is said and counted (the list
-    yielded), never acted on until it ends. Ctrl-\\ still quits. Only where signals can be set (the main thread)."""
+    """Ctrl-C held off while `what` runs (a teardown, the results' write): at the terminal (ISIG off, so neither the
+    runner nor the ssh processes it started get it; `kill <pid>` from another terminal still stops it), and for the
+    runner's own SIGINT, where it can be set (the main thread), each one said and counted (the list yielded)."""
     pressed: list[int] = []
-    if threading.current_thread() is not threading.main_thread():
-        yield pressed
-        return
 
     def held(signum: int, frame: Any) -> None:
         pressed.append(signum)
-        out(f"Ctrl-C: {what} is still running and finishes first. To quit anyway: Ctrl-\\ (then see the warning "
-            "on what may be left running).")
+        out(f"Ctrl-C: {what} is still running and finishes first (to stop anyway: kill {os.getpid()} from another "
+            "terminal, then see the warning on what may be left running).")
 
-    try:
-        before = signal.signal(signal.SIGINT, held)
-    except ValueError:
-        yield pressed
-        return
-    try:
-        yield pressed
-    finally:
-        signal.signal(signal.SIGINT, before)
+    with _terminal_interrupts_off(out):
+        if threading.current_thread() is not threading.main_thread():
+            yield pressed
+            return
+        try:
+            before = signal.signal(signal.SIGINT, held)
+        except ValueError:
+            yield pressed
+            return
+        try:
+            yield pressed
+        finally:
+            signal.signal(signal.SIGINT, before)
 
 
 def _short(text: Any, n: int = 2000) -> str:
@@ -266,14 +318,12 @@ async def _login_checks(api: Any, app: Any, t: Target, ev: dict[str, Any], raw: 
     raw["versions"] = _said(out)
     if not _ok(out):
         return _failed_check("versions", out)
-    py = re.search(r"Python (\d+\.\d+\.\d+)", out.stdout or "")
-    if not py:
+    py, gce = _PYTHON_LINE.search(out.stdout or ""), _ENDPOINT_LINE.search(out.stdout or "")
+    if not (py and public.version(py.group(1))):
         return Outcome("failed", public.NO_PYTHON, "versions", {}, _short(out.stdout))
-    tail = (out.stdout or "").strip().splitlines()[-1:]
-    gce = _VERSION.search(tail[0]) if tail and "Python" not in tail[0] else None
-    found = {"python": py.group(1),
-             "endpoint": getattr(api.canary(app), "worker_gce", None) or (gce.group(1) if gce else None)}
-    ev.update({k: v for k, v in found.items() if public.version(v)})   # a version only when it is strictly one
+    ev["python"] = py.group(1)
+    if gce and public.version(gce.group(1)):   # written only when it is strictly a version
+        ev["endpoint"] = gce.group(1)
     cmd = SCHEDULER_CMDS.get(t.scheduler or "")
     if cmd:
         out = await _login(api, app, cmd, sleep, clock)
@@ -333,9 +383,6 @@ async def run_connects(api: Any, t: Target, *, sleep: Callable[[float], Awaitabl
                 app.session_facilities[t.connect_as] = t.entry
                 res = await api.connect(app, t.connect_as)
                 raw["connect"] = {"phase": res.phase, "notice": res.notice}
-                m = re.search(r"\(v(\d+\.\d+\.\d+)\)", res.notice or "")
-                if m and public.version(m.group(1)):
-                    ev["endpoint"] = m.group(1)
                 outcome = _classify(res) or Outcome("pass", public.PASS_FACILITY, "connect")
             else:
                 if t.kind == "personal":
@@ -381,17 +428,19 @@ async def run_connects(api: Any, t: Target, *, sleep: Callable[[float], Awaitabl
         why = ""
         with hold_interrupts(f"the {word} of {t.facility} ({t.route})", out) as pressed:
             td = asyncio.ensure_future(_teardown(api, app, sleep))
-            try:
-                st = await asyncio.shield(td)
-            except asyncio.CancelledError:   # cancelled again, by other means than Ctrl-C (held here)
-                interrupted = True
-                task = asyncio.current_task()
-                if task is not None:
-                    task.uncancel()
-                why = "the sweep was cancelled while it ran"
-            except Exception as exc:  # noqa: BLE001 - said, never hidden: the login node may still run it
-                why = f"{type(exc).__name__}: {_short(exc, 300)}"
-                st = exc
+            while True:
+                try:
+                    st = await asyncio.shield(td)
+                    break
+                except asyncio.CancelledError:   # cancelled again (not by a Ctrl-C: held here): never abandoned —
+                    interrupted = True           # the teardown is waited for, and its answer is the route's
+                    task = asyncio.current_task()
+                    if task is not None:
+                        task.uncancel()
+                except Exception as exc:  # noqa: BLE001 - said, never hidden: the login node may still run it
+                    why = f"{type(exc).__name__}: {_short(exc, 300)}"
+                    st = exc
+                    break
         if pressed:
             interrupted = True
     if isinstance(st, BaseException):

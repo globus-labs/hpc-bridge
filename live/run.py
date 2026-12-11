@@ -10,9 +10,11 @@
 3. One clock reading (UTC): the sweep's id and every result's date.
 4. Each route: `connects` through hpc-bridge's own functions (live/connects.py), ending in a teardown. Ctrl-C stops the
    sweep after the route in flight, whose teardown still runs (further Ctrl-C held off until it ends).
-5. The results: built from an allow-list (live/public.py), kept in `<root>/results/` whatever happens next, merged with
-   origin's `facility-status` (which the daily re-colour may have moved), checked file by file against the
-   allow-list, committed, and pushed only with `--push` (a fast-forward, never forced).
+5. The results: built from an allow-list (live/public.py), kept in `<root>/results/` whatever happens next, put on
+   top of origin's `facility-status` (the source of truth: the worktree is reset to it, so a result removed there stays
+   removed and the commit fast-forwards whatever the daily re-colour pushed; the later sweep wins), every generated file
+   rebuilt from the documents, checked file by file against the allow-list, committed, and pushed only with `--push`
+   (never forced).
 
 `--dry-run` prints the plan and the sign-in list and touches nothing remote. Everything the runner keeps is under
 `<root>` (default: your user cache's `hpcb-live`; HPC_BRIDGE_LIVE_DIR or --root): hpc-bridge's state for the sweep
@@ -244,7 +246,7 @@ def record(p: Planned, o: Outcome, *, now: dt.datetime, sweep_id: str, ver: str,
                            "reason": o.reason, "evidence": dict(o.evidence)}
     if public.version(ver):
         res["version"] = ver
-    if public.COMMIT.match(sha or ""):
+    if public.COMMIT.fullmatch(sha or ""):
         res["commit"] = sha
     return {"facility": p.facility.id, "route": p.route.name, "level": p.level, "result": res}
 
@@ -278,11 +280,12 @@ def write_log(root: Path, sweep_id: str, done: Sequence[tuple[Planned, Outcome]]
 
 def build_docs(facilities: Sequence[Facility], base: list[dict[str, Any]],
                records: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Every facility's document: the manifest's facts, the results `base` holds, and the records merged in. A
-    document of a facility the manifest no longer lists is kept as it is."""
-    by = {d["id"]: d for d in base}
-    for f in facilities:
-        by[f.id] = status.facility_doc(f.id, f.name, [r.name for r in f.routes], f.levels, f.order, old=by.get(f.id))
+    """Every manifest facility's document: the manifest's facts, the results `base` holds for its routes, and the
+    records merged in, the later sweep winning. The set of documents is the manifest's: a facility it no longer lists
+    has none (and `status.rebuild` deletes its files)."""
+    old = {d["id"]: d for d in base}
+    by = {f.id: status.facility_doc(f.id, f.name, [r.name for r in f.routes], f.levels, f.order, old=old.get(f.id))
+          for f in facilities}
     for r in records:
         if r["facility"] in by:
             by[r["facility"]] = status.merge(by[r["facility"]], r["route"], r["level"], r["result"])
@@ -290,28 +293,29 @@ def build_docs(facilities: Sequence[Facility], base: list[dict[str, Any]],
 
 
 def publish(out_dir: Path, *, worktree: bool, facilities: Sequence[Facility], records: Sequence[dict[str, Any]],
-            today: dt.date, message: str, push: bool, saved: Path | None,
+            today: dt.date, message: str, push: bool, saved: Path | None, results_dir: Path | None = None,
             out: Callable[[str], None] = print) -> int:
-    """The records into `out_dir` — a plain folder, or the branch's worktree (synced with origin's first: its
-    unpushed results and origin's both kept) — every public file checked against the allow-list, then (a worktree)
-    committed and, with `push`, pushed."""
+    """The records into `out_dir` — a plain folder, or the branch's worktree, reset to origin's branch first (origin
+    is the source of truth: only these records go on top, the later sweep winning) — the generated files rebuilt to
+    exactly what the documents imply (`status.rebuild`, coloured as seen `today`), every public file checked against
+    the allow-list, then (a worktree) committed and, with `push`, pushed."""
     kept = f" The results are kept in {saved}." if saved else ""
     try:
         if worktree:
-            mine = branch.sync(REPO, out_dir)
-            base = status.merge_docs(mine, status.load_docs(out_dir))
-        else:
-            base = status.load_docs(out_dir)
+            aside = branch.sync(REPO, out_dir)
+            if aside:
+                out(f"facility-status: {aside} local commit(s) origin does not have were set aside (origin is the "
+                    f"source of truth). Their results are kept in {results_dir or 'the runner’s results folder'}: "
+                    "`python -m live.run --apply <one of them>` brings one back.")
+        base = status.load_docs(out_dir)
         docs = build_docs(facilities, base, records)
         problems = [x for d in docs for x in public.doc_problems(d, f"facilities/{d['id']}.json")]
         if problems:
             out(f"The allow-list refused the results ({'; '.join(problems[:5])}). Nothing was written.{kept}")
             return EXIT_PUBLIC
-        for d in docs:
-            status.write_text(out_dir / status.FACILITIES_DIR / f"{d['id']}.json", status.dumps(d))
         if worktree:
             status.write_text(out_dir / "README.md", status.BRANCH_README)
-        status.recolour(out_dir, today)
+        status.rebuild(out_dir, today, docs=docs)
         problems = public.check_tree(out_dir)
         if problems:
             out(f"The allow-list refused the public files ({'; '.join(problems[:5])}). Nothing was committed.{kept}")
@@ -335,7 +339,7 @@ def load_records(path: Path) -> tuple[str, list[dict[str, Any]]]:
     """A kept results file, each record checked against the allow-list (ValueError otherwise)."""
     data = json.loads(path.read_text(encoding="utf-8"))
     sweep_id, records = data.get("sweep"), data.get("records")
-    if not (isinstance(sweep_id, str) and public.SWEEP.match(sweep_id)) or not isinstance(records, list):
+    if not (isinstance(sweep_id, str) and public.SWEEP.fullmatch(sweep_id)) or not isinstance(records, list):
         raise ValueError(f"{path}: not a results file of the runner's")
     for i, r in enumerate(records):
         probs = public.record_problems(r, f"{path.name} #{i}")
@@ -390,7 +394,7 @@ def main(argv: list[str] | None = None, *, ask: Callable[[str], str] = input,
         print(f"manifest: {exc}")
         return EXIT_REFUSED
     if a.apply is not None:
-        return apply_saved(a, root, facilities)
+        return apply_saved(a, root, facilities, clock)
     only = [x.strip() for x in a.only.split(",") if x.strip()]
     unknown = sorted(set(only) - {f.id for f in facilities})
     if unknown:
@@ -427,8 +431,8 @@ def main(argv: list[str] | None = None, *, ask: Callable[[str], str] = input,
     except (KeyboardInterrupt, EOFError):
         print("\nInterrupted before the sweep: nothing was run.")
         return EXIT_INTERRUPTED
-    now = clock()   # the one reading: the sweep's id and every result's date
-    sweep_id = now.astimezone(dt.UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+    now = clock().astimezone(dt.UTC)   # the one reading, UTC: the sweep's id, every result's date, the colours
+    sweep_id = now.strftime("%Y-%m-%dT%H:%M:%SZ")
     print(f"sweep {sweep_id} (UTC)")
     scrubber = build_scrubber(facilities, local, plan, entries)
     progress = Progress()
@@ -454,8 +458,8 @@ def main(argv: list[str] | None = None, *, ask: Callable[[str], str] = input,
         counts = {k: sum(o.result == k for _p, o in progress.done) for k in ("pass", "failed", "skipped")}
         summary = ", ".join(f"{n} {k}" for k, n in counts.items() if n) or "nothing run"
         code = publish(a.results or wt or root, worktree=a.results is None, facilities=facilities, records=records,
-                       today=now.date(), message=f"sweep {sweep_id}: {a.level}: {summary}", push=a.push,
-                       saved=saved)
+                       today=now.date(), message=f"sweep {sweep_id}: {a.level}: {summary}",
+                       push=a.push, saved=saved, results_dir=root / "results")
     print(f"sweep {sweep_id}: {summary}{' (interrupted)' if progress.interrupted else ''}. Results kept in {saved}; "
           f"the raw log (local only) in {log}")
     if code:
@@ -465,14 +469,24 @@ def main(argv: list[str] | None = None, *, ask: Callable[[str], str] = input,
     return EXIT_FAILED if counts["failed"] else EXIT_OK
 
 
-def apply_saved(a: argparse.Namespace, root: Path, facilities: Sequence[Facility]) -> int:
-    """`--apply`: publish a kept results file (a sweep whose commit or push failed) — no sweep, no clock: its own
-    date colours the badges until the daily re-colour."""
+def apply_saved(a: argparse.Namespace, root: Path, facilities: Sequence[Facility],
+                clock: Callable[[], dt.datetime]) -> int:
+    """`--apply`: publish a kept results file (a sweep set aside, or whose commit or push failed) — no sweep. Its
+    results go on origin's as any sweep's do, the later sweep winning (an older one changes nothing), and the badges
+    are coloured as of today (UTC). `--dry-run` prints what would be committed and touches nothing. The commit message
+    names the sweep by the id the file holds (validated), never by the file's name."""
     try:
         sweep_id, records = load_records(a.apply)
     except (OSError, ValueError) as exc:
         print(f"--apply: {exc}")
         return EXIT_REFUSED
+    if a.dry_run:
+        print(f"--apply --dry-run: sweep {sweep_id} would publish {len(records)} result(s):")
+        for r in records:
+            res = r["result"]
+            print(f"  {r['facility']:<11} {r['route']:<9} {r['level']:<9} {res['result']}: {res['reason']}")
+        print("Nothing was written, committed or pushed.")
+        return EXIT_OK
     if a.results is None:
         try:
             out_dir = branch.prepare(REPO, root / "facility-status")
@@ -481,9 +495,9 @@ def apply_saved(a: argparse.Namespace, root: Path, facilities: Sequence[Facility
             return EXIT_GIT
     else:
         out_dir = a.results
-    return publish(out_dir, worktree=a.results is None, facilities=facilities, records=records,
-                   today=dt.date.fromisoformat(sweep_id[:10]), message=f"sweep {sweep_id}: applied from {a.apply.name}",
-                   push=a.push, saved=a.apply)
+    today = clock().astimezone(dt.UTC).date()
+    return publish(out_dir, worktree=a.results is None, facilities=facilities, records=records, today=today,
+                   message=f"sweep {sweep_id}: applied", push=a.push, saved=a.apply, results_dir=root / "results")
 
 
 if __name__ == "__main__":

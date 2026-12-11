@@ -15,7 +15,7 @@ cp live/facilities.local.example.yaml live/facilities.local.yaml   # once: your 
 python -m live.run --dry-run                 # the plan, and which MFA connections are open; nothing remote
 python -m live.run [--only crux,anvil]       # sign in where asked, in your own terminal; then it runs and commits
 python -m live.run --push                    # ... and pushes facility-status at the end (a fast-forward)
-python -m live.run --apply <root>/results/<sweep>.json [--push]    # publish a sweep whose commit or push failed
+python -m live.run --apply <root>/results/<sweep>.json [--push]    # publish a kept sweep (--dry-run: say what)
 python -m live.recolour STATUS_DIR           # re-colour a checkout of facility-status by date (the daily workflow)
 ```
 
@@ -23,6 +23,12 @@ python -m live.recolour STATUS_DIR           # re-colour a checkout of facility-
 failure kind from a fixed vocabulary, its evidence strict values only (versions, counts, hpc-bridge's own phases), and
 every file on the branch is checked against it before a commit. Nothing hpc-bridge or a facility printed is copied in;
 that stays in the local log.
+
+**Origin's `facility-status` is the source of truth.** A sweep resets its worktree to it and puts only its own results
+on top (the later sweep wins), so a result removed there by hand stays removed, and the commit always fast-forwards.
+A sweep run without `--push` is set aside by the next one, which says so; `--apply` of its kept file brings it back.
+The files on the branch are exactly what its documents imply: a route or facility dropped from the manifest leaves
+nothing behind.
 
 | File | What it is |
 |---|---|
@@ -38,7 +44,8 @@ that stays in the local log.
 
 The sign-in line the runner prints opens hpc-bridge's ControlMaster under the runner's own state dir: a plain
 `ssh <alias> true` opens yours, which hpc-bridge (with its own ControlPath) does not ride. Ctrl-C stops a sweep after
-the route in flight, whose teardown still runs; what finished is written. The runner keeps everything under `<root>`
+the route in flight, whose teardown still runs: while a teardown runs, the terminal's Ctrl-C is off (so its ssh is
+not killed with the runner; `kill <pid>` from another terminal still stops it). What finished is written. The runner keeps everything under `<root>`
 (`hpcb-live` in your user cache, or `--root` / `HPC_BRIDGE_LIVE_DIR`): hpc-bridge's state and plugin data
 (`HPC_BRIDGE_STATE_DIR`, `CLAUDE_PLUGIN_DATA`; never `~/.hpc-bridge`), the `facility-status` worktree, each sweep's
 results and its raw log (local only).

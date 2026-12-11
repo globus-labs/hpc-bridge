@@ -131,10 +131,10 @@ def _facility(raw: Any, order: int, registry: Mapping[str, Sequence[str]]) -> Fa
     unknown = set(raw) - FACILITY_KEYS
     if unknown:
         raise ManifestError(f"{where}: unknown key(s) {sorted(unknown)} (known: {sorted(FACILITY_KEYS)})")
-    if not _ID.match(fid):
+    if not _ID.fullmatch(fid):
         raise ManifestError(f"{where}: `id` must match {_ID.pattern}")
     name = raw.get("name")
-    if not isinstance(name, str) or not public.NAME.match(name.strip()):
+    if not isinstance(name, str) or not public.NAME.fullmatch(name.strip()):
         raise ManifestError(f"{where}: `name` is required, and published: letters, digits, spaces and . ( ) + - "
                             f"only ({public.NAME.pattern})")
     reg = raw.get("registry")
