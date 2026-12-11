@@ -207,6 +207,24 @@ def test_a_facility_doc_keeps_its_results_and_takes_the_manifest_facts():
     assert new["name"] == "Anvil (renamed)" and new["order"] == 3 and new["levels"] == ["connects"]
     assert new["routes"]["personal"]["connects"]["result"] == "pass"
     assert new["routes"]["facility"] == {}
+    # a route this checkout's manifest does not list stays, results and all (review round 3: --retire removes one)
+    narrower = status.facility_doc("anvil", "Purdue Anvil", ["facility"], ["connects"], 0, old=old)
+    assert list(narrower["routes"]) == ["facility", "personal"]
+    assert narrower["routes"]["personal"]["connects"]["result"] == "pass"
+
+
+def test_a_publish_from_a_checkout_that_lacks_a_facility_keeps_its_results():
+    """Review round 3, item 2: an older checkout's manifest does not list a facility a newer one added; publishing
+    from it keeps that facility's document and badges as they are."""
+    from live.manifest import Facility, Route
+
+    fac = Facility("anvil", "Purdue Anvil", "anvil", (Route("facility", "globus"),), ("connects",), 0)
+    newer = status.merge(status.facility_doc("stampede3", "TACC Stampede3", ["personal"], ["connects"], 9),
+                         "personal", "connects", _res("pass", reason="login node up; login commands answered; "
+                                                      "torn down"))
+    docs = run.build_docs([fac], [newer], [])
+    assert [d["id"] for d in docs] == ["anvil", "stampede3"]
+    assert docs[1] == newer
 
 
 # --------------------------------------------------------------------------------------------- STATUS.md
@@ -331,8 +349,22 @@ def test_a_version_has_three_parts_at_most_so_no_full_address_passes():
         assert p.version(v) is None, v
 
 
-def _shell_api(stdout: str, exit_code: int = 0):
+def _login_shell(command: str):
+    """The login shape as hpc-bridge's session wrapper really runs a command (review round 3): the endpoint venv
+    scrubbed from PATH, so `python3` is the node's own, without the endpoint; the scheduler answers."""
+    if "python" in command:
+        return types.SimpleNamespace(phase="complete", exit_code=1, notice=None, stderr_snippet="",
+                                     stdout="ModuleNotFoundError: No module named 'globus_compute_endpoint'\n")
+    if "sinfo" in command:
+        return types.SimpleNamespace(phase="complete", exit_code=0, notice=None, stderr_snippet="",
+                                     stdout="debug up 1:00 0/1/0/1 a1\nWARNING: proxy 10.201.3.4 refused\n")
+    return types.SimpleNamespace(phase="complete", exit_code=0, notice=None, stderr_snippet="", stdout="")
+
+
+def _canary_api(canary):
     class Api(connects.HpcBridge):
+        commands: list[str]
+
         def new_app(self):
             return types.SimpleNamespace(session_facilities={}, shapes={})
 
@@ -340,38 +372,39 @@ def _shell_api(stdout: str, exit_code: int = 0):
             return types.SimpleNamespace(phase="needs_account", notice="up")
 
         async def run_shell(self, app, command):
-            return types.SimpleNamespace(phase="complete", exit_code=exit_code, notice=None, stderr_snippet="",
-                                         stdout=stdout)
+            self.commands.append(command)
+            return _login_shell(command)
 
         async def teardown(self, app):
             return types.SimpleNamespace(status="down", notice="")
 
         def canary(self, app):
-            return types.SimpleNamespace(worker_gce="10.201.3")   # whatever the canary says is never used
+            return canary
 
-    return Api()
+    api = Api()
+    api.commands = []
+    return api
 
 
-def test_a_warning_with_an_address_publishes_no_version():
-    """The review's case (round 2, item 4): an address in the output is never read as a version. The versions come
-    only from the two anchored lines the check prints itself, from the endpoint venv's Python, with no pipe (its exit
-    status is its own)."""
+def test_the_versions_come_from_the_canary_not_the_login_shells_python():
+    """Review round 3, item 1: hpc-bridge's session wrapper takes the endpoint venv off PATH for every run_shell, so a
+    login-shape `python3` has no endpoint to ask. The versions are the canary's structured fields (the canary is never
+    wrapped), each checked against the version pattern; no command asks for them."""
+    from hpc_bridge.runner import CanaryResult
+
     t = connects.Target("anvil", "personal", "personal", connect_as="anvil-personal", entry=object(), host="h",
-                        endpoint_name="hpc-bridge-live-anvil-personal")
-    api = _shell_api("Python 3.11.5\nWARNING: proxy 10.201.3.4 refused; using 198.51.100.12\n")
+                        endpoint_name="hpc-bridge-live-anvil-personal", scheduler="slurm")
+    api = _canary_api(CanaryResult(ok=True, worker_python="3.11.5", worker_gce="4.18.0"))
     o = asyncio.run(connects.run_connects(api, t, sleep=lambda s: asyncio.sleep(0), out=lambda s: None))
-    assert "python" not in o.evidence and "endpoint" not in o.evidence
-    assert (o.result, o.reason) == ("failed", "versions: no Python version read")
-    assert "|" not in connects.VERSIONS_CMD and "HPCB_PYTHON" in connects.VERSIONS_CMD
-    ok = _shell_api("WARNING: proxy 10.201.3.4 refused\nHPCB_PYTHON=3.11.5\nHPCB_ENDPOINT=4.18.0\n")
-    o = asyncio.run(connects.run_connects(ok, t, sleep=lambda s: asyncio.sleep(0), out=lambda s: None))
     assert (o.result, o.evidence["python"], o.evidence["endpoint"]) == ("pass", "3.11.5", "4.18.0")
-    odd = _shell_api("HPCB_PYTHON=3.11.5\nHPCB_ENDPOINT=10.201.3.4\n")
-    o = asyncio.run(connects.run_connects(odd, t, sleep=lambda s: asyncio.sleep(0), out=lambda s: None))
-    assert o.result == "pass" and "endpoint" not in o.evidence   # not a version: not written
-    failed = _shell_api("HPCB_PYTHON=3.11.5\nTraceback: PackageNotFoundError\n", exit_code=1)
-    o = asyncio.run(connects.run_connects(failed, t, sleep=lambda s: asyncio.sleep(0), out=lambda s: None))
-    assert (o.result, o.reason) == ("failed", "versions: command failed (rc 1)")
+    assert not any("python" in c for c in api.commands) and not hasattr(connects, "VERSIONS_CMD")
+    assert o.evidence["queues"] == 2   # what the scheduler printed, counted; never read for a version
+    for bad in (CanaryResult(ok=True, worker_python="3.11.5\n", worker_gce="10.201.3.4"),
+                CanaryResult(ok=True, worker_python="3.11.5.1", worker_gce="4.18.0rc1"),
+                CanaryResult(ok=False, worker_python="3.11.5", worker_gce="4.18.0"), None):
+        o = asyncio.run(connects.run_connects(_canary_api(bad), t, sleep=lambda s: asyncio.sleep(0),
+                                              out=lambda s: None))
+        assert o.result == "pass" and "python" not in o.evidence and "endpoint" not in o.evidence, bad
 
 
 def test_the_public_check_refuses_any_file_it_does_not_know(tmp_path):
@@ -613,18 +646,26 @@ def test_the_line_to_run_is_the_maintainers_own_ssh_where_it_lands_in_the_shared
     ControlMaster auto, ControlPersist): for such a host the line is their own plain `ssh <alias> true`. For any other
     it is hpc-bridge's pre-auth line, which lands there whatever their config says."""
     cd = str(tmp_path / "cm")
-    conf = {"cfg-host": {"controlmaster": "auto", "controlpath": f"{cd}/%C", "controlpersist": "3600"},
-            "no-persist": {"controlmaster": "auto", "controlpath": f"{cd}/%C", "controlpersist": "no"},
+    here = {"controlmaster": "auto", "controlpath": f"{cd}/%C"}
+    conf = {"cfg-host": {**here, "controlpersist": "28800"},          # 8 h: lasts a sweep
+            "forever": {**here, "controlpersist": "yes"},
+            "short": {**here, "controlpersist": "3600"},              # 1 h: could expire mid-sweep (round 3, item 5)
+            "no-persist": {**here, "controlpersist": "no"},
             "elsewhere": {"controlmaster": "auto", "controlpath": str(tmp_path / "other" / "%C"),
-                          "controlpersist": "3600"}}
+                          "controlpersist": "28800"}}
     monkeypatch.setattr(subprocess, "run", _FakeSsh(set(), conf=conf))
-    signin.sign_in_round({h: [h] for h in ("cfg-host", "no-persist", "elsewhere", "plain-host")}, control_dir=cd,
-                         ask=lambda p: "skip")
-    lines = {ln.split(":")[0].strip(): ln.split(": ", 1)[1] for ln in capsys.readouterr().out.splitlines()
-             if ": ssh " in ln}
-    assert lines["cfg-host"] == "ssh cfg-host true"
-    for h in ("no-persist", "elsewhere", "plain-host"):
-        assert f"ControlPath={cd}/%C" in lines[h] and "ControlPersist=24h" in lines[h], h
+    hosts = ("cfg-host", "forever", "short", "no-persist", "elsewhere", "plain-host")
+
+    def lines(**kw):
+        signin.sign_in_round({h: [h] for h in hosts}, control_dir=cd, ask=lambda p: "skip", **kw)
+        return {ln.split(":")[0].strip(): ln.split(": ", 1)[1] for ln in capsys.readouterr().out.splitlines()
+                if ": ssh " in ln}
+
+    got = lines()
+    assert got["cfg-host"] == "ssh cfg-host true" and got["forever"] == "ssh forever true"
+    for h in ("short", "no-persist", "elsewhere", "plain-host"):
+        assert f"ControlPath={cd}/%C" in got[h] and "ControlPersist=24h" in got[h], h
+    assert lines(min_persist_h=1)["short"] == "ssh short true"   # the minimum is the maintainer's to lower
 
 
 @pytest.mark.client_view
@@ -744,6 +785,11 @@ class _Hpcb:
                 self.provisioning_left -= 1
                 return ConnectFacilityResult(phase="provisioning", facility=facility,
                                              notice="first contact over SSH: zqremote@login04.anvil.rcac.purdue.edu")
+            from hpc_bridge.runner import CanaryResult
+
+            # the login worker's canary, as hpc-bridge's warm-up leaves it on the login shape
+            app.shapes["login"] = types.SimpleNamespace(last_canary=CanaryResult(
+                ok=True, worker_python="3.11.5", worker_gce="4.18.0", worker_host="login04.example"))
             return ConnectFacilityResult(phase="needs_account", facility=facility, notice="login node is up")
         if facility == "crux":
             return ConnectFacilityResult(phase="failed", facility=facility, notice=(
@@ -769,9 +815,9 @@ class _Hpcb:
         from hpc_bridge.models import ShellOutcome
 
         self.calls.append(("run_shell", command, shape, kw))
-        if "HPCB_PYTHON" in command:
-            out = "Lmod: a login banner\nHPCB_PYTHON=3.11.5\nHPCB_ENDPOINT=4.18.0\n"
-        elif "sinfo" in command:
+        if "python" in command:   # the session wrapper took the endpoint venv off PATH: no endpoint to ask
+            return ShellOutcome(phase="complete", exit_code=1, stdout="ModuleNotFoundError\n", block_state="warm")
+        if "sinfo" in command:
             out = "debug up 2:00:00 0/1/0/1 a[1]\nwholenode up 4-00:00:00 1/2/0/3 a[2-4]\nwide up 1:00 0/1/0/1 b1\n"
         elif "mybalance" in command:
             out = MYBALANCE
@@ -938,7 +984,8 @@ def test_one_sweep_end_to_end(sweep_world, capsys):
     assert next(c for c in connects_ if c[1] == "anvil")[5].get("HPC_BRIDGE_ENDPOINT_NAME") is None
     # every command on the login shape; a teardown (or detach) after every connect, asked nothing
     shells = [c for c in hpcb.calls if c[0] == "run_shell"]
-    assert len(shells) == 3 and all(c[2] == "login" for c in shells)
+    assert len(shells) == 2 and all(c[2] == "login" for c in shells)   # the scheduler's listing, the allocations'
+    assert not any("python" in c[1] for c in shells)                    # the versions are the canary's
     assert sum(c[0] == "teardown" for c in hpcb.calls) == 5   # anvil ×2, crux ×2, bee
 
     out = w["tmp"] / "results"
@@ -1138,10 +1185,11 @@ def test_the_hold_turns_off_the_terminals_interrupt_key_and_restores_it(monkeypa
     leader, follower = pty.openpty()
     try:
         monkeypatch.setattr(connects, "_terminal_fd", lambda: follower)
+        monkeypatch.setattr(connects, "_is_foreground", lambda fd: True)
         assert termios.tcgetattr(follower)[3] & termios.ISIG
         with connects.hold_interrupts("a teardown", out=lambda s: None):
-            assert not termios.tcgetattr(follower)[3] & termios.ISIG
-        assert termios.tcgetattr(follower)[3] & termios.ISIG
+            assert not termios.tcgetattr(follower)[3] & (termios.ISIG | termios.ICANON)
+        assert termios.tcgetattr(follower)[3] & termios.ISIG and termios.tcgetattr(follower)[3] & termios.ICANON
         with pytest.raises(RuntimeError), connects.hold_interrupts("a teardown", out=lambda s: None):
             assert not termios.tcgetattr(follower)[3] & termios.ISIG
             raise RuntimeError("the teardown raised")
@@ -1155,6 +1203,91 @@ def test_the_hold_turns_off_the_terminals_interrupt_key_and_restores_it(monkeypa
     with connects.hold_interrupts("a teardown", out=said.append):
         pass
     assert said and "not a terminal" in said[0]
+
+
+def _held_pty(monkeypatch):
+    import pty
+
+    leader, follower = pty.openpty()
+    monkeypatch.setattr(connects, "_terminal_fd", lambda: follower)
+    monkeypatch.setattr(connects, "_is_foreground", lambda fd: True)
+    return leader, follower
+
+
+def _wait_for(cond, timeout=3.0):
+    import time
+
+    end = time.monotonic() + timeout
+    while not cond() and time.monotonic() < end:
+        time.sleep(0.01)
+    return cond()
+
+
+def test_a_ctrl_c_typed_during_the_hold_is_a_press_said_once_and_no_c_reaches_the_shell(monkeypatch):
+    """Review round 3, item 3: with ISIG off no SIGINT comes, so the hold reads the terminal itself (ICANON off too):
+    a 0x03 byte is a press — said once, counted, the route then marked interrupted — and what was typed meanwhile is
+    flushed when the terminal is restored, so no stray ^C reaches the shell."""
+    import select
+    import termios
+
+    leader, follower = _held_pty(monkeypatch)
+    flushed = []
+    real_flush = termios.tcflush
+    monkeypatch.setattr(termios, "tcflush", lambda fd, q: flushed.append((fd, q)) or real_flush(fd, q))
+    said: list[str] = []
+    try:
+        with connects.hold_interrupts("the teardown of anvil (personal)", out=said.append) as pressed:
+            os.write(leader, b"\x03")
+            assert _wait_for(lambda: pressed)
+            os.write(leader, b"\x03\x03")
+            assert _wait_for(lambda: len(pressed) >= 2)
+        assert len([s for s in said if "Ctrl-C" in s]) == 1
+        assert (follower, termios.TCIFLUSH) in flushed
+        assert not select.select([follower], [], [], 0.05)[0]   # nothing left for the shell to read
+    finally:
+        os.close(leader)
+        os.close(follower)
+
+
+def test_a_ctrl_backslash_during_the_hold_still_quits_hard(monkeypatch):
+    import signal
+    import termios
+
+    leader, follower = _held_pty(monkeypatch)
+    killed = []
+    monkeypatch.setattr(os, "kill", lambda pid, sig: killed.append((pid, sig, termios.tcgetattr(follower)[3])))
+    try:
+        with connects.hold_interrupts("the teardown of anvil (personal)", out=lambda s: None):
+            os.write(leader, b"\x1c")
+            assert _wait_for(lambda: killed)
+        pid, sig, lflag = killed[0]
+        assert (pid, sig) == (os.getpid(), signal.SIGQUIT)
+        assert lflag & termios.ISIG   # the terminal was given back before the quit
+    finally:
+        os.close(leader)
+        os.close(follower)
+
+
+def test_a_backgrounded_run_never_touches_the_terminal(monkeypatch):
+    """Review round 3, item 4: tcsetattr from a background process group stops it (SIGTTOU): the terminal is touched
+    only from the foreground, and otherwise the hold says so once and keeps its Python-level part."""
+    import pty
+    import termios
+
+    leader, follower = pty.openpty()
+    try:
+        monkeypatch.setattr(connects, "_terminal_fd", lambda: follower)
+        monkeypatch.setattr(connects, "_SAID_BACKGROUND", False)
+        monkeypatch.setattr(os, "tcgetpgrp", lambda fd: os.getpgrp() + 1)
+        monkeypatch.setattr(termios, "tcsetattr", lambda *a: pytest.fail("touched the terminal from the background"))
+        said: list[str] = []
+        for _ in range(2):
+            with connects.hold_interrupts("a teardown", out=said.append):
+                pass
+        assert len(said) == 1 and "background" in said[0]
+    finally:
+        os.close(leader)
+        os.close(follower)
 
 
 def test_a_keyboard_interrupt_in_a_check_is_an_interruption_too():
@@ -1229,11 +1362,15 @@ def test_a_brought_cluster_is_probed_afresh_each_sweep_and_its_bring_up_waited_f
             return ConnectFacilityResult(phase=next(answers), facility=facility)
 
         async def run_shell(self, app, command):
-            return ShellOutcome(phase="complete", exit_code=0, stdout="HPCB_PYTHON=3.12.1\nHPCB_ENDPOINT=4.18.0\n",
-                                block_state="warm")
+            return ShellOutcome(phase="complete", exit_code=0, stdout="", block_state="warm")
 
         async def teardown(self, app):
             return EndpointStatus(status="down", block_state="cold")
+
+        def canary(self, app):
+            from hpc_bridge.runner import CanaryResult
+
+            return CanaryResult(ok=True, worker_python="3.12.1", worker_gce="4.18.0")
 
     t = connects.Target("bee", "personal", "brought", connect_as="bee-live", host="beealias",
                         endpoint_name="hpc-bridge-live-bee")
@@ -1373,6 +1510,55 @@ def test_apply_with_dry_run_prints_what_it_would_commit_and_touches_nothing(git_
     assert "anvil" in printed and "pass" in printed and "nothing" in printed.lower()
     assert not (w["tmp"] / "root" / "facility-status").exists()
     assert subprocess.run(["git", "rev-parse", "--verify", "--quiet", "facility-status"], cwd=w["repo"]).returncode
+
+
+@SWEEP
+def test_retire_removes_a_route_or_a_facility_on_purpose_and_dry_run_says_what(git_world, capsys):
+    """The one way a route or a facility leaves the branch (review round 3, item 2): its results, its document and
+    its badges go; nothing else changes; --dry-run only says what would."""
+    w = git_world
+    assert run.main(w["args"] + ["--only", "anvil,bee", "--push"], ask=lambda p: "", clock=lambda: NOW) == 1
+
+    def files():
+        return set(_git(w["repo"], "ls-tree", "-r", "--name-only", "origin/facility-status").split())
+
+    before = files()
+    capsys.readouterr()
+    assert run.main(w["args"] + ["--retire", "anvil:facility", "--retire", "bee", "--push", "--dry-run"],
+                    ask=lambda p: pytest.fail("asked"), clock=lambda: NOW) == 0
+    printed = capsys.readouterr().out
+    assert "anvil:facility" in printed and "bee" in printed and files() == before
+    assert run.main(w["args"] + ["--retire", "anvil:facility", "--retire", "bee", "--push"],
+                    ask=lambda p: pytest.fail("asked"), clock=lambda: NOW) == 0
+    after = files()
+    assert before - after == {"badges/anvil-facility.json", "badges/bee-personal.json", "facilities/bee.json"}
+    anvil = json.loads(_git(w["repo"], "show", "origin/facility-status:facilities/anvil.json"))
+    assert list(anvil["routes"]) == ["personal"] and anvil["routes"]["personal"]["connects"]["result"] == "pass"
+    assert "retire" in _git(w["repo"], "log", "-1", "--format=%s", "origin/facility-status")
+    for unknown in ("nosuch", "anvil:nosuch", "anvil:facility"):   # the last: gone already
+        assert run.main(w["args"] + ["--retire", unknown], ask=lambda p: "", clock=lambda: NOW) == 2, unknown
+
+
+@SWEEP
+def test_every_run_lists_the_saved_sweeps_origin_does_not_have_with_the_command_for_each(git_world, capsys):
+    """Review round 3, item 6: a sweep set aside (run without --push) is easy to lose. Every run ends by listing each
+    saved sweep whose results origin does not have yet, with the exact --apply command; a --push run says it at its
+    start too. Once applied, it is no longer listed."""
+    w = git_world
+    t1, t2 = NOW + dt.timedelta(hours=1), NOW + dt.timedelta(hours=2)
+    assert run.main(w["args"] + ["--only", "anvil", "--push"], ask=lambda p: "", clock=lambda: NOW) == 0
+    capsys.readouterr()
+    kept = w["tmp"] / "root" / "results" / "2026-12-11T10-30-00Z.json"
+    command = f"python -m live.run --apply {kept} --push"
+    assert run.main(w["args"] + ["--only", "bee"], ask=lambda p: "", clock=lambda: t1) == 1   # not pushed
+    assert command in capsys.readouterr().out
+    assert run.main(w["args"] + ["--only", "anvil", "--push"], ask=lambda p: "", clock=lambda: t2) == 0
+    start, end = capsys.readouterr().out.split("sweep 2026-12-11T11:30:00Z (UTC)")
+    assert command in start and command in end   # set aside by the reset to origin: origin still lacks it
+    assert "11-30-00Z.json" not in end.split("origin does not have")[-1]   # the pushed one is not listed
+    assert run.main(w["args"] + ["--apply", str(kept), "--push"], ask=lambda p: "", clock=lambda: t2) == 0
+    before, after = capsys.readouterr().out.split("committed, pushed")
+    assert command in before and command not in after   # listed at the push's start; once applied, no longer
 
 
 @SWEEP

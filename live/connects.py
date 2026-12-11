@@ -5,8 +5,8 @@ agentic/registry_reprove.py and the free checks of 2026-12-08..10 did.
   which on a facility endpoint drops this process's state and nothing else). No SSH.
 - **personal route** (a registry entry's) and a **brought cluster** (bring-your-own: probed afresh every sweep, its
   proposal confirmed as it stands, with the manifest's public corrections): `connect_facility` until the login node is
-  up, then `run_shell(shape="login")` for the Python and endpoint versions, the scheduler's listing (sinfo / qstat -Q)
-  and the allocation listing where hpc-bridge has a parser; then `teardown_endpoint`.
+  up, then `run_shell(shape="login")` for the scheduler's listing (sinfo / qstat -Q) and the allocation listing where
+  hpc-bridge has a parser; the Python and endpoint versions are the login worker's canary's; then `teardown_endpoint`.
 
 Why a full teardown at the end (2026-12-11): `stop_endpoint` releases blocks and leaves the endpoint's manager running
 on the login node (by design: it stays online for zero-SSH reuse); `teardown_endpoint` stops and deletes it over SSH and
@@ -20,9 +20,10 @@ maintainer's own endpoint for the same host, a teardown never removes it, and th
 What is published is an allow-list (live/public.py): a result's reason is a KIND from its vocabulary and its evidence
 holds strict values only; what hpc-bridge said (`Outcome.detail`, `Outcome.raw`) goes to the local log alone.
 
-Interrupted (Ctrl-C cancels the sweep's task; a KeyboardInterrupt the same): the route is `interrupted`, never a pass,
-and its teardown still runs, with further Ctrl-C held off until it ends; one that does not finish names the endpoint
-and how to tear it down by hand.
+Interrupted (Ctrl-C cancels the sweep's task; a KeyboardInterrupt the same; a Ctrl-C typed during a teardown, read
+off the held terminal): the route is `interrupted`, never a pass, its teardown still runs to the end, and the sweep
+stops after it; a teardown that does not finish names the endpoint and how to tear it down by hand. Ctrl-\\ quits at
+once, as ever.
 
 Nothing here bills: the login shape only, no spend confirmation, no blocks, Jobs, batches, campaigns or swarms
 (tests/test_live_runner.py guards it at run time and in the source).
@@ -32,7 +33,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import os
-import re
+import select
 import signal
 import sys
 import threading
@@ -51,14 +52,12 @@ TEARDOWN_TRIES = 6     # each call waits up to ~60 s for the login-node ops (`te
 TEARDOWN_POLL_S = 30
 UP = ("needs_account",)
 ENDPOINT_PREFIX = "hpc-bridge-live-"
-# The versions, from the endpoint venv's own Python (on the login worker its bin leads PATH): two lines this check
-# prints itself, read only by their anchored names. No pipe, so the exit status is Python's: a venv without the endpoint
-# is a failed check, not a `tail` that succeeded (review round 2). Nothing else the shell prints is ever read as one.
-VERSIONS_CMD = ("python3 -c \"import importlib.metadata as m, platform; print('HPCB_PYTHON=' + "
-                "platform.python_version()); print('HPCB_ENDPOINT=' + m.version('globus-compute-endpoint'))\"")
-_PYTHON_LINE = re.compile(r"^HPCB_PYTHON=(\S+)$", re.MULTILINE)
-_ENDPOINT_LINE = re.compile(r"^HPCB_ENDPOINT=(\S+)$", re.MULTILINE)
+# The Python and endpoint versions are the login worker's canary's structured fields (`CanaryResult.worker_python`,
+# `worker_gce`), never a command's output: hpc-bridge's session wrapper takes the endpoint venv off PATH for every
+# run_shell (session_shell.ENDPOINT_VENV_SCRUB), so a login-shape `python3` is the node's own and has no endpoint to
+# ask (review round 3); the canary is never wrapped. Each is published only when it is strictly a version.
 SCHEDULER_CMDS = {"slurm": "sinfo -h -s", "pbs": "qstat -Q"}   # stdout alone is counted; no pipe
+LIVENESS_CMD = "true"   # a route whose scheduler has no listing here still runs one login-node command
 
 
 @dataclass
@@ -176,12 +175,28 @@ def _terminal_fd() -> int | None:
     return fd if os.isatty(fd) else None
 
 
+_SAID_BACKGROUND = False    # the background note, once a process
+CTRL_C, CTRL_BACKSLASH = b"\x03", b"\x1c"
+
+
+def _is_foreground(fd: int) -> bool:
+    """Whether this process's group is the terminal's foreground one: only then may it change the terminal's settings
+    (from the background `tcsetattr` stops the process with SIGTTOU; review round 3)."""
+    try:
+        return os.tcgetpgrp(fd) == os.getpgrp()
+    except OSError:
+        return False
+
+
 @contextlib.contextmanager
-def _terminal_interrupts_off(out: Callable[[str], None]) -> Iterator[None]:
-    """The terminal's ISIG off while held: a Ctrl-C at the terminal signals the whole foreground process group, so
-    the teardown's ssh children would die with it, whatever Python does with its own SIGINT (review round 2). Restored
-    after, an error included. With no terminal, said once: only the runner's own SIGINT is held."""
-    global _SAID_NO_TERMINAL
+def _terminal_held(out: Callable[[str], None], press: Callable[[int], None]) -> Iterator[None]:
+    """The terminal's own Ctrl-C held while held (review rounds 2 and 3). A Ctrl-C at the terminal signals the whole
+    foreground process group, the teardown's ssh included, so ISIG goes off; with it no SIGINT comes, so ICANON goes
+    off too and the terminal is read here: a 0x03 is a press (`press`), a 0x1c (Ctrl-\\) the hard quit it always was —
+    the terminal given back, then SIGQUIT. On the way out the terminal is restored and what was typed meanwhile is
+    flushed, so no stray ^C reaches the shell; an error included. Untouched (said once) when stdin is not a terminal,
+    or from the background; the runner's own SIGINT is held off either way."""
+    global _SAID_NO_TERMINAL, _SAID_BACKGROUND
     fd = _terminal_fd()
     try:
         import termios
@@ -194,38 +209,71 @@ def _terminal_interrupts_off(out: Callable[[str], None]) -> Iterator[None]:
                 "holds off its own.")
         yield
         return
+    if not _is_foreground(fd):
+        if not _SAID_BACKGROUND:
+            _SAID_BACKGROUND = True
+            out("running in the background: the terminal is left as it is (its Ctrl-C would reach the teardowns' ssh "
+                "only if brought to the foreground); the runner holds off its own SIGINT.")
+        yield
+        return
     try:
         before = termios.tcgetattr(fd)
         held = termios.tcgetattr(fd)
-        held[3] &= ~termios.ISIG
+        held[3] &= ~(termios.ISIG | termios.ICANON)
+        held[6] = list(held[6])
+        held[6][termios.VMIN], held[6][termios.VTIME] = 1, 0
         termios.tcsetattr(fd, termios.TCSANOW, held)
     except termios.error:
         yield
         return
+    stop = threading.Event()
+
+    def watch() -> None:
+        while not stop.is_set():
+            try:
+                ready = select.select([fd], [], [], 0.05)[0]
+                data = os.read(fd, 64) if ready else b""
+            except OSError:
+                return
+            if CTRL_BACKSLASH in data:
+                termios.tcsetattr(fd, termios.TCSANOW, before)
+                os.kill(os.getpid(), signal.SIGQUIT)
+                return
+            for _ in range(data.count(CTRL_C)):
+                press(signal.SIGINT)
+
+    reader = threading.Thread(target=watch, name="hpcb-live-ctrl-c", daemon=True)
+    reader.start()
     try:
         yield
     finally:
+        stop.set()
+        reader.join(1.0)
         termios.tcsetattr(fd, termios.TCSANOW, before)
+        termios.tcflush(fd, termios.TCIFLUSH)
 
 
 @contextlib.contextmanager
 def hold_interrupts(what: str, out: Callable[[str], None] = print) -> Iterator[list[int]]:
-    """Ctrl-C held off while `what` runs (a teardown, the results' write): at the terminal (ISIG off, so neither the
-    runner nor the ssh processes it started get it; `kill <pid>` from another terminal still stops it), and for the
-    runner's own SIGINT, where it can be set (the main thread), each one said and counted (the list yielded)."""
+    """Ctrl-C held off while `what` runs (a teardown, the results' write): at the terminal (`_terminal_held`) and for
+    the runner's own SIGINT, where it can be set (the main thread). Each press is counted (the list yielded: the caller
+    marks the route interrupted and stops the sweep after it) and said once. Ctrl-\\ still quits at once; so does
+    `kill <pid>` from another terminal."""
     pressed: list[int] = []
+    said: list[bool] = []
 
-    def held(signum: int, frame: Any) -> None:
+    def press(signum: int, frame: Any = None) -> None:
         pressed.append(signum)
-        out(f"Ctrl-C: {what} is still running and finishes first (to stop anyway: kill {os.getpid()} from another "
-            "terminal, then see the warning on what may be left running).")
+        if not said:
+            said.append(True)
+            out(f"Ctrl-C: {what} finishes first, then the sweep stops (Ctrl-\\ quits at once, leaving it as it is).")
 
-    with _terminal_interrupts_off(out):
+    with _terminal_held(out, press):
         if threading.current_thread() is not threading.main_thread():
             yield pressed
             return
         try:
-            before = signal.signal(signal.SIGINT, held)
+            before = signal.signal(signal.SIGINT, press)
         except ValueError:
             yield pressed
             return
@@ -312,22 +360,12 @@ def _queues(scheduler: str, stdout: str) -> int:
 async def _login_checks(api: Any, app: Any, t: Target, ev: dict[str, Any], raw: dict[str, Any],
                         accounts: list[str], sleep: Callable[[float], Awaitable[Any]],
                         clock: Callable[[], float]) -> Outcome:
-    out = await _login(api, app, VERSIONS_CMD, sleep, clock)
-    raw["versions"] = _said(out)
-    if not _ok(out):
-        return _failed_check("versions", out)
-    py, gce = _PYTHON_LINE.search(out.stdout or ""), _ENDPOINT_LINE.search(out.stdout or "")
-    if not (py and public.version(py.group(1))):
-        return Outcome("failed", public.NO_PYTHON, "versions", {}, _short(out.stdout))
-    ev["python"] = py.group(1)
-    if gce and public.version(gce.group(1)):   # written only when it is strictly a version
-        ev["endpoint"] = gce.group(1)
     cmd = SCHEDULER_CMDS.get(t.scheduler or "")
+    out = await _login(api, app, cmd or LIVENESS_CMD, sleep, clock)
+    raw["scheduler"] = _said(out)
+    if not _ok(out):
+        return _failed_check("scheduler", out)
     if cmd:
-        out = await _login(api, app, cmd, sleep, clock)
-        raw["scheduler"] = _said(out)
-        if not _ok(out):
-            return _failed_check("scheduler", out)
         ev["scheduler"], ev["queues"] = t.scheduler, _queues(t.scheduler or "", out.stdout or "")
     if t.allocation:
         from hpc_bridge.catalog.parsers import PARSERS
@@ -340,6 +378,12 @@ async def _login_checks(api: Any, app: Any, t: Target, ev: dict[str, Any], raw: 
         rows = PARSERS[parser](out.stdout or "")
         accounts += [r.account for r in rows]   # for the local log's scrub
         ev["allocations"] = len(rows)
+    canary = api.canary(app)   # the login worker's own report, read after its commands answered
+    if canary is not None and getattr(canary, "ok", False):
+        for key, value in (("python", getattr(canary, "worker_python", None)),
+                           ("endpoint", getattr(canary, "worker_gce", None))):
+            if public.version(value):   # written only when it is strictly a version
+                ev[key] = value
     return Outcome("pass", public.PASS_LOGIN, "login")
 
 

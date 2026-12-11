@@ -75,13 +75,14 @@ From the second review (2026-12-11):
   hand stays removed. A sweep run without `--push` leaves a local commit that the next sweep sets aside, and says so:
   its results come back only by an explicit `--apply` of its kept file. Wherever results combine, the later sweep
   wins: an `--apply` of an older sweep changes nothing it has since been superseded on.
-- **L21. The file set derives from the documents.** A publish (and the daily re-colour) writes exactly the files the
-  facility documents imply and deletes every other generated one: a route or a facility the manifest dropped leaves
-  no stale badge or document behind. The documents are the manifest's facilities. `check_tree` stays strict.
-- **L22. Ctrl-C at the terminal is held off too.** A terminal Ctrl-C signals the whole foreground process group, the
-  teardown's ssh included, whatever Python does with its own SIGINT: during a teardown (and the results' write) the
-  runner turns the terminal's ISIG off and restores it after, an error included. With no terminal it says so and holds
-  off its own SIGINT. A cancel that reaches the shielded teardown waits for it; it is never abandoned.
+- **L21. The file set derives from the documents** (amended by L25). A publish (and the daily re-colour) writes
+  exactly the files the facility documents imply and deletes every other generated one, so no stale badge stays
+  behind. `check_tree` stays strict.
+- **L22. Ctrl-C at the terminal is held off too** (completed by L26). A terminal Ctrl-C signals the whole foreground
+  process group, the teardown's ssh included, whatever Python does with its own SIGINT: during a teardown (and the
+  results' write) the runner turns the terminal's ISIG off and restores it after, an error included. With no terminal
+  it says so and holds off its own SIGINT. A cancel that reaches the shielded teardown waits for it; it is never
+  abandoned.
 - **L23. The runner shares the maintainer's open SSH sign-ins** (maintainer, 2026-12-11). Its state stays its own,
   but its hpc-bridge keeps its SSH sockets in `~/.hpc-bridge/cm` (`HPC_BRIDGE_SSH_CONTROL_DIR`, PR #322;
   `--ssh-control-dir` names another), where the maintainer's ssh config keeps their MFA facilities' masters, so a
@@ -97,8 +98,36 @@ From the second review (2026-12-11):
 - **Smaller rulings:** `--dry-run` wins everywhere (with `--apply` it prints what would be committed and touches
   nothing); an `--apply` colours the badges as of today, UTC, and its commit message names the sweep by the id the
   file holds, never the file's name; the runner removes its own worktree registration when its folder is gone and
-  never runs a repo-wide `git worktree prune`; the versions are read only from two anchored lines the check prints
-  itself (`HPCB_PYTHON=`, `HPCB_ENDPOINT=`, from the endpoint venv's Python, no pipe), never from other output.
+  never runs a repo-wide `git worktree prune`; the versions are never read from a command's output (L24).
+
+From the third review (2026-12-11):
+- **L24. The versions are the canary's.** hpc-bridge's session wrapper takes the endpoint venv off PATH for every
+  `run_shell` (`session_shell.ENDPOINT_VENV_SCRUB`), so a login-shape `python3` is the node's own, with no endpoint to
+  ask: the earlier marker-line check failed on every real personal route (its fake answered 0). The Python and endpoint
+  versions are the login worker's canary's structured fields (`CanaryResult.worker_python`, `worker_gce`; the canary
+  is never wrapped), each published only when it matches the version pattern; no command asks for them. The fakes now
+  answer as the wrapper does (a `python3` without the endpoint fails).
+- **L25. Publishing keeps every document and route; `--retire` is the one way out.** A sweep or an `--apply` from an
+  older checkout, whose manifest lacks a facility or a route a newer one added, must not wipe its results: the rebuild
+  keeps every document and route on the branch, known to the manifest or not, and deletes only generated files no kept
+  document implies. `python -m live.run --retire FACILITY[:ROUTE]` (repeatable, `--dry-run` aware) removes one on
+  purpose — results, document (or the route in it) and badges — on top of origin's branch. A route dropped from the
+  manifest therefore stays (with its badge) until retired; a retired facility the manifest still lists comes back,
+  "not yet run", at the next sweep.
+- **L26. A Ctrl-C typed during the hold is read, not lost.** With ISIG off no SIGINT comes, so during a hold ICANON is
+  off too and the runner reads the terminal: a 0x03 is a press, said once (the teardown finishes, the route is marked
+  interrupted and the sweep stops after it); a 0x1c (Ctrl-\\) gives the terminal back and quits at once (SIGQUIT), as
+  it always did. On the way out the terminal is restored and pending input flushed (`tcflush`), so no stray `^C` reaches
+  the shell. The terminal is touched only from the foreground (`tcgetpgrp == getpgrp`): from the background
+  `tcsetattr` would stop the run (SIGTTOU), so there it is left alone, said once, and only the runner's own SIGINT is
+  held.
+- **L27. A sign-in must outlast the sweep.** The maintainer's own `ssh <alias> true` is offered only when their ssh
+  config lands its master in the shared dir AND keeps it at least 8 h (`ControlPersist`; `--sign-in-min-hours`);
+  otherwise the runner prints hpc-bridge's own line, which keeps it 24 h.
+- **L28. A set-aside sweep is never silently lost.** Every run on `facility-status` ends by listing each saved sweep
+  in `<root>/results/` whose results origin does not have yet (one that would change origin's documents if applied),
+  with the exact `python -m live.run --apply <file> --push` for each; a `--push` run (sweep or `--apply`) says it at
+  its start too.
 
 ## The facilities
 
@@ -195,9 +224,9 @@ in `live/` names a billed call (`shape="compute"`, `confirm_spend`, `ensure_endp
 - **`connects`, personal route and brought cluster:** `connect_facility` until the login node is up (`provisioning`
   polled for up to 15 minutes; a brought cluster is probed afresh every sweep — the config a sweep before proved is
   dropped from hpc-bridge's cache in the runner's state first — and the proposal is confirmed as it stands, `env_setup`
-  left to the server, the manifest's `details` applied); then `run_shell(shape="login")` for the Python and endpoint
-  versions (two anchored lines from the endpoint venv's Python), the scheduler's listing (`sinfo -h -s` / `qstat -Q`,
-  stdout counted, no pipe) and, where hpc-bridge has a parser, the allocation listing (parsed, counted); then a full
+  left to the server, the manifest's `details` applied); then `run_shell(shape="login")` for the scheduler's listing
+  (`sinfo -h -s` / `qstat -Q`, stdout counted, no pipe) and, where hpc-bridge has a parser, the allocation listing
+  (parsed, counted); the Python and endpoint versions are the login worker's canary's (L24); then a full
   `teardown_endpoint` (L13), retried while it answers `tearing_down`. A teardown that
   does not reach `down` fails the level and is printed as a warning naming the endpoint and how to tear it down.
 - **What counts as skipped:** a host still closed after the sign-in round, `needs_preauth`, `needs_login`, and a
@@ -239,9 +268,11 @@ in `live/` names a billed call (`shape="compute"`, `confirm_spend`, `ensure_endp
    goes without them); then it runs.
 4. It keeps the results in `<root>/results/<sweep>.json`, commits to `facility-status` in its worktree
    (`<root>/facility-status`) and says what it did. Add `--push` to push at the end (a fast-forward); `--results DIR`
-   writes to a plain folder instead (no git). A commit or push that failed, or a sweep set aside (L20): `python -m
-   live.run --apply <root>/results/<sweep>.json [--push]` publishes the kept results; with `--dry-run` it only says
-   what it would commit.
+   writes to a plain folder instead (no git). Every run ends with the saved sweeps origin does not have yet, each with
+   its command (L28): `python -m live.run --apply <root>/results/<sweep>.json [--push]` publishes one; with
+   `--dry-run` it only says what it would commit.
+5. To take a facility or a route off the branch: `python -m live.run --retire FACILITY[:ROUTE] [--push]` (L25;
+   `--dry-run` says what would go).
 
 `<root>` is `hpcb-live` in the user cache (`~/Library/Caches` on macOS, `$XDG_CACHE_HOME` or `~/.cache` elsewhere), or
 `--root` / `HPC_BRIDGE_LIVE_DIR`. hpc-bridge's state for the sweep is `<root>/state` (`HPC_BRIDGE_STATE_DIR`, with

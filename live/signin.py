@@ -9,8 +9,9 @@ the round always checks the dir hpc-bridge will actually use (`hpcb_control_dir`
 not the shared one.
 
 For a master not open, the line to run is the maintainer's own plain `ssh <alias> true` when their ssh config lands its
-master in that dir (`ssh -G`: ControlMaster on, ControlPersist set, ControlPath `<dir>/%C`), else hpc-bridge's own
-pre-auth line (`preauth_argv("true")`, its master kept 24 h), which lands there whatever the config says.
+master in that dir and keeps it long enough for a sweep (`ssh -G`: ControlMaster on, ControlPersist at least 8 h by
+default, ControlPath `<dir>/%C`), else hpc-bridge's own pre-auth line (`preauth_argv("true")`, its master kept 24 h),
+which lands there whatever the config says.
 """
 from __future__ import annotations
 
@@ -22,6 +23,11 @@ from collections.abc import Callable, Mapping
 
 DEFAULT_SHARED = "~/.hpc-bridge/cm"
 PERSIST = "24h"   # the design's 24 h connections: hpc-bridge's own pre-auth line keeps a master 1 h
+# The maintainer's own `ssh <alias> true` is offered only when their config keeps its master at least this long, so a
+# sign-in cannot expire mid-sweep (review round 3); `--sign-in-min-hours` changes it.
+MIN_PERSIST_H = 8.0
+_DURATION = re.compile(r"(\d+)([smhdw]?)", re.IGNORECASE)
+_UNIT_S = {"": 1, "s": 1, "m": 60, "h": 3600, "d": 86400, "w": 604800}
 
 
 class ControlDirError(ValueError):
@@ -70,31 +76,46 @@ def is_open(host: str, cd: str) -> bool:
     return _target(host, cd).master_alive()
 
 
-def lands_plain(host: str, cd: str) -> bool:
-    """Whether the maintainer's own `ssh <host> true` leaves a master in `cd` that hpc-bridge's `<cd>/%C` finds: their
-    ssh config (`ssh -G`, local) turns ControlMaster on, keeps it (ControlPersist) and names it `<cd>/%C`."""
+def persist_seconds(value: str) -> float:
+    """ControlPersist as `ssh -G` reports it, in seconds: `yes` keeps a master until it is closed (infinite), `no` not
+    at all, a number (seconds) or a duration (`8h`, `1h30m`) that long."""
+    v = (value or "").strip().lower()
+    if v == "yes":
+        return float("inf")
+    if v in ("", "no", "false", "0"):
+        return 0.0
+    parts = _DURATION.findall(v)
+    if not parts or "".join(n + u for n, u in parts) != v:
+        return 0.0
+    return float(sum(int(n) * _UNIT_S[u] for n, u in parts))
+
+
+def lands_plain(host: str, cd: str, min_persist_h: float = MIN_PERSIST_H) -> bool:
+    """Whether the maintainer's own `ssh <host> true` leaves a master in `cd` that hpc-bridge's `<cd>/%C` finds and
+    that lasts the sweep: their ssh config (`ssh -G`, local) turns ControlMaster on, keeps it at least
+    `min_persist_h` hours (ControlPersist) and names it `<cd>/%C`."""
     from hpc_bridge.facility.remote import _ssh_config
 
     conf = _ssh_config(host)
     path = os.path.expanduser(conf.get("controlpath", ""))
     name = os.path.basename(path)
     return (conf.get("controlmaster", "no").lower() in ("auto", "autoask", "yes", "ask")
-            and conf.get("controlpersist", "no").lower() not in ("no", "false", "0", "")
+            and persist_seconds(conf.get("controlpersist", "no")) >= min_persist_h * 3600
             and bool(path) and os.path.normpath(os.path.dirname(path)) == os.path.normpath(cd)
             and (name == "%C" or bool(re.fullmatch(r"[0-9a-f]{40}", name))))
 
 
-def open_line(host: str, cd: str) -> str:
-    """The line the maintainer runs in their own terminal: their own plain ssh where it lands in `cd`, else
-    hpc-bridge's pre-auth line for `host` with `true`, its master kept 24 h."""
-    if lands_plain(host, cd):
+def open_line(host: str, cd: str, min_persist_h: float = MIN_PERSIST_H) -> str:
+    """The line the maintainer runs in their own terminal: their own plain ssh where it lands in `cd` and lasts the
+    sweep, else hpc-bridge's pre-auth line for `host` with `true`, its master kept 24 h."""
+    if lands_plain(host, cd, min_persist_h):
         return shlex.join(["ssh", host, "true"])
     argv = _target(host, cd).preauth_argv("true")
     return shlex.join(f"ControlPersist={PERSIST}" if a.startswith("ControlPersist=") else a for a in argv)
 
 
 def sign_in_round(hosts: Mapping[str, list[str]], *, control_dir: str, ask: Callable[[str], str],
-                  out: Callable[[str], None] = print) -> set[str]:
+                  out: Callable[[str], None] = print, min_persist_h: float = MIN_PERSIST_H) -> set[str]:
     """`hosts`: each MFA host the sweep will use, with what uses it (labels). Lists those whose connection is not open,
     with the line to run, asks once, checks again. Returns the hosts still closed: what uses them is skipped. Asks
     nothing when every connection is open; an answer of `skip` goes without the closed ones."""
@@ -106,7 +127,7 @@ def sign_in_round(hosts: Mapping[str, list[str]], *, control_dir: str, ask: Call
     out(f"Sign in once to each of these, in your own terminal ({len(hosts) - len(closed)} of {len(hosts)} already "
         "open). The runner never sees a password or a code:")
     for h in closed:
-        out(f"  {', '.join(hosts[h])}: {open_line(h, control_dir)}")
+        out(f"  {', '.join(hosts[h])}: {open_line(h, control_dir, min_persist_h)}")
     answer = ask("Press Enter once you have signed in (or type `skip` to go without them): ")
     still = set(closed) if answer.strip().lower() == "skip" else {h for h in closed if not is_open(h, control_dir)}
     for h in closed:

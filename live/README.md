@@ -16,6 +16,7 @@ python -m live.run --dry-run                 # the plan, and which MFA connectio
 python -m live.run [--only crux,anvil]       # sign in where asked, in your own terminal; then it runs and commits
 python -m live.run --push                    # ... and pushes facility-status at the end (a fast-forward)
 python -m live.run --apply <root>/results/<sweep>.json [--push]    # publish a kept sweep (--dry-run: say what)
+python -m live.run --retire crux:facility [--push]                  # take a facility or a route off the branch
 python -m live.recolour STATUS_DIR           # re-colour a checkout of facility-status by date (the daily workflow)
 ```
 
@@ -26,9 +27,10 @@ that stays in the local log.
 
 **Origin's `facility-status` is the source of truth.** A sweep resets its worktree to it and puts only its own results
 on top (the later sweep wins), so a result removed there by hand stays removed, and the commit always fast-forwards.
-A sweep run without `--push` is set aside by the next one, which says so; `--apply` of its kept file brings it back.
-The files on the branch are exactly what its documents imply: a route or facility dropped from the manifest leaves
-nothing behind.
+A sweep run without `--push` is set aside by the next one; every run ends by listing each saved sweep origin does not
+have yet, with the `--apply` command that publishes it. A sweep keeps every facility and route already on the branch,
+whatever this checkout's manifest lists (an older checkout never wipes a newer one's results); `--retire` is the one
+way a facility or a route leaves, and the files on the branch are always exactly what its documents imply.
 
 | File | What it is |
 |---|---|
@@ -44,14 +46,14 @@ nothing behind.
 
 **The runner shares your open SSH sign-ins.** Its hpc-bridge keeps its sockets in `~/.hpc-bridge/cm`, where your ssh
 config keeps your MFA facilities' masters (`HPC_BRIDGE_SSH_CONTROL_DIR`; `--ssh-control-dir` names another dir), so a
-connection you already opened is used, and for one that is not open the runner prints your own `ssh <alias> true` (or,
-where your ssh config puts that master elsewhere, hpc-bridge's pre-auth line for the same dir). A teardown never closes
-a shared master. hpc-bridge from before PR #322 ignores the setting and keeps its sockets in the runner's state dir:
+connection you already opened is used, and for one that is not open the runner prints your own `ssh <alias> true` when
+your ssh config keeps that master there at least 8 h (`--sign-in-min-hours`), else hpc-bridge's pre-auth line for the
+same dir, kept 24 h, so no sign-in expires mid-sweep. A teardown never closes a shared master. hpc-bridge from before PR #322 ignores the setting and keeps its sockets in the runner's state dir:
 the runner says so, and its sign-in lines then open masters there.
 
-Ctrl-C stops a sweep after the route in flight, whose teardown still runs: while a teardown runs, the terminal's Ctrl-C
-is off (so its ssh is not killed with the runner; `kill <pid>` from another terminal still stops it). What finished is
-written. Everything else the runner keeps is under `<root>` (`hpcb-live` in your user cache, or `--root` /
+Ctrl-C stops a sweep after the route in flight, whose teardown still runs: while a teardown runs, the runner reads
+the terminal itself, so its ssh is not killed with it, and a Ctrl-C typed then stops the sweep once the teardown is
+done (Ctrl-\ still quits at once). A run in the background leaves the terminal alone. What finished is written. Everything else the runner keeps is under `<root>` (`hpcb-live` in your user cache, or `--root` /
 `HPC_BRIDGE_LIVE_DIR`; never inside `~/.hpc-bridge`): hpc-bridge's state and plugin data (`HPC_BRIDGE_STATE_DIR`,
 `CLAUDE_PLUGIN_DATA`), the `facility-status` worktree, each sweep's results and its raw log (local only).
 

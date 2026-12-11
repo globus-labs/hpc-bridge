@@ -13,8 +13,10 @@ a worktree of its own that the runner creates and reuses — never the checkout 
 """
 from __future__ import annotations
 
+import json
 import subprocess
 from pathlib import Path
+from typing import Any
 
 from live import status
 
@@ -90,6 +92,23 @@ def sync(repo: Path, wt: Path, *, fetch: bool = True) -> int:
     _git(wt, "reset", "--quiet", "--hard", REMOTE_REF)
     _git(wt, "clean", "-f", "-d", "-q")
     return ahead
+
+
+def origin_docs(repo: Path) -> list[dict[str, Any]] | None:
+    """origin's facility documents as last fetched (read-only: no fetch, no worktree), or None when origin has no
+    branch (as far as this clone knows)."""
+    if not _has(repo, REMOTE_REF):
+        return None
+    listed = _git(repo, "ls-tree", "--name-only", f"{REMOTE_REF}:{status.FACILITIES_DIR}", check=False)
+    docs = []
+    for name in listed.stdout.split() if listed.returncode == 0 else []:
+        if name.endswith(".json"):
+            shown = _git(repo, "show", f"{REMOTE_REF}:{status.FACILITIES_DIR}/{name}", check=False)
+            try:
+                docs.append(json.loads(shown.stdout))
+            except ValueError:
+                continue
+    return docs
 
 
 def commit(wt: Path, message: str) -> bool:

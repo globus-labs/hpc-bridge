@@ -91,10 +91,12 @@ def route_badge(route_doc: dict[str, Any], route: str, today: dt.date) -> dict[s
 def facility_doc(fid: str, name: str, routes: list[str] | tuple[str, ...], levels: list[str] | tuple[str, ...],
                  order: int, old: dict[str, Any] | None = None) -> dict[str, Any]:
     """A facility's document with the manifest's facts (its name, order, routes and levels, refreshed every sweep) and
-    the results `old` holds for those routes. A route the manifest no longer lists is dropped with its results."""
+    every result `old` holds — for a route this manifest no longer lists too (a sweep from an older checkout must not
+    wipe a newer one's results; review round 3): a route leaves only by `--retire`."""
     old_routes = (old or {}).get("routes", {})
-    return {"schema": SCHEMA, "id": fid, "name": name, "order": order, "levels": list(levels),
-            "routes": {r: copy.deepcopy(old_routes.get(r, {})) for r in routes}}
+    kept = {r: copy.deepcopy(old_routes.get(r, {})) for r in routes}
+    kept.update({r: copy.deepcopy(v) for r, v in old_routes.items() if r not in kept})
+    return {"schema": SCHEMA, "id": fid, "name": name, "order": order, "levels": list(levels), "routes": kept}
 
 
 def merge(doc: dict[str, Any], route: str, level: str, result: dict[str, Any]) -> dict[str, Any]:
@@ -221,13 +223,19 @@ def rebuild(status_dir: Path, today: dt.date, docs: list[dict[str, Any]] | None 
     changed: list[str] = []
     if docs is None:
         docs = load_docs(status_dir)
+        if not docs:   # nothing on the branch yet (the daily workflow before the first sweep): nothing to do
+            return changed
     else:
         keep = {f"{FACILITIES_DIR}/{d['id']}.json" for d in docs}
         for d in docs:
             if write_text(status_dir / FACILITIES_DIR / f"{d['id']}.json", dumps(d)):
                 changed.append(f"{FACILITIES_DIR}/{d['id']}.json")
         changed += _delete_others(status_dir, FACILITIES_DIR, keep)
-    if not docs:
+    if not docs:   # every facility retired: no badge, no matrix
+        changed += _delete_others(status_dir, BADGES_DIR, set())
+        if (status_dir / STATUS_FILE).is_file():
+            (status_dir / STATUS_FILE).unlink()
+            changed.append(STATUS_FILE)
         return changed
     badges = set()
     for doc in docs:

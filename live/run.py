@@ -32,10 +32,12 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import copy
 import datetime as dt
 import json
 import os
 import re
+import shlex
 import subprocess
 import sys
 import tomllib
@@ -292,12 +294,13 @@ def write_log(root: Path, sweep_id: str, done: Sequence[tuple[Planned, Outcome]]
 
 def build_docs(facilities: Sequence[Facility], base: list[dict[str, Any]],
                records: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Every manifest facility's document: the manifest's facts, the results `base` holds for its routes, and the
-    records merged in, the later sweep winning. The set of documents is the manifest's: a facility it no longer lists
-    has none (and `status.rebuild` deletes its files)."""
-    old = {d["id"]: d for d in base}
-    by = {f.id: status.facility_doc(f.id, f.name, [r.name for r in f.routes], f.levels, f.order, old=old.get(f.id))
-          for f in facilities}
+    """Every document `base` holds, known to this checkout's manifest or not (a sweep from an older checkout must not
+    wipe a newer one's facilities; review round 3), each manifest facility's refreshed with the manifest's facts (and
+    made when new), then the records merged in, the later sweep winning. A facility or route leaves only by
+    `--retire` (`retire`)."""
+    by = {d["id"]: d for d in base}
+    for f in facilities:
+        by[f.id] = status.facility_doc(f.id, f.name, [r.name for r in f.routes], f.levels, f.order, old=by.get(f.id))
     for r in records:
         if r["facility"] in by:
             by[r["facility"]] = status.merge(by[r["facility"]], r["route"], r["level"], r["result"])
@@ -314,11 +317,7 @@ def publish(out_dir: Path, *, worktree: bool, facilities: Sequence[Facility], re
     kept = f" The results are kept in {saved}." if saved else ""
     try:
         if worktree:
-            aside = branch.sync(REPO, out_dir)
-            if aside:
-                out(f"facility-status: {aside} local commit(s) origin does not have were set aside (origin is the "
-                    f"source of truth). Their results are kept in {results_dir or 'the runner’s results folder'}: "
-                    "`python -m live.run --apply <one of them>` brings one back.")
+            _synced(out_dir, results_dir, out)
         base = status.load_docs(out_dir)
         docs = build_docs(facilities, base, records)
         problems = [x for d in docs for x in public.doc_problems(d, f"facilities/{d['id']}.json")]
@@ -345,6 +344,139 @@ def publish(out_dir: Path, *, worktree: bool, facilities: Sequence[Facility], re
         out(f"facility-status: {exc}.{kept} Publish them with `python -m live.run --apply <that file> [--push]` "
             "once git is sorted out.")
         return EXIT_GIT
+
+
+def _synced(out_dir: Path, results_dir: Path | None, out: Callable[[str], None] = print) -> None:
+    """The worktree reset to origin's branch (the source of truth), saying what it set aside."""
+    aside = branch.sync(REPO, out_dir)
+    if aside:
+        out(f"facility-status: {aside} local commit(s) origin does not have were set aside (origin is the source of "
+            f"truth). Their results are kept in {results_dir or 'the runner’s results folder'}: the list below says "
+            "how to publish each.")
+
+
+def _changes(by: dict[str, dict[str, Any]], r: dict[str, Any]) -> bool:
+    """Whether one kept record would change origin's documents `by` (the later sweep winning)."""
+    doc = by.get(r["facility"])
+    if doc is None:
+        return True
+    before = doc.get("routes", {}).get(r["route"], {}).get(r["level"], {})
+    return status.merge(doc, r["route"], r["level"], r["result"])["routes"][r["route"]][r["level"]] != before
+
+
+def pending_saved(root: Path, origin: list[dict[str, Any]] | None) -> list[tuple[str, Path]]:
+    """Every sweep kept in `<root>/results` whose results origin does not have yet: one that would change origin's
+    documents if applied (all of them while origin has no branch). Sorted by sweep."""
+    by = {d["id"]: d for d in origin or []}
+    out = []
+    for p in sorted((root / "results").glob("*.json")) if (root / "results").is_dir() else []:
+        try:
+            sweep_id, records = load_records(p)
+        except (OSError, ValueError):
+            continue
+        if origin is None or any(_changes(by, r) for r in records):
+            out.append((sweep_id, p))
+    return out
+
+
+def print_pending(root: Path, out: Callable[[str], None] = print) -> None:
+    """Review round 3: a sweep set aside is easy to lose. Each saved sweep origin does not have yet, with the exact
+    command that publishes it (origin as last fetched; read-only)."""
+    pending = pending_saved(root, branch.origin_docs(REPO))
+    if not pending:
+        return
+    out(f"Saved sweeps origin does not have yet (kept in {root / 'results'}; one of a retired facility can be "
+        "deleted there). Publish each with:")
+    for sweep_id, path in pending:
+        out(f"  {sweep_id}: python -m live.run --apply {shlex.quote(str(path))} --push")
+
+
+def _then_pending(code: int, a: argparse.Namespace, root: Path) -> int:
+    """`code`, after the list of saved sweeps origin does not have (every run on facility-status ends with it)."""
+    if a.results is None:
+        print_pending(root)
+    return code
+
+
+def _retire_targets(values: Sequence[str]) -> list[tuple[str, str | None]]:
+    out = []
+    for v in values:
+        fid, _, route = v.partition(":")
+        if not public.ID.fullmatch(fid) or (route and route not in status.ROUTES):
+            raise ValueError(v)
+        out.append((fid, route or None))
+    return out
+
+
+def _retire_in(docs: list[dict[str, Any]], targets: Sequence[tuple[str, str | None]],
+               ) -> tuple[list[dict[str, Any]], list[str]]:
+    """`docs` without the retired facilities and routes, and the targets that are not there."""
+    by = {d["id"]: copy.deepcopy(d) for d in docs}
+    missing = []
+    for fid, route in targets:
+        doc = by.get(fid)
+        if doc is None or (route and route not in doc.get("routes", {})):
+            missing.append(f"{fid}:{route}" if route else fid)
+        elif route:
+            del doc["routes"][route]
+        else:
+            del by[fid]
+    return sorted(by.values(), key=lambda d: (d.get("order", 0), d["id"])), missing
+
+
+def retire(a: argparse.Namespace, root: Path, clock: Callable[[], dt.datetime]) -> int:
+    """`--retire FACILITY[:ROUTE]`: the one way a facility or a route leaves facility-status (review round 3): its
+    results, its document (or the route in it) and its badges go, on top of origin's branch; nothing else changes. A
+    sweep from any checkout keeps every document and route there. `--dry-run` says what would go (against origin as
+    last fetched) and touches nothing."""
+    try:
+        targets = _retire_targets(a.retire)
+    except ValueError as exc:
+        print(f"--retire {exc}: give FACILITY or FACILITY:ROUTE (routes: {', '.join(status.ROUTES)})")
+        return EXIT_REFUSED
+    labels = ", ".join(f"{f}:{r}" if r else f for f, r in targets)
+    if a.dry_run:
+        base = status.load_docs(a.results) if a.results is not None else branch.origin_docs(REPO)
+        _docs, missing = _retire_in(base or [], targets)
+        if missing:
+            print(f"--retire: not on facility-status (as last fetched): {', '.join(missing)}")
+            return EXIT_REFUSED
+        print(f"--retire --dry-run: would remove {labels} (results, documents and badges). Nothing was written, "
+              "committed or pushed.")
+        return EXIT_OK
+    if a.results is None:
+        try:
+            out_dir = branch.prepare(REPO, root / "facility-status")
+            _synced(out_dir, root / "results")
+        except branch.BranchError as exc:
+            print(f"facility-status: {exc}")
+            return EXIT_GIT
+    else:
+        out_dir = a.results
+    docs, missing = _retire_in(status.load_docs(out_dir), targets)
+    if missing:
+        print(f"--retire: not on facility-status: {', '.join(missing)}. Nothing was changed.")
+        return EXIT_REFUSED
+    if a.results is None:
+        status.write_text(out_dir / "README.md", status.BRANCH_README)
+    status.rebuild(out_dir, clock().astimezone(dt.UTC).date(), docs=docs)
+    problems = public.check_tree(out_dir)
+    if problems:
+        print(f"The allow-list refused the public files ({'; '.join(problems[:5])}). Nothing was committed.")
+        return EXIT_PUBLIC
+    if a.results is not None:
+        print(f"retired {labels} in {out_dir} (no git: nothing committed)")
+        return EXIT_OK
+    try:
+        committed = branch.commit(out_dir, f"retire: {labels}")
+        if a.push and committed:
+            branch.push(out_dir)
+    except branch.BranchError as exc:
+        print(f"facility-status: {exc}")
+        return EXIT_GIT
+    print(f"facility-status: retired {labels}" + ("; pushed" if a.push and committed else
+                                                  "; not pushed (--push pushes)" if committed else "; nothing changed"))
+    return EXIT_OK
 
 
 def load_records(path: Path) -> tuple[str, list[dict[str, Any]]]:
@@ -377,6 +509,12 @@ def _parser() -> argparse.ArgumentParser:
     ap.add_argument("--ssh-control-dir", default=None, metavar="DIR",
                     help="the SSH sign-ins to share: where your ssh config keeps your MFA facilities' masters "
                          f"(default: HPC_BRIDGE_SSH_CONTROL_DIR, else {signin.DEFAULT_SHARED})")
+    ap.add_argument("--retire", action="append", default=[], metavar="FACILITY[:ROUTE]",
+                    help="remove a facility, or one route of it, from facility-status on purpose (repeatable; "
+                         "instead of sweeping): the only way one leaves")
+    ap.add_argument("--sign-in-min-hours", type=float, default=signin.MIN_PERSIST_H, metavar="H",
+                    help="offer your own `ssh <alias> true` only where your ssh config keeps its master at least this "
+                         f"long (default {signin.MIN_PERSIST_H:g}); else hpc-bridge's 24 h line")
     ap.add_argument("--manifest", type=Path, default=manifest.MANIFEST, help=argparse.SUPPRESS)
     ap.add_argument("--local", type=Path, default=manifest.LOCAL, help=argparse.SUPPRESS)
     return ap
@@ -412,8 +550,13 @@ def main(argv: list[str] | None = None, *, ask: Callable[[str], str] = input,
     except ManifestError as exc:
         print(f"manifest: {exc}")
         return EXIT_REFUSED
+    if a.retire and a.apply is not None:
+        print("--retire and --apply: one at a time.")
+        return EXIT_REFUSED
+    if a.retire:
+        return _then_pending(retire(a, root, clock), a, root)
     if a.apply is not None:
-        return apply_saved(a, root, facilities, clock)
+        return _then_pending(apply_saved(a, root, facilities, clock), a, root)
     only = [x.strip() for x in a.only.split(",") if x.strip()]
     unknown = sorted(set(only) - {f.id for f in facilities})
     if unknown:
@@ -439,7 +582,8 @@ def main(argv: list[str] | None = None, *, ask: Callable[[str], str] = input,
             print(f"Sign-in round (MFA), on the SSH sign-ins in {cd}:")
         for h, labels in hosts.items():
             print(f"  {', '.join(labels)}: open" if signin.is_open(h, cd) else
-                  f"  {', '.join(labels)}: not open; to open it: {signin.open_line(h, cd)}")
+                  f"  {', '.join(labels)}: not open; to open it: "
+                  f"{signin.open_line(h, cd, a.sign_in_min_hours)}")
         print("--dry-run: nothing remote was touched.")
         return EXIT_OK
     if globus_login_required():
@@ -453,8 +597,10 @@ def main(argv: list[str] | None = None, *, ask: Callable[[str], str] = input,
         except branch.BranchError as exc:
             print(f"facility-status: {exc}. Nothing was run.")
             return EXIT_REFUSED
+        if a.push:   # before a push: what earlier sweeps left unpublished (review round 3)
+            print_pending(root)
     try:
-        closed = signin.sign_in_round(hosts, control_dir=cd, ask=ask)
+        closed = signin.sign_in_round(hosts, control_dir=cd, ask=ask, min_persist_h=a.sign_in_min_hours)
     except (KeyboardInterrupt, EOFError):
         print("\nInterrupted before the sweep: nothing was run.")
         return EXIT_INTERRUPTED
@@ -490,10 +636,10 @@ def main(argv: list[str] | None = None, *, ask: Callable[[str], str] = input,
     print(f"sweep {sweep_id}: {summary}{' (interrupted)' if progress.interrupted else ''}. Results kept in {saved}; "
           f"the raw log (local only) in {log}")
     if code:
-        return code
+        return _then_pending(code, a, root)
     if progress.interrupted:
-        return EXIT_INTERRUPTED
-    return EXIT_FAILED if counts["failed"] else EXIT_OK
+        return _then_pending(EXIT_INTERRUPTED, a, root)
+    return _then_pending(EXIT_FAILED if counts["failed"] else EXIT_OK, a, root)
 
 
 def apply_saved(a: argparse.Namespace, root: Path, facilities: Sequence[Facility],
@@ -520,6 +666,8 @@ def apply_saved(a: argparse.Namespace, root: Path, facilities: Sequence[Facility
         except branch.BranchError as exc:
             print(f"facility-status: {exc}")
             return EXIT_GIT
+        if a.push:
+            print_pending(root)
     else:
         out_dir = a.results
     today = clock().astimezone(dt.UTC).date()
