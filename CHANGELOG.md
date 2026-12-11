@@ -8,10 +8,12 @@ installed plugin only when that version changes); git tags mark releases.
 ### Fixed
 - **`HPC_BRIDGE_SSH_CONTROL_DIR` refuses what ssh or a neighbour could turn against it** (`config._named_control_dir`,
   `_unsafe_parent`; proof `tests/test_ssh_control_dir.py`, red on 0ec1ed1 — review of #322). Old → new: a path with
-  whitespace or `%` passed (ssh then split it, or expanded `%h`… into another dir), the length was counted in
-  characters, a dir under a parent others could write passed (they could swap ours for their own), and the agentic
-  harness's tests inherited the setting → each is refused with the reason, the length is in bytes, and both conftests
-  drop it.
+  whitespace, a quote or `%` passed (ssh then split it, refused it, or expanded `%h`… into another dir), the length
+  was counted in characters, a dir under a parent others could write passed (they could swap ours for their own) —
+  also through a symlinked ancestor, judged by the link's own dir — and the agentic harness's tests inherited the
+  setting → each is refused with the reason, judged where the path really leads; the length is in bytes; every dir
+  hpc-bridge makes on the way is 0700 (`os.makedirs` had made parents 0775 under a umask of 002, which the next call
+  refused); both conftests drop it. A dir YOU made under a group-writable parent is refused: `chmod g-w` it.
 
 ### Added
 - **`HPC_BRIDGE_SSH_CONTROL_DIR`: the SSH sockets apart from the state** (`config._named_control_dir`; proof

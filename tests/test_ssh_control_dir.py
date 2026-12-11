@@ -58,7 +58,34 @@ def test_a_value_that_cannot_serve_is_refused_never_replaced(tmp_path, monkeypat
         config._control_settings()
 
 
-@pytest.mark.parametrize(("name", "why"), [("a b", "space"), ("a%hb", "%"), ("a\tb", "space")])
+def test_dirs_our_first_call_made_pass_our_second_under_a_group_writable_umask(tmp_path, monkeypatch):
+    # review of #323: os.makedirs made the missing parents 0777 & ~umask (0775 under Debian's umask 002), and the
+    # next call refused them as "writable by others" — every dir hpc-bridge makes on the way is the user's alone
+    monkeypatch.setenv(VAR, str(tmp_path / "fresh" / "inner" / "cm"))
+    old = os.umask(0o002)
+    try:
+        assert config._control_settings()[0] == str(tmp_path / "fresh" / "inner" / "cm")
+        assert config._control_settings()[0] == str(tmp_path / "fresh" / "inner" / "cm")   # the second call too
+    finally:
+        os.umask(old)
+    for d in (tmp_path / "fresh", tmp_path / "fresh" / "inner"):
+        assert stat.S_IMODE(os.stat(d).st_mode) == 0o700, d
+
+
+def test_a_symlinked_ancestor_is_judged_by_where_it_leads(tmp_path, monkeypatch):
+    # review of #323: `safe/link -> shared/real` with `shared` world-writable; the walk had stat-ed the path as
+    # written and passed it. The usual HPC layout (~/proj -> /project/<group>/…) makes this real.
+    (tmp_path / "shared" / "real").mkdir(parents=True)
+    os.chmod(tmp_path / "shared", 0o777)
+    (tmp_path / "safe").mkdir()
+    os.symlink(tmp_path / "shared" / "real", tmp_path / "safe" / "link")
+    monkeypatch.setenv(VAR, str(tmp_path / "safe" / "link" / "cm"))
+    with pytest.raises(ValueError, match="writable by others"):
+        config._control_settings()
+
+
+@pytest.mark.parametrize(("name", "why"), [("a b", "space"), ("a%hb", "%"), ("a\tb", "space"), ('a"b', "quote"),
+                                           ("a'b", "quote")])
 def test_a_value_ssh_cannot_take_as_a_control_path_is_refused(tmp_path, monkeypatch, name, why):
     # review of #322: ssh reads a ControlPath with a space as extra arguments (every ssh then fails), and expands `%h`,
     # `%u`… inside it (the socket would land in another dir): a clear refusal instead
