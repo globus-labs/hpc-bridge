@@ -3566,8 +3566,10 @@ async def _finish_teardown(app: AppCtx, eid: str, *, fac=None) -> EndpointStatus
                          if report.get("credentials_unknown") else "no token store of ours was removed")
                 # never closed (hpc-bridge borrows it: the user's terminal or another session may ride it), and said
                 # so — an agent left to guess told the user something false about their machine (live 2026-09-04)
-                ssh = (f"; the shared SSH connection was left open for anything still using it (your terminal, "
-                       f"another session): ssh closes it once idle — to close it now: `{report['ssh_kept']}`"
+                # the command is the USER's: an agent that ran it would end the user's sign-in itself (review)
+                ssh = (f"; the shared SSH connection was left open for anything still using it (the user's terminal, "
+                       f"another session) — never close it yourself; if the user wants it closed now, they run "
+                       f"`{report['ssh_kept']}` in their own terminal"
                        if report.get("ssh_kept") else "")
                 notice = f"endpoint fully torn down ({released}; {deleted}; {creds}{ssh})"
                 if report.get("record_error"):   # the login node's work is done; only the local record is stale

@@ -113,10 +113,11 @@ address pin (or any pin) is a ROUTE to a node; it does not say which node a conn
   ControlMaster: the user's own terminal, another session or a sweep may ride the same socket — an ALCF alias's
   `ControlPath` is hpc-bridge's `cm` dir on purpose, so the user's `ssh crux` IS hpc-bridge's connection — and a
   teardown that closed it ended the user's MFA sign-in (Crux, 2026-12-10; on Perlmutter a closed master had needed a
-  fresh MFA login, 2026-12-02). ssh's `ControlPersist` closes it once nothing has used it for its idle time (60 s for
-  one hpc-bridge opened, `HPC_BRIDGE_SSH_CONTROL_PERSIST`; the user's own config's for theirs). The report's
+  fresh MFA login, 2026-12-02). Its own `ControlPersist` ends it: 60 s idle for one hpc-bridge's ssh opened
+  (`HPC_BRIDGE_SSH_CONTROL_PERSIST`), an hour for one the sign-in command opened (`preauth_argv`), the user's own
+  config's for theirs. The report's
   `ssh_kept` is the command that closes it now (`ssh -O exit …`, "" with multiplexing off), and the `down` notice
-  says the connection was left open and gives it.
+  says the connection was left open and gives it as the user's to run (an agent that ran it would end the sign-in).
 
 Tests: `tests/test_teardown_wrong_login_node.py` (a hermetic two-node pool on one shared home: each ssh runs as a local
 shell on the node its connection lands on). Live tier: the scripted cell `lb_login_teardown` (fake `site` under the

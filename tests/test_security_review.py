@@ -500,7 +500,9 @@ async def test_teardown_tool_notice_reflects_the_report(monkeypatch):
                            # the connection the teardown used is left open, never closed (2026-12-11): the notice
                            # says so, with how to close it now
                            ({"deleted": True, "credentials_wiped": True, "ssh_kept": "ssh -O exit -- h.example.edu"},
-                            ("deleted", "shared SSH connection was left open", "ssh -O exit -- h.example.edu"))):
+                            # the command is the user's: an agent that ran it would end the user's sign-in (review)
+                            ("deleted", "shared SSH connection was left open", "never close it yourself",
+                             "they run `ssh -O exit -- h.example.edu` in their own terminal"))):
         class _F(FakeFacility):
             async def teardown(self, eid, *, wipe_credentials=False, _r=report):
                 return _r

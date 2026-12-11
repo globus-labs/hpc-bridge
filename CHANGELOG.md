@@ -13,8 +13,9 @@ installed plugin only when that version changes); git tags mark releases.
   on hpc-bridge's ControlMaster, assuming the connection was its own; but the user's terminal, another session or a
   sweep may ride the same socket (an ALCF alias's `ControlPath` is hpc-bridge's `cm` dir on purpose), so a teardown on
   Crux ended the user's MFA sign-in and the next contact needed a fresh passcode (2026-12-10) → hpc-bridge borrows
-  the connection and never closes it: ssh's `ControlPersist` closes it once idle (60 s for one hpc-bridge opened),
-  and the `down` notice says it was left open, with the command that closes it now. The teardown report's
+  the connection and never closes it: its own `ControlPersist` ends it (60 s idle for one hpc-bridge's ssh opened,
+  an hour for one the sign-in command opened, the user's config's for theirs), and the `down` notice says it was
+  left open, with the command that closes it now — the user's to run, never the agent's. The teardown report's
   `ssh_closed` / `ssh_closed_to` became `ssh_kept`.
 
 ## 0.1.35 — 2026-12-10 — a block as long as the work needs; a job carries the facility's own directives
