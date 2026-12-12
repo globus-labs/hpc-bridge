@@ -1,6 +1,5 @@
 <p align="center">
-  <a href="https://github.com/globus-labs/hpc-bridge/blob/facility-status/STATUS.md"><img src="https://raw.githubusercontent.com/globus-labs/hpc-bridge/facility-status/tile.svg" alt="hpc-bridge: the HPC facilities it has been tested on — click for details" width="640"></a><br>
-  <sub><a href="https://github.com/globus-labs/hpc-bridge/blob/facility-status/STATUS.md">What these mean</a></sub>
+  <a href="https://github.com/globus-labs/hpc-bridge/blob/facility-status/STATUS.md"><img src="https://raw.githubusercontent.com/globus-labs/hpc-bridge/facility-status/tile.svg" alt="hpc-bridge: the HPC facilities it has been tested on — click for details" width="640"></a>
 </p>
 
 <p align="center"><b>Drive a supercomputer from your coding agent.</b><br>
