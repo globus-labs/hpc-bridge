@@ -5,6 +5,25 @@ installed plugin only when that version changes); git tags mark releases.
 
 ## Unreleased
 
+### Changed
+- **The README opens with a tile the live runner draws: the facilities hpc-bridge was tested on, one link to their
+  status page** (vault `Planned/Live facility testing.md`, decision L33; `live/tile.py`, `live/status.py`,
+  `live/public.py`, `live/manifest.py`, `live/facilities.yaml`; proof `tests/test_live_runner.py`, red on 13aece0).
+  Old → new: a wordmark image, then a "Where it runs" table of shields badges, one per passing route, written by hand
+  on `main` → one image, `tile.svg` on `facility-status` (stdlib only, redrawn by the daily workflow as results age):
+  hpc-bridge's wordmark over one pill per facility with a route passing, each with three depth chevrons (the deepest
+  level passed lit), its short name, and a dot (the facility's own endpoint) or a block cursor (your own endpoint over
+  SSH) per route — solid within 30 days, darker within 90, hollow when older, a coral ✕ when the last check failed,
+  dashed when not checked yet. System fonts with every text run's width fixed, `role="img"` with a title that says
+  each state in words, nothing external. It links to a new `STATUS.md`: the tile, a key, then per facility A to Z a
+  row per route and level checked (when, the result, what it proved), `connect to <name>` to try it, what each route
+  needs, and the levels not checked yet; a footer with the hpc-bridge version of the latest results. **Format
+  change:** facility documents are schema 2, carrying the manifest's `short`, `org` and per-route `needs` lines (each
+  manifest facility now gives one reviewed line per route; the allow-list publishes no other), so the tile and page
+  are drawn from the branch alone; `badges/*.json` is no longer generated, a rebuild deletes it and the allow-list
+  refuses it. Run `python -m live.run --apply <latest saved sweep> --push` once to bring the branch's documents up to
+  date (the results are kept).
+
 ### Added
 - **NERSC Perlmutter, ALCF Aurora and ALCF Sophia join the registry seeds, each with one route: your own endpoint
   over SSH** (`src/hpc_bridge/catalog/seed/nersc-perlmutter.yaml`, `alcf-aurora.yaml`, `alcf-sophia.yaml`; proofs
@@ -79,7 +98,7 @@ installed plugin only when that version changes); git tags mark releases.
   `~/.hpc-bridge`), and so are its endpoints' names and titles (`hpc-bridge-live-…`), so a sweep never reattaches to,
   or tears down, the maintainer's own endpoint. Per-user settings live in the gitignored `live/facilities.local.yaml`.
   The README gains "Where it runs": the routes whose check passed (15 on 10 facilities in the first sweeps,
-  2026-12-11/12), each added once a sweep passes it. Nothing in stage 1 bills (tested at run time); `runs` and `full` come with stage 2.
+  2026-12-11/12), each added once a sweep passes it (replaced by the tile before release: see Changed). Nothing in stage 1 bills (tested at run time); `runs` and `full` come with stage 2.
 - **`HPC_BRIDGE_SSH_CONTROL_DIR`: the SSH sockets apart from the state** (`config._named_control_dir`; proof
   `tests/test_ssh_control_dir.py`, red on 9f17e81). Old → new: the ControlMaster sockets always lived in
   `<state dir>/cm`, so a process with a state dir of its own (the live facility runner) could not ride the user's

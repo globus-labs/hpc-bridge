@@ -4,13 +4,20 @@ its evidence holds only the keys below with values that match each one's strict 
 `^\\d+(\\.\\d+){0,2}$`, counts as ints, phases and statuses from hpc-bridge's own literals), and nothing hpc-bridge or
 a facility printed is ever copied in. What it said stays in the runner's local logs.
 
-`check_tree` is the gate before any commit: every file on the branch is checked (a facility document, a badge, the
-STATUS.md and README.md that are drawn from them and nothing else); one that fails stops the commit. Stdlib only.
+The text a facility document carries besides its results — its name, short name and `org`, and each route's needs
+line (`NEEDS`: one line, no markup, address, path or link) — comes from the committed manifest, which a review reads;
+given the manifest's lines, `check_tree` requires every needs line published to be the manifest's own.
+
+`check_tree` is the gate before any commit: every file on the branch is checked (a facility document, and the tile,
+STATUS.md and README.md drawn from them; nothing else, an old badge's JSON included); one that fails stops the commit.
+Stdlib only.
 """
 from __future__ import annotations
 
+import datetime as dt
 import json
 import re
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
@@ -18,11 +25,12 @@ from live import status
 
 DATE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 SWEEP = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
-VERSION = re.compile(r"^\d+(\.\d+){0,2}$")   # three parts at most: a whole IPv4 is never a version
+VERSION = status.VERSION   # three parts at most: a whole IPv4 is never a version
 COMMIT = re.compile(r"^[0-9a-f]{7,40}$")
 CLASSNAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,63}$")
 ID = re.compile(r"^[a-z0-9][a-z0-9-]{0,39}$")
-NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 .()+-]{0,59}$")
+NAME = status.NAME     # a facility's name, short name and org
+NEEDS = status.NEEDS   # a route's needs line
 
 OTHER = "other"   # what an answer outside the lists below is recorded as
 # hpc-bridge's own literals (ConnectFacilityResult.phase, ShellOutcome.phase, EndpointStatus.status): a test holds
@@ -223,21 +231,47 @@ def record_problems(r: Any, where: str) -> list[str]:
     return out + entry_problems(res, where)
 
 
-def doc_problems(doc: Any, where: str) -> list[str]:
-    if not isinstance(doc, dict) or set(doc) != {"schema", "id", "name", "order", "levels", "routes"}:
-        return [f"{where}: a facility document holds schema, id, name, order, levels and routes only"]
+DOC_KEYS = frozenset({"schema", "id", "name", "short", "org", "order", "levels", "routes", "needs"})
+
+
+def needs_problems(needs: Any, routes: Any, where: str, allowed: Mapping[str, str] | None = None) -> list[str]:
+    """What is wrong with a document's needs lines (route -> one line, for routes it has): each must be a line the
+    allow-list can publish and, given `allowed` (the manifest's lines for this facility), the manifest's own."""
+    if not isinstance(needs, dict):
+        return [f"{where}: a needs line per route (route -> line)"]
+    out = []
+    for route, line in needs.items():
+        if not (isinstance(routes, dict) and route in routes):
+            out.append(f"{where}: {route!r} is not a route of this facility")
+        elif not (isinstance(line, str) and NEEDS.fullmatch(line)):
+            out.append(f"{where} {route}: not a line the allow-list can publish ({NEEDS.pattern})")
+        elif allowed is not None and allowed.get(route) != line:
+            out.append(f"{where} {route}: not the manifest's line for this facility and route")
+    return out
+
+
+def doc_problems(doc: Any, where: str, needs: Mapping[str, str] | None = None) -> list[str]:
+    """What is wrong with one facility document. `needs`: the manifest's needs lines for this facility, when the
+    caller has the manifest (each line published must then be one of them); without, a line's shape alone is
+    checked."""
+    if not isinstance(doc, dict) or set(doc) != DOC_KEYS:
+        return [f"{where}: a facility document holds {', '.join(sorted(DOC_KEYS))} only"]
     out = []
     if doc["schema"] != status.SCHEMA:
         out.append(f"{where}: schema")
     if not (isinstance(doc["id"], str) and ID.fullmatch(doc["id"])):
         out.append(f"{where}: id")
-    if not (isinstance(doc["name"], str) and NAME.fullmatch(doc["name"])):
-        out.append(f"{where}: name")
+    for key in ("name", "short"):
+        if not (isinstance(doc[key], str) and NAME.fullmatch(doc[key])):
+            out.append(f"{where}: {key}")
+    if doc["org"] is not None and not (isinstance(doc["org"], str) and NAME.fullmatch(doc["org"])):
+        out.append(f"{where}: org")
     if not _int(doc["order"]):
         out.append(f"{where}: order")
     if not (isinstance(doc["levels"], list) and set(doc["levels"]) <= set(status.LEVELS)):
         out.append(f"{where}: levels")
     routes = doc["routes"]
+    out += needs_problems(doc["needs"], routes, f"{where} needs", needs)
     if not isinstance(routes, dict) or set(routes) - set(status.ROUTES):
         return [*out, f"{where}: routes"]
     for route, levels in routes.items():
@@ -247,18 +281,6 @@ def doc_problems(doc: Any, where: str) -> list[str]:
         for lv, e in levels.items():
             out += entry_problems(e, f"{where} {route} {lv}")
     return out
-
-
-_MESSAGE = re.compile(r"^((connects|runs|full) · \d{4}-\d{2}-\d{2}|failed · \d{4}-\d{2}-\d{2}|not yet run)$")
-
-
-def badge_problems(b: Any, where: str) -> list[str]:
-    if not isinstance(b, dict) or set(b) != {"schemaVersion", "label", "message", "color", "cacheSeconds"}:
-        return [f"{where}: a badge holds schemaVersion, label, message, color and cacheSeconds only"]
-    ok = (b["schemaVersion"] == 1 and b["label"] in status.ROUTES and isinstance(b["message"], str)
-          and bool(_MESSAGE.fullmatch(b["message"])) and b["color"] in {"brightgreen", "yellow", "lightgrey", "red"}
-          and b["cacheSeconds"] == status.CACHE_SECONDS)
-    return [] if ok else [f"{where}: a field is outside the badge's schema"]
 
 
 def within(doc: Any, origin: Any) -> bool:
@@ -273,51 +295,43 @@ def within(doc: Any, origin: Any) -> bool:
             and all(r in theirs and routes[r] == theirs[r] for r in routes))
 
 
-def check_tree(d: Path, origin: list[dict[str, Any]] | None = None) -> list[str]:
+def check_tree(d: Path, origin: list[dict[str, Any]] | None = None, *, today: dt.date,
+               needs: Mapping[str, Mapping[str, str]] | None = None) -> list[str]:
     """Every problem with the public files under `d` (a checkout of facility-status, or a results folder): any file
-    that is not a valid facility document, a badge of one of their routes, or the STATUS.md / README.md drawn from
-    them. A document that is `origin`'s as it is (or with routes removed: `within`) passes through unchecked, as does
-    the badge of a route of it this checkout does not know (never written here); everything this checkout writes is
-    checked. Empty when all of it may be published."""
+    that is not a valid facility document, or the tile (as seen `today`), STATUS.md or README.md drawn from them. A
+    document that is `origin`'s as it is (or with routes removed: `within`) passes through unchecked; everything this
+    checkout writes is checked. `needs`: the manifest's needs lines by facility id, when the caller has the manifest:
+    every needs line a checked document holds must then be the manifest's own (a facility the manifest does not list
+    has none). Empty when all of it may be published."""
     out: list[str] = []
     docs = []
     by = {o["id"]: o for o in origin or [] if isinstance(o, dict) and "id" in o}
-    passed_through: set[str] = set()
     for p in sorted((d / status.FACILITIES_DIR).glob("*")) if (d / status.FACILITIES_DIR).is_dir() else []:
         try:
             doc = json.loads(p.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             out.append(f"{p.name}: not JSON")
             continue
-        trusted = isinstance(doc, dict) and within(doc, by.get(doc.get("id")))
-        probs = [] if trusted else doc_problems(doc, f"facilities/{p.name}")
+        fid = doc.get("id") if isinstance(doc, dict) else None
+        trusted = isinstance(doc, dict) and within(doc, by.get(fid))
+        allowed = None if needs is None else needs.get(fid, {}) if isinstance(fid, str) else {}
+        probs = [] if trusted else doc_problems(doc, f"facilities/{p.name}", allowed)
         if not probs and p.name != f"{doc['id']}.json":
             probs = [f"facilities/{p.name}: named for another id"]
         out += probs
         if not probs:
             docs.append(doc)
-            if trusted:
-                passed_through |= {f"{status.BADGES_DIR}/{status.badge_file(doc['id'], r)}" for r in doc["routes"]
-                                   if r not in status.ROUTES}
-    expected = {f"{status.BADGES_DIR}/{status.badge_file(doc['id'], r)}" for doc in docs for r in doc["routes"]
-                if r in status.ROUTES}
-    allowed = ({f"{status.FACILITIES_DIR}/{doc['id']}.json" for doc in docs} | expected | passed_through
-               | {status.STATUS_FILE, "README.md"})
+    files = ({f"{status.FACILITIES_DIR}/{doc['id']}.json" for doc in docs}
+             | {status.STATUS_FILE, status.TILE_FILE, "README.md"})
     for p in sorted(x for x in d.rglob("*") if x.is_file() and ".git" not in x.relative_to(d).parts):
         rel = p.relative_to(d).as_posix()
-        if rel.startswith(f"{status.FACILITIES_DIR}/"):
-            continue   # checked above
-        if rel not in allowed:
+        if not rel.startswith(f"{status.FACILITIES_DIR}/") and rel not in files:
             out.append(f"{rel}: not a file the branch may hold")
-        elif rel in expected:
-            try:
-                out += badge_problems(json.loads(p.read_text(encoding="utf-8")), rel)
-            except (OSError, ValueError):
-                out.append(f"{rel}: not JSON")
-    out += [f"{b}: missing" for b in sorted(expected) if not (d / b).is_file()]
-    matrix = d / status.STATUS_FILE
-    if docs and (not matrix.is_file() or matrix.read_text(encoding="utf-8") != status.render_status(docs)):
-        out.append(f"{status.STATUS_FILE}: not the matrix drawn from the facility documents")
+    page, tile = d / status.STATUS_FILE, d / status.TILE_FILE
+    if docs and (not page.is_file() or page.read_text(encoding="utf-8") != status.render_status(docs)):
+        out.append(f"{status.STATUS_FILE}: not the status page drawn from the facility documents")
+    if docs and (not tile.is_file() or tile.read_text(encoding="utf-8") != status.render_tile(docs, today)):
+        out.append(f"{status.TILE_FILE}: not the tile drawn from the facility documents, as seen {today}")
     if (d / "README.md").is_file() and (d / "README.md").read_text(encoding="utf-8") != status.BRANCH_README:
         out.append("README.md: not the branch's own README")
     return out

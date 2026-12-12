@@ -309,6 +309,11 @@ def write_log(root: Path, sweep_id: str, done: Sequence[tuple[Planned, Outcome]]
     return d
 
 
+def manifest_needs(facilities: Sequence[Facility]) -> dict[str, dict[str, str]]:
+    """The manifest's needs lines by facility and route: the only ones the allow-list publishes."""
+    return {f.id: dict(f.needs) for f in facilities}
+
+
 def build_docs(facilities: Sequence[Facility], base: list[dict[str, Any]],
                records: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
     """Every document `base` holds, known to this checkout's manifest or not (a sweep from an older checkout must not
@@ -317,7 +322,8 @@ def build_docs(facilities: Sequence[Facility], base: list[dict[str, Any]],
     `--retire` (`retire`)."""
     by = {d["id"]: d for d in base}
     for f in facilities:
-        by[f.id] = status.facility_doc(f.id, f.name, [r.name for r in f.routes], f.levels, f.order, old=by.get(f.id))
+        by[f.id] = status.facility_doc(f.id, f.name, [r.name for r in f.routes], f.levels, f.order, old=by.get(f.id),
+                                       short=f.short, org=f.org, needs=dict(f.needs))
     for r in records:
         if r["facility"] in by:
             by[r["facility"]] = status.merge(by[r["facility"]], r["route"], r["level"], r["result"])
@@ -329,9 +335,11 @@ def publish(out_dir: Path, *, worktree: bool, facilities: Sequence[Facility], re
             out: Callable[[str], None] = print) -> int:
     """The records into `out_dir` — a plain folder, or the branch's worktree, reset to origin's branch first (origin
     is the source of truth: only these records go on top, the later sweep winning) — the generated files rebuilt to
-    exactly what the documents imply (`status.rebuild`, coloured as seen `today`), every public file checked against
-    the allow-list, then (a worktree) committed and, with `push`, pushed."""
+    exactly what the documents imply (`status.rebuild`: the tile drawn as seen `today`), every public file checked
+    against the allow-list (a needs line against the manifest's own), then (a worktree) committed and, with `push`,
+    pushed."""
     kept = f" The results are kept in {saved}." if saved else ""
+    needs = manifest_needs(facilities)
     try:
         if worktree:
             _synced(out_dir, results_dir, out)
@@ -341,7 +349,8 @@ def publish(out_dir: Path, *, worktree: bool, facilities: Sequence[Facility], re
         # checkout wrote and checked it; review round 4). One it changes must validate after the change.
         theirs = {d["id"]: d for d in base}
         changed = [d for d in docs if d != theirs.get(d["id"])]
-        problems = [x for d in changed for x in public.doc_problems(d, f"facilities/{d['id']}.json")]
+        problems = [x for d in changed
+                    for x in public.doc_problems(d, f"facilities/{d['id']}.json", needs.get(d["id"], {}))]
         if problems:
             if any(d["id"] in theirs and public.doc_problems(theirs[d["id"]], d["id"]) for d in changed):
                 out("this checkout is older than the results on facility-status: update it (they hold what its "
@@ -352,7 +361,7 @@ def publish(out_dir: Path, *, worktree: bool, facilities: Sequence[Facility], re
         if worktree:
             status.write_text(out_dir / "README.md", status.BRANCH_README)
         status.rebuild(out_dir, today, docs=docs, write={d["id"] for d in changed})
-        problems = public.check_tree(out_dir, origin=base)
+        problems = public.check_tree(out_dir, origin=base, today=today, needs=needs)
         if problems:
             out(f"The allow-list refused the public files ({'; '.join(problems[:5])}). Nothing was committed.{kept}")
             return EXIT_PUBLIC
@@ -465,11 +474,12 @@ def _retire_in(docs: list[dict[str, Any]], targets: Sequence[tuple[str, str | No
     return sorted(by.values(), key=lambda d: (d.get("order", 0), d["id"])), missing
 
 
-def retire(a: argparse.Namespace, root: Path, clock: Callable[[], dt.datetime]) -> int:
+def retire(a: argparse.Namespace, root: Path, clock: Callable[[], dt.datetime],
+           facilities: Sequence[Facility] = ()) -> int:
     """`--retire FACILITY[:ROUTE]`: the one way a facility or a route leaves facility-status (review round 3): its
-    results, its document (or the route in it) and its badges go, on top of origin's branch; nothing else changes. A
-    sweep from any checkout keeps every document and route there. `--dry-run` says what would go (against origin as
-    last fetched) and touches nothing."""
+    results and its document (or the route in it) go, on top of origin's branch, and the tile and STATUS.md are
+    redrawn without it; nothing else changes. A sweep from any checkout keeps every document and route there.
+    `--dry-run` says what would go (against origin as last fetched) and touches nothing."""
     try:
         targets = _retire_targets(a.retire)
     except ValueError as exc:
@@ -482,8 +492,8 @@ def retire(a: argparse.Namespace, root: Path, clock: Callable[[], dt.datetime]) 
         if missing:
             print(f"--retire: not on facility-status (as last fetched): {', '.join(missing)}")
             return EXIT_REFUSED
-        print(f"--retire --dry-run: would remove {labels} (results, documents and badges). Nothing was written, "
-              "committed or pushed.")
+        print(f"--retire --dry-run: would remove {labels} (results and documents; the tile and STATUS.md redrawn). "
+              "Nothing was written, committed or pushed.")
         return EXIT_OK
     if a.results is None:
         try:
@@ -504,9 +514,9 @@ def retire(a: argparse.Namespace, root: Path, clock: Callable[[], dt.datetime]) 
     # a document losing a route is origin's minus that route: it passes through (a removal cannot leak), whatever
     # this checkout knows of the rest of it (review round 4)
     theirs = {d["id"]: d for d in base}
-    status.rebuild(out_dir, clock().astimezone(dt.UTC).date(), docs=docs,
-                   write={d["id"] for d in docs if d != theirs.get(d["id"])})
-    problems = public.check_tree(out_dir, origin=base)
+    today = clock().astimezone(dt.UTC).date()
+    status.rebuild(out_dir, today, docs=docs, write={d["id"] for d in docs if d != theirs.get(d["id"])})
+    problems = public.check_tree(out_dir, origin=base, today=today, needs=manifest_needs(facilities))
     if problems:
         print(f"The allow-list refused the public files ({'; '.join(problems[:5])}). Nothing was committed.")
         return EXIT_PUBLIC
@@ -600,7 +610,7 @@ def main(argv: list[str] | None = None, *, ask: Callable[[str], str] = input,
         print("--retire and --apply: one at a time.")
         return EXIT_REFUSED
     if a.retire:
-        return _then_pending(retire(a, root, clock), a, root)
+        return _then_pending(retire(a, root, clock, facilities), a, root)
     if a.apply is not None:
         return _then_pending(apply_saved(a, root, facilities, clock), a, root)
     only = [x.strip() for x in a.only.split(",") if x.strip()]
@@ -651,7 +661,7 @@ def main(argv: list[str] | None = None, *, ask: Callable[[str], str] = input,
     except (KeyboardInterrupt, EOFError):
         print("\nInterrupted before the sweep: nothing was run.")
         return EXIT_INTERRUPTED
-    now = clock().astimezone(dt.UTC)   # the one reading, UTC: the sweep's id, every result's date, the colours
+    now = clock().astimezone(dt.UTC)   # the one reading, UTC: the sweep's id, every result's date, the tile's marks
     sweep_id = now.strftime("%Y-%m-%dT%H:%M:%SZ")
     print(f"sweep {sweep_id} (UTC)")
     scrubber = build_scrubber(facilities, local, plan, entries)
@@ -694,8 +704,8 @@ def main(argv: list[str] | None = None, *, ask: Callable[[str], str] = input,
 def apply_saved(a: argparse.Namespace, root: Path, facilities: Sequence[Facility],
                 clock: Callable[[], dt.datetime]) -> int:
     """`--apply`: publish a kept results file (a sweep set aside, or whose commit or push failed) — no sweep. Its
-    results go on origin's as any sweep's do, the later sweep winning (an older one changes nothing), and the badges
-    are coloured as of today (UTC). `--dry-run` prints what would be committed and touches nothing. The commit message
+    results go on origin's as any sweep's do, the later sweep winning (an older one changes nothing), and the tile is
+    drawn as of today (UTC). `--dry-run` prints what would be committed and touches nothing. The commit message
     names the sweep by the id the file holds (validated), never by the file's name."""
     try:
         sweep_id, records = load_records(a.apply)

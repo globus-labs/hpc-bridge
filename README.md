@@ -1,5 +1,6 @@
 <p align="center">
-  <img src="https://raw.githubusercontent.com/globus-labs/hpc-bridge/main/docs/media/wordmark.png" alt="hpc-bridge" width="400">
+  <a href="https://github.com/globus-labs/hpc-bridge/blob/facility-status/STATUS.md"><img src="https://raw.githubusercontent.com/globus-labs/hpc-bridge/facility-status/tile.svg" alt="hpc-bridge: the HPC facilities it has been tested on — click for details" width="640"></a><br>
+  <sub><a href="https://github.com/globus-labs/hpc-bridge/blob/facility-status/STATUS.md">What these mean</a></sub>
 </p>
 
 <p align="center"><b>Drive a supercomputer from your coding agent.</b><br>
@@ -148,27 +149,6 @@ though SDSC asks that workflow tools not run on its login nodes
 Any other Slurm or PBS cluster you reach with an SSH key works too: the agent probes its login node and proposes the
 settings for you to confirm. [Facilities](docs/user/facilities.md) says what each one needs from you, and
 [Adding a facility](docs/adding-a-facility.md) how a cluster joins the registry.
-
-## Where it runs
-
-Each badge is the last live check of one route: `facility` is the facility's own endpoint (zero SSH), `personal` an
-endpoint hpc-bridge stands up over SSH. It names the level reached and its date: **connects** (free: sign-in, the
-endpoint up, commands on the login node), **runs** (one small billed block) or **full** (Jobs, a campaign and a
-swarm). Green within 30 days, yellow within 90, grey when older, red when the last check failed; facilities outside
-the registry are checked as clusters you bring. A facility, or a route, is listed once its check passes. [Details](https://github.com/globus-labs/hpc-bridge/blob/facility-status/STATUS.md).
-
-| Facility | Last checked |
-|---|---|
-| Purdue Anvil | [![Anvil facility](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/globus-labs/hpc-bridge/facility-status/badges/anvil-facility.json)](https://github.com/globus-labs/hpc-bridge/blob/facility-status/STATUS.md) [![Anvil personal](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/globus-labs/hpc-bridge/facility-status/badges/anvil-personal.json)](https://github.com/globus-labs/hpc-bridge/blob/facility-status/STATUS.md) |
-| NCSA Delta | [![Delta facility](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/globus-labs/hpc-bridge/facility-status/badges/delta-facility.json)](https://github.com/globus-labs/hpc-bridge/blob/facility-status/STATUS.md) [![Delta personal](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/globus-labs/hpc-bridge/facility-status/badges/delta-personal.json)](https://github.com/globus-labs/hpc-bridge/blob/facility-status/STATUS.md) |
-| NCSA DeltaAI | [![DeltaAI personal](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/globus-labs/hpc-bridge/facility-status/badges/deltaai-personal.json)](https://github.com/globus-labs/hpc-bridge/blob/facility-status/STATUS.md) |
-| SDSC Expanse | [![Expanse personal](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/globus-labs/hpc-bridge/facility-status/badges/expanse-personal.json)](https://github.com/globus-labs/hpc-bridge/blob/facility-status/STATUS.md) |
-| NERSC Perlmutter | [![Perlmutter personal](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/globus-labs/hpc-bridge/facility-status/badges/perlmutter-personal.json)](https://github.com/globus-labs/hpc-bridge/blob/facility-status/STATUS.md) |
-| ALCF Polaris | [![Polaris facility](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/globus-labs/hpc-bridge/facility-status/badges/polaris-facility.json)](https://github.com/globus-labs/hpc-bridge/blob/facility-status/STATUS.md) [![Polaris personal](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/globus-labs/hpc-bridge/facility-status/badges/polaris-personal.json)](https://github.com/globus-labs/hpc-bridge/blob/facility-status/STATUS.md) |
-| ALCF Aurora | [![Aurora personal](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/globus-labs/hpc-bridge/facility-status/badges/aurora-personal.json)](https://github.com/globus-labs/hpc-bridge/blob/facility-status/STATUS.md) |
-| ALCF Crux | [![Crux facility](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/globus-labs/hpc-bridge/facility-status/badges/crux-facility.json)](https://github.com/globus-labs/hpc-bridge/blob/facility-status/STATUS.md) [![Crux personal](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/globus-labs/hpc-bridge/facility-status/badges/crux-personal.json)](https://github.com/globus-labs/hpc-bridge/blob/facility-status/STATUS.md) |
-| ALCF Sophia | [![Sophia personal](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/globus-labs/hpc-bridge/facility-status/badges/sophia-personal.json)](https://github.com/globus-labs/hpc-bridge/blob/facility-status/STATUS.md) |
-| UChicago Midway3 | [![Midway3 personal](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/globus-labs/hpc-bridge/facility-status/badges/midway3-personal.json)](https://github.com/globus-labs/hpc-bridge/blob/facility-status/STATUS.md) |
 
 ## Security and trust
 

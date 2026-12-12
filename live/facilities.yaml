@@ -1,13 +1,19 @@
 # The facilities hpc-bridge's live runner checks (live/run.py; vault Planned/Live facility testing.md), in the
-# README's order. PUBLIC FACTS ONLY: this file is committed to a public repository. Your SSH hosts and aliases, login
+# tile's order. PUBLIC FACTS ONLY: this file is committed to a public repository. Your SSH hosts and aliases, login
 # names, accounts and GPU opt-in go in live/facilities.local.yaml (gitignored; start from
 # live/facilities.local.example.yaml). The runner refuses any of them here.
 #
-#   id          the badge's name: badges/<id>-<route>.json on the facility-status branch
-#   name        as the README and STATUS.md show it
+#   id          the facility's document on the facility-status branch: facilities/<id>.json
+#   name        as STATUS.md heads its section
+#   short       as the tile's pill shows it, and as you would ask for it: `connect to <short>` (default: name)
+#   org         who runs the facility's own endpoint: STATUS.md's "<org>'s own endpoint" (default: "the facility's")
 #   registry    the registry entry's id (src/hpc_bridge/catalog/seed), or null for a cluster brought as your own
 #   routes      route -> how it signs in: facility -> globus (the Globus login); personal -> key (an SSH key) or
 #               mfa (a password or a second factor, typed once per sweep in your own terminal)
+#   needs       route -> one line STATUS.md shows under "You need": an account, a project to charge, how it signs in.
+#               Public facts only, from the registry entry's account_hint and auth_method and docs/user/facilities.md;
+#               letters, digits, spaces and . , ; : ' ( ) + - (no link, address or path); the only such text the
+#               allow-list publishes (live/public.py)
 #   levels      the levels that apply: connects (free), runs (billed, small), full (billed, personal route only)
 #   login_host  the facility's public login host, for reference (the runner uses the host your local file names)
 #   paused      a reason to skip the facility in every sweep (recorded as skipped)
@@ -15,77 +21,134 @@
 facilities:
   - id: anvil
     name: Purdue Anvil
+    short: Anvil
+    org: Purdue
     registry: anvil
     routes: {facility: globus, personal: key}
     levels: [connects, runs, full]
+    needs:
+      facility: An ACCESS project on Anvil to charge; your Globus login linked to your ACCESS identity
+      personal: An ACCESS project on Anvil to charge; SSH to Anvil with a key
 
   - id: delta
     name: NCSA Delta
+    short: Delta
+    org: NCSA
     registry: delta
     routes: {facility: globus, personal: mfa}     # NCSA password + Duo
     levels: [connects, runs, full]
+    needs:
+      facility: An NCSA project code for a Delta allocation to charge; your Globus login linked to your Delta account
+      personal: >-
+        An NCSA project code for a Delta allocation to charge; your NCSA password and Duo, once, in your own terminal
 
   - id: deltaai
     name: NCSA DeltaAI
+    short: DeltaAI
     registry: deltaai                             # in the registry since 2026-12-11 (personal route only)
     routes: {personal: mfa}                       # NCSA password + Duo
     levels: [connects, runs, full]
+    needs:
+      personal: >-
+        An NCSA project code for a DeltaAI allocation to charge; your NCSA password and Duo, once, in your own
+        terminal
 
   - id: expanse
     name: SDSC Expanse
+    short: Expanse
     registry: expanse
     routes: {personal: mfa}                       # ACCESS password + one-time code
     levels: [connects, runs, full]
+    needs:
+      personal: An Expanse project to charge; your ACCESS password and a one-time code, once, in your own terminal
 
   - id: aces
     name: TAMU ACES
+    short: ACES
     registry: null
     routes: {personal: key}                       # a key from the ACES portal (49 h), through a jump host on port 8822
     levels: [connects, runs, full]
+    needs:
+      personal: >-
+        An ACCESS project on ACES to charge; a key from the ACES portal (valid 49 h) and its jump host in your ssh
+        config; it is brought as your own cluster: confirm the settings the agent finds
 
   - id: bridges2
     name: PSC Bridges-2 RM
+    short: Bridges-2
     registry: null
     routes: {personal: mfa}                       # PSC password; no core-hours left, so connects only
     levels: [connects]
     login_host: bridges2.psc.edu
+    needs:
+      personal: >-
+        A PSC allocation to charge; your PSC password, once, in your own terminal; it is brought as your own cluster:
+        give the agent bridges2.psc.edu and confirm the settings it finds
 
   - id: perlmutter
     name: NERSC Perlmutter
+    short: Perlmutter
     registry: perlmutter                          # in the registry since 2026-12-11 (personal route only)
     routes: {personal: mfa}                       # NERSC MFA
     levels: [connects, runs, full]
+    needs:
+      personal: >-
+        A NERSC project with a GPU allocation to charge; your NERSC password and a one-time code, once, in your own
+        terminal
 
   - id: polaris
     name: ALCF Polaris
+    short: Polaris
+    org: ALCF
     registry: polaris
     routes: {facility: globus, personal: mfa}     # MobilePASS+
     levels: [connects, runs, full]
+    needs:
+      facility: An ALCF project to charge; your Globus login linked to your ALCF account
+      personal: An ALCF account and a project to charge; your MobilePASS+ passcode, once, in your own terminal
 
   - id: aurora
     name: ALCF Aurora
+    short: Aurora
     registry: aurora                              # in the registry since 2026-12-11 (personal route only)
     routes: {personal: mfa}                       # MobilePASS+
     levels: [connects, runs, full]
+    needs:
+      personal: >-
+        An ALCF account and a project with an Aurora allocation to charge; your MobilePASS+ passcode, once, in your
+        own terminal
 
   - id: crux
     name: ALCF Crux
+    short: Crux
+    org: ALCF
     registry: crux
     routes: {facility: globus, personal: mfa}     # MobilePASS+; both routes since 0.1.34
     levels: [connects, runs, full]
+    needs:
+      facility: An ALCF project to charge; your Globus login linked to your ALCF account
+      personal: An ALCF account and a project to charge; your MobilePASS+ passcode, once, in your own terminal
 
   - id: sophia
     name: ALCF Sophia
+    short: Sophia
     registry: sophia                              # in the registry since 2026-12-11 (personal route only)
     routes: {personal: mfa}                       # MobilePASS+
     levels: [connects, runs, full]
+    needs:
+      personal: An ALCF account and a project to charge; your MobilePASS+ passcode, once, in your own terminal
 
   - id: midway3
     name: UChicago Midway3
+    short: Midway3
     registry: null
     routes: {personal: mfa}                       # Duo
     levels: [connects, runs, full]
     login_host: midway3.rcc.uchicago.edu
+    needs:
+      personal: >-
+        An RCC allocation to charge; your password and Duo, once, in your own terminal; it is brought as your own
+        cluster: give the agent midway3.rcc.uchicago.edu and confirm the settings it finds
     details:                                      # confirmed live 2026-07-09
       interface: bond0
       scratch_root: /scratch/midway3/{user}/.hpc-bridge
