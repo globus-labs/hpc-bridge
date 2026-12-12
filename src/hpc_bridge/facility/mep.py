@@ -137,6 +137,9 @@ class MEPFacility:
         # What the registry entry knows of each partition (models.PartitionShape): a request is validated against it;
         # the facility's template still decides how a block is sized (hpc_bridge.resources).
         self.partitions: tuple = ()
+        # The registry's quick-start queue by the block's partition (catalog `Defaults.quick_partition`): the terms
+        # point at it for a short test, where this facility takes a partition (hpc_bridge.queues).
+        self.quick_partition: dict[str, str] = {}
 
     def block_size(self, uec: dict, *, consumer: bool = False) -> Any:
         """What a block of the compute config `uec` holds here, read from what this facility RECEIVES (`dispatch_uec`,
@@ -290,6 +293,7 @@ class MEPFacility:
         fac.worker_version = getattr(c, "worker_version", "manager") or "manager"
         fac.key_map = dict(getattr(c, "key_map", None) or {})
         fac.partitions = tuple(getattr(d, "partitions", None) or ())
+        fac.quick_partition = dict(getattr(d, "quick_partition", None) or {})
         fac.worker_env = getattr(c, "worker_env", None)
         fac.verification = getattr(entry, "verification", None)
         return fac

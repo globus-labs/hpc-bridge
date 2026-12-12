@@ -179,6 +179,18 @@ class PartitionShape(BaseModel):
     # at least this long (NERSC Perlmutter `preempt`: 2 h). A site's policy, so a catalog fact (registry entry or a
     # facility's details=), never discovered; None: no minimum known.
     min_charge_h: float | None = None
+    # The longest a job may run there, as the scheduler says it (Slurm MaxTime, a PBS queue's max walltime): HH:MM:SS,
+    # hours past 24 allowed. A catalog fact, said where the registry names a quick-start queue (hpc_bridge.queues); no
+    # walltime is refused on it (the scheduler refuses an over-long block). None: not known.
+    max_walltime: str | None = None
+
+    @field_validator("max_walltime", mode="before")
+    @classmethod
+    def _walltime(cls, v: Any) -> str | None:
+        m = BLOCK_WALLTIME.fullmatch(v.strip()) if isinstance(v, str) else None
+        if m is None or not any(int(g) for g in m.groups()):
+            return None
+        return f"{int(m.group(1)):02d}:{m.group(2)}:{m.group(3)}"
 
     @field_validator("name")
     @classmethod
@@ -368,6 +380,10 @@ class BlockTerms(BaseModel):
     # block environments: the session's env, which the block's commands run in (activated per command: never the
     # block's own, so choosing another needs no new block)
     env: EnvInfo | None = None
+    # The queue the facility keeps for short tests (debug / interactive) that serves a block on this one, where the
+    # registry names one, the facility takes a partition and the block is not already on it (hpc_bridge.queues): the
+    # notice says its limits and its rate against this queue's. Never switched to by hpc-bridge: the agent proposes it.
+    quick_partition: str | None = None
 
 
 # ---- batch phase 2a: the budget envelope, Jobs mode (vault `Planned/Batch and swarm execution.md` §2, §3) --------
@@ -1231,6 +1247,9 @@ class RouteSummary(BaseModel):
     # (the entry's top level with no re-prove date recorded: the curator's `last_validated`, a one-route entry's or a
     # facility route's alike), or "not yet proven live" (a personal block with no `verified_on`).
     proven: str
+    # For a short test, the queue the facility keeps for them (debug / interactive) beside the route's default, in one
+    # line — its limits and its rate against the default (hpc_bridge.queues) — where the registry names one; else None.
+    quick_start: str | None = None
 
 
 class ConnectFacilityResult(BaseModel):

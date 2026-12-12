@@ -545,6 +545,10 @@ class MachineProfile:
     # What discovery or the registry knows of each partition (models.PartitionShape): per-core or whole-node, the
     # node's shape, per-job caps, billing weights — the block's default slice, its terms and the request's validation.
     partitions: tuple[PartitionShape, ...] = ()
+    # The registry's quick-start queue by the block's partition, as (partition, quick-start partition) pairs (catalog
+    # `Defaults.quick_partition`): the terms point at it for a short test (hpc_bridge.queues). A tuple: the profile is
+    # frozen and hashed.
+    quick_partition: tuple[tuple[str, str], ...] = ()
 
 
 def profile_from_catalog_entry(
@@ -1712,6 +1716,11 @@ class SlurmFacility:
     def partitions(self) -> tuple[PartitionShape, ...]:
         """What discovery or the registry saw of each partition (hpc_bridge.resources reads it)."""
         return self.profile.partitions
+
+    @property
+    def quick_partition(self) -> dict[str, str]:
+        """The registry's quick-start queue by the block's partition (hpc_bridge.queues reads it)."""
+        return dict(self.profile.quick_partition)
 
     @property
     def scheduler(self) -> str:

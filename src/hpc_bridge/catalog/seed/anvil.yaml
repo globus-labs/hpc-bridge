@@ -115,6 +115,18 @@
          billing: {gpu: 1.0}}
       - {name: highmem, kind: per_core, why: "11 of 21 running jobs slices (2026-12-09); DefMemPerCPU=7950",
          cores: 128, memory_gb: 1007.2, mem_per_core_mb: 7950, max_mem_per_core_mb: 7950, billing: {cpu: 4.0}}
+      - {name: gpu-debug, kind: per_core, cores: 128, memory_gb: 503.3, gpus: 4, mem_per_core_mb: 3750,
+         max_walltime: "00:30:00", billing: {gpu: 1.0},
+         why: "Purdue Anvil: short GPU tests; cons_tres, DefMemPerCPU=3750; up to 30 min, 1 running job (2026-12-12)"}
+    # For a short test, the queue that usually starts sooner (hpc_bridge.queues): `debug` for CPU work (CPU=1.0, the
+    # rate of `shared`; its QOS limits not read), `gpu-debug` for GPU work, read live 2026-12-12: nodes g[000-015] (16;
+    # CPUTot=128, RealMemory=515400 MB, Gres=gpu:4), DefMemPerCPU=3750 and DefMemPerGPU=120000, TRESBillingWeights
+    # GRES/gpu=1.0 alone (the rate of `gpu`: a block bills its GPUs × hours, a whole node all four), QOS part-gpu-debug
+    # MaxWall 00:30:00, one running and two submitted jobs per user (MaxJobsPU 1, MaxSubmitPU 2). Its default memory per
+    # GPU is not modelled (as on DeltaAI): with only a GPU weight, memory never moves the bill. MaxMemPerCPU not read.
+    # `highmem` has none: `debug` gives a quarter of its memory per core. The terms say it, never switch to it; the
+    # personal route (default `debug`) inherits it.
+    quick_partition: {shared: debug, wholenode: debug, wide: debug, standard: debug, gpu: gpu-debug}
   provenance: curated
   last_validated: 2026-12-09
   verification:                    # written by agentic/registry_reprove.py — what the live run met

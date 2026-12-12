@@ -12,6 +12,7 @@ from .entry import (
     defaults_extra_raw_problems,
     partitions_raw_problems,
     personal_raw_problems,
+    quick_partition_raw_problems,
     verification_problems,
     verification_raw_problems,
     worker_env_problems,
@@ -37,6 +38,7 @@ def ingest(index_id: str, seed_path: str | Path, client) -> int:
                 + account_hint_raw_problems(row.get("account_hint"))
                 + defaults_extra_raw_problems(row)
                 + partitions_raw_problems(row)
+                + quick_partition_raw_problems(row)   # each quick-start queue a described partition, as the block's
                 + personal_raw_problems(row))   # the personal route, which the client reads leniently
 
     bad = {e.id: probs for e in catalog.entries()
@@ -44,7 +46,7 @@ def ingest(index_id: str, seed_path: str | Path, client) -> int:
                + verification_problems(e))}
     if bad:
         raise ValueError("refusing to ingest — entry problems (worker_env / verification / account_hint / "
-                         "defaults.extra / defaults.partitions / personal): "
+                         "defaults.extra / defaults.partitions / defaults.quick_partition / personal): "
                          + "; ".join(f"{eid}: {', '.join(probs)}" for eid, probs in bad.items()))
     gmeta = [
         {

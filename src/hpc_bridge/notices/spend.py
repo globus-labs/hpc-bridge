@@ -9,7 +9,7 @@ import re
 import time
 from typing import Any
 
-from .. import config, resources
+from .. import config, queues, resources
 from ..context import AppCtx, LeftBlock, SeenPilots, ShapeRuntime, _has_login_shape
 from ..models import BlockTerms
 from ..terms import block_key, block_terms, queue_word, size_key, size_moved, walltime_moved, wire_keys
@@ -93,11 +93,22 @@ def _terms_line(app: AppCtx, t: BlockTerms, *, compute_note: bool = True, lead: 
         size += f" for up to {t.walltime}" + (f" ({'; '.join(said)})" if said else "")
     else:
         size += " for the facility's default walltime"
-    line = f"{lead}: {where}; {acct}; {size}. " + _hint_sentence(t) + _size_sentence(app, t)
+    line = f"{lead}: {where}; {acct}; {size}. " + _hint_sentence(t) + _size_sentence(app, t) + _quick_sentence(app, t)
     if t.compute_only and compute_note:
         line += ("Compute-only through this channel: every command bills, and the block stays warm between commands "
                  "until the facility's idle window ends it. ")
     return line
+
+def _quick_sentence(app: AppCtx, t: BlockTerms) -> str:
+    """For a short test, the queue the route keeps for them (BlockTerms.quick_partition), in one line: its limits and
+    its rate against the block's queue, never understated (queues.quick_start). A pointer only: the agent proposes
+    it, and hpc-bridge never switches the queue by itself."""
+    if not t.quick_partition or not t.queue:
+        return ""
+    line = queues.quick_start(t.queue, {t.queue: t.quick_partition}, getattr(app.facility, "partitions", None),
+                              word=queue_word(app))
+    return f"{line} " if line else ""
+
 
 def _size_sentence(app: AppCtx, t: BlockTerms) -> str:
     """What the block's size means, after its terms: a slice hpc-bridge proposes on a per-core partition (D3: the user
