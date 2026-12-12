@@ -11,7 +11,8 @@ from typing import Any, Literal, NamedTuple
 
 from pydantic import BaseModel, Field, PrivateAttr, field_validator, model_validator
 
-from ..models import PartitionShape, RouteName, RouteSummary, validate_host, validate_node_proxy
+from .. import queues
+from ..models import NAME, PartitionShape, RouteName, RouteSummary, validate_host, validate_node_proxy
 from ..shapes import FACILITY_ENDPOINT_SHAPES, SHAPES
 
 
@@ -839,6 +840,55 @@ class Defaults(BaseModel):
                 continue
         return out or None
 
+    # The queue the facility keeps for short tests (debug / interactive), by the partition a block is on:
+    # {shared: debug, gpu: gpu-debug} — a lane for CPU blocks and one for GPU blocks, as a facility keeps them. Each
+    # name is a row of `partitions` (the ingest refuses one that is not), so the terms can say the lane's limits and
+    # its rate against the block's partition (hpc_bridge.queues). The terms only point at it: hpc-bridge never switches
+    # a block's queue by itself. Read leniently: a pair that is not two partition names is dropped, never the entry.
+    quick_partition: dict[str, str] | None = None
+
+    @field_validator("quick_partition", mode="before")
+    @classmethod
+    def _lenient_quick(cls, v: Any) -> dict[str, str] | None:
+        if not isinstance(v, dict):
+            return None
+        out = {k: q for k, q in v.items() if isinstance(k, str) and isinstance(q, str) and k != q
+               and NAME.fullmatch(k) and NAME.fullmatch(q)}
+        return out or None
+
+
+def quick_partition_raw_problems(row: Any) -> list[str]:
+    """The curator's check of a seed row's RAW `defaults.quick_partition` (and its personal route's), before the
+    lenient read can forgive it: a mapping of partition names, each — the block's and its quick lane — a row of the
+    route's `partitions` (a personal route inherits the entry's), so the terms can say the lane's limits and price it
+    against the block's partition."""
+    def mapping(value: Any) -> dict[str, Any]:
+        return value if isinstance(value, dict) else {}
+
+    if not isinstance(row, dict):
+        return []
+    top = mapping(row.get("defaults"))
+    mine = mapping(mapping(row.get("personal")).get("defaults"))
+    problems: list[str] = []
+    for where, quick, rows in (("defaults", top.get("quick_partition"), top.get("partitions")),
+                               ("personal.defaults", mine.get("quick_partition"),
+                                mine.get("partitions", top.get("partitions")))):
+        if quick is None:
+            continue
+        if not isinstance(quick, dict) or not quick:
+            problems.append(f"{where}.quick_partition must be a mapping of partition to quick-start partition")
+            continue
+        names = {r.get("name") for r in rows or () if isinstance(r, dict)}
+        for k, q in quick.items():
+            if not (isinstance(k, str) and isinstance(q, str) and NAME.fullmatch(k) and NAME.fullmatch(q)):
+                problems.append(f"{where}.quick_partition {k!r}: {q!r} is not two partition names")
+            elif k == q:
+                problems.append(f"{where}.quick_partition {k!r} names itself")
+            else:
+                problems += [f"{where}.quick_partition names {n!r}, which is not a row of its partitions"
+                             for n in (k, q) if n not in names]
+    return problems
+
 
 class PersonalRoute(BaseModel):
     """An entry's personal route (Planned/Facility routes, 2026-12-08): an endpoint hpc-bridge stands up over SSH,
@@ -1281,13 +1331,17 @@ class CatalogEntry(BaseModel):
         return f"proven live on {on.isoformat()}" if on else f"last validated {self.last_validated.isoformat()}"
 
     def route_summaries(self) -> list[RouteSummary]:
-        """Each route with what it can do (read from the shapes its endpoint serves: `route_can`), what it needs, and
-        whether it has been proven live (`_proven`)."""
+        """Each route with what it can do (read from the shapes its endpoint serves: `route_can`), what it needs,
+        whether it has been proven live (`_proven`), and — where the registry names one for its default partition — the
+        queue it keeps for short tests, in one line (queues.quick_start)."""
         out = []
         for name in self.routes():
             r = self.route(name)
             shapes = FACILITY_ENDPOINT_SHAPES if r.compute_mep_uuid else SHAPES
-            out.append(RouteSummary(route=name, can=route_can(shapes), needs=r._needs(), proven=self._proven(name)))
+            quick = queues.quick_start(r.defaults.partition, r.defaults.quick_partition, r.defaults.partitions,
+                                       word="queue" if r.compute.scheduler == "pbs" else "partition")
+            out.append(RouteSummary(route=name, can=route_can(shapes), needs=r._needs(), proven=self._proven(name),
+                                    quick_start=quick))
         return out
 
     def summary(self) -> CatalogSummary:
@@ -1338,6 +1392,7 @@ class CatalogEntry(BaseModel):
             "gpus_per_node": self.defaults.gpus_per_node,
             "account_required": self.account_required,
             "partitions": tuple(self.defaults.partitions or ()),
+            "quick_partition": tuple(sorted((self.defaults.quick_partition or {}).items())),
         }
 
 

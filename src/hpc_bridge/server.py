@@ -32,6 +32,7 @@ from . import (
     envs,
     handoff,
     login_gate,
+    queues,
     resources,
     scheduler_ops,
     session_shell,
@@ -746,8 +747,14 @@ async def _ensure_up_pass(
             return _down_status(app.state.endpoint_id, applied,
                                 _answer_notice(app, rt, applied, _hpc_bridge_error(exc)))
         answer = _block_answer(app, shape, rt, state, applied, confirm_spend=confirm_spend)
-        if isinstance(answer, EndpointStatus):
-            return answer
+        uec = dict(rt.user_endpoint_config)
+    if isinstance(answer, EndpointStatus):
+        # the spend question, off the lock: when Slurm estimates a block on these terms would start (free, capped,
+        # never failing the answer; only over a login shell that is up, never by SSH)
+        if (answer.status == "needs_confirmation" and answer.block is not None and shape == DEFAULT_SHAPE
+                and (estimate := await queues.before_submit(app, uec, _login_runner(app)))):
+            answer.notice = f"{answer.notice or ''} {estimate}".strip()
+        return answer
     return await _finish_answer(app, shape, rt, applied, answer)
 
 
@@ -1140,9 +1147,23 @@ async def _finish_answer(app: AppCtx, shape: str, rt: ShapeRuntime, applied: _Ap
             notice = f"{notice} {found}"
         if probe is not None and probe.category != "unknown":
             st.block_job_id = probe.subject
+        # still queued (not held, not refused, not running): the scheduler's planned start, said as an estimate
+        if ((job := _queued_pilot(probe)) is not None
+                and (estimate := await queues.while_queued(app, job, _login_runner(app), what=f"pilot {job}"))):
+            notice = f"{notice} {estimate}".strip()
     st.notice = _answer_notice(app, rt, applied, notice)
     st.preauth_command = _env_repair_preauth(app) if st.status == "provisioning" else None
     return st
+
+
+def _queued_pilot(probe: scheduler_ops.PilotProbe | None) -> str | None:
+    """The pilot the probe's verdict names, while the scheduler still has it waiting to start — Slurm's PENDING (P),
+    PBS's queued (Q) or waiting (W); not held (H), not one it cannot run as submitted (N), not running
+    (scheduler_ops._pilot_state) — else None."""
+    if probe is None or probe.subject is None or probe.category == "unknown":
+        return None
+    state = next((s for job, s, _reason, _word in probe.live if job == probe.subject), None)
+    return probe.subject if state in ("P", "Q", "W") else None
 
 
 def _env_repair_note(app: AppCtx) -> str:

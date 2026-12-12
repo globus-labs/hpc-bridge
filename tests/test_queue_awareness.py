@@ -1,0 +1,485 @@
+"""Queue awareness (the maintainer's decisions of 2026-12-12): users, and hpc-bridge's own live runner, lose time to long
+batch queues — a 15-minute test on a busy GPU partition can wait half an hour while the facility's debug or interactive
+queue would start it at once. Discovery first: hpc-bridge gathers the facts, the agent decides; nothing here switches a
+queue.
+
+A. The registry names each route's quick-start queue (`defaults.quick_partition`, by the block's partition), each a
+   described partition; the terms, connect_facility and list_facilities say it in one line — its limits and its rate
+   against the block's queue, never understated — where the block is not on it.
+B. hpc-bridge states the scheduler's estimated start: before a Slurm block is submitted (`sbatch --test-only` with
+   exactly the block's directives), and while a pilot or a Job is queued (`squeue --start`; PBS's
+   `estimated.start_time`). Always an estimate; none is made up; the reads are capped, ride a login shape that is
+   already up, and never fail the answer.
+
+The worlds: the REAL registry entries (src/hpc_bridge/catalog/seed), the facilities' published templates
+(tests/mep_fixtures/live-2026-12-05), stub scheduler commands under a real shell, and the fake Slurm of batch phase 2a.
+Every figure is a value read live on 2026-12-12 (free, read-only)."""
+from __future__ import annotations
+
+import asyncio
+import calendar
+import shutil
+import subprocess
+import time
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from hpc_bridge import queues, scheduler_ops, server, terms
+from hpc_bridge.catalog.bundled import BundledCatalog
+from hpc_bridge.catalog.entry import CatalogEntry, quick_partition_raw_problems
+from hpc_bridge.facility import remote
+from hpc_bridge.facility.remote import SlurmFacility
+from hpc_bridge.models import PartitionShape, ShellOutcome
+from hpc_bridge.profile import Profile
+from hpc_bridge.server import AppCtx, _ensure_endpoint_up
+from tests.fakes import FakeFacility
+from tests.test_facility_cores import DELTA_SCHEMA, DELTA_TEMPLATE, _session
+from tests.test_spend_terms import _runners, _ssh_connect
+
+SEEDS = Path(server.__file__).resolve().parent / "catalog" / "seed"
+_SH = shutil.which("sh")
+DELTA_ACCOUNT = "abcd-delta-gpu"
+
+
+def _entry(eid: str) -> CatalogEntry:
+    return next(e for e in BundledCatalog(SEEDS).entries() if e.id == eid)
+
+
+def _raw(eid: str) -> dict:
+    return next(r for r in BundledCatalog._load_raw(SEEDS) if isinstance(r, dict) and r.get("id") == eid)
+
+
+# ---- A. the registry names each route's quick-start queue ------------------------------------------------------------
+
+def test_the_seeds_name_their_quick_start_queues_and_describe_each():
+    """Expanse, Delta (both routes), DeltaAI and Anvil (both routes) name theirs; every quick-start queue is a row of
+    the route's partitions, with what was read of its limits and billing; the PBS facilities and Perlmutter, whose
+    defaults are already their debug queues, name none."""
+    want = {"expanse": {"shared": "debug", "compute": "debug"},
+            "delta": {"gpuA40x4": "gpuA40x4-interactive"},
+            "deltaai": {"ghx4": "ghx4-interactive"},
+            "anvil": {"shared": "debug", "wholenode": "debug", "wide": "debug", "standard": "debug",
+                      "gpu": "gpu-debug"}}
+    for e in BundledCatalog(SEEDS).entries():
+        assert quick_partition_raw_problems(_raw(e.id)) == [], e.id
+        for route in e.routes():
+            r = e.route(route)
+            assert r.defaults.quick_partition == want.get(e.id), (e.id, route)
+            names = {p.name for p in r.defaults.partitions or ()}
+            assert set((r.defaults.quick_partition or {}).values()) <= names, (e.id, route)
+
+
+def test_the_quick_start_queues_carry_the_facts_read_live():
+    """Expanse `debug`: 30 min, 2 nodes, billed as `shared` (neither carries weights: hpc-bridge counts Expanse's SU as
+    cores × hours). Delta `gpuA40x4-interactive`: 1 h, 4 nodes, twice gpuA40x4's weights under MAX_TRES. DeltaAI
+    `ghx4-interactive`: 2 h, 2 nodes, twice ghx4's, summed (the seed's max_tres: false reasoning stands). Anvil
+    `gpu-debug`: GRES/gpu=1.0, its limits not read."""
+    def shape(eid: str, name: str) -> PartitionShape:
+        return next(p for p in _entry(eid).defaults.partitions or () if p.name == name)
+
+    debug = shape("expanse", "debug")
+    assert (debug.max_walltime, debug.max_nodes_per_job, debug.billing, debug.kind) == ("00:30:00", 2, None, None)
+    assert shape("expanse", "shared").billing is None
+    lane, base = shape("delta", "gpuA40x4-interactive"), shape("delta", "gpuA40x4")
+    assert (lane.max_walltime, lane.max_nodes_per_job, lane.billing, lane.max_tres) == (
+        "01:00:00", 4, {"cpu": 62.5, "mem_gb": 16.0, "gpu": 1000.0}, True)
+    assert (lane.kind, lane.cores, lane.memory_gb, lane.gpus) == (base.kind, base.cores, base.memory_gb, base.gpus)
+    assert not lane.max_mem_per_core_known   # its memory caps were not read
+    ai = shape("deltaai", "ghx4-interactive")
+    assert (ai.max_walltime, ai.max_nodes_per_job, ai.max_tres) == ("02:00:00", 2, False)
+    assert ai.billing == {"cpu": 27.777776, "mem_gb": 18.12389, "gpu": 2000.0}
+    gpu_debug = shape("anvil", "gpu-debug")
+    assert (gpu_debug.billing, gpu_debug.max_walltime, gpu_debug.max_nodes_per_job) == ({"gpu": 1.0}, None, None)
+
+
+def test_list_facilities_says_each_routes_quick_start_queue_in_one_line():
+    lines = {(e.id, s.route): s.quick_start for e in BundledCatalog(SEEDS).entries() for s in e.summary().routes}
+    assert lines[("expanse", "personal")] == ("For a short test, partition 'debug' usually starts sooner: ≤30 min, "
+                                              "≤2 nodes, its rate not known here.")
+    delta = ("For a short test, partition 'gpuA40x4-interactive' usually starts sooner: ≤1 h, ≤4 nodes, at twice the "
+             "rate of 'gpuA40x4'.")
+    assert lines[("delta", "facility")] == lines[("delta", "personal")] == delta
+    assert lines[("deltaai", "personal")] == ("For a short test, partition 'ghx4-interactive' usually starts sooner: "
+                                              "≤2 h, ≤2 nodes, at twice the rate of 'ghx4'.")
+    assert lines[("anvil", "facility")] == ("For a short test, partition 'debug' usually starts sooner: at the same "
+                                            "rate as 'shared'.")
+    assert lines[("anvil", "personal")] is None   # its default IS `debug`
+    for key in (("polaris", "facility"), ("aurora", "personal"), ("perlmutter", "personal"), ("sophia", "personal")):
+        assert lines.get(key) is None, key
+
+
+def test_the_rate_is_never_understated():
+    """The largest ratio of any weight, rounded UP: a block bills at most that many times as much there. Not known
+    where either queue's weights are not, where one bills by MAX_TRES and the other not, or where the lane bills a
+    TRES the block's queue does not."""
+    def rate(lane: dict | None, base: dict | None, *, lane_max: bool = False, base_max: bool = False) -> str:
+        return queues._rate(PartitionShape(name="q", billing=lane, max_tres=lane_max),
+                            PartitionShape(name="b", billing=base, max_tres=base_max), "b")
+
+    assert rate({"cpu": 1.0}, {"cpu": 1.0}) == "at the same rate as 'b'"
+    assert rate({"cpu": 2, "gpu": 1000}, {"cpu": 1, "gpu": 500}) == "at twice the rate of 'b'"
+    assert rate({"cpu": 0.5}, {"cpu": 1}) == "at half the rate of 'b'"
+    assert rate({"cpu": 3, "gpu": 500}, {"cpu": 1, "gpu": 500}) == "at up to 3× the rate of 'b'"
+    assert rate({"cpu": 1.0, "gpu": 250}, {"cpu": 1.0, "gpu": 500}) == "at no more than the rate of 'b'"
+    assert rate({"cpu": 1.234567}, {"cpu": 1}) == "at 1.24× the rate of 'b'"            # rounded up
+    assert rate({"cpu": 27.777776, "mem_gb": 18.12389}, {"cpu": 13.888888, "mem_gb": 9.06195}) == (
+        "at twice the rate of 'b'")                                                       # Slurm's six figures
+    unknown = "its rate not known here"
+    assert rate(None, {"cpu": 1}) == rate({"cpu": 1}, None) == rate(None, None) == unknown
+    assert rate({"cpu": 1, "gpu": 1}, {"cpu": 1}) == unknown                              # a TRES the base does not bill
+    assert rate({"cpu": 1}, {"cpu": 1}, lane_max=True) == unknown                         # billed otherwise
+    assert queues._rate(PartitionShape(name="q", billing={"cpu": 1}), None, "b") == unknown
+
+
+def test_max_walltime_reads_the_schedulers_form_and_nothing_else():
+    assert PartitionShape(name="q", max_walltime="1:00:00").max_walltime == "01:00:00"
+    assert PartitionShape(name="q", max_walltime="48:00:00").max_walltime == "48:00:00"
+    for bad in ("00:00:00", "1-00:00:00", "60", "infinite", 30, None, "01:60:00"):
+        assert PartitionShape(name="q", max_walltime=bad).max_walltime is None, bad
+    assert queues._limits(PartitionShape(name="q", max_walltime="01:30:00", max_nodes_per_job=1)) == ["≤1 h 30 min",
+                                                                                                         "≤1 node"]
+
+
+def test_the_ingest_refuses_a_quick_start_queue_it_cannot_describe():
+    row = _raw("expanse")
+    for quick, why in (({"shared": "gpu-debug"}, "'gpu-debug', which is not a row of its partitions"),
+                       ({"gpu": "debug"}, "'gpu', which is not a row of its partitions"),
+                       ({"debug": "debug"}, "names itself"),
+                       (["debug"], "must be a mapping"),
+                       ({"shared": "a b"}, "is not two partition names")):
+        bad = {**row, "defaults": {**row["defaults"], "quick_partition": quick}}
+        assert any(why in p for p in quick_partition_raw_problems(bad)), (quick, quick_partition_raw_problems(bad))
+    # read leniently: a pair that is not two partition names is dropped, never the entry
+    lenient = CatalogEntry.model_validate({**{k: v for k, v in row.items() if k != "aliases"},
+                                           "defaults": {**row["defaults"], "quick_partition": {"shared": "a b"}}})
+    assert lenient.defaults.quick_partition is None
+    # a personal route checks against the partitions it inherits
+    delta = _raw("delta")
+    bad = {**delta, "personal": {**delta["personal"], "defaults": {**delta["personal"]["defaults"],
+                                                                   "quick_partition": {"gpuA40x4": "nope"}}}}
+    assert quick_partition_raw_problems(bad) == [
+        "personal.defaults.quick_partition names 'nope', which is not a row of its partitions"]
+
+
+async def test_the_terms_say_the_quick_start_queue_on_a_facility_endpoint(monkeypatch):
+    """Delta's facility route: its published template takes a partition, so the spend question names the interactive
+    lane beside gpuA40x4 — and not once the block is on it."""
+    app = await _session(monkeypatch, template=DELTA_TEMPLATE, schema=DELTA_SCHEMA, eid="delta", version="4.19.0")
+    res = await _ensure_endpoint_up(app, shape="compute", account=DELTA_ACCOUNT)
+    assert res.status == "needs_confirmation" and res.block.quick_partition == "gpuA40x4-interactive", res.block
+    assert ("For a short test, partition 'gpuA40x4-interactive' usually starts sooner: ≤1 h, ≤4 nodes, at twice the "
+            "rate of 'gpuA40x4'.") in res.notice, res.notice
+    assert "Slurm estimates" not in res.notice   # no login shell on a facility endpoint: never an estimate there
+    on = await _ensure_endpoint_up(app, shape="compute", account=DELTA_ACCOUNT, partition="gpuA40x4-interactive")
+    assert on.block.quick_partition is None and "For a short test" not in on.notice, on.notice
+    # the block on the lane is priced: a slice of 1 core and its GPU bills its GPU at the lane's weight (MAX_TRES)
+    assert on.block.max_charge == 250.0 and "1 GPU × 1000" in (on.block.charge_basis or ""), on.block
+
+
+async def test_no_quick_start_queue_where_the_facility_takes_no_partition(monkeypatch):
+    """A facility endpoint whose template has no partition setting would drop the lane on the way: the terms never point
+    at it."""
+    app = await _session(monkeypatch, template=DELTA_TEMPLATE, schema=DELTA_SCHEMA, eid="delta", version="4.19.0")
+    real = terms.wire_keys
+    monkeypatch.setattr(terms, "wire_keys", lambda app, uec: real(app, uec) - {"partition"})
+    assert terms.quick_partition(app, "gpuA40x4") is None
+    res = await _ensure_endpoint_up(app, shape="compute", account=DELTA_ACCOUNT)
+    assert res.block.queue is None and res.block.quick_partition is None and "For a short test" not in res.notice
+
+
+async def test_connect_facility_states_the_quick_start_queue_with_the_next_blocks_terms(monkeypatch):
+    """Expanse, connected over SSH: the next block's terms (on `shared`) name `debug`, with its limits; its rate is not
+    known (no weights curated for either), so nothing claims it is the same."""
+    monkeypatch.setattr("tests.test_spend_terms._SshLike", _Real)   # the real facility's partitions and quick queues
+    _app, res = await _ssh_connect(monkeypatch, _entry("expanse"))
+    assert res.block is not None and res.block.quick_partition == "debug", res
+    assert ("For a short test, partition 'debug' usually starts sooner: ≤30 min, ≤2 nodes, its rate not known "
+            "here.") in res.notice, res.notice
+
+
+# ---- B. the estimated start: the commands, under a real shell --------------------------------------------------------
+
+WIRE = {"compute": True, "partition": "gpuA40x4", "account": DELTA_ACCOUNT, "walltime": "00:30:00",
+        "nodes_per_block": 1, "exclusive": False, "cores_per_node": 8, "mem_per_node": 16,
+        "scheduler_options": "#SBATCH --constraint=a40\n#SBATCH --gpus-per-node=1", "worker_init": "true"}
+
+
+def test_the_test_submission_is_the_blocks_own_script_in_parsls_order():
+    """parsl's SlurmProvider: its template's nodes, time (whole minutes) and one task per node, then scheduler_options,
+    `--exclusive` unless false, partition, account, memory, CPUs per task. Output to /dev/null; `true` for a body."""
+    assert queues.test_only_script(WIRE) == [
+        "#!/bin/bash", "#SBATCH --job-name=hpcb-start-estimate", "#SBATCH --output=/dev/null",
+        "#SBATCH --error=/dev/null", "#SBATCH --nodes=1", "#SBATCH --time=30", "#SBATCH --ntasks-per-node=1",
+        "#SBATCH --constraint=a40", "#SBATCH --gpus-per-node=1", "#SBATCH --partition=gpuA40x4",
+        f"#SBATCH --account={DELTA_ACCOUNT}", "#SBATCH --mem=16g", "#SBATCH --cpus-per-task=8", "true"]
+    whole = queues.test_only_script({"walltime": "01:00:59", "nodes_per_block": 2, "partition": "", "account": ""})
+    assert whole == ["#!/bin/bash", "#SBATCH --job-name=hpcb-start-estimate", "#SBATCH --output=/dev/null",
+                     "#SBATCH --error=/dev/null", "#SBATCH --nodes=2", "#SBATCH --time=60",
+                     "#SBATCH --ntasks-per-node=1", "#SBATCH --exclusive", "true"]   # parsl's default: exclusive
+    assert queues.test_only_script({"walltime": "00:00:30"}) is None   # under a minute: --time=0 is no limit
+    assert queues.test_only_script({"walltime": None}) is None
+
+
+def _stub(bin_dir: Path, name: str, body: str) -> None:
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    p = bin_dir / name
+    p.write_text("#!/bin/sh\n" + body)
+    p.chmod(0o755)
+
+
+def _run(cmd: str, bin_dir: Path) -> str:
+    env = {"PATH": f"{bin_dir}:/usr/bin:/bin", "STUB": str(bin_dir)}
+    return subprocess.run([_SH, "-c", cmd], capture_output=True, text=True, env=env, timeout=30).stdout
+
+
+@pytest.mark.skipif(_SH is None, reason="needs sh")
+def test_sbatch_test_only_gets_the_script_on_stdin_and_its_answer_is_read(tmp_path):
+    bin_dir = tmp_path / "bin"
+    _stub(bin_dir, "sbatch", 'cat > "$STUB/stdin"; echo "$*" > "$STUB/args"; echo "$SLURM_TIME_FORMAT" > "$STUB/fmt"\n'
+                             'echo "sbatch: Job 4242 to start at $(( $(date +%s) + 720 )) using 8 processors on nodes '
+                             'n001 in partition gpuA40x4" >&2\n')
+    out = _run(queues.test_only_cmd(WIRE), bin_dir)
+    assert (bin_dir / "stdin").read_text().splitlines() == queues.test_only_script(WIRE)
+    assert (bin_dir / "args").read_text().strip() == "--test-only" and (bin_dir / "fmt").read_text().strip() == "%s"
+    est = queues.read_estimate(out)
+    assert est is not None and 715 <= est.start - est.now <= 725, out
+    assert queues.when_words(est).endswith(" facility time (in ~12 min)"), queues.when_words(est)
+
+
+@pytest.mark.skipif(_SH is None, reason="needs sh")
+def test_a_refused_or_silent_test_submission_gives_no_estimate(tmp_path):
+    bin_dir = tmp_path / "bin"
+    _stub(bin_dir, "sbatch", 'cat >/dev/null; echo "sbatch: error: Batch job submission failed: Invalid account" >&2;'
+                             " exit 1\n")
+    assert queues.read_estimate(_run(queues.test_only_cmd(WIRE), bin_dir)) is None
+    _stub(bin_dir, "sbatch", "cat >/dev/null\n")
+    assert queues.read_estimate(_run(queues.test_only_cmd(WIRE), bin_dir)) is None
+
+
+@pytest.mark.skipif(_SH is None, reason="needs sh")
+def test_the_queued_reads_ask_the_scheduler_for_its_plan(tmp_path):
+    bin_dir = tmp_path / "bin"
+    _stub(bin_dir, "squeue", 'echo "$*" > "$STUB/args"; echo "$SLURM_TIME_FORMAT" > "$STUB/fmt"; '
+                             'echo $(( $(date +%s) + 3000 ))\n')
+    est = queues.read_estimate(_run(queues.queued_cmd("slurm", "123"), bin_dir), queued=True)
+    assert (bin_dir / "args").read_text().strip() == "--start -h -o %S -j 123"
+    assert (bin_dir / "fmt").read_text().strip() == "%s" and est is not None and 2995 <= est.start - est.now <= 3005
+    _stub(bin_dir, "squeue", 'echo "N/A"\n')
+    assert queues.read_estimate(_run(queues.queued_cmd("slurm", "123"), bin_dir), queued=True) is None
+    _stub(bin_dir, "qstat", 'echo "$*" > "$STUB/args"; printf "Job Id: 77.pbs01\\n    job_state = Q\\n'
+                            '    estimated.start_time = Sat Dec 12 14:05:00 2026\\n"\n')
+    out = _run(queues.queued_cmd("pbs", "77.pbs01"), bin_dir)
+    assert (bin_dir / "args").read_text().strip() == "-f 77.pbs01"
+    assert "HPCB_START Sat Dec 12 14:05:00 2026" in out, out
+    for bad in ("12;rm", "12[]", "1_[0-3]", "", "$(x)"):
+        assert queues.queued_cmd("slurm", bad) is None and queues.queued_cmd("pbs", bad) is None, bad
+
+
+# ---- B. the estimated start: what is said ----------------------------------------------------------------------------
+
+NOW = calendar.timegm((2026, 12, 12, 19, 53, 0, 0, 0, 0))   # 13:53 at UTC-06:00
+
+
+def _out(start: str, *, offset: str = "-0600") -> str:
+    return f"HPCB_NOW {NOW} {offset}\nHPCB_START {start}\n"
+
+
+def test_an_estimate_is_read_from_every_form_a_scheduler_prints_and_never_made_up():
+    at = NOW + 12 * 60
+    assert queues.read_estimate(_out(str(at))) == queues.Estimate(at, NOW, -6 * 3600)
+    assert queues.read_estimate(_out("2026-12-12T14:05:00")).start == at        # Slurm's ISO, facility local time
+    assert queues.read_estimate(_out("Sat Dec 12 14:05:00 2026")).start == at   # PBS's, facility local time
+    for none in ("N/A", "Unknown", "", "soon", "2026-13-40T99:00:00", "Sat Foo 12 14:05:00 2026"):
+        assert queues.read_estimate(_out(none)) is None, none
+    assert queues.read_estimate(_out("2026-12-12T14:05:00", offset="")) is None   # local time, no offset to place it
+    assert queues.read_estimate(_out(str(at), offset="")).offset_s is None        # epoch needs none
+    assert queues.read_estimate(_out(str(NOW + 400 * 86400))) is None             # Slurm's "no plan"
+    assert queues.read_estimate("HPCB_START 1\n") is None                          # no clock read
+    past = str(NOW - 600)
+    assert queues.read_estimate(_out(past)).start == NOW                         # before a submit: at once
+    assert queues.read_estimate(_out(past), queued=True) is None                 # a queued job's stale plan
+
+
+def test_when_is_said_in_the_users_terms():
+    def said(delta_s: int, offset: int | None = -6 * 3600) -> str:
+        return queues.when_words(queues.Estimate(NOW + delta_s, NOW, offset))
+
+    assert said(0) == "at once (~13:53 facility time)"
+    assert said(12 * 60) == "~14:05 facility time (in ~12 min)"
+    assert said(3 * 3600) == "~16:53 facility time (in ~3 h)"
+    assert said(30 * 3600) == "~Dec 13 19:53 facility time (in ~30 h)"
+    assert said(3 * 86400) == "~Dec 15 13:53 facility time (in ~3 days)"
+    assert said(12 * 60, None) == "in ~12 min"
+
+
+class _Real(FakeFacility):
+    """An SSH facility as the server sees one: it comes up warm (a fake), with a REAL SlurmFacility built from a
+    registry route — its config, its size mapping (dispatch_uec, block_size), its partitions and quick-start queues."""
+
+    def __init__(self, real: SlurmFacility) -> None:
+        super().__init__()
+        self.workers = 1
+        self._real = real
+        self.profile = real.profile
+        self.account_required = real.account_required
+        self.partitions = real.partitions
+        self.quick_partition = real.quick_partition
+        self.scheduler = real.profile.scheduler
+
+    @property
+    def takes_resources(self):
+        return True
+
+    def config_template(self, profile):
+        return self._real.config_template(profile)
+
+    def dispatch_uec(self, uec):
+        return self._real.dispatch_uec(uec)
+
+    def block_size(self, uec):
+        return self._real.block_size(uec)
+
+
+async def _delta_personal(monkeypatch, answer: str | None = None, *, delay: float = 0.0) -> tuple[AppCtx, list[str]]:
+    """Delta's personal route bound, its login shape up; every login command recorded, `sbatch --test-only` answered
+    with `answer` (after `delay` s)."""
+    prof = remote.profile_from_catalog_entry(_entry("delta").route("personal"), user="u", account="")
+    app = AppCtx(facility=_Real(SlurmFacility(prof, cli=None)), profile=Profile())
+    _runners(app)
+    up = await _ensure_endpoint_up(app, shape="login")
+    assert up.status == "up", up
+    sent: list[str] = []
+
+    async def run_shell(app_, cmd, session_id="default", shape="compute", **_kw):
+        sent.append(cmd)
+        if "sbatch --test-only" in cmd:
+            await asyncio.sleep(delay)
+            if answer is None:
+                raise RuntimeError("the login worker went away")
+            return ShellOutcome(phase="complete", block_state="warm", exit_code=0, stdout=answer)
+        return ShellOutcome(phase="complete", block_state="warm", exit_code=0, stdout="")
+
+    monkeypatch.setattr(server, "_run_shell", run_shell)
+    return app, sent
+
+
+async def test_the_spend_question_carries_slurms_estimate_for_exactly_this_block(monkeypatch):
+    soon = int(time.time()) + 12 * 60
+    app, sent = await _delta_personal(monkeypatch, f"HPCB_NOW {int(time.time())} +0000\nHPCB_START {soon}\n")
+    res = await _ensure_endpoint_up(app, shape="compute", account=DELTA_ACCOUNT)
+    assert res.status == "needs_confirmation", res
+    tests = [c for c in sent if "sbatch --test-only" in c]
+    assert tests == [queues.test_only_cmd(app.facility.dispatch_uec(app.shapes["compute"].user_endpoint_config))]
+    for line in ("#SBATCH --partition=gpuA40x4", f"#SBATCH --account={DELTA_ACCOUNT}", "#SBATCH --gpus-per-node=1"):
+        assert line in tests[0], tests[0]
+    assert ("Slurm estimates a block on these terms would start ~" in res.notice
+            and " facility time (in ~12 min) — its answer to sbatch --test-only, which submits nothing: an estimate, "
+                "never a promise." in res.notice), res.notice
+    assert "For a short test, partition 'gpuA40x4-interactive' usually starts sooner" in res.notice
+    assert app.shapes["compute"].spend_confirmed is False and not app.shapes["compute"].block.since
+
+
+async def test_no_estimate_is_said_when_the_scheduler_gives_none_or_the_read_fails(monkeypatch):
+    for answer in (f"HPCB_NOW {int(time.time())} +0000\nHPCB_START N/A\n", None):
+        app, sent = await _delta_personal(monkeypatch, answer)
+        res = await _ensure_endpoint_up(app, shape="compute", account=DELTA_ACCOUNT)
+        assert res.status == "needs_confirmation" and "estimate" not in res.notice, res.notice
+        assert any("sbatch --test-only" in c for c in sent)
+
+
+async def test_a_hung_read_never_holds_the_spend_question(monkeypatch):
+    monkeypatch.setattr(queues, "ESTIMATE_TIMEOUT_S", 0.2)
+    app, _sent = await _delta_personal(monkeypatch, "HPCB_NOW 1 +0000\nHPCB_START 2\n", delay=30.0)
+    t0 = time.monotonic()
+    res = await _ensure_endpoint_up(app, shape="compute", account=DELTA_ACCOUNT)
+    assert res.status == "needs_confirmation" and time.monotonic() - t0 < 10 and "Slurm estimates" not in res.notice
+
+
+async def test_never_read_without_a_login_shell_that_is_already_up(monkeypatch):
+    """A cold login shape is never warmed (or bootstrapped) for an estimate."""
+    app, sent = await _delta_personal(monkeypatch, "HPCB_NOW 1 +0000\nHPCB_START 2\n")
+    app.shapes["login"].block.warm_confirmed_at = None
+    res = await _ensure_endpoint_up(app, shape="compute", account=DELTA_ACCOUNT)
+    assert res.status == "needs_confirmation" and not [c for c in sent if "sbatch" in c]
+    fake = SimpleNamespace(facility=FakeFacility(), state=SimpleNamespace(endpoint_id="e"), shapes={})
+    fake.facility.supported_shapes = ("compute",)
+    assert not queues._reachable(fake)
+
+
+def _probe(state: str, job: str = "4242") -> scheduler_ops.PilotProbe:
+    return scheduler_ops.PilotProbe("queued", "", frozenset({job}), (), live=((job, state, "Priority", "PENDING"),),
+                                    subject=job)
+
+
+def test_only_a_pilot_still_waiting_to_start_is_asked_about():
+    assert server._queued_pilot(_probe("P")) == "4242"
+    assert server._queued_pilot(_probe("Q")) == server._queued_pilot(_probe("W")) == "4242"
+    for state in ("H", "N", "R"):
+        assert server._queued_pilot(_probe(state)) is None, state
+    assert server._queued_pilot(None) is None
+    assert server._queued_pilot(scheduler_ops.PilotProbe("unknown", "", frozenset(), ())) is None
+
+
+async def test_the_provisioning_answer_says_when_the_queued_pilot_is_planned_to_start(monkeypatch):
+    app, sent = await _delta_personal(monkeypatch)
+    rt = server._shape_runtime(app, "compute")
+    rt.spend_confirmed = True
+
+    async def probe(app_, shape, rt_, eid, elapsed):
+        return "pilot 4242 is queued (Priority).", _probe("P")
+
+    monkeypatch.setattr(server, "_probe_cold_block", probe)
+    planned = int(time.time()) + 45 * 60
+
+    async def run_shell(app_, cmd, session_id="default", shape="compute", **_kw):
+        sent.append(cmd)
+        return ShellOutcome(phase="complete", block_state="warm", exit_code=0,
+                            stdout=f"HPCB_NOW {int(time.time())} +0100\nHPCB_START {planned}\n")
+
+    monkeypatch.setattr(server, "_run_shell", run_shell)
+    st = server.EndpointStatus(status="provisioning", block_state="provisioning", endpoint_id=app.state.endpoint_id,
+                               notice="allocating nodes on 'gpuA40x4'…")
+    applied = server._Applied(named=set(), partition="gpuA40x4", account=DELTA_ACCOUNT, receipt="",
+                              switched_from=None, was_confirmed=True, ignored_partition=None, ignored_size=[])
+    out = await server._finish_answer(app, "compute", rt, applied, server._Pending(st, 120.0, True))
+    assert sent == [queues.queued_cmd("slurm", "4242")], sent
+    assert "The scheduler estimates pilot 4242 will start ~" in out.notice, out.notice
+    assert (" facility time (in ~45 min) — its backfill plan (squeue --start), an estimate that moves with the queue, "
+            "never a promise.") in out.notice, out.notice
+    assert out.block_job_id == "4242"
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="needs bash")
+async def test_a_queued_jobs_status_says_when_the_scheduler_plans_to_start_it(tmp_path):
+    """Jobs mode (the fake Slurm of batch phase 2a, under real bash): a PENDING job's status carries squeue's planned
+    start (the fake prints it as Slurm does, in local time, ignoring SLURM_TIME_FORMAT); with none, nothing is said."""
+    from tests.fake_sched import FakeSched
+    from tests.test_batch_phase2a import _app as _world_app
+    from tests.test_batch_phase2a import _confirmed
+
+    sched = FakeSched(tmp_path / "sched", user="u")
+    world = SimpleNamespace(sched=sched, app=_world_app(tmp_path, sched))
+    out = await _confirmed(world.app, command="sleep 60")
+    job, native = out.job.job_id, out.job.native_id
+    st = await server._status(world.app, job)
+    assert st.job.state == "PENDING" and "estimate" not in (st.notice or ""), st.notice
+    world.sched.set(native, expected_start=time.time() + 20 * 60)
+    st = await server._status(world.app, job)
+    assert "The scheduler estimates it will start ~" in st.notice and "(in ~20 min)" in st.notice, st.notice
+
+
+def test_every_estimate_read_is_free_read_only_and_capped():
+    """The commands hold no submit, no cancel, no change: `sbatch --test-only` (a query), squeue, qstat, date — each
+    scheduler command under `timeout` where the login node has it."""
+    for cmd in (queues.test_only_cmd(WIRE), queues.queued_cmd("slurm", "1"), queues.queued_cmd("pbs", "1.s")):
+        assert cmd is not None and 'T="timeout 10"' in cmd and "$T " in cmd
+        for verb in ("scancel", "qdel", "qsub", "scontrol", "qalter", "rm "):
+            assert verb not in cmd, (verb, cmd)
+        try:
+            sub = scheduler_ops._submission(cmd, inside_job=False)
+        except scheduler_ops.Unanalysable:   # read as no submit, as the server reads it
+            sub = None
+        assert sub is None, (cmd, sub)
+    assert queues.ESTIMATE_TIMEOUT_S <= 15

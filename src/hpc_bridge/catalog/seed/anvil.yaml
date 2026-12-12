@@ -115,6 +115,13 @@
          billing: {gpu: 1.0}}
       - {name: highmem, kind: per_core, why: "11 of 21 running jobs slices (2026-12-09); DefMemPerCPU=7950",
          cores: 128, memory_gb: 1007.2, mem_per_core_mb: 7950, max_mem_per_core_mb: 7950, billing: {cpu: 4.0}}
+      - {name: gpu-debug, billing: {gpu: 1.0},
+         why: "Purdue Anvil: for short GPU tests; GRES/gpu=1.0 (read live 2026-12-12); limits and nodes not read"}
+    # For a short test, the queue that usually starts sooner (hpc_bridge.queues): `debug` for CPU work (CPU=1.0, the
+    # rate of `shared`), `gpu-debug` for GPU work (GRES/gpu=1.0, the rate of `gpu`), read live 2026-12-12. Their QOS
+    # limits were not read, so the terms say only the rate. `highmem` has none: `debug` gives a quarter of its memory per
+    # core. The terms say it, never switch to it; the personal route (default `debug`) inherits it.
+    quick_partition: {shared: debug, wholenode: debug, wide: debug, standard: debug, gpu: gpu-debug}
   provenance: curated
   last_validated: 2026-12-09
   verification:                    # written by agentic/registry_reprove.py — what the live run met

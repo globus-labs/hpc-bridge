@@ -88,7 +88,12 @@
     # gpuA100x8), an H200's 3000; on `cpu` a core-hour is 1000. Each partition's weights make a node's cores, memory and
     # GPUs bill about alike, so a GPU slice bills its GPUs until it holds more than their share of the node's cores or
     # memory (on gpuA40x4: 16 cores or 62.5 GB a GPU), which then bill instead. MaxNodes=1 on gpuH200x8. Not described:
-    # gpuMI100x8 (no job seen running), and the -interactive and -preempt variants (double and half the weights).
+    # gpuMI100x8 (no job seen running), and the -interactive and -preempt variants (double and half the weights) but
+    # one: `gpuA40x4-interactive`, the queue for short tests on A40s, read live 2026-12-12 (free, read-only): MaxTime
+    # 01:00:00, MaxNodes 4, TRESBillingWeights CPU=62.5, Mem=16G, GRES/gpu=1000 — twice gpuA40x4's, under the same
+    # MAX_TRES. Its node is taken as gpuA40x4's (64 cores, 251.6 GB, 4 A40s; DefMemPerCPU=1000 is the cluster's): its
+    # weights balance that node exactly as gpuA40x4's do, so the terms can price a block there; not read on its own, nor
+    # its memory caps (so the terms say memory beyond a slice's cores may bill more cores).
     partitions:
       - {name: cpu, kind: per_core, why: "DefMemPerCPU=1000 (CR_CORE_MEMORY); 15 of 601 running jobs whole-node",
          cores: 128, memory_gb: 251.6, gpus: 0, mem_per_core_mb: 1000, max_mem_per_core_known: true,
@@ -105,6 +110,12 @@
       - {name: gpuH200x8, kind: per_core, why: "DefMemPerCPU=1000 (CR_CORE_MEMORY); 0 of 24 running jobs whole-node",
          cores: 96, memory_gb: 2015.5, gpus: 8, mem_per_core_mb: 1000, max_mem_per_core_known: true,
          max_nodes_per_job: 1, billing: {cpu: 250, mem_gb: 12, gpu: 3000}, max_tres: true}
+      - {name: gpuA40x4-interactive, kind: per_core, why: "NCSA Delta: for short tests on A40s; up to 1 h, 4 nodes;
+         twice gpuA40x4's weights (read live 2026-12-12)", cores: 64, memory_gb: 251.6, gpus: 4, mem_per_core_mb: 1000,
+         max_walltime: "01:00:00", max_nodes_per_job: 4, billing: {cpu: 62.5, mem_gb: 16, gpu: 1000}, max_tres: true}
+    # For a short test, the queue that usually starts sooner (hpc_bridge.queues): the terms say it, never switch to it.
+    # Both routes take a partition (the facility template consumes `partition`), so the personal route inherits it.
+    quick_partition: {gpuA40x4: gpuA40x4-interactive}
     extra:
       cores_per_node: 1
       scheduler_options: "#SBATCH --gpus-per-node=1"   # Delta's GPU partitions require a GPU request

@@ -69,5 +69,14 @@ Allocation output is parsed by a **deterministic, plugin-side parser** keyed by 
 probe for the block's default slice, its validation and its cost ([[Resource requests]]). Read leniently, checked
 strictly at ingest (`partitions_raw_problems`). Expanse and Anvil carry theirs since 2026-10-24 (re-ingest pending).
 
+**`defaults.quick_partition` (2026-12-12).** The queue the facility keeps for short tests (debug / interactive), by
+the partition a block is on — `{gpuA40x4: gpuA40x4-interactive}`, or a lane for CPU work and one for GPU work
+(Anvil's `{shared: debug, …, gpu: gpu-debug}`). Each name is a row of `partitions` (a lane's `max_walltime`,
+`max_nodes_per_job` and billing weights are what the terms say of it), checked at ingest
+(`quick_partition_raw_problems`; a personal route checks against the partitions it inherits), read leniently. The
+terms and `RouteSummary.quick_start` point at it in one line, its rate never understated; hpc-bridge never switches to
+it ([[queues]]). Set on Expanse, Delta (both routes), DeltaAI and Anvil (both routes), read live 2026-12-12; the PBS
+facilities and Perlmutter default to their debug queues already. Re-ingest pending.
+
 ## See also
-[[The MCP tools]] · [[Discovery today]] · [[Globus index discovery channel]] · [[Discovery channel model]] · [[facility-remote]] · [[facility-mep]] · [[MEP & templated endpoints]] · [[MEP facilities survey]] · [[login]] · [[state]] · [[server]]
+[[The MCP tools]] · [[queues]] · [[Discovery today]] · [[Globus index discovery channel]] · [[Discovery channel model]] · [[facility-remote]] · [[facility-mep]] · [[MEP & templated endpoints]] · [[MEP facilities survey]] · [[login]] · [[state]] · [[server]]

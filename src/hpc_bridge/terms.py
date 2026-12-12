@@ -6,7 +6,7 @@ from __future__ import annotations
 from collections.abc import Collection, Mapping
 from typing import Any, Literal
 
-from . import config, resources
+from . import config, queues, resources
 from .config import _parse_hhmmss
 from .context import AppCtx, ShapeRuntime, _has_login_shape
 from .cost import _block_nodes
@@ -157,7 +157,19 @@ def block_terms(app: AppCtx, rt: ShapeRuntime, *, named: Collection[str] = ()) -
         size_why=_size_why(size, app),
         max_charge=cost[0] if cost else None, charge_basis=cost[1] if cost else None,
         charge_unit=(getattr(app, "charge_unit", None) or "billing units") if cost else None,
+        quick_partition=quick_partition(app, queue),
     )
+
+
+def quick_partition(app: AppCtx, queue: str | None) -> str | None:
+    """The queue the bound route keeps for short tests that serves a block on `queue` (queues.quick_lane: the
+    registry's, described as a partition), where the block is not already on it and the facility takes a partition —
+    a facility endpoint whose template has no partition setting would drop it — else None."""
+    fac = app.facility
+    lane = queues.quick_lane(queue, getattr(fac, "quick_partition", None), getattr(fac, "partitions", None))
+    if lane is None or "partition" not in wire_keys(app, {"partition": lane.name, "compute": True}):
+        return None
+    return lane.name
 
 
 def _size_why(size: resources.Size, app: AppCtx) -> str | None:
