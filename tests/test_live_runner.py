@@ -2309,7 +2309,7 @@ def test_the_daily_recolour_workflow():
 def test_the_readme_heads_with_the_tile_and_one_link_to_the_status_page():
     """The tile replaces the wordmark and the badges (L33): drawn by the runner on facility-status, it shows the
     facilities known good itself, so the README names none and needs no edit when one joins. One link, to the status
-    page, from the tile and from a small "what these mean" under it."""
+    page, from the tile alone: the small "what these mean" under it was taken out (the maintainer, 2026-12-12)."""
     readme = (REPO / "README.md").read_text()
     tile_url = "https://raw.githubusercontent.com/globus-labs/hpc-bridge/facility-status/tile.svg"
     page = "https://github.com/globus-labs/hpc-bridge/blob/facility-status/STATUS.md"
@@ -2318,7 +2318,7 @@ def test_the_readme_heads_with_the_tile_and_one_link_to_the_status_page():
     assert img and (img[1], img[2]) == (page, tile_url)
     assert 'alt="hpc-bridge: the HPC facilities it has been tested on — click for details"' in img[3]
     assert 600 <= int(re.search(r'width="(\d+)"', img[3])[1]) <= 680
-    assert re.search(rf'<a href="{re.escape(page)}">[Ww]hat these mean</a>', head)
+    assert "hat these mean" not in readme and head.count(page) == 1   # the tile is the one link
     assert head.lstrip().startswith('<p align="center">')
     assert set(re.findall(r"https://[^\s\"')]*facility-status[^\s\"')]*", readme)) == {tile_url, page}
     assert "shields.io" not in readme and "/badges/" not in readme and "Where it runs" not in readme
