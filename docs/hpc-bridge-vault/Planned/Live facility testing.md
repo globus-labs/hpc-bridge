@@ -245,7 +245,8 @@ The cheapest partition and size for `runs` come with stage 2.
 ### The README tile
 The README opens with one image, `https://raw.githubusercontent.com/globus-labs/hpc-bridge/facility-status/tile.svg`
 (width 640, centred, static alt text "hpc-bridge: the HPC facilities it has been tested on — click for details"),
-linked to `STATUS.md` on the status branch, with a small "What these mean" link under it to the same page (L33). It
+linked to `STATUS.md` on the status branch: the tile is the one link (L33; a small "What these mean" link under it
+was taken out, the maintainer, 2026-12-12). It
 replaces both the wordmark image and the "Where it runs" table. The tile (`live/tile.py`, drawn by
 `status.render_tile`; stdlib only, as the daily redraw needs) is the design's board D in the wordmark's brand
 (`docs/media/wordmark.html`): the navy tile (`#10233a`, a faint white edge, radius 18) with the chevron, `hpc-bridge`
