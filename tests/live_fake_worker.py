@@ -7,7 +7,10 @@ HPCB_FAKE_MODE:
 - `meet:N`: a connect waits (20 s at most) until N facilities' connects have begun, so workers running at once are
   seen to overlap;
 - `hang`: a connect waits until it is cancelled (a Ctrl-C passed on to the worker);
-- `crash:<facility>`: that facility's worker ends at once, handing back nothing.
+- `crash:<facility>`: that facility's worker ends at once, handing back nothing;
+- `sigint-at-start:<facility>`: that worker is sent a Ctrl-C before anything else it does (before its handler is in
+  place, as a Ctrl-C passed on the instant it started would be);
+- `sigint-after-sweep`: each worker is sent a Ctrl-C once its sweep has ended, before its result is written.
 """
 from __future__ import annotations
 
@@ -15,9 +18,15 @@ import asyncio
 import json
 import os
 import pickle
+import signal
 import sys
 import time
 from pathlib import Path
+
+_MODE = os.environ.get("HPCB_FAKE_MODE", "")
+if _MODE.startswith("sigint-at-start:") and pickle.loads(Path(sys.argv[1]).read_bytes()).facility == \
+        _MODE.split(":", 1)[1]:
+    os.kill(os.getpid(), signal.SIGINT)   # blocked since the worker started (workers.Process): it waits for main
 
 
 def _log(**kw) -> None:
@@ -76,6 +85,17 @@ def main() -> None:
             print("this worker ends here, handing back nothing")
             sys.stdout.flush()
             os._exit(3)
+    if mode == "sigint-after-sweep":
+        from live import run
+
+        real_sweep = run.sweep
+
+        async def sweep_then_ctrl_c(*a, **kw):
+            await real_sweep(*a, **kw)
+            os.kill(os.getpid(), signal.SIGINT)   # lands once the sweep has ended: its results must still come back
+            time.sleep(0.2)
+
+        run.sweep = sweep_then_ctrl_c
     from live import workers
 
     code = workers.main(sys.argv[1:])

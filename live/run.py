@@ -121,12 +121,10 @@ def take_lock(root: Path) -> int | None:
 
 
 def release_lock(fd: int) -> None:
-    import fcntl
-
-    try:
-        fcntl.flock(fd, fcntl.LOCK_UN)
-    finally:
-        os.close(fd)
+    """This process's hold on the sweep's lock let go by closing its descriptor, never by an unlock: the workers share
+    the lock's open file description (they inherit it), so `flock(LOCK_UN)` would let the lock go under any still
+    running. Closed, it goes once the last process holding it has exited."""
+    os.close(fd)
 
 
 def inside_own_state(root: Path) -> bool:
@@ -142,9 +140,9 @@ def keep_awake(platform: str = sys.platform, spawn: Callable[..., Any] = subproc
     when caffeinate cannot start, the sweep runs as before (said once)."""
     if platform != "darwin":
         return False
-    try:
+    try:   # in a session of its own: the terminal's Ctrl-C must not end it while the releases and teardowns run
         spawn(["caffeinate", "-i", "-w", str(os.getpid())], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-              stderr=subprocess.DEVNULL)
+              stderr=subprocess.DEVNULL, start_new_session=True)
     except OSError as exc:
         print(f"Note: could not keep this Mac awake ({exc}); a sleep mid-sweep drops the SSH sign-ins.")
         return False
@@ -894,8 +892,11 @@ def _locked_sweep(a: argparse.Namespace, root: Path, plan: list[Planned], facili
                        today=now.date(), message=f"sweep {sweep_id}: {a.level}: {summary}",
                        push=a.push, saved=saved, results_dir=root / "results")
     shutil.rmtree(work_dir, ignore_errors=True)   # the hand-over files: what they held is in the results and the log
-    lost = f"; {len(gathered.lost)} worker(s) handed back no results" if gathered.lost else ""
-    print(f"sweep {sweep_id}: {summary}{lost}{' (interrupted)' if gathered.interrupted else ''}. Results kept in "
+    troubles = [f"{len(gathered.lost)} worker(s) handed back no results" if gathered.lost else "",
+                f"{len(gathered.unstarted)} could not start" if gathered.unstarted else "",
+                f"the runner met an error ({gathered.error})" if gathered.error else ""]
+    said = "".join(f"; {t}" for t in troubles if t)
+    print(f"sweep {sweep_id}: {summary}{said}{' (interrupted)' if gathered.interrupted else ''}. Results kept in "
           f"{saved}; the raw log (local only) in {log}")
     left = may_be_left(gathered)
     if left:
@@ -904,22 +905,27 @@ def _locked_sweep(a: argparse.Namespace, root: Path, plan: list[Planned], facili
             print(f"  WARNING: {w}")
     if code:
         return _then_pending(code, a, root)
+    if gathered.error:   # its workers were stopped by the runner, not by a Ctrl-C: a failure
+        return _then_pending(EXIT_FAILED, a, root)
     if gathered.interrupted:
         return _then_pending(EXIT_INTERRUPTED, a, root)
-    return _then_pending(EXIT_FAILED if counts["failed"] or gathered.lost else EXIT_OK, a, root)
+    failed = counts["failed"] or gathered.lost or gathered.unstarted
+    return _then_pending(EXIT_FAILED if failed else EXIT_OK, a, root)
 
 
 def may_be_left(gathered: workers.Gathered) -> list[str]:
     """Every warning the workers' routes gave (an endpoint left on a login node, a block that may still bill), said
     again in one place at the end: the facilities' lines interleave while they run. And, for a worker that handed back
-    no results, what its facility may have left."""
+    no results, what its facility may have left, with every block job it named (its `runs.JOB_SAID` lines)."""
     left = [w for _p, o in gathered.done for w in o.warnings]
     for job in gathered.lost:
         billed = any(p.level == "runs" and not p.skip for p in job.steps)
+        jobs = [ln for ln in gathered.lines.get(job.facility, []) if runs.JOB_SAID in ln]
         left.append(f"{job.facility}: its worker ended without handing back its results (what it printed is above, and "
                     "in the log): a route of it may have left its endpoint running on a login node"
                     + (f", and its runs block may still bill: list your jobs on a {job.facility} login node and cancel "
                        "the hpc-bridge one by its job id" if billed else "")
+                    + (f" (it named: {'; '.join(jobs)})" if jobs else "")
                     + f". `python -m live.run --only {job.facility}` reconnects by name and tears down what it finds.")
     return left
 

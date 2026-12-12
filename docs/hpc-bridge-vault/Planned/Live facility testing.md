@@ -265,11 +265,16 @@ maintainer approved L45–L47, and L48 is a confirmed bug):
   two workers booking at once can neither lose an entry nor pass a facility's monthly 20 in a unit.
 - **L47. Shorter blocks, longer waits.** A runs block's walltime defaults to `00:05:00` (the check needs under a
   minute; a short job backfills), and `queue_wait_min` to 90 (pending is free).
-- **L48. An SU is a core-hour.** Expanse's partitions bill by MAX_TRES with `TRESBillingWeights=cpu=3600,…`: one
-  core-hour is 3600 billing units, so a bill of billing × elapsed failed every Expanse block "spend understated" at
-  3600 times. An SU bill is its billing over the partition's CPU weight, read live at reconciliation over the same login
-  node (`scontrol show partition <p> -o`; `cpu` or `CPU`, Anvil's `CPU=1.0`); none set (Midway3: billing is the CPUs)
-  or not read: 1, and the result's local log says which (its public evidence keeps to the allow-list, L41).
+- **L48. An SU bill in the facility's own units.** Expanse's partitions bill by MAX_TRES with
+  `TRESBillingWeights=cpu=3600,mem=1800.00G,node=0` (read live 2026-12-12): one core-hour is 3600 billing units, and its
+  SU are core-hours, so a bill of billing × elapsed failed every Expanse block "spend understated" at 3600 times. An SU
+  bill is its billing over a committed per-facility constant, billing units per SU (`runs.BILLING_UNITS_PER_SU`:
+  Expanse 3600, every other facility 1). Never the partition's live CPU weight: the first build divided by it, and the
+  review of the parallel build (2026-12-12) found that elsewhere a weight is a price — Anvil's `highmem` (`CPU=4.0`,
+  in the repo's own seed) charges a core-hour 4 SU, so its bill would have read 4× low and passed an understated worst
+  case. The live weight is still read at reconciliation (`scontrol show partition <p> -o`; not a finite number above 0
+  counts as none) and said in the result's local log, as evidence only (its public evidence keeps to the allow-list,
+  L41).
 
 ## The facilities
 
@@ -497,9 +502,11 @@ the connects sweep behind guards that allow none, and the source scan (L36).
    command. A facility route's drain is a note naming the same.
 7. **hpc-bridge's meter** (L38), then the reading: a personal route's accounting over its own login shape, polled
    every 60 s until the job has left the queue (20 min at most) — an error there fails the route, `runs: bill not
-   read (<class>)` (L44); for an SU bill on Slurm, then the partition's CPU billing weight over the same login node
-   (`runs.cpu_weight`, L48); a facility route's metadata read again (unchanged: its verification block), its
-   accounting deferred (L39).
+   read (<class>)` (L44); for an SU bill on Slurm, then the partition's CPU billing weight over the same login node,
+   as evidence beside the bill, never its divisor (`runs.cpu_weight`, L48); a facility route's metadata read again
+   (unchanged: its verification block), its accounting deferred (L39). Each job id hpc-bridge names for the block is
+   said at once, in one plain line with its cancel command (`runs.note_job`), so a worker that hands back nothing still
+   names the job to cancel.
 8. **Teardown** (a detach on a facility route), shielded and in a `finally`: it always runs (L44); the approval
    revoked.
 9. **Settle** (`runs.settle`): the ledger takes the bill (a save that fails is said, never fatal); the result its
@@ -535,18 +542,26 @@ refuses it: `runs: terms not as asked` (skipped). Name the route's own walltime 
 `live/workers.py` (L45). `run.py`'s sweep splits the plan into one job per facility (`workers.jobs_for`, the plan's
 order) and `workers.run_all` runs them, at most `--jobs` at once (default 4), started in the plan's order and gathered
 in it, whatever order they finish in. Each job is pickled into `<root>/work/<sweep>/<facility>.spec` (0600) for its
-worker, `python -m live.workers <spec>`, which runs `run.sweep` over the facility's steps exactly as the sequential
-sweep did — the runs level's reads over the personal route and its interrupted-settling included — and hands back its
-results beside the spec. The parent then writes the verification blocks, the one results file, the one log (each
-route's record, and `transcript.txt` with each facility's lines together, scrubbed) and publishes once; the hand-over
-files are removed.
+worker — a snapshot of the plan, so an edit of the local file during the sweep never reaches a worker started later —
+and the worker, `python -m live.workers <spec>`, runs `run.sweep` over the facility's steps exactly as the sequential
+sweep did (the runs level's reads over the personal route and its interrupted-settling included), then hands back its
+outcomes beside the spec as JSON (`workers.result_text`: each step by its place in the job, its outcome's fields),
+which the parent reads against its own steps (`result_from`). The parent then writes the verification blocks, the one
+results file, the one log (each route's record, and `transcript.txt` with each facility's lines together, scrubbed)
+and publishes once; the hand-over files are removed.
 
 - **A worker's process.** A session of its own (`start_new_session`) with its stdin `/dev/null`: the terminal's Ctrl-C
   reaches the parent alone, never a worker's ssh, so no worker needs to hold the terminal. Its stdout and stderr go to
   `<root>/work/<sweep>/<facility>.out`, which the parent passes on line by line, prefixed `[<facility>]`: a worker never
   blocks on the parent, and should the parent die it runs on to its end, its releases and teardowns included. It
-  inherits the descriptor of `<root>/sweep.lock` (`pass_fds`), so the lock is held until the last worker ends. Its
-  `PYTHONPATH` starts with this checkout and the `hpc_bridge` the parent imported: it runs the code under test.
+  inherits the descriptor of `<root>/sweep.lock` (`pass_fds`), so the lock is held until the last worker ends; the
+  parent lets go only by closing its own descriptor (`run.release_lock`), since an unlock on the shared open file
+  description would let the lock go under its workers. Its `PYTHONPATH` starts with this checkout and the
+  `hpc_bridge` the parent imported: it runs the code under test.
+- **The parent watches to the end.** `run_all` returns only once every worker it started has ended, whatever it meets
+  meanwhile: a line it cannot print (stdout a pipe whose reader died with the Ctrl-C) is dropped; a worker the system
+  will not start (EAGAIN, ENOSPC) is said, nothing of it ran, and none starts after it (`Gathered.unstarted`); any
+  other error of its own stops every worker as a Ctrl-C would and waits for them (`Gathered.error`: the sweep exits 1).
 - **Its state.** `HPC_BRIDGE_STATE_DIR=<root>/state/<facility>` (`workers.own_state`): its bound endpoint, meter,
   spend approval and login-node records are its own. The rest of the isolation (`run.isolate`: the test guard, the
   plugin data, the shared SSH control dir, the overrides dropped) is the parent's environment, inherited.
@@ -563,15 +578,24 @@ files are removed.
   parent waits for every worker, then writes what finished and says again, in one place, every warning (an endpoint
   left, a block that may still bill, with its job id). A later press is said, not passed on. Ctrl-\ or SIGTERM is
   passed on to every worker, and all quit at once, as the runner always has. A worker that comes back interrupted
-  without a Ctrl-C also stops further starts.
+  without a Ctrl-C also stops further starts. A worker never meets Python's default Ctrl-C handler, whose
+  KeyboardInterrupt could land after its sweep and cost what finished (review, 2026-12-12): the parent starts it with
+  SIGINT blocked (`workers._sigint_blocked`, inherited), its first line sets a handler that counts presses for its whole
+  life and unblocks SIGINT (a press held since its start lands there), and the first press cancels its sweep's task,
+  cooperatively (`_until_pressed`); its result is written under the same handler. `caffeinate` runs in a session of its
+  own, so the terminal's Ctrl-C does not end keep-awake while the releases and teardowns run.
 - **A worker that hands back nothing** (it died before writing its results): its lines are kept, the sweep exits 1,
-  and the parent says what its facility may have left, with `python -m live.run --only <facility>` to clear it.
-- **Tests** (`tests/test_live_runner.py`, "one worker per facility"): the loop with fake workers (at most `--jobs` at
-  once, the plan's order, a real SIGINT passed on once), and real worker processes running a fake hpc-bridge
-  (`tests/live_fake_worker.py`): two at once with `--jobs 2`, one after another with `--jobs 1`, each its own state dir,
-  the one token store, its own session; a Ctrl-C reaching both workers, each torn down, the third never started; a
-  worker that hands back nothing. The sweep's other tests run each worker in the test's own process
-  (`workers.InThisProcess`), where their fakes are.
+  and the parent says what its facility may have left, with every block job id the worker said and
+  `python -m live.run --only <facility>` to clear it.
+- **Tests** (`tests/test_live_runner.py`, "one worker per facility" and the review's section): the loop with fake
+  workers (at most `--jobs` at once, the plan's order, a real SIGINT passed on once; a worker that will not start, a
+  dead terminal, an error of the parent's own, each watched to the end), and real worker processes running a fake
+  hpc-bridge (`tests/live_fake_worker.py`): two at once with `--jobs 2`, one after another with `--jobs 1`, each its own
+  state dir, the one token store, its own session; a Ctrl-C reaching both workers, each torn down, the third never
+  started; a worker that hands back nothing; a dead terminal; a Ctrl-C landing as a worker ends (its results still
+  come back) and as it starts (held for its handler); the lock held by a worker after the parent let go. The sweep's
+  other tests run each worker in the test's own process (`workers.InThisProcess`, through the same JSON hand-back),
+  where their fakes are.
 
 ## Open (to settle in the build)
 - ~~Where the runner lives~~: a top-level `live/` (L9, 2026-12-11).

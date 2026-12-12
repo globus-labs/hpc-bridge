@@ -18,9 +18,16 @@ installed plugin only when that version changes); git tags mark releases.
   left, a block that may still bill) in one place. A worker runs in a session of its own with its output in a file the
   parent reads, so the terminal's Ctrl-C reaches the parent alone: it passes the first on to every worker (each stops
   after its route in flight, whose release and teardown still run), starts no more and waits; Ctrl-\\ or SIGTERM is
-  passed on and all quit at once. Workers inherit the sweep's lock, share the one Globus login (the Compute SDK's own
-  token store, which hpc-bridge's state dir does not move: signed in once) and the SSH sign-ins. A worker that hands
-  back no results fails the sweep (exit 1) with what its facility may have left. `--jobs 1` is the sequential sweep.
+  passed on and all quit at once. A worker starts with SIGINT blocked and counts presses from its first line for its
+  whole life (a press cancels its sweep cooperatively), so a Ctrl-C landing as it starts or as its sweep ends never
+  costs a result. Workers inherit the sweep's lock, which the parent lets go by closing its descriptor, never by an
+  unlock (that would let it go under them); the parent watches until every worker it started has ended, whatever it
+  meets (a line it cannot print, a worker that will not start, an error of its own, which stops them all as a Ctrl-C
+  would). Workers share the one Globus login (the Compute SDK's own token store, which hpc-bridge's state dir does not
+  move: signed in once) and the SSH sign-ins. A worker is handed its steps as a snapshot (a pickle) and hands back its
+  outcomes as JSON; it says each block's job id the moment hpc-bridge names it, so a worker that hands back no results
+  (the sweep then fails, exit 1) still names the job to cancel. `caffeinate` runs in a session of its own, so the
+  Ctrl-C does not end it while the releases and teardowns run. `--jobs 1` is the sequential sweep.
   **Location change:** hpc-bridge's state for a sweep moves from `<root>/state` to `<root>/state/<facility>` (one
   session model per facility); what an earlier sweep left in `<root>/state` is no longer read. `run.main` lost its
   unused `api=` argument.
@@ -105,15 +112,17 @@ installed plugin only when that version changes); git tags mark releases.
   Not yet ingested.
 
 ### Fixed
-- **The live runner reads an SU bill in core-hours: an Expanse block no longer fails "spend understated" at 3600 times
-  its bill** (`live/runs.py` `cpu_weight`, `parse_cpu_weight`, `charge`; proof
-  `test_an_su_bill_is_its_billing_over_the_partitions_cpu_weight` and
-  `test_an_expanse_block_reconciles_in_core_hours_and_a_weight_not_read_is_said` in `tests/test_live_runner.py`).
-  Old → new: an SU bill was Slurm's billing TRES × elapsed, but Expanse's partitions weigh a core at 3600
-  (`TRESBillingWeights=cpu=3600,mem=1800.00G,node=0`, MAX_TRES) → the billing is divided by the partition's CPU weight,
-  read live at reconciliation over the same login node (`scontrol show partition <p> -o`; `cpu` or `CPU`: Anvil's is
-  `CPU=1.0`); a partition with none (Midway3: billing = CPUs) or one that cannot be read counts 1, and the result's
-  local detail and raw record say which (the public evidence keeps to its allow-list).
+- **The live runner reads an SU bill in the facility's own units: an Expanse block no longer fails "spend
+  understated" at 3600 times its bill** (`live/runs.py` `BILLING_UNITS_PER_SU`, `charge`, `parse_cpu_weight`; proof
+  `test_an_su_bill_is_its_billing_over_the_facilitys_units_per_su_never_a_partitions_weight` and
+  `test_an_expanse_block_reconciles_in_core_hours_and_a_highmem_block_is_never_divided` in
+  `tests/test_live_runner.py`). Old → new: an SU bill was Slurm's billing TRES × elapsed, but Expanse's partitions
+  weigh a core at 3600 (`TRESBillingWeights=cpu=3600,mem=1800.00G,node=0`, MAX_TRES, read live 2026-12-12) → the
+  billing is divided by a committed per-facility constant, billing units per SU: Expanse 3600, every other facility 1.
+  Never by the partition's live weight, which elsewhere is a price (Anvil's `highmem`, `CPU=4.0`, charges a core-hour
+  4 SU: divided, its bill would read 4× low and pass an understated worst case). That weight is still read at
+  reconciliation (`scontrol show partition <p> -o`; a weight that is not a finite number above 0 counts as none) and
+  said in the result's local detail, as evidence only (the public evidence keeps to its allow-list).
 - **The live runner's month ledger is safe to share: every check-and-book and settle under a lock** (`live/runs.py`
   `Ledger`, `check_and_book`; proof `test_two_workers_booking_at_once_never_lose_an_entry_nor_pass_the_months_cap`,
   two processes, and `test_the_ledger_is_read_from_disk_every_time_never_trusted_from_memory`). Old → new: the ledger

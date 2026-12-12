@@ -7,11 +7,14 @@ worker: they share a login node and an account, and some debug queues allow one 
 
 The parent (live/run.py) holds `<root>/sweep.lock` for the whole sweep, starts the workers in the plan's order, passes
 on each one's lines prefixed with its facility, gathers their results in the plan's order, writes one results file
-and one log, and pushes once. Each worker (`python -m live.workers <spec>`):
+and one log, and pushes once. It watches until every worker it started has ended, whatever it meets meanwhile (a line
+it cannot print, a worker the system will not start, an error of its own), so none is left running unwatched. Each
+worker (`python -m live.workers <spec>`):
 - runs in a session of its own, its stdin not the terminal: the terminal's Ctrl-C reaches the parent alone, never a
   worker's ssh. What it prints goes to a file the parent reads, so a worker never waits on the parent, and runs to its
   end (its releases and teardowns included) should the parent die;
-- inherits the sweep's lock, so the lock is held until the last worker ends, even should the parent die first;
+- inherits the sweep's lock, so the lock is held until the last worker ends, even should the parent die first (and
+  the parent only ever closes its own descriptor: an unlock would let the lock go under its workers too);
 - keeps hpc-bridge's state in `<root>/state/<facility>`: its session (one bound endpoint, one meter, one spend
   approval) and its login-node records are never another facility's;
 - shares the maintainer's Globus login, signed in once. hpc-bridge rides the Globus Compute SDK's own token store
@@ -21,18 +24,22 @@ and one log, and pushes once. Each worker (`python -m live.workers <spec>`):
   refresh token (it stays valid while it is used), so two workers refreshing at once both stay signed in;
 - shares the maintainer's SSH sign-ins (HPC_BRIDGE_SSH_CONTROL_DIR): different facilities, different hosts;
 - shares the month's ledger (`<root>/spend.json`), every check-and-book and settle under its lock (runs.Ledger);
-- runs run.py's `sweep` over its facility's steps, and hands back its results in a file beside its spec.
+- runs run.py's `sweep` over its facility's steps. It is handed its steps as a snapshot (the spec, a pickle: an edit
+  of the local file during the sweep never reaches a worker started later) and hands back its outcomes as JSON.
 
 Ctrl-C: the parent passes the first on to every worker running (each stops after its route in flight, whose block's
 release and teardown still run, as a sweep's always have), starts no more, and waits for them all; a later press is
-said, not passed on, so nothing is cut short. Ctrl-\\ (or `kill <pid>`) is passed on to every worker, and all quit at
-once, as the runner always has.
+said, not passed on, so nothing is cut short. A worker never meets Python's default Ctrl-C handler: it starts with
+SIGINT blocked and counts presses from its first line on, so a Ctrl-C landing as its sweep ends never costs what
+finished. Ctrl-\\ (or `kill <pid>`) is passed on to every worker, and all quit at once, as the runner always has.
 """
 from __future__ import annotations
 
 import asyncio
 import contextlib
+import dataclasses
 import datetime as dt
+import json
 import os
 import pickle
 import signal
@@ -40,7 +47,7 @@ import subprocess
 import sys
 import threading
 import time
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Coroutine, Iterator, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol
@@ -54,7 +61,8 @@ if TYPE_CHECKING:
 CHECKOUT = Path(__file__).resolve().parents[1]
 COMMAND = [sys.executable, "-u", "-m", "live.workers"]   # a worker process: this checkout's code, output unbuffered
 DEFAULT_JOBS = 4
-POLL_S = 0.2   # how often the parent looks at its workers
+POLL_S = 0.2         # how often the parent looks at its workers
+PRESS_POLL_S = 0.2   # how often a worker looks for a Ctrl-C passed on
 EXIT_INTERRUPTED = 130
 CTRL_C_FIRST = ("Ctrl-C: each facility's route in flight finishes first, its block's release and its teardown "
                 "included, then the sweep stops; no facility starts after it (Ctrl-\\ quits at once, leaving them as "
@@ -80,8 +88,7 @@ class Job:
 
 @dataclass
 class Result:
-    """What a worker hands back (pickled into its result file, 0600): each step it ran with its outcome, in order, and
-    whether it was interrupted."""
+    """What a worker hands back: each step it ran with its outcome, in order, and whether it was interrupted."""
     done: list[tuple[Planned, Outcome]] = field(default_factory=list)
     interrupted: bool = False
 
@@ -102,6 +109,20 @@ def _write_private(path: Path, data: bytes) -> None:
         fh.write(data)
 
 
+def result_text(job: Job, result: Result) -> str:
+    """A worker's result as JSON: each step by its place in the job's steps, with its outcome's fields — plain data
+    once every block is settled (`later`, a block awaiting its bill, is left out) — and whether it was interrupted."""
+    done = [[next(i for i, s in enumerate(job.steps) if s is p),
+             {f.name: getattr(o, f.name) for f in dataclasses.fields(o) if f.name != "later"}] for p, o in result.done]
+    return json.dumps({"done": done, "interrupted": result.interrupted}, default=str)
+
+
+def result_from(job: Job, text: str) -> Result:
+    """A worker's JSON result, read back against the parent's own job: each outcome paired with the parent's step."""
+    data = json.loads(text)
+    return Result([(job.steps[i], Outcome(**fields)) for i, fields in data["done"]], bool(data["interrupted"]))
+
+
 # ------------------------------------------------------------------------------------------- in a worker
 
 def own_state(root: Path, facility: str) -> Path:
@@ -114,30 +135,47 @@ def own_state(root: Path, facility: str) -> Path:
     return state
 
 
-def work(job: Job, *, clock: Callable[[], dt.datetime] = _utcnow, out: Callable[[str], None] = print) -> Result:
-    """One facility's steps in this process (run.py's `sweep`), in hpc-bridge state of its own. What finished is kept
-    whatever happens (a Ctrl-C that escapes the sweep included: the step in flight is then recorded as interrupted,
-    with what it may have left), and at the runs level a facility route's block whose accounting was never read is
-    settled as not read."""
+def work(job: Job, *, pressed: list[int] | None = None, clock: Callable[[], dt.datetime] = _utcnow,
+         out: Callable[[str], None] = print) -> Result:
+    """One facility's steps in this process (run.py's `sweep`), in hpc-bridge state of its own. `pressed`: the Ctrl-C
+    presses its process counts (`main`); the first cancels the sweep, cooperatively (`_until_pressed`). What finished is
+    kept whatever happens (a KeyboardInterrupt raised in the sweep included: the step in flight is then recorded as
+    interrupted, with what it may have left), and at the runs level a facility route's block whose accounting was never
+    read is settled as not read."""
     from live import run  # here, not at the top: run.py imports this module
 
     own_state(job.root, job.facility)
     progress = run.Progress()
     ctx = runs.Ctx(runs.Ledger(job.root / "spend.json"), job.sweep, now=clock) if job.runs else None
+    sweep = run.sweep(job.steps, runs.Billed() if ctx is not None else HpcBridge(), closed=job.closed,
+                      progress=progress, scrubber=job.scrubber, out=out, ctx=ctx)
     try:
-        asyncio.run(run.sweep(job.steps, runs.Billed() if ctx is not None else HpcBridge(), closed=job.closed,
-                              progress=progress, scrubber=job.scrubber, out=out, ctx=ctx))
-    except KeyboardInterrupt:   # one that escaped the route's own handling
+        asyncio.run(_until_pressed(sweep, pressed if pressed is not None else []))
+    except KeyboardInterrupt:   # raised in the sweep and not handled by its route
         _record_interrupted(progress, out)
-    # a Ctrl-C passed on just as its sweep ended must not cost what finished
-    with connects.hold_interrupts(f"settling {job.facility}'s results", out, terminal=False) as pressed:
-        if ctx is not None:
-            _settle_unread(progress, ctx, out)
+    if ctx is not None:
+        _settle_unread(progress, ctx, out)
     return Result(progress.done, progress.interrupted or bool(pressed))
 
 
+async def _until_pressed(sweep: Coroutine[Any, Any, None], pressed: list[int]) -> None:
+    """The sweep as a task, cancelled at the first press counted in `pressed`: its route in flight stops as on any
+    Ctrl-C (its block's release and its teardown shielded and run to their end), and the sweep stops after it. A press
+    before the sweep began cancels it before any route."""
+    task = asyncio.ensure_future(sweep)
+    cancelled = False
+    while not task.done():
+        if pressed and not cancelled:
+            cancelled = True
+            task.cancel()
+        await asyncio.wait({task}, timeout=PRESS_POLL_S)
+    if not task.cancelled():
+        task.result()   # an error the sweep raised is raised here
+
+
 def _record_interrupted(progress: Progress, out: Callable[[str], None]) -> None:
-    """The step in flight when a Ctrl-C escaped the sweep: recorded as interrupted, with what it may have left."""
+    """The step in flight when a KeyboardInterrupt escaped the sweep: recorded as interrupted, with what it may have
+    left."""
     progress.interrupted = True
     current = progress.current
     if current is None:
@@ -165,16 +203,19 @@ def _settle_unread(progress: Progress, ctx: runs.Ctx, out: Callable[[str], None]
 
 
 def main(argv: Sequence[str]) -> int:
-    """A worker process: its job from the spec file the parent wrote; its result written beside it, whatever is pressed
-    while it is written."""
-    spec = Path(argv[0])
+    """A worker process. Its Ctrl-C handler is the first thing it sets, and stays for the whole of its life: it started
+    with SIGINT blocked (`Process`), so a Ctrl-C passed on that early waits for this handler, and it never meets
+    Python's default one, whose KeyboardInterrupt could land anywhere (after its sweep, say, costing what finished). A
+    press is counted, and `work` turns it into the sweep's cancellation. Its result is written beside its spec (JSON)
+    under the same handler."""
+    pressed: list[int] = []
+    signal.signal(signal.SIGINT, lambda signum, frame: pressed.append(signum))
+    signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGINT})   # one held since it started lands here now
     connects._SAID_NO_TERMINAL = True   # its stdin is never the terminal, by design: the parent alone hears that
-    try:
-        result = work(pickle.loads(spec.read_bytes()))
-    except KeyboardInterrupt:   # before its sweep began (work() holds its own afterwards): nothing ran
-        result = Result(interrupted=True)
-    signal.signal(signal.SIGINT, signal.SIG_IGN)   # what it hands back is written whatever is pressed now
-    _write_private(spec.with_suffix(".result"), pickle.dumps(result))
+    spec = Path(argv[0])
+    job = pickle.loads(spec.read_bytes())
+    result = work(job, pressed=pressed)
+    _write_private(spec.with_suffix(".result"), result_text(job, result).encode())
     return EXIT_INTERRUPTED if result.interrupted else 0
 
 
@@ -202,10 +243,22 @@ def worker_env() -> dict[str, str]:
     return {**os.environ, "PYTHONPATH": os.pathsep.join([*first, rest] if rest else first)}
 
 
+@contextlib.contextmanager
+def _sigint_blocked() -> Iterator[None]:
+    """SIGINT blocked in this thread while a worker is started: the worker inherits it blocked, so a Ctrl-C passed on
+    before its own handler is in place waits for that handler (`main`). One pressed here meanwhile waits too, then
+    reaches this process's handler."""
+    before = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT})
+    try:
+        yield
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, before)
+
+
 class Process:
-    """A worker in a process of its own (`COMMAND <spec>`): a session of its own with its stdin not the terminal, and
-    the sweep's lock inherited; what it prints goes to a file (0600) the parent passes on line by line. It reads the
-    real clock (`clock` is for a worker run in this process)."""
+    """A worker in a process of its own (`COMMAND <spec>`): a session of its own with its stdin not the terminal, SIGINT
+    blocked until its handler is in place, and the sweep's lock inherited; what it prints goes to a file (0600) the
+    parent passes on line by line. It reads the real clock (`clock` is for a worker run in this process)."""
 
     def __init__(self, job: Job, *, work_dir: Path, out: Callable[[str], None], lock: int | None,
                  clock: Callable[[], dt.datetime]) -> None:
@@ -216,9 +269,10 @@ class Process:
         output = work_dir / f"{job.facility}.out"
         sink = os.open(output, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         try:
-            self.popen = subprocess.Popen([*COMMAND, str(self.spec)], cwd=CHECKOUT, env=worker_env(),
-                                          stdin=subprocess.DEVNULL, stdout=sink, stderr=subprocess.STDOUT,
-                                          start_new_session=True, pass_fds=() if lock is None else (lock,))
+            with _sigint_blocked():
+                self.popen = subprocess.Popen([*COMMAND, str(self.spec)], cwd=CHECKOUT, env=worker_env(),
+                                              stdin=subprocess.DEVNULL, stdout=sink, stderr=subprocess.STDOUT,
+                                              start_new_session=True, pass_fds=() if lock is None else (lock,))
         finally:
             os.close(sink)
         self._reading = output.open("rb")
@@ -249,16 +303,15 @@ class Process:
         self.pass_on(final=True)
         self._reading.close()
         try:
-            result = pickle.loads(self.spec.with_suffix(".result").read_bytes())
-        except Exception:  # noqa: BLE001 - none handed back (it ended before it wrote one): the parent says so
+            return result_from(self.job, self.spec.with_suffix(".result").read_text(encoding="utf-8"))
+        except Exception:  # noqa: BLE001 - none handed back whole (it ended before it wrote one): the parent says so
             return None
-        return result if isinstance(result, Result) else None
 
 
 class InThisProcess:
     """A worker run in this process, to its end, as it is started: the tests' (their fakes of hpc-bridge and their clock
-    live in this process). Its lines are passed on as it prints them; this process's HPC_BRIDGE_STATE_DIR is set back
-    after."""
+    live in this process). Its lines are passed on as it prints them, its result goes through the same JSON as a
+    process's, and this process's HPC_BRIDGE_STATE_DIR is set back after."""
 
     def __init__(self, job: Job, *, work_dir: Path, out: Callable[[str], None], lock: int | None,
                  clock: Callable[[], dt.datetime]) -> None:
@@ -272,7 +325,7 @@ class InThisProcess:
 
         before = os.environ.get("HPC_BRIDGE_STATE_DIR")
         try:
-            self._result: Result | None = work(job, clock=clock, out=said)
+            self._result: Result | None = result_from(job, result_text(job, work(job, clock=clock, out=said)))
         finally:
             if before is None:
                 os.environ.pop("HPC_BRIDGE_STATE_DIR", None)
@@ -301,48 +354,85 @@ START: Callable[..., Worker] = Process   # how a worker starts: a process of its
 @dataclass
 class Gathered:
     """The workers' results, in the plan's order: each step run with its outcome; whether the sweep was interrupted;
-    each job whose worker handed back no results; and each facility's lines, for the sweep's log."""
+    each job whose worker handed back no results, and each whose worker could not start (nothing of it ran); each
+    facility's lines, for the sweep's log; and the error that stopped the parent watching normally, if one did (its
+    workers were then stopped as by Ctrl-C, and waited for)."""
     done: list[tuple[Planned, Outcome]] = field(default_factory=list)
     interrupted: bool = False
     lost: list[Job] = field(default_factory=list)
+    unstarted: list[Job] = field(default_factory=list)
     lines: dict[str, list[str]] = field(default_factory=dict)
+    error: str = ""
+
+
+def _never_raises(out: Callable[[str], None]) -> Callable[[str], None]:
+    """`out`, a line it cannot print dropped: a closed pipe (`| tee`, gone with the terminal's Ctrl-C) or a closed file
+    never stops the parent watching its workers."""
+    def say(line: str) -> None:
+        try:
+            out(line)
+        except (OSError, ValueError):
+            pass
+    return say
 
 
 def run_all(jobs: Sequence[Job], *, at_once: int, work_dir: Path, lock: int | None = None,
             clock: Callable[[], dt.datetime] = _utcnow, out: Callable[[str], None] = print) -> Gathered:
     """Each job's worker, at most `at_once` running, started in the plan's order, their lines passed on as they come;
     their results gathered in the plan's order. The first Ctrl-C is passed on to every worker running, and none starts
-    after it (nor after a worker comes back interrupted); a later one is said, not passed on."""
+    after it (nor after a worker comes back interrupted); a later one is said, not passed on. It watches until every
+    worker it started has ended: a line it cannot print is dropped, a worker the system will not start is said (and none
+    starts after it), and any other error stops every worker as a Ctrl-C would, then waits for them."""
+    say = _never_raises(out)
     work_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     waiting = list(jobs)
     running: list[Worker] = []
     started: list[Worker] = []
     results: dict[str, Result | None] = {}
+    gathered = Gathered()
     stopping = passed_on = said_again = False
     with _signals_passed_on(running) as pressed:
         while running or (waiting and not stopping):
-            if pressed and not passed_on:
-                passed_on = stopping = True
-                out(CTRL_C_FIRST)
-                for w in running:
-                    w.interrupt()
-            elif len(pressed) > 1 and not said_again:
-                said_again = True
-                out(CTRL_C_AGAIN)
-            if waiting and len(running) < at_once and not stopping:   # one start a turn, then a look at them all
-                w = START(waiting.pop(0), work_dir=work_dir, out=out, lock=lock, clock=clock)
-                started.append(w)
-                running.append(w)
-            for w in list(running):
-                w.pass_on()
-                if w.finished():
-                    running.remove(w)
-                    results[w.job.facility] = r = w.result()
-                    if r is not None and r.interrupted:
+            try:
+                if pressed and not passed_on:
+                    passed_on = stopping = True
+                    for w in running:
+                        w.interrupt()
+                    say(CTRL_C_FIRST)
+                elif len(pressed) > 1 and not said_again:
+                    said_again = True
+                    say(CTRL_C_AGAIN)
+                if waiting and len(running) < at_once and not stopping:   # one start a turn, then a look at them all
+                    job = waiting.pop(0)
+                    try:
+                        w = START(job, work_dir=work_dir, out=say, lock=lock, clock=clock)
+                    except OSError as exc:   # the system refused it (EAGAIN, ENOSPC …): nothing of it ran
                         stopping = True
+                        gathered.unstarted.append(job)
+                        say(f"{job.facility}: its worker could not start ({type(exc).__name__}: {exc}); nothing of it "
+                            "ran, and no facility starts after it.")
+                    else:
+                        started.append(w)
+                        running.append(w)
+                for w in list(running):
+                    w.pass_on()
+                    if w.finished():
+                        running.remove(w)
+                        results[w.job.facility] = r = w.result()
+                        stopping = stopping or (r is not None and r.interrupted)
+            except Exception as exc:  # noqa: BLE001 - its workers are still out there: stopped, and waited for
+                if not gathered.error:
+                    gathered.error = f"{type(exc).__name__}: {exc}"
+                    passed_on = stopping = True
+                    for w in running:
+                        w.interrupt()
+                    say(f"the runner met an error ({gathered.error}): every worker is stopped as by Ctrl-C, and "
+                        "waited for.")
+                time.sleep(POLL_S)
+                continue
             if running and not (waiting and len(running) < at_once and not stopping):
                 time.sleep(POLL_S)
-    gathered = Gathered(interrupted=bool(pressed))
+    gathered.interrupted = bool(pressed)
     for w in started:
         r = results.get(w.job.facility)
         gathered.lines[w.job.facility] = w.lines
@@ -383,7 +473,7 @@ def _signals_passed_on(running: list[Worker]) -> Iterator[list[int]]:
 
 
 if __name__ == "__main__":
-    from live import workers  # under its own name, not __main__: the parent unpickles the Result it writes
+    from live import workers  # under its own name, not __main__: one copy of it (its Job unpickles as live.workers')
 
     code = workers.main(sys.argv[1:])
     sys.stdout.flush()

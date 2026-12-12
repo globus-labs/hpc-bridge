@@ -1653,11 +1653,13 @@ def test_a_result_the_allow_list_refuses_is_never_published_and_kept_locally(swe
 def test_the_sweep_keeps_a_mac_awake_for_as_long_as_it_runs():
     """The second live sweep (2026-12-11) ran on battery: the Mac idle-slept, every SSH sign-in dropped, five routes came
     back "needs sign-in" and one teardown could not reach its login node. On macOS the runner holds `caffeinate -i -w
-    <its pid>` (it ends with the runner); elsewhere, or if it cannot start, nothing changes."""
+    <its pid>` (it ends with the runner) in a session of its own, so the terminal's Ctrl-C cannot end it while the
+    releases and teardowns that Ctrl-C asked for still run; elsewhere, or if it cannot start, nothing changes."""
     spawned = []
-    assert run.keep_awake("darwin", lambda argv, **kw: spawned.append(argv)) is True
-    assert spawned == [["caffeinate", "-i", "-w", str(os.getpid())]]
-    assert run.keep_awake("linux", lambda argv, **kw: spawned.append(argv)) is False and len(spawned) == 1
+    assert run.keep_awake("darwin", lambda argv, **kw: spawned.append((argv, kw))) is True
+    assert [argv for argv, _kw in spawned] == [["caffeinate", "-i", "-w", str(os.getpid())]]
+    assert spawned[0][1]["start_new_session"] is True
+    assert run.keep_awake("linux", lambda argv, **kw: spawned.append((argv, kw))) is False and len(spawned) == 1
 
     def missing(argv, **kw):
         raise FileNotFoundError("caffeinate")
@@ -2879,23 +2881,24 @@ class _FakeBilled:
         return types.SimpleNamespace(status="down", notice="")
 
 
-def _target(kind="personal"):
+def _target(kind="personal", facility="anvil"):
     if kind == "facility":
-        return connects.Target("anvil", "facility", "facility", connect_as="anvil", entry=object(), scheduler="slurm")
-    return connects.Target("anvil", "personal", "personal", connect_as="anvil-personal", entry=object(), host="h",
-                           endpoint_name="hpc-bridge-live-anvil-personal", scheduler="slurm")
+        return connects.Target(facility, "facility", "facility", connect_as=facility, entry=object(), scheduler="slurm")
+    return connects.Target(facility, "personal", "personal", connect_as=f"{facility}-personal", entry=object(),
+                           host="h", endpoint_name=f"hpc-bridge-live-{facility}-personal", scheduler="slurm")
 
 
-def _go(api, kind="personal", *, tmp, cfg=None, ledger=None, later=False, quiet=True, cancel_after=None, now=None):
+def _go(api, kind="personal", *, tmp, cfg=None, ledger=None, later=False, quiet=True, cancel_after=None, now=None,
+        facility="anvil", partition="shared"):
     r = _runs()
-    ask = r.Ask(account="cis999111", cfg=cfg or _cfg(), partition="shared", send_walltime=False, gpu_ok=False,
+    ask = r.Ask(account="cis999111", cfg=cfg or _cfg(), partition=partition, send_walltime=False, gpu_ok=False,
                 later=later, registry="anvil" if kind == "facility" else None,
                 mep_uuid="0e0e0e0e-0000-4000-8000-000000000000" if kind == "facility" else None)
     ctx = r.Ctx(ledger=ledger or _ledger(tmp), sweep="2026-12-11T09:30:00Z", now=now or (lambda: NOW))
     said: list[str] = []
 
     async def go():
-        task = asyncio.create_task(r.run_runs(api, _target(kind), ask, ctx, sleep=lambda s: asyncio.sleep(0),
+        task = asyncio.create_task(r.run_runs(api, _target(kind, facility), ask, ctx, sleep=lambda s: asyncio.sleep(0),
                                               out=said.append))
         if cancel_after is not None:
             await asyncio.sleep(cancel_after)
@@ -3492,59 +3495,76 @@ def test_a_billed_call_without_a_passed_budget_check_is_refused_at_run_time(monk
     assert violations == ["_ensure_endpoint_up: a spend confirmation without a passed budget check"]
 
 
-# -------------------------------------------------------------------- an SU bill in core-hours (Expanse's MAX_TRES)
+# -------------------------------------------------------------------- an SU bill in the facility's units
 # Expanse's partitions bill by MAX_TRES with TRESBillingWeights=cpu=3600,mem=1800.00G,node=0: one core-hour is 3600
-# billing units. The reconciliation read billing × elapsed as SU, so an Expanse block failed "spend understated" at
-# 3600 times its bill. An SU bill is now its billing over the partition's CPU weight, read live over the login node.
+# billing units, and its SU are core-hours. The reconciliation read billing × elapsed as SU, so an Expanse block failed
+# "spend understated" at 3600 times its bill. An SU bill is now its billing over a committed per-facility constant
+# (runs.BILLING_UNITS_PER_SU: Expanse 3600, else 1) — never the partition's live weight, which elsewhere is a price
+# (Anvil's `highmem`, CPU=4.0, charges a core-hour 4 SU) and is read only as local evidence.
 
 SACCT_EXPANSE = "77654321|COMPLETED|108|1|billing=3600,cpu=1,mem=2G,node=1\nHPCB_SACCT_RC=0\n"
 SACCT_MIDWAY = "77654321|COMPLETED|108|1|billing=1,cpu=1,mem=4000M,node=1\nHPCB_SACCT_RC=0\n"   # billing = its CPUs
+SACCT_HIGHMEM = "77654321|COMPLETED|{s}|1|billing=4,cpu=1,mem=7950M,node=1\nHPCB_SACCT_RC=0\n"  # 1 core at CPU=4.0
+PARTITION_HIGHMEM = ("PartitionName=highmem AllowGroups=ALL Default=NO MaxTime=2-00:00:00 State=UP DefMemPerCPU=7950 "
+                     "MaxMemPerCPU=7950 TRESBillingWeights=CPU=4.0\nHPCB_SCONTROL_RC=0\n")
+PARTITION_UNREAD = "slurm_load_partitions: Unable to contact slurm controller\nHPCB_SCONTROL_RC=1\n"
 
 
-def test_an_su_bill_is_its_billing_over_the_partitions_cpu_weight():
-    import dataclasses
-
+def test_an_su_bill_is_its_billing_over_the_facilitys_units_per_su_never_a_partitions_weight():
     r = _runs()
-    weight, said = r.parse_cpu_weight("shared", PARTITION_EXPANSE)
-    assert weight == 3600.0 and "3600" in said
-    assert r.parse_cpu_weight("shared", PARTITION_ANVIL)[0] == 1.0                 # Anvil's key is `CPU`
-    weight, said = r.parse_cpu_weight("caslake", PARTITION_NO_WEIGHTS)
-    assert weight == 1.0 and "no billing weights" in said and "1 used" in said    # Midway3: Slurm bills its CPUs
-    weight, said = r.parse_cpu_weight("shared", "slurm_load_partitions: Unable to contact slurm controller\n"
-                                                "HPCB_SCONTROL_RC=1\n")
-    assert weight == 1.0 and "not read" in said and "1 used" in said
-    weight, said = r.parse_cpu_weight("gpu", "PartitionName=gpu TRESBillingWeights=GRES/gpu=16\nHPCB_SCONTROL_RC=0\n")
-    assert weight == 1.0 and "no CPU billing weight" in said
+    assert r.BILLING_UNITS_PER_SU == {"expanse": 3600.0}
     acct = r.parse_accounting("slurm", "77654321", SACCT_EXPANSE)                  # 108 s on 1 core
-    assert r.charge(acct, "SU") == pytest.approx(108.0)                            # billing units, read as SU: the bug
-    expanse = dataclasses.replace(acct, cpu_weight=3600.0)
-    assert r.charge(expanse, "SU") == pytest.approx(0.03)                          # core-hours: SU
-    assert r.charge(expanse, "node-hours") == pytest.approx(0.03)                  # other units never weighed
+    assert r.charge(acct, "SU", per_su=3600.0) == pytest.approx(0.03)              # Expanse: core-hours
+    assert r.charge(acct, "SU") == pytest.approx(108.0)                            # elsewhere a unit is an SU
+    assert r.charge(acct, "node-hours", per_su=3600.0) == pytest.approx(0.03)      # other units never scaled
+    highmem = r.parse_accounting("slurm", "77654321", SACCT_HIGHMEM.format(s=60))  # Anvil highmem: CPU=4.0, a price
+    assert r.charge(highmem, "SU") == pytest.approx(4 * 60 / 3600)                 # 4 SU a core-hour: never divided
     assert r.charge(r.parse_accounting("slurm", "77654321", SACCT_MIDWAY), "SU") == pytest.approx(0.03)
+    # the live weight, evidence only: what was read, or None (none set, not usable, not read)
+    assert r.parse_cpu_weight("shared", PARTITION_EXPANSE)[0] == 3600.0
+    assert r.parse_cpu_weight("shared", PARTITION_ANVIL)[0] == 1.0                 # Anvil's key is `CPU`
+    assert r.parse_cpu_weight("highmem", PARTITION_HIGHMEM)[0] == 4.0
+    weight, said = r.parse_cpu_weight("caslake", PARTITION_NO_WEIGHTS)
+    assert weight is None and "no billing weights" in said                         # Midway3: Slurm bills its CPUs
+    weight, said = r.parse_cpu_weight("shared", PARTITION_UNREAD)
+    assert weight is None and "not read" in said
+    for bad in ("CPU=inf", "CPU=nan", "CPU=1e400", "CPU=0", "CPU=-5", "cpu=abc", "GRES/gpu=16", "", "(null)"):
+        weight, said = r.parse_cpu_weight("x", f"PartitionName=x TRESBillingWeights={bad}\nHPCB_SCONTROL_RC=0\n")
+        assert weight is None and "no usable CPU billing weight" in said, bad
     assert r.partition_cmd("shared") == 'scontrol show partition shared -o 2>&1; echo "HPCB_SCONTROL_RC=$?"'
     for bad in ("shared; rm -rf ~", "$(id)", "", "-a"):
         with pytest.raises(ValueError):
             r.partition_cmd(bad)
 
 
-def test_an_expanse_block_reconciles_in_core_hours_and_a_weight_not_read_is_said(tmp_path):
+def test_an_expanse_block_reconciles_in_core_hours_and_a_highmem_block_is_never_divided(tmp_path):
     p = _public()
-    for sacct, partition, weight in ((SACCT_EXPANSE, PARTITION_EXPANSE, 3600.0), (SACCT_DONE, PARTITION_ANVIL, 1.0),
-                                     (SACCT_MIDWAY, PARTITION_NO_WEIGHTS, 1.0)):
-        o, ctx, _said = _go(_FakeBilled(sacct=sacct, partition=partition), tmp=tmp_path)
+    # Expanse: 108 billing units over its 3600 a core-hour — whether or not the partition's weights are read (the
+    # constant decides; the read is evidence in the result's local detail)
+    for partition in (PARTITION_EXPANSE, PARTITION_UNREAD):
+        o, ctx, _said = _go(_FakeBilled(sacct=SACCT_EXPANSE, partition=partition), tmp=tmp_path, facility="expanse")
         assert (o.result, o.reason, o.spend) == ("pass", p.PASS_RUNS, 0.03), partition
-        assert o.evidence["reconciled"] is True and o.raw["reconciliation"]["cpu_weight"] == weight
-        assert "partition shared" in o.detail or "partition caslake" in o.detail or weight == 1.0
-        assert ctx.ledger.month_total("anvil", "2026-12", "SU") == pytest.approx(0.03)
-    # the weight not read: 1 used, and said in the result's local detail and raw record (the public evidence keeps to
-    # its allow-list) — an Expanse bill then reads 3600 times over, and fails as it did before the fix
-    o, _ctx, _said = _go(_FakeBilled(sacct=SACCT_EXPANSE, partition="Unable to contact slurm controller\n"
-                                                                     "HPCB_SCONTROL_RC=1\n"), tmp=tmp_path)
-    assert o.result == "failed" and o.reason == "runs: spend understated (worst 0.25 < bill 108 SU)"
-    assert "not read" in o.detail and "1 used" in o.detail
-    assert o.raw["reconciliation"]["cpu_weight"] == 1.0 and "1 used" in o.raw["reconciliation"]["weight"]
+        assert o.raw["reconciliation"]["per_su"] == 3600.0 and "3600 billing units per SU" in o.detail
+        assert ctx.ledger.month_total("expanse", "2026-12", "SU") == pytest.approx(0.03)
+    assert "not read" in o.detail
+    # Anvil `shared` and Midway3 (no weights): a billing unit is an SU
+    for facility, sacct, partition in (("anvil", SACCT_DONE, PARTITION_ANVIL),
+                                       ("midway3", SACCT_MIDWAY, PARTITION_NO_WEIGHTS)):
+        o, _ctx, _said = _go(_FakeBilled(sacct=sacct, partition=partition), tmp=tmp_path, facility=facility)
+        assert (o.result, o.spend, o.raw["reconciliation"]["per_su"]) == ("pass", 0.03, 1.0), facility
+    # Anvil `highmem` (CPU=4.0): hpc-bridge's terms price it at 4 SU a core-hour, and the bill is read the same way
+    highmem = {"partition": "highmem", "cfg": _cfg("2 SU", partition="highmem")}
+    o, _ctx, _said = _go(_FakeBilled(sacct=SACCT_HIGHMEM.format(s=60), partition=PARTITION_HIGHMEM,
+                                     terms=_terms(queue="highmem", max_charge=1.0)), tmp=tmp_path, **highmem)
+    assert (o.result, o.reason, o.spend) == ("pass", p.PASS_RUNS, 0.0667)
+    assert "CPU billing weight 4" in o.detail                                       # read, and only said
+    # ... so terms that understated it (a core-hour priced at 1 SU) fail: dividing by the weight would have hidden it
+    o, _ctx, _said = _go(_FakeBilled(sacct=SACCT_HIGHMEM.format(s=900), partition=PARTITION_HIGHMEM,
+                                     terms=_terms(queue="highmem", max_charge=None, charge_unit=None)),
+                         tmp=tmp_path, **highmem)
+    assert o.result == "failed" and o.reason.startswith("runs: spend understated (worst 0.25 < bill 1")
     assert p.entry_problems(_res("failed", reason=o.reason, evidence=o.evidence), "x") == []
-    # node-hours and GPU-hours bills never read a CPU weight
+    # node-hours and GPU-hours bills never read a partition's weights
     api = _FakeBilled(sacct=SACCT_DONE)
     o, _ctx, _said = _go(api, tmp=tmp_path, cfg=_cfg("0.25 node-hours"))
     assert o.result == "pass" and not any("scontrol" in str(c) for c in api.calls)
@@ -3864,3 +3884,165 @@ def test_a_worker_that_hands_back_nothing_is_said_and_fails_the_sweep(process_wo
     assert "python -m live.run --only crux" in printed
     saved = json.loads((w["tmp"] / "root" / "results" / "2026-12-11T09-30-00Z.json").read_text())
     assert sorted(r_["facility"] for r_ in saved["records"]) == ["anvil", "polaris"]   # the others' results kept
+
+
+# ---- the review of the parallel sweep (2026-12-12): the lock, the watching, a late Ctrl-C, the hand-back, the job id
+
+
+def test_the_parent_lets_go_of_the_sweep_lock_without_letting_it_go_under_a_worker(tmp_path):
+    """The workers share the lock's open file description: an unlock in the parent (`flock(LOCK_UN)`) would let it go
+    for all of them. The parent only closes its own descriptor: the lock stays while a worker holds it."""
+    root = tmp_path / "root"
+    lock = run.take_lock(root)
+    assert lock is not None
+    worker = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"], pass_fds=(lock,))
+    try:
+        run.release_lock(lock)                     # the parent is done (or failed) while a worker still runs
+        assert run.take_lock(root) is None         # a second sweep is still refused
+    finally:
+        worker.kill()
+        worker.wait()
+    again = run.take_lock(root)                    # the last holder gone: free
+    assert again is not None
+    run.release_lock(again)
+
+
+def test_the_parent_watches_every_worker_to_its_end_whatever_it_meets(tmp_path, fake_workers, monkeypatch):
+    import signal
+
+    # a worker the system will not start: said, none starts after it, and the one running is watched to its end
+    fake_workers.polls = {"a": 5}
+
+    def refuse_b(job, **kw):
+        if job.facility == "b":
+            raise OSError(35, "Resource temporarily unavailable")
+        return _FakeWorker(job, **kw)
+
+    monkeypatch.setattr(workers, "START", refuse_b)
+    said: list[str] = []
+    got = workers.run_all([_job(f, tmp_path) for f in "abc"], at_once=2, work_dir=tmp_path / "w1", out=said.append)
+    assert [j.facility for j in got.unstarted] == ["b"] and ("start", "c") not in fake_workers.log
+    assert ("end", "a") in fake_workers.log and [p_ for p_, _o in got.done] == ["a"] and not got.lost
+    assert any("b: its worker could not start (" in s and "nothing of it ran" in s for s in said)
+    # a terminal gone (`| tee` died with the Ctrl-C): nothing printed, yet the Ctrl-C reaches both, and both come back
+    monkeypatch.setattr(workers, "START", _FakeWorker)
+    fake_workers.log.clear()
+    fake_workers.polls = {"a": 30, "b": 30}
+    sent: list[int] = []
+
+    def ctrl_c(w):
+        if fake_workers.running == 2 and not sent:
+            sent.append(1)
+            os.kill(os.getpid(), signal.SIGINT)
+
+    fake_workers.on_look = ctrl_c
+
+    def dead_pipe(line):
+        raise BrokenPipeError(32, "Broken pipe")
+
+    got = _no_escape(lambda: workers.run_all([_job(f, tmp_path) for f in "ab"], at_once=2, work_dir=tmp_path / "w2",
+                                             out=dead_pipe))
+    assert [x for x in fake_workers.log if x[0] == "interrupt"] == [("interrupt", "a"), ("interrupt", "b")]
+    assert [p_ for p_, _o in got.done] == ["a", "b"] and got.interrupted
+    # an error of the parent's own: every worker stopped as by Ctrl-C, waited for, and what it handed back gathered
+    fake_workers.log.clear()
+    fake_workers.polls = {"a": 30, "b": 30}
+    fake_workers.on_look = None
+    broken: list[int] = []
+
+    def fails_once(w):
+        if fake_workers.running == 2 and not broken:
+            broken.append(1)
+            raise RuntimeError("the parent's own bug")
+
+    fake_workers.on_look = fails_once
+    said.clear()
+    got = workers.run_all([_job(f, tmp_path) for f in "abc"], at_once=2, work_dir=tmp_path / "w3", out=said.append)
+    assert "RuntimeError: the parent's own bug" in got.error
+    assert [x for x in fake_workers.log if x[0] == "interrupt"] == [("interrupt", "a"), ("interrupt", "b")]
+    assert [p_ for p_, _o in got.done] == ["a", "b"] and ("start", "c") not in fake_workers.log
+    assert any("every worker is stopped as by Ctrl-C, and waited for" in s for s in said)
+
+
+@SWEEP
+def test_a_dead_terminal_never_stops_the_parent_watching_real_workers(process_world):
+    """The runner's stdout a pipe whose reader is gone (`| tee`, killed by the same Ctrl-C): every line the parent
+    passes on fails to print, and every worker is still watched to its end, its results gathered."""
+    w = process_world
+    root = w["tmp"] / "root"
+    facilities = manifest.load_manifest(w["tmp"] / "facilities.yaml", registry=_registry())
+    plan = run.build_plan(facilities, manifest.Local(), level="connects", entries=manifest.seed_entries())
+    jobs = workers.jobs_for(plan, closed=set(), sweep="2026-12-11T09:30:00Z", root=root, scrubber=scrub.Scrubber(),
+                            runs_level=False)
+    tried: list[str] = []
+
+    def dead_pipe(line):
+        tried.append(line)
+        raise BrokenPipeError(32, "Broken pipe")
+
+    got = workers.run_all(jobs, at_once=2, work_dir=root / "work", out=dead_pipe)
+    assert tried and not got.lost and not got.error
+    assert [(p_.facility.id, o.result) for p_, o in got.done] == [("anvil", "pass"), ("crux", "pass"),
+                                                                 ("polaris", "pass")]
+    assert sorted(c["facility"] for c in w["calls"]() if c["call"] == "teardown") == ["anvil", "crux", "polaris"]
+
+
+@SWEEP
+def test_a_ctrl_c_as_a_worker_finishes_never_costs_what_it_finished(process_world, monkeypatch):
+    """Review finding: Python's default Ctrl-C handler was live after a worker's sweep, so a Ctrl-C landing there
+    replaced a finished result (a FAILED and its may-still-bill warning, say) with an empty one. A worker now counts
+    presses for its whole life: its outcomes still come back, marked interrupted."""
+    w = process_world
+    monkeypatch.setenv("HPCB_FAKE_MODE", "sigint-after-sweep")
+    rc = _no_escape(lambda: run.main(w["args"] + ["--jobs", "2"], ask=lambda p: "", clock=lambda: NOW))
+    assert rc == 130
+    saved = json.loads((w["tmp"] / "root" / "results" / "2026-12-11T09-30-00Z.json").read_text())
+    assert sorted((r_["facility"], r_["result"]["result"]) for r_ in saved["records"]) == [("anvil", "pass"),
+                                                                                         ("crux", "pass")]
+
+
+@SWEEP
+def test_a_ctrl_c_passed_on_the_instant_a_worker_starts_waits_for_its_handler(process_world, monkeypatch, capsys):
+    """A Ctrl-C that reaches a worker before its own handler is in place (the parent passes it on the turn after it
+    started it) waits for that handler — the worker starts with SIGINT blocked — and stops its sweep before any route:
+    the worker comes back interrupted, never lost, and nothing starts after it."""
+    w = process_world
+    monkeypatch.setenv("HPCB_FAKE_MODE", "sigint-at-start:anvil")
+    rc = _no_escape(lambda: run.main(w["args"] + ["--jobs", "1"], ask=lambda p: "", clock=lambda: NOW))
+    printed = capsys.readouterr().out
+    assert rc == 130, printed
+    assert not w["calls"]()                                     # anvil stopped before its connect; nothing else ran
+    assert "ended without handing back" not in printed and "Traceback" not in printed
+
+
+def test_a_workers_outcomes_come_back_as_json_against_the_parents_own_steps(tmp_path):
+    facilities = manifest.parse_manifest(yaml.safe_load(MANIFEST_TEXT), registry=_registry())
+    plan = run.build_plan(facilities, manifest.Local(), level="connects", entries=manifest.seed_entries())
+    job = workers.jobs_for(plan, closed=set(), sweep="s", root=tmp_path, scrubber=scrub.Scrubber(),
+                           runs_level=False)[0]
+    o = connects.Outcome("failed", "connects: x", "teardown", {"step": "teardown", "teardown": "up"}, "the detail",
+                         raw={"said": {"lines": [1, 2]}, "when": dt.datetime(2026, 12, 11, tzinfo=dt.UTC)},
+                         warnings=["anvil (personal): left"], accounts=["cis999111"], interrupted=True, spend=0.25,
+                         notes=["a note"], later=object(), verify={"endpoint_version": "4.21.0"})
+    text = workers.result_text(job, workers.Result([(job.steps[1], o)], True))
+    assert json.loads(text)["done"][0][0] == 1                 # the step by its place in the job: plain JSON
+    back = workers.result_from(job, text)
+    step, got = back.done[0]
+    assert back.interrupted and step is job.steps[1]           # the parent's own step, never a copy
+    assert (got.result, got.reason, got.step, got.evidence, got.detail) == (o.result, o.reason, o.step, o.evidence,
+                                                                          o.detail)
+    assert (got.warnings, got.accounts, got.interrupted, got.spend, got.notes, got.verify) == (
+        o.warnings, o.accounts, True, 0.25, o.notes, o.verify)
+    assert got.later is None and got.raw["said"] == {"lines": [1, 2]} and got.raw["when"].startswith("2026-12-11")
+
+
+def test_a_blocks_job_id_is_said_the_moment_hpc_bridge_names_it(tmp_path):
+    """So that a worker that hands back nothing can still be cleaned up after: its lines name the job, with the
+    command that ends it, and the parent's warning for it repeats them."""
+    _o, _ctx, said = _go(_FakeBilled(up_after=1), tmp=tmp_path)
+    named = [s for s in said if "the block is job" in s]
+    assert named == ["anvil (personal): the block is job 77654321 (to end it by hand: `scancel 77654321`)"]   # once
+    lost = workers.Gathered(lost=[_job("anvil", tmp_path)],
+                            lines={"anvil": ["anvil (personal) runs: running (billed: at most 0.5 SU)", named[0]]})
+    left = run.may_be_left(lost)
+    assert len(left) == 1 and "scancel 77654321" in left[0] and "python -m live.run --only anvil" in left[0]

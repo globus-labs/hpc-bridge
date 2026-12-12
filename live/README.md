@@ -90,7 +90,11 @@ Ctrl-C stops a sweep after each facility's route in flight, whose release and te
 starts after it. Only the runner hears the terminal: each worker runs in a session of its own, its output in a file
 the runner reads, so a Ctrl-C never reaches a worker's ssh; the runner passes the first on to every worker and waits
 for them all, and says a later one without passing it on. Ctrl-\ (or `kill <pid>`) is passed on, and everything quits
-at once. A worker whose route is in a teardown holds a Ctrl-C until the teardown is done. A run in the background
+at once. A worker whose route is in a teardown holds a Ctrl-C until the teardown is done; a worker counts a Ctrl-C from
+its first line to its last (it starts with it blocked), so one landing as it starts or ends never costs a result. The
+runner watches its workers until the last has ended, whatever it meets (a terminal gone, a worker that will not
+start, an error of its own: then it stops them as a Ctrl-C would). Each worker says a block's job id the moment
+hpc-bridge names it, so even a worker that hands back nothing names the job to cancel. A run in the background
 leaves the terminal alone, and so does git (which never prompts: a push that needs you to authenticate fails fast and
 says how to publish later). What finished is written; at the end every warning (an endpoint left on a login node, a
 block that may still bill) is said again in one place. Everything else the runner keeps is under `<root>`
@@ -100,7 +104,8 @@ data (`CLAUDE_PLUGIN_DATA`), the `facility-status` worktree, each sweep's result
 route's record, and `transcript.txt` with each facility's lines together), the workers' hand-over files while they
 run (`<root>/work`), and the runs level's month ledger (`spend.json`, local only, shared by the workers under its lock
 `spend.json.lock`). One sweep at a time on a `<root>`: a sweep holds `<root>/sweep.lock` until it ends (its workers
-inherit it), and a second one says so and runs nothing (exit 2).
+inherit it, and the runner lets go only by closing its own descriptor, so the lock stays while any worker runs), and a
+second one says so and runs nothing (exit 2).
 
 ## A runs sweep
 
@@ -130,10 +135,11 @@ inherit it), and a second one says so and runs nothing (exit 2).
    - **the reconciliation:** once the job has left the queue, the scheduler's own record for that job id (`sacct -j`,
      `qstat -x -f`) is read over a login node — the personal route's own; a facility route's over the same facility's
      personal route, after it — and checked against the worst case hpc-bridge's terms gave before the block started.
-     An SU is a core-hour: Slurm's billing is divided by the partition's CPU billing weight, read then over the same
-     login node (`scontrol show partition <p> -o`: Expanse's `cpu=3600` makes a core-hour 3600 billing units, Anvil's
-     `CPU=1.0` one); a partition with none (Midway3: Slurm bills the CPUs) or one not read counts 1, and the local log
-     says which;
+     An SU bill is Slurm's billing over the facility's billing units per SU, a committed constant in `runs.py`
+     (`BILLING_UNITS_PER_SU`: Expanse 3600, whose partitions weigh a core-hour at `cpu=3600`; every other facility
+     1). Never the partition's live weight: elsewhere a weight is a price (Anvil's `highmem`, `CPU=4.0`, charges a
+     core-hour 4 SU). That weight is read over the same login node (`scontrol show partition <p> -o`) and said in the
+     local log, as evidence only;
    - the teardown, as connects does, whatever happened. Ctrl-C mid-block stops the block first and says what may
      still bill.
 4. **Reading the result.** One test decides it: the scheduler's bill must be at most the terms' worst case (5 s of the
