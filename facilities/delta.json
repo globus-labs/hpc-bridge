@@ -15,7 +15,7 @@
   "routes": {
     "facility": {
       "connects": {
-        "commit": "880b6e5",
+        "commit": "45cd58a",
         "date": "2026-12-12",
         "evidence": {
           "detach": "down",
@@ -24,20 +24,20 @@
         "reason": "attached; detached",
         "result": "pass",
         "spend": 0,
-        "sweep": "2026-12-12T19:14:01Z",
+        "sweep": "2026-12-12T23:31:26Z",
         "version": "0.1.35"
       },
       "runs": {
         "skipped": {
           "date": "2026-12-12",
-          "reason": "runs: terms not as asked",
-          "sweep": "2026-12-12T19:14:01Z"
+          "reason": "runs: over budget",
+          "sweep": "2026-12-12T23:31:26Z"
         }
       }
     },
     "personal": {
       "connects": {
-        "commit": "880b6e5",
+        "commit": "45cd58a",
         "date": "2026-12-12",
         "evidence": {
           "endpoint": "4.18.0",
@@ -51,14 +51,14 @@
         "reason": "login node up; login commands answered; torn down",
         "result": "pass",
         "spend": 0,
-        "sweep": "2026-12-12T19:14:01Z",
+        "sweep": "2026-12-12T23:31:26Z",
         "version": "0.1.35"
       },
       "runs": {
         "skipped": {
           "date": "2026-12-12",
-          "reason": "runs: queued too long",
-          "sweep": "2026-12-12T19:14:01Z"
+          "reason": "runs: over budget",
+          "sweep": "2026-12-12T23:31:26Z"
         }
       }
     }

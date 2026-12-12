@@ -15,7 +15,7 @@
   "routes": {
     "facility": {
       "connects": {
-        "commit": "880b6e5",
+        "commit": "45cd58a",
         "date": "2026-12-12",
         "evidence": {
           "detach": "down",
@@ -24,7 +24,7 @@
         "reason": "attached; detached",
         "result": "pass",
         "spend": 0,
-        "sweep": "2026-12-12T19:14:01Z",
+        "sweep": "2026-12-12T23:31:26Z",
         "version": "0.1.35"
       },
       "runs": {
@@ -43,6 +43,11 @@
         },
         "reason": "runs: ran a command; spend reconciled",
         "result": "pass",
+        "skipped": {
+          "date": "2026-12-12",
+          "reason": "runs: not configured",
+          "sweep": "2026-12-12T23:31:26Z"
+        },
         "spend": 0.0759,
         "sweep": "2026-12-12T19:14:01Z",
         "version": "0.1.35"
@@ -50,20 +55,17 @@
     },
     "personal": {
       "connects": {
-        "commit": "880b6e5",
+        "commit": "45cd58a",
         "date": "2026-12-12",
         "evidence": {
-          "phase": "needs_account",
-          "python": "3.13.18",
-          "queues": 27,
-          "scheduler": "pbs",
-          "step": "login",
+          "phase": "failed",
+          "step": "connect",
           "teardown": "down"
         },
-        "reason": "login node up; login commands answered; torn down",
-        "result": "pass",
+        "reason": "connect: answered failed",
+        "result": "failed",
         "spend": 0,
-        "sweep": "2026-12-12T19:14:01Z",
+        "sweep": "2026-12-12T23:31:26Z",
         "version": "0.1.35"
       },
       "runs": {
@@ -75,6 +77,11 @@
         },
         "reason": "connect: not up within 15 min",
         "result": "failed",
+        "skipped": {
+          "date": "2026-12-12",
+          "reason": "runs: connects did not pass",
+          "sweep": "2026-12-12T23:31:26Z"
+        },
         "spend": 0,
         "sweep": "2026-12-12T19:14:01Z",
         "version": "0.1.35"
