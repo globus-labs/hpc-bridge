@@ -15,16 +15,16 @@ Routes: `facility` is the facility's own endpoint (zero SSH); `personal` is an e
 | NCSA Delta | facility | passed 2026-12-11 | not yet run | — |
 | NCSA Delta | personal | passed 2026-12-11 | not yet run | not yet run |
 | NCSA DeltaAI | personal | passed 2026-12-11 | not yet run | not yet run |
-| SDSC Expanse | personal | failed 2026-12-11 | not yet run | not yet run |
+| SDSC Expanse | personal | failed 2026-12-12 | not yet run | not yet run |
 | TAMU ACES | personal | not yet run | not yet run | not yet run |
 | PSC Bridges-2 RM | personal | not yet run | — | — |
-| NERSC Perlmutter | personal | skipped 2026-12-11 | not yet run | not yet run |
-| ALCF Polaris | facility | passed 2026-12-11 | not yet run | — |
-| ALCF Polaris | personal | skipped 2026-12-11 | not yet run | not yet run |
-| ALCF Aurora | personal | skipped 2026-12-11 | not yet run | not yet run |
-| ALCF Crux | facility | passed 2026-12-11 | not yet run | — |
-| ALCF Crux | personal | skipped 2026-12-11 | not yet run | not yet run |
-| ALCF Sophia | personal | skipped 2026-12-11 | not yet run | not yet run |
+| NERSC Perlmutter | personal | passed 2026-12-12 | not yet run | not yet run |
+| ALCF Polaris | facility | passed 2026-12-12 | not yet run | — |
+| ALCF Polaris | personal | failed 2026-12-12 | not yet run | not yet run |
+| ALCF Aurora | personal | passed 2026-12-12 | not yet run | not yet run |
+| ALCF Crux | facility | passed 2026-12-12 | not yet run | — |
+| ALCF Crux | personal | passed 2026-12-12 | not yet run | not yet run |
+| ALCF Sophia | personal | passed 2026-12-12 | not yet run | not yet run |
 | UChicago Midway3 | personal | not yet run | not yet run | not yet run |
 
 ## Details
@@ -51,32 +51,32 @@ Routes: `facility` is the facility's own endpoint (zero SSH); `personal` is an e
 
 ### SDSC Expanse, personal
 
-- connects: failed 2026-12-11 (hpc-bridge 0.1.35, 5b1d76d): teardown: not confirmed (up)
+- connects: failed 2026-12-12 (hpc-bridge 0.1.35, b7da423): teardown: not confirmed (up)
 
 ### NERSC Perlmutter, personal
 
-- connects: skipped 2026-12-11: connect: needs sign-in
+- connects: passed 2026-12-12 (hpc-bridge 0.1.35, b7da423): login node up; login commands answered; torn down
 
 ### ALCF Polaris, facility
 
-- connects: passed 2026-12-11 (hpc-bridge 0.1.35, 5b1d76d): attached; detached
+- connects: passed 2026-12-12 (hpc-bridge 0.1.35, b7da423): attached; detached
 
 ### ALCF Polaris, personal
 
-- connects: skipped 2026-12-11: connect: needs sign-in
+- connects: failed 2026-12-12 (hpc-bridge 0.1.35, b7da423): connect: not up within 15 min
 
 ### ALCF Aurora, personal
 
-- connects: skipped 2026-12-11: connect: needs sign-in
+- connects: passed 2026-12-12 (hpc-bridge 0.1.35, b7da423): login node up; login commands answered; torn down
 
 ### ALCF Crux, facility
 
-- connects: passed 2026-12-11 (hpc-bridge 0.1.35, 5b1d76d): attached; detached
+- connects: passed 2026-12-12 (hpc-bridge 0.1.35, b7da423): attached; detached
 
 ### ALCF Crux, personal
 
-- connects: skipped 2026-12-11: connect: needs sign-in
+- connects: passed 2026-12-12 (hpc-bridge 0.1.35, b7da423): login node up; login commands answered; torn down
 
 ### ALCF Sophia, personal
 
-- connects: skipped 2026-12-11: connect: needs sign-in
+- connects: passed 2026-12-12 (hpc-bridge 0.1.35, b7da423): login node up; login commands answered; torn down

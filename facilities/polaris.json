@@ -10,8 +10,8 @@
   "routes": {
     "facility": {
       "connects": {
-        "commit": "5b1d76d",
-        "date": "2026-12-11",
+        "commit": "b7da423",
+        "date": "2026-12-12",
         "evidence": {
           "detach": "down",
           "step": "connect"
@@ -19,17 +19,23 @@
         "reason": "attached; detached",
         "result": "pass",
         "spend": 0,
-        "sweep": "2026-12-11T19:43:58Z",
+        "sweep": "2026-12-12T03:00:30Z",
         "version": "0.1.35"
       }
     },
     "personal": {
       "connects": {
-        "skipped": {
-          "date": "2026-12-11",
-          "reason": "connect: needs sign-in",
-          "sweep": "2026-12-11T19:43:58Z"
-        }
+        "commit": "b7da423",
+        "date": "2026-12-12",
+        "evidence": {
+          "step": "connect",
+          "teardown": "down"
+        },
+        "reason": "connect: not up within 15 min",
+        "result": "failed",
+        "spend": 0,
+        "sweep": "2026-12-12T03:00:30Z",
+        "version": "0.1.35"
       }
     }
   },

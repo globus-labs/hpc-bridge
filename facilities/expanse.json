@@ -10,8 +10,8 @@
   "routes": {
     "personal": {
       "connects": {
-        "commit": "5b1d76d",
-        "date": "2026-12-11",
+        "commit": "b7da423",
+        "date": "2026-12-12",
         "evidence": {
           "endpoint": "4.18.0",
           "phase": "needs_account",
@@ -24,7 +24,7 @@
         "reason": "teardown: not confirmed (up)",
         "result": "failed",
         "spend": 0,
-        "sweep": "2026-12-11T19:43:58Z",
+        "sweep": "2026-12-12T03:00:30Z",
         "version": "0.1.35"
       }
     }

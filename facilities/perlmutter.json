@@ -10,11 +10,22 @@
   "routes": {
     "personal": {
       "connects": {
-        "skipped": {
-          "date": "2026-12-11",
-          "reason": "connect: needs sign-in",
-          "sweep": "2026-12-11T19:43:58Z"
-        }
+        "commit": "b7da423",
+        "date": "2026-12-12",
+        "evidence": {
+          "endpoint": "4.18.0",
+          "phase": "needs_account",
+          "python": "3.13.18",
+          "queues": 15,
+          "scheduler": "slurm",
+          "step": "login",
+          "teardown": "down"
+        },
+        "reason": "login node up; login commands answered; torn down",
+        "result": "pass",
+        "spend": 0,
+        "sweep": "2026-12-12T03:00:30Z",
+        "version": "0.1.35"
       }
     }
   },
