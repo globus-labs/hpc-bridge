@@ -25,7 +25,7 @@ Routes: `facility` is the facility's own endpoint (zero SSH); `personal` is an e
 | ALCF Crux | facility | passed 2026-12-12 | not yet run | — |
 | ALCF Crux | personal | passed 2026-12-12 | not yet run | not yet run |
 | ALCF Sophia | personal | passed 2026-12-12 | not yet run | not yet run |
-| UChicago Midway3 | personal | not yet run | not yet run | not yet run |
+| UChicago Midway3 | personal | failed 2026-12-12 | not yet run | not yet run |
 
 ## Details
 
@@ -80,3 +80,7 @@ Routes: `facility` is the facility's own endpoint (zero SSH); `personal` is an e
 ### ALCF Sophia, personal
 
 - connects: passed 2026-12-12 (hpc-bridge 0.1.35, b7da423): login node up; login commands answered; torn down
+
+### UChicago Midway3, personal
+
+- connects: failed 2026-12-12 (hpc-bridge 0.1.35, 68440a8): connect: answered failed
