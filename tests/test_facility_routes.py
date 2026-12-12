@@ -806,7 +806,7 @@ async def test_the_polaris_seed_offers_both_routes_its_personal_one_proven_live_
     # proven per route: the facility endpoint by its re-prove, the personal route by the free check
     assert polaris.personal is not None and str(polaris.personal.verified_on) == "2026-12-09"
     assert {r.route: r.proven for r in polaris.route_summaries()} == {
-        "facility": "proven live on 2026-10-13", "personal": "proven live on 2026-12-09"}
+        "facility": "proven live on 2026-12-12", "personal": "proven live on 2026-12-09"}   # facility: the runs sweep
     # the curator's ingest takes the seed as it stands (a fake index client: nothing is published)
     docs: list = []
     client = type("_Client", (), {"ingest": lambda self, index_id, doc: docs.append(doc)})()
@@ -814,7 +814,7 @@ async def test_the_polaris_seed_offers_both_routes_its_personal_one_proven_live_
     assert docs[0]["ingest_data"]["gmeta"][0]["content"]["personal"]["ssh_host"] == "polaris.alcf.anl.gov"
 
 
-async def test_the_crux_seed_offers_both_routes_proven_live_on_2026_12_10():
+async def test_the_crux_seed_offers_both_routes_proven_live():
     """ALCF Crux (added 2026-12-10), Polaris's CPU-only sibling: its facility endpoint (the template Polaris's with
     `system=crux`), re-proven on a billed debug block, and a personal route from the free bring-up on a login node
     (`hsn0`, a scratch on the shared /home, MobilePASS+). Crux hands out whole nodes on its general queues (pbsnodes:
@@ -850,7 +850,7 @@ async def test_the_crux_seed_offers_both_routes_proven_live_on_2026_12_10():
     prof = profile_from_catalog_entry(p, user="x-u", account="")
     assert prof.endpoint_name == "hpc-bridge-crux-personal" and prof.scratch_root == "/home/x-u/.hpc-bridge"
     assert {r.route: r.proven for r in crux.route_summaries()} == {
-        "facility": "proven live on 2026-12-10", "personal": "proven live on 2026-12-10"}
+        "facility": "proven live on 2026-12-12", "personal": "proven live on 2026-12-10"}   # facility: the runs sweep
     docs: list = []
     client = type("_Client", (), {"ingest": lambda self, index_id, doc: docs.append(doc)})()
     assert ingest("idx", SEED_DIR / "alcf-crux.yaml", client) == 1
