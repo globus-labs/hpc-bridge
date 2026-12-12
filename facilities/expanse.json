@@ -6,7 +6,11 @@
     "full"
   ],
   "name": "SDSC Expanse",
+  "needs": {
+    "personal": "An Expanse project to charge; your ACCESS password and a one-time code, once, in your own terminal"
+  },
   "order": 3,
+  "org": null,
   "routes": {
     "personal": {
       "connects": {
@@ -29,5 +33,6 @@
       }
     }
   },
-  "schema": 1
+  "schema": 2,
+  "short": "Expanse"
 }

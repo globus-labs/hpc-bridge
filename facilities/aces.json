@@ -6,9 +6,14 @@
     "full"
   ],
   "name": "TAMU ACES",
+  "needs": {
+    "personal": "An ACCESS project on ACES to charge; a key from the ACES portal (valid 49 h) and its jump host in your ssh config; it is brought as your own cluster: confirm the settings the agent finds"
+  },
   "order": 4,
+  "org": null,
   "routes": {
     "personal": {}
   },
-  "schema": 1
+  "schema": 2,
+  "short": "ACES"
 }

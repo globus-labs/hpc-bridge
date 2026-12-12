@@ -6,7 +6,11 @@
     "full"
   ],
   "name": "NERSC Perlmutter",
+  "needs": {
+    "personal": "A NERSC project with a GPU allocation to charge; your NERSC password and a one-time code, once, in your own terminal"
+  },
   "order": 6,
+  "org": null,
   "routes": {
     "personal": {
       "connects": {
@@ -29,5 +33,6 @@
       }
     }
   },
-  "schema": 1
+  "schema": 2,
+  "short": "Perlmutter"
 }

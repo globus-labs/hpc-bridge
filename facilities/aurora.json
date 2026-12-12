@@ -6,7 +6,11 @@
     "full"
   ],
   "name": "ALCF Aurora",
+  "needs": {
+    "personal": "An ALCF account and a project with an Aurora allocation to charge; your MobilePASS+ passcode, once, in your own terminal"
+  },
   "order": 8,
+  "org": null,
   "routes": {
     "personal": {
       "connects": {
@@ -29,5 +33,6 @@
       }
     }
   },
-  "schema": 1
+  "schema": 2,
+  "short": "Aurora"
 }

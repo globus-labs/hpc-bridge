@@ -6,7 +6,11 @@
     "full"
   ],
   "name": "ALCF Sophia",
+  "needs": {
+    "personal": "An ALCF account and a project to charge; your MobilePASS+ passcode, once, in your own terminal"
+  },
   "order": 10,
+  "org": null,
   "routes": {
     "personal": {
       "connects": {
@@ -29,5 +33,6 @@
       }
     }
   },
-  "schema": 1
+  "schema": 2,
+  "short": "Sophia"
 }

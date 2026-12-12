@@ -6,7 +6,12 @@
     "full"
   ],
   "name": "ALCF Polaris",
+  "needs": {
+    "facility": "An ALCF project to charge; your Globus login linked to your ALCF account",
+    "personal": "An ALCF account and a project to charge; your MobilePASS+ passcode, once, in your own terminal"
+  },
   "order": 7,
+  "org": "ALCF",
   "routes": {
     "facility": {
       "connects": {
@@ -44,5 +49,6 @@
       }
     }
   },
-  "schema": 1
+  "schema": 2,
+  "short": "Polaris"
 }

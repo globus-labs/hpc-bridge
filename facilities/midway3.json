@@ -6,7 +6,11 @@
     "full"
   ],
   "name": "UChicago Midway3",
+  "needs": {
+    "personal": "An RCC allocation to charge; your password and Duo, once, in your own terminal; it is brought as your own cluster: give the agent midway3.rcc.uchicago.edu and confirm the settings it finds"
+  },
   "order": 11,
+  "org": null,
   "routes": {
     "personal": {
       "connects": {
@@ -29,5 +33,6 @@
       }
     }
   },
-  "schema": 1
+  "schema": 2,
+  "short": "Midway3"
 }

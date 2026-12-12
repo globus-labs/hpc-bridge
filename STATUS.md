@@ -1,86 +1,215 @@
-# Facility status
+<p align="center"><img src="tile.svg" width="600" alt="hpc-bridge: the HPC facilities it has been tested on"></p>
 
-What hpc-bridge's live runner last proved on each facility it can reach, per route and level. Written by a sweep (`live/run.py` on `main`); the badges' colours follow each result's age, re-coloured daily (`live/recolour.py`).
+<p align="center"><sub>Chevrons: how far the check went (connects, runs, full). Dot: the facility's own endpoint. Cursor: your own endpoint over SSH. Bright: passed in the last 30 days; dimmer: in the last 90; hollow: longer ago; ✕: the last check failed; dashed: not checked yet.</sub></p>
 
-- **connects** (free): the sign-in, the endpoint coming up and, on a personal route, commands on the login node; then nothing is left running there.
-- **runs** (billed, small): one block runs a command, and its spend is checked against the scheduler's own record.
-- **full** (billed, personal route): Jobs, a campaign and a swarm.
+## ALCF Aurora
 
-Routes: `facility` is the facility's own endpoint (zero SSH); `personal` is an endpoint hpc-bridge stands up over SSH. A badge is green for a pass within 30 days, yellow within 90 and grey when older; red when the route's last run failed. A skipped run (not signed in) leaves the result before it standing.
+| Way in | Checked | Result | What that proved |
+|---|---|---|---|
+| your own endpoint over SSH | 2026-12-12 | ✓ connects | set up on a login node, ran commands there, left nothing running |
 
-| Facility | Route | connects | runs | full |
-|---|---|---|---|---|
-| Purdue Anvil | facility | passed 2026-12-11 | not yet run | — |
-| Purdue Anvil | personal | passed 2026-12-11 | not yet run | not yet run |
-| NCSA Delta | facility | passed 2026-12-11 | not yet run | — |
-| NCSA Delta | personal | passed 2026-12-11 | not yet run | not yet run |
-| NCSA DeltaAI | personal | passed 2026-12-11 | not yet run | not yet run |
-| SDSC Expanse | personal | passed 2026-12-12 | not yet run | not yet run |
-| TAMU ACES | personal | not yet run | not yet run | not yet run |
-| PSC Bridges-2 RM | personal | not yet run | — | — |
-| NERSC Perlmutter | personal | passed 2026-12-12 | not yet run | not yet run |
-| ALCF Polaris | facility | passed 2026-12-12 | not yet run | — |
-| ALCF Polaris | personal | passed 2026-12-12 | not yet run | not yet run |
-| ALCF Aurora | personal | passed 2026-12-12 | not yet run | not yet run |
-| ALCF Crux | facility | passed 2026-12-12 | not yet run | — |
-| ALCF Crux | personal | passed 2026-12-12 | not yet run | not yet run |
-| ALCF Sophia | personal | passed 2026-12-12 | not yet run | not yet run |
-| UChicago Midway3 | personal | passed 2026-12-12 | not yet run | not yet run |
+**Try it.** Ask your agent:
 
-## Details
+```
+connect to Aurora
+```
 
-### Purdue Anvil, facility
+**You need:** An ALCF account and a project with an Aurora allocation to charge; your MobilePASS+ passcode, once, in your own terminal.
 
-- connects: passed 2026-12-11 (hpc-bridge 0.1.35, 5b1d76d): attached; detached
+**Not checked yet:** a billed block (runs) · jobs, campaigns and swarms (full).
 
-### Purdue Anvil, personal
+## ALCF Crux
 
-- connects: passed 2026-12-11 (hpc-bridge 0.1.35, 5b1d76d): login node up; login commands answered; torn down
+| Way in | Checked | Result | What that proved |
+|---|---|---|---|
+| ALCF's own endpoint (no SSH) | 2026-12-12 | ✓ connects | attached to the facility's endpoint and let go |
+| your own endpoint over SSH | 2026-12-12 | ✓ connects | set up on a login node, ran commands there, left nothing running |
 
-### NCSA Delta, facility
+**Try it.** Ask your agent:
 
-- connects: passed 2026-12-11 (hpc-bridge 0.1.35, 5b1d76d): attached; detached
+```
+connect to Crux
+```
 
-### NCSA Delta, personal
+**You need:**
 
-- connects: passed 2026-12-11 (hpc-bridge 0.1.35, 5b1d76d): login node up; login commands answered; torn down
+- ALCF's own endpoint (no SSH): An ALCF project to charge; your Globus login linked to your ALCF account.
+- Your own endpoint over SSH: An ALCF account and a project to charge; your MobilePASS+ passcode, once, in your own terminal.
 
-### NCSA DeltaAI, personal
+**Not checked yet:** a billed block (runs) · jobs, campaigns and swarms (full).
 
-- connects: passed 2026-12-11 (hpc-bridge 0.1.35, 5b1d76d): login node up; login commands answered; torn down
+## ALCF Polaris
 
-### SDSC Expanse, personal
+| Way in | Checked | Result | What that proved |
+|---|---|---|---|
+| ALCF's own endpoint (no SSH) | 2026-12-12 | ✓ connects | attached to the facility's endpoint and let go |
+| your own endpoint over SSH | 2026-12-12 | ✓ connects | set up on a login node, ran commands there, left nothing running |
 
-- connects: passed 2026-12-12 (hpc-bridge 0.1.35, 1216bbc): login node up; login commands answered; torn down
+**Try it.** Ask your agent:
 
-### NERSC Perlmutter, personal
+```
+connect to Polaris
+```
 
-- connects: passed 2026-12-12 (hpc-bridge 0.1.35, b7da423): login node up; login commands answered; torn down
+**You need:**
 
-### ALCF Polaris, facility
+- ALCF's own endpoint (no SSH): An ALCF project to charge; your Globus login linked to your ALCF account.
+- Your own endpoint over SSH: An ALCF account and a project to charge; your MobilePASS+ passcode, once, in your own terminal.
 
-- connects: passed 2026-12-12 (hpc-bridge 0.1.35, 1216bbc): attached; detached
+**Not checked yet:** a billed block (runs) · jobs, campaigns and swarms (full).
 
-### ALCF Polaris, personal
+## ALCF Sophia
 
-- connects: passed 2026-12-12 (hpc-bridge 0.1.35, 1216bbc): login node up; login commands answered; torn down
+| Way in | Checked | Result | What that proved |
+|---|---|---|---|
+| your own endpoint over SSH | 2026-12-12 | ✓ connects | set up on a login node, ran commands there, left nothing running |
 
-### ALCF Aurora, personal
+**Try it.** Ask your agent:
 
-- connects: passed 2026-12-12 (hpc-bridge 0.1.35, b7da423): login node up; login commands answered; torn down
+```
+connect to Sophia
+```
 
-### ALCF Crux, facility
+**You need:** An ALCF account and a project to charge; your MobilePASS+ passcode, once, in your own terminal.
 
-- connects: passed 2026-12-12 (hpc-bridge 0.1.35, b7da423): attached; detached
+**Not checked yet:** a billed block (runs) · jobs, campaigns and swarms (full).
 
-### ALCF Crux, personal
+## NCSA Delta
 
-- connects: passed 2026-12-12 (hpc-bridge 0.1.35, b7da423): login node up; login commands answered; torn down
+| Way in | Checked | Result | What that proved |
+|---|---|---|---|
+| NCSA's own endpoint (no SSH) | 2026-12-11 | ✓ connects | attached to the facility's endpoint and let go |
+| your own endpoint over SSH | 2026-12-11 | ✓ connects | set up on a login node, ran commands there, left nothing running |
 
-### ALCF Sophia, personal
+**Try it.** Ask your agent:
 
-- connects: passed 2026-12-12 (hpc-bridge 0.1.35, b7da423): login node up; login commands answered; torn down
+```
+connect to Delta
+```
 
-### UChicago Midway3, personal
+**You need:**
 
-- connects: passed 2026-12-12 (hpc-bridge 0.1.35, 68440a8): login node up; login commands answered; torn down
+- NCSA's own endpoint (no SSH): An NCSA project code for a Delta allocation to charge; your Globus login linked to your Delta account.
+- Your own endpoint over SSH: An NCSA project code for a Delta allocation to charge; your NCSA password and Duo, once, in your own terminal.
+
+**Not checked yet:** a billed block (runs) · jobs, campaigns and swarms (full).
+
+## NCSA DeltaAI
+
+| Way in | Checked | Result | What that proved |
+|---|---|---|---|
+| your own endpoint over SSH | 2026-12-11 | ✓ connects | set up on a login node, ran commands there, left nothing running |
+
+**Try it.** Ask your agent:
+
+```
+connect to DeltaAI
+```
+
+**You need:** An NCSA project code for a DeltaAI allocation to charge; your NCSA password and Duo, once, in your own terminal.
+
+**Not checked yet:** a billed block (runs) · jobs, campaigns and swarms (full).
+
+## NERSC Perlmutter
+
+| Way in | Checked | Result | What that proved |
+|---|---|---|---|
+| your own endpoint over SSH | 2026-12-12 | ✓ connects | set up on a login node, ran commands there, left nothing running |
+
+**Try it.** Ask your agent:
+
+```
+connect to Perlmutter
+```
+
+**You need:** A NERSC project with a GPU allocation to charge; your NERSC password and a one-time code, once, in your own terminal.
+
+**Not checked yet:** a billed block (runs) · jobs, campaigns and swarms (full).
+
+## PSC Bridges-2 RM
+
+| Way in | Checked | Result | What that proved |
+|---|---|---|---|
+| your own endpoint over SSH | — | not checked yet | — |
+
+**Try it.** Ask your agent:
+
+```
+connect to Bridges-2
+```
+
+**You need:** A PSC allocation to charge; your PSC password, once, in your own terminal; it is brought as your own cluster: give the agent bridges2.psc.edu and confirm the settings it finds.
+
+**Not checked yet:** the free check (connects).
+
+## Purdue Anvil
+
+| Way in | Checked | Result | What that proved |
+|---|---|---|---|
+| Purdue's own endpoint (no SSH) | 2026-12-11 | ✓ connects | attached to the facility's endpoint and let go |
+| your own endpoint over SSH | 2026-12-11 | ✓ connects | set up on a login node, ran commands there, left nothing running |
+
+**Try it.** Ask your agent:
+
+```
+connect to Anvil
+```
+
+**You need:**
+
+- Purdue's own endpoint (no SSH): An ACCESS project on Anvil to charge; your Globus login linked to your ACCESS identity.
+- Your own endpoint over SSH: An ACCESS project on Anvil to charge; SSH to Anvil with a key.
+
+**Not checked yet:** a billed block (runs) · jobs, campaigns and swarms (full).
+
+## SDSC Expanse
+
+| Way in | Checked | Result | What that proved |
+|---|---|---|---|
+| your own endpoint over SSH | 2026-12-12 | ✓ connects | set up on a login node, ran commands there, left nothing running |
+
+**Try it.** Ask your agent:
+
+```
+connect to Expanse
+```
+
+**You need:** An Expanse project to charge; your ACCESS password and a one-time code, once, in your own terminal.
+
+**Not checked yet:** a billed block (runs) · jobs, campaigns and swarms (full).
+
+## TAMU ACES
+
+| Way in | Checked | Result | What that proved |
+|---|---|---|---|
+| your own endpoint over SSH | — | not checked yet | — |
+
+**Try it.** Ask your agent:
+
+```
+connect to ACES
+```
+
+**You need:** An ACCESS project on ACES to charge; a key from the ACES portal (valid 49 h) and its jump host in your ssh config; it is brought as your own cluster: confirm the settings the agent finds.
+
+**Not checked yet:** the free check (connects) · a billed block (runs) · jobs, campaigns and swarms (full).
+
+## UChicago Midway3
+
+| Way in | Checked | Result | What that proved |
+|---|---|---|---|
+| your own endpoint over SSH | 2026-12-12 | ✓ connects | set up on a login node, ran commands there, left nothing running |
+
+**Try it.** Ask your agent:
+
+```
+connect to Midway3
+```
+
+**You need:** An RCC allocation to charge; your password and Duo, once, in your own terminal; it is brought as your own cluster: give the agent midway3.rcc.uchicago.edu and confirm the settings it finds.
+
+**Not checked yet:** a billed block (runs) · jobs, campaigns and swarms (full).
+
+---
+
+<sub>Checked by hpc-bridge's live runner with hpc-bridge 0.1.35 · [How the checks work](https://github.com/globus-labs/hpc-bridge/blob/main/docs/hpc-bridge-vault/Planned/Live%20facility%20testing.md)</sub>

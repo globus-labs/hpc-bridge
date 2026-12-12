@@ -6,7 +6,12 @@
     "full"
   ],
   "name": "NCSA Delta",
+  "needs": {
+    "facility": "An NCSA project code for a Delta allocation to charge; your Globus login linked to your Delta account",
+    "personal": "An NCSA project code for a Delta allocation to charge; your NCSA password and Duo, once, in your own terminal"
+  },
   "order": 1,
+  "org": "NCSA",
   "routes": {
     "facility": {
       "connects": {
@@ -44,5 +49,6 @@
       }
     }
   },
-  "schema": 1
+  "schema": 2,
+  "short": "Delta"
 }

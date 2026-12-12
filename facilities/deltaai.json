@@ -6,7 +6,11 @@
     "full"
   ],
   "name": "NCSA DeltaAI",
+  "needs": {
+    "personal": "An NCSA project code for a DeltaAI allocation to charge; your NCSA password and Duo, once, in your own terminal"
+  },
   "order": 2,
+  "org": null,
   "routes": {
     "personal": {
       "connects": {
@@ -29,5 +33,6 @@
       }
     }
   },
-  "schema": 1
+  "schema": 2,
+  "short": "DeltaAI"
 }

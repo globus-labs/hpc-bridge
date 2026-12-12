@@ -1,0 +1,91 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="760" height="206" viewBox="0 0 760 206" role="img" aria-label="hpc-bridge, tested live on these HPC facilities. Purdue Anvil, checked as far as connects: the facility&#x27;s own endpoint, passed in the last 30 days; your own endpoint over SSH, passed in the last 30 days. NCSA Delta, checked as far as connects: the facility&#x27;s own endpoint, passed in the last 30 days; your own endpoint over SSH, passed in the last 30 days. NCSA DeltaAI, checked as far as connects: your own endpoint over SSH, passed in the last 30 days. SDSC Expanse, checked as far as connects: your own endpoint over SSH, passed in the last 30 days. NERSC Perlmutter, checked as far as connects: your own endpoint over SSH, passed in the last 30 days. ALCF Polaris, checked as far as connects: the facility&#x27;s own endpoint, passed in the last 30 days; your own endpoint over SSH, passed in the last 30 days. ALCF Aurora, checked as far as connects: your own endpoint over SSH, passed in the last 30 days. ALCF Crux, checked as far as connects: the facility&#x27;s own endpoint, passed in the last 30 days; your own endpoint over SSH, passed in the last 30 days. ALCF Sophia, checked as far as connects: your own endpoint over SSH, passed in the last 30 days. UChicago Midway3, checked as far as connects: your own endpoint over SSH, passed in the last 30 days.">
+<title>hpc-bridge, tested live on these HPC facilities. Purdue Anvil, checked as far as connects: the facility&#x27;s own endpoint, passed in the last 30 days; your own endpoint over SSH, passed in the last 30 days. NCSA Delta, checked as far as connects: the facility&#x27;s own endpoint, passed in the last 30 days; your own endpoint over SSH, passed in the last 30 days. NCSA DeltaAI, checked as far as connects: your own endpoint over SSH, passed in the last 30 days. SDSC Expanse, checked as far as connects: your own endpoint over SSH, passed in the last 30 days. NERSC Perlmutter, checked as far as connects: your own endpoint over SSH, passed in the last 30 days. ALCF Polaris, checked as far as connects: the facility&#x27;s own endpoint, passed in the last 30 days; your own endpoint over SSH, passed in the last 30 days. ALCF Aurora, checked as far as connects: your own endpoint over SSH, passed in the last 30 days. ALCF Crux, checked as far as connects: the facility&#x27;s own endpoint, passed in the last 30 days; your own endpoint over SSH, passed in the last 30 days. ALCF Sophia, checked as far as connects: your own endpoint over SSH, passed in the last 30 days. UChicago Midway3, checked as far as connects: your own endpoint over SSH, passed in the last 30 days.</title>
+<rect x="0.5" y="0.5" width="759" height="205" rx="18" fill="#10233a" stroke="#ffffff" stroke-opacity="0.1"/>
+<path class="chevron" d="M 182.46 42.29 L 199.74 58 L 182.46 73.71" fill="none" stroke="#56d0d6" stroke-width="6.29" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="220.6" y="77.6" font-family="ui-monospace, &#x27;SF Mono&#x27;, Menlo, Consolas, &#x27;DejaVu Sans Mono&#x27;, monospace" font-weight="600" font-size="56" fill="#e6edf3" textLength="324.8" lengthAdjust="spacingAndGlyphs">hpc-bridge</text>
+<rect class="cursor" x="554.4" y="32" width="28" height="52" rx="3" fill="#56d0d6" opacity="0.85"/>
+<g class="pill">
+<rect x="41.7" y="108" width="121" height="32" rx="8" fill="#18324f"/>
+<path class="depth" d="M54.2 119.5 L58.2 124 L54.2 128.5" fill="none" stroke="#56d0d6" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+<path class="depth" d="M62.2 119.5 L66.2 124 L62.2 128.5" fill="none" stroke="#2b4560" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+<path class="depth" d="M70.2 119.5 L74.2 124 L70.2 128.5" fill="none" stroke="#2b4560" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="83.7" y="128.9" font-family="ui-monospace, &#x27;SF Mono&#x27;, Menlo, Consolas, &#x27;DejaVu Sans Mono&#x27;, monospace" font-weight="600" font-size="14" fill="#e6edf3" textLength="42" lengthAdjust="spacingAndGlyphs">Anvil</text>
+<circle class="mark facility fresh" cx="137.7" cy="124" r="4" fill="#56d0d6"/>
+<rect class="mark personal fresh" x="145.7" y="117.5" width="6" height="13" rx="2" fill="#56d0d6"/>
+</g>
+<g class="pill">
+<rect x="170.7" y="108" width="121" height="32" rx="8" fill="#18324f"/>
+<path class="depth" d="M183.2 119.5 L187.2 124 L183.2 128.5" fill="none" stroke="#56d0d6" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+<path class="depth" d="M191.2 119.5 L195.2 124 L191.2 128.5" fill="none" stroke="#2b4560" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+<path class="depth" d="M199.2 119.5 L203.2 124 L199.2 128.5" fill="none" stroke="#2b4560" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="212.7" y="128.9" font-family="ui-monospace, &#x27;SF Mono&#x27;, Menlo, Consolas, &#x27;DejaVu Sans Mono&#x27;, monospace" font-weight="600" font-size="14" fill="#e6edf3" textLength="42" lengthAdjust="spacingAndGlyphs">Delta</text>
+<circle class="mark facility fresh" cx="266.7" cy="124" r="4" fill="#56d0d6"/>
+<rect class="mark personal fresh" x="274.7" y="117.5" width="6" height="13" rx="2" fill="#56d0d6"/>
+</g>
+<g class="pill">
+<rect x="299.7" y="108" width="125.8" height="32" rx="8" fill="#18324f"/>
+<path class="depth" d="M312.2 119.5 L316.2 124 L312.2 128.5" fill="none" stroke="#56d0d6" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+<path class="depth" d="M320.2 119.5 L324.2 124 L320.2 128.5" fill="none" stroke="#2b4560" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+<path class="depth" d="M328.2 119.5 L332.2 124 L328.2 128.5" fill="none" stroke="#2b4560" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="341.7" y="128.9" font-family="ui-monospace, &#x27;SF Mono&#x27;, Menlo, Consolas, &#x27;DejaVu Sans Mono&#x27;, monospace" font-weight="600" font-size="14" fill="#e6edf3" textLength="58.8" lengthAdjust="spacingAndGlyphs">DeltaAI</text>
+<rect class="mark personal fresh" x="408.5" y="117.5" width="6" height="13" rx="2" fill="#56d0d6"/>
+</g>
+<g class="pill">
+<rect x="433.5" y="108" width="125.8" height="32" rx="8" fill="#18324f"/>
+<path class="depth" d="M446 119.5 L450 124 L446 128.5" fill="none" stroke="#56d0d6" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+<path class="depth" d="M454 119.5 L458 124 L454 128.5" fill="none" stroke="#2b4560" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+<path class="depth" d="M462 119.5 L466 124 L462 128.5" fill="none" stroke="#2b4560" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="475.5" y="128.9" font-family="ui-monospace, &#x27;SF Mono&#x27;, Menlo, Consolas, &#x27;DejaVu Sans Mono&#x27;, monospace" font-weight="600" font-size="14" fill="#e6edf3" textLength="58.8" lengthAdjust="spacingAndGlyphs">Expanse</text>
+<rect class="mark personal fresh" x="542.3" y="117.5" width="6" height="13" rx="2" fill="#56d0d6"/>
+</g>
+<g class="pill">
+<rect x="567.3" y="108" width="151" height="32" rx="8" fill="#18324f"/>
+<path class="depth" d="M579.8 119.5 L583.8 124 L579.8 128.5" fill="none" stroke="#56d0d6" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+<path class="depth" d="M587.8 119.5 L591.8 124 L587.8 128.5" fill="none" stroke="#2b4560" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+<path class="depth" d="M595.8 119.5 L599.8 124 L595.8 128.5" fill="none" stroke="#2b4560" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="609.3" y="128.9" font-family="ui-monospace, &#x27;SF Mono&#x27;, Menlo, Consolas, &#x27;DejaVu Sans Mono&#x27;, monospace" font-weight="600" font-size="14" fill="#e6edf3" textLength="84" lengthAdjust="spacingAndGlyphs">Perlmutter</text>
+<rect class="mark personal fresh" x="701.3" y="117.5" width="6" height="13" rx="2" fill="#56d0d6"/>
+</g>
+<g class="pill">
+<rect x="58.5" y="148" width="137.8" height="32" rx="8" fill="#18324f"/>
+<path class="depth" d="M71 159.5 L75 164 L71 168.5" fill="none" stroke="#56d0d6" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+<path class="depth" d="M79 159.5 L83 164 L79 168.5" fill="none" stroke="#2b4560" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+<path class="depth" d="M87 159.5 L91 164 L87 168.5" fill="none" stroke="#2b4560" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="100.5" y="168.9" font-family="ui-monospace, &#x27;SF Mono&#x27;, Menlo, Consolas, &#x27;DejaVu Sans Mono&#x27;, monospace" font-weight="600" font-size="14" fill="#e6edf3" textLength="58.8" lengthAdjust="spacingAndGlyphs">Polaris</text>
+<circle class="mark facility fresh" cx="171.3" cy="164" r="4" fill="#56d0d6"/>
+<rect class="mark personal fresh" x="179.3" y="157.5" width="6" height="13" rx="2" fill="#56d0d6"/>
+</g>
+<g class="pill">
+<rect x="204.3" y="148" width="117.4" height="32" rx="8" fill="#18324f"/>
+<path class="depth" d="M216.8 159.5 L220.8 164 L216.8 168.5" fill="none" stroke="#56d0d6" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+<path class="depth" d="M224.8 159.5 L228.8 164 L224.8 168.5" fill="none" stroke="#2b4560" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+<path class="depth" d="M232.8 159.5 L236.8 164 L232.8 168.5" fill="none" stroke="#2b4560" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="246.3" y="168.9" font-family="ui-monospace, &#x27;SF Mono&#x27;, Menlo, Consolas, &#x27;DejaVu Sans Mono&#x27;, monospace" font-weight="600" font-size="14" fill="#e6edf3" textLength="50.4" lengthAdjust="spacingAndGlyphs">Aurora</text>
+<rect class="mark personal fresh" x="304.7" y="157.5" width="6" height="13" rx="2" fill="#56d0d6"/>
+</g>
+<g class="pill">
+<rect x="329.7" y="148" width="112.6" height="32" rx="8" fill="#18324f"/>
+<path class="depth" d="M342.2 159.5 L346.2 164 L342.2 168.5" fill="none" stroke="#56d0d6" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+<path class="depth" d="M350.2 159.5 L354.2 164 L350.2 168.5" fill="none" stroke="#2b4560" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+<path class="depth" d="M358.2 159.5 L362.2 164 L358.2 168.5" fill="none" stroke="#2b4560" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="371.7" y="168.9" font-family="ui-monospace, &#x27;SF Mono&#x27;, Menlo, Consolas, &#x27;DejaVu Sans Mono&#x27;, monospace" font-weight="600" font-size="14" fill="#e6edf3" textLength="33.6" lengthAdjust="spacingAndGlyphs">Crux</text>
+<circle class="mark facility fresh" cx="417.3" cy="164" r="4" fill="#56d0d6"/>
+<rect class="mark personal fresh" x="425.3" y="157.5" width="6" height="13" rx="2" fill="#56d0d6"/>
+</g>
+<g class="pill">
+<rect x="450.3" y="148" width="117.4" height="32" rx="8" fill="#18324f"/>
+<path class="depth" d="M462.8 159.5 L466.8 164 L462.8 168.5" fill="none" stroke="#56d0d6" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+<path class="depth" d="M470.8 159.5 L474.8 164 L470.8 168.5" fill="none" stroke="#2b4560" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+<path class="depth" d="M478.8 159.5 L482.8 164 L478.8 168.5" fill="none" stroke="#2b4560" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="492.3" y="168.9" font-family="ui-monospace, &#x27;SF Mono&#x27;, Menlo, Consolas, &#x27;DejaVu Sans Mono&#x27;, monospace" font-weight="600" font-size="14" fill="#e6edf3" textLength="50.4" lengthAdjust="spacingAndGlyphs">Sophia</text>
+<rect class="mark personal fresh" x="550.7" y="157.5" width="6" height="13" rx="2" fill="#56d0d6"/>
+</g>
+<g class="pill">
+<rect x="575.7" y="148" width="125.8" height="32" rx="8" fill="#18324f"/>
+<path class="depth" d="M588.2 159.5 L592.2 164 L588.2 168.5" fill="none" stroke="#56d0d6" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+<path class="depth" d="M596.2 159.5 L600.2 164 L596.2 168.5" fill="none" stroke="#2b4560" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+<path class="depth" d="M604.2 159.5 L608.2 164 L604.2 168.5" fill="none" stroke="#2b4560" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="617.7" y="168.9" font-family="ui-monospace, &#x27;SF Mono&#x27;, Menlo, Consolas, &#x27;DejaVu Sans Mono&#x27;, monospace" font-weight="600" font-size="14" fill="#e6edf3" textLength="58.8" lengthAdjust="spacingAndGlyphs">Midway3</text>
+<rect class="mark personal fresh" x="684.5" y="157.5" width="6" height="13" rx="2" fill="#56d0d6"/>
+</g>
+</svg>

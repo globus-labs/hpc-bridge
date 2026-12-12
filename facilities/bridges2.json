@@ -4,9 +4,14 @@
     "connects"
   ],
   "name": "PSC Bridges-2 RM",
+  "needs": {
+    "personal": "A PSC allocation to charge; your PSC password, once, in your own terminal; it is brought as your own cluster: give the agent bridges2.psc.edu and confirm the settings it finds"
+  },
   "order": 5,
+  "org": null,
   "routes": {
     "personal": {}
   },
-  "schema": 1
+  "schema": 2,
+  "short": "Bridges-2"
 }

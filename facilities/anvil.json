@@ -6,7 +6,12 @@
     "full"
   ],
   "name": "Purdue Anvil",
+  "needs": {
+    "facility": "An ACCESS project on Anvil to charge; your Globus login linked to your ACCESS identity",
+    "personal": "An ACCESS project on Anvil to charge; SSH to Anvil with a key"
+  },
   "order": 0,
+  "org": "Purdue",
   "routes": {
     "facility": {
       "connects": {
@@ -45,5 +50,6 @@
       }
     }
   },
-  "schema": 1
+  "schema": 2,
+  "short": "Anvil"
 }
