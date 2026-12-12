@@ -2160,6 +2160,12 @@ def test_retire_removes_a_route_or_a_facility_on_purpose_and_dry_run_says_what(g
     assert after >= {"tile.svg", "STATUS.md", "README.md"}
     anvil = json.loads(_git(w["repo"], "show", "origin/facility-status:facilities/anvil.json"))
     assert list(anvil["routes"]) == ["personal"] and anvil["routes"]["personal"]["connects"]["result"] == "pass"
+    # review of the tile: the retired route's needs line goes with it, so the branch passes its own check alone
+    assert "facility" not in anvil.get("needs", {}), anvil.get("needs")
+    fresh = tmp_path / "fresh"
+    subprocess.run(["git", "clone", "-q", "-b", "facility-status", str(tmp_path / "origin.git"), str(fresh)],
+                   check=True)
+    assert _public().check_tree(fresh, today=NOW.date()) == [], _public().check_tree(fresh, today=NOW.date())
     pills = _pills(_git(w["repo"], "show", "origin/facility-status:tile.svg"))
     assert [(p["name"], [r for r, _s, _e in p["marks"]]) for p in pills] == [("Anvil", ["personal"])]
     assert "## Bee Cluster" not in _git(w["repo"], "show", "origin/facility-status:STATUS.md")

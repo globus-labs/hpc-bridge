@@ -47,7 +47,9 @@ TILE_ALT = "hpc-bridge: the HPC facilities it has been tested on"
 
 # what the page may show of a document's text (live/public.py checks a document against the same patterns)
 NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 .()+-]{0,59}$")
-NEEDS = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 .,;:'()+-]{0,199}$")   # one line: no markup, address, path or link
+# one line, no markup or path characters (a public hostname such as a login host can pass: what keeps a needs line
+# safe is that it must equal the reviewed manifest's own, public.check_tree)
+NEEDS = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 .,;:'()+-]{0,199}$")
 VERSION = re.compile(r"^\d+(\.\d+){0,2}$")   # three parts at most: a whole IPv4 is never a version
 
 FRESH, AGING, STALE, FAILED, UNCHECKED = tile.FRESH, tile.AGING, tile.STALE, tile.FAILED, tile.UNCHECKED

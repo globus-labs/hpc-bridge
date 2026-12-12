@@ -284,15 +284,22 @@ def doc_problems(doc: Any, where: str, needs: Mapping[str, str] | None = None) -
 
 
 def within(doc: Any, origin: Any) -> bool:
-    """Whether `doc` is `origin`'s document, or it with routes removed and nothing else: already public as it is (a
-    newer checkout wrote and validated it), so it passes through unchecked — a removal cannot leak (review round 4)."""
+    """Whether `doc` is `origin`'s document, or it with routes (and their needs lines) removed and nothing else:
+    already public as it is (a newer checkout wrote and validated it), so it passes through unchecked — a removal
+    cannot leak (review round 4; the needs lines: review of the tile)."""
     if not (isinstance(doc, dict) and isinstance(origin, dict) and set(doc) == set(origin)):
         return False
-    if any(doc[k] != origin[k] for k in doc if k != "routes"):
+    if any(doc[k] != origin[k] for k in doc if k not in ("routes", "needs")):
         return False
-    routes, theirs = doc.get("routes"), origin.get("routes")
-    return (isinstance(routes, dict) and isinstance(theirs, dict)
-            and all(r in theirs and routes[r] == theirs[r] for r in routes))
+
+    def subset(key: str) -> bool:
+        mine, theirs = doc.get(key), origin.get(key)
+        if mine is None and theirs is None:
+            return True
+        return (isinstance(mine, dict) and isinstance(theirs, dict)
+                and all(k in theirs and mine[k] == theirs[k] for k in mine))
+
+    return subset("routes") and subset("needs")
 
 
 def check_tree(d: Path, origin: list[dict[str, Any]] | None = None, *, today: dt.date,

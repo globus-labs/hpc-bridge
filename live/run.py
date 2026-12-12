@@ -469,6 +469,8 @@ def _retire_in(docs: list[dict[str, Any]], targets: Sequence[tuple[str, str | No
             missing.append(f"{fid}:{route}" if route else fid)
         elif route:
             del doc["routes"][route]
+            if isinstance(doc.get("needs"), dict):   # its needs line goes with it (review of the tile)
+                doc["needs"].pop(route, None)
         else:
             del by[fid]
     return sorted(by.values(), key=lambda d: (d.get("order", 0), d["id"])), missing
