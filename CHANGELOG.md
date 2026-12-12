@@ -26,7 +26,7 @@ installed plugin only when that version changes); git tags mark releases.
 
 ### Added
 - **The live runner's billed `runs` level: one small block per route, its cost reconciled with the scheduler's own
-  record** (vault `Planned/Live facility testing.md`, decisions L34–L41; `live/runs.py`, `live/verification.py`,
+  record** (vault `Planned/Live facility testing.md`, decisions L34–L44; `live/runs.py`, `live/verification.py`,
   `live/run.py`, `live/connects.py`, `live/public.py`, `live/status.py`, `live/manifest.py`,
   `live/facilities.local.example.yaml`, `agentic/registry_reprove.py`; proof `tests/test_live_runner.py`, red on
   ab333d9). Old → new: `python -m live.run --level runs` was refused ("stage 1 runs connects only") → after each
@@ -36,17 +36,21 @@ installed plugin only when that version changes); git tags mark releases.
   unit, in a local ledger `<root>/spend.json`) BEFORE anything bills; one block within a queue budget (default 30
   min; past it, stopped — cancelled by its job id on a personal route — and skipped); `hostname; nproc` on it; the
   release; the scheduler's own accounting for that job id (`sacct -j` / `qstat -x -f`) read over a login shape (a
-  facility route's over the same facility's personal route, afterwards) and reconciled with hpc-bridge's own figure
-  (its session meter on the stop's answer, plus a facility block's stated idle tail, at the terms' own rate):
-  `reconciled` true within 25 % or 2 minutes of the block above the scheduler's figure, false (a pass) beyond, and an
-  understatement a FAILED result, `runs: spend understated`. A facility route's pass writes its registry entry's
+  facility route's over the same facility's personal route, afterwards) and held to one test, hpc-bridge's promise:
+  the bill must be at most the worst case its terms gave before the block started (5 s of the block allowed for the
+  scheduler's rounding) — `reconciled: true`, else a FAILED result naming both, `runs: spend understated (worst W <
+  bill B unit)`; an error reading the bill fails the route, `runs: bill not read (<class>)`. hpc-bridge's session
+  meter (plus a facility block's stated idle tail) is published beside the bill as evidence (`meter`, `gap`), never
+  deciding anything. One sweep at a time on a runner's dir (an exclusive lock on `<root>/sweep.lock`; a second sweep
+  exits 2); each block's month is read when it is reserved; a ledger amount that is not a finite number ≥ 0 stops the
+  sweep; the teardown always runs. A facility route's pass writes its registry entry's
   `verification` block into the checkout's seed, to commit (registry_reprove.py now takes the seed edit from
   `live/verification.py`). Every billed call goes through a method that first checks the budget passed for that app,
   held at run time and in the source; Ctrl-C mid-block stops the block and names what may still bill with its job id
   and cancel command; the runner never cancels by user. `--dry-run` at `--level runs` prints each route's partition,
   size, walltime, account (masked) and cap. **Format change:** a runs result publishes `spend` (now a strict number,
-  at most four decimals), and `unit` and `reconciled` in its evidence; STATUS.md's runs rows say whether the cost
-  matched. `HPC_BRIDGE_CHARGE_FACTOR` is dropped from the runner's environment, so hpc-bridge's meter reads in
+  at most four decimals), and `unit`, `reconciled`, `meter` and `gap` in its evidence; STATUS.md's runs rows say
+  whether the bill stayed within what hpc-bridge said the block could cost. `HPC_BRIDGE_CHARGE_FACTOR` is dropped from the runner's environment, so hpc-bridge's meter reads in
   node-hours.
 - **NERSC Perlmutter, ALCF Aurora and ALCF Sophia join the registry seeds, each with one route: your own endpoint
   over SSH** (`src/hpc_bridge/catalog/seed/nersc-perlmutter.yaml`, `alcf-aurora.yaml`, `alcf-sophia.yaml`; proofs

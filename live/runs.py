@@ -1,4 +1,4 @@
-"""The `runs` level (billed, small): stage 2 of the live runner (vault `Planned/Live facility testing.md`, L34-L41).
+"""The `runs` level (billed, small): stage 2 of the live runner (vault `Planned/Live facility testing.md`, L34-L44).
 
 Per route, after its `connects` level passed in the same sweep, through hpc-bridge's own functions (no model):
 
@@ -6,24 +6,26 @@ Per route, after its `connects` level passed in the same sweep, through hpc-brid
    the block WITHOUT a spend confirmation: hpc-bridge answers `needs_confirmation` with the block's terms (its queue,
    account, size, walltime, `max_node_hours`, `max_charge` and unit) and provisions nothing. Refused (skipped) when
    the terms are not the block the maintainer approved, when the worst case in the cap's unit is not known, over the
-   route's cap, or over what is left of its facility's month (MONTHLY_CAP a facility a month, per unit, from the
-   local ledger `<root>/spend.json`), or when the block holds a GPU the facility is not opted in to.
+   route's cap, or over what is left of its facility's month — the month the block starts in, read at its reservation
+   (MONTHLY_CAP a facility a month, per unit, from the local ledger `<root>/spend.json`) — or when the block holds a
+   GPU the facility is not opted in to.
 2. **One small block.** Only then is the budget check recorded for this app (`approve`) and the block's worst case
    reserved in the ledger; ensure_endpoint_up(confirm_spend=True) is polled until the block is up, within its queue
-   budget (still queued past it: stopped, `runs: queued too long`, skipped); `hostname; nproc` runs on it
-   (run_shell, the compute shape); stop_endpoint releases it — on a personal route a cancel by its job id (hpc-bridge's
-   own release), on a facility route a drain (no cancel exists there: the job id and the user's own cancel command are
-   named).
+   budget (still queued past it: stopped, `runs: queued too long`, skipped — failed when that stop is not confirmed);
+   `hostname; nproc` runs on it (run_shell, the compute shape); stop_endpoint releases it — on a personal route a
+   cancel by its job id (hpc-bridge's own release), on a facility route a drain (no cancel exists there: the job id
+   and the user's own cancel command are named).
 3. **Reconcile, once the job has left the queue.** The scheduler's own accounting for that job id (Slurm `sacct -j`,
    PBS `qstat -x -f`) is read over a login shape — the personal route's own, or, for a facility route (which has none),
-   the same facility's personal route afterwards (`reconcile_later`) — and compared with hpc-bridge's own figure for the
-   block: its session meter on the stop's answer (node-hours), plus, on a facility route, the time the stop said the
-   block may still bill (its idle release), priced at the terms' own rate for the block (the worst case over the
-   node-hours). `verdict`: reconciled when hpc-bridge's figure is at least the scheduler's (UNDER_SLACK_S of the block
-   below it for the scheduler's whole seconds) and at most OVER_REL above it, or OVER_ABS_S of the block; overstated
-   beyond that (a pass, `reconciled: false`); understated a FAILED result (`runs: spend understated`: a product bug).
-   Not read: `reconciled: "unknown"`, with a reason. The spend published is the scheduler's figure, else the worst case.
-4. **Teardown** as connects does: a full teardown on a personal route, a detach on a facility route.
+   the same facility's personal route afterwards (`reconcile_later`). One test decides (`covered`, the maintainer's
+   decision of 2026-12-12): the bill must be at most the worst case the terms gave before the block started, with only
+   the scheduler's rounding allowed (ROUNDING_S of the block) — the product's promise; above it a FAILED result,
+   `runs: spend understated (worst W < bill B unit)`. Not read: `reconciled: "unknown"`, with a reason; an error
+   reading it: FAILED, `runs: bill not read (<class>)`. hpc-bridge's session meter (its figure on the stop's answer,
+   plus a facility block's stated idle release, at the terms' own rate) is published beside the bill as evidence
+   (`meter`, `gap`), never deciding anything. The spend published is the bill, else the worst case.
+4. **Teardown** as connects does — always, in a `finally`: a full teardown on a personal route, a detach on a facility
+   route.
 5. A facility route's pass carries its registry entry's verification block (the facility's metadata before and after
    the block, unchanged, and what its worker reported), which the runner writes into the checkout's seed to commit.
 
@@ -31,12 +33,14 @@ Rails: every billed call (a spend confirmation, a compute-shape command) is a me
 budget passed for that app (`_require_approval`) — tests/test_live_runner.py holds that in the source and at run time;
 every call into hpc-bridge runs under a budget (`connects._within`); a Ctrl-C mid-block stops (or cancels) the block by
 its job id, shielded, and says what may still bill, with its job id and cancel command; the runner never cancels by
-user (`cancel_command`, by job id only). The public result is allow-listed (live.public): its spend, unit and
-reconciled; no account, job id, hostname or accounting text, which stay in the local log.
+user (`cancel_command`, by job id only); one sweep at a time on a runner's dir (run.take_lock). The public result is
+allow-listed (live.public): its spend, unit, reconciled, meter and gap; no account, job id, hostname or accounting
+text, which stay in the local log.
 """
 from __future__ import annotations
 
 import asyncio
+import datetime as dt
 import json
 import math
 import os
@@ -63,9 +67,7 @@ RECONCILE_WAIT_S = 1200   # how long the job may take to leave the queue before 
 RECONCILE_POLL_S = 60
 META_CALL_S = 60        # the facility endpoint's published metadata (its verification block)
 COMMAND = "hostname; nproc"
-UNDER_SLACK_S = 2.0     # the scheduler counts whole seconds: hpc-bridge's figure may sit this much of the block below
-OVER_REL = 0.25         # ... and at most this much above the scheduler's figure,
-OVER_ABS_S = 120.0      # ... or this much of the block, whichever is larger
+ROUNDING_S = 5.0        # the bill may pass the worst case by this much of the block's walltime (the scheduler rounds)
 SU_UNITS = ("SU", "billing units")   # a terms' charge read as SU: Slurm's billing units (Anvil, Expanse, Midway3: SU)
 JOB_ID = re.compile(r"^[0-9]{1,12}(\[[0-9]{0,9}\])?(\.[A-Za-z0-9][A-Za-z0-9.-]{0,120})?$")
 SACCT_FIELDS = "JobID,State,ElapsedRaw,NNodes,AllocTRES%300"
@@ -231,7 +233,7 @@ def price_of(terms: Any, unit: str, gpu_weight: float | None = None) -> Price | 
     - SU: `max_charge` where it is in SU or Slurm's billing units, and the cores it holds × its hours where no memory
       can raise them (no memory sent, or the partition's share known) — the larger of the two;
     - GPU-hours: the GPUs it holds × its hours, and its `max_charge` over one GPU's billing weight where that is known
-      (a slice's cores or memory may bill more than its GPU) — the larger.
+      (a slice's cores or memory may bill more than its GPU) — the larger; None for a block that holds no GPU.
     None too when the node-hours are not known (a size the facility decides)."""
     nh, nodes = getattr(terms, "max_node_hours", None), getattr(terms, "nodes", None)
     if not nh or nh <= 0 or not nodes:
@@ -246,7 +248,7 @@ def price_of(terms: Any, unit: str, gpu_weight: float | None = None) -> Price | 
         if terms.cores_per_node and (terms.memory_gb is None or terms.memory_default or terms.memory_share_known):
             candidates.append(float(terms.cores_per_node) * nh)
     elif unit == "GPU-hours":
-        if terms.gpus_per_node is None:
+        if not terms.gpus_per_node:   # no GPU held (or not known): a GPU-hours cap cannot price it (never 0)
             return None
         candidates.append(float(terms.gpus_per_node) * nh)
         if gpu_weight and charge is not None:
@@ -336,6 +338,11 @@ class LedgerError(RuntimeError):
     pass
 
 
+def _amount(v: Any) -> bool:
+    """A ledger amount: a finite number, at least 0 (a NaN or a negative one would switch the month's check off)."""
+    return isinstance(v, int | float) and not isinstance(v, bool) and math.isfinite(v) and v >= 0
+
+
 class Ledger:
     """`<root>/spend.json` (local, 0600, never on the branch): every block the runs level started, by facility, month
     and unit — its worst case, reserved before the block starts, until its spend is known (the scheduler's figure).
@@ -352,8 +359,8 @@ class Ledger:
             data = json.loads(path.read_text(encoding="utf-8"))
             ok = isinstance(data, dict) and isinstance(data.get("entries"), list) and all(
                 isinstance(e, dict) and isinstance(e.get("month"), str) and isinstance(e.get("facility"), str)
-                and isinstance(e.get("unit"), str) and isinstance(e.get("worst"), int | float)
-                and (e.get("spend") is None or isinstance(e.get("spend"), int | float)) for e in data["entries"])
+                and isinstance(e.get("unit"), str) and _amount(e.get("worst"))
+                and (e.get("spend") is None or _amount(e.get("spend"))) for e in data["entries"])
         except (OSError, ValueError) as exc:
             raise LedgerError(f"the spend ledger {path} cannot be read ({type(exc).__name__}): fix or remove it — the "
                               "runs level counts every block in it against its facility's month. Nothing was run.") \
@@ -499,31 +506,36 @@ def charge(acct: Acct, unit: str, gpu_weight: float | None = None) -> float | No
     return total
 
 
-def verdict(hpcb: float, sched: float, rate_s: float) -> str:
-    """How hpc-bridge's figure for the block compares with the scheduler's charge, both in one unit (`rate_s`: the
-    block's cost a second): understated below it (beyond the scheduler's rounding, UNDER_SLACK_S of the block);
-    reconciled up to OVER_REL above it or OVER_ABS_S of the block, whichever is larger; overstated beyond."""
-    if hpcb < sched - UNDER_SLACK_S * rate_s - _EPS:
-        return "understated"
-    if hpcb <= sched + max(OVER_REL * sched, OVER_ABS_S * rate_s) + _EPS:
-        return "reconciled"
-    return "overstated"
+def covered(worst: float, bill: float, rate_s: float) -> bool:
+    """Whether the scheduler's bill stayed within the worst case hpc-bridge's terms gave for the block before it
+    started — the one test a runs level passes or fails on (the product's promise: the terms never understate the
+    bill) — allowing only the scheduler's rounding, ROUNDING_S of the block (`rate_s`: its cost a second)."""
+    return bill <= worst + ROUNDING_S * rate_s + _EPS
 
 
 # ------------------------------------------------------------------------------------------- one route's runs level
 
+def _utcnow() -> dt.datetime:
+    return dt.datetime.now(dt.UTC)
+
+
 @dataclass
 class Ctx:
-    """What every route of a sweep shares at the runs level: the month's ledger, the month and the sweep's id."""
+    """What every route of a sweep shares at the runs level: the month's ledger, the sweep's id, and the clock each
+    reservation reads its month from (the month a block starts in, which a sweep across midnight UTC may change)."""
     ledger: Ledger
-    month: str
     sweep: str
+    now: Callable[[], dt.datetime] = _utcnow
+
+    def month(self) -> str:
+        return self.now().astimezone(dt.UTC).strftime("%Y-%m")
 
 
 @dataclass
 class Block:
-    """One billed block (local only): its job, its price, hpc-bridge's figure for it (in the price's unit), its ledger
-    entry, whether its command ran (its cost is then the result's), and what its release and teardown said."""
+    """One billed block (local only): its job, its price, hpc-bridge's session meter for it (in the price's unit), its
+    ledger entry, whether its command ran (its cost then decides the result), what its release and teardown said, and
+    an error that kept its bill from being read."""
     facility: str
     route: str
     scheduler: str | None
@@ -533,13 +545,17 @@ class Block:
     entry: int = -1
     ran: bool = False
     tail: list[str] = field(default_factory=list)
+    bill_error: BaseException | None = None
 
 
 def settle(o: Outcome, acct: Acct | None, why: str, ledger: Ledger) -> Outcome:
     """`o`'s block (`o.later`) settled with the scheduler's record `acct` (None: not read, `why`): the ledger takes the
-    scheduler's figure (else the worst case stays); the result publishes its spend (the scheduler's figure, else the
-    worst case: never under) and unit; and a block whose command ran takes the verdict — reconciled, overstated (a
-    pass, `reconciled: false`), understated (FAILED) or unknown — then what its release and teardown said."""
+    scheduler's figure (else the worst case stays; a ledger that cannot be saved is said, never fatal); the result
+    publishes its spend (the scheduler's figure, else the worst case: never under), its unit, hpc-bridge's session
+    meter and its gap to the bill (measured, never decisive); and a block whose command ran is decided by `covered` —
+    reconciled when the bill stayed within the terms' worst case, understated (FAILED) above it, unknown when not read,
+    and `runs: bill not read` (FAILED) when an error kept it from being read — then what its release and teardown
+    said."""
     blk = o.later
     if not isinstance(blk, Block):
         return o
@@ -547,28 +563,42 @@ def settle(o: Outcome, acct: Acct | None, why: str, ledger: Ledger) -> Outcome:
     sched = charge(acct, blk.price.unit, blk.price.gpu_weight) if acct is not None else None
     if acct is not None and sched is None and not why:
         why = "no charge in the record"
-    ledger.settle(blk.entry, sched)
-    o.evidence["unit"] = blk.price.unit
+    try:
+        ledger.settle(blk.entry, sched)
+    except OSError as exc:   # said; the other routes and their teardowns go on
+        o.warnings.append(f"{blk.facility} ({blk.route}): the spend ledger could not be saved ({type(exc).__name__}: "
+                          f"{connects._short(exc, 200)}); on disk this block stays at its worst case "
+                          f"({round(blk.price.worst, 6)} {blk.price.unit}) until it is fixed.")
+    unit = blk.price.unit
+    o.evidence["unit"] = unit
     o.spend = public.spend_value(sched if sched is not None else blk.price.worst)
-    said = (f"hpc-bridge's figure {blk.hpcb if blk.hpcb is None else round(blk.hpcb, 6)}, the scheduler's "
-            f"{sched if sched is None else round(sched, 6)} {blk.price.unit} (worst case {round(blk.price.worst, 6)})")
-    o.raw["reconciliation"] = {"hpc_bridge": blk.hpcb, "scheduler": sched, "unit": blk.price.unit,
-                               "worst": blk.price.worst, "why": why}
+    if blk.hpcb is not None:
+        o.evidence["meter"] = public.spend_value(blk.hpcb)
+        if sched is not None:
+            o.evidence["gap"] = public.gap_value(blk.hpcb - sched)
+    said = (f"worst case {round(blk.price.worst, 6)}, the scheduler's bill "
+            f"{sched if sched is None else round(sched, 6)}, hpc-bridge's meter "
+            f"{blk.hpcb if blk.hpcb is None else round(blk.hpcb, 6)} {unit}")
+    o.raw["reconciliation"] = {"worst": blk.price.worst, "scheduler": sched, "meter": blk.hpcb, "unit": unit,
+                               "why": why, "bill_error": repr(blk.bill_error) if blk.bill_error else None}
+    if blk.bill_error is not None:
+        o.reason = public.THEN.join([public.bill_not_read(blk.bill_error), *blk.tail])
+        o.result = "failed"
+        o.evidence["reconciled"] = "unknown"
+        o.detail = f"{o.detail}; the bill not read ({type(blk.bill_error).__name__}); {said}".strip("; ")
+        return o
     if not blk.ran:
         o.detail = f"{o.detail}; {said}".strip("; ")
         return o
-    failed = False
     rec: bool | str
-    if sched is None or blk.hpcb is None:
-        why = why or ("no figure from hpc-bridge" if blk.hpcb is None else "no accounting")
-        head, rec = public.runs_unknown(why), "unknown"
+    if sched is None:
+        head, rec, failed = public.runs_unknown(why or "no accounting"), "unknown", False
+    elif covered(blk.price.worst, sched, blk.price.rate_s):
+        head, rec, failed = public.PASS_RUNS, True, False
+        said = f"{said}: within the worst case"
     else:
-        v = verdict(blk.hpcb, sched, blk.price.rate_s)
-        verdicts: dict[str, tuple[str, bool, bool]] = {"reconciled": (public.PASS_RUNS, True, False),
-                                                       "overstated": (public.PASS_RUNS_OVER, False, False),
-                                                       "understated": (public.UNDERSTATED, False, True)}
-        head, rec, failed = verdicts[v]
-        said = f"{said}: {v}"
+        head, rec, failed = public.understated(blk.price.worst, sched, unit), False, True
+        said = f"{said}: ABOVE the worst case"
     o.reason = public.THEN.join([head, *blk.tail])
     o.result = "failed" if failed or blk.tail else "pass"
     o.evidence["reconciled"] = rec
@@ -743,27 +773,29 @@ async def run_runs(api: Any, t: Target, ask: Ask, ctx: Ctx, *, sleep: Callable[[
                     terms = getattr(st, "block", None)
                     raw["terms"] = {"status": st.status, "notice": st.notice, "block": _dump(terms)}
                     refused = _check_terms(st, ask)
+                    if refused is None and terms is not None and facility:   # before the check: the check and the
+                        fp0 = await _fingerprint(api, ask.mep_uuid, notes)  # reservation then read one month
                     price = None
+                    month = ""
                     if refused is None and terms is not None:
                         step = "budget"
                         unit = ask.cfg.cap.unit
                         price = price_of(terms, unit, api.gpu_weight(app, terms.queue) if unit == "GPU-hours" else None)
-                        spent = ctx.ledger.month_total(t.facility, ctx.month, unit)
+                        month = ctx.month()   # the month this block starts in (UTC): checked and booked in it
+                        spent = ctx.ledger.month_total(t.facility, month, unit)
                         kind = refusal(terms, ask.cfg, price, spent=spent, gpu_ok=ask.gpu_ok)
                         raw["budget"] = {"worst": price.worst if price else None, "cap": str(ask.cfg.cap),
-                                         "month_so_far": spent, "monthly_cap": MONTHLY_CAP}
+                                         "month": month, "month_so_far": spent, "monthly_cap": MONTHLY_CAP}
                         if kind is not None:
                             refused = Outcome("skipped", kind, "budget", {}, f"worst case "
                                               f"{price.worst if price else 'not known'} {unit}; cap {ask.cfg.cap}; "
-                                              f"{spent:g} of {MONTHLY_CAP:g} {unit} spent this month")
+                                              f"{spent:g} of {MONTHLY_CAP:g} {unit} spent in {month}")
                     if refused is not None or price is None:
                         outcome = refused or Outcome("skipped", public.COST_UNKNOWN, "budget")
                     else:
-                        if facility:
-                            fp0 = await _fingerprint(api, ask.mep_uuid, notes)
                         blk = Block(t.facility, t.route, _scheduler(app, t), None, price)
                         blk.entry = ctx.ledger.reserve(facility=t.facility, route=t.route, sweep=ctx.sweep,
-                                                       month=ctx.month, unit=price.unit, worst=price.worst)
+                                                       month=month, unit=price.unit, worst=price.worst)
                         approve(app, Approval(t.facility, t.route, price.unit, price.worst, ask.cfg.cap.amount))
                         step, started = "block", True
                         st = await _until_block(api, app, ask, blk, ev, raw, sleep, clock)
@@ -802,42 +834,52 @@ async def run_runs(api: Any, t: Target, ask: Ask, ctx: Ctx, *, sleep: Callable[[
                 outcome = Outcome("failed", public.error(exc), step, {"error": public.class_name(exc)},
                                   f"{step}: {type(exc).__name__}: {connects._short(exc)}")
 
-            if started and blk is not None:   # the release: every block a billed call may have started
-                rel, why_rel, held = await connects.shielded(
-                    lambda: _stop(api, app, facility, sleep), f"the release of the block on {t.facility} ({t.route})",
-                    out)
+            try:
+                if started and blk is not None:   # the release: every block a billed call may have started
+                    rel, why_rel, held = await connects.shielded(
+                        lambda: _stop(api, app, facility, sleep),
+                        f"the release of the block on {t.facility} ({t.route})", out)
+                    interrupted = interrupted or held
+                    released = _release_said(rel, facility, blk, ev, raw)
+                    if not released:
+                        tail.append(public.teardown_error("release", rel) if isinstance(rel, BaseException) else
+                                    public.not_confirmed("release", getattr(rel, "status", None)))
+                        raw.setdefault("release", {})["why"] = why_rel
+                        if outcome.result == "skipped" and not interrupted:
+                            # queued too long and its stop not confirmed: the block may still start and bill — a
+                            # failure, never a skip (its job id and cancel command in the warning below)
+                            outcome = Outcome("failed", outcome.reason, outcome.step, outcome.evidence,
+                                              outcome.detail)
+                    blk.hpcb = _hpcb(api, app, rel, blk, facility)
+                    if facility or not released:   # a drain as planned is a note; anything else a warning
+                        line = _may_bill(t, blk, released=released)
+                        (notes if facility and released and ran and not interrupted else warnings).append(line)
+                    try:
+                        if facility and ran and not interrupted and ask.mep_uuid and fp0 is not None:
+                            fp1 = await _fingerprint(api, ask.mep_uuid, notes)
+                            if fp1 is not None and fp1 != fp0:
+                                notes.append("the facility endpoint's metadata changed during the run: no "
+                                             "verification block for it this sweep (the proof is of neither state)")
+                            elif fp1 is not None:
+                                from live.verification import worker_label
+
+                                outcome.verify = {**fp0, "worker": worker_label(canary)}
+                        if not facility and released and not interrupted:
+                            step = "accounting"
+                            acct, why_acct = await read_accounting(api, app, blk.scheduler, blk.job, raw, sleep,
+                                                                   clock)
+                    except (asyncio.CancelledError, KeyboardInterrupt) as exc:
+                        interrupted = True
+                        task = asyncio.current_task()
+                        if isinstance(exc, asyncio.CancelledError) and task is not None:
+                            task.uncancel()
+                    except Exception as exc:  # noqa: BLE001 - the bill not read: the route fails, its worst case stays
+                        blk.bill_error = exc
+                        raw["accounting_error"] = f"{type(exc).__name__}: {connects._short(exc, 300)}"
+            finally:   # the teardown always runs, whatever happened above
+                td, why_td, held = await connects.shielded(lambda: connects._teardown(api, app, sleep),
+                                                           f"the {word} of {t.facility} ({t.route})", out)
                 interrupted = interrupted or held
-                released = _release_said(rel, facility, blk, ev, raw)
-                if not released:
-                    tail.append(public.teardown_error("release", rel) if isinstance(rel, BaseException) else
-                                public.not_confirmed("release", getattr(rel, "status", None)))
-                    raw.setdefault("release", {})["why"] = why_rel
-                blk.hpcb = _hpcb(api, app, rel, blk, facility)
-                if facility or not released:   # a drain as planned is a note; anything else a warning
-                    line = _may_bill(t, blk, released=released)
-                    (notes if facility and released and ran and not interrupted else warnings).append(line)
-                try:
-                    if facility and ran and not interrupted and ask.mep_uuid and fp0 is not None:
-                        fp1 = await _fingerprint(api, ask.mep_uuid, notes)
-                        if fp1 is not None and fp1 != fp0:
-                            notes.append("the facility endpoint's metadata changed during the run: no verification "
-                                         "block for it this sweep (the proof is of neither state)")
-                        elif fp1 is not None:
-                            from live.verification import worker_label
-
-                            outcome.verify = {**fp0, "worker": worker_label(canary)}
-                    if not facility and released and not interrupted:
-                        step = "accounting"
-                        acct, why_acct = await read_accounting(api, app, blk.scheduler, blk.job, raw, sleep, clock)
-                except (asyncio.CancelledError, KeyboardInterrupt) as exc:
-                    interrupted = True
-                    task = asyncio.current_task()
-                    if isinstance(exc, asyncio.CancelledError) and task is not None:
-                        task.uncancel()
-
-            td, why_td, held = await connects.shielded(lambda: connects._teardown(api, app, sleep),
-                                                       f"the {word} of {t.facility} ({t.route})", out)
-            interrupted = interrupted or held
     finally:
         revoke(app)
     done, kind, why_td = connects.teardown_said(word, td, why_td, ev, raw)
@@ -944,8 +986,13 @@ async def reconcile_later(api: Any, t: Target, pending: list[Outcome], ctx: Ctx,
             task = asyncio.current_task()
             if isinstance(exc, asyncio.CancelledError) and task is not None:
                 task.uncancel()
-        except (NoAnswer, Exception) as exc:  # noqa: BLE001 - not read: each block says so
+        except NoAnswer:   # a call that never answered in its budget: not read (unknown)
+            raw["error"] = "no answer in time"
+        except Exception as exc:  # noqa: BLE001 - an error: each block not read yet fails, `runs: bill not read`
             raw["error"] = f"{type(exc).__name__}: {connects._short(exc, 300)}"
+            for o in pending[len(results):]:
+                if isinstance(o.later, Block):
+                    o.later.bill_error = exc
         results += [(None, "interrupted" if interrupted else "accounting failed")] * (len(pending) - len(results))
         td, why_td, held = await connects.shielded(lambda: connects._teardown(api, app, sleep),
                                                    f"the teardown of {t.facility} ({t.route}), after reading the "

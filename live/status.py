@@ -64,13 +64,12 @@ KEY = ("Chevrons: how far the check went (connects, runs, full). Dot: the facili
 PROVED = {("connects", "facility"): "attached to the facility's endpoint and let go",
           ("connects", "personal"): "set up on a login node, ran commands there, left nothing running",
           ("full", "personal"): "ran a job, a campaign and a swarm, and left nothing in the queue"}
-# A runs pass (stage 2), by how hpc-bridge's figure for the block compared with the scheduler's own record
-# (`evidence.reconciled`): what it proved says so when they did not match, or were not compared
+# A runs pass (stage 2), by whether the scheduler's own record of the block's cost stayed within the worst case
+# hpc-bridge's terms gave for it (`evidence.reconciled`: true), or was not read; a bill above it is a failure
 UNITS = ("SU", "GPU-hours", "node-hours")
 RAN = "started a small billed block"
-RUNS_PROVED = {True: f"{RAN}, ran a command on a compute node, and its cost matched the scheduler's own record",
-               False: f"{RAN} and ran a command on a compute node; hpc-bridge put its cost above the scheduler's own "
-                      "record, by more than the tolerance",
+RUNS_PROVED = {True: f"{RAN}, ran a command on a compute node, and the scheduler's own record of its cost stayed "
+                     "within what hpc-bridge said it could cost",
                "unknown": f"{RAN} and ran a command on a compute node; its cost was not checked against the "
                           "scheduler's own record"}
 UNDERSTATED = "runs: spend understated"
@@ -232,20 +231,19 @@ def _cost(e: dict[str, Any]) -> str:
 
 
 def _proved(level: str, route: str, e: dict[str, Any]) -> str:
-    """What a pass at `level` on `route` proved, in plain words; a runs pass by how its cost compared with the
-    scheduler's own record (an unknown value is "not checked")."""
+    """What a pass at `level` on `route` proved, in plain words; a runs pass by whether the scheduler's own record of
+    its cost stayed within hpc-bridge's worst case (anything but `reconciled: true` is "not checked")."""
     if level != "runs":
         return PROVED[(level, route)]
     ev = e.get("evidence")
-    raw = ev.get("reconciled") if isinstance(ev, dict) else None
-    key: bool | str = raw if raw is True or raw is False else "unknown"
+    key: bool | str = True if isinstance(ev, dict) and ev.get("reconciled") is True else "unknown"
     return RUNS_PROVED[key] + _cost(e)
 
 
 def _failed_words(e: dict[str, Any]) -> str:
     reason = _md(e.get("reason", ""))
     if str(e.get("reason", "")).startswith(UNDERSTATED):
-        return f"the check failed: hpc-bridge put the block's cost below the scheduler's own record ({reason})"
+        return f"the check failed: the scheduler billed more than hpc-bridge said the block could cost ({reason})"
     return f"the check failed ({reason})"
 
 

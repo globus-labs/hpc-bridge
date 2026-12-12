@@ -4,9 +4,11 @@ its evidence holds only the keys below with values that match each one's strict 
 `^\\d+(\\.\\d+){0,2}$`, counts as ints, phases and statuses from hpc-bridge's own literals), and nothing hpc-bridge or
 a facility printed is ever copied in. What it said stays in the runner's local logs.
 
-A runs level (stage 2) adds three fields: the result's `spend` (a number, at most four decimals: `spend_ok`), its
-`unit` (the route's cap's: SU, GPU-hours or node-hours) and `reconciled` (true, false or "unknown") in its evidence.
-No account, job id, hostname or accounting text is ever published: they stay in the local log.
+A runs level (stage 2) adds: the result's `spend` (a number, at most four decimals: `spend_ok`), and in its evidence
+its `unit` (the route's cap's: SU, GPU-hours or node-hours), `reconciled` (true, false or "unknown": whether the
+scheduler's bill stayed within the terms' worst case), `meter` (hpc-bridge's session meter for the block) and `gap`
+(the meter less the bill, signed). No account, job id, hostname or accounting text is ever published: they stay in
+the local log.
 
 The text a facility document carries besides its results — its name, short name and `org`, and each route's needs
 line (`NEEDS`: one line, no markup, address, path or link) — comes from the committed manifest, which a review reads;
@@ -71,12 +73,12 @@ UNREACHABLE = "ssh: cannot reach"
 TIMED_OUT = "ssh: timed out"
 OFFLINE = "connect: endpoint offline"
 LOGIN_NO_ANSWER = "login: no answer in time"   # a login-node check that never returned (connects.LOGIN_CALL_S)
-# the runs level (stage 2): a block that ran its command, and how its cost compared with the scheduler's own record
+# the runs level (stage 2): a block that ran its command, and whether the scheduler's bill stayed within the worst case
+# hpc-bridge's terms gave for it before it started (the product's promise: the terms never understate the bill)
 PASS_RUNS = "runs: ran a command; spend reconciled"
-PASS_RUNS_OVER = "runs: ran a command; spend overstated"      # above the scheduler's figure, beyond the tolerance
 UNKNOWN_WHY = frozenset({"no accounting", "accounting failed", "still in the queue", "no job id",
-                         "no figure from hpc-bridge", "no charge in the record", "no login route", "interrupted"})
-UNDERSTATED = "runs: spend understated"   # hpc-bridge's figure below the scheduler's: a product bug (failed)
+                         "no charge in the record", "no login route", "interrupted"})
+UNDERSTATED = "runs: spend understated"   # the bill above the terms' worst case: a product bug (failed)
 # refused before anything bills (skipped)
 OVER_BUDGET = "runs: over budget"                 # the worst case over the route's cap
 OVER_MONTH = "runs: over the monthly cap"         # ... or over what is left of the facility's month
@@ -90,8 +92,9 @@ QUEUED_TOO_LONG = "runs: queued too long"         # still queued past its queue 
 RUNS_NO_ANSWER = "runs: no answer in time"
 FIXED = frozenset({PASS_FACILITY, PASS_LOGIN, PAUSED, NO_HOST, NOT_SIGNED_IN, NEEDS_SIGN_IN, NO_GLOBUS, SSH_REFUSED,
                    INTERRUPTED, NOT_UP, UNREACHABLE, TIMED_OUT, OFFLINE, LOGIN_NO_ANSWER,
-                   PASS_RUNS, PASS_RUNS_OVER, UNDERSTATED, OVER_BUDGET, OVER_MONTH, NO_ACCOUNT, NOT_CONFIGURED,
+                   PASS_RUNS, OVER_BUDGET, OVER_MONTH, NO_ACCOUNT, NOT_CONFIGURED,
                    COST_UNKNOWN, NO_GPU, TERMS_DIFFER, CONNECTS_FIRST, QUEUED_TOO_LONG, RUNS_NO_ANSWER})
+_FIGURE = r"\d{1,4}(?:\.\d{1,4})?"   # a figure in a reason: at most four decimals (`figure`)
 _ANSWERED = re.compile(r"^connect: answered (?P<p>[a-z_]+)$")
 _CMD_FAILED = re.compile(r"^(versions|scheduler|allocations): command failed \(rc -?\d{1,5}\)$")
 _CMD_ANSWERED = re.compile(r"^(versions|scheduler|allocations): answered (?P<p>[a-z_]+)$")
@@ -101,6 +104,8 @@ _ERROR = re.compile(r"^error: (?P<c>[A-Za-z_][A-Za-z0-9_]{0,63})$")
 _RUNS_UNKNOWN = re.compile(r"^runs: ran a command; spend not reconciled \((?P<w>[a-z -]+)\)$")
 _RUNS_ANSWERED = re.compile(r"^runs: answered (?P<p>[a-z_]+)$")
 _RUNS_RC = re.compile(r"^runs: command failed \(rc -?\d{1,5}\)$")
+_UNDERSTATED = re.compile(rf"^runs: spend understated \(worst {_FIGURE} < bill {_FIGURE} (?P<u>[A-Za-z-]+)\)$")
+_BILL_NOT_READ = re.compile(r"^runs: bill not read \((?P<c>[A-Za-z_][A-Za-z0-9_]{0,63})\)$")
 THEN = "; then "
 
 
@@ -146,6 +151,25 @@ def runs_unknown(why: str) -> str:
     return f"runs: ran a command; spend not reconciled ({why if why in UNKNOWN_WHY else 'no accounting'})"
 
 
+def figure(x: float, *, up: bool) -> str:
+    """A figure as a reason shows it: at most four decimals, rounded up (`up`) or down, trailing zeros dropped."""
+    scaled = math.ceil(x * 10_000 - 1e-9) if up else math.floor(x * 10_000 + 1e-9)
+    text = f"{min(max(scaled, 0), 99_990_000) / 10_000:.4f}".rstrip("0").rstrip(".")
+    return text or "0"
+
+
+def understated(worst: float, bill: float, unit: str) -> str:
+    """The scheduler billed more than the worst case hpc-bridge's terms gave for the block (FAILED): both figures, the
+    worst case rounded down and the bill up, so the reason never shows them equal."""
+    return f"{UNDERSTATED} (worst {figure(worst, up=False)} < bill {figure(bill, up=True)} {_one_of(unit, UNITS)})"
+
+
+def bill_not_read(exc: BaseException) -> str:
+    """The scheduler's record of the block could not be read: an error, by its class (FAILED; the ledger keeps the
+    block's worst case)."""
+    return f"runs: bill not read ({class_name(exc)})"
+
+
 def runs_answered(phase: Any) -> str:
     """The billed block or its command answered something other than up / complete (an EndpointStatus status or a
     ShellOutcome phase)."""
@@ -182,6 +206,18 @@ def spend_value(x: float) -> float:
     return min(SPEND_MAX, math.ceil(max(0.0, x) * 10_000 - 1e-9) / 10_000)
 
 
+def gap_ok(v: Any) -> bool:
+    """A published gap (hpc-bridge's meter less the scheduler's bill): a finite signed number, at most four decimals,
+    within ±SPEND_MAX."""
+    return (isinstance(v, int | float) and not isinstance(v, bool) and math.isfinite(v) and abs(v) <= SPEND_MAX
+            and round(v, 4) == v)
+
+
+def gap_value(x: float) -> float:
+    """A gap as it is published: rounded to four decimals, within ±SPEND_MAX."""
+    return max(-SPEND_MAX, min(SPEND_MAX, round(x, 4))) + 0.0
+
+
 def _kind_ok(s: str) -> bool:
     if s in FIXED:
         return True
@@ -200,7 +236,11 @@ def _kind_ok(s: str) -> bool:
     m = _RUNS_ANSWERED.fullmatch(s)
     if m:
         return m["p"] in STATUSES | SHELL_PHASES
-    return bool(_CMD_FAILED.fullmatch(s) or _TD_ERROR.fullmatch(s) or _ERROR.fullmatch(s) or _RUNS_RC.fullmatch(s))
+    m = _UNDERSTATED.fullmatch(s)
+    if m:
+        return m["u"] in UNITS
+    return bool(_CMD_FAILED.fullmatch(s) or _TD_ERROR.fullmatch(s) or _ERROR.fullmatch(s) or _RUNS_RC.fullmatch(s)
+                or _BILL_NOT_READ.fullmatch(s))
 
 
 def reason_ok(s: Any) -> bool:
@@ -233,10 +273,13 @@ EVIDENCE: dict[str, Any] = {
     "exit": lambda v: _int(v) and -99999 <= v <= 99999,
     "shell": lambda v: v in SHELL_PHASES,
     "error": lambda v: isinstance(v, str) and bool(CLASSNAME.fullmatch(v)),
-    # the runs level's (stage 2): the spend's unit, how it compared with the scheduler's record, what the block
-    # showed of itself (nproc), and what hpc-bridge answered for the block and its release
+    # the runs level's (stage 2): the spend's unit, whether the bill stayed within the terms' worst case, hpc-bridge's
+    # session meter for the block and its gap to the bill (measured, never decisive), what the block showed of itself
+    # (nproc), and what hpc-bridge answered for the block and its release
     "unit": lambda v: isinstance(v, str) and v in UNITS,
     "reconciled": lambda v: v is True or v is False or v == "unknown",
+    "meter": spend_ok,
+    "gap": gap_ok,
     "cpus": lambda v: count(v) is not None,
     "block": lambda v: isinstance(v, str) and v in STATUSES,
     "release": lambda v: isinstance(v, str) and v in STATUSES,

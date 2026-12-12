@@ -80,7 +80,8 @@ done (Ctrl-\ still quits at once). A run in the background leaves the terminal a
 prompts: a push that needs you to authenticate fails fast and says how to publish later). What finished is written. Everything else the runner keeps is under `<root>` (`hpcb-live` in your user cache, or `--root` /
 `HPC_BRIDGE_LIVE_DIR`; never inside `~/.hpc-bridge`): hpc-bridge's state and plugin data (`HPC_BRIDGE_STATE_DIR`,
 `CLAUDE_PLUGIN_DATA`), the `facility-status` worktree, each sweep's results and its raw log (local only), and the
-runs level's month ledger (`spend.json`, local only).
+runs level's month ledger (`spend.json`, local only). One sweep at a time on a `<root>`: a sweep holds
+`<root>/sweep.lock` until it ends, and a second one says so and runs nothing (exit 2).
 
 ## A runs sweep
 
@@ -94,24 +95,29 @@ runs level's month ledger (`spend.json`, local only).
    - **the budget, before anything bills:** hpc-bridge's own terms for the block (ensure_endpoint_up with no spend
      confirmation: nothing is provisioned) must be the block you configured, and its worst case in your cap's unit must
      fit the cap and what is left of the facility's month (20 a facility a month, per unit, counted in
-     `<root>/spend.json`: each block at its worst until the scheduler's figure is known). Otherwise `skipped`: `runs:
+     `<root>/spend.json` in the month the block starts: each block at its worst until the scheduler's figure is known).
+     Otherwise `skipped`: `runs:
      over budget`, `runs: over the monthly cap`, `runs: cost not known`, `runs: terms not as asked`, `runs: GPU not
      opted in`;
    - **one block:** confirmed and waited for within its queue budget (`queue_wait_min`, default 30; past it the block
      is stopped — on a personal route hpc-bridge cancels it by its job id — and the route is `skipped`, `runs: queued too
-     long`); `hostname; nproc` on it; then `stop_endpoint`. A facility endpoint cannot cancel a block: its stop drains,
-     and the runner prints the job id and the `scancel <id>` / `qdel <id>` that ends it now;
+     long`, or `failed` if that stop is not confirmed); `hostname; nproc` on it; then `stop_endpoint`. A facility
+     endpoint cannot cancel a block: its stop drains, and the runner prints the job id and the `scancel <id>` /
+     `qdel <id>` that ends it now;
    - **the reconciliation:** once the job has left the queue, the scheduler's own record for that job id (`sacct -j`,
      `qstat -x -f`) is read over a login node — the personal route's own; a facility route's over the same facility's
-     personal route, after it — and compared with hpc-bridge's figure for the block (its meter, plus the idle tail a
-     facility stop names, at the terms' own rate);
-   - the teardown, as connects does. Ctrl-C mid-block stops the block first and says what may still bill.
-4. **Reading the result.** Its `spend` is the scheduler's figure in the cap's unit (the worst case when it could not be
-   read), with `unit`; `reconciled` is `true` when hpc-bridge's figure is at least the scheduler's (2 s of the block of
-   rounding allowed) and at most 25 % or 2 minutes of the block above it; `false` when it is higher than that (still a
-   pass: hpc-bridge may overstate); `"unknown"` with the reason in the result (`runs: ran a command; spend not reconciled
-   (still in the queue)`, `(no login route)` …). Below the scheduler's figure is a **failed** result, `runs: spend
-   understated`: a product bug, to become a hermetic test (L8). STATUS.md's runs row says which.
+     personal route, after it — and checked against the worst case hpc-bridge's terms gave before the block started;
+   - the teardown, as connects does, whatever happened. Ctrl-C mid-block stops the block first and says what may
+     still bill.
+4. **Reading the result.** One test decides it: the scheduler's bill must be at most the terms' worst case (5 s of the
+   block's walltime allowed for the scheduler's rounding) — hpc-bridge's promise that its terms never understate the
+   bill. Within it: a pass, `reconciled: true`. Above it: a **failed** result naming both, `runs: spend understated
+   (worst 0.25 < bill 0.26 SU)` — a product bug, to become a hermetic test (L8). Not read: `reconciled: "unknown"`
+   with the reason (`runs: ran a command; spend not reconciled (still in the queue)`, `(no login route)` …); an error
+   reading it: failed, `runs: bill not read (<error class>)`. `spend` is the bill in the cap's unit (the worst case when
+   it could not be read), with `unit`; `meter` is hpc-bridge's session meter for the block and `gap` the meter less the
+   bill — evidence only (the meter starts at the worker's first answer, so a negative gap is expected). STATUS.md's
+   runs row says which.
 5. A facility route's pass writes its registry entry's `verification` block into this checkout's seed
    (`src/hpc_bridge/catalog/seed/<file>.yaml`), as `agentic/registry_reprove.py` does: review and commit it, then ingest.
 

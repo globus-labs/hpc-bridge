@@ -30,6 +30,11 @@ facilities:
     runs:
       facility: {gpus: 1, cap: 0.5 GPU-hours}
       personal: {gpus: 1, cap: 0.5 GPU-hours}
+  deltaai:
+    gpu: true
+    accounts: {personal: abcd-dtai-gh}
+    runs:
+      personal: {cap: 0.3 GPU-hours}     # 1 GH200 on ghx4: hpc-bridge's terms cost its slice at ~0.30 GPU-hours
   crux:
     ssh_host: my-crux-alias
     accounts: {facility: MyProject, personal: MyProject}

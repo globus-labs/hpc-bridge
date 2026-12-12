@@ -929,6 +929,7 @@ def test_the_local_file_is_gitignored_and_its_example_validates():
     assert local.get("midway3").ssh_host
     assert local.get("anvil").runs["personal"].cap == manifest.Cap(0.5, "SU")   # stage 2's placeholder rows
     assert local.get("delta").gpu and local.get("delta").runs["facility"].gpus == 1
+    assert local.get("deltaai").runs["personal"].cap == manifest.Cap(0.3, "GPU-hours")   # the approved table's
     assert manifest.load_local(LIVE / "no-such-file.yaml", facilities).facilities == {}
 
 
@@ -2471,6 +2472,12 @@ def test_the_worst_case_is_hpc_bridges_own_terms_in_the_caps_unit():
     assert r.price_of(gpu, "GPU-hours").worst == 0.25
     assert r.price_of(gpu, "GPU-hours", gpu_weight=1000.0).worst == pytest.approx(0.2955)
     assert r.price_of(_terms(gpus_per_node=None), "GPU-hours") is None
+    # a GPU-hours cap on a block that holds no GPU: never a worst case of 0 — not known, so refused
+    assert r.price_of(_terms(gpus_per_node=0), "GPU-hours") is None
+    assert r.price_of(_terms(gpus_per_node=0, max_charge=295.5, charge_unit="billing units"), "GPU-hours",
+                      gpu_weight=1000.0) is None
+    assert r.refusal(_terms(gpus_per_node=0), _cfg("0.3 GPU-hours"), None, spent=0.0, gpu_ok=True) == \
+        _public().COST_UNKNOWN
     assert r.price_of(_terms(max_node_hours=None, nodes=None), "node-hours") is None   # the facility's own size
 
 
@@ -2532,6 +2539,14 @@ def test_the_monthly_ledger_counts_a_block_at_its_worst_until_its_spend_is_known
     path.write_text("{not json")
     with pytest.raises(r.LedgerError):
         r.Ledger.load(path)
+    # a NaN, an infinity, a negative or a bool amount would switch the month's check off: refused like an unreadable
+    # file (the sweep stops before anything remote)
+    for worst, spend in (("NaN", "null"), ("-100", "null"), ("Infinity", "null"), ("true", "null"), ("0.25", "NaN"),
+                         ("0.25", "-0.5"), ("0.25", "false")):
+        path.write_text('{"schema": 1, "entries": [{"month": "2026-12", "facility": "anvil", "route": "facility", '
+                        f'"sweep": "x", "unit": "SU", "worst": {worst}, "spend": {spend}}}]}}')
+        with pytest.raises(r.LedgerError):
+            r.Ledger.load(path)
 
 
 SACCT_DONE = "77654321|COMPLETED|108|1|billing=1,cpu=1,mem=1896M,node=1\nHPCB_SACCT_RC=0\n"
@@ -2577,16 +2592,18 @@ def test_the_accounting_is_read_by_job_id_on_both_schedulers_and_counted_in_each
     assert not r.parse_accounting("pbs", "8150.polaris-pbs-01", _qstat("R")).left
 
 
-def test_reconciliation_equal_or_overstated_within_tolerance_reconciles_understated_fails():
+def test_the_one_test_is_the_terms_worst_case_covering_the_schedulers_bill():
+    """The user's decision (2026-12-12): a runs level passes or fails on one test, the product's promise — the terms'
+    worst case is at least the scheduler's bill — with only the scheduler's rounding allowed (a few seconds of the
+    block's walltime)."""
     r = _runs()
-    rate = 0.25 / 900                     # a 1-core block's SU a second
-    assert r.verdict(0.05, 0.05, rate) == "reconciled"
-    assert r.verdict(0.06, 0.05, rate) == "reconciled"                 # over by less than 2 minutes' worth
-    assert r.verdict(0.05 - 0.0005, 0.05, rate) == "reconciled"        # inside the 2 s the scheduler rounds
-    assert r.verdict(0.2, 0.05, rate) == "overstated"                  # over by more than the tolerance
-    assert r.verdict(0.04, 0.05, rate) == "understated"
-    assert r.verdict(1.2, 1.0, 1.0 / 3600) == "reconciled"             # 25 % over a long block's charge
-    assert r.verdict(1.3, 1.0, 1.0 / 3600) == "overstated"
+    rate = 0.25 / 900                     # a 1-core, 15-minute block's SU a second
+    assert r.covered(0.25, 0.03, rate)                          # a short block: far within
+    assert r.covered(0.25, 0.25, rate)                          # run to its walltime: equal
+    assert r.covered(0.25, 0.25 + 4 * rate, rate)               # past it by the scheduler's rounding
+    assert not r.covered(0.25, 0.25 + 6 * rate, rate)           # past it by more: the terms understated the bill
+    assert not r.covered(0.25, 0.5, rate)
+    assert r.ROUNDING_S <= 10                                    # a rounding margin, nothing more
 
 
 def _blocked(r, *, hpcb, unit="SU", worst=0.25, tail=()):
@@ -2601,49 +2618,63 @@ def _blocked(r, *, hpcb, unit="SU", worst=0.25, tail=()):
                             later=blk), led
 
 
-def test_the_reconciliation_publishes_spend_unit_and_reconciled_and_fails_an_understatement():
+def test_the_reconciliation_fails_only_a_bill_above_the_worst_case_and_publishes_the_meter_as_evidence():
     r, p = _runs(), _public()
-    acct = r.parse_accounting("slurm", "77654321", SACCT_DONE)     # 0.03 SU
+    acct = r.parse_accounting("slurm", "77654321", SACCT_DONE)     # the bill: 0.03 SU
     o, led = _blocked(r, hpcb=0.03)
     o = r.settle(o, acct, "", led)
     assert (o.result, o.reason, o.spend) == ("pass", p.PASS_RUNS, 0.03)
     assert o.evidence["unit"] == "SU" and o.evidence["reconciled"] is True
+    assert (o.evidence["meter"], o.evidence["gap"]) == (0.03, 0.0)
     assert led.month_total("anvil", "2026-12", "SU") == pytest.approx(0.03)   # settled at the scheduler's figure
-    o, led = _blocked(r, hpcb=0.2)
+    # the meter far below or far above the bill: measured and published, never decisive
+    for meter, gap in ((0.001, -0.029), (0.2, 0.17)):
+        o, led = _blocked(r, hpcb=meter)
+        o = r.settle(o, acct, "", led)
+        assert (o.result, o.reason, o.evidence["reconciled"]) == ("pass", p.PASS_RUNS, True), meter
+        assert o.evidence["meter"] == meter and o.evidence["gap"] == gap
+    o, led = _blocked(r, hpcb=None)                                 # no meter: still decided by the worst case
     o = r.settle(o, acct, "", led)
-    assert (o.result, o.reason, o.evidence["reconciled"]) == ("pass", p.PASS_RUNS_OVER, False)
-    o, led = _blocked(r, hpcb=0.01)
+    assert (o.result, o.reason) == ("pass", p.PASS_RUNS) and "meter" not in o.evidence and "gap" not in o.evidence
+    # a bill above the terms' worst case: FAILED, both figures in the reason
+    o, led = _blocked(r, hpcb=0.03, worst=0.02)
     o = r.settle(o, acct, "", led)
-    assert (o.result, o.reason, o.evidence["reconciled"], o.spend) == ("failed", p.UNDERSTATED, False, 0.03)
+    assert (o.result, o.evidence["reconciled"], o.spend) == ("failed", False, 0.03)
+    assert o.reason == "runs: spend understated (worst 0.02 < bill 0.03 SU)" and p.reason_ok(o.reason)
+    # not read: unknown, its worst case published and kept in the ledger
     o, led = _blocked(r, hpcb=0.03)
     o = r.settle(o, None, "still in the queue", led)
     assert (o.result, o.reason, o.evidence["reconciled"]) == ("pass", p.runs_unknown("still in the queue"), "unknown")
-    assert o.spend == 0.25 and led.month_total("anvil", "2026-12", "SU") == 0.25   # unknown: its worst, both
-    o, led = _blocked(r, hpcb=None)
-    o = r.settle(o, acct, "", led)
-    assert (o.reason, o.spend) == (p.runs_unknown("no figure from hpc-bridge"), 0.03)
+    assert o.spend == 0.25 and led.month_total("anvil", "2026-12", "SU") == 0.25 and "gap" not in o.evidence
     o, led = _blocked(r, hpcb=0.03, tail=["teardown: not confirmed (tearing_down)"])
     o = r.settle(o, acct, "", led)
     assert (o.result, o.reason) == ("failed", f"{p.PASS_RUNS}; then teardown: not confirmed (tearing_down)")
-    for done in (p.PASS_RUNS, p.PASS_RUNS_OVER, p.UNDERSTATED, p.runs_unknown("still in the queue"), o.reason):
+    for done in (p.PASS_RUNS, p.runs_unknown("still in the queue"), o.reason):
         assert p.reason_ok(done), done
+    assert not hasattr(r, "verdict") and not hasattr(p, "PASS_RUNS_OVER")   # no meter-decided verdict any more
 
 
 def test_the_allow_list_takes_the_runs_fields_strictly():
     p = _public()
     ok = _res("pass", reason=p.PASS_RUNS, spend=0.0312,
               evidence={"step": "accounting", "unit": "SU", "reconciled": True, "cpus": 1, "block": "up",
-                        "release": "down", "teardown": "down"})
+                        "release": "down", "teardown": "down", "meter": 0.0281, "gap": -0.0031})
     assert p.entry_problems(ok, "x") == []
     assert p.entry_problems(dict(ok, evidence=dict(ok["evidence"], reconciled="unknown")), "x") == []
     for kind in (p.OVER_BUDGET, p.OVER_MONTH, p.NO_ACCOUNT, p.NOT_CONFIGURED, p.COST_UNKNOWN, p.NO_GPU,
-                 p.TERMS_DIFFER, p.QUEUED_TOO_LONG, p.CONNECTS_FIRST, p.RUNS_NO_ANSWER, p.UNDERSTATED,
+                 p.TERMS_DIFFER, p.QUEUED_TOO_LONG, p.CONNECTS_FIRST, p.RUNS_NO_ANSWER,
+                 p.understated(0.25, 0.2511, "node-hours"), "runs: spend understated (worst 0.25 < bill 0.26 SU)",
+                 p.bill_not_read(RuntimeError("x")), "runs: bill not read (TimeoutError)",
                  "runs: answered needs_account", "runs: command failed (rc 127)",
                  "runs: queued too long; then release: not confirmed (draining)",
                  f"{p.PASS_RUNS}; then release: error TimeoutError; then teardown: not confirmed (up)"):
         assert p.reason_ok(kind), kind
+    assert p.understated(0.24999, 0.25001, "SU") == "runs: spend understated (worst 0.2499 < bill 0.2501 SU)"
     for bad_reason in ("runs: answered zqlocal", "runs: spend not reconciled (because zqlocal)",
                        "runs: ran a command; spend not reconciled (job 77654321 pending)",
+                       "runs: spend understated", "runs: spend understated (worst 0.25 < bill 0.26 dollars)",
+                       "runs: spend understated (worst 0.25 < bill 77654321 SU)",
+                       "runs: bill not read (sacct: error on a123.anvil)",
                        "release: not confirmed (draining); then runs: over budget",
                        f"{p.PASS_RUNS}; then teardown: error X; then detach: error Y; then release: error Z"):
         assert not p.reason_ok(bad_reason), bad_reason
@@ -2660,6 +2691,11 @@ def test_the_allow_list_takes_the_runs_fields_strictly():
         "a job id": dict(ok, evidence={"job": "77654321"}),
         "a hostname": dict(ok, evidence={"host": "a123.anvil.example"}),
         "cpus as text": dict(ok, evidence={"cpus": "1"}),
+        "meter negative": dict(ok, evidence={"meter": -0.01}),
+        "meter as text": dict(ok, evidence={"meter": "0.03"}),
+        "gap too precise": dict(ok, evidence={"gap": -0.031234}),
+        "gap nan": dict(ok, evidence={"gap": float("nan")}),
+        "gap a bool": dict(ok, evidence={"gap": False}),
     }
     for what, entry in bad.items():
         assert p.entry_problems(entry, "x"), what
@@ -2675,15 +2711,14 @@ def test_the_status_page_says_what_a_runs_level_proved_and_when_the_cost_did_not
             "runs": _res(result, reason=reason or p.PASS_RUNS, spend=spend, evidence=evidence)}})
         return status.render_status([doc])
 
-    assert (f"| your own endpoint over SSH | 2026-12-11 | ✓ runs | {ran}, and its cost matched the scheduler's own "
-            "record (0.0312 SU) |") in page({"unit": "SU", "reconciled": True})
-    assert "above the scheduler's own record, by more than the tolerance (0.0312 SU)" in page(
-        {"unit": "SU", "reconciled": False}, p.PASS_RUNS_OVER)
+    assert (f"| your own endpoint over SSH | 2026-12-11 | ✓ runs | {ran}, and the scheduler's own record of its cost "
+            "stayed within what hpc-bridge said it could cost (0.0312 SU) |") in page(
+        {"unit": "SU", "reconciled": True, "meter": 0.0281, "gap": -0.0031})
     assert "its cost was not checked against the scheduler's own record (0.25 node-hours)" in page(
         {"unit": "node-hours", "reconciled": "unknown"}, p.runs_unknown("no accounting"), spend=0.25)
-    failed = page({"unit": "SU", "reconciled": False}, p.UNDERSTATED, "failed")
-    assert ("| ✕ runs failed | the check failed: hpc-bridge put the block's cost below the scheduler's own record "
-            "(runs: spend understated) |") in failed
+    failed = page({"unit": "SU", "reconciled": False}, p.understated(0.02, 0.03, "SU"), "failed")
+    assert ("| ✕ runs failed | the check failed: the scheduler billed more than hpc-bridge said the block could cost "
+            "(runs: spend understated (worst 0.02 < bill 0.03 SU)) |") in failed
     plain = page({"reconciled": 1, "unit": "zqlocal"})            # what this checkout does not know is never drawn
     assert "zqlocal" not in plain and "not checked against the scheduler's own record |" in plain
     # the tile lights two chevrons for a runs pass
@@ -2824,13 +2859,13 @@ def _target(kind="personal"):
                            endpoint_name="hpc-bridge-live-anvil-personal", scheduler="slurm")
 
 
-def _go(api, kind="personal", *, cfg=None, ledger=None, later=False, quiet=True, cancel_after=None):
+def _go(api, kind="personal", *, cfg=None, ledger=None, later=False, quiet=True, cancel_after=None, now=None):
     r = _runs()
     ask = r.Ask(account="cis999111", cfg=cfg or _cfg(), partition="shared", send_walltime=False, gpu_ok=False,
                 later=later, registry="anvil" if kind == "facility" else None,
                 mep_uuid="0e0e0e0e-0000-4000-8000-000000000000" if kind == "facility" else None)
-    ctx = r.Ctx(ledger=ledger or r.Ledger({"schema": 1, "entries": []}, None), month="2026-12",
-                sweep="2026-12-11T09:30:00Z")
+    ctx = r.Ctx(ledger=ledger or r.Ledger({"schema": 1, "entries": []}, None), sweep="2026-12-11T09:30:00Z",
+                now=now or (lambda: NOW))
     said: list[str] = []
 
     async def go():
@@ -2894,6 +2929,71 @@ def test_a_block_queued_too_long_is_cancelled_by_its_job_id_where_hpc_bridge_can
     o, _ctx, _said = _go(api, "facility", cfg=_cfg(queue_wait_min=0))
     assert (o.result, o.reason) == ("skipped", p.QUEUED_TOO_LONG)
     assert any("77123456" in w and "scancel 77123456" in w for w in o.warnings), o.warnings
+
+
+def test_a_block_queued_too_long_whose_release_is_not_confirmed_is_a_failure(monkeypatch):
+    """Review finding 3: queued past its budget and its stop not confirmed, the block may still start and bill — a
+    failure (the vault's Stage 2, step 6), never a skip; its job id and cancel command in the warning."""
+    r, p = _runs(), _public()
+    monkeypatch.setattr(r, "QUEUE_POLL_S", 0)
+    api = _FakeBilled(up_after=None, stop_status="draining")
+    o, ctx, _said = _go(api, cfg=_cfg(queue_wait_min=0))
+    assert o.result == "failed" and o.reason == f"{p.QUEUED_TOO_LONG}; then release: not confirmed (draining)"
+    assert p.reason_ok(o.reason) and not o.interrupted
+    assert any("77654321" in w and "scancel 77654321" in w for w in o.warnings), o.warnings
+    assert "login" not in [c[0] for c in api.calls] and api.calls[-1][0] == "teardown"
+    assert ctx.ledger.month_total("anvil", "2026-12", "SU") == 0.25        # it may bill: its worst case stays
+
+
+def test_each_block_is_checked_and_booked_in_the_month_it_starts_in():
+    """Review finding 2: a sweep that crosses midnight UTC into a new month books the later block in that month, and
+    checks it against that month — a full December never holds up a January block."""
+    r, p = _runs(), _public()
+    led = r.Ledger({"schema": 1, "entries": []}, None)
+    led.settle(led.reserve(facility="anvil", route="facility", sweep="2026-12-01T09:00:00Z", month="2026-12",
+                           unit="SU", worst=19.9), 19.9)
+    december = dt.datetime(2026, 12, 31, 23, 59, 30, tzinfo=dt.UTC)
+    o, _ctx, _said = _go(_FakeBilled(), ledger=led, now=lambda: december)
+    assert (o.result, o.reason) == ("skipped", p.OVER_MONTH)              # 19.9 + 0.25 over December's 20
+    january = dt.datetime(2027, 1, 1, 0, 0, 30, tzinfo=dt.UTC)
+    o, _ctx, _said = _go(_FakeBilled(), ledger=led, now=lambda: january)
+    assert (o.result, o.reason) == ("pass", p.PASS_RUNS)
+    assert [(e["month"], e["spend"]) for e in led.data["entries"]] == [("2026-12", 19.9), ("2027-01", 0.03)]
+
+
+def test_an_error_reading_the_bill_fails_the_route_and_its_teardown_still_runs():
+    """Review finding 6: an error (not a Ctrl-C) in the personal route's accounting read fails the route, `runs: bill
+    not read (<class>)`, the ledger keeping its worst case — and the teardown always runs."""
+    p = _public()
+
+    class Odd(_FakeBilled):
+        async def run_shell(self, app, command):
+            self.calls.append(("login", command))
+            raise RuntimeError("the login worker said something odd on a123.anvil.example")
+
+    api = Odd()
+    o, ctx, _said = _go(api)
+    assert [c[0] for c in api.calls][-2:] == ["login", "teardown"]
+    assert (o.result, o.reason) == ("failed", "runs: bill not read (RuntimeError)") and p.reason_ok(o.reason)
+    assert o.evidence["reconciled"] == "unknown" and o.spend == 0.25
+    assert ctx.ledger.month_total("anvil", "2026-12", "SU") == 0.25        # its worst case kept
+    assert "a123.anvil" not in o.reason and "RuntimeError" in json.dumps(o.raw)
+
+
+def test_a_ledger_that_cannot_be_saved_at_settlement_is_said_and_stops_nothing():
+    """Review finding 6: a failed save when a block is settled is reported, and the route's result and teardown (and
+    the sweep's other routes) go on."""
+    r, p = _runs(), _public()
+
+    class Full(r.Ledger):
+        def settle(self, i, spend):
+            raise OSError("no space left on device")
+
+    api = _FakeBilled()
+    o, _ctx, _said = _go(api, ledger=Full({"schema": 1, "entries": []}, None))
+    assert api.calls[-1][0] == "teardown"
+    assert (o.result, o.reason, o.spend) == ("pass", p.PASS_RUNS, 0.03)
+    assert any("spend ledger could not be saved" in w for w in o.warnings), o.warnings
 
 
 def test_ctrl_c_mid_block_stops_it_and_says_what_may_still_bill():
@@ -3147,9 +3247,14 @@ def test_a_runs_sweep_end_to_end(runs_world, capsys):
     assert (per["result"], per["reason"], per["spend"]) == ("pass", p.PASS_RUNS, 0.03)
     for e in (fac, per):
         assert e["evidence"]["unit"] == "SU" and e["evidence"]["reconciled"] is True and e["evidence"]["cpus"] == 1
+    # hpc-bridge's meter, measured beside the bill (the facility's: its session to the stop, plus the 2 minutes of
+    # idle release the stop named): evidence only
+    assert (fac["evidence"]["meter"], fac["evidence"]["gap"]) == (0.0534, 0.0033)
+    assert (per["evidence"]["meter"], per["evidence"]["gap"]) == (0.03, 0.0)
     assert doc["routes"]["facility"]["connects"]["spend"] == 0
     page = (out / "STATUS.md").read_text()
-    proved = "started a small billed block, ran a command on a compute node, and its cost matched the scheduler's own record"
+    proved = ("started a small billed block, ran a command on a compute node, and the scheduler's own record of its "
+              "cost stayed within what hpc-bridge said it could cost")
     assert f"| Purdue's own endpoint (no SSH) | 2026-12-11 | ✓ runs | {proved} (0.05 SU) |" in page
     assert f"| your own endpoint over SSH | 2026-12-11 | ✓ runs | {proved} (0.03 SU) |" in page
     assert _pills((out / "tile.svg").read_text())[0]["lit"] == 2
@@ -3237,6 +3342,67 @@ def test_runs_waits_for_connects_and_a_corrupt_ledger_stops_it_before_anything(r
     capsys.readouterr()
     assert run.main(w["args"], ask=w["ask"], clock=lambda: NOW) == 2
     assert "spend.json" in capsys.readouterr().out and not w["hpcb"].calls
+
+
+@SWEEP
+def test_two_sweeps_on_one_runners_dir_never_run_at_once(runs_world, monkeypatch, capsys):
+    """Review finding 1: two sweeps on one runner's dir would share its ledger (each losing the other's
+    reservations), its hpc-bridge state and its endpoint names. A sweep, at either level, holds an exclusive lock on
+    `<root>/sweep.lock` from before anything remote until it ends; a second one refuses in one line (exit 2). A dry
+    run touches nothing and needs none."""
+    w = runs_world
+    root = w["tmp"] / "root"
+    connects_args = [a for a in w["args"] if a not in ("--level", "runs")]
+    held = run.take_lock(root)
+    assert held is not None
+    try:
+        for args in (w["args"], connects_args):
+            capsys.readouterr()
+            assert run.main(args, ask=w["ask"], clock=lambda: NOW) == 2
+            said = [ln for ln in capsys.readouterr().out.splitlines() if "Another sweep" in ln]
+            assert len(said) == 1 and "sweep.lock" in said[0] and "Nothing was run" in said[0]
+        assert not w["hpcb"].calls and not (root / "spend.json").exists() and not (w["tmp"] / "results").exists()
+        assert run.main(w["args"] + ["--dry-run"], ask=lambda p: pytest.fail("asked"),
+                        clock=lambda: pytest.fail("a dry run read the clock")) == 0
+    finally:
+        run.release_lock(held)
+    # held for the whole sweep: a second sweep trying mid-route is refused
+    real, tried = connects.run_connects, []
+
+    async def try_lock_meanwhile(api, t, **kw):
+        fd = run.take_lock(root)
+        tried.append(fd)
+        if fd is not None:
+            run.release_lock(fd)
+        return await real(api, t, **kw)
+
+    monkeypatch.setattr(connects, "run_connects", try_lock_meanwhile)
+    assert run.main(w["args"], ask=w["ask"], clock=lambda: NOW) == 0
+    assert tried and all(fd is None for fd in tried)
+    again = run.take_lock(root)   # released when the sweep ended
+    assert again is not None
+    run.release_lock(again)
+
+
+@SWEEP
+def test_a_ledger_save_that_fails_at_settlement_never_stops_the_sweep(runs_world, monkeypatch, capsys):
+    """Review finding 6: a failed save when a block is settled is said, and every route still runs and is torn down;
+    the results and the log are still written."""
+    from live import runs
+
+    w = runs_world
+
+    def full(self, i, spend):
+        raise OSError("no space left on device")
+
+    monkeypatch.setattr(runs.Ledger, "settle", full)
+    assert run.main(w["args"], ask=w["ask"], clock=lambda: NOW) == 0
+    assert sum(c[0] == "teardown" for c in w["hpcb"].calls) == 5
+    assert "spend ledger could not be saved" in capsys.readouterr().out
+    doc = json.loads((w["tmp"] / "results" / "facilities" / "anvil.json").read_text())
+    assert {r: doc["routes"][r]["runs"]["result"] for r in ("facility", "personal")} == {"facility": "pass",
+                                                                                         "personal": "pass"}
+    assert any((w["tmp"] / "root" / "logs").rglob("anvil-personal-runs.json"))
 
 
 @SWEEP

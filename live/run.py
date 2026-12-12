@@ -95,6 +95,37 @@ def isolate(root: Path, shared: str) -> None:
         os.environ.pop(k, None)
 
 
+LOCK_FILE = "sweep.lock"
+
+
+def take_lock(root: Path) -> int | None:
+    """An exclusive lock on `<root>/sweep.lock` (flock, never waited for), held for the whole sweep: two sweeps on one
+    runner's dir would share its ledger (each losing the other's reservations), its hpc-bridge state and its endpoint
+    names. The open file's descriptor, or None when another sweep holds it. Released by `release_lock`, or by the
+    process's exit."""
+    import fcntl
+
+    root.mkdir(parents=True, exist_ok=True, mode=0o700)
+    fd = os.open(root / LOCK_FILE, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:   # held (EWOULDBLOCK) — by another sweep
+        os.close(fd)
+        return None
+    os.ftruncate(fd, 0)
+    os.write(fd, f"{os.getpid()}\n".encode())
+    return fd
+
+
+def release_lock(fd: int) -> None:
+    import fcntl
+
+    try:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
+
+
 def inside_own_state(root: Path) -> bool:
     """Whether `root` is the maintainer's own hpc-bridge state (~/.hpc-bridge) or inside it: never the runner's."""
     mine = (Path.home() / ".hpc-bridge").resolve()
@@ -357,6 +388,7 @@ async def _read_later(f: Facility, plan: Sequence[Planned], progress: Progress, 
         return False
     per = next((q for q in plan if q.facility.id == f.id and q.route.name == "personal" and q.level == "connects"),
                None)
+    said_before = {i: len(progress.done[i][1].warnings) for i in pending}   # what its block's run already said
     interrupted = False
     if per is None or (f.id, "personal") not in passed:
         settled = [runs.settle(progress.done[i][1], None, "no login route", ctx.ledger) for i in pending]
@@ -370,6 +402,8 @@ async def _read_later(f: Facility, plan: Sequence[Planned], progress: Progress, 
         q = progress.done[i][0]
         progress.done[i] = (q, o)
         _say(q, o, scrubber, out, extras=False)   # its notes and warnings were said when its block ran
+        for w in o.warnings[said_before[i]:]:      # ... but not what its settling said (a ledger not saved)
+            out(f"WARNING: {w}")
     return interrupted
 
 
@@ -781,6 +815,24 @@ def main(argv: list[str] | None = None, *, ask: Callable[[str], str] = input,
                   f"{signin.open_line(h, cd, a.sign_in_min_hours)}")
         print("--dry-run: nothing remote was touched.")
         return EXIT_OK
+    lock = take_lock(root)   # one sweep at a time on a runner's dir: its ledger, state and endpoint names are shared
+    if lock is None:
+        print(f"Another sweep is running on {root} (it holds {root / LOCK_FILE}): one sweep at a time on a runner's "
+              "dir. Nothing was run.")
+        return EXIT_REFUSED
+    try:
+        return _locked_sweep(a, root, plan, facilities, local, entries, hosts, cd, ledger, ask=ask, clock=clock,
+                             api=api)
+    finally:
+        release_lock(lock)
+
+
+def _locked_sweep(a: argparse.Namespace, root: Path, plan: list[Planned], facilities: Sequence[Facility],
+                  local: Local, entries: dict[str, Any], hosts: dict[str, list[str]], cd: str,
+                  ledger: runs.Ledger | None, *, ask: Callable[[str], str], clock: Callable[[], dt.datetime],
+                  api: Any) -> int:
+    """The sweep itself, under the runner's dir's lock (`main`): the Globus login, the branch's worktree, the sign-in
+    round, the one clock reading, the routes, then the results."""
     if globus_login_required():
         print("No Globus login is stored (or it lacks a scope hpc-bridge needs): every route needs it. Log in once "
               "through hpc-bridge (the authenticate tool in a session), then run the sweep again. Nothing was run.")
@@ -805,7 +857,8 @@ def main(argv: list[str] | None = None, *, ask: Callable[[str], str] = input,
     print(f"sweep {sweep_id} (UTC)")
     scrubber = build_scrubber(facilities, local, plan, entries)
     progress = Progress()
-    ctx = runs.Ctx(ledger, now.strftime("%Y-%m"), sweep_id) if ledger is not None else None
+    # each block's month is read when it is reserved (a sweep may cross midnight UTC into a new month)
+    ctx = runs.Ctx(ledger, sweep_id, now=clock) if ledger is not None else None
     try:
         asyncio.run(sweep(plan, api or (runs.Billed() if ctx is not None else HpcBridge()), closed=closed,
                           progress=progress, scrubber=scrubber, ctx=ctx))
@@ -825,7 +878,10 @@ def main(argv: list[str] | None = None, *, ask: Callable[[str], str] = input,
     if ctx is not None:   # a facility route's block whose accounting was never read: settled as not read
         for i, (q, o) in enumerate(progress.done):
             if o.later is not None:
+                before = len(o.warnings)
                 progress.done[i] = (q, runs.settle(o, None, "interrupted", ctx.ledger))
+                for w in o.warnings[before:]:
+                    print(f"WARNING: {w}")
         write_verifications(progress.done, now.date())
     # the runner's own SIGINT held while the results are written; the terminal left as the maintainer has it, since
     # git runs here and may need it (a passphrase, a host key, pinentry: review round 4)
