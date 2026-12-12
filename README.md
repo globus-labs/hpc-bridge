@@ -166,6 +166,7 @@ the registry are checked as clusters you bring. A facility, or a route, is liste
 | ALCF Aurora | [![Aurora personal](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/globus-labs/hpc-bridge/facility-status/badges/aurora-personal.json)](https://github.com/globus-labs/hpc-bridge/blob/facility-status/STATUS.md) |
 | ALCF Crux | [![Crux facility](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/globus-labs/hpc-bridge/facility-status/badges/crux-facility.json)](https://github.com/globus-labs/hpc-bridge/blob/facility-status/STATUS.md) [![Crux personal](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/globus-labs/hpc-bridge/facility-status/badges/crux-personal.json)](https://github.com/globus-labs/hpc-bridge/blob/facility-status/STATUS.md) |
 | ALCF Sophia | [![Sophia personal](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/globus-labs/hpc-bridge/facility-status/badges/sophia-personal.json)](https://github.com/globus-labs/hpc-bridge/blob/facility-status/STATUS.md) |
+| UChicago Midway3 | [![Midway3 personal](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/globus-labs/hpc-bridge/facility-status/badges/midway3-personal.json)](https://github.com/globus-labs/hpc-bridge/blob/facility-status/STATUS.md) |
 
 ## Security and trust
 
