@@ -944,6 +944,7 @@ def sweep_world(tmp_path, monkeypatch):
     monkeypatch.setattr(swarm, "open_swarm", _guard(violations, "open_swarm", swarm.open_swarm))
     monkeypatch.setattr(pool, "open_campaign", _guard(violations, "open_campaign", pool.open_campaign))
     monkeypatch.setattr(run, "globus_login_required", lambda: False)
+    monkeypatch.setattr(run, "keep_awake", lambda: False)   # no real caffeinate from a test
     for knob in ("POLL_S", "COLD_POLL_S", "TEARDOWN_POLL_S"):
         monkeypatch.setattr(connects, knob, 0)
     events: list[str] = []
@@ -1164,6 +1165,21 @@ def test_a_result_the_allow_list_refuses_is_never_published_and_kept_locally(swe
 
 
 # --------------------------------------------------------------------------------------------- interrupted
+
+
+def test_the_sweep_keeps_a_mac_awake_for_as_long_as_it_runs():
+    """The second live sweep (2026-12-11) ran on battery: the Mac idle-slept, every SSH sign-in dropped, five routes came
+    back "needs sign-in" and one teardown could not reach its login node. On macOS the runner holds `caffeinate -i -w
+    <its pid>` (it ends with the runner); elsewhere, or if it cannot start, nothing changes."""
+    spawned = []
+    assert run.keep_awake("darwin", lambda argv, **kw: spawned.append(argv)) is True
+    assert spawned == [["caffeinate", "-i", "-w", str(os.getpid())]]
+    assert run.keep_awake("linux", lambda argv, **kw: spawned.append(argv)) is False and len(spawned) == 1
+
+    def missing(argv, **kw):
+        raise FileNotFoundError("caffeinate")
+
+    assert run.keep_awake("darwin", missing) is False
 
 
 def test_a_call_that_never_answers_fails_the_route_in_its_budget_and_still_tears_down(monkeypatch):

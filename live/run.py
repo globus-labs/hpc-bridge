@@ -92,6 +92,23 @@ def inside_own_state(root: Path) -> bool:
     return root == mine or mine in root.parents
 
 
+def keep_awake(platform: str = sys.platform, spawn: Callable[..., Any] = subprocess.Popen) -> bool:
+    """Keep this Mac from idle-sleeping while the sweep runs (`caffeinate -i -w <this pid>`: it ends with the runner).
+    The second live sweep (2026-12-11) ran on battery; the Mac idle-slept, the facilities dropped every SSH sign-in,
+    five routes came back "needs sign-in" and one teardown could not reach its login node. Best effort: elsewhere, or
+    when caffeinate cannot start, the sweep runs as before (said once)."""
+    if platform != "darwin":
+        return False
+    try:
+        spawn(["caffeinate", "-i", "-w", str(os.getpid())], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+              stderr=subprocess.DEVNULL)
+    except OSError as exc:
+        print(f"Note: could not keep this Mac awake ({exc}); a sleep mid-sweep drops the SSH sign-ins.")
+        return False
+    print("Keeping this Mac awake while the sweep runs (caffeinate); on battery, plug in.")
+    return True
+
+
 def globus_login_required() -> bool:
     from hpc_bridge.login import LoginFlow
 
@@ -619,6 +636,7 @@ def main(argv: list[str] | None = None, *, ask: Callable[[str], str] = input,
         print("No Globus login is stored (or it lacks a scope hpc-bridge needs): every route needs it. Log in once "
               "through hpc-bridge (the authenticate tool in a session), then run the sweep again. Nothing was run.")
         return EXIT_REFUSED
+    keep_awake()
     wt = None
     if a.results is None:   # before any connect: a git problem stops the sweep here
         try:
