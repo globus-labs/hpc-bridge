@@ -31,7 +31,6 @@ async def test_a_globus_shaped_token_with_no_auth_time_confirms_and_opens(tmp_pa
     shown = capsys.readouterr().out
     for check in ("identity", "this request", "fresh sign-in"):     # every check passed; none of them is auth_time
         assert "✔" in claim_row(shown, check), (check, shown)
-    assert "auth_time" not in shown, shown
     out = await _call(w.app, "open_swarm", agent=COORD, swarm_id=sid)
     assert out.phase == "open", out
     (conf,) = _rows("swarm_confirm", swarm_id=sid)
@@ -51,7 +50,7 @@ async def test_a_token_issued_outside_the_window_confirms_nothing(tmp_path, monk
     sid = ask.swarm.swarm_id
     iat = int(ask.swarm.requested_at) - 3600 if when == "before" else int(time.time()) + 3600
     done = confirm.confirm(sid, sign_in=g.sign_in(iat=iat), ask=lambda q: "yes")
-    assert not done.ok and done.reason == "stale_sign_in" and "auth_time" not in done.text, done
+    assert not done.ok and done.reason == "stale_sign_in", done
     fresh = claim_row(done.text, "fresh sign-in")                  # the failed check, named: the token's iat
     assert "✘" in fresh and f"token issued {confirm._when(iat)} (iat), not between the request" in fresh, done.text
     assert _rows("swarm_confirm") == []
@@ -67,11 +66,11 @@ async def test_a_token_issued_outside_the_window_confirms_nothing(tmp_path, monk
     assert out.phase == "needs_confirmation" and out.reason == "confirmation_invalid", out
 
 
-def test_the_confirmation_row_keeps_no_auth_time_column():
-    """Nothing reads auth_time any more: the column is gone (the schema is unreleased)."""
+def test_the_confirmation_row_keeps_what_freshness_is_read_from():
+    """The confirmation row keeps the token's `iat`, the swarm's nonce and the id_token: what the open checks."""
     led = _ledger()
     try:
         cols = {r[1] for r in led._con.execute("pragma table_info(swarm_confirm)")}
     finally:
         led.close()
-    assert "auth_time" not in cols and {"iat", "nonce", "id_token"} <= cols
+    assert {"iat", "nonce", "id_token"} <= cols

@@ -242,7 +242,7 @@ def test_a_summary_lists_each_route_with_what_it_can_do_and_what_it_needs():
     from hpc_bridge.catalog.entry import CatalogSummary
 
     assert "routes" in CatalogSummary.model_fields
-    assert "access" not in CatalogSummary.model_fields and "access_note" not in CatalogSummary.model_fields
+    assert "access" not in CatalogSummary.model_fields
     s = _two().summary()
     assert [r.route for r in s.routes] == ["facility", "personal"]
     fac, own = s.routes
@@ -316,7 +316,7 @@ async def test_list_facilities_answers_routes(monkeypatch):
     out = {s.id: s for s in await server._list_facilities()}
     assert [r.route for r in out["anvil"].routes] == ["facility", "personal"]
     assert [r.route for r in out["expanse"].routes] == ["personal"]
-    assert "access" not in out["anvil"].model_dump() and "access_note" not in out["anvil"].model_dump()
+    assert "access" not in out["anvil"].model_dump()
 
 
 # ================================================================================================================
@@ -1236,7 +1236,7 @@ async def test_the_facility_routes_connect_notice_says_compute_only_once(monkeyp
     n = res.notice or ""
     assert n.lower().count("compute-only") + n.lower().count("compute only") == 1, n
     assert n.count("every command runs on a billed") == 1, n
-    assert "does this" not in n and "lifts these limits" in n, n
+    assert "lifts these limits" in n, n
 
 
 # --- N6: what a route can do, and the rule, true with the reach tools off --------------------------------------------

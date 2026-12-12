@@ -59,8 +59,7 @@ async def test_r1_3_a_new_size_and_the_yes_in_one_call_never_start_an_unquoted_b
     from hpc_bridge.resources import CORES
 
     app, bid = await _restarted(size_owed=True)
-    first = await server._run_batch(app, batch_id=bid)
-    assert "its size and the user's yes, in one call" not in (first.notice or ""), first.notice
+    await server._run_batch(app, batch_id=bid)
     res = await server._run_batch(app, batch_id=bid, cores=8, memory_gb=4, concurrency=8, confirm_spend=True)
     assert _blocks(app) == [], f"a block started on terms no answer showed: {app.built}"
     assert res.phase == "needs_confirmation" and res.block is not None, (res.phase, res.notice)

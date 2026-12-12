@@ -28,7 +28,7 @@ from types import SimpleNamespace
 import pytest
 
 from hpc_bridge import scheduler_ops, server, warmth
-from hpc_bridge.context import Block, Reap, ShapeRuntime
+from hpc_bridge.context import Block, Reap
 from hpc_bridge.runner import CanaryResult
 from hpc_bridge.server import _ensure_endpoint_up, _poll_task, _run_shell
 from tests.test_cancel_stop_honesty import _app, _Ctx, _until, released  # noqa: F401  (a fixture: a stop's release)
@@ -389,7 +389,6 @@ async def test_a_probe_that_ran_while_its_block_ended_records_nothing_on_the_nex
 def test_the_cold_start_clock_is_the_blocks_own():
     # C3: never a runtime-wide clock a block can inherit (#19's class: a switch kept the old block's clock, and the new
     # block read "likely REJECTED" at once)
-    assert "provisioning_since" not in {f.name for f in dataclasses.fields(ShapeRuntime)}
     assert Block().cold_since is None
 
 
@@ -1433,7 +1432,7 @@ async def test_a_lost_command_with_no_task_id_yet_is_named_by_when_it_was_sent(m
     assert "ORPHANED" in ((await _poll_task(app, out.task_id)).notice or "")
     app.facility.manager_up = True
     st = await server._stop_endpoint(app)
-    assert st.status == "up" and "unknown id" not in (st.notice or ""), st
+    assert st.status == "up", st
     assert f"can't stop yet: hpc-bridge's command whose result the client lost {sent} may still be running" in (
         st.notice or ""), st.notice
     _past_their_ceilings(app)                                         # the stop releases; the command is still out

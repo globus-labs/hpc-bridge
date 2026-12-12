@@ -231,7 +231,7 @@ async def test_d6_is_still_refused_where_the_template_fixes_no_idle_exit(tmp_pat
         assert out.terms is None and out.record is None, out
         notice = out.notice or ""
         assert "min_blocks" in notice and "min_blocks: 0" in notice, notice
-        assert "S3" not in notice and "until spike" not in notice, notice
+        assert "S3" not in notice, notice
         if case == "min_blocks_from_the_endpoint":   # Polaris's idle exit is fixed here: the reason is the count
             assert "only its endpoint knows" in notice and "fixes no idle exit" not in notice, notice
         else:

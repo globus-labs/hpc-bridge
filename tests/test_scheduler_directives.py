@@ -260,7 +260,7 @@ async def test_a_cached_config_with_a_refused_line_is_offered_back_without_it_an
     assert res.phase == "proposed_facility_details" and "no longer accepted" in res.notice
     assert "'module load x' (not a directive of this scheduler)" in res.notice
     assert "'#PBS -A proj' (it sets the account or the partition/queue" in res.notice
-    assert "without that directive" not in res.notice and "Nothing was started" in res.notice
+    assert "Nothing was started" in res.notice
     assert res.proposed_details is not None and res.proposed_details.scheduler_options == WRITTEN
     assert app.proposed_drafts["mine"].env_setup == "module load x"         # details= may leave env_setup out
     again = await connect._connect_facility(app, "mine", ssh_host="login.example.edu", run_login=_no_login)

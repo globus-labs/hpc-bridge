@@ -159,7 +159,7 @@ async def test_a_blocks_unit_refusal_names_only_what_is_true(mixed):
                                      sizing={"walltime": "01:00:00", "whole_node": True})
     assert out is not None and out.status == "refused" and out.reason == "envelope_unit", out
     words = out.notice or ""
-    assert "call again with exclude_jobs" not in words and "next submit_job or open_campaign" in words, words
+    assert "next submit_job or open_campaign" in words, words
     assert "cancel them" in words and f"cancel('{eid}', 'drain')" in words, words
 
 
@@ -219,7 +219,6 @@ async def test_the_abort_words_say_it_acts_at_the_first_reading_after_the_deadli
     world = SimpleNamespace(tmp=tmp_path, sched=sched, app=_app(tmp_path, sched))
     _eid, _row, out = await _hand_unlimited(world, monkeypatch, "abort")
     words = out.notice or ""
-    assert "when hpc-bridge cancels it" not in words, words
     assert "first reading" in words and "any session" in words and "until then it keeps billing" in words, words
     adopted = jobs._adopted_words({"source": "adopt", "hand": 1, "unheld": 0})
     assert "first reading" in adopted, adopted

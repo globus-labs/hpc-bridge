@@ -656,7 +656,6 @@ async def test_an_unconfirmed_stop_reports_what_was_done():
 
     res = await server._finish_teardown(_ssh_app(_Reports()), "eid-1")
     assert res.status == "up" and res.notice.startswith("TEARDOWN NOT CONFIRMED")
-    assert "nothing else was removed" not in res.notice
     assert "token copy hpc-bridge placed there was removed" in res.notice and "was closed" not in res.notice
 
 

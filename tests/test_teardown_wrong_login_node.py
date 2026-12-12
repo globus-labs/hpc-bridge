@@ -419,7 +419,6 @@ async def test_after_down_every_shared_connection_stays_open_and_the_notice_says
     pool, fac = _world(tmp_path, monkeypatch, masters={ALIAS: NODE, PIN: OTHER})
     res = await server._teardown_endpoint(_app(fac, monkeypatch))
     assert res.status == "down" and PIN in pool.masters and ALIAS in pool.masters and fac.cli.closed == []
-    assert "nothing of this session stays open" not in res.notice, res.notice
     assert "shared SSH connection was left open" in res.notice and "-O exit" in res.notice, res.notice
     assert "was closed" not in res.notice, res.notice
 

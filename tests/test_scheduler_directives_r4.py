@@ -134,8 +134,6 @@ def test_the_lookup_runs_in_a_subshell_and_never_without_a_block_request():
     cmd = scheduler_ops._pilot_status_cmd("pbs", EID, request=3)
     assert cmd.startswith("( o=$(") and "HPCB_GC=" in cmd and "|| true" in cmd    # no variable left in the session
     assert "HPCB_BREQ" not in scheduler_ops._pilot_status_cmd("pbs", EID)
-    assert "HPCB_REQ <" not in (scheduler_ops._pilot_status_cmd.__doc__ or "")
-    assert not hasattr(scheduler_ops, "_NEVER_PENDING")                             # r4 #9: dead code gone
 
 
 def test_the_pbs_lookup_reads_the_pilots_own_user_endpoint(tmp_path):

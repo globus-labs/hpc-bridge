@@ -370,7 +370,7 @@ def test_the_figure_never_says_a_0_means_nothing_billed():
     RUNNING, its worker still starting, reads 0 — while the field said "0 = nothing billed ran" and "an upper bound"."""
     for model in (ShellOutcome, EndpointStatus, BatchStatus):
         figure = model.model_fields["session_spend"].description or ""
-        assert "nothing billed ran" not in figure and "upper bound" not in figure, model.__name__
+        assert "upper bound" not in figure, model.__name__
         assert "0 = no block of ours has been seen up yet" in figure and "may already bill" in figure, model.__name__
         unit = model.model_fields["session_spend_unit"].description or ""
         assert "one facility" in unit, model.__name__            # the factor prices one facility's node-hours

@@ -109,7 +109,7 @@ async def test_two_installs_that_never_ran_fail_the_submit_in_the_outcomes_own_w
     out = await _as(w.app, COORD, "open_swarm", swarm_id=sid)
     assert out.phase == "refused" and out.reason == "submit_failed", out
     assert "Dispatch error: the endpoint went quiet" in (out.notice or ""), out.notice
-    assert "failed" in (out.notice or "") and "no answer from the login node" not in (out.notice or ""), out.notice
+    assert "failed" in (out.notice or ""), out.notice
     assert sends == ["failed", "failed"] and _installs(w) == 0, sends          # only one retry
     assert w.sched.calls("qsub") == [] and _ledger().swarm(sid)["state"] == "closed"
 

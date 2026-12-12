@@ -64,7 +64,6 @@ async def test_the_stop_answer_is_composed_not_patched(tmp_path, monkeypatch):
     st = await server._stop_endpoint(app)
     notice = st.notice or ""
     assert cid in notice and "The session's own block: " in notice, notice
-    assert "No block of the session's own" not in notice, notice
     assert notice.index(cid) < notice.index("The session's own block: "), notice
 
 

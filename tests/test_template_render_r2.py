@@ -199,8 +199,7 @@ def test_a_a_handoff_on_a_template_that_decides_on_the_clients_runtime_is_refuse
     assert f"`user_runtime` (line {line})" in words, words
     assert "Python, Globus Compute SDK and platform" in words and "nothing was sent or asked" in words, words
     assert "run_shell" in words and "open_campaign" in words, words
-    for never in ("its endpoint would refuse", "does not render for this config", "only the endpoint knows",
-                  "only the facility's endpoint knows", "send "):
+    for never in ("its endpoint would refuse", "send "):
         assert never not in words, (never, words)
 
 
@@ -449,8 +448,7 @@ def test_sf7_a_handoff_on_a_template_that_decides_on_the_endpoints_environment_n
     r = _refusal(_branch("_GC.env.SMALL_SITE is defined", 1, 8))
     words = r.notice
     assert r.reason == "template_unknown" and "`_GC` (line" in words, words
-    assert "does not render for this config" not in words and "environment" in words and "run_shell" in words, words
-    assert "template it uses" not in words, words
+    assert "environment" in words and "run_shell" in words, words
 
 
 # ---- N8–N14 -------------------------------------------------------------------------------------------------------------

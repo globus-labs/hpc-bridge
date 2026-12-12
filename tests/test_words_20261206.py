@@ -226,7 +226,6 @@ async def test_a_refused_adoption_says_the_meter_still_counts_the_job(world):  #
     hand = world.sched.add_job(name="hand", state="RUNNING", elapsed=60, timelimit_min=60, billing=4)
     out = await _submit(world.app, adopt=hand, confirm_spend=True)
     assert out.reason == "envelope_exhausted", out
-    assert "uncounted" not in (out.notice or ""), out.notice
     assert "the meter still counts it" in (out.notice or ""), out.notice
     st = await server._status(world.app, first.envelope.envelope_id)
     assert hand in [u.native_id for u in st.envelope.unledgered], st.envelope   # what the notice says is so

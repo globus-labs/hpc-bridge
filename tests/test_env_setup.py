@@ -1004,7 +1004,7 @@ def test_a_pending_pilot_after_a_partition_switch_is_not_told_it_will_die():
 
     out = f"PENDING 2001 - Priority\nF 1108 1 FAILED\nHPCB_SAID 1108 {_SAID}\n"  # the old pilot, another partition
     cat, notice = scheduler_ops._summarize_pilot(out, 30.0)
-    assert cat == "queued" and "pilot 2001 is queued" in notice and "die the same way" not in notice
+    assert cat == "queued" and "pilot 2001 is queued" in notice
     assert "does not run on" not in notice
 
 

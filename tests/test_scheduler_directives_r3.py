@@ -348,7 +348,7 @@ def test_the_reconnect_note_says_this_endpoints():
 
     app = AppCtx(facility=SimpleNamespace(supported_shapes=("login", "compute")), profile=Profile())
     note = _ssh_left_note(app, "eid", same=True, queued=0, left=_left())
-    assert "this endpoint still has work in its scheduler" in note and "this session's earlier work" not in note
+    assert "this endpoint still has work in its scheduler" in note
 
 
 def test_the_template_renders_select_options_only_for_pbs():

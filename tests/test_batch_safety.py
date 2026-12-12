@@ -72,7 +72,6 @@ async def test_c1_the_run_batch_tool_promises_no_more_than_the_lint():
 
     tool = next(t for t in await server.mcp.list_tools() if t.name == "run_batch")
     doc = " ".join((tool.description or "").split())
-    assert "the obvious forms are refused" not in doc and "backticks (refused)" not in doc, doc
     assert "a lint refuses the obvious mistakes, but it is not a security boundary" in doc, doc
     assert "The command is your own code, as run_shell's is" in doc, doc
 

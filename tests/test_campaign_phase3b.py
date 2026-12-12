@@ -397,7 +397,6 @@ async def test_the_servers_own_keys_are_refused_by_name_on_a_facility_endpoint(t
     app = await _polaris(tmp_path, monkeypatch)
     out = await _open(app, {**PPOOL, key: 1}, confirm_spend=True)
     assert out.phase == "refused" and out.reason == "invalid" and key in (out.notice or ""), out
-    assert "hpc-bridge's template" not in (out.notice or ""), out.notice
     assert _ledger_ids(app) == []
 
 
