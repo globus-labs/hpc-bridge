@@ -10,11 +10,13 @@
 #   runs      route -> the one small billed block `python -m live.run --level runs` may start there:
 #               partition       the partition or queue (default: the registry route's own default)
 #               cores / gpus / whole_node / nodes   its size (default: the route's own default)
-#               walltime        HH:MM:00 (default 00:15:00; sent only where it differs from the route's default)
+#               walltime        HH:MM:00 (default 00:05:00: the check needs under a minute, and a short job
+#                               backfills sooner; sent only where it differs from the route's default — a facility
+#                               endpoint whose template fixes the walltime refuses it: then name the route's own)
 #               cap             the most it may cost, a number and a unit: SU, GPU-hours or node-hours (at most 2: the
 #                               standing budget). The worst case comes from hpc-bridge's own terms for the block; over
 #                               the cap, or over 20 in the facility's month (<root>/spend.json), it is skipped.
-#               queue_wait_min  how long it may wait to start before it is stopped (default 30)
+#               queue_wait_min  how long it may wait to start before it is stopped (default 90: waiting is free)
 #             A route with no account or no runs block is skipped at the runs level.
 # scrub: more strings never to publish. Your local login name and the login names your ~/.ssh/config gives each host
 #   are scrubbed already, as are these accounts and hosts.

@@ -14,10 +14,15 @@ start a billed block (`tests/test_live_runner.py` guards it at run time and in t
 and within the cap your local file gives it, `hostname; nproc` on it, released, and its cost reconciled with the
 scheduler's own record ([below](#a-runs-sweep)). `full` is not built yet.
 
+**Facilities run side by side** (`workers.py`): each in a worker process of its own, at most `--jobs N` at once
+(default 4; `--jobs 1` is one after another), its routes always one after another (they share a login node and an
+account, and some debug queues allow one job per user). Each worker's lines come prefixed `[<facility>]`; the sweep
+still writes one results file and one log, and pushes once.
+
 ```sh
 cp live/facilities.local.example.yaml live/facilities.local.yaml   # once: your SSH hosts (gitignored)
 python -m live.run --dry-run                 # the plan, and which MFA connections are open; nothing remote
-python -m live.run [--only crux,anvil]       # sign in where asked, in your own terminal; then it runs and commits
+python -m live.run [--only crux,anvil] [--jobs 4]   # sign in where asked, in your own terminal; then it runs, commits
 python -m live.run --push                    # ... and pushes facility-status at the end (a fast-forward)
 python -m live.run --level runs --dry-run    # each route's block: partition, size, walltime, account masked, cap
 python -m live.run --level runs [--only anvil] [--push]   # connects, then one small billed block per route
@@ -57,6 +62,7 @@ way a facility or a route leaves, and the files on the branch are always exactly
 | `facilities.yaml` | the facilities, committed: public facts only (registry id, routes and sign-in kinds, levels; the short name, `org` and each route's needs line STATUS.md shows) |
 | `facilities.local.yaml` | yours, gitignored: `ssh_host`, `accounts`, `gpu` and `runs` (each route's block and cap) per facility; `scrub` |
 | `run.py` | the CLI: plan, sign-in round, sweep, results |
+| `workers.py` | one worker process per facility, at most `--jobs` at once: started, watched, Ctrl-C passed on, gathered |
 | `connects.py` | the `connects` level over hpc-bridge's functions |
 | `runs.py` | the `runs` level: the budget check, the block, the accounting read, the reconciliation, the month's ledger |
 | `verification.py` | a registry entry's `verification` block, written into the seed (also `agentic/registry_reprove.py`'s) |
@@ -74,39 +80,60 @@ same dir, kept 24 h, so no sign-in expires mid-sweep; one already open that your
 with how to open a longer one. A teardown never closes a shared master. hpc-bridge from before PR #322 ignores the setting and keeps its sockets in the runner's state dir:
 the runner says so, and its sign-in lines then open masters there.
 
-Ctrl-C stops a sweep after the route in flight, whose teardown still runs: while a teardown runs, the runner reads
-the terminal itself, so its ssh is not killed with it, and a Ctrl-C typed then stops the sweep once the teardown is
-done (Ctrl-\ still quits at once). A run in the background leaves the terminal alone, and so does git (which never
-prompts: a push that needs you to authenticate fails fast and says how to publish later). What finished is written. Everything else the runner keeps is under `<root>` (`hpcb-live` in your user cache, or `--root` /
-`HPC_BRIDGE_LIVE_DIR`; never inside `~/.hpc-bridge`): hpc-bridge's state and plugin data (`HPC_BRIDGE_STATE_DIR`,
-`CLAUDE_PLUGIN_DATA`), the `facility-status` worktree, each sweep's results and its raw log (local only), and the
-runs level's month ledger (`spend.json`, local only). One sweep at a time on a `<root>`: a sweep holds
-`<root>/sweep.lock` until it ends, and a second one says so and runs nothing (exit 2).
+**The workers share your Globus login: you sign in once.** hpc-bridge keeps no tokens of its own: it rides the Globus
+Compute SDK's token store (`storage.db` in `~/.globus_compute`, or `GLOBUS_COMPUTE_USER_DIR`), which its state dir
+does not move, so every worker reads the one store the runner checked before the sweep. The store is SQLite, whose
+own file lock orders the writes of a token refresh, and a Globus refresh token stays valid while it is used, so
+workers refreshing at once all stay signed in.
+
+Ctrl-C stops a sweep after each facility's route in flight, whose release and teardown still run, and no facility
+starts after it. Only the runner hears the terminal: each worker runs in a session of its own, its output in a file
+the runner reads, so a Ctrl-C never reaches a worker's ssh; the runner passes the first on to every worker and waits
+for them all, and says a later one without passing it on. Ctrl-\ (or `kill <pid>`) is passed on, and everything quits
+at once. A worker whose route is in a teardown holds a Ctrl-C until the teardown is done. A run in the background
+leaves the terminal alone, and so does git (which never prompts: a push that needs you to authenticate fails fast and
+says how to publish later). What finished is written; at the end every warning (an endpoint left on a login node, a
+block that may still bill) is said again in one place. Everything else the runner keeps is under `<root>`
+(`hpcb-live` in your user cache, or `--root` / `HPC_BRIDGE_LIVE_DIR`; never inside `~/.hpc-bridge`): hpc-bridge's
+state, one dir per facility so no two share a session (`HPC_BRIDGE_STATE_DIR=<root>/state/<facility>`), its plugin
+data (`CLAUDE_PLUGIN_DATA`), the `facility-status` worktree, each sweep's results and its raw log (local only: each
+route's record, and `transcript.txt` with each facility's lines together), the workers' hand-over files while they
+run (`<root>/work`), and the runs level's month ledger (`spend.json`, local only, shared by the workers under its lock
+`spend.json.lock`). One sweep at a time on a `<root>`: a sweep holds `<root>/sweep.lock` until it ends (its workers
+inherit it), and a second one says so and runs nothing (exit 2).
 
 ## A runs sweep
 
 1. **Give each route its block** in `live/facilities.local.yaml` (the example shows the shape): `accounts` (the one
    allocation each route may charge) and `runs: {route: {partition, cores | gpus | whole_node | nodes, walltime, cap}}`.
    `cap` is the most the block may cost, `0.5 SU`, `0.25 GPU-hours` or `0.25 node-hours`, at most 2 (the standing
-   budget); `walltime` defaults to `00:15:00`; the partition and size default to the registry route's. A GPU block needs
-   `gpu: true` for the facility. A route with no account or no runs block is skipped.
+   budget); `walltime` defaults to `00:05:00` (the check needs under a minute, and a short job backfills sooner; a
+   facility endpoint whose template fixes the walltime refuses another, `runs: terms not as asked`: name the route's
+   own there); the partition and size default to the registry route's. A GPU block needs `gpu: true` for the
+   facility. A route with no account or no runs block is skipped.
 2. `python -m live.run --level runs --dry-run` prints each route's block (the account masked). Nothing remote.
 3. `python -m live.run --level runs [--only …]`. Per route, after its connects passes:
    - **the budget, before anything bills:** hpc-bridge's own terms for the block (ensure_endpoint_up with no spend
      confirmation: nothing is provisioned) must be the block you configured, and its worst case in your cap's unit must
      fit the cap and what is left of the facility's month (20 a facility a month, per unit, counted in
-     `<root>/spend.json` in the month the block starts: each block at its worst until the scheduler's figure is known).
+     `<root>/spend.json` in the month the block starts: each block at its worst until the scheduler's figure is known;
+     the month read and the block booked under one hold of the ledger's lock, which the workers share).
      Otherwise `skipped`: `runs:
      over budget`, `runs: over the monthly cap`, `runs: cost not known`, `runs: terms not as asked`, `runs: GPU not
      opted in`;
-   - **one block:** confirmed and waited for within its queue budget (`queue_wait_min`, default 30; past it the block
+   - **one block:** confirmed and waited for within its queue budget (`queue_wait_min`, default 90: pending is free;
+     past it the block
      is stopped — on a personal route hpc-bridge cancels it by its job id — and the route is `skipped`, `runs: queued too
      long`, or `failed` if that stop is not confirmed); `hostname; nproc` on it; then `stop_endpoint`. A facility
      endpoint cannot cancel a block: its stop drains, and the runner prints the job id and the `scancel <id>` /
      `qdel <id>` that ends it now;
    - **the reconciliation:** once the job has left the queue, the scheduler's own record for that job id (`sacct -j`,
      `qstat -x -f`) is read over a login node — the personal route's own; a facility route's over the same facility's
-     personal route, after it — and checked against the worst case hpc-bridge's terms gave before the block started;
+     personal route, after it — and checked against the worst case hpc-bridge's terms gave before the block started.
+     An SU is a core-hour: Slurm's billing is divided by the partition's CPU billing weight, read then over the same
+     login node (`scontrol show partition <p> -o`: Expanse's `cpu=3600` makes a core-hour 3600 billing units, Anvil's
+     `CPU=1.0` one); a partition with none (Midway3: Slurm bills the CPUs) or one not read counts 1, and the local log
+     says which;
    - the teardown, as connects does, whatever happened. Ctrl-C mid-block stops the block first and says what may
      still bill.
 4. **Reading the result.** One test decides it: the scheduler's bill must be at most the terms' worst case (5 s of the

@@ -6,6 +6,29 @@ installed plugin only when that version changes); git tags mark releases.
 ## Unreleased
 
 ### Changed
+- **The live runner runs facilities side by side: one worker process per facility, at most `--jobs N` at once
+  (default 4)** (vault `Planned/Live facility testing.md`, Stage 2; `live/workers.py`, `live/run.py`; proof
+  `tests/test_live_runner.py`, the "one worker per facility" section, with real worker processes running a fake
+  hpc-bridge from `tests/live_fake_worker.py`). Old → new: every facility and route ran one after another, so the first
+  billed `runs` sweep lost Delta and Expanse to queues longer than the wait → each facility runs in a worker of its own
+  (its routes still one after another: they share a login node, an account, and some debug queues allow one job per
+  user). The parent holds `<root>/sweep.lock`, starts the workers in the plan's order, prints each one's lines
+  prefixed `[<facility>]`, gathers their results in the plan's order, writes one results file and one log (each
+  facility's lines together in `logs/<sweep>/transcript.txt`) and pushes once, then repeats every warning (an endpoint
+  left, a block that may still bill) in one place. A worker runs in a session of its own with its output in a file the
+  parent reads, so the terminal's Ctrl-C reaches the parent alone: it passes the first on to every worker (each stops
+  after its route in flight, whose release and teardown still run), starts no more and waits; Ctrl-\\ or SIGTERM is
+  passed on and all quit at once. Workers inherit the sweep's lock, share the one Globus login (the Compute SDK's own
+  token store, which hpc-bridge's state dir does not move: signed in once) and the SSH sign-ins. A worker that hands
+  back no results fails the sweep (exit 1) with what its facility may have left. `--jobs 1` is the sequential sweep.
+  **Location change:** hpc-bridge's state for a sweep moves from `<root>/state` to `<root>/state/<facility>` (one
+  session model per facility); what an earlier sweep left in `<root>/state` is no longer read. `run.main` lost its
+  unused `api=` argument.
+- **The live runner's runs block is 5 minutes by default, and may wait 90 minutes for the queue** (`live/manifest.py`
+  `DEFAULT_WALLTIME`, `DEFAULT_QUEUE_WAIT_MIN`; the example local file). Old → new: `walltime` 00:15:00 and
+  `queue_wait_min` 30 → 00:05:00 (the check needs under a minute; a short job backfills) and 90 (pending is free). A
+  facility endpoint whose template fixes the walltime refuses a walltime that is not its own (`runs: terms not as
+  asked`): name the route's own `walltime` in its runs block there.
 - **The README opens with a tile the live runner draws: the facilities hpc-bridge was tested on, one link to their
   status page** (vault `Planned/Live facility testing.md`, decision L33; `live/tile.py`, `live/status.py`,
   `live/public.py`, `live/manifest.py`, `live/facilities.yaml`; proof `tests/test_live_runner.py`, red on 13aece0).
@@ -82,6 +105,23 @@ installed plugin only when that version changes); git tags mark releases.
   Not yet ingested.
 
 ### Fixed
+- **The live runner reads an SU bill in core-hours: an Expanse block no longer fails "spend understated" at 3600 times
+  its bill** (`live/runs.py` `cpu_weight`, `parse_cpu_weight`, `charge`; proof
+  `test_an_su_bill_is_its_billing_over_the_partitions_cpu_weight` and
+  `test_an_expanse_block_reconciles_in_core_hours_and_a_weight_not_read_is_said` in `tests/test_live_runner.py`).
+  Old → new: an SU bill was Slurm's billing TRES × elapsed, but Expanse's partitions weigh a core at 3600
+  (`TRESBillingWeights=cpu=3600,mem=1800.00G,node=0`, MAX_TRES) → the billing is divided by the partition's CPU weight,
+  read live at reconciliation over the same login node (`scontrol show partition <p> -o`; `cpu` or `CPU`: Anvil's is
+  `CPU=1.0`); a partition with none (Midway3: billing = CPUs) or one that cannot be read counts 1, and the result's
+  local detail and raw record say which (the public evidence keeps to its allow-list).
+- **The live runner's month ledger is safe to share: every check-and-book and settle under a lock** (`live/runs.py`
+  `Ledger`, `check_and_book`; proof `test_two_workers_booking_at_once_never_lose_an_entry_nor_pass_the_months_cap`,
+  two processes, and `test_the_ledger_is_read_from_disk_every_time_never_trusted_from_memory`). Old → new: the ledger
+  was read once and written back from memory, and the month was checked apart from the booking → each check, booking
+  and settle re-reads `<root>/spend.json` under an exclusive `flock` on `spend.json.lock` and writes it back before the
+  lock goes, the check and the booking in one hold, so two workers can neither drop each other's entry nor both fit
+  under a month that holds room for one. **Format change:** a ledger entry carries an `id` (its sweep, facility, route
+  and a random tag) by which it is settled; entries without one still count.
 - **`HPC_BRIDGE_SSH_CONTROL_DIR` refuses what ssh or a neighbour could turn against it** (`config._named_control_dir`,
   `_unsafe_parent`; proof `tests/test_ssh_control_dir.py`, red on 0ec1ed1 — review of #322). Old → new: a path with
   whitespace, a quote or `%` passed (ssh then split it, refused it, or expanded `%h`… into another dir), the length
