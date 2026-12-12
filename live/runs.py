@@ -1,0 +1,961 @@
+"""The `runs` level (billed, small): stage 2 of the live runner (vault `Planned/Live facility testing.md`, L34-L41).
+
+Per route, after its `connects` level passed in the same sweep, through hpc-bridge's own functions (no model):
+
+1. **The budget, before anything bills.** The route is bound (connect_facility), then ensure_endpoint_up is asked for
+   the block WITHOUT a spend confirmation: hpc-bridge answers `needs_confirmation` with the block's terms (its queue,
+   account, size, walltime, `max_node_hours`, `max_charge` and unit) and provisions nothing. Refused (skipped) when
+   the terms are not the block the maintainer approved, when the worst case in the cap's unit is not known, over the
+   route's cap, or over what is left of its facility's month (MONTHLY_CAP a facility a month, per unit, from the
+   local ledger `<root>/spend.json`), or when the block holds a GPU the facility is not opted in to.
+2. **One small block.** Only then is the budget check recorded for this app (`approve`) and the block's worst case
+   reserved in the ledger; ensure_endpoint_up(confirm_spend=True) is polled until the block is up, within its queue
+   budget (still queued past it: stopped, `runs: queued too long`, skipped); `hostname; nproc` runs on it
+   (run_shell, the compute shape); stop_endpoint releases it — on a personal route a cancel by its job id (hpc-bridge's
+   own release), on a facility route a drain (no cancel exists there: the job id and the user's own cancel command are
+   named).
+3. **Reconcile, once the job has left the queue.** The scheduler's own accounting for that job id (Slurm `sacct -j`,
+   PBS `qstat -x -f`) is read over a login shape — the personal route's own, or, for a facility route (which has none),
+   the same facility's personal route afterwards (`reconcile_later`) — and compared with hpc-bridge's own figure for the
+   block: its session meter on the stop's answer (node-hours), plus, on a facility route, the time the stop said the
+   block may still bill (its idle release), priced at the terms' own rate for the block (the worst case over the
+   node-hours). `verdict`: reconciled when hpc-bridge's figure is at least the scheduler's (UNDER_SLACK_S of the block
+   below it for the scheduler's whole seconds) and at most OVER_REL above it, or OVER_ABS_S of the block; overstated
+   beyond that (a pass, `reconciled: false`); understated a FAILED result (`runs: spend understated`: a product bug).
+   Not read: `reconciled: "unknown"`, with a reason. The spend published is the scheduler's figure, else the worst case.
+4. **Teardown** as connects does: a full teardown on a personal route, a detach on a facility route.
+5. A facility route's pass carries its registry entry's verification block (the facility's metadata before and after
+   the block, unchanged, and what its worker reported), which the runner writes into the checkout's seed to commit.
+
+Rails: every billed call (a spend confirmation, a compute-shape command) is a method of `Billed` that first checks the
+budget passed for that app (`_require_approval`) — tests/test_live_runner.py holds that in the source and at run time;
+every call into hpc-bridge runs under a budget (`connects._within`); a Ctrl-C mid-block stops (or cancels) the block by
+its job id, shielded, and says what may still bill, with its job id and cancel command; the runner never cancels by
+user (`cancel_command`, by job id only). The public result is allow-listed (live.public): its spend, unit and
+reconciled; no account, job id, hostname or accounting text, which stay in the local log.
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import math
+import os
+import re
+import shlex
+import time
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from live import connects, public
+from live.connects import HpcBridge, NoAnswer, Outcome, Target, _within
+from live.manifest import RunsConfig
+
+MONTHLY_CAP = 20.0      # the standing budget (L5): per facility per month, in each unit
+RUNS_CALL_S = 300       # one ensure_endpoint_up call: the terms, or one poll of the block
+QUEUE_POLL_S = 30
+SHELL_CALL_S = 300      # the command on the block, its worker's warm-up included
+STOP_CALL_S = 300       # one stop_endpoint call
+STOP_TRIES = 4
+STOP_POLL_S = 20
+RECONCILE_WAIT_S = 1200   # how long the job may take to leave the queue before its accounting is given up on
+RECONCILE_POLL_S = 60
+META_CALL_S = 60        # the facility endpoint's published metadata (its verification block)
+COMMAND = "hostname; nproc"
+UNDER_SLACK_S = 2.0     # the scheduler counts whole seconds: hpc-bridge's figure may sit this much of the block below
+OVER_REL = 0.25         # ... and at most this much above the scheduler's figure,
+OVER_ABS_S = 120.0      # ... or this much of the block, whichever is larger
+SU_UNITS = ("SU", "billing units")   # a terms' charge read as SU: Slurm's billing units (Anvil, Expanse, Midway3: SU)
+JOB_ID = re.compile(r"^[0-9]{1,12}(\[[0-9]{0,9}\])?(\.[A-Za-z0-9][A-Za-z0-9.-]{0,120})?$")
+SACCT_FIELDS = "JobID,State,ElapsedRaw,NNodes,AllocTRES%300"
+# a Slurm job still in the queue (sacct's State); REQUEUED is an earlier run of a requeued job (-D), ended
+_STILL = frozenset({"PENDING", "RUNNING", "COMPLETING", "CONFIGURING", "SUSPENDED", "RESIZING", "STAGE_OUT",
+                    "SIGNALING", "STOPPED", "REQUEUE_HOLD", "REQUEUE_FED"})
+_EPS = 1e-9
+
+
+# ------------------------------------------------------------------------------------------- the budget check, held
+
+@dataclass(frozen=True)
+class Approval:
+    """A passed budget check: this route's block, its worst case and its cap, in one unit."""
+    facility: str
+    route: str
+    unit: str
+    worst: float
+    cap: float
+
+
+_APPROVED: dict[int, tuple[Any, Approval]] = {}   # id(app) -> (the app, its approval): held until the route ends
+
+
+def approve(app: Any, approval: Approval) -> None:
+    _APPROVED[id(app)] = (app, approval)
+
+
+def approved(app: Any) -> Approval | None:
+    """The passed budget check for this app's block, or None: no billed call may go out for it."""
+    entry = _APPROVED.get(id(app))
+    return entry[1] if entry is not None and entry[0] is app else None
+
+
+def revoke(app: Any) -> None:
+    entry = _APPROVED.get(id(app))
+    if entry is not None and entry[0] is app:
+        del _APPROVED[id(app)]
+
+
+class BudgetNotPassed(RuntimeError):
+    """A billed call for an app whose block no budget check passed: refused before it reaches hpc-bridge."""
+
+
+def _require_approval(app: Any) -> None:
+    if approved(app) is None:
+        raise BudgetNotPassed("a billed call with no budget check passed for this block: refused")
+
+
+class Billed(HpcBridge):
+    """hpc-bridge's functions the runs level adds, looked up when called (a test patches them on hpc_bridge.server):
+    the block's terms (no spend confirmation: nothing provisioned), the block and the command on it — each only behind
+    a passed budget check — the stop, and what hpc-bridge says the block cost."""
+
+    async def terms(self, app: Any, **kw: Any) -> Any:
+        """ensure_endpoint_up without a spend confirmation: `needs_confirmation` with the block's terms."""
+        from hpc_bridge import server
+
+        return await server._ensure_endpoint_up(app, shape="compute", confirm_spend=False, **kw)
+
+    async def start_block(self, app: Any, **kw: Any) -> Any:
+        _require_approval(app)
+        from hpc_bridge import server
+
+        return await server._ensure_endpoint_up(app, shape="compute", confirm_spend=True, **kw)
+
+    async def run_compute(self, app: Any, command: str) -> Any:
+        _require_approval(app)
+        from hpc_bridge import server
+
+        return await server._run_shell(app, command, shape="compute")
+
+    async def stop(self, app: Any) -> Any:
+        from hpc_bridge import server
+
+        return await server._stop_endpoint(app)
+
+    def session_spend(self, app: Any, st: Any) -> tuple[float | None, str | None]:
+        """The session's spend as hpc-bridge states it on an answer (`with_session_spend`: THE place it is set), and
+        its unit (node-hours: the runner sets no charge factor)."""
+        from hpc_bridge.cost import with_session_spend
+
+        st = with_session_spend(app, st)
+        return st.session_spend, st.session_spend_unit
+
+    def left_bound_h(self, app: Any, job: str | None, nodes: int) -> float | None:
+        """The node-hours a facility stop said its block may still bill after it (`LeftBlock.until`: its idle release,
+        or its walltime), or None when it named no end for that job."""
+        from hpc_bridge.meter import base_id
+
+        for b in reversed(getattr(app, "left_blocks", None) or []):
+            if job and b.job and base_id(b.job) == base_id(job):
+                return None if b.until is None else max(0.0, b.until - b.left_at) / 3600 * nodes
+        return None
+
+    def gpu_weight(self, app: Any, queue: str | None) -> float | None:
+        """The billing weight of one GPU on the block's partition (its Slurm TRESBillingWeights), where known."""
+        from hpc_bridge import resources
+
+        shape = resources.shape_of(getattr(app.facility, "partitions", None), queue)
+        w = (shape.billing or {}).get("gpu") if shape is not None else None
+        return float(w) if w else None
+
+    def compute_canary(self, app: Any) -> Any:
+        rt = getattr(app, "shapes", {}).get("compute")
+        return getattr(rt, "last_canary", None)
+
+    async def fingerprint(self, uuid: str) -> dict[str, Any]:
+        """What the facility's multi-user endpoint publishes about itself (registry_reprove.py's fingerprint)."""
+        from globus_compute_sdk import Client
+
+        from hpc_bridge.catalog.entry import facility_fingerprint
+
+        md = await asyncio.to_thread(lambda: Client().get_endpoint_metadata(uuid))
+        return dict(facility_fingerprint(md))
+
+
+# ------------------------------------------------------------------------------------------- the block and its price
+
+@dataclass(frozen=True)
+class Ask:
+    """One route's block as the maintainer approved it: the one account it may charge (L6), its runs block, and what
+    ensure_endpoint_up is sent — the partition (the config's, else the registry route's default), the size as
+    configured, the walltime only where it is not the route's own default (a facility template may fix it)."""
+    account: str
+    cfg: RunsConfig
+    partition: str | None
+    send_walltime: bool
+    gpu_ok: bool
+    later: bool = False            # a facility route whose accounting is read afterwards, over its personal route
+    registry: str | None = None    # a facility route: the entry whose verification block its pass writes
+    mep_uuid: str | None = None    # ... and its endpoint, whose metadata is that block
+
+    def kwargs(self) -> dict[str, Any]:
+        kw = {"account": self.account, "partition": self.partition, "cores": self.cfg.cores, "gpus": self.cfg.gpus,
+              "nodes": self.cfg.nodes, "whole_node": self.cfg.whole_node,
+              "walltime": self.cfg.walltime if self.send_walltime else None}
+        return {k: v for k, v in kw.items() if v is not None}
+
+
+@dataclass(frozen=True)
+class Price:
+    """A block's worst case in the cap's unit, from hpc-bridge's terms, and so its rate: what a node-hour (or a second)
+    of it costs in that unit by hpc-bridge's own pricing."""
+    unit: str
+    worst: float
+    node_hours: float      # the terms' max_node_hours (nodes × walltime)
+    nodes: int
+    gpu_weight: float | None = None
+
+    @property
+    def rate_s(self) -> float:
+        """The block's cost a second it runs, in `unit`."""
+        return self.worst / (self.node_hours / self.nodes * 3600)
+
+    def from_node_hours(self, node_hours: float) -> float:
+        return node_hours * self.worst / self.node_hours
+
+
+def price_of(terms: Any, unit: str, gpu_weight: float | None = None) -> Price | None:
+    """The block's worst case in `unit` from hpc-bridge's terms, or None when they cannot say it (never a guess):
+    - node-hours: `max_node_hours`;
+    - SU: `max_charge` where it is in SU or Slurm's billing units, and the cores it holds × its hours where no memory
+      can raise them (no memory sent, or the partition's share known) — the larger of the two;
+    - GPU-hours: the GPUs it holds × its hours, and its `max_charge` over one GPU's billing weight where that is known
+      (a slice's cores or memory may bill more than its GPU) — the larger.
+    None too when the node-hours are not known (a size the facility decides)."""
+    nh, nodes = getattr(terms, "max_node_hours", None), getattr(terms, "nodes", None)
+    if not nh or nh <= 0 or not nodes:
+        return None
+    charge = terms.max_charge if terms.max_charge is not None and terms.charge_unit in SU_UNITS else None
+    candidates: list[float] = []
+    if unit == "node-hours":
+        candidates = [float(nh)]
+    elif unit == "SU":
+        if charge is not None:
+            candidates.append(float(charge))
+        if terms.cores_per_node and (terms.memory_gb is None or terms.memory_default or terms.memory_share_known):
+            candidates.append(float(terms.cores_per_node) * nh)
+    elif unit == "GPU-hours":
+        if terms.gpus_per_node is None:
+            return None
+        candidates.append(float(terms.gpus_per_node) * nh)
+        if gpu_weight and charge is not None:
+            candidates.append(float(charge) / gpu_weight)
+    if not candidates:
+        return None
+    return Price(unit, max(candidates), float(nh), int(nodes), gpu_weight)
+
+
+def refusal(terms: Any, cfg: RunsConfig, price: Price | None, *, spent: float, gpu_ok: bool) -> str | None:
+    """Why the block may not start (a public kind), or None: a GPU the facility is not opted in to (L5), a worst case
+    not known, over the route's cap, or over what is left of the facility's month (`spent` this month, same unit)."""
+    if (getattr(terms, "gpus_per_node", None) or 0) > 0 and not gpu_ok:
+        return public.NO_GPU
+    if price is None:
+        return public.COST_UNKNOWN
+    if price.worst > cfg.cap.amount + _EPS:
+        return public.OVER_BUDGET
+    if spent + price.worst > MONTHLY_CAP + _EPS:
+        return public.OVER_MONTH
+    return None
+
+
+def _secs(hms: Any) -> int | None:
+    m = re.fullmatch(r"(\d+):(\d{2}):(\d{2})", hms) if isinstance(hms, str) else None
+    return int(m[1]) * 3600 + int(m[2]) * 60 + int(m[3]) if m else None
+
+
+def terms_differ(terms: Any, ask: Ask) -> list[str]:
+    """What of hpc-bridge's terms is not the block the maintainer approved (empty: it is): the account (the one it
+    may charge), the partition, the walltime, and the size as configured."""
+    if terms is None:
+        return ["no terms"]
+    cfg, diff = ask.cfg, []
+    if terms.account != ask.account:
+        diff.append("account")
+    if ask.partition and terms.queue != ask.partition:
+        diff.append("partition")
+    # a walltime not sent and not in the terms is the facility template's own: its cost is then not known (price_of)
+    if (terms.walltime is not None or ask.send_walltime) and _secs(terms.walltime) != _secs(cfg.walltime):
+        diff.append("walltime")
+    if cfg.nodes is not None and terms.nodes != cfg.nodes:
+        diff.append("nodes")
+    if cfg.whole_node is not None and terms.whole_node is not cfg.whole_node:
+        diff.append("whole_node")
+    if cfg.cores is not None and terms.whole_node is not True and (terms.cores_asked or terms.cores_per_node) != \
+            cfg.cores:
+        diff.append("cores")
+    if cfg.gpus is not None and terms.whole_node is not True and (terms.gpus_per_node or 0) != cfg.gpus:
+        diff.append("gpus")
+    return diff
+
+
+def size_words(cfg: RunsConfig) -> str:
+    out = []
+    if cfg.whole_node:
+        out.append("whole node")
+    if cfg.cores:
+        out.append(f"{cfg.cores} core" + ("s" if cfg.cores != 1 else ""))
+    if cfg.gpus:
+        out.append(f"{cfg.gpus} GPU" + ("s" if cfg.gpus != 1 else ""))
+    if cfg.nodes and cfg.nodes != 1:
+        out.append(f"{cfg.nodes} nodes")
+    return ", ".join(out) or "the route's default size"
+
+
+def mask(account: str) -> str:
+    """An account as the terminal shows it: its first character, the rest starred."""
+    return account[:1] + "*" * max(0, len(account) - 1)
+
+
+def cancel_command(scheduler: str | None, job: Any) -> str | None:
+    """The command that cancels ONE job by its id (`scancel <id>`, `qdel <id>`), or None for anything that is not a
+    job id this runner read from hpc-bridge (never a user, never a pattern)."""
+    if not isinstance(job, str) or not JOB_ID.fullmatch(job):
+        return None
+    if scheduler == "slurm":
+        return f"scancel {job}"
+    if scheduler == "pbs":
+        return f"qdel {job}"
+    return None
+
+
+# ------------------------------------------------------------------------------------------- the month's ledger
+
+class LedgerError(RuntimeError):
+    pass
+
+
+class Ledger:
+    """`<root>/spend.json` (local, 0600, never on the branch): every block the runs level started, by facility, month
+    and unit — its worst case, reserved before the block starts, until its spend is known (the scheduler's figure).
+    A month's total counts each block at its spend, else its worst case: never under."""
+
+    def __init__(self, data: dict[str, Any], path: Path | None) -> None:
+        self.data, self.path = data, path
+
+    @classmethod
+    def load(cls, path: Path) -> Ledger:
+        if not path.exists():
+            return cls({"schema": 1, "entries": []}, path)
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            ok = isinstance(data, dict) and isinstance(data.get("entries"), list) and all(
+                isinstance(e, dict) and isinstance(e.get("month"), str) and isinstance(e.get("facility"), str)
+                and isinstance(e.get("unit"), str) and isinstance(e.get("worst"), int | float)
+                and (e.get("spend") is None or isinstance(e.get("spend"), int | float)) for e in data["entries"])
+        except (OSError, ValueError) as exc:
+            raise LedgerError(f"the spend ledger {path} cannot be read ({type(exc).__name__}): fix or remove it — the "
+                              "runs level counts every block in it against its facility's month. Nothing was run.") \
+                from None
+        if not ok:
+            raise LedgerError(f"the spend ledger {path} is not one the runner wrote: fix or remove it. Nothing was "
+                              "run.")
+        return cls(data, path)
+
+    @staticmethod
+    def _counted(e: dict[str, Any]) -> float:
+        return float(e["spend"] if e.get("spend") is not None else e["worst"])
+
+    def month_total(self, facility: str, month: str, unit: str) -> float:
+        return sum(self._counted(e) for e in self.data["entries"]
+                   if (e["facility"], e["month"], e["unit"]) == (facility, month, unit))
+
+    def reserve(self, *, facility: str, route: str, sweep: str, month: str, unit: str, worst: float) -> int:
+        """A block about to start, counted at its worst case (written before the billed call goes out)."""
+        self.data["entries"].append({"month": month, "facility": facility, "route": route, "sweep": sweep,
+                                     "unit": unit, "worst": round(worst, 6), "spend": None})
+        self.save()
+        return len(self.data["entries"]) - 1
+
+    def settle(self, i: int, spend: float | None) -> None:
+        """The block's spend once known (None: not known — it stays at its worst case)."""
+        if spend is not None and 0 <= i < len(self.data["entries"]):
+            self.data["entries"][i]["spend"] = round(spend, 6)
+            self.save()
+
+    def save(self) -> None:
+        if self.path is None:
+            return
+        self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        tmp = self.path.with_name(f".{self.path.name}.{os.getpid()}")
+        tmp.write_text(json.dumps(self.data, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        tmp.chmod(0o600)
+        os.replace(tmp, self.path)
+
+
+# ------------------------------------------------------------------------------------------- the scheduler's record
+
+@dataclass(frozen=True)
+class Run:
+    """One run of the job as the scheduler records it (a requeued job has several)."""
+    elapsed_s: float
+    nodes: float | None
+    billing: float | None    # Slurm's billing TRES: its charge an hour
+    cpus: float | None
+    gpus: float | None
+
+
+@dataclass(frozen=True)
+class Acct:
+    read: bool               # the accounting answered
+    left: bool               # the job has left the queue: its record is final
+    runs: tuple[Run, ...] = ()
+
+
+def _job(job: Any) -> str:
+    if not isinstance(job, str) or not JOB_ID.fullmatch(job):
+        raise ValueError(f"not a job id: {job!r}")
+    return job
+
+
+def accounting_cmd(scheduler: str | None, job: Any) -> str:
+    """The login-shape command that reads the scheduler's own record of ONE job, by its id: Slurm `sacct -j` (every
+    run of it, allocations only: elapsed, nodes, AllocTRES with its billing), PBS `qstat -x -f -F json` (its used
+    walltime and node count), each with its exit code."""
+    from hpc_bridge import meter
+
+    j = shlex.quote(_job(job))
+    if scheduler == "slurm":
+        return f'env TZ=UTC0 sacct -X -D -n -P -j {j} -o {SACCT_FIELDS} 2>&1; echo "HPCB_SACCT_RC=$?"'
+    if scheduler == "pbs":
+        return (f'echo {meter.QSTAT_MARK}; env TZ=UTC0 qstat -x -f -F json {j} 2>/dev/null; echo "HPCB_QSTAT_RC=$?"; '
+                f"echo {meter.END_MARK}")
+    raise ValueError(f"no accounting read for scheduler {scheduler!r}")
+
+
+def _num(text: str) -> float | None:
+    try:
+        return float(text)
+    except ValueError:
+        return None
+
+
+def parse_accounting(scheduler: str | None, job: str, stdout: str) -> Acct:
+    """The job's record from `accounting_cmd`'s output: its runs (that job's rows only), and whether it has left the
+    queue. PBS through hpc-bridge's own reader (meter.parse_pbs: a run is never less than PBS counted)."""
+    from hpc_bridge import meter
+
+    base = meter.base_id(job)
+    if scheduler == "pbs":
+        view = meter.parse_pbs(stdout)
+        if not view.ok:
+            return Acct(False, False)
+        rows = view.rows.get(base) or []
+        return Acct(True, bool(rows) and base not in view.live,
+                    tuple(Run(r.elapsed_s, r.nodes, None, r.cpus, None) for r in rows))
+    m = re.search(r"HPCB_SACCT_RC=(\d+)", stdout)
+    if m is None or m.group(1) != "0":
+        return Acct(False, False)
+    runs: list[Run] = []
+    states: list[str] = []
+    for line in stdout.splitlines():
+        cols = line.split("|")
+        if len(cols) < 5 or not cols[0][:1].isdigit() or meter.base_id(cols[0]) != base:
+            continue
+        tres = cols[4]
+        runs.append(Run(_num(cols[2] or "0") or 0.0, _num(cols[3]) or meter.tres(tres, "node"),
+                        meter.tres(tres, "billing"), meter.tres(tres, "cpu"), meter.tres(tres, "gres/gpu")))
+        states.append((cols[1].split() or ["UNKNOWN"])[0])
+    return Acct(True, bool(runs) and not any(s in _STILL for s in states), tuple(runs))
+
+
+def charge(acct: Acct, unit: str, gpu_weight: float | None = None) -> float | None:
+    """What the scheduler's record says the job cost, in `unit`, over all its runs, or None when it does not say:
+    node-hours, its nodes × elapsed; SU, its billing (Slurm's billing TRES; else its CPUs) × elapsed; GPU-hours, its
+    GPUs × elapsed, or its billing over one GPU's weight where larger."""
+    if not acct.runs:
+        return None
+    total = 0.0
+    for r in acct.runs:
+        h = r.elapsed_s / 3600
+        if unit == "node-hours":
+            if r.nodes is None:
+                return None
+            total += r.nodes * h
+        elif unit == "SU":
+            rate = r.billing if r.billing is not None else r.cpus
+            if rate is None:
+                return None
+            total += rate * h
+        elif unit == "GPU-hours":
+            c = ([r.gpus * h] if r.gpus is not None else []) + (
+                [r.billing / gpu_weight * h] if r.billing is not None and gpu_weight else [])
+            if not c:
+                return None
+            total += max(c)
+        else:
+            return None
+    return total
+
+
+def verdict(hpcb: float, sched: float, rate_s: float) -> str:
+    """How hpc-bridge's figure for the block compares with the scheduler's charge, both in one unit (`rate_s`: the
+    block's cost a second): understated below it (beyond the scheduler's rounding, UNDER_SLACK_S of the block);
+    reconciled up to OVER_REL above it or OVER_ABS_S of the block, whichever is larger; overstated beyond."""
+    if hpcb < sched - UNDER_SLACK_S * rate_s - _EPS:
+        return "understated"
+    if hpcb <= sched + max(OVER_REL * sched, OVER_ABS_S * rate_s) + _EPS:
+        return "reconciled"
+    return "overstated"
+
+
+# ------------------------------------------------------------------------------------------- one route's runs level
+
+@dataclass
+class Ctx:
+    """What every route of a sweep shares at the runs level: the month's ledger, the month and the sweep's id."""
+    ledger: Ledger
+    month: str
+    sweep: str
+
+
+@dataclass
+class Block:
+    """One billed block (local only): its job, its price, hpc-bridge's figure for it (in the price's unit), its ledger
+    entry, whether its command ran (its cost is then the result's), and what its release and teardown said."""
+    facility: str
+    route: str
+    scheduler: str | None
+    job: str | None
+    price: Price
+    hpcb: float | None = None
+    entry: int = -1
+    ran: bool = False
+    tail: list[str] = field(default_factory=list)
+
+
+def settle(o: Outcome, acct: Acct | None, why: str, ledger: Ledger) -> Outcome:
+    """`o`'s block (`o.later`) settled with the scheduler's record `acct` (None: not read, `why`): the ledger takes the
+    scheduler's figure (else the worst case stays); the result publishes its spend (the scheduler's figure, else the
+    worst case: never under) and unit; and a block whose command ran takes the verdict — reconciled, overstated (a
+    pass, `reconciled: false`), understated (FAILED) or unknown — then what its release and teardown said."""
+    blk = o.later
+    if not isinstance(blk, Block):
+        return o
+    o.later = None
+    sched = charge(acct, blk.price.unit, blk.price.gpu_weight) if acct is not None else None
+    if acct is not None and sched is None and not why:
+        why = "no charge in the record"
+    ledger.settle(blk.entry, sched)
+    o.evidence["unit"] = blk.price.unit
+    o.spend = public.spend_value(sched if sched is not None else blk.price.worst)
+    said = (f"hpc-bridge's figure {blk.hpcb if blk.hpcb is None else round(blk.hpcb, 6)}, the scheduler's "
+            f"{sched if sched is None else round(sched, 6)} {blk.price.unit} (worst case {round(blk.price.worst, 6)})")
+    o.raw["reconciliation"] = {"hpc_bridge": blk.hpcb, "scheduler": sched, "unit": blk.price.unit,
+                               "worst": blk.price.worst, "why": why}
+    if not blk.ran:
+        o.detail = f"{o.detail}; {said}".strip("; ")
+        return o
+    failed = False
+    rec: bool | str
+    if sched is None or blk.hpcb is None:
+        why = why or ("no figure from hpc-bridge" if blk.hpcb is None else "no accounting")
+        head, rec = public.runs_unknown(why), "unknown"
+    else:
+        v = verdict(blk.hpcb, sched, blk.price.rate_s)
+        verdicts: dict[str, tuple[str, bool, bool]] = {"reconciled": (public.PASS_RUNS, True, False),
+                                                       "overstated": (public.PASS_RUNS_OVER, False, False),
+                                                       "understated": (public.UNDERSTATED, False, True)}
+        head, rec, failed = verdicts[v]
+        said = f"{said}: {v}"
+    o.reason = public.THEN.join([head, *blk.tail])
+    o.result = "failed" if failed or blk.tail else "pass"
+    o.evidence["reconciled"] = rec
+    o.detail = f"{o.detail}; {said}".strip("; ")
+    return o
+
+
+def _scheduler(app: Any, t: Target) -> str | None:
+    fac = getattr(app, "facility", None)
+    return t.scheduler or getattr(fac, "scheduler", None) or getattr(getattr(fac, "profile", None), "scheduler", None)
+
+
+def _dump(terms: Any) -> Any:
+    dump = getattr(terms, "model_dump", None)
+    return dump(exclude_none=True) if callable(dump) else (str(terms) if terms is not None else None)
+
+
+def _check_terms(st: Any, ask: Ask) -> Outcome | None:
+    """The terms' answer: None when it is the spend question about the block the maintainer approved; else why not."""
+    if st.status != "needs_confirmation":
+        return Outcome("failed", public.runs_answered(st.status), "terms", {"block": _status(st.status)},
+                       connects._short(st.notice, 600))
+    if getattr(st, "_nothing_set", False):   # hpc-bridge refused this call's arguments: these are other terms
+        return Outcome("skipped", public.TERMS_DIFFER, "terms", {}, f"hpc-bridge refused the block's arguments: "
+                       f"{connects._short(st.notice, 600)}")
+    diff = terms_differ(getattr(st, "block", None), ask)
+    if diff:
+        return Outcome("skipped", public.TERMS_DIFFER, "terms", {}, f"hpc-bridge's terms differ from the runs block in "
+                       f"live/facilities.local.yaml: {', '.join(diff)}")
+    return None
+
+
+def _status(s: Any) -> str:
+    return s if isinstance(s, str) and s in public.STATUSES else public.OTHER
+
+
+async def _until_block(api: Any, app: Any, ask: Ask, blk: Block, ev: dict[str, Any], raw: dict[str, Any],
+                       sleep: Callable[[float], Awaitable[Any]], clock: Callable[[], float]) -> Any:
+    """ensure_endpoint_up(confirm_spend=True), polled while the block is queued, within its queue budget; every job
+    id hpc-bridge names is kept (the block's, to read and to cancel it by)."""
+    t0 = clock()
+    polls: list[dict[str, Any]] = []
+    while True:
+        st = await _within(api.start_block(app, **ask.kwargs()), time.monotonic() + RUNS_CALL_S)
+        job = getattr(st, "block_job_id", None)
+        if isinstance(job, str) and JOB_ID.fullmatch(job):
+            blk.job = job
+        polls.append({"status": st.status, "job": job, "notice": connects._short(st.notice, 600)})
+        raw["block"] = polls[-6:]
+        ev["block"] = _status(st.status)
+        if st.status != "provisioning" or clock() - t0 >= ask.cfg.queue_wait_min * 60:
+            return st
+        await sleep(QUEUE_POLL_S)
+
+
+async def _command(api: Any, app: Any, sleep: Callable[[float], Awaitable[Any]], clock: Callable[[], float]) -> Any:
+    t0 = clock()
+    while True:
+        sh = await _within(api.run_compute(app, COMMAND), time.monotonic() + SHELL_CALL_S)
+        if sh.phase != "cold_start" or clock() - t0 > connects.COLD_WAIT_S:
+            return sh
+        await sleep(connects.COLD_POLL_S)
+
+
+async def _stop(api: Any, app: Any, facility: bool, sleep: Callable[[float], Awaitable[Any]]) -> Any:
+    """stop_endpoint until it answers what it can: `down` (a personal route's cancel, confirmed), `draining` on a
+    facility route (final: nothing there can cancel), or a question (never answered unasked)."""
+    st = None
+    for i in range(STOP_TRIES):
+        st = await _within(api.stop(app), time.monotonic() + STOP_CALL_S)
+        if st.status == "down" or st.status == "needs_confirmation" or (facility and st.status == "draining"):
+            return st
+        if i + 1 < STOP_TRIES:
+            await sleep(STOP_POLL_S)
+    return st
+
+
+def _nproc(stdout: str) -> int | None:
+    lines = [ln.strip() for ln in (stdout or "").splitlines() if ln.strip()]
+    return public.count(int(lines[-1])) if lines and lines[-1].isdigit() else None
+
+
+async def _fingerprint(api: Any, uuid: str | None, notes: list[str]) -> dict[str, Any] | None:
+    if not uuid:
+        return None
+    try:
+        return dict(await _within(api.fingerprint(uuid), time.monotonic() + META_CALL_S))
+    except (NoAnswer, Exception) as exc:  # noqa: BLE001 - the verification block is left unwritten, and said
+        notes.append(f"the facility endpoint's metadata could not be read ({type(exc).__name__}): no verification "
+                     "block for it this sweep")
+        return None
+
+
+async def read_accounting(api: Any, app: Any, scheduler: str | None, job: str | None, raw: dict[str, Any],
+                          sleep: Callable[[float], Awaitable[Any]], clock: Callable[[], float],
+                          wait_s: float = RECONCILE_WAIT_S) -> tuple[Acct | None, str]:
+    """The scheduler's record of `job`, read over `app`'s login shape (free) once the job has left the queue, polled
+    for up to `wait_s`: (its record, "") or (None, why not)."""
+    if not job:
+        return None, "no job id"
+    try:
+        cmd = accounting_cmd(scheduler, job)
+    except ValueError:
+        return None, "no accounting"
+    t0 = clock()
+    while True:
+        try:
+            out = await connects._login(api, app, cmd, sleep, clock)
+        except NoAnswer:
+            return None, "accounting failed"
+        raw.setdefault("accounting", []).append(connects._said(out))
+        acct = parse_accounting(scheduler, job, out.stdout or "") if out.phase == "complete" else Acct(False, False)
+        if acct.read and acct.left:
+            return acct, ""
+        if clock() - t0 >= wait_s:
+            return None, "still in the queue" if acct.read else "accounting failed"
+        await sleep(RECONCILE_POLL_S)
+
+
+def _may_bill(t: Target, blk: Block, *, released: bool) -> str:
+    """What a block left after the runner is done with it may still bill, with its job id and the command that ends it
+    (by that id): the terminal's, never published."""
+    cancel = cancel_command(blk.scheduler, blk.job)
+    end = (f" To end it now, on one of {t.facility}'s login nodes: `{cancel}`." if cancel else
+           " Its job id is not known here (a facility endpoint names it once its block is up): list your jobs on one "
+           f"of {t.facility}'s login nodes and cancel the hpc-bridge one by its id.")
+    job = f"job {blk.job}" if blk.job else "its job"
+    if t.kind == "facility":
+        stop = "" if released else " (and its stop did not answer as it should)"
+        return (f"{t.facility} (facility): the block, {job}, bills until the facility releases it — hpc-bridge's stop "
+                f"drains a facility endpoint's block and cannot cancel it{stop}." + end)
+    said = "its release was confirmed" if released else "its release was not confirmed"
+    return f"{t.facility} ({t.route}): the block, {job}, may still bill: {said}." + end
+
+
+async def run_runs(api: Any, t: Target, ask: Ask, ctx: Ctx, *, sleep: Callable[[float], Awaitable[Any]] = asyncio.sleep,
+                   clock: Callable[[], float] = time.monotonic, out: Callable[[str], None] = print) -> Outcome:
+    """The runs level on one route (the module doc): bound, the budget checked, one small block, released, its
+    accounting read (a personal route's; a facility route's later, `reconcile_later`, when `ask.later`), torn down —
+    whatever happened, an interruption included."""
+    app = api.new_app()
+    facility = t.kind == "facility"
+    ev: dict[str, Any] = {}
+    raw: dict[str, Any] = {"target": {"facility": t.facility, "route": t.route, "kind": t.kind},
+                           "ask": {"partition": ask.partition, "cap": str(ask.cfg.cap), "walltime": ask.cfg.walltime}}
+    notes: list[str] = []
+    warnings: list[str] = []
+    step = "connect"
+    outcome: Outcome = Outcome("failed", public.RUNS_NO_ANSWER, step)
+    blk: Block | None = None
+    started = ran = interrupted = False
+    canary: Any = None
+    fp0: dict[str, Any] | None = None
+    acct: Acct | None = None
+    why_acct = ""
+    tail: list[str] = []
+    word = "detach" if facility else "teardown"
+    td: Any = None
+    why_td = ""
+    deadline = time.monotonic() + connects.CONNECT_WAIT_S
+    try:
+        with connects._endpoint_name(t.endpoint_name if t.kind == "brought" else None):
+            try:
+                res = await connects.bring_up(api, app, t, raw, sleep=sleep, clock=clock, deadline=deadline,
+                                              fresh=False)
+                classified = connects._classify(res)
+                if classified is not None:
+                    outcome = classified
+                else:
+                    step = "terms"
+                    st = await _within(api.terms(app, **ask.kwargs()), time.monotonic() + RUNS_CALL_S)
+                    terms = getattr(st, "block", None)
+                    raw["terms"] = {"status": st.status, "notice": st.notice, "block": _dump(terms)}
+                    refused = _check_terms(st, ask)
+                    price = None
+                    if refused is None and terms is not None:
+                        step = "budget"
+                        unit = ask.cfg.cap.unit
+                        price = price_of(terms, unit, api.gpu_weight(app, terms.queue) if unit == "GPU-hours" else None)
+                        spent = ctx.ledger.month_total(t.facility, ctx.month, unit)
+                        kind = refusal(terms, ask.cfg, price, spent=spent, gpu_ok=ask.gpu_ok)
+                        raw["budget"] = {"worst": price.worst if price else None, "cap": str(ask.cfg.cap),
+                                         "month_so_far": spent, "monthly_cap": MONTHLY_CAP}
+                        if kind is not None:
+                            refused = Outcome("skipped", kind, "budget", {}, f"worst case "
+                                              f"{price.worst if price else 'not known'} {unit}; cap {ask.cfg.cap}; "
+                                              f"{spent:g} of {MONTHLY_CAP:g} {unit} spent this month")
+                    if refused is not None or price is None:
+                        outcome = refused or Outcome("skipped", public.COST_UNKNOWN, "budget")
+                    else:
+                        if facility:
+                            fp0 = await _fingerprint(api, ask.mep_uuid, notes)
+                        blk = Block(t.facility, t.route, _scheduler(app, t), None, price)
+                        blk.entry = ctx.ledger.reserve(facility=t.facility, route=t.route, sweep=ctx.sweep,
+                                                       month=ctx.month, unit=price.unit, worst=price.worst)
+                        approve(app, Approval(t.facility, t.route, price.unit, price.worst, ask.cfg.cap.amount))
+                        step, started = "block", True
+                        st = await _until_block(api, app, ask, blk, ev, raw, sleep, clock)
+                        if st.status == "provisioning":
+                            outcome = Outcome("skipped", public.QUEUED_TOO_LONG, "block", {}, f"still queued after "
+                                              f"{ask.cfg.queue_wait_min} min (job {blk.job or 'not named'}): stopped")
+                        elif st.status != "up":
+                            outcome = Outcome("failed", public.runs_answered(st.status), "block", {},
+                                              connects._short(st.notice, 600))
+                        else:
+                            step = "command"
+                            sh = await _command(api, app, sleep, clock)
+                            raw["command"] = connects._said(sh)
+                            canary = api.compute_canary(app)   # read now: a facility stop drops the shape
+                            if not connects._ok(sh):
+                                outcome = Outcome("failed", public.runs_failed(sh.phase, sh.exit_code), "command",
+                                                  {}, connects._short(sh.notice or sh.stdout))
+                            else:
+                                ran = True
+                                if (cpus := _nproc(sh.stdout)) is not None:
+                                    ev["cpus"] = cpus
+                                outcome = Outcome("pass", public.runs_unknown("no accounting"), "accounting")
+            except (asyncio.CancelledError, KeyboardInterrupt) as exc:
+                # Ctrl-C: the sweep's task is cancelled (or a KeyboardInterrupt lands here): the block is stopped
+                # below, then the route torn down, and the sweep stops after it
+                interrupted = True
+                task = asyncio.current_task()
+                if isinstance(exc, asyncio.CancelledError) and task is not None:
+                    task.uncancel()
+                outcome = Outcome("skipped", public.INTERRUPTED, "interrupted", {}, f"interrupted during {step}")
+            except NoAnswer:   # a call that never returned in its budget: the release and teardown still run
+                outcome = (Outcome("failed", public.NOT_UP, "connect", {}, "no answer from hpc-bridge's connect in "
+                                   "time") if step == "connect" else
+                           Outcome("failed", public.RUNS_NO_ANSWER, step, {}, f"no answer from hpc-bridge at {step}"))
+            except Exception as exc:  # noqa: BLE001 - a failure is a result: its kind published, its text kept local
+                outcome = Outcome("failed", public.error(exc), step, {"error": public.class_name(exc)},
+                                  f"{step}: {type(exc).__name__}: {connects._short(exc)}")
+
+            if started and blk is not None:   # the release: every block a billed call may have started
+                rel, why_rel, held = await connects.shielded(
+                    lambda: _stop(api, app, facility, sleep), f"the release of the block on {t.facility} ({t.route})",
+                    out)
+                interrupted = interrupted or held
+                released = _release_said(rel, facility, blk, ev, raw)
+                if not released:
+                    tail.append(public.teardown_error("release", rel) if isinstance(rel, BaseException) else
+                                public.not_confirmed("release", getattr(rel, "status", None)))
+                    raw.setdefault("release", {})["why"] = why_rel
+                blk.hpcb = _hpcb(api, app, rel, blk, facility)
+                if facility or not released:   # a drain as planned is a note; anything else a warning
+                    line = _may_bill(t, blk, released=released)
+                    (notes if facility and released and ran and not interrupted else warnings).append(line)
+                try:
+                    if facility and ran and not interrupted and ask.mep_uuid and fp0 is not None:
+                        fp1 = await _fingerprint(api, ask.mep_uuid, notes)
+                        if fp1 is not None and fp1 != fp0:
+                            notes.append("the facility endpoint's metadata changed during the run: no verification "
+                                         "block for it this sweep (the proof is of neither state)")
+                        elif fp1 is not None:
+                            from live.verification import worker_label
+
+                            outcome.verify = {**fp0, "worker": worker_label(canary)}
+                    if not facility and released and not interrupted:
+                        step = "accounting"
+                        acct, why_acct = await read_accounting(api, app, blk.scheduler, blk.job, raw, sleep, clock)
+                except (asyncio.CancelledError, KeyboardInterrupt) as exc:
+                    interrupted = True
+                    task = asyncio.current_task()
+                    if isinstance(exc, asyncio.CancelledError) and task is not None:
+                        task.uncancel()
+
+            td, why_td, held = await connects.shielded(lambda: connects._teardown(api, app, sleep),
+                                                       f"the {word} of {t.facility} ({t.route})", out)
+            interrupted = interrupted or held
+    finally:
+        revoke(app)
+    done, kind, why_td = connects.teardown_said(word, td, why_td, ev, raw)
+    if not done:
+        tail.append(kind)
+        if not facility:
+            warnings.append(connects._left_running(t, why_td))
+    if interrupted and outcome.result == "pass":
+        outcome = Outcome("skipped", public.INTERRUPTED, "interrupted", outcome.evidence,
+                          "interrupted after the command", verify=None)
+        ran = False
+    outcome.interrupted = interrupted
+    outcome.evidence = {**ev, **outcome.evidence, "step": outcome.step}
+    outcome.raw = {**raw, **outcome.raw}
+    outcome.notes += notes
+    outcome.warnings += warnings
+    if blk is None:
+        if tail:
+            outcome.reason = public.THEN.join([outcome.reason, *tail])
+            outcome.result = "failed" if outcome.result == "pass" else outcome.result
+        return outcome
+    blk.ran, blk.tail = ran, tail
+    outcome.later = blk
+    if not ran:
+        outcome.reason = public.THEN.join([outcome.reason, *tail])
+        if blk.job:
+            outcome.detail = f"{outcome.detail} (job {blk.job})".strip()
+    if facility and ran and ask.later:
+        return outcome   # its accounting is read over the facility's personal route, after it (`reconcile_later`)
+    why = why_acct or ("interrupted" if interrupted else "no login route" if facility else "")
+    return settle(outcome, acct, why, ctx.ledger)
+
+
+def _release_said(st: Any, facility: bool, blk: Block, ev: dict[str, Any], raw: dict[str, Any]) -> bool:
+    """Whether the block's release did what it can: a personal route's stop `down` (its cancel confirmed), a facility
+    route's `draining` (final; it bills until the facility's idle release). The job id it names is kept."""
+    if isinstance(st, BaseException) or st is None:
+        ev["release"] = "error" if isinstance(st, BaseException) else public.OTHER
+        return False
+    job = getattr(st, "block_job_id", None)
+    if not blk.job and isinstance(job, str) and JOB_ID.fullmatch(job):
+        blk.job = job
+    ev["release"] = _status(st.status)
+    raw["release"] = {"status": st.status, "notice": st.notice, "job": job,
+                      "spend_stopped": getattr(st, "spend_stopped", None)}
+    return st.status == "down" or (facility and st.status == "draining")
+
+
+def _hpcb(api: Any, app: Any, st: Any, blk: Block, facility: bool) -> float | None:
+    """hpc-bridge's own figure for the block, in its price's unit: the session's spend on the stop's answer
+    (node-hours: its meter, from the worker's first answer to the release), plus, on a facility route, the node-hours
+    the stop said the block may still bill until the facility releases it; priced at the terms' own rate. None when
+    hpc-bridge gave no figure in node-hours, or named no end for a facility block it left."""
+    if st is None or isinstance(st, BaseException):
+        return None
+    try:
+        value, unit = api.session_spend(app, st)
+    except Exception:  # noqa: BLE001 - no figure: the reconciliation says so
+        return None
+    if unit != "node-hours" or isinstance(value, bool) or not isinstance(value, int | float) or not \
+            math.isfinite(value) or value < 0:
+        return None
+    nh = float(value)
+    if facility:
+        extra = api.left_bound_h(app, blk.job, blk.price.nodes)
+        if extra is None:
+            return None
+        nh += extra
+    return blk.price.from_node_hours(nh)
+
+
+async def reconcile_later(api: Any, t: Target, pending: list[Outcome], ctx: Ctx, *,
+                          sleep: Callable[[float], Awaitable[Any]] = asyncio.sleep,
+                          clock: Callable[[], float] = time.monotonic,
+                          out: Callable[[str], None] = print) -> tuple[list[Outcome], list[str], bool]:
+    """A facility's facility-route blocks (`pending`: outcomes whose block waits, `o.later`), read by job id over
+    the same facility's personal route `t` (a facility endpoint has no login shape): its login node brought up, each
+    job's accounting read once it has left the queue (RECONCILE_WAIT_S for all), torn down; each block settled.
+    Returns (the settled outcomes, warnings, whether it was interrupted)."""
+    results: list[tuple[Acct | None, str]] = []
+    warnings: list[str] = []
+    interrupted = False
+    raw: dict[str, Any] = {"over": {"facility": t.facility, "route": t.route}}
+    if not any(isinstance(o.later, Block) and o.later.job for o in pending):
+        return [settle(o, None, "no job id", ctx.ledger) for o in pending], warnings, False
+    app = api.new_app()
+    deadline = time.monotonic() + connects.CONNECT_WAIT_S
+    td: Any = None
+    why_td = ""
+    with connects._endpoint_name(t.endpoint_name if t.kind == "brought" else None):
+        try:
+            res = await connects.bring_up(api, app, t, raw, sleep=sleep, clock=clock, deadline=deadline, fresh=False)
+            if connects._classify(res) is not None:
+                results = [(None, "no login route")] * len(pending)
+            else:
+                t0 = clock()
+                for o in pending:
+                    blk = o.later
+                    left = max(0.0, RECONCILE_WAIT_S - (clock() - t0))
+                    results.append(await read_accounting(api, app, blk.scheduler, blk.job, raw, sleep, clock,
+                                                         wait_s=left))
+        except (asyncio.CancelledError, KeyboardInterrupt) as exc:
+            interrupted = True
+            task = asyncio.current_task()
+            if isinstance(exc, asyncio.CancelledError) and task is not None:
+                task.uncancel()
+        except (NoAnswer, Exception) as exc:  # noqa: BLE001 - not read: each block says so
+            raw["error"] = f"{type(exc).__name__}: {connects._short(exc, 300)}"
+        results += [(None, "interrupted" if interrupted else "accounting failed")] * (len(pending) - len(results))
+        td, why_td, held = await connects.shielded(lambda: connects._teardown(api, app, sleep),
+                                                   f"the teardown of {t.facility} ({t.route}), after reading the "
+                                                   "accounting", out)
+        interrupted = interrupted or held
+    done, _kind, why_td = connects.teardown_said("teardown", td, why_td, {}, raw)
+    if not done:
+        warnings.append(connects._left_running(t, why_td))
+    settled = []
+    for o, (acct, why) in zip(pending, results, strict=True):
+        o.raw["read_over"] = raw
+        settled.append(settle(o, acct, why, ctx.ledger))
+    return settled, warnings, interrupted

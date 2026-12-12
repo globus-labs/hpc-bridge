@@ -1,6 +1,7 @@
-"""A live facility sweep, stage 1: the `connects` level (free) on every route of every facility the manifest lists.
+"""A live facility sweep: the `connects` level (free) on every route of every facility the manifest lists, and, with
+`--level runs`, then the `runs` level (billed, small: live/runs.py) on each route whose connects passed.
 
-    python -m live.run [--only crux,anvil] [--level connects] [--push] [--dry-run]
+    python -m live.run [--only crux,anvil] [--level connects|runs] [--push] [--dry-run]
     python -m live.run --apply <root>/results/<sweep>.json [--push]     # publish a sweep's kept results later
 
 1. The plan, from `live/facilities.yaml` (public) and `live/facilities.local.yaml` (yours, gitignored).
@@ -9,21 +10,27 @@
    connection not yet open is listed with the line to run in your own terminal, and the runner waits for you. One
    still closed is `skipped`.
 3. One clock reading (UTC): the sweep's id and every result's date.
-4. Each route: `connects` through hpc-bridge's own functions (live/connects.py), ending in a teardown. Ctrl-C stops the
-   sweep after the route in flight, whose teardown still runs (further Ctrl-C held off until it ends).
+4. Each route: `connects` through hpc-bridge's own functions (live/connects.py), ending in a teardown; at `--level
+   runs`, then its runs level (live/runs.py): the budget checked against hpc-bridge's own terms, the route's cap and
+   the facility's month (`<root>/spend.json`) before anything bills, one small block, `hostname; nproc`, released, its
+   cost reconciled with the scheduler's own record (a facility route's over its personal route, once that has run),
+   torn down. Ctrl-C stops the sweep after the route in flight, whose block is stopped and whose teardown still runs
+   (further Ctrl-C held off until they end). A facility route's runs pass writes its registry entry's verification
+   block into this checkout's seed: a file to commit (never committed here).
 5. The results: built from an allow-list (live/public.py), kept in `<root>/results/` whatever happens next, put on
    top of origin's `facility-status` (the source of truth: the worktree is reset to it, so a result removed there stays
    removed and the commit fast-forwards whatever the daily re-colour pushed; the later sweep wins), every generated file
    rebuilt from the documents, checked file by file against the allow-list, committed, and pushed only with `--push`
    (never forced).
 
-`--dry-run` prints the plan and the sign-in list and touches nothing remote. Everything the runner keeps is under
+`--dry-run` prints the plan (at `--level runs`, each route's partition, size, walltime, account masked and cap) and
+the sign-in list, and touches nothing remote. Everything the runner keeps is under
 `<root>` (default: your user cache's `hpcb-live`; HPC_BRIDGE_LIVE_DIR or --root; never inside ~/.hpc-bridge):
 hpc-bridge's state for the sweep (HPC_BRIDGE_STATE_DIR=<root>/state) and plugin data (CLAUDE_PLUGIN_DATA=
 <root>/plugin-data: the registry's cache), the branch's worktree, each sweep's results and its raw log (local only,
-scrubbed, 0600). Its SSH sockets alone are yours: HPC_BRIDGE_SSH_CONTROL_DIR=~/.hpc-bridge/cm (--ssh-control-dir),
-the masters your ssh config keeps for your MFA facilities, shared (hpc-bridge from before PR #322 ignores the setting).
-Nothing here bills: `runs` and `full` are stage 2.
+scrubbed, 0600), and the month's spend ledger (`spend.json`, 0600). Its SSH sockets alone are yours:
+HPC_BRIDGE_SSH_CONTROL_DIR=~/.hpc-bridge/cm (--ssh-control-dir), the masters your ssh config keeps for your MFA
+facilities, shared (hpc-bridge from before PR #322 ignores the setting). `connects` never bills; `full` is not built.
 
 Exit: 0 all passed or skipped; 1 a failure among the results; 2 nothing run (a refusal); 3 the allow-list refused the
 public files (nothing committed); 4 git failed after the sweep (the results kept in <root>/results); 130 interrupted.
@@ -46,19 +53,21 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from live import branch, connects, manifest, public, scrub, signin, status
+from live import branch, connects, manifest, public, runs, scrub, signin, status, verification
 from live.connects import HpcBridge, Outcome, Target
-from live.manifest import Facility, Local, ManifestError, Route
+from live.manifest import Facility, Local, LocalFacility, ManifestError, Route
 
 CHECKOUT = Path(__file__).resolve().parents[1]   # the code under test: its version and commit
 REPO = CHECKOUT                                  # the repository whose facility-status the runner writes
-BUILT_LEVELS = ("connects",)
+SEED_DIR = verification.SEED_DIR                 # the checkout's registry seed: a facility route's runs pass writes it
+BUILT_LEVELS = ("connects", "runs")
 # a process-wide binding, name, host, login, key, path or catalog would redirect what the runner connects or where
-# it keeps things (registry_reprove.py pops the first five)
+# it keeps things (registry_reprove.py pops the first five); a charge factor would price hpc-bridge's meter in another
+# unit than the node-hours the runs level reconciles
 OVERRIDES = ("HPC_BRIDGE_ENDPOINT_ID", "HPC_BRIDGE_ENDPOINT_NAME", "HPC_BRIDGE_MACHINE", "HPC_BRIDGE_ACCOUNT",
              "HPC_BRIDGE_SSH_HOST", "HPC_BRIDGE_ROUTE", "HPC_BRIDGE_PARTITION", "HPC_BRIDGE_SSH_CONTROL_PERSIST",
              "HPC_BRIDGE_SSH_USER", "HPC_BRIDGE_SSH_KEY", "HPC_BRIDGE_SCRATCH", "HPC_BRIDGE_REMOTE_VENV",
-             "HPC_BRIDGE_CATALOG_FILE")
+             "HPC_BRIDGE_CATALOG_FILE", "HPC_BRIDGE_CHARGE_FACTOR")
 EXIT_OK, EXIT_FAILED, EXIT_REFUSED, EXIT_PUBLIC, EXIT_GIT, EXIT_INTERRUPTED = 0, 1, 2, 3, 4, 130
 
 
@@ -137,8 +146,9 @@ class Planned:
     facility: Facility
     route: Route
     level: str
-    target: Target
-    skip: str | None = None   # a public kind (public.PAUSED, public.NO_HOST) when it is not run
+    target: Target            # one per route, shared by its levels (a brought cluster's scheduler, once probed)
+    skip: str | None = None   # a public kind (public.PAUSED, public.NO_HOST, public.NO_ACCOUNT …) when it is not run
+    ask: runs.Ask | None = None   # the runs level: the block the maintainer approved for this route
 
     @property
     def label(self) -> str:
@@ -153,21 +163,42 @@ class Progress:
     interrupted: bool = False
 
 
+def _ask(f: Facility, r: Route, mine: LocalFacility, entries: dict[str, Any]) -> tuple[runs.Ask | None, str | None]:
+    """The runs block the maintainer approved for this route (the local file's account and runs block; the partition
+    and the walltime's default from the registry route's defaults), or why there is none (a public kind)."""
+    account, cfg = mine.accounts.get(r.name), mine.runs.get(r.name)
+    if not account:
+        return None, public.NO_ACCOUNT
+    if cfg is None:
+        return None, public.NOT_CONFIGURED
+    partition, send_walltime, mep = cfg.partition, True, None
+    if f.registry is not None:
+        route = entries[f.registry].route(r.name)
+        partition = cfg.partition or route.defaults.partition
+        send_walltime = runs._secs(cfg.walltime) != runs._secs(route.defaults.walltime)
+        mep = route.compute_mep_uuid if r.name == "facility" else None
+    facility = r.name == "facility"
+    return runs.Ask(account=account, cfg=cfg, partition=partition, send_walltime=send_walltime, gpu_ok=mine.gpu,
+                    later=facility and f.route("personal") is not None,
+                    registry=f.registry if facility else None, mep_uuid=mep), None
+
+
 def build_plan(facilities: Sequence[Facility], local: Local, *, level: str,
                entries: dict[str, Any]) -> list[Planned]:
-    """One step per facility, route and level, the facility route first (it needs no SSH)."""
+    """One step per facility, route and level up to `level` (each the facility applies), the facility route first (it
+    needs no SSH), each route's connects before its runs."""
     from hpc_bridge.catalog.parsers import PARSERS
 
+    levels = [lv for lv in BUILT_LEVELS if status.LEVELS.index(lv) <= status.LEVELS.index(level)]
     plan = []
     for f in facilities:
-        if level not in f.levels:
-            continue
         mine = local.get(f.id)
         for r in f.routes:
             skip = public.PAUSED if f.paused else None
             if r.name == "facility":
                 entry = entries[str(f.registry)].route("facility")
-                t = Target(f.id, r.name, "facility", connect_as=entry.id, entry=entry)
+                t = Target(f.id, r.name, "facility", connect_as=entry.id, entry=entry,
+                           scheduler=entry.compute.scheduler)
             elif f.registry is not None:
                 base = entries[f.registry].route("personal")
                 name = connects.runner_endpoint_name(base.id)
@@ -181,8 +212,20 @@ def build_plan(facilities: Sequence[Facility], local: Local, *, level: str,
                            endpoint_name=connects.runner_endpoint_name(f.id), details=dict(f.details))
                 if not mine.ssh_host and not skip:
                     skip = public.NO_HOST
-            plan.append(Planned(f, r, level, t, skip))
+            for lv in levels:
+                if lv not in f.levels:
+                    continue
+                if lv == "connects":
+                    plan.append(Planned(f, r, lv, t, skip))
+                    continue
+                ask, why = _ask(f, r, mine, entries)
+                plan.append(Planned(f, r, lv, t, skip or why, ask=ask))
     return plan
+
+
+_SKIP_WORDS = {public.NO_HOST: "no ssh_host for it in live/facilities.local.yaml",
+               public.NO_ACCOUNT: "no account for this route in live/facilities.local.yaml",
+               public.NOT_CONFIGURED: "no runs block for this route in live/facilities.local.yaml"}
 
 
 def describe(p: Planned) -> str:
@@ -190,7 +233,12 @@ def describe(p: Planned) -> str:
     if p.skip == public.PAUSED:
         return f"{head} skipped: paused: {p.facility.paused}"
     if p.skip:
-        return f"{head} skipped: no ssh_host for it in live/facilities.local.yaml"
+        return f"{head} skipped: {_SKIP_WORDS.get(p.skip, p.skip)}"
+    if p.level == "runs" and p.ask is not None:
+        a = p.ask
+        part = a.partition or "the probe's default partition"
+        return (f"{head} {part}, {runs.size_words(a.cfg)}, {a.cfg.walltime}, account {runs.mask(a.account)}, cap "
+                f"{a.cfg.cap}: one small billed block, `{runs.COMMAND}`, released, its cost reconciled")
     if p.target.kind == "facility":
         return f"{head} attach to the facility's endpoint, then detach (zero SSH)"
     how = "probe, confirm, " if p.target.kind == "brought" else ""
@@ -201,7 +249,9 @@ def mfa_hosts(plan: Sequence[Planned]) -> dict[str, list[str]]:
     hosts: dict[str, list[str]] = {}
     for p in plan:
         if not p.skip and p.route.sign_in == "mfa" and p.target.host:
-            hosts.setdefault(p.target.host, []).append(p.label)
+            labels = hosts.setdefault(p.target.host, [])
+            if p.label not in labels:
+                labels.append(p.label)
     return hosts
 
 
@@ -247,39 +297,115 @@ def commit_sha() -> str:
     return out.stdout.strip() if out.returncode == 0 else ""
 
 
+def _say(p: Planned, o: Outcome, scrubber: scrub.Scrubber, out: Callable[[str], None], *, extras: bool = True) -> None:
+    """One route and level's result at the terminal (scrubbed), with its notes and warnings (`extras`)."""
+    if o.later is not None:
+        out(f"{p.label} {p.level}: the block ran; its cost is read by its job id over {p.facility.id}'s personal "
+            "route, once that has run")
+    else:
+        said = f" ({scrubber.text(o.detail)[:300]})" if o.detail else ""
+        cost = f" [spend {o.spend:g} {o.evidence['unit']}]" if p.level == "runs" and "unit" in o.evidence else ""
+        out(f"{p.label} {p.level}: {o.result.upper()}, {o.reason}{cost}{said}")
+    for n in o.notes if extras else ():
+        out(f"NOTE: {n}")
+    for w in o.warnings if extras else ():
+        out(f"WARNING: {w}")
+
+
 async def sweep(plan: Sequence[Planned], api: Any, *, closed: set[str], progress: Progress,
-                scrubber: scrub.Scrubber, out: Callable[[str], None] = print) -> None:
-    for p in plan:
+                scrubber: scrub.Scrubber, out: Callable[[str], None] = print, ctx: runs.Ctx | None = None) -> None:
+    """Each planned step in order: a route's runs level only after its connects passed in this sweep; once a
+    facility's last step is done, its facility route's block (if one ran) is read over its personal route."""
+    passed: set[tuple[str, str]] = set()
+    for i, p in enumerate(plan):
         progress.current = p
         if p.skip:
             o = Outcome("skipped", p.skip, "plan")
         elif p.route.sign_in == "mfa" and p.target.host in closed:
             o = Outcome("skipped", public.NOT_SIGNED_IN, "sign-in")
+        elif p.level == "runs" and (p.facility.id, p.route.name) not in passed:
+            o = Outcome("skipped", public.CONNECTS_FIRST, "plan")
+        elif p.level == "runs" and p.ask is not None and ctx is not None:
+            out(f"{p.label} runs: running (billed: at most {p.ask.cfg.cap})")
+            o = await runs.run_runs(api, p.target, p.ask, ctx, out=out)
         else:
             out(f"{p.label} {p.level}: running")
             o = await connects.run_connects(api, p.target, out=out)
+        if p.level == "connects" and o.result == "pass":
+            passed.add((p.facility.id, p.route.name))
         progress.done.append((p, o))
         progress.current = None
-        said = f" ({scrubber.text(o.detail)[:300]})" if o.detail else ""
-        out(f"{p.label} {p.level}: {o.result.upper()}, {o.reason}{said}")
-        for w in o.warnings:
-            out(f"WARNING: {w}")
+        _say(p, o, scrubber, out)
         if o.interrupted:
+            progress.interrupted = True
+            out("Interrupted: the sweep stops here; the rest is not run.")
+            return
+        last_of_facility = i + 1 == len(plan) or plan[i + 1].facility.id != p.facility.id
+        if ctx is not None and last_of_facility and await _read_later(p.facility, plan, progress, passed, api, ctx,
+                                                                      scrubber, out):
             progress.interrupted = True
             out("Interrupted: the sweep stops here; the rest is not run.")
             return
 
 
+async def _read_later(f: Facility, plan: Sequence[Planned], progress: Progress, passed: set[tuple[str, str]],
+                      api: Any, ctx: runs.Ctx, scrubber: scrub.Scrubber, out: Callable[[str], None]) -> bool:
+    """A facility route's block whose accounting waits (`o.later`) read over the same facility's personal route, once
+    that has run (its connects passed: SSH works); without one, settled as not read. True when interrupted."""
+    pending = [i for i, (q, o) in enumerate(progress.done) if q.facility.id == f.id and o.later is not None]
+    if not pending:
+        return False
+    per = next((q for q in plan if q.facility.id == f.id and q.route.name == "personal" and q.level == "connects"),
+               None)
+    interrupted = False
+    if per is None or (f.id, "personal") not in passed:
+        settled = [runs.settle(progress.done[i][1], None, "no login route", ctx.ledger) for i in pending]
+    else:
+        out(f"{f.id}: reading the facility route's block's accounting over the personal route")
+        settled, warnings, interrupted = await runs.reconcile_later(api, per.target, [progress.done[i][1]
+                                                                                      for i in pending], ctx, out=out)
+        for w in warnings:
+            out(f"WARNING: {w}")
+    for i, o in zip(pending, settled, strict=True):
+        q = progress.done[i][0]
+        progress.done[i] = (q, o)
+        _say(q, o, scrubber, out, extras=False)   # its notes and warnings were said when its block ran
+    return interrupted
+
+
 def record(p: Planned, o: Outcome, *, now: dt.datetime, sweep_id: str, ver: str, sha: str) -> dict[str, Any]:
-    """One result as it is published: built from allow-listed fields alone (the reason a kind, the evidence strict).
-    Nothing at this level is billed: spend 0."""
-    res: dict[str, Any] = {"result": o.result, "date": now.date().isoformat(), "sweep": sweep_id, "spend": 0,
+    """One result as it is published: built from allow-listed fields alone (the reason a kind, the evidence strict,
+    the spend a number: a runs level's, the connects level's 0)."""
+    spend: float | int = public.spend_value(o.spend) if o.spend else 0
+    res: dict[str, Any] = {"result": o.result, "date": now.date().isoformat(), "sweep": sweep_id, "spend": spend,
                            "reason": o.reason, "evidence": dict(o.evidence)}
     if public.version(ver):
         res["version"] = ver
     if public.COMMIT.fullmatch(sha or ""):
         res["commit"] = sha
     return {"facility": p.facility.id, "route": p.route.name, "level": p.level, "result": res}
+
+
+def write_verifications(done: Sequence[tuple[Planned, Outcome]], on: dt.date,
+                        out: Callable[[str], None] = print) -> list[Path]:
+    """Each facility route's runs pass writes its registry entry's verification block into this checkout's seed
+    (SEED_DIR), as agentic/registry_reprove.py does: a file to commit (and ingest), never committed here."""
+    written = []
+    for p, o in done:
+        if p.level != "runs" or p.route.name != "facility" or o.result != "pass" or not o.verify:
+            continue
+        registry = p.facility.registry
+        if registry is None:
+            continue
+        try:
+            path = verification.write(registry, o.verify, on, SEED_DIR)
+        except (OSError, ValueError, SystemExit) as exc:
+            out(f"registry: {registry}'s verification block was not written ({exc}).")
+            continue
+        written.append(path)
+        out(f"registry: {path} now holds {registry}'s verification block (its facility route passed runs): review and "
+            "commit it, then ingest the seed. Nothing was committed.")
+    return written
 
 
 def _safe(sweep_id: str) -> str:
@@ -305,7 +431,7 @@ def write_log(root: Path, sweep_id: str, done: Sequence[tuple[Planned, Outcome]]
     for p, o in done:
         _write_private(d / f"{p.facility.id}-{p.route.name}-{p.level}.json", json.dumps(scrubber.obj(
             {"result": o.result, "reason": o.reason, "step": o.step, "evidence": o.evidence, "detail": o.detail,
-             "raw": o.raw, "warnings": o.warnings}), indent=2, default=str))
+             "spend": o.spend, "raw": o.raw, "notes": o.notes, "warnings": o.warnings}), indent=2, default=str))
     return d
 
 
@@ -554,7 +680,8 @@ def _parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(prog="python -m live.run", description=(__doc__ or "").split("\n\n")[0])
     ap.add_argument("--only", default="", help="facility ids, comma-separated (default: every facility)")
     ap.add_argument("--level", default="connects", choices=("connects", "runs", "full"),
-                    help="the deepest level to run (stage 1 builds connects only)")
+                    help="the deepest level to run: connects (free), or runs (billed, small: each route's runs block "
+                         "in live/facilities.local.yaml, within its cap); full is not built yet")
     where = ap.add_mutually_exclusive_group()
     where.add_argument("--push", action="store_true", help="push facility-status at the end (a fast-forward)")
     where.add_argument("--results", type=Path, default=None,
@@ -586,8 +713,7 @@ def main(argv: list[str] | None = None, *, ask: Callable[[str], str] = input,
          clock: Callable[[], dt.datetime] = _utcnow, api: Any = None) -> int:
     a = _parser().parse_args(argv)
     if a.level not in BUILT_LEVELS:
-        print(f"--level {a.level}: not built yet: stage 1 runs `connects` only (free); `runs` and `full` bill, and "
-              "come with stage 2.")
+        print(f"--level `{a.level}`: not built yet: the runner runs `connects` (free) and `runs` (billed, small).")
         return EXIT_REFUSED
     root = (a.root or default_root()).expanduser().resolve()
     if inside_own_state(root):
@@ -622,9 +748,20 @@ def main(argv: list[str] | None = None, *, ask: Callable[[str], str] = input,
         return EXIT_REFUSED
     chosen = [f for f in facilities if not only or f.id in only]
     plan = build_plan(chosen, local, level=a.level, entries=entries)
+    ledger = None
+    if a.level == "runs":   # before anything remote: a ledger that cannot be read stops the sweep
+        try:
+            ledger = runs.Ledger.load(root / "spend.json")
+        except runs.LedgerError as exc:
+            print(exc)
+            return EXIT_REFUSED
     print(f"hpc-bridge live sweep: level {a.level}; the runner's dir {root}")
     for p in plan:
         print(describe(p))
+    if ledger is not None:
+        print(f"Each block's worst case comes from hpc-bridge's own terms when it runs: a route over its cap, or over "
+              f"{runs.MONTHLY_CAP:g} in its facility's month (the ledger {root / 'spend.json'}), is skipped before "
+              "anything bills.")
     try:
         cd = signin.hpcb_control_dir()
     except ValueError as exc:   # hpc-bridge's own check of HPC_BRIDGE_SSH_CONTROL_DIR (#322)
@@ -668,18 +805,28 @@ def main(argv: list[str] | None = None, *, ask: Callable[[str], str] = input,
     print(f"sweep {sweep_id} (UTC)")
     scrubber = build_scrubber(facilities, local, plan, entries)
     progress = Progress()
+    ctx = runs.Ctx(ledger, now.strftime("%Y-%m"), sweep_id) if ledger is not None else None
     try:
-        asyncio.run(sweep(plan, api or HpcBridge(), closed=closed, progress=progress, scrubber=scrubber))
+        asyncio.run(sweep(plan, api or (runs.Billed() if ctx is not None else HpcBridge()), closed=closed,
+                          progress=progress, scrubber=scrubber, ctx=ctx))
     except KeyboardInterrupt:   # one that escaped the route's own handling: what finished is kept
         progress.interrupted = True
         current = progress.current
         if current is not None:
             warn = ([connects._left_running(current.target, "the sweep was interrupted while it ran")]
                     if current.target.kind != "facility" else [])
+            if current.level == "runs":
+                warn.append(f"{current.label}: its runs block may have started and may still bill: list your jobs on "
+                            f"a {current.facility.id} login node and cancel the hpc-bridge one by its job id.")
             progress.done.append((current, Outcome("skipped", public.INTERRUPTED, "interrupted", {}, "interrupted",
                                                    warnings=warn, interrupted=True)))
             for w in warn:
                 print(f"WARNING: {w}")
+    if ctx is not None:   # a facility route's block whose accounting was never read: settled as not read
+        for i, (q, o) in enumerate(progress.done):
+            if o.later is not None:
+                progress.done[i] = (q, runs.settle(o, None, "interrupted", ctx.ledger))
+        write_verifications(progress.done, now.date())
     # the runner's own SIGINT held while the results are written; the terminal left as the maintainer has it, since
     # git runs here and may need it (a passphrase, a host key, pinentry: review round 4)
     with connects.hold_interrupts("writing the sweep's results", terminal=False):

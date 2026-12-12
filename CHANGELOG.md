@@ -25,6 +25,29 @@ installed plugin only when that version changes); git tags mark releases.
   date (the results are kept).
 
 ### Added
+- **The live runner's billed `runs` level: one small block per route, its cost reconciled with the scheduler's own
+  record** (vault `Planned/Live facility testing.md`, decisions L34–L41; `live/runs.py`, `live/verification.py`,
+  `live/run.py`, `live/connects.py`, `live/public.py`, `live/status.py`, `live/manifest.py`,
+  `live/facilities.local.example.yaml`, `agentic/registry_reprove.py`; proof `tests/test_live_runner.py`, red on
+  ab333d9). Old → new: `python -m live.run --level runs` was refused ("stage 1 runs connects only") → after each
+  route's `connects` passes, its runs level: hpc-bridge's own terms for the block (ensure_endpoint_up without a spend
+  confirmation) checked against the route's cap (the local file's new `runs:` block per route: partition, size,
+  walltime, `cap` in SU, GPU-hours or node-hours, at most 2) and the facility's month (20 a facility a month, per
+  unit, in a local ledger `<root>/spend.json`) BEFORE anything bills; one block within a queue budget (default 30
+  min; past it, stopped — cancelled by its job id on a personal route — and skipped); `hostname; nproc` on it; the
+  release; the scheduler's own accounting for that job id (`sacct -j` / `qstat -x -f`) read over a login shape (a
+  facility route's over the same facility's personal route, afterwards) and reconciled with hpc-bridge's own figure
+  (its session meter on the stop's answer, plus a facility block's stated idle tail, at the terms' own rate):
+  `reconciled` true within 25 % or 2 minutes of the block above the scheduler's figure, false (a pass) beyond, and an
+  understatement a FAILED result, `runs: spend understated`. A facility route's pass writes its registry entry's
+  `verification` block into the checkout's seed, to commit (registry_reprove.py now takes the seed edit from
+  `live/verification.py`). Every billed call goes through a method that first checks the budget passed for that app,
+  held at run time and in the source; Ctrl-C mid-block stops the block and names what may still bill with its job id
+  and cancel command; the runner never cancels by user. `--dry-run` at `--level runs` prints each route's partition,
+  size, walltime, account (masked) and cap. **Format change:** a runs result publishes `spend` (now a strict number,
+  at most four decimals), and `unit` and `reconciled` in its evidence; STATUS.md's runs rows say whether the cost
+  matched. `HPC_BRIDGE_CHARGE_FACTOR` is dropped from the runner's environment, so hpc-bridge's meter reads in
+  node-hours.
 - **NERSC Perlmutter, ALCF Aurora and ALCF Sophia join the registry seeds, each with one route: your own endpoint
   over SSH** (`src/hpc_bridge/catalog/seed/nersc-perlmutter.yaml`, `alcf-aurora.yaml`, `alcf-sophia.yaml`; proofs
   `test_the_{perlmutter,aurora,sophia}_seed_offers_a_personal_route_proven_live_on_2026_12_11` in

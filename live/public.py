@@ -4,6 +4,10 @@ its evidence holds only the keys below with values that match each one's strict 
 `^\\d+(\\.\\d+){0,2}$`, counts as ints, phases and statuses from hpc-bridge's own literals), and nothing hpc-bridge or
 a facility printed is ever copied in. What it said stays in the runner's local logs.
 
+A runs level (stage 2) adds three fields: the result's `spend` (a number, at most four decimals: `spend_ok`), its
+`unit` (the route's cap's: SU, GPU-hours or node-hours) and `reconciled` (true, false or "unknown") in its evidence.
+No account, job id, hostname or accounting text is ever published: they stay in the local log.
+
 The text a facility document carries besides its results — its name, short name and `org`, and each route's needs
 line (`NEEDS`: one line, no markup, address, path or link) — comes from the committed manifest, which a review reads;
 given the manifest's lines, `check_tree` requires every needs line published to be the manifest's own.
@@ -16,6 +20,7 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+import math
 import re
 from collections.abc import Mapping
 from pathlib import Path
@@ -42,10 +47,14 @@ SHELL_PHASES = frozenset({"complete", "cold_start", "failed", "needs_confirmatio
 STATUSES = frozenset({"up", "provisioning", "down", "needs_confirmation", "needs_account", "draining", "tearing_down",
                       "refused", "error", OTHER})
 STEPS = frozenset({"plan", "sign-in", "connect", "login", "versions", "scheduler", "allocations", "teardown",
-                   "detach", "interrupted"})
+                   "detach", "interrupted",
+                   # the runs level's (stage 2)
+                   "terms", "budget", "block", "command", "release", "accounting"})
 SCHEDULERS = frozenset({"slurm", "pbs"})
-TEARDOWN_WORDS = ("teardown", "detach")
+TAIL_WORDS = ("release", "teardown", "detach")   # what may follow a kind: the block's release, then the teardown
 CHECK_STEPS = ("versions", "scheduler", "allocations")
+UNITS = frozenset(status.UNITS)   # what a runs level's spend counts: the route's cap's unit
+RECONCILED = (True, False, "unknown")
 
 # the reasons: fixed kinds, or one of the patterns below with a bounded parameter
 PASS_FACILITY = "attached; detached"
@@ -62,14 +71,36 @@ UNREACHABLE = "ssh: cannot reach"
 TIMED_OUT = "ssh: timed out"
 OFFLINE = "connect: endpoint offline"
 LOGIN_NO_ANSWER = "login: no answer in time"   # a login-node check that never returned (connects.LOGIN_CALL_S)
+# the runs level (stage 2): a block that ran its command, and how its cost compared with the scheduler's own record
+PASS_RUNS = "runs: ran a command; spend reconciled"
+PASS_RUNS_OVER = "runs: ran a command; spend overstated"      # above the scheduler's figure, beyond the tolerance
+UNKNOWN_WHY = frozenset({"no accounting", "accounting failed", "still in the queue", "no job id",
+                         "no figure from hpc-bridge", "no charge in the record", "no login route", "interrupted"})
+UNDERSTATED = "runs: spend understated"   # hpc-bridge's figure below the scheduler's: a product bug (failed)
+# refused before anything bills (skipped)
+OVER_BUDGET = "runs: over budget"                 # the worst case over the route's cap
+OVER_MONTH = "runs: over the monthly cap"         # ... or over what is left of the facility's month
+NO_ACCOUNT = "runs: no account"
+NOT_CONFIGURED = "runs: not configured"           # no runs block for the route in the local file
+COST_UNKNOWN = "runs: cost not known"             # hpc-bridge's terms give no worst case in the cap's unit
+NO_GPU = "runs: GPU not opted in"
+TERMS_DIFFER = "runs: terms not as asked"         # hpc-bridge's terms are not the block the maintainer approved
+CONNECTS_FIRST = "runs: connects did not pass"
+QUEUED_TOO_LONG = "runs: queued too long"         # still queued past its queue budget: stopped (skipped)
+RUNS_NO_ANSWER = "runs: no answer in time"
 FIXED = frozenset({PASS_FACILITY, PASS_LOGIN, PAUSED, NO_HOST, NOT_SIGNED_IN, NEEDS_SIGN_IN, NO_GLOBUS, SSH_REFUSED,
-                   INTERRUPTED, NOT_UP, UNREACHABLE, TIMED_OUT, OFFLINE, LOGIN_NO_ANSWER})
+                   INTERRUPTED, NOT_UP, UNREACHABLE, TIMED_OUT, OFFLINE, LOGIN_NO_ANSWER,
+                   PASS_RUNS, PASS_RUNS_OVER, UNDERSTATED, OVER_BUDGET, OVER_MONTH, NO_ACCOUNT, NOT_CONFIGURED,
+                   COST_UNKNOWN, NO_GPU, TERMS_DIFFER, CONNECTS_FIRST, QUEUED_TOO_LONG, RUNS_NO_ANSWER})
 _ANSWERED = re.compile(r"^connect: answered (?P<p>[a-z_]+)$")
 _CMD_FAILED = re.compile(r"^(versions|scheduler|allocations): command failed \(rc -?\d{1,5}\)$")
 _CMD_ANSWERED = re.compile(r"^(versions|scheduler|allocations): answered (?P<p>[a-z_]+)$")
-_NOT_CONFIRMED = re.compile(r"^(teardown|detach): not confirmed \((?P<s>[a-z_]+)\)$")
-_TD_ERROR = re.compile(r"^(teardown|detach): error (?P<c>[A-Za-z_][A-Za-z0-9_]{0,63})$")
+_NOT_CONFIRMED = re.compile(r"^(teardown|detach|release): not confirmed \((?P<s>[a-z_]+)\)$")
+_TD_ERROR = re.compile(r"^(teardown|detach|release): error (?P<c>[A-Za-z_][A-Za-z0-9_]{0,63})$")
 _ERROR = re.compile(r"^error: (?P<c>[A-Za-z_][A-Za-z0-9_]{0,63})$")
+_RUNS_UNKNOWN = re.compile(r"^runs: ran a command; spend not reconciled \((?P<w>[a-z -]+)\)$")
+_RUNS_ANSWERED = re.compile(r"^runs: answered (?P<p>[a-z_]+)$")
+_RUNS_RC = re.compile(r"^runs: command failed \(rc -?\d{1,5}\)$")
 THEN = "; then "
 
 
@@ -109,6 +140,25 @@ def then(first: str, second: str) -> str:
     return f"{first}{THEN}{second}"
 
 
+def runs_unknown(why: str) -> str:
+    """A block that ran its command whose cost could not be checked against the scheduler's own record, and why
+    (one of UNKNOWN_WHY)."""
+    return f"runs: ran a command; spend not reconciled ({why if why in UNKNOWN_WHY else 'no accounting'})"
+
+
+def runs_answered(phase: Any) -> str:
+    """The billed block or its command answered something other than up / complete (an EndpointStatus status or a
+    ShellOutcome phase)."""
+    return f"runs: answered {_one_of(phase, STATUSES | SHELL_PHASES)}"
+
+
+def runs_failed(phase: Any, rc: Any) -> str:
+    """The command on the block: its exit code when it ran, else hpc-bridge's phase."""
+    if phase == "complete" and _int(rc) and -99999 <= rc <= 99999:
+        return f"runs: command failed (rc {rc})"
+    return runs_answered(phase)
+
+
 def version(v: Any) -> str | None:
     """`v` when it is a strict version string, else None (not written)."""
     return v if isinstance(v, str) and VERSION.fullmatch(v) else None
@@ -116,6 +166,20 @@ def version(v: Any) -> str | None:
 
 def count(v: Any) -> int | None:
     return v if isinstance(v, int) and not isinstance(v, bool) and 0 <= v < 1_000_000 else None
+
+
+SPEND_MAX = 9999.0
+
+
+def spend_ok(v: Any) -> bool:
+    """A published spend: a finite number, 0 to SPEND_MAX, at most four decimals (`spend_value` writes it so)."""
+    return (isinstance(v, int | float) and not isinstance(v, bool) and math.isfinite(v) and 0 <= v <= SPEND_MAX
+            and round(v, 4) == v)
+
+
+def spend_value(x: float) -> float:
+    """A spend as it is published: rounded UP to four decimals (never below what it was), at most SPEND_MAX."""
+    return min(SPEND_MAX, math.ceil(max(0.0, x) * 10_000 - 1e-9) / 10_000)
 
 
 def _kind_ok(s: str) -> bool:
@@ -130,16 +194,26 @@ def _kind_ok(s: str) -> bool:
     m = _NOT_CONFIRMED.fullmatch(s)
     if m:
         return m["s"] in STATUSES
-    return bool(_CMD_FAILED.fullmatch(s) or _TD_ERROR.fullmatch(s) or _ERROR.fullmatch(s))
+    m = _RUNS_UNKNOWN.fullmatch(s)
+    if m:
+        return m["w"] in UNKNOWN_WHY
+    m = _RUNS_ANSWERED.fullmatch(s)
+    if m:
+        return m["p"] in STATUSES | SHELL_PHASES
+    return bool(_CMD_FAILED.fullmatch(s) or _TD_ERROR.fullmatch(s) or _ERROR.fullmatch(s) or _RUNS_RC.fullmatch(s))
 
 
 def reason_ok(s: Any) -> bool:
-    """A reason is one kind, or a kind then a teardown's (`<kind>; then <teardown kind>`)."""
+    """A reason is one kind, or a kind then what the release of the block and the teardown said, in that order
+    (`<kind>; then <release kind>; then <teardown kind>`, each optional)."""
     if not isinstance(s, str):
         return False
     parts = s.split(THEN)
-    return 1 <= len(parts) <= 2 and all(_kind_ok(p) for p in parts) and (
-        len(parts) == 1 or parts[1].startswith(TEARDOWN_WORDS))
+    if not (1 <= len(parts) <= 3 and all(_kind_ok(p) for p in parts)):
+        return False
+    tail = [p.split(":", 1)[0] for p in parts[1:]]
+    return (all(w in TAIL_WORDS for w in tail) and tail == sorted(tail, key=TAIL_WORDS.index)
+            and len(set(tail)) == len(tail))
 
 
 def _int(v: Any) -> bool:
@@ -159,6 +233,13 @@ EVIDENCE: dict[str, Any] = {
     "exit": lambda v: _int(v) and -99999 <= v <= 99999,
     "shell": lambda v: v in SHELL_PHASES,
     "error": lambda v: isinstance(v, str) and bool(CLASSNAME.fullmatch(v)),
+    # the runs level's (stage 2): the spend's unit, how it compared with the scheduler's record, what the block
+    # showed of itself (nproc), and what hpc-bridge answered for the block and its release
+    "unit": lambda v: isinstance(v, str) and v in UNITS,
+    "reconciled": lambda v: v is True or v is False or v == "unknown",
+    "cpus": lambda v: count(v) is not None,
+    "block": lambda v: isinstance(v, str) and v in STATUSES,
+    "release": lambda v: isinstance(v, str) and v in STATUSES,
 }
 _RESULT_KEYS = {"result", "date", "sweep", "version", "commit", "spend", "reason", "evidence"}
 
@@ -198,9 +279,8 @@ def entry_problems(e: Any, where: str) -> list[str]:
         out.append(f"{where}: version")
     if "commit" in rest and not (isinstance(rest["commit"], str) and COMMIT.fullmatch(rest["commit"])):
         out.append(f"{where}: commit")
-    if "spend" in rest and not (isinstance(rest["spend"], int | float) and not isinstance(rest["spend"], bool)
-                                and rest["spend"] >= 0):
-        out.append(f"{where}: spend")
+    if "spend" in rest and not spend_ok(rest["spend"]):
+        out.append(f"{where}: spend (a number, 0 to {SPEND_MAX:g}, at most four decimals)")
     if not reason_ok(rest.get("reason")):
         out.append(f"{where}: reason is not in the vocabulary")
     ev = rest.get("evidence", {})
