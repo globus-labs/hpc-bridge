@@ -11,7 +11,9 @@ The tile replaced the shields badges (decision L33, 2026-12-12): a rebuild delet
 
 A level's entry is its standing result — `result` (`pass` or `failed`), `date`, `sweep` (the sweep's start, UTC),
 `version`, `commit`, `spend`, `reason`, `evidence` — and, when the latest attempt was skipped, a `skipped` note beside
-it ({date, sweep, reason}). A skipped run never replaces a result, so it never changes the tile.
+it ({date, sweep, reason}). A skipped run never replaces a result, so it never changes the tile. A runs result's
+`spend` is in its evidence's `unit`, and its evidence's `reconciled` says how hpc-bridge's figure compared with the
+scheduler's own record: STATUS.md's row says so.
 
 A route's state (decided 2026-12-08 and 2026-12-11; drawn as the tile's marks since 2026-12-12):
 - `failed` when the route's last run (its latest sweep that decided anything) failed a level;
@@ -61,9 +63,17 @@ KEY = ("Chevrons: how far the check went (connects, runs, full). Dot: the facili
        "check failed; dashed: not checked yet.")
 PROVED = {("connects", "facility"): "attached to the facility's endpoint and let go",
           ("connects", "personal"): "set up on a login node, ran commands there, left nothing running",
-          ("runs", "facility"): "ran a command on one small billed block; its spend matched the scheduler's own record",
-          ("runs", "personal"): "ran a command on one small billed block; its spend matched the scheduler's own record",
           ("full", "personal"): "ran a job, a campaign and a swarm, and left nothing in the queue"}
+# A runs pass (stage 2), by whether the scheduler's own record of the block's cost stayed within the worst case
+# hpc-bridge's terms gave for it (`evidence.reconciled`: true), or was not read; a bill above it is a failure
+UNITS = ("SU", "GPU-hours", "node-hours")
+RAN = "started a small billed block"
+RUNS_PROVED = {True: f"{RAN}, ran a command on a compute node, and the scheduler's own record of its cost stayed "
+                     "within what hpc-bridge said it could cost",
+               "unknown": f"{RAN} and ran a command on a compute node; its cost was not checked against the "
+                          "scheduler's own record"}
+UNDERSTATED = "runs: spend understated"
+SPEND = re.compile(r"^\d{1,4}(\.\d{1,4})?$")
 TO_CHECK = {"connects": "the free check (connects)", "runs": "a billed block (runs)",
             "full": "jobs, campaigns and swarms (full)"}
 BRANCH_README = """# facility-status
@@ -209,6 +219,34 @@ def _sentence(line: str) -> str:
     return line if line.endswith(".") else f"{line}."
 
 
+def _cost(e: dict[str, Any]) -> str:
+    """A runs result's spend and its unit, ` (0.0312 SU)`, when both are of the shapes this checkout knows; else
+    nothing."""
+    spend, ev = e.get("spend"), e.get("evidence")
+    unit = ev.get("unit") if isinstance(ev, dict) else None
+    if isinstance(spend, bool) or not isinstance(spend, int | float) or unit not in UNITS:
+        return ""
+    text = f"{spend:.4f}".rstrip("0").rstrip(".")
+    return f" ({text} {unit})" if SPEND.fullmatch(text) else ""
+
+
+def _proved(level: str, route: str, e: dict[str, Any]) -> str:
+    """What a pass at `level` on `route` proved, in plain words; a runs pass by whether the scheduler's own record of
+    its cost stayed within hpc-bridge's worst case (anything but `reconciled: true` is "not checked")."""
+    if level != "runs":
+        return PROVED[(level, route)]
+    ev = e.get("evidence")
+    key: bool | str = True if isinstance(ev, dict) and ev.get("reconciled") is True else "unknown"
+    return RUNS_PROVED[key] + _cost(e)
+
+
+def _failed_words(e: dict[str, Any]) -> str:
+    reason = _md(e.get("reason", ""))
+    if str(e.get("reason", "")).startswith(UNDERSTATED):
+        return f"the check failed: the scheduler billed more than hpc-bridge said the block could cost ({reason})"
+    return f"the check failed ({reason})"
+
+
 def render_tile(docs: list[dict[str, Any]], today: dt.date) -> str:
     """tile.svg: one pill per facility with at least one route in a pass state (the README's "known good" rule), in
     the manifest's order, each route's mark as seen `today`; its title says the same in words."""
@@ -239,10 +277,9 @@ def _section(d: dict[str, Any]) -> list[str]:
             out.append(f"| {way} | — | not checked yet | — |")
         for lv, e in decided:
             if e["result"] == "pass":
-                out.append(f"| {way} | {_md(e.get('date', ''))} | ✓ {lv} | {PROVED[(lv, route)]} |")
+                out.append(f"| {way} | {_md(e.get('date', ''))} | ✓ {lv} | {_proved(lv, route, e)} |")
             else:
-                out.append(f"| {way} | {_md(e.get('date', ''))} | ✕ {lv} failed | the check failed "
-                           f"({_md(e.get('reason', ''))}) |")
+                out.append(f"| {way} | {_md(e.get('date', ''))} | ✕ {lv} failed | {_failed_words(e)} |")
     if not known:
         out.append("| — | — | not checked yet | — |")
     out += ["", "**Try it.** Ask your agent:", "", "```", f"connect to {_short(d)}", "```", ""]

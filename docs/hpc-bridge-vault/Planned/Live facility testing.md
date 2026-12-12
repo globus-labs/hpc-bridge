@@ -1,7 +1,7 @@
 # Live facility testing and the README tile
 
 > [!abstract] In one line
-> A scripted runner (no model) checks hpc-bridge on every facility the maintainer can reach, at three levels: connects, runs, full. It records each result with its date, and the README opens with a tile the runner draws — hpc-bridge's wordmark over one pill per facility known good, each route's mark showing how recently it was proven — linked to a status page, so a reader can see what works where. Decided 2026-12-08 (maintainer). **Stage 1 built 2026-12-11** (branch `feat/live-facility-badges`): the free part — the manifest, the sign-in round, `connects` on both routes, the results on `facility-status`, the daily redraw ([[#Stage 1 as built]]). **The tile replaced the per-route badges on 2026-12-12** (L33; branch `feat/facility-tile`). `runs` and `full` (billed) are stage 2. It follows [[Facility routes]].
+> A scripted runner (no model) checks hpc-bridge on every facility the maintainer can reach, at three levels: connects, runs, full. It records each result with its date, and the README opens with a tile the runner draws — hpc-bridge's wordmark over one pill per facility known good, each route's mark showing how recently it was proven — linked to a status page, so a reader can see what works where. Decided 2026-12-08 (maintainer). **Stage 1 built 2026-12-11** (branch `feat/live-facility-badges`): the free part — the manifest, the sign-in round, `connects` on both routes, the results on `facility-status`, the daily redraw ([[#Stage 1 as built]]). **The tile replaced the per-route badges on 2026-12-12** (L33; branch `feat/facility-tile`). **Stage 2, the billed `runs` level, built 2026-12-12** (branch `feat/live-runs`; L34–L44, [[#Stage 2 (runs) as built]]). `full` is not built yet. It follows [[Facility routes]].
 
 ## Why
 
@@ -175,6 +175,80 @@ canvas, and its encoding board):
   - *the page:* one row per route and level decided (so each date is that level's own), skips not shown (they change
     nothing), the key extended to every mark state, no h1 (the tile heads it).
 
+From the build of stage 2, the `runs` level (2026-12-12; the maintainer's spec of that day, and its approved first
+sweep):
+- **L34. The budget check is hpc-bridge's own terms, before anything bills.** The route is bound, then
+  ensure_endpoint_up is asked for the block with no spend confirmation: `needs_confirmation`, with the block's terms
+  (`max_node_hours`, `max_charge` and its unit), nothing provisioned. The terms must be the block the maintainer
+  configured (the one account, the partition, the walltime, the size), else `skipped`, `runs: terms not as asked` — a
+  call whose arguments hpc-bridge refused answers with the *current* terms, so they are always compared. The worst case
+  is read in the cap's unit (`runs.price_of`): node-hours, `max_node_hours`; SU, `max_charge` where it is in SU or
+  Slurm's billing units, and the cores held × hours where no memory can raise them (the larger); GPU-hours, the GPUs
+  held × hours, and `max_charge` over one GPU's billing weight where known (the larger). Not readable (a size or
+  walltime the facility keeps to itself): `runs: cost not known`, skipped.
+- **L35. Caps per route, and the month in a local ledger.** Each route's cap is in the gitignored local file (`runs:
+  {route: {…, cap: "0.5 SU"}}`, SU / GPU-hours / node-hours), at most 2 (L5's per-run ceiling, refused at load). The
+  month is 20 per facility per unit (L5), counted in `<root>/spend.json` (0600, never on the branch): a block is
+  reserved there at its worst case BEFORE the billed call and settled to the scheduler's figure once read; one never
+  read stays at its worst. A GPU block needs the facility's `gpu: true` (L5's opt-in), in the config and in the terms
+  (a route whose default holds a GPU, Delta's, is refused without it). A GPU-hours cap on a block that holds no GPU
+  has no worst case (never 0): `runs: cost not known`. Since the review (L43) the month is read at each reservation,
+  and a ledger amount that is not a finite number ≥ 0 stops the sweep as an unreadable ledger does.
+- **L36. A billed call only behind a passed budget check.** Every spend confirmation and compute-shape command is a
+  method of `runs.Billed` whose first statement is `_require_approval(app)`: the budget check records an approval for
+  that app only once it passed, and it is revoked when the route ends. The source scan holds it (billed names only in
+  `live/runs.py`, each in such a function); the runtime guards hold it in the sweeps: at `--level connects` no billed
+  call at all, at `--level runs` none for an app without a passed check.
+- **L37. A queue budget; a cancel only by job id.** A block still queued past `queue_wait_min` (default 30) is stopped
+  and the route `skipped`, `runs: queued too long` (a busy queue is not hpc-bridge's failure) — `failed` when that stop
+  is not confirmed (the block may still start and bill; review of stage 2). The runner itself never
+  cancels anything: a personal route's block is released by hpc-bridge's stop (its cancel, by job id); a facility
+  endpoint has no cancel, so the job id and `scancel <id>` / `qdel <id>` are named (`runs.cancel_command`, which takes a
+  checked job id only). Ctrl-C mid-block: the block is stopped first (shielded, as a teardown is), then the route torn
+  down, and what may still bill is said with its job id and cancel command.
+- **L38. The reconciliation: one test, the terms' worst case against the bill** (the maintainer's decision,
+  2026-12-12, replacing the build's meter-against-bill tolerance). The bill is the scheduler's record of that job id,
+  every run of it (Slurm `sacct -X -D -j`: billing TRES × elapsed for SU, nodes × elapsed for node-hours, GPUs ×
+  elapsed for GPU-hours; PBS `qstat -x -f -F json` through `meter.parse_pbs`). `reconciled: true` — a pass — when the
+  bill is at most the worst case hpc-bridge's terms gave for the block before it started, with only the scheduler's
+  rounding allowed (`runs.ROUNDING_S`, 5 s of the block's walltime): the product's promise that the terms never
+  understate the bill. Above it, a FAILED result naming both, `runs: spend understated (worst <W> < bill <B> <unit>)`
+  (a product bug: L8). Not read: `"unknown"`, with the reason; an error reading it: FAILED, `runs: bill not read
+  (<error class>)` (L44). hpc-bridge's session meter is still measured — its figure on the stop's answer (node-hours,
+  from the worker's first answer to the release), plus, on a facility route, the node-hours the stop said the block
+  may still bill (`LeftBlock.until`), priced at the terms' own rate (worst case ÷ `max_node_hours`) — and published
+  beside the bill (`meter`, and `gap` = meter − bill), never deciding anything. The published `spend` is the bill, else
+  the worst case — never under.
+- **L39. A facility route's accounting over its personal route.** A facility endpoint has no login shape: its block
+  is read by job id over the same facility's personal route once that route has run in the sweep (its connects
+  passed), with a login node brought up for the read and torn down after; with no such route, `unknown`, `no login
+  route`.
+- **L40. A facility route's pass writes its verification block.** As `agentic/registry_reprove.py` does: the
+  facility's published metadata before and after the block (unchanged, else not written: the proof is of neither
+  state) and what the worker reported, into the checkout's seed — reported as a file to commit and ingest, never
+  committed by the runner. registry_reprove.py stays, its seed edit moved to `live/verification.py`, which both use.
+- **L41. The public fields of a runs result.** `spend` (the result's own field, now a strict number: at most four
+  decimals, 0 to 9999), and in its evidence `unit` (SU, GPU-hours, node-hours), `reconciled` (true, false,
+  "unknown"), `meter` (hpc-bridge's session meter, a strict number) and `gap` (meter − bill, signed, strict), `cpus`
+  (what `nproc` showed), `block` and `release` (hpc-bridge's statuses). No account, job id, hostname or accounting
+  text: they stay in the local log. STATUS.md's runs row: "started a small billed block, ran a command on a compute
+  node, and the scheduler's own record of its cost stayed within what hpc-bridge said it could cost" — or that it was
+  not checked; an understatement's failure row says the scheduler billed more than hpc-bridge said the block could
+  cost, with both figures.
+
+From the review of stage 2 (2026-12-12; confirmed findings):
+- **L42. One sweep at a time on a runner's dir.** Two would share its ledger (each losing the other's reservations),
+  its hpc-bridge state and its endpoint names. A sweep, at either level, takes an exclusive non-blocking `flock` on
+  `<root>/sweep.lock` before anything remote and holds it until it ends; a second one says so in one line and exits 2
+  (nothing run). A dry run needs no lock.
+- **L43. The month is the block's own.** It is read (UTC) at each reservation — the budget check and the booking in
+  one month, the one the block starts in — never fixed at the sweep's start (a sweep across midnight books the later
+  block in the new month).
+- **L44. The teardown always runs; an error reading the bill is a failure.** After the release, the teardown runs in a
+  `finally`. An error (not a Ctrl-C) in the accounting read fails the route, `runs: bill not read (<error class>)`, the
+  ledger keeping the worst case; a ledger that cannot be saved when a block is settled is said, and stops neither the
+  route's result nor the other routes, whose results, log and verification files are still written.
+
 ## The facilities
 
 | Facility | Routes | Charges | Levels | Sign-in |
@@ -212,10 +286,11 @@ Two YAML files beside the runner (as built, 2026-12-11):
   seed does not have or a route it does not offer.
 - **`live/facilities.local.yaml`, gitignored: the maintainer's.** Per facility: `ssh_host` (the host or alias their
   `~/.ssh/config` knows: required for a brought cluster, optional for a registry personal route, whose registry host
-  is the default), `accounts` (route → the one allocation it may charge: stage 2) and `gpu` (stage 2); and `scrub`, more
-  strings never to publish. `live/facilities.local.example.yaml` is the committed template, with placeholders.
-
-The cheapest partition and size for `runs` come with stage 2.
+  is the default), `accounts` (route → the one allocation it may charge), `gpu` (the GPU opt-in) and `runs` (route →
+  its block: `partition`, `cores` / `gpus` / `whole_node` / `nodes`, `walltime` (default `00:15:00`), `cap` (a number
+  and a unit: SU, GPU-hours or node-hours) and `queue_wait_min` (default 30); the partition and size default to the
+  registry route's, L35); and `scrub`, more strings never to publish. `live/facilities.local.example.yaml` is the
+  committed template, with placeholders.
 
 ### A sweep
 1. **Sign-in round.**
@@ -228,11 +303,11 @@ The cheapest partition and size for `runs` come with stage 2.
      - `connect_facility`, then wait for the endpoint;
      - on the personal route: `run_shell(shape="login")` for the scheduler listing, the allocation listing where a parser exists, and the Python and endpoint versions;
      - then stop. On the facility route this is attach and detach.
-   - **runs:**
-     - the budget check: the worst case from hpc-bridge's own terms, against what is left of the run and month caps; refuse before asking otherwise;
-     - one block on the cheap partition, `hostname`, then stop;
-     - wait for the queue to be empty of our job, then read the scheduler's accounting (`sacct` / `qstat -x`) and compare it with hpc-bridge's meter.
-     - On a facility route a pass writes the entry's `verification` block, as `registry_reprove.py` does today; it absorbs that script.
+   - **runs** (built 2026-12-12: [[#Stage 2 (runs) as built]]):
+     - the budget check: the worst case from hpc-bridge's own terms, against the route's cap and what is left of the facility's month; refuse before asking otherwise;
+     - one block as configured, `hostname; nproc`, then stop;
+     - once the job has left the queue, read the scheduler's accounting for its job id (`sacct -j` / `qstat -x -f`) and compare it with hpc-bridge's figure for the block.
+     - On a facility route a pass writes the entry's `verification` block, as `registry_reprove.py` does (L40).
    - **full** (personal route only):
      - `submit_job` (a tiny job), `open_campaign` (two rows, drain), then a one-node swarm with one command;
      - each is stopped and checked to have left the queue.
@@ -298,7 +373,8 @@ log's), `branch.py`, and the stdlib-only `status.py` (the results format, the ti
 (the tile's SVG, since L33), `public.py` (the allow-list, L14) and `recolour.py`. Tests: `tests/test_live_runner.py` (hermetic, in the unit tier): the end-to-end
 sweep runs behind runtime guards on every server entry point it can reach (L18), and a source scan fails if anything
 in `live/` names a billed call (`shape="compute"`, `confirm_spend`, `ensure_endpoint_up`, `submit_job`, `run_batch`,
-`open_campaign`, `open_swarm`, `export_handoff`).
+`open_campaign`, `open_swarm`, `export_handoff`). Since stage 2 the scan allows a block in `live/runs.py` alone, each
+billed call behind a passed budget check (L36).
 
 - **`connects`, facility route:** `connect_facility` (attach; `needs_account` is a pass), then `teardown_endpoint`
   (a detach: this process's state only). No SSH.
@@ -362,8 +438,65 @@ in `live/` names a billed call (`shape="compute"`, `confirm_spend`, `ensure_endp
 hpc-bridge from before PR #322, `<root>/state/cm`). The first sweep on a facility may build hpc-bridge's endpoint venv
 on its login node (free, minutes), as any first connect does. Exit: 0, all passed or skipped; 1, a failure among the
 results; 2, nothing run (a refusal: no Globus login, a bad manifest or SSH control dir, a root inside `~/.hpc-bridge`,
-`--level runs`, git refusing the worktree); 3, the allow-list refused the public files (nothing committed); 4, git
-failed after the sweep (the results kept); 130, interrupted.
+`--level full`, a spend ledger that cannot be read, git refusing the worktree); 3, the allow-list refused the public
+files (nothing committed); 4, git failed after the sweep (the results kept); 130, interrupted.
+
+## Stage 2 (runs) as built (2026-12-12)
+
+`live/runs.py` (the level, its ledger and its accounting read), `live/verification.py` (the seed edit, shared with
+`agentic/registry_reprove.py`), and in `run.py` the plan (each route's connects, then its runs), the facility-route
+read over the personal route, and the verification writes. `connects.py` gave up its bring-up (`bring_up`) and its
+shielded teardown (`shielded`, `teardown_said`) for both levels to share. Tests: `tests/test_live_runner.py`, the runs
+section: the end-to-end runs sweep behind guards that allow a billed call only for an app whose budget check passed,
+the connects sweep behind guards that allow none, and the source scan (L36).
+
+**The sweep** holds `<root>/sweep.lock` (an exclusive `flock`) from before anything remote until it ends (L42).
+
+**Per route, after its connects passed in the same sweep** (`runs.run_runs`):
+1. **Plan:** the route's account and runs block from the local file, else `skipped` (`runs: no account`, `runs: not
+   configured`) without connecting; the partition defaults to the registry route's, and the walltime is sent only where
+   it differs from the route's default (a facility template may fix it: `walltime_refusal`).
+2. **Bind** as connects does (a brought cluster reuses the config its connects just proved).
+3. **Terms:** `ensure_endpoint_up(shape="compute", confirm_spend=False, account=, partition=, size…)` →
+   `needs_confirmation` with the block's terms; checked against the block configured (L34).
+4. **Budget** (`runs.refusal`), after a facility route's metadata is read (for L40): the GPU opt-in, the worst case
+   known, within the cap, within the month the block starts in, read now (L35, L43). Refused: `skipped`, then the
+   teardown; nothing was reserved or confirmed.
+5. **The block:** the worst case reserved in the ledger, in that same month; the approval recorded (L36); `ensure_endpoint_up(confirm_spend=True)` polled every 30 s within the queue budget (L37), each job id
+   it names kept; up → `run_shell("hostname; nproc", shape="compute")` (a cold worker waited for), `nproc` published
+   as `cpus`, the worker's canary kept (a facility stop drops the shape).
+6. **The release** (shielded: a Ctrl-C or a second cancel waits for it): `stop_endpoint`, retried until `down` on a
+   personal route (a cancel by job id), `draining` on a facility route (final). Not confirmed: `; then release: not
+   confirmed (<status>)`, a failure — a block queued too long included — and a warning with the job id and its cancel
+   command. A facility route's drain is a note naming the same.
+7. **hpc-bridge's meter** (L38), then the reading: a personal route's accounting over its own login shape, polled
+   every 60 s until the job has left the queue (20 min at most) — an error there fails the route, `runs: bill not
+   read (<class>)` (L44); a facility route's metadata read again (unchanged: its verification block), its accounting
+   deferred (L39).
+8. **Teardown** (a detach on a facility route), shielded and in a `finally`: it always runs (L44); the approval
+   revoked.
+9. **Settle** (`runs.settle`): the ledger takes the bill (a save that fails is said, never fatal); the result its
+   spend, unit, meter and gap, and the one test — the bill within the terms' worst case (L38).
+
+After a facility's last route: its facility route's block read over its personal route (`runs.reconcile_later`: a
+login node up, each job read, torn down) and settled; a sweep interrupted before that settles it `unknown`
+(interrupted). Then, before the results are written, each facility route's runs pass writes its verification block
+into the checkout's seed (`run.write_verifications`), printed as a file to commit.
+
+**The approved first sweep** (the maintainer's yes, 2026-12-12; each route's runs block in the local file): Anvil
+facility and personal, `shared`, 1 core, 15 min, 0.5 SU each; Expanse personal, `shared`, 1 core, 15 min, 0.25 SU;
+Midway3, its smallest CPU slice, 15 min, 1 SU; Delta facility and personal, 1 GPU, 15 min, 0.5 GPU-hours each;
+DeltaAI, 1 GH200, 15 min, 0.3 GPU-hours (raised from 0.25 by the maintainer, 2026-12-12: hpc-bridge's terms cost its
+default slice at about 0.30, summed rather than MAX_TRES — its seed's note); Perlmutter, `debug`, 1 GPU node, 15 min,
+0.25 node-hours; Polaris facility and personal, `debug`, 1 node, 15 min, 0.25 node-hours each; Aurora, `debug`, 1
+node, 15 min, 0.25; Crux facility and personal, `debug`, 1 node, 15 min, 0.25 each; Sophia, `single-gpu`, 15 min,
+0.25.
+
+**Expected of the first sweep (read before it):** a block that runs `hostname; nproc` and is released at once bills
+far below its 15-minute worst case, so `runs: spend understated` would mean a real gap in hpc-bridge's terms (L8).
+hpc-bridge's session meter starts at the worker's first answer, not at the job's start, so the worker's boot is in the
+bill and not in the meter: expect a negative `gap` on most routes — evidence, not a failure. A facility template that
+keeps the node count or walltime to itself gives no `max_node_hours`: that route is `runs: cost not known`.
 
 ## Open (to settle in the build)
 - ~~Where the runner lives~~: a top-level `live/` (L9, 2026-12-11).

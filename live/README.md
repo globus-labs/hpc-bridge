@@ -5,16 +5,22 @@ functions, and records each result by date on the `facility-status` branch. It d
 (`tile.svg`: hpc-bridge's wordmark over one pill per facility known good) and the status page the tile links to
 (`STATUS.md`). Design and decisions: the vault's `Planned/Live facility testing.md`.
 
-**Stage 1 is free:** the `connects` level only. A facility route attaches to the facility's endpoint and detaches; a
+**`connects` is free** (the default level). A facility route attaches to the facility's endpoint and detaches; a
 personal route (or a cluster brought as your own) brings up the login node, runs the version, scheduler and
-allocation listings there with `run_shell(shape="login")`, and tears the endpoint down. Nothing here can start a billed
-block (`tests/test_live_runner.py` guards it at run time and in the source). `runs` and `full` are stage 2.
+allocation listings there with `run_shell(shape="login")`, and tears the endpoint down. Nothing at this level can
+start a billed block (`tests/test_live_runner.py` guards it at run time and in the source).
+
+**`runs` is billed, small** (`--level runs`, stage 2): after a route's connects passes, one small block on the account
+and within the cap your local file gives it, `hostname; nproc` on it, released, and its cost reconciled with the
+scheduler's own record ([below](#a-runs-sweep)). `full` is not built yet.
 
 ```sh
 cp live/facilities.local.example.yaml live/facilities.local.yaml   # once: your SSH hosts (gitignored)
 python -m live.run --dry-run                 # the plan, and which MFA connections are open; nothing remote
 python -m live.run [--only crux,anvil]       # sign in where asked, in your own terminal; then it runs and commits
 python -m live.run --push                    # ... and pushes facility-status at the end (a fast-forward)
+python -m live.run --level runs --dry-run    # each route's block: partition, size, walltime, account masked, cap
+python -m live.run --level runs [--only anvil] [--push]   # connects, then one small billed block per route
 python -m live.run --apply <root>/results/<sweep>.json [--push]    # publish a kept sweep (--dry-run: say what)
 python -m live.run --retire crux:facility [--push]                  # take a facility or a route off the branch
 python -m live.recolour STATUS_DIR           # redraw a checkout of facility-status's tile by date (the daily workflow)
@@ -49,9 +55,11 @@ way a facility or a route leaves, and the files on the branch are always exactly
 | File | What it is |
 |---|---|
 | `facilities.yaml` | the facilities, committed: public facts only (registry id, routes and sign-in kinds, levels; the short name, `org` and each route's needs line STATUS.md shows) |
-| `facilities.local.yaml` | yours, gitignored: `ssh_host`, `accounts`, `gpu` per facility; `scrub` |
+| `facilities.local.yaml` | yours, gitignored: `ssh_host`, `accounts`, `gpu` and `runs` (each route's block and cap) per facility; `scrub` |
 | `run.py` | the CLI: plan, sign-in round, sweep, results |
 | `connects.py` | the `connects` level over hpc-bridge's functions |
+| `runs.py` | the `runs` level: the budget check, the block, the accounting read, the reconciliation, the month's ledger |
+| `verification.py` | a registry entry's `verification` block, written into the seed (also `agentic/registry_reprove.py`'s) |
 | `signin.py` | the sign-in round, on your shared SSH sign-ins |
 | `public.py` | the allow-list the public files are built from and checked against |
 | `scrub.py` | the scrub of the local log and the terminal |
@@ -71,6 +79,46 @@ the terminal itself, so its ssh is not killed with it, and a Ctrl-C typed then s
 done (Ctrl-\ still quits at once). A run in the background leaves the terminal alone, and so does git (which never
 prompts: a push that needs you to authenticate fails fast and says how to publish later). What finished is written. Everything else the runner keeps is under `<root>` (`hpcb-live` in your user cache, or `--root` /
 `HPC_BRIDGE_LIVE_DIR`; never inside `~/.hpc-bridge`): hpc-bridge's state and plugin data (`HPC_BRIDGE_STATE_DIR`,
-`CLAUDE_PLUGIN_DATA`), the `facility-status` worktree, each sweep's results and its raw log (local only).
+`CLAUDE_PLUGIN_DATA`), the `facility-status` worktree, each sweep's results and its raw log (local only), and the
+runs level's month ledger (`spend.json`, local only). One sweep at a time on a `<root>`: a sweep holds
+`<root>/sweep.lock` until it ends, and a second one says so and runs nothing (exit 2).
+
+## A runs sweep
+
+1. **Give each route its block** in `live/facilities.local.yaml` (the example shows the shape): `accounts` (the one
+   allocation each route may charge) and `runs: {route: {partition, cores | gpus | whole_node | nodes, walltime, cap}}`.
+   `cap` is the most the block may cost, `0.5 SU`, `0.25 GPU-hours` or `0.25 node-hours`, at most 2 (the standing
+   budget); `walltime` defaults to `00:15:00`; the partition and size default to the registry route's. A GPU block needs
+   `gpu: true` for the facility. A route with no account or no runs block is skipped.
+2. `python -m live.run --level runs --dry-run` prints each route's block (the account masked). Nothing remote.
+3. `python -m live.run --level runs [--only …]`. Per route, after its connects passes:
+   - **the budget, before anything bills:** hpc-bridge's own terms for the block (ensure_endpoint_up with no spend
+     confirmation: nothing is provisioned) must be the block you configured, and its worst case in your cap's unit must
+     fit the cap and what is left of the facility's month (20 a facility a month, per unit, counted in
+     `<root>/spend.json` in the month the block starts: each block at its worst until the scheduler's figure is known).
+     Otherwise `skipped`: `runs:
+     over budget`, `runs: over the monthly cap`, `runs: cost not known`, `runs: terms not as asked`, `runs: GPU not
+     opted in`;
+   - **one block:** confirmed and waited for within its queue budget (`queue_wait_min`, default 30; past it the block
+     is stopped — on a personal route hpc-bridge cancels it by its job id — and the route is `skipped`, `runs: queued too
+     long`, or `failed` if that stop is not confirmed); `hostname; nproc` on it; then `stop_endpoint`. A facility
+     endpoint cannot cancel a block: its stop drains, and the runner prints the job id and the `scancel <id>` /
+     `qdel <id>` that ends it now;
+   - **the reconciliation:** once the job has left the queue, the scheduler's own record for that job id (`sacct -j`,
+     `qstat -x -f`) is read over a login node — the personal route's own; a facility route's over the same facility's
+     personal route, after it — and checked against the worst case hpc-bridge's terms gave before the block started;
+   - the teardown, as connects does, whatever happened. Ctrl-C mid-block stops the block first and says what may
+     still bill.
+4. **Reading the result.** One test decides it: the scheduler's bill must be at most the terms' worst case (5 s of the
+   block's walltime allowed for the scheduler's rounding) — hpc-bridge's promise that its terms never understate the
+   bill. Within it: a pass, `reconciled: true`. Above it: a **failed** result naming both, `runs: spend understated
+   (worst 0.25 < bill 0.26 SU)` — a product bug, to become a hermetic test (L8). Not read: `reconciled: "unknown"`
+   with the reason (`runs: ran a command; spend not reconciled (still in the queue)`, `(no login route)` …); an error
+   reading it: failed, `runs: bill not read (<error class>)`. `spend` is the bill in the cap's unit (the worst case when
+   it could not be read), with `unit`; `meter` is hpc-bridge's session meter for the block and `gap` the meter less the
+   bill — evidence only (the meter starts at the worker's first answer, so a negative gap is expected). STATUS.md's
+   runs row says which.
+5. A facility route's pass writes its registry entry's `verification` block into this checkout's seed
+   (`src/hpc_bridge/catalog/seed/<file>.yaml`), as `agentic/registry_reprove.py` does: review and commit it, then ingest.
 
 The live-agent tier, which drives a model and costs money, is `agentic/`; it stays separate.
