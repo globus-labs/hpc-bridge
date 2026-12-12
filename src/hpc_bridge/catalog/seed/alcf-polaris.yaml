@@ -50,14 +50,14 @@
       - {name: preemptable, kind: whole_node, cores: 32, memory_gb: 512, gpus: 4, why: "ALCF Polaris: whole nodes"}
       - {name: capacity, kind: whole_node, cores: 32, memory_gb: 512, gpus: 4, why: "ALCF Polaris: whole nodes"}
   provenance: curated
-  last_validated: 2026-10-13
+  last_validated: 2026-12-12
   verification:                    # written by agentic/registry_reprove.py — what the live run met
-    verified_on: 2026-10-13
+    verified_on: 2026-12-12
     endpoint_version: "4.9.0"
     python_version: "3.13.11"
     template_sha256: "568137d34da581b47aa361e70102f5e20a1d8eb752d151f65a9aa224f7e9a438"
     config_sha256: "136353d3d0973c9f209320db1924181bb2a814aa36b201686c7ff4b7bc285460"
-    worker: "py3.13.11 dill0.3.9 parsl2026.2.23 gce4.9.0 on x3206c0s31b1n0"
+    worker: "py3.13.11 dill0.3.9 parsl2026.2.23 gce4.9.0 on x3106c0s31b1n0"
   # The PERSONAL route: an endpoint hpc-bridge stands up over SSH on a Polaris login node, its own id
   # `polaris-personal` (endpoint `hpc-bridge-polaris-personal`), so its ledger records, envelopes and spend never mix
   # with the facility route's. From hpc-bridge's bring-your-own probe of the login node (2026-12-09), as confirmed:
