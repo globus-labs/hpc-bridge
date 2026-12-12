@@ -48,7 +48,8 @@ installed plugin only when that version changes); git tags mark releases.
   them by age. The runner's state is its own (`HPC_BRIDGE_STATE_DIR` and `CLAUDE_PLUGIN_DATA` under its dir, never
   `~/.hpc-bridge`), and so are its endpoints' names and titles (`hpc-bridge-live-…`), so a sweep never reattaches to,
   or tears down, the maintainer's own endpoint. Per-user settings live in the gitignored `live/facilities.local.yaml`.
-  The README gains "Where it runs". Nothing in stage 1 bills (tested at run time); `runs` and `full` come with stage 2.
+  The README gains "Where it runs": the routes whose check passed (11 on 8 facilities in the first sweeps,
+  2026-12-11), each added once a sweep passes it. Nothing in stage 1 bills (tested at run time); `runs` and `full` come with stage 2.
 - **`HPC_BRIDGE_SSH_CONTROL_DIR`: the SSH sockets apart from the state** (`config._named_control_dir`; proof
   `tests/test_ssh_control_dir.py`, red on 9f17e81). Old → new: the ControlMaster sockets always lived in
   `<state dir>/cm`, so a process with a state dir of its own (the live facility runner) could not ride the user's

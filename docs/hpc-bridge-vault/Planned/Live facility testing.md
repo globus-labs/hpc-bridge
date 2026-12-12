@@ -223,7 +223,9 @@ The cheapest partition and size for `runs` come with stage 2.
 - A failure leaves its evidence: the step, hpc-bridge's answer, and the job id, in the facility's JSON.
 
 ### The README
-A "Where it runs" table, one row per facility, with one badge per route:
+A "Where it runs" table, one row per facility, with one badge per route — only the facilities and routes whose check
+has passed (the maintainer, 2026-12-11: "the badges for facilities that are known good"); a route is added to the table
+once a sweep passes it, while every facility in the manifest is still swept:
 
 ```
 ![Anvil personal](https://img.shields.io/endpoint?url=<raw facility-status/badges/anvil-personal.json>)
