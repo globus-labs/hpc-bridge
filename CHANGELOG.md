@@ -27,9 +27,11 @@ installed plugin only when that version changes); git tags mark releases.
     never a promise.";
   - a provisioning answer for a queued pilot, and `status("job-…")` for a PENDING Job, said only that it was queued →
     they add the scheduler's planned start (`squeue --start`; PBS's `estimated.start_time` from `qstat -f`), said as an
-    estimate. No estimate the scheduler does not give (N/A, Unknown, unreadable) is ever said; each read is free and
-    read-only, rides a login shape that is already up (no SSH, never on a facility endpoint), is capped at 15 s, and
-    never fails the answer.
+    estimate — for a Slurm array, its first pending task's. No estimate the scheduler does not give (N/A, Unknown,
+    unreadable) is ever said; each read is free and read-only, and goes through a read that never provisions
+    (`server._login_reader`): only on the endpoint it was made for, while its login shape is already up and idle (no
+    SSH, never on a facility endpoint, never a warm-up or a bootstrap, never queued behind an agent's command), capped
+    at 15 s, and never failing the answer.
 
   **Format change:** registry entries may carry `defaults.quick_partition` (a mapping of partition names) and a
   partition row `max_walltime` (HH:MM:SS); `BlockTerms` gains `quick_partition` and `RouteSummary` `quick_start`.

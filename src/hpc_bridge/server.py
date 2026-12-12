@@ -747,12 +747,14 @@ async def _ensure_up_pass(
             return _down_status(app.state.endpoint_id, applied,
                                 _answer_notice(app, rt, applied, _hpc_bridge_error(exc)))
         answer = _block_answer(app, shape, rt, state, applied, confirm_spend=confirm_spend)
-        uec = dict(rt.user_endpoint_config)
+        # the block's config and a read bound to this endpoint, as they stand under the lock (a re-bind after it
+        # cannot redirect the read)
+        uec, read_login = dict(rt.user_endpoint_config), _login_reader(app)
     if isinstance(answer, EndpointStatus):
         # the spend question, off the lock: when Slurm estimates a block on these terms would start (free, capped,
-        # never failing the answer; only over a login shell that is up, never by SSH)
+        # never failing the answer; only over a login shape that is up and idle, never provisioning, never by SSH)
         if (answer.status == "needs_confirmation" and answer.block is not None and shape == DEFAULT_SHAPE
-                and (estimate := await queues.before_submit(app, uec, _login_runner(app)))):
+                and (estimate := await queues.before_submit(app, uec, read_login))):
             answer.notice = f"{answer.notice or ''} {estimate}".strip()
         return answer
     return await _finish_answer(app, shape, rt, applied, answer)
@@ -1149,7 +1151,7 @@ async def _finish_answer(app: AppCtx, shape: str, rt: ShapeRuntime, applied: _Ap
             st.block_job_id = probe.subject
         # still queued (not held, not refused, not running): the scheduler's planned start, said as an estimate
         if ((job := _queued_pilot(probe)) is not None
-                and (estimate := await queues.while_queued(app, job, _login_runner(app), what=f"pilot {job}"))):
+                and (estimate := await queues.while_queued(app, job, _login_reader(app, eid), what=f"pilot {job}"))):
             notice = f"{notice} {estimate}".strip()
     st.notice = _answer_notice(app, rt, applied, notice)
     st.preauth_command = _env_repair_preauth(app) if st.status == "provisioning" else None
@@ -1796,6 +1798,42 @@ def _login_runner(app: AppCtx):
     async def run(cmd: str) -> ShellOutcome:
         return await _run_shell(app, cmd, session_id=_INTERNAL_SESSION, shape="login")
     return run
+
+
+class _Read(NamedTuple):
+    """An internal read (`_login_reader`): the endpoint it was made for, and whether it waits for none of the login
+    worker's work."""
+
+    on: str | None
+    idle_only: bool
+
+
+def _login_reader(app: AppCtx, on: str | None = None, *, idle_only: bool = True):
+    """The login-shape channel for a read that must never provision (queues' estimates): bound to endpoint `on`
+    (default: the one bound NOW), its command goes out only while that same endpoint is still bound and its login
+    shape is up — and, with `idle_only`, while its one worker runs nothing else (a read would wait behind it) — else it
+    comes back `failed`
+    with nothing sent. Never a warm-up, a canary, a repair or a bootstrap: no SSH, and no other facility's login node
+    after a re-bind (`_not_up_for_read`, under app.lock in the dispatch's own locked step). The other internal reads
+    (earlier.refresh, the pilot probe) could take it in place of `_login_runner` in one line (idle_only=False to keep
+    queuing behind the worker)."""
+    read = _Read(on if on is not None else app.state.endpoint_id, idle_only)
+
+    async def run(cmd: str) -> ShellOutcome:
+        return await _run_shell(app, cmd, session_id=_INTERNAL_SESSION, shape="login", read=read)
+    return run
+
+
+def _not_up_for_read(app: AppCtx, shape: str, read: _Read) -> str | None:
+    """Why an internal read (`_login_reader`) cannot go out now, or None. Callers hold app.lock."""
+    rt = app.shapes.get(shape)
+    if read.on is None or app.state.endpoint_id != read.on:
+        return "not read: the endpoint it was asked of is no longer bound"
+    if rt is None or rt.runner is None or rt.runner_stale or rt.block.warm_confirmed_at is None:
+        return "not read: the login shape is not up, and a read never brings it up"
+    if read.idle_only and (rt.inflight > 0 or _live_task_handles(app, shape)):
+        return "not read: the login worker is busy"
+    return None
 
 
 # A stop's ONE budget, under the 300 s a client gives a tool call (review r3; the branch's review rounds 2 and 3). Its
@@ -3804,7 +3842,8 @@ async def login_shell(command: str, ctx: Context) -> LoginShellResult:
 
 
 async def _ready_session(
-    app: AppCtx, shape: str, session_id: str, agent: Agent = IMPLICIT, *, agent_call: bool = False
+    app: AppCtx, shape: str, session_id: str, agent: Agent = IMPLICIT, *, agent_call: bool = False,
+    read: _Read | None = None,
 ) -> tuple[GlobusRunner, Session, ShapeRuntime, session_shell.Guard | None] | ShellOutcome:
     """The shared preamble of run_shell and reset_session: reject an unsupported shape, validate the
     session id, provision + bind the runner atomically under app.lock, and refuse to dispatch when
@@ -3828,7 +3867,7 @@ async def _ready_session(
     session = Session(session_id, app.scratch_root)  # validates session_id before provisioning
     for again in (False, True):
         try:
-            return await _ready_locked(app, shape, session, session_id, agent, agent_call=agent_call)
+            return await _ready_locked(app, shape, session, session_id, agent, agent_call=agent_call, read=read)
         except LoginNeededError:
             # no Globus login stored, met at warmth._provision's boundary: nothing reached Globus, nothing was counted.
             # The agent's call gets the login's link (and, once it is stored or lands, is made once more); hpc-bridge's
@@ -3842,17 +3881,25 @@ async def _ready_session(
 
 
 async def _ready_locked(
-    app: AppCtx, shape: str, session: Session, session_id: str, agent: Agent, *, agent_call: bool
+    app: AppCtx, shape: str, session: Session, session_id: str, agent: Agent, *, agent_call: bool,
+    read: _Read | None = None,
 ) -> tuple[GlobusRunner, Session, ShapeRuntime, session_shell.Guard | None] | ShellOutcome:
     """`_ready_session`'s locked step and its answer: provision + bind the runner, count the dispatch, or say why not.
-    Raises LoginNeededError (from `warmth._provision`) before anything is counted."""
+    Raises LoginNeededError (from `warmth._provision`) before anything is counted. `read` (an internal read,
+    `_login_reader`): nothing is provisioned — the command goes out only on the warm runner already bound, in the same
+    locked step that checks it (`_not_up_for_read`)."""
     busy = None
     busy_cancelled = False
     guard: session_shell.Guard | None = None
     async with app.lock:  # provision + bind the runner atomically (no race with a concurrent stop)
         if (other := _agent_not_covered(app, shape, agent)) is not None:   # another agent's yes (swarm phase 2)
             return _another_agents_yes_outcome(app, shape, other, agent)
-        not_warm = await _ensure_warm_runner(app, shape)
+        if read is not None:   # an internal read (`_login_reader`): it never provisions
+            if (why := _not_up_for_read(app, shape, read)) is not None:
+                return ShellOutcome(phase="failed", block_state=_standing_block(app, shape), notice=why)
+            not_warm = None
+        else:
+            not_warm = await _ensure_warm_runner(app, shape)
         rt = _shape_runtime(app, shape)
         runner = rt.runner
         if not_warm is None:
@@ -4087,14 +4134,16 @@ def _hand_back(rt: ShapeRuntime, block: Block) -> None:
 @_fills_spend
 async def _run_shell(
     app: AppCtx, command: str, session_id: str = "default", shape: str = DEFAULT_SHAPE, *, agent_call: bool = False,
-    confirm_spend: bool = False, agent: Agent = IMPLICIT,
+    confirm_spend: bool = False, agent: Agent = IMPLICIT, read: _Read | None = None,
 ) -> ShellOutcome:
     """`agent_call`: the agent's own command (the run_shell tool) — a client cancel keeps it tracked, and the internal
     session is off limits. Internal callers (the scheduler ops on the login shape) leave it False.
 
     `confirm_spend` (batch phase 2a, D2): the user's yes to a hand sbatch / qsub that this session's open envelope
     gated — it then runs with its jobs HELD and each is adopted (`jobs.adopt_hand_submits`). It never confirms a
-    block (ensure_endpoint_up does)."""
+    block (ensure_endpoint_up does).
+
+    `read` (an internal read, `_login_reader`): never provisions — see `_not_up_for_read`."""
     if agent_call and session_id.startswith(_RESERVED_SESSION_PREFIX):
         return _reserved_session_outcome(session_id)
     # Before the dispatch is counted: once it is, nothing may await before its submit (a stop queued behind it must
@@ -4110,7 +4159,7 @@ async def _run_shell(
     use = envs.for_command(app) if agent_call else envs.ForCommand()
     if use.building or use.failed is not None:
         return _env_outcome(app, shape, use)
-    ready = await _ready_session(app, shape, session_id, agent, agent_call=agent_call)
+    ready = await _ready_session(app, shape, session_id, agent, agent_call=agent_call, read=read)
     if isinstance(ready, ShellOutcome):
         return _said_landed(app, ready) if agent_call else ready
     runner, session, rt, guard = ready
@@ -4375,6 +4424,7 @@ async def reset_session(
 # ---- batch phase 1: run_batch / status / cancel (hpc_bridge.batch; vault `Planned/Batch and swarm execution.md`) ---
 
 batch.login_runner = _login_runner   # the free login-shape channel the batch engine's markers and job looks ride
+batch.login_reader = _login_reader   # …and a read on it that never provisions (a queued Job's estimated start)
 batch.login_busy = lambda app: _busy_session(app, "login", _INTERNAL_SESSION)   # an op of ours still holds it
 
 

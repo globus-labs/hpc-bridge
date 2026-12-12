@@ -12,10 +12,12 @@ the agent proposes, the user decides — hpc-bridge never switches a block's que
 - The estimated start. Before a Slurm block is submitted, `sbatch --test-only` with exactly the block's directives
   (`test_only_cmd`; it submits nothing); while a pilot or job is queued, the scheduler's planned start (`squeue --start`
   on Slurm, `estimated.start_time` in `qstat -f` on PBS). Always said as an estimate; one the scheduler does not give
-  (N/A, Unknown, unparsable) is never made up. The reads are free and read-only, ride the login shape (no SSH, never on
-  a route without one), are capped in time (`ESTIMATE_TIMEOUT_S`) and never fail the answer they would join.
+  (N/A, Unknown, unparsable) is never made up. The reads are free and read-only, ride the login shape only while it is
+  up and idle (no SSH, never on a route without one, never provisioning anything), are capped in time
+  (`ESTIMATE_TIMEOUT_S`) and never fail the answer they would join.
 
-The quick-start half is pure; the estimate half reads through an injected login runner (as scheduler_ops does).
+The quick-start half is pure; the estimate half reads through an injected login runner that never provisions
+(server._login_reader).
 """
 from __future__ import annotations
 
@@ -118,8 +120,9 @@ _CMD_CAP_S = 10
 _HORIZON_S = 365 * 86400
 # A queued job's planned start this far in the past is a stale plan, not an estimate: unsaid.
 _STALE_S = 300
-# A job id spliced into a command: a Slurm job number, or a PBS id with its server (`12345.pbs01`); never an
-# array (its subjobs each have their own plan) or anything a shell would read.
+# A job id spliced into a command: a Slurm job number (an array's base id too: `squeue --start` lists its pending tasks
+# earliest first, so the first line is its first task's plan — `while_queued(array=True)` says so), or a PBS id with
+# its server (`12345.pbs01`; never a PBS array's `123[].pbs01`); nothing a shell would read.
 _JOB = re.compile(r"[0-9]{1,12}(\.[A-Za-z0-9][A-Za-z0-9.-]{0,120})?")
 
 _PREFIX = f'T=; command -v timeout >/dev/null 2>&1 && T="timeout {_CMD_CAP_S}"; '
@@ -242,8 +245,12 @@ def _epoch(text: str, offset: int | None) -> int | None:
 
 
 def when_words(est: Estimate) -> str:
-    """When, in the user's terms: the facility's clock time (where its offset was read) and how long from now."""
-    mins = round((est.start - est.now) / 60)
+    """When, in the user's terms: the facility's clock time (where its offset was read) and how long from now, rounded
+    half up (2.5 h is ~3 h; Python's round() would say ~2 h)."""
+    def half_up(x: float) -> int:
+        return math.floor(x + 0.5)
+
+    mins = half_up((est.start - est.now) / 60)
     clock = None
     if est.offset_s is not None:
         t = time.gmtime(est.start + est.offset_s)
@@ -251,8 +258,8 @@ def when_words(est: Estimate) -> str:
                  f"{_MONTHS[t.tm_mon - 1]} {t.tm_mday} {t.tm_hour:02d}:{t.tm_min:02d}")
     if mins <= 1:
         return "at once" + (f" (~{clock} facility time)" if clock else "")
-    rel = (f"in ~{mins} min" if mins < 90 else f"in ~{round(mins / 60)} h" if mins < 36 * 60 else
-           f"in ~{round(mins / 1440)} days")
+    rel = (f"in ~{mins} min" if mins < 90 else f"in ~{half_up(mins / 60)} h" if mins < 36 * 60 else
+           f"in ~{half_up(mins / 1440)} days")
     return f"~{clock} facility time ({rel})" if clock else rel
 
 
@@ -269,9 +276,11 @@ async def _read(run_login: LoginRunner, cmd: str, *, queued: bool) -> Estimate |
 
 
 def _reachable(app: Any) -> bool:
-    """A route hpc-bridge has a login shell on, already up: its endpoint known, and its login shape bound to a worker
-    that has answered. An estimate never starts, warms or bootstraps anything (no SSH): a cold login shape is
-    skipped."""
+    """A cheap first look, with no lock: a route hpc-bridge has a login shell on, its endpoint known, its login shape
+    bound to a worker that has answered. The read itself goes through a runner that never provisions
+    (server._login_reader), which checks again — the same endpoint still bound, its login shape up and idle — in the
+    dispatch's own locked step, so a teardown or a re-bind meanwhile sends nothing: an estimate never warms, starts or
+    bootstraps anything (no SSH), and never reads another facility's login node."""
     from .context import _has_login_shape
 
     if not _has_login_shape(app) or getattr(getattr(app, "state", None), "endpoint_id", None) is None:
@@ -300,12 +309,17 @@ async def before_submit(app: Any, uec: Mapping[str, Any], run_login: LoginRunner
             "--test-only, which submits nothing: an estimate, never a promise. ")
 
 
-async def while_queued(app: Any, job: str, run_login: LoginRunner, *, what: str = "it") -> str:
+async def while_queued(app: Any, job: str, run_login: LoginRunner, *, what: str = "it", array: bool = False) -> str:
     """The sentence for a queued job (`what` names it: a block's pilot, a Job): the scheduler's planned start, or "" —
-    no login shell, an id that is not one job's, no plan given."""
+    no login shell, an id that is not one job's, no plan given. `array`: a Jobs-mode array, its base id recorded — on
+    Slurm the plan read is its first pending task's, and said so; on PBS none is read."""
     from .context import scheduler_of
 
     scheduler = scheduler_of(app)
+    if array:
+        if scheduler == "pbs":
+            return ""
+        what = "its first pending task"
     cmd = queued_cmd(scheduler, job) if _reachable(app) else None
     est = await _read(run_login, cmd, queued=True) if cmd else None
     if est is None:

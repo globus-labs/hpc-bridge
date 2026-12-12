@@ -183,6 +183,27 @@ def test_the_ingest_refuses_a_quick_start_queue_it_cannot_describe():
         "personal.defaults.quick_partition names 'nope', which is not a row of its partitions"]
 
 
+def test_a_personal_route_that_replaces_its_partitions_is_checked_with_the_mapping_it_inherits():
+    """Review item 3: a personal route that replaces `partitions` but inherits `quick_partition` passed the ingest,
+    and read a lane its own partitions do not describe. It is refused at ingest, and read leniently the pair is
+    dropped (never the route)."""
+    delta = _raw("delta")
+    own = {**delta["personal"]["defaults"], "partitions": [{"name": "cpu", "kind": "per_core", "cores": 128}]}
+    bad = {**delta, "personal": {**delta["personal"], "defaults": own}}
+    label = "personal.defaults.quick_partition (inherited from defaults)"
+    assert quick_partition_raw_problems(bad) == [
+        f"{label} names 'gpuA40x4', which is not a row of its partitions",
+        f"{label} names 'gpuA40x4-interactive', which is not a row of its partitions"]
+    entry = CatalogEntry.model_validate({k: v for k, v in bad.items() if k != "aliases"})
+    personal = entry.route("personal")
+    assert [p.name for p in personal.defaults.partitions or ()] == ["cpu"]
+    assert personal.defaults.quick_partition is None and entry.route("facility").defaults.quick_partition == {
+        "gpuA40x4": "gpuA40x4-interactive"}
+    # one that keeps a lane its own partitions describe passes
+    keeps = {**own, "partitions": own["partitions"] + [{"name": "gpuA40x4"}, {"name": "gpuA40x4-interactive"}]}
+    assert quick_partition_raw_problems({**delta, "personal": {**delta["personal"], "defaults": keeps}}) == []
+
+
 async def test_the_terms_say_the_quick_start_queue_on_a_facility_endpoint(monkeypatch):
     """Delta's facility route: its published template takes a partition, so the spend question names the interactive
     lane beside gpuA40x4 — and not once the block is on it."""
@@ -332,6 +353,31 @@ def test_when_is_said_in_the_users_terms():
     assert said(30 * 3600) == "~Dec 13 19:53 facility time (in ~30 h)"
     assert said(3 * 86400) == "~Dec 15 13:53 facility time (in ~3 days)"
     assert said(12 * 60, None) == "in ~12 min"
+    # rounded half up (review item 5: round() said 2.5 h as ~2 h)
+    assert said(150 * 60, None) == "in ~3 h" and said(int(2.5 * 86400), None) == "in ~3 days"
+    assert said(90, None) == "in ~2 min" and said(89, None) == "at once"
+
+
+async def test_a_slurm_arrays_estimate_is_its_first_pending_tasks_and_pbs_arrays_get_none():
+    """Review item 4: Jobs mode records an array's base id, and `squeue --start -j <base>` lists its pending tasks
+    earliest first — the plan read is its first pending task's, and is said so. PBS arrays are not read."""
+    sent: list[str] = []
+
+    async def run(cmd: str) -> ShellOutcome:
+        sent.append(cmd)
+        return ShellOutcome(phase="complete", block_state="warm", exit_code=0,
+                            stdout=f"HPCB_NOW {NOW} -0600\nHPCB_START {NOW + 20 * 60}\n")
+
+    login = SimpleNamespace(runner=object(), block=SimpleNamespace(warm_confirmed_at=1.0))
+    fac = FakeFacility()
+    fac.profile = SimpleNamespace(scheduler="slurm")
+    app = SimpleNamespace(facility=fac, state=SimpleNamespace(endpoint_id="e"), shapes={"login": login})
+    said = await queues.while_queued(app, "1001", run, array=True)
+    assert said.startswith("The scheduler estimates its first pending task will start ~14:13 facility time "
+                           "(in ~20 min)"), said
+    assert sent == [queues.queued_cmd("slurm", "1001")]
+    fac.profile = SimpleNamespace(scheduler="pbs")
+    assert await queues.while_queued(app, "1001.pbs01", run, array=True) == "" and len(sent) == 1
 
 
 class _Real(FakeFacility):
@@ -428,6 +474,96 @@ async def test_never_read_without_a_login_shell_that_is_already_up(monkeypatch):
     assert not queues._reachable(fake)
 
 
+async def _delta_up() -> AppCtx:
+    """Delta's personal route bound, its login shape up — the REAL `_run_shell` and its locked step, fake runners
+    (each records the commands it is sent)."""
+    prof = remote.profile_from_catalog_entry(_entry("delta").route("personal"), user="u", account="")
+    app = AppCtx(facility=_Real(SlurmFacility(prof, cli=None)), profile=Profile())
+    _runners(app)
+    assert (await _ensure_endpoint_up(app, shape="login")).status == "up"
+    return app
+
+
+def _uec(app: AppCtx) -> dict:
+    from hpc_bridge import warmth
+
+    return {**warmth._seed_uec(app, "compute"), "account": DELTA_ACCOUNT}
+
+
+@pytest.mark.parametrize("change", ["teardown", "rebind"])
+async def test_a_teardown_or_rebind_during_the_read_never_brings_an_endpoint_up(monkeypatch, change):
+    """Review of 850d201, item 1: `_reachable` is a look with no lock, and the read's first await (the submission
+    reading) came before its locked step, where the runner used to provision: a teardown there made the estimate
+    bootstrap the endpoint again over SSH, and a re-bind sent facility A's test submission to facility B's login node.
+    The read is now an internal read that never provisions, bound to the endpoint it was made for and checked in the
+    dispatch's own locked step: nothing goes out, nothing is brought up, and no estimate is said."""
+    from hpc_bridge import warmth
+
+    app = await _delta_up()
+    calls: list[str] = []
+    real = app.facility.provision
+
+    async def provision(profile):
+        calls.append("provision")
+        return await real(profile)
+
+    async def bootstrap(profile):
+        calls.append("bootstrap (SSH)")
+        return await real(profile)
+
+    app.facility.provision, app.facility.bootstrap = provision, bootstrap
+    login_runner = app.shapes["login"].runner
+    before = len(login_runner.commands)
+    real_detect = server._detect_submission
+
+    async def detect(command, shape):
+        if "sbatch --test-only" in command:   # a teardown, or a connect to another facility, lands here
+            async with app.lock:
+                warmth._drop_all_shapes(app, bank=True)
+                if change == "rebind":
+                    app.state.endpoint_id = "another-facilitys-endpoint"
+        return await real_detect(command, shape)
+
+    monkeypatch.setattr(server, "_detect_submission", detect)
+    assert queues._reachable(app)
+    said = await queues.before_submit(app, _uec(app), server._login_reader(app))
+    assert said == "" and calls == [], (said, calls)
+    assert len(login_runner.commands) == before and "login" not in app.shapes
+    assert app.state.endpoint_id == (None if change == "teardown" else "another-facilitys-endpoint")
+
+
+async def test_the_read_goes_out_on_the_warm_login_shape_it_was_bound_to(monkeypatch):
+    """The same real path, nothing changing under it: the command is sent on the login shape's own runner, once, and
+    nothing is provisioned (the fake runner answers no estimate, so none is said)."""
+    app = await _delta_up()
+    runner = app.shapes["login"].runner
+    before = len(runner.commands)
+    assert await queues.before_submit(app, _uec(app), server._login_reader(app)) == ""
+    assert len(runner.commands) == before + 1   # the one read, wrapped in the internal session's shell
+    # bound to another endpoint than the one bound now (a re-bind after it was made): nothing is sent
+    assert await queues.before_submit(app, _uec(app), server._login_reader(app, "an-earlier-endpoint")) == ""
+    assert len(runner.commands) == before + 1
+
+
+@pytest.mark.parametrize("busy", ["inflight", "task"])
+async def test_a_busy_login_worker_is_never_queued_behind(monkeypatch, busy):
+    """Review item 2: with an agent's command on the login shape's one worker, the read had waited the whole 15 s and
+    then queued behind it. It is now skipped at once, as run_shell's cold-answer probe is (`login.inflight` or a live
+    task on the login shape), and nothing is sent."""
+    app = await _delta_up()
+    rt = app.shapes["login"]
+    before = len(rt.runner.commands)
+    if busy == "inflight":
+        rt.inflight += 1
+    else:
+        monkeypatch.setattr(server, "_live_task_handles", lambda app_, shape: [("login-9", object())])
+    t0 = time.monotonic()
+    assert await queues.before_submit(app, _uec(app), server._login_reader(app)) == ""
+    assert time.monotonic() - t0 < 5 and len(rt.runner.commands) == before
+    out = await server._login_reader(app)("true")
+    assert out.phase == "failed" and out.notice == "not read: the login worker is busy", out
+
+
 def _probe(state: str, job: str = "4242") -> scheduler_ops.PilotProbe:
     return scheduler_ops.PilotProbe("queued", "", frozenset({job}), (), live=((job, state, "Priority", "PENDING"),),
                                     subject=job)
@@ -488,6 +624,16 @@ async def test_a_queued_jobs_status_says_when_the_scheduler_plans_to_start_it(tm
     world.sched.set(native, expected_start=time.time() + 20 * 60)
     st = await server._status(world.app, job)
     assert "The scheduler estimates it will start ~" in st.notice and "(in ~20 min)" in st.notice, st.notice
+    # an array (its own world: its own envelope): its base id is recorded, and the plan read is its first pending task's
+    # (review item 4)
+    (tmp_path / "array").mkdir()
+    sched = FakeSched(tmp_path / "sched-array", user="u")
+    world = SimpleNamespace(sched=sched, app=_world_app(tmp_path / "array", sched))
+    arr = await _confirmed(world.app, command="sleep {index}", array="0-3")
+    world.sched.set(arr.job.native_id, expected_start=time.time() + 40 * 60)
+    st = await server._status(world.app, arr.job.job_id)
+    assert st.job.state == "PENDING" and "The scheduler estimates its first pending task will start ~" in st.notice
+    assert "(in ~40 min)" in st.notice, st.notice
 
 
 def test_every_estimate_read_is_free_read_only_and_capped():

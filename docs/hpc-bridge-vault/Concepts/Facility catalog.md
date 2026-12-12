@@ -73,7 +73,8 @@ strictly at ingest (`partitions_raw_problems`). Expanse and Anvil carry theirs s
 the partition a block is on — `{gpuA40x4: gpuA40x4-interactive}`, or a lane for CPU work and one for GPU work
 (Anvil's `{shared: debug, …, gpu: gpu-debug}`). Each name is a row of `partitions` (a lane's `max_walltime`,
 `max_nodes_per_job` and billing weights are what the terms say of it), checked at ingest
-(`quick_partition_raw_problems`; a personal route checks against the partitions it inherits), read leniently. The
+(`quick_partition_raw_problems`; a personal route's own or inherited mapping against its own or inherited partitions),
+read leniently (a pair its partitions do not describe is dropped). The
 terms and `RouteSummary.quick_start` point at it in one line, its rate never understated; hpc-bridge never switches to
 it ([[queues]]). Set on Expanse, Delta (both routes), DeltaAI and Anvil (both routes), read live 2026-12-12; the PBS
 facilities and Perlmutter default to their debug queues already. Re-ingest pending.
