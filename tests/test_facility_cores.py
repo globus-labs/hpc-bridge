@@ -449,7 +449,7 @@ async def test_r6_a_default_block_of_unknown_size_says_what_a_row_can_use(monkey
     text = r.notice or ""
     assert "can use 1 CPU, though the block may hold — and bill — the whole node" in text, text
     assert ("For more, ask for cores=N (the CPUs the work needs), or a partition the registry sizes (gpuA40x4, "
-            "gpuA100x4, gpuA100x8, gpuH200x8).") in text, text
+            "gpuA100x4, gpuA100x8, gpuH200x8, gpuA40x4-interactive).") in text, text
     anvil = await _session(monkeypatch)
     r = await _ensure_endpoint_up(anvil, shape="compute", account=ACCOUNT, partition=UNSIZED)
     assert "can use 1 CPU, though the block may hold — and bill — the whole node" in (r.notice or ""), r.notice

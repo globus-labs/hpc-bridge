@@ -65,7 +65,10 @@
          why: "NCSA DeltaAI: node sharing is the default (smallest unit 1 GH200); up to 48 h; charge factor 1"}
       - {name: ghx4-interactive, kind: per_core, cores: 288, memory_gb: 474.4, gpus: 4, mem_per_core_mb: 1000,
          max_mem_per_core_known: true, max_nodes_per_job: 2, billing: {cpu: 27.777776, mem_gb: 18.12389, gpu: 2000},
-         why: "NCSA DeltaAI: shared nodes; up to 2 h, one job per user; charge factor 2"}
+         max_walltime: "02:00:00", why: "NCSA DeltaAI: shared nodes; up to 2 h, one job per user; charge factor 2"}
+    # For a short test, the queue that usually starts sooner (hpc_bridge.queues): the terms say it, never switch to it.
+    # Its limits and weights read live 2026-12-12 (MaxTime 02:00:00, MaxNodes 2; twice ghx4's weights).
+    quick_partition: {ghx4: ghx4-interactive}
   provenance: curated
   last_validated: 2026-12-11
   verification:                     # an SSH entry's: the free check's date, by hand (agentic/registry_reprove.py is MEP-only)

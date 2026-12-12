@@ -5,6 +5,39 @@ installed plugin only when that version changes); git tags mark releases.
 
 ## Unreleased
 
+### Added
+- **Queue awareness: the queue a facility keeps for short tests, and the scheduler's estimated start** (vault
+  `Modules/queues.md`; `src/hpc_bridge/queues.py`, `catalog/entry.py`, `terms.py`, `notices/spend.py`, `server.py`,
+  `jobs.py`, the Expanse, Delta, DeltaAI and Anvil seeds; proof `tests/test_queue_awareness.py`). Discovery first:
+  hpc-bridge states the facts, the agent proposes, hpc-bridge never switches a queue by itself. Old → new:
+  - the terms named only the block's own queue → a route may name, per partition, the queue it keeps for short tests
+    (`defaults.quick_partition`, each a described partition), and where the block is not on it the terms
+    (connect_facility, the spend question, the account floor: `block.quick_partition`) and list_facilities
+    (`routes[].quick_start`) say it in one line, e.g. "For a short test, partition 'gpuA40x4-interactive' usually
+    starts sooner: ≤1 h, ≤4 nodes, at twice the rate of 'gpuA40x4'." — the rate the largest ratio of any billing
+    weight, rounded up, never understated; "its rate not known here" where the weights are not curated (Expanse).
+    Set from values read live on 2026-12-12: Expanse `debug` (30 min, 2 nodes), Delta `gpuA40x4-interactive` (1 h,
+    4 nodes, twice gpuA40x4's weights; both routes), DeltaAI `ghx4-interactive` (2 h, 2 nodes, twice ghx4's), Anvil
+    `debug` for CPU partitions (the same rate; its limits not read) and `gpu-debug` for `gpu` (the same rate; its 16
+    GPU nodes, 30 min, one running job per user; both routes) — each lane described as its nodes were read, so a
+    block switched there is priced;
+  - an unconfirmed ensure_endpoint_up said nothing of the wait → on Slurm, where the route's login shape is up, it
+    adds Slurm's estimate for exactly that block (`sbatch --test-only` on the block's own script, which submits
+    nothing): "Slurm estimates a block on these terms would start ~14:05 facility time (in ~12 min) — …: an estimate,
+    never a promise.";
+  - a provisioning answer for a queued pilot, and `status("job-…")` for a PENDING Job, said only that it was queued →
+    they add the scheduler's planned start (`squeue --start`; PBS's `estimated.start_time` from `qstat -f`), said as an
+    estimate — for a Slurm array, its first pending task's. No estimate the scheduler does not give (N/A, Unknown,
+    unreadable) is ever said; each read is free and read-only, and goes through a read that never provisions
+    (`server._login_reader`): only on the endpoint it was made for, while its login shape is already up and idle (no
+    SSH, never on a facility endpoint, never a warm-up or a bootstrap, never queued behind an agent's command), capped
+    at 15 s, and never failing the answer.
+
+  **Format change:** registry entries may carry `defaults.quick_partition` (a mapping of partition names) and a
+  partition row `max_walltime` (HH:MM:SS); `BlockTerms` gains `quick_partition` and `RouteSummary` `quick_start`.
+  Older plugins ignore the new keys. The registry needs a re-ingest for list_facilities and the facility routes to
+  carry them.
+
 ### Changed
 - **The README opens with a tile the live runner draws: the facilities hpc-bridge was tested on, one link to their
   status page** (vault `Planned/Live facility testing.md`, decision L33; `live/tile.py`, `live/status.py`,

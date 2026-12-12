@@ -34,10 +34,17 @@
     max_blocks: 1
     # What a block can be on each (hpc_bridge.resources, 2026-10-24): on `shared` a slice — the first block's terms
     # propose a few cores, and a request over the QOS's 127 CPUs per job is refused before it can pend forever; on
-    # `compute` whole nodes only. From the facts above (the 2026-10-06 re-prove); memory and billing weights not curated.
+    # `compute` whole nodes only. From the facts above (the 2026-10-06 re-prove); memory and billing weights not curated
+    # (hpc-bridge counts Expanse's SU as cores × hours). `debug`, the queue for short tests, read live 2026-12-12
+    # (free, read-only): MaxTime 00:30:00, MaxNodes 2, and the same TRESBillingWeights as `shared` (CPU=3600,
+    # Mem=1800G) — not written here, as `shared`'s are not; whether it shares nodes was not read.
     partitions:
       - {name: shared, kind: per_core, why: "per-core charging; QOS max 127 CPUs per job", cores: 128,
          max_cores_per_job: 127}
       - {name: compute, kind: whole_node, why: "whole-node charging", cores: 128}
+      - {name: debug, max_walltime: "00:30:00", max_nodes_per_job: 2,
+         why: "SDSC Expanse: for short tests; MaxTime 00:30:00, MaxNodes 2; billed as shared (read live 2026-12-12)"}
+    # For a short test, the queue that usually starts sooner (hpc_bridge.queues): the terms say it, never switch to it.
+    quick_partition: {shared: debug, compute: debug}
   provenance: curated
   last_validated: 2026-10-06

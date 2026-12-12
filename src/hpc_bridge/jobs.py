@@ -48,7 +48,7 @@ import time
 from dataclasses import dataclass, field, replace
 from typing import Any, Literal
 
-from . import batch, earlier, meter, resources, row_engine, session_shell
+from . import batch, earlier, meter, queues, resources, row_engine, session_shell
 from . import envs as env_mod  # block environments
 from .config import _parse_hhmmss
 from .context import AppCtx, _has_login_shape, facility_key, scheduler_of
@@ -2106,6 +2106,7 @@ async def status(app: AppCtx, ident: str) -> BatchStatus:
         if row is None:
             return _status_refused(ident, f"no job {ident} in the ledger")
         e = led.envelope(row["envelope_id"])
+        bound = app.state.endpoint_id   # the job's facility's endpoint, when it is the one bound (its estimate's)
         if e is not None and e.get("facility") == facility_key(app):
             t = await tick(app, envelope_ids=[e["id"]])
         else:
@@ -2121,6 +2122,13 @@ async def status(app: AppCtx, ident: str) -> BatchStatus:
         note += f"; charged {fig(info.charged)} {info.unit}, up to {fig_up(info.committed)} more."
         if info.state == "PENDING" and info.reason and site_limit(info.reason):
             note += _limit_words(info.reason, ident)
+        elif (info.state == "PENDING" and row.get("native_id") and t.ok and _can_reach(app)
+              and batch.login_reader is not None
+              # still queued on the bound facility: the scheduler's planned start, said as an estimate (free, capped,
+              # never provisioning; skipped while the login worker is busy)
+              and (estimate := await queues.while_queued(app, str(row["native_id"]), batch.login_reader(app, bound),
+                                                         array=bool(row.get("array_spec"))))):
+            note += " " + estimate.strip()
         if info.meter_source in ("missing", "squeue"):
             note += (" sacct did not list it" + (" (it could not be read: " + t.error + ")" if t.error and not t.ok
                                                  else "") + ": it is counted at its full walltime until sacct does.")
