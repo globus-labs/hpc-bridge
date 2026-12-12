@@ -1869,11 +1869,16 @@ def test_the_daily_recolour_workflow():
     assert "secrets." not in text and "--force" not in text and " -f " not in text   # the default token; no force
 
 
-def test_the_readme_has_one_badge_per_manifest_route():
+def test_every_readme_badge_is_a_manifest_route():
+    """The README lists only the routes whose check has passed (the maintainer, 2026-12-11: "the badges for facilities
+    that are known good"); a route joins once a sweep passes it. So every badge it shows is a manifest route — never a
+    typo or a retired one — and the table is not empty; the manifest may hold more than it shows."""
     import re
 
     readme = (REPO / "README.md").read_text()
-    shown = set(re.findall(r"facility-status/badges/([a-z0-9-]+)\.json", readme))
+    shown = re.findall(r"facility-status/badges/([a-z0-9-]+)\.json", readme)
     facilities = manifest.load_manifest(manifest.MANIFEST, registry=_registry())
-    assert shown == {f"{f.id}-{r.name}" for f in facilities for r in f.routes}
+    routes = {f"{f.id}-{r.name}" for f in facilities for r in f.routes}
+    assert shown and len(shown) == len(set(shown)), shown          # each route once
+    assert set(shown) <= routes, set(shown) - routes
     assert "facility-status/STATUS.md" in readme

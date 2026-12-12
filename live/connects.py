@@ -328,14 +328,17 @@ class NoAnswer(Exception):
 
 async def _within(aw: Awaitable[Any], deadline: float) -> Any:
     """`aw`, cancelled once the real clock passes `deadline` (hpc-bridge's SSH helper kills its ssh child when
-    cancelled): NoAnswer then."""
+    cancelled): NoAnswer then. `asyncio.timeout`, never `wait_for`: on Python 3.11 `wait_for` runs `aw` as a task of its
+    own, and a KeyboardInterrupt raised in a task escapes the event loop instead of reaching the route's handler (CI,
+    2026-12-12); `timeout` awaits it in this task, as 3.12's `wait_for` does."""
     left = deadline - time.monotonic()
     if left <= 0:
         if asyncio.iscoroutine(aw):
             aw.close()
         raise NoAnswer
     try:
-        return await asyncio.wait_for(aw, left)
+        async with asyncio.timeout(left):
+            return await aw
     except TimeoutError:
         raise NoAnswer from None
 
