@@ -1,22 +1,24 @@
 """A live facility sweep: the `connects` level (free) on every route of every facility the manifest lists, and, with
 `--level runs`, then the `runs` level (billed, small: live/runs.py) on each route whose connects passed.
 
-    python -m live.run [--only crux,anvil] [--level connects|runs] [--push] [--dry-run]
+    python -m live.run [--only crux,anvil] [--level connects|runs] [--jobs N] [--push] [--dry-run]
     python -m live.run --apply <root>/results/<sweep>.json [--push]     # publish a sweep's kept results later
 
 1. The plan, from `live/facilities.yaml` (public) and `live/facilities.local.yaml` (yours, gitignored).
-2. The Globus login, checked once; the `facility-status` worktree made ready (a git problem stops here, before any
-   connect); then the sign-in round, on your own open SSH sign-ins (shared: live/signin.py): each MFA facility's
-   connection not yet open is listed with the line to run in your own terminal, and the runner waits for you. One
-   still closed is `skipped`.
+2. The Globus login, checked once (every worker shares it: live/workers.py); the `facility-status` worktree made
+   ready (a git problem stops here, before any connect); then the sign-in round, on your own open SSH sign-ins
+   (shared: live/signin.py): each MFA facility's connection not yet open is listed with the line to run in your own
+   terminal, and the runner waits for you. One still closed is `skipped`.
 3. One clock reading (UTC): the sweep's id and every result's date.
-4. Each route: `connects` through hpc-bridge's own functions (live/connects.py), ending in a teardown; at `--level
-   runs`, then its runs level (live/runs.py): the budget checked against hpc-bridge's own terms, the route's cap and
-   the facility's month (`<root>/spend.json`) before anything bills, one small block, `hostname; nproc`, released, its
-   cost reconciled with the scheduler's own record (a facility route's over its personal route, once that has run),
-   torn down. Ctrl-C stops the sweep after the route in flight, whose block is stopped and whose teardown still runs
-   (further Ctrl-C held off until they end). A facility route's runs pass writes its registry entry's verification
-   block into this checkout's seed: a file to commit (never committed here).
+4. Each facility in a worker process of its own (live/workers.py), at most `--jobs` at once (default 4), its routes
+   one after another. Each route: `connects` through hpc-bridge's own functions (live/connects.py), ending in a
+   teardown; at `--level runs`, then its runs level (live/runs.py): the budget checked against hpc-bridge's own terms,
+   the route's cap and the facility's month (`<root>/spend.json`, shared by the workers under its lock) before anything
+   bills, one small block, `hostname; nproc`, released, its cost reconciled with the scheduler's own record (a facility
+   route's over its personal route, once that has run), torn down. Ctrl-C reaches every worker: each stops after its
+   route in flight, whose block is stopped and whose teardown still runs (further Ctrl-C held off until they end), and
+   no facility starts after it. A facility route's runs pass writes its registry entry's verification block into this
+   checkout's seed: a file to commit (never committed here).
 5. The results: built from an allow-list (live/public.py), kept in `<root>/results/` whatever happens next, put on
    top of origin's `facility-status` (the source of truth: the worktree is reset to it, so a result removed there stays
    removed and the commit fast-forwards whatever the daily re-colour pushed; the later sweep wins), every generated file
@@ -26,10 +28,11 @@
 `--dry-run` prints the plan (at `--level runs`, each route's partition, size, walltime, account masked and cap) and
 the sign-in list, and touches nothing remote. Everything the runner keeps is under
 `<root>` (default: your user cache's `hpcb-live`; HPC_BRIDGE_LIVE_DIR or --root; never inside ~/.hpc-bridge):
-hpc-bridge's state for the sweep (HPC_BRIDGE_STATE_DIR=<root>/state) and plugin data (CLAUDE_PLUGIN_DATA=
-<root>/plugin-data: the registry's cache), the branch's worktree, each sweep's results and its raw log (local only,
-scrubbed, 0600), and the month's spend ledger (`spend.json`, 0600). Its SSH sockets alone are yours:
-HPC_BRIDGE_SSH_CONTROL_DIR=~/.hpc-bridge/cm (--ssh-control-dir), the masters your ssh config keeps for your MFA
+hpc-bridge's state for each facility's worker (HPC_BRIDGE_STATE_DIR=<root>/state/<facility>) and plugin data
+(CLAUDE_PLUGIN_DATA=<root>/plugin-data: the registry's cache), the branch's worktree, each sweep's results and its raw
+log (local only, scrubbed, 0600: each route's record, and every worker's lines by facility), the workers' hand-over
+files while they run (`<root>/work`), and the month's spend ledger (`spend.json`, 0600). Its SSH sockets alone are
+yours: HPC_BRIDGE_SSH_CONTROL_DIR=~/.hpc-bridge/cm (--ssh-control-dir), the masters your ssh config keeps for your MFA
 facilities, shared (hpc-bridge from before PR #322 ignores the setting). `connects` never bills; `full` is not built.
 
 Exit: 0 all passed or skipped; 1 a failure among the results; 2 nothing run (a refusal); 3 the allow-list refused the
@@ -38,13 +41,13 @@ public files (nothing committed); 4 git failed after the sweep (the results kept
 from __future__ import annotations
 
 import argparse
-import asyncio
 import copy
 import datetime as dt
 import json
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import tomllib
@@ -53,8 +56,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from live import branch, connects, manifest, public, runs, scrub, signin, status, verification
-from live.connects import HpcBridge, Outcome, Target
+from live import branch, connects, manifest, public, runs, scrub, signin, status, verification, workers
+from live.connects import Outcome, Target
 from live.manifest import Facility, Local, LocalFacility, ManifestError, Route
 
 CHECKOUT = Path(__file__).resolve().parents[1]   # the code under test: its version and commit
@@ -100,9 +103,9 @@ LOCK_FILE = "sweep.lock"
 
 def take_lock(root: Path) -> int | None:
     """An exclusive lock on `<root>/sweep.lock` (flock, never waited for), held for the whole sweep: two sweeps on one
-    runner's dir would share its ledger (each losing the other's reservations), its hpc-bridge state and its endpoint
-    names. The open file's descriptor, or None when another sweep holds it. Released by `release_lock`, or by the
-    process's exit."""
+    runner's dir would share its hpc-bridge state and its endpoint names. The open file's descriptor, or None when
+    another sweep holds it. The facilities' workers inherit it (live/workers.py), so it is held until the last of them
+    ends. Released by `release_lock`, or once every process holding it has exited."""
     import fcntl
 
     root.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -118,12 +121,10 @@ def take_lock(root: Path) -> int | None:
 
 
 def release_lock(fd: int) -> None:
-    import fcntl
-
-    try:
-        fcntl.flock(fd, fcntl.LOCK_UN)
-    finally:
-        os.close(fd)
+    """This process's hold on the sweep's lock let go by closing its descriptor, never by an unlock: the workers share
+    the lock's open file description (they inherit it), so `flock(LOCK_UN)` would let the lock go under any still
+    running. Closed, it goes once the last process holding it has exited."""
+    os.close(fd)
 
 
 def inside_own_state(root: Path) -> bool:
@@ -139,9 +140,9 @@ def keep_awake(platform: str = sys.platform, spawn: Callable[..., Any] = subproc
     when caffeinate cannot start, the sweep runs as before (said once)."""
     if platform != "darwin":
         return False
-    try:
+    try:   # in a session of its own: the terminal's Ctrl-C must not end it while the releases and teardowns run
         spawn(["caffeinate", "-i", "-w", str(os.getpid())], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-              stderr=subprocess.DEVNULL)
+              stderr=subprocess.DEVNULL, start_new_session=True)
     except OSError as exc:
         print(f"Note: could not keep this Mac awake ({exc}); a sleep mid-sweep drops the SSH sign-ins.")
         return False
@@ -459,13 +460,18 @@ def save_records(root: Path, sweep_id: str, records: list[dict[str, Any]]) -> Pa
     return path
 
 
-def write_log(root: Path, sweep_id: str, done: Sequence[tuple[Planned, Outcome]], scrubber: scrub.Scrubber) -> Path:
-    """The sweep's raw transcript, scrubbed, in the runner's own dir (0600): the maintainer's, never published."""
+def write_log(root: Path, sweep_id: str, done: Sequence[tuple[Planned, Outcome]], scrubber: scrub.Scrubber,
+              lines: dict[str, list[str]] | None = None) -> Path:
+    """The sweep's raw transcript, scrubbed, in the runner's own dir (0600): the maintainer's, never published. Each
+    route's record, and what each facility's worker printed, its lines kept together (`transcript.txt`)."""
     d = root / "logs" / _safe(sweep_id)
     for p, o in done:
         _write_private(d / f"{p.facility.id}-{p.route.name}-{p.level}.json", json.dumps(scrubber.obj(
             {"result": o.result, "reason": o.reason, "step": o.step, "evidence": o.evidence, "detail": o.detail,
              "spend": o.spend, "raw": o.raw, "notes": o.notes, "warnings": o.warnings}), indent=2, default=str))
+    if lines:
+        text = "\n\n".join(f"== {fid} ==\n" + "\n".join(said) for fid, said in lines.items())
+        _write_private(d / "transcript.txt", scrubber.text(text) + "\n")
     return d
 
 
@@ -721,6 +727,9 @@ def _parser() -> argparse.ArgumentParser:
     where.add_argument("--results", type=Path, default=None,
                        help="write the results into this folder instead (no git: nothing committed or pushed)")
     ap.add_argument("--dry-run", action="store_true", help="print the plan and the sign-in list; touch nothing remote")
+    ap.add_argument("--jobs", type=int, default=workers.DEFAULT_JOBS, metavar="N",
+                    help=f"facilities at once, each in a worker process of its own (default {workers.DEFAULT_JOBS}); "
+                         "a facility's routes always run one after another")
     ap.add_argument("--apply", type=Path, default=None, metavar="RESULTS_JSON",
                     help="publish a sweep's kept results (<root>/results/<sweep>.json) instead of sweeping")
     ap.add_argument("--root", type=Path, default=None,
@@ -744,10 +753,13 @@ def _utcnow() -> dt.datetime:
 
 
 def main(argv: list[str] | None = None, *, ask: Callable[[str], str] = input,
-         clock: Callable[[], dt.datetime] = _utcnow, api: Any = None) -> int:
+         clock: Callable[[], dt.datetime] = _utcnow) -> int:
     a = _parser().parse_args(argv)
     if a.level not in BUILT_LEVELS:
         print(f"--level `{a.level}`: not built yet: the runner runs `connects` (free) and `runs` (billed, small).")
+        return EXIT_REFUSED
+    if a.jobs < 1:
+        print(f"--jobs {a.jobs}: at least 1 (the facilities run at once, each in a worker of its own).")
         return EXIT_REFUSED
     root = (a.root or default_root()).expanduser().resolve()
     if inside_own_state(root):
@@ -821,18 +833,18 @@ def main(argv: list[str] | None = None, *, ask: Callable[[str], str] = input,
               "dir. Nothing was run.")
         return EXIT_REFUSED
     try:
-        return _locked_sweep(a, root, plan, facilities, local, entries, hosts, cd, ledger, ask=ask, clock=clock,
-                             api=api)
+        return _locked_sweep(a, root, plan, facilities, local, entries, hosts, cd, ledger, lock, ask=ask, clock=clock)
     finally:
         release_lock(lock)
 
 
 def _locked_sweep(a: argparse.Namespace, root: Path, plan: list[Planned], facilities: Sequence[Facility],
                   local: Local, entries: dict[str, Any], hosts: dict[str, list[str]], cd: str,
-                  ledger: runs.Ledger | None, *, ask: Callable[[str], str], clock: Callable[[], dt.datetime],
-                  api: Any) -> int:
-    """The sweep itself, under the runner's dir's lock (`main`): the Globus login, the branch's worktree, the sign-in
-    round, the one clock reading, the routes, then the results."""
+                  ledger: runs.Ledger | None, lock: int, *, ask: Callable[[str], str],
+                  clock: Callable[[], dt.datetime]) -> int:
+    """The sweep itself, under the runner's dir's lock (`main`): the Globus login (once: every worker shares it), the
+    branch's worktree, the sign-in round, the one clock reading, the facilities' workers (live/workers.py), then the
+    results, written once."""
     if globus_login_required():
         print("No Globus login is stored (or it lacks a scope hpc-bridge needs): every route needs it. Log in once "
               "through hpc-bridge (the authenticate tool in a session), then run the sweep again. Nothing was run.")
@@ -856,54 +868,66 @@ def _locked_sweep(a: argparse.Namespace, root: Path, plan: list[Planned], facili
     sweep_id = now.strftime("%Y-%m-%dT%H:%M:%SZ")
     print(f"sweep {sweep_id} (UTC)")
     scrubber = build_scrubber(facilities, local, plan, entries)
-    progress = Progress()
-    # each block's month is read when it is reserved (a sweep may cross midnight UTC into a new month)
-    ctx = runs.Ctx(ledger, sweep_id, now=clock) if ledger is not None else None
-    try:
-        asyncio.run(sweep(plan, api or (runs.Billed() if ctx is not None else HpcBridge()), closed=closed,
-                          progress=progress, scrubber=scrubber, ctx=ctx))
-    except KeyboardInterrupt:   # one that escaped the route's own handling: what finished is kept
-        progress.interrupted = True
-        current = progress.current
-        if current is not None:
-            warn = ([connects._left_running(current.target, "the sweep was interrupted while it ran")]
-                    if current.target.kind != "facility" else [])
-            if current.level == "runs":
-                warn.append(f"{current.label}: its runs block may have started and may still bill: list your jobs on "
-                            f"a {current.facility.id} login node and cancel the hpc-bridge one by its job id.")
-            progress.done.append((current, Outcome("skipped", public.INTERRUPTED, "interrupted", {}, "interrupted",
-                                                   warnings=warn, interrupted=True)))
-            for w in warn:
-                print(f"WARNING: {w}")
-    if ctx is not None:   # a facility route's block whose accounting was never read: settled as not read
-        for i, (q, o) in enumerate(progress.done):
-            if o.later is not None:
-                before = len(o.warnings)
-                progress.done[i] = (q, runs.settle(o, None, "interrupted", ctx.ledger))
-                for w in o.warnings[before:]:
-                    print(f"WARNING: {w}")
-        write_verifications(progress.done, now.date())
+    jobs = workers.jobs_for(plan, closed=closed, sweep=sweep_id, root=root, scrubber=scrubber,
+                            runs_level=ledger is not None)
+    if len(jobs) > 1:
+        print(f"{min(a.jobs, len(jobs))} of {len(jobs)} facilities at a time, each in a worker of its own (its lines "
+              "prefixed with its id); a facility's routes one after another.")
+    work_dir = root / "work" / _safe(sweep_id)
+    gathered = workers.run_all(jobs, at_once=a.jobs, work_dir=work_dir, lock=lock, clock=clock)
+    if ledger is not None:
+        write_verifications(gathered.done, now.date())
     # the runner's own SIGINT held while the results are written; the terminal left as the maintainer has it, since
     # git runs here and may need it (a passphrase, a host key, pinentry: review round 4)
     with connects.hold_interrupts("writing the sweep's results", terminal=False):
-        for _p, o in progress.done:
+        for _p, o in gathered.done:
             scrubber.add(accounts=o.accounts)
-        log = write_log(root, sweep_id, progress.done, scrubber)
+        log = write_log(root, sweep_id, gathered.done, scrubber, gathered.lines)
         ver, sha = version(), commit_sha()
-        records = [record(p, o, now=now, sweep_id=sweep_id, ver=ver, sha=sha) for p, o in progress.done]
+        records = [record(p, o, now=now, sweep_id=sweep_id, ver=ver, sha=sha) for p, o in gathered.done]
         saved = save_records(root, sweep_id, records)
-        counts = {k: sum(o.result == k for _p, o in progress.done) for k in ("pass", "failed", "skipped")}
+        counts = {k: sum(o.result == k for _p, o in gathered.done) for k in ("pass", "failed", "skipped")}
         summary = ", ".join(f"{n} {k}" for k, n in counts.items() if n) or "nothing run"
         code = publish(a.results or wt or root, worktree=a.results is None, facilities=facilities, records=records,
                        today=now.date(), message=f"sweep {sweep_id}: {a.level}: {summary}",
                        push=a.push, saved=saved, results_dir=root / "results")
-    print(f"sweep {sweep_id}: {summary}{' (interrupted)' if progress.interrupted else ''}. Results kept in {saved}; "
-          f"the raw log (local only) in {log}")
+    shutil.rmtree(work_dir, ignore_errors=True)   # the hand-over files: what they held is in the results and the log
+    troubles = [f"{len(gathered.lost)} worker(s) handed back no results" if gathered.lost else "",
+                f"{len(gathered.unstarted)} could not start" if gathered.unstarted else "",
+                f"the runner met an error ({gathered.error})" if gathered.error else ""]
+    said = "".join(f"; {t}" for t in troubles if t)
+    print(f"sweep {sweep_id}: {summary}{said}{' (interrupted)' if gathered.interrupted else ''}. Results kept in "
+          f"{saved}; the raw log (local only) in {log}")
+    left = may_be_left(gathered)
+    if left:
+        print("What may still be running or billing (each said above, by facility):")
+        for w in left:
+            print(f"  WARNING: {w}")
     if code:
         return _then_pending(code, a, root)
-    if progress.interrupted:
+    if gathered.error:   # its workers were stopped by the runner, not by a Ctrl-C: a failure
+        return _then_pending(EXIT_FAILED, a, root)
+    if gathered.interrupted:
         return _then_pending(EXIT_INTERRUPTED, a, root)
-    return _then_pending(EXIT_FAILED if counts["failed"] else EXIT_OK, a, root)
+    failed = counts["failed"] or gathered.lost or gathered.unstarted
+    return _then_pending(EXIT_FAILED if failed else EXIT_OK, a, root)
+
+
+def may_be_left(gathered: workers.Gathered) -> list[str]:
+    """Every warning the workers' routes gave (an endpoint left on a login node, a block that may still bill), said
+    again in one place at the end: the facilities' lines interleave while they run. And, for a worker that handed back
+    no results, what its facility may have left, with every block job it named (its `runs.JOB_SAID` lines)."""
+    left = [w for _p, o in gathered.done for w in o.warnings]
+    for job in gathered.lost:
+        billed = any(p.level == "runs" and not p.skip for p in job.steps)
+        jobs = [ln for ln in gathered.lines.get(job.facility, []) if runs.JOB_SAID in ln]
+        left.append(f"{job.facility}: its worker ended without handing back its results (what it printed is above, and "
+                    "in the log): a route of it may have left its endpoint running on a login node"
+                    + (f", and its runs block may still bill: list your jobs on a {job.facility} login node and cancel "
+                       "the hpc-bridge one by its job id" if billed else "")
+                    + (f" (it named: {'; '.join(jobs)})" if jobs else "")
+                    + f". `python -m live.run --only {job.facility}` reconnects by name and tears down what it finds.")
+    return left
 
 
 def apply_saved(a: argparse.Namespace, root: Path, facilities: Sequence[Facility],
@@ -940,7 +964,9 @@ def apply_saved(a: argparse.Namespace, root: Path, facilities: Sequence[Facility
 
 
 if __name__ == "__main__":
-    code = main()
+    from live import run  # the module under its own name, not __main__: a worker unpickles the plan it is sent
+
+    code = run.main()
     sys.stdout.flush()
     sys.stderr.flush()
     os._exit(code)   # the Globus Compute SDK can leave threads that hold the interpreter open (registry_reprove.py)

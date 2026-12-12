@@ -1,7 +1,7 @@
 # Live facility testing and the README tile
 
 > [!abstract] In one line
-> A scripted runner (no model) checks hpc-bridge on every facility the maintainer can reach, at three levels: connects, runs, full. It records each result with its date, and the README opens with a tile the runner draws — hpc-bridge's wordmark over one pill per facility known good, each route's mark showing how recently it was proven — linked to a status page, so a reader can see what works where. Decided 2026-12-08 (maintainer). **Stage 1 built 2026-12-11** (branch `feat/live-facility-badges`): the free part — the manifest, the sign-in round, `connects` on both routes, the results on `facility-status`, the daily redraw ([[#Stage 1 as built]]). **The tile replaced the per-route badges on 2026-12-12** (L33; branch `feat/facility-tile`). **Stage 2, the billed `runs` level, built 2026-12-12** (branch `feat/live-runs`; L34–L44, [[#Stage 2 (runs) as built]]). `full` is not built yet. It follows [[Facility routes]].
+> A scripted runner (no model) checks hpc-bridge on every facility the maintainer can reach, at three levels: connects, runs, full. It records each result with its date, and the README opens with a tile the runner draws — hpc-bridge's wordmark over one pill per facility known good, each route's mark showing how recently it was proven — linked to a status page, so a reader can see what works where. Decided 2026-12-08 (maintainer). **Stage 1 built 2026-12-11** (branch `feat/live-facility-badges`): the free part — the manifest, the sign-in round, `connects` on both routes, the results on `facility-status`, the daily redraw ([[#Stage 1 as built]]). **The tile replaced the per-route badges on 2026-12-12** (L33; branch `feat/facility-tile`). **Stage 2, the billed `runs` level, built 2026-12-12** (branch `feat/live-runs`; L34–L44, [[#Stage 2 (runs) as built]]). **Facilities run in parallel since 2026-12-12** (branch `feat/live-parallel`; L45–L48, [[#Parallel per facility (2026-12-12)]]). `full` is not built yet. It follows [[Facility routes]].
 
 ## Why
 
@@ -199,7 +199,8 @@ sweep):
   that app only once it passed, and it is revoked when the route ends. The source scan holds it (billed names only in
   `live/runs.py`, each in such a function); the runtime guards hold it in the sweeps: at `--level connects` no billed
   call at all, at `--level runs` none for an app without a passed check.
-- **L37. A queue budget; a cancel only by job id.** A block still queued past `queue_wait_min` (default 30) is stopped
+- **L37. A queue budget; a cancel only by job id.** A block still queued past `queue_wait_min` (default 30; 90 since
+  L47) is stopped
   and the route `skipped`, `runs: queued too long` (a busy queue is not hpc-bridge's failure) — `failed` when that stop
   is not confirmed (the block may still start and bill; review of stage 2). The runner itself never
   cancels anything: a personal route's block is released by hpc-bridge's stop (its cancel, by job id); a facility
@@ -249,6 +250,32 @@ From the review of stage 2 (2026-12-12; confirmed findings):
   ledger keeping the worst case; a ledger that cannot be saved when a block is settled is said, and stops neither the
   route's result nor the other routes, whose results, log and verification files are still written.
 
+After the first billed sweep (2026-12-12: Delta and Expanse lost to queues longer than the 30-minute wait; the
+maintainer approved L45–L47, and L48 is a confirmed bug):
+- **L45. One worker process per facility, at most `--jobs N` at once (default 4).** A facility's routes stay one after
+  another in its worker (they share a login node and an account; some debug queues allow one job per user). The
+  parent holds `<root>/sweep.lock` for the whole sweep, starts and watches the workers, writes one results file and
+  one log, and pushes once. Each worker keeps hpc-bridge's state in `<root>/state/<facility>` (one bound endpoint, one
+  meter, one spend approval: never shared across facilities), and shares the one Globus login (signed in once: below)
+  and the maintainer's SSH sign-ins (different facilities, different hosts). The first Ctrl-C goes to every worker;
+  each worker's shielded release and teardown still run, and the parent waits for them, then says what may still bill.
+  `--jobs 1` is the sequential sweep; `--dry-run`, `--only`, `--level` and `--push` are unchanged.
+- **L46. The month's ledger under a lock.** Every load-check-reserve-save and every settle happens under an exclusive
+  `flock` on a sidecar, `<root>/spend.json.lock`, the file re-read from disk each time, never trusted from memory:
+  two workers booking at once can neither lose an entry nor pass a facility's monthly 20 in a unit.
+- **L47. Shorter blocks, longer waits.** A runs block's walltime defaults to `00:05:00` (the check needs under a
+  minute; a short job backfills), and `queue_wait_min` to 90 (pending is free).
+- **L48. An SU bill in the facility's own units.** Expanse's partitions bill by MAX_TRES with
+  `TRESBillingWeights=cpu=3600,mem=1800.00G,node=0` (read live 2026-12-12): one core-hour is 3600 billing units, and its
+  SU are core-hours, so a bill of billing × elapsed failed every Expanse block "spend understated" at 3600 times. An SU
+  bill is its billing over a committed per-facility constant, billing units per SU (`runs.BILLING_UNITS_PER_SU`:
+  Expanse 3600, every other facility 1). Never the partition's live CPU weight: the first build divided by it, and the
+  review of the parallel build (2026-12-12) found that elsewhere a weight is a price — Anvil's `highmem` (`CPU=4.0`,
+  in the repo's own seed) charges a core-hour 4 SU, so its bill would have read 4× low and passed an understated worst
+  case. The live weight is still read at reconciliation (`scontrol show partition <p> -o`; not a finite number above 0
+  counts as none) and said in the result's local log, as evidence only (its public evidence keeps to the allow-list,
+  L41).
+
 ## The facilities
 
 | Facility | Routes | Charges | Levels | Sign-in |
@@ -287,8 +314,8 @@ Two YAML files beside the runner (as built, 2026-12-11):
 - **`live/facilities.local.yaml`, gitignored: the maintainer's.** Per facility: `ssh_host` (the host or alias their
   `~/.ssh/config` knows: required for a brought cluster, optional for a registry personal route, whose registry host
   is the default), `accounts` (route → the one allocation it may charge), `gpu` (the GPU opt-in) and `runs` (route →
-  its block: `partition`, `cores` / `gpus` / `whole_node` / `nodes`, `walltime` (default `00:15:00`), `cap` (a number
-  and a unit: SU, GPU-hours or node-hours) and `queue_wait_min` (default 30); the partition and size default to the
+  its block: `partition`, `cores` / `gpus` / `whole_node` / `nodes`, `walltime` (default `00:05:00`, L47), `cap` (a
+  number and a unit: SU, GPU-hours or node-hours) and `queue_wait_min` (default 90, L47); the partition and size default to the
   registry route's, L35); and `scrub`, more strings never to publish. `live/facilities.local.example.yaml` is the
   committed template, with placeholders.
 
@@ -432,8 +459,9 @@ billed call behind a passed budget check (L36).
    `--dry-run` says what would go).
 
 `<root>` is `hpcb-live` in the user cache (`~/Library/Caches` on macOS, `$XDG_CACHE_HOME` or `~/.cache` elsewhere), or
-`--root` / `HPC_BRIDGE_LIVE_DIR`. hpc-bridge's state for the sweep is `<root>/state` (`HPC_BRIDGE_STATE_DIR`, with
-`HPC_BRIDGE_TEST_GUARD=1` so the default `~/.hpc-bridge` is refused outright) and its plugin data `<root>/plugin-data`
+`--root` / `HPC_BRIDGE_LIVE_DIR`. hpc-bridge's state is one dir per facility's worker, `<root>/state/<facility>` (L45;
+`<root>/state` until then: `HPC_BRIDGE_STATE_DIR`, with `HPC_BRIDGE_TEST_GUARD=1` so the default `~/.hpc-bridge` is
+refused outright) and its plugin data `<root>/plugin-data`
 (`CLAUDE_PLUGIN_DATA`); its SSH sockets are the maintainer's (`HPC_BRIDGE_SSH_CONTROL_DIR=~/.hpc-bridge/cm`, L23; on
 hpc-bridge from before PR #322, `<root>/state/cm`). The first sweep on a facility may build hpc-bridge's endpoint venv
 on its login node (free, minutes), as any first connect does. Exit: 0, all passed or skipped; 1, a failure among the
@@ -461,8 +489,11 @@ the connects sweep behind guards that allow none, and the source scan (L36).
    `needs_confirmation` with the block's terms; checked against the block configured (L34).
 4. **Budget** (`runs.refusal`), after a facility route's metadata is read (for L40): the GPU opt-in, the worst case
    known, within the cap, within the month the block starts in, read now (L35, L43). Refused: `skipped`, then the
-   teardown; nothing was reserved or confirmed.
-5. **The block:** the worst case reserved in the ledger, in that same month; the approval recorded (L36); `ensure_endpoint_up(confirm_spend=True)` polled every 30 s within the queue budget (L37), each job id
+   teardown; nothing was reserved or confirmed. The check and the booking below happen under one hold of the ledger's
+   lock, the month re-read from disk (`runs.check_and_book`, L46).
+5. **The block:** the worst case reserved in the ledger, in that same month (an entry with an `id`, by which it is
+   settled); the approval recorded (L36); `ensure_endpoint_up(confirm_spend=True)` polled every 30 s within the queue
+   budget (L37; 90 min by default, L47), each job id
    it names kept; up → `run_shell("hostname; nproc", shape="compute")` (a cold worker waited for), `nproc` published
    as `cpus`, the worker's canary kept (a facility stop drops the shape).
 6. **The release** (shielded: a Ctrl-C or a second cancel waits for it): `stop_endpoint`, retried until `down` on a
@@ -471,8 +502,11 @@ the connects sweep behind guards that allow none, and the source scan (L36).
    command. A facility route's drain is a note naming the same.
 7. **hpc-bridge's meter** (L38), then the reading: a personal route's accounting over its own login shape, polled
    every 60 s until the job has left the queue (20 min at most) — an error there fails the route, `runs: bill not
-   read (<class>)` (L44); a facility route's metadata read again (unchanged: its verification block), its accounting
-   deferred (L39).
+   read (<class>)` (L44); for an SU bill on Slurm, then the partition's CPU billing weight over the same login node,
+   as evidence beside the bill, never its divisor (`runs.cpu_weight`, L48); a facility route's metadata read again
+   (unchanged: its verification block), its accounting deferred (L39). Each job id hpc-bridge names for the block is
+   said at once, in one plain line with its cancel command (`runs.note_job`), so a worker that hands back nothing still
+   names the job to cancel.
 8. **Teardown** (a detach on a facility route), shielded and in a `finally`: it always runs (L44); the approval
    revoked.
 9. **Settle** (`runs.settle`): the ledger takes the bill (a save that fails is said, never fatal); the result its
@@ -497,6 +531,71 @@ far below its 15-minute worst case, so `runs: spend understated` would mean a re
 hpc-bridge's session meter starts at the worker's first answer, not at the job's start, so the worker's boot is in the
 bill and not in the meter: expect a negative `gap` on most routes — evidence, not a failure. A facility template that
 keeps the node count or walltime to itself gives no `max_node_hours`: that route is `runs: cost not known`.
+
+**What the first sweep found** (2026-12-12): Delta and Expanse queued past their 30 minutes (L45, L47), and the
+reconciliation would have failed every Expanse block at 3600 times its bill (L48). Since L47 a block with no
+`walltime` of its own is 5 minutes, so a facility endpoint whose template fixes its walltime (another than 5 minutes)
+refuses it: `runs: terms not as asked` (skipped). Name the route's own walltime in its runs block there.
+
+## Parallel per facility (2026-12-12)
+
+`live/workers.py` (L45). `run.py`'s sweep splits the plan into one job per facility (`workers.jobs_for`, the plan's
+order) and `workers.run_all` runs them, at most `--jobs` at once (default 4), started in the plan's order and gathered
+in it, whatever order they finish in. Each job is pickled into `<root>/work/<sweep>/<facility>.spec` (0600) for its
+worker — a snapshot of the plan, so an edit of the local file during the sweep never reaches a worker started later —
+and the worker, `python -m live.workers <spec>`, runs `run.sweep` over the facility's steps exactly as the sequential
+sweep did (the runs level's reads over the personal route and its interrupted-settling included), then hands back its
+outcomes beside the spec as JSON (`workers.result_text`: each step by its place in the job, its outcome's fields),
+which the parent reads against its own steps (`result_from`). The parent then writes the verification blocks, the one
+results file, the one log (each route's record, and `transcript.txt` with each facility's lines together, scrubbed)
+and publishes once; the hand-over files are removed.
+
+- **A worker's process.** A session of its own (`start_new_session`) with its stdin `/dev/null`: the terminal's Ctrl-C
+  reaches the parent alone, never a worker's ssh, so no worker needs to hold the terminal. Its stdout and stderr go to
+  `<root>/work/<sweep>/<facility>.out`, which the parent passes on line by line, prefixed `[<facility>]`: a worker never
+  blocks on the parent, and should the parent die it runs on to its end, its releases and teardowns included. It
+  inherits the descriptor of `<root>/sweep.lock` (`pass_fds`), so the lock is held until the last worker ends; the
+  parent lets go only by closing its own descriptor (`run.release_lock`), since an unlock on the shared open file
+  description would let the lock go under its workers. Its `PYTHONPATH` starts with this checkout and the
+  `hpc_bridge` the parent imported: it runs the code under test.
+- **The parent watches to the end.** `run_all` returns only once every worker it started has ended, whatever it meets
+  meanwhile: a line it cannot print (stdout a pipe whose reader died with the Ctrl-C) is dropped; a worker the system
+  will not start (EAGAIN, ENOSPC) is said, nothing of it ran, and none starts after it (`Gathered.unstarted`); any
+  other error of its own stops every worker as a Ctrl-C would and waits for them (`Gathered.error`: the sweep exits 1).
+- **Its state.** `HPC_BRIDGE_STATE_DIR=<root>/state/<facility>` (`workers.own_state`): its bound endpoint, meter,
+  spend approval and login-node records are its own. The rest of the isolation (`run.isolate`: the test guard, the
+  plugin data, the shared SSH control dir, the overrides dropped) is the parent's environment, inherited.
+- **The Globus login, signed in once.** hpc-bridge keeps no tokens of its own: `hpc_bridge/login.py` rides the Globus
+  Compute SDK's token store, `storage.db` in `~/.globus_compute` (or `GLOBUS_COMPUTE_USER_DIR`), which
+  `HPC_BRIDGE_STATE_DIR` does not move; the runner sets neither. So every worker reads the one store the parent checked
+  (`globus_login_required`) — a test reads each worker's store path and finds the parent's. Sharing it is safe: it is
+  SQLite (the SDK's `SQLiteTokenStorage`), whose file lock orders the writes of a refresh, and Globus Auth's refresh
+  tokens stay valid while they are used (not single-use), so workers refreshing at once all stay signed in. A login
+  copied to a login node is built from it in a temp dir of its own (`credentials.build_minimal_storage_db`).
+- **Ctrl-C.** The parent counts presses while the workers run; the first goes to every worker running (SIGINT to each
+  worker's process alone, never its ssh): each worker's sweep is cancelled as the sequential sweep's was, its route in
+  flight stopped, its block's release and its teardown shielded and run to their end. No facility starts after it, the
+  parent waits for every worker, then writes what finished and says again, in one place, every warning (an endpoint
+  left, a block that may still bill, with its job id). A later press is said, not passed on. Ctrl-\ or SIGTERM is
+  passed on to every worker, and all quit at once, as the runner always has. A worker that comes back interrupted
+  without a Ctrl-C also stops further starts. A worker never meets Python's default Ctrl-C handler, whose
+  KeyboardInterrupt could land after its sweep and cost what finished (review, 2026-12-12): the parent starts it with
+  SIGINT blocked (`workers._sigint_blocked`, inherited), its first line sets a handler that counts presses for its whole
+  life and unblocks SIGINT (a press held since its start lands there), and the first press cancels its sweep's task,
+  cooperatively (`_until_pressed`); its result is written under the same handler. `caffeinate` runs in a session of its
+  own, so the terminal's Ctrl-C does not end keep-awake while the releases and teardowns run.
+- **A worker that hands back nothing** (it died before writing its results): its lines are kept, the sweep exits 1,
+  and the parent says what its facility may have left, with every block job id the worker said and
+  `python -m live.run --only <facility>` to clear it.
+- **Tests** (`tests/test_live_runner.py`, "one worker per facility" and the review's section): the loop with fake
+  workers (at most `--jobs` at once, the plan's order, a real SIGINT passed on once; a worker that will not start, a
+  dead terminal, an error of the parent's own, each watched to the end), and real worker processes running a fake
+  hpc-bridge (`tests/live_fake_worker.py`): two at once with `--jobs 2`, one after another with `--jobs 1`, each its own
+  state dir, the one token store, its own session; a Ctrl-C reaching both workers, each torn down, the third never
+  started; a worker that hands back nothing; a dead terminal; a Ctrl-C landing as a worker ends (its results still
+  come back) and as it starts (held for its handler); the lock held by a worker after the parent let go. The sweep's
+  other tests run each worker in the test's own process (`workers.InThisProcess`, through the same JSON hand-back),
+  where their fakes are.
 
 ## Open (to settle in the build)
 - ~~Where the runner lives~~: a top-level `live/` (L9, 2026-12-11).

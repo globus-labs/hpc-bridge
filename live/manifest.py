@@ -39,11 +39,13 @@ UNITS = ("SU", "GPU-hours", "node-hours")
 _UNIT_WORDS = {"SU": "SU", "GPU-hours": "GPU-hours", "GPU-h": "GPU-hours", "node-hours": "node-hours",
                "node-h": "node-hours"}
 RUN_CAP_MAX = 2.0          # the standing budget (L5): at most 2 SU or node-hours a run
-DEFAULT_WALLTIME = "00:15:00"
-DEFAULT_QUEUE_WAIT_MIN = 30
+# The block's check needs under a minute, and a short job backfills sooner; waiting in the queue is free, and the first
+# billed sweep (2026-12-12) lost Delta and Expanse to queues longer than 30 minutes (the maintainer, 2026-12-12).
+DEFAULT_WALLTIME = "00:05:00"
+DEFAULT_QUEUE_WAIT_MIN = 90
 _CAP = re.compile(r"^(?P<n>\d+(?:\.\d+)?)\s+(?P<u>[A-Za-z-]+)$")
 _WALLTIME = re.compile(r"^(?P<h>\d{2}):(?P<m>[0-5]\d):00$")
-_PARTITION = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
+PARTITION = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")   # a partition or queue name (runs.py's commands too)
 # a brought cluster's manifest may correct the probe's proposal with public settings only
 _NOT_DETAILS = {"ssh_host", "env_setup", "endpoint_name"}
 _ID = re.compile(r"^[a-z0-9][a-z0-9-]{0,39}$")
@@ -342,8 +344,8 @@ def _runs_block(raw: Any, gpu: bool, where: str) -> RunsConfig:
     if whole is not None and not isinstance(whole, bool):
         raise ManifestError(f"{where}: `whole_node` is true or false")
     part = raw.get("partition")
-    if part is not None and not (isinstance(part, str) and _PARTITION.fullmatch(part)):
-        raise ManifestError(f"{where}: `partition` is a partition or queue name ({_PARTITION.pattern})")
+    if part is not None and not (isinstance(part, str) and PARTITION.fullmatch(part)):
+        raise ManifestError(f"{where}: `partition` is a partition or queue name ({PARTITION.pattern})")
     wt = raw.get("walltime", DEFAULT_WALLTIME)
     w = _WALLTIME.fullmatch(wt) if isinstance(wt, str) else None
     if w is None or int(w["h"]) * 60 + int(w["m"]) < 1:

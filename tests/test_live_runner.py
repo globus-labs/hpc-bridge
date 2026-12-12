@@ -19,6 +19,7 @@ import types
 import xml.etree.ElementTree as ET
 from itertools import pairwise
 from pathlib import Path
+from typing import ClassVar
 
 import pytest
 import yaml
@@ -28,7 +29,7 @@ LIVE = REPO / "live"
 if str(REPO) not in sys.path:   # `live` is a top-level folder of the checkout, beside src/
     sys.path.insert(0, str(REPO))
 
-from live import branch, connects, manifest, recolour, run, scrub, signin, status, tile  # noqa: E402
+from live import branch, connects, manifest, recolour, run, scrub, signin, status, tile, workers  # noqa: E402
 
 TODAY = dt.date(2026, 12, 11)
 NOW = dt.datetime(2026, 12, 11, 9, 30, 0, tzinfo=dt.UTC)
@@ -1381,6 +1382,9 @@ def sweep_world(tmp_path, monkeypatch):
     monkeypatch.setattr(pool, "open_campaign", _guard(violations, "open_campaign", pool.open_campaign))
     monkeypatch.setattr(run, "globus_login_required", lambda: False)
     monkeypatch.setattr(run, "keep_awake", lambda: False)   # no real caffeinate from a test
+    # each facility's worker runs here, where the fakes are (a worker process would reach the real hpc-bridge);
+    # tests/live_fake_worker.py starts real worker processes with fakes of their own
+    monkeypatch.setattr(workers, "START", workers.InThisProcess)
     for knob in ("POLL_S", "COLD_POLL_S", "TEARDOWN_POLL_S"):
         monkeypatch.setattr(connects, knob, 0)
     events: list[str] = []
@@ -1419,10 +1423,12 @@ def test_one_sweep_end_to_end(sweep_world, capsys):
     assert not any(c[0] == "connect" and c[1] == "mid-live" for c in hpcb.calls)   # still closed: never connected
     assert not any(c[0] == "connect" and c[1].startswith("gone") for c in hpcb.calls)   # paused
 
-    # the runner's own state, always: hpc-bridge's state dir and plugin data under its root, nothing under HOME, the
-    # overrides dropped; its own endpoint names and titles, never the maintainer's
+    # the runner's own state, always: hpc-bridge's state dir (each facility's worker its own) and plugin data under its
+    # root, nothing under HOME, the overrides dropped; its own endpoint names and titles, never the maintainer's
     connects_ = [c for c in hpcb.calls if c[0] == "connect"]
-    assert {c[5]["HPC_BRIDGE_STATE_DIR"] for c in connects_} == {str(root / "state")}
+    assert {(c[1].split("-")[0], c[5]["HPC_BRIDGE_STATE_DIR"]) for c in connects_} == {
+        (fid, str(root / "state" / fid)) for fid in ("anvil", "crux", "bee")}
+    assert os.environ["HPC_BRIDGE_STATE_DIR"] == str(root / "state")   # the parent's, set back after each worker
     assert {c[5]["CLAUDE_PLUGIN_DATA"] for c in connects_} == {str(root / "plugin-data")}
     assert {c[5]["HPC_BRIDGE_SSH_CONTROL_DIR"] for c in connects_} == {str(w["tmp"] / "cm")}   # the shared sign-ins
     assert (root / "plugin-data" / "catalog-cache" / "index.json").is_file()
@@ -1647,11 +1653,13 @@ def test_a_result_the_allow_list_refuses_is_never_published_and_kept_locally(swe
 def test_the_sweep_keeps_a_mac_awake_for_as_long_as_it_runs():
     """The second live sweep (2026-12-11) ran on battery: the Mac idle-slept, every SSH sign-in dropped, five routes came
     back "needs sign-in" and one teardown could not reach its login node. On macOS the runner holds `caffeinate -i -w
-    <its pid>` (it ends with the runner); elsewhere, or if it cannot start, nothing changes."""
+    <its pid>` (it ends with the runner) in a session of its own, so the terminal's Ctrl-C cannot end it while the
+    releases and teardowns that Ctrl-C asked for still run; elsewhere, or if it cannot start, nothing changes."""
     spawned = []
-    assert run.keep_awake("darwin", lambda argv, **kw: spawned.append(argv)) is True
-    assert spawned == [["caffeinate", "-i", "-w", str(os.getpid())]]
-    assert run.keep_awake("linux", lambda argv, **kw: spawned.append(argv)) is False and len(spawned) == 1
+    assert run.keep_awake("darwin", lambda argv, **kw: spawned.append((argv, kw))) is True
+    assert [argv for argv, _kw in spawned] == [["caffeinate", "-i", "-w", str(os.getpid())]]
+    assert spawned[0][1]["start_new_session"] is True
+    assert run.keep_awake("linux", lambda argv, **kw: spawned.append((argv, kw))) is False and len(spawned) == 1
 
     def missing(argv, **kw):
         raise FileNotFoundError("caffeinate")
@@ -2414,8 +2422,10 @@ def _terms(**over):
 
 
 def _cfg(cap: str = "0.5 SU", **over):
+    """A 1-core, 15-minute runs block on `shared` (the terms of `_terms`)."""
     amount, unit = cap.split(" ", 1)
-    return manifest.RunsConfig(cap=manifest.Cap(float(amount), unit), **{"partition": "shared", "cores": 1, **over})
+    return manifest.RunsConfig(cap=manifest.Cap(float(amount), unit),
+                               **{"partition": "shared", "cores": 1, "walltime": "00:15:00", **over})
 
 
 def test_the_local_file_takes_a_runs_block_per_route_and_refuses_what_the_budget_does_not_allow():
@@ -2426,8 +2436,9 @@ def test_the_local_file_takes_a_runs_block_per_route_and_refuses_what_the_budget
                  "personal": {"partition": "gpu", "gpus": 1, "walltime": "00:10:00", "cap": "0.25 GPU-h",
                               "queue_wait_min": 10}}}}}, facilities)
     fac, per = local.get("anvil").runs["facility"], local.get("anvil").runs["personal"]
-    assert (fac.partition, fac.cores, fac.walltime, fac.cap) == ("shared", 1, "00:15:00", manifest.Cap(0.5, "SU"))
-    assert fac.queue_wait_min == 30 and fac.gpus is None and fac.whole_node is None
+    # the defaults: a 5-minute walltime (the check needs under one; a short job backfills), a 90-minute queue wait
+    assert (fac.partition, fac.cores, fac.walltime, fac.cap) == ("shared", 1, "00:05:00", manifest.Cap(0.5, "SU"))
+    assert fac.queue_wait_min == 90 and fac.gpus is None and fac.whole_node is None
     assert (per.gpus, per.walltime, per.cap, per.queue_wait_min) == (1, "00:10:00", manifest.Cap(0.25, "GPU-hours"),
                                                                       10)
     assert str(per.cap) == "0.25 GPU-hours"
@@ -2550,6 +2561,15 @@ def test_the_monthly_ledger_counts_a_block_at_its_worst_until_its_spend_is_known
 
 
 SACCT_DONE = "77654321|COMPLETED|108|1|billing=1,cpu=1,mem=1896M,node=1\nHPCB_SACCT_RC=0\n"
+# `scontrol show partition <p> -o`, as three facilities answer it (trimmed): Expanse bills by MAX_TRES with a core-hour
+# worth 3600 billing units, Anvil one, and Midway3 sets no weights (Slurm then bills a job's CPUs)
+PARTITION_EXPANSE = ("PartitionName=shared AllowGroups=ALL Default=NO MaxTime=2-00:00:00 State=UP TotalCPUs=12800 "
+                     "PriorityTier=1 OverSubscribe=NO DefMemPerCPU=1024 MaxMemPerCPU=2048 "
+                     "TRESBillingWeights=cpu=3600,mem=1800.00G,node=0\nHPCB_SCONTROL_RC=0\n")
+PARTITION_ANVIL = ("PartitionName=shared AllowGroups=ALL Default=YES MaxTime=4-00:00:00 State=UP DefMemPerCPU=1896 "
+                   "MaxMemPerCPU=1896 TRESBillingWeights=CPU=1.0\nHPCB_SCONTROL_RC=0\n")
+PARTITION_NO_WEIGHTS = ("PartitionName=caslake AllowGroups=ALL Default=NO MaxTime=1-12:00:00 State=UP "
+                        "OverSubscribe=NO DefMemPerCPU=4000\nHPCB_SCONTROL_RC=0\n")
 
 
 def _qstat(state: str, used: str = "00:06:00", job: str = "8150.polaris-pbs-01") -> str:
@@ -2606,9 +2626,16 @@ def test_the_one_test_is_the_terms_worst_case_covering_the_schedulers_bill():
     assert r.ROUNDING_S <= 10                                    # a rounding margin, nothing more
 
 
-def _blocked(r, *, hpcb, unit="SU", worst=0.25, tail=()):
+def _ledger(tmp: Path):
+    """A fresh month's ledger of its own, under the test's tmp dir."""
+    import tempfile
+
+    return _runs().Ledger(Path(tempfile.mkdtemp(dir=tmp)) / "spend.json")
+
+
+def _blocked(r, tmp, *, hpcb, unit="SU", worst=0.25, tail=()):
     """A provisional outcome of a block that ran its command, as run_runs leaves it for the reconciliation."""
-    led = r.Ledger({"schema": 1, "entries": []}, None)
+    led = _ledger(tmp)
     i = led.reserve(facility="anvil", route="personal", sweep="2026-12-11T09:30:00Z", month="2026-12", unit=unit,
                     worst=worst)
     price = r.Price(unit=unit, worst=worst, node_hours=0.25, nodes=1, gpu_weight=None)
@@ -2618,10 +2645,10 @@ def _blocked(r, *, hpcb, unit="SU", worst=0.25, tail=()):
                             later=blk), led
 
 
-def test_the_reconciliation_fails_only_a_bill_above_the_worst_case_and_publishes_the_meter_as_evidence():
+def test_the_reconciliation_fails_only_a_bill_above_the_worst_case_and_publishes_the_meter_as_evidence(tmp_path):
     r, p = _runs(), _public()
     acct = r.parse_accounting("slurm", "77654321", SACCT_DONE)     # the bill: 0.03 SU
-    o, led = _blocked(r, hpcb=0.03)
+    o, led = _blocked(r, tmp_path, hpcb=0.03)
     o = r.settle(o, acct, "", led)
     assert (o.result, o.reason, o.spend) == ("pass", p.PASS_RUNS, 0.03)
     assert o.evidence["unit"] == "SU" and o.evidence["reconciled"] is True
@@ -2629,24 +2656,24 @@ def test_the_reconciliation_fails_only_a_bill_above_the_worst_case_and_publishes
     assert led.month_total("anvil", "2026-12", "SU") == pytest.approx(0.03)   # settled at the scheduler's figure
     # the meter far below or far above the bill: measured and published, never decisive
     for meter, gap in ((0.001, -0.029), (0.2, 0.17)):
-        o, led = _blocked(r, hpcb=meter)
+        o, led = _blocked(r, tmp_path, hpcb=meter)
         o = r.settle(o, acct, "", led)
         assert (o.result, o.reason, o.evidence["reconciled"]) == ("pass", p.PASS_RUNS, True), meter
         assert o.evidence["meter"] == meter and o.evidence["gap"] == gap
-    o, led = _blocked(r, hpcb=None)                                 # no meter: still decided by the worst case
+    o, led = _blocked(r, tmp_path, hpcb=None)                       # no meter: still decided by the worst case
     o = r.settle(o, acct, "", led)
     assert (o.result, o.reason) == ("pass", p.PASS_RUNS) and "meter" not in o.evidence and "gap" not in o.evidence
     # a bill above the terms' worst case: FAILED, both figures in the reason
-    o, led = _blocked(r, hpcb=0.03, worst=0.02)
+    o, led = _blocked(r, tmp_path, hpcb=0.03, worst=0.02)
     o = r.settle(o, acct, "", led)
     assert (o.result, o.evidence["reconciled"], o.spend) == ("failed", False, 0.03)
     assert o.reason == "runs: spend understated (worst 0.02 < bill 0.03 SU)" and p.reason_ok(o.reason)
     # not read: unknown, its worst case published and kept in the ledger
-    o, led = _blocked(r, hpcb=0.03)
+    o, led = _blocked(r, tmp_path, hpcb=0.03)
     o = r.settle(o, None, "still in the queue", led)
     assert (o.result, o.reason, o.evidence["reconciled"]) == ("pass", p.runs_unknown("still in the queue"), "unknown")
     assert o.spend == 0.25 and led.month_total("anvil", "2026-12", "SU") == 0.25 and "gap" not in o.evidence
-    o, led = _blocked(r, hpcb=0.03, tail=["teardown: not confirmed (tearing_down)"])
+    o, led = _blocked(r, tmp_path, hpcb=0.03, tail=["teardown: not confirmed (tearing_down)"])
     o = r.settle(o, acct, "", led)
     assert (o.result, o.reason) == ("failed", f"{p.PASS_RUNS}; then teardown: not confirmed (tearing_down)")
     for done in (p.PASS_RUNS, p.runs_unknown("still in the queue"), o.reason):
@@ -2768,8 +2795,9 @@ class _FakeBilled:
     `stop_status` the release's answer; every call recorded, and every billed one checked against the approval."""
 
     def __init__(self, *, kind="personal", up_after=0, stop_status=None, job="77654321", hang=None,
-                 sacct=SACCT_DONE, hpcb=0.03, terms=None):
+                 sacct=SACCT_DONE, hpcb=0.03, terms=None, partition=PARTITION_NO_WEIGHTS):
         self.kind, self.up_after, self.job, self.hang, self.sacct, self.hpcb = kind, up_after, job, hang, sacct, hpcb
+        self.partition = partition   # what `scontrol show partition <p> -o` answers
         self.stop_status = stop_status or ("draining" if kind == "facility" else "down")
         self.calls: list[tuple] = []
         self.terms_answer = terms or _terms()
@@ -2826,7 +2854,8 @@ class _FakeBilled:
 
     async def run_shell(self, app, command):
         self.calls.append(("login", command))
-        return types.SimpleNamespace(phase="complete", exit_code=0, stdout=self.sacct, stderr_snippet="", notice=None)
+        out = self.partition if "scontrol show partition" in command else self.sacct
+        return types.SimpleNamespace(phase="complete", exit_code=0, stdout=out, stderr_snippet="", notice=None)
 
     async def stop(self, app):
         self.calls.append(("stop",))
@@ -2852,24 +2881,24 @@ class _FakeBilled:
         return types.SimpleNamespace(status="down", notice="")
 
 
-def _target(kind="personal"):
+def _target(kind="personal", facility="anvil"):
     if kind == "facility":
-        return connects.Target("anvil", "facility", "facility", connect_as="anvil", entry=object(), scheduler="slurm")
-    return connects.Target("anvil", "personal", "personal", connect_as="anvil-personal", entry=object(), host="h",
-                           endpoint_name="hpc-bridge-live-anvil-personal", scheduler="slurm")
+        return connects.Target(facility, "facility", "facility", connect_as=facility, entry=object(), scheduler="slurm")
+    return connects.Target(facility, "personal", "personal", connect_as=f"{facility}-personal", entry=object(),
+                           host="h", endpoint_name=f"hpc-bridge-live-{facility}-personal", scheduler="slurm")
 
 
-def _go(api, kind="personal", *, cfg=None, ledger=None, later=False, quiet=True, cancel_after=None, now=None):
+def _go(api, kind="personal", *, tmp, cfg=None, ledger=None, later=False, quiet=True, cancel_after=None, now=None,
+        facility="anvil", partition="shared"):
     r = _runs()
-    ask = r.Ask(account="cis999111", cfg=cfg or _cfg(), partition="shared", send_walltime=False, gpu_ok=False,
+    ask = r.Ask(account="cis999111", cfg=cfg or _cfg(), partition=partition, send_walltime=False, gpu_ok=False,
                 later=later, registry="anvil" if kind == "facility" else None,
                 mep_uuid="0e0e0e0e-0000-4000-8000-000000000000" if kind == "facility" else None)
-    ctx = r.Ctx(ledger=ledger or r.Ledger({"schema": 1, "entries": []}, None), sweep="2026-12-11T09:30:00Z",
-                now=now or (lambda: NOW))
+    ctx = r.Ctx(ledger=ledger or _ledger(tmp), sweep="2026-12-11T09:30:00Z", now=now or (lambda: NOW))
     said: list[str] = []
 
     async def go():
-        task = asyncio.create_task(r.run_runs(api, _target(kind), ask, ctx, sleep=lambda s: asyncio.sleep(0),
+        task = asyncio.create_task(r.run_runs(api, _target(kind, facility), ask, ctx, sleep=lambda s: asyncio.sleep(0),
                                               out=said.append))
         if cancel_after is not None:
             await asyncio.sleep(cancel_after)
@@ -2880,14 +2909,16 @@ def _go(api, kind="personal", *, cfg=None, ledger=None, later=False, quiet=True,
     return o, ctx, said
 
 
-def test_a_personal_route_runs_one_block_releases_it_and_reconciles_over_its_login_node():
+def test_a_personal_route_runs_one_block_releases_it_and_reconciles_over_its_login_node(tmp_path):
     r, p = _runs(), _public()
     api = _FakeBilled()
-    o, ctx, _said = _go(api)
+    o, ctx, _said = _go(api, tmp=tmp_path)
     names = [c[0] for c in api.calls]
-    assert names == ["connect", "terms", "start_block", "run_compute", "stop", "login", "teardown"]
+    # the accounting, then (an SU bill on Slurm) the partition's billing weights, both over its login node
+    assert names == ["connect", "terms", "start_block", "run_compute", "stop", "login", "login", "teardown"]
     assert api.calls[3][1] == r.COMMAND == "hostname; nproc" and not api.unapproved
     assert "sacct" in api.calls[5][1] and "-j 77654321" in api.calls[5][1]
+    assert api.calls[6][1].startswith("scontrol show partition shared -o")
     assert (o.result, o.reason, o.spend) == ("pass", p.PASS_RUNS, 0.03)
     assert o.evidence["reconciled"] is True and o.evidence["unit"] == "SU" and o.evidence["cpus"] == 1
     assert ctx.ledger.month_total("anvil", "2026-12", "SU") == pytest.approx(0.03)
@@ -2895,49 +2926,50 @@ def test_a_personal_route_runs_one_block_releases_it_and_reconciles_over_its_log
     assert "a123.anvil.example" in json.dumps(o.raw)            # the raw output: the local log's alone
 
 
-def test_a_route_refused_by_its_budget_never_starts_a_block():
-    r, p = _runs(), _public()
+def test_a_route_refused_by_its_budget_never_starts_a_block(tmp_path):
+    p = _public()
     for cfg, ledger, kind in ((_cfg("0.2 SU"), None, p.OVER_BUDGET),
                               (_cfg("0.5 SU"), "full", p.OVER_MONTH)):
-        led = r.Ledger({"schema": 1, "entries": []}, None)
+        led = _ledger(tmp_path)
         if ledger:
             led.settle(led.reserve(facility="anvil", route="facility", sweep="2026-12-01T09:00:00Z", month="2026-12",
                                    unit="SU", worst=19.9), 19.9)
         api = _FakeBilled()
-        o, ctx, _said = _go(api, cfg=cfg, ledger=led)
+        o, ctx, _said = _go(api, tmp=tmp_path, cfg=cfg, ledger=led)
         assert (o.result, o.reason) == ("skipped", kind)
         assert [c[0] for c in api.calls] == ["connect", "terms", "teardown"]      # asked, refused, torn down
-        assert len(ctx.ledger.data["entries"]) == (1 if ledger else 0)        # nothing reserved
+        assert len(ctx.ledger.entries()) == (1 if ledger else 0)              # nothing reserved
     api = _FakeBilled(terms=_terms(account="zzproj42"))
-    o, _ctx, _said = _go(api)
+    o, _ctx, _said = _go(api, tmp=tmp_path)
     assert (o.result, o.reason) == ("skipped", p.TERMS_DIFFER) and "start_block" not in [c[0] for c in api.calls]
 
 
-def test_a_block_queued_too_long_is_cancelled_by_its_job_id_where_hpc_bridge_can(monkeypatch):
+def test_a_block_queued_too_long_is_cancelled_by_its_job_id_where_hpc_bridge_can(monkeypatch, tmp_path):
     r, p = _runs(), _public()
     monkeypatch.setattr(r, "QUEUE_POLL_S", 0)
     # a personal route: hpc-bridge's stop cancels the queued job by its id (its release); the run is skipped
     api = _FakeBilled(up_after=None)
-    o, ctx, _said = _go(api, cfg=_cfg(queue_wait_min=0))
-    # queued past its budget: stopped (hpc-bridge's release cancels it by its job id), its record read, torn down
-    assert [c[0] for c in api.calls] == ["connect", "terms", "start_block", "stop", "login", "teardown"]
+    o, ctx, _said = _go(api, tmp=tmp_path, cfg=_cfg(queue_wait_min=0))
+    # queued past its budget: stopped (hpc-bridge's release cancels it by its job id), its record (and its partition's
+    # billing weights) read, torn down
+    assert [c[0] for c in api.calls] == ["connect", "terms", "start_block", "stop", "login", "login", "teardown"]
     assert (o.result, o.reason) == ("skipped", p.QUEUED_TOO_LONG) and not o.warnings
     assert "77654321" in o.detail                                     # the job, in the local detail
     assert ctx.ledger.month_total("anvil", "2026-12", "SU") == pytest.approx(0.03)   # what the scheduler recorded
     # a facility route: nothing here can cancel it; the maintainer is told the job and the command, by its id
     api = _FakeBilled(kind="facility", up_after=None, job="77123456")
-    o, _ctx, _said = _go(api, "facility", cfg=_cfg(queue_wait_min=0))
+    o, _ctx, _said = _go(api, "facility", tmp=tmp_path, cfg=_cfg(queue_wait_min=0))
     assert (o.result, o.reason) == ("skipped", p.QUEUED_TOO_LONG)
     assert any("77123456" in w and "scancel 77123456" in w for w in o.warnings), o.warnings
 
 
-def test_a_block_queued_too_long_whose_release_is_not_confirmed_is_a_failure(monkeypatch):
+def test_a_block_queued_too_long_whose_release_is_not_confirmed_is_a_failure(monkeypatch, tmp_path):
     """Review finding 3: queued past its budget and its stop not confirmed, the block may still start and bill — a
     failure (the vault's Stage 2, step 6), never a skip; its job id and cancel command in the warning."""
     r, p = _runs(), _public()
     monkeypatch.setattr(r, "QUEUE_POLL_S", 0)
     api = _FakeBilled(up_after=None, stop_status="draining")
-    o, ctx, _said = _go(api, cfg=_cfg(queue_wait_min=0))
+    o, ctx, _said = _go(api, tmp=tmp_path, cfg=_cfg(queue_wait_min=0))
     assert o.result == "failed" and o.reason == f"{p.QUEUED_TOO_LONG}; then release: not confirmed (draining)"
     assert p.reason_ok(o.reason) and not o.interrupted
     assert any("77654321" in w and "scancel 77654321" in w for w in o.warnings), o.warnings
@@ -2945,23 +2977,23 @@ def test_a_block_queued_too_long_whose_release_is_not_confirmed_is_a_failure(mon
     assert ctx.ledger.month_total("anvil", "2026-12", "SU") == 0.25        # it may bill: its worst case stays
 
 
-def test_each_block_is_checked_and_booked_in_the_month_it_starts_in():
+def test_each_block_is_checked_and_booked_in_the_month_it_starts_in(tmp_path):
     """Review finding 2: a sweep that crosses midnight UTC into a new month books the later block in that month, and
     checks it against that month — a full December never holds up a January block."""
-    r, p = _runs(), _public()
-    led = r.Ledger({"schema": 1, "entries": []}, None)
+    p = _public()
+    led = _ledger(tmp_path)
     led.settle(led.reserve(facility="anvil", route="facility", sweep="2026-12-01T09:00:00Z", month="2026-12",
                            unit="SU", worst=19.9), 19.9)
     december = dt.datetime(2026, 12, 31, 23, 59, 30, tzinfo=dt.UTC)
-    o, _ctx, _said = _go(_FakeBilled(), ledger=led, now=lambda: december)
+    o, _ctx, _said = _go(_FakeBilled(), tmp=tmp_path, ledger=led, now=lambda: december)
     assert (o.result, o.reason) == ("skipped", p.OVER_MONTH)              # 19.9 + 0.25 over December's 20
     january = dt.datetime(2027, 1, 1, 0, 0, 30, tzinfo=dt.UTC)
-    o, _ctx, _said = _go(_FakeBilled(), ledger=led, now=lambda: january)
+    o, _ctx, _said = _go(_FakeBilled(), tmp=tmp_path, ledger=led, now=lambda: january)
     assert (o.result, o.reason) == ("pass", p.PASS_RUNS)
-    assert [(e["month"], e["spend"]) for e in led.data["entries"]] == [("2026-12", 19.9), ("2027-01", 0.03)]
+    assert [(e["month"], e["spend"]) for e in led.entries()] == [("2026-12", 19.9), ("2027-01", 0.03)]
 
 
-def test_an_error_reading_the_bill_fails_the_route_and_its_teardown_still_runs():
+def test_an_error_reading_the_bill_fails_the_route_and_its_teardown_still_runs(tmp_path):
     """Review finding 6: an error (not a Ctrl-C) in the personal route's accounting read fails the route, `runs: bill
     not read (<class>)`, the ledger keeping its worst case — and the teardown always runs."""
     p = _public()
@@ -2972,7 +3004,7 @@ def test_an_error_reading_the_bill_fails_the_route_and_its_teardown_still_runs()
             raise RuntimeError("the login worker said something odd on a123.anvil.example")
 
     api = Odd()
-    o, ctx, _said = _go(api)
+    o, ctx, _said = _go(api, tmp=tmp_path)
     assert [c[0] for c in api.calls][-2:] == ["login", "teardown"]
     assert (o.result, o.reason) == ("failed", "runs: bill not read (RuntimeError)") and p.reason_ok(o.reason)
     assert o.evidence["reconciled"] == "unknown" and o.spend == 0.25
@@ -2980,27 +3012,27 @@ def test_an_error_reading_the_bill_fails_the_route_and_its_teardown_still_runs()
     assert "a123.anvil" not in o.reason and "RuntimeError" in json.dumps(o.raw)
 
 
-def test_a_ledger_that_cannot_be_saved_at_settlement_is_said_and_stops_nothing():
+def test_a_ledger_that_cannot_be_saved_at_settlement_is_said_and_stops_nothing(tmp_path):
     """Review finding 6: a failed save when a block is settled is reported, and the route's result and teardown (and
     the sweep's other routes) go on."""
     r, p = _runs(), _public()
 
     class Full(r.Ledger):
-        def settle(self, i, spend):
+        def settle(self, entry, spend):
             raise OSError("no space left on device")
 
     api = _FakeBilled()
-    o, _ctx, _said = _go(api, ledger=Full({"schema": 1, "entries": []}, None))
+    o, _ctx, _said = _go(api, tmp=tmp_path, ledger=Full(tmp_path / "spend.json"))
     assert api.calls[-1][0] == "teardown"
     assert (o.result, o.reason, o.spend) == ("pass", p.PASS_RUNS, 0.03)
     assert any("spend ledger could not be saved" in w for w in o.warnings), o.warnings
 
 
-def test_ctrl_c_mid_block_stops_it_and_says_what_may_still_bill():
+def test_ctrl_c_mid_block_stops_it_and_says_what_may_still_bill(tmp_path):
     p = _public()
     # cancelled while the block waits in the queue (a personal route whose stop is not confirmed)
     api = _FakeBilled(hang="block", stop_status="draining")
-    o, ctx, _said = _go(api, cancel_after=0.05)
+    o, ctx, _said = _go(api, tmp=tmp_path, cancel_after=0.05)
     # the stop asked again while it is not confirmed (STOP_TRIES), never the accounting of a block that may still bill
     assert [c[0] for c in api.calls] == ["connect", "terms", "start_block"] + ["stop"] * _runs().STOP_TRIES + [
         "teardown"]
@@ -3009,15 +3041,15 @@ def test_ctrl_c_mid_block_stops_it_and_says_what_may_still_bill():
     assert ctx.ledger.month_total("anvil", "2026-12", "SU") == 0.25        # counted at its worst: not known
     # a KeyboardInterrupt during the command on a facility route: stopped (drains), detached, and named
     api = _FakeBilled(kind="facility", hang="command", job="77123456")
-    o, _ctx, _said = _go(api, "facility")
+    o, _ctx, _said = _go(api, "facility", tmp=tmp_path)
     assert [c[0] for c in api.calls][-2:] == ["stop", "teardown"] and o.interrupted
     assert any("77123456" in w and "scancel 77123456" in w for w in o.warnings), o.warnings
 
 
-def test_a_facility_route_defers_its_reconciliation_and_records_a_verification_block_on_a_pass():
+def test_a_facility_route_defers_its_reconciliation_and_records_a_verification_block_on_a_pass(tmp_path):
     r, p = _runs(), _public()
     api = _FakeBilled(kind="facility", job="77123456", hpcb=0.05)
-    o, ctx, _said = _go(api, "facility", later=True)
+    o, ctx, _said = _go(api, "facility", tmp=tmp_path, later=True)
     assert [c[0] for c in api.calls] == ["connect", "terms", "fingerprint", "start_block", "run_compute", "stop",
                                          "fingerprint", "teardown"]
     assert o.later is not None and o.later.job == "77123456"            # read later, over the personal route
@@ -3031,14 +3063,15 @@ def test_a_facility_route_defers_its_reconciliation_and_records_a_verification_b
         return {"endpoint_version": next(seen)}
 
     moved.fingerprint = fp
-    o2, _ctx, _said = _go(moved, "facility", later=True)
+    o2, _ctx, _said = _go(moved, "facility", tmp=tmp_path, later=True)
     assert o2.verify is None and any("changed" in n for n in o2.notes)
-    # read over the personal route: settled
+    # read over the personal route: settled (its partition's billing weights read there too)
     sacct = "77123456|COMPLETED|180|1|billing=1,cpu=1,node=1\nHPCB_SACCT_RC=0\n"
-    per = _FakeBilled(sacct=sacct)
+    per = _FakeBilled(sacct=sacct, partition=PARTITION_ANVIL)
     done, warnings, interrupted = asyncio.run(r.reconcile_later(per, _target(), [o], ctx,
                                                                 sleep=lambda s: asyncio.sleep(0), out=lambda s: None))
-    assert [c[0] for c in per.calls] == ["connect", "login", "teardown"] and "-j 77123456" in per.calls[1][1]
+    assert [c[0] for c in per.calls] == ["connect", "login", "login", "teardown"]
+    assert "-j 77123456" in per.calls[1][1] and "scontrol show partition shared" in per.calls[2][1]
     assert not warnings and not interrupted
     assert (done[0].result, done[0].reason, done[0].spend) == ("pass", p.PASS_RUNS, 0.05)
 
@@ -3109,6 +3142,9 @@ class _RunsHpcb(_Hpcb):
         if shape == "compute":
             self.calls.append(("run_shell", command, shape, kw))
             return ShellOutcome(phase="complete", exit_code=0, stdout="a123.anvil.example\n1\n", block_state="warm")
+        if "scontrol show partition" in command:
+            self.calls.append(("run_shell", command, shape, kw))
+            return ShellOutcome(phase="complete", exit_code=0, stdout=PARTITION_ANVIL, block_state="warm")
         if "sacct" in command:
             self.calls.append(("run_shell", command, shape, kw))
             job = re.search(r"-j (\S+)", command)[1]
@@ -3229,8 +3265,9 @@ def test_a_runs_sweep_end_to_end(runs_world, capsys):
     assert [(e[1], e[2]) for e in ensures] == [("anvil", False), ("anvil", True), ("anvil", True),
                                                ("anvil-personal", False), ("anvil-personal", True),
                                                ("anvil-personal", True)]
-    assert ensures[0][3] == {"partition": "shared", "account": "cis999111", "cores": 1, "walltime": None}
-    assert ensures[3][3]["walltime"] == "00:15:00"   # the personal route's default is 00:30:00: sent
+    # the runs block's walltime defaults to 5 minutes: sent to both (their routes' defaults are 15 and 30 minutes)
+    assert ensures[0][3] == {"partition": "shared", "account": "cis999111", "cores": 1, "walltime": "00:05:00"}
+    assert ensures[3][3]["walltime"] == "00:05:00"
     compute = [c for c in hpcb.calls if c[0] == "run_shell" and c[2] == "compute"]
     assert [c[1] for c in compute] == ["hostname; nproc"] * 2
     sacct = [c[1] for c in hpcb.calls if c[0] == "run_shell" and "sacct" in c[1]]
@@ -3415,7 +3452,7 @@ def test_a_runs_dry_run_prints_each_routes_block_with_the_account_masked(runs_wo
     lines = [ln for ln in printed.splitlines() if " runs " in ln]
     assert len(lines) == 2, printed
     for ln in lines:
-        assert "shared" in ln and "1 core" in ln and "00:15:00" in ln and "0.5 SU" in ln and "c********" in ln
+        assert "shared" in ln and "1 core" in ln and "00:05:00" in ln and "0.5 SU" in ln and "c********" in ln
         assert "cis999111" not in ln
     assert not w["hpcb"].calls and not (w["tmp"] / "root" / "spend.json").exists()
 
@@ -3456,3 +3493,556 @@ def test_a_billed_call_without_a_passed_budget_check_is_refused_at_run_time(monk
     asyncio.run(guard(app, "compute", confirm_spend=True))
     asyncio.run(guard(app, "compute", confirm_spend=False))
     assert violations == ["_ensure_endpoint_up: a spend confirmation without a passed budget check"]
+
+
+# -------------------------------------------------------------------- an SU bill in the facility's units
+# Expanse's partitions bill by MAX_TRES with TRESBillingWeights=cpu=3600,mem=1800.00G,node=0: one core-hour is 3600
+# billing units, and its SU are core-hours. The reconciliation read billing × elapsed as SU, so an Expanse block failed
+# "spend understated" at 3600 times its bill. An SU bill is now its billing over a committed per-facility constant
+# (runs.BILLING_UNITS_PER_SU: Expanse 3600, else 1) — never the partition's live weight, which elsewhere is a price
+# (Anvil's `highmem`, CPU=4.0, charges a core-hour 4 SU) and is read only as local evidence.
+
+SACCT_EXPANSE = "77654321|COMPLETED|108|1|billing=3600,cpu=1,mem=2G,node=1\nHPCB_SACCT_RC=0\n"
+SACCT_MIDWAY = "77654321|COMPLETED|108|1|billing=1,cpu=1,mem=4000M,node=1\nHPCB_SACCT_RC=0\n"   # billing = its CPUs
+SACCT_HIGHMEM = "77654321|COMPLETED|{s}|1|billing=4,cpu=1,mem=7950M,node=1\nHPCB_SACCT_RC=0\n"  # 1 core at CPU=4.0
+PARTITION_HIGHMEM = ("PartitionName=highmem AllowGroups=ALL Default=NO MaxTime=2-00:00:00 State=UP DefMemPerCPU=7950 "
+                     "MaxMemPerCPU=7950 TRESBillingWeights=CPU=4.0\nHPCB_SCONTROL_RC=0\n")
+PARTITION_UNREAD = "slurm_load_partitions: Unable to contact slurm controller\nHPCB_SCONTROL_RC=1\n"
+
+
+def test_an_su_bill_is_its_billing_over_the_facilitys_units_per_su_never_a_partitions_weight():
+    r = _runs()
+    assert r.BILLING_UNITS_PER_SU == {"expanse": 3600.0}
+    acct = r.parse_accounting("slurm", "77654321", SACCT_EXPANSE)                  # 108 s on 1 core
+    assert r.charge(acct, "SU", per_su=3600.0) == pytest.approx(0.03)              # Expanse: core-hours
+    assert r.charge(acct, "SU") == pytest.approx(108.0)                            # elsewhere a unit is an SU
+    assert r.charge(acct, "node-hours", per_su=3600.0) == pytest.approx(0.03)      # other units never scaled
+    highmem = r.parse_accounting("slurm", "77654321", SACCT_HIGHMEM.format(s=60))  # Anvil highmem: CPU=4.0, a price
+    assert r.charge(highmem, "SU") == pytest.approx(4 * 60 / 3600)                 # 4 SU a core-hour: never divided
+    assert r.charge(r.parse_accounting("slurm", "77654321", SACCT_MIDWAY), "SU") == pytest.approx(0.03)
+    # the live weight, evidence only: what was read, or None (none set, not usable, not read)
+    assert r.parse_cpu_weight("shared", PARTITION_EXPANSE)[0] == 3600.0
+    assert r.parse_cpu_weight("shared", PARTITION_ANVIL)[0] == 1.0                 # Anvil's key is `CPU`
+    assert r.parse_cpu_weight("highmem", PARTITION_HIGHMEM)[0] == 4.0
+    weight, said = r.parse_cpu_weight("caslake", PARTITION_NO_WEIGHTS)
+    assert weight is None and "no billing weights" in said                         # Midway3: Slurm bills its CPUs
+    weight, said = r.parse_cpu_weight("shared", PARTITION_UNREAD)
+    assert weight is None and "not read" in said
+    for bad in ("CPU=inf", "CPU=nan", "CPU=1e400", "CPU=0", "CPU=-5", "cpu=abc", "GRES/gpu=16", "", "(null)"):
+        weight, said = r.parse_cpu_weight("x", f"PartitionName=x TRESBillingWeights={bad}\nHPCB_SCONTROL_RC=0\n")
+        assert weight is None and "no usable CPU billing weight" in said, bad
+    assert r.partition_cmd("shared") == 'scontrol show partition shared -o 2>&1; echo "HPCB_SCONTROL_RC=$?"'
+    for bad in ("shared; rm -rf ~", "$(id)", "", "-a"):
+        with pytest.raises(ValueError):
+            r.partition_cmd(bad)
+
+
+def test_an_expanse_block_reconciles_in_core_hours_and_a_highmem_block_is_never_divided(tmp_path):
+    p = _public()
+    # Expanse: 108 billing units over its 3600 a core-hour — whether or not the partition's weights are read (the
+    # constant decides; the read is evidence in the result's local detail)
+    for partition in (PARTITION_EXPANSE, PARTITION_UNREAD):
+        o, ctx, _said = _go(_FakeBilled(sacct=SACCT_EXPANSE, partition=partition), tmp=tmp_path, facility="expanse")
+        assert (o.result, o.reason, o.spend) == ("pass", p.PASS_RUNS, 0.03), partition
+        assert o.raw["reconciliation"]["per_su"] == 3600.0 and "3600 billing units per SU" in o.detail
+        assert ctx.ledger.month_total("expanse", "2026-12", "SU") == pytest.approx(0.03)
+    assert "not read" in o.detail
+    # Anvil `shared` and Midway3 (no weights): a billing unit is an SU
+    for facility, sacct, partition in (("anvil", SACCT_DONE, PARTITION_ANVIL),
+                                       ("midway3", SACCT_MIDWAY, PARTITION_NO_WEIGHTS)):
+        o, _ctx, _said = _go(_FakeBilled(sacct=sacct, partition=partition), tmp=tmp_path, facility=facility)
+        assert (o.result, o.spend, o.raw["reconciliation"]["per_su"]) == ("pass", 0.03, 1.0), facility
+    # Anvil `highmem` (CPU=4.0): hpc-bridge's terms price it at 4 SU a core-hour, and the bill is read the same way
+    highmem = {"partition": "highmem", "cfg": _cfg("2 SU", partition="highmem")}
+    o, _ctx, _said = _go(_FakeBilled(sacct=SACCT_HIGHMEM.format(s=60), partition=PARTITION_HIGHMEM,
+                                     terms=_terms(queue="highmem", max_charge=1.0)), tmp=tmp_path, **highmem)
+    assert (o.result, o.reason, o.spend) == ("pass", p.PASS_RUNS, 0.0667)
+    assert "CPU billing weight 4" in o.detail                                       # read, and only said
+    # ... so terms that understated it (a core-hour priced at 1 SU) fail: dividing by the weight would have hidden it
+    o, _ctx, _said = _go(_FakeBilled(sacct=SACCT_HIGHMEM.format(s=900), partition=PARTITION_HIGHMEM,
+                                     terms=_terms(queue="highmem", max_charge=None, charge_unit=None)),
+                         tmp=tmp_path, **highmem)
+    assert o.result == "failed" and o.reason.startswith("runs: spend understated (worst 0.25 < bill 1")
+    assert p.entry_problems(_res("failed", reason=o.reason, evidence=o.evidence), "x") == []
+    # node-hours and GPU-hours bills never read a partition's weights
+    api = _FakeBilled(sacct=SACCT_DONE)
+    o, _ctx, _said = _go(api, tmp=tmp_path, cfg=_cfg("0.25 node-hours"))
+    assert o.result == "pass" and not any("scontrol" in str(c) for c in api.calls)
+
+
+# -------------------------------------------------------------------- the month's ledger, shared by the workers
+
+LEDGER_RACE = r"""
+import sys, time
+from pathlib import Path
+sys.path.insert(0, sys.argv[4])
+from live import manifest, runs
+path, own, go = Path(sys.argv[1]), sys.argv[2], Path(sys.argv[3])
+ledger = runs.Ledger(path)
+cfg = manifest.RunsConfig(cap=manifest.Cap(2.0, "SU"))
+half, tenth = runs.Price("SU", 0.5, 0.25, 1), runs.Price("SU", 0.1, 0.25, 1)
+while not go.exists():
+    time.sleep(0.001)
+booked = 0
+for _ in range(30):
+    kind, _entry, _spent = runs.check_and_book(ledger, None, cfg, half, gpu_ok=False, facility="shared-fac",
+                                                route=own, sweep="s", month="2026-12")
+    booked += kind is None
+    runs.check_and_book(ledger, None, cfg, tenth, gpu_ok=False, facility=own, route="personal", sweep="s",
+                        month="2026-12")
+print(booked)
+"""
+
+
+def test_two_workers_booking_at_once_never_lose_an_entry_nor_pass_the_months_cap(tmp_path):
+    """Two processes book on one ledger at the same moment, each 30 blocks of 0.5 SU on one facility (room for 40 under
+    its month's 20) and 30 of 0.1 on its own: every booking is kept, and the shared facility's month holds exactly 20 —
+    each check-and-book re-reads the file under the sidecar's exclusive lock."""
+    r = _runs()
+    path, go = tmp_path / "root" / "spend.json", tmp_path / "go"
+    procs = [subprocess.Popen([sys.executable, "-c", LEDGER_RACE, str(path), own, str(go), str(REPO)],
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) for own in ("fac-a", "fac-b")]
+    go.touch()
+    outs = [p_.communicate(timeout=60) for p_ in procs]
+    assert all(p_.returncode == 0 for p_ in procs), outs
+    booked = [int(out.strip()) for out, _err in outs]
+    entries = r.Ledger(path).entries()
+    shared = [e for e in entries if e["facility"] == "shared-fac"]
+    assert sum(booked) == len(shared) == 40                                        # 40 × 0.5 = the month's 20
+    assert r.Ledger(path).month_total("shared-fac", "2026-12", "SU") == pytest.approx(r.MONTHLY_CAP)
+    for own in ("fac-a", "fac-b"):
+        assert sum(e["facility"] == own for e in entries) == 30                    # none lost
+    assert len({e["id"] for e in entries}) == len(entries) == 100
+    assert (path.parent / "spend.json.lock").stat().st_mode & 0o777 == 0o600
+
+
+def test_the_ledger_is_read_from_disk_every_time_never_trusted_from_memory(tmp_path):
+    r = _runs()
+    path = tmp_path / "spend.json"
+    a, b = r.Ledger(path), r.Ledger(path)                     # two workers' views of one ledger
+    first = a.reserve(facility="anvil", route="facility", sweep="s1", month="2026-12", unit="SU", worst=0.25)
+    b.reserve(facility="expanse", route="personal", sweep="s1", month="2026-12", unit="SU", worst=0.25)
+    a.settle(first, 0.03)                                     # a's settle keeps b's entry
+    assert sorted((e["facility"], e["spend"]) for e in b.entries()) == [("anvil", 0.03), ("expanse", None)]
+    assert b.month_total("anvil", "2026-12", "SU") == pytest.approx(0.03)
+    # a failure inside the hold writes nothing
+    with pytest.raises(RuntimeError), a.locked() as entries:
+        entries.clear()
+        raise RuntimeError("half way")
+    assert len(b.entries()) == 2
+    # an earlier ledger's entries (no id) still count, and still read
+    path.write_text(json.dumps({"schema": 1, "entries": [{"month": "2026-12", "facility": "anvil", "route": "facility",
+                                                          "sweep": "x", "unit": "SU", "worst": 0.25, "spend": None}]}))
+    assert r.Ledger.load(path).month_total("anvil", "2026-12", "SU") == 0.25
+
+
+# -------------------------------------------------------------------- one worker per facility
+
+
+def _job(fid: str, tmp: Path, steps=()) -> workers.Job:
+    return workers.Job(fid, list(steps), set(), "2026-12-11T09:30:00Z", tmp, scrub.Scrubber())
+
+
+def test_the_plan_splits_into_one_job_per_facility_in_its_order(tmp_path):
+    facilities = manifest.parse_manifest(yaml.safe_load(MANIFEST_TEXT), registry=_registry())
+    plan = run.build_plan(facilities, manifest.Local(), level="connects", entries=manifest.seed_entries())
+    jobs = workers.jobs_for(plan, closed={"midalias"}, sweep="s", root=tmp_path, scrubber=scrub.Scrubber(),
+                            runs_level=False)
+    assert [j.facility for j in jobs] == ["anvil", "crux", "bee", "mid", "gone"]
+    assert [(p.route.name, p.level) for p in jobs[0].steps] == [("facility", "connects"), ("personal", "connects")]
+    assert all(j.closed == {"midalias"} and not j.runs for j in jobs)
+
+
+class _FakeWorker:
+    """A worker as run_all sees it, finishing after `polls` looks; every start, interruption and finish recorded."""
+
+    log: ClassVar[list[tuple[str, str]]] = []
+    running = 0
+    most = 0
+    polls: ClassVar[dict[str, int]] = {}
+    on_look = None
+
+    def __init__(self, job, *, work_dir, out, lock, clock):
+        self.job, self.lines, self.left = job, [f"{job.facility} said"], self.polls.get(job.facility, 1)
+        _FakeWorker.running += 1
+        _FakeWorker.most = max(_FakeWorker.most, _FakeWorker.running)
+        self.log.append(("start", job.facility))
+        self.interrupted = False
+
+    def pass_on(self):
+        if _FakeWorker.on_look is not None:
+            _FakeWorker.on_look(self)
+
+    def finished(self):
+        self.left -= 1
+        if self.left <= 0:
+            _FakeWorker.running -= 1
+            self.log.append(("end", self.job.facility))
+            return True
+        return False
+
+    def interrupt(self):
+        self.interrupted = True
+        self.log.append(("interrupt", self.job.facility))
+        self.left = 3   # its route in flight, then its release and teardown
+
+    def stop_now(self, signum):
+        pass
+
+    def result(self):
+        o = (connects.Outcome("skipped", "interrupted", "interrupted") if self.interrupted else
+             connects.Outcome("pass", "attached; detached", "connect"))
+        return workers.Result([(self.job.facility, o)], self.interrupted)
+
+
+@pytest.fixture
+def fake_workers(monkeypatch):
+    monkeypatch.setattr(workers, "START", _FakeWorker)
+    monkeypatch.setattr(workers, "POLL_S", 0)
+    monkeypatch.setattr(_FakeWorker, "log", [])
+    monkeypatch.setattr(_FakeWorker, "running", 0)
+    monkeypatch.setattr(_FakeWorker, "most", 0)
+    monkeypatch.setattr(_FakeWorker, "polls", {})
+    monkeypatch.setattr(_FakeWorker, "on_look", None)
+    return _FakeWorker
+
+
+def test_at_most_jobs_workers_run_at_once_started_and_gathered_in_the_plans_order(tmp_path, fake_workers):
+    fake_workers.polls = {"a": 6, "b": 2, "c": 1, "d": 1, "e": 1}      # b ends before a: its results still come second
+    jobs = [_job(f, tmp_path) for f in "abcde"]
+    got = workers.run_all(jobs, at_once=2, work_dir=tmp_path / "work", out=lambda s: None)
+    assert fake_workers.most == 2
+    assert [f for what, f in fake_workers.log if what == "start"] == list("abcde")
+    assert [p_ for p_, _o in got.done] == list("abcde") and not got.interrupted and not got.lost
+    assert list(got.lines) == list("abcde") and got.lines["a"] == ["a said"]
+    # --jobs 1: one after another, as the sequential sweep was
+    fake_workers.log.clear()
+    fake_workers.most = 0
+    workers.run_all(jobs, at_once=1, work_dir=tmp_path / "work", out=lambda s: None)
+    assert fake_workers.most == 1
+    assert fake_workers.log == [(what, f) for f in "abcde" for what in ("start", "end")]
+
+
+def test_the_first_ctrl_c_reaches_every_worker_running_and_none_starts_after_it(tmp_path, fake_workers):
+    """A real SIGINT to this process while two workers run: each is interrupted once (its route in flight then stops,
+    its release and teardown still running), no worker starts after it, and a second Ctrl-C is said, not passed on."""
+    import signal
+
+    fake_workers.polls = {"a": 30, "b": 30}
+    sent: list[int] = []
+
+    def ctrl_c_twice(w):
+        if fake_workers.running == 2 and len(sent) < 2 and w.job.facility == "b":
+            sent.append(1)
+            os.kill(os.getpid(), signal.SIGINT)
+
+    fake_workers.on_look = ctrl_c_twice
+    said: list[str] = []
+    before = signal.getsignal(signal.SIGINT)
+    got = _no_escape(lambda: workers.run_all([_job(f, tmp_path) for f in "abc"], at_once=2,
+                                             work_dir=tmp_path / "work", out=said.append))
+    assert len(sent) == 2
+    assert [x for x in fake_workers.log if x[0] == "interrupt"] == [("interrupt", "a"), ("interrupt", "b")]
+    assert ("start", "c") not in fake_workers.log and got.interrupted
+    assert said.count(workers.CTRL_C_FIRST) == 1 and said.count(workers.CTRL_C_AGAIN) == 1
+    assert signal.getsignal(signal.SIGINT) is before   # given back
+
+
+def test_jobs_below_one_is_refused(sweep_world, capsys):
+    w = sweep_world
+    assert run.main(w["args"] + ["--jobs", "0"], ask=lambda p: "", clock=lambda: NOW) == 2
+    assert "--jobs 0" in capsys.readouterr().out and not w["hpcb"].calls
+
+
+# ---- real worker processes (tests/live_fake_worker.py: hpc-bridge faked inside each)
+
+PROCESS_MANIFEST = """
+facilities:
+  - {id: anvil, name: Purdue Anvil, registry: anvil, routes: {facility: globus}, levels: [connects],
+     needs: {facility: Your Globus login}}
+  - {id: crux, name: ALCF Crux, registry: crux, routes: {facility: globus}, levels: [connects],
+     needs: {facility: Your Globus login}}
+  - {id: polaris, name: ALCF Polaris, registry: polaris, routes: {facility: globus}, levels: [connects],
+     needs: {facility: Your Globus login}}
+"""
+
+
+@pytest.fixture
+def process_world(sweep_world, monkeypatch):
+    """The sweep world with each facility's worker a real process: the fake hpc-bridge in tests/live_fake_worker.py,
+    which records each call (with the worker's state dir, token store and session) in `log`."""
+    w = sweep_world
+    (w["tmp"] / "facilities.yaml").write_text(PROCESS_MANIFEST)
+    (w["tmp"] / "facilities.local.yaml").write_text("facilities: {}\n")
+    monkeypatch.setattr(workers, "START", workers.Process)
+    monkeypatch.setattr(workers, "COMMAND", [sys.executable, "-u", str(REPO / "tests" / "live_fake_worker.py")])
+    log = w["tmp"] / "calls.jsonl"
+    log.touch()
+    monkeypatch.setenv("HPCB_FAKE_LOG", str(log))
+    w["calls"] = lambda: [json.loads(ln) for ln in log.read_text().splitlines()]
+    return w
+
+
+def _spans(calls: list[dict]) -> dict[str, tuple[float, float]]:
+    start = {c["facility"]: c["t"] for c in calls if c["call"] == "connect"}
+    return {f: (t, next(c["t"] for c in calls if c["call"] == "connected" and c["facility"] == f))
+            for f, t in start.items()}
+
+
+def _most_at_once(spans: dict[str, tuple[float, float]]) -> int:
+    return max(sum(s <= t < e for s, e in spans.values()) for t, _e in spans.values())
+
+
+@SWEEP
+def test_each_facility_runs_in_a_worker_process_of_its_own_at_most_jobs_at_once(process_world, monkeypatch, capsys):
+    from globus_compute_sdk.sdk.auth.token_storage import _get_storage_filepath
+
+    w = process_world
+    root = w["tmp"] / "root"
+    monkeypatch.setenv("HPCB_FAKE_MODE", "meet:2")   # the first two connects wait for each other: they overlap
+    rc = _no_escape(lambda: run.main(w["args"] + ["--jobs", "2"], ask=lambda p: "", clock=lambda: NOW))
+    printed = capsys.readouterr().out
+    assert rc == 0, printed
+    calls = w["calls"]()
+    spans = _spans(calls)
+    assert set(spans) == {"anvil", "crux", "polaris"} and _most_at_once(spans) == 2
+    assert spans["polaris"][0] >= min(spans["anvil"][1], spans["crux"][1])   # the third starts once one has ended
+    connects_ = {c["facility"]: c for c in calls if c["call"] == "connect"}
+    for fid, c in connects_.items():
+        assert c["state"] == str(root / "state" / fid)       # hpc-bridge's state: the worker's own
+        assert c["tokens"] == _get_storage_filepath()        # the Globus login: the one store, the parent's
+        assert c["session"] != os.getsid(0) and not c["stdin_tty"]   # the terminal's Ctrl-C is the parent's alone
+    assert len({c["pid"] for c in connects_.values()}) == 3
+    assert sorted(c["facility"] for c in calls if c["call"] == "teardown") == ["anvil", "crux", "polaris"]
+    # one results file and one log for the sweep; each facility's lines prefixed at the terminal, together in the log
+    saved = json.loads((root / "results" / "2026-12-11T09-30-00Z.json").read_text())
+    assert sorted(r_["facility"] for r_ in saved["records"]) == ["anvil", "crux", "polaris"]
+    assert all(r_["result"]["result"] == "pass" for r_ in saved["records"])
+    docs = {p_.stem for p_ in (w["tmp"] / "results" / "facilities").glob("*.json")}
+    assert docs == {"anvil", "crux", "polaris"}
+    assert "[crux] crux (facility) connects: PASS" in printed
+    transcript = (root / "logs" / "2026-12-11T09-30-00Z" / "transcript.txt").read_text()
+    assert transcript.index("== anvil ==") < transcript.index("== crux ==") < transcript.index("== polaris ==")
+    assert "anvil (facility) connects: PASS" in transcript.split("== crux ==")[0]
+    assert not (root / "work").exists() or not any((root / "work").iterdir())   # the hand-over files removed
+
+
+@SWEEP
+def test_jobs_1_runs_the_facilities_one_after_another(process_world, monkeypatch):
+    w = process_world
+    rc = _no_escape(lambda: run.main(w["args"] + ["--jobs", "1"], ask=lambda p: "", clock=lambda: NOW))
+    assert rc == 0
+    spans = _spans(w["calls"]())
+    assert _most_at_once(spans) == 1
+    assert sorted(spans, key=lambda f: spans[f][0]) == ["anvil", "crux", "polaris"]
+
+
+@SWEEP
+def test_ctrl_c_reaches_every_worker_whose_teardown_still_runs_and_the_parent_waits(process_world, monkeypatch,
+                                                                                   capsys):
+    """The parent passes the first Ctrl-C to every worker running: each worker's route in flight is interrupted, its
+    teardown still runs, and the parent waits for them, writes what finished, and starts no other facility."""
+    import signal
+    import threading
+    import time
+
+    w = process_world
+    monkeypatch.setenv("HPCB_FAKE_MODE", "hang")
+
+    def ctrl_c_once_both_hang():
+        for _ in range(600):
+            if sum(c["call"] == "connect" for c in w["calls"]()) == 2:
+                os.kill(os.getpid(), signal.SIGINT)
+                return
+            time.sleep(0.05)
+
+    pressing = threading.Thread(target=ctrl_c_once_both_hang, daemon=True)
+    pressing.start()
+    rc = _no_escape(lambda: run.main(w["args"] + ["--jobs", "2"], ask=lambda p: "", clock=lambda: NOW))
+    pressing.join(5)
+    printed = capsys.readouterr().out
+    assert rc == 130, printed
+    calls = w["calls"]()
+    assert sorted(c["facility"] for c in calls if c["call"] == "connect") == ["anvil", "crux"]   # polaris never ran
+    assert sorted(c["facility"] for c in calls if c["call"] == "teardown") == ["anvil", "crux"]  # each torn down
+    assert workers.CTRL_C_FIRST in printed
+    docs = {p_.stem: json.loads(p_.read_text()) for p_ in (w["tmp"] / "results" / "facilities").glob("*.json")}
+    for fid in ("anvil", "crux"):
+        assert docs[fid]["routes"]["facility"]["connects"]["skipped"]["reason"] == "interrupted"
+    assert docs["polaris"]["routes"]["facility"] == {}
+
+
+@SWEEP
+def test_a_worker_that_hands_back_nothing_is_said_and_fails_the_sweep(process_world, monkeypatch, capsys):
+    w = process_world
+    monkeypatch.setenv("HPCB_FAKE_MODE", "crash:crux")
+    rc = _no_escape(lambda: run.main(w["args"] + ["--jobs", "2"], ask=lambda p: "", clock=lambda: NOW))
+    printed = capsys.readouterr().out
+    assert rc == 1, printed
+    assert "[crux] this worker ends here, handing back nothing" in printed
+    assert "crux: its worker ended without handing back its results" in printed
+    assert "python -m live.run --only crux" in printed
+    saved = json.loads((w["tmp"] / "root" / "results" / "2026-12-11T09-30-00Z.json").read_text())
+    assert sorted(r_["facility"] for r_ in saved["records"]) == ["anvil", "polaris"]   # the others' results kept
+
+
+# ---- the review of the parallel sweep (2026-12-12): the lock, the watching, a late Ctrl-C, the hand-back, the job id
+
+
+def test_the_parent_lets_go_of_the_sweep_lock_without_letting_it_go_under_a_worker(tmp_path):
+    """The workers share the lock's open file description: an unlock in the parent (`flock(LOCK_UN)`) would let it go
+    for all of them. The parent only closes its own descriptor: the lock stays while a worker holds it."""
+    root = tmp_path / "root"
+    lock = run.take_lock(root)
+    assert lock is not None
+    worker = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"], pass_fds=(lock,))
+    try:
+        run.release_lock(lock)                     # the parent is done (or failed) while a worker still runs
+        assert run.take_lock(root) is None         # a second sweep is still refused
+    finally:
+        worker.kill()
+        worker.wait()
+    again = run.take_lock(root)                    # the last holder gone: free
+    assert again is not None
+    run.release_lock(again)
+
+
+def test_the_parent_watches_every_worker_to_its_end_whatever_it_meets(tmp_path, fake_workers, monkeypatch):
+    import signal
+
+    # a worker the system will not start: said, none starts after it, and the one running is watched to its end
+    fake_workers.polls = {"a": 5}
+
+    def refuse_b(job, **kw):
+        if job.facility == "b":
+            raise OSError(35, "Resource temporarily unavailable")
+        return _FakeWorker(job, **kw)
+
+    monkeypatch.setattr(workers, "START", refuse_b)
+    said: list[str] = []
+    got = workers.run_all([_job(f, tmp_path) for f in "abc"], at_once=2, work_dir=tmp_path / "w1", out=said.append)
+    assert [j.facility for j in got.unstarted] == ["b"] and ("start", "c") not in fake_workers.log
+    assert ("end", "a") in fake_workers.log and [p_ for p_, _o in got.done] == ["a"] and not got.lost
+    assert any("b: its worker could not start (" in s and "nothing of it ran" in s for s in said)
+    # a terminal gone (`| tee` died with the Ctrl-C): nothing printed, yet the Ctrl-C reaches both, and both come back
+    monkeypatch.setattr(workers, "START", _FakeWorker)
+    fake_workers.log.clear()
+    fake_workers.polls = {"a": 30, "b": 30}
+    sent: list[int] = []
+
+    def ctrl_c(w):
+        if fake_workers.running == 2 and not sent:
+            sent.append(1)
+            os.kill(os.getpid(), signal.SIGINT)
+
+    fake_workers.on_look = ctrl_c
+
+    def dead_pipe(line):
+        raise BrokenPipeError(32, "Broken pipe")
+
+    got = _no_escape(lambda: workers.run_all([_job(f, tmp_path) for f in "ab"], at_once=2, work_dir=tmp_path / "w2",
+                                             out=dead_pipe))
+    assert [x for x in fake_workers.log if x[0] == "interrupt"] == [("interrupt", "a"), ("interrupt", "b")]
+    assert [p_ for p_, _o in got.done] == ["a", "b"] and got.interrupted
+    # an error of the parent's own: every worker stopped as by Ctrl-C, waited for, and what it handed back gathered
+    fake_workers.log.clear()
+    fake_workers.polls = {"a": 30, "b": 30}
+    fake_workers.on_look = None
+    broken: list[int] = []
+
+    def fails_once(w):
+        if fake_workers.running == 2 and not broken:
+            broken.append(1)
+            raise RuntimeError("the parent's own bug")
+
+    fake_workers.on_look = fails_once
+    said.clear()
+    got = workers.run_all([_job(f, tmp_path) for f in "abc"], at_once=2, work_dir=tmp_path / "w3", out=said.append)
+    assert "RuntimeError: the parent's own bug" in got.error
+    assert [x for x in fake_workers.log if x[0] == "interrupt"] == [("interrupt", "a"), ("interrupt", "b")]
+    assert [p_ for p_, _o in got.done] == ["a", "b"] and ("start", "c") not in fake_workers.log
+    assert any("every worker is stopped as by Ctrl-C, and waited for" in s for s in said)
+
+
+@SWEEP
+def test_a_dead_terminal_never_stops_the_parent_watching_real_workers(process_world):
+    """The runner's stdout a pipe whose reader is gone (`| tee`, killed by the same Ctrl-C): every line the parent
+    passes on fails to print, and every worker is still watched to its end, its results gathered."""
+    w = process_world
+    root = w["tmp"] / "root"
+    facilities = manifest.load_manifest(w["tmp"] / "facilities.yaml", registry=_registry())
+    plan = run.build_plan(facilities, manifest.Local(), level="connects", entries=manifest.seed_entries())
+    jobs = workers.jobs_for(plan, closed=set(), sweep="2026-12-11T09:30:00Z", root=root, scrubber=scrub.Scrubber(),
+                            runs_level=False)
+    tried: list[str] = []
+
+    def dead_pipe(line):
+        tried.append(line)
+        raise BrokenPipeError(32, "Broken pipe")
+
+    got = workers.run_all(jobs, at_once=2, work_dir=root / "work", out=dead_pipe)
+    assert tried and not got.lost and not got.error
+    assert [(p_.facility.id, o.result) for p_, o in got.done] == [("anvil", "pass"), ("crux", "pass"),
+                                                                 ("polaris", "pass")]
+    assert sorted(c["facility"] for c in w["calls"]() if c["call"] == "teardown") == ["anvil", "crux", "polaris"]
+
+
+@SWEEP
+def test_a_ctrl_c_as_a_worker_finishes_never_costs_what_it_finished(process_world, monkeypatch):
+    """Review finding: Python's default Ctrl-C handler was live after a worker's sweep, so a Ctrl-C landing there
+    replaced a finished result (a FAILED and its may-still-bill warning, say) with an empty one. A worker now counts
+    presses for its whole life: its outcomes still come back, marked interrupted."""
+    w = process_world
+    monkeypatch.setenv("HPCB_FAKE_MODE", "sigint-after-sweep")
+    rc = _no_escape(lambda: run.main(w["args"] + ["--jobs", "2"], ask=lambda p: "", clock=lambda: NOW))
+    assert rc == 130
+    saved = json.loads((w["tmp"] / "root" / "results" / "2026-12-11T09-30-00Z.json").read_text())
+    assert sorted((r_["facility"], r_["result"]["result"]) for r_ in saved["records"]) == [("anvil", "pass"),
+                                                                                         ("crux", "pass")]
+
+
+@SWEEP
+def test_a_ctrl_c_passed_on_the_instant_a_worker_starts_waits_for_its_handler(process_world, monkeypatch, capsys):
+    """A Ctrl-C that reaches a worker before its own handler is in place (the parent passes it on the turn after it
+    started it) waits for that handler — the worker starts with SIGINT blocked — and stops its sweep before any route:
+    the worker comes back interrupted, never lost, and nothing starts after it."""
+    w = process_world
+    monkeypatch.setenv("HPCB_FAKE_MODE", "sigint-at-start:anvil")
+    rc = _no_escape(lambda: run.main(w["args"] + ["--jobs", "1"], ask=lambda p: "", clock=lambda: NOW))
+    printed = capsys.readouterr().out
+    assert rc == 130, printed
+    assert not w["calls"]()                                     # anvil stopped before its connect; nothing else ran
+    assert "ended without handing back" not in printed and "Traceback" not in printed
+
+
+def test_a_workers_outcomes_come_back_as_json_against_the_parents_own_steps(tmp_path):
+    facilities = manifest.parse_manifest(yaml.safe_load(MANIFEST_TEXT), registry=_registry())
+    plan = run.build_plan(facilities, manifest.Local(), level="connects", entries=manifest.seed_entries())
+    job = workers.jobs_for(plan, closed=set(), sweep="s", root=tmp_path, scrubber=scrub.Scrubber(),
+                           runs_level=False)[0]
+    o = connects.Outcome("failed", "connects: x", "teardown", {"step": "teardown", "teardown": "up"}, "the detail",
+                         raw={"said": {"lines": [1, 2]}, "when": dt.datetime(2026, 12, 11, tzinfo=dt.UTC)},
+                         warnings=["anvil (personal): left"], accounts=["cis999111"], interrupted=True, spend=0.25,
+                         notes=["a note"], later=object(), verify={"endpoint_version": "4.21.0"})
+    text = workers.result_text(job, workers.Result([(job.steps[1], o)], True))
+    assert json.loads(text)["done"][0][0] == 1                 # the step by its place in the job: plain JSON
+    back = workers.result_from(job, text)
+    step, got = back.done[0]
+    assert back.interrupted and step is job.steps[1]           # the parent's own step, never a copy
+    assert (got.result, got.reason, got.step, got.evidence, got.detail) == (o.result, o.reason, o.step, o.evidence,
+                                                                          o.detail)
+    assert (got.warnings, got.accounts, got.interrupted, got.spend, got.notes, got.verify) == (
+        o.warnings, o.accounts, True, 0.25, o.notes, o.verify)
+    assert got.later is None and got.raw["said"] == {"lines": [1, 2]} and got.raw["when"].startswith("2026-12-11")
+
+
+def test_a_blocks_job_id_is_said_the_moment_hpc_bridge_names_it(tmp_path):
+    """So that a worker that hands back nothing can still be cleaned up after: its lines name the job, with the
+    command that ends it, and the parent's warning for it repeats them."""
+    _o, _ctx, said = _go(_FakeBilled(up_after=1), tmp=tmp_path)
+    named = [s for s in said if "the block is job" in s]
+    assert named == ["anvil (personal): the block is job 77654321 (to end it by hand: `scancel 77654321`)"]   # once
+    lost = workers.Gathered(lost=[_job("anvil", tmp_path)],
+                            lines={"anvil": ["anvil (personal) runs: running (billed: at most 0.5 SU)", named[0]]})
+    left = run.may_be_left(lost)
+    assert len(left) == 1 and "scancel 77654321" in left[0] and "python -m live.run --only anvil" in left[0]

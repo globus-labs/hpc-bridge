@@ -7,8 +7,9 @@ Per route, after its `connects` level passed in the same sweep, through hpc-brid
    account, size, walltime, `max_node_hours`, `max_charge` and unit) and provisions nothing. Refused (skipped) when
    the terms are not the block the maintainer approved, when the worst case in the cap's unit is not known, over the
    route's cap, or over what is left of its facility's month — the month the block starts in, read at its reservation
-   (MONTHLY_CAP a facility a month, per unit, from the local ledger `<root>/spend.json`) — or when the block holds a
-   GPU the facility is not opted in to.
+   (MONTHLY_CAP a facility a month, per unit, from the local ledger `<root>/spend.json`, which the facilities'
+   workers share: the check and the booking happen under one hold of its lock, `check_and_book`) — or when the block
+   holds a GPU the facility is not opted in to.
 2. **One small block.** Only then is the budget check recorded for this app (`approve`) and the block's worst case
    reserved in the ledger; ensure_endpoint_up(confirm_spend=True) is polled until the block is up, within its queue
    budget (still queued past it: stopped, `runs: queued too long`, skipped — failed when that stop is not confirmed);
@@ -17,7 +18,9 @@ Per route, after its `connects` level passed in the same sweep, through hpc-brid
    and the user's own cancel command are named).
 3. **Reconcile, once the job has left the queue.** The scheduler's own accounting for that job id (Slurm `sacct -j`,
    PBS `qstat -x -f`) is read over a login shape — the personal route's own, or, for a facility route (which has none),
-   the same facility's personal route afterwards (`reconcile_later`). One test decides (`covered`, the maintainer's
+   the same facility's personal route afterwards (`reconcile_later`). An SU bill on Slurm is its billing over the
+   facility's billing units per SU (`BILLING_UNITS_PER_SU`: Expanse's 3600, else 1); the partition's live CPU weight
+   is read beside it as local evidence (`cpu_weight`). One test decides (`covered`, the maintainer's
    decision of 2026-12-12): the bill must be at most the worst case the terms gave before the block started, with only
    the scheduler's rounding allowed (ROUNDING_S of the block) — the product's promise; above it a FAILED result,
    `runs: spend understated (worst W < bill B unit)`. Not read: `reconciled: "unknown"`, with a reason; an error
@@ -40,21 +43,24 @@ text, which stay in the local log.
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import dataclasses
 import datetime as dt
 import json
 import math
 import os
 import re
+import secrets
 import shlex
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 from live import connects, public
 from live.connects import HpcBridge, NoAnswer, Outcome, Target, _within
-from live.manifest import RunsConfig
+from live.manifest import PARTITION, RunsConfig
 
 MONTHLY_CAP = 20.0      # the standing budget (L5): per facility per month, in each unit
 RUNS_CALL_S = 300       # one ensure_endpoint_up call: the terms, or one poll of the block
@@ -69,6 +75,12 @@ META_CALL_S = 60        # the facility endpoint's published metadata (its verifi
 COMMAND = "hostname; nproc"
 ROUNDING_S = 5.0        # the bill may pass the worst case by this much of the block's walltime (the scheduler rounds)
 SU_UNITS = ("SU", "billing units")   # a terms' charge read as SU: Slurm's billing units (Anvil, Expanse, Midway3: SU)
+# Slurm billing units in one SU (a core-hour of the allocation), by facility, where they are not one. Expanse's
+# partitions read `TRESBillingWeights=cpu=3600,mem=1800.00G,node=0` (live, 2026-12-12; MAX_TRES): a core-hour bills
+# 3600 units, and its SU are core-hours, so the weight only rescales the units. Everywhere else a billing unit is an SU,
+# whatever a partition weighs: a weight there is a price (Anvil's `highmem`, `CPU=4.0`, charges a core-hour 4 SU), and
+# its bill is never divided. A committed constant, never the live weight (which is read as local evidence only).
+BILLING_UNITS_PER_SU = {"expanse": 3600.0}
 JOB_ID = re.compile(r"^[0-9]{1,12}(\[[0-9]{0,9}\])?(\.[A-Za-z0-9][A-Za-z0-9.-]{0,120})?$")
 SACCT_FIELDS = "JobID,State,ElapsedRaw,NNodes,AllocTRES%300"
 # a Slurm job still in the queue (sacct's State); REQUEUED is an earlier run of a requeued job (-D), ended
@@ -343,62 +355,124 @@ def _amount(v: Any) -> bool:
     return isinstance(v, int | float) and not isinstance(v, bool) and math.isfinite(v) and v >= 0
 
 
+def month_total(entries: list[dict[str, Any]], facility: str, month: str, unit: str) -> float:
+    """What a facility's month holds in one unit: each block at its spend, else its worst case — never under."""
+    return sum(float(e["spend"] if e.get("spend") is not None else e["worst"]) for e in entries
+               if (e["facility"], e["month"], e["unit"]) == (facility, month, unit))
+
+
+def add_entry(entries: list[dict[str, Any]], *, facility: str, route: str, sweep: str, month: str, unit: str,
+              worst: float) -> str:
+    """A block about to start, counted at its worst case; its entry's id (its sweep, facility and route, and a random
+    tag: unique even should two sweeps share a second), by which it is settled."""
+    entry = f"{sweep}/{facility}/{route}/{secrets.token_hex(4)}"
+    entries.append({"id": entry, "month": month, "facility": facility, "route": route, "sweep": sweep, "unit": unit,
+                    "worst": round(worst, 6), "spend": None})
+    return entry
+
+
 class Ledger:
     """`<root>/spend.json` (local, 0600, never on the branch): every block the runs level started, by facility, month
     and unit — its worst case, reserved before the block starts, until its spend is known (the scheduler's figure).
-    A month's total counts each block at its spend, else its worst case: never under."""
+    A month's total counts each block at its spend, else its worst case: never under.
 
-    def __init__(self, data: dict[str, Any], path: Path | None) -> None:
-        self.data, self.path = data, path
+    The facilities' workers share it (live/workers.py), so it is never trusted from memory: every read, every check
+    and booking (`check_and_book`) and every settle re-reads the file under an exclusive lock on its sidecar
+    `spend.json.lock` (fcntl.flock) and writes it back before the lock goes. Two workers booking at once can neither
+    drop the other's entry nor both fit under a month's cap that holds room for one."""
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        self.lock_path = path.with_name(f"{path.name}.lock")
 
     @classmethod
     def load(cls, path: Path) -> Ledger:
-        if not path.exists():
-            return cls({"schema": 1, "entries": []}, path)
+        """The ledger at `path`, checked readable now: LedgerError when it is not (the sweep stops before anything
+        remote). No lock is needed for that check (the file is only ever replaced whole), so a dry run makes none."""
+        ledger = cls(path)
+        ledger._read()
+        return ledger
+
+    @contextlib.contextmanager
+    def locked(self) -> Iterator[list[dict[str, Any]]]:
+        """The entries as they are on disk, read under the exclusive lock, which is held until the block ends; written
+        back on the way out when the block changed them (left as they were when it raised)."""
+        import fcntl
+
+        self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        fd = os.open(self.lock_path, os.O_RDWR | os.O_CREAT, 0o600)
         try:
-            data = json.loads(path.read_text(encoding="utf-8"))
+            fcntl.flock(fd, fcntl.LOCK_EX)   # waited for: another worker's hold is one read and one write
+            data = self._read()
+            before = json.dumps(data, sort_keys=True)
+            yield data["entries"]
+            if json.dumps(data, sort_keys=True) != before:
+                self._write(data)
+        finally:
+            os.close(fd)   # the lock goes with it
+
+    def entries(self) -> list[dict[str, Any]]:
+        """The entries as they are on disk now."""
+        with self.locked() as entries:
+            return [dict(e) for e in entries]
+
+    def month_total(self, facility: str, month: str, unit: str) -> float:
+        with self.locked() as entries:
+            return month_total(entries, facility, month, unit)
+
+    def reserve(self, *, facility: str, route: str, sweep: str, month: str, unit: str, worst: float) -> str:
+        """A block booked at its worst case, whatever the month holds (`check_and_book` checks first); its id."""
+        with self.locked() as entries:
+            return add_entry(entries, facility=facility, route=route, sweep=sweep, month=month, unit=unit,
+                             worst=worst)
+
+    def settle(self, entry: str, spend: float | None) -> None:
+        """The block's spend once known (None: not known — it stays at its worst case)."""
+        if spend is None:
+            return
+        with self.locked() as entries:
+            for e in entries:
+                if e.get("id") == entry:
+                    e["spend"] = round(spend, 6)
+
+    def _read(self) -> dict[str, Any]:
+        if not self.path.exists():
+            return {"schema": 1, "entries": []}
+        try:
+            data = json.loads(self.path.read_text(encoding="utf-8"))
             ok = isinstance(data, dict) and isinstance(data.get("entries"), list) and all(
                 isinstance(e, dict) and isinstance(e.get("month"), str) and isinstance(e.get("facility"), str)
                 and isinstance(e.get("unit"), str) and _amount(e.get("worst"))
-                and (e.get("spend") is None or _amount(e.get("spend"))) for e in data["entries"])
+                and (e.get("spend") is None or _amount(e.get("spend")))
+                and (e.get("id") is None or isinstance(e.get("id"), str)) for e in data["entries"])
         except (OSError, ValueError) as exc:
-            raise LedgerError(f"the spend ledger {path} cannot be read ({type(exc).__name__}): fix or remove it — the "
-                              "runs level counts every block in it against its facility's month. Nothing was run.") \
-                from None
+            raise LedgerError(f"the spend ledger {self.path} cannot be read ({type(exc).__name__}): fix or remove it "
+                              "— the runs level counts every block in it against its facility's month. Nothing was "
+                              "run.") from None
         if not ok:
-            raise LedgerError(f"the spend ledger {path} is not one the runner wrote: fix or remove it. Nothing was "
-                              "run.")
-        return cls(data, path)
+            raise LedgerError(f"the spend ledger {self.path} is not one the runner wrote: fix or remove it. Nothing "
+                              "was run.")
+        return data
 
-    @staticmethod
-    def _counted(e: dict[str, Any]) -> float:
-        return float(e["spend"] if e.get("spend") is not None else e["worst"])
-
-    def month_total(self, facility: str, month: str, unit: str) -> float:
-        return sum(self._counted(e) for e in self.data["entries"]
-                   if (e["facility"], e["month"], e["unit"]) == (facility, month, unit))
-
-    def reserve(self, *, facility: str, route: str, sweep: str, month: str, unit: str, worst: float) -> int:
-        """A block about to start, counted at its worst case (written before the billed call goes out)."""
-        self.data["entries"].append({"month": month, "facility": facility, "route": route, "sweep": sweep,
-                                     "unit": unit, "worst": round(worst, 6), "spend": None})
-        self.save()
-        return len(self.data["entries"]) - 1
-
-    def settle(self, i: int, spend: float | None) -> None:
-        """The block's spend once known (None: not known — it stays at its worst case)."""
-        if spend is not None and 0 <= i < len(self.data["entries"]):
-            self.data["entries"][i]["spend"] = round(spend, 6)
-            self.save()
-
-    def save(self) -> None:
-        if self.path is None:
-            return
-        self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    def _write(self, data: dict[str, Any]) -> None:
         tmp = self.path.with_name(f".{self.path.name}.{os.getpid()}")
-        tmp.write_text(json.dumps(self.data, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        tmp.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n", encoding="utf-8")
         tmp.chmod(0o600)
         os.replace(tmp, self.path)
+
+
+def check_and_book(ledger: Ledger, terms: Any, cfg: RunsConfig, price: Price | None, *, gpu_ok: bool, facility: str,
+                   route: str, sweep: str, month: str) -> tuple[str | None, str, float]:
+    """The budget check and the booking under ONE hold of the ledger's lock: the facility's month read from disk, then
+    the block refused (`refusal`: a public kind) or booked at its worst case in that month. Returns (the refusal or
+    None, the booked entry's id or "", what the month held before it)."""
+    with ledger.locked() as entries:
+        spent = month_total(entries, facility, month, cfg.cap.unit)
+        kind = refusal(terms, cfg, price, spent=spent, gpu_ok=gpu_ok)
+        if kind is not None or price is None:
+            return kind or public.COST_UNKNOWN, "", spent
+        return None, add_entry(entries, facility=facility, route=route, sweep=sweep, month=month, unit=price.unit,
+                               worst=price.worst), spent
 
 
 # ------------------------------------------------------------------------------------------- the scheduler's record
@@ -418,6 +492,7 @@ class Acct:
     read: bool               # the accounting answered
     left: bool               # the job has left the queue: its record is final
     runs: tuple[Run, ...] = ()
+    weight_said: str = ""    # the partition's CPU billing weight as read (`cpu_weight`): evidence, never a divisor
 
 
 def _job(job: Any) -> str:
@@ -477,10 +552,38 @@ def parse_accounting(scheduler: str | None, job: str, stdout: str) -> Acct:
     return Acct(True, bool(runs) and not any(s in _STILL for s in states), tuple(runs))
 
 
-def charge(acct: Acct, unit: str, gpu_weight: float | None = None) -> float | None:
+def partition_cmd(partition: str) -> str:
+    """The login-shape command that reads ONE Slurm partition's settings on one line (its TRESBillingWeights among
+    them), with its exit code."""
+    if not PARTITION.fullmatch(partition or ""):
+        raise ValueError(f"not a partition name: {partition!r}")
+    return f'scontrol show partition {shlex.quote(partition)} -o 2>&1; echo "HPCB_SCONTROL_RC=$?"'
+
+
+def parse_cpu_weight(partition: str, stdout: str) -> tuple[float | None, str]:
+    """A partition's CPU billing weight from `partition_cmd`'s output, and what was read: its TRESBillingWeights' cpu
+    (or CPU) weight — Expanse's `cpu=3600,mem=1800.00G,node=0`, Anvil's `CPU=1.0` (its `highmem`: `CPU=4.0`). None
+    when the partition sets none (Midway3: Slurm then bills its CPUs), it is not a finite number above 0, or it cannot
+    be read. Local evidence beside an SU bill, never its divisor (`BILLING_UNITS_PER_SU`)."""
+    from hpc_bridge import resources
+
+    m = re.search(r"HPCB_SCONTROL_RC=(\d+)", stdout)
+    if m is None or m.group(1) != "0":
+        return None, f"partition {partition}'s billing weights not read (rc {m.group(1) if m else 'none'})"
+    spec = re.search(r"(?:^|\s)TRESBillingWeights=(\S*)", stdout)
+    if spec is None:
+        return None, f"partition {partition} sets no billing weights (Slurm bills its CPUs)"
+    weight = (resources.billing_weights(spec.group(1)) or {}).get("cpu")
+    if weight is None or not math.isfinite(weight) or weight <= 0:
+        return None, f"partition {partition} sets no usable CPU billing weight (TRESBillingWeights={spec.group(1)})"
+    return weight, f"partition {partition}'s CPU billing weight {weight:g} (TRESBillingWeights={spec.group(1)})"
+
+
+def charge(acct: Acct, unit: str, gpu_weight: float | None = None, per_su: float = 1.0) -> float | None:
     """What the scheduler's record says the job cost, in `unit`, over all its runs, or None when it does not say:
-    node-hours, its nodes × elapsed; SU, its billing (Slurm's billing TRES; else its CPUs) × elapsed; GPU-hours, its
-    GPUs × elapsed, or its billing over one GPU's weight where larger."""
+    node-hours, its nodes × elapsed; SU, its billing (Slurm's billing TRES; else its CPUs) × elapsed, over the
+    facility's billing units per SU (`per_su`: BILLING_UNITS_PER_SU); GPU-hours, its GPUs × elapsed, or its billing
+    over one GPU's weight where larger."""
     if not acct.runs:
         return None
     total = 0.0
@@ -491,7 +594,7 @@ def charge(acct: Acct, unit: str, gpu_weight: float | None = None) -> float | No
                 return None
             total += r.nodes * h
         elif unit == "SU":
-            rate = r.billing if r.billing is not None else r.cpus
+            rate = r.billing / per_su if r.billing is not None else r.cpus
             if rate is None:
                 return None
             total += rate * h
@@ -534,18 +637,19 @@ class Ctx:
 @dataclass
 class Block:
     """One billed block (local only): its job, its price, hpc-bridge's session meter for it (in the price's unit), its
-    ledger entry, whether its command ran (its cost then decides the result), what its release and teardown said, and
-    an error that kept its bill from being read."""
+    ledger entry, whether its command ran (its cost then decides the result), what its release and teardown said, an
+    error that kept its bill from being read, and its partition (whose CPU billing weight an SU bill is read in)."""
     facility: str
     route: str
     scheduler: str | None
     job: str | None
     price: Price
     hpcb: float | None = None
-    entry: int = -1
+    entry: str = ""
     ran: bool = False
     tail: list[str] = field(default_factory=list)
     bill_error: BaseException | None = None
+    partition: str | None = None
 
 
 def settle(o: Outcome, acct: Acct | None, why: str, ledger: Ledger) -> Outcome:
@@ -560,12 +664,13 @@ def settle(o: Outcome, acct: Acct | None, why: str, ledger: Ledger) -> Outcome:
     if not isinstance(blk, Block):
         return o
     o.later = None
-    sched = charge(acct, blk.price.unit, blk.price.gpu_weight) if acct is not None else None
+    per_su = BILLING_UNITS_PER_SU.get(blk.facility, 1.0)
+    sched = charge(acct, blk.price.unit, blk.price.gpu_weight, per_su) if acct is not None else None
     if acct is not None and sched is None and not why:
         why = "no charge in the record"
     try:
         ledger.settle(blk.entry, sched)
-    except OSError as exc:   # said; the other routes and their teardowns go on
+    except (OSError, LedgerError) as exc:   # said; the other routes and their teardowns go on
         o.warnings.append(f"{blk.facility} ({blk.route}): the spend ledger could not be saved ({type(exc).__name__}: "
                           f"{connects._short(exc, 200)}); on disk this block stays at its worst case "
                           f"({round(blk.price.worst, 6)} {blk.price.unit}) until it is fixed.")
@@ -576,11 +681,17 @@ def settle(o: Outcome, acct: Acct | None, why: str, ledger: Ledger) -> Outcome:
         o.evidence["meter"] = public.spend_value(blk.hpcb)
         if sched is not None:
             o.evidence["gap"] = public.gap_value(blk.hpcb - sched)
+    # what an SU bill was read in (the facility's billing units per SU) and the partition's CPU weight as read: local,
+    # as the public evidence's keys are the allow-list's
+    weight = ""
+    if acct is not None and unit == "SU":
+        weight = f"{per_su:g} billing units per SU" + (f"; {acct.weight_said}" if acct.weight_said else "")
     said = (f"worst case {round(blk.price.worst, 6)}, the scheduler's bill "
-            f"{sched if sched is None else round(sched, 6)}, hpc-bridge's meter "
+            f"{sched if sched is None else round(sched, 6)}{f' ({weight})' if weight else ''}, hpc-bridge's meter "
             f"{blk.hpcb if blk.hpcb is None else round(blk.hpcb, 6)} {unit}")
     o.raw["reconciliation"] = {"worst": blk.price.worst, "scheduler": sched, "meter": blk.hpcb, "unit": unit,
-                               "why": why, "bill_error": repr(blk.bill_error) if blk.bill_error else None}
+                               "why": why, "bill_error": repr(blk.bill_error) if blk.bill_error else None,
+                               "per_su": per_su if unit == "SU" else None, "weight": weight or None}
     if blk.bill_error is not None:
         o.reason = public.THEN.join([public.bill_not_read(blk.bill_error), *blk.tail])
         o.result = "failed"
@@ -635,17 +746,30 @@ def _status(s: Any) -> str:
     return s if isinstance(s, str) and s in public.STATUSES else public.OTHER
 
 
+JOB_SAID = "the block is job"   # the line `note_job` says, which run.may_be_left looks for in a lost worker's lines
+
+
+def note_job(blk: Block, job: Any, out: Callable[[str], None]) -> None:
+    """A job id hpc-bridge names for the block: kept (to read and to cancel it by) and, when new, said at once in one
+    plain line with the command that ends it, so that should its worker end without handing back its results, the job
+    to cancel is in its lines (the terminal's and the local log's; never published)."""
+    if isinstance(job, str) and JOB_ID.fullmatch(job) and job != blk.job:
+        blk.job = job
+        cancel = cancel_command(blk.scheduler, job)
+        out(f"{blk.facility} ({blk.route}): {JOB_SAID} {job}" + (f" (to end it by hand: `{cancel}`)" if cancel else ""))
+
+
 async def _until_block(api: Any, app: Any, ask: Ask, blk: Block, ev: dict[str, Any], raw: dict[str, Any],
-                       sleep: Callable[[float], Awaitable[Any]], clock: Callable[[], float]) -> Any:
+                       sleep: Callable[[float], Awaitable[Any]], clock: Callable[[], float],
+                       out: Callable[[str], None]) -> Any:
     """ensure_endpoint_up(confirm_spend=True), polled while the block is queued, within its queue budget; every job
-    id hpc-bridge names is kept (the block's, to read and to cancel it by)."""
+    id hpc-bridge names is kept and said (`note_job`)."""
     t0 = clock()
     polls: list[dict[str, Any]] = []
     while True:
         st = await _within(api.start_block(app, **ask.kwargs()), time.monotonic() + RUNS_CALL_S)
         job = getattr(st, "block_job_id", None)
-        if isinstance(job, str) and JOB_ID.fullmatch(job):
-            blk.job = job
+        note_job(blk, job, out)
         polls.append({"status": st.status, "job": job, "notice": connects._short(st.notice, 600)})
         raw["block"] = polls[-6:]
         ev["block"] = _status(st.status)
@@ -692,11 +816,13 @@ async def _fingerprint(api: Any, uuid: str | None, notes: list[str]) -> dict[str
         return None
 
 
-async def read_accounting(api: Any, app: Any, scheduler: str | None, job: str | None, raw: dict[str, Any],
+async def read_accounting(api: Any, app: Any, blk: Block, raw: dict[str, Any],
                           sleep: Callable[[float], Awaitable[Any]], clock: Callable[[], float],
                           wait_s: float = RECONCILE_WAIT_S) -> tuple[Acct | None, str]:
-    """The scheduler's record of `job`, read over `app`'s login shape (free) once the job has left the queue, polled
-    for up to `wait_s`: (its record, "") or (None, why not)."""
+    """The scheduler's record of the block's job, read over `app`'s login shape (free) once the job has left the
+    queue, polled for up to `wait_s`: (its record, "") or (None, why not). An SU bill on Slurm comes with the
+    partition's CPU billing weight, read then over the same login node (`cpu_weight`)."""
+    scheduler, job = blk.scheduler, blk.job
     if not job:
         return None, "no job id"
     try:
@@ -712,10 +838,33 @@ async def read_accounting(api: Any, app: Any, scheduler: str | None, job: str | 
         raw.setdefault("accounting", []).append(connects._said(out))
         acct = parse_accounting(scheduler, job, out.stdout or "") if out.phase == "complete" else Acct(False, False)
         if acct.read and acct.left:
+            if scheduler == "slurm" and blk.price.unit == "SU":   # evidence beside the bill (never its divisor)
+                _weight, said = await cpu_weight(api, app, blk.partition, raw, sleep, clock)
+                acct = dataclasses.replace(acct, weight_said=said)
             return acct, ""
         if clock() - t0 >= wait_s:
             return None, "still in the queue" if acct.read else "accounting failed"
         await sleep(RECONCILE_POLL_S)
+
+
+async def cpu_weight(api: Any, app: Any, partition: str | None, raw: dict[str, Any],
+                     sleep: Callable[[float], Awaitable[Any]], clock: Callable[[], float]) -> tuple[float | None, str]:
+    """The block's partition's CPU billing weight, read live over `app`'s login node (`scontrol show partition <p>
+    -o`), and what was read: the local log's evidence beside an SU bill, so a weight that only rescales the units (as
+    Expanse's `cpu=3600`) shows where BILLING_UNITS_PER_SU may need one more facility. Never a divisor: elsewhere a
+    weight is a price. (None, why) when there is none or it cannot be read (`parse_cpu_weight`)."""
+    if not partition or not PARTITION.fullmatch(partition):
+        return None, "the block's partition is not known"
+    try:
+        out = await connects._login(api, app, partition_cmd(partition), sleep, clock)
+    except NoAnswer:
+        return None, f"partition {partition}'s billing weights not read (no answer)"
+    except Exception as exc:  # noqa: BLE001 - evidence only: not read, said
+        return None, f"partition {partition}'s billing weights not read ({type(exc).__name__})"
+    raw["partition"] = connects._said(out)
+    if out.phase != "complete":
+        return None, f"partition {partition}'s billing weights not read ({_status(out.phase)})"
+    return parse_cpu_weight(partition, out.stdout or "")
 
 
 def _may_bill(t: Target, blk: Block, *, released: bool) -> str:
@@ -776,14 +925,16 @@ async def run_runs(api: Any, t: Target, ask: Ask, ctx: Ctx, *, sleep: Callable[[
                     if refused is None and terms is not None and facility:   # before the check: the check and the
                         fp0 = await _fingerprint(api, ask.mep_uuid, notes)  # reservation then read one month
                     price = None
-                    month = ""
+                    entry = ""
                     if refused is None and terms is not None:
                         step = "budget"
                         unit = ask.cfg.cap.unit
                         price = price_of(terms, unit, api.gpu_weight(app, terms.queue) if unit == "GPU-hours" else None)
                         month = ctx.month()   # the month this block starts in (UTC): checked and booked in it
-                        spent = ctx.ledger.month_total(t.facility, month, unit)
-                        kind = refusal(terms, ask.cfg, price, spent=spent, gpu_ok=ask.gpu_ok)
+                        # the check and the booking under one hold of the ledger's lock (the workers share it)
+                        kind, entry, spent = check_and_book(ctx.ledger, terms, ask.cfg, price, gpu_ok=ask.gpu_ok,
+                                                            facility=t.facility, route=t.route, sweep=ctx.sweep,
+                                                            month=month)
                         raw["budget"] = {"worst": price.worst if price else None, "cap": str(ask.cfg.cap),
                                          "month": month, "month_so_far": spent, "monthly_cap": MONTHLY_CAP}
                         if kind is not None:
@@ -793,12 +944,11 @@ async def run_runs(api: Any, t: Target, ask: Ask, ctx: Ctx, *, sleep: Callable[[
                     if refused is not None or price is None:
                         outcome = refused or Outcome("skipped", public.COST_UNKNOWN, "budget")
                     else:
-                        blk = Block(t.facility, t.route, _scheduler(app, t), None, price)
-                        blk.entry = ctx.ledger.reserve(facility=t.facility, route=t.route, sweep=ctx.sweep,
-                                                       month=month, unit=price.unit, worst=price.worst)
+                        blk = Block(t.facility, t.route, _scheduler(app, t), None, price, entry=entry,
+                                    partition=getattr(terms, "queue", None) or ask.partition)
                         approve(app, Approval(t.facility, t.route, price.unit, price.worst, ask.cfg.cap.amount))
                         step, started = "block", True
-                        st = await _until_block(api, app, ask, blk, ev, raw, sleep, clock)
+                        st = await _until_block(api, app, ask, blk, ev, raw, sleep, clock, out)
                         if st.status == "provisioning":
                             outcome = Outcome("skipped", public.QUEUED_TOO_LONG, "block", {}, f"still queued after "
                                               f"{ask.cfg.queue_wait_min} min (job {blk.job or 'not named'}): stopped")
@@ -840,7 +990,7 @@ async def run_runs(api: Any, t: Target, ask: Ask, ctx: Ctx, *, sleep: Callable[[
                         lambda: _stop(api, app, facility, sleep),
                         f"the release of the block on {t.facility} ({t.route})", out)
                     interrupted = interrupted or held
-                    released = _release_said(rel, facility, blk, ev, raw)
+                    released = _release_said(rel, facility, blk, ev, raw, out)
                     if not released:
                         tail.append(public.teardown_error("release", rel) if isinstance(rel, BaseException) else
                                     public.not_confirmed("release", getattr(rel, "status", None)))
@@ -866,8 +1016,7 @@ async def run_runs(api: Any, t: Target, ask: Ask, ctx: Ctx, *, sleep: Callable[[
                                 outcome.verify = {**fp0, "worker": worker_label(canary)}
                         if not facility and released and not interrupted:
                             step = "accounting"
-                            acct, why_acct = await read_accounting(api, app, blk.scheduler, blk.job, raw, sleep,
-                                                                   clock)
+                            acct, why_acct = await read_accounting(api, app, blk, raw, sleep, clock)
                     except (asyncio.CancelledError, KeyboardInterrupt) as exc:
                         interrupted = True
                         task = asyncio.current_task()
@@ -913,15 +1062,17 @@ async def run_runs(api: Any, t: Target, ask: Ask, ctx: Ctx, *, sleep: Callable[[
     return settle(outcome, acct, why, ctx.ledger)
 
 
-def _release_said(st: Any, facility: bool, blk: Block, ev: dict[str, Any], raw: dict[str, Any]) -> bool:
+def _release_said(st: Any, facility: bool, blk: Block, ev: dict[str, Any], raw: dict[str, Any],
+                  out: Callable[[str], None]) -> bool:
     """Whether the block's release did what it can: a personal route's stop `down` (its cancel confirmed), a facility
-    route's `draining` (final; it bills until the facility's idle release). The job id it names is kept."""
+    route's `draining` (final; it bills until the facility's idle release). A job id it names, when none was, is kept
+    and said."""
     if isinstance(st, BaseException) or st is None:
         ev["release"] = "error" if isinstance(st, BaseException) else public.OTHER
         return False
     job = getattr(st, "block_job_id", None)
-    if not blk.job and isinstance(job, str) and JOB_ID.fullmatch(job):
-        blk.job = job
+    if not blk.job:
+        note_job(blk, job, out)
     ev["release"] = _status(st.status)
     raw["release"] = {"status": st.status, "notice": st.notice, "job": job,
                       "spend_stopped": getattr(st, "spend_stopped", None)}
@@ -979,8 +1130,7 @@ async def reconcile_later(api: Any, t: Target, pending: list[Outcome], ctx: Ctx,
                 for o in pending:
                     blk = o.later
                     left = max(0.0, RECONCILE_WAIT_S - (clock() - t0))
-                    results.append(await read_accounting(api, app, blk.scheduler, blk.job, raw, sleep, clock,
-                                                         wait_s=left))
+                    results.append(await read_accounting(api, app, blk, raw, sleep, clock, wait_s=left))
         except (asyncio.CancelledError, KeyboardInterrupt) as exc:
             interrupted = True
             task = asyncio.current_task()
