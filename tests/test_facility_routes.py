@@ -20,6 +20,8 @@ red on fc34f00.
    campaign's terms and abort refusals, submit_job's and open_swarm's refusals, login_shell and a refused shape.
 6. The seeds: Anvil offers both routes (its personal route from the retired SSH entry, proven live on 2026-12-08), and
    so does Polaris (its personal route from the bring-your-own probe, proven live on 2026-12-09; red on f8cd233).
+   NERSC Perlmutter, ALCF Aurora and ALCF Sophia offer one route each, your own endpoint over SSH, from the probe's
+   free checks of 2026-12-11 (red on c4b441e); so does NCSA DeltaAI (red on 8c58223).
 """
 from __future__ import annotations
 
@@ -882,6 +884,161 @@ async def test_a_crux_job_carries_the_facility_filesystems_directive_before_its_
     script = jobs.job_script(app, job_id="job-0123456789ab", envelope_id="env-0123456789ab", spec=spec, deadline=0.0)
     head = [ln for ln in script.splitlines() if ln.startswith("#SBATCH ")]
     assert head[0] == "#SBATCH --constraint=cpu" and "# a comment" not in script.split("#SBATCH --job-name")[0], head
+
+
+def _ingested(seed: str) -> dict:
+    """The one GMetaEntry the curator's ingest would publish for `seed` (every raw check passed), to a fake client."""
+    from hpc_bridge.catalog.ingest import ingest
+
+    docs: list = []
+    client = type("_Client", (), {"ingest": lambda self, index_id, doc: docs.append(doc)})()
+    assert ingest("idx", SEED_DIR / seed, client) == 1
+    return docs[0]["ingest_data"]["gmeta"][0]
+
+
+async def test_the_perlmutter_seed_offers_a_personal_route_proven_live_on_2026_12_11():
+    """NERSC Perlmutter (added 2026-12-11): no facility endpoint, so one route, your own endpoint over SSH, as on
+    Expanse — from the bring-your-own probe's free check that day, curated. NERSC routes a job by its node type and a
+    QOS name its submit filter also takes as `-p` (`debug`, the default QOS), never by the probe's starred `system` nor
+    an internal partition; GPU nodes (`-C gpu`, 4 A100s each, asked by default) on `hsn1`, the interface a GPU block's
+    worker registered over (2026-12-02); a scratch under $HOME, which is /global/homes/<initial>/<user> there."""
+    from hpc_bridge.catalog.bundled import BundledCatalog
+    from hpc_bridge.facility import endpoint_venv
+    from hpc_bridge.facility.remote import profile_from_catalog_entry
+
+    pm = await BundledCatalog().get("perlmutter")
+    assert pm is not None and pm.routes() == ("personal",) and pm.route("personal") is pm
+    assert (await BundledCatalog().get("perlmutter.nersc.gov")).id == "perlmutter"        # the bundled alias
+    assert pm.subject == "nersc:perlmutter" and pm.compute_mep_uuid is None and pm.personal is None
+    assert pm.ssh_host == "perlmutter.nersc.gov" and pm.auth_method == "mfa-otp" and pm.allocation is None
+    assert pm.account_required and "MyProject" in (pm.account_hint or "")
+    assert (pm.compute.scheduler, pm.compute.interface) == ("slurm", "hsn1")
+    assert endpoint_venv.is_line(pm.compute.env_setup), pm.compute.env_setup
+    assert pm.compute.scheduler_options == "#SBATCH --constraint=gpu"
+    assert (pm.defaults.partition, pm.defaults.walltime, pm.defaults.gpus_per_node) == ("debug", "00:30:00", 4)
+    shapes = {s.name: s for s in pm.defaults.partitions or ()}
+    assert set(shapes) == {"debug"}                         # not `system`, `resv`, `*_ss11`…: no job names those
+    assert shapes["debug"].kind == "whole_node" and shapes["debug"].gpus == 4 and shapes["debug"].max_nodes_per_job == 8
+    prof = profile_from_catalog_entry(pm, user="x-u", account="")
+    assert prof.endpoint_name == "hpc-bridge-perlmutter" and prof.scratch_root == "$HOME/.hpc-bridge"
+    (route,) = pm.route_summaries()
+    assert (route.route, route.proven) == ("personal", "proven live on 2026-12-11") and "second factor" in route.needs
+    assert _ingested("nersc-perlmutter.yaml")["subject"] == "nersc:perlmutter"
+
+
+async def test_the_aurora_seed_offers_a_personal_route_proven_live_on_2026_12_11():
+    """ALCF Aurora (added 2026-12-11): no facility endpoint (ALCF: Aurora does not support one), so one route, your own
+    endpoint over SSH, from the bring-your-own probe's free check that day. Only the public queues a user submits to
+    are kept — debug, debug-scaling and capacity, and the routing queue prod — never the facility's internal or
+    reservation queues; every job gets whole nodes (pbsnodes sharing=force_exclhost). Its jobs must name their
+    filesystems (`home:flare`); compute nodes reach the internet only through ALCF's proxy (a swarm's counterparts)."""
+    from hpc_bridge.catalog.bundled import BundledCatalog
+    from hpc_bridge.facility import endpoint_venv
+    from hpc_bridge.facility.remote import profile_from_catalog_entry
+
+    au = await BundledCatalog().get("aurora")
+    assert au is not None and au.routes() == ("personal",) and au.route("personal") is au
+    assert (await BundledCatalog().get("aurora.alcf.anl.gov")).id == "aurora"             # the bundled alias
+    assert au.subject == "alcf:aurora" and au.compute_mep_uuid is None and au.personal is None
+    assert au.ssh_host == "aurora.alcf.anl.gov" and au.auth_method == "mfa-otp" and au.allocation is None
+    assert au.account_required and "MyProject" in (au.account_hint or "")
+    assert (au.compute.scheduler, au.compute.interface) == ("pbs", "hsn0")
+    assert endpoint_venv.is_line(au.compute.env_setup), au.compute.env_setup
+    assert au.compute.scheduler_options == "#PBS -l filesystems=home:flare"
+    assert au.compute.node_proxy == "http://proxy.alcf.anl.gov:3128"
+    assert (au.defaults.partition, au.defaults.walltime, au.defaults.nodes_per_block) == ("debug", "00:30:00", 1)
+    shapes = {s.name: s for s in au.defaults.partitions or ()}
+    assert set(shapes) == {"debug", "debug-scaling", "capacity", "prod"}
+    assert all(s.kind == "whole_node" and s.cores == 208 and s.gpus == 6 for s in shapes.values())
+    assert {n: s.max_nodes_per_job for n, s in shapes.items()} == {"debug": 2, "debug-scaling": 256, "capacity": 16,
+                                                                    "prod": 10624}
+    prof = profile_from_catalog_entry(au, user="x-u", account="")
+    assert prof.endpoint_name == "hpc-bridge-aurora" and prof.scratch_root == "/home/x-u/.hpc-bridge"
+    (route,) = au.route_summaries()
+    assert (route.route, route.proven) == ("personal", "proven live on 2026-12-11") and "second factor" in route.needs
+    assert _ingested("alcf-aurora.yaml")["subject"] == "alcf:aurora"
+
+
+async def test_the_sophia_seed_offers_a_personal_route_proven_live_on_2026_12_11():
+    """ALCF Sophia (added 2026-12-11): one route, your own endpoint over SSH, from the bring-your-own probe's free check
+    that day. Its nodes are shared (pbsnodes sharing=default_shared), so a block is a slice; only the queues open to
+    every project are kept — single-gpu, single-node, by-gpu and by-node — never `workq` (ACL groups), `bigmem`
+    (disabled) or the inference service's queues (ACL users). `bond0.2210` is the login node's route to the compute
+    nodes; the job names its filesystems, as on every ALCF PBS system (`home`: the venv and the scratch)."""
+    from hpc_bridge.catalog.bundled import BundledCatalog
+    from hpc_bridge.facility import endpoint_venv
+    from hpc_bridge.facility.remote import profile_from_catalog_entry
+
+    so = await BundledCatalog().get("sophia")
+    assert so is not None and so.routes() == ("personal",) and so.route("personal") is so
+    assert (await BundledCatalog().get("sophia.alcf.anl.gov")).id == "sophia"             # the bundled alias
+    assert so.subject == "alcf:sophia" and so.compute_mep_uuid is None and so.personal is None
+    assert so.ssh_host == "sophia.alcf.anl.gov" and so.auth_method == "mfa-otp" and so.allocation is None
+    assert so.account_required and "MyProject" in (so.account_hint or "")
+    assert (so.compute.scheduler, so.compute.interface) == ("pbs", "bond0.2210")
+    assert endpoint_venv.is_line(so.compute.env_setup), so.compute.env_setup
+    assert so.compute.scheduler_options == "#PBS -l filesystems=home"
+    assert (so.defaults.partition, so.defaults.walltime) == ("single-gpu", "00:30:00")
+    shapes = {s.name: s for s in so.defaults.partitions or ()}
+    assert set(shapes) == {"single-gpu", "single-node", "by-gpu", "by-node"}
+    assert all(s.kind == "per_core" and s.cores == 256 and s.gpus == 8 for s in shapes.values())
+    assert shapes["single-gpu"].max_gpus_per_job == 1 and shapes["by-node"].max_nodes_per_job == 8
+    prof = profile_from_catalog_entry(so, user="x-u", account="")
+    assert prof.endpoint_name == "hpc-bridge-sophia" and prof.scratch_root == "/home/x-u/.hpc-bridge"
+    (route,) = so.route_summaries()
+    assert (route.route, route.proven) == ("personal", "proven live on 2026-12-11") and "second factor" in route.needs
+    assert _ingested("alcf-sophia.yaml")["subject"] == "alcf:sophia"
+
+
+async def test_the_deltaai_seed_offers_a_personal_route_proven_live_on_2026_12_11():
+    """NCSA DeltaAI (added 2026-12-11): no facility endpoint (its running-jobs guide has no MEP section), so one route,
+    your own endpoint over SSH, signed in as on Delta's personal route (the NCSA password and Duo). From the probe's free
+    check that day, curated: the two partitions NCSA documents, `ghx4` (the default) and `ghx4-interactive`, shared
+    nodes (a block is a slice: 1 GH200 by default, as Delta's GPU slices), Slurm's own billing weights; never `test` or
+    `full`. `hsn0`, the probe's — NOT Delta's `hsn0.561`: read live, the compute nodes sit on the login node's own hsn0
+    subnet. MAX_TRES billing, but summed weights until per-GPU default memory is modelled (never under). Its home is its
+    own (aarch64), apart from Delta's."""
+    from hpc_bridge.catalog.bundled import BundledCatalog
+    from hpc_bridge.facility import endpoint_venv
+    from hpc_bridge.facility.remote import profile_from_catalog_entry
+
+    ai = await BundledCatalog().get("deltaai")
+    assert ai is not None and ai.routes() == ("personal",) and ai.route("personal") is ai
+    assert (await BundledCatalog().get("dtai-login.delta.ncsa.illinois.edu")).id == "deltaai"   # the bundled alias
+    assert ai.subject == "ncsa:deltaai" and ai.compute_mep_uuid is None and ai.personal is None
+    assert ai.ssh_host == "dtai-login.delta.ncsa.illinois.edu" and ai.allocation is None
+    delta = (await BundledCatalog().get("delta")).route("personal")
+    assert ai.auth_method == delta.auth_method == "mfa-otp"                               # NCSA password + Duo
+    assert ai.account_required and "-dtai-gh" in (ai.account_hint or "") and "accounts" in (ai.account_hint or "")
+    assert (ai.compute.scheduler, ai.compute.interface) == ("slurm", "hsn0") != ("slurm", delta.compute.interface)
+    assert endpoint_venv.is_line(ai.compute.env_setup), ai.compute.env_setup
+    assert ai.compute.scheduler_options is None
+    assert (ai.defaults.partition, ai.defaults.gpus_per_node, ai.defaults.walltime) == ("ghx4", 1, "00:30:00")
+    shapes = {s.name: s for s in ai.defaults.partitions or ()}
+    assert set(shapes) == {"ghx4", "ghx4-interactive"}
+    assert all(s.kind == "per_core" and s.cores == 288 and s.gpus == 4 and s.mem_per_core_mb == 1000
+               for s in shapes.values())
+    assert shapes["ghx4"].billing == {"cpu": 13.888888, "mem_gb": 9.06195, "gpu": 1000}
+    assert shapes["ghx4-interactive"].billing == {"cpu": 27.777776, "mem_gb": 18.12389, "gpu": 2000}
+    assert not any(s.max_tres for s in shapes.values())       # summed until a live read says MAX_TRES: never under
+    prof = profile_from_catalog_entry(ai, user="x-u", account="")
+    assert prof.endpoint_name == "hpc-bridge-deltaai" and prof.scratch_root == "/u/x-u/.hpc-bridge"
+    (route,) = ai.route_summaries()
+    assert (route.route, route.proven) == ("personal", "proven live on 2026-12-11") and "second factor" in route.needs
+    assert _ingested("ncsa-deltaai.yaml")["subject"] == "ncsa:deltaai"
+    # the first block, as the server words and sends it: a slice with its one GPU, costed summed (MAX_TRES would bill 500)
+    from hpc_bridge.facility.remote import SlurmFacility
+    from tests.test_resource_requests import _Sized
+    from tests.test_spend_terms import _runners
+
+    real = SlurmFacility(profile_from_catalog_entry(ai, user="x-u", account="abcd-dtai-gh"), cli=None)
+    real.takes_resources = True
+    app = AppCtx(facility=_Sized(real), profile=Profile())
+    _runners(app)
+    b = (await server._ensure_endpoint_up(app, shape="compute", account="abcd-dtai-gh")).block
+    assert (b.queue, b.whole_node, b.cores_per_node, b.gpus_per_node, b.max_charge) == ("ghx4", False, 8, 1, 590.9), b
+    await server._ensure_endpoint_up(app, shape="compute", confirm_spend=True)
+    assert "#SBATCH --gpus-per-node=1" in (app.built[-1].get("scheduler_options") or ""), app.built[-1]
 
 
 # (Delta offers both since 2026-12-09: tests/test_partition_shapes_delta_route.py)

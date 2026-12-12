@@ -956,7 +956,10 @@ def facility_fingerprint(metadata: dict) -> dict[str, str | None]:
 class Verification(BaseModel):
     """What the facility looked like when this entry was last proven live (a block ran and answered): the
     registry health check compares the facility's live metadata against it, and an attach warns when it moved.
-    Facility-MEP entries; written by the re-prove tool, not by hand. Read LENIENTLY, like WorkerEnv."""
+    Facility-MEP entries; written by the re-prove tool, not by hand. An entry reached only over SSH (Perlmutter, Aurora,
+    Sophia, DeltaAI) may carry `verified_on` alone, by hand: the date a free live check (bring-up on a login node, a
+    scheduler read, teardown) proved its one route, as a `personal:` block's `verified_on` does (`_proven`). Read
+    LENIENTLY, like WorkerEnv."""
 
     verified_on: datetime.date | None = None  # (not `on`: YAML 1.1 reads a bare `on:` key as boolean true)
     endpoint_version: str | None = None
@@ -1018,7 +1021,7 @@ class CatalogEntry(BaseModel):
     # trust / provenance
     provenance: Literal["curated", "community", "scraped", "plugin-validated", "session"] = "curated"
     last_validated: datetime.date
-    verification: Verification | None = None  # facility-MEP entries: see Verification
+    verification: Verification | None = None  # facility-MEP entries, or an SSH entry's free check: see Verification
     # The personal route beside a facility endpoint (see PersonalRoute; `route`). Read LENIENTLY, like WorkerEnv: a
     # block this client cannot read, or whose route breaks a rule, costs the facility that route, never the entry — the
     # facility route stays (`_personal_route_holds`). `personal_raw_problems` is the strict check, run at ingest.

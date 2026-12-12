@@ -1,0 +1,59 @@
+# src/hpc_bridge/catalog/seed/alcf-aurora.yaml
+# ALCF Aurora over SSH — one route, your own endpoint: Aurora has no facility multi-user endpoint (ALCF's Globus
+# Compute guide lets users run their own single-user endpoint on a login node, "with caution"). From hpc-bridge's
+# bring-your-own probe of the login node (2026-12-11), as on Polaris and Crux: `hsn0` is the high-speed network (a
+# compute node's hsn0 address is on the login node's own hsn0 subnet, read 2026-12-11); no $SCRATCH/$WORK is set, so
+# the scratch is under the shared /home (project space on Flare is per project, which no `{user}` template can write).
+# env_setup is hpc-bridge's own venv line as the probe proposed it (Polaris's, byte for byte), re-keyed to the client's
+# endpoint version and Python when read (facility/endpoint_venv.py). Every ALCF login takes a MobilePASS+ passcode:
+# `mfa-otp`. No allocation listing: `sbank` has no parser yet. scheduler_options: Aurora holds a job that names no
+# filesystems; `home:flare` is the vault's mandatory value (Planned/Aurora bring-up, Agent swarms), carried by the
+# swarm pilot's jobs there (2026-12-03). node_proxy: compute nodes reach the internet only through ALCF's proxy (A8,
+# checked live 2026-12-02), which a swarm's counterparts use. `verification.verified_on`: the free live check of
+# 2026-12-11 — the bring-up on a login node, qstat -Q through the login shape, a teardown to `down`; no block has run
+# on this entry, nothing billed.
+- id: aurora
+  facility_key: alcf
+  facility: "ALCF / Argonne"
+  description: "ALCF Aurora (PBS Pro; 6×Intel Max GPU nodes) over SSH with a MobilePASS+ passcode at login — you type it in your own terminal, and hpc-bridge shares the connection it opens"
+  display_name: "HPC-Bridge Aurora"
+  aliases: [aurora.alcf.anl.gov, alcf-aurora]
+  compute_mep_uuid: null
+  ssh_host: aurora.alcf.anl.gov
+  auth_method: mfa-otp
+  allocation: null                  # `sbank` lists balances; no parser yet — pass account=
+  account_required: true
+  account_hint: "your ALCF project name with an Aurora allocation, as listed in the ALCF portal (e.g. MyProject)"
+  compute:
+    scheduler: pbs
+    interface: hsn0
+    env_setup: '__hb_b="{venv}"; __hb_v="$__hb_b-endpoint-4.18.0-py3.13"; unset PYTHONHOME; [ -e "$__hb_v" ] || [ ! -e "$__hb_b" ] || __hb_v=$__hb_b; [ -z "${SLURM_JOB_ID:-}${PBS_JOBID:-}" ] || "$__hb_v/bin/globus-compute-endpoint" version >/dev/null || { echo "hpc-bridge: endpoint venv $__hb_v (built on $(cat "$__hb_v/.hpcb-arch" 2>/dev/null || echo unknown)) does not run on $(hostname) ($(uname -m))" >&2; exit 1; }; export VIRTUAL_ENV="$__hb_v" PATH="$__hb_v/bin:$PATH"'
+    scratch_root: "/home/{user}/.hpc-bridge"
+    endpoint_name: hpc-bridge-aurora
+    scheduler_options: "#PBS -l filesystems=home:flare"
+    node_proxy: "http://proxy.alcf.anl.gov:3128"
+  defaults:
+    partition: debug                # → the PBS queue: 1–2 nodes, up to 1 h, one running job per user
+    walltime: "00:30:00"
+    max_workers_per_node: 2
+    nodes_per_block: 1
+    max_blocks: 1
+    # Aurora's queues a user submits to, read live 2026-12-11 (free, read-only: qstat -Q, qstat -Qf, pbsnodes -a). 10,624
+    # nodes alike: 208 CPUs as PBS counts them (ncpus), 6 GPUs, 1135 GiB on most; every one `force_exclhost` (a job gets
+    # whole nodes). Limits per job: debug 1–2 nodes, 5 min–1 h, one running job per user; debug-scaling 1–256 nodes,
+    # 1 h, one running; capacity 1–16 nodes, up to 168 h, two running and five queued per user; prod routes jobs of 256
+    # nodes or more (to small/medium/large and backfill). tiny and backfill-tiny are disabled; the internal, training
+    # and reservation queues (validation, lustre_scaling, alcf_daos_cn, R…) are left out.
+    partitions:
+      - {name: debug, kind: whole_node, cores: 208, memory_gb: 1135.2, gpus: 6, max_nodes_per_job: 2,
+         why: "ALCF Aurora: pbsnodes sharing=force_exclhost (whole nodes); 1-2 nodes, up to 1 h, one running job per user"}
+      - {name: debug-scaling, kind: whole_node, cores: 208, memory_gb: 1135.2, gpus: 6, max_nodes_per_job: 256,
+         why: "ALCF Aurora: whole nodes; 1-256 nodes, up to 1 h, one running job per user"}
+      - {name: capacity, kind: whole_node, cores: 208, memory_gb: 1135.2, gpus: 6, max_nodes_per_job: 16,
+         why: "ALCF Aurora: whole nodes; 1-16 nodes, up to 168 h, two running jobs per user"}
+      - {name: prod, kind: whole_node, cores: 208, memory_gb: 1135.2, gpus: 6, max_nodes_per_job: 10624,
+         why: "ALCF Aurora: whole nodes; a routing queue for jobs of 256 nodes or more"}
+  provenance: curated
+  last_validated: 2026-12-11
+  verification:                     # an SSH entry's: the free check's date, by hand (agentic/registry_reprove.py is MEP-only)
+    verified_on: 2026-12-11

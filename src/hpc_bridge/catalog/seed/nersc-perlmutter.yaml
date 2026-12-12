@@ -1,0 +1,60 @@
+# src/hpc_bridge/catalog/seed/nersc-perlmutter.yaml
+# NERSC Perlmutter over SSH — one route, your own endpoint (NERSC documents no facility multi-user endpoint), as on
+# Expanse. From hpc-bridge's bring-your-own probe of the login node (2026-12-11), curated where the probe cannot know:
+#   - The block's terms. NERSC routes a job by its node type and a QOS: its submit filter refuses a job with no
+#     `--constraint` (cpu or gpu), and every real partition (`system`, sinfo's starred default, which the probe picked;
+#     `resv`, `badger`, `*_ss11`…) is the filter's to choose, never the job's. A QOS name passed as `-p` is taken too:
+#     `-p debug -C gpu` passed `sbatch --test-only` live on 2026-12-02, and a block on those terms ran (below). `debug`
+#     is NERSC's default QOS (docs.nersc.gov/jobs/policy): at most 8 nodes and 30 min a job, 2 running and 5 submitted
+#     per user (sacctmgr, read 2026-12-11).
+#   - GPU nodes, not CPU. NERSC bills CPU and GPU nodes from separate allocations (a GPU account usually carries `_g`),
+#     and `--constraint` is a compute fact here, so the entry offers one node type. GPU is the one proven end to end: a
+#     block with `-p debug -C gpu` and 4 GPUs registered its worker over `hsn1` on a GPU node (2026-12-02, a
+#     bring-your-own session; 4 A100s visible). From a CPU node `hsn1` is unproven: the login's hsn0/hsn1 share a
+#     network GPU nodes reach on their extra NICs, and CPU nodes (one NIC, on another network) may not.
+#     `gpus_per_node: 4` asks a GPU node's GPUs (hpc-bridge's own `--gpus-per-node`), as that block did and as NERSC's
+#     docs ask of a GPU job. A CPU block needs a details= of your own today.
+#   - The scratch: under $HOME (the shared /global/homes/<initial>/<user>, mounted on the compute nodes); the probe's
+#     /pscratch/sd/<initial>/<user> has a per-user initial no `{user}` template can write, and is purged.
+# env_setup is hpc-bridge's own venv line as the probe proposed it (Polaris's, byte for byte), re-keyed to the client's
+# endpoint version and Python when read (facility/endpoint_venv.py). NERSC's login takes a password and a one-time code
+# (or a 24 h sshproxy key): `mfa-otp`, so with no shared connection open a connect hands the login to the user first.
+# No allocation listing: Iris has no parser. `verification.verified_on`: the free live check of 2026-12-11 — the
+# bring-up on a login node, sinfo through the login shape, a teardown to `down`; no block has run on this entry,
+# nothing billed.
+- id: perlmutter
+  facility_key: nersc
+  facility: "NERSC"
+  description: "NERSC Perlmutter (Slurm; 4×A100 GPU nodes) over SSH with your NERSC password and a one-time code at login — you type them in your own terminal, and hpc-bridge shares the connection it opens"
+  display_name: "HPC-Bridge Perlmutter"
+  aliases: [perlmutter.nersc.gov, nersc-perlmutter]
+  compute_mep_uuid: null
+  ssh_host: perlmutter.nersc.gov
+  auth_method: mfa-otp
+  allocation: null                  # Iris lists allocations; no parser yet — pass account=
+  account_required: true
+  account_hint: "your NERSC project's GPU allocation account, as Iris lists it (usually the project name with _g, e.g. MyProject_g)"
+  compute:
+    scheduler: slurm
+    interface: hsn1                 # the probe's pick; a GPU block's worker registered over it (2026-12-02)
+    env_setup: '__hb_b="{venv}"; __hb_v="$__hb_b-endpoint-4.18.0-py3.13"; unset PYTHONHOME; [ -e "$__hb_v" ] || [ ! -e "$__hb_b" ] || __hb_v=$__hb_b; [ -z "${SLURM_JOB_ID:-}${PBS_JOBID:-}" ] || "$__hb_v/bin/globus-compute-endpoint" version >/dev/null || { echo "hpc-bridge: endpoint venv $__hb_v (built on $(cat "$__hb_v/.hpcb-arch" 2>/dev/null || echo unknown)) does not run on $(hostname) ($(uname -m))" >&2; exit 1; }; export VIRTUAL_ENV="$__hb_v" PATH="$__hb_v/bin:$PATH"'
+    scratch_root: "$HOME/.hpc-bridge"
+    endpoint_name: hpc-bridge-perlmutter
+    scheduler_options: "#SBATCH --constraint=gpu"
+  defaults:
+    partition: debug                # the QOS, as -p: NERSC's submit filter routes it (to gpu_ss11 with -C gpu)
+    walltime: "00:30:00"            # debug's limit
+    gpus_per_node: 4                # a GPU node's 4 A100s; gpus= asks fewer
+    max_workers_per_node: 4         # one per GPU, as on Polaris
+    nodes_per_block: 1
+    max_blocks: 1
+    # GPU nodes as Slurm counts them (scontrol, 2026-12-11): 128 CPUs (64 cores, 2 threads each), 251 GiB, 4 A100s; a
+    # debug job gets whole nodes (gpu_ss11: OverSubscribe=EXCLUSIVE). `regular` (48 h) and `shared` (a slice: 1 or 2
+    # GPUs) are NERSC QOS too, left out until a block shows the filter takes them as -p.
+    partitions:
+      - {name: debug, kind: whole_node, cores: 128, memory_gb: 251.1, gpus: 4, max_nodes_per_job: 8,
+         why: "NERSC Perlmutter: the debug QOS on GPU nodes (-C gpu): whole nodes, up to 8 nodes and 30 min"}
+  provenance: curated
+  last_validated: 2026-12-11
+  verification:                     # an SSH entry's: the free check's date, by hand (agentic/registry_reprove.py is MEP-only)
+    verified_on: 2026-12-11

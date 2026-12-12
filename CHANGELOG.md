@@ -5,6 +5,36 @@ installed plugin only when that version changes); git tags mark releases.
 
 ## Unreleased
 
+### Added
+- **NERSC Perlmutter, ALCF Aurora and ALCF Sophia join the registry seeds, each with one route: your own endpoint
+  over SSH** (`src/hpc_bridge/catalog/seed/nersc-perlmutter.yaml`, `alcf-aurora.yaml`, `alcf-sophia.yaml`; proofs
+  `test_the_{perlmutter,aurora,sophia}_seed_offers_a_personal_route_proven_live_on_2026_12_11` in
+  `tests/test_facility_routes.py`, red on c4b441e). Old → new: `connect_facility('perlmutter')` (or `aurora`,
+  `sophia`) fell to a bring-your-own probe whose proposal needed fixing by hand → the entries `nersc:perlmutter`,
+  `alcf:aurora` and `alcf:sophia`, reached as Expanse is (`mfa-otp`: the password and code, or the MobilePASS+
+  passcode, typed in the user's own terminal). Each is the probe's config from the free check of 2026-12-11 (bring-up
+  on a login node, the scheduler read through the login shape, a teardown; no block run on them, nothing billed),
+  curated: **Perlmutter** blocks go to the `debug` QOS on GPU nodes (`#SBATCH --constraint=gpu`, 4 GPUs a block, the
+  `hsn1` interface — the terms a GPU block's worker registered on, 2026-12-02), never the probe's `system`, which
+  NERSC's submit filter refuses; the scratch is under `$HOME`. **Aurora** keeps its public queues (`debug`,
+  `debug-scaling`, `capacity`, the routing `prod`), whole nodes, `-l filesystems=home:flare` and ALCF's proxy for a
+  swarm's counterparts. **Sophia** keeps the queues open to every project (`single-gpu` by default, `single-node`,
+  `by-gpu`, `by-node`), whose shared nodes make a block a slice, and `-l filesystems=home`. A one-route SSH entry
+  records its free check as `verification.verified_on`, so its route reads "proven live on 2026-12-11". Not yet
+  ingested; they need no new plugin code.
+- **NCSA DeltaAI joins the registry seeds, with one route: your own endpoint over SSH**
+  (`src/hpc_bridge/catalog/seed/ncsa-deltaai.yaml`; proof
+  `test_the_deltaai_seed_offers_a_personal_route_proven_live_on_2026_12_11` in `tests/test_facility_routes.py`, red on
+  8c58223). Old → new: `connect_facility('deltaai')` fell to a bring-your-own probe that proposed the undocumented
+  `test` partition and a whole node → the entry `ncsa:deltaai` on `dtai-login.delta.ncsa.illinois.edu`, signed in as
+  Delta's personal route is (`mfa-otp`: the NCSA password and Duo). From the probe's free check of 2026-12-11 (no block
+  run, nothing billed), curated with NCSA's DeltaAI guide and Delta's entry: `ghx4` by default and `ghx4-interactive`,
+  shared nodes, so the first block is a slice with one GH200 (`#SBATCH --gpus-per-node=1`), costed with the
+  partitions' own billing weights, summed although DeltaAI bills by MAX_TRES (its default memory is per GPU, 113 GB,
+  which hpc-bridge does not model yet; summed, at most 590.9 units for 30 minutes, never under the bill); the
+  interface `hsn0`, read live (the compute nodes sit on the login node's hsn0 subnet; not Delta's `hsn0.561`).
+  Not yet ingested.
+
 ### Fixed
 - **`HPC_BRIDGE_SSH_CONTROL_DIR` refuses what ssh or a neighbour could turn against it** (`config._named_control_dir`,
   `_unsafe_parent`; proof `tests/test_ssh_control_dir.py`, red on 0ec1ed1 — review of #322). Old → new: a path with

@@ -1,0 +1,72 @@
+# src/hpc_bridge/catalog/seed/ncsa-deltaai.yaml
+# NCSA DeltaAI over SSH — one route, your own endpoint: DeltaAI's running-jobs guide documents no facility multi-user
+# endpoint. From hpc-bridge's bring-your-own probe of the login node (2026-12-11), curated with NCSA's DeltaAI user
+# guide (docs.ncsa.illinois.edu/systems/deltaai: running jobs, architecture, login, data management) and Delta's entry,
+# its closest model (same center, same sign-in). Read live on a DeltaAI login node afterwards (2026-12-11, read-only):
+# `uname -m` aarch64; PriorityFlags MAX_TRES; the four partitions' scontrol; the route to a compute node (below).
+#   - Sign-in: NCSA's password and Duo at every login (SSH keys are disabled for general use, NCSA's guide):
+#     `mfa-otp`, as Delta's personal route, so with no shared connection open a connect hands the login to the user.
+#   - The interface: `hsn0`, the probe's — NOT Delta's `hsn0.561`. Read live (2026-12-11): a compute node's addresses
+#     lie on the login node's own hsn0 subnet, and `ip route get` to one goes out hsn0; hsn0.561 is a different
+#     network here. The login node offers the same three interface names as Delta's.
+#   - The venv and the architecture: GH200 nodes, NVIDIA Grace (ARM, aarch64), a single CPU architecture across the
+#     system (NCSA's guide); hpc-bridge builds its venv on the login node (gh-login, "Grace Hopper"), and the
+#     env_setup's arch check ends a block at once, naming both, if a compute node cannot run it. DeltaAI's home is its
+#     own, not Delta's ("different home directories; the CPUs are different, incompatible architectures", NCSA's
+#     guide), so Delta's x86_64 venv and uv never meet this one. env_setup is hpc-bridge's own venv line as the probe
+#     proposed it (Polaris's, byte for byte), re-keyed to the client's endpoint version and Python when read.
+#   - The scratch: no $SCRATCH/$WORK is set and DeltaAI has no /scratch, so the probe's /u home (100 GB); NCSA would
+#     rather jobs did their I/O on /work/hdd/<account>/<user>, which no `{user}` template can write.
+#   - No allocation listing: `accounts` has no parser yet, but the login shape runs it (the account_hint says so).
+#   - `verification.verified_on`: the free live check of 2026-12-11 — the bring-up on a login node, sinfo through the
+#     login shape, a teardown to `down` (twice that day); no block has run on this entry, nothing billed.
+- id: deltaai
+  facility_key: ncsa
+  facility: "NCSA / ACCESS"
+  description: "NCSA DeltaAI (Slurm; shared 4×GH200 ARM nodes) over SSH with your NCSA password and Duo at login — you answer them in your own terminal, and hpc-bridge shares the connection it opens"
+  display_name: "HPC-Bridge DeltaAI"
+  aliases: [dtai-login.delta.ncsa.illinois.edu, ncsa-deltaai]
+  compute_mep_uuid: null
+  ssh_host: dtai-login.delta.ncsa.illinois.edu
+  auth_method: mfa-otp
+  allocation: null                  # `accounts` lists them; no parser yet — pass account=
+  account_required: true            # the probe's sbatch --test-only: "You must specify an account in order to submit"
+  account_hint: "your NCSA project code for a DeltaAI allocation (e.g. abcd-dtai-gh); 'accounts', run on the login node (run_shell with shape='login'), lists yours"
+  compute:
+    scheduler: slurm
+    interface: hsn0                 # read live (above): a wrong one, and the block bills while its workers never register
+    env_setup: '__hb_b="{venv}"; __hb_v="$__hb_b-endpoint-4.18.0-py3.13"; unset PYTHONHOME; [ -e "$__hb_v" ] || [ ! -e "$__hb_b" ] || __hb_v=$__hb_b; [ -z "${SLURM_JOB_ID:-}${PBS_JOBID:-}" ] || "$__hb_v/bin/globus-compute-endpoint" version >/dev/null || { echo "hpc-bridge: endpoint venv $__hb_v (built on $(cat "$__hb_v/.hpcb-arch" 2>/dev/null || echo unknown)) does not run on $(hostname) ($(uname -m))" >&2; exit 1; }; export VIRTUAL_ENV="$__hb_v" PATH="$__hb_v/bin:$PATH"'
+    scratch_root: "/u/{user}/.hpc-bridge"
+    endpoint_name: hpc-bridge-deltaai
+  defaults:
+    partition: ghx4                 # the default partition, charge factor 1
+    gpus_per_node: 1                # one GH200, the smallest unit NCSA allocates, as Delta's GPU slices; gpus= asks more
+    walltime: "00:30:00"
+    max_workers_per_node: 2
+    nodes_per_block: 1
+    max_blocks: 1
+    # The partitions NCSA documents (running-jobs guide), with the probe's live reads (sinfo, scontrol; 2026-12-11).
+    # Nodes alike: 288 cores (4 Grace CPUs, SMT off), 474.4 GB as Slurm counts them (~440 GB for jobs, NCSA's guide),
+    # 4 GH200 GPUs. Node sharing is the default ("1/4 node = 1 GPU ≈ 72 CPU cores ≈ 110 GB of RAM"), so a block is a
+    # slice. Its default memory is per GPU, read live: DefMemPerGPU=113000 (113 GB a GPU; no DefMemPerCPU), which
+    # hpc-bridge does not model yet — mem_per_core_mb 1000 (NCSA's guide) stands in for a slice's memory. Billing: the
+    # partitions' own TRESBillingWeights, read live — a GH200 GPU-hour is 1000 units on ghx4 (2000 on
+    # ghx4-interactive, NCSA's charge factor 2), and a whole node's cores, memory and GPUs each weigh about 4000.
+    # PriorityFlags is MAX_TRES (read live), but `max_tres` stays false: the default memory is per GPU (113000 MB, and
+    # Slurm's `G` is 1024 MB, so it bills 113000 / 1024 × 9.06195 = 1000.0 an hour — exactly a GPU's weight: NCSA set
+    # the weight so), which hpc-bridge does not model (it counts a slice's 7.8 GB). For a block with a GPU, MAX_TRES
+    # bills max(cores, 1000 × GPUs) and the summed terms read more (1182 an hour for the default slice), never less;
+    # a block with no GPU and no `--mem` is not modelled at all (follow-up). Summed until per-GPU memory is modelled. ghx4-interactive: up to 2 h, one job per user, MaxNodes 2 (read
+    # live; NCSA's guide says 4). Left out: `test` (2 nodes) and `full` (every node, 1 day): each is restricted to one
+    # account that is not a user's (read live), with billing weights near zero (1e-08).
+    partitions:
+      - {name: ghx4, kind: per_core, cores: 288, memory_gb: 474.4, gpus: 4, mem_per_core_mb: 1000,
+         max_mem_per_core_known: true, billing: {cpu: 13.888888, mem_gb: 9.06195, gpu: 1000},
+         why: "NCSA DeltaAI: node sharing is the default (smallest unit 1 GH200); up to 48 h; charge factor 1"}
+      - {name: ghx4-interactive, kind: per_core, cores: 288, memory_gb: 474.4, gpus: 4, mem_per_core_mb: 1000,
+         max_mem_per_core_known: true, max_nodes_per_job: 2, billing: {cpu: 27.777776, mem_gb: 18.12389, gpu: 2000},
+         why: "NCSA DeltaAI: shared nodes; up to 2 h, one job per user; charge factor 2"}
+  provenance: curated
+  last_validated: 2026-12-11
+  verification:                     # an SSH entry's: the free check's date, by hand (agentic/registry_reprove.py is MEP-only)
+    verified_on: 2026-12-11
