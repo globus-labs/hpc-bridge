@@ -18,7 +18,9 @@ installed plugin only when that version changes); git tags mark releases.
     weight, rounded up, never understated; "its rate not known here" where the weights are not curated (Expanse).
     Set from values read live on 2026-12-12: Expanse `debug` (30 min, 2 nodes), Delta `gpuA40x4-interactive` (1 h,
     4 nodes, twice gpuA40x4's weights; both routes), DeltaAI `ghx4-interactive` (2 h, 2 nodes, twice ghx4's), Anvil
-    `debug` for CPU partitions and `gpu-debug` for `gpu` (the same rates; limits not read; both routes);
+    `debug` for CPU partitions (the same rate; its limits not read) and `gpu-debug` for `gpu` (the same rate; its 16
+    GPU nodes, 30 min, one running job per user; both routes) — each lane described as its nodes were read, so a
+    block switched there is priced;
   - an unconfirmed ensure_endpoint_up said nothing of the wait → on Slurm, where the route's login shape is up, it
     adds Slurm's estimate for exactly that block (`sbatch --test-only` on the block's own script, which submits
     nothing): "Slurm estimates a block on these terms would start ~14:05 facility time (in ~12 min) — …: an estimate,

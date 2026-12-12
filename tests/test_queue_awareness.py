@@ -75,7 +75,7 @@ def test_the_quick_start_queues_carry_the_facts_read_live():
     """Expanse `debug`: 30 min, 2 nodes, billed as `shared` (neither carries weights: hpc-bridge counts Expanse's SU as
     cores × hours). Delta `gpuA40x4-interactive`: 1 h, 4 nodes, twice gpuA40x4's weights under MAX_TRES. DeltaAI
     `ghx4-interactive`: 2 h, 2 nodes, twice ghx4's, summed (the seed's max_tres: false reasoning stands). Anvil
-    `gpu-debug`: GRES/gpu=1.0, its limits not read."""
+    `gpu-debug`: its 16 GPU nodes, 30 min (its QOS), GRES/gpu=1.0."""
     def shape(eid: str, name: str) -> PartitionShape:
         return next(p for p in _entry(eid).defaults.partitions or () if p.name == name)
 
@@ -85,13 +85,33 @@ def test_the_quick_start_queues_carry_the_facts_read_live():
     lane, base = shape("delta", "gpuA40x4-interactive"), shape("delta", "gpuA40x4")
     assert (lane.max_walltime, lane.max_nodes_per_job, lane.billing, lane.max_tres) == (
         "01:00:00", 4, {"cpu": 62.5, "mem_gb": 16.0, "gpu": 1000.0}, True)
+    # gpuA40x4's own nodes (gpub[001-100]: CPUTot=64, RealMemory=257637 MB, 4 A40s), DefMemPerCPU=1000, no MaxMemPerCPU
     assert (lane.kind, lane.cores, lane.memory_gb, lane.gpus) == (base.kind, base.cores, base.memory_gb, base.gpus)
-    assert not lane.max_mem_per_core_known   # its memory caps were not read
+    assert (lane.mem_per_core_mb, lane.max_mem_per_core_known) == (1000, True)
     ai = shape("deltaai", "ghx4-interactive")
     assert (ai.max_walltime, ai.max_nodes_per_job, ai.max_tres) == ("02:00:00", 2, False)
     assert ai.billing == {"cpu": 27.777776, "mem_gb": 18.12389, "gpu": 2000.0}
+    # g[000-015]: CPUTot=128, RealMemory=515400 MB, 4 GPUs; DefMemPerCPU=3750; QOS MaxWall 00:30:00; GRES/gpu=1.0 alone
     gpu_debug = shape("anvil", "gpu-debug")
-    assert (gpu_debug.billing, gpu_debug.max_walltime, gpu_debug.max_nodes_per_job) == ({"gpu": 1.0}, None, None)
+    assert (gpu_debug.kind, gpu_debug.cores, gpu_debug.memory_gb, gpu_debug.gpus, gpu_debug.mem_per_core_mb) == (
+        "per_core", 128, 503.3, 4, 3750)
+    assert (gpu_debug.billing, gpu_debug.max_walltime, gpu_debug.max_nodes_per_job) == ({"gpu": 1.0}, "00:30:00", None)
+
+
+def test_a_block_on_anvils_gpu_debug_is_priced_at_its_gpus_never_less():
+    """GRES/gpu=1.0 alone: a slice bills its GPUs × hours, a whole node all four — whatever memory it asks (its
+    default memory per GPU is not modelled, and memory carries no weight there)."""
+    from hpc_bridge import resources
+
+    lane = next(p for p in _entry("anvil").defaults.partitions or () if p.name == "gpu-debug")
+
+    def cost(uec: dict) -> tuple[float, str] | None:
+        return resources.charge(resources.effective(uec, lane, channel="ssh"), lane, 0.5 * 3600)
+
+    assert cost({"partition": "gpu-debug", "cores_per_node": 8, "gpus_per_node": 1}) == (0.5, "1 GPU × 0.5 h")
+    big = cost({"partition": "gpu-debug", "cores_per_node": 8, "gpus_per_node": 1, "mem_per_node": 400})
+    assert big is not None and big[0] == 0.5, big
+    assert cost({"partition": "gpu-debug", "exclusive": True}) == (2.0, "4 GPUs × 0.5 h")
 
 
 def test_list_facilities_says_each_routes_quick_start_queue_in_one_line():
