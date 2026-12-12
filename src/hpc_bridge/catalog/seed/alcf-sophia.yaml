@@ -1,0 +1,57 @@
+# src/hpc_bridge/catalog/seed/alcf-sophia.yaml
+# ALCF Sophia over SSH — one route, your own endpoint (no facility multi-user endpoint is documented for it). From
+# hpc-bridge's bring-your-own probe of the login node (2026-12-11), as on Polaris and Crux: no $SCRATCH/$WORK is set,
+# so the scratch is under the shared /home (Lustre, mounted on the compute nodes). The interface is the probe's,
+# `bond0.2210` of enp97s0f4u4, bond0.2210 and infinibond0: the login node reaches the compute nodes through it (`ip
+# route get`, read 2026-12-11); infinibond0 is the storage fabric. env_setup is hpc-bridge's own venv line as the probe
+# proposed it (Polaris's, byte for byte), re-keyed to the client's endpoint version and Python when read
+# (facility/endpoint_venv.py). Every ALCF login takes a MobilePASS+ passcode: `mfa-otp`. No allocation listing: `sbank`
+# has no parser yet. scheduler_options: `filesystems=home` (the venv and the scratch are on /home). Polaris, Crux and
+# Aurora hold a job that names no filesystems; Sophia defines the same `filesystems` resource, so naming it costs
+# nothing where it is not required. `verification.verified_on`: the free live check of 2026-12-11 — the bring-up on a
+# login node, qstat -Q through the login shape, a teardown to `down`; no block has run on this entry, nothing billed.
+- id: sophia
+  facility_key: alcf
+  facility: "ALCF / Argonne"
+  description: "ALCF Sophia (PBS Pro; shared 8×A100 GPU nodes) over SSH with a MobilePASS+ passcode at login — you type it in your own terminal, and hpc-bridge shares the connection it opens"
+  display_name: "HPC-Bridge Sophia"
+  aliases: [sophia.alcf.anl.gov, alcf-sophia]
+  compute_mep_uuid: null
+  ssh_host: sophia.alcf.anl.gov
+  auth_method: mfa-otp
+  allocation: null                  # `sbank` lists balances; no parser yet — pass account=
+  account_required: true
+  account_hint: "your ALCF project name with a Sophia allocation, as listed in the ALCF portal (e.g. MyProject)"
+  compute:
+    scheduler: pbs
+    interface: bond0.2210
+    env_setup: '__hb_b="{venv}"; __hb_v="$__hb_b-endpoint-4.18.0-py3.13"; unset PYTHONHOME; [ -e "$__hb_v" ] || [ ! -e "$__hb_b" ] || __hb_v=$__hb_b; [ -z "${SLURM_JOB_ID:-}${PBS_JOBID:-}" ] || "$__hb_v/bin/globus-compute-endpoint" version >/dev/null || { echo "hpc-bridge: endpoint venv $__hb_v (built on $(cat "$__hb_v/.hpcb-arch" 2>/dev/null || echo unknown)) does not run on $(hostname) ($(uname -m))" >&2; exit 1; }; export VIRTUAL_ENV="$__hb_v" PATH="$__hb_v/bin:$PATH"'
+    scratch_root: "/home/{user}/.hpc-bridge"
+    endpoint_name: hpc-bridge-sophia
+    scheduler_options: "#PBS -l filesystems=home"
+  defaults:
+    partition: single-gpu           # → the PBS queue: the smallest (1 node, at most 1 GPU, up to 12 h); by-gpu is the
+                                    # server's default queue
+    walltime: "00:30:00"
+    max_workers_per_node: 2
+    nodes_per_block: 1
+    max_blocks: 1
+    # Sophia's queues open to every project, read live 2026-12-11 (free, read-only: qstat -Q, qstat -Qf, pbsnodes -a).
+    # Its general nodes are alike: 256 CPUs as PBS counts them (ncpus), 1007 GiB, 8 A100s, and shared (pbsnodes
+    # sharing=default_shared): a block is a slice. Limits per job: single-gpu 1 node, at most 1 GPU, 5 min–12 h;
+    # single-node 1 node, 12 h; by-gpu 1 node, 24 h; by-node 1–8 nodes, 24 h (by-gpu and by-node: five running and 20
+    # queued jobs per project). Left out: workq (ACL groups: operations and early access), bigmem (disabled) and the
+    # inference service's queues (ACL users).
+    partitions:
+      - {name: single-gpu, kind: per_core, cores: 256, memory_gb: 1007.2, gpus: 8, max_nodes_per_job: 1,
+         max_gpus_per_job: 1, why: "ALCF Sophia: node sharing=default_shared; 1 node, at most 1 GPU, up to 12 h"}
+      - {name: single-node, kind: per_core, cores: 256, memory_gb: 1007.2, gpus: 8, max_nodes_per_job: 1,
+         why: "ALCF Sophia: node sharing=default_shared; 1 node, up to 12 h"}
+      - {name: by-gpu, kind: per_core, cores: 256, memory_gb: 1007.2, gpus: 8, max_nodes_per_job: 1,
+         why: "ALCF Sophia: node sharing=default_shared; 1 node, up to 24 h; 5 running jobs per project"}
+      - {name: by-node, kind: per_core, cores: 256, memory_gb: 1007.2, gpus: 8, max_nodes_per_job: 8,
+         why: "ALCF Sophia: node sharing=default_shared; 1-8 nodes, up to 24 h; 5 running jobs per project"}
+  provenance: curated
+  last_validated: 2026-12-11
+  verification:                     # an SSH entry's: the free check's date, by hand (agentic/registry_reprove.py is MEP-only)
+    verified_on: 2026-12-11

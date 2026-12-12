@@ -27,7 +27,7 @@ facilities:
 
   - id: deltaai
     name: NCSA DeltaAI
-    registry: null
+    registry: deltaai                             # in the registry since 2026-12-11 (personal route only)
     routes: {personal: mfa}                       # NCSA password + Duo
     levels: [connects, runs, full]
 
@@ -52,10 +52,9 @@ facilities:
 
   - id: perlmutter
     name: NERSC Perlmutter
-    registry: null
+    registry: perlmutter                          # in the registry since 2026-12-11 (personal route only)
     routes: {personal: mfa}                       # NERSC MFA
     levels: [connects, runs, full]
-    login_host: perlmutter.nersc.gov
 
   - id: polaris
     name: ALCF Polaris
@@ -65,10 +64,9 @@ facilities:
 
   - id: aurora
     name: ALCF Aurora
-    registry: null
+    registry: aurora                              # in the registry since 2026-12-11 (personal route only)
     routes: {personal: mfa}                       # MobilePASS+
     levels: [connects, runs, full]
-    login_host: aurora.alcf.anl.gov
 
   - id: crux
     name: ALCF Crux
@@ -78,10 +76,9 @@ facilities:
 
   - id: sophia
     name: ALCF Sophia
-    registry: null
+    registry: sophia                              # in the registry since 2026-12-11 (personal route only)
     routes: {personal: mfa}                       # MobilePASS+
     levels: [connects, runs, full]
-    login_host: sophia.alcf.anl.gov
 
   - id: midway3
     name: UChicago Midway3

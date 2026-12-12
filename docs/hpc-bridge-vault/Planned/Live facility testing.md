@@ -171,7 +171,7 @@ From the third review (2026-12-11):
 **Delta and DeltaAI were paused** from 2026-12-08 until NCSA Duo was enrolled on the maintainer's new phone; back on
 2026-12-09.
 
-Facilities without a registry entry (DeltaAI, ACES, Bridges-2, Perlmutter, Aurora, Sophia, Midway3) are tested as brought clusters first. Each is added to the registry once it passes `connects`, from the configuration the probe found. Crux joined the registry with both routes in 0.1.34 (2026-12-10).
+Facilities without a registry entry (now ACES, Bridges-2, Midway3) are tested as brought clusters first. Perlmutter, Aurora, Sophia and DeltaAI passed `connects` on 2026-12-11 and joined the registry from the configurations their probes found, curated (personal route only); the manifest names their entries. Each is added to the registry once it passes `connects`, from the configuration the probe found. Crux joined the registry with both routes in 0.1.34 (2026-12-10).
 
 ## Design
 

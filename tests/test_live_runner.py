@@ -498,7 +498,10 @@ def test_the_committed_manifest_is_valid_and_public_only():
     by = {f.id: f for f in facilities}
     assert [r.name for r in by["crux"].routes] == ["facility", "personal"]   # both routes since 0.1.34
     assert by["bridges2"].levels == ("connects",)
-    assert by["deltaai"].registry is None and [r.name for r in by["deltaai"].routes] == ["personal"]
+    # in the registry since 2026-12-11, one personal route each; ACES, Bridges-2 and Midway3 are still brought clusters
+    for fid in ("deltaai", "perlmutter", "aurora", "sophia"):
+        assert by[fid].registry == fid and [r.name for r in by[fid].routes] == ["personal"], fid
+    assert all(by[fid].registry is None for fid in ("aces", "bridges2", "midway3"))
     raw = yaml.safe_load(manifest.MANIFEST.read_text())
 
     def keys(o):

@@ -10,7 +10,9 @@ fresh install can list facilities with no login. The plugin never writes to it. 
    `$HOME`-relative scratch, a version-pinned `env_setup`). A facility reached **both ways** offers two routes in
    one entry, as `anvil.yaml` does: the multi-user endpoint at the top level and the SSH side in a `personal:`
    block (`ssh_host`, `auth_method`, `allocation`, `compute`, `defaults` merged over the entry's, and `verified_on`
-   once a live free check has proved it). A top-level `ssh_host` beside `compute_mep_uuid` is refused.
+   once a live free check has proved it). A top-level `ssh_host` beside `compute_mep_uuid` is refused. An entry
+   reached only over SSH records its free check as `verification: {verified_on: <date>}` (`nersc-perlmutter.yaml`,
+   `alcf-aurora.yaml`, `alcf-sophia.yaml` and `ncsa-deltaai.yaml`, added 2026-12-11, are recent examples).
 2. Fill in the scheduler, network interface, `env_setup`, scratch root, defaults and `last_validated`,
    then run `python -m pytest tests/test_catalog_bundled.py tests/test_facility_routes.py -q`; the schema
    validates the seed, each route on its own (the client drops a `personal:` block it cannot read, and the ingest
