@@ -59,14 +59,14 @@
       - {name: demand, kind: whole_node, cores: 128, memory_gb: 251.2, max_nodes_per_job: 64,
          why: "ALCF Crux: whole nodes; up to 1 h; its group's members only"}
   provenance: curated
-  last_validated: 2026-12-10
+  last_validated: 2026-12-12
   verification:                    # written by agentic/registry_reprove.py — what the live run met
-    verified_on: 2026-12-10
+    verified_on: 2026-12-12
     endpoint_version: "4.20.0"
     python_version: "3.13.13"
     template_sha256: "4eff30c72982fe4e384a6a7778e314c61ce2828ff249413a6eabcd183e96940f"
     config_sha256: "4148c97a58000d517ef081968c0731a3a44a8ee03b911d49e86eef8784b3396d"
-    worker: "py3.13.13 dill0.3.9 parsl2026.11.2 gce4.20.0 on x1000c0s5b0n1"
+    worker: "py3.13.13 dill0.3.9 parsl2026.11.2 gce4.20.0 on x1000c0s6b1n0"
   # The PERSONAL route: an endpoint hpc-bridge stands up over SSH on a Crux login node, its own id `crux-personal`
   # (endpoint `hpc-bridge-crux-personal`), so its ledger records, envelopes and spend never mix with the facility
   # route's. From hpc-bridge's bring-your-own probe of the login node (2026-12-10), as on Polaris: `hsn0` is the
