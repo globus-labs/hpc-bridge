@@ -277,7 +277,7 @@ async def test_stop_on_a_gone_endpoint_is_terminal(monkeypatch):
     monkeypatch.setattr(warmth, "_drop_compute_shape", nothing)
     app.facility.manager_up = False  # the manager is GONE
     res = await _stop_endpoint(app)
-    assert res.status == "down" and "OFFLINE" in res.notice and "ORPHANED" in res.notice and "call stop_endpoint again in a few" not in res.notice
+    assert res.status == "down" and "OFFLINE" in res.notice and "ORPHANED" in res.notice and "Call stop_endpoint again in a few" not in res.notice
     app.state.endpoint_id = "eid-1"
     app.facility.manager_up = True  # merely cold: the honest draining path
     app.shapes["compute"] = ShapeRuntime(user_endpoint_config={"compute": True}, runner=_FakeRunner("eid-1", _Res(0, "", "")))
