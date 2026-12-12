@@ -15,12 +15,12 @@ Routes: `facility` is the facility's own endpoint (zero SSH); `personal` is an e
 | NCSA Delta | facility | passed 2026-12-11 | not yet run | — |
 | NCSA Delta | personal | passed 2026-12-11 | not yet run | not yet run |
 | NCSA DeltaAI | personal | passed 2026-12-11 | not yet run | not yet run |
-| SDSC Expanse | personal | failed 2026-12-12 | not yet run | not yet run |
+| SDSC Expanse | personal | passed 2026-12-12 | not yet run | not yet run |
 | TAMU ACES | personal | not yet run | not yet run | not yet run |
 | PSC Bridges-2 RM | personal | not yet run | — | — |
 | NERSC Perlmutter | personal | passed 2026-12-12 | not yet run | not yet run |
 | ALCF Polaris | facility | passed 2026-12-12 | not yet run | — |
-| ALCF Polaris | personal | failed 2026-12-12 | not yet run | not yet run |
+| ALCF Polaris | personal | passed 2026-12-12 | not yet run | not yet run |
 | ALCF Aurora | personal | passed 2026-12-12 | not yet run | not yet run |
 | ALCF Crux | facility | passed 2026-12-12 | not yet run | — |
 | ALCF Crux | personal | passed 2026-12-12 | not yet run | not yet run |
@@ -51,7 +51,7 @@ Routes: `facility` is the facility's own endpoint (zero SSH); `personal` is an e
 
 ### SDSC Expanse, personal
 
-- connects: failed 2026-12-12 (hpc-bridge 0.1.35, b7da423): teardown: not confirmed (up)
+- connects: passed 2026-12-12 (hpc-bridge 0.1.35, 1216bbc): login node up; login commands answered; torn down
 
 ### NERSC Perlmutter, personal
 
@@ -59,11 +59,11 @@ Routes: `facility` is the facility's own endpoint (zero SSH); `personal` is an e
 
 ### ALCF Polaris, facility
 
-- connects: passed 2026-12-12 (hpc-bridge 0.1.35, b7da423): attached; detached
+- connects: passed 2026-12-12 (hpc-bridge 0.1.35, 1216bbc): attached; detached
 
 ### ALCF Polaris, personal
 
-- connects: failed 2026-12-12 (hpc-bridge 0.1.35, b7da423): connect: not up within 15 min
+- connects: passed 2026-12-12 (hpc-bridge 0.1.35, 1216bbc): login node up; login commands answered; torn down
 
 ### ALCF Aurora, personal
 

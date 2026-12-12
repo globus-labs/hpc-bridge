@@ -10,7 +10,7 @@
   "routes": {
     "personal": {
       "connects": {
-        "commit": "b7da423",
+        "commit": "1216bbc",
         "date": "2026-12-12",
         "evidence": {
           "endpoint": "4.18.0",
@@ -18,13 +18,13 @@
           "python": "3.13.15",
           "queues": 16,
           "scheduler": "slurm",
-          "step": "teardown",
-          "teardown": "up"
+          "step": "login",
+          "teardown": "down"
         },
-        "reason": "teardown: not confirmed (up)",
-        "result": "failed",
+        "reason": "login node up; login commands answered; torn down",
+        "result": "pass",
         "spend": 0,
-        "sweep": "2026-12-12T03:00:30Z",
+        "sweep": "2026-12-12T03:28:36Z",
         "version": "0.1.35"
       }
     }

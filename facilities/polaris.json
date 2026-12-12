@@ -10,7 +10,7 @@
   "routes": {
     "facility": {
       "connects": {
-        "commit": "b7da423",
+        "commit": "1216bbc",
         "date": "2026-12-12",
         "evidence": {
           "detach": "down",
@@ -19,22 +19,27 @@
         "reason": "attached; detached",
         "result": "pass",
         "spend": 0,
-        "sweep": "2026-12-12T03:00:30Z",
+        "sweep": "2026-12-12T03:28:36Z",
         "version": "0.1.35"
       }
     },
     "personal": {
       "connects": {
-        "commit": "b7da423",
+        "commit": "1216bbc",
         "date": "2026-12-12",
         "evidence": {
-          "step": "connect",
+          "endpoint": "4.18.0",
+          "phase": "needs_account",
+          "python": "3.13.18",
+          "queues": 27,
+          "scheduler": "pbs",
+          "step": "login",
           "teardown": "down"
         },
-        "reason": "connect: not up within 15 min",
-        "result": "failed",
+        "reason": "login node up; login commands answered; torn down",
+        "result": "pass",
         "spend": 0,
-        "sweep": "2026-12-12T03:00:30Z",
+        "sweep": "2026-12-12T03:28:36Z",
         "version": "0.1.35"
       }
     }

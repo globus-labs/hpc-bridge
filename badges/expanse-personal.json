@@ -1,7 +1,7 @@
 {
   "cacheSeconds": 3600,
-  "color": "red",
+  "color": "brightgreen",
   "label": "personal",
-  "message": "failed · 2026-12-12",
+  "message": "connects · 2026-12-12",
   "schemaVersion": 1
 }
