@@ -2,7 +2,9 @@
 (`live/facilities.local.yaml`, gitignored: SSH hosts, accounts, GPU opt-in).
 
 The committed manifest names each facility's registry id (or null for a cluster brought as your own), its routes with
-how each signs in (`globus`, `key`, `mfa`), the levels that apply, and at most its public login host. Anything
+how each signs in (`globus`, `key`, `mfa`), the levels that apply, and at most its public login host; and what the
+status page shows of it: its short name (`short`), the organisation that runs its own endpoint (`org`), and per route
+one reviewed line of what a reader needs to use it (`needs`), the only way such text reaches the public branch. Anything
 per-user is refused there with a pointer to the local file: the repository is public (the maintainer's rule,
 2026-12-09: no project id in the repo). A registry id is checked against the registry's seed in this checkout
 (`src/hpc_bridge/catalog/seed`), whose routes it must offer.
@@ -24,7 +26,8 @@ LIVE = Path(__file__).resolve().parent
 MANIFEST = LIVE / "facilities.yaml"
 LOCAL = LIVE / "facilities.local.yaml"
 SIGN_IN = ("globus", "key", "mfa")
-FACILITY_KEYS = {"id", "name", "registry", "routes", "levels", "login_host", "paused", "details"}
+FACILITY_KEYS = {"id", "name", "short", "org", "registry", "routes", "levels", "login_host", "paused", "details",
+                 "needs"}
 # per-user: never in the committed manifest, at any depth
 PRIVATE_KEYS = {"account", "accounts", "alias", "aliases", "ssh_alias", "ssh_host", "host", "user", "username",
                 "login", "login_name", "project", "projects", "allocation", "allocations", "gpu", "charge", "email"}
@@ -55,6 +58,9 @@ class Facility:
     login_host: str | None = None
     paused: str | None = None
     details: Mapping[str, Any] = field(default_factory=dict)
+    short: str | None = None                                  # the tile's pill and `connect to <short>` (else name)
+    org: str | None = None                                    # "<org>'s own endpoint" on the status page
+    needs: Mapping[str, str] = field(default_factory=dict)    # route -> what a reader needs to use it
 
     def route(self, name: str) -> Route | None:
         return next((r for r in self.routes if r.name == name), None)
@@ -173,12 +179,41 @@ def _facility(raw: Any, order: int, registry: Mapping[str, Sequence[str]]) -> Fa
         bad = set(details) - (set(FacilityDetails.model_fields) - _NOT_DETAILS)
         if bad:
             raise ManifestError(f"{where}: `details` key(s) {sorted(bad)} are not public settings of a cluster")
+    short = _published_name(raw.get("short"), f"{where}: `short`")
+    org = _published_name(raw.get("org"), f"{where}: `org`")
+    needs = _needs(raw.get("needs"), [r.name for r in routes], where)
     login_host = raw.get("login_host")
     paused = raw.get("paused")
     return Facility(id=fid, name=name.strip(), registry=None if reg is None else str(reg), routes=tuple(routes),
                     levels=tuple(lv for lv in LEVELS if lv in levels), order=order,
                     login_host=_host(login_host, f"{where} login_host") if login_host else None,
-                    paused=str(paused).strip() if paused else None, details=dict(details))
+                    paused=str(paused).strip() if paused else None, details=dict(details), short=short, org=org,
+                    needs=needs)
+
+
+def _published_name(v: Any, what: str) -> str | None:
+    """An optional name the status page and the tile show (`short`, `org`), checked as the public schema will."""
+    if v is None:
+        return None
+    if not (isinstance(v, str) and public.NAME.fullmatch(v.strip())):
+        raise ManifestError(f"{what} is published: letters, digits, spaces and . ( ) + - only ({public.NAME.pattern})")
+    return v.strip()
+
+
+def _needs(raw: Any, routes: Sequence[str], where: str) -> dict[str, str]:
+    """Each route's needs line: what a reader needs to use it (an account, a project to charge, how it signs in),
+    public facts only, reviewed here; STATUS.md shows it, and the allow-list publishes no other."""
+    if not isinstance(raw, dict) or set(raw) != set(routes):
+        raise ManifestError(f"{where}: `needs` gives each route ({', '.join(routes)}) one line: what a reader needs "
+                            "to use it, public facts only")
+    out = {}
+    for r in routes:
+        line = raw[r]
+        if not (isinstance(line, str) and public.NEEDS.fullmatch(line.strip())):
+            raise ManifestError(f"{where}: needs.{r} is published on the status page: one line of letters, digits, "
+                                f"spaces and . , ; : ' ( ) + - only, at most 200 ({public.NEEDS.pattern})")
+        out[r] = line.strip()
+    return out
 
 
 def parse_manifest(data: Any, *, registry: Mapping[str, Sequence[str]]) -> list[Facility]:

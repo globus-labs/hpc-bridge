@@ -1,9 +1,9 @@
 # live/ — the live facility runner
 
 A script, no model, that checks hpc-bridge on every facility the maintainer can reach through hpc-bridge's own
-functions, and records each result by date on the `facility-status` branch, which the README's
-[Where it runs](../README.md#where-it-runs) badges read. Design and decisions: the vault's
-`Planned/Live facility testing.md`.
+functions, and records each result by date on the `facility-status` branch. It draws the README's tile there
+(`tile.svg`: hpc-bridge's wordmark over one pill per facility known good) and the status page the tile links to
+(`STATUS.md`). Design and decisions: the vault's `Planned/Live facility testing.md`.
 
 **Stage 1 is free:** the `connects` level only. A facility route attaches to the facility's endpoint and detaches; a
 personal route (or a cluster brought as your own) brings up the login node, runs the version, scheduler and
@@ -17,12 +17,25 @@ python -m live.run [--only crux,anvil]       # sign in where asked, in your own 
 python -m live.run --push                    # ... and pushes facility-status at the end (a fast-forward)
 python -m live.run --apply <root>/results/<sweep>.json [--push]    # publish a kept sweep (--dry-run: say what)
 python -m live.run --retire crux:facility [--push]                  # take a facility or a route off the branch
-python -m live.recolour STATUS_DIR           # re-colour a checkout of facility-status by date (the daily workflow)
+python -m live.recolour STATUS_DIR           # redraw a checkout of facility-status's tile by date (the daily workflow)
 ```
 
+**The tile and the status page.** One pill per facility with at least one route passing, in the manifest's order:
+three depth chevrons (the deepest level any route passed lit), the facility's short name, and one mark per route — a
+dot for the facility's own endpoint, a block cursor for your own endpoint over SSH. A mark is solid accent for a pass
+within 30 days, solid and darker within 90, hollow when older, a coral ✕ when the route's last check failed, a dashed
+outline when not checked yet; a skipped check (not signed in) changes nothing. STATUS.md has the tile, a one-line key,
+then one section per facility A to Z: a row per route and level checked (when, the result, what that proved), "Try it"
+(`connect to <short>`), "You need" (each route's line from `facilities.yaml`), the levels not checked yet, and a
+footer with the hpc-bridge version of the latest results. Both are drawn from the facility documents alone (which
+carry the manifest's short name, `org` and needs lines), so the daily redraw needs neither the registry nor the
+manifest; the tile, which ages, is redrawn daily, and STATUS.md changes only with the results.
+
 **The branch is public, so what is published is an allow-list** (`public.py`): a result's reason is a step and a
-failure kind from a fixed vocabulary, its evidence strict values only (versions, counts, hpc-bridge's own phases), and
-every file on the branch is checked against it before a commit. Nothing hpc-bridge or a facility printed is copied in;
+failure kind from a fixed vocabulary, its evidence strict values only (versions, counts, hpc-bridge's own phases), a
+needs line only the manifest's own (reviewed, one line, no markup, address, path or link), and every file on the
+branch is checked against it before a commit — the tile and STATUS.md must be exactly what the documents draw, and
+nothing else may be there (an old badge's JSON included). Nothing hpc-bridge or a facility printed is copied in;
 that stays in the local log. A document a newer checkout published passes through untouched unless this run changes
 it; if it would, and this checkout does not know all of it, the run stops: update the checkout.
 
@@ -35,14 +48,14 @@ way a facility or a route leaves, and the files on the branch are always exactly
 
 | File | What it is |
 |---|---|
-| `facilities.yaml` | the facilities, committed: public facts only (registry id, routes and sign-in kinds, levels) |
+| `facilities.yaml` | the facilities, committed: public facts only (registry id, routes and sign-in kinds, levels; the short name, `org` and each route's needs line STATUS.md shows) |
 | `facilities.local.yaml` | yours, gitignored: `ssh_host`, `accounts`, `gpu` per facility; `scrub` |
 | `run.py` | the CLI: plan, sign-in round, sweep, results |
 | `connects.py` | the `connects` level over hpc-bridge's functions |
 | `signin.py` | the sign-in round, on your shared SSH sign-ins |
 | `public.py` | the allow-list the public files are built from and checked against |
 | `scrub.py` | the scrub of the local log and the terminal |
-| `status.py`, `recolour.py` | the results, badges and STATUS.md (stdlib only) |
+| `status.py`, `tile.py`, `recolour.py` | the results, the tile and STATUS.md (stdlib only) |
 | `branch.py` | the orphan `facility-status` branch, in its own worktree |
 
 **The runner shares your open SSH sign-ins.** Its hpc-bridge keeps its sockets in `~/.hpc-bridge/cm`, where your ssh

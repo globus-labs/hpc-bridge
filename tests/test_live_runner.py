@@ -12,9 +12,12 @@ import datetime as dt
 import inspect
 import json
 import os
+import re
 import subprocess
 import sys
 import types
+import xml.etree.ElementTree as ET
+from itertools import pairwise
 from pathlib import Path
 
 import pytest
@@ -25,10 +28,14 @@ LIVE = REPO / "live"
 if str(REPO) not in sys.path:   # `live` is a top-level folder of the checkout, beside src/
     sys.path.insert(0, str(REPO))
 
-from live import branch, connects, manifest, recolour, run, scrub, signin, status  # noqa: E402
+from live import branch, connects, manifest, recolour, run, scrub, signin, status, tile  # noqa: E402
 
 TODAY = dt.date(2026, 12, 11)
 NOW = dt.datetime(2026, 12, 11, 9, 30, 0, tzinfo=dt.UTC)
+LOGIN = "login node up; login commands answered; torn down"
+SVG = "{http://www.w3.org/2000/svg}"
+FONT = "ui-monospace, 'SF Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace"
+VAULT_DOC = "https://github.com/globus-labs/hpc-bridge/blob/main/docs/hpc-bridge-vault/Planned/Live%20facility%20testing.md"
 
 
 def _public():
@@ -45,8 +52,52 @@ def _res(result: str, on: str = "2026-12-11", sweep: str | None = None, reason: 
 
 
 def _doc(routes: dict | None = None, *, fid: str = "anvil", order: int = 0) -> dict:
-    return {"schema": 1, "id": fid, "name": "Purdue Anvil", "order": order, "levels": ["connects", "runs", "full"],
-            "routes": routes if routes is not None else {"facility": {}, "personal": {}}}
+    return {"schema": 2, "id": fid, "name": "Purdue Anvil", "short": "Anvil", "org": None, "order": order,
+            "levels": ["connects", "runs", "full"],
+            "routes": routes if routes is not None else {"facility": {}, "personal": {}}, "needs": {}}
+
+
+def _ago(days: int) -> str:
+    return (TODAY - dt.timedelta(days=days)).isoformat()
+
+
+def _fac(fid: str, name: str, short: str, routes: dict, *, order: int = 0,
+         levels: tuple[str, ...] = ("connects", "runs", "full"), needs: dict | None = None,
+         org: str | None = None) -> dict:
+    """A facility's document with results: `routes` maps a route to {level: result}."""
+    doc = status.facility_doc(fid, name, list(routes), list(levels), order, short=short, org=org, needs=needs or {})
+    for route, results in routes.items():
+        for level, res in results.items():
+            doc = status.merge(doc, route, level, res)
+    return doc
+
+
+def _xs(el: ET.Element) -> tuple[float, float]:
+    """The leftmost and rightmost x one mark of the tile covers (a circle, a rect or a path)."""
+    tag = el.tag.removeprefix(SVG)
+    if tag == "circle":
+        cx, r = float(el.get("cx")), float(el.get("r"))
+        return cx - r, cx + r
+    if tag == "rect":
+        return float(el.get("x")), float(el.get("x")) + float(el.get("width"))
+    nums = [float(n) for n in re.findall(r"-?\d+(?:\.\d+)?", el.get("d"))]
+    return min(nums[0::2]), max(nums[0::2])
+
+
+def _pills(svg: str) -> list[dict]:
+    """The tile's pills in drawing order: the name and its text run, the box, the depth chevrons (and how many are
+    lit) and the marks as (route, state, element)."""
+    out = []
+    for g in ET.fromstring(svg).iter(f"{SVG}g"):
+        if g.get("class") != "pill":
+            continue
+        box, text = g.find(f"{SVG}rect"), g.find(f"{SVG}text")
+        depth = [el for el in g if el.get("class") == "depth"]
+        marks = [tuple(el.get("class").split()[1:3]) + (el,) for el in g if (el.get("class") or "").startswith("mark ")]
+        out.append({"name": text.text, "text": text, "depth": depth,
+                    "lit": sum(el.get("stroke") == "#56d0d6" for el in depth), "marks": marks,
+                    "box": {k: float(box.get(k)) for k in ("x", "y", "width", "height")}})
+    return out
 
 
 # --------------------------------------------------------------------------------------------- the package
@@ -57,15 +108,15 @@ def test_live_is_a_package_that_imports_cleanly():
 
     assert (LIVE / "__init__.py").is_file()
     assert live.__doc__   # what the folder is, said once
-    for mod in (branch, connects, manifest, recolour, run, scrub, signin, status, _public()):
+    for mod in (branch, connects, manifest, recolour, run, scrub, signin, status, tile, _public()):
         assert mod.__name__.startswith("live.")
 
 
-def test_status_recolour_and_the_public_schema_are_stdlib_only():
+def test_status_recolour_the_tile_and_the_public_schema_are_stdlib_only():
     """The daily workflow runs them from a bare checkout of main with the runner's own python: no third-party
     import (no yaml, no hpc_bridge)."""
     allowed = set(sys.stdlib_module_names) | {"live", "__future__"}
-    for name in ("status.py", "recolour.py", "__init__.py", "public.py"):
+    for name in ("status.py", "recolour.py", "__init__.py", "public.py", "tile.py"):
         tree = ast.parse((LIVE / name).read_text())
         for node in ast.walk(tree):
             mods = ([a.name for a in node.names] if isinstance(node, ast.Import)
@@ -74,82 +125,204 @@ def test_status_recolour_and_the_public_schema_are_stdlib_only():
                 assert m.split(".")[0] in allowed, f"{name} imports {m}"
 
 
-# --------------------------------------------------------------------------------------------- colour by age
+# --------------------------------------------------------------------------------------------- a route's state, by age
 
 
-@pytest.mark.parametrize(("days", "colour"), [(0, "brightgreen"), (30, "brightgreen"), (31, "yellow"),
-                                              (90, "yellow"), (91, "lightgrey"), (400, "lightgrey")])
-def test_colour_by_age_boundaries(days, colour):
+@pytest.mark.parametrize(("days", "state"), [(0, "fresh"), (30, "fresh"), (31, "aging"), (90, "aging"), (91, "stale"),
+                                             (400, "stale")])
+def test_a_pass_is_fresh_then_aging_then_stale(days, state):
     on = TODAY - dt.timedelta(days=days)
-    assert status.age_colour(on.isoformat(), TODAY) == colour
+    assert status.age_state(on.isoformat(), TODAY) == state
 
 
-def test_a_pass_is_green_then_yellow_then_grey_as_it_ages():
+def test_a_routes_state_follows_its_freshest_pass_as_it_ages():
     route = {"connects": _res("pass", "2026-12-01")}
-    assert status.route_badge(route, "personal", dt.date(2026, 12, 31))["color"] == "brightgreen"   # 30 days
-    assert status.route_badge(route, "personal", dt.date(2027, 1, 1))["color"] == "yellow"          # 31
-    assert status.route_badge(route, "personal", dt.date(2027, 3, 1))["color"] == "yellow"          # 90
-    assert status.route_badge(route, "personal", dt.date(2027, 3, 2))["color"] == "lightgrey"       # 91
-    assert status.route_badge(route, "personal", TODAY)["message"] == "connects · 2026-12-01"
-
-
-def test_the_deepest_level_passed_names_the_badge():
-    route = {"connects": _res("pass", "2026-12-10", "2026-12-10T09:00:00Z"),
-             "runs": _res("pass", "2026-12-10", "2026-12-10T09:05:00Z")}
-    badge = status.route_badge(route, "personal", TODAY)
-    assert (badge["message"], badge["color"]) == ("runs · 2026-12-10", "brightgreen")
-
-
-def test_a_fresh_shallow_pass_shows_before_a_stale_deep_one():
-    """Freshness first, then depth: runs proven 40 days ago (yellow) and connects yesterday (green) show connects."""
+    assert status.route_state(route, dt.date(2026, 12, 31)) == "fresh"   # 30 days
+    assert status.route_state(route, dt.date(2027, 1, 1)) == "aging"     # 31
+    assert status.route_state(route, dt.date(2027, 3, 1)) == "aging"     # 90
+    assert status.route_state(route, dt.date(2027, 3, 2)) == "stale"     # 91
+    # runs proven 40 days ago and connects yesterday: the fresher pass sets how bright the mark is
     route = {"connects": _res("pass", "2026-12-10", "2026-12-10T09:00:00Z"),
              "runs": _res("pass", "2026-11-01", "2026-11-01T09:05:00Z")}
-    assert status.route_badge(route, "personal", TODAY)["message"] == "connects · 2026-12-10"
+    assert status.route_state(route, TODAY) == "fresh"
 
 
-def test_a_failed_last_run_is_red_whatever_its_age():
+def test_a_failed_last_run_is_failed_whatever_its_age():
     route = {"connects": _res("pass", "2026-01-01", "2026-01-01T09:00:00Z"),
              "runs": _res("failed", "2026-01-01", "2026-01-01T09:05:00Z")}
-    badge = status.route_badge(route, "personal", TODAY)
-    assert (badge["message"], badge["color"]) == ("failed · 2026-01-01", "red")
+    assert status.route_state(route, TODAY) == "failed"
 
 
-def test_an_older_failure_does_not_redden_a_later_pass():
+def test_an_older_failure_does_not_fail_a_later_pass():
     """The last run (the latest sweep that decided anything on the route) passed connects only: runs' failure is an
     earlier run's."""
     route = {"connects": _res("pass", "2026-12-10", "2026-12-10T09:00:00Z"),
              "runs": _res("failed", "2026-12-05", "2026-12-05T09:05:00Z")}
-    badge = status.route_badge(route, "personal", TODAY)
-    assert (badge["message"], badge["color"]) == ("connects · 2026-12-10", "brightgreen")
+    assert status.route_state(route, TODAY) == "fresh"
 
 
-def test_a_skipped_run_never_changes_the_badge():
+def test_a_skipped_run_never_changes_a_routes_state():
     doc = status.merge(_doc(), "personal", "connects", _res("pass", "2026-12-01"))
-    before = status.route_badge(doc["routes"]["personal"], "personal", TODAY)
+    before = status.route_state(doc["routes"]["personal"], TODAY)
     doc2 = status.merge(doc, "personal", "connects", _res("skipped", "2026-12-11", reason="connect: needs sign-in"))
-    assert status.route_badge(doc2["routes"]["personal"], "personal", TODAY) == before
+    assert status.route_state(doc2["routes"]["personal"], TODAY) == before == "fresh"
     entry = doc2["routes"]["personal"]["connects"]
     assert entry["result"] == "pass" and entry["date"] == "2026-12-01"
     assert entry["skipped"]["date"] == "2026-12-11" and entry["skipped"]["reason"] == "connect: needs sign-in"
     # ...and a failed one is not forgiven by a skip either
     red = status.merge(_doc(), "personal", "connects", _res("failed", "2026-12-01"))
     red2 = status.merge(red, "personal", "connects", _res("skipped", "2026-12-11"))
-    assert status.route_badge(red2["routes"]["personal"], "personal", TODAY)["color"] == "red"
+    assert status.route_state(red2["routes"]["personal"], TODAY) == "failed"
 
 
-def test_a_route_never_run_is_grey_not_yet_run():
+def test_a_route_never_run_is_unchecked():
     for route in ({}, {"connects": {"skipped": {"date": "2026-12-11", "sweep": "s", "reason": "interrupted"}}}):
-        badge = status.route_badge(route, "facility", TODAY)
-        assert (badge["label"], badge["message"], badge["color"]) == ("facility", "not yet run", "lightgrey")
+        assert status.route_state(route, TODAY) == "unchecked"
 
 
-def test_badge_json_is_a_shields_endpoint_document():
-    badge = status.route_badge({"connects": _res("pass")}, "personal", TODAY)
-    assert set(badge) == {"schemaVersion", "label", "message", "color", "cacheSeconds"}
-    assert badge["schemaVersion"] == 1 and badge["label"] == "personal"
-    assert isinstance(badge["message"], str) and badge["message"]
-    assert isinstance(badge["cacheSeconds"], int) and badge["cacheSeconds"] >= 300   # shields' own floor
-    assert status.badge_file("anvil", "personal") == "anvil-personal.json"
+def test_the_deepest_level_any_route_passed_is_the_facilitys_depth():
+    doc = status.merge(_doc(), "facility", "connects", _res("pass"))
+    assert status.deepest_pass(doc) == "connects"
+    doc = status.merge(doc, "personal", "runs", _res("pass", sweep="2026-12-11T09:05:00Z"))
+    assert status.deepest_pass(doc) == "runs"
+    assert status.deepest_pass(_doc()) is None
+    assert status.deepest_pass(status.merge(_doc(), "personal", "connects", _res("failed"))) is None
+
+
+# --------------------------------------------------------------------------------------------- the tile
+
+
+def _three() -> list[dict]:
+    """Three facilities whose five marks show every state: fresh, aging, stale, failed and unchecked."""
+    return [
+        _fac("anvil", "Purdue Anvil", "Anvil", {"facility": {"connects": _res("pass", _ago(1))},
+                                                "personal": {"connects": _res("pass", _ago(45), reason=LOGIN)}}),
+        _fac("crux", "ALCF Crux", "Crux",
+             {"facility": {"connects": _res("failed", _ago(1), reason="connect: endpoint offline")},
+              "personal": {"connects": _res("pass", _ago(120), reason=LOGIN)}}, order=1),
+        _fac("polaris", "ALCF Polaris", "Polaris", {"facility": {}, "personal": {"connects": _res("pass", _ago(0),
+                                                                                                  reason=LOGIN)}},
+             order=2),
+    ]
+
+
+def test_the_tile_draws_each_routes_state_in_shape_as_well_as_colour():
+    pills = {p["name"]: p for p in _pills(status.render_tile(_three(), TODAY))}
+    assert list(pills) == ["Anvil", "Crux", "Polaris"]   # the manifest's order
+
+    def mark(name: str, route: str) -> tuple[str, ET.Element]:
+        return next((state, el) for r, state, el in pills[name]["marks"] if r == route)
+
+    assert [r for r, _s, _e in pills["Anvil"]["marks"]] == ["facility", "personal"]   # the facility's endpoint first
+    state, el = mark("Anvil", "facility")   # a dot for the facility route: solid accent within 30 days
+    assert state == "fresh" and el.tag == f"{SVG}circle" and el.get("fill") == "#56d0d6" and el.get("stroke") is None
+    state, el = mark("Polaris", "personal")   # a block cursor for the personal route
+    assert state == "fresh" and el.tag == f"{SVG}rect" and el.get("fill") == "#56d0d6"
+    state, el = mark("Anvil", "personal")   # within 90 days: solid, darker
+    assert state == "aging" and el.tag == f"{SVG}rect" and el.get("fill") == "#2e7f86" and el.get("stroke") is None
+    state, el = mark("Crux", "personal")   # older: hollow
+    assert state == "stale" and el.tag == f"{SVG}rect" and el.get("fill") == "none"
+    assert (el.get("stroke"), el.get("stroke-width"), el.get("stroke-dasharray")) == ("#7d8da0", "1.5", None)
+    state, el = mark("Crux", "facility")   # the last check failed: a coral cross, never a dot
+    assert state == "failed" and el.tag == f"{SVG}path" and el.get("stroke") == "#ff7b72" and el.get("fill") == "none"
+    state, el = mark("Polaris", "facility")   # not checked yet: a dashed outline
+    assert state == "unchecked" and el.tag == f"{SVG}circle" and el.get("fill") == "none"
+    assert el.get("stroke") == "#5b6f86" and el.get("stroke-dasharray")
+
+
+def test_the_depth_chevrons_light_the_deepest_level_any_route_passed():
+    runs = {"connects": _res("pass"), "runs": _res("pass", sweep="2026-12-11T09:05:00Z")}
+    docs = [_fac("one", "Org One", "One", {"personal": {"connects": _res("pass")}}),
+            _fac("two", "Org Two", "Two", {"facility": {"connects": _res("pass")}, "personal": runs}, order=1),
+            _fac("three", "Org Three", "Three",
+                 {"personal": {**runs, "full": _res("pass", sweep="2026-12-11T09:10:00Z")}}, order=2)]
+    pills = _pills(status.render_tile(docs, TODAY))
+    assert [p["lit"] for p in pills] == [1, 2, 3]
+    assert all(len(p["depth"]) == 3 for p in pills)
+    assert [el.get("stroke") for el in pills[0]["depth"]] == ["#56d0d6", "#2b4560", "#2b4560"]   # the rest dim
+
+
+def test_a_facility_with_no_passing_route_is_left_out_of_the_tile():
+    docs = [_fac("anvil", "Purdue Anvil", "Anvil", {"personal": {"connects": _res("pass", reason=LOGIN)}}),
+            _fac("bee", "Bee Cluster", "Bee", {"personal": {"connects": _res("failed", reason="error: RuntimeError")}},
+                 order=1),
+            _fac("mid", "Mid Cluster", "Mid", {"personal": {}}, order=2),
+            _fac("old", "Old Cluster", "Old", {"personal": {"connects": _res("pass", _ago(400), reason=LOGIN)}},
+                 order=3)]
+    # a pass long ago is still a pass (hollow); a failure, or nothing yet, is not
+    assert [p["name"] for p in _pills(status.render_tile(docs, TODAY))] == ["Anvil", "Old"]
+    alone = status.render_tile(docs[1:3], TODAY)   # none passing: the wordmark alone
+    assert _pills(alone) == [] and "hpc-bridge" in "".join(ET.fromstring(alone).itertext())
+
+
+def test_the_pills_flow_in_centred_rows_that_fit_the_tile():
+    names = ["Anvil", "Delta", "DeltaAI", "Expanse", "ACES", "Bridges-2", "Perlmutter", "Polaris", "Aurora", "Crux",
+             "Sophia", "Midway3", "A" + "b" * 59]   # the longest name a manifest may give
+    both = {"facility": {"connects": _res("pass")}, "personal": {"connects": _res("pass", reason=LOGIN)}}
+    docs = [_fac(f"f{i}", f"Org {n}", n, both, order=i) for i, n in enumerate(names)]
+    svg = status.render_tile(docs, TODAY)
+    root = ET.fromstring(svg)
+    width, height = float(root.get("width")), float(root.get("height"))
+    assert root.get("viewBox") == f"0 0 {root.get('width')} {root.get('height')}"
+    pills = _pills(svg)
+    assert [p["name"] for p in pills] == names   # read left to right, top to bottom: the manifest's order
+    rows: dict[float, list[dict]] = {}
+    for p in pills:
+        rows.setdefault(p["box"]["y"], []).append(p["box"])
+    ys = sorted(rows)
+    assert len(ys) >= 3
+    assert all(b - a == pytest.approx(32 + 8) for a, b in pairwise(ys))   # 32 tall, 8 apart
+    assert height == pytest.approx(ys[-1] + 32 + 26)
+    for i, y in enumerate(ys):
+        boxes = rows[y]
+        left, right = boxes[0]["x"], width - (boxes[-1]["x"] + boxes[-1]["width"])
+        assert left >= 32 - 0.01 and right >= 32 - 0.01, y          # inside the tile's padding
+        assert left == pytest.approx(right, abs=0.02), y              # centred
+        assert all(a["x"] + a["width"] + 8 == pytest.approx(b["x"], abs=0.02) for a, b in pairwise(boxes))
+        if i + 1 < len(ys):   # a row is as full as the width allows: the next row's first pill would not fit
+            used = boxes[-1]["x"] + boxes[-1]["width"] - boxes[0]["x"]
+            assert used + 8 + rows[ys[i + 1]][0]["width"] > width - 64
+    for p in pills:   # each text run's width is fixed (whatever the font), inside its pill, before its marks
+        t, box = p["text"], p["box"]
+        assert t.get("lengthAdjust") == "spacingAndGlyphs"
+        tx, tl = float(t.get("x")), float(t.get("textLength"))
+        assert tl == pytest.approx(len(p["name"]) * 0.6 * 14)
+        spans = [_xs(el) for _r, _s, el in p["marks"]]
+        assert box["x"] < tx and tx + tl < min(a for a, _b in spans)
+        assert max(b for _a, b in spans) < box["x"] + box["width"]
+
+
+def test_the_tile_is_one_self_contained_svg_that_says_what_it_shows():
+    svg = status.render_tile(_three(), TODAY)
+    root = ET.fromstring(svg)   # it parses
+    assert root.tag == f"{SVG}svg" and root.get("role") == "img"
+    title = root.find(f"{SVG}title").text
+    assert root.get("aria-label") == title
+    assert title.index("Purdue Anvil") < title.index("ALCF Crux") < title.index("ALCF Polaris")
+    for words in ("the facility's own endpoint", "your own endpoint over SSH", "passed in the last 30 days",
+                  "passed in the last 90 days", "passed more than 90 days ago", "the last check failed",
+                  "not checked yet", "connects"):
+        assert words in title, words
+    for el in root.iter():   # nothing it could fetch or run
+        tag = el.tag.removeprefix(SVG)
+        assert tag not in ("script", "foreignObject", "image", "use", "a", "style", "iframe"), tag
+        for k, v in el.attrib.items():
+            assert "href" not in k and "url(" not in v and not k.startswith("on"), (tag, k)
+    assert "http" not in svg.replace('xmlns="http://www.w3.org/2000/svg"', "")
+    texts = list(root.iter(f"{SVG}text"))   # system fonts only; every text run of a fixed width
+    assert texts and all(t.get("font-family") == FONT and t.get("font-weight") == "600" for t in texts)
+    assert all(float(t.get("textLength")) > 0 and t.get("lengthAdjust") == "spacingAndGlyphs" for t in texts)
+    assert texts[0].text == "hpc-bridge" and texts[0].get("fill") == "#e6edf3"   # the wordmark, then the pills
+    edge = root.find(f"{SVG}rect")   # the tile: navy, radius 18, a faint edge
+    assert (edge.get("fill"), edge.get("rx"), edge.get("stroke")) == ("#10233a", "18", "#ffffff")
+    assert float(edge.get("stroke-opacity")) == pytest.approx(0.10)
+    chevron = next(el for el in root.iter(f"{SVG}path") if el.get("class") == "chevron")
+    assert (chevron.get("stroke"), chevron.get("stroke-linecap"), chevron.get("fill")) == ("#56d0d6", "round", "none")
+    assert any(el.get("class") == "cursor" and el.get("fill") == "#56d0d6" for el in root.iter(f"{SVG}rect"))
+    for p in _pills(svg):
+        assert p["text"].get("fill") == "#e6edf3"
+    assert all(g.get("class") != "pill" or g.find(f"{SVG}rect").get("fill") == "#18324f"
+               for g in root.iter(f"{SVG}g"))
 
 
 # --------------------------------------------------------------------------------------------- merge
@@ -203,10 +376,15 @@ def test_an_older_result_never_replaces_a_newer_one():
 
 def test_a_facility_doc_keeps_its_results_and_takes_the_manifest_facts():
     old = status.merge(_doc(), "personal", "connects", _res("pass"))
-    new = status.facility_doc("anvil", "Anvil (renamed)", ["facility", "personal"], ["connects"], 3, old=old)
+    new = status.facility_doc("anvil", "Anvil (renamed)", ["facility", "personal"], ["connects"], 3, old=old,
+                              short="Anvil", org="Purdue", needs={"personal": "SSH to Anvil with a key"})
     assert new["name"] == "Anvil (renamed)" and new["order"] == 3 and new["levels"] == ["connects"]
+    assert (new["short"], new["org"], new["needs"]) == ("Anvil", "Purdue", {"personal": "SSH to Anvil with a key"})
+    assert new["schema"] == status.SCHEMA == 2
     assert new["routes"]["personal"]["connects"]["result"] == "pass"
     assert new["routes"]["facility"] == {}
+    bare = status.facility_doc("bee", "Bee Cluster", ["personal"], ["connects"], 0)   # no short name: the name
+    assert (bare["short"], bare["org"], bare["needs"]) == ("Bee Cluster", None, {})
     # a route this checkout's manifest does not list stays, results and all (review round 3: --retire removes one)
     narrower = status.facility_doc("anvil", "Purdue Anvil", ["facility"], ["connects"], 0, old=old)
     assert list(narrower["routes"]) == ["facility", "personal"]
@@ -215,7 +393,7 @@ def test_a_facility_doc_keeps_its_results_and_takes_the_manifest_facts():
 
 def test_a_publish_from_a_checkout_that_lacks_a_facility_keeps_its_results():
     """Review round 3, item 2: an older checkout's manifest does not list a facility a newer one added; publishing
-    from it keeps that facility's document and badges as they are."""
+    from it keeps that facility's document as it is."""
     from live.manifest import Facility, Route
 
     fac = Facility("anvil", "Purdue Anvil", "anvil", (Route("facility", "globus"),), ("connects",), 0)
@@ -230,21 +408,88 @@ def test_a_publish_from_a_checkout_that_lacks_a_facility_keeps_its_results():
 # --------------------------------------------------------------------------------------------- STATUS.md
 
 
-def test_status_md_renders_every_facility_route_and_level():
-    anvil = _doc()
-    anvil = status.merge(anvil, "facility", "connects", _res("pass", "2026-12-11"))
-    anvil = status.merge(anvil, "personal", "connects", _res("failed", "2026-12-10", reason="connect: endpoint offline"))
-    anvil = status.merge(anvil, "personal", "connects", _res("skipped", "2026-12-11", reason="connect: needs sign-in"))
-    crux = _doc({"personal": {}}, fid="crux", order=1)
-    crux["name"], crux["levels"] = "ALCF Crux", ["connects"]
-    md = status.render_status([crux, anvil])   # sorted by the manifest's order
-    assert md.index("Purdue Anvil") < md.index("ALCF Crux")
-    assert "| Facility | Route | connects | runs | full |" in md
-    assert "| Purdue Anvil | facility | passed 2026-12-11 | not yet run | — |" in md   # no `full` on a facility route
-    assert "failed 2026-12-10; skipped 2026-12-11" in md
-    assert "| ALCF Crux | personal | not yet run | — | — |" in md                      # levels it does not take: —
-    assert "connect: endpoint offline" in md                                           # the failure's kind, said
+ALCF_SSH = "An ALCF account and a project to charge; your MobilePASS+ passcode, once, in your own terminal"
+ALCF_GLOBUS = "An ALCF project to charge; your Globus login linked to your ALCF account"
+
+
+def _page_docs() -> list[dict]:
+    """Four facilities, given in the manifest's order (not A-Z): two routes, one, a deeper pass, nothing yet."""
+    later = "2026-12-11T10:00:00Z"
+    polaris = _fac("polaris", "ALCF Polaris", "Polaris",
+                   {"facility": {"connects": _res("pass")}, "personal": {"connects": _res("pass", reason=LOGIN)}},
+                   needs={"facility": ALCF_GLOBUS, "personal": ALCF_SSH}, org="ALCF")
+    sophia =_fac("sophia", "ALCF Sophia", "Sophia",
+                  {"personal": {"connects": _res("pass", sweep=later, reason=LOGIN, version="0.1.36"),
+                                "runs": _res("pass", sweep=later, reason=LOGIN, version="0.1.36")}},
+                  order=1, needs={"personal": ALCF_SSH})
+    crux = _fac("crux", "ALCF Crux", "Crux",
+                {"facility": {"connects": _res("failed", reason="connect: endpoint offline")},
+                 "personal": {"connects": _res("pass", reason=LOGIN)}},
+                order=2, needs={"facility": ALCF_GLOBUS, "personal": ALCF_SSH})
+    crux = status.merge(crux, "personal", "connects", _res("skipped", "2026-12-12", reason="connect: needs sign-in"))
+    bee = _fac("bee", "Bee Cluster", "Bee", {"facility": {}, "personal": {}}, order=3, levels=("connects",))
+    return [polaris, sophia, crux, bee]
+
+
+def test_the_status_page_opens_with_the_tile_and_its_key():
+    md = status.render_status(_page_docs())
+    first, key = md.split("\n\n")[:2]
+    assert first == ('<p align="center"><img src="tile.svg" width="600" '
+                     'alt="hpc-bridge: the HPC facilities it has been tested on"></p>')
+    assert key.startswith('<p align="center"><sub>') and key.endswith("</sub></p>") and "\n" not in key
+    for words in ("Chevrons: how far the check went (connects, runs, full)", "Dot: the facility's own endpoint",
+                  "Cursor: your own endpoint over SSH", "Bright: passed in the last 30 days", "hollow", "✕",
+                  "dashed: not checked yet"):
+        assert words in key, words
+    assert not any(ln.startswith("# ") for ln in md.splitlines())   # no h1: the tile heads the page (board E)
     assert md.endswith("\n")
+
+
+def test_the_status_page_has_one_section_per_facility_a_to_z():
+    md = status.render_status(_page_docs())
+    heads = [ln for ln in md.splitlines() if ln.startswith("## ")]
+    assert heads == ["## ALCF Crux", "## ALCF Polaris", "## ALCF Sophia", "## Bee Cluster"]
+    polaris = md.split("## ALCF Polaris\n")[1].split("\n## ")[0]
+    assert ("| Way in | Checked | Result | What that proved |\n|---|---|---|---|\n"
+            "| ALCF's own endpoint (no SSH) | 2026-12-11 | ✓ connects | attached to the facility's endpoint and let go |\n"
+            "| your own endpoint over SSH | 2026-12-11 | ✓ connects | set up on a login node, ran commands there, left "
+            "nothing running |\n") in polaris
+    assert "**Try it.** Ask your agent:\n\n```\nconnect to Polaris\n```\n" in polaris
+    assert (f"**You need:**\n\n- ALCF's own endpoint (no SSH): {ALCF_GLOBUS}.\n"
+            f"- Your own endpoint over SSH: {ALCF_SSH}.\n") in polaris
+    assert "**Not checked yet:** a billed block (runs) · jobs, campaigns and swarms (full).\n" in polaris
+    # one row per route and level decided; the deepest level passed leaves only `full` unchecked
+    sophia = md.split("## ALCF Sophia\n")[1].split("\n## ")[0]
+    assert ("| your own endpoint over SSH | 2026-12-11 | ✓ runs | ran a command on one small billed block; its spend "
+            "matched the scheduler's own record |") in sophia
+    assert f"**You need:** {ALCF_SSH}.\n" in sophia   # one route: one line
+    assert "**Not checked yet:** jobs, campaigns and swarms (full).\n" in sophia
+    # a failure says why; a facility route of a facility with no `org` is the facility's own endpoint; skips unsaid
+    crux = md.split("## ALCF Crux\n")[1].split("\n## ")[0]
+    assert ("| the facility's own endpoint (no SSH) | 2026-12-11 | ✕ connects failed | the check failed "
+            "(connect: endpoint offline) |") in crux
+    assert "skipped" not in md and "2026-12-12" not in md
+    # nothing decided yet: said, and every level it takes is still to check
+    bee = md.split("## Bee Cluster\n")[1]
+    assert "| your own endpoint over SSH | — | not checked yet | — |" in bee
+    assert "**Not checked yet:** the free check (connects).\n" in bee and "You need" not in bee
+
+
+def test_the_status_page_ends_with_the_version_of_the_latest_results_and_the_vault_doc():
+    md = status.render_status(_page_docs())
+    footer = md.rstrip("\n").split("\n---\n")[-1].strip()
+    assert footer == (f"<sub>Checked by hpc-bridge's live runner with hpc-bridge 0.1.36 · [How the checks work]"
+                      f"({VAULT_DOC})</sub>")   # Sophia's, the latest sweep
+    assert "0.1.36" not in md.split("\n---\n")[0]
+
+
+def test_the_status_page_draws_a_document_from_before_the_short_names_too():
+    """A document of schema 1 (before short names and needs lines) still renders: its name, and no needs."""
+    old = {"schema": 1, "id": "anvil", "name": "Purdue Anvil", "order": 0, "levels": ["connects"],
+           "routes": {"personal": {"connects": _res("pass", reason=LOGIN)}}}
+    md = status.render_status([old])
+    assert "## Purdue Anvil" in md and "connect to Purdue Anvil" in md and "You need" not in md
+    assert [p["name"] for p in _pills(status.render_tile([old], TODAY))] == ["Purdue Anvil"]
 
 
 # --------------------------------------------------------------------------------------------- recolour
@@ -255,40 +500,60 @@ def _write_doc(d: Path, doc: dict) -> None:
     (d / "facilities" / f"{doc['id']}.json").write_text(json.dumps(doc))
 
 
-def test_recolour_rewrites_badges_by_date_and_is_idempotent(tmp_path):
+def test_recolour_redraws_the_tile_by_date_and_is_idempotent(tmp_path):
     doc = status.merge(_doc(), "personal", "connects", _res("pass", "2026-12-01"))
     _write_doc(tmp_path, doc)
     changed = status.recolour(tmp_path, TODAY)
-    assert sorted(changed) == ["STATUS.md", "badges/anvil-facility.json", "badges/anvil-personal.json"]
+    assert sorted(changed) == ["README.md", "STATUS.md", "tile.svg"]
+    assert (tmp_path / "README.md").read_text() == status.BRANCH_README
     snap = {p: p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()}
     assert status.recolour(tmp_path, TODAY) == []                       # the same day: nothing to change
     assert {p: p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()} == snap
-    later = dt.date(2027, 1, 15)                                         # 45 days on: the pass turns yellow
-    assert status.recolour(tmp_path, later) == ["badges/anvil-personal.json"]
-    badge = json.loads((tmp_path / "badges" / "anvil-personal.json").read_text())
-    assert (badge["color"], badge["message"]) == ("yellow", "connects · 2026-12-01")
+    assert [s for _r, s, _e in _pills((tmp_path / "tile.svg").read_text())[0]["marks"]] == ["unchecked", "fresh"]
+    later = dt.date(2027, 1, 15)                                         # 45 days on: the pass is aging
+    assert status.recolour(tmp_path, later) == ["tile.svg"]              # STATUS.md has no date of today in it
+    assert [s for _r, s, _e in _pills((tmp_path / "tile.svg").read_text())[0]["marks"]] == ["unchecked", "aging"]
     assert status.recolour(tmp_path, later) == []
     snap = {p: p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()}
     assert recolour.main([str(tmp_path), "--today", "2027-01-15"]) == 0   # the workflow's call: no change either
     assert {p: p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()} == snap
+    assert _public().check_tree(tmp_path, today=later) == []
 
 
 def test_the_branch_files_are_exactly_what_the_documents_imply(tmp_path):
-    """A route or a facility the manifest dropped leaves no stale file behind (round 2, item 2): a rebuild writes what
-    the documents imply and deletes every other generated file, and check_tree, strict, then passes."""
+    """A facility the manifest dropped leaves no stale file behind (round 2, item 2): a rebuild writes what the
+    documents imply and deletes every other generated file, and check_tree, strict, then passes."""
     delta = status.facility_doc("delta", "NCSA Delta", ["personal"], ["connects"], 0)
     gone = status.facility_doc("gone", "Gone Cluster", ["personal"], ["connects"], 1)
     status.write_text(tmp_path / "facilities" / "delta.json", status.dumps(delta))
     status.write_text(tmp_path / "facilities" / "gone.json", status.dumps(gone))
-    status.write_text(tmp_path / "badges" / "delta-facility.json", status.dumps(
-        status.route_badge({}, "facility", TODAY)))   # the route the manifest dropped
     status.recolour(tmp_path, TODAY)
-    assert not (tmp_path / "badges" / "delta-facility.json").exists()
-    assert _public().check_tree(tmp_path) == []
+    assert _public().check_tree(tmp_path, today=TODAY) == []
     status.rebuild(tmp_path, TODAY, docs=[delta])    # `gone` left the manifest
     assert sorted(p.relative_to(tmp_path).as_posix() for p in tmp_path.rglob("*") if p.is_file()) == [
-        "STATUS.md", "badges/delta-personal.json", "facilities/delta.json"]
-    assert _public().check_tree(tmp_path) == []
+        "README.md", "STATUS.md", "facilities/delta.json", "tile.svg"]
+    assert _public().check_tree(tmp_path, today=TODAY) == []
+    status.rebuild(tmp_path, TODAY, docs=[])         # every facility retired: no tile, no page
+    assert sorted(p.relative_to(tmp_path).as_posix() for p in tmp_path.rglob("*") if p.is_file()) == ["README.md"]
+
+
+def test_no_badge_json_is_drawn_and_a_rebuild_removes_the_old_ones(tmp_path):
+    """The tile replaces the shields badges (L33): no badge JSON is generated any more, a rebuild (a sweep's, or the
+    daily redraw's) deletes the ones on the branch, and the allow-list refuses one."""
+    assert not hasattr(status, "route_badge") and not hasattr(status, "badge_file")
+    doc = status.merge(_doc(), "personal", "connects", _res("pass", reason=LOGIN))
+    _write_doc(tmp_path, doc)
+    old = tmp_path / "badges" / "anvil-personal.json"
+    status.write_text(old, json.dumps({"schemaVersion": 1, "label": "personal", "message": "connects · 2026-12-11",
+                                       "color": "brightgreen", "cacheSeconds": 3600}))
+    assert "badges/anvil-personal.json" in status.recolour(tmp_path, TODAY)
+    assert not (tmp_path / "badges").exists()
+    status.write_text(old, "{}")
+    status.rebuild(tmp_path, TODAY, docs=[doc])
+    assert not (tmp_path / "badges").exists()
+    status.write_text(old, "{}")
+    problems = _public().check_tree(tmp_path, today=TODAY)
+    assert any("badges/anvil-personal.json" in x and "may hold" in x for x in problems), problems
 
 
 def test_recolour_exits_zero_when_there_is_nothing_yet(tmp_path, capsys):
@@ -413,18 +678,62 @@ def test_the_public_check_refuses_any_file_it_does_not_know(tmp_path):
                                                              "torn down"))
     _write_doc(tmp_path, doc)
     status.recolour(tmp_path, TODAY)
-    (tmp_path / "README.md").write_text(status.BRANCH_README)
-    assert p.check_tree(tmp_path) == []
+    assert p.check_tree(tmp_path, today=TODAY) == []
     (tmp_path / "notes.txt").write_text("hello\n")
-    assert any("notes.txt" in x for x in p.check_tree(tmp_path))
+    assert any("notes.txt" in x for x in p.check_tree(tmp_path, today=TODAY))
     (tmp_path / "notes.txt").unlink()
     (tmp_path / "STATUS.md").write_text(status.render_status([doc]) + "\nby zqlocal\n")
-    assert any("STATUS.md" in x for x in p.check_tree(tmp_path))
+    assert any("STATUS.md" in x for x in p.check_tree(tmp_path, today=TODAY))
     status.recolour(tmp_path, TODAY)
-    (tmp_path / "badges" / "anvil-personal.json").write_text(json.dumps({"schemaVersion": 1, "label": "personal",
-                                                                         "message": "zqlocal", "color": "red",
-                                                                         "cacheSeconds": 3600}))
-    assert any("anvil-personal" in x for x in p.check_tree(tmp_path))
+    (tmp_path / "README.md").write_text(status.BRANCH_README + "by zqlocal\n")
+    assert any("README.md" in x for x in p.check_tree(tmp_path, today=TODAY))
+
+
+def test_the_public_check_refuses_a_tampered_or_stale_tile(tmp_path):
+    """tile.svg is drawn from the documents alone, as seen today: anything else in its place is refused."""
+    p = _public()
+    doc = status.merge(_doc(), "personal", "connects", _res("pass", reason=LOGIN))
+    _write_doc(tmp_path, doc)
+    status.recolour(tmp_path, TODAY)
+    assert p.check_tree(tmp_path, today=TODAY) == []
+    drawn = (tmp_path / "tile.svg").read_text()
+    for tampered in (drawn.replace(">Anvil<", ">zqlocal<"),
+                     drawn.replace("</svg>", '<image href="https://example.org/x.png"/></svg>'),
+                     drawn.replace("</svg>", "<script>alert(1)</script></svg>"), ""):
+        (tmp_path / "tile.svg").write_text(tampered)
+        assert any("tile.svg" in x for x in p.check_tree(tmp_path, today=TODAY)), tampered[-60:]
+    (tmp_path / "tile.svg").unlink()
+    assert any("tile.svg" in x for x in p.check_tree(tmp_path, today=TODAY))   # missing
+    status.recolour(tmp_path, TODAY)
+    assert p.check_tree(tmp_path, today=TODAY) == []
+    assert any("tile.svg" in x for x in p.check_tree(tmp_path, today=dt.date(2027, 3, 1)))   # another day's tile
+
+
+def test_a_published_needs_line_is_the_manifests_own(tmp_path):
+    """A needs line is reviewed text: it reaches the branch only through the manifest. With the manifest's lines,
+    each one published must be the manifest's own for that facility and route; without, its shape alone is checked
+    (no markup, no address, no path, one line)."""
+    p = _public()
+    doc = _fac("sophia", "ALCF Sophia", "Sophia", {"personal": {"connects": _res("pass", reason=LOGIN)}},
+               needs={"personal": ALCF_SSH})
+    _write_doc(tmp_path, doc)
+    status.recolour(tmp_path, TODAY)
+    assert p.check_tree(tmp_path, today=TODAY) == []
+    assert p.check_tree(tmp_path, today=TODAY, needs={"sophia": {"personal": ALCF_SSH}}) == []
+    assert any("needs" in x for x in p.check_tree(tmp_path, today=TODAY,
+                                                    needs={"sophia": {"personal": "Something else"}}))
+    assert any("needs" in x for x in p.check_tree(tmp_path, today=TODAY, needs={}))   # not the manifest's facility
+    for bad in ({"personal": "mail zqlocal@example.org"}, {"personal": "see /home/zqlocal"},
+                {"personal": "[a link](https://example.org)"}, {"personal": "An account | a key"},
+                {"personal": "<b>An account</b>"}, {"personal": "A" * 201}, {"personal": 3},
+                {"facility": "A route it does not have"}, ["personal"]):
+        _write_doc(tmp_path, dict(doc, needs=bad))
+        status.recolour(tmp_path, TODAY)
+        assert any("needs" in x for x in p.check_tree(tmp_path, today=TODAY)), bad
+        assert "zqlocal" not in (tmp_path / "STATUS.md").read_text() and "<b>" not in (tmp_path / "STATUS.md").read_text()
+    for field, bad in (("short", "Sophia <b>"), ("org", "ALCF [x](y)"), ("org", 3)):
+        _write_doc(tmp_path, dict(doc, **{field: bad}))
+        assert any(field in x for x in p.check_tree(tmp_path, today=TODAY)), field
 
 
 # --------------------------------------------------------------------------------------------- the log scrub
@@ -518,11 +827,65 @@ def test_the_committed_manifest_is_valid_and_public_only():
     assert "/home/" not in text and "/Users/" not in text and "@" not in text
 
 
+def test_the_committed_manifest_says_what_each_route_needs_in_one_public_line():
+    """STATUS.md's "You need", per facility and route: a short reviewed line of public facts in the manifest, the only
+    way one reaches the branch; with the short name the tile and `connect to` use, and the organisation that runs a
+    facility's own endpoint."""
+    p = _public()
+    facilities = manifest.load_manifest(manifest.MANIFEST, registry=_registry())
+    for f in facilities:
+        assert set(f.needs) == {r.name for r in f.routes}, f.id
+        assert all(p.NEEDS.fullmatch(line) for line in f.needs.values()), f.id
+        assert f.short and p.NAME.fullmatch(f.short) and f.short in f.name, f.id
+        assert f.org is None or (p.NAME.fullmatch(f.org) and f.org in f.name), f.id
+    by = {f.id: f for f in facilities}
+    assert [by[i].short for i in ("anvil", "delta", "polaris", "midway3")] == ["Anvil", "Delta", "Polaris", "Midway3"]
+    assert {i: by[i].org for i in ("anvil", "delta", "polaris", "crux")} == {
+        "anvil": "Purdue", "delta": "NCSA", "polaris": "ALCF", "crux": "ALCF"}
+    assert by["polaris"].needs["personal"] == ALCF_SSH and by["sophia"].needs["personal"] == ALCF_SSH
+    assert by["polaris"].needs["facility"] == ALCF_GLOBUS   # a project to charge on both routes
+    assert all("charge" in line for f in facilities for line in f.needs.values())
+    for f in facilities:   # a second factor typed once, in your own terminal; a facility route's Globus login
+        for r in f.routes:
+            line = f.needs[r.name]
+            assert ("Globus" in line) if r.sign_in == "globus" else ("Globus" not in line), (f.id, r.name)
+            assert ("in your own terminal" in line) == (r.sign_in == "mfa"), (f.id, r.name)
+
+
 def _one(**over) -> dict:
     fac = {"id": "anvil", "name": "Purdue Anvil", "registry": "anvil", "routes": {"facility": "globus",
-           "personal": "key"}, "levels": ["connects"]}
+           "personal": "key"}, "levels": ["connects"],
+           "needs": {"facility": "Your Globus login linked to your ACCESS identity", "personal": "SSH with a key"}}
     fac.update(over)
-    return {"facilities": [fac]}
+    return {"facilities": [{k: v for k, v in fac.items() if v is not ...}]}
+
+
+@pytest.mark.parametrize(("over", "match"), [
+    ({"needs": ...}, "needs"),                                                               # none at all
+    ({"needs": {"facility": "Your Globus login"}}, "needs"),                                 # a route without one
+    ({"needs": {"facility": "x", "personal": "y", "other": "z"}}, "needs"),
+    ({"needs": {"facility": "x", "personal": "mail zqlocal@example.org"}}, "needs"),
+    ({"needs": {"facility": "x", "personal": "see /home/zqlocal"}}, "needs"),
+    ({"needs": {"facility": "x", "personal": "<b>An account</b>"}}, "needs"),
+    ({"needs": {"facility": "x", "personal": "An account | a key"}}, "needs"),
+    ({"needs": {"facility": "x", "personal": "[a link](https://example.org)"}}, "needs"),
+    ({"needs": {"facility": "x", "personal": "A" * 201}}, "needs"),
+    ({"needs": {"facility": "x", "personal": 3}}, "needs"),
+    ({"needs": "SSH with a key"}, "needs"),
+    ({"short": "Anvil <b>"}, "short"),
+    ({"org": "Purdue [x](y)"}, "org"),
+])
+def test_the_manifest_refuses_what_it_could_not_publish(over, match):
+    with pytest.raises(manifest.ManifestError, match=match):
+        manifest.parse_manifest(_one(**over), registry=_registry())
+
+
+def test_the_manifest_takes_a_short_name_and_an_org_or_goes_without():
+    f = manifest.parse_manifest(_one(short="Anvil", org="Purdue"), registry=_registry())[0]
+    assert (f.short, f.org, dict(f.needs)) == ("Anvil", "Purdue", {
+        "facility": "Your Globus login linked to your ACCESS identity", "personal": "SSH with a key"})
+    f = manifest.parse_manifest(_one(needs={"facility": "  Spaces  around ", "personal": "x"}), registry=_registry())[0]
+    assert (f.short, f.org, f.needs["facility"]) == (None, None, "Spaces  around")
 
 
 def test_the_manifest_refuses_an_unknown_registry_id():
@@ -758,12 +1121,19 @@ def test_the_runner_never_names_anything_that_bills():
 
 MANIFEST_TEXT = """
 facilities:
-  - {id: anvil, name: Purdue Anvil, registry: anvil, routes: {facility: globus, personal: key}, levels: [connects]}
-  - {id: crux, name: ALCF Crux, registry: crux, routes: {facility: globus, personal: mfa}, levels: [connects]}
-  - {id: bee, name: Bee Cluster, registry: null, routes: {personal: key}, levels: [connects]}
-  - {id: mid, name: Mid Cluster, registry: null, routes: {personal: mfa}, levels: [connects]}
-  - {id: gone, name: Gone Cluster, registry: null, routes: {personal: key}, levels: [connects], paused: down for a move}
+  - {id: anvil, name: Purdue Anvil, short: Anvil, org: Purdue, registry: anvil,
+     routes: {facility: globus, personal: key}, levels: [connects],
+     needs: {facility: A project to charge and your Globus login, personal: A project to charge and an SSH key}}
+  - {id: crux, name: ALCF Crux, short: Crux, org: ALCF, registry: crux, routes: {facility: globus, personal: mfa},
+     levels: [connects], needs: {facility: Your Globus login, personal: Your passcode once in your own terminal}}
+  - {id: bee, name: Bee Cluster, registry: null, routes: {personal: key}, levels: [connects],
+     needs: {personal: An SSH key}}
+  - {id: mid, name: Mid Cluster, registry: null, routes: {personal: mfa}, levels: [connects],
+     needs: {personal: Your password once in your own terminal}}
+  - {id: gone, name: Gone Cluster, registry: null, routes: {personal: key}, levels: [connects], paused: down for a move,
+     needs: {personal: An SSH key}}
 """
+ANVIL_NEEDS = {"facility": "A project to charge and your Globus login", "personal": "A project to charge and an SSH key"}
 LOCAL_TEXT = """
 facilities:
   anvil: {accounts: {personal: cis999111}}
@@ -1031,15 +1401,28 @@ def test_one_sweep_end_to_end(sweep_world, capsys):
         "sign-in: not open after the sign-in round"
     assert docs["gone"]["routes"]["personal"]["connects"]["skipped"]["reason"] == "plan: paused"
 
-    badges = {p.stem: json.loads(p.read_text()) for p in (out / "badges").glob("*.json")}
-    assert badges["anvil-facility"]["message"] == "connects · 2026-12-11"
-    assert badges["anvil-personal"]["color"] == "brightgreen"
-    assert (badges["crux-facility"]["message"], badges["crux-facility"]["color"]) == ("failed · 2026-12-11", "red")
-    assert badges["crux-personal"]["message"] == "not yet run"
-    assert badges["bee-personal"]["color"] == "red" and badges["mid-personal"]["message"] == "not yet run"
+    # the manifest's facts travel in the documents, so STATUS.md and the tile need nothing else
+    assert (docs["anvil"]["short"], docs["anvil"]["org"], docs["anvil"]["needs"]) == ("Anvil", "Purdue", ANVIL_NEEDS)
+    assert (docs["bee"]["short"], docs["bee"]["org"]) == ("Bee Cluster", None)
+
+    # the tile: only the facility with a passing route (crux failed one and skipped the other; bee failed; mid not
+    # signed in; gone paused), both its marks fresh, one chevron lit; no badge JSON any more
+    assert not (out / "badges").exists()
+    pills = _pills((out / "tile.svg").read_text())
+    assert [p["name"] for p in pills] == ["Anvil"] and pills[0]["lit"] == 1
+    assert [(r, s) for r, s, _e in pills[0]["marks"]] == [("facility", "fresh"), ("personal", "fresh")]
+    page = (out / "STATUS.md").read_text()
+    assert [ln for ln in page.splitlines() if ln.startswith("## ")] == [
+        "## ALCF Crux", "## Bee Cluster", "## Gone Cluster", "## Mid Cluster", "## Purdue Anvil"]
+    assert "| Purdue's own endpoint (no SSH) | 2026-12-11 | ✓ connects |" in page
+    assert ("| ALCF's own endpoint (no SSH) | 2026-12-11 | ✕ connects failed | the check failed (connect: endpoint "
+            "offline) |") in page
+    assert "connect to Anvil" in page and f"- Purdue's own endpoint (no SSH): {ANVIL_NEEDS['facility']}." in page
 
     # every public file passes the allow-list, and nothing of the maintainer's (nor any raw text) is in it
-    assert _public().check_tree(out) == []
+    needs = {fid: dict(f.needs) for fid, f in ((f.id, f) for f in manifest.load_manifest(
+        w["tmp"] / "facilities.yaml", registry=_registry()))}
+    assert _public().check_tree(out, today=TODAY, needs=needs) == []
     for name, text in _files(out).items():
         for secret in SECRETS:
             assert secret.lower() not in text.lower(), (name, secret)
@@ -1056,11 +1439,11 @@ def test_one_sweep_end_to_end(sweep_world, capsys):
 
 
 @SWEEP
-def test_a_second_sweep_that_is_skipped_leaves_the_badges_as_they_were(sweep_world, monkeypatch):
+def test_a_second_sweep_that_is_skipped_leaves_the_tile_as_it_was(sweep_world, monkeypatch):
     w = sweep_world
     run.main(w["args"] + ["--only", "anvil"], ask=lambda p: "", clock=lambda: NOW)
     out = w["tmp"] / "results"
-    before = (out / "badges" / "anvil-personal.json").read_text()
+    before = (out / "tile.svg").read_text()
     # the next day the key login is refused: a sign-in problem, so `skipped`
     from hpc_bridge import server
     from hpc_bridge.models import ConnectFacilityResult
@@ -1072,7 +1455,8 @@ def test_a_second_sweep_that_is_skipped_leaves_the_badges_as_they_were(sweep_wor
 
     monkeypatch.setattr(server, "_connect_facility", refused)
     run.main(w["args"] + ["--only", "anvil"], ask=lambda p: "", clock=lambda: NOW + dt.timedelta(days=1))
-    assert (out / "badges" / "anvil-personal.json").read_text() == before
+    assert (out / "tile.svg").read_text() == before
+    assert "| your own endpoint over SSH | 2026-12-11 | ✓ connects |" in (out / "STATUS.md").read_text()
     doc = json.loads((out / "facilities" / "anvil.json").read_text())
     assert doc["routes"]["personal"]["connects"]["skipped"] == {"date": "2026-12-12", "sweep": "2026-12-12T09:30:00Z",
                                                                  "reason": "ssh: refused (sign-in)"}
@@ -1114,7 +1498,7 @@ def test_no_globus_login_stops_before_anything(sweep_world, monkeypatch, capsys)
 @SWEEP
 def test_a_kept_document_this_checkout_does_not_know_passes_through_unless_changed(sweep_world, capsys):
     """Review round 4, item 3: a document a newer checkout published (here, stage 2's evidence key `reconciled`) is
-    already public. One this run does not change passes through as origin has it, and STATUS.md and the badges render
+    already public. One this run does not change passes through as origin has it, and STATUS.md and the tile render
     only what this checkout knows; one this run would change must validate after the change, or the run refuses
     (this checkout is older); retiring one is allowed (a removal cannot leak)."""
     w = sweep_world
@@ -1126,11 +1510,11 @@ def test_a_kept_document_this_checkout_does_not_know_passes_through_unless_chang
     before = (out / "facilities" / "aurora.json").read_bytes()
     assert run.main(w["args"] + ["--only", "anvil"], ask=lambda p: "", clock=lambda: NOW) == 0
     assert (out / "facilities" / "aurora.json").read_bytes() == before        # as origin had it
-    assert "reconciled" not in (out / "STATUS.md").read_text()
-    assert not any("reconciled" in p.read_text() for p in (out / "badges").glob("*.json"))
-    assert json.loads((out / "badges" / "aurora-personal.json").read_text())["message"] == "runs · 2026-12-10"
-    assert _public().check_tree(out, origin=[aurora]) == []
-    assert _public().check_tree(out)   # strict without the origin it came from
+    assert "reconciled" not in (out / "STATUS.md").read_text() and "reconciled" not in (out / "tile.svg").read_text()
+    assert "| your own endpoint over SSH | 2026-12-10 | ✓ runs |" in (out / "STATUS.md").read_text()
+    assert {p["name"]: p["lit"] for p in _pills((out / "tile.svg").read_text())}["ALCF Aurora"] == 2
+    assert _public().check_tree(out, origin=[aurora], today=TODAY) == []
+    assert _public().check_tree(out, today=TODAY)   # strict without the origin it came from
     # a newer document this run WOULD change: bee's personal route has stage 2's key on its `runs` result
     docs = status.load_docs(out)
     bee = next(d for d in docs if d["id"] == "bee")
@@ -1144,7 +1528,34 @@ def test_a_kept_document_this_checkout_does_not_know_passes_through_unless_chang
     # ...and retiring the newer one is allowed
     assert run.main(w["args"][:-2] + ["--results", str(out), "--retire", "aurora"], ask=lambda p: "",
                     clock=lambda: NOW) == 0
-    assert not (out / "facilities" / "aurora.json").exists() and not (out / "badges" / "aurora-personal.json").exists()
+    assert not (out / "facilities" / "aurora.json").exists() and "ALCF Aurora" not in (out / "tile.svg").read_text()
+    assert "## ALCF Aurora" not in (out / "STATUS.md").read_text()
+
+
+@SWEEP
+def test_an_apply_brings_results_from_before_the_tile_up_to_date(sweep_world, capsys):
+    """What the branch holds before this change: schema-1 documents (no short name, org or needs) beside badge JSON
+    and the old matrix. An --apply (or any sweep) refreshes every manifest facility's document with the manifest's
+    facts, keeps its results, deletes the badges, and draws the tile and the new page; the allow-list passes it."""
+    w = sweep_world
+    out = w["tmp"] / "results"
+    old = {"schema": 1, "id": "anvil", "name": "Purdue Anvil", "order": 0, "levels": ["connects"],
+           "routes": {"facility": {"connects": _res("pass", "2026-12-10", "2026-12-10T09:00:00Z")}, "personal": {}}}
+    status.write_text(out / "facilities" / "anvil.json", status.dumps(old))
+    for b in ("anvil-facility", "anvil-personal"):
+        status.write_text(out / "badges" / f"{b}.json", "{}\n")
+    status.write_text(out / "STATUS.md", "# Facility status\n\n| Facility | Route | connects | runs | full |\n")
+    kept = w["tmp"] / "kept.json"
+    kept.write_text(json.dumps({"sweep": "2026-12-11T09:30:00Z", "records": []}))
+    assert run.main(w["args"] + ["--apply", str(kept)], ask=lambda p: pytest.fail("asked"), clock=lambda: NOW) == 0
+    anvil = json.loads((out / "facilities" / "anvil.json").read_text())
+    assert (anvil["schema"], anvil["short"], anvil["org"], anvil["needs"]) == (2, "Anvil", "Purdue", ANVIL_NEEDS)
+    assert anvil["routes"]["facility"]["connects"]["date"] == "2026-12-10"   # its result kept
+    assert not (out / "badges").exists()
+    assert [p["name"] for p in _pills((out / "tile.svg").read_text())] == ["Anvil"]
+    assert (out / "STATUS.md").read_text().startswith('<p align="center"><img src="tile.svg"')
+    assert _public().check_tree(out, today=TODAY, needs=run.manifest_needs(manifest.load_manifest(
+        w["tmp"] / "facilities.yaml", registry=_registry()))) == []
 
 
 @SWEEP
@@ -1639,14 +2050,17 @@ def test_a_commit_that_fails_keeps_the_results_and_apply_publishes_them_later(gi
     # the maintainer renamed it: a name of their own never reaches a commit message
     mine = w["tmp"] / "zqlocal-notes.json"
     mine.write_text(saved.read_text())
-    later = NOW + dt.timedelta(days=45)   # published 45 days on: the badges are coloured by TODAY, not the sweep's day
+    later = NOW + dt.timedelta(days=45)   # published 45 days on: the tile is drawn as of TODAY, not the sweep's day
     assert run.main(w["args"] + ["--apply", str(mine), "--push"], ask=lambda p: pytest.fail("asked"),
                     clock=lambda: later) == 0
     assert len(w["hpcb"].calls) == calls_before   # nothing run: only published
     pushed = json.loads(_git(w["repo"], "show", "origin/facility-status:facilities/anvil.json"))
     assert pushed["routes"]["personal"]["connects"]["result"] == "pass"
-    badge = json.loads(_git(w["repo"], "show", "origin/facility-status:badges/anvil-personal.json"))
-    assert (badge["message"], badge["color"]) == ("connects · 2026-12-11", "yellow")
+    pills = _pills(_git(w["repo"], "show", "origin/facility-status:tile.svg"))
+    assert [(r, s) for r, s, _e in pills[0]["marks"]] == [("facility", "aging"), ("personal", "aging")]
+    files = _git(w["repo"], "ls-tree", "-r", "--name-only", "origin/facility-status").split()
+    assert sorted(files) == ["README.md", "STATUS.md", "facilities/anvil.json", "facilities/bee.json",
+                             "facilities/crux.json", "facilities/gone.json", "facilities/mid.json", "tile.svg"]
     subject = _git(w["repo"], "log", "-1", "--format=%s", "origin/facility-status")
     assert "2026-12-11T09:30:00Z" in subject and "zqlocal" not in subject and ".json" not in subject
 
@@ -1715,11 +2129,20 @@ def test_a_push_that_needs_authentication_fails_fast_and_says_how_to_publish_lat
 
 
 @SWEEP
-def test_retire_removes_a_route_or_a_facility_on_purpose_and_dry_run_says_what(git_world, capsys):
-    """The one way a route or a facility leaves the branch (review round 3, item 2): its results, its document and
-    its badges go; nothing else changes; --dry-run only says what would."""
+def test_retire_removes_a_route_or_a_facility_on_purpose_and_dry_run_says_what(git_world, tmp_path, capsys):
+    """The one way a route or a facility leaves the branch (review round 3, item 2): its results and its document go,
+    the tile and STATUS.md are redrawn without it; nothing else changes; --dry-run only says what would. A badge
+    JSON still on the branch from before the tile goes with the rebuild too."""
     w = git_world
     assert run.main(w["args"] + ["--only", "anvil,bee", "--push"], ask=lambda p: "", clock=lambda: NOW) == 1
+    other = tmp_path / "other"   # a badge from before the tile, still on origin
+    subprocess.run(["git", "clone", "-q", "-b", "facility-status", str(tmp_path / "origin.git"), str(other)],
+                   check=True)
+    status.write_text(other / "badges" / "anvil-facility.json", "{}\n")
+    _git(other, "add", "-A")
+    _git(other, "commit", "-qm", "an old badge")
+    _git(other, "push", "-q", "origin", "facility-status")
+    _git(w["repo"], "fetch", "-q", "origin")
 
     def files():
         return set(_git(w["repo"], "ls-tree", "-r", "--name-only", "origin/facility-status").split())
@@ -1733,9 +2156,19 @@ def test_retire_removes_a_route_or_a_facility_on_purpose_and_dry_run_says_what(g
     assert run.main(w["args"] + ["--retire", "anvil:facility", "--retire", "bee", "--push"],
                     ask=lambda p: pytest.fail("asked"), clock=lambda: NOW) == 0
     after = files()
-    assert before - after == {"badges/anvil-facility.json", "badges/bee-personal.json", "facilities/bee.json"}
+    assert before - after == {"badges/anvil-facility.json", "facilities/bee.json"}
+    assert after >= {"tile.svg", "STATUS.md", "README.md"}
     anvil = json.loads(_git(w["repo"], "show", "origin/facility-status:facilities/anvil.json"))
     assert list(anvil["routes"]) == ["personal"] and anvil["routes"]["personal"]["connects"]["result"] == "pass"
+    # review of the tile: the retired route's needs line goes with it, so the branch passes its own check alone
+    assert "facility" not in anvil.get("needs", {}), anvil.get("needs")
+    fresh = tmp_path / "fresh"
+    subprocess.run(["git", "clone", "-q", "-b", "facility-status", str(tmp_path / "origin.git"), str(fresh)],
+                   check=True)
+    assert _public().check_tree(fresh, today=NOW.date()) == [], _public().check_tree(fresh, today=NOW.date())
+    pills = _pills(_git(w["repo"], "show", "origin/facility-status:tile.svg"))
+    assert [(p["name"], [r for r, _s, _e in p["marks"]]) for p in pills] == [("Anvil", ["personal"])]
+    assert "## Bee Cluster" not in _git(w["repo"], "show", "origin/facility-status:STATUS.md")
     assert "retire" in _git(w["repo"], "log", "-1", "--format=%s", "origin/facility-status")
     for unknown in ("nosuch", "anvil:nosuch", "anvil:facility"):   # the last: gone already
         assert run.main(w["args"] + ["--retire", unknown], ask=lambda p: "", clock=lambda: NOW) == 2, unknown
@@ -1813,7 +2246,7 @@ def test_a_sweep_commits_on_top_of_whatever_origin_has_and_never_forces(git_worl
     assert show("crux")["routes"]["facility"]["connects"]["sweep"] == "2026-12-11T10:00:00Z"   # origin's
     assert show("bee")["routes"]["personal"] == {}                                              # not pushed: aside
     assert show("anvil")["routes"]["personal"]["connects"]["sweep"] == "2026-12-11T11:30:00Z"  # this one
-    assert _public().check_tree(w["tmp"] / "root" / "facility-status") == []
+    assert _public().check_tree(w["tmp"] / "root" / "facility-status", today=TODAY) == []
     # the set-aside sweep, back by an explicit --apply of its kept results
     kept = w["tmp"] / "root" / "results" / "2026-12-11T10-30-00Z.json"
     assert run.main(w["args"] + ["--apply", str(kept), "--push"], ask=lambda p: "", clock=lambda: t3) == 0
@@ -1839,8 +2272,9 @@ def test_a_result_removed_on_origin_stays_removed(git_world, tmp_path):
                     clock=lambda: NOW + dt.timedelta(hours=1)) == 0
     pushed = json.loads(_git(w["repo"], "show", "origin/facility-status:facilities/bee.json"))
     assert pushed["routes"]["personal"] == {}
-    badge = json.loads(_git(w["repo"], "show", "origin/facility-status:badges/bee-personal.json"))
-    assert badge["message"] == "not yet run"
+    page = _git(w["repo"], "show", "origin/facility-status:STATUS.md")
+    assert "| your own endpoint over SSH | — | not checked yet | — |" in page.split("## Bee Cluster")[1]
+    assert [p["name"] for p in _pills(_git(w["repo"], "show", "origin/facility-status:tile.svg"))] == ["Anvil"]
 
 
 def test_only_the_runners_own_worktree_registration_is_touched(git_repo, tmp_path):
@@ -1872,16 +2306,20 @@ def test_the_daily_recolour_workflow():
     assert "secrets." not in text and "--force" not in text and " -f " not in text   # the default token; no force
 
 
-def test_every_readme_badge_is_a_manifest_route():
-    """The README lists only the routes whose check has passed (the maintainer, 2026-12-11: "the badges for facilities
-    that are known good"); a route joins once a sweep passes it. So every badge it shows is a manifest route — never a
-    typo or a retired one — and the table is not empty; the manifest may hold more than it shows."""
-    import re
-
+def test_the_readme_heads_with_the_tile_and_one_link_to_the_status_page():
+    """The tile replaces the wordmark and the badges (L33): drawn by the runner on facility-status, it shows the
+    facilities known good itself, so the README names none and needs no edit when one joins. One link, to the status
+    page, from the tile and from a small "what these mean" under it."""
     readme = (REPO / "README.md").read_text()
-    shown = re.findall(r"facility-status/badges/([a-z0-9-]+)\.json", readme)
-    facilities = manifest.load_manifest(manifest.MANIFEST, registry=_registry())
-    routes = {f"{f.id}-{r.name}" for f in facilities for r in f.routes}
-    assert shown and len(shown) == len(set(shown)), shown          # each route once
-    assert set(shown) <= routes, set(shown) - routes
-    assert "facility-status/STATUS.md" in readme
+    tile_url = "https://raw.githubusercontent.com/globus-labs/hpc-bridge/facility-status/tile.svg"
+    page = "https://github.com/globus-labs/hpc-bridge/blob/facility-status/STATUS.md"
+    head = readme.split("<p align=\"center\"><b>")[0]   # the top, before the tagline
+    img = re.search(r'<a href="([^"]+)"><img src="([^"]+)"([^>]*)></a>', head)
+    assert img and (img[1], img[2]) == (page, tile_url)
+    assert 'alt="hpc-bridge: the HPC facilities it has been tested on — click for details"' in img[3]
+    assert 600 <= int(re.search(r'width="(\d+)"', img[3])[1]) <= 680
+    assert re.search(rf'<a href="{re.escape(page)}">[Ww]hat these mean</a>', head)
+    assert head.lstrip().startswith('<p align="center">')
+    assert set(re.findall(r"https://[^\s\"')]*facility-status[^\s\"')]*", readme)) == {tile_url, page}
+    assert "shields.io" not in readme and "/badges/" not in readme and "Where it runs" not in readme
+    assert "docs/media/wordmark.png" not in readme

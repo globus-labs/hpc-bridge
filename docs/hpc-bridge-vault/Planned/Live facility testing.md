@@ -1,7 +1,7 @@
-# Live facility testing and README badges
+# Live facility testing and the README tile
 
 > [!abstract] In one line
-> A scripted runner (no model) checks hpc-bridge on every facility the maintainer can reach, at three levels: connects, runs, full. It records each result with its date, and the README shows one badge per facility route, so a reader can see what works where and how recently it was proven. Decided 2026-12-08 (maintainer). **Stage 1 built 2026-12-11** (branch `feat/live-facility-badges`): the free part — the manifest, the sign-in round, `connects` on both routes, the results and badges on `facility-status`, the daily re-colour, the README table ([[#Stage 1 as built]]). `runs` and `full` (billed) are stage 2. It follows [[Facility routes]].
+> A scripted runner (no model) checks hpc-bridge on every facility the maintainer can reach, at three levels: connects, runs, full. It records each result with its date, and the README opens with a tile the runner draws — hpc-bridge's wordmark over one pill per facility known good, each route's mark showing how recently it was proven — linked to a status page, so a reader can see what works where. Decided 2026-12-08 (maintainer). **Stage 1 built 2026-12-11** (branch `feat/live-facility-badges`): the free part — the manifest, the sign-in round, `connects` on both routes, the results on `facility-status`, the daily redraw ([[#Stage 1 as built]]). **The tile replaced the per-route badges on 2026-12-12** (L33; branch `feat/facility-tile`). `runs` and `full` (billed) are stage 2. It follows [[Facility routes]].
 
 ## Why
 
@@ -9,14 +9,14 @@ Only real facilities find some bugs. Two ad-hoc Anvil sessions (2026-11) found e
 
 ## Decisions (maintainer)
 
-- **L1. Every facility the maintainer can reach gets a badge** (2026-12-08). The table below lists them; Stampede3 is added once its account clears.
+- **L1. Every facility the maintainer can reach gets a badge** (2026-12-08; a pill on the tile since L33, once a route passes). The table below lists them; Stampede3 is added once its account clears.
 - **L2. A badge shows the level reached and the date, per route** (2026-12-08). The levels:
   - **connects** (free): sign-in; the endpoint comes up; on the personal route, login-node commands answer.
   - **runs** (billed, small): one block runs a command, and the spend is reconciled with the scheduler's own record.
   - **full** (billed, personal route): Jobs, a campaign and a swarm.
 
-  Colour: green if passed within 30 days, yellow within 90, grey if older, red if the last run failed. "Skipped" (not signed in) never turns a badge red.
-- **L3. Results live on a `facility-status` branch that is never merged** (2026-12-08). It holds one JSON file per facility plus the badges' JSON. The README's badges read it, so a sweep needs no PR.
+  Colour: green if passed within 30 days, yellow within 90, grey if older, red if the last run failed. "Skipped" (not signed in) never turns a badge red. (Since L33 the same four states are the tile's marks, in shape as well as colour.)
+- **L3. Results live on a `facility-status` branch that is never merged** (2026-12-08). It holds one JSON file per facility plus what is drawn from them (the badges' JSON until L33; the tile and STATUS.md). The README reads it, so a sweep needs no PR.
 - **L4. The maintainer starts a sweep, with one sign-in round** (2026-12-08). The runner lists the facilities whose MFA connection is not open, and the maintainer signs in to each once, in their own terminal (24 h connections). Then it runs without them. It never handles a password or one-time code ([[MFA and interactive SSH auth]]).
 - **L5. A standing budget** (2026-11-30): at most 2 SU or node-hours per run and 20 per month per facility, GPU opt-in, every run reporting its spend. The runner enforces it.
 - **L6. What each facility charges is the maintainer's to set** (2026-09-04, 2026-11-30, 2026-12-08). The runner reads
@@ -27,12 +27,14 @@ Only real facilities find some bugs. Two ad-hoc Anvil sessions (2026-11) found e
 - **L8. Every live finding becomes a hermetic or fake-cluster test,** so the live suite stays small.
 - **L9. The runner lives in a top-level `live/`** (2026-12-11), beside `src/`; the paid live-agent tier `agentic/`
   stays separate (L7). In stage 2 it absorbs `agentic/registry_reprove.py`.
-- **L10. The badges are in the main README and point at files on `facility-status`** (2026-12-11). The README's table
-  is written once, on `main`; a sweep commits to `facility-status` only. A badge is
+- **L10. The badges are in the main README and point at files on `facility-status`** (2026-12-11; the badges
+  superseded by the tile, L33, which keeps the rule: written once on `main`, drawn on `facility-status`). The README's
+  table is written once, on `main`; a sweep commits to `facility-status` only. A badge was
   `[![Crux personal](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/globus-labs/hpc-bridge/facility-status/badges/crux-personal.json)](https://github.com/globus-labs/hpc-bridge/blob/facility-status/STATUS.md)`.
 - **L11. `facility-status` is an orphan branch** (no code history), worked on in its own worktree that the runner
   creates, never the main checkout (2026-12-11).
-- **L12. Re-colour daily** (2026-12-11). A badge's colour depends on its result's age: `brightgreen` for a pass within
+- **L12. Re-colour daily** (2026-12-11; since L33 it redraws the tile, whose marks age the same way, and the badge
+  text below is gone). A badge's colour depends on its result's age: `brightgreen` for a pass within
   30 days, `yellow` within 90, `lightgrey` when older; `red` when the last run failed; a `skipped` run never changes
   it (the result before it stands); a route never run is grey "not yet run". So that the colour stays true without a
   sweep, a stdlib-only `live/recolour.py` recomputes every badge from the per-facility results by date, and a
@@ -151,6 +153,28 @@ From the third review (2026-12-11):
   with the exact `python -m live.run --apply <file> --push` for each; a `--push` run (sweep or `--apply`) says it at
   its start too.
 
+From the design review of the README's presentation (2026-12-12; the maintainer chose boards D and E of the design
+canvas, and its encoding board):
+- **L33. The tile replaces the badges; one link, to the status page** (maintainer, 2026-12-12). The README's wordmark
+  and its "Where it runs" table of shields badges give way to one image the runner draws, `tile.svg` on
+  `facility-status` ([[#The README tile]]), linked to `STATUS.md` there ([[#The status page]]), with a small "What
+  these mean" link under it to the same page. The tile names the facilities known good itself, so the README names
+  none and needs no edit when one joins. The badge JSON is no longer generated; a rebuild (a sweep's, an `--apply`'s,
+  a `--retire`'s or the daily redraw's) deletes the old `badges/`, and the allow-list refuses a badge file. Decided
+  with it:
+  - *the facilities shown:* those with at least one route passing (L1's "known good"), in the manifest's order; a
+    stale pass is shown (hollow), a route whose last check failed is a ✕ beside a passing one;
+  - *the documents carry what the page shows* (schema 2): the manifest's short name (`short`: the pill, `connect to
+    <short>`), `org` (who runs a facility's own endpoint: "<org>'s own endpoint", else "the facility's own
+    endpoint"; a field, not derived from the name) and each route's needs line, copied at every sweep, so the tile
+    and the page are drawn from the branch alone and the daily redraw needs neither the registry nor the manifest;
+  - *the needs lines are reviewed text:* one line per route in `live/facilities.yaml`, public facts only (from the
+    registry entries' `account_hint` and `auth_method` and the user docs), one line with no markup, address, path or
+    link (`public.NEEDS`); given the manifest, `check_tree` publishes none but the manifest's own. A facility route's
+    line names the project to charge too (an account is required there as well);
+  - *the page:* one row per route and level decided (so each date is that level's own), skips not shown (they change
+    nothing), the key extended to every mark state, no h1 (the tile heads it).
+
 ## The facilities
 
 | Facility | Routes | Charges | Levels | Sign-in |
@@ -177,7 +201,9 @@ Facilities without a registry entry (now ACES, Bridges-2, Midway3) are tested as
 
 ### The facility list (manifest)
 Two YAML files beside the runner (as built, 2026-12-11):
-- **`live/facilities.yaml`, committed: public facts only.** Per facility: an id (the badge's name), a display name, the
+- **`live/facilities.yaml`, committed: public facts only.** Per facility: an id (its document's name), a display name,
+  a short name (`short`: the tile's pill, `connect to <short>`), the organisation that runs its own endpoint (`org`),
+  one needs line per route (`needs`: STATUS.md's "You need", L33), the
   registry id (or null for a brought cluster, whose routes are `personal` only), the routes with their sign-in kind
   (`globus` for a facility route; `key` or `mfa` for a personal one), the levels that apply, and at most the public
   login host; optionally `paused` (a reason: every sweep records it as skipped) and, for a brought cluster,
@@ -211,10 +237,47 @@ The cheapest partition and size for `runs` come with stage 2.
      - `submit_job` (a tiny job), `open_campaign` (two rows, drain), then a one-node swarm with one command;
      - each is stopped and checked to have left the queue.
 3. **Results.**
-   - One JSON file per facility on `facility-status`, in its own worktree, never the main checkout. Per route and level it records: result, date, hpc-bridge version, spend, and a short reason.
-   - Shields.io endpoint JSON per route, under `badges/`.
-   - A `STATUS.md` matrix: facility × level × route, each cell with its date.
+   - One JSON file per facility on `facility-status`, in its own worktree, never the main checkout. Per route and level it records: result, date, hpc-bridge version, spend, and a short reason; beside them, the manifest's short name, `org` and needs lines (L33).
+   - `tile.svg`, the README's tile ([[#The README tile]]), drawn as seen that day.
+   - `STATUS.md`, the status page ([[#The status page]]).
    - Committed, then pushed at the end of the sweep the maintainer started.
+
+### The README tile
+The README opens with one image, `https://raw.githubusercontent.com/globus-labs/hpc-bridge/facility-status/tile.svg`
+(width 640, centred, static alt text "hpc-bridge: the HPC facilities it has been tested on — click for details"),
+linked to `STATUS.md` on the status branch, with a small "What these mean" link under it to the same page (L33). It
+replaces both the wordmark image and the "Where it runs" table. The tile (`live/tile.py`, drawn by
+`status.render_tile`; stdlib only, as the daily redraw needs) is the design's board D in the wordmark's brand
+(`docs/media/wordmark.html`): the navy tile (`#10233a`, a faint white edge, radius 18) with the chevron, `hpc-bridge`
+and the block cursor on top, then one pill (`#18324f`, radius 8) per facility with at least one route passing, in the
+manifest's order, flowing in centred rows as full as the tile's width allows. A pill holds:
+- three depth chevrons: the deepest level any of its routes passed lit in the accent (`#56d0d6`), the rest dim
+  (`#2b4560`);
+- the facility's short name, semibold monospace;
+- one mark per route: a dot for the facility route, a block cursor for the personal one, each in its route's state —
+  solid accent for a pass within 30 days, solid `#2e7f86` within 90, hollow (1.5 px `#7d8da0`) when older, a coral
+  `#ff7b72` ✕ when the last check failed, a dashed `#5b6f86` outline when not checked yet. Shape changes as well as
+  colour; a skipped run changes nothing (L2).
+
+System fonts only (`ui-monospace, 'SF Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace`): every text run's width
+is fixed (`textLength`, `lengthAdjust="spacingAndGlyphs"`, 0.6 em a glyph) and the layout computed from those widths,
+so no OS's font can make it overflow. `role="img"`, and a `<title>` and `aria-label` that say each facility and each
+route's state in words (no dates, so the tile changes only when a state does). No external reference, script or
+foreignObject. The allow-list requires `tile.svg` to be exactly what the documents draw as seen that day.
+
+### The status page
+`STATUS.md` on `facility-status` (board E; GitHub Markdown only, drawn by `status.render_status` from the documents
+alone, with no date of today in it, so it changes only with the results):
+- the tile (`tile.svg`, a relative path, width 600) and a one-line key: the chevrons, the dot, the cursor and each
+  mark state;
+- one section per facility, A to Z by name (no h1: the tile heads the page): a heading; a table — Way in ("<org>'s
+  own endpoint (no SSH)", or "the facility's own endpoint (no SSH)" without an `org`; "your own endpoint over SSH") /
+  Checked / Result / What that proved — with one row per route and level decided (a route with none: "not checked
+  yet"), what a level proved in plain words (connects on a facility route: "attached to the facility's endpoint and
+  let go"; on a personal route: "set up on a login node, ran commands there, left nothing running"; a failure: "the
+  check failed (<step>: <kind>)"); "Try it", a code block `connect to <short>`; "You need", each route's line from the
+  manifest; "Not checked yet", the levels above the deepest passed. Skips are not shown (L2: they change nothing);
+- a footer naming the hpc-bridge version of the latest results and linking here.
 
 ### Rails
 - Spend stays inside L5 and L6. A wait whose estimate passes the run's walltime is `skipped`, not billed.
@@ -222,23 +285,16 @@ The cheapest partition and size for `runs` come with stage 2.
 - The runner's own state directory, never `~/.hpc-bridge` (`HPC_BRIDGE_STATE_DIR`). SSH reuses the maintainer's connections through their `~/.ssh/config`.
 - A failure leaves its evidence: the step, hpc-bridge's answer, and the job id, in the facility's JSON.
 
-### The README
-A "Where it runs" table, one row per facility, with one badge per route — only the facilities and routes whose check
-has passed (the maintainer, 2026-12-11: "the badges for facilities that are known good"); a route is added to the table
-once a sweep passes it, while every facility in the manifest is still swept:
-
-```
-![Anvil personal](https://img.shields.io/endpoint?url=<raw facility-status/badges/anvil-personal.json>)
-```
-
-Each badge links to `STATUS.md` on the status branch. The badge text is the route, the level and the date: label
-`personal`, message `full · 2026-12-12` (L12).
+### The README, until 2026-12-12
+A "Where it runs" table, one row per facility, with one shields badge per route (`badges/<id>-<route>.json` on the
+branch: label the route, message `<level> · <date>`) — only the facilities and routes whose check had passed (the
+maintainer, 2026-12-11: "the badges for facilities that are known good"). The tile replaced it (L33).
 
 ## Stage 1 as built (2026-12-11)
 
 `live/` (L9): `run.py` (the CLI and the sweep), `manifest.py`, `signin.py`, `connects.py`, `scrub.py` (the local
-log's), `branch.py`, and the stdlib-only `status.py` (the results format, badges and STATUS.md), `public.py` (the
-allow-list, L14) and `recolour.py`. Tests: `tests/test_live_runner.py` (hermetic, in the unit tier): the end-to-end
+log's), `branch.py`, and the stdlib-only `status.py` (the results format, the tile's states and STATUS.md), `tile.py`
+(the tile's SVG, since L33), `public.py` (the allow-list, L14) and `recolour.py`. Tests: `tests/test_live_runner.py` (hermetic, in the unit tier): the end-to-end
 sweep runs behind runtime guards on every server entry point it can reach (L18), and a source scan fails if anything
 in `live/` names a billed call (`shape="compute"`, `confirm_spend`, `ensure_endpoint_up`, `submit_job`, `run_batch`,
 `open_campaign`, `open_swarm`, `export_handoff`).
@@ -275,8 +331,8 @@ in `live/` names a billed call (`shape="compute"`, `confirm_spend`, `ensure_endp
   - *Stop or teardown:* `stop_endpoint` leaves the manager running on the login node (by design); `teardown_endpoint`
     stops and deletes it, and (since #321) never closes the shared master it borrowed.
 - **Privacy (L14):** the public files are built from the allow-list alone and checked against it, file by file, before
-  every commit: a facility document's every field, each badge's, and STATUS.md and README.md as drawn from them; any
-  other file is refused. The first build scrubbed raw text into the reasons, and the review found what a scrub misses
+  every commit: a facility document's every field (a needs line the manifest's own, L33), and the tile, STATUS.md and
+  README.md as drawn from them; any other file is refused, an old badge's JSON included. The first build scrubbed raw text into the reasons, and the review found what a scrub misses
   (an address before a full stop, compressed IPv6, an account the local file does not list, a login joined with `_`).
   The scrub now serves the local log and the terminal only: the maintainer's login names (local, and each host's and
   its ProxyJump's from `ssh -G`), the accounts and hosts in the local file, the accounts an allocation listing showed,
