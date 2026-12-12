@@ -7,6 +7,7 @@
 | Way in | Checked | Result | What that proved |
 |---|---|---|---|
 | your own endpoint over SSH | 2026-12-12 | ✓ connects | set up on a login node, ran commands there, left nothing running |
+| your own endpoint over SSH | 2026-12-12 | ✓ runs | started a small billed block, ran a command on a compute node, and the scheduler's own record of its cost stayed within what hpc-bridge said it could cost (0.0273 node-hours) |
 
 **Try it.** Ask your agent:
 
@@ -16,14 +17,16 @@ connect to Aurora
 
 **You need:** An ALCF account and a project with an Aurora allocation to charge; your MobilePASS+ passcode, once, in your own terminal.
 
-**Not checked yet:** a billed block (runs) · jobs, campaigns and swarms (full).
+**Not checked yet:** jobs, campaigns and swarms (full).
 
 ## ALCF Crux
 
 | Way in | Checked | Result | What that proved |
 |---|---|---|---|
 | ALCF's own endpoint (no SSH) | 2026-12-12 | ✓ connects | attached to the facility's endpoint and let go |
+| ALCF's own endpoint (no SSH) | 2026-12-12 | ✓ runs | started a small billed block, ran a command on a compute node, and the scheduler's own record of its cost stayed within what hpc-bridge said it could cost (0.0706 node-hours) |
 | your own endpoint over SSH | 2026-12-12 | ✓ connects | set up on a login node, ran commands there, left nothing running |
+| your own endpoint over SSH | 2026-12-12 | ✓ runs | started a small billed block, ran a command on a compute node, and the scheduler's own record of its cost stayed within what hpc-bridge said it could cost (0.0117 node-hours) |
 
 **Try it.** Ask your agent:
 
@@ -36,14 +39,16 @@ connect to Crux
 - ALCF's own endpoint (no SSH): An ALCF project to charge; your Globus login linked to your ALCF account.
 - Your own endpoint over SSH: An ALCF account and a project to charge; your MobilePASS+ passcode, once, in your own terminal.
 
-**Not checked yet:** a billed block (runs) · jobs, campaigns and swarms (full).
+**Not checked yet:** jobs, campaigns and swarms (full).
 
 ## ALCF Polaris
 
 | Way in | Checked | Result | What that proved |
 |---|---|---|---|
 | ALCF's own endpoint (no SSH) | 2026-12-12 | ✓ connects | attached to the facility's endpoint and let go |
+| ALCF's own endpoint (no SSH) | 2026-12-12 | ✓ runs | started a small billed block, ran a command on a compute node, and the scheduler's own record of its cost stayed within what hpc-bridge said it could cost (0.0759 node-hours) |
 | your own endpoint over SSH | 2026-12-12 | ✓ connects | set up on a login node, ran commands there, left nothing running |
+| your own endpoint over SSH | 2026-12-12 | ✕ runs failed | the check failed (connect: not up within 15 min) |
 
 **Try it.** Ask your agent:
 
@@ -56,13 +61,14 @@ connect to Polaris
 - ALCF's own endpoint (no SSH): An ALCF project to charge; your Globus login linked to your ALCF account.
 - Your own endpoint over SSH: An ALCF account and a project to charge; your MobilePASS+ passcode, once, in your own terminal.
 
-**Not checked yet:** a billed block (runs) · jobs, campaigns and swarms (full).
+**Not checked yet:** jobs, campaigns and swarms (full).
 
 ## ALCF Sophia
 
 | Way in | Checked | Result | What that proved |
 |---|---|---|---|
 | your own endpoint over SSH | 2026-12-12 | ✓ connects | set up on a login node, ran commands there, left nothing running |
+| your own endpoint over SSH | 2026-12-12 | ✓ runs | started a small billed block, ran a command on a compute node, and the scheduler's own record of its cost stayed within what hpc-bridge said it could cost (0.01 node-hours) |
 
 **Try it.** Ask your agent:
 
@@ -72,14 +78,14 @@ connect to Sophia
 
 **You need:** An ALCF account and a project to charge; your MobilePASS+ passcode, once, in your own terminal.
 
-**Not checked yet:** a billed block (runs) · jobs, campaigns and swarms (full).
+**Not checked yet:** jobs, campaigns and swarms (full).
 
 ## NCSA Delta
 
 | Way in | Checked | Result | What that proved |
 |---|---|---|---|
-| NCSA's own endpoint (no SSH) | 2026-12-11 | ✓ connects | attached to the facility's endpoint and let go |
-| your own endpoint over SSH | 2026-12-11 | ✓ connects | set up on a login node, ran commands there, left nothing running |
+| NCSA's own endpoint (no SSH) | 2026-12-12 | ✓ connects | attached to the facility's endpoint and let go |
+| your own endpoint over SSH | 2026-12-12 | ✓ connects | set up on a login node, ran commands there, left nothing running |
 
 **Try it.** Ask your agent:
 
@@ -98,7 +104,8 @@ connect to Delta
 
 | Way in | Checked | Result | What that proved |
 |---|---|---|---|
-| your own endpoint over SSH | 2026-12-11 | ✓ connects | set up on a login node, ran commands there, left nothing running |
+| your own endpoint over SSH | 2026-12-12 | ✓ connects | set up on a login node, ran commands there, left nothing running |
+| your own endpoint over SSH | 2026-12-12 | ✓ runs | started a small billed block, ran a command on a compute node, and the scheduler's own record of its cost stayed within what hpc-bridge said it could cost (0.0095 GPU-hours) |
 
 **Try it.** Ask your agent:
 
@@ -108,13 +115,14 @@ connect to DeltaAI
 
 **You need:** An NCSA project code for a DeltaAI allocation to charge; your NCSA password and Duo, once, in your own terminal.
 
-**Not checked yet:** a billed block (runs) · jobs, campaigns and swarms (full).
+**Not checked yet:** jobs, campaigns and swarms (full).
 
 ## NERSC Perlmutter
 
 | Way in | Checked | Result | What that proved |
 |---|---|---|---|
 | your own endpoint over SSH | 2026-12-12 | ✓ connects | set up on a login node, ran commands there, left nothing running |
+| your own endpoint over SSH | 2026-12-12 | ✓ runs | started a small billed block, ran a command on a compute node, and the scheduler's own record of its cost stayed within what hpc-bridge said it could cost (0.0284 node-hours) |
 
 **Try it.** Ask your agent:
 
@@ -124,7 +132,7 @@ connect to Perlmutter
 
 **You need:** A NERSC project with a GPU allocation to charge; your NERSC password and a one-time code, once, in your own terminal.
 
-**Not checked yet:** a billed block (runs) · jobs, campaigns and swarms (full).
+**Not checked yet:** jobs, campaigns and swarms (full).
 
 ## PSC Bridges-2 RM
 
@@ -146,8 +154,10 @@ connect to Bridges-2
 
 | Way in | Checked | Result | What that proved |
 |---|---|---|---|
-| Purdue's own endpoint (no SSH) | 2026-12-11 | ✓ connects | attached to the facility's endpoint and let go |
-| your own endpoint over SSH | 2026-12-11 | ✓ connects | set up on a login node, ran commands there, left nothing running |
+| Purdue's own endpoint (no SSH) | 2026-12-12 | ✓ connects | attached to the facility's endpoint and let go |
+| Purdue's own endpoint (no SSH) | 2026-12-12 | ✓ runs | started a small billed block, ran a command on a compute node, and the scheduler's own record of its cost stayed within what hpc-bridge said it could cost (0.0384 SU) |
+| your own endpoint over SSH | 2026-12-12 | ✓ connects | set up on a login node, ran commands there, left nothing running |
+| your own endpoint over SSH | 2026-12-12 | ✓ runs | started a small billed block, ran a command on a compute node, and the scheduler's own record of its cost stayed within what hpc-bridge said it could cost (0.0125 SU) |
 
 **Try it.** Ask your agent:
 
@@ -160,7 +170,7 @@ connect to Anvil
 - Purdue's own endpoint (no SSH): An ACCESS project on Anvil to charge; your Globus login linked to your ACCESS identity.
 - Your own endpoint over SSH: An ACCESS project on Anvil to charge; SSH to Anvil with a key.
 
-**Not checked yet:** a billed block (runs) · jobs, campaigns and swarms (full).
+**Not checked yet:** jobs, campaigns and swarms (full).
 
 ## SDSC Expanse
 
@@ -199,6 +209,7 @@ connect to ACES
 | Way in | Checked | Result | What that proved |
 |---|---|---|---|
 | your own endpoint over SSH | 2026-12-12 | ✓ connects | set up on a login node, ran commands there, left nothing running |
+| your own endpoint over SSH | 2026-12-12 | ✓ runs | started a small billed block, ran a command on a compute node, and the scheduler's own record of its cost stayed within what hpc-bridge said it could cost (0.0028 SU) |
 
 **Try it.** Ask your agent:
 
@@ -208,7 +219,7 @@ connect to Midway3
 
 **You need:** An RCC allocation to charge; your password and Duo, once, in your own terminal; it is brought as your own cluster: give the agent midway3.rcc.uchicago.edu and confirm the settings it finds.
 
-**Not checked yet:** a billed block (runs) · jobs, campaigns and swarms (full).
+**Not checked yet:** jobs, campaigns and swarms (full).
 
 ---
 

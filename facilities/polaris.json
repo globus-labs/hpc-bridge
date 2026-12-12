@@ -15,7 +15,7 @@
   "routes": {
     "facility": {
       "connects": {
-        "commit": "1216bbc",
+        "commit": "880b6e5",
         "date": "2026-12-12",
         "evidence": {
           "detach": "down",
@@ -24,16 +24,35 @@
         "reason": "attached; detached",
         "result": "pass",
         "spend": 0,
-        "sweep": "2026-12-12T03:28:36Z",
+        "sweep": "2026-12-12T19:14:01Z",
+        "version": "0.1.35"
+      },
+      "runs": {
+        "commit": "880b6e5",
+        "date": "2026-12-12",
+        "evidence": {
+          "block": "up",
+          "cpus": 16,
+          "detach": "down",
+          "gap": 0.0996,
+          "meter": 0.1755,
+          "reconciled": true,
+          "release": "draining",
+          "step": "accounting",
+          "unit": "node-hours"
+        },
+        "reason": "runs: ran a command; spend reconciled",
+        "result": "pass",
+        "spend": 0.0759,
+        "sweep": "2026-12-12T19:14:01Z",
         "version": "0.1.35"
       }
     },
     "personal": {
       "connects": {
-        "commit": "1216bbc",
+        "commit": "880b6e5",
         "date": "2026-12-12",
         "evidence": {
-          "endpoint": "4.18.0",
           "phase": "needs_account",
           "python": "3.13.18",
           "queues": 27,
@@ -44,7 +63,20 @@
         "reason": "login node up; login commands answered; torn down",
         "result": "pass",
         "spend": 0,
-        "sweep": "2026-12-12T03:28:36Z",
+        "sweep": "2026-12-12T19:14:01Z",
+        "version": "0.1.35"
+      },
+      "runs": {
+        "commit": "880b6e5",
+        "date": "2026-12-12",
+        "evidence": {
+          "step": "connect",
+          "teardown": "down"
+        },
+        "reason": "connect: not up within 15 min",
+        "result": "failed",
+        "spend": 0,
+        "sweep": "2026-12-12T19:14:01Z",
         "version": "0.1.35"
       }
     }

@@ -15,7 +15,7 @@
   "routes": {
     "facility": {
       "connects": {
-        "commit": "b7da423",
+        "commit": "880b6e5",
         "date": "2026-12-12",
         "evidence": {
           "detach": "down",
@@ -24,13 +24,33 @@
         "reason": "attached; detached",
         "result": "pass",
         "spend": 0,
-        "sweep": "2026-12-12T03:00:30Z",
+        "sweep": "2026-12-12T19:14:01Z",
+        "version": "0.1.35"
+      },
+      "runs": {
+        "commit": "880b6e5",
+        "date": "2026-12-12",
+        "evidence": {
+          "block": "up",
+          "cpus": 256,
+          "detach": "down",
+          "gap": 0.1053,
+          "meter": 0.1759,
+          "reconciled": true,
+          "release": "draining",
+          "step": "accounting",
+          "unit": "node-hours"
+        },
+        "reason": "runs: ran a command; spend reconciled",
+        "result": "pass",
+        "spend": 0.0706,
+        "sweep": "2026-12-12T19:14:01Z",
         "version": "0.1.35"
       }
     },
     "personal": {
       "connects": {
-        "commit": "b7da423",
+        "commit": "880b6e5",
         "date": "2026-12-12",
         "evidence": {
           "endpoint": "4.18.0",
@@ -44,7 +64,27 @@
         "reason": "login node up; login commands answered; torn down",
         "result": "pass",
         "spend": 0,
-        "sweep": "2026-12-12T03:00:30Z",
+        "sweep": "2026-12-12T19:14:01Z",
+        "version": "0.1.35"
+      },
+      "runs": {
+        "commit": "880b6e5",
+        "date": "2026-12-12",
+        "evidence": {
+          "block": "up",
+          "cpus": 128,
+          "gap": -0.007,
+          "meter": 0.0047,
+          "reconciled": true,
+          "release": "down",
+          "step": "accounting",
+          "teardown": "down",
+          "unit": "node-hours"
+        },
+        "reason": "runs: ran a command; spend reconciled",
+        "result": "pass",
+        "spend": 0.0117,
+        "sweep": "2026-12-12T19:14:01Z",
         "version": "0.1.35"
       }
     }
