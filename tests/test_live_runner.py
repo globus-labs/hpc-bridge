@@ -1,4 +1,4 @@
-"""The live facility runner, stage 1 (`live/`; vault `Planned/Live facility testing.md`): hermetic.
+"""The live facility runner, stages 1 and 2 (`live/`; vault `Planned/Live facility testing.md`): hermetic.
 
 Nothing here reaches a facility, Globus or GitHub: hpc-bridge's own functions are monkeypatched, `ssh -O check` and
 `ssh -G` are answered by a fake `subprocess.run`, and the facility-status branch is a worktree of a throwaway repo
@@ -460,8 +460,8 @@ def test_the_status_page_has_one_section_per_facility_a_to_z():
     assert "**Not checked yet:** a billed block (runs) · jobs, campaigns and swarms (full).\n" in polaris
     # one row per route and level decided; the deepest level passed leaves only `full` unchecked
     sophia = md.split("## ALCF Sophia\n")[1].split("\n## ")[0]
-    assert ("| your own endpoint over SSH | 2026-12-11 | ✓ runs | ran a command on one small billed block; its spend "
-            "matched the scheduler's own record |") in sophia
+    assert ("| your own endpoint over SSH | 2026-12-11 | ✓ runs | started a small billed block and ran a command on a "
+            "compute node; its cost was not checked against the scheduler's own record |") in sophia   # no evidence
     assert f"**You need:** {ALCF_SSH}.\n" in sophia   # one route: one line
     assert "**Not checked yet:** jobs, campaigns and swarms (full).\n" in sophia
     # a failure says why; a facility route of a facility with no `org` is the facility's own endpoint; skips unsaid
@@ -927,6 +927,9 @@ def test_the_local_file_is_gitignored_and_its_example_validates():
     facilities = manifest.load_manifest(manifest.MANIFEST, registry=_registry())
     local = manifest.load_local(LIVE / "facilities.local.example.yaml", facilities)
     assert local.get("midway3").ssh_host
+    assert local.get("anvil").runs["personal"].cap == manifest.Cap(0.5, "SU")   # stage 2's placeholder rows
+    assert local.get("delta").gpu and local.get("delta").runs["facility"].gpus == 1
+    assert local.get("deltaai").runs["personal"].cap == manifest.Cap(0.3, "GPU-hours")   # the approved table's
     assert manifest.load_local(LIVE / "no-such-file.yaml", facilities).facilities == {}
 
 
@@ -1097,23 +1100,81 @@ BILLED_NAMES = {"submit_job", "_submit_job", "run_batch", "_run_batch", "open_ca
                 "export_handoff", "_export_handoff"}
 
 
+BLOCK_NAMES = {"ensure_endpoint_up", "_ensure_endpoint_up"}   # the runs level's one block, in live/runs.py alone
+
+
+def _guarded(fn: ast.AST) -> bool:
+    """Whether a function's first statement (after its docstring) is `_require_approval(app)`: the budget check
+    passed for this app, or nothing below it runs."""
+    body = [s for s in getattr(fn, "body", []) if not (isinstance(s, ast.Expr) and isinstance(s.value, ast.Constant))]
+    first = body[0] if body else None
+    return (isinstance(first, ast.Expr) and isinstance(first.value, ast.Call)
+            and isinstance(first.value.func, ast.Name) and first.value.func.id == "_require_approval")
+
+
 def test_the_runner_never_names_anything_that_bills():
-    """The second line (the first is the runtime guard in the end-to-end sweep): no compute shape, no spend
-    confirmation, no Jobs, batches, campaigns, swarms or handoffs anywhere in live/'s source."""
+    """The second line (the first is the runtime guard in the end-to-end sweeps): no Jobs, batches, campaigns, swarms
+    or handoffs anywhere in live/'s source; no compute shape and no spend confirmation outside live/runs.py; and in
+    live/runs.py, every spend confirmation and every compute-shape command sits in a function that first checks the
+    budget passed for that app (`_require_approval`)."""
     for path in sorted(LIVE.glob("*.py")):
         tree = ast.parse(path.read_text())
+        billed_here = path.name == "runs.py"
+        parents = {child: node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
+
+        def fn_of(node: ast.AST, parents: dict = parents) -> ast.AST | None:
+            while node in parents:
+                node = parents[node]
+                if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
+                    return node
+            return None
+
         for node in ast.walk(tree):
             where = f"{path.name}:{getattr(node, 'lineno', '?')}"
+            names = BILLED_NAMES - (BLOCK_NAMES if billed_here else set())
             if isinstance(node, ast.Name):
-                assert node.id not in BILLED_NAMES, where
+                assert node.id not in names, where
             if isinstance(node, ast.Attribute):
-                assert node.attr not in BILLED_NAMES, where
+                assert node.attr not in names, where
             if isinstance(node, ast.Constant) and isinstance(node.value, str):
-                assert node.value not in BILLED_NAMES, where
-            if isinstance(node, ast.keyword):
-                assert node.arg != "confirm_spend", where
-                if node.arg == "shape":
-                    assert isinstance(node.value, ast.Constant) and node.value.value == "login", where
+                assert node.value not in names, where
+            if not isinstance(node, ast.Call):
+                continue
+            kw = {k.arg: k.value for k in node.keywords}
+            spend = kw.get("confirm_spend")
+            shape = kw.get("shape")
+            confirms = spend is not None and not (isinstance(spend, ast.Constant) and spend.value is False)
+            off_login = shape is not None and not (isinstance(shape, ast.Constant) and shape.value == "login")
+            reads_terms = spend is not None and not confirms   # confirm_spend=False: the terms, nothing provisioned
+            if confirms or (off_login and not reads_terms):
+                assert billed_here, f"{where}: a billed call outside live/runs.py"
+                assert _guarded(fn_of(node)), f"{where}: a billed call before the budget check (_require_approval)"
+
+
+def test_the_runner_cancels_only_by_job_id():
+    """No `scancel -u`, no `qdel` without an id: a cancel command is only ever `runs.cancel_command`'s, of a job id
+    it checked. (The runner itself never runs one: a personal route's block is cancelled by hpc-bridge's stop, by its
+    job id; a facility route's is named, with that command, for the maintainer.)"""
+    from live import runs
+
+    for path in sorted(LIVE.glob("*.py")):
+        tree = ast.parse(path.read_text())
+        docs = {id(n.body[0].value) for n in ast.walk(tree)
+                if isinstance(n, ast.Module | ast.ClassDef | ast.FunctionDef | ast.AsyncFunctionDef)
+                and n.body and isinstance(n.body[0], ast.Expr) and isinstance(n.body[0].value, ast.Constant)}
+        owner = {id(c): fn.name for fn in ast.walk(tree) if isinstance(fn, ast.FunctionDef | ast.AsyncFunctionDef)
+                 for c in ast.walk(fn)}   # the innermost function wins: walked outer first, inner later
+        for node in ast.walk(tree):
+            if (isinstance(node, ast.Constant) and isinstance(node.value, str) and id(node) not in docs
+                    and re.search(r"\b(scancel|qdel)\b", node.value)):
+                assert (path.name, owner.get(id(node))) == ("runs.py", "cancel_command"), f"{path.name}:{node.lineno}"
+                assert "-u" not in node.value and "$USER" not in node.value
+    assert runs.cancel_command("slurm", "4242") == "scancel 4242"
+    assert runs.cancel_command("pbs", "8150.polaris-pbs-01.hsn.cm.polaris.alcf.anl.gov") == \
+        "qdel 8150.polaris-pbs-01.hsn.cm.polaris.alcf.anl.gov"
+    for bad in (None, "", "-u zqlocal", "4242; rm -rf ~", "$(id)", "42 43"):
+        assert runs.cancel_command("slurm", bad) is None, bad
+    assert runs.cancel_command(None, "4242") is None
 
 
 # --------------------------------------------------------------------------------------------- a sweep, end to end
@@ -1303,6 +1364,8 @@ def sweep_world(tmp_path, monkeypatch):
     monkeypatch.setattr(subprocess, "run", fake_ssh)
     hpcb = _Hpcb()
     violations: list[str] = []
+    real = {name: getattr(server, name) for name in ("_connect_facility", "_run_shell", "_teardown_endpoint",
+                                                     "_ensure_endpoint_up", "_stop_endpoint")}
     monkeypatch.setattr(server, "_connect_facility",
                         _guard(violations, "_connect_facility", server._connect_facility, hpcb.connect))
     monkeypatch.setattr(server, "_run_shell", _guard(violations, "_run_shell", server._run_shell, hpcb.run_shell,
@@ -1327,7 +1390,7 @@ def sweep_world(tmp_path, monkeypatch):
             "--results", str(tmp_path / "results")]
     return {"tmp": tmp_path, "hpcb": hpcb, "ssh": fake_ssh, "args": args, "violations": violations, "home": home,
             "events": events, "clock": lambda: events.append("clock") or NOW,
-            "ask": lambda p: events.append("ask") or ""}
+            "ask": lambda p: events.append("ask") or "", "real": real}
 
 
 def _files(d: Path) -> dict[str, str]:
@@ -1478,11 +1541,11 @@ def test_a_dry_run_prints_the_plan_and_the_sign_in_list_and_touches_nothing_remo
 
 
 @SWEEP
-def test_only_and_levels_beyond_connects_are_checked(sweep_world, capsys):
+def test_only_and_levels_beyond_runs_are_checked(sweep_world, capsys):
     w = sweep_world
     assert run.main(w["args"] + ["--only", "nosuch"], ask=lambda p: "", clock=lambda: NOW) == 2
-    assert run.main(w["args"] + ["--level", "runs"], ask=lambda p: "", clock=lambda: NOW) == 2
-    assert "stage 1" in capsys.readouterr().out
+    assert run.main(w["args"] + ["--level", "full"], ask=lambda p: "", clock=lambda: NOW) == 2
+    assert "`full`: not built yet" in capsys.readouterr().out
     assert not w["hpcb"].calls
 
 
@@ -1497,28 +1560,28 @@ def test_no_globus_login_stops_before_anything(sweep_world, monkeypatch, capsys)
 
 @SWEEP
 def test_a_kept_document_this_checkout_does_not_know_passes_through_unless_changed(sweep_world, capsys):
-    """Review round 4, item 3: a document a newer checkout published (here, stage 2's evidence key `reconciled`) is
-    already public. One this run does not change passes through as origin has it, and STATUS.md and the tile render
-    only what this checkout knows; one this run would change must validate after the change, or the run refuses
-    (this checkout is older); retiring one is allowed (a removal cannot leak)."""
+    """Review round 4, item 3: a document a newer checkout published (here, an evidence key `swarms` that a later
+    stage may add) is already public. One this run does not change passes through as origin has it, and STATUS.md and
+    the tile render only what this checkout knows; one this run would change must validate after the change, or the
+    run refuses (this checkout is older); retiring one is allowed (a removal cannot leak)."""
     w = sweep_world
     out = w["tmp"] / "results"
     login = "login node up; login commands answered; torn down"
     aurora = status.merge(status.facility_doc("aurora", "ALCF Aurora", ["personal"], ["connects", "runs"], 8),
-                          "personal", "runs", _res("pass", "2026-12-10", reason=login, evidence={"reconciled": 1}))
+                          "personal", "runs", _res("pass", "2026-12-10", reason=login, evidence={"swarms": 1}))
     status.rebuild(out, TODAY, docs=[aurora])
     before = (out / "facilities" / "aurora.json").read_bytes()
     assert run.main(w["args"] + ["--only", "anvil"], ask=lambda p: "", clock=lambda: NOW) == 0
     assert (out / "facilities" / "aurora.json").read_bytes() == before        # as origin had it
-    assert "reconciled" not in (out / "STATUS.md").read_text() and "reconciled" not in (out / "tile.svg").read_text()
+    assert "swarms" not in (out / "STATUS.md").read_text() and "swarms" not in (out / "tile.svg").read_text()
     assert "| your own endpoint over SSH | 2026-12-10 | ✓ runs |" in (out / "STATUS.md").read_text()
     assert {p["name"]: p["lit"] for p in _pills((out / "tile.svg").read_text())}["ALCF Aurora"] == 2
     assert _public().check_tree(out, origin=[aurora], today=TODAY) == []
     assert _public().check_tree(out, today=TODAY)   # strict without the origin it came from
-    # a newer document this run WOULD change: bee's personal route has stage 2's key on its `runs` result
+    # a newer document this run WOULD change: bee's personal route has a later stage's key on its `runs` result
     docs = status.load_docs(out)
     bee = next(d for d in docs if d["id"] == "bee")
-    bee["routes"]["personal"]["runs"] = _res("pass", "2026-12-10", reason=login, evidence={"reconciled": 1})
+    bee["routes"]["personal"]["runs"] = _res("pass", "2026-12-10", reason=login, evidence={"swarms": 1})
     status.rebuild(out, TODAY, docs=docs)
     kept = (out / "facilities" / "bee.json").read_bytes()
     capsys.readouterr()
@@ -2323,3 +2386,1073 @@ def test_the_readme_heads_with_the_tile_and_one_link_to_the_status_page():
     assert set(re.findall(r"https://[^\s\"')]*facility-status[^\s\"')]*", readme)) == {tile_url, page}
     assert "shields.io" not in readme and "/badges/" not in readme and "Where it runs" not in readme
     assert "docs/media/wordmark.png" not in readme
+
+
+# ============================================================================================ stage 2: the runs level
+#
+# One small billed block per route, after connects passed: hpc-bridge's own terms checked against the route's cap and
+# the facility's month (<root>/spend.json) BEFORE anything bills; the block up within its queue budget; `hostname;
+# nproc` on it; released; its cost read from the scheduler's own record by job id and reconciled with hpc-bridge's
+# figure (never understated); a facility route's pass writes its registry entry's verification block. Every billed
+# call is reachable only behind a passed budget check (runs.approved), at run time and in the source.
+
+
+def _runs():
+    from live import runs
+
+    return runs
+
+
+def _terms(**over):
+    from hpc_bridge.models import BlockTerms
+
+    base = {"queue": "shared", "queue_source": "this_call", "account": "cis999111", "account_source": "this_call",
+            "nodes": 1, "walltime": "00:15:00", "max_node_hours": 0.25, "whole_node": False, "cores_per_node": 1,
+            "memory_default": True, "max_charge": 0.25, "charge_unit": "SU", "charge_basis": "1 core × 0.25 h"}
+    base.update(over)
+    return BlockTerms(**base)
+
+
+def _cfg(cap: str = "0.5 SU", **over):
+    amount, unit = cap.split(" ", 1)
+    return manifest.RunsConfig(cap=manifest.Cap(float(amount), unit), **{"partition": "shared", "cores": 1, **over})
+
+
+def test_the_local_file_takes_a_runs_block_per_route_and_refuses_what_the_budget_does_not_allow():
+    facilities = manifest.parse_manifest(_one(), registry=_registry())
+    local = manifest.parse_local({"facilities": {"anvil": {
+        "accounts": {"facility": "cis999111", "personal": "cis999111"}, "gpu": True,
+        "runs": {"facility": {"partition": "shared", "cores": 1, "cap": "0.5 SU"},
+                 "personal": {"partition": "gpu", "gpus": 1, "walltime": "00:10:00", "cap": "0.25 GPU-h",
+                              "queue_wait_min": 10}}}}}, facilities)
+    fac, per = local.get("anvil").runs["facility"], local.get("anvil").runs["personal"]
+    assert (fac.partition, fac.cores, fac.walltime, fac.cap) == ("shared", 1, "00:15:00", manifest.Cap(0.5, "SU"))
+    assert fac.queue_wait_min == 30 and fac.gpus is None and fac.whole_node is None
+    assert (per.gpus, per.walltime, per.cap, per.queue_wait_min) == (1, "00:10:00", manifest.Cap(0.25, "GPU-hours"),
+                                                                      10)
+    assert str(per.cap) == "0.25 GPU-hours"
+    assert manifest.parse_local({"facilities": {"anvil": {"runs": {"personal": {
+        "whole_node": True, "nodes": 1, "cap": "0.25 node-h"}}}}}, facilities).get("anvil").runs[
+        "personal"].cap == manifest.Cap(0.25, "node-hours")
+    for runs_block, match in (
+            ({"facility": {"cap": "3 SU"}}, "at most 2"),                  # L5: 2 a run at most
+            ({"facility": {"cap": "0 SU"}}, "cap"),
+            ({"facility": {"cap": "0.5 dollars"}}, "cap"),
+            ({"facility": {"cap": 0.5}}, "cap"),
+            ({"facility": {"partition": "shared"}}, "cap"),                # a cap is required
+            ({"facility": {"cap": "0.5 SU", "walltime": "15"}}, "walltime"),
+            ({"facility": {"cap": "0.5 SU", "walltime": "00:15:30"}}, "walltime"),
+            ({"facility": {"cap": "0.5 SU", "cores": "1"}}, "cores"),
+            ({"facility": {"cap": "0.5 SU", "cores": True}}, "cores"),
+            ({"facility": {"cap": "0.5 SU", "nodes": 0}}, "nodes"),
+            ({"facility": {"cap": "0.5 SU", "whole_node": "yes"}}, "whole_node"),
+            ({"facility": {"cap": "0.5 SU", "partition": "shared; rm"}}, "partition"),
+            ({"facility": {"cap": "0.5 SU", "colour": 1}}, "unknown"),
+            ({"facility": {"cap": "0.5 SU", "gpus": 1}}, "gpu: true"),      # GPU is opt-in (L5)
+            ({"facility": {"cap": "0.5 GPU-hours"}}, "gpu: true"),
+            ({"nope": {"cap": "0.5 SU"}}, "route"),
+            ({"facility": "shared"}, "runs")):
+        with pytest.raises(manifest.ManifestError, match=match):
+            manifest.parse_local({"facilities": {"anvil": {"runs": runs_block}}}, facilities)
+
+
+def test_the_worst_case_is_hpc_bridges_own_terms_in_the_caps_unit():
+    r = _runs()
+    assert r.price_of(_terms(), "node-hours").worst == 0.25
+    assert r.price_of(_terms(), "SU").worst == 0.25
+    assert r.price_of(_terms(charge_unit="billing units"), "SU").worst == 0.25   # Slurm's billing: Anvil's SU
+    # no billing weights known (Expanse): the cores the block holds × its hours, when no memory can raise them
+    assert r.price_of(_terms(max_charge=None, charge_unit=None, cores_per_node=2), "SU").worst == 0.5
+    assert r.price_of(_terms(max_charge=None, charge_unit=None, memory_default=False, memory_gb=64.0,
+                             memory_share_known=False), "SU") is None
+    assert r.price_of(_terms(max_charge=0.1, cores_per_node=2), "SU").worst == 0.5   # the larger of the two
+    assert r.price_of(_terms(max_charge=0.25, charge_unit="GPU hours"), "SU").worst == 0.25   # not a SU: cores
+    # GPU-hours: the GPUs it holds × its hours, or its billing in GPU-hours where the GPU's weight is known
+    gpu = _terms(queue="ghx4", gpus_per_node=1, max_charge=295.5, charge_unit="billing units")
+    assert r.price_of(gpu, "GPU-hours").worst == 0.25
+    assert r.price_of(gpu, "GPU-hours", gpu_weight=1000.0).worst == pytest.approx(0.2955)
+    assert r.price_of(_terms(gpus_per_node=None), "GPU-hours") is None
+    # a GPU-hours cap on a block that holds no GPU: never a worst case of 0 — not known, so refused
+    assert r.price_of(_terms(gpus_per_node=0), "GPU-hours") is None
+    assert r.price_of(_terms(gpus_per_node=0, max_charge=295.5, charge_unit="billing units"), "GPU-hours",
+                      gpu_weight=1000.0) is None
+    assert r.refusal(_terms(gpus_per_node=0), _cfg("0.3 GPU-hours"), None, spent=0.0, gpu_ok=True) == \
+        _public().COST_UNKNOWN
+    assert r.price_of(_terms(max_node_hours=None, nodes=None), "node-hours") is None   # the facility's own size
+
+
+def test_the_budget_refuses_over_the_routes_cap_over_the_month_and_without_a_gpu_opt_in():
+    r, p = _runs(), _public()
+    t = _terms()
+    price = r.price_of(t, "SU")
+    assert r.refusal(t, _cfg("0.5 SU"), price, spent=0.0, gpu_ok=False) is None
+    assert r.refusal(t, _cfg("0.25 SU"), price, spent=0.0, gpu_ok=False) is None             # at the cap: allowed
+    assert r.refusal(t, _cfg("0.2 SU"), price, spent=0.0, gpu_ok=False) == p.OVER_BUDGET
+    assert r.refusal(t, _cfg("0.5 SU"), price, spent=19.8, gpu_ok=False) == p.OVER_MONTH      # 19.8 + 0.25 > 20
+    assert r.refusal(t, _cfg("0.5 SU"), price, spent=19.75, gpu_ok=False) is None
+    assert r.refusal(t, _cfg("0.5 SU"), None, spent=0.0, gpu_ok=False) == p.COST_UNKNOWN
+    g = _terms(gpus_per_node=1)
+    assert r.refusal(g, _cfg("0.5 SU"), r.price_of(g, "SU"), spent=0.0, gpu_ok=False) == p.NO_GPU
+    assert r.refusal(g, _cfg("0.5 SU"), r.price_of(g, "SU"), spent=0.0, gpu_ok=True) is None
+
+
+def test_the_terms_must_be_the_block_the_maintainer_approved():
+    r = _runs()
+    ask = r.Ask(account="cis999111", cfg=_cfg(), partition="shared", send_walltime=False, gpu_ok=False)
+    assert r.terms_differ(_terms(), ask) == []
+    assert r.terms_differ(_terms(account="zzproj42"), ask) == ["account"]
+    assert r.terms_differ(_terms(queue="debug"), ask) == ["partition"]
+    assert r.terms_differ(_terms(walltime="00:30:00"), ask) == ["walltime"]
+    assert r.terms_differ(_terms(cores_per_node=2), ask) == ["cores"]
+    assert r.terms_differ(None, ask) == ["no terms"]
+    # a walltime the facility's template keeps to itself (not sent, not in the terms): not a difference — its cost is
+    # not known instead (price_of: no max_node_hours), and the route is refused as such
+    unsent = _terms(walltime=None, max_node_hours=None)
+    assert r.terms_differ(unsent, ask) == [] and r.price_of(unsent, "SU") is None
+    sent = r.Ask(account="cis999111", cfg=_cfg(), partition="shared", send_walltime=True, gpu_ok=False)
+    assert r.terms_differ(unsent, sent) == ["walltime"]
+    assert ask.kwargs() == {"account": "cis999111", "partition": "shared", "cores": 1}
+    sent = r.Ask(account="a", cfg=_cfg(walltime="00:10:00", gpus=1), partition=None, send_walltime=True, gpu_ok=True)
+    assert sent.kwargs() == {"account": "a", "cores": 1, "gpus": 1, "walltime": "00:10:00"}
+
+
+def test_the_monthly_ledger_counts_a_block_at_its_worst_until_its_spend_is_known(tmp_path):
+    r = _runs()
+    path = tmp_path / "root" / "spend.json"
+    led = r.Ledger.load(path)
+    assert led.month_total("anvil", "2026-12", "SU") == 0
+    i = led.reserve(facility="anvil", route="personal", sweep="2026-12-11T09:30:00Z", month="2026-12", unit="SU",
+                    worst=0.25)
+    assert led.month_total("anvil", "2026-12", "SU") == 0.25 and path.stat().st_mode & 0o777 == 0o600
+    led.settle(i, 0.0312)
+    led.reserve(facility="anvil", route="facility", sweep="2026-12-11T09:30:00Z", month="2026-12", unit="SU",
+                worst=0.25)
+    led.reserve(facility="anvil", route="facility", sweep="2026-11-30T09:30:00Z", month="2026-11", unit="SU",
+                worst=0.25)
+    led.reserve(facility="delta", route="facility", sweep="2026-12-11T09:30:00Z", month="2026-12",
+                unit="GPU-hours", worst=0.25)
+    again = r.Ledger.load(path)
+    assert again.month_total("anvil", "2026-12", "SU") == pytest.approx(0.2812)   # settled 0.0312 + one at its worst
+    assert again.month_total("anvil", "2026-11", "SU") == 0.25
+    assert again.month_total("delta", "2026-12", "SU") == 0                       # units never mixed
+    assert "cis999111" not in path.read_text()                                    # no account in it
+    path.write_text("{not json")
+    with pytest.raises(r.LedgerError):
+        r.Ledger.load(path)
+    # a NaN, an infinity, a negative or a bool amount would switch the month's check off: refused like an unreadable
+    # file (the sweep stops before anything remote)
+    for worst, spend in (("NaN", "null"), ("-100", "null"), ("Infinity", "null"), ("true", "null"), ("0.25", "NaN"),
+                         ("0.25", "-0.5"), ("0.25", "false")):
+        path.write_text('{"schema": 1, "entries": [{"month": "2026-12", "facility": "anvil", "route": "facility", '
+                        f'"sweep": "x", "unit": "SU", "worst": {worst}, "spend": {spend}}}]}}')
+        with pytest.raises(r.LedgerError):
+            r.Ledger.load(path)
+
+
+SACCT_DONE = "77654321|COMPLETED|108|1|billing=1,cpu=1,mem=1896M,node=1\nHPCB_SACCT_RC=0\n"
+
+
+def _qstat(state: str, used: str = "00:06:00", job: str = "8150.polaris-pbs-01") -> str:
+    from hpc_bridge import meter
+
+    j = {"job_state": state, "queue": "debug", "Resource_List": {"nodect": 1, "ncpus": 64, "walltime": "00:15:00"},
+         "resources_used": {"walltime": used}, "Exit_status": 0 if state == "F" else None}
+    return (f"{meter.QSTAT_MARK}\n" + json.dumps({"timestamp": 1765445400, "Jobs": {job: j}})
+            + "\nHPCB_QSTAT_RC=0\nHPCB_METER_END\n")
+
+
+def test_the_accounting_is_read_by_job_id_on_both_schedulers_and_counted_in_each_unit():
+    r = _runs()
+    cmd = r.accounting_cmd("slurm", "77654321")
+    assert "sacct" in cmd and "-j 77654321" in cmd and " -u" not in cmd and "HPCB_SACCT_RC" in cmd
+    pbs = r.accounting_cmd("pbs", "8150.polaris-pbs-01")
+    assert "qstat -x -f -F json 8150.polaris-pbs-01" in pbs and "qselect" not in pbs
+    for bad in ("77654321; rm -rf ~", "$(id)", "", "-u x"):
+        with pytest.raises(ValueError):
+            r.accounting_cmd("slurm", bad)
+    with pytest.raises(ValueError):
+        r.accounting_cmd("lsf", "1")
+    a = r.parse_accounting("slurm", "77654321", SACCT_DONE)
+    assert a.read and a.left
+    assert r.charge(a, "SU") == pytest.approx(0.03) and r.charge(a, "node-hours") == pytest.approx(0.03)
+    assert r.charge(a, "GPU-hours") is None                                       # no GPU in its record
+    running = r.parse_accounting("slurm", "77654321", "77654321|RUNNING|30|1|billing=1,node=1\nHPCB_SACCT_RC=0\n")
+    assert running.read and not running.left
+    requeued = r.parse_accounting("slurm", "77654321", "77654321|REQUEUED|60|1|billing=2,node=1\n"
+                                  "77654321|COMPLETED|120|1|billing=2,node=1\nOTHER|x\n99|COMPLETED|9|1|billing=9\n"
+                                  "HPCB_SACCT_RC=0\n")
+    assert requeued.left and r.charge(requeued, "SU") == pytest.approx(0.1)       # both runs, never another job
+    gpu = r.parse_accounting("slurm", "1", "1|COMPLETED|900|1|billing=500,cpu=1,gres/gpu=1,node=1\nHPCB_SACCT_RC=0")
+    assert r.charge(gpu, "GPU-hours") == pytest.approx(0.25)
+    assert r.charge(gpu, "GPU-hours", gpu_weight=250.0) == pytest.approx(0.5)     # its billing, where larger
+    assert not r.parse_accounting("slurm", "1", "sacct: error: slurmdbd down\nHPCB_SACCT_RC=1\n").read
+    assert not r.parse_accounting("slurm", "1", "HPCB_SACCT_RC=0\n").left        # not listed yet: still waiting
+    done = r.parse_accounting("pbs", "8150.polaris-pbs-01", _qstat("F"))
+    assert done.read and done.left and r.charge(done, "node-hours") == pytest.approx(0.1)
+    assert not r.parse_accounting("pbs", "8150.polaris-pbs-01", _qstat("R")).left
+
+
+def test_the_one_test_is_the_terms_worst_case_covering_the_schedulers_bill():
+    """The user's decision (2026-12-12): a runs level passes or fails on one test, the product's promise — the terms'
+    worst case is at least the scheduler's bill — with only the scheduler's rounding allowed (a few seconds of the
+    block's walltime)."""
+    r = _runs()
+    rate = 0.25 / 900                     # a 1-core, 15-minute block's SU a second
+    assert r.covered(0.25, 0.03, rate)                          # a short block: far within
+    assert r.covered(0.25, 0.25, rate)                          # run to its walltime: equal
+    assert r.covered(0.25, 0.25 + 4 * rate, rate)               # past it by the scheduler's rounding
+    assert not r.covered(0.25, 0.25 + 6 * rate, rate)           # past it by more: the terms understated the bill
+    assert not r.covered(0.25, 0.5, rate)
+    assert r.ROUNDING_S <= 10                                    # a rounding margin, nothing more
+
+
+def _blocked(r, *, hpcb, unit="SU", worst=0.25, tail=()):
+    """A provisional outcome of a block that ran its command, as run_runs leaves it for the reconciliation."""
+    led = r.Ledger({"schema": 1, "entries": []}, None)
+    i = led.reserve(facility="anvil", route="personal", sweep="2026-12-11T09:30:00Z", month="2026-12", unit=unit,
+                    worst=worst)
+    price = r.Price(unit=unit, worst=worst, node_hours=0.25, nodes=1, gpu_weight=None)
+    blk = r.Block(facility="anvil", route="personal", scheduler="slurm", job="77654321", price=price, hpcb=hpcb,
+                  entry=i, ran=True, tail=list(tail))
+    return connects.Outcome("pass", _public().runs_unknown("no accounting"), "accounting", {"step": "accounting"},
+                            later=blk), led
+
+
+def test_the_reconciliation_fails_only_a_bill_above_the_worst_case_and_publishes_the_meter_as_evidence():
+    r, p = _runs(), _public()
+    acct = r.parse_accounting("slurm", "77654321", SACCT_DONE)     # the bill: 0.03 SU
+    o, led = _blocked(r, hpcb=0.03)
+    o = r.settle(o, acct, "", led)
+    assert (o.result, o.reason, o.spend) == ("pass", p.PASS_RUNS, 0.03)
+    assert o.evidence["unit"] == "SU" and o.evidence["reconciled"] is True
+    assert (o.evidence["meter"], o.evidence["gap"]) == (0.03, 0.0)
+    assert led.month_total("anvil", "2026-12", "SU") == pytest.approx(0.03)   # settled at the scheduler's figure
+    # the meter far below or far above the bill: measured and published, never decisive
+    for meter, gap in ((0.001, -0.029), (0.2, 0.17)):
+        o, led = _blocked(r, hpcb=meter)
+        o = r.settle(o, acct, "", led)
+        assert (o.result, o.reason, o.evidence["reconciled"]) == ("pass", p.PASS_RUNS, True), meter
+        assert o.evidence["meter"] == meter and o.evidence["gap"] == gap
+    o, led = _blocked(r, hpcb=None)                                 # no meter: still decided by the worst case
+    o = r.settle(o, acct, "", led)
+    assert (o.result, o.reason) == ("pass", p.PASS_RUNS) and "meter" not in o.evidence and "gap" not in o.evidence
+    # a bill above the terms' worst case: FAILED, both figures in the reason
+    o, led = _blocked(r, hpcb=0.03, worst=0.02)
+    o = r.settle(o, acct, "", led)
+    assert (o.result, o.evidence["reconciled"], o.spend) == ("failed", False, 0.03)
+    assert o.reason == "runs: spend understated (worst 0.02 < bill 0.03 SU)" and p.reason_ok(o.reason)
+    # not read: unknown, its worst case published and kept in the ledger
+    o, led = _blocked(r, hpcb=0.03)
+    o = r.settle(o, None, "still in the queue", led)
+    assert (o.result, o.reason, o.evidence["reconciled"]) == ("pass", p.runs_unknown("still in the queue"), "unknown")
+    assert o.spend == 0.25 and led.month_total("anvil", "2026-12", "SU") == 0.25 and "gap" not in o.evidence
+    o, led = _blocked(r, hpcb=0.03, tail=["teardown: not confirmed (tearing_down)"])
+    o = r.settle(o, acct, "", led)
+    assert (o.result, o.reason) == ("failed", f"{p.PASS_RUNS}; then teardown: not confirmed (tearing_down)")
+    for done in (p.PASS_RUNS, p.runs_unknown("still in the queue"), o.reason):
+        assert p.reason_ok(done), done
+    assert not hasattr(r, "verdict") and not hasattr(p, "PASS_RUNS_OVER")   # no meter-decided verdict any more
+
+
+def test_the_allow_list_takes_the_runs_fields_strictly():
+    p = _public()
+    ok = _res("pass", reason=p.PASS_RUNS, spend=0.0312,
+              evidence={"step": "accounting", "unit": "SU", "reconciled": True, "cpus": 1, "block": "up",
+                        "release": "down", "teardown": "down", "meter": 0.0281, "gap": -0.0031})
+    assert p.entry_problems(ok, "x") == []
+    assert p.entry_problems(dict(ok, evidence=dict(ok["evidence"], reconciled="unknown")), "x") == []
+    for kind in (p.OVER_BUDGET, p.OVER_MONTH, p.NO_ACCOUNT, p.NOT_CONFIGURED, p.COST_UNKNOWN, p.NO_GPU,
+                 p.TERMS_DIFFER, p.QUEUED_TOO_LONG, p.CONNECTS_FIRST, p.RUNS_NO_ANSWER,
+                 p.understated(0.25, 0.2511, "node-hours"), "runs: spend understated (worst 0.25 < bill 0.26 SU)",
+                 p.bill_not_read(RuntimeError("x")), "runs: bill not read (TimeoutError)",
+                 "runs: answered needs_account", "runs: command failed (rc 127)",
+                 "runs: queued too long; then release: not confirmed (draining)",
+                 f"{p.PASS_RUNS}; then release: error TimeoutError; then teardown: not confirmed (up)"):
+        assert p.reason_ok(kind), kind
+    assert p.understated(0.24999, 0.25001, "SU") == "runs: spend understated (worst 0.2499 < bill 0.2501 SU)"
+    for bad_reason in ("runs: answered zqlocal", "runs: spend not reconciled (because zqlocal)",
+                       "runs: ran a command; spend not reconciled (job 77654321 pending)",
+                       "runs: spend understated", "runs: spend understated (worst 0.25 < bill 0.26 dollars)",
+                       "runs: spend understated (worst 0.25 < bill 77654321 SU)",
+                       "runs: bill not read (sacct: error on a123.anvil)",
+                       "release: not confirmed (draining); then runs: over budget",
+                       f"{p.PASS_RUNS}; then teardown: error X; then detach: error Y; then release: error Z"):
+        assert not p.reason_ok(bad_reason), bad_reason
+    bad = {
+        "spend as text": dict(ok, spend="0.03"),
+        "spend negative": dict(ok, spend=-0.01),
+        "spend too precise": dict(ok, spend=0.031234),
+        "spend huge": dict(ok, spend=123456.0),
+        "spend a bool": dict(ok, spend=True),
+        "spend nan": dict(ok, spend=float("nan")),
+        "unit free": dict(ok, evidence={"unit": "SU (cis999111)"}),
+        "reconciled int": dict(ok, evidence={"reconciled": 1}),
+        "reconciled text": dict(ok, evidence={"reconciled": "yes"}),
+        "a job id": dict(ok, evidence={"job": "77654321"}),
+        "a hostname": dict(ok, evidence={"host": "a123.anvil.example"}),
+        "cpus as text": dict(ok, evidence={"cpus": "1"}),
+        "meter negative": dict(ok, evidence={"meter": -0.01}),
+        "meter as text": dict(ok, evidence={"meter": "0.03"}),
+        "gap too precise": dict(ok, evidence={"gap": -0.031234}),
+        "gap nan": dict(ok, evidence={"gap": float("nan")}),
+        "gap a bool": dict(ok, evidence={"gap": False}),
+    }
+    for what, entry in bad.items():
+        assert p.entry_problems(entry, "x"), what
+
+
+def test_the_status_page_says_what_a_runs_level_proved_and_when_the_cost_did_not_match():
+    p = _public()
+    ran = "started a small billed block, ran a command on a compute node"
+
+    def page(evidence, reason=None, result="pass", spend=0.0312):
+        doc = _fac("anvil", "Purdue Anvil", "Anvil", {"personal": {
+            "connects": _res("pass", reason=LOGIN),
+            "runs": _res(result, reason=reason or p.PASS_RUNS, spend=spend, evidence=evidence)}})
+        return status.render_status([doc])
+
+    assert (f"| your own endpoint over SSH | 2026-12-11 | ✓ runs | {ran}, and the scheduler's own record of its cost "
+            "stayed within what hpc-bridge said it could cost (0.0312 SU) |") in page(
+        {"unit": "SU", "reconciled": True, "meter": 0.0281, "gap": -0.0031})
+    assert "its cost was not checked against the scheduler's own record (0.25 node-hours)" in page(
+        {"unit": "node-hours", "reconciled": "unknown"}, p.runs_unknown("no accounting"), spend=0.25)
+    failed = page({"unit": "SU", "reconciled": False}, p.understated(0.02, 0.03, "SU"), "failed")
+    assert ("| ✕ runs failed | the check failed: the scheduler billed more than hpc-bridge said the block could cost "
+            "(runs: spend understated (worst 0.02 < bill 0.03 SU)) |") in failed
+    plain = page({"reconciled": 1, "unit": "zqlocal"})            # what this checkout does not know is never drawn
+    assert "zqlocal" not in plain and "not checked against the scheduler's own record |" in plain
+    # the tile lights two chevrons for a runs pass
+    doc = _fac("anvil", "Purdue Anvil", "Anvil", {"personal": {"connects": _res("pass", reason=LOGIN),
+                                                               "runs": _res("pass", reason=p.PASS_RUNS)}})
+    assert _pills(status.render_tile([doc], TODAY))[0]["lit"] == 2
+
+
+def test_the_seed_edit_lives_in_live_and_registry_reprove_still_uses_it():
+    from live import verification
+
+    assert _reprove_module().record_verification is verification.record_verification
+    seed = verification.seed_file_for("anvil", REPO / "src" / "hpc_bridge" / "catalog" / "seed")
+    assert seed.name == "anvil.yaml"
+    from hpc_bridge.runner import CanaryResult
+
+    label = verification.worker_label(CanaryResult(ok=True, worker_python="3.13.12", worker_dill="0.3.9",
+                                                   worker_parsl="2026.11.30", worker_gce="4.18.0",
+                                                   worker_host="a014"))
+    assert label == "py3.13.12 dill0.3.9 parsl2026.11.30 gce4.18.0 on a014"
+    assert verification.worker_label(None) is None
+
+
+def _reprove_module():
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("registry_reprove", REPO / "agentic" / "registry_reprove.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+# -------------------------------------------------------------------- run_runs on one route, with hpc-bridge faked
+
+
+class _App:
+    """An app the fakes bind (weak-referenceable, unlike a SimpleNamespace)."""
+
+    def __init__(self) -> None:
+        self.session_facilities: dict = {}
+        self.shapes: dict = {}
+        self.left_blocks: list = []
+
+
+class _FakeBilled:
+    """runs.Billed's methods answered as a facility would: `up_after` polls before the block is up (None: never),
+    `stop_status` the release's answer; every call recorded, and every billed one checked against the approval."""
+
+    def __init__(self, *, kind="personal", up_after=0, stop_status=None, job="77654321", hang=None,
+                 sacct=SACCT_DONE, hpcb=0.03, terms=None):
+        self.kind, self.up_after, self.job, self.hang, self.sacct, self.hpcb = kind, up_after, job, hang, sacct, hpcb
+        self.stop_status = stop_status or ("draining" if kind == "facility" else "down")
+        self.calls: list[tuple] = []
+        self.terms_answer = terms or _terms()
+        self.unapproved: list[str] = []
+
+    def new_app(self):
+        return _App()
+
+    def forget_config(self, host):
+        pass
+
+    def canary(self, app):
+        return None
+
+    def compute_canary(self, app):
+        from hpc_bridge.runner import CanaryResult
+
+        return CanaryResult(ok=True, worker_python="3.12.1", worker_gce="4.18.0", worker_host="a123.anvil.example")
+
+    async def connect(self, app, facility, **kw):
+        self.calls.append(("connect", facility))
+        return types.SimpleNamespace(phase="needs_account", notice="up")
+
+    async def terms(self, app, **kw):
+        self.calls.append(("terms", kw))
+        return types.SimpleNamespace(status="needs_confirmation", block=self.terms_answer, notice="confirm?",
+                                     block_job_id=None)
+
+    async def start_block(self, app, **kw):
+        from live import runs
+
+        if runs.approved(app) is None:
+            self.unapproved.append("start_block")
+        self.calls.append(("start_block", kw))
+        if self.hang == "block":
+            await asyncio.Event().wait()
+        if self.up_after is None or self.up_after > 0:
+            if self.up_after:
+                self.up_after -= 1
+            return types.SimpleNamespace(status="provisioning", block_job_id=self.job if self.kind == "personal"
+                                         else None, notice="queued")
+        return types.SimpleNamespace(status="up", block_job_id=self.job, notice="up")
+
+    async def run_compute(self, app, command):
+        from live import runs
+
+        if runs.approved(app) is None:
+            self.unapproved.append("run_compute")
+        self.calls.append(("run_compute", command))
+        if self.hang == "command":
+            raise KeyboardInterrupt
+        return types.SimpleNamespace(phase="complete", exit_code=0, stdout="a123.anvil.example\n1\n",
+                                     stderr_snippet="", notice=None)
+
+    async def run_shell(self, app, command):
+        self.calls.append(("login", command))
+        return types.SimpleNamespace(phase="complete", exit_code=0, stdout=self.sacct, stderr_snippet="", notice=None)
+
+    async def stop(self, app):
+        self.calls.append(("stop",))
+        return types.SimpleNamespace(status=self.stop_status, block_job_id=self.job, notice="released",
+                                     spend_stopped=self.stop_status == "down")
+
+    def session_spend(self, app, st):
+        return self.hpcb, "node-hours"
+
+    def left_bound_h(self, app, job, nodes):
+        return 0.0
+
+    def gpu_weight(self, app, queue):
+        return None
+
+    async def fingerprint(self, uuid):
+        self.calls.append(("fingerprint", uuid))
+        return {"endpoint_version": "4.21.0", "python_version": "3.13.15", "template_sha256": "a" * 64,
+                "config_sha256": "b" * 64}
+
+    async def teardown(self, app):
+        self.calls.append(("teardown",))
+        return types.SimpleNamespace(status="down", notice="")
+
+
+def _target(kind="personal"):
+    if kind == "facility":
+        return connects.Target("anvil", "facility", "facility", connect_as="anvil", entry=object(), scheduler="slurm")
+    return connects.Target("anvil", "personal", "personal", connect_as="anvil-personal", entry=object(), host="h",
+                           endpoint_name="hpc-bridge-live-anvil-personal", scheduler="slurm")
+
+
+def _go(api, kind="personal", *, cfg=None, ledger=None, later=False, quiet=True, cancel_after=None, now=None):
+    r = _runs()
+    ask = r.Ask(account="cis999111", cfg=cfg or _cfg(), partition="shared", send_walltime=False, gpu_ok=False,
+                later=later, registry="anvil" if kind == "facility" else None,
+                mep_uuid="0e0e0e0e-0000-4000-8000-000000000000" if kind == "facility" else None)
+    ctx = r.Ctx(ledger=ledger or r.Ledger({"schema": 1, "entries": []}, None), sweep="2026-12-11T09:30:00Z",
+                now=now or (lambda: NOW))
+    said: list[str] = []
+
+    async def go():
+        task = asyncio.create_task(r.run_runs(api, _target(kind), ask, ctx, sleep=lambda s: asyncio.sleep(0),
+                                              out=said.append))
+        if cancel_after is not None:
+            await asyncio.sleep(cancel_after)
+            task.cancel()
+        return await task
+
+    o = _no_escape(lambda: asyncio.run(asyncio.wait_for(go(), 10)))
+    return o, ctx, said
+
+
+def test_a_personal_route_runs_one_block_releases_it_and_reconciles_over_its_login_node():
+    r, p = _runs(), _public()
+    api = _FakeBilled()
+    o, ctx, _said = _go(api)
+    names = [c[0] for c in api.calls]
+    assert names == ["connect", "terms", "start_block", "run_compute", "stop", "login", "teardown"]
+    assert api.calls[3][1] == r.COMMAND == "hostname; nproc" and not api.unapproved
+    assert "sacct" in api.calls[5][1] and "-j 77654321" in api.calls[5][1]
+    assert (o.result, o.reason, o.spend) == ("pass", p.PASS_RUNS, 0.03)
+    assert o.evidence["reconciled"] is True and o.evidence["unit"] == "SU" and o.evidence["cpus"] == 1
+    assert ctx.ledger.month_total("anvil", "2026-12", "SU") == pytest.approx(0.03)
+    assert r.approved(api) is None and o.verify is None and o.later is None
+    assert "a123.anvil.example" in json.dumps(o.raw)            # the raw output: the local log's alone
+
+
+def test_a_route_refused_by_its_budget_never_starts_a_block():
+    r, p = _runs(), _public()
+    for cfg, ledger, kind in ((_cfg("0.2 SU"), None, p.OVER_BUDGET),
+                              (_cfg("0.5 SU"), "full", p.OVER_MONTH)):
+        led = r.Ledger({"schema": 1, "entries": []}, None)
+        if ledger:
+            led.settle(led.reserve(facility="anvil", route="facility", sweep="2026-12-01T09:00:00Z", month="2026-12",
+                                   unit="SU", worst=19.9), 19.9)
+        api = _FakeBilled()
+        o, ctx, _said = _go(api, cfg=cfg, ledger=led)
+        assert (o.result, o.reason) == ("skipped", kind)
+        assert [c[0] for c in api.calls] == ["connect", "terms", "teardown"]      # asked, refused, torn down
+        assert len(ctx.ledger.data["entries"]) == (1 if ledger else 0)        # nothing reserved
+    api = _FakeBilled(terms=_terms(account="zzproj42"))
+    o, _ctx, _said = _go(api)
+    assert (o.result, o.reason) == ("skipped", p.TERMS_DIFFER) and "start_block" not in [c[0] for c in api.calls]
+
+
+def test_a_block_queued_too_long_is_cancelled_by_its_job_id_where_hpc_bridge_can(monkeypatch):
+    r, p = _runs(), _public()
+    monkeypatch.setattr(r, "QUEUE_POLL_S", 0)
+    # a personal route: hpc-bridge's stop cancels the queued job by its id (its release); the run is skipped
+    api = _FakeBilled(up_after=None)
+    o, ctx, _said = _go(api, cfg=_cfg(queue_wait_min=0))
+    # queued past its budget: stopped (hpc-bridge's release cancels it by its job id), its record read, torn down
+    assert [c[0] for c in api.calls] == ["connect", "terms", "start_block", "stop", "login", "teardown"]
+    assert (o.result, o.reason) == ("skipped", p.QUEUED_TOO_LONG) and not o.warnings
+    assert "77654321" in o.detail                                     # the job, in the local detail
+    assert ctx.ledger.month_total("anvil", "2026-12", "SU") == pytest.approx(0.03)   # what the scheduler recorded
+    # a facility route: nothing here can cancel it; the maintainer is told the job and the command, by its id
+    api = _FakeBilled(kind="facility", up_after=None, job="77123456")
+    o, _ctx, _said = _go(api, "facility", cfg=_cfg(queue_wait_min=0))
+    assert (o.result, o.reason) == ("skipped", p.QUEUED_TOO_LONG)
+    assert any("77123456" in w and "scancel 77123456" in w for w in o.warnings), o.warnings
+
+
+def test_a_block_queued_too_long_whose_release_is_not_confirmed_is_a_failure(monkeypatch):
+    """Review finding 3: queued past its budget and its stop not confirmed, the block may still start and bill — a
+    failure (the vault's Stage 2, step 6), never a skip; its job id and cancel command in the warning."""
+    r, p = _runs(), _public()
+    monkeypatch.setattr(r, "QUEUE_POLL_S", 0)
+    api = _FakeBilled(up_after=None, stop_status="draining")
+    o, ctx, _said = _go(api, cfg=_cfg(queue_wait_min=0))
+    assert o.result == "failed" and o.reason == f"{p.QUEUED_TOO_LONG}; then release: not confirmed (draining)"
+    assert p.reason_ok(o.reason) and not o.interrupted
+    assert any("77654321" in w and "scancel 77654321" in w for w in o.warnings), o.warnings
+    assert "login" not in [c[0] for c in api.calls] and api.calls[-1][0] == "teardown"
+    assert ctx.ledger.month_total("anvil", "2026-12", "SU") == 0.25        # it may bill: its worst case stays
+
+
+def test_each_block_is_checked_and_booked_in_the_month_it_starts_in():
+    """Review finding 2: a sweep that crosses midnight UTC into a new month books the later block in that month, and
+    checks it against that month — a full December never holds up a January block."""
+    r, p = _runs(), _public()
+    led = r.Ledger({"schema": 1, "entries": []}, None)
+    led.settle(led.reserve(facility="anvil", route="facility", sweep="2026-12-01T09:00:00Z", month="2026-12",
+                           unit="SU", worst=19.9), 19.9)
+    december = dt.datetime(2026, 12, 31, 23, 59, 30, tzinfo=dt.UTC)
+    o, _ctx, _said = _go(_FakeBilled(), ledger=led, now=lambda: december)
+    assert (o.result, o.reason) == ("skipped", p.OVER_MONTH)              # 19.9 + 0.25 over December's 20
+    january = dt.datetime(2027, 1, 1, 0, 0, 30, tzinfo=dt.UTC)
+    o, _ctx, _said = _go(_FakeBilled(), ledger=led, now=lambda: january)
+    assert (o.result, o.reason) == ("pass", p.PASS_RUNS)
+    assert [(e["month"], e["spend"]) for e in led.data["entries"]] == [("2026-12", 19.9), ("2027-01", 0.03)]
+
+
+def test_an_error_reading_the_bill_fails_the_route_and_its_teardown_still_runs():
+    """Review finding 6: an error (not a Ctrl-C) in the personal route's accounting read fails the route, `runs: bill
+    not read (<class>)`, the ledger keeping its worst case — and the teardown always runs."""
+    p = _public()
+
+    class Odd(_FakeBilled):
+        async def run_shell(self, app, command):
+            self.calls.append(("login", command))
+            raise RuntimeError("the login worker said something odd on a123.anvil.example")
+
+    api = Odd()
+    o, ctx, _said = _go(api)
+    assert [c[0] for c in api.calls][-2:] == ["login", "teardown"]
+    assert (o.result, o.reason) == ("failed", "runs: bill not read (RuntimeError)") and p.reason_ok(o.reason)
+    assert o.evidence["reconciled"] == "unknown" and o.spend == 0.25
+    assert ctx.ledger.month_total("anvil", "2026-12", "SU") == 0.25        # its worst case kept
+    assert "a123.anvil" not in o.reason and "RuntimeError" in json.dumps(o.raw)
+
+
+def test_a_ledger_that_cannot_be_saved_at_settlement_is_said_and_stops_nothing():
+    """Review finding 6: a failed save when a block is settled is reported, and the route's result and teardown (and
+    the sweep's other routes) go on."""
+    r, p = _runs(), _public()
+
+    class Full(r.Ledger):
+        def settle(self, i, spend):
+            raise OSError("no space left on device")
+
+    api = _FakeBilled()
+    o, _ctx, _said = _go(api, ledger=Full({"schema": 1, "entries": []}, None))
+    assert api.calls[-1][0] == "teardown"
+    assert (o.result, o.reason, o.spend) == ("pass", p.PASS_RUNS, 0.03)
+    assert any("spend ledger could not be saved" in w for w in o.warnings), o.warnings
+
+
+def test_ctrl_c_mid_block_stops_it_and_says_what_may_still_bill():
+    p = _public()
+    # cancelled while the block waits in the queue (a personal route whose stop is not confirmed)
+    api = _FakeBilled(hang="block", stop_status="draining")
+    o, ctx, _said = _go(api, cancel_after=0.05)
+    # the stop asked again while it is not confirmed (STOP_TRIES), never the accounting of a block that may still bill
+    assert [c[0] for c in api.calls] == ["connect", "terms", "start_block"] + ["stop"] * _runs().STOP_TRIES + [
+        "teardown"]
+    assert o.interrupted and o.result == "skipped" and o.reason.startswith(p.INTERRUPTED)
+    assert any("77654321" in w and "scancel 77654321" in w for w in o.warnings), o.warnings
+    assert ctx.ledger.month_total("anvil", "2026-12", "SU") == 0.25        # counted at its worst: not known
+    # a KeyboardInterrupt during the command on a facility route: stopped (drains), detached, and named
+    api = _FakeBilled(kind="facility", hang="command", job="77123456")
+    o, _ctx, _said = _go(api, "facility")
+    assert [c[0] for c in api.calls][-2:] == ["stop", "teardown"] and o.interrupted
+    assert any("77123456" in w and "scancel 77123456" in w for w in o.warnings), o.warnings
+
+
+def test_a_facility_route_defers_its_reconciliation_and_records_a_verification_block_on_a_pass():
+    r, p = _runs(), _public()
+    api = _FakeBilled(kind="facility", job="77123456", hpcb=0.05)
+    o, ctx, _said = _go(api, "facility", later=True)
+    assert [c[0] for c in api.calls] == ["connect", "terms", "fingerprint", "start_block", "run_compute", "stop",
+                                         "fingerprint", "teardown"]
+    assert o.later is not None and o.later.job == "77123456"            # read later, over the personal route
+    assert o.verify["endpoint_version"] == "4.21.0" and o.verify["worker"].endswith("on a123.anvil.example")
+    assert any("77123456" in n for n in o.notes)                        # it drains: named, with its cancel
+    # the facility's metadata moved during the run: no verification block
+    moved = _FakeBilled(kind="facility", job="77123456")
+    seen = iter(["4.21.0", "4.22.0"])
+
+    async def fp(uuid):
+        return {"endpoint_version": next(seen)}
+
+    moved.fingerprint = fp
+    o2, _ctx, _said = _go(moved, "facility", later=True)
+    assert o2.verify is None and any("changed" in n for n in o2.notes)
+    # read over the personal route: settled
+    sacct = "77123456|COMPLETED|180|1|billing=1,cpu=1,node=1\nHPCB_SACCT_RC=0\n"
+    per = _FakeBilled(sacct=sacct)
+    done, warnings, interrupted = asyncio.run(r.reconcile_later(per, _target(), [o], ctx,
+                                                                sleep=lambda s: asyncio.sleep(0), out=lambda s: None))
+    assert [c[0] for c in per.calls] == ["connect", "login", "teardown"] and "-j 77123456" in per.calls[1][1]
+    assert not warnings and not interrupted
+    assert (done[0].result, done[0].reason, done[0].spend) == ("pass", p.PASS_RUNS, 0.05)
+
+
+# -------------------------------------------------------------------- a runs sweep, end to end
+
+
+RUNS_MANIFEST = """
+facilities:
+  - {id: anvil, name: Purdue Anvil, short: Anvil, org: Purdue, registry: anvil,
+     routes: {facility: globus, personal: key}, levels: [connects, runs],
+     needs: {facility: A project to charge and your Globus login, personal: A project to charge and an SSH key}}
+"""
+RUNS_LOCAL = """
+facilities:
+  anvil:
+    accounts: {facility: cis999111, personal: cis999111}
+    runs:
+      facility: {partition: shared, cores: 1, cap: 0.5 SU}
+      personal: {partition: shared, cores: 1, cap: 0.5 SU}
+"""
+RUNS_SECRETS = ("cis999111", "77123456", "77654321", "a123.anvil", "zqremote", "zqlocal")
+
+
+class _RunsHpcb(_Hpcb):
+    """hpc-bridge answered for a runs sweep on Anvil: a block that queues one poll, then runs; the facility's stop
+    drains (its block bills until an idle release hpc-bridge names), the personal one cancels; sacct by job id."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.queued = {"anvil": 1, "anvil-personal": 1}
+        self.jobs = {"anvil": "77123456", "anvil-personal": "77654321"}
+        self.sacct = {"77123456": "77123456|COMPLETED|180|1|billing=1,cpu=1,mem=1896M,node=1",
+                      "77654321": "77654321|COMPLETED|108|1|billing=1,cpu=1,mem=1896M,node=1"}
+        self.running = {"77654321": 1}            # the personal block is still leaving the queue at the first read
+        self.spend = {"anvil": 0.02, "anvil-personal": 0.03}
+
+    async def connect(self, app, facility, ssh_host=None, details=None, route=None):
+        app._fake_route = facility
+        return await super().connect(app, facility, ssh_host, details, route)
+
+    async def ensure(self, app, shape="default", partition=None, confirm_spend=False, account=None, cores=None,
+                     memory_gb=None, gpus=None, nodes=None, whole_node=None, *, walltime=None, **kw):
+        from hpc_bridge.models import BlockTerms, EndpointStatus
+        from hpc_bridge.runner import CanaryResult
+
+        route = app._fake_route
+        self.calls.append(("ensure", route, confirm_spend, {"partition": partition, "account": account,
+                                                             "cores": cores, "walltime": walltime}))
+        if not confirm_spend:
+            unit = "SU" if route == "anvil-personal" else "billing units"
+            return EndpointStatus(status="needs_confirmation", block_state="cold", block=BlockTerms(
+                queue=partition, queue_source="this_call", account=account, account_source="this_call", nodes=1,
+                walltime=walltime or "00:15:00", max_node_hours=0.25, whole_node=False, cores_per_node=cores,
+                memory_default=True, max_charge=0.25 * (cores or 1), charge_unit=unit), notice="confirm the spend")
+        if self.queued[route]:
+            self.queued[route] -= 1
+            return EndpointStatus(status="provisioning", block_state="provisioning", notice="queued (zqremote)",
+                                  block_job_id=self.jobs[route] if route == "anvil-personal" else None)
+        app.shapes["compute"] = types.SimpleNamespace(last_canary=CanaryResult(
+            ok=True, worker_python="3.12.1", worker_dill="0.3.9", worker_parsl="2026.11.30", worker_gce="4.18.0",
+            worker_host="a123.anvil.example"))
+        return EndpointStatus(status="up", block_state="warm", block_job_id=self.jobs[route], notice="block up")
+
+    async def run_shell(self, app, command, session_id="default", shape="default", **kw):
+        from hpc_bridge.models import ShellOutcome
+
+        if shape == "compute":
+            self.calls.append(("run_shell", command, shape, kw))
+            return ShellOutcome(phase="complete", exit_code=0, stdout="a123.anvil.example\n1\n", block_state="warm")
+        if "sacct" in command:
+            self.calls.append(("run_shell", command, shape, kw))
+            job = re.search(r"-j (\S+)", command)[1]
+            if self.running.get(job):
+                self.running[job] -= 1
+                return ShellOutcome(phase="complete", exit_code=0, block_state="warm",
+                                    stdout=f"{job}|RUNNING|60|1|billing=1,node=1\nHPCB_SACCT_RC=0\n")
+            return ShellOutcome(phase="complete", exit_code=0, stdout=self.sacct[job] + "\nHPCB_SACCT_RC=0\n",
+                                block_state="warm")
+        return await super().run_shell(app, command, session_id, shape, **kw)
+
+    async def stop(self, app, *a, **kw):
+        import time
+
+        from hpc_bridge.context import LeftBlock
+        from hpc_bridge.models import EndpointStatus
+
+        route = app._fake_route
+        self.calls.append(("stop", route))
+        if route == "anvil":   # a facility endpoint: no cancel; the block bills until its idle release (120 s)
+            now = time.monotonic()
+            app.left_blocks.append(LeftBlock(endpoint_id="ep", job=self.jobs[route], until=now + 120, left_at=now,
+                                             how="stop", bound="idle"))
+            return EndpointStatus(status="draining", block_state="warm", block_job_id=self.jobs[route],
+                                  spend_stopped=False, session_spend=self.spend[route],
+                                  session_spend_unit="node-hours", notice="no cancel here: scancel 77123456 by hand")
+        return EndpointStatus(status="down", block_state="cold", spend_stopped=True, session_spend=self.spend[route],
+                              session_spend_unit="node-hours", notice="released 77654321")
+
+
+def _billed_ok(args: dict) -> str | None:
+    """ensure_endpoint_up at the runs level: the compute shape, and a spend confirmation only for an app whose budget
+    check passed (runs.approved)."""
+    from live import runs
+
+    if args.get("shape") != "compute":
+        return f"shape={args.get('shape')!r}"
+    if args.get("confirm_spend") and runs.approved(args["app"]) is None:
+        return "a spend confirmation without a passed budget check"
+    return None
+
+
+def _shell_ok(args: dict) -> str | None:
+    """run_shell at the runs level: the login shape freely; the compute shape only behind a passed budget check."""
+    from live import runs
+
+    if args.get("confirm_spend"):
+        return "a spend confirmation on run_shell"
+    if args.get("shape") == "login":
+        return None
+    if args.get("shape") == "compute" and runs.approved(args["app"]) is not None:
+        return None
+    return f"shape={args.get('shape')!r} without a passed budget check"
+
+
+@pytest.fixture
+def runs_world(sweep_world, monkeypatch):
+    """The sweep world at the runs level: Anvil's two routes with a runs block each; hpc-bridge's ensure_endpoint_up,
+    compute-shape run_shell and stop answered by `_RunsHpcb` behind the runs guards; the facility's metadata faked;
+    the registry seed a copy (a pass writes into it); no real waiting."""
+    import shutil
+
+    from hpc_bridge import server
+    from live import runs
+
+    w = sweep_world
+    (w["tmp"] / "facilities.yaml").write_text(RUNS_MANIFEST)
+    (w["tmp"] / "facilities.local.yaml").write_text(RUNS_LOCAL)
+    hpcb = _RunsHpcb()
+    violations, real = w["violations"], w["real"]
+
+    def unasked(args: dict) -> str | None:
+        return "an answer given unasked" if any(args.get(k) for k in ("jobs", "handoffs", "campaigns", "swarms")) \
+            else None
+
+    monkeypatch.setattr(server, "_connect_facility", _guard(violations, "_connect_facility", real["_connect_facility"],
+                                                            hpcb.connect))
+    monkeypatch.setattr(server, "_ensure_endpoint_up", _guard(violations, "_ensure_endpoint_up",
+                                                              real["_ensure_endpoint_up"], hpcb.ensure, _billed_ok))
+    monkeypatch.setattr(server, "_run_shell", _guard(violations, "_run_shell", real["_run_shell"], hpcb.run_shell,
+                                                     _shell_ok))
+    monkeypatch.setattr(server, "_stop_endpoint", _guard(violations, "_stop_endpoint", real["_stop_endpoint"],
+                                                         hpcb.stop, unasked))
+    monkeypatch.setattr(server, "_teardown_endpoint", _guard(violations, "_teardown_endpoint",
+                                                             real["_teardown_endpoint"], hpcb.teardown, unasked))
+    fingerprints = []
+
+    async def fingerprint(self, uuid):
+        fingerprints.append(uuid)
+        return {"endpoint_version": "4.21.0", "python_version": "3.13.15", "template_sha256": "c" * 64,
+                "config_sha256": "d" * 64}
+
+    monkeypatch.setattr(runs.Billed, "fingerprint", fingerprint)
+    seed = w["tmp"] / "seed"
+    seed.mkdir()
+    shutil.copy(REPO / "src" / "hpc_bridge" / "catalog" / "seed" / "anvil.yaml", seed / "anvil.yaml")
+    monkeypatch.setattr(run, "SEED_DIR", seed)
+    for knob in ("QUEUE_POLL_S", "RECONCILE_POLL_S", "STOP_POLL_S"):
+        monkeypatch.setattr(runs, knob, 0)
+    w.update(hpcb=hpcb, seed=seed, fingerprints=fingerprints, args=w["args"] + ["--level", "runs"])
+    return w
+
+
+@SWEEP
+def test_a_runs_sweep_end_to_end(runs_world, capsys):
+    p = _public()
+    w = runs_world
+    rc = run.main(w["args"], ask=w["ask"], clock=w["clock"])
+    printed = capsys.readouterr().out
+    assert rc == 0, printed
+    assert w["violations"] == []   # every billed call behind a passed budget check; nothing else billed
+    hpcb = w["hpcb"]
+    # facility: attach, detach (connects); attach, terms, the block (queued once), the command, the stop, detach
+    # personal: up (polled once), login checks, teardown (connects); up, terms, the block, the command, the stop, sacct
+    # until it left the queue, teardown; then the facility's block, read by its job id over the personal route
+    assert [c[1] for c in hpcb.calls if c[0] == "connect"] == ["anvil", "anvil"] + ["anvil-personal"] * 4
+    ensures = [c for c in hpcb.calls if c[0] == "ensure"]
+    assert [(e[1], e[2]) for e in ensures] == [("anvil", False), ("anvil", True), ("anvil", True),
+                                               ("anvil-personal", False), ("anvil-personal", True),
+                                               ("anvil-personal", True)]
+    assert ensures[0][3] == {"partition": "shared", "account": "cis999111", "cores": 1, "walltime": None}
+    assert ensures[3][3]["walltime"] == "00:15:00"   # the personal route's default is 00:30:00: sent
+    compute = [c for c in hpcb.calls if c[0] == "run_shell" and c[2] == "compute"]
+    assert [c[1] for c in compute] == ["hostname; nproc"] * 2
+    sacct = [c[1] for c in hpcb.calls if c[0] == "run_shell" and "sacct" in c[1]]
+    assert len(sacct) == 3 and "-j 77654321" in sacct[0] and "-j 77123456" in sacct[2]
+    assert all(c[2] == "login" for c in hpcb.calls if c[0] == "run_shell" and "sacct" in c[1])
+    assert [c[1] for c in hpcb.calls if c[0] == "stop"] == ["anvil", "anvil-personal"]
+    assert sum(c[0] == "teardown" for c in hpcb.calls) == 5   # facility ×2 (detaches), personal ×3
+    assert len(w["fingerprints"]) == 2                        # before and after the facility's block
+
+    out = w["tmp"] / "results"
+    doc = json.loads((out / "facilities" / "anvil.json").read_text())
+    fac, per = doc["routes"]["facility"]["runs"], doc["routes"]["personal"]["runs"]
+    assert (fac["result"], fac["reason"], fac["spend"]) == ("pass", p.PASS_RUNS, 0.05)
+    assert (per["result"], per["reason"], per["spend"]) == ("pass", p.PASS_RUNS, 0.03)
+    for e in (fac, per):
+        assert e["evidence"]["unit"] == "SU" and e["evidence"]["reconciled"] is True and e["evidence"]["cpus"] == 1
+    # hpc-bridge's meter, measured beside the bill (the facility's: its session to the stop, plus the 2 minutes of
+    # idle release the stop named): evidence only
+    assert (fac["evidence"]["meter"], fac["evidence"]["gap"]) == (0.0534, 0.0033)
+    assert (per["evidence"]["meter"], per["evidence"]["gap"]) == (0.03, 0.0)
+    assert doc["routes"]["facility"]["connects"]["spend"] == 0
+    page = (out / "STATUS.md").read_text()
+    proved = ("started a small billed block, ran a command on a compute node, and the scheduler's own record of its "
+              "cost stayed within what hpc-bridge said it could cost")
+    assert f"| Purdue's own endpoint (no SSH) | 2026-12-11 | ✓ runs | {proved} (0.05 SU) |" in page
+    assert f"| your own endpoint over SSH | 2026-12-11 | ✓ runs | {proved} (0.03 SU) |" in page
+    assert _pills((out / "tile.svg").read_text())[0]["lit"] == 2
+    needs = run.manifest_needs(manifest.load_manifest(w["tmp"] / "facilities.yaml", registry=_registry()))
+    assert p.check_tree(out, today=TODAY, needs=needs) == []
+    for name, text in _files(out).items():
+        for secret in RUNS_SECRETS:
+            assert secret not in text, (name, secret)
+
+    # the month's ledger, in the runner's root (never on the branch): each block at the scheduler's figure
+    led = json.loads((w["tmp"] / "root" / "spend.json").read_text())
+    assert sorted((e["route"], e["spend"]) for e in led["entries"]) == [("facility", 0.05), ("personal", 0.03)]
+    assert {e["month"] for e in led["entries"]} == {"2026-12"}
+    assert (w["tmp"] / "root" / "spend.json").stat().st_mode & 0o777 == 0o600
+    # the facility route's pass wrote its entry's verification block into the checkout's seed: a file to commit
+    entry = next(row for row in yaml.safe_load((w["seed"] / "anvil.yaml").read_text()) if row["id"] == "anvil")
+    assert entry["verification"]["endpoint_version"] == "4.21.0" and str(entry["last_validated"]) == "2026-12-11"
+    assert entry["verification"]["worker"].endswith("on a123.anvil.example")
+    assert "anvil.yaml" in printed and "commit" in printed
+    # the raw transcript (local, 0600) has the job ids; the terminal says how the cost compared
+    log = "\n".join(p_.read_text() for p_ in sorted((w["tmp"] / "root" / "logs").rglob("*runs.json")))
+    assert "77123456" in log and "77654321" in log and "cis999111" not in log   # the account scrubbed even there
+    assert "spend reconciled" in printed
+
+
+@SWEEP
+def test_a_runs_sweep_refuses_a_route_over_its_cap_or_the_month_before_anything_bills(runs_world):
+    p = _public()
+    w = runs_world
+    (w["tmp"] / "facilities.local.yaml").write_text(RUNS_LOCAL.replace(
+        "personal: {partition: shared, cores: 1, cap: 0.5 SU}", "personal: {partition: shared, cores: 1, cap: 0.1 SU}"))
+    assert run.main(w["args"], ask=w["ask"], clock=lambda: NOW) == 0
+    assert w["violations"] == []
+    confirmed = [c[1] for c in w["hpcb"].calls if c[0] == "ensure" and c[2]]
+    assert set(confirmed) == {"anvil"}                         # the personal route never confirmed a spend
+    doc = json.loads((w["tmp"] / "results" / "facilities" / "anvil.json").read_text())
+    assert doc["routes"]["personal"]["runs"]["skipped"]["reason"] == p.OVER_BUDGET
+    assert doc["routes"]["facility"]["runs"]["result"] == "pass"
+    # the month: 19.9 SU already spent on Anvil in December, so neither route's 0.25 fits under 20
+    w["hpcb"].calls.clear()
+    (w["tmp"] / "facilities.local.yaml").write_text(RUNS_LOCAL)
+    led = json.loads((w["tmp"] / "root" / "spend.json").read_text())
+    led["entries"].append({"month": "2026-12", "facility": "anvil", "route": "facility", "sweep": "2026-12-01T09:00:00Z",
+                           "unit": "SU", "worst": 19.9, "spend": 19.9})
+    (w["tmp"] / "root" / "spend.json").write_text(json.dumps(led))
+    assert run.main(w["args"], ask=w["ask"], clock=lambda: NOW + dt.timedelta(hours=1)) == 0
+    assert not [c for c in w["hpcb"].calls if c[0] == "ensure" and c[2]]
+    doc = json.loads((w["tmp"] / "results" / "facilities" / "anvil.json").read_text())
+    for route in ("facility", "personal"):
+        assert doc["routes"][route]["runs"]["skipped"]["reason"] == p.OVER_MONTH
+    # no account for a route: skipped at the plan, and its runs level never connects
+    w["hpcb"].calls.clear()
+    (w["tmp"] / "facilities.local.yaml").write_text(RUNS_LOCAL.replace(", personal: cis999111", ""))
+    (w["tmp"] / "root" / "spend.json").unlink()
+    assert run.main(w["args"], ask=w["ask"], clock=lambda: NOW + dt.timedelta(hours=2)) == 0
+    doc = json.loads((w["tmp"] / "results" / "facilities" / "anvil.json").read_text())
+    assert doc["routes"]["personal"]["runs"]["skipped"]["reason"] == p.NO_ACCOUNT
+    personal_connects = [c for c in w["hpcb"].calls if c[0] == "connect" and c[1] == "anvil-personal"]
+    assert len(personal_connects) == 2   # its connects level, and the facility's reconciliation; never its runs
+
+
+@SWEEP
+def test_runs_waits_for_connects_and_a_corrupt_ledger_stops_it_before_anything(runs_world, monkeypatch, capsys):
+    from hpc_bridge import server
+    from hpc_bridge.models import ConnectFacilityResult
+
+    p = _public()
+    w = runs_world
+    real = w["hpcb"].connect
+
+    async def personal_down(app, facility, ssh_host=None, details=None, route=None):
+        if facility == "anvil-personal":
+            return ConnectFacilityResult(phase="failed", facility=facility, notice="CANNOT REACH anvil")
+        return await real(app, facility, ssh_host, details, route)
+
+    monkeypatch.setattr(server, "_connect_facility", personal_down)
+    assert run.main(w["args"], ask=w["ask"], clock=lambda: NOW) == 1
+    doc = json.loads((w["tmp"] / "results" / "facilities" / "anvil.json").read_text())
+    assert doc["routes"]["personal"]["runs"]["skipped"]["reason"] == p.CONNECTS_FIRST
+    fac = doc["routes"]["facility"]["runs"]       # its block ran; no login route to read the accounting over
+    assert (fac["result"], fac["reason"]) == ("pass", p.runs_unknown("no login route"))
+    assert fac["evidence"]["reconciled"] == "unknown" and fac["spend"] == 0.25   # its worst: never understated
+    (w["tmp"] / "root" / "spend.json").write_text("{broken")
+    w["hpcb"].calls.clear()
+    capsys.readouterr()
+    assert run.main(w["args"], ask=w["ask"], clock=lambda: NOW) == 2
+    assert "spend.json" in capsys.readouterr().out and not w["hpcb"].calls
+
+
+@SWEEP
+def test_two_sweeps_on_one_runners_dir_never_run_at_once(runs_world, monkeypatch, capsys):
+    """Review finding 1: two sweeps on one runner's dir would share its ledger (each losing the other's
+    reservations), its hpc-bridge state and its endpoint names. A sweep, at either level, holds an exclusive lock on
+    `<root>/sweep.lock` from before anything remote until it ends; a second one refuses in one line (exit 2). A dry
+    run touches nothing and needs none."""
+    w = runs_world
+    root = w["tmp"] / "root"
+    connects_args = [a for a in w["args"] if a not in ("--level", "runs")]
+    held = run.take_lock(root)
+    assert held is not None
+    try:
+        for args in (w["args"], connects_args):
+            capsys.readouterr()
+            assert run.main(args, ask=w["ask"], clock=lambda: NOW) == 2
+            said = [ln for ln in capsys.readouterr().out.splitlines() if "Another sweep" in ln]
+            assert len(said) == 1 and "sweep.lock" in said[0] and "Nothing was run" in said[0]
+        assert not w["hpcb"].calls and not (root / "spend.json").exists() and not (w["tmp"] / "results").exists()
+        assert run.main(w["args"] + ["--dry-run"], ask=lambda p: pytest.fail("asked"),
+                        clock=lambda: pytest.fail("a dry run read the clock")) == 0
+    finally:
+        run.release_lock(held)
+    # held for the whole sweep: a second sweep trying mid-route is refused
+    real, tried = connects.run_connects, []
+
+    async def try_lock_meanwhile(api, t, **kw):
+        fd = run.take_lock(root)
+        tried.append(fd)
+        if fd is not None:
+            run.release_lock(fd)
+        return await real(api, t, **kw)
+
+    monkeypatch.setattr(connects, "run_connects", try_lock_meanwhile)
+    assert run.main(w["args"], ask=w["ask"], clock=lambda: NOW) == 0
+    assert tried and all(fd is None for fd in tried)
+    again = run.take_lock(root)   # released when the sweep ended
+    assert again is not None
+    run.release_lock(again)
+
+
+@SWEEP
+def test_a_ledger_save_that_fails_at_settlement_never_stops_the_sweep(runs_world, monkeypatch, capsys):
+    """Review finding 6: a failed save when a block is settled is said, and every route still runs and is torn down;
+    the results and the log are still written."""
+    from live import runs
+
+    w = runs_world
+
+    def full(self, i, spend):
+        raise OSError("no space left on device")
+
+    monkeypatch.setattr(runs.Ledger, "settle", full)
+    assert run.main(w["args"], ask=w["ask"], clock=lambda: NOW) == 0
+    assert sum(c[0] == "teardown" for c in w["hpcb"].calls) == 5
+    assert "spend ledger could not be saved" in capsys.readouterr().out
+    doc = json.loads((w["tmp"] / "results" / "facilities" / "anvil.json").read_text())
+    assert {r: doc["routes"][r]["runs"]["result"] for r in ("facility", "personal")} == {"facility": "pass",
+                                                                                         "personal": "pass"}
+    assert any((w["tmp"] / "root" / "logs").rglob("anvil-personal-runs.json"))
+
+
+@SWEEP
+def test_a_runs_dry_run_prints_each_routes_block_with_the_account_masked(runs_world, capsys):
+    w = runs_world
+    rc = run.main(w["args"] + ["--dry-run"], ask=lambda p: pytest.fail("asked"),
+                  clock=lambda: pytest.fail("a dry run read the clock"))
+    assert rc == 0
+    printed = capsys.readouterr().out
+    lines = [ln for ln in printed.splitlines() if " runs " in ln]
+    assert len(lines) == 2, printed
+    for ln in lines:
+        assert "shared" in ln and "1 core" in ln and "00:15:00" in ln and "0.5 SU" in ln and "c********" in ln
+        assert "cis999111" not in ln
+    assert not w["hpcb"].calls and not (w["tmp"] / "root" / "spend.json").exists()
+
+
+@SWEEP
+def test_at_connects_nothing_bills_even_with_runs_configured(runs_world):
+    """The guard of the runs world allows a spend confirmation behind a passed budget check; at --level connects not
+    even that: no terms, no block, no compute command, no stop."""
+    w = runs_world
+    args = [a for a in w["args"] if a not in ("--level", "runs")]
+    assert run.main(args, ask=w["ask"], clock=lambda: NOW) == 0
+    assert w["violations"] == []
+    assert not [c for c in w["hpcb"].calls if c[0] in ("ensure", "stop")]
+    assert not [c for c in w["hpcb"].calls if c[0] == "run_shell" and c[2] != "login"]
+
+
+def test_a_billed_call_without_a_passed_budget_check_is_refused_at_run_time(monkeypatch):
+    from hpc_bridge import server
+
+    r = _runs()
+    reached = []
+    real = server._ensure_endpoint_up
+
+    async def anything(*a, **kw):
+        reached.append(a)
+
+    for name in ("_ensure_endpoint_up", "_run_shell"):
+        monkeypatch.setattr(server, name, anything)
+    app = _App()
+    with pytest.raises(r.BudgetNotPassed):
+        asyncio.run(r.Billed().start_block(app, account="x"))
+    with pytest.raises(r.BudgetNotPassed):
+        asyncio.run(r.Billed().run_compute(app, "hostname"))
+    assert reached == []
+    # the guard the runs sweep runs behind names it too
+    violations: list[str] = []
+    guard = _guard(violations, "_ensure_endpoint_up", real, anything, _billed_ok)
+    asyncio.run(guard(app, "compute", confirm_spend=True))
+    asyncio.run(guard(app, "compute", confirm_spend=False))
+    assert violations == ["_ensure_endpoint_up: a spend confirmation without a passed budget check"]

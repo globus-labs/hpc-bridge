@@ -17,6 +17,10 @@ walltime, on the given account (the user's allocation). Facility endpoints only 
 credentials (Expanse: a one-time code) and is re-proven by hand.
 
 Prints one JSON line last: {"entry", "pass", "worker", "fingerprint", "recorded"}.
+
+The live runner's runs level (live/runs.py, `python -m live.run --level runs`) does the same for every facility route
+the maintainer's sweep approves, with a budget check, the scheduler's own accounting and a reconciliation; both write
+the verification block through live/verification.py.
 """
 from __future__ import annotations
 
@@ -25,67 +29,23 @@ import asyncio
 import datetime
 import json
 import os
-import re
 import sys
 import time
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
+if str(REPO) not in sys.path:   # `live` is a top-level folder of the checkout, beside src/
+    sys.path.insert(0, str(REPO))
+
+from live.verification import record_verification, worker_label  # noqa: E402
+from live.verification import seed_file_for as _seed_file_for  # noqa: E402
+
 SEED_DIR = REPO / "src" / "hpc_bridge" / "catalog" / "seed"
+__all__ = ["SEED_DIR", "main", "record_verification", "seed_file_for"]
 
 
 def seed_file_for(entry_id: str, seed_dir: Path = SEED_DIR) -> Path:
-    import yaml
-
-    for f in sorted(seed_dir.glob("*.yaml")):
-        rows = yaml.safe_load(f.read_text()) or []
-        if any(isinstance(r, dict) and r.get("id") == entry_id for r in rows):
-            return f
-    raise SystemExit(f"no seed defines id {entry_id!r} under {seed_dir}")
-
-
-def record_verification(text: str, entry_id: str, block: dict, on: datetime.date) -> str:
-    """Rewrite one entry of a seed file's TEXT: `last_validated` → `on`, `worker_env.verified_with` → the endpoint
-    version, and a fresh `verification:` block (replacing any old one, blank lines and comments inside it included)
-    right after `last_validated`. Everything else — other entries, comments, key order — is left byte-for-byte."""
-    lines = text.splitlines(keepends=True)
-    id_re = re.compile(rf"""^- id:\s*["']?{re.escape(entry_id)}["']?\s*(#.*)?$""")
-    start = next((i for i, ln in enumerate(lines) if id_re.match(ln.rstrip("\r\n"))), None)
-    if start is None:
-        raise ValueError(f"no `- id: {entry_id}` line (the id must be the entry's first key) in the seed")
-    end = next((i for i in range(start + 1, len(lines)) if lines[i].startswith("- ")), len(lines))
-    body = lines[start:end]
-
-    # drop an existing verification block: from its key to the next sibling key (2-space indent, not a comment), the
-    # next entry, or the end — keeping only trailing blank lines (the separator before the next entry)
-    vi = next((i for i, ln in enumerate(body) if re.match(r"^  verification:", ln)), None)
-    if vi is not None:
-        # the block = its key plus every line indented deeper than the entry's keys, with any blank lines or comments
-        # BETWEEN such lines; it ends at the first line that is neither (a sibling key, a comment before the next
-        # key or entry, a separator) — those, and trailing blanks, are kept
-        last = vi
-        for j in range(vi + 1, len(body)):
-            ln = body[j]
-            if ln.startswith("    ") and ln.strip():
-                last = j
-            elif ln.strip() and not ln.lstrip().startswith("#"):
-                break
-        del body[vi:last + 1]
-
-    ver = block.get("endpoint_version")
-    if ver:
-        body = [re.sub(r'^(\s+verified_with:\s*)"?[^"\s#]+"?', rf'\g<1>"{ver}"', ln) for ln in body]
-    li = next((i for i, ln in enumerate(body) if re.match(r"^  last_validated:", ln)), None)
-    if li is None:
-        raise ValueError(f"entry {entry_id!r} has no `last_validated:` line")
-    body[li] = f"  last_validated: {on.isoformat()}\n"
-    new = ["  verification:                    # written by agentic/registry_reprove.py — what the live run met\n",
-           f"    verified_on: {on.isoformat()}\n"]
-    for key in ("endpoint_version", "python_version", "template_sha256", "config_sha256", "worker"):
-        if block.get(key):
-            new.append(f'    {key}: "{block[key]}"\n')
-    body[li + 1:li + 1] = new
-    return "".join(lines[:start] + body + lines[end:])
+    return _seed_file_for(entry_id, seed_dir)
 
 
 def main(argv: list[str]) -> int:
@@ -167,12 +127,7 @@ def main(argv: list[str]) -> int:
                 print(f"  run_shell: {out.phase} exit={out.exit_code} stdout={out.stdout!r}", flush=True)
                 result["pass"] = out.phase == "complete" and out.exit_code == 0
             if canary is not None and canary.ok:
-                result["worker"] = " ".join(x for x in (
-                    f"py{canary.worker_python}" if canary.worker_python else "",
-                    f"dill{canary.worker_dill}" if canary.worker_dill else "",
-                    f"parsl{canary.worker_parsl}" if canary.worker_parsl else "",
-                    f"gce{canary.worker_gce}" if canary.worker_gce else "",
-                    f"on {canary.worker_host}" if canary.worker_host else "") if x)
+                result["worker"] = worker_label(canary) or ""
         finally:
             try:
                 stp = await _stop_endpoint(app)  # always: an error, a timeout, Ctrl-C

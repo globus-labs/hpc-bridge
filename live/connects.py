@@ -26,7 +26,8 @@ stops after it; a teardown that does not finish names the endpoint and how to te
 once, as ever.
 
 Nothing here bills: the login shape only, no spend confirmation, no blocks, Jobs, batches, campaigns or swarms
-(tests/test_live_runner.py guards it at run time and in the source).
+(tests/test_live_runner.py guards it at run time and in the source). The runs level (live/runs.py) shares the bring-up
+(`bring_up`) and the shielded teardown (`shielded`, `teardown_said`); its billed calls live there alone.
 """
 from __future__ import annotations
 
@@ -88,9 +89,13 @@ class Outcome:
     evidence: dict[str, Any] = field(default_factory=dict)   # PUBLIC: allow-listed keys, strict values
     detail: str = ""            # local only: what hpc-bridge said
     raw: dict[str, Any] = field(default_factory=dict)        # local only
-    warnings: list[str] = field(default_factory=list)        # local only (the terminal)
+    warnings: list[str] = field(default_factory=list)        # local only (the terminal): what may be left
     accounts: list[str] = field(default_factory=list)        # local only: what an allocation listing named
     interrupted: bool = False
+    spend: float = 0.0          # PUBLIC (a runs level's: live.runs): what the block cost, in evidence["unit"]
+    notes: list[str] = field(default_factory=list)           # local only (the terminal): worth saying, not a warning
+    later: Any = None           # local only (live.runs.Block): a block whose accounting is read later
+    verify: dict[str, Any] | None = None   # local only (live.runs): a facility route's verification block
 
 
 class HpcBridge:
@@ -444,6 +449,79 @@ def _left_running(t: Target, why: str) -> str:
             f"name and tears it down), or on the login node, with the endpoint's venv on PATH: {by_hand}.")
 
 
+async def bring_up(api: Any, app: Any, t: Target, raw: dict[str, Any], *, sleep: Callable[[float], Awaitable[Any]],
+                   clock: Callable[[], float], deadline: float, fresh: bool = True) -> Any:
+    """connect_facility for `t`, every call before `deadline` (NoAnswer): a facility route attaches; a personal route
+    is polled until its login node is up; a brought cluster is probed — afresh when `fresh` (the connects level: the
+    config a sweep before proved is forgotten, the runner's own state only, so the cache never stands in for the
+    probe; the runs level reuses the one its connects level just proved) — and its proposal confirmed as it stands.
+    Run inside `_endpoint_name` for a brought cluster. What it answered is kept in `raw` (local)."""
+    if t.kind == "facility":
+        app.session_facilities[t.connect_as] = t.entry
+        res = await _within(api.connect(app, t.connect_as), deadline)
+    elif t.kind == "personal":
+        app.session_facilities[t.connect_as] = t.entry
+        res = await _until_up(lambda: api.connect(app, t.connect_as), sleep, clock, deadline)
+    else:
+        if fresh:
+            api.forget_config(t.host)
+        res = await _within(api.connect(app, t.connect_as, ssh_host=t.host), deadline)
+        raw["probe"] = {"phase": res.phase, "notice": res.notice}
+        proposal = getattr(res, "proposed_details", None)
+        if res.phase == "proposed_facility_details" and proposal is not None:
+            # the proposal confirmed as it stands (the maintainer's sweep is the yes); env_setup left to the server,
+            # as the connect asks; the manifest's public corrections applied; the endpoint's title the runner's name,
+            # as its registration's
+            details = proposal.model_copy(update={"env_setup": None, **t.details, "display_name": t.endpoint_name})
+            t.scheduler = details.scheduler
+            res = await _until_up(lambda: api.connect(app, t.connect_as, details=details), sleep, clock, deadline)
+        elif res.phase == "provisioning":
+            res = await _until_up(lambda: api.connect(app, t.connect_as, ssh_host=t.host), sleep, clock, deadline)
+    raw["connect"] = {"phase": res.phase, "notice": res.notice}
+    return res
+
+
+async def shielded(make: Callable[[], Awaitable[Any]], what: str,
+                   out: Callable[[str], None]) -> tuple[Any, str, bool]:
+    """`make()` run to its end whatever is pressed or cancelled meanwhile (a teardown, a block's release): Ctrl-C held
+    off (`hold_interrupts`), and a cancel of the sweep's task waits for it — never abandoned. Returns (its answer, or
+    the exception it raised; why it failed, said locally; whether anything was pressed or cancelled meanwhile)."""
+    st: Any = None
+    why = ""
+    interrupted = False
+    with hold_interrupts(what, out) as pressed:
+        td = asyncio.ensure_future(make())
+        while True:
+            try:
+                st = await asyncio.shield(td)
+                break
+            except asyncio.CancelledError:   # cancelled again (not by a Ctrl-C: held here): never abandoned —
+                interrupted = True           # it is waited for, and its answer is the route's
+                task = asyncio.current_task()
+                if task is not None:
+                    task.uncancel()
+            except Exception as exc:  # noqa: BLE001 - said, never hidden: the login node may still run it
+                why = f"{type(exc).__name__}: {_short(exc, 300)}"
+                st = exc
+                break
+    return st, why, interrupted or bool(pressed)
+
+
+def teardown_said(word: str, st: Any, why: str, ev: dict[str, Any], raw: dict[str, Any]) -> tuple[bool, str, str]:
+    """What a teardown's (or a detach's) answer `st` means: (done, its public kind when not done, why — local). The
+    evidence gets its status (allow-listed), the raw log what it said."""
+    if isinstance(st, BaseException):
+        ev[word] = "error"
+        return False, public.teardown_error(word, st), why
+    if st is None:
+        ev[word] = public.OTHER
+        return False, public.not_confirmed(word, "other"), why
+    ev[word] = st.status if st.status in public.STATUSES else public.OTHER
+    raw[word] = {"status": st.status, "notice": st.notice}
+    return st.status == "down", public.not_confirmed(word, st.status), why or (
+        f"it answered {st.status}: {_short(st.notice, 300)}")
+
+
 async def run_connects(api: Any, t: Target, *, sleep: Callable[[float], Awaitable[Any]] = asyncio.sleep,
                        clock: Callable[[], float] = time.monotonic, out: Callable[[str], None] = print) -> Outcome:
     """The `connects` level on one route, ending with a teardown (a detach on a facility route) whatever happened —
@@ -458,35 +536,10 @@ async def run_connects(api: Any, t: Target, *, sleep: Callable[[float], Awaitabl
     deadline = time.monotonic() + CONNECT_WAIT_S   # every connect call, the probe included, within it (NoAnswer)
     with _endpoint_name(t.endpoint_name if t.kind == "brought" else None):
         try:
+            res = await bring_up(api, app, t, raw, sleep=sleep, clock=clock, deadline=deadline)
             if t.kind == "facility":
-                app.session_facilities[t.connect_as] = t.entry
-                res = await _within(api.connect(app, t.connect_as), deadline)
-                raw["connect"] = {"phase": res.phase, "notice": res.notice}
                 outcome = _classify(res) or Outcome("pass", public.PASS_FACILITY, "connect")
             else:
-                if t.kind == "personal":
-                    app.session_facilities[t.connect_as] = t.entry
-                    res = await _until_up(lambda: api.connect(app, t.connect_as), sleep, clock, deadline)
-                else:
-                    # every sweep probes afresh: the config a sweep before proved is forgotten (the runner's own
-                    # state only), so the cache never stands in for the probe
-                    api.forget_config(t.host)
-                    res = await _within(api.connect(app, t.connect_as, ssh_host=t.host), deadline)
-                    raw["probe"] = {"phase": res.phase, "notice": res.notice}
-                    proposal = getattr(res, "proposed_details", None)
-                    if res.phase == "proposed_facility_details" and proposal is not None:
-                        # the proposal confirmed as it stands (the maintainer's sweep is the yes); env_setup left to
-                        # the server, as the connect asks; the manifest's public corrections applied; the endpoint's
-                        # title the runner's name, as its registration's
-                        details = proposal.model_copy(update={"env_setup": None, **t.details,
-                                                              "display_name": t.endpoint_name})
-                        t.scheduler = details.scheduler
-                        res = await _until_up(lambda: api.connect(app, t.connect_as, details=details), sleep, clock,
-                                              deadline)
-                    elif res.phase == "provisioning":
-                        res = await _until_up(lambda: api.connect(app, t.connect_as, ssh_host=t.host), sleep, clock,
-                                              deadline)
-                raw["connect"] = {"phase": res.phase, "notice": res.notice}
                 ev["phase"] = res.phase if res.phase in public.CONNECT_PHASES else public.OTHER
                 classified = _classify(res)
                 if classified is None:
@@ -510,37 +563,10 @@ async def run_connects(api: Any, t: Target, *, sleep: Callable[[float], Awaitabl
             outcome = Outcome("failed", public.error(exc), step, {"error": public.class_name(exc)},
                               f"{step}: {type(exc).__name__}: {_short(exc)}")
         word = "detach" if t.kind == "facility" else "teardown"
-        st: Any = None
-        why = ""
-        with hold_interrupts(f"the {word} of {t.facility} ({t.route})", out) as pressed:
-            td = asyncio.ensure_future(_teardown(api, app, sleep))
-            while True:
-                try:
-                    st = await asyncio.shield(td)
-                    break
-                except asyncio.CancelledError:   # cancelled again (not by a Ctrl-C: held here): never abandoned —
-                    interrupted = True           # the teardown is waited for, and its answer is the route's
-                    task = asyncio.current_task()
-                    if task is not None:
-                        task.uncancel()
-                except Exception as exc:  # noqa: BLE001 - said, never hidden: the login node may still run it
-                    why = f"{type(exc).__name__}: {_short(exc, 300)}"
-                    st = exc
-                    break
-        if pressed:
-            interrupted = True
-    if isinstance(st, BaseException):
-        kind = public.teardown_error(word, st)
-        ev[word] = "error"
-    elif st is None:
-        kind = public.not_confirmed(word, "other")
-        ev[word] = public.OTHER
-    else:
-        kind = public.not_confirmed(word, st.status)
-        ev[word] = st.status if st.status in public.STATUSES else public.OTHER
-        why = why or f"it answered {st.status}: {_short(st.notice, 300)}"
-        raw[word] = {"status": st.status, "notice": st.notice}
-    done = st is not None and not isinstance(st, BaseException) and st.status == "down"
+        st, why, held = await shielded(lambda: _teardown(api, app, sleep), f"the {word} of {t.facility} ({t.route})",
+                                       out)
+        interrupted = interrupted or held
+    done, kind, why = teardown_said(word, st, why, ev, raw)
     if interrupted and outcome.result == "pass":
         outcome = Outcome("skipped", public.INTERRUPTED, "interrupted", outcome.evidence, "interrupted after the check")
     outcome.interrupted = interrupted

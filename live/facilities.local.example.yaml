@@ -5,17 +5,45 @@
 #   ssh_host  the host or alias YOUR ~/.ssh/config knows for it (its User, ProxyJump and key come from there).
 #             Required for a cluster brought as your own (registry: null) — without it, it is skipped. For a
 #             registry facility's personal route, leave it out to use the registry's login host.
-#   accounts  route -> the one allocation that route may charge (stage 2: runs and full). connects never charges.
-#   gpu       true to opt in to GPU blocks (stage 2)
+#   accounts  route -> the one allocation that route may charge (the runs level). connects never charges.
+#   gpu       true to opt in to GPU blocks (a runs block with gpus, or a cap in GPU-hours, needs it)
+#   runs      route -> the one small billed block `python -m live.run --level runs` may start there:
+#               partition       the partition or queue (default: the registry route's own default)
+#               cores / gpus / whole_node / nodes   its size (default: the route's own default)
+#               walltime        HH:MM:00 (default 00:15:00; sent only where it differs from the route's default)
+#               cap             the most it may cost, a number and a unit: SU, GPU-hours or node-hours (at most 2: the
+#                               standing budget). The worst case comes from hpc-bridge's own terms for the block; over
+#                               the cap, or over 20 in the facility's month (<root>/spend.json), it is skipped.
+#               queue_wait_min  how long it may wait to start before it is stopped (default 30)
+#             A route with no account or no runs block is skipped at the runs level.
 # scrub: more strings never to publish. Your local login name and the login names your ~/.ssh/config gives each host
 #   are scrubbed already, as are these accounts and hosts.
 facilities:
   anvil:
     accounts: {facility: abc123456, personal: abc123456}
+    runs:
+      facility: {partition: shared, cores: 1, cap: 0.5 SU}
+      personal: {partition: shared, cores: 1, cap: 0.5 SU}
+  delta:
+    gpu: true
+    accounts: {facility: abcd-delta-gpu, personal: abcd-delta-gpu}
+    runs:
+      facility: {gpus: 1, cap: 0.5 GPU-hours}
+      personal: {gpus: 1, cap: 0.5 GPU-hours}
+  deltaai:
+    gpu: true
+    accounts: {personal: abcd-dtai-gh}
+    runs:
+      personal: {cap: 0.3 GPU-hours}     # 1 GH200 on ghx4: hpc-bridge's terms cost its slice at ~0.30 GPU-hours
   crux:
     ssh_host: my-crux-alias
     accounts: {facility: MyProject, personal: MyProject}
+    runs:
+      facility: {partition: debug, cap: 0.25 node-hours}
+      personal: {partition: debug, cap: 0.25 node-hours}
   midway3:
     ssh_host: my-midway3-alias
     accounts: {personal: pi-placeholder}
+    runs:
+      personal: {partition: placeholder-cpu-partition, cores: 1, cap: 1 SU}
 scrub: []
