@@ -16,6 +16,40 @@ installed plugin only when that version changes); git tags mark releases.
   refused); both conftests drop it. A dir YOU made under a group-writable parent is refused: `chmod g-w` it.
 
 ### Added
+- **Live facility testing, stage 1: a runner and a README badge per facility route** (vault `Planned/Live facility
+  testing.md`, decisions L1–L31; `live/`; proof `tests/test_live_runner.py`, red on dd6f6c3 and, for the reviews'
+  fixes, on e671dd7, 6bb9ad2 and 95a4f98). Old → new: nothing
+  re-checked a facility after a release, and a reader could not tell what worked where → `python -m live.run` checks
+  the `connects` level (free) on every route of the twelve facilities in `live/facilities.yaml`: a facility route
+  attaches and detaches; a personal route, or a cluster brought as your own, brings up the login node, runs the
+  scheduler and allocation listings there on the login shape (the Python and endpoint versions are the login
+  worker's canary's), and tears the endpoint down. One sign-in round
+  first: the runner shares your open SSH sign-ins (its sockets are your `~/.hpc-bridge/cm`, through
+  `HPC_BRIDGE_SSH_CONTROL_DIR`, #322; ignored by hpc-bridge from before it), and lists the MFA connections not open
+  with the line to run in your own terminal: your own `ssh <alias> true` where your ssh config keeps that master
+  there at least 8 h, else hpc-bridge's 24 h line; it never sees a password or a code.
+  The results go to the
+  orphan `facility-status` branch in its own worktree (`facilities/<id>.json`, shields.io `badges/<id>-<route>.json`,
+  `STATUS.md`), built from an allow-list (`live/public.py`: a reason is a step and a failure kind from a fixed
+  vocabulary, the evidence strict versions and counts, never text hpc-bridge or a facility printed) and checked
+  against it file by file before every commit; the raw transcript stays in a local log. They are kept in the runner's
+  dir before git is touched (`--apply` publishes them later), put on top of origin's branch (the source of truth: a
+  result removed there stays removed, the later sweep wins, every facility and route already there is kept whatever
+  the checkout's manifest lists, and every generated file is rebuilt from the documents; `--retire FACILITY[:ROUTE]`
+  is the one way one leaves), committed as a fast-forward, and pushed only with `--push`, never forced; every run ends
+  by listing the saved sweeps origin does not have yet, with the command for each; `--dry-run` touches nothing
+  remote, `--apply` and `--retire` included. Ctrl-C stops the sweep after the route in flight, whose teardown still
+  runs (the runner reads the terminal meanwhile, so its ssh is not killed with it; a backgrounded run, and git, leave
+  the terminal alone, and git never prompts); what finished is written. A document a newer checkout published passes
+  through untouched unless the run changes it, and then must pass this checkout's allow-list. A badge names the level
+  and
+  its date, green within 30 days, yellow within 90, grey when older, red when the last run failed; a skipped run never
+  changes it. A daily workflow (`.github/workflows/facility-status.yml`, `live/recolour.py`, stdlib only) re-colours
+  them by age. The runner's state is its own (`HPC_BRIDGE_STATE_DIR` and `CLAUDE_PLUGIN_DATA` under its dir, never
+  `~/.hpc-bridge`), and so are its endpoints' names and titles (`hpc-bridge-live-…`), so a sweep never reattaches to,
+  or tears down, the maintainer's own endpoint. Per-user settings live in the gitignored `live/facilities.local.yaml`.
+  The README gains "Where it runs": the routes whose check passed (15 on 10 facilities in the first sweeps,
+  2026-12-11/12), each added once a sweep passes it. Nothing in stage 1 bills (tested at run time); `runs` and `full` come with stage 2.
 - **`HPC_BRIDGE_SSH_CONTROL_DIR`: the SSH sockets apart from the state** (`config._named_control_dir`; proof
   `tests/test_ssh_control_dir.py`, red on 9f17e81). Old → new: the ControlMaster sockets always lived in
   `<state dir>/cm`, so a process with a state dir of its own (the live facility runner) could not ride the user's

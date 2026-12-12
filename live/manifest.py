@@ -1,0 +1,238 @@
+"""The facility list (`live/facilities.yaml`, committed: public facts only) and the maintainer's own file beside it
+(`live/facilities.local.yaml`, gitignored: SSH hosts, accounts, GPU opt-in).
+
+The committed manifest names each facility's registry id (or null for a cluster brought as your own), its routes with
+how each signs in (`globus`, `key`, `mfa`), the levels that apply, and at most its public login host. Anything
+per-user is refused there with a pointer to the local file: the repository is public (the maintainer's rule,
+2026-12-09: no project id in the repo). A registry id is checked against the registry's seed in this checkout
+(`src/hpc_bridge/catalog/seed`), whose routes it must offer.
+"""
+from __future__ import annotations
+
+import re
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+from live import public
+from live.status import LEVELS, ROUTES
+
+LIVE = Path(__file__).resolve().parent
+MANIFEST = LIVE / "facilities.yaml"
+LOCAL = LIVE / "facilities.local.yaml"
+SIGN_IN = ("globus", "key", "mfa")
+FACILITY_KEYS = {"id", "name", "registry", "routes", "levels", "login_host", "paused", "details"}
+# per-user: never in the committed manifest, at any depth
+PRIVATE_KEYS = {"account", "accounts", "alias", "aliases", "ssh_alias", "ssh_host", "host", "user", "username",
+                "login", "login_name", "project", "projects", "allocation", "allocations", "gpu", "charge", "email"}
+LOCAL_KEYS = {"ssh_host", "accounts", "gpu"}
+# a brought cluster's manifest may correct the probe's proposal with public settings only
+_NOT_DETAILS = {"ssh_host", "env_setup", "endpoint_name"}
+_ID = re.compile(r"^[a-z0-9][a-z0-9-]{0,39}$")
+
+
+class ManifestError(ValueError):
+    pass
+
+
+@dataclass(frozen=True)
+class Route:
+    name: str      # facility | personal
+    sign_in: str   # globus | key | mfa
+
+
+@dataclass(frozen=True)
+class Facility:
+    id: str
+    name: str
+    registry: str | None
+    routes: tuple[Route, ...]
+    levels: tuple[str, ...]
+    order: int
+    login_host: str | None = None
+    paused: str | None = None
+    details: Mapping[str, Any] = field(default_factory=dict)
+
+    def route(self, name: str) -> Route | None:
+        return next((r for r in self.routes if r.name == name), None)
+
+
+@dataclass(frozen=True)
+class LocalFacility:
+    ssh_host: str | None = None
+    accounts: Mapping[str, str] = field(default_factory=dict)   # route -> account (stage 2: connects never charges)
+    gpu: bool = False
+
+
+@dataclass(frozen=True)
+class Local:
+    facilities: Mapping[str, LocalFacility] = field(default_factory=dict)
+    scrub: tuple[str, ...] = ()
+
+    def get(self, fid: str) -> LocalFacility:
+        return self.facilities.get(fid) or LocalFacility()
+
+    def accounts(self) -> set[str]:
+        return {a for f in self.facilities.values() for a in f.accounts.values()}
+
+    def hosts(self) -> set[str]:
+        return {f.ssh_host for f in self.facilities.values() if f.ssh_host}
+
+
+def seed_entries() -> dict[str, Any]:
+    """The registry's entries as this checkout's seed writes them (what the runner connects: the code under test),
+    by id."""
+    from hpc_bridge.catalog import entry as entry_mod
+    from hpc_bridge.catalog.entry import CatalogEntry
+
+    seed = Path(entry_mod.__file__).resolve().parent / "seed"
+    out: dict[str, Any] = {}
+    for f in sorted(seed.glob("*.yaml")):
+        for row in yaml.safe_load(f.read_text()) or []:
+            if isinstance(row, dict) and row.get("id"):
+                out[row["id"]] = CatalogEntry.model_validate(row)
+    return out
+
+
+def registry_routes() -> dict[str, tuple[str, ...]]:
+    return {eid: tuple(e.routes()) for eid, e in seed_entries().items()}
+
+
+def _private_keys(o: Any, where: str) -> None:
+    if isinstance(o, dict):
+        for k, v in o.items():
+            if str(k) in PRIVATE_KEYS:
+                raise ManifestError(f"{where}: `{k}` is per-user: it belongs in live/facilities.local.yaml, never in "
+                                    "the committed manifest (the repository is public)")
+            _private_keys(v, where)
+    elif isinstance(o, list):
+        for v in o:
+            _private_keys(v, where)
+
+
+def _host(v: Any, what: str) -> str:
+    from hpc_bridge.models import validate_host
+
+    try:
+        return validate_host(str(v))
+    except ValueError as exc:
+        raise ManifestError(f"{what}: {exc}") from None
+
+
+def _facility(raw: Any, order: int, registry: Mapping[str, Sequence[str]]) -> Facility:
+    if not isinstance(raw, dict):
+        raise ManifestError(f"facility #{order + 1}: a mapping, not {type(raw).__name__}")
+    fid = str(raw.get("id", ""))
+    where = f"facility {fid or '#' + str(order + 1)}"
+    _private_keys(raw, where)
+    unknown = set(raw) - FACILITY_KEYS
+    if unknown:
+        raise ManifestError(f"{where}: unknown key(s) {sorted(unknown)} (known: {sorted(FACILITY_KEYS)})")
+    if not _ID.fullmatch(fid):
+        raise ManifestError(f"{where}: `id` must match {_ID.pattern}")
+    name = raw.get("name")
+    if not isinstance(name, str) or not public.NAME.fullmatch(name.strip()):
+        raise ManifestError(f"{where}: `name` is required, and published: letters, digits, spaces and . ( ) + - "
+                            f"only ({public.NAME.pattern})")
+    reg = raw.get("registry")
+    if reg is not None and str(reg) not in registry:
+        raise ManifestError(f"{where}: registry id {reg!r} is not in the registry's seed (have: {sorted(registry)})")
+    routes_raw = raw.get("routes")
+    if not isinstance(routes_raw, dict) or not routes_raw:
+        raise ManifestError(f"{where}: `routes` maps each route to its sign-in kind, e.g. {{personal: mfa}}")
+    routes = []
+    for r in ROUTES:   # the facility's own endpoint first: it needs no SSH, so a personal teardown comes last
+        if r not in routes_raw:
+            continue
+        kind = routes_raw[r]
+        if kind not in SIGN_IN or (r == "facility") != (kind == "globus"):
+            raise ManifestError(f"{where}: route {r!r} has sign-in kind {kind!r}: a facility route signs in with "
+                                "`globus`, a personal one with `key` or `mfa`")
+        routes.append(Route(r, kind))
+    if set(routes_raw) - set(ROUTES):
+        raise ManifestError(f"{where}: unknown route(s) {sorted(set(routes_raw) - set(ROUTES))} (routes: {ROUTES})")
+    offered = tuple(registry[str(reg)]) if reg is not None else ("personal",)
+    missing = [r.name for r in routes if r.name not in offered]
+    if missing:
+        why = (f"the registry's {reg!r} offers {list(offered)}" if reg is not None
+               else "a cluster brought as your own has the personal route only")
+        raise ManifestError(f"{where}: route(s) {missing} not offered: {why}")
+    levels = raw.get("levels")
+    if (not isinstance(levels, list) or "connects" not in levels or set(levels) - set(LEVELS)
+            or len(set(levels)) != len(levels)):
+        raise ManifestError(f"{where}: `levels` lists the levels that apply, connects first (of {list(LEVELS)})")
+    details = raw.get("details") or {}
+    if details:
+        from hpc_bridge.models import FacilityDetails
+
+        if reg is not None:
+            raise ManifestError(f"{where}: `details` corrects a brought cluster's proposal; a registry entry has none")
+        bad = set(details) - (set(FacilityDetails.model_fields) - _NOT_DETAILS)
+        if bad:
+            raise ManifestError(f"{where}: `details` key(s) {sorted(bad)} are not public settings of a cluster")
+    login_host = raw.get("login_host")
+    paused = raw.get("paused")
+    return Facility(id=fid, name=name.strip(), registry=None if reg is None else str(reg), routes=tuple(routes),
+                    levels=tuple(lv for lv in LEVELS if lv in levels), order=order,
+                    login_host=_host(login_host, f"{where} login_host") if login_host else None,
+                    paused=str(paused).strip() if paused else None, details=dict(details))
+
+
+def parse_manifest(data: Any, *, registry: Mapping[str, Sequence[str]]) -> list[Facility]:
+    """The facilities of a manifest document; ManifestError for anything it should not hold."""
+    if not isinstance(data, dict) or set(data) != {"facilities"} or not isinstance(data["facilities"], list):
+        raise ManifestError("the manifest holds one key, `facilities`: a list (unknown top-level keys refused)")
+    out = [_facility(raw, i, registry) for i, raw in enumerate(data["facilities"])]
+    seen: set[str] = set()
+    for f in out:
+        if f.id in seen:
+            raise ManifestError(f"facility {f.id} is listed twice")
+        seen.add(f.id)
+    return out
+
+
+def load_manifest(path: Path = MANIFEST, *, registry: Mapping[str, Sequence[str]] | None = None) -> list[Facility]:
+    return parse_manifest(yaml.safe_load(path.read_text()), registry=registry_routes() if registry is None
+                          else registry)
+
+
+def parse_local(data: Any, facilities: Sequence[Facility]) -> Local:
+    """The maintainer's local file; ManifestError for a facility the manifest lacks or a key it does not know."""
+    if data is None:
+        return Local()
+    if not isinstance(data, dict) or set(data) - {"facilities", "scrub"}:
+        raise ManifestError("the local file holds `facilities` (by id) and `scrub` (a list): unknown top-level keys "
+                            "refused")
+    by_id = {f.id: f for f in facilities}
+    out: dict[str, LocalFacility] = {}
+    for fid, raw in (data.get("facilities") or {}).items():
+        where = f"live/facilities.local.yaml: {fid}"
+        if fid not in by_id:
+            raise ManifestError(f"{where}: no such facility in the manifest")
+        raw = raw or {}
+        if not isinstance(raw, dict) or set(raw) - LOCAL_KEYS:
+            raise ManifestError(f"{where}: unknown key(s) (known: {sorted(LOCAL_KEYS)})")
+        accounts = raw.get("accounts") or {}
+        if not isinstance(accounts, dict):
+            raise ManifestError(f"{where}: `accounts` maps a route to its account")
+        names = {r.name for r in by_id[fid].routes}
+        if set(accounts) - names:
+            raise ManifestError(f"{where}: `accounts` names a route it does not have ({sorted(set(accounts) - names)})")
+        host = raw.get("ssh_host")
+        out[fid] = LocalFacility(ssh_host=_host(host, f"{where} ssh_host") if host else None,
+                                 accounts={str(k): str(v) for k, v in accounts.items()}, gpu=bool(raw.get("gpu")))
+    scrub = data.get("scrub") or []
+    if not isinstance(scrub, list):
+        raise ManifestError("live/facilities.local.yaml: `scrub` is a list of strings")
+    return Local(facilities=out, scrub=tuple(str(s) for s in scrub))
+
+
+def load_local(path: Path, facilities: Sequence[Facility]) -> Local:
+    """The local file at `path`; an empty one when there is none (registry routes still run; brought clusters are
+    skipped, having no host)."""
+    if not path.is_file():
+        return Local()
+    return parse_local(yaml.safe_load(path.read_text()), facilities)

@@ -1,0 +1,66 @@
+name: facility-status
+
+# Re-colours the README's facility badges by their results' age, daily, so a badge stays true without a sweep (green
+# within 30 days, yellow within 90, grey when older): live/recolour.py from main, run on a checkout of the
+# facility-status branch, which a sweep (live/run.py) writes. Commits and pushes to facility-status only, and only
+# when a badge changed. Nothing to do (exit 0) until the first sweep has created the branch. The default token only.
+
+on:
+  schedule:
+    - cron: "17 6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: facility-status
+  cancel-in-progress: false
+
+jobs:
+  recolour:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          path: main
+          persist-credentials: false
+
+      - name: does facility-status exist yet
+        id: branch
+        run: |
+          set +e
+          git -C main ls-remote --exit-code --heads "https://github.com/${{ github.repository }}.git" facility-status >/dev/null
+          rc=$?
+          set -e
+          case $rc in
+            0) echo "exists=true" >> "$GITHUB_OUTPUT" ;;
+            2) echo "exists=false" >> "$GITHUB_OUTPUT"; echo "no facility-status branch yet: nothing to re-colour" ;;
+            *) echo "git ls-remote failed ($rc)"; exit "$rc" ;;
+          esac
+
+      - uses: actions/checkout@v4
+        if: steps.branch.outputs.exists == 'true'
+        with:
+          ref: facility-status
+          path: status
+
+      - name: re-colour
+        if: steps.branch.outputs.exists == 'true'
+        working-directory: main
+        run: python3 -m live.recolour ../status
+
+      - name: commit and push what changed
+        if: steps.branch.outputs.exists == 'true'
+        working-directory: status
+        run: |
+          git add -A
+          if git diff --cached --quiet; then
+            echo "no badge changed colour"
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -q -m "recolour: badges by age, $(date -u +%F)"
+          git push origin HEAD:facility-status

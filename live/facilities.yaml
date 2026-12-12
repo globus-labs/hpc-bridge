@@ -1,0 +1,94 @@
+# The facilities hpc-bridge's live runner checks (live/run.py; vault Planned/Live facility testing.md), in the
+# README's order. PUBLIC FACTS ONLY: this file is committed to a public repository. Your SSH hosts and aliases, login
+# names, accounts and GPU opt-in go in live/facilities.local.yaml (gitignored; start from
+# live/facilities.local.example.yaml). The runner refuses any of them here.
+#
+#   id          the badge's name: badges/<id>-<route>.json on the facility-status branch
+#   name        as the README and STATUS.md show it
+#   registry    the registry entry's id (src/hpc_bridge/catalog/seed), or null for a cluster brought as your own
+#   routes      route -> how it signs in: facility -> globus (the Globus login); personal -> key (an SSH key) or
+#               mfa (a password or a second factor, typed once per sweep in your own terminal)
+#   levels      the levels that apply: connects (free), runs (billed, small), full (billed, personal route only)
+#   login_host  the facility's public login host, for reference (the runner uses the host your local file names)
+#   paused      a reason to skip the facility in every sweep (recorded as skipped)
+#   details     a brought cluster only: public settings that correct the probe's proposal
+facilities:
+  - id: anvil
+    name: Purdue Anvil
+    registry: anvil
+    routes: {facility: globus, personal: key}
+    levels: [connects, runs, full]
+
+  - id: delta
+    name: NCSA Delta
+    registry: delta
+    routes: {facility: globus, personal: mfa}     # NCSA password + Duo
+    levels: [connects, runs, full]
+
+  - id: deltaai
+    name: NCSA DeltaAI
+    registry: null
+    routes: {personal: mfa}                       # NCSA password + Duo
+    levels: [connects, runs, full]
+
+  - id: expanse
+    name: SDSC Expanse
+    registry: expanse
+    routes: {personal: mfa}                       # ACCESS password + one-time code
+    levels: [connects, runs, full]
+
+  - id: aces
+    name: TAMU ACES
+    registry: null
+    routes: {personal: key}                       # a key from the ACES portal (49 h), through a jump host on port 8822
+    levels: [connects, runs, full]
+
+  - id: bridges2
+    name: PSC Bridges-2 RM
+    registry: null
+    routes: {personal: mfa}                       # PSC password; no core-hours left, so connects only
+    levels: [connects]
+    login_host: bridges2.psc.edu
+
+  - id: perlmutter
+    name: NERSC Perlmutter
+    registry: null
+    routes: {personal: mfa}                       # NERSC MFA
+    levels: [connects, runs, full]
+    login_host: perlmutter.nersc.gov
+
+  - id: polaris
+    name: ALCF Polaris
+    registry: polaris
+    routes: {facility: globus, personal: mfa}     # MobilePASS+
+    levels: [connects, runs, full]
+
+  - id: aurora
+    name: ALCF Aurora
+    registry: null
+    routes: {personal: mfa}                       # MobilePASS+
+    levels: [connects, runs, full]
+    login_host: aurora.alcf.anl.gov
+
+  - id: crux
+    name: ALCF Crux
+    registry: crux
+    routes: {facility: globus, personal: mfa}     # MobilePASS+; both routes since 0.1.34
+    levels: [connects, runs, full]
+
+  - id: sophia
+    name: ALCF Sophia
+    registry: null
+    routes: {personal: mfa}                       # MobilePASS+
+    levels: [connects, runs, full]
+    login_host: sophia.alcf.anl.gov
+
+  - id: midway3
+    name: UChicago Midway3
+    registry: null
+    routes: {personal: mfa}                       # Duo
+    levels: [connects, runs, full]
+    login_host: midway3.rcc.uchicago.edu
+    details:                                      # confirmed live 2026-07-09
+      interface: bond0
+      scratch_root: /scratch/midway3/{user}/.hpc-bridge

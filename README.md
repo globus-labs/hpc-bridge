@@ -147,6 +147,27 @@ Any other Slurm or PBS cluster you reach with an SSH key works too: the agent pr
 settings for you to confirm. [Facilities](docs/user/facilities.md) says what each one needs from you, and
 [Adding a facility](docs/adding-a-facility.md) how a cluster joins the registry.
 
+## Where it runs
+
+Each badge is the last live check of one route: `facility` is the facility's own endpoint (zero SSH), `personal` an
+endpoint hpc-bridge stands up over SSH. It names the level reached and its date: **connects** (free: sign-in, the
+endpoint up, commands on the login node), **runs** (one small billed block) or **full** (Jobs, a campaign and a
+swarm). Green within 30 days, yellow within 90, grey when older, red when the last check failed; facilities outside
+the registry are checked as clusters you bring. A facility, or a route, is listed once its check passes. [Details](https://github.com/globus-labs/hpc-bridge/blob/facility-status/STATUS.md).
+
+| Facility | Last checked |
+|---|---|
+| Purdue Anvil | [![Anvil facility](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/globus-labs/hpc-bridge/facility-status/badges/anvil-facility.json)](https://github.com/globus-labs/hpc-bridge/blob/facility-status/STATUS.md) [![Anvil personal](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/globus-labs/hpc-bridge/facility-status/badges/anvil-personal.json)](https://github.com/globus-labs/hpc-bridge/blob/facility-status/STATUS.md) |
+| NCSA Delta | [![Delta facility](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/globus-labs/hpc-bridge/facility-status/badges/delta-facility.json)](https://github.com/globus-labs/hpc-bridge/blob/facility-status/STATUS.md) [![Delta personal](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/globus-labs/hpc-bridge/facility-status/badges/delta-personal.json)](https://github.com/globus-labs/hpc-bridge/blob/facility-status/STATUS.md) |
+| NCSA DeltaAI | [![DeltaAI personal](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/globus-labs/hpc-bridge/facility-status/badges/deltaai-personal.json)](https://github.com/globus-labs/hpc-bridge/blob/facility-status/STATUS.md) |
+| SDSC Expanse | [![Expanse personal](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/globus-labs/hpc-bridge/facility-status/badges/expanse-personal.json)](https://github.com/globus-labs/hpc-bridge/blob/facility-status/STATUS.md) |
+| NERSC Perlmutter | [![Perlmutter personal](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/globus-labs/hpc-bridge/facility-status/badges/perlmutter-personal.json)](https://github.com/globus-labs/hpc-bridge/blob/facility-status/STATUS.md) |
+| ALCF Polaris | [![Polaris facility](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/globus-labs/hpc-bridge/facility-status/badges/polaris-facility.json)](https://github.com/globus-labs/hpc-bridge/blob/facility-status/STATUS.md) [![Polaris personal](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/globus-labs/hpc-bridge/facility-status/badges/polaris-personal.json)](https://github.com/globus-labs/hpc-bridge/blob/facility-status/STATUS.md) |
+| ALCF Aurora | [![Aurora personal](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/globus-labs/hpc-bridge/facility-status/badges/aurora-personal.json)](https://github.com/globus-labs/hpc-bridge/blob/facility-status/STATUS.md) |
+| ALCF Crux | [![Crux facility](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/globus-labs/hpc-bridge/facility-status/badges/crux-facility.json)](https://github.com/globus-labs/hpc-bridge/blob/facility-status/STATUS.md) [![Crux personal](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/globus-labs/hpc-bridge/facility-status/badges/crux-personal.json)](https://github.com/globus-labs/hpc-bridge/blob/facility-status/STATUS.md) |
+| ALCF Sophia | [![Sophia personal](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/globus-labs/hpc-bridge/facility-status/badges/sophia-personal.json)](https://github.com/globus-labs/hpc-bridge/blob/facility-status/STATUS.md) |
+| UChicago Midway3 | [![Midway3 personal](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/globus-labs/hpc-bridge/facility-status/badges/midway3-personal.json)](https://github.com/globus-labs/hpc-bridge/blob/facility-status/STATUS.md) |
+
 ## Security and trust
 
 After the one-time setup, every command carries a scoped Globus token and no SSH material, and SSH itself is key-only

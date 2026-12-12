@@ -1,0 +1,318 @@
+# Live facility testing and README badges
+
+> [!abstract] In one line
+> A scripted runner (no model) checks hpc-bridge on every facility the maintainer can reach, at three levels: connects, runs, full. It records each result with its date, and the README shows one badge per facility route, so a reader can see what works where and how recently it was proven. Decided 2026-12-08 (maintainer). **Stage 1 built 2026-12-11** (branch `feat/live-facility-badges`): the free part — the manifest, the sign-in round, `connects` on both routes, the results and badges on `facility-status`, the daily re-colour, the README table ([[#Stage 1 as built]]). `runs` and `full` (billed) are stage 2. It follows [[Facility routes]].
+
+## Why
+
+Only real facilities find some bugs. Two ad-hoc Anvil sessions (2026-11) found eight that the hermetic and fake-cluster tiers missed. A re-prove of the registry (2026-10-06) found three of four facilities broken in ways no entry could see ([[Registry health]]). Nothing re-checks a facility on the next release, and a reader of the README cannot tell which facilities work today. The maintainer asked for real-facility testing to be systematic on 2026-11-11, set its budget on 2026-11-30, and asked for README badges on 2026-12-08.
+
+## Decisions (maintainer)
+
+- **L1. Every facility the maintainer can reach gets a badge** (2026-12-08). The table below lists them; Stampede3 is added once its account clears.
+- **L2. A badge shows the level reached and the date, per route** (2026-12-08). The levels:
+  - **connects** (free): sign-in; the endpoint comes up; on the personal route, login-node commands answer.
+  - **runs** (billed, small): one block runs a command, and the spend is reconciled with the scheduler's own record.
+  - **full** (billed, personal route): Jobs, a campaign and a swarm.
+
+  Colour: green if passed within 30 days, yellow within 90, grey if older, red if the last run failed. "Skipped" (not signed in) never turns a badge red.
+- **L3. Results live on a `facility-status` branch that is never merged** (2026-12-08). It holds one JSON file per facility plus the badges' JSON. The README's badges read it, so a sweep needs no PR.
+- **L4. The maintainer starts a sweep, with one sign-in round** (2026-12-08). The runner lists the facilities whose MFA connection is not open, and the maintainer signs in to each once, in their own terminal (24 h connections). Then it runs without them. It never handles a password or one-time code ([[MFA and interactive SSH auth]]).
+- **L5. A standing budget** (2026-11-30): at most 2 SU or node-hours per run and 20 per month per facility, GPU opt-in, every run reporting its spend. The runner enforces it.
+- **L6. What each facility charges is the maintainer's to set** (2026-09-04, 2026-11-30, 2026-12-08). The runner reads
+  each facility's allocation from a gitignored local file; no project id is written in the repo, which is public
+  (2026-12-09). One allocation per facility, chosen by the maintainer; any other project the maintainer belongs to is
+  never charged.
+- **L7. No model in the runner.** It drives hpc-bridge's own functions, as `agentic/registry_reprove.py` does. The live-agent tier (`agentic/`) stays separate.
+- **L8. Every live finding becomes a hermetic or fake-cluster test,** so the live suite stays small.
+- **L9. The runner lives in a top-level `live/`** (2026-12-11), beside `src/`; the paid live-agent tier `agentic/`
+  stays separate (L7). In stage 2 it absorbs `agentic/registry_reprove.py`.
+- **L10. The badges are in the main README and point at files on `facility-status`** (2026-12-11). The README's table
+  is written once, on `main`; a sweep commits to `facility-status` only. A badge is
+  `[![Crux personal](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/globus-labs/hpc-bridge/facility-status/badges/crux-personal.json)](https://github.com/globus-labs/hpc-bridge/blob/facility-status/STATUS.md)`.
+- **L11. `facility-status` is an orphan branch** (no code history), worked on in its own worktree that the runner
+  creates, never the main checkout (2026-12-11).
+- **L12. Re-colour daily** (2026-12-11). A badge's colour depends on its result's age: `brightgreen` for a pass within
+  30 days, `yellow` within 90, `lightgrey` when older; `red` when the last run failed; a `skipped` run never changes
+  it (the result before it stands); a route never run is grey "not yet run". So that the colour stays true without a
+  sweep, a stdlib-only `live/recolour.py` recomputes every badge from the per-facility results by date, and a
+  scheduled workflow (`.github/workflows/facility-status.yml`: daily cron and `workflow_dispatch`, `contents:
+  write`, the default token only) runs it from `main` on a checkout of `facility-status`, commits and pushes only
+  what changed, and does nothing until the branch exists. The badge's label is the route (`facility` / `personal`),
+  its message `<level> · <YYYY-MM-DD>` (or `failed · <date>`, `not yet run`).
+- **L13. A teardown never closes the shared SSH ControlMaster** (2026-12-11): a product change on its own branch
+  (ControlPersist reaps an idle master); the runner ends every `connects` with a full teardown and builds nothing
+  around the master.
+
+From the first review of the build (2026-12-11):
+- **L14. Privacy by allow-list.** The public results are built from an allow-list, never from scrubbed raw text. A
+  reason is a step and a failure kind from a fixed vocabulary (`live/public.py`: `connect: not up within 15 min`,
+  `ssh: cannot reach`, `versions: command failed (rc 2)`, `teardown: not confirmed (up)`, `error: RuntimeError` …);
+  evidence holds allow-listed keys with strict values (versions `^\d+(\.\d+){0,2}$`, three parts at most since the
+  second review, counts as ints, phases and statuses from hpc-bridge's own literals), every pattern matched whole. A
+  schema check of every file on the branch gates every commit (exit 3). What hpc-bridge or a facility printed stays in
+  the local log (scrubbed, 0600).
+- **L15. Ctrl-C loses nothing and leaves nothing unsaid.** The route in flight is `interrupted` (skipped, never a
+  pass); its teardown still runs, with further Ctrl-C held off until it ends (L21); one that does not finish names the
+  endpoint and how to tear it down. The log and the results so far are always written (exit 130).
+- **L16. Git can neither lose a result nor force anything.** The worktree is prepared and cleaned before any connect;
+  a sweep's results are saved under `<root>/results/` before git is touched (`--apply` publishes them later); before
+  a commit the worktree is reset to origin's branch (L20), so the commit fast-forwards whatever the daily re-colour
+  pushed. Never a force-push.
+- **L17. One clock reading**, after the sign-in round: the sweep's id and every result's date, UTC.
+- **L18. The never-bills rail is tested at run time.** The end-to-end test runs behind guards on every server entry
+  point the runner can reach, bound by their real signatures (a shape or a spend confirmation by position counts); the
+  source scan stays as a second line.
+- **L19. The runner's state, all of it.** Its plugin data too (`CLAUDE_PLUGIN_DATA=<root>/plugin-data`: the registry
+  cache a probe writes), and the per-user overrides (`HPC_BRIDGE_SSH_USER`, `_SSH_KEY`, `_SCRATCH`, `_REMOTE_VENV`,
+  `_CATALOG_FILE`) dropped. The remote endpoint venv stays shared with the maintainer's own: hpc-bridge keys it per
+  endpoint version and Python, side by side (`{venv}-endpoint-<gce>-py<X.Y>`), so a different pin builds its own. A live
+  endpoint's title in the Globus web app is its name too.
+
+From the second review (2026-12-11):
+- **L20. Origin is the source of truth.** A sweep (or an `--apply`) resets the worktree to `origin/facility-status`
+  and puts only its own results on top; it never unions the worktree's own documents. A result removed on origin by
+  hand stays removed. A sweep run without `--push` leaves a local commit that the next sweep sets aside, and says so:
+  its results come back only by an explicit `--apply` of its kept file. Wherever results combine, the later sweep
+  wins: an `--apply` of an older sweep changes nothing it has since been superseded on.
+- **L21. The file set derives from the documents** (amended by L25). A publish (and the daily re-colour) writes
+  exactly the files the facility documents imply and deletes every other generated one, so no stale badge stays
+  behind. `check_tree` stays strict.
+- **L22. Ctrl-C at the terminal is held off too** (completed by L26). A terminal Ctrl-C signals the whole foreground
+  process group, the teardown's ssh included, whatever Python does with its own SIGINT: during a teardown (and the
+  results' write) the runner turns the terminal's ISIG off and restores it after, an error included. With no terminal
+  it says so and holds off its own SIGINT. A cancel that reaches the shielded teardown waits for it; it is never
+  abandoned.
+- **L23. The runner shares the maintainer's open SSH sign-ins** (maintainer, 2026-12-11). Its state stays its own,
+  but its hpc-bridge keeps its SSH sockets in `~/.hpc-bridge/cm` (`HPC_BRIDGE_SSH_CONTROL_DIR`, PR #322;
+  `--ssh-control-dir` names another), where the maintainer's ssh config keeps their MFA facilities' masters, so a
+  connection already open is used. The sign-in round checks the masters where hpc-bridge will look, and for one not
+  open prints the maintainer's own `ssh <alias> true` when their config lands it there (`ssh -G`: ControlMaster on,
+  ControlPersist, ControlPath `<dir>/%C`), else hpc-bridge's pre-auth line for that dir. Safe since a teardown never
+  closes a shared master (#321). A bad dir (relative, too long, a symlink, a file, another user's) is refused before
+  anything is done; a `--root` inside `~/.hpc-bridge` is refused (the runner's state is never the maintainer's), and
+  hpc-bridge still refuses its default state dir outright (`HPC_BRIDGE_TEST_GUARD`). The refusal of a root too long
+  for a socket path, which only kept hpc-bridge off the maintainer's masters, is gone. **Before PR #322** hpc-bridge
+  ignores the setting (an unknown env var) and keeps its sockets in the runner's state dir: the runner says so, and
+  its sign-in lines then open masters there.
+- **Smaller rulings:** `--dry-run` wins everywhere (with `--apply` it prints what would be committed and touches
+  nothing); an `--apply` colours the badges as of today, UTC, and its commit message names the sweep by the id the
+  file holds, never the file's name; the runner removes its own worktree registration when its folder is gone and
+  never runs a repo-wide `git worktree prune`; the versions are never read from a command's output (L24).
+
+From the third review (2026-12-11):
+- **L24. The versions are the canary's.** hpc-bridge's session wrapper takes the endpoint venv off PATH for every
+  `run_shell` (`session_shell.ENDPOINT_VENV_SCRUB`), so a login-shape `python3` is the node's own, with no endpoint to
+  ask: the earlier marker-line check failed on every real personal route (its fake answered 0). The Python and endpoint
+  versions are the login worker's canary's structured fields (`CanaryResult.worker_python`, `worker_gce`; the canary
+  is never wrapped), each published only when it matches the version pattern; no command asks for them. The fakes now
+  answer as the wrapper does (a `python3` without the endpoint fails).
+- **L25. Publishing keeps every document and route; `--retire` is the one way out.** A sweep or an `--apply` from an
+  older checkout, whose manifest lacks a facility or a route a newer one added, must not wipe its results: the rebuild
+  keeps every document and route on the branch, known to the manifest or not, and deletes only generated files no kept
+  document implies. `python -m live.run --retire FACILITY[:ROUTE]` (repeatable, `--dry-run` aware) removes one on
+  purpose — results, document (or the route in it) and badges — on top of origin's branch. A route dropped from the
+  manifest therefore stays (with its badge) until retired; a retired facility the manifest still lists comes back,
+  "not yet run", at the next sweep.
+- **L26. A Ctrl-C typed during the hold is read, not lost.** With ISIG off no SIGINT comes, so during a hold ICANON is
+  off too and the runner reads the terminal: a 0x03 is a press, said once (the teardown finishes, the route is marked
+  interrupted and the sweep stops after it); a 0x1c (Ctrl-\\) gives the terminal back and quits at once (SIGQUIT), as
+  it always did. On the way out the terminal is restored and pending input flushed (`tcflush`), so no stray `^C` reaches
+  the shell. The terminal is touched only from the foreground (`tcgetpgrp == getpgrp`): from the background
+  `tcsetattr` would stop the run (SIGTTOU), so there it is left alone, said once, and only the runner's own SIGINT is
+  held.
+- **L27. A sign-in must outlast the sweep.** The maintainer's own `ssh <alias> true` is offered only when their ssh
+  config lands its master in the shared dir AND keeps it at least 8 h (`ControlPersist`; `--sign-in-min-hours`);
+  otherwise the runner prints hpc-bridge's own line, which keeps it 24 h.
+- **L29 (fourth review). git runs with the terminal as the maintainer has it.** The watcher of L26 would eat a
+  credential, passphrase, host-key or pinentry prompt, so around git (the results' write, the commit, the push) only
+  the runner's own SIGINT is held, and git runs with `GIT_TERMINAL_PROMPT=0`: a push that needs the maintainer fails
+  fast, says "git needs you to authenticate first", keeps the results and gives the `--apply … --push` command (exit
+  4). The watcher returns when the terminal hangs up (an empty read) instead of spinning.
+- **L30 (fourth review). An open sign-in that may not last is warned about.** A master already open whose
+  maintainer's ssh config keeps it under the minimum (`ssh -G` ControlPersist < `--sign-in-min-hours`) is named, with
+  its persist time and how to replace it with one kept 24 h; the round neither asks nor skips for it.
+- **L31 (fourth review). A document a checkout does not know passes through; one it would change must validate.**
+  What a newer checkout published (a stage-2 evidence key, say) is already public. A document this run does not change
+  is written back byte for byte and is not checked (`public.within`: origin's, or origin's minus retired routes); one it
+  changes must pass this checkout's allow-list after the change, else the run refuses — "this checkout is older than
+  the results on facility-status: update it" (exit 3). `--retire` of such a document is allowed. STATUS.md and the
+  badges render only the routes, levels and fields this checkout knows (a badge of a route it does not know is kept as
+  it is), so `check_tree`'s STATUS.md equality still holds and no unknown key is ever copied verbatim.
+- **L32 (the first live sweep, 2026-12-11). Every call into hpc-bridge has a budget.** Midway3's probe hung over SSH
+  for 16 minutes, and the sweep with it: the 15-minute wait had been checked only between calls. Each call now runs
+  under `asyncio.wait_for` (`connects._within`): the connect phase, the probe included, within `CONNECT_WAIT_S` (one
+  deadline per route), each login check within `LOGIN_CALL_S`, each teardown call within `TEARDOWN_CALL_S`. A call that
+  never answers is `connect: not up within 15 min` or `login: no answer in time`; the teardown runs either way, and one
+  that never answers is "not confirmed", with the endpoint named for a teardown by hand. hpc-bridge's SSH helper kills
+  its ssh child when cancelled.
+- **L28. A set-aside sweep is never silently lost.** Every run on `facility-status` ends by listing each saved sweep
+  in `<root>/results/` whose results origin does not have yet (one that would change origin's documents if applied),
+  with the exact `python -m live.run --apply <file> --push` for each; a `--push` run (sweep or `--apply`) says it at
+  its start too.
+
+## The facilities
+
+| Facility | Routes | Charges | Levels | Sign-in |
+|---|---|---|---|---|
+| Anvil | facility, personal | an ACCESS allocation (CPU and GPU accounts) | all | Globus; SSH key |
+| Delta | facility, personal | an ACCESS allocation (GPU account) | all | Globus; NCSA password + Duo |
+| DeltaAI | personal | an ACCESS allocation | all | NCSA password + Duo |
+| Expanse | personal | an ACCESS allocation | all | ACCESS password + one-time code |
+| ACES | personal | an ACCESS allocation | all | a key from the ACES portal (49 h), through a jump host on port 8822 |
+| Bridges-2 RM | personal | — (no core-hours left) | connects | PSC password; down for a migration from 2026-11-09 (4–6 weeks) |
+| Perlmutter | personal | a NERSC project (GPU) | all (GPU) | NERSC MFA |
+| Polaris | facility, personal | an ALCF project | all | Globus; MobilePASS+ |
+| Aurora | personal | an ALCF project (ends 2027-01-17) | all | MobilePASS+ |
+| Crux | facility, personal | an ALCF project | all | Globus; MobilePASS+ |
+| Sophia | personal | an ALCF project | all | MobilePASS+ |
+| Midway3 | personal | a UChicago RCC account | all | Duo |
+
+**Delta and DeltaAI were paused** from 2026-12-08 until NCSA Duo was enrolled on the maintainer's new phone; back on
+2026-12-09.
+
+Facilities without a registry entry (DeltaAI, ACES, Bridges-2, Perlmutter, Aurora, Sophia, Midway3) are tested as brought clusters first. Each is added to the registry once it passes `connects`, from the configuration the probe found. Crux joined the registry with both routes in 0.1.34 (2026-12-10).
+
+## Design
+
+### The facility list (manifest)
+Two YAML files beside the runner (as built, 2026-12-11):
+- **`live/facilities.yaml`, committed: public facts only.** Per facility: an id (the badge's name), a display name, the
+  registry id (or null for a brought cluster, whose routes are `personal` only), the routes with their sign-in kind
+  (`globus` for a facility route; `key` or `mfa` for a personal one), the levels that apply, and at most the public
+  login host; optionally `paused` (a reason: every sweep records it as skipped) and, for a brought cluster,
+  `details` (public corrections to the probe's proposal, e.g. Midway3's `interface: bond0`). A per-user key there
+  (`account`, `ssh_host`, `alias`, `user`, `gpu`, `project` …) is refused, at any depth, and so is a registry id the
+  seed does not have or a route it does not offer.
+- **`live/facilities.local.yaml`, gitignored: the maintainer's.** Per facility: `ssh_host` (the host or alias their
+  `~/.ssh/config` knows: required for a brought cluster, optional for a registry personal route, whose registry host
+  is the default), `accounts` (route → the one allocation it may charge: stage 2) and `gpu` (stage 2); and `scrub`, more
+  strings never to publish. `live/facilities.local.example.yaml` is the committed template, with placeholders.
+
+The cheapest partition and size for `runs` come with stage 2.
+
+### A sweep
+1. **Sign-in round.**
+   - `ssh -O check <alias>` for each `mfa` facility.
+   - List the ones not open, with the line to run (`ssh <alias> true`), and wait until the maintainer says go.
+   - Check the Globus login once (`authenticate` status).
+   - A facility still closed is `skipped`.
+2. **Per facility and route, in order, stopping at the first failure:**
+   - **connects:**
+     - `connect_facility`, then wait for the endpoint;
+     - on the personal route: `run_shell(shape="login")` for the scheduler listing, the allocation listing where a parser exists, and the Python and endpoint versions;
+     - then stop. On the facility route this is attach and detach.
+   - **runs:**
+     - the budget check: the worst case from hpc-bridge's own terms, against what is left of the run and month caps; refuse before asking otherwise;
+     - one block on the cheap partition, `hostname`, then stop;
+     - wait for the queue to be empty of our job, then read the scheduler's accounting (`sacct` / `qstat -x`) and compare it with hpc-bridge's meter.
+     - On a facility route a pass writes the entry's `verification` block, as `registry_reprove.py` does today; it absorbs that script.
+   - **full** (personal route only):
+     - `submit_job` (a tiny job), `open_campaign` (two rows, drain), then a one-node swarm with one command;
+     - each is stopped and checked to have left the queue.
+3. **Results.**
+   - One JSON file per facility on `facility-status`, in its own worktree, never the main checkout. Per route and level it records: result, date, hpc-bridge version, spend, and a short reason.
+   - Shields.io endpoint JSON per route, under `badges/`.
+   - A `STATUS.md` matrix: facility × level × route, each cell with its date.
+   - Committed, then pushed at the end of the sweep the maintainer started.
+
+### Rails
+- Spend stays inside L5 and L6. A wait whose estimate passes the run's walltime is `skipped`, not billed.
+- `qdel` / `scancel` by job id only. Every billed step ends with a stop and an empty-queue check.
+- The runner's own state directory, never `~/.hpc-bridge` (`HPC_BRIDGE_STATE_DIR`). SSH reuses the maintainer's connections through their `~/.ssh/config`.
+- A failure leaves its evidence: the step, hpc-bridge's answer, and the job id, in the facility's JSON.
+
+### The README
+A "Where it runs" table, one row per facility, with one badge per route — only the facilities and routes whose check
+has passed (the maintainer, 2026-12-11: "the badges for facilities that are known good"); a route is added to the table
+once a sweep passes it, while every facility in the manifest is still swept:
+
+```
+![Anvil personal](https://img.shields.io/endpoint?url=<raw facility-status/badges/anvil-personal.json>)
+```
+
+Each badge links to `STATUS.md` on the status branch. The badge text is the route, the level and the date: label
+`personal`, message `full · 2026-12-12` (L12).
+
+## Stage 1 as built (2026-12-11)
+
+`live/` (L9): `run.py` (the CLI and the sweep), `manifest.py`, `signin.py`, `connects.py`, `scrub.py` (the local
+log's), `branch.py`, and the stdlib-only `status.py` (the results format, badges and STATUS.md), `public.py` (the
+allow-list, L14) and `recolour.py`. Tests: `tests/test_live_runner.py` (hermetic, in the unit tier): the end-to-end
+sweep runs behind runtime guards on every server entry point it can reach (L18), and a source scan fails if anything
+in `live/` names a billed call (`shape="compute"`, `confirm_spend`, `ensure_endpoint_up`, `submit_job`, `run_batch`,
+`open_campaign`, `open_swarm`, `export_handoff`).
+
+- **`connects`, facility route:** `connect_facility` (attach; `needs_account` is a pass), then `teardown_endpoint`
+  (a detach: this process's state only). No SSH.
+- **`connects`, personal route and brought cluster:** `connect_facility` until the login node is up (`provisioning`
+  polled for up to 15 minutes; a brought cluster is probed afresh every sweep — the config a sweep before proved is
+  dropped from hpc-bridge's cache in the runner's state first — and the proposal is confirmed as it stands, `env_setup`
+  left to the server, the manifest's `details` applied); then `run_shell(shape="login")` for the scheduler's listing
+  (`sinfo -h -s` / `qstat -Q`, stdout counted, no pipe) and, where hpc-bridge has a parser, the allocation listing
+  (parsed, counted); the Python and endpoint versions are the login worker's canary's (L24); then a full
+  `teardown_endpoint` (L13), retried while it answers `tearing_down`. A teardown that
+  does not reach `down` fails the level and is printed as a warning naming the endpoint and how to tear it down.
+- **What counts as skipped:** a host still closed after the sign-in round, `needs_preauth`, `needs_login`, and a
+  connect refused with NO SSH ACCESS (a sign-in matter, never red); `paused`; a brought cluster with no `ssh_host` in
+  the local file; an interrupted route (L15). Anything else that is not up is failed, with its step and a kind:
+  `ssh: cannot reach`, `ssh: timed out`, `connect: endpoint offline`, `connect: not up within 15 min`,
+  `connect: answered <phase>`, `<check>: command failed (rc N)`, `error: <exception class>`.
+- **The order of a sweep:** the plan; the Globus login; the `facility-status` worktree (L16: a git problem stops here,
+  before any connect); the sign-in round; the one clock reading (L17); the routes; then the log and the results are
+  written under `<root>` and published with Ctrl-C held off.
+- **Findings that shaped it:**
+  - *Where hpc-bridge looks for a sign-in.* hpc-bridge passes its own `-o ControlPath=<control dir>/%C`, which wins
+    over the maintainer's `~/.ssh/config`; its control dir was its state dir's `cm`. With a state dir of the runner's
+    own, the maintainer's open masters (their config keeps them at `~/.hpc-bridge/cm/%C`) were never ridden, and a
+    teardown closed whatever master it used. The first build therefore opened masters of its own; the product changes
+    #321 (a teardown never closes a shared master) and #322 (`HPC_BRIDGE_SSH_CONTROL_DIR`) made sharing the
+    maintainer's the better answer (L23).
+  - *The runner's endpoints have names of their own* (`hpc-bridge-live-<route id>`; a brought cluster's through
+    `HPC_BRIDGE_ENDPOINT_NAME`), and titles the same (L19): under the maintainer's Globus identity the default names
+    (`hpc-bridge-<host>`, `hpc-bridge-<id>-personal`) are their own endpoints', which a connect would reattach to and
+    a teardown delete.
+  - *Stop or teardown:* `stop_endpoint` leaves the manager running on the login node (by design); `teardown_endpoint`
+    stops and deletes it, and (since #321) never closes the shared master it borrowed.
+- **Privacy (L14):** the public files are built from the allow-list alone and checked against it, file by file, before
+  every commit: a facility document's every field, each badge's, and STATUS.md and README.md as drawn from them; any
+  other file is refused. The first build scrubbed raw text into the reasons, and the review found what a scrub misses
+  (an address before a full stop, compressed IPv6, an account the local file does not list, a login joined with `_`).
+  The scrub now serves the local log and the terminal only: the maintainer's login names (local, and each host's and
+  its ProxyJump's from `ssh -G`), the accounts and hosts in the local file, the accounts an allocation listing showed,
+  the jump hosts, its `scrub` list, and anyone's `user@`, home paths and IP addresses.
+
+### How to run a sweep
+
+1. Once: copy `live/facilities.local.example.yaml` to `live/facilities.local.yaml` and fill in your hosts.
+2. `python -m live.run --dry-run` prints the plan and which MFA connections are open (your own, in
+   `~/.hpc-bridge/cm`: L23). Nothing remote.
+3. `python -m live.run [--only crux,anvil]`: the Globus login is checked; the runner lists each MFA connection not
+   open with the line to run in your own terminal (usually your own `ssh <alias> true`) and waits for Enter (`skip`
+   goes without them); then it runs.
+4. It keeps the results in `<root>/results/<sweep>.json`, commits to `facility-status` in its worktree
+   (`<root>/facility-status`) and says what it did. Add `--push` to push at the end (a fast-forward); `--results DIR`
+   writes to a plain folder instead (no git). Every run ends with the saved sweeps origin does not have yet, each with
+   its command (L28): `python -m live.run --apply <root>/results/<sweep>.json [--push]` publishes one; with
+   `--dry-run` it only says what it would commit.
+5. To take a facility or a route off the branch: `python -m live.run --retire FACILITY[:ROUTE] [--push]` (L25;
+   `--dry-run` says what would go).
+
+`<root>` is `hpcb-live` in the user cache (`~/Library/Caches` on macOS, `$XDG_CACHE_HOME` or `~/.cache` elsewhere), or
+`--root` / `HPC_BRIDGE_LIVE_DIR`. hpc-bridge's state for the sweep is `<root>/state` (`HPC_BRIDGE_STATE_DIR`, with
+`HPC_BRIDGE_TEST_GUARD=1` so the default `~/.hpc-bridge` is refused outright) and its plugin data `<root>/plugin-data`
+(`CLAUDE_PLUGIN_DATA`); its SSH sockets are the maintainer's (`HPC_BRIDGE_SSH_CONTROL_DIR=~/.hpc-bridge/cm`, L23; on
+hpc-bridge from before PR #322, `<root>/state/cm`). The first sweep on a facility may build hpc-bridge's endpoint venv
+on its login node (free, minutes), as any first connect does. Exit: 0, all passed or skipped; 1, a failure among the
+results; 2, nothing run (a refusal: no Globus login, a bad manifest or SSH control dir, a root inside `~/.hpc-bridge`,
+`--level runs`, git refusing the worktree); 3, the allow-list refused the public files (nothing committed); 4, git
+failed after the sweep (the results kept); 130, interrupted.
+
+## Open (to settle in the build)
+- ~~Where the runner lives~~: a top-level `live/` (L9, 2026-12-11).
+- What `full` asks of a swarm on facilities whose small jobs queue for hours. The swarm step may move to its own level.
+- Perlmutter's sign-in: NERSC's 24 h SSH key (sshproxy) or a ControlMaster.
+- Bridges-2 was down for a migration from 2026-11-09 (4–6 weeks): `paused:` in the manifest skips it, if it still is.
+
+## See also
+[[Facility routes]] · [[Registry health]] · [[MFA and interactive SSH auth]] · [[Cost control]] · [[Batch and swarm execution]] · [[Agent swarms]] · [[Facility catalog]]
