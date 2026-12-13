@@ -3295,9 +3295,11 @@ async def _teardown_seeded_store(app: AppCtx, st: EndpointStatus) -> EndpointSta
         if report.get("record_error"):
             words += f" But hpc-bridge's local record of it was not updated: {report['record_error']}."
     elif report.get("manager"):
-        words = (f"{copy} was NOT removed: {report.get('error')}, so a globus-compute manager may be running in that "
-                 "home and using it (every endpoint there shares the store). Once no manager runs there (a teardown "
-                 "of the endpoint it belongs to stops it), teardown_endpoint removes it.")
+        words = (f"{copy} was NOT removed: {report.get('error')}, so a globus-compute process may be running in that "
+                 "home and using it (every endpoint there shares the store, and a live one touches its pid file every "
+                 "15 s). If it is an endpoint's manager, a teardown of that endpoint stops it. If no globus-compute "
+                 "process runs there (a stale pid file a killed worker left), remove that file, then call "
+                 "teardown_endpoint again.")
     else:
         words = failed.format(report.get("error"))
     lead = (st.notice or "").strip()
@@ -3676,15 +3678,12 @@ async def _finish_teardown(app: AppCtx, eid: str, *, fac=None) -> EndpointStatus
                     return _teardown_failed(app, eid, report.get("error") or "ssh failed", ssh_denial=True, fac=fac)
                 if report.get("wrong_node"):   # its connection reached another login node: nothing was done there
                     return _teardown_failed(app, eid, report.get("error") or "ssh reached another login node", fac=fac)
-                unconfirmed = "stopped" in report and report["stopped"] is None  # measured (absent = not reported)
-                if unconfirmed and not report.get("deleted"):
-                    done = ["the Globus token copy hpc-bridge placed there was removed"] \
-                        if report.get("credentials_wiped") else []
+                if "stopped" in report and report["stopped"] is None:   # measured (absent = not reported): not known,
+                    # so nothing was removed (review round 2 of the teardown fixes: it had deleted and wiped)
                     return _teardown_failed(
                         app, eid, "the manager's stop could not be confirmed — the login node did not answer in time"
-                        + (f" ({report.get('error')})" if report.get("error") else "")
-                        + (f"; {'; '.join(done)}" if done else ""), fac=fac, unconfirmed=True)
-                if not unconfirmed and not report.get("stopped", True):
+                        + (f" ({report.get('error')})" if report.get("error") else ""), fac=fac, unconfirmed=True)
+                if not report.get("stopped", True):
                     # judged only after the facility waited out the manager's own shutdown, bounded (`stop_waited`)
                     waited, said = report.get("stop_waited"), report.get("error")
                     last = next((ln.strip() for ln in reversed(str(said or "").splitlines()) if ln.strip()), "")
@@ -3712,9 +3711,7 @@ async def _finish_teardown(app: AppCtx, eid: str, *, fac=None) -> EndpointStatus
                         app, eid, "`globus-compute-endpoint stop` failed and the manager still "
                         + (f"reported running {waited:.0f} s later" if waited else "reports running")
                         + (f": {said}" if said else ""), fac=fac)
-                deleted = ("manager deleted (its stop was not confirmed in time, but the delete went through)"
-                           if unconfirmed else
-                           "manager gce-stopped + deleted" if report.get("deleted") else
+                deleted = ("manager gce-stopped + deleted" if report.get("deleted") else
                            "manager gce-stopped, but DELETE FAILED: the endpoint directory and its registration "
                            "remain on the login node (the next connect will re-adopt them)"
                            + (f" — {report.get('delete_error')}" if report.get("delete_error") else ""))
@@ -3766,7 +3763,8 @@ def _teardown_failed(app: AppCtx, eid: str, why: str, *, ssh_denial: bool = Fals
     fac = fac if fac is not None else app.facility
     target = getattr(getattr(fac, "cli", None), "target", None)
     facility = app.machine or "the facility"
-    head = ("TEARDOWN NOT CONFIRMED — the manager may or may not have stopped, and its endpoint was not deleted. "
+    head = ("TEARDOWN NOT CONFIRMED — nothing was removed: the manager may or may not have stopped, so its endpoint "
+            "and any token copy hpc-bridge placed there are still in place. "
             if unconfirmed else
             "TEARDOWN FAILED — nothing was removed: the login-node manager is STILL RUNNING and any token copy "
             "hpc-bridge placed there is still in place. ")

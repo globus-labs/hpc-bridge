@@ -780,11 +780,13 @@ async def test_a_seeded_store_on_a_one_time_code_facility_waits_for_the_users_si
 
 
 @pytest.mark.parametrize("report, said", [
-    ({"removed": False, "manager": True, "host": HOST, "error": "~/.globus_compute/hpc-bridge-other/daemon.pid is there"},
+    ({"removed": False, "manager": True, "host": HOST,
+      "error": "~/.globus_compute/hpc-bridge-other/daemon.pid was touched within the last 3 minutes"},
      f"The Globus token copy hpc-bridge placed on {HOST} was NOT removed: ~/.globus_compute/hpc-bridge-other/daemon.pid "
-     "is there, so a globus-compute manager may be running in that home and using it (every endpoint there shares "
-     "the store). Once no manager runs there (a teardown of the endpoint it belongs to stops it), teardown_endpoint "
-     "removes it."),
+     "was touched within the last 3 minutes, so a globus-compute process may be running in that home and using it "
+     "(every endpoint there shares the store, and a live one touches its pid file every 15 s). If it is an endpoint's "
+     "manager, a teardown of that endpoint stops it. If no globus-compute process runs there (a stale pid file a "
+     "killed worker left), remove that file, then call teardown_endpoint again."),
     ({"removed": False, "manager": False, "host": HOST, "error": "ssh: connect to host login port 22: timed out"},
      f"The Globus token copy hpc-bridge placed on {HOST} could NOT be removed (ssh: connect to host login port 22: timed "
      "out); hpc-bridge's record keeps it, so teardown_endpoint removes it once the login node answers."),

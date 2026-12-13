@@ -1413,9 +1413,34 @@ async def test_a_list_that_hangs_during_the_wait_is_cut_at_the_teardowns_ssh_tim
         async def status(self, name):
             await asyncio.Event().wait()   # never answers
 
-    fac = SlurmFacility(_profile(), cli=_Hangs(_test_clock(monkeypatch), 1e9))
-    report = await asyncio.wait_for(fac.teardown("eid-1"), 5.0)   # (before the bound: it never answered)
+    cli = _Hangs(_test_clock(monkeypatch), 1e9)
+    fac = SlurmFacility(_profile(), cli=cli)
+    fac._seeded_credentials = True
+    report = await asyncio.wait_for(fac.teardown("eid-1", wipe_credentials=True), 5.0)   # (before the bound: no answer)
     assert report["stopped"] is None and "timed out" in report["error"], report   # unconfirmed: nothing measured
+    # review round 2, #1: a `list` cut at the teardown's 30 s (it had `_gce`'s 120 s) may have been about to say
+    # "running": a read that timed out is not known, and not known removes nothing
+    assert not {"delete", "remove_uep_dirs", "wipe"} & set(_kinds(cli)), _kinds(cli)
+    assert not report["deleted"] and not report["credentials_wiped"]
+
+
+async def test_an_unconfirmed_stop_removes_nothing_only_a_read_that_says_stopped_does(monkeypatch):
+    # review round 2, #1: the stop timed out and so did its re-check — before, "unconfirmed" went on to delete
+    class _AllSlow(_FakeRemoteCLI):
+        async def stop(self, name):
+            self.calls.append(("stop", name))
+            raise TimeoutError()
+
+        async def status(self, name):
+            self.calls.append(("status", name))
+            raise TimeoutError()
+
+    cli = _AllSlow()
+    fac = SlurmFacility(_profile(), cli=cli)
+    fac._seeded_credentials = True
+    report = await fac.teardown("eid-1", wipe_credentials=True)
+    assert report["stopped"] is None and _kinds(cli) == ["stop", "status", "cancel_blocks"], _kinds(cli)
+    assert not report["deleted"] and not report["credentials_wiped"]
 
 
 async def test_a_list_that_fails_after_the_stop_says_the_manager_is_not_known_never_shutting_down(monkeypatch):
@@ -1451,6 +1476,37 @@ async def test_a_manager_that_outlives_the_wait_twice_is_stuck_not_shutting_down
     assert first["shutting_down"] is True and not first.get("stuck"), first
     assert second["shutting_down"] is False and second["stuck"] is True, second
     assert (await fac.teardown("eid-2"))["shutting_down"] is True   # another endpoint starts its own count
+
+
+class _Moody(_SlowManager):
+    """A manager that is either hung (it ignores the stop) or stops at once, as `mode` says."""
+
+    mode = "hung"
+
+    async def stop(self, name):
+        self.calls.append(("stop", name))
+        return (0, "") if self.mode == "clean" else (1, GCE_STOP_GAVE_UP)
+
+    async def status(self, name):
+        self.calls.append(("status", name))
+        return "running" if self.mode == "hung" else "configured"
+
+
+@pytest.mark.parametrize("between", ["a teardown that stopped it", "a new start of its manager"])
+async def test_a_later_life_of_the_same_endpoint_starts_its_own_count(monkeypatch, between):
+    # review round 2, #3: the count was never cleared, so a later manager of the same id (re-adopted after a failed
+    # delete, or started again by a bring-up) was "stuck" on its first slow stop
+    cli = _Moody(_test_clock(monkeypatch), 1e9)
+    fac = SlurmFacility(_profile(), cli=cli)
+    assert (await fac.teardown("fake-eid"))["shutting_down"] is True
+    cli.mode = "clean"
+    if between == "a teardown that stopped it":
+        assert (await fac.teardown("fake-eid"))["stopped"] is True
+    else:
+        assert (await fac.provision(Profile(mode="interactive"))).endpoint_id == "fake-eid"   # `start`: a new manager
+    cli.mode = "hung"
+    later = await fac.teardown("fake-eid")
+    assert later["shutting_down"] is True and not later.get("stuck"), later
 
 
 async def test_teardown_keeps_the_record_when_delete_failed(tmp_path):

@@ -162,8 +162,10 @@ installed plugin only when that version changes); git tags mark releases.
   finish.", N being how long after the stop it was last read running. If it outlives the wait on the next teardown
   too, it is TEARDOWN FAILED with the manual step (stop its process on its login node; the pid file named). Any other
   is TEARDOWN FAILED "… still reported running N s later". A `list` that fails, or does not show the endpoint, is
-  "TEARDOWN NOT CONFIRMED … whether the manager stopped is not known". Nothing is removed from under a manager read
-  running, even when a later read times out, and the endpoint stays bound for the retry.
+  "TEARDOWN NOT CONFIRMED … whether the manager stopped is not known". Only a read that says the manager stopped
+  allows a removal: one that timed out is not known, and removes nothing (an unconfirmed stop used to go on to delete
+  the endpoint and wipe the token store, answering "down … the delete went through"; now it is "TEARDOWN NOT
+  CONFIRMED — nothing was removed"). The endpoint stays bound for the retry.
 - **A teardown after a failed first bring-up removes the token store that bring-up seeded on the login node** (#219;
   vault `Modules/server.md`, `Modules/facility-remote.md`; `server._teardown_seeded_store`, `_seeded_store_kept`,
   `facility/remote.py` `SlurmFacility.remove_seeded_store`, `seeded_store`,
@@ -176,8 +178,10 @@ installed plugin only when that version changes); git tags mark releases.
   `teardown_endpoint` answered "no endpoint was up" with no SSH and the store stayed there for good → where hpc-bridge's
   record says it placed the store for this login, the teardown removes it, as a normal teardown does, and says "The
   Globus token copy hpc-bridge placed on <host> (~/.globus_compute/storage.db) was removed". It checks first, in the
-  same command, that no endpoint in that home has a `daemon.pid` (the store is shared by every endpoint there, whatever
-  its name); if one does, nothing is removed and the answer names the pid file. Its SSH waits behind the bound
+  same command, that no endpoint in that home has a `daemon.pid` touched in the last 3 minutes (the store is shared by
+  every endpoint there, whatever its name; a live instance touches its pid file every 15 s, so an older one, such as
+  one a killed worker left, is stale and ignored). If one does, nothing is removed and the answer names the pid file
+  and the manual step. Its SSH waits behind the bound
   teardown's sign-in gate: on a one-time-code facility whose shared connection is closed, no login is sent, and the
   answer hands the sign-in to the user's own terminal. The record then says the store is gone, so a second teardown
   answers "no endpoint was up" and sends no SSH. A store the record does not say is ours (the user's own tokens) is

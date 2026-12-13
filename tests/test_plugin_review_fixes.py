@@ -633,9 +633,26 @@ def test_a_revoked_host_key_is_refused_outright(tmp_path):
 
 # --- round 3 (verification of the second round, 2026-10-05) ---------------------------------------------------------
 
-async def test_an_unconfirmed_stop_whose_delete_went_through_is_down():
-    report = {"stopped": None, "deleted": True, "credentials_wiped": True, "ssh_kept": "ssh -O exit -- h",
-              "error": "the stop timed out on the login node", "delete_error": ""}
+async def test_an_unconfirmed_stop_removes_nothing_and_says_so(tmp_path):
+    # review round 2 of the teardown fixes (2026-12-13), changed on purpose: an unconfirmed stop (the stop and its
+    # re-check timed out) had gone on to delete the endpoint and wipe the token store, answering "down … the delete went
+    # through". Only a read that says the manager stopped allows a removal now: nothing is removed, and it says so.
+    class _Slow(_BootstrapCLI):
+        async def stop(self, name):
+            raise TimeoutError
+
+        async def status(self, name):
+            raise TimeoutError
+
+    store = LoginNodeStore(tmp_path / "e.json")
+    store.put(EndpointRecord(endpoint_id="eid-1", login_host=None, alias=ALIAS, user="x-u", key_path=None,
+                             name="hpc-bridge", provisioned_at="t", seeded_credentials=True))
+    cli = _Slow(status="running", remote_db_present=True)
+    fac = SlurmFacility(_profile(), cli=cli, store=store, alias=ALIAS, client_factory=_no_endpoints)
+    report = await fac.teardown("eid-1", wipe_credentials=True)
+    assert report["stopped"] is None and not report["deleted"] and not report["credentials_wiped"], report
+    assert not {"delete", "remove_uep_dirs", "wipe"} & {c[0] for c in cli.calls}, cli.calls
+    assert store.get(alias=ALIAS, name="hpc-bridge").seeded_credentials is True   # the record stays: it is still ours
 
     class _Reports(FakeFacility):
         async def teardown(self, eid, *, wipe_credentials=False):
@@ -643,20 +660,9 @@ async def test_an_unconfirmed_stop_whose_delete_went_through_is_down():
 
     app = _ssh_app(_Reports())
     res = await server._finish_teardown(app, "eid-1")
-    assert res.status == "down" and "delete went through" in res.notice and app.state.endpoint_id is None
-
-
-async def test_an_unconfirmed_stop_reports_what_was_done():
-    report = {"stopped": None, "deleted": False, "credentials_wiped": True, "ssh_kept": "",
-              "error": "the stop timed out on the login node", "delete_error": "the delete timed out"}
-
-    class _Reports(FakeFacility):
-        async def teardown(self, eid, *, wipe_credentials=False):
-            return report
-
-    res = await server._finish_teardown(_ssh_app(_Reports()), "eid-1")
-    assert res.status == "up" and res.notice.startswith("TEARDOWN NOT CONFIRMED")
-    assert "token copy hpc-bridge placed there was removed" in res.notice and "was closed" not in res.notice
+    assert res.status == "up" and app.state.endpoint_id == "eid-1", res.notice
+    assert res.notice.startswith("TEARDOWN NOT CONFIRMED — nothing was removed"), res.notice
+    assert "delete went through" not in res.notice and "was removed;" not in res.notice
 
 
 async def test_a_stop_that_times_out_is_re_checked_not_reported_running(tmp_path):

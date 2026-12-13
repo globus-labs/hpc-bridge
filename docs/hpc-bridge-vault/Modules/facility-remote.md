@@ -257,11 +257,16 @@ spins on the real clock. A manager gone by then is torn down as usual. One still
 `stop_waited` (how long after the stop it was last read running) and `shutting_down` (the stop's own words carry
 `TimeoutExpired`, so gce signalled it). **A manager read running once is never taken for stopped** unless a later read
 says so (review round 1: a read that timed out after a "running" one made it "unconfirmed", and the teardown removed
-its files). Only a FIRST read that times out is "unconfirmed", as before. A first read that is not "running" or
+its files). A FIRST read that times out is "unconfirmed" (`stopped: None`). **Only a read that says stopped allows a
+removal** (`stopped is True`: rc 0, or `list` says "configured"). Unconfirmed is not known: a read cut at 30 s may
+have been about to say "running", so nothing is removed (review round 2: unconfirmed had gone on to delete and wipe,
+"the delete went through"); [[server]] says TEARDOWN NOT CONFIRMED, nothing removed. A first read that is not "running" or
 "configured" (`list` failed, or did not show the endpoint) measured nothing: `state_unknown` says which, the stop is
 not stopped, and nothing is removed. A manager signalled and seen running past the wait on a second teardown of the
 same endpoint is `stuck` (`_outlived_stop`, kept on the facility object, which a teardown retry keeps): it is not
-shutting down by itself. [[server]] `_finish_teardown` says a `shutting_down` stop as "TEARDOWN NOT DONE YET … still
+shutting down by itself. The count is cleared for an endpoint once a teardown stops its manager and whenever
+`provision` starts one (review round 2: a later manager of the same id, re-adopted or started again, was "stuck" on
+its first slow stop). [[server]] `_finish_teardown` says a `shutting_down` stop as "TEARDOWN NOT DONE YET … still
 shutting down N s after `globus-compute-endpoint stop` gave up waiting for it". It says `stuck` as TEARDOWN FAILED with
 the manual step (stop its globus-compute-endpoint process on its login node; the pid file named), and `state_unknown`
 as TEARDOWN NOT CONFIRMED "… whether the manager stopped is not known". Any other is TEARDOWN FAILED "… still reported
@@ -275,10 +280,15 @@ endpoint id is known, and no endpoint's teardown would ever remove that store. `
 `teardown_endpoint` with nothing bound calls ([[server]] `_teardown_seeded_store`): where the record says hpc-bridge
 placed the store for THIS login (`seeded_store`: `bootstrap`'s own test of "ours", the record's `seeded_credentials`
 and the same user; local, no SSH), `wipe_storage_db_if_stopped` removes it in one command that first checks for
-ANY `~/.globus_compute/*/daemon.pid`: the store is the home's, shared by every endpoint there whatever its name
-(review round 1: another name's running manager was left with no store). If a pid file is there (a user endpoint's
-or a stale one refuses too), a manager may be running on that store, so nothing is removed (`manager`, naming the
-file). Its SSH first passes the bound teardown's sign-in gate ([[server]] `_login_gate`). The record then says the
+ANY `~/.globus_compute/*/daemon.pid` touched in the last `_PID_LIVE_MIN` (3) minutes (`find -mmin`, GNU and BSD
+alike): the store is the home's, shared by every endpoint there whatever its name (review round 1: another name's
+running manager was left with no store). Live is judged by the file's age, as globus-compute judges it: a live
+instance touches its pid file every 15 s, and one older than three heartbeats (90 s by default) is stale. So an older
+one, such as a `uep.*` one a killed worker left (#37), is ignored (review round 2: one of an endpoint long deleted
+refused every teardown). If a fresh one is there, a process may be running on that store, so nothing is removed
+(`manager`). The answer names the file and the manual step: a teardown of the endpoint it belongs to, or, if no
+globus-compute process runs there, remove the file. A `find` that fails checks nothing and removes nothing. Its SSH
+first passes the bound teardown's sign-in gate ([[server]] `_login_gate`). The record then says the
 store is gone (`seeded_credentials=False`, under its lock),
 so a second call finds nothing and sends no SSH. Never a store the record does not say is ours: none recorded, not
 seeded, or seeded for another user (the user's own tokens are never touched; an EMPTY store `whoami` left was

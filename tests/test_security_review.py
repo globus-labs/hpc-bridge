@@ -8,6 +8,7 @@ import os
 import shlex
 import stat
 import subprocess
+import time
 
 import pytest
 
@@ -647,15 +648,54 @@ async def test_the_left_store_is_removed_only_while_no_endpoint_in_that_home_has
     db.write_text("the store hpc-bridge placed")
     monkeypatch.setattr(remote, "ssh_exec", _login_node_shell(home))
     cli = RemoteEndpointCLI(SshTarget("login.example.edu", "u", None), "true")
-    (gc / owner / "daemon.pid").write_text("4242")   # a manager may run there, on that store
+    (gc / owner / "daemon.pid").write_text("4242")   # a manager may run there, on that store: touched just now
     verdict, said = await cli.wipe_storage_db_if_stopped("hpc-bridge-x")
-    assert verdict == "manager" and db.exists() and f"/.globus_compute/{owner}/daemon.pid" in said, said
+    assert verdict == "manager" and db.exists(), said
+    assert said == f"~/.globus_compute/{owner}/daemon.pid was touched within the last 3 minutes", said
     (gc / owner / "daemon.pid").unlink()
     assert await cli.wipe_storage_db_if_stopped("hpc-bridge-x") == ("removed", "")
     assert not db.exists()
     assert await cli.wipe_storage_db_if_stopped("hpc-bridge-x") == ("removed", "")   # nothing there: rm -f, still ok
     with pytest.raises(ValueError):
         await cli.wipe_storage_db_if_stopped("x; rm -rf ~")
+
+
+@pytest.mark.skipif(os.name == "nt", reason="the login node is a POSIX shell")
+async def test_a_stale_pid_file_a_killed_worker_left_never_keeps_the_store_for_good(tmp_path, monkeypatch):
+    # review round 2, #2: a uep.*/daemon.pid a force-killed worker left (#37: `clean_uep_pidfiles`), of an endpoint long
+    # deleted, refused every teardown, and the way out it named did not apply. A live instance touches its pid file
+    # every 15 s (globus-compute counts one stale after three heartbeats, 90 s by default): one untouched for 3 minutes
+    # is stale, and ignored; a fresher one refuses, naming the file and the manual step.
+    from hpc_bridge import connect, server
+    from hpc_bridge.context import AppCtx
+    from hpc_bridge.facility.remote import SlurmFacility
+    from hpc_bridge.profile import Profile
+    from hpc_bridge.state import EndpointRecord, LoginNodeStore
+    from tests.test_remote_facility import _profile
+
+    home = tmp_path / "home"
+    gc = home / ".globus_compute"
+    pid = gc / "uep.0b6e5c1a-1111-2222-3333-444455556666.abcdef" / "daemon.pid"
+    pid.parent.mkdir(parents=True)
+    pid.write_text("99999")
+    db = gc / "storage.db"
+    db.write_text("store")
+    monkeypatch.setattr(remote, "ssh_exec", _login_node_shell(home))
+    monkeypatch.setattr(connect, "_master_alive", lambda t: True)
+    store = LoginNodeStore(tmp_path / "e.json")
+    store.put(EndpointRecord(endpoint_id="", login_host=None, alias="login.example.edu", user="u", key_path=None,
+                             name="hpc-bridge", provisioned_at="t", seeded_credentials=True))
+    fac = SlurmFacility(_profile(), cli=RemoteEndpointCLI(SshTarget("login.example.edu", "u", None), "true"),
+                        store=store, alias="login.example.edu")
+    app = AppCtx(facility=fac, profile=Profile())
+    fresh = await server._teardown_endpoint(app)   # touched just now: it may be a live one
+    assert db.exists() and "was NOT removed: ~/.globus_compute/uep.0b6e5c1a" in fresh.notice, fresh.notice
+    assert ("If no globus-compute process runs there (a stale pid file a killed worker left), remove that file, then "
+            "call teardown_endpoint again.") in fresh.notice, fresh.notice
+    old = time.time() - 3600
+    os.utime(pid, (old, old))   # untouched for an hour: no live instance's
+    gone = await server._teardown_endpoint(app)
+    assert not db.exists() and "was removed" in gone.notice, gone.notice
 
 
 async def test_a_teardown_with_no_endpoint_removes_only_the_store_the_record_says_it_seeded(tmp_path, monkeypatch):

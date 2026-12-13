@@ -645,6 +645,7 @@ _NODE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,252}")
 _WRONG_NODE = "HPCB_WRONG_NODE="
 _WRONG_NODE_RC = 86
 _MANAGER_PID = "HPCB_MANAGER_PID"   # wipe_storage_db_if_stopped: a manager's pid file was there, so nothing was removed
+_PID_LIVE_MIN = 3   # …touched within this many minutes: a live one touches it every 15 s (stale after 90 s by default)
 
 
 class WrongLoginNode(RuntimeError):
@@ -1293,16 +1294,25 @@ class RemoteEndpointCLI:
         `rm`. The store is the home's, shared by every endpoint there, whatever its name (review round 1: another
         name's manager was left on no store); a running manager always has one (a stale one a crash left, or a user
         endpoint's, refuses too), as `_node_check` reads a manager stopped. From any login node: the home is shared.
-        `name`: the endpoint whose teardown this is (checked like every name hpc-bridge puts in a command). ("removed",
-        "") when the `rm` succeeded; ("manager", the first pid file found) when one was there and nothing was removed;
-        ("failed", the ssh's or the rm's own words) otherwise."""
+        `name`: the endpoint whose teardown this is (checked like every name hpc-bridge puts in a command). Live is
+        judged as globus-compute judges it, by the file's age: a live instance touches its pid file every 15 s, and
+        globus-compute counts one stale after three heartbeats (90 s by default) — one untouched for `_PID_LIVE_MIN`
+        minutes (`find -mmin`, GNU and BSD alike) is a stale file a killed worker left (#37: `clean_uep_pidfiles`), and
+        is ignored (review round 2: one of an endpoint long deleted refused every teardown). A `find` that fails
+        checks nothing, and nothing is removed. ("removed", "") when the `rm` succeeded (or there is no
+        ~/.globus_compute); ("manager", the first fresh pid file) when one was there and nothing was removed;
+        ("failed", the ssh's, find's or the rm's own words) otherwise."""
         if not _SAFE_NAME.fullmatch(name):   # the path is double-quoted for $HOME, so `$(…)` would EXECUTE remotely
             raise ValueError(f"unsafe endpoint name {name!r}: must match [A-Za-z0-9][A-Za-z0-9_.-]{{0,63}}")
-        script = (f'for p in "{self.remote_dir}"/*/daemon.pid; do if [ -e "$p" ]; then '
-                  f'echo "{_MANAGER_PID} ${{p#"$HOME"/}}"; exit 3; fi; done; rm -f "{self.remote_dir}/storage.db"')
+        script = (f'd="{self.remote_dir}"; [ -d "$d" ] || exit 0; '
+                  f'ps=$(find "$d" -mindepth 2 -maxdepth 2 -name daemon.pid -mmin -{_PID_LIVE_MIN}) || exit 4; '
+                  "p=$(printf '%s\\n' \"$ps\" | head -n 1); "
+                  f'if [ -n "$p" ]; then echo "{_MANAGER_PID} ${{p#"$HOME"/}}"; exit 3; fi; rm -f "$d/storage.db"')
         rc, out, err = await ssh_exec(self.target, script, timeout=_TEARDOWN_SSH_S)
         if (m := re.search(rf"{_MANAGER_PID} (.+)", out or "")) is not None:
-            return "manager", f"~/{m.group(1).strip()} is there"
+            return "manager", f"~/{m.group(1).strip()} was touched within the last {_PID_LIVE_MIN} minutes"
+        if rc == 4:
+            return "failed", "the pid files there could not be checked: " + (said_end((err or "").strip()) or "rc=4")
         return ("removed", "") if rc == 0 else ("failed", said_end((err or out or "").strip()) or f"rc={rc}")
 
     async def cancel_blocks(self, endpoint_id: str, scheduler: str = "slurm") -> list[str]:
@@ -1728,7 +1738,8 @@ class SlurmFacility:
         self.takes_pools: bool | None = None
         # The endpoints whose manager a teardown's stop signalled and still saw running past its wait (`_teardown`):
         # on the next teardown that sees it so again, it is stuck, not shutting down (review round 1: "again in a
-        # minute" on every call, forever)
+        # minute" on every call, forever). Cleared for an endpoint once a teardown stops its manager, and whenever
+        # `provision` starts one (review round 2: a later manager of the same id was "stuck" on its first slow stop)
         self._outlived_stop: set[str] = set()
 
     @property
@@ -2268,6 +2279,7 @@ class SlurmFacility:
         self.takes_resources = None
         self.takes_pools = None
         eid, host, addr = await self.cli.start(name)
+        self._outlived_stop.discard(eid)   # a new manager: an earlier one's slow stops are not its own
         node = getattr(self.cli, "login_node", None)   # the node it started on (`uname -n`, the same connection)
         # WE just wrote this endpoint's template and started it, so its own worker_init is this profile's. Do not read
         # it back: on a restart under the same id `start` returns at once and the daemon re-registers seconds later, so
@@ -2365,6 +2377,8 @@ class SlurmFacility:
         if shutting_down:
             self._outlived_stop.add(endpoint_id)
             shutting_down = not stuck
+        elif stopped is True:   # this manager is gone: a later one of the same id starts its own count
+            self._outlived_stop.discard(endpoint_id)
         # `stop` kills the manager, but an ungraceful stop leaves Parsl's block holding the
         # allocation until walltime (no manager left to scale it in). Explicitly cancel this
         # endpoint's blocks so "teardown released the compute" actually holds.
@@ -2374,12 +2388,14 @@ class SlurmFacility:
         delete_error = ""
         deleted = wiped = seed_unknown = False
         unread: str | None = None   # why the endpoint's local record cannot be read or updated
-        # A stop that FAILED with the manager still running ends here: nothing of the endpoint is removed from under
-        # it, whichever node this ssh reached (an endpoint with no login node recorded checks nothing: Perlmutter,
-        # 2026-12-02, a stop sent to another login node failed and the uep.* dirs and token store went). Unconfirmed
-        # (None, a slow filesystem's timeout) goes on, as before.
+        # Only a stop that a read says happened (rc 0, or `list` says "configured") goes on: nothing of the endpoint is
+        # removed from under a manager that may still run, whichever node this ssh reached (an endpoint with no login
+        # node recorded checks nothing: Perlmutter, 2026-12-02, a stop sent to another login node failed and the uep.*
+        # dirs and token store went). Unconfirmed (None: a read that timed out, which may have been about to say
+        # "running") is not known, and not known removes nothing (review round 2 of the teardown fixes: a re-check cut
+        # at 30 s went on to delete and wipe).
         try:
-            if stopped is not False:
+            if stopped is True:
                 try:
                     deleted = await self.cli.delete(name)  # directory + registration, else a next connect re-adopts it
                 except TimeoutError:
