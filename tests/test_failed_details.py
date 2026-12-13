@@ -683,18 +683,83 @@ async def test_a_failing_bring_up_never_drops_the_config_another_details_put_in_
         assert b.phase == "needs_account" and binding._facility_store().get(HOST)["env_setup"] == GOOD   # B proven
 
 
-async def test_teardown_on_a_dropped_binding_reaches_nothing_today(monkeypatch):
-    # item 5 — a KNOWN GAP, older than this branch, pinned so its fix changes this on purpose: after a failed bring-up no
-    # endpoint id is known, so teardown_endpoint and stop_endpoint answer "no endpoint was up" without SSH. What the
-    # failed bring-up left on the login node (the token store it seeded, ~/.globus_compute/storage.db) stays there.
-    World(monkeypatch)
-    app = _app()
-    await server._connect_facility(app, "lmodfac", ssh_host=HOST, details=_details())
-    assert app.dropped_binding is not None and app.state.endpoint_id is None
-    td = await server._teardown_endpoint(app)
+async def test_teardown_on_a_dropped_binding_removes_the_token_store_its_bring_up_seeded(monkeypatch, tmp_path):
+    # item 5, #219 — after a failed bring-up no endpoint id is known, and teardown_endpoint answered "no endpoint was up"
+    # without SSH, so the token store the bring-up seeded (~/.globus_compute/storage.db) stayed on the login node. Now
+    # the record says hpc-bridge placed it, so a teardown removes it and says so; the record then says it is gone, and
+    # a second teardown does nothing. stop_endpoint keeps it, as a stop keeps the store of an endpoint that came up, and
+    # names the call that removes it.
+    from hpc_bridge.facility import remote
+    from hpc_bridge.facility.remote import SlurmFacility
+    from hpc_bridge.state import LoginNodeStore
+    from tests.test_remote_facility import _BootstrapCLI, _no_endpoints, _profile
+
+    class _Cli(_BootstrapCLI):   # whoami fails (nobody logged in there): bootstrap seeds, then configure fails
+        def __init__(self):
+            super().__init__(status=None, remote_db_present=False)
+            self.target = SshTarget(HOST, "u", None)
+            self.removed: list[str] = []
+
+        async def configure(self, name, multi_user=False):
+            raise ConfigStepFailed(LMOD)
+
+        async def wipe_storage_db_if_stopped(self, name):
+            self.removed.append(name)
+            return "removed", ""
+
+    w, app, cli = World(monkeypatch), _app(), _Cli()
+    store = LoginNodeStore(tmp_path / "endpoints.json")
+    made = tmp_path / "t.db"
+    made.write_bytes(b"db")
+    monkeypatch.setattr(remote, "build_minimal_storage_db", lambda **kw: made)
+    monkeypatch.setattr(binding, "_facility_from_entry", lambda entry, *, account: SlurmFacility(
+        _profile(), cli=cli, client_factory=_no_endpoints, store=store, alias=HOST))
+
+    async def bring_up(app_, shape, **kw):   # the real bootstrap: it seeds, records the seed, and fails at configure
+        await app_.facility.bootstrap(app_.profile)
+        return "warm"
+
+    monkeypatch.setattr(warmth, "_provision", bring_up)
+    res = await server._connect_facility(app, "lmodfac", ssh_host=HOST, details=_details())
+    assert res.phase == "failed" and app.dropped_binding is not None and app.state.endpoint_id is None, res.notice
+    assert cli.seeded is not None and store.get(alias=HOST, name="hpc-bridge").seeded_credentials is True
     st = await server._stop_endpoint(app)
-    assert (td.status, td.notice) == ("down", "no endpoint was up") and (st.status, st.notice) == ("down",
-                                                                                                    "no endpoint was up")
+    assert st.status == "down" and st.notice.startswith("no endpoint was up. ") and cli.removed == [], st.notice
+    assert f"The Globus token copy hpc-bridge placed on {HOST} is still there" in st.notice
+    assert "teardown_endpoint removes it" in st.notice
+    td = await server._teardown_endpoint(app)
+    assert td.status == "down" and cli.removed == ["hpc-bridge"], td.notice
+    assert td.notice == (f"no endpoint was up. The Globus token copy hpc-bridge placed on {HOST} "
+                         "(~/.globus_compute/storage.db) was removed: no manager of ours runs there to use it."), td.notice
+    assert store.get(alias=HOST, name="hpc-bridge").seeded_credentials is False
+    again = await server._teardown_endpoint(app)
+    assert (again.status, again.notice) == ("down", "no endpoint was up") and cli.removed == ["hpc-bridge"]
+    assert (await server._stop_endpoint(app)).notice == "no endpoint was up"
+    assert w.brought_up == []   # the World's own bring-up never ran: this one was the real bootstrap
+
+
+@pytest.mark.parametrize("report, said", [
+    ({"removed": False, "manager": True, "host": HOST, "error": "$HOME/.globus_compute/hpc-bridge/daemon.pid is there"},
+     f"The Globus token copy hpc-bridge placed on {HOST} was NOT removed: $HOME/.globus_compute/hpc-bridge/daemon.pid is "
+     "there, so a manager of this endpoint may be running and using it. connect_facility, then teardown_endpoint, "
+     "removes both."),
+    ({"removed": False, "manager": False, "host": HOST, "error": "ssh: connect to host login port 22: timed out"},
+     f"The Globus token copy hpc-bridge placed on {HOST} could NOT be removed (ssh: connect to host login port 22: timed "
+     "out); hpc-bridge's record keeps it, so teardown_endpoint removes it once the login node answers."),
+    (OSError("endpoints.json could not be read"),
+     "Whether hpc-bridge placed a Globus token store on the login node is not known (its local record could not be "
+     "read: endpoints.json could not be read), so none was removed — it may be the user's own."),
+])
+async def test_a_seeded_store_a_teardown_could_not_remove_is_said_with_why(report, said):
+    class _Seeded(FakeFacility):
+        async def remove_seeded_store(self):
+            if isinstance(report, Exception):
+                raise report
+            return report
+
+    app = AppCtx(facility=_Seeded(), profile=Profile())
+    td = await server._teardown_endpoint(app)
+    assert (td.status, td.notice) == ("down", f"no endpoint was up. {said}"), td.notice
 
 
 async def test_a_config_an_older_plugin_cached_is_compared_through_the_model(monkeypatch):

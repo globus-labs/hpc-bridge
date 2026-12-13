@@ -244,3 +244,17 @@ finish, and arms the one-time-code handoff when the denial offers a second facto
 depends on the curated `auth_method`: with no master open it probes once (`_probe_login_node`, BatchMode `true`) —
 rc 0 proceeds, a second-factor denial hands off, anything else is a failed teardown. (Review 2026-09-05, Fix-now #1.)
 
+## The store a failed first bring-up seeded (#219)
+`bootstrap` seeds the token store when `whoami` fails and records `seeded_credentials=True` before `provision`
+(above). When the bring-up then fails (at `configure`, under a broken env_setup: the `lmod_bootstrap` case), no
+endpoint id is known, and no endpoint's teardown would ever remove that store. `remove_seeded_store` is what
+`teardown_endpoint` with nothing bound calls ([[server]] `_teardown_seeded_store`): where the record says hpc-bridge
+placed the store for THIS login (`seeded_store`: `bootstrap`'s own test of "ours", the record's `seeded_credentials`
+and the same user; local, no SSH), `wipe_storage_db_if_stopped` removes it in one command that first checks the
+endpoint's `daemon.pid` on the shared home. If the pid file is there, a manager may be running on that store, so
+nothing is removed (`manager`). The record then says the store is gone (`seeded_credentials=False`, under its lock),
+so a second call finds nothing and sends no SSH. Never a store the record does not say is ours: none recorded, not
+seeded, or seeded for another user (the user's own tokens are never touched; an EMPTY store `whoami` left was
+already ours to replace at the seed, `seed_storage_db`). A record that cannot be read raises (whose the store is is
+not known), and the tool says so. `stop_endpoint` never removes it ([[server]] `_seeded_store_kept`).
+

@@ -639,6 +639,7 @@ _sleep = asyncio.sleep  # indirection so tests can run the poll loop without wai
 _NODE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,252}")
 _WRONG_NODE = "HPCB_WRONG_NODE="
 _WRONG_NODE_RC = 86
+_MANAGER_PID = "HPCB_MANAGER_PID"   # wipe_storage_db_if_stopped: a manager's pid file was there, so nothing was removed
 
 
 class WrongLoginNode(RuntimeError):
@@ -1280,6 +1281,22 @@ class RemoteEndpointCLI:
                                        timeout=_TEARDOWN_SSH_S)
         self._raise_if_wrong_node(rc, err)
         return rc == 0
+
+    async def wipe_storage_db_if_stopped(self, name: str) -> tuple[Literal["removed", "manager", "failed"], str]:
+        """The token store hpc-bridge seeded, removed with no endpoint id known (a teardown after a first bring-up that
+        failed: #219) — only while no manager of endpoint `name` has its `daemon.pid` on the shared home, checked in the
+        same command as the `rm`: a running manager always has one and would use the store (a stale one a crash left
+        refuses too), as `_node_check` reads a manager stopped. From any login node: the home is shared. ("removed", "")
+        when the `rm` succeeded; ("manager", the pid file) when one was there and nothing was removed; ("failed", the
+        ssh's or the rm's own words) otherwise."""
+        if not _SAFE_NAME.fullmatch(name):   # the path is double-quoted for $HOME, so `$(…)` would EXECUTE remotely
+            raise ValueError(f"unsafe endpoint name {name!r}: must match [A-Za-z0-9][A-Za-z0-9_.-]{{0,63}}")
+        pid, db = f"{self.remote_dir}/{name}/daemon.pid", f"{self.remote_dir}/storage.db"
+        script = f'if [ -e "{pid}" ]; then echo {_MANAGER_PID}; exit 3; fi; rm -f "{db}"'
+        rc, out, err = await ssh_exec(self.target, script, timeout=_TEARDOWN_SSH_S)
+        if _MANAGER_PID in (out or ""):
+            return "manager", f"{pid} is there"
+        return ("removed", "") if rc == 0 else ("failed", said_end((err or out or "").strip()) or f"rc={rc}")
 
     async def cancel_blocks(self, endpoint_id: str, scheduler: str = "slurm") -> list[str]:
         """Best-effort cancel of THIS endpoint's scheduler blocks; returns the cancelled IDs.
@@ -2163,6 +2180,42 @@ class SlurmFacility:
             rec = self.store.get(alias=self.alias, name=self.profile.endpoint_name, strict=strict)
             return bool(rec is not None and rec.seeded_credentials)
         return False
+
+    def seeded_store(self) -> bool:
+        """Does hpc-bridge's record say it placed the login node's token store, for THIS login? `bootstrap`'s own test
+        of "ours" (`seeded_credentials`, by the same user: a record is keyed by alias + endpoint name only). Read here,
+        no SSH. A record that cannot be read raises OSError (StoreUnreadable): whose the store is is then not known."""
+        if self.store is None or not self.alias:
+            return False
+        rec = self.store.get(alias=self.alias, name=self.profile.endpoint_name, strict=True)
+        return bool(rec is not None and rec.seeded_credentials and rec.user == self.cli.target.user)
+
+    async def remove_seeded_store(self) -> dict[str, Any] | None:
+        """teardown_endpoint with no endpoint id (#219): a first bring-up that failed after `bootstrap` seeded the token
+        store (at `configure`, under a broken env_setup) left it on the login node, and no endpoint's teardown would
+        remove it. Where the record says hpc-bridge placed it (`seeded_store`) it is removed as a teardown removes it,
+        while no manager of this endpoint has its pid file there (`wipe_storage_db_if_stopped`), and the record then
+        says it is gone (`seeded_credentials` False), so a second call finds nothing. None: no store of ours on record
+        (nothing done, no SSH). Else what was measured: {"removed", "manager": a manager's pid file kept it, "host":
+        the login alias, "error": why it was not removed, "record_error": the record not updated}. Raises OSError
+        when the record cannot be read (nothing is removed: it may be the user's own)."""
+        if not self.seeded_store() or self.store is None or not self.alias:
+            return None
+        alias, name = self.alias, self.profile.endpoint_name
+        try:
+            verdict, said = await self.cli.wipe_storage_db_if_stopped(name)
+        except Exception as exc:  # noqa: BLE001 - a timeout, no ssh: not removed, and said
+            verdict, said = "failed", f"{type(exc).__name__}: {exc}"
+        report: dict[str, Any] = {"removed": verdict == "removed", "manager": verdict == "manager", "host": alias,
+                                  "error": said}
+        if verdict == "removed":
+            self._seeded_credentials = False
+            try:
+                self.store.update(alias=alias, name=name, change=lambda rec: (
+                    replace(rec, seeded_credentials=False) if rec is not None and rec.seeded_credentials else None))
+            except OSError as exc:
+                report["record_error"] = str(exc)
+        return report
 
     async def provision(self, hpc: Profile) -> EndpointHandle:
         # Idempotent: reuse a running endpoint; configure only if it doesn't exist yet

@@ -2476,13 +2476,29 @@ async def _stop_endpoint_blocks(app: AppCtx, *, deadline: float | None = None) -
     return st
 
 
+def _seeded_store_kept(app: AppCtx) -> str:
+    """A stop with no endpoint bound, where the bound facility's record says hpc-bridge placed the login node's token
+    store (a first bring-up that failed after seeding it: #219): kept — a stop keeps what the next connect reuses, as it
+    keeps the store of an endpoint that came up — and named, with the call that removes it (`_teardown_seeded_store`).
+    Read from the local record only, no SSH; one that cannot be read names nothing."""
+    seeded = getattr(app.facility, "seeded_store", None)
+    try:
+        if seeded is None or not seeded():
+            return ""
+    except OSError:
+        return ""
+    host = getattr(app.facility, "alias", None) or "the login node"
+    return (f". The Globus token copy hpc-bridge placed on {host} is still there: a stop keeps it for the next "
+            "connect_facility; teardown_endpoint removes it")
+
+
 async def _release_blocks(app: AppCtx, said: list[str], *, deadline: float | None) -> EndpointStatus:
     """`_stop_endpoint_blocks`: `said` gets the release's line when the scheduler confirmed it."""
     eid = app.state.endpoint_id
     if eid is None and not _has_login_shape(app) and warmth._prune_left(app):
         return await _stop_mep(app, None)  # detached, but a block it left may still bill: name it again (#178)
     if eid is None:
-        return EndpointStatus(status="down", block_state="cold", notice="no endpoint was up")
+        return EndpointStatus(status="down", block_state="cold", notice="no endpoint was up" + _seeded_store_kept(app))
     if not _has_login_shape(app):  # a facility MEP: no release channel exists — drain honestly
         return await _stop_mep(app, eid)
     # The whole call is bounded (config.STOP_CALL_BUDGET_S): under the tool timeouts of the clients that drive it —
@@ -3109,8 +3125,9 @@ async def _teardown_once(app: AppCtx, jobs: str | None = None, handoffs: str | N
         app.teardown_task = None   # a stale result no call saw: not this endpoint's, so never a reason to skip the ask
     if app.teardown_task is not None:
         return await _teardown_endpoint_rest(app, jobs, handoffs, campaigns)   # awaits it, and starts nothing new
-    if app.state.endpoint_id is None:   # nothing to tear down: what can still bill, named
-        return _teardown_unbound(app, await _teardown_endpoint_rest(app, jobs, handoffs, campaigns), agent)
+    if app.state.endpoint_id is None:   # nothing to tear down: what can still bill, named; a store we seeded, removed
+        st = _teardown_unbound(app, await _teardown_endpoint_rest(app, jobs, handoffs, campaigns), agent)
+        return await _teardown_seeded_store(app, st)
     if (_has_login_shape(app) and app.login_flow is not None
             and await asyncio.to_thread(app.login_flow.login_required)):
         # no Globus login stored: its release and its reads ride Globus Compute — so admission stops, and nothing else
@@ -3226,6 +3243,45 @@ def _teardown_unbound(app: AppCtx, st: EndpointStatus, agent: Agent) -> Endpoint
     st.spend_stopped = False if rows or st.spend_stopped is False else None   # a swarm's job bills; a record: unread
     lead = (st.notice or "").strip()
     st.notice = " ".join([lead + ("" if not lead or lead.endswith(".") else ".")] + words).strip()
+    return st
+
+
+async def _teardown_seeded_store(app: AppCtx, st: EndpointStatus) -> EndpointStatus:
+    """A teardown with no endpoint bound (#219): a first bring-up that failed after it seeded the login node's token
+    store left that store there (a refresh token: a bearer credential), and no endpoint's teardown would remove it.
+    Where the bound facility's record says hpc-bridge placed it, it is removed as a teardown removes it (the facility's
+    `remove_seeded_store`: never while a manager of the endpoint has its pid file there, never a store the record
+    does not say is ours), and the answer says what was removed, or why not. Under the session's lock, as a bring-up
+    runs: none can seed or reuse the store meanwhile. Nothing bills either way, so the status is the teardown's."""
+    remove = getattr(app.facility, "remove_seeded_store", None)
+    if remove is None or st.status not in ("down", "draining"):
+        return st
+    async with app.lock:
+        if app.state.endpoint_id is not None or app.teardown_task is not None:
+            return st   # an endpoint came up meanwhile: the store is its own now, and its teardown removes it
+        try:
+            report = await remove()
+        except OSError as exc:
+            report = {"unknown": str(exc)}
+    if report is None:
+        return st
+    host = report.get("host") or "the login node"
+    copy = f"The Globus token copy hpc-bridge placed on {host}"
+    if "unknown" in report:
+        words = (f"Whether hpc-bridge placed a Globus token store on the login node is not known (its local record "
+                 f"could not be read: {report['unknown']}), so none was removed — it may be the user's own.")
+    elif report.get("removed"):
+        words = f"{copy} (~/.globus_compute/storage.db) was removed: no manager of ours runs there to use it."
+        if report.get("record_error"):
+            words += f" But hpc-bridge's local record of it was not updated: {report['record_error']}."
+    elif report.get("manager"):
+        words = (f"{copy} was NOT removed: {report.get('error')}, so a manager of this endpoint may be running and "
+                 "using it. connect_facility, then teardown_endpoint, removes both.")
+    else:
+        words = (f"{copy} could NOT be removed ({report.get('error')}); hpc-bridge's record keeps it, so "
+                 "teardown_endpoint removes it once the login node answers.")
+    lead = (st.notice or "").strip()
+    st.notice = " ".join([lead + ("" if not lead or lead.endswith(".") else ".")] + [words]).strip()
     return st
 
 
