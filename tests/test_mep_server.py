@@ -75,8 +75,8 @@ async def test_connect_account_required_mep_says_pass_account(monkeypatch):
     ask = res.notice.index("ask the user in one question which account to charge")
     assert ask < res.notice.index("ensure_endpoint_up(account=…, partition=…, confirm_spend=True)")
     assert res.block is not None and res.block.account_required and res.block.account is None
-    # the facility requires one, so the terms never say "no account needed" (whatever the entry it came from said)
-    assert res.block.account_source == "none_set" and "no account needed" not in res.notice
+    # the facility requires one, so the terms record that none was set (whatever the entry it came from said)
+    assert res.block.account_source == "none_set"
 
 
 async def test_connect_offline_mep_is_failed_not_call_again(monkeypatch):

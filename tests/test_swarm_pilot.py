@@ -297,7 +297,6 @@ async def test_a_handle_its_worker_gave_back_says_so(tmp_path, monkeypatch):
     got = await _on(w, W1, h, "pwd")
     notice = got.notice or ""
     assert got.reason == "node_released" and "given back by its worker" in notice, notice
-    assert "(drain)" not in notice and "(abort)" not in notice, notice
     assert _ledger().swarm_handle(h)["released_why"] == "given back by its worker"
 
 

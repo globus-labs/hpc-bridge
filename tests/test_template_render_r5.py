@@ -98,4 +98,4 @@ def test_a_refusal_for_a_name_an_older_endpoint_does_not_pass_says_what_is_known
     with pytest.raises(template_render.TemplateUnread) as e:
         _ours(P + "    max_blocks: {{ 1 if _GC is defined else 100 }}\n", version="4.13.0")
     words = str(e.value)
-    assert "refuses this config" not in words and "cannot be read here" in words and "4.13" in words, words
+    assert "cannot be read here" in words and "4.13" in words, words

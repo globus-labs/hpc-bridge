@@ -710,13 +710,7 @@ async def test_a_call_with_no_meta_is_a_workers_while_a_swarm_is_open(tmp_path, 
     assert _refused_by_role(out), out
 
 
-async def test_a_worker_keeps_its_free_calls(tmp_path, monkeypatch):
-    """Roles bound spend, not the free login shape: a worker's login-node command runs, in its own session."""
-    g = _fake_globus(monkeypatch)
-    w = _world(tmp_path)
-    await _opened(w, g)
-    out = await _call(w.app, "run_shell", agent=W1, command="echo free", shape="login")
-    assert out.phase == "complete" and "free" in out.stdout, out
+# (A worker keeps its free login-shape calls: tests/test_swarm_pilot.py, test_a_free_login_shape_command_still_runs…)
 
 
 # ================================================================================================================

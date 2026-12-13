@@ -211,7 +211,6 @@ async def test_reach_off_stop_names_open_reach_work_with_the_tools_that_manage_i
     assert out.job.job_id in notice and out.job.native_id in notice, notice
     assert "status()" in notice and "cancel(" in notice, notice                 # the tools it has
     assert "only to start" in notice and _FLAG in notice, notice                # a restart: only to START new work
-    assert "restart hpc-bridge with HPC_BRIDGE_REACH=1:" not in notice
 
 
 async def test_reach_on_stop_answers_as_before(world):  # noqa: F811

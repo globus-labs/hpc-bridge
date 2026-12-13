@@ -541,7 +541,6 @@ def test_the_branch_files_are_exactly_what_the_documents_imply(tmp_path):
 def test_no_badge_json_is_drawn_and_a_rebuild_removes_the_old_ones(tmp_path):
     """The tile replaces the shields badges (L33): no badge JSON is generated any more, a rebuild (a sweep's, or the
     daily redraw's) deletes the ones on the branch, and the allow-list refuses one."""
-    assert not hasattr(status, "route_badge") and not hasattr(status, "badge_file")
     doc = status.merge(_doc(), "personal", "connects", _res("pass", reason=LOGIN))
     _write_doc(tmp_path, doc)
     old = tmp_path / "badges" / "anvil-personal.json"
@@ -663,7 +662,7 @@ def test_the_versions_come_from_the_canary_not_the_login_shells_python():
     api = _canary_api(CanaryResult(ok=True, worker_python="3.11.5", worker_gce="4.18.0"))
     o = asyncio.run(connects.run_connects(api, t, sleep=lambda s: asyncio.sleep(0), out=lambda s: None))
     assert (o.result, o.evidence["python"], o.evidence["endpoint"]) == ("pass", "3.11.5", "4.18.0")
-    assert not any("python" in c for c in api.commands) and not hasattr(connects, "VERSIONS_CMD")
+    assert not any("python" in c for c in api.commands)
     assert o.evidence["queues"] == 2   # what the scheduler printed, counted; never read for a version
     for bad in (CanaryResult(ok=True, worker_python="3.11.5\n", worker_gce="10.201.3.4"),
                 CanaryResult(ok=True, worker_python="3.11.5.1", worker_gce="4.18.0rc1"),

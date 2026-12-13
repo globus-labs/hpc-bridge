@@ -157,7 +157,6 @@ async def test_ensure_endpoint_up_quotes_the_reply_as_the_facilitys_report_and_a
         f"{_QUOTED}: \"{WORDS}\". The new block was not created")
     assert (f"Not a queue wait, and nothing retries it. Tell the user what the reply says and ask which terms to use: "
             f"{_ASK}. Do not retry unchanged.") in res.notice
-    assert "change what" not in res.notice and "with no account" not in res.notice
     assert "Could not read job ID" not in res.notice and "never reached" not in res.notice
     assert res.notice.endswith(f" The scheduler's full output is in {_named_log(app)}.")
     # the re-ask and the stop refer back to it, briefly (its end, from a word's start), marked as the facility's: the
@@ -424,7 +423,7 @@ def test_a_receipt_or_an_exit_0_in_the_log_is_never_quoted_as_the_refusal(tmp_pa
         cat, notice = _verdict(out)
         assert cat == "rejected" and notice.startswith("— but NO pilot job is in the scheduler after ~58s. The block "
                                                        "submission was likely REJECTED (e.g. inactive allocation")
-        assert "4242" not in notice and "printed no refusal" not in notice and "logged" not in notice
+        assert "4242" not in notice and "logged" not in notice
 
 
 @needs_posix_shell

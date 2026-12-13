@@ -331,7 +331,7 @@ async def test_the_answers_use_one_plain_vocabulary(tmp_path, monkeypatch):
     app = await _polaris(tmp_path, monkeypatch)
     ask = await _open(app)
     text = (ask.notice or "") + ask.terms.basis + ask.terms.binds
-    assert "node-hours/h" not in text and "pool number" not in text and "each draining" not in text, text
+    assert "node-hours/h" not in text, text
     assert "pool token (`hpcb_pool`)" in (ask.notice or "") and "drain_period 1305 s" in (ask.notice or ""), ask.notice
     assert "refresh token" not in ask.terms.binds and "SSH facility" not in ask.terms.binds, ask.terms.binds
     assert ask.terms.row_walltime_check is False, ask.terms

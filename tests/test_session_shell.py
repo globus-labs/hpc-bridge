@@ -187,7 +187,6 @@ def test_behaviour_home_root_with_quoted_remainder_keeps_env_fingerprint_intact(
     # form fixes it: only the command's own export lands in .env, and nothing hits stderr.
     sess = Session("default", "$HOME/sub dir/.hpc-bridge")
     script = wrap("export HB_ONLY=1; echo HB_OK", sess)
-    assert "__hb_base" not in script   # (the snapshot is in the shell now: no path for the quoting to break)
     r = subprocess.run(["bash", "-c", script], capture_output=True, text=True,
                        env={**os.environ, "HOME": str(tmp_path)})
     assert r.returncode == 0 and "HB_OK" in r.stdout

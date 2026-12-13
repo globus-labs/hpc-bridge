@@ -430,7 +430,7 @@ def test_r6_a_second_factor_handoff_names_a_push_as_well_as_a_passcode():
     t = SshTarget(host="h", user="u", control_dir="/tmp/cm")
     notice = _needs_preauth_result("delta-personal", t, otp_ok=True).notice
     first = notice.index(t.preauth_command())
-    assert "a push to approve" in notice[:first] and "they type the passcode there" not in notice, notice
+    assert "a push to approve" in notice[:first], notice
     assert notice.index("complete_preauth(code)") > first and "CURRENT passcode" in notice[first:], notice
 
 

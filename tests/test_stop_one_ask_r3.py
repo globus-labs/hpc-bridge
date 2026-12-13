@@ -284,6 +284,6 @@ async def test_red_g_a_refused_teardown_lists_the_jobs_its_cancel_only_went_to(w
                           "denied\nHPCB_CANCEL_END\n")
     _claims(monkeypatch)
     st = await server._teardown_endpoint(app, jobs="cancel")
-    assert "TEARDOWN NOT DONE" in st.notice and "Cancelled first" not in st.notice, st.notice
+    assert "TEARDOWN NOT DONE" in st.notice and "Jobs-mode job(s) cancelled" not in st.notice, st.notice
     assert f"The cancel went to (not yet confirmed gone): {b} ({JID2})" in st.notice, st.notice
     assert sorted(j.job_id for j in st.jobs) == sorted([JID, JID2]), st

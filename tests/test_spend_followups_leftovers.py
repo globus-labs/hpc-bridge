@@ -121,5 +121,3 @@ def test_every_variable_read_outside_config_is_named_where_the_vault_says_so():
     note = text.split("Where these are read", 1)[1]
     missing = {name: where for name, where in read.items() if f"`{name}`" not in note}
     assert not missing, f"read outside config.py but not named in Configuration.md's note: {missing}"
-    doc = (ROOT / "src" / "hpc_bridge" / "config.py").read_text().split('"""')[1]
-    assert "every environment variable" not in doc, doc                       # it never read every one

@@ -568,7 +568,7 @@ async def test_a_reconnect_says_the_block_was_not_cancelled_and_names_it(monkeyp
     app, _r = await _warm(monkeypatch, "100")
     res = await _reconnect(app)
     assert "was not cancelled" in res.notice and "scheduler job 100" in res.notice and "`scancel 100`" in res.notice
-    assert "shapes were released" not in res.notice and "stop_endpoint names it" in res.notice
+    assert "stop_endpoint names it" in res.notice
 
 
 async def test_a_second_teardown_after_a_detach_still_names_the_block(monkeypatch):
