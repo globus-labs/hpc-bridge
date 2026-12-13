@@ -1,7 +1,7 @@
 # Globus index discovery channel
 
 > [!warning] Planned · transient
-> **Plans 1–2 (catalog data layer + agentic selection flow) are merged**, as is the **discover-first sweep + persistent SSH** (this note's "built" sections). Tracking: [#7](https://github.com/globus-labs/hpc-bridge/issues/7). This note is the spec + status; it churns as the work lands — remaining: seed-emission / write-back.
+> **Plans 1–2 (catalog data layer + agentic selection flow) are merged**, as is the **discover-first sweep + persistent SSH** (this note's "built" sections). [#7](https://github.com/globus-labs/hpc-bridge/issues/7) was closed as not planned on 2026-12-13; the write-back remainder is untracked. This note is the spec + status; it churns as the work lands — remaining: seed-emission / write-back.
 
 ## Goal
 

@@ -1,7 +1,7 @@
 # Discovery channel model
 
 > [!warning] Planned · the conceptual frame
-> The target model for *where* hpc-bridge learns what a facility is, and what the user must supply versus what Claude can discover. **Mostly built** — the facility shape comes from the [[Facility catalog|public registry]] (anonymous, built-in id), the login-probe and human fallbacks are wired ([[discovery]]), and the local client cache persists confirmed BYO facilities; what remains is per-channel **ablation flags** and the **resolution trace**. The concrete build is [[Globus index discovery channel]]. Tracking: [#7](https://github.com/globus-labs/hpc-bridge/issues/7). Absorbs the former `docs/design/discovery-channels.md`.
+> The target model for *where* hpc-bridge learns what a facility is, and what the user must supply versus what Claude can discover. **Mostly built** — the facility shape comes from the [[Facility catalog|public registry]] (anonymous, built-in id), the login-probe and human fallbacks are wired ([[discovery]]), and the local client cache persists confirmed BYO facilities; what remains is per-channel **ablation flags** and the **resolution trace**. The concrete build is [[Globus index discovery channel]]. [#7](https://github.com/globus-labs/hpc-bridge/issues/7) was closed as not planned on 2026-12-13, so those two are untracked; file them on their own if wanted. Absorbs the former `docs/design/discovery-channels.md`.
 
 ## One abstraction — the human is terminal
 
@@ -53,7 +53,7 @@ The load-bearing reference. "→ human" is the implicit terminal fallback everyw
 | walltime / QOS caps | login node (`sacctmgr`) | — | T3 (live) |
 | **balance** | login node (named parser, e.g. `mybalance`) | human | T3 (live) |
 | GPU / accelerators | login node (`sinfo`) | index `defaults` | T3 (live) |
-| run shape (nodes/blocks) | defaults · user override ([#2](https://github.com/globus-labs/hpc-bridge/issues/2)) | — | choice/default |
+| run shape (nodes/blocks) | defaults · user override (typed sizing on `ensure_endpoint_up`; [#2](https://github.com/globus-labs/hpc-bridge/issues/2), done) | — | choice/default |
 | `amqp_port` / `endpoint_name` | safe default (443 / `hpc-bridge-<id>` curated, `hpc-bridge-<ssh_host>` session — never the bare `hpc-bridge`, [#27](https://github.com/globus-labs/hpc-bridge/issues/27)) | index override | default |
 | Globus identity · endpoint UUID | local (`get_endpoints`) | — | T3 (local) |
 | gce version (skew) | login node (live) | — | T3 (live) |

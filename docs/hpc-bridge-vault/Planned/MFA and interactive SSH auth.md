@@ -9,7 +9,7 @@
 ## Context
 Today `SshTarget.argv` ([[facility-remote]]) uses **`BatchMode=yes`** — it *fails fast* on any password or keyboard-interactive prompt. Key-only facilities (globus1, Anvil) work; Duo/password facilities dead-end without the pre-open hand-off above. Two things make MFA tractable rather than a per-call tax:
 - **SSH is already a one-time bootstrap.** The reuse keystone (`find_online_endpoint`, [[Standing up the endpoint]]) + the ControlMaster mean a session authenticates **once**, then rides AMQP / the multiplexed master. So an interactive handshake happens at most once per session — the whole leverage.
-- **Real targets:** NERSC (**key + Duo**), Midway (**password + Duo** — the harder case, and a facility the maintainer can reach for a live spot-check). Tracking: [#3](https://github.com/globus-labs/hpc-bridge/issues/3).
+- **Real targets:** NERSC (**key + Duo**), Midway (**password + Duo** — the harder case, and a facility the maintainer can reach for a live spot-check). [#3](https://github.com/globus-labs/hpc-bridge/issues/3) was closed on 2026-12-13: the pre-open hand-off and one-time codes (`complete_preauth`) brought up ALCF, NERSC, Expanse and DeltaAI live; the push relay and the broker are not planned.
 
 ## The load-bearing security invariant
 > [!warning] The agent NEVER handles a secret
