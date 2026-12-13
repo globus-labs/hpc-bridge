@@ -16,8 +16,9 @@ from pydantic import (
 )
 
 # The session's spend so far, carried by every result with its unit beside it (`session_spend_unit`): its billed
-# blocks' node-hours, each counted from its first proof (a worker answering) to the latest it can bill — or, where
-# HPC_BRIDGE_CHARGE_FACTOR says what a node-hour costs and the session has billed on one facility only, those
+# blocks' node-hours, each counted from its job's start as the scheduler reports it where the check read one, else
+# from its first proof (a worker answering; the answer saying the block is up says which), to the latest it can bill —
+# or, where HPC_BRIDGE_CHARGE_FACTOR says what a node-hour costs and the session has billed on one facility only, those
 # node-hours × the factor, in billing units (the user's decision of 2026-12-06, #8: no registry facility sets a factor,
 # so the figure had been null — "not known" — on every real one). The unit words are the envelope's two
 # (resources.NODE_HOURS, BILLING_UNITS), never mixed: once a second facility's blocks have billed, node-hours
@@ -33,8 +34,9 @@ from pydantic import (
 # description now says so).
 SessionSpend = Annotated[float | None, Field(description=(
     "This session's own compute blocks (run_shell, run_batch) billed so far, on every facility it has been bound to, "
-    "in `session_spend_unit`: node-hours (each block's nodes × the hours it was held, counted from the first sign it "
-    "was up — a worker answering), or billing units where HPC_BRIDGE_CHARGE_FACTOR prices a node-hour. Above 0 once a "
+    "in `session_spend_unit`: node-hours (each block's nodes × the hours it was held, counted from its job's start as "
+    "the scheduler reports it where hpc-bridge read it, else from the first sign it was up — a worker answering, which "
+    "leaves its start-up out), or billing units where HPC_BRIDGE_CHARGE_FACTOR prices a node-hour. Above 0 once a "
     "block of ours has been seen up; 0 = no block of ours has been seen up yet — one still starting may already bill. "
     "null = not known (with no unit) — it is NOT free. A submit_job job, a campaign or a swarm is NOT in it, and "
     "bills while this reads 0: status(id) reports its own spend (the envelope's `spent`, the swarm's "

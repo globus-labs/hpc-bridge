@@ -39,8 +39,14 @@ class Block:
     # When a worker of the block last answered (a check, a task's result): the warm trust a call skips its check on.
     # Voided alone by a failed dispatch or check, which keeps the block's identity (warmth._void_warm).
     warm_confirmed_at: float | None = None
-    # When the block was first confirmed warm (for its walltime).
+    # When the block started, for its walltime: its job's start as the scheduler reports it where the check that first
+    # confirmed it read one (`scheduler_start`), else that check's answer.
     since: float | None = None
+    # The block's job's start as the scheduler reports it (warmth._scheduler_start: the end the check that first
+    # confirmed the block read from inside it, less its walltime), when that check read one: its age (`since`) and its
+    # spend clock count from it. None: both count from that check's answer, so the worker's start-up before it is not
+    # in session_spend (the billed sweeps of 2026-12-12: every personal route's meter read under its bill by that).
+    scheduler_start: float | None = None
     # The scheduler job id the block's canary reported when it was first confirmed warm (None: unknown).
     job: str | None = None
     # When this block first went 'provisioning' (cleared on warm, at a terminal verdict and at a new block request) —

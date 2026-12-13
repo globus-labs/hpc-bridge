@@ -149,7 +149,8 @@ second one says so and runs nothing (exit 2).
    with the reason (`runs: ran a command; spend not reconciled (still in the queue)`, `(no login route)` …); an error
    reading it: failed, `runs: bill not read (<error class>)`. `spend` is the bill in the cap's unit (the worst case when
    it could not be read), with `unit`; `meter` is hpc-bridge's session meter for the block and `gap` the meter less the
-   bill — evidence only (the meter starts at the worker's first answer, so a negative gap is expected). STATUS.md's
+   bill — evidence only (the meter starts at the block's job's start where hpc-bridge read it, else at the worker's
+   first answer, when a negative gap is expected; the local detail says which). STATUS.md's
    runs row says which.
 5. A facility route's pass writes its registry entry's `verification` block into this checkout's seed
    (`src/hpc_bridge/catalog/seed/<file>.yaml`), as `agentic/registry_reprove.py` does: review and commit it, then ingest.

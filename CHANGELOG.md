@@ -52,6 +52,43 @@ installed plugin only when that version changes); git tags mark releases.
   **Format change:** `SubmitAnswer` gains a fourth field, `receipt`; `Block` gains `may_be_queued`; the ledger's
   `block` table gains a `held` column (added on open), `EarlierBlock` and `SshLeft` a `held` field, and `LeftBlock` a
   `held` kind and field.
+- **session_spend counts a block from its job's start, where hpc-bridge read it — not from the worker's first
+  answer** (`warmth._scheduler_start`, `_provision`, `context.Block.scheduler_start`, `notices/block.py`
+  `_spend_clock_note`, `live/runs.py` `Billed.meter_from`; proof
+  `test_the_bill_starts_at_the_jobs_start_as_the_scheduler_reports_it` and
+  `test_with_no_start_read_the_bill_starts_at_the_first_answer_and_says_so` in `tests/test_session_spend.py`, red on
+  f0d38fd; review rounds 1 and 2: `test_a_jobs_first_answer_dates_it_from_its_start_whenever_it_arrives`, a real
+  GlobusRunner's stamping, and `test_a_job_met_again_after_a_bind_elsewhere_is_not_counted_again_from_its_start`,
+  red on 77fe423, `test_a_block_up_before_the_yes_is_not_dated_from_its_jobs_start`, red on 356934c; guards in
+  `tests/test_mep_stop_names_block.py`). Old → new: the clock started at the worker's first answer while the
+  scheduler bills from the job's start, so the meter read under the bill by the block's start-up on every personal
+  route of the billed sweeps of 2026-12-12 (Aurora 0.012 node-hours against 0.027, Perlmutter 0.011 against 0.028) →
+  the check that first confirms a block already reads its end from inside it (its remaining walltime:
+  SLURM_JOB_END_TIME, `squeue %L`, PBS stime + walltime), so the clock and the block's age start at that end less the
+  walltime, a few seconds early (`_START_SLACK_S`), never late but by the answer's time in transit; no new remote
+  call, and only durations, never the scheduler's clock against this machine's. Its walltime then ends where the
+  scheduler's does, so a facility block banked to it still counts its walltime at most. Only a job that started after
+  the user's yes to the block is dated so (`warmth._started_since_the_yes`, whenever its answer arrives): a job up
+  before the yes — a block an earlier server or session left, which a facility sends the yes's check to, or a job met
+  again after a stop, a switch or a bind elsewhere and back — is counted from its first answer, as before. With no end
+  read, or one the walltime cannot hold, the clock starts at the first answer as before. The answer that reports a
+  billed block up says which ("session_spend counts this block from its job's start." / "… from its worker's first
+  answer, so the bill can be higher by its start-up"), the task-bound words say from where they count, and the live
+  runner's local detail says where the meter counted from.
+- **The live runner counts a facility block's left time once: its meter no longer reads twice the walltime**
+  (`live/runs.py` `_hpcb`, `Billed.left_end_named`; proof
+  `test_a_facility_blocks_meter_counts_the_time_its_stop_left_once` in `tests/test_live_runner.py`, red on f0d38fd
+  at the sweeps' own figures). Old → new: on a facility route the runner's `meter` was the session's spend on the
+  stop's answer plus the time the stop said the block may still bill (`LeftBlock.until`) — but the stop banks that
+  time into the session's spend itself (`warmth._leave_block`), so it was counted twice: sweep 1 read Anvil's block
+  (1 core, 15 min, its idle window unknown) at 0.497 SU against a bill of 0.038 and a worst case of 0.25, and the
+  sweep of 2026-12-13 Delta's (1 GPU, 5 min) at 0.163 GPU-hours against 0.038 and 0.09 → the meter is the stop's
+  figure alone (0.25 and 0.083 there: the walltime, an upper bound), and still none when the stop named no end. The
+  product's own figure was right; the evidence only, never the reconciliation, was wrong.
+- **A stop with several checks queued says "If they stay queued"** (`notices/stop.py` `_check_pending_notice`; proof
+  `test_a_stop_with_several_checks_queued_says_they_stay_queued` in `tests/test_notices_words.py`). Old → new: "If
+  them stay queued call after call, teardown_endpoint ends them" → "If they stay queued call after call,
+  teardown_endpoint ends them" (the single-check words, "If it stays queued", are unchanged).
 
 ### Added
 - **Queue awareness: the queue a facility keeps for short tests, and the scheduler's estimated start** (vault

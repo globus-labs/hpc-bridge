@@ -16,6 +16,7 @@ wrapped, the answer through FastMCP's own Tool.run).
 from __future__ import annotations
 
 import ast
+import asyncio
 import inspect
 import time
 from pathlib import Path
@@ -537,3 +538,106 @@ async def test_c3_a_set_aside_answer_dates_only_the_check_asked_right_after_it(m
     later.resolve(_ShellRes(_canary_out("112")))
     got = await r.canary(timeout=0.05)
     assert got.ok and got.worker_job == "112" and got.up_since is None   # it said up since an hour ago
+
+
+# ---- the bill starts at the job's start, where the check read it (the billed sweeps of 2026-12-12) --------------------
+
+def _read_end(left_s: float | None, at: float) -> CanaryResult:
+    """A check answered at `at` whose read from inside the block found `left_s` of its walltime left (None: not read)."""
+    return CanaryResult(ok=True, worker_host="c1", worker_python="3.12", worker_dill="0.3.9", worker_job="112",
+                        answered_at=at, worker_remaining_s=left_s)
+
+
+async def test_the_bill_starts_at_the_jobs_start_as_the_scheduler_reports_it():
+    """Red on f0d38fd: the clock started at the worker's first answer, so the meter read the scheduler's bill short by
+    the block's start-up on every personal route of the sweeps of 2026-12-12 (Aurora 0.012 node-hours against a bill
+    of 0.027, Perlmutter 0.011 against 0.028). The check already reads the block's end from inside it (its remaining
+    walltime: SLURM_JOB_END_TIME, `squeue %L`, PBS stime + walltime), so the job's start is that end less the
+    walltime: the bill starts there — a few seconds early (`warmth._START_SLACK_S`), never late — and so does the
+    block's age, so its walltime ends where the scheduler's does."""
+    runner = _FakeRunner("fake-eid", _Res(0, "ok", ""), canary_result=CanaryResult(ok=False, error="timeout"))
+    app = _app(runner, factor=1.0)
+    assert (await _ensure_endpoint_up(app, confirm_spend=True, walltime="00:30:00")).status == "provisioning"
+    rt = app.shapes["compute"]
+    rt.confirmed_at -= 100.0                        # the yes was 100 s ago; the job started 60 s after it
+    rt.confirmed_wall -= 100.0
+    now = time.monotonic()
+    runner._canary = _read_end(1800.0 - 40.0, now)
+    up = await _ensure_endpoint_up(app)
+    assert up.status == "up"
+    assert now - 40.0 - 10.0 <= rt.warm_since <= now - 40.0, rt.warm_since - now   # from the job's start, early
+    assert rt.block.since == rt.warm_since == rt.block.scheduler_start             # its walltime counts from there
+    assert up.session_spend >= 40.0 / 3600
+    assert "session_spend counts this block from its job's start." in up.notice, up.notice
+
+
+@pytest.mark.parametrize("left_s", [None, 1800.0 + 60.0, -5.0])
+async def test_with_no_start_read_the_bill_starts_at_the_first_answer_and_says_so(left_s):
+    """No remaining walltime in the answer, or one the walltime asked for cannot hold (the job's own limit is another:
+    counted back from it, the clock would start late): the bill starts at the worker's first answer, as before, and the
+    answer says the start-up before it is not counted."""
+    now = time.monotonic()
+    app = _app(_FakeRunner("fake-eid", _Res(0, "ok", ""), canary_result=_read_end(left_s, now)), factor=1.0)
+    up = await _ensure_endpoint_up(app, confirm_spend=True, walltime="00:30:00")
+    rt = app.shapes["compute"]
+    assert up.status == "up" and rt.warm_since == rt.block.since == pytest.approx(now)
+    assert "session_spend counts this block from its worker's first answer" in up.notice, up.notice
+    assert rt.block.scheduler_start is None
+
+
+def _ended_out(job: str, left_s: float) -> str:
+    """A worker's canary answer that read `left_s` of its block's walltime left (`HPCB_REMAINING`)."""
+    return f"HPCB_CANARY\n3.13.12 0.3.9 b001\nHPCB_JOB {job}\nHPCB_REMAINING {int(left_s)}\n"
+
+
+def _real_runner_app(compute, login) -> AppCtx:
+    """A bound fake facility whose runners are REAL GlobusRunners over queued fake futures: the runner stamps each
+    answer's `answered_at` in the future's done-callback, after the call that waits on it read its own clock."""
+    pytest.importorskip("globus_compute_sdk")
+
+    def factory(eid, user_endpoint_config=None, **_kw):
+        mine = compute if (user_endpoint_config or {}).get("compute") else login
+        return GlobusRunner(eid, executor_factory=lambda: mine)
+
+    f = FakeFacility()
+    f.workers = 1
+    app = AppCtx(facility=f, profile=Profile(), charge_factor=1.0)
+    app.runner_factory = factory
+    return app
+
+
+@pytest.mark.parametrize("when", ["during_the_confirming_call", "during_a_later_calls_wait", "between_calls"])
+async def test_a_jobs_first_answer_dates_it_from_its_start_whenever_it_arrives(monkeypatch, when):
+    """Review round 1, red on 77fe423 for the first two: the first-proof test compared the job's stored first proof
+    (`_confirm_worker`'s clock, read BEFORE it waited) with the answer's own stamp (set when it arrived, during that
+    wait), so an answer arriving while a call waited — the usual bring-up — read as a job met again, and the bill
+    started at the first answer still. Whether the start is this session's is now decided against the user's yes
+    (`warmth._started_since_the_yes`), never against the answer's stamp."""
+    from tests.test_runner import _CanaryFuture, _QueueExecutor, _ShellRes
+
+    # the worker read its end 300 s into a job that started after the yes — at once, in the confirming call
+    wall, ran = 1800.0, (0.0 if when == "during_the_confirming_call" else 300.0)
+    answers = [_CanaryFuture(result=_ShellRes(_ended_out("112", wall - ran))) for _ in range(4)]
+    queued = _CanaryFuture(pending=True)
+    compute = _QueueExecutor(*([] if when == "during_the_confirming_call" else [queued]), *answers)
+    login = _QueueExecutor(*[_CanaryFuture(result=_ShellRes("")) for _ in range(10)])
+    app = _real_runner_app(compute, login)
+    if when != "during_the_confirming_call":       # the confirm's check stays queued: the block is still starting
+        monkeypatch.setattr(warmth, "canary_timeout_s", lambda: 0.05)
+        assert (await _ensure_endpoint_up(app, confirm_spend=True, walltime="00:30:00")).status == "provisioning"
+        monkeypatch.setattr(warmth, "canary_timeout_s", lambda: 1.0)
+        yes = app.shapes["compute"]
+        yes.confirmed_at -= 400.0                   # the yes was 400 s ago: the job started 100 s after it
+        yes.confirmed_wall -= 400.0
+        if when == "between_calls":
+            queued.set_result(_ShellRes(_ended_out("112", wall - ran)))
+        else:                                       # it is answered while the next call waits on it
+            asyncio.get_running_loop().call_later(0.05, queued.set_result,
+                                                  _ShellRes(_ended_out("112", wall - ran)))
+    t0 = time.monotonic()
+    up = await (_ensure_endpoint_up(app, confirm_spend=True, walltime="00:30:00")
+                if when == "during_the_confirming_call" else _ensure_endpoint_up(app))
+    rt = app.shapes["compute"]
+    assert up.status == "up"
+    assert rt.warm_since <= t0 - ran, (when, rt.warm_since - t0)        # from the job's start, not the answer
+    assert rt.block.scheduler_start == rt.warm_since == rt.block.since

@@ -65,11 +65,16 @@ def _billed_bounds_note(app: AppCtx, rt: ShapeRuntime) -> str:
     if left is not None and left < ceiling:
         wall = rt.user_endpoint_config.get("walltime")
         age = int((time.monotonic() - rt.block.since) // 60) if rt.block.since is not None else 0
-        # counted from the block's first answer, not the scheduler's start time: about, and it may end up to the
-        # worker's start-up sooner (review round of #253)
-        bound = (f"~{int(left)}s (about what is left of the block's {wall} walltime, counted from its first answer "
-                 f"~{age} min ago — the scheduler's clock started a little before it; a task still running when it "
-                 "ends is killed with the block)")
+        if rt.block.scheduler_start is not None:   # its job's start, as the scheduler reports it (a few seconds early)
+            bound = (f"~{int(left)}s (what is left of the block's {wall} walltime, counted from its job's start ~{age} "
+                     "min ago, as the scheduler reports it; a task still running when it ends is killed with the "
+                     "block)")
+        else:
+            # counted from the block's first answer, not the scheduler's start time: about, and it may end up to the
+            # worker's start-up sooner (review round of #253)
+            bound = (f"~{int(left)}s (about what is left of the block's {wall} walltime, counted from its first "
+                     f"answer ~{age} min ago — the scheduler's clock started a little before it; a task still running "
+                     "when it ends is killed with the block)")
     else:
         bound = f"~{int(ceiling)}s (the block walltime)"
     return (f"billed block bounds — a task runs up to {bound}; one that "
@@ -78,10 +83,21 @@ def _billed_bounds_note(app: AppCtx, rt: ShapeRuntime) -> str:
             f"{_skipped_end(app)}, so run "
             "long work as a foreground task — don't detach it (a detached process isn't a Compute task).")
 
+def _spend_clock_note(rt: ShapeRuntime) -> str:
+    """Where session_spend counts the confirmed billed block from, said on the answer that reports it up: its
+    confirmation (D9: counted while its check could queue behind earlier work), its job's start as the scheduler
+    reports it (`Block.scheduler_start`), or — where the check read no start — its worker's first answer, which leaves
+    the start-up before it out of the figure."""
+    if rt.block.behind_from is not None:
+        return "session_spend counts this block from its confirmation."
+    if rt.block.scheduler_start is not None:
+        return "session_spend counts this block from its job's start."
+    return "session_spend counts this block from its worker's first answer, so the bill can be higher by its start-up."
+
 def _block_left_s(rt: ShapeRuntime | None) -> float | None:
     """What is left of the shape's confirmed block's walltime, from its known start (`ShapeRuntime.block.since`: dated
-    by its scheduler job, so a reused block keeps its age — warmth._answering_block_since), or None when its start or
-    its walltime is not known."""
+    by its scheduler job, so a reused block keeps its age — warmth._answering_block_since — and by the job's start as
+    the scheduler reports it where the check read one), or None when its start or its walltime is not known."""
     if rt is None or rt.block.since is None:
         return None
     wall = _parse_hhmmss(rt.user_endpoint_config.get("walltime"))

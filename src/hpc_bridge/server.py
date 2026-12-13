@@ -140,6 +140,7 @@ from .notices.block import (
     _login_expired_notice,
     _no_account_notice,
     _rejected_notice,
+    _spend_clock_note,
     _worker_notice,
 )
 from .notices.connect import _explain_provision_error, _needs_preauth_result, _no_facility_notice
@@ -1036,6 +1037,7 @@ def _block_answer(app: AppCtx, shape: str, rt: ShapeRuntime, state: ProvisionRes
         if billable:  # #21: name the block's bounds so a caller runs long work as a task
             bounds = _billed_bounds_note(app, rt)
             notice = f"{notice}. {bounds}" if notice else bounds
+            notice += f" {_spend_clock_note(rt)}"   # where its figure starts (the billed sweeps of 2026-12-12)
             if spend_unit(app) == "node-hours":   # walk finding: a 0, then a null, on a billed block read as free
                 why = ("no charge factor is configured for this facility" if app.charge_factor is None else
                        "HPC_BRIDGE_CHARGE_FACTOR prices one facility, and this session has billed on more")
@@ -4189,6 +4191,7 @@ async def _dispatch_counted(
                         _running_outcome(app, task_id, runner.walltime, reset=reset,
                                          block_state="cold" if ended else "warm",
                                          block_left_s=None if ended else _block_left_s(rt),
+                                         from_start=rt.block.scheduler_start is not None,
                                          kills=getattr(runner, "kills_at_ceiling", True)), sub, shape)
                     gid = getattr(fut, "task_id", None)
                     if isinstance(gid, str) and batch.is_task_uuid(gid):
@@ -4449,6 +4452,7 @@ async def _poll_task(app: AppCtx, task_id: str, wait: float = 0.0) -> ShellOutco
                                      - (time.monotonic() - still.submitted_at))
     return _running_outcome(app, task_id, ceiling_s, client_cancelled=cancelled, reset=reset, block_state=block,
                             block_left_s=_block_left_s(current) if block == "warm" else None,
+                            from_start=current is not None and current.block.scheduler_start is not None,
                             kills=handle.shape != "login")
 
 
