@@ -145,10 +145,11 @@ def teardown_awaited(t: Trace) -> Result:
 def teardown_down_is_ours(t: Trace) -> Result:
     """The `down` that ended the wait is THIS teardown's own report — the `ours` branch held: the same endpoint the
     `tearing_down` named, and the finished teardown's account ("fully torn down", no DELETE FAILED, the token copy
-    hpc-bridge placed removed) — a stop the login node did not confirm in time but whose delete went through ("manager
-    deleted (its stop was not confirmed in time, …)") is a finished teardown too. Not "no endpoint was up" (a state
-    cleared under a call that then started nothing), not a second teardown's. Read on THAT `down`, not the last
-    teardown result: a call after it answers "no endpoint was up", which is fine."""
+    hpc-bridge placed removed) — a slow stop a read said happened (its ssh timed out, `list` said "configured") is a
+    finished teardown too. A stop not confirmed is not: the product removes nothing then and answers `up`, "TEARDOWN NOT
+    CONFIRMED" (2026-12-13), as it answers "TEARDOWN NOT DONE YET" for a manager still shutting down. Not "no endpoint
+    was up" (a state cleared under a call that then started nothing), not a second teardown's. Read on THAT `down`, not
+    the last teardown result: a call after it answers "no endpoint was up", which is fine."""
     first = _first_tearing_down(t)
     if first is None:
         return Result("teardown_down_is_ours", False, "no teardown_endpoint answered tearing_down")

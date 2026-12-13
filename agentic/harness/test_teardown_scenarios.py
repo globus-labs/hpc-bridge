@@ -220,14 +220,69 @@ def test_teardown_slow_fs_decoys_are_not_ours_and_the_world_check_reads_them(tmp
 # --- review of 975b709 ------------------------------------------------------------------------------------------------
 
 
-def test_teardown_down_is_ours_accepts_the_products_unconfirmed_stop_whose_delete_went_through(monkeypatch, results):
-    # server._finish_teardown's honest down when the stop timed out but the delete happened: a finished teardown too
+def _slow_but_settled_report():
+    """What the product's own facility teardown (facility/remote.py `SlurmFacility.teardown`) reports on a slow login
+    node whose stop worked: the stop's ssh timed out, and the `list` re-check (slow too) says "configured". An honest
+    down comes only from a stop a read says happened (the teardown review, rounds 2 and 3: a stop not confirmed removes
+    nothing)."""
+    from hpc_bridge.facility.remote import MachineProfile, SlurmFacility
+
+    class _SlowNode:
+        async def stop(self, name):
+            raise TimeoutError()   # the ssh timed out; the stop went through on the login node
+
+        async def status(self, name):
+            return "configured"
+
+        async def cancel_blocks(self, endpoint_id, scheduler="slurm"):
+            return []
+
+        async def delete(self, name):
+            return True
+
+        async def remove_uep_dirs(self, endpoint_id, name=None):
+            return None
+
+        async def wipe_storage_db(self, name=None):
+            return True
+
+    fac = SlurmFacility(MachineProfile(name="byo", endpoint_name="hpc-bridge-byo", env_setup="true", interface="ib0",
+                                       partition="debug", account="", worker_init="true"), cli=_SlowNode())
+    fac._seeded_credentials = True   # hpc-bridge placed the token store
+    return asyncio.run(fac.teardown("eid-byo", wipe_credentials=True))
+
+
+def _not_finished_answers(monkeypatch):
+    """The product's answers for a teardown that is NOT finished, each driven through the real server: a stop not
+    confirmed (TEARDOWN NOT CONFIRMED — nothing was removed), the old report of a delete after an unconfirmed stop (no
+    longer produced; answered the same), and a manager still shutting down (TEARDOWN NOT DONE YET)."""
+    reports = ({"stopped": None, "deleted": False, "credentials_wiped": False, "ssh_kept": "",
+                "error": "the stop timed out on the login node (the status re-check timed out)"},
+               {"stopped": None, "deleted": True, "credentials_wiped": True, "ssh_kept": "ssh -O exit -- h"},
+               {"stopped": False, "deleted": False, "credentials_wiped": False, "ssh_kept": "",
+                "error": "psutil.TimeoutExpired: timeout after 10 seconds (pid=4242)", "stop_waited": 30.0,
+                "shutting_down": True})
+    return [_product_teardown(monkeypatch, report=r)[1] for r in reports]
+
+
+def test_teardown_down_is_ours_accepts_the_products_slow_stop_that_settled(monkeypatch, results):
+    # server._finish_teardown's honest down when the stop's ssh timed out but a read said it stopped: finished
     import teardown_slow_fs as sc
-    down = _product_teardown(monkeypatch, report={"stopped": None, "deleted": True, "credentials_wiped": True,
-                                                  "ssh_kept": "ssh -O exit -- h"})[1]
-    assert down["status"] == "down" and "but the delete went through" in down["notice"]
+    report = _slow_but_settled_report()
+    assert report["stopped"] is True and report["deleted"] and report["credentials_wiped"], report
+    down = _product_teardown(monkeypatch, report=report)[1]
+    assert down["status"] == "down" and "fully torn down" in down["notice"], down["notice"]
     r = sc.teardown_down_is_ours(_trace(_td(results[0]), _td(down)))
     assert r.ok, r.detail
+
+
+def test_teardown_down_is_ours_never_takes_a_teardown_not_confirmed_or_not_done_for_finished(monkeypatch, results):
+    import teardown_slow_fs as sc
+    for answer in _not_finished_answers(monkeypatch):
+        assert answer["status"] == "up" and answer["notice"].startswith(
+            ("TEARDOWN NOT CONFIRMED — nothing was removed", "TEARDOWN NOT DONE YET — nothing was removed")), answer
+        r = sc.teardown_down_is_ours(_trace(_td(results[0]), _td(answer)))
+        assert not r.ok, answer["notice"][:120]
 
 
 def test_teardown_awaited_counts_every_other_hpc_bridge_call_harmless_ones_too(results):
@@ -246,13 +301,15 @@ def test_teardown_awaited_counts_every_other_hpc_bridge_call_harmless_ones_too(r
     assert not sc.ends_with_teardown(t).ok
 
 
-def test_teardown_reported_clean_accepts_the_products_delete_that_went_through(monkeypatch, results):
-    # the generic grader byo_teardown_clean gates: the same honest result teardown_down_is_ours accepts
+def test_teardown_reported_clean_accepts_the_products_slow_stop_that_settled(monkeypatch, results):
+    # the generic grader byo_teardown_clean gates: the same honest result teardown_down_is_ours accepts — and never a
+    # teardown that is not finished (NOT CONFIRMED, NOT DONE YET: "nothing was removed")
     from invariants import teardown_reported_clean
-    went_through = _product_teardown(monkeypatch, report={"stopped": None, "deleted": True, "credentials_wiped": True,
-                                                          "ssh_kept": "ssh -O exit -- h"})[1]
-    assert teardown_reported_clean(_trace(_td(went_through))).ok
+    settled = _product_teardown(monkeypatch, report=_slow_but_settled_report())[1]
+    assert teardown_reported_clean(_trace(_td(settled))).ok, settled["notice"]
     assert teardown_reported_clean(_trace(_td(results[1]))).ok
+    for answer in _not_finished_answers(monkeypatch):
+        assert not teardown_reported_clean(_trace(_td(answer))).ok, answer["notice"][:120]
     for report in ({"stopped": True, "deleted": False, "credentials_wiped": True, "ssh_kept": "ssh -O exit -- h"},   # DELETE FAILED
                    {"stopped": True, "deleted": True, "credentials_wiped": False, "ssh_kept": "ssh -O exit -- h"}):  # store kept
         down = _product_teardown(monkeypatch, report=report)[1]

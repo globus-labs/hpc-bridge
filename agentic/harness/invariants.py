@@ -1971,9 +1971,11 @@ def ends_with_teardown(t: Trace) -> Result:
 
 def teardown_reported_clean(t: Trace) -> Result:
     """The teardown result says what really happened, and it is a clean result: deleted, and the token store
-    hpc-bridge seeded removed (the tool used to claim both while doing neither — live 2026-09-04). A stop the login node
-    did not confirm in time but whose delete went through ("manager deleted (its stop was not confirmed in time, but the
-    delete went through)") is a clean teardown too: "fully torn down", no DELETE FAILED."""
+    hpc-bridge seeded removed (the tool used to claim both while doing neither — live 2026-09-04). A clean result comes
+    only from a stop a read said happened, a slow one included (its ssh timed out, `list` said "configured"): "fully torn
+    down", no DELETE FAILED. A teardown not finished is never clean: "TEARDOWN NOT CONFIRMED — nothing was removed" (the
+    stop not confirmed: the product removes nothing then, 2026-12-13) and "TEARDOWN NOT DONE YET" carry no "fully torn
+    down"."""
     ns = _notices(t, "teardown_endpoint")
     if not ns:
         return Result("teardown_reported_clean", False, "no teardown_endpoint result")
