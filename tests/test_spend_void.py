@@ -13,7 +13,7 @@ confirmation; a block after it needs the user's yes again. A submit command that
 import pytest
 
 from hpc_bridge import server
-from hpc_bridge.runner import _failed_canary, _scheduler_refused, submit_answer
+from hpc_bridge.runner import _failed_canary, _scheduler_refused, queued_cause, submit_answer
 from hpc_bridge.server import _ensure_endpoint_up, _run_shell, _stop_endpoint
 from tests.test_rejected_words import (  # noqa: F401  (_short_gap: the autouse fixture its cells need)
     _QUOTED,
@@ -31,6 +31,10 @@ from tests.test_server import _FakeRunner, _Res
 RECEIPT_RC1 = _task_failure(f"{_SLURM}; recode=1, stdout=Submitted batch job 12345\n, stderr=sbatch: wrapper failed\n")
 # a bare id (--parsable) on stderr, exit 1: a receipt in the other stream
 RECEIPT_STDERR = _task_failure(f"{_SLURM}; recode=1, stdout=, stderr=12345;cluster\n")
+# sbatch killed by a signal (Python's returncode -9: OOM-killed, say) after the controller may have taken the job
+# (#212 Part 2, review round 1, item 2): it printed nothing, or only the shell's word for the signal
+KILLED = _task_failure(f"{_SLURM}; recode=-9, stdout=, stderr=\n")
+KILLED_SAID = _task_failure(f"{_SLURM}; recode=-15, stdout=, stderr=Terminated\n")
 
 _HELD = ("The spend confirmation still stands for that job, so hpc-bridge sends no further check for it (on this "
          "endpoint another check would submit another job).")
@@ -56,21 +60,29 @@ def _checks(built: list[_FakeRunner]) -> int:
 
 
 def test_a_receipt_in_either_stream_or_an_exit_0_is_no_refusal_of_these_terms():
-    for exc in (RECEIPT, RECEIPT_RC1, RECEIPT_STDERR):
+    # (and a submit command killed by a signal — RED on 742c5f5: any code but 0/126/127 read as a refusal)
+    for exc in (RECEIPT, RECEIPT_RC1, RECEIPT_STDERR, KILLED, KILLED_SAID):
         c = _failed_canary(exc)
         assert c.submit.may_have_queued and not _scheduler_refused(c.error, c.submit), exc
     refused = submit_answer("Cannot launch job a: m; recode=1, stdout=, stderr=sbatch: error: Invalid account\n")
     assert not refused.may_have_queued and not refused.receipt and _scheduler_refused(None, refused)
     assert _failed_canary(RECEIPT_RC1).submit.phrase(160) == (
         "the submit command printed a job receipt and exited 1, and parsl read no job id from it")
+    # a signal is no reply of the scheduler's: its words are never quoted as one
+    said = _failed_canary(KILLED_SAID).submit
+    assert said.words is None and said.phrase(160) == (
+        "the submit command was killed by a signal (recode=-15), and parsl read no job id")
+    assert queued_cause(_failed_canary(KILLED)) == "its submit command was killed by a signal"
 
 
 _EXIT_0 = "the submit command exited 0, and parsl read no job id from what it printed. "
 _TIMED_OUT = f"its submit command timed out, and parsl does not kill it ({_QUOTED}: \"Command 'sbatch "
+_KILLED = "the submit command was killed by a signal (recode=-9), and parsl read no job id. "
 _MAY_BE_QUEUED = "The scheduler may have queued its job, which nothing here tracks — it may be billing. " + _HELD
 
 
-@pytest.mark.parametrize("exc, why", [(RECEIPT, _EXIT_0), (TIMED_OUT, _TIMED_OUT)], ids=["exit_0", "timed_out"])
+@pytest.mark.parametrize("exc, why", [(RECEIPT, _EXIT_0), (TIMED_OUT, _TIMED_OUT), (KILLED, _KILLED)],
+                         ids=["exit_0", "timed_out", "killed"])
 async def test_a_submit_that_may_have_queued_holds_its_confirmation_sends_no_second_check_and_is_never_down(
         monkeypatch, exc, why):
     monkeypatch.setenv("HPC_BRIDGE_RELEASE_BACKOFF_S", "0")

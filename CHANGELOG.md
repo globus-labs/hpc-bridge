@@ -54,11 +54,12 @@ installed plugin only when that version changes); git tags mark releases.
   `held` kind and field.
 - **A refusal only the block's own user endpoint log holds now voids the spend confirmation, for good — per life, and
   only where the stop's own evidence settles the check** (#212 Part 2, the user's decision D1; vault
-  `Modules/warmth.md`, `server.md`, `scheduler_ops.md`, `notices.md`, `Concepts/Warmth, the canary & cold-start.md`;
+  `Modules/warmth.md`, `runner.md`, `server.md`, `scheduler_ops.md`, `notices.md`, `Concepts/Warmth, the canary &
+  cold-start.md`;
   `server._void_logged_refusal`, `_finish_answer`, `warmth._void_candidates`, `_void_lost_refusal`, `_void_request`,
   `scheduler_ops._uep_evidence_cmd(refusal=)`, `_REFUSAL_AWK`, `_life_refusal`, `_logged_refusal`,
   `PilotProbe.refused`, `UepEvidence.life`, `notices.block._logged_refusal_notice`; proof
-  `tests/test_spend_void_log.py`, 20 of its 28 red on 6b385c5, the other 8 guards that hold there too). In the
+  `tests/test_spend_void_log.py`, red on 6b385c5 but for its guards; review round 1's cases red on 742c5f5). In the
   lost-result race (upstream globus/globus-compute#2217) the user endpoint fails our check with bad state and its
   report never leaves it. Old → new:
   - the pilot probe quoted the scheduler's reply from that user endpoint's log as "likely REJECTED" and kept the block
@@ -82,10 +83,25 @@ installed plugin only when that version changes); git tags mark releases.
     confirmation kept. The trust it keeps is the stop's own: a check delivered more than ~1 s after its task id came
     back AND its start request reaching the manager more than 35 s late;
   - the void forgets the lost check's answer (`last_canary`), so a re-confirm whose check is never sent (the manager
-    offline) is never answered from the request before it.
+    offline) is never answered from the request before it;
+  - (review round 1) a row on the record of checks whose `sent_at` was no number (the store checks only a task id)
+    raised `ValueError` out of ensure_endpoint_up, under the lock: every row was converted before any condition →
+    only that block request's rows are read (`warmth._void_candidates`), one of them that cannot be read, or a row
+    whose block request cannot be read, voids nothing, and the conversion the stop shares (`_row_check`,
+    `_row_number`) reads a time that is no number as not known, so a stop over such a row no longer raises either;
+  - (review round 1) a submit command killed by a signal (`recode=-9`: an sbatch OOM-killed once the controller had
+    the job) read as a refusal of these terms — on the log path it voided the yes and said "nothing is queued and it
+    bills nothing", and on the canary path it was voided as REJECTED — though its job may exist → it is
+    `SubmitAnswer.may_have_queued` (`killed`), one rule for both paths: the log void never stands on it, the canary path
+    holds the block as #212's Part 1 does ("the submit command was killed by a signal (recode=-9), and parsl read no
+    job id … The scheduler may have queued its job"), its words are never quoted as the scheduler's reply, and the
+    probe gives it the plain verdict, unquoted (`runner._scheduler_refused`, `submit_answer`, `queued_cause`,
+    `scheduler_ops._no_live_pilot`; proof the `killed` cases in `tests/test_spend_void.py`,
+    `tests/test_spend_void_log.py` and `test_a_receipt_or_an_exit_0_in_the_log_is_never_quoted_as_the_refusal`).
 
   **Format change:** `UepEvidence` gains `life`, `PilotProbe` gains `refused`; the probe's refusal read prints one
-  more row, `HPCB_LIFE <user endpoint> <line>`.
+  more row, `HPCB_LIFE <user endpoint> <line>`; a held block's durable cause may now read "its submit command was killed
+  by a signal".
 - **session_spend counts a block from its job's start, where hpc-bridge read it — not from the worker's first
   answer** (`warmth._scheduler_start`, `_provision`, `context.Block.scheduler_start`, `notices/block.py`
   `_spend_clock_note`, `live/runs.py` `Billed.meter_from`; proof

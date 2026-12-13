@@ -601,9 +601,10 @@ def _no_live_pilot(stdout: str, rows: list[list[str]], provisioning_elapsed_s: f
             f"logged that its submission failed, not by the scheduler refusing these terms, {_QUOTED}: "
             f"{cut_tail(failed, 300)!r}. Not yet conclusive: the failure has not reached the Globus Compute service, "
             "and that user endpoint may start again. Fix that cause; the same terms can be confirmed again.")
-    # a refusal of its own: the scheduler's reply, or nothing printed at all with a non-zero exit (a job receipt or
-    # an exit status of 0 is no refusal: that job may exist — the plain verdict below says only what is known)
-    if answer is not None and answer.recode != "0" and (answer.words or not answer.printed):
+    # a refusal of its own: the scheduler's reply, or nothing printed at all with a non-zero exit (a job receipt, an
+    # exit status of 0 or a signal that killed it is no refusal: that job may exist — the plain verdict below says only
+    # what is known)
+    if answer is not None and not answer.may_have_queued and (answer.words or not answer.printed):
         got = (f"the scheduler's reply to its submission, {_QUOTED}: {answer.words!r}" if answer.words else
                f"its submission's answer: the submit command printed nothing (recode={answer.recode})")
         return "rejected", (

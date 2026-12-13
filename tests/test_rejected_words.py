@@ -420,7 +420,7 @@ def test_a_user_endpoint_starting_again_quotes_no_earlier_lifes_refusal(tmp_path
 def test_a_receipt_or_an_exit_0_in_the_log_is_never_quoted_as_the_refusal(tmp_path):
     from hpc_bridge.scheduler_ops import _pilot_status_cmd
 
-    for recode, stdout in (("1", "Submitted batch job 4242"), ("0", "")):
+    for recode, stdout in (("1", "Submitted batch job 4242"), ("0", ""), ("-9", "")):   # (-9: killed by a signal)
         root = tmp_path / f"gc{recode}"
         _write_log(root, _bad_state_log(8, [""], recode=recode, stdout=stdout))
         out = _probe(_pilot_status_cmd("slurm", EID, 8), root, tmp_path)

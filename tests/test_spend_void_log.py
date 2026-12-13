@@ -309,6 +309,45 @@ async def test_another_processs_check_on_the_record_for_the_same_request_is_judg
     assert SentCheckStore().load(EID) == []
 
 
+def _odd_row(request: int, fields: dict) -> dict:
+    """A check another process wrote for block request `request`, `fields` replacing what it holds."""
+    return {"task_id": "other-odd", "no_id": False, "partition": None, "account": None, "sent_at": time.time() - 300,
+            "what": "check", "ceiling_at": None, "block": request, "taken_at": time.time() - 300, **fields}
+
+
+@needs_posix_shell
+@pytest.mark.parametrize("whose, fields, voided", [
+    ("another_request", {"sent_at": "soon"}, True),
+    ("this_request", {"sent_at": "soon"}, False),
+    ("this_request", {"taken_at": "a while ago"}, False),
+    ("unreadable_block", {"block": "12345"}, False),
+], ids=["another_requests_odd_row", "this_requests_odd_sent_at", "this_requests_odd_taken_at", "an_odd_block"])
+async def test_a_malformed_row_on_the_record_never_breaks_the_answer_and_never_voids_for_its_request(
+        monkeypatch, tmp_path, whose, fields, voided):
+    # review round 1, item 1 — RED on 742c5f5: every row not this process's was converted before any condition, so a
+    # row whose `sent_at` is no number (the store checks only its task id) raised ValueError under app.lock out of
+    # ensure_endpoint_up. A row of another block request is never read; one of this request that cannot be read, or
+    # one whose block request cannot be read, fails closed: no void
+    app, runner, block, root, _ud = await _refused(monkeypatch, tmp_path)
+    log = _login(monkeypatch, root, tmp_path)
+    await warmth._flush_all(app)
+    rows = SentCheckStore().load(EID)
+    rows.append(_odd_row(block + 1 if whose == "another_request" else block, fields))
+    SentCheckStore().save(EID, rows)
+    res = await _ensure_endpoint_up(app)
+    if voided:
+        assert res.status == "down" and "(task check-1) cannot run" in res.notice, res.notice
+        return
+    assert _LIKELY in res.notice and "evidence" not in _kinds(log)
+    _still_as_before(app, res, log, runner)
+
+
+def test_a_row_read_back_with_a_sent_at_that_is_no_number_is_read_as_unknown_never_raised():
+    # (the conversion the stop shares: a stop over such a row raised the same way)
+    c = warmth._row_check({"task_id": "t-1", "sent_at": "soon", "ceiling_at": "x", "taken_at": True, "block": 8})
+    assert (c.tid, c.sent_at, c.ceiling_at, c.taken_at, c.block) == ("t-1", 0.0, None, None, 8)
+
+
 _ANSWER = "recode=1, stdout=, stderr=sbatch: error: AssocMaxSubmitJobLimit"
 
 
@@ -328,9 +367,12 @@ def _logged(answer: str, *, drop_reply: bool = False) -> str:
     _fixture(REJECTED.compute).replace(
         "Could not read job ID from submit command standard output; " + _ANSWER,
         "Command 'sbatch /home/u/x.submit' timed out after 30 seconds"),
-], ids=["exit_0", "receipt", "timed_out"])
+    _logged("recode=-9, stdout=, stderr=", drop_reply=True),
+], ids=["exit_0", "receipt", "timed_out", "killed"])
 async def test_an_exit_0_a_receipt_or_a_timeout_in_the_log_never_voids(monkeypatch, tmp_path, compute):
-    # the job may exist (#212's Part 1): no refusal of these terms, so nothing is looked at and the confirmation stands
+    # the job may exist (#212's Part 1): no refusal of these terms, so nothing is looked at and the confirmation stands.
+    # A submit command killed by a signal (review round 1, item 2: sbatch OOM-killed after the controller took the job)
+    # may have queued it too — RED on 742c5f5, where -9 read as a refusal and voided the yes
     app, runner, _block, root, _ud = await _refused(monkeypatch, tmp_path, compute=compute)
     log = _login(monkeypatch, root, tmp_path)
     res = await _ensure_endpoint_up(app)
@@ -400,7 +442,9 @@ def test_an_earlier_lifes_refusal_is_never_the_judged_lifes(tmp_path):
     "recode=0, stdout=, stderr=sbatch: error: AssocMaxSubmitJobLimit",
     "recode=1, stdout=Submitted batch job 4242, stderr=sbatch: error: AssocMaxSubmitJobLimit",
     "recode=127, stdout=, stderr=sbatch: command not found",
-], ids=["exit_0", "receipt", "not_run"])
+    "recode=-9, stdout=, stderr=",
+    "recode=-15, stdout=, stderr=Terminated",
+], ids=["exit_0", "receipt", "not_run", "killed", "killed_said"])
 def test_the_judged_lifes_answer_must_be_a_refusal_of_these_terms(tmp_path, answer):
     root = tmp_path / "gc"
     _put_cell(root, REJECTED, 8, started=_two_minutes_ago(), compute=_logged(answer, drop_reply=True))
@@ -426,6 +470,8 @@ def test_the_probe_says_when_its_verdict_quoted_a_refusal_of_these_terms():
     assert scheduler_ops._logged_refusal(refused) is not None
     for no in ("HPCB_NOW 1\nHPCB_REFUSED ; recode=0, stdout=, stderr=\n",
                "HPCB_NOW 1\nHPCB_REFUSED ; recode=1, stdout=Submitted batch job 1, stderr=\n",
+               "HPCB_NOW 1\nHPCB_REFUSED ; recode=-9, stdout=, stderr=\n",
+               "HPCB_NOW 1\nHPCB_REFUSED ; recode=-15, stdout=, stderr=Terminated\n",
                "HPCB_NOW 1\nHPCB_REFUSED Failed to start block 0: Command 'sbatch x' timed out after 30 seconds\n",
                "HPCB_NOW 1\n"):
         assert scheduler_ops._logged_refusal(no) is None, no

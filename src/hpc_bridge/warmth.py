@@ -1508,11 +1508,12 @@ def _void_candidates(app: AppCtx, shape: str, rt: ShapeRuntime, eid: str, block:
     """Every task of ours that could still start block request `hpcb_block` of `rt`'s block (`block`, the `Block` the
     probe read) — the checks the endpoint keeps, the current runner's, and the record's on disk (`rows`, as
     `_read_checks` read them: another process's, or this one's before a restart; one this process wrote and no longer
-    holds has resolved, as `_our_checks` rules), not known resolved — where a log-read void can stand
-    (server._void_logged_refusal, #212); None where it cannot: the runtime, endpoint or block moved on, the spend is not
-    confirmed (or a rejection or a hold already settled it), the block was ever up or its clock runs, or one of those
-    tasks is not a check with a task id and a time it was taken (a command runs the user's work; a check with no id
-    may still be on its way to the service — as `server._settle_by_evidence` rules). Callers hold app.lock."""
+    holds has resolved, as `_our_checks` rules; only that block request's rows are read, and one of them that cannot be
+    read, or a row whose block request cannot be read, fails closed), not known resolved — where a log-read void can
+    stand (server._void_logged_refusal, #212); None where it cannot: the runtime, endpoint or block moved on, the spend
+    is not confirmed (or a rejection or a hold already settled it), the block was ever up or its clock runs, or one of
+    those tasks is not a check with a task id and a time it was taken (a command runs the user's work; a check with no
+    id may still be on its way to the service — as `server._settle_by_evidence` rules). Callers hold app.lock."""
     if (app.state.endpoint_id != eid or app.shapes.get(shape) is not rt or not _same_block(rt, block)
             or not _billable(rt) or not rt.spend_confirmed or held_block(rt) or rt.rejection is not None
             or block.since is not None or block.warm_confirmed_at is not None or rt.warm_since is not None):
@@ -1521,7 +1522,15 @@ def _void_candidates(app: AppCtx, shape: str, rt: ShapeRuntime, eid: str, block:
     if n is None:
         return None
     wrote = app.persisted_checks.get(eid, (frozenset(), frozenset()))[0]
-    on_disk = [_row_check(r) for r in rows if r["task_id"] not in wrote]
+    on_disk: list[SentCheck] = []
+    for r in rows:   # only this block request's rows are read; one that cannot be read may be its: fail closed
+        if r["task_id"] in wrote or r["task_id"] in app.resolved_checks or r.get("block") is None:
+            continue   # (no block request: a command, or a row older than block requests — never this one's)
+        b = _block_number(r.get("block"))
+        if b is None or (b == n and _unreadable_row(r)):
+            return None
+        if b == n:
+            on_disk.append(_row_check(r))
     found: dict[str, SentCheck] = {}
     for c in [*app.sent_checks.get(eid, []), *_current_checks(app, rt), *on_disk]:
         if c.block == n and not _locally_resolved(c) and _check_key(c) not in app.resolved_checks:
@@ -2024,20 +2033,27 @@ def _our_checks(app: AppCtx, eid: str, rt: ShapeRuntime | None,
     in_kept = {_check_key(c) for c in kept}
     return [*kept, *[c for c in current if _check_key(c) not in in_kept]], problem
 
+def _row_number(value: object) -> float | None:
+    """A time the record on disk holds, as a number, or None: the store checks only a row's task id, so a field may be
+    anything JSON holds (review round 1 of #212 Part 2: a `sent_at` that was no number raised out of the answer)."""
+    return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else None
+
 def _row_check(row: dict) -> SentCheck:
     """A task of ours read back from the record on disk (state.SentCheckStore), as evidence: no future; its terms, its
-    block request and when its task id was first seen, as written; one written at its submit, before the service
-    answered with an id, keyed by its row (`row_key`)."""
-    ceiling, taken = row.get("ceiling_at"), row.get("taken_at")
+    block request and when its task id was first seen, as written (a time that is no number reads as not known); one
+    written at its submit, before the service answered with an id, keyed by its row (`row_key`)."""
     no_id = row.get("no_id") is True
     return SentCheck(future=None, terms=(row.get("partition"), row.get("account")),
                      task_id=None if no_id else row["task_id"], row_key=row["task_id"] if no_id else None,
-                     sent_at=float(row.get("sent_at") or 0.0),
+                     sent_at=_row_number(row.get("sent_at")) or 0.0,
                      what="command" if row.get("what") == "command" else "check",
-                     ceiling_at=float(ceiling) if isinstance(ceiling, (int, float)) else None,
-                     block=_block_number(row.get("block")),
-                     taken_at=(float(taken) if isinstance(taken, (int, float)) and not isinstance(taken, bool)
-                               else None))
+                     ceiling_at=_row_number(row.get("ceiling_at")), block=_block_number(row.get("block")),
+                     taken_at=_row_number(row.get("taken_at")))
+
+def _unreadable_row(row: dict) -> bool:
+    """A row whose times are there but are no numbers: the record says something this process cannot read."""
+    return any(row.get(k) is not None and _row_number(row.get(k)) is None
+               for k in ("sent_at", "ceiling_at", "taken_at"))
 
 def _unresolved_count(app: AppCtx, eid: str | None, disk: tuple[list[dict], str | None]) -> int:
     """How many tasks of ours an endpoint may still hold, without asking the service: the ones kept in memory not known
