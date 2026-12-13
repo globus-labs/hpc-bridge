@@ -3665,9 +3665,19 @@ async def _finish_teardown(app: AppCtx, eid: str, *, fac=None) -> EndpointStatus
                         + (f" ({report.get('error')})" if report.get("error") else "")
                         + (f"; {'; '.join(done)}" if done else ""), fac=fac, unconfirmed=True)
                 if not unconfirmed and not report.get("stopped", True):
+                    # judged only after the facility waited out the manager's own shutdown, bounded (`stop_waited`)
+                    waited, said = report.get("stop_waited"), report.get("error")
+                    if report.get("shutting_down"):   # gce signalled it and gave up waiting: not failed, not done yet
+                        last = next((ln.strip() for ln in reversed(str(said or "").splitlines()) if ln.strip()), "")
+                        return EndpointStatus(status="up", block_state="cold", endpoint_id=eid, notice=(
+                            "TEARDOWN NOT DONE YET — nothing was removed: the login-node manager was told to stop and "
+                            f"is still shutting down {waited or 0:.0f} s after `globus-compute-endpoint stop` gave up "
+                            f"waiting for it ({last}); any token copy hpc-bridge placed there is still in place. Call "
+                            "teardown_endpoint again in a minute to finish."))
                     return _teardown_failed(
-                        app, eid, "`globus-compute-endpoint stop` failed and the manager still reports running"
-                        + (f": {report.get('error')}" if report.get("error") else ""), fac=fac)
+                        app, eid, "`globus-compute-endpoint stop` failed and the manager still "
+                        + (f"reported running {waited:.0f} s later" if waited else "reports running")
+                        + (f": {said}" if said else ""), fac=fac)
                 deleted = ("manager deleted (its stop was not confirmed in time, but the delete went through)"
                            if unconfirmed else
                            "manager gce-stopped + deleted" if report.get("deleted") else

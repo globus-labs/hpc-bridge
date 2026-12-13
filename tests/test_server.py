@@ -3516,6 +3516,48 @@ async def test_teardown_stop_failure_is_not_reported_as_down(monkeypatch):
     assert res.status == "up" and "still reports running" in res.notice and app.state.endpoint_id == "eid-1"
 
 
+@pytest.mark.parametrize("exits_after, torn", [(0.4, True), (4.0, True), (1e9, False)])
+async def test_teardown_waits_out_the_managers_own_shutdown_before_judging_it(monkeypatch, exits_after, torn):
+    # Live on Anvil (the first billed runs sweep, 2026-12-12): `globus-compute-endpoint stop` signalled the manager and
+    # gave up after its own 10 s (psutil TimeoutExpired); the manager force-killed its child and finished half a second
+    # later, but the teardown's one re-check had read it still running and answered TEARDOWN FAILED. Now the teardown
+    # watches `list` for at most _STOP_SETTLE_S: a manager gone by then is torn down; one still running is said as
+    # still shutting down after that long, nothing removed, the endpoint kept bound for the retry.
+    from hpc_bridge.facility.remote import SlurmFacility
+    from hpc_bridge.server import _teardown_endpoint
+    from tests.test_remote_facility import _kinds, _profile, _SlowManager, _test_clock
+
+    cli = _SlowManager(_test_clock(monkeypatch), exits_after=exits_after)
+    app = await _teardown_app(monkeypatch, SlurmFacility(_profile(), cli=cli))
+    res = await _teardown_endpoint(app)
+    if torn:
+        assert res.status == "down" and res.notice.startswith("endpoint fully torn down"), res.notice
+        assert "delete" in _kinds(cli)
+        assert app.state.endpoint_id is None
+        return
+    assert res.status == "up" and app.state.endpoint_id == "eid-1" and "delete" not in _kinds(cli), res.notice
+    assert res.notice.startswith("TEARDOWN NOT DONE YET — nothing was removed: the login-node manager was told to stop "
+                                 "and is still shutting down 30 s after `globus-compute-endpoint stop` gave up waiting "
+                                 "for it"), res.notice
+    assert "psutil.TimeoutExpired: timeout after 10 seconds" in res.notice and "FAILED" not in res.notice
+    assert res.notice.endswith("Call teardown_endpoint again in a minute to finish."), res.notice
+
+
+async def test_a_stop_that_never_signalled_the_manager_is_still_a_failed_teardown_after_the_wait(monkeypatch):
+    from hpc_bridge import connect
+    from hpc_bridge.server import _teardown_endpoint
+
+    fac, _t = _ssh_fake_facility({"stopped": False, "deleted": False, "credentials_wiped": False, "ssh_kept": "",
+                                  "ssh_failed": False, "error": "psutil.NoSuchProcess: process PID not found",
+                                  "stop_waited": 30.0, "shutting_down": False})
+    app = await _teardown_app(monkeypatch, fac)
+    monkeypatch.setattr(connect, "_master_alive", lambda t: True)
+    res = await _teardown_endpoint(app)
+    assert res.status == "up" and res.notice.startswith("TEARDOWN FAILED — nothing was removed"), res.notice
+    assert ("`globus-compute-endpoint stop` failed and the manager still reported running 30 s later: "
+            "psutil.NoSuchProcess") in res.notice, res.notice
+
+
 async def test_teardown_on_a_key_facility_never_gates(monkeypatch):
     # ssh-key facilities (the default) tear down straight away — no master check, no handoff
     from hpc_bridge import connect, server

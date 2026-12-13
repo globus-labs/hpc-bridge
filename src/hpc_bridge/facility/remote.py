@@ -626,6 +626,11 @@ _PID_POLL_S = 10.0       # how often the wait reads the file again: inside one 1
 _PID_MARGIN_S = 3.0      # past the window, for the two clocks (the login node's, the file server's)
 _PID_TOUCH_WATCH_S = 20.0  # one touch interval of a live instance (15 s) and a margin: long enough to see it move
 _STOP_EXIT_WAIT_S = 60.0   # how long a repair waits for a stopped manager to exit before it gives the restart up
+# A teardown whose `stop` did not exit 0 reads `list` again for at most _STOP_SETTLE_S, every _STOP_SETTLE_POLL_S, while
+# the manager still reads running: its own shutdown can outlast the stop's wait for it (gce 4.12's `stop` signals it,
+# waits 10 s and gives up with psutil's TimeoutExpired; live on Anvil, 2026-12-12, the manager was gone 0.5 s later)
+_STOP_SETTLE_S = 30.0
+_STOP_SETTLE_POLL_S = 5.0
 # ssh's own verdict that a host did not answer at all — never a refused login (which keeps a pin: the host is fine, the
 # access is not). The words notices.connect._explain_provision_error reads as CANNOT REACH.
 _UNREACHABLE = re.compile(r"ssh: connect to host [^\n]*(?:connection refused|no route to host|timed out|"
@@ -2338,13 +2343,17 @@ class SlurmFacility:
         if rc == 255:  # ssh itself failed: nothing ran on the login node
             return {"stopped": False, "deleted": False, "credentials_wiped": False, "ssh_kept": "",
                     "ssh_failed": True, "error": said_end(err)}
-        # a non-zero gce rc can be a psutil traceback on the way out with the daemon in fact gone: re-check. A
-        # re-check that TIMES OUT proves nothing either way — report "unconfirmed" (None), never "still running".
+        # a non-zero gce rc can be a psutil traceback on the way out with the daemon in fact gone, or still going:
+        # re-check, and wait out its shutdown, bounded (`_stop_settled`). A re-check that TIMES OUT proves nothing
+        # either way — report "unconfirmed" (None), never "still running".
         stopped: bool | None
+        waited = 0.0
         try:
-            stopped = rc == 0 or (await self.cli.status(name)) == "configured"
+            stopped, waited = (True, 0.0) if rc == 0 else await self._stop_settled(name)
         except TimeoutError:
             stopped, err = None, (err or "").strip() + " (the status re-check timed out)"
+        # gce's own words that it signalled the manager and gave up waiting for it: it is shutting down, not missed
+        shutting_down = stopped is False and "TimeoutExpired" in (err or "")
         # `stop` kills the manager, but an ungraceful stop leaves Parsl's block holding the
         # allocation until walltime (no manager left to scale it in). Explicitly cancel this
         # endpoint's blocks so "teardown released the compute" actually holds.
@@ -2409,14 +2418,33 @@ class SlurmFacility:
         ssh_kept = (shlex.join(target.control_argv("exit"))
                     if target is not None and getattr(target, "control_dir", None) else "")
         error = "" if stopped else said_end(err or "")
-        if stopped is False and not getattr(self.cli, "login_node", None):
+        if stopped is False and not shutting_down and not getattr(self.cli, "login_node", None):
             error += (" — no login node is recorded for this endpoint (it was started before hpc-bridge recorded "
                       "one), so hpc-bridge cannot tell whether this ssh reached the node its manager runs on; on a "
                       "login pool behind a load balancer a stop sent to another node fails this way")
         return {"stopped": stopped, "deleted": deleted, "credentials_wiped": wiped, "ssh_kept": ssh_kept,
                 "ssh_failed": False, "error": error,
                 "delete_error": delete_error, **({"record_error": record_error} if record_error else {}),
-                **({"credentials_unknown": True} if seed_unknown else {})}
+                **({"credentials_unknown": True} if seed_unknown else {}),
+                # how long it watched a manager still running after its stop, and whether gce said it signalled it
+                **({"stop_waited": waited, "shutting_down": shutting_down} if stopped is False else {})}
+
+    async def _stop_settled(self, name: str) -> tuple[bool, float]:
+        """After a `stop` that did not exit 0: has the manager stopped? `list` read again every `_STOP_SETTLE_POLL_S`
+        while it still says running, for at most `_STOP_SETTLE_S` of waits — the manager's own shutdown can outlast
+        the stop's wait for it (live on Anvil, 2026-12-12: `stop` gave up after its 10 s with psutil's TimeoutExpired,
+        the manager force-killed its child and finished half a second later, and the one re-check right after the stop
+        read it still running: the teardown answered TEARDOWN FAILED). A read that is not "running" ends the wait:
+        "configured" is stopped; None (no `list`, or no such endpoint) is not, as before. (stopped, seconds waited —
+        the waits alone, so a lower bound). A `list` that times out raises TimeoutError: the caller says unconfirmed."""
+        waited = 0.0
+        while True:
+            st = await self.cli.status(name)
+            if st != "running" or waited >= _STOP_SETTLE_S:
+                return st == "configured", waited
+            step = min(_STOP_SETTLE_POLL_S, _STOP_SETTLE_S - waited)
+            await _sleep(step)
+            waited += step
 
     def _alias_target(self) -> SshTarget:
         """The CLI's target with no pin: the user's alias itself, as before a pin."""

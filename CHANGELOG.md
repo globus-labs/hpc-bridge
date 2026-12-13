@@ -145,6 +145,21 @@ installed plugin only when that version changes); git tags mark releases.
   Not yet ingested.
 
 ### Fixed
+- **A teardown waits out the endpoint manager's own shutdown before it judges the stop failed** (the first billed
+  `runs` sweep, Anvil, 2026-12-12; vault `Modules/facility-remote.md`, `Modules/server.md`; `facility/remote.py`
+  `SlurmFacility._stop_settled`, `_teardown`, `server._finish_teardown`; proof
+  `test_teardown_waits_out_a_manager_still_shutting_down_after_its_stop` and
+  `test_teardown_judges_a_manager_still_running_only_after_its_bounded_wait` in `tests/test_remote_facility.py`,
+  `test_teardown_waits_out_the_managers_own_shutdown_before_judging_it` and
+  `test_a_stop_that_never_signalled_the_manager_is_still_a_failed_teardown_after_the_wait` in `tests/test_server.py`).
+  Old → new: gce 4.12's `globus-compute-endpoint stop` signals the manager, waits 10 s and gives up with psutil's
+  `TimeoutExpired`; the manager finished half a second later, but the teardown's one `list` re-check, right after the
+  stop, read it running, and `teardown_endpoint` answered "TEARDOWN FAILED … the login-node manager is STILL RUNNING"
+  → a stop that did not exit 0 is judged after `list` is read again every 5 s while the manager still runs, for at most
+  30 s. A manager gone by then is torn down as usual. One gce said it signalled is "TEARDOWN NOT DONE YET … still
+  shutting down 30 s after `globus-compute-endpoint stop` gave up waiting for it … Call teardown_endpoint again in a
+  minute to finish."; any other is TEARDOWN FAILED "… still reported running 30 s later". Nothing is removed from under
+  a running manager either way, and the endpoint stays bound for the retry.
 - **A teardown after a failed first bring-up removes the token store that bring-up seeded on the login node** (#219;
   vault `Modules/server.md`, `Modules/facility-remote.md`; `server._teardown_seeded_store`, `_seeded_store_kept`,
   `facility/remote.py` `SlurmFacility.remove_seeded_store`, `seeded_store`,

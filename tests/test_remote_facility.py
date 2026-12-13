@@ -1289,16 +1289,77 @@ async def test_teardown_aborts_when_ssh_itself_fails_and_keeps_the_record(tmp_pa
     assert store.get(alias="a", name="hpc-bridge").seeded_credentials is True  # the record stays
 
 
-async def test_teardown_treats_a_gce_stop_error_as_stopped_only_if_the_daemon_is_gone():
+def _test_clock(monkeypatch) -> dict:
+    """The teardown's waits on the test's clock: each `_sleep` moves it on, and nothing really sleeps."""
+    clock = {"t": 0.0}
+
+    async def advance(s):
+        clock["t"] += s
+
+    monkeypatch.setattr(remote, "_sleep", advance)
+    return clock
+
+
+async def test_teardown_treats_a_gce_stop_error_as_stopped_only_if_the_daemon_is_gone(monkeypatch):
     class _Traceback(_FakeRemoteCLI):
         async def stop(self, name):
             self.calls.append(("stop", name))
             return (1, "Traceback … psutil.NoSuchProcess")
 
+    clock = _test_clock(monkeypatch)
     cli = _Traceback(status="configured")  # the daemon did die on the way out
     assert (await SlurmFacility(_profile(), cli=cli).teardown("eid-1"))["stopped"] is True
-    cli2 = _Traceback(status="running")  # it did not
-    assert (await SlurmFacility(_profile(), cli=cli2).teardown("eid-1"))["stopped"] is False
+    assert clock["t"] == 0   # read once: gone, no wait
+    cli2 = _Traceback(status="running")  # it did not, all the while the teardown watched
+    report = await SlurmFacility(_profile(), cli=cli2).teardown("eid-1")
+    assert report["stopped"] is False and report["stop_waited"] == remote._STOP_SETTLE_S
+    assert report["shutting_down"] is False   # the stop never said it signalled the manager: it failed
+
+
+# gce 4.12's `stop`, live on Anvil 2026-12-12: it signals the manager, waits 10 s for it (psutil), and exits non-zero
+# with this traceback when the manager is not gone by then — the manager finished its shutdown half a second later
+GCE_STOP_GAVE_UP = ('Traceback (most recent call last):\n  File ".../psutil/_psposix.py", line 123, in sleep\n'
+                    '    raise TimeoutExpired(timeout, pid=pid, name=proc_name)\n'
+                    'psutil.TimeoutExpired: timeout after 10 seconds (pid=4242)')
+
+
+class _SlowManager(_FakeRemoteCLI):
+    """A manager whose own shutdown takes `exits_after` seconds (the test's clock) after `stop`, which gives up waiting
+    for it (GCE_STOP_GAVE_UP); `list` says running until then."""
+
+    def __init__(self, clock: dict, exits_after: float) -> None:
+        super().__init__()
+        self.clock, self.exits_after, self.stopped_at = clock, exits_after, None
+
+    async def stop(self, name):
+        self.calls.append(("stop", name))
+        self.stopped_at = self.clock["t"]
+        return (1, GCE_STOP_GAVE_UP)
+
+    async def status(self, name):
+        self.calls.append(("status", name))
+        gone = self.stopped_at is not None and self.clock["t"] - self.stopped_at >= self.exits_after
+        return "configured" if gone else "running"
+
+
+async def test_teardown_waits_out_a_manager_still_shutting_down_after_its_stop(monkeypatch):
+    clock = _test_clock(monkeypatch)
+    cli = _SlowManager(clock, exits_after=4.0)
+    report = await SlurmFacility(_profile(), cli=cli).teardown("eid-1", wipe_credentials=True)
+    assert report["stopped"] is True and report["deleted"] is True and report["error"] == "", report
+    assert 4.0 <= clock["t"] <= 4.0 + remote._STOP_SETTLE_POLL_S   # waited it out, read every poll interval
+    assert _kinds(cli)[:2] == ["stop", "status"] and _kinds(cli).index("delete") > _kinds(cli).index("stop")
+
+
+async def test_teardown_judges_a_manager_still_running_only_after_its_bounded_wait(monkeypatch):
+    clock = _test_clock(monkeypatch)
+    cli = _SlowManager(clock, exits_after=1e9)
+    report = await SlurmFacility(_profile(), cli=cli).teardown("eid-1", wipe_credentials=True)
+    assert report["stopped"] is False and not report["deleted"] and not report["credentials_wiped"], report
+    assert clock["t"] == remote._STOP_SETTLE_S == report["stop_waited"]   # bounded: never past it
+    assert report["shutting_down"] is True and "TimeoutExpired" in report["error"]   # signalled, and still exiting
+    assert _kinds(cli).count("status") == int(remote._STOP_SETTLE_S / remote._STOP_SETTLE_POLL_S) + 1
+    assert "delete" not in _kinds(cli) and "wipe" not in _kinds(cli)   # nothing removed from under a live manager
 
 
 async def test_teardown_keeps_the_record_when_delete_failed(tmp_path):

@@ -244,6 +244,21 @@ finish, and arms the one-time-code handoff when the denial offers a second facto
 depends on the curated `auth_method`: with no master open it probes once (`_probe_login_node`, BatchMode `true`) —
 rc 0 proceeds, a second-factor denial hands off, anything else is a failed teardown. (Review 2026-09-05, Fix-now #1.)
 
+## A manager still shutting down after its stop (the first billed runs sweep, 2026-12-12)
+On Anvil the teardown answered TEARDOWN FAILED while the manager was still in its own shutdown. gce 4.12's `stop`
+signals the manager, waits 10 s for it (psutil) and, if it is not gone, exits non-zero with psutil's `TimeoutExpired`
+traceback (4.15 catches it and kills the processes itself). The manager force-killed its child at 10 s and finished
+half a second later, but the teardown's single `list` re-check had already read it running. `_teardown` now judges a
+`stop` that did not exit 0 by `_stop_settled`: `list` read again every `_STOP_SETTLE_POLL_S` (5 s) while it says
+running, for at most `_STOP_SETTLE_S` (30 s) of waits. The bound counts the waits alone, so the N it reports is a
+lower bound, and tests drive it through `_sleep` with no wall clock. A manager gone by then is torn down as usual.
+One still running is `stopped: False` with `stop_waited` (the seconds watched) and `shutting_down` (the stop's own
+words carry `TimeoutExpired`, so gce signalled it). Nothing is removed from under it either way. A read that is not
+"running" ends the wait at once, and a `list` that times out is still "unconfirmed". [[server]] `_finish_teardown`
+says a `shutting_down` stop as "TEARDOWN NOT DONE YET … still shutting down N s after `globus-compute-endpoint stop`
+gave up waiting for it", and any other as TEARDOWN FAILED "… still reported running N s later"; both keep the
+endpoint bound for the retry. The "no login node is recorded" hint is left out when gce said it signalled the manager.
+
 ## The store a failed first bring-up seeded (#219)
 `bootstrap` seeds the token store when `whoami` fails and records `seeded_credentials=True` before `provision`
 (above). When the bring-up then fails (at `configure`, under a broken env_setup: the `lmod_bootstrap` case), no
