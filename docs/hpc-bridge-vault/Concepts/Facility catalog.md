@@ -79,5 +79,19 @@ terms and `RouteSummary.quick_start` point at it in one line, its rate never und
 it ([[queues]]). Set on Expanse, Delta (both routes), DeltaAI and Anvil (both routes), read live 2026-12-12; the PBS
 facilities and Perlmutter default to their debug queues already. Re-ingest pending.
 
+**`defaults.allocation_units` (2026-12-13).** What the facility's allocation counts, in Slurm's billing ([[models]]
+`AllocationUnits`): one number, `billing_per_unit` (the billing units in one unit), and the unit's name on a partition
+with GPUs (`gpu:`) and on one without (`cpu:`) — a facility's GPU and CPU allocations count different things. The
+terms quote a block's cost in it, its billing beside it ([[terms]], [[resources]] `in_units`): "at most 0.13
+GPU-hours: max(1 core × 31.25, 0.9 GB × 8, 1 GPU × 500) × 0.25 h (…) = 125 billing units, 1000 per GPU-hour". A
+partition of a kind with no name, or a facility with none, keeps billing units (or the allocation listing's unit:
+Anvil's SU) — never a unit guessed. The live runner reads a bill by the same number (`live/runs.py`
+`Billed.per_unit`). Set on Delta `{billing_per_unit: 1000, gpu: GPU-hours, cpu: core-hours}` (NCSA's job accounting
+charges billing ÷ 1000; its GPU allocations are A100 GPU-hours, so an A40 hour is half of one, an H200 hour three),
+DeltaAI `{1000, gpu: GPU-hours}` (an SU is one GH200 for an hour) and Expanse `{3600, cpu: SU}` (its partitions weigh a
+core-hour 3600; its terms state no charge, as no weights are curated, so there it only reads the runner's bill); each
+seed cites its source. Both routes inherit it. Read leniently (an unusable block is dropped), checked at ingest
+(`allocation_units_raw_problems`, a personal route's own too). Older plugins ignore the key. Re-ingest pending.
+
 ## See also
 [[The MCP tools]] · [[queues]] · [[Discovery today]] · [[Globus index discovery channel]] · [[Discovery channel model]] · [[facility-remote]] · [[facility-mep]] · [[MEP & templated endpoints]] · [[MEP facilities survey]] · [[login]] · [[state]] · [[server]]

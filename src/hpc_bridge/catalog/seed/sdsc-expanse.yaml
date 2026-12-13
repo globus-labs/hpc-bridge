@@ -46,5 +46,12 @@
          why: "SDSC Expanse: for short tests; MaxTime 00:30:00, MaxNodes 2; billed as shared (read live 2026-12-12)"}
     # For a short test, the queue that usually starts sooner (hpc_bridge.queues): the terms say it, never switch to it.
     quick_partition: {shared: debug, compute: debug}
+    # What the allocation counts: Slurm's billing ÷ 3600, SUs. SDSC's Expanse user guide
+    # (www.sdsc.edu/systems/expanse/user_guide.html, job charging): one SU is a core with up to 2 GB for an hour, and the
+    # shared partitions charge the larger of the cores and the memory's share; the partitions' TRESBillingWeights,
+    # read live 2026-12-12, are cpu=3600,mem=1800.00G (MAX_TRES): a core-hour, or 2 GB for an hour, is 3600 billing
+    # units. The terms state no charge here (no weights above), so this only reads a bill (the live runner's SU); with
+    # the weights written in, the terms would quote SU. The GPU partitions' weights were never read: no GPU unit named.
+    allocation_units: {billing_per_unit: 3600, cpu: SU}
   provenance: curated
   last_validated: 2026-10-06

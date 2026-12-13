@@ -2478,15 +2478,16 @@ def test_the_worst_case_is_hpc_bridges_own_terms_in_the_caps_unit():
                              memory_share_known=False), "SU") is None
     assert r.price_of(_terms(max_charge=0.1, cores_per_node=2), "SU").worst == 0.5   # the larger of the two
     assert r.price_of(_terms(max_charge=0.25, charge_unit="GPU hours"), "SU").worst == 0.25   # not a SU: cores
-    # GPU-hours: the GPUs it holds × its hours, or its billing in GPU-hours where the GPU's weight is known
-    gpu = _terms(queue="ghx4", gpus_per_node=1, max_charge=295.5, charge_unit="billing units")
-    assert r.price_of(gpu, "GPU-hours").worst == 0.25
-    assert r.price_of(gpu, "GPU-hours", gpu_weight=1000.0).worst == pytest.approx(0.2955)
+    # GPU-hours: the terms' own figure in GPU-hours (the registry's allocation unit: DeltaAI's 1000 to a GH200 hour),
+    # else the GPUs it holds × its hours — never a figure in another unit (here the default terms' SU)
+    gpu = _terms(queue="ghx4", gpus_per_node=1, max_charge=0.3, charge_unit="GPU-hours")
+    assert r.price_of(gpu, "GPU-hours").worst == 0.3
+    assert r.price_of(gpu, "GPU-hours", 1000.0).per_unit == 1000.0              # the bill is read by it
+    assert r.price_of(_terms(gpus_per_node=1), "GPU-hours").worst == 0.25
     assert r.price_of(_terms(gpus_per_node=None), "GPU-hours") is None
     # a GPU-hours cap on a block that holds no GPU: never a worst case of 0 — not known, so refused
     assert r.price_of(_terms(gpus_per_node=0), "GPU-hours") is None
-    assert r.price_of(_terms(gpus_per_node=0, max_charge=295.5, charge_unit="billing units"), "GPU-hours",
-                      gpu_weight=1000.0) is None
+    assert r.price_of(_terms(gpus_per_node=0, max_charge=0.3, charge_unit="GPU-hours"), "GPU-hours", 1000.0) is None
     assert r.refusal(_terms(gpus_per_node=0), _cfg("0.3 GPU-hours"), None, spent=0.0, gpu_ok=True) == \
         _public().COST_UNKNOWN
     assert r.price_of(_terms(max_node_hours=None, nodes=None), "node-hours") is None   # the facility's own size
@@ -2595,7 +2596,9 @@ def test_the_accounting_is_read_by_job_id_on_both_schedulers_and_counted_in_each
     a = r.parse_accounting("slurm", "77654321", SACCT_DONE)
     assert a.read and a.left
     assert r.charge(a, "SU") == pytest.approx(0.03) and r.charge(a, "node-hours") == pytest.approx(0.03)
-    assert r.charge(a, "GPU-hours") is None                                       # no GPU in its record
+    # in GPU-hours a record is read by its billing too (over the allocation's factor; 1 with none): a block holding no
+    # GPU never reaches it, as a GPU-hours cap cannot price one (price_of: None)
+    assert r.charge(a, "GPU-hours") == pytest.approx(0.03)
     running = r.parse_accounting("slurm", "77654321", "77654321|RUNNING|30|1|billing=1,node=1\nHPCB_SACCT_RC=0\n")
     assert running.read and not running.left
     requeued = r.parse_accounting("slurm", "77654321", "77654321|REQUEUED|60|1|billing=2,node=1\n"
@@ -2603,8 +2606,10 @@ def test_the_accounting_is_read_by_job_id_on_both_schedulers_and_counted_in_each
                                   "HPCB_SACCT_RC=0\n")
     assert requeued.left and r.charge(requeued, "SU") == pytest.approx(0.1)       # both runs, never another job
     gpu = r.parse_accounting("slurm", "1", "1|COMPLETED|900|1|billing=500,cpu=1,gres/gpu=1,node=1\nHPCB_SACCT_RC=0")
-    assert r.charge(gpu, "GPU-hours") == pytest.approx(0.25)
-    assert r.charge(gpu, "GPU-hours", gpu_weight=250.0) == pytest.approx(0.5)     # its billing, where larger
+    assert r.charge(gpu, "GPU-hours", 1000.0) == pytest.approx(0.125)   # its billing over the allocation's factor: an
+    assert r.charge(gpu, "GPU-hours", 250.0) == pytest.approx(0.5)      # A40 hour on Delta is half a GPU-hour
+    bare = r.parse_accounting("slurm", "1", "1|COMPLETED|900|1|cpu=1,gres/gpu=1,node=1\nHPCB_SACCT_RC=0")
+    assert r.charge(bare, "GPU-hours", 1000.0) == pytest.approx(0.25)   # no billing in the record: its GPUs × time
     assert not r.parse_accounting("slurm", "1", "sacct: error: slurmdbd down\nHPCB_SACCT_RC=1\n").read
     assert not r.parse_accounting("slurm", "1", "HPCB_SACCT_RC=0\n").left        # not listed yet: still waiting
     done = r.parse_accounting("pbs", "8150.polaris-pbs-01", _qstat("F"))
@@ -2638,7 +2643,7 @@ def _blocked(r, tmp, *, hpcb, unit="SU", worst=0.25, tail=()):
     led = _ledger(tmp)
     i = led.reserve(facility="anvil", route="personal", sweep="2026-12-11T09:30:00Z", month="2026-12", unit=unit,
                     worst=worst)
-    price = r.Price(unit=unit, worst=worst, node_hours=0.25, nodes=1, gpu_weight=None)
+    price = r.Price(unit=unit, worst=worst, node_hours=0.25, nodes=1)
     blk = r.Block(facility="anvil", route="personal", scheduler="slurm", job="77654321", price=price, hpcb=hpcb,
                   entry=i, ran=True, tail=list(tail))
     return connects.Outcome("pass", _public().runs_unknown("no accounting"), "accounting", {"step": "accounting"},
@@ -2868,9 +2873,10 @@ class _FakeBilled:
     `stop_status` the release's answer; every call recorded, and every billed one checked against the approval."""
 
     def __init__(self, *, kind="personal", up_after=0, stop_status=None, job="77654321", hang=None,
-                 sacct=SACCT_DONE, hpcb=0.03, terms=None, partition=PARTITION_NO_WEIGHTS):
+                 sacct=SACCT_DONE, hpcb=0.03, terms=None, partition=PARTITION_NO_WEIGHTS, per_unit=1.0):
         self.kind, self.up_after, self.job, self.hang, self.sacct, self.hpcb = kind, up_after, job, hang, sacct, hpcb
         self.partition = partition   # what `scontrol show partition <p> -o` answers
+        self.per = per_unit          # the registry's billing units per allocation unit (Billed.per_unit)
         self.stop_status = stop_status or ("draining" if kind == "facility" else "down")
         self.calls: list[tuple] = []
         self.terms_answer = terms or _terms()
@@ -2944,8 +2950,8 @@ class _FakeBilled:
     def meter_from(self, app):
         return "the job's start"
 
-    def gpu_weight(self, app, queue):
-        return None
+    def per_unit(self, app, queue):
+        return self.per
 
     async def fingerprint(self, uuid):
         self.calls.append(("fingerprint", uuid))
@@ -3576,9 +3582,10 @@ def test_a_billed_call_without_a_passed_budget_check_is_refused_at_run_time(monk
 # -------------------------------------------------------------------- an SU bill in the facility's units
 # Expanse's partitions bill by MAX_TRES with TRESBillingWeights=cpu=3600,mem=1800.00G,node=0: one core-hour is 3600
 # billing units, and its SU are core-hours. The reconciliation read billing × elapsed as SU, so an Expanse block failed
-# "spend understated" at 3600 times its bill. An SU bill is now its billing over a committed per-facility constant
-# (runs.BILLING_UNITS_PER_SU: Expanse 3600, else 1) — never the partition's live weight, which elsewhere is a price
-# (Anvil's `highmem`, CPU=4.0, charges a core-hour 4 SU) and is read only as local evidence.
+# "spend understated" at 3600 times its bill. An SU bill is now its billing over the registry's per-facility factor
+# (catalog `Defaults.allocation_units`, runs.Billed.per_unit: Expanse 3600, else 1; until 2026-12-13 the runner's own
+# constant, BILLING_UNITS_PER_SU) — never the partition's live weight, which elsewhere is a price (Anvil's `highmem`,
+# CPU=4.0, charges a core-hour 4 SU) and is read only as local evidence.
 
 SACCT_EXPANSE = "77654321|COMPLETED|108|1|billing=3600,cpu=1,mem=2G,node=1\nHPCB_SACCT_RC=0\n"
 SACCT_MIDWAY = "77654321|COMPLETED|108|1|billing=1,cpu=1,mem=4000M,node=1\nHPCB_SACCT_RC=0\n"   # billing = its CPUs
@@ -3590,11 +3597,10 @@ PARTITION_UNREAD = "slurm_load_partitions: Unable to contact slurm controller\nH
 
 def test_an_su_bill_is_its_billing_over_the_facilitys_units_per_su_never_a_partitions_weight():
     r = _runs()
-    assert r.BILLING_UNITS_PER_SU == {"expanse": 3600.0}
     acct = r.parse_accounting("slurm", "77654321", SACCT_EXPANSE)                  # 108 s on 1 core
-    assert r.charge(acct, "SU", per_su=3600.0) == pytest.approx(0.03)              # Expanse: core-hours
+    assert r.charge(acct, "SU", 3600.0) == pytest.approx(0.03)                     # Expanse: core-hours
     assert r.charge(acct, "SU") == pytest.approx(108.0)                            # elsewhere a unit is an SU
-    assert r.charge(acct, "node-hours", per_su=3600.0) == pytest.approx(0.03)      # other units never scaled
+    assert r.charge(acct, "node-hours", 3600.0) == pytest.approx(0.03)             # node-hours never scaled
     highmem = r.parse_accounting("slurm", "77654321", SACCT_HIGHMEM.format(s=60))  # Anvil highmem: CPU=4.0, a price
     assert r.charge(highmem, "SU") == pytest.approx(4 * 60 / 3600)                 # 4 SU a core-hour: never divided
     assert r.charge(r.parse_accounting("slurm", "77654321", SACCT_MIDWAY), "SU") == pytest.approx(0.03)
@@ -3620,16 +3626,17 @@ def test_an_expanse_block_reconciles_in_core_hours_and_a_highmem_block_is_never_
     # Expanse: 108 billing units over its 3600 a core-hour — whether or not the partition's weights are read (the
     # constant decides; the read is evidence in the result's local detail)
     for partition in (PARTITION_EXPANSE, PARTITION_UNREAD):
-        o, ctx, _said = _go(_FakeBilled(sacct=SACCT_EXPANSE, partition=partition), tmp=tmp_path, facility="expanse")
+        o, ctx, _said = _go(_FakeBilled(sacct=SACCT_EXPANSE, partition=partition, per_unit=3600.0), tmp=tmp_path,
+                            facility="expanse")
         assert (o.result, o.reason, o.spend) == ("pass", p.PASS_RUNS, 0.03), partition
-        assert o.raw["reconciliation"]["per_su"] == 3600.0 and "3600 billing units per SU" in o.detail
+        assert o.raw["reconciliation"]["per_unit"] == 3600.0 and "3600 billing units per SU" in o.detail
         assert ctx.ledger.month_total("expanse", "2026-12", "SU") == pytest.approx(0.03)
     assert "not read" in o.detail
     # Anvil `shared` and Midway3 (no weights): a billing unit is an SU
     for facility, sacct, partition in (("anvil", SACCT_DONE, PARTITION_ANVIL),
                                        ("midway3", SACCT_MIDWAY, PARTITION_NO_WEIGHTS)):
         o, _ctx, _said = _go(_FakeBilled(sacct=sacct, partition=partition), tmp=tmp_path, facility=facility)
-        assert (o.result, o.spend, o.raw["reconciliation"]["per_su"]) == ("pass", 0.03, 1.0), facility
+        assert (o.result, o.spend, o.raw["reconciliation"]["per_unit"]) == ("pass", 0.03, 1.0), facility
     # Anvil `highmem` (CPU=4.0): hpc-bridge's terms price it at 4 SU a core-hour, and the bill is read the same way
     highmem = {"partition": "highmem", "cfg": _cfg("2 SU", partition="highmem")}
     o, _ctx, _said = _go(_FakeBilled(sacct=SACCT_HIGHMEM.format(s=60), partition=PARTITION_HIGHMEM,

@@ -116,6 +116,14 @@
     # For a short test, the queue that usually starts sooner (hpc_bridge.queues): the terms say it, never switch to it.
     # Both routes take a partition (the facility template consumes `partition`), so the personal route inherits it.
     quick_partition: {gpuA40x4: gpuA40x4-interactive}
+    # What the allocation counts (hpc_bridge.terms quotes a block's cost in it, its billing beside it): Slurm's billing
+    # ÷ 1000. NCSA's job accounting (docs.ncsa.illinois.edu/systems/delta/en/latest/user_guide/job_accounting.html):
+    # one SU is a core-hour (CPU) or a GPU-hour; its `jobcharge` rows charge billing × elapsed ÷ 1000 (billing 1500
+    # for 19 s: 0.01). The running-jobs guide's charge factors (gpuA40x4 0.5, gpuA100x4 1.0, gpuA100x8 1.5, gpuH200x8
+    # 3.0, cpu 1.0; each -interactive twice its pair) are the weights above × 1/1000. Delta's allocation page
+    # (delta.ncsa.illinois.edu/delta-allocations): "Delta CPU core hours" on `cpu`, "Delta GPU A100 GPU hours" on any
+    # GPU partition — so GPU-hours here are A100 GPU-hours (an A40 GPU-hour is 0.5 of one). Both routes inherit it.
+    allocation_units: {billing_per_unit: 1000, gpu: GPU-hours, cpu: core-hours}
     extra:
       cores_per_node: 1
       scheduler_options: "#SBATCH --gpus-per-node=1"   # Delta's GPU partitions require a GPU request

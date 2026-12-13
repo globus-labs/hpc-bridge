@@ -42,6 +42,13 @@ template gives the worker less than the block holds and bills. `CampaignTerms.wo
 is the workers parsl runs, at most one per such CPU. `BlockTerms.quick_partition` (2026-12-12): the queue the route
 keeps for short tests that serves a block on this one, where the registry names one, the facility takes a partition
 and the block is not already on it ([[terms]] `quick_partition`, [[queues]]); the notice says its limits and rate.
+**`AllocationUnits`** (2026-12-13; catalog `Defaults.allocation_units`, [[Facility catalog]]): a facility's allocation
+unit in Slurm's billing — `billing_per_unit` (a number above 0, strict: no string, no bool, finite) and the unit's name
+on a partition with GPUs (`gpu`) and on one without (`cpu`), at least one, each a few plain words (`UNIT_NAME`);
+frozen, so a `MachineProfile` holding it stays hashable. `unit_for(shape)`: `gpu` where the partition is known to have
+GPUs (its `node_gpus`, or a GPU billing weight), `cpu` on any other, None where that kind has no name. `BlockTerms`'
+`max_charge` is in it where [[terms]] converts (`charge_unit` then names it), else in the listing's unit or billing
+units.
 
 ## `EndpointStatus.preauth_command` (2026-10-30)
 Set while a block is `provisioning` and a repair of the endpoint's broken environment needs an SSH login the user

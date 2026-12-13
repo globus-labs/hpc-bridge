@@ -6,6 +6,7 @@ import sys
 from typing import Any
 
 from ..login import LOGIN_EXPIRED, LoginNeededError, login_expired
+from ..models import AllocationUnits
 from ..profile import Profile
 from ..shapes import FACILITY_ENDPOINT_SHAPES
 from .base import EndpointHandle, endpoint_metadata
@@ -140,6 +141,9 @@ class MEPFacility:
         # The registry's quick-start queue by the block's partition (catalog `Defaults.quick_partition`): the terms
         # point at it for a short test, where this facility takes a partition (hpc_bridge.queues).
         self.quick_partition: dict[str, str] = {}
+        # The registry's allocation unit in Slurm's billing (catalog `Defaults.allocation_units`): the terms quote a
+        # block's cost in it (hpc_bridge.terms). None: billing units.
+        self.allocation_units: AllocationUnits | None = None
 
     def block_size(self, uec: dict, *, consumer: bool = False) -> Any:
         """What a block of the compute config `uec` holds here, read from what this facility RECEIVES (`dispatch_uec`,
@@ -294,6 +298,7 @@ class MEPFacility:
         fac.key_map = dict(getattr(c, "key_map", None) or {})
         fac.partitions = tuple(getattr(d, "partitions", None) or ())
         fac.quick_partition = dict(getattr(d, "quick_partition", None) or {})
+        fac.allocation_units = getattr(d, "allocation_units", None)
         fac.worker_env = getattr(c, "worker_env", None)
         fac.verification = getattr(entry, "verification", None)
         return fac

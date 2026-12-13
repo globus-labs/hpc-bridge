@@ -135,11 +135,15 @@ second one says so and runs nothing (exit 2).
    - **the reconciliation:** once the job has left the queue, the scheduler's own record for that job id (`sacct -j`,
      `qstat -x -f`) is read over a login node — the personal route's own; a facility route's over the same facility's
      personal route, after it — and checked against the worst case hpc-bridge's terms gave before the block started.
-     An SU bill is Slurm's billing over the facility's billing units per SU, a committed constant in `runs.py`
-     (`BILLING_UNITS_PER_SU`: Expanse 3600, whose partitions weigh a core-hour at `cpu=3600`; every other facility
-     1). Never the partition's live weight: elsewhere a weight is a price (Anvil's `highmem`, `CPU=4.0`, charges a
-     core-hour 4 SU). That weight is read over the same login node (`scontrol show partition <p> -o`) and said in the
-     local log, as evidence only;
+     An SU or GPU-hours bill is Slurm's billing over the billing units in one unit of the allocation — the registry's
+     own factor, the one hpc-bridge's terms quote the block's cost by (`allocation_units` in the facility's seed;
+     `runs.Billed.per_unit`): Delta's and DeltaAI's 1000 (a GPU-hour, A100- or GH200-normalised: Delta's gpuA100x8
+     weighs a GPU-hour 1500, which is 1.5 of them), Expanse's 3600 (its partitions weigh a core-hour at `cpu=3600`);
+     every other facility 1. So the registry must be re-ingested before a sweep reads a facility whose seed gained
+     one. Never the partition's live weight: elsewhere a weight is a price (Anvil's `highmem`, `CPU=4.0`, charges a
+     core-hour 4 SU). For SU that weight is read over the same login node (`scontrol show partition <p> -o`) and said
+     in the local log, as evidence only. The worst case in GPU-hours is the terms' own figure in GPU-hours (else the
+     GPUs held × hours);
    - the teardown, as connects does, whatever happened. Ctrl-C mid-block stops the block first and says what may
      still bill.
 4. **Reading the result.** One test decides it: the scheduler's bill must be at most the terms' worst case (5 s of the

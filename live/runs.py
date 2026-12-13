@@ -18,9 +18,10 @@ Per route, after its `connects` level passed in the same sweep, through hpc-brid
    and the user's own cancel command are named).
 3. **Reconcile, once the job has left the queue.** The scheduler's own accounting for that job id (Slurm `sacct -j`,
    PBS `qstat -x -f`) is read over a login shape — the personal route's own, or, for a facility route (which has none),
-   the same facility's personal route afterwards (`reconcile_later`). An SU bill on Slurm is its billing over the
-   facility's billing units per SU (`BILLING_UNITS_PER_SU`: Expanse's 3600, else 1); the partition's live CPU weight
-   is read beside it as local evidence (`cpu_weight`). One test decides (`covered`, the maintainer's
+   the same facility's personal route afterwards (`reconcile_later`). An SU or GPU-hours bill on Slurm is its billing
+   over the billing units in one unit of the allocation, the registry's own factor that hpc-bridge's terms quoted the
+   block by (`Billed.per_unit`: Delta's and DeltaAI's 1000, Expanse's 3600, else 1); for SU the partition's live CPU
+   weight is read beside it as local evidence (`cpu_weight`). One test decides (`covered`, the maintainer's
    decision of 2026-12-12): the bill must be at most the worst case the terms gave before the block started, with only
    the scheduler's rounding allowed (ROUNDING_S of the block) — the product's promise; above it a FAILED result,
    `runs: spend understated (worst W < bill B unit)`. Not read: `reconciled: "unknown"`, with a reason; an error
@@ -74,13 +75,7 @@ RECONCILE_POLL_S = 60
 META_CALL_S = 60        # the facility endpoint's published metadata (its verification block)
 COMMAND = "hostname; nproc"
 ROUNDING_S = 5.0        # the bill may pass the worst case by this much of the block's walltime (the scheduler rounds)
-SU_UNITS = ("SU", "billing units")   # a terms' charge read as SU: Slurm's billing units (Anvil, Expanse, Midway3: SU)
-# Slurm billing units in one SU (a core-hour of the allocation), by facility, where they are not one. Expanse's
-# partitions read `TRESBillingWeights=cpu=3600,mem=1800.00G,node=0` (live, 2026-12-12; MAX_TRES): a core-hour bills
-# 3600 units, and its SU are core-hours, so the weight only rescales the units. Everywhere else a billing unit is an SU,
-# whatever a partition weighs: a weight there is a price (Anvil's `highmem`, `CPU=4.0`, charges a core-hour 4 SU), and
-# its bill is never divided. A committed constant, never the live weight (which is read as local evidence only).
-BILLING_UNITS_PER_SU = {"expanse": 3600.0}
+BILLING_UNITS = "billing units"   # the terms' charge where the registry states no allocation unit for the block
 JOB_ID = re.compile(r"^[0-9]{1,12}(\[[0-9]{0,9}\])?(\.[A-Za-z0-9][A-Za-z0-9.-]{0,120})?$")
 SACCT_FIELDS = "JobID,State,ElapsedRaw,NNodes,AllocTRES%300"
 # a Slurm job still in the queue (sacct's State); REQUEUED is an earlier run of a requeued job (-D), ended
@@ -176,13 +171,17 @@ class Billed(HpcBridge):
                 return b.until is not None
         return False
 
-    def gpu_weight(self, app: Any, queue: str | None) -> float | None:
-        """The billing weight of one GPU on the block's partition (its Slurm TRESBillingWeights), where known."""
+    def per_unit(self, app: Any, queue: str | None) -> float:
+        """Slurm's billing units in one unit of the allocation the terms quote a block on `queue` in: the registry's
+        own factor (catalog `Defaults.allocation_units`: Delta's and DeltaAI's 1000, Expanse's 3600), where it names a
+        unit for that partition's kind — the one hpc-bridge's terms convert by — else 1 (a billing unit is the
+        allocation's unit: Anvil's SU, whatever a partition weighs — its `highmem`, CPU=4.0, charges a core-hour 4 SU).
+        Never a partition's own weight: Delta's gpuA100x8 weighs a GPU-hour 1500, which is 1.5 of its GPU-hours."""
         from hpc_bridge import resources
 
+        units = getattr(app.facility, "allocation_units", None)
         shape = resources.shape_of(getattr(app.facility, "partitions", None), queue)
-        w = (shape.billing or {}).get("gpu") if shape is not None else None
-        return float(w) if w else None
+        return float(units.billing_per_unit) if units is not None and units.unit_for(shape) else 1.0
 
     def compute_canary(self, app: Any) -> Any:
         rt = getattr(app, "shapes", {}).get("compute")
@@ -233,12 +232,13 @@ class Ask:
 @dataclass(frozen=True)
 class Price:
     """A block's worst case in the cap's unit, from hpc-bridge's terms, and so its rate: what a node-hour (or a second)
-    of it costs in that unit by hpc-bridge's own pricing."""
+    of it costs in that unit by hpc-bridge's own pricing. `per_unit`: Slurm's billing units in one unit of the cap's
+    (`Billed.per_unit`), which its bill is read by."""
     unit: str
     worst: float
     node_hours: float      # the terms' max_node_hours (nodes × walltime)
     nodes: int
-    gpu_weight: float | None = None
+    per_unit: float = 1.0
 
     @property
     def rate_s(self) -> float:
@@ -249,18 +249,24 @@ class Price:
         return node_hours * self.worst / self.node_hours
 
 
-def price_of(terms: Any, unit: str, gpu_weight: float | None = None) -> Price | None:
-    """The block's worst case in `unit` from hpc-bridge's terms, or None when they cannot say it (never a guess):
+def price_of(terms: Any, unit: str, per_unit: float = 1.0) -> Price | None:
+    """The block's worst case in `unit` from hpc-bridge's terms, or None when they cannot say it (never a guess). The
+    terms' `max_charge` counts where it is in `unit` itself (the registry's allocation unit: Delta's GPU-hours,
+    `Billed.per_unit`) or in Slurm's raw billing units (no allocation unit stated: one billing unit is one unit of the
+    allocation there, as on Anvil); a figure in another unit (core-hours against a GPU-hours cap) never does.
     - node-hours: `max_node_hours`;
-    - SU: `max_charge` where it is in SU or Slurm's billing units, and the cores it holds × its hours where no memory
-      can raise them (no memory sent, or the partition's share known) — the larger of the two;
-    - GPU-hours: the GPUs it holds × its hours, and its `max_charge` over one GPU's billing weight where that is known
-      (a slice's cores or memory may bill more than its GPU) — the larger; None for a block that holds no GPU.
-    None too when the node-hours are not known (a size the facility decides)."""
+    - SU: that charge, and the cores it holds × its hours where no memory can raise them (no memory sent, or the
+      partition's share known) — the larger of the two;
+    - GPU-hours: that charge — the terms' own figure, which the bill is then read against in the same unit — else the
+      GPUs it holds × its hours; None for a block that holds no GPU. (Until 2026-12-13 the larger of the GPUs × hours
+      and the charge over the partition's own GPU weight: twice the allocation's figure on Delta's gpuA40x4, and under
+      it 1.5× on gpuA100x8 and 3× on gpuH200x8, whose weights are 1.5 and 3 of its GPU-hours.)
+    `per_unit` rides along on the Price, for the bill. None too when the node-hours are not known (a size the facility
+    decides)."""
     nh, nodes = getattr(terms, "max_node_hours", None), getattr(terms, "nodes", None)
     if not nh or nh <= 0 or not nodes:
         return None
-    charge = terms.max_charge if terms.max_charge is not None and terms.charge_unit in SU_UNITS else None
+    charge = terms.max_charge if terms.max_charge is not None and terms.charge_unit in (unit, BILLING_UNITS) else None
     candidates: list[float] = []
     if unit == "node-hours":
         candidates = [float(nh)]
@@ -272,12 +278,10 @@ def price_of(terms: Any, unit: str, gpu_weight: float | None = None) -> Price | 
     elif unit == "GPU-hours":
         if not terms.gpus_per_node:   # no GPU held (or not known): a GPU-hours cap cannot price it (never 0)
             return None
-        candidates.append(float(terms.gpus_per_node) * nh)
-        if gpu_weight and charge is not None:
-            candidates.append(float(charge) / gpu_weight)
+        candidates.append(float(charge) if charge is not None else float(terms.gpus_per_node) * nh)
     if not candidates:
         return None
-    return Price(unit, max(candidates), float(nh), int(nodes), gpu_weight)
+    return Price(unit, max(candidates), float(nh), int(nodes), per_unit)
 
 
 def refusal(terms: Any, cfg: RunsConfig, price: Price | None, *, spent: float, gpu_ok: bool) -> str | None:
@@ -574,7 +578,7 @@ def parse_cpu_weight(partition: str, stdout: str) -> tuple[float | None, str]:
     """A partition's CPU billing weight from `partition_cmd`'s output, and what was read: its TRESBillingWeights' cpu
     (or CPU) weight — Expanse's `cpu=3600,mem=1800.00G,node=0`, Anvil's `CPU=1.0` (its `highmem`: `CPU=4.0`). None
     when the partition sets none (Midway3: Slurm then bills its CPUs), it is not a finite number above 0, or it cannot
-    be read. Local evidence beside an SU bill, never its divisor (`BILLING_UNITS_PER_SU`)."""
+    be read. Local evidence beside an SU bill, never its divisor (the registry's factor is: `Billed.per_unit`)."""
     from hpc_bridge import resources
 
     m = re.search(r"HPCB_SCONTROL_RC=(\d+)", stdout)
@@ -589,11 +593,12 @@ def parse_cpu_weight(partition: str, stdout: str) -> tuple[float | None, str]:
     return weight, f"partition {partition}'s CPU billing weight {weight:g} (TRESBillingWeights={spec.group(1)})"
 
 
-def charge(acct: Acct, unit: str, gpu_weight: float | None = None, per_su: float = 1.0) -> float | None:
+def charge(acct: Acct, unit: str, per_unit: float = 1.0) -> float | None:
     """What the scheduler's record says the job cost, in `unit`, over all its runs, or None when it does not say:
-    node-hours, its nodes × elapsed; SU, its billing (Slurm's billing TRES; else its CPUs) × elapsed, over the
-    facility's billing units per SU (`per_su`: BILLING_UNITS_PER_SU); GPU-hours, its GPUs × elapsed, or its billing
-    over one GPU's weight where larger."""
+    node-hours, its nodes × elapsed; SU and GPU-hours, its billing (Slurm's billing TRES) × elapsed over `per_unit`,
+    the billing units in one unit of the allocation (`Billed.per_unit`: the registry's factor, the one hpc-bridge's
+    terms quoted the block by; else 1) — with no billing in the record, its CPUs (SU) or its GPUs (GPU-hours) ×
+    elapsed."""
     if not acct.runs:
         return None
     total = 0.0
@@ -603,17 +608,11 @@ def charge(acct: Acct, unit: str, gpu_weight: float | None = None, per_su: float
             if r.nodes is None:
                 return None
             total += r.nodes * h
-        elif unit == "SU":
-            rate = r.billing / per_su if r.billing is not None else r.cpus
+        elif unit in ("SU", "GPU-hours"):
+            rate = r.billing / per_unit if r.billing is not None else (r.cpus if unit == "SU" else r.gpus)
             if rate is None:
                 return None
             total += rate * h
-        elif unit == "GPU-hours":
-            c = ([r.gpus * h] if r.gpus is not None else []) + (
-                [r.billing / gpu_weight * h] if r.billing is not None and gpu_weight else [])
-            if not c:
-                return None
-            total += max(c)
         else:
             return None
     return total
@@ -676,8 +675,8 @@ def settle(o: Outcome, acct: Acct | None, why: str, ledger: Ledger) -> Outcome:
     if not isinstance(blk, Block):
         return o
     o.later = None
-    per_su = BILLING_UNITS_PER_SU.get(blk.facility, 1.0)
-    sched = charge(acct, blk.price.unit, blk.price.gpu_weight, per_su) if acct is not None else None
+    per = blk.price.per_unit
+    sched = charge(acct, blk.price.unit, per) if acct is not None else None
     if acct is not None and sched is None and not why:
         why = "no charge in the record"
     try:
@@ -693,11 +692,12 @@ def settle(o: Outcome, acct: Acct | None, why: str, ledger: Ledger) -> Outcome:
         o.evidence["meter"] = public.spend_value(blk.hpcb)
         if sched is not None:
             o.evidence["gap"] = public.gap_value(blk.hpcb - sched)
-    # what an SU bill was read in (the facility's billing units per SU) and the partition's CPU weight as read: local,
-    # as the public evidence's keys are the allow-list's
+    # what an SU or GPU-hours bill was read in (the registry's billing units per unit) and, for SU, the partition's CPU
+    # weight as read: local, as the public evidence's keys are the allow-list's
     weight = ""
-    if acct is not None and unit == "SU":
-        weight = f"{per_su:g} billing units per SU" + (f"; {acct.weight_said}" if acct.weight_said else "")
+    if acct is not None and unit in ("SU", "GPU-hours"):
+        one = unit[:-1] if unit.endswith("hours") else unit
+        weight = f"{per:g} billing units per {one}" + (f"; {acct.weight_said}" if acct.weight_said else "")
     said = (f"worst case {round(blk.price.worst, 6)}, the scheduler's bill "
             f"{sched if sched is None else round(sched, 6)}{f' ({weight})' if weight else ''}, hpc-bridge's meter "
             f"{blk.hpcb if blk.hpcb is None else round(blk.hpcb, 6)} {unit}"
@@ -705,7 +705,7 @@ def settle(o: Outcome, acct: Acct | None, why: str, ledger: Ledger) -> Outcome:
     o.raw["reconciliation"] = {"worst": blk.price.worst, "scheduler": sched, "meter": blk.hpcb, "unit": unit,
                                "meter_from": blk.meter_from,
                                "why": why, "bill_error": repr(blk.bill_error) if blk.bill_error else None,
-                               "per_su": per_su if unit == "SU" else None, "weight": weight or None}
+                               "per_unit": per if unit != "node-hours" else None, "weight": weight or None}
     if blk.bill_error is not None:
         o.reason = public.THEN.join([public.bill_not_read(blk.bill_error), *blk.tail])
         o.result = "failed"
@@ -865,8 +865,8 @@ async def cpu_weight(api: Any, app: Any, partition: str | None, raw: dict[str, A
                      sleep: Callable[[float], Awaitable[Any]], clock: Callable[[], float]) -> tuple[float | None, str]:
     """The block's partition's CPU billing weight, read live over `app`'s login node (`scontrol show partition <p>
     -o`), and what was read: the local log's evidence beside an SU bill, so a weight that only rescales the units (as
-    Expanse's `cpu=3600`) shows where BILLING_UNITS_PER_SU may need one more facility. Never a divisor: elsewhere a
-    weight is a price. (None, why) when there is none or it cannot be read (`parse_cpu_weight`)."""
+    Expanse's `cpu=3600`) shows where a facility's registry entry may need its `allocation_units`. Never a divisor:
+    elsewhere a weight is a price. (None, why) when there is none or it cannot be read (`parse_cpu_weight`)."""
     if not partition or not PARTITION.fullmatch(partition):
         return None, "the block's partition is not known"
     try:
@@ -943,7 +943,7 @@ async def run_runs(api: Any, t: Target, ask: Ask, ctx: Ctx, *, sleep: Callable[[
                     if refused is None and terms is not None:
                         step = "budget"
                         unit = ask.cfg.cap.unit
-                        price = price_of(terms, unit, api.gpu_weight(app, terms.queue) if unit == "GPU-hours" else None)
+                        price = price_of(terms, unit, api.per_unit(app, terms.queue))
                         month = ctx.month()   # the month this block starts in (UTC): checked and booked in it
                         # the check and the booking under one hold of the ledger's lock (the workers share it)
                         kind, entry, spent = check_and_book(ctx.ledger, terms, ask.cfg, price, gpu_ok=ask.gpu_ok,

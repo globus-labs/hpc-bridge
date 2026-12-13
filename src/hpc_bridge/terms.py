@@ -126,6 +126,13 @@ def block_terms(app: AppCtx, rt: ShapeRuntime, *, named: Collection[str] = ()) -
         walltime = _hhmmss(secs) if secs else None
         walltime_source = "default" if secs else None   # the facility's own line (walltime= is refused over it)
     cost = resources.charge(size, shape, secs) if nodes is not None else None
+    # the cost in the allocation's own unit where the registry states one for this partition's kind (Delta's GPU-hours,
+    # billing ÷ 1000); else billing units, or the allocation listing's unit (Anvil's SU, which a billing unit is there)
+    charge_unit = getattr(app, "charge_unit", None) or resources.BILLING_UNITS
+    units = getattr(app.facility, "allocation_units", None)
+    name = units.unit_for(shape) if cost is not None and units is not None else None
+    if cost is not None and units is not None and name:
+        cost, charge_unit = resources.in_units(cost, name, units.billing_per_unit), name
     size_source: SizeSource
     if size.proposed:   # its cores are hpc-bridge's proposal, whatever else this call named (the node count)
         size_source = "proposed"
@@ -156,7 +163,7 @@ def block_terms(app: AppCtx, rt: ShapeRuntime, *, named: Collection[str] = ()) -
         memory_share_known=not resources.share_unknown(shape),
         size_why=_size_why(size, app),
         max_charge=cost[0] if cost else None, charge_basis=cost[1] if cost else None,
-        charge_unit=(getattr(app, "charge_unit", None) or "billing units") if cost else None,
+        charge_unit=charge_unit if cost else None,
         quick_partition=quick_partition(app, queue),
     )
 

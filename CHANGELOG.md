@@ -124,6 +124,41 @@ installed plugin only when that version changes); git tags mark releases.
   carry them.
 
 ### Changed
+- **A block's terms quote its cost in the allocation's own unit where the registry states it: Delta and DeltaAI in
+  GPU-hours (Delta's `cpu` in core-hours), billing ÷ 1000; the live runner reads its bill by the same factor** (vault
+  `Concepts/Facility catalog.md`, `Modules/terms.md`, `resources.md`, `models.md`, `Planned/Live facility testing.md`
+  L49; `models.AllocationUnits`, catalog `Defaults.allocation_units` and `allocation_units_raw_problems` (run at
+  ingest), `MachineProfile` / `SlurmFacility.allocation_units`, `MEPFacility.allocation_units`, `terms.block_terms`,
+  `resources.in_units`, `live/runs.py` `Billed.per_unit`, `price_of`, `charge`, `Price.per_unit`; the Delta, DeltaAI
+  and Expanse seeds; proof `tests/test_allocation_units.py`). NCSA charges Delta's allocations Slurm's billing ÷ 1000
+  (its job accounting; the running-jobs charge factors × 1000 are the seed's weights) — A100-normalised GPU-hours on
+  the GPU partitions, core-hours on `cpu` — and DeltaAI's ÷ 1000 too (an SU is one GH200 for an hour). Old → new:
+  - Delta's terms said "at most 125 billing units: max(1 core × 31.25, 0.9 GB × 8, 1 GPU × 500) × 0.25 h (…)" —
+    accurate, never understated, but not what the user's balance counts → "at most 0.13 GPU-hours: max(…) × 0.25 h
+    (…) = 125 billing units, 1000 per GPU-hour": the figure over the factor, rounded up to the cent (never under the
+    bill), the billing beside it. A 1-GPU hour reads 0.5 GPU-hours on gpuA40x4, 1 on gpuA40x4-interactive, 1.5 on
+    gpuA100x8, 3 on gpuH200x8; 4 cores for an hour on `cpu`, 4 core-hours. DeltaAI's default slice for 30 minutes:
+    590.9 billing units → 0.6 GPU-hours;
+  - the live runner priced a GPU-hours block at the larger of its GPUs × hours and its billing ÷ the PARTITION's own
+    GPU weight, and read the bill the same way: right on a 1.0 partition, twice the allocation's figure on gpuA40x4,
+    and UNDER it 1.5× on gpuA100x8 and 3× on gpuH200x8 (a 1-GPU half hour read 0.5 where the allocation is charged
+    0.75 and 1.5) → the worst case is the terms' own figure in GPU-hours (else the GPUs × hours), and the bill is the
+    scheduler's billing ÷ the registry's factor for the block's partition (`Billed.per_unit`; 1 where none: Anvil);
+  - Expanse's billing units per SU (3600) lived in the runner (`runs.BILLING_UNITS_PER_SU`) → in its registry entry,
+    `{billing_per_unit: 3600, cpu: SU}`: one source of truth. Its terms state no charge (no weights curated), so they
+    are unchanged. A facility with no `allocation_units` (Anvil, ALCF, NERSC, a cluster you bring) is unchanged:
+    billing units, or the allocation listing's unit (Anvil's SU). The billed sweeps' figures still reconcile (Anvil
+    0.0125 and 0.0384 SU, Expanse 0.0103 SU, Delta 0.0225 and 0.0378 GPU-hours, DeltaAI 0.0095 GPU-hours, pinned).
+
+  Only the terms convert: a Job's, a pool's, a handoff's and a swarm's costs, envelopes and the meter stay in billing
+  units, which squeue and sacct count.
+
+  **Format change:** registry entries may carry `defaults.allocation_units` (`billing_per_unit`, and `gpu` and/or
+  `cpu`, a unit's name), checked at ingest, read leniently; older plugins ignore it. `BlockTerms.charge_unit` may now
+  be a registry unit ("GPU-hours", "core-hours", "SU"). The runner's reconciliation record's `per_su` is `per_unit`.
+  **The registry needs a re-ingest** for the terms to carry it — and before the next billed sweep, which reads the
+  published registry: until then Expanse's bill would read 3600× (a false `spend understated`) and Delta's GPU-hours
+  blocks would be refused over their caps.
 - **The live runner runs facilities side by side: one worker process per facility, at most `--jobs N` at once
   (default 4)** (vault `Planned/Live facility testing.md`, Stage 2; `live/workers.py`, `live/run.py`; proof
   `tests/test_live_runner.py`, the "one worker per facility" section, with real worker processes running a fake

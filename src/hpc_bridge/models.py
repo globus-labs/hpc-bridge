@@ -13,6 +13,7 @@ from pydantic import (
     SerializerFunctionWrapHandler,
     field_validator,
     model_serializer,
+    model_validator,
 )
 
 # The session's spend so far, carried by every result with its unit beside it (`session_spend_unit`): its billed
@@ -269,6 +270,45 @@ class PartitionShape(BaseModel):
         return out or None
 
 
+# A unit's name as the terms say it after a figure: a few plain words ("GPU-hours", "core-hours", "SU")
+UNIT_NAME = re.compile(r"[A-Za-z][A-Za-z0-9 .-]{0,23}")
+
+
+class AllocationUnits(BaseModel):
+    """A facility's allocation unit in Slurm's billing, as its registry entry states it (catalog
+    `Defaults.allocation_units`): one unit is `billing_per_unit` billing units, the TRES `billing` that sacct and squeue
+    count. Its name is `gpu` on a partition with GPUs and `cpu` on one without (`unit_for`), as a facility's GPU and
+    CPU allocations count different things: NCSA Delta's 1000 is an A100 GPU-hour on its GPU partitions, a core-hour on
+    `cpu`. The terms quote a block's cost in it (terms.block_terms, resources.in_units); a partition of a kind with no
+    name keeps billing units. Not HPC_BRIDGE_CHARGE_FACTOR, which prices a node-hour for the session's spend."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    billing_per_unit: float = Field(gt=0, le=READ_MAX, allow_inf_nan=False, strict=True)
+    gpu: str | None = None
+    cpu: str | None = None
+
+    @field_validator("gpu", "cpu")
+    @classmethod
+    def _whole_name(cls, v: str | None) -> str | None:
+        if v is not None and not UNIT_NAME.fullmatch(v):
+            raise ValueError(f"not a unit's name: {v!r}")
+        return v
+
+    @model_validator(mode="after")
+    def _named(self) -> AllocationUnits:
+        if self.gpu is None and self.cpu is None:
+            raise ValueError("names no unit (gpu: or cpu:)")
+        return self
+
+    def unit_for(self, shape: PartitionShape | None) -> str | None:
+        """The unit a block on partition `shape` is charged in: `gpu` where the registry knows the partition's nodes
+        to have GPUs (or it weighs GPUs in its billing), `cpu` on any other; None where none is named for that kind —
+        the cost stays in billing units, never a unit guessed."""
+        gpus = shape is not None and (bool(shape.node_gpus) or bool((shape.billing or {}).get("gpu")))
+        return self.gpu if gpus else self.cpu
+
+
 class EnvRequest(BaseModel):
     """The `env` argument (block environments, hpc_bridge.envs): an EXISTING env — `activate`, the shell line that
     activates it (`module load pytorch/2.4; conda activate ml`) — or one BUILT from `requirements` (a requirements.txt
@@ -371,8 +411,10 @@ class BlockTerms(BaseModel):
     # show (review round 1).
     size_why: str | None = None
     # The most this block can be charged, where the partition's billing weights are known (Slurm TRESBillingWeights):
-    # `max_charge` in `charge_unit` (the facility's allocation listing's units, e.g. SU; else "billing units"), and how
-    # it is reached ("8 cores × 0.5 h"). A size the facility decides is costed as a whole node: never understated.
+    # `max_charge` in `charge_unit` — the allocation's own unit where the registry states one for the partition's kind
+    # (AllocationUnits: Delta's GPU-hours, billing ÷ 1000, the billing said in the basis), else the facility's
+    # allocation listing's units (e.g. SU), else "billing units" — and how it is reached ("8 cores × 0.5 h"). A size
+    # the facility decides is costed as a whole node: never understated.
     max_charge: float | None = None
     charge_basis: str | None = None
     # batch row sizing: the block was derived from a batch's rows ("4 rows at once × (2 CPUs, 1.5 GB) + 1 CPU for

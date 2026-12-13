@@ -69,6 +69,13 @@
     # For a short test, the queue that usually starts sooner (hpc_bridge.queues): the terms say it, never switch to it.
     # Its limits and weights read live 2026-12-12 (MaxTime 02:00:00, MaxNodes 2; twice ghx4's weights).
     quick_partition: {ghx4: ghx4-interactive}
+    # What the allocation counts (hpc_bridge.terms quotes a block's cost in it, its billing beside it): Slurm's billing
+    # ÷ 1000, GH200 GPU-hours. NCSA's DeltaAI job accounting
+    # (docs.ncsa.illinois.edu/systems/deltaai/en/latest/user-guide/job-accounting.html): "The charge unit for DeltaAI is
+    # the service unit (SU)", "the equivalent use of one Grace Hopper GH200 for 1 hour"; its running-jobs guide gives
+    # charge factor 1.0 on ghx4 and 2.0 on ghx4-interactive — the live weights above, 1000 and 2000 a GPU-hour. No CPU
+    # partition is described, so no CPU unit is named (a block on one would stay in billing units).
+    allocation_units: {billing_per_unit: 1000, gpu: GPU-hours}
   provenance: curated
   last_validated: 2026-12-11
   verification:                     # an SSH entry's: the free check's date, by hand (agentic/registry_reprove.py is MEP-only)

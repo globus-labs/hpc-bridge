@@ -146,6 +146,7 @@ def test_profile_kwargs_maps_every_machineprofile_field():
         "node_proxy",   # swarm phase 3 (stage B r3): the compute nodes' proxy, a swarm's counterparts' alone
         "gpus_per_node",   # a Slurm SSH route's default GPUs per node (Delta's personal route, 2026-12-09)
         "quick_partition",   # the queue for short tests, by the block's partition (queue awareness, 2026-12-12)
+        "allocation_units",   # the allocation's unit in Slurm's billing, which the terms quote cost in (2026-12-13)
     }
     assert set(kw) == expected
     assert "account" not in kw

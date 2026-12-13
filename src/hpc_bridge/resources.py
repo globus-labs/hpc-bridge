@@ -840,6 +840,22 @@ def charge(size: Size, shape: PartitionShape | None, walltime_s: float) -> tuple
     return cents_up(total), basis
 
 
+def in_units(cost: tuple[float, str], name: str, per: float) -> tuple[float, str]:
+    """A block's most in billing units (`charge`'s figure and how) in its allocation's own unit `name`, `per` billing
+    units to one (models.AllocationUnits: NCSA Delta's 1000 to a GPU-hour): the figure over `per`, rounded UP to the
+    cent — never under the bill — and how, its billing beside it so the user can check it against the scheduler's:
+    "max(…) × 0.25 h (…) = 125 billing units, 1000 per GPU-hour"."""
+    billing, basis = cost
+    one = name[:-1] if name.endswith("hours") else name
+    return cents_up(billing / per), f"{basis} = {_plain(billing)} billing units, {_plain(per, 6)} per {one}"
+
+
+def _plain(x: float, places: int = 2) -> str:
+    """A figure written out in full to `places` decimals, no trailing zeros — never in exponent notation, which keeps
+    six significant figures (a whole Delta `cpu` node for 48 hours bills 6183321.6: `:g` writes 6.18332e+06)."""
+    return f"{x:.{places}f}".rstrip("0").rstrip(".")
+
+
 def cents_up(x: float) -> float:
     """`x` rounded UP to the cent — a cost, or node-hours, as the terms say it: never under the bill (review round 1 of
     the Delta shapes: half-to-even quoted 132.81 for 132.8125). A float's own noise, under 1e-9, is not rounded up
