@@ -93,6 +93,7 @@ from .runner import (
     _submit_rejected,
     _transient_dispatch_failure,
     broken_endpoint_env,
+    may_have_queued,
     never_sent,
 )
 from .shapes import SHAPES, shape_config
@@ -1388,17 +1389,18 @@ def _rejected_now(rt: ShapeRuntime) -> bool:
     have queued its job (`_job_may_exist`)."""
     c = rt.last_canary
     return (c is not None and not c.ok and _submit_rejected(c.error) and _billable(rt) and rt.spend_confirmed
-            and not (c.submit is not None and c.submit.may_have_queued))
+            and not may_have_queued(c))
 
 def _job_may_exist(rt: ShapeRuntime) -> bool:
-    """The check just made failed on a block submission whose submit command may have queued its job — it exited 0, or
+    """The check just made failed on a block submission whose submit command may have queued its job — it exited 0,
     printed a job receipt on either stream (runner.SubmitAnswer.may_have_queued; scheduler_ops._submission_refused's
-    rule) — on a billed shape whose spend was confirmed (#212). Never voided as a rejection is: the confirmation, the
-    block's identity and its durable record stand for that job; `_provision` holds the block (`Block.may_be_queued`),
-    so no further check is sent on it, and the answers stay `provisioning` (server._cold_verdict)."""
+    rule), or timed out (parsl does not kill it): runner.may_have_queued — on a billed shape whose spend was confirmed
+    (#212). Never voided as a rejection is: the confirmation, the block's identity and its durable record stand for
+    that job; `_provision` holds the block (`Block.may_be_queued`), so no further check is sent on it, and the answers
+    stay `provisioning` (server._cold_verdict)."""
     c = rt.last_canary
-    return (c is not None and not c.ok and _submit_rejected(c.error) and c.submit is not None
-            and c.submit.may_have_queued and _billable(rt) and rt.spend_confirmed)
+    return (c is not None and not c.ok and _submit_rejected(c.error) and may_have_queued(c)
+            and _billable(rt) and rt.spend_confirmed)
 
 def _void_rejected(app: AppCtx, rt: ShapeRuntime) -> None:
     """The scheduler REJECTED the block's submission (`_rejected_now`): no job id was issued, so no block was created

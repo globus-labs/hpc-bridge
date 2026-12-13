@@ -6,7 +6,8 @@ installed plugin only when that version changes); git tags mark releases.
 ## Unreleased
 
 ### Fixed
-- **A block submit that exited 0, or printed a job receipt, no longer voids the spend confirmation: its job may exist**
+- **A block submit that exited 0, printed a job receipt or timed out no longer voids the spend confirmation: its job
+  may exist**
   (#212's "Also" part; vault `Modules/warmth.md`, `runner.md`, `notices.md`, `server.md`, `context.md`;
   `runner.SubmitAnswer`, `warmth._job_may_exist`, `_confirm_worker`, `server._cold_verdict`,
   `notices.block._not_submitted_notice`; proof `tests/test_spend_void.py`). #271 fixed the words ("may have queued its
@@ -21,7 +22,11 @@ installed plugin only when that version changes); git tags mark releases.
   - a job receipt with a non-zero exit (a site's sbatch wrapper failing after the submit; a bare `--parsable` id on
     either stream) read as "the scheduler REJECTED the block submission … nothing is queued and it bills nothing" →
     it is no refusal of these terms (`_scheduler_refused`, by the `_RECEIPT` rule `scheduler_ops._submission_refused`
-    uses) and is held the same way, said as "the submit command printed a job receipt and exited 1".
+    uses) and is held the same way, said as "the submit command printed a job receipt and exited 1";
+  - a submit command that timed out (parsl's execute_wait gives up on it and does not kill it) was voided the same
+    way — `down`, the record closed, "Before confirming spend again, look for it" → it may have queued its job too, so
+    it is held exactly the same way (`runner.may_have_queued`, one rule for all three; `submit_timed_out`), said as
+    "its submit command timed out, and parsl does not kill it (…)" in the same notice.
 
   **Format change:** `SubmitAnswer` gains a fourth field, `receipt`, and `Block` gains `may_be_queued`.
 

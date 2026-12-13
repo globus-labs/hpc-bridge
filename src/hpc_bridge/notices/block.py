@@ -19,6 +19,7 @@ from ..runner import (
     block_error,
     broken_endpoint_env,
     cut_tail,
+    submit_timed_out,
 )
 from ..scheduler_ops import _QUOTED, _ask_terms, _user_endpoint_logs
 from ..terms import queue_word
@@ -119,10 +120,11 @@ def _login_expired_notice(error: str | None) -> str:
 
 def _maybe_queued(cause: str, submit: SubmitAnswer | None) -> str | None:
     """Why a block submission that failed may still have queued a job, or None: the submit command exited 0 or printed
-    a job receipt (the scheduler took it; parsl read no id), or it timed out (parsl does not kill it)."""
-    if submit is not None and submit.may_have_queued:
-        return submit.phrase(_CAUSE_MAX)
-    if " timed out after " in cause:
+    a job receipt (the scheduler took it; parsl read no id), or it timed out (parsl does not kill it) — the cases
+    runner.may_have_queued holds (#212)."""
+    if submit is not None:
+        return submit.phrase(_CAUSE_MAX) if submit.may_have_queued else None
+    if submit_timed_out(cause):
         return f"its submit command timed out, and parsl does not kill it ({_QUOTED}: {cut_tail(cause, 300)!r})"
     return None
 
@@ -202,13 +204,12 @@ def _not_submitted_notice(cause: str, *, submit: SubmitAnswer | None = None, ter
     submit command could not run, or something else failed in its provider (`cause`: the exception its block error
     names; `submit`: the submit command's answer, when it gave one). The answer names that cause and says the same
     terms can be confirmed again once it is fixed (code review 2026-12, #24). A submit command that took the job
-    (exit 0, no id read) or timed out may have queued it (`_maybe_queued`): the answer says so (review round 2). One
-    that took it (`SubmitAnswer.may_have_queued`) is held (#212: warmth._job_may_exist): the confirmation stands for
-    that job and no further check is sent, so the answer says how a stop ends it; after a timeout the confirmation was
-    dropped, so it says to look for the job before confirming again."""
+    (exit 0 or a job receipt, no id read) or timed out may have queued it (`_maybe_queued`): the answer says so
+    (review round 2), and that the block is held (#212: warmth._job_may_exist) — the confirmation stands for that job
+    and no further check is sent — so it says how a stop ends it."""
     cause = cut_tail(cause, SCHEDULER_WORDS_MAX)
     terms_said = f" ({terms})" if terms else ""
-    if (queued := _maybe_queued(cause, submit)) is not None and submit is not None and submit.may_have_queued:
+    if (queued := _maybe_queued(cause, submit)) is not None:
         look = ("run_shell(\"squeue -u $USER\", shape='login') on Slurm, \"qstat -u $USER\" on PBS" if not
                 facility_endpoint else "the user can list it on the facility (squeue -u / qstat -u under their "
                 "account there)")
@@ -221,12 +222,6 @@ def _not_submitted_notice(cause: str, *, submit: SubmitAnswer | None = None, ter
                "hpc-bridge sends no further check for it (on this endpoint another check would submit another job). "
                f"To end it, {stop}; a block after that needs the user's yes again. To look for the job first: {look}. "
                "Not a queue wait: polling changes nothing.")
-    elif queued is not None:
-        out = (f"the block's submission failed{terms_said}: {queued}. The scheduler may have queued its job, which "
-               "nothing here tracks — it may be billing. Before confirming spend again, look for it on the login node "
-               "(run_shell(\"squeue -u $USER\", shape='login') on Slurm, \"qstat -u $USER\" on PBS) and cancel it "
-               "there, or call stop_endpoint, which releases this endpoint's blocks. Not a queue wait, and nothing "
-               "retries it.")
     else:
         if _REMOTE_FS_REFUSED.search(cause):
             why = (f"REMOTE FILESYSTEM: the facility's filesystem refused to write the block's submit script, "

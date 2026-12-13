@@ -192,8 +192,9 @@ async def test_a_failure_with_no_submit_answer_points_at_parsls_error_in_the_blo
     app = _ssh_app()
     _refusing(app, TIMED_OUT)
     res = await _ensure_endpoint_up(app, partition="debug", confirm_spend=True)
-    # sbatch timed out: the scheduler never answered, so these terms are not called REJECTED (code review 2026-12, #24)
-    assert res.status == "down" and "REJECTED" not in res.notice and "stderr=" not in res.notice
+    # sbatch timed out: the scheduler never answered, so these terms are not called REJECTED (code review 2026-12, #24);
+    # parsl does not kill it, so its job may be queued: held, never `down` (#212)
+    assert res.status == "provisioning" and "REJECTED" not in res.notice and "stderr=" not in res.notice
     assert f"{_QUOTED}: \"Command 'sbatch " in res.notice and "timed out after 30 seconds" in res.notice
     assert res.notice.endswith(f" parsl's whole error and its traceback are in {_named_log(app)}.")
 
@@ -272,7 +273,8 @@ async def test_a_facility_endpoint_quotes_the_reply_and_claims_no_log_it_cannot_
         server._shape_runtime(app, "compute").block.cold_since = time.monotonic() - 5
         res = await _ensure_endpoint_up(app, shape="compute", partition="compute", account="hpcbmep",
                                         confirm_spend=True)
-        assert res.status == "down" and "user endpoint log" not in res.notice
+        # a timed-out submit may have queued its job: held, never `down` (#212)
+        assert res.status == ("down" if words else "provisioning") and "user endpoint log" not in res.notice
         if words:
             assert "REJECTED" in res.notice and f"{_QUOTED}: \"{WORDS}\"" in res.notice and "log" not in res.notice
         else:   # the submit command timed out: the scheduler never answered (code review 2026-12, #24)

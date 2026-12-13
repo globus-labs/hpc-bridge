@@ -72,8 +72,8 @@ class Block:
     # The block's request went to a compute user endpoint of its own (warmth._fresh_block): no work of an earlier block
     # waits there, so its check never queues behind any (warmth._billed_behind).
     own_endpoint: bool = False
-    # The failed check of THIS block whose submit command may have queued its job — it exited 0 or printed a job receipt
-    # (runner.SubmitAnswer.may_have_queued; #212): the confirmation stands for that job and no further check is sent on
+    # The failed check of THIS block whose submit command may have queued its job — it exited 0, printed a job receipt
+    # or timed out (runner.may_have_queued; #212): the confirmation stands for that job and no further check is sent on
     # it (warmth._confirm_worker: another would submit another job); the answers say so (server._cold_verdict). A stop
     # (the shape goes) or a switch (a fresh Block) ends it.
     may_be_queued: CanaryResult | None = None

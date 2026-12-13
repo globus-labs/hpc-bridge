@@ -30,8 +30,8 @@ each is reset in one line:
   sync-wait, beside the runtime's `inflight`) and `rows` (batch rows, beside `batch_inflight`). The runtime's counts
   beyond them went out on an earlier block. `answer` is the last check a worker of it answered, which a first
   confirmation dates it by and names it from. `own_endpoint` is set when its request went to a compute user endpoint
-  of its own (`warmth._fresh_block`). `may_be_queued` is the failed check whose submit command exited 0 or printed a
-  job receipt: the confirmation stands for that job, and no further check is sent on the block while it is set
+  of its own (`warmth._fresh_block`). `may_be_queued` is the failed check whose submit command exited 0, printed a
+  job receipt or timed out: the confirmation stands for that job, and no further check is sent on the block while it is set
   (`warmth._job_may_exist`, #212). `behind_from` / `behind_until` are D9's clock: where it started, and the latest
   it bills to once the earlier work has ended (`warmth._billed_behind`). `behind_held` is the earlier work the last
   call found out: poll handles (one popped by an orphan poll stays out until its own end), let-go rows, and the

@@ -335,6 +335,26 @@ def block_error(text: str | None) -> str | None:
     return " ".join(rest.split()) or None
 
 
+# parsl's execute_wait gives up on a submit command after its timeout (subprocess.TimeoutExpired: "Command 'sbatch …'
+# timed out after 30 seconds") and does not kill it: the scheduler may still take the job.
+_SUBMIT_TIMED_OUT = " timed out after "
+
+
+def submit_timed_out(cause: str | None) -> bool:
+    """A block error (`cause`: the exception parsl's block error names) that is its submit command timing out."""
+    return _SUBMIT_TIMED_OUT in (cause or "")
+
+
+def may_have_queued(c: CanaryResult) -> bool:
+    """A failed check whose block submission the scheduler may have taken (#212): the submit command exited 0 or printed
+    a job receipt (`SubmitAnswer.may_have_queued`), or, with no answer of it, timed out (`submit_timed_out`, on parsl's
+    block error read from the failure's whole text, else from the cut diagnosis). Never voided as a refusal is
+    (warmth._job_may_exist)."""
+    if c.submit is not None:
+        return c.submit.may_have_queued
+    return submit_timed_out(c.block_error or block_error(c.error))
+
+
 # --- what a failed check's text says went wrong (CanaryResult.error): each tool picks its words by these -----------
 
 # A user endpoint that could not even start: its Python could not import what it needs. The manager's answer to a check

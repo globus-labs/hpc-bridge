@@ -1118,10 +1118,10 @@ def _cold_verdict(app: AppCtx, rt: ShapeRuntime, state: BlockState, applied: _Ap
         return _down_status(eid, applied, _answer_notice(app, rt, applied, repaired + _no_account_notice(
             app, rt.last_canary.error, identity)))
     if (held := rt.block.may_be_queued) is not None:
-        # The submit command exited 0 or printed a job receipt (#212): its job may be queued and billing, so this is
-        # never a `down` — the confirmation stands for it, no further check is sent on it (warmth._confirm_worker), and
-        # the notice says how to end it (a stop releases it). It ends the polling all the same: nothing changes on its
-        # own.
+        # The submit command exited 0, printed a job receipt or timed out (#212): its job may be queued and billing, so
+        # this is never a `down` — the confirmation stands for it, no further check is sent on it
+        # (warmth._confirm_worker), and the notice says how to end it (a stop releases it). It ends the polling all the
+        # same: nothing changes on its own.
         return EndpointStatus(
             status="provisioning", block_state=state, endpoint_id=eid,
             partition=applied.partition, account=applied.account, block=receipt_terms,
