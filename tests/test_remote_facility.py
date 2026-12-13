@@ -1404,24 +1404,46 @@ async def test_the_wait_for_a_manager_is_bounded_in_real_time_and_says_how_long_
     assert report["stop_waited"] == clock["t"]   # what it said is how long it watched, the lists included
 
 
-async def test_a_list_that_hangs_during_the_wait_is_cut_at_the_teardowns_ssh_timeout(monkeypatch):
-    import asyncio
-
-    monkeypatch.setattr(remote, "_TEARDOWN_SSH_S", 0.05)
-
-    class _Hangs(_SlowManager):
+async def test_a_list_that_times_out_during_the_wait_is_not_known_and_removes_nothing(monkeypatch):
+    # review round 2, #1: a read that timed out (its own `_gce` timeout) may have been about to say "running": it is
+    # not known, and not known removes nothing
+    class _TimesOut(_SlowManager):
         async def status(self, name):
-            await asyncio.Event().wait()   # never answers
+            raise TimeoutError()
 
-    cli = _Hangs(_test_clock(monkeypatch), 1e9)
+    cli = _TimesOut(_test_clock(monkeypatch), 1e9)
     fac = SlurmFacility(_profile(), cli=cli)
     fac._seeded_credentials = True
-    report = await asyncio.wait_for(fac.teardown("eid-1", wipe_credentials=True), 5.0)   # (before the bound: no answer)
+    report = await fac.teardown("eid-1", wipe_credentials=True)
     assert report["stopped"] is None and "timed out" in report["error"], report   # unconfirmed: nothing measured
-    # review round 2, #1: a `list` cut at the teardown's 30 s (it had `_gce`'s 120 s) may have been about to say
-    # "running": a read that timed out is not known, and not known removes nothing
     assert not {"delete", "remove_uep_dirs", "wipe"} & set(_kinds(cli)), _kinds(cli)
     assert not report["deleted"] and not report["credentials_wiped"]
+
+
+async def test_a_slow_stop_that_worked_is_torn_down_its_slow_list_is_waited_for(monkeypatch):
+    # review round 3, #1: on a uniformly slow login node (Expanse) the stop's ssh timed out and its `list` re-check took
+    # longer than 30 s and said "configured". f0d38fd waited for that `list` (its own 120 s) and tore down; a cut at the
+    # teardown's 30 s made every retry NOT CONFIRMED. Each read has its own timeout again; the wait's real-time bound
+    # caps the rest, and may be overrun by one read.
+    import asyncio
+
+    monkeypatch.setattr(remote, "_TEARDOWN_SSH_S", 0.05)   # stands for 30 s; the `list` below for 30-120 s
+
+    class _SlowButGone(_FakeRemoteCLI):
+        async def stop(self, name):
+            self.calls.append(("stop", name))
+            raise TimeoutError()   # the stop's ssh timed out; it went through on the login node
+
+        async def status(self, name):
+            self.calls.append(("status", name))
+            await asyncio.sleep(0.3)   # slower than 30 s, inside `_gce`'s own 120 s
+            return "configured"
+
+    cli = _SlowButGone()
+    fac = SlurmFacility(_profile(), cli=cli)
+    fac._seeded_credentials = True
+    report = await fac.teardown("eid-1", wipe_credentials=True)
+    assert report["stopped"] is True and report["deleted"] and report["credentials_wiped"], report
 
 
 async def test_an_unconfirmed_stop_removes_nothing_only_a_read_that_says_stopped_does(monkeypatch):

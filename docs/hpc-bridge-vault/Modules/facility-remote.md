@@ -250,9 +250,11 @@ signals the manager, waits 10 s for it (psutil) and, if it is not gone, exits no
 traceback (4.15 catches it and kills the processes itself). The manager force-killed its child at 10 s and finished
 half a second later, but the teardown's single `list` re-check had already read it running. `_teardown` now judges a
 `stop` that did not exit 0 by `_stop_settled`: `list` read again every `_STOP_SETTLE_POLL_S` (5 s) while it says
-running, for at most `_STOP_SETTLE_S` (30 s) in real time (`time.monotonic`), each read cut at the teardown's own SSH
-timeout (`_TEARDOWN_SSH_S`, 30 s, through `asyncio.wait_for`: `list` alone has `_gce`'s 120 s). So the whole wait is
-at most 30 s plus one read. The sleeps' own sum ends it too, so where a test's `_sleep` returns at once the loop never
+running, with no new read started past `_STOP_SETTLE_S` (30 s) in real time (`time.monotonic`). Each read keeps
+`_gce`'s own timeout (120 s), so the whole wait is at most 30 s plus one read, and N is measured, never assumed.
+Review round 3: a read cut at 30 s made a slow stop that had worked (the stop's ssh timed out, its `list` took longer
+and said "configured": Expanse) NOT CONFIRMED on every retry, where f0d38fd tore down. A read that times out removes
+nothing anyway (below). The sleeps' own sum ends it too, so where a test's `_sleep` returns at once the loop never
 spins on the real clock. A manager gone by then is torn down as usual. One still running is `stopped: False` with
 `stop_waited` (how long after the stop it was last read running) and `shutting_down` (the stop's own words carry
 `TimeoutExpired`, so gce signalled it). **A manager read running once is never taken for stopped** unless a later read
@@ -280,8 +282,9 @@ endpoint id is known, and no endpoint's teardown would ever remove that store. `
 `teardown_endpoint` with nothing bound calls ([[server]] `_teardown_seeded_store`): where the record says hpc-bridge
 placed the store for THIS login (`seeded_store`: `bootstrap`'s own test of "ours", the record's `seeded_credentials`
 and the same user; local, no SSH), `wipe_storage_db_if_stopped` removes it in one command that first checks for
-ANY `~/.globus_compute/*/daemon.pid` touched in the last `_PID_LIVE_MIN` (3) minutes (`find -mmin`, GNU and BSD
-alike): the store is the home's, shared by every endpoint there whatever its name (review round 1: another name's
+ANY `~/.globus_compute/*/daemon.pid` touched in the last `_PID_LIVE_MIN` (3) minutes (`find -H … -mmin`, GNU and BSD
+alike; `-H` because the dir may be a symlink to project space, a small home quota, and `find` does not otherwise
+descend into a symlinked starting point: review round 3): the store is the home's, shared by every endpoint there whatever its name (review round 1: another name's
 running manager was left with no store). Live is judged by the file's age, as globus-compute judges it: a live
 instance touches its pid file every 15 s, and one older than three heartbeats (90 s by default) is stale. So an older
 one, such as a `uep.*` one a killed worker left (#37), is ignored (review round 2: one of an endpoint long deleted

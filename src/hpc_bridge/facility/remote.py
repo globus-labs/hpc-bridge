@@ -1294,7 +1294,9 @@ class RemoteEndpointCLI:
         `rm`. The store is the home's, shared by every endpoint there, whatever its name (review round 1: another
         name's manager was left on no store); a running manager always has one (a stale one a crash left, or a user
         endpoint's, refuses too), as `_node_check` reads a manager stopped. From any login node: the home is shared.
-        `name`: the endpoint whose teardown this is (checked like every name hpc-bridge puts in a command). Live is
+        `name`: the endpoint whose teardown this is (checked like every name hpc-bridge puts in a command). `find -H`:
+        ~/.globus_compute may be a symlink to project space (a small home quota), and `find` does not descend into a
+        symlinked starting point otherwise — it saw no pid file there (review round 3). Live is
         judged as globus-compute judges it, by the file's age: a live instance touches its pid file every 15 s, and
         globus-compute counts one stale after three heartbeats (90 s by default) — one untouched for `_PID_LIVE_MIN`
         minutes (`find -mmin`, GNU and BSD alike) is a stale file a killed worker left (#37: `clean_uep_pidfiles`), and
@@ -1305,7 +1307,7 @@ class RemoteEndpointCLI:
         if not _SAFE_NAME.fullmatch(name):   # the path is double-quoted for $HOME, so `$(…)` would EXECUTE remotely
             raise ValueError(f"unsafe endpoint name {name!r}: must match [A-Za-z0-9][A-Za-z0-9_.-]{{0,63}}")
         script = (f'd="{self.remote_dir}"; [ -d "$d" ] || exit 0; '
-                  f'ps=$(find "$d" -mindepth 2 -maxdepth 2 -name daemon.pid -mmin -{_PID_LIVE_MIN}) || exit 4; '
+                  f'ps=$(find -H "$d" -mindepth 2 -maxdepth 2 -name daemon.pid -mmin -{_PID_LIVE_MIN}) || exit 4; '
                   "p=$(printf '%s\\n' \"$ps\" | head -n 1); "
                   f'if [ -n "$p" ]; then echo "{_MANAGER_PID} ${{p#"$HOME"/}}"; exit 3; fi; rm -f "$d/storage.db"')
         rc, out, err = await ssh_exec(self.target, script, timeout=_TEARDOWN_SSH_S)
@@ -2460,21 +2462,23 @@ class SlurmFacility:
 
     async def _stop_settled(self, name: str) -> tuple[bool, float, str | None]:
         """After a `stop` that did not exit 0: has the manager stopped? `list` read again every `_STOP_SETTLE_POLL_S`
-        while it still says running, for at most `_STOP_SETTLE_S` in real time, each read within the teardown's SSH
-        timeout (`_TEARDOWN_SSH_S`) — the manager's own shutdown can outlast the stop's wait for it (live on Anvil,
-        2026-12-12: `stop` gave up after its 10 s with psutil's TimeoutExpired, the manager force-killed its child and
-        finished half a second later, and the one re-check right after the stop read it still running: the teardown
-        answered TEARDOWN FAILED). "configured" is stopped. A manager read running ONCE is never taken for stopped
-        unless a later read says so: a read that times out or fails after it leaves it running (review round 1: a
-        timed-out read made it "unconfirmed", and the teardown removed its files). Returns (stopped, seconds after the
-        stop's return it was last read running, why its state is not known — a `list` that failed or did not show the
-        endpoint, with no "running" read before it; None otherwise). Not known is not stopped: nothing is removed (as
-        before), and the caller says it was not measured (review round 1: "still shutting down 0 s after"). A FIRST read
-        that times out raises TimeoutError: nothing was measured, and the caller says unconfirmed."""
+        while it still says running, no new read started past `_STOP_SETTLE_S` in real time; each read has `_gce`'s own
+        timeout, so the wait may overrun that bound by one read (review round 3: a read cut at 30 s made a slow stop
+        that had worked NOT CONFIRMED on every retry, where f0d38fd waited for its `list` and tore down; a read that
+        times out removes nothing anyway) — the manager's own shutdown can outlast the stop's wait for it (live on
+        Anvil, 2026-12-12: `stop` gave up after its 10 s with psutil's TimeoutExpired, the manager force-killed its
+        child and finished half a second later, and the one re-check right after the stop read it still running: the
+        teardown answered TEARDOWN FAILED). "configured" is stopped. A manager read running ONCE is never taken for
+        stopped unless a later read says so: a read that times out or fails after it leaves it running (review round
+        1: a timed-out read made it "unconfirmed", and the teardown removed its files). Returns (stopped, seconds after
+        the stop's return it was last read running, why its state is not known — a `list` that failed or did not show
+        the endpoint, with no "running" read before it; None otherwise). Not known is not stopped: nothing is removed
+        (as before), and the caller says it was not measured (review round 1: "still shutting down 0 s after"). A
+        FIRST read that times out raises TimeoutError: nothing was measured, and the caller says unconfirmed."""
         start, slept, seen = time.monotonic(), 0.0, None
         while True:
             try:
-                st = await asyncio.wait_for(self.cli.status(name), _TEARDOWN_SSH_S)
+                st = await self.cli.status(name)
             except TimeoutError:
                 if seen is None:
                     raise

@@ -156,8 +156,8 @@ installed plugin only when that version changes); git tags mark releases.
   waits 10 s and gives up with psutil's `TimeoutExpired`; the manager finished half a second later, but the teardown's
   one `list` re-check, right after the stop, read it running, and `teardown_endpoint` answered "TEARDOWN FAILED … the
   login-node manager is STILL RUNNING" → a stop that did not exit 0 is judged after `list` is read again every 5 s
-  while the manager still runs, for at most 30 s in real time, each read within the teardown's 30 s SSH timeout. A
-  manager gone by then is torn down as usual. One gce said it signalled is "TEARDOWN NOT DONE YET … still shutting down
+  while the manager still runs, no new read started past 30 s in real time (each read keeps its own timeout, so a slow
+  login node's `list` that says "configured" still tears down). A manager gone by then is torn down as usual. One gce said it signalled is "TEARDOWN NOT DONE YET … still shutting down
   N s after `globus-compute-endpoint stop` gave up waiting for it … Call teardown_endpoint again in a minute to
   finish.", N being how long after the stop it was last read running. If it outlives the wait on the next teardown
   too, it is TEARDOWN FAILED with the manual step (stop its process on its login node; the pid file named). Any other

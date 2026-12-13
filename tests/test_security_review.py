@@ -636,13 +636,20 @@ def _login_node_shell(home):
 
 
 @pytest.mark.skipif(os.name == "nt", reason="the login node is a POSIX shell")
+@pytest.mark.parametrize("linked", [False, True])
 @pytest.mark.parametrize("owner", ["hpc-bridge-x", "hpc-bridge-other"])
 async def test_the_left_store_is_removed_only_while_no_endpoint_in_that_home_has_a_pid_file(tmp_path, monkeypatch,
-                                                                                           owner):
-    # the store is the home's, shared by every endpoint there: a manager of ANY name may run on it (review round 1, #3)
+                                                                                           owner, linked):
+    # the store is the home's, shared by every endpoint there: a manager of ANY name may run on it (review round 1, #3).
+    # `linked`: ~/.globus_compute a symlink to project space (a small home quota) — `find` does not descend into a
+    # symlinked starting point unless told to, and saw no pid file there (review round 3, #2)
     home = tmp_path / "home"
-    gc = home / ".globus_compute"
-    (gc / "hpc-bridge-x").mkdir(parents=True)
+    gc = (tmp_path / "project" / "globus_compute") if linked else home / ".globus_compute"
+    home.mkdir()
+    if linked:
+        gc.mkdir(parents=True)
+        (home / ".globus_compute").symlink_to(gc)
+    (gc / "hpc-bridge-x").mkdir(parents=True, exist_ok=True)
     (gc / owner).mkdir(exist_ok=True)
     db = gc / "storage.db"
     db.write_text("the store hpc-bridge placed")
