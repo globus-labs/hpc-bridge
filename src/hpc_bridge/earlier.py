@@ -591,8 +591,6 @@ def adopt(app: AppCtx, rt: ShapeRuntime, b: EarlierBlock) -> None:
     job = b.jobs[0][0] if b.jobs else b.job
     if job and job == b.job and b.up_at is not None:
         app.job_seen_since.setdefault((eid, job), _mono(float(b.up_at)))
-    if job:   # met: its time before this server is not this session's, so it is never dated from its job's start
-        app.jobs_met.add((eid, job))
     rt.earlier_reused = b
     _forget(app, eid, b.request)
 

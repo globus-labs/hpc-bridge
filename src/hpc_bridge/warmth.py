@@ -542,9 +542,8 @@ async def _confirm_worker(app: AppCtx, shape: str, *, force: bool) -> BlockState
     rt.last_canary = result  # keep failures too: the error text is the diagnosis the caller needs
     if result.ok and result.worker_user:  # the account the work runs as (a facility's identity mapping): for squeue -u
         app.worker_user = result.worker_user
-    first = False
     if result.ok:  # its job is up: the first proof dates it (for its walltime), on whatever terms it is met again
-        first = _saw_job(app, result.worker_job, _first_proof_at(result, now))
+        _saw_job(app, result.worker_job, _first_proof_at(result, now))
         _check_resolved(app, rt)  # a worker ran our check: no pilot is dying before it any more, none waits to land
         # a ghost no more (a reattach's verdict: a slow cold start, or a manager the bring-up started again under the
         # same id) — a later connect may reuse it over the web again (review round 2, 2026-10-31)
@@ -578,7 +577,6 @@ async def _confirm_worker(app: AppCtx, shape: str, *, force: bool) -> BlockState
         # window), so the TTL, the idle clock and the reap estimate all measure from real proof
         rt.block.warm_confirmed_at = min(now, result.answered_at) if result.answered_at else now
         rt.block.answer = result  # this block's own answer: what a first confirmation dates it by and names it from
-        rt.block.first_proof = first   # …and whether it is the first this session has seen of its job
         rt.transient_conflicts = 0
         rt.block.cold_since = None  # warm by any route: a later cold start of this block must not inherit a stale clock
         if rt.block.since is not None and rt.block.job is None and result.worker_job:
@@ -927,23 +925,32 @@ def _scheduler_start(answer: CanaryResult, uec: dict) -> float | None:
         return None
     return at + left - wall - _START_SLACK_S
 
-def _saw_job(app: AppCtx, job: str | None, at: float) -> bool:
-    """Scheduler job `job` was proven up at `at` (a check or a command reported it): remember the first such time on
-    this endpoint, never a later one. True when this session had never met the job, on any binding
-    (`AppCtx.jobs_met`)."""
-    if job is None:
+def _started_since_the_yes(rt: ShapeRuntime, began: float, now: float) -> bool:
+    """Whether a job that started at `began` (`_scheduler_start`, its slack included) started after the user's yes
+    to this block (`ShapeRuntime.confirmed_at`): only then is its start-up this session's to count. A job up before
+    the yes — a block an earlier server or session left (a facility sends the yes's check to a block already up on
+    the same config), a replacement already answering, a job met again after a stop, a switch or a bind elsewhere —
+    has had that time counted elsewhere, or not by this session. Its age is set against the yes's, the larger of the
+    monotonic and the wall clock's (`confirmed_wall`: the monotonic one stops while the machine sleeps)."""
+    if rt.confirmed_at is None:
         return False
-    key = (app.state.endpoint_id, job)
-    first = key not in app.jobs_met
-    app.jobs_met.add(key)
-    app.job_seen_since.setdefault(key, at)
+    yes = now - rt.confirmed_at
+    if rt.confirmed_wall is not None:
+        yes = max(yes, time.time() - rt.confirmed_wall)
+    return now - began <= yes + _START_SLACK_S
+
+def _saw_job(app: AppCtx, job: str | None, at: float) -> None:
+    """Scheduler job `job` was proven up at `at` (a check or a command reported it): remember the first such time on
+    this endpoint, never a later one."""
+    if job is None:
+        return
+    app.job_seen_since.setdefault((app.state.endpoint_id, job), at)
     if len(app.job_seen_since) <= _JOBS_SEEN_MAX:
-        return first
+        return
     live = {(app.state.endpoint_id, j)
             for rt in app.shapes.values() for j in (rt.block.job, rt.presumed.job) if j}
     while len(app.job_seen_since) > _JOBS_SEEN_MAX and (spare := [k for k in app.job_seen_since if k not in live]):
         del app.job_seen_since[min(spare, key=app.job_seen_since.__getitem__)]
-    return first
 
 # How long past its walltime a job may still answer before the scheduler kills it (Slurm KillWait / OverTimeLimit, PBS's
 # kill grace): only an answer later than this is a requeue. Safety first: a real requeue is then recognised one confirm
@@ -1180,13 +1187,13 @@ async def _provision(
         now = time.monotonic()  # dated by its answer: a cached one may be older than this call
         answered = min(now, answer.answered_at) if answer is not None and answer.answered_at else now
         since = _answering_block_since(app, rt, job, answered)   # a requeue is judged by THIS answer's own time
-        # A job this answer is the session's first sight of (`Block.first_proof`, whenever the answer arrived) — not
-        # one met again (a switch back, a stop, a presumed release, a bind elsewhere and back), whose earlier span a
-        # bank has counted — started when the scheduler says, where the check read it: its bill and its age count from
-        # there (the billed sweeps of 2026-12-12: from the first answer, every personal route's meter read under its
-        # bill by the block's start-up). Else from this answer, as before.
-        began = (_scheduler_start(answer, rt.user_endpoint_config)
-                 if answer is not None and rt.block.first_proof else None)
+        # A job that started after the user's yes started when the scheduler says, where the check read it: its bill
+        # and its age count from there (the billed sweeps of 2026-12-12: from the first answer, every personal route's
+        # meter read under its bill by the block's start-up). A job up before the yes (`_started_since_the_yes`), or
+        # one whose start was not read, counts from this answer, as before.
+        began = _scheduler_start(answer, rt.user_endpoint_config) if answer is not None else None
+        if began is not None and not _started_since_the_yes(rt, began, now):
+            began = None
         if clock_was_off and rt.warm_since is not None:
             # the bill starts at the block's earliest proof, not at this call that read it (the modelling review of
             # 2026-12, M2 C3): this answer's own time (a cached one is up to the runner's freshness window old), or an
@@ -2570,9 +2577,9 @@ def _take_left(app: AppCtx, rt: ShapeRuntime, job: str | None) -> None:
     entry on the same partition and account (the same facility user endpoint, so a queued check of it too) is gone,
     since the endpoint started this block only after it went. Either way it leaves `app.left_blocks`, so no later
     notice names a stale job. Nothing is billed or dated from it: the block confirmed now bills from its answer — from
-    its job's start only when that answer is the session's first sight of the job (`_provision`), so a job met again
-    is never counted again from its start (session_spend is an upper bound, and may count the overlap of that answer
-    and the left block's bank twice)."""
+    its job's start only when that job started after this confirmation's yes (`_provision`), so a job met again is
+    never counted again from its start (session_spend is an upper bound, and may count the overlap of that answer and
+    the left block's bank twice)."""
     eid, uec = app.state.endpoint_id, rt.user_endpoint_config
     app.left_blocks = [
         b for b in app.left_blocks

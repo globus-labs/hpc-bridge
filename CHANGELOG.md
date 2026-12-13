@@ -11,19 +11,20 @@ installed plugin only when that version changes); git tags mark releases.
   `_spend_clock_note`, `live/runs.py` `Billed.meter_from`; proof
   `test_the_bill_starts_at_the_jobs_start_as_the_scheduler_reports_it` and
   `test_with_no_start_read_the_bill_starts_at_the_first_answer_and_says_so` in `tests/test_session_spend.py`, red on
-  f0d38fd; review round 1: `test_a_jobs_first_answer_dates_it_from_its_start_whenever_it_arrives`, a real
+  f0d38fd; review rounds 1 and 2: `test_a_jobs_first_answer_dates_it_from_its_start_whenever_it_arrives`, a real
   GlobusRunner's stamping, and `test_a_job_met_again_after_a_bind_elsewhere_is_not_counted_again_from_its_start`,
-  red on 77fe423; guards in `tests/test_mep_stop_names_block.py`). Old → new: the clock started at the worker's first
-  answer while the scheduler bills from the job's start, so the meter read under the bill by the block's start-up on
-  every personal route of the billed sweeps of 2026-12-12 (Aurora 0.012
-  node-hours against 0.027, Perlmutter 0.011 against 0.028) → the check that first confirms a block already reads
-  its end from inside it (its remaining walltime: SLURM_JOB_END_TIME, `squeue %L`, PBS stime + walltime), so the
-  clock and the block's age start at that end less the walltime, a few seconds early (`_START_SLACK_S`), never late
-  but by the answer's time in transit; no new remote call, and only durations, never the scheduler's clock against
-  this machine's. Its walltime then ends where the scheduler's does, so a facility block banked to it still counts
-  its walltime at most. Only the session's first sight of a job is dated so, whenever its answer arrives (during a
-  call's wait too); a job met again — a switch back, a stop, a bind elsewhere and back (`AppCtx.jobs_met`, which a
-  bind never clears) — is never counted again from its start, but from its new answer, as before. With no end
+  red on 77fe423, `test_a_block_up_before_the_yes_is_not_dated_from_its_jobs_start`, red on 356934c; guards in
+  `tests/test_mep_stop_names_block.py`). Old → new: the clock started at the worker's first answer while the
+  scheduler bills from the job's start, so the meter read under the bill by the block's start-up on every personal
+  route of the billed sweeps of 2026-12-12 (Aurora 0.012 node-hours against 0.027, Perlmutter 0.011 against 0.028) →
+  the check that first confirms a block already reads its end from inside it (its remaining walltime:
+  SLURM_JOB_END_TIME, `squeue %L`, PBS stime + walltime), so the clock and the block's age start at that end less the
+  walltime, a few seconds early (`_START_SLACK_S`), never late but by the answer's time in transit; no new remote
+  call, and only durations, never the scheduler's clock against this machine's. Its walltime then ends where the
+  scheduler's does, so a facility block banked to it still counts its walltime at most. Only a job that started after
+  the user's yes to the block is dated so (`warmth._started_since_the_yes`, whenever its answer arrives): a job up
+  before the yes — a block an earlier server or session left, which a facility sends the yes's check to, or a job met
+  again after a stop, a switch or a bind elsewhere and back — is counted from its first answer, as before. With no end
   read, or one the walltime cannot hold, the clock starts at the first answer as before. The answer that reports a
   billed block up says which ("session_spend counts this block from its job's start." / "… from its worker's first
   answer, so the bill can be higher by its start-up"), the task-bound words say from where they count, and the live

@@ -965,16 +965,26 @@ def _read_end(clock, left_s: float, job="100") -> CanaryResult:
                         worker_user="hpcbmep", answered_at=clock[0], worker_remaining_s=left_s)
 
 
+async def _up_after_the_yes(app, runner, clock, *, queued_s=100.0, ran_s=40.0):
+    """The user's yes asks for the block (its check queued: provisioning); `queued_s` later the block has been up
+    `ran_s` and answers — its job started after the yes, as a block of ours does."""
+    runner._canary = _TIMEOUT
+    assert (await _ensure_endpoint_up(app, shape="compute", confirm_spend=True)).status == "provisioning"
+    clock[0] += queued_s
+    runner._canary = _read_end(clock, 7200 - ran_s)
+    assert (await _ensure_endpoint_up(app, shape="compute")).status == "up"
+    return app.shapes["compute"]
+
+
 async def test_a_left_block_counted_from_its_jobs_start_is_counted_to_that_starts_walltime(monkeypatch, clock):
     """The clock from the job's start, and the block's walltime from the same start: a facility stop with the idle
     window unknown banks it to that walltime's end, so the figure is the walltime — the most the terms said it could
     cost — never the walltime plus the start-up (the end counted from the first answer, the clock from the start)."""
-    t0 = clock[0]
-    app, _runner = await _attached(monkeypatch, canary=_read_end(clock, 7200 - 40))
+    app, runner = await _attached(monkeypatch, canary=_TIMEOUT)
     app.facility.max_idletime_s = None
     app.charge_factor = 1.0
-    await _ensure_endpoint_up(app, shape="compute", confirm_spend=True)
-    rt = app.shapes["compute"]
+    rt = await _up_after_the_yes(app, runner, clock)
+    t0 = clock[0]
     assert rt.block.scheduler_start is not None and rt.block.since == rt.warm_since < t0 - 40
     clock[0] = t0 + 10
     res = await _stop_endpoint(app)
@@ -985,11 +995,12 @@ async def test_a_left_block_counted_from_its_jobs_start_is_counted_to_that_start
 async def test_a_job_met_again_is_not_counted_again_from_its_start(monkeypatch, clock):
     """A stop banks the block to its latest end; the same job confirmed again later bills from that confirmation's
     answer, never from its job's start again — that span is counted already (`AppCtx.billed_to`, the stop's bank)."""
-    t0 = clock[0]
-    app, runner = await _attached(monkeypatch, canary=_read_end(clock, 7200 - 40))
+    app, runner = await _attached(monkeypatch, canary=_TIMEOUT)
     app.charge_factor = 1.0
-    await _ensure_endpoint_up(app, shape="compute", confirm_spend=True)
-    started = app.shapes["compute"].block.since
+    rt = await _up_after_the_yes(app, runner, clock)
+    t0 = clock[0]
+    started = rt.block.since
+    assert rt.block.scheduler_start == started < t0 - 40          # the first meeting: from its job's start
     clock[0] = t0 + 10
     await _stop_endpoint(app)
     banked = _billed_s(app)
@@ -1004,8 +1015,8 @@ async def test_a_job_met_again_is_not_counted_again_from_its_start(monkeypatch, 
 async def test_a_job_met_again_after_a_bind_elsewhere_is_not_counted_again_from_its_start(monkeypatch, clock):
     """Review round 1, red on 77fe423: A, then B, then A again, its same job still up. The bind elsewhere banks A's
     block to its latest end and drops A's dates (`job_seen_since`, `billed_to`), so the job read as new and its clock
-    restarted at its job's start, counting that span again. The jobs this session has met are kept across a bind
-    (`AppCtx.jobs_met`): a job met again is dated from its new answer, as before the job's start was read."""
+    restarted at its job's start, counting that span again. That job started before the yes that confirms it again
+    (`warmth._started_since_the_yes`): it is dated from its new answer, as before the job's start was read."""
     other = "11111111-2222-4333-8444-555555555555"
     a = fake_mep_entry(id="globus1")
     b = fake_mep_entry(id="globus2", facility_key="globus2", compute_mep_uuid=other,
@@ -1020,13 +1031,14 @@ async def test_a_job_met_again_after_a_bind_elsewhere_is_not_counted_again_from_
 
     monkeypatch.setattr(binding, "make_catalog", lambda: FakeCatalog([a, b]))
     monkeypatch.setattr(binding, "_facility_from_entry", fac_for)
-    t0 = clock[0]
-    start = t0 - 40                                         # the job's start, as the scheduler reports it
     app = AppCtx(facility=fac_for(a, account=None), profile=Profile(), charge_factor=1.0)
-    runner = _FakeRunner(MEP_UUID, _Res(0, "ok", ""), canary_result=_read_end(clock, start + 7200 - clock[0]))
+    runner = _FakeRunner(MEP_UUID, _Res(0, "ok", ""), canary_result=_TIMEOUT)
     app.runner_factory = lambda eid, user_endpoint_config=None, **_kw: runner
     assert (await server._connect_facility(app, "globus1")).phase == "needs_account"
-    assert (await _ensure_endpoint_up(app, shape="compute", confirm_spend=True)).status == "up"
+    rt = await _up_after_the_yes(app, runner, clock)
+    t0 = clock[0]
+    start = t0 - 40                                         # the job's start, as the scheduler reports it
+    assert rt.block.scheduler_start is not None                # the first meeting: from its job's start
     clock[0] = t0 + 10
     await server._connect_facility(app, "globus2")           # A's block banked to its latest end
     left = _billed_s(app)
@@ -1037,3 +1049,19 @@ async def test_a_job_met_again_after_a_bind_elsewhere_is_not_counted_again_from_
     rt = app.shapes["compute"]
     assert rt.block.scheduler_start is None and rt.warm_since == t0 + 300, rt.warm_since - t0   # from its new answer
     assert _billed_s(app) == pytest.approx(left, abs=0.01)
+
+
+async def test_a_block_up_before_the_yes_is_not_dated_from_its_jobs_start(monkeypatch, clock):
+    """Review round 2, red on 356934c: on a facility endpoint the yes's check lands on a block already up on the same
+    config (an earlier server's, or one left within its idle window: earlier._second), so its first answer was this
+    session's first sight, and a block up 100 min was counted from its job's start — 1.67 node-hours at once, worded
+    "from its job's start". A job that started before the user's yes is not this session's start-up: it is counted
+    from its first answer, as before."""
+    up_100_min = _read_end(clock, 7200 - 6000)
+    app, _runner = await _attached(monkeypatch, canary=up_100_min)
+    app.charge_factor = 1.0
+    up = await _ensure_endpoint_up(app, shape="compute", confirm_spend=True)
+    rt = app.shapes["compute"]
+    assert up.status == "up" and rt.warm_since == clock[0] and rt.block.scheduler_start is None
+    assert _billed_s(app) < 2.0, _billed_s(app)
+    assert "session_spend counts this block from its worker's first answer" in up.notice

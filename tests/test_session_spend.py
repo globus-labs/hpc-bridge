@@ -555,10 +555,15 @@ async def test_the_bill_starts_at_the_jobs_start_as_the_scheduler_reports_it():
     walltime: SLURM_JOB_END_TIME, `squeue %L`, PBS stime + walltime), so the job's start is that end less the
     walltime: the bill starts there — a few seconds early (`warmth._START_SLACK_S`), never late — and so does the
     block's age, so its walltime ends where the scheduler's does."""
-    now = time.monotonic()
-    app = _app(_FakeRunner("fake-eid", _Res(0, "ok", ""), canary_result=_read_end(1800.0 - 40.0, now)), factor=1.0)
-    up = await _ensure_endpoint_up(app, confirm_spend=True, walltime="00:30:00")
+    runner = _FakeRunner("fake-eid", _Res(0, "ok", ""), canary_result=CanaryResult(ok=False, error="timeout"))
+    app = _app(runner, factor=1.0)
+    assert (await _ensure_endpoint_up(app, confirm_spend=True, walltime="00:30:00")).status == "provisioning"
     rt = app.shapes["compute"]
+    rt.confirmed_at -= 100.0                        # the yes was 100 s ago; the job started 60 s after it
+    rt.confirmed_wall -= 100.0
+    now = time.monotonic()
+    runner._canary = _read_end(1800.0 - 40.0, now)
+    up = await _ensure_endpoint_up(app)
     assert up.status == "up"
     assert now - 40.0 - 10.0 <= rt.warm_since <= now - 40.0, rt.warm_since - now   # from the job's start, early
     assert rt.block.since == rt.warm_since == rt.block.scheduler_start             # its walltime counts from there
@@ -606,11 +611,12 @@ async def test_a_jobs_first_answer_dates_it_from_its_start_whenever_it_arrives(m
     """Review round 1, red on 77fe423 for the first two: the first-proof test compared the job's stored first proof
     (`_confirm_worker`'s clock, read BEFORE it waited) with the answer's own stamp (set when it arrived, during that
     wait), so an answer arriving while a call waited — the usual bring-up — read as a job met again, and the bill
-    started at the first answer still. The first proof is now the one `_saw_job` records for the job, whenever the
-    answer arrives."""
+    started at the first answer still. Whether the start is this session's is now decided against the user's yes
+    (`warmth._started_since_the_yes`), never against the answer's stamp."""
     from tests.test_runner import _CanaryFuture, _QueueExecutor, _ShellRes
 
-    wall, ran = 1800.0, 300.0                       # the worker read its end 300 s into the job
+    # the worker read its end 300 s into a job that started after the yes — at once, in the confirming call
+    wall, ran = 1800.0, (0.0 if when == "during_the_confirming_call" else 300.0)
     answers = [_CanaryFuture(result=_ShellRes(_ended_out("112", wall - ran))) for _ in range(4)]
     queued = _CanaryFuture(pending=True)
     compute = _QueueExecutor(*([] if when == "during_the_confirming_call" else [queued]), *answers)
@@ -620,6 +626,9 @@ async def test_a_jobs_first_answer_dates_it_from_its_start_whenever_it_arrives(m
         monkeypatch.setattr(warmth, "canary_timeout_s", lambda: 0.05)
         assert (await _ensure_endpoint_up(app, confirm_spend=True, walltime="00:30:00")).status == "provisioning"
         monkeypatch.setattr(warmth, "canary_timeout_s", lambda: 1.0)
+        yes = app.shapes["compute"]
+        yes.confirmed_at -= 400.0                   # the yes was 400 s ago: the job started 100 s after it
+        yes.confirmed_wall -= 400.0
         if when == "between_calls":
             queued.set_result(_ShellRes(_ended_out("112", wall - ran)))
         else:                                       # it is answered while the next call waits on it
@@ -630,5 +639,5 @@ async def test_a_jobs_first_answer_dates_it_from_its_start_whenever_it_arrives(m
                 if when == "during_the_confirming_call" else _ensure_endpoint_up(app))
     rt = app.shapes["compute"]
     assert up.status == "up"
-    assert rt.warm_since <= t0 - ran + 1, (when, rt.warm_since - t0)    # from the job's start, not the answer
+    assert rt.warm_since <= t0 - ran, (when, rt.warm_since - t0)        # from the job's start, not the answer
     assert rt.block.scheduler_start == rt.warm_since == rt.block.since
