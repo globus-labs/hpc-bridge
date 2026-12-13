@@ -789,7 +789,9 @@ _ADDED_COLUMNS = {"batch": [("owner_start", "text"), ("want_at", "real"),
                   # the asking server's pid namespace (Linux: /proc/self/ns/pid) — a pid of another namespace sharing
                   # the state dir is never read here as gone (the restart block review's liveness nit) — and its
                   # machine's stable identity (review round 2: never the hostname, which a laptop's network changes)
-                  "block": [("owner_ns", "text"), ("owner_machine", "text")]}
+                  # (#212) why the request's job may be queued though its check failed — its submit command exited 0,
+                  # printed a job receipt or timed out (runner.queued_cause): a later server names it, never reuses it
+                  "block": [("owner_ns", "text"), ("owner_machine", "text"), ("held", "text")]}
 
 
 class Ledger:
@@ -1440,7 +1442,9 @@ class Ledger:
         came up stay while the record is OPEN (the block a later server takes over is that block); a record that had
         ended is a new block's — its job and age go (review round 1: a facility endpoint's `cfg:` record re-opened with
         the ended block's job and its age, and was closed as past its walltime before the new block answered). The
-        owner and terms are the new confirmation's, and it is open again."""
+        owner and terms are the new confirmation's, and it is open again. A held mark (`held`, #212) goes either way: a
+        new confirmation's check is the user's yes for whatever that request starts now (review round 2: a
+        config-keyed row kept a stale mark, and a later server called the legitimate block that came up held)."""
         at = time.time() if now is None else now
         with self._tx() as c:
             c.execute(
@@ -1450,6 +1454,7 @@ class Ledger:
                 "on conflict (endpoint_id, request) do update set "
                 "job = case when block.ended_at is null then block.job else null end, "
                 "up_at = case when block.ended_at is null then block.up_at else null end, "
+                "held = null, "
                 "facility = excluded.facility, entry = coalesce(excluded.entry, block.entry), mep = excluded.mep, "
                 "scheduler = coalesce(excluded.scheduler, block.scheduler), uec_hash = excluded.uec_hash, "
                 "partition = excluded.partition, account = excluded.account, walltime_s = excluded.walltime_s, "
@@ -1466,6 +1471,13 @@ class Ledger:
         with self._tx() as c:
             c.execute("update block set up_at = case when job is ? then coalesce(up_at, ?) else ? end, job = ? "
                       "where endpoint_id = ? and request = ?", (job, when, when, job, endpoint_id, request))
+
+    def hold_block(self, endpoint_id: str, request: str, why: str) -> None:
+        """The open request's check failed on a submit that may have queued its job (`why`, #212): held — a later
+        server names it and never reuses it (hpc_bridge.earlier)."""
+        with self._tx() as c:
+            c.execute("update block set held = ? where endpoint_id = ? and request = ? and ended_at is null",
+                      (why, endpoint_id, request))
 
     def open_blocks(self, endpoint_id: str | None = None) -> list[dict[str, Any]]:
         """The block records not known to have ended (every endpoint's, or one's), oldest first."""

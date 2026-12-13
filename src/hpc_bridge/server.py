@@ -1087,9 +1087,9 @@ def _block_answer(app: AppCtx, shape: str, rt: ShapeRuntime, state: ProvisionRes
 def _cold_verdict(app: AppCtx, rt: ShapeRuntime, state: BlockState, applied: _Applied, repaired: str, *,
                   eid: str | None, receipt_terms: BlockTerms | None) -> EndpointStatus | None:
     """A still-cold block's verdict that ends the polling, or None: the conflict streak at its limit, a stored login
-    Globus refuses to refresh, no account for this identity, or a submission the scheduler REJECTED — each said as its
-    cause. `repaired`: what a repair of the endpoint's environment did, which opens every answer. Callers hold
-    app.lock."""
+    Globus refuses to refresh, no account for this identity, a submission whose job may have been queued (held,
+    `provisioning`: #212), or a submission the scheduler REJECTED — each said as its cause. `repaired`: what a repair
+    of the endpoint's environment did, which opens every answer. Callers hold app.lock."""
     if rt.transient_conflicts >= TRANSIENT_CONFLICT_LIMIT:
         rt.block.cold_since = None
         why = (f"the endpoint refused to start for this identity {rt.transient_conflicts} times in a row "
@@ -1117,6 +1117,16 @@ def _cold_verdict(app: AppCtx, rt: ShapeRuntime, state: BlockState, applied: _Ap
         rt.block.cold_since = None
         return _down_status(eid, applied, _answer_notice(app, rt, applied, repaired + _no_account_notice(
             app, rt.last_canary.error, identity)))
+    if (held := rt.block.may_be_queued) is not None:
+        # The submit command exited 0, printed a job receipt or timed out (#212): its job may be queued and billing, so
+        # this is never a `down` — the confirmation stands for it, no further check is sent on it
+        # (warmth._confirm_worker), and the notice says how to end it (a stop releases it). It ends the polling all the
+        # same: nothing changes on its own.
+        return EndpointStatus(
+            status="provisioning", block_state=state, endpoint_id=eid,
+            partition=applied.partition, account=applied.account, block=receipt_terms,
+            notice=_answer_notice(app, rt, applied, repaired + _rejected_notice(app, rt, held)),
+        )
     if rt.last_canary is not None and _submit_rejected(rt.last_canary.error):
         # The scheduler refused the submission (bad account/partition/QOS, missing resource request): a
         # terminal `down` for THIS config, so the agent stops polling and changes it — not "allocating

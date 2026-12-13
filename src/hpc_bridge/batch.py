@@ -850,6 +850,8 @@ async def run_batch(app: AppCtx, *, ensure_up: EnsureUp, command: str | None = N
     rt = app.shapes.get("compute")
     if st.status not in ("up", "provisioning") or rt is None or app.state.endpoint_id is None:
         return refused(f"the compute block is not available ({st.status}): {st.notice or ''}".strip())
+    if hold := warmth.held_block(rt):   # #212: nothing is sent to a held block, so no row of it would ever run
+        return refused(f"{hold}, so no row would run on it.", notice=st.notice)
     block_wall = _parse_hhmmss(rt.user_endpoint_config.get("walltime"))
     if block_wall and wall > block_wall - MARGIN_S:
         fits = int(block_wall - MARGIN_S)
@@ -1185,6 +1187,11 @@ async def _resume(app: AppCtx, bid: str, *, ensure_up: EnsureUp, confirm_spend: 
         out = _status_of(app, bid)
         out.notice = f"the compute block is not available ({st.status}): {st.notice or ''}".strip()
         return out
+    if hold := warmth.held_block(rt):   # #212: a held block runs no row — paused, saying why
+        pause(app, bid, hold)
+        out = _status_of(app, bid)
+        out.notice = f"{bid} is paused: {hold}. {st.notice or ''}".strip()
+        return out
     if sizing_wanted:   # the yes came (the block is confirmed), but not the size: the batch still waits for it
         # the yes is given: what is owed now is the size alone (needs_sizing, whatever a pause had said)
         base, yes = str(b["pause_reason"] or ""), b.get("needs_yes")
@@ -1433,6 +1440,8 @@ def _marker_block_why_not(app: AppCtx, run: _Run) -> str | None:
         return "no confirmed block of this batch's is bound here (a restart, a stop or a switch)"
     if not rt.spend_confirmed or rt.reap.why:
         return "the block's spend is no longer confirmed" + (f" (reaped: {rt.reap.why})" if rt.reap.why else "")
+    if hold := warmth.held_block(rt):   # #212
+        return hold
     if run.runner_hash != uec_hash(rt) or (app.state.endpoint_id is not None
                                            and ledger_of(app).retired(app.state.endpoint_id, uec_hash(rt))):
         return "the block's config was retired"
@@ -1511,7 +1520,9 @@ def _blocks_left(app: AppCtx, run: _Run) -> list[BlockLeft]:
         if left.endpoint_id not in (None, app.state.endpoint_id) or (left.job and left.job in named):
             continue
         until = None if left.until is None else now_w + (left.until - now_m)
-        what = "a check of ours still queued there" if left.kind == "check" else f"left draining by a {left.how}"
+        what = ("a check of ours still queued there" if left.kind == "check" else
+                f"a job that may be queued there ({left.held}, no job id read)" if left.kind == "held" else
+                f"left draining by a {left.how}")
         out.append(BlockLeft(job_id=left.job, bill_until=_iso(until), how_to_end=(
             f"{what}: the facility idle-releases it once no work is sent (nothing here can cancel it)"
             + (f"; the user's own scancel {left.job} ends it now" if left.job else ""))))
@@ -1685,6 +1696,9 @@ def _admit_locked(app: AppCtx, run: _Run) -> int:
         return 0
     if not rt.spend_confirmed:
         pause(app, bid, "the block's spend is no longer confirmed")
+        return 0
+    if hold := warmth.held_block(rt):   # #212: a row is a task to the block request, which a hold never gets
+        pause(app, bid, hold)
         return 0
     _runner_for_block(app, run, rt)
     _sync_block(app, run, rt)

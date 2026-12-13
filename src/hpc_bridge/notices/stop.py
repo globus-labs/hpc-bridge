@@ -204,6 +204,14 @@ def _no_cancel_notice(app: AppCtx, blocks: list[LeftBlock], now: float, *, curre
     spend, earlier_named, checks = "", False, []
     for b in blocks:
         state, own = _left_state(b, now), b is current
+        if b.kind == "held":   # #212: no block seen, and the last check's submit may have queued a job
+            earlier = "" if own else f"Left by an earlier {b.how} at {_clock_time(b.left_at, now, rel=False)}: "
+            earlier_named = earlier_named or not own
+            where = _partition_account(b.partition, b.account, word)
+            out.append(f"{earlier}{'The' if own else 'the'} block request on {where} may have queued a job: {b.held}, "
+                       "and parsl read no job id, so a job of it may be queued and billing — session_spend does not "
+                       f"count it; its job id is unknown here. The user finds it with {find} and {unknown_end}")
+            continue
         if state == "queued":
             if own:
                 where = _partition_account(b.partition, b.account, word)
@@ -243,6 +251,9 @@ def _no_cancel_notice(app: AppCtx, blocks: list[LeftBlock], now: float, *, curre
         if b.check_queued:
             out.append("A check of ours is also still queued there, so the facility may keep this block or start "
                        "another.")
+        if b.held:   # #212: the block was up, and the last check's submit may have queued another job beside it
+            out.append(f"The last block request may also have queued another job: {b.held}, and parsl read no job "
+                       f"id. The user finds it with {find}.")
     if checks:  # earlier queued checks, newest first: dated and hedged, never dropped (the queue wait is unbounded)
         named = [f"{_partition_account(b.partition, b.account, word)} at {_clock_time(b.left_at, now, rel=False)}"
                  for b in checks[:_CHECKS_NAMED]]
