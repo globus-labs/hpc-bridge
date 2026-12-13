@@ -534,12 +534,6 @@ def shared_worker_note(app: AppCtx, rt: ShapeRuntime | None) -> str | None:
 EnsureUp = Callable[..., Awaitable[EndpointStatus]]
 
 
-# A held compute block (#212, warmth._job_may_exist): its submit may have queued a job, and hpc-bridge sends it nothing
-# more — so a batch on it would wait for a check that never comes. The block's own answer (st.notice) follows.
-_HELD_BLOCK = ("the compute block is held: its last submit may have queued a job, and hpc-bridge sends nothing more to "
-               "it, so no row would run on it.")
-
-
 def refused(reason: str, *, bid: str | None = None, notice: str | None = None) -> BatchStatus:
     return BatchStatus(batch_id=bid, phase="refused", reason=reason,
                        notice=f"Nothing was recorded or started: {reason}" + (f" {notice}" if notice else ""))
@@ -856,8 +850,8 @@ async def run_batch(app: AppCtx, *, ensure_up: EnsureUp, command: str | None = N
     rt = app.shapes.get("compute")
     if st.status not in ("up", "provisioning") or rt is None or app.state.endpoint_id is None:
         return refused(f"the compute block is not available ({st.status}): {st.notice or ''}".strip())
-    if rt.block.may_be_queued is not None:   # #212: nothing is sent to a held block, so no row of it would ever run
-        return refused(_HELD_BLOCK, notice=st.notice)
+    if hold := warmth.held_block(rt):   # #212: nothing is sent to a held block, so no row of it would ever run
+        return refused(f"{hold}, so no row would run on it.", notice=st.notice)
     block_wall = _parse_hhmmss(rt.user_endpoint_config.get("walltime"))
     if block_wall and wall > block_wall - MARGIN_S:
         fits = int(block_wall - MARGIN_S)
@@ -1193,10 +1187,10 @@ async def _resume(app: AppCtx, bid: str, *, ensure_up: EnsureUp, confirm_spend: 
         out = _status_of(app, bid)
         out.notice = f"the compute block is not available ({st.status}): {st.notice or ''}".strip()
         return out
-    if rt.block.may_be_queued is not None:   # #212: a held block runs no row — paused, saying why
-        pause(app, bid, _HELD_BLOCK)
+    if hold := warmth.held_block(rt):   # #212: a held block runs no row — paused, saying why
+        pause(app, bid, hold)
         out = _status_of(app, bid)
-        out.notice = f"{bid} is paused: {_HELD_BLOCK} {st.notice or ''}".strip()
+        out.notice = f"{bid} is paused: {hold}. {st.notice or ''}".strip()
         return out
     if sizing_wanted:   # the yes came (the block is confirmed), but not the size: the batch still waits for it
         # the yes is given: what is owed now is the size alone (needs_sizing, whatever a pause had said)
@@ -1446,6 +1440,8 @@ def _marker_block_why_not(app: AppCtx, run: _Run) -> str | None:
         return "no confirmed block of this batch's is bound here (a restart, a stop or a switch)"
     if not rt.spend_confirmed or rt.reap.why:
         return "the block's spend is no longer confirmed" + (f" (reaped: {rt.reap.why})" if rt.reap.why else "")
+    if hold := warmth.held_block(rt):   # #212
+        return hold
     if run.runner_hash != uec_hash(rt) or (app.state.endpoint_id is not None
                                            and ledger_of(app).retired(app.state.endpoint_id, uec_hash(rt))):
         return "the block's config was retired"
@@ -1700,6 +1696,9 @@ def _admit_locked(app: AppCtx, run: _Run) -> int:
         return 0
     if not rt.spend_confirmed:
         pause(app, bid, "the block's spend is no longer confirmed")
+        return 0
+    if hold := warmth.held_block(rt):   # #212: a row is a task to the block request, which a hold never gets
+        pause(app, bid, hold)
         return 0
     _runner_for_block(app, run, rt)
     _sync_block(app, run, rt)
@@ -2042,9 +2041,6 @@ async def _maybe_switch(app: AppCtx, run: _Run) -> EndpointStatus | None:
         pause(app, run.batch_id, f"the next block could not be confirmed ({st.status}): {st.notice or ''}".strip())
         return st
     new = app.shapes.get("compute")
-    if new is not None and new.block.may_be_queued is not None:   # #212: the next block is held — it runs no row
-        pause(app, run.batch_id, f"{_HELD_BLOCK} {st.notice or ''}".strip())
-        return st
     run.rt = new
     if new is not None:
         _runner_for_block(app, run, new)

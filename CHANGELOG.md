@@ -37,7 +37,17 @@ installed plugin only when that version changes); git tags mark releases.
     presumed reaped (`warmth._check_reaped`); a facility endpoint's stop said "No block of ours is known to be running
     there" → it names the held block request and how the user finds and cancels its job (a `LeftBlock` of kind
     `held`); a reconnect said "Nothing is started or billed yet" → it names the job that may be queued
-    (`SshLeft.held`).
+    (`SshLeft.held`);
+  - (review round 2, `tests/test_spend_void_r2.py`) one rule now, `warmth.held_block`: nothing is sent to a held block
+    request, and only a stop or a teardown ends a hold. A batch already running when its block became held sent its
+    next row there (a task to that request restarts its user endpoint, which submits another job) → admission
+    (`batch._admit_locked`) and the cancel marker refuse a held block, and the batch pauses saying so, as checks
+    (`_confirm_worker`) and a new or resumed run_batch already did; a restarted server on a facility endpoint said the
+    facility "may still start one for its check" and its yes checked the held config unasked → it names the job that may
+    be queued and asks first (`earlier._second`, `_earlier_mep_note`); a later block on the same terms, or a second hold,
+    dropped a facility stop's held entry → held entries are dropped by neither (`_take_left`, `_remember_left`); a new
+    confirmation upserting a config-keyed record kept a stale `held` mark, so a later server called the legitimate block
+    held → the confirmation clears it (`Ledger.record_block`).
 
   **Format change:** `SubmitAnswer` gains a fourth field, `receipt`; `Block` gains `may_be_queued`; the ledger's
   `block` table gains a `held` column (added on open), `EarlierBlock` and `SshLeft` a `held` field, and `LeftBlock` a

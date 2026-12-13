@@ -512,7 +512,7 @@ async def _confirm_worker(app: AppCtx, shape: str, *, force: bool) -> BlockState
     rt = _shape_runtime(app, shape)
     if rt.no_account:  # terminal for this identity: no canary, no runner rebuild — keep last_canary as the evidence
         return "provisioning"
-    if rt.block.may_be_queued is not None:
+    if held_block(rt):
         # its submit may have queued a job the confirmation still stands for (#212): no canary and no runner rebuild —
         # the user endpoint gave our check up, so another check would start it again and submit another job
         return "provisioning"
@@ -1397,6 +1397,17 @@ def _rejected_now(rt: ShapeRuntime) -> bool:
     c = rt.last_canary
     return (c is not None and not c.ok and _submit_rejected(c.error) and _billable(rt) and rt.spend_confirmed
             and not may_have_queued(c))
+
+# What a held block (#212) is said to be wherever something would be sent to it.
+HELD_BLOCK = ("the compute block is held: its last submit may have queued a job, and hpc-bridge sends nothing more to "
+              "it")
+
+def held_block(rt: ShapeRuntime | None) -> str | None:
+    """THE rule of a hold (#212): nothing is sent to a held block request, and only a stop or a teardown ends a hold (a
+    switch moves to another block request). Every send to the shape's block reads it: a check (`_confirm_worker`), a
+    batch's row and its cancel marker (batch._admit_locked, batch._marker_block_why_not, run_batch); run_shell sends a
+    command only to a block a check found warm, which a held one never is. Why nothing may be sent, or None."""
+    return HELD_BLOCK if rt is not None and rt.block.may_be_queued is not None else None
 
 def _job_may_exist(rt: ShapeRuntime) -> bool:
     """The check just made failed on a block submission whose submit command may have queued its job — it exited 0,
@@ -2501,9 +2512,10 @@ def _leave_block(app: AppCtx, shape: str, rt: ShapeRuntime, *, how: str, remembe
 def _remember_left(app: AppCtx, left: LeftBlock) -> None:
     """Keep `left` in `app.left_blocks`, replacing an entry for the same job — or, unnamed, the same kind on the same
     partition and account: the most recent queued check per partition and account is kept (one facility user endpoint
-    each), so checks left on other partitions stay named."""
+    each), so checks left on other partitions stay named. A held entry (#212) replaces none and is replaced by none:
+    each stands for a job of its own that may be queued."""
     def same(b: LeftBlock) -> bool:
-        if b.endpoint_id != left.endpoint_id or b.kind != left.kind:
+        if b.endpoint_id != left.endpoint_id or b.kind != left.kind or left.kind == "held":
             return False
         if left.job is not None or b.job is not None:
             return b.job == left.job
@@ -2560,11 +2572,13 @@ def _take_left(app: AppCtx, rt: ShapeRuntime, job: str | None) -> None:
     entry on the same partition and account (the same facility user endpoint, so a queued check of it too) is gone,
     since the endpoint started this block only after it went. Either way it leaves `app.left_blocks`, so no later
     notice names a stale job. Nothing is billed or dated from it: the block confirmed now bills from its own
-    confirmation (session_spend is an upper bound, and may count an overlap with the left block's bank twice)."""
+    confirmation (session_spend is an upper bound, and may count an overlap with the left block's bank twice). A held
+    entry (#212) stays: the job it stands for is a scheduler job of its own, not this block — only a stop or a
+    teardown ends it."""
     eid, uec = app.state.endpoint_id, rt.user_endpoint_config
     app.left_blocks = [
         b for b in app.left_blocks
-        if not (b.endpoint_id == eid and ((job is not None and b.job == job) or (
+        if b.kind == "held" or not (b.endpoint_id == eid and ((job is not None and b.job == job) or (
             _single_block(rt) and (b.partition, b.account) == (uec.get("partition"), uec.get("account")))))
     ]
 

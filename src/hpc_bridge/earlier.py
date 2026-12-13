@@ -615,8 +615,9 @@ def adopt(app: AppCtx, rt: ShapeRuntime, b: EarlierBlock) -> None:
 
 def _second(app: AppCtx, b: EarlierBlock, uec: dict) -> bool:
     """A yes on `uec` would start a block beside b: not one it reuses, nor — on a facility endpoint — one on the same
-    config (the facility sends the check to that block itself)."""
-    return not (_reusable(app, b, uec) or (b.mep and _same_config(app, b, uec)))
+    config (the facility sends the check to that block itself), unless b is held (#212: its check would start that
+    config's user endpoint again, which submits another job beside the one that may be queued)."""
+    return not (_reusable(app, b, uec) or (b.mep and not b.held and _same_config(app, b, uec)))
 
 
 def must_ask(app: AppCtx, rt: ShapeRuntime) -> bool:

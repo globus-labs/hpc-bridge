@@ -1442,7 +1442,9 @@ class Ledger:
         came up stay while the record is OPEN (the block a later server takes over is that block); a record that had
         ended is a new block's — its job and age go (review round 1: a facility endpoint's `cfg:` record re-opened with
         the ended block's job and its age, and was closed as past its walltime before the new block answered). The
-        owner and terms are the new confirmation's, and it is open again."""
+        owner and terms are the new confirmation's, and it is open again. A held mark (`held`, #212) goes either way: a
+        new confirmation's check is the user's yes for whatever that request starts now (review round 2: a
+        config-keyed row kept a stale mark, and a later server called the legitimate block that came up held)."""
         at = time.time() if now is None else now
         with self._tx() as c:
             c.execute(
@@ -1452,7 +1454,7 @@ class Ledger:
                 "on conflict (endpoint_id, request) do update set "
                 "job = case when block.ended_at is null then block.job else null end, "
                 "up_at = case when block.ended_at is null then block.up_at else null end, "
-                "held = case when block.ended_at is null then block.held else null end, "
+                "held = null, "
                 "facility = excluded.facility, entry = coalesce(excluded.entry, block.entry), mep = excluded.mep, "
                 "scheduler = coalesce(excluded.scheduler, block.scheduler), uec_hash = excluded.uec_hash, "
                 "partition = excluded.partition, account = excluded.account, walltime_s = excluded.walltime_s, "

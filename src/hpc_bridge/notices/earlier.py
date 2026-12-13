@@ -96,6 +96,12 @@ def _earlier_mep_note(b: EarlierBlock, scheduler: str | None) -> str:
     until = (f", at the latest until its walltime ends at {_wall_clock(end)}" if end is not None else
              " (its walltime's end is unknown here)")
     where = f", partition {b.partition!r}" if b.partition else ""
+    if b.held:   # #212: its check failed on a submit that may have queued its job
+        return (f"An earlier hpc-bridge session's block request on this facility endpoint (asked for at "
+                f"{_wall_clock(b.confirmed_at)}{where}) may have queued a job: {b.held}, and parsl read no job id, so "
+                "a job of it may be queued and billing. hpc-bridge cannot read this facility's scheduler, so this is "
+                "not verified; the user looks for it on the facility and cancels it there — stop_endpoint here cannot "
+                "cancel it. A yes to the same terms sends a check that submits another job beside it. ")
     if not b.job:
         return (f"An earlier hpc-bridge session asked this facility endpoint for a block at "
                 f"{_wall_clock(b.confirmed_at)}{where} and never saw it come up: it may have ended, or never started, "
