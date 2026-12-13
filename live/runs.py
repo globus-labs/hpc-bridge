@@ -24,9 +24,9 @@ Per route, after its `connects` level passed in the same sweep, through hpc-brid
    decision of 2026-12-12): the bill must be at most the worst case the terms gave before the block started, with only
    the scheduler's rounding allowed (ROUNDING_S of the block) — the product's promise; above it a FAILED result,
    `runs: spend understated (worst W < bill B unit)`. Not read: `reconciled: "unknown"`, with a reason; an error
-   reading it: FAILED, `runs: bill not read (<class>)`. hpc-bridge's session meter (its figure on the stop's answer,
-   plus a facility block's stated idle release, at the terms' own rate) is published beside the bill as evidence
-   (`meter`, `gap`), never deciding anything. The spend published is the bill, else the worst case.
+   reading it: FAILED, `runs: bill not read (<class>)`. hpc-bridge's session meter (its figure on the stop's answer —
+   which counts a facility block to the latest end the stop named — at the terms' own rate) is published beside the
+   bill as evidence (`meter`, `gap`), never deciding anything. The spend published is the bill, else the worst case.
 4. **Teardown** as connects does — always, in a `finally`: a full teardown on a personal route, a detach on a facility
    route.
 5. A facility route's pass carries its registry entry's verification block (the facility's metadata before and after
@@ -165,15 +165,16 @@ class Billed(HpcBridge):
         st = with_session_spend(app, st)
         return st.session_spend, st.session_spend_unit
 
-    def left_bound_h(self, app: Any, job: str | None, nodes: int) -> float | None:
-        """The node-hours a facility stop said its block may still bill after it (`LeftBlock.until`: its idle release,
-        or its walltime), or None when it named no end for that job."""
+    def left_end_named(self, app: Any, job: str | None) -> bool:
+        """Whether a facility stop named the latest its block `job` may still bill until (`LeftBlock.until`: its idle
+        release, or its walltime) — the end the session's spend counts that block to (warmth._leave_block banks it).
+        False when it named none: the session's spend then counts that block only up to the stop."""
         from hpc_bridge.meter import base_id
 
         for b in reversed(getattr(app, "left_blocks", None) or []):
             if job and b.job and base_id(b.job) == base_id(job):
-                return None if b.until is None else max(0.0, b.until - b.left_at) / 3600 * nodes
-        return None
+                return b.until is not None
+        return False
 
     def gpu_weight(self, app: Any, queue: str | None) -> float | None:
         """The billing weight of one GPU on the block's partition (its Slurm TRESBillingWeights), where known."""
@@ -1081,9 +1082,11 @@ def _release_said(st: Any, facility: bool, blk: Block, ev: dict[str, Any], raw: 
 
 def _hpcb(api: Any, app: Any, st: Any, blk: Block, facility: bool) -> float | None:
     """hpc-bridge's own figure for the block, in its price's unit: the session's spend on the stop's answer
-    (node-hours: its meter, from the worker's first answer to the release), plus, on a facility route, the node-hours
-    the stop said the block may still bill until the facility releases it; priced at the terms' own rate. None when
-    hpc-bridge gave no figure in node-hours, or named no end for a facility block it left."""
+    (node-hours: its meter, to the release — on a facility route to the latest end the stop named for the block it
+    left, which the stop has already banked into the session's spend), priced at the terms' own rate. None when
+    hpc-bridge gave no figure in node-hours, or named no end for a facility block it left (its figure then stops at
+    the stop). Nothing is added to it: the runner had added that facility tail a second time (the sweeps of 2026-12-12
+    and -13: Anvil's meter 13 times its bill, Delta's 4.3 times)."""
     if st is None or isinstance(st, BaseException):
         return None
     try:
@@ -1093,13 +1096,9 @@ def _hpcb(api: Any, app: Any, st: Any, blk: Block, facility: bool) -> float | No
     if unit != "node-hours" or isinstance(value, bool) or not isinstance(value, int | float) or not \
             math.isfinite(value) or value < 0:
         return None
-    nh = float(value)
-    if facility:
-        extra = api.left_bound_h(app, blk.job, blk.price.nodes)
-        if extra is None:
-            return None
-        nh += extra
-    return blk.price.from_node_hours(nh)
+    if facility and not api.left_end_named(app, blk.job):
+        return None
+    return blk.price.from_node_hours(float(value))
 
 
 async def reconcile_later(api: Any, t: Target, pending: list[Outcome], ctx: Ctx, *,

@@ -6,6 +6,16 @@ installed plugin only when that version changes); git tags mark releases.
 ## Unreleased
 
 ### Fixed
+- **The live runner counts a facility block's left time once: its meter no longer reads twice the walltime**
+  (`live/runs.py` `_hpcb`, `Billed.left_end_named`; proof
+  `test_a_facility_blocks_meter_counts_the_time_its_stop_left_once` in `tests/test_live_runner.py`, red on f0d38fd
+  at the sweeps' own figures). Old → new: on a facility route the runner's `meter` was the session's spend on the
+  stop's answer plus the time the stop said the block may still bill (`LeftBlock.until`) — but the stop banks that
+  time into the session's spend itself (`warmth._leave_block`), so it was counted twice: sweep 1 read Anvil's block
+  (1 core, 15 min, its idle window unknown) at 0.497 SU against a bill of 0.038 and a worst case of 0.25, and the
+  sweep of 2026-12-13 Delta's (1 GPU, 5 min) at 0.163 GPU-hours against 0.038 and 0.09 → the meter is the stop's
+  figure alone (0.25 and 0.083 there: the walltime, an upper bound), and still none when the stop named no end. The
+  product's own figure was right; the evidence only, never the reconciliation, was wrong.
 - **A stop with several checks queued says "If they stay queued"** (`notices/stop.py` `_check_pending_notice`; proof
   `test_a_stop_with_several_checks_queued_says_they_stay_queued` in `tests/test_notices_words.py`). Old → new: "If
   them stay queued call after call, teardown_endpoint ends them" → "If they stay queued call after call,

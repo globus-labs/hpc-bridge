@@ -216,9 +216,14 @@ sweep):
   understate the bill. Above it, a FAILED result naming both, `runs: spend understated (worst <W> < bill <B> <unit>)`
   (a product bug: L8). Not read: `"unknown"`, with the reason; an error reading it: FAILED, `runs: bill not read
   (<error class>)` (L44). hpc-bridge's session meter is still measured — its figure on the stop's answer (node-hours,
-  from the worker's first answer to the release), plus, on a facility route, the node-hours the stop said the block
-  may still bill (`LeftBlock.until`), priced at the terms' own rate (worst case ÷ `max_node_hours`) — and published
-  beside the bill (`meter`, and `gap` = meter − bill), never deciding anything. The published `spend` is the bill, else
+  from the worker's first answer to the release; on a facility route to the latest end the stop named for the block
+  it left, `LeftBlock.until`, which the stop banks into the session's spend), priced at the terms' own rate (worst case
+  ÷ `max_node_hours`) — and published beside the bill (`meter`, and `gap` = meter − bill), never deciding anything.
+  Until 2026-12-13 the runner added that facility tail to the stop's figure a second time (`left_bound_h`): sweep 1
+  read Anvil's facility block at 0.497 SU against a bill of 0.038 (worst case 0.25), and the sweep of 2026-12-13
+  Delta's at 0.163 GPU-hours against 0.038 (worst case 0.09) — twice the walltime less the seconds the block had run.
+  Counted once, a facility block whose idle window hpc-bridge does not know reads its walltime: an upper bound, the
+  most the terms said it could cost. The published `spend` is the bill, else
   the worst case — never under.
 - **L39. A facility route's accounting over its personal route.** A facility endpoint has no login shape: its block
   is read by job id over the same facility's personal route once that route has run in the sweep (its connects

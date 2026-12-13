@@ -15,6 +15,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 import types
 import xml.etree.ElementTree as ET
 from itertools import pairwise
@@ -2680,6 +2681,59 @@ def test_the_reconciliation_fails_only_a_bill_above_the_worst_case_and_publishes
     assert not hasattr(r, "verdict") and not hasattr(p, "PASS_RUNS_OVER")   # no meter-decided verdict any more
 
 
+async def _facility_block(monkeypatch, clock: list[float], walltime: str):
+    """A facility endpoint (a real MEPFacility through the real connect) whose idle window is unknown, one block on it
+    confirmed at `walltime`, answered at `clock[0]` and run `hostname; nproc` — the facility routes of sweep 1
+    (2026-12-12) and of 2026-12-13."""
+    from hpc_bridge import binding, server
+    from hpc_bridge.facility.mep import MEPFacility
+    from hpc_bridge.profile import Profile
+    from hpc_bridge.runner import CanaryResult
+    from tests.fakes import MEP_UUID, FakeCatalog, fake_mep_entry
+    from tests.test_mep_server import _Status
+    from tests.test_server import _FakeRunner, _Res
+
+    entry = fake_mep_entry(defaults={"partition": "shared", "walltime": walltime, "init_blocks": 1})
+    fac = MEPFacility.from_entry(entry, client_factory=lambda: _Status("online"))
+    fac.max_idletime_s = None   # "the facility's idle window is unknown here": its stop bounds it by its walltime
+    app = server.AppCtx(facility=fac, profile=Profile())
+    answer = CanaryResult(ok=True, worker_host="c1", worker_python="3.13.12", worker_dill="0.3.9",
+                          worker_job="22000001", worker_user="u1", answered_at=clock[0])
+    runner = _FakeRunner(MEP_UUID, _Res(0, "c1\n1\n", ""), canary_result=answer)
+    app.runner_factory = lambda eid, user_endpoint_config=None, **_kw: runner
+    monkeypatch.setattr(binding, "make_catalog", lambda: FakeCatalog([entry]))
+    monkeypatch.setattr(binding, "_facility_from_entry", lambda e, *, account: app.facility)
+    assert (await server._connect_facility(app, "globus1")).phase == "needs_account"
+    assert (await server._ensure_endpoint_up(app, shape="compute", confirm_spend=True)).status == "up"
+    assert (await server._run_shell(app, "hostname; nproc")).phase == "complete"
+    return app
+
+
+@pytest.mark.parametrize(("unit", "worst", "walltime"), [("SU", 0.25, "00:15:00"),       # Anvil, 1 core: 13x
+                                                         ("GPU-hours", 0.09, "00:05:00")])  # Delta, 1 GPU: 4.3x
+async def test_a_facility_blocks_meter_counts_the_time_its_stop_left_once(monkeypatch, unit, worst, walltime):
+    """Red on f0d38fd: the meter of a facility route read twice the block's walltime less the 11.5 s it had run —
+    0.4968 SU on Anvil (bill 0.0383, worst case 0.25) and 0.1635 GPU-hours on Delta (bill 0.0378, worst case 0.09).
+    The stop's session_spend already counts the block to the latest end the stop named (warmth._leave_block banks it),
+    and the runner added that tail (its `left_bound_h`) a second time. Counted once, the figure is the block's walltime: an
+    upper bound (the facility's idle window is unknown), never under the bill and never over the worst case."""
+    from hpc_bridge import server
+
+    clock = [100000.0]
+    monkeypatch.setattr(time, "monotonic", lambda: clock[0])
+    app = await _facility_block(monkeypatch, clock, walltime)
+    clock[0] += 11.5                                     # the worker's first answer to the stop, as both sweeps read
+    st = await server._stop_endpoint(app)
+    assert st.status == "draining" and st.block_job_id == "22000001"
+    r = _runs()
+    wall_h = int(walltime[3:5]) / 60
+    price = r.Price(unit=unit, worst=worst, node_hours=worst, nodes=1)   # 1 node × 1 core (or GPU): 1 unit an hour
+    blk = r.Block(facility="anvil", route="facility", scheduler="slurm", job="22000001", price=price)
+    meter = r._hpcb(r.Billed(), app, st, blk, True)
+    assert meter == pytest.approx(wall_h, abs=1e-9), (meter, wall_h)
+    assert meter <= worst
+
+
 def test_the_allow_list_takes_the_runs_fields_strictly():
     p = _public()
     ok = _res("pass", reason=p.PASS_RUNS, spend=0.0312,
@@ -2864,8 +2918,8 @@ class _FakeBilled:
     def session_spend(self, app, st):
         return self.hpcb, "node-hours"
 
-    def left_bound_h(self, app, job, nodes):
-        return 0.0
+    def left_end_named(self, app, job):
+        return True
 
     def gpu_weight(self, app, queue):
         return None
@@ -3106,7 +3160,9 @@ class _RunsHpcb(_Hpcb):
         self.sacct = {"77123456": "77123456|COMPLETED|180|1|billing=1,cpu=1,mem=1896M,node=1",
                       "77654321": "77654321|COMPLETED|108|1|billing=1,cpu=1,mem=1896M,node=1"}
         self.running = {"77654321": 1}            # the personal block is still leaving the queue at the first read
-        self.spend = {"anvil": 0.02, "anvil-personal": 0.03}
+        # the session's spend on each stop's answer: the facility's counts its block to the end the stop named (its
+        # 2 minutes of idle release, banked by the stop: warmth._leave_block), as hpc-bridge's own does
+        self.spend = {"anvil": 0.02 + 120 / 3600, "anvil-personal": 0.03}
 
     async def connect(self, app, facility, ssh_host=None, details=None, route=None):
         app._fake_route = facility
@@ -3283,8 +3339,8 @@ def test_a_runs_sweep_end_to_end(runs_world, capsys):
     assert (per["result"], per["reason"], per["spend"]) == ("pass", p.PASS_RUNS, 0.03)
     for e in (fac, per):
         assert e["evidence"]["unit"] == "SU" and e["evidence"]["reconciled"] is True and e["evidence"]["cpus"] == 1
-    # hpc-bridge's meter, measured beside the bill (the facility's: its session to the stop, plus the 2 minutes of
-    # idle release the stop named): evidence only
+    # hpc-bridge's meter, measured beside the bill (the facility's: its session's spend on the stop, which counts the 2
+    # minutes of idle release the stop named — once): evidence only
     assert (fac["evidence"]["meter"], fac["evidence"]["gap"]) == (0.0534, 0.0033)
     assert (per["evidence"]["meter"], per["evidence"]["gap"]) == (0.03, 0.0)
     assert doc["routes"]["facility"]["connects"]["spend"] == 0
