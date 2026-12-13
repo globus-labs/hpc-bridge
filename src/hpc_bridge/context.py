@@ -316,6 +316,9 @@ class EarlierBlock:
     mep: bool = False
     owner: str = ""             # the server that asked, for a notice ("pid N on host")
     owner_host: str = ""        # …and its host alone
+    # Why its job may be queued though its check failed (the record's `held`: runner.queued_cause, #212): a held
+    # request is named, never reused — a check to it would start its user endpoint again and submit another job.
+    held: str | None = None
 
     @property
     def job_ids(self) -> tuple[str, ...]:
@@ -399,6 +402,7 @@ class SshLeft:
     up: bool
     job: str | None = None
     pilots: SeenPilots | None = None
+    held: str | None = None      # a held block's cause (#212: runner.queued_cause): a job of it may be queued
 
 
 @dataclass
@@ -452,7 +456,9 @@ class LeftBlock:
     until: float | None          # the latest it can bill to (see `bound`); None: unknown
     left_at: float               # when it was left
     how: str                     # what left it: "stop" | "detach" | "reconnect" | "switch"
-    kind: Literal["block", "check"] = "block"  # "check": no block seen, only a check of ours still queued
+    # "check": no block seen, only a check of ours still queued; "held": no block seen, and the last check's submit may
+    # have queued a job (#212: `held` says why)
+    kind: Literal["block", "check", "held"] = "block"
     # What `until` is: "idle" — the facility's idle window after our last task, capped at its walltime; "walltime" —
     # its walltime alone (the idle window is unknown); "busy" — its walltime, because work of ours may still be on it.
     bound: str | None = None
@@ -464,12 +470,15 @@ class LeftBlock:
     partition: str | None = None  # the block's partition and account: the same pair is the same facility user
     account: str | None = None    # endpoint process, whose next block supersedes this one (with one block at most)
     multi: bool = False          # the shape could run more than one block (max_blocks > 1): "at least" this one
+    # The shape was held when it was left (#212): why its last check's job may be queued (runner.queued_cause). On a
+    # "held" entry that job is all there is; on a block, it may be queued beside it.
+    held: str | None = None
 
 
 def _left_state(b: LeftBlock, now: float) -> str:
     """'up': a block that may still bill (its latest end ahead, or unknown); 'released': presumed gone by its latest
-    end, not verified; 'queued': no block seen, only a check of ours queued."""
-    if b.kind == "check":
+    end, not verified; 'queued': no block seen, only a check of ours queued, or a job a held submit may have queued."""
+    if b.kind in ("check", "held"):
         return "queued"
     return "up" if b.until is None or b.until > now else "released"
 

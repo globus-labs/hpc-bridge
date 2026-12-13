@@ -26,9 +26,22 @@ installed plugin only when that version changes); git tags mark releases.
   - a submit command that timed out (parsl's execute_wait gives up on it and does not kill it) was voided the same
     way — `down`, the record closed, "Before confirming spend again, look for it" → it may have queued its job too, so
     it is held exactly the same way (`runner.may_have_queued`, one rule for all three; `submit_timed_out`), said as
-    "its submit command timed out, and parsl does not kill it (…)" in the same notice.
+    "its submit command timed out, and parsl does not kill it (…)" in the same notice;
+  - (review round 1, `tests/test_spend_void_r1.py`) five paths around the hold forgot it → each names it: a restarted
+    server read the held request's open record as an earlier block to reuse ("a yes to them reuses it instead of
+    starting a second block") and its yes sent that request the check the hold exists to prevent → the record is
+    marked held (`earlier.hold_request`, the ledger's `block.held`), never reused (`earlier._reusable`), and named as
+    a job that may be queued, so a yes after it is knowingly a second block; run_batch on a held block recorded the
+    batch and waited forever → it is refused with the held words, recording nothing (a resumed batch is paused, as is
+    one whose next block is held); the idle presumption reaped a held block that had been up → a held block is never
+    presumed reaped (`warmth._check_reaped`); a facility endpoint's stop said "No block of ours is known to be running
+    there" → it names the held block request and how the user finds and cancels its job (a `LeftBlock` of kind
+    `held`); a reconnect said "Nothing is started or billed yet" → it names the job that may be queued
+    (`SshLeft.held`).
 
-  **Format change:** `SubmitAnswer` gains a fourth field, `receipt`, and `Block` gains `may_be_queued`.
+  **Format change:** `SubmitAnswer` gains a fourth field, `receipt`; `Block` gains `may_be_queued`; the ledger's
+  `block` table gains a `held` column (added on open), `EarlierBlock` and `SshLeft` a `held` field, and `LeftBlock` a
+  `held` kind and field.
 
 ### Added
 - **Queue awareness: the queue a facility keeps for short tests, and the scheduler's estimated start** (vault

@@ -355,6 +355,14 @@ def may_have_queued(c: CanaryResult) -> bool:
     return submit_timed_out(c.block_error or block_error(c.error))
 
 
+def queued_cause(c: CanaryResult) -> str:
+    """Why a held check's job may exist (`may_have_queued`), in a few words with no facility text: what the durable
+    record keeps for a later server, and what a stop or a reconnect names the held block by."""
+    if c.submit is None:
+        return "its submit command timed out"
+    return "its submit command exited 0" if c.submit.recode == "0" else "its submit command printed a job receipt"
+
+
 # --- what a failed check's text says went wrong (CanaryResult.error): each tool picks its words by these -----------
 
 # A user endpoint that could not even start: its Python could not import what it needs. The manager's answer to a check

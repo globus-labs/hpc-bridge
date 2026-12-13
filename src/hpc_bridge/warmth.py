@@ -95,6 +95,7 @@ from .runner import (
     broken_endpoint_env,
     may_have_queued,
     never_sent,
+    queued_cause,
 )
 from .shapes import SHAPES, shape_config
 from .state import SentCheckStore
@@ -874,8 +875,11 @@ def _wrong_block_outcome(app: AppCtx, shape: str, runtime: ShapeRuntime | None, 
 def _check_reaped(app: AppCtx, shape: str, rt: ShapeRuntime) -> None:
     """Before anything voids the evidence (a provision, a partition or account switch): if the clock says the block
     the spend acknowledgement covered is gone, record the reap. Not under a no-account verdict: no block can be started
-    for this identity, so asking for spend would only lead to the same refusal."""
-    if _billable(rt) and rt.spend_confirmed and rt.reap.why is None and not rt.no_account:
+    for this identity, so asking for spend would only lead to the same refusal. Nor on a held block (#212: its submit
+    may have queued a job the confirmation stands for): an earlier block of it presumed gone says nothing of that job,
+    and only a stop or a switch ends the hold."""
+    if (_billable(rt) and rt.spend_confirmed and rt.reap.why is None and not rt.no_account
+            and rt.block.may_be_queued is None):
         idle_gone = _presumed_idle_released(app, shape, rt)
         gone = idle_gone or _presumed_past_walltime(app, shape, rt)
         if gone is not None:
@@ -1174,6 +1178,9 @@ async def _provision(
     if block == "warm":
         _forget_presumed(rt)
     if checked and block != "warm" and _job_may_exist(rt):  # its job may be queued: held, never voided (#212)
+        if rt.block.may_be_queued is None and rt.last_canary is not None:
+            # marked on the durable record: a later server names it and never reuses it (earlier._reusable)
+            earlier.hold_request(app, rt, queued_cause(rt.last_canary))
         rt.block.may_be_queued = rt.last_canary
     elif checked and block != "warm" and _rejected_now(rt):  # this call's check: the scheduler refused the submission
         _void_rejected(app, rt)
@@ -1494,14 +1501,16 @@ def _ssh_left(rt: ShapeRuntime | None) -> SshLeft | None:
     """What a re-bind leaves of an SSH endpoint's compute shape, to say (connect._left_checks_note): nothing cancels a
     block on a re-bind. The block, if it came up (it idle-releases after its last task), and the pilots the last probe
     saw live other than that block's own job (a block's pilot leaves the record once a worker answers on it, and when
-    the block is found gone). None: nothing of it is known in the scheduler."""
+    the block is found gone), and a held block's cause (#212: its submit may have queued a job). None: nothing of it
+    is known in the scheduler."""
     if rt is None or not _billable(rt):
         return None
     up = rt.spend_confirmed and _came_up(rt)
     seen = rt.pilots.without({rt.block.job} if up else set()) if rt.pilots is not None else None
-    if not up and seen is None:
+    held = queued_cause(rt.block.may_be_queued) if rt.block.may_be_queued is not None else None
+    if not up and seen is None and held is None:
         return None
-    return SshLeft(up=up, job=rt.block.job if up else None, pilots=seen)
+    return SshLeft(up=up, job=rt.block.job if up else None, pilots=seen, held=held)
 
 def _check_key(c: SentCheck) -> str:
     """One task, however it was found: its task id once registered, else the key of its row on disk — for a future of
@@ -2398,6 +2407,8 @@ def _resolve_left(app: AppCtx, shape: str, rt: ShapeRuntime, now: float,
     3. else a block whose check answered after its caller stopped waiting (`canary_answer`: read now, never waited on);
     4. else the block the idle presumption took for gone (`presumed.job`), to its latest end;
     5. else a check still queued (`_check_queued`): no block seen yet, no job id.
+    A held block (#212: its submit may have queued a job) is a "held" entry in place of 2–5, and carries the cause on 1
+    (`held`: that job may be queued beside the block).
     A check still queued is flagged on 1, 2 and 4. The latest end (`until`, `bound`) is the idle bound — last activity +
     idle window + _RELEASE_BOUND_S, capped at the walltime — or the walltime's end alone when the idle window is
     unknown, or when work of ours may still be on the block (`_work_on_block`: no idle window has started)."""
@@ -2407,9 +2418,10 @@ def _resolve_left(app: AppCtx, shape: str, rt: ShapeRuntime, now: float,
     wall = _parse_hhmmss(uec.get("walltime"))
     idle = _idle_window(app)
     queued = _check_queued(rt)
+    held = queued_cause(rt.block.may_be_queued) if rt.block.may_be_queued is not None else None
     base = LeftBlock(endpoint_id=app.state.endpoint_id, job=None, until=None, left_at=now, how=how,
                      check_queued=queued, partition=uec.get("partition"), account=uec.get("account"),
-                     multi=not _single_block(rt))
+                     multi=not _single_block(rt), held=held)
 
     def answered(seen: float, job: str | None, check_queued: bool) -> LeftBlock:  # a block seen only by a check
         until = seen + idle + _RELEASE_BOUND_S if idle else None
@@ -2429,6 +2441,8 @@ def _resolve_left(app: AppCtx, shape: str, rt: ShapeRuntime, now: float,
                 until, bound = ends, ("walltime" if ends is not None else None)
         # the clock is banked first (_leave_block): from where it stopped
         return replace(base, job=rt.block.job, until=until, bound=bound, ends_by=ends, verified=True), None
+    if held is not None:   # no block seen: the job its submit may have queued (#212), its id unknown, its end too
+        return replace(base, kind="held"), None
     canary = rt.last_canary
     if rt.reap.kicked and canary is not None and canary.ok:
         # not adopted (no age, no clock) until the user confirms it — but it has been billing since it answered

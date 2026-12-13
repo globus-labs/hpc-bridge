@@ -534,6 +534,12 @@ def shared_worker_note(app: AppCtx, rt: ShapeRuntime | None) -> str | None:
 EnsureUp = Callable[..., Awaitable[EndpointStatus]]
 
 
+# A held compute block (#212, warmth._job_may_exist): its submit may have queued a job, and hpc-bridge sends it nothing
+# more — so a batch on it would wait for a check that never comes. The block's own answer (st.notice) follows.
+_HELD_BLOCK = ("the compute block is held: its last submit may have queued a job, and hpc-bridge sends nothing more to "
+               "it, so no row would run on it.")
+
+
 def refused(reason: str, *, bid: str | None = None, notice: str | None = None) -> BatchStatus:
     return BatchStatus(batch_id=bid, phase="refused", reason=reason,
                        notice=f"Nothing was recorded or started: {reason}" + (f" {notice}" if notice else ""))
@@ -850,6 +856,8 @@ async def run_batch(app: AppCtx, *, ensure_up: EnsureUp, command: str | None = N
     rt = app.shapes.get("compute")
     if st.status not in ("up", "provisioning") or rt is None or app.state.endpoint_id is None:
         return refused(f"the compute block is not available ({st.status}): {st.notice or ''}".strip())
+    if rt.block.may_be_queued is not None:   # #212: nothing is sent to a held block, so no row of it would ever run
+        return refused(_HELD_BLOCK, notice=st.notice)
     block_wall = _parse_hhmmss(rt.user_endpoint_config.get("walltime"))
     if block_wall and wall > block_wall - MARGIN_S:
         fits = int(block_wall - MARGIN_S)
@@ -1185,6 +1193,11 @@ async def _resume(app: AppCtx, bid: str, *, ensure_up: EnsureUp, confirm_spend: 
         out = _status_of(app, bid)
         out.notice = f"the compute block is not available ({st.status}): {st.notice or ''}".strip()
         return out
+    if rt.block.may_be_queued is not None:   # #212: a held block runs no row — paused, saying why
+        pause(app, bid, _HELD_BLOCK)
+        out = _status_of(app, bid)
+        out.notice = f"{bid} is paused: {_HELD_BLOCK} {st.notice or ''}".strip()
+        return out
     if sizing_wanted:   # the yes came (the block is confirmed), but not the size: the batch still waits for it
         # the yes is given: what is owed now is the size alone (needs_sizing, whatever a pause had said)
         base, yes = str(b["pause_reason"] or ""), b.get("needs_yes")
@@ -1511,7 +1524,9 @@ def _blocks_left(app: AppCtx, run: _Run) -> list[BlockLeft]:
         if left.endpoint_id not in (None, app.state.endpoint_id) or (left.job and left.job in named):
             continue
         until = None if left.until is None else now_w + (left.until - now_m)
-        what = "a check of ours still queued there" if left.kind == "check" else f"left draining by a {left.how}"
+        what = ("a check of ours still queued there" if left.kind == "check" else
+                f"a job that may be queued there ({left.held}, no job id read)" if left.kind == "held" else
+                f"left draining by a {left.how}")
         out.append(BlockLeft(job_id=left.job, bill_until=_iso(until), how_to_end=(
             f"{what}: the facility idle-releases it once no work is sent (nothing here can cancel it)"
             + (f"; the user's own scancel {left.job} ends it now" if left.job else ""))))
@@ -2027,6 +2042,9 @@ async def _maybe_switch(app: AppCtx, run: _Run) -> EndpointStatus | None:
         pause(app, run.batch_id, f"the next block could not be confirmed ({st.status}): {st.notice or ''}".strip())
         return st
     new = app.shapes.get("compute")
+    if new is not None and new.block.may_be_queued is not None:   # #212: the next block is held — it runs no row
+        pause(app, run.batch_id, f"{_HELD_BLOCK} {st.notice or ''}".strip())
+        return st
     run.rt = new
     if new is not None:
         _runner_for_block(app, run, new)

@@ -99,6 +99,10 @@ def _left_block_clause(left: LeftBlock, scheduler: str | None, *, subject: str =
     if left.kind == "check":
         return ("a check of ours was still queued there and was not cancelled — no cancel channel on a facility "
                 "endpoint: a block the facility starts for it bills until that facility's idle-release")
+    if left.kind == "held":   # #212
+        return (f"its block request may have queued a job ({left.held}, and parsl read no job id), which was not "
+                "cancelled — no cancel channel on a facility endpoint: the user finds it on that facility and cancels "
+                "it there")
     which = f"{subject}, scheduler job {left.job}," if left.job else subject
     end = f" (`{_scheduler_cmds(scheduler)[0].format(job=left.job)}` on that facility ends it)" if left.job else ""
     return (f"{which} was not cancelled — no cancel channel on a facility endpoint: it bills until that facility's "

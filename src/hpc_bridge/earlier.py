@@ -266,6 +266,22 @@ def end_endpoint(app: AppCtx, eid: str, how: str) -> None:
         _warn("closed", exc)
 
 
+def hold_request(app: AppCtx, rt: ShapeRuntime, why: str) -> None:
+    """This block request's check failed on a submit that may have queued its job (`why`: runner.queued_cause; #212,
+    warmth._provision): its record stays open and is marked held, so a later server names it as a job that may be
+    queued and never reuses it (`_reusable`) — a check to it would start its user endpoint again and submit another
+    job."""
+    eid = app.state.endpoint_id
+    if eid is None:
+        return
+    try:
+        _ledger(app).hold_block(eid, _request(app, rt.user_endpoint_config), why)
+    except NetworkFilesystemError:
+        return
+    except Exception as exc:  # noqa: BLE001
+        _warn("updated", exc)
+
+
 def end_request(app: AppCtx, rt: ShapeRuntime, how: str) -> None:
     """This block request created no block (the scheduler rejected its submission): its record closes."""
     eid = app.state.endpoint_id
@@ -342,7 +358,8 @@ def _block(r: dict, *, jobs: tuple = (), verified: bool = True) -> EarlierBlock:
         partition=r.get("partition"), account=r.get("account"), uec_hash=r.get("uec_hash"),
         scheduler=r.get("scheduler"), confirmed_at=float(r["confirmed_at"]), job=r.get("job"), up_at=r.get("up_at"),
         walltime_s=r.get("walltime_s"), jobs=tuple(jobs), verified=verified, mep=bool(r.get("mep")),
-        owner=f"pid {r.get('owner_pid')} on {r.get('owner_host')}", owner_host=str(r.get("owner_host") or ""))
+        owner=f"pid {r.get('owner_pid')} on {r.get('owner_host')}", owner_host=str(r.get("owner_host") or ""),
+        held=r.get("held") or None)
 
 
 # --- checked against the scheduler -----------------------------------------------------------------------------------
@@ -550,10 +567,11 @@ def _same_config(app: AppCtx, b: EarlierBlock, uec: dict) -> bool:
 
 
 def _reusable(app: AppCtx, b: EarlierBlock, uec: dict) -> bool:
-    """A yes on `uec` can take b's block: read from the scheduler on an SSH endpoint, no pilot of it held or refused
-    as submitted (never starts), and the same config (with b's block request in it: an endpoint of this plugin; an
-    endpoint of an earlier plugin keys its user endpoints on the config alone, so the same config IS b's)."""
-    if b.mep or not b.verified:
+    """A yes on `uec` can take b's block: read from the scheduler on an SSH endpoint, not a held request (`b.held`:
+    its check failed on a submit that may have queued a job — a check to it would submit another, #212), no pilot of it
+    held or refused as submitted (never starts), and the same config (with b's block request in it: an endpoint of this
+    plugin; an endpoint of an earlier plugin keys its user endpoints on the config alone, so the same config IS b's)."""
+    if b.mep or not b.verified or b.held:
         return False
     if any(state in ("H", "N") for _job, state, _r, _w in b.jobs):
         return False
@@ -625,12 +643,12 @@ def spend_lead(app: AppCtx, rt: ShapeRuntime, *, yes: bool = False) -> str:
 
 def _why_not(app: AppCtx, b: EarlierBlock, uec: dict) -> str | None:
     """Why a yes on `uec` would not reuse b (None: it would): "unverified" (the scheduler could not be read), "held"
-    (a pilot of it never starts as it is), "terms" (another config)."""
+    (a held request, #212, or a pilot of it that never starts as it is), "terms" (another config)."""
     if _reusable(app, b, uec):
         return None
     if not b.verified:
         return "unverified"
-    if any(state in ("H", "N") for _job, state, _r, _w in b.jobs):
+    if b.held or any(state in ("H", "N") for _job, state, _r, _w in b.jobs):
         return "held"
     return "terms"
 
