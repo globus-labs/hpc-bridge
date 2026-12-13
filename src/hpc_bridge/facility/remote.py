@@ -626,6 +626,11 @@ _PID_POLL_S = 10.0       # how often the wait reads the file again: inside one 1
 _PID_MARGIN_S = 3.0      # past the window, for the two clocks (the login node's, the file server's)
 _PID_TOUCH_WATCH_S = 20.0  # one touch interval of a live instance (15 s) and a margin: long enough to see it move
 _STOP_EXIT_WAIT_S = 60.0   # how long a repair waits for a stopped manager to exit before it gives the restart up
+# A teardown whose `stop` did not exit 0 reads `list` again for at most _STOP_SETTLE_S, every _STOP_SETTLE_POLL_S, while
+# the manager still reads running: its own shutdown can outlast the stop's wait for it (gce 4.12's `stop` signals it,
+# waits 10 s and gives up with psutil's TimeoutExpired; live on Anvil, 2026-12-12, the manager was gone 0.5 s later)
+_STOP_SETTLE_S = 30.0
+_STOP_SETTLE_POLL_S = 5.0
 # ssh's own verdict that a host did not answer at all — never a refused login (which keeps a pin: the host is fine, the
 # access is not). The words notices.connect._explain_provision_error reads as CANNOT REACH.
 _UNREACHABLE = re.compile(r"ssh: connect to host [^\n]*(?:connection refused|no route to host|timed out|"
@@ -639,6 +644,8 @@ _sleep = asyncio.sleep  # indirection so tests can run the poll loop without wai
 _NODE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,252}")
 _WRONG_NODE = "HPCB_WRONG_NODE="
 _WRONG_NODE_RC = 86
+_MANAGER_PID = "HPCB_MANAGER_PID"   # wipe_storage_db_if_stopped: a manager's pid file was there, so nothing was removed
+_PID_LIVE_MIN = 3   # …touched within this many minutes: a live one touches it every 15 s (stale after 90 s by default)
 
 
 class WrongLoginNode(RuntimeError):
@@ -1281,6 +1288,35 @@ class RemoteEndpointCLI:
         self._raise_if_wrong_node(rc, err)
         return rc == 0
 
+    async def wipe_storage_db_if_stopped(self, name: str) -> tuple[Literal["removed", "manager", "failed"], str]:
+        """The token store hpc-bridge seeded, removed with no endpoint id known (a teardown after a first bring-up that
+        failed: #219) — only while no endpoint in that home has a `daemon.pid`, checked in the same command as the
+        `rm`. The store is the home's, shared by every endpoint there, whatever its name (review round 1: another
+        name's manager was left on no store); a running manager always has one (a stale one a crash left, or a user
+        endpoint's, refuses too), as `_node_check` reads a manager stopped. From any login node: the home is shared.
+        `name`: the endpoint whose teardown this is (checked like every name hpc-bridge puts in a command). `find -H`:
+        ~/.globus_compute may be a symlink to project space (a small home quota), and `find` does not descend into a
+        symlinked starting point otherwise — it saw no pid file there (review round 3). Live is
+        judged as globus-compute judges it, by the file's age: a live instance touches its pid file every 15 s, and
+        globus-compute counts one stale after three heartbeats (90 s by default) — one untouched for `_PID_LIVE_MIN`
+        minutes (`find -mmin`, GNU and BSD alike) is a stale file a killed worker left (#37: `clean_uep_pidfiles`), and
+        is ignored (review round 2: one of an endpoint long deleted refused every teardown). A `find` that fails
+        checks nothing, and nothing is removed. ("removed", "") when the `rm` succeeded (or there is no
+        ~/.globus_compute); ("manager", the first fresh pid file) when one was there and nothing was removed;
+        ("failed", the ssh's, find's or the rm's own words) otherwise."""
+        if not _SAFE_NAME.fullmatch(name):   # the path is double-quoted for $HOME, so `$(…)` would EXECUTE remotely
+            raise ValueError(f"unsafe endpoint name {name!r}: must match [A-Za-z0-9][A-Za-z0-9_.-]{{0,63}}")
+        script = (f'd="{self.remote_dir}"; [ -d "$d" ] || exit 0; '
+                  f'ps=$(find -H "$d" -mindepth 2 -maxdepth 2 -name daemon.pid -mmin -{_PID_LIVE_MIN}) || exit 4; '
+                  "p=$(printf '%s\\n' \"$ps\" | head -n 1); "
+                  f'if [ -n "$p" ]; then echo "{_MANAGER_PID} ${{p#"$HOME"/}}"; exit 3; fi; rm -f "$d/storage.db"')
+        rc, out, err = await ssh_exec(self.target, script, timeout=_TEARDOWN_SSH_S)
+        if (m := re.search(rf"{_MANAGER_PID} (.+)", out or "")) is not None:
+            return "manager", f"~/{m.group(1).strip()} was touched within the last {_PID_LIVE_MIN} minutes"
+        if rc == 4:
+            return "failed", "the pid files there could not be checked: " + (said_end((err or "").strip()) or "rc=4")
+        return ("removed", "") if rc == 0 else ("failed", said_end((err or out or "").strip()) or f"rc={rc}")
+
     async def cancel_blocks(self, endpoint_id: str, scheduler: str = "slurm") -> list[str]:
         """Best-effort cancel of THIS endpoint's scheduler blocks; returns the cancelled IDs.
 
@@ -1702,6 +1738,11 @@ class SlurmFacility:
         # Whether it renders what a campaign pool needs (`takes_pools`, batch phase 3a: drain_period, max_idletime);
         # None until known. A campaign on an endpoint whose template does not is refused (`stale_template`).
         self.takes_pools: bool | None = None
+        # The endpoints whose manager a teardown's stop signalled and still saw running past its wait (`_teardown`):
+        # on the next teardown that sees it so again, it is stuck, not shutting down (review round 1: "again in a
+        # minute" on every call, forever). Cleared for an endpoint once a teardown stops its manager, and whenever
+        # `provision` starts one (review round 2: a later manager of the same id was "stuck" on its first slow stop)
+        self._outlived_stop: set[str] = set()
 
     @property
     def scratch_root(self) -> str | None:
@@ -2164,6 +2205,42 @@ class SlurmFacility:
             return bool(rec is not None and rec.seeded_credentials)
         return False
 
+    def seeded_store(self) -> bool:
+        """Does hpc-bridge's record say it placed the login node's token store, for THIS login? `bootstrap`'s own test
+        of "ours" (`seeded_credentials`, by the same user: a record is keyed by alias + endpoint name only). Read here,
+        no SSH. A record that cannot be read raises OSError (StoreUnreadable): whose the store is is then not known."""
+        if self.store is None or not self.alias:
+            return False
+        rec = self.store.get(alias=self.alias, name=self.profile.endpoint_name, strict=True)
+        return bool(rec is not None and rec.seeded_credentials and rec.user == self.cli.target.user)
+
+    async def remove_seeded_store(self) -> dict[str, Any] | None:
+        """teardown_endpoint with no endpoint id (#219): a first bring-up that failed after `bootstrap` seeded the token
+        store (at `configure`, under a broken env_setup) left it on the login node, and no endpoint's teardown would
+        remove it. Where the record says hpc-bridge placed it (`seeded_store`) it is removed as a teardown removes it,
+        while no manager of this endpoint has its pid file there (`wipe_storage_db_if_stopped`), and the record then
+        says it is gone (`seeded_credentials` False), so a second call finds nothing. None: no store of ours on record
+        (nothing done, no SSH). Else what was measured: {"removed", "manager": a manager's pid file kept it, "host":
+        the login alias, "error": why it was not removed, "record_error": the record not updated}. Raises OSError
+        when the record cannot be read (nothing is removed: it may be the user's own)."""
+        if not self.seeded_store() or self.store is None or not self.alias:
+            return None
+        alias, name = self.alias, self.profile.endpoint_name
+        try:
+            verdict, said = await self.cli.wipe_storage_db_if_stopped(name)
+        except Exception as exc:  # noqa: BLE001 - a timeout, no ssh: not removed, and said
+            verdict, said = "failed", f"{type(exc).__name__}: {exc}"
+        report: dict[str, Any] = {"removed": verdict == "removed", "manager": verdict == "manager", "host": alias,
+                                  "error": said}
+        if verdict == "removed":
+            self._seeded_credentials = False
+            try:
+                self.store.update(alias=alias, name=name, change=lambda rec: (
+                    replace(rec, seeded_credentials=False) if rec is not None and rec.seeded_credentials else None))
+            except OSError as exc:
+                report["record_error"] = str(exc)
+        return report
+
     async def provision(self, hpc: Profile) -> EndpointHandle:
         # Idempotent: reuse a running endpoint; configure only if it doesn't exist yet
         # (re-configuring an existing one raises ConfigExists).
@@ -2204,6 +2281,7 @@ class SlurmFacility:
         self.takes_resources = None
         self.takes_pools = None
         eid, host, addr = await self.cli.start(name)
+        self._outlived_stop.discard(eid)   # a new manager: an earlier one's slow stops are not its own
         node = getattr(self.cli, "login_node", None)   # the node it started on (`uname -n`, the same connection)
         # WE just wrote this endpoint's template and started it, so its own worker_init is this profile's. Do not read
         # it back: on a restart under the same id `start` returns at once and the daemon re-registers seconds later, so
@@ -2285,13 +2363,24 @@ class SlurmFacility:
         if rc == 255:  # ssh itself failed: nothing ran on the login node
             return {"stopped": False, "deleted": False, "credentials_wiped": False, "ssh_kept": "",
                     "ssh_failed": True, "error": said_end(err)}
-        # a non-zero gce rc can be a psutil traceback on the way out with the daemon in fact gone: re-check. A
-        # re-check that TIMES OUT proves nothing either way — report "unconfirmed" (None), never "still running".
+        # a non-zero gce rc can be a psutil traceback on the way out with the daemon in fact gone, or still going:
+        # re-check, and wait out its shutdown, bounded (`_stop_settled`). A re-check that TIMES OUT proves nothing
+        # either way — report "unconfirmed" (None), never "still running".
         stopped: bool | None
+        waited, unknown = 0.0, None
         try:
-            stopped = rc == 0 or (await self.cli.status(name)) == "configured"
+            stopped, waited, unknown = (True, 0.0, None) if rc == 0 else await self._stop_settled(name)
         except TimeoutError:
             stopped, err = None, (err or "").strip() + " (the status re-check timed out)"
+        # gce's own words that it signalled the manager and gave up waiting for it: it is shutting down, not missed —
+        # once per endpoint: a manager that outlives the wait on a second teardown too is stuck
+        shutting_down = stopped is False and unknown is None and "TimeoutExpired" in (err or "")
+        stuck = shutting_down and endpoint_id in self._outlived_stop
+        if shutting_down:
+            self._outlived_stop.add(endpoint_id)
+            shutting_down = not stuck
+        elif stopped is True:   # this manager is gone: a later one of the same id starts its own count
+            self._outlived_stop.discard(endpoint_id)
         # `stop` kills the manager, but an ungraceful stop leaves Parsl's block holding the
         # allocation until walltime (no manager left to scale it in). Explicitly cancel this
         # endpoint's blocks so "teardown released the compute" actually holds.
@@ -2301,12 +2390,14 @@ class SlurmFacility:
         delete_error = ""
         deleted = wiped = seed_unknown = False
         unread: str | None = None   # why the endpoint's local record cannot be read or updated
-        # A stop that FAILED with the manager still running ends here: nothing of the endpoint is removed from under
-        # it, whichever node this ssh reached (an endpoint with no login node recorded checks nothing: Perlmutter,
-        # 2026-12-02, a stop sent to another login node failed and the uep.* dirs and token store went). Unconfirmed
-        # (None, a slow filesystem's timeout) goes on, as before.
+        # Only a stop that a read says happened (rc 0, or `list` says "configured") goes on: nothing of the endpoint is
+        # removed from under a manager that may still run, whichever node this ssh reached (an endpoint with no login
+        # node recorded checks nothing: Perlmutter, 2026-12-02, a stop sent to another login node failed and the uep.*
+        # dirs and token store went). Unconfirmed (None: a read that timed out, which may have been about to say
+        # "running") is not known, and not known removes nothing (review round 2 of the teardown fixes: a re-check cut
+        # at 30 s went on to delete and wipe).
         try:
-            if stopped is not False:
+            if stopped is True:
                 try:
                     deleted = await self.cli.delete(name)  # directory + registration, else a next connect re-adopts it
                 except TimeoutError:
@@ -2356,14 +2447,57 @@ class SlurmFacility:
         ssh_kept = (shlex.join(target.control_argv("exit"))
                     if target is not None and getattr(target, "control_dir", None) else "")
         error = "" if stopped else said_end(err or "")
-        if stopped is False and not getattr(self.cli, "login_node", None):
+        if stopped is False and not (shutting_down or stuck) and not getattr(self.cli, "login_node", None):
             error += (" — no login node is recorded for this endpoint (it was started before hpc-bridge recorded "
                       "one), so hpc-bridge cannot tell whether this ssh reached the node its manager runs on; on a "
                       "login pool behind a load balancer a stop sent to another node fails this way")
         return {"stopped": stopped, "deleted": deleted, "credentials_wiped": wiped, "ssh_kept": ssh_kept,
                 "ssh_failed": False, "error": error,
                 "delete_error": delete_error, **({"record_error": record_error} if record_error else {}),
-                **({"credentials_unknown": True} if seed_unknown else {})}
+                **({"credentials_unknown": True} if seed_unknown else {}),
+                # how long after its stop the manager was last read running, whether gce said it signalled it, whether
+                # it outlived an earlier teardown's wait too, and why its state is not known (a `list` that failed)
+                **({"stop_waited": waited, "shutting_down": shutting_down, **({"stuck": True} if stuck else {}),
+                    **({"state_unknown": unknown} if unknown else {})} if stopped is False else {})}
+
+    async def _stop_settled(self, name: str) -> tuple[bool, float, str | None]:
+        """After a `stop` that did not exit 0: has the manager stopped? `list` read again every `_STOP_SETTLE_POLL_S`
+        while it still says running, no new read started past `_STOP_SETTLE_S` in real time; each read has `_gce`'s own
+        timeout, so the wait may overrun that bound by one read (review round 3: a read cut at 30 s made a slow stop
+        that had worked NOT CONFIRMED on every retry, where f0d38fd waited for its `list` and tore down; a read that
+        times out removes nothing anyway) — the manager's own shutdown can outlast the stop's wait for it (live on
+        Anvil, 2026-12-12: `stop` gave up after its 10 s with psutil's TimeoutExpired, the manager force-killed its
+        child and finished half a second later, and the one re-check right after the stop read it still running: the
+        teardown answered TEARDOWN FAILED). "configured" is stopped. A manager read running ONCE is never taken for
+        stopped unless a later read says so: a read that times out or fails after it leaves it running (review round
+        1: a timed-out read made it "unconfirmed", and the teardown removed its files). Returns (stopped, seconds after
+        the stop's return it was last read running, why its state is not known — a `list` that failed or did not show
+        the endpoint, with no "running" read before it; None otherwise). Not known is not stopped: nothing is removed
+        (as before), and the caller says it was not measured (review round 1: "still shutting down 0 s after"). A
+        FIRST read that times out raises TimeoutError: nothing was measured, and the caller says unconfirmed."""
+        start, slept, seen = time.monotonic(), 0.0, None
+        while True:
+            try:
+                st = await self.cli.status(name)
+            except TimeoutError:
+                if seen is None:
+                    raise
+                return False, seen, None
+            elapsed = time.monotonic() - start
+            if st == "configured":
+                return True, elapsed, None
+            if st != "running":   # None: `list` failed, or did not show the endpoint — the manager was not measured
+                failed = getattr(self.cli, "last_list_error", None)
+                why = (f"`globus-compute-endpoint list` failed after the stop ({failed})" if failed else
+                       "`globus-compute-endpoint list` did not show the endpoint after the stop")
+                return False, seen or 0.0, (why if seen is None else None)
+            seen = elapsed
+            # the waits alone end it too: where they return at once (a test's), the loop never spins on the real clock
+            if elapsed >= _STOP_SETTLE_S or slept >= _STOP_SETTLE_S:
+                return False, seen, None
+            step = min(_STOP_SETTLE_POLL_S, _STOP_SETTLE_S - elapsed)
+            await _sleep(step)
+            slept += step
 
     def _alias_target(self) -> SshTarget:
         """The CLI's target with no pin: the user's alias itself, as before a pin."""
