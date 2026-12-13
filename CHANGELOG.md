@@ -151,29 +151,37 @@ installed plugin only when that version changes); git tags mark releases.
   `test_teardown_waits_out_a_manager_still_shutting_down_after_its_stop` and
   `test_teardown_judges_a_manager_still_running_only_after_its_bounded_wait` in `tests/test_remote_facility.py`,
   `test_teardown_waits_out_the_managers_own_shutdown_before_judging_it` and
-  `test_a_stop_that_never_signalled_the_manager_is_still_a_failed_teardown_after_the_wait` in `tests/test_server.py`).
-  Old → new: gce 4.12's `globus-compute-endpoint stop` signals the manager, waits 10 s and gives up with psutil's
-  `TimeoutExpired`; the manager finished half a second later, but the teardown's one `list` re-check, right after the
-  stop, read it running, and `teardown_endpoint` answered "TEARDOWN FAILED … the login-node manager is STILL RUNNING"
-  → a stop that did not exit 0 is judged after `list` is read again every 5 s while the manager still runs, for at most
-  30 s. A manager gone by then is torn down as usual. One gce said it signalled is "TEARDOWN NOT DONE YET … still
-  shutting down 30 s after `globus-compute-endpoint stop` gave up waiting for it … Call teardown_endpoint again in a
-  minute to finish."; any other is TEARDOWN FAILED "… still reported running 30 s later". Nothing is removed from under
-  a running manager either way, and the endpoint stays bound for the retry.
+  `test_a_stop_that_never_signalled_the_manager_is_still_a_failed_teardown_after_the_wait` in `tests/test_server.py`,
+  and the review round 1 tests beside them). Old → new: gce 4.12's `globus-compute-endpoint stop` signals the manager,
+  waits 10 s and gives up with psutil's `TimeoutExpired`; the manager finished half a second later, but the teardown's
+  one `list` re-check, right after the stop, read it running, and `teardown_endpoint` answered "TEARDOWN FAILED … the
+  login-node manager is STILL RUNNING" → a stop that did not exit 0 is judged after `list` is read again every 5 s
+  while the manager still runs, for at most 30 s in real time, each read within the teardown's 30 s SSH timeout. A
+  manager gone by then is torn down as usual. One gce said it signalled is "TEARDOWN NOT DONE YET … still shutting down
+  N s after `globus-compute-endpoint stop` gave up waiting for it … Call teardown_endpoint again in a minute to
+  finish.", N being how long after the stop it was last read running. If it outlives the wait on the next teardown
+  too, it is TEARDOWN FAILED with the manual step (stop its process on its login node; the pid file named). Any other
+  is TEARDOWN FAILED "… still reported running N s later". A `list` that fails, or does not show the endpoint, is
+  "TEARDOWN NOT CONFIRMED … whether the manager stopped is not known". Nothing is removed from under a manager read
+  running, even when a later read times out, and the endpoint stays bound for the retry.
 - **A teardown after a failed first bring-up removes the token store that bring-up seeded on the login node** (#219;
   vault `Modules/server.md`, `Modules/facility-remote.md`; `server._teardown_seeded_store`, `_seeded_store_kept`,
   `facility/remote.py` `SlurmFacility.remove_seeded_store`, `seeded_store`,
   `RemoteEndpointCLI.wipe_storage_db_if_stopped`; proof
   `test_teardown_on_a_dropped_binding_removes_the_token_store_its_bring_up_seeded` and
-  `test_a_seeded_store_a_teardown_could_not_remove_is_said_with_why` in `tests/test_failed_details.py`, and the three
-  #219 tests in `tests/test_security_review.py`). Old → new: a bring-up that seeded `~/.globus_compute/storage.db`
+  `test_a_seeded_store_a_teardown_could_not_remove_is_said_with_why` and
+  `test_a_seeded_store_on_a_one_time_code_facility_waits_for_the_users_sign_in` in `tests/test_failed_details.py`, and
+  the #219 tests in `tests/test_security_review.py`). Old → new: a bring-up that seeded `~/.globus_compute/storage.db`
   (a refresh token) and then failed (at `configure`, under a broken env_setup) left no endpoint id, so
   `teardown_endpoint` answered "no endpoint was up" with no SSH and the store stayed there for good → where hpc-bridge's
   record says it placed the store for this login, the teardown removes it, as a normal teardown does, and says "The
   Globus token copy hpc-bridge placed on <host> (~/.globus_compute/storage.db) was removed". It checks first, in the
-  same command, that no manager of the endpoint has its `daemon.pid` there; if one does, nothing is removed and the
-  answer says why. The record then says the store is gone, so a second teardown answers "no endpoint was up" and
-  sends no SSH. A store the record does not say is ours (the user's own tokens) is never touched.
+  same command, that no endpoint in that home has a `daemon.pid` (the store is shared by every endpoint there, whatever
+  its name); if one does, nothing is removed and the answer names the pid file. Its SSH waits behind the bound
+  teardown's sign-in gate: on a one-time-code facility whose shared connection is closed, no login is sent, and the
+  answer hands the sign-in to the user's own terminal. The record then says the store is gone, so a second teardown
+  answers "no endpoint was up" and sends no SSH. A store the record does not say is ours (the user's own tokens) is
+  never touched.
   `stop_endpoint` keeps the store, as it keeps it after a normal bring-up, and names it with "teardown_endpoint
   removes it".
 - **The live runner reads an SU bill in the facility's own units: an Expanse block no longer fails "spend

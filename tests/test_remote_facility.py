@@ -1290,13 +1290,15 @@ async def test_teardown_aborts_when_ssh_itself_fails_and_keeps_the_record(tmp_pa
 
 
 def _test_clock(monkeypatch) -> dict:
-    """The teardown's waits on the test's clock: each `_sleep` moves it on, and nothing really sleeps."""
+    """The teardown's waits on the test's clock: each `_sleep` moves it on, nothing really sleeps, and the teardown's
+    real-time bound reads it (`time.monotonic`; the event loop keeps the real one: conftest)."""
     clock = {"t": 0.0}
 
     async def advance(s):
         clock["t"] += s
 
     monkeypatch.setattr(remote, "_sleep", advance)
+    monkeypatch.setattr(remote.time, "monotonic", lambda: clock["t"])
     return clock
 
 
@@ -1360,6 +1362,95 @@ async def test_teardown_judges_a_manager_still_running_only_after_its_bounded_wa
     assert report["shutting_down"] is True and "TimeoutExpired" in report["error"]   # signalled, and still exiting
     assert _kinds(cli).count("status") == int(remote._STOP_SETTLE_S / remote._STOP_SETTLE_POLL_S) + 1
     assert "delete" not in _kinds(cli) and "wipe" not in _kinds(cli)   # nothing removed from under a live manager
+
+
+async def test_a_manager_read_running_then_a_list_that_times_out_is_never_removed_from_under(monkeypatch):
+    # review round 1, #1: a "running" read, then a `list` that timed out, made the stop "unconfirmed" (None), and the
+    # delete, the uep dirs' rm and the token store's wipe all ran with the manager last measured running
+    class _RunningThenSlow(_SlowManager):
+        async def status(self, name):
+            if "status" in _kinds(self):
+                self.calls.append(("status", name))
+                raise TimeoutError()
+            return await super().status(name)
+
+    clock = _test_clock(monkeypatch)
+    cli = _RunningThenSlow(clock, exits_after=1e9)
+    fac = SlurmFacility(_profile(), cli=cli)
+    fac._seeded_credentials = True
+    report = await fac.teardown("eid-1", wipe_credentials=True)
+    assert report["stopped"] is False and report["stop_waited"] == 0.0 and report["shutting_down"] is True, report
+    assert not {"delete", "remove_uep_dirs", "wipe"} & set(_kinds(cli)), _kinds(cli)
+    # a FIRST read that times out measured nothing: unconfirmed, as before (a slow filesystem)
+    class _SlowFirst(_SlowManager):
+        async def status(self, name):
+            raise TimeoutError()
+
+    assert (await SlurmFacility(_profile(), cli=_SlowFirst(clock, 1e9)).teardown("eid-1"))["stopped"] is None
+
+
+async def test_the_wait_for_a_manager_is_bounded_in_real_time_and_says_how_long_it_watched(monkeypatch):
+    # review round 1, #6: the bound counted only the sleeps, and each `list` had `_gce`'s 120 s — a slow login node
+    # made the wait 30 s + 7 slow lists while the answer said 30 s
+    clock = _test_clock(monkeypatch)
+
+    class _SlowList(_SlowManager):
+        async def status(self, name):
+            clock["t"] += 12.0   # each `list` takes 12 s on this login node
+            return await super().status(name)
+
+    report = await SlurmFacility(_profile(), cli=_SlowList(clock, exits_after=1e9)).teardown("eid-1")
+    assert report["stopped"] is False and clock["t"] < remote._STOP_SETTLE_S + 12.0 + remote._STOP_SETTLE_POLL_S
+    assert report["stop_waited"] == clock["t"]   # what it said is how long it watched, the lists included
+
+
+async def test_a_list_that_hangs_during_the_wait_is_cut_at_the_teardowns_ssh_timeout(monkeypatch):
+    import asyncio
+
+    monkeypatch.setattr(remote, "_TEARDOWN_SSH_S", 0.05)
+
+    class _Hangs(_SlowManager):
+        async def status(self, name):
+            await asyncio.Event().wait()   # never answers
+
+    fac = SlurmFacility(_profile(), cli=_Hangs(_test_clock(monkeypatch), 1e9))
+    report = await asyncio.wait_for(fac.teardown("eid-1"), 5.0)   # (before the bound: it never answered)
+    assert report["stopped"] is None and "timed out" in report["error"], report   # unconfirmed: nothing measured
+
+
+async def test_a_list_that_fails_after_the_stop_says_the_manager_is_not_known_never_shutting_down(monkeypatch):
+    # review round 1, #5: a failed `list` (status None) read as "still shutting down 0 s after"
+    clock = _test_clock(monkeypatch)
+
+    class _ListBroke(_SlowManager):
+        async def status(self, name):   # None, with the failure kept, as RemoteEndpointCLI.status reads a failed `list`
+            self.calls.append(("status", name))
+            self.last_list_error = "AttributeError: 'Texttable' object has no attribute '_width'"
+
+    cli = _ListBroke(clock, exits_after=1e9)
+    report = await SlurmFacility(_profile(), cli=cli).teardown("eid-1", wipe_credentials=True)
+    assert report["stopped"] is False and report["shutting_down"] is False, report
+    assert "Texttable" in report["state_unknown"] and "delete" not in _kinds(cli)
+    assert "no login node is recorded" in report["error"]   # the hint stays: nothing says gce reached the manager
+
+    class _NotListed(_SlowManager):   # `list` answered, without this endpoint: its manager was not measured either
+        async def status(self, name):
+            """None, and no failure kept."""
+
+    report = await SlurmFacility(_profile(), cli=_NotListed(clock, 1e9)).teardown("eid-1")
+    assert report["stopped"] is False and report["shutting_down"] is False, report
+    assert report["state_unknown"] == "`globus-compute-endpoint list` did not show the endpoint after the stop"
+
+
+async def test_a_manager_that_outlives_the_wait_twice_is_stuck_not_shutting_down(monkeypatch):
+    # review round 1, #4: one that ignores the stop was "still shutting down" on every call, forever
+    cli = _SlowManager(_test_clock(monkeypatch), exits_after=1e9)
+    fac = SlurmFacility(_profile(), cli=cli)
+    first = await fac.teardown("eid-1")
+    second = await fac.teardown("eid-1")
+    assert first["shutting_down"] is True and not first.get("stuck"), first
+    assert second["shutting_down"] is False and second["stuck"] is True, second
+    assert (await fac.teardown("eid-2"))["shutting_down"] is True   # another endpoint starts its own count
 
 
 async def test_teardown_keeps_the_record_when_delete_failed(tmp_path):

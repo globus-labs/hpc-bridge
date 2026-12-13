@@ -1289,18 +1289,20 @@ class RemoteEndpointCLI:
 
     async def wipe_storage_db_if_stopped(self, name: str) -> tuple[Literal["removed", "manager", "failed"], str]:
         """The token store hpc-bridge seeded, removed with no endpoint id known (a teardown after a first bring-up that
-        failed: #219) — only while no manager of endpoint `name` has its `daemon.pid` on the shared home, checked in the
-        same command as the `rm`: a running manager always has one and would use the store (a stale one a crash left
-        refuses too), as `_node_check` reads a manager stopped. From any login node: the home is shared. ("removed", "")
-        when the `rm` succeeded; ("manager", the pid file) when one was there and nothing was removed; ("failed", the
-        ssh's or the rm's own words) otherwise."""
+        failed: #219) — only while no endpoint in that home has a `daemon.pid`, checked in the same command as the
+        `rm`. The store is the home's, shared by every endpoint there, whatever its name (review round 1: another
+        name's manager was left on no store); a running manager always has one (a stale one a crash left, or a user
+        endpoint's, refuses too), as `_node_check` reads a manager stopped. From any login node: the home is shared.
+        `name`: the endpoint whose teardown this is (checked like every name hpc-bridge puts in a command). ("removed",
+        "") when the `rm` succeeded; ("manager", the first pid file found) when one was there and nothing was removed;
+        ("failed", the ssh's or the rm's own words) otherwise."""
         if not _SAFE_NAME.fullmatch(name):   # the path is double-quoted for $HOME, so `$(…)` would EXECUTE remotely
             raise ValueError(f"unsafe endpoint name {name!r}: must match [A-Za-z0-9][A-Za-z0-9_.-]{{0,63}}")
-        pid, db = f"{self.remote_dir}/{name}/daemon.pid", f"{self.remote_dir}/storage.db"
-        script = f'if [ -e "{pid}" ]; then echo {_MANAGER_PID}; exit 3; fi; rm -f "{db}"'
+        script = (f'for p in "{self.remote_dir}"/*/daemon.pid; do if [ -e "$p" ]; then '
+                  f'echo "{_MANAGER_PID} ${{p#"$HOME"/}}"; exit 3; fi; done; rm -f "{self.remote_dir}/storage.db"')
         rc, out, err = await ssh_exec(self.target, script, timeout=_TEARDOWN_SSH_S)
-        if _MANAGER_PID in (out or ""):
-            return "manager", f"{pid} is there"
+        if (m := re.search(rf"{_MANAGER_PID} (.+)", out or "")) is not None:
+            return "manager", f"~/{m.group(1).strip()} is there"
         return ("removed", "") if rc == 0 else ("failed", said_end((err or out or "").strip()) or f"rc={rc}")
 
     async def cancel_blocks(self, endpoint_id: str, scheduler: str = "slurm") -> list[str]:
@@ -1724,6 +1726,10 @@ class SlurmFacility:
         # Whether it renders what a campaign pool needs (`takes_pools`, batch phase 3a: drain_period, max_idletime);
         # None until known. A campaign on an endpoint whose template does not is refused (`stale_template`).
         self.takes_pools: bool | None = None
+        # The endpoints whose manager a teardown's stop signalled and still saw running past its wait (`_teardown`):
+        # on the next teardown that sees it so again, it is stuck, not shutting down (review round 1: "again in a
+        # minute" on every call, forever)
+        self._outlived_stop: set[str] = set()
 
     @property
     def scratch_root(self) -> str | None:
@@ -2347,13 +2353,18 @@ class SlurmFacility:
         # re-check, and wait out its shutdown, bounded (`_stop_settled`). A re-check that TIMES OUT proves nothing
         # either way — report "unconfirmed" (None), never "still running".
         stopped: bool | None
-        waited = 0.0
+        waited, unknown = 0.0, None
         try:
-            stopped, waited = (True, 0.0) if rc == 0 else await self._stop_settled(name)
+            stopped, waited, unknown = (True, 0.0, None) if rc == 0 else await self._stop_settled(name)
         except TimeoutError:
             stopped, err = None, (err or "").strip() + " (the status re-check timed out)"
-        # gce's own words that it signalled the manager and gave up waiting for it: it is shutting down, not missed
-        shutting_down = stopped is False and "TimeoutExpired" in (err or "")
+        # gce's own words that it signalled the manager and gave up waiting for it: it is shutting down, not missed —
+        # once per endpoint: a manager that outlives the wait on a second teardown too is stuck
+        shutting_down = stopped is False and unknown is None and "TimeoutExpired" in (err or "")
+        stuck = shutting_down and endpoint_id in self._outlived_stop
+        if shutting_down:
+            self._outlived_stop.add(endpoint_id)
+            shutting_down = not stuck
         # `stop` kills the manager, but an ungraceful stop leaves Parsl's block holding the
         # allocation until walltime (no manager left to scale it in). Explicitly cancel this
         # endpoint's blocks so "teardown released the compute" actually holds.
@@ -2418,7 +2429,7 @@ class SlurmFacility:
         ssh_kept = (shlex.join(target.control_argv("exit"))
                     if target is not None and getattr(target, "control_dir", None) else "")
         error = "" if stopped else said_end(err or "")
-        if stopped is False and not shutting_down and not getattr(self.cli, "login_node", None):
+        if stopped is False and not (shutting_down or stuck) and not getattr(self.cli, "login_node", None):
             error += (" — no login node is recorded for this endpoint (it was started before hpc-bridge recorded "
                       "one), so hpc-bridge cannot tell whether this ssh reached the node its manager runs on; on a "
                       "login pool behind a load balancer a stop sent to another node fails this way")
@@ -2426,25 +2437,47 @@ class SlurmFacility:
                 "ssh_failed": False, "error": error,
                 "delete_error": delete_error, **({"record_error": record_error} if record_error else {}),
                 **({"credentials_unknown": True} if seed_unknown else {}),
-                # how long it watched a manager still running after its stop, and whether gce said it signalled it
-                **({"stop_waited": waited, "shutting_down": shutting_down} if stopped is False else {})}
+                # how long after its stop the manager was last read running, whether gce said it signalled it, whether
+                # it outlived an earlier teardown's wait too, and why its state is not known (a `list` that failed)
+                **({"stop_waited": waited, "shutting_down": shutting_down, **({"stuck": True} if stuck else {}),
+                    **({"state_unknown": unknown} if unknown else {})} if stopped is False else {})}
 
-    async def _stop_settled(self, name: str) -> tuple[bool, float]:
+    async def _stop_settled(self, name: str) -> tuple[bool, float, str | None]:
         """After a `stop` that did not exit 0: has the manager stopped? `list` read again every `_STOP_SETTLE_POLL_S`
-        while it still says running, for at most `_STOP_SETTLE_S` of waits — the manager's own shutdown can outlast
-        the stop's wait for it (live on Anvil, 2026-12-12: `stop` gave up after its 10 s with psutil's TimeoutExpired,
-        the manager force-killed its child and finished half a second later, and the one re-check right after the stop
-        read it still running: the teardown answered TEARDOWN FAILED). A read that is not "running" ends the wait:
-        "configured" is stopped; None (no `list`, or no such endpoint) is not, as before. (stopped, seconds waited —
-        the waits alone, so a lower bound). A `list` that times out raises TimeoutError: the caller says unconfirmed."""
-        waited = 0.0
+        while it still says running, for at most `_STOP_SETTLE_S` in real time, each read within the teardown's SSH
+        timeout (`_TEARDOWN_SSH_S`) — the manager's own shutdown can outlast the stop's wait for it (live on Anvil,
+        2026-12-12: `stop` gave up after its 10 s with psutil's TimeoutExpired, the manager force-killed its child and
+        finished half a second later, and the one re-check right after the stop read it still running: the teardown
+        answered TEARDOWN FAILED). "configured" is stopped. A manager read running ONCE is never taken for stopped
+        unless a later read says so: a read that times out or fails after it leaves it running (review round 1: a
+        timed-out read made it "unconfirmed", and the teardown removed its files). Returns (stopped, seconds after the
+        stop's return it was last read running, why its state is not known — a `list` that failed or did not show the
+        endpoint, with no "running" read before it; None otherwise). Not known is not stopped: nothing is removed (as
+        before), and the caller says it was not measured (review round 1: "still shutting down 0 s after"). A FIRST read
+        that times out raises TimeoutError: nothing was measured, and the caller says unconfirmed."""
+        start, slept, seen = time.monotonic(), 0.0, None
         while True:
-            st = await self.cli.status(name)
-            if st != "running" or waited >= _STOP_SETTLE_S:
-                return st == "configured", waited
-            step = min(_STOP_SETTLE_POLL_S, _STOP_SETTLE_S - waited)
+            try:
+                st = await asyncio.wait_for(self.cli.status(name), _TEARDOWN_SSH_S)
+            except TimeoutError:
+                if seen is None:
+                    raise
+                return False, seen, None
+            elapsed = time.monotonic() - start
+            if st == "configured":
+                return True, elapsed, None
+            if st != "running":   # None: `list` failed, or did not show the endpoint — the manager was not measured
+                failed = getattr(self.cli, "last_list_error", None)
+                why = (f"`globus-compute-endpoint list` failed after the stop ({failed})" if failed else
+                       "`globus-compute-endpoint list` did not show the endpoint after the stop")
+                return False, seen or 0.0, (why if seen is None else None)
+            seen = elapsed
+            # the waits alone end it too: where they return at once (a test's), the loop never spins on the real clock
+            if elapsed >= _STOP_SETTLE_S or slept >= _STOP_SETTLE_S:
+                return False, seen, None
+            step = min(_STOP_SETTLE_POLL_S, _STOP_SETTLE_S - elapsed)
             await _sleep(step)
-            waited += step
+            slept += step
 
     def _alias_target(self) -> SshTarget:
         """The CLI's target with no pin: the user's alias itself, as before a pin."""

@@ -730,7 +730,8 @@ async def test_teardown_on_a_dropped_binding_removes_the_token_store_its_bring_u
     td = await server._teardown_endpoint(app)
     assert td.status == "down" and cli.removed == ["hpc-bridge"], td.notice
     assert td.notice == (f"no endpoint was up. The Globus token copy hpc-bridge placed on {HOST} "
-                         "(~/.globus_compute/storage.db) was removed: no manager of ours runs there to use it."), td.notice
+                         "(~/.globus_compute/storage.db) was removed: no globus-compute endpoint there had a pid file, "
+                         "so no manager was using it."), td.notice
     assert store.get(alias=HOST, name="hpc-bridge").seeded_credentials is False
     again = await server._teardown_endpoint(app)
     assert (again.status, again.notice) == ("down", "no endpoint was up") and cli.removed == ["hpc-bridge"]
@@ -738,11 +739,52 @@ async def test_teardown_on_a_dropped_binding_removes_the_token_store_its_bring_u
     assert w.brought_up == []   # the World's own bring-up never ran: this one was the real bootstrap
 
 
+@pytest.mark.parametrize("master_open", [False, True])
+async def test_a_seeded_store_on_a_one_time_code_facility_waits_for_the_users_sign_in(monkeypatch, tmp_path,
+                                                                                      master_open):
+    # review round 1, #2: with nothing bound, the teardown sent a BatchMode ssh to a one-time-code login node whose
+    # shared connection was closed — a failing login (a fail2ban strike), and its retry another. The bound teardown's
+    # gate hands the sign-in to the user's own terminal first; the store's removal now rides the same gate.
+    from hpc_bridge.facility import remote
+    from hpc_bridge.facility.remote import RemoteEndpointCLI, SlurmFacility
+    from hpc_bridge.state import EndpointRecord, LoginNodeStore
+    from tests.test_remote_facility import _profile
+
+    sent: list[str] = []
+
+    async def ssh(target, script, *, login=False, stdin=None, timeout=120.0):
+        sent.append(script)
+        return 0, "", ""
+
+    monkeypatch.setattr(remote, "ssh_exec", ssh)
+    monkeypatch.setattr(connect, "_master_alive", lambda t: master_open)
+    target = SshTarget("mfa.example.edu", "u", None, control_dir=str(tmp_path / "cm"))
+    store = LoginNodeStore(tmp_path / "e.json")
+    store.put(EndpointRecord(endpoint_id="", login_host=None, alias="mfa.example.edu", user="u", key_path=None,
+                             name="hpc-bridge", provisioned_at="t", seeded_credentials=True))
+    fac = SlurmFacility(_profile(), cli=RemoteEndpointCLI(target, "true"), store=store, alias="mfa.example.edu",
+                        auth_method="mfa-otp")
+    app = AppCtx(facility=fac, profile=Profile())
+    td = await server._teardown_endpoint(app)
+    if master_open:   # the sign-in is open: the removal rides it
+        assert len(sent) == 1 and "storage.db" in sent[0] and "was removed" in td.notice, td.notice
+        assert store.get(alias="mfa.example.edu", name="hpc-bridge").seeded_credentials is False
+        return
+    assert sent == [] and td.status == "down", td.notice   # no login attempted
+    assert app.pending_preauth is not None and app.preauth_resume == "teardown_endpoint()"
+    assert td.notice.startswith("no endpoint was up. The Globus token copy hpc-bridge placed on mfa.example.edu is "
+                                "still there: removing it needs an SSH connection to the login node, which is not "
+                                "open."), td.notice
+    assert target.preauth_command() in td.notice and "call teardown_endpoint again" in td.notice
+    assert store.get(alias="mfa.example.edu", name="hpc-bridge").seeded_credentials is True   # kept: still ours
+
+
 @pytest.mark.parametrize("report, said", [
-    ({"removed": False, "manager": True, "host": HOST, "error": "$HOME/.globus_compute/hpc-bridge/daemon.pid is there"},
-     f"The Globus token copy hpc-bridge placed on {HOST} was NOT removed: $HOME/.globus_compute/hpc-bridge/daemon.pid is "
-     "there, so a manager of this endpoint may be running and using it. connect_facility, then teardown_endpoint, "
-     "removes both."),
+    ({"removed": False, "manager": True, "host": HOST, "error": "~/.globus_compute/hpc-bridge-other/daemon.pid is there"},
+     f"The Globus token copy hpc-bridge placed on {HOST} was NOT removed: ~/.globus_compute/hpc-bridge-other/daemon.pid "
+     "is there, so a globus-compute manager may be running in that home and using it (every endpoint there shares "
+     "the store). Once no manager runs there (a teardown of the endpoint it belongs to stops it), teardown_endpoint "
+     "removes it."),
     ({"removed": False, "manager": False, "host": HOST, "error": "ssh: connect to host login port 22: timed out"},
      f"The Globus token copy hpc-bridge placed on {HOST} could NOT be removed (ssh: connect to host login port 22: timed "
      "out); hpc-bridge's record keeps it, so teardown_endpoint removes it once the login node answers."),
@@ -752,9 +794,14 @@ async def test_teardown_on_a_dropped_binding_removes_the_token_store_its_bring_u
 ])
 async def test_a_seeded_store_a_teardown_could_not_remove_is_said_with_why(report, said):
     class _Seeded(FakeFacility):
-        async def remove_seeded_store(self):
+        alias = HOST
+
+        def seeded_store(self):   # the record, read locally (an unreadable one raises)
             if isinstance(report, Exception):
                 raise report
+            return True
+
+        async def remove_seeded_store(self):
             return report
 
     app = AppCtx(facility=_Seeded(), profile=Profile())

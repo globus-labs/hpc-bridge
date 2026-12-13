@@ -3543,6 +3543,44 @@ async def test_teardown_waits_out_the_managers_own_shutdown_before_judging_it(mo
     assert res.notice.endswith("Call teardown_endpoint again in a minute to finish."), res.notice
 
 
+async def test_a_manager_that_ignores_the_stop_is_a_failed_teardown_on_the_next_call_with_the_manual_step(monkeypatch):
+    # review round 1, #4: "still shutting down … call again in a minute" on every call, forever
+    from hpc_bridge.facility.remote import SlurmFacility
+    from hpc_bridge.server import _teardown_endpoint
+    from tests.test_remote_facility import _profile, _SlowManager, _test_clock
+
+    cli = _SlowManager(_test_clock(monkeypatch), exits_after=1e9)
+    cli.login_node = "login07"
+    app = await _teardown_app(monkeypatch, SlurmFacility(_profile(), cli=cli))
+    first, second, third = [await _teardown_endpoint(app) for _ in range(3)]
+    assert first.notice.startswith("TEARDOWN NOT DONE YET"), first.notice
+    for res in (second, third):
+        assert res.status == "up" and res.notice.startswith("TEARDOWN FAILED — nothing was removed"), res.notice
+        assert ("the manager was told to stop on two teardown calls and still reported running 30 s after the "
+                "second: it is not shutting down by itself. Stop its globus-compute-endpoint process on login node "
+                "login07 yourself (its pid is in ~/.globus_compute/hpc-bridge/daemon.pid)") in res.notice, res.notice
+        assert "no login node is recorded" not in res.notice
+    assert app.state.endpoint_id == "eid-1"
+
+
+async def test_a_failed_list_after_the_stop_is_said_as_not_known(monkeypatch):
+    # review round 1, #5: "is still shutting down 0 s after" — a state nothing measured
+    from hpc_bridge.facility.remote import SlurmFacility
+    from hpc_bridge.server import _teardown_endpoint
+    from tests.test_remote_facility import _profile, _SlowManager, _test_clock
+
+    class _ListBroke(_SlowManager):
+        async def status(self, name):   # None, with the failure kept, as RemoteEndpointCLI.status reads a failed `list`
+            self.last_list_error = "AttributeError: 'Texttable' object has no attribute '_width'"
+
+    app = await _teardown_app(monkeypatch, SlurmFacility(_profile(), cli=_ListBroke(_test_clock(monkeypatch), 1e9)))
+    res = await _teardown_endpoint(app)
+    assert res.status == "up" and res.notice.startswith("TEARDOWN NOT CONFIRMED"), res.notice
+    assert ("whether the manager stopped is not known: `globus-compute-endpoint list` failed after the stop "
+            "(AttributeError: 'Texttable' object has no attribute '_width')") in res.notice, res.notice
+    assert "shutting down" not in res.notice and "no login node is recorded" in res.notice
+
+
 async def test_a_stop_that_never_signalled_the_manager_is_still_a_failed_teardown_after_the_wait(monkeypatch):
     from hpc_bridge import connect
     from hpc_bridge.server import _teardown_endpoint

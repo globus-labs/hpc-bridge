@@ -250,14 +250,23 @@ signals the manager, waits 10 s for it (psutil) and, if it is not gone, exits no
 traceback (4.15 catches it and kills the processes itself). The manager force-killed its child at 10 s and finished
 half a second later, but the teardown's single `list` re-check had already read it running. `_teardown` now judges a
 `stop` that did not exit 0 by `_stop_settled`: `list` read again every `_STOP_SETTLE_POLL_S` (5 s) while it says
-running, for at most `_STOP_SETTLE_S` (30 s) of waits. The bound counts the waits alone, so the N it reports is a
-lower bound, and tests drive it through `_sleep` with no wall clock. A manager gone by then is torn down as usual.
-One still running is `stopped: False` with `stop_waited` (the seconds watched) and `shutting_down` (the stop's own
-words carry `TimeoutExpired`, so gce signalled it). Nothing is removed from under it either way. A read that is not
-"running" ends the wait at once, and a `list` that times out is still "unconfirmed". [[server]] `_finish_teardown`
-says a `shutting_down` stop as "TEARDOWN NOT DONE YET … still shutting down N s after `globus-compute-endpoint stop`
-gave up waiting for it", and any other as TEARDOWN FAILED "… still reported running N s later"; both keep the
-endpoint bound for the retry. The "no login node is recorded" hint is left out when gce said it signalled the manager.
+running, for at most `_STOP_SETTLE_S` (30 s) in real time (`time.monotonic`), each read cut at the teardown's own SSH
+timeout (`_TEARDOWN_SSH_S`, 30 s, through `asyncio.wait_for`: `list` alone has `_gce`'s 120 s). So the whole wait is
+at most 30 s plus one read. The sleeps' own sum ends it too, so where a test's `_sleep` returns at once the loop never
+spins on the real clock. A manager gone by then is torn down as usual. One still running is `stopped: False` with
+`stop_waited` (how long after the stop it was last read running) and `shutting_down` (the stop's own words carry
+`TimeoutExpired`, so gce signalled it). **A manager read running once is never taken for stopped** unless a later read
+says so (review round 1: a read that timed out after a "running" one made it "unconfirmed", and the teardown removed
+its files). Only a FIRST read that times out is "unconfirmed", as before. A first read that is not "running" or
+"configured" (`list` failed, or did not show the endpoint) measured nothing: `state_unknown` says which, the stop is
+not stopped, and nothing is removed. A manager signalled and seen running past the wait on a second teardown of the
+same endpoint is `stuck` (`_outlived_stop`, kept on the facility object, which a teardown retry keeps): it is not
+shutting down by itself. [[server]] `_finish_teardown` says a `shutting_down` stop as "TEARDOWN NOT DONE YET … still
+shutting down N s after `globus-compute-endpoint stop` gave up waiting for it". It says `stuck` as TEARDOWN FAILED with
+the manual step (stop its globus-compute-endpoint process on its login node; the pid file named), and `state_unknown`
+as TEARDOWN NOT CONFIRMED "… whether the manager stopped is not known". Any other is TEARDOWN FAILED "… still reported
+running N s later". All keep the endpoint bound for the retry. The "no login node is recorded" hint is left out only
+when gce said it signalled the manager.
 
 ## The store a failed first bring-up seeded (#219)
 `bootstrap` seeds the token store when `whoami` fails and records `seeded_credentials=True` before `provision`
@@ -265,9 +274,12 @@ endpoint bound for the retry. The "no login node is recorded" hint is left out w
 endpoint id is known, and no endpoint's teardown would ever remove that store. `remove_seeded_store` is what
 `teardown_endpoint` with nothing bound calls ([[server]] `_teardown_seeded_store`): where the record says hpc-bridge
 placed the store for THIS login (`seeded_store`: `bootstrap`'s own test of "ours", the record's `seeded_credentials`
-and the same user; local, no SSH), `wipe_storage_db_if_stopped` removes it in one command that first checks the
-endpoint's `daemon.pid` on the shared home. If the pid file is there, a manager may be running on that store, so
-nothing is removed (`manager`). The record then says the store is gone (`seeded_credentials=False`, under its lock),
+and the same user; local, no SSH), `wipe_storage_db_if_stopped` removes it in one command that first checks for
+ANY `~/.globus_compute/*/daemon.pid`: the store is the home's, shared by every endpoint there whatever its name
+(review round 1: another name's running manager was left with no store). If a pid file is there (a user endpoint's
+or a stale one refuses too), a manager may be running on that store, so nothing is removed (`manager`, naming the
+file). Its SSH first passes the bound teardown's sign-in gate ([[server]] `_login_gate`). The record then says the
+store is gone (`seeded_credentials=False`, under its lock),
 so a second call finds nothing and sends no SSH. Never a store the record does not say is ours: none recorded, not
 seeded, or seeded for another user (the user's own tokens are never touched; an EMPTY store `whoami` left was
 already ours to replace at the seed, `seed_storage_db`). A record that cannot be read raises (whose the store is is

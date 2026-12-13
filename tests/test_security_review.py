@@ -635,18 +635,22 @@ def _login_node_shell(home):
 
 
 @pytest.mark.skipif(os.name == "nt", reason="the login node is a POSIX shell")
-async def test_the_left_store_is_removed_only_while_no_manager_of_the_endpoint_has_a_pid_file(tmp_path, monkeypatch):
+@pytest.mark.parametrize("owner", ["hpc-bridge-x", "hpc-bridge-other"])
+async def test_the_left_store_is_removed_only_while_no_endpoint_in_that_home_has_a_pid_file(tmp_path, monkeypatch,
+                                                                                           owner):
+    # the store is the home's, shared by every endpoint there: a manager of ANY name may run on it (review round 1, #3)
     home = tmp_path / "home"
     gc = home / ".globus_compute"
     (gc / "hpc-bridge-x").mkdir(parents=True)
+    (gc / owner).mkdir(exist_ok=True)
     db = gc / "storage.db"
     db.write_text("the store hpc-bridge placed")
     monkeypatch.setattr(remote, "ssh_exec", _login_node_shell(home))
     cli = RemoteEndpointCLI(SshTarget("login.example.edu", "u", None), "true")
-    (gc / "hpc-bridge-x" / "daemon.pid").write_text("4242")   # a manager of this endpoint may run, on that store
+    (gc / owner / "daemon.pid").write_text("4242")   # a manager may run there, on that store
     verdict, said = await cli.wipe_storage_db_if_stopped("hpc-bridge-x")
-    assert verdict == "manager" and db.exists() and "daemon.pid" in said, said
-    (gc / "hpc-bridge-x" / "daemon.pid").unlink()
+    assert verdict == "manager" and db.exists() and f"/.globus_compute/{owner}/daemon.pid" in said, said
+    (gc / owner / "daemon.pid").unlink()
     assert await cli.wipe_storage_db_if_stopped("hpc-bridge-x") == ("removed", "")
     assert not db.exists()
     assert await cli.wipe_storage_db_if_stopped("hpc-bridge-x") == ("removed", "")   # nothing there: rm -f, still ok

@@ -3250,36 +3250,56 @@ async def _teardown_seeded_store(app: AppCtx, st: EndpointStatus) -> EndpointSta
     """A teardown with no endpoint bound (#219): a first bring-up that failed after it seeded the login node's token
     store left that store there (a refresh token: a bearer credential), and no endpoint's teardown would remove it.
     Where the bound facility's record says hpc-bridge placed it, it is removed as a teardown removes it (the facility's
-    `remove_seeded_store`: never while a manager of the endpoint has its pid file there, never a store the record
-    does not say is ours), and the answer says what was removed, or why not. Under the session's lock, as a bring-up
-    runs: none can seed or reuse the store meanwhile. Nothing bills either way, so the status is the teardown's."""
+    `remove_seeded_store`: never while any endpoint in that home has a pid file, never a store the record does not say
+    is ours), and the answer says what was removed, or why not. Its SSH waits behind the bound teardown's gate
+    (`_login_gate`): on a one-time-code facility with its sign-in closed, the user's own terminal first, and no login is
+    sent. Under the session's lock, as a bring-up runs: none can seed or reuse the store meanwhile. Nothing bills either
+    way, so the status is the teardown's."""
     remove = getattr(app.facility, "remove_seeded_store", None)
-    if remove is None or st.status not in ("down", "draining"):
+    seeded = getattr(app.facility, "seeded_store", None)
+    if remove is None or seeded is None or st.status not in ("down", "draining"):
         return st
+    host = getattr(app.facility, "alias", None) or "the login node"
+    report: dict | None
     async with app.lock:
         if app.state.endpoint_id is not None or app.teardown_task is not None:
             return st   # an endpoint came up meanwhile: the store is its own now, and its teardown removes it
         try:
-            report = await remove()
+            ours = seeded()   # local: no SSH, and no sign-in asked for, unless there is a store of ours to remove
         except OSError as exc:
             report = {"unknown": str(exc)}
+        else:
+            if not ours:
+                return st
+            gate = await _login_gate(app, app.facility, app.machine)
+            try:
+                report = await remove() if gate is None else {"host": host, "gate": gate}
+            except OSError as exc:
+                report = {"unknown": str(exc)}
     if report is None:
         return st
-    host = report.get("host") or "the login node"
+    host = report.get("host") or host
     copy = f"The Globus token copy hpc-bridge placed on {host}"
+    failed = (f"{copy} could NOT be removed ({{}}); hpc-bridge's record keeps it, so teardown_endpoint removes it once "
+              "the login node answers.")
     if "unknown" in report:
         words = (f"Whether hpc-bridge placed a Globus token store on the login node is not known (its local record "
                  f"could not be read: {report['unknown']}), so none was removed — it may be the user's own.")
+    elif "gate" in report:
+        kind, said = report["gate"]
+        words = (f"{copy} is still there: removing it needs an SSH connection to the login node, which is not open. "
+                 f"{said}" if kind == "code" else failed.format(said))
     elif report.get("removed"):
-        words = f"{copy} (~/.globus_compute/storage.db) was removed: no manager of ours runs there to use it."
+        words = (f"{copy} (~/.globus_compute/storage.db) was removed: no globus-compute endpoint there had a pid file, "
+                 "so no manager was using it.")
         if report.get("record_error"):
             words += f" But hpc-bridge's local record of it was not updated: {report['record_error']}."
     elif report.get("manager"):
-        words = (f"{copy} was NOT removed: {report.get('error')}, so a manager of this endpoint may be running and "
-                 "using it. connect_facility, then teardown_endpoint, removes both.")
+        words = (f"{copy} was NOT removed: {report.get('error')}, so a globus-compute manager may be running in that "
+                 "home and using it (every endpoint there shares the store). Once no manager runs there (a teardown "
+                 "of the endpoint it belongs to stops it), teardown_endpoint removes it.")
     else:
-        words = (f"{copy} could NOT be removed ({report.get('error')}); hpc-bridge's record keeps it, so "
-                 "teardown_endpoint removes it once the login node answers.")
+        words = failed.format(report.get("error"))
     lead = (st.notice or "").strip()
     st.notice = " ".join([lead + ("" if not lead or lead.endswith(".") else ".")] + [words]).strip()
     return st
@@ -3667,8 +3687,22 @@ async def _finish_teardown(app: AppCtx, eid: str, *, fac=None) -> EndpointStatus
                 if not unconfirmed and not report.get("stopped", True):
                     # judged only after the facility waited out the manager's own shutdown, bounded (`stop_waited`)
                     waited, said = report.get("stop_waited"), report.get("error")
+                    last = next((ln.strip() for ln in reversed(str(said or "").splitlines()) if ln.strip()), "")
+                    if report.get("state_unknown"):   # `list` failed after the stop: nothing was measured
+                        return _teardown_failed(
+                            app, eid, "`globus-compute-endpoint stop` did not exit cleanly, and whether the manager "
+                            f"stopped is not known: {report['state_unknown']}"
+                            + (f". The stop said: {said}" if said else ""), fac=fac, unconfirmed=True)
+                    if report.get("stuck"):   # signalled on an earlier call too, and still running past both waits
+                        node = getattr(getattr(fac, "cli", None), "login_node", None)
+                        name = getattr(getattr(fac, "profile", None), "endpoint_name", None) or "<endpoint>"
+                        return _teardown_failed(
+                            app, eid, "the manager was told to stop on two teardown calls and still reported running "
+                            f"{waited or 0:.0f} s after the second: it is not shutting down by itself. Stop its "
+                            f"globus-compute-endpoint process on {f'login node {node}' if node else 'its login node'} "
+                            f"yourself (its pid is in ~/.globus_compute/{name}/daemon.pid)"
+                            + (f". The stop said: {last}" if last else ""), fac=fac)
                     if report.get("shutting_down"):   # gce signalled it and gave up waiting: not failed, not done yet
-                        last = next((ln.strip() for ln in reversed(str(said or "").splitlines()) if ln.strip()), "")
                         return EndpointStatus(status="up", block_state="cold", endpoint_id=eid, notice=(
                             "TEARDOWN NOT DONE YET — nothing was removed: the login-node manager was told to stop and "
                             f"is still shutting down {waited or 0:.0f} s after `globus-compute-endpoint stop` gave up "
@@ -3782,43 +3816,59 @@ async def _teardown_preauth_gate(app: AppCtx, eid: str, *, fac=None, machine: st
     handoff connect_facility uses — instead of letting `stop`/`delete` fail their BatchMode logins and then
     reporting "DELETE FAILED" about an endpoint that is in fact still running. The block release above has
     already gone over AMQP, so spend is halted before the user is asked for anything. None = proceed."""
-    from .connect import _master_alive
-
     fac = fac if fac is not None else app.facility
-    ride = getattr(fac, "ride_master_on_node", None)
-    if ride is not None:
-        # a master already open that reaches the endpoint's login node, if there is one — never a new login
-        await ride()
-    target = getattr(getattr(fac, "cli", None), "target", None)
-    if target is None or not getattr(target, "control_dir", None):
-        return None  # no SSH control plane (a MEP), or multiplexing off: nothing to gate on
-    if await asyncio.to_thread(_master_alive, target):
-        return None  # the shared connection is open: every op below rides it
-    if getattr(fac, "auth_method", None) != "mfa-otp":
-        # Not flagged as a one-time-code facility — but the flag exists only on curated entries. Ask the login
-        # node itself, once: a key that works means proceed; a denial that offers a second factor is the same
-        # handoff; anything else is reported as a failed teardown with the endpoint still bound.
-        rc, err = await _probe_login_node(target)
-        if rc == 0:
-            return None
-        from .facility.remote import key_accepted_second_factor_pending
-
-        if not key_accepted_second_factor_pending(err):
-            return _teardown_failed(app, eid, err or "ssh failed", ssh_denial=True, fac=fac)
-    facility = machine or app.machine or "the facility"
-    app.pending_preauth = (facility, target)
-    app.preauth_resume = "teardown_endpoint()"
+    gate = await _login_gate(app, fac, machine)
+    if gate is None:
+        return None
+    kind, words = gate
+    if kind == "denied":   # reported as a failed teardown with the endpoint still bound
+        return _teardown_failed(app, eid, words, ssh_denial=True, fac=fac)
     app.teardown_asked_code = True
-    handoff = _needs_preauth_result(facility, target, otp_ok=True, resume="teardown_endpoint")
     return EndpointStatus(
         status="up",  # the login-node manager is still running — nothing has been torn down yet
         block_state="cold",
         endpoint_id=eid,
         notice=(f"{_release_words(app, sentence=True)}; the login-node manager is STILL RUNNING — tearing it down "
                 "needs an SSH "
-                f"connection to the login node, which is not open. {handoff.notice} (That teardown_endpoint may "
+                f"connection to the login node, which is not open. {words} (That teardown_endpoint may "
                 "answer 'tearing_down' first: the login-node ops take a few minutes.)"),
     )
+
+
+async def _login_gate(app: AppCtx, fac: Any, machine: str | None) -> tuple[str, str] | None:
+    """Whether a teardown's SSH may go to the login node now — the bound teardown's (`_teardown_preauth_gate`) and the
+    store a failed bring-up left (`_teardown_seeded_store`, review round 1 of #219: it had sent a BatchMode login to a
+    one-time-code node whose sign-in was closed — a failing attempt, a fail2ban strike — and its retry another). First
+    a ControlMaster already open on the endpoint's login node is ridden (`ride_master_on_node`: never a new login).
+    None: go on — no SSH control plane (a MEP) or multiplexing off, the shared connection is open, or (not flagged
+    `mfa-otp`) the login node takes our key now. ("code", the handoff's words): the user's own terminal first, armed
+    (`app.pending_preauth`; teardown_endpoint is the call after it). ("denied", the ssh's words): a denial that offers
+    no second factor."""
+    from .connect import _master_alive
+
+    ride = getattr(fac, "ride_master_on_node", None)
+    if ride is not None:
+        await ride()
+    target = getattr(getattr(fac, "cli", None), "target", None)
+    if target is None or not getattr(target, "control_dir", None):
+        return None
+    if await asyncio.to_thread(_master_alive, target):
+        return None  # the shared connection is open: every op rides it
+    if getattr(fac, "auth_method", None) != "mfa-otp":
+        # Not flagged as a one-time-code facility — but the flag exists only on curated entries. Ask the login
+        # node itself, once: a key that works means proceed; a denial that offers a second factor is the same
+        # handoff; anything else is the caller's failure to report.
+        rc, err = await _probe_login_node(target)
+        if rc == 0:
+            return None
+        from .facility.remote import key_accepted_second_factor_pending
+
+        if not key_accepted_second_factor_pending(err):
+            return "denied", err or "ssh failed"
+    facility = machine or app.machine or "the facility"
+    app.pending_preauth = (facility, target)
+    app.preauth_resume = "teardown_endpoint()"
+    return "code", _needs_preauth_result(facility, target, otp_ok=True, resume="teardown_endpoint").notice or ""
 
 
 @_fills_spend
