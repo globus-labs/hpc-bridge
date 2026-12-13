@@ -16,6 +16,7 @@ life the evidence judged (`HPCB_LIFE`), never an earlier life's. Such a void is 
 recorded once, as a stop records its own, and the answer, the re-ask and the stop all reuse it; nothing reads the log
 again. Anywhere short of that the answer is as before: likely REJECTED, `provisioning`, the confirmation kept.
 """
+import math
 import os
 import subprocess
 import sys
@@ -321,7 +322,12 @@ def _odd_row(request: int, fields: dict) -> dict:
     ("this_request", {"sent_at": "soon"}, False),
     ("this_request", {"taken_at": "a while ago"}, False),
     ("unreadable_block", {"block": "12345"}, False),
-], ids=["another_requests_odd_row", "this_requests_odd_sent_at", "this_requests_odd_taken_at", "an_odd_block"])
+    # review round 2, R2-2 — RED on 69d9eba: json reads the NaN literal, `now - nan` is NaN, every age test is False,
+    # and the check was judged lost on an age nobody knows
+    ("this_request", {"taken_at": math.nan}, False),
+    ("this_request", {"sent_at": math.inf}, False),
+], ids=["another_requests_odd_row", "this_requests_odd_sent_at", "this_requests_odd_taken_at", "an_odd_block",
+        "this_requests_nan_taken_at", "this_requests_infinite_sent_at"])
 async def test_a_malformed_row_on_the_record_never_breaks_the_answer_and_never_voids_for_its_request(
         monkeypatch, tmp_path, whose, fields, voided):
     # review round 1, item 1 — RED on 742c5f5: every row not this process's was converted before any condition, so a
@@ -346,6 +352,39 @@ def test_a_row_read_back_with_a_sent_at_that_is_no_number_is_read_as_unknown_nev
     # (the conversion the stop shares: a stop over such a row raised the same way)
     c = warmth._row_check({"task_id": "t-1", "sent_at": "soon", "ceiling_at": "x", "taken_at": True, "block": 8})
     assert (c.tid, c.sent_at, c.ceiling_at, c.taken_at, c.block) == ("t-1", 0.0, None, None, 8)
+    # a time that is no finite number is none either (review round 2, R2-2)
+    odd = warmth._row_check({"task_id": "t-2", "sent_at": math.inf, "ceiling_at": -math.inf, "taken_at": math.nan})
+    assert (odd.sent_at, odd.ceiling_at, odd.taken_at) == (0.0, None, None)
+    assert warmth._unreadable_row({"task_id": "t-2", "taken_at": math.nan})
+
+
+@pytest.mark.parametrize("row", [
+    {"task_id": "no-id-otherproc-1", "no_id": True, "sent_at": "soon"},
+    {"task_id": "no-id-otherproc-1", "no_id": True, "sent_at": "1765000000.5"},
+    {"task_id": "check-9", "no_id": False, "sent_at": 1.0, "taken_at": math.nan, "block": 7},
+], ids=["id_less_word", "id_less_numeric_string", "nan_taken_at"])
+async def test_a_stop_over_a_row_it_cannot_read_fails_closed_call_after_call(monkeypatch, row):
+    # review round 2, R2-1 — RED on 69d9eba: an id-less row (a submit written before the service answered with an id:
+    # another process's, or this one's before a restart) whose `sent_at` is no number read as sent at the epoch, so on a
+    # fresh-user-endpoint endpoint it was dropped as `unsent` and the stop said `down`, spend stopped, over a submit that
+    # may be queued. Such a row is the record's problem now, as an unreadable record is: `draining`, and it stays on
+    # the record, so the next stop says so too (until teardown_endpoint)
+    from tests.test_server import _restarted_app, _scripted_login
+
+    _settle_clock(monkeypatch, _skew(monkeypatch))
+    full = {"partition": None, "account": None, "what": "check", "ceiling_at": None, "block": 7, "taken_at": None,
+            **row}
+    SentCheckStore().save("fake-eid", [full])
+    app = _restarted_app(monkeypatch, "fake-eid", None)
+    app.facility.fresh_ueps = True             # this plugin's endpoints: an id-less row is dropped past the bound
+    _scripted_login(monkeypatch)
+    for _ in range(2):
+        res = await _stop_endpoint(app)
+        assert res.status == "draining" and res.spend_stopped is not True, (res.status, res.notice)
+        assert ("record of the checks it sent to this endpoint cannot be trusted — a row on it holds a time that is no "
+                "finite number — so a check of an earlier session may still be queued there") in res.notice
+        await warmth._flush_all(app)
+        assert [r["task_id"] for r in SentCheckStore().load("fake-eid")] == [row["task_id"]]
 
 
 _ANSWER = "recode=1, stdout=, stderr=sbatch: error: AssocMaxSubmitJobLimit"

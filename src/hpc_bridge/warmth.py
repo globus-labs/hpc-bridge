@@ -20,6 +20,7 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import inspect
+import math
 import queue
 import secrets
 import sys
@@ -2015,8 +2016,8 @@ def _our_checks(app: AppCtx, eid: str, rt: ShapeRuntime | None,
     commands, and — after a restart or from another process — read back from disk by task id), the ones the current
     compute runner sent, and the commands on the record that no live handle holds (`_unheld_commands`: a row this
     process wrote is skipped below, so they were in none of them); and why the record on disk cannot be trusted to list
-    them all, if it cannot (it could not be read: fail closed). `disk`: the record as `_read_checks` read it (off the
-    loop). Callers hold app.lock."""
+    them all, if it cannot (it could not be read, or a row on it holds a time this process cannot read: fail closed).
+    `disk`: the record as `_read_checks` read it (off the loop). Callers hold app.lock."""
     kept = app.sent_checks.setdefault(eid, [])
     current = [*_current_checks(app, rt), *_unheld_commands(app, eid)]
     known = {_check_key(c) for c in [*kept, *current]}
@@ -2026,6 +2027,12 @@ def _our_checks(app: AppCtx, eid: str, rt: ShapeRuntime | None,
         if row["task_id"] in wrote:  # this process wrote it: what it no longer holds has resolved
             continue
         if row["task_id"] not in known and row["task_id"] not in app.resolved_checks:
+            if _unreadable_row(row):
+                # never adopted: its fate cannot be judged (an id-less submit read as sent at the epoch was dropped as
+                # unsent, and the stop said `down`: review round 2 of #212 Part 2, R2-1), and left on the record, so
+                # every stop says so until teardown_endpoint — as for a record that cannot be read
+                problem = problem or "a row on it holds a time that is no finite number"
+                continue
             kept.append(_row_check(row))
             known.add(row["task_id"])
     if not kept:
@@ -2034,9 +2041,13 @@ def _our_checks(app: AppCtx, eid: str, rt: ShapeRuntime | None,
     return [*kept, *[c for c in current if _check_key(c) not in in_kept]], problem
 
 def _row_number(value: object) -> float | None:
-    """A time the record on disk holds, as a number, or None: the store checks only a row's task id, so a field may be
-    anything JSON holds (review round 1 of #212 Part 2: a `sent_at` that was no number raised out of the answer)."""
-    return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else None
+    """A time the record on disk holds, as a finite number, or None: the store checks only a row's task id, so a field
+    may be anything JSON holds (review round 1 of #212 Part 2: a `sent_at` that was no number raised out of the answer),
+    NaN and the infinities included (round 2, R2-2: a NaN `taken_at` made every age test False, and a check of unknown
+    age was judged lost)."""
+    if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value):
+        return float(value)
+    return None
 
 def _row_check(row: dict) -> SentCheck:
     """A task of ours read back from the record on disk (state.SentCheckStore), as evidence: no future; its terms, its
@@ -2051,7 +2062,8 @@ def _row_check(row: dict) -> SentCheck:
                      taken_at=_row_number(row.get("taken_at")))
 
 def _unreadable_row(row: dict) -> bool:
-    """A row whose times are there but are no numbers: the record says something this process cannot read."""
+    """A row whose times are there but are no finite numbers: the record says something this process cannot read (the
+    void stands down on one of its block request, and the stop counts it as the record's problem)."""
     return any(row.get(k) is not None and _row_number(row.get(k)) is None
                for k in ("sent_at", "ceiling_at", "taken_at"))
 

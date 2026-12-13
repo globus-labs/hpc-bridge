@@ -97,7 +97,17 @@ installed plugin only when that version changes); git tags mark releases.
     job id … The scheduler may have queued its job"), its words are never quoted as the scheduler's reply, and the
     probe gives it the plain verdict, unquoted (`runner._scheduler_refused`, `submit_answer`, `queued_cause`,
     `scheduler_ops._no_live_pilot`; proof the `killed` cases in `tests/test_spend_void.py`,
-    `tests/test_spend_void_log.py` and `test_a_receipt_or_an_exit_0_in_the_log_is_never_quoted_as_the_refusal`).
+    `tests/test_spend_void_log.py` and `test_a_receipt_or_an_exit_0_in_the_log_is_never_quoted_as_the_refusal`);
+  - (review round 2) round 1's conversion read a time that was no number as 0.0, and the stop shares it: an id-less
+    row (a submit written before the service answered with an id) whose `sent_at` was a word or a numeric string read
+    as sent at the epoch, was dropped as `unsent` on a fresh-user-endpoint endpoint, and the stop said `down`, spend
+    stopped, over a submit that may be queued → such a row is never adopted: it is the record's problem
+    (`warmth._our_checks`, `_unreadable_row`), so every stop answers `draining` ("cannot be trusted — a row on it holds
+    a time that is no finite number") until teardown_endpoint, as for a record that cannot be read; and a NaN or
+    infinite time (json reads the NaN literal) passed as a number, so a NaN `taken_at` made every age test False and a
+    check of unknown age was judged lost → a time must be finite (`_row_number`), so the void and the stop both stand
+    down on it (proof `test_a_stop_over_a_row_it_cannot_read_fails_closed_call_after_call` and the
+    `nan_taken_at` / `infinite_sent_at` cases in `tests/test_spend_void_log.py`).
 
   **Format change:** `UepEvidence` gains `life`, `PilotProbe` gains `refused`; the probe's refusal read prints one
   more row, `HPCB_LIFE <user endpoint> <line>`; a held block's durable cause may now read "its submit command was killed
