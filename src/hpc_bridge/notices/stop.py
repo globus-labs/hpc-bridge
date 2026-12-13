@@ -94,7 +94,8 @@ def _check_pending_notice(app: AppCtx, pending: Collection[SentCheck], *, releas
     teardown_endpoint does. `reason`: why the release itself was not confirmed, when it was not. `looked`: the stop also
     read the check's own user endpoint on the login node, and this is why that did not settle it."""
     what, plural = _check_words(pending, queue_word(app))
-    it, is_, its, stays = ("them", "are", "their", "stay") if plural else ("it", "is", "its", "stays")
+    they, it, is_, its, stays = (("they", "them", "are", "their", "stay") if plural else
+                                 ("it", "it", "is", "its", "stays"))
     where = "still queued or running" if any(c.what == "command" for c in pending) else "still queued"
     if unknown:  # not read: what the service would say is not known
         where, is_ = f"may {where.replace('still', 'still be')}", ""
@@ -104,11 +105,11 @@ def _check_pending_notice(app: AppCtx, pending: Collection[SentCheck], *, releas
     read = f" ({its} state could not be read from the service)" if unknown else ""
     waited = f" This stop waited {int(waited_s)} s for the endpoint to give {it} up." if waited_s >= 1 else ""
     if looked:  # the stop read the check's own user endpoint on the login node too: what kept that from settling it
-        waited += (f" hpc-bridge also looked on the login node and cannot rule out that {'they' if plural else 'it'} "
+        waited += (f" hpc-bridge also looked on the login node and cannot rule out that {they} "
                    f"can still start a block: {looked}.")
     if fresh:
         then = (" Call stop_endpoint again in about a minute: each call cancels what it finds and looks again. "
-                f"If {it} {stays} queued call after call, teardown_endpoint ends {it} (the user's call).")
+                f"If {they} {stays} queued call after call, teardown_endpoint ends {it} (the user's call).")
     else:
         then = (f" This endpoint was set up by an earlier hpc-bridge and keeps one compute user endpoint, which starts "
                 f"another block for a queued task after every cancel: stopping does not end {it}, only "

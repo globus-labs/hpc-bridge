@@ -5,6 +5,12 @@ installed plugin only when that version changes); git tags mark releases.
 
 ## Unreleased
 
+### Fixed
+- **A stop with several checks queued says "If they stay queued"** (`notices/stop.py` `_check_pending_notice`; proof
+  `test_a_stop_with_several_checks_queued_says_they_stay_queued` in `tests/test_notices_words.py`). Old → new: "If
+  them stay queued call after call, teardown_endpoint ends them" → "If they stay queued call after call,
+  teardown_endpoint ends them" (the single-check words, "If it stays queued", are unchanged).
+
 ### Added
 - **Queue awareness: the queue a facility keeps for short tests, and the scheduler's estimated start** (vault
   `Modules/queues.md`; `src/hpc_bridge/queues.py`, `catalog/entry.py`, `terms.py`, `notices/spend.py`, `server.py`,
