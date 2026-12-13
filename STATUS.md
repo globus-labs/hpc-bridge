@@ -45,10 +45,10 @@ connect to Crux
 
 | Way in | Checked | Result | What that proved |
 |---|---|---|---|
-| ALCF's own endpoint (no SSH) | 2026-12-12 | ✓ connects | attached to the facility's endpoint and let go |
+| ALCF's own endpoint (no SSH) | 2026-12-13 | ✓ connects | attached to the facility's endpoint and let go |
 | ALCF's own endpoint (no SSH) | 2026-12-12 | ✓ runs | started a small billed block, ran a command on a compute node, and the scheduler's own record of its cost stayed within what hpc-bridge said it could cost (0.0759 node-hours) |
-| your own endpoint over SSH | 2026-12-12 | ✕ connects failed | the check failed (connect: answered failed) |
-| your own endpoint over SSH | 2026-12-12 | ✕ runs failed | the check failed (connect: not up within 15 min) |
+| your own endpoint over SSH | 2026-12-13 | ✓ connects | set up on a login node, ran commands there, left nothing running |
+| your own endpoint over SSH | 2026-12-13 | ✓ runs | started a small billed block, ran a command on a compute node, and the scheduler's own record of its cost stayed within what hpc-bridge said it could cost (0.0128 node-hours) |
 
 **Try it.** Ask your agent:
 
