@@ -18,7 +18,8 @@ cleared. `ShapeRuntime.switch.terms` / `switch.reap_terms` are `(partition, acco
 
 **ShapeRuntime's groups (code review 2026-12).** The fields that are set and cleared together are small records, so
 each is reset in one line:
-- `block` (`Block`): the current block's liveness (`warm_confirmed_at`), age (`since`), scheduler `job`,
+- `block` (`Block`): the current block's liveness (`warm_confirmed_at`), age (`since`), its job's start as the
+  scheduler reports it where the check read one (`scheduler_start`: its age and spend clock count from it), scheduler `job`,
   `last_proof_at`, `clock_stopped_at` and cold-start grace clock (`cold_since`, once `ShapeRuntime.provisioning_since`).
   A reap ([[warmth]] `_mark_reaped`), a rejected submission (`_void_rejected`) and a switch (`_repoint`) set
   `rt.block = Block()`; `_void_warm` clears `block.warm_confirmed_at` alone, since a failed dispatch or check keeps the

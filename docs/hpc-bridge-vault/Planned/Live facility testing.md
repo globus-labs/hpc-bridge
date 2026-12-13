@@ -216,7 +216,8 @@ sweep):
   understate the bill. Above it, a FAILED result naming both, `runs: spend understated (worst <W> < bill <B> <unit>)`
   (a product bug: L8). Not read: `"unknown"`, with the reason; an error reading it: FAILED, `runs: bill not read
   (<error class>)` (L44). hpc-bridge's session meter is still measured — its figure on the stop's answer (node-hours,
-  from the worker's first answer to the release; on a facility route to the latest end the stop named for the block
+  from the block's job's start where hpc-bridge read it, else the worker's first answer — `Billed.meter_from`, said
+  in the local detail — to the release; on a facility route to the latest end the stop named for the block
   it left, `LeftBlock.until`, which the stop banks into the session's spend), priced at the terms' own rate (worst case
   ÷ `max_node_hours`) — and published beside the bill (`meter`, and `gap` = meter − bill), never deciding anything.
   Until 2026-12-13 the runner added that facility tail to the stop's figure a second time (`left_bound_h`): sweep 1

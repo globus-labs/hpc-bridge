@@ -954,3 +954,48 @@ def test_left_entries_dedupe_by_job_and_by_partition():
     assert [(b.endpoint_id, b.job, b.partition, b.kind) for b in app.left_blocks] == [
         ("e", "1", "b", "block"), ("e", None, "a", "block"), ("e", None, "b", "check"), ("e", None, "a", "check"),
         ("f", "1", "a", "block")]
+
+
+# --- the bill from the job's start (the billed sweeps of 2026-12-12): never past the walltime, never twice ---------
+
+
+def _read_end(clock, left_s: float, job="100") -> CanaryResult:
+    """A check answered now whose read from inside the block found `left_s` of its walltime left."""
+    return CanaryResult(ok=True, worker_host="c1", worker_python="3.12.3", worker_dill="0.3.9", worker_job=job,
+                        worker_user="hpcbmep", answered_at=clock[0], worker_remaining_s=left_s)
+
+
+async def test_a_left_block_counted_from_its_jobs_start_is_counted_to_that_starts_walltime(monkeypatch, clock):
+    """The clock from the job's start, and the block's walltime from the same start: a facility stop with the idle
+    window unknown banks it to that walltime's end, so the figure is the walltime — the most the terms said it could
+    cost — never the walltime plus the start-up (the end counted from the first answer, the clock from the start)."""
+    t0 = clock[0]
+    app, _runner = await _attached(monkeypatch, canary=_read_end(clock, 7200 - 40))
+    app.facility.max_idletime_s = None
+    app.charge_factor = 1.0
+    await _ensure_endpoint_up(app, shape="compute", confirm_spend=True)
+    rt = app.shapes["compute"]
+    assert rt.block.scheduler_start is not None and rt.block.since == rt.warm_since < t0 - 40
+    clock[0] = t0 + 10
+    res = await _stop_endpoint(app)
+    assert res.status == "draining" and app.left_blocks[-1].until == pytest.approx(rt.block.since + 7200)
+    assert _billed_s(app) == pytest.approx(7200, abs=0.01)
+
+
+async def test_a_job_met_again_is_not_counted_again_from_its_start(monkeypatch, clock):
+    """A stop banks the block to its latest end; the same job confirmed again later bills from that confirmation's
+    answer, never from its job's start again — that span is counted already (`AppCtx.billed_to`, the stop's bank)."""
+    t0 = clock[0]
+    app, runner = await _attached(monkeypatch, canary=_read_end(clock, 7200 - 40))
+    app.charge_factor = 1.0
+    await _ensure_endpoint_up(app, shape="compute", confirm_spend=True)
+    started = app.shapes["compute"].block.since
+    clock[0] = t0 + 10
+    await _stop_endpoint(app)
+    banked = _billed_s(app)
+    clock[0] = t0 + 30
+    runner._canary = _read_end(clock, 7200 - 40 - 30)   # the SAME job answers the new confirmation
+    assert (await _ensure_endpoint_up(app, shape="compute", confirm_spend=True)).status == "up"
+    rt = app.shapes["compute"]
+    assert rt.warm_since == t0 + 30 and rt.block.since == started   # it keeps its age, and bills from this answer
+    assert _billed_s(app) == pytest.approx(banked, abs=0.01)

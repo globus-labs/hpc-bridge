@@ -2734,6 +2734,26 @@ async def test_a_facility_blocks_meter_counts_the_time_its_stop_left_once(monkey
     assert meter <= worst
 
 
+def test_the_reconciliation_says_where_the_meter_counted_the_block_from(tmp_path):
+    """The meter starts at the block's job's start where hpc-bridge read it, else at its worker's first answer (the
+    start-up before it then in the bill alone): the local detail and record say which (`Billed.meter_from`, read
+    before a stop drops the shape)."""
+    from hpc_bridge.context import Block as Held
+
+    r = _runs()
+    acct = r.parse_accounting("slurm", "77654321", SACCT_DONE)
+    for held, said in ((Held(since=1.0, scheduler_start=1.0), "the job's start"),
+                       (Held(since=1.0), "the worker's first answer"), (Held(), None)):
+        app = types.SimpleNamespace(shapes={"compute": types.SimpleNamespace(block=held)})
+        assert r.Billed().meter_from(app) == said
+        o, led = _blocked(r, tmp_path, hpcb=0.03)
+        o.later.meter_from = said
+        o = r.settle(o, acct, "", led)
+        assert o.raw["reconciliation"]["meter_from"] == said
+        assert (f"hpc-bridge's meter 0.03 SU (counted from {said})" in o.detail) is (said is not None), o.detail
+    assert r.Billed().meter_from(types.SimpleNamespace(shapes={})) is None
+
+
 def test_the_allow_list_takes_the_runs_fields_strictly():
     p = _public()
     ok = _res("pass", reason=p.PASS_RUNS, spend=0.0312,
@@ -2920,6 +2940,9 @@ class _FakeBilled:
 
     def left_end_named(self, app, job):
         return True
+
+    def meter_from(self, app):
+        return "the job's start"
 
     def gpu_weight(self, app, queue):
         return None

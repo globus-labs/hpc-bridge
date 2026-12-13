@@ -537,3 +537,43 @@ async def test_c3_a_set_aside_answer_dates_only_the_check_asked_right_after_it(m
     later.resolve(_ShellRes(_canary_out("112")))
     got = await r.canary(timeout=0.05)
     assert got.ok and got.worker_job == "112" and got.up_since is None   # it said up since an hour ago
+
+
+# ---- the bill starts at the job's start, where the check read it (the billed sweeps of 2026-12-12) --------------------
+
+def _read_end(left_s: float | None, at: float) -> CanaryResult:
+    """A check answered at `at` whose read from inside the block found `left_s` of its walltime left (None: not read)."""
+    return CanaryResult(ok=True, worker_host="c1", worker_python="3.12", worker_dill="0.3.9", worker_job="112",
+                        answered_at=at, worker_remaining_s=left_s)
+
+
+async def test_the_bill_starts_at_the_jobs_start_as_the_scheduler_reports_it():
+    """Red on f0d38fd: the clock started at the worker's first answer, so the meter read the scheduler's bill short by
+    the block's start-up on every personal route of the sweeps of 2026-12-12 (Aurora 0.012 node-hours against a bill
+    of 0.027, Perlmutter 0.011 against 0.028). The check already reads the block's end from inside it (its remaining
+    walltime: SLURM_JOB_END_TIME, `squeue %L`, PBS stime + walltime), so the job's start is that end less the
+    walltime: the bill starts there — a few seconds early (`warmth._START_SLACK_S`), never late — and so does the
+    block's age, so its walltime ends where the scheduler's does."""
+    now = time.monotonic()
+    app = _app(_FakeRunner("fake-eid", _Res(0, "ok", ""), canary_result=_read_end(1800.0 - 40.0, now)), factor=1.0)
+    up = await _ensure_endpoint_up(app, confirm_spend=True, walltime="00:30:00")
+    rt = app.shapes["compute"]
+    assert up.status == "up"
+    assert now - 40.0 - 10.0 <= rt.warm_since <= now - 40.0, rt.warm_since - now   # from the job's start, early
+    assert rt.block.since == rt.warm_since == rt.block.scheduler_start             # its walltime counts from there
+    assert up.session_spend >= 40.0 / 3600
+    assert "session_spend counts this block from its job's start." in up.notice, up.notice
+
+
+@pytest.mark.parametrize("left_s", [None, 1800.0 + 60.0, -5.0])
+async def test_with_no_start_read_the_bill_starts_at_the_first_answer_and_says_so(left_s):
+    """No remaining walltime in the answer, or one the walltime asked for cannot hold (the job's own limit is another:
+    counted back from it, the clock would start late): the bill starts at the worker's first answer, as before, and the
+    answer says the start-up before it is not counted."""
+    now = time.monotonic()
+    app = _app(_FakeRunner("fake-eid", _Res(0, "ok", ""), canary_result=_read_end(left_s, now)), factor=1.0)
+    up = await _ensure_endpoint_up(app, confirm_spend=True, walltime="00:30:00")
+    rt = app.shapes["compute"]
+    assert up.status == "up" and rt.warm_since == rt.block.since == pytest.approx(now)
+    assert "session_spend counts this block from its worker's first answer" in up.notice, up.notice
+    assert rt.block.scheduler_start is None

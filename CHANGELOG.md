@@ -6,6 +6,24 @@ installed plugin only when that version changes); git tags mark releases.
 ## Unreleased
 
 ### Fixed
+- **session_spend counts a block from its job's start, where hpc-bridge read it — not from the worker's first
+  answer** (`warmth._scheduler_start`, `_provision`, `context.Block.scheduler_start`, `notices/block.py`
+  `_spend_clock_note`, `live/runs.py` `Billed.meter_from`; proof
+  `test_the_bill_starts_at_the_jobs_start_as_the_scheduler_reports_it` and
+  `test_with_no_start_read_the_bill_starts_at_the_first_answer_and_says_so` in `tests/test_session_spend.py`, red on
+  f0d38fd; guards in `tests/test_mep_stop_names_block.py`). Old → new: the clock started at the worker's first
+  answer while the scheduler bills from the job's start, so the meter read under the bill by the block's start-up on
+  every personal route of the billed sweeps of 2026-12-12 (Aurora 0.012
+  node-hours against 0.027, Perlmutter 0.011 against 0.028) → the check that first confirms a block already reads
+  its end from inside it (its remaining walltime: SLURM_JOB_END_TIME, `squeue %L`, PBS stime + walltime), so the
+  clock and the block's age start at that end less the walltime, a few seconds early (`_START_SLACK_S`), never late
+  but by the answer's time in transit; no new remote call, and only durations, never the scheduler's clock against
+  this machine's. Its walltime then ends where the scheduler's does, so a facility block banked to it still counts
+  its walltime at most. A job met again (a switch back, a stop) is never counted again from its start. With no end
+  read, or one the walltime cannot hold, the clock starts at the first answer as before. The answer that reports a
+  billed block up says which ("session_spend counts this block from its job's start." / "… from its worker's first
+  answer, so the bill can be higher by its start-up"), the task-bound words say from where they count, and the live
+  runner's local detail says where the meter counted from.
 - **The live runner counts a facility block's left time once: its meter no longer reads twice the walltime**
   (`live/runs.py` `_hpcb`, `Billed.left_end_named`; proof
   `test_a_facility_blocks_meter_counts_the_time_its_stop_left_once` in `tests/test_live_runner.py`, red on f0d38fd

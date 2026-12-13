@@ -86,6 +86,7 @@ from .notices.outcomes import _with_submission_notice
 from .notices.phrases import personal_route_pointer
 from .notices.spend import _spend_floor_guidance, _terms_line
 from .runner import (
+    CANARY_READS_S,
     CanaryResult,
     GlobusRunner,
     _no_account_failure,
@@ -903,6 +904,27 @@ def _first_proof_at(answer: CanaryResult, now: float) -> float:
     runner set aside unread as stale (`up_since`)."""
     return min([now, *(t for t in (answer.answered_at, answer.up_since) if t)])
 
+# How long before its answer arrives a check may have read the block's end (runner._CANARY_CMD): it reads its own clock
+# in whole seconds (1 s), then its scheduler and GPU reads run, capped together at CANARY_READS_S (plus a KILL's
+# second). A start counted back from that read is put this much earlier, so it is never later than the scheduler's but
+# by the answer's own time in transit.
+_START_SLACK_S = CANARY_READS_S + 2.0
+
+def _scheduler_start(answer: CanaryResult, uec: dict) -> float | None:
+    """When the block's scheduler job started, as the scheduler reports it, on this machine's monotonic clock: what the
+    scheduler bills from. The check reads the block's end from inside it (`worker_remaining_s`: SLURM_JOB_END_TIME,
+    `squeue %L`, PBS stime + walltime — the job's start plus its time limit; session_shell.REMAINING_SH), so its start
+    is that end less the walltime, counted back from when the answer arrived, less _START_SLACK_S. Only durations
+    enter it (the time left, the walltime): never the scheduler's wall clock against this machine's. None when it is
+    not known — the check read no end, the config names no walltime, or the time left does not fit in it (the job's
+    limit is not the walltime asked for, such as a facility template's own: counted back from it, the start would be
+    late)."""
+    wall = _parse_hhmmss(uec.get("walltime"))
+    left, at = answer.worker_remaining_s, answer.answered_at
+    if not wall or left is None or at is None or not 0 <= left <= wall:
+        return None
+    return at + left - wall - _START_SLACK_S
+
 def _saw_job(app: AppCtx, job: str | None, at: float) -> None:
     """Scheduler job `job` was proven up at `at` (a check or a command reported it): remember the first such time on
     this endpoint, never a later one."""
@@ -937,7 +959,9 @@ def _answering_block_since(app: AppCtx, rt: ShapeRuntime, job: str | None, now: 
         if old is not None and old_job == job:
             ages.append(old)
         wall = _parse_hhmmss(rt.user_endpoint_config.get("walltime"))
-        if wall and now - min(ages) > wall + _REQUEUE_GRACE_S:  # requeued: this proof is its new first one
+        # (+ _START_SLACK_S: an age read from the scheduler is dated up to that much early, and a job at its hard end
+        # is still never taken for a requeued one)
+        if wall and now - min(ages) > wall + _REQUEUE_GRACE_S + _START_SLACK_S:  # requeued: its new first proof
             app.job_seen_since[(app.state.endpoint_id, job)] = now
             return now
         return min(ages)
@@ -1149,18 +1173,31 @@ async def _provision(
         now = time.monotonic()  # dated by its answer: a cached one may be older than this call
         answered = min(now, answer.answered_at) if answer is not None and answer.answered_at else now
         since = _answering_block_since(app, rt, job, answered)   # a requeue is judged by THIS answer's own time
+        # A job this answer is the first proof of — not one met again (a switch back, a stop, a presumed release),
+        # whose earlier span a bank has counted — started when the scheduler says, where the check read it: its bill
+        # and its age count from there (the billed sweeps of 2026-12-12: from the first answer, every personal route's
+        # meter read under its bill by the block's start-up). Else from this answer, as before.
+        began = (_scheduler_start(answer, rt.user_endpoint_config)
+                 if answer is not None and since >= _first_proof_at(answer, now) else None)
         if clock_was_off and rt.warm_since is not None:
             # the bill starts at the block's earliest proof, not at this call that read it (the modelling review of
             # 2026-12, M2 C3): this answer's own time (a cached one is up to the runner's freshness window old), or an
             # earlier answer of the same job set aside as stale — never one from before the block started (a requeue
             # since: review round 1, the old run's stamp had dated the requeued run past its walltime at once)
             up = answer.up_since if answer is not None else None
-            rt.warm_since = min(rt.warm_since, up if up is not None and up >= since else answered)
+            first = up if up is not None and up >= since else answered
+            rt.warm_since = min(rt.warm_since, first if began is None else min(first, began))
         if (rt.presumed.since is not None and since == rt.presumed.since
                 and rt.presumed.billed_until is not None):
             rt.warm_since = rt.presumed.billed_until  # the presumed block lived on: its spend clock continues
+        if began is not None and began < since:
+            # its walltime ends where the scheduler's does, so a bank to it never counts past the walltime; a job met
+            # again later keeps this age
+            since = began
+            if job is not None:
+                app.job_seen_since[(app.state.endpoint_id, job)] = began
         _take_left(app, rt, job)  # names only: a block a facility stop left is this one, or gone (#178)
-        rt.block.since, rt.block.job = since, job
+        rt.block.since, rt.block.job, rt.block.scheduler_start = since, job, began
         earlier.record_up(app, rt, job, since)  # its job on the record: a later server checks it with the scheduler
         # the pilot the probes were about is this block now: a later re-bind names the block, never that pilot as queued
         if rt.pilots is not None:
