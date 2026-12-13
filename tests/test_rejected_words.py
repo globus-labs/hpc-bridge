@@ -143,7 +143,7 @@ def test_the_check_keeps_the_schedulers_reply_its_diagnosis_cuts():
     assert len(c.error) == 600 and LINE2 not in c.error            # the cut the live notice was built from
     assert c.submit.words == WORDS                                  # both lines, whitespace-normalised
     assert _failed_canary(PBS).submit.words == "qsub: Unknown queue"
-    assert _failed_canary(SILENT).submit == ("1", False, None) and _failed_canary(TIMED_OUT).submit is None
+    assert _failed_canary(SILENT).submit == ("1", False, None, False) and _failed_canary(TIMED_OUT).submit is None
 
 
 async def test_ensure_endpoint_up_quotes_the_reply_as_the_facilitys_report_and_asks_the_user(monkeypatch):
@@ -208,6 +208,7 @@ async def test_a_submit_that_exited_0_is_never_quoted_as_the_refusal(monkeypatch
     res = await _ensure_endpoint_up(app, partition="debug", confirm_spend=True)
     assert "the submit command exited 0, and parsl read no job id from what it printed" in res.notice
     assert "12345" not in res.notice
+    assert res.status == "provisioning" and "REJECTED" not in res.notice   # held, never voided (#212)
 
 
 async def test_a_site_banner_neither_hides_nor_crowds_out_the_reason(monkeypatch):

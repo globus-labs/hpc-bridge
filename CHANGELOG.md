@@ -5,6 +5,26 @@ installed plugin only when that version changes); git tags mark releases.
 
 ## Unreleased
 
+### Fixed
+- **A block submit that exited 0, or printed a job receipt, no longer voids the spend confirmation: its job may exist**
+  (#212's "Also" part; vault `Modules/warmth.md`, `runner.md`, `notices.md`, `server.md`, `context.md`;
+  `runner.SubmitAnswer`, `warmth._job_may_exist`, `_confirm_worker`, `server._cold_verdict`,
+  `notices.block._not_submitted_notice`; proof `tests/test_spend_void.py`). #271 fixed the words ("may have queued its
+  job … it may be billing"), but every parsl block-start failure still went down the rejection path. Old → new:
+  - the answer was `down`, the confirmation was voided, a `Rejection` was recorded and the block request's durable
+    record was closed — so a restarted server would not name a job that may exist, and the next poll after a yes on
+    the same terms sent a check that started the user endpoint again and submitted another job → the confirmation,
+    the block's identity and its record stand for that job; the answer stays `provisioning` (run_shell's command
+    fails), saying it may be queued and billing, that no further check is sent on it (another would submit another
+    job), and that stop_endpoint releases it and ends the confirmation, a block after that needing the user's yes
+    again; no poll, `confirm_spend=True` included, sends a check while it is held (`Block.may_be_queued`);
+  - a job receipt with a non-zero exit (a site's sbatch wrapper failing after the submit; a bare `--parsable` id on
+    either stream) read as "the scheduler REJECTED the block submission … nothing is queued and it bills nothing" →
+    it is no refusal of these terms (`_scheduler_refused`, by the `_RECEIPT` rule `scheduler_ops._submission_refused`
+    uses) and is held the same way, said as "the submit command printed a job receipt and exited 1".
+
+  **Format change:** `SubmitAnswer` gains a fourth field, `receipt`, and `Block` gains `may_be_queued`.
+
 ### Added
 - **Queue awareness: the queue a facility keeps for short tests, and the scheduler's estimated start** (vault
   `Modules/queues.md`; `src/hpc_bridge/queues.py`, `catalog/entry.py`, `terms.py`, `notices/spend.py`, `server.py`,

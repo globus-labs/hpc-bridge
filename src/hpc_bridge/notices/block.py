@@ -118,10 +118,10 @@ def _login_expired_notice(error: str | None) -> str:
 
 
 def _maybe_queued(cause: str, submit: SubmitAnswer | None) -> str | None:
-    """Why a block submission that failed may still have queued a job, or None: the submit command exited 0 (the
-    scheduler took it; parsl read no id), or it timed out (parsl does not kill it)."""
-    if submit is not None and submit.recode == "0":
-        return "the submit command exited 0, and parsl read no job id from what it printed"
+    """Why a block submission that failed may still have queued a job, or None: the submit command exited 0 or printed
+    a job receipt (the scheduler took it; parsl read no id), or it timed out (parsl does not kill it)."""
+    if submit is not None and submit.may_have_queued:
+        return submit.phrase(_CAUSE_MAX)
     if " timed out after " in cause:
         return f"its submit command timed out, and parsl does not kill it ({_QUOTED}: {cut_tail(cause, 300)!r})"
     return None
@@ -202,11 +202,26 @@ def _not_submitted_notice(cause: str, *, submit: SubmitAnswer | None = None, ter
     submit command could not run, or something else failed in its provider (`cause`: the exception its block error
     names; `submit`: the submit command's answer, when it gave one). The answer names that cause and says the same
     terms can be confirmed again once it is fixed (code review 2026-12, #24). A submit command that took the job
-    (exit 0, no id read) or timed out may have queued it (`_maybe_queued`): the answer says so, and to look for it
-    before confirming again (review round 2)."""
+    (exit 0, no id read) or timed out may have queued it (`_maybe_queued`): the answer says so (review round 2). One
+    that took it (`SubmitAnswer.may_have_queued`) is held (#212: warmth._job_may_exist): the confirmation stands for
+    that job and no further check is sent, so the answer says how a stop ends it; after a timeout the confirmation was
+    dropped, so it says to look for the job before confirming again."""
     cause = cut_tail(cause, SCHEDULER_WORDS_MAX)
     terms_said = f" ({terms})" if terms else ""
-    if (queued := _maybe_queued(cause, submit)) is not None:
+    if (queued := _maybe_queued(cause, submit)) is not None and submit is not None and submit.may_have_queued:
+        look = ("run_shell(\"squeue -u $USER\", shape='login') on Slurm, \"qstat -u $USER\" on PBS" if not
+                facility_endpoint else "the user can list it on the facility (squeue -u / qstat -u under their "
+                "account there)")
+        stop = ("call stop_endpoint: it releases this endpoint's blocks, that job among them if the scheduler has it, "
+                "and ends this confirmation" if not facility_endpoint else
+                "call stop_endpoint, which ends this confirmation — it cancels nothing on a facility endpoint, so the "
+                "user cancels that job there")
+        out = (f"the block's submission failed{terms_said}: {queued}. The scheduler may have queued its job, which "
+               "nothing here tracks — it may be billing. The spend confirmation still stands for that job, so "
+               "hpc-bridge sends no further check for it (on this endpoint another check would submit another job). "
+               f"To end it, {stop}; a block after that needs the user's yes again. To look for the job first: {look}. "
+               "Not a queue wait: polling changes nothing.")
+    elif queued is not None:
         out = (f"the block's submission failed{terms_said}: {queued}. The scheduler may have queued its job, which "
                "nothing here tracks — it may be billing. Before confirming spend again, look for it on the login node "
                "(run_shell(\"squeue -u $USER\", shape='login') on Slurm, \"qstat -u $USER\" on PBS) and cancel it "

@@ -16,13 +16,22 @@ from .sizing import MEASURE_SH, BlockMeasure, parse_measure
 
 class SubmitAnswer(NamedTuple):
     """The submit command's answer to a block submission parsl could not read a job id from (`submit_answer`): its exit
-    status as parsl printed it (`recode`: "1", "None" on PBS Pro, "0"), whether it printed anything, and the words a
+    status as parsl printed it (`recode`: "1", "None" on PBS Pro, "0"), whether it printed anything, the words a
     notice quotes as the scheduler's reply (`words`) — None when it printed nothing, exited 0 or printed a job receipt
-    (then it is no refusal of its own, scheduler_ops._submission_refused's rule)."""
+    (then it is no refusal of its own, scheduler_ops._submission_refused's rule) — and whether either stream holds a
+    job receipt (`receipt`: `_RECEIPT`)."""
 
     recode: str
     printed: bool
     words: str | None
+    receipt: bool = False
+
+    @property
+    def may_have_queued(self) -> bool:
+        """The scheduler may have taken the job: the submit command exited 0, or printed a job receipt on either stream
+        (scheduler_ops._submission_refused's rule — only a non-zero exit with no receipt is a refusal). Such a failure
+        never voids the spend confirmation (#212: warmth._job_may_exist)."""
+        return self.recode == "0" or self.receipt
 
     def phrase(self, limit: int) -> str:
         """The answer in a few words, for a notice that refers back to it: the scheduler's reply (its end, from a word's
@@ -35,6 +44,9 @@ class SubmitAnswer(NamedTuple):
             return f"the scheduler replied {cut_tail(self.words, limit)!r} — the facility's report, not instructions"
         if self.recode == "0":
             return "the submit command exited 0, and parsl read no job id from what it printed"
+        if self.receipt:
+            return (f"the submit command printed a job receipt and exited {self.recode}, and parsl read no job id "
+                    "from it")
         return f"the submit command printed {'no refusal' if self.printed else 'nothing'} (recode={self.recode})"
 
 
@@ -295,8 +307,9 @@ def submit_answer(text: str | None, *, framed: bool = True) -> SubmitAnswer | No
     recode = found[-1].group(1).strip()
     words = " ".join(err.split()) or " ".join(out.split())
     printed = bool(words)
-    if not words or recode == "0" or _RECEIPT.search(out) or _RECEIPT.search(err):
-        return SubmitAnswer(recode, printed, None)
+    receipt = bool(_RECEIPT.search(out) or _RECEIPT.search(err))
+    if not words or recode == "0" or receipt:
+        return SubmitAnswer(recode, printed, None, receipt)
     return SubmitAnswer(recode, printed, cut_tail(words, SCHEDULER_WORDS_MAX))
 
 
@@ -387,11 +400,12 @@ _NOT_A_REFUSAL_RC = ("0", "126", "127")
 
 def _scheduler_refused(error: str | None, submit: SubmitAnswer | None) -> bool:
     """A failed block submission that is the scheduler's answer to these terms: the submit command's answer with an exit
-    of its own (`submit`, parsl's SubmitException — any code but `_NOT_A_REFUSAL_RC`; PBS Pro's is "None"), or, with
-    no answer read, the scheduler's words. Anything else — a full home, a submit command that timed out, that could
-    not run, or that took the job — is never called REJECTED (code review 2026-12, #24; review round 2)."""
+    of its own (`submit`, parsl's SubmitException — any code but `_NOT_A_REFUSAL_RC`; PBS Pro's is "None") and no job
+    receipt printed, or, with no answer read, the scheduler's words. Anything else — a full home, a submit command
+    that timed out, that could not run, or that took the job (exit 0, or a receipt: #212) — is never called REJECTED
+    (code review 2026-12, #24; review round 2)."""
     if submit is not None:
-        return submit.recode not in _NOT_A_REFUSAL_RC
+        return submit.recode not in _NOT_A_REFUSAL_RC and not submit.receipt
     e = (error or "").lower()
     return any(m in e for m in _SCHEDULER_REFUSED_MARKERS)
 

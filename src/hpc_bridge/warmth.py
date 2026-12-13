@@ -486,7 +486,8 @@ def _single_block(rt: ShapeRuntime) -> bool:
 
 def _terminal_failure(rt: ShapeRuntime) -> bool:
     """The last failed check is a terminal verdict, which the tools report as `down` (or a failed run_shell): the
-    scheduler rejected a block submission, the identity has no account, or the conflict streak hit its limit. A
+    scheduler rejected a block submission, the identity has no account, or the conflict streak hit its limit — or a
+    submission whose job may have been queued (`_job_may_exist`), which they report as a held `provisioning`. A
     rejection is terminal whatever the block count: it reaches our check only through parsl's block-error handler
     (`set_bad_state_and_fail_all`), which needs every block that user endpoint ever had to be FAILED or MISSING (its
     threshold is max(1, init_blocks)) — so no block of it is still up, and none will be started (`_void_rejected`)."""
@@ -508,6 +509,10 @@ async def _confirm_worker(app: AppCtx, shape: str, *, force: bool) -> BlockState
     the round-trip so an interactive burst doesn't pay it on every call."""
     rt = _shape_runtime(app, shape)
     if rt.no_account:  # terminal for this identity: no canary, no runner rebuild — keep last_canary as the evidence
+        return "provisioning"
+    if rt.block.may_be_queued is not None:
+        # its submit may have queued a job the confirmation still stands for (#212): no canary and no runner rebuild —
+        # the user endpoint gave our check up, so another check would start it again and submit another job
         return "provisioning"
     # A block confirmed warm and not since found gone. Its identity (`rt.block`) survives a failed dispatch,
     # a runner rebuild and a check that failed with an error, which void warm_confirmed_at, so the next answer is
@@ -1167,7 +1172,9 @@ async def _provision(
             rt.pilots = rt.pilots.without({rt.pilots.subject, job})
     if block == "warm":
         _forget_presumed(rt)
-    if checked and block != "warm" and _rejected_now(rt):  # this call's check: the scheduler refused the submission
+    if checked and block != "warm" and _job_may_exist(rt):  # its job may be queued: held, never voided (#212)
+        rt.block.may_be_queued = rt.last_canary
+    elif checked and block != "warm" and _rejected_now(rt):  # this call's check: the scheduler refused the submission
         _void_rejected(app, rt)
     if rt.reap.why is not None and not rt.reap.told:  # the check just found the block gone (_confirm_worker)
         rt.reap.told = True
@@ -1377,9 +1384,21 @@ def _stale_size(app: AppCtx, rt: ShapeRuntime) -> str | None:
 def _rejected_now(rt: ShapeRuntime) -> bool:
     """The check just made (the last one) failed because the scheduler REJECTED the block's submission, on a billed
     shape whose spend was confirmed: a terminal verdict (`_terminal_failure`) for every block of that user endpoint,
-    whatever its block count — the rejection reaches us only once all of them have failed."""
+    whatever its block count — the rejection reaches us only once all of them have failed. Never a submit that may
+    have queued its job (`_job_may_exist`)."""
     c = rt.last_canary
-    return c is not None and not c.ok and _submit_rejected(c.error) and _billable(rt) and rt.spend_confirmed
+    return (c is not None and not c.ok and _submit_rejected(c.error) and _billable(rt) and rt.spend_confirmed
+            and not (c.submit is not None and c.submit.may_have_queued))
+
+def _job_may_exist(rt: ShapeRuntime) -> bool:
+    """The check just made failed on a block submission whose submit command may have queued its job — it exited 0, or
+    printed a job receipt on either stream (runner.SubmitAnswer.may_have_queued; scheduler_ops._submission_refused's
+    rule) — on a billed shape whose spend was confirmed (#212). Never voided as a rejection is: the confirmation, the
+    block's identity and its durable record stand for that job; `_provision` holds the block (`Block.may_be_queued`),
+    so no further check is sent on it, and the answers stay `provisioning` (server._cold_verdict)."""
+    c = rt.last_canary
+    return (c is not None and not c.ok and _submit_rejected(c.error) and c.submit is not None
+            and c.submit.may_have_queued and _billable(rt) and rt.spend_confirmed)
 
 def _void_rejected(app: AppCtx, rt: ShapeRuntime) -> None:
     """The scheduler REJECTED the block's submission (`_rejected_now`): no job id was issued, so no block was created
