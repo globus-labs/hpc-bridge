@@ -27,7 +27,7 @@ from .context import AppCtx, _has_login_shape
 from .facility.endpoint_venv import WORKER_SAID
 from .facility.remote import BLOCK_REQUEST_LOG, block_number
 from .models import UUID, ShellOutcome, Submission
-from .runner import _RECEIPT, SubmitAnswer, block_error, cut_tail, submit_answer
+from .runner import _RECEIPT, SubmitAnswer, _scheduler_refused, block_error, cut_tail, submit_answer
 
 LoginRunner = Callable[[str], Awaitable[ShellOutcome]]
 
@@ -322,14 +322,16 @@ def _user_endpoint_logs(app: AppCtx | None, block: object = None, eid: str | Non
 # last start is that user endpoint starting again): every endpoint_setup line and every "Endpoint begins" starts a new
 # life and forgets what an earlier one logged, so a life that started and has not failed quotes nothing. It is printed
 # as `HPCB_REFUSED <line>` rows for that life's LAST such error (the newest block's), and only when the log names the
-# probed block request exactly (BLOCK_REQUEST_LOG). A log that names it also prints `HPCB_BREQ <its user endpoint> <n>`
-# (its directory's id, a UUID only), whether or not it failed: so the probe knows THIS request's user endpoint even
-# before it has a pilot listed (the lookup, `_request_cmd`, reads only the listed pilots' ones) — one line, after the
-# rows, however many user endpoint directories there are.
+# probed block request exactly (BLOCK_REQUEST_LOG), after one `HPCB_LIFE <its user endpoint> <line>` row: the line that
+# life starts on (its last endpoint_setup line or "Endpoint begins", whichever is later), so a reader can tie the
+# refusal to the very life the stop's evidence judged (`_life_refusal`: its `start`). A log that names it also prints
+# `HPCB_BREQ <its user endpoint> <n>` (its directory's id, a UUID only), whether or not it failed: so the probe knows
+# THIS request's user endpoint even before it has a pilot listed (the lookup, `_request_cmd`, reads only the listed
+# pilots' ones) — one line, after the rows, however many user endpoint directories there are.
 _REFUSAL_AWK = (
     # keep(x): the last 11 lines in c[1..k] (d: some were left out); blank lines count only before a line that is not
     "function keep(x,j){if(k==11){for(j=1;j<11;j++)c[j]=c[j+1];d=1}else k++;c[k]=x} "
-    "function life(){h=\"\";k=0;d=0;b=0;on=0;bad=0} "
+    "function life(){h=\"\";k=0;d=0;b=0;on=0;bad=0;st=FNR} "
     "FNR==1{u=FILENAME; sub(/\\/endpoint\\.log$/,\"\",u); sub(/.*\\/uep\\.[^\\/]*\\./,\"\",u)} "
     "index($0,p){life();if(substr($0,index($0,p)+length(p))==n)hit=1;next} "
     "index($0,s)==1{life();next} "
@@ -340,7 +342,8 @@ _REFUSAL_AWK = (
     "on&&/^[ \\t]*$/{b++;next} "
     "on{l=length($0)>400?substr($0,length($0)-399):$0;gsub(/[\\r\\v\\f]/,\" \",l);for(;b>0;b--)keep(\"\");keep(l)} "
     "END{if(hit&&length(u)==36&&u ~ /^[0-9A-Fa-f-]+$/)print \"HPCB_BREQ \"u\" \"n; "
-    "if(hit&&h!=\"\"){print \"HPCB_REFUSED \"h;if(d)print \"HPCB_REFUSED ...\";"
+    "if(hit&&h!=\"\"){if(length(u)==36&&u ~ /^[0-9A-Fa-f-]+$/)print \"HPCB_LIFE \"u\" \"st;"
+    "print \"HPCB_REFUSED \"h;if(d)print \"HPCB_REFUSED ...\";"
     "for(j=1;j<=k;j++)print \"HPCB_REFUSED \"c[j]}}"
 )
 
@@ -370,6 +373,18 @@ def _refused_answer(stdout: str) -> SubmitAnswer | None:
     (runner.submit_answer on the logged error), or None. Lines are split on "\n" only, as the login node wrote them."""
     rows = _refused_rows(stdout)
     return submit_answer(rows, framed=False) if rows else None
+
+
+def _logged_refusal(stdout: str) -> SubmitAnswer | None:
+    """The logged answer (`_refused_answer`) when it is a refusal of these terms: a non-zero exit of the submit
+    command's own with no job receipt (runner._scheduler_refused), with the scheduler's words or nothing printed at all
+    — the likely-REJECTED verdict's quote, and the only answer a log-read void stands on (#212:
+    server._void_logged_refusal). Never an exit 0, a receipt (the job may exist), a shell that could not run it (126,
+    127) or a block error with no answer (a timeout: the job may exist too) — else None."""
+    answer = _refused_answer(stdout)
+    if answer is None or not _scheduler_refused(None, answer) or (answer.printed and not answer.words):
+        return None
+    return answer
 
 
 def _logged_failure(stdout: str) -> str | None:
@@ -529,8 +544,9 @@ def _summarize_pilot(stdout: str, provisioning_elapsed_s: float, *, own_config: 
     cold-start gap (empty suffix ⇒ the caller leaves 'allocating nodes…' unchanged). A `rejected` verdict is "likely":
     it quotes the submit command's answer when the block's user endpoint logged one in its current life
     (`_refused_answer`) — as the facility's report, and as not yet conclusive: the failure has not reached the service,
-    and that user endpoint may start again, so nothing is voided on it — else names where it would be (`logs`:
-    `_user_endpoint_logs`). An answer that is no refusal of its own (a job receipt, an exit status of 0) is not quoted.
+    and that user endpoint may start again, so nothing is voided on this read (only on the stop's own evidence, read
+    again: server._void_logged_refusal) — else names where it would be (`logs`: `_user_endpoint_logs`). An answer that
+    is no refusal of its own (a job receipt, an exit status of 0) is not quoted.
     `own_config`: the facility's
     configuration is the user's own (a bring-your-own facility, changed with connect_facility(details=…)); a registry
     entry's scheduler directives and walltime cannot be changed per session. `scheduler`: the facility's, for the
@@ -863,6 +879,9 @@ class PilotProbe(NamedTuple):
     # the subject was TOLD by its user endpoint (one started for this block request), not guessed as the newest live
     # pilot where the probe cannot tell them apart: only then is it this block's for certain (review round 2, B1)
     exact: bool = False
+    # the `rejected` verdict quoted a refusal of these terms its user endpoint logged (`_logged_refusal`): where
+    # server._void_logged_refusal may look again with the stop's evidence (#212)
+    refused: bool = False
 
     @property
     def dead(self) -> tuple[str, str] | None:
@@ -958,6 +977,7 @@ async def _probe_pilots_over_login(app: AppCtx, eid: str, elapsed_s: float, run_
         kept = _rows_text(stdout, lambda r: not ((r[1] in old or r[1] in other) and r[0][:1].upper() in _DONE_STATES))
     live: tuple[tuple[str, str, str, str], ...] = ()
     subject = None
+    refused = False
     if failed & {"squeue", "qstat"}:  # the live listing failed: no verdict, never "no pilot"
         category, suffix = "unknown", ""
     else:
@@ -965,10 +985,12 @@ async def _probe_pilots_over_login(app: AppCtx, eid: str, elapsed_s: float, run_
                                             scheduler=scheduler, earlier=other)
         live = _live_pilots([r for r in _pilot_rows(kept) if r and r[0][:1].upper() not in _DONE_STATES])
         subject = next((p[0] for p in reversed(live) if p[0] not in other), None)
+        refused = category == "rejected" and _logged_refusal(kept) is not None
     return PilotProbe(category, suffix, frozenset(r[1] for r in rows if len(r) > 1),
                       tuple((r[1], r[2]) for r in _died(_pilot_rows(kept)) if r[1] not in other), failed=failed,
                       live=live, subject=subject,
-                      exact=bool(told and ours and subject is not None and pilot_dir.get(subject) in ours))
+                      exact=bool(told and ours and subject is not None and pilot_dir.get(subject) in ours),
+                      refused=refused)
 
 async def _pilot_status_over_login(app: AppCtx, eid: str, elapsed_s: float, run_login: LoginRunner) -> tuple[str, str] | None:  # noqa: E501
     """(category, notice-suffix) of THIS endpoint's pilot (`_probe_pilots_over_login`); None when it can't tell, so the
@@ -1079,9 +1101,13 @@ _MGR_AWK = (
 )
 
 
-def _uep_evidence_cmd(eid: str, blocks: Collection[int], *, gap_s: float | None = None) -> str:
+def _uep_evidence_cmd(eid: str, blocks: Collection[int], *, gap_s: float | None = None,
+                      refusal: int | None = None) -> str:
     """Login-shape one-liner that samples, twice `gap_s` apart, each block request's compute user endpoint and its
-    manager. Per sample (`<S>` = 1 or 2):
+    manager. `refusal` (one of `blocks`): between the two samples it also reads that block request's user endpoint log
+    for the refusal its current life logged (`_refusal_cmd`: `HPCB_LIFE`, `HPCB_REFUSED` rows) — the samples agree on
+    that log, its line count included, only if it did not change around the read, so the refusal is of the life they
+    judged (`_life_refusal`; #212, server._void_logged_refusal). Per sample (`<S>` = 1 or 2):
     - `HPCB_NOW <S> <epoch> <nanoseconds|N>` (one `date` call);
     - `HPCB_FAIL <S> ps|read <id>|grep|manager <count>`: the process list, a user endpoint's log (with that one's
       `HPCB_PS`/`HPCB_PID`/`HPCB_MGR` rows, to tell a stopped one from a live twin), a read error grep met, or the
@@ -1110,6 +1136,9 @@ def _uep_evidence_cmd(eid: str, blocks: Collection[int], *, gap_s: float | None 
     gap = _EVIDENCE_GAP_S if gap_s is None else gap_s
     if not (isinstance(gap, (int, float)) and 0 < gap <= 10):
         raise ValueError("the gap between the samples must be within (0, 10] s")
+    if refusal is not None and (block_number(refusal) is None or refusal not in blocks):
+        raise ValueError("the refusal read must be of a block request the command samples")
+    read = _refusal_cmd(eid, refusal) if refusal is not None else ""   # "; …; true", or nothing
     nums = sorted(set(blocks))
     want = shlex.quote(" ".join(str(n) for n in nums))
     pre = shlex.quote(BLOCK_REQUEST_LOG)
@@ -1166,19 +1195,21 @@ def _uep_evidence_cmd(eid: str, blocks: Collection[int], *, gap_s: float | None 
         'printf "%s\\n" "$o" | while read -r n x nb lb lt la lx ls nl pw xd xt xf; do '
         'echo "HPCB_UEP $S $n $x $nb $lb $lt $la $lx $ls $nl $pw $xd $xt $(_hpcb_ep "$xd $xt") $xf"; done; '
         '_hpcb_facts "$u" "$d"; done; }; '
-        f'_hpcb_sample 1; sleep {gap:g}; _hpcb_sample 2; true'
+        f'_hpcb_sample 1{read}; sleep {gap:g}; _hpcb_sample 2; true'
     )
 
 
 class UepEvidence(NamedTuple):
     """What the login node says of one check's compute user endpoint. `lost`: the check can never run, nor start a block
     (see above). Otherwise `why` says what was missing (for the stop's `draining`). `uep` (its directory name) and
-    `bad_at` (its bad state's time on the login node, as its log wrote it) name it when matched."""
+    `bad_at` (its bad state's time on the login node, as its log wrote it) name it when matched; `life`, when lost, the
+    line of its log the life judged starts on (its last "Endpoint begins"), to tie a refusal to it (`_life_refusal`)."""
 
     lost: bool
     why: str
     uep: str | None = None
     bad_at: str | None = None
+    life: int | None = None
 
 
 class _Sample(NamedTuple):
@@ -1320,7 +1351,24 @@ def _uep_verdict(eid: str, samples: dict[str, _Sample], block: int, age: float) 
         why = ("its user endpoint's pid file is still being refreshed" if first.pid.get(uuid) == "fresh"
                else "its user endpoint's pid file could not be read")
         return UepEvidence(False, why, uep, bad_at)
-    return UepEvidence(True, "", uep, bad_at)
+    return UepEvidence(True, "", uep, bad_at, start)
+
+
+def _life_refusal(stdout: str, eid: str, ev: UepEvidence) -> SubmitAnswer | None:
+    """The refusal of these terms (`_logged_refusal`) logged in exactly the life the evidence `ev` judged stopped for
+    good: the refusal read inside `_uep_evidence_cmd` (`refusal=`) printed one `HPCB_LIFE <id> <line>` — its user
+    endpoint and the line its current life starts on — and it names `ev`'s user endpoint (`uep`) and life (`life`).
+    Else None: no refusal in that life (an earlier life's is never printed: each life forgets what an earlier one
+    logged), a log that changed, more than one log read, or evidence that settled nothing."""
+    if not ev.lost or ev.life is None or ev.uep is None:
+        return None
+    lives = [ln.split() for ln in stdout.split("\n") if ln.startswith("HPCB_LIFE ")]
+    if len(lives) != 1 or len(lives[0]) != 3 or not _DIGITS.fullmatch(lives[0][2]):
+        return None
+    _tag, uuid, line = lives[0]
+    if f"uep.{eid}.{uuid}" != ev.uep or int(line) != ev.life:
+        return None
+    return _logged_refusal(stdout)
 
 
 # --- a scheduler SUBMISSION in the agent's own command ------------------------------------------------------------

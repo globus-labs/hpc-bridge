@@ -4,9 +4,10 @@ the submission or it could not be submitted, NO ACCOUNT at the facility, and a s
 from __future__ import annotations
 
 import time
+from collections.abc import Collection
 
 from ..config import SYNC_WAIT_S, _parse_hhmmss, _task_ceiling_s
-from ..context import AppCtx, ShapeRuntime, _has_login_shape
+from ..context import AppCtx, SentCheck, ShapeRuntime, _has_login_shape
 from ..facility.base import _REMOTE_FS_REFUSED
 from ..login import LOGIN_EXPIRED
 from ..runner import (
@@ -24,6 +25,7 @@ from ..runner import (
 from ..scheduler_ops import _QUOTED, _ask_terms, _user_endpoint_logs
 from ..terms import queue_word
 from .phrases import _PARSL_NAME_NOTE, _idle_window_text, _partition_account, _scheduler_cmds, _skipped_end
+from .stop import _lost_checks_words
 
 
 def _local_dill() -> str | None:
@@ -279,6 +281,17 @@ def _rejected_notice(app: AppCtx, rt: ShapeRuntime, canary: CanaryResult) -> str
         canary.error, submit=canary.submit, whole=canary.block_error, terms=_submitted_terms(app, rt),
         where=_user_endpoint_logs(app, rt.user_endpoint_config.get("hpcb_block")),
         facility_endpoint=not _has_login_shape(app))
+
+
+def _logged_refusal_notice(app: AppCtx, rt: ShapeRuntime, answer: SubmitAnswer,
+                           lost: Collection[tuple[SentCheck, str, str]]) -> str:
+    """ensure_endpoint_up's `down` for a refusal only the block request's user endpoint log holds, voided on the stop's
+    own evidence (#212: server._void_logged_refusal): the REJECTED answer with the reply read from that log (`answer`),
+    then why it is final — the check it was sent for can never run nor start a block, in the words a stop uses for the
+    same verdict (`lost`: (check, user endpoint, when its bad state was logged); stop._lost_checks_words)."""
+    return (_submit_rejected_notice(None, submit=answer, terms=_submitted_terms(app, rt),
+                                    where=_user_endpoint_logs(app, rt.user_endpoint_config.get("hpcb_block")))
+            + f" {_lost_checks_words(app, lost)}.")
 
 
 def _no_account_notice(app: AppCtx | None, error: str | None, identity: str | None) -> str:

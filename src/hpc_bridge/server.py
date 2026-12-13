@@ -137,6 +137,7 @@ from .notices.block import (
     _billed_bounds_note,
     _block_left_s,
     _dispatch_error_suffix,
+    _logged_refusal_notice,
     _login_expired_notice,
     _no_account_notice,
     _rejected_notice,
@@ -976,11 +977,13 @@ def _down_status(eid: str | None, applied: _Applied, notice: str | None) -> Endp
 
 class _Pending(NamedTuple):
     """An ensure_endpoint_up answer that `_finish_answer` completes off the lock: the answer as it stands (its notice
-    not yet said), how long the block has been provisioning, and whether it is billed."""
+    not yet said), how long the block has been provisioning, whether it is billed, and what a repair of the endpoint's
+    environment did (`_env_repair_note`, which opens every answer: a `down` built off the lock opens with it too)."""
 
     status: EndpointStatus
     elapsed: float
     billable: bool
+    repaired: str = ""
 
 
 def _block_answer(app: AppCtx, shape: str, rt: ShapeRuntime, state: ProvisionResult, applied: _Applied, *,
@@ -1083,7 +1086,7 @@ def _block_answer(app: AppCtx, shape: str, rt: ShapeRuntime, state: ProvisionRes
                         partition=applied.partition, account=applied.account,
                         block_job_id=rt.block.job if status == "up" and billable else None, block=receipt_terms,
                         notice=notice)
-    return _Pending(st, elapsed, billable)
+    return _Pending(st, elapsed, billable, repaired)
 
 
 def _cold_verdict(app: AppCtx, rt: ShapeRuntime, state: BlockState, applied: _Applied, repaired: str, *,
@@ -1149,11 +1152,17 @@ async def _finish_answer(app: AppCtx, shape: str, rt: ShapeRuntime, applied: _Ap
     during normal cold-start from being cried as rejected. (The query rides the free login shape — a compute-only
     facility has none, so it is skipped there; the #37 failure-signal path for a MEP is the dispatch-error suffix
     already on the notice.) While the block provisions, its scheduler job is the newest pilot the probe lists for this
-    endpoint (the one its verdict names)."""
+    endpoint (the one its verdict names). Where its verdict quotes a refusal its user endpoint logged, the answer may
+    instead be the final `down` of `_void_logged_refusal` (#212)."""
     st = pending.status
     notice, eid = st.notice, st.endpoint_id
     if st.status == "provisioning" and pending.billable and eid and _has_login_shape(app):
+        block = rt.block   # the block the probe reads (read before it, as the probe reads it)
         found, probe = await _probe_cold_block(app, shape, rt, eid, pending.elapsed)
+        if probe is not None and probe.refused:
+            down = await _void_logged_refusal(app, shape, rt, eid, block, applied, pending.repaired)
+            if down is not None:
+                return down
         broken = rt.last_canary is not None and broken_endpoint_env(rt.last_canary.error)
         if found and not (broken and probe is not None and probe.category == "rejected"):
             # (an endpoint that could not start its user endpoint submitted nothing: the empty queue is that, not a
@@ -1168,6 +1177,78 @@ async def _finish_answer(app: AppCtx, shape: str, rt: ShapeRuntime, applied: _Ap
     st.notice = _answer_notice(app, rt, applied, notice)
     st.preauth_command = _env_repair_preauth(app) if st.status == "provisioning" else None
     return st
+
+
+async def _void_logged_refusal(app: AppCtx, shape: str, rt: ShapeRuntime, eid: str, block: Block, applied: _Applied,
+                               repaired: str) -> EndpointStatus | None:
+    """#212, the user's decision D1. The probe quoted a refusal of these terms from the block request's own user
+    endpoint log: the lost-result race (upstream globus/globus-compute#2217) — that user endpoint failed our check with
+    bad state and its report never left it, so the service lists the check as queued. Left alone, the runner sends a
+    check again after runner._CANARY_MAX_WAIT_S, the manager starts that user endpoint again, and it submits again on a
+    yes the user was told was refused. So this looks once more, with the stop's own evidence under the stop's own
+    conditions (`_settle_by_evidence`), and voids the confirmation only where that evidence settles the check `lost`:
+
+    - batch mode: a new life of a user endpoint starts no block by itself (`compute_init_blocks` 0), on an endpoint
+      whose template gives each block request a user endpoint of its own and names the request in its log;
+    - every task of ours for that block request — in memory and on the record on disk, which must be readable — is a
+      check with a task id, at least `_EVIDENCE_SETTLED_S` (35 s) old (warmth._void_candidates), taken before that user
+      endpoint's latest bad state in a life that had subscribed; no process of it and no fresh pid file; the manager's
+      log shows that life's exit with nothing after it; two samples that agree (scheduler_ops._uep_verdict);
+    - the refusal is that very life's — read again between the two samples and tied to the life they judged by the line
+      it starts on (scheduler_ops._life_refusal), never an earlier life's — and a refusal of these terms: never an exit
+      0, a job receipt or a timeout, whose job may exist (#212's Part 1).
+
+    The void is then FINAL, like the stop's own `lost` (warmth._void_lost_refusal): the check's verdict is recorded
+    once, the re-ask and stop_endpoint reuse it, nothing reads the log again, and the answer is a `down` no later stop
+    contradicts (it sees the same verdict: "nothing to cancel"). A block after it needs a fresh yes and is a new block
+    request. What it takes on trust is what the stop takes: a wrong void needs the Globus Compute service both to
+    deliver a check to that user endpoint's queue more than about a second after returning its task id AND its start
+    request to reach the manager more than 35 s late. Short of any condition: None, and the answer stays as it was —
+    likely REJECTED, `provisioning`, the confirmation kept. One look per answer, bounded by `_EVIDENCE_TIMEOUT_S`."""
+    fac = app.facility
+    if not (getattr(fac, "fresh_ueps", False) is True and getattr(fac, "logs_block_requests", False) is True
+            and getattr(fac, "compute_init_blocks", None) == 0):
+        return None
+    # the record of our tasks on disk too, as the stop reads it (after this process's own pending writes; off the loop):
+    # one that cannot be read may hide a check of that block request, so nothing is voided (fail closed)
+    await warmth._flush_all(app, timeout=5.0)
+    rows, problem = await warmth._read_checks(eid, 5.0)
+    if problem:
+        return None
+    async with app.lock:
+        checks = warmth._void_candidates(app, shape, rt, eid, block, rows)
+    n = checks[0].block if checks else None
+    if not checks or n is None:
+        return None
+    # each check's age, read BEFORE the command is sent (the login node's clock is read after it), as the stop reads it
+    now, mono = time.time(), time.monotonic()
+    wanted = [(warmth._check_key(c), n, (mono - c.taken_mono) if c.taken_mono is not None else (now - c.taken_at))
+              for c in checks if c.taken_at is not None]
+    if min(age for _, _, age in wanted) < scheduler_ops._EVIDENCE_SETTLED_S:
+        return None   # too recent for its user endpoint's fate to be settled: the evidence would say so
+    try:
+        cmd = scheduler_ops._uep_evidence_cmd(eid, [n], refusal=n)
+        out = await asyncio.wait_for(_login_runner(app)(cmd), timeout=_EVIDENCE_TIMEOUT_S)
+    except (ValueError, TimeoutError):   # (ValueError: an endpoint id that is not a UUID — no command is built)
+        return None
+    if out.phase != "complete" or out.exit_code != 0:
+        return None
+    stdout = out.stdout or ""
+    found = scheduler_ops._read_uep_evidence(stdout, eid, wanted)
+    evidence = [found[key] for key, _, _ in wanted]
+    if not all(ev.lost for ev in evidence):
+        return None
+    answer = scheduler_ops._life_refusal(stdout, eid, evidence[0])   # (every check names the same user endpoint)
+    if answer is None:
+        return None
+    async with app.lock:   # nothing moved meanwhile: the same block, its spend confirmed, the same checks unresolved
+        again = warmth._void_candidates(app, shape, rt, eid, block, rows)
+        if again is None or {warmth._check_key(c) for c in again} != {key for key, _, _ in wanted}:
+            return None
+        warmth._void_lost_refusal(app, rt, eid, checks, answer)
+        lost = [(c, ev.uep or "", ev.bad_at or "") for c, ev in zip(checks, evidence, strict=True)]
+        return _down_status(eid, applied,
+                            _answer_notice(app, rt, applied, repaired + _logged_refusal_notice(app, rt, answer, lost)))
 
 
 def _queued_pilot(probe: scheduler_ops.PilotProbe | None) -> str | None:
@@ -1216,8 +1297,9 @@ async def _probe_cold_block(app: AppCtx, shape: str, rt: ShapeRuntime, eid: str,
     # another, which its reading is no news about — warmth._same_block) and when a worker last answered on it, so the
     # record can tell one that answered DURING the probe
     probe_block, answered = rt.block, rt.block.warm_confirmed_at
-    # the block request names its user endpoint's log, where the probe may read a refusal's own words (quoted only:
-    # a log read is not conclusive, so nothing is voided on it — the block stays `provisioning`)
+    # the block request names its user endpoint's log, where the probe may read a refusal's own words (quoted: this
+    # read alone is not conclusive, so nothing is voided on it — only on the stop's own evidence:
+    # `_void_logged_refusal`)
     found, probe = await scheduler_ops._augment_provisioning(app, eid, "", elapsed, _login_runner(app),
                                                              confirmed_at=rt.confirmed_at,
                                                              block=rt.user_endpoint_config.get("hpcb_block"),
