@@ -272,6 +272,9 @@ class PartitionShape(BaseModel):
 
 # A unit's name as the terms say it after a figure: a few plain words ("GPU-hours", "core-hours", "SU")
 UNIT_NAME = re.compile(r"[A-Za-z][A-Za-z0-9 .-]{0,23}")
+# hpc-bridge's own units (resources.BILLING_UNITS, NODE_HOURS), never an allocation unit's name: billing ÷ 1000 called
+# "billing units" would read a thousandth of the bill in the very unit sacct counts (review round 1 of the units work)
+OWN_UNITS = frozenset({"billing units", "billing unit", "node-hours", "node-hour"})
 
 
 class AllocationUnits(BaseModel):
@@ -293,6 +296,8 @@ class AllocationUnits(BaseModel):
     def _whole_name(cls, v: str | None) -> str | None:
         if v is not None and not UNIT_NAME.fullmatch(v):
             raise ValueError(f"not a unit's name: {v!r}")
+        if v is not None and v.strip().lower() in OWN_UNITS:
+            raise ValueError(f"{v!r} is hpc-bridge's own unit, never an allocation's")
         return v
 
     @model_validator(mode="after")
@@ -303,9 +308,11 @@ class AllocationUnits(BaseModel):
 
     def unit_for(self, shape: PartitionShape | None) -> str | None:
         """The unit a block on partition `shape` is charged in: `gpu` where the registry knows the partition's nodes
-        to have GPUs (or it weighs GPUs in its billing), `cpu` on any other; None where none is named for that kind —
-        the cost stays in billing units, never a unit guessed."""
-        gpus = shape is not None and (bool(shape.node_gpus) or bool((shape.billing or {}).get("gpu")))
+        to have GPUs — or, where their GPUs are not known, it weighs GPUs in its billing — `cpu` on any other (a known
+        `gpus: 0` is a CPU partition whatever its weights say: a site may set one weight string on every partition);
+        None where none is named for that kind — the cost stays in billing units, never a unit guessed."""
+        known = shape.node_gpus if shape is not None else None
+        gpus = bool(known) if known is not None else shape is not None and bool((shape.billing or {}).get("gpu"))
         return self.gpu if gpus else self.cpu
 
 

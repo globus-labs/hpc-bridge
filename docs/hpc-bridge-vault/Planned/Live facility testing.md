@@ -183,10 +183,10 @@ sweep):
   configured (the one account, the partition, the walltime, the size), else `skipped`, `runs: terms not as asked` — a
   call whose arguments hpc-bridge refused answers with the *current* terms, so they are always compared. The worst case
   is read in the cap's unit (`runs.price_of`): node-hours, `max_node_hours`; SU, `max_charge` where it is in SU or
-  Slurm's billing units, and the cores held × hours where no memory can raise them (the larger); GPU-hours, `max_charge`
-  where it is in GPU-hours (the registry's allocation unit, L49) or raw billing units, else the GPUs held × hours (until
-  2026-12-13 the larger of the GPUs × hours and `max_charge` over one GPU's own billing weight — L49). Not readable (a
-  size or walltime the facility keeps to itself): `runs: cost not known`, skipped.
+  Slurm's billing units, and the cores held × hours where no memory can raise them (the larger); GPU-hours, the GPUs
+  held × hours, and `max_charge` over one GPU's billing weight where known (the larger). Where the terms converted the
+  cost to the registry's allocation unit (L49), their figure in the cap's unit instead — and none in another of its
+  units. Not readable (a size or walltime the facility keeps to itself): `runs: cost not known`, skipped.
 - **L35. Caps per route, and the month in a local ledger.** Each route's cap is in the gitignored local file (`runs:
   {route: {…, cap: "0.5 SU"}}`, SU / GPU-hours / node-hours), at most 2 (L5's per-run ceiling, refused at load). The
   month is 20 per facility per unit (L5), counted in `<root>/spend.json` (0600, never on the branch): a block is
@@ -291,10 +291,16 @@ After the third billed sweep (2026-12-13; the user chose option A of three):
   a 1.0 partition (gpuA40x4-interactive, ghx4: the sweeps that passed), twice the allocation's figure on gpuA40x4 and
   UNDER it 1.5× on gpuA100x8 and 3× on gpuH200x8. Now a registry fact, `defaults.allocation_units` ([[Facility
   catalog]]: Delta `{1000, gpu: GPU-hours, cpu: core-hours}`, DeltaAI `{1000, gpu: GPU-hours}`, Expanse `{3600, cpu:
-  SU}`), which the terms quote a block's cost in, and which the runner reads its bill by (`Billed.per_unit`: the
-  factor where the registry names a unit for the block's partition's kind, else 1); its GPU-hours worst case is the
-  terms' own figure. Expanse's terms state no charge (no weights curated), so there the factor only reads the bill — in
-  one place now, beside Delta's. The sweeps' figures still reconcile (pinned: Anvil 0.0125 and 0.0384 SU, Expanse
+  SU}`), which the terms quote a block's cost in, and which the runner reads its bill by. The runner's factor is the
+  terms' own (`Billed.per_unit`, review round 1): where they converted the cost (their `charge_unit` is a registry
+  unit's name — hpc-bridge never puts one on a raw figure), the worst case is their figure in the cap's unit (in
+  another of the allocation's units, e.g. GPU-hours against an SU cap: not priced, `runs: cost not known`), and the bill
+  is billing ÷ the factor (no `billing=` in the record: not known); anywhere else main's rules exactly, the GPU's own
+  weight included (`Billed.gpu_weight`). Expanse's terms state no charge (no weights curated), so there the factor
+  applies where the registry names the cap's unit (SU) for the partition the terms name, and only reads the bill — in
+  one place now, beside Delta's. Taking the factor from the terms, never from a partition looked up apart, means a
+  template that drops the partition (the terms name none) can never read the bill ÷ the factor against a worst case in
+  raw billing units. The sweeps' figures still reconcile (pinned: Anvil 0.0125 and 0.0384 SU, Expanse
   0.0103 SU, Delta 0.0225 and 0.0378 GPU-hours, DeltaAI 0.0095 GPU-hours; `tests/test_allocation_units.py`). The
   runner reads the PUBLISHED registry: re-ingest before the next sweep, or Expanse's bill reads 3600× (a false
   `spend understated`) and Delta's GPU-hours blocks are refused over their caps (billing units read as GPU-hours).

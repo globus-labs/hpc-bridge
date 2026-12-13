@@ -84,9 +84,11 @@ facilities and Perlmutter default to their debug queues already. Re-ingest pendi
 with GPUs (`gpu:`) and on one without (`cpu:`) — a facility's GPU and CPU allocations count different things. The
 terms quote a block's cost in it, its billing beside it ([[terms]], [[resources]] `in_units`): "at most 0.13
 GPU-hours: max(1 core × 31.25, 0.9 GB × 8, 1 GPU × 500) × 0.25 h (…) = 125 billing units, 1000 per GPU-hour". A
-partition of a kind with no name, or a facility with none, keeps billing units (or the allocation listing's unit:
-Anvil's SU) — never a unit guessed. The live runner reads a bill by the same number (`live/runs.py`
-`Billed.per_unit`). Set on Delta `{billing_per_unit: 1000, gpu: GPU-hours, cpu: core-hours}` (NCSA's job accounting
+partition of a kind with no name keeps billing units, and a facility with none billing units or the allocation
+listing's unit (Anvil's SU) — never a unit guessed; so a registry unit's name on a charge always means the terms
+converted it. A unit's name is never one of hpc-bridge's own ("billing units", "node-hours"), and a partition known to
+have no GPUs is a CPU partition whatever its weights say. The live runner reads a bill by the same number, taken from
+the terms (`live/runs.py` `Billed.per_unit`). Set on Delta `{billing_per_unit: 1000, gpu: GPU-hours, cpu: core-hours}` (NCSA's job accounting
 charges billing ÷ 1000; its GPU allocations are A100 GPU-hours, so an A40 hour is half of one, an H200 hour three),
 DeltaAI `{1000, gpu: GPU-hours}` (an SU is one GH200 for an hour) and Expanse `{3600, cpu: SU}` (its partitions weigh a
 core-hour 3600; its terms state no charge, as no weights are curated, so there it only reads the runner's bill); each

@@ -44,9 +44,11 @@ keeps for short tests that serves a block on this one, where the registry names 
 and the block is not already on it ([[terms]] `quick_partition`, [[queues]]); the notice says its limits and rate.
 **`AllocationUnits`** (2026-12-13; catalog `Defaults.allocation_units`, [[Facility catalog]]): a facility's allocation
 unit in Slurm's billing — `billing_per_unit` (a number above 0, strict: no string, no bool, finite) and the unit's name
-on a partition with GPUs (`gpu`) and on one without (`cpu`), at least one, each a few plain words (`UNIT_NAME`);
-frozen, so a `MachineProfile` holding it stays hashable. `unit_for(shape)`: `gpu` where the partition is known to have
-GPUs (its `node_gpus`, or a GPU billing weight), `cpu` on any other, None where that kind has no name. `BlockTerms`'
+on a partition with GPUs (`gpu`) and on one without (`cpu`), at least one, each a few plain words (`UNIT_NAME`) and
+never one of hpc-bridge's own units (`OWN_UNITS`: "billing units", "node-hours", any case — review round 1); frozen,
+so a `MachineProfile` holding it stays hashable. `unit_for(shape)`: `gpu` where the partition is known to have GPUs
+(its `node_gpus`; a GPU billing weight only where those are not known: a known `gpus: 0` is a CPU partition), `cpu` on
+any other, None where that kind has no name. `BlockTerms`'
 `max_charge` is in it where [[terms]] converts (`charge_unit` then names it), else in the listing's unit or billing
 units.
 

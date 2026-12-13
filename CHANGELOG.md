@@ -142,20 +142,32 @@ installed plugin only when that version changes); git tags mark releases.
   - the live runner priced a GPU-hours block at the larger of its GPUs × hours and its billing ÷ the PARTITION's own
     GPU weight, and read the bill the same way: right on a 1.0 partition, twice the allocation's figure on gpuA40x4,
     and UNDER it 1.5× on gpuA100x8 and 3× on gpuH200x8 (a 1-GPU half hour read 0.5 where the allocation is charged
-    0.75 and 1.5) → the worst case is the terms' own figure in GPU-hours (else the GPUs × hours), and the bill is the
-    scheduler's billing ÷ the registry's factor for the block's partition (`Billed.per_unit`; 1 where none: Anvil);
+    0.75 and 1.5) → the runner's factor is the terms' own (`Billed.per_unit`): where the terms converted the cost (their
+    `charge_unit` is a registry unit's name), the worst case is their figure in the cap's unit — in another of the
+    allocation's units (Delta's GPU-hours against an SU cap) it is not priced, `runs: cost not known`, never a cores ×
+    hours fallback — and the bill is the scheduler's billing ÷ the same factor (no `billing=` in the record: not known,
+    never the physical GPUs × elapsed); anywhere else main's rules, exactly (a GPU-hours worst case and bill the larger
+    of the GPUs × hours and the billing over one GPU's own weight: `Billed.gpu_weight`, restored);
   - Expanse's billing units per SU (3600) lived in the runner (`runs.BILLING_UNITS_PER_SU`) → in its registry entry,
-    `{billing_per_unit: 3600, cpu: SU}`: one source of truth. Its terms state no charge (no weights curated), so they
-    are unchanged. A facility with no `allocation_units` (Anvil, ALCF, NERSC, a cluster you bring) is unchanged:
-    billing units, or the allocation listing's unit (Anvil's SU). The billed sweeps' figures still reconcile (Anvil
-    0.0125 and 0.0384 SU, Expanse 0.0103 SU, Delta 0.0225 and 0.0378 GPU-hours, DeltaAI 0.0095 GPU-hours, pinned).
+    `{billing_per_unit: 3600, cpu: SU}`: one source of truth, which the runner applies where the terms quote no cost
+    and the registry names the cap's unit for the partition the terms name. Its terms state no charge (no weights
+    curated), so they are unchanged. A facility with no `allocation_units` (Anvil, ALCF, NERSC, a cluster you bring) is
+    unchanged: billing units, or the allocation listing's unit (Anvil's SU). The billed sweeps' figures still reconcile
+    (Anvil 0.0125 and 0.0384 SU, Expanse 0.0103 SU, Delta 0.0225 and 0.0378 GPU-hours, DeltaAI 0.0095 GPU-hours,
+    pinned);
+  - (review round 1, `tests/test_allocation_units.py` "review round 1") a unit's name may not be one of hpc-bridge's
+    own ("billing units", "node-hours", any case: `models.OWN_UNITS`); a partition known to have no GPUs (`gpus: 0`) is
+    a CPU partition whatever its billing weights say (`AllocationUnits.unit_for`); and on a facility that states
+    allocation units, a figure the terms did not convert reads "billing units", never an allocation listing's label —
+    so a registry unit's name on a charge always means the terms converted it, as the runner reads it.
 
   Only the terms convert: a Job's, a pool's, a handoff's and a swarm's costs, envelopes and the meter stay in billing
   units, which squeue and sacct count.
 
   **Format change:** registry entries may carry `defaults.allocation_units` (`billing_per_unit`, and `gpu` and/or
   `cpu`, a unit's name), checked at ingest, read leniently; older plugins ignore it. `BlockTerms.charge_unit` may now
-  be a registry unit ("GPU-hours", "core-hours", "SU"). The runner's reconciliation record's `per_su` is `per_unit`.
+  be a registry unit ("GPU-hours", "core-hours", "SU"). The runner's reconciliation record's `per_su` is `per_unit`
+  (None: no registry factor), beside `gpu_weight`; `runs.Price` carries both.
   **The registry needs a re-ingest** for the terms to carry it — and before the next billed sweep, which reads the
   published registry: until then Expanse's bill would read 3600× (a false `spend understated`) and Delta's GPU-hours
   blocks would be refused over their caps.

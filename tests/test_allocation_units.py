@@ -105,6 +105,29 @@ async def _terms(app: AppCtx, **kw):
     return r
 
 
+def _price(app: AppCtx, terms, unit: str):
+    """The runner's worst case for the block, as run_runs reads it (the factor from the terms, the GPU's own weight)."""
+    r_ = _runs()
+    billed = r_.Billed()
+    return r_.price_of(terms, unit, billed.per_unit(app, terms, unit),
+                       billed.gpu_weight(app, terms.queue) if unit == "GPU-hours" else None)
+
+
+def _ran(blk):
+    """A provisional outcome of a block that ran its command, as run_runs leaves it for the reconciliation."""
+    from live import connects
+
+    return connects.Outcome("pass", _public().runs_unknown("no accounting"), "accounting", {"step": "accounting"},
+                            later=blk)
+
+
+def _bill(sacct: str, price):
+    """The runner's reading of a scheduler record, as `settle` reads it, in the price's unit and by its factor."""
+    r_ = _runs()
+    return r_.charge(r_.parse_accounting("slurm", sacct.split("|", 1)[0], sacct), price.unit, price.per_unit,
+                     price.gpu_weight)
+
+
 def _billing_basis(partition: str, cores: int, gpus: int, hours: float) -> tuple[float, str]:
     """The block's billing and how, in Slurm's billing units (resources.charge, unchanged by this work)."""
     shape = resources.shape_of(_entry("delta").defaults.partitions, partition)
@@ -312,51 +335,71 @@ async def test_the_runners_gpu_hours_are_the_products_never_the_partitions_own_w
     r_ = _runs()
     app = _ssh_app("delta", DELTA_ACCOUNT)
     r = await _terms(app, account=DELTA_ACCOUNT, partition=partition, gpus=1, cores=4, walltime="00:30:00")
-    price = r_.price_of(r.block, "GPU-hours")
+    price = _price(app, r.block, "GPU-hours")
     assert price is not None and price.worst == pytest.approx(factor * 0.5), price
-    per = r_.Billed().per_unit(app, r.block.queue)
-    assert per == 1000.0
+    assert price.per_unit == 1000.0
     sacct = f"7|COMPLETED|1800|1|billing={factor * 1000:g},cpu=4,gres/gpu=1,mem=4000M,node=1\nHPCB_SACCT_RC=0\n"
-    bill = r_.charge(r_.parse_accounting("slurm", "7", sacct), "GPU-hours", per)
+    bill = _bill(sacct, price)
     assert bill == pytest.approx(factor * 0.5)                    # run to its walltime: the bill is the worst case
     assert r_.covered(price.worst, bill, price.rate_s)
 
 
-def test_the_runners_factor_is_the_registrys_for_the_blocks_partition_else_one():
-    """Billed.per_unit: the billing units in one unit of the allocation the terms quote the block in — Delta's 1000 on
-    a GPU partition and on `cpu`, Expanse's 3600 — else 1 (Anvil: a billing unit is its SU; a partition whose kind
-    the registry names no unit for)."""
+async def test_the_runners_factor_is_the_terms_own_else_none():
+    """Billed.per_unit: the registry's billing units per unit exactly where the terms converted the block's cost (their
+    `charge_unit` is the registry's name for it) — Delta's 1000 in GPU-hours and in core-hours — or, where the terms
+    quote no cost at all, where the registry names the cap's own unit for the block's partition (Expanse's 3600 in SU:
+    no weights curated). Else None: no factor, and main's rules (Anvil; a kind the registry names no unit for)."""
     r_ = _runs()
     billed = r_.Billed()
-    delta = _ssh_app("delta", DELTA_ACCOUNT)
-    assert [billed.per_unit(delta, p) for p in ("gpuA40x4", "gpuH200x8", "cpu")] == [1000.0, 1000.0, 1000.0]
-    assert billed.per_unit(_ssh_app("expanse", "abc123"), "debug") == 3600.0
-    assert billed.per_unit(_ssh_app("anvil", ANVIL_ACCOUNT), "shared") == 1.0
-    delta.facility.allocation_units = _units(billing_per_unit=1000, gpu="GPU-hours")
-    assert billed.per_unit(delta, "cpu") == 1.0
+    for partition, extra in (("gpuA40x4", {"gpus": 1}), ("gpuH200x8", {"gpus": 1}), ("cpu", {})):
+        delta = _ssh_app("delta", DELTA_ACCOUNT)
+        t = (await _terms(delta, account=DELTA_ACCOUNT, partition=partition, cores=4, **extra)).block
+        assert t.charge_unit in ("GPU-hours", "core-hours") and billed.per_unit(delta, t, "GPU-hours") == 1000.0
+    expanse = _ssh_app("expanse", "abc123")
+    t = (await _terms(expanse, account="abc123", partition="debug", cores=1, walltime="00:05:00")).block
+    assert t.max_charge is None and billed.per_unit(expanse, t, "SU") == 3600.0
+    assert billed.per_unit(expanse, t, "GPU-hours") is None              # the registry names no GPU unit there
+    anvil = _ssh_app("anvil", ANVIL_ACCOUNT)
+    t = (await _terms(anvil, account=ANVIL_ACCOUNT, partition="shared", cores=1)).block
+    assert billed.per_unit(anvil, t, "SU") is None
+    gpu_only = _ssh_app("delta", DELTA_ACCOUNT)
+    gpu_only.facility.allocation_units = _units(billing_per_unit=1000, gpu="GPU-hours")
+    t = (await _terms(gpu_only, account=DELTA_ACCOUNT, partition="cpu", cores=4)).block
+    assert t.charge_unit == "billing units" and billed.per_unit(gpu_only, t, "SU") is None
     assert not hasattr(r_, "BILLING_UNITS_PER_SU")     # one source of truth: the registry
 
 
-def test_with_no_billing_in_the_record_a_gpu_bill_is_its_gpus_by_time():
+def test_with_no_billing_in_the_record_a_bill_read_by_a_factor_is_not_known():
+    """Review round 1 (3): a GPU-hours bill read by the registry's factor with no `billing` in the record had fallen
+    back to the physical GPUs × elapsed — another unit than the A100-normalised worst case (a false understatement on
+    gpuA40x4, a hidden one on gpuH200x8). Not known now; with no factor, main's rule: its GPUs × elapsed."""
     r_ = _runs()
     acct = r_.parse_accounting("slurm", "7", "7|COMPLETED|900|1|cpu=1,gres/gpu=1,node=1\nHPCB_SACCT_RC=0\n")
-    assert r_.charge(acct, "GPU-hours", 1000.0) == pytest.approx(0.25)
+    assert r_.charge(acct, "GPU-hours", 1000.0) is None
+    assert r_.charge(acct, "SU", 3600.0) is None
+    assert r_.charge(acct, "GPU-hours") == pytest.approx(0.25)
+    assert r_.charge(acct, "SU") == pytest.approx(0.25)                      # its CPUs, Slurm's default billing
 
 
-def test_a_price_needs_the_terms_figure_in_the_caps_own_unit():
-    """A charge in another unit than the cap's is never read as the cap's: a core-hours figure is no GPU-hours, and an
-    allocation listing's SU no GPU-hours; raw billing units count as they are (a facility with no factor: one billing
-    unit is one unit of its allocation)."""
+def test_a_price_reads_the_terms_figure_only_in_the_caps_own_unit():
+    """With the registry's factor (the terms converted), the worst case is the terms' figure where it is in the cap's
+    unit, else not known — never re-read, never a cores × hours fallback (review round 1, 1). With none, main's rule:
+    a GPU-hours worst case is the larger of the GPUs × hours and the charge over one GPU's own weight (review round 1,
+    2)."""
     r_ = _runs()
     from hpc_bridge.models import BlockTerms
 
     base = {"queue": "q", "queue_source": "this_call", "account": "a", "account_source": "this_call", "nodes": 1,
             "walltime": "00:15:00", "max_node_hours": 0.25, "whole_node": False, "cores_per_node": 1,
             "gpus_per_node": 1, "memory_default": True, "charge_basis": "x"}
-    for unit, charge, want in (("GPU-hours", 0.4, 0.4), ("billing units", 0.4, 0.4), ("core-hours", 0.4, 0.25),
-                               ("SU", 0.4, 0.25)):
-        t = BlockTerms(**base, max_charge=charge, charge_unit=unit)
-        assert r_.price_of(t, "GPU-hours").worst == want, unit
+    gpu_hours = BlockTerms(**base, max_charge=0.4, charge_unit="GPU-hours")
+    assert r_.price_of(gpu_hours, "GPU-hours", 1000.0).worst == 0.4
+    assert r_.price_of(gpu_hours, "SU", 1000.0) is None
+    assert r_.price_of(BlockTerms(**base, max_charge=0.4, charge_unit="core-hours"), "GPU-hours", 1000.0) is None
+    assert r_.price_of(BlockTerms(**base, max_charge=0.4, charge_unit="core-hours"), "SU", 1000.0) is None
+    raw = BlockTerms(**base, max_charge=400.0, charge_unit="billing units")
+    assert r_.price_of(raw, "GPU-hours").worst == 0.25                                  # no GPU weight: GPUs × hours
+    assert r_.price_of(raw, "GPU-hours", gpu_weight=1000.0).worst == pytest.approx(0.4)  # the larger
     assert r_.price_of(BlockTerms(**base), "GPU-hours").worst == 0.25        # no charge: its GPUs × its hours
 
 
@@ -388,9 +431,9 @@ async def test_the_billed_sweeps_personal_routes_still_reconcile(eid, route, uni
     account = {"anvil": ANVIL_ACCOUNT, "delta": DELTA_ACCOUNT}.get(eid, "abc123")
     app = _ssh_app(eid, account)
     r = await _terms(app, account=account, **block)
-    price = r_.price_of(r.block, unit, r_.Billed().per_unit(app, r.block.queue))
+    price = _price(app, r.block, unit)
     assert price is not None and price.worst == pytest.approx(worst), (r.block, price)
-    bill = r_.charge(r_.parse_accounting("slurm", "40000001", sacct), unit, price.per_unit)
+    bill = _bill(sacct, price)
     assert bill is not None and _public().spend_value(bill) == published
     assert r_.covered(price.worst, bill, price.rate_s)
 
@@ -407,9 +450,9 @@ async def test_the_billed_sweeps_facility_routes_still_reconcile(monkeypatch, ei
     r_ = _runs()
     app = await _session(monkeypatch, template=template, schema=schema, eid=eid, version=version)
     r = await _terms(app, **block)
-    price = r_.price_of(r.block, unit, r_.Billed().per_unit(app, r.block.queue))
+    price = _price(app, r.block, unit)
     assert price is not None and price.worst == pytest.approx(worst), (r.block, price)
-    bill = r_.charge(r_.parse_accounting("slurm", "40000001", sacct), unit, price.per_unit)
+    bill = _bill(sacct, price)
     assert bill is not None and _public().spend_value(bill) == published
     assert r_.covered(price.worst, bill, price.rate_s)
 
@@ -421,3 +464,126 @@ def test_the_sweeps_gpu_partitions_weigh_a_gpu_at_the_factor_so_old_and_new_read
     ghx4 = resources.shape_of(_entry("deltaai").defaults.partitions, "ghx4")
     for shape in (a40i, ghx4):
         assert shape is not None and (shape.billing or {}).get("gpu") == 1000.0, shape
+
+
+# ==== review round 1 (5d84866) ===========================================================================================
+# Each is red on 5d84866 (the reviewer's probes, scratchpad reviewunits/): 1. an SU cap on a Delta GPU block priced at
+# the cores × hours while the bill read ÷ 1000; 2. a facility with no factor lost main's GPU-hours rule; 3. a bill with
+# no `billing` read in physical GPUs against an A100-normalised worst case; 4. hpc-bridge's own unit words accepted as a
+# registry unit's name; 5. a GPU weight overrode a known `gpus: 0`; 6. (plausible) the runner's factor came from the
+# partition the terms NAME, not the one they priced — a template that drops the partition could read the bill ÷ the
+# factor while the terms stayed in billing units.
+
+async def test_r1_1_an_su_cap_on_a_delta_gpu_block_is_not_priced():
+    """gpuH200x8, 1 core and 8 GPUs, 15 minutes, cap 2 SU: the terms say 6 GPU-hours (8 × 3000 × 0.25 h ÷ 1000). On
+    5d84866 the runner dropped that figure (not SU) and priced the cores × hours, 0.25 SU — under the cap — for a block
+    whose bill it reads at 6 SU. A figure in another of the allocation's units is never re-read: cost not known."""
+    r_, p = _runs(), _public()
+    from live.manifest import Cap, RunsConfig
+
+    app = _ssh_app("delta", DELTA_ACCOUNT)
+    t = (await _terms(app, account=DELTA_ACCOUNT, partition="gpuH200x8", gpus=8, cores=1, walltime="00:15:00")).block
+    assert (t.max_charge, t.charge_unit) == (6.0, "GPU-hours"), t
+    price = _price(app, t, "SU")
+    assert price is None
+    cfg = RunsConfig(cap=Cap(2.0, "SU"), partition="gpuH200x8", cores=1, gpus=8, walltime="00:15:00")
+    assert r_.refusal(t, cfg, price, spent=0.0, gpu_ok=True) == p.COST_UNKNOWN
+    assert _price(app, t, "GPU-hours").worst == 6.0                       # in its own unit it is priced
+
+
+async def test_r1_2_a_facility_with_no_factor_keeps_mains_gpu_hours_rule():
+    """A cluster brought as your own, its GPU partition weighing only CPUs (TRESBillingWeights CPU=1.0): 1 core and 4
+    GPUs for 15 minutes hold 1.0 GPU-hours. On 5d84866 the terms' raw billing (0.25) was read as GPU-hours, worst and
+    bill alike, and the block passed at a quarter of what it held. With no factor the runner reads as main did: the
+    larger of the GPUs × hours and the charge over one GPU's weight; the bill likewise."""
+    from tests.test_resource_requests import _app
+
+    gpu = PartitionShape(name="gpu", kind="per_core", cores=64, memory_gb=256.0, gpus=4, mem_per_core_mb=1000,
+                         max_mem_per_core_known=True, billing={"cpu": 1.0})
+    app = _app(partitions=(gpu,), partition="gpu")
+    assert getattr(app.facility, "allocation_units", None) is None
+    t = (await _terms(app, partition="gpu", gpus=4, cores=1, walltime="00:15:00")).block
+    assert (t.max_charge, t.charge_unit, t.gpus_per_node) == (0.25, "billing units", 4), t
+    price = _price(app, t, "GPU-hours")
+    assert price.per_unit is None and price.worst == 1.0, price
+    bill = _bill("7|COMPLETED|900|1|billing=1,cpu=1,gres/gpu=4,mem=1000M,node=1\nHPCB_SACCT_RC=0\n", price)
+    assert bill == pytest.approx(1.0)
+
+
+async def test_r1_3_a_bill_with_no_billing_read_by_a_factor_is_unknown_never_a_false_understatement(tmp_path):
+    """Delta gpuA40x4, 1 GPU for 30 minutes: the worst case is 0.25 GPU-hours (A100-normalised). A record with no
+    `billing=` was read as the physical GPUs × elapsed, 0.5 — FAILED "spend understated" though the real charge was the
+    worst case. Not known now: `reconciled: unknown`, the worst case kept."""
+    r_, p = _runs(), _public()
+    app = _ssh_app("delta", DELTA_ACCOUNT)
+    t = (await _terms(app, account=DELTA_ACCOUNT, partition="gpuA40x4", gpus=1, cores=4, walltime="00:30:00")).block
+    price = _price(app, t, "GPU-hours")
+    assert (price.worst, price.per_unit) == (0.25, 1000.0)
+    sacct = "7|COMPLETED|1800|1|cpu=4,gres/gpu=1,mem=4000M,node=1\nHPCB_SACCT_RC=0\n"
+    assert _bill(sacct, price) is None
+    led = r_.Ledger(tmp_path / "spend.json")
+    entry = led.reserve(facility="delta", route="personal", sweep="s", month="2026-12", unit="GPU-hours",
+                        worst=price.worst)
+    blk = r_.Block(facility="delta", route="personal", scheduler="slurm", job="7", price=price, entry=entry, ran=True)
+    o = r_.settle(_ran(blk), r_.parse_accounting("slurm", "7", sacct), "", led)
+    assert (o.result, o.evidence["reconciled"]) == ("pass", "unknown"), (o.result, o.reason)
+    assert o.reason == p.runs_unknown("no charge in the record") and o.spend == 0.25
+
+
+@pytest.mark.parametrize("name", ["billing units", "Billing Units", "billing unit", "node-hours", "NODE-HOURS",
+                                  "node-hour"])
+def test_r1_4_hpc_bridges_own_unit_words_are_never_a_registry_units_name(name):
+    """`gpu: billing units` had passed the curator's check and the model: the terms would quote billing ÷ 1000 under
+    the raw unit's own name ("at most 0.13 billing units" for 125). Refused at ingest; dropped when read."""
+    raw = {"billing_per_unit": 1000, "gpu": name, "cpu": "core-hours"}
+    with pytest.raises(ValidationError):
+        _units_model().model_validate(raw)
+    row = _raw("delta")
+    bad = {**row, "defaults": {**row["defaults"], "allocation_units": raw}}
+    assert allocation_units_raw_problems(bad), name
+    entry = CatalogEntry.model_validate({k: v for k, v in bad.items() if k != "aliases"})
+    assert entry.defaults.allocation_units is None
+    assert _units_model().model_validate({**raw, "gpu": "GPU-hours"}).gpu == "GPU-hours"
+
+
+def test_r1_5_a_partition_known_to_have_no_gpus_is_a_cpu_partition_whatever_it_weighs():
+    """A site's one weight string (a GPU weight on its CPU partitions too) named a CPU block in GPU-hours. The GPU
+    weight decides only where the partition's GPUs are not known."""
+    units = _gpu_hours()
+    assert units.unit_for(PartitionShape(name="c", gpus=0, billing={"cpu": 1000.0, "gpu": 16000.0})) == "core-hours"
+    assert units.unit_for(PartitionShape(name="u", billing={"cpu": 1.0, "gpu": 1000.0})) == "GPU-hours"
+    assert units.unit_for(PartitionShape(name="g", gpus=4, billing={"cpu": 1.0})) == "GPU-hours"
+
+
+def test_r1_6_the_runners_factor_is_the_terms_so_a_partition_the_terms_do_not_name_never_mixes_units():
+    """A facility endpoint whose template drops the partition: the terms name none (queue None) but priced the
+    config's — here a GPU partition whose kind the registry names no unit for, so they stay in billing units. On
+    5d84866 the runner looked up the partition the terms NAME (none: the cpu kind, `SU`, 3600) and read the bill ÷ 3600
+    against a worst case in raw billing units: every bill passed. The factor is the terms' own now: none here."""
+    import types
+
+    from hpc_bridge.models import BlockTerms
+
+    r_ = _runs()
+    gpu = PartitionShape(name="gpu", kind="per_core", cores=40, gpus=4, billing={"cpu": 3600.0, "gpu": 36000.0})
+    app = types.SimpleNamespace(facility=types.SimpleNamespace(
+        allocation_units=_units(billing_per_unit=3600, cpu="SU"), partitions=(gpu,)))
+    t = BlockTerms(queue=None, queue_source="facility_template", account="a", account_source="this_call", nodes=1,
+                   walltime="00:15:00", max_node_hours=0.25, whole_node=False, cores_per_node=1, gpus_per_node=1,
+                   memory_default=True, max_charge=9900.0, charge_unit="billing units", charge_basis="x")
+    assert r_.Billed().per_unit(app, t, "SU") is None
+    price = r_.price_of(t, "SU", None)
+    bill = r_.charge(r_.parse_accounting("slurm", "7", "7|COMPLETED|900|1|billing=39600,cpu=1,node=1\n"
+                                                        "HPCB_SACCT_RC=0\n"), "SU", price.per_unit, price.gpu_weight)
+    assert (price.worst, bill) == (9900.0, pytest.approx(9900.0))      # one unit on both sides: raw billing units
+
+
+async def test_r1_terms_on_a_facility_with_allocation_units_never_label_a_raw_figure_with_a_listings_unit():
+    """So that a registry name on a charge always means the terms converted it (the runner's factor reads it so): on a
+    facility that states allocation units, a partition of a kind with no name keeps "billing units" even where an
+    allocation listing named a unit ("SU"), which a registry unit may also be called."""
+    app = _ssh_app("delta", DELTA_ACCOUNT)
+    app.facility.allocation_units = _units(billing_per_unit=1000, gpu="GPU-hours")
+    app.charge_unit = "SU"
+    r = await _terms(app, account=DELTA_ACCOUNT, partition="cpu", cores=4, walltime="01:00:00")
+    assert (r.block.max_charge, r.block.charge_unit) == (4000.0, "billing units"), r.block
