@@ -75,6 +75,9 @@ class Block:
     # The last check a worker of THIS block answered: what a first confirmation dates the block by and takes its job
     # from (warmth._provision) — never a check another block answered (the runtime's `last_canary` may be one).
     answer: CanaryResult | None = None
+    # `answer` is the first this session has seen of its job (warmth._saw_job, `AppCtx.jobs_met`), whenever it arrived:
+    # only such a block is dated from its job's start (`scheduler_start`) — a job met again has had its span counted.
+    first_proof: bool = False
     # The block's request went to a compute user endpoint of its own (warmth._fresh_block): no work of an earlier block
     # waits there, so its check never queues behind any (warmth._billed_behind).
     own_endpoint: bool = False
@@ -761,6 +764,12 @@ class AppCtx:
     # often a switch, a stop or a reconnect let go of it and it answered again (warmth._answering_block_since).
     # Bounded; kept for the endpoint a reconnect binds again, like `billed_to`, and dropped by a bind to another one.
     job_seen_since: dict[tuple[str | None, str], float] = field(default_factory=dict)
+    # Every (endpoint id, scheduler job) this session has met — proven up by a check or a command, or taken over from
+    # an earlier server (earlier.adopt) — on any binding: a job in it is never dated from its job's start again
+    # (warmth._provision), since a bank of this session may have counted it (review round 1 of the meter fix: a bind
+    # elsewhere drops `job_seen_since` and `billed_to`, and A -> B -> A recounted the job's span). Never cleared, as
+    # `released_spend` is not.
+    jobs_met: set[tuple[str | None, str]] = field(default_factory=set)
     # Every pilot a cold-block probe named as a billed block's own while it provisioned (server._probe_cold_block: the
     # answer's `block_job_id`), keyed (endpoint id, job): this session's compute blocks before any worker answered on
     # them, so the envelope's meter counts each as the session's block, never as a job hpc-bridge did not start that
