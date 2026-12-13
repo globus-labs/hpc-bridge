@@ -45,7 +45,9 @@ and the block is not already on it ([[terms]] `quick_partition`, [[queues]]); th
 **`AllocationUnits`** (2026-12-13; catalog `Defaults.allocation_units`, [[Facility catalog]]): a facility's allocation
 unit in Slurm's billing — `billing_per_unit` (a number above 0, strict: no string, no bool, finite) and the unit's name
 on a partition with GPUs (`gpu`) and on one without (`cpu`), at least one, each a few plain words (`UNIT_NAME`) and
-never one of hpc-bridge's own units (`OWN_UNITS`: "billing units", "node-hours", any case — review round 1); frozen,
+never one of hpc-bridge's own units (`OWN_UNITS`, compared by letters and digits alone, case aside: "billing units",
+"Node Hours", "node-hours." — review rounds 1 and 2); kept stripped, a run of spaces read as one, as the runner
+compares it with its cap's unit word for word; frozen,
 so a `MachineProfile` holding it stays hashable. `unit_for(shape)`: `gpu` where the partition is known to have GPUs
 (its `node_gpus`; a GPU billing weight only where those are not known: a known `gpus: 0` is a CPU partition), `cpu` on
 any other, None where that kind has no name. `BlockTerms`'

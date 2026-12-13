@@ -155,8 +155,10 @@ installed plugin only when that version changes); git tags mark releases.
     unchanged: billing units, or the allocation listing's unit (Anvil's SU). The billed sweeps' figures still reconcile
     (Anvil 0.0125 and 0.0384 SU, Expanse 0.0103 SU, Delta 0.0225 and 0.0378 GPU-hours, DeltaAI 0.0095 GPU-hours,
     pinned);
-  - (review round 1, `tests/test_allocation_units.py` "review round 1") a unit's name may not be one of hpc-bridge's
-    own ("billing units", "node-hours", any case: `models.OWN_UNITS`); a partition known to have no GPUs (`gpus: 0`) is
+  - (review rounds 1 and 2, `tests/test_allocation_units.py` "review round 1" and "2") a unit's name may not be any
+    spelling of hpc-bridge's own ("billing units", "Node Hours", "node-hours.": `models.OWN_UNITS`, compared by letters
+    and digits alone), and is kept stripped, a run of spaces read as one ("GPU-hours " had made the runner refuse every
+    Delta GPU block); a partition known to have no GPUs (`gpus: 0`) is
     a CPU partition whatever its billing weights say (`AllocationUnits.unit_for`); and on a facility that states
     allocation units, a figure the terms did not convert reads "billing units", never an allocation listing's label —
     so a registry unit's name on a charge always means the terms converted it, as the runner reads it.

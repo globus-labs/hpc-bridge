@@ -587,3 +587,38 @@ async def test_r1_terms_on_a_facility_with_allocation_units_never_label_a_raw_fi
     app.charge_unit = "SU"
     r = await _terms(app, account=DELTA_ACCOUNT, partition="cpu", cores=4, walltime="01:00:00")
     assert (r.block.max_charge, r.block.charge_unit) == (4000.0, "billing units"), r.block
+
+
+# ==== review round 2 (777306d) ===========================================================================================
+# The own-unit check compared only `.strip().lower()` against four exact spellings, and a name kept its whitespace as
+# written (the reviewer's probe, scratchpad reviewunitsr2/test_probe_unit_names.py: 7 failures on 777306d).
+
+@pytest.mark.parametrize("name", ["node hours", "Node Hours", "billing-units", "Billing  Units", "billing units.",
+                                  "node-hours.", "billingunits", "Node.Hours", "node hour"])
+def test_r2_any_spelling_of_hpc_bridges_own_units_is_refused(name):
+    """Red on 777306d for the probe's six (and "billingunits", "Node.Hours"): they passed, and the terms would quote
+    billing ÷ 1000 as "at most 0.13 node hours". Compared by letters and digits alone, case aside: refused at ingest,
+    dropped when read."""
+    raw = {"billing_per_unit": 1000, "gpu": name, "cpu": "core-hours"}
+    with pytest.raises(ValidationError):
+        _units_model().model_validate(raw)
+    row = _raw("delta")
+    bad = {**row, "defaults": {**row["defaults"], "allocation_units": raw}}
+    assert allocation_units_raw_problems(bad), name
+    assert CatalogEntry.model_validate({k: v for k, v in bad.items() if k != "aliases"}).defaults.allocation_units \
+        is None
+
+
+async def test_r2_a_units_name_is_kept_without_stray_whitespace_so_the_terms_and_the_runner_read_it():
+    """Red on 777306d: "GPU-hours " was kept as written — the terms said 'GPU-hours ' and "1000 per GPU-hours " (the
+    singular missed), and the runner, comparing it with its cap's "GPU-hours", refused every Delta GPU block as cost
+    not known. The name is stripped, and a run of spaces inside it read as one."""
+    units = _units_model().model_validate({"billing_per_unit": 1000, "gpu": "  GPU-hours ", "cpu": "core  hours"})
+    assert (units.gpu, units.cpu) == ("GPU-hours", "core hours")
+    app = _ssh_app("delta", DELTA_ACCOUNT)
+    app.facility.allocation_units = units
+    t = (await _terms(app, account=DELTA_ACCOUNT, partition="gpuA40x4", gpus=1, cores=4, walltime="00:15:00")).block
+    assert (t.max_charge, t.charge_unit) == (0.13, "GPU-hours"), t
+    assert (t.charge_basis or "").endswith(" = 125 billing units, 1000 per GPU-hour"), t.charge_basis
+    price = _price(app, t, "GPU-hours")
+    assert price is not None and (price.worst, price.per_unit) == (0.13, 1000.0), price

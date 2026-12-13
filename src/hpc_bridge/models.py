@@ -273,8 +273,14 @@ class PartitionShape(BaseModel):
 # A unit's name as the terms say it after a figure: a few plain words ("GPU-hours", "core-hours", "SU")
 UNIT_NAME = re.compile(r"[A-Za-z][A-Za-z0-9 .-]{0,23}")
 # hpc-bridge's own units (resources.BILLING_UNITS, NODE_HOURS), never an allocation unit's name: billing ÷ 1000 called
-# "billing units" would read a thousandth of the bill in the very unit sacct counts (review round 1 of the units work)
-OWN_UNITS = frozenset({"billing units", "billing unit", "node-hours", "node-hour"})
+# "billing units" would read a thousandth of the bill in the very unit sacct counts (review rounds 1 and 2 of the units
+# work). Compared canonically (`_canonical`), so no spelling of them slips through: "Node Hours", "billing-units.".
+OWN_UNITS = frozenset({"billingunit", "billingunits", "nodehour", "nodehours"})
+
+
+def _canonical(name: str) -> str:
+    """A unit's name as compared with OWN_UNITS: its letters and digits alone, lowercase."""
+    return re.sub(r"[^a-z0-9]", "", name.lower())
 
 
 class AllocationUnits(BaseModel):
@@ -294,11 +300,16 @@ class AllocationUnits(BaseModel):
     @field_validator("gpu", "cpu")
     @classmethod
     def _whole_name(cls, v: str | None) -> str | None:
-        if v is not None and not UNIT_NAME.fullmatch(v):
+        """The name as the terms say it — stripped, a run of spaces read as one (the runner compares it with its cap's
+        unit word for word) — or refused: not a few plain words, or a spelling of hpc-bridge's own units."""
+        if v is None:
+            return None
+        name = " ".join(v.split())
+        if not UNIT_NAME.fullmatch(name):
             raise ValueError(f"not a unit's name: {v!r}")
-        if v is not None and v.strip().lower() in OWN_UNITS:
+        if _canonical(name) in OWN_UNITS:
             raise ValueError(f"{v!r} is hpc-bridge's own unit, never an allocation's")
-        return v
+        return name
 
     @model_validator(mode="after")
     def _named(self) -> AllocationUnits:
