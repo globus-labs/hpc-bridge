@@ -84,8 +84,10 @@ connect to Sophia
 
 | Way in | Checked | Result | What that proved |
 |---|---|---|---|
-| NCSA's own endpoint (no SSH) | 2026-12-12 | ✓ connects | attached to the facility's endpoint and let go |
-| your own endpoint over SSH | 2026-12-12 | ✓ connects | set up on a login node, ran commands there, left nothing running |
+| NCSA's own endpoint (no SSH) | 2026-12-13 | ✓ connects | attached to the facility's endpoint and let go |
+| NCSA's own endpoint (no SSH) | 2026-12-13 | ✓ runs | started a small billed block, ran a command on a compute node, and the scheduler's own record of its cost stayed within what hpc-bridge said it could cost (0.0378 GPU-hours) |
+| your own endpoint over SSH | 2026-12-13 | ✓ connects | set up on a login node, ran commands there, left nothing running |
+| your own endpoint over SSH | 2026-12-13 | ✓ runs | started a small billed block, ran a command on a compute node, and the scheduler's own record of its cost stayed within what hpc-bridge said it could cost (0.0225 GPU-hours) |
 
 **Try it.** Ask your agent:
 
@@ -98,7 +100,7 @@ connect to Delta
 - NCSA's own endpoint (no SSH): An NCSA project code for a Delta allocation to charge; your Globus login linked to your Delta account.
 - Your own endpoint over SSH: An NCSA project code for a Delta allocation to charge; your NCSA password and Duo, once, in your own terminal.
 
-**Not checked yet:** a billed block (runs) · jobs, campaigns and swarms (full).
+**Not checked yet:** jobs, campaigns and swarms (full).
 
 ## NCSA DeltaAI
 
@@ -176,7 +178,8 @@ connect to Anvil
 
 | Way in | Checked | Result | What that proved |
 |---|---|---|---|
-| your own endpoint over SSH | 2026-12-12 | ✓ connects | set up on a login node, ran commands there, left nothing running |
+| your own endpoint over SSH | 2026-12-13 | ✓ connects | set up on a login node, ran commands there, left nothing running |
+| your own endpoint over SSH | 2026-12-13 | ✓ runs | started a small billed block, ran a command on a compute node, and the scheduler's own record of its cost stayed within what hpc-bridge said it could cost (0.0103 SU) |
 
 **Try it.** Ask your agent:
 
@@ -186,7 +189,7 @@ connect to Expanse
 
 **You need:** An Expanse project to charge; your ACCESS password and a one-time code, once, in your own terminal.
 
-**Not checked yet:** a billed block (runs) · jobs, campaigns and swarms (full).
+**Not checked yet:** jobs, campaigns and swarms (full).
 
 ## TAMU ACES
 
