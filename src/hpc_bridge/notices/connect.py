@@ -227,6 +227,9 @@ def _ssh_left_note(app: AppCtx, old_eid: str, *, same: bool, queued: int, left: 
                      f"last task (min_blocks=0){_skipped_end(app)}")
     if left is not None and left.pilots is not None:
         parts += _pilots_left_words(left.pilots)
+    if left is not None and left.held is not None:   # #212: the hold ends with this connect, the job it was for may not
+        parts.append(f"the block request this session's last check went to may have queued a job — {left.held}, and "
+                     "parsl read no job id, so a job of it may be queued and billing (its job id is unknown here)")
     if not parts and not queued:
         return ""
     things = "a check (or command) of hpc-bridge's" if queued == 1 else f"{queued} checks (or commands) of hpc-bridge's"

@@ -1289,16 +1289,246 @@ async def test_teardown_aborts_when_ssh_itself_fails_and_keeps_the_record(tmp_pa
     assert store.get(alias="a", name="hpc-bridge").seeded_credentials is True  # the record stays
 
 
-async def test_teardown_treats_a_gce_stop_error_as_stopped_only_if_the_daemon_is_gone():
+def _test_clock(monkeypatch) -> dict:
+    """The teardown's waits on the test's clock: each `_sleep` moves it on, nothing really sleeps, and the teardown's
+    real-time bound reads it (`time.monotonic`; the event loop keeps the real one: conftest)."""
+    clock = {"t": 0.0}
+
+    async def advance(s):
+        clock["t"] += s
+
+    monkeypatch.setattr(remote, "_sleep", advance)
+    monkeypatch.setattr(remote.time, "monotonic", lambda: clock["t"])
+    return clock
+
+
+async def test_teardown_treats_a_gce_stop_error_as_stopped_only_if_the_daemon_is_gone(monkeypatch):
     class _Traceback(_FakeRemoteCLI):
         async def stop(self, name):
             self.calls.append(("stop", name))
             return (1, "Traceback … psutil.NoSuchProcess")
 
+    clock = _test_clock(monkeypatch)
     cli = _Traceback(status="configured")  # the daemon did die on the way out
     assert (await SlurmFacility(_profile(), cli=cli).teardown("eid-1"))["stopped"] is True
-    cli2 = _Traceback(status="running")  # it did not
-    assert (await SlurmFacility(_profile(), cli=cli2).teardown("eid-1"))["stopped"] is False
+    assert clock["t"] == 0   # read once: gone, no wait
+    cli2 = _Traceback(status="running")  # it did not, all the while the teardown watched
+    report = await SlurmFacility(_profile(), cli=cli2).teardown("eid-1")
+    assert report["stopped"] is False and report["stop_waited"] == remote._STOP_SETTLE_S
+    assert report["shutting_down"] is False   # the stop never said it signalled the manager: it failed
+
+
+# gce 4.12's `stop`, live on Anvil 2026-12-12: it signals the manager, waits 10 s for it (psutil), and exits non-zero
+# with this traceback when the manager is not gone by then — the manager finished its shutdown half a second later
+GCE_STOP_GAVE_UP = ('Traceback (most recent call last):\n  File ".../psutil/_psposix.py", line 123, in sleep\n'
+                    '    raise TimeoutExpired(timeout, pid=pid, name=proc_name)\n'
+                    'psutil.TimeoutExpired: timeout after 10 seconds (pid=4242)')
+
+
+class _SlowManager(_FakeRemoteCLI):
+    """A manager whose own shutdown takes `exits_after` seconds (the test's clock) after `stop`, which gives up waiting
+    for it (GCE_STOP_GAVE_UP); `list` says running until then."""
+
+    def __init__(self, clock: dict, exits_after: float) -> None:
+        super().__init__()
+        self.clock, self.exits_after, self.stopped_at = clock, exits_after, None
+
+    async def stop(self, name):
+        self.calls.append(("stop", name))
+        self.stopped_at = self.clock["t"]
+        return (1, GCE_STOP_GAVE_UP)
+
+    async def status(self, name):
+        self.calls.append(("status", name))
+        gone = self.stopped_at is not None and self.clock["t"] - self.stopped_at >= self.exits_after
+        return "configured" if gone else "running"
+
+
+async def test_teardown_waits_out_a_manager_still_shutting_down_after_its_stop(monkeypatch):
+    clock = _test_clock(monkeypatch)
+    cli = _SlowManager(clock, exits_after=4.0)
+    report = await SlurmFacility(_profile(), cli=cli).teardown("eid-1", wipe_credentials=True)
+    assert report["stopped"] is True and report["deleted"] is True and report["error"] == "", report
+    assert 4.0 <= clock["t"] <= 4.0 + remote._STOP_SETTLE_POLL_S   # waited it out, read every poll interval
+    assert _kinds(cli)[:2] == ["stop", "status"] and _kinds(cli).index("delete") > _kinds(cli).index("stop")
+
+
+async def test_teardown_judges_a_manager_still_running_only_after_its_bounded_wait(monkeypatch):
+    clock = _test_clock(monkeypatch)
+    cli = _SlowManager(clock, exits_after=1e9)
+    report = await SlurmFacility(_profile(), cli=cli).teardown("eid-1", wipe_credentials=True)
+    assert report["stopped"] is False and not report["deleted"] and not report["credentials_wiped"], report
+    assert clock["t"] == remote._STOP_SETTLE_S == report["stop_waited"]   # bounded: never past it
+    assert report["shutting_down"] is True and "TimeoutExpired" in report["error"]   # signalled, and still exiting
+    assert _kinds(cli).count("status") == int(remote._STOP_SETTLE_S / remote._STOP_SETTLE_POLL_S) + 1
+    assert "delete" not in _kinds(cli) and "wipe" not in _kinds(cli)   # nothing removed from under a live manager
+
+
+async def test_a_manager_read_running_then_a_list_that_times_out_is_never_removed_from_under(monkeypatch):
+    # review round 1, #1: a "running" read, then a `list` that timed out, made the stop "unconfirmed" (None), and the
+    # delete, the uep dirs' rm and the token store's wipe all ran with the manager last measured running
+    class _RunningThenSlow(_SlowManager):
+        async def status(self, name):
+            if "status" in _kinds(self):
+                self.calls.append(("status", name))
+                raise TimeoutError()
+            return await super().status(name)
+
+    clock = _test_clock(monkeypatch)
+    cli = _RunningThenSlow(clock, exits_after=1e9)
+    fac = SlurmFacility(_profile(), cli=cli)
+    fac._seeded_credentials = True
+    report = await fac.teardown("eid-1", wipe_credentials=True)
+    assert report["stopped"] is False and report["stop_waited"] == 0.0 and report["shutting_down"] is True, report
+    assert not {"delete", "remove_uep_dirs", "wipe"} & set(_kinds(cli)), _kinds(cli)
+    # a FIRST read that times out measured nothing: unconfirmed, as before (a slow filesystem)
+    class _SlowFirst(_SlowManager):
+        async def status(self, name):
+            raise TimeoutError()
+
+    assert (await SlurmFacility(_profile(), cli=_SlowFirst(clock, 1e9)).teardown("eid-1"))["stopped"] is None
+
+
+async def test_the_wait_for_a_manager_is_bounded_in_real_time_and_says_how_long_it_watched(monkeypatch):
+    # review round 1, #6: the bound counted only the sleeps, and each `list` had `_gce`'s 120 s — a slow login node
+    # made the wait 30 s + 7 slow lists while the answer said 30 s
+    clock = _test_clock(monkeypatch)
+
+    class _SlowList(_SlowManager):
+        async def status(self, name):
+            clock["t"] += 12.0   # each `list` takes 12 s on this login node
+            return await super().status(name)
+
+    report = await SlurmFacility(_profile(), cli=_SlowList(clock, exits_after=1e9)).teardown("eid-1")
+    assert report["stopped"] is False and clock["t"] < remote._STOP_SETTLE_S + 12.0 + remote._STOP_SETTLE_POLL_S
+    assert report["stop_waited"] == clock["t"]   # what it said is how long it watched, the lists included
+
+
+async def test_a_list_that_times_out_during_the_wait_is_not_known_and_removes_nothing(monkeypatch):
+    # review round 2, #1: a read that timed out (its own `_gce` timeout) may have been about to say "running": it is
+    # not known, and not known removes nothing
+    class _TimesOut(_SlowManager):
+        async def status(self, name):
+            raise TimeoutError()
+
+    cli = _TimesOut(_test_clock(monkeypatch), 1e9)
+    fac = SlurmFacility(_profile(), cli=cli)
+    fac._seeded_credentials = True
+    report = await fac.teardown("eid-1", wipe_credentials=True)
+    assert report["stopped"] is None and "timed out" in report["error"], report   # unconfirmed: nothing measured
+    assert not {"delete", "remove_uep_dirs", "wipe"} & set(_kinds(cli)), _kinds(cli)
+    assert not report["deleted"] and not report["credentials_wiped"]
+
+
+async def test_a_slow_stop_that_worked_is_torn_down_its_slow_list_is_waited_for(monkeypatch):
+    # review round 3, #1: on a uniformly slow login node (Expanse) the stop's ssh timed out and its `list` re-check took
+    # longer than 30 s and said "configured". f0d38fd waited for that `list` (its own 120 s) and tore down; a cut at the
+    # teardown's 30 s made every retry NOT CONFIRMED. Each read has its own timeout again; the wait's real-time bound
+    # caps the rest, and may be overrun by one read.
+    import asyncio
+
+    monkeypatch.setattr(remote, "_TEARDOWN_SSH_S", 0.05)   # stands for 30 s; the `list` below for 30-120 s
+
+    class _SlowButGone(_FakeRemoteCLI):
+        async def stop(self, name):
+            self.calls.append(("stop", name))
+            raise TimeoutError()   # the stop's ssh timed out; it went through on the login node
+
+        async def status(self, name):
+            self.calls.append(("status", name))
+            await asyncio.sleep(0.3)   # slower than 30 s, inside `_gce`'s own 120 s
+            return "configured"
+
+    cli = _SlowButGone()
+    fac = SlurmFacility(_profile(), cli=cli)
+    fac._seeded_credentials = True
+    report = await fac.teardown("eid-1", wipe_credentials=True)
+    assert report["stopped"] is True and report["deleted"] and report["credentials_wiped"], report
+
+
+async def test_an_unconfirmed_stop_removes_nothing_only_a_read_that_says_stopped_does(monkeypatch):
+    # review round 2, #1: the stop timed out and so did its re-check — before, "unconfirmed" went on to delete
+    class _AllSlow(_FakeRemoteCLI):
+        async def stop(self, name):
+            self.calls.append(("stop", name))
+            raise TimeoutError()
+
+        async def status(self, name):
+            self.calls.append(("status", name))
+            raise TimeoutError()
+
+    cli = _AllSlow()
+    fac = SlurmFacility(_profile(), cli=cli)
+    fac._seeded_credentials = True
+    report = await fac.teardown("eid-1", wipe_credentials=True)
+    assert report["stopped"] is None and _kinds(cli) == ["stop", "status", "cancel_blocks"], _kinds(cli)
+    assert not report["deleted"] and not report["credentials_wiped"]
+
+
+async def test_a_list_that_fails_after_the_stop_says_the_manager_is_not_known_never_shutting_down(monkeypatch):
+    # review round 1, #5: a failed `list` (status None) read as "still shutting down 0 s after"
+    clock = _test_clock(monkeypatch)
+
+    class _ListBroke(_SlowManager):
+        async def status(self, name):   # None, with the failure kept, as RemoteEndpointCLI.status reads a failed `list`
+            self.calls.append(("status", name))
+            self.last_list_error = "AttributeError: 'Texttable' object has no attribute '_width'"
+
+    cli = _ListBroke(clock, exits_after=1e9)
+    report = await SlurmFacility(_profile(), cli=cli).teardown("eid-1", wipe_credentials=True)
+    assert report["stopped"] is False and report["shutting_down"] is False, report
+    assert "Texttable" in report["state_unknown"] and "delete" not in _kinds(cli)
+    assert "no login node is recorded" in report["error"]   # the hint stays: nothing says gce reached the manager
+
+    class _NotListed(_SlowManager):   # `list` answered, without this endpoint: its manager was not measured either
+        async def status(self, name):
+            """None, and no failure kept."""
+
+    report = await SlurmFacility(_profile(), cli=_NotListed(clock, 1e9)).teardown("eid-1")
+    assert report["stopped"] is False and report["shutting_down"] is False, report
+    assert report["state_unknown"] == "`globus-compute-endpoint list` did not show the endpoint after the stop"
+
+
+async def test_a_manager_that_outlives_the_wait_twice_is_stuck_not_shutting_down(monkeypatch):
+    # review round 1, #4: one that ignores the stop was "still shutting down" on every call, forever
+    cli = _SlowManager(_test_clock(monkeypatch), exits_after=1e9)
+    fac = SlurmFacility(_profile(), cli=cli)
+    first = await fac.teardown("eid-1")
+    second = await fac.teardown("eid-1")
+    assert first["shutting_down"] is True and not first.get("stuck"), first
+    assert second["shutting_down"] is False and second["stuck"] is True, second
+    assert (await fac.teardown("eid-2"))["shutting_down"] is True   # another endpoint starts its own count
+
+
+class _Moody(_SlowManager):
+    """A manager that is either hung (it ignores the stop) or stops at once, as `mode` says."""
+
+    mode = "hung"
+
+    async def stop(self, name):
+        self.calls.append(("stop", name))
+        return (0, "") if self.mode == "clean" else (1, GCE_STOP_GAVE_UP)
+
+    async def status(self, name):
+        self.calls.append(("status", name))
+        return "running" if self.mode == "hung" else "configured"
+
+
+@pytest.mark.parametrize("between", ["a teardown that stopped it", "a new start of its manager"])
+async def test_a_later_life_of_the_same_endpoint_starts_its_own_count(monkeypatch, between):
+    # review round 2, #3: the count was never cleared, so a later manager of the same id (re-adopted after a failed
+    # delete, or started again by a bring-up) was "stuck" on its first slow stop
+    cli = _Moody(_test_clock(monkeypatch), 1e9)
+    fac = SlurmFacility(_profile(), cli=cli)
+    assert (await fac.teardown("fake-eid"))["shutting_down"] is True
+    cli.mode = "clean"
+    if between == "a teardown that stopped it":
+        assert (await fac.teardown("fake-eid"))["stopped"] is True
+    else:
+        assert (await fac.provision(Profile(mode="interactive"))).endpoint_id == "fake-eid"   # `start`: a new manager
+    cli.mode = "hung"
+    later = await fac.teardown("fake-eid")
+    assert later["shutting_down"] is True and not later.get("stuck"), later
 
 
 async def test_teardown_keeps_the_record_when_delete_failed(tmp_path):

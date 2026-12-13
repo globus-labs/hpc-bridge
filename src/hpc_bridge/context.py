@@ -39,8 +39,14 @@ class Block:
     # When a worker of the block last answered (a check, a task's result): the warm trust a call skips its check on.
     # Voided alone by a failed dispatch or check, which keeps the block's identity (warmth._void_warm).
     warm_confirmed_at: float | None = None
-    # When the block was first confirmed warm (for its walltime).
+    # When the block started, for its walltime: its job's start as the scheduler reports it where the check that first
+    # confirmed it read one (`scheduler_start`), else that check's answer.
     since: float | None = None
+    # The block's job's start as the scheduler reports it (warmth._scheduler_start: the end the check that first
+    # confirmed the block read from inside it, less its walltime), when that check read one: its age (`since`) and its
+    # spend clock count from it. None: both count from that check's answer, so the worker's start-up before it is not
+    # in session_spend (the billed sweeps of 2026-12-12: every personal route's meter read under its bill by that).
+    scheduler_start: float | None = None
     # The scheduler job id the block's canary reported when it was first confirmed warm (None: unknown).
     job: str | None = None
     # When this block first went 'provisioning' (cleared on warm, at a terminal verdict and at a new block request) —
@@ -72,6 +78,11 @@ class Block:
     # The block's request went to a compute user endpoint of its own (warmth._fresh_block): no work of an earlier block
     # waits there, so its check never queues behind any (warmth._billed_behind).
     own_endpoint: bool = False
+    # The failed check of THIS block whose submit command may have queued its job — it exited 0, printed a job receipt
+    # or timed out (runner.may_have_queued; #212): the confirmation stands for that job and no further check is sent on
+    # it (warmth._confirm_worker: another would submit another job); the answers say so (server._cold_verdict). A stop
+    # (the shape goes) or a switch (a fresh Block) ends it.
+    may_be_queued: CanaryResult | None = None
     # D9's clock (warmth._billed_behind): where it was started, at the confirmation (set once: a clock banked and
     # started again meanwhile is never dated back twice), and — once the earlier work it ran for has ended — the
     # latest the block that work ran on could idle to, where it is banked. `behind_held`: that work as the last call
@@ -311,6 +322,9 @@ class EarlierBlock:
     mep: bool = False
     owner: str = ""             # the server that asked, for a notice ("pid N on host")
     owner_host: str = ""        # …and its host alone
+    # Why its job may be queued though its check failed (the record's `held`: runner.queued_cause, #212): a held
+    # request is named, never reused — a check to it would start its user endpoint again and submit another job.
+    held: str | None = None
 
     @property
     def job_ids(self) -> tuple[str, ...]:
@@ -394,6 +408,7 @@ class SshLeft:
     up: bool
     job: str | None = None
     pilots: SeenPilots | None = None
+    held: str | None = None      # a held block's cause (#212: runner.queued_cause): a job of it may be queued
 
 
 @dataclass
@@ -447,7 +462,9 @@ class LeftBlock:
     until: float | None          # the latest it can bill to (see `bound`); None: unknown
     left_at: float               # when it was left
     how: str                     # what left it: "stop" | "detach" | "reconnect" | "switch"
-    kind: Literal["block", "check"] = "block"  # "check": no block seen, only a check of ours still queued
+    # "check": no block seen, only a check of ours still queued; "held": no block seen, and the last check's submit may
+    # have queued a job (#212: `held` says why)
+    kind: Literal["block", "check", "held"] = "block"
     # What `until` is: "idle" — the facility's idle window after our last task, capped at its walltime; "walltime" —
     # its walltime alone (the idle window is unknown); "busy" — its walltime, because work of ours may still be on it.
     bound: str | None = None
@@ -459,12 +476,15 @@ class LeftBlock:
     partition: str | None = None  # the block's partition and account: the same pair is the same facility user
     account: str | None = None    # endpoint process, whose next block supersedes this one (with one block at most)
     multi: bool = False          # the shape could run more than one block (max_blocks > 1): "at least" this one
+    # The shape was held when it was left (#212): why its last check's job may be queued (runner.queued_cause). On a
+    # "held" entry that job is all there is; on a block, it may be queued beside it.
+    held: str | None = None
 
 
 def _left_state(b: LeftBlock, now: float) -> str:
     """'up': a block that may still bill (its latest end ahead, or unknown); 'released': presumed gone by its latest
-    end, not verified; 'queued': no block seen, only a check of ours queued."""
-    if b.kind == "check":
+    end, not verified; 'queued': no block seen, only a check of ours queued, or a job a held submit may have queued."""
+    if b.kind in ("check", "held"):
         return "queued"
     return "up" if b.until is None or b.until > now else "released"
 

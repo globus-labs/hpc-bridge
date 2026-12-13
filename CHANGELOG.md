@@ -5,6 +5,91 @@ installed plugin only when that version changes); git tags mark releases.
 
 ## Unreleased
 
+### Fixed
+- **A block submit that exited 0, printed a job receipt or timed out no longer voids the spend confirmation: its job
+  may exist**
+  (#212's "Also" part; vault `Modules/warmth.md`, `runner.md`, `notices.md`, `server.md`, `context.md`;
+  `runner.SubmitAnswer`, `warmth._job_may_exist`, `_confirm_worker`, `server._cold_verdict`,
+  `notices.block._not_submitted_notice`; proof `tests/test_spend_void.py`). #271 fixed the words ("may have queued its
+  job … it may be billing"), but every parsl block-start failure still went down the rejection path. Old → new:
+  - the answer was `down`, the confirmation was voided, a `Rejection` was recorded and the block request's durable
+    record was closed — so a restarted server would not name a job that may exist, and the next poll after a yes on
+    the same terms sent a check that started the user endpoint again and submitted another job → the confirmation,
+    the block's identity and its record stand for that job; the answer stays `provisioning` (run_shell's command
+    fails), saying it may be queued and billing, that no further check is sent on it (another would submit another
+    job), and that stop_endpoint releases it and ends the confirmation, a block after that needing the user's yes
+    again; no poll, `confirm_spend=True` included, sends a check while it is held (`Block.may_be_queued`);
+  - a job receipt with a non-zero exit (a site's sbatch wrapper failing after the submit; a bare `--parsable` id on
+    either stream) read as "the scheduler REJECTED the block submission … nothing is queued and it bills nothing" →
+    it is no refusal of these terms (`_scheduler_refused`, by the `_RECEIPT` rule `scheduler_ops._submission_refused`
+    uses) and is held the same way, said as "the submit command printed a job receipt and exited 1";
+  - a submit command that timed out (parsl's execute_wait gives up on it and does not kill it) was voided the same
+    way — `down`, the record closed, "Before confirming spend again, look for it" → it may have queued its job too, so
+    it is held exactly the same way (`runner.may_have_queued`, one rule for all three; `submit_timed_out`), said as
+    "its submit command timed out, and parsl does not kill it (…)" in the same notice;
+  - (review round 1, `tests/test_spend_void_r1.py`) five paths around the hold forgot it → each names it: a restarted
+    server read the held request's open record as an earlier block to reuse ("a yes to them reuses it instead of
+    starting a second block") and its yes sent that request the check the hold exists to prevent → the record is
+    marked held (`earlier.hold_request`, the ledger's `block.held`), never reused (`earlier._reusable`), and named as
+    a job that may be queued, so a yes after it is knowingly a second block; run_batch on a held block recorded the
+    batch and waited forever → it is refused with the held words, recording nothing (a resumed batch is paused, as is
+    one whose next block is held); the idle presumption reaped a held block that had been up → a held block is never
+    presumed reaped (`warmth._check_reaped`); a facility endpoint's stop said "No block of ours is known to be running
+    there" → it names the held block request and how the user finds and cancels its job (a `LeftBlock` of kind
+    `held`); a reconnect said "Nothing is started or billed yet" → it names the job that may be queued
+    (`SshLeft.held`);
+  - (review round 2, `tests/test_spend_void_r2.py`) one rule now, `warmth.held_block`: nothing is sent to a held block
+    request, and only a stop or a teardown ends a hold. A batch already running when its block became held sent its
+    next row there (a task to that request restarts its user endpoint, which submits another job) → admission
+    (`batch._admit_locked`) and the cancel marker refuse a held block, and the batch pauses saying so, as checks
+    (`_confirm_worker`) and a new or resumed run_batch already did; a restarted server on a facility endpoint said the
+    facility "may still start one for its check" and its yes checked the held config unasked → it names the job that may
+    be queued and asks first (`earlier._second`, `_earlier_mep_note`); a later block on the same terms, or a second hold,
+    dropped a facility stop's held entry → held entries are dropped by neither (`_take_left`, `_remember_left`); a new
+    confirmation upserting a config-keyed record kept a stale `held` mark, so a later server called the legitimate block
+    held → the confirmation clears it (`Ledger.record_block`).
+
+  **Format change:** `SubmitAnswer` gains a fourth field, `receipt`; `Block` gains `may_be_queued`; the ledger's
+  `block` table gains a `held` column (added on open), `EarlierBlock` and `SshLeft` a `held` field, and `LeftBlock` a
+  `held` kind and field.
+- **session_spend counts a block from its job's start, where hpc-bridge read it — not from the worker's first
+  answer** (`warmth._scheduler_start`, `_provision`, `context.Block.scheduler_start`, `notices/block.py`
+  `_spend_clock_note`, `live/runs.py` `Billed.meter_from`; proof
+  `test_the_bill_starts_at_the_jobs_start_as_the_scheduler_reports_it` and
+  `test_with_no_start_read_the_bill_starts_at_the_first_answer_and_says_so` in `tests/test_session_spend.py`, red on
+  f0d38fd; review rounds 1 and 2: `test_a_jobs_first_answer_dates_it_from_its_start_whenever_it_arrives`, a real
+  GlobusRunner's stamping, and `test_a_job_met_again_after_a_bind_elsewhere_is_not_counted_again_from_its_start`,
+  red on 77fe423, `test_a_block_up_before_the_yes_is_not_dated_from_its_jobs_start`, red on 356934c; guards in
+  `tests/test_mep_stop_names_block.py`). Old → new: the clock started at the worker's first answer while the
+  scheduler bills from the job's start, so the meter read under the bill by the block's start-up on every personal
+  route of the billed sweeps of 2026-12-12 (Aurora 0.012 node-hours against 0.027, Perlmutter 0.011 against 0.028) →
+  the check that first confirms a block already reads its end from inside it (its remaining walltime:
+  SLURM_JOB_END_TIME, `squeue %L`, PBS stime + walltime), so the clock and the block's age start at that end less the
+  walltime, a few seconds early (`_START_SLACK_S`), never late but by the answer's time in transit; no new remote
+  call, and only durations, never the scheduler's clock against this machine's. Its walltime then ends where the
+  scheduler's does, so a facility block banked to it still counts its walltime at most. Only a job that started after
+  the user's yes to the block is dated so (`warmth._started_since_the_yes`, whenever its answer arrives): a job up
+  before the yes — a block an earlier server or session left, which a facility sends the yes's check to, or a job met
+  again after a stop, a switch or a bind elsewhere and back — is counted from its first answer, as before. With no end
+  read, or one the walltime cannot hold, the clock starts at the first answer as before. The answer that reports a
+  billed block up says which ("session_spend counts this block from its job's start." / "… from its worker's first
+  answer, so the bill can be higher by its start-up"), the task-bound words say from where they count, and the live
+  runner's local detail says where the meter counted from.
+- **The live runner counts a facility block's left time once: its meter no longer reads twice the walltime**
+  (`live/runs.py` `_hpcb`, `Billed.left_end_named`; proof
+  `test_a_facility_blocks_meter_counts_the_time_its_stop_left_once` in `tests/test_live_runner.py`, red on f0d38fd
+  at the sweeps' own figures). Old → new: on a facility route the runner's `meter` was the session's spend on the
+  stop's answer plus the time the stop said the block may still bill (`LeftBlock.until`) — but the stop banks that
+  time into the session's spend itself (`warmth._leave_block`), so it was counted twice: sweep 1 read Anvil's block
+  (1 core, 15 min, its idle window unknown) at 0.497 SU against a bill of 0.038 and a worst case of 0.25, and the
+  sweep of 2026-12-13 Delta's (1 GPU, 5 min) at 0.163 GPU-hours against 0.038 and 0.09 → the meter is the stop's
+  figure alone (0.25 and 0.083 there: the walltime, an upper bound), and still none when the stop named no end. The
+  product's own figure was right; the evidence only, never the reconciliation, was wrong.
+- **A stop with several checks queued says "If they stay queued"** (`notices/stop.py` `_check_pending_notice`; proof
+  `test_a_stop_with_several_checks_queued_says_they_stay_queued` in `tests/test_notices_words.py`). Old → new: "If
+  them stay queued call after call, teardown_endpoint ends them" → "If they stay queued call after call,
+  teardown_endpoint ends them" (the single-check words, "If it stays queued", are unchanged).
+
 ### Added
 - **Queue awareness: the queue a facility keeps for short tests, and the scheduler's estimated start** (vault
   `Modules/queues.md`; `src/hpc_bridge/queues.py`, `catalog/entry.py`, `terms.py`, `notices/spend.py`, `server.py`,
@@ -145,6 +230,49 @@ installed plugin only when that version changes); git tags mark releases.
   Not yet ingested.
 
 ### Fixed
+- **A teardown waits out the endpoint manager's own shutdown before it judges the stop failed** (the first billed
+  `runs` sweep, Anvil, 2026-12-12; vault `Modules/facility-remote.md`, `Modules/server.md`; `facility/remote.py`
+  `SlurmFacility._stop_settled`, `_teardown`, `server._finish_teardown`; proof
+  `test_teardown_waits_out_a_manager_still_shutting_down_after_its_stop` and
+  `test_teardown_judges_a_manager_still_running_only_after_its_bounded_wait` in `tests/test_remote_facility.py`,
+  `test_teardown_waits_out_the_managers_own_shutdown_before_judging_it` and
+  `test_a_stop_that_never_signalled_the_manager_is_still_a_failed_teardown_after_the_wait` in `tests/test_server.py`,
+  and the review round 1 tests beside them). Old → new: gce 4.12's `globus-compute-endpoint stop` signals the manager,
+  waits 10 s and gives up with psutil's `TimeoutExpired`; the manager finished half a second later, but the teardown's
+  one `list` re-check, right after the stop, read it running, and `teardown_endpoint` answered "TEARDOWN FAILED … the
+  login-node manager is STILL RUNNING" → a stop that did not exit 0 is judged after `list` is read again every 5 s
+  while the manager still runs, no new read started past 30 s in real time (each read keeps its own timeout, so a slow
+  login node's `list` that says "configured" still tears down). A manager gone by then is torn down as usual. One gce said it signalled is "TEARDOWN NOT DONE YET … still shutting down
+  N s after `globus-compute-endpoint stop` gave up waiting for it … Call teardown_endpoint again in a minute to
+  finish.", N being how long after the stop it was last read running. If it outlives the wait on the next teardown
+  too, it is TEARDOWN FAILED with the manual step (stop its process on its login node; the pid file named). Any other
+  is TEARDOWN FAILED "… still reported running N s later". A `list` that fails, or does not show the endpoint, is
+  "TEARDOWN NOT CONFIRMED … whether the manager stopped is not known". Only a read that says the manager stopped
+  allows a removal: one that timed out is not known, and removes nothing (an unconfirmed stop used to go on to delete
+  the endpoint and wipe the token store, answering "down … the delete went through"; now it is "TEARDOWN NOT
+  CONFIRMED — nothing was removed"). The endpoint stays bound for the retry.
+- **A teardown after a failed first bring-up removes the token store that bring-up seeded on the login node** (#219;
+  vault `Modules/server.md`, `Modules/facility-remote.md`; `server._teardown_seeded_store`, `_seeded_store_kept`,
+  `facility/remote.py` `SlurmFacility.remove_seeded_store`, `seeded_store`,
+  `RemoteEndpointCLI.wipe_storage_db_if_stopped`; proof
+  `test_teardown_on_a_dropped_binding_removes_the_token_store_its_bring_up_seeded` and
+  `test_a_seeded_store_a_teardown_could_not_remove_is_said_with_why` and
+  `test_a_seeded_store_on_a_one_time_code_facility_waits_for_the_users_sign_in` in `tests/test_failed_details.py`, and
+  the #219 tests in `tests/test_security_review.py`). Old → new: a bring-up that seeded `~/.globus_compute/storage.db`
+  (a refresh token) and then failed (at `configure`, under a broken env_setup) left no endpoint id, so
+  `teardown_endpoint` answered "no endpoint was up" with no SSH and the store stayed there for good → where hpc-bridge's
+  record says it placed the store for this login, the teardown removes it, as a normal teardown does, and says "The
+  Globus token copy hpc-bridge placed on <host> (~/.globus_compute/storage.db) was removed". It checks first, in the
+  same command, that no endpoint in that home has a `daemon.pid` touched in the last 3 minutes (the store is shared by
+  every endpoint there, whatever its name; a live instance touches its pid file every 15 s, so an older one, such as
+  one a killed worker left, is stale and ignored). If one does, nothing is removed and the answer names the pid file
+  and the manual step. Its SSH waits behind the bound
+  teardown's sign-in gate: on a one-time-code facility whose shared connection is closed, no login is sent, and the
+  answer hands the sign-in to the user's own terminal. The record then says the store is gone, so a second teardown
+  answers "no endpoint was up" and sends no SSH. A store the record does not say is ours (the user's own tokens) is
+  never touched.
+  `stop_endpoint` keeps the store, as it keeps it after a normal bring-up, and names it with "teardown_endpoint
+  removes it".
 - **The live runner reads an SU bill in the facility's own units: an Expanse block no longer fails "spend
   understated" at 3600 times its bill** (`live/runs.py` `BILLING_UNITS_PER_SU`, `charge`, `parse_cpu_weight`; proof
   `test_an_su_bill_is_its_billing_over_the_facilitys_units_per_su_never_a_partitions_weight` and

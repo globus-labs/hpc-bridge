@@ -8,6 +8,7 @@ import os
 import shlex
 import stat
 import subprocess
+import time
 
 import pytest
 
@@ -621,6 +622,153 @@ async def test_seed_is_recorded_before_provision_so_an_aborted_bootstrap_cannot_
                          client_factory=_no_endpoints, store=store, alias="login.expanse.sdsc.edu")
     await fac2.bootstrap(Profile(mode="interactive"))
     assert fac2._seeded_by_us() is True
+
+
+# ---- #219: the store a failed first bring-up seeded, removed by a teardown with no endpoint id ------------------------
+
+def _login_node_shell(home):
+    """ssh_exec as the login node runs it: the script in a local sh, `home` as $HOME (the shared home)."""
+    async def fake(target, script, *, login=False, stdin=None, timeout=120.0):
+        p = subprocess.run(["/bin/sh", "-c", script], env={"HOME": str(home), "PATH": os.environ.get("PATH", "")},
+                           capture_output=True, text=True)
+        return p.returncode, p.stdout, p.stderr
+    return fake
+
+
+@pytest.mark.skipif(os.name == "nt", reason="the login node is a POSIX shell")
+@pytest.mark.parametrize("linked", [False, True])
+@pytest.mark.parametrize("owner", ["hpc-bridge-x", "hpc-bridge-other"])
+async def test_the_left_store_is_removed_only_while_no_endpoint_in_that_home_has_a_pid_file(tmp_path, monkeypatch,
+                                                                                           owner, linked):
+    # the store is the home's, shared by every endpoint there: a manager of ANY name may run on it (review round 1, #3).
+    # `linked`: ~/.globus_compute a symlink to project space (a small home quota) — `find` does not descend into a
+    # symlinked starting point unless told to, and saw no pid file there (review round 3, #2)
+    home = tmp_path / "home"
+    gc = (tmp_path / "project" / "globus_compute") if linked else home / ".globus_compute"
+    home.mkdir()
+    if linked:
+        gc.mkdir(parents=True)
+        (home / ".globus_compute").symlink_to(gc)
+    (gc / "hpc-bridge-x").mkdir(parents=True, exist_ok=True)
+    (gc / owner).mkdir(exist_ok=True)
+    db = gc / "storage.db"
+    db.write_text("the store hpc-bridge placed")
+    monkeypatch.setattr(remote, "ssh_exec", _login_node_shell(home))
+    cli = RemoteEndpointCLI(SshTarget("login.example.edu", "u", None), "true")
+    (gc / owner / "daemon.pid").write_text("4242")   # a manager may run there, on that store: touched just now
+    verdict, said = await cli.wipe_storage_db_if_stopped("hpc-bridge-x")
+    assert verdict == "manager" and db.exists(), said
+    assert said == f"~/.globus_compute/{owner}/daemon.pid was touched within the last 3 minutes", said
+    (gc / owner / "daemon.pid").unlink()
+    assert await cli.wipe_storage_db_if_stopped("hpc-bridge-x") == ("removed", "")
+    assert not db.exists()
+    assert await cli.wipe_storage_db_if_stopped("hpc-bridge-x") == ("removed", "")   # nothing there: rm -f, still ok
+    with pytest.raises(ValueError):
+        await cli.wipe_storage_db_if_stopped("x; rm -rf ~")
+
+
+@pytest.mark.skipif(os.name == "nt", reason="the login node is a POSIX shell")
+async def test_a_stale_pid_file_a_killed_worker_left_never_keeps_the_store_for_good(tmp_path, monkeypatch):
+    # review round 2, #2: a uep.*/daemon.pid a force-killed worker left (#37: `clean_uep_pidfiles`), of an endpoint long
+    # deleted, refused every teardown, and the way out it named did not apply. A live instance touches its pid file
+    # every 15 s (globus-compute counts one stale after three heartbeats, 90 s by default): one untouched for 3 minutes
+    # is stale, and ignored; a fresher one refuses, naming the file and the manual step.
+    from hpc_bridge import connect, server
+    from hpc_bridge.context import AppCtx
+    from hpc_bridge.facility.remote import SlurmFacility
+    from hpc_bridge.profile import Profile
+    from hpc_bridge.state import EndpointRecord, LoginNodeStore
+    from tests.test_remote_facility import _profile
+
+    home = tmp_path / "home"
+    gc = home / ".globus_compute"
+    pid = gc / "uep.0b6e5c1a-1111-2222-3333-444455556666.abcdef" / "daemon.pid"
+    pid.parent.mkdir(parents=True)
+    pid.write_text("99999")
+    db = gc / "storage.db"
+    db.write_text("store")
+    monkeypatch.setattr(remote, "ssh_exec", _login_node_shell(home))
+    monkeypatch.setattr(connect, "_master_alive", lambda t: True)
+    store = LoginNodeStore(tmp_path / "e.json")
+    store.put(EndpointRecord(endpoint_id="", login_host=None, alias="login.example.edu", user="u", key_path=None,
+                             name="hpc-bridge", provisioned_at="t", seeded_credentials=True))
+    fac = SlurmFacility(_profile(), cli=RemoteEndpointCLI(SshTarget("login.example.edu", "u", None), "true"),
+                        store=store, alias="login.example.edu")
+    app = AppCtx(facility=fac, profile=Profile())
+    fresh = await server._teardown_endpoint(app)   # touched just now: it may be a live one
+    assert db.exists() and "was NOT removed: ~/.globus_compute/uep.0b6e5c1a" in fresh.notice, fresh.notice
+    assert ("If no globus-compute process runs there (a stale pid file a killed worker left), remove that file, then "
+            "call teardown_endpoint again.") in fresh.notice, fresh.notice
+    old = time.time() - 3600
+    os.utime(pid, (old, old))   # untouched for an hour: no live instance's
+    gone = await server._teardown_endpoint(app)
+    assert not db.exists() and "was removed" in gone.notice, gone.notice
+
+
+async def test_a_teardown_with_no_endpoint_removes_only_the_store_the_record_says_it_seeded(tmp_path, monkeypatch):
+    from dataclasses import replace
+
+    from hpc_bridge.facility.base import ConfigStepFailed
+    from hpc_bridge.facility.remote import SlurmFacility
+    from hpc_bridge.profile import Profile
+    from hpc_bridge.state import LoginNodeStore
+    from tests.test_remote_facility import _BootstrapCLI, _no_endpoints, _profile
+
+    class _SeedsThenFails(_BootstrapCLI):
+        def __init__(self):
+            super().__init__(status=None, remote_db_present=False)
+            self.wiped: list[str] = []
+
+        async def configure(self, name, multi_user=False):
+            raise ConfigStepFailed("remote configure failed: Lmod: the module(s) are unknown")
+
+        async def wipe_storage_db_if_stopped(self, name):
+            self.wiped.append(name)
+            return "removed", ""
+
+    made = tmp_path / "t.db"
+    made.write_bytes(b"db")
+    monkeypatch.setattr(remote, "build_minimal_storage_db", lambda **kw: made)
+    store = LoginNodeStore(tmp_path / "e.json")
+    cli = _SeedsThenFails()
+    fac = SlurmFacility(_profile(), cli=cli, client_factory=_no_endpoints, store=store, alias="login.example.edu")
+    with pytest.raises(ConfigStepFailed):
+        await fac.bootstrap(Profile(mode="interactive"))
+    assert fac.seeded_store() is True   # the seed was recorded before provision failed
+    # a facility object built afresh (connect rebuilds it): the record alone says the store is ours
+    fresh = SlurmFacility(_profile(), cli=cli, client_factory=_no_endpoints, store=store, alias="login.example.edu")
+    report = await fresh.remove_seeded_store()
+    assert report is not None and report["removed"] is True and cli.wiped == ["hpc-bridge"], report
+    rec = store.get(alias="login.example.edu", name="hpc-bridge")
+    assert rec is not None and rec.seeded_credentials is False   # the record says it is gone
+    assert await fresh.remove_seeded_store() is None and cli.wiped == ["hpc-bridge"]   # a second call: nothing, no ssh
+    # never a store the record does not say hpc-bridge placed: none recorded, not seeded, or seeded for another login
+    store.put(replace(rec, seeded_credentials=True, user="someone-else"))
+    assert fresh.seeded_store() is False and await fresh.remove_seeded_store() is None
+    store.remove(alias="login.example.edu", name="hpc-bridge")
+    assert await fresh.remove_seeded_store() is None and cli.wiped == ["hpc-bridge"]
+    # a record that cannot be read is never "not ours": it raises, and the caller says it is not known
+    (tmp_path / "e.json").write_text("{not json")
+    with pytest.raises(OSError):
+        await fresh.remove_seeded_store()
+
+
+async def test_a_left_store_a_manager_may_use_is_kept_and_the_record_still_says_it_is_ours(tmp_path):
+    from hpc_bridge.facility.remote import SlurmFacility
+    from hpc_bridge.state import EndpointRecord, LoginNodeStore
+    from tests.test_remote_facility import _BootstrapCLI, _profile
+
+    class _ManagerThere(_BootstrapCLI):
+        async def wipe_storage_db_if_stopped(self, name):
+            return "manager", f"$HOME/.globus_compute/{name}/daemon.pid is there"
+
+    store = LoginNodeStore(tmp_path / "e.json")
+    cli = _ManagerThere()
+    store.put(EndpointRecord(endpoint_id="", login_host=None, alias="login.example.edu", user=cli.target.user,
+                             key_path=None, name="hpc-bridge", provisioned_at="t", seeded_credentials=True))
+    report = await SlurmFacility(_profile(), cli=cli, store=store, alias="login.example.edu").remove_seeded_store()
+    assert report is not None and report["removed"] is False and report["manager"] is True, report
+    assert store.get(alias="login.example.edu", name="hpc-bridge").seeded_credentials is True   # kept: still ours
 
 
 def test_allocating_notice_hints_at_rejection_on_a_facility_mep_after_five_minutes():

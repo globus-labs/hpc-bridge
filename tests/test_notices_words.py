@@ -10,7 +10,7 @@ from hpc_bridge.notices import phrases
 from hpc_bridge.notices.earlier import _earlier_beside_note
 from hpc_bridge.notices.outcomes import _needs_confirmation_outcome, _scheduler_submit_notice
 from hpc_bridge.notices.spend import _needs_confirmation_notice
-from hpc_bridge.notices.stop import _check_words, _no_cancel_notice
+from hpc_bridge.notices.stop import _check_pending_notice, _check_words, _no_cancel_notice
 from hpc_bridge.profile import Profile
 from tests.fakes import FakeFacility
 
@@ -126,3 +126,16 @@ def test_a_left_check_and_a_stops_check_name_their_terms(monkeypatch):
               SentCheck(future=None, terms=(None, None), task_id="t2")]
     assert _check_words(checks, "queue") == (
         "hpc-bridge's checks for the block on queue 'debug', account 'acct' and the default queue (task t1, t2)", True)
+
+
+def test_a_stop_with_several_checks_queued_says_they_stay_queued():
+    """Red on main: "If them stay queued call after call, teardown_endpoint ends them" — the object pronoun as the
+    subject (the single-check case, "If it stays queued", was the only one a test reached)."""
+    app = AppCtx(facility=FakeFacility(), profile=Profile())
+    one = [SentCheck(future=None, terms=("debug", None), task_id="t1")]
+    two = [*one, SentCheck(future=None, terms=("debug", None), task_id="t2")]
+    said = _check_pending_notice(app, two, released=None, unknown=False, waited_s=0.0)
+    assert "If they stay queued call after call, teardown_endpoint ends them (the user's call)." in said, said
+    assert "If them" not in said
+    said = _check_pending_notice(app, one, released=None, unknown=False, waited_s=0.0)
+    assert "If it stays queued call after call, teardown_endpoint ends it (the user's call)." in said, said

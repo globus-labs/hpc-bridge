@@ -48,7 +48,20 @@ def _earlier_note(app: AppCtx, items: list[tuple[EarlierBlock, str | None]], *, 
     out = []
     for b, why_not in items:
         where = _partition_account(b.partition, b.account, word)
-        if not b.verified:
+        if b.held:   # its check failed on a submit that may have queued its job (#212): named, never reused
+            if b.jobs:
+                listed = f" The scheduler lists {_earlier_job_words(b.jobs)} of it."
+            elif not b.verified:
+                listed = (" Whether it is queued could not be read from the scheduler"
+                          + (f" ({unread})" if unread else "") + ".")
+            else:
+                listed = " The scheduler lists no job of it yet."
+            out.append(f"An earlier hpc-bridge session's block request on this endpoint (asked for at "
+                       f"{_wall_clock(b.confirmed_at)}, on {where}) may have queued a job: {b.held}, and parsl read no "
+                       f"job id, so a job of it may be queued and billing.{listed} hpc-bridge sends it no check (one "
+                       "would submit another job); stop_endpoint cancels every block of this endpoint and says when "
+                       "none is left.")
+        elif not b.verified:
             what = f"block job {b.job}" if b.job else f"block request (asked for at {_wall_clock(b.confirmed_at)})"
             why = f" ({unread})" if unread else ""
             out.append(f"An earlier hpc-bridge session's {what} is on record for this endpoint, on {where}; whether it "
@@ -83,6 +96,12 @@ def _earlier_mep_note(b: EarlierBlock, scheduler: str | None) -> str:
     until = (f", at the latest until its walltime ends at {_wall_clock(end)}" if end is not None else
              " (its walltime's end is unknown here)")
     where = f", partition {b.partition!r}" if b.partition else ""
+    if b.held:   # #212: its check failed on a submit that may have queued its job
+        return (f"An earlier hpc-bridge session's block request on this facility endpoint (asked for at "
+                f"{_wall_clock(b.confirmed_at)}{where}) may have queued a job: {b.held}, and parsl read no job id, so "
+                "a job of it may be queued and billing. hpc-bridge cannot read this facility's scheduler, so this is "
+                "not verified; the user looks for it on the facility and cancels it there — stop_endpoint here cannot "
+                "cancel it. A yes to the same terms sends a check that submits another job beside it. ")
     if not b.job:
         return (f"An earlier hpc-bridge session asked this facility endpoint for a block at "
                 f"{_wall_clock(b.confirmed_at)}{where} and never saw it come up: it may have ended, or never started, "

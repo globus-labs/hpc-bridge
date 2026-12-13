@@ -18,7 +18,8 @@ cleared. `ShapeRuntime.switch.terms` / `switch.reap_terms` are `(partition, acco
 
 **ShapeRuntime's groups (code review 2026-12).** The fields that are set and cleared together are small records, so
 each is reset in one line:
-- `block` (`Block`): the current block's liveness (`warm_confirmed_at`), age (`since`), scheduler `job`,
+- `block` (`Block`): the current block's liveness (`warm_confirmed_at`), age (`since`), its job's start as the
+  scheduler reports it where the check read one (`scheduler_start`: its age and spend clock count from it), scheduler `job`,
   `last_proof_at`, `clock_stopped_at` and cold-start grace clock (`cold_since`, once `ShapeRuntime.provisioning_since`).
   A reap ([[warmth]] `_mark_reaped`), a rejected submission (`_void_rejected`) and a switch (`_repoint`) set
   `rt.block = Block()`; `_void_warm` clears `block.warm_confirmed_at` alone, since a failed dispatch or check keeps the
@@ -30,7 +31,9 @@ each is reset in one line:
   sync-wait, beside the runtime's `inflight`) and `rows` (batch rows, beside `batch_inflight`). The runtime's counts
   beyond them went out on an earlier block. `answer` is the last check a worker of it answered, which a first
   confirmation dates it by and names it from. `own_endpoint` is set when its request went to a compute user endpoint
-  of its own (`warmth._fresh_block`). `behind_from` / `behind_until` are D9's clock: where it started, and the latest
+  of its own (`warmth._fresh_block`). `may_be_queued` is the failed check whose submit command exited 0, printed a
+  job receipt or timed out: the confirmation stands for that job, and no further check is sent on the block while it is set
+  (`warmth._job_may_exist`, #212). `behind_from` / `behind_until` are D9's clock: where it started, and the latest
   it bills to once the earlier work has ended (`warmth._billed_behind`). `behind_held` is the earlier work the last
   call found out: poll handles (one popped by an orphan poll stays out until its own end), let-go rows, and the
   runtime itself for calls and rows beyond the block's counts.
@@ -74,9 +77,9 @@ config the cache rung read from `facilities.json` (id → the `ssh_host` the cal
 lets [[connect]] drop such a config when its bring-up fails or hands off, and re-read the record for that host on the
 next connect (Perlmutter report, left-over local state). A `details=` for the id removes the mark.
 
-**Blocks an earlier server left (2026-11-06; [[earlier]]).** `EarlierBlock` is a ledger `block` record of an earlier server process as this one last read it from the scheduler (its live pilots as (job, state, reason, word), `verified`, `mep`, its terms, the hash of its config as sent, when it came up and its walltime); `EarlierView` one endpoint's read (when, the blocks, why the scheduler could not be read). `AppCtx.earlier` keeps the latest view per endpoint, `AppCtx.earlier_told` the blocks a spend question of this process named (a yes after that is given knowing), and `ShapeRuntime.earlier_reused` the block a confirmation took over, for its answer.
+**Blocks an earlier server left (2026-11-06; [[earlier]]).** `EarlierBlock` is a ledger `block` record of an earlier server process as this one last read it from the scheduler (its live pilots as (job, state, reason, word), `verified`, `mep`, its terms, the hash of its config as sent, when it came up and its walltime, and `held`: why a held request's job may be queued, #212 — never reused); `EarlierView` one endpoint's read (when, the blocks, why the scheduler could not be read). `AppCtx.earlier` keeps the latest view per endpoint, `AppCtx.earlier_told` the blocks a spend question of this process named (a yes after that is given knowing), and `ShapeRuntime.earlier_reused` the block a confirmation took over, for its answer.
 
-**Blocks a stop left (#178).** `LeftBlock` is what a facility endpoint's stop, detach, reconnect or partition/account switch left running, kept in `AppCtx.left_blocks` only to name it later. `_left_state` says what one is now: `up` (may still bill), `released` (presumed gone by its latest end, not verified) or `queued` (only a check of ours). It sits beside the record (moved from [[warmth]] in the notices split's review round), so [[notices]] `notices.stop`, which words it, does not import the state machine.
+**Blocks a stop left (#178).** `LeftBlock` is what a facility endpoint's stop, detach, reconnect or partition/account switch left running, kept in `AppCtx.left_blocks` only to name it later. `_left_state` says what one is now: `up` (may still bill), `released` (presumed gone by its latest end, not verified) or `queued` (only a check of ours, or — kind `held`, #212 — a job a held block's submit may have queued, its cause in `held`; a block left while held carries `held` too). `SshLeft.held` is the same for an SSH endpoint's re-bind. It sits beside the record (moved from [[warmth]] in the notices split's review round), so [[notices]] `notices.stop`, which words it, does not import the state machine.
 
 **Block environments (PR 3, 2026-11-05; [[envs]]).** These fields hold the session's env state:
 - `AppCtx.env_spec`: the session's env (an `envs.EnvSpec`). It applies to the user's commands on both shapes, and never to the internal session.
