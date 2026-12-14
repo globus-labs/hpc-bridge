@@ -723,7 +723,8 @@ create table if not exists steward (
   rc integer,
   reason text,
   ended_at real,
-  t_ended real
+  t_ended real,
+  t_last real
 );
 create index if not exists steward_by_ref on steward (kind, ref);
 """
@@ -737,8 +738,9 @@ create index if not exists steward_by_ref on steward (kind, ref);
 #   terminated.
 # - steward: one per steward heard. `native`: the scheduler job (an array task as <id>_<task>); `end_time` as it read
 #   it; `started_at` / `ended_at`: when its `started` / its `exit` or `ending` was read (our clock); `t_started` /
-#   `t_ended`: its own clock in those events (shown only, never used for liveness); `last_seq`: the newest event taken
-#   (an event at or below it is a duplicate, dropped); `last_heard`: our clock at the read that took it; `state`
+#   `t_ended`: its own clock in those events, `t_last` in its newest event taken (shown only, never used for liveness);
+#   `last_seq`: the newest event taken (one at or below it is a duplicate, dropped); `last_heard`: our clock at the read
+#   that took it; `state`
 #   up | exited | ending (its newest `exit` or `ending`); `rc` from `exit`, `reason` from `ending`.
 STEWARD_STATE = {"started": "up", "heartbeat": "up", "exit": "exited", "ending": "ending"}
 
@@ -2391,11 +2393,11 @@ class Ledger:
         row = (str(event["agent"]), kind, ref, None if native is None else str(native), event.get("host"),
                event.get("end_time") if began else None, at if began else None, t if began else None,
                int(event["seq"]), at, STEWARD_STATE[k], event.get("rc") if k == "exit" else None,
-               event.get("reason") if k == "ending" else None, at if ended else None, t if ended else None)
+               event.get("reason") if k == "ending" else None, at if ended else None, t if ended else None, t)
         with self._tx(immediate=True) as c:
             return c.execute(
                 "insert into steward (agent, kind, ref, native, host, end_time, started_at, t_started, last_seq, "
-                "last_heard, state, rc, reason, ended_at, t_ended) values (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
+                "last_heard, state, rc, reason, ended_at, t_ended, t_last) values (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
                 "on conflict (agent) do update set native = coalesce(excluded.native, steward.native), "
                 "host = coalesce(excluded.host, steward.host), "
                 "end_time = coalesce(excluded.end_time, steward.end_time), "
@@ -2405,7 +2407,8 @@ class Ledger:
                 "state = case when excluded.state = 'up' then steward.state else excluded.state end, "
                 "rc = coalesce(excluded.rc, steward.rc), reason = coalesce(excluded.reason, steward.reason), "
                 "ended_at = coalesce(excluded.ended_at, steward.ended_at), "
-                "t_ended = coalesce(excluded.t_ended, steward.t_ended) "
+                "t_ended = coalesce(excluded.t_ended, steward.t_ended), "
+                "t_last = coalesce(excluded.t_last, steward.t_last) "
                 "where excluded.last_seq > steward.last_seq and steward.kind = excluded.kind "
                 "and steward.ref = excluded.ref", row).rowcount == 1
 

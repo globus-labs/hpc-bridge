@@ -12,9 +12,12 @@ This module, for Jobs-mode jobs on SSH routes:
   never under app.lock. Called before the job's script is built, since the script is frozen and hashed.
 - `read`: the record's mailbox, read with a budget; each event kept in the ledger the moment it is read (a read takes
   it off the exchange), a duplicate dropped by (agent, seq).
-- `evidence` and `words`: what each steward's events allow an answer to say first-hand, in familiar words ("running
-  on <host> since T", "exited 3", "cancelled", "walltime"). Silence, a failed read, or no steward at all allow only a
-  look at the scheduler: never "ended", "lost" or `down`.
+- `ask`: one bounded `status()` call to each steward heard start, while the scheduler lists its job live — the only
+  source of "running": a mailbox read after a gap hands over old heartbeats at read time, so heartbeats alone say only
+  when it last reported.
+- `evidence` and `words`: what each steward allows an answer to say first-hand, in familiar words ("running on <host>"
+  from a live answer, "exited 3", "cancelled", "walltime" from the events read). No answer, silence, a failed read, or
+  no steward at all allow only the facts and a look at the scheduler: never "running", "ended", "lost" or `down`.
 - `close_ended`: once the scheduler says a record ended, one last read, then its mailboxes terminated on the exchange.
   Idempotent; a restarted server closes what a gone one left.
 
@@ -44,6 +47,7 @@ STEWARD_MIN_MEM_GB = 4.0      # a steward costs ~80 MB a process (A5): a job get
 PLACE_BUDGET_S = 30.0         # the whole placement, at most
 SILENT_S = 90.0               # 3 × the steward's 30 s heartbeat: silence counts past it, after a read that succeeded
 READ_S = 3.0                  # status(job-…)'s read of its mailbox, and close_ended's last read
+ASK_S = 3.0                   # status(job-…)'s `status()` call to a steward it heard start: the only "running" there is
 CLOSE_BUDGET_S = 10.0         # one close_ended sweep, at most: what it did not reach waits for the next
 CALL_TIMEOUT_S = 10.0         # one call to the exchange (as swarm_sched.CALL_TIMEOUT_S)
 STEWARD_SESSION = "_hpc-bridge-steward"   # the install's own login session: Jobs mode's internal one is never held
@@ -53,7 +57,7 @@ REASONS = ("end", "walltime", "signal", "script_exited")
 # Why a record has no steward (steward_box.why_none). `not_rendered` is a facility endpoint's (a later step).
 WHY_NONE = ("unreachable", "array", "small", "consent", "token_short", "installing", "install_failed", "mailbox",
             "not_rendered")
-EVIDENCE = ("running", "exited", "ending", "silent", "unread", "none")
+EVIDENCE = ("running", "exited", "ending", "reported", "silent", "unread", "none")
 
 _HOST = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _JOB = re.compile(r"^[0-9]{1,12}(\[[0-9]*\])?(\.[A-Za-z0-9][A-Za-z0-9.-]{0,63})?$")
@@ -175,7 +179,7 @@ async def place(app: AppCtx, kind: str, ref: str, *, walltime_s: float, footprin
         hand_token(app, *token)
     step = ["unreachable"]
     try:
-        got = await asyncio.wait_for(_place(app, walltime_s=walltime_s, footprint_ok=footprint_ok, array=array,
+        got = await asyncio.wait_for(_place(app, kind, walltime_s=walltime_s, footprint_ok=footprint_ok, array=array,
                                             step=step), PLACE_BUDGET_S)
     except Exception:  # noqa: BLE001 - out of time, or a step that raised: no steward, and why is the step it was on
         got = Placement(None, step[0])
@@ -187,7 +191,8 @@ async def place(app: AppCtx, kind: str, ref: str, *, walltime_s: float, footprin
     return got
 
 
-async def _place(app: AppCtx, *, walltime_s: float, footprint_ok: bool, array: bool, step: list[str]) -> Placement:
+async def _place(app: AppCtx, kind: str, *, walltime_s: float, footprint_ok: bool, array: bool,
+                 step: list[str]) -> Placement:
     deadline = time.monotonic() + PLACE_BUDGET_S
 
     def left() -> float:
@@ -212,7 +217,7 @@ async def _place(app: AppCtx, *, walltime_s: float, footprint_ok: bool, array: b
         await _credential(app, tok, until=_now() + cover, wait_s=left())
     step[0] = "mailbox"
     ex = exchange.exchange_of(app)
-    box = await asyncio.wait_for(_maybe(ex.new_mailbox()), min(CALL_TIMEOUT_S, left()))
+    box = await asyncio.wait_for(_maybe(ex.new_mailbox(kind)), min(CALL_TIMEOUT_S, left()))
     return Placement(str(uuid.UUID(str(box))), None)   # a mailbox id is a UUID, or no steward: it goes into job.sh
 
 
@@ -321,13 +326,51 @@ async def read(app: AppCtx, kind: str, ref: str, *, budget_s: float = READ_S) ->
     return True
 
 
+# ---- a live answer ------------------------------------------------------------------------------------------------
+
+Answers = dict[str, tuple[dict[str, Any], float]]   # agent -> (its `status()` answer, our clock when it came)
+
+
+async def ask(app: AppCtx, kind: str, ref: str, *, budget_s: float | None = None) -> Answers:
+    """Each steward of the record that is up (its `started` read, no `exit` or `ending`) asked `status()` once, through
+    the exchange's bounded call (as a swarm's counterparts are called), concurrently and within `budget_s` (ASK_S, 3 s)
+    in all; never call it under app.lock. Any JSON dict back is an answer: the steward is up NOW, which a mailbox read
+    can never say (a read after a gap hands over old heartbeats at read time). No answer in time, or an error: absent.
+    Only its `host` is ever read from an answer."""
+    budget = ASK_S if budget_s is None else budget_s
+    led = batch.ledger_if_any(app)
+    if led is None:
+        return {}
+    box = led.steward_box(kind, ref)
+    if box is None or not box.get("mailbox") or box.get("closed_at") is not None:
+        return {}
+    up = [str(r["agent"]) for r in led.stewards_of(kind, ref) if r["state"] == "up" and r.get("started_at") is not None]
+    if not up:
+        return {}
+    start = time.monotonic()
+    await _token(app, exchange.TOKEN_MARGIN_S, wait_s=budget)   # the login's, when the client's is short
+    ex = exchange.exchange_of(app)
+    left = max(0.1, budget - (time.monotonic() - start))
+
+    async def one(agent: str) -> tuple[str, Any]:
+        return agent, await asyncio.wait_for(_maybe(ex.call(agent, "status", {}, timeout=left)), left)
+
+    got: Answers = {}
+    for r in await asyncio.gather(*(one(a) for a in up), return_exceptions=True):
+        if isinstance(r, tuple) and isinstance(r[1], dict):
+            got[r[0]] = (r[1], _now())
+    return got
+
+
 # ---- evidence and its words ---------------------------------------------------------------------------------------
 
 @dataclass(frozen=True)
 class Evidence:
     """What one steward of a record allows an answer to say (`value`, one of EVIDENCE), and the facts it quotes:
-    `since` its own clock in its `started`; `at` its own clock in its `exit`/`ending`, or (silent) our clock when it
-    was last heard; `read_at` our clock at the read that took the event quoted."""
+    `since` its own clock in its `started`; `at` its own clock in the event quoted (its `exit` or `ending`; for
+    `reported` and `silent`, its newest event); `heard_at` our clock at the read that took its newest event;
+    `read_at` our clock at the read quoted (the `exit`/`ending` read; for `silent`, our last good read) or, for
+    `running`, when its `status()` answer came."""
 
     value: str
     agent: str | None = None
@@ -335,21 +378,23 @@ class Evidence:
     native: str | None = None
     since: float | None = None
     at: float | None = None
+    heard_at: float | None = None
     read_at: float | None = None
     rc: int | None = None
     reason: str | None = None
 
 
-def evidence(led: Ledger, kind: str, ref: str, now: float) -> list[Evidence]:
+def evidence(led: Ledger, kind: str, ref: str, now: float, answers: Answers | None = None) -> list[Evidence]:
     """Each steward of the record's evidence (`none` alone when there is no steward to speak of: no row, no mailbox, no
-    `started` read). `exited` / `ending`: that event read. For one up: `unread` — our last read failed, or is older
-    than SILENT_S; `running` — heard within SILENT_S before our last successful read; `silent` — nothing for SILENT_S
-    before it. Silence counts only after a read of ours that succeeded: a sleeping laptop or an exchange outage is our
-    silence, not the steward's."""
+    `started` read). `exited` / `ending`: that event read. For one up: `running` — it answered `status()` within this
+    call (`answers`, from `ask`); else `unread` — our last read failed, or is older than SILENT_S; `reported` — its
+    events were heard within SILENT_S before our last successful read (but a read after a gap hands over old events at
+    read time, so this is never "running"); `silent` — nothing for SILENT_S before it. Silence counts only after a read
+    of ours that succeeded: a sleeping laptop or an exchange outage is our silence, not the steward's."""
     box = led.steward_box(kind, ref)
     if box is None or not box.get("mailbox"):
         return [Evidence("none")]
-    read_at, out = box.get("read_at"), []
+    read_at, answers, out = box.get("read_at"), answers or {}, []
     for s in led.stewards_of(kind, ref):
         base = {"agent": s["agent"], "host": s.get("host"), "native": s.get("native"), "since": s.get("t_started"),
                 "rc": s.get("rc"), "reason": s.get("reason")}
@@ -357,12 +402,19 @@ def evidence(led: Ledger, kind: str, ref: str, now: float) -> list[Evidence]:
             out.append(Evidence(s["state"], **base, at=s.get("t_ended"), read_at=s.get("ended_at")))
         elif s.get("started_at") is None:
             continue
+        elif s["agent"] in answers:
+            said, at = answers[s["agent"]]
+            host = said.get("host")
+            if isinstance(host, str) and _HOST.match(host):
+                base["host"] = host
+            out.append(Evidence("running", **base, read_at=at))
         elif box.get("read_error") or read_at is None or now - float(read_at) > SILENT_S:
             out.append(Evidence("unread", **base))
         elif float(read_at) - float(s.get("last_heard") or 0.0) <= SILENT_S:
-            out.append(Evidence("running", **base, read_at=s.get("started_at")))
+            out.append(Evidence("reported", **base, at=s.get("t_last"), heard_at=s.get("last_heard")))
         else:
-            out.append(Evidence("silent", **base, at=s.get("last_heard"), read_at=float(read_at)))
+            out.append(Evidence("silent", **base, at=s.get("t_last"), heard_at=s.get("last_heard"),
+                                read_at=float(read_at)))
     return out or [Evidence("none")]
 
 
@@ -373,14 +425,15 @@ REASON_WORDS = {"walltime": "walltime (the SIGTERM at its time limit)",
 
 
 def words(evs: list[Evidence], *, ended: bool = False) -> str:
-    """The evidence in an answer's words, first-hand and quoting the event read; "" when it allows nothing (none,
-    unread). `ended`: the scheduler already says the record ended — an up steward then says nothing of now."""
+    """The evidence in an answer's words, first-hand and quoting what was read or answered; "" when it allows nothing
+    (none, unread). Only `running` says the job runs now, and only from a live answer. `ended`: the scheduler already
+    says the record ended — an up steward then says nothing of now; an `exit` or `ending` read stays true."""
     out: list[str] = []
     for e in evs:
         where = f"on {e.host}" if e.host else "on its node"
         if e.value == "running" and not ended:
-            out.append(f"Its steward reports it running {where} since {_when(e.since)} (first-hand: its `started`, "
-                       f"read {_when(e.read_at)}).")
+            out.append(f"Its steward answered just now: running {where} (first-hand: its `status` answer at "
+                       f"{_when(e.read_at)}; it started at {_when(e.since)} by its own clock).")
         elif e.value == "exited":
             rc = "with an exit code it could not read" if e.rc is None else str(e.rc)
             also = f"; then ending: {REASON_WORDS[e.reason]}" if e.reason and e.reason in REASON_WORDS else ""
@@ -391,15 +444,20 @@ def words(evs: list[Evidence], *, ended: bool = False) -> str:
             rc = f"; its command had exited {e.rc}" if e.rc is not None else ""
             out.append(f"Its steward reported it ending at {_when(e.at)} {where}: {why} (first-hand: its `ending`, "
                        f"read {_when(e.read_at)}{rc}); the scheduler's accounting follows.")
+        elif e.value == "reported" and not ended:
+            out.append(f"Its steward last reported at {_when(e.at)} by its own clock {where} (read "
+                       f"{_when(e.heard_at)}); the scheduler's state above is the record.")
         elif e.value == "silent" and not ended:
-            out.append(f"Its steward was last heard at {_when(e.at)} {where}, and nothing since by our read at "
-                       f"{_when(e.read_at)}: the scheduler's state above is the record.")
+            out.append(f"Its steward last reported at {_when(e.at)} by its own clock {where} (read "
+                       f"{_when(e.heard_at)}), and nothing since by our read at {_when(e.read_at)}: the scheduler's "
+                       "state above is the record.")
     return " ".join(out)
 
 
-def said(led: Ledger, kind: str, ref: str, *, ended: bool = False) -> str:
-    """The record's steward evidence now, in words (`evidence`, then `words`): "" when it allows nothing."""
-    return words(evidence(led, kind, ref, _now()), ended=ended)
+def said(led: Ledger, kind: str, ref: str, *, ended: bool = False, answers: Answers | None = None) -> str:
+    """The record's steward evidence now, in words (`evidence`, then `words`): "" when it allows nothing. `answers`:
+    the live `status()` answers this call had (`ask`); without them no steward reads as running."""
+    return words(evidence(led, kind, ref, _now(), answers), ended=ended)
 
 
 # ---- closing ------------------------------------------------------------------------------------------------------

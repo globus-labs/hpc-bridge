@@ -231,15 +231,19 @@ class FakeExchange:
         self.read_fails: str | None = None      # set: `read_events` fails with it (the exchange unreachable)
         self.mailbox_fails: str | None = None   # set: `new_mailbox` fails with it
         self.reads: list[str] = []              # each mailbox `read_events` read, in order
+        self.box_kinds: dict[str, str] = {}     # each mailbox's kind, as `new_mailbox` was told it
+        self.stewards: dict[str, Any] = {}      # the stewards up and answering calls (FakeSteward), by agent id
+        self.hangs: set[str] = set()            # agents whose call never returns (whatever the timeout said)
         self.started: list[list[str]] = []
         self._sched: Any = None
         self._reaped: set[str] = set()
 
-    def new_mailbox(self) -> str:
+    def new_mailbox(self, kind: str = "swarm") -> str:
         if self.mailbox_fails:
             raise ConnectionError(self.mailbox_fails)
         box = str(uuid.uuid4())
         self.boxes[box] = []
+        self.box_kinds[box] = kind   # the registration's name on the real exchange: hpcb-<kind>-…
         return box
 
     async def read_events(self, mailbox: str, keep, *, budget_s: float) -> None:
@@ -275,6 +279,10 @@ class FakeExchange:
 
     async def call(self, counterpart: str, action: str, args: dict, *, timeout: float = 10.0) -> dict:
         self.calls.append((counterpart, action, dict(args)))
+        if counterpart in self.hangs:
+            await asyncio.sleep(3600)
+        if counterpart in self.stewards and counterpart not in self.dead:
+            return self.stewards[counterpart].act(action, dict(args))
         if counterpart in self.dead or counterpart not in self.nodes:
             await asyncio.sleep(timeout)
             raise TimeoutError(f"no answer from {counterpart} within {timeout:g} s")
@@ -376,16 +384,21 @@ class FakeSteward:
     """A job's steward as the exchange sees it (vault `Planned/Stewards.md` §3): each event one v1 JSON object with its
     `agent`, a `seq` (1 for `started`, then +1 each), its own clock `t` (the world's clock unless given) and its job's
     identity, posted into the record's mailbox. `again(ev)` posts an event once more (a resend after a lost
-    acknowledgement: the same seq)."""
+    acknowledgement: the same seq). Once started it answers calls (`act`: its `status()` is a dict with its `host`)
+    unless made `answers=False` — or put in the exchange's `dead` (no answer within the timeout) or `hangs` (none
+    ever)."""
 
     def __init__(self, hub: FakeExchange, mailbox: str, *, host: str = "a001", job: str = "1001",
-                 scheduler: str = "slurm", record: str = "job-000000000000", end_time: float | None = None) -> None:
+                 scheduler: str = "slurm", record: str = "job-000000000000", end_time: float | None = None,
+                 answers: bool = True) -> None:
         self.hub, self.mailbox = hub, mailbox
         self.agent = str(uuid.uuid4())
         self.seq = 0
         self.identity = {"record": record, "scheduler": scheduler, "job": job, "task": None, "host": host}
         self.end_time = end_time
         self.sent: list[dict] = []
+        self.answers = answers
+        self.asked: list[tuple[str, dict]] = []
 
     def _send(self, kind: str, t: float | None, **fields: Any) -> dict:
         self.seq += 1
@@ -396,8 +409,17 @@ class FakeSteward:
         return ev
 
     def started(self, t: float | None = None) -> dict:
+        if self.answers:
+            self.hub.stewards[self.agent] = self
         return self._send("started", t, end_time=self.end_time,
                           timings={"t0": 0.0, "t_proc": 0.05, "t_imported": 0.1, "t_registered": 0.2, "t_running": 0.25})
+
+    def act(self, action: str, args: dict) -> dict:
+        """An action through its one `call`: `status()` answers its identity and clock; anything else is refused."""
+        self.asked.append((action, args))
+        if action != "status":
+            return {"refused": "no action"}
+        return {**self.identity, "seq": self.seq, "t": self.hub.clock.t}
 
     def heartbeat(self, t: float | None = None) -> dict:
         return self._send("heartbeat", t)
@@ -434,8 +456,8 @@ class _ProcessClient:
     async def call(self, counterpart: str, action: str, args: dict, *, timeout: float = 10.0) -> dict:
         return await self.hub.call(counterpart, action, args, timeout=timeout)
 
-    def new_mailbox(self) -> str:
-        return self.hub.new_mailbox()
+    def new_mailbox(self, kind: str = "swarm") -> str:
+        return self.hub.new_mailbox(kind)
 
     async def read_started(self, mailbox: str, keep) -> None:
         await self.hub.read_started(mailbox, keep)

@@ -65,8 +65,9 @@ class Exchange(Protocol):
         """A counterpart's action, bounded by `timeout` (TimeoutError: no answer in time)."""
         ...
 
-    async def new_mailbox(self) -> str:
-        """A swarm's own mailbox on the exchange: its id."""
+    async def new_mailbox(self, kind: str = "swarm") -> str:
+        """A mailbox of its own on the exchange — a swarm's, or (`kind` job, block, campaign) a record's for its
+        stewards: its id."""
         ...
 
     async def read_started(self, mailbox: str, keep: Callable[[dict[str, Any]], None]) -> None:
@@ -192,15 +193,22 @@ class AcademyExchange:   # pragma: no cover - the live client: exercised by the 
         got = await asyncio.wait_for(h.action("call", action, args), timeout)
         return got if isinstance(got, dict) else {"refused": f"unexpected answer {got!r}"[:200]}
 
-    async def new_mailbox(self) -> str:
-        """A swarm's own mailbox: an Academy registration with no runtime behind it — it only holds what the
-        counterparts send it until `read_started` reads it, in this process or any later one of the same identity."""
+    async def new_mailbox(self, kind: str = "swarm") -> str:
+        """A swarm's own mailbox, or a record's for its stewards (`kind`: job, block, campaign): an Academy registration
+        with no runtime behind it — it only holds what is sent to it until it is read (`read_started`, `read_events`),
+        in this process or any later one of the same identity. Named `hpcb-<kind>-<8 hex>` on the exchange."""
         from academy.agent import Agent
 
         class SwarmMailbox(Agent):
             pass
 
-        reg = await (await self._user()).register_agent(SwarmMailbox, name=f"hpcb-swarm-{uuid.uuid4().hex[:8]}")
+        class StewardMailbox(Agent):
+            pass
+
+        if kind not in ("swarm", "job", "block", "campaign"):
+            raise ValueError(f"no mailbox kind {kind!r}")
+        cls: Any = SwarmMailbox if kind == "swarm" else StewardMailbox
+        reg = await (await self._user()).register_agent(cls, name=f"hpcb-{kind}-{uuid.uuid4().hex[:8]}")
         return str(reg.agent_id.uid)
 
     async def read_started(self, mailbox: str, keep: Callable[[dict[str, Any]], None]) -> None:

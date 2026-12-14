@@ -238,7 +238,7 @@ async def test_with_stewards_off_placement_writes_nothing_and_reaches_nothing(tm
 async def test_a_placement_installs_writes_the_token_and_makes_the_records_mailbox(on):
     got = await stewards.place(on.app, "job", "job-0123456789ab", walltime_s=HOUR, footprint_ok=True)
     assert got.why_none is None and str(uuid.UUID(got.mailbox)) == got.mailbox, got
-    assert got.mailbox in on.exchange.boxes
+    assert got.mailbox in on.exchange.boxes and on.exchange.box_kinds[got.mailbox] == "job"   # hpcb-job-…
     box = _box(on, "job-0123456789ab")
     assert box["mailbox"] == got.mailbox and box["why_none"] is None and box["exchange"] == on.exchange.url
     # the install, in the stewards' own login session (never Jobs mode's internal one)
@@ -604,8 +604,8 @@ async def test_a_record_with_no_mailbox_is_never_read(on):
 
 # ---- evidence and its words (§6) ---------------------------------------------------------------------------------
 
-def _ev(on, job="job-0123456789ab"):
-    return stewards.evidence(_led(on), "job", job, on.clock.t)
+def _ev(on, job="job-0123456789ab", answers=None):
+    return stewards.evidence(_led(on), "job", job, on.clock.t, answers)
 
 
 async def test_no_steward_is_none_and_says_nothing(on):
@@ -618,19 +618,99 @@ async def test_no_steward_is_none_and_says_nothing(on):
     assert stewards.words(_ev(on)) == ""
 
 
-async def test_a_started_steward_heard_lately_is_running_on_its_host_since_t(on):
+async def test_heartbeats_heard_lately_say_when_it_last_reported_never_running(on):
+    """A mailbox read hands over what waited there at read time, so heartbeats alone never say "running"."""
     box = await _placed(on)
     sw = on.exchange.steward(box, host="a017")
     sw.started(t=on.clock.t - 5)
     await stewards.read(on.app, "job", "job-0123456789ab")
     on.clock.advance(60)
-    sw.heartbeat()
+    hb = sw.heartbeat(t=on.clock.t - 2)
     await stewards.read(on.app, "job", "job-0123456789ab")
     [e] = _ev(on)
-    assert e.value == "running" and e.host == "a017"
+    assert e.value == "reported" and e.host == "a017" and e.at == hb["t"] and e.heard_at == on.clock.t
     said = stewards.words([e])
-    assert "running on a017 since " + stewards._when(on.clock.t - 65) in said and "first-hand" in said, said
+    assert said == (f"Its steward last reported at {stewards._when(hb['t'])} by its own clock on a017 (read "
+                    f"{stewards._when(on.clock.t)}); the scheduler's state above is the record."), said
+    assert "running" not in said
     assert stewards.words([e], ended=True) == ""                       # the scheduler says it ended: nothing of now
+
+
+async def test_a_steward_that_answers_its_status_call_now_is_running(on, monkeypatch):
+    real = on.app.exchange.call
+
+    async def call(*a, **kw):
+        assert not on.app.lock.locked()                                   # never under app.lock
+        return await real(*a, **kw)
+
+    monkeypatch.setattr(on.app.exchange, "call", call)
+    box = await _placed(on)
+    sw = on.exchange.steward(box, host="a017")
+    sw.started(t=on.clock.t - 5)
+    await stewards.read(on.app, "job", "job-0123456789ab")
+    on.clock.advance(60)
+    answers = await stewards.ask(on.app, "job", "job-0123456789ab")
+    assert list(answers) == [sw.agent] and sw.asked == [("status", {})]
+    [e] = _ev(on, answers=answers)
+    assert e.value == "running" and e.host == "a017" and e.read_at == on.clock.t
+    said = stewards.words([e])
+    assert said.startswith("Its steward answered just now: running on a017 (first-hand: its `status` answer at "
+                           f"{stewards._when(on.clock.t)}; it started at {stewards._when(on.clock.t - 65)}"), said
+    assert stewards.words([e], ended=True) == ""
+
+
+async def test_only_the_host_of_an_answer_is_read(on, monkeypatch):
+    box = await _placed(on)
+    sw = on.exchange.steward(box, host="a017")
+    sw.started()
+    await stewards.read(on.app, "job", "job-0123456789ab")
+    for answer, host in (({"host": "b042"}, "b042"), ({}, "a017"), ({"host": "b042; rm -rf ~"}, "a017"),
+                         ({"refused": "no action"}, "a017")):
+        monkeypatch.setattr(sw, "act", lambda action, args, a=answer: a)
+        [e] = _ev(on, answers=await stewards.ask(on.app, "job", "job-0123456789ab"))
+        assert (e.value, e.host) == ("running", host), answer   # any dict back is an answer
+
+
+async def test_a_backlog_from_a_steward_that_does_not_answer_never_reads_as_running(on, monkeypatch):
+    """A dead steward's heartbeats waited in its mailbox: the read takes them all now, its status() gets no answer."""
+    monkeypatch.setattr(stewards, "ASK_S", 0.2)
+    box = await _placed(on)
+    sw = on.exchange.steward(box, host="a017", answers=False)
+    sw.started(t=on.clock.t - 600)
+    for i in range(20):
+        sw.heartbeat(t=on.clock.t - 600 + 30 * (i + 1))
+    await stewards.read(on.app, "job", "job-0123456789ab")
+    answers = await stewards.ask(on.app, "job", "job-0123456789ab")
+    assert answers == {} and on.exchange.calls[-1][:2] == (sw.agent, "status")
+    [e] = _ev(on, answers=answers)
+    assert e.value == "reported" and e.at == on.clock.t - 600 + 30 * 20
+    said = stewards.words([e])
+    assert "running" not in said and "last reported at" in said
+    assert not re.search(r"\b(down|lost|ended|dead|gone)\b", said, re.I), said
+
+
+async def test_a_status_call_that_hangs_is_cut_at_3_s(on):
+    assert stewards.ASK_S == 3.0
+    box = await _placed(on)
+    sw = on.exchange.steward(box, host="a017")
+    sw.started()
+    await stewards.read(on.app, "job", "job-0123456789ab")
+    on.exchange.hangs.add(sw.agent)                                    # its call never returns, whatever its timeout
+    t0 = time.monotonic()
+    answers = await stewards.ask(on.app, "job", "job-0123456789ab")
+    took = time.monotonic() - t0
+    assert answers == {} and 2.9 < took < 4.5, took
+    assert [e.value for e in _ev(on, answers=answers)] == ["reported"]
+
+
+async def test_only_up_stewards_heard_start_are_asked(on):
+    box = await _placed(on)
+    gone = on.exchange.steward(box)
+    gone.started()
+    gone.exit(0)
+    await stewards.read(on.app, "job", "job-0123456789ab")
+    assert await stewards.ask(on.app, "job", "job-0123456789ab") == {} and gone.asked == []
+    assert await stewards.ask(on.app, "job", "job-0000000000ff") == {}           # no box: nothing asked
 
 
 async def test_silence_counts_only_after_a_read_that_succeeded(on):
@@ -645,10 +725,11 @@ async def test_silence_counts_only_after_a_read_that_succeeded(on):
     on.exchange.read_fails = None
     await stewards.read(on.app, "job", "job-0123456789ab")                               # nothing came
     [e] = _ev(on)
-    assert e.value == "silent" and e.at == heard
+    assert e.value == "silent" and e.at == heard and e.heard_at == heard and e.read_at == on.clock.t
     said = stewards.words([e])
-    assert "last heard at " + stewards._when(heard) in said and "the scheduler" in said, said
-    assert not re.search(r"\b(down|lost|ended|dead|gone)\b", said, re.I), said
+    assert f"last reported at {stewards._when(heard)} by its own clock" in said, said
+    assert f"nothing since by our read at {stewards._when(on.clock.t)}" in said and "the scheduler" in said, said
+    assert not re.search(r"\b(down|lost|ended|dead|gone|running)\b", said, re.I), said
 
 
 async def test_a_read_older_than_silent_s_is_unread(on):
@@ -683,7 +764,8 @@ async def test_an_exit_or_ending_read_is_said_first_hand_quoting_the_event(on, s
 
 # ---- status (§6: what an answer may say) -------------------------------------------------------------------------
 
-async def test_status_states_the_stewards_evidence_and_never_moves_a_state_on_it(w):
+async def test_status_states_the_stewards_evidence_and_never_moves_a_state_on_it(w, monkeypatch):
+    monkeypatch.setattr(stewards, "ASK_S", 0.3)
     out = await _submit(w.app, command="sleep 60")
     jid, native = out.job.job_id, out.job.native_id
     w.sched.set(native, state="RUNNING", reason="None", elapsed=10)
@@ -694,14 +776,18 @@ async def test_status_states_the_stewards_evidence_and_never_moves_a_state_on_it
     st = await server._status(w.app, jid)
     assert st.phase == "running" and st.job.state == "RUNNING"
     if w.app.stewards:
-        assert "Its steward reports it running on a017" in st.notice, st.notice
+        assert "Its steward answered just now: running on a017" in st.notice, st.notice   # its status() answered
+        assert sw.asked == [("status", {})]
     else:
         assert box is None and "steward" not in st.notice
     w.clock.advance(stewards.SILENT_S + 30)
+    if w.app.stewards:
+        w.exchange.dead.add(sw.agent)                                      # it answers no more, and sends nothing
     st = await server._status(w.app, jid)
     assert st.phase == "running" and st.job.state == "RUNNING"            # silence never ends a job
     if w.app.stewards:
-        assert "last heard at" in st.notice and "the scheduler" in st.notice, st.notice
+        assert "running on" not in st.notice, st.notice
+        assert "last reported at" in st.notice and "nothing since" in st.notice and "the scheduler" in st.notice
 
 
 async def test_status_quotes_the_exit_and_the_scheduler_decides_the_state(on):

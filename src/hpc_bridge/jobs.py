@@ -2199,16 +2199,19 @@ async def status(app: AppCtx, ident: str) -> BatchStatus:
 
 
 async def _steward_words(app: AppCtx, row: dict[str, Any]) -> str:
-    """What the job's steward reported, first-hand (hpc_bridge.stewards), after the scheduler's reading: its mailbox
-    read (3 s) while the job is live, then the sweep that closes ended records' mailboxes, then the evidence in words.
-    Never a state, a charge or a hold: the scheduler's reading above is the record. "" when there is no steward to
-    speak of — no steward placed, none heard, or a read that failed — so the answer is as it would be without one."""
+    """What the job's steward reported, first-hand (hpc_bridge.stewards), after the scheduler's reading: while the
+    scheduler lists the job live, its mailbox read (3 s) and one `status()` call to its steward (3 s: the only
+    "running"); then the sweep that closes ended records' mailboxes, then the evidence in words. Never a state, a charge
+    or a hold: the scheduler's reading above is the record. "" when there is no steward to speak of — no steward
+    placed, none heard, or a read that failed — so the answer is as it would be without one."""
     led = _ledger(app)
     ended = str(row.get("state")) not in JOB_LIVE
+    answers: stewards.Answers = {}
     if led.steward_box("job", row["id"]) is not None and not ended:
         await stewards.read(app, "job", row["id"])
+        answers = await stewards.ask(app, "job", row["id"])
     await stewards.close_ended(app)
-    said = stewards.said(led, "job", row["id"], ended=ended)
+    said = stewards.said(led, "job", row["id"], ended=ended, answers=answers)
     return f" {said}" if said else ""
 
 

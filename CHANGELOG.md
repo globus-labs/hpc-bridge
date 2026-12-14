@@ -164,10 +164,12 @@ installed plugin only when that version changes); git tags mark releases.
     (a function task), the job's own mailbox — or no steward, and why (`unreachable`, `array`, `small` under 4 GB a
     node unless it holds whole nodes, `consent`, `token_short`, `installing`, `install_failed`, `mailbox`); the script
     then starts it as a direct child and waits at most 15 s, only once it registered, for it to report the exit;
-  - `status("job-…")` adds what the steward reported, first-hand and quoting the event read ("Its steward reports it
-    running on a017 since T", "exited 3 at T …; the scheduler's accounting follows", "ending at T: walltime" /
-    "cancelled"); silence or a failed read allows only "last heard at T … the scheduler's state above is the record"
-    — never ended, lost or `down`, and never a state, a charge or a hold;
+  - `status("job-…")` adds what the steward reported, first-hand: "running on a017" only when its steward answers a
+    bounded `status()` call (3 s) in that same call — a mailbox read after a gap hands over old heartbeats, so they
+    say only "Its steward last reported at T by its own clock on a017 (read R); the scheduler's state above is the
+    record" — and the events read quoted ("exited 3 at T …; the scheduler's accounting follows", "ending at T:
+    walltime" / "cancelled"). Silence, no answer or a failed read is never ended, lost or `down`, and nothing steward
+    moves a state, a charge or a hold. A record's mailbox is registered as `hpcb-<kind>-…` (a swarm's is unchanged);
   - ended jobs' mailboxes are closed on the exchange (`stewards.close_ended`) from `status`, `connect_facility`,
     `stop_endpoint` and `teardown_endpoint`, after a restart too;
   - with the flag on, hpc-bridge's Globus login also asks for the exchange's scope, so an existing login is asked for
