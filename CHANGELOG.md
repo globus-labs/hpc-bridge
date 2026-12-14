@@ -205,15 +205,18 @@ installed plugin only when that version changes); git tags mark releases.
     own there), the job's own mailbox — or no steward, and why (`unreachable`, `array`, `small` under 4 GB a node
     unless it holds whole nodes, `consent`, `token_short`, `installing`, `install_failed`, `mailbox`); the script then
     removes an earlier run's `steward.up`, starts it as a direct child, holds TERM and INT (with Slurm's
-    `proctrack/cgroup` the script's exit at a scancel ended the step and killed the steward before it pushed its
-    `ending`, live on Anvil), and after the payload's exit — a cancel's included — waits at most 15 s by the clock,
+    `proctrack/cgroup` the script's exit at a TERM ends the step and kills the steward before it pushed its `ending`;
+    the trap serves a TERM with a grace — the walltime's, PBS's qdel — while a plain Slurm scancel kills the step's
+    processes at once, live on Anvil, so a cancel's CANCELLED is the scheduler's word alone), and after the payload's exit — a cancel's included — waits at most 15 s by the clock,
     inside KillWait, only once the steward registered this run, for it to report the exit; a held signal is then sent
     again with the trap removed, so the script dies of it as it would with no steward and the scheduler records the
     same end (a qdel'd PBS job stays CANCELLED, Exit_status 271). A payload that handles TERM gets the scheduler's
     grace (KillWait) before its KILL, as the scheduler intends; nothing of hpc-bridge's runs past it;
   - `status("job-…")` adds what the steward reported, first-hand, for the job's current run, within one budget of
     6 s (the read, the call, the close): "running on a017" only when its current steward answers a bounded `status()`
-    call (3 s) in that same call and its answer says neither an exit code nor an ending (those read as "its command
+    call (3 s) — asked while the scheduler lists the job RUNNING, by its own `sched_state` too (an squeue-only
+    reading leaves the ledger's state queued while the accounting lags, ~4 min on Anvil) — in that same call, and its
+    answer says neither an exit code nor an ending (those read as "its command
     exited 3" / "ending: …") — a mailbox read after a gap hands over old heartbeats, so they say only "Its steward
     last reported at T by its own clock on a017 (read R); the scheduler's state above is the record" — and the events
     read quoted. An `exit` or `ending` is the job's end ("exited 3 at T …; the scheduler's accounting follows",

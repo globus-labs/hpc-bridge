@@ -1223,10 +1223,13 @@ def steward_lines(job_id: str, mailbox: str, walltime_s: float) -> tuple[str, li
     never a value: the token is in the facility home's 0600 file. A steward that fails to start or never registers
     costs the payload nothing.
 
-    Once the steward started, the script traps TERM and INT, noting which came (`__hpcb_sig`): a scancel's SIGTERM
-    reaches every process of the job, and where Slurm tracks them by cgroup (`proctrack/cgroup`, Anvil) the batch
-    script's exit ends its step and kills what is left in it — the steward before it pushed its `ending` (live on
-    Anvil, 2026-12-14: a cancelled job's steward heard nothing out). Trapped, bash defers the signal until the payload's
+    Once the steward started, the script traps TERM and INT, noting which came (`__hpcb_sig`): a TERM that comes with
+    a grace — the walltime's (TERM, then KillWait), a preemption's, PBS's qdel (TERM, then kill_delay) — reaches every
+    process of the job, and where Slurm tracks them by cgroup (`proctrack/cgroup`, Anvil) the batch script's exit
+    ends its step and kills what is left in it, the steward before it pushed its `ending`. (A plain Slurm scancel
+    gives no TERM first: it kills the step's processes at once — live on Anvil, 2026-12-14, a trapped batch shell
+    never ran its next line — so on a cancel the steward reports nothing and the scheduler's CANCELLED is the record.)
+    Trapped, bash defers the signal until the payload's
     subshell (which takes the default action: traps are reset in a subshell) has died of it; the script then writes the
     exit code and waits for the steward's report as after any exit — at most STEWARD_WAIT_S, inside the scheduler's
     KillWait — and then, the trap removed, sends itself the same signal: it dies of it exactly as it would with no
@@ -2229,8 +2232,13 @@ async def _steward_words(app: AppCtx, row: dict[str, Any]) -> str:
     without one."""
     led = _ledger(app)
     state = str(row.get("state"))
-    sched = "running" if state == "running" else "queued" if state in JOB_LIVE else "ended"
-    answers = await stewards.look(app, "job", row["id"], live=state in JOB_LIVE, running=state == "running")
+    # running by the scheduler's own word too: a reading only squeue gave (the accounting lagging — ~4 min on Anvil,
+    # live 2026-12-14) moves `sched_state` to RUNNING but leaves the ledger's state queued (`_state_of`), and the
+    # steward is then asked all the same
+    listed_running = (str(row.get("sched_state") or "").split() or [""])[0] in ("RUNNING", "COMPLETING")
+    running = state == "running" or (state in JOB_LIVE and listed_running)
+    sched = "running" if running else "queued" if state in JOB_LIVE else "ended"
+    answers = await stewards.look(app, "job", row["id"], live=state in JOB_LIVE, running=running)
     said = stewards.said(led, "job", row["id"], sched=sched, answers=answers, ended_as=row.get("sched_state"),
                          exit_code=row.get("exit_code"), ended_at=row.get("ended_at"))
     return f" {said}" if said else ""

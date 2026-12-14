@@ -887,6 +887,26 @@ async def test_an_exit_or_ending_read_is_said_first_hand_quoting_the_event(on, s
 
 # ---- status (§6: what an answer may say) -------------------------------------------------------------------------
 
+async def test_a_job_the_scheduler_lists_running_is_asked_while_the_ledger_still_says_queued(on, monkeypatch):
+    """Live on Anvil (2026-12-14): a reading only squeue gave — the accounting lagging ~4 min — moved `sched_state` to
+    RUNNING and left the ledger's state `queued` (jobs._state_of), so no `status()` was asked and no answer said the
+    job runs. The steward is asked on the scheduler's own word too."""
+    monkeypatch.setattr(stewards, "ASK_S", 0.3)
+    out = await _submit(on.app, command="sleep 60")
+    jid, native = out.job.job_id, out.job.native_id
+    sw = on.exchange.steward(_box(on, jid)["mailbox"], host="a017", job=native, record=jid)
+    sw.started()
+    led = jobs._ledger(on.app)
+    led.update_job(jid, state="queued", sched_state="RUNNING")             # as an squeue-only reading leaves it
+    said = await jobs._steward_words(on.app, led.job(jid))
+    assert "Its steward answered just now: running on a017" in said, said
+    assert sw.asked == [("status", {})]
+    led.update_job(jid, state="queued", sched_state="PENDING")             # listed queued: never asked
+    sw.asked.clear()
+    said = await jobs._steward_words(on.app, led.job(jid))
+    assert "running on" not in said and sw.asked == [], said
+
+
 async def test_status_states_the_stewards_evidence_and_never_moves_a_state_on_it(w, monkeypatch):
     monkeypatch.setattr(stewards, "ASK_S", 0.3)
     out = await _submit(w.app, command="sleep 60")
