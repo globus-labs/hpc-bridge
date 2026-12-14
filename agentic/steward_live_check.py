@@ -604,7 +604,9 @@ class Check:
         kw: dict[str, Any] = {
             "command": command, "account": p.account, "partition": p.partition, "cores": p.cores,
             "walltime": p.walltime,
-            "envelope": {"cap": round(p.su_total, 4), "max_jobs": p.jobs, "deadline_hours": 2,
+            # the block test's block counts against the same envelope (a block is a task it admits): live 2026-12-14,
+            # max_jobs = the jobs alone refused the block ("1 task(s) would make 3, over max_jobs 2")
+            "envelope": {"cap": round(p.su_total, 4), "max_jobs": p.jobs + (1 if p.block else 0), "deadline_hours": 2,
                          "accounts": [p.account], "partitions": [p.partition]}}
         started = time.monotonic()
         st = await self.call(server._submit_job(self.app, **kw), "submit_job")

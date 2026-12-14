@@ -385,6 +385,34 @@ def _sim_block(tmp_path, monkeypatch, *, fail_run_shell: bool = False, small: bo
     return world, check, code, mod.finish(check, code)
 
 
+@pytest.mark.parametrize("block, max_jobs", [(True, 3), (False, 2)])
+def test_the_jobs_envelope_leaves_room_for_the_block(tmp_path, monkeypatch, block, max_jobs):
+    """Live on Anvil (2026-12-14): the jobs' envelope said max_jobs 2, and the block — a task that envelope admits —
+    was refused ("1 task(s) would make 3, over the envelope's max_jobs 2"): no block, no steward. With the block
+    test on, the envelope admits the jobs and the block."""
+    import asyncio
+    from types import SimpleNamespace
+
+    from hpc_bridge import server
+
+    mod = _module()
+    sent: dict = {}
+
+    async def submit_job(app, **kw):
+        sent.update(kw)
+        raise RuntimeError("captured")
+
+    monkeypatch.setattr(server, "_submit_job", submit_job)
+    plan = mod.Plan(entry=SimpleNamespace(id="anvil-personal"), ssh_host="login", partition="debug", cores=3,
+                    walltime="00:05:00", walltime_s=300, jobs=2, su_job=0.25, su_total=0.75, cpu_weight=1.0,
+                    mem_gb=5.5, steward_ok=True, state_dir=tmp_path, academy_home=tmp_path / "academy",
+                    out=tmp_path / "report.json", account=ACCOUNT, block=block, su_block=0.25 if block else 0.0)
+    check = mod.Check(plan, mod.parse([]), mod.Secrets())
+    with pytest.raises(RuntimeError, match="captured"):
+        asyncio.run(check.submit("exit", "true"))
+    assert sent["envelope"]["max_jobs"] == max_jobs, sent["envelope"]
+
+
 def test_the_block_path_runs_against_the_unit_tiers_world_and_passes(tmp_path, monkeypatch, capsys):
     """A block placed with its steward, warm, one command on it, its steward heard and answering live from its host,
     then stop_endpoint: the steward's end() answered `cancelling 40` before the release, `down`, CANCELLED, its
