@@ -532,6 +532,14 @@ def test_the_earlier_jobs_sacct_passes_only_cancelled_at_its_stewards_end_is_inf
     assert [(g["ok"], g["info"]) for g in got] == [(True, False), (True, False), (False, False), (False, False),
                                                    (False, True), (False, True), (False, True), (False, False)]
     assert "another cancel" in got[2]["detail"] and "parsl's idle release" in got[3]["detail"]
+    # review round 3: still live long after the answer is no lagging accounting — the cancel did not happen
+    assert mod.SACCT_LAG_S == 300.0
+    got.clear()
+    for state, read_at in (("RUNNING", at + 301), ("RUNNING", at + 120), (None, at + 400), ("CANCELLED", at + 400)):
+        mod._sacct_expectation(ex, "e", {"job": "41", "state": state, "end": at + 2 if state == "CANCELLED" else None,
+                                         "end_at": at, "via": "the pool's row", "read_at": read_at})
+    assert [(g["ok"], g["info"]) for g in got] == [(False, False), (False, True), (False, True), (True, False)]
+    assert "did not happen" in got[0]["detail"] and "301 s after" in got[0]["detail"]
 
 
 def test_the_pool_rows_command_reads_the_earlier_job_within_its_task_walltime():
@@ -632,6 +640,8 @@ async def test_the_facility_path_runs_both_blocks_and_the_pool_against_the_unit_
     assert b1["job"] == "41" and b2["job"] == "42" and b1["key"] == b2["key"] and b1["lay_down"] == "ready"
     assert b1["stop"]["notice"].startswith("END ACCEPTED BY ITS STEWARD") and b2["stop"]["status"] == "draining"
     assert "`scancel 41`" in b1["stop"]["notice"]                             # the user's own, if it is still listed
+    read_at = b2["earlier_sacct"].pop("read_at")                              # the last read's, sent after the answer
+    assert isinstance(read_at, float) and read_at >= b1["end_at"]
     assert b2["earlier_sacct"] == {"job": "41", "state": "CANCELLED", "end": float(int(b1["end_at"]) + 2),
                                    "end_at": b1["end_at"], "reads": ["RUNNING", "CANCELLED"],
                                    "via": "run_shell"}                        # the scheduler's truth, read again

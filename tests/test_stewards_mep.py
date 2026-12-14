@@ -96,9 +96,9 @@ def test_the_facility_snippet_passes_the_templates_rules_and_waits_for_its_own_b
     s = stewards.snippet(MAILBOX, LABEL, 300, wait=True)
     assert snippet_problems(s) == [] and "\n" not in s and s.endswith(" & :")
     for part in (f"--mailbox {MAILBOX}", f"--record {LABEL}", "--walltime-s 300", "--cred-wait-s 300",
-                 "--dir $__hpcb_sd", "rm -f $__hpcb_sd/laid; ", "while [ ! -e $__hpcb_sd/laid ]",
-                 "exec $__hpcb_nh/venv/bin/python "):
-        assert part in s                                # it waits for ITS OWN block's lay-down (a requeue's removed)
+                 "--dir $__hpcb_sd", "while [ ! -e $__hpcb_sd/laid ]", "exec $__hpcb_nh/venv/bin/python "):
+        assert part in s                                # it waits for ITS OWN block's lay-down
+    assert "rm -f $__hpcb_sd/laid" not in s             # a requeued run keeps its earlier run's (review round 3)
     for never in ("token", "credential", "Bearer", "proxy", "export "):
         assert never not in s                           # ids and paths only: never a value
     pool = stewards.snippet(MAILBOX, "camp-0123456789ab", 300, wait=True)   # a pool block: no task of its own
@@ -143,8 +143,6 @@ def test_the_facility_snippet_waits_for_its_own_blocks_lay_down_then_starts_the_
     (nh / "credential.exp").write_text(f"{time.time() + 86400!r}\n")             # an older credential, still good
     (nh / "jobs" / "4241").mkdir(parents=True)
     (nh / "jobs" / "4241" / "laid").touch()                                       # another job's lay-down
-    (nh / "jobs" / "4242").mkdir(parents=True)
-    (nh / "jobs" / "4242" / "laid").touch()                                       # a requeued run's: removed first
     s = stewards.snippet(MAILBOX, LABEL, 300, wait=True)
     env = {"HOME": str(home), "PATH": os.environ["PATH"], "SLURM_JOB_ID": "4242"}
     shell = subprocess.Popen([BASH, "-c", f"{s}; echo payload > {tmp_path}/payload; sleep 60"], env=env,
@@ -165,6 +163,34 @@ def test_the_facility_snippet_waits_for_its_own_blocks_lay_down_then_starts_the_
         assert int(ppid) == shell.pid                    # a direct child of the batch shell
         assert script == str(nh / "counterpart.py") and argv[:2] == ["--role", "steward"]
         assert argv[argv.index("--cred-wait-s") + 1] == "300" and argv[argv.index("--mailbox") + 1] == MAILBOX
+    finally:
+        os.killpg(shell.pid, signal.SIGKILL)
+        shell.wait()
+
+
+@pytest.mark.skipif(BASH is None, reason="needs bash")
+def test_a_requeued_session_block_starts_its_steward_on_its_earlier_runs_lay_down(tmp_path):
+    """Review round 3, #2: a requeue keeps the job id, and the lay-down goes once per job — never again for the
+    requeued run. So the requeued run's waiter takes its earlier run's marker (the same job: it vouched for the same
+    install; `--cred-wait-s` checks the credential's age again), instead of waiting out its walltime with no steward."""
+    nh = tmp_path / "home" / ".hpc-bridge" / "counterpart"
+    (nh / "venv" / "bin").mkdir(parents=True)
+    py = nh / "venv" / "bin" / "python"
+    py.write_text('#!/bin/sh\necho "$PPID $*" > "$HOME/.hpc-bridge/counterpart/jobs/$SLURM_JOB_ID/ran"\nsleep 60\n')
+    py.chmod(0o755)
+    (nh / "jobs" / "4242").mkdir(parents=True)
+    (nh / "jobs" / "4242" / "laid").touch()             # the earlier run's lay-down marked this job
+    s = stewards.snippet(MAILBOX, LABEL, 300, wait=True)
+    env = {"HOME": str(tmp_path / "home"), "PATH": os.environ["PATH"], "SLURM_JOB_ID": "4242"}
+    shell = subprocess.Popen([BASH, "-c", f"{s}; sleep 60"], env=env, start_new_session=True)
+    ran = nh / "jobs" / "4242" / "ran"
+    try:
+        deadline = time.monotonic() + 5
+        while not ran.exists() and time.monotonic() < deadline:
+            time.sleep(0.1)
+        ppid, script, *argv = ran.read_text().split()   # at once: no lay-down needed again
+        assert int(ppid) == shell.pid and script == str(nh / "counterpart.py")
+        assert argv[:2] == ["--role", "steward"] and "--cred-wait-s" in argv
     finally:
         os.killpg(shell.pid, signal.SIGKILL)
         shell.wait()

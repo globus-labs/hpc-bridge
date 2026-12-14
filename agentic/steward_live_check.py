@@ -115,6 +115,9 @@ SACCT_STATE = "sacct -j {job} -n -X -P -o State,End"   # read with SLURM_TIME_FO
 # own idle release also scancels as the same user, so CANCELLED alone does not say whose cancel it was. Generous for
 # clock skew between this machine and the facility; the steward's cancel itself runs 0.2 s after its answer.
 END_WINDOW_S = 30.0
+# still listed live by a read sent this long after its steward's `end()` answer: the cancel did not happen. Generous:
+# the accounting (slurmdbd) can trail the scheduler by minutes, so an earlier read that shows it live is INFO
+SACCT_LAG_S = 300.0
 STEWARD_WAIT_S = 300          # a facility block's steward heard start: the install (a first venv build) and the credential
 LAYDOWN_WAIT_S = 180          # a facility block's lay-down task answered
 ABORT_AGAIN_S = 70            # the pool's abort asked again after this: end() goes once SEND_GRACE_S (60 s) has passed
@@ -581,9 +584,15 @@ def sacct_verdict(got: dict[str, Any]) -> tuple[str, str]:
     """("pass" | "info" | "fail", the words): the earlier block's job in the scheduler's accounting against its steward's
     `end()` answer (`end_at`, our clock). CANCELLED with its End within END_WINDOW_S of that answer passes — the
     steward's own cancel; CANCELLED at another time fails (another cancel: parsl's idle release scancels as the same
-    user); no End yet — still listed, or not yet in the accounting — is INFO; another end fails."""
+    user); still listed as live by a read sent more than SACCT_LAG_S after the answer (`read_at`, our clock, taken
+    before the read was sent) fails — even a trailing accounting has caught up, and the cancel did not happen (review
+    round 3); not listed yet, or live or with no End on an earlier read, is INFO; another end fails."""
     state, end, at, job, via = got.get("state"), got.get("end"), got.get("end_at"), got.get("job"), got.get("via")
     said = f"sacct (from {via}): job {job} {state or 'not listed yet'}"
+    read_at = got.get("read_at")
+    if state in STILL and at is not None and read_at is not None and float(read_at) - float(at) > SACCT_LAG_S:
+        return "fail", (f"{said} by a read sent {float(read_at) - float(at):.0f} s after its steward's `end()` answer "
+                        f"(more than {SACCT_LAG_S:.0f} s): the cancel it answered did not happen")
     if state is None or state in STILL or (state == "CANCELLED" and end is None):
         return "info", f"{said}, no End yet — the accounting had not caught up while it was read; not a failure"
     if state != "CANCELLED":
@@ -1455,6 +1464,7 @@ class FacilityCheck(Check):
         end: float | None = None
         until = time.monotonic() + SACCT_WAIT_S
         while True:
+            read_at = time.time()   # the last read's: taken before it is sent (`sacct_verdict`)
             out = await self.call(server._run_shell(self.app, sacct_cmd(job), session_id=BLOCK_SESSION,
                                                     shape="compute"), "run_shell (sacct of the earlier block)")
             state, end = sacct_read(out.stdout, job) if getattr(out, "phase", None) == "complete" else (None, None)
@@ -1462,7 +1472,8 @@ class FacilityCheck(Check):
             if (state is not None and state not in STILL and end is not None) or time.monotonic() + POLL_S > until:
                 break
             await asyncio.sleep(POLL_S)
-        got = {"job": job, "state": state, "end": end, "end_at": end_at, "reads": reads, "via": "run_shell"}
+        got = {"job": job, "state": state, "end": end, "end_at": end_at, "reads": reads, "via": "run_shell",
+               "read_at": read_at}
         self.say(f"  +{self.t():.0f}s the scheduler's accounting for job {job} (sacct, from this block): "
                  f"{sacct_verdict(got)[1]} after {len(reads)} read(s)")
         return got
@@ -1532,6 +1543,7 @@ class FacilityCheck(Check):
                                                       if box.get("mailbox") else f"NO steward ({box.get('why_none')})"))
         earlier_job = str(self.blocks[0].get("job") or "") if self.blocks else ""
         rec["command"] = command = pool_cmd(earlier_job)
+        row_sent_at = time.time()   # the row reads sacct after this: its read's lower bound (`sacct_verdict`)
         b = await self.call(server._run_batch(self.app, command=command, rows=[{}], task_walltime_s=POOL_TASK_S,
                                               campaign_id=cid), "run_batch")
         rec["batch"] = {"phase": b.phase, "notice": b.notice, "id": b.batch_id}
@@ -1550,6 +1562,7 @@ class FacilityCheck(Check):
             state, end = sacct_read(tail, earlier_job)
             rec["earlier_sacct"] = {"job": earlier_job, "state": state, "end": end,
                                     "end_at": self.blocks[0].get("end_at"), "via": "the pool's row",
+                                    "read_at": row_sent_at,
                                     "row_state": [str(r.state) for r in getattr(row, "results", None) or []]}
             self.say(f"  +{self.t():.0f}s the scheduler's accounting for job {earlier_job} (sacct, from the pool's "
                      f"row): {sacct_verdict(rec['earlier_sacct'])[1]}")

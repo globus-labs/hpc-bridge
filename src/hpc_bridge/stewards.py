@@ -394,7 +394,9 @@ def snippet(mailbox: str, record: str, walltime_s: float, *, wait: bool = False)
     (`__hpcb_s`), run in the background: it waits, `sleep 5` at a time, for a lay-down marker (`LAID`) that
     counterpart.lay_down writes only once its install answered READY with the shipped counterpart.py in place by its
     sha256, after it wrote the fresh credential and its expiry. A session block (its record `facility_label(mailbox)`)
-    waits for ITS OWN block's marker, `$__hpcb_sd/laid` in its job directory (a requeued run's removed first) — never
+    waits for ITS OWN block's marker, `$__hpcb_sd/laid` in its job directory (a requeued run — the same job, whose
+    lay-down is never sent again — starts on its earlier run's, which vouched for the same install; `--cred-wait-s`
+    checks the credential's age again: review round 3) — never
     for whatever install or credential a facility home already holds (an older version's counterpart.py, an earlier
     session's credential or exchange). A pool block (its record the campaign's id) sends no task of its own, so it
     waits for the home's, `$__hpcb_nh/laid`, which every lay-down writes the same way (and a pool is placed only once
@@ -423,7 +425,7 @@ def snippet(mailbox: str, record: str, walltime_s: float, *, wait: bool = False)
         return f"{head}{run} --dir $__hpcb_sd {out}"
     own = record == facility_label(box)   # a session block: its own lay-down's marker; a pool block: the home's
     marker = f"$__hpcb_sd/{LAID}" if own else f"$__hpcb_nh/{LAID}"
-    return (f"{head}{f'rm -f {marker}; ' if own else ''}__hpcb_s() if true; then while [ ! -e {marker} ]; do sleep 5; "
+    return (f"{head}__hpcb_s() if true; then while [ ! -e {marker} ]; do sleep 5; "
             f"done; exec {run} --cred-wait-s {secs} --dir $__hpcb_sd; fi; __hpcb_s {out}")
 
 
