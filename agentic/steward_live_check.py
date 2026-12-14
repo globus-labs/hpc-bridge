@@ -3,9 +3,10 @@
 
     python agentic/steward_live_check.py --state-dir DIR --academy-home DIR --account ACCOUNT
         [--partition debug] [--cores 3] [--walltime 00:05:00] [--ssh-host HOST] [--no-cancel-test]
-        [--keep-endpoint] [--out FILE] (--dry-run | --yes)
+        [--no-block-test] [--keep-endpoint] [--out FILE] (--dry-run | --yes)
 
-The vault's `Planned/Stewards.md` §11 "Live", step 3: a steward beside a `submit_job` job on an SSH route.
+The vault's `Planned/Stewards.md` §11 "Live", steps 3 and 4: a steward beside a `submit_job` job on an SSH route, and
+one in the session's compute block.
 
 1. The exchange token, from an Academy sign-in store (`--academy-home`; spikes/steward/tier2/SIGNIN.md), read with
    academy's own `get_user_app()` as spikes/steward/tier2/a9.py does, refreshed when it has under 6 h left, and handed
@@ -19,15 +20,24 @@ The vault's `Planned/Stewards.md` §11 "Live", step 3: a steward beside a `submi
    live status() answer while it runs; the steward's `exit` rc 3; the scheduler's FAILED 3:0 (the product's status
    and sacct over the login shape); the record's mailbox closed after (`steward_box.closed_at`).
 4. Job 2, a cancel (`--cancel-test`, on by default): `sleep 240`, the same shape; once a status says its steward is
-   running, `cancel(<job id>, "abort")` — the product's own cancel. Expected: the steward's `ending`, reason `signal`;
-   the scheduler's CANCELLED; the mailbox closed after.
-5. The endpoint is torn down (`--keep-endpoint`: left up). A JSON report goes to `--out` (default: in the state dir).
+   running, `cancel(<job id>, "abort")` — the product's own cancel. Expected: the scheduler's CANCELLED; the mailbox
+   closed after. (A plain Slurm scancel kills at once, so an `ending` is INFO only.)
+5. The block (`--block-test`, on by default; step 4), on the same endpoint, through the product: ensure_endpoint_up
+   with the same partition, cores and walltime and `--account` — its terms checked against the plan, then the yes.
+   Expected: its config carries the steward key and its record a mailbox (else why none is said, and the endpoint is
+   stopped); warm within 20 min; one run_shell on it, `hostname; cat ~/.hpc-bridge/counterpart/jobs/$SLURM_JOB_ID/
+   steward.up`; its steward's `started` read and a live status() answer whose host is that hostname; then
+   stop_endpoint — its steward's `end()` answered `cancelling <the block's job>`, `down` with spend_stopped, sacct
+   CANCELLED, the record's mailbox closed. Reported: the seconds from the `end()` answer to the scheduler's end of the
+   job (sacct's End). A plain Slurm scancel kills at once: an `ending` is INFO only.
+6. The endpoint is torn down (`--keep-endpoint`: left up). A JSON report goes to `--out` (default: in the state dir).
 
-Safety, hard-coded: at most 2 jobs, each at most 4 cores and 00:05:00, on a per-core CPU partition the registry
-knows (never a GPU partition or a `--gres`); the spend bound (cores × walltime hours × the partition's CPU weight, in
-SU) printed before anything is submitted, at most 1.0 SU in all, and hpc-bridge's own terms checked against it before
-the first yes; `--yes` required to submit; every cancel is by the job's own id, through hpc-bridge. On any exception or
-Ctrl-C the jobs it submitted are cancelled that way, and what is left is said.
+Safety, hard-coded: at most 2 jobs and 1 block, each at most 4 cores and 00:05:00, on a per-core CPU partition the
+registry knows (never a GPU partition or a `--gres`); the spend bound (cores × walltime hours × the partition's CPU
+weight, in SU, for each job and the block) printed before anything is submitted, at most 1.0 SU in all, and
+hpc-bridge's own terms checked against it before each first yes; `--yes` required to submit; every job's cancel is by
+its own id, through hpc-bridge, and the block ends by stop_endpoint. On any exception or Ctrl-C the jobs it submitted
+are cancelled that way, the endpoint is stopped when a block was asked for, and what is left is said.
 
 Isolation: hpc-bridge's state goes to `--state-dir` (HPC_BRIDGE_STATE_DIR, with HPC_BRIDGE_TEST_GUARD=1: hpc-bridge then
 refuses ~/.hpc-bridge outright); a state dir in ~/.hpc-bridge, or one too long for its SSH sockets (hpc-bridge would
@@ -67,6 +77,9 @@ POLL_S = 15
 WAIT_S = 8 * 60               # one job, from when the scheduler lists it RUNNING to its end
 QUEUE_WAIT_S = 20 * 60        # one job, from its submit while the scheduler still lists it queued (debug can be busy)
 CANCEL_ANYWAY_S = 120         # job 2 listed RUNNING this long with no steward "running": cancelled all the same
+BLOCK_SESSION = "steward-check-block"   # the run_shell session the check's one command on the block runs in
+BLOCK_CMD = "hostname; cat ~/.hpc-bridge/counterpart/jobs/$SLURM_JOB_ID/steward.up"
+HEARD_TRIES = 4               # reads of the block's mailbox for its `started`, POLL_S apart, once the block is warm
 CONNECT_WAIT_S = 900          # the login node's first bring-up (a venv on a slow home filesystem)
 INSTALL_WAIT_S = 600          # the node program's install on the facility home
 CALL_S = 300                  # any one call into hpc-bridge
@@ -188,6 +201,8 @@ class Plan:
     academy_home: Path | None
     out: Path | None
     account: str
+    block: bool = False            # the block test (step 4), after the jobs, on the same endpoint
+    su_block: float = 0.0          # its bound: the same cores, walltime and partition as a job
     notes: list[str] = field(default_factory=list)
 
 
@@ -205,6 +220,8 @@ def parse(argv: list[str]) -> argparse.Namespace:
     ap.add_argument("--gres", help="refused: CPU partitions only")
     ap.add_argument("--cancel-test", action=argparse.BooleanOptionalAction, default=True,
                     help="job 2, cancelled once its steward answers running (default on)")
+    ap.add_argument("--block-test", action=argparse.BooleanOptionalAction, default=True,
+                    help="the session's compute block with its steward, then stop_endpoint (default on)")
     ap.add_argument("--keep-endpoint", action="store_true", help="leave the check's endpoint up at the end")
     ap.add_argument("--out", help="the JSON report (default: <state-dir>/steward-live-report.json)")
     ap.add_argument("--dry-run", action="store_true", help="print the plan and the spend bound; no network")
@@ -327,8 +344,9 @@ def plan_of(a: argparse.Namespace, state_dir: Path | None) -> tuple[Plan | None,
         weight = float((shape.billing or {})["cpu"])
     jobs = 2 if a.cancel_test else 1
     su_job = a.cores * (weight if weight is not None else 1.0) * wall_s / 3600
-    if jobs * su_job > MAX_SU + 1e-9:
-        no.append(f"spend: at most {jobs * su_job:.2f} SU, over the check's {MAX_SU:.1f} SU")
+    su_block = su_job if a.block_test else 0.0   # the block: the same cores, walltime and partition
+    if jobs * su_job + su_block > MAX_SU + 1e-9:
+        no.append(f"spend: at most {jobs * su_job + su_block:.2f} SU, over the check's {MAX_SU:.1f} SU")
     mem = resources._slice_memory(max(1, a.cores), shape)[0] if shape is not None else None
     ok = shape is not None and stewards.footprint_ok(whole_node=None, memory_gb=None, cores=max(1, a.cores),
                                                      shape=shape)
@@ -338,8 +356,9 @@ def plan_of(a: argparse.Namespace, state_dir: Path | None) -> tuple[Plan | None,
     out = Path(a.out).expanduser().resolve() if a.out else (state_dir / "steward-live-report.json" if state_dir
                                                              else None)
     plan = Plan(entry=entry, ssh_host=str(entry.ssh_host), partition=a.partition, cores=a.cores, walltime=_hms(wall_s),
-                walltime_s=wall_s, jobs=jobs, su_job=su_job, su_total=jobs * su_job, cpu_weight=weight, mem_gb=mem,
-                steward_ok=ok, state_dir=state_dir, academy_home=academy, out=out, account=a.account or "")
+                walltime_s=wall_s, jobs=jobs, su_job=su_job, su_total=jobs * su_job + su_block, cpu_weight=weight,
+                mem_gb=mem, steward_ok=ok, state_dir=state_dir, academy_home=academy, out=out,
+                account=a.account or "", block=bool(a.block_test), su_block=su_block)
     return plan, no
 
 
@@ -360,11 +379,18 @@ def plan_lines(p: Plan) -> list[str]:
     if p.jobs == 2:
         lines.append(f"  job 2 cancel {p.cores} cores, {p.walltime}: `{CANCEL_CMD}`, cancel(<its job id>, 'abort') once "
                      "its steward answers running — expect CANCELLED and its mailbox closed (an `ending` only if the scheduler signals first: a plain scancel kills at once)")
+    if p.block:
+        lines.append(f"  block        {p.cores} cores, {p.walltime} on {p.partition}, through ensure_endpoint_up — expect its "
+                     "steward placed, warm (at most 20 min queued), its `started` and a live status() on its host, "
+                     "then stop_endpoint: end() answered `cancelling <its job>`, down, CANCELLED, its mailbox closed "
+                     "(an `ending` only if the scheduler signals first: a plain scancel kills at once)")
     if p.mem_gb is not None:
         lines.append(f"  footprint    {p.cores} cores × the partition's memory a core = {p.mem_gb:g} GB a node: "
                      + ("a steward is placed (4 GB or more)" if p.steward_ok else "under 4 GB: no steward"))
-    lines.append(f"  spend        at most {p.cores} cores × {hours:.4f} h × {p.cpu_weight or 1:g} = {p.su_job:.2f} SU a job; "
-                 f"{p.su_total:.2f} SU in all (the check's cap: {MAX_SU:.1f} SU); at most {MAX_JOBS} jobs")
+    what = f"{p.jobs} job{'s' if p.jobs > 1 else ''}" + (" and the block" if p.block else "")
+    lines.append(f"  spend        at most {p.cores} cores × {hours:.4f} h × {p.cpu_weight or 1:g} = {p.su_job:.2f} SU a job"
+                 + (" or the block" if p.block else "") + f"; {p.su_total:.2f} SU in all ({what}; the check's cap: "
+                 f"{MAX_SU:.1f} SU); at most {MAX_JOBS} jobs and 1 block")
     return lines
 
 
@@ -441,14 +467,41 @@ def files_holding(root: Path, secrets: Secrets) -> list[str]:
     return hits
 
 
+class EndRecorder:
+    """The app's exchange client as it is, with each steward `end()` call kept as it went — its answer (or the
+    error's class) and our clock when it came — so the block test can report its steward's `cancelling <job>`. Set
+    for the stop's call only (`Check.stop_block`); every other attribute is the client's own."""
+
+    def __init__(self, inner: Any, log: list[dict[str, Any]]) -> None:
+        self._inner, self._log = inner, log
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+    async def call(self, counterpart: str, action: str, args: dict[str, Any], *, timeout: float) -> Any:
+        try:
+            got = self._inner.call(counterpart, action, args, timeout=timeout)
+            if asyncio.iscoroutine(got):
+                got = await got
+        except BaseException as exc:
+            if action == "end":
+                self._log.append({"agent": counterpart, "error": type(exc).__name__, "at": time.time()})
+            raise
+        if action == "end":
+            self._log.append({"agent": counterpart, "answer": got, "at": time.time()})
+        return got
+
+
 class Check:
-    """One live run: hpc-bridge's app, the plan, what was done (`report`), the jobs submitted (`jobs`, by which)."""
+    """One live run: hpc-bridge's app, the plan, what was done (`report`), the jobs submitted (`jobs`, by which), and
+    the block (`block`)."""
 
     def __init__(self, plan: Plan, a: argparse.Namespace, secrets: Secrets) -> None:
         self.plan, self.a, self.secrets = plan, a, secrets
         self.t0 = time.monotonic()
         self.app: Any = None
         self.jobs: dict[str, dict[str, Any]] = {}
+        self.block: dict[str, Any] | None = None
         self.steps: list[dict[str, Any]] = []
         self.token_facts: dict[str, Any] = {}
         self.left: list[str] = []
@@ -647,20 +700,22 @@ class Check:
             await asyncio.sleep(POLL_S)
             await self.status(rec)
 
-    async def sacct(self, rec: dict[str, Any]) -> None:
-        """The scheduler's own record of the job (sacct over the login shape, free), once it has left the queue."""
+    async def sacct(self, rec: dict[str, Any], *, end: bool = False) -> None:
+        """The scheduler's own record of the job (sacct over the login shape, free), once it has left the queue.
+        `end`: its End too, in epoch seconds (the block test's timing)."""
         from hpc_bridge import server
 
         native = str(rec.get("native_id") or "")
         if not NATIVE.fullmatch(native):
             return
-        cmd = f"sacct -j {native} -n -P -o {','.join(SACCT_COLS)}"
+        cols = (*SACCT_COLS, "End") if end else SACCT_COLS
+        cmd = ("SLURM_TIME_FORMAT=%s " if end else "") + f"sacct -j {native} -n -P -o {','.join(cols)}"
         rows: list[dict[str, str]] = []
         out: Any = None
         for _ in range(4):
             out = await self.call(server._run_shell(self.app, cmd, session_id=SESSION, shape="login"), "sacct")
-            rows = [dict(zip(SACCT_COLS, ln.split("|"), strict=False)) for ln in (out.stdout or "").splitlines()
-                    if ln.count("|") >= len(SACCT_COLS) - 1]
+            rows = [dict(zip(cols, ln.split("|"), strict=False)) for ln in (out.stdout or "").splitlines()
+                    if ln.count("|") >= len(cols) - 1]
             alloc = next((r for r in rows if r.get("JobID") == native), None)
             if alloc is not None and (alloc.get("State", "").split() or [""])[0] not in STILL:
                 break
@@ -684,6 +739,165 @@ class Check:
         self.ledger_rows(rec)
         return rec
 
+    # -- the block (step 4)
+
+    def _block_terms_problem(self, terms: Any) -> str | None:
+        p = self.plan
+        if terms is None:
+            return "no terms"
+        if terms.queue != p.partition or (terms.nodes or 1) != 1 or terms.cores_per_node != p.cores:
+            return f"{terms.nodes} node(s) × {terms.cores_per_node} cores on {terms.queue}"
+        if terms.gpus_per_node:
+            return f"{terms.gpus_per_node} GPU(s)"
+        if _secs(terms.walltime or "") != p.walltime_s:
+            return f"walltime {terms.walltime}"
+        if terms.account != p.account:
+            return "another account than --account"
+        if terms.charge_unit not in SU_UNITS:
+            return f"its cost in {terms.charge_unit}, not SU"
+        if terms.max_charge is None or float(terms.max_charge) > p.su_block + 1e-6:
+            return f"its most {terms.max_charge} {terms.charge_unit} is over the plan's {p.su_block:.4f} SU"
+        return None
+
+    def _block_status(self, rec: dict[str, Any], st: Any, what: str) -> None:
+        row = {"t_s": self.t(), "call": what, "status": st.status, "block_state": st.block_state,
+               "job": st.block_job_id, "spend_stopped": st.spend_stopped, "notice": _short(st.notice, 400)}
+        rec["statuses"].append(row)
+        self.say(f"  +{row['t_s']:.0f}s block {what}: {st.status} ({st.block_state}"
+                 + (f", job {st.block_job_id}" if st.block_job_id else "") + f") — {_short(st.notice, 200)}")
+
+    async def run_block(self) -> None:
+        """The block test: the session's compute block through ensure_endpoint_up — its terms checked against the plan
+        before the one yes — then its steward's placement, the block warm (at most QUEUE_WAIT_S from the yes), one
+        command on it, its steward's `started` read and a live status() answer, and stop_endpoint (`stop_block`). A
+        block with no steward placed says why and is stopped at once."""
+        from hpc_bridge import batch, server, stewards
+
+        p = self.plan
+        if not p.block or p.cores > MAX_CORES or p.walltime_s > MAX_WALLTIME_S:
+            raise Failed("refused: past the check's hard limits")   # never reached: the plan holds them
+        kw: dict[str, Any] = {"partition": p.partition, "cores": p.cores, "walltime": p.walltime, "account": p.account}
+        rec: dict[str, Any] = {"which": "block", "statuses": []}
+        self.block = rec
+        started = time.monotonic()
+        st = await self.call(server._ensure_endpoint_up(self.app, **kw), "ensure_endpoint_up")
+        self._block_status(rec, st, "terms")
+        rec["terms"] = st.block.model_dump(mode="json") if st.block is not None else None
+        rec["terms_problem"] = self._block_terms_problem(st.block) if st.status == "needs_confirmation" else (
+            f"answered {st.status} before any yes")
+        if rec["terms_problem"] is not None:
+            raise Failed(f"block: hpc-bridge's terms are not the planned block ({rec['terms_problem']}); no yes was "
+                         "given")
+        rec["confirmed_at"] = time.time()   # from here a block may bill: a failure stops the endpoint (`cleanup`)
+        st = await self.call(server._ensure_endpoint_up(self.app, confirm_spend=True, **kw), "ensure_endpoint_up (yes)")
+        self._block_status(rec, st, "yes")
+        self.step("block.yes", started, status=st.status, notice=st.notice, terms=rec["terms"])
+        led = batch.ledger_of(self.app)
+        uec = self.app.shapes["compute"].user_endpoint_config
+        rec["ref"] = ref = f"{self.app.state.endpoint_id}/{uec.get('hpcb_block')}"
+        box = led.steward_box("block", ref) or {}
+        rec["placement"] = {"key": stewards.KEY in uec, "mailbox": box.get("mailbox"), "why_none": box.get("why_none")}
+        if not (stewards.KEY in uec and box.get("mailbox")):
+            self.say(f"  +{self.t():.0f}s block: NO steward placed ({box.get('why_none') or 'no record of one'}) — "
+                     "the block test stops here, and so does the endpoint")
+            await self.stop_block(rec)
+            return
+        self.say(f"  +{self.t():.0f}s block: a steward placed (mailbox {box['mailbox']}, record {ref})")
+        yes_at = time.monotonic()
+        while not (st.status == "up" and st.block_state == "warm"):
+            if st.status in ("down", "needs_confirmation", "needs_account") or st.status not in ("up", "provisioning"):
+                raise Failed(f"block: ensure_endpoint_up answered {st.status} while it was coming up: "
+                             f"{_short(st.notice, 400)}")
+            if time.monotonic() - yes_at > QUEUE_WAIT_S:
+                raise Failed(f"block: not warm within {QUEUE_WAIT_S // 60} min of the yes (the scheduler's queue, or "
+                             "its start: the endpoint is stopped)")
+            await asyncio.sleep(POLL_S)
+            st = await self.call(server._ensure_endpoint_up(self.app, recheck=False, **kw), "ensure_endpoint_up")
+            self._block_status(rec, st, "wait")
+        rec["native_id"] = rec["job"] = st.block_job_id
+        rec["warm_after_s"] = round(time.monotonic() - yes_at, 1)
+        out = await self.call(server._run_shell(self.app, BLOCK_CMD, session_id=BLOCK_SESSION, shape="compute"),
+                              "run_shell on the block")
+        lines = [ln.strip() for ln in (out.stdout or "").splitlines() if ln.strip()]
+        up: Any = None
+        for ln in lines[1:]:
+            try:
+                up = json.loads(ln)
+                break
+            except ValueError:
+                continue
+        rec["run_shell"] = {"phase": out.phase, "exit": out.exit_code, "hostname": lines[0] if lines else None,
+                            "steward_up": up if isinstance(up, dict) else None}
+        self.say(f"  +{self.t():.0f}s block run_shell: {out.phase} exit {out.exit_code} on {rec['run_shell']['hostname']}; "
+                 f"steward.up {'read' if rec['run_shell']['steward_up'] else 'not read'}")
+        for i in range(HEARD_TRIES):
+            await stewards.read(self.app, "block", ref, budget_s=stewards.READ_S)
+            if any(r.get("started_at") is not None for r in led.stewards_of("block", ref)):
+                break
+            if i + 1 < HEARD_TRIES:
+                await asyncio.sleep(POLL_S)
+        answers = await stewards.ask(self.app, "block", ref)
+        rec["answers"] = {agent: {"answer": answer, "at": _iso(at)} for agent, (answer, at) in answers.items()}
+        rec["heard"] = led.stewards_of("block", ref)
+        hosts = [a["answer"].get("host") for a in rec["answers"].values()]
+        self.say(f"  +{self.t():.0f}s block steward: {len([r for r in rec['heard'] if r.get('started_at')])} heard "
+                 f"start; a live status() answer from {hosts or 'none'}")
+        await self.stop_block(rec)
+        await self.sacct(rec, end=True)
+        alloc = next((r for r in (rec.get("sacct") or {}).get("rows", []) if r.get("JobID") == rec.get("native_id")),
+                     {})
+        try:
+            rec["end_to_job_end_s"] = round(float(alloc.get("End", "")) - float(rec["t_end"]), 1)
+        except (KeyError, TypeError, ValueError):
+            rec["end_to_job_end_s"] = None
+        self.say(f"  +{self.t():.0f}s block: the end() answer to the scheduler's end (sacct End): "
+                 f"{rec['end_to_job_end_s'] if rec['end_to_job_end_s'] is not None else 'not read'} s")
+
+    async def stop_block(self, rec: dict[str, Any]) -> None:
+        """stop_endpoint, with the steward `end()` answers it gets recorded (`EndRecorder`, for this call only); then
+        whether the scheduler still lists the block's job, and the record's mailbox (the stop's own sweep closes it
+        once `down`; one more sweep is asked when it did not). Never a job's cancel: a job of the check's still listed
+        is kept by this stop (jobs="keep") — its cancel is by its own id."""
+        from hpc_bridge import batch, exchange, server, stewards
+
+        log: list[dict[str, Any]] = []
+        inner = exchange.exchange_of(self.app)
+        self.app.exchange = EndRecorder(inner, log)
+        started = time.monotonic()
+        try:
+            st = await self.call(server._stop_endpoint(self.app), "stop_endpoint")
+            if st.status == "needs_confirmation":
+                st = await self.call(server._stop_endpoint(self.app, jobs="keep"), "stop_endpoint (jobs kept)")
+        finally:
+            self.app.exchange = inner
+        rec["stop"] = {"t_s": round(started - self.t0, 1), "took_s": round(time.monotonic() - started, 1),
+                       "status": st.status, "spend_stopped": st.spend_stopped, "notice": st.notice}
+        rec["stopped_down"] = st.status == "down"
+        rec["end_answers"] = [{**e, "at": _iso(e["at"])} for e in log]
+        rec["t_end"] = next((e["at"] for e in log if isinstance(e.get("answer"), dict)
+                             and e["answer"].get("cancelling")), None)
+        self.step("block.stop", started, status=st.status, spend_stopped=st.spend_stopped, notice=st.notice,
+                  end_answers=rec["end_answers"])
+        said = [e.get("answer") or e.get("error") for e in log]
+        self.say(f"  +{self.t():.0f}s stop_endpoint: {st.status} (spend_stopped {st.spend_stopped}); its steward's "
+                 f"end(): {said or 'not sent'} — {_short(st.notice, 200)}")
+        job = str(rec.get("job") or "")
+        if NATIVE.fullmatch(job):
+            out = await self.call(server._run_shell(self.app, f"squeue -h -j {job} -o %T", session_id=SESSION,
+                                                    shape="login"), "squeue")
+            rec["squeue_after_stop"] = (out.stdout or "").strip()
+        ref = rec.get("ref")
+        if ref:
+            led = batch.ledger_of(self.app)
+            box = led.steward_box("block", ref) or {}
+            rec["closed_by"] = "the stop" if box.get("closed_at") is not None else None
+            if box.get("mailbox") and box.get("closed_at") is None and rec["stopped_down"]:
+                await stewards.close_ended(self.app, budget_s=10.0)
+                box = led.steward_box("block", ref) or {}
+                rec["closed_by"] = "a later sweep" if box.get("closed_at") is not None else None
+            rec["steward_box"] = box
+            rec["heard"] = led.stewards_of("block", ref)
+
     async def cleanup(self) -> None:
         """Every job submitted and not seen ended: cancelled by its own id through hpc-bridge, then followed (at most
         a minute) until the scheduler says it ended. A job the check's own ledger holds that it never got an answer
@@ -691,6 +905,13 @@ class Check:
         from hpc_bridge import batch, server
         from hpc_bridge.ledger import JOB_LIVE
 
+        b = self.block
+        if b is not None and b.get("confirmed_at") and not b.get("stopped_down"):   # a block asked for: stopped first
+            try:
+                await self.stop_block(b)
+            except BaseException as exc:  # noqa: BLE001 - said; the teardown releases it too, and `left` names it
+                b["cleanup"] = {"error": type(exc).__name__}
+                self.say(f"  cleanup: stop_endpoint did not finish ({type(exc).__name__})")
         try:
             known = {r.get("job_id") for r in self.jobs.values()}
             for j in batch.ledger_of(self.app).jobs(states=JOB_LIVE):
@@ -764,6 +985,12 @@ class Check:
                 out.append(f"job {rec['job_id']} (Slurm job {rec.get('native_id') or 'not named'}) may still run: "
                            f"hpc-bridge's cancel('{rec['job_id']}', 'abort') from this state dir, or `scancel "
                            f"{rec.get('native_id') or '<its id>'}` on Anvil, ends it")
+        b = self.block
+        if b is not None and b.get("confirmed_at") and not b.get("stopped_down"):
+            job = b.get("job")
+            out.append(f"the block (Slurm job {job or 'not named'}) may still run: stop_endpoint from this state dir, "
+                       f"or `scancel {job or '<its id>'}` on Anvil, ends it (it idle-releases, or ends at its "
+                       f"{self.plan.walltime} walltime, on its own)")
         out += self.left
         out.append("the node program in ~/.hpc-bridge/counterpart on Anvil's facility home, with its 0600 credential "
                    "(shared with swarms; the token in it expires on its own)")
@@ -830,10 +1057,62 @@ class Check:
                    f"sacct: {alloc.get('State')}")
             ex(f"{which}.mailbox_closed", box.get("closed_at") is not None,
                f"closed {_iso(box.get('closed_at'))}" if box.get("closed_at") else "still open")
+        if self.block is not None:
+            self._block_expectations(ex)
         ex("token_never_shown", self.secrets.caught == 0 and not token_files and not report_held,
            f"{self.secrets.caught} text(s) scrubbed on the way out; state-dir files holding it: {token_files or 'none'}"
            f"; the report before its scrub: {'held it' if report_held else 'clean'}")
         return out
+
+    def _block_expectations(self, ex: Any) -> None:
+        b = self.block or {}
+        pl = b.get("placement") or {}
+        ex("block.terms_within_the_plan", b.get("terms") is not None and b.get("terms_problem") is None,
+           "its terms are the planned block" if b.get("terms_problem") is None and b.get("terms") else
+           f"not: {b.get('terms_problem')}")
+        placed = bool(pl.get("key") and pl.get("mailbox"))
+        if b.get("confirmed_at"):
+            ex("block.steward_placed", placed, f"mailbox {pl.get('mailbox')} in its config" if placed else
+               f"none: {pl.get('why_none') or ('no key in its config' if not pl.get('key') else 'no record')}")
+        if placed:
+            job = str(b.get("job") or "")
+            ex("block.warm", job, f"warm as Slurm job {job} after {b.get('warm_after_s')} s" if job else "never warm")
+            rs = b.get("run_shell") or {}
+            up = rs.get("steward_up") or {}
+            heard = [r for r in b.get("heard") or [] if r.get("started_at") is not None]
+            ex("block.steward_up_on_its_job", up.get("agent"), f"steward.up under jobs/{job}: agent {up.get('agent')}"
+               if up.get("agent") else f"not read (run_shell {rs.get('phase')}, exit {rs.get('exit')})")
+            ex("block.started_heard", heard, f"{len(heard)} steward(s) heard start" +
+               (f", on {heard[-1].get('host')}" if heard else ""))
+            host = str(rs.get("hostname") or "")
+            said = [a.get("answer") or {} for a in (b.get("answers") or {}).values()]
+            same = [a for a in said if _same_host(a.get("host"), host)]
+            ex("block.running_from_a_live_status_answer", same,
+               f"its steward's status() answered from {same[0].get('host')} (the block's hostname: {host})" if same
+               else f"no live answer from the block's host {host or '(not read)'}: {said or 'none'}")
+            ends = [e.get("answer") or {} for e in b.get("end_answers") or []]
+            ok_end = [e for e in ends if str(e.get("cancelling") or "") == job and job]
+            ex("block.end_accepted", ok_end, f"its steward's end() answered `cancelling {job}`" if ok_end else
+               f"no end() answer named job {job or '?'}: {[e.get('answer') or e.get('error') for e in b.get('end_answers') or []] or 'none sent'}")
+        stop = b.get("stop") or {}
+        if b.get("confirmed_at"):
+            ex("block.stop_down", stop.get("status") == "down" and stop.get("spend_stopped") is True,
+               f"stop_endpoint: {stop.get('status')} (spend_stopped {stop.get('spend_stopped')})")
+        if placed:
+            rows: list[dict[str, str]] = (b.get("sacct") or {}).get("rows", [])
+            alloc = next((r for r in rows if r.get("JobID") == b.get("native_id")), {})
+            ex("block.sacct_cancelled", (alloc.get("State") or "").split()[:1] == ["CANCELLED"],
+               f"sacct: {alloc.get('State')}")
+            box = b.get("steward_box") or {}
+            ex("block.mailbox_closed", box.get("closed_at") is not None,
+               f"closed {_iso(box.get('closed_at'))} by {b.get('closed_by')}" if box.get("closed_at") else "still open")
+            reasons = [r.get("reason") for r in b.get("heard") or [] if r.get("reason")]
+            ex("block.ending", reasons, f"the steward's `ending` read: {reasons or 'none'} (a plain scancel kills at "
+                                        "once: not expected)", info=True)
+            secs = b.get("end_to_job_end_s")
+            ex("block.end_to_job_end", secs is not None, f"{secs} s from the end() answer to the scheduler's end of "
+               f"job {job} (sacct End; squeue right after the stop: {b.get('squeue_after_stop') or 'not listed'!r})"
+               if secs is not None else "not measured", info=True)
 
     def report(self, expectations: list[dict[str, Any]]) -> dict[str, Any]:
         p = self.plan
@@ -841,13 +1120,20 @@ class Check:
             "check": "steward_live_check", "commit": _commit(), "facility": FACILITY, "route": ROUTE,
             "endpoint": ENDPOINT_NAME, "ssh_host": p.ssh_host,
             "plan": {"partition": p.partition, "cores": p.cores, "walltime": p.walltime, "jobs": p.jobs,
-                     "su_job": round(p.su_job, 4), "su_total": round(p.su_total, 4), "mem_gb": p.mem_gb,
-                     "account": "<account>"},
-            "token": self.token_facts, "steps": self.steps, "jobs": self.jobs, "torn_down": self.torn_down,
+                     "block": p.block, "su_job": round(p.su_job, 4), "su_block": round(p.su_block, 4),
+                     "su_total": round(p.su_total, 4), "mem_gb": p.mem_gb, "account": "<account>"},
+            "token": self.token_facts, "steps": self.steps, "jobs": self.jobs, "block": self.block,
+            "torn_down": self.torn_down,
             "interrupted": self.interrupted, "error": self.error, "left": self.leftovers(),
             "expectations": expectations,
             "verdict": "PASS" if expectations and all(e["ok"] for e in expectations if not e.get("info"))
             and not self.error else "FAIL"}
+
+
+def _same_host(a: Any, b: Any) -> bool:
+    """Two names of one host: equal, or equal up to the first dot (a short name and its FQDN)."""
+    a, b = str(a or ""), str(b or "")
+    return bool(a and b) and (a == b or a.split(".")[0] == b.split(".")[0])
 
 
 def _commit() -> str | None:
@@ -872,8 +1158,9 @@ def new_app() -> Any:
 
 
 async def run(check: Check, tok_exp: tuple[str, float]) -> int:
-    """The live check: connect, prepare, job 1, job 2; on any exception or Ctrl-C the jobs cancelled by their ids;
-    then the teardown. Returns the exit code (`finish` writes the report)."""
+    """The live check: connect, prepare, job 1, job 2, the block; on any exception or Ctrl-C the endpoint stopped when a
+    block was asked for and the jobs cancelled by their ids; then the teardown. Returns the exit code (`finish` writes
+    the report)."""
     from hpc_bridge import stewards
 
     check.app = new_app()
@@ -893,6 +1180,13 @@ async def run(check: Check, tok_exp: tuple[str, float]) -> int:
                 await check.run_job("cancel", CANCEL_CMD, cancel_when_running=True)
             else:
                 check.say("4. job 2 skipped: job 1 got no steward, so the cancel would prove nothing more")
+        if check.plan.block:
+            if (first.get("placement") or {}).get("mailbox"):
+                check.say(f"5. the block: {check.plan.cores} cores, {check.plan.walltime} on {check.plan.partition}, "
+                          "then stop_endpoint")
+                await check.run_block()
+            else:
+                check.say("5. the block skipped: job 1 got no steward, so the block's would get none either")
     except Refused as exc:
         refused = not check.jobs
         check.error = f"refused: {exc}"
@@ -916,7 +1210,7 @@ def finish(check: Check, code: int) -> int:
     p = check.plan
     token_files = files_holding(p.state_dir, check.secrets) if p.state_dir is not None else []
     report_held = check.secrets.holds(json.dumps(check.report([]), default=str))   # before its scrub
-    exps = check.expectations(token_files, report_held) if check.jobs else []
+    exps = check.expectations(token_files, report_held) if check.jobs or check.block else []
     rep = check.report(exps)
     text = check.secrets.scrub(json.dumps(rep, indent=2, default=str))
     if p.out is not None:
