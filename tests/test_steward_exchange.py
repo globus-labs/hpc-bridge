@@ -227,14 +227,19 @@ async def test_the_shipped_steward_registers_and_sends_its_events_into_the_recor
         got += await _events(ex, reader, box)
         sent = [(e["kind"], e["seq"]) for e in got]
         # `started` and `exit` each twice, one seq (a cut read loses at most one copy); a heartbeat once
-        assert sent[:2] == [("started", 1), ("started", 1)] and sent[-2:] == [sent[-1]] * 2, sent
-        assert sent[-1][0] == "exit" and {k for k, _ in sent[2:-2]} == {"heartbeat"}, sent
+        assert sent.count(("started", 1)) == 2 and sent[0] == ("started", 1), sent
+        exits = [e for e in got if e["kind"] == "exit"]
+        assert len(exits) == 2 and exits[0] == exits[1], sent                   # the very same event, twice
         beats = [s for k, s in sent if k == "heartbeat"]
-        assert len(beats) == len(set(beats)), sent
-        once = [s for i, (_, s) in enumerate(sent) if i == 0 or sent[i - 1][1] != s]   # what hpc-bridge keeps
-        assert once == sorted(set(once)) and once[0] == 1, sent                 # in order, each seq once
-        assert got[0] == got[1] and got[-1] == got[-2]                          # the very same event, twice
-        first, last = got[0], got[-1]
+        assert len(beats) == len(set(beats)) >= 2, sent
+        kept, last_seq = [], 0                                                   # what hpc-bridge keeps: seq > last
+        for e in got:
+            if e["seq"] > last_seq:
+                kept.append(e)
+                last_seq = e["seq"]
+        assert kept[0]["kind"] == "started" and kept[-1]["kind"] == "exit", sent
+        assert {e["kind"] for e in kept[1:-1]} == {"heartbeat"}, sent
+        first, last = kept[0], kept[-1]
         assert set(first) == COMMON | {"end_time", "timings"} and first["end_time"] == end_time, first
         assert all(first["timings"][k] for k in ("t0", "t_proc", "t_imported", "t_registered", "t_running"))
         assert set(last) == COMMON | {"rc"} and last["rc"] == 3, last

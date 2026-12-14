@@ -530,21 +530,28 @@ def catches(pid: int, signum: int) -> bool:
 
 def payload_targets(parent: int, signum: int, me: int, tree: Mapping[int, list[int]],
                     handles: Callable[[int, int], bool] = catches) -> list[int]:
-    """Who a checkpoint signal goes to: the payload's processes, never the job script (`parent`) nor this steward
-    (`me`) or what it runs. From the job script's other children down, each branch stops at the first process that
-    handles the signal itself (`handles`), which gets it — a shell's trap, mpirun or srun forward it on, and a payload
-    never gets it twice; a process that does not handle it and has children of its own is a wrapper (job.sh's
-    `( eval … )` subshell: signalled, it would die, orphan the payload and record a false exit code), passed through;
-    one with no children gets it. Where nothing says what a process handles (a Mac), that is the leaves."""
+    """Who a checkpoint signal goes to: every one of the payload's own processes — as a terminal's Ctrl-C reaches a
+    whole foreground job, or Slurm's signal a whole step — and never the job script (`parent`), nor this steward (`me`)
+    or what it runs.
+
+    That is every process under the job script's other children, and each such child too, but one: job.sh's
+    `( eval … )` subshell, the payload's wrapper. While it waits on the payload, signalled, it would die of TERM, USR1
+    or USR2 at once, record a false exit code and end the job under its payload. It gets the signal only when it
+    handles it itself (`handles`: a trap in the payload's own shell code; bash's own SIGINT handler while it waits,
+    which waits for the payload and then does what the payload did), or has no children (it is the payload: shell
+    code running, or a command that replaced it)."""
     out: list[int] = []
-    todo = [c for c in tree.get(parent, []) if c != me]
-    while todo:
-        pid = todo.pop()
-        kids = [c for c in tree.get(pid, []) if c != me]
-        if handles(pid, signum) or not kids:
-            out.append(pid)
-        else:
-            todo.extend(kids)
+    for top in tree.get(parent, []):
+        if top == me:
+            continue
+        below, todo = [], list(tree.get(top, []))
+        while todo:
+            pid = todo.pop()
+            below.append(pid)
+            todo.extend(tree.get(pid, []))
+        if not below or handles(top, signum):
+            out.append(top)
+        out += below
     return sorted(out)
 
 
@@ -777,8 +784,9 @@ class Steward:
                 return {"refused": "its payload has exited: the job is ending on its own"}
             if self.reason is not None:
                 return {"refused": f"the job is already ending ({self.reason})"}
-            first = not self.by_end
-            self.by_end, self.cancel = True, "pending"
+            first = not self.by_end   # a cancel already sent (or pending) is not sent again, and stays as it is
+            if first:
+                self.by_end, self.cancel = True, "pending"
         if first:
             self.later(END_DELAY_S, self._cancel)
         return {"cancelling": cmd[1], "command": cmd[0], "t": self.clock()}
@@ -840,7 +848,8 @@ class CredentialWatch:
     """The exchange credential (A7): read now, then looked at every CRED_POLL_S and read again when the file is
     rewritten (a later placement refreshes it), into `headers` — the very dict the exchange client's factory holds, so
     the session Academy opens after a 403 sends the new token, with no restart. A file others can read is refused
-    (`read_credential`): never sent, and a token already held is kept."""
+    (`read_credential`): never sent, and a token already held is kept. A file missing or blank is "not yet" (an earlier
+    build's writer truncates before it writes): the token held is kept, and the file is looked at again."""
 
     def __init__(self, path: str, headers: dict[str, str]) -> None:
         self.path, self.headers = path, headers
@@ -850,15 +859,19 @@ class CredentialWatch:
     def check(self) -> bool:
         """True when a new token was taken."""
         sig = Steward._signature(self.path)
-        if sig == self.seen:
-            return False
-        self.seen = sig
-        if sig is None:
+        if sig is None or sig == self.seen:
             return False
         tok = read_credential(self.path)
         if tok is None:
-            log.warning("the credential %s is readable by others or not this user's: refused", self.path)
-            return False
+            try:
+                st = os.stat(self.path)
+            except OSError:
+                return False
+            if st.st_mode & (stat.S_IRWXG | stat.S_IRWXO) or st.st_uid != os.getuid():
+                self.seen = sig
+                log.warning("the credential %s is readable by others or not this user's: refused", self.path)
+            return False   # blank: being written; looked at again
+        self.seen = sig
         if self.headers.get("Authorization") == f"Bearer {tok}":
             return False
         self.headers["Authorization"] = f"Bearer {tok}"
@@ -977,18 +990,26 @@ class Redact(logging.Filter):
     formatted here — so a token in an argument's repr or in an exception's text never reaches the log."""
 
     def filter(self, record: logging.LogRecord) -> bool:
+        """Never raises (a logging call must not): a record it cannot format and redact is kept as `UNLOGGABLE`."""
         try:
-            msg = record.getMessage()
-        except Exception:  # noqa: BLE001 - a record whose arguments do not format: its bare message
-            msg = str(record.msg)
-        record.msg, record.args = redact(msg), None
-        if record.exc_info and not record.exc_text:
-            record.exc_text = logging.Formatter().formatException(record.exc_info)
-        if record.exc_text:
-            record.exc_text = redact(record.exc_text)
-        if record.stack_info:
-            record.stack_info = redact(record.stack_info)
+            try:
+                msg = record.getMessage()
+            except Exception:  # noqa: BLE001 - a record whose arguments do not format: its bare message
+                msg = str(record.msg)
+            record.msg, record.args = redact(msg), None
+            if record.exc_info and not record.exc_text:
+                record.exc_text = logging.Formatter().formatException(record.exc_info)
+            if record.exc_text:
+                record.exc_text = redact(record.exc_text)
+            if record.stack_info:
+                record.stack_info = redact(record.stack_info)
+        except Exception:  # noqa: BLE001 - even its message's str() raised: what it held is not written
+            record.msg, record.args = UNLOGGABLE, None
+            record.exc_info, record.exc_text, record.stack_info = None, None, None
         return True
+
+
+UNLOGGABLE = "<unloggable record>"
 
 
 def redact_logs() -> None:
@@ -1004,19 +1025,22 @@ def write_secret(rel: str, text: str) -> dict[str, str]:
     """Write `text` to ~/`rel`: its directory 0700, the file 0600 (sent to the login node as a function task, so the
     text is in no shell's command line). Returns where, never the text. Self-contained — its import inside — because
     it is sent as its SOURCE (hpc_bridge.runner.GlobusRunner.submit_function), the text as its argument: the endpoint
-    has no hpc_bridge to import it from."""
+    has no hpc_bridge to import it from. Written whole beside it, then put in its place (os.replace): a steward reading
+    it every 2 s never finds it empty or half written."""
     import os
 
     path = os.path.join(os.path.expanduser("~"), rel)
     d = os.path.dirname(path)
     os.makedirs(d, mode=0o700, exist_ok=True)
     os.chmod(d, 0o700)
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    tmp = f"{path}.{os.getpid()}.new"   # in the same 0700 directory: no one else can put anything there
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     try:
         os.fchmod(fd, 0o600)
         os.write(fd, (text.strip() + "\n").encode())
     finally:
         os.close(fd)
+    os.replace(tmp, path)
     return {"path": path, "mode": "0600"}
 
 
@@ -1264,9 +1288,10 @@ def steward_agent(st: Steward, watch: CredentialWatch) -> Any:   # pragma: no co
 
         async def _send(self, make: Callable[[], dict[str, Any] | None], resend_s: float,
                         twice: bool = False) -> bool:
-            """One event, built under the lock (so `seq` is the order sent; a builder may answer none: nothing to
-            send), pushed to the record's mailbox; one that does not go is sent again for `resend_s` (none: a heartbeat
-            — the next one supersedes it). Each push is bounded (#344: Academy's own calls carry no timeout).
+            """One event (`started`, `exit`, `ending`: a heartbeat is `_beat`'s), built and sent under the lock, so
+            `seq` is the order sent (a builder may answer none: nothing to send), pushed to the record's mailbox; one
+            that does not go is sent again for `resend_s`. Each push is bounded (#344: Academy's own calls carry no
+            timeout).
 
             `twice` (`started`, `exit`, `ending`): once sent, the very same event (one `seq`) goes again TWICE_GAP_S
             later, best effort. A read of the mailbox cut mid-stream (a server's budget, a proxy, the cut #274 guards)
@@ -1281,8 +1306,7 @@ def steward_agent(st: Steward, watch: CredentialWatch) -> Any:   # pragma: no co
                 deadline = time.monotonic() + resend_s
                 while True:
                     left = deadline - time.monotonic()
-                    bound = CALL_S if resend_s <= 0 else min(CALL_S, max(left, 1.0))
-                    if await push_event(self, st.mailbox, ev, timeout=bound):
+                    if await push_event(self, st.mailbox, ev, timeout=min(CALL_S, max(left, 1.0))):
                         break
                     if deadline - time.monotonic() <= 1.0:
                         log.warning("its %s (seq %s) did not reach the exchange", ev["kind"], ev["seq"])
@@ -1293,6 +1317,16 @@ def steward_agent(st: Steward, watch: CredentialWatch) -> Any:   # pragma: no co
                     await push_event(self, st.mailbox, ev,
                                      timeout=min(CALL_S, max(deadline - time.monotonic(), 1.0)))
                 return True
+
+        async def _beat(self) -> None:
+            """A heartbeat: built under the send lock (its `seq`; none once its exit or ending is claimed), pushed
+            outside it, once, bounded: a terminal event never waits behind one (job.sh waits at most 15 s for the exit).
+            One that lands after a later event is dropped by its `seq`, as a duplicate is; one that fails is superseded
+            by the next."""
+            async with self._sending:
+                ev = st.heartbeat()
+            if ev is not None and not await push_event(self, st.mailbox, ev, timeout=CALL_S):
+                log.warning("its heartbeat (seq %s) did not reach the exchange", ev["seq"])
 
         def _finish(self) -> None:
             exit_within(SHUTDOWN_S)   # its mailbox closed and its client too, but never waited on longer
@@ -1324,7 +1358,7 @@ def steward_agent(st: Steward, watch: CredentialWatch) -> Any:   # pragma: no co
                 try:
                     await asyncio.wait_for(shutdown.wait(), st.hb_s)
                 except asyncio.TimeoutError:  # noqa: UP041 - the node's Python may be 3.10
-                    await self._send(st.heartbeat, 0)   # none once its exit or ending is claimed
+                    await self._beat()
 
         @loop
         async def watch_exit(self, shutdown: asyncio.Event) -> None:

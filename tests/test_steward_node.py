@@ -247,15 +247,18 @@ def test_checkpoint_goes_to_the_payloads_processes_never_a_wrapper_the_job_scrip
         return counterpart.payload_targets(100, signal.SIGUSR1, 101, tree, lambda pid, _s: pid in handling)
 
     job = {100: [101, 102], 101: [150], 102: [103]}                    # `cd …; python train.py`
-    assert targets(job) == [103]                                       # the subshell: passed through
-    assert targets(job, handling={103}) == [103]                       # python's handler
-    assert targets(job, handling={102, 103}) == [102]                 # a trap in the payload's shell: it forwards
+    assert targets(job) == [103]                                       # the wrapper subshell: not signalled
+    assert targets(job, handling={103}) == [103]
+    assert targets(job, handling={102}) == [102, 103]                 # a trap in the payload's shell (or bash's
+    #                                                                    SIGINT handler while it waits): it too
+    workers = {100: [101, 102], 102: [103], 103: [104, 105]}          # a python main and its two workers
+    assert targets(workers) == [103, 104, 105]                         # every one, whoever handles it
+    assert targets(workers, handling={104}) == [103, 104, 105]
     exec_d = {100: [101, 120], 101: [150]}                            # a payload that replaced the subshell (exec)
-    assert targets(exec_d) == [120]
+    assert targets(exec_d) == [120]                                    # no children: it is the payload
     mpi = {100: [101, 102], 102: [110], 110: [111, 112]}              # mpirun and its ranks
-    assert targets(mpi) == [111, 112]                                  # nothing says what handles it: the leaves
-    assert targets(mpi, handling={110}) == [110]                       # mpirun forwards it: the ranks once
-    for tree in (job, exec_d, mpi):
+    assert targets(mpi) == [110, 111, 112]
+    for tree in (job, workers, exec_d, mpi):
         for handling in ((), {100, 101, 150}):
             got = targets(tree, handling)
             assert not {100, 101, 150} & set(got), got                # never the job script, itself or its own
@@ -313,14 +316,69 @@ def test_checkpoint_reaches_a_payload_behind_job_shs_subshell_and_its_exit_is_it
 
 
 @pytest.mark.skipif(not sys.platform.startswith("linux"), reason="what a process handles is read from /proc (Linux)")
-def test_checkpoint_goes_to_a_payload_shell_that_traps_it_not_past_it(tmp_path):
+def test_checkpoint_goes_to_a_payload_shell_that_traps_it(tmp_path):
     """A payload whose own shell traps USR1 (it runs in job.sh's subshell): that shell gets the signal and its trap
-    runs; the command it waits on is not signalled past it."""
-    payload = (f"cd {tmp_path / 'job'}; trap 'echo y > checkpointed; kill $c; exit 7' USR1; "
+    runs (and the command it waits on gets it too: every process of the payload's)."""
+    payload = (f"cd {tmp_path / 'job'}; trap 'echo y > checkpointed; kill $c 2>/dev/null; exit 7' USR1; "
                "sleep 30 & c=$!; echo y > ready; wait")
     got, rc, job = _run_and_checkpoint(tmp_path, payload)
     assert (job / "checkpointed").exists() and rc == "7", (got, rc)
-    assert len(got["signalled"]) == 1, got
+    assert len(got["signalled"]) == 2, got                             # the payload's shell, and its sleep
+
+
+# A python main that handles the signal (it notes it, ends its workers and exits 5) with two workers of its own
+_MAIN = ("cd {job}; {py} -c \"import signal,subprocess,sys,time; "
+         "ws=[subprocess.Popen(['sleep','30']) for _ in range(2)]; "
+         "open('workers','w').write(' '.join(str(w.pid) for w in ws)); "
+         "signal.signal(signal.SIG{sig}, lambda *a: (open('got','w').write('y'), [w.kill() for w in ws], "
+         "sys.exit(5))); open('ready','w').write('y'); time.sleep(30)\"")
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="what a process handles is read from /proc (Linux)")
+@pytest.mark.parametrize("sig", ["INT", "TERM", "USR1"])
+def test_checkpoint_reaches_a_python_main_and_its_workers_and_its_exit_is_its_own(tmp_path, sig):
+    """Review round 2: INT stopped at the subshell (bash catches SIGINT while it waits), and a main with workers of
+    its own was passed over. Every one of the payload's processes gets it; job.sh records the main's own exit (5)."""
+    got, rc, job = _run_and_checkpoint(tmp_path, _MAIN.format(job=tmp_path / "job", py=sys.executable, sig=sig))
+    workers = {int(p) for p in (job / "workers").read_text().split()}
+    assert (job / "got").exists() and rc == "5", (got, rc)
+    assert workers <= set(got["signalled"]), (got, workers)
+
+
+def _state(pid: int) -> str:
+    with open(f"/proc/{pid}/stat") as fh:
+        return fh.read().rsplit(")", 1)[1].split()[0]
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="a process's state is read from /proc (Linux)")
+def test_checkpoint_stop_and_cont_reach_a_main_with_no_handler_and_its_workers(tmp_path):
+    payload = (f"cd {tmp_path / 'job'}; {sys.executable} -c \"import os,subprocess,time; "
+               "ws=[subprocess.Popen(['sleep','3']) for _ in range(2)]; "
+               "open('pids','w').write(' '.join(str(p) for p in [os.getpid()] + [w.pid for w in ws])); "
+               "open('ready','w').write('y'); [w.wait() for w in ws]\"")
+    script, job = _job_sh(tmp_path, payload)
+    proc = subprocess.Popen([shutil.which("bash") or "/bin/bash", str(script)])
+    try:
+        end = time.monotonic() + 15
+        while not (job / "ready").exists():
+            assert time.monotonic() < end, "the payload never started"
+            time.sleep(0.05)
+        pids = [int(p) for p in (job / "pids").read_text().split()]
+        st = _steward(tmp_path, parent=proc.pid)
+        got = st.act("checkpoint", {"sig": "STOP"})
+        assert set(pids) <= set(got["signalled"]), (got, pids)
+        time.sleep(0.3)
+        assert [_state(p) for p in pids] == ["T"] * 3                  # the main and both workers stopped
+        st.act("checkpoint", {"sig": "CONT"})
+        proc.wait(timeout=20)
+        assert (job / "exit_code").read_text().strip() == "0"           # it went on, and ended as it would have
+    finally:
+        if proc.poll() is None:
+            from hpc_bridge import counterpart
+
+            for pid in counterpart.payload_targets(proc.pid, signal.SIGKILL, os.getpid(), counterpart.process_tree()):
+                os.kill(pid, signal.SIGKILL)
+            proc.kill()
 
 
 # ---- (g) end() ---------------------------------------------------------------------------------------------------------
@@ -355,6 +413,7 @@ def test_end_answers_first_then_cancels_its_own_job_only(tmp_path, monkeypatch, 
     assert st.end_command() == [cmd, own] and st.act("status", {})["cancel"] == "sent"
     again = st.act("end", {})                                         # a second end(): the same answer, no second run
     assert again["cancelling"] == own and len(st.later_calls) == 1, again
+    assert st.act("status", {})["cancel"] == "sent"                   # and what was done stays said (review round 2)
 
 
 def test_end_runs_the_stub_on_its_own_timer(tmp_path, monkeypatch):
@@ -497,6 +556,32 @@ def test_the_credential_is_refused_when_loose_and_read_again_when_rewritten(tmp_
     assert not watch.check() and headers["Authorization"] == "Bearer tok-3-longer"
 
 
+def test_the_credential_is_rewritten_whole_and_a_blank_or_missing_file_is_not_yet(tmp_path, monkeypatch, caplog):
+    """Review round 2: every placement rewrote the credential in place (O_TRUNC), so a steward's 2 s look could find it
+    empty and say "readable by others…: refused". It is now written beside and put in place; a blank or missing file
+    (an earlier build's writer) is "not yet": the token held is kept, nothing alarming is logged."""
+    from hpc_bridge import counterpart
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    p = tmp_path / ".hpc-bridge" / "counterpart" / "credential"
+    counterpart.write_secret(".hpc-bridge/counterpart/credential", "tok-1")
+    first = p.stat().st_ino
+    counterpart.write_secret(".hpc-bridge/counterpart/credential", "tok-2")
+    assert p.stat().st_ino != first and p.read_text() == "tok-2\n"   # a new file put in place, never truncated
+    assert p.stat().st_mode & 0o777 == 0o600 and sorted(x.name for x in p.parent.iterdir()) == ["credential"]
+    headers: dict[str, str] = {}
+    watch = counterpart.CredentialWatch(str(p), headers)
+    assert headers == {"Authorization": "Bearer tok-2"}
+    caplog.set_level(logging.INFO, logger="hpc_bridge.steward")
+    p.write_text("")                                                  # an earlier writer, between truncate and write
+    assert not watch.check() and headers == {"Authorization": "Bearer tok-2"}
+    p.unlink()                                                        # or a moment with no file at all
+    assert not watch.check() and headers == {"Authorization": "Bearer tok-2"}
+    assert "refused" not in caplog.text
+    counterpart.write_secret(".hpc-bridge/counterpart/credential", "tok-3")
+    assert watch.check() and headers == {"Authorization": "Bearer tok-3"}
+
+
 def test_the_credential_path_is_the_facility_homes_or_the_named_file(monkeypatch, tmp_path):
     from hpc_bridge import counterpart
 
@@ -521,6 +606,22 @@ def test_the_stewards_client_holds_the_watched_headers_and_never_starts_a_globus
 
 
 # ---- (j) the #347 filter, PDEATHSIG off Linux, no job ------------------------------------------------------------------
+
+def test_the_redaction_never_makes_a_logging_call_raise():
+    """Review round 2: a record whose message's str() raises made getMessage() fail, and the fallback str() raised out
+    of the logging call. It is kept, with a fixed placeholder."""
+    from hpc_bridge import counterpart
+
+    class BadStr:
+        def __str__(self) -> str:
+            raise RuntimeError("no str")
+
+    rec = logging.LogRecord("academy.x", logging.WARNING, __file__, 1, BadStr(), None, None, stack_info="frames")
+    assert counterpart.Redact().filter(rec) is True
+    assert rec.getMessage() == counterpart.UNLOGGABLE and rec.stack_info is None and rec.exc_info is None
+    odd = logging.LogRecord("x", logging.INFO, __file__, 1, "%s %s", (1,), None)   # arguments that do not format
+    assert counterpart.Redact().filter(odd) and odd.getMessage() == "%s %s"
+
 
 def test_the_cancelled_error_record_of_academys_client_is_dropped_and_nothing_else():
     from hpc_bridge import counterpart
@@ -562,12 +663,39 @@ async def test_started_and_exit_go_twice_with_one_seq_and_heartbeats_once(tmp_pa
     assert await agent._send(st.started, counterpart.RESEND_S, twice=True)
     assert [p[0]["seq"] for p in pushes] == [1, 1] and pushes[0][0] is pushes[1][0]   # the very same event
     assert pushes[1][2] - pushes[0][2] >= counterpart.TWICE_GAP_S
-    assert await agent._send(st.heartbeat, 0)
+    await agent._beat()
     assert [(p[0]["kind"], p[0]["seq"]) for p in pushes[2:]] == [("heartbeat", 2)]   # once
     st.claim_exit(3)
     assert await agent._send(st.exit_event, counterpart.RESEND_S, twice=True)
     assert [(p[0]["kind"], p[0]["seq"]) for p in pushes[3:]] == [("exit", 3), ("exit", 3)]
     assert all(b <= counterpart.CALL_S for _, b, _t in pushes)
+    await agent._beat()
+    assert len(pushes) == 5                                             # none after its exit
+
+
+async def test_an_exit_never_waits_behind_a_heartbeat_in_flight(tmp_path, monkeypatch):
+    """Review round 2: a heartbeat push held the send lock up to CALL_S, which could hold the exit past job.sh's 15 s
+    wait. A heartbeat takes its seq under the lock and is pushed outside it; one that lands late is dropped by seq."""
+    from hpc_bridge import counterpart
+
+    agent, st, pushes = _agent(tmp_path, monkeypatch, [])
+    stuck = asyncio.Event()
+
+    async def push(_agent, mailbox, ev, timeout=10.0):
+        pushes.append((ev, timeout, time.monotonic()))
+        if ev["kind"] == "heartbeat":
+            await stuck.wait()                                          # an exchange slow to take it
+        return True
+
+    monkeypatch.setattr(counterpart, "push_event", push)
+    beat = asyncio.ensure_future(agent._beat())
+    await asyncio.sleep(0.05)
+    st.claim_exit(0)
+    assert await asyncio.wait_for(agent._send(st.exit_event, counterpart.RESEND_S, twice=True), 5)
+    assert not beat.done() and [(p[0]["kind"], p[0]["seq"]) for p in pushes] == [
+        ("heartbeat", 1), ("exit", 2), ("exit", 2)]
+    stuck.set()
+    await beat
 
 
 async def test_the_copy_follows_only_a_sent_event_its_failure_changes_nothing_and_it_stays_in_the_window(
@@ -631,6 +759,12 @@ except RuntimeError:
     log.exception("in the traceback")                                           # exception text
 log.warning("with a stack: %s", sys.argv[3], stack_info=True)                     # stack info
 logging.getLogger("asyncio").error("a child logger, propagated: %s", sys.argv[3])
+
+class BadStr:
+    def __str__(self):
+        raise RuntimeError("no str")
+
+log.warning(BadStr())                                                           # it must not raise
 print("done", file=sys.stderr)
 """
 
@@ -649,6 +783,7 @@ def test_no_log_line_of_either_role_holds_the_credential(tmp_path, role):
     assert proc.returncode == 0 and "done" in out, out
     assert value not in out and "some-other-value" not in out, out
     assert out.count("<redacted>") == 6 and "Traceback" in out and "Stack (most recent call last)" in out, out
+    assert "<unloggable record>" in out and "--- Logging error ---" not in out, out
 
 
 @pytest.mark.skipif(sys.platform.startswith("linux"), reason="off Linux only: on Linux it is the real thing")
