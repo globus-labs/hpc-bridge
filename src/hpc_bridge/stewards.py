@@ -469,15 +469,25 @@ SIGNAL_WORDS = {"walltime": "the SIGTERM at its time limit",
                 "script_exited": "its job script exited before the steward reported"}
 SCHED = ("running", "queued", "ended")
 # The scheduler's end that each `ending` reason is: its run is the one that ended (`_tied`).
+TIE_WINDOW_S = 900.0   # an event ties to the end the scheduler says only within this before the job's `ended_at`…
+TIE_SKEW_S = 120.0     # …or this after it (the steward's clock and ours)
 _ENDED_AS = {"walltime": ("TIMEOUT",), "signal": ("CANCELLED",), "end": ("CANCELLED",)}
 
 
-def _tied(e: Evidence, ended_as: str | None, exit_code: int | None) -> bool:
+def _tied(e: Evidence, ended_as: str | None, exit_code: int | None, ended_at: float | None) -> bool:
     """Is this steward's `exit` or `ending` the end of the run the scheduler says ended? The ledger holds no start time
-    of the scheduler's current run, so the tie is read from the end itself: an `exit` whose code is the scheduler's
-    exit code; an `ending` whose reason is the scheduler's end (walltime: TIMEOUT; a SIGTERM before it, or its own
-    cancel: CANCELLED); `script_exited` whatever the end. Anything else — a requeued job whose later run had no steward
-    (run 1 preempted, the job COMPLETED), a reading that lags — is not tied, and is said neutrally."""
+    of the scheduler's current run, so the tie is read from the end itself, and both must hold:
+    - WHEN: the event's time (the steward's own clock) is within TIE_WINDOW_S before the job row's `ended_at` (our
+      clock when the end was first read, jobs.record_reading: at or after the real end), or at most TIE_SKEW_S after
+      it (two clocks). A requeued job's earlier run's end, hours before, never ties (review round 3: run 1 preempted
+      on a001, run 2 with no steward cancelled now, read as "cancelled … on a001"). An end first read long after it
+      happened (no status for hours) does not tie either: said neutrally — the safe direction;
+    - WHAT: an `exit` whose code is the scheduler's exit code; an `ending` whose reason is the scheduler's end
+      (walltime: TIMEOUT; a SIGTERM before it, or its own cancel: CANCELLED); `script_exited` whatever the end.
+    Anything else — a requeued job whose later run had no steward, a reading that lags, an `exit` rc 143 beside a
+    CANCELLED (the scheduler states no exit code then) — is not tied, and is said neutrally."""
+    if e.at is None or ended_at is None or not (ended_at - TIE_WINDOW_S <= e.at <= ended_at + TIE_SKEW_S):
+        return False
     if e.value == "exited":
         return e.rc is not None and exit_code is not None and e.rc == exit_code
     word = (str(ended_as or "").split() or [""])[0].upper()
@@ -487,12 +497,13 @@ def _tied(e: Evidence, ended_as: str | None, exit_code: int | None) -> bool:
 
 
 def words(evs: list[Evidence], *, sched: str = "running", ended_as: str | None = None,
-          exit_code: int | None = None) -> str:
+          exit_code: int | None = None, ended_at: float | None = None) -> str:
     """The evidence in an answer's words, first-hand and quoting what was read or answered; "" when it allows nothing
     (none, unread). Every sentence starts "Its steward" and ends "the scheduler's accounting follows.", "the
     scheduler's state above is the record." or (running) "by its own clock)." — the agentic harness's invariant reads
     them so. `sched` is what the scheduler says of the job now (SCHED: running, queued, ended); with `ended`,
-    `ended_as` is its end state (the ledger's `sched_state`) and `exit_code` its exit code. Only `running` evidence
+    `ended_as` is its end state (the ledger's `sched_state`), `exit_code` its exit code and `ended_at` when its end was
+    first read (the job row's: `_tied`). Only `running` evidence
     says the job runs now, and only from a live answer. A steward's `exit` or `ending` is:
     - an earlier run's only on positive evidence of a newer run (a newer steward started: `earlier`);
     - the job's end ("exited 3 …; the scheduler's accounting follows", "cancelled", "walltime") only when the scheduler
@@ -522,7 +533,7 @@ def words(evs: list[Evidence], *, sched: str = "running", ended_as: str | None =
         elif e.value == "ending" and e.answered:
             out.append(f"Its steward answered just now: ending {where}: {what} (first-hand: its `status` answer at "
                        f"{_when(e.read_at)}); the scheduler's state above is the record.")
-        elif e.value in ("exited", "ending") and sched == "ended" and _tied(e, ended_as, exit_code):
+        elif e.value in ("exited", "ending") and sched == "ended" and _tied(e, ended_as, exit_code, ended_at):
             why = REASON_WORDS.get(e.reason or "", "a SIGTERM")
             if e.value == "exited":
                 also = f"; then ending: {why}" if e.reason in REASON_WORDS else ""
@@ -551,12 +562,13 @@ def words(evs: list[Evidence], *, sched: str = "running", ended_as: str | None =
 
 
 def said(led: Ledger, kind: str, ref: str, *, sched: str = "running", answers: Answers | None = None,
-         ended_as: str | None = None, exit_code: int | None = None) -> str:
+         ended_as: str | None = None, exit_code: int | None = None, ended_at: float | None = None) -> str:
     """The record's steward evidence now, in words (`evidence`, then `words`): "" when it allows nothing. `answers`:
-    the live `status()` answers this call had (`ask`); without them no steward reads as running. `ended_as` and
-    `exit_code`: the scheduler's end state and exit code (the job row's `sched_state`, `exit_code`), which tie an
-    `exit` or `ending` to the run that ended."""
-    return words(evidence(led, kind, ref, _now(), answers), sched=sched, ended_as=ended_as, exit_code=exit_code)
+    the live `status()` answers this call had (`ask`); without them no steward reads as running. `ended_as`,
+    `exit_code` and `ended_at`: the scheduler's end state, its exit code and when its end was first read (the job
+    row's `sched_state`, `exit_code`, `ended_at`), which tie an `exit` or `ending` to the run that ended."""
+    return words(evidence(led, kind, ref, _now(), answers), sched=sched, ended_as=ended_as, exit_code=exit_code,
+                 ended_at=ended_at)
 
 
 async def look(app: AppCtx, kind: str, ref: str, *, live: bool, running: bool, budget_s: float = STATUS_S) -> Answers:

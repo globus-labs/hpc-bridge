@@ -204,8 +204,10 @@ installed plugin only when that version changes); git tags mark releases.
     (a function task, written by every placement: the file is one per facility home, and a swarm's submit writes its
     own there), the job's own mailbox — or no steward, and why (`unreachable`, `array`, `small` under 4 GB a node
     unless it holds whole nodes, `consent`, `token_short`, `installing`, `install_failed`, `mailbox`); the script then
-    removes an earlier run's `steward.up`, starts it as a direct child, and waits at most 15 s by the clock, only once
-    it registered this run, for it to report the exit;
+    removes an earlier run's `steward.up`, starts it as a direct child, traps TERM and INT (with Slurm's
+    `proctrack/cgroup` the script's exit at a scancel ended the step and killed the steward before it pushed its
+    `ending`, live on Anvil), and after the payload's exit — a cancel's included — waits at most 15 s by the clock,
+    inside KillWait, only once the steward registered this run, for it to report the exit;
   - `status("job-…")` adds what the steward reported, first-hand, for the job's current run, within one budget of
     6 s (the read, the call, the close): "running on a017" only when its current steward answers a bounded `status()`
     call (3 s) in that same call and its answer says neither an exit code nor an ending (those read as "its command
@@ -213,7 +215,9 @@ installed plugin only when that version changes); git tags mark releases.
     last reported at T by its own clock on a017 (read R); the scheduler's state above is the record" — and the events
     read quoted. An `exit` or `ending` is the job's end ("exited 3 at T …; the scheduler's accounting follows",
     "ending at T: walltime" / "cancelled") only when the scheduler says the job ended AND the event is that run's end
-    (its exit code; walltime with TIMEOUT, a SIGTERM with CANCELLED); an earlier run's only when a newer run's steward
+    (its time, by the steward's clock, within 15 min before the job's end was first read or 2 min after; and its exit
+    code, or walltime with TIMEOUT, a SIGTERM with CANCELLED: an end first read hours late, or an `exit` 143 beside a
+    CANCELLED, reads neutrally); an earlier run's only when a newer run's steward
     has started ("Its steward of an earlier run of this job …"); otherwise it is said neutrally, as the steward's
     report at its own clock's time ("…exited 3 at T by its own clock on a017 …; the scheduler's state above is the
     record"; "…ending at T by its own clock on a001: a SIGTERM before its time limit …") — so a reading that lags is no

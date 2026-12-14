@@ -490,8 +490,14 @@ case "${STEWARD_MODE:-up}" in
   hang) echo "agent t" > "$dir/steward.up"; echo $$ > "$dir/steward.pid"; for _ in $(seq 60); do sleep 1; done;;
   up) echo "agent t" > "$dir/steward.up"
       while [ ! -e "$dir/exit_code" ]; do sleep 0.05; done; sleep 1; echo reported >> "$dir/steward.reported";;
+  term) trap 'echo term >> "$dir/steward.term"; sleep 1; echo reported >> "$dir/steward.reported"; exit 0' TERM
+        echo "agent t" > "$dir/steward.up"; for _ in $(seq 600); do sleep 0.1; done;;
+  termhang) trap 'echo term >> "$dir/steward.term"' TERM; echo $$ > "$dir/steward.pid"
+            echo "agent t" > "$dir/steward.up"; for _ in $(seq 60); do sleep 1; done;;
 esac
 """
+# `term`: on SIGTERM it reports (1 s) and ends, as a steward pushes its `ending`; `termhang`: it notes the SIGTERM and
+# runs on (a steward whose push never completes)
 
 
 async def _frozen(on, command: str) -> tuple[Path, str]:
@@ -546,6 +552,68 @@ async def test_job_sh_waits_at_most_15_s_for_a_steward_that_never_reports(on):
         pid = path.parent / "steward.pid"
         if pid.exists():
             subprocess.run(["kill", pid.read_text().strip()], check=False)
+
+
+def _cancelled(on, path: Path, mode: str, *, installed: bool = True) -> tuple[subprocess.Popen, float]:
+    """job.sh run as the job's step (a process group of its own), then SIGTERM to every process of it — a scancel, as
+    slurmstepd delivers it — once its payload (and, installed, its steward) is up. (the script, seconds to its exit)"""
+    import signal
+
+    if not installed:
+        shutil.rmtree(on.home / node_install.COUNTERPART_DIR / "venv")
+    env = {**on.login.env(), "SLURM_JOB_ID": "1001", "STEWARD_MODE": mode}
+    p = subprocess.Popen([BASH, str(path)], cwd=str(path.parent), env=env, stdout=subprocess.PIPE,
+                         stderr=subprocess.PIPE, start_new_session=True)
+    marks = [path.parent / "payload.started", *([path.parent / "steward.up"] if installed else [])]
+    end = time.monotonic() + 15
+    while not all(m.exists() for m in marks) and time.monotonic() < end and p.poll() is None:
+        time.sleep(0.05)
+    assert all(m.exists() for m in marks), (p.poll(), p.stderr.read() if p.poll() is not None else "")
+    time.sleep(0.2)
+    t0 = time.monotonic()
+    os.killpg(p.pid, signal.SIGTERM)
+    p.wait(timeout=40)
+    return p, time.monotonic() - t0
+
+
+async def test_a_cancel_waits_for_the_stewards_report_before_job_sh_exits(on):
+    """Live on Anvil (proctrack/cgroup): job.sh died at the scancel's SIGTERM, its step ended, and slurmstepd killed
+    the steward before it pushed its `ending`. With the steward started, job.sh traps TERM: the payload dies of the
+    signal, job.sh writes its exit code, waits for the steward's report, then exits with the payload's code."""
+    path, _ = await _frozen(on, "echo $$ > payload.started; sleep 30")
+    d = path.parent
+    p, took = _cancelled(on, path, "term")
+    assert p.returncode == 143, (p.returncode, p.stderr.read())
+    assert (d / "exit_code").read_text().strip() == "143"
+    assert (d / "steward.term").exists()                                  # the steward saw the TERM itself…
+    assert (d / "steward.reported").exists() and 0.9 < took < 5, took    # …and job.sh outlived its report
+
+
+async def test_a_cancel_waits_at_most_15_s_for_a_steward_that_never_reports(on):
+    path, _ = await _frozen(on, "echo $$ > payload.started; sleep 30")
+    try:
+        p, took = _cancelled(on, path, "termhang")
+        assert p.returncode == 143 and (path.parent / "steward.term").exists()
+        assert 13.9 < took < jobs.STEWARD_WAIT_S + 1.5, took             # inside Slurm's KillWait (30 s by default)
+    finally:
+        pid = path.parent / "steward.pid"
+        if pid.exists():
+            subprocess.run(["kill", pid.read_text().strip()], check=False)
+
+
+async def test_with_no_steward_started_a_cancel_ends_job_sh_at_once(on):
+    """The trap is set only once the steward started: where the node program is not installed, job.sh dies of the
+    SIGTERM as it always did (and with stewards off, its script holds no trap at all)."""
+    path, _ = await _frozen(on, "echo $$ > payload.started; sleep 30")
+    p, took = _cancelled(on, path, "term", installed=False)
+    assert p.returncode == -15 and took < 3, (p.returncode, took)       # killed by the signal, untrapped
+    assert not (path.parent / "exit_code").exists()
+
+
+async def test_flag_off_job_sh_holds_no_trap(tmp_path, monkeypatch, no_login):
+    w = _world(tmp_path, on=False)
+    out = await _submit(w.app)
+    assert "trap" not in _script(w, out.job.job_id)
 
 
 async def test_job_sh_never_waits_on_an_earlier_runs_marker(on):
@@ -797,13 +865,13 @@ async def test_an_exit_or_ending_read_is_said_first_hand_quoting_the_event(on, s
     await stewards.read(on.app, "job", "job-0123456789ab")
     [e] = _ev(on)
     assert e.value == value and e.at == ev["t"]
-    text = stewards.words([e], sched="ended", ended_as=ended_as, exit_code=code)
+    text = stewards.words([e], sched="ended", ended_as=ended_as, exit_code=code, ended_at=e.at)
     if tied is not None:                                                  # tied to the run that ended: the job's end
         assert tied in text and text.endswith("the scheduler's accounting follows."), text
     other = [] if value == "ending" and ended_as == "FAILED" else [("ended", "PREEMPTED", 99)]  # script_exited: any end
     for sched, as_, c in (("running", None, None), ("queued", None, None), *other,
                           *([("ended", ended_as, code)] if tied is None else [])):
-        said = stewards.words([e], sched=sched, ended_as=as_, exit_code=c)
+        said = stewards.words([e], sched=sched, ended_as=as_, exit_code=c, ended_at=e.at)
         assert neutral in said and said.endswith("the scheduler's state above is the record."), (sched, said)
         assert "cancelled" not in said and "earlier run" not in said and "by its own clock" in said, said
     for said in (text, stewards.words([e], sched="running")):
@@ -893,6 +961,57 @@ async def test_an_ending_tied_to_the_end_the_scheduler_says_is_the_jobs_end(on, 
     on.sched.set(native, state=state, exit="0:15", elapsed=40, end_time=time.time())
     st = await server._status(on.app, jid)
     assert said in st.notice and "the scheduler's accounting follows" in st.notice, st.notice
+
+
+@pytest.mark.parametrize(("send", "state", "exit_"), [(lambda sw, t: sw.ending("signal", t=t), "CANCELLED", "0:15"),
+                                                      (lambda sw, t: sw.exit(0, t=t), "COMPLETED", "0:0")])
+async def test_an_earlier_runs_end_hours_before_the_job_ended_never_ties(on, send, state, exit_):
+    """Run 1 preempted (or exited 0) on a001 two hours ago; run 2, with no steward, cancelled (or completed) now: run
+    1's event is outside the window before the job's end, so it is said neutrally — never "cancelled … on a001", never
+    the job's end (review round 3's shape)."""
+    out = await _submit(on.app, command="sleep 30")
+    jid, native = out.job.job_id, out.job.native_id
+    first = on.exchange.steward(_box(on, jid)["mailbox"], job=native, record=jid, host="a001")
+    first.started(t=time.time() - 7200)
+    send(first, time.time() - 7100)
+    on.sched.set(native, state=state, exit=exit_, elapsed=600, end_time=time.time())
+    st = await server._status(on.app, jid)
+    steward = st.notice.split("Its steward", 1)[1]                      # the scheduler's own CANCELLED is before it
+    assert st.job.state == state and "cancelled" not in steward.lower(), st.notice
+    assert "the scheduler's accounting follows" not in steward and "by its own clock on a001" in steward
+    assert "the scheduler's state above is the record" in steward
+
+
+async def test_an_end_first_read_long_after_it_happened_reads_neutrally(on):
+    """The job ended (its steward's ending: a SIGTERM) and no status read it for hours: the row's `ended_at` is when
+    the end was first READ, so the tie cannot be made — said neutrally, the safe direction. Read on time, it ties."""
+    box = await _placed(on)
+    sw = on.exchange.steward(box, host="a017")
+    sw.started()
+    sw.ending("signal")
+    await stewards.read(on.app, "job", "job-0123456789ab")
+    [e] = _ev(on)
+    on_time = stewards.words([e], sched="ended", ended_as="CANCELLED", ended_at=e.at + 30)
+    late = stewards.words([e], sched="ended", ended_as="CANCELLED", ended_at=e.at + 3 * HOUR)
+    skewed = stewards.words([e], sched="ended", ended_as="CANCELLED", ended_at=e.at - 60)   # its clock 1 min fast
+    assert "cancelled (" in on_time and "cancelled (" in skewed, (on_time, skewed)
+    assert "cancelled" not in late and "a SIGTERM before its time limit" in late, late
+    assert late.endswith("the scheduler's state above is the record.")
+    assert "cancelled" not in stewards.words([e], sched="ended", ended_as="CANCELLED", ended_at=e.at - 600)
+
+
+async def test_an_exit_143_beside_a_cancelled_reads_neutrally(on):
+    """A scancel's SIGTERM killed the payload; the steward's `exit` (rc 143) came before its `ending`, or alone: the
+    scheduler says CANCELLED and states no exit code, so the exit is never worded as the job's end."""
+    out = await _submit(on.app, command="sleep 30")
+    jid, native = out.job.job_id, out.job.native_id
+    sw = on.exchange.steward(_box(on, jid)["mailbox"], job=native, record=jid, host="a017")
+    sw.started()
+    sw.exit(143)
+    on.sched.set(native, state="CANCELLED", exit="0:15", elapsed=40, end_time=time.time())
+    st = await server._status(on.app, jid)
+    assert "exited 143 at" in st.notice and "by its own clock on a017" in st.notice, st.notice
+    assert "the scheduler's accounting follows" not in st.notice
 
 
 async def test_with_no_steward_status_says_what_it_said_before(tmp_path, monkeypatch, no_login):

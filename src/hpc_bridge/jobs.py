@@ -1221,7 +1221,15 @@ def steward_lines(job_id: str, mailbox: str, walltime_s: float) -> tuple[str, li
     the exit code is written, for a steward that registered THIS run (`steward.up`) to report it, never more than
     STEWARD_WAIT_S by the clock — `date +%s`, so the bound holds whatever the loop's own cost). Ids and paths only,
     never a value: the token is in the facility home's 0600 file. A steward that fails to start or never registers
-    costs the payload nothing."""
+    costs the payload nothing.
+
+    Once the steward started, the script traps TERM and INT (`trap ':' TERM INT`): a scancel's SIGTERM reaches every
+    process of the job, and where Slurm tracks them by cgroup (`proctrack/cgroup`, Anvil) the batch script's exit ends
+    its step and kills what is left in it — the steward before it pushed its `ending` (live on Anvil, 2026-12-14: a
+    cancelled job's steward heard nothing out). Trapped, bash defers the signal until the payload's subshell (which
+    takes the default action: traps are reset in a subshell) has died of it; the script then writes the exit code and
+    waits for the steward's report as after any exit — at most STEWARD_WAIT_S, inside the scheduler's KillWait — and
+    exits with the payload's code. It delays the script's exit by the steward's report, nothing more."""
     if not JOB_ID.match(job_id):
         raise JobRefusal(f"invalid job id {job_id!r}")
     box = str(uuid.UUID(mailbox))
@@ -1231,11 +1239,12 @@ def steward_lines(job_id: str, mailbox: str, walltime_s: float) -> tuple[str, li
              '[ -f "$__hpcb_nh/counterpart.json" ]; then "$__hpcb_nh/venv/bin/python" "$__hpcb_nh/counterpart.py" '
              f'--role steward --mailbox {box} --record {job_id} --payload --walltime-s {int(walltime_s)} '
              '--t0 "$__hpcb_t0" --dir "$__hpcb_dir" </dev/null '
-             '>>"$__hpcb_dir/steward${__hpcb_task:+.$__hpcb_task}.log" 2>&1 & __hpcb_sw=$!; fi')
+             '>>"$__hpcb_dir/steward${__hpcb_task:+.$__hpcb_task}.log" 2>&1 & __hpcb_sw=$!; trap \':\' TERM INT; fi')
     wait = (f'if [ -n "$__hpcb_sw" ] && [ -e {up} ]; then __hpcb_end=$(( $(date +%s) + {STEWARD_WAIT_S} )); '
             'while kill -0 "$__hpcb_sw" 2>/dev/null && [ "$(date +%s)" -lt "$__hpcb_end" ]; do sleep 0.1; done; fi')
     return ("__hpcb_t0=$(date +%s.%N)",
-            ["# the job's steward: a direct child of this script, never a Compute task; it dies with the script",
+            ["# the job's steward: a direct child of this script, never a Compute task; it dies with the script. Once "
+             "it runs, a TERM waits for the payload to die of it, then for the steward's report (at most 15 s)",
              start],
             ["# a steward that registered reports the exit code, then ends: wait for it, never more than 15 s", wait])
 
@@ -2213,7 +2222,7 @@ async def _steward_words(app: AppCtx, row: dict[str, Any]) -> str:
     sched = "running" if state == "running" else "queued" if state in JOB_LIVE else "ended"
     answers = await stewards.look(app, "job", row["id"], live=state in JOB_LIVE, running=state == "running")
     said = stewards.said(led, "job", row["id"], sched=sched, answers=answers, ended_as=row.get("sched_state"),
-                         exit_code=row.get("exit_code"))
+                         exit_code=row.get("exit_code"), ended_at=row.get("ended_at"))
     return f" {said}" if said else ""
 
 

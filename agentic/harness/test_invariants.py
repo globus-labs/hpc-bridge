@@ -2353,7 +2353,8 @@ def test_every_form_of_every_steward_value_is_read_whole_before_unrelated_runnin
                             e = ev(value, **base, host=host, at=t - 5, heard_at=t - 4, read_at=t, rc=rc,
                                    reason=reason, answered=answered, earlier=earlier)
                             for sched, phase, state, ended_as, code in scheds:
-                                text = stewards.words([e], sched=sched, ended_as=ended_as, exit_code=code)
+                                text = stewards.words([e], sched=sched, ended_as=ended_as, exit_code=code,
+                                                      ended_at=t)
                                 if not text:
                                     continue
                                 seen += 1
