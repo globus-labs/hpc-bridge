@@ -16,12 +16,15 @@ environment, a stub `scancel`/`qdel` on PATH. What it pins:
 (d) the four reasons for `ending` (`end`, `walltime`, `signal`, `script_exited`), and one terminal event only;
 (e) the payload's `exit_code` watch (an array task's own file; an unreadable code is null; a file already there at
     its start is a requeued run's, not its payload's);
-(f) `checkpoint`'s fixed signal set, and its targets: the batch shell's other children, never itself or its parent;
-(g) `end()` answers first, then runs `scancel <its cancel id>` or `qdel <its PBS_JOBID>` 0.2 s later, nothing else;
+(f) `checkpoint`'s fixed signal set, and its targets: the payload's processes — past job.sh's `( eval … )` subshell,
+    stopping at a process that handles the signal itself — never the job script, never itself (review round 1);
+(g) `end()` answers first, then runs `scancel <its cancel id>` or `qdel <its PBS_JOBID>` 0.2 s later, nothing else —
+    and not at all when the payload exited in between (review round 1);
 (h) no dead-man switch: an hour without a call and it is still up; every swarm action is refused;
 (i) the credential: one others can read is refused, a rewrite is read again into the very headers dict the exchange
     client holds (A7), and a 403 on the hosted exchange never starts a Globus login on the node;
-(j) the #347 log filter; PR_SET_PDEATHSIG fails soft off Linux; the shipped file with no job exits at once;
+(j) the #347 log filter; no log line ever holds the token (`why`, `Redact`: review round 1); PR_SET_PDEATHSIG fails
+    soft off Linux; the shipped file with no job exits at once;
 (k) the steward is a role of `role_of`, with its own arguments (Stewards.md §7's job.sh line).
 """
 from __future__ import annotations
@@ -30,6 +33,7 @@ import asyncio
 import json
 import logging
 import os
+import shutil
 import signal
 import subprocess
 import sys
@@ -126,6 +130,7 @@ def test_the_events_carry_the_schema_and_one_seq_per_steward(tmp_path):
     assert set(hb) == COMMON and (hb["kind"], hb["seq"], hb["t"]) == ("heartbeat", 2, clock.t), hb
     assert st.heartbeat()["seq"] == 3
     assert st.claim_exit(3)
+    assert st.heartbeat() is None                                       # none after its exit is claimed
     ex = st.exit_event()
     assert set(ex) == COMMON | {"rc"} and (ex["kind"], ex["seq"], ex["rc"]) == ("exit", 4, 3), ex
     assert all(json.loads(json.dumps(e)) == e for e in (first, hb, ex))                  # JSON as it is sent
@@ -142,6 +147,7 @@ def test_an_ending_carries_its_reason_the_signal_and_when(tmp_path):
     assert set(ev) == COMMON | {"reason", "signal", "t_signal"}, ev
     assert (ev["kind"], ev["seq"], ev["reason"], ev["signal"], ev["t_signal"]) == ("ending", 2, "signal", "TERM",
                                                                                     clock.t)
+    assert st.heartbeat() is None                                       # none after its ending is claimed
 
 
 # ---- (d) the four reasons ----------------------------------------------------------------------------------------------
@@ -232,37 +238,89 @@ def test_checkpoint_takes_only_the_fixed_signal_set(tmp_path):
     assert "refused" in got and "no payload" in got["refused"], got   # a block has no payload of its own
 
 
-@pytest.mark.skipif(not os.path.exists("/bin/bash") and not os.path.exists("/usr/bin/bash"), reason="needs bash")
-def test_checkpoint_signals_the_batch_shells_other_children_never_itself_or_its_parent(tmp_path):
-    marks = tmp_path / "marks"
-    marks.mkdir()
-    # the "job script": a shell with two children, the payload's, each trapping USR1
-    child = f'trap "echo got >> {marks}/$$; exit 0" USR1; echo up > {marks}/up.$$; while :; do sleep 0.1; done'
-    script = f"bash -c '{child}' & bash -c '{child}' & trap 'echo parent >> {marks}/parent' USR1; wait; wait"
-    shell = subprocess.Popen(["bash", "-c", script])
+def test_checkpoint_goes_to_the_payloads_processes_never_a_wrapper_the_job_script_or_itself():
+    """`payload_targets` on a fake process tree. The job script (100) has two children: this steward (101, running
+    its scancel, 150) and job.sh's `( eval … )` subshell (102)."""
+    from hpc_bridge import counterpart
+
+    def targets(tree, handling=()):
+        return counterpart.payload_targets(100, signal.SIGUSR1, 101, tree, lambda pid, _s: pid in handling)
+
+    job = {100: [101, 102], 101: [150], 102: [103]}                    # `cd …; python train.py`
+    assert targets(job) == [103]                                       # the subshell: passed through
+    assert targets(job, handling={103}) == [103]                       # python's handler
+    assert targets(job, handling={102, 103}) == [102]                 # a trap in the payload's shell: it forwards
+    exec_d = {100: [101, 120], 101: [150]}                            # a payload that replaced the subshell (exec)
+    assert targets(exec_d) == [120]
+    mpi = {100: [101, 102], 102: [110], 110: [111, 112]}              # mpirun and its ranks
+    assert targets(mpi) == [111, 112]                                  # nothing says what handles it: the leaves
+    assert targets(mpi, handling={110}) == [110]                       # mpirun forwards it: the ranks once
+    for tree in (job, exec_d, mpi):
+        for handling in ((), {100, 101, 150}):
+            got = targets(tree, handling)
+            assert not {100, 101, 150} & set(got), got                # never the job script, itself or its own
+    assert targets({100: [101]}) == [] and targets({}) == []           # no payload running: nobody
+
+
+def _job_sh(tmp_path: Path, payload: str) -> tuple[Path, Path]:
+    """A job script shaped as jobs.job_script writes it: the payload in a subshell, its exit code written after."""
+    import base64
+
+    job = tmp_path / "job"
+    job.mkdir(exist_ok=True)
+    b64 = base64.b64encode(payload.encode()).decode()
+    script = tmp_path / "job.sh"
+    script.write_text("#!/bin/bash\n"
+                      f'( eval "$(printf %s {b64} | base64 --decode)" )\n'
+                      "__hpcb_rc=$?\n"
+                      f'echo "$__hpcb_rc" > "{job}/exit_code"\n')
+    return script, job
+
+
+def _run_and_checkpoint(tmp_path: Path, payload: str) -> tuple[dict, str, Path]:
+    script, job = _job_sh(tmp_path, payload)
+    proc = subprocess.Popen([shutil.which("bash") or "/bin/bash", str(script)], stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL)
     try:
-        end = time.monotonic() + 10
-        while len(list(marks.glob("up.*"))) < 2:
+        end = time.monotonic() + 15
+        while not (job / "ready").exists():
             assert time.monotonic() < end, "the payload never started"
             time.sleep(0.05)
-        st = _steward(tmp_path, parent=shell.pid)
+        st = _steward(tmp_path, parent=proc.pid)
         got = st.act("checkpoint", {"sig": "USR1"})
-        kids = sorted(int(p.name.split(".")[1]) for p in marks.glob("up.*"))
-        assert sorted(got["signalled"]) == kids and os.getpid() not in got["signalled"], (got, kids)
-        assert shell.pid not in got["signalled"]
-        end = time.monotonic() + 10
-        while sorted(int(p.name) for p in marks.iterdir() if p.name.isdigit()) != kids:
-            assert time.monotonic() < end, list(marks.iterdir())
-            time.sleep(0.05)
-        assert not (marks / "parent").exists()                       # never its parent (the batch shell)
-        shell.wait(timeout=10)
+        proc.wait(timeout=20)
+        return got, (job / "exit_code").read_text().strip(), job
     finally:
-        from hpc_bridge import counterpart
+        if proc.poll() is None:
+            from hpc_bridge import counterpart
 
-        for pid in counterpart.children_of(shell.pid):   # a payload left looping by a failure
-            os.kill(pid, signal.SIGKILL)
-        if shell.poll() is None:
-            shell.kill()
+            for pid in counterpart.payload_targets(proc.pid, signal.SIGKILL, os.getpid(), counterpart.process_tree()):
+                os.kill(pid, signal.SIGKILL)
+            proc.kill()
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="needs bash")
+def test_checkpoint_reaches_a_payload_behind_job_shs_subshell_and_its_exit_is_its_own(tmp_path):
+    """The review's probe: a payload that checkpoints on USR1, behind a command (`cd …; python …`), so job.sh's
+    subshell stays its parent. Signalled, the subshell would die (job.sh records 158) and orphan the payload."""
+    payload = (f"cd {tmp_path / 'job'}; {sys.executable} -c \"import signal,sys,time; "
+               "signal.signal(signal.SIGUSR1, lambda *a: (open('checkpointed','w').write('y'), sys.exit(5))); "
+               "open('ready','w').write('y'); time.sleep(20)\"")
+    got, rc, job = _run_and_checkpoint(tmp_path, payload)
+    assert (job / "checkpointed").exists(), (got, rc)
+    assert rc == "5", (got, rc)                                        # the payload's own exit, not 158
+    assert len(got["signalled"]) == 1, got
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="what a process handles is read from /proc (Linux)")
+def test_checkpoint_goes_to_a_payload_shell_that_traps_it_not_past_it(tmp_path):
+    """A payload whose own shell traps USR1 (it runs in job.sh's subshell): that shell gets the signal and its trap
+    runs; the command it waits on is not signalled past it."""
+    payload = (f"cd {tmp_path / 'job'}; trap 'echo y > checkpointed; kill $c; exit 7' USR1; "
+               "sleep 30 & c=$!; echo y > ready; wait")
+    got, rc, job = _run_and_checkpoint(tmp_path, payload)
+    assert (job / "checkpointed").exists() and rc == "7", (got, rc)
+    assert len(got["signalled"]) == 1, got
 
 
 # ---- (g) end() ---------------------------------------------------------------------------------------------------------
@@ -291,9 +349,10 @@ def test_end_answers_first_then_cancels_its_own_job_only(tmp_path, monkeypatch, 
     assert got["cancelling"] == own and got["command"] == cmd, got
     assert not args.exists()                                          # the answer first: nothing has run yet
     assert [s for s, _ in st.later_calls] == [0.2]                    # its cancel: 0.2 s after the answer
+    assert st.act("status", {})["cancel"] == "pending"
     st.later_calls[0][1]()
     assert args.read_text().split("\n")[:-1] == [own]                 # its own id, and nothing else (never -u)
-    assert st.end_command() == [cmd, own]
+    assert st.end_command() == [cmd, own] and st.act("status", {})["cancel"] == "sent"
     again = st.act("end", {})                                         # a second end(): the same answer, no second run
     assert again["cancelling"] == own and len(st.later_calls) == 1, again
 
@@ -340,8 +399,28 @@ def test_a_cancel_that_failed_is_not_its_own_so_the_sigterm_after_it_reads_as_wh
     st = _steward(tmp_path)
     assert "cancelling" in st.act("end", {})
     st.later_calls[0][1]()
-    assert not st.by_end
+    assert not st.by_end and st.act("status", {})["cancel"] == "failed"
     assert st.claim_ending("TERM", 1800003600.0) == "walltime"      # its walltime, not its own end()
+
+
+def test_end_skips_its_cancel_when_the_payload_exits_between_its_answer_and_the_cancel(tmp_path, monkeypatch):
+    """The review's probe: end() answers, the payload writes exit_code, then (0.2 s later) its cancel would run. A
+    cancel then would turn the job's COMPLETED into CANCELLED: it is skipped, and status says so."""
+    args = _stub(tmp_path, "scancel")
+    monkeypatch.setenv("PATH", f"{tmp_path / 'bin'}{os.pathsep}{os.environ['PATH']}")
+    st = _steward(tmp_path)
+    assert st.act("end", {})["cancelling"] == "4242"
+    (tmp_path / "job" / "exit_code").write_text("0\n")               # the payload ends on its own
+    st.later_calls[0][1]()
+    assert not args.exists()                                          # never run
+    assert st.act("status", {})["cancel"] == "skipped" and not st.by_end
+    assert st.claim_exit(0)                                           # its exit is still reported, as it would be
+    (tmp_path / "job" / "exit_code").unlink()
+    again = _steward(tmp_path)
+    assert again.act("end", {})["cancelling"] == "4242"
+    again.claim_ending("TERM", 1.0)                                   # someone else's SIGTERM came first
+    again.later_calls[0][1]()
+    assert not args.exists() and again.act("status", {})["cancel"] == "skipped"
 
 
 # ---- (h) no dead-man switch; no shell ----------------------------------------------------------------------------------
@@ -453,6 +532,69 @@ def test_the_cancelled_error_record_of_academys_client_is_dropped_and_nothing_el
     assert counterpart.quiet_cancelled(rec(asyncio.CancelledError())) is False
     assert counterpart.quiet_cancelled(rec(ConnectionResetError("reset"))) is True
     assert counterpart.quiet_cancelled(rec(None)) is True
+
+
+def test_why_says_an_exchange_error_by_its_type_status_and_path_only():
+    import aiohttp
+    from multidict import CIMultiDict, CIMultiDictProxy
+    from yarl import URL
+
+    from hpc_bridge import counterpart
+
+    info = aiohttp.RequestInfo(URL("http://h/mailbox/heartbeat"), "POST",
+                               CIMultiDictProxy(CIMultiDict({"Authorization": "Bearer tok-in-repr"})),
+                               URL("http://h/mailbox/heartbeat"))
+    err = aiohttp.ClientResponseError(info, (), status=502, message="Bad Gateway")
+    assert "tok-in-repr" in repr(err)                                  # what aiohttp's repr carries
+    assert counterpart.why(err) == "ClientResponseError 502 /mailbox/heartbeat"
+    assert counterpart.why(ConnectionRefusedError("refused: tok-in-str")) == "ConnectionRefusedError"
+    group = ExceptionGroup("loops", [err, ValueError("tok-in-str")])
+    assert counterpart.why(group) == "ExceptionGroup(ClientResponseError 502 /mailbox/heartbeat, ValueError)"
+
+
+# What both roles' logs go through, run as a role runs: the swarm's (no handler of its own: logging's last resort) and
+# the steward's (basicConfig's handler). A credential is read, then every way a record can carry it is tried.
+_LAST_LINE = r"""
+import logging, sys
+sys.path.insert(0, sys.argv[1])
+import counterpart
+
+class Leaky:
+    def __repr__(self):
+        return "RequestInfo(headers=<CIMultiDictProxy('Authorization': 'Bearer " + sys.argv[3] + "')>)"
+
+assert counterpart.read_credential(sys.argv[2]) == sys.argv[3]
+if sys.argv[4] == "steward":
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
+counterpart.redact_logs()
+log = logging.getLogger("academy.exchange.cloud.client")
+log.warning("try failed (%r)", Leaky())                                        # an argument's repr
+log.warning("the credential itself: " + sys.argv[3])                            # the message
+log.warning("Authorization: Bearer some-other-value-0123")                       # any bearer token
+try:
+    raise RuntimeError("carrying " + sys.argv[3])
+except RuntimeError:
+    log.exception("in the traceback")                                           # exception text
+log.warning("with a stack: %s", sys.argv[3], stack_info=True)                     # stack info
+logging.getLogger("asyncio").error("a child logger, propagated: %s", sys.argv[3])
+print("done", file=sys.stderr)
+"""
+
+
+@pytest.mark.parametrize("role", ["swarm", "steward"])
+def test_no_log_line_of_either_role_holds_the_credential(tmp_path, role):
+    value = "xchg-SECRET-value-0123456789abcdef"
+    cred = tmp_path / "credential"
+    cred.write_text(value + "\n")
+    cred.chmod(0o600)
+    script = tmp_path / "last_line.py"
+    script.write_text(_LAST_LINE)
+    proc = subprocess.run([sys.executable, "-I", str(script), str(SRC), str(cred), value, role],
+                          capture_output=True, text=True, timeout=60, cwd=str(tmp_path))
+    out = proc.stdout + proc.stderr
+    assert proc.returncode == 0 and "done" in out, out
+    assert value not in out and "some-other-value" not in out, out
+    assert out.count("<redacted>") == 6 and "Traceback" in out and "Stack (most recent call last)" in out, out
 
 
 @pytest.mark.skipif(sys.platform.startswith("linux"), reason="off Linux only: on Linux it is the real thing")

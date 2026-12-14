@@ -486,8 +486,8 @@ def _number(text: str | None) -> float | None:
         return None
 
 
-def children_of(parent: int) -> list[int]:
-    """The processes whose parent is `parent`: read through /proc (Linux), else from `ps` (a Mac: the tests)."""
+def process_tree() -> dict[int, list[int]]:
+    """Every process's children (parent pid -> child pids): read through /proc (Linux), else from `ps` (a Mac)."""
     pairs: list[tuple[int, int]] = []
     if os.path.isdir("/proc/self"):
         for d in os.listdir("/proc"):
@@ -503,12 +503,48 @@ def children_of(parent: int) -> list[int]:
             out = subprocess.run(["ps", "-A", "-o", "pid=", "-o", "ppid="], stdin=subprocess.DEVNULL,
                                  capture_output=True, text=True, timeout=10).stdout
         except (OSError, subprocess.TimeoutExpired):
-            return []
+            return {}
         for line in out.splitlines():
             f = line.split()
             if len(f) == 2 and f[0].isdigit() and f[1].isdigit():
                 pairs.append((int(f[0]), int(f[1])))
-    return [pid for pid, ppid in pairs if ppid == parent]
+    tree: dict[int, list[int]] = {}
+    for pid, ppid in pairs:
+        tree.setdefault(ppid, []).append(pid)
+    return tree
+
+
+def catches(pid: int, signum: int) -> bool:
+    """Whether `pid` handles `signum` itself (a shell's trap, mpirun's or srun's forwarding, python's handler): its
+    SigCgt mask in /proc/<pid>/status (Linux). False where that cannot be read (a Mac)."""
+    try:
+        with open(f"/proc/{pid}/status") as fh:
+            for line in fh:
+                if line.startswith("SigCgt:"):
+                    return bool(int(line.split()[1], 16) >> (signum - 1) & 1)
+    except (OSError, ValueError, IndexError):
+        pass
+    return False
+
+
+def payload_targets(parent: int, signum: int, me: int, tree: Mapping[int, list[int]],
+                    handles: Callable[[int, int], bool] = catches) -> list[int]:
+    """Who a checkpoint signal goes to: the payload's processes, never the job script (`parent`) nor this steward
+    (`me`) or what it runs. From the job script's other children down, each branch stops at the first process that
+    handles the signal itself (`handles`), which gets it — a shell's trap, mpirun or srun forward it on, and a payload
+    never gets it twice; a process that does not handle it and has children of its own is a wrapper (job.sh's
+    `( eval … )` subshell: signalled, it would die, orphan the payload and record a false exit code), passed through;
+    one with no children gets it. Where nothing says what a process handles (a Mac), that is the leaves."""
+    out: list[int] = []
+    todo = [c for c in tree.get(parent, []) if c != me]
+    while todo:
+        pid = todo.pop()
+        kids = [c for c in tree.get(pid, []) if c != me]
+        if handles(pid, signum) or not kids:
+            out.append(pid)
+        else:
+            todo.extend(kids)
+    return sorted(out)
 
 
 def _timer(delay_s: float, fn: Callable[[], None]) -> None:
@@ -559,6 +595,7 @@ class Steward:
         self.signal: str | None = None
         self.t_signal: float | None = None
         self.by_end = False           # its own end() ran its job's cancel: the SIGTERM that follows is its own
+        self.cancel: str | None = None   # what end() did: pending | sent | failed | skipped (its payload exited first)
         self._exit_path = os.path.join(dir, "exit_code" + (f".{self.task}" if self.task else ""))
         self._exit_before = self._signature(self._exit_path)   # a requeued run's file is not its payload's
         self._empty_since: float | None = None
@@ -593,8 +630,13 @@ class Steward:
                 self.timings["t_running"] = self.clock()
             return self._event("started", end_time=self.end_time, timings=dict(self.timings))
 
-    def heartbeat(self) -> dict[str, Any]:
-        return self._event("heartbeat")
+    def heartbeat(self) -> dict[str, Any] | None:
+        """None once its exit or ending is claimed: no heartbeat follows its terminal event (decided under the
+        lock, so one waiting to be sent behind the exit is dropped)."""
+        with self._lock:
+            if self.exited or self.reason is not None:
+                return None
+            return self._event("heartbeat")
 
     def exit_event(self) -> dict[str, Any]:
         return self._event("exit", rc=self.rc)
@@ -678,7 +720,7 @@ class Steward:
                     "task": self.task, "cancel_id": self.cancel_id, "host": self.host, "t": now,
                     "uptime_s": round(now - self.began, 3), "end_time": self.end_time,
                     "remaining_s": round(self.end_time - now, 3), "rc": self.rc, "ending": self.reason,
-                    "seq": self.seq}
+                    "cancel": self.cancel, "seq": self.seq}
 
     def act(self, action: Any, args: Any) -> dict[str, Any]:
         """Every call the exchange delivers: JSON in, JSON out. A steward answers `status`, `checkpoint` and `end`; any
@@ -697,20 +739,18 @@ class Steward:
         return {"refused": f"no action {action!r}: a job's steward answers status, checkpoint and end, and has no "
                            "shell"}
 
-    def payload_pids(self) -> list[int]:
-        """The payload: the job script's other children — never this steward, never the job script itself."""
-        return [p for p in children_of(self.parent) if p != os.getpid()]
-
     def _checkpoint(self, sig: Any) -> dict[str, Any]:
+        """`sig` to the payload's processes (`payload_targets`): never the job script, never this steward."""
         if not self.payload:
             return {"refused": "a block's steward has no payload of its own to signal"}
         name = sig.upper().removeprefix("SIG") if isinstance(sig, str) else ""
         if name not in CHECKPOINT_SIGNALS:
             return {"refused": f"checkpoint's signal {sig!r} is not one of {', '.join(CHECKPOINT_SIGNALS)}"}
+        signum = int(getattr(signal, "SIG" + name))
         sent = []
-        for pid in self.payload_pids():
+        for pid in payload_targets(self.parent, signum, os.getpid(), process_tree()):
             try:
-                os.kill(pid, getattr(signal, "SIG" + name))
+                os.kill(pid, signum)
                 sent.append(pid)
             except OSError as exc:
                 log.warning("checkpoint: %s to %d: %s", name, pid, exc)
@@ -737,16 +777,23 @@ class Steward:
             if self.reason is not None:
                 return {"refused": f"the job is already ending ({self.reason})"}
             first = not self.by_end
-            self.by_end = True
+            self.by_end, self.cancel = True, "pending"
         if first:
             self.later(END_DELAY_S, self._cancel)
         return {"cancelling": cmd[1], "command": cmd[0], "t": self.clock()}
 
     def _cancel(self) -> None:
-        """Its own job's cancel, run. One that fails is not its own cancel: a SIGTERM after it reads as what it is."""
+        """Its own job's cancel, run — unless, in the END_DELAY_S since its answer, its payload exited or the job began
+        ending: then it is skipped (`cancel` says so), and the job ends as it would have. One that fails is not its own
+        cancel: a SIGTERM after it reads as what it is."""
         cmd = self.end_command()
         if cmd is None:
             return
+        with self._lock:
+            if self.exited or self.reason is not None or self.payload_exit()[0]:
+                self.by_end, self.cancel = False, "skipped"
+                log.info("end(): %s not run: its payload exited, or the job began ending, first", " ".join(cmd))
+                return
         try:
             r = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
             ok = r.returncode == 0
@@ -754,8 +801,9 @@ class Steward:
         except (OSError, subprocess.TimeoutExpired) as exc:
             ok = False
             log.warning("end(): %s did not run: %s", " ".join(cmd), exc)
-        if not ok:
-            with self._lock:
+        with self._lock:
+            self.cancel = "sent" if ok else "failed"
+            if not ok:
                 self.by_end = False
 
 
@@ -876,7 +924,8 @@ async def serve(node: Node | Steward, action: Any, args: Any) -> dict[str, Any]:
 # ---- the credential (A7): a private file, never an environment variable or an argument -----------------------------
 
 def read_credential(path: str) -> str | None:
-    """The exchange token in a 0600 file of the user's own; None when it is missing, or anyone else could read it."""
+    """The exchange token in a 0600 file of the user's own; None when it is missing, or anyone else could read it.
+    Every token read is kept for `redact`: no log line of this process ever shows it."""
     try:
         st = os.stat(path)
     except OSError:
@@ -884,7 +933,70 @@ def read_credential(path: str) -> str | None:
     if st.st_mode & (stat.S_IRWXG | stat.S_IRWXO) or st.st_uid != os.getuid():
         return None
     with open(path) as fh:
-        return fh.read().strip() or None
+        tok = fh.read().strip() or None
+    if tok is not None:
+        _SECRETS.add(tok)
+    return tok
+
+
+# ---- the logs never hold a secret ----------------------------------------------------------------------------------
+# The job's log (a steward's steward.log, a swarm's job output) is readable wherever the job's directory is. An
+# exception from the exchange can carry the token: aiohttp's ClientResponseError (a 5xx) has the request's headers,
+# `Authorization: Bearer …`, in its repr. Two rules: no exception from the exchange path is logged but by `why` (its
+# type, and a response error's status and path); and `redact_logs` puts `Redact` on every handler, the last line.
+
+_SECRETS: set[str] = set()   # every credential this process read (read_credential)
+_BEARER = re.compile(r"(Bearer\s+)[^\s'\"<>,;)\]}]+")
+
+
+def redact(text: str) -> str:
+    """`text` with any bearer token, and every credential this process read, replaced by <redacted>."""
+    text = _BEARER.sub(r"\1<redacted>", text)
+    for tok in _SECRETS:
+        text = text.replace(tok, "<redacted>")
+    return text
+
+
+def why(exc: BaseException) -> str:
+    """An exception from the exchange path, said with nothing it carries: its type, and for a response error (aiohttp's
+    ClientResponseError) its status and the URL's path; a group, each of its own. Never its repr or str."""
+    name = type(exc).__name__
+    subs = getattr(exc, "exceptions", None)
+    if isinstance(subs, (list, tuple)):
+        return f"{name}({', '.join(why(e) for e in subs)})"
+    status = getattr(exc, "status", None)
+    path = getattr(getattr(getattr(exc, "request_info", None), "url", None), "path", None)
+    if isinstance(status, int):
+        return f"{name} {status}" + (f" {path}" if isinstance(path, str) else "")
+    return name
+
+
+class Redact(logging.Filter):
+    """The last line: on a handler, every record leaves with its message, traceback and stack redacted (`redact`),
+    formatted here — so a token in an argument's repr or in an exception's text never reaches the log."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        try:
+            msg = record.getMessage()
+        except Exception:  # noqa: BLE001 - a record whose arguments do not format: its bare message
+            msg = str(record.msg)
+        record.msg, record.args = redact(msg), None
+        if record.exc_info and not record.exc_text:
+            record.exc_text = logging.Formatter().formatException(record.exc_info)
+        if record.exc_text:
+            record.exc_text = redact(record.exc_text)
+        if record.stack_info:
+            record.stack_info = redact(record.stack_info)
+        return True
+
+
+def redact_logs() -> None:
+    """`Redact` on every handler of the root logger, and on logging's last resort (what a role with no handlers of its
+    own writes through: the swarm's). Every record of every logger passes one of them. Called again after a role adds a
+    handler (the steward's basicConfig); once per handler."""
+    for h in [*logging.getLogger().handlers, logging.lastResort]:
+        if h is not None and not any(isinstance(f, Redact) for f in h.filters):
+            h.addFilter(Redact())
 
 
 def write_secret(rel: str, text: str) -> dict[str, str]:
@@ -964,7 +1076,7 @@ def guard_listen() -> None:
             except (aiohttp.ClientPayloadError, aiohttp.SocketTimeoutError) as exc:
                 how = "stalled" if isinstance(exc, aiohttp.SocketTimeoutError) else "was cut"
                 log.warning("hpc-bridge: the exchange's listen stream of %s %s (%s); listening again (academy#421)",
-                            self.mailbox_id, how, exc)
+                            self.mailbox_id, how, why(exc))
                 await asyncio.sleep(self._retry_time_ms / 1000)
 
     guarded.hpcb_guarded = True   # type: ignore[attr-defined]
@@ -1062,7 +1174,7 @@ async def register(factory: Any, agent: Any, name: str, *, tries: int = 1) -> An
         except (OSError, asyncio.TimeoutError, aiohttp.ClientError) as exc:  # noqa: UP041 - the node's Python: 3.10
             if n >= tries:
                 raise
-            log.warning("registration try %d of %d did not reach the exchange (%r): trying again", n, tries, exc)
+            log.warning("registration try %d of %d did not reach the exchange (%s): trying again", n, tries, why(exc))
             await asyncio.sleep(2.0 * n)
     raise AssertionError("unreachable")
 
@@ -1149,12 +1261,14 @@ def steward_agent(st: Steward, watch: CredentialWatch) -> Any:   # pragma: no co
         async def call(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
             return await serve(st, name, args)
 
-        async def _send(self, make: Callable[[], dict[str, Any]], resend_s: float) -> bool:
-            """One event, built under the lock (so `seq` is the order sent), pushed to the record's mailbox; one that
-            does not go is sent again for `resend_s` (none: a heartbeat — the next one supersedes it). Each push is
-            bounded (#344: Academy's own calls carry no timeout)."""
+        async def _send(self, make: Callable[[], dict[str, Any] | None], resend_s: float) -> bool:
+            """One event, built under the lock (so `seq` is the order sent; a builder may answer none: nothing to
+            send), pushed to the record's mailbox; one that does not go is sent again for `resend_s` (none: a heartbeat
+            — the next one supersedes it). Each push is bounded (#344: Academy's own calls carry no timeout)."""
             async with self._sending:
                 ev = make()
+                if ev is None:
+                    return False
                 deadline = time.monotonic() + resend_s
                 while True:
                     left = deadline - time.monotonic()
@@ -1196,8 +1310,7 @@ def steward_agent(st: Steward, watch: CredentialWatch) -> Any:   # pragma: no co
                 try:
                     await asyncio.wait_for(shutdown.wait(), st.hb_s)
                 except asyncio.TimeoutError:  # noqa: UP041 - the node's Python may be 3.10
-                    if not st.exited and st.reason is None:
-                        await self._send(st.heartbeat, 0)
+                    await self._send(st.heartbeat, 0)   # none once its exit or ending is claimed
 
         @loop
         async def watch_exit(self, shutdown: asyncio.Event) -> None:
@@ -1224,7 +1337,7 @@ def steward_agent(st: Steward, watch: CredentialWatch) -> Any:   # pragma: no co
                         log.info("the credential was rewritten: read again (the next session sends it)")
                     self._keep_heartbeat()
                 except Exception as exc:  # noqa: BLE001 - never the steward's end: it tries again in 2 s
-                    log.warning("keeping up: %r", exc)
+                    log.warning("keeping up: %s", why(exc))
                 try:
                     await asyncio.wait_for(shutdown.wait(), CRED_POLL_S)
                 except asyncio.TimeoutError:  # noqa: UP041 - the node's Python may be 3.10
@@ -1239,8 +1352,8 @@ def steward_agent(st: Steward, watch: CredentialWatch) -> Any:   # pragma: no co
             client = self.agent_exchange_client
             task = getattr(client, "_heartbeat_task", None)
             if task is not None and task.done() and not task.cancelled() and task.exception() is not None:
-                log.warning("Academy's heartbeat to the exchange had stopped (%r): started again (hpc-bridge#343)",
-                            task.exception())
+                log.warning("Academy's heartbeat to the exchange had stopped (%s): started again (hpc-bridge#343)",
+                            why(task.exception()))
                 client._start_heartbeat()
 
     JobSteward.__module__ = "hpcb_steward"   # the exchange names it hpcb_steward.JobSteward, not __main__'s
@@ -1274,6 +1387,7 @@ def run_steward(argv: list[str]) -> None:   # pragma: no cover
               file=sys.stderr)
         return
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
+    redact_logs()   # basicConfig's handler too: the last line
     logging.getLogger("academy").setLevel(logging.WARNING)
     logging.getLogger("academy.exchange.cloud.client").addFilter(quiet_cancelled)   # hpc-bridge#347
     try:
@@ -1294,7 +1408,7 @@ def run_steward(argv: list[str]) -> None:   # pragma: no cover
         run_agent(steward_factory(cfg, headers), steward_agent(st, watch), f"hpcb-steward-{st.cancel_id}",
                   tries=REGISTER_TRIES, registered=lambda reg: st.registered(str(reg.agent_id.uid)))
     except Exception as exc:  # noqa: BLE001 - a steward that cannot run costs the job nothing: one line, then gone
-        log.warning("the steward stops (no steward for this job from here): %r", exc)
+        log.warning("the steward stops (no steward for this job from here): %s", why(exc))
 
 
 # ---- the role, and main --------------------------------------------------------------------------------------------
@@ -1315,8 +1429,15 @@ def role_of(argv: list[str]) -> tuple[str, list[str]]:
 
 
 def main(argv: list[str] | None = None) -> int:   # pragma: no cover - runs on the facility, with academy installed
+    """The role's start, its logs redacted (`redact_logs`) — what escapes a role is logged through them too, said by
+    `why`, its traceback redacted: exit status 1."""
+    redact_logs()
     role, rest = role_of(list(argv) if argv is not None else sys.argv[1:])
-    ROLES[role](rest)
+    try:
+        ROLES[role](rest)
+    except Exception as exc:   # logged through the redacted handlers, never the interpreter's own print
+        logging.getLogger("hpc_bridge.counterpart").error("the %s role stops: %s", role, why(exc), exc_info=True)
+        return 1
     return 0
 
 

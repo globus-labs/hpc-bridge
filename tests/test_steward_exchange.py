@@ -19,7 +19,10 @@ What they pin:
 (4) Academy's heartbeat task, dead after an outage longer than its retries, is started again (#343);
 (5) end() runs the stub `scancel` with its own job's id, and the SIGTERM that follows is reported as `ending` reason
     `end`;
-(6) (Linux only) it dies with its job script while still connecting (PR_SET_PDEATHSIG; A2).
+(6) (Linux only) it dies with its job script while still connecting (PR_SET_PDEATHSIG; A2);
+(7) (review round 1) an exchange answering 502 — whose aiohttp error carries the request's headers in its repr —
+    never puts the credential in the log: not at registration (its tries, its last line), not once it is up (its
+    heartbeats, Academy's, its listen stream), and not in a swarm counterpart's log either.
 """
 from __future__ import annotations
 
@@ -54,6 +57,7 @@ class TapExchange(CuttingExchange):
     def __init__(self, allowed: set[str] | None = None) -> None:
         super().__init__()
         self.allowed = allowed
+        self.down = False   # every new request answered 502 (an outage behind a load balancer)
         self.seen: list[tuple[float, str, str | None, bool]] = []
         self.hb_cut: dict[str, int] = {}
         self.hb_ok: dict[str, int] = {}
@@ -61,6 +65,8 @@ class TapExchange(CuttingExchange):
     def middlewares(self) -> tuple[list, list]:
         @web.middleware
         async def tap(request: web.Request, handler):   # first: the headers only
+            if self.down:
+                return web.Response(status=502, text="Bad Gateway")
             auth = request.headers.get("Authorization", "")
             refused = self.allowed is not None and auth.removeprefix("Bearer ") not in self.allowed
             self.seen.append((time.time(), request.path, hashlib.sha256(auth.encode()).hexdigest()[:12] if auth
@@ -128,11 +134,12 @@ def _log(tmp_path: Path) -> str:
     return (tmp_path / "steward.log").read_text()
 
 
-async def _events(ex, box: str, budget_s: float = 3.0) -> list[dict]:
+async def _events(server: CuttingExchange, ex, box: str, budget_s: float = 3.0) -> list[dict]:
     """The events waiting in `box`, each read once (a short listen of its own, as `AcademyExchange.read_started` reads
     a swarm's: a read takes a message off the exchange). It stops when the mailbox is empty (1 s with nothing) or the
-    budget is spent — between two messages, so nothing taken is lost (a steward heartbeating every 0.5 s never lets
-    the mailbox go empty)."""
+    budget is spent (a steward heartbeating every 0.5 s never lets the mailbox go empty). Stopped on its budget, the
+    exchange's end of that stream would go on and take the mailbox's next message, which is then lost (Academy's
+    listen route looks for a gone client only between messages): the stream is closed at the server too."""
     from academy.identifier import AgentId
     from academy.message import ActionRequest
 
@@ -154,15 +161,17 @@ async def _events(ex, box: str, budget_s: float = 3.0) -> list[dict]:
         pass
     finally:
         await transport.close()
+        server.cut(box)
     return got
 
 
-async def _gather(ex, box: str, got: list[dict], until, s: float = 30.0, what: str = "it never came") -> None:
+async def _gather(server: CuttingExchange, ex, box: str, got: list[dict], until, s: float = 30.0,
+                  what: str = "it never came") -> None:
     """Read `box` into `got` until `until(got)`."""
     end = time.monotonic() + s
     while not until(got):
         assert time.monotonic() < end, f"{what}: {[(e['kind'], e['seq']) for e in got]}"
-        got += await _events(ex, box)
+        got += await _events(server, ex, box)
 
 
 async def _up(tmp_path: Path, proc: subprocess.Popen[bytes], job: Path) -> str:
@@ -203,7 +212,7 @@ async def test_the_shipped_steward_registers_and_sends_its_events_into_the_recor
         proc = _start(tmp_path, home, job, box, {**SLURM_JOB, "SLURM_JOB_END_TIME": str(end_time)})
         agent = await _up(tmp_path, proc, job)
         got: list[dict] = []
-        await _gather(reader, box, got, lambda g: sum(e["kind"] == "heartbeat" for e in g) >= 2,
+        await _gather(ex, reader, box, got, lambda g: sum(e["kind"] == "heartbeat" for e in g) >= 2,
                       what="no started and two heartbeats")
         status = await reader.call(agent, "status", {}, timeout=20)
         assert (status["agent"], status["job"], status["scheduler"], status["cancel_id"]) == (agent, "4242", "slurm",
@@ -211,14 +220,13 @@ async def test_the_shipped_steward_registers_and_sends_its_events_into_the_recor
         assert status["end_time"] == end_time and status["ending"] is None
         refused = await reader.call(agent, "run", {"session": "a", "command": "id"}, timeout=20)
         assert "no action" in refused["refused"], refused                       # no shell
-        await _cut_and_wait(ex, agent)                                           # its listen stream: cut
-        assert (await reader.call(agent, "status", {}, timeout=20))["job"] == "4242"   # still answering
         (job / "exit_code").write_text("3\n")                                   # the payload exits 3
         await _until(lambda: proc.poll() is not None, s=15, what="it did not end after reporting the exit")
         assert proc.returncode == 0
-        got += await _events(reader, box)
+        got += await _events(ex, reader, box)
         kinds = [e["kind"] for e in got]
-        assert kinds[0] == "started" and kinds[-1] == "exit" and set(kinds[1:-1]) == {"heartbeat"}, kinds
+        assert kinds[0] == "started" and kinds[-1] == "exit" and set(kinds[1:-1]) == {"heartbeat"}, [
+            (e["kind"], e["seq"]) for e in got]
         seqs = [e["seq"] for e in got]
         assert seqs[0] == 1 and seqs == sorted(set(seqs)), seqs                  # each once, in order
         first, last = got[0], got[-1]
@@ -227,9 +235,31 @@ async def test_the_shipped_steward_registers_and_sends_its_events_into_the_recor
         assert set(last) == COMMON | {"rc"} and last["rc"] == 3, last
         assert {(e["agent"], e["record"], e["job"], e["scheduler"]) for e in got} == {
             (agent, "job-0123456789ab", "4242", "slurm")}
-        assert await _events(reader, box) == []                                  # read once: nothing left
+        assert await _events(ex, reader, box) == []                                  # read once: nothing left
         log = _log(tmp_path)
         assert "CancelledError" not in log and " ERROR " not in log and "Traceback" not in log, log[-3000:]
+    finally:
+        await _close(proc, (maker, reader), ex)
+
+
+async def test_the_steward_still_answers_after_its_listen_stream_is_cut(tmp_path):
+    """`guard_listen` (academy#421), the steward's too. (Apart from the test above: a cut can leave aiohttp's "Unclosed
+    connection" at ERROR in the log, whose normal end that test reads.)"""
+    from hpc_bridge.exchange import AcademyExchange
+
+    ex = TapExchange()
+    url = await ex.start()
+    maker, reader = AcademyExchange(url, None), AcademyExchange(url, None)
+    home, job = _home(tmp_path, url)
+    proc = None
+    try:
+        box = await maker.new_mailbox()
+        proc = _start(tmp_path, home, job, box, SLURM_JOB)
+        agent = await _up(tmp_path, proc, job)
+        assert (await reader.call(agent, "status", {}, timeout=20))["job"] == "4242"
+        await _cut_and_wait(ex, agent)                                           # its listen stream: cut
+        assert (await reader.call(agent, "status", {}, timeout=20))["job"] == "4242"   # still answering
+        assert proc.poll() is None
     finally:
         await _close(proc, (maker, reader), ex)
 
@@ -274,14 +304,14 @@ async def test_a_rewritten_credential_is_used_after_a_403_with_no_restart(tmp_pa
         proc = _start(tmp_path, home, job, box, SLURM_JOB)
         await _up(tmp_path, proc, job)
         got: list[dict] = []
-        await _gather(reader, box, got, lambda g: any(e["kind"] == "heartbeat" for e in g))
+        await _gather(ex, reader, box, got, lambda g: any(e["kind"] == "heartbeat" for e in g))
         _credential(home, "tok-B-rotated")                                       # a later placement rewrites it
         os.utime(cred, (time.time() + 1, time.time() + 1))
         await asyncio.sleep(2.5)                                                 # read again (every 2 s)
         ex.allowed = {"reader", "tok-B-rotated"}                                 # ...and the old token revoked
         revoked = time.time()
         after: list[dict] = []
-        await _gather(reader, box, after, lambda g: sum(e["t"] > revoked + 1 for e in g if e["kind"] == "heartbeat")
+        await _gather(ex, reader, box, after, lambda g: sum(e["t"] > revoked + 1 for e in g if e["kind"] == "heartbeat")
                       >= 2, s=20, what="no heartbeat after the old token was revoked")
         assert proc.poll() is None                                               # no restart
         late = [(path, h, refused) for t, path, h, refused in ex.seen if t > revoked]
@@ -343,12 +373,97 @@ async def test_end_runs_its_own_jobs_cancel_and_the_sigterm_after_it_is_reported
         await _until(args.exists, s=10, what="end() never ran its cancel")
         await _until(lambda: proc.poll() is not None, s=30, what="the steward did not end after the SIGTERM")
         assert args.read_text() == "4242\n"                                      # its own id, nothing else
-        got = await _events(reader, box)
+        got = await _events(ex, reader, box)
         assert got[0]["kind"] == "started" and got[-1]["kind"] == "ending", [e["kind"] for e in got]
         assert (got[-1]["reason"], got[-1]["signal"]) == ("end", "TERM"), got[-1]
         assert set(got[-1]) == COMMON | {"reason", "signal", "t_signal"}
     finally:
         await _close(proc, (maker, reader), ex)
+
+
+# ---- (7) no log line holds the credential (review round 1) -------------------------------------------------------------
+# On a 5xx Academy raises aiohttp's ClientResponseError, whose repr carries the request's headers: the Bearer value.
+
+VALUE = "xchg-SECRET-value-0123456789abcdef"
+
+
+async def _bad_gateway() -> tuple[web.AppRunner, str]:
+    """An exchange behind a load balancer that answers 502 to everything."""
+    async def bad(request: web.Request) -> web.Response:
+        return web.Response(status=502, text="Bad Gateway")
+
+    app = web.Application()
+    app.router.add_route("*", "/{tail:.*}", bad)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", 0)
+    await site.start()
+    return runner, f"http://127.0.0.1:{site._server.sockets[0].getsockname()[1]}"   # type: ignore[union-attr]
+
+
+async def test_a_5xx_at_registration_never_puts_the_credential_in_the_stewards_log(tmp_path):
+    runner, url = await _bad_gateway()
+    proc = None
+    try:
+        home, job = _home(tmp_path, url, {"RETRIES = 6 ": "RETRIES = 0 "})   # Academy's backoff: ~63 s a try
+        _credential(home, VALUE)
+        proc = _start(tmp_path, home, job, str(uuid.uuid4()), SLURM_JOB)
+        await _until(lambda: proc.poll() is not None, s=60, what="the steward did not stop")
+        log = _log(tmp_path)
+        assert VALUE not in log, log.replace(VALUE, "<<THE VALUE>>")[-3000:]
+        assert log.count("did not reach the exchange (ClientResponseError 502 /mailbox)") == 2, log[-3000:]   # tries
+        assert "the steward stops (no steward for this job from here): ClientResponseError 502 /mailbox" in log
+    finally:
+        if proc is not None and proc.poll() is None:
+            proc.kill()
+        await runner.cleanup()
+
+
+async def test_a_5xx_once_up_never_puts_the_credential_in_the_stewards_log(tmp_path):
+    from hpc_bridge.exchange import AcademyExchange
+
+    ex = TapExchange()
+    url = await ex.start()
+    maker = AcademyExchange(url, None)
+    home, job = _home(tmp_path, url, {"EXCHANGE_HB_S = 30.0": "EXCHANGE_HB_S = 0.5", "RETRIES = 6 ": "RETRIES = 0 "})
+    proc = None
+    try:
+        box = await maker.new_mailbox()
+        _credential(home, VALUE)
+        proc = _start(tmp_path, home, job, box, SLURM_JOB)
+        agent = await _up(tmp_path, proc, job)
+        ex.hb_cut[agent] = 10**6                                                 # first Academy's heartbeat fails
+        await _until(lambda: "Academy's heartbeat to the exchange had stopped" in _log(tmp_path), s=20,
+                     what="Academy's heartbeat never failed")
+        ex.down = True                                                           # then everything: 502
+        ex.cut(agent)                                                            # its listen stream reopens: 502
+        await _until(lambda: proc.poll() is not None, s=60, what="the steward did not stop")
+        log = _log(tmp_path)
+        assert VALUE not in log, log.replace(VALUE, "<<THE VALUE>>")[-3000:]
+        assert "the steward stops (no steward for this job from here): ClientResponseError 502" in log, log[-3000:]
+    finally:
+        await _close(proc, (maker,), ex)
+
+
+async def test_a_5xx_never_puts_the_credential_in_a_swarm_counterparts_log(tmp_path):
+    runner, url = await _bad_gateway()
+    proc = None
+    try:
+        home, job = _home(tmp_path, url, {"RETRIES = 6 ": "RETRIES = 0 "})
+        _credential(home, VALUE)
+        argv = [sys.executable, "-I", str(home / ".hpc-bridge" / "counterpart" / "counterpart.py"),
+                "--swarm", "swm-0123456789ab", "--job", "job-5xx", "--node", "0", "--dir", str(job),
+                "--dead-man-s", "600", "--deadline", str(int(time.time()) + 600), "--native", "9156633", "--lead"]
+        proc = subprocess.Popen(argv, env={"HOME": str(home), "PATH": os.environ.get("PATH", "/usr/bin:/bin")},
+                                stdout=(tmp_path / "steward.log").open("w"), stderr=subprocess.STDOUT, cwd=str(job))
+        await _until(lambda: proc.poll() is not None, s=60, what="the counterpart did not stop")
+        log = _log(tmp_path)
+        assert proc.returncode == 1 and VALUE not in log, log.replace(VALUE, "<<THE VALUE>>")[-3000:]
+        assert "the swarm role stops: ClientResponseError 502 /mailbox" in log, log[-3000:]
+    finally:
+        if proc is not None and proc.poll() is None:
+            proc.kill()
+        await runner.cleanup()
 
 
 # ---- (6) PR_SET_PDEATHSIG (Linux) --------------------------------------------------------------------------------------
