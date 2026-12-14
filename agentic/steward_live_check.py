@@ -296,6 +296,9 @@ def parse(argv: list[str]) -> argparse.Namespace:
                          "fits the 1 SU bound beside ONE session block only — run it with --no-second-block)")
     ap.add_argument("--pool-walltime", default="00:04:45", help="the facility route's pool block walltime (its row "
                                                                 f"of {POOL_TASK_S} s needs at least 00:04:45)")
+    ap.add_argument("--queue-wait-min", type=int, default=QUEUE_WAIT_S // 60,
+                    help=f"how long a job or block may stay queued before the check gives up, in minutes (default "
+                         f"{QUEUE_WAIT_S // 60}; queued time bills nothing — a busy partition needs more)")
     ap.add_argument("--pool-deadline-min", type=float, default=5.0,
                     help="the facility route's pool deadline, in minutes (its worst case counts blocks back to back "
                          "until it, plus two walltimes past it)")
@@ -1885,7 +1888,12 @@ def finish(check: Check, code: int) -> int:
 
 
 def main(argv: list[str]) -> int:
+    global QUEUE_WAIT_S
     a = parse(argv)
+    if a.queue_wait_min < 1:
+        print("REFUSED: --queue-wait-min is at least 1\nNothing was submitted.")
+        return EXIT_REFUSED
+    QUEUE_WAIT_S = a.queue_wait_min * 60   # queued time bills nothing: the spend bound is unchanged
     state_dir, why = state_dir_problem(a.state_dir)
     isolate(state_dir)   # before anything of hpc-bridge's is imported
     plan, refusals = plan_of(a, state_dir)
