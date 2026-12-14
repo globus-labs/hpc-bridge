@@ -696,7 +696,54 @@ create table if not exists swarm_request (
   sent_at real,
   returned integer default 0
 );
+create table if not exists steward_box (
+  kind text not null,
+  ref text not null,
+  mailbox text,
+  why_none text,
+  exchange text,
+  created_at real not null,
+  read_at real,
+  read_error text,
+  closed_at real,
+  primary key (kind, ref)
+);
+create table if not exists steward (
+  agent text primary key,
+  kind text not null,
+  ref text not null,
+  native text,
+  host text,
+  end_time real,
+  started_at real,
+  t_started real,
+  last_seq integer not null default 0,
+  last_heard real,
+  state text not null,
+  rc integer,
+  reason text,
+  ended_at real,
+  t_ended real,
+  t_last real
+);
+create index if not exists steward_by_ref on steward (kind, ref);
 """
+# The stewards' two tables (hpc_bridge.stewards; vault `Planned/Stewards.md` §5). Written only with stewards on; steward
+# evidence never writes a job, block, campaign or envelope row.
+# - steward_box: one per record a steward was considered for — `kind` job | block | campaign, `ref` job.id |
+#   '<block.endpoint_id>/<block.request>' | campaign.id. `mailbox`: the record's on the exchange (null: no steward,
+#   and `why_none` says why: unreachable | array | small | consent | token_short | installing | install_failed |
+#   mailbox | not_rendered). `exchange`: the URL it lives on. `read_at`: our last read of it that succeeded (our clock);
+#   `read_error`: why the last read failed, cleared by a success. `closed_at`: it and its stewards' mailboxes
+#   terminated.
+# - steward: one per steward heard. `native`: the scheduler job (an array task as <id>_<task>); `end_time` as it read
+#   it; `started_at` / `ended_at`: when its `started` / its `exit` or `ending` was read (our clock); `t_started` /
+#   `t_ended`: its own clock in those events, `t_last` in its newest event taken (shown, never a liveness verdict: only
+#   `stewards.current` reads `t_last`, to skip a dead steward's backlog when choosing whom to send `end()`);
+#   `last_seq`: the newest event taken (one at or below it is a duplicate, dropped); `last_heard`: our clock at the read
+#   that took it; `state`
+#   up | exited | ending (its newest `exit` or `ending`); `rc` from `exit`, `reason` from `ending`.
+STEWARD_STATE = {"started": "up", "heartbeat": "up", "exit": "exited", "ending": "ending"}
 
 # A Jobs-mode job's states (batch phase 2a). Admission holds a reservation from `reserved` on; a job the scheduler can
 # still bill is LIVE (a reserved row has not reached the scheduler yet but may at any moment; a held hand submit is ours
@@ -2319,6 +2366,96 @@ class Ledger:
         r = self._con.execute("select * from swarm_request where handle = ? and ticket = ? order by sent_at desc "
                               "limit 1", (handle, ticket)).fetchone()
         return None if r is None else dict(r)
+
+    # -- stewards (hpc_bridge.stewards): the records' mailboxes, and what each steward said ------------------------
+    def add_steward_box(self, kind: str, ref: str, *, mailbox: str | None, why_none: str | None,
+                        exchange: str | None, now: float | None = None) -> None:
+        """A placement's row: the record's mailbox, or why it has none. A record placed before keeps its first row."""
+        at = time.time() if now is None else now
+        with self._tx(immediate=True) as c:
+            c.execute("insert into steward_box (kind, ref, mailbox, why_none, exchange, created_at) values "
+                      "(?,?,?,?,?,?) on conflict (kind, ref) do nothing", (kind, ref, mailbox, why_none, exchange, at))
+
+    def steward_box(self, kind: str, ref: str) -> dict[str, Any] | None:
+        r = self._con.execute("select * from steward_box where kind = ? and ref = ?", (kind, ref)).fetchone()
+        return None if r is None else dict(r)
+
+    def open_steward_boxes(self, kind: str) -> list[dict[str, Any]]:
+        """The records of `kind` whose mailbox is open (a steward was placed, and it is not closed). Oldest first."""
+        return [dict(r) for r in self._con.execute(
+            "select * from steward_box where kind = ? and mailbox is not null and closed_at is null "
+            "order by created_at", (kind,))]
+
+    def hear(self, kind: str, ref: str, event: Mapping[str, Any], at: float) -> bool:
+        """One event a steward of record (`kind`, `ref`) sent, read at `at` (our clock), in ONE statement: its row made
+        or moved — a heartbeat moves only `last_seq` and `last_heard`; `exit` and `ending` set the state — unless its
+        `seq` is at or below the newest taken from that steward (a duplicate: dropped). True when it was new."""
+        k = str(event["kind"])
+        task = event.get("task")
+        native = event.get("job")
+        if native is not None and task is not None and str(event.get("scheduler")) == "slurm":
+            native = f"{native}_{task}"
+        t = event.get("t")
+        began, ended = k == "started", k in ("exit", "ending")
+        row = (str(event["agent"]), kind, ref, None if native is None else str(native), event.get("host"),
+               event.get("end_time") if began else None, at if began else None, t if began else None,
+               int(event["seq"]), at, STEWARD_STATE[k], event.get("rc") if k == "exit" else None,
+               event.get("reason") if k == "ending" else None, at if ended else None, t if ended else None, t)
+        with self._tx(immediate=True) as c:
+            return c.execute(
+                "insert into steward (agent, kind, ref, native, host, end_time, started_at, t_started, last_seq, "
+                "last_heard, state, rc, reason, ended_at, t_ended, t_last) values (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
+                "on conflict (agent) do update set native = coalesce(excluded.native, steward.native), "
+                "host = coalesce(excluded.host, steward.host), "
+                "end_time = coalesce(excluded.end_time, steward.end_time), "
+                "started_at = coalesce(steward.started_at, excluded.started_at), "
+                "t_started = coalesce(steward.t_started, excluded.t_started), last_seq = excluded.last_seq, "
+                "last_heard = excluded.last_heard, "
+                "state = case when excluded.state = 'up' then steward.state else excluded.state end, "
+                "rc = coalesce(excluded.rc, steward.rc), reason = coalesce(excluded.reason, steward.reason), "
+                "ended_at = coalesce(excluded.ended_at, steward.ended_at), "
+                "t_ended = coalesce(excluded.t_ended, steward.t_ended), "
+                "t_last = coalesce(excluded.t_last, steward.t_last) "
+                "where excluded.last_seq > steward.last_seq and steward.kind = excluded.kind "
+                "and steward.ref = excluded.ref", row).rowcount == 1
+
+    def stewards_of(self, kind: str, ref: str) -> list[dict[str, Any]]:
+        """The record's stewards, in the order they were heard start (by our read clock), then made: a requeued job's
+        current run's steward last."""
+        return [dict(r) for r in self._con.execute("select * from steward where kind = ? and ref = ? order by "
+                                                   "coalesce(started_at, last_heard), rowid", (kind, ref))]
+
+    def boxes_to_close(self) -> list[dict[str, Any]]:
+        """The open mailboxes whose record the scheduler says ended: a job in JOB_ENDED (the meter's reading), a block
+        record with `ended_at` set, a campaign closed. Oldest first."""
+        ended = ", ".join(repr(s) for s in JOB_ENDED)
+        return [dict(r) for r in self._con.execute(
+            "select b.* from steward_box b where b.closed_at is null and b.mailbox is not null and ("
+            f"(b.kind = 'job' and exists (select 1 from job j where j.id = b.ref and j.state in ({ended}))) or "
+            "(b.kind = 'block' and exists (select 1 from block k where k.endpoint_id || '/' || k.request = b.ref "
+            "and k.ended_at is not null)) or "
+            "(b.kind = 'campaign' and exists (select 1 from campaign m where m.id = b.ref and m.state = 'closed'))"
+            ") order by b.created_at")]
+
+    def close_box(self, kind: str, ref: str, now: float | None = None) -> None:
+        """The record's mailbox and its stewards' were terminated on the exchange."""
+        at = time.time() if now is None else now
+        with self._tx(immediate=True) as c:
+            c.execute("update steward_box set closed_at = ? where kind = ? and ref = ? and closed_at is null",
+                      (at, kind, ref))
+
+    def read_result(self, kind: str, ref: str, *, ok: bool, error: str | None = None,
+                    now: float | None = None) -> None:
+        """Our read of the record's mailbox: one that succeeded sets `read_at` and clears `read_error`; one that failed
+        says why, and leaves `read_at` (the last success) as it was."""
+        at = time.time() if now is None else now
+        with self._tx(immediate=True) as c:
+            if ok:
+                c.execute("update steward_box set read_at = ?, read_error = null where kind = ? and ref = ?",
+                          (at, kind, ref))
+            else:
+                c.execute("update steward_box set read_error = ? where kind = ? and ref = ?",
+                          ((error or "the read failed")[:300], kind, ref))
 
 
 class _Tx:

@@ -310,9 +310,11 @@ class _Real:
 
     def __init__(self, tmp_path, monkeypatch):
         sys.path.insert(0, str(REPO))
+        from hpc_bridge import config
         from tests.test_swarm_phase2 import _world  # batch 3a's world, with what a swarm's open needs (phase 3)
 
         self.w = _world(tmp_path)
+        self.w.app.stewards = config.stewards()   # as the server would carry it (R4: CI runs this with it on)
         self.signed: dict[str, dict] = {}
         self.calls: list[tuple[str, dict]] = []
         self.connect = _connect_answers()

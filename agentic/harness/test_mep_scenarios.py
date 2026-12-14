@@ -120,7 +120,7 @@ def _product_stop(job=None, kind=None):
     kind="block" with no job -> a block a late answer showed without its job id."""
     import time
 
-    from hpc_bridge import server
+    from hpc_bridge import config, server
     from hpc_bridge.context import AppCtx, LeftBlock
     from hpc_bridge.profile import Profile
 
@@ -128,7 +128,7 @@ def _product_stop(job=None, kind=None):
         scheduler = "slurm"
 
     kind = kind or ("block" if job else "check")
-    app = AppCtx(facility=_Fac(), profile=Profile())
+    app = AppCtx(facility=_Fac(), profile=Profile(), stewards=config.stewards())
     now = time.monotonic()
     block = kind == "block"
     left = LeftBlock(endpoint_id="eid-mep", job=job, until=now + 600 if block else None, left_at=now, how="stop",

@@ -424,7 +424,33 @@ def test_the_counterpart_is_a_standalone_file_the_stdlib_only_at_import():
     assert "hpc_bridge" not in every and "academy" in every        # academy: only inside main(), on the node
     calls = [n for n in ast.walk(tree) if isinstance(n, ast.Call) and getattr(n.func, "id", "") == "RuntimeConfig"]
     assert calls and all(any(k.arg == "allowed_deserializers" for k in c.keywords) for c in calls)   # JSON only (A1)
-    assert not re.search(r"\b(qdel|scancel)\b", path.read_text())   # no PBS/Slurm command on a compute node
+    # No PBS/Slurm command from a swarm's counterpart: the one scheduler command in the file is the steward role's
+    # end() — its own job's cancel, built in Steward.end_command and nowhere else (Stewards.md §2). Every string in
+    # the code naming qdel or scancel (docstrings aside: words, never run) lies in that one method, and no code of the
+    # swarm role (Node, its agent, its start) reaches it.
+    scopes = (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)
+    docs = {n.body[0].value for n in ast.walk(tree) if isinstance(n, (ast.Module, *scopes)) and n.body
+            and isinstance(n.body[0], ast.Expr) and isinstance(n.body[0].value, ast.Constant)}
+    parent = {child: n for n in ast.walk(tree) for child in ast.iter_child_nodes(n)}
+
+    def where(node: ast.AST) -> str:
+        names = []
+        while node in parent:
+            node = parent[node]
+            if isinstance(node, scopes):
+                names.append(node.name)
+        return ".".join(reversed(names))
+
+    named = [where(n) for n in ast.walk(tree) if isinstance(n, ast.Constant) and isinstance(n.value, str)
+             and n not in docs and re.search(r"\b(qdel|scancel)\b", n.value)]
+    assert named == ["Steward.end_command"] * 2, named                  # "scancel" and "qdel": there, and only there
+    swarm = [n for n in tree.body if isinstance(n, scopes) and n.name in ("Node", "parse_args", "swarm_agent",
+                                                                          "run_swarm")]
+    assert len(swarm) == 4
+    for n in swarm:
+        used = {getattr(c, "attr", getattr(c, "id", None)) for c in ast.walk(n) if isinstance(c, (ast.Attribute,
+                                                                                                ast.Name))}
+        assert not used & {"Steward", "end_command", "_cancel"}, (n.name, used & {"Steward", "end_command"})
 
 
 def test_every_action_is_json_in_and_json_out(tmp_path):

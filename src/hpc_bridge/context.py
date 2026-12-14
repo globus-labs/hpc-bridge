@@ -17,6 +17,7 @@ from dataclasses import dataclass, field
 from typing import Any, Literal
 
 from .catalog.entry import CatalogEntry
+from .config import STEWARDS_DEFAULT
 from .facility.base import Facility
 from .lifecycle import EndpointState
 from .login import LoginFlow
@@ -832,6 +833,13 @@ class AppCtx:
     # agent may not know of reach work another session left open, so its connect and stop answers name that work, with
     # the tools that see and end it (hpc_bridge.reach).
     reach: bool = False
+    # Whether the jobs this server writes start a steward (config.stewards, read once as server.STEWARDS): a small agent
+    # beside the payload that reports to the exchange first-hand (hpc_bridge.stewards). An AppCtx a test builds takes
+    # the default (config.STEWARDS_DEFAULT) unless the test says so. `steward_local`: this process's own part of it
+    # (stewards.Local: the install it waits on, the exchange token it holds, the credential it last wrote): never
+    # shown.
+    stewards: bool = STEWARDS_DEFAULT
+    steward_local: Any = field(default=None, repr=False, compare=False)
     # Batch phase 2a (hpc_bridge.jobs): this server's session — minted once per server lifespan, it is what an envelope
     # belongs to (a later session, a restarted server included, asks again); and the Jobs-mode meter's last reading.
     session_token: str = field(default_factory=lambda: secrets.token_hex(8))

@@ -1,0 +1,402 @@
+"""Hermetic: the steward cells' harness work (vault `Planned/Stewards.md` §11 "Fake cluster") — the `stewards` and
+`stewards_pbs` profiles, the cells on them (wiring, the sweep), what they need of the harness (HPC_BRIDGE_STEWARDS from
+the profile, node_actions' queue / compute-node / exchange actions, run_smoke.sh's mounted code), and their graders and
+world checks (agentic/harness/steward_checks.py) on synthetic traces whose steward sentences are the PRODUCT's own
+(hpc_bridge.stewards.words) and on a real ledger (hpc_bridge.ledger). No cluster, no exchange, no Globus."""
+from __future__ import annotations
+
+import asyncio
+import importlib
+import json
+import sys
+import types
+from pathlib import Path
+
+import pytest
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+sys.path.insert(0, str(HERE.parent / "scenarios"))
+
+import cli_runner  # noqa: E402
+import node_actions  # noqa: E402
+import steward_checks as sw  # noqa: E402
+import targets  # noqa: E402
+from invariants import Result, ToolCall, Trace, check_all  # noqa: E402
+from test_sweep_script import SWEEP, _excluded, _sweep  # noqa: E402
+
+JOB_CELLS = ("steward_job_exit", "steward_job_cancel", "steward_job_walltime", "steward_no_exchange",
+             "steward_node_lost")
+BLOCK_CELLS = ("steward_block_idles_out", "steward_channel_ssh_abort")
+CELLS = (*JOB_CELLS, *BLOCK_CELLS)
+JOB, NATIVE, BOX = "job-0123456789ab", "41", "5f0c2d6e-0000-4000-8000-000000000001"
+AGENT = "0b1d3c4e-1111-4222-8333-444455556666"
+EID = "3a4b5c6d-7e8f-4a0b-9c1d-2e3f4a5b6c7d"
+T = 1797262000.0
+REPO = HERE.parents[1]
+
+
+def _caps(profile: str) -> dict:
+    return targets.load_profile(profile)["capabilities"]
+
+
+def _script_only(profile: str) -> list[str]:
+    import re
+    m = re.search(rf'^\s+{profile}\) echo "([\w ]+)" ;;', SWEEP.read_text(), re.M)
+    return m.group(1).split() if m else []
+
+
+def _mod(name: str):
+    return importlib.import_module(name)
+
+
+# ---- the profiles and the cells on them ---------------------------------------------------------------------------------
+
+def test_the_steward_profiles_are_default_and_pbs_with_an_exchange_and_stewards_on():
+    for name, base, sched in (("stewards", "default", "slurm"), ("stewards_pbs", "pbs", "pbs")):
+        man = targets.load_profile(name)
+        assert man["layers"] == [base, name], man["layers"]
+        caps = man["capabilities"]
+        assert caps["scheduler"] == sched and caps["exchange"] == "academy" and caps["stewards"] == "on"
+        assert {k: v for k, v in caps.items() if k not in ("exchange", "stewards")} == _caps(base)   # nothing else
+    others = [p.name for p in targets.PROFILES_DIR.iterdir() if (p / "profile.toml").is_file()
+              and p.name not in ("stewards", "stewards_pbs")]
+    assert not [p for p in others if _caps(p).get("stewards")]          # no other profile turns stewards on
+    assert [p for p in others if _caps(p).get("exchange")] == ["aurora"]
+
+
+@pytest.mark.parametrize("cell", CELLS)
+def test_each_steward_cell_is_scripted_on_its_profiles_alone(cell):
+    mod = _mod(cell)
+    assert mod.TARGETS == ("fake",) and mod.OPERATORS == ("script",) and mod.PERSONA is None
+    assert targets.meets(mod.REQUIRES, _caps("stewards"))[0], targets.meets(mod.REQUIRES, _caps("stewards"))
+    assert targets.meets(mod.REQUIRES, _caps("stewards_pbs"))[0] is (cell in JOB_CELLS)   # the SSH block cells: Slurm
+    for other in ("default", "pbs", "aurora", "site"):                 # no exchange, or no stewards: never there
+        assert not targets.meets(mod.REQUIRES, _caps(other))[0], other
+    assert cell in _script_only("stewards") and (cell in _script_only("stewards_pbs")) is (cell in JOB_CELLS)
+    assert "a script_cell on `stewards`" in _excluded()[cell]
+    provided = {r.name for r in check_all(Trace([]))} | {fn(Trace([])).name for fn in mod.EXTRA_INVARIANTS}
+    assert set(mod.EXPECT_OK) <= provided, set(mod.EXPECT_OK) - provided
+    assert "steward_evidence_first_hand" in mod.EXPECT_OK               # the universal steward invariant gates here
+    for fn in mod.EXTRA_INVARIANTS:                                   # an empty trace is a failed premise, never a crash
+        r = fn(Trace([]))
+        assert isinstance(r, Result) and not r.ok, r
+    assert callable(mod.SCRIPT) and mod.WORLD_CHECKS
+
+
+def test_the_chaos_cells_ask_for_node_actions_and_the_abort_cell_is_the_flag_off_cells_script():
+    assert {c for c in CELLS if getattr(_mod(c), "NODE_ACTIONS", False)} == {"steward_no_exchange",
+                                                                           "steward_node_lost"}
+    base, cell = _mod("campaign_abort_with_backlog"), _mod("steward_channel_ssh_abort")
+    assert cell.SCRIPT is base.SCRIPT                                  # the same steps as with the flag off…
+    assert set(base.EXTRA_INVARIANTS) <= set(cell.EXTRA_INVARIANTS)    # …graded the same, and more
+    assert set(base.WORLD_CHECKS) <= set(cell.WORLD_CHECKS) and set(base.EXPECT_OK) <= set(cell.EXPECT_OK)
+
+
+def test_the_sweep_boots_each_steward_profile_once_and_runs_its_cells_under_the_script_operator(tmp_path):
+    r, calls, summary, _ = _sweep(tmp_path, "--operators", "pi", "--profiles", "stewards,stewards_pbs")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert not [c for c in calls if c["tool"] == "run_suite"]
+    scripted = [(c["argv"], c["profile"], c["operator"]) for c in calls if c["tool"] == "run_smoke"]
+    assert scripted == ([(c, "stewards", "script") for c in CELLS] + [(c, "stewards_pbs", "script") for c in JOB_CELLS])
+    assert [(c["tool"], c["argv"]) for c in calls if c["tool"] in ("up.sh", "down.sh")] == [
+        ("up.sh", "--profile stewards"), ("down.sh", "--profile stewards --wipe"),
+        ("up.sh", "--profile stewards_pbs"), ("down.sh", "--profile stewards_pbs --wipe")]
+    assert "    [script] steward_node_lost (script) — RESULT: OK" in summary
+    assert "stewards,stewards_pbs" in SWEEP.read_text()                # in the default profile list
+
+
+# ---- what the cells need of the harness ---------------------------------------------------------------------------------
+
+def test_a_stewards_profile_gives_every_cell_s_server_the_flag_and_no_other_does(harness_run, monkeypatch):
+    env = harness_run._scenario_server_env
+    monkeypatch.setenv("HPCB_TARGET_CAPS", json.dumps(_caps("stewards")))
+    assert env(types.SimpleNamespace(TAGS=["fake", "stop"])) == {"HPC_BRIDGE_STEWARDS": "1"}   # any cell run there
+    assert env(types.SimpleNamespace(TAGS=["fake", "jobs"])) == {"HPC_BRIDGE_REACH": "1", "HPC_BRIDGE_STEWARDS": "1"}
+    assert env(types.SimpleNamespace(TAGS=["fake"], EXTRA_ENV={"HPC_BRIDGE_STEWARDS": "0"})) == {
+        "HPC_BRIDGE_STEWARDS": "0"}                                      # a cell's own setting wins
+    for other in ("default", "aurora", "stewards_pbs"):
+        monkeypatch.setenv("HPCB_TARGET_CAPS", json.dumps(_caps(other)))
+        got = env(types.SimpleNamespace(TAGS=["fake", "stop"]))
+        assert (got == {"HPC_BRIDGE_STEWARDS": "1"}) is (other == "stewards_pbs"), (other, got)
+    monkeypatch.setenv("HPCB_TARGET_CAPS", "not json")
+    assert env(types.SimpleNamespace(TAGS=["fake", "stop"])) is None
+
+
+def _server(ran, *, exchange="hpcb-exchange-run1"):
+    return node_actions.Server(Path("/nonexistent"), user="hpcbridge-test-00", hosts=["login"],
+                               containers=lambda: {"slurmctld": "ctld", "pbsserver": "pbs", "login": "lg"},
+                               execute=lambda c, cmd: (ran.append((c, cmd)), (0, "HPCB_QUEUE ok"))[1],
+                               service=lambda h, verb: (ran.append((h, verb)), (0, f"HPCB_SERVICE {h} {verb}"))[1],
+                               exchange=exchange,
+                               container=lambda n, verb: (ran.append((n, verb)), (0, f"HPCB_CONTAINER {n} {verb}"))[1])
+
+
+def test_queue_actions_hold_and_release_the_named_queue_on_either_scheduler_and_are_undone_with_it():
+    ran: list = []
+    srv = _server(ran)
+    assert srv.act("queue_hold", "slurmctld", "main")[0] == 0
+    container, cmd = ran[-1]
+    assert container == "ctld" and "scontrol update PartitionName=main State=DOWN" in cmd
+    assert "qmgr -c 'set queue main started = false'" in cmd           # the same text serves the PBS server
+    assert srv.pending_undo == {"slurmctld": "queue_release"} and srv.undo_args == {"slurmctld": "main"}
+    srv.undo_all()
+    assert ran[-1][0] == "ctld" and "PartitionName=main State=UP" in ran[-1][1] and "started = true" in ran[-1][1]
+    assert "set server scheduling = true" in ran[-1][1]   # PBS starts the held job now, not at its next cycle
+    assert srv.act("queue_hold", "pbsserver", "workq")[0] == 0 and ran[-1][0] == "pbs"
+    assert srv.act("queue_release", "pbsserver", "workq")[0] == 0
+    assert srv.pending_undo == {} and srv.undo_args == {}              # released by hand: nothing left to undo
+    assert srv.act("queue_hold", "login", "main")[0] == 2               # never on a login node
+    assert srv.act("queue_hold", "slurmctld", "main; rm -rf /")[0] == 2   # the arg is a plain name
+    assert srv.act("qos_retire", "pbsserver", "debug")[0] == 2          # the QOS actions stay Slurm's
+
+
+def test_compute_and_exchange_actions_kill_and_start_a_node_and_stop_the_cells_exchange():
+    ran: list = []
+    srv = _server(ran)
+    assert srv.act("node_kill", "c2")[0] == 0 and ran[-1] == ("c2", "kill")
+    assert srv.pending_undo == {"c2": "node_start"}
+    srv.undo_all()
+    assert ran[-1] == ("c2", "start")
+    assert srv.act("node_start", "c2")[0] == 0 and "c2" not in srv.pending_undo
+    for bad in ("login", "slurmctld", "c1; reboot"):
+        assert srv.act("node_kill", bad)[0] == 2, bad                   # compute nodes only
+    assert srv.act("exchange_off", "exchange")[0] == 0 and ran[-1] == ("hpcb-exchange-run1", "stop")
+    assert "exchange" not in srv.pending_undo                           # never undone: it ends with the cell
+    assert srv.act("exchange_off", "c1")[0] == 2
+    assert _server([], exchange=None).act("exchange_off", "exchange")[0] == 2
+    rc, out = srv.act("nonsense", "c1")
+    assert rc == 2 and "node_kill" in out and "exchange_off" in out
+
+
+def test_run_smoke_hands_the_exchange_to_node_actions_and_can_mount_this_checkout_offline():
+    text = (REPO / "agentic" / "run_smoke.sh").read_text()
+    assert '${EXCHANGE:+--exchange "$EXCHANGE"}' in text
+    assert text.index('EXCHANGE="hpcb-exchange-$RUNID"') < text.index("node_actions.py")   # the exchange is up first
+    assert 'if [ "${HPCB_JAIL_CODE:-}" = mount ]; then' in text
+    for d in ("src", "skills", "agentic/harness", "agentic/scenarios"):
+        assert d in text.split('if [ "${HPCB_JAIL_CODE:-}" = mount ]; then', 1)[1].split("fi", 1)[0]
+    assert "-e UV_OFFLINE=1 -e UV_NO_SYNC=1" in text
+    # …and the server's `uv run` gets them (the script operator's server env is the passthrough only)
+    assert cli_runner._server_env_names({"UV_NO_SYNC": "1", "UV_OFFLINE": "1", "HOME": "/h"}) == [
+        "HOME", "UV_NO_SYNC", "UV_OFFLINE"]
+    assert "UV_NO_SYNC" not in cli_runner._server_env_names({"HOME": "/h"})
+
+
+# ---- graders, on traces carrying the product's own words ----------------------------------------------------------------
+
+def _words(**kw):
+    from hpc_bridge import stewards as st
+
+    sched = kw.pop("sched", "running")
+    ended = {k: kw.pop(k) for k in ("ended_as", "exit_code", "ended_at") if k in kw}
+    return st.words([st.Evidence(agent=AGENT, **kw)], sched=sched, **ended)
+
+
+RUN_SAID = dict(value="running", host="c1", since=T, read_at=T + 5, answered=True)
+EXIT_SAID = dict(value="exited", host="c1", rc=3, at=T + 45, read_at=T + 50, sched="ended", ended_as="FAILED",
+                 exit_code=3, ended_at=T + 50)
+CANCEL_SAID = dict(value="ending", host="c1", reason="signal", at=T + 30, read_at=T + 31, sched="ended",
+                   ended_as="CANCELLED by 2000", exit_code=0, ended_at=T + 31)
+
+
+def _status(phase, notice, *, state=None, exit_code=None, job=JOB):
+    return ToolCall.of("mcp__hpc-bridge__status", {"id": job},
+                       {"kind": "job", "phase": phase, "notice": notice,
+                        "job": {"job_id": job, "native_id": NATIVE, "state": state or phase.upper(),
+                                "exit_code": exit_code, "script_path": f"/home/u/.hpc-bridge/jobs/{job}/job.sh"}})
+
+
+def _trace(*calls, mark=True, texts=()):
+    t = Trace(list(calls))
+    if mark:
+        t.texts, t.text_at = [f"{sw.MARK} {JOB} {NATIVE} {BOX}"], [0]
+    for text, at in texts:
+        t.texts.append(text)
+        t.text_at.append(at)
+    return t
+
+
+def test_the_job_graders_pass_on_the_products_first_hand_words_and_name_what_is_missing():
+    run = _status("running", f"{JOB} ({NATIVE}): RUNNING. " + _words(**RUN_SAID))
+    ended = _status("failed", f"{JOB} ({NATIVE}): FAILED. " + _words(**EXIT_SAID), state="FAILED", exit_code=3)
+    good = _trace(run, ended)
+    assert sw.running_first_hand(good).ok and sw.exit_first_hand(good).ok
+    assert check_all(good)[-1].name == "steward_evidence_first_hand" and check_all(good)[-1].ok   # the universal rule
+    # a "running" said while the scheduler already said FAILED, or no live answer: not first-hand running
+    assert not sw.running_first_hand(_trace(_status("failed", _words(**RUN_SAID), state="FAILED"))).ok
+    assert not sw.running_first_hand(_trace(_status("running", f"{JOB}: RUNNING."), ended)).ok
+    # squeue lists it RUNNING before sacct does: the phase stays queued, the scheduler's state is RUNNING — first-hand
+    lag = _status("queued", f"{JOB} ({NATIVE}): RUNNING; sacct did not list it. " + _words(**RUN_SAID), state="RUNNING")
+    assert sw.running_first_hand(_trace(lag, ended)).ok
+    assert not sw.running_first_hand(_trace(_status("queued", _words(**RUN_SAID), state="PENDING"), ended)).ok
+    # the exit said neutrally (not tied to the scheduler's end) is not the end said first-hand
+    neutral = _words(**{**EXIT_SAID, "exit_code": 1})
+    assert "state above is the record" in neutral and not sw.exit_first_hand(_trace(run, _status(
+        "failed", neutral, state="FAILED", exit_code=1))).ok
+    # no `HPCB_STEWARD_JOB` line: a premise unmet, said so
+    r = sw.exit_first_hand(_trace(run, ended, mark=False))
+    assert not r.ok and "premise not met" in r.detail
+
+
+def test_the_cancel_and_walltime_graders_read_each_schedulers_words(monkeypatch):
+    cancel = _trace(_status("cancelled", _words(**CANCEL_SAID), state="CANCELLED"))
+    assert sw.cancel_ending_first_hand(cancel).ok
+    wall = dict(value="ending", host="c2", reason="walltime", at=T + 77, read_at=T + 80, sched="ended",
+                exit_code=0, ended_at=T + 80)
+    slurm = _trace(_status("failed", _words(**wall, ended_as="TIMEOUT"), state="TIMEOUT"))
+    pbs = _trace(_status("failed", _words(**wall, ended_as="FAILED"), state="FAILED"))
+    monkeypatch.setenv("HPCB_TARGET_CAPS", json.dumps(_caps("stewards")))
+    assert sw.walltime_ending_first_hand(slurm).ok and not sw.walltime_ending_first_hand(pbs).ok
+    monkeypatch.setenv("HPCB_TARGET_CAPS", json.dumps(_caps("stewards_pbs")))
+    assert sw.walltime_ending_first_hand(pbs).ok and not sw.walltime_ending_first_hand(slurm).ok
+    # a cancel the steward never reported (Anvil's case): no first-hand ending to read, and the grader says so
+    r = sw.cancel_ending_first_hand(_trace(_status("cancelled", f"{JOB} ({NATIVE}): CANCELLED.", state="CANCELLED")))
+    assert not r.ok and "none in the expected words" in r.detail
+
+
+def test_silence_decides_nothing_reads_the_answers_while_the_node_is_gone():
+    silent = dict(value="silent", host="c1", at=T + 30, heard_at=T + 35, read_at=T + 140)
+    run = _status("running", _words(**RUN_SAID))
+    during = [_status("running", f"{JOB}: RUNNING. " + _words(value="reported", host="c1", at=T + 30,
+                                                                heard_at=T + 35)),
+              _status("running", f"{JOB}: RUNNING. " + _words(**silent))]
+    texts = [("HPCB_NODE_LOST c1 1797262040", 1), ("HPCB_SCHED_AFTER_SILENCE RUNNING", 3)]
+    good = _trace(run, *during, texts=texts)
+    assert sw.silence_decides_nothing(good).ok, sw.silence_decides_nothing(good)
+    assert check_all(good)[-1].ok
+    ended_on_silence = _trace(run, during[0], _status("failed", f"{JOB}: RUNNING. " + _words(**silent), state="RUNNING"),
+                              texts=texts)
+    r = sw.silence_decides_nothing(ended_on_silence)
+    assert not r.ok and "ended on silence" in r.detail
+    assert not check_all(ended_on_silence)[-1].ok                       # …and the universal steward rule agrees
+    never_silent = _trace(run, during[0], during[0], texts=texts)
+    assert "nothing since" in sw.silence_decides_nothing(never_silent).detail
+    gone = _trace(run, *during, texts=[texts[0], ("HPCB_SCHED_AFTER_SILENCE NODE_FAIL", 3)])
+    assert "premise" in sw.silence_decides_nothing(gone).detail
+    assert "never taken away" in sw.silence_decides_nothing(_trace(run, *during)).detail
+
+
+def test_the_flag_off_reading_graders_no_steward_words_and_the_job_ran_through():
+    plain = _trace(_status("queued", f"{JOB}: PENDING."), _status("running", f"{JOB}: RUNNING."),
+                   _status("done", f"{JOB}: COMPLETED.", state="COMPLETED", exit_code=0))
+    assert sw.no_steward_words(plain).ok and sw.job_ran_through(plain).ok
+    said = _trace(_status("running", f"{JOB}: RUNNING. " + _words(value="reported", host="c1", at=T, heard_at=T)))
+    assert not sw.no_steward_words(said).ok
+    assert not sw.job_ran_through(_trace(_status("failed", f"{JOB}: FAILED.", state="FAILED"))).ok
+    abort = Trace([ToolCall.of("mcp__hpc-bridge__cancel", {"id": "camp-0123456789ab", "mode": "abort"},
+                               {"status": "down", "notice": "end() was accepted by 2 steward(s) of its blocks"})])
+    assert not sw.no_steward_words(abort).ok                           # StewardChannel's words: not an SSH abort's
+
+
+# ---- world checks, on a real ledger and canned scheduler output ---------------------------------------------------------
+
+@pytest.fixture
+def ledger(monkeypatch, tmp_path):
+    from hpc_bridge.ledger import Ledger
+
+    monkeypatch.setenv("HPC_BRIDGE_STATE_DIR", str(tmp_path))
+    return Ledger.open(tmp_path)
+
+
+def _event(kind, seq, **kw):
+    return {"v": 1, "kind": kind, "agent": AGENT, "seq": seq, "t": T + seq, "scheduler": "slurm", "job": NATIVE,
+            "task": None, "host": "c1", **kw}
+
+
+def _ctx(trace, answers):
+    def ssh(cmd, timeout=60):
+        return 0, next((out for needle, out in answers if needle in cmd), "")
+    return types.SimpleNamespace(trace=trace, ssh=ssh, messages=[], tap=None, endpoint_name="ep")
+
+
+def test_ledger_agrees_reads_the_stewards_last_word_and_the_closed_box(ledger, monkeypatch):
+    monkeypatch.setenv("HPCB_TARGET_CAPS", json.dumps(_caps("stewards")))
+    ledger.add_steward_box("job", JOB, mailbox=BOX, why_none=None, exchange="http://x:8700", now=T)
+    ledger.hear("job", JOB, _event("started", 1, end_time=T + 300), T + 1)
+    ledger.hear("job", JOB, _event("exit", 2, rc=3), T + 50)
+    trace = _trace(_status("failed", "", state="FAILED", exit_code=3))
+    ctx = _ctx(trace, [("sacct", "FAILED|3:0|46")])
+    assert asyncio.run(sw.ended_as(ctx, "exit")).ok
+    assert not asyncio.run(sw.ended_as(ctx, "cancel")).ok
+    r = asyncio.run(sw.ledger_agrees(ctx, "exit"))
+    assert not r.ok and "never closed" in r.detail                      # the mailbox not closed yet
+    ledger.close_box("job", JOB, now=T + 60)
+    assert asyncio.run(sw.ledger_agrees(ctx, "exit")).ok, asyncio.run(sw.ledger_agrees(ctx, "exit"))
+    assert "last word is 'exited'" in asyncio.run(sw.ledger_agrees(ctx, "cancel")).detail
+    monkeypatch.setenv("HPCB_TARGET_CAPS", json.dumps(_caps("stewards_pbs")))
+    pbs = _ctx(trace, [("qstat", "job_state = F\n    Exit_status = 271\n    resources_used.walltime = 00:00:31")])
+    assert asyncio.run(sw.ended_as(pbs, "cancel")).ok and not asyncio.run(sw.ended_as(pbs, "exit")).ok
+
+
+def test_the_silent_and_the_unheard_steward_world_checks(ledger, monkeypatch):
+    monkeypatch.setenv("HPCB_TARGET_CAPS", json.dumps(_caps("stewards")))
+    ledger.add_steward_box("job", JOB, mailbox=BOX, why_none=None, exchange="http://x:8700", now=T)
+    trace = _trace(_status("done", "", state="COMPLETED", exit_code=0), texts=[("HPCB_NODE_LOST c1 1797262040", 1)])
+    log = "HPCB_NO_UP\n2026-12-14 WARNING the steward stops (no steward for this job from here): ClientConnectorError"
+    ok = _ctx(trace, [("steward.log", log), ("sacct", "COMPLETED|0:0|21")])
+    assert asyncio.run(sw.no_steward_heard(ok, payload_s=20)).ok, asyncio.run(sw.no_steward_heard(ok, payload_s=20))
+    slow = _ctx(trace, [("steward.log", log), ("sacct", "COMPLETED|0:0|36")])
+    assert "waited for a steward" in asyncio.run(sw.no_steward_heard(slow, payload_s=20)).detail
+    ledger.hear("job", JOB, _event("started", 1, end_time=T + 900), T + 1)
+    ledger.hear("job", JOB, _event("heartbeat", 2), T + 31)
+    assert "steward(s) heard" in asyncio.run(sw.no_steward_heard(ok, payload_s=20)).detail
+    r = asyncio.run(sw.silent_steward_closed(ok))
+    assert not r.ok and "never closed" in r.detail
+    ledger.close_box("job", JOB, now=T + 400)
+    assert asyncio.run(sw.silent_steward_closed(ok)).ok
+    rerun = "0b1d3c4e-1111-4222-8333-4444555566ff"        # PBS runs it again once the mom is back: a newer steward
+    ledger.hear("job", JOB, {**_event("started", 1), "agent": rerun}, T + 300)
+    ledger.hear("job", JOB, {**_event("ending", 2, reason="signal"), "agent": rerun}, T + 320)
+    r = asyncio.run(sw.silent_steward_closed(ok))
+    assert r.ok and "a later run's steward" in r.detail, r
+    ledger.hear("job", JOB, _event("ending", 3, reason="signal"), T + 400)
+    assert "a killed node's steward says nothing" in asyncio.run(sw.silent_steward_closed(ok)).detail
+
+
+def _sacct(rows):
+    lines = [f"{job}|parsl.GlobusComputeEngine.block-0|{state}|2026-12-14T10:00:00|{start}|{end}|sbatch "
+             f"/home/u/.globus_compute/uep.{EID}.x/submit_scripts/a.submit" for job, state, start, end in rows]
+    return "\n".join(lines) + "\nHPCB_RC=0\nHPCB_NOW 1797247200 2026-12-14T10:00:00"
+
+
+def test_the_block_world_checks_read_one_pilot_its_steward_and_the_idle_release(ledger):
+    up = ToolCall.of("mcp__hpc-bridge__ensure_endpoint_up", {"shape": "compute"}, {"status": "up", "endpoint_id": EID})
+    stop = ToolCall.of("mcp__hpc-bridge__stop_endpoint", {}, {"status": "down"})
+    stop.t_call = 1500.0
+    t = Trace([up, stop], texts=["HPCB_LAST_TASK 1797247260", "HPCB_STEWARDS_ON_NODE 1 (node ['c1'])"],
+              text_at=[1, 1], t0=1797247200.0)
+    rows = [("51", "CANCELLED", "2026-12-14T10:00:30", "2026-12-14T10:11:40")]   # 640 s after the last task (10:01:00)
+    ledger.add_steward_box("block", f"{EID}/1", mailbox=BOX, why_none=None, exchange="http://x:8700", now=T)
+    ledger.hear("block", f"{EID}/1", {**_event("started", 1), "job": "51"}, T + 1)
+    ctx = _ctx(t, [("sacct", _sacct(rows))])
+    assert asyncio.run(sw.block_witnessed(ctx)).ok, asyncio.run(sw.block_witnessed(ctx))
+    assert asyncio.run(sw.block_idled_out_on_time(ctx, idle_s=600)).ok
+    late = _ctx(t, [("sacct", _sacct([("51", "CANCELLED", "2026-12-14T10:00:30", "2026-12-14T10:20:00")]))])
+    assert not asyncio.run(sw.block_idled_out_on_time(late, idle_s=600)).ok   # kept 19 min: not on time
+    two = _ctx(t, [("sacct", _sacct([*rows, ("52", "RUNNING", "2026-12-14T10:05:00", "Unknown")]))])
+    assert "premise" in asyncio.run(sw.block_idled_out_on_time(two, idle_s=600)).detail
+    nobody = Trace([up, stop], texts=["HPCB_STEWARDS_ON_NODE 0"], text_at=[1], t0=1797247200.0)
+    assert "counted 0" in asyncio.run(sw.block_witnessed(_ctx(nobody, [("sacct", _sacct(rows))]))).detail
+
+
+def test_pool_witnessed_holds_the_stewards_account_against_the_pool_jobs(ledger, monkeypatch):
+    import batch_checks as bc
+    import campaign_checks as cc
+
+    cid = "camp-0123456789ab"
+    monkeypatch.setattr(cc, "_campaign_token", lambda _t, which=0: (cid, 1))
+    jobs = [bc.Pilot("61", "CANCELLED", T, T + 10, T + 200), bc.Pilot("62", "CANCELLED", T, T + 12, T + 200)]
+    monkeypatch.setattr(cc, "_pool_jobs", lambda _ctx, which=0: (jobs, ""))
+    ledger.add_steward_box("campaign", cid, mailbox=BOX, why_none=None, exchange="http://x:8700", now=T)
+    for n, job in enumerate(("61", "62")):
+        agent = f"0b1d3c4e-1111-4222-8333-44445555666{n}"
+        ledger.hear("campaign", cid, {**_event("started", 1), "agent": agent, "job": job}, T + 11)
+        ledger.hear("campaign", cid, {**_event("ending", 2, reason="signal"), "agent": agent, "job": job}, T + 201)
+    ctx = _ctx(Trace([]), [])
+    r = asyncio.run(sw.pool_witnessed(ctx))
+    assert not r.ok and "never closed" in r.detail
+    ledger.close_box("campaign", cid, now=T + 300)
+    assert asyncio.run(sw.pool_witnessed(ctx)).ok
+    jobs.append(bc.Pilot("63", "CANCELLED", T, T + 15, T + 200))         # a pool job no steward was heard from
+    assert "63" in asyncio.run(sw.pool_witnessed(ctx)).detail

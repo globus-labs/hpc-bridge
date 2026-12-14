@@ -1,0 +1,21 @@
+# `stewards` = the `default` cluster where a job's or a block's STEWARD can report (vault `Planned/Stewards.md` §11
+# "Fake cluster"; the node program's steward role, hpc_bridge.counterpart `--role steward`):
+#   * the EXCHANGE: `exchange = "academy"` makes run_smoke.sh start Academy's own exchange server for each cell, as
+#     `aurora` declares it (fakecluster/academy-exchange.toml: no auth, so no exchange token and no extra consent);
+#     the server and every steward reach it as HPC_BRIDGE_EXCHANGE_URL / counterpart.json;
+#   * stewards ON: `stewards = "on"` gives the cell's hpc-bridge server HPC_BRIDGE_STEWARDS=1 (harness/run.py
+#     `_scenario_server_env`), so any `default` cell run on this profile runs with the flag on too;
+#   * the node program's venv (academy-py 1.0.0) is built on the login node from PyPI at the first placement of a stack,
+#     as on a real facility (node_install.install_cmd).
+# What its Slurm does with a steward (default's slurm.conf: proctrack/linuxproc, KillWait=30, no cgroups; measured
+# 2026-12-14): a plain `scancel` sends SIGTERM to every process of the job first and SIGKILL only KillWait later, so a
+# steward reports an `ending` (reason `signal`) on a cancel — NOT Anvil's behaviour (proctrack/cgroup: the batch step
+# killed at once, no `ending`); a walltime is SIGTERM ~17 s past the limit (slurmctld's periodic check), then KillWait.
+# `docker kill` of a compute node leaves its job RUNNING in Slurm for minutes (SlurmdTimeout=300).
+name = "stewards"
+description = "default + an Academy exchange per cell and stewards on (HPC_BRIDGE_STEWARDS=1): the steward cells"
+base = "default"
+
+[capabilities]
+exchange = "academy"          # run_smoke.sh starts Academy's exchange server for each cell (the steward cells REQUIRE it)
+stewards = "on"               # the cell's server runs with HPC_BRIDGE_STEWARDS=1 (harness/run.py)

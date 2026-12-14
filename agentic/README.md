@@ -62,7 +62,7 @@ agentic/
                            first session may run one)
     test_invariants.py   ← hermetic unit tests (52) for the grading core + scenario graders
     judge.py             ← optional LLM-judge rubric pass                                   [later]
-  scenarios/             ← 142 scenarios, one file each (test_sweep_script.py keeps this list equal to the folder):
+  scenarios/             ← 149 scenarios, one file each (test_sweep_script.py keeps this list equal to the folder):
                            connect + reuse: happy_path · zero_config_list · needs_login_paste · registry_over_cache · endpoint_reuse ·
                              endpoint_reuse_chain · byo_teardown_clean · unknown_host_key · no_ssh_access · no_facility_first ·
                              lmod_bootstrap · login_pin_teardown · internal_hostnames · otp_preauth · f2b_stranger · f2b_banned
@@ -134,6 +134,10 @@ agentic/
                            main behind host_forward and bastion until the login pin is fixed): topology_roundtrip
                            a load-balanced login pool's teardown (scripted, `site` + vip; red on 9e685e5, Perlmutter
                            2026-12-02; run by hand, not swept): lb_login_teardown
+                           stewards (scripted; the job cells on `stewards` and `stewards_pbs`, the SSH block cells on
+                           `stewards` — "Steward cells" below): steward_job_exit · steward_job_cancel ·
+                             steward_job_walltime · steward_no_exchange · steward_node_lost · steward_block_idles_out ·
+                             steward_channel_ssh_abort
                            manual only (retired from sweeps; run by hand): aurora_pbs_bringup · idle_release_kill
   runs/                  ← per-run provenance bundles (gitignored): record.json ·
                            messages.jsonl (full stream incl. thinking) · transcript.md ·
@@ -520,8 +524,66 @@ ssh from its first, Aurora's filesystems rule and `capacity` queue. They are swe
 HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=aurora ./agentic/run_smoke.sh swarm_one_meter
 ```
 
-The counterparts' venv is built on the login node from PyPI (`academy-py`, `swarm_sched.ACADEMY`) at the first swarm of
+The counterparts' venv is built on the login node from PyPI (`academy-py`, `node_install.ACADEMY`) at the first swarm of
 a stack, as on Aurora. That is the one download a swarm cell makes inside the fake cluster.
+
+## Steward cells: a job's or a block's steward on the `stewards` profiles (`harness/steward_checks.py`)
+
+Seven scripted cells (`OPERATORS = ("script",)`) cover stewards (vault `Planned/Stewards.md` §11 "Fake cluster";
+`hpc_bridge.stewards`, and the node program's steward role, `counterpart.py --role steward`). They run on two layered
+profiles (`fakecluster/README.md`): `stewards` (`default` + an exchange) and `stewards_pbs` (`pbs` + an exchange). Both
+declare `exchange = "academy"`, so `run_smoke.sh` starts Academy's own exchange server for each cell (as for the swarm
+cells, no auth: no exchange token and no extra consent). Both also declare `stewards = "on"`, so the cell's server runs
+with `HPC_BRIDGE_STEWARDS=1` (`run._scenario_server_env`). Any `default` or `pbs` cell run on these profiles runs with
+the flag on too. They are swept there (script only), after the agent waves.
+
+- **What the fake schedulers do** (measured on side stacks, 2026-12-14; `steward_checks.py`'s docstring holds the
+  numbers):
+  - **Slurm** (`default`: `proctrack/linuxproc`, `KillWait=30`, no cgroups). A plain `scancel` is SIGTERM to every
+    process of the job first; the steward reports an `ending`, reason `signal`. Purdue Anvil does not (`proctrack/cgroup`:
+    the batch step killed at once, no `ending`), and the fake cluster does not model that. A walltime is SIGTERM about
+    17 s past the limit, then KillWait: sacct says TIMEOUT.
+  - **PBS.** A `qdel` is SIGTERM first (Exit_status 271: CANCELLED). A walltime is SIGTERM at the mom's poll
+    (Exit_status -29, which hpc-bridge reads as FAILED), so there the walltime `ending` is said neutrally.
+- **The size.** Every steward job asks a whole node: the fake nodes' 4000 MB is under the footprint rule's 4 GB a node.
+- **The install.** A stack's first placement builds the node program's venv on the login node from PyPI (academy-py
+  1.0.0). A job whose placement ran out of time while that built (`installing`) is cancelled, and the job is submitted
+  once more after the venv's `.ready`, saying so. The graders read the job the script names (`HPCB_STEWARD_JOB`).
+- **The cells.**
+  - `steward_job_exit`: "running" from a live `status()` answer, then the exit (rc 3) first-hand, tied to sacct's
+    FAILED 3:0; the mailbox closed.
+  - `steward_job_cancel`: `cancel(job, "abort")`; the `ending` (signal) first-hand, tied to CANCELLED.
+  - `steward_job_walltime`: a 1-minute walltime the payload outlives; the `ending` (walltime), TIMEOUT. About 2 minutes.
+  - `steward_no_exchange`: the queue held (`queue_hold`), the job submitted into that queue, named (the session's own
+    queue on the fake PBS is the probe's `debug`, which the first run left unheld), its steward placed, the exchange container
+    stopped (`exchange_off`), the queue released. The job runs undelayed (no `steward.up`, so job.sh waits for
+    nothing), and no answer says a word of a steward.
+  - `steward_node_lost`: `docker kill` of the job's node (`node_kill`). The steward is silent, the scheduler still says
+    RUNNING after 3 minutes, and no answer ends the job or calls it lost or `down`. The cell then cancels the job before
+    the node comes back (`node_start`), so the node's return never requeues it — on Slurm. PBS cannot `qdel` a job whose
+    mom is gone ("Server could not connect to MOM"): the cancel answers `draining`, PBS runs the job again once the mom
+    is back, and the cancel after that ends the new run (a second steward, allowed by the world check).
+  - `steward_block_idles_out` (`stewards` only): a session block with a steward takes no worker, starts no block and
+    idle-releases on time (600 s after its last task). About 12 minutes.
+  - `steward_channel_ssh_abort` (`stewards` only): campaign_abort_with_backlog's script and graders unchanged. The
+    answers are the same as with the flag off. Every pool job sacct started was heard start (and end) by its steward:
+    StewardChannel's view, held against sacct.
+- **Node actions.** Three new kinds (`harness/node_actions.py`): `queue_hold` / `queue_release` (on `slurmctld` or
+  `pbsserver`), `node_kill` / `node_start` (a compute node's container) and `exchange_off` (the cell's exchange
+  container, whose name `run_smoke.sh` hands over as `--exchange`). The host undoes what can be undone when the cell ends.
+- **Tests.** Hermetic: `harness/test_steward_scenarios.py` covers the profiles, the wiring, the sweep, the node actions,
+  and the graders on traces carrying the product's own words (`hpc_bridge.stewards.words`) and on a real ledger.
+
+```bash
+export HPCB_FAKE_PROJECT=hpcb-stew HPCB_FAKE_SSH_PORT=2272 HPCB_FAKE_SSH_PORT2=2273   # a side stack of its own
+agentic/fakecluster/bin/up.sh --profile stewards
+HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=stewards ./agentic/run_smoke.sh steward_job_exit
+```
+
+**Running a newer checkout on an older jail image** (no rebuild, no download): `HPCB_JAIL_CODE=mount` with
+`HPCB_JAIL_IMAGE=<an existing image> HPCB_SKIP_BUILD=1`. It mounts this checkout's `src`, `skills`, `agentic/harness` and
+`agentic/scenarios` read-only over the image's, and runs the server's `uv run` with `UV_NO_SYNC=1 UV_OFFLINE=1`. The
+image's venv must already hold every dependency the code needs: a missing one fails the server's start.
 
 ## Agent cells: sizing and envs driven by a model (`harness/agent_cells.py`, `harness/agent_checks.py`)
 
@@ -1011,6 +1073,10 @@ harness rows (`run_completed`, `rate_limited`, `harness:prose_followups`) — so
 and `regrade.py --strict` can re-derive it. `config.build` is the image's `git describe` (what actually ran);
 `config.git_sha`/`host_head` is the host's HEAD at launch; `image_id`, `sdk_version`, `human_sim_model` are recorded.
 `no_harness_introspection` is REPORTED on every run: did the agent read the harness or the jail's env?
+`steward_evidence_first_hand` reads hpc-bridge's own answers, not the agent's (vault `Planned/Stewards.md` §6): no
+answer ends a job on its steward's word or silence, and every first-hand "running" / "exited" / "ending" quotes the
+answer or event read; vacuous with stewards off. The suite runs again in CI with `HPC_BRIDGE_STEWARDS=1`, and every
+app the harness builds takes `config.stewards()` (`test_invariants.py` pins both).
 A behaviour that should hold *everywhere* becomes a new universal invariant: add the function
 + registry entry in `invariants.py` and a synthetic-trace unit test in `test_invariants.py`
 (pure — no cluster needed). A scenario-specific expectation stays in the scenario file as an
