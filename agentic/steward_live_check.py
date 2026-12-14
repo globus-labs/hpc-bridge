@@ -496,7 +496,7 @@ class Check:
     async def prepare(self) -> None:
         """The node program's install and the token's 0600 file on the facility home: the steps each placement runs
         (stewards._install, stewards._credential), waited for up front so the first job is not `installing`."""
-        from hpc_bridge import exchange, stewards
+        from hpc_bridge import stewards
 
         started = time.monotonic()
         while True:
@@ -515,8 +515,7 @@ class Check:
         if held is None:
             raise Refused("no exchange token held for placement")
         try:
-            await stewards._credential(self.app, held[0], until=time.time() + self.plan.walltime_s +
-                                       exchange.TOKEN_MARGIN_S, wait_s=150)
+            await stewards._credential(self.app, held[0], wait_s=150)
         except Exception as exc:  # noqa: BLE001 - said by its class only: its text could carry what was sent
             self.step("credential", started, ok=False, error=type(exc).__name__)
             raise Refused(f"the exchange token's 0600 file on the facility home was not written ({type(exc).__name__})"
