@@ -590,14 +590,17 @@ image's venv must already hold every dependency the code needs: a missing one fa
 on the layered profile `stewards_pbs_mep` (`pbs_mep` + an exchange + stewards on; it needs what `pbs_mep` needs:
 `HPCB_MEP_EMAIL` and the owner's Globus login). The profile builds the node program's venv on the mapped account's home
 from the login node at boot (`setup.d/login-stewards.sh`), and its catalog says its queues hand out whole nodes, as
-Polaris's do (so the footprint rule places a steward). The cell: with the session's queue held (a check of ours queued),
-`stop_endpoint` sends no `end()` (NO CANCEL WAS ISSUED); with the queue released, the same terms again (the session's
-steward key: the same user endpoint and block), its steward's `steward.up` read by a command on the block, then
-`stop_endpoint` — drained, `end()` accepted, the answer leading with CANCELLED BY ITS STEWARD and naming the job — and 90
-s with no block of the mapped account queued or running. Run end to end on a side stack (2026-12-14, this checkout
-mounted on `hpc-bridge-agentic-stopask`): RESULT OK — `not_drained_no_end`, `drained_end_named`,
-`steward_evidence_first_hand`, `world:steward_ended_no_relaunch` (job `1.pbsserver` ended by its steward, nothing
-relaunched).
+Polaris's do (so the footprint rule places a steward). The cell, leg 1: the block up and its steward registered for the
+job (`steward.up`, read by a command on the block), then a command of ours freezes the block's worker pool and a checked
+`ensure_endpoint_up` leaves a check of ours queued — `stop_endpoint` sends no `end()` (NO CANCEL WAS ISSUED, naming the
+queued check), and once the pool thaws the same terms again find the SAME job up (nothing ended it); leg 2, drained:
+its steward registered, `stop_endpoint` — `end()` accepted, the answer leading with END ACCEPTED BY ITS STEWARD and
+naming the job first-hand — and 90 s with no block of the mapped account queued or running. Run it once per freshly
+booted stack (each cell has its own exchange; a second run finds the first's install, and its exchange, on the home).
+Run end to end on a freshly booted side stack (2026-12-14, review round 1, this checkout mounted on
+`hpc-bridge-agentic-stopask`): RESULT OK — `not_drained_no_end`, `drained_end_named`, `steward_evidence_first_hand`,
+`scope_floor`, `world:steward_ended_no_relaunch` (job `0.pbsserver`: stop 1 sent no `end()` and the job was up again for
+leg 2; then its steward accepted `end()`, and nothing was relaunched).
 
 ```bash
 agentic/fakecluster/bin/up.sh --profile stewards_pbs_mep
