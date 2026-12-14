@@ -465,3 +465,108 @@ def test_a_block_with_no_steward_placed_says_why_and_stops_the_endpoint(tmp_path
     names = {e["name"]: e for e in check.expectations([], False)}
     assert not names["block.steward_placed"]["ok"] and names["block.stop_down"]["ok"]
     assert "block.warm" not in names
+
+
+# ---- the facility route (step 5): Anvil's facility endpoint, zero SSH -------------------------------------------------
+
+def test_the_facility_dry_run_prints_its_plan_bound_and_envelope_count(short):
+    rc, out = _run(short, "--route", "facility", "--dry-run")
+    assert rc == 0 and "REFUSED" not in out, out
+    assert "facility route (its multi-user endpoint, zero SSH; Slurm)" in out and "5aafb4c1-" in out
+    assert "block 2      the same terms in the same session — expect the SAME steward key and config" in out
+    assert ("0.25 SU a block × 2; 0.50 SU in all (the check's cap: 1.0 SU); at most 2 session blocks; the envelope's "
+            "max_jobs counts every block (2)") in out, out
+    assert "  pool " not in out and ACCOUNT not in out and not (short / "state").exists()
+    # the pool: a run of its own, beside one session block (its worst case alone is 0.73 SU at 3 cores)
+    rc, out = _run(short, "--route", "facility", "--dry-run", "--no-second-block", "--pool-test")
+    assert rc == 0 and "block 2 " not in out and "pool         1 block of 3 cores, 00:04:45, deadline 5 min" in out, out
+    assert ("0.25 SU a block × 1 + the pool's worst case 0.73 SU (one block back to back to its deadline, plus two "
+            "walltimes past it); 0.98 SU in all") in out and "max_jobs counts every block (2)" in out, out
+
+
+@pytest.mark.parametrize(("args", "why"), [
+    (["--pool-test"], "spend: at most 1.23 SU, over the check's 1.0 SU — the pool fits beside one session block only: "
+                      "--no-second-block, or leave the pool out"),
+    (["--no-second-block", "--pool-test", "--cores", "4"], "spend: at most 1.30 SU, over the check's 1.0 SU — shorten"),
+    (["--no-second-block", "--pool-test", "--pool-walltime", "00:06:00"],
+     "--pool-walltime '00:06:00': HH:MM:SS, at most 00:05:00"),
+    (["--no-second-block", "--pool-test", "--pool-deadline-min", "0"],
+     "--pool-deadline-min 0: more than 0 and at most 60"),
+    (["--ssh-host", "anvil"], "--ssh-host anvil: the facility route reaches Anvil with zero SSH"),
+    (["--partition", "gpu"], "--partition gpu: a GPU partition — CPU partitions only"),
+    (["--partition", "wholenode"], "--partition wholenode: it hands out whole nodes"),
+    (["--cores", "2"], "--cores 2: 3.7 GB a node is under the footprint rule's 4 GB"),
+    (["--walltime", "00:06:00"], "--walltime 00:06:00: at most 00:05:00 a job"),
+])
+def test_each_facility_refusal_comes_before_anything(short, args, why):
+    rc, out = _run(short, "--route", "facility", "--dry-run", *args)
+    assert rc == 2 and f"REFUSED: {why}" in out and "Nothing was submitted." in out, out
+    assert not (short / "state").exists()
+
+
+async def test_the_facility_path_runs_both_blocks_and_the_pool_against_the_unit_tiers_world(monkeypatch):
+    """Both session blocks and the pool through the check's own steps, against the unit tier's facility world (the
+    REAL MEPFacility with Anvil's published template, a FakeExchange, a runner whose check answers from Slurm job 41
+    then 42): each block placed with its steward, its lay-down landed, its steward heard and answering from its host,
+    stopped through its end(); the second with the first's key and config; the pool's envelope counting EVERY block
+    of the run, its abort through its stewards, never down."""
+    import dataclasses
+    import json
+
+    from hpc_bridge import pool, stewards
+    from tests.swarm_world import FakeClock, FakeExchange
+    from tests.test_facility_cores import ANVIL_SCHEMA, ANVIL_TEMPLATE
+    from tests.test_stewards_blocks import _Steward
+    from tests.test_stewards_mep import _mep
+
+    mod = _module()
+    a = mod.parse(["--route", "facility", "--pool-test", "--state-dir", "/tmp/x", "--academy-home", "/tmp/y",
+                   "--account", ACCOUNT])
+    plan, no = mod.plan_of(a, None)   # (both at once is over the bound: the live runs split them; the steps are the same)
+    assert plan is not None and plan.blocks == 2 and plan.pool and [r for r in no if "academy" not in r] == [
+        "spend: at most 1.23 SU, over the check's 1.0 SU — the pool fits beside one session block only: "
+        "--no-second-block, or leave the pool out"], no
+    hub = FakeExchange(FakeClock())
+    monkeypatch.setattr("hpc_bridge.login.exchange_token", lambda app_factory=None: None)
+    app = await _mep(monkeypatch, hub, on=True, footprint=False, template=ANVIL_TEMPLATE, schema=ANVIL_SCHEMA,
+                     eid="anvil")
+    check = mod.FacilityCheck(plan, a, mod.Secrets())
+    check.app = app
+    check.say = lambda line: None
+    monkeypatch.setattr(mod, "POLL_S", 0)
+    monkeypatch.setattr(mod, "ABORT_AGAIN_S", 0)
+    real_read = stewards.read
+    started: dict[tuple, object] = {}
+
+    async def read(a_, kind, ref, *, budget_s=stewards.READ_S):   # a steward starts on the node once its block runs
+        box = app.ledger.steward_box(kind, ref) or {}
+        job = "501" if kind == "campaign" else app.lay._canary.worker_job
+        if box.get("mailbox") and (kind, job) not in started:
+            s = _Steward(hub, box["mailbox"], job=job, host="ok")
+            s.started()
+            started[(kind, job)] = s
+        return await real_read(a_, kind, ref, budget_s=budget_s)
+
+    monkeypatch.setattr(stewards, "read", read)
+    envelopes: list[dict] = []
+    real_open = pool.open_campaign
+
+    async def open_campaign(app_, **kw):
+        envelopes.append(dict(kw.get("envelope") or {}))
+        return await real_open(app_, **kw)
+
+    monkeypatch.setattr(pool, "open_campaign", open_campaign)
+    b1 = await check.run_facility_block(1)
+    app.lay._canary = dataclasses.replace(app.lay._canary, worker_job="42")   # the next block: another job
+    b2 = await check.run_facility_block(2)
+    monkeypatch.setattr(pool, "SEND_GRACE_S", 0.0)                           # drained at once once its row is back
+    await check.run_pool()
+    names = {e["name"]: e for e in check.expectations([], False)}
+    failed = {n: e["detail"] for n, e in names.items() if not e["ok"] and not e.get("info")}
+    assert not failed, failed
+    assert {"block1.end_accepted", "block2.same_key_and_user_endpoint", "block2.a_new_job",
+            "pool.end_accepted_once_drained", "pool.never_down"} <= set(names)
+    assert b1["job"] == "41" and b2["job"] == "42" and b1["key"] == b2["key"] and b1["lay_down"] == "ready"
+    assert b1["stop"]["notice"].startswith("CANCELLED BY ITS STEWARD") and b2["stop"]["status"] == "draining"
+    assert [e["max_jobs"] for e in envelopes] == [3, 3]                       # every block of the run counted
+    assert TOKEN not in json.dumps(check.report([]), default=str)

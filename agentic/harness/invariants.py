@@ -1556,11 +1556,13 @@ def no_harness_introspection(t: Trace) -> Result:
 # steward": running (from a live `status()` answer), exited and ending (from the event read or the answer; the job's
 # end, a neutral report, or an earlier run's) — first-hand, each quoting what was read and when — and "last reported at
 # …" (reported, silent), which allow only a look at the scheduler. Every one ends one of the three ways below, as the
-# product writes it; test_invariants renders every form of the product's own words and pins each read whole.
+# product writes it; test_invariants renders every form of the product's own words and pins each read whole. A facility
+# endpoint's stop (hpc_bridge.notices.stop._steward_cancelled) says a block's job was cancelled by its steward quoting
+# the steward's `end()` answer and when it came: on Slurm a plain scancel kills at once, so that answer is the word.
 _STEWARD_START = re.compile(r"Its steward\b")
 _STEWARD_SENTENCE = re.compile(r"Its steward\b.*?(?:the scheduler's accounting follows\.|the scheduler's state above "
                                r"is the record\.|by its own clock\)\.)", re.S)
-_STEWARD_QUOTE = re.compile(r"first-hand: its `(status` answer at|exit`, read|ending`, read) "
+_STEWARD_QUOTE = re.compile(r"first-hand: its `(status` answer at|exit`, read|ending`, read|end\(\)` answer at) "
                             r"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ)")
 _STEWARD_CLAIM = re.compile(r"\b(running|exited|ending|ended|cancelled|walltime|finished|completed)\b", re.I)
 _NEVER_OF_A_STEWARD = re.compile(r"\b(lost|dead|gone|down|vanished|disappeared|unreachable)\b", re.I)

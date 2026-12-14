@@ -2520,8 +2520,9 @@ async def cancel(app: AppCtx, ident: str, mode: str = "drain") -> CancelResult:
         from . import pool
 
         for cp in led.campaigns(envelope_id=ident, states=("open", "paused", "aborting")):
-            if pool._facility_pool(cp) and pool.channel_for(app, cp) is None:
-                fac_left.append(await pool.cancel_campaign(app, cp["id"], "drain"))   # an abort cannot be done there
+            if pool._facility_pool(cp):   # `draining` final there; an abort only through its blocks' stewards
+                steward = isinstance(pool.channel_for(app, cp), pool.StewardChannel)
+                fac_left.append(await pool.cancel_campaign(app, cp["id"], mode if steward else "drain"))
                 continue
             r = await pool.cancel_campaign(app, cp["id"], mode)
             if r.status != "down":
@@ -2549,7 +2550,8 @@ async def cancel(app: AppCtx, ident: str, mode: str = "drain") -> CancelResult:
         tail += (" Its campaign(s) can still bill: " + "; ".join(_one(r) for r in camp_left)
                  + f" — call cancel('{ident}', '{mode}') again until it says down.")
     if fac_left:   # drain-only there: final, never "call again"
-        cannot = "an abort cannot be done there, so " if mode == "abort" else ""
+        cannot = "an abort cannot be done there, so " if mode == "abort" and any(r.mode != "abort" for r in fac_left) \
+            else ""
         tail += (f" Its campaign(s) on a facility endpoint are drained — {cannot}`draining` is final there (hpc-bridge "
                  "has no channel to that scheduler): " + " ".join(r.notice or r.id for r in fac_left))
     block = _admitted_block_words(app, rows) if ident.startswith("env-") else None

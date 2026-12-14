@@ -137,5 +137,7 @@ answer until the shape is warm.
   - `_forget_identity_verdicts` (a new Globus login) and a repaired endpoint drop the build runner too (review S7).
   - `_resolve_task` reads a polled command's env refusal (`TaskHandle.env`) as `run_shell` does: a command that never ran (review S9).
 
+**A facility endpoint's steward ([[stewards]] step 5).** `_fresh_block` on a facility endpoint (no login shape: no block request is drawn there) sets the config's steward key (`stewards.use_facility_block`: one per session and terms; a record of this session on the same terms taken over with its own key, whatever the flag) where no block of ours is up on the config, marking the runner stale when it changed. `_provision`, once a check passed, schedules the block's lay-down (`stewards.lay_down_soon`: one function task to the block, once per block job, never awaited under the lock).
+
 ## See also
 [[server]] · [[context]] · [[config]] · [[cost]] · [[notices]] · [[lifecycle]] · [[runner]]

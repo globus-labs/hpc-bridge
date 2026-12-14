@@ -821,13 +821,17 @@ def test_steward_is_a_role_with_its_own_arguments():
     assert role == "steward" and counterpart.ROLES[role] is counterpart.run_steward
     assert counterpart.parse_steward_args(rest) == {
         "mailbox": MAILBOX, "record": "job-0123456789ab", "dir": "/x/jobs/job-0123456789ab", "walltime_s": 300.0,
-        "payload": True, "t0": 1800000000.123456789, "hb_s": 30.0}
+        "payload": True, "t0": 1800000000.123456789, "hb_s": 30.0, "cred_wait_s": 0.0}
     block = counterpart.parse_steward_args(["--mailbox", MAILBOX, "--record", "blk-0123", "--walltime-s", "7200",
                                             "--dir", "/h/.hpc-bridge/counterpart/jobs/4242", "--hb-s", "10"])
     assert block["payload"] is False and block["t0"] is None and block["hb_s"] == 10.0
+    assert block["cred_wait_s"] == 0.0   # read once, as before: only a facility block's steward waits for its credential
+    waits = counterpart.parse_steward_args(["--mailbox", MAILBOX, "--record", "blk-0123", "--walltime-s", "300",
+                                            "--cred-wait-s", "300", "--dir", "/h/.hpc-bridge/counterpart/jobs/4242"])
+    assert waits["cred_wait_s"] == 300.0
     # a BSD date leaves %N as it is: the start still reads, to the second; nonsense reads as none
     assert counterpart.parse_steward_args([*rest, "--t0", "1800000000.N"])["t0"] == 1800000000.0
     assert counterpart.parse_steward_args([*rest, "--t0", "soon"])["t0"] is None
-    for bad in (["--mailbox", "not-a-uuid"], ["--hb-s", "0"], ["--walltime-s", "-1"]):
+    for bad in (["--mailbox", "not-a-uuid"], ["--hb-s", "0"], ["--walltime-s", "-1"], ["--cred-wait-s", "-5"]):
         with pytest.raises(SystemExit):
             counterpart.parse_steward_args([*rest, *bad])

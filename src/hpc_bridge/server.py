@@ -1844,7 +1844,16 @@ async def _stop_mep(app: AppCtx, eid: str | None) -> EndpointStatus:
     locked step, before the shape goes: `warmth._leave_block`), the latest it can bill until, and the user's own
     command to end it now — remembering it (`app.left_blocks`) so a second stop, or a stop after a reconnect, still
     names it. `draining` here is TERMINAL: re-polling stop will never yield `down`. `eid` None: nothing is bound any
-    more (a detach), but blocks it left may still bill."""
+    more (a detach), but blocks it left may still bill.
+
+    A steward in the block (hpc_bridge.stewards; vault Planned/Stewards.md §9, step 5) is the one cancel there is:
+    with stewards on, once nothing of ours can still be queued on the block's user endpoint (`_facility_drained`: a
+    queued task makes a replacement block, A4), `end()` goes to its current steward — off the lock, after the shape is
+    dropped, within stewards.STOP_READ_S + STOP_END_S. An `end()` accepted is the block's own cancel (on Slurm a plain
+    scancel kills at once, so its answer is the first-hand word): the answer names that block as cancelled by its
+    steward, in place of the user's own command, and only that block. The answer stays `draining`, never `down` (§13
+    Q4: what a steward says never closes anything). No steward, or no drain: the answer of today, word for word."""
+    refs: list[str] = []
     async with app.lock:  # look and drop in ONE step: no dispatch can be counted in between
         lost, current = "", None
         batch.pause_all(app, "stop_endpoint was called: admission stops before anything is released")
@@ -1855,11 +1864,44 @@ async def _stop_mep(app: AppCtx, eid: str | None) -> EndpointStatus:
             lost = _lost_note(app, op="stop")
             rt = app.shapes.get(DEFAULT_SHAPE)
             current = warmth._leave_block(app, DEFAULT_SHAPE, rt, how="stop") if rt is not None else None
+            if app.stewards and rt is not None and _facility_drained(app, eid, current, lost):
+                ref = stewards.facility_box(app, eid, rt.user_endpoint_config)
+                refs += [ref] if ref is not None else []
             warmth._drop_compute_shape_locked(app)  # its spend stays in the session total (app.released_spend)
-        out = _left_blocks_status(app, eid, current, lost, op="stop")
-        if (unknown_batch := batch.unknown_note(app)) is not None:  # a batch submit the service may have queued
-            out.notice = f"{out.notice or ''} Also: {unknown_batch}.".strip()
+        out = _mep_stop_answer(app, eid, current, lost)
+    if not refs:
         return out
+    ended = await stewards.end_facility(app, refs, budget_s=stewards.STOP_READ_S + stewards.STOP_END_S)
+    if not ended:
+        return out
+    async with app.lock:
+        return _mep_stop_answer(app, eid, current, lost, ended=ended)
+
+
+def _mep_stop_answer(app: AppCtx, eid: str | None, current: LeftBlock | None, lost: str, *,
+                     ended: dict[str, tuple[str, float]] | None = None) -> EndpointStatus:
+    """`_stop_mep`'s answer (`draining`, final): what is left billing, and — `ended` — the jobs a steward's `end()` was
+    accepted for. Callers hold app.lock."""
+    out = _left_blocks_status(app, eid, current, lost, op="stop", ended=ended)
+    if (unknown_batch := batch.unknown_note(app)) is not None:  # a batch submit the service may have queued
+        out.notice = f"{out.notice or ''} Also: {unknown_batch}.".strip()
+    return out
+
+
+def _facility_drained(app: AppCtx, eid: str, current: LeftBlock | None, lost: str) -> bool:
+    """Nothing of ours can still be queued on the facility block this stop leaves, by what this process knows (our own
+    work on it refused the stop before this): the block left is a block (not a check of ours still queued, not a submit
+    that may have queued a job, #212), with no check of ours queued beside it, nor beside any block left earlier on the
+    endpoint; no task presumed lost (`lost`: one may only be queued); no batch submit of unknown fate; and the block's
+    lay-down task answered (stewards.lay_down_done). The drain a steward's `end()` waits for: a queued task makes a
+    replacement block within a minute (A4). Callers hold app.lock."""
+    if current is None or current.kind != "block" or current.check_queued or current.held or lost:
+        return False
+    if batch.unknown_note(app) is not None:
+        return False
+    if any(b.kind != "block" or b.check_queued or b.held for b in warmth._prune_left(app) if b.endpoint_id == eid):
+        return False
+    return stewards.lay_down_done(app, eid, current.job)
 
 
 def _left_blocks_here(app: AppCtx, eid: str | None, current: LeftBlock | None) -> list[LeftBlock]:
@@ -1871,9 +1913,11 @@ def _left_blocks_here(app: AppCtx, eid: str | None, current: LeftBlock | None) -
 
 
 def _left_blocks_status(app: AppCtx, eid: str | None, current: LeftBlock | None, lost: str, *,
-                        op: Literal["stop", "detach"]) -> EndpointStatus:
+                        op: Literal["stop", "detach"],
+                        ended: dict[str, tuple[str, float]] | None = None) -> EndpointStatus:
     """The answer of a facility-endpoint stop (`draining`, final) or detach (`down` — for OUR state only): no cancel was
-    issued, and the notice and fields say what is left billing (#178). Callers hold app.lock."""
+    issued by hpc-bridge, and the notice and fields say what is left billing (#178) — `ended`: the jobs a steward's
+    `end()` was accepted for, named so. Callers hold app.lock."""
     now = time.monotonic()
     blocks = _left_blocks_here(app, eid, current)
     return EndpointStatus(
@@ -1882,7 +1926,7 @@ def _left_blocks_status(app: AppCtx, eid: str | None, current: LeftBlock | None,
         endpoint_id=eid,
         block_job_id=_left_job(blocks, now),
         spend_stopped=_left_spend_stopped(blocks, now),
-        notice=_no_cancel_notice(app, blocks, now, current=current, lost=lost, op=op),
+        notice=_no_cancel_notice(app, blocks, now, current=current, lost=lost, op=op, ended=ended),
     )
 
 

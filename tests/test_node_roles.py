@@ -241,7 +241,8 @@ async def test_the_credential_goes_as_main_sent_it(monkeypatch):
     monkeypatch.setattr(warmth, "_runner_for", lambda app, shape: shapes.append(shape) or _Runner())
     await node_install.write_credential(object(), "tok-1")
     assert shapes == ["login"]
-    assert sent == [(counterpart.write_secret, (".hpc-bridge/counterpart/credential", "tok-1")), ("waited", 120)]
+    # its expiry rides beside it (None: not known here, so an older credential.exp goes — a steward then tries it)
+    assert sent == [(counterpart.write_secret, (".hpc-bridge/counterpart/credential", "tok-1", None)), ("waited", 120)]
 
 
 def test_counterpart_json_holds_the_exchange_and_the_facilitys_node_proxy():

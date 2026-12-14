@@ -1231,6 +1231,11 @@ async def _provision(
             rt.pilots = rt.pilots.without({rt.pilots.subject, job})
     if block == "warm":
         _forget_presumed(rt)
+        from . import stewards
+
+        # a facility endpoint's block with a steward: its credential and the node program's install, by one task to
+        # it once its first worker answered (scheduled, never awaited here; stewards off or no key: nothing)
+        stewards.lay_down_soon(app, shape, rt)
     if checked and block != "warm" and _job_may_exist(rt):  # its job may be queued: held, never voided (#212)
         if rt.block.may_be_queued is None and rt.last_canary is not None:
             # marked on the durable record: a later server names it and never reuses it (earlier._reusable)
@@ -2290,12 +2295,26 @@ def _fresh_block(app: AppCtx, shape: str, rt: ShapeRuntime) -> None:
     confirmation over a block already answering, or with our work on it, must not move to a new user endpoint and
     abandon that block. The runner is rebuilt for the new config. Its steward (hpc_bridge.stewards): the placement the
     call prepared before its lock (`stewards.PREPARED`) is taken here, in the same config — its key set, or none; with
-    stewards off nothing changes. Callers hold app.lock."""
-    if not (getattr(app.facility, "fresh_ueps", False) is True and _has_login_shape(app) and _billable(rt)):
+    stewards off nothing changes. Callers hold app.lock.
+
+    A facility endpoint keeps its template, so no block request is drawn there: the config is the user endpoint. Its
+    steward key (stewards.use_facility_block) is one per session and terms — a record of this session on the same terms
+    taken over with its own key (whatever the flag), else the call's prepared placement — set only where no block of
+    ours is up on the config as it is (the same guard: a key changed under a block would abandon it)."""
+    from . import stewards
+
+    if not _has_login_shape(app):
+        if (_billable(rt) and rt.block.since is None and not rt.inflight and not _live_task_handles(app, shape)
+                and rt.user_endpoint_config.get("compute")):
+            before = rt.user_endpoint_config.get(stewards.KEY)
+            stewards.use_facility_block(app, rt.user_endpoint_config)
+            if rt.user_endpoint_config.get(stewards.KEY) != before:
+                rt.runner_stale = True
+        return
+    if not (getattr(app.facility, "fresh_ueps", False) is True and _billable(rt)):
         return
     if rt.block.since is not None or rt.inflight or _live_task_handles(app, shape):
         return
-    from . import stewards
 
     # a whole number (digits only once the template renders it `| int`, whatever a config carries): the user endpoint's
     # own log names it from its start (the template's endpoint_setup line), which is how a stop finds that endpoint

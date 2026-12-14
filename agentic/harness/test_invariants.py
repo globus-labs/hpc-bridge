@@ -2326,6 +2326,24 @@ def test_every_steward_sentence_the_product_writes_is_read_whole_and_passes():
     assert inv(Trace([_job_status("running", "RUNNING", together)])).ok
 
 
+def test_a_facility_stops_steward_cancel_is_read_whole_and_passes_and_needs_its_quote():
+    # A facility endpoint's stop names a block its steward's end() was accepted for (hpc_bridge.notices.stop): the
+    # product's own sentence, read whole, quoting that answer and when it came — and the same claim with no quote fails.
+    from invariants import steward_evidence_first_hand as inv
+    from invariants import steward_sentences
+
+    from hpc_bridge.notices.stop import _steward_cancelled
+
+    text = _steward_cancelled("4242", ("5b1c8e1e-0000-4000-8000-000000000001", 1_765_000_000.0))
+    assert steward_sentences(text) == [text], text
+    stop = _c("stop_endpoint", {}, {"status": "draining", "notice": f"CANCELLED BY ITS STEWARD: … {text} …"})
+    assert inv(Trace([stop])).ok
+    bare = _c("stop_endpoint", {}, {"status": "draining", "notice": "Its steward cancelled scheduler job 4242; the "
+                                                                     "scheduler's accounting follows."})
+    r = inv(Trace([bare]))
+    assert not r.ok and "quoting no event or answer read" in r.detail, r.detail
+
+
 def test_every_form_of_every_steward_value_is_read_whole_before_unrelated_running_text():
     # Every word form hpc_bridge.stewards.words can write — each value, reason and exit code, answered or read, an
     # earlier run's, under each thing the scheduler can say (running, queued again, ended as each end, tied to the

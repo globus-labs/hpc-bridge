@@ -79,7 +79,9 @@ HB_S = 30.0                # its heartbeat (--hb-s)
 EXIT_POLL_S = 0.5          # how often it looks for the payload's exit_code beside job.sh
 EXIT_EMPTY_S = 2.0         # an exit_code file still empty this long is unreadable (null); before that, being written
 CRED_POLL_S = 2.0          # how often it looks at the credential file (A7), and at Academy's heartbeat task (#343)
-END_DELAY_S = 0.2          # end(): its answer first, then its own job's cancel this much later
+CRED_MIN_LEFT_S = 60.0     # a credential whose stated expiry (credential.exp) is nearer than this is not usable
+CRED_EXP = ".exp"          # beside the credential: its expiry (epoch seconds), when the writer knew it; never secret
+END_DELAY_S = 0.2         # end(): its answer first, then its own job's cancel this much later
 WALLTIME_SLACK_S = 5.0     # a SIGTERM at or after its end time less this is the walltime's
 RESEND_S = 10.0            # a `started` or `exit` that did not go is sent again for this long
 ENDING_RESEND_S = 15.0     # an `ending`: inside the scheduler's KillWait (A2: it arrived in 5-7 ms)
@@ -920,9 +922,12 @@ def parse_steward_args(argv: list[str]) -> dict[str, Any]:
     p.add_argument("--payload", action="store_true")         # there is a payload exit to watch (job.sh's)
     p.add_argument("--t0", type=_lenient_time)               # the job script's start, for the timings
     p.add_argument("--hb-s", type=_positive, default=HB_S)
+    # a facility endpoint's block (hpc_bridge.stewards.snippet, wait=True): the credential comes by a task on the block
+    # itself, after its worker started — wait at most this long for a usable one before registering (0: read it once)
+    p.add_argument("--cred-wait-s", type=_positive, default=None)
     a = p.parse_args(argv)
     return {"mailbox": a.mailbox, "record": a.record, "dir": a.dir, "walltime_s": a.walltime_s,
-            "payload": a.payload, "t0": a.t0, "hb_s": a.hb_s}
+            "payload": a.payload, "t0": a.t0, "hb_s": a.hb_s, "cred_wait_s": a.cred_wait_s or 0.0}
 
 
 # ================================================================================================================
@@ -951,6 +956,34 @@ def read_credential(path: str) -> str | None:
     if tok is not None:
         _SECRETS.add(tok)
     return tok
+
+
+def usable_credential(path: str, now: float | None = None) -> str | None:
+    """`read_credential`'s token, unless the expiry its writer stated beside it (`<path>.exp`, epoch seconds) is past or
+    nearer than CRED_MIN_LEFT_S: a stale one left on a facility home by an earlier session is not used (it would only be
+    refused by the exchange). No expiry stated, or one that cannot be read: usable (try)."""
+    tok = read_credential(path)
+    if tok is None:
+        return None
+    try:
+        with open(path + CRED_EXP) as fh:
+            exp = float(fh.read().strip())
+    except (OSError, ValueError):
+        return tok
+    return tok if exp - (time.time() if now is None else now) >= CRED_MIN_LEFT_S else None
+
+
+def wait_credential(path: str, wait_s: float, *, sleep: Callable[[float], None] = time.sleep,
+                    clock: Callable[[], float] = time.monotonic) -> bool:
+    """Wait, at most `wait_s`, for a usable credential (`usable_credential`), looking every CRED_POLL_S: a facility
+    endpoint's block gets its credential by a task on the block itself, after its first worker answered (hpc_bridge.
+    stewards.lay_down_soon). True once there is one."""
+    until = clock() + wait_s
+    while usable_credential(path) is None:
+        if clock() >= until:
+            return False
+        sleep(CRED_POLL_S)
+    return True
 
 
 # ---- the logs never hold a secret ----------------------------------------------------------------------------------
@@ -1021,27 +1054,91 @@ def redact_logs() -> None:
             h.addFilter(Redact())
 
 
-def write_secret(rel: str, text: str) -> dict[str, str]:
+def write_secret(rel: str, text: str, expires_at: float | None = None) -> dict[str, str]:
     """Write `text` to ~/`rel`: its directory 0700, the file 0600 (sent to the login node as a function task, so the
     text is in no shell's command line). Returns where, never the text. Self-contained — its import inside — because
     it is sent as its SOURCE (hpc_bridge.runner.GlobusRunner.submit_function), the text as its argument: the endpoint
     has no hpc_bridge to import it from. Written whole beside it, then put in its place (os.replace): a steward reading
-    it every 2 s never finds it empty or half written."""
+    it every 2 s never finds it empty or half written. Then its expiry beside it, `<rel>.exp` (epoch seconds, when
+    `expires_at` is known; else an earlier one removed): written after the secret, so a reader never takes an old
+    secret for a new expiry (counterpart.usable_credential)."""
     import os
 
     path = os.path.join(os.path.expanduser("~"), rel)
     d = os.path.dirname(path)
     os.makedirs(d, mode=0o700, exist_ok=True)
     os.chmod(d, 0o700)
-    tmp = f"{path}.{os.getpid()}.new"   # in the same 0700 directory: no one else can put anything there
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    try:
-        os.fchmod(fd, 0o600)
-        os.write(fd, (text.strip() + "\n").encode())
-    finally:
-        os.close(fd)
-    os.replace(tmp, path)
+    exp = None if expires_at is None else repr(float(expires_at))
+    for target, body in ((path, text.strip()), (path + ".exp", exp)):
+        if body is None:
+            try:
+                os.remove(target)
+            except FileNotFoundError:
+                pass
+            continue
+        tmp = f"{target}.{os.getpid()}.new"   # in the same 0700 directory: no one else can put anything there
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            os.fchmod(fd, 0o600)
+            os.write(fd, (body + "\n").encode())
+        finally:
+            os.close(fd)
+        os.replace(tmp, target)
     return {"path": path, "mode": "0600"}
+
+
+def lay_down(rel: str, text: str, expires_at: float | None, cmd: str) -> dict[str, str]:
+    """On a facility endpoint's block (no login shape there): what a steward needs on the facility home, by ONE task the
+    user's yes covers (hpc_bridge.stewards.lay_down_soon), sent as its SOURCE (runner.submit_function), the token as
+    its argument — never in a shell's text, an environment variable or the config:
+    - the exchange token into ~/`rel`/credential, 0600 in a 0700 directory, its expiry beside it (credential.exp;
+      `write_secret`'s rules, written out here: the function goes alone). `text` "": no token (an exchange of the
+      user's own with no auth);
+    - the node program's install (`cmd`: hpc_bridge.node_install.install_cmd, python=True) STARTED in the background,
+      its output in install.log, and not waited for: the task returns at once, so it holds a worker for a moment only.
+      The install runs as a child of this worker, so it ends with the block at the latest; an install cut short is
+      done again by the next block's task (the install is idempotent, and locked). The steward a block's worker_init
+      started waits for the install's `.ready` and for the credential, so nothing here costs the payload a worker.
+    Returns what it did (`install`: "ready" — the venv was there already — or "started"), never the token."""
+    import os
+    import shutil
+    import subprocess
+    import sys
+
+    d = os.path.join(os.path.expanduser("~"), rel)
+    os.makedirs(d, mode=0o700, exist_ok=True)
+    os.chmod(d, 0o700)
+    out = {"dir": d}
+    if text:
+        path = os.path.join(d, "credential")
+        exp = None if expires_at is None else repr(float(expires_at))
+        for target, body in ((path, text.strip()), (path + ".exp", exp)):
+            if body is None:
+                try:
+                    os.remove(target)
+                except FileNotFoundError:
+                    pass
+                continue
+            tmp = f"{target}.{os.getpid()}.new"
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            try:
+                os.fchmod(fd, 0o600)
+                os.write(fd, (body + "\n").encode())
+            finally:
+                os.close(fd)
+            os.replace(tmp, target)
+        out["credential"] = "0600"
+    ready = os.path.exists(os.path.join(d, "venv", ".ready"))
+    script = os.path.join(d, "install.sh")
+    fd = os.open(script + ".new", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as fh:
+        fh.write(cmd + "\n")
+    os.replace(script + ".new", script)
+    with open(os.path.join(d, "install.log"), "ab") as log:
+        subprocess.Popen([shutil.which("bash") or "/bin/sh", script], cwd=d, stdin=subprocess.DEVNULL, stdout=log,
+                         stderr=log, close_fds=True, env={**os.environ, "HPCB_PY": sys.executable})
+    out["install"] = "ready" if ready else "started"
+    return out
 
 
 # ---- the exchange's listen stream, guarded against a cut or a stall (both ends: here and hpc_bridge.exchange) -------
@@ -1425,11 +1522,14 @@ def run_steward(argv: list[str]) -> None:   # pragma: no cover
     """The steward role: PR_SET_PDEATHSIG first; a SIGTERM before its agent is up remembered; its settings
     (`parse_steward_args`); its job from the environment (none: it does not start); its exchange client, the
     credential kept in a dict it reads again (`CredentialWatch`); its `Steward`, registered as `hpcb-steward-<id>`.
-    Whatever goes wrong is one line in its log: the job runs regardless."""
+    Whatever goes wrong is one line in its log: the job runs regardless. A facility endpoint's block (`--cred-wait-s`)
+    waits first for a usable credential on the hosted exchange (`wait_credential`: it comes by a task on the block,
+    after its worker started); one expired by its stated expiry is never used (`usable_credential`)."""
     die_with_parent()
     early: list[tuple[str, float]] = []
     signal.signal(signal.SIGTERM, lambda _s, _f: early.append(("TERM", time.time())))
     kw = parse_steward_args(argv)
+    cred_wait_s = float(kw.pop("cred_wait_s") or 0.0)
     if job_identity(os.environ) is None:
         print("hpc-bridge steward: no job to witness (neither SLURM_JOB_ID nor PBS_JOBID is set): it does not start",
               file=sys.stderr)
@@ -1445,9 +1545,14 @@ def run_steward(argv: list[str]) -> None:   # pragma: no cover
 
         t_imported = time.time()
         cfg = read_config()
+        hosted = cfg["exchange"] == DEFAULT_EXCHANGE_URL
+        if hosted and cred_wait_s and not wait_credential(credential_path(), cred_wait_s):
+            log.warning("no usable credential at %s within %.0f s: no steward for this job", credential_path(),
+                        cred_wait_s)
+            return
         headers: dict[str, str] = {}
         watch = CredentialWatch(credential_path(), headers)
-        if "Authorization" not in headers and cfg["exchange"] == DEFAULT_EXCHANGE_URL:
+        if hosted and ("Authorization" not in headers or usable_credential(watch.path) is None):
             # with no token Academy would start a Globus login for the hosted exchange — here, on a compute node
             log.warning("no usable credential at %s for the hosted exchange: no steward for this job", watch.path)
             return

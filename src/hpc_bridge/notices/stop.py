@@ -4,6 +4,7 @@ to cancel after a REJECTED submission); on a facility endpoint, which has no can
 notice naming every block left billing and the user's own commands to end it."""
 from __future__ import annotations
 
+import time
 from collections.abc import Collection
 
 from ..context import AppCtx, LeftBlock, Rejection, SentCheck, _left_state
@@ -180,8 +181,23 @@ _UNTIL_WHY = {
 # At most this many earlier queued checks are named one by one (most recent first); the rest are counted.
 _CHECKS_NAMED = 5
 
+def _same_job(a: object, b: object) -> bool:
+    """Two names of one scheduler job: equal, or equal up to the first dot (PBS's `123.server` and `123`)."""
+    x, y = str(a or ""), str(b or "")
+    return bool(x and y) and (x == y or x.split(".")[0] == y.split(".")[0])
+
+
+def _steward_cancelled(job: str, agent_at: tuple[str, float]) -> str:
+    """A facility block's job its steward's `end()` was accepted for: first-hand, quoting that answer and when it came
+    (on Slurm a plain scancel kills at once: the steward reports nothing more). Never `down`: the scheduler's accounting
+    follows, and what is billed stays the scheduler's."""
+    at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(agent_at[1]))
+    return (f"Its steward cancelled scheduler job {job} from inside the job, on this stop's request (first-hand: its "
+            f"`end()` answer at {at}: cancelling {job}); the scheduler's accounting follows.")
+
+
 def _no_cancel_notice(app: AppCtx, blocks: list[LeftBlock], now: float, *, current: LeftBlock | None = None,
-                      lost: str = "", op: str = "stop") -> str:
+                      lost: str = "", op: str = "stop", ended: dict[str, tuple[str, float]] | None = None) -> str:
     """What a stop or detach on a facility multi-user endpoint leaves billing, said so the agent can relay it (#178).
     It LEADS with the fact that no cancel was issued, then names each block left (`blocks`: this call's own —
     `current` — first, then the ones an earlier stop, detach, reconnect or switch left): its scheduler job, the latest
@@ -189,7 +205,11 @@ def _no_cancel_notice(app: AppCtx, blocks: list[LeftBlock], now: float, *, curre
     it there — and never a check from here: run_shell or a confirmed ensure_endpoint_up after a stop is a task, which
     can keep the block alive or start a new one. This call's own block is said to be in `session_spend` to its latest
     end; an earlier one is still in it, as it was counted when it was left (a re-bind keeps the session's spend), and a
-    block a queued check may start is never counted. `op`: "stop" (draining, final) or "detach"."""
+    block a queued check may start is never counted. `op`: "stop" (draining, final) or "detach".
+
+    `ended` (a stop, hpc_bridge.stewards.end_facility): the jobs whose steward accepted `end()` → (agent, when). That
+    block alone is named as cancelled by its steward, first-hand, in place of the user's own command; the answer then
+    leads with that, since hpc-bridge still issued no cancel of its own. Everything else is said as before."""
     cancel, check, by_user = _scheduler_cmds(getattr(app.facility, "scheduler", None))
     word = queue_word(app)
     if app.worker_user:
@@ -199,12 +219,24 @@ def _no_cancel_notice(app: AppCtx, blocks: list[LeftBlock], now: float, *, curre
                 "maybe not your login name)")
     find += f" on the facility ({_PARSL_NAME_NOTE})"
     unknown_end = f"ends it with `{cancel.format(job='<id>')}`; relay both."
-    out = ["NO CANCEL WAS ISSUED: hpc-bridge has no cancel channel on a facility endpoint."]
+    ended = dict(ended or {})
+    said: set[str] = set()
+    out = [("CANCELLED BY ITS STEWARD: hpc-bridge has no cancel channel on a facility endpoint, so it issued no cancel "
+            "of its own; the block's steward cancelled its job when asked." if ended else
+            "NO CANCEL WAS ISSUED: hpc-bridge has no cancel channel on a facility endpoint.")]
     if lost:
         out.append(lost.strip())
     spend, earlier_named, checks = "", False, []
     for b in blocks:
         state, own = _left_state(b, now), b is current
+        hit = next((j for j in ended if b.kind == "block" and _same_job(j, b.job)), None)
+        if hit is not None:
+            said.add(hit)
+            out.append(_steward_cancelled(str(b.job), ended[hit]))
+            if own and b.until is not None and state != "released":   # what is counted stays as it was (R3)
+                spend = (f"session_spend counts it to {_clock_time(b.until, now, rel=False)} (an upper bound; a "
+                         "block confirmed again after a stop counts from its new confirmation).")
+            continue
         if b.kind == "held":   # #212: no block seen, and the last check's submit may have queued a job
             earlier = "" if own else f"Left by an earlier {b.how} at {_clock_time(b.left_at, now, rel=False)}: "
             earlier_named = earlier_named or not own
@@ -266,6 +298,9 @@ def _no_cancel_notice(app: AppCtx, blocks: list[LeftBlock], now: float, *, curre
                    f"{'it' if one else 'one'} started bills until its idle window passes — session_spend does not "
                    f"count it. The user finds {'it' if one else 'them'} with {find}, started after "
                    f"{'that time' if one else 'those times'}, and {unknown_end}")
+    for job, agent_at in ended.items():   # an accepted end() for a job no block left here names (its job id unknown)
+        if job not in said:
+            out.append(_steward_cancelled(job, agent_at))
     if not blocks:
         out.append("No block of ours is known to be running there.")
     probe = ("don't check from here (run_shell or a confirmed ensure_endpoint_up is a task that can keep the block "

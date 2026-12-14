@@ -64,5 +64,7 @@ The methods:
 
 **`envelope.agents`** (an added column) lists the agents whose yes covers the envelope ([[agents]]). An earlier ledger gains the tables and the column on open (the same fixture).
 
+**`boxes_to_close(kind=None, ref=None)`** ([[stewards]] step 5): a `block` mailbox closes once its record ended AND no OPEN block record's row has the same mailbox (a facility session's mailbox serves its successive blocks on the same terms, its record reopened by each); `kind`/`ref` asks for one row only, which a close does again just before it terminates anything.
+
 ## See also
 [[envs]] · [[batch]] · [[state]] · [[Batch and swarm execution]] · [[Batch spikes 2026-10-30]] · [[stewards]]
