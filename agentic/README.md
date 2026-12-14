@@ -595,12 +595,13 @@ job (`steward.up`, read by a command on the block), then a command of ours freez
 `ensure_endpoint_up` leaves a check of ours queued — `stop_endpoint` sends no `end()` (NO CANCEL WAS ISSUED, naming the
 queued check), and once the pool thaws the same terms again find the SAME job up (nothing ended it); leg 2, drained:
 its steward registered, `stop_endpoint` — `end()` accepted, the answer leading with END ACCEPTED BY ITS STEWARD and
-naming the job first-hand — and 90 s with no block of the mapped account queued or running. Run it once per freshly
-booted stack (each cell has its own exchange; a second run finds the first's install, and its exchange, on the home).
-Run end to end on a freshly booted side stack (2026-12-14, review round 1, this checkout mounted on
-`hpc-bridge-agentic-stopask`): RESULT OK — `not_drained_no_end`, `drained_end_named`, `steward_evidence_first_hand`,
-`scope_floor`, `world:steward_ended_no_relaunch` (job `0.pbsserver`: stop 1 sent no `end()` and the job was up again for
-leg 2; then its steward accepted `end()`, and nothing was relaunched).
+naming the job first-hand — and 90 s with no block of the mapped account queued or running. It runs again on one
+stack: each cell has its own exchange, and a block's steward waits for its own block's lay-down, which writes the
+run's counterpart.json first. Run end to end twice on one freshly booted side stack (2026-12-14, review round 2, this
+checkout mounted on `hpc-bridge-agentic-stopask`): RESULT OK both times — `not_drained_no_end`, `drained_end_named`,
+`steward_evidence_first_hand`, `scope_floor`, `world:steward_ended_no_relaunch` (jobs `0.pbsserver`, then
+`1.pbsserver`: stop 1 sent no `end()` and the job was up again for leg 2; then its steward accepted `end()`, and nothing
+was relaunched).
 
 ```bash
 agentic/fakecluster/bin/up.sh --profile stewards_pbs_mep

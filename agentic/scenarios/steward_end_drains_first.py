@@ -5,10 +5,11 @@ scripted. About 8 minutes.
 
     HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=stewards_pbs_mep ./agentic/run_smoke.sh steward_end_drains_first
 
-ONE RUN PER FRESHLY BOOTED STACK: each cell gets its own exchange server, and the install it lays down
-(counterpart.json, this version's marker) stays on the mapped account's home — so a second run on the same stack has
-its first block's steward start at once on the earlier run's exchange (gone: a DNS error, no steward), and leg 1's
-premise fails (`no steward registered`). Neither the pool user nor the PBS server can reach that 0700 home to reset it.
+RUNS AGAIN ON ONE STACK: each cell gets its own exchange server, and the install an earlier run laid down
+(counterpart.json naming that run's exchange) stays on the mapped account's home; a block's steward waits for ITS OWN
+block's lay-down marker (review round 2), and that lay-down writes this run's counterpart.json first — so a second run
+on the same stack registers its steward on its own exchange (round 1's version marker let it start at once on the
+earlier run's, gone: a DNS error, no steward).
 
 THE SCRIPT (the node program's venv is laid on the mapped account's facility home from the LOGIN node at the stack's
 boot — the profile's setup.d/login-stewards.sh: academy-py from PyPI there, never on a compute node — so a block's
