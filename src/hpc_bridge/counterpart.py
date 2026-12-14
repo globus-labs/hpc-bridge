@@ -500,8 +500,8 @@ def children_of(parent: int) -> list[int]:
                 continue
     else:
         try:
-            out = subprocess.run(["ps", "-A", "-o", "pid=", "-o", "ppid="], capture_output=True, text=True,
-                                 timeout=10).stdout
+            out = subprocess.run(["ps", "-A", "-o", "pid=", "-o", "ppid="], stdin=subprocess.DEVNULL,
+                                 capture_output=True, text=True, timeout=10).stdout
         except (OSError, subprocess.TimeoutExpired):
             return []
         for line in out.splitlines():
