@@ -1509,12 +1509,13 @@ def _void_candidates(app: AppCtx, shape: str, rt: ShapeRuntime, eid: str, block:
     """Every task of ours that could still start block request `hpcb_block` of `rt`'s block (`block`, the `Block` the
     probe read) — the checks the endpoint keeps, the current runner's, and the record's on disk (`rows`, as
     `_read_checks` read them: another process's, or this one's before a restart; one this process wrote and no longer
-    holds has resolved, as `_our_checks` rules; only that block request's rows are read, and one of them that cannot be
-    read, or a row whose block request cannot be read, fails closed), not known resolved — where a log-read void can
-    stand (server._void_logged_refusal, #212); None where it cannot: the runtime, endpoint or block moved on, the spend
-    is not confirmed (or a rejection or a hold already settled it), the block was ever up or its clock runs, or one of
-    those tasks is not a check with a task id and a time it was taken (a command runs the user's work; a check with no
-    id may still be on its way to the service — as `server._settle_by_evidence` rules). Callers hold app.lock."""
+    holds has resolved, as `_our_checks` rules; only that block request's rows are read, through `_row_check`, and a row
+    whose block request cannot be read may be its), not known resolved — where a log-read void can stand
+    (server._void_logged_refusal, #212); None where it cannot: the runtime, endpoint or block moved on, the spend is not
+    confirmed (or a rejection or a hold already settled it), the block was ever up or its clock runs, or one of those
+    tasks is not a check with a task id and a time it was taken (a command runs the user's work; a check with no id may
+    still be on its way to the service; one taken at a time the record does not hold readably has no age to judge — as
+    `server._settle_by_evidence` rules). Callers hold app.lock."""
     if (app.state.endpoint_id != eid or app.shapes.get(shape) is not rt or not _same_block(rt, block)
             or not _billable(rt) or not rt.spend_confirmed or held_block(rt) or rt.rejection is not None
             or block.since is not None or block.warm_confirmed_at is not None or rt.warm_since is not None):
@@ -1524,12 +1525,12 @@ def _void_candidates(app: AppCtx, shape: str, rt: ShapeRuntime, eid: str, block:
         return None
     wrote = app.persisted_checks.get(eid, (frozenset(), frozenset()))[0]
     on_disk: list[SentCheck] = []
-    for r in rows:   # only this block request's rows are read; one that cannot be read may be its: fail closed
+    for r in rows:   # only this block request's rows are read
         if r["task_id"] in wrote or r["task_id"] in app.resolved_checks or r.get("block") is None:
             continue   # (no block request: a command, or a row older than block requests — never this one's)
         b = _block_number(r.get("block"))
-        if b is None or (b == n and _unreadable_row(r)):
-            return None
+        if b is None:
+            return None   # a block request that cannot be read may be this one
         if b == n:
             on_disk.append(_row_check(r))
     found: dict[str, SentCheck] = {}
@@ -2016,8 +2017,8 @@ def _our_checks(app: AppCtx, eid: str, rt: ShapeRuntime | None,
     commands, and — after a restart or from another process — read back from disk by task id), the ones the current
     compute runner sent, and the commands on the record that no live handle holds (`_unheld_commands`: a row this
     process wrote is skipped below, so they were in none of them); and why the record on disk cannot be trusted to list
-    them all, if it cannot (it could not be read, or a row on it holds a time this process cannot read: fail closed).
-    `disk`: the record as `_read_checks` read it (off the loop). Callers hold app.lock."""
+    them all, if it cannot (it could not be read, or a submit on it can be neither looked up nor aged out: `_unplaced`
+    — fail closed). `disk`: the record as `_read_checks` read it (off the loop). Callers hold app.lock."""
     kept = app.sent_checks.setdefault(eid, [])
     current = [*_current_checks(app, rt), *_unheld_commands(app, eid)]
     known = {_check_key(c) for c in [*kept, *current]}
@@ -2027,13 +2028,12 @@ def _our_checks(app: AppCtx, eid: str, rt: ShapeRuntime | None,
         if row["task_id"] in wrote:  # this process wrote it: what it no longer holds has resolved
             continue
         if row["task_id"] not in known and row["task_id"] not in app.resolved_checks:
-            if _unreadable_row(row):
-                # never adopted: its fate cannot be judged (an id-less submit read as sent at the epoch was dropped as
-                # unsent, and the stop said `down`: review round 2 of #212 Part 2, R2-1), and left on the record, so
-                # every stop says so until teardown_endpoint — as for a record that cannot be read
-                problem = problem or "a row on it holds a time that is no finite number"
+            if _unplaced(row):
+                # never adopted (read as sent at the epoch, it was dropped as unsent and the stop said `down`), and left
+                # on the record, so every stop says so until teardown_endpoint — as for a record that cannot be read
+                problem = problem or "a submit on it has no time it was sent that hpc-bridge can read"
                 continue
-            kept.append(_row_check(row))
+            kept.append(_row_check(row))   # (a time it holds that cannot be read is not known: it is looked up)
             known.add(row["task_id"])
     if not kept:
         app.sent_checks.pop(eid, None)
@@ -2041,18 +2041,22 @@ def _our_checks(app: AppCtx, eid: str, rt: ShapeRuntime | None,
     return [*kept, *[c for c in current if _check_key(c) not in in_kept]], problem
 
 def _row_number(value: object) -> float | None:
-    """A time the record on disk holds, as a finite number, or None: the store checks only a row's task id, so a field
-    may be anything JSON holds (review round 1 of #212 Part 2: a `sent_at` that was no number raised out of the answer),
-    NaN and the infinities included (round 2, R2-2: a NaN `taken_at` made every age test False, and a check of unknown
-    age was judged lost)."""
-    if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value):
-        return float(value)
-    return None
+    """A time the record on disk holds: a finite JSON number, else None (not known). The store checks only a row's task
+    id, so a field may be anything JSON holds — a word, a numeric string, a bool, NaN, an infinity, a whole number too
+    large for a float — and reading it never raises (#212 Part 2, review rounds 1-3)."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        number = float(value)
+    except OverflowError:   # a whole number too large for a float (json reads any)
+        return None
+    return number if math.isfinite(number) else None
 
 def _row_check(row: dict) -> SentCheck:
     """A task of ours read back from the record on disk (state.SentCheckStore), as evidence: no future; its terms, its
-    block request and when its task id was first seen, as written (a time that is no number reads as not known); one
-    written at its submit, before the service answered with an id, keyed by its row (`row_key`)."""
+    block request and when its task id was first seen, as written (a time `_row_number` cannot read is not known: a
+    command with no known ceiling holds a stop with no end, a check with no known taken time is never judged by the
+    evidence); one written at its submit, before the service answered with an id, keyed by its row (`row_key`)."""
     no_id = row.get("no_id") is True
     return SentCheck(future=None, terms=(row.get("partition"), row.get("account")),
                      task_id=None if no_id else row["task_id"], row_key=row["task_id"] if no_id else None,
@@ -2061,11 +2065,11 @@ def _row_check(row: dict) -> SentCheck:
                      ceiling_at=_row_number(row.get("ceiling_at")), block=_block_number(row.get("block")),
                      taken_at=_row_number(row.get("taken_at")))
 
-def _unreadable_row(row: dict) -> bool:
-    """A row whose times are there but are no finite numbers: the record says something this process cannot read (the
-    void stands down on one of its block request, and the stop counts it as the record's problem)."""
-    return any(row.get(k) is not None and _row_number(row.get(k)) is None
-               for k in ("sent_at", "ceiling_at", "taken_at"))
+def _unplaced(row: dict) -> bool:
+    """An id-less row (a submit written before the service answered with an id) with no `sent_at` `_row_number` can
+    read — absent, null or odd: nothing can look it up, and with no time the bound that drops it (`_NO_ID_BOUND_S`)
+    cannot run either. The one row that makes the record untrusted (`_our_checks`)."""
+    return row.get("no_id") is True and _row_number(row.get("sent_at")) is None
 
 def _unresolved_count(app: AppCtx, eid: str | None, disk: tuple[list[dict], str | None]) -> int:
     """How many tasks of ours an endpoint may still hold, without asking the service: the ones kept in memory not known

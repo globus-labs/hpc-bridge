@@ -310,6 +310,16 @@ async def test_another_processs_check_on_the_record_for_the_same_request_is_judg
     assert SentCheckStore().load(EID) == []
 
 
+# --- a row on the record of checks may hold anything JSON holds (the store checks only its task id) -----------------
+# One rule (review rounds 1-3): a time that is no finite JSON number — a word, a numeric string, NaN, an infinity, a whole
+# number too large for a float — reads as unknown, and nothing raises. A row with a task id is always adopted and looked
+# up: a command with an unknown ceiling holds the stop, a finished task resolves and leaves the record, and a check
+# whose taken time is unknown is never judged by the evidence — so neither the stop nor the void settles it. Only an
+# id-less row with no usable `sent_at` (nothing can look it up, and no time can age it out) makes the record untrusted.
+
+HUGE = 10 ** 400   # json reads any whole number; float() of it overflows
+
+
 def _odd_row(request: int, fields: dict) -> dict:
     """A check another process wrote for block request `request`, `fields` replacing what it holds."""
     return {"task_id": "other-odd", "no_id": False, "partition": None, "account": None, "sent_at": time.time() - 300,
@@ -318,22 +328,22 @@ def _odd_row(request: int, fields: dict) -> dict:
 
 @needs_posix_shell
 @pytest.mark.parametrize("whose, fields, voided", [
-    ("another_request", {"sent_at": "soon"}, True),
-    ("this_request", {"sent_at": "soon"}, False),
-    ("this_request", {"taken_at": "a while ago"}, False),
-    ("unreadable_block", {"block": "12345"}, False),
-    # review round 2, R2-2 — RED on 69d9eba: json reads the NaN literal, `now - nan` is NaN, every age test is False,
-    # and the check was judged lost on an age nobody knows
-    ("this_request", {"taken_at": math.nan}, False),
-    ("this_request", {"sent_at": math.inf}, False),
-], ids=["another_requests_odd_row", "this_requests_odd_sent_at", "this_requests_odd_taken_at", "an_odd_block",
-        "this_requests_nan_taken_at", "this_requests_infinite_sent_at"])
-async def test_a_malformed_row_on_the_record_never_breaks_the_answer_and_never_voids_for_its_request(
+    ("another_request", {"sent_at": "soon"}, True),    # never read
+    ("this_request", {"sent_at": "soon"}, True),       # a time the void does not use reads as unknown: judged with ours
+    ("this_request", {"sent_at": HUGE}, True),         # (R3-1: no OverflowError)
+    ("this_request", {"ceiling_at": HUGE}, True),
+    ("this_request", {"taken_at": "a while ago"}, False),   # its age unknown: nothing can judge it
+    ("this_request", {"taken_at": math.nan}, False),        # (R2-2: `now - nan` failed every age test)
+    ("this_request", {"taken_at": HUGE}, False),            # (R3-1)
+    ("this_request", {"no_id": True}, False),               # an id-less submit: no task id to judge
+    ("unreadable_block", {"block": "12345"}, False),        # a block request that cannot be read may be this one
+], ids=["another_requests_odd_sent_at", "this_requests_odd_sent_at", "this_requests_huge_sent_at",
+        "this_requests_huge_ceiling_at", "this_requests_odd_taken_at", "this_requests_nan_taken_at",
+        "this_requests_huge_taken_at", "this_requests_id_less_row", "an_odd_block"])
+async def test_a_malformed_row_on_the_record_never_breaks_the_answer_and_voids_only_on_what_it_can_read(
         monkeypatch, tmp_path, whose, fields, voided):
-    # review round 1, item 1 — RED on 742c5f5: every row not this process's was converted before any condition, so a
-    # row whose `sent_at` is no number (the store checks only its task id) raised ValueError under app.lock out of
-    # ensure_endpoint_up. A row of another block request is never read; one of this request that cannot be read, or
-    # one whose block request cannot be read, fails closed: no void
+    # review round 1 (RED on 742c5f5: a `sent_at` that was no number raised ValueError under app.lock out of
+    # ensure_endpoint_up), round 2 (NaN), round 3 (a huge whole number raised OverflowError)
     app, runner, block, root, _ud = await _refused(monkeypatch, tmp_path)
     log = _login(monkeypatch, root, tmp_path)
     await warmth._flush_all(app)
@@ -342,49 +352,119 @@ async def test_a_malformed_row_on_the_record_never_breaks_the_answer_and_never_v
     SentCheckStore().save(EID, rows)
     res = await _ensure_endpoint_up(app)
     if voided:
-        assert res.status == "down" and "(task check-1) cannot run" in res.notice, res.notice
+        tasks = "check-1" if whose == "another_request" else "check-1, other-odd"
+        assert res.status == "down" and f"(task {tasks}) cannot run" in res.notice, res.notice
         return
     assert _LIKELY in res.notice and "evidence" not in _kinds(log)
     _still_as_before(app, res, log, runner)
 
 
-def test_a_row_read_back_with_a_sent_at_that_is_no_number_is_read_as_unknown_never_raised():
-    # (the conversion the stop shares: a stop over such a row raised the same way)
-    c = warmth._row_check({"task_id": "t-1", "sent_at": "soon", "ceiling_at": "x", "taken_at": True, "block": 8})
+def test_a_time_on_the_record_is_a_finite_number_or_unknown_and_reading_it_never_raises():
+    for odd in ("soon", "1765000000.5", True, None, math.nan, math.inf, -math.inf, HUGE, -HUGE, [1], {"t": 1}):
+        assert warmth._row_number(odd) is None, odd
+    assert warmth._row_number(1765000000) == 1765000000.0 and warmth._row_number(0.5) == 0.5
+    c = warmth._row_check({"task_id": "t-1", "sent_at": "soon", "ceiling_at": HUGE, "taken_at": math.nan, "block": 8})
     assert (c.tid, c.sent_at, c.ceiling_at, c.taken_at, c.block) == ("t-1", 0.0, None, None, 8)
-    # a time that is no finite number is none either (review round 2, R2-2)
-    odd = warmth._row_check({"task_id": "t-2", "sent_at": math.inf, "ceiling_at": -math.inf, "taken_at": math.nan})
-    assert (odd.sent_at, odd.ceiling_at, odd.taken_at) == (0.0, None, None)
-    assert warmth._unreadable_row({"task_id": "t-2", "taken_at": math.nan})
+    # only an id-less row with no usable `sent_at` is one nothing can place
+    assert warmth._unplaced({"task_id": "n-1", "no_id": True}) and warmth._unplaced(
+        {"task_id": "n-1", "no_id": True, "sent_at": "soon"})
+    assert not warmth._unplaced({"task_id": "n-1", "no_id": True, "sent_at": 1765000000.0})
+    assert not warmth._unplaced({"task_id": "t-1", "sent_at": "soon", "taken_at": math.nan})
 
 
-@pytest.mark.parametrize("row", [
-    {"task_id": "no-id-otherproc-1", "no_id": True, "sent_at": "soon"},
-    {"task_id": "no-id-otherproc-1", "no_id": True, "sent_at": "1765000000.5"},
-    {"task_id": "check-9", "no_id": False, "sent_at": 1.0, "taken_at": math.nan, "block": 7},
-], ids=["id_less_word", "id_less_numeric_string", "nan_taken_at"])
-async def test_a_stop_over_a_row_it_cannot_read_fails_closed_call_after_call(monkeypatch, row):
-    # review round 2, R2-1 — RED on 69d9eba: an id-less row (a submit written before the service answered with an id:
-    # another process's, or this one's before a restart) whose `sent_at` is no number read as sent at the epoch, so on a
-    # fresh-user-endpoint endpoint it was dropped as `unsent` and the stop said `down`, spend stopped, over a submit that
-    # may be queued. Such a row is the record's problem now, as an unreadable record is: `draining`, and it stays on
-    # the record, so the next stop says so too (until teardown_endpoint)
+def _restarted_on(monkeypatch, row: dict, client=None):
+    """A server restarted onto endpoint "fake-eid" of this plugin (fresh user endpoints), whose record holds `row` alone
+    (with the fields a row carries); `client`: what the service answers a lookup with."""
     from tests.test_server import _restarted_app, _scripted_login
 
     _settle_clock(monkeypatch, _skew(monkeypatch))
     full = {"partition": None, "account": None, "what": "check", "ceiling_at": None, "block": 7, "taken_at": None,
             **row}
     SentCheckStore().save("fake-eid", [full])
-    app = _restarted_app(monkeypatch, "fake-eid", None)
+    app = _restarted_app(monkeypatch, "fake-eid", client)
     app.facility.fresh_ueps = True             # this plugin's endpoints: an id-less row is dropped past the bound
     _scripted_login(monkeypatch)
+    return app
+
+
+def _on_record() -> list[str]:
+    return [r["task_id"] for r in SentCheckStore().load("fake-eid")]
+
+
+@pytest.mark.parametrize("row", [
+    {"task_id": "no-id-otherproc-1", "no_id": True, "sent_at": "soon"},
+    {"task_id": "no-id-otherproc-1", "no_id": True, "sent_at": "1765000000.5"},
+    {"task_id": "no-id-otherproc-1", "no_id": True, "sent_at": HUGE},
+    {"task_id": "no-id-otherproc-1", "no_id": True},
+    {"task_id": "no-id-otherproc-1", "no_id": True, "sent_at": None},
+], ids=["word", "numeric_string", "huge", "absent", "null"])
+async def test_a_stop_over_an_id_less_row_with_no_usable_sent_at_fails_closed_call_after_call(monkeypatch, row):
+    # review round 2, R2-1 — RED on 69d9eba: such a row (a submit written before the service answered with an id:
+    # another process's, or this one's before a restart) read as sent at the epoch, so on a fresh-user-endpoint
+    # endpoint it was dropped as `unsent` and the stop said `down`, spend stopped, over a submit that may be queued; an
+    # absent or null `sent_at` did the same on main (round 3, R3-2). Nothing can look it up and no time can age it out:
+    # the record is untrusted — `draining`, and the row stays, so every stop says so until teardown_endpoint
+    app = _restarted_on(monkeypatch, row)
     for _ in range(2):
         res = await _stop_endpoint(app)
         assert res.status == "draining" and res.spend_stopped is not True, (res.status, res.notice)
-        assert ("record of the checks it sent to this endpoint cannot be trusted — a row on it holds a time that is no "
-                "finite number — so a check of an earlier session may still be queued there") in res.notice
+        assert ("record of the checks it sent to this endpoint cannot be trusted — a submit on it has no time it was "
+                "sent that hpc-bridge can read — so a check of an earlier session may still be queued there"
+                ) in res.notice
         await warmth._flush_all(app)
-        assert [r["task_id"] for r in SentCheckStore().load("fake-eid")] == [row["task_id"]]
+        assert _on_record() == [row["task_id"]]
+
+
+@pytest.mark.parametrize("field", ["taken_at", "ceiling_at", "sent_at"])
+async def test_a_finished_task_whose_row_holds_an_odd_time_is_looked_up_and_lets_the_stop_say_down(monkeypatch,
+                                                                                                    field):
+    # review round 3, R3-3 — RED on 928033a: a row with a task id and one odd time was never adopted, never looked up,
+    # and every stop said `draining` until teardown. It is adopted (the time unknown), the service says it finished,
+    # and it leaves the record
+    from types import SimpleNamespace
+
+    row = {"task_id": "11111111-2222-3333-4444-555555555555", "sent_at": time.time() - 600,
+           "taken_at": time.time() - 600, field: "x"}
+    app = _restarted_on(monkeypatch, row, SimpleNamespace(get_task=lambda tid: {"pending": False, "status": "success"}))
+    res = await _stop_endpoint(app)
+    assert res.status == "down" and res.spend_stopped is True, (res.status, res.notice)
+    await warmth._flush_all(app)
+    assert _on_record() == []
+
+
+async def test_a_running_lost_command_whose_ceiling_cannot_be_read_still_holds_the_stop(monkeypatch):
+    # review round 3, R3-3b — RED on 928033a: the row was never adopted, so the stop released the block under a command
+    # the service says still runs, and blamed "a check of an earlier session". Its ceiling unknown, it holds the stop
+    # with no end, as on main: releasing would not end it (the endpoint starts another block to run it)
+    from types import SimpleNamespace
+
+    row = {"task_id": "11111111-2222-3333-4444-555555555555", "sent_at": time.time() - 60, "what": "command",
+           "ceiling_at": "x", "block": None}
+    app = _restarted_on(monkeypatch, row, SimpleNamespace(get_task=lambda tid: {"pending": True, "status": "running"}))
+    res = await _stop_endpoint(app)
+    assert res.status == "up" and res.spend_stopped is False, (res.status, res.notice)
+    assert "can't stop yet" in res.notice and "cannot be trusted" not in res.notice
+
+
+@pytest.mark.parametrize("field", ["taken_at", "sent_at", "ceiling_at"])
+async def test_a_huge_whole_number_on_a_row_never_breaks_the_stop(monkeypatch, field):
+    # review round 3, R3-1: float() of it overflowed (OverflowError, on main too); a check still queued keeps `draining`
+    row = {"task_id": "otherproc-huge", "sent_at": time.time() - 5, "taken_at": time.time() - 5, field: HUGE}
+    res = await _stop_endpoint(_restarted_on(monkeypatch, row))
+    assert res.status == "draining" and res.spend_stopped is not True, (res.status, res.notice)
+
+
+async def test_a_queued_check_whose_taken_time_is_nan_is_looked_up_never_judged_lost(monkeypatch):
+    # (round 2's NaN, at the stop: the row is adopted and looked up — still queued — and with no time it was taken the
+    # evidence is never run for it, so the stop stays `draining` on the queued check, never `down`; round 2 had made the
+    # whole record untrusted instead)
+    from types import SimpleNamespace
+
+    row = {"task_id": "check-9", "sent_at": 1.0, "taken_at": math.nan, "block": 7}
+    queued = SimpleNamespace(get_task=lambda tid: {"pending": True, "status": "waiting-for-nodes"})
+    res = await _stop_endpoint(_restarted_on(monkeypatch, row, queued))
+    assert res.status == "draining" and "(task check-9) is still queued on the endpoint" in res.notice, res.notice
+    assert "cannot be trusted" not in res.notice
 
 
 _ANSWER = "recode=1, stdout=, stderr=sbatch: error: AssocMaxSubmitJobLimit"
