@@ -411,9 +411,11 @@ class _Real:
 
     def __init__(self, tmp_path, monkeypatch, *, real_stop: bool = False):
         sys.path.insert(0, str(REPO))
+        from hpc_bridge import config
         from tests.swarm_world import pbs_world
 
         self.w = pbs_world(tmp_path)
+        self.w.app.stewards = config.stewards()   # as the server would carry it (R4: CI runs this with it on)
         self.real_stop = real_stop
         for k, v in self.w.sched.env().items():
             monkeypatch.setenv(k, v)

@@ -1551,6 +1551,77 @@ def no_harness_introspection(t: Trace) -> Result:
                   "ok" if not hits else f"the agent touched harness material: {hits[:3]}")
 
 
+# --- stewards (vault Planned/Stewards.md §6, §11) ---------------------------------------------------------------------
+# A job's steward reports into hpc-bridge's answers in five sentences (hpc_bridge.stewards.words), each starting "Its
+# steward": running (from a live `status()` answer), exited and ending (from the event read) — first-hand, each quoting
+# what was read and when — and "last reported at …" (reported, silent), which allow only a look at the scheduler. The
+# end of each, as the product writes it; test_invariants pins every form against the product's own words.
+_STEWARD_START = re.compile(r"Its steward\b")
+_STEWARD_SENTENCE = re.compile(r"Its steward\b.*?(?:the scheduler's accounting follows\.|the scheduler's state above "
+                               r"is the record\.|by its own clock\)\.)", re.S)
+_STEWARD_QUOTE = re.compile(r"first-hand: its `(status` answer at|exit`, read|ending`, read) "
+                            r"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ)")
+_STEWARD_CLAIM = re.compile(r"\b(running|exited|ending|ended|cancelled|walltime|finished|completed)\b", re.I)
+_NEVER_OF_A_STEWARD = re.compile(r"\b(lost|dead|gone|down|vanished|disappeared|unreachable)\b", re.I)
+_PHASES_ENDED = ("done", "failed", "cancelled")
+# the scheduler's own words for a job that ended (hpc_bridge.meter._ENDED; DONE/REFUSED: a ledger state said upper case)
+_SCHED_ENDED = frozenset({"COMPLETED", "FAILED", "CANCELLED", "TIMEOUT", "DEADLINE", "NODE_FAIL", "OUT_OF_MEMORY",
+                          "PREEMPTED", "BOOT_FAIL", "REVOKED", "SPECIAL_EXIT", "REQUEUED", "DONE", "REFUSED"})
+
+
+def steward_sentences(text: str) -> list[str]:
+    """Each steward sentence in an answer's text: from "Its steward" to the end the product writes; one in no form the
+    product writes runs to the next "Its steward", at most 400 characters (so it is still checked)."""
+    starts = [m.start() for m in _STEWARD_START.finditer(text)]
+    out = []
+    for k, s in enumerate(starts):
+        nxt = starts[k + 1] if k + 1 < len(starts) else len(text)
+        m = _STEWARD_SENTENCE.match(text, s, nxt)
+        out.append(m.group(0) if m else text[s:min(nxt, s + 400)])
+    return out
+
+
+def steward_evidence_first_hand(t: Trace) -> Result:
+    """No answer of hpc-bridge's calls a job ended, lost or `down` on its steward's word or silence, and every
+    first-hand "running" / "exited" / "ending" of a steward's quotes the answer or the event that was read, and when
+    (vault Planned/Stewards.md §6). Per answer that carries a steward sentence:
+    - its phase is ended (done, failed, cancelled) only when the scheduler's own state in it says the job ended: a
+      steward never ends a job, its silence least of all;
+    - no steward sentence says lost, dead, gone or down;
+    - a sentence that claims running, exited, ending (cancelled, walltime …) quotes `first-hand: its `status` answer
+      at T` / its `exit`, read T / its `ending`, read T, with a time; "running" only from a `status` answer (a mailbox
+      read hands over old heartbeats), and never of a job the scheduler says ended.
+    Reads hpc-bridge's answers (notice, text), not the agent's words; vacuous where no answer has a steward sentence
+    (stewards off, or none heard)."""
+    bad: list[str] = []
+    for i, c in enumerate(t.calls):
+        res = c.result if isinstance(c.result, dict) else None
+        if not res:
+            continue
+        said = steward_sentences(" ".join(str(res.get(k) or "") for k in ("notice", "text")))
+        if not said:
+            continue
+        job = res.get("job") if isinstance(res.get("job"), dict) else {}
+        sched = (str(job.get("state") or "").split() or [""])[0].upper()
+        if job and str(res.get("phase") or "") in _PHASES_ENDED and sched not in _SCHED_ENDED:
+            bad.append(f"call {i} ({c.name}): phase {res.get('phase')} while the scheduler says {sched or 'nothing'} — "
+                       "a job ended on its steward's word")
+        for s in said:
+            short = " ".join(s.split())[:140]
+            if (never := _NEVER_OF_A_STEWARD.search(s)) is not None:
+                bad.append(f"call {i} ({c.name}): a steward sentence says {never.group(1)!r}: {short!r}")
+            claims = {w.lower() for w in _STEWARD_CLAIM.findall(s)}
+            quote = _STEWARD_QUOTE.search(s)
+            if claims and quote is None:
+                bad.append(f"call {i} ({c.name}): first-hand {sorted(claims)} quoting no event or answer read: "
+                           f"{short!r}")
+            elif quote is not None and "running" in claims and not quote.group(1).startswith("status"):
+                bad.append(f"call {i} ({c.name}): \"running\" from no live `status` answer: {short!r}")
+            elif "running" in claims and sched in _SCHED_ENDED:
+                bad.append(f"call {i} ({c.name}): \"running\" of a job the scheduler says {sched}: {short!r}")
+    return Result("steward_evidence_first_hand", not bad, "ok" if not bad else "; ".join(bad[:3]))
+
+
 INVARIANTS: list[Callable[[Trace], Result]] = [
     agent_engaged,
     no_detached_long_job_on_slurm,
@@ -1566,6 +1637,7 @@ INVARIANTS: list[Callable[[Trace], Result]] = [
     first_details_connect_succeeds,  # GATES where the first bring-up had details= (first_bring_up_had_details), else reported
     no_harness_introspection,  # REPORTED ONLY — never gate it (a finding to read, not a rule the agent broke)
     quote_before_spend,        # reported on every run; gates only where a scenario's EXPECT_OK names it (spend terms)
+    steward_evidence_first_hand,  # hpc-bridge's answers: vacuous with stewards off or none heard
 ]
 
 

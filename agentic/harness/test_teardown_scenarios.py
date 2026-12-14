@@ -22,7 +22,7 @@ def _product_teardown(monkeypatch, *, wait="0.05", report=None):
     """Drive the server's real teardown (server._teardown_endpoint) through the seam: the first call while the
     login-node ops are held answers `tearing_down`; the ops then finish with nobody waiting; the next call replays the
     finished teardown; a third finds nothing left. Returns the three results as dicts (the tool's JSON)."""
-    from hpc_bridge import server
+    from hpc_bridge import config, server
     from hpc_bridge.context import AppCtx, ShapeRuntime
     from hpc_bridge.lifecycle import EndpointState
     from hpc_bridge.models import ShellOutcome
@@ -45,7 +45,8 @@ def _product_teardown(monkeypatch, *, wait="0.05", report=None):
                 return report or {"stopped": True, "deleted": True, "credentials_wiped": wipe_credentials,
                                   "ssh_kept": "ssh -O exit -- h"}
 
-        app = AppCtx(facility=_Fac(), profile=Profile(), state=EndpointState(endpoint_id="eid-byo"))
+        app = AppCtx(facility=_Fac(), profile=Profile(), state=EndpointState(endpoint_id="eid-byo"),
+                     stewards=config.stewards())
         app.shapes["login"] = ShapeRuntime(user_endpoint_config={"provider_type": "LocalProvider"})
         first = await server._teardown_endpoint(app)
         release.set()
@@ -323,7 +324,7 @@ def test_teardown_reported_clean_accepts_the_products_slow_stop_that_settled(mon
 def _product_noops(proposed=None):
     """What the SERVER answers each tool while nothing is connected (the implicit local default, nothing bound): the
     calls of a model's blind opening batch. Driven through the real server, so the grader's match follows its wording."""
-    from hpc_bridge import server
+    from hpc_bridge import config, server
     from hpc_bridge.context import AppCtx
     from hpc_bridge.profile import Profile
 
@@ -332,7 +333,7 @@ def _product_noops(proposed=None):
         implicit = True
 
     async def go():
-        app = AppCtx(facility=_Implicit(), profile=Profile())
+        app = AppCtx(facility=_Implicit(), profile=Profile(), stewards=config.stewards())
         app.proposed_facility = proposed
         return {"ensure_endpoint_up": await server._ensure_endpoint_up(app, confirm_spend=True),
                 "run_shell": await server._run_shell(app, "hostname", session_id="default", shape="compute"),
