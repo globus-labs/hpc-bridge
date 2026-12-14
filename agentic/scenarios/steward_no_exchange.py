@@ -5,7 +5,9 @@ step 3). Fake cluster, the `stewards` profile (or `stewards_pbs`); scripted, NOD
     HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=stewards ./agentic/run_smoke.sh steward_no_exchange
 
 THE SCRIPT: connect (BYO); hold the queue (`queue_hold`: new jobs queue, none starts); submit_job `sleep 20; echo ran`
-on a whole node with the user's yes — its steward is PLACED (a mailbox on the live exchange, its line in job.sh); stop
+on a whole node in THAT queue (named: the session's own is the probe's proposal, `debug` on the fake PBS, which the
+first PBS run left unheld — its job started at once and its steward registered), with the user's yes — its steward is
+PLACED (a mailbox on the live exchange, its line in job.sh); stop
 the cell's exchange container (`exchange_off`: the exchange gone, its name no longer resolves); release the queue — the
 job starts, and its steward cannot register; status until the job ended, and once more; stop.
 
@@ -49,8 +51,10 @@ async def SCRIPT(ops) -> str:
     await jc.connect_byo(ops)
     await sw.act(ops, acts, "queue_hold", sw.controller(), arg=sw.queue())
     try:
-        sub = await sw.submit(ops, command=COMMAND, walltime=WALLTIME)
+        sub = await sw.submit(ops, command=COMMAND, walltime=WALLTIME, partition=sw.queue())   # the held queue
         queued = await ops.call("status", id=sub.job_id)
+        if queued.get("phase") != "queued":   # it started: its steward may have registered before the exchange went
+            ops.abort(f"{sub.job_id} is {queued.get('phase')!r}, not held behind the queue: the premise is unmet")
         ops.say(f"{sub.job_id} is {queued.get('phase')!r} behind the held queue, its steward placed")
         await sw.act(ops, acts, "exchange_off", "exchange")
     finally:

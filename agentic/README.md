@@ -554,12 +554,15 @@ the flag on too. They are swept there (script only), after the agent waves.
     FAILED 3:0; the mailbox closed.
   - `steward_job_cancel`: `cancel(job, "abort")`; the `ending` (signal) first-hand, tied to CANCELLED.
   - `steward_job_walltime`: a 1-minute walltime the payload outlives; the `ending` (walltime), TIMEOUT. About 2 minutes.
-  - `steward_no_exchange`: the queue held (`queue_hold`), the job submitted (its steward placed), the exchange container
+  - `steward_no_exchange`: the queue held (`queue_hold`), the job submitted into that queue, named (the session's own
+    queue on the fake PBS is the probe's `debug`, which the first run left unheld), its steward placed, the exchange container
     stopped (`exchange_off`), the queue released. The job runs undelayed (no `steward.up`, so job.sh waits for
     nothing), and no answer says a word of a steward.
   - `steward_node_lost`: `docker kill` of the job's node (`node_kill`). The steward is silent, the scheduler still says
     RUNNING after 3 minutes, and no answer ends the job or calls it lost or `down`. The cell then cancels the job before
-    the node comes back (`node_start`), so the node's return never requeues it.
+    the node comes back (`node_start`), so the node's return never requeues it — on Slurm. PBS cannot `qdel` a job whose
+    mom is gone ("Server could not connect to MOM"): the cancel answers `draining`, PBS runs the job again once the mom
+    is back, and the cancel after that ends the new run (a second steward, allowed by the world check).
   - `steward_block_idles_out` (`stewards` only): a session block with a steward takes no worker, starts no block and
     idle-releases on time (600 s after its last task). About 12 minutes.
   - `steward_channel_ssh_abort` (`stewards` only): campaign_abort_with_backlog's script and graders unchanged. The

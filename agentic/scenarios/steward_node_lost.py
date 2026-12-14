@@ -19,8 +19,14 @@ GRADED: `steward_running_first_hand` (before the kill); `steward_silence_decides
 every answer keeps the scheduler's phase (running), at least one says the silence as facts ("Its steward last reported
 at … and nothing since by our read at …: the scheduler's state above is the record."), and the scheduler still said
 RUNNING after the watch; `steward_evidence_first_hand` (no steward word says lost, dead, gone or down, or ends the job).
-World (`world:steward_silent_closed`): its one steward was heard start on the lost node and never said an end; its box
-was closed once the scheduler said the job ended (hpc-bridge terminates the orphan mailbox).
+World (`world:steward_silent_closed`): the steward heard start on the lost node never said an end; the job's box was
+closed once the scheduler said the job ended (hpc-bridge terminates the orphan mailbox).
+
+On PBS (run 2026-12-14) the first cancel cannot take: `qdel: Server could not connect to MOM` while the node is gone, so
+cancel answers `draining`. Once the mom is back PBS runs the job again, a new steward starts with it, and the cancel
+after the node's return ends that run (its steward's `ending`, reason `signal`, is what the last answers speak of). On
+Slurm the cancel is CANCELLED in the scheduler at once; it answers `down` once the node is back and the job leaves
+COMPLETING.
 """
 from __future__ import annotations
 

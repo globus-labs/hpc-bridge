@@ -312,6 +312,11 @@ installed plugin only when that version changes); git tags mark releases.
     it the cell's exchange as `--exchange`);
   - `HPCB_JAIL_CODE=mount` runs this checkout on an older jail image with no rebuild and no download: its code mounted
     read-only, the server's `uv run` with `UV_NO_SYNC=1 UV_OFFLINE=1`.
+  - run end to end on side stacks (2026-12-14): the seven cells pass on `stewards` and the five job cells on
+    `stewards_pbs`. The runs fixed three cell expectations: a first-hand "running" can come while the answer's phase is
+    still `queued` (squeue lists the job before sacct does), so the cells read the scheduler's state; on the fake PBS
+    the session's queue is the probe's `debug`, so `steward_no_exchange` names the queue it holds; and PBS runs a killed
+    mom's job again once the mom is back (its qdel cannot reach the mom before), so a later run's steward is allowed.
 - **Queue awareness: the queue a facility keeps for short tests, and the scheduler's estimated start** (vault
   `Modules/queues.md`; `src/hpc_bridge/queues.py`, `catalog/entry.py`, `terms.py`, `notices/spend.py`, `server.py`,
   `jobs.py`, the Expanse, Delta, DeltaAI and Anvil seeds; proof `tests/test_queue_awareness.py`). Discovery first:

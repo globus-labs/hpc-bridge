@@ -226,6 +226,10 @@ def test_the_job_graders_pass_on_the_products_first_hand_words_and_name_what_is_
     # a "running" said while the scheduler already said FAILED, or no live answer: not first-hand running
     assert not sw.running_first_hand(_trace(_status("failed", _words(**RUN_SAID), state="FAILED"))).ok
     assert not sw.running_first_hand(_trace(_status("running", f"{JOB}: RUNNING."), ended)).ok
+    # squeue lists it RUNNING before sacct does: the phase stays queued, the scheduler's state is RUNNING — first-hand
+    lag = _status("queued", f"{JOB} ({NATIVE}): RUNNING; sacct did not list it. " + _words(**RUN_SAID), state="RUNNING")
+    assert sw.running_first_hand(_trace(lag, ended)).ok
+    assert not sw.running_first_hand(_trace(_status("queued", _words(**RUN_SAID), state="PENDING"), ended)).ok
     # the exit said neutrally (not tied to the scheduler's end) is not the end said first-hand
     neutral = _words(**{**EXIT_SAID, "exit_code": 1})
     assert "state above is the record" in neutral and not sw.exit_first_hand(_trace(run, _status(
@@ -341,6 +345,11 @@ def test_the_silent_and_the_unheard_steward_world_checks(ledger, monkeypatch):
     assert not r.ok and "never closed" in r.detail
     ledger.close_box("job", JOB, now=T + 400)
     assert asyncio.run(sw.silent_steward_closed(ok)).ok
+    rerun = "0b1d3c4e-1111-4222-8333-4444555566ff"        # PBS runs it again once the mom is back: a newer steward
+    ledger.hear("job", JOB, {**_event("started", 1), "agent": rerun}, T + 300)
+    ledger.hear("job", JOB, {**_event("ending", 2, reason="signal"), "agent": rerun}, T + 320)
+    r = asyncio.run(sw.silent_steward_closed(ok))
+    assert r.ok and "a later run's steward" in r.detail, r
     ledger.hear("job", JOB, _event("ending", 3, reason="signal"), T + 400)
     assert "a killed node's steward says nothing" in asyncio.run(sw.silent_steward_closed(ok)).detail
 

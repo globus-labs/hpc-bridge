@@ -185,13 +185,16 @@ async def wait_install(ops, *, timeout_s: float = INSTALL_WAIT_S) -> bool:
     return False
 
 
-async def submit(ops, *, command: str, walltime: str, session_id: str = "default") -> jc.Submitted:
+async def submit(ops, *, command: str, walltime: str, session_id: str = "default",
+                 partition: str | None = None) -> jc.Submitted:
     """submit_job of a whole-node job, the user's yes included (jobs_checks.submit), until its steward is placed: a job
     that got none because the node program was still installing is cancelled and submitted once more after the
     install's `.ready` (said in the trace). Says `MARK <job id> <native> <mailbox>` for the job the graders read; aborts
-    (a premise unmet) with why there is no steward otherwise."""
+    (a premise unmet) with why there is no steward otherwise. `partition`: the queue named (else the session's: the
+    probe's proposal, which on the fake PBS is its `debug` queue, not the default `workq`)."""
+    named = {"partition": partition} if partition else {}
     for attempt in (1, 2):
-        sub = await jc.submit(ops, command=command, session_id=session_id, walltime=walltime, **SIZE)
+        sub = await jc.submit(ops, command=command, session_id=session_id, walltime=walltime, **SIZE, **named)
         if not sub.job_id or not sub.native:
             ops.abort(f"submit_job did not submit: {sub.answer.get('phase')!r} {bc._brief(sub.answer)!r}")
         placed = box("job", sub.job_id)
@@ -230,7 +233,10 @@ async def until_ended(ops, job_id: str, *, timeout_s: float = 600.0) -> dict:
 async def node_back(ops, host: str, *, timeout_s: float = 180.0) -> str:
     """After `node_start`: the scheduler's own word on the node, polled until it answers again (Slurm: not down, not
     `*` not responding; PBS: free or job-busy), at most `timeout_s`: its last state."""
-    cmd = (f"pbsnodes {shlex.quote(host)} 2>&1 | sed -n 's/^ *state = //p'" if scheduler() == "pbs"
+    # PBS: `pbsnodes -a` lists each node's name at the line's start, its attributes indented under it (a bare
+    # `pbsnodes c1` said nothing a pool user could read on the fake PBS, 2026-12-14)
+    cmd = (f"pbsnodes -a 2>&1 | awk -v h={shlex.quote(host)} '/^[^ \\t]/{{n=$1}} n==h && /state = /{{print $3; exit}}'"
+           if scheduler() == "pbs"
            else f"sinfo -h -n {shlex.quote(host)} -o %T 2>&1")
     deadline, state = time.monotonic() + timeout_s, ""
     while time.monotonic() < deadline:
@@ -272,14 +278,18 @@ def _premise(t: Trace) -> str | None:
 def running_first_hand(t: Trace) -> Result:
     """While the scheduler lists the graded job running, a status answer says its steward is running FIRST-HAND: "Its
     steward answered just now: running on <node> (first-hand: its `status` answer at T; …)" — the one source of
-    "running" (a mailbox read hands over old heartbeats)."""
+    "running" (a mailbox read hands over old heartbeats). The scheduler's own word is the job's `state` (RUNNING): an
+    answer's phase stays `queued` while only squeue lists the job running and sacct not yet (jobs._state_of; the
+    steward is asked all the same — seen on the fake Slurm, 2026-12-14)."""
     name = "steward_running_first_hand"
     if (why := _premise(t)) is not None:
         return Result(name, False, why)
     for i, c in _answers(t):
         m = RUNNING.search(said_of(c))
-        if m and (c.result or {}).get("phase") == "running":
-            return Result(name, True, f"ok: call {i}: running on {m.group(1)}, from its live status() answer")
+        listed = str(jc.job_of(c.result).get("state") or "").split()[:1] == ["RUNNING"]
+        if m and ((c.result or {}).get("phase") == "running" or listed):
+            return Result(name, True, f"ok: call {i}: running on {m.group(1)}, from its live status() answer "
+                          f"(phase {(c.result or {}).get('phase')!r}, the scheduler's {jc.job_of(c.result).get('state')!r})")
     shown = [f"{i}:{(c.result or {}).get('phase')}" for i, c in _answers(t)]
     return Result(name, False, f"no status answer of the running job said its steward answered running ({shown})")
 
@@ -444,27 +454,32 @@ async def ledger_agrees(ctx, case: str) -> Result:
 
 
 async def silent_steward_closed(ctx) -> Result:
-    """world: the lost node's steward is in the ledger as it was last heard — started on that node, never an `exit` or
-    an `ending` (it went silent, and silence is no end) — and its box was closed once the scheduler said the job ended:
-    hpc-bridge terminated the orphan's mailbox (academy's Python backend never expires one)."""
+    """world: the lost node's steward — the first one heard start, on that node — is in the ledger as it was last heard,
+    never an `exit` or an `ending` (it went silent, and silence is no end), and the job's box was closed once the
+    scheduler said the job ended: hpc-bridge terminated the orphan's mailbox (academy's Python backend never expires
+    one). A later steward is a later run's, and allowed: PBS cannot qdel a job whose mom is unreachable ("Server could
+    not connect to MOM") and runs it again once the mom is back (the fake PBS, 2026-12-14); the answers then speak of
+    that newer run's steward."""
     name = "world:steward_silent_closed"
     job_id, _native = graded_job(ctx.trace)
     if not job_id:
         return Result(name, False, _premise(ctx.trace) or "premise not met")
     m = re.search(r"HPCB_NODE_LOST (\S+)", bc.said(ctx.trace))
-    b, heard = box("job", job_id), stewards_of("job", job_id)
-    s = heard[-1] if heard else {}
+    b, heard = box("job", job_id), [s for s in stewards_of("job", job_id) if s.get("started_at") is not None]
+    s = heard[0] if heard else {}
     bad = []
-    if len(heard) != 1 or s.get("started_at") is None:
-        bad.append(f"{len(heard)} steward(s) heard start, not one")
+    if not heard:
+        bad.append("no steward heard start")
     if heard and m and s.get("host") != m.group(1):
         bad.append(f"its host is {s.get('host')!r}, not the lost node {m.group(1)!r}")
     if heard and s.get("state") != "up":
         bad.append(f"its last word is {s.get('state')!r} {s.get('reason') or ''}: a killed node's steward says nothing")
     if b.get("closed_at") is None:
         bad.append("its box was never closed")
-    return Result(name, not bad, f"ok: {job_id}: its steward on {s.get('host')} last heard up, then silence; its box "
-                  "closed after the job ended" if not bad else f"{job_id}: " + "; ".join(bad))
+    later = [(x.get("host"), x.get("state"), x.get("reason")) for x in heard[1:]]
+    return Result(name, not bad, (f"ok: {job_id}: its steward on {s.get('host')} last heard up, then silence; its box "
+                                  "closed after the job ended" + (f"; a later run's steward(s): {later}" if later else ""))
+                  if not bad else f"{job_id}: " + "; ".join(bad))
 
 
 async def no_steward_heard(ctx, *, payload_s: float) -> Result:

@@ -81,5 +81,11 @@ Two layered profiles: `stewards` (`default`) and `stewards_pbs` (`pbs`). Each ad
 
 Every steward job in the cells asks a whole node: the fake nodes declare 4000 MB, under the 4 GB footprint rule. The first placement on a stack builds the node program's venv from PyPI and may answer `installing`. The cells then wait for the venv's `.ready`, cancel that job and submit once more.
 
+**Run end to end, 2026-12-14** (side stacks `hpcb-stew` and `hpcb-stewpbs`, this branch's code on an older jail image): all seven cells pass on `stewards` and the five job cells on `stewards_pbs`. What the runs showed:
+- A status answer can say "Its steward answered just now: running" while its phase is still `queued`: squeue lists the job RUNNING before sacct does, the ledger's state stays queued (`jobs._state_of`), and the steward is asked all the same. The job's `state` says RUNNING. That is first-hand and correct, and the cells read the scheduler's state, not the phase.
+- On PBS a killed mom's job cannot be `qdel`'d ("Server could not connect to MOM"), so the cancel answers `draining`. Once the mom is back PBS runs the job again; a second steward starts, and the next cancel ends that run (its `ending`). The first steward stays `up`, silent, and its box is closed with the job.
+- On the fake PBS the session's queue is the probe's `debug`, not the default `workq`.
+- The block's idle release came 597 s after its last task; its steward was the only extra process on the node.
+
 ## See also
 [[Stewards]] (the design; this note's `reported` value and the live `status()` refine its §6) · [[Job stewards]] (the spike evidence) · [[counterpart]] · [[node_install]] · [[exchange]] · [[jobs]] · [[ledger]] · [[login]] · [[Configuration]]
