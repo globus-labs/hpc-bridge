@@ -98,9 +98,14 @@ def stewards() -> bool:
         return True
     if v.lower() in _OFF:
         return False
-    print(f"hpc-bridge: ignoring invalid HPC_BRIDGE_STEWARDS={v!r}; using the default ({int(STEWARDS_DEFAULT)})",
-          file=sys.stderr)
+    if v not in _SAID_INVALID:   # said once per process (login.required_scopes reads it on every call)
+        _SAID_INVALID.add(v)
+        print(f"hpc-bridge: ignoring invalid HPC_BRIDGE_STEWARDS={v!r}; using the default ({int(STEWARDS_DEFAULT)})",
+              file=sys.stderr)
     return STEWARDS_DEFAULT
+
+
+_SAID_INVALID: set[str] = set()
 
 
 def catalog_file() -> str | None:

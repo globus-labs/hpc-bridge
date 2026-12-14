@@ -1210,28 +1210,30 @@ def job_script(app: AppCtx, *, job_id: str, envelope_id: str, spec: Spec, deadli
     return "\n".join(lines) + "\n"
 
 
-STEWARD_WAIT_TENTHS = 150   # how long job.sh waits for a registered steward to report the exit: 150 × 0.1 s
+STEWARD_WAIT_S = 15   # the most job.sh waits for a registered steward to report the exit, by the clock
 
 
 def steward_lines(job_id: str, mailbox: str, walltime_s: float) -> tuple[str, list[str], list[str]]:
     """The job.sh lines of a job's steward (vault `Planned/Stewards.md` §7): (the job script's start, first after the
     directives; its start, a DIRECT child of the batch shell — one simple command before `&`, so it dies with the
-    script — run only where the node program is installed, its output to steward.log beside the script; and the wait,
-    after the exit code is written, for a steward that registered (`steward.up`) to report it, never more than 15 s).
-    Ids and paths only, never a value: the token is in the facility home's 0600 file. A steward that fails to start
-    or never registers costs the payload nothing."""
+    script — run only where the node program is installed, its output to steward.log beside the script, an earlier
+    run's `steward.up` removed first (a requeued job runs the same script in the same directory); and the wait, after
+    the exit code is written, for a steward that registered THIS run (`steward.up`) to report it, never more than
+    STEWARD_WAIT_S by the clock — `date +%s`, so the bound holds whatever the loop's own cost). Ids and paths only,
+    never a value: the token is in the facility home's 0600 file. A steward that fails to start or never registers
+    costs the payload nothing."""
     if not JOB_ID.match(job_id):
         raise JobRefusal(f"invalid job id {job_id!r}")
     box = str(uuid.UUID(mailbox))
     nh = f'"$HOME/{node_install.COUNTERPART_DIR}"'
-    start = ('__hpcb_sw=; __hpcb_nh=' + nh + '; if [ -x "$__hpcb_nh/venv/bin/python" ] && '
+    up = '"$__hpcb_dir/steward.up${__hpcb_task:+.$__hpcb_task}"'
+    start = (f'__hpcb_sw=; rm -f {up}; __hpcb_nh=' + nh + '; if [ -x "$__hpcb_nh/venv/bin/python" ] && '
              '[ -f "$__hpcb_nh/counterpart.json" ]; then "$__hpcb_nh/venv/bin/python" "$__hpcb_nh/counterpart.py" '
              f'--role steward --mailbox {box} --record {job_id} --payload --walltime-s {int(walltime_s)} '
              '--t0 "$__hpcb_t0" --dir "$__hpcb_dir" </dev/null '
              '>>"$__hpcb_dir/steward${__hpcb_task:+.$__hpcb_task}.log" 2>&1 & __hpcb_sw=$!; fi')
-    wait = ('if [ -n "$__hpcb_sw" ] && [ -e "$__hpcb_dir/steward.up${__hpcb_task:+.$__hpcb_task}" ]; then '
-            f'for __hpcb_i in $(seq {STEWARD_WAIT_TENTHS}); do kill -0 "$__hpcb_sw" 2>/dev/null || break; sleep 0.1; '
-            'done; fi')
+    wait = (f'if [ -n "$__hpcb_sw" ] && [ -e {up} ]; then __hpcb_end=$(( $(date +%s) + {STEWARD_WAIT_S} )); '
+            'while kill -0 "$__hpcb_sw" 2>/dev/null && [ "$(date +%s)" -lt "$__hpcb_end" ]; do sleep 0.1; done; fi')
     return ("__hpcb_t0=$(date +%s.%N)",
             ["# the job's steward: a direct child of this script, never a Compute task; it dies with the script",
              start],
@@ -2185,7 +2187,7 @@ async def status(app: AppCtx, ident: str) -> BatchStatus:
         return _status_refused(ident, f"no envelope {ident} in the ledger")
     if e.get("facility") == facility_key(app):
         await tick(app, envelope_ids=[ident])
-    await stewards.close_ended(app)
+    await stewards.close_ended(app, budget_s=stewards.STATUS_S)
     e = led.envelope(ident) or e
     einfo = envelope_info(app, e)
     note = (f"{ident}: {einfo.state}; {fig(einfo.spent)} spent + {fig(einfo.committed)} committed of "
@@ -2199,19 +2201,18 @@ async def status(app: AppCtx, ident: str) -> BatchStatus:
 
 
 async def _steward_words(app: AppCtx, row: dict[str, Any]) -> str:
-    """What the job's steward reported, first-hand (hpc_bridge.stewards), after the scheduler's reading: while the
-    scheduler lists the job live, its mailbox read (3 s) and one `status()` call to its steward (3 s: the only
-    "running"); then the sweep that closes ended records' mailboxes, then the evidence in words. Never a state, a charge
-    or a hold: the scheduler's reading above is the record. "" when there is no steward to speak of — no steward
-    placed, none heard, or a read that failed — so the answer is as it would be without one."""
+    """What the job's steward reported, first-hand (hpc_bridge.stewards), after the scheduler's reading, within ONE
+    budget (stewards.STATUS_S, 6 s: `stewards.look`): while the scheduler lists the job, its mailbox read (3 s); while
+    it lists it running, one `status()` call to its current steward (3 s: the only "running"); then the sweep that
+    closes ended records' mailboxes; then the evidence in words, for the job's CURRENT run (a requeued job's earlier
+    run is named as one). Never a state, a charge or a hold: the scheduler's reading above is the record. "" when there
+    is no steward to speak of — no steward placed, none heard, or a read that failed — so the answer is as it would be
+    without one."""
     led = _ledger(app)
-    ended = str(row.get("state")) not in JOB_LIVE
-    answers: stewards.Answers = {}
-    if led.steward_box("job", row["id"]) is not None and not ended:
-        await stewards.read(app, "job", row["id"])
-        answers = await stewards.ask(app, "job", row["id"])
-    await stewards.close_ended(app)
-    said = stewards.said(led, "job", row["id"], ended=ended, answers=answers)
+    state = str(row.get("state"))
+    sched = "running" if state == "running" else "queued" if state in JOB_LIVE else "ended"
+    answers = await stewards.look(app, "job", row["id"], live=state in JOB_LIVE, running=state == "running")
+    said = stewards.said(led, "job", row["id"], sched=sched, answers=answers)
     return f" {said}" if said else ""
 
 
