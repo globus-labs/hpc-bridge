@@ -54,6 +54,9 @@ def node_config(app: AppCtx, exchange_url: str) -> dict[str, Any]:
 # what install_cmd may return: base64 again in session_shell (x4/3) plus its wrappers must stay under Linux's 128 KiB
 # for one argument (MAX_ARG_STRLEN), with room to spare
 MAX_CMD_BYTES = 64 * 1024
+# the facility home's counterpart.py's sha256 into `h` (GNU sha256sum, else BSD shasum; empty when there is none)
+_SHA_OF_CP = ('h=$( (sha256sum "$d/counterpart.py" 2>/dev/null || shasum -a 256 "$d/counterpart.py" 2>/dev/null) '
+              '| cut -c1-64)')
 
 
 def install_cmd(cfg: dict[str, Any]) -> str:
@@ -61,7 +64,9 @@ def install_cmd(cfg: dict[str, Any]) -> str:
     file, written again only when its sha256 differs), its venv with academy-py (built once, ON THE LOGIN NODE, with
     the user's `uv`, a Python >= 3.10; marked `.ready` when whole), counterpart.json (`cfg`). The venv build reaches
     PyPI directly, and when that fails and the facility names a `node_proxy`, once more through it (ALCF's login nodes
-    may need it) — the proxy is set for that build alone. It answers HPCB_CP_READY, or HPCB_CP_FAILED and why.
+    may need it) — the proxy is set for that build alone. It answers HPCB_CP_READY, or HPCB_CP_FAILED and why — READY
+    only once the counterpart.py in place hashes as the shipped one (`HPCB_CP_FAILED counterpart.py not written`
+    otherwise: a write cut short, a missing gzip, a full disk, an older file left in place).
 
     The shipped file goes gzip-compressed (`gzip -dc` on the login node): the command reaches the worker inside
     session_shell's base64 and ShellFunction's single `bash -c` argument, which Linux caps at 128 KiB (MAX_ARG_STRLEN);
@@ -83,10 +88,13 @@ def install_cmd(cfg: dict[str, Any]) -> str:
             # rm -rf): where the login node has flock (util-linux), the second waits for the first — at most an install
             # task's own ceiling, as envs' builds wait (by then the first was killed) — then finds .ready
             f'exec 9>"$d/install.lock"; command -v flock >/dev/null 2>&1 && flock -w {_lock_s()} 9; '
-            'h=$( (sha256sum "$d/counterpart.py" 2>/dev/null || shasum -a 256 "$d/counterpart.py" 2>/dev/null) '
-            '| cut -c1-64); '
+            f'{_SHA_OF_CP}; '
             f'if [ "$h" != "{sha}" ]; then printf %s \'{b64}\' | base64 --decode | gzip -dc > "$d/counterpart.py.new" '
             '&& mv "$d/counterpart.py.new" "$d/counterpart.py"; fi; '
+            # the file in place is the shipped one, or the install failed: a write cut short, a missing gzip, a full
+            # disk never answers READY over an older node program (review round 2)
+            f'{_SHA_OF_CP}; if [ "$h" != "{sha}" ]; then rm -f "$d/counterpart.py.new"; '
+            'echo "HPCB_CP_FAILED counterpart.py not written"; exit 0; fi; '
             'if [ ! -f "$d/venv/.ready" ]; then u=$(command -v uv 2>/dev/null || echo "$HOME/.local/bin/uv"); '
             f'{{ {build}; }} '
             '>"$d/venv.log" 2>&1 || { echo "HPCB_CP_FAILED the counterpart venv (see $d/venv.log)"; exit 0; }; fi; '

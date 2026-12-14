@@ -211,13 +211,21 @@ installed plugin only when that version changes); git tags mark releases.
     call (3 s) in that same call and its answer says neither an exit code nor an ending (those read as "its command
     exited 3" / "ending: …") — a mailbox read after a gap hands over old heartbeats, so they say only "Its steward
     last reported at T by its own clock on a017 (read R); the scheduler's state above is the record" — and the events
-    read quoted ("exited 3 at T …; the scheduler's accounting follows"; "ending at T: walltime" / "cancelled" only
-    once the scheduler says the job ended, else what reached the steward, "a SIGTERM before its time limit"). A
-    requeued job's earlier run is named as one ("An earlier run of this job ended on a001 …"), never as the job's
-    state. Silence, no answer or a failed read is never ended, lost or `down`, and nothing steward moves a state, a
-    charge or a hold. A record's mailbox is registered as `hpcb-<kind>-…` (a swarm's is unchanged);
+    read quoted. An `exit` or `ending` is the job's end ("exited 3 at T …; the scheduler's accounting follows",
+    "ending at T: walltime" / "cancelled") only when the scheduler says the job ended AND the event is that run's end
+    (its exit code; walltime with TIMEOUT, a SIGTERM with CANCELLED); an earlier run's only when a newer run's steward
+    has started ("Its steward of an earlier run of this job …"); otherwise it is said neutrally, as the steward's
+    report at its own clock's time ("…exited 3 at T by its own clock on a017 …; the scheduler's state above is the
+    record"; "…ending at T by its own clock on a001: a SIGTERM before its time limit …") — so a reading that lags is no
+    requeue, and a requeued job whose later run had no steward is never "cancelled". Silence, no answer or a failed
+    read is never ended, lost or `down`, and nothing steward moves a state, a charge or a hold. A record's mailbox is
+    registered as `hpcb-<kind>-…` (a swarm's is unchanged);
   - ended jobs' mailboxes are closed on the exchange (`stewards.close_ended`, one deadline for the whole sweep) from
-    `status`, `connect_facility`, `stop_endpoint` and `teardown_endpoint` (5 s at most there), after a restart too;
+    `status`, `connect_facility`, `stop_endpoint` and `teardown_endpoint` (5 s at most there), after a restart too; a
+    close cut off after the record's mailbox was terminated finishes on the next sweep (a terminated mailbox's last
+    read counts as read);
+  - the node program's install answers `HPCB_CP_READY` only once the `counterpart.py` in place hashes as the shipped
+    one, else `HPCB_CP_FAILED counterpart.py not written` (a write cut short, a missing `gzip`, an older file left);
   - with the flag on, hpc-bridge's Globus login also asks for the exchange's scope, so an existing login is asked for
     that consent once (`needs_login`); a steward's token is one access token refreshed from it, kept only in the 0600
     file (the exchange's refresh token never leaves this machine). `stewards.hand_token` hands one in instead;

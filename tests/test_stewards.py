@@ -775,17 +775,21 @@ async def test_a_read_older_than_silent_s_is_unread(on):
     assert [e.value for e in _ev(on)] == ["unread"]
 
 
-@pytest.mark.parametrize(("send", "value", "ended", "listed"), [
-    (lambda sw: sw.exit(3), "exited", "exited 3", "exited 3"),
-    (lambda sw: sw.exit(None), "exited", "exit code it could not read", "exit code it could not read"),
-    (lambda sw: sw.ending("walltime"), "ending", "walltime", "the SIGTERM at its time limit"),
-    (lambda sw: sw.ending("signal"), "ending", "cancelled", "a SIGTERM before its time limit"),
-    (lambda sw: sw.ending("end"), "ending", "cancelled", "its own steward's cancel"),
-    (lambda sw: sw.ending("script_exited"), "ending", "job script exited", "job script exited"),
+@pytest.mark.parametrize(("send", "value", "ended_as", "code", "tied", "neutral"), [
+    (lambda sw: sw.exit(3), "exited", "FAILED", 3, "exited 3", "exited 3"),
+    (lambda sw: sw.exit(0), "exited", "COMPLETED", 0, "exited 0", "exited 0"),
+    (lambda sw: sw.exit(None), "exited", "FAILED", None, None, "exit code it could not read"),
+    (lambda sw: sw.ending("walltime"), "ending", "TIMEOUT", None, "walltime (", "the SIGTERM at its time limit"),
+    (lambda sw: sw.ending("signal"), "ending", "CANCELLED", None, "cancelled (", "a SIGTERM before its time limit"),
+    (lambda sw: sw.ending("end"), "ending", "CANCELLED", None, "cancelled (", "its own steward's cancel"),
+    (lambda sw: sw.ending("script_exited"), "ending", "FAILED", None, "job script exited", "job script exited"),
 ])
-async def test_an_exit_or_ending_read_is_said_first_hand_quoting_the_event(on, send, value, ended, listed):
-    """The job's end ("cancelled", "walltime") only once the scheduler says it ended; while it still lists the job
-    running, what reached the steward; while it lists it queued again, an earlier run's."""
+async def test_an_exit_or_ending_read_is_said_first_hand_quoting_the_event(on, send, value, ended_as, code, tied,
+                                                                           neutral):
+    """The job's end ("exited 3 …; the scheduler's accounting follows", "cancelled", "walltime") only when the scheduler
+    says the job ended AND the event is that run's end (its exit code, its end state); else — the scheduler still
+    lists it, lags, or ended it otherwise — the steward's report, neutrally: never "an earlier run", never
+    "cancelled"."""
     box = await _placed(on)
     sw = on.exchange.steward(box, host="a017")
     sw.started()
@@ -793,13 +797,18 @@ async def test_an_exit_or_ending_read_is_said_first_hand_quoting_the_event(on, s
     await stewards.read(on.app, "job", "job-0123456789ab")
     [e] = _ev(on)
     assert e.value == value and e.at == ev["t"]
-    for sched, said in (("ended", ended), ("running", listed)):
-        text = stewards.words([e], sched=sched)
-        assert said in text and f"`{ev['kind']}`" in text and "first-hand" in text, text
-        assert stewards._when(ev["t"]) in text and "on a017" in text
-    assert "cancelled" not in stewards.words([e], sched="running")
-    queued = stewards.words([e], sched="queued")
-    assert queued.startswith("An earlier run of this job ended on a017") and "cancelled" not in queued, queued
+    text = stewards.words([e], sched="ended", ended_as=ended_as, exit_code=code)
+    if tied is not None:                                                  # tied to the run that ended: the job's end
+        assert tied in text and text.endswith("the scheduler's accounting follows."), text
+    other = [] if value == "ending" and ended_as == "FAILED" else [("ended", "PREEMPTED", 99)]  # script_exited: any end
+    for sched, as_, c in (("running", None, None), ("queued", None, None), *other,
+                          *([("ended", ended_as, code)] if tied is None else [])):
+        said = stewards.words([e], sched=sched, ended_as=as_, exit_code=c)
+        assert neutral in said and said.endswith("the scheduler's state above is the record."), (sched, said)
+        assert "cancelled" not in said and "earlier run" not in said and "by its own clock" in said, said
+    for said in (text, stewards.words([e], sched="running")):
+        assert f"`{ev['kind']}`" in said and "first-hand" in said and stewards._when(ev["t"]) in said
+        assert "on a017" in said
 
 
 # ---- status (§6: what an answer may say) -------------------------------------------------------------------------
@@ -839,10 +848,51 @@ async def test_status_quotes_the_exit_and_the_scheduler_decides_the_state(on):
     sw.exit(3)
     st = await server._status(on.app, jid)
     assert st.phase == "running" and st.job.state == "RUNNING"            # first-hand exit: the scheduler's state stays
-    assert "exited 3" in st.notice and "the scheduler's accounting follows" in st.notice, st.notice
+    assert "exited 3" in st.notice and "the scheduler's state above is the record" in st.notice, st.notice
     on.sched.set(native, state="FAILED", exit="3:0", elapsed=40, end_time=time.time())
     st = await server._status(on.app, jid)
-    assert st.phase == "failed" and "exited 3" in st.notice
+    assert st.phase == "failed" and "exited 3" in st.notice and "the scheduler's accounting follows" in st.notice
+
+
+async def test_one_run_that_ended_while_the_reading_still_says_pending_is_no_earlier_run(on):
+    """A short job ran and exited between two looks; the scheduler's reading still says PENDING (sacct lags): there was
+    ONE run, said neutrally (the reviewer's round-2 shape)."""
+    out = await _submit(on.app, command="sleep 5; exit 3")
+    jid, native = out.job.job_id, out.job.native_id
+    sw = on.exchange.steward(_box(on, jid)["mailbox"], job=native, record=jid, host="a017")
+    sw.started()
+    sw.exit(3)
+    st = await server._status(on.app, jid)
+    assert st.job.state == "PENDING" and "earlier run" not in st.notice, st.notice
+    assert "Its steward reported its command exited 3 at" in st.notice and "by its own clock on a017" in st.notice
+    assert "the scheduler's state above is the record" in st.notice
+
+
+async def test_a_requeued_job_whose_later_run_had_no_steward_never_reads_cancelled_when_it_completed(on):
+    """Run 1 preempted (its steward's ending: a SIGTERM before its time limit); run 2 had no steward and COMPLETED:
+    run 1's ending is not tied to the run that ended (the reviewer's round-2 shape)."""
+    out = await _submit(on.app, command="sleep 30")
+    jid, native = out.job.job_id, out.job.native_id
+    first = on.exchange.steward(_box(on, jid)["mailbox"], job=native, record=jid, host="a001")
+    first.started()
+    first.ending("signal")
+    on.sched.set(native, state="COMPLETED", exit="0:0", elapsed=40, end_time=time.time())
+    st = await server._status(on.app, jid)
+    assert st.phase == "done" and "cancelled" not in st.notice.lower(), st.notice
+    assert "a SIGTERM before its time limit" in st.notice and "the scheduler's state above is the record" in st.notice
+
+
+@pytest.mark.parametrize(("reason", "state", "said"), [("signal", "CANCELLED", "cancelled (a SIGTERM"),
+                                                       ("walltime", "TIMEOUT", "walltime (the SIGTERM")])
+async def test_an_ending_tied_to_the_end_the_scheduler_says_is_the_jobs_end(on, reason, state, said):
+    out = await _submit(on.app, command="sleep 30")
+    jid, native = out.job.job_id, out.job.native_id
+    sw = on.exchange.steward(_box(on, jid)["mailbox"], job=native, record=jid, host="a017")
+    sw.started()
+    sw.ending(reason)
+    on.sched.set(native, state=state, exit="0:15", elapsed=40, end_time=time.time())
+    st = await server._status(on.app, jid)
+    assert said in st.notice and "the scheduler's accounting follows" in st.notice, st.notice
 
 
 async def test_with_no_steward_status_says_what_it_said_before(tmp_path, monkeypatch, no_login):
@@ -877,12 +927,14 @@ async def test_a_requeued_job_running_again_reads_its_current_run_and_names_the_
     st = await server._status(on.app, jid)
     assert st.phase == "running" and "cancelled" not in st.notice, st.notice
     assert "Its steward answered just now: running on a002" in st.notice
-    assert "An earlier run of this job ended on a001" in st.notice and "a SIGTERM before its time limit" in st.notice
+    assert "Its steward of an earlier run of this job (a newer run's steward has started since)" in st.notice
+    assert "a SIGTERM before its time limit" in st.notice and "on a001" in st.notice
     assert first.asked == [] and second.asked == [("status", {})]       # only the current run's steward is asked
 
 
 async def test_a_requeued_job_pending_again_never_reads_as_ended(on):
-    """Requeued and PENDING, no new steward yet: the only terminal event is the earlier run's."""
+    """Requeued and PENDING, no new steward yet: the terminal event cannot be tied to a run, and no newer run's
+    steward proves a requeue — said neutrally, never "cancelled", never ended."""
     out = await _submit(on.app, command="sleep 30")
     jid, native = out.job.job_id, out.job.native_id
     on.sched.set(native, state="RUNNING", reason="None", elapsed=10)
@@ -895,8 +947,9 @@ async def test_a_requeued_job_pending_again_never_reads_as_ended(on):
     st = await server._status(on.app, jid)
     assert st.phase == "queued", st
     notice = st.notice
-    assert "cancelled" not in notice and "ending" not in notice.split("An earlier run")[0], notice
-    assert "An earlier run of this job ended on a001" in notice, notice
+    assert "cancelled" not in notice and "earlier run" not in notice, notice
+    assert "Its steward reported it ending at" in notice and "a SIGTERM before its time limit" in notice, notice
+    assert "the scheduler's state above is the record" in notice
 
 
 # ---- what a live answer says --------------------------------------------------------------------------------------
@@ -1067,6 +1120,25 @@ async def test_close_ended_closes_a_records_mailboxes_once_the_scheduler_says_it
     assert _led(on).stewards_of("job", jid)[0]["state"] == "exited"      # the last read took it first
     assert await stewards.close_ended(on.app) == 0                       # idempotent
     assert len(on.exchange.ended) == 2
+
+
+async def test_a_close_cut_off_after_the_records_mailbox_was_terminated_finishes_next_time(on):
+    """A close cut at its deadline after the record's mailbox was terminated and before `closed_at`: the next sweep's
+    last read finds the mailbox terminated (Academy's AgentTerminatedError), counts it as read, terminates the
+    stewards' mailboxes and closes the box — never failing every later sweep."""
+    out = await _submit(on.app, command="sleep 30")
+    jid = out.job.job_id
+    box = _box(on, jid)["mailbox"]
+    sw = on.exchange.steward(box, job=out.job.native_id, record=jid)
+    sw.started()
+    await stewards.read(on.app, "job", jid)
+    _led(on).update_job(jid, state="done")
+    await on.app.exchange.end_mailbox(box)                               # where the earlier close was cut off
+    assert await stewards.read(on.app, "job", jid) is False               # a read of it raises now
+    assert "AgentTerminatedError" in _box(on, jid)["read_error"]
+    assert await stewards.close_ended(on.app) == 1
+    assert _box(on, jid)["closed_at"] is not None and sw.agent in on.exchange.ended
+    assert await stewards.close_ended(on.app) == 0
 
 
 async def test_close_ended_waits_while_the_exchange_cannot_be_read(on):

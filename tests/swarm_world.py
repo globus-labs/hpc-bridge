@@ -248,10 +248,17 @@ class FakeExchange:
 
     async def read_events(self, mailbox: str, keep, *, budget_s: float) -> None:
         """Every event waiting in `mailbox`, each taken off and handed to `keep` at once (as the real read: a transport
-        of its own, so `deaf` does not stop it); `read_fails` makes the read fail before it takes anything."""
+        of its own, so `deaf` does not stop it); `read_fails` makes the read fail before it takes anything. A mailbox
+        `end_mailbox` terminated raises Academy's own AgentTerminatedError, as the hosted exchange does
+        (tests/test_exchange_cut.py's server, probed in review round 2)."""
         self.reads.append(mailbox)
         if self.read_fails:
             raise ConnectionError(self.read_fails)
+        if mailbox in self.ended:
+            from academy.exception import AgentTerminatedError
+            from academy.identifier import AgentId
+
+            raise AgentTerminatedError(AgentId(uid=uuid.UUID(mailbox), name=None, role="agent"))
         while self.boxes.get(mailbox):
             keep(self.boxes[mailbox].pop(0))
 

@@ -2212,7 +2212,8 @@ async def _steward_words(app: AppCtx, row: dict[str, Any]) -> str:
     state = str(row.get("state"))
     sched = "running" if state == "running" else "queued" if state in JOB_LIVE else "ended"
     answers = await stewards.look(app, "job", row["id"], live=state in JOB_LIVE, running=state == "running")
-    said = stewards.said(led, "job", row["id"], sched=sched, answers=answers)
+    said = stewards.said(led, "job", row["id"], sched=sched, answers=answers, ended_as=row.get("sched_state"),
+                         exit_code=row.get("exit_code"))
     return f" {said}" if said else ""
 
 
