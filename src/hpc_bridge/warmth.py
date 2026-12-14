@@ -20,6 +20,7 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import inspect
+import math
 import queue
 import secrets
 import sys
@@ -89,6 +90,7 @@ from .runner import (
     CANARY_READS_S,
     CanaryResult,
     GlobusRunner,
+    SubmitAnswer,
     _no_account_failure,
     _scheduler_refused,
     _submit_rejected,
@@ -1483,12 +1485,17 @@ def _void_rejected(app: AppCtx, rt: ShapeRuntime) -> None:
     above, and its identity goes here, so the block a new confirmation starts is not taken for an unasked replacement
     of it (a kicked reap). No pilot dies before our check any more: the check failed with the rest
     (`_check_resolved`). Callers hold app.lock."""
-    uec = rt.user_endpoint_config
     c = rt.last_canary
     # what the re-ask and the stop refer back to: the submit command's answer the check carried, in brief
     error, submit, whole = (c.error, c.submit, c.block_error) if c is not None else (None, None, None)
-    rt.rejection = Rejection(_submit_rejection_cause(error, submit, whole), uec.get("partition"), uec.get("account"),
-                             _scheduler_refused(error, submit),
+    _void_request(app, rt, _submit_rejection_cause(error, submit, whole), _scheduler_refused(error, submit))
+
+def _void_request(app: AppCtx, rt: ShapeRuntime, cause: str, by_scheduler: bool) -> None:
+    """A block request whose submission failed and created no block (`_void_rejected`, `_void_lost_refusal`): its
+    confirmation, block identity and durable record go, and `rt.rejection` keeps what the re-ask and the stop say of it
+    (`cause`, in brief; `by_scheduler`: the scheduler refused these terms). Callers hold app.lock."""
+    uec = rt.user_endpoint_config
+    rt.rejection = Rejection(cause, uec.get("partition"), uec.get("account"), by_scheduler,
                              size=size_key(app, uec),  # what it held too: the same terms are refused again
                              walltime=uec.get("walltime"))
     rt.spend_confirmed = False
@@ -1496,6 +1503,57 @@ def _void_rejected(app: AppCtx, rt: ShapeRuntime) -> None:
     _forget_presumed(rt)
     _check_resolved(app, rt)
     earlier.end_request(app, rt, "rejected")  # no job was issued: nothing of it for a later server to name or release
+
+def _void_candidates(app: AppCtx, shape: str, rt: ShapeRuntime, eid: str, block: Block,
+                     rows: list[dict]) -> list[SentCheck] | None:
+    """Every task of ours that could still start block request `hpcb_block` of `rt`'s block (`block`, the `Block` the
+    probe read) — the checks the endpoint keeps, the current runner's, and the record's on disk (`rows`, as
+    `_read_checks` read them: another process's, or this one's before a restart; one this process wrote and no longer
+    holds has resolved, as `_our_checks` rules; only that block request's rows are read, through `_row_check`, and a row
+    whose block request cannot be read may be its), not known resolved — where a log-read void can stand
+    (server._void_logged_refusal, #212); None where it cannot: the runtime, endpoint or block moved on, the spend is not
+    confirmed (or a rejection or a hold already settled it), the block was ever up or its clock runs, or one of those
+    tasks is not a check with a task id and a time it was taken (a command runs the user's work; a check with no id may
+    still be on its way to the service; one taken at a time the record does not hold readably has no age to judge — as
+    `server._settle_by_evidence` rules). Callers hold app.lock."""
+    if (app.state.endpoint_id != eid or app.shapes.get(shape) is not rt or not _same_block(rt, block)
+            or not _billable(rt) or not rt.spend_confirmed or held_block(rt) or rt.rejection is not None
+            or block.since is not None or block.warm_confirmed_at is not None or rt.warm_since is not None):
+        return None
+    n = _block_number(rt.user_endpoint_config.get("hpcb_block"))
+    if n is None:
+        return None
+    wrote = app.persisted_checks.get(eid, (frozenset(), frozenset()))[0]
+    on_disk: list[SentCheck] = []
+    for r in rows:   # only this block request's rows are read
+        if r["task_id"] in wrote or r["task_id"] in app.resolved_checks or r.get("block") is None:
+            continue   # (no block request: a command, or a row older than block requests — never this one's)
+        b = _block_number(r.get("block"))
+        if b is None:
+            return None   # a block request that cannot be read may be this one
+        if b == n:
+            on_disk.append(_row_check(r))
+    found: dict[str, SentCheck] = {}
+    for c in [*app.sent_checks.get(eid, []), *_current_checks(app, rt), *on_disk]:
+        if c.block == n and not _locally_resolved(c) and _check_key(c) not in app.resolved_checks:
+            found.setdefault(_check_key(c), c)
+    checks = list(found.values())
+    if not checks or any(c.what != "check" or c.tid is None or c.taken_at is None for c in checks):
+        return None
+    return checks
+
+def _void_lost_refusal(app: AppCtx, rt: ShapeRuntime, eid: str, checks: list[SentCheck], answer: SubmitAnswer) -> None:
+    """D1 (#212, the user's decision): a refusal only the block request's user endpoint log holds, read where the stop's
+    own evidence settles every check of that request `lost` (server._void_logged_refusal) — FINAL, like the stop's own
+    verdict. The checks' `lost` is recorded ONCE, as a stop records its own (`_settle_checks`: off the record, never
+    asked or looked at again), so ensure_endpoint_up, the re-ask and stop_endpoint reuse that one verdict and nothing
+    reads the log afterwards; the confirmation is voided as a rejection voids it (`_void_request`), the scheduler's
+    reply in brief as its cause; and the check's own answer is forgotten (`last_canary`), so no answer to the next
+    request carries it. No undo. Callers hold app.lock."""
+    lost: list[CheckState] = ["lost" for _ in checks]
+    _settle_checks(app, eid, checks, lost)
+    _void_request(app, rt, _submit_rejection_cause(None, answer), _scheduler_refused(None, answer))
+    rt.last_canary = None
 
 # -- our checks still queued on a compute user endpoint (#24's evidence) -----------------------------------------------
 
@@ -1959,8 +2017,8 @@ def _our_checks(app: AppCtx, eid: str, rt: ShapeRuntime | None,
     commands, and — after a restart or from another process — read back from disk by task id), the ones the current
     compute runner sent, and the commands on the record that no live handle holds (`_unheld_commands`: a row this
     process wrote is skipped below, so they were in none of them); and why the record on disk cannot be trusted to list
-    them all, if it cannot (it could not be read: fail closed). `disk`: the record as `_read_checks` read it (off the
-    loop). Callers hold app.lock."""
+    them all, if it cannot (it could not be read, or a submit on it can be neither looked up nor aged out: `_unplaced`
+    — fail closed). `disk`: the record as `_read_checks` read it (off the loop). Callers hold app.lock."""
     kept = app.sent_checks.setdefault(eid, [])
     current = [*_current_checks(app, rt), *_unheld_commands(app, eid)]
     known = {_check_key(c) for c in [*kept, *current]}
@@ -1970,22 +2028,51 @@ def _our_checks(app: AppCtx, eid: str, rt: ShapeRuntime | None,
         if row["task_id"] in wrote:  # this process wrote it: what it no longer holds has resolved
             continue
         if row["task_id"] not in known and row["task_id"] not in app.resolved_checks:
-            ceiling = row.get("ceiling_at")
-            no_id = row.get("no_id") is True  # written at the submit, before the service answered with an id
-            kept.append(SentCheck(future=None, terms=(row.get("partition"), row.get("account")),
-                                  task_id=None if no_id else row["task_id"],
-                                  row_key=row["task_id"] if no_id else None,
-                                  sent_at=float(row.get("sent_at") or 0.0),
-                                  what="command" if row.get("what") == "command" else "check",
-                                  ceiling_at=float(ceiling) if isinstance(ceiling, (int, float)) else None,
-                                  block=_block_number(row.get("block")),
-                                  taken_at=(float(taken) if isinstance(taken := row.get("taken_at"), (int, float))
-                                            and not isinstance(taken, bool) else None)))
+            if _unplaced(row):
+                # never adopted (read as sent at the epoch, it was dropped as unsent and the stop said `down`), and left
+                # on the record, so every stop says so until teardown_endpoint — as for a record that cannot be read
+                problem = problem or "a submit on it has no time it was sent that hpc-bridge can read"
+                continue
+            kept.append(_row_check(row))   # (a time it holds that cannot be read is not known: it is looked up)
             known.add(row["task_id"])
     if not kept:
         app.sent_checks.pop(eid, None)
     in_kept = {_check_key(c) for c in kept}
     return [*kept, *[c for c in current if _check_key(c) not in in_kept]], problem
+
+def _row_number(value: object) -> float | None:
+    """A time the record on disk holds: a finite JSON number, else None (not known). The store checks only a row's task
+    id, so a field may be anything JSON holds — a word, a numeric string, a bool, NaN, an infinity, a whole number too
+    large for a float — and reading it never raises (#212 Part 2, review rounds 1-3)."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        number = float(value)
+    except OverflowError:   # a whole number too large for a float (json reads any)
+        return None
+    return number if math.isfinite(number) else None
+
+def _row_check(row: dict) -> SentCheck:
+    """A task of ours read back from the record on disk (state.SentCheckStore), as evidence: no future; its terms, its
+    block request and when its task id was first seen, as written (a time `_row_number` cannot read is not known: a
+    command with no known ceiling holds a stop with no end, a check with no known taken time is never judged by the
+    evidence; a partition or an account that is no string is none — the notices hash them); one written at its submit,
+    before the service answered with an id, keyed by its row (`row_key`)."""
+    no_id = row.get("no_id") is True
+    partition, account = row.get("partition"), row.get("account")
+    return SentCheck(future=None, terms=(partition if isinstance(partition, str) else None,
+                                         account if isinstance(account, str) else None),
+                     task_id=None if no_id else row["task_id"], row_key=row["task_id"] if no_id else None,
+                     sent_at=_row_number(row.get("sent_at")) or 0.0,
+                     what="command" if row.get("what") == "command" else "check",
+                     ceiling_at=_row_number(row.get("ceiling_at")), block=_block_number(row.get("block")),
+                     taken_at=_row_number(row.get("taken_at")))
+
+def _unplaced(row: dict) -> bool:
+    """An id-less row (a submit written before the service answered with an id) with no `sent_at` `_row_number` can
+    read — absent, null or odd: nothing can look it up, and with no time the bound that drops it (`_NO_ID_BOUND_S`)
+    cannot run either. The one row that makes the record untrusted (`_our_checks`)."""
+    return row.get("no_id") is True and _row_number(row.get("sent_at")) is None
 
 def _unresolved_count(app: AppCtx, eid: str | None, disk: tuple[list[dict], str | None]) -> int:
     """How many tasks of ours an endpoint may still hold, without asking the service: the ones kept in memory not known
@@ -2025,7 +2112,9 @@ def _keep_lost_command(app: AppCtx, shape: str, rt: ShapeRuntime | None, fut: An
 
 # `lost`: the service still says pending, but the check's own compute user endpoint is gone for good — it went into
 # bad state after the check was sent and shut down, and its report of the failure never reached the service (a
-# globus-compute-endpoint race): it can never run, nor start a block (server._settle_by_evidence). Only a stop sets it.
+# globus-compute-endpoint race): it can never run, nor start a block (server._settle_by_evidence). Set by a stop, or by
+# ensure_endpoint_up on the same evidence where that user endpoint's log holds the scheduler's refusal (#212:
+# `_void_lost_refusal`); either way recorded once (`_settle_checks`) and never looked at again.
 CheckState = Literal["ok", "failed", "pending", "unknown", "unsent", "lost"]
 
 # A task whose submit failed in a way that leaves it unclear whether the web service took it (no task id: a timeout, a

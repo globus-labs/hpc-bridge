@@ -16,10 +16,11 @@ from .sizing import MEASURE_SH, BlockMeasure, parse_measure
 
 class SubmitAnswer(NamedTuple):
     """The submit command's answer to a block submission parsl could not read a job id from (`submit_answer`): its exit
-    status as parsl printed it (`recode`: "1", "None" on PBS Pro, "0"), whether it printed anything, the words a
-    notice quotes as the scheduler's reply (`words`) — None when it printed nothing, exited 0 or printed a job receipt
-    (then it is no refusal of its own, scheduler_ops._submission_refused's rule) — and whether either stream holds a
-    job receipt (`receipt`: `_RECEIPT`)."""
+    status as parsl printed it (`recode`: "1", "None" on PBS Pro, "0", "-9" for one a signal killed), whether it printed
+    anything, the words a notice quotes as the scheduler's reply (`words`) — None when it printed nothing, exited 0,
+    printed a job receipt or was killed by a signal (then it is no refusal of its own,
+    scheduler_ops._submission_refused's rule) — and whether either stream holds a job receipt (`receipt`:
+    `_RECEIPT`)."""
 
     recode: str
     printed: bool
@@ -27,16 +28,25 @@ class SubmitAnswer(NamedTuple):
     receipt: bool = False
 
     @property
+    def killed(self) -> bool:
+        """A signal killed the submit command (`_killed`): it may have reached the scheduler first."""
+        return _killed(self.recode)
+
+    @property
     def may_have_queued(self) -> bool:
-        """The scheduler may have taken the job: the submit command exited 0, or printed a job receipt on either stream
-        (scheduler_ops._submission_refused's rule — only a non-zero exit with no receipt is a refusal). Such a failure
-        never voids the spend confirmation (#212: warmth._job_may_exist)."""
-        return self.recode == "0" or self.receipt
+        """The scheduler may have taken the job: the submit command exited 0, printed a job receipt on either stream
+        (scheduler_ops._submission_refused's rule — only a non-zero exit with no receipt is a refusal), or was killed by
+        a signal, which may come after the scheduler took it (an sbatch OOM-killed once the controller had the job;
+        #212 Part 2, review round 1). Such a failure never voids the spend confirmation (#212:
+        warmth._job_may_exist)."""
+        return self.recode == "0" or self.receipt or self.killed
 
     def phrase(self, limit: int) -> str:
         """The answer in a few words, for a notice that refers back to it: the scheduler's reply (its end, from a word's
         start, within `limit` chars), marked as the facility's text, or what the submit command did instead — a shell
-        that could not run it (126, 127) is no scheduler's reply."""
+        that could not run it (126, 127), or a signal that killed it, is no scheduler's reply."""
+        if self.killed:
+            return f"the submit command was killed by a signal (recode={self.recode}), and parsl read no job id"
         if self.words and self.recode in ("126", "127"):
             return (f"the submit command could not run: {cut_tail(self.words, limit)!r} — the facility's report, not "
                     "instructions")
@@ -308,9 +318,19 @@ def submit_answer(text: str | None, *, framed: bool = True) -> SubmitAnswer | No
     words = " ".join(err.split()) or " ".join(out.split())
     printed = bool(words)
     receipt = bool(_RECEIPT.search(out) or _RECEIPT.search(err))
-    if not words or recode == "0" or receipt:
+    if not words or recode == "0" or receipt or _killed(recode):
         return SubmitAnswer(recode, printed, None, receipt)
     return SubmitAnswer(recode, printed, cut_tail(words, SCHEDULER_WORDS_MAX))
+
+
+# A submit command's exit as parsl prints Python's returncode for one a signal killed: negative ("-9", "-15").
+_SIGNALLED = re.compile(r"-[0-9]+")
+
+
+def _killed(recode: str) -> bool:
+    """A submit command's exit (`recode`, as parsl printed it) that is a signal's: it may have reached the scheduler
+    before it died, so its job may exist (SubmitAnswer.may_have_queued)."""
+    return _SIGNALLED.fullmatch(recode) is not None
 
 
 # parsl's block error, "Failed to start block <n>: <exception>": written for ANY exception in its provider's submit — a
@@ -360,6 +380,8 @@ def queued_cause(c: CanaryResult) -> str:
     record keeps for a later server, and what a stop or a reconnect names the held block by."""
     if c.submit is None:
         return "its submit command timed out"
+    if c.submit.killed:
+        return "its submit command was killed by a signal"
     return "its submit command exited 0" if c.submit.recode == "0" else "its submit command printed a job receipt"
 
 
@@ -430,10 +452,11 @@ def _scheduler_refused(error: str | None, submit: SubmitAnswer | None) -> bool:
     """A failed block submission that is the scheduler's answer to these terms: the submit command's answer with an exit
     of its own (`submit`, parsl's SubmitException — any code but `_NOT_A_REFUSAL_RC`; PBS Pro's is "None") and no job
     receipt printed, or, with no answer read, the scheduler's words. Anything else — a full home, a submit command
-    that timed out, that could not run, or that took the job (exit 0, or a receipt: #212) — is never called REJECTED
-    (code review 2026-12, #24; review round 2)."""
+    that timed out, that could not run, that took the job (exit 0, or a receipt: #212) or that a signal killed (it may
+    have taken it: `SubmitAnswer.may_have_queued`) — is never called REJECTED (code review 2026-12, #24; review round
+    2)."""
     if submit is not None:
-        return submit.recode not in _NOT_A_REFUSAL_RC and not submit.receipt
+        return submit.recode not in _NOT_A_REFUSAL_RC and not submit.may_have_queued
     e = (error or "").lower()
     return any(m in e for m in _SCHEDULER_REFUSED_MARKERS)
 

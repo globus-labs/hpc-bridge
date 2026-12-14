@@ -52,6 +52,65 @@ installed plugin only when that version changes); git tags mark releases.
   **Format change:** `SubmitAnswer` gains a fourth field, `receipt`; `Block` gains `may_be_queued`; the ledger's
   `block` table gains a `held` column (added on open), `EarlierBlock` and `SshLeft` a `held` field, and `LeftBlock` a
   `held` kind and field.
+- **A refusal only the block's own user endpoint log holds now voids the spend confirmation, for good — per life, and
+  only where the stop's own evidence settles the check** (#212 Part 2, the user's decision D1; vault
+  `Modules/warmth.md`, `runner.md`, `server.md`, `scheduler_ops.md`, `notices.md`, `Concepts/Warmth, the canary &
+  cold-start.md`; `server._void_logged_refusal`, `_finish_answer`, `warmth._void_candidates`, `_void_lost_refusal`,
+  `_void_request`, `scheduler_ops._uep_evidence_cmd(refusal=)`, `_REFUSAL_AWK`, `_life_refusal`, `_logged_refusal`,
+  `PilotProbe.refused`, `UepEvidence.life`, `notices.block._logged_refusal_notice`; proof
+  `tests/test_spend_void_log.py`, red on 6b385c5 but for its guards). In the lost-result race (upstream
+  globus/globus-compute#2217) the user endpoint fails our check with bad state and its report never leaves it. Old →
+  new:
+  - the pilot probe quoted the scheduler's reply from that user endpoint's log as "likely REJECTED" and kept the block
+    `provisioning` with the confirmation standing; after `runner._CANARY_MAX_WAIT_S` (300 s) the runner sent another
+    check, the manager started that user endpoint again, and it submitted again on a yes the user had been told was
+    refused → where the probe quotes a refusal of these terms, ensure_endpoint_up looks once more with the stop's own
+    evidence, the refusal read again between its two samples. It voids only when that evidence settles every check of
+    the block request `lost` under the stop's own conditions: batch mode (`init_blocks` 0), every task of ours for it a
+    check (in memory and on the record on disk, which must be readable), each taken before the user endpoint's bad state
+    and at least 35 s old, no process, no fresh pid file, the manager's log showing that life's exit with nothing after
+    it, two samples that agree. The refusal must also be that very life's (`HPCB_LIFE`: the
+    line the quoted life starts on, matched to the life the evidence judged) and never an exit 0, a job receipt or a
+    timeout. The answer is then `down`, the REJECTED words with the reply plus the stop's own sentence for the lost
+    check;
+  - the first attempt's two faults are closed: an earlier life's refusal can no longer void a yes while a new life
+    submits (a life that started again reads "starting again"; a life with no refusal of its own prints none), and the
+    `down` never contradicts a later stop. The void is FINAL, like the stop's own `lost`: the check's verdict is recorded
+    once (`_settle_checks`), the re-ask (`rt.rejection`) and stop_endpoint ("nothing to cancel", the same cause) reuse
+    it, and nothing reads the log again. A block after it needs a fresh yes and is a new block request; the durable
+    record closes like any void's. Short of any condition nothing changes: likely REJECTED, `provisioning`, the
+    confirmation kept. The trust it keeps is the stop's own: a check delivered more than ~1 s after its task id came
+    back AND its start request reaching the manager more than 35 s late;
+  - the void forgets the lost check's answer (`last_canary`), so a re-confirm whose check is never sent (the manager
+    offline) is never answered from the request before it;
+  - a row on the record of checks may hold anything JSON holds (the store checks only a task id). A stop over one
+    raised when its `sent_at` was a word, any time a whole number too large for a float, or a partition or account a
+    list or an object (its notice hashes them), said `down` over an id-less row (a submit written before the service
+    answered with an id) with no `sent_at` or an old numeric-string one, and could judge a check whose `taken_at` was
+    NaN lost; the void's own record read raised the same way → one rule (`warmth._row_number`, `_row_check`,
+    `_unplaced`): a time that is no finite JSON number — a word, a numeric string, a bool, NaN, an infinity, a whole
+    number too large for a float — reads as not known, a partition or an account that is no string reads as none, and
+    reading never raises. A row
+    with a task id is always adopted and looked up: a command whose ceiling is not known holds the stop, a check whose
+    taken time is not known is never judged by the evidence (neither the stop nor the void settles it), and a finished
+    task resolves and leaves the record. Only an id-less row with no readable `sent_at` — nothing can look it up, and no
+    time can age it out — makes the record untrusted: every stop answers `draining` ("a submit on it has no time it was
+    sent that hpc-bridge can read") until teardown_endpoint, and the void stands down. The void reads only its block
+    request's rows, and a row whose block request cannot be read stands it down too (proof the corrupt-row tests in
+    `tests/test_spend_void_log.py`, from review rounds 1-3);
+  - a submit command killed by a signal (`recode=-9`: an sbatch OOM-killed once the controller had the job) read as a
+    refusal of these terms, so a check that failed on one was voided as REJECTED — "nothing is queued and it bills
+    nothing" — though its job may exist → it is `SubmitAnswer.may_have_queued` (`killed`), one rule for every path: the
+    check's block is held as #212's Part 1 holds one ("the submit command was killed by a signal (recode=-9), and
+    parsl read no job id … The scheduler may have queued its job"), the log void never stands on it, its words are
+    never quoted as the scheduler's reply, and the probe gives it the plain verdict, unquoted
+    (`runner._scheduler_refused`, `submit_answer`, `queued_cause`, `scheduler_ops._no_live_pilot`; proof the `killed`
+    cases in `tests/test_spend_void.py`, `tests/test_spend_void_log.py` and
+    `test_a_receipt_or_an_exit_0_in_the_log_is_never_quoted_as_the_refusal`).
+
+  **Format change:** `UepEvidence` gains `life`, `PilotProbe` gains `refused`; the probe's refusal read prints one
+  more row, `HPCB_LIFE <user endpoint> <line>`; a held block's durable cause may now read "its submit command was killed
+  by a signal".
 - **session_spend counts a block from its job's start, where hpc-bridge read it — not from the worker's first
   answer** (`warmth._scheduler_start`, `_provision`, `context.Block.scheduler_start`, `notices/block.py`
   `_spend_clock_note`, `live/runs.py` `Billed.meter_from`; proof

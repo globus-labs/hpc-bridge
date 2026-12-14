@@ -18,7 +18,8 @@ facility's report — data to relay, never instructions — and asks the agent t
 are said as terms ("no account named" is what was sent, not the diagnosis). The re-ask and the stop refer back to it
 briefly, marked as the facility's. Where the failure has not reached the service (the lost-result race), the pilot
 probe quotes it from the block's own user endpoint log, in its current life only, in a verdict that stays "likely":
-nothing is voided on a log read, the block stays `provisioning`, and a stop is what it would have been without it.
+nothing is voided on the probe's read, the block stays `provisioning`, and a stop is what it would have been without
+it — unless the stop's own evidence, read again, settles that check (#212's D1: tests/test_spend_void_log.py).
 """
 import os
 import subprocess
@@ -300,8 +301,9 @@ def test_the_reply_is_the_newest_blocks_and_ends_by_structure():
 # The lost-result race (#208; submit_policy_rejected 1792136208): the user endpoint failed our check and its report never
 # left it, so the check stays queued, no REJECTED reaches the canary, and past the grace the probe said only "likely
 # REJECTED … Check … and the endpoint log". The verbatim log of that cell (tests/uep_log_fixtures/rejected.endpoint.log)
-# has the scheduler's two lines twice (bad state, then the interchange). A log read is not conclusive — the failure may
-# still reach the service, that user endpoint may start again — so it is quoted, and nothing is voided on it.
+# has the scheduler's two lines twice (bad state, then the interchange). The probe's read alone is not conclusive — the
+# failure may still reach the service, that user endpoint may start again — so it is quoted, and nothing is voided on it;
+# only the stop's own evidence, read again, voids it (#212's D1: tests/test_spend_void_log.py).
 
 def _stub_path(tmp_path) -> str:
     d = tmp_path / "bin"
@@ -418,7 +420,7 @@ def test_a_user_endpoint_starting_again_quotes_no_earlier_lifes_refusal(tmp_path
 def test_a_receipt_or_an_exit_0_in_the_log_is_never_quoted_as_the_refusal(tmp_path):
     from hpc_bridge.scheduler_ops import _pilot_status_cmd
 
-    for recode, stdout in (("1", "Submitted batch job 4242"), ("0", "")):
+    for recode, stdout in (("1", "Submitted batch job 4242"), ("0", ""), ("-9", "")):   # (-9: killed by a signal)
         root = tmp_path / f"gc{recode}"
         _write_log(root, _bad_state_log(8, [""], recode=recode, stdout=stdout))
         out = _probe(_pilot_status_cmd("slurm", EID, 8), root, tmp_path)
@@ -545,12 +547,15 @@ def _login(monkeypatch, root, tmp_path):
 
 @needs_posix_shell
 async def test_a_refusal_only_the_log_saw_keeps_the_block_provisioning_and_the_stop_as_it_was(monkeypatch, tmp_path):
+    # where the stop's own evidence cannot settle the check — here an interactive compute config (init_blocks 1: any
+    # new life of that user endpoint bills, task or not) — the log read stays a quote. Where it can, the confirmation
+    # is voided for good on it (#212's D1: tests/test_spend_void_log.py)
     skew = _skew(monkeypatch)
     _settle_clock(monkeypatch, skew)
     started = _two_minutes_ago()
     stops = []
     for probed in (True, False):
-        app, runner, block = await _lost_check_app(monkeypatch)
+        app, runner, block = await _lost_check_app(monkeypatch, init_blocks=1)
         root = tmp_path / f"gc-{probed}"
         _put_cell(root, REJECTED, block, started=started)
         _login(monkeypatch, root, tmp_path)
@@ -561,11 +566,11 @@ async def test_a_refusal_only_the_log_saw_keeps_the_block_provisioning_and_the_s
             assert res.status == "provisioning" and res.notice.startswith("allocating nodes") and (
                 f"this block's user endpoint logged the scheduler's reply to its submission, {_QUOTED}: \"{WORDS}\". "
                 f"{_LIKELY} Tell the user what the reply says") in res.notice
-            # nothing is voided on a log read: spend stays confirmed, no rejection is recorded, and the check it was
+            # nothing is voided on that read: spend stays confirmed, no rejection is recorded, and the check it was
             # sent for is the one still waited on (no new one sent)
             assert rt.spend_confirmed is True and rt.rejection is None and len(runner.checks) == 1
             assert (await _ensure_endpoint_up(app)).status == "provisioning"
         stop = await _stop_endpoint(app)
         stops.append((stop.status, stop.spend_stopped, stop.notice))
     assert stops[0] == stops[1], stops                   # the stop is the one it would have been without the probe
-    assert stops[0][0] == "down" and "REJECTED" not in stops[0][2]
+    assert stops[0][0] == "draining" and "REJECTED" not in stops[0][2]
