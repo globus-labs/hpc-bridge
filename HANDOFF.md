@@ -343,7 +343,7 @@ test-first in `tests/test_per_core_memory_share.py` (red on f05cc99, green after
     memory. (a) MaxMemPerCPU known: raise; (b) known to have none (discovery saw MaxMemPerNode or an UNLIMITED cap:
     `PartitionShape.max_mem_per_core_known`): no raise, no line; (c) not known: no raise, one line. PBS raises only
     on a share a registry entry states. The Anvil seed now states `shared`'s MaxMemPerCPU=1896 (`debug` unknown):
-    **the published registry needs a re-ingest** for facility users to get it.
+    the published registry has it since a re-ingest (every entry matched its seed on 2026-12-13).
   - **Review round of #253:** a partition's `MaxMemPerNode=UNLIMITED` falls back to the cluster's MaxMemPerCPU
     (Slurm 23.11 `_valid_pn_min_mem`), which the probe now reads from `scontrol show config`; unread, it is case (c),
     never (b). The raised cores meet every cap on every path (a node's cores, MaxCPUsPerNode, the QOS per-job cap),
@@ -567,7 +567,8 @@ connect released both. Fixed test-first (`tests/test_restart_block_record.py`; m
 - **Registry: re-ingest four entries** for their new `account_hint` (until then the live index serves none and
   `hpc-bridge-registry-health` reports them "differs"): `hpc-bridge-catalog 6ff95fb8-1113-42be-a811-3d1cb5a67bd5
   src/hpc_bridge/catalog/seed/<file>` for `alcf-polaris.yaml`, `anvil.yaml`, `ncsa-delta.yaml`, `sdsc-expanse.yaml`
-  (`globus-cluster.yaml` is unchanged). No other field moved, so `last_validated` stays.
+  (`globus-cluster.yaml` is unchanged). No other field moved, so `last_validated` stays. *(Done: the 2026-12-13
+  health check found every entry matching its seed.)*
 - Not yet run live: `terms_prestated` / `terms_wanted` (fake `mep`, persona cells) and the `quote_before_spend` grader.
 - **The server's stderr in every bundle (branch `harness/server-stderr`), not yet run live:** every operator starts
   hpc-bridge through `agentic/harness/serve_with_stderr.py` (append + exec), and the bundle keeps `server-stderr.log`
@@ -642,11 +643,12 @@ Summary page: vault `Reference/Hackathon readiness 2026-10-09.md`.
   - The live-check driver for a catalogued SSH facility with a one-time code (`expanse_check.py`, scratch) could
     join `agentic/`.
 
-**Open on GitHub (2026-12-13):** **#212** (a refusal read from the user endpoint's log should clear the spend
-confirmation), **#219** (the seeded token store a failed first bring-up leaves), **#268** (the docs are hard to
-follow), **#274** (Academy's next release, blocked upstream), **#299** (an idea: inference sources across a fleet),
-**#324** (a per-facility endpoint venv location, for ACES). Closed 2026-12-13: **#2** (agent-specified resources)
-and **#3** (SSH bootstrap under MFA) as done, **#7** (ACCESS discovery channel) as not planned.
+**Open on GitHub (2026-12-13):** **#219** (the seeded token store a failed first bring-up leaves), **#268** (the docs
+are hard to follow), **#274** (Academy's next release, blocked upstream), **#299** (an idea: inference sources across a
+fleet), **#324** (a per-facility endpoint venv location, for ACES). Closed 2026-12-13: **#2** (agent-specified
+resources) and **#3** (SSH bootstrap under MFA) as done, **#7** (ACCESS discovery channel) as not planned, **#212**
+(a refusal read from the user endpoint's log clears the spend confirmation) as landed in #339 and #341 — the same
+rule for an agent polling through run_shell follows in its own PR.
 
 **The 2026-09-05 plugin review is closed in 0.1.18** (#164; vault `Reference/Plugin review 2026-09-05.md`): #3 teardown
 window, #4 pin overwrite, #5 credential seeding (a store with tokens is never replaced; an EMPTY one — what `whoami`
