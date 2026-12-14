@@ -1,17 +1,26 @@
-"""The counterpart: one small program per node of a swarm's job (swarm phase 3; vault `Planned/Agent swarms.md` §10).
+"""The counterpart: the node program, one small program per node of a job hpc-bridge starts, run in a ROLE (vault
+`Modules/counterpart.md`; `Planned/Agent swarms.md` §10).
 
-What it is: the swarm's job script starts one counterpart on each of its nodes (the first one, the lead, in the
-script's foreground). It is the node's shell for the agent that holds the node: it runs the agent's commands in
-sessions that keep their working directory and environment, reports how they end, and keeps nothing else. It hears a
-lease renewal from hpc-bridge every minute or so; when none has come for the swarm's dead-man time (or the swarm's
-deadline passes), it sends its commands TERM, waits a grace, kills them and stops. The lead stopping ends the job
-(the job script exits), so no command of the scheduler's runs on a compute node.
+Roles: each launch names one on its command line (`--role`); none named reads as `swarm`, and a role this build does
+not have refuses to start (`role_of`). The role is never in counterpart.json: that file is one per facility home,
+shared by every job there. There is one role so far, `swarm`. The shared core is every role's: the exchange client
+(its credential, its proxy, its bounded and guarded listen stream: `connect`, `client_timeout`, `guard_listen`), one
+agent registered and run under a JSON-only Runtime (`run_agent`), each call off the event loop (`serve`), and a
+message pushed to a mailbox (`push_event`).
 
-This file is shipped as it is to the facility and run with its own venv's Python: the standard library only at
-import, Academy (the exchange client) only in `main()`. `Node` is the whole of its behaviour and is what the tests
-drive; `main()` only wires it to the exchange (JSON only: a pickled call is refused before it is read). Each call runs
-off the event loop (`serve`), so a long poll never holds up a renewal. It answers calls, and pushes ONE message: at its
-start, its id, to the swarm's mailbox on the exchange (`started`), so its lease is renewed without the login shape.
+The swarm role (swarm phase 3): the swarm's job script starts one counterpart on each of its nodes (the first one, the
+lead, in the script's foreground). It is the node's shell for the agent that holds the node: it runs the agent's
+commands in sessions that keep their working directory and environment, reports how they end, and keeps nothing else.
+It hears a lease renewal from hpc-bridge every minute or so; when none has come for the swarm's dead-man time (or the
+swarm's deadline passes), it sends its commands TERM, waits a grace, kills them and stops. The lead stopping ends the
+job (the job script exits), so no command of the scheduler's runs on a compute node.
+
+This file is shipped as it is to the facility (hpc_bridge.node_install) and run with its own venv's Python: the
+standard library only at import, Academy (the exchange client) only in the functions that run on the node. `Node` is
+the whole of the swarm role's behaviour and is what the tests drive; `main()` only wires it to the exchange (JSON only:
+a pickled call is refused before it is read). Each call runs off the event loop (`serve`), so a long poll never holds
+up a renewal. It answers calls, and pushes ONE message: at its start, its id, to the swarm's mailbox on the exchange
+(`started`), so its lease is renewed without the login shape.
 
 Commands run under bash, as run_shell's do. On a node the job reached over ssh (a login's environment), a command
 still sees the job's own scheduler variables ($PBS_JOBID, $PBS_NODEFILE; Slurm's), from the job's `job.env`, so the
@@ -37,6 +46,8 @@ from collections.abc import Callable
 from typing import Any
 
 SOCK_READ_S = 60.0       # an exchange stream silent this long is dead (the hosted exchange pings every 15 s)
+
+# ---- the swarm role's ----
 GRACE_S = 120.0           # between the TERM of a wind-down and the kill
 TAIL_CHARS = 8000         # a command's output is returned cut to its last this many characters
 WORK_MARKER = "HPCB_SWARM_WORK"   # every command runs with it: "<counterpart id>/<session>"
@@ -49,6 +60,11 @@ _SKIP_ENV = "PWD|OLDPWD|SHLVL|_|SHELLOPTS|BASHOPTS|BASH_*|" + WORK_MARKER
 # the job's own scheduler variables (job.env, written by the job script): the only names read from that file
 JOB_VARS = ("PBS_JOBID", "PBS_NODEFILE", "SLURM_JOB_ID", "SLURM_JOBID", "SLURM_JOB_NODELIST", "SLURM_NODELIST",
             "SLURM_JOB_NUM_NODES", "SLURM_NNODES")
+
+
+# ================================================================================================================
+# The swarm role: the node's shell for the agent that holds it, under a lease (`Node`)
+# ================================================================================================================
 
 
 class _Command:
@@ -387,6 +403,29 @@ def _q(s: str) -> str:
     return "'" + s.replace("'", "'\\''") + "'"
 
 
+def parse_args(argv: list[str]) -> dict[str, Any]:
+    """The swarm role's settings, as its job script passes them (after the role: `role_of`): `Node`'s arguments."""
+    p = argparse.ArgumentParser(prog="counterpart.py")
+    p.add_argument("--swarm", required=True)
+    p.add_argument("--job", required=True)
+    p.add_argument("--node", type=int, required=True)
+    p.add_argument("--dir", required=True)
+    p.add_argument("--dead-man-s", type=float, required=True)
+    p.add_argument("--deadline", type=float, required=True)
+    p.add_argument("--mailbox")   # the swarm's own; every build's job.sh passes it (an earlier counterpart requires it)
+    p.add_argument("--native", required=True)
+    p.add_argument("--scheduler", default="pbs")
+    p.add_argument("--lead", action="store_true")
+    a = p.parse_args(argv)
+    return {"swarm_id": a.swarm, "job_id": a.job, "node": a.node, "dir": a.dir, "dead_man_s": a.dead_man_s,
+            "deadline": a.deadline, "native": a.native, "scheduler": a.scheduler, "lead": a.lead,
+            "mailbox": a.mailbox}
+
+
+# ================================================================================================================
+# The shared core: every role's
+# ================================================================================================================
+
 async def serve(node: Node, action: Any, args: Any) -> dict[str, Any]:
     """One call the exchange delivered, run in a thread off the event loop: a poll that waits 20 s never holds up a
     renewal or the timer (the node's state is under its lock)."""
@@ -425,26 +464,6 @@ def write_secret(rel: str, text: str) -> dict[str, str]:
     finally:
         os.close(fd)
     return {"path": path, "mode": "0600"}
-
-
-# ---- what the job script passes -------------------------------------------------------------------------------------
-
-def parse_args(argv: list[str]) -> dict[str, Any]:
-    p = argparse.ArgumentParser(prog="counterpart.py")
-    p.add_argument("--swarm", required=True)
-    p.add_argument("--job", required=True)
-    p.add_argument("--node", type=int, required=True)
-    p.add_argument("--dir", required=True)
-    p.add_argument("--dead-man-s", type=float, required=True)
-    p.add_argument("--deadline", type=float, required=True)
-    p.add_argument("--mailbox")   # the swarm's own; every build's job.sh passes it (an earlier counterpart requires it)
-    p.add_argument("--native", required=True)
-    p.add_argument("--scheduler", default="pbs")
-    p.add_argument("--lead", action="store_true")
-    a = p.parse_args(argv)
-    return {"swarm_id": a.swarm, "job_id": a.job, "node": a.node, "dir": a.dir, "dead_man_s": a.dead_man_s,
-            "deadline": a.deadline, "native": a.native, "scheduler": a.scheduler, "lead": a.lead,
-            "mailbox": a.mailbox}
 
 
 # ---- the exchange's listen stream, guarded against a cut or a stall (both ends: here and hpc_bridge.exchange) -------
@@ -511,24 +530,25 @@ def guard_listen() -> None:
     HttpExchangeTransport.listen = guarded   # type: ignore[method-assign]
 
 
-# ---- on the node: the Academy wiring --------------------------------------------------------------------------------
+# ---- on the node: the Academy wiring (every role's) -----------------------------------------------------------------
+# These run on the facility, with academy installed (the tests run them only through the shipped file: `main()`).
 
 HOME = os.path.join(os.path.expanduser("~"), ".hpc-bridge", "counterpart")
 
 
-def main(argv: list[str] | None = None) -> int:   # pragma: no cover - runs on the facility, with academy installed
-    import socket
-
-    from academy.agent import Agent, action, loop
-    from academy.exchange.cloud.client import HttpExchangeFactory
-    from academy.identifier import AgentId
-    from academy.message import ActionRequest, Message
-    from academy.runtime import Runtime, RuntimeConfig
-    from academy.serialize import SerializationStrategy
-
-    kw = parse_args(list(argv) if argv is not None else __import__("sys").argv[1:])
+def read_config() -> dict[str, Any]:   # pragma: no cover
+    """counterpart.json, as the install wrote it (hpc_bridge.node_install): the exchange, and the facility's proxy."""
     with open(os.path.join(HOME, "counterpart.json")) as fh:
-        cfg = json.load(fh)
+        cfg: dict[str, Any] = json.load(fh)
+    return cfg
+
+
+def connect(cfg: dict[str, Any]) -> tuple[Any, set[str]]:   # pragma: no cover
+    """The exchange client's factory for counterpart.json's exchange: the credential its bearer token (none: an
+    exchange with no auth), each read bounded (`client_timeout`). The facility's proxy is set for the counterpart's
+    own traffic (A8): returned are the variables it set, which a command never gets (`Node.own_env_keys`)."""
+    from academy.exchange.cloud.client import HttpExchangeFactory
+
     headers: dict[str, str] = {}
     cred = os.environ.get("HPCB_COUNTERPART_CRED") or os.path.join(HOME, "credential")
     if (tok := read_credential(cred)) is not None:
@@ -538,10 +558,55 @@ def main(argv: list[str] | None = None) -> int:   # pragma: no cover - runs on t
         if cfg.get("proxy") and k not in os.environ:
             os.environ[k] = cfg["proxy"]
             added.add(k)
+    return HttpExchangeFactory(cfg["exchange"], additional_headers=headers, client_timeout=client_timeout()), added
+
+
+async def push_event(agent: Any, mailbox: str, event: dict[str, Any]) -> None:   # pragma: no cover
+    """One message from `agent` (a running Academy agent) to `mailbox` on the exchange: `event`, as an `event` action,
+    sent and waited on at most 10 s, its answer never read. One that fails is dropped (the swarm role's one `started`:
+    hpc-bridge reads the job's directory as the second path)."""
+    from academy.identifier import AgentId
+    from academy.message import ActionRequest, Message
+    from academy.serialize import SerializationStrategy
+
+    try:
+        box: Any = AgentId(uid=uuid.UUID(mailbox), name=None, role="agent")
+        hello = ActionRequest(action="event", pargs=(event,), serialization=SerializationStrategy.JSON,
+                              kind="action-request")
+        sent = agent.agent_exchange_client.send(Message.create(agent.agent_id, box, hello))
+        await asyncio.wait_for(sent, 10)
+    except Exception:  # noqa: BLE001 - not heard this way: hpc-bridge reads the job's directory
+        pass
+
+
+def run_agent(factory: Any, agent: Any, name: str) -> None:   # pragma: no cover
+    """Register `agent` (an Academy Agent class) on the exchange as `name` and run it until it shuts down: JSON only
+    (A1: a pickled call is refused before it is read), its listen stream guarded (`guard_listen`)."""
+    from academy.runtime import Runtime, RuntimeConfig
+    from academy.serialize import SerializationStrategy
+
     JSON = SerializationStrategy.JSON
-    factory = HttpExchangeFactory(cfg["exchange"], additional_headers=headers, client_timeout=client_timeout())
-    node = Node(**kw, host=socket.gethostname(), proxy=cfg.get("proxy"))
-    node.own_env_keys = added
+
+    async def run() -> None:
+        uc = await factory.create_user_client(start_listener=False)
+        try:
+            reg = await uc.register_agent(agent, name=name)
+        finally:
+            await uc.close()
+        cfg_rt = RuntimeConfig(allowed_deserializers={JSON}, default_serializer=JSON)
+        await Runtime(agent(), exchange_factory=factory, registration=reg, config=cfg_rt).run_until_complete()
+
+    guard_listen()
+    asyncio.run(run())
+
+
+# ---- on the node: the swarm role's agent ----------------------------------------------------------------------------
+
+def swarm_agent(node: Node) -> Any:   # pragma: no cover
+    """The swarm role's Academy agent class: every call goes to `node` (`serve`); its clock takes the agent's id,
+    announces it, pushes its one `started` message to the swarm's mailbox, then ticks every second (in a thread) until
+    the node stops."""
+    from academy.agent import Agent, action, loop
 
     class Counterpart(Agent):
         @action
@@ -553,14 +618,7 @@ def main(argv: list[str] | None = None) -> int:   # pragma: no cover - runs on t
             node.id = str(self.agent_id.uid)
             node.announce()
             if node.mailbox:   # ONE message, sent and not waited on; the job's directory is the second path
-                try:
-                    box: Any = AgentId(uid=uuid.UUID(node.mailbox), name=None, role="agent")
-                    hello = ActionRequest(action="event", pargs=(node.started(),), serialization=JSON,
-                                          kind="action-request")
-                    sent = self.agent_exchange_client.send(Message.create(self.agent_id, box, hello))
-                    await asyncio.wait_for(sent, 10)
-                except Exception:  # noqa: BLE001 - not heard this way: hpc-bridge reads counterparts/node<i>.json
-                    pass
+                await push_event(self, node.mailbox, node.started())
             while not shutdown.is_set() and not node.stopped:
                 await asyncio.to_thread(node.tick)
                 try:
@@ -569,17 +627,41 @@ def main(argv: list[str] | None = None) -> int:   # pragma: no cover - runs on t
                     pass
             self.agent_shutdown()
 
-    async def run() -> None:
-        uc = await factory.create_user_client(start_listener=False)
-        try:
-            reg = await uc.register_agent(Counterpart, name=f"hpcb-{kw['swarm_id']}-{kw['node']}")
-        finally:
-            await uc.close()
-        cfg_rt = RuntimeConfig(allowed_deserializers={JSON}, default_serializer=JSON)
-        await Runtime(Counterpart(), exchange_factory=factory, registration=reg, config=cfg_rt).run_until_complete()
+    return Counterpart
 
-    guard_listen()
-    asyncio.run(run())
+
+def run_swarm(argv: list[str]) -> None:   # pragma: no cover
+    """The swarm role: its settings (`parse_args`), its exchange client, its `Node`, run as `hpcb-<swarm>-<node>`."""
+    import socket
+
+    kw = parse_args(argv)
+    cfg = read_config()
+    factory, added = connect(cfg)
+    node = Node(**kw, host=socket.gethostname(), proxy=cfg.get("proxy"))
+    node.own_env_keys = added
+    run_agent(factory, swarm_agent(node), f"hpcb-{kw['swarm_id']}-{kw['node']}")
+
+
+# ---- the role, and main --------------------------------------------------------------------------------------------
+
+ROLES = {"swarm": run_swarm}   # each role this build has, and how it starts
+
+
+def role_of(argv: list[str]) -> tuple[str, list[str]]:
+    """The role this launch names (`--role`), and the rest of its arguments: the role's own, ids and paths, for its
+    parser. None named reads as `swarm` (a swarm's job script names none). A role this build does not have refuses to
+    start: argparse's error, saying so, and exit status 2 — before counterpart.json or the credential is read."""
+    p = argparse.ArgumentParser(prog="counterpart.py", add_help=False, allow_abbrev=False)
+    p.add_argument("--role", default="swarm")
+    a, rest = p.parse_known_args(argv)
+    if a.role not in ROLES:
+        p.error(f"no role {a.role!r} in this counterpart (its roles: {', '.join(ROLES)}): it does not start")
+    return str(a.role), rest
+
+
+def main(argv: list[str] | None = None) -> int:   # pragma: no cover - runs on the facility, with academy installed
+    role, rest = role_of(list(argv) if argv is not None else __import__("sys").argv[1:])
+    ROLES[role](rest)
     return 0
 
 

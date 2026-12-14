@@ -279,6 +279,18 @@ installed plugin only when that version changes); git tags mark releases.
   are drawn from the branch alone; `badges/*.json` is no longer generated, a rebuild deletes it and the allow-list
   refuses it. Run `python -m live.run --apply <latest saved sweep> --push` once to bring the branch's documents up to
   date (the results are kept).
+- **Internal: the counterpart is the one node program, in roles; its install has a module of its own** (no behaviour
+  change; the job stewards' step 2; vault `Modules/counterpart.md`, `Modules/node_install.md`,
+  `Modules/swarm_sched.md`; proof `tests/test_node_roles.py`). `counterpart.py` takes its role per launch, from its
+  command line (`--role`, `counterpart.role_of`), never from counterpart.json (one per facility home, shared by every
+  job there): none named reads as `swarm`, the only role so far, and an unknown one refuses to start (exit 2, saying
+  so). Inside the shipped file the swarm role (`Node`: the sessions, the lease, the dead-man switch, the actions;
+  `parse_args`; `swarm_agent`, `run_swarm`) is apart from the shared core (`serve`, the credential, `client_timeout`,
+  `guard_listen`, `read_config`, `connect`, `push_event`, `run_agent`). The facility home's install moved unchanged
+  from `swarm_sched` into `node_install.py` (`COUNTERPART_DIR`, `ACADEMY`, `shipped`, `node_config`, `install_cmd`,
+  `write_credential`, the last two once `swarm_sched.install_cmd` and `_write_token`); `swarm_sched.lay_down` keeps
+  where the install runs and how it is retried. A swarm's commands, files, job script, mailbox message and answers are
+  byte for byte what they were (the install's command checked against main's).
 
 ### Added
 - **The live runner's billed `runs` level: one small block per route, its cost reconciled with the scheduler's own

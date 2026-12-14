@@ -94,7 +94,7 @@ jail image by `run_smoke.sh`, no auth, `HPC_BRIDGE_EXCHANGE_URL`. The user's out
   endpoint's login host binds at once (`reused`, no probe), and `batch_checks.connect_byo` expected a probe. Both
   fixed test first.
 - **Proven by that run:** the exchange container and the counterparts over plain http; the counterpart venv built
-  from PyPI on the login node (academy-py 1.0.0, as `swarm_sched.ACADEMY` and the lock pin it); the takeover after the
+  from PyPI on the login node (academy-py 1.0.0, as `node_install.ACADEMY` and the lock pin it); the takeover after the
   SIGKILL; a second facility id on the same endpoint; PBS's record of the swarm's job (one_meter); the capacity queue
   as set up.
 - **Still unmodelled:** the capacity queue's `max_queued` and debug's limits, `node_proxy`, the exchange's auth.
@@ -185,7 +185,7 @@ are the loop's alone (no spend call waits); renewals before reads; a teardown wa
 job to be gone; an unreadable closing swarm closes unconfirmed after deadline + walltime, naming the qdel; the token's
 expiry is checked against the deadline at the submit; discovered counterpart ids are confirmed by the counterpart.
 **Round 3** (the user's rulings; `tests/test_swarm_phase3_r3.py`): **academy-py 1.0.0 is a required dependency**
-(pinned with `swarm_sched.ACADEMY`; bump both, then `uv lock`); the 47 h cap stays for the pilot; `node_proxy` is a
+(pinned with `node_install.ACADEMY`; bump both, then `uv lock`); the 47 h cap stays for the pilot; `node_proxy` is a
 facility details/catalog field (ALCF: `http://proxy.alcf.anl.gov:3128`), the counterparts' and the venv build's alone;
 the exchange's consent and token ride the user's `hpc-bridge confirm` sign-in (scope from academy-py), kept with the
 confirmation for the swarm's life; the counterpart's venv is built on the login node, through the proxy if PyPI needs

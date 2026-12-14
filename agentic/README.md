@@ -520,7 +520,7 @@ ssh from its first, Aurora's filesystems rule and `capacity` queue. They are swe
 HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=aurora ./agentic/run_smoke.sh swarm_one_meter
 ```
 
-The counterparts' venv is built on the login node from PyPI (`academy-py`, `swarm_sched.ACADEMY`) at the first swarm of
+The counterparts' venv is built on the login node from PyPI (`academy-py`, `node_install.ACADEMY`) at the first swarm of
 a stack, as on Aurora. That is the one download a swarm cell makes inside the fake cluster.
 
 ## Agent cells: sizing and envs driven by a model (`harness/agent_cells.py`, `harness/agent_checks.py`)

@@ -1,0 +1,95 @@
+"""The node program's install in the facility home: `~/.hpc-bridge/counterpart/` (vault `Modules/node_install.md`).
+
+What it is: every mode that starts the node program (hpc_bridge.counterpart, one file run in a role) on a facility's
+compute nodes lays it down here first, over the free login shape: the shipped file as it is, its own venv with
+academy-py (built once, on the login node), counterpart.json (the exchange it reaches, and the facility's
+`node_proxy`), and the exchange credential (a 0600 file, written by a function task: never in a shell's text). The
+directory is one per facility home, shared by every job there, so nothing in it is a job's own: a job's settings are
+in its job script's command line.
+
+This module builds the install's command and writes the credential. Where the command runs (which login session) and
+how a lost or slow install is retried are the caller's: today hpc_bridge.swarm_sched's `lay_down`.
+"""
+from __future__ import annotations
+
+import asyncio
+import base64
+import hashlib
+import json
+import shlex
+from pathlib import Path
+from typing import Any
+
+from .context import AppCtx
+
+COUNTERPART_DIR = ".hpc-bridge/counterpart"   # in the facility home
+ACADEMY = "academy-py==1.0.0"
+
+
+def shipped() -> bytes:
+    """The node program as the install writes it: hpc_bridge/counterpart.py, as it is."""
+    from . import counterpart
+
+    return Path(counterpart.__file__).read_bytes()
+
+
+def _lock_s() -> int:
+    """How long an install waits for another's lock: a login task's own ceiling (the first is killed by then)."""
+    from .config import _task_ceiling_s
+    from .shapes import shape_config
+
+    return int(_task_ceiling_s(shape_config("login")))
+
+
+def node_config(app: AppCtx, exchange_url: str) -> dict[str, Any]:
+    """counterpart.json: the exchange the node program reaches, and the facility's `node_proxy` (its details or
+    catalog entry: the one way in), which is the node program's alone."""
+    cfg: dict[str, Any] = {"exchange": exchange_url}
+    if (proxy := getattr(getattr(app.facility, "profile", None), "node_proxy", None)):
+        cfg["proxy"] = str(proxy)
+    return cfg
+
+
+def install_cmd(cfg: dict[str, Any]) -> str:
+    """One POSIX command for the free login shape: the counterpart's directory (0700), counterpart.py (the shipped
+    file, written again only when its sha256 differs), its venv with academy-py (built once, ON THE LOGIN NODE, with
+    the user's `uv`, a Python >= 3.10; marked `.ready` when whole), counterpart.json (`cfg`). The venv build reaches
+    PyPI directly, and when that fails and the facility names a `node_proxy`, once more through it (ALCF's login nodes
+    may need it) — the proxy is set for that build alone. It answers HPCB_CP_READY, or HPCB_CP_FAILED and why."""
+    src = shipped()
+    sha = hashlib.sha256(src).hexdigest()
+    b64 = base64.b64encode(src).decode()
+    cfg64 = base64.b64encode(json.dumps(cfg, sort_keys=True).encode()).decode()
+    build = (f'rm -rf "$d/venv" && "$u" venv "$d/venv" --python ">=3.10" && "$u" pip install --python '
+             f'"$d/venv/bin/python" "{ACADEMY}" && touch "$d/venv/.ready"')
+    if cfg.get("proxy"):
+        p = shlex.quote(str(cfg["proxy"]))
+        build = (f"{{ {build}; }} || ( export https_proxy={p} http_proxy={p} HTTPS_PROXY={p} HTTP_PROXY={p}; "
+                 f"{build} )")
+    return (f'umask 077; d="$HOME/{COUNTERPART_DIR}"; mkdir -p "$d" && chmod 700 "$d" '
+            '|| { echo "HPCB_CP_FAILED cannot create $d"; exit 0; }; '
+            # one install at a time per facility home (two collects, or a restart's resend, never race on the venv's
+            # rm -rf): where the login node has flock (util-linux), the second waits for the first — at most an install
+            # task's own ceiling, as envs' builds wait (by then the first was killed) — then finds .ready
+            f'exec 9>"$d/install.lock"; command -v flock >/dev/null 2>&1 && flock -w {_lock_s()} 9; '
+            'h=$( (sha256sum "$d/counterpart.py" 2>/dev/null || shasum -a 256 "$d/counterpart.py" 2>/dev/null) '
+            '| cut -c1-64); '
+            f'if [ "$h" != "{sha}" ]; then printf %s \'{b64}\' | base64 --decode > "$d/counterpart.py.new" '
+            '&& mv "$d/counterpart.py.new" "$d/counterpart.py"; fi; '
+            'if [ ! -f "$d/venv/.ready" ]; then u=$(command -v uv 2>/dev/null || echo "$HOME/.local/bin/uv"); '
+            f'{{ {build}; }} '
+            '>"$d/venv.log" 2>&1 || { echo "HPCB_CP_FAILED the counterpart venv (see $d/venv.log)"; exit 0; }; fi; '
+            f"printf %s '{cfg64}' | base64 --decode > \"$d/counterpart.json\"; "
+            'echo HPCB_CP_READY')
+
+
+async def write_credential(app: AppCtx, tok: str) -> None:
+    """The exchange token into the node program's 0600 file (`credential`, in a 0700 directory), by a FUNCTION task
+    on the login shape: never in a shell's text (another user's `ps` on the login node would show it). The function
+    (counterpart.write_secret) goes as its source (`runner.submit_function`), the secret as its argument: the endpoint
+    has no hpc_bridge, and Python 3.14's dill cannot pickle code."""
+    from . import counterpart, warmth
+
+    runner = warmth._runner_for(app, "login")
+    fut = runner.submit_function(counterpart.write_secret, f"{COUNTERPART_DIR}/credential", tok)
+    await asyncio.to_thread(fut.result, 120)
