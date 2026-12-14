@@ -754,12 +754,133 @@ async def test_a_look_is_skipped_while_the_login_shape_is_busy_as_it_would_start
 
 
 @needs_posix_shell
-async def test_a_poll_on_a_check_under_35_s_old_never_looks(monkeypatch, tmp_path):
-    app, _runner, _block, root, _ud = await _refused(monkeypatch, tmp_path, taken_ago=20.0)
+async def test_a_poll_on_a_check_under_35_s_old_never_looks_and_keeps_the_look_owed(monkeypatch, tmp_path):
+    # a cheap condition touches no login node, so it spends nothing (review round 2 — RED on 4abae26: the look was
+    # marked taken before it ran): once the check is old enough, a poll reusing that probe takes the look
+    app, runner, _block, root, _ud = await _refused(monkeypatch, tmp_path, taken_ago=20.0)
     log = _login(monkeypatch, root, tmp_path)
     out = await _poll(app)
     assert out.phase == "cold_start" and _LIKELY in out.notice and _kinds(log) == ["probe"], (out.phase, out.notice)
     _yes_kept(app)
+    assert app.shapes["compute"].probe_said[3] is True
+    runner.taken = {k: time.time() - 120.0 for k in runner.taken}   # (taken before the bad state, as the cell's log has)
+    out = await _poll(app)
+    assert out.phase == "failed" and _kinds(log) == ["probe", "evidence"], (out.phase, out.notice)
+
+
+@needs_posix_shell
+async def test_a_poll_cancelled_mid_look_leaves_the_look_owed(monkeypatch, tmp_path):
+    # review round 2 (R3) — RED on 4abae26: the look was marked taken before it ran, so a poll the client cancelled
+    # mid-look (Esc, during a call of up to 35 s) spent it with no verdict, and the next poll inside the window sent
+    # nothing. A probe's look is spent only once its evidence command has run to completion
+    app, _runner, _block, root, _ud = await _refused(monkeypatch, tmp_path)
+    log = _login(monkeypatch, root, tmp_path)
+    inner = server._run_shell
+    arrived = asyncio.Event()
+
+    async def slow_once(a, command, **kw):
+        if "HPCB_UEP" in command and not arrived.is_set():
+            arrived.set()
+            await asyncio.sleep(30)
+        return await inner(a, command, **kw)
+
+    monkeypatch.setattr(server, "_run_shell", slow_once)
+    task = asyncio.ensure_future(_poll(app))
+    await asyncio.wait_for(arrived.wait(), 10)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert app.shapes["compute"].probe_said[3] is True and not app.lock.locked()
+    _yes_kept(app)
+    del log[:]
+    out = await _poll(app)                                       # inside the window: the owed look, no second probe
+    assert out.phase == "failed" and out.notice.startswith(_SHELL_VOIDED), (out.phase, out.notice)
+    assert _kinds(log) == ["evidence"] and app.resolved_checks["check-1"] == "lost"
+
+
+@needs_posix_shell
+async def test_a_look_cut_off_behind_a_login_command_started_after_the_reread_leaves_the_look_owed(monkeypatch,
+                                                                                                   tmp_path):
+    # review round 2 (R4) — RED on 4abae26: the agent's login command started between the busy re-read and the look
+    # (the record's flush and read take up to 10 s), the look waited behind it until _EVIDENCE_TIMEOUT_S, and the
+    # probe's look was spent. Cut off, it settled nothing: the look stays owed, and a poll with the worker free takes it
+    app, _runner, _block, root, _ud = await _refused(monkeypatch, tmp_path)
+    log = _login(monkeypatch, root, tmp_path)
+    login = app.shapes["login"]
+    real_read = warmth._read_checks
+
+    async def read(eid, timeout=5.0):
+        login.inflight = 1                                       # the agent's login command starts meanwhile
+        return await real_read(eid, timeout)
+
+    inner = server._run_shell
+
+    async def behind_the_command(a, command, **kw):
+        if "HPCB_UEP" in command and login.inflight:
+            await asyncio.sleep(30)                              # the login worker's one slot is taken
+        return await inner(a, command, **kw)
+
+    timeout = server._EVIDENCE_TIMEOUT_S
+    monkeypatch.setattr(warmth, "_read_checks", read)
+    monkeypatch.setattr(server, "_run_shell", behind_the_command)
+    monkeypatch.setattr(server, "_EVIDENCE_TIMEOUT_S", 0.2)
+    out = await _poll(app)
+    assert out.phase == "cold_start" and _LIKELY in out.notice and _kinds(log) == ["probe"], (out.phase, out.notice)
+    assert app.shapes["compute"].probe_said[3] is True
+    _yes_kept(app)
+    login.inflight = 0
+    monkeypatch.setattr(warmth, "_read_checks", real_read)
+    monkeypatch.setattr(server, "_EVIDENCE_TIMEOUT_S", timeout)
+    out = await _poll(app)                                       # the worker free, inside the window: the owed look
+    assert out.phase == "failed" and _kinds(log) == ["probe", "evidence"], (out.phase, out.notice)
+
+
+@needs_posix_shell
+async def test_ensure_endpoint_up_looks_on_its_own_refused_probe_whatever_a_concurrent_poll_does(monkeypatch,
+                                                                                                tmp_path):
+    # review round 2 (R6) — RED on 4abae26: two probes in flight land while a third call holds app.lock; the poll's look
+    # check, queued on the lock, took the look ensure_endpoint_up's own fresh probe had just recorded, so
+    # ensure_endpoint_up answered "likely REJECTED" without looking, as it never did before. It looks whenever its own
+    # probe quoted a refusal of these terms (as on adc9bff); concurrent calls may each look
+    app, _runner, _block, root, _ud = await _refused(monkeypatch, tmp_path)
+    log = _login(monkeypatch, root, tmp_path, mangle=_Samples(disagree=True))
+    inner = server._run_shell
+    held, both = [], asyncio.Event()
+
+    async def hold_probes(a, command, **kw):
+        if "HPCB_ERR" in command:
+            ev = asyncio.Event()
+            held.append(ev)
+            if len(held) == 2:
+                both.set()
+            await ev.wait()
+        return await inner(a, command, **kw)
+
+    monkeypatch.setattr(server, "_run_shell", hold_probes)
+    poll = asyncio.ensure_future(_poll(app))
+    await asyncio.sleep(0.05)                                    # the poll's probe goes out first
+    ensure = asyncio.ensure_future(_ensure_endpoint_up(app))
+    await asyncio.wait_for(both.wait(), 10)
+    has, go = asyncio.Event(), asyncio.Event()
+
+    async def holder():                                          # any call that holds app.lock across an await
+        async with app.lock:
+            has.set()
+            await go.wait()
+
+    other = asyncio.ensure_future(holder())
+    await has.wait()
+    held[0].set()
+    await asyncio.sleep(0.05)                                    # the poll's probe lands and queues to record
+    held[1].set()
+    await asyncio.sleep(0.05)                                    # ensure_endpoint_up's lands and queues behind it
+    go.set()
+    await other
+    res, out = await ensure, await poll
+    assert sorted(_kinds(log)) == ["evidence", "evidence", "probe", "probe"], _kinds(log)
+    assert res.status == "provisioning" and _LIKELY in res.notice and out.phase == "cold_start", (res.status, out.phase)
+    _yes_kept(app)
+    assert app.shapes["compute"].probe_said[3] is False          # both looks ran to completion: the look is spent
 
 
 @needs_posix_shell
@@ -799,11 +920,11 @@ async def test_a_slow_look_is_cut_off_and_the_poll_answers_the_cold_start(monkey
 
 @needs_posix_shell
 async def test_ensure_endpoint_up_and_a_poll_racing_void_once(monkeypatch, tmp_path):
-    # Two probes in flight at once (a poll that found no recent probe to reuse, and ensure_endpoint_up's), each with its
-    # own look owed: the first takes its look, then the second probe lands and takes its own, and both looks reach the
-    # login node before either voids. The lock's second reading (the same block, still confirmed, the same checks
-    # unresolved) stands the later void down — one verdict, recorded once. (A poll that reuses a probe whose look was
-    # taken never looks: test_a_probe_gets_one_look_and_a_probe_after_the_window_gets_its_own.)
+    # Concurrent calls may each look: two probes in flight at once (a poll that found no recent probe to reuse, and
+    # ensure_endpoint_up's), the second landing once the first has sent its look, and both looks reach the login node
+    # before either voids. The lock's second reading (the same block, still confirmed, the same checks unresolved)
+    # stands the later void down — one verdict, recorded once. (Sequential polls inside the window look at most once
+    # per probe, once a look has completed: test_a_probe_gets_one_look_and_a_probe_after_the_window_gets_its_own.)
     app, _runner, _block, root, _ud = await _refused(monkeypatch, tmp_path)
     log = _login(monkeypatch, root, tmp_path)
     inner = server._run_shell
