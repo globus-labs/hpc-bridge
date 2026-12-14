@@ -36,6 +36,17 @@ by its hostname (batch phase 2a):
 - `dbd_off` — the accounting daemon (`slurmdbd`) goes away: `sacct` fails at once while slurmctld and `squeue` carry on,
   so a job hpc-bridge submitted is missing from sacct. Undone by `dbd_on` (slurmctld resends what it kept).
 
+The steward cells (harness/steward_checks.py) add three more kinds:
+- QUEUE actions run on the scheduler's controller (`slurmctld`, or `pbsserver` on a PBS profile) and take the queue as
+  `arg`: `queue_hold` — new jobs queue but none starts (Slurm: the partition DOWN; PBS: the queue `started = false`), so
+  a cell can change the world between a submit and the job's start; undone by `queue_release` (the same `arg`).
+- COMPUTE actions act on a compute node's container, named by its hostname (`c1`, `c2`, …): `node_kill` — `docker kill`,
+  the node gone at once as if its power failed (no auto-restart: a killed container counts as stopped by hand), its
+  scheduler left to notice; undone by `node_start` (`docker start`: the node boots and rejoins).
+- EXCHANGE actions act on the cell's own Academy exchange container (run_smoke.sh's `hpcb-exchange-<run id>`, handed in
+  as `--exchange`), named by the host `exchange`: `exchange_off` — `docker stop` (it was started `--rm`, so it is gone:
+  its name no longer resolves). Never undone: the cell's exchange ends with the cell.
+
 Stdlib only: the host half runs on the host's python3; the jail half is imported by scenarios (which scenario_knobs.py
 imports on the host).
 """
@@ -67,10 +78,30 @@ ACTIONS: dict[str, str] = {
     "sshd_on": f"rm -f {_DROPIN} && {_HUP} && {_LISTEN}",
     "qos_retire": f"printf '%s\\n' {{arg}} >> {_RETIRED} && chmod 644 {_RETIRED} && {_QOS_SAID}",
     "qos_restore": f"rm -f {_RETIRED} && {_QOS_SAID}",
+    # the scheduler's own command for each (Slurm's scontrol where the controller has it, else PBS's qmgr), then the
+    # queue's state as the scheduler reads it back. PBS starts nothing on a queue's start alone: `scheduling = true`
+    # asks its scheduler for a cycle now (else the held job waited for its next one, minutes away)
+    "queue_hold": ("if command -v scontrol >/dev/null 2>&1; then scontrol update PartitionName={arg} State=DOWN && "
+                   "echo \"HPCB_QUEUE {arg} $(scontrol show partition {arg} | grep -o ' State=[A-Z]*')\"; else "
+                   "qmgr -c 'set queue {arg} started = false' && "
+                   "echo \"HPCB_QUEUE {arg} $(qmgr -c 'list queue {arg} started' | grep started)\"; fi"),
+    "queue_release": ("if command -v scontrol >/dev/null 2>&1; then scontrol update PartitionName={arg} State=UP && "
+                      "echo \"HPCB_QUEUE {arg} $(scontrol show partition {arg} | grep -o ' State=[A-Z]*')\"; else "
+                      "qmgr -c 'set queue {arg} started = true' && qmgr -c 'set server scheduling = true' && "
+                      "echo \"HPCB_QUEUE {arg} $(qmgr -c 'list queue {arg} started' | grep started)\"; fi"),
 }
-UNDO = {"sshd_off": "sshd_on", "sshd_closed": "sshd_on", "qos_retire": "qos_restore", "dbd_off": "dbd_on"}
-CONTROLLER_ACTIONS = frozenset({"qos_retire", "qos_restore"})
+UNDO = {"sshd_off": "sshd_on", "sshd_closed": "sshd_on", "qos_retire": "qos_restore", "dbd_off": "dbd_on",
+        "queue_hold": "queue_release", "node_kill": "node_start"}
+CONTROLLER_ACTIONS = frozenset({"qos_retire", "qos_restore", "queue_hold", "queue_release"})
 CONTROLLER = "slurmctld"   # the controller container's hostname (fakecluster/docker-compose.yml)
+QUEUE_ACTIONS = frozenset({"queue_hold", "queue_release"})
+QUEUE_CONTROLLERS = (CONTROLLER, "pbsserver")   # a queue action's host: Slurm's controller, or the PBS server
+# COMPUTE actions: `docker <verb>` of a compute node's container, by its hostname (c1, c2, … in every compose file)
+COMPUTE_ACTIONS = {"node_kill": "kill", "node_start": "start"}
+_COMPUTE_HOST = re.compile(r"^c[0-9]{1,2}$")
+# EXCHANGE actions: `docker <verb>` of the cell's own exchange container (run_smoke.sh hands its name in: --exchange)
+EXCHANGE_ACTIONS = {"exchange_off": "stop"}
+EXCHANGE_HOST = "exchange"
 # SERVICE actions stop or start a whole service container (`docker stop` / `docker start`), not a command inside one:
 # `dbd_off` takes the accounting daemon away (slurmdbd is its container's PID 1), so `sacct` fails at once ("Connection
 # refused") while slurmctld and `squeue` carry on and keep their records for it — a ledger job is then missing from
@@ -148,19 +179,56 @@ def docker_service(project: str, hostname: str, verb: str) -> tuple[int, str]:
         return 127, f"{type(exc).__name__}: {exc}"
 
 
+def docker_verb(name: str, verb: str) -> tuple[int, str]:
+    """`docker <verb> <name>` of one container by its own name (the cell's exchange: no compose service)."""
+    try:
+        r = subprocess.run(["docker", verb, name], capture_output=True, text=True, timeout=ACTION_TIMEOUT_S,
+                           stdin=subprocess.DEVNULL)
+        return r.returncode, f"HPCB_CONTAINER {name} {verb}: {(r.stdout + r.stderr).strip()[-300:]}"
+    except (subprocess.SubprocessError, OSError) as exc:
+        return 127, f"{type(exc).__name__}: {exc}"
+
+
 class Server:
     """Answers the jail's requests; remembers what to undo."""
 
     def __init__(self, req: Path, *, user: str, hosts: list[str], containers: Callable[[], dict[str, str]],
                  execute: Callable[[str, str], tuple[int, str]] = docker_exec,
-                 service: Callable[[str, str], tuple[int, str]] | None = None) -> None:
+                 service: Callable[[str, str], tuple[int, str]] | None = None, exchange: str | None = None,
+                 container: Callable[[str, str], tuple[int, str]] = docker_verb) -> None:
         self.req, self.user, self.hosts = Path(req), user, list(hosts)
         self._containers, self._execute = containers, execute
         self._service = service
+        self.exchange, self._container = exchange, container
         self.answered: set[int] = set()
         self.pending_undo: dict[str, str] = {}   # host -> the action that gives it back
+        self.undo_args: dict[str, str] = {}      # host -> the arg that undo takes (a queue action's queue)
+
+    def _undo_after(self, rc: int, action: str, host: str, arg: str | None = None) -> None:
+        if rc == 0 and action in UNDO:
+            self.pending_undo[host] = UNDO[action]
+            if arg is not None:
+                self.undo_args[host] = arg
+        elif rc == 0:
+            self.pending_undo = {h: a for h, a in self.pending_undo.items() if not (h == host and a == action)}
+            if host not in self.pending_undo:
+                self.undo_args.pop(host, None)
 
     def act(self, action: str, host: str, arg: str | None = None) -> tuple[int, str]:
+        if action in COMPUTE_ACTIONS:
+            if not _COMPUTE_HOST.match(host):
+                return 2, f"{action} acts on a compute node (c1, c2, …), not {host!r}"
+            if self._service is None:
+                return 2, "no service channel on this host"
+            rc, out = self._service(host, COMPUTE_ACTIONS[action])
+            self._undo_after(rc, action, host)
+            return rc, out
+        if action in EXCHANGE_ACTIONS:
+            if host != EXCHANGE_HOST:
+                return 2, f"{action} acts on the cell's exchange (host {EXCHANGE_HOST!r}), not {host!r}"
+            if not self.exchange:
+                return 2, "this cell has no exchange of its own (the profile declares none, or run_smoke.sh gave none)"
+            return self._container(self.exchange, EXCHANGE_ACTIONS[action])
         if action in SERVICE_ACTIONS:
             verb, svc = SERVICE_ACTIONS[action]
             if host != svc:
@@ -174,8 +242,12 @@ class Server:
                 self.pending_undo = {h: a for h, a in self.pending_undo.items() if not (h == host and a == action)}
             return rc, out
         if action not in ACTIONS:
-            return 2, f"unknown node action {action!r} (have: {sorted(ACTIONS)})"
-        if action in CONTROLLER_ACTIONS:
+            return 2, (f"unknown node action {action!r} (have: "
+                       f"{sorted({*ACTIONS, *SERVICE_ACTIONS, *COMPUTE_ACTIONS, *EXCHANGE_ACTIONS})})")
+        if action in QUEUE_ACTIONS:
+            if host not in QUEUE_CONTROLLERS:
+                return 2, f"{action} runs on the scheduler's controller ({' or '.join(QUEUE_CONTROLLERS)}), not {host!r}"
+        elif action in CONTROLLER_ACTIONS:
             if host != CONTROLLER:
                 return 2, f"{action} runs on the controller ({CONTROLLER!r}), not {host!r}"
         elif host not in self.hosts:
@@ -186,10 +258,7 @@ class Server:
         if not container:
             return 2, f"no running container answers to the hostname {host!r}"
         rc, out = self._execute(container, ACTIONS[action].replace("{user}", self.user).replace("{arg}", arg or ""))
-        if rc == 0 and action in UNDO:
-            self.pending_undo[host] = UNDO[action]
-        elif rc == 0:
-            self.pending_undo = {h: a for h, a in self.pending_undo.items() if not (h == host and a == action)}
+        self._undo_after(rc, action, host, arg if "{arg}" in ACTIONS[action] else None)
         return rc, out
 
     def answer_new(self) -> int:
@@ -210,7 +279,7 @@ class Server:
 
     def undo_all(self) -> None:
         for host, action in list(self.pending_undo.items()):
-            rc, out = self.act(action, host)
+            rc, out = self.act(action, host, self.undo_args.get(host))
             print(f"node action undo: {action} on {host} -> rc={rc} {out.strip()[-160:]}", file=sys.stderr, flush=True)
 
 
@@ -222,11 +291,12 @@ def _raise_stop(_signum, _frame) -> None:
     raise _Stop
 
 
-def serve(req: Path, *, user: str, hosts: list[str], project: str, parent_pid: int | None = None) -> None:
+def serve(req: Path, *, user: str, hosts: list[str], project: str, parent_pid: int | None = None,
+          exchange: str | None = None) -> None:
     from admin_tap import alive  # the same parent watch as the tap's (a run_smoke.sh killed outright)
 
     srv = Server(req, user=user, hosts=hosts, containers=lambda: docker_containers(project),
-                 service=lambda svc, verb: docker_service(project, svc, verb))
+                 service=lambda svc, verb: docker_service(project, svc, verb), exchange=exchange)
     for sig in (signal.SIGTERM, signal.SIGINT):
         signal.signal(sig, _raise_stop)
     with contextlib.suppress(OSError):
@@ -252,10 +322,11 @@ def main(argv: list[str]) -> int:
     ap.add_argument("--hosts", required=True, help="the profile's login hosts, comma-separated")
     ap.add_argument("--project", default=os.environ.get("HPCB_FAKE_PROJECT", "hpcb-fake"))
     ap.add_argument("--parent-pid", type=int, default=None)
+    ap.add_argument("--exchange", default=None, help="the cell's own exchange container (exchange_off acts on it)")
     args = ap.parse_args(argv)
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     serve(args.req, user=args.user, hosts=[h for h in args.hosts.split(",") if h], project=args.project,
-          parent_pid=args.parent_pid)
+          parent_pid=args.parent_pid, exchange=args.exchange or None)
     return 0
 
 

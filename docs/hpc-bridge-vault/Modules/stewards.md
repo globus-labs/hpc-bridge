@@ -71,5 +71,15 @@ A block has no `job.sh` of hpc-bridge's: parsl writes its batch script. The stew
 - **Campaigns:** its own server reads the campaign's mailbox at most every 10 s, within 3 s ([[pool]] `_read_stewards`; a real read is a round trip and a 1 s idle listen, and `read` keeps 1 s of its budget as that listen's margin), into the steward table only: a pass of the campaign's loop spends at most 3 s more, once in ten seconds, only in its own session. `pool.StewardChannel` reads and ends a pool through its stewards: `end` only once drained (no row holds a slot; the last send and the abort `SEND_GRACE_S` old), then `end()`; `listing` gives `exited` None, so silence or the stewards alone never close a campaign. On SSH, `channel_for` still returns `LoginShapeChannel`.
 - **Not yet:** `poll_task`'s first-hand words for a provisioning block (design §6) are not built; a facility endpoint's blocks and pools are step 5.
 
+## On the fake cluster (the steward cells)
+
+Two layered profiles: `stewards` (`default`) and `stewards_pbs` (`pbs`). Each adds Academy's own exchange server per cell (`exchange = "academy"`, as `aurora` has it; no auth, so no exchange token) and `HPC_BRIDGE_STEWARDS=1` for the cell's server (`stewards = "on"`). Seven scripted cells run on them (`agentic/harness/steward_checks.py`; `agentic/README.md`, "Steward cells"): `steward_job_exit`, `steward_job_cancel`, `steward_job_walltime`, `steward_no_exchange` and `steward_node_lost` on both, and `steward_block_idles_out` and `steward_channel_ssh_abort` on `stewards`. Each grades the product's own sentences above, read whole.
+
+**What the fake schedulers do, unlike Anvil** (measured on side stacks, 2026-12-14, with a job whose child and batch shell trap TERM):
+- **Slurm** (`proctrack/linuxproc`, `KillWait=30`, no cgroups). A plain `scancel` is SIGTERM to every process of the job first. The shell's trap ran and it ran on 5 s, with no SIGKILL before KillWait. So a steward reports an `ending` (reason `signal`) on a cancel or an idle release there, where on Anvil it reports nothing. The cells assert the fake cluster's behaviour; Anvil's case stays the live tier's. A 1-minute walltime is SIGTERM 17 s past the job's EndTime, then KillWait: TIMEOUT.
+- **PBS.** A `qdel` is SIGTERM first (Exit_status 271: CANCELLED). A walltime is SIGTERM at the mom's poll (16 s late) with Exit_status -29, which the meter reads as FAILED, so there a walltime `ending` is said neutrally (`_tied` needs TIMEOUT).
+
+Every steward job in the cells asks a whole node: the fake nodes declare 4000 MB, under the 4 GB footprint rule. The first placement on a stack builds the node program's venv from PyPI and may answer `installing`. The cells then wait for the venv's `.ready`, cancel that job and submit once more.
+
 ## See also
 [[Stewards]] (the design; this note's `reported` value and the live `status()` refine its §6) · [[Job stewards]] (the spike evidence) · [[counterpart]] · [[node_install]] · [[exchange]] · [[jobs]] · [[ledger]] · [[login]] · [[Configuration]]

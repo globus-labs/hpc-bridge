@@ -295,6 +295,23 @@ installed plugin only when that version changes); git tags mark releases.
     `listing` reads the mailbox and reports `exited` None, so silence or the stewards alone never close a campaign or
     make it `down`. `channel_for` still returns `LoginShapeChannel` on SSH; facility endpoints are a later step.
   - `Ledger.open_steward_boxes(kind)`; `hpcb_steward` is never a handoff caller's to set.
+- **The steward cells on the fake cluster: two profiles and seven scripted cells** (vault `Modules/stewards.md`, "On the
+  fake cluster"; `agentic/README.md`, "Steward cells"; `agentic/fakecluster/profiles/stewards`, `stewards_pbs`,
+  `agentic/harness/steward_checks.py`, `agentic/scenarios/steward_*.py`; proof
+  `agentic/harness/test_steward_scenarios.py`). Harness only, no product change:
+  - `stewards` (`default`) and `stewards_pbs` (`pbs`) add Academy's own exchange per cell and `stewards = "on"`, which
+    gives the cell's server `HPC_BRIDGE_STEWARDS=1` (`run._scenario_server_env`). Any cell run there runs with the flag
+    on;
+  - the cells: `steward_job_exit`, `steward_job_cancel`, `steward_job_walltime`, `steward_no_exchange` and
+    `steward_node_lost` on both, and `steward_block_idles_out` and `steward_channel_ssh_abort` on `stewards`. Swept as
+    script-only profiles;
+  - measured on side stacks: the fake Slurm (`proctrack/linuxproc`, `KillWait=30`) and the fake PBS send SIGTERM first
+    on a cancel, so a steward reports an `ending` there. Anvil's `proctrack/cgroup` does not, and the fake cluster does
+    not model that. A 1-minute walltime is SIGTERM about 17 s late (Slurm TIMEOUT; PBS Exit_status -29, read as FAILED);
+  - `node_actions` gains `queue_hold`/`queue_release`, `node_kill`/`node_start` and `exchange_off` (run_smoke.sh hands
+    it the cell's exchange as `--exchange`);
+  - `HPCB_JAIL_CODE=mount` runs this checkout on an older jail image with no rebuild and no download: its code mounted
+    read-only, the server's `uv run` with `UV_NO_SYNC=1 UV_OFFLINE=1`.
 - **Queue awareness: the queue a facility keeps for short tests, and the scheduler's estimated start** (vault
   `Modules/queues.md`; `src/hpc_bridge/queues.py`, `catalog/entry.py`, `terms.py`, `notices/spend.py`, `server.py`,
   `jobs.py`, the Expanse, Delta, DeltaAI and Anvil seeds; proof `tests/test_queue_awareness.py`). Discovery first:
